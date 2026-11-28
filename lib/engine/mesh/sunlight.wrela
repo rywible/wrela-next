@@ -40,8 +40,8 @@ use std::field::{Field, Surface}
 use std::collections::Vec
 use std::gpu::{
     Append, AppendBuffer, Atomics, DepthTexture, DispatchArgs, FragCoord, GlobalId, GpuBuffer,
-    MipStep, Rg32Float, Rgba8, Rgba32Float, Slots, Texels, Texture, append_buffer, buffer_of,
-    dispatch, label, mip_levels, read_settled, writable_texture, write,
+    MipStep, Rg32Float, Rgba8, Rgba32Float, Slots, Texels, Texture, WithDepth, append_buffer,
+    buffer_of, copy, dispatch, label, mip_levels, read_settled, writable_texture, write,
 }
 use std::io::Pending
 
@@ -386,28 +386,79 @@ fn sun_fit_reduce(
     }
 }
 
+/// How a fit is made (`SunFit::fit`). `FIT_FREE`: to this frame's receivers. `FIT_HOLD`: to them
+/// with room past them, and held (`SunFit::held`) for the frames after. `FIT_KEEP`: the held one
+/// while this frame's receivers are within it, so what was drawn through it stands (the still
+/// casters' share of the eye's map, `MeshSight`'s `eye_static`); the world's where they are not
+/// (a map of the whole world holds every receiver, at the world's texel), said in the fit's state.
+pub const FIT_FREE: u32 = 0
+pub const FIT_HOLD: u32 = 1
+pub const FIT_KEEP: u32 = 2
+
+/// `SunFit::state`'s words: whether this frame's view is a fitted one (1) or the world's (0: a
+/// kept fit its receivers left), and how many frames' receivers have left a kept fit.
+pub const FIT_FITTED: u32 = 0
+pub const FIT_LEFT: u32 = 1
+
 /// The eye's map's view from `bounds`: `world`'s, moved across to the middle of the receivers
 /// and as wide as they are (and the penumbra a caster at the world's height could throw past
 /// them, and a texel), its half-width on a ladder of eighth-octaves and its middle on its own
-/// texels' grid, so a still eye's map stands still; `world`'s where the eye sees nothing.
+/// texels' grid, so a still eye's map stands still; `world`'s where the eye sees nothing. Held
+/// (`FIT_HOLD`), it is made `room` penumbras wider each way, the receivers' room to move before
+/// they leave it; kept (`FIT_KEEP`), it is `held`'s while the receivers and their penumbra are
+/// within that, else the world's. `next` is what is held after this frame.
 @strict
 @compute(1)
-fn sun_fit_set(bounds: [i32], world: ShadowView, tan_sun: f32, out: mut Slots<ShadowView>, id: GlobalId) {
+fn sun_fit_set(
+    bounds: [i32],
+    world: ShadowView,
+    tan_sun: f32,
+    mode: u32,
+    room: f32,
+    held: [ShadowView],
+    out: mut Slots<ShadowView>,
+    next: mut Slots<ShadowView>,
+    state: mut Atomics<u32>,
+    id: GlobalId,
+) {
     let lo = vec2(f32(bounds[0]), f32(bounds[1])) * 0.0001
     let hi = -vec2(f32(bounds[2]), f32(bounds[3])) * 0.0001
-    if !(lo.x <= hi.x && lo.y <= hi.y) {
+    let seen = lo.x <= hi.x && lo.y <= hi.y
+    let pen = 2.0 * world.radius * tan_sun
+    if mode == FIT_KEEP {
+        let h = held[0]
+        let c = vec2(dot(h.centre - world.centre, world.u), dot(h.centre - world.centre, world.v))
+        let need = pen + h.texel
+        let within = !seen ||
+            (lo.x - need >= c.x - h.half && hi.x + need <= c.x + h.half &&
+                lo.y - need >= c.y - h.half && hi.y + need <= c.y + h.half)
+        next[id] = h
+        if within {
+            out[id] = h
+            state.store(i: FIT_FITTED, value: 1)
+        } else {
+            out[id] = world
+            state.store(i: FIT_FITTED, value: 0)
+            let _ = state.add(i: FIT_LEFT, value: 1)
+        }
+        return
+    }
+    state.store(i: FIT_FITTED, value: 1)
+    if !seen {
         out[id] = world
+        next[id] = world
         return
     }
     let mid = 0.5 * (lo + hi)
-    let raw = 0.5 * max(hi.x - lo.x, hi.y - lo.y) + 2.0 * world.radius * tan_sun
+    let past = if mode == FIT_HOLD { pen * (1.0 + room) } else { pen }
+    let raw = 0.5 * max(hi.x - lo.x, hi.y - lo.y) + past
     let half = min(exp2(ceil(log2(max(raw, 0.01)) * 8.0) / 8.0) * (1.0 + 4.0 / f32(SHADOW_SIDE)), world.half)
     let texel = 2.0 * half / f32(SHADOW_SIDE)
     let cu = dot(world.centre, world.u)
     let cv = dot(world.centre, world.v)
     let su = floor((cu + mid.x) / texel) * texel - cu
     let sv2 = floor((cv + mid.y) / texel) * texel - cv
-    out[id] = ShadowView {
+    let fitted = ShadowView {
         centre: world.centre + world.u * su + world.v * sv2,
         radius: world.radius,
         u: world.u,
@@ -417,39 +468,59 @@ fn sun_fit_set(bounds: [i32], world: ShadowView, tan_sun: f32, out: mut Slots<Sh
         w: world.w,
         spare2: 0.0,
     }
+    out[id] = fitted
+    next[id] = fitted
 }
 
 /// The eye's map's fit: the reduction's four words and the view it makes, in a buffer the
-/// casters' vertex shaders, the certificate and the classification read.
+/// casters' vertex shaders, the certificate and the classification read; the view held from a
+/// `FIT_HOLD` for the `FIT_KEEP`s after it; and its state (`FIT_FITTED`, `FIT_LEFT`).
 pub struct SunFit {
     bounds: GpuBuffer<i32>,
     pub svs: GpuBuffer<ShadowView>,
+    held: GpuBuffer<ShadowView>,
+    next: GpuBuffer<ShadowView>,
+    pub state: GpuBuffer<u32>,
+}
+
+fn unfitted() -> ShadowView {
+    ShadowView {
+        centre: vec3(0.0),
+        radius: 1.0,
+        u: vec3(1.0, 0.0, 0.0),
+        texel: 1.0,
+        v: vec3(0.0, 1.0, 0.0),
+        half: 1.0,
+        w: vec3(0.0, 0.0, 1.0),
+        spare2: 0.0,
+    }
 }
 
 pub fn sun_fit() -> SunFit {
     SunFit {
         bounds: buffer_of(Vec::filled(4, 0)),
-        svs: buffer_of(
-            Vec::filled(
-                1,
-                ShadowView {
-                    centre: vec3(0.0),
-                    radius: 1.0,
-                    u: vec3(1.0, 0.0, 0.0),
-                    texel: 1.0,
-                    v: vec3(0.0, 1.0, 0.0),
-                    half: 1.0,
-                    w: vec3(0.0, 0.0, 1.0),
-                    spare2: 0.0,
-                },
-            ),
-        ),
+        svs: buffer_of([unfitted()]),
+        held: buffer_of([unfitted()]),
+        next: buffer_of([unfitted()]),
+        state: buffer_of([1, 0]),
     }
 }
 
 impl SunFit {
-    /// The eye's map's view for the receivers in `depth` (seen through `v`), within `world`'s.
-    pub fn fit(mut self, depth: DepthTexture, v: View, world: ShadowView, sun: Sun, full_w: u32, full_h: u32) {
+    /// The eye's map's view for the receivers in `depth` (seen through `v`), within `world`'s:
+    /// fitted to them (`FIT_FREE`), fitted with `room` and held (`FIT_HOLD`), or the held one
+    /// kept while it holds them (`FIT_KEEP`).
+    pub fn fit(
+        mut self,
+        depth: DepthTexture,
+        v: View,
+        world: ShadowView,
+        sun: Sun,
+        full_w: u32,
+        full_h: u32,
+        mode: u32 = FIT_FREE,
+        room: f32 = 0.0,
+    ) {
         label("mesh_sun_fit")
         let big: i32 = 2147483647
         write(mut self.bounds, 0, [big, big, big, big])
@@ -471,11 +542,29 @@ impl SunFit {
                 bounds: self.bounds.items(),
                 world: world,
                 tan_sun: tan(max(sun.size, 1.0e-4)),
+                mode: mode,
+                room: room,
+                held: self.held.items(),
                 out: mut self.svs,
+                next: mut self.next,
+                state: mut self.state,
             ),
             over: 1,
         )
+        copy(from: self.next.items(), to: self.held.items_mut())
     }
+}
+
+/// The eye's map begun from the still casters' share of it: each texel's depth the kept share's
+/// (`kept`: drawn through the held fit) where this frame's view is the fitted one (`FIT_FITTED`),
+/// else the world's map of them (`world`: a kept fit its receivers left is the world's view this
+/// frame, `FIT_KEEP`). The frame's moving casters are drawn over it.
+@fragment
+pub(package) fn eye_map_begin_fs(kept: DepthTexture, world: DepthTexture, state: [u32], frag: FragCoord) -> WithDepth<vec4> {
+    let x = u32(frag.position.x)
+    let y = u32(frag.position.y)
+    let z = if state[FIT_FITTED] != 0 { kept.load(x, y) } else { world.load(x, y) }
+    WithDepth { color: vec4(0.0), depth: z }
 }
 
 /// A pixel's distance along its ray from the eye's reversed-Z depth.
@@ -842,4 +931,17 @@ pub(package) fn sun_map_vis(
         }
     }
     sun_map_taps(open, 1.0)
+}
+
+/// The texels of the eye's map `map` that differ from `direct` (the same view's map with every
+/// caster drawn into it at once), counted in `differ[0]`: none, where a map begun from the still
+/// casters' kept share (`eye_map_begin_fs`) is the map it stands for (`MeshSight::check_eye_map`).
+@compute(8, 8)
+pub(package) fn eye_map_differs(map: DepthTexture, direct: DepthTexture, differ: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= SHADOW_SIDE || id.y >= SHADOW_SIDE {
+        return
+    }
+    if map.load(id.x, id.y) != direct.load(id.x, id.y) {
+        let _ = differ.add(i: 0, value: 1)
+    }
 }
