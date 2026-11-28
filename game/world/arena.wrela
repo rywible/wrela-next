@@ -563,27 +563,50 @@ impl Deform for WardRipple {
 }
 
 /// The impact ripple halo standing just proud of the ward's face: a torus whose radius pulses.
-pub struct WardHalo: Copy + GpuData + Eq + StateHash {
+/// A still ring (`HaloHoop`) moved by its pulse (`HaloPulse`), so it is meshed once and its
+/// vertices moved each frame (`std::field::Deformed`), where a pulsing torus was meshed again
+/// every frame.
+pub type WardHalo = Deformed<HaloHoop, HaloPulse>
+
+pub fn ward_halo(time: f32) -> WardHalo {
+    deformed(HaloHoop { time, pad0: 0.0, pad1: 0.0, pad2: 0.0 }, HaloPulse { time, pad0: 0.0, pad1: 0.0, pad2: 0.0 })
+}
+
+/// The halo's ring at rest, its tube's radius, how far it stands along the ward's facing, and how
+/// far its pulse moves it (m) and how fast (rad/s).
+const HALO_HOOP: f32 = 0.64
+const HALO_TUBE: f32 = 0.036
+const HALO_ALONG: f32 = 1.18
+const HALO_PULSE: f32 = 0.07
+const HALO_RATE: f32 = 4.5
+
+/// The distance to the halo's torus of ring radius `ring_r`, about the ward's facing.
+fn halo_distance(p: vec3, ring_r: f32) -> f32 {
+    let q = ward_local(p)
+    length(vec2(length(vec2(q.y, q.z)) - ring_r, q.x - HALO_ALONG)) - HALO_TUBE
+}
+
+/// The halo's ring, still. Its light moves with `time` (`channels`: the ward's light where the
+/// pulse has carried each point); its shape reads none of it.
+pub struct HaloHoop: Copy + GpuData + Eq + StateHash {
     pub time: f32,
     pub pad0: f32,
     pub pad1: f32,
     pub pad2: f32,
 }
 
-pub fn ward_halo(time: f32) -> WardHalo {
-    WardHalo { time, pad0: 0.0, pad1: 0.0, pad2: 0.0 }
-}
-
-impl Surface for WardHalo {
+impl Surface for HaloHoop {
     @budget(work: 60)
     fn distance(self, p: vec3) -> f32 {
-        let q = ward_local(p)
-        let ring_r = 0.64 + 0.07 * sin(self.time * 4.5)
-        length(vec2(length(vec2(q.y, q.z)) - ring_r, q.x - 1.18)) - 0.036
+        halo_distance(p, HALO_HOOP)
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: WARD_CENTRE + ward_way(vec3(1.18, 0.0, 0.0)), radius: 0.76, slope: 0.5 }
+        Bound {
+            centre: WARD_CENTRE + ward_way(vec3(HALO_ALONG, 0.0, 0.0)),
+            radius: HALO_HOOP + HALO_TUBE + 0.014,
+            slope: 0.5,
+        }
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
@@ -591,9 +614,10 @@ impl Surface for WardHalo {
     }
 }
 
-impl Field<Substance> for WardHalo {
+impl Field<Substance> for HaloHoop {
     fn channels(self, p: vec3) -> Substance {
-        ward_light(ward_local(p), self.time)
+        let pulse = HaloPulse { time: self.time, pad0: 0.0, pad1: 0.0, pad2: 0.0 }
+        ward_light(ward_local(pulse.forward(p)), self.time)
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -601,7 +625,77 @@ impl Field<Substance> for WardHalo {
     }
 }
 
-const WARD_HALO_FACTS: FieldFacts = prove_field_facts(WardHalo { time: 0.0, pad0: 0.0, pad1: 0.0, pad2: 0.0 })
+const WARD_HALO_FACTS: FieldFacts = prove_field_facts(HaloHoop { time: 0.0, pad0: 0.0, pad1: 0.0, pad2: 0.0 })
+
+/// The halo's pulse: each point moved out from the ward's facing's line (the ring's axis) by the
+/// pulse's reach now, `d`: those further from the axis than `HALO_CORE` by `d` itself, so the ring
+/// is a torus of radius `HALO_HOOP + d` exactly, and those nearer in the share that keeps the map
+/// whole (`(HALO_CORE + d) / HALO_CORE` of their distance). Each has one source, found the same
+/// way back.
+pub struct HaloPulse: Copy + GpuData + Eq + StateHash {
+    pub time: f32,
+    pub pad0: f32,
+    pub pad1: f32,
+    pub pad2: f32,
+}
+
+/// How far from its axis the pulse moves points whole: within the ring's tube's reach of it.
+const HALO_CORE: f32 = 0.5
+
+impl HaloPulse {
+    /// The pulse's reach now.
+    fn reach(self) -> f32 {
+        HALO_PULSE * sin(self.time * HALO_RATE)
+    }
+
+    /// `p` moved from the axis by `d` (`out`), or back by it.
+    fn moved(self, p: vec3, out: bool) -> vec3 {
+        let d = self.reach()
+        let o = p - WARD_CENTRE
+        let along = WARD_FACING * (dot(o, WARD_FACING) / dot(WARD_FACING, WARD_FACING))
+        let across = o - along
+        let r = length(across)
+        // (On the axis a point has no way from it: it stays.)
+        if !(r > 1.0e-6 && r < 1.0e18) {
+            return p
+        }
+        let to = if out {
+            if r >= HALO_CORE { r + d } else { r * (HALO_CORE + d) / HALO_CORE }
+        } else {
+            if r >= HALO_CORE + d { r - d } else { r * HALO_CORE / (HALO_CORE + d) }
+        }
+        WARD_CENTRE + along + across * (to / r)
+    }
+}
+
+impl Deform for HaloPulse {
+    fn forward(self, p: vec3) -> vec3 {
+        self.moved(p, out: true)
+    }
+
+    fn inverse(self, p: vec3) -> vec3 {
+        self.moved(p, out: false)
+    }
+
+    /// Back, a point's distance from the axis shrinks by no more than `HALO_CORE / (HALO_CORE -
+    /// HALO_PULSE)` times, and the way round the axis no more than that.
+    fn stretch(self) -> f32 {
+        HALO_CORE / (HALO_CORE - HALO_PULSE)
+    }
+
+    fn forward_stretch(self) -> f32 {
+        (HALO_CORE + HALO_PULSE) / HALO_CORE
+    }
+
+    /// No point moves further than the pulse's most.
+    fn bound(self, b: Bound) -> Bound {
+        Bound { centre: b.centre, radius: b.radius + HALO_PULSE, slope: b.slope }
+    }
+
+    fn box_in(self, b: Box3) -> Box3 {
+        Box3 { lo: b.lo - vec3(HALO_PULSE), hi: b.hi + vec3(HALO_PULSE) }
+    }
+}
 
 /// The spell's tether from the hero caster's raised wand into the ward's core, still: it meets
 /// the ward's face where the glass strikes.
@@ -1038,4 +1132,45 @@ fn the_ward_s_ripple_carries_its_shell_onto_its_surface() {
     assert(worst_d < 1.0e-5, "a rest point carried by the ward's ripple is off its surface")
     assert(worst_back < 1.0e-5, "the ward's ripple's inverse does not take a point back")
     assert(worst_angle < 0.01, "the ward's ripple carries a normal off its surface's")
+}
+
+/// The halo's pulse moves its still ring onto the torus its field says: each point of the rest
+/// ring carried by `HaloPulse::forward` is on the torus of radius `HALO_HOOP` and the pulse's
+/// reach then (the distance the halo had as one field, `halo_distance`), `inverse` takes it back,
+/// and the halo's own distance there is 0.
+@test
+fn the_halo_s_pulse_carries_its_hoop_onto_its_torus() {
+    var worst_d = 0.0
+    var worst_own = 0.0
+    var worst_back = 0.0
+    var held: u32 = 0
+    for k in 0..7 {
+        let t = 0.23 * f32(k)
+        let halo = ward_halo(t)
+        let ring_r = HALO_HOOP + HALO_PULSE * sin(t * HALO_RATE)
+        for i in 0..32 {
+            for j in 0..16 {
+                // A point of the rest ring: round the axis by `a`, round the tube by `b`.
+                let a = 6.2831853 * f32(i) / 32.0
+                let b = 6.2831853 * f32(j) / 16.0
+                let r = HALO_HOOP + HALO_TUBE * cos(b)
+                let rest = WARD_CENTRE + ward_way(vec3(HALO_ALONG + HALO_TUBE * sin(b), r * cos(a), r * sin(a)))
+                // (Within a millimetre of the rest ring: the ward's frame's axes are a
+                // ten-thousandth off unit, and what is held is each point's own distance kept.)
+                if abs(halo.inner.distance(rest)) > 1.0e-3 {
+                    continue
+                }
+                held += 1
+                let now = halo.by.forward(rest)
+                worst_d = max(worst_d, abs(halo_distance(now, ring_r) - halo.inner.distance(rest)))
+                worst_own = max(worst_own, abs(halo.distance(now) * halo.by.stretch() - halo.inner.distance(rest)))
+                worst_back = max(worst_back, length(halo.by.inverse(now) - rest))
+            }
+        }
+    }
+    print(f"halo pulse: {held} points, worst off its torus {worst_d} m, its own distance {worst_own} m, back {worst_back} m")
+    assert(held > 3000, "the halo's pulse's test held too few points of its ring")
+    assert(worst_d < 1.0e-5, "a rest point carried by the halo's pulse is off its torus")
+    assert(worst_own < 1.0e-5, "the halo's own distance is not its ring's at a point's source")
+    assert(worst_back < 1.0e-5, "the halo's pulse's inverse does not take a point back")
 }

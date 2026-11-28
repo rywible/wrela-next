@@ -976,6 +976,13 @@ the M4's at 1080p unless said; a pair is `tools/bench --against`, runs interleav
 - **Posing is not strict** (`dc::deform_skinned_verts`): a posed or deformed vertex is this
   frame's and this GPU's. SCENE 10's skinning 1.04 to 0.48 ms a frame; its span paired 20.63 to
   20.13.
+- **The ward's halo is a still hoop moved by its pulse** (`world::arena::HaloHoop`, `HaloPulse`:
+  each point out from the hoop's axis by the pulse's reach, a torus of that radius exactly), a
+  `Deformed` as the ward is, where a torus of pulsing radius was meshed again each frame: SCENE
+  10's moving things' extraction 1.65 to 1.04 ms a frame and the halo's watch gone (0.20), passes
+  alone; the span, where that work ran beside the frame's passes, 20.13 to 20.07 paired.
+  `the_halo_s_pulse_carries_its_hoop_onto_its_torus` holds 3,584 rest points carried onto the
+  torus to 6.4e-6 m (the ward's frame's axes are a ten-thousandth off unit) and back to 2.4e-7.
 
 ### The M4's gate, before and after
 
