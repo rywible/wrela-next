@@ -1219,6 +1219,15 @@ fn rebase_buffers() -> RebaseBuffers {
 }
 
 impl BrickPool {
+    /// The most misses the last readbacks found (`recent_misses`).
+    pub(package) fn most_missed(self) -> u32 {
+        var most: u32 = 0
+        for k in 0..self.recent_misses.len() {
+            most = max(most, self.recent_misses[k])
+        }
+        most
+    }
+
     /// The most slots the updates issued after generation `read` (the last one read back) may
     /// have taken.
     pub(package) fn issued_since(self, read: u32) -> u32 {
@@ -1472,7 +1481,13 @@ impl MeshBatch {
         // freed (a cut to an eye that shares little with the last: the stack's two cuts of 36,000
         // bricks, 3,808 of them shared, in 65,536 slots, tried again every frame for as long as
         // the eye stood). The pool starts afresh for the new cut.
-        if self.pool.jammed && self.pool.rebase_gen == self.poll_gen {
+        // (Only where the two may not fit: the drawn cut's bricks and the new one's, as this
+        // update counted them, more than the pool's slots. An update that rebased and was read
+        // jammed with both a fifth of the pool was taken as stuck, and the pool emptied: the
+        // Radeon's, holding 65,536 slots of SCENE 13 VIEW 3 with a drawn cut of 12,020 bricks and
+        // a new one of 13,063; found jammed, the next update frees by age.)
+        if self.pool.jammed && self.pool.rebase_gen == self.poll_gen &&
+            c[TRI_ACTIVE] + c[TRI_HITS] + c[TRI_MISSES] > self.pool.cap {
             self.pool.stuck = true
         }
         // A voided update (`pool_void`): room is made for its misses before they are meshed again,
@@ -2097,6 +2112,29 @@ impl MeshBatch {
         if self.eye.on { self.eye.indices.items() } else { self.indices.items() }
     }
 
+    /// The misses an update is dispatched for, of the `new_cands` candidates its cut's boxes bound
+    /// against the cut the pool holds (`miss_bound` the most of them it may mesh): twice the
+    /// misses predicted and a chunk more, never more than the bound (a cold pool, or none read
+    /// yet, takes the bound): twice the most the last readbacks found missed (a ring's step
+    /// after a run of updates that missed nothing brought 1,333 misses to an update of one chunk,
+    /// and it was drawn a frame late), and no fewer than twice the share of the cut's candidates
+    /// its cull is expected to keep (`cut_predicted`) of all those its boxes bound against the
+    /// cut the pool holds (not the most an update may mesh: a reach's step brought 535,040 new
+    /// candidates, their share of the pool's 65,536 slots said 1,305 misses, and 10,424 drew
+    /// SCENE 10 VIEW 4's cut a frame late; and twice, as the misses read: the share is the cut's
+    /// whole, and the new candidates' was 23% above it on SCENE 13 VIEW 3). An update short of
+    /// its misses meshes what it dispatched for, draws nothing new, and the next takes up the
+    /// rest; a miss beyond the bound is none. (A cut to another eye takes the bound too: its
+    /// misses are the new cut's, not the last few updates', and an update short of them drew the
+    /// cut a readback late.)
+    fn pool_expect(self, warm: bool, miss_bound: u32, new_cands: u32, total_bricks: u32) -> u32 {
+        if !(warm && self.pool.recent_misses.len() > 0 && !self.lod_cut) {
+            return miss_bound
+        }
+        let share = f32(self.cut_predicted) / f32(max(total_bricks, 1))
+        min(miss_bound, max(2 * self.pool.most_missed(), u32(2.0 * share * f32(new_cands))) + CHUNK_BRICKS)
+    }
+
     /// One update of a pooled mesh (`mesh::pool`) to the cut `cut` (its nested grids, in
     /// `scratch`): the cut culled and probed, as many of its misses meshed into new slots as the
     /// frame's budget holds (their bricks on seam faces stitched to the coarser level), and the
@@ -2206,16 +2244,17 @@ impl MeshBatch {
         // readback found, and the most every update since it and this one may add) passes its
         // room, and at least an eighth of its slots are not the drawn cut's, to free. (A judge
         // asks for one, `rebase_next`.)
-        var most_recent: u32 = 0
-        for k in 0..self.pool.recent_misses.len() {
-            most_recent = max(most_recent, self.pool.recent_misses[k])
-        }
         // (Since the update whose counts were last taken, `read_gen`: counted since the one whose
         // read was last put up, every update between the two went uncounted, and a machine whose
         // reads come back several updates late filled its pool without freeing a slot by age,
-        // found it jammed and emptied it: the Radeon's, 65,536 bricks of SCENE 13 VIEW 3.)
+        // found it jammed and emptied it: the Radeon's, 65,536 bricks of SCENE 13 VIEW 3.) This
+        // update's own are taken as twice the last readbacks' misses and a chunk, not all it is
+        // dispatched for (`pool_expect`, which is generous so that no cut is drawn late: counted
+        // whole, SCENE 10 VIEW 4 rebased so often that its span of 19 frames in 20 rose from 39.6
+        // to 42.8 ms on the M4); an update that does fill the pool is found jammed, and the next
+        // frees by age.
         let ahead = self.pool.issued_since(self.pool.read_gen) +
-            min(miss_bound, min(2 * most_recent + CHUNK_BRICKS, fit_chunks * CHUNK_BRICKS))
+            min(miss_bound, min(2 * self.pool.most_missed() + CHUNK_BRICKS, fit_chunks * CHUNK_BRICKS))
         let short = self.pool.used_slots + ahead > self.pool.cap ||
             self.pool.used_idx + ahead * self.indices_per_brick > self.pool.idx_cap ||
             self.verts_known + ahead * self.verts_per_brick > self.cap_verts ||
@@ -2227,29 +2266,7 @@ impl MeshBatch {
             new_cands = cut_bounds(Vec::new(), cut.clone())
             miss_bound = min(new_cands, min(total_bricks, self.pool.cap))
         }
-        // Chunks for twice the misses predicted and a chunk more, never more than the bound (a
-        // cold pool, or none read yet, takes the bound): twice the most the last readbacks found
-        // missed (a ring's step after a run of updates that missed nothing brought 1,333 misses to
-        // an update of one chunk, and it was drawn a frame late), and no fewer than twice the
-        // share of the cut's candidates its cull is expected to keep (`cut_predicted`) of all
-        // those its boxes bound against the cut the pool holds (not the most an update may mesh:
-        // a reach's step brought 535,040 new candidates, their share of the pool's 65,536 slots
-        // said 1,305 misses, and 10,424 drew SCENE 10 VIEW 4's cut a frame late; and twice, as the
-        // misses read: the share is the cut's whole, and the new candidates' was 23% above it on
-        // SCENE 13 VIEW 3). An update short of its misses meshes what it dispatched for, draws
-        // nothing new, and the next takes up the rest; a miss beyond the bound is none.
-        // (A cut to another eye takes the bound too: its misses are the new cut's, not the last
-        // few updates', and an update short of them drew the cut a readback late.)
-        let expect = if warm && self.pool.recent_misses.len() > 0 && !self.lod_cut {
-            var most: u32 = 0
-            for k in 0..self.pool.recent_misses.len() {
-                most = max(most, self.pool.recent_misses[k])
-            }
-            let share = f32(self.cut_predicted) / f32(max(total_bricks, 1))
-            min(miss_bound, max(2 * most, u32(2.0 * share * f32(new_cands))) + CHUNK_BRICKS)
-        } else {
-            miss_bound
-        }
+        let expect = self.pool_expect(warm, miss_bound, new_cands, total_bricks)
         let want_chunks = max((expect + CHUNK_BRICKS - 1) / CHUNK_BRICKS, 1)
         let miss_chunks = min(want_chunks, fit_chunks)
         let miss_limit = min(miss_chunks * CHUNK_BRICKS, self.pool.cap)
