@@ -519,7 +519,8 @@ any: a first cut at the rule's reach was the stack's 8.6 million candidates and 
 
 The rule's count (`rings::coarse_pixels`, the gate's `coarse` rows): one pixel in each 4 × 4
 block of the frame held to its batch's drawn cut (16 per pixel cost 4.7 ms of SCENE 10's frame,
-inside the frames the gate times; 0.3 ms now). The number held is the levels a judged pixel is
+inside the frames the gate times; one in 16, each adding to the same few counts, 0.32 to 0.74 ms;
+each writing a word of its own that a second kernel sums in runs, 0.11 ms: section 18). The number held is the levels a judged pixel is
 drawn coarser than the rule, on average (how many times its cell halves to meet the rule's): how
 many pixels are coarser at all read 877 to 1,000 of 1,000 on every scene and could show no change.
 M4, 1080p: SCENE 10 still 0.96 levels (the courtyard 1.67, the near things 0.13, the arc and the
@@ -658,7 +659,8 @@ surface's image. The ward is a still clipped shell moved by a radial ripple
 its way `u`, so its inverse divides by the same share), its halo (whose radius pulses) and its
 tether things of their own (the tether met the ward with a smooth join before; now it meets it).
 `the_ward_s_ripple_carries_its_shell_onto_its_surface` holds 5,400 rest points carried onto the
-waving surface to 2.9e-7 m, the inverse back to 2.7e-7 m, the normals to 0.0028 rad.
+waving surface to 2.9e-7 m, the inverse back to 2.7e-7 m, the normals to 0.0026 rad (carried by
+the compiler's derivative of the inverse, `Deform::carry`: section 18).
 
 M4, 1080p, at `28b9933` and after, passes alone: SCENE 10's moving things' extraction 8.58 ms a
 frame to 1.65 (the flames and the halo), and the ward's deformation 0.74 (`mesh_skin` 0.42 to
@@ -920,3 +922,101 @@ is most of the 7 ms the per-pass table did not hold, and phase 4 (a moving kind 
 structure, not by Dual Contouring each frame) is what removes it. SCENE 10's still span is 33 ms
 now where it was 20.7 (`6c6adcc`): the ward meshed at the rule's cells (§10, 8.6 ms) and the
 watches of moving batches made each frame. The Radeon's floor is not measured.
+
+## 18. Review after phase 4 (2026-11-28)
+
+A review of phases 1 to 4 as built (`df27765`), on the M4, with what it changed. Every number is
+the M4's at 1080p unless said; a pair is `tools/bench --against`, runs interleaved.
+
+### Faults found and repaired
+
+| Fault | Where | Repair |
+| --- | --- | --- |
+| A pool's update grew (emptied) a buffer the drawn mesh is drawn from, then waited for a frame with room: the frame drew from empty buffers; and it forgot the pool's `jammed`, `stuck` and `spoiled` words before waiting, so the next frame took a pool of renamed vertices as whole | `mesh::pool::run_pool_update` | An update that emptied a buffer does not wait; the words are forgotten only by an update that runs |
+| A still mesh made in place before its field was known still stayed in place till its cut changed: drawn whole by the eye's pass, and meshed whole again by the eye's first step after standing | `MeshBatch::sync_one_lod` | Moved into a pool once its field has stood a frame |
+| A patch's dirty bricks were found without the lattice's `shift` (a few cm at a placement other than the world's own) | `MeshBatch::try_patch_dirty` | Each grid's corner is `grid::lattice`'s |
+| A grid's far corner took a brick as `BRICK + 1` cells: a level wholly nearer than the surface could count as reaching it | `rings::grid_reached` | `BRICK` |
+| `Deformed::bound` kept the rest surface's slope though the distance is over the map's stretch and the map moves points; `Deformed::lipschitz` asked the rest's steepness at this surface's reach, not its own | `std::field` | The slope is over both stretches (`Deform::forward_stretch`); the reach is times the stretch |
+| A rebase dispatched `rebase_copy_slots` twice | `mesh::pool::rebase_pool` | Once |
+| The coarse-pixel judge cost 0.32 to 0.74 ms of each frame the gate times | `rings::coarse_pixels` | A word a pixel, summed in runs: 0.11 ms, its counts the same to the bit |
+| A read of a buffer in the frame's middle cut its submission (3.2 ms of SCENE 11's span when the sun's fit was read so) | `MeshSight` | Reads of counts are settled reads (`std::gpu::read_settled`) |
+
+### What a frame no longer does
+
+- **The eye's pass draws only what the eye may see of a pooled cut** (`mesh::pool::CutShare`,
+  `MeshBatch::cull_eye`). A cut is kept all round the eye; SCENE 10's courtyard's is 3,553,524
+  indices of which the eye's frustum may see 590,448. Each frame the eye or the mesh changes, the
+  drawn slots are held to the frustum by their bricks' boxes and their indices copied into the
+  eye's own list, while that share was last read to be no more than 0.6 of the cut (a share
+  nearly the whole cut is counted and the whole list drawn: the copy costs about what the pass
+  saves by the rest). Paired with the lists off: SCENE 10 still 21.66 to 20.69 ms, walking 30.70
+  to 30.64, turning 17.41 to 15.76; SCENE 13 still 13.35 to 13.00.
+- **The still casters' share of the sun's eye-fitted map is kept** (`MeshSight`'s `eye_static`,
+  `sunlight::FIT_HOLD`, `FIT_KEEP`) while the eye, the sun and they stand and other things move:
+  drawn once through a fit held with a penumbra's room, each frame's map begun from it
+  (`eye_map_begin_fs`) and only the moving casters drawn over. A frame whose receivers leave the
+  held fit takes the world's map (sound, at the world's texel) and says so; the next fit is held
+  with twice the room. The check `MeshSight::check_eye_map` (in `extraction_report`) holds a map
+  so begun to every caster drawn at once through the same view: 0 of 4,194,304 texels differ on
+  SCENE 10 and 11, and no frame's receivers left. SCENE 10 paired 22.50 to 20.64 ms (the map's
+  pass 2.81 to 0.92).
+- **A watch run asks once a slot whether its brick is drawn and in view** (`outline::watch_slots`),
+  where each quad and kept cell asked it with the slot's words loaded, and clears only those
+  slots' sets (it cleared 2 million words of a pool's 65,536 slots a run): `mesh_watch` 1.80 to
+  1.23 ms a frame of SCENE 10's walk.
+- **The watch's proofs are not strict** (`certify_watched`, `thin_watched` and its octants): a
+  proof of a cell for an eye is of this GPU's own arithmetic (the compiler's enclosures are
+  widened by the target's error bounds) and no mesh's bits. The three's passes 4.04 to 1.28 ms a
+  frame of SCENE 10's walk; the gate's median 31.00 to 27.63 ms, SCENE 13's tour 68.50 to 66.37.
+  The watch's other kernels gained nothing relaxed (`mesh_watch` 1.19 to 1.13) and stay strict.
+- **A deformed surface's normal is the compiler's derivative** (`Deform::carry`: the gradient of
+  `dot(n, inverse(x))` where the point is carried), where it was three more evaluations of the
+  map apart by a step: the ward's deformation 1.17 to 1.05 ms.
+
+### The M4's gate, before and after
+
+`tools/gate`'s spans (ms; still: median of frames 30 to 89; moving: median of 30 to 269):
+
+| Build | `df27765` | now |
+| --- | --- | --- |
+| SCENE 10 | 24.02 | 20.66 |
+| SCENE 11 | 15.39 | 14.19 |
+| SCENE 13 | 13.86 | 12.94 |
+| SCENE 14 | 20.45 | 19.66 |
+| SCENE 16 | 9.19 | 7.95 |
+| SCENE 10 VIEW 3 | 31.68 | 27.63 |
+| SCENE 13 VIEW 3 | 70.07 | 66.37 |
+| SCENE 10 VIEW 4 | 32.87 | 30.56 |
+| SCENE 10 VIEW 5 | 17.95 | 15.78 |
+| SCENE 13 VIEW 4 | 20.80 | 19.70 |
+| SCENE 13 VIEW 5 | 9.26 | 9.06 |
+
+Every step passes (SCENE 10's and 14's still spans were over their lines at `df27765`): the
+audits, the pool judge's 5 kinds, the sun's judge, no moving view late, short or meshing a
+resident brick again.
+
+### Tried and not built
+
+- **A share of a cut for the sun's fitted map.** The map fitted to the eye holds 82 to 100% of
+  SCENE 10's pooled cuts (a caster shadows from anywhere up the sun's way), and a list made for
+  it between the raster passes cost the frame 0.96 ms.
+- **The compaction's copy in runs** (a lane 64 of the draw's indices, each slot found by halving
+  the list): slower than 64 lanes a slot (the eye's lists 1.20 to 1.48 ms, a commit's 0.65 to
+  0.78, passes alone on SCENE 10 VIEW 4).
+
+### What the measurements say is next
+
+- **SCENE 13 VIEW 3's 66 ms is its exact pass** (36.7 ms at the median, 8 to 66): 30,000 kept
+  thin cells a frame whose proofs fail on the carved table, each an exact box marched at every
+  pixel it covers. It is phase 5's (the enclosures of the carving and the profile), not the
+  pool's.
+- **The outline's watch is 4 ms of SCENE 10's walk** (7.1 ms before its proofs were relaxed:
+  the walk with no watch and none of its exact cells took 23.51 ms against 30.62). About a
+  thousand cells come onto the outline each frame of the walk and are certified once each.
+- **The rings spend most of a cut out of view**: the courtyard's reach stands at 0.18 of the
+  rule's (1.67 levels coarser a pixel) with 83% of its cut outside the frustum. The open
+  question of section 10 (a cut fitted to the view against rings by distance alone, judged by
+  levels) is now also a question of the pool's room.
+- **The watch's counts are still unnamed words** (`MeshBatch::watch_counts`, `c[8]`, `c[14]`), as
+  the batch's were (`grid::TRI_*` now).
+
