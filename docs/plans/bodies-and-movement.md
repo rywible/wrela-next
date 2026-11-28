@@ -1081,8 +1081,12 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   - `unbalanced` in the check is the same rule (a hop's flight was unbalanced).
   The benchmark after: 100STYLE 7.1%, ACCAD 4.8%, CeTI 10.0% (CeTI's crate carried in both hands
   puts the hands 120 to 200 mm from the capture; 100STYLE's `Chicken` and `OnToesCrouched` 61 to
-  70 mm). Open: a landing 30 to 46 mm in the floor in 3 of 138 clips (the smoothing at 6 Hz moves
-  each joint on its own, the foot off its floor).
+  70 mm: the export leaves out a clip whose fit stands its aimed joints more than 60 mm from the
+  capture's, the record's `aimed_mm`). A landing went 30 to 46 mm into the floor (3 of 138 clips:
+  the smoothing at 6 Hz moves each joint on its own, the planted foot with them): the grounding
+  fits each frame with a part under the floor again, each segment held where it is and each part
+  above the floor (a skip's landing -33 mm to -1, `CrowdAvoidance_BR`'s 524 frames more than 5 mm
+  in to none, the root's vertical acceleration at most 34.7 to 34.5 m/s2).
 - The filtered capture back as poses (`tools/movement/export -- human unfilter`, `--read
   filtered=` the run's outputs, `--read sim=` its export, `--write out=.movement/poses-filtered`):
   each clip's qpos up to its fall as the body's numbers (a welded segment at rest), so the solver

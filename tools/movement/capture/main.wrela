@@ -560,6 +560,9 @@ fn densest(xs: Vec<f32>, width: f32) -> f32 {
 /// millimetre under weighs as a third of a degree, so the floor wins.
 const SOLE: f32 = 10.0
 
+/// How many steps the fit takes for a frame stood again above its floor (`grounded`).
+const REFIT_STEPS: u32 = 20
+
 fn import_into<const S: u32, const D: u32, const P: u32>(
     body: Body<S>,
     rest: Pose<D>,
@@ -1313,15 +1316,64 @@ fn grounded_into<const S: u32, const D: u32, const P: u32>(
         shifts.push(sh)
         shift += sh / f32(max(n, 1))
     }
+    // Each frame stood on its floor; a frame with a part still under it fitted again from itself,
+    // each segment held where it is and each part's ends held above the floor, as the fit holds
+    // them: the smoothing at 6 Hz moves each joint on its own, and the foot it plants goes into the
+    // floor on a landing (30 to 46 mm, 2026-11-28: 3 of the benchmark's 138 clips).
     var out = bytes.clone()
     for f in 0..n {
-        let o = head + f * row + 4
-        let y = bitcast_f32(le_word(bytes, o)) - shifts[f]
-        let u = bitcast_u32(y)
-        out[o] = u8(u & 255)
-        out[o + 1] = u8((u >> 8) & 255)
-        out[o + 2] = u8((u >> 16) & 255)
-        out[o + 3] = u8(u >> 24)
+        let o = head + f * row
+        var x = [0.0; 7]
+        for k in 0..7 {
+            x[k] = bitcast_f32(le_word(bytes, o + 4 * k))
+        }
+        x[1] -= shifts[f]
+        var p = rest
+        p.root = Frame { q: Quat { v: vec4(x[3], x[4], x[5], x[6]) }, t: vec3(x[0], x[1], x[2]) }
+        for k in 0..D {
+            p.q[k] = bitcast_f32(le_word(bytes, o + 28 + 4 * k))
+        }
+        let at = body.places(p)
+        var low = 1.0e9
+        for cone in parts {
+            let (a, b) = cone.placed(at)
+            low = min(low, min(a.y - cone.ra, b.y - cone.rb))
+        }
+        if low < -0.001 {
+            var aims: Vec<Aim> = Vec::new()
+            for sg in 0..S {
+                aims.push(aim_frame(sg, at[sg], 1.0, 0.3))
+            }
+            for cone in parts {
+                aims.push(aim_floor(cone.a.on, cone.a.at, cone.ra, SOLE))
+                aims.push(aim_floor(cone.b.on, cone.b.at, cone.rb, SOLE))
+            }
+            p = fit(body, aims, p, REFIT_STEPS).pose
+            x = [
+                p.root.t.x,
+                p.root.t.y,
+                p.root.t.z,
+                p.root.q.v.x,
+                p.root.q.v.y,
+                p.root.q.v.z,
+                p.root.q.v.w,
+            ]
+        }
+        var vals: Vec<f32> = Vec::with_capacity(7 + D)
+        for k in 0..7 {
+            vals.push(x[k])
+        }
+        for k in 0..D {
+            vals.push(p.q[k])
+        }
+        for i in 0..7 + D {
+            let u = bitcast_u32(vals[i])
+            let at_byte = o + 4 * i
+            out[at_byte] = u8(u & 255)
+            out[at_byte + 1] = u8((u >> 8) & 255)
+            out[at_byte + 2] = u8((u >> 16) & 255)
+            out[at_byte + 3] = u8(u >> 24)
+        }
     }
     match write_all(f"{path}.pose", out) {
         Ok(_) => {},
