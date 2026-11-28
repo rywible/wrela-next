@@ -1170,9 +1170,9 @@ def main():
                         "another reward: the weights it starts from are not the best)")
     p.add_argument("--range-weight", type=float, default=0.0,
                    help="the reward times e^-(this times the ball joints' distances past the body's ranges, rad)")
-    p.add_argument("--horizon", type=float, default=100.0 / 30.0,
-                   help="the return's horizon (s): its discount a step 1 - 1 / (horizon x rate); 0.99 at 30 a second")
-    p.add_argument("--gae-horizon", type=float, default=1.0 / (1.0 - 0.99 * 0.95) / 30.0,
+    p.add_argument("--return-seconds", type=float, default=100.0 / 30.0,
+                   help="the return's horizon (s): its discount a step 1 - 1 / (it x rate); 0.99 at 30 a second")
+    p.add_argument("--gae-seconds", type=float, default=1.0 / (1.0 - 0.99 * 0.95) / 30.0,
                    help="GAE's horizon (s): its discount times lambda a step 1 - 1 / (it x rate); 0.99 x 0.95 at 30 a second")
     p.add_argument("--fall-mean", type=float, default=0.5,
                    help="a fall: the segments this far from their places on average (m)")
@@ -1330,11 +1330,11 @@ def main():
                     ep_fall += float(fell.float().mean())
                     sim.reset(fell | ended)
                 val_buf[H] = vnorm.denorm(agent.v(norm(observe(sim))).squeeze(-1))
-                # GAE, its discount and its lambda each a time (`--horizon`, `--gae-horizon`), the
+                # GAE, its discount and its lambda each a time (`--return-seconds`, `--gae-seconds`), the
                 # same at any rate of acting: as numbers a step (0.99 and 0.95, until 2026-11-28)
                 # the horizon of a net acting 60 times a second was half one acting 30.
-                gamma = 1.0 - 1.0 / (a.horizon * sim.rate)
-                gl = 1.0 - 1.0 / (a.gae_horizon * sim.rate)
+                gamma = 1.0 - 1.0 / (a.return_seconds * sim.rate)
+                gl = 1.0 - 1.0 / (a.gae_seconds * sim.rate)
                 adv = torch.zeros(H, N, device=dev)
                 last = torch.zeros(N, device=dev)
                 for h in reversed(range(H)):
