@@ -985,27 +985,33 @@ the M4's at 1080p unless said; a pair is `tools/bench --against`, runs interleav
   `the_halo_s_pulse_carries_its_hoop_onto_its_torus` holds 3,584 rest points carried onto the
   torus to 6.4e-6 m (the ward's frame's axes are a ten-thousandth off unit) and back to 2.4e-7.
 
-### The M4's gate, before and after
+### The two machines' gates, before and after
 
-`tools/gate`'s spans (ms; still: median of frames 30 to 89; moving: median of 30 to 269):
+`tools/gate --full`'s spans (ms; still: median of frames 30 to 89; moving: median of 30 to 269).
+The M4's before is `df27765`'s; the Radeon's is its baseline of `6c6adcc` (it gated no commit
+between: its first full gate of this work stopped on submissions held past the line while
+another job ran on that machine, and passed when run again alone).
 
-| Build | `df27765` | now |
-| --- | --- | --- |
-| SCENE 10 | 24.02 | 20.17 |
-| SCENE 11 | 15.39 | 14.56 |
-| SCENE 13 | 13.86 | 12.94 |
-| SCENE 14 | 20.45 | 19.66 |
-| SCENE 16 | 9.19 | 7.95 |
-| SCENE 10 VIEW 3 | 31.68 | 27.09 |
-| SCENE 13 VIEW 3 | 70.07 | 66.37 |
-| SCENE 10 VIEW 4 | 32.87 | 29.95 |
-| SCENE 10 VIEW 5 | 17.95 | 15.18 |
-| SCENE 13 VIEW 4 | 20.80 | 19.70 |
-| SCENE 13 VIEW 5 | 9.26 | 9.06 |
+| Build | M4 before | M4 now | Radeon before | Radeon now |
+| --- | --- | --- | --- | --- |
+| SCENE 10 | 24.02 | 20.09 | 66.41 | 62.04 |
+| SCENE 11 | 15.39 | 14.02 | 48.54 | 44.35 |
+| SCENE 13 | 13.86 | 12.90 | 25.62 | 23.78 |
+| SCENE 14 | 20.45 | 19.80 | 31.32 | 25.92 |
+| SCENE 16 | 9.19 | 7.88 | 23.48 | 23.94 |
+| SCENE 10 VIEW 3 | 31.68 | 27.17 | 96.02 | 79.03 |
+| SCENE 13 VIEW 3 | 70.07 | 66.65 | 454.81 | 206.26 |
+| SCENE 10 VIEW 4 | 32.87 | 30.05 | 298.59 | 95.49 |
+| SCENE 10 VIEW 5 | 17.95 | 15.28 | 298.88 | 41.85 |
+| SCENE 13 VIEW 4 | 20.80 | 19.31 | 75.36 | 51.54 |
+| SCENE 13 VIEW 5 | 9.26 | 8.91 | 55.77 | 25.65 |
 
-Every step of the full gate passes (SCENE 10's and 14's still spans were over their lines at
-`df27765`): the audits, the full one among them, the pool judge's 5 kinds, the sun's judge, no
-moving view late, short or meshing a resident brick again.
+Every step of the full gate passes on both machines at `c707951` (on the M4, SCENE 10's and
+14's still spans were over their lines at `df27765`): both audits and their variants, the pool
+judge's 5 kinds, the sun's judge, every span, and no moving view late, short or meshing a
+resident brick again. Both baselines in `tools/gate.json` are of that commit. (The Radeon's sun
+on SCENE 13 VIEW 1 reads 242 hard leaks to the M4's 10, as its baseline did: not looked into
+here.)
 
 ### Tried and not built
 
