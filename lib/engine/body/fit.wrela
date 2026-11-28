@@ -104,6 +104,9 @@ pub const STILL: f32 = 0.001
 /// How far each number is moved to see what it changes.
 const NUDGE: f32 = 0.0005
 
+/// No residual row (a segment whose joint has no numbers).
+const NO_ROW: u32 = 0xffffffff
+
 /// What a fit came to: the pose, its residual's length at the start and at the end, and the
 /// worst aim's distance (m) and turn (rad) from where it should be.
 pub struct Fitted<const D: u32>: Copy {
@@ -129,6 +132,24 @@ fn moved<const D: u32>(pose: Pose<D>, x: Vec<f64>) -> Pose<D> {
     p
 }
 
+/// An aim's residual rows for its segment at `f`: its place's 3 and, where its turn is aimed,
+/// its turn's 3.
+fn aim_rows(a: Aim, f: Frame, out: mut Vec<f64>) {
+    var dp = (f.apply(a.point) - a.at) * a.place * a.axes
+    if a.floor {
+        dp.y = min(dp.y, 0.0)
+    }
+    out.push(f64(dp.x))
+    out.push(f64(dp.y))
+    out.push(f64(dp.z))
+    if a.turned > 0.0 {
+        let dq = vector_of_turn(a.turn.inverse().mul(f.q)) * a.turned
+        out.push(f64(dq.x))
+        out.push(f64(dq.y))
+        out.push(f64(dq.z))
+    }
+}
+
 /// Each residual of `pose`: each aim's place and turn, each joint's range, each number's change
 /// from `start`.
 fn residuals<const S: u32, const D: u32>(
@@ -142,20 +163,7 @@ fn residuals<const S: u32, const D: u32>(
     out.clear()
     let at = body.places(pose)
     for a in aims {
-        let f = at[a.segment]
-        var dp = (f.apply(a.point) - a.at) * a.place * a.axes
-        if a.floor {
-            dp.y = min(dp.y, 0.0)
-        }
-        out.push(f64(dp.x))
-        out.push(f64(dp.y))
-        out.push(f64(dp.z))
-        if a.turned > 0.0 {
-            let dq = vector_of_turn(a.turn.inverse().mul(f.q)) * a.turned
-            out.push(f64(dq.x))
-            out.push(f64(dq.y))
-            out.push(f64(dq.z))
-        }
+        aim_rows(a, at[a.segment], mut out)
     }
     for s in 1..S {
         let j = body.segments[s].joint
@@ -258,37 +266,124 @@ pub fn fit<const S: u32, const D: u32>(
     var rp: Vec<f64> = Vec::new()
     var x: Vec<f64> = Vec::filled(full, 0.0)
     var jac: Vec<f64> = Vec::new()
+    // Where each aim's rows start, each segment's range row (or none), and each number's segment.
+    var aim_at: Vec<u32> = Vec::with_capacity(aims.len())
+    var row = 0
+    for a in aims {
+        aim_at.push(row)
+        row += if a.turned > 0.0 { 6 } else { 3 }
+    }
+    let ranges_at = row
+    var range_at = [NO_ROW; S]
+    for s in 1..S {
+        if body.segments[s].joint.freedom() > 0 {
+            range_at[s] = row
+            row += 1
+        }
+    }
+    let still_at = row
+    var segment_of: Vec<u32> = Vec::filled(D, 0)
+    for s in 1..S {
+        for k in 0..body.freedom_of(s) {
+            segment_of[body.first[s] + k] = s
+        }
+    }
+    var rows: Vec<f64> = Vec::new()
     for _ in 0..steps {
         let m = r.len()
-        // The Jacobian, a column a searched number: what nudging each one does.
+        // The Jacobian, a column a searched number: what nudging each one does. A number moves
+        // the segments at and below its own as one rigid turn of that segment's frame (the root's
+        // six, every segment), so its column is that turn applied to the aims on them, its own
+        // joint's range, and its own change: the whole body placed again for each number cost
+        // its joints' count times as much.
         jac.clear()
+        let at = body.places(pose)
         for k in 0..n {
-            for i in 0..full {
-                x[i] = 0.0
-            }
-            x[active[k]] = f64(NUDGE)
-            residuals(body, aims, moved(pose, x), start, still, mut rp)
+            let col = jac.len()
             for i in 0..m {
-                jac.push((rp[i] - r[i]) / f64(NUDGE))
+                jac.push(0.0)
+            }
+            let idx = active[k]
+            var moved_by = Frame::identity()
+            var top = 0
+            if idx < 6 {
+                for i in 0..full {
+                    x[i] = 0.0
+                }
+                x[idx] = f64(NUDGE)
+                moved_by = moved(pose, x).root.then(pose.root.inverse())
+            } else {
+                let d = idx - 6
+                top = segment_of[d]
+                let j = body.segments[top].joint
+                var q = body.numbers(pose, top)
+                let i = d - body.first[top]
+                if i == 0 {
+                    q.x += NUDGE
+                } else if i == 1 {
+                    q.y += NUDGE
+                } else {
+                    q.z += NUDGE
+                }
+                moved_by = at[j.parent].then(j.placed(q)).then(at[top].inverse())
+                if range_at[top] != NO_ROW {
+                    let rr = f64(RANGE * max(j.range(q), 0.0))
+                    jac[col + range_at[top]] = (rr - r[range_at[top]]) / f64(NUDGE)
+                }
+                jac[col + still_at + d] = f64(still)
+            }
+            for ai in 0..aims.len() {
+                let a = aims[ai]
+                if idx >= 6 && !body.above(top, a.segment) {
+                    continue
+                }
+                rows.clear()
+                aim_rows(a, moved_by.then(at[a.segment]), mut rows)
+                let o = aim_at[ai]
+                for i in 0..rows.len() {
+                    jac[col + o + i] = (rows[i] - r[o + i]) / f64(NUDGE)
+                }
             }
         }
-        // The normal equations: (Jᵀ J + mu diag) dx = -Jᵀ r.
+        // The normal equations: (Jᵀ J + mu diag) dx = -Jᵀ r. The aims' rows are summed whole;
+        // a joint's range row has its own numbers alone in it, a number's change row that number
+        // alone, so theirs are added where they are (summing every row was most of a step).
         var a: Vec<f64> = Vec::filled(n * n, 0.0)
         var g: Vec<f64> = Vec::filled(n, 0.0)
         for p in 0..n {
             for q in 0..p + 1 {
                 var s = 0.0
-                for i in 0..m {
+                for i in 0..ranges_at {
                     s += jac[p * m + i] * jac[q * m + i]
                 }
                 a[p * n + q] = s
                 a[q * n + p] = s
             }
             var s = 0.0
-            for i in 0..m {
+            for i in 0..ranges_at {
                 s += jac[p * m + i] * r[i]
             }
             g[p] = -s
+        }
+        for p in 0..n {
+            if active[p] < 6 {
+                continue
+            }
+            let d = active[p] - 6
+            let sp = segment_of[d]
+            let st = jac[p * m + still_at + d]
+            a[p * n + p] += st * st
+            g[p] -= st * r[still_at + d]
+            let rr = range_at[sp]
+            if rr == NO_ROW {
+                continue
+            }
+            g[p] -= jac[p * m + rr] * r[rr]
+            for q in 0..n {
+                if active[q] >= 6 && segment_of[active[q] - 6] == sp {
+                    a[p * n + q] += jac[p * m + rr] * jac[q * m + rr]
+                }
+            }
         }
         var improved = false
         for _ in 0..8 {
