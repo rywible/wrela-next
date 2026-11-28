@@ -874,6 +874,15 @@ pub(package) fn finish_pool_draw(
 /// cell beside its face, two of its own cells wide.
 const BRICK_REACH: f32 = 2.0
 
+/// The share of a cut's indices up to which the eye's own list of them is made: a copy of the
+/// share costs about what the eye's pass saves by the rest (M4, 1080p, SCENE 10: walking round
+/// the casters, where the pillars' share is 92% and the stands' 41%, the lists cost the frame
+/// 0.21 ms more than they saved; turning, 1.55 ms less), so a cut nearly all in view is drawn
+/// whole and only counted. And the share past which a list being made is given up: apart, so a
+/// share that stands near one does not make and unmake it frame by frame.
+const SHARE_PAYS: f32 = 0.6
+const SHARE_KEPT: f32 = 0.75
+
 /// How much wider than the eye's own the frustum its share of a cut is held to is (the outline's
 /// watch's margin): room for a frame's subpixel jitters of the eye.
 const EYE_MARGIN: f32 = 1.08
@@ -966,22 +975,35 @@ pub fn cut_share() -> CutShare {
 }
 
 impl CutShare {
-    /// Makes the share of the slots listed in `scratch.draw_slots`: their indices (`meta`'s
-    /// slices of `arena`) copied into its list, which has room for the whole cut's (`room`, its
-    /// sum in `whole`), and its draw written.
-    fn gather(mut self, scratch: mut ExtractScratch, meta: GpuSpan<u32>, arena: GpuSpan<u32>, whole: GpuSpan<u32>, room: u32) {
-        if self.indices.len() != room {
-            self.indices = buffer(room)
+    /// Makes the share of the slots listed in `scratch.draw_slots`: the indices they hold
+    /// summed, and with `copy` those indices (`meta`'s slices of `arena`) copied into its list,
+    /// which has room for the whole cut's (`room`, its sum in `whole`), and its draw written;
+    /// without, the share is only counted (`said`), and the view draws the whole list.
+    fn gather(
+        mut self,
+        scratch: mut ExtractScratch,
+        meta: GpuSpan<u32>,
+        arena: GpuSpan<u32>,
+        whole: GpuSpan<u32>,
+        room: u32,
+        copy: bool,
+    ) {
+        if copy {
+            if self.indices.len() != room {
+                self.indices = buffer(room)
+            }
+            compact_slots(
+                mut scratch,
+                whole: true,
+                meta: meta,
+                arena: arena,
+                cap_indices: room,
+                into: mut self.indices,
+                drawn: mut self.drawn,
+            )
+        } else {
+            sum_slots(mut scratch, whole: true, meta: meta, drawn: mut self.drawn)
         }
-        compact_slots(
-            mut scratch,
-            whole: true,
-            meta: meta,
-            arena: arena,
-            cap_indices: room,
-            into: mut self.indices,
-            drawn: mut self.drawn,
-        )
         dispatch(
             share_draw_args.bind(
                 drawn: self.drawn.items(),
@@ -992,11 +1014,14 @@ impl CutShare {
             ),
             over: 1,
         )
-        self.on = true
+        self.on = copy
+        if self.poll.is_none() {
+            self.poll = Some(read_settled(self.counts.items()))
+        }
     }
 
-    /// The share's indices and the whole cut's, as last read; each asking puts up a read of the
-    /// share as it now is (`MeshSight::extraction_report`).
+    /// The share's indices and the whole cut's, as last read back (each making of the share
+    /// puts up a read at its frame's end).
     pub fn said(mut self) -> vec2u {
         match mut self.poll {
             Some(p) => match p.poll() {
@@ -1011,12 +1036,20 @@ impl CutShare {
             },
             None => {},
         }
-        if self.on && self.poll.is_none() {
-            self.poll = Some(read_settled(self.counts.items()))
-        }
         self.read
     }
+
+    /// Whether copying the share pays, by what it was last read to be: while it is no more than
+    /// `SHARE_PAYS` of the cut (a share kept, till it passes `SHARE_KEPT`), and before any is read.
+    fn pays(mut self) -> bool {
+        let r = self.said()
+        if r.y == 0 {
+            return true
+        }
+        f32(r.x) <= (if self.on { SHARE_KEPT } else { SHARE_PAYS }) * f32(r.y)
+    }
 }
+
 
 /// A pooled mesh's own state (`MeshBatch::pool`): its slots' keys and slices of the index arena,
 /// its hash, its arenas of indices and exact cells (each exact cell's slot beside it), its marks,
@@ -1242,20 +1275,10 @@ pub fn brick_pool() -> BrickPool {
     }
 }
 
-/// The compaction: the indices of the slots listed in `scratch.draw_slots`, each slot's slice of
-/// `arena` (`meta`), copied one after another into `into` (as many as `cap_indices` of them), and
-/// their sum written to `drawn`. A pool's commit's (when its update draws its cut:
-/// `scratch.pool_gate`, else nothing is copied and `drawn` stays), and with `whole` the eye's
-/// share's, which is copied whatever an update said (`MeshBatch::cull_eye`).
-pub(package) fn compact_slots(
-    scratch: mut ExtractScratch,
-    whole: bool,
-    meta: GpuSpan<u32>,
-    arena: GpuSpan<u32>,
-    cap_indices: u32,
-    into: mut GpuBuffer<u32>,
-    drawn: mut GpuBuffer<u32>,
-) {
+/// The compaction's sums: the indices the slots listed in `scratch.draw_slots` hold (`meta`), by
+/// group and scanned (`scratch.compact_group_*`), their total written to `drawn` (when the gate
+/// says, `compact_slots`).
+pub(package) fn sum_slots(scratch: mut ExtractScratch, whole: bool, meta: GpuSpan<u32>, drawn: mut GpuBuffer<u32>) {
     let compact_cap = COMPACT_GROUPS * COMPACT_PER_GROUP
     let gate = if whole { scratch.gate_whole.items() } else { scratch.pool_gate.items() }
     dispatch(
@@ -1278,6 +1301,25 @@ pub(package) fn compact_slots(
         ),
         over: 1,
     )
+}
+
+/// The compaction: the indices of the slots listed in `scratch.draw_slots`, each slot's slice of
+/// `arena` (`meta`), copied one after another into `into` (as many as `cap_indices` of them), and
+/// their sum written to `drawn`. A pool's commit's (when its update draws its cut:
+/// `scratch.pool_gate`, else nothing is copied and `drawn` stays), and with `whole` the eye's
+/// share's, which is copied whatever an update said (`MeshBatch::cull_eye`).
+pub(package) fn compact_slots(
+    scratch: mut ExtractScratch,
+    whole: bool,
+    meta: GpuSpan<u32>,
+    arena: GpuSpan<u32>,
+    cap_indices: u32,
+    into: mut GpuBuffer<u32>,
+    drawn: mut GpuBuffer<u32>,
+) {
+    let compact_cap = COMPACT_GROUPS * COMPACT_PER_GROUP
+    sum_slots(mut scratch, whole: whole, meta: meta, drawn: mut drawn)
+    let gate = if whole { scratch.gate_whole.items() } else { scratch.pool_gate.items() }
     dispatch(
         compact_local_offsets.bind(
             gate: gate,
@@ -1998,9 +2040,11 @@ impl MeshBatch {
         self.pool.rebases.state_hash(mut h)
         self.indices.len().state_hash(mut h)
         let key = h.finish() | 1
-        if self.eye.on && self.eye.key == key {
+        if self.eye.key == key {
             return
         }
+        // (A share last read to be most of the cut is counted and not copied: `CutShare::pays`.)
+        let copy = self.eye.pays()
         label("mesh_eye_cull")
         scratch.draw_slots.clear()
         dispatch(
@@ -2016,7 +2060,14 @@ impl MeshBatch {
             ),
             over: self.pool.cap,
         )
-        self.eye.gather(mut scratch, self.pool.meta.items(), self.pool.indices.items(), self.pool.drawn.items(), self.indices.len())
+        self.eye.gather(
+            mut scratch,
+            self.pool.meta.items(),
+            self.pool.indices.items(),
+            self.pool.drawn.items(),
+            self.indices.len(),
+            copy: copy,
+        )
         self.eye.key = key
     }
 
