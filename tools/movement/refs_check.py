@@ -23,6 +23,7 @@ It prints the share of clips with each fault, by source, and with `--list` each 
 ends 1 if more than 5% of the clips of any source have a fault.
 """
 import json
+import multiprocessing as mp
 import os
 import sys
 
@@ -114,18 +115,21 @@ def held(com, segs, out, rate):
     return worst
 
 
-def main():
-    model, refs = sys.argv[1], sys.argv[2]
-    poses = sys.argv[sys.argv.index("--poses") + 1] if "--poses" in sys.argv else ".movement/poses"
+REFS = None
+
+
+def looked(job):
+    """Of each clip of `job` (the model, the poses' root, the clips' names): its lowest point in
+    its first frame and at its deepest, how long it is held still outside its support (`held`),
+    and its record's `aimed_mm`."""
+    model, poses, names = job
+    h, q = REFS
     m = mujoco.MjModel.from_xml_path(model)
     d = mujoco.MjData(m)
-    h, raw = falls.packed(refs, b"WRFS")
-    q = np.frombuffer(raw, "<f4").reshape(-1, h["nq"])
-    rate = h["rate"]
-    faults, total, rows = {}, {}, []
-    for name, s, n in zip(h["names"], h["starts"], h["lengths"]):
-        src = name.split("/")[0]
-        total[src] = total.get(src, 0) + 1
+    where = {n: (s, l) for n, s, l in zip(h["names"], h["starts"], h["lengths"])}
+    out_rows = []
+    for name in names:
+        s, n = where[name]
         deepest = first_low = 0.0
         com, segs, out = [], [], []
         for f in range(0, n, STEP):
@@ -139,7 +143,7 @@ def main():
             com.append(d.subtree_com[1].copy())
             segs.append(d.xpos[1:].copy())
             out.append(o)
-        ratio = held(np.array(com), np.array(segs), out, rate / STEP)
+        ratio = held(np.array(com), np.array(segs), out, h["rate"] / STEP)
         aimed = -1.0
         rec = os.path.join(poses, "human", f"{name}.json")
         if os.path.exists(rec):
@@ -150,6 +154,28 @@ def main():
             elif by:
                 v = [x for k, x in by.items() if k.endswith(AIMED)]
                 aimed = float(np.mean(v)) if v else -1.0
+        out_rows.append((name, first_low, deepest, ratio, aimed))
+    return out_rows
+
+
+def main():
+    global REFS
+    model, refs = sys.argv[1], sys.argv[2]
+    poses = sys.argv[sys.argv.index("--poses") + 1] if "--poses" in sys.argv else ".movement/poses"
+    h, raw = falls.packed(refs, b"WRFS")
+    REFS = (h, np.frombuffer(raw, "<f4").reshape(-1, h["nq"]))
+    # Each of 8 helpers a share of the clips (forked: the frames shared, not copied): one alone
+    # took 76 min over the whole import's 5.3 million frames.
+    k = 8
+    names = h["names"]
+    with mp.get_context("fork").Pool(k) as pool:
+        parts = pool.map(looked, [(model, poses, names[i::k]) for i in range(k)])
+    seen = {r[0]: r for part in parts for r in part}
+    faults, total, rows = {}, {}, []
+    for name in names:
+        _, first_low, deepest, ratio, aimed = seen[name]
+        src = name.split("/")[0]
+        total[src] = total.get(src, 0) + 1
         mine = []
         if first_low < -0.01 or deepest < -0.03:
             mine.append("in the floor")

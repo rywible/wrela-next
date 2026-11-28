@@ -1082,6 +1082,11 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   78.2% and 48.3%. `b14`, 800 updates more on them: 74.3% and 41.4%, its segments 56 mm from
   their clip's where they were 65 (each count a few of 101 and 29 clips: the benchmark is too
   small to tell such changes apart; the whole set next).
+- The whole import again with each repair (2026-11-28: 2,669 clips, none failed, in 5.3 h on 10
+  helpers, the fit 1.75 times as fast as it was): the export keeps 2,062 (505 held up by what
+  the simulator has not, or fitted far from their capture), packed at 60 a second on the spline
+  2,061 clips, 49.0 h; the clips' check finds no fault in any (100STYLE 716, ACCAD 200, CeTI
+  1,145), where it found one in 11.8, 41.6 and 9.3% of each source's that morning.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
