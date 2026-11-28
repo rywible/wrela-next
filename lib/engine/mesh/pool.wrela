@@ -22,7 +22,12 @@
 
 use matter::substance::Substance
 use mesh::dc::{lane_slice, mark_first, prep_chunk, prep_slices, prep_super_sub}
-use mesh::extract::{ChunkMesh, EXTRACT_INDIRECT, ExtractScratch, MeshBatch, TRI_WORDS, bucket_bricks, cull_cut, cull_plan, zero_u32_buf}
+use mesh::extract::{ChunkMesh, EXTRACT_INDIRECT, ExtractScratch, MeshBatch, bucket_bricks, cull_cut, cull_plan, zero_u32_buf}
+use mesh::grid::{
+    POOL_TRI_WORDS, TRI_ACTIVE, TRI_POOL_INDICES, TRI_POOL_EXACT, TRI_COMMIT, TRI_CREASES_LEFT, TRI_CUT,
+    TRI_EXACT, TRI_HITS, TRI_MISSES, TRI_OPAQUE, TRI_OVERFLOW, TRI_SEAMS, TRI_SEAMS_LEFT,
+    TRI_SLOTS, TRI_TRANS, TRI_UNLOCAL, TRI_VERTS, TRI_VOID, TRI_WORDS,
+}
 use mesh::grid::{
     ActiveBrick, BRICK, CAP_EXACT_MAX, CHUNK_BRICKS, CUT_BRICKS, ExactCell, GridSpec, MeshVertex, NONE,
     OVERFLOW_BRICKS, OVERFLOW_CREASES, OVERFLOW_CUT, OVERFLOW_EXACT, OVERFLOW_INDICES, OVERFLOW_THIN,
@@ -349,7 +354,7 @@ pub(package) fn pool_decide(
     }
     gate.store(i: GATE_EXACT, value: if commit == GATE_NONE { exact_base[0] } else { 0 })
     slot_base.store(i: 0, value: used)
-    for k in 1..16 {
+    for k in 1..POOL_TRI_WORDS {
         tri_count.store(i: k, value: 0)
     }
 }
@@ -490,7 +495,7 @@ pub(package) fn pool_void(
     if verts_count[0] > cap_verts {
         why |= VOID_VERTS
     }
-    if pool_tri_count.load(i: 0) > cap_pool_indices {
+    if pool_tri_count.load(i: TRI_OPAQUE) > cap_pool_indices {
         why |= VOID_INDICES
     }
     if exact_count[0] > cap_pool_exact {
@@ -515,7 +520,7 @@ pub(package) fn pool_void(
     counts.store(i: COUNT_NOW + COUNT_QUADS, value: counts.load(i: COUNT_QUADS))
     counts.store(i: COUNT_NOW + COUNT_THIN, value: counts.load(i: COUNT_THIN))
     counts.store(i: COUNT_NOW + COUNT_EXACT, value: marks[MARK_EXACT])
-    pool_tri_count.store(i: 0, value: marks[MARK_IDX])
+    pool_tri_count.store(i: TRI_OPAQUE, value: marks[MARK_IDX])
 }
 
 /// The slots, the index arena and the exact arena taken once the misses are meshed.
@@ -530,7 +535,7 @@ pub(package) fn save_pool_marks(
 ) {
     let _ = id
     marks.store(i: MARK_SLOTS, value: marks.load(i: MARK_SLOTS) + gate[GATE_MISSES])
-    marks.store(i: MARK_IDX, value: tri_count[0])
+    marks.store(i: MARK_IDX, value: tri_count[TRI_OPAQUE])
     marks.store(i: MARK_EXACT, value: exact_count[0])
 }
 
@@ -761,9 +766,8 @@ pub(package) fn compact_pool_exact(
     }
 }
 
-/// The draw's arguments and the readback's counts once an update is done (`tri_count`'s words as
-/// `extract::finish_draw`'s, and `[10]` hits, `[11]` misses, `[14]` slots taken, `[15]` the index
-/// arena's cursor, `[17]` the update's commit, `[18]` the exact arena's cells). An update that
+/// The draw's arguments and the readback's counts once an update is done (`tri_count`'s words,
+/// `grid::TRI_*`: `emit::finish_draw`'s and the pool's own). An update that
 /// draws nothing new leaves every draw as it was and reads back the drawn cut's counts, late
 /// (`OVERFLOW_BRICKS`).
 @strict
@@ -790,29 +794,29 @@ pub(package) fn finish_pool_draw(
     id: GlobalId,
 ) {
     let commit = gate[GATE_COMMIT]
-    tri_count.store(i: 10, value: stats[0])
-    tri_count.store(i: 11, value: stats[1])
-    tri_count.store(i: 14, value: marks.load(i: MARK_SLOTS))
-    tri_count.store(i: 15, value: pool_tri_count[0])
-    tri_count.store(i: 17, value: commit)
-    tri_count.store(i: 18, value: marks.load(i: MARK_EXACT))
-    tri_count.store(i: 19, value: gate[GATE_VOID])
+    tri_count.store(i: TRI_HITS, value: stats[0])
+    tri_count.store(i: TRI_MISSES, value: stats[1])
+    tri_count.store(i: TRI_SLOTS, value: marks.load(i: MARK_SLOTS))
+    tri_count.store(i: TRI_POOL_INDICES, value: pool_tri_count[TRI_OPAQUE])
+    tri_count.store(i: TRI_COMMIT, value: commit)
+    tri_count.store(i: TRI_POOL_EXACT, value: marks.load(i: MARK_EXACT))
+    tri_count.store(i: TRI_VOID, value: gate[GATE_VOID])
     if commit == GATE_NONE {
-        tri_count.store(i: 0, value: marks.load(i: MARK_DRAWN_IDX))
-        tri_count.store(i: 2, value: marks.load(i: MARK_DRAWN_ACTIVE))
-        tri_count.store(i: 3, value: marks.load(i: MARK_DRAWN_VERTS))
-        tri_count.store(i: 7, value: OVERFLOW_BRICKS)
-        tri_count.store(i: 8, value: marks.load(i: MARK_DRAWN_EXACT))
-        tri_count.store(i: 12, value: marks.load(i: MARK_DRAWN_SEAM_CELLS))
+        tri_count.store(i: TRI_OPAQUE, value: marks.load(i: MARK_DRAWN_IDX))
+        tri_count.store(i: TRI_ACTIVE, value: marks.load(i: MARK_DRAWN_ACTIVE))
+        tri_count.store(i: TRI_VERTS, value: marks.load(i: MARK_DRAWN_VERTS))
+        tri_count.store(i: TRI_OVERFLOW, value: OVERFLOW_BRICKS)
+        tri_count.store(i: TRI_EXACT, value: marks.load(i: MARK_DRAWN_EXACT))
+        tri_count.store(i: TRI_SEAMS, value: marks.load(i: MARK_DRAWN_SEAM_CELLS))
         return
     }
     let raw_idx = drawn[0]
     let n = min(raw_idx, cap_indices)
     args.set(id, DrawIndexedArgs { indices: n, instances: if n > 0 { 1 } else { 0 }, first_index: 0, base_vertex: 0, first_instance: 0 })
-    let raw_trans = tri_count.load(i: 1)
+    let raw_trans = tri_count.load(i: TRI_TRANS)
     let nt = min(raw_trans, cap_trans)
     trans_args.set(id, DrawIndexedArgs { indices: nt, instances: if nt > 0 { 1 } else { 0 }, first_index: 0, base_vertex: 0, first_instance: 0 })
-    let raw_cut = tri_count.load(i: 6)
+    let raw_cut = tri_count.load(i: TRI_CUT)
     let nc = min(raw_cut, cap_trans)
     cut_args.set(id, DrawIndexedArgs { indices: nc, instances: if nc > 0 { 1 } else { 0 }, first_index: 0, base_vertex: 0, first_instance: 0 })
     let raw_ex = exact_count[0]
@@ -822,38 +826,38 @@ pub(package) fn finish_pool_draw(
     if raw_cut > cap_trans {
         ovf |= OVERFLOW_CUT
     }
-    if raw_idx > cap_indices || pool_tri_count[0] > cap_pool_indices {
+    if raw_idx > cap_indices || pool_tri_count[TRI_OPAQUE] > cap_pool_indices {
         ovf |= OVERFLOW_INDICES
     }
     if raw_trans > cap_trans {
         ovf |= OVERFLOW_TRANS
     }
-    if tri_count.load(i: 5) > 0 {
+    if tri_count.load(i: TRI_CREASES_LEFT) > 0 {
         ovf |= OVERFLOW_CREASES
     }
     if (cap_exact > 0 && raw_ex > cap_exact) || marks.load(i: MARK_EXACT) > cap_pool_exact {
         ovf |= OVERFLOW_EXACT
     }
-    if tri_count.load(i: 9) > 0 {
+    if tri_count.load(i: TRI_SEAMS_LEFT) > 0 {
         ovf |= OVERFLOW_THIN
     }
-    if tri_count.load(i: 13) > 0 || pool_tri_count[13] > 0 {
+    if tri_count.load(i: TRI_UNLOCAL) > 0 || pool_tri_count[TRI_UNLOCAL] > 0 {
         ovf |= OVERFLOW_UNLOCAL
     }
     // A cold pool drawn with less than its whole cut is late, and is updated again.
     if commit == GATE_COLD && stats[1] > gate[GATE_MISSES] {
         ovf |= OVERFLOW_BRICKS
     }
-    tri_count.store(i: 0, value: raw_idx)
-    tri_count.store(i: 2, value: active_count[0])
-    tri_count.store(i: 3, value: verts_count[0])
-    tri_count.store(i: 7, value: ovf)
-    tri_count.store(i: 8, value: raw_ex)
+    tri_count.store(i: TRI_OPAQUE, value: raw_idx)
+    tri_count.store(i: TRI_ACTIVE, value: active_count[0])
+    tri_count.store(i: TRI_VERTS, value: verts_count[0])
+    tri_count.store(i: TRI_OVERFLOW, value: ovf)
+    tri_count.store(i: TRI_EXACT, value: raw_ex)
     marks.store(i: MARK_DRAWN_IDX, value: raw_idx)
     marks.store(i: MARK_DRAWN_ACTIVE, value: active_count[0])
     marks.store(i: MARK_DRAWN_VERTS, value: verts_count[0])
     marks.store(i: MARK_DRAWN_EXACT, value: raw_ex)
-    marks.store(i: MARK_DRAWN_SEAM_CELLS, value: tri_count.load(i: 12))
+    marks.store(i: MARK_DRAWN_SEAM_CELLS, value: tri_count.load(i: TRI_SEAMS))
 }
 
 // ---- the eye's share of the drawn cut -----------------------------------------------------------
@@ -1247,7 +1251,7 @@ pub fn brick_pool() -> BrickPool {
         keys: buffer(4),
         meta: buffer(POOL_META_WORDS),
         indices: buffer(6),
-        tri_count: buffer(16),
+        tri_count: buffer(POOL_TRI_WORDS),
         marks: buffer(POOL_MARK_WORDS),
         slot_base: buffer_of([0]),
         drawn: buffer_of([0]),
@@ -1435,7 +1439,7 @@ impl MeshBatch {
         c: Vec<u32>,
         gpu_ovf: u32,
     ) {
-        let commit = c[17]
+        let commit = c[TRI_COMMIT]
         // Counts no update of the pool wrote (no update says commit 0: the batch's last
         // extraction in place, read once it was a pool) say nothing of its cut. (Taken as a cut
         // that kept nothing, they put a study's book's share of its candidates at 0.0000039, its
@@ -1447,7 +1451,7 @@ impl MeshBatch {
         }
         // (`GATE_NONE`: the test was of 0, which no update says, and no pool was ever found
         // jammed.)
-        self.pool.jammed = commit == GATE_NONE && c[14] >= self.pool.cap
+        self.pool.jammed = commit == GATE_NONE && c[TRI_SLOTS] >= self.pool.cap
         // An update that freed all it could by age (it rebased) and still drew nothing new, every
         // slot taken: the drawn cut and the new one do not fit together, however the rest is
         // freed (a cut to an eye that shares little with the last: the stack's two cuts of 36,000
@@ -1459,7 +1463,7 @@ impl MeshBatch {
         // A voided update (`pool_void`): room is made for its misses before they are meshed again,
         // by freeing slots by age where there are any to free, else by a larger arena of vertices
         // (a rebase's too), else (the indices' or exact cells' arenas, at their most) by emptying.
-        let why = c[19]
+        let why = c[TRI_VOID]
         if why != 0 {
             self.pool.voids += 1
             // (Asked of each update till one is read voided: not every update is read.)
@@ -1477,19 +1481,19 @@ impl MeshBatch {
                 }
             }
         }
-        self.pool.cut_kept = c[10] + c[11]
-        self.pool.hits += c[10]
-        self.pool.misses += c[11]
+        self.pool.cut_kept = c[TRI_HITS] + c[TRI_MISSES]
+        self.pool.hits += c[TRI_HITS]
+        self.pool.misses += c[TRI_MISSES]
         var recent: Vec<u32> = Vec::new()
         let from = if self.pool.recent_misses.len() >= POOL_PENDING { 1 } else { 0 }
         for k in from..self.pool.recent_misses.len() {
             recent.push(self.pool.recent_misses[k])
         }
-        recent.push(c[11])
+        recent.push(c[TRI_MISSES])
         self.pool.recent_misses = take recent
-        self.pool.used_slots = c[14]
-        self.pool.used_idx = c[15]
-        self.pool.used_exact = c[18]
+        self.pool.used_slots = c[TRI_SLOTS]
+        self.pool.used_idx = c[TRI_POOL_INDICES]
+        self.pool.used_exact = c[TRI_POOL_EXACT]
         if commit == GATE_NONE {
             self.pool.held = Vec::new()
         } else if (gpu_ovf & OVERFLOW_BRICKS) == 0 {
@@ -2282,7 +2286,7 @@ impl MeshBatch {
             }
             dispatch(reset_pool_hash.bind(hash_slots: self.pool.hash.items_mut()), over: self.pool.hash_cap)
             write(mut self.pool.marks, 0, Vec::filled(POOL_MARK_WORDS, 0))
-            write(mut self.pool.tri_count, 0, Vec::filled(16, 0))
+            write(mut self.pool.tri_count, 0, Vec::filled(POOL_TRI_WORDS, 0))
             write(mut self.pool.slot_base, 0, [0])
             self.verts.clear()
             self.pool.exact.clear()
@@ -3079,7 +3083,7 @@ pub(package) fn rebase_marks(
     marks.store(i: MARK_SLOTS, value: totals[0])
     marks.store(i: MARK_IDX, value: totals[1])
     marks.store(i: MARK_EXACT, value: exact_count[0])
-    tri_count.store(i: 0, value: totals[1])
+    tri_count.store(i: TRI_OPAQUE, value: totals[1])
     gate.store(i: GATE_COMMIT, value: GATE_WHOLE)
     gate.store(i: GATE_MISSES, value: 0)
     gate.store(i: GATE_EXACT, value: 0)

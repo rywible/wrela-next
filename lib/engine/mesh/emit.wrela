@@ -13,6 +13,10 @@ use mesh::proof::{
     LocalProof, QuadCover, prove_quad_local, prove_tri_local, quad_cover, transmissive_cover,
 }
 use mesh::grid::{
+    TRI_ACTIVE, TRI_CREASES_LEFT, TRI_CUT, TRI_EXACT, TRI_OPAQUE, TRI_OVERFLOW, TRI_SEAMS,
+    TRI_SEAMS_LEFT, TRI_TRANS, TRI_UNLOCAL, TRI_VERTS,
+}
+use mesh::grid::{
     ActiveBrick, BRICK, BrickBound, CAP_SEAM, CAP_SURF, CERT_SLICE, CORNERS_BRICK, EDGES_BRICK, cell_live,
     ExactCell, GridSpec, MOST_INDICES_PER_BRICK, MeshVertex, NONE, OVERFLOW_CREASES, OVERFLOW_CUT,
     OVERFLOW_EXACT, OVERFLOW_INDICES, OVERFLOW_SEAMS, OVERFLOW_THIN, OVERFLOW_TRANS, OVERFLOW_UNLOCAL,
@@ -220,12 +224,12 @@ fn emit_quad_brick(
     }
     match proven {
         Some(local) => {
-            let at = tri_count.add(i: 1, value: 6)
+            let at = tri_count.add(i: TRI_TRANS, value: 6)
             if at + 6 <= cap_trans {
                 store_quad(mut trans_indices, at, q0, q1, q2, q3, split13: split13, local: local)
             }
             if !(t0 && t1 && t2 && t3) {
-                let ac = tri_count.add(i: 6, value: 6)
+                let ac = tri_count.add(i: TRI_CUT, value: 6)
                 if ac + 6 <= cap_trans {
                     store_quad(mut cut_indices, ac, q0, q1, q2, q3, split13: split13, local: local)
                 }
@@ -239,10 +243,10 @@ fn emit_quad_brick(
     }
 }
 
-/// Counts in `tri_count[13]` a quad or triangle refused for not being local (`LocalProof`), for
+/// Counts in `tri_count[TRI_UNLOCAL]` a quad or triangle refused for not being local (`LocalProof`), for
 /// `OVERFLOW_UNLOCAL`: an index gone astray, drawn as nothing, which the audit fails on.
 fn refuse_unlocal(tri_count: mut Atomics<u32>) {
-    let _ = tri_count.add(i: 13, value: 1)
+    let _ = tri_count.add(i: TRI_UNLOCAL, value: 1)
 }
 
 /// Zeroes per-brick opaque index counts and scatter cursors for the current chunk.
@@ -336,7 +340,7 @@ fn scan_brick_groups(
 }
 
 /// Pass 3b-1b: Exclusive prefix sum over the 64 group totals + ONE atomic reservation in
-/// `tri_count[0]` (~2 µs).
+/// `tri_count[TRI_OPAQUE]` (~2 µs).
 @strict
 @compute(1)
 fn scan_group_sums(
@@ -350,8 +354,8 @@ fn scan_group_sums(
     for g in 0..64 {
         total_sum += group_sums[g]
     }
-    let base = if total_sum > 0 { tri_count.add(i: 0, value: total_sum) } else {
-        tri_count.load(i: 0)
+    let base = if total_sum > 0 { tri_count.add(i: TRI_OPAQUE, value: total_sum) } else {
+        tri_count.load(i: TRI_OPAQUE)
     }
     var rel: u32 = 0
     for g in 0..64 {
@@ -392,7 +396,7 @@ fn scan_brick_local(
 }
 
 /// 64-way parallel 2-level exclusive prefix sum over `brick_idx_counts[0..chunk_n]`, reserving
-/// contiguous opaque index ranges in `tri_count[0]` (~6 µs per 1024-brick chunk).
+/// contiguous opaque index ranges in `tri_count[TRI_OPAQUE]` (~6 µs per 1024-brick chunk).
 pub(package) fn scan_chunk_offsets(
     active_count: GpuSpan<u32>,
     brick_idx_counts: GpuSpan<u32>,
@@ -757,7 +761,7 @@ pub(package) fn box_cells(
     }
 }
 
-/// Notes in `tri_count[12]` a batch's seam cells (`seam_slices`), and counts in `tri_count[9]` those
+/// Notes in `tri_count[TRI_SEAMS]` a batch's seam cells (`seam_slices`), and counts in `tri_count[TRI_SEAMS_LEFT]` those
 /// past what its seam slices take (`OVERFLOW_THIN`: they were neither solved nor boxed).
 @strict
 @compute(1)
@@ -768,9 +772,9 @@ pub(package) fn note_seams(
     id: GlobalId,
 ) {
     if id.x == 0 {
-        let _ = tri_count.max(i: 12, value: seam_count[0])
+        let _ = tri_count.max(i: TRI_SEAMS, value: seam_count[0])
         if seam_count[0] > tested {
-            let _ = tri_count.add(i: 9, value: seam_count[0] - tested)
+            let _ = tri_count.add(i: TRI_SEAMS_LEFT, value: seam_count[0] - tested)
         }
     }
 }
@@ -818,12 +822,12 @@ fn emit_single_tri(
             store_tri(mut indices, dst, a, b, c, local: local)
         }
     } else {
-        let at = tri_count.add(i: 1, value: 3)
+        let at = tri_count.add(i: TRI_TRANS, value: 3)
         if at + 3 <= cap_trans {
             store_tri(mut trans_indices, at, a, b, c, local: local)
         }
         if !(ta && tb && tc) {
-            let ac = tri_count.add(i: 6, value: 3)
+            let ac = tri_count.add(i: TRI_CUT, value: 3)
             if ac + 3 <= cap_trans {
                 store_tri(mut cut_indices, ac, a, b, c, local: local)
             }
@@ -905,12 +909,12 @@ fn emit_seam_quad(
                 store_quad(mut indices, dst, q0, q1, q2, q3, split13: s13, local: local)
             }
         } else {
-            let at = tri_count.add(i: 1, value: 6)
+            let at = tri_count.add(i: TRI_TRANS, value: 6)
             if at + 6 <= cap_trans {
                 store_quad(mut trans_indices, at, q0, q1, q2, q3, split13: s13, local: local)
             }
             if !(t0 && t1 && t2 && t3) {
-                let ac = tri_count.add(i: 6, value: 6)
+                let ac = tri_count.add(i: TRI_CUT, value: 6)
                 if ac + 6 <= cap_trans {
                     store_quad(mut cut_indices, ac, q0, q1, q2, q3, split13: s13, local: local)
                 }
@@ -1724,10 +1728,10 @@ pub(package) fn finish_seam_tris(
     )
 }
 
-/// Pass 4: Writes the final `DrawIndexedArgs` for opaque (`tri_count[0]`: every brick's slice,
-/// a 2:1 seam's stitch among them), transmissive (`tri_count[1]`), cut-out (`tri_count[6]`),
-/// and records the active bricks, vertices pushed (`tri_count[2]`, `[3]`, counted past capacity
-/// too), and sticky `OVERFLOW_*` bitflags (`tri_count[7]`) so one deferred readback
+/// Pass 4: Writes the final `DrawIndexedArgs` for opaque (`tri_count[TRI_OPAQUE]`: every brick's slice,
+/// a 2:1 seam's stitch among them), transmissive (`tri_count[TRI_TRANS]`), cut-out (`tri_count[TRI_CUT]`),
+/// and records the active bricks, vertices pushed (`tri_count[TRI_ACTIVE]`, `[3]`, counted past capacity
+/// too), and sticky `OVERFLOW_*` bitflags (`tri_count[TRI_OVERFLOW]`) so one deferred readback
 /// (`MeshBatch::finish_poll`) learns what was drawn and which capacity overflowed.
 @strict
 @compute(1)
@@ -1749,7 +1753,7 @@ pub(package) fn finish_draw(
     exact_args: mut One<DrawIndexedArgs>,
     id: GlobalId,
 ) {
-    let raw_idx = tri_count.load(i: 0)
+    let raw_idx = tri_count.load(i: TRI_OPAQUE)
     let n = min(raw_idx, cap_indices)
     args.set(id, DrawIndexedArgs {
         indices: n,
@@ -1758,7 +1762,7 @@ pub(package) fn finish_draw(
         base_vertex: 0,
         first_instance: 0,
     })
-    let raw_trans = tri_count.load(i: 1)
+    let raw_trans = tri_count.load(i: TRI_TRANS)
     let nt = min(raw_trans, cap_trans)
     trans_args.set(id, DrawIndexedArgs {
         indices: nt,
@@ -1767,7 +1771,7 @@ pub(package) fn finish_draw(
         base_vertex: 0,
         first_instance: 0,
     })
-    let raw_cut = tri_count.load(i: 6)
+    let raw_cut = tri_count.load(i: TRI_CUT)
     let nc = min(raw_cut, cap_trans)
     cut_args.set(id, DrawIndexedArgs {
         indices: nc,
@@ -1798,26 +1802,26 @@ pub(package) fn finish_draw(
     if raw_trans > cap_trans {
         ovf |= OVERFLOW_TRANS
     }
-    if tri_count.load(i: 5) > 0 {
+    if tri_count.load(i: TRI_CREASES_LEFT) > 0 {
         ovf |= OVERFLOW_CREASES
     }
     if cap_exact > 0 && raw_ex > cap_exact {
         ovf |= OVERFLOW_EXACT
     }
-    if tri_count.load(i: 9) > 0 {
+    if tri_count.load(i: TRI_SEAMS_LEFT) > 0 {
         ovf |= OVERFLOW_THIN
     }
-    if tri_count.load(i: 13) > 0 {
+    if tri_count.load(i: TRI_UNLOCAL) > 0 {
         ovf |= OVERFLOW_UNLOCAL
     }
-    tri_count.store(i: 2, value: active_count[0])
-    tri_count.store(i: 3, value: vert_count[0])
-    tri_count.store(i: 7, value: ovf)
-    tri_count.store(i: 8, value: raw_ex)
+    tri_count.store(i: TRI_ACTIVE, value: active_count[0])
+    tri_count.store(i: TRI_VERTS, value: vert_count[0])
+    tri_count.store(i: TRI_OVERFLOW, value: ovf)
+    tri_count.store(i: TRI_EXACT, value: raw_ex)
 }
 
 /// After a patch (`try_patch_dirty`) appended exact cells: the exact draw's instances, its count
-/// for the readback (`tri_count[8]`), and `OVERFLOW_EXACT` past its capacity.
+/// for the readback (`tri_count[TRI_EXACT]`), and `OVERFLOW_EXACT` past its capacity.
 @strict
 @compute(64)
 pub(package) fn set_exact_args(
@@ -1836,7 +1840,7 @@ pub(package) fn set_exact_args(
         base_vertex: 0,
         first_instance: 0,
     })
-    tri_count.store(i: 8, value: raw)
+    tri_count.store(i: TRI_EXACT, value: raw)
     if raw > cap_exact {
         let _ = tri_count.or(i: 7, value: OVERFLOW_EXACT)
     }
@@ -1858,7 +1862,7 @@ pub(package) fn finish_draw_patch(
     cut_args: mut One<DrawIndexedArgs>,
     id: GlobalId,
 ) {
-    let n = min(tri_count.load(i: 0), cap_indices)
+    let n = min(tri_count.load(i: TRI_OPAQUE), cap_indices)
     args.set(id, DrawIndexedArgs {
         indices: n,
         instances: if n > 0 { inst_count } else { 0 },
@@ -1866,7 +1870,7 @@ pub(package) fn finish_draw_patch(
         base_vertex: 0,
         first_instance: 0,
     })
-    let nt = min(tri_count.load(i: 1), cap_trans)
+    let nt = min(tri_count.load(i: TRI_TRANS), cap_trans)
     trans_args.set(id, DrawIndexedArgs {
         indices: nt,
         instances: if nt > 0 { inst_count } else { 0 },
@@ -1874,7 +1878,7 @@ pub(package) fn finish_draw_patch(
         base_vertex: 0,
         first_instance: 0,
     })
-    let nc = min(tri_count.load(i: 6), cap_trans)
+    let nc = min(tri_count.load(i: TRI_CUT), cap_trans)
     cut_args.set(id, DrawIndexedArgs {
         indices: nc,
         instances: if nc > 0 { inst_count } else { 0 },
@@ -1882,8 +1886,8 @@ pub(package) fn finish_draw_patch(
         base_vertex: 0,
         first_instance: 0,
     })
-    tri_count.store(i: 2, value: dst_base + patch_active_count[0])
-    tri_count.store(i: 3, value: vert_count[0])
+    tri_count.store(i: TRI_ACTIVE, value: dst_base + patch_active_count[0])
+    tri_count.store(i: TRI_VERTS, value: vert_count[0])
 }
 
 /// Updates the instance count of a cached rigid-instanced batch's indirect draw args when visible
@@ -1900,7 +1904,7 @@ pub(package) fn set_instances(
     cut_args: mut One<DrawIndexedArgs>,
     id: GlobalId,
 ) {
-    let n = min(tri_count[0], cap_indices)
+    let n = min(tri_count[TRI_OPAQUE], cap_indices)
     args.set(id, DrawIndexedArgs {
         indices: n,
         instances: if n > 0 { inst_count } else { 0 },
@@ -1908,7 +1912,7 @@ pub(package) fn set_instances(
         base_vertex: 0,
         first_instance: 0,
     })
-    let nt = min(tri_count[1], cap_trans)
+    let nt = min(tri_count[TRI_TRANS], cap_trans)
     trans_args.set(id, DrawIndexedArgs {
         indices: nt,
         instances: if nt > 0 { inst_count } else { 0 },
@@ -1916,7 +1920,7 @@ pub(package) fn set_instances(
         base_vertex: 0,
         first_instance: 0,
     })
-    let nc = min(tri_count[6], cap_trans)
+    let nc = min(tri_count[TRI_CUT], cap_trans)
     cut_args.set(id, DrawIndexedArgs {
         indices: nc,
         instances: if nc > 0 { inst_count } else { 0 },
