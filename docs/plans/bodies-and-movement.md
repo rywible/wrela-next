@@ -412,6 +412,8 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-28 | `b10` (L4): the benchmark at 60 frames a second: b9's weights, 400 updates, the servos damping toward the clip's speed, the joints' speeds as DeepMimic's, stopped by a signal | 1.35 |
 | 2026-11-28 | `b11` (L4): the benchmark at 60 frames a second, the servos damping 0.4 s of strength toward the clip's speed: b10's weights, 400 updates, stopped by a signal | 1.06 |
 | 2026-11-28 | `b12` (L4): the benchmark from scratch, every fix of the night: 60 frames a second, servos damping 0.3 s of strength, the muscles' activation (30 ms), the actions smooth (10, 10), the joints' speeds as DeepMimic's, the ball joints held to their cones, 2000 updates, done | 7.81 |
+| 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped | 0.57 |
+| 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped by a signal | 0.57 |
 
 #### A new machine
 

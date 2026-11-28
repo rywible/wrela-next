@@ -59,19 +59,50 @@ def longest_clean_span(data, rate, max_root_speed, max_joint_speed, max_start_ac
     return best_a, best_b
 
 
+def spline_second(y):
+    """The second differences (per frame squared) at each frame of a natural cubic spline through
+    the rows of `y` (frames by columns), frames one apart: the tridiagonal system (1, 4, 1) of its
+    inner frames, by Thomas's elimination, its ends' 0."""
+    n = y.shape[0]
+    m = np.zeros_like(y)
+    if n < 3:
+        return m
+    d = 6.0 * (y[2:] - 2.0 * y[1:-1] + y[:-2])
+    k = n - 2
+    c = np.zeros(k)
+    e = d.copy()
+    c[0] = 1.0 / 4.0
+    e[0] = d[0] / 4.0
+    for i in range(1, k):
+        w = 4.0 - c[i - 1]
+        c[i] = 1.0 / w
+        e[i] = (d[i] - e[i - 1]) / w
+    for i in range(k - 2, -1, -1):
+        e[i] = e[i] - c[i] * e[i + 1]
+    m[1:-1] = e
+    return m
+
+
 def resampled(q, rate, to):
-    """A clip's qpos at `to` frames a second from `rate`: the places and the joints' numbers
-    linearly, the root's turn on the sphere (normalised, its sign kept from frame to frame)."""
+    """A clip's qpos at `to` frames a second from `rate`: each number on a natural cubic spline
+    through its frames (the root's turn's four, their sign kept from frame to frame, normalised
+    after). Linearly, until 2026-11-28, each number's speed stepped at each frame of `rate` and its
+    acceleration was twice the clip's there and 0 between (at 60 from 30 a second): a run's turn
+    asked for 1.6 times its weight in grip of the floor, and the tracker was rewarded on speeds
+    that stepped 30 times a second."""
     n = q.shape[0]
+    q = q.astype(np.float64).copy()
+    for f in range(1, n):
+        if np.dot(q[f, 3:7], q[f - 1, 3:7]) < 0:
+            q[f, 3:7] *= -1.0
     t = np.arange(0.0, (n - 1) / rate + 1e-9, 1.0 / to) * rate
     i = np.minimum(np.floor(t).astype(int), n - 2)
     u = (t - i)[:, None]
+    m = spline_second(q)
     a, b = q[i], q[i + 1]
-    out = a + (b - a) * u
-    qa, qb = a[:, 3:7], b[:, 3:7].copy()
-    qb[(qa * qb).sum(-1) < 0] *= -1.0
-    r = qa * (1 - u) + qb * u
-    out[:, 3:7] = r / np.linalg.norm(r, axis=-1, keepdims=True)
+    ma, mb = m[i], m[i + 1]
+    out = a * (1 - u) + b * u + ((1 - u) ** 3 - (1 - u)) * ma / 6.0 + (u ** 3 - u) * mb / 6.0
+    out[:, 3:7] /= np.linalg.norm(out[:, 3:7], axis=-1, keepdims=True)
     return out.astype(np.float32)
 
 
@@ -138,4 +169,5 @@ def main():
           f"{total} frames ({total / rate / 3600:.2f} h), {os.path.getsize(a.o) / 1e6:.1f} MB")
 
 
-main()
+if __name__ == "__main__":
+    main()
