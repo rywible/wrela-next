@@ -1117,6 +1117,10 @@ pub struct BrickPool {
     /// Of those, the ones for buffers grown (the rest for a pool jammed), and the updates made and
     /// the chunks of misses they dispatched for.
     pub colds_grown: u32,
+    /// What the last such cold start found (`run_pool_update`), for a report: whether the pool
+    /// was jammed, stuck and spoiled (bits 0, 1, 2), the slots it held, the drawn cut's bricks as
+    /// last read, and the bricks the new cut was expected to keep.
+    pub cold_last: vec4u,
     pub updates: u32,
     pub chunks: u32,
     /// Whether the last update read drew nothing new with every slot taken: if the drawn cut leaves
@@ -1272,6 +1276,7 @@ pub fn brick_pool() -> BrickPool {
         colds: 0,
         cold_dropped: 0,
         colds_grown: 0,
+        cold_last: vec4u(0, 0, 0, 0),
         updates: 0,
         chunks: 0,
         rebase_next: false,
@@ -2264,6 +2269,8 @@ impl MeshBatch {
             self.budget_short = true
             return
         }
+        let found = (if self.pool.jammed { 1 } else { 0 }) | (if self.pool.stuck { 2 } else { 0 }) |
+            (if self.pool.spoiled { 4 } else { 0 })
         self.pool.jammed = false
         self.pool.stuck = false
         self.pool.spoiled = false
@@ -2295,6 +2302,7 @@ impl MeshBatch {
                 self.pool.origin == scratch.origin0 && self.pool.shift == scratch.lattice {
                 self.pool.colds += 1
                 self.pool.cold_dropped += self.pool.used_slots
+                self.pool.cold_last = vec4u(found, self.pool.used_slots, self.active_hint, this_cut)
                 if reallocated {
                     self.pool.colds_grown += 1
                 }
