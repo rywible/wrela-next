@@ -141,6 +141,92 @@ enclosures have no slope to certify with.
    costs 2.2 ms a frame on SCENE 10 VIEW 4: each frame it asks the field for the parts live in
    every failed cell again.
 
+### 2. Air from points (`Theory/Air/`)
+
+The question, from the pass tables at `aec82c0` (M4, 1080p, each pass alone): the exact cells'
+rays are the frame on the scenes of made things. SCENE 13 walking (VIEW 3): `mesh_exact` 39.3 ms
+and `mesh_sun_exact` 6.5 of a span near 69; SCENE 14: 8.6 and 3.3; SCENE 13 still: 3.7 and 1.7.
+The table's batch carries 65,974 exact cells a frame on SCENE 13 VIEW 3: 11,837 from its
+extraction, 21,686 from outline certificates that failed, 5,645 from cells beside the outline and
+26,806 from kept thin cells. Can those cells be proven without an enclosure?
+
+| Theorem | It says | State |
+| --- | --- | --- |
+| `Ball.air_ball`, `solid_ball` | A point where the field reads `v` has no surface within `v / L`, `L` the field's bound. No enclosure | Proven |
+| `Ball.hull_in_ball`, `copy_is_air` | A ball that holds a triangle's corners holds the triangle: one point proves a whole copy of a mesh's triangle air | Proven |
+| `Ball.far_corner`, `held_from_afar` | Asked from `H` above the mesh, a true distance's ball holds a copy `δ` above it out to `√(2Hδ - δ²)`, where asked on the copy it holds `δ` | Proven |
+| `Ball.loose_reach` | With a bound `L > 1` no height holds a copy wider than `δ / √(L² - 1)` | Proven |
+| `Convex.minorant_of_convex`, `air_halfspace`, `solid_behind` | A convex field lies over its tangent: one point with its slope proves a half-space of air | Proven |
+| `Convex.inside_hull` | A convex field is at most its greatest corner value on a triangle: a mesh with its corners on the surface is inside the matter, no proof asked | Proven |
+| `Convex.cap_below`, `cap_of_air` | A convex body with a point under a plane and none on it is all under it: the outer copy is the whole proof | Proven |
+| `Convex.push_in` | Planes pushed out by `δ` hold a body within `δ / c` of the one they held (`c` the least their normals have along one direction): a wedge is held by its two planes | Proven |
+| `Step.miss_ahead`, `tangent_step`, `chord_hit` | Along a ray through convex air: a slope that does not fall ends a miss at one point, a falling one steps `g / -m` (over the slope along the ray, not the bound), and the chord bounds the root from the other side | Proven |
+| `Step.step_min`, `step_max` | Steps join as fields do: a union's is the lesser, an intersection's the greater | Proven |
+| `checks/air.py` | A far point's reach by bound, and a grazing ray's evaluations by ball and by tangent steps | Numbers only |
+
+#### Findings
+
+**D. Nearly all of the watch's exact cells cover no hole the audit can see.** The full audit (640
+x 360, 24 eyes, 20 kinds, 55 million pixels where the field meets matter, at `8213571`) with
+every exact cell the outline's watch gives switched off (`exact_once`, `exact_once_brick`; an
+extraction's own kept): holes 60 to 423, extras 44 to 27. The table: 1 to 30 holes and 31 to 16
+extras, for about 54,000 such cells a frame. The citadel's gate 0 to 159, the waving ward 0 to
+93 (13 of them 3 px inside, the audit's one failure), the ward 0 to 44, the others 17 or fewer.
+
+**E. And the mesh is where it should be.** On SCENES 13 and 14, a quad on the outline whose two
+triangles' middles read within the hole's reach of the surface (`HOLE_REACH_PX`; no proof, a
+count): 98% of the cells that failed a certificate are of such quads (SCENE 13's second batch 8,194
+cells to 112, SCENE 14's 3,097 to 132).
+
+**F. Why the sheet certificate cannot have them.** The made things certify 0 to 49 of 100 cells
+(`certify_report`) where the arena's kinds certify nearly all. A board's outline is its eased
+edge, and a crease is not in a slab. Of the cells that fail (`bend`, in `certify_report` on the
+branch `theory-next`: second differences of the field along 24 chords of the cell, to 0.02 of
+it): the table at 1 cm 24 convex, 4 concave, 7 flat and 16 mixed of 51; the shelf at 2.7 cm 49
+convex of 75; the chair 51 of 93; the candlestick and the book mostly mixed.
+
+**G. A bound 3% loose costs a far point most of its reach.** The made things' bounds
+(`lipschitz`) are 1 to 1.04 (the table 1.0297, the book 1), the arena's 1 to 1.8, the stack's 3.5.
+`loose_reach`: at 1.03 a far point holds a copy 4.05 δ wide, 1.43 px at the reach, so a triangle
+of a 2.5 px cell wants 4 points a side where a bound of 1 wants one; at 1.2, 16; from 1.5 on a
+far point is no better than points on the copy (`checks/air.py`).
+
+#### What the engine said
+
+A sandwich of balls in `outline_quads` (branch `theory-next`, `BALLS`): each triangle of an
+outline quad pushed out and in by the reach, each copy held in balls about points off the mesh,
+cut in four twice at most (21 points a copy; 85 was refused before it ran, 76 ms a dispatch on
+SCENE 14). Not kept from frame to frame: `mesh_watch` 96 ms a frame on SCENE 13 VIEW 3.
+
+| Version | Full audit | Exact cells, SCENE 13 and 14's second batches (10,378 and 4,530 at the head) |
+| --- | --- | --- |
+| Copies along the triangle's normal, a point at the least height a true distance needs | No new hole (59, the crowd's; extras 58 from 44, off by a pixel 25,466 from 25,406) | 9,427 and 4,486 |
+| Copies along the vertices' normals, the same heights | No new hole (59; 58; 25,436) | 9,578 and 4,491 |
+| The height that leaves most room, `R / √(L² - 1)`: the outer copy alone | Not run (not a proof alone) | 8,240 and 3,698: 26% and 27% of the certificates' cells |
+| The same, both copies | Not run | 10,378 and 4,530: none |
+
+So the proof is sound and proves little yet. The first heights left the mesh's own error no
+room (0.055 px at the second cut). With the best height the outer copy holds a quarter, and the
+inner copy holds nothing: a ball inside a board is no larger than its middle's distance to the
+next face, so beside an eased edge, where every outline quad of a board is, a deep point's ball
+does not reach the copy's corner. That is the case `inside_hull` needs no inner copy for.
+
+#### To carry into wrela next
+
+1. **A part that says it is convex.** A board's distance is convex (the signed distance of a
+   convex body). With that said by the part (as `Surface::DEFORMED` is said) and one part live
+   in the quad's cells: no inner copy (`inside_hull`, the corners' own readings), the outer copy
+   by a point's half-space (`air_halfspace`) or its ball. The census gives it half of the
+   boards' failing cells; a turned or moulded part is the least or the most of convex cones and
+   wants the same said of each piece.
+2. **A pass of its own for the quads due**, its verdict kept by quad in metres as `vert_cert`
+   keeps a width: `outline_quads` runs over every kept quad and its bound is the worst quad's.
+3. **The thin cells' cores by the same balls.** 32,451 of the table's 65,974 cells are thin
+   cells whose core's enclosure failed; a core is a box, held by a ball that holds its corners.
+4. **Tangent steps in an exact cell's ray** where the live part is convex: at an eased edge a
+   ray takes 4, 6 and 10 evaluations (median, 9 in 10, most; a step's evaluation with its slope
+   counted twice) where ball steps take 5 to 7, 11 to 16 and the cap of 34 (`checks/air.py`).
+
 ### Next
 
 - The thin cells' cores (`watched_core`: a cell less a quarter pixel on every side) by the same
