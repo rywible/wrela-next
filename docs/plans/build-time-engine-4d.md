@@ -2,7 +2,10 @@
 
 Status: draft (2026-11-26, revision 2 after adversarial review; revision 3, 2026-11-27: phase 3's
 end is the pool's own cost and a bit-for-bit judge, stage 3C is dropped, 3B waits on a
-measurement, and every frame-time target is in section 17). Grounded in the code at commit
+measurement, and every frame-time target is in section 17; revision 4, 2026-11-28, after both
+machines' full gates of `c707951`: phase 5 ends on section 17's numbers and begins with a census
+of the study's failing thin cells, phase 6 ends on its two checks and a judge of its picture,
+phase 4's state boxes and CSG split wait in section 14, and a phase 7 holds SCENE 10's span). Grounded in the code at commit
 `63f682a` on branch `engine-plan` and the record in `docs/plans/engine-at-build.md`. This plan
 succeeds the open work of `docs/plans/engine-at-build.md` once approved.
 
@@ -168,6 +171,11 @@ message.
 | 4 | State-box proofs `f(p; Theta)`, hard-CSG split, and motion by structure | Medium | Phase 5.1 |
 | 5 | The rest of phase 5: exact-pass specialization | Medium | Phases 4 and 5.1 |
 | 6 | Moving sand veil, contact enclosure, and instantaneous fused glass | Low-medium | Phase 4 |
+| 7 (section 19) | SCENE 10's span: its per-pass table, then the largest of what it holds | Medium | Phase 5 |
+
+Revision 4 order (2026-11-28): both machines' full gates pass at `c707951` (section 18), so
+phases 1 to 4 stand on both. Then phase 5 as rewritten (its census first), phase 7, and phase 6's
+checks last, since they touch no pass a frame times.
 
 Revision 3 order (2026-11-27): phase 3 ends when the pool's own passes are cheap and a judge
 holds it to a cold extraction bit for bit, not on a frame time; then the schedule floor and the
@@ -672,6 +680,10 @@ but SCENE 10's and 14's still spans (23.98 and 20.78 against lines of 21.79 and 
 step 1's state boxes (no decision read them yet), step 2 (phase 0 step 5: the kinds are each one
 leaf, no operands to split), and step 3's narrow band, chart and transient methods.
 
+**Revision 4 (2026-11-28): done on both machines** (`c707951`'s full gates, section 18). Steps 1
+and 2 move to section 14, each with the measurement that reopens it; step 3's narrow band for the
+flames is one of phase 7's candidates, decided by its per-pass table.
+
 Purpose: unify dynamic proofs over field state boxes `f(p; Theta)` and select each moving kind's
 mesh and ray strategy by structure at build time, with zero mixed-motion brick cracks.
 
@@ -754,37 +766,51 @@ sampled). The flutes were repaired before (`5160766`: `std::field::wave_cos` and
 whose steepness the compiler bounds by `n / r0`): the pillars' derived bound is 2.35 (from
 12,039), the column's flutes are `wave_sin` too.
 
-1. **Upgrade enclosures for the failure classes measured in Phase 0 step 5.**
-   - **Two-slope linear bounds** (CROWN, Zhang et al. 2018; DeepPoly, Singh et al. 2019 — cite in
-     `docs/citations.md`): separate lower and upper bounding planes with distinct slopes, tighter
-     than symmetric `c + l·u ± e` at the same cost.
-   - **Pruned `k`-term slab join trees** (tropical polyhedra, Allamigeon, Gaubert & Goubault 2008
-     — cite in `docs/citations.md`): keep both operands' slabs at an unsure `min`, dropping
-     dominated terms over the box. Where two planes meet at a sharp edge, their intersection
-     provides a **crease certificate and exact QEF** directly (measure whether it replaces the
-     64-step crease solve).
-   - **Profile & carving repairs:** enclose turned profiles in `(r, y)` coordinates where straight
-     segments are cones; repair `Carved` fallback enclosures.
-   - **Nonexpansive-map Lipschitz rules:** fix `arena_pillars` (`12,039`) and `marble_column`
-     (`5,720`) using the cause found in Phase 0 step 4 (for example segment projection is
-     1-Lipschitz by theorem).
+**Revision 4 (2026-11-28).** Section 18 found SCENE 13 VIEW 3's 66 ms to be its exact pass
+(36.7 ms at the median): about 30,000 kept thin cells a frame on the carved table whose proofs
+fail, each an exact box marched at every pixel it covers; and halving a failing octant once made
+the frame slower (its cells are not a level of halving from proven). So the steps are in this
+order, each decided by the census before it:
+
+0. **A census of the study's failing thin cells.** Of the table's (and the book's and the
+   candlestick's) thin candidates as `classify_cells` keeps them at the cells the tour meshes
+   them at, those `thin_watched` and its octants fail, each put to its cause: the surface is in
+   the core (an exact cell is owed: only a cheaper exact pass or a finer mesh helps), the
+   enclosure has no slope there (by layer: the carving, the turned profile, the moulding, the
+   asset's dings), or it has slopes and is curved past the core's clearance (second order). With
+   the clearance the core has (its sampled least distance) beside what the enclosure proves.
+1. **Repair the enclosures of the classes the census finds,** largest first:
+   - **Carving and profile repairs:** `Carved`'s fallback enclosure; turned profiles in `(r, y)`
+     where straight segments are cones.
+   - **Pruned `k`-term slab joins** (tropical polyhedra, Allamigeon, Gaubert & Goubault 2008 —
+     cite in `docs/citations.md`): at an unsure `min`, both operands' slabs, dominated terms
+     dropped over the box. This also gives a slab to the 651 of the courtyard's 1,183 coarse
+     bricks that have none (phase 0 step 6).
+   - **Two-slope linear bounds** (CROWN, Zhang et al. 2018; DeepPoly, Singh et al. 2019 — cite
+     in `docs/citations.md`) only where the census shows the failures lopsided (one side of the
+     plane loose).
+   - **`Taylor2`** only for the cells the census finds sloped and curved past their clearance
+     (the candlestick's 38 of 100, its beads and coves of a few mm at 4.8 mm cells).
    - Re-measure certified cell rates on `candlestick`, `table`, `grimoire`, `chair`, and `shelf`.
-2. **Specialize the exact pass by live-part clusters.**
+2. **Specialize the exact pass by live-part clusters** only if the exact pass is still over its
+   target after step 1 (a single-part shader took 2.1 ms against 8.2 for the whole field's).
    - For static kinds whose exact pass still exceeds 1 ms after step 1, bucket exact cells by
      their live-part subsets at build time and emit specialized exact-hit kernels with dead parts
      removed and proven-redundant `smin` joins folded.
    - Gate cluster count by build-time work savings vs Vulkan build RAM (no arbitrary per-kind
      constant cap; `SCENE 6` Vulkan build RAM must not regress).
-3. **Add `Taylor2` only if residual debt after steps 1–2 is proven curvature.** Do not add
-   `exact_quadric_hit_fs`: any cell certified to pixel error is meshed directly (and lone quadric
-   leaves from Phase 4 step 2 can use closed-form ray casting via Sigg et al. 2006 if warranted).
+3. **Do not add `exact_quadric_hit_fs`:** any cell certified to pixel error is meshed directly
+   (and lone quadric leaves can use closed-form ray casting via Sigg et al. 2006 if warranted).
 
 ### Done when
 
-- The candlestick's, the table's and the pillars' certified cell rates are re-measured and in
-  this file, each failure class of phase 0's census repaired or named.
+- The census and the certified cell rates of the candlestick, the table, the grimoire and the
+  pillars are in this file, each failure class repaired or named with its share.
+- On the M4, SCENE 13 VIEW 3's moving span is within 2 ms of SCENE 13's still span, the
+  candlestick's exact cells take under 2.5 ms on SCENE 14, and SCENE 14's still span is at or
+  under 16.6 ms (section 17); on the Radeon each is faster than at `c707951`.
 - One-field rebuild time stays under 25 s on the M4, and `SCENE 6` Vulkan build RAM does not
-  regress.
+  regress; `tools/gate --full` passes on both machines.
 
 ---
 
@@ -811,14 +837,22 @@ whose steepness the compiler bounds by `n / r0`): the pillars' derived bound is 
   how fast each changes), and every distance's work by its `@budget` at build.
 
 SCENE 16 draws the bolt lighting the sand, the branch hanging and cooling over it, and the pieces
-fallen on the court. Its gate on the Radeon waits on phase 1's Radeon gate.
+fallen on the court. Both machines' full gates pass it at `c707951` (M4 7.88 ms, Radeon 23.94).
+
+**Revision 4 (2026-11-28): what is left is three checks.** The contact's moment held to the same
+bits on the two machines, not only from run to run on one; a judge of the parry's picture (the
+gate holds SCENE 16's span, holes and sun, and nothing of whether its glass and its sand are
+drawn as they physically are); and the Radeon's SCENE 16 span, which is the one span there no
+faster than its baseline (23.48 to 23.94 ms). Step 4's proofs over a cast's parameters wait in
+section 14 for the game rules that give a cast parameters.
 
 Purpose: complete the target game scene (`SCENE 16`) with a real moving sand veil and derive the
 fused glass branch from the instant the bolt meets the sand.
 
 ### Steps
 
-1. **Make the thrown sand veil a moving `Surface` in `SCENE 16`.**
+1. **Make the thrown sand a moving field in `SCENE 16`** (built as a medium: its grains are far
+   finer than a pixel).
    - Replace the static `veil(p)` helper in `game/world/parry.wrela` with a moving sand field
      present in `SCENE 16`'s world so both spells exist and meet at a real event time.
 2. **Add a deterministic contact-enclosure solver.**
@@ -839,8 +873,12 @@ fused glass branch from the instant the bolt meets the sand.
 
 - `SCENE 16` draws the lightning bolt, the moving sand veil, the fused glowing/cooling glass
   branch, and the falling broken pieces, and passes `tools/gate --full` on both M4 and Radeon.
-- A CPU test proves the contact enclosure never misses a contact and produces bit-identical
-  `t_enter` across machines.
+- A CPU test proves the contact enclosure never misses a contact, and its `t_enter` is the same
+  bits on the M4 and the Radeon (the test prints them; the gate holds them to `tools/gate.json`).
+- A judge of the parry's picture is in the gate: the branch's glow held to the light a body of
+  its temperature gives, and the sand's shadow on the court to its extinction, each a number
+  with a line.
+- The Radeon's SCENE 16 span is faster than its baseline.
 
 ---
 
@@ -860,6 +898,8 @@ Any published method that later lands must be cited in `docs/citations.md`.
 | Subgroup frustum tracing & Bernstein ray clipping | Driver-defined fragment lane mapping violates no-driver-proofs rule; arithmetic is ~1% of exact pass; Bernstein requires derivative remainder bounds | Do not look again |
 | Covariance tracing as a formal proof | Linearizes locally; occlusion has unbounded bandwidth so it estimates rather than proves | Do not look again |
 | Trimmed parametric B-reps for general CSG | Watertight trimmed patch intersection is an unsolved robustness problem | Do not look again |
+| State-box proofs `f(p; Theta)` (phase 4 step 1, phase 6 step 4) | No decision reads them: a moving kind's method is chosen by its structure, and a cast has no parameters yet | Game rules give a cast parameters (a spell's strength, reach or aim as state), so a build must prove a kernel over their range |
+| Splitting opaque CSG at hard joins (phase 4 step 2) | Phase 0 step 5: the kinds are each one leaf (their joins written inside one `distance`), so there are no operands to split | A kind whose exact pass or extraction is led by a hard join of separate operands |
 | Runtime shader compilation in the client | Adds attack surface, hitching, and driver variance | Never |
 | Unbounded general SMT solvers in the build | Run time is unstable across inputs and machines | Never |
 
@@ -1044,3 +1084,27 @@ here.)
   question of section 10 (a cut fitted to the view against rings by distance alone, judged by
   levels) is now also a question of the pool's room.
 
+## 19. Phase 7: SCENE 10's span
+
+Purpose: bring the arena (`SCENE 10`, still 20.09 ms; walking 27.17 and 30.05, turning 15.28 on
+the M4 at `c707951`) to section 17's line, the one scene no phase owns once phase 5 holds the
+study.
+
+### Steps
+
+1. **A per-pass table of SCENE 10 still and VIEW 3, 4 on both machines** at the head, passes
+   alone and the idle within the span, beside the schedule floor (section 17).
+2. **The largest of what it holds, in its order.** The candidates section 18 left: the outline's
+   watch (about 4 ms of the walk: a thousand cells a frame come onto the outline and are each
+   certified once); a cut fitted to the view against rings by distance alone (83% of the
+   courtyard's cut is out of the frustum, its reach at 0.18 of the rule's), decided by the coarse
+   number and the pool's room; and the flames' extraction each frame (phase 4 step 3's narrow
+   band, about 1 ms). Each is built only where the table says it is the largest, and judged by
+   the gate's audits and its coarse number as well as its span.
+
+### Done when
+
+- SCENE 10 still and VIEW 3, 4, 5 at or under 16.6 ms on the M4 (moving within 2 ms of still),
+  and each faster on the Radeon than at `c707951`; `tools/gate --full` passes on both.
+
+---
