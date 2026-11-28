@@ -414,6 +414,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-28 | `b12` (L4): the benchmark from scratch, every fix of the night: 60 frames a second, servos damping 0.3 s of strength, the muscles' activation (30 ms), the actions smooth (10, 10), the joints' speeds as DeepMimic's, the ball joints held to their cones, 2000 updates, done | 7.81 |
 | 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped | 0.57 |
 | 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped by a signal | 0.57 |
+| 2026-11-28 | `b14` (L4): the clean benchmark resampled to 60 a second on a cubic spline (130 clips): b12's weights, 800 updates, done | 3.62 |
 
 #### A new machine
 
@@ -1076,7 +1077,11 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   the capture's; penetration 2.74 mm on average (64% of clips in target, the capture 0.52: the
   contact's softness, 0.01 s, at its least for a step of 1/240 s), distance and goal error
   (24% in target: 55 of 144 clips cut at a fall) and tremor (4.5% of the power above 6 Hz on
-  average, 69% in target) fail. `b13` follows on from it on the clean benchmark (below).
+  average, 69% in target) fail. Its weights on the benchmark's clips cleaned (below): 76.2% of
+  training clips and 44.8% of test followed for 20 s; resampled to 60 a second on a spline,
+  78.2% and 48.3%. `b14`, 800 updates more on them: 74.3% and 41.4%, its segments 56 mm from
+  their clip's where they were 65 (each count a few of 101 and 29 clips: the benchmark is too
+  small to tell such changes apart; the whole set next).
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
