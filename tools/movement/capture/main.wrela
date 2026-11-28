@@ -56,6 +56,8 @@ const STILL: f32 = 0.05
 /// gives another number), and for a clip's first.
 const STEPS: u32 = 4
 const FIRST_STEPS: u32 = 200
+/// How many times the first frame is fitted again as the frames after it are, from itself.
+const SETTLE: u32 = 10
 
 // ---- a BVH file ---------------------------------------------------------------------------------
 
@@ -436,7 +438,9 @@ fn bone_of(ms: [Map], seg: u32) -> String {
 
 /// The units of a source's capture, in metres.
 fn unit(source: str) -> f32 {
-    if source == "100style" || source == "embm" || source == "ceti" || source == "accad" { 0.01 } else {
+    if source == "100style" || source == "embm" || source == "ceti" || source == "accad" {
+        0.01
+    } else {
         1.0
     }
 }
@@ -603,7 +607,9 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
     var heading = Quat::identity()
     if let Some(cf) = calibration(c.source.as_str(), c.name.as_str()) {
         let cb = read_all(f"capture/{cf}")?
-        let Some(ct) = String::from_utf8(take cb) else { return Err(ToolError::new("calibration: not UTF-8")) }
+        let Some(ct) = String::from_utf8(take cb) else {
+            return Err(ToolError::new("calibration: not UTF-8"))
+        }
         let cal = parse(take ct)?
         var cal_places: Vec<vec3> = Vec::new()
         posed(cal, 0, mut cal_places, mut calib_turns)
@@ -647,7 +653,9 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
             Quat::identity()
         } else { shortest_arc(normalize(ours), normalize(cap)) }
         // Calibrated: the bone's turn in the frame of standing undone, that frame's heading kept.
-        rest_turn.push(if calib_turns.len() > 0 { calib_turns[b].inverse().mul(heading).mul(turn) } else { turn })
+        rest_turn.push(if calib_turns.len() > 0 {
+            calib_turns[b].inverse().mul(heading).mul(turn)
+        } else { turn })
     }
     // The scale: the body's leg (hip to knee to ankle) against the capture's, at rest.
     let u = unit(c.source.as_str())
@@ -731,7 +739,8 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
     for i in 0..ms.len() {
         let sg = ms[i].segment
         let on_arm = (body.above(sg, t.hand_left) != body.above(sg, t.hand_right)) ||
-            body.above(t.hand_left, sg) || body.above(t.hand_right, sg)
+            body.above(t.hand_left, sg) ||
+            body.above(t.hand_right, sg)
         var found = NONE
         var ours = 0.0
         if on_arm && ms[i].aim != TURN {
@@ -797,91 +806,103 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
         // knees, leaning 0.4 m past their ankles, for the whole clip). (The arms too turned as
         // their bones each frame left the hands 0.2 to 0.4 m low at any number of steps: an arm
         // keeps the frame before's compromise between its bones' turns and its hand's place.)
-        var start = prev
-        start.root = Frame {
-            q: turns[idx[0]].mul(rest_turn[0]).mul(at0[t.pelvis].q),
-            t: places[idx[0]] * (u * s) + vec3(0.0, lift, 0.0),
-        }
-        for sg in 1..S {
-            for i in 0..ms.len() {
-                let leg = body.above(sg, t.foot) || body.above(sg, t.foot_right) ||
-                    body.above(t.foot, sg) || body.above(t.foot_right, sg)
-                if (j != 0 && !leg) || ms[i].segment != sg {
-                    continue
-                }
-                let jt = body.segments[sg].joint
-                let at = body.places(start)
-                let want = turns[idx[i]].mul(rest_turn[i]).mul(at0[sg].q)
-                let local = at[jt.parent].q.mul(jt.at.q).inverse().mul(want)
-                body.set_numbers(mut start, sg, jt.clamped(numbers_of(jt.kind, local)))
+        // The first frame's full fit finds its basin, then the frame is fitted again as every
+        // other frame is (`SETTLE` times, from itself) until it is where the fit holds a still
+        // capture: from the full fit alone, the next frames' four steps a frame took the root 20 mm
+        // up over 0.1 s (ACCAD's standing clips started 20 to 30 mm in the floor that the frames
+        // after stand on, 84 of its 243 clips).
+        let rounds = if j == 0 { 1 + SETTLE } else { 1 }
+        for round in 0..rounds {
+            let full = j == 0 && round == 0
+            var start = prev
+            start.root = Frame {
+                q: turns[idx[0]].mul(rest_turn[0]).mul(at0[t.pelvis].q),
+                t: places[idx[0]] * (u * s) + vec3(0.0, lift, 0.0),
             }
-        }
-        // Every part above the floor too, each end's centre its radius above it (a sphere's lowest
-        // point at any turn): a body that lies or crawls rests on the floor, not in it (the soles
-        // alone held, ACCAD's lying clip went 170 mm into it). Only the ends within 0.3 m of the
-        // floor where the fit starts: no step of a frame's fit brings a higher one down to it.
-        let at_start = body.places(start)
-        var aims: Vec<Aim> = Vec::new()
-        for i in 0..ms.len() {
-            borrow m = ms[i]
-            let b = idx[i]
-            // Turned from its rest as the capture's bone turned from its own (both at rest in
-            // a T-pose, facing +z, +x their left).
-            let q = turns[b].mul(rest_turn[i]).mul(at0[m.segment].q)
-            var p = places[b] * (u * s) + vec3(0.0, lift, 0.0)
-            if anchor[i] != NONE {
-                let k = anchor[i]
-                p = at_start[ms[k].segment].t + (places[b] - places[idx[k]]) * (u * arm_scale[i])
-            }
-            targets[i] = p
-            if m.aim == BOTH {
-                let place = if m.segment == t.pelvis { 2.0 } else { 1.0 }
-                aims.push(aim_frame(m.segment, Frame { q, t: p }, place, 0.3))
-            } else if m.aim == PLACE {
-                aims.push(aim_point(m.segment, vec3(0.0), p, 1.0))
-            } else {
-                // An arm's anchor (its upper arm) is held to its bone's turn lightly: its elbow's
-                // place gives its direction, and its roll about itself, which a bone's direction
-                // at rest cannot tell (so the capture's is no guide to it), is the hand's to set.
-                var is_anchor = false
-                for k in 0..ms.len() {
-                    if anchor[k] == i {
-                        is_anchor = true
+            for sg in 1..S {
+                for i in 0..ms.len() {
+                    let leg = body.above(sg, t.foot) ||
+                        body.above(sg, t.foot_right) ||
+                        body.above(t.foot, sg) ||
+                        body.above(t.foot_right, sg)
+                    if (!full && !leg) || ms[i].segment != sg {
+                        continue
                     }
+                    let jt = body.segments[sg].joint
+                    let at = body.places(start)
+                    let want = turns[idx[i]].mul(rest_turn[i]).mul(at0[sg].q)
+                    let local = at[jt.parent].q.mul(jt.at.q).inverse().mul(want)
+                    body.set_numbers(mut start, sg, jt.clamped(numbers_of(jt.kind, local)))
                 }
-                aims.push(
-                    Aim {
-                        segment: m.segment,
-                        point: vec3(0.0),
-                        at: p,
-                        place: 0.0,
-                        turn: q,
-                        turned: if is_anchor { 0.05 } else { 0.3 },
-                        axes: vec3(1.0),
-                        floor: false,
-                    },
-                )
             }
-        }
-        // Each sole held above the floor (the ground holds a foot up, never down): where the
-        // body's foot is longer than the capture's, its toes would dip under the floor at
-        // push-off.
-        for sole in soles {
-            aims.push(aim_floor(sole.segment, sole.point, 0.0, SOLE))
-        }
-        // Every part above the floor too (below).
-        for cone in parts {
-            if at_start[cone.a.on].apply(cone.a.at).y - cone.ra < 0.3 {
-                aims.push(aim_floor(cone.a.on, cone.a.at, cone.ra, SOLE))
+            // Every part above the floor too, each end's centre its radius above it (a sphere's lowest
+            // point at any turn): a body that lies or crawls rests on the floor, not in it (the soles
+            // alone held, ACCAD's lying clip went 170 mm into it). Only the ends within 0.3 m of the
+            // floor where the fit starts: no step of a frame's fit brings a higher one down to it.
+            let at_start = body.places(start)
+            var aims: Vec<Aim> = Vec::new()
+            for i in 0..ms.len() {
+                borrow m = ms[i]
+                let b = idx[i]
+                // Turned from its rest as the capture's bone turned from its own (both at rest in
+                // a T-pose, facing +z, +x their left).
+                let q = turns[b].mul(rest_turn[i]).mul(at0[m.segment].q)
+                var p = places[b] * (u * s) + vec3(0.0, lift, 0.0)
+                if anchor[i] != NONE {
+                    let k = anchor[i]
+                    p = at_start[ms[k].segment].t +
+                        (places[b] - places[idx[k]]) * (u * arm_scale[i])
+                }
+                targets[i] = p
+                if m.aim == BOTH {
+                    let place = if m.segment == t.pelvis { 2.0 } else { 1.0 }
+                    aims.push(aim_frame(m.segment, Frame { q, t: p }, place, 0.3))
+                } else if m.aim == PLACE {
+                    aims.push(aim_point(m.segment, vec3(0.0), p, 1.0))
+                } else {
+                    // An arm's anchor (its upper arm) is held to its bone's turn lightly: its elbow's
+                    // place gives its direction, and its roll about itself, which a bone's direction
+                    // at rest cannot tell (so the capture's is no guide to it), is the hand's to set.
+                    var is_anchor = false
+                    for k in 0..ms.len() {
+                        if anchor[k] == i {
+                            is_anchor = true
+                        }
+                    }
+                    aims.push(
+                        Aim {
+                            segment: m.segment,
+                            point: vec3(0.0),
+                            at: p,
+                            place: 0.0,
+                            turn: q,
+                            turned: if is_anchor { 0.05 } else { 0.3 },
+                            axes: vec3(1.0),
+                            floor: false,
+                        },
+                    )
+                }
             }
-            if at_start[cone.b.on].apply(cone.b.at).y - cone.rb < 0.3 {
-                aims.push(aim_floor(cone.b.on, cone.b.at, cone.rb, SOLE))
+            // Each sole held above the floor (the ground holds a foot up, never down): where the
+            // body's foot is longer than the capture's, its toes would dip under the floor at
+            // push-off.
+            for sole in soles {
+                aims.push(aim_floor(sole.segment, sole.point, 0.0, SOLE))
             }
+            // Every part above the floor too (below).
+            for cone in parts {
+                if at_start[cone.a.on].apply(cone.a.at).y - cone.ra < 0.3 {
+                    aims.push(aim_floor(cone.a.on, cone.a.at, cone.ra, SOLE))
+                }
+                if at_start[cone.b.on].apply(cone.b.at).y - cone.rb < 0.3 {
+                    aims.push(aim_floor(cone.b.on, cone.b.at, cone.rb, SOLE))
+                }
+            }
+            let fr = fit(body, aims, start, if full { FIRST_STEPS } else {
+                c.steps
+            }, still: if full { 0.001 } else { STILL })
+            prev = fr.pose
         }
-        let fr = fit(body, aims, start, if j == 0 { FIRST_STEPS } else {
-            c.steps
-        }, still: if j == 0 { 0.001 } else { STILL })
-        prev = fr.pose
         // How far each mapped joint is from the scaled capture's.
         let at = body.places(prev)
         for i in 0..ms.len() {
@@ -913,7 +934,9 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
     var bones_mm = String::new()
     for i in 0..ms.len() {
         let v = 1000.0 * by_bone[i] / f32(max(n, 1))
-        bones_mm.push_str(if i == 0 { f"\"{ms[i].bone}\": {v}" } else { f", \"{ms[i].bone}\": {v}" })
+        bones_mm.push_str(if i == 0 { f"\"{ms[i].bone}\": {v}" } else {
+            f", \"{ms[i].bone}\": {v}"
+        })
     }
     let record = f"{{\"source\": \"{c.source}\", \"file\": \"{c.file}\", \"sha256\": \"{digest}\", \"credit\": \"{credit(c.source.as_str())}\", \"body\": \"{t.name}\", \"capture_frames\": [{first}, {last}], \"frames\": {n}, \"rate\": {RATE}, \"seconds\": {f32(n) / RATE}, \"length_scale\": {s}, \"time_scale\": {k}, \"mean_joint_mm\": {mm}, \"joint_mm_by_bone\": {{{bones_mm}}}, \"frames_out_of_range\": {out_of_range}, \"worst_range\": {worst_range}}}\n"
     write_all(f"{dir}/{c.name}.json", Vec::from(record.as_bytes()))?
@@ -978,7 +1001,8 @@ fn clips_accad() -> Result<Vec<Clip>, ToolError> {
     var names: Vec<String> = Vec::new()
     for e in files::list("capture/accad/bvh").wait()? {
         let n = e.name.as_str()
-        if n.ends_with(".bvh") && (n.starts_with("Female1_") || n.starts_with("Male1_") || n.starts_with("Male2_")) {
+        if n.ends_with(".bvh") &&
+            (n.starts_with("Female1_") || n.starts_with("Male1_") || n.starts_with("Male2_")) {
             names.push(e.name.clone())
         }
     }

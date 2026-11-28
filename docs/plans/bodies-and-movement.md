@@ -1063,7 +1063,26 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   servos damping toward the clip's speed (`b10`: no gain); a damped contact (no change on the
   CPU); 0.4 s of damping (`b11`: the joints' speed 1.42 times, its balance lost, 30% followed).
   Each fine-tune began from weights that learned to bounce on soft knees: `b12` trains from
-  scratch with them all, at 0.3 s of damping.
+  scratch with them all, at 0.3 s of damping: no bounce (the joints' speed above 2 Hz 0.72 to
+  0.88 times the clip's), training clips followed to the end 18, 33, 46, 60% at 250, 500, 750,
+  1,000 updates (test 13, 13, 28, 31%).
+- The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
+  ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
+  13.3%): what a tracker is given before any training. Found and repaired:
+  - the fit's first frame, at its full fit, stood the root 20 mm under the frames after it
+    (84 of ACCAD's 243 clips started 20 to 30 mm in the floor): it is fitted again as the frames
+    after it are until it settles;
+  - the seat's rule let through a clip that sits five times between standing (CeTI's
+    sit-to-stand), leans on a door's handle or a hook, or holds a box: a clip is left out where
+    it is still outside its support longer than a body so placed stays still (0.50 s at 0.9 m,
+    `bodies::held`), its support each touching part's patch (the parts' ends' centres alone
+    stood it a heel's radius inside the soles and called a fighting stance unbalanced). The
+    whole import: 115 of CeTI's 1,318, 45 of ACCAD's 268 and 1 of 100STYLE's 721 clips;
+  - `unbalanced` in the check is the same rule (a hop's flight was unbalanced).
+  The benchmark after: 100STYLE 7.1%, ACCAD 4.8%, CeTI 10.0% (CeTI's crate carried in both hands
+  puts the hands 120 to 200 mm from the capture; 100STYLE's `Chicken` and `OnToesCrouched` 61 to
+  70 mm). Open: a landing 30 to 46 mm in the floor in 3 of 138 clips (the smoothing at 6 Hz moves
+  each joint on its own, the foot off its floor).
 - The filtered capture back as poses (`tools/movement/export -- human unfilter`, `--read
   filtered=` the run's outputs, `--read sim=` its export, `--write out=.movement/poses-filtered`):
   each clip's qpos up to its fall as the body's numbers (a welded segment at rest), so the solver

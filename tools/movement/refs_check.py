@@ -8,10 +8,13 @@ seconds, not as a fall after hours.
 For each clip of REFS (tools/movement/pack_refs.py), with the model's kinematics:
 
 - `in the floor`: its lowest point more than 10 mm under the floor in its first frame, or more
-  than 30 mm under it in any of each tenth frame;
-- `unbalanced`: in more than three tenths of its slow frames (the root under 0.3 m/s along the
-  ground; each tenth frame looked at, ten or more of them: a body setting off leaves its support) its centre of mass is more than 50 mm, along the ground, outside the
-  hull of what is within 30 mm of the floor: no body stands so;
+  than 30 mm under it in any of each second frame;
+- `unbalanced`: still outside its support for longer than a body so placed stays still (`held`,
+  the export's rule for a clip held up by what the simulator has not: a clip the export let
+  through and this finds is one its parts in the simulator's model (capsules and spheres) hold
+  up less than the body's own do). Until 2026-11-28: its centre of mass more than 50 mm outside
+  the hull of the parts' ends' centres in three tenths of the frames its root was slow, which
+  called a hop's flight and a stance on the feet's edges unbalanced;
 - `far from its capture`: its record's mapped joints that are aimed at places (the pelvis, the
   elbows, the hands, the feet and the toes) more than 60 mm from them on average (`--poses`: the
   import's records).
@@ -29,6 +32,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import falls  # noqa: E402
 
+STEP = 2
 AIMED = ("Hips", "Hand", "Wrist", "ForeArm", "Elbow", "Foot", "Ankle", "ToeBase", "Toe")
 
 
@@ -67,7 +71,9 @@ def outside(pts, p):
 
 
 def support(m, d):
-    """The body's lowest point, and how far its centre of mass is outside what holds it up."""
+    """The body's lowest point, and how far its centre of mass is outside what holds it up: the
+    hull of the patches its colliding parts' ends within 30 mm of the floor press on it (each a
+    disc of the end's radius, as `tools/movement/bodies`' `held`), or -1 where nothing touches."""
     low = falls.lowest(m, d)
     pts = []
     for g in range(m.ngeom):
@@ -80,9 +86,32 @@ def support(m, d):
             ends = [c - ax * m.geom_size[g][1], c + ax * m.geom_size[g][1]]
         for e in ends:
             if e[1] - r < 0.03:
-                pts.append([e[0], e[2]])
+                for t in np.arange(8) * (np.pi / 4):
+                    pts.append([e[0] + r * np.cos(t), e[2] + r * np.sin(t)])
+    if not pts:
+        return low, -1.0
     com = d.subtree_com[1]
     return low, outside(np.array(pts), np.array([com[0], com[2]]))
+
+
+def held(com, segs, out, rate):
+    """The longest still stretch of a clip outside its support over the time a body so placed
+    stays still (`tools/movement/bodies`' `held`: still is its centre of mass under 0.25 m/s along
+    the ground, each segment under 1 m/s, something touching the floor; outside, more than 30 mm
+    past it; a body at rest that far past its support at height h passes 0.25 m/s after
+    tau asinh(0.25 tau / 0.03), tau = sqrt(h / g)), from frames `rate` a second."""
+    worst, run, height = 0.0, 0, 0.0
+    for f in range(1, len(com) - 1):
+        v = np.linalg.norm((com[f + 1, [0, 2]] - com[f - 1, [0, 2]]) * 0.5 * rate)
+        fastest = np.linalg.norm((segs[f + 1] - segs[f - 1]) * 0.5 * rate, axis=1).max()
+        if not (out[f] > 0.03 and v < 0.25 and fastest < 1.0):
+            run, height = 0, 0.0
+            continue
+        run += 1
+        height += com[f, 1]
+        tau = np.sqrt(max(height / run, 0.05) / 9.81)
+        worst = max(worst, run / rate / (tau * np.arcsinh(0.25 * tau / 0.03)))
+    return worst
 
 
 def main():
@@ -97,19 +126,20 @@ def main():
     for name, s, n in zip(h["names"], h["starts"], h["lengths"]):
         src = name.split("/")[0]
         total[src] = total.get(src, 0) + 1
-        slow = unbalanced = 0
         deepest = first_low = 0.0
-        for f in range(0, n - 1, 10):
+        com, segs, out = [], [], []
+        for f in range(0, n, STEP):
             d.qpos[:] = q[s + f]
             mujoco.mj_kinematics(m, d)
             mujoco.mj_comPos(m, d)
-            low, out = support(m, d)
+            low, o = support(m, d)
             if f == 0:
                 first_low = low
             deepest = min(deepest, low)
-            if np.linalg.norm((q[s + f + 1, [0, 2]] - q[s + f, [0, 2]]) * rate) < 0.3:
-                slow += 1
-                unbalanced += int(out > 0.05)
+            com.append(d.subtree_com[1].copy())
+            segs.append(d.xpos[1:].copy())
+            out.append(o)
+        ratio = held(np.array(com), np.array(segs), out, rate / STEP)
         aimed = -1.0
         rec = os.path.join(poses, "human", f"{name}.json")
         if os.path.exists(rec):
@@ -120,7 +150,7 @@ def main():
         mine = []
         if first_low < -0.01 or deepest < -0.03:
             mine.append("in the floor")
-        if slow >= 10 and unbalanced > 0.3 * slow:
+        if ratio > 1.0:
             mine.append("unbalanced")
         if aimed > 60.0:
             mine.append("far from its capture")
@@ -131,7 +161,7 @@ def main():
             faults.setdefault(src, {})
             faults[src]["any"] = faults[src].get("any", 0) + 1
             rows.append(f"refs: {name}: {', '.join(mine)} (first frame's lowest {1000 * first_low:.0f} mm, deepest "
-                        f"{1000 * deepest:.0f} mm, unbalanced {unbalanced} of {slow} slow frames, aimed joints {aimed:.0f} mm)")
+                        f"{1000 * deepest:.0f} mm, still outside its support {ratio:.1f} times as long as a body can be, aimed joints {aimed:.0f} mm)")
     bad = False
     for src in sorted(total):
         f = faults.get(src, {})

@@ -31,63 +31,115 @@ pub struct Def<const S: u32, const D: u32, const P: u32>: Copy {
     pub foot_right: u32,
 }
 
-/// Whether a clip's body sits: it needs a seat that neither the judge's world nor the simulator
-/// has. It moves slowly (its root under 0.25 m/s along the ground on average, at `rate` frames a
-/// second: a walk or a run is held up by its own momentum, its centre of mass often outside its
-/// feet), and in most of its frames (each fifth looked at) it is not held up by what touches the
-/// floor: its centre of mass, along the ground, is more than 3 cm outside the hull of its parts'
-/// lowest points within 3 cm of the floor (a body that stands, crouches, crawls or lies is over
-/// them; one that sits has its feet down and its weight behind them), or nothing touches. Until
-/// 2026-11-27 a low, still root was a seat: that left out ACCAD's crouching, crawling and lying
-/// with MPI EMBM's narrators (239 of whose 288 clips sit).
+/// How slow a body held still moves (m/s): its centre of mass along the ground, and each segment.
+const STILL_COM: f32 = 0.25
+const STILL_SEGMENT: f32 = 1.0
+/// How far (m) past what touches the floor a still body's centre of mass is held up by something
+/// else: past it, a body at rest falls away (below).
+const OUTSIDE: f32 = 0.03
+
+/// Whether a clip's body is held up by something neither the judge's world nor the simulator has
+/// (a seat, a door's handle, an object's weight in its hands): it is still (its centre of mass
+/// under `STILL_COM` along the ground, each segment under `STILL_SEGMENT`, something touching the
+/// floor: its acceleration small, so the floor pushes under its centre of mass) with its centre of
+/// mass more than `OUTSIDE` outside what touches the floor, for longer than a body so placed takes
+/// to stop being still. A body at height h, `OUTSIDE` past its support and at rest, falls away as
+/// an inverted pendulum (x = x0 cosh(t / tau), tau = sqrt(h / g)) and passes `STILL_COM` at
+/// t = tau asinh(STILL_COM tau / x0): 0.50 s at h = 0.9 m. Over the export's 2,275 clips (2026-11-28)
+/// this finds CeTI's sit-to-stand from a chair, its door's, hook's and toolcase's tasks, and
+/// ACCAD's handling of a box. Until then: slow on average and
+/// unsupported in most frames, which let a clip that sits five times between standing through, and
+/// before 2026-11-27 a low, still root, which left out crouching, crawling and lying.
 pub fn seated<const S: u32, const D: u32, const P: u32>(
     def: Def<S, D, P>,
     poses: [Pose<D>],
     rate: f32,
 ) -> bool {
+    held(def, poses, rate).x > 1.0
+}
+
+/// Of a clip (`seated`): its longest still stretch outside its support over the time a body so
+/// placed stays still (more than 1: it is held up), that stretch's length (s), and where it ends
+/// (s).
+pub fn held<const S: u32, const D: u32, const P: u32>(
+    def: Def<S, D, P>,
+    poses: [Pose<D>],
+    rate: f32,
+) -> vec3 {
     let n = poses.len()
-    if n < 2 {
-        return false
-    }
-    var path = 0.0
-    for i in 1..n {
-        let d = poses[i].root.t - poses[i - 1].root.t
-        path += length(vec2(d.x, d.z))
-    }
-    if path * rate / f32(n - 1) >= 0.25 {
-        return false
+    var worst = vec3(0.0)
+    if n < 3 {
+        return worst
     }
     var total = 0.0
     for m in def.masses {
         total += m.mass
     }
-    var looked = 0
-    var held = 0
-    var f = 0
-    while f < n {
+    var coms: Vec<vec3> = Vec::with_capacity(n)
+    var places: Vec<vec3> = Vec::with_capacity(n * S)
+    var outside: Vec<f32> = Vec::with_capacity(n)
+    for f in 0..n {
         let at = def.body.places(poses[f])
         var com = vec3(0.0)
         for s in 0..S {
             com += at[s].apply(def.masses[s].centre) * def.masses[s].mass
+            places.push(at[s].t)
         }
         com = com / total
+        coms.push(com)
+        // What touches the floor: each end of a part within 3 cm of it, as the patch it presses
+        // (a disc of its radius: flesh spreads under its load). The ends' centres alone stood the
+        // body's support a heel's radius (41 mm) and a forefoot's (21 mm) inside its soles, and
+        // left a fighting stance on both feet 20 to 50 mm outside it.
         var pts: Vec<vec2> = Vec::new()
         for c in def.parts {
             let (a, b) = c.placed(at)
             if a.y - c.ra < 0.03 {
-                pts.push(vec2(a.x, a.z))
+                patch_into(mut pts, vec2(a.x, a.z), c.ra)
             }
             if b.y - c.rb < 0.03 {
-                pts.push(vec2(b.x, b.z))
+                patch_into(mut pts, vec2(b.x, b.z), c.rb)
             }
         }
-        looked += 1
-        if pts.len() > 0 && outside_hull(pts, vec2(com.x, com.z)) < 0.03 {
-            held += 1
-        }
-        f += 5
+        outside.push(if pts.len() > 0 { outside_hull(pts, vec2(com.x, com.z)) } else { -1.0 })
     }
-    held * 2 < looked
+    var run = 0
+    var height = 0.0
+    for f in 1..n - 1 {
+        let d = (coms[f + 1] - coms[f - 1]) * (0.5 * rate)
+        var fastest = 0.0
+        for s in 0..S {
+            fastest = max(
+                fastest,
+                length(places[(f + 1) * S + s] - places[(f - 1) * S + s]) * (0.5 * rate),
+            )
+        }
+        let still = outside[f] > OUTSIDE &&
+            length(vec2(d.x, d.z)) < STILL_COM &&
+            fastest < STILL_SEGMENT
+        if !still {
+            run = 0
+            height = 0.0
+            continue
+        }
+        run += 1
+        height += coms[f].y
+        let tau = sqrt(max(height / f32(run), 0.05) / 9.81)
+        let x = STILL_COM * tau / OUTSIDE
+        let ratio = f32(run) / rate / (tau * log(x + sqrt(x * x + 1.0)))
+        if ratio > worst.x {
+            worst = vec3(ratio, f32(run) / rate, f32(f) / rate)
+        }
+    }
+    worst
+}
+
+/// The patch a part's end of radius `r` presses on the floor at `c`, as eight points of its edge.
+fn patch_into(pts: mut Vec<vec2>, c: vec2, r: f32) {
+    for k in 0..8 {
+        let t = f32(k) * 0.7853982
+        pts.push(c + vec2(cos(t), sin(t)) * r)
+    }
 }
 
 /// How far `p` is outside the convex hull of `pts` (m; 0 inside): its distance to the nearest of
@@ -101,7 +153,8 @@ fn outside_hull(pts: Vec<vec2>, p: vec2) -> f32 {
         let start = hull.len()
         for i in 0..q.len() {
             let v = if pass == 0 { q[i] } else { q[q.len() - 1 - i] }
-            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], v) <= 0.0 {
+            while hull.len() >= start + 2 &&
+                cross(hull[hull.len() - 2], hull[hull.len() - 1], v) <= 0.0 {
                 let _ = hull.pop()
             }
             hull.push(v)
@@ -117,7 +170,9 @@ fn outside_hull(pts: Vec<vec2>, p: vec2) -> f32 {
         let a = hull[0]
         let b = hull[k - 1]
         let ab = b - a
-        let t = if dot(ab, ab) > 1.0e-12 { clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0) } else { 0.0 }
+        let t = if dot(ab, ab) > 1.0e-12 { clamp(dot(p - a, ab) / dot(ab, ab), 0.0, 1.0) } else {
+            0.0
+        }
         return length(p - (a + ab * t))
     }
     var inside = true
