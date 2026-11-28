@@ -411,6 +411,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-28 | `b9` (L4): the benchmark at 60 frames a second: b7's weights, 400 updates, the joints' speeds rewarded as DeepMimic's (6.2 on the mean), the actions smooth (10, 10), stopped by a signal | 1.29 |
 | 2026-11-28 | `b10` (L4): the benchmark at 60 frames a second: b9's weights, 400 updates, the servos damping toward the clip's speed, the joints' speeds as DeepMimic's, stopped by a signal | 1.35 |
 | 2026-11-28 | `b11` (L4): the benchmark at 60 frames a second, the servos damping 0.4 s of strength toward the clip's speed: b10's weights, 400 updates, stopped by a signal | 1.06 |
+| 2026-11-28 | `b12` (L4): the benchmark from scratch, every fix of the night: 60 frames a second, servos damping 0.3 s of strength, the muscles' activation (30 ms), the actions smooth (10, 10), the joints' speeds as DeepMimic's, the ball joints held to their cones, 2000 updates, done | 7.81 |
 
 #### A new machine
 
@@ -1064,8 +1065,16 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   CPU); 0.4 s of damping (`b11`: the joints' speed 1.42 times, its balance lost, 30% followed).
   Each fine-tune began from weights that learned to bounce on soft knees: `b12` trains from
   scratch with them all, at 0.3 s of damping: no bounce (the joints' speed above 2 Hz 0.72 to
-  0.88 times the clip's), training clips followed to the end 18, 33, 46, 60% at 250, 500, 750,
-  1,000 updates (test 13, 13, 28, 31%).
+  0.90 times the clip's), training clips followed for 20 s 18, 33, 46, 60, 61, 59, 66, 74% at 250
+  to 2,000 updates (test 13, 13, 28, 31, 28, -, 34, 38%; 100STYLE's and CeTI's training clips
+  89%, ACCAD's 39%), still rising. Its filtered capture against the check (`judge -- human
+  check`, the benchmark): 76 of 108 training clips and 11 of 30 test followed to their end; the
+  root's residual (0.015 of the weight against the capture's 0.085), torque (0.029 of strength
+  against 0.051), slide (176 against 313 mm/s), float (0.5 against 12.2 mm) and range better than
+  the capture's; penetration 2.74 mm on average (64% of clips in target, the capture 0.52: the
+  contact's softness, 0.01 s, at its least for a step of 1/240 s), distance and goal error
+  (24% in target: 55 of 144 clips cut at a fall) and tremor (4.5% of the power above 6 Hz on
+  average, 69% in target) fail. `b13` follows on from it on the clean benchmark (below).
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
