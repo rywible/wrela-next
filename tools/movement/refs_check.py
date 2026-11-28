@@ -16,8 +16,8 @@ For each clip of REFS (tools/movement/pack_refs.py), with the model's kinematics
   the hull of the parts' ends' centres in three tenths of the frames its root was slow, which
   called a hop's flight and a stance on the feet's edges unbalanced;
 - `far from its capture`: its record's mapped joints that are aimed at places (the pelvis, the
-  elbows, the hands, the feet and the toes) more than 60 mm from them on average (`--poses`: the
-  import's records).
+  elbows, the hands, the feet and the toes: its `aimed_mm`) more than 60 mm from them on average
+  (`--poses`: the import's records; the export leaves such a clip out).
 
 It prints the share of clips with each fault, by source, and with `--list` each faulty clip, and
 ends 1 if more than 5% of the clips of any source have a fault.
@@ -143,8 +143,11 @@ def main():
         aimed = -1.0
         rec = os.path.join(poses, "human", f"{name}.json")
         if os.path.exists(rec):
-            by = json.load(open(rec)).get("joint_mm_by_bone")
-            if by:
+            r = json.load(open(rec))
+            by = r.get("joint_mm_by_bone")
+            if "aimed_mm" in r:
+                aimed = float(r["aimed_mm"])
+            elif by:
                 v = [x for k, x in by.items() if k.endswith(AIMED)]
                 aimed = float(np.mean(v)) if v else -1.0
         mine = []
