@@ -1076,8 +1076,11 @@ pub struct BrickPool {
     pub(package) held: Vec<GridSpec>,
     pub(package) pending: Vec<GridSpec>,
     pub(package) pending_at: Vec<vec3u>,
-    /// The last updates' generations and the most slots each may take (`issued_since`).
+    /// The updates made since the one whose counts were last read (`read_gen`: what `used_slots`,
+    /// `used_idx` and `used_exact` are of), each its generation and the most slots it may take
+    /// (`issued_since`).
     pub(package) issued: Vec<vec2u>,
+    pub(package) read_gen: u32,
     /// The most misses the last readbacks found (each update's cut against the pool it probed).
     pub(package) recent_misses: Vec<u32>,
     pub(package) hash: GpuBuffer<u32>,
@@ -1246,6 +1249,7 @@ pub fn brick_pool() -> BrickPool {
         pending: Vec::new(),
         pending_at: Vec::new(),
         issued: Vec::new(),
+        read_gen: 0,
         recent_misses: Vec::new(),
         hash: buffer(1),
         keys: buffer(4),
@@ -1391,6 +1395,9 @@ pub(package) fn compact_slots(
 /// frames a readback takes.
 const POOL_PENDING: u32 = 6
 
+/// The updates since the last one read that a pool counts one by one (`BrickPool::issued`).
+const ISSUED_MOST: u32 = 32
+
 impl MeshBatch {
     /// Makes the pool: every slot the draw's compaction takes, from the first (their words are
     /// few: 65,536 keys are a megabyte; a pool whose slots grew with its cut was emptied each time
@@ -1449,6 +1456,9 @@ impl MeshBatch {
         if !self.pool.counts_read {
             return
         }
+        // What the pool holds, as this update left it: the updates made after it are what may
+        // have taken more since (`issued_since`).
+        self.pool.read_gen = self.poll_gen
         // (`GATE_NONE`: the test was of 0, which no update says, and no pool was ever found
         // jammed.)
         self.pool.jammed = commit == GATE_NONE && c[TRI_SLOTS] >= self.pool.cap
@@ -1918,6 +1928,7 @@ impl MeshBatch {
         self.pool.used_idx = min(self.pool.used_idx, kept * self.indices_per_brick)
         self.verts_known = min(self.verts_known, kept * self.verts_per_brick)
         self.pool.issued = Vec::new()
+        self.pool.read_gen = self.gen
     }
 
     /// The commit (when `scratch.pool_gate` says the update draws its cut): the cut's slots'
@@ -2194,7 +2205,11 @@ impl MeshBatch {
         for k in 0..self.pool.recent_misses.len() {
             most_recent = max(most_recent, self.pool.recent_misses[k])
         }
-        let ahead = self.pool.issued_since(self.polled_gen) +
+        // (Since the update whose counts were last taken, `read_gen`: counted since the one whose
+        // read was last put up, every update between the two went uncounted, and a machine whose
+        // reads come back several updates late filled its pool without freeing a slot by age,
+        // found it jammed and emptied it: the Radeon's, 65,536 bricks of SCENE 13 VIEW 3.)
+        let ahead = self.pool.issued_since(self.pool.read_gen) +
             min(miss_bound, min(2 * most_recent + CHUNK_BRICKS, fit_chunks * CHUNK_BRICKS))
         let short = self.pool.used_slots + ahead > self.pool.cap ||
             self.pool.used_idx + ahead * self.indices_per_brick > self.pool.idx_cap ||
@@ -2304,6 +2319,8 @@ impl MeshBatch {
             self.pool.used_slots = 0
             self.pool.used_idx = 0
             self.pool.used_exact = 0
+            self.pool.issued = Vec::new()
+            self.pool.read_gen = self.gen
         }
         write(mut self.tri_count, 0, Vec::filled(TRI_WORDS, 0))
         write(mut scratch.pool_stats, 0, Vec::filled(8, 0))
@@ -2524,10 +2541,19 @@ impl MeshBatch {
         }
         self.pool.pending = take kept_cuts
         self.pool.pending_at = take kept_at
+        // The updates since the one last read, this one among them: none forgotten while its
+        // counts are unread (past `ISSUED_MOST` the two oldest are counted as one, at the later's
+        // generation: no fewer slots, for any read).
         var kept_issued: Vec<vec2u> = Vec::new()
-        let from = if self.pool.issued.len() >= POOL_PENDING { 1 } else { 0 }
-        for k in from..self.pool.issued.len() {
-            kept_issued.push(self.pool.issued[k])
+        for k in 0..self.pool.issued.len() {
+            let at = self.pool.issued[k]
+            if at.x != self.pool.read_gen && at.x.wrapping_sub(self.pool.read_gen) < 2147483648 {
+                if kept_issued.len() == 1 && self.pool.issued.len() >= ISSUED_MOST {
+                    kept_issued[0] = vec2u(at.x, kept_issued[0].y + at.y)
+                } else {
+                    kept_issued.push(at)
+                }
+            }
         }
         kept_issued.push(vec2u(self.gen, miss_limit))
         self.pool.issued = take kept_issued
