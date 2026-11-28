@@ -504,6 +504,24 @@ struct Clip: Clone {
     last: u32,
 }
 
+/// A clip fitted (`import`), smoothed (`smoothed_clip`) and stood on the ground (`grounded`) in
+/// one go: three runs of the tool a clip spent 11 of a short clip's 38 s starting.
+fn imported(c: take Clip) -> Done {
+    let d = import(c.clone())
+    if d.failed.len() > 0 {
+        return d
+    }
+    let sm = smoothed_clip(c.clone())
+    if sm.failed.len() > 0 {
+        return sm
+    }
+    let g = grounded(take c)
+    if g.failed.len() > 0 {
+        return g
+    }
+    d
+}
+
 fn import(c: take Clip) -> Done {
     match import_or(c.clone()) {
         Ok(d) => d,
@@ -561,7 +579,7 @@ fn densest(xs: Vec<f32>, width: f32) -> f32 {
 const SOLE: f32 = 10.0
 
 /// How many steps the fit takes for a frame stood again above its floor (`grounded`).
-const REFIT_STEPS: u32 = 20
+const REFIT_STEPS: u32 = 8
 
 fn import_into<const S: u32, const D: u32, const P: u32>(
     body: Body<S>,
@@ -1340,13 +1358,42 @@ fn grounded_into<const S: u32, const D: u32, const P: u32>(
             low = min(low, min(a.y - cone.ra, b.y - cone.rb))
         }
         if low < -0.001 {
+            // Only the chains from the root to the segments with a part under the floor are
+            // searched (each held where it is, the root too, and each of their parts above the
+            // floor): every segment aimed searched the body's every number, 19 of a 130 frame
+            // clip's 34 s of import.
+            var under: [bool; S] = [false; S]
+            for cone in parts {
+                let (a, b) = cone.placed(at)
+                if a.y - cone.ra < 0.0 {
+                    under[cone.a.on] = true
+                }
+                if b.y - cone.rb < 0.0 {
+                    under[cone.b.on] = true
+                }
+            }
+            var chain: [bool; S] = [false; S]
+            chain[0] = true
+            for sg in 1..S {
+                for u in 1..S {
+                    if under[u] && body.above(sg, u) {
+                        chain[sg] = true
+                    }
+                }
+            }
             var aims: Vec<Aim> = Vec::new()
             for sg in 0..S {
-                aims.push(aim_frame(sg, at[sg], 1.0, 0.3))
+                if chain[sg] {
+                    aims.push(aim_frame(sg, at[sg], 1.0, 0.3))
+                }
             }
             for cone in parts {
-                aims.push(aim_floor(cone.a.on, cone.a.at, cone.ra, SOLE))
-                aims.push(aim_floor(cone.b.on, cone.b.at, cone.rb, SOLE))
+                if chain[cone.a.on] {
+                    aims.push(aim_floor(cone.a.on, cone.a.at, cone.ra, SOLE))
+                }
+                if chain[cone.b.on] {
+                    aims.push(aim_floor(cone.b.on, cone.b.at, cone.rb, SOLE))
+                }
             }
             p = fit(body, aims, p, REFIT_STEPS).pose
             x = [
@@ -1472,7 +1519,7 @@ pub fn tool() -> u32 {
         )
         return 0
     }
-    let done = all(take chosen, import)
+    let done = all(take chosen, imported)
     var secs = 0.0
     var failed = 0
     for d in done {
