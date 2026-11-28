@@ -411,12 +411,30 @@ pub const COARSE_BATCHES: u32 = 16
 pub const COARSE_WORDS: u32 = COARSE_ROWS + COARSE_ROW_WORDS * COARSE_BATCHES
 
 /// The pixels `coarse_pixels` judges: the middle one of each `COARSE_STRIDE` × `COARSE_STRIDE`
-/// block, a sample whose shares are the frame's (a judge of every pixel adds to the same few
-/// counts two million times a 1080p frame: 4.7 ms on the M4, inside the frames the gate times).
+/// block, a sample whose shares are the frame's.
 pub const COARSE_STRIDE: u32 = 4
 
-/// Each pixel of the frame's sample (`COARSE_STRIDE`) held to the rule: `counts[0]` the pixels judged, `[1]` those drawn
-/// coarser than the rule wants, `[2]` those of a batch that draws no cut, and each batch's row. A batch's `levels` is its
+/// The sampled pixels along a row of a frame `width` wide, and the rows of one `height` high.
+pub fn coarse_samples(width: u32, height: u32) -> vec2u {
+    vec2u((width + COARSE_STRIDE - 1) / COARSE_STRIDE, (height + COARSE_STRIDE - 1) / COARSE_STRIDE)
+}
+
+/// What `coarse_pixels` says of a sampled pixel, one word of its own (`marks`): 0 of a pixel that
+/// shows no mesh, else `MARK_JUDGED`, or `MARK_NO_CUT` of a batch that draws no cut, and of a
+/// judged pixel whether it is drawn coarser than the rule wants (`MARK_COARSER`), by how many
+/// levels in sixteenths (bits 3 to 10), which of the four counts by levels it is of (bits 11 and
+/// 12), and its batch's row (bits 16 to 19).
+const MARK_JUDGED: u32 = 1
+const MARK_NO_CUT: u32 = 2
+const MARK_COARSER: u32 = 4
+
+/// The sampled pixels one lane of `coarse_sums` adds up.
+pub const COARSE_RUN: u32 = 256
+
+/// Each pixel of the frame's sample (`COARSE_STRIDE`) held to the rule, its verdict written to its
+/// own word of `marks` (`coarse_sums` adds them into the counts: a judge that added to the same
+/// few counts from every pixel took 0.3 to 0.7 ms of each 1080p frame the gate times on the M4,
+/// its lanes waiting on one another). A batch's `levels` is its
 /// cut's grids, coarsest first, or with bit 31 set the one grid of a thing meshed in a frame of
 /// its own (placed or posed: its cell is the pixel's wherever the point lies). The point a
 /// pixel shows is the eye's ray to its depth (`NEAR / depth` along the view, the reversed depth of
@@ -437,26 +455,53 @@ pub(package) fn coarse_pixels(
     levels: [u32],
     rules: [f32],
     n_batches: u32,
-    counts: mut Atomics<u32>,
+    marks: mut Atomics<u32>,
     id: GlobalId,
 ) {
+    let samples = coarse_samples(width, height)
+    if id.x >= samples.x || id.y >= samples.y {
+        return
+    }
+    marks.store(
+        i: id.y * samples.x + id.x,
+        value: coarse_mark(vis, depth, width, height, eye, forward, right, up, focal, near, cuts, levels, rules, n_batches, id),
+    )
+}
+
+/// `coarse_pixels`' verdict of the sampled pixel `id` (`MARK_*`).
+fn coarse_mark(
+    vis: Texture<Rg32Uint>,
+    depth: DepthTexture,
+    width: u32,
+    height: u32,
+    eye: vec3,
+    forward: vec3,
+    right: vec3,
+    up: vec3,
+    focal: f32,
+    near: f32,
+    cuts: [GridSpec],
+    levels: [u32],
+    rules: [f32],
+    n_batches: u32,
+    id: GlobalId,
+) -> u32 {
     let x = id.x * COARSE_STRIDE + COARSE_STRIDE / 2
     let y = id.y * COARSE_STRIDE + COARSE_STRIDE / 2
     if x >= width || y >= height {
-        return
+        return 0
     }
     let h = vis.load(x, y).x
     if (h & 2147483648) == 0 {
-        return
+        return 0
     }
     let batch = (h >> 16) & 8191
     if batch >= n_batches || levels[batch] == 0 {
-        let _ = counts.add(i: 2, value: 1)
-        return
+        return MARK_NO_CUT
     }
     let z_rev = depth.load(x, y)
     if !(z_rev > 0.0) {
-        return
+        return 0
     }
     let size = vec2(f32(width), f32(height))
     let uv = ((vec2(f32(x), f32(y)) + vec2(0.5)) * 2.0 - size) / size.y
@@ -469,18 +514,90 @@ pub(package) fn coarse_pixels(
     let cell = if placed { cuts[batch * MAX_LOD_LEVELS].cell } else {
         drawn_cell(cuts, batch * MAX_LOD_LEVELS, levels[batch], p)
     }
-    let _ = counts.add(i: 0, value: 1)
     let px = 2.0 / (size.y * focal)
-    let row = COARSE_ROWS + COARSE_ROW_WORDS * min(batch, COARSE_BATCHES - 1)
-    let _ = counts.add(i: row, value: 1)
-    if cell > rules[batch] * px * t {
-        let _ = counts.add(i: 1, value: 1)
-        let _ = counts.add(i: row + 1, value: 1)
-        // The levels coarser: how many times the cell halves to meet the rule's (8 at most).
-        let levels_over = min(log2(cell / max(rules[batch] * px * t, 1.0e-9)), 8.0)
-        let sixteenths = u32(levels_over * 16.0 + 0.5)
-        let _ = counts.add(i: 3, value: sixteenths)
-        let _ = counts.add(i: row + 2, value: sixteenths)
-        let _ = counts.add(i: 4 + min(u32(max(ceil(levels_over), 1.0)) - 1, 3), value: 1)
+    let row = min(batch, COARSE_BATCHES - 1) << 16
+    if !(cell > rules[batch] * px * t) {
+        return MARK_JUDGED | row
+    }
+    // The levels coarser: how many times the cell halves to meet the rule's (8 at most).
+    let levels_over = min(log2(cell / max(rules[batch] * px * t, 1.0e-9)), 8.0)
+    let sixteenths = u32(levels_over * 16.0 + 0.5)
+    let by = min(u32(max(ceil(levels_over), 1.0)) - 1, 3)
+    MARK_JUDGED | MARK_COARSER | (sixteenths << 3) | (by << 11) | row
+}
+
+/// A run of `coarse_pixels`' marks (`COARSE_RUN` of the frame's `n`, a lane) added into the counts:
+/// `counts[0]` the pixels judged, `[1]` those drawn coarser than the rule wants, `[2]` those of a
+/// batch that draws no cut, `[3]` the levels coarser in sixteenths, `[4..8]` the coarser pixels by
+/// their levels, and each batch's row; a lane adds each count once, and a batch's row once a
+/// stretch of its pixels.
+@compute(64)
+pub(package) fn coarse_sums(marks: [u32], n: u32, counts: mut Atomics<u32>, id: GlobalId) {
+    let first = id.x * COARSE_RUN
+    if first >= n {
+        return
+    }
+    var judged: u32 = 0
+    var no_cut: u32 = 0
+    var coarser: u32 = 0
+    var sixteenths: u32 = 0
+    var by = vec4u(0)
+    // The stretch of one batch's pixels being added: its row, its pixels judged, those coarser,
+    // and their sixteenths.
+    var row: u32 = NONE
+    var stretch = vec3u(0)
+    for k in 0..COARSE_RUN {
+        let i = first + k
+        if i >= n {
+            break
+        }
+        let m = marks[i]
+        if (m & MARK_NO_CUT) != 0 {
+            no_cut += 1
+        } else if (m & MARK_JUDGED) != 0 {
+            let r = COARSE_ROWS + COARSE_ROW_WORDS * ((m >> 16) & 15)
+            if r != row {
+                add_stretch(mut counts, row, stretch)
+                row = r
+                stretch = vec3u(0)
+            }
+            judged += 1
+            stretch.x += 1
+            if (m & MARK_COARSER) != 0 {
+                let s = (m >> 3) & 255
+                coarser += 1
+                sixteenths += s
+                stretch.y += 1
+                stretch.z += s
+                let b = (m >> 11) & 3
+                by += vec4u(if b == 0 { 1 } else { 0 }, if b == 1 { 1 } else { 0 }, if b == 2 { 1 } else { 0 }, if b == 3 { 1 } else { 0 })
+            }
+        }
+    }
+    add_stretch(mut counts, row, stretch)
+    add_some(mut counts, 0, judged)
+    add_some(mut counts, 1, coarser)
+    add_some(mut counts, 2, no_cut)
+    add_some(mut counts, 3, sixteenths)
+    add_some(mut counts, 4, by.x)
+    add_some(mut counts, 5, by.y)
+    add_some(mut counts, 6, by.z)
+    add_some(mut counts, 7, by.w)
+}
+
+/// A stretch of one batch's judged pixels added to its row (none before the first).
+fn add_stretch(counts: mut Atomics<u32>, row: u32, stretch: vec3u) {
+    if row == NONE {
+        return
+    }
+    add_some(mut counts, row, stretch.x)
+    add_some(mut counts, row + 1, stretch.y)
+    add_some(mut counts, row + 2, stretch.z)
+}
+
+/// `value` added to `counts[i]`, when it is any.
+fn add_some(counts: mut Atomics<u32>, i: u32, value: u32) {
+    if value > 0 {
+        let _ = counts.add(i: i, value: value)
     }
 }

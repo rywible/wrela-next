@@ -22,12 +22,15 @@ use mesh::emit::{
 }
 use mesh::outline::{
     SLOT_BESIDE, SLOT_BRICK_WORDS, SLOT_LINE,
-    SLOT_WORDS, cert_due, certify_watched, forget_frame, keep_slots, outline_quads,
-    THIN_BESIDE, THIN_DUE, THIN_MESHED, prep_meshed_thin, stale_beside, thin_due, thin_watched,
-    thin_watched_octants, uncertified, watch_tally, zero_words,
+    SLOT_WORDS, cert_due, certify_watched, keep_slots, outline_quads,
+    THIN_BESIDE, THIN_DUE, THIN_MESHED, prep_meshed_thin, thin_due, thin_watched,
+    thin_watched_octants, uncertified, watch_slots, watch_tally, zero_words,
 }
 use mesh::rings::{build_ring_grids, grid_reached, ring_reach}
-use mesh::pool::{BrickPool, COMPACT_GROUPS, COMPACT_PER_GROUP, CUT_ROOM, GATE_WORDS, brick_pool}
+use mesh::pool::{
+    BrickPool, COMPACT_GROUPS, COMPACT_PER_GROUP, CUT_ROOM, CutShare, GATE_WHOLE, GATE_WORDS, brick_pool,
+    cut_share,
+}
 use mesh::grid::{
     ActiveBrick, BrickBound, CAP_EXACT_MAX, CAP_SEAM, CAP_SURF, CERT_SLICE, TALLY_WORDS,
     CHUNK_BRICKS, COLD_CREASE_SLICES, CORNERS_BRICK, CREASE_SLICE, CREASE_SLICE_LEAST, CULL_CHUNK, CUT_BRICKS,
@@ -184,6 +187,9 @@ pub struct ExtractScratch {
     pub pool_gate: GpuBuffer<u32>,
     /// The slots a pool's commit draws (none when it draws nothing new).
     pub pool_drawn_slots: GpuBuffer<u32>,
+    /// A gate that says an update drew its whole cut (`mesh::pool::GATE_WHOLE`): what a compaction
+    /// no update decides reads (`mesh::pool::compact_slots`).
+    pub gate_whole: GpuBuffer<u32>,
     pub alive_args: GpuBuffer<DispatchArgs>,
     pub max_bricks: u32,
     pub grids_cap: u32,
@@ -369,6 +375,7 @@ pub fn extract_scratch(max_bricks: u32, lattice: vec3, cell_px: f32 = CELL_PX) -
         pool_stats: buffer(8),
         pool_gate: buffer(GATE_WORDS),
         pool_drawn_slots: buffer_of([0]),
+        gate_whole: buffer_of([GATE_WHOLE, 0, 0, 0]),
         alive_args: buffer_of([DispatchArgs { x: 0, y: 1, z: 1 }]),
         max_bricks,
         grids_cap,
@@ -475,6 +482,9 @@ pub struct MeshBatch {
     pub(package) prev_deformed_dirty: bool,
     pub is_deformed: bool,
     pub indices: GpuBuffer<u32>,
+    /// A pooled mesh's eye's share of its drawn cut (`mesh::pool::CutShare`): what the eye's
+    /// frustum may see (`cull_eye`).
+    pub eye: CutShare,
     pub trans_indices: GpuBuffer<u32>,
     /// The partly transmissive quads of `trans_indices` again (`emit_quad`): what the G-buffer's
     /// `_cut_` draw reads, so a wholly transmissive thing's quads never reach the G-buffer.
@@ -680,6 +690,9 @@ pub struct MeshBatch {
     /// placement. The eye and the extraction its outline was last found for.
     pub(package) watched: bool,
     pub(package) watch_bits: GpuBuffer<u32>,
+    /// Whether each slot's brick is drawn and in the eye's view, this watch's run
+    /// (`outline::watch_slots`).
+    pub(package) watch_seen: GpuBuffer<u32>,
     pub(package) slot_bricks: GpuBuffer<u32>,
     pub(package) patch_slot_base: GpuBuffer<u32>,
     pub(package) quad_recs: AppendBuffer<vec4u>,
@@ -991,6 +1004,7 @@ pub fn mesh_batch(max_bricks: u32) -> MeshBatch {
         prev_deformed_dirty: false,
         is_deformed: false,
         indices: buffer(6),
+        eye: cut_share(),
         trans_indices: buffer(6),
         cut_indices: buffer(6),
         tri_count: buffer_of(Vec::filled(TRI_WORDS, 0)),
@@ -1149,6 +1163,7 @@ pub fn mesh_batch(max_bricks: u32) -> MeshBatch {
         cpu_bones: Vec::new(),
         watched: false,
         watch_bits: buffer(SLOT_WORDS),
+        watch_seen: buffer(1),
         slot_bricks: buffer(SLOT_BRICK_WORDS),
         patch_slot_base: buffer_of([0]),
         quad_recs: append_buffer(1),
@@ -1327,6 +1342,7 @@ impl MeshBatch {
             self.watch_slots_cap = want_slots
             self.slot_bricks = buffer(self.watch_slots_cap * SLOT_BRICK_WORDS)
             self.watch_bits = buffer(self.watch_slots_cap * SLOT_WORDS)
+            self.watch_seen = buffer(self.watch_slots_cap)
             grew = true
         }
         let quads = max(self.cap_indices, self.pool.idx_cap) / 6 + 1
@@ -1526,25 +1542,22 @@ impl MeshBatch {
         self.watch_run = self.watch_run.wrapping_add(1)
         self.watch_short = false
         self.watch_capped = false
-        let fc = frustum_cull_view(v, margin: 1.08)
         label("mesh_watch")
         let fbuf = buffer_of([field])
         let fields = fbuf.items()
         let slots = self.cpu_brick_slots
         self.exact_cells.count_from(self.exact_base.items())
         dispatch(
-            forget_frame.bind(slots: slots, bits: mut self.watch_bits),
-            over: slots * (SLOT_BESIDE - SLOT_LINE),
-        )
-        dispatch(
-            stale_beside.bind(
+            watch_slots.bind(
                 count: slots,
                 slots: self.slot_bricks.items(),
                 alive: self.brick_alive.items(),
                 origin: self.watch_origin,
                 shift: self.watch_shift,
                 eye: eye,
+                fc: frustum_cull_view(v, margin: 1.08),
                 bits: mut self.watch_bits,
+                seen: self.watch_seen.span_mut(start: 0, count: slots),
             ),
             over: slots,
         )
@@ -1565,12 +1578,11 @@ impl MeshBatch {
             indices: quad_indices,
             verts: self.verts.items(),
             slots: self.slot_bricks.items(),
-            alive: self.brick_alive.items(),
+            seen: self.watch_seen.items(),
             origin: self.watch_origin,
             shift: self.watch_shift,
             first: 0,
             eye: eye,
-            fc: fc,
             cands_room: 0,
             beside_room: 0,
             bits: mut self.watch_bits,
@@ -1639,12 +1651,11 @@ impl MeshBatch {
             count: self.thin_keep.count(),
             cap: self.watch_verts_cap,
             slots: self.slot_bricks.items(),
-            alive: self.brick_alive.items(),
+            seen: self.watch_seen.items(),
             origin: self.watch_origin,
             shift: self.watch_shift,
             first: 0,
             eye: eye,
-            fc: fc,
             thin_proof: self.thin_proof.items(),
             bits: mut self.watch_bits,
             exact_cells: mut self.exact_cells,
@@ -1685,12 +1696,11 @@ impl MeshBatch {
                     indices: quad_indices,
                     verts: self.verts.items(),
                     slots: self.slot_bricks.items(),
-                    alive: self.brick_alive.items(),
+                    seen: self.watch_seen.items(),
                     origin: self.watch_origin,
                     shift: self.watch_shift,
                     first: k * quad_slice,
                     eye: eye,
-                    fc: fc,
                     cands_room: 4294967295,
                     beside_room: 4294967295,
                     bits: mut self.watch_bits,
@@ -1819,12 +1829,11 @@ impl MeshBatch {
                     count: self.thin_keep.count(),
                     cap: self.watch_verts_cap,
                     slots: self.slot_bricks.items(),
-                    alive: self.brick_alive.items(),
+                    seen: self.watch_seen.items(),
                     origin: self.watch_origin,
                     shift: self.watch_shift,
                     first: k * due_slice,
                     eye: eye,
-                    fc: fc,
                     thin_proof: self.thin_proof.items(),
                     bits: mut self.watch_bits,
                     exact_cells: mut self.exact_cells,

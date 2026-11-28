@@ -26,16 +26,19 @@ use mesh::extract::{ChunkMesh, EXTRACT_INDIRECT, ExtractScratch, MeshBatch, TRI_
 use mesh::grid::{
     ActiveBrick, BRICK, CAP_EXACT_MAX, CHUNK_BRICKS, CUT_BRICKS, ExactCell, GridSpec, MeshVertex, NONE,
     OVERFLOW_BRICKS, OVERFLOW_CREASES, OVERFLOW_CUT, OVERFLOW_EXACT, OVERFLOW_INDICES, OVERFLOW_THIN,
-    OVERFLOW_TRANS, OVERFLOW_UNLOCAL, SLICES_MOST, TALLY_DOUBLED, TALLY_LOST, VERTS_BRICK, brick_in_hole,
-    frustum_cull_none,
+    OVERFLOW_TRANS, OVERFLOW_UNLOCAL, SLICES_MOST, TALLY_DOUBLED, TALLY_LOST, VERTS_BRICK, FrustumCull,
+    box_in_frustum, brick_in_hole, frustum_cull_none, frustum_cull_view,
 }
+use picture::eye::View
+use std::hash::{Hasher, StateHash}
+use std::io::Pending
 use mesh::outline::{SLOT_BRICK_WORDS, SLOT_WORDS, zero_words}
 use std::collections::{Vec, swap}
 use std::field::Field
 use std::gpu::{
     Append, AppendBuffer, Atomics, DispatchArgs, DrawIndexedArgs, GlobalId, GpuBuffer, GpuSpan,
     LocalId, One, Slots, WorkgroupId, append_buffer, buffer, buffer_of, copy, dispatch, kernel_work,
-    label, write,
+    label, read, write,
 }
 
 /// Words per slot in `BrickPool::meta`: its first index in the arena and how many.
@@ -611,25 +614,35 @@ pub(package) fn compact_local_offsets(
     }
 }
 
-/// The commit's copies, none when the update draws nothing new: the slots it draws (`drawn_slots`,
-/// what the indices' copy and its slices read), the exact cells' dispatch, and the live marks'.
+/// The slots a compaction draws (`drawn_slots`, what the indices' copy and its slices read): the
+/// listed ones, or none when the update draws nothing new.
+@strict
+@compute(1)
+pub(package) fn compact_slot_count(
+    gate: [u32],
+    draw_count: [u32],
+    cap_slots: u32,
+    drawn_slots: mut One<u32>,
+    id: GlobalId,
+) {
+    drawn_slots.set(id, if gate[GATE_COMMIT] != GATE_NONE { min(draw_count[0], cap_slots) } else { 0 })
+}
+
+/// The commit's other copies, none when the update draws nothing new: the exact cells' dispatch,
+/// and the live marks'.
 @strict
 @compute(1)
 pub(package) fn prep_compact_args(
     gate: [u32],
-    draw_count: [u32],
-    cap_slots: u32,
+    drawn_slots: [u32],
     exact_count: [u32],
     cap_pool_exact: u32,
-    drawn_slots: mut One<u32>,
     exact_copy_args: mut One<DispatchArgs>,
     alive_args: mut One<DispatchArgs>,
     id: GlobalId,
 ) {
     let on = gate[GATE_COMMIT] != GATE_NONE
-    let n = if on { min(draw_count[0], cap_slots) } else { 0 }
-    drawn_slots.set(id, n)
-    alive_args.set(id, DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 })
+    alive_args.set(id, DispatchArgs { x: (drawn_slots[0] + 63) / 64, y: 1, z: 1 })
     let pe = if on { min(exact_count[0], cap_pool_exact) } else { 0 }
     exact_copy_args.set(id, DispatchArgs { x: (pe + 63) / 64, y: 1, z: 1 })
 }
@@ -841,6 +854,168 @@ pub(package) fn finish_pool_draw(
     marks.store(i: MARK_DRAWN_VERTS, value: verts_count[0])
     marks.store(i: MARK_DRAWN_EXACT, value: raw_ex)
     marks.store(i: MARK_DRAWN_SEAM_CELLS, value: tri_count.load(i: 12))
+}
+
+// ---- the eye's share of the drawn cut -----------------------------------------------------------
+//
+// A cut is kept by the eye's distance alone, all round it, so that a turn changes no brick; but
+// the eye sees only what is before it, and a cut drawn whole sends every triangle behind and
+// beside the eye through its visibility pass. So the drawn cut's slots are held to the eye's
+// frustum by their bricks' boxes (`eye_slots`), and the indices of those it may see are copied
+// from the arena into a list of the eye's own (`CutShare`, by the commit's compaction:
+// `compact_slots`), which the eye's pass draws and resolves. The whole cut's list
+// (`MeshBatch::indices`) stays what every other view of the mesh draws: the sun's maps hold
+// nearly all of a cut (of SCENE 10's two pooled cuts, all of one and 82% of the other fall on
+// the map fitted to its eye, and a share made for it between the raster passes cost the frame
+// 0.96 ms on the M4).
+
+/// How far past its own cells a brick's triangles reach, in cells: a quad about an edge the brick
+/// owns takes a vertex of the cell before it, and its share of a 2:1 stitch one of the coarser
+/// cell beside its face, two of its own cells wide.
+const BRICK_REACH: f32 = 2.0
+
+/// How much wider than the eye's own the frustum its share of a cut is held to is (the outline's
+/// watch's margin): room for a frame's subpixel jitters of the eye.
+const EYE_MARGIN: f32 = 1.08
+
+/// The box that holds every triangle of the brick whose key is `key` (`brick_key`), on the lattice
+/// at `origin` and `shift` (`grid::lattice`): its cells, and `BRICK_REACH` more each way.
+pub fn key_box(key: vec4u, origin: vec3, shift: vec3) -> (vec3, vec3) {
+    let cell = exp2(f32((key.w >> 16) & 63) - 32.0)
+    let lo = origin + vec3(f32(key.x), f32(key.y), f32(key.z)) * (f32(BRICK) * cell) + shift
+    (lo - vec3(BRICK_REACH * cell), lo + vec3((f32(BRICK) + BRICK_REACH) * cell))
+}
+
+/// The box of slot `s`'s brick (`key_box`), if the slot is of the drawn cut (`alive`) and draws
+/// a triangle.
+fn drawn_box(s: u32, alive: [u32], keys: [u32], meta: [u32], cap: u32, origin: vec3, shift: vec3) -> Option<(vec3, vec3)> {
+    if s >= cap || alive[s] == 0 || meta[s * POOL_META_WORDS + 1] == 0 {
+        return None
+    }
+    Some(key_box(vec4u(keys[s * 4], keys[s * 4 + 1], keys[s * 4 + 2], keys[s * 4 + 3]), origin, shift))
+}
+
+/// Each slot of the drawn cut whose brick the frustum `fc` may see, listed (`seen`).
+@compute(64)
+pub(package) fn eye_slots(
+    alive: [u32],
+    keys: [u32],
+    meta: [u32],
+    cap: u32,
+    origin: vec3,
+    shift: vec3,
+    fc: FrustumCull,
+    seen: mut Append<u32>,
+    id: GlobalId,
+) {
+    match drawn_box(id.x, alive, keys, meta, cap, origin, shift) {
+        Some((lo, hi)) => {
+            if box_in_frustum(lo, hi, fc) {
+                let _ = seen.push(id.x)
+            }
+        },
+        None => {},
+    }
+}
+
+/// A share's draw of the indices `drawn` its slots hold, as many as its list has room for; and
+/// for a report (`CutShare::said`), `counts`: those indices and the whole cut's (`whole`).
+@compute(1)
+pub(package) fn share_draw_args(
+    drawn: [u32],
+    whole: [u32],
+    cap_indices: u32,
+    args: mut One<DrawIndexedArgs>,
+    counts: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let n = min(drawn[0], cap_indices)
+    args.set(id, DrawIndexedArgs { indices: n, instances: if n > 0 { 1 } else { 0 }, first_index: 0, base_vertex: 0, first_instance: 0 })
+    counts.store(i: 0, value: n)
+    counts.store(i: 1, value: whole[0])
+}
+
+/// The eye's share of a pooled mesh's drawn cut (above): the indices of the bricks the eye may
+/// see, their sum and their draw, and whether the eye's pass draws them (`on`) and not the
+/// mesh's whole list.
+pub struct CutShare {
+    pub indices: GpuBuffer<u32>,
+    pub(package) drawn: GpuBuffer<u32>,
+    pub args: GpuBuffer<DrawIndexedArgs>,
+    pub on: bool,
+    /// What the share was last made of (the view and the mesh's extraction, `MeshBatch::cull_eye`):
+    /// made again only when it changes. 0 for none.
+    pub(package) key: u64,
+    /// The share's indices and the whole cut's, for a report (`said`).
+    pub(package) counts: GpuBuffer<u32>,
+    pub(package) poll: Option<Pending<u32>>,
+    pub(package) read: vec2u,
+}
+
+pub fn cut_share() -> CutShare {
+    CutShare {
+        indices: buffer(6),
+        drawn: buffer_of([0]),
+        args: buffer_of([DrawIndexedArgs { indices: 0, instances: 0, first_index: 0, base_vertex: 0, first_instance: 0 }]),
+        on: false,
+        key: 0,
+        counts: buffer_of([0, 0]),
+        poll: None,
+        read: vec2u(0, 0),
+    }
+}
+
+impl CutShare {
+    /// Makes the share of the slots listed in `scratch.draw_slots`: their indices (`meta`'s
+    /// slices of `arena`) copied into its list, which has room for the whole cut's (`room`, its
+    /// sum in `whole`), and its draw written.
+    fn gather(mut self, scratch: mut ExtractScratch, meta: GpuSpan<u32>, arena: GpuSpan<u32>, whole: GpuSpan<u32>, room: u32) {
+        if self.indices.len() != room {
+            self.indices = buffer(room)
+        }
+        compact_slots(
+            mut scratch,
+            whole: true,
+            meta: meta,
+            arena: arena,
+            cap_indices: room,
+            into: mut self.indices,
+            drawn: mut self.drawn,
+        )
+        dispatch(
+            share_draw_args.bind(
+                drawn: self.drawn.items(),
+                whole: whole,
+                cap_indices: room,
+                args: mut self.args,
+                counts: mut self.counts,
+            ),
+            over: 1,
+        )
+        self.on = true
+    }
+
+    /// The share's indices and the whole cut's, as last read; each asking puts up a read of the
+    /// share as it now is (`MeshSight::extraction_report`).
+    pub fn said(mut self) -> vec2u {
+        match mut self.poll {
+            Some(p) => match p.poll() {
+                Some(Ok(c)) => {
+                    self.read = vec2u(c[0], c[1])
+                    self.poll = None
+                },
+                Some(Err(_)) => {
+                    self.poll = None
+                },
+                None => {},
+            },
+            None => {},
+        }
+        if self.on && self.poll.is_none() {
+            self.poll = Some(read(self.counts.items()))
+        }
+        self.read
+    }
 }
 
 /// A pooled mesh's own state (`MeshBatch::pool`): its slots' keys and slices of the index arena,
@@ -1064,6 +1239,105 @@ pub fn brick_pool() -> BrickPool {
         cut_kept: 0,
         rebase_gen: 0,
         r: rebase_buffers(),
+    }
+}
+
+/// The compaction: the indices of the slots listed in `scratch.draw_slots`, each slot's slice of
+/// `arena` (`meta`), copied one after another into `into` (as many as `cap_indices` of them), and
+/// their sum written to `drawn`. A pool's commit's (when its update draws its cut:
+/// `scratch.pool_gate`, else nothing is copied and `drawn` stays), and with `whole` the eye's
+/// share's, which is copied whatever an update said (`MeshBatch::cull_eye`).
+pub(package) fn compact_slots(
+    scratch: mut ExtractScratch,
+    whole: bool,
+    meta: GpuSpan<u32>,
+    arena: GpuSpan<u32>,
+    cap_indices: u32,
+    into: mut GpuBuffer<u32>,
+    drawn: mut GpuBuffer<u32>,
+) {
+    let compact_cap = COMPACT_GROUPS * COMPACT_PER_GROUP
+    let gate = if whole { scratch.gate_whole.items() } else { scratch.pool_gate.items() }
+    dispatch(
+        compact_count_groups.bind(
+            gate: gate,
+            draw_slots: scratch.draw_slots.items(),
+            draw_count: scratch.draw_slots.count(),
+            cap_slots: compact_cap,
+            meta: meta,
+            group_sums: scratch.compact_group_sums.items_mut(),
+        ),
+        over: COMPACT_GROUPS,
+    )
+    dispatch(
+        compact_scan_groups.bind(
+            gate: gate,
+            group_sums: scratch.compact_group_sums.items(),
+            group_offsets: mut scratch.compact_group_offsets,
+            drawn: mut drawn,
+        ),
+        over: 1,
+    )
+    dispatch(
+        compact_local_offsets.bind(
+            gate: gate,
+            draw_slots: scratch.draw_slots.items(),
+            draw_count: scratch.draw_slots.count(),
+            cap_slots: compact_cap,
+            meta: meta,
+            group_offsets: scratch.compact_group_offsets.items(),
+            draw_slot_dst: mut scratch.draw_slot_dst,
+        ),
+        over: COMPACT_GROUPS,
+    )
+    dispatch(
+        compact_slot_count.bind(
+            gate: gate,
+            draw_count: scratch.draw_slots.count(),
+            cap_slots: compact_cap,
+            drawn_slots: mut scratch.pool_drawn_slots,
+        ),
+        over: 1,
+    )
+    let copy_k = compact_copy_indices.bind(
+        draw_slots: scratch.draw_slots.items(),
+        draw_count: scratch.draw_slots.count(),
+        cap_slots: compact_cap,
+        first: 0,
+        meta: meta,
+        draw_slot_dst: scratch.draw_slot_dst.items(),
+        arena: arena,
+        cap_draw_indices: cap_indices,
+        draw_indices: mut into,
+    )
+    let copy_slice = clamp(lane_slice(kernel_work(copy_k), most: compact_cap * 64) / 64, 64, 32768)
+    let copy_slices = min((compact_cap + copy_slice - 1) / copy_slice, SLICES_MOST)
+    dispatch(
+        prep_super_sub.bind(
+            super_count: scratch.pool_drawn_slots.items(),
+            cap_super: compact_cap,
+            most: copy_slice,
+            slices: copy_slices,
+            args: scratch.surf_args.span_mut(start: 0, count: copy_slices),
+        ),
+        over: copy_slices,
+    )
+    for k in 0..copy_slices {
+        dispatch(
+            compact_copy_indices.bind(
+                draw_slots: scratch.draw_slots.items(),
+                draw_count: scratch.pool_drawn_slots.items(),
+                cap_slots: compact_cap,
+                first: k * copy_slice,
+                meta: meta,
+                draw_slot_dst: scratch.draw_slot_dst.items(),
+                arena: arena,
+                cap_draw_indices: cap_indices,
+                draw_indices: mut into,
+            ),
+            groups: scratch.surf_args.at(k),
+            most: copy_slice,
+        )
     }
 }
 
@@ -1434,29 +1708,8 @@ impl MeshBatch {
             )
             ifirst += n
         }
-        // Their own words, outline records, thin cells and exact cells, renamed.
-        dispatch(
-            rebase_copy_slots.bind(
-                slots: slots,
-                keep: self.pool.r.keep.items(),
-                new_id: self.pool.r.new_id.items(),
-                new_first: self.pool.r.new_first.items(),
-                meta: self.pool.meta.items(),
-                keys: self.pool.keys.items(),
-                stamp: self.pool.stamp.items(),
-                slot_bricks: self.slot_bricks.items(),
-                watch_bits: self.watch_bits.items(),
-                alive: self.brick_alive.items(),
-                watched: if use_exact { 1 } else { 0 },
-                new_meta: mut self.pool.r.meta,
-                new_keys: mut self.pool.r.keys,
-                new_stamp: mut self.pool.r.stamp,
-                new_slot_bricks: mut self.pool.r.slot_bricks,
-                new_watch_bits: mut self.pool.r.watch_bits,
-                new_alive: mut self.pool.r.alive,
-            ),
-            over: cap,
-        )
+        // Their own words, outline records, thin cells and exact cells, renamed (no slot past the
+        // kept ones alive).
         let n_alive = self.pool.r.alive.len()
         dispatch(zero_words.bind(words: self.pool.r.alive.items_mut()), over: n_alive)
         dispatch(
@@ -1642,91 +1895,26 @@ impl MeshBatch {
         // The commit: the cut's slots' indices copied into the draw, its slots alive, its exact
         // cells copied; none of it when the cut is not whole.
         let compact_cap = COMPACT_GROUPS * COMPACT_PER_GROUP
-        dispatch(
-            compact_count_groups.bind(
-                gate: scratch.pool_gate.items(),
-                draw_slots: scratch.draw_slots.items(),
-                draw_count: scratch.draw_slots.count(),
-                cap_slots: compact_cap,
-                meta: self.pool.meta.items(),
-                group_sums: scratch.compact_group_sums.items_mut(),
-            ),
-            over: COMPACT_GROUPS,
-        )
-        dispatch(
-            compact_scan_groups.bind(
-                gate: scratch.pool_gate.items(),
-                group_sums: scratch.compact_group_sums.items(),
-                group_offsets: mut scratch.compact_group_offsets,
-                drawn: mut self.pool.drawn,
-            ),
-            over: 1,
-        )
-        dispatch(
-            compact_local_offsets.bind(
-                gate: scratch.pool_gate.items(),
-                draw_slots: scratch.draw_slots.items(),
-                draw_count: scratch.draw_slots.count(),
-                cap_slots: compact_cap,
-                meta: self.pool.meta.items(),
-                group_offsets: scratch.compact_group_offsets.items(),
-                draw_slot_dst: mut scratch.draw_slot_dst,
-            ),
-            over: COMPACT_GROUPS,
+        compact_slots(
+            mut scratch,
+            whole: false,
+            meta: self.pool.meta.items(),
+            arena: self.pool.indices.items(),
+            cap_indices: self.cap_indices,
+            into: mut self.indices,
+            drawn: mut self.pool.drawn,
         )
         dispatch(
             prep_compact_args.bind(
                 gate: scratch.pool_gate.items(),
-                draw_count: scratch.draw_slots.count(),
-                cap_slots: compact_cap,
+                drawn_slots: scratch.pool_drawn_slots.items(),
                 exact_count: self.pool.exact.count(),
                 cap_pool_exact: self.pool.exact_cap,
-                drawn_slots: mut scratch.pool_drawn_slots,
                 exact_copy_args: mut scratch.compact_exact_args,
                 alive_args: mut scratch.alive_args,
             ),
             over: 1,
         )
-        let copy_k = compact_copy_indices.bind(
-            draw_slots: scratch.draw_slots.items(),
-            draw_count: scratch.draw_slots.count(),
-            cap_slots: compact_cap,
-            first: 0,
-            meta: self.pool.meta.items(),
-            draw_slot_dst: scratch.draw_slot_dst.items(),
-            arena: self.pool.indices.items(),
-            cap_draw_indices: self.cap_indices,
-            draw_indices: mut self.indices,
-        )
-        let copy_slice = clamp(lane_slice(kernel_work(copy_k), most: compact_cap * 64) / 64, 64, 32768)
-        let copy_slices = min((compact_cap + copy_slice - 1) / copy_slice, SLICES_MOST)
-        dispatch(
-            prep_super_sub.bind(
-                super_count: scratch.pool_drawn_slots.items(),
-                cap_super: compact_cap,
-                most: copy_slice,
-                slices: copy_slices,
-                args: scratch.surf_args.span_mut(start: 0, count: copy_slices),
-            ),
-            over: copy_slices,
-        )
-        for k in 0..copy_slices {
-            dispatch(
-                compact_copy_indices.bind(
-                    draw_slots: scratch.draw_slots.items(),
-                    draw_count: scratch.pool_drawn_slots.items(),
-                    cap_slots: compact_cap,
-                    first: k * copy_slice,
-                    meta: self.pool.meta.items(),
-                    draw_slot_dst: scratch.draw_slot_dst.items(),
-                    arena: self.pool.indices.items(),
-                    cap_draw_indices: self.cap_indices,
-                    draw_indices: mut self.indices,
-                ),
-                groups: scratch.surf_args.at(k),
-                most: copy_slice,
-            )
-        }
         dispatch(
             pool_reset_alive.bind(gate: scratch.pool_gate.items(), n: self.pool.cap, alive: mut self.brick_alive),
             over: self.pool.cap,
@@ -1786,6 +1974,53 @@ impl MeshBatch {
         if use_exact {
             copy(from: self.exact_cells.count().sub(start: 0, count: 1), to: self.exact_base.items_mut())
         }
+    }
+
+    /// The eye's share of the drawn cut, for the eye `v` (`CutShare`, `eye_slots`): what this
+    /// frame's eye passes draw and resolve. The frustum is the unjittered eye's with the margin
+    /// the outline's watch takes, which holds a frame's subpixel jitters; a share made for this
+    /// eye of this extraction stands. A mesh that is no pool's draws its whole list.
+    pub fn cull_eye(mut self, scratch: mut ExtractScratch, v: View) {
+        if !self.pooled || !self.built || self.inst_count == 0 {
+            self.eye.on = false
+            self.eye.key = 0
+            return
+        }
+        var h = Hasher::new()
+        v.at.state_hash(mut h)
+        v.forward.state_hash(mut h)
+        v.right.state_hash(mut h)
+        v.focal.state_hash(mut h)
+        v.size.state_hash(mut h)
+        self.gen.state_hash(mut h)
+        self.indices.len().state_hash(mut h)
+        let key = h.finish() | 1
+        if self.eye.on && self.eye.key == key {
+            return
+        }
+        label("mesh_eye_cull")
+        scratch.draw_slots.clear()
+        dispatch(
+            eye_slots.bind(
+                alive: self.brick_alive.items(),
+                keys: self.pool.keys.items(),
+                meta: self.pool.meta.items(),
+                cap: self.pool.cap,
+                origin: self.pool.origin,
+                shift: self.pool.shift,
+                fc: frustum_cull_view(v, margin: EYE_MARGIN),
+                seen: mut scratch.draw_slots,
+            ),
+            over: self.pool.cap,
+        )
+        self.eye.gather(mut scratch, self.pool.meta.items(), self.pool.indices.items(), self.pool.drawn.items(), self.indices.len())
+        self.eye.key = key
+    }
+
+    /// The indices the eye's visibility pass draws and resolves this frame: the eye's share of a
+    /// pooled cut (`cull_eye`), else the mesh's whole list.
+    pub fn eye_list(self) -> GpuSpan<u32> {
+        if self.eye.on { self.eye.indices.items() } else { self.indices.items() }
     }
 
     /// One update of a pooled mesh (`mesh::pool`) to the cut `cut` (its nested grids, in

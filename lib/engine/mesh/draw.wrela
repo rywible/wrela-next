@@ -9,7 +9,7 @@ use matter::world::one
 use mesh::cull::{HiZCuller, hiz_culler}
 use mesh::extract::{ExtractScratch, MeshBatch, extract_scratch, mesh_batch}
 use mesh::grid::{CELL_PX, GridSpec, MAX_LOD_LEVELS, TALLY_WORDS, placement}
-use mesh::rings::{COARSE_STRIDE, COARSE_WORDS, coarse_pixels}
+use mesh::rings::{COARSE_RUN, COARSE_WORDS, coarse_pixels, coarse_samples, coarse_sums}
 use std::strict::{StrictCheck, strict_check}
 use mesh::height::{CLIP_RINGS, ClipmapMesh, clipmap_mesh, height_vs}
 use mesh::light::{
@@ -54,6 +54,8 @@ pub struct MeshSight {
     ring_levels: GpuBuffer<u32>,
     ring_rules: GpuBuffer<f32>,
     ring_counts: GpuBuffer<u32>,
+    /// Each sampled pixel's verdict of a counted frame (`rings::coarse_pixels`' `marks`).
+    ring_marks: GpuBuffer<u32>,
     /// Whether the next frame's pixels are counted against the rule, right after its opaque
     /// visibility pass (`count_coarse`).
     ring_asked: bool,
@@ -133,6 +135,7 @@ pub fn mesh_sight(gi: bool = true, place: u32 = 0, cell_px: f32 = CELL_PX) -> Me
         ring_levels: buffer(1),
         ring_rules: buffer(1),
         ring_counts: buffer(COARSE_WORDS),
+        ring_marks: buffer(1),
         ring_asked: false,
         place_all: texture(width: 1, height: 1),
         hdr_direct: texture(width: 1, height: 1),
@@ -1273,6 +1276,10 @@ impl MeshSight {
             if self.batches[i].pooled {
                 out.push_str(f"[pool hits={self.batches[i].pool.hits} misses={self.batches[i].pool.misses} slots={self.batches[i].pool.used_slots}/{self.batches[i].pool.cap} late={self.batches[i].late_frames}/{self.batches[i].max_late_streak} updates={self.batches[i].pool.updates} chunks={self.batches[i].pool.chunks} rebases={self.batches[i].pool.rebases} colds={self.batches[i].pool.colds} (grown {self.batches[i].pool.colds_grown}) let go {self.batches[i].pool.cold_dropped} reach={self.batches[i].ring_reach}]")
             }
+            let eye = self.batches[i].eye.said()
+            if eye.y > 0 {
+                out.push_str(f"[the eye draws {eye.x} of its cut's {eye.y} indices]")
+            }
             if self.batches[i].watch_exact > 0 {
                 out.push_str(f"(exact {self.batches[i].watch_exact}: base, after certs, after beside {self.batches[i].watch_split}; lists {self.batches[i].watch_hint}; short runs {self.batches[i].watch_short_runs} leaving {self.batches[i].watch_unasked})")
             }
@@ -1355,6 +1362,11 @@ impl MeshSight {
             rules.push(self.batches[i].drawn_rule)
         }
         write(mut self.ring_rules, 0, rules)
+        let samples = coarse_samples(width, height)
+        let n_samples = samples.x * samples.y
+        if self.ring_marks.len() != n_samples {
+            self.ring_marks = buffer(n_samples)
+        }
         label("mesh_ring_judge")
         dispatch(
             coarse_pixels.bind(
@@ -1372,9 +1384,13 @@ impl MeshSight {
                 levels: self.ring_levels.items(),
                 rules: self.ring_rules.items(),
                 n_batches: n,
-                counts: mut self.ring_counts,
+                marks: mut self.ring_marks,
             ),
-            groups: ((width + 8 * COARSE_STRIDE - 1) / (8 * COARSE_STRIDE), (height + 8 * COARSE_STRIDE - 1) / (8 * COARSE_STRIDE), 1),
+            groups: ((samples.x + 7) / 8, (samples.y + 7) / 8, 1),
+        )
+        dispatch(
+            coarse_sums.bind(marks: self.ring_marks.items(), n: n_samples, counts: mut self.ring_counts),
+            over: (n_samples + COARSE_RUN - 1) / COARSE_RUN,
         )
     }
 

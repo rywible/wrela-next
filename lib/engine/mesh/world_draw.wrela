@@ -266,6 +266,7 @@ impl<M: Field<Substance> + StateHash + GpuData> MeshWorld for One<M> {
         }
         batches[first].sync_one_lod(mut scratch, self.field, v, d_surf, h_near, h_top, force_direct)
         batches[first].watch(mut scratch, self.field, v)
+        batches[first].cull_eye(mut scratch, v)
     }
 
     fn splat_sdf(
@@ -388,21 +389,35 @@ impl<M: Field<Substance> + StateHash + GpuData> MeshWorld for One<M> {
             return
         }
         if batches[first].has_opaque {
-            draw(
-                vp,
-                vis_mesh_vs.bind(
-                    verts: batches[first].verts.items(),
-                    xforms: batches[first].xforms.items(),
-                    batch_id: first,
-                    kind: 0,
-                    v: v,
-                ),
-                vis_fs,
-                indices: batches[first].indices,
-                indirect: batches[first].draw_args,
-                cull: Cull::Back,
-                depth: Depth { compare: Compare::Greater, write: true },
+            let vs = vis_mesh_vs.bind(
+                verts: batches[first].verts.items(),
+                xforms: batches[first].xforms.items(),
+                batch_id: first,
+                kind: 0,
+                v: v,
             )
+            // A pooled cut's share the eye may see (`MeshBatch::cull_eye`), else the whole mesh.
+            if batches[first].eye.on {
+                draw(
+                    vp,
+                    vs,
+                    vis_fs,
+                    indices: batches[first].eye.indices,
+                    indirect: batches[first].eye.args,
+                    cull: Cull::Back,
+                    depth: Depth { compare: Compare::Greater, write: true },
+                )
+            } else {
+                draw(
+                    vp,
+                    vs,
+                    vis_fs,
+                    indices: batches[first].indices,
+                    indirect: batches[first].draw_args,
+                    cull: Cull::Back,
+                    depth: Depth { compare: Compare::Greater, write: true },
+                )
+            }
         }
         if self.field.field_facts().may_transmit && batches[first].has_trans {
             draw(
@@ -477,7 +492,7 @@ impl<M: Field<Substance> + StateHash + GpuData> MeshWorld for One<M> {
                 vis: vis.tex,
                 verts: batches[first].verts.items(),
                 vert_kept: batches[first].vert_kept.items(),
-                indices: batches[first].indices.items(),
+                indices: batches[first].eye_list(),
                 cut_indices: batches[first].cut_indices.items(),
                 xforms: batches[first].xforms.items(),
                 prev_xforms: batches[first].prev_xforms.items(),

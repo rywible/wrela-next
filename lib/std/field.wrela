@@ -422,18 +422,13 @@ pub trait Surface: Copy + GpuData {
 
     /// Whether this surface is a rest surface moved by a smooth map (`Deformed`): its skinned
     /// template is meshed at rest (`rest_distance_live`) and each vertex moved by the map
-    /// (`deform_point`, `deform_normal`) where a skinned body's is by its bones. A constant of
-    /// the kind.
+    /// (`deform`) where a skinned body's is by its bones. A constant of the kind.
     const DEFORMED: bool = false
 
-    /// Where a point of the rest surface (`rest_distance_live`'s space) is now (`DEFORMED`).
-    fn deform_point(self, p: vec3) -> vec3 {
-        p
-    }
-
-    /// The normal `n` of the rest surface at `p`, where `deform_point` takes it (`DEFORMED`).
-    fn deform_normal(self, p: vec3, n: vec3) -> vec3 {
-        n
+    /// Where a point `p` of the rest surface (`rest_distance_live`'s space) is now, and its
+    /// normal `n` there (`DEFORMED`).
+    fn deform(self, p: vec3, n: vec3) -> (vec3, vec3) {
+        (p, n)
     }
 
     /// Optional world-space dirty box modified since the previous edit epoch (e.g. a CSG cut),
@@ -915,24 +910,27 @@ pub trait Deform: Copy + GpuData {
     /// the rest surface over it is no more than the distance here.
     fn stretch(self) -> f32
 
-    /// A ball holding where the map takes every point of the ball `b`.
+    /// The most `forward` stretches a length (its Lipschitz constant, at least 1): a point this far
+    /// outside a ball's image comes from one no nearer the ball than that over it.
+    fn forward_stretch(self) -> f32
+
+    /// A ball holding where the map takes every point of the ball `b` (its centre and radius: the
+    /// slope outside it is `Deformed`'s to say).
     fn bound(self, b: Bound) -> Bound
 
     /// A box holding `inverse(p)` for every `p` in `b`: where the rest surface's range is asked.
     fn box_in(self, b: Box3) -> Box3
 
-    /// Where the map takes the normal `n` at `p`: the plane through `p` across `n`, carried
-    /// (each side of a small triangle in it moved by `forward`), as the map's own derivative
-    /// would carry it to first order.
-    fn forward_normal(self, p: vec3, n: vec3) -> vec3 {
-        let a = if abs(n.x) < 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
-        let t1 = normalize(cross(n, a))
-        let t2 = cross(n, t1)
-        let e = 1.0e-3
-        let o = self.forward(p)
-        let m = cross(self.forward(p + t1 * e) - o, self.forward(p + t2 * e) - o)
-        let l = length(m)
-        if l > 0.0 { m / l } else { n }
+    /// Where the map takes the point `p`, and the normal `n` there: the plane through `p` across
+    /// `n` is, where the map takes it, the points `x` with `dot(n, inverse(x) - p) = 0`, and its
+    /// normal at `forward(p)` that function's gradient there, by the compiler's derivative of
+    /// `inverse` (exact: no step to choose, and one derived evaluation where differences of
+    /// `forward` took three more of it).
+    fn carry(self, p: vec3, n: vec3) -> (vec3, vec3) {
+        let at = self.forward(p)
+        let g = gradient(|x: vec3| dot(n, self.inverse(x)), at)
+        let l = length(g)
+        (at, if l > 0.0 { g / l } else { n })
     }
 }
 
@@ -960,12 +958,22 @@ impl<S: Surface + StateHash, D: Deform> Surface for Deformed<S, D> {
         self.inner.distance(self.by.inverse(p)) / self.by.stretch()
     }
 
+    /// The rest surface's ball, carried (`Deform::bound`). Outside it the distance rises no
+    /// slower than the rest's slope over both stretches: a point `d` outside the carried ball
+    /// comes from one at least `d / forward_stretch` outside the rest's (the map takes the nearest
+    /// point of the rest's ball into the carried one, and stretches the way between them no more
+    /// than that), and its distance there is over `stretch`.
     fn bound(self) -> Bound {
-        self.by.bound(self.inner.bound())
+        let b = self.inner.bound()
+        let c = self.by.bound(b)
+        Bound { centre: c.centre, radius: c.radius, slope: b.slope / (self.by.stretch() * self.by.forward_stretch()) }
     }
 
+    /// The rest surface's, where it is asked as far as this one's distance reaches at its source:
+    /// a distance of `near` here is one of `near * stretch` there, and the stretch of the inverse
+    /// is the one the distance is over.
     fn lipschitz(self, near: f32) -> f32 {
-        self.inner.lipschitz(near)
+        self.inner.lipschitz(near * self.by.stretch())
     }
 
     /// The rest surface's over the box its points come from (`Deform::box_in`), over the
@@ -1014,12 +1022,8 @@ impl<S: Surface + StateHash, D: Deform> Surface for Deformed<S, D> {
         self.distance(p)
     }
 
-    fn deform_point(self, p: vec3) -> vec3 {
-        self.by.forward(p)
-    }
-
-    fn deform_normal(self, p: vec3, n: vec3) -> vec3 {
-        self.by.forward_normal(p, n)
+    fn deform(self, p: vec3, n: vec3) -> (vec3, vec3) {
+        self.by.carry(p, n)
     }
 }
 

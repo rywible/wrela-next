@@ -78,7 +78,7 @@ pub const SLOT_CERT: u32 = 33
 /// And, kept from frame to frame: the all-outside cells beside an outline whose core its
 /// enclosure proved empty (`SLOT_BESIDE`), and the widest margin such a proof was made at
 /// (`SLOT_MARGIN`, an `f32`'s bits): each holds while the slot's cells' margins are no
-/// narrower (`stale_beside` clears them where the eye has come nearer).
+/// narrower (`watch_slots` clears them where the eye has come nearer).
 pub const SLOT_BESIDE: u32 = 44
 pub const SLOT_MARGIN: u32 = 55
 
@@ -111,16 +111,66 @@ fn marked(bits: mut Atomics<u32>, slot: u32, set: u32, cell: u32) -> bool {
     (bits.load(i: slot * SLOT_WORDS + set + (cell >> 5)) & (1 << (cell & 31))) != 0
 }
 
-/// Clears this frame's sets of each live slot (`SLOT_LINE`, `SLOT_EXACT`, `SLOT_CERT`).
+/// The box a slot's brick's quads and thin cells lie in: its cells, and one more each way.
+fn slot_box(s: SlotBrick, origin: vec3, shift: vec3) -> (vec3, vec3) {
+    let lo = slot_corner(s, origin, shift, vec3u(0, 0, 0))
+    (lo - vec3(s.cell), lo + vec3(s.cell * f32(BRICK + 2)))
+}
+
+/// Begins a watch's run, slot by slot: whether the slot's brick is drawn (`alive`) and in the
+/// eye's view (`fc`), said in `seen` for every pass of the run to ask (each asked it of every quad
+/// and kept cell of the slot, with the slot's words loaded for each); and of a slot seen, this
+/// frame's sets cleared (`SLOT_LINE`, `SLOT_EXACT`, `SLOT_CERT`) and its beside proofs
+/// (`SLOT_BESIDE`) forgotten where they may no longer hold for the eye `eye`: its nearest cell's
+/// margin narrower than the widest it proved one at (`SLOT_MARGIN`), to be made again for this
+/// eye. A slot not seen keeps what its last run left, which no pass reads until it is seen
+/// again and begun here (clearing every slot's sets each run was two million stores of a pool's
+/// 65,536 slots, for the few thousand a run reads).
 @strict
 @compute(64)
-pub(package) fn forget_frame(slots: u32, bits: mut Atomics<u32>, id: GlobalId) {
-    let per = SLOT_BESIDE - SLOT_LINE
-    let s = id.x / per
-    if s >= slots {
+pub(package) fn watch_slots(
+    count: u32,
+    slots: [u32],
+    alive: [u32],
+    origin: vec3,
+    shift: vec3,
+    eye: vec4,
+    fc: FrustumCull,
+    bits: mut Atomics<u32>,
+    seen: mut Slots<u32>,
+    id: GlobalId,
+) {
+    let slot = id.x
+    if slot >= count {
         return
     }
-    bits.store(i: s * SLOT_WORDS + SLOT_LINE + (id.x - s * per), value: 0)
+    seen[id] = 0
+    if alive[slot] == 0 {
+        return
+    }
+    let s = load_slot(slots, slot)
+    let (lo, hi) = slot_box(s, origin, shift)
+    if !box_in_frustum(lo, hi, fc) {
+        return
+    }
+    seen[id] = 1
+    for w in SLOT_LINE..SLOT_BESIDE {
+        bits.store(i: slot * SLOT_WORDS + w, value: 0)
+    }
+    let kept = bitcast_f32(bits.load(i: slot * SLOT_WORDS + SLOT_MARGIN))
+    if !(kept > 0.0) {
+        return
+    }
+    let first = slot_corner(s, origin, shift, vec3u(0, 0, 0))
+    let side = s.cell * f32(BRICK + 1)
+    let near = length(max(max(first - eye.xyz, eye.xyz - (first + vec3(side))), vec3(0.0)))
+    if 0.5 * HOLE_PX * near * eye.w >= kept {
+        return
+    }
+    for w in 0..11 {
+        bits.store(i: slot * SLOT_WORDS + SLOT_BESIDE + w, value: 0)
+    }
+    bits.store(i: slot * SLOT_WORDS + SLOT_MARGIN, value: 0)
 }
 
 /// Gives cell `cell` of slot `slot` an exact cell, once a frame.
@@ -157,7 +207,7 @@ fn exact_once_brick(
     }
 }
 
-/// Each kept quad (`QuadRec`) of a live slot, held to the eye `eye` (`xyz` its place, `w` its
+/// Each kept quad (`QuadRec`) of a slot seen this run (`watch_slots`), held to the eye `eye` (`xyz` its place, `w` its
 /// pixel's width a metre out): on the outline (`on_outline`, the eye this frame's alone) and not
 /// finer than a hole there, its four cells are this frame's outline cells (`SLOT_LINE`), each
 /// put up for a certificate once (`cert_cands`: `(slot << 9 | cell, vertex)`), and each of its
@@ -175,12 +225,11 @@ pub(package) fn outline_quads(
     indices: [u32],
     verts: [MeshVertex],
     slots: [u32],
-    alive: [u32],
+    seen: [u32],
     origin: vec3,
     shift: vec3,
     first: u32,
     eye: vec4,
-    fc: FrustumCull,
     cands_room: u32,
     beside_room: u32,
     bits: mut Atomics<u32>,
@@ -195,15 +244,10 @@ pub(package) fn outline_quads(
     }
     let q = quads[qi]
     let slot = q.y & 1073741823
-    if alive[slot] == 0 {
+    if seen[slot] == 0 {
         return
     }
     let s = load_slot(slots, slot)
-    let blo = slot_corner(s, origin, shift, vec3u(0, 0, 0))
-    let bside = s.cell * f32(BRICK + 2)
-    if !box_in_frustum(blo - vec3(s.cell), blo + vec3(bside), fc) {
-        return
-    }
     let flip = ((q.y >> 30) & 1) != 0
     let split13 = (q.y >> 31) != 0
     // The quad's corners as stored (`store_quad`): (a, b, c, a, c, d), its corners (q0..q3)
@@ -623,42 +667,6 @@ pub(package) fn keep_slots(
     bits.store(i: slot * SLOT_WORDS + SLOT_MARGIN, value: 0)
 }
 
-/// Each live slot whose beside proofs (`SLOT_BESIDE`) may no longer hold for the eye `eye`: its
-/// nearest cell's margin narrower than the widest it proved one at (`SLOT_MARGIN`). Its proofs
-/// are forgotten, to be made again for this eye.
-@strict
-@compute(64)
-pub(package) fn stale_beside(
-    count: u32,
-    slots: [u32],
-    alive: [u32],
-    origin: vec3,
-    shift: vec3,
-    eye: vec4,
-    bits: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    let slot = id.x
-    if slot >= count || alive[slot] == 0 {
-        return
-    }
-    let kept = bitcast_f32(bits.load(i: slot * SLOT_WORDS + SLOT_MARGIN))
-    if !(kept > 0.0) {
-        return
-    }
-    let s = load_slot(slots, slot)
-    let lo = slot_corner(s, origin, shift, vec3u(0, 0, 0))
-    let side = s.cell * f32(BRICK + 1)
-    let near = length(max(max(lo - eye.xyz, eye.xyz - (lo + vec3(side))), vec3(0.0)))
-    if 0.5 * HOLE_PX * near * eye.w >= kept {
-        return
-    }
-    for w in 0..11 {
-        bits.store(i: slot * SLOT_WORDS + SLOT_BESIDE + w, value: 0)
-    }
-    bits.store(i: slot * SLOT_WORDS + SLOT_MARGIN, value: 0)
-}
-
 /// A watch run's counts (`MeshBatch::watch_counts`: outline cells put up for a certificate `[0]`,
 /// thin cells beside the outline `[1]`, kept thin cells due `[2]`, certificate candidates `[7]`,
 /// kept thin cells `[9]`, kept quads `[14]`) held to its lists' rooms (`room`, in that order of
@@ -703,7 +711,7 @@ pub(package) fn zero_words(words: mut Slots<u32>, id: GlobalId) {
     words[id] = 0
 }
 
-/// Each kept thin cell (`thin_keep`) of a live slot in view, held to its last proof
+/// Each kept thin cell (`thin_keep`) of a slot seen this run (`watch_slots`), held to its last proof
 /// (`thin_proof`) for the eye `eye`: proven empty at a margin no finer than the eye's, nothing;
 /// failed at a margin no finer (its core holds the one that failed), an exact cell, at once; else
 /// (proven at a finer margin, failed at a coarser one, or none) put up to be asked again this
@@ -720,12 +728,11 @@ pub(package) fn thin_due<M: Field<Substance>>(
     count: [u32],
     cap: u32,
     slots: [u32],
-    alive: [u32],
+    seen: [u32],
     origin: vec3,
     shift: vec3,
     first: u32,
     eye: vec4,
-    fc: FrustumCull,
     thin_proof: [u32],
     bits: mut Atomics<u32>,
     exact_cells: mut Append<ExactCell>,
@@ -740,15 +747,10 @@ pub(package) fn thin_due<M: Field<Substance>>(
     }
     let packed = cands[i]
     let slot = packed >> 9
-    if alive[slot] == 0 {
+    if seen[slot] == 0 {
         return
     }
     let s = load_slot(slots, slot)
-    let blo = slot_corner(s, origin, shift, vec3u(0, 0, 0))
-    let bside = s.cell * f32(BRICK + 2)
-    if !box_in_frustum(blo - vec3(s.cell), blo + vec3(bside), fc) {
-        return
-    }
     let (_, w) = watched_core(s, origin, shift, packed & 511, eye)
     if w <= 0.0 {
         return
