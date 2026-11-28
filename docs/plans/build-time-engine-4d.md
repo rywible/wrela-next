@@ -939,6 +939,7 @@ the M4's at 1080p unless said; a pair is `tools/bench --against`, runs interleav
 | `Deformed::bound` kept the rest surface's slope though the distance is over the map's stretch and the map moves points; `Deformed::lipschitz` asked the rest's steepness at this surface's reach, not its own | `std::field` | The slope is over both stretches (`Deform::forward_stretch`); the reach is times the stretch |
 | A rebase dispatched `rebase_copy_slots` twice | `mesh::pool::rebase_pool` | Once |
 | The coarse-pixel judge cost 0.32 to 0.74 ms of each frame the gate times | `rings::coarse_pixels` | A word a pixel, summed in runs: 0.11 ms, its counts the same to the bit |
+| The batch's and the watch's counts were words by number (`tri_count[17]`, `c[14]`) at a hundred places | `mesh::emit`, `pool`, `extract`, `outline` | Named: `grid::TRI_*`, `outline::WATCH_*` |
 | A read of a buffer in the frame's middle cut its submission (3.2 ms of SCENE 11's span when the sun's fit was read so) | `MeshSight` | Reads of counts are settled reads (`std::gpu::read_settled`) |
 
 ### What a frame no longer does
@@ -1028,6 +1029,4 @@ moving view late, short or meshing a resident brick again.
   rule's (1.67 levels coarser a pixel) with 83% of its cut outside the frustum. The open
   question of section 10 (a cut fitted to the view against rings by distance alone, judged by
   levels) is now also a question of the pool's room.
-- **The watch's counts are still unnamed words** (`MeshBatch::watch_counts`, `c[8]`, `c[14]`), as
-  the batch's were (`grid::TRI_*` now).
 
