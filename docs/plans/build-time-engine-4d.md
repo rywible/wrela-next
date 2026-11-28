@@ -972,6 +972,9 @@ the M4's at 1080p unless said; a pair is `tools/bench --against`, runs interleav
 - **A deformed surface's normal is the compiler's derivative** (`Deform::carry`: the gradient of
   `dot(n, inverse(x))` where the point is carried), where it was three more evaluations of the
   map apart by a step: the ward's deformation 1.17 to 1.05 ms.
+- **Posing is not strict** (`dc::deform_skinned_verts`): a posed or deformed vertex is this
+  frame's and this GPU's. SCENE 10's skinning 1.04 to 0.48 ms a frame; its span paired 20.63 to
+  20.13.
 
 ### The M4's gate, before and after
 
@@ -979,21 +982,21 @@ the M4's at 1080p unless said; a pair is `tools/bench --against`, runs interleav
 
 | Build | `df27765` | now |
 | --- | --- | --- |
-| SCENE 10 | 24.02 | 20.66 |
-| SCENE 11 | 15.39 | 14.19 |
+| SCENE 10 | 24.02 | 20.17 |
+| SCENE 11 | 15.39 | 14.56 |
 | SCENE 13 | 13.86 | 12.94 |
 | SCENE 14 | 20.45 | 19.66 |
 | SCENE 16 | 9.19 | 7.95 |
-| SCENE 10 VIEW 3 | 31.68 | 27.63 |
+| SCENE 10 VIEW 3 | 31.68 | 27.09 |
 | SCENE 13 VIEW 3 | 70.07 | 66.37 |
-| SCENE 10 VIEW 4 | 32.87 | 30.56 |
-| SCENE 10 VIEW 5 | 17.95 | 15.78 |
+| SCENE 10 VIEW 4 | 32.87 | 29.95 |
+| SCENE 10 VIEW 5 | 17.95 | 15.18 |
 | SCENE 13 VIEW 4 | 20.80 | 19.70 |
 | SCENE 13 VIEW 5 | 9.26 | 9.06 |
 
-Every step passes (SCENE 10's and 14's still spans were over their lines at `df27765`): the
-audits, the pool judge's 5 kinds, the sun's judge, no moving view late, short or meshing a
-resident brick again.
+Every step of the full gate passes (SCENE 10's and 14's still spans were over their lines at
+`df27765`): the audits, the full one among them, the pool judge's 5 kinds, the sun's judge, no
+moving view late, short or meshing a resident brick again.
 
 ### Tried and not built
 
@@ -1003,6 +1006,14 @@ resident brick again.
 - **The compaction's copy in runs** (a lane 64 of the draw's indices, each slot found by halving
   the list): slower than 64 lanes a slot (the eye's lists 1.20 to 1.48 ms, a commit's 0.65 to
   0.78, passes alone on SCENE 10 VIEW 4).
+
+- **A failing thin octant asked again by its own octants** (each of half the width, so of half
+  its enclosure's error): on SCENE 13's tour the kept cells failed fell from 7.02 million to
+  about 6 million over the run, the exact pass 36.3 to 35.0 ms, and the proofs' pass rose 1.08
+  to 2.93 ms: a frame 0.7 ms slower. The cells that fail there are not a level of halving from
+  proven; it is their enclosures' slopes that are missing (phase 5).
+- **The watch's other kernels relaxed** (`outline_quads`, `cert_due`, `thin_due`, `watch_slots`):
+  `mesh_watch` 1.19 to 1.13 ms, nothing else moved; they stay strict.
 
 ### What the measurements say is next
 
