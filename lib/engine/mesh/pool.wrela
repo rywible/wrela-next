@@ -1992,7 +1992,10 @@ impl MeshBatch {
         v.right.state_hash(mut h)
         v.focal.state_hash(mut h)
         v.size.state_hash(mut h)
+        // (An update that waits for a frame with room may have rebased first: the slots' and
+        // vertices' names are new, and no extraction is counted.)
         self.gen.state_hash(mut h)
+        self.pool.rebases.state_hash(mut h)
         self.indices.len().state_hash(mut h)
         let key = h.finish() | 1
         if self.eye.on && self.eye.key == key {
@@ -2052,6 +2055,9 @@ impl MeshBatch {
         // candidates the last cull kept says, the more (the candidates' before a readback).
         let old_verts = self.cap_verts
         let old_kept = self.vert_kept_cap
+        // What the mesh now drawn is drawn from, as this update finds it: a buffer of it made anew
+        // below is empty (`emptied`).
+        let old_drawn = vec4u(self.cap_verts, self.cap_indices, self.vert_kept_cap, self.cap_exact)
         let this_cut = self.cut_predicted
         let drawn = if self.active_hint > 0 { max(self.active_hint, this_cut) } else { min(total_bricks, CUT_BRICKS) }
         let want = min(POOL_CUTS * drawn, min(self.max_bricks, COMPACT_GROUPS * COMPACT_PER_GROUP))
@@ -2095,9 +2101,7 @@ impl MeshBatch {
         // afresh: the drawn cut leaves no room for the bricks of the cut that would replace it.
         let freeable = self.pool.used_slots > self.active_hint + self.pool.cap / 8
         let warm = same_space && !(self.pool.jammed && !freeable) && !self.pool.stuck
-        self.pool.jammed = false
-        self.pool.stuck = false
-        self.pool.spoiled = false
+        var grew_afresh = false
         if !warm && keeps {
             // Emptied after all (jammed): its arenas are made anew at the sizes asked.
             self.ensure_cap(want)
@@ -2105,10 +2109,14 @@ impl MeshBatch {
                 self.ensure_vert_kept(self.cap_verts)
             }
             if use_exact {
-                let _ = self.ensure_watch(need_slots: self.pool.cap)
+                grew_afresh = self.ensure_watch(need_slots: self.pool.cap)
             }
             grow_to = 0
         }
+        // Whether a buffer the mesh now drawn is drawn from was made anew: it is empty, and only
+        // this update's extraction fills it.
+        let emptied = grew || grew_watch || grew_afresh ||
+            old_drawn != vec4u(self.cap_verts, self.cap_indices, self.vert_kept_cap, self.cap_exact)
         // Dispatched for as many misses as the cut's boxes bound against the cut the pool holds,
         // as far as the frame's budget goes.
         let fc = frustum_cull_none()
@@ -2175,10 +2183,20 @@ impl MeshBatch {
         self.last_wanted = want_chunks * CHUNK_BRICKS
         self.last_alone = alone_chunks * CHUNK_BRICKS
         self.last_per_chunk = per_chunk
-        if would_short && self.built && self.certified && want_chunks <= alone_chunks {
+        // An update the frame's budget is short for, that a frame of its own would hold, waits
+        // for one: but not one that has emptied a buffer of the drawn mesh (a pool kept through it
+        // was moved and drawn again by its rebase, above), which is drawn from nothing until an
+        // update fills it. (It waited whatever it had emptied: a mesh first pooled, or a pool
+        // begun afresh, in a frame short of dispatches was drawn from empty buffers till a frame
+        // had room, and a pool found jammed, stuck or spoiled, its word forgotten here before the
+        // wait, was taken as whole the frame after, its slots naming vertices made anew.)
+        if would_short && self.built && self.certified && want_chunks <= alone_chunks && (warm || !emptied) {
             self.budget_short = true
             return
         }
+        self.pool.jammed = false
+        self.pool.stuck = false
+        self.pool.spoiled = false
         scratch.indirect_left -= min(scratch.indirect_left, fixed + miss_chunks * per_chunk)
         // The update's kept thin cells' tests (`prove_meshed_thin`), two dispatches a slice, as
         // the frame's budget has left for them; the rest are the watch's.

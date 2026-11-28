@@ -103,7 +103,10 @@ pub fn mesh_key<M: Field<Substance> + StateHash>(field: M, h: mut Hasher) {
     std::derive::kept_deps(|f: M, q: MeshAsk| mesh_answer(f, q), field).state_hash(mut h)
 }
 
-/// or `(Rigid::identity(), None)` otherwise.
+/// A field's rigid frame and the hash of its shape in that frame, where it is a local shape
+/// moved rigidly (`Surface::rigid_shape_hash`) whose channels are constant or read its own frame
+/// (so the mesh made at one placement is the mesh at every other, moved): or
+/// `(Rigid::identity(), None)` otherwise.
 fn rigid_key<M: Field<Substance> + StateHash>(field: M) -> (Rigid, Option<u64>) {
     let rf = field.rigid_frame()
     if rf.is_rigid() {
@@ -3083,13 +3086,36 @@ impl MeshBatch {
             bitcast_u32(g.cell).state_hash(mut h)
         }
         let key = h.finish()
+        // Whether a pool holds it: a static, opaque mesh of rings (or of 512 bricks or more).
+        let is_edited = match field.edit_base_hash() {
+            Some(_) => true,
+            None => false,
+        }
+        if self.trans_field_key != field_key {
+            self.trans_read = false
+            self.trans_ever = false
+            self.trans_field_key = field_key
+        }
+        let opaque_only = !field.field_facts().may_transmit || (self.trans_read && !self.trans_ever)
+        let is_static_field = self.static_key_streak >= 1 ||
+            (!self.built && std::derive::reads_only_input(|p: vec3| field.distance(p)))
+        let use_pool = !is_edited &&
+            is_static_field &&
+            opaque_only &&
+            (has_seams || self.pooled || total_bricks >= 512)
         // The finest ring's cell: what the batch is meshed at, as its key holds (the cell asked
         // for near, `h_near`, chooses only whether rings are cut at all).
         let ring_cell = if grids.len() > 0 { grids[grids.len() - 1].cell } else { eff_near }
+        // Still: the same field on the same cut. But a mesh made in place that a pool would hold
+        // (its field was not yet known still when it was meshed) is moved into one now, its cut
+        // meshed once more: left in place till its cut changed, it was meshed whole again by the
+        // eye's first step after standing, and its eye's pass drew all of it (SCENE 10's
+        // courtyard, in place for as long as its eye stood).
         if self.built &&
             !self.is_skinned &&
             self.hash == key &&
             !self.budget_short &&
+            (self.pooled || !use_pool) &&
             abs(self.cell - ring_cell) <= 0.05 * max(self.cell, 1.0e-4) {
             if self.prev_xforms_dirty {
                 copy(from: self.xforms.items(), to: self.prev_xforms.items_mut())
@@ -3109,26 +3135,11 @@ impl MeshBatch {
                 }
             }
         }
-        if same_lod_grids &&
+        // (A mesh a pool is to hold is not patched in place.)
+        if same_lod_grids && !(use_pool && !self.pooled) &&
             self.try_patch_dirty(mut scratch, field, key: key, check_cell: ring_cell) {
             return
         }
-        let is_edited = match field.edit_base_hash() {
-            Some(_) => true,
-            None => false,
-        }
-        if self.trans_field_key != field_key {
-            self.trans_read = false
-            self.trans_ever = false
-            self.trans_field_key = field_key
-        }
-        let opaque_only = !field.field_facts().may_transmit || (self.trans_read && !self.trans_ever)
-        let is_static_field = self.static_key_streak >= 1 ||
-            (!self.built && std::derive::reads_only_input(|p: vec3| field.distance(p)))
-        let use_pool = !is_edited &&
-            is_static_field &&
-            opaque_only &&
-            (has_seams || self.pooled || total_bricks >= 512)
         let count = grids.len()
         // A cut: the eye jumped far or turned sharply since the last extraction.
         self.lod_cut = self.active_hint > 0 && view_cut(self.lod_view_at, self.lod_view_fwd, v, z_near)
@@ -3765,8 +3776,11 @@ impl MeshBatch {
         }
         let g0 = self.edit_grids[0]
         let step0 = f32(BRICK) * g0.cell
+        // (Each grid's low corner where the world's lattice stands, `grid::lattice`'s: without
+        // its `shift`, a few cm at a placement other than the world's own, the bricks taken as
+        // dirty stood that far off the ones the dirty box crosses.)
         let g0_lo = g0.origin +
-            vec3(f32(g0.cell_offset.x), f32(g0.cell_offset.y), f32(g0.cell_offset.z)) * g0.cell
+            vec3(f32(g0.cell_offset.x), f32(g0.cell_offset.y), f32(g0.cell_offset.z)) * g0.cell + g0.shift
         let g0_hi = g0_lo + vec3(f32(g0.dims.x), f32(g0.dims.y), f32(g0.dims.z)) * step0
         let fb = field.bound()
         let fr = min(fb.radius, 1.0e4)
@@ -3791,7 +3805,7 @@ impl MeshBatch {
             let g = self.edit_grids[gi]
             let step = f32(BRICK) * g.cell
             let g_lo = g.origin +
-                vec3(f32(g.cell_offset.x), f32(g.cell_offset.y), f32(g.cell_offset.z)) * g.cell
+                vec3(f32(g.cell_offset.x), f32(g.cell_offset.y), f32(g.cell_offset.z)) * g.cell + g.shift
             let dlo = dirty_box.lo - vec3(2.0 * g.cell)
             let dhi = dirty_box.hi + vec3(2.0 * g.cell)
             let bmin_x = u32(clamp(floor((dlo.x - g_lo.x) / step), 0.0, f32(g.dims.x)))
