@@ -1139,8 +1139,12 @@ def main():
     p.add_argument("--log-std-end", type=float, default=-2.5,
                    help="final action log_std reached at 80%% of training steps")
     p.add_argument("--learn-std", action="store_true", help="learn action log_std instead of scheduling it")
-    p.add_argument("--target-kl", type=float, default=0.002,
-                   help="target mean per-dimension KL per PPO update (adaptive LR); 0 disables")
+    p.add_argument("--target-kl", type=float, default=0.0003,
+                   help="target mean per-dimension KL per PPO update (adaptive LR); 0 disables. 0.0003 is "
+                        "0.02 over the human's 69 actions; 0.002 (until 2026-11-28) was 0.14, held the rate "
+                        "at its cap, clipped 55%% of the samples and stalled the whole import's tracker (f2: "
+                        "76.4 then 76.1%% of training clips followed); at 0.0003, 26%% clipped and 77.2 to "
+                        "84.8%% in 500 updates (f3)")
     p.add_argument("--start-share", type=float, default=0.25,
                    help="the share of worlds started at their clip's first frame (the evaluation plays each "
                         "clip from there)")

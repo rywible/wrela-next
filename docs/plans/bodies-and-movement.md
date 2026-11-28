@@ -415,6 +415,10 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped | 0.57 |
 | 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped by a signal | 0.57 |
 | 2026-11-28 | `b14` (L4): the clean benchmark resampled to 60 a second on a cubic spline (130 clips): b12's weights, 800 updates, done | 3.62 |
+| 2026-11-28 | `f1` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped | 0.58 |
+| 2026-11-28 | `f1` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped by a signal | 0.58 |
+| 2026-11-28 | `f2` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped | 4.19 |
+| 2026-11-28 | `f2` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped by a signal | 4.20 |
 
 #### A new machine
 
@@ -1087,6 +1091,13 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   the simulator has not, or fitted far from their capture), packed at 60 a second on the spline
   2,061 clips, 49.0 h; the clips' check finds no fault in any (100STYLE 716, ACCAD 200, CeTI
   1,145), where it found one in 11.8, 41.6 and 9.3% of each source's that morning.
+- The tracker on the whole import (`f2`, from `b14`'s weights): training clips followed for 20 s
+  67.0, 76.4, 76.1% at 0, 500, 1,000 updates (test 49.0, 60.8, 62.7%), its reward flat after 500:
+  PPO's step was too large (its KL target 0.002 a dimension, 0.14 over 69 actions, held the
+  rate at its cap and 55% of the samples past the clip). At 0.0003 a dimension (`f3`, from
+  `f2`'s weights): 26% clipped, the rate 1.3e-4, and 77.2 to 84.8% of training clips and 61.4
+  to 71.9% of test followed in 500 updates (CeTI's 91 and 93%, 100STYLE's 82 and 63%, ACCAD's 53
+  and 65%), the segments 79 to 68 mm from the clip's.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
