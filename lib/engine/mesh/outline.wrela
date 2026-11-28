@@ -27,7 +27,7 @@ use mesh::grid::{
     TALLY_ROOMLESS_KEPT, TALLY_UNASKED, TALLY_UNPROVEN, box_in_frustum, cell_live, unpack_oct_normal,
 }
 use std::derive::Box3
-use std::field::{Field, Live}
+use std::field::{ALL_LIVE, Field, Live}
 use std::gpu::{Append, Atomics, DispatchArgs, GlobalId, Slots}
 
 /// An opaque quad an extraction drew: `x` where its six indices begin, `y` its brick's slot (bits
@@ -86,6 +86,16 @@ pub const SLOT_MARGIN: u32 = 55
 /// stop sooner where it can say no more), and how much wider than needed a thin cell's proof is
 /// made: so an eye coming nearer does not ask again each frame.
 pub const WATCH_SLACK: f32 = 0.75
+
+/// EXPERIMENT: whether an outline quad is held by a sandwich of balls before any certificate,
+/// the most points it asks a copy of a triangle, how often a copy is cut in four, and how much
+/// further off than a true distance needs a ball's middle stands.
+pub const BALLS: bool = true
+pub const BALL_PROBES: u32 = 21
+pub const BALL_DEPTH: u32 = 2
+pub const BALL_RISE: f32 = 1.25
+/// DIAGNOSTIC: 0 both copies, 1 the outer alone, 2 the inner alone (neither alone is a proof).
+pub const BALL_SIDES: u32 = 0
 
 /// The place of corner `c` (in a brick, `0..8`) of the brick in slot `s`: `grid::lattice`'s sum,
 /// bit for bit.
@@ -218,7 +228,8 @@ fn exact_once_brick(
 /// frames late, and a pool's commit or a turn brought five times them).
 @strict
 @compute(64)
-pub(package) fn outline_quads(
+pub(package) fn outline_quads<M: Field<Substance>>(
+    fields: [M],
     quads: [QuadRec],
     quad_count: [u32],
     cap_quads: u32,
@@ -287,14 +298,119 @@ pub(package) fn outline_quads(
     }
     // The vertices of the cells, in the cells' order (`quad_order` undone).
     let vs = if flip { [q0, q3, q2, q1] } else { [q0, q1, q2, q3] }
+    // EXPERIMENT (theory/Theory/Air): the quad held by a sandwich of balls. Each of its two
+    // triangles is pushed out along its normal by what this eye needs and in by as much, and
+    // each copy is held inside balls the field's own bound proves clear: a point where the
+    // field reads `v` has no surface within `v / lipschitz(v)`, so a ball about a point well off
+    // the mesh holds a whole copy where the field is near a true distance. A copy one ball does
+    // not hold is cut in four, twice at most. No enclosure is asked.
+    let near = min(min(length(eye.xyz - p0), length(eye.xyz - p1)), min(length(eye.xyz - p2), length(eye.xyz - p3)))
+    let delta = HOLE_REACH_PX * near * eye.w
+    let toward = unpack_oct_normal(v0.packed) + unpack_oct_normal(v1.packed) +
+        unpack_oct_normal(v2.packed) + unpack_oct_normal(v3.packed)
+    var held = BALLS
+    // The copies are the quad's with each corner moved along its own vertex's normal (a corner
+    // on a crease moves along the crease's middle, into the matter or out of it, where a
+    // triangle's own normal slides it along the next face), and a ball's middle stands off a
+    // copy by what holds the most of it for the field's bound `L`: `R / sqrt(L^2 - 1)` for a
+    // copy `R` wide (theory/Theory/Air/Ball.lean, `loose_reach`), no further than a true
+    // distance needs.
+    let n0 = unpack_oct_normal(v0.packed)
+    let n1 = unpack_oct_normal(v1.packed)
+    let n2 = unpack_oct_normal(v2.packed)
+    let n3 = unpack_oct_normal(v3.packed)
+    let lip0 = max(fields[s.orig].lipschitz(4.0 * s.cell), 1.0)
+    let slack = sqrt(max(lip0 * lip0 - 1.0, 1.0e-6))
     for k in 0..4 {
-        let cell = cs[k]
-        if mark(mut bits, slot, SLOT_LINE, cell) {
-            if mark(mut bits, slot, SLOT_CERT, cell) {
-                if cert_cands.push(vec2u((slot << 9) | cell, vs[k])) >= cands_room {
-                    exact_once_brick(s, slot, cell, origin, shift, mut bits, mut exact_cells)
+        let second = k >= 2
+        let side = if (k & 1) == 0 { 1.0 } else { -1.0 }
+        let probe = BALL_SIDES >= 3
+        let push = if probe { 0.0 } else { side * delta }
+        let ta = if split13 { if second { p1 + n1 * push } else { p0 + n0 * push } } else { p0 + n0 * push }
+        let tb = if split13 { if second { p2 + n2 * push } else { p1 + n1 * push } } else { if second { p2 + n2 * push } else { p1 + n1 * push } }
+        let tc = if split13 { p3 + n3 * push } else { if second { p3 + n3 * push } else { p2 + n2 * push } }
+        let tn = cross(tb - ta, tc - ta)
+        let tl = length(tn)
+        if !(tl > 1.0e-20) {
+            held = false
+        }
+        let out = if dot(tn, toward) < 0.0 { -tn / max(tl, 1.0e-20) } else { tn / max(tl, 1.0e-20) }
+        let dir = out * side
+        var sa: [vec3; 12] = [vec3(0.0); 12]
+        var sb: [vec3; 12] = [vec3(0.0); 12]
+        var sc: [vec3; 12] = [vec3(0.0); 12]
+        var sd: [u32; 12] = [0; 12]
+        sa[0] = ta
+        sb[0] = tb
+        sc[0] = tc
+        var sp: u32 = if (BALL_SIDES == 1 && side < 0.0) || (BALL_SIDES == 2 && side > 0.0) { 0 } else { 1 }
+        for _ in 0..BALL_PROBES {
+            if sp == 0 || !held {
+                break
+            }
+            sp -= 1
+            let a = sa[sp]
+            let b = sb[sp]
+            let c = sc[sp]
+            let dep = sd[sp]
+            let g = (a + b + c) * (1.0 / 3.0)
+            let r2 = max(max(dot(a - g, a - g), dot(b - g, b - g)), dot(c - g, c - g))
+            // The height that leaves the most room for the mesh's own error: `R / sqrt(L^2 - 1)`
+            // (the least a true distance needs, `BALL_RISE` unused, leaves none), no further than the bound is asked for.
+            let rise = if probe { 0.0 } else { min(sqrt(r2) / slack, 3.0 * s.cell) }
+            let q = g + dir * rise
+            let v = fields[s.orig].distance_live(q, ALL_LIVE) * side
+            var ok = false
+            if v > 0.0 {
+                let rho = v / lip0 * 0.999 - (abs(q.x) + abs(q.y) + abs(q.z)) * 2.4e-7 - 1.0e-7
+                let far2 = max(max(dot(a - q, a - q), dot(b - q, b - q)), dot(c - q, c - q))
+                ok = rho > 0.0 && far2 < rho * rho && v < 4.0 * s.cell
+            }
+            if probe {
+                // DIAGNOSTIC: is the triangle's middle within the reach (3), twice it (4), four
+                // times it (5) of the surface, by the field's reading there.
+                ok = abs(v) <= delta * (if BALL_SIDES == 3 { 1.0 } else if BALL_SIDES == 4 { 2.0 } else { 4.0 })
+            }
+            if !ok {
+                if dep >= BALL_DEPTH || probe {
+                    held = false
+                } else {
+                    let ab = 0.5 * (a + b)
+                    let bc = 0.5 * (b + c)
+                    let ca = 0.5 * (c + a)
+                    sa[sp] = a
+                    sb[sp] = ab
+                    sc[sp] = ca
+                    sd[sp] = dep + 1
+                    sa[sp + 1] = ab
+                    sb[sp + 1] = b
+                    sc[sp + 1] = bc
+                    sd[sp + 1] = dep + 1
+                    sa[sp + 2] = ca
+                    sb[sp + 2] = bc
+                    sc[sp + 2] = c
+                    sd[sp + 2] = dep + 1
+                    sa[sp + 3] = ab
+                    sb[sp + 3] = bc
+                    sc[sp + 3] = ca
+                    sd[sp + 3] = dep + 1
+                    sp += 4
                 }
             }
+        }
+        if sp != 0 {
+            held = false
+        }
+    }
+    for k in 0..4 {
+        let cell = cs[k]
+        let first_line = mark(mut bits, slot, SLOT_LINE, cell)
+        if !held && mark(mut bits, slot, SLOT_CERT, cell) {
+            if cert_cands.push(vec2u((slot << 9) | cell, vs[k])) >= cands_room {
+                exact_once_brick(s, slot, cell, origin, shift, mut bits, mut exact_cells)
+            }
+        }
+        if first_line {
             let (cx, cy, cz) = decode_cell(cell)
             for f in 0..6 {
                 let axis = f >> 1
