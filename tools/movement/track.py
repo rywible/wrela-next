@@ -1201,6 +1201,95 @@ def play_variants(run, sim, agent, norm, head, kinds, t0):
     run.finish({"variants": out, "seconds": time.time() - t0})
 
 
+def load_weights(path, dev):
+    """A run's checkpoint (`runlib`'s pickle) or a `tracker.pt`, its tensors on `dev`."""
+    try:
+        return torch.load(path, map_location=dev, weights_only=False)
+    except Exception:
+        import io
+        import pickle
+        import torch.storage as ts
+        was = ts._load_from_bytes
+        ts._load_from_bytes = lambda b: torch.load(io.BytesIO(b), map_location=dev, weights_only=False)
+        try:
+            with open(path, "rb") as fh:
+                return pickle.load(fh)
+        finally:
+            ts._load_from_bytes = was
+
+
+def distill(run, sim, student, teacher, norm, a, gen, t0, head):
+    """A smaller net taught by a trained one (`--teacher`): each step of `--steps`, the worlds
+    played `--horizon` frames, each driven by the teacher with a chance that falls from 1 to 0 over
+    the first `--distill-mix` of the steps and by the student after (DAgger, Ross et al. 2011: the
+    student learns the teacher's action in the states its own actions reach), the actions with a
+    little noise (`--distill-noise`), and the student fitted to the teacher's actions' means over
+    every frame seen (its mean squared error, 2 epochs of minibatches of 8,192). The observations
+    are scaled as the teacher's were, and held so. Each `--eval-every` steps the student is played
+    from each clip's start (`evaluate`), as a tracker is; the teacher once, at the start."""
+    dev = sim.dev
+    opt = torch.optim.Adam(student.parameters(), lr=a.distill_lr)
+    t_eval = evaluate(sim, teacher, norm)
+    print(f"evaluate the teacher: {json.dumps(t_eval)}", flush=True)
+    s_eval = evaluate(sim, student, norm)
+    print(f"evaluate at 0 (init): {json.dumps(s_eval)}", flush=True)
+    best = {"followed": s_eval["training"].get("followed", 0.0), "step": 0, "evaluation": s_eval,
+            "agent": {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}}
+    sim.reset(torch.ones(sim.n, dtype=torch.bool, device=dev))
+    samples = 0
+    for step in range(1, a.steps + 1):
+        beta = max(0.0, 1.0 - (step - 1) / max(a.distill_mix * a.steps, 1.0))
+        obs, tgt = [], []
+        loss_sum = 0.0
+        with torch.no_grad():
+            for _ in range(a.horizon):
+                o = norm(observe(sim))
+                mu_t = teacher.pi(o)
+                mu_s = student.pi(o)
+                drive = (torch.rand(sim.n, 1, device=dev, generator=gen) < beta).float()
+                act = drive * mu_t + (1.0 - drive) * mu_s
+                act = act + a.distill_noise * torch.randn(act.shape, device=dev, generator=gen)
+                act_c = act.clamp(-1, 1)
+                obs.append(o)
+                tgt.append(mu_t)
+                sim.step(sim.command(act_c))
+                _, fell, _ = reward(sim, act_c)
+                sim.last_act = act_c
+                ended = sim.frame >= (sim.lengths[sim.clip] - 2)
+                sim.reset(fell | ended)
+        O, T = torch.cat(obs), torch.cat(tgt)
+        samples += O.shape[0]
+        n = O.shape[0]
+        for _ in range(2):
+            perm = torch.randperm(n, device=dev, generator=gen)
+            for i in range(0, n, 8192):
+                j = perm[i:i + 8192]
+                loss = ((student.pi(O[j]) - T[j]) ** 2).mean()
+                opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+                opt.step()
+                loss_sum += float(loss) * len(j)
+        if step % 10 == 0:
+            print(f"distill {step}: the teacher drives {beta:.2f}, the student's error {loss_sum / (2 * n):.5f}, "
+                  f"samples {samples} ({samples / (time.time() - t0):.0f} a second)", flush=True)
+            run.progress(step, a.steps, f"distill error {loss_sum / (2 * n):.5f}")
+        if step % a.eval_every == 0 or step == a.steps:
+            s_eval = evaluate(sim, student, norm)
+            print(f"evaluate at {step}: {json.dumps(s_eval)}", flush=True)
+            if s_eval["training"].get("followed", 0.0) >= best["followed"]:
+                best = {"followed": s_eval["training"].get("followed", 0.0), "step": step, "evaluation": s_eval,
+                        "agent": {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}}
+            sim.reset(torch.ones(sim.n, dtype=torch.bool, device=dev))
+    import io
+    buf = io.BytesIO()
+    torch.save({"agent": best["agent"], "norm": norm.state(), "hidden": a.hidden, "arch": a.arch,
+                "args": vars(a), "samples": samples, "teacher": t_eval, "step": best["step"]}, buf)
+    run.output("tracker.pt", buf.getvalue())
+    run.finish({"teacher": t_eval, "student": best["evaluation"], "student_step": best["step"],
+                "seconds": time.time() - t0})
+
+
 def main():
     run = runlib.Run()
     load_packages()
@@ -1269,6 +1358,12 @@ def main():
                    help="with --weights: play this many variants of --clip (pushed, on a slope, at another "
                         "speed) and write them as a filtered capture")
     p.add_argument("--clip", default="100style/Neutral_FW", help="the clip of --variants")
+    p.add_argument("--teacher", default="", help="distill: a trained tracker (a checkpoint or tracker.pt) the net learns from")
+    p.add_argument("--teacher-hidden", default="1024,512,256")
+    p.add_argument("--teacher-arch", default="mlp", choices=["mlp", "res", "moe"])
+    p.add_argument("--distill-mix", type=float, default=0.2, help="the share of the steps over which the teacher hands the driving to the student")
+    p.add_argument("--distill-noise", type=float, default=0.05)
+    p.add_argument("--distill-lr", type=float, default=3e-4)
     p.add_argument("--play-seconds", type=float, default=0.0,
                    help="with --weights (and not --filtered): each clip played this long at most, as an evaluation "
                         "plays 20 s (0: to its end)")
@@ -1334,6 +1429,17 @@ def main():
             print(f"played every clip: {json.dumps(full)}", flush=True)
             run.finish({"played": full, "seconds": time.time() - t0})
             return
+        if a.teacher:
+            th = [int(x) for x in a.teacher_hidden.split(",")]
+            teacher = make_agent(n_obs, n_act, th, log_std_arg, arch=a.teacher_arch).to(dev)
+            w = load_weights(a.teacher, dev)
+            teacher.load_state_dict(widened(teacher.state_dict(), w["agent"], dev))
+            norm.load(widened_norm(w["norm"], n_obs), dev)
+            ns = sum(p.numel() for p in agent.pi.parameters())
+            nt = sum(p.numel() for p in teacher.pi.parameters())
+            print(f"distill: a student of {ns / 1e6:.2f} M weights ({a.arch} {hidden}) from a teacher of "
+                  f"{nt / 1e6:.2f} M ({a.teacher_arch} {th}, {a.teacher})", flush=True)
+            return distill(run, sim, agent, teacher, norm, a, gen, t0, head)
         if state is None and a.init:
             try:
                 w = torch.load(a.init, map_location=dev, weights_only=False)
