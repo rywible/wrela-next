@@ -423,6 +423,9 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-28 | `f3` (L4): the whole import from f2's 986 updates, PPO's step a quarter (KL 0.0003 a dimension, 0.02 in all, where 0.002 a dimension held the rate at its cap and 55% of samples clipped): 4000 updates, stopped by a signal | 10.54 |
 | 2026-11-28 | `f4` (L4): the whole import from f3's 2867 updates, each training clip started as often as any other (by length ACCAD's 180 clips had 1.2% of the starts): 2000 updates, stopped | 3.81 |
 | 2026-11-28 | `f4` (L4): the whole import from f3's 2867 updates, each training clip started as often as any other (by length ACCAD's 180 clips had 1.2% of the starts): 2000 updates, stopped by a signal | 3.81 |
+| 2026-11-29 | `f5` (L4): the whole import with ACCAD from its markers at 120 Hz (2,066 clips): f4's weights, 2000 updates, stopped | 2.99 |
+| 2026-11-29 | `r1` (L4): a test: ACCAD's runs alone (60 clips from its markers), can a tracker learn to run: f5's weights, 600 updates, done | 2.36 |
+| 2026-11-29 | `r2` (L4): a test: ACCAD's runs alone with the muscles' force lengthened (1.5 times the strength, Katz): f5's weights, 600 updates, as r1, done | 2.41 |
 
 #### A new machine
 

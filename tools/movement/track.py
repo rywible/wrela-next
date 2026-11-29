@@ -117,8 +117,21 @@ def angle_of(q):
 class Sim:
     """`worlds` copies of the body, stepped together, and the clips they follow."""
 
-    def __init__(self, model_path, head, refs, worlds, device, substeps, gen):
+    def __init__(self, model_path, head, refs, worlds, device, substeps, gen, hill=0.0):
         self.mjm = mujoco.MjModel.from_xml_path(model_path)
+        # Hill's force-velocity relation (`hill`, `command`): each servo's strength, stiffness and
+        # damping as the model has them, then its damping cut to its passive part before the model
+        # is put on the device, and the targets held to the joints' ranges here, not by the
+        # simulator, so a target moved for the relation still reaches its servo.
+        self.strength = torch.tensor(self.mjm.actuator_forcerange[:, 1], device=device, dtype=torch.float32)
+        self.servo_kp = torch.tensor(np.maximum(self.mjm.actuator_gainprm[:, 0], 1e-9), device=device,
+                                     dtype=torch.float32)
+        self.servo_kv = torch.tensor(-self.mjm.actuator_biasprm[:, 2], device=device, dtype=torch.float32)
+        self.hill = hill
+        if hill > 0.0:
+            self.passive_kv = PASSIVE_DAMPING * self.strength
+            self.mjm.actuator_biasprm[:, 2] = -PASSIVE_DAMPING * self.mjm.actuator_forcerange[:, 1]
+            self.mjm.actuator_ctrllimited[:] = 0
         mjd = mujoco.MjData(self.mjm)
         mujoco.mj_forward(self.mjm, mjd)
         self.m = mjw.put_model(self.mjm)
@@ -261,6 +274,25 @@ class Sim:
             # speed, as a tracking servo does. Without it a fast movement is braked and the net
             # pushes against the brake with a gain that rings.
             target = target + self.kv_over_kp * self.ref_vel(g)[:, 6:]
+        if self.hill > 0.0:
+            # Hill (1938): a muscle shortening at v pulls a fraction (1 - u) / (1 + u / a) of its
+            # active force, u = v / vmax (vmax = (1 + a) F0 / (a kv) from the servo's damping, its
+            # slope at rest: 16.7 rad/s at 0.3 s, a = 0.25); held or lengthened, all of it. Its
+            # force falls with its own pull, not as a damper's on every joint: the servo damped
+            # each joint at 0.3 s times its strength whether its muscle pulled or not, and a
+            # running knee swinging at 9 rad/s, a pendulum all but free in a person, was braked by
+            # 2.7 times its strength (the body's knees 6.0 to 7.1 rad/s where ACCAD's runs ask
+            # 9.3 to 9.5). The servo's commanded force at the step's state is so scaled, its
+            # passive damping kept (`PASSIVE_DAMPING`), by its target.
+            q = self.qpos[:, 7:]
+            v = self.qvel[:, 6:]
+            target = torch.maximum(torch.minimum(target, self.hi), self.lo)
+            pull = (self.servo_kp * (target - q)).clamp(min=-self.strength, max=self.strength)
+            a = self.hill
+            vmax = (1.0 + a) * self.strength / (a * self.servo_kv.clamp(min=1e-9))
+            u = (v * torch.sign(pull)).clamp(min=0.0) / vmax
+            f = ((1.0 - u) / (1.0 + u / a)).clamp(min=0.0)
+            target = q + (pull * f + self.passive_kv * v) / self.servo_kp
         return target
 
     def tilt(self, g):
@@ -674,6 +706,11 @@ LEAST_LOG_STD = -3.0
 # while the likelihood's gradient can push it on: p4h-3's net after its collapse had 23.5% of its
 # means past 1 and 12.6% past 2 (the most 6.05), a healthy net's at most 0.99.
 BOUND = 1.1
+
+# The servos' damping that is not a muscle's (`--hill`): a joint's passive tissue, this many seconds
+# times its strength (7% of the muscle's slope at rest), enough to hold each of the simulator's
+# steps stable within a step of the net.
+PASSIVE_DAMPING = 0.02
 
 
 def ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, target_kl, bounds=0.01, vnorm=None, smooth=None):
@@ -1194,6 +1231,9 @@ def main():
                    help="with --weights: play this many variants of --clip (pushed, on a slope, at another "
                         "speed) and write them as a filtered capture")
     p.add_argument("--clip", default="100style/Neutral_FW", help="the clip of --variants")
+    p.add_argument("--hill", type=float, default=0.0,
+                   help="Hill's a / F0: each servo's force falls as its muscle shortens, (1 - u) / (1 + u / a) of it, "
+                        "its damping its passive tissue's (0: the servo's damping at every joint, its slope at rest)")
     p.add_argument("--play-seconds", type=float, default=0.0,
                    help="with --weights (and not --filtered): each clip played this long at most, as an evaluation "
                         "plays 20 s (0: to its end)")
@@ -1211,7 +1251,7 @@ def main():
         a.worlds = a.variants
     t0 = time.time()
     with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
-        sim = Sim(a.model, head, refs, a.worlds, dev, a.substeps, gen)
+        sim = Sim(a.model, head, refs, a.worlds, dev, a.substeps, gen, hill=a.hill)
         sim.start_share = a.start_share
         sim.fall_mean = a.fall_mean
         sim.range_weight = a.range_weight
