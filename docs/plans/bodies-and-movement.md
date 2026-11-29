@@ -419,6 +419,10 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-28 | `f1` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped by a signal | 0.58 |
 | 2026-11-28 | `f2` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped | 4.19 |
 | 2026-11-28 | `f2` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped by a signal | 4.20 |
+| 2026-11-28 | `f3` (L4): the whole import from f2's 986 updates, PPO's step a quarter (KL 0.0003 a dimension, 0.02 in all, where 0.002 a dimension held the rate at its cap and 55% of samples clipped): 4000 updates, stopped | 10.54 |
+| 2026-11-28 | `f3` (L4): the whole import from f2's 986 updates, PPO's step a quarter (KL 0.0003 a dimension, 0.02 in all, where 0.002 a dimension held the rate at its cap and 55% of samples clipped): 4000 updates, stopped by a signal | 10.54 |
+| 2026-11-28 | `f4` (L4): the whole import from f3's 2867 updates, each training clip started as often as any other (by length ACCAD's 180 clips had 1.2% of the starts): 2000 updates, stopped | 3.81 |
+| 2026-11-28 | `f4` (L4): the whole import from f3's 2867 updates, each training clip started as often as any other (by length ACCAD's 180 clips had 1.2% of the starts): 2000 updates, stopped by a signal | 3.81 |
 
 #### A new machine
 
@@ -1098,6 +1102,24 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   `f2`'s weights): 26% clipped, the rate 1.3e-4, and 77.2 to 84.8% of training clips and 61.4
   to 71.9% of test followed in 500 updates (CeTI's 91 and 93%, 100STYLE's 82 and 63%, ACCAD's 53
   and 65%), the segments 79 to 68 mm from the clip's.
+- ACCAD, the source the tracker fails (2026-11-28): with each clip started as often as any other
+  (`f4`, from `f3`'s 2,867 updates; by length ACCAD's 180 training clips, 4 s each, had 1.2% of
+  the starts) the whole import's training clips followed rose 88.4 to 90.1% (CeTI 95%, 100STYLE
+  90%) and ACCAD's 59 to 60%: not its share of practice. Its falls are drift past 0.5 m (the
+  root 0.3 to 0.6 m from the clip's), not a joint too slow (the body's fastest joint 9.4 rad/s
+  where the clip's 10.5 in the second before a fall, its servos at their limit 1.4% of it). The
+  judge finds what its clips ask of the root that no contact gives: ACCAD's median 0.17 of the
+  weight (fallen 0.33, followed 0.08), 100STYLE's 0.053, CeTI's 0.056, and ACCAD floats 26 mm
+  where the movement needs holding up (others 0). In flight its clips' centre of mass falls at
+  8.5 m/s2 (a quarter of them 6.1 or less), 100STYLE's hops at 9.8: ACCAD's BVH files are 30
+  frames a second (a run's flight 3 frames) and our poses 30 a second whatever the capture's
+  rate. ACCAD's own markers (C3D, 41 a performer, 120 Hz, the whole takes: 6.9 s where the BVH
+  keeps 1.5) put the actor's centre of mass at 9.8 to 11.1 m/s2 in a run's flights (Dempster's
+  segments), and the capture's smoothing at 6 Hz bends them to 12.2 to 13.6 (10 Hz: 10.3 to 12.0;
+  15 Hz: 9.7 to 11.2). Next: ACCAD from its markers at 120 Hz, poses at the capture's own rate,
+  and the smoothing's cutoff where the faster capture lets it (a run's content reaches past
+  6 Hz). Fewer steps of smoothing raised the residual on the BVH (6 Hz 0.43, 10 Hz 0.64, none 0.82
+  on 8 runs: the fit's jitter at 30 a second), so the cutoff is set on the faster capture.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:

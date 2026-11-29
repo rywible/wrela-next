@@ -497,6 +497,8 @@ struct Done: Clone {
 struct Clip: Clone {
     body: String,
     steps: u32,
+    /// The frequency the clip is low-passed at (`smoothed_into`; 0: not at all).
+    smooth_hz: f32,
     source: String,
     file: String,
     name: String,
@@ -1012,6 +1014,7 @@ fn clips_ceti() -> Result<Vec<Clip>, ToolError> {
             Clip {
                 body: String::new(),
                 steps: STEPS,
+                smooth_hz: TREMOR_HZ,
                 source: String::from("ceti"),
                 file: f"ceti/bvh/{n}",
                 name: base,
@@ -1041,6 +1044,7 @@ fn clips_accad() -> Result<Vec<Clip>, ToolError> {
             Clip {
                 body: String::new(),
                 steps: STEPS,
+                smooth_hz: TREMOR_HZ,
                 source: String::from("accad"),
                 file: f"accad/bvh/{n}",
                 name: String::from(n.as_str().slice(0, n.len() - 4)),
@@ -1095,6 +1099,7 @@ fn clips_100style() -> Result<Vec<Clip>, ToolError> {
                 Clip {
                     body: String::new(),
                     steps: STEPS,
+                    smooth_hz: TREMOR_HZ,
                     source: String::from("100style"),
                     file: f"100style/100STYLE/{style}/{style}_{takes[t]}.bvh",
                     name: f"{style}_{takes[t]}",
@@ -1124,6 +1129,7 @@ fn clips_embm() -> Result<Vec<Clip>, ToolError> {
             Clip {
                 body: String::new(),
                 steps: STEPS,
+                smooth_hz: TREMOR_HZ,
                 source: String::from("embm"),
                 file: f"embm/bvh/{n}",
                 name: base,
@@ -1197,7 +1203,9 @@ fn smoothed_into<const S: u32, const D: u32>(body: Body<S>, rest: Pose<D>, c: Cl
         for f in 0..n {
             xs.push(vals[f * w + i])
         }
-        cols.push(if n >= 8 { low_passed(xs.clone(), TREMOR_HZ, rate) } else { xs.clone() })
+        cols.push(if n >= 8 && c.smooth_hz > 0.0 {
+            low_passed(xs.clone(), c.smooth_hz, rate)
+        } else { xs.clone() })
     }
     var out = bytes.clone()
     for f in 0..n {
@@ -1472,11 +1480,19 @@ pub fn tool() -> u32 {
     let from = if a.len() > 2 { a[2].as_str().parse_u32().unwrap_or(0) } else { 0 }
     let count = if a.len() > 3 { a[3].as_str().parse_u32().unwrap_or(100000) } else { 100000 }
     let steps = if a.len() > 4 { a[4].as_str().parse_u32().unwrap_or(STEPS) } else { STEPS }
-    // `only=NAME` (any argument): the clip of that name alone.
+    // `only=NAME` (any argument): the clip of that name alone; `smooth=HZ`: low-passed at HZ (0:
+    // not at all), not `TREMOR_HZ`.
     var only = String::new()
+    var smooth_hz = TREMOR_HZ
     for x in a.clone() {
         if x.as_str().starts_with("only=") {
             only = String::from(x.as_str().slice(5, x.len()))
+        }
+        if x.as_str().starts_with("smooth=") {
+            smooth_hz = String::from(x.as_str().slice(7, x.len()))
+                .as_str()
+                .parse_f32()
+                .unwrap_or(TREMOR_HZ)
         }
     }
     var chosen: Vec<Clip> = Vec::new()
@@ -1486,6 +1502,7 @@ pub fn tool() -> u32 {
             continue
         }
         c.steps = steps
+        c.smooth_hz = smooth_hz
         c.body = String::from(body)
         chosen.push(take c)
     }
