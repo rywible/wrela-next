@@ -1168,6 +1168,16 @@ study.
    band, about 1 ms). Each is built only where the table says it is the largest, and judged by
    the gate's audits and its coarse number as well as its span.
 
+**State (2026-11-28): step 1 on the M4.** At `9a6c92d`, 1080p, passes alone (`tools/bench`):
+SCENE 10 still 20.28 ms (passes summed 17.78), walking (VIEW 3) 27.14 (23.64). Still, no pass
+leads: the eye 1.99, direct light 1.89, refraction 1.79, the visibility resolve 1.45, the moving
+things' extraction 1.03, indirect 0.92, the sun's map 0.93, TSR 0.85. What walking adds: the
+sun's map +1.61 (the still casters' share is kept only while the eye stands), the outline's watch
++2.51 (its four passes), the eye's cull of the pooled cuts +0.76, the exact pass +0.70, radiance
++0.26. So the largest of walking's cost is the sun's map and the watch; of the still frame's, the
+16.6 ms line is 3.7 ms off and wants the eye's, the light's and refraction's passes each cheaper,
+not one repair. The Radeon's table is still to take.
+
 ### Done when
 
 - SCENE 10 still and VIEW 3, 4, 5 at or under 16.6 ms on the M4 (moving within 2 ms of still),
