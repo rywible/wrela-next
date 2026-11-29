@@ -14,6 +14,7 @@
 use judge::judge::{DIMMED, HOLE, Judge, PUSHED, SHIFTED, judge, marks, planted}
 use matter::sky::Sky
 use matter::world::World
+use march::march::MarchSight
 use mesh::draw::{MeshSight, MeshWorld}
 use picture::eye::Eye
 use picture::look::Look
@@ -27,6 +28,10 @@ use std::io::print
 pub const SHOW_PICTURE: u32 = 0
 pub const SHOW_REFERENCE: u32 = 1
 pub const SHOW_MARKS: u32 = 2
+
+/// The least frames the marcher draws a moment before it is judged (`frame_marched`): what its
+/// upscale gathers of a still view.
+pub const HOLD_MARCHED: u32 = 32
 
 /// The planted faults: how wide the hole is (px), and how far the surfaces are pushed (px).
 pub const HOLE_SIZE: f32 = 12.0
@@ -55,6 +60,8 @@ pub struct Judging<const SHOWN: u32> {
     finished: bool,
     said: bool,
     planted: bool,
+    /// The frames the marcher has drawn of the moment (`frame_marched`).
+    marched: u32,
 }
 
 /// Judging by `reference`, `moments` moments (see `Judging`).
@@ -80,6 +87,7 @@ pub fn judging<const SHOWN: u32>(
         finished: false,
         said: false,
         planted: false,
+        marched: 0,
     }
 }
 
@@ -167,6 +175,79 @@ impl<const SHOWN: u32> Judging<SHOWN> {
             show(mesh.drawn.colour)
         } else {
             show(self.shown.colour)
+        }
+    }
+
+    /// A frame of judging `world` as `frame`, drawn by the marcher (`engine::march`) every frame
+    /// while the reference works (so its upscale gathers what it would on a still view), and the
+    /// screen's picture held to the reference once the reference's looks are in and the marcher
+    /// has drawn `HOLD_MARCHED` frames of the moment at the least.
+    pub fn frame_marched<W: World, S: Sky, L: Look>(
+        mut self,
+        march: mut MarchSight,
+        world: W,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+        t: f32,
+    ) {
+        if self.shown.width() != width || self.shown.height() != height {
+            self.shown = picture(width: width, height: height)
+        }
+        march.draw(world, sky, look, eye, width, height)
+        if !self.finished {
+            if !self.drawn {
+                if self.moment > 0 && (self.again || !same_eye(eye, self.made_for)) {
+                    self.reference.begin()
+                }
+                self.made_for = eye
+                self.drawn = true
+                self.marched = 0
+            }
+            self.marched += 1
+            if !self.reference.done() {
+                self.reference.work(world, sky, look, eye, width, height)
+            }
+            if self.reference.done() && self.marched >= HOLD_MARCHED {
+                self.reference.picture(0, mut self.shown, mut self.scratch)
+                self.reference.settle(0, mut self.full)
+                let what = f"moment {self.moment} (walk at {t} s): the marcher's picture against the reference"
+                if march.full.width() == width {
+                    let _ = self.judge.held(march.full, self.full, eye, crawl: true, what: what, sun: march.full.sun)
+                } else {
+                    let _ = self.judge.held(march.drawn, self.full, eye, crawl: true, what: what, sun: march.full.sun)
+                }
+                if self.moment == 0 {
+                    self.reference.settle(1, mut self.truth)
+                    self.reference.picture(2, mut self.half, mut self.scratch)
+                    let _ = self.judge.held(
+                        self.half,
+                        self.truth,
+                        eye,
+                        crawl: false,
+                        what: "the reference's second half against its first (the judges' floor)",
+                        sun: march.full.sun,
+                    )
+                }
+                print(f"moment {self.moment} done")
+                self.moment += 1
+                self.drawn = false
+                if self.moment >= self.moments {
+                    self.finished = true
+                }
+            }
+        }
+        let all_heard = self.judge.heard()
+        if self.finished && all_heard && !self.said {
+            self.said = true
+            print("scene: done")
+        }
+        if SHOWN == SHOW_REFERENCE {
+            show(self.shown.colour)
+        } else {
+            march.show()
         }
     }
 

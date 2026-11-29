@@ -1,0 +1,210 @@
+// The upscale: the full picture made from the marcher's smaller one and from earlier frames
+// (docs/plans/one-field-one-marcher.md, section 9). The marcher draws each frame's rays through
+// another place in their pixels (`jitter_of`: Halton's points), so the frames together sample
+// every place of a pixel; the upscale weighs this frame's samples by how far each lies from an
+// output pixel's middle, blends them with what the output pixel held (its history, moved to where
+// its surface was the frame before, and held within what this frame's samples nearby span, so
+// what moved or was uncovered isn't ghosted), and keeps how much it has gathered. It is the
+// engine's own: no platform's upscale is in the picture's path.
+//
+// The sample weights are B. Karis's fit of a Blackman-Harris window ("High Quality Temporal
+// Supersampling", SIGGRAPH 2014 course); the history is held to its neighbours' box in YCoCg (M.
+// Salvi, "An Excursion in Temporal Supersampling", GDC 2016), as `mesh::tsr` does.
+
+use picture::eye::View
+use picture::screen::{cover, luma}
+use std::gpu::{
+    Address, Filter, FragCoord, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass, copy_texture,
+    draw, label, sampler, texture,
+}
+
+/// The most a pixel's history weighs, in this frame's samples: about as many frames as it
+/// gathers when nothing moves.
+pub const HISTORY_MOST: f32 = 24.0
+
+/// Halton's point `k` of bases 2 and 3, moved to a pixel's middle (each way from -0.5 to 0.5):
+/// where the marcher's rays pass through their pixels in frame `k` (a cycle of 16).
+pub fn jitter_of(k: u32) -> vec2 {
+    let i = (k % 16) + 1
+    vec2(halton(i, 2), halton(i, 3)) - vec2(0.5)
+}
+
+fn halton(i: u32, base: u32) -> f32 {
+    var f = 1.0
+    var r = 0.0
+    var n = i
+    for _k in 0..8 {
+        if n > 0 {
+            f /= f32(base)
+            r += f * f32(n % base)
+            n /= base
+        }
+    }
+    r
+}
+
+/// Karis's fit of a Blackman-Harris window of radius about 1.5 output pixels: a sample `d` output
+/// pixels from an output pixel's middle.
+fn weight_of(d: vec2) -> f32 {
+    exp(-2.29 * dot(d, d))
+}
+
+/// Brightness held in [0, 1) so one bright sample doesn't own a pixel's mean (Karis), and back.
+fn squashed(c: vec3) -> vec3 {
+    c / (1.0 + luma(max(c, vec3(0.0))))
+}
+
+fn unsquashed(c: vec3) -> vec3 {
+    c / max(1.0 - luma(max(c, vec3(0.0))), 0.002)
+}
+
+fn ycocg(c: vec3) -> vec3 {
+    vec3(0.25 * c.x + 0.5 * c.y + 0.25 * c.z, 0.5 * c.x - 0.5 * c.z, -0.25 * c.x + 0.5 * c.y - 0.25 * c.z)
+}
+
+fn rgb(y: vec3) -> vec3 {
+    let t = y.x - y.z
+    vec3(t + y.y, y.x + y.z, t - y.y)
+}
+
+/// Each output pixel of the full picture (`full`: unjittered, the screen's size): this frame's
+/// samples (`low`, drawn through `low_v`, its rays moved by its jitter) near it, weighed; its
+/// history (`history`, its weight in `w`) moved to where its surface was through `last_v`
+/// (`place`: each sample's surface, `w` how far), held within the box the samples nearby span;
+/// the two blended by their weights. Writes the colour and the history's new weight.
+@fragment
+fn upscaled(
+    pixel: FragCoord,
+    low: Texture<Rgba16Float>,
+    place: Texture<Rgba32Float>,
+    history: Texture<Rgba16Float>,
+    smp: Sampler,
+    full: View,
+    low_v: View,
+    last_v: View,
+    scale: f32,
+    valid: u32,
+) -> vec4 {
+    let lw = i32(low_v.size.x)
+    let lh = i32(low_v.size.y)
+    // Where the output pixel's middle is among the samples (a sample `i`'s ray passes at
+    // `i + 0.5 + jitter`, in the small picture's pixels).
+    let at = pixel.position.xy / scale - low_v.jitter
+    let c = vec2i(i32(floor(at.x)), i32(floor(at.y)))
+    var sum = vec3(0.0)
+    var weight = 0.0
+    var lo = vec3(1.0e6)
+    var hi = vec3(-1.0e6)
+    var near_t = 0.0
+    var near_d = 1.0e9
+    for dy in -1..2 {
+        for dx in -1..2 {
+            let k = vec2i(clamp(c.x + dx, 0, lw - 1), clamp(c.y + dy, 0, lh - 1))
+            let s = vec2(f32(k.x) + 0.5, f32(k.y) + 0.5)
+            let d = (s - at) * scale
+            let col = squashed(low.load(u32(k.x), u32(k.y)).xyz)
+            let wk = weight_of(d)
+            sum += col * wk
+            weight += wk
+            let y = ycocg(col)
+            lo = min(lo, y)
+            hi = max(hi, y)
+            let dd = dot(d, d)
+            if dd < near_d {
+                near_d = dd
+                near_t = place.load(u32(k.x), u32(k.y)).w
+            }
+        }
+    }
+    let now = sum / max(weight, 1.0e-6)
+    if valid == 0 {
+        return vec4(unsquashed(now), min(weight, HISTORY_MOST))
+    }
+    // Where the output pixel's surface (the nearest sample's) was: its pixel through `last_v`.
+    let ray = full.ray(pixel.position.xy)
+    let p = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
+    let was = last_v.pixel_of(p)
+    if was.x < 0.0 || was.y < 0.0 || was.x > last_v.size.x || was.y > last_v.size.y {
+        return vec4(unsquashed(now), min(weight, HISTORY_MOST))
+    }
+    let h = history.sample_level(smp, was / last_v.size, 0.0)
+    let held = clamp(ycocg(squashed(h.xyz)), lo, hi)
+    let hw = h.w
+    let total = hw + weight
+    let out = (rgb(held) * hw + now * weight) / max(total, 1.0e-6)
+    vec4(unsquashed(out), min(total, HISTORY_MOST))
+}
+
+/// The upscale's history: the full picture by turns in one and the other (its weight in `w`),
+/// the view it was made through, and whether it holds anything.
+pub struct Upscale {
+    pub picture: Texture<Rgba16Float>,
+    hist_a: Texture<Rgba16Float>,
+    hist_b: Texture<Rgba16Float>,
+    smp: Sampler,
+    into_a: bool,
+    valid: bool,
+    last_v: View,
+    width: u32,
+    height: u32,
+}
+
+/// An upscale, with no history yet.
+pub fn upscale() -> Upscale {
+    Upscale {
+        picture: texture(width: 1, height: 1),
+        hist_a: texture(width: 1, height: 1),
+        hist_b: texture(width: 1, height: 1),
+        smp: sampler(filter: Filter::Linear, address: Address::Clamp),
+        into_a: true,
+        valid: false,
+        last_v: View {
+            at: vec3(0.0),
+            focal: 1.0,
+            forward: vec3(0.0, 0.0, -1.0),
+            spare: 0.0,
+            right: vec3(1.0, 0.0, 0.0),
+            spare2: 0.0,
+            up: vec3(0.0, 1.0, 0.0),
+            spare3: 0.0,
+            size: vec2(1.0),
+            jitter: vec2(0.0),
+        },
+        width: 0,
+        height: 0,
+    }
+}
+
+impl Upscale {
+    /// The full picture (`full`, the screen's size, unjittered) from this frame's smaller one
+    /// (`low`, drawn through `low_v`, its surfaces `place`) and the history, into `picture`.
+    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rgba32Float>, full: View, low_v: View) {
+        let w = u32(full.size.x)
+        let h = u32(full.size.y)
+        if self.width != w || self.height != h {
+            self.picture = texture(width: w, height: h)
+            self.hist_a = texture(width: w, height: h)
+            self.hist_b = texture(width: w, height: h)
+            self.valid = false
+            self.width = w
+            self.height = h
+        }
+        let scale = full.size.x / low_v.size.x
+        label("march_upscale")
+        let valid: u32 = if self.valid { 1 } else { 0 }
+        if self.into_a {
+            let pass = begin_pass(mut self.hist_a, keep: false)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid), vertices: 3)
+            pass.end()
+            copy_texture(from: self.hist_a.level(0), to: self.picture.level_mut(0))
+        } else {
+            let pass = begin_pass(mut self.hist_b, keep: false)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid), vertices: 3)
+            pass.end()
+            copy_texture(from: self.hist_b.level(0), to: self.picture.level_mut(0))
+        }
+        self.into_a = !self.into_a
+        self.valid = true
+        self.last_v = full
+    }
+}

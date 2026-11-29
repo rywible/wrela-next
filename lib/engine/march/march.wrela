@@ -22,6 +22,7 @@
 use matter::matter::{Matter, SCOPE, matter}
 use matter::sky::{Sky, Sun}
 use matter::substance::Substance
+use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
 use mesh::light::{SkyCache, sky_cache, sky_specular}
 use mesh::proof::{SunVisibility, prove_sun_backfacing, sun_marched}
@@ -759,7 +760,14 @@ fn counted(eye: Texture<Rgba32Float>, sun: Texture<Rgba32Float>, coarse: Texture
 /// The marcher as a way to see a world: what it drew (`drawn`), its rays' states between rounds,
 /// and what it said of them.
 pub struct MarchSight {
+    /// What it drew, at its own size (the screen's over `scale`).
     pub drawn: Picture,
+    /// How many times smaller than the screen it draws (1: the screen's size), the upscale that
+    /// makes the screen's picture from it, and that picture as the judges take it (`full`: its
+    /// colour alone).
+    scale: u32,
+    pub up: Upscale,
+    pub full: Picture,
     /// Each pixel's ray's state, by turns in one and the other, the eye's and then the sun's.
     state_a: Texture<Rgba32Float>,
     state_b: Texture<Rgba32Float>,
@@ -807,6 +815,9 @@ pub struct MarchSight {
 pub fn march_sight() -> MarchSight {
     MarchSight {
         drawn: picture(width: 1, height: 1),
+        scale: 1,
+        up: upscale(),
+        full: picture(width: 1, height: 1),
         state_a: texture(width: 1, height: 1),
         state_b: texture(width: 1, height: 1),
         sun_a: texture(width: 1, height: 1),
@@ -891,6 +902,21 @@ impl MarchSight {
         dispatch(tile_draws.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_args), over: slices)
     }
 
+    /// Draws `by` times smaller than the screen each way, its rays moved through their pixels a
+    /// frame at a time (`upscale::jitter_of`), and the screen's picture made by the upscale.
+    pub fn scaled(mut self, by: u32) {
+        self.scale = max(by, 1)
+    }
+
+    /// The screen's picture: the upscale's, or what it drew where it draws the screen's size.
+    pub fn show(self) {
+        if self.scale > 1 {
+            picture::screen::show(self.full.colour)
+        } else {
+            picture::screen::show(self.drawn.colour)
+        }
+    }
+
     /// Takes the plan's steps of the marcher up to `step` only (section 6's order), to measure
     /// each against the ones before it.
     pub fn steps_of_plan(mut self, step: u32) {
@@ -940,11 +966,17 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
+        let screen_w = width
+        let screen_h = height
+        let width = max(screen_w / self.scale, 1)
+        let height = max(screen_h / self.scale, 1)
         self.sized(width, height)
         self.frames += 1
         self.sky.sync(sky)
         let m = matter(world.field())
-        let v = view(eye, width, height)
+        let v = if self.scale > 1 { view(eye, width, height).moved(jitter_of(self.frames)) } else {
+            view(eye, width, height)
+        }
         // The crowd, each with its bound kept; its steepness and the sphere that holds it all.
         let n = min(crowd.len(), CROWD_MOST)
         var items: Vec<Held<P>> = Vec::new()
@@ -1177,6 +1209,18 @@ impl MarchSight {
             }
         }
         lp.end()
+        if self.scale > 1 {
+            self.up.made(self.drawn.colour, self.drawn.place, view(eye, screen_w, screen_h), v)
+            if self.full.width() != screen_w || self.full.height() != screen_h {
+                self.full = Picture {
+                    colour: texture(width: screen_w, height: screen_h),
+                    place: texture(width: 1, height: 1),
+                    placed: false,
+                    sun: texture(width: 1, height: 1),
+                }
+            }
+            copy_texture(from: self.up.picture.level(0), to: self.full.colour.level_mut(0))
+        }
         if self.asked {
             self.asked = false
             label("march_count")

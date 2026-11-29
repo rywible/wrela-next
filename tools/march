@@ -4,6 +4,7 @@
 
     tools/march SCENE[/VIEW] [SCENE[/VIEW] ...] [--size WxH] [--frames A-B] [--count N]
                 [--set NAME=VALUE]... [--json FILE] [--no-span] [--timeout S]
+                [--only-build | --no-build]
 
 For each scene it builds the scenes with `MARCH=true` (and a counting build, `--tally`), then
 runs, through tools/gpu (the guard, the GPU's lock, the timeout):
@@ -22,7 +23,9 @@ runs, through tools/gpu (the guard, the GPU's lock, the timeout):
            the GPU's peak: `PEAK`, a kernel of multiply-adds on this machine, measured by
            `tools/march --peak`).
 
-Prints a block a scene, and with --json writes every number. Exit status: 0; 2 for a usage
+Prints a block a scene, and with --json writes every number. `--only-build` makes the builds
+and stops; `--no-build` runs what an earlier `--only-build` (same settings and directory) made,
+so the sources may change while the runs go on. Exit status: 0; 2 for a usage
 error; else the failed run's.
 
     tools/march --peak [--size WxH]
@@ -159,6 +162,7 @@ def peak(size, timeout):
 
 def main(argv):
     size, frames, count, sets, js, span, timeout = "1280x832", None, 8, [], None, True, 900
+    only_build, no_build = False, False
     scenes = []
     i = 0
     if "--peak" in argv:
@@ -187,6 +191,10 @@ def main(argv):
             continue
         if a == "--no-span":
             span = False
+        elif a == "--only-build":
+            only_build = True
+        elif a == "--no-build":
+            no_build = True
         elif a.startswith("-"):
             print(__doc__, file=sys.stderr)
             return 2
@@ -205,9 +213,13 @@ def main(argv):
         tag = f"{scene}_{view}_" + "_".join(s.replace("=", "") for s in sets)
         b = os.path.join(SCRATCH, "b_" + tag)
         t = os.path.join(SCRATCH, "t_" + tag)
-        build(scene, view, sets + [f"MARCH_COUNT={count}"], b)
-        build(scene, view, sets + [f"MARCH_COUNT={count}"], t, tally=True)
+        if not no_build:
+            build(scene, view, sets + [f"MARCH_COUNT={count}"], b)
+            build(scene, view, sets + [f"MARCH_COUNT={count}"], t, tally=True)
         built[sv] = (scene, view, b, t)
+    if only_build:
+        print(f"march: built {len(built)} scenes", flush=True)
+        return 0
     print(f"march: built {len(built)} scenes; the runs follow", flush=True)
     for sv in scenes:
         scene, view, b, t = built[sv]
