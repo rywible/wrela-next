@@ -186,7 +186,9 @@ class Sim:
                                  dtype=torch.long)
         # How often each training clip starts a world: by its length (each frame alike), and
         # more for a clip the last evaluation saw the net fail (`weigh`).
-        self.weights = self.lengths[self.train].float()
+        # Each training clip as likely to start a world as any other (`weigh`): the tracker is
+        # judged clip by clip.
+        self.weights = torch.ones(self.train.shape[0], device=device)
         # Each world's clip and frame.
         self.clip = torch.zeros(worlds, dtype=torch.long, device=device)
         self.frame = torch.zeros(worlds, dtype=torch.long, device=device)
@@ -331,14 +333,18 @@ class Sim:
 
     def weigh(self, results):
         """Gives each training clip that `results` (of `play`) shows was not followed extra weight
-        by length (4x normally, 8x once fewer than 15% of clips fail so hard-example mining stays
-        focused on the remaining tail)."""
+        (4x normally, 8x once fewer than 15% of clips fail so hard-example mining stays focused on
+        the remaining tail), each clip otherwise as likely to start a world as any other: the
+        tracker is judged clip by clip. By length, until 2026-11-28, ACCAD's 180 training clips
+        (4 s each, its runs, skips, kicks: 9.4% of the clips) had 1.2% of the starts and some 3%
+        with their failures' weight, a 60 s clip that failed 15 times a 4 s one's, and 57% of
+        them were followed where CeTI's and 100STYLE's were 92 and 89%."""
         failed = {r["clip"] for r in results if not r["followed"]}
         fail_rate = len(failed) / max(len(results), 1)
         boost = 8.0 if fail_rate < 0.15 else 4.0
         extra = torch.tensor([boost if int(c) in failed else 1.0 for c in self.train.tolist()],
                              device=self.dev)
-        self.weights = self.lengths[self.train].float() * extra
+        self.weights = extra
 
     def global_frame(self, ahead=0):
         f = torch.minimum(self.frame + ahead, self.lengths[self.clip] - 1)
@@ -1188,6 +1194,9 @@ def main():
                    help="with --weights: play this many variants of --clip (pushed, on a slope, at another "
                         "speed) and write them as a filtered capture")
     p.add_argument("--clip", default="100style/Neutral_FW", help="the clip of --variants")
+    p.add_argument("--play-seconds", type=float, default=0.0,
+                   help="with --weights (and not --filtered): each clip played this long at most, as an evaluation "
+                        "plays 20 s (0: to its end)")
     p.add_argument("--weights", default="",
                    help="a trained tracker (tracker.pt): train nothing, play every clip of the refs to its end")
     a = p.parse_args(run.args)
@@ -1242,7 +1251,8 @@ def main():
                 run.output("filtered.bin", data)
                 run.output("filtered_extra.bin", extra)
             else:
-                results = play(sim, agent, norm, list(range(sim.starts.shape[0])))
+                most = int(a.play_seconds * sim.rate) if a.play_seconds > 0 else None
+                results = play(sim, agent, norm, list(range(sim.starts.shape[0])), most_frames=most)
             for r in results:
                 print(f"played {head['names'][r['clip']]}: followed {r['followed']}, frames {r['frames']} "
                       f"of {int(sim.lengths[r['clip']])}, mean {1000.0 * r['mean_m']:.1f} mm", flush=True)
