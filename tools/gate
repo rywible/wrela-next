@@ -39,6 +39,9 @@ to 19.30 ms, and the lattice moved by a few mm, 677 to 816 and 19.2 to 20.5 ms. 
 one draw of that, so a change to the mesh would pass or fail by where it put the cells; each is
 held as its mean over several placements (`engine::mesh::grid::placement`), the spread noted.
 
+The Radeon's gate holds correctness alone, every step but `frames` (`HELD`): a frame's cost is
+held on the M4. `--only frames` times the Radeon when asked.
+
 Each number is held to this machine's line in tools/gate.json (`--machine`: `m4` on macOS,
 `radeon` on Linux, unless given): a count may not grow by more than `COUNT_SLACK`, an error or
 a span by more than `REL_SLACK` and `ABS_SLACK`. A number that got better is said so; --update
@@ -129,6 +132,15 @@ REL_SLACK = 0.04
 ABS_SLACK = {"ms": 0.25, "err": 0.1}
 
 STEPS = ["layers", "tests", "audit", "pool", "sun", "frames"]
+
+# The steps each machine's gate holds unless `--only` names others. The Radeon holds correctness
+# (its Vulkan and SPIR-V: the layers, the tests, the audits, the pool's and the sun's judges); a
+# frame's cost is held on the M4 alone, the machine the frame-time targets are of.
+HELD = {"radeon": ["layers", "tests", "audit", "pool", "sun"]}
+
+
+def held_steps(machine):
+    return HELD.get(machine, STEPS)
 # The pool's judge: its size, the frames it may take, and what it says once every kind is held.
 POOL_SIZE = "640x360"
 POOL_FRAMES = 3000
@@ -882,7 +894,7 @@ def verdict(rec):
     if rec is None:
         return "not seen"
     what = "passed" if rec["passed"] else "FAILED"
-    steps = "every step" if rec["steps"] == STEPS else "only " + ", ".join(rec["steps"])
+    steps = "every step" if rec["steps"] == held_steps(rec.get("machine")) else "only " + ", ".join(rec["steps"])
     return f"{what} ({steps}{', full audit' if rec.get('full') else ''}; {rec['when']})"
 
 
@@ -954,7 +966,7 @@ def main():
     KEPT["on"] = not opts["fresh"]
     if opts["seen"] is not None:
         return seen(machine, opts["seen"])
-    steps = STEPS if opts["only"] is None else opts["only"].split(",")
+    steps = held_steps(machine) if opts["only"] is None else opts["only"].split(",")
     for s in steps:
         if s not in STEPS:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)

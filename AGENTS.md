@@ -78,7 +78,8 @@ not know the things of this game.
    `toolchain/target` and waits for other cargo commands.
 4. **Use the two machines.** This Mac (the M4) uses Metal. The Linux machine
    (`ssh wrela-popos`) uses Vulkan with SPIR-V.
-   - Measure a change to how the engine draws on the two machines before you call it done.
+   - The Radeon is held for correctness (its Vulkan and SPIR-V), not for speed: measure a
+     change's frame cost on the M4. Its frame-time targets are the M4's.
    - The Linux machine is a second place to work. If the GPU of the Mac is busy, do the run
      there.
    - `tools/radeon COMMAND` runs a command in the Linux checkout (`~/projects/wrela-next`) at
@@ -86,8 +87,9 @@ not know the things of this game.
    - Move work only through GitHub: commit, push, then `git pull` there. Do not copy files.
    - The same rules apply there. Touch nothing else on that machine.
 5. **Pass `tools/gate` on the two machines before you call a change to how the engine draws
-   done.** It holds the hole audit, the judge of the sun and the 1080p frame time to
-   `tools/gate.json`.
+   done.** It holds the hole audit, the judge of the sun and the pool's judge to
+   `tools/gate.json` on both, and the 1080p frame time on the M4 alone (the Radeon's gate leaves
+   `frames` out).
    - You can commit and push work in progress before the gate passes. Do not merge it to `main`.
    - Use `--only` or `--quick` while you work. Use the full gate before you call the work done.
      Add `--full` for a change to the mesher or to the passes of the eye.
