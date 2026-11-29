@@ -643,20 +643,91 @@ def mlp(n_in, n_out, hidden, layer_norm=False):
     return torch.nn.Sequential(*layers)
 
 
-def make_agent(n_obs, n_act, hidden, log_std=None, layer_norm=True):
+def residual(n_in, n_out, width, blocks):
+    """A net of `blocks` residual blocks of `width` (each: normalized, a layer, ELU, a layer, added
+    to its input), between a layer into `width` and a normalized head: deeper than a plain stack
+    with no harder a training (He et al. 2016)."""
+
+    class Residual(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inp = torch.nn.Linear(n_in, width)
+            self.blocks = torch.nn.ModuleList()
+            for _ in range(blocks):
+                a, b = torch.nn.Linear(width, width), torch.nn.Linear(width, width)
+                torch.nn.init.orthogonal_(a.weight, gain=math.sqrt(2.0))
+                torch.nn.init.orthogonal_(b.weight, gain=0.1)
+                torch.nn.init.zeros_(a.bias)
+                torch.nn.init.zeros_(b.bias)
+                self.blocks.append(torch.nn.ModuleList([torch.nn.LayerNorm(width), a, b]))
+            self.norm = torch.nn.LayerNorm(width)
+            self.head = torch.nn.Linear(width, n_out)
+            torch.nn.init.orthogonal_(self.head.weight, gain=1.0)
+            torch.nn.init.zeros_(self.head.bias)
+
+        def forward(self, x):
+            h = self.inp(x)
+            for ln, a, b in self.blocks:
+                h = h + b(torch.nn.functional.elu(a(ln(h))))
+            return self.head(torch.nn.functional.elu(self.norm(h)))
+
+        def last(self):
+            return self.head
+
+    return Residual()
+
+
+def experts(n_in, n_out, k, hidden):
+    """A mixture of `k` experts (each a net of `hidden`, the actions' means it proposes) and a gate
+    (a net of `hidden` to a softmax over them, from the same observation) whose weights blend the
+    experts' proposals: one movement's expert is not overwritten by another's (Jacobs et al. 1991;
+    a tracker of many movements, Luo et al. 2023)."""
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = torch.nn.ModuleList([mlp(n_in, n_out, hidden, layer_norm=True) for _ in range(k)])
+            self.gate = mlp(n_in, k, hidden, layer_norm=True)
+            for e in self.experts:
+                with torch.no_grad():
+                    e[-1].weight.mul_(0.05)
+            with torch.no_grad():
+                self.gate[-1].weight.mul_(0.1)
+
+        def forward(self, x):
+            w = torch.softmax(self.gate(x), -1)
+            out = torch.stack([e(x) for e in self.experts], -1)
+            return (out * w.unsqueeze(-2)).sum(-1)
+
+        def last(self):
+            return None
+
+    return Experts()
+
+
+def make_agent(n_obs, n_act, hidden, log_std=None, layer_norm=True, arch="mlp"):
     """The actor (a Gaussian about its mean; its spread learned, or fixed at e^`log_std`) and the
-    critic, two nets."""
+    critic, two nets: the actor of `arch` (`mlp`: a stack of `hidden`; `res`: residual blocks of
+    the widest of `hidden`, one block each two of its layers past the first, at least 4;
+    `moe`: 8 experts and a gate, each of `hidden` halved), the critic a stack of `hidden`."""
 
     class Agent(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.pi = mlp(n_obs, n_act, hidden, layer_norm=layer_norm)
+            if arch == "res":
+                self.pi = residual(n_obs, n_act, max(hidden), max(4, len(hidden) + 1))
+            elif arch == "moe":
+                self.pi = experts(n_obs, n_act, 8, [max(64, h // 2) for h in hidden])
+            else:
+                self.pi = mlp(n_obs, n_act, hidden, layer_norm=layer_norm)
             self.v = mlp(n_obs, 1, hidden, layer_norm=layer_norm)
             self.log_std = torch.nn.Parameter(torch.full((n_act,), -2.3 if log_std is None else log_std),
                                               requires_grad=log_std is None)
-            with torch.no_grad():
-                self.pi[-1].weight.mul_(0.05)
-                self.pi[-1].bias.zero_()
+            head = self.pi[-1] if arch == "mlp" else self.pi.last()
+            if head is not None:
+                with torch.no_grad():
+                    head.weight.mul_(0.05)
+                    head.bias.zero_()
 
         def dist(self, o):
             mu = self.pi(o)
@@ -1141,6 +1212,8 @@ def main():
     p.add_argument("--horizon", type=int, default=32)
     p.add_argument("--substeps", type=int, default=0, help="the simulator's steps to a frame (0: from the model)")
     p.add_argument("--hidden", default="1024,512,256")
+    p.add_argument("--arch", default="mlp", choices=["mlp", "res", "moe"],
+                   help="the actor's net (make_agent): a stack, residual blocks, or a mixture of experts")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--bounds", type=float, default=0.01, help="the weight of the bounds loss on the actions' means")
@@ -1231,7 +1304,7 @@ def main():
         n_act = sim.mjm.nu
         hidden = [int(x) for x in a.hidden.split(",")]
         log_std_arg = None if a.learn_std else a.log_std
-        agent = make_agent(n_obs, n_act, hidden, log_std_arg).to(dev)
+        agent = make_agent(n_obs, n_act, hidden, log_std_arg, arch=a.arch).to(dev)
         opt = torch.optim.Adam(agent.parameters(), lr=a.lr)
         norm = Normal(n_obs, dev)
         vnorm = ValNorm(dev)
