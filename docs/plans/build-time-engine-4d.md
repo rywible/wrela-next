@@ -5,7 +5,9 @@ end is the pool's own cost and a bit-for-bit judge, stage 3C is dropped, 3B wait
 measurement, and every frame-time target is in section 17; revision 4, 2026-11-28, after both
 machines' full gates of `c707951`: phase 5 ends on section 17's numbers and begins with a census
 of the study's failing thin cells, phase 6 ends on its two checks and a judge of its picture,
-phase 4's state boxes and CSG split wait in section 14, and a phase 7 holds SCENE 10's span). Grounded in the code at commit
+phase 4's state boxes and CSG split wait in section 14, and a phase 7 holds SCENE 10's span;
+revision 6, 2026-11-28: section 20, the frame's kernels that ask a field, the exact cells' kept
+samples built against them, and three ideas counted and not built). Grounded in the code at commit
 `63f682a` on branch `engine-plan` and the record in `docs/plans/engine-at-build.md`. This plan
 succeeds the open work of `docs/plans/engine-at-build.md` once approved.
 
@@ -40,6 +42,9 @@ A 3D surface is a 2D manifold. Its fine bricks grow as $O(h^{-2})$: the census o
 Baked octree error bounds take roughly 8 bytes per node (~2 MiB for the courtyard's 255,480
 bricks). Proofs, error tables, and specialized kernels belong at build; fine bricks belong in a
 bounded GPU pool at run time.
+
+(Revision 6: that is of a whole kind cooked at its finest cell. Samples kept only for the cells
+a frame lists, in a store bounded as the pool is, are another thing: section 20.)
 
 ### What is in the repository today
 
@@ -149,7 +154,9 @@ message.
    read cached bricks, build-time shortcuts, or surrogates.
 4. Make every build decision from a proof or a count, never from a measured time.
 5. Every speedup must come from a proof. When a proof fails, fall back to the exact slow path and
-   report the debt.
+   report the debt. (Revision 6: the slow path of an exact cell is its kept samples where the
+   store holds them, held to the field by a check when they are made and by a judge; the field
+   itself only where they are not: section 20.)
 6. Remove the old method in the same change that lands its replacement.
 7. Pass `tools/gate --full` on both the M4 and the Radeon before calling a phase done; frame
    times are measured and held on the M4 alone (the Radeon is held for correctness).
@@ -1204,5 +1211,112 @@ not one repair.
 
 - SCENE 10 still and VIEW 3, 4, 5 at or under 16.6 ms on the M4 (moving within 2 ms of still),
   `tools/gate --full` passes on both.
+
+## 20. Revision 6 (2026-11-28): the frame asks the field
+
+### What was measured first
+
+At `d68de70`, M4, 1080p. SCENE 13 VIEW 3 (the study's tour: a room of three boxes, the carved
+table and a book, from 2.9 m to 60 cm from the frieze): its passes summed 52.6 ms, of which five
+ask the author's field at every pixel or cell of every frame: the exact cells 24.45, the
+materials' resolve 5.55, the sun's exact rays 4.16, the outline's watch 3.65 and the exact
+cells' resolve 0.40. A counting build's frame 150: 41.2 G work, 28.6 G of it (69%) in those five;
+the eye's pass draws the whole mesh (a million triangles) in 1.0 ms. The exact pass runs its
+9.0 G work at 0.33 T a second where the resolve runs 11.5 G at 2.06: lanes that march different
+lengths wait for one another.
+
+The bound (a build not kept: the field's call in `solve_cell_ray_lipschitz_grad`,
+`trace_sun_near` and the resolve's `filter_channels` made a few operations; the same mesh, cells,
+fragments and passes; the picture wrong):
+
+| Build | Head | The exact solver's field cheap | And the sun's near rays' and the resolve's |
+| --- | --- | --- | --- |
+| SCENE 13 VIEW 3 span (ms) | 55.85 | 32.93 | 22.22 |
+| SCENE 14 span (ms) | 19.15 | | 7.15 |
+
+### What is built: an exact cell's kept samples (`mesh::kept`)
+
+An exact cell's distances are asked of its field once, on a lattice of the cell 4, 8 or 16
+intervals across (no coarser than `SAMPLE_PX`, 0.7, of the eye's pixel), kept 8 bits a sample in
+a store every batch shares, and its pixels' rays are solved against the samples' trilinear
+interpolant by the same solver, in one kernel that reads no field (`shade::kept_box_hit_fs`,
+bounded at 14,585 work an invocation where the table's was 561,971). A block is held to its field
+when it is made (`keep_check`: at the middle of each of its lattice's cells), and an eye draws
+from it only where it stands off by no more than `KEEP_ERR_PX` (an eighth) of its pixel; else the
+cell takes the next finer block, and past the last the field. A class's blocks are cut in four
+segments taken in turn, the oldest let go once it has been kept half a second. A cell with no
+block yet, too coarse for any, or refused for room is solved against the field as before. The
+store: 131,072, 65,536 and 32,768 blocks of the three classes, about 220 MiB.
+
+Its judge (`MeshSight::judge_kept`, the scenes' `KEPTJUDGE`, the gate's `kept` step) solves each
+pixel of a kept cell both ways. SCENE 14, a frame at 1080p: of the 908 pixels the field hits in
+kept cells the samples miss 101 and add 10; their hits stand 0.06 px off the field's surface on
+the mean and 0.63 at most, 0.7% of them past a hole's reach; their normals 0.14 rad off the
+field's on the mean. The CPU tests hold the argument (`mesh::kept_tests`): on a ball, a box and
+two balls met at a crease the samples' sign differs from the field's no further than 0.011 of an
+interval from the surface, on a slab an interval thick 0.39; the argument's band is 1.73.
+
+M4, 1080p (work in progress at `a93423e`: the layers, the engine's tests and the three small
+audits pass; the full gates of both machines are not run):
+
+| Build | Head | Kept samples |
+| --- | --- | --- |
+| SCENE 14 span (ms) | 19.15 | 12.64 |
+| its exact pass | 8.53 | 1.17 |
+| SCENE 13 VIEW 3 span (ms) | 55.85 | 43.50 |
+| its exact pass, and its sampling | 24.45 | 6.07 and 4.73 |
+
+The tour is short of its bound for two reasons. Three of the four paths that ask the field are
+not built (the resolve 5.5 ms, the sun's rays 4.2, the watch 3.7). And its cells are 1.8 levels
+coarser than the pixel rule: of 61,000 exact cells a frame 21,000 want 8 across and 14,000 want
+16 (6 and 40 times a cell at the rule's samples), 4,400 are too coarse for any block, and an eye
+moving through cell sizes samples for 4.7 ms a frame. SCENE 14's made things stand at the rule.
+
+A fault seen and not looked into: from the study's carving eye the frieze's beads are torn and
+comb-edged at head too, with the exact cells solved against the field.
+
+### Three ideas counted, and what the counts say
+
+`game/world/certificates.wrela` (`the_made_things_parts`, `the_parts_live_at_a_pixel_of_the_
+table_close`, `what_a_footprint_leaves_of_a_leg`, `what_a_footprint_leaves_of_the_table_near`,
+`how_the_made_things_fold`), on each made thing's distance as a tape (`Taped::parts`,
+`Taped::coarsened`):
+
+- **Keeping a field's parts and composing them in the frame.** Cut at its joins and sums the
+  table is 133 parts (126 distinct shapes up to an affine placement), the five made things 421
+  (356): an author's code already folds its copies, so little is the same expression twice. At
+  a pixel of the table's close view 25.8 of the 133 are live on the mean (39 at most), where the
+  field pruned to that pixel is 714 of its 6,057 operations: composing kept parts would read
+  about as much as asking the pruned field. Not built. (At the grain an author names, the table
+  is four parts.)
+- **A coarser program for a larger footprint.** With every term narrower than a quarter pixel
+  over a brick of 20 pixels made its middle, a leg's brick asks 399 of 2,167 operations from
+  0.6 m where pruning by place asks 404, and 1,894 where 2,121 from 100 m; the table 1,091 of
+  6,057 where 1,136, and 4,178 where 4,300 from 25 m. A far brick holds more of the thing, so
+  pruning by place leaves more, and dropping terms returns a tenth at most: the lathe's shape is
+  no term to drop, and the tape's plain intervals find the carvings wide (the kit's stated
+  ranges, `Motif::height_range`, would not; the carvings are 1,670 of a leg's 3,992 work, so
+  two fifths at the very most). A far thing is cheaper by its fewer samples, not by cheaper
+  ones. Not built.
+- **Keys in the folded frame.** The candlestick is the same turned by a sixteenth; the shelf
+  mirrors exactly in x and the grimoire in z; the table is the same turned by a half, and its
+  mirrors move its distance 0.5 mm (its wear), the chair's 0.4 mm, a leg's 0.05. A store keyed
+  in the folded frame keeps a half to a sixteenth of a made thing, a quarter of the table were
+  its wear a layer of its own. Not built.
+
+### What is left, largest first on the tour
+
+1. A cut at the rule for what the eye sees (section 10's open question): the exact cells' row
+   11.4 ms to about 3, the store to its first class. It trades the rings' zero lateness after a
+   turn for bricks where the eye looks: the user's to decide.
+2. The materials kept (5.5 ms to about 1), in blocks of the world, not carried from the last
+   frame.
+3. The sun's near rays from kept samples (4.2 ms to under 1).
+4. The watch asking for samples once in place of a certificate each frame (3.7 ms to under 1).
+5. The contract, the user's to decide: a frame of fixed time that never asks a field, a cell
+   whose block is late drawn from its coarser parent. Drawn one and two levels coarse, the
+   carving's close view differs from the fine at 0.16% and 0.29% of its pixels by more than
+   8/255 (two runs of one build: 0.03%).
+6. A gated count: the work a still frame spends in kernels that ask a field.
 
 ---

@@ -272,6 +272,17 @@ pub struct Taped<const N: u32, const K: u32>: Copy + GpuData {
     keep: u32,
 }
 
+/// A part of a tape (`Taped::parts`): the operations it reads, its expression's hash, the same
+/// with each affine function of the point taken as one, and the mirrors and repeats it folds
+/// the point by.
+pub struct TapePart: Copy {
+    pub ops: u32,
+    pub exact: u32,
+    pub shape: u32,
+    pub mirrors: u32,
+    pub repeats: u32,
+}
+
 /// A tape of up to `TAPE_LEN` operations and `TAPE_CONSTS` constants: 72 KiB, which a kernel
 /// binds as read-only storage.
 pub type Tape = Taped<4096, 2048>
@@ -1163,6 +1174,317 @@ impl<const N: u32, const K: u32> Taped<N, K> {
             }
         }
         self.drop_unused(self.folded(ops, iv), self.keep)
+    }
+
+    /// The same field within `over` to within a stated error, with less work. From the value
+    /// down, each register is given a gain: how much of an error in it reaches the value at
+    /// most, through sums, differences, negations, copies and joins (as much as it was given),
+    /// a product (times the other operand's greatest size over `over`), a quotient by what does
+    /// not vary there (over it), a mix, a clamp, a square root of what stays positive and a
+    /// vector's length. A register whose range over `over`, times its gain, is no wider than
+    /// `slack` is made the middle of its range (what it read is read no more), and the result is
+    /// pruned (`prune`). Returns it and the most its value may differ from this tape's inside
+    /// `over`: the half ranges of the registers made middles, each times its gain, summed. A
+    /// carving a millimetre deep on a board asked at a footprint of a centimetre is such a
+    /// register: its board is asked without it.
+    pub fn coarsened(self, over: Box3, slack: f32) -> (Taped<N, K>, f32) {
+        if self.len == 0 {
+            return (self, 0.0)
+        }
+        let iv = self.register_intervals(over)
+        var ops = self.ops
+        let gain = self.gains(iv, slack)
+        var err = 0.0
+        for i in 0..self.len {
+            let g = gain[i]
+            let wide = iv[i].hi - iv[i].lo
+            if g > 0.0 && ops[i].opcode() != CONST && is_finite(wide) && wide * g <= slack {
+                ops[i] = Op { code: CONST, a: 0, b: 0, c: 0.5 * (iv[i].lo + iv[i].hi) }
+                err += 0.5 * wide * g
+            }
+        }
+        var out = self
+        out.ops = ops
+        (out.prune(over), err)
+    }
+
+    /// Each register's gain (`coarsened`), summed over everything that reads it (a register
+    /// is after all it reads, so each is met with its whole gain): 0 for one the value does not
+    /// read through what passes an error on with a bound, or reads only below a register narrow
+    /// enough to be made its middle.
+    fn gains(self, iv: [Interval; N], slack: f32) -> [f32; N] {
+        var gain = [0.0; N]
+        gain[self.len - 1] = 1.0
+        var i = self.len
+        while i > 0 {
+            i -= 1
+            let g = gain[i]
+            if !(g > 0.0) {
+                continue
+            }
+            let op = self.ops[i]
+            let code = op.opcode()
+            let wide = iv[i].hi - iv[i].lo
+            if code == CONST || (is_finite(wide) && wide * g <= slack) {
+                continue
+            }
+            let size = |k: u32| max(abs(iv[k].lo), abs(iv[k].hi))
+            if code == ADD || code == SUB || code == MIN || code == MAX || code == SMIN {
+                gain[op.a] += g
+                gain[op.b] += g
+            } else if code == NEG || code == COPY || code == ABS || code == CLAMP01 {
+                gain[op.a] += g
+            } else if code == SELECT {
+                gain[op.b] += g
+                gain[op.third()] += g
+            } else if code == MUL {
+                if is_finite(size(op.b)) {
+                    gain[op.a] += g * size(op.b)
+                }
+                if is_finite(size(op.a)) {
+                    gain[op.b] += g * size(op.a)
+                }
+            } else if code == DIV {
+                let b = iv[op.b]
+                if b.lo == b.hi && b.lo != 0.0 && is_finite(b.lo) {
+                    gain[op.a] += g / abs(b.lo)
+                }
+            } else if code == MIX {
+                let t = iv[op.third()]
+                if is_finite(t.lo) && is_finite(t.hi) {
+                    gain[op.a] += g * max(abs(1.0 - t.lo), abs(1.0 - t.hi))
+                    gain[op.b] += g * max(abs(t.lo), abs(t.hi))
+                }
+            } else if code == SQRT {
+                if iv[op.a].lo > 0.0 {
+                    gain[op.a] += g / (2.0 * sqrt(iv[op.a].lo))
+                }
+            } else if code == LEN3 {
+                for k in 0..3 {
+                    gain[op.a + k] += g
+                }
+            }
+        }
+        gain
+    }
+
+    /// Why `coarsened` stops where it does over `over`: how many registers have a gain
+    /// (`gains`), and of those too wide to be made their middles that it can't pass through,
+    /// how many are each operation (`blocked[code]`) and the operations they read between them.
+    pub fn coarsen_census(self, over: Box3, slack: f32) -> (u32, [u32; 64], u32) {
+        var blocked = [0; 64]
+        if self.len == 0 {
+            return (0, blocked, 0)
+        }
+        let iv = self.register_intervals(over)
+        let gain = self.gains(iv, slack)
+        var stop = [false; N]
+        var reached: u32 = 0
+        for i in 0..self.len {
+            let g = gain[i]
+            if !(g > 0.0) {
+                continue
+            }
+            reached += 1
+            let op = self.ops[i]
+            let code = op.opcode()
+            let wide = iv[i].hi - iv[i].lo
+            if code == CONST || (is_finite(wide) && wide * g <= slack) {
+                continue
+            }
+            let passes = code == ADD || code == SUB || code == MIN || code == MAX || code == SMIN ||
+                code == NEG || code == COPY || code == ABS || code == CLAMP01 || code == SELECT ||
+                code == MUL || code == DIV || code == MIX || code == SQRT || code == LEN3
+            if !passes {
+                blocked[min(code, 63)] += 1
+                stop[i] = true
+            }
+        }
+        var used = stop
+        var under: u32 = 0
+        var j = self.len
+        while j > 0 {
+            j -= 1
+            if !used[j] {
+                continue
+            }
+            under += 1
+            let op = self.ops[j]
+            let code = op.opcode()
+            let n = arity(code)
+            let wa = if vector_op(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+            let wb = if two_vectors(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+            if n >= 1 {
+                for k in 0..wa {
+                    used[op.a + k] = true
+                }
+            }
+            if n >= 2 {
+                for k in 0..wb {
+                    used[op.b + k] = true
+                }
+            }
+            if n == 3 {
+                used[op.third()] = true
+            }
+        }
+        (reached, blocked, under)
+    }
+
+    /// The tape's parts: the operands of what its value is composed by (each minimum, maximum,
+    /// smooth minimum, sum and difference from the value down, through negations, copies,
+    /// choices and a product or quotient by what reads no coordinate), a part being an operand
+    /// that is none of those and reads the point: what kept each alone could be composed again
+    /// by the same joins and sums. Of each: the operations it reads; a hash of its expression; the
+    /// same with every affine function of the point alone taken as one (two parts that are one
+    /// shape placed, turned or scaled two ways share it); and how many times it folds the
+    /// point: mirrors (`abs` of such a function) and repeats (`floor`, `fract`, a remainder or
+    /// an angle of one). Parts share operations (a placement, a common term): `ops` counts each
+    /// part's own reach.
+    pub fn parts(self) -> Vec<TapePart> {
+        var out: Vec<TapePart> = Vec::new()
+        if self.len == 0 {
+            return out
+        }
+        // Each register: whether it reads no coordinate, whether it is an affine function of
+        // the point, and its two hashes.
+        var fixed = [false; N]
+        var affine = [false; N]
+        var exact = [0; N]
+        var shape = [0; N]
+        for i in 0..self.len {
+            let op = self.ops[i]
+            let code = op.opcode()
+            let n = arity(code)
+            let wa = if vector_op(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+            let wb = if two_vectors(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+            var all_fixed = n > 0 || code == CONST
+            var all_affine = true
+            var he = mix(code ^ 2654435761) ^ mix(bitcast_u32(op.c).wrapping_add(97))
+            var hs = he
+            if n >= 1 {
+                for k in 0..wa {
+                    all_fixed = all_fixed && fixed[op.a + k]
+                    all_affine = all_affine && affine[op.a + k]
+                    he = mix(he ^ exact[op.a + k].wrapping_mul(31).wrapping_add(k))
+                    hs = mix(hs ^ shape[op.a + k].wrapping_mul(31).wrapping_add(k))
+                }
+            }
+            if n >= 2 {
+                for k in 0..wb {
+                    all_fixed = all_fixed && fixed[op.b + k]
+                    all_affine = all_affine && affine[op.b + k]
+                    he = mix(he ^ exact[op.b + k].wrapping_mul(131).wrapping_add(k + 7))
+                    hs = mix(hs ^ shape[op.b + k].wrapping_mul(131).wrapping_add(k + 7))
+                }
+            }
+            if n == 3 {
+                all_fixed = all_fixed && fixed[op.third()]
+                all_affine = all_affine && affine[op.third()]
+                he = mix(he ^ exact[op.third()].wrapping_mul(521).wrapping_add(13))
+                hs = mix(hs ^ shape[op.third()].wrapping_mul(521).wrapping_add(13))
+            }
+            fixed[i] = all_fixed
+            // Affine in the point: a coordinate, a constant, a sum or difference of such, a
+            // negation or copy of one, one times or over a constant, a dot product with one.
+            let a_fixed = n >= 1 && fixed[op.a]
+            let b_fixed = n >= 2 && fixed[op.b]
+            affine[i] = if code == X || code == Y || code == Z || all_fixed {
+                true
+            } else if code == ADD || code == SUB || code == NEG || code == COPY {
+                all_affine
+            } else if code == MUL {
+                all_affine && (a_fixed || b_fixed)
+            } else if code == DIV {
+                all_affine && b_fixed
+            } else if code == DOT3 {
+                all_affine && (
+                    (fixed[op.a] && fixed[op.a + 1] && fixed[op.a + 2]) ||
+                        (fixed[op.b] && fixed[op.b + 1] && fixed[op.b + 2])
+                )
+            } else {
+                false
+            }
+            exact[i] = he
+            shape[i] = if affine[i] && !fixed[i] { 40503 } else { hs }
+        }
+        // The joins from the value down, and the parts they join.
+        var join = [false; N]
+        var part = [false; N]
+        join[self.len - 1] = true
+        var i = self.len
+        while i > 0 {
+            i -= 1
+            if !join[i] {
+                continue
+            }
+            let op = self.ops[i]
+            let code = op.opcode()
+            if code == MIN || code == MAX || code == SMIN || code == ADD || code == SUB {
+                join[op.a] = true
+                join[op.b] = true
+            } else if code == NEG || code == COPY {
+                join[op.a] = true
+            } else if code == SELECT {
+                join[op.b] = true
+                join[op.third()] = true
+            } else if (code == MUL || code == DIV) && fixed[op.b] {
+                join[op.a] = true
+            } else if code == MUL && fixed[op.a] {
+                join[op.b] = true
+            } else {
+                join[i] = false
+                part[i] = !fixed[i]
+            }
+        }
+        for p in 0..self.len {
+            if !part[p] {
+                continue
+            }
+            var used = [false; N]
+            used[p] = true
+            var count: u32 = 0
+            var mirrors: u32 = 0
+            var repeats: u32 = 0
+            var j = p + 1
+            while j > 0 {
+                j -= 1
+                if !used[j] {
+                    continue
+                }
+                count += 1
+                let op = self.ops[j]
+                let code = op.opcode()
+                let n = arity(code)
+                let wa = if vector_op(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+                let wb = if two_vectors(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+                if n >= 1 {
+                    for k in 0..wa {
+                        used[op.a + k] = true
+                    }
+                    let folds = affine[op.a] && !fixed[op.a]
+                    if folds && code == ABS {
+                        mirrors += 1
+                    }
+                    if folds && (code == FLOOR || code == FRACT || code == MOD || code == ATAN2) {
+                        repeats += 1
+                    }
+                }
+                if n >= 2 {
+                    for k in 0..wb {
+                        used[op.b + k] = true
+                    }
+                }
+                if n == 3 {
+                    used[op.third()] = true
+                    if code == IMAD {
+                        used[op.third() + 1] = true
+                    }
+                }
+            }
+            out.push(TapePart { ops: count, exact: exact[p], shape: shape[p], mirrors, repeats })
+        }
+        out
     }
 
     /// `ops` with each operation that reads only constants made the constant it computes, as

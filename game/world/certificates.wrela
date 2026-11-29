@@ -21,7 +21,10 @@ use grimoire::grimoire
 use candlestick::candlestick
 use chair::chair
 use shelf::shelf
-use std::derive::{Box3, gradient, reads_only_input}
+use std::collections::Vec
+use std::derive::{Box3, gradient, reads_only_input, tape_sized}
+use std::stage::{TapePart, Taped}
+use table::turning
 use engine::mesh::grid::CELL_PX
 use std::field::{ALL_LIVE, MapBox}
 use engine::matter::substance::Substance
@@ -1043,4 +1046,279 @@ fn a_tape_rounds_as_the_shaders_do_and_folds_its_constants() {
             f"a pruned tape at {p}",
         )
     }
+}
+
+// Three counts of the made things' fields as expressions (docs/plans/build-time-engine-4d.md,
+// revision 6's kill tests), each of a thing's distance as a tape (`std::derive::tape_sized`):
+//   - its parts (`Taped::parts`: the operands of the joins and sums its value is composed by):
+//     how many, how many are one expression, how many are one shape placed differently, and how
+//     the point is folded (mirrors, repeats);
+//   - the parts live where a pixel of the table's close view meets it (`Taped::prune` to the
+//     pixel's footprint): what composing kept parts would read a pixel;
+//   - what a footprint leaves of it (`Taped::coarsened`): the operations a brick of 20 pixels
+//     asks with every term narrower than a quarter pixel dropped, by the eye's distance;
+// and how each folds onto itself by a mirror and a turn. They report; nothing is held to them.
+
+/// A tape with room for a made thing's whole distance.
+type Long = Taped<16384, 8192>
+
+/// A number in [0, 1) from `k`.
+fn pu01(k: u32) -> f32 {
+    f32(std::field::hash_u32(k) >> 8) * (1.0 / 16777216.0)
+}
+
+/// How many of `values` are distinct.
+fn distinct(values: Vec<u32>) -> u32 {
+    var seen: Vec<u32> = Vec::new()
+    for i in 0..values.len() {
+        var known = false
+        for j in 0..seen.len() {
+            if seen[j] == values[i] {
+                known = true
+            }
+        }
+        if !known {
+            seen.push(values[i])
+        }
+    }
+    seen.len()
+}
+
+/// A thing's parts, said: and its parts' shapes added to `all`.
+fn parts_said(t: Long, what: Text, all: mut Vec<u32>) {
+    let ps = t.parts()
+    var exact: Vec<u32> = Vec::new()
+    var shape: Vec<u32> = Vec::new()
+    var most: u32 = 0
+    var summed: u32 = 0
+    var mirrors: u32 = 0
+    var repeats: u32 = 0
+    var folded: u32 = 0
+    for i in 0..ps.len() {
+        exact.push(ps[i].exact)
+        shape.push(ps[i].shape)
+        all.push(ps[i].shape)
+        most = max(most, ps[i].ops)
+        summed += ps[i].ops
+        mirrors += ps[i].mirrors
+        repeats += ps[i].repeats
+        if ps[i].mirrors + ps[i].repeats > 0 {
+            folded += 1
+        }
+    }
+    print(
+        f"parts: {what}: {t.len()} operations in {ps.len()} parts ({distinct(exact)} distinct expressions, {distinct(shape)} distinct shapes up to an affine placement); the largest part reads {most} operations, the parts' reaches sum to {summed}; {folded} parts fold the point ({mirrors} mirrors, {repeats} repeats)",
+    )
+}
+
+@test
+fn the_made_things_parts() {
+    var all: Vec<u32> = Vec::new()
+    let desk = table()
+    let leg = turning()
+    let book = grimoire()
+    let stick = candlestick()
+    let seat = chair()
+    let rack = shelf()
+    let t_leg: Long = tape_sized(|p: vec3| leg.distance(p))
+    var unused: Vec<u32> = Vec::new()
+    parts_said(t_leg, "one of the table's legs", mut unused)
+    let t_desk: Long = tape_sized(|p: vec3| desk.distance(p))
+    parts_said(t_desk, "the table", mut all)
+    let t_book: Long = tape_sized(|p: vec3| book.distance(p))
+    parts_said(t_book, "the grimoire", mut all)
+    let t_stick: Long = tape_sized(|p: vec3| stick.distance(p))
+    parts_said(t_stick, "the candlestick", mut all)
+    let t_seat: Long = tape_sized(|p: vec3| seat.distance(p))
+    parts_said(t_seat, "the chair", mut all)
+    let t_rack: Long = tape_sized(|p: vec3| rack.distance(p))
+    parts_said(t_rack, "the shelf", mut all)
+    print(f"parts: the five made things together: {all.len()} parts, {distinct(all)} distinct shapes up to an affine placement")
+}
+
+/// The table as the study places it, and the study's carving eye (game/scenes: `TABLE_AT`,
+/// `CARVING_EYE`), here in the table's own frame.
+const CARVING_AT = vec3(0.62, 0.6, 0.78)
+const CARVING_TOWARD = vec3(0.12, 0.52, 0.29)
+
+@test
+fn the_parts_live_at_a_pixel_of_the_table_close() {
+    let desk = table()
+    let t: Long = tape_sized(|p: vec3| desk.distance(p))
+    let whole = t.parts().len()
+    // The eye's rays, as the engine's view makes them (1920x1080, 0.6 rad wide).
+    let forward = normalize(CARVING_TOWARD - CARVING_AT)
+    let right = normalize(cross(forward, vec3(0.0, 1.0, 0.0)))
+    let up = cross(right, forward)
+    let focal = 1.0 / tan(0.3)
+    let pixel = 2.0 / (1080.0 * focal)
+    var n: u32 = 0
+    var parts_sum: u32 = 0
+    var parts_most: u32 = 0
+    var ops_sum: u32 = 0
+    var ops_most: u32 = 0
+    var brick_parts: u32 = 0
+    var brick_ops: u32 = 0
+    for iy in 0..9 {
+        for ix in 0..16 {
+            let uv = (vec2(60.0 + 120.0 * f32(ix), 60.0 + 120.0 * f32(iy)) * 2.0 - vec2(1920.0, 1080.0)) / 1080.0
+            let d = normalize(forward * focal + right * uv.x - up * uv.y)
+            var s = 0.0
+            var hit = false
+            for _ in 0..200 {
+                let fd = desk.distance(CARVING_AT + d * s)
+                if abs(fd) < 2.0e-5 {
+                    hit = true
+                    break
+                }
+                s += abs(fd) * 0.9
+                if s > 6.0 {
+                    break
+                }
+            }
+            if !hit {
+                continue
+            }
+            let p = CARVING_AT + d * s
+            let px = s * pixel
+            let at_pixel = t.prune(Box3 { lo: p - vec3(0.5 * px), hi: p + vec3(0.5 * px) })
+            let at_brick = t.prune(Box3 { lo: p - vec3(10.0 * px), hi: p + vec3(10.0 * px) })
+            let k = at_pixel.parts().len()
+            n += 1
+            parts_sum += k
+            parts_most = max(parts_most, k)
+            ops_sum += at_pixel.len()
+            ops_most = max(ops_most, at_pixel.len())
+            brick_parts += at_brick.parts().len()
+            brick_ops += at_brick.len()
+        }
+    }
+    let nf = f32(max(n, 1))
+    print(
+        f"parts: the table from the study's carving eye, {n} pixels that meet it: of its {whole} parts and {t.len()} operations, a pixel's footprint has {f32(parts_sum) / nf} parts live on the mean and {parts_most} at most, {f32(ops_sum) / nf} operations on the mean and {ops_most} at most; a brick of 20 pixels round it {f32(brick_parts) / nf} parts and {f32(brick_ops) / nf} operations",
+    )
+}
+
+/// What a footprint leaves of `t`: at each of the first `upto` distances, `most` bricks of 20
+/// pixels at its surface, pruned alone and coarsened by a quarter and a half of the pixel.
+fn footprints_said<S: Surface>(thing: S, t: Long, what: Text, most: u32, upto: u32) {
+    let b = thing.bound()
+    let r = min(b.radius, 1.0e4)
+    // A pixel's width a metre out at 1080p and the scenes' eyes' 0.6 rad.
+    let pixel = 2.0 / (1080.0 * (1.0 / tan(0.3)))
+    // Points of its surface.
+    var points: Vec<vec3> = Vec::new()
+    var k: u32 = 0
+    while points.len() < most && k < 20000 {
+        let o = b.centre + (vec3(pu01(k * 7 + 1), pu01(k * 7 + 2), pu01(k * 7 + 3)) - vec3(0.5)) * r
+        let dv = vec3(pu01(k * 7 + 4), pu01(k * 7 + 5), pu01(k * 7 + 6)) - vec3(0.5)
+        k += 1
+        if length(dv) < 0.05 {
+            continue
+        }
+        let d = normalize(dv)
+        var s = 0.0
+        for _ in 0..200 {
+            let fd = thing.distance(o + d * s)
+            if abs(fd) < 2.0e-5 {
+                points.push(o + d * s)
+                break
+            }
+            s += abs(fd) * 0.9
+            if s > 2.0 * r {
+                break
+            }
+        }
+    }
+    let aways = [0.6, 1.5, 3.0, 6.0, 12.0, 25.0, 50.0, 100.0]
+    for ai in 0..upto {
+        let away = aways[ai]
+        let px = away * pixel
+        var pruned: u32 = 0
+        var quarter: u32 = 0
+        var half: u32 = 0
+        var err_q = 0.0
+        var err_h = 0.0
+        for i in 0..points.len() {
+            let brick = Box3 { lo: points[i] - vec3(10.0 * px), hi: points[i] + vec3(10.0 * px) }
+            pruned += t.prune(brick).len()
+            let (q, eq) = t.coarsened(brick, 0.25 * px)
+            let (h, eh) = t.coarsened(brick, 0.5 * px)
+            quarter += q.len()
+            half += h.len()
+            err_q = max(err_q, eq / px)
+            err_h = max(err_h, eh / px)
+        }
+        let nf = f32(max(points.len(), 1))
+        print(
+            f"footprint: {what} from {away} m (a pixel {px * 1000.0} mm, a brick {20.0 * px * 100.0} cm): of {t.len()} operations a brick asks {f32(pruned) / nf} pruned by place alone, {f32(quarter) / nf} with what is narrower than a quarter pixel dropped (off by {err_q} px at most), {f32(half) / nf} at half a pixel (off by {err_h})",
+        )
+    }
+}
+
+@test
+fn what_a_footprint_leaves_of_a_leg() {
+    let leg = turning()
+    let t_leg: Long = tape_sized(|p: vec3| leg.distance(p))
+    footprints_said(leg, t_leg, "one of the table's legs", 40, 8)
+}
+
+@test
+fn what_a_footprint_leaves_of_the_table_near() {
+    let desk = table()
+    let t_desk: Long = tape_sized(|p: vec3| desk.distance(p))
+    footprints_said(desk, t_desk, "the table", 8, 6)
+}
+
+/// How a thing folds onto itself: whether its distance is the same mirrored in x and in z (of
+/// its own frame) and turned about its upright axis by a whole share of a turn, at 300 points
+/// within 2 cm of its surface. A store keyed in the folded frame keeps one copy of each.
+fn folds_said<S: Surface>(thing: S, what: Text) {
+    let b = thing.bound()
+    let r = min(b.radius, 1.0e4)
+    var points: Vec<vec3> = Vec::new()
+    var k: u32 = 0
+    while points.len() < 300 && k < 60000 {
+        let p = b.centre + (vec3(pu01(k * 3 + 1), pu01(k * 3 + 2), pu01(k * 3 + 3)) * 2.0 - vec3(1.0)) * r
+        k += 1
+        if abs(thing.distance(p)) < 0.02 {
+            points.push(p)
+        }
+    }
+    var worst_x = 0.0
+    var worst_z = 0.0
+    for i in 0..points.len() {
+        let p = points[i]
+        let f = thing.distance(p)
+        worst_x = max(worst_x, abs(thing.distance(vec3(-p.x, p.y, p.z)) - f))
+        worst_z = max(worst_z, abs(thing.distance(vec3(p.x, p.y, -p.z)) - f))
+    }
+    // The finest whole share of a turn about the upright axis that leaves it as it is.
+    var turns: u32 = 1
+    for n in 2..49 {
+        let a = 6.2831853 / f32(n)
+        let (c, s) = (cos(a), sin(a))
+        var worst = 0.0
+        for i in 0..points.len() {
+            let p = points[i]
+            let q = vec3(c * p.x - s * p.z, p.y, s * p.x + c * p.z)
+            worst = max(worst, abs(thing.distance(q) - thing.distance(p)))
+        }
+        if worst < 2.0e-5 {
+            turns = n
+        }
+    }
+    print(
+        f"folds: {what}, {points.len()} points near its surface: mirrored in x its distance moves {worst_x * 1000.0} mm at most, in z {worst_z * 1000.0} mm; the finest turn about its axis that leaves it the same is a {turns}th",
+    )
+}
+
+@test
+fn how_the_made_things_fold() {
+    folds_said(turning(), "one of the table's legs")
+    folds_said(table(), "the table")
+    folds_said(grimoire(), "the grimoire")
+    folds_said(candlestick(), "the candlestick")
+    folds_said(chair(), "the chair")
+    folds_said(shelf(), "the shelf")
 }
