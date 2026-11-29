@@ -1093,7 +1093,7 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   1,145), where it found one in 11.8, 41.6 and 9.3% of each source's that morning.
 - The tracker on the whole import (`f2`, from `b14`'s weights): training clips followed for 20 s
   67.0, 76.4, 76.1% at 0, 500, 1,000 updates (test 49.0, 60.8, 62.7%), its reward flat after 500:
-  PPO's step was too large (its KL target 0.002 a dimension, 0.14 over 69 actions, held the
+  PPO's step was too large (its KL target 0.002 a dimension, 0.12 over 62 actions, held the
   rate at its cap and 55% of the samples past the clip). At 0.0003 a dimension (`f3`, from
   `f2`'s weights): 26% clipped, the rate 1.3e-4, and 77.2 to 84.8% of training clips and 61.4
   to 71.9% of test followed in 500 updates (CeTI's 91 and 93%, 100STYLE's 82 and 63%, ACCAD's 53
