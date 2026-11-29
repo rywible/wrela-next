@@ -197,16 +197,6 @@ class Sim:
         self.fall_mean = 0.5
         # Each moving ball joint's range as the body holds it (the export's `ball_s{segment}`):
         # its body, its parent's, its frame in the parent and its numbers' lo and hi.
-        # A servo's force past its joint's strength while its muscle is lengthened (the export's
-        # `eccentric`: its `forcerange` that many times the strength; 1 in a model without it).
-        self.eccentric = 1.0
-        for i in range(self.mjm.nnumeric):
-            if self.mjm.numeric(i).name == "eccentric":
-                self.eccentric = float(self.mjm.numeric(i).data[0])
-        self.strength = torch.tensor(self.mjm.actuator_forcerange[:, 1] / self.eccentric, device=device,
-                                     dtype=torch.float32)
-        self.servo_kp = torch.tensor(np.maximum(self.mjm.actuator_gainprm[:, 0], 1e-9), device=device, dtype=torch.float32)
-        self.servo_kv = torch.tensor(-self.mjm.actuator_biasprm[:, 2], device=device, dtype=torch.float32)
         child, parent, frame, lo, hi = [], [], [], [], []
         for i in range(self.mjm.nnumeric):
             name = self.mjm.numeric(i).name
@@ -271,20 +261,6 @@ class Sim:
             # speed, as a tracking servo does. Without it a fast movement is braked and the net
             # pushes against the brake with a gain that rings.
             target = target + self.kv_over_kp * self.ref_vel(g)[:, 6:]
-        if self.eccentric > 1.0:
-            # A muscle pulls at most its strength while it shortens or holds, and up to
-            # `eccentric` times it while it is lengthened under its pull, the more the faster it
-            # lengthens to a tenth of its fastest shortening (B. Katz, 1939; its fastest from its
-            # damping at rest as Hill's a = 0.25 gives it, 16.7 rad/s at 0.3 s). The servo's force
-            # at the step's state, held to that, by moving its target.
-            q = self.qpos[:, 7:]
-            v = self.qvel[:, 6:]
-            force = self.servo_kp * (target - q) - self.servo_kv * v
-            vmax = 1.25 * self.strength / (0.25 * self.servo_kv.clamp(min=1e-9))
-            lengthening = (force * v < 0.0).float() * (v.abs() / (0.1 * vmax)).clamp(max=1.0)
-            cap = self.strength * (1.0 + (self.eccentric - 1.0) * lengthening)
-            held = force.clamp(min=-cap, max=cap)
-            target = target + (held - force) / self.servo_kp
         return target
 
     def tilt(self, g):
