@@ -23,6 +23,7 @@
 use matter::substance::Substance
 use mesh::dc::{lane_slice, mark_first, prep_chunk, prep_slices, prep_super_sub}
 use mesh::extract::{ChunkMesh, EXTRACT_INDIRECT, ExtractScratch, MeshBatch, bucket_bricks, cull_cut, cull_plan, zero_u32_buf}
+use mesh::light::{SHADOW_SIDE, ShadowView}
 use mesh::grid::{
     POOL_TRI_WORDS, TRI_ACTIVE, TRI_POOL_INDICES, TRI_POOL_EXACT, TRI_COMMIT, TRI_CREASES_LEFT, TRI_CUT,
     TRI_EXACT, TRI_HITS, TRI_MISSES, TRI_OPAQUE, TRI_OVERFLOW, TRI_SEAMS, TRI_SEAMS_LEFT,
@@ -926,6 +927,169 @@ pub(package) fn eye_slots(
             if box_in_frustum(lo, hi, fc) {
                 let _ = seen.push(id.x)
             }
+        },
+        None => {},
+    }
+}
+
+/// The tiles across a side of the eye's sun map by which its still casters' kept share is
+/// patched (`MeshBatch::sun_mark`, `sun_patch`): a row of them is `SUN_ROW_WORDS` words of bits,
+/// and a tile is `SHADOW_SIDE / SUN_TILES` texels across.
+pub const SUN_TILES: u32 = 64
+pub const SUN_ROW_WORDS: u32 = SUN_TILES / 32
+pub const SUN_TILE_WORDS: u32 = SUN_TILES * SUN_ROW_WORDS
+/// Words a slot in `MeshBatch::sun_drawn`: the brick key it was drawn with, and whether it drew.
+pub const SUN_SLOT_WORDS: u32 = 5
+
+/// The tiles of the sun's map seen through `sv` that a world box may reach: its first and last
+/// column and row (rows from the map's top, as `sun_tile_vs` draws them), a texel wider each
+/// way; `None` where the box is off the map.
+pub(package) fn sun_tile_rect(lo: vec3, hi: vec3, sv: ShadowView) -> Option<vec4u> {
+    var mn = vec2(1.0e30)
+    var mx = vec2(-1.0e30)
+    for k in 0..8 {
+        let p = vec3(
+            if (k & 1) != 0 { hi.x } else { lo.x },
+            if (k & 2) != 0 { hi.y } else { lo.y },
+            if (k & 4) != 0 { hi.z } else { lo.z },
+        )
+        let q = sv.project(p).xy
+        mn = min(mn, q)
+        mx = max(mx, q)
+    }
+    let side = f32(SHADOW_SIDE)
+    let x0 = (0.5 * mn.x + 0.5) * side - 1.0
+    let x1 = (0.5 * mx.x + 0.5) * side + 1.0
+    let y0 = (0.5 - 0.5 * mx.y) * side - 1.0
+    let y1 = (0.5 - 0.5 * mn.y) * side + 1.0
+    if x1 < 0.0 || y1 < 0.0 || x0 >= side || y0 >= side {
+        return None
+    }
+    let per = side / f32(SUN_TILES)
+    let last = f32(SUN_TILES - 1)
+    Some(vec4u(
+        u32(clamp(floor(max(x0, 0.0) / per), 0.0, last)),
+        u32(clamp(floor(max(y0, 0.0) / per), 0.0, last)),
+        u32(clamp(floor(min(x1, side - 1.0) / per), 0.0, last)),
+        u32(clamp(floor(min(y1, side - 1.0) / per), 0.0, last)),
+    ))
+}
+
+/// The bits of columns `a` to `b` (inclusive) in word `w` of a row of `SUN_TILES` tiles.
+fn sun_row_bits(a: u32, b: u32, w: u32) -> u32 {
+    let base = 32 * w
+    if b < base || a > base + 31 {
+        return 0
+    }
+    let lo = max(a, base) - base
+    let hi = min(b, base + 31) - base
+    (4294967295 >> (31 - hi)) & (4294967295 << lo)
+}
+
+/// Marks the tiles a world box may reach (`sun_tile_rect`).
+fn sun_mark_rect(lo: vec3, hi: vec3, sv: ShadowView, tiles: mut Atomics<u32>) {
+    match sun_tile_rect(lo, hi, sv) {
+        Some(r) => {
+            for row in 0..SUN_TILES {
+                if row >= r.y && row <= r.w {
+                    for w in 0..SUN_ROW_WORDS {
+                        let bits = sun_row_bits(r.x, r.z, w)
+                        if bits != 0 {
+                            let _ = tiles.or(i: row * SUN_ROW_WORDS + w, value: bits)
+                        }
+                    }
+                }
+            }
+        },
+        None => {},
+    }
+}
+
+/// Each slot of a pooled cut whose brick is not the one the sun's kept map was drawn with
+/// (`drawn_as`: its key and whether it drew, `SUN_SLOT_WORDS` a slot): with `mark`, the tiles
+/// of the brick it drew then and of the one it draws now are marked in `tiles`; and it is taken
+/// as drawn now. A brick that draws now and then is the same where its key is.
+@compute(64)
+pub(package) fn sun_mark_slots(
+    alive: [u32],
+    keys: [u32],
+    meta: [u32],
+    cap: u32,
+    origin: vec3,
+    shift: vec3,
+    svs: [ShadowView],
+    mark: u32,
+    drawn_as: mut Atomics<u32>,
+    tiles: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let s = id.x
+    if s >= cap {
+        return
+    }
+    let b = s * SUN_SLOT_WORDS
+    let k = vec4u(keys[s * 4], keys[s * 4 + 1], keys[s * 4 + 2], keys[s * 4 + 3])
+    let had = drawn_as.load(i: b + 4) != 0
+    let was = vec4u(drawn_as.load(i: b), drawn_as.load(i: b + 1), drawn_as.load(i: b + 2), drawn_as.load(i: b + 3))
+    let now = drawn_box(s, alive, keys, meta, cap, origin, shift)
+    let draws = match now {
+        Some(_) => true,
+        None => false,
+    }
+    if had == draws && (!draws || (was.x == k.x && was.y == k.y && was.z == k.z && was.w == k.w)) {
+        return
+    }
+    if mark != 0 {
+        let sv = svs[0]
+        if had {
+            let (lo, hi) = key_box(was, origin, shift)
+            sun_mark_rect(lo, hi, sv, mut tiles)
+        }
+        match now {
+            Some((lo, hi)) => sun_mark_rect(lo, hi, sv, mut tiles),
+            None => {},
+        }
+    }
+    drawn_as.store(i: b, value: k.x)
+    drawn_as.store(i: b + 1, value: k.y)
+    drawn_as.store(i: b + 2, value: k.z)
+    drawn_as.store(i: b + 3, value: k.w)
+    drawn_as.store(i: b + 4, value: if draws { 1 } else { 0 })
+}
+
+/// Each slot of a pooled cut that draws a brick reaching a marked tile (`tiles`, of the sun's
+/// map seen through `svs`), listed (`seen`): what a patch of the sun's kept map draws again.
+@compute(64)
+pub(package) fn sun_patch_slots(
+    alive: [u32],
+    keys: [u32],
+    meta: [u32],
+    cap: u32,
+    origin: vec3,
+    shift: vec3,
+    svs: [ShadowView],
+    tiles: [u32],
+    seen: mut Append<u32>,
+    id: GlobalId,
+) {
+    match drawn_box(id.x, alive, keys, meta, cap, origin, shift) {
+        Some((lo, hi)) => match sun_tile_rect(lo, hi, svs[0]) {
+            Some(r) => {
+                var meets = false
+                for row in 0..SUN_TILES {
+                    if row >= r.y && row <= r.w {
+                        for w in 0..SUN_ROW_WORDS {
+                            if (tiles[row * SUN_ROW_WORDS + w] & sun_row_bits(r.x, r.z, w)) != 0 {
+                                meets = true
+                            }
+                        }
+                    }
+                }
+                if meets {
+                    let _ = seen.push(id.x)
+                }
+            },
+            None => {},
         },
         None => {},
     }
@@ -2104,6 +2268,84 @@ impl MeshBatch {
             copy: copy,
         )
         self.eye.key = key
+    }
+
+    /// Whether the sun's kept map follows this batch's drawn cut slot by slot (`sun_mark`,
+    /// `sun_patch`): a pooled mesh, built and drawn.
+    pub fn sun_follows(self) -> bool {
+        self.pooled && self.built && self.inst_count > 0
+    }
+
+    /// What of this pooled batch the sun's kept map can't follow slot by slot, so that a change
+    /// to it draws the map again: its pool's names (a rebase), its placement and its sizes.
+    pub fn sun_key(self, h: mut Hasher) {
+        self.pool.rebases.state_hash(mut h)
+        self.pool.origin.state_hash(mut h)
+        self.pool.shift.state_hash(mut h)
+        self.pool.cap.state_hash(mut h)
+        self.indices.len().state_hash(mut h)
+    }
+
+    /// Whether its drawn cut changed since the sun's kept map last took it (`sun_mark`).
+    pub fn sun_changed(self) -> bool {
+        self.sun_gen != self.gen
+    }
+
+    /// Takes this batch's drawn cut as what the sun's kept map (through `svs`) is drawn with:
+    /// with `mark`, the tiles of each slot whose brick changed since are marked in `tiles`
+    /// (`sun_mark_slots`); without, the map was just drawn whole.
+    pub fn sun_mark(mut self, svs: GpuSpan<ShadowView>, tiles: mut GpuBuffer<u32>, mark: bool) {
+        let words = self.pool.cap * SUN_SLOT_WORDS
+        if self.sun_drawn.len() != words {
+            self.sun_drawn = buffer(words)
+            zero_u32_buf(mut self.sun_drawn, words)
+        }
+        label("mesh_sun_map")
+        dispatch(
+            sun_mark_slots.bind(
+                alive: self.brick_alive.items(),
+                keys: self.pool.keys.items(),
+                meta: self.pool.meta.items(),
+                cap: self.pool.cap,
+                origin: self.pool.origin,
+                shift: self.pool.shift,
+                svs: svs,
+                mark: if mark { 1 } else { 0 },
+                drawn_as: mut self.sun_drawn,
+                tiles: mut tiles,
+            ),
+            over: self.pool.cap,
+        )
+        self.sun_gen = self.gen
+    }
+
+    /// The share of its drawn cut a patch of the sun's kept map draws (`sun`): its bricks that
+    /// reach a marked tile (`sun_patch_slots`).
+    pub fn sun_patch(mut self, scratch: mut ExtractScratch, svs: GpuSpan<ShadowView>, tiles: GpuSpan<u32>) {
+        label("mesh_sun_map")
+        scratch.draw_slots.clear()
+        dispatch(
+            sun_patch_slots.bind(
+                alive: self.brick_alive.items(),
+                keys: self.pool.keys.items(),
+                meta: self.pool.meta.items(),
+                cap: self.pool.cap,
+                origin: self.pool.origin,
+                shift: self.pool.shift,
+                svs: svs,
+                tiles: tiles,
+                seen: mut scratch.draw_slots,
+            ),
+            over: self.pool.cap,
+        )
+        self.sun.gather(
+            mut scratch,
+            self.pool.meta.items(),
+            self.pool.indices.items(),
+            self.pool.drawn.items(),
+            self.indices.len(),
+            copy: true,
+        )
     }
 
     /// The indices the eye's visibility pass draws and resolves this frame: the eye's share of a

@@ -39,10 +39,12 @@ use std::derive::Box3
 use std::field::{Field, Surface}
 use std::collections::Vec
 use std::gpu::{
-    Append, AppendBuffer, Atomics, DepthTexture, DispatchArgs, FragCoord, GlobalId, GpuBuffer,
-    MipStep, Rg32Float, Rgba8, Rgba32Float, Slots, Texels, Texture, WithDepth, append_buffer,
-    buffer_of, copy, dispatch, label, mip_levels, read_settled, writable_texture, write,
+    Append, AppendBuffer, Atomics, ClipPosition, DepthTexture, DispatchArgs, FragCoord, GlobalId,
+    GpuBuffer, InstanceIndex, MipStep, Rg32Float, Rgba8, Rgba32Float, Slots, Texels, Texture,
+    VertexIndex, WithDepth, append_buffer, buffer_of, copy, dispatch, label, mip_levels,
+    read_settled, writable_texture, write,
 }
+use mesh::pool::{SUN_ROW_WORDS, SUN_TILES}
 use std::io::Pending
 
 /// Side of the certificate pyramid's level 0 (texels): half the map's.
@@ -478,7 +480,7 @@ fn sun_fit_set(
 pub struct SunFit {
     bounds: GpuBuffer<i32>,
     pub svs: GpuBuffer<ShadowView>,
-    held: GpuBuffer<ShadowView>,
+    pub(package) held: GpuBuffer<ShadowView>,
     next: GpuBuffer<ShadowView>,
     pub state: GpuBuffer<u32>,
 }
@@ -552,6 +554,27 @@ impl SunFit {
             over: 1,
         )
         copy(from: self.next.items(), to: self.held.items_mut())
+    }
+}
+
+/// Tile `ii` of the sun's map (`SUN_TILES` a side, rows from its top), a quad at the far depth
+/// where `tiles` marks it and nothing (each corner at one point) where it doesn't: drawn over
+/// the still casters' kept share (`Compare::Always`), it clears the tiles a patch draws again
+/// (`MeshBatch::sun_mark`).
+@vertex
+pub(package) fn sun_tile_vs(tiles: [u32], vi: VertexIndex, ii: InstanceIndex) -> ClipPosition {
+    let tx = ii.index % SUN_TILES
+    let ty = ii.index / SUN_TILES
+    let marked = (tiles[ty * SUN_ROW_WORDS + tx / 32] & (1 << (tx % 32))) != 0
+    let k = vi.index % 6
+    let cx = if k == 1 || k == 3 || k == 4 { 1.0 } else { 0.0 }
+    let cy = if k == 2 || k == 4 || k == 5 { 1.0 } else { 0.0 }
+    let n = f32(SUN_TILES)
+    if !marked {
+        return ClipPosition { position: vec4(-1.0, 1.0, 1.0, 1.0) }
+    }
+    ClipPosition {
+        position: vec4(-1.0 + 2.0 * (f32(tx) + cx) / n, 1.0 - 2.0 * (f32(ty) + cy) / n, 1.0, 1.0),
     }
 }
 

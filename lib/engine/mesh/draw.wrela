@@ -8,6 +8,7 @@ use matter::swarm::{NoSwarm, Swarm}
 use matter::world::one
 use mesh::cull::{HiZCuller, hiz_culler}
 use mesh::extract::{ExtractScratch, MeshBatch, extract_scratch, mesh_batch}
+use mesh::pool::{SUN_TILE_WORDS, SUN_TILES}
 use mesh::grid::{CELL_PX, GridSpec, MAX_LOD_LEVELS, TALLY_WORDS, placement}
 use mesh::rings::{COARSE_RUN, COARSE_WORDS, coarse_pixels, coarse_samples, coarse_sums}
 use std::strict::{StrictCheck, strict_check}
@@ -18,7 +19,7 @@ use mesh::light::{
 use mesh::sdf::{SdfClipmap, sdf_clipmap, sdf_grid}
 use mesh::sunlight::{
     FIT_HOLD, FIT_KEEP, FIT_LEFT, SunCert, SunExact, SunFit, eye_map_begin_fs, eye_map_differs, sun_cert,
-    sun_classify_fs, sun_exact_list, sun_fit,
+    sun_classify_fs, sun_exact_list, sun_fit, sun_tile_vs,
 }
 use mesh::shade::{
     BATCH_BRICKS, FOCUS_RAD, combine_indirect_fs, copy_dc_depth, deferred_direct_fs,
@@ -98,11 +99,12 @@ pub struct MeshSight {
     sun_cert: SunCert,
     eye_map_key: u64,
     eye_map_valid: bool,
-    /// The still casters' share of the eye's map, kept while the eye, the sun and they stand and
-    /// only other things move (drawn through a held fit, `sunlight::FIT_HOLD`: each frame's map is
-    /// begun from it and the moving casters drawn over, where every caster was drawn again): what
-    /// it was drawn of, whether it stands, and the still casters as the last drawn map found
-    /// them (a share is kept once they have stood a frame: an eye that moves keeps none).
+    /// The still casters' share of the eye's map, kept while the sun and they stand, other things
+    /// move and the eye's receivers stay within the fit it was drawn through (a held fit,
+    /// `sunlight::FIT_HOLD`: each frame's map is begun from it and the moving casters drawn over,
+    /// where every caster was drawn again): what it was drawn of, whether it stands, and the
+    /// still casters as the last drawn map found them (a share is kept once they have stood a
+    /// frame).
     eye_static: DepthTexture,
     eye_static_key: u64,
     eye_static_valid: bool,
@@ -111,6 +113,9 @@ pub struct MeshSight {
     /// and twice as far each time a frame's receivers left a kept fit (`fit_left`, read from the
     /// fit's state: its map was the world's that frame), back to one when the still casters change.
     eye_hold_room: f32,
+    /// The tiles of the kept share a patch draws again (`pool::SUN_TILES` a side, a bit each):
+    /// where a pooled still batch's drawn cut changed since the share took it.
+    sun_tiles: GpuBuffer<u32>,
     fit_left: u32,
     fit_polls: Vec<Pending<u32>>,
     /// The kept share's check (`check_eye_map`): whether the next map begun from it is held to
@@ -206,6 +211,7 @@ pub fn mesh_sight(gi: bool = true, place: u32 = 0, cell_px: f32 = CELL_PX) -> Me
         eye_static_valid: false,
         eye_static_seen: 0,
         eye_hold_room: 1.0,
+        sun_tiles: buffer_of(Vec::filled(SUN_TILE_WORDS, 0)),
         fit_left: 0,
         fit_polls: Vec::new(),
         eye_check_asked: false,
@@ -348,7 +354,7 @@ impl MeshSight {
             if self.batches[i].has_opaque {
                 i.state_hash(mut sdf_fk)
                 self.batches[i].hash.state_hash(mut sdf_fk)
-                if self.batches[i].still_frames >= 1 {
+                if self.batches[i].casts_still() {
                     static_opaque_count += 1
                 }
             }
@@ -453,7 +459,7 @@ impl MeshSight {
         sv.radius.state_hash(mut static_sh_key)
         sun.way.state_hash(mut static_sh_key)
         for i in 0..nb {
-            if self.batches[i].has_opaque && self.batches[i].still_frames >= 1 {
+            if self.batches[i].has_opaque && self.batches[i].casts_still() {
                 i.state_hash(mut static_sh_key)
                 self.batches[i].hash.state_hash(mut static_sh_key)
             }
@@ -874,19 +880,22 @@ impl MeshSight {
         // jitter, which the fit's margin of eight texels holds; the sun; every batch, settled,
         // and its mesh's extraction; the swarm, which moves every frame.)
         let sun = sky.sun()
-        var ek = Hasher::new()
+        // The still casters' own key: what the kept share of the map is made from (a caster is
+        // still as the shadow maps take it, `draw_shadow_casters`), and not the eye. The share is
+        // drawn through a held fit, and a kept fit is the held one only while this frame's
+        // receivers are within it (`sun_fit_set`, `FIT_KEEP`), so an eye that moves keeps it
+        // as long as what it sees stays within the fit.
+        var sk = Hasher::new()
+        sun.way.state_hash(mut sk)
+        sun.size.state_hash(mut sk)
+        sv.centre.state_hash(mut sk)
+        sv.radius.state_hash(mut sk)
+        var ek = sk
         v.at.state_hash(mut ek)
         v.forward.state_hash(mut ek)
         v.right.state_hash(mut ek)
         v.focal.state_hash(mut ek)
         v.size.state_hash(mut ek)
-        sun.way.state_hash(mut ek)
-        sun.size.state_hash(mut ek)
-        sv.centre.state_hash(mut ek)
-        sv.radius.state_hash(mut ek)
-        // (The still casters' own key: what the kept share of the map is made from. A caster is
-        // still as the shadow maps take it, `draw_shadow_casters`.)
-        var sk = ek
         var all_settled = true
         var still_settled = true
         var movers = Sw::ACTIVE && self.swarm.count > 0
@@ -897,12 +906,21 @@ impl MeshSight {
                 all_settled = false
             }
             if self.batches[i].has_opaque {
-                if self.batches[i].still_frames >= 1 {
+                if self.batches[i].casts_still() {
                     i.state_hash(mut sk)
-                    self.batches[i].hash.state_hash(mut sk)
-                    self.batches[i].mesh_generation().state_hash(mut sk)
-                    if !self.batches[i].settled() {
-                        still_settled = false
+                    // A pooled cut's changes are followed slot by slot (`patch_eye_static`),
+                    // what it draws now whatever it settles to: its field's key, not its
+                    // mesh's (which holds the cut). Any other mesh's draw the share again, once
+                    // it is whole.
+                    if self.batches[i].sun_follows() {
+                        self.batches[i].pool.field_key.state_hash(mut sk)
+                        self.batches[i].sun_key(mut sk)
+                    } else {
+                        self.batches[i].hash.state_hash(mut sk)
+                        self.batches[i].mesh_generation().state_hash(mut sk)
+                        if !self.batches[i].meshed() {
+                            still_settled = false
+                        }
                     }
                 } else {
                     movers = true
@@ -933,10 +951,16 @@ impl MeshSight {
                     let ssp: DepthOnlyPass = begin_depth_pass(mut self.eye_static, clear_depth: 1.0, keep_depth: false)
                     draw_shadow_casters(world, ssp, mut self.batches, nb, self.sun_fit.svs.items(), mode: 1)
                     ssp.end()
+                    for i in 0..nb {
+                        if self.batches[i].has_opaque && self.batches[i].casts_still() && self.batches[i].sun_follows() {
+                            self.batches[i].sun_mark(self.sun_fit.held.items(), mut self.sun_tiles, mark: false)
+                        }
+                    }
                     self.eye_static_key = still_key
                     self.eye_static_valid = true
                 } else {
                     self.sun_fit.fit(self.depth, v, sv, sun, width, height_px, mode: FIT_KEEP)
+                    self.patch_eye_static(world, nb)
                     // (Read at the frame's end, as the batches' counts are: a read where it
                     // stands cut the frame's submission in two, 3.2 ms of SCENE 11's span.)
                     if self.fit_polls.len() < 4 {
@@ -1126,6 +1150,50 @@ impl MeshSight {
             vertices: 3,
         )
         cp.end()
+    }
+
+    /// The still casters' kept share brought to their pooled cuts as drawn now, where any changed
+    /// since it took them (`MeshBatch::sun_changed`): the tiles of the sun's map their changed
+    /// slots' bricks reach, then and now, marked (`MeshBatch::sun_mark`); those tiles cleared to
+    /// the far depth (`sun_tile_vs`); and every still caster that reaches one drawn again, through
+    /// the held fit the share was drawn through (`draw_shadow_casters`' `mode: 3`). A caster drawn
+    /// again where its tiles weren't marked writes the depth it wrote there before, so the share
+    /// is what drawing every still caster now would make.
+    fn patch_eye_static<W: MeshWorld>(mut self, world: W, nb: u32) {
+        var changed = false
+        for i in 0..nb {
+            if self.batches[i].has_opaque && self.batches[i].casts_still() && self.batches[i].sun_follows() && self.batches[i].sun_changed() {
+                changed = true
+            }
+        }
+        if !changed {
+            return
+        }
+        label("mesh_sun_map")
+        write(mut self.sun_tiles, 0, Vec::filled(SUN_TILE_WORDS, 0))
+        let held = self.sun_fit.held.items()
+        for i in 0..nb {
+            if self.batches[i].has_opaque && self.batches[i].casts_still() && self.batches[i].sun_follows() && self.batches[i].sun_changed() {
+                self.batches[i].sun_mark(held, mut self.sun_tiles, mark: true)
+            }
+        }
+        for i in 0..nb {
+            if self.batches[i].has_opaque && self.batches[i].casts_still() && self.batches[i].sun_follows() {
+                self.batches[i].sun_patch(mut self.scratch, held, self.sun_tiles.items())
+            }
+        }
+        label("mesh_sun_map")
+        let sp: DepthOnlyPass = begin_depth_pass(mut self.eye_static, clear_depth: 1.0, keep_depth: true)
+        draw(
+            sp,
+            sun_tile_vs.bind(tiles: self.sun_tiles.items()),
+            shadow_fs,
+            vertices: 6,
+            instances: SUN_TILES * SUN_TILES,
+            depth: Depth { compare: Compare::Always, write: true },
+        )
+        draw_shadow_casters(world, sp, mut self.batches, nb, held, mode: 3)
+        sp.end()
     }
 
     /// The eye's map of the sun (`mesh::sunlight::SunFit`), through the fitted view, no depth

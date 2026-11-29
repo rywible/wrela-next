@@ -2432,8 +2432,10 @@ impl<A: MeshWorld, B: MeshWorld> MeshWorld for And<A, B> {
 }
 
 /// Draws opaque shadow casters into `sp` through `sv`: `mode == 0` draws all batches,
-/// `mode == 1` draws only still batches (`still_frames >= 1`, cached in `static_shadow_map`),
-/// `mode == 2` draws only dynamic batches (`still_frames == 0`, drawn every frame into `shadow_map`).
+/// `mode == 1` draws only still casters (`MeshBatch::casts_still`, cached in `static_shadow_map`),
+/// `mode == 2` draws only the others (drawn every frame into `shadow_map`),
+/// `mode == 3` the still batches as a patch of the eye's kept map draws them: a pooled one's
+/// share that reaches the patch's tiles (`MeshBatch::sun_patch`), any other whole.
 pub(package) fn draw_shadow_casters<W: MeshWorld>(
     world: W,
     sp: DepthOnlyPass,
@@ -2443,10 +2445,24 @@ pub(package) fn draw_shadow_casters<W: MeshWorld>(
     mode: u32,
 ) {
     for i in 0..nb {
-        let is_still = batches[i].still_frames >= 1
-        let take_batch = if mode == 1 { is_still } else if mode == 2 { !is_still } else { true }
+        let is_still = batches[i].casts_still()
+        let take_batch = if mode == 1 || mode == 3 { is_still } else if mode == 2 { !is_still } else { true }
         if batches[i].has_opaque && take_batch {
-            if W::MAY_SKIN && batches[i].is_deformed {
+            if mode == 3 && batches[i].sun_follows() {
+                draw(
+                    sp,
+                    shadow_vs.bind(
+                        verts: batches[i].verts.items(),
+                        xforms: batches[i].xforms.items(),
+                        svs: svs,
+                    ),
+                    shadow_fs,
+                    indices: batches[i].sun.indices,
+                    indirect: batches[i].sun.args,
+                    cull: Cull::Back,
+                    depth: Depth { compare: Compare::Less, write: true },
+                )
+            } else if W::MAY_SKIN && batches[i].is_deformed {
                 draw(
                     sp,
                     shadow_vs.bind(

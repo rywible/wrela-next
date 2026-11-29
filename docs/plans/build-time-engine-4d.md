@@ -1320,3 +1320,39 @@ table_close`, `what_a_footprint_leaves_of_a_leg`, `what_a_footprint_leaves_of_th
 6. A gated count: the work a still frame spends in kernels that ask a field.
 
 ---
+
+## 21. Revision 7 (2026-11-29): fifteen ideas predicted, and the ones built
+
+Fifteen ideas for the frame were predicted from the counts above before any was built (the
+predictions: a page of the work's own, not kept here). Four were chosen to build, in this order:
+GPU worklists for the schedule floor, a sun map kept while the eye walks, the field factored into
+proven tables at its calls of one or two numbers, and the kept samples' solver by lattice cell.
+What each found and became:
+
+**The schedule floor was three copies, not empty dispatches** (`48b9603`). At `cb01f1f` SCENE 10's
+floor (`WRELA_EMPTY_WORK`) was 4.14 ms of a 19.44 ms span, but its passes emptied summed to
+0.42 ms: the floor was not in them. The span's idle (`tools/bench`'s gaps) held three gaps of
+0.83 ms each before `mesh_skin`: each posed batch copied its whole vertex buffer into its previous
+frame's every frame (`copy`, which no pass times). The two are now exchanged. SCENE 10, M4, 1080p,
+paired: 19.44 to 16.73 ms, the idle inside the span 3.19 to 0.46 ms. So GPU worklists have at
+most the 0.42 ms of empty passes left on SCENE 10 still, and were not built.
+
+**The sun's map keeps its still casters while the eye walks.** Walking added 1.61 ms of
+`mesh_sun_map` (section 19) though the fit's own check (`FIT_KEEP`) holds a kept share only while
+the frame's receivers are within its fit. Three things ended the share each time the eye moved:
+its key held the eye's view; it waited for each still batch to be `settled`, which waits for the
+outline's watch, which runs each frame the eye moves (`MeshBatch::meshed` is the triangles' half
+of it); and a pooled cut changes its mesh (its `hash` holds the cut, its `still_frames` starts
+again) every few frames as it follows the eye. Now a pooled batch of a still field casts still
+(`MeshBatch::casts_still`), and the share follows its cut slot by slot: the slots whose brick
+changed since the share took them mark the tiles their old and new boxes reach (64 a side,
+`pool::sun_mark_slots`), those tiles are cleared (`sunlight::sun_tile_vs`), and every still caster
+that reaches one is drawn again (`pool::sun_patch_slots`, `draw_shadow_casters`' `mode: 3`); a
+caster drawn again where its tiles weren't marked writes the depth it wrote there. A build that
+checks the map each frame of SCENE 10's walk (`check_eye_map`): the share kept 263 of 270
+frames, patched in 59, and in 264 maps not one texel of 4,194,304 differs from every caster drawn
+at once. A ceiling build (the share kept whatever changed: the picture wrong) took the walk 23.72
+to 22.35 ms. Built, M4, 1080p, frames 30 to 269, paired against `48b9603`: SCENE 10 VIEW 3 (the
+walk) 23.86 to 22.30 ms (`mesh_sun_map` 2.54 to 0.93), VIEW 4 (running) 27.53 to 26.81 (the map
+2.56 to 1.32, and the world's map of the moving casters 1.26 to 0.72: the pooled cut is no longer
+one of them), VIEW 5 (turning) 13.32 to 11.73 (the map 2.47 to 0.86).

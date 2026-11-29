@@ -594,6 +594,13 @@ pub struct MeshBatch {
     /// A pooled mesh's eye's share of its drawn cut (`mesh::pool::CutShare`): what the eye's
     /// frustum may see (`cull_eye`).
     pub eye: CutShare,
+    /// A pooled mesh's share of its drawn cut that the sun's kept map is patched with
+    /// (`MeshBatch::sun_patch`): its bricks that meet a tile whose casters changed.
+    pub sun: CutShare,
+    /// What of a pooled cut the sun's kept map was drawn with: each slot's brick key and whether
+    /// it drew (`pool::SUN_SLOT_WORDS` a slot, `sun_mark_slots`), and the mesh's generation then.
+    pub(package) sun_drawn: GpuBuffer<u32>,
+    pub(package) sun_gen: u32,
     pub trans_indices: GpuBuffer<u32>,
     /// The partly transmissive quads of `trans_indices` again (`emit_quad`): what the G-buffer's
     /// `_cut_` draw reads, so a wholly transmissive thing's quads never reach the G-buffer.
@@ -1149,6 +1156,9 @@ pub fn mesh_batch(max_bricks: u32) -> MeshBatch {
         is_deformed: false,
         indices: buffer(6),
         eye: cut_share(),
+        sun: cut_share(),
+        sun_drawn: buffer_of([0]),
+        sun_gen: 0,
         trans_indices: buffer(6),
         cut_indices: buffer(6),
         tri_count: buffer_of(Vec::filled(TRI_WORDS, 0)),
@@ -1560,6 +1570,25 @@ impl MeshBatch {
     /// runs, so the frame that extracts is never settled; one whose budgets overflowed is not
     /// settled until the extraction made again for it is read back.
     pub fn settled(self) -> bool {
+        self.meshed() &&
+            (!self.gen_real ||
+                !self.watched ||
+                (!self.watch_short && !self.watch_capped && self.watch_read == self.watch_run))
+    }
+
+    /// Whether the sun's maps take this batch as a still caster (drawn into a map that is kept,
+    /// not each frame): its mesh stood a frame, or it is a pooled cut of a field that stood (a
+    /// pool holds a static field only; its cut follows the eye, and a kept map's key or patch
+    /// follows the cut).
+    pub fn casts_still(self) -> bool {
+        self.still_frames >= 1 || (self.pooled && self.static_key_streak >= 1)
+    }
+
+    /// Whether the triangles this batch draws now are known complete (`settled`, less its
+    /// outline's watch: the watch decides which cells the eye solves exactly, and runs again
+    /// each frame the eye moves, but changes no triangle): what a shadow map drawn of them and
+    /// kept waits for.
+    pub fn meshed(self) -> bool {
         if !self.gen_real {
             return true
         }
@@ -1572,8 +1601,7 @@ impl MeshBatch {
             self.polled_gen == self.gen &&
             self.overflowed() == 0 &&
             !self.budget_short &&
-            !self.read_since_sync &&
-            (!self.watched || (!self.watch_short && !self.watch_capped && self.watch_read == self.watch_run))
+            !self.read_since_sync
     }
 
     /// Whether every exact cell this batch may keep samples of is drawn from them, as far as the
