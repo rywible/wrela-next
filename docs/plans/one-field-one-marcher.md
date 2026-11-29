@@ -1,8 +1,12 @@
-# Plan: one field, one store, one marcher
+# Plan: one field, one marcher
 
-Status: draft (2026-11-29). The owner has not approved this plan. It records the discussion of
-2026-11-29. If the owner approves it and phase 0 passes, it replaces the open work of
-`docs/plans/build-time-engine-4d.md` (the old plan).
+Status: draft (2026-11-29, revision 2). The owner has not approved this plan. It records the
+discussion of 2026-11-29. If the owner approves it and phase 0 passes, it replaces the open work
+of `docs/plans/build-time-engine-4d.md` (the old plan).
+
+Revision 2 removes the store of distance samples from the design. The marcher asks the field
+itself for each ray. The contract says what an author gives to the compiler. Level of detail is
+a property of a field, and the first build has none. Revision 1 is commit `4e7f224`.
 
 This plan has no new measurements. Each number comes from section 20 of the old plan (M4,
 1080p) unless a line gives a different source. Phase 0 gets the numbers that are not there.
@@ -19,35 +23,44 @@ Each method has its own passes, its own proofs and its own faults. This plan rep
 methods with one design:
 
 - **One abstraction for content.** A field, with a contract that the compiler checks.
-- **One representation in the frame.** A store of distance samples that the engine makes from
-  the field.
-- **One method to draw.** A marcher that sends each ray through the store.
-- **One fallback.** The same marcher, on the field itself.
+- **One method to draw.** A marcher that sends each ray through the field itself.
+- **No memory of the surface between frames.** The engine keeps no mesh and no samples of a
+  kind. A field that moves costs the same as a field that is still.
 - **One frame target.** 30 frames each second on the M4 at its full display, with an upscale.
 
-The promise to an author is: "If your kind compiles, the engine draws it correctly and in the
-frame time. If the compiler cannot make it fast, the compiler tells you the cause."
+The promise to an author is: "If your kind compiles, the engine draws it correctly. The compiler
+counts its cost. If the cost is too high, the compiler tells you the part that causes it."
 
 ### Why we change
 
 | Fact | Source |
 | --- | --- |
-| Five passes ask the author's field at each pixel or cell of each frame. They are 69% of the work of a frame of `SCENE 13 VIEW 3`. | Old plan, section 20 |
-| The exact pass does its work at 0.33 T each second. The resolve does its work at 2.06 T each second. Rays of different lengths wait for one another. | Old plan, section 20 |
-| Kept samples changed the exact pass of `SCENE 14` from 8.53 ms to 1.17 ms. A ray through samples is much cheaper than a ray through the field. | Old plan, section 20 |
+| The game is about things that change: lightning, sand in the air, glass that forms and breaks. A mesh or a set of samples is most expensive for these things. | `AGENTS.md` |
 | The mesh of the moving things of `SCENE 10` costs 7.25 ms before it draws a triangle (the schedule floor). | Old plan, section 17 |
 | The mesh has open faults: seam folds, crease folds, and an outline watch that costs 3.65 ms on the tour. | Old plan, sections 1 and 20 |
-| The image of the game has sand as a volume and glass that refracts. A marcher draws these with the rays that it has. A mesh does not. | `AGENTS.md` |
+| A set of samples has its own costs: approximately 220 MiB, blocks that are late, and blocks that are wrong after a thing moves. | Old plan, section 20 |
+| The new target gives each drawn pixel 3.9 times the time that it has today (section 2). | This plan |
+| The image of the game has sand as a volume and glass that refracts. A marcher draws these with the rays that it has. | `AGENTS.md` |
+
+### What is against the change
+
+The plan must answer these facts with measurements (phase 0):
+
+| Fact | Source |
+| --- | --- |
+| The exact pass does its work at 0.33 T each second. The resolve does its work at 2.06 T each second. Rays of different lengths wait for one another. | Old plan, section 20 |
+| The work to ask the field is approximately half of the tour (55.85 ms to 32.93 ms with a cheap field). | Old plan, section 20 |
+| A field that is cut to its live parts is 387 operations for each cell of a leg, from 2,167. That was not sufficient for the old target. | Old plan, revision 5 |
+| The eye pass draws 1,000,000 triangles in 1.0 ms today. A marcher pays for each step of each pixel. | Old plan, section 20 |
 
 ### What this plan does not promise
 
-No method removes these limits. The contract (section 5) makes each one a compiler error or a
-stated fact:
-
-- A field with no finite bound on its steepness. The glass branch is one today.
-- Detail smaller than a pixel. The engine must filter it. A ray cannot find it.
-- A feature thinner than the distance between two samples. The store can miss it. A check finds
-  each such block and sends its cell to the field.
+- **A fixed frame time for all fields.** The frame time depends on the cost of the fields in the
+  picture. A work budget in the compiler and a change of the drawn size hold it (section 7).
+- **A field with no finite bound on its steepness.** It is a compiler error. The glass branch is
+  one today.
+- **Correct detail that is smaller than a pixel, in the first build.** Section 8 gives the
+  faults, their checks and the repair.
 
 ## 2. Targets
 
@@ -55,7 +68,7 @@ stated fact:
 | --- | --- | --- |
 | Frame time on the M4 | 16.6 ms | 33.3 ms |
 | Size of the picture | 1920 x 1080 | 2560 x 1664 (the display of the M4) |
-| Size that the marcher draws | 1920 x 1080 | 1280 x 832 at the start. Phase 7 sets it from measurements. |
+| Size that the marcher draws | 1920 x 1080 | 1280 x 832 at the start. Phase 6 sets it from measurements. |
 | Pixels that the marcher draws | 2,073,600 | 1,064,960 (0.51 of today) |
 | Time for each drawn pixel | 8.0 ns | 31.3 ns (3.9 times today) |
 
@@ -74,17 +87,21 @@ Each term has one meaning in this plan.
 | Kind | One type of thing in the world (one `Field<Substance>` type) |
 | Field | A function from a point to a signed distance and to channels (`std::field`) |
 | Kit | A library of fields for one family of things, for example a lathe or a carving (`lib/kit`) |
-| Contract | The facts that a kind must give before it compiles (section 5) |
+| Contract | The structure and the facts that a kind must give before it compiles (section 5) |
 | Fact | One number or one bound about a field, which the compiler derives or a kit states |
-| Block | The distance samples of one box of the world, on a lattice of one class |
-| Class | The size of the lattice of a block: 4, 8 or 16 intervals across today |
-| Store | The memory of fixed size on the GPU that holds the blocks |
-| Producer | The engine part that asks a field for samples and writes a block |
+| Part | One leaf of the tree of a field, with its own box |
+| Live parts | The parts of a field that can change its distance in a given box |
+| Layer | Detail that a kit adds to a base shape, with a stated depth and a stated fineness |
+| Generator | The shape of 1 or 2 dimensions that makes a field of 3 dimensions: the profile of a lathe, the height of a carving |
+| Generator table | Samples of a generator that the compiler makes at build, with smoothed copies |
+| Footprint | The width of one pixel at a point of a ray |
 | Marcher | The engine part that moves a ray in proven steps until it hits a surface |
-| Late block | A block that a ray wants and that the store does not have yet |
+| Beam pass | A pass that gives all rays of one tile a start that is proven safe |
+| Work budget | The largest count of work that one step of a kind can have |
+| Level of detail | A field that becomes simpler when the footprint becomes larger |
 | Upscale | The pass that makes the full picture from the smaller picture and from earlier frames |
 | Span | The time on the GPU clock from the start of the first pass of a frame to the end of its last pass |
-| Judge | A check that compares the fast answer with the answer of the field |
+| Judge | A check that compares the picture with the answer of the reference |
 
 ## 4. Architecture
 
@@ -95,15 +112,15 @@ Each term has one meaning in this plan.
    |                            It uses kits. It does not know the engine.
    v
  KITS        lib/kit, ...       Lathe, carving, board, terrain, body.
-   |                            Each is a field. Each states the proofs that
-   |                            the compiler cannot derive.
+   |                            Each is a field with a known structure:
+   |                            generator, layers, symmetry, parts.
    v
  FIELD       lib/std/field      The one abstraction: distance, channels,
-   |                            and the facts of the contract.
+   |                            and the contract.
    v
- TOOLCHAIN   toolchain/         Derives the facts. Counts the cost.
+ TOOLCHAIN   toolchain/         Derives the facts. Counts the work.
    |                            Refuses a kind that fails the contract.
-   |                            Makes the kernels of each kind.
+   |                            Makes the kernels and the generator tables.
    v
  ENGINE      lib/engine         Draws all kinds by one method (below).
 ```
@@ -114,103 +131,126 @@ passes of the engine or the kinds of the game.
 ### The engine in one frame
 
 ```
-                 facts and kernels (from the build)
-                              |
-     +------------------------+------------------------+
-     |                                                 |
-     v                                                 v
- PRODUCER  --- writes blocks --->  STORE  --- read by --->  MARCHER
- asks the field,                  fixed size,              one method for:
- a fixed quantity                 keys in the world        - the ray of the eye
- of work each frame               or in the frame          - the ray to the sun
-     ^                            of a rigid kind          - indirect light
-     |                                                     - channels at a hit
-     |        wants (blocks that rays did not find)            |
-     +---------------------------------------------------------+
-                                                               |
-                                                               v
-                                          LIGHT  -->  UPSCALE  -->  DISPLAY
-                                                    1280 x 832     2560 x 1664
+   from the build: kernels, facts, generator tables
+   from the simulation: the state of each kind in this frame
+                          |
+                          v
+   BOXES        the boxes of all kinds, in a tree     (made again each frame)
+                          |
+                          v
+   BEAM PASS    for each tile: a safe start,          (made again each frame)
+                and the live parts in its beam
+                          |
+                          v
+   MARCHER      asks the field for each ray:
+                - the ray of the eye
+                - the ray to the sun
+                - a ray through glass or sand
+                - the channels at a hit
+                          |
+                          v
+   LIGHT  -->  UPSCALE  -->  DISPLAY
+             1280 x 832     2560 x 1664
 
- JUDGES and REFERENCE: read the field only. They do not read the store.
+   The engine keeps between frames:
+   - the last picture and its depth (for the upscale and for the start of a ray)
+   - one coarse volume of distances for indirect light (not in the path of the eye)
+
+   JUDGES and REFERENCE: read the field only, at full size, with many rays.
 ```
 
 The steps of a frame:
 
 1. The simulation gives the state of each kind (its place, its pose, its parameters).
-2. The engine makes the list of boxes that the eye can see, from the bounds of the kinds.
-3. The marcher sends the ray of each pixel through the blocks of the store.
-4. If a ray wants a block that the store does not have, the engine records the want. The ray
-   then uses the fallback (section 7).
-5. The producer makes the wanted blocks. It does a fixed quantity of work each frame.
-6. The marcher sends the other rays (sun, indirect light) and reads the channels at each hit.
-7. The light passes make the colour of each drawn pixel.
-8. The upscale makes the full picture.
+2. The engine makes a tree of the boxes of the kinds.
+3. The beam pass moves one wide ray for each tile of pixels. It records a safe start and the
+   live parts of the tile.
+4. The marcher moves the ray of each pixel from that start. Each step asks only the live parts.
+5. The marcher moves the other rays (sun, glass, sand) and reads the channels at each hit.
+6. The light passes make the colour of each drawn pixel.
+7. The upscale makes the full picture.
 
 ### The parts, and the code that each starts from
 
 | Part | Its job | It starts from |
 | --- | --- | --- |
-| Contract | Makes each kind give its facts | `std::field` (`Surface`, `Field`), `toolchain/ir/src/derive` |
-| Cost count | Gives the work of one step of a kind | `--tally`, `toolchain/ir/src/work.rs`, `tools/cost` |
-| Producer | Samples a field into a block and checks the block | `mesh::kept` (`keep_check`) |
-| Store | Holds the blocks, lets the oldest go | `mesh::kept` (classes, segments) |
-| Marcher | Finds the hit of a ray | `proof::solve_ray_lipschitz_grad`, `shade::kept_box_hit_fs`, `shade::exact_box_hit_fs` |
+| Contract | Makes each kind give its structure and its facts | `std::field` (`Surface`, `Field`), `toolchain/ir/src/derive` |
+| Work count | Gives the work of one step of a kind | `--tally`, `toolchain/ir/src/work.rs`, `tools/cost` |
+| Live parts | Cut a field to the parts that a box can see | `Surface::live`, `distance_live`, `pruned` |
+| Marcher | Finds the hit of a ray | `proof::solve_cell_ray_lipschitz_grad`, `shade::exact_box_hit_fs` |
+| Indirect light | Light that comes from other surfaces | The clipmap of distances in `mesh::sdf`, `mesh::light` |
 | Upscale | Makes the full picture | `mesh::tsr` |
-| Judges | Compare the store with the field | `MeshSight::judge_kept`, `judge::audit`, `engine::reference` |
+| Judges | Compare the picture with the field | `judge::audit`, `engine::reference` |
 
 ### What the engine removes
 
-When the marcher draws all pixels, the engine removes the mesh path in the same change
-(`AGENTS.md`: "When a new method lands, remove the old method in the same change"):
+When the marcher draws all pixels, the engine removes these in the same change (`AGENTS.md`:
+"When a new method lands, remove the old method in the same change"):
 
 - Dual contouring, its seams and its 2:1 balance (`mesh::dc`, `mesh::emit`, `mesh::extract`).
 - The pool of mesh bricks and its judge (`mesh::pool`, `judge::pool`).
+- The kept samples and their judge (`mesh::kept`).
 - The outline and its watch (`mesh::outline`).
 - The visibility buffer of triangles (`mesh::visbuf`).
 - The posed and skinned vertex buffers.
 - The certificates that prove a mesh only (`matter::certify`). The bounds that the marcher uses
   stay.
 
-Phase 3 makes the exact list. The hole audit stays: it then judges the marcher.
+Phase 2 makes the exact list. The hole audit stays: it then judges the marcher.
 
 ## 5. The contract of a field
 
-A kind compiles only if the compiler has each fact below. The compiler derives a fact from the
-code of the field where it can. A kit states a fact where the derivation is weak, and a test
-holds the statement to the field.
+The contract has two halves. The author gives structure. The compiler derives facts from the
+structure and refuses a kind that does not have them.
+
+### What an author or a kit gives
+
+The table is in the order of its value. An author who uses a kit gives nothing: the kit gives
+the structure.
+
+| # | Structure | What the compiler does with it |
+| --- | --- | --- |
+| 1 | The field is a tree of kit parts, not a closed function of a point | Derives the box, the range and the steepness of each part. A closed function has none of these. |
+| 2 | The generator: a profile for a lathe, a height for a carving, an outline for a board | Solves a problem of 1 or 2 dimensions in place of 3. Can make a generator table. |
+| 3 | The layers: a base shape, then each layer with its depth and its fineness | Marches the cheap base until the ray is near. Removes a layer that is finer than the footprint. Keeps the steepness bound small. |
+| 4 | The symmetry: a mirror, a turn of 1/n, a row, a ring | Asks one sector of the field. Wear and damage must be a layer of their own, or they break the symmetry. |
+| 5 | The box of each part and the reach of each blend | Asks only the live parts in a box |
+| 6 | The parameters that change, their ranges and their largest rates | Proves how far a surface can move in one frame. Thus a ray can start from the depth of the last frame. |
+| 7 | The smallest feature and the smallest thickness | Knows where a ray must be careful and where the filter starts |
+| 8 | The channels apart from the shape: constant for a part, or with their own fineness | Reads a constant, or filters the channels by the footprint |
+
+### What the compiler makes sure of
 
 | Fact | The engine uses it for | If the fact is absent |
 | --- | --- | --- |
 | A finite bound on the steepness (`lipschitz`) | The length of a safe step | Compiler error |
-| A box that contains the surface (`bound`) | The list of boxes, the cull | Compiler error |
-| A range of the distance over a box (`interval`) | An empty box costs no rays. A box prunes the field to its live parts. | Compiler error if the range is not finite. A report if it is wide. |
-| The smallest feature, in metres | The class of a block. The filter for detail smaller than a pixel. | Compiler error |
-| The motion class: still, rigid, or parameters in a box | The key of a block, and how long a block stays correct | The compiler uses "changes each frame" and reports the cost |
-| The work of one step, counted | The budget of the producer and of the fallback | Compiler error above the budget. The error names the part and its work. |
-| The channels apart from the distance, with their own smallest feature | The store of channels | The engine asks the field at each hit and reports the cost |
+| A box that contains the surface (`bound`) | The tree of boxes, the cull | Compiler error |
+| A range of the distance over a box (`interval`) | The beam pass and the live parts | Compiler error if the range is not finite. A report if it is wide. |
+| The work of one step, counted, for the full field and for its live parts in a box of 1 tile | The work budget | Compiler error above the budget. The error names the part and its work. |
+| The smallest feature, in metres | The care of a ray, the filter | Compiler error |
+| The motion class: still, rigid, or parameters in a box | The start of a ray from the last frame | The compiler uses "no start from the last frame" and reports the cost |
 
 Rules for the contract:
 
-- An author does not write these facts for a kind that a kit makes. The kit and the compiler
-  give them.
 - A report shows each fact of each kind, with the part that sets it. An author reads the report
   to find the expensive part.
 - A budget is a count of work, not a time. Thus each machine makes the same build.
+- A kit states a fact where the derivation is weak. A test holds each statement to the field.
 - The toolchain adds only general checks. It does not know a lathe or a table.
 
 ## 6. The marcher
 
-The marcher is one kernel family for all kinds and all rays. "Really good" means these five
-properties. Each has a count that proves it.
+The marcher is one kernel family for all kinds and all rays. It asks the field itself. It has
+no memory of a surface. These properties make it fast, and each has a count that proves it.
 
 | Property | Method | Its number |
 | --- | --- | --- |
-| A step is safe | A step is the distance divided by the steepness of the block (`HEAD_SLOPE`) or of the field | Holes in the audit: 0 |
+| A step is safe | A step is the distance divided by the steepness bound of the live parts | Holes in the audit: 0 |
+| A step is cheap | A step asks only the live parts of its tile (structures 1 and 5) | Work for each step against the full field |
+| Rays skip empty space | The tree of boxes and the beam pass give each ray a safe start | Steps for each ray, by histogram |
 | Rays do not wait for one another | The kernel makes a list of the rays that are not done after N steps, then continues only those | Work each second of the pass against the peak of the GPU |
-| Rays skip empty space | One range query for a tile of pixels gives a start that is safe for each of its rays | Steps for each ray, by histogram |
-| Rays start near the answer | A ray starts at the depth of the last frame less a proven margin, where a proof holds | Steps for each ray, moving eye against still eye |
-| A far thing costs less | A ray stops when its step is smaller than its pixel. A far box uses a coarser class. | Work for each pixel against distance |
+| Rays start near the answer | A ray starts at the depth of the last frame less the proven motion (structure 6) | Steps for each ray, moving eye against still eye |
+| A ray stops at its footprint | A ray stops when the distance is smaller than half of its footprint | Steps for each ray against distance |
 
 Rules for the marcher:
 
@@ -218,51 +258,94 @@ Rules for the marcher:
   hole.
 - A ray through glass or sand continues with the same kernel. Refraction and volumes are not
   special passes.
+- The beam pass and the tree of boxes are made again each frame. They are not a store.
 - Each published method that lands gets a line in `docs/citations.md`.
 - Each dispatch stays below 50 ms (`AGENTS.md`, rule 2). The list of rays that are not done makes
   this bound a count.
 
-## 7. The store and the producer
+### Indirect light
 
-- The store has a fixed size. It holds blocks of three classes today (approximately 220 MiB).
-- The key of a block of a still kind is its box in the world.
-- The key of a block of a rigid kind is its box in the frame of the kind. Thus a kind that moves
-  keeps its blocks.
-- The producer checks each block against its field when it makes the block (`keep_check`). A
-  block that is not correct to an eighth of a pixel goes to the next finer class. After the
-  finest class, the cell goes to the field.
-- The store lets the oldest blocks go when it is full.
-- The producer does a fixed quantity of work each frame.
+Indirect light changes slowly in space, and a small error in it is not a hole. The engine keeps
+the coarse volume of distances that it has (`mesh::sdf`) and fills it from the fields, not from
+a mesh. This volume is the only data about the world that stays between frames. The ray of the
+eye and the ray to the sun do not read it.
 
-**The fallback for a late block is a decision of the owner (section 12, decision 2).** The two
-options are:
+## 7. How the frame time holds
 
-| Option | Frame time | Picture |
+Without a store, the frame time depends on the fields in the picture. Three controls hold it:
+
+1. **The work budget.** The compiler refuses a kind whose step costs too much (section 5). The
+   budget comes from the target: the time for a pixel, divided by the steps that a ray takes.
+   Phase 0 measures the steps.
+2. **The drawn size.** If a frame is too long, the marcher draws fewer pixels in the next frame,
+   and the upscale makes the full picture. The picture becomes softer. It does not become late
+   or wrong.
+3. **The report.** The gate records the work of each kind in each gate scene. A change that
+   makes a kind more expensive shows there before it shows in a frame.
+
+A smallest drawn size is a decision of the owner (section 13, decision 3).
+
+## 8. Level of detail
+
+### The first build has none
+
+The first build asks the full field at each distance. The picture is correct: each ray hits the
+true surface. Two faults increase with distance:
+
+| Fault | Cause |
+| --- | --- |
+| A far pixel costs more than a near pixel | A wide footprint contains the full thing, thus all its parts are live. A leg costs approximately 400 operations for each sample from 0.6 m and approximately 1,900 from 100 m (old plan, section 20). |
+| Far detail flickers | A ray samples one point of detail that is smaller than its pixel. The upscale needs a stable history, thus flicker becomes noise or ghosts. |
+
+The gate scenes of today are metres across (`SCENE 13`, `14`, `10`). The faults are small there.
+`SCENE 11` is 100 m across and is the first scene for the two checks.
+
+The marcher gives one part of the repair without cost: a ray stops at its footprint (section
+6). Thus a far thin thing becomes slightly thick. It does not go off and on between frames.
+
+### The two checks
+
+Build these checks with the marcher, before level of detail:
+
+1. **Work for each pixel against distance**, on a scene with a long view.
+2. **Flicker**: how much a far surface changes from frame to frame with a moving eye, against
+   the reference.
+
+When a check is out of its target, add level of detail to the kit that causes it.
+
+### How a field becomes simpler
+
+A field with no level of detail uses the default of `Surface::filtered`, which is the plain
+distance. Thus level of detail is an addition to a kit. It is not a change to the engine.
+
+| Method | Use it for | A table is necessary |
 | --- | --- | --- |
-| A. March the field in the frame | Not fixed. A kind with an expensive field can break the target. | Always correct |
-| B. Draw the coarser block until the fine block is there | Fixed | Coarser for some frames. The old plan measured 0.16% to 0.29% of pixels different by more than 8/255 on the close view of the carving. |
+| A layer goes out | Detail that is a layer (structure 3). The compiler fades the layer when the footprint is larger than its fineness, then does not compute it. | No |
+| A part goes out | A part that is smaller than the footprint. Its box takes its place. | No |
+| The base shape becomes smooth | A shape that is not a sum of layers, for example the profile of a lathe with its beads | No, if the kit can smooth the shape by a formula. Yes, if it cannot. |
 
-This plan recommends option B, with the count of late pixels in the gate. Option B is the only
-option that keeps the promise of section 1 for all fields.
+### Generator tables
 
-## 8. Motion
+A generator table is an option for the third method and for an expensive generator. It is not
+the store of revision 1:
 
-| Motion class | Example | What the engine does |
+| Subject | The store (removed) | A generator table |
 | --- | --- | --- |
-| Still | A table, a wall | Blocks in the world. They stay until the store lets them go. |
-| Rigid | A thrown stone, a piece of glass | Blocks in the frame of the kind. The ray moves into that frame. |
-| Parameters in a box | The ward and its pulse | Blocks stay correct while the parameters stay in a proven box |
-| Deform | A body with joints | **A decision of the owner (section 12, decision 3)** |
+| What it holds | Samples in 3 dimensions of the final surface | Samples in 1 or 2 dimensions of one generator |
+| When it is made | In the frame, as the eye moves | At build, one time |
+| It depends on the eye | Yes | No |
+| It can be late | Yes | No |
+| Its size | Approximately 220 MiB | Kilobytes to some megabytes |
+| When the thing moves | Its samples become wrong | No change |
+| Who sees it | The full engine | The kit and the compiler only |
 
-For a body, the two options are:
+Rules for generator tables:
 
-- **A. Rigid parts.** Each bone is a rigid kind. A joint is a blend of two parts in a small
-  region. The marcher asks the field only in the joint regions.
-- **B. Inverse map.** The ray moves from the world to the rest pose through the inverse of the
-  pose. The compiler must derive a steepness bound for the map.
-
-This plan recommends option A. It uses the rigid path, and it agrees with one declaration for
-each body (`docs/plans/bodies-and-movement.md`). Phase 5 measures the two before the build.
+- The compiler makes a table from the field of the generator. An author does not write one.
+- The build proves the error of each table against its generator.
+- A table has smoothed copies, thus a read at a footprint is a filtered read.
+- A kit gets a table only where a count shows that its generator is too expensive or that a
+  formula cannot smooth it.
 
 ## 9. The upscale and the delay
 
@@ -270,28 +353,72 @@ each body (`docs/plans/bodies-and-movement.md`). Phase 5 measures the two before
 - The upscale (`mesh::tsr`) makes the full picture from that picture and from earlier frames.
 - A judge compares the upscaled picture with a full-size picture of the reference
   (`engine::reference`). The gate holds the error, still and with a moving eye.
+
+Improve the upscale in this order. Stop when the judge holds its target.
+
+1. **The upscale of today**, judged.
+2. **More rays where the upscale is not sure.** The marcher can ask the field at each point.
+   Thus it sends more rays only to edges and to surfaces that the last frame did not see. It
+   takes the cover of an edge from the distance at the hit. This is exact. It is not
+   learned.
+3. **A small network that the engine trains.** The network gives the weights that mix the
+   history with the new frame. It does not make pixels. The reference makes its examples from
+   the content of the game, thus the rights are clean. Its cost must be a measured part of the
+   span.
+
+The upscale of the platform (MetalFX on the Mac) is a comparison in phase 0 only. Agents did not
+write it and cannot examine it, and the Radeon does not have it.
+
+For the delay:
+
 - The simulation takes inputs at its own rate, not at the rate of the picture.
 - A tool measures the time from an input to the change on the display. The gate holds it.
 
-## 10. The checks and the gate
+## 10. Motion
+
+A field that moves costs the same as a field that is still, because the engine keeps nothing of
+its surface. The motion class changes only one thing: if a ray can start from the depth of the
+last frame.
+
+| Motion class | Example | What the marcher does |
+| --- | --- | --- |
+| Still | A table, a wall | Starts each ray from the last depth where the eye's motion permits |
+| Rigid | A thrown stone, a piece of glass | Moves the ray into the frame of the kind |
+| Parameters in a box | The ward and its pulse | Starts from the last depth less the proven motion |
+| Changes fully | Lightning, sand in the air | Starts from the beam pass only |
+
+**A body with joints is a decision of the owner (section 13, decision 4).** The two options are:
+
+- **A. Rigid parts.** Each bone is a part in its own frame. A joint is a blend of two parts with
+  a stated reach. The body is then a field of the same type as all other fields, and the
+  engine has no special path for it.
+- **B. Inverse map.** The ray moves from the world to the rest pose through the inverse of the
+  pose. The compiler must derive a steepness bound for the map.
+
+This plan recommends option A. A rigid frame keeps the steepness bound exact. Phase 4 measures
+the two on the creature before the build.
+
+## 11. The checks and the gate
 
 Each check is a number in `tools/gate.json`.
 
 | Check | It holds |
 | --- | --- |
 | Hole audit | The marcher finds each surface that the field has (0 holes) |
-| Store judge | For each pixel, the hit through the store against the hit through the field: misses, extras, distance in pixels, angle of the normal |
-| Field work in a frame | The work that a frame does in kernels that ask a field. Target: only the work of the producer. |
-| Source of each pixel | The share of pixels from the store, from a coarser block (late), and from the field |
-| Late blocks | The largest count of frames that a block stays late, at the fastest speed of the game |
+| Contract report | Each kind of the game compiles, and each fact has its source |
+| Work of each kind | The work of one step of each kind, full and with its live parts, in each gate scene |
+| Steps for each ray | The histogram of steps, still and with a moving eye |
+| Work rate | The work each second of the marcher against the peak of the GPU |
+| Work against distance | The work for each pixel against its distance, on a long view |
+| Flicker | The change of a far surface from frame to frame against the reference |
 | Upscale judge | The error of the upscaled picture against the reference |
+| Drawn size | The smallest size that the marcher used in a run |
 | Input delay | The time from an input to its light |
 | Span | 33.3 ms or less on the M4 at 2560 x 1664, still, with a walk and with a turn |
-| Contract report | Each kind of the game compiles, and each fact has its source |
 
-The judges and the reference read the field only. They do not read the store.
+The judges and the reference read the field only.
 
-## 11. Phases
+## 12. Phases
 
 Follow `AGENTS.md` in each phase. Do the first run of new GPU work at a small size with
 `tools/gpu DIR --size 320x180 --frames 2 --timestamps --serial`. Put the measurements in the
@@ -301,117 +428,139 @@ commit message. Do the work on a branch. Do not merge to `main` before the gate 
 
 Purpose: decide with numbers if the design can hold the target. Do not remove code in this phase.
 
-1. Measure the engine of today at 1280 x 832 on `SCENE 10`, `13`, `14`, `16` and their `VIEW 3`,
-   `4`, `5`. This is the line that the new design must be better than, in time or in simplicity.
-2. Make a build that draws each pixel through the marcher: kept samples first, then the field.
-   Use the solvers that are there. Do not tune it.
-3. Run it at 1280 x 832 on `SCENE 13 VIEW 3`, `SCENE 14` and `SCENE 10`. Include the ray of the
-   eye and the ray to the sun. Record the table of passes.
-4. Record the steps for each ray (a histogram), the work each second of each pass, the source of
-   each pixel and the size of the store.
-5. Make the two bound builds: one with a cheap field (the best possible store), and a count of
-   the frame at the work rate of the resolve (the best possible marcher).
-6. Measure the upscale of today from 1280 x 832 to 2560 x 1664 against the reference.
-7. Measure the time from an input to its light on the engine of today.
+1. Measure the engine of today at 1280 x 832 on `SCENE 10`, `11`, `13`, `14`, `16` and their
+   `VIEW 3`, `4`, `5`. This is the line that the new design must be better than, in time or in
+   simplicity.
+2. Make build A: each pixel marched on the field itself, with live parts, with no mesh and no
+   kept samples. Use the solvers that are there. Do not tune it.
+3. Make build B: the same, with the kept samples first and then the field. It shows what a store
+   gives.
+4. Run A and B at 1280 x 832 on `SCENE 13 VIEW 3`, `SCENE 14`, `SCENE 10` and `SCENE 11`.
+   Include the ray of the eye and the ray to the sun. Record the table of passes.
+5. For A, record the steps for each ray (a histogram), the work for each step, the work rate of
+   each pass and the work for each pixel against distance.
+6. Calculate the bound of A: its counted work at the work rate of the resolve. This is the frame
+   of the best possible marcher on the fields of today.
+7. Measure the upscale of today from 1280 x 832 to 2560 x 1664 against the reference. Measure
+   the upscale of the platform on the same frames as a comparison.
+8. Measure the time from an input to its light on the engine of today.
 
-Done when: this plan records these numbers, and the owner decides to continue,
-to change the plan, or to stop. Continue only if the bound of step 5 is below 33.3 ms with the
-light passes included. The measured span of step 3 says how far the work is from the target.
+Done when: this plan records these numbers, and the owner decides. The recommendations are:
+
+- Continue without a store if the bound of A is below 33.3 ms with the light passes included.
+  The measured span of A says how far the work is from the target.
+- Use the design of revision 1 (commit `4e7f224`) if only B can hold the target.
+- Stop if the engine of today holds 33.3 ms at 1280 x 832 and the owner does not want the
+  simpler design for its own value.
 
 ### Phase 1: the contract in the compiler
 
-1. Add the facts of section 5 that are absent: the smallest feature, the motion class, the
-   budget of work.
+1. Add the facts of section 5 that are absent: the smallest feature, the motion class, the work
+   budget.
 2. Make each absent fact a compiler error with the name of the part and its number.
 3. Add the report of facts for each kind (`tools/wrela test game/world` prints it).
 4. Repair each kind of the game that fails. The glass branch gets a finite steepness.
 5. Make each kit state the ranges that the compiler cannot derive, with a test for each.
+6. Set the first work budget from the steps that phase 0 measured.
 
 Done when: each kind of the game compiles under the contract, and the report shows the source of
 each fact. This phase is useful with or without the other phases.
 
-### Phase 2: the store holds all that the eye sees
+### Phase 2: the marcher draws the still kinds
 
-1. Give blocks to all cells near a surface, not only to exact cells.
-2. Add the key in the frame of a rigid kind.
-3. Add the wants list and the budget of the producer.
-4. Build the fallback that the owner selected (section 7).
-5. Extend the store judge to all pixels.
+1. Build the tree of boxes and the beam pass.
+2. Draw each pixel of the still kinds through the marcher, with live parts.
+3. Remove the mesh path and the kept samples of the still kinds in the same change. Write the
+   exact list first.
+4. Point the hole audit at the marcher.
 
-Done when: the store judge holds on each gate scene, and the count of late blocks is in the gate.
+Done when: the audit passes on the two machines, and the mesh of the still kinds is not in the
+repository.
 
-### Phase 3: the marcher draws the eye's rays
+### Phase 3: all rays use the marcher
 
-1. Draw each pixel of the still kinds through the marcher.
-2. Remove the mesh path of the still kinds in the same change. Write the exact list first.
-3. Point the hole audit at the marcher.
+1. The ray to the sun uses the marcher.
+2. The channels at a hit come from the field at the footprint of the hit.
+3. A ray through glass and a ray through sand use the marcher.
+4. Fill the volume of indirect light from the fields.
+5. Remove the outline watch and each pass that reads a mesh.
 
-Done when: the audit and the store judge pass on the two machines, and the mesh of the still
-kinds is not in the repository.
+Done when: no pass of a frame of the still kinds reads a mesh, and the judge of the sun passes on
+the two machines.
 
-### Phase 4: all queries go through the store
+### Phase 4: motion
 
-1. The ray to the sun reads the store.
-2. Indirect light reads the store.
-3. The channels at a hit come from a store of channels.
-4. Remove the outline watch and each pass that asks a field in the frame.
-
-Done when: the field work in a frame is only the work of the producer, and the gate holds that
-count.
-
-### Phase 5: motion
-
-1. Draw the rigid kinds through their frames.
-2. Draw the kinds with parameters in a box.
-3. Measure the two body options (section 8) on the creature. Build the one that the owner
+1. Draw the rigid kinds, the kinds with parameters in a box and the kinds that change fully.
+2. Start a ray from the depth of the last frame where the motion class proves it.
+3. Measure the two body options (section 10) on the creature. Build the one that the owner
    selects.
 4. Remove the mesh path of the moving kinds, with the posed and skinned buffers.
 
 Done when: no kind uses a mesh, and the moving audit passes on the two machines.
 
-### Phase 6: the speed of the marcher
+### Phase 5: the speed of the marcher
 
-Build the properties of section 6 in the order that the table of passes gives, largest first.
-For each one, record the number of its row before and after.
+1. Build the properties of section 6 in the order that the table of passes gives, largest first.
+   For each one, record the number of its row before and after.
+2. Build the control of the drawn size (section 7).
+3. Build the two checks of section 8.
 
 Done when: each gate scene is at or below 33.3 ms on the M4 at the marcher's size, still, with a
 walk and with a turn.
 
-### Phase 7: the full display
+### Phase 6: the full display
 
-1. Set the marcher's size from the measurements of the upscale judge and of the span.
-2. Add the upscale judge and the input delay to the gate.
-3. Change the targets in `tools/gate.json`, in `tools/gate` and in `AGENTS.md` (rule 5 names
+1. Add the upscale judge and the input delay to the gate.
+2. Improve the upscale in the order of section 9 until its judge holds.
+3. Set the marcher's size from the upscale judge and from the span.
+4. Change the targets in `tools/gate.json`, in `tools/gate` and in `AGENTS.md` (rule 5 names
    1080p).
 
 Done when: `tools/gate --full` passes on the two machines, with each scene at or below 33.3 ms
 on the M4 at 2560 x 1664.
 
-## 12. Decisions of the owner
+### Phase 7: level of detail, when a check asks for it
+
+1. Make a gate scene with a long view of the open world.
+2. Read the two checks of section 8 on it.
+3. For the kit that causes the largest fault, add layers that go out, parts that go out, or a
+   smooth base shape.
+4. Add a generator table only where the count of step 3 shows that a formula is not sufficient.
+
+Done when: the work for each pixel does not increase with distance on the long view, and the
+flicker check holds its target.
+
+## 13. Decisions of the owner
 
 | # | Decision | Recommendation |
 | --- | --- | --- |
 | 1 | The target: 30 frames each second at 2560 x 1664 with an upscale | Yes, with the input delay in the gate |
-| 2 | The fallback for a late block: the field in the frame, or the coarser block | The coarser block (option B, section 7) |
-| 3 | A body: rigid parts with joint blends, or an inverse map | Rigid parts (option A, section 8), after the measurement of phase 5 |
-| 4 | The mesh path: remove it fully, or keep it for some kinds | Remove it fully. Two methods are the fault that this plan repairs. |
-| 5 | The smallest size that the marcher can draw | Set it in phase 7 from the upscale judge |
+| 2 | No store: the marcher asks the field itself | Yes, if phase 0 shows that the bound of build A is below the target |
+| 3 | When a frame is too long: draw fewer pixels, and the smallest size that is permitted | Yes. Set the smallest size in phase 6 from the upscale judge. |
+| 4 | A body: rigid parts with joint blends, or an inverse map | Rigid parts (option A, section 10), after the measurement of phase 4 |
+| 5 | The mesh path: remove it fully, or keep it for some kinds | Remove it fully. Two methods are the fault that this plan repairs. |
+| 6 | Level of detail: none in the first build | Yes. The two checks say when to add it. |
+| 7 | The upscale of the platform | A comparison only. Do not ship it. |
 
-Decisions 1 and 2 are necessary before phase 2. Decision 3 is necessary before phase 5.
+Decision 1 is necessary before phase 0, because it sets the size of each measurement. Decision 2
+is the result of phase 0. Decision 4 is necessary before phase 4.
 
-## 13. Risks
+## 14. Risks
 
 | Risk | What we do |
 | --- | --- |
-| The marcher costs more than the mesh on plain scenes. The eye pass draws 1,000,000 triangles in 1.0 ms today. | Phase 0, step 1 gives the line. If the mesh at 1280 x 832 already holds 33.3 ms, the only reason to change is simplicity, and the owner decides with that fact. |
-| Rays at a grazing angle take many steps | The histogram of phase 0, then the tile query of section 6 |
-| The store is too small for a close view at the full display | Phase 0 records its size. The classes follow the pixel, thus a smaller drawn picture needs fewer samples. |
-| A sample of 8 bits rounds a sharp edge | The producer's check sends the cell to a finer class or to the field. The store judge counts it. |
-| Bodies cost too much without a mesh | Phase 5 measures the two options before the mesh of moving kinds goes |
+| The field is too expensive to ask at each step. It was half of the tour. | Phase 0, build A and its bound. The fallback is the design of revision 1. |
+| Rays wait for one another (0.33 T each second against 2.06) | The list of rays that are not done (section 6). Phase 0 records the work rate. |
+| The marcher costs more than the mesh on plain scenes | Phase 0, step 1 gives the line. The owner decides with that fact. |
+| Rays at a grazing angle take many steps | The histogram of phase 0, then the beam pass |
+| One expensive kind breaks the frame | The work budget refuses it at build. The drawn size holds the frame. |
+| The kits of today do not have layers. To remove fine terms gave back a tenth of a leg at most. | Phase 7 changes a kit only when a check asks. The contract does not change. |
+| A long view costs too much before phase 7 | The check of work against distance is in the gate from phase 5 |
+| Bodies cost too much without a mesh | Phase 4 measures the two options before the mesh of moving kinds goes |
 | The work is large, and the gate fails for a long time | Each phase ends on its own check. Phase 1 lands alone. |
-| 30 frames each second makes the parry feel late | The input delay is a gated number from phase 7. Measure it on the engine of today in phase 0 also. |
+| 30 frames each second makes the parry feel late | The input delay is a gated number. Phase 0 measures it on the engine of today. |
 
-## 14. Work that is not in this plan
+## 15. Work that is not in this plan
 
 - The simulation of sand, heat and glass (`matter::thermal`, `matter::contact`). It stays.
 - The solver of movement (`docs/plans/bodies-and-movement.md`). Only the method to draw a body
@@ -419,7 +568,7 @@ Decisions 1 and 2 are necessary before phase 2. Decision 3 is necessary before p
 - The server, the network and the rules of the game.
 - A second target machine.
 
-## 15. How to keep this plan
+## 16. How to keep this plan
 
 - Change this file in the same commit as the work that makes a line wrong.
 - Put each measurement at the heading of its phase, with the commit, the machine and the size.
