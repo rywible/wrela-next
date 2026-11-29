@@ -233,7 +233,6 @@ class Sim:
         # Each servo's damping over its stiffness (s): `command`'s feed forward of the clip's speed.
         self.kv_over_kp = torch.tensor(-self.mjm.actuator_biasprm[:, 2] / np.maximum(self.mjm.actuator_gainprm[:, 0], 1e-9),
                                        device=device, dtype=torch.float32)
-        self.feed_forward = False
         self.read_last = False
         self.rate_weight = 0.0
         # The soles: the feet and the toes (segments 9, 10, 13 and 14 of the human), as places in
@@ -255,12 +254,16 @@ class Sim:
             self.applied = a
         g = self.global_frame(1)
         target = self.ref_q[g][:, 7:] + self.act_scale * self.applied
-        if self.feed_forward:
-            # The servo damps toward no speed (kp (q* - q) - kv q'); its target moved on by kv / kp
-            # of the clip's speed makes it kp (q* - q) + kv (q*' - q'), damping toward the clip's
-            # speed, as a tracking servo does. Without it a fast movement is braked and the net
-            # pushes against the brake with a gain that rings.
-            target = target + self.kv_over_kp * self.ref_vel(g)[:, 6:]
+        # The servo damps toward the clip's speed, not toward none: its target moved on by kv / kp
+        # of the clip's speed makes kp (q* - q) - kv q' into kp (q* - q) + kv (q*' - q'), as a
+        # servo following a path does. Damping toward none (until 2026-11-29) braked each joint the
+        # clip moved fast: a running knee's swing, at 9.3 rad/s in ACCAD's runs, 2.7 times its
+        # strength, and a tracker of the runs alone swung its knees at 6.6 rad/s, was in the air
+        # 2% of the frames where the clips were 19%, and followed 12.5% of them after 600 updates
+        # whatever else it was given (`r1`, `r2`); so damped, 9.7 rad/s and 7% (`r4`), and with
+        # 3,000 updates more it learned to run (`r5`: 12.5, 30.4, 41.1, 50.0% at 0, 500, 1,000,
+        # 1,500 updates).
+        target = target + self.kv_over_kp * self.ref_vel(g)[:, 6:]
         return target
 
     def tilt(self, g):
@@ -1160,8 +1163,6 @@ def main():
     p.add_argument("--smooth-place", type=float, default=0.0,
                    help="the weight of the actions' means' change for an observation `--smooth-noise` off")
     p.add_argument("--smooth-noise", type=float, default=0.05)
-    p.add_argument("--feed-forward", action="store_true",
-                   help="the servos damp toward the clip's speed, not toward none (their targets moved on by kv/kp of it)")
     p.add_argument("--vel-scale", type=float, default=0.05,
                    help="the joints' speeds' term exp(-this times their mean square error, rad/s): DeepMimic's 6.2")
     p.add_argument("--accel-weight", type=float, default=0.0,
@@ -1220,7 +1221,6 @@ def main():
         sim.activation_ms = a.activation_ms
         sim.accel_weight = a.accel_weight
         sim.vel_scale = a.vel_scale
-        sim.feed_forward = a.feed_forward
         sim.rate_weight = a.rate_weight
         sim.sole_weight = a.sole_weight
         print(f"sim: {a.worlds} worlds, {len(head['names'])} clips, {refs.shape[0]} frames, "
