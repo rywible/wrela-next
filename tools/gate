@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate a change to how anything is drawn passes before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,pool,sun,frames] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,pool,kept,sun,frames] [--update]
                [--machine NAME] [--keep DIR] [--fresh] [--all]
     tools/gate --seen [REV | REV..REV] [--machine NAME]
 
@@ -17,6 +17,12 @@ tools/audit, tools/bench, tools/gpu: one GPU job at a time, every dispatch under
            of the arena and the study drawn along a run and a turn at the game's fastest, its
            pooled mesh then held to a cold extraction of its cut, bit for bit (triangles, exact
            cells, outline records). It passes only when every kind is held.
+  kept     The kept samples' judge (KEPTJUDGE, `MeshSight::judge_kept`) on each of `KEPT_VIEWS`
+           at 1920x1080: every pixel of an exact cell drawn from kept samples is solved against
+           the field too, from frame 30 to the view's last. Held: the pixels the field hits and
+           the samples miss, and those the samples hit where the field is empty (counts over the
+           run); how far the samples' hits stand from the field's surface (the mean, in pixels,
+           and how many are over a hole's reach); and their normals' mean angle to the field's.
   sun      The sun's judge (SUNJUDGE) on each of `SUN_VIEWS`, judged at 320x180 (drawn at
            640x360, a judged pixel's light the mean of its footprint's four): hard leaks, hard
            acne, the mean and 99th percentile error against 64 rays a pixel to the sun's disc,
@@ -129,18 +135,31 @@ SLOWEST_UNIT_FS = 5000
 # clock is not still).
 COUNT_SLACK = (0.03, 8)
 REL_SLACK = 0.04
-ABS_SLACK = {"ms": 0.25, "err": 0.1}
+ABS_SLACK = {"ms": 0.25, "err": 0.1, "px": 0.01, "rad": 0.01}
 
-STEPS = ["layers", "tests", "audit", "pool", "sun", "frames"]
+STEPS = ["layers", "tests", "audit", "pool", "kept", "sun", "frames"]
 
 # The steps each machine's gate holds unless `--only` names others. The Radeon holds correctness
 # (its Vulkan and SPIR-V: the layers, the tests, the audits, the pool's and the sun's judges); a
 # frame's cost is held on the M4 alone, the machine the frame-time targets are of.
-HELD = {"radeon": ["layers", "tests", "audit", "pool", "sun"]}
+HELD = {"radeon": ["layers", "tests", "audit", "pool", "kept", "sun"]}
 
 
 def held_steps(machine):
     return HELD.get(machine, STEPS)
+# The kept samples' judge: the views it is held on (a scene and its `VIEW`: the forge's set
+# still, and the study's tour), its size, and what it says at a view's last frame.
+KEPT_VIEWS = [(14, 0), (13, 3)]
+KEPT_SIZE = "1920x1080"
+KEPT_LINE = re.compile(
+    r"judge kept: SCENE (\d+) VIEW (\d+): ([\d.eE+-]+) pixels of kept cells solved both ways over (\d+) frames; "
+    r"the field hits at ([\d.eE+-]+) of them, where the samples miss at ([\d.eE+-]+); "
+    r"the samples hit at ([\d.eE+-]+), where the field is empty at ([\d.eE+-]+); "
+    r"the samples' hits stand ([\d.eE+-]+) px off the field's surface on the mean and ([\d.eE+-]+) px at most, "
+    r"([\d.eE+-]+) of them more than a hole's reach; "
+    r"their normals ([\d.eE+-]+) rad off the field's on the mean"
+)
+
 # The pool's judge: its size, the frames it may take, and what it says once every kind is held.
 POOL_SIZE = "640x360"
 POOL_FRAMES = 3000
@@ -391,6 +410,10 @@ def pool_dir(tmp):
     return os.path.join(tmp, "pool")
 
 
+def kept_dir(tmp, scene, view):
+    return os.path.join(tmp, f"kept_{scene}_{view}")
+
+
 def frame_dir(tmp, scene, place):
     return os.path.join(tmp, f"frame_{scene}_p{place}")
 
@@ -413,6 +436,9 @@ def plan(builds, steps, opts, tmp):
         builds.add(audit_dir(tmp, "late"), {"SCENE": 6, "AUDIT_EYES": AUDITS["late"][0], "AUDIT_SETTLE": LATE_SETTLE})
     if "pool" in steps:
         builds.add(pool_dir(tmp), {"POOLJUDGE": "true"})
+    if "kept" in steps:
+        for scene, view in KEPT_VIEWS:
+            builds.add(kept_dir(tmp, scene, view), {"SCENE": scene, "VIEW": view, "KEPTJUDGE": "true"})
     if "sun" in steps:
         # One build and one run a view: its judgings (`SUN_RUNS`) one after another in it
         # (the scenes' `SUN_ROUND`).
@@ -463,6 +489,8 @@ class Result:
 def fmt(x, kind):
     if kind == "count":
         return f"{int(x)}"
+    if kind in ("px", "rad"):
+        return f"{x:.3f}"
     return f"{x:.2f}"
 
 
@@ -602,6 +630,38 @@ def step_pool(res, base, opts, tmp, builds):
         return
     res.measured["pool.kinds"] = int(m.group(1))
     res.row("pool judge", "every kind held", f"{m.group(1)} kinds held", True, "")
+
+
+def step_kept(res, base, opts, tmp, builds):
+    b = base.get("kept", {})
+    for scene, view in KEPT_VIEWS:
+        key = f"{scene}/{view}"
+        out = kept_dir(tmp, scene, view)
+        builds.need(out)
+        say(f"kept samples' judge, SCENE {scene} VIEW {view}")
+        last = int((MOVING_RANGE if view >= 3 else FRAME_RANGE).split("-")[1])
+        p = run_kept([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", KEPT_SIZE,
+                      "--frames", str(last + 3)], out, tmp, env=JUDGE_ENV(), extra="reads 1")
+        m = KEPT_LINE.search(p.stdout)
+        if p.returncode != 0 or not m or float(m.group(3)) <= 0:
+            err = [l for l in p.stdout.splitlines() if "panic" in l or "error" in l]
+            res.row(f"kept {key}", "judged", "no verdict", False,
+                    (err[0] if err else ("no pixel of a kept cell was judged" if m else "the judge said nothing"))[:200])
+            continue
+        was = b.get(key, {})
+        solved, frames = float(m.group(3)), int(m.group(4))
+        res.measured[f"kept.{key}.solved"] = int(solved)
+        res.measured[f"kept.{key}.frames"] = frames
+        res.hold(f"kept.{key}.missed", f"kept {key} field's hits the samples miss (px, {frames} frames)",
+                 int(float(m.group(6))), was.get("missed"), "count")
+        res.hold(f"kept.{key}.extra", f"kept {key} samples' hits where the field is empty (px)",
+                 int(float(m.group(8))), was.get("extra"), "count")
+        res.hold(f"kept.{key}.off_mean", f"kept {key} samples' hits off the surface, mean (px)",
+                 float(m.group(9)), was.get("off_mean"), "px")
+        res.hold(f"kept.{key}.off_over", f"kept {key} samples' hits off by more than a hole's reach (px)",
+                 int(float(m.group(11))), was.get("off_over"), "count")
+        res.hold(f"kept.{key}.normal_mean", f"kept {key} normals off the field's, mean (rad)",
+                 float(m.group(12)), was.get("normal_mean"), "rad")
 
 
 SUN_LINE = re.compile(
@@ -988,6 +1048,7 @@ def main():
         key = None
     res = Result()
     fns = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "pool": step_pool,
+           "kept": step_kept,
            "sun": step_sun, "frames": step_frames}
     tmp = opts["keep"] or tempfile.mkdtemp(prefix="wrela-gate-")
     os.makedirs(tmp, exist_ok=True)

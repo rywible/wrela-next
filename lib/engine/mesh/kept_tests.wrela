@@ -1,0 +1,235 @@
+// CPU tests of a cell's kept samples (`mesh::kept`): what the samples say of the field they were
+// asked of, held to the argument at the module's head, and the solver's answer from them held to
+// its answer from the field.
+
+use mesh::kept::{
+    KEEP_CLASSES, RANGE_SAMPLES, SAMPLE_PX, class_cells, class_for, class_words, kept_range,
+    lattice_mean, lattice_slope, pack_sample, sample_of,
+}
+use mesh::pool::pool_hash_mix
+use mesh::proof::{CellRayGrad, solve_ray_lipschitz_grad}
+use std::collections::Vec
+use std::field::{Surface, cuboid, sphere}
+use std::io::print
+
+/// A number in [0, 1) from `i` and `salt`, the same every run.
+fn noise(i: u32, salt: u32) -> f32 {
+    f32(pool_hash_mix(vec4u(i, salt, 40503, 7919)) >> 8) * (1.0 / 16777216.0)
+}
+
+/// A point of the unit cube from `i`.
+fn noise3(i: u32, salt: u32) -> vec3 {
+    vec3(noise(i, salt), noise(i, salt + 1), noise(i, salt + 2))
+}
+
+/// `f` asked on the lattice of the cell `[lo, lo + h]`, `n` intervals each way, each distance
+/// kept as the store keeps it (`pack_sample` over `kept_range`): one sample a word here.
+fn sampled<S: Surface>(f: S, lo: vec3, h: f32, n: u32) -> Vec<u32> {
+    let m = n + 1
+    let step = h / f32(n)
+    let range = kept_range(n, h, 1.0)
+    Vec::from_fn(m * m * m, |i| {
+        let lp = lo + vec3(f32(i % m), f32((i / m) % m), f32(i / (m * m))) * step
+        pack_sample(f.distance(lp), range)
+    })
+}
+
+/// The kept samples' distance at `p`, as `kept::kept_distance` reads it.
+fn kept_at(samples: Vec<u32>, n: u32, lo: vec3, h: f32, p: vec3) -> f32 {
+    lattice_mean(|i: u32| sample_of(samples[i]), n, (p - lo) * (f32(n) / h)) * kept_range(n, h, 1.0)
+}
+
+/// The kept samples' interpolant's steepness, as `kept::keep_check` takes it: the greatest of
+/// its lattice's cells' bounds, no less than 1.
+fn kept_slope(samples: Vec<u32>, n: u32) -> f32 {
+    let m = n + 1
+    var most = 1.0
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                most = max(most, lattice_slope(|i: u32| sample_of(samples[i]), m, x + m * (y + m * z)) * RANGE_SAMPLES)
+            }
+        }
+    }
+    most
+}
+
+/// The `k`th cell `h` wide that holds a point within half its width of `f`'s surface, found
+/// among points of the box `±reach`: its low corner.
+fn cell_at_surface<S: Surface>(f: S, reach: vec3, h: f32, k: u32) -> vec3 {
+    var found: u32 = 0
+    for i in 0..4000 {
+        let q = (noise3(i, 11) * 2.0 - vec3(1.0)) * reach
+        if abs(f.distance(q)) < 0.5 * h {
+            if found == k {
+                return q - noise3(i, 23) * h
+            }
+            found += 1
+        }
+    }
+    vec3(0.0)
+}
+
+/// What a shape's kept samples were held to: the cells and points asked, the points where the
+/// samples' sign was not the field's, and the furthest such a point stood from the surface, in
+/// samples' intervals (the argument's band is `sqrt(3)` of them at a steepness of 1).
+struct Held: Copy {
+    cells: u32,
+    points: u32,
+    differ: u32,
+    worst: f32,
+}
+
+/// `f` (a true distance: its steepness 1) sampled over `cells` cells at its surface at each
+/// class, each held at 300 points: the samples' sign is the field's wherever the field is past
+/// the band, their interpolant no steeper than its bound, and a ray's answer from them the
+/// field's but in the band.
+fn hold<S: Surface>(f: S, reach: vec3, h: f32, cells: u32, what: Text) -> Held {
+    var out = Held { cells: 0, points: 0, differ: 0, worst: 0.0 }
+    for k in 0..cells {
+        let lo = cell_at_surface(f, reach, h, k)
+        for c in 0..KEEP_CLASSES {
+            let n = class_cells(c)
+            let s = h / f32(n)
+            let samples = sampled(f, lo, h, n)
+            let range = kept_range(n, h, 1.0)
+            let slope = kept_slope(samples, n)
+            // (Of a field of steepness 1: no more than `sqrt(3)`, and the samples' rounding.)
+            assert(slope <= 1.7320508 * (1.0 + RANGE_SAMPLES / 127.0) + 1.0e-4, f"{what}: {n} across, the samples' steepness is {slope}")
+            // (The band, a 127th of the range for the samples' rounding, and the tests' own
+            // rounding.)
+            let band = 1.7320508 * s + range / 127.0 + 1.0e-6
+            out.cells += 1
+            for i in 0..300 {
+                let p = lo + noise3(i + 977 * k, 31 + c) * h
+                let fv = f.distance(p)
+                let kv = kept_at(samples, n, lo, h, p)
+                out.points += 1
+                if fv > band {
+                    assert(kv > 0.0, f"{what}: {n} across, a point {fv / s} intervals clear of the surface reads {kv / s} from its samples")
+                }
+                if fv < -band {
+                    assert(kv < 0.0, f"{what}: {n} across, a point {-fv / s} intervals inside reads {kv / s} from its samples")
+                }
+                if (fv > 0.0) != (kv > 0.0) {
+                    out.differ += 1
+                    out.worst = max(out.worst, abs(fv) / s)
+                }
+                // A kept distance is never further from the surface than the field's is, past
+                // what the mean of eight may add (the samples are each no further).
+                assert(abs(kv) <= abs(fv) + band, f"{what}: {n} across, the samples read {kv / s} intervals where the field is {fv / s}")
+                // The interpolant's steepness, by a step a twentieth of an interval long.
+                let q = clamp(p + (noise3(i, 53 + c) * 2.0 - vec3(1.0)) * (0.05 * s), lo, lo + vec3(h))
+                let step = length(q - p)
+                if step > 1.0e-7 {
+                    let rise = abs(kept_at(samples, n, lo, h, q) - kv)
+                    assert(rise <= slope * step * 1.001 + 1.0e-7, f"{what}: {n} across, the samples rise {rise / step} a metre, past their bound {slope}")
+                }
+            }
+            // Rays across the cell, each solved against the field and against its samples: where
+            // the two answers differ, the ray passes within the band of the surface.
+            let px = s / SAMPLE_PX
+            for i in 0..40 {
+                let a = lo + noise3(i + 131 * k, 71 + c) * h
+                let b = lo + noise3(i + 131 * k, 83 + c) * h
+                let span = length(b - a)
+                if span < 0.25 * h {
+                    continue
+                }
+                let d = (b - a) / span
+                let by_field = solve_ray_lipschitz_grad(|q: vec3| f.distance(q), a, d, 0.0, span, px, 1.0, want_grad: false)
+                let by_kept = solve_ray_lipschitz_grad(
+                    |q: vec3| kept_at(samples, n, lo, h, q),
+                    a,
+                    d,
+                    0.0,
+                    span,
+                    px,
+                    slope * 1.001,
+                    want_grad: false,
+                )
+                // The least the field is along the ray, by 96 points of it.
+                var least = 1.0e30
+                for j in 0..97 {
+                    least = min(least, f.distance(a + d * (span * f32(j) / 96.0)))
+                }
+                let slack = band + 0.02 * px + span / 96.0
+                match by_kept {
+                    CellRayGrad::Hit(t, _) => {
+                        // A hit from the samples is at a point no more than the band clear.
+                        let at = f.distance(a + d * t)
+                        assert(at <= slack, f"{what}: {n} across, a ray's hit from its samples stands {at / s} intervals clear of the surface")
+                    },
+                    CellRayGrad::Empty(_) => {
+                        // A ray the samples call empty goes no deeper into matter than the band.
+                        assert(least >= -slack, f"{what}: {n} across, a ray the samples call empty goes {-least / s} intervals into matter")
+                    },
+                }
+                match by_field {
+                    CellRayGrad::Hit(_, _) => {},
+                    CellRayGrad::Empty(_) => {
+                        assert(least > -1.0e-5, f"{what}: the field's own solver called a ray empty that goes {-least} m into matter")
+                    },
+                }
+            }
+        }
+    }
+    out
+}
+
+@test
+fn kept_samples_say_the_fields_sign_past_their_band() {
+    // A ball, a box (its edges and corners), a slab thinner than the widest samples' interval,
+    // and two balls met at a crease.
+    let ball = hold(sphere(0.3), vec3(0.4), 0.02, 6, "a ball")
+    let chest = hold(cuboid(vec3(0.2, 0.1, 0.15)), vec3(0.3, 0.2, 0.25), 0.02, 6, "a box")
+    let slab = hold(cuboid(vec3(0.05, 0.001, 0.05)), vec3(0.06, 0.01, 0.06), 0.008, 6, "a thin slab")
+    let pair = hold(
+        sphere(0.2).translate(vec3(-0.12, 0.0, 0.0)).union(sphere(0.2).translate(vec3(0.12, 0.0, 0.0))),
+        vec3(0.35, 0.25, 0.25),
+        0.02,
+        6,
+        "two balls",
+    )
+    for (what, r) in [("a ball", ball), ("a box", chest), ("a thin slab", slab), ("two balls", pair)] {
+        assert(r.cells == 18, f"{what}: {r.cells} cells held, of 18")
+        print(f"kept: {what}: of {r.points} points of {r.cells} cells, {r.differ} read the other side of the surface from their samples, none further from it than {r.worst} of a sample's interval (the band: 1.732)")
+        assert(r.worst <= 1.7320508 + RANGE_SAMPLES / 127.0, f"{what}: a point {r.worst} intervals from the surface reads the other side of it")
+    }
+}
+
+@test
+fn a_kept_sample_is_its_distances_sign_and_never_further_from_the_surface() {
+    let range = 0.012
+    for i in 0..4001 {
+        let d = (f32(i) / 2000.0 - 1.0) * 0.02
+        let kept = sample_of(pack_sample(d, range)) * range
+        assert(abs(kept) <= abs(d) + 1.0e-9, f"a distance of {d} is kept as {kept}, further from the surface")
+        assert(kept == 0.0 || (kept > 0.0) == (d > 0.0), f"a distance of {d} is kept as {kept}, the other side")
+        let told = min(abs(d), range)
+        assert(told - abs(kept) <= range / 127.0 + 1.0e-9, f"a distance of {d} is kept as {kept}, more than a 127th of its range short")
+        assert(pack_sample(d, range) < 256, "a sample is 8 bits")
+    }
+}
+
+@test
+fn a_cells_class_keeps_its_samples_within_the_rule() {
+    for i in 1..2000 {
+        // Cells a twentieth of a pixel to 25 pixels wide.
+        let wide = f32(i) * 0.0125
+        let c = class_for(wide, 1.0)
+        if c < KEEP_CLASSES {
+            assert(wide / f32(class_cells(c)) <= SAMPLE_PX * 1.00001, f"a cell {wide} px wide is given {class_cells(c)} intervals: {wide / f32(class_cells(c))} px each")
+            if c > 0 {
+                assert(wide / f32(class_cells(c - 1)) > SAMPLE_PX, f"a cell {wide} px wide is given {class_cells(c)} intervals where {class_cells(c - 1)} hold the rule")
+            }
+        } else {
+            assert(wide / f32(class_cells(KEEP_CLASSES - 1)) > SAMPLE_PX, f"a cell {wide} px wide is refused, though the largest block holds the rule")
+        }
+    }
+    // A block's words hold its samples, four to a word.
+    for c in 0..KEEP_CLASSES {
+        let m = class_cells(c) + 1
+        assert(4 * class_words(c) >= m * m * m && 4 * (class_words(c) - 1) < m * m * m, "a block's words are its samples'")
+    }
+}

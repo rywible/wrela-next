@@ -14,6 +14,7 @@ use mesh::sdf::{SdfClipmap, SdfGrid}
 use mesh::sunlight::SunExact
 use mesh::shade::{
     FAR_TIER_DIST, deformed_mesh_vs, exact_box_hit_fs, exact_box_vs, exact_resolve_one_fs,
+    kept_box_hit_fs, kept_box_judge_fs,
     field_gbuf_many_fs, field_refract_refl_many_fs, field_refract_refl_one_fs,
     field_skin_cut_gbuf_many_fs, field_skin_gbuf_many_fs, field_skin_refract_refl_many_fs,
     field_skin_refract_refl_one_fs, field_skin_trans_many_fs, field_skin_trans_one_fs,
@@ -159,6 +160,8 @@ pub trait MeshWorld {
         batches: mut Vec<MeshBatch>,
         cube_indices: GpuBuffer<u32>,
         dc_depth: Texture<R32Float>,
+        kept_heads: GpuSpan<u32>,
+        kept_arena: GpuSpan<u32>,
         first: u32,
         v: View,
     )
@@ -266,6 +269,7 @@ impl<M: Field<Substance> + StateHash + GpuData> MeshWorld for One<M> {
         }
         batches[first].sync_one_lod(mut scratch, self.field, v, d_surf, h_near, h_top, force_direct)
         batches[first].watch(mut scratch, self.field, v)
+        batches[first].keep_exact(mut scratch, self.field, v)
         batches[first].cull_eye(mut scratch, v)
     }
 
@@ -546,29 +550,100 @@ impl<M: Field<Substance> + StateHash + GpuData> MeshWorld for One<M> {
         batches: mut Vec<MeshBatch>,
         cube_indices: GpuBuffer<u32>,
         dc_depth: Texture<R32Float>,
+        kept_heads: GpuSpan<u32>,
+        kept_arena: GpuSpan<u32>,
         first: u32,
         v: View,
     ) {
         if !(Self::MAY_SKIN && batches[first].is_deformed) && batches[first].has_exact {
-            draw(
-                vp,
-                exact_box_vs.bind(
-                    cells: batches[first].exact_cells.items(),
-                    xforms: batches[first].xforms.items(),
-                    v: v,
-                ),
-                exact_box_hit_fs.bind(
-                    field: self.field,
-                    xforms: batches[first].xforms.items(),
-                    dc_depth: dc_depth,
-                    batch_id: first,
-                    v: v,
-                ),
-                indices: cube_indices,
-                indirect: batches[first].exact_draw_args,
-                cull: Cull::None,
-                depth: Depth { compare: Compare::Greater, write: true },
-            )
+            // The cells whose samples are kept, from them (`mesh::kept`: one kernel, no field);
+            // the rest, or every one of a batch that keeps none, against the field.
+            if batches[first].keep_on {
+                if batches[first].keep_judging {
+                    draw(
+                        vp,
+                        exact_box_vs.bind(
+                            cells: batches[first].keep_drawn.items(),
+                            xforms: batches[first].xforms.items(),
+                            v: v,
+                        ),
+                        kept_box_judge_fs.bind(
+                            field: self.field,
+                            heads: kept_heads,
+                            arena: kept_arena,
+                            xforms: batches[first].xforms.items(),
+                            dc_depth: dc_depth,
+                            batch_id: first,
+                            v: v,
+                            tally: mut batches[first].keep_judged,
+                        ),
+                        indices: cube_indices,
+                        indirect: batches[first].keep_drawn_args,
+                        cull: Cull::None,
+                        depth: Depth { compare: Compare::Greater, write: true },
+                    )
+                } else {
+                    draw(
+                        vp,
+                        exact_box_vs.bind(
+                            cells: batches[first].keep_drawn.items(),
+                            xforms: batches[first].xforms.items(),
+                            v: v,
+                        ),
+                        kept_box_hit_fs.bind(
+                            heads: kept_heads,
+                            arena: kept_arena,
+                            xforms: batches[first].xforms.items(),
+                            dc_depth: dc_depth,
+                            batch_id: first,
+                            v: v,
+                        ),
+                        indices: cube_indices,
+                        indirect: batches[first].keep_drawn_args,
+                        cull: Cull::None,
+                        depth: Depth { compare: Compare::Greater, write: true },
+                    )
+                }
+                draw(
+                    vp,
+                    exact_box_vs.bind(
+                        cells: batches[first].keep_rest.items(),
+                        xforms: batches[first].xforms.items(),
+                        v: v,
+                    ),
+                    exact_box_hit_fs.bind(
+                        field: self.field,
+                        xforms: batches[first].xforms.items(),
+                        dc_depth: dc_depth,
+                        batch_id: first,
+                        v: v,
+                    ),
+                    indices: cube_indices,
+                    indirect: batches[first].keep_rest_args,
+                    cull: Cull::None,
+                    depth: Depth { compare: Compare::Greater, write: true },
+                )
+            } else {
+                draw(
+                    vp,
+                    exact_box_vs.bind(
+                        cells: batches[first].exact_cells.items(),
+                        xforms: batches[first].xforms.items(),
+                        v: v,
+                    ),
+                    exact_box_hit_fs.bind(
+                        field: self.field,
+                        xforms: batches[first].xforms.items(),
+                        dc_depth: dc_depth,
+                        batch_id: first,
+                        v: v,
+                    ),
+                    indices: cube_indices,
+                    indirect: batches[first].exact_draw_args,
+                    cull: Cull::None,
+                    depth: Depth { compare: Compare::Greater, write: true },
+                )
+            }
         }
     }
 
@@ -1426,6 +1501,8 @@ impl<M: Field<Substance> + StateHash + GpuData> MeshWorld for Pool<M> {
         batches: mut Vec<MeshBatch>,
         cube_indices: GpuBuffer<u32>,
         dc_depth: Texture<R32Float>,
+        kept_heads: GpuSpan<u32>,
+        kept_arena: GpuSpan<u32>,
         first: u32,
         v: View,
     ) {
@@ -1439,6 +1516,8 @@ impl<M: Field<Substance> + StateHash + GpuData> MeshWorld for Pool<M> {
                     mut batches,
                     cube_indices,
                     dc_depth,
+                    kept_heads,
+                    kept_arena,
                     bi,
                     v,
                 )
@@ -2106,12 +2185,14 @@ impl<A: MeshWorld, B: MeshWorld> MeshWorld for And<A, B> {
         batches: mut Vec<MeshBatch>,
         cube_indices: GpuBuffer<u32>,
         dc_depth: Texture<R32Float>,
+        kept_heads: GpuSpan<u32>,
+        kept_arena: GpuSpan<u32>,
         first: u32,
         v: View,
     ) {
         let na = A::BATCHES
-        self.a.draw_exact_hit(fbufs.0, vp, mut batches, cube_indices, dc_depth, first, v)
-        self.b.draw_exact_hit(fbufs.1, vp, mut batches, cube_indices, dc_depth, first + na, v)
+        self.a.draw_exact_hit(fbufs.0, vp, mut batches, cube_indices, dc_depth, kept_heads, kept_arena, first, v)
+        self.b.draw_exact_hit(fbufs.1, vp, mut batches, cube_indices, dc_depth, kept_heads, kept_arena, first + na, v)
     }
 
     fn draw_exact_resolve(

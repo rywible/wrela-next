@@ -100,6 +100,10 @@ pub const SUNJUDGE: bool = false
 /// thirty builds and thirty launches.
 pub const SUN_ROUND: bool = false
 const SUN_ROUND_RUNS: u32 = 10
+/// The kept samples' judge (`MeshSight::judge_kept`) on a scene's view: from frame 30 each pixel
+/// of an exact cell drawn from kept samples is solved against the field too, and at the view's
+/// last frame the differences are said (`judge kept: ...`): slow, and the picture the same.
+pub const KEPTJUDGE: bool = false
 /// The pool's judge (`engine::judge::pool`): each pooled kind of the arena and the study drawn
 /// along a run and a turn at the game's fastest, its pooled mesh held to a cold extraction of its
 /// cut, bit for bit; `scene: done` once all are held.
@@ -966,8 +970,22 @@ fn coarse_counted(p: mut Program, eye: Eye, width: u32, height: u32) {
     if p.frames >= 30 && p.frames + 2 < last {
         p.mesh.count_coarse()
     }
+    if KEPTJUDGE {
+        if p.frames == 30 {
+            p.mesh.judge_kept()
+        }
+        p.mesh.poll_kept_judge()
+        if p.frames == last {
+            let j = p.mesh.kept_judged
+            let hits = max(j.both + j.kept_only, 1.0)
+            print(f"judge kept: SCENE {SCENE} VIEW {VIEW}: {j.solved} pixels of kept cells solved both ways over {j.frames} frames; the field hits at {j.both + j.field_only} of them, where the samples miss at {j.field_only}; the samples hit at {j.both + j.kept_only}, where the field is empty at {j.kept_only}; the samples' hits stand {j.off_sum / hits} px off the field's surface on the mean and {j.off_most} px at most, {j.off_over} of them more than a hole's reach; their normals {j.normal_sum / hits} rad off the field's on the mean and {j.normal_most} at most")
+        }
+    }
     if p.frames + 2 == last {
         p.coarse.push(p.mesh.read_coarse())
+        let (k, w, fine, gone) = p.mesh.kept_means()
+        let all = k.x + k.y + k.z + k.w + fine
+        print(f"kept: SCENE {SCENE} VIEW {VIEW}: {k.x} of {all} exact cells a frame drawn from kept samples ({k.y} too coarse for the eye to keep, {fine} whose samples held their field at no class, {k.z} waiting for samples, {k.w} refused for want of room; wanting 4, 8 and 16 samples across: {w.x}, {w.y}, {w.z}; segments of the store let go {gone}), frames 30 to {last - 3}")
     }
     if p.coarse.len() > 0 {
         match p.coarse[0].poll() {

@@ -32,6 +32,14 @@ use mesh::outline::{
     thin_watched_octants, uncertified, watch_slots, watch_tally, zero_words,
 }
 use mesh::rings::{build_ring_grids, grid_reached, ring_reach}
+use mesh::kept::{
+    CUR_TURNS, CUR_WORDS, JUDGE_WORDS, KEEP_CLASSES, KEEP_COARSE, KEEP_COUNT_WORDS, KEEP_FULL, KEEP_KEPT,
+    KEEP_PENDING, KEEP_RUN, KEEP_SEGS, KEEP_SLICES, KEEP_KEYS, KEEP_TODO, KEEP_AGE_FRAMES,
+    KEEP_FINE, KEEP_WANT, KeptStore,
+    class_base, class_blocks, keep_args, keep_check, keep_empty, keep_retire, keep_sample,
+    keep_split,
+    kept_store,
+}
 use mesh::pool::{
     BrickPool, COMPACT_GROUPS, COMPACT_PER_GROUP, CUT_ROOM, CutShare, GATE_WHOLE, GATE_WORDS, brick_pool,
     cut_share,
@@ -140,6 +148,8 @@ fn rigid_key<M: Field<Substance> + StateHash>(field: M) -> (Rigid, Option<u64>) 
 /// Shared temporary GPU workspace used during `MeshBatch` extraction (~34 MB total for the
 /// whole engine, regardless of how many batches exist in the scene).
 pub struct ExtractScratch {
+    /// The store of exact cells' kept samples (`mesh::kept`), every batch's.
+    pub kept: KeptStore,
     pub active: AppendBuffer<ActiveBrick>,
     pub corners: GpuBuffer<f32>,
     pub corners_raw: GpuBuffer<f32>,
@@ -302,11 +312,101 @@ pub(package) struct ChunkMesh: Copy {
 /// The indirect dispatches a chunk of `run_extract` makes besides its crease slices.
 const CHUNK_INDIRECT: u32 = 7
 
+/// The reads of a batch's kept-sample counts, and of the store's cursors, put up at once.
+const KEEP_READS: u32 = 4
+
 impl ExtractScratch {
     /// Begins a frame's extraction: its whole indirect-dispatch budget.
     pub fn begin_frame(mut self) {
         self.indirect_left = EXTRACT_INDIRECT
         self.watch_left = WATCH_INDIRECT
+        // The store of kept samples: its cursors read (a frame or a few late), and a class whose
+        // segment they say has given every block (cells of it were refused) takes up its next
+        // before the store's next use (`keep_exact`), once that one has been kept
+        // `KEEP_AGE_FRAMES` (or was never taken up): its blocks, the oldest the class holds, are
+        // let go. A read of a turn before the class's last says nothing of the segment it fills
+        // now.
+        self.kept.frame += 1
+        var i: u32 = 0
+        while i < self.kept.cur_polls.len() {
+            match self.kept.cur_polls[i].poll() {
+                Some(Ok(c)) => {
+                    let _ = self.kept.cur_polls.remove(i)
+                    for k in 0..KEEP_CLASSES {
+                        let room = class_blocks(k) / KEEP_SEGS
+                        let turn = if k == 0 { self.kept.turns.x } else if k == 1 { self.kept.turns.y } else { self.kept.turns.z }
+                        let next = k * KEEP_SEGS + (self.keep_seg(k) + 1) % KEEP_SEGS
+                        let since = self.kept.taken[next]
+                        if c[CUR_TURNS + k] == turn && c[k] >= room && (since == 0 || self.kept.frame - since >= KEEP_AGE_FRAMES) {
+                            if k == 0 {
+                                self.kept.turn_due.x = 1
+                            } else if k == 1 {
+                                self.kept.turn_due.y = 1
+                            } else {
+                                self.kept.turn_due.z = 1
+                            }
+                        }
+                    }
+                },
+                Some(Err(_)) => {
+                    let _ = self.kept.cur_polls.remove(i)
+                },
+                None => {
+                    i += 1
+                },
+            }
+        }
+        if !self.kept.clear_due && self.kept.cur_polls.len() < KEEP_READS {
+            self.kept.cur_polls.push(read_settled(self.kept.cur.items()))
+        }
+    }
+
+    /// Readies the store of kept samples for a batch's run: its table emptied before its first
+    /// use, and each class due a turn (`begin_frame`) given its next segment, the blocks that
+    /// held let go (`kept::keep_retire`).
+    fn keep_ready(mut self) {
+        if self.kept.clear_due {
+            dispatch(keep_empty.bind(table: self.kept.keys.items_mut()), over: 2 * KEEP_KEYS)
+            write(mut self.kept.cur, 0, Vec::filled(CUR_WORDS, 0))
+            self.kept.clear_due = false
+        }
+        for k in 0..KEEP_CLASSES {
+            let due = if k == 0 { self.kept.turn_due.x } else if k == 1 { self.kept.turn_due.y } else { self.kept.turn_due.z }
+            if due == 0 {
+                continue
+            }
+            let seg = (self.keep_seg(k) + 1) % KEEP_SEGS
+            let room = class_blocks(k) / KEEP_SEGS
+            let (class_block, _) = class_base(k)
+            let from = class_block + seg * room
+            self.kept.taken[k * KEEP_SEGS + seg] = self.kept.frame
+            dispatch(
+                keep_retire.bind(entries: KEEP_KEYS, from: from, to: from + room, table: mut self.kept.keys),
+                over: KEEP_KEYS,
+            )
+            if k == 0 {
+                self.kept.seg.x = seg
+                self.kept.turns.x += 1
+                self.kept.turn_due.x = 0
+                write(mut self.kept.cur, CUR_TURNS, [self.kept.turns.x])
+            } else if k == 1 {
+                self.kept.seg.y = seg
+                self.kept.turns.y += 1
+                self.kept.turn_due.y = 0
+                write(mut self.kept.cur, CUR_TURNS + 1, [self.kept.turns.y])
+            } else {
+                self.kept.seg.z = seg
+                self.kept.turns.z += 1
+                self.kept.turn_due.z = 0
+                write(mut self.kept.cur, CUR_TURNS + 2, [self.kept.turns.z])
+            }
+            write(mut self.kept.cur, k, [0])
+        }
+    }
+
+    /// The segment class `k` of the store of kept samples fills.
+    fn keep_seg(self, k: u32) -> u32 {
+        if k == 0 { self.kept.seg.x } else if k == 1 { self.kept.seg.y } else { self.kept.seg.z }
     }
 
     /// As many of the `want` slices a watch's pass asks (each `each` indirect dispatches) as the
@@ -338,6 +438,7 @@ pub fn extract_scratch(max_bricks: u32, lattice: vec3, cell_px: f32 = CELL_PX) -
     let grids_cap: u32 = 512
     let compact_cap = COMPACT_GROUPS * COMPACT_PER_GROUP
     ExtractScratch {
+        kept: kept_store(),
         active: append_buffer(max_bricks),
         corners: buffer(CHUNK_BRICKS * CORNERS_BRICK),
         corners_raw: buffer(CHUNK_BRICKS * CORNERS_BRICK),
@@ -797,6 +898,41 @@ pub struct MeshBatch {
     /// pixels of its floor missing).
     pub(package) watch_run: u32,
     pub(package) watch_read: u32,
+    /// The frame's exact cells as the store of kept samples split them (`keep_exact`): those
+    /// drawn from their samples (`keep_drawn`: the cell, its block in `live.words.x`) and those
+    /// solved against the field (`keep_rest`), each list's draw, and whether this frame's exact
+    /// pass draws the two in place of `exact_cells` (`keep_on`).
+    pub keep_drawn: AppendBuffer<ExactCell>,
+    pub keep_rest: AppendBuffer<ExactCell>,
+    pub keep_drawn_args: GpuBuffer<DrawIndexedArgs>,
+    pub keep_rest_args: GpuBuffer<DrawIndexedArgs>,
+    pub(package) keep_cap: u32,
+    pub keep_on: bool,
+    /// Whether the kept cells are drawn with their judge (`shade::kept_box_judge_fs`), and its
+    /// tallies of the frame (`kept::JUDGE_*`).
+    pub keep_judging: bool,
+    pub keep_judged: GpuBuffer<u32>,
+    /// A run's counts (`kept::KEEP_*`), the reads of them put up, and the last read's: cells
+    /// drawn from samples, too coarse to keep, waiting for samples, refused for want of room.
+    pub(package) keep_counts: GpuBuffer<u32>,
+    pub(package) keep_polls: Vec<Pending<u32>>,
+    pub keep_last: vec4u,
+    /// The reads since `MeshSight::reset_lateness`, and their counts' sums (as `keep_last`).
+    pub keep_reads: u32,
+    pub keep_sums: vec4,
+    /// And the cells that wanted each class of block, summed over the same reads.
+    pub keep_wants: vec3,
+    /// And the cells whose samples did not hold their field at the finest class.
+    pub keep_fine: f32,
+    /// What the field's mesh is made of at the last frame (`mesh_key`): samples are kept only of
+    /// a field that stood since.
+    pub(package) keep_shape: u64,
+    /// What the split is of (the extraction, the watch's run, the eye, the store): the runs made,
+    /// the first since that changed, and whether a read of one since said no cell waits.
+    pub(package) keep_key: u64,
+    pub(package) keep_run: u32,
+    pub(package) keep_from: u32,
+    pub(package) keep_done: bool,
     pub(package) stat_extractions: u32,
     pub(package) stat_reads: u32,
     pub(package) stat_bricks: u32,
@@ -1226,6 +1362,30 @@ pub fn mesh_batch(max_bricks: u32) -> MeshBatch {
         watch_short: false,
         watch_run: 0,
         watch_read: 0,
+        keep_drawn: append_buffer(1),
+        keep_rest: append_buffer(1),
+        keep_drawn_args: buffer_of(
+            [DrawIndexedArgs { indices: 0, instances: 0, first_index: 0, base_vertex: 0, first_instance: 0 }],
+        ),
+        keep_rest_args: buffer_of(
+            [DrawIndexedArgs { indices: 0, instances: 0, first_index: 0, base_vertex: 0, first_instance: 0 }],
+        ),
+        keep_cap: 0,
+        keep_on: false,
+        keep_judging: false,
+        keep_judged: buffer_of(Vec::filled(JUDGE_WORDS, 0)),
+        keep_counts: buffer_of(Vec::filled(KEEP_COUNT_WORDS, 0)),
+        keep_polls: Vec::new(),
+        keep_last: vec4u(0, 0, 0, 0),
+        keep_reads: 0,
+        keep_sums: vec4(0.0),
+        keep_wants: vec3(0.0),
+        keep_fine: 0.0,
+        keep_shape: 0,
+        keep_key: 0,
+        keep_run: 0,
+        keep_from: 0,
+        keep_done: false,
         stat_extractions: 0,
         stat_reads: 0,
         stat_bricks: 0,
@@ -1416,6 +1576,15 @@ impl MeshBatch {
             (!self.watched || (!self.watch_short && !self.watch_capped && self.watch_read == self.watch_run))
     }
 
+    /// Whether every exact cell this batch may keep samples of is drawn from them, as far as the
+    /// counts read say (`keep_exact`): no cell was waiting for samples in a run made since its
+    /// cells, its eye or the store last changed. A mesh is settled without it (a cell that waits
+    /// is solved against the field, the same picture); what judges the kept samples' picture
+    /// waits for it.
+    pub fn kept_whole(self) -> bool {
+        !self.keep_on || self.keep_done
+    }
+
     /// A sync of this batch is about to be made, with every count read so far
     /// (`read_since_sync`): what drives a batch without a `MeshSight` says so.
     pub fn synced(mut self) {
@@ -1438,6 +1607,8 @@ impl MeshBatch {
     /// Draws nothing until synced again, and forgets what it meshed, so the next sync meshes its
     /// thing afresh whatever it is (a `Pool`'s near batch given up, then given a thing again).
     pub fn forget(mut self) {
+        self.keep_on = false
+        self.keep_shape = 0
         self.has_opaque = false
         self.has_trans = false
         self.has_exact = false
@@ -1899,6 +2070,230 @@ impl MeshBatch {
             over: 1,
         )
         self.has_exact = true
+    }
+
+    /// The frame's exact cells put to the store of kept samples (`mesh::kept`), after the
+    /// extraction and the watch have listed them: each with samples made is listed to be drawn
+    /// from them, the rest to be solved against the field as before, and as many of the rest as
+    /// the run's budget and the store's room let are sampled for the frames after. Only of a
+    /// field whose mesh is made of what it was a frame ago (`mesh_key`: a thing that moves or
+    /// changes is asked each frame as it is), not skinned or deformed, whose two samples an
+    /// invocation may take.
+    pub fn keep_exact<M: Field<Substance> + StateHash + GpuData>(mut self, scratch: mut ExtractScratch, field: M, v: View) {
+        self.finish_keep_poll()
+        var sh = Hasher::new()
+        mesh_key(field, mut sh)
+        let shape = sh.finish()
+        let stood = shape == self.keep_shape
+        self.keep_shape = shape
+        if !stood || !self.has_exact || self.cap_exact == 0 || self.is_deformed || self.is_skinned {
+            self.keep_on = false
+            return
+        }
+        let fbuf = buffer_of([field])
+        let sample_k = keep_sample.bind(
+            fields: fbuf.items(),
+            xforms: self.xforms.items(),
+            todo: scratch.kept.todo.items(),
+            todo_count: scratch.kept.todo.count(),
+            cap: KEEP_TODO,
+            first: 0,
+            heads: mut scratch.kept.heads,
+            arena: mut scratch.kept.samples,
+        )
+        let sample_w0 = kernel_work(sample_k)
+        let check_k = keep_check.bind(
+            fields: fbuf.items(),
+            xforms: self.xforms.items(),
+            todo: scratch.kept.todo.items(),
+            todo_count: scratch.kept.todo.count(),
+            cap: KEEP_TODO,
+            first: 0,
+            arena: scratch.kept.samples.items(),
+            heads: mut scratch.kept.heads,
+        )
+        let sample_w = max(sample_w0, kernel_work(check_k))
+        if sample_w > limits().lane_work {
+            self.keep_on = false
+            return
+        }
+        var kh = Hasher::new()
+        shape.state_hash(mut kh)
+        self.gen.state_hash(mut kh)
+        self.watch_run.state_hash(mut kh)
+        v.at.state_hash(mut kh)
+        v.pixel().state_hash(mut kh)
+        scratch.kept.turns.state_hash(mut kh)
+        let key = kh.finish()
+        self.keep_run = self.keep_run.wrapping_add(1)
+        if key != self.keep_key || !self.keep_on {
+            self.keep_key = key
+            self.keep_from = self.keep_run
+            self.keep_done = false
+        }
+        if self.keep_cap != self.cap_exact {
+            self.keep_drawn = append_buffer(self.cap_exact)
+            self.keep_rest = append_buffer(self.cap_exact)
+            self.keep_cap = self.cap_exact
+        }
+        label("mesh_keep")
+        scratch.keep_ready()
+        let seg_blocks = vec3u(class_blocks(0) / KEEP_SEGS, class_blocks(1) / KEEP_SEGS, class_blocks(2) / KEEP_SEGS)
+        let seg_first = scratch.kept.seg * seg_blocks
+        scratch.kept.epoch = scratch.kept.epoch.wrapping_add(1)
+        write(mut self.keep_counts, 0, Vec::filled(KEEP_COUNT_WORDS, 0))
+        self.keep_drawn.clear()
+        self.keep_rest.clear()
+        scratch.kept.todo.clear()
+        // The run's budget of sampling: as many todo entries (64 words of samples each, a
+        // workgroup an entry) as its slices hold, each slice no more than a dispatch may do.
+        let slice = min(max(lane_slice(sample_w, most: KEEP_TODO * 64) / 64, 1), KEEP_TODO)
+        let slices = scratch.watch_take(KEEP_SLICES, 1)
+        let budget = min(slices * slice, KEEP_TODO)
+        let eye = vec4(v.at, v.pixel())
+        let split_k = keep_split.bind(
+            cells: self.exact_cells.items(),
+            count: self.exact_cells.count(),
+            cap: self.cap_exact,
+            first: 0,
+            xforms: self.xforms.items(),
+            eye: eye,
+            shape: u32(shape & 4294967295),
+            epoch: scratch.kept.epoch,
+            budget: budget,
+            mask: KEEP_KEYS - 1,
+            seg_first: seg_first,
+            seg_blocks: seg_blocks,
+            table: mut scratch.kept.keys,
+            heads: mut scratch.kept.heads,
+            cur: mut scratch.kept.cur,
+            counts: mut self.keep_counts,
+            kept: mut self.keep_drawn,
+            rest: mut self.keep_rest,
+            todo: mut scratch.kept.todo,
+        )
+        let split_slice = lane_slice(kernel_work(split_k), most: self.cap_exact)
+        let split_n = min((self.cap_exact + split_slice - 1) / split_slice, SLICES_MOST)
+        scratch.watch_spend(split_n)
+        dispatch(
+            prep_slices.bind(
+                count: self.exact_cells.count(),
+                cap: self.cap_exact,
+                most: split_slice,
+                slices: split_n,
+                args: scratch.surf_args.span_mut(start: 0, count: split_n),
+            ),
+            over: split_n,
+        )
+        for k in 0..split_n {
+            dispatch(
+                keep_split.bind(
+                    cells: self.exact_cells.items(),
+                    count: self.exact_cells.count(),
+                    cap: self.cap_exact,
+                    first: k * split_slice,
+                    xforms: self.xforms.items(),
+                    eye: eye,
+                    shape: u32(shape & 4294967295),
+                    epoch: scratch.kept.epoch,
+                    budget: budget,
+                    mask: KEEP_KEYS - 1,
+                    seg_first: seg_first,
+                    seg_blocks: seg_blocks,
+                    table: mut scratch.kept.keys,
+                    heads: mut scratch.kept.heads,
+                    cur: mut scratch.kept.cur,
+                    counts: mut self.keep_counts,
+                    kept: mut self.keep_drawn,
+                    rest: mut self.keep_rest,
+                    todo: mut scratch.kept.todo,
+                ),
+                groups: scratch.surf_args.at(k),
+                most: split_slice / 64,
+            )
+        }
+        dispatch(
+            keep_args.bind(
+                kept_count: self.keep_drawn.count(),
+                rest_count: self.keep_rest.count(),
+                cap: self.keep_cap,
+                todo_count: scratch.kept.todo.count(),
+                todo_cap: KEEP_TODO,
+                most: slice,
+                slices: slices,
+                run: self.keep_run,
+                counts: mut self.keep_counts,
+                kept_args: mut self.keep_drawn_args,
+                rest_args: mut self.keep_rest_args,
+                args: scratch.kept.args.span_mut(start: 0, count: KEEP_SLICES),
+            ),
+            over: KEEP_SLICES,
+        )
+        label("mesh_keep_sample")
+        for k in 0..slices {
+            dispatch(
+                keep_sample.bind(
+                    fields: fbuf.items(),
+                    xforms: self.xforms.items(),
+                    todo: scratch.kept.todo.items(),
+                    todo_count: scratch.kept.todo.count(),
+                    cap: KEEP_TODO,
+                    first: k * slice,
+                    heads: mut scratch.kept.heads,
+                    arena: mut scratch.kept.samples,
+                ),
+                groups: scratch.kept.args.at(k),
+                most: slice,
+            )
+        }
+        // Each block made held to its field, and its interpolant's steepness taken.
+        for k in 0..slices {
+            dispatch(
+                keep_check.bind(
+                    fields: fbuf.items(),
+                    xforms: self.xforms.items(),
+                    todo: scratch.kept.todo.items(),
+                    todo_count: scratch.kept.todo.count(),
+                    cap: KEEP_TODO,
+                    first: k * slice,
+                    arena: scratch.kept.samples.items(),
+                    heads: mut scratch.kept.heads,
+                ),
+                groups: scratch.kept.args.at(k),
+                most: slice,
+            )
+        }
+        self.keep_on = true
+        if self.keep_polls.len() < KEEP_READS {
+            self.keep_polls.push(read_settled(self.keep_counts.items()))
+        }
+    }
+
+    /// Reads the store's runs' counts the GPU has (`keep_exact`), oldest first: a run since the
+    /// split last changed that left no cell waiting for samples is the batch's kept cells whole.
+    fn finish_keep_poll(mut self) {
+        var i: u32 = 0
+        while i < self.keep_polls.len() {
+            match self.keep_polls[i].poll() {
+                Some(Ok(c)) => {
+                    let _ = self.keep_polls.remove(i)
+                    self.keep_last = vec4u(c[KEEP_KEPT], c[KEEP_COARSE], c[KEEP_PENDING], c[KEEP_FULL])
+                    self.keep_reads += 1
+                    self.keep_wants = self.keep_wants + vec3(f32(c[KEEP_WANT]), f32(c[KEEP_WANT + 1]), f32(c[KEEP_WANT + 2]))
+                    self.keep_fine += f32(c[KEEP_FINE])
+                    self.keep_sums = self.keep_sums + vec4(f32(c[KEEP_KEPT]), f32(c[KEEP_COARSE]), f32(c[KEEP_PENDING]), f32(c[KEEP_FULL]))
+                    if c[KEEP_RUN].wrapping_sub(self.keep_from) < 2147483648 {
+                        self.keep_done = c[KEEP_PENDING] == 0
+                    }
+                },
+                Some(Err(_)) => {
+                    let _ = self.keep_polls.remove(i)
+                },
+                None => {
+                    i += 1
+                },
+            }
+        }
     }
 
     /// The slices a watch's list of at most `cap` takes, of `slice` each: as many as the last

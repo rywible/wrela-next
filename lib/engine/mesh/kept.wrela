@@ -1,0 +1,762 @@
+// A cell's kept samples: the middle tier between a mesh a certificate holds and a pixel's ray
+// solved against the author's field every frame (docs/plans/build-time-engine-4d.md, revision 6).
+//
+// An exact cell (`grid::ExactCell`) is a cell the mesh is not proven to cover. Its box is drawn
+// and each pixel's ray solved in it. Solved against the field, a step costs the field's work (a
+// carved leg's distance 3,992 units) at every pixel of every frame, for an answer that was true
+// the frame before. Here the field is asked once a cell instead: on a lattice of the cell
+// (`class_cells` each way, no coarser than `SAMPLE_PX` pixels for the eye that asks), its
+// distances kept in a block of the store for as long as the store holds them, and the pixels'
+// rays are solved against the samples' trilinear interpolant by the same solver
+// (`proof::solve_ray_lipschitz_grad`), in one kernel for every kind (`shade::kept_box_hit_fs`).
+//
+// What holds the picture (the argument; `judge::kept` and the hole audit are what measure it):
+// with the field's steepness at most `L` over a cell and samples `s` apart, the eight samples
+// round a point `x` are each within `sqrt(3) s` of it, so where `f(x) > sqrt(3) L s` all eight
+// are positive and where `f(x) < -sqrt(3) L s` all are negative, and the interpolant, a mean of
+// them, has the field's sign. A ray's verdict from the samples is the field's wherever the ray
+// goes that deep into matter or stays that clear of it; the two differ only in a band of that
+// width about the surface.
+//
+// That band is the argument's worst case, and matter thinner than it may be missed whatever a
+// field's steepness: a crest or a sheet between two samples. So a block is also held to its
+// field where it was made, while the field is at hand (`keep_check`): at the middle of each of
+// its lattice's cells, the point furthest from every sample, how far the interpolant stands
+// from the field is taken wherever either is near the surface, and the greatest is kept with
+// the block (`HEAD_ERR`). An eye draws a cell from a block only where that is within
+// `KEEP_ERR_PX` of its pixel there; else the cell is sent to the next class, of half the
+// interval, and at the last class back to the field. The same pass takes the interpolant's own steepness from its samples (`HEAD_SLOPE`),
+// which is what its solver steps by, so an `Empty` is a proof of the samples as kept.
+//
+// A cell whose samples are not made yet (the frame's budget of them was spent, or it was first
+// listed this frame), one too coarse for the eye (more than `class_cells(KEEP_CLASSES - 1)`
+// samples across at `SAMPLE_PX`), one whose samples do not hold its field at any class, and one
+// the store has no room for are drawn as before, their rays solved against the field: slower,
+// never wrong.
+//
+// The store. A class's blocks are all of one size, so each class has its own run of blocks and
+// of the arena, cut in `KEEP_SEGS` segments taken in turn: a claim takes the next block of its
+// class's segment, and when that fills the segment after it is emptied and taken up
+// (`keep_retire`), so the blocks let go are the oldest claimed, whatever was drawn since. A cell
+// still listed whose block went is sampled again as one new to the store is.
+
+use matter::substance::Substance
+use mesh::grid::ExactCell
+use mesh::pool::pool_hash_mix
+use mesh::shade::rigid_inv_point
+use std::field::{Field, Live, Rigid}
+use std::gpu::{
+    Append, AppendBuffer, Atomics, DispatchArgs, DrawIndexedArgs, GlobalId, GpuBuffer, One, Slots,
+    append_buffer, buffer, buffer_of,
+}
+use std::io::Pending
+
+/// The widest a cell's samples stand apart, in pixels of the eye that asks for them. The band in
+/// which a ray's verdict may differ from the field's is `sqrt(3) L` times it (1.2 px at a
+/// steepness of 1); the interpolant's error on a smooth surface is of its square over the
+/// surface's radius.
+pub const SAMPLE_PX: f32 = 0.7
+
+/// The sizes of block: `class_cells` samples' intervals across a cell.
+pub const KEEP_CLASSES: u32 = 3
+
+/// How far a kept sample's distance is told, in samples' intervals: a distance past it is kept
+/// as it. A ray far from the surface steps by this much at most, and one near it reads its
+/// distance to a 127th of this (`pack_sample`).
+pub const RANGE_SAMPLES: f32 = 4.0
+
+/// The most a block's interpolant may stand off its field at the middles of its lattice's cells,
+/// near the surface (`HEAD_ERR`), in pixels of the eye that draws from it: a third of a hole's
+/// reach (`dc::HOLE_REACH_PX`).
+pub const KEEP_ERR_PX: f32 = 0.125
+
+/// The words of a block's head (`HEAD_*`).
+pub const HEAD_WORDS: u32 = 16
+/// Its cell's low corner (three `f32`s' bits) and width.
+pub const HEAD_LO: u32 = 0
+pub const HEAD_H: u32 = 3
+pub const HEAD_CLASS: u32 = 4
+/// Where its samples begin in the arena.
+pub const HEAD_OFF: u32 = 5
+/// The store's run it was claimed in: its samples are made by that run's end.
+pub const HEAD_BORN: u32 = 6
+/// What its field's mesh is made of (`extract::mesh_key`, 32 bits of it).
+pub const HEAD_MADE: u32 = 7
+/// The parts of the field live in its cell.
+pub const HEAD_LIVE: u32 = 8
+/// The field's steepness over the cell (`f32` bits; 0 until its samples are made, and where the
+/// field states none: such a block is never drawn).
+pub const HEAD_LIP: u32 = 12
+/// The interpolant's own steepness, the greatest over its lattice's cells (`f32` bits, no less
+/// than 1: `keep_check`).
+pub const HEAD_SLOPE: u32 = 13
+/// The furthest the interpolant stands from the field at the middles of its lattice's cells,
+/// where either is within an interval of the surface, in metres (`f32` bits: `keep_check`).
+pub const HEAD_ERR: u32 = 14
+
+/// A batch's counts of a run (`MeshBatch::keep_counts`): its exact cells drawn from kept
+/// samples; too coarse for the eye to keep; waiting for samples (claimed this run, or past the
+/// run's budget); refused for want of room in the store; the todo entries claimed; cells whose
+/// key another cell holds; the run's number; cells sampled whose field states no steepness over
+/// them; the cells that wanted each class of block (`KEEP_CLASSES` words); and cells whose
+/// samples did not hold their field at the finest class.
+pub const KEEP_KEPT: u32 = 0
+pub const KEEP_COARSE: u32 = 1
+pub const KEEP_PENDING: u32 = 2
+pub const KEEP_FULL: u32 = 3
+pub const KEEP_CLAIMED: u32 = 4
+pub const KEEP_COLLIDE: u32 = 5
+pub const KEEP_RUN: u32 = 6
+pub const KEEP_UNBOUND: u32 = 7
+pub const KEEP_WANT: u32 = 8
+pub const KEEP_FINE: u32 = 11
+pub const KEEP_COUNT_WORDS: u32 = 12
+
+/// A frame's tallies of a batch's kept cells judged (`shade::kept_box_judge_fs`: each pixel's
+/// ray solved against its samples and against the field): the pixels solved; those both hit;
+/// those the samples hit and the field calls empty, and the reverse; and of the samples' hits,
+/// how far each stands from the field's surface (the field's distance at the hit, in 64ths of
+/// the pixel's width there: summed, each no more than `JUDGE_PX_MOST` px; the greatest; and how
+/// many are over a hole's reach, `dc::HOLE_REACH_PX`) and the angle of its normal to the
+/// field's at the same point, in 256ths of a radian (summed; the greatest).
+pub const JUDGE_SOLVED: u32 = 0
+pub const JUDGE_BOTH: u32 = 1
+pub const JUDGE_KEPT_ONLY: u32 = 2
+pub const JUDGE_FIELD_ONLY: u32 = 3
+pub const JUDGE_OFF_SUM: u32 = 4
+pub const JUDGE_OFF_MOST: u32 = 5
+pub const JUDGE_OFF_OVER: u32 = 6
+pub const JUDGE_NORMAL_SUM: u32 = 7
+pub const JUDGE_NORMAL_MOST: u32 = 8
+pub const JUDGE_WORDS: u32 = 9
+pub const JUDGE_PX_MOST: f32 = 8.0
+
+/// The store's cursors (`KeptStore::cur`): the blocks each class's segment has given
+/// (`KEEP_CLASSES` words), and how many times each class's segments have been taken in turn
+/// (`CUR_TURNS`, written with a turn: a read of the cursors says which turn's they are).
+pub const CUR_TURNS: u32 = 4
+pub const CUR_WORDS: u32 = 8
+
+/// The segments a class's blocks are cut in. One is being filled, and the rest hold what was
+/// claimed before it.
+pub const KEEP_SEGS: u32 = 4
+/// The frames a segment's blocks are kept at least, from when it was taken up: half a second at
+/// 60 frames a second. A class whose cells outgrow its blocks leaves the cells past them to the
+/// field until its oldest segment is that old, where letting a segment go as soon as the one
+/// being filled was full sampled its cells again each few frames (SCENE 13's tour: 36 segments
+/// let go in 240 frames, 1.9 ms a frame of sampling).
+pub const KEEP_AGE_FRAMES: u32 = 30
+/// The blocks of each class (`class_blocks`): 16 MiB, 46 MiB and 154 MiB of samples, and 12 MiB
+/// of heads. Sized by what SCENE 13's tour lists a frame at 1080p (22, 21 and 14 thousand cells
+/// of the three classes), three times over for the segments and for what an eye's move leaves
+/// behind it. The largest blocks are what cells one to two levels coarser than the pixel rule
+/// take (`rings::coarse_pixels`): a cut at the rule wants the first class alone.
+const BLOCKS_0: u32 = 131072
+const BLOCKS_1: u32 = 65536
+const BLOCKS_2: u32 = 32768
+/// Every class's blocks, and their words of the arena.
+pub const KEEP_BLOCKS: u32 = 229376
+pub const KEEP_SAMPLE_WORDS: u32 = 56459264
+/// The store's table's entries (a key and a block, two words each): 4 MiB.
+pub const KEEP_KEYS: u32 = 524288
+/// How far a key is looked for from its first place.
+const KEEP_PROBES: u32 = 12
+/// The most todo entries (64 words of samples each) a run may claim, and the slices of sampling
+/// a batch's run may dispatch, each no more than a dispatch may do (`dc::lane_slice`). SCENE 13's
+/// tour at 1080p on the M4, its span: 43.5 ms at two slices, 45.2 at four, and 49.0 and 52.1 with
+/// a quarter and a sixteenth of two (a cell not sampled is solved against the field each frame
+/// it waits, which costs more than its samples).
+pub const KEEP_TODO: u32 = 65536
+pub const KEEP_SLICES: u32 = 2
+
+/// The todo entries the largest block takes (`class_words(KEEP_CLASSES - 1)` in 64s).
+const ENTRIES_MOST: u32 = 20
+/// The most cells of a block's lattice one lane of `keep_check` takes (the largest class's
+/// 4,096 among its 1,280 lanes).
+const CHECK_EACH: u32 = 4
+
+/// A key no cell has: where a retired block's was.
+const RETIRED: u32 = 4294967295
+const PENDING: u32 = 4294967295
+const COLLIDE: u32 = 4294967294
+
+/// A block's lattice: its samples' intervals across the cell.
+pub fn class_cells(c: u32) -> u32 {
+    u32(4) << c
+}
+
+/// The words a block of class `c` takes: four samples a word.
+pub fn class_words(c: u32) -> u32 {
+    let m = class_cells(c) + 1
+    (m * m * m + 3) / 4
+}
+
+/// The blocks of class `c`.
+pub fn class_blocks(c: u32) -> u32 {
+    if c == 0 { BLOCKS_0 } else if c == 1 { BLOCKS_1 } else { BLOCKS_2 }
+}
+
+/// Where class `c`'s blocks begin among the blocks, and its samples in the arena.
+pub fn class_base(c: u32) -> (u32, u32) {
+    var block: u32 = 0
+    var word: u32 = 0
+    for k in 0..KEEP_CLASSES {
+        if k < c {
+            block += class_blocks(k)
+            word += class_blocks(k) * class_words(k)
+        }
+    }
+    (block, word)
+}
+
+/// The class a cell `h` wide wants where a pixel is `px` wide: the coarsest whose samples stand
+/// no further apart than `SAMPLE_PX` pixels, or `KEEP_CLASSES` where none does.
+pub fn class_for(h: f32, px: f32) -> u32 {
+    let need = h / (SAMPLE_PX * px)
+    if !(need <= f32(class_cells(KEEP_CLASSES - 1))) {
+        return KEEP_CLASSES
+    }
+    var c: u32 = 0
+    for k in 0..KEEP_CLASSES {
+        if f32(class_cells(k)) < need {
+            c = k + 1
+        }
+    }
+    c
+}
+
+/// A cell's key at a class, of a field's shape: never 0 and never `RETIRED`.
+fn keep_key(lo: vec3, h: f32, cls: u32, shape: u32) -> u32 {
+    let a = pool_hash_mix(vec4u(bitcast_u32(lo.x), bitcast_u32(lo.y), bitcast_u32(lo.z), bitcast_u32(h)))
+    let k = pool_hash_mix(vec4u(a, cls, shape, 2654435761))
+    if k == 0 || k == RETIRED { 1 } else { k }
+}
+
+/// Whether block `block`'s head is of this cell, class and shape.
+fn head_is(heads: mut Atomics<u32>, block: u32, lo: vec3, h: f32, cls: u32, shape: u32) -> bool {
+    let b = block * HEAD_WORDS
+    heads.load(i: b + HEAD_LO) == bitcast_u32(lo.x) &&
+        heads.load(i: b + HEAD_LO + 1) == bitcast_u32(lo.y) &&
+        heads.load(i: b + HEAD_LO + 2) == bitcast_u32(lo.z) &&
+        heads.load(i: b + HEAD_H) == bitcast_u32(h) &&
+        heads.load(i: b + HEAD_CLASS) == cls &&
+        heads.load(i: b + HEAD_MADE) == shape
+}
+
+/// The block a key has, less one: 0 for none, `PENDING` for one being claimed, `COLLIDE` for a
+/// key another cell holds.
+fn keep_find(
+    table: mut Atomics<u32>,
+    heads: mut Atomics<u32>,
+    mask: u32,
+    key: u32,
+    lo: vec3,
+    h: f32,
+    cls: u32,
+    shape: u32,
+) -> u32 {
+    var at = key & mask
+    for _step in 0..KEEP_PROBES {
+        let k = table.load(i: 2 * at)
+        if k == 0 {
+            return 0
+        }
+        if k == key {
+            let b1 = table.load(i: 2 * at + 1)
+            if b1 == 0 {
+                return PENDING
+            }
+            if head_is(mut heads, b1 - 1, lo, h, cls, shape) {
+                return b1
+            }
+            return COLLIDE
+        }
+        at = (at + 1) & mask
+    }
+    0
+}
+
+/// A component of `v` by its number.
+fn of_class(v: vec3u, c: u32) -> u32 {
+    if c == 0 { v.x } else if c == 1 { v.y } else { v.z }
+}
+
+/// Each exact cell of a batch's frame (`cells`, the extraction's and the watch's) put to the
+/// store: one with samples made (a block of the class its eye wants, or a finer) is listed to be
+/// drawn from them (`kept`: the cell, its block in `live.words.x`); every other is listed to be
+/// solved against the field (`rest`). A cell the store may keep and has no block for claims one
+/// (the next of its class's segment, `seg_first` and `seg_blocks` a class; its place in the
+/// table; its head; and `todo` entries of 64 words each for this run's sampling) while the
+/// run's budget of entries (`budget`) and the segment's room last. `eye` is the eye's place and
+/// its pixel's width a metre out.
+@compute(64)
+pub(package) fn keep_split(
+    cells: [ExactCell],
+    count: [u32],
+    cap: u32,
+    first: u32,
+    xforms: [Rigid],
+    eye: vec4,
+    shape: u32,
+    epoch: u32,
+    budget: u32,
+    mask: u32,
+    seg_first: vec3u,
+    seg_blocks: vec3u,
+    table: mut Atomics<u32>,
+    heads: mut Atomics<u32>,
+    cur: mut Atomics<u32>,
+    counts: mut Atomics<u32>,
+    kept: mut Append<ExactCell>,
+    rest: mut Append<ExactCell>,
+    todo: mut Append<u32>,
+    id: GlobalId,
+) {
+    let i = first + id.x
+    if i >= min(count[0], cap) {
+        return
+    }
+    let c = cells[i]
+    let at = rigid_inv_point(xforms[0], eye.xyz)
+    let away = length(max(max(c.lo - at, at - (c.lo + vec3(c.h))), vec3(0.0)))
+    let want = class_for(c.h, max(away, 0.004) * eye.w)
+    if want >= KEEP_CLASSES {
+        let _ = rest.push(c)
+        let _ = counts.add(i: KEEP_COARSE, value: 1)
+        return
+    }
+    let _ = counts.add(i: KEEP_WANT + want, value: 1)
+    // The class to claim where no block serves: the eye's, or the one past the finest whose
+    // samples stand further from the field than this eye allows (`HEAD_ERR`, `KEEP_ERR_PX`).
+    let xf = xforms[0]
+    let sc = if xf.meta.y == 0.0 { 1.0 } else { max(xf.scale_factor(), 1.0e-6) }
+    let allowed = KEEP_ERR_PX * max(away, 0.004) * sc * eye.w
+    var claim = want
+    for cls in 0..KEEP_CLASSES {
+        if cls < want {
+            continue
+        }
+        let found = keep_find(mut table, mut heads, mask, keep_key(c.lo, c.h, cls, shape), c.lo, c.h, cls, shape)
+        if found == COLLIDE {
+            let _ = rest.push(c)
+            let _ = counts.add(i: KEEP_COLLIDE, value: 1)
+            return
+        }
+        if found == PENDING {
+            let _ = rest.push(c)
+            let _ = counts.add(i: KEEP_PENDING, value: 1)
+            return
+        }
+        if found != 0 {
+            let hb = (found - 1) * HEAD_WORDS
+            if heads.load(i: hb + HEAD_BORN) == epoch {
+                let _ = rest.push(c)
+                let _ = counts.add(i: KEEP_PENDING, value: 1)
+            } else if heads.load(i: hb + HEAD_LIP) == 0 {
+                // Sampled, and its field stated no steepness over it: never drawn from samples.
+                let _ = rest.push(c)
+                let _ = counts.add(i: KEEP_UNBOUND, value: 1)
+            } else if bitcast_f32(heads.load(i: hb + HEAD_ERR)) > allowed {
+                claim = cls + 1
+                continue
+            } else {
+                let _ = kept.push(ExactCell { lo: c.lo, h: c.h, live: Live { words: vec4u(found - 1, 0, 0, 0) } })
+                let _ = counts.add(i: KEEP_KEPT, value: 1)
+            }
+            return
+        }
+    }
+    // No block: this frame the field answers, and a block is claimed for the frames after.
+    let _ = rest.push(c)
+    if claim >= KEEP_CLASSES {
+        let _ = counts.add(i: KEEP_FINE, value: 1)
+        return
+    }
+    let words = class_words(claim)
+    let entries = (words + 63) / 64
+    let room = of_class(seg_blocks, claim)
+    // (The segment's room before the run's budget: a cell refused for room spends none of it.)
+    if cur.load(i: claim) >= room {
+        let _ = counts.add(i: KEEP_FULL, value: 1)
+        return
+    }
+    if counts.add(i: KEEP_CLAIMED, value: entries) + entries > budget {
+        let _ = counts.add(i: KEEP_PENDING, value: 1)
+        return
+    }
+    let nth = cur.add(i: claim, value: 1)
+    if nth >= room {
+        let _ = counts.add(i: KEEP_FULL, value: 1)
+        return
+    }
+    let (class_block, class_word) = class_base(claim)
+    let local = of_class(seg_first, claim) + nth
+    let block = class_block + local
+    let off = class_word + local * words
+    let key = keep_key(c.lo, c.h, claim, shape)
+    var slot = key & mask
+    var mine = false
+    for _step in 0..KEEP_PROBES {
+        // (One step of compare and swap, which the compiler can bound: where it fails for no
+        // reason the cell waits a run, as one past the budget does. A retired block's place is
+        // taken as an empty one is.)
+        let seen = table.load(i: 2 * slot)
+        if seen == 0 || seen == RETIRED {
+            let (_, won) = table.compare_exchange_weak(i: 2 * slot, expected: seen, new: key)
+            if won {
+                mine = true
+            }
+            break
+        }
+        if seen == key {
+            break
+        }
+        slot = (slot + 1) & mask
+    }
+    if !mine {
+        let _ = counts.add(i: KEEP_PENDING, value: 1)
+        return
+    }
+    let hb = block * HEAD_WORDS
+    heads.store(i: hb + HEAD_BORN, value: epoch)
+    heads.store(i: hb + HEAD_LIP, value: 0)
+    heads.store(i: hb + HEAD_SLOPE, value: bitcast_u32(1.0))
+    heads.store(i: hb + HEAD_ERR, value: 0)
+    heads.store(i: hb + HEAD_LO, value: bitcast_u32(c.lo.x))
+    heads.store(i: hb + HEAD_LO + 1, value: bitcast_u32(c.lo.y))
+    heads.store(i: hb + HEAD_LO + 2, value: bitcast_u32(c.lo.z))
+    heads.store(i: hb + HEAD_H, value: bitcast_u32(c.h))
+    heads.store(i: hb + HEAD_CLASS, value: claim)
+    heads.store(i: hb + HEAD_OFF, value: off)
+    heads.store(i: hb + HEAD_MADE, value: shape)
+    heads.store(i: hb + HEAD_LIVE, value: c.live.words.x)
+    heads.store(i: hb + HEAD_LIVE + 1, value: c.live.words.y)
+    heads.store(i: hb + HEAD_LIVE + 2, value: c.live.words.z)
+    heads.store(i: hb + HEAD_LIVE + 3, value: c.live.words.w)
+    table.store(i: 2 * slot + 1, value: block + 1)
+    for e in 0..ENTRIES_MOST {
+        if e < entries {
+            let _ = todo.push(block | (e << 20))
+        }
+    }
+    let _ = counts.add(i: KEEP_PENDING, value: 1)
+}
+
+/// After a run's `keep_split`: the two lists' draws, the sampling slices' sizes (`slices` of
+/// `most` todo entries each, a workgroup an entry) and the run's number beside its counts.
+@compute(64)
+pub(package) fn keep_args(
+    kept_count: [u32],
+    rest_count: [u32],
+    cap: u32,
+    todo_count: [u32],
+    todo_cap: u32,
+    most: u32,
+    slices: u32,
+    run: u32,
+    counts: mut Atomics<u32>,
+    kept_args: mut One<DrawIndexedArgs>,
+    rest_args: mut One<DrawIndexedArgs>,
+    args: mut Slots<DispatchArgs>,
+    id: GlobalId,
+) {
+    if id.x >= max(slices, 1) {
+        return
+    }
+    let n = min(todo_count[0], todo_cap)
+    let from = id.x * most
+    args[id] = DispatchArgs { x: if id.x < slices && n > from { min(n - from, most) } else { 0 }, y: 1, z: 1 }
+    let k = min(kept_count[0], cap)
+    let r = min(rest_count[0], cap)
+    kept_args.set(id, DrawIndexedArgs {
+        indices: if k > 0 { 36 } else { 0 },
+        instances: k,
+        first_index: 0,
+        base_vertex: 0,
+        first_instance: 0,
+    })
+    rest_args.set(id, DrawIndexedArgs {
+        indices: if r > 0 { 36 } else { 0 },
+        instances: r,
+        first_index: 0,
+        base_vertex: 0,
+        first_instance: 0,
+    })
+    if id.x == 0 {
+        counts.store(i: KEEP_RUN, value: run)
+    }
+}
+
+/// How a sample's distance is kept, in 8 bits: its sign, and its size over `range` in 127ths,
+/// rounded toward the surface (a kept distance is never further from it than the field's), a
+/// distance past `range` kept as `range`.
+pub fn pack_sample(d: f32, range: f32) -> u32 {
+    let size = u32(clamp(floor(min(abs(d) / range, 1.0) * 127.0), 0.0, 127.0))
+    if d < 0.0 { size } else { size | 128 }
+}
+
+/// The distance `pack_sample` kept, over its range.
+pub fn sample_of(bits: u32) -> f32 {
+    let size = f32(bits & 127) * (1.0 / 127.0)
+    if (bits & 128) == 0 { -size } else { size }
+}
+
+/// One word of a block's samples (four of them) asked of the field: entry `first + id.x / 64` of
+/// `todo`, its word `id.x % 64`. The block's first word's lane also states the field's steepness
+/// over the cell, as the exact cell's solver takes it (`shade::exact_box_hit_fs`), which makes
+/// the block one that may be drawn. Not strict: a sample is this GPU's own, read by its own
+/// frames, and no other machine's bits are held to it.
+@compute(64)
+pub(package) fn keep_sample<M: Field<Substance>>(
+    fields: [M],
+    xforms: [Rigid],
+    todo: [u32],
+    todo_count: [u32],
+    cap: u32,
+    first: u32,
+    heads: mut Atomics<u32>,
+    arena: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let e = first + id.x / 64
+    if e >= min(todo_count[0], cap) {
+        return
+    }
+    let entry = todo[e]
+    let hb = (entry & 1048575) * HEAD_WORDS
+    let n = class_cells(heads.load(i: hb + HEAD_CLASS))
+    let m = n + 1
+    let total = m * m * m
+    let w = (entry >> 20) * 64 + (id.x % 64)
+    if 4 * w >= total {
+        return
+    }
+    let lo = vec3(
+        bitcast_f32(heads.load(i: hb + HEAD_LO)),
+        bitcast_f32(heads.load(i: hb + HEAD_LO + 1)),
+        bitcast_f32(heads.load(i: hb + HEAD_LO + 2)),
+    )
+    let h = bitcast_f32(heads.load(i: hb + HEAD_H))
+    let live = Live {
+        words: vec4u(
+            heads.load(i: hb + HEAD_LIVE),
+            heads.load(i: hb + HEAD_LIVE + 1),
+            heads.load(i: hb + HEAD_LIVE + 2),
+            heads.load(i: hb + HEAD_LIVE + 3),
+        ),
+    }
+    let xf = xforms[0]
+    let sc = if xf.meta.y == 0.0 { 1.0 } else { max(xf.scale_factor(), 1.0e-6) }
+    let step = h / f32(n)
+    let range = kept_range(n, h, sc)
+    let f = fields[0]
+    var word: u32 = 0
+    for k in 0..4 {
+        let idx = 4 * w + k
+        if idx < total {
+            let lp = lo + vec3(f32(idx % m), f32((idx / m) % m), f32(idx / (m * m))) * step
+            word = word | (pack_sample(f.distance_live(xf.apply_point(lp), live), range) << (8 * k))
+        }
+    }
+    arena.store(i: heads.load(i: hb + HEAD_OFF) + w, value: word)
+    if w == 0 {
+        let facts = f.field_facts()
+        let by_reach = f.lipschitz(1.7320508 * h * sc)
+        let lip = if facts.lip > 0.0 && facts.lip < 1.0e12 { min(facts.lip, by_reach) } else { by_reach }
+        heads.store(i: hb + HEAD_LIP, value: if lip > 0.0 && lip < 1.0e12 { bitcast_u32(max(lip, 1.0)) } else { 0 })
+    }
+}
+
+/// Sample `idx` of the block whose words begin at `off`, over its range.
+fn sample_at(arena: [u32], off: u32, idx: u32) -> f32 {
+    sample_of((arena[off + idx / 4] >> (8 * (idx & 3))) & 255)
+}
+
+/// The trilinear mean of a lattice's eight samples round `u` (in intervals from its low corner,
+/// held to the lattice), `n` intervals each way, sample `i` given by `at`.
+pub fn lattice_mean(at: fn(u32) -> f32, n: u32, u: vec3) -> f32 {
+    let nf = f32(n)
+    let p = clamp(u, vec3(0.0), vec3(nf))
+    let cell = min(floor(p), vec3(nf - 1.0))
+    let t = p - cell
+    let m = n + 1
+    let base = u32(cell.x) + m * (u32(cell.y) + m * u32(cell.z))
+    let c00 = mix(at(base), at(base + 1), t.x)
+    let c10 = mix(at(base + m), at(base + m + 1), t.x)
+    let c01 = mix(at(base + m * m), at(base + m * m + 1), t.x)
+    let c11 = mix(at(base + m * m + m), at(base + m * m + m + 1), t.x)
+    mix(mix(c00, c10, t.y), mix(c01, c11, t.y), t.z)
+}
+
+/// The kept samples' distance at `lp`, a point in the cell's own frame (held to the cell): the
+/// trilinear interpolant of the block's `n` intervals across the cell `[lo, lo + h]`, its
+/// samples kept over `range` (`kept_range`).
+pub(package) fn kept_distance(arena: [u32], off: u32, n: u32, lo: vec3, h: f32, range: f32, lp: vec3) -> f32 {
+    lattice_mean(|i: u32| sample_at(arena, off, i), n, (lp - lo) * (f32(n) / h)) * range
+}
+
+/// The range a block's samples are kept over: `RANGE_SAMPLES` of its intervals, in the world's
+/// metres (`sc` the scale of the cell's frame).
+pub fn kept_range(n: u32, h: f32, sc: f32) -> f32 {
+    RANGE_SAMPLES * (h / f32(n)) * sc
+}
+
+/// A bound on the steepness of a lattice's interpolant over the cell of it at `base` (sample
+/// `i` given by `at`, in units of the samples' range; `m` samples each way): each of its three
+/// slopes is a mean of the four differences along its edges that way, so no greater than the
+/// greatest of them, and the bound is the three greatest's length, in ranges an interval.
+pub fn lattice_slope(at: fn(u32) -> f32, m: u32, base: u32) -> f32 {
+    var most = vec3(0.0)
+    for k in 0..4 {
+        let a = k & 1
+        let b = k >> 1
+        most.x = max(most.x, abs(at(base + 1 + m * a + m * m * b) - at(base + m * a + m * m * b)))
+        most.y = max(most.y, abs(at(base + m + a + m * m * b) - at(base + a + m * m * b)))
+        most.z = max(most.z, abs(at(base + m * m + a + m * b) - at(base + a + m * b)))
+    }
+    length(most)
+}
+
+/// After a run's `keep_sample`: a block held to its field, and its interpolant's steepness
+/// taken. Entry `first + id.x / 64` of `todo` and its lane `id.x % 64` take a few of the block's
+/// lattice's cells (`n³` of them shared among the block's lanes): of each, the interpolant's
+/// steepness over it (`lattice_slope`, the block's greatest kept in `HEAD_SLOPE`), and the field
+/// at its middle against the interpolant there: where either is within an interval of the
+/// surface, how far the two stand apart, the block's greatest kept in `HEAD_ERR`. Not strict, as
+/// `keep_sample` is not.
+@compute(64)
+pub(package) fn keep_check<M: Field<Substance>>(
+    fields: [M],
+    xforms: [Rigid],
+    todo: [u32],
+    todo_count: [u32],
+    cap: u32,
+    first: u32,
+    arena: [u32],
+    heads: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let e = first + id.x / 64
+    if e >= min(todo_count[0], cap) {
+        return
+    }
+    let entry = todo[e]
+    let hb = (entry & 1048575) * HEAD_WORDS
+    let cls = heads.load(i: hb + HEAD_CLASS)
+    let n = class_cells(cls)
+    let m = n + 1
+    let cells = n * n * n
+    let lanes = ((class_words(cls) + 63) / 64) * 64
+    let each = (cells + lanes - 1) / lanes
+    let lane = (entry >> 20) * 64 + (id.x % 64)
+    let lo = vec3(
+        bitcast_f32(heads.load(i: hb + HEAD_LO)),
+        bitcast_f32(heads.load(i: hb + HEAD_LO + 1)),
+        bitcast_f32(heads.load(i: hb + HEAD_LO + 2)),
+    )
+    let h = bitcast_f32(heads.load(i: hb + HEAD_H))
+    let live = Live {
+        words: vec4u(
+            heads.load(i: hb + HEAD_LIVE),
+            heads.load(i: hb + HEAD_LIVE + 1),
+            heads.load(i: hb + HEAD_LIVE + 2),
+            heads.load(i: hb + HEAD_LIVE + 3),
+        ),
+    }
+    let off = heads.load(i: hb + HEAD_OFF)
+    let xf = xforms[0]
+    let sc = if xf.meta.y == 0.0 { 1.0 } else { max(xf.scale_factor(), 1.0e-6) }
+    let step = h / f32(n)
+    let range = kept_range(n, h, sc)
+    let near = step * sc
+    let f = fields[0]
+    var slope = 0.0
+    var apart = 0.0
+    for k in 0..CHECK_EACH {
+        let cell = lane * each + k
+        if k < each && cell < cells {
+            let cx = cell % n
+            let cy = (cell / n) % n
+            let cz = cell / (n * n)
+            let base = cx + m * (cy + m * cz)
+            slope = max(slope, lattice_slope(|i: u32| sample_at(arena, off, i), m, base))
+            let mid = lo + (vec3(f32(cx), f32(cy), f32(cz)) + vec3(0.5)) * step
+            let kept = kept_distance(arena, off, n, lo, h, range, mid)
+            let told = clamp(f.distance_live(xf.apply_point(mid), live), -range, range)
+            if min(abs(kept), abs(told)) < near {
+                apart = max(apart, abs(kept - told))
+            }
+        }
+    }
+    // (In ranges an interval; the range is `RANGE_SAMPLES` intervals, so in metres a metre.)
+    let _ = heads.max(i: hb + HEAD_SLOPE, value: bitcast_u32(max(slope * RANGE_SAMPLES, 1.0)))
+    // (A positive `f32`'s bits order as it does.)
+    let _ = heads.max(i: hb + HEAD_ERR, value: bitcast_u32(apart))
+}
+
+/// Empties the store's table.
+@compute(64)
+pub(package) fn keep_empty(table: mut Slots<u32>, id: GlobalId) {
+    table[id] = 0
+}
+
+/// Retires the blocks `from` to `to`: each of the table's entries that names one is left as a
+/// place a key was (`RETIRED`: a search goes on past it, a claim may take it).
+@compute(64)
+pub(package) fn keep_retire(entries: u32, from: u32, to: u32, table: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= entries {
+        return
+    }
+    let b1 = table.load(i: 2 * id.x + 1)
+    if b1 > from && b1 <= to {
+        table.store(i: 2 * id.x, value: RETIRED)
+        table.store(i: 2 * id.x + 1, value: 0)
+    }
+}
+
+/// The store of kept samples, one for every batch of a sight (`ExtractScratch::kept`): the
+/// table of keys, the blocks' heads, the arena of samples, the cursors, a run's todo list and
+/// its sampling slices' sizes.
+pub struct KeptStore {
+    pub(package) keys: GpuBuffer<u32>,
+    pub(package) heads: GpuBuffer<u32>,
+    pub(package) samples: GpuBuffer<u32>,
+    pub(package) cur: GpuBuffer<u32>,
+    pub(package) todo: AppendBuffer<u32>,
+    pub(package) args: GpuBuffer<DispatchArgs>,
+    /// The run's number: each batch's run its own, so a block claimed in one is made by the next.
+    pub(package) epoch: u32,
+    /// The segment each class fills, how many times each class has taken up a segment, and the
+    /// classes whose next is to be taken up before the store's next use (`ExtractScratch::
+    /// begin_frame`, from the cursors read).
+    pub(package) seg: vec3u,
+    pub(package) turns: vec3u,
+    pub(package) turn_due: vec3u,
+    pub(package) cur_polls: Vec<Pending<u32>>,
+    /// The frames begun, and the frame each class's each segment was taken up at (`KEEP_SEGS` a
+    /// class; 0 for one never taken up).
+    pub(package) frame: u32,
+    pub(package) taken: Vec<u32>,
+    /// The table is to be emptied before its first use.
+    pub(package) clear_due: bool,
+}
+
+/// An empty store.
+pub fn kept_store() -> KeptStore {
+    KeptStore {
+        keys: buffer(2 * KEEP_KEYS),
+        heads: buffer(KEEP_BLOCKS * HEAD_WORDS),
+        samples: buffer(KEEP_SAMPLE_WORDS),
+        cur: buffer_of(Vec::filled(CUR_WORDS, 0)),
+        todo: append_buffer(KEEP_TODO),
+        args: buffer_of(Vec::filled(KEEP_SLICES, DispatchArgs { x: 0, y: 1, z: 1 })),
+        epoch: 1,
+        seg: vec3u(0, 0, 0),
+        turns: vec3u(0, 0, 0),
+        turn_due: vec3u(0, 0, 0),
+        cur_polls: Vec::new(),
+        frame: 0,
+        taken: Vec::filled(KEEP_CLASSES * KEEP_SEGS, 0),
+        clear_due: true,
+    }
+}

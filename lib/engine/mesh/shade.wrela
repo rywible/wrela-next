@@ -21,7 +21,15 @@ use mesh::proof::{
     pixel_tangent_footprint, prove_box_unseen, prove_opaque_only, prove_point_behind_opaque,
     prove_transmissive_only, prove_vertex_filtered, prove_vis_not_batch, ray_box_bracket,
     ray_box_bracket_scaled, seen_part, solve_cell_ray, solve_cell_ray_lipschitz_grad,
+    solve_ray_lipschitz_grad,
 }
+use mesh::kept::{
+    HEAD_CLASS, HEAD_LIP, HEAD_LIVE, HEAD_OFF, HEAD_SLOPE, HEAD_WORDS, JUDGE_BOTH,
+    JUDGE_FIELD_ONLY, JUDGE_KEPT_ONLY, JUDGE_NORMAL_MOST, JUDGE_NORMAL_SUM, JUDGE_OFF_MOST,
+    JUDGE_OFF_OVER, JUDGE_OFF_SUM, JUDGE_PX_MOST, JUDGE_SOLVED, class_cells, kept_distance,
+    kept_range,
+}
+use mesh::dc::HOLE_REACH_PX
 use mesh::sdf::{SdfGrid, multi_bounce_ao, sdf_bent_ao, sdf_curvature, sdf_thickness}
 use mesh::tsr::project_uv_unjittered
 use picture::eye::View
@@ -29,7 +37,7 @@ use picture::screen::luma
 use std::derive::value_and_gradient
 use std::field::{DualQuat, Field, FieldFacts, Live, Rigid}
 use std::gpu::{
-    ClipPosition, DepthTexture, Flat, FragCoord, GlobalId, InstanceIndex,
+    Atomics, ClipPosition, DepthTexture, Flat, FragCoord, GlobalId, InstanceIndex,
     R16Float, R32Float, Rg32Float, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Targets2,
     Targets3, Targets4, Texels,
     Texture, Texture3d, VertexIndex, WithDepthBehind,
@@ -872,7 +880,7 @@ pub(package) fn copy_dc_depth(
 }
 
 /// Transforms a world-space point `wp` back into the extracted frame of similarity transform `xf`.
-fn rigid_inv_point(xf: Rigid, wp: vec3) -> vec3 {
+pub(package) fn rigid_inv_point(xf: Rigid, wp: vec3) -> vec3 {
     if xf.meta.y == 0.0 {
         return wp
     }
@@ -1038,6 +1046,204 @@ pub(package) fn exact_box_hit_fs<M: Field<Substance>>(
     let n = normalize_safe(gv, -d)
     let hdr = 2147483648 | (2 << 29) | ((batch_id & 8191) << 16)
     WithDepthBehind { color: vec2u(hdr, pack_oct16_normal(n)), depth: depth_of(v, hit_p) }
+}
+
+/// `exact_box_hit_fs` of a cell whose samples are kept (`mesh::kept`): the same box, the same
+/// proofs of a box unseen, the same solver and the same answer's form, its distance the block's
+/// interpolant in place of the field. One kernel for every kind: it reads no field. The solver
+/// steps by the interpolant's own steepness, taken from its samples (`kept::HEAD_SLOPE`), so its
+/// `Empty` is a proof of the samples; what the samples say of the field is `mesh::kept`'s
+/// argument and check, and this kernel's judge's measure (`kept_box_judge_fs`).
+@fragment
+@budget(work: 36000)
+pub(package) fn kept_box_hit_fs(
+    vary: ExactVary,
+    heads: [u32],
+    arena: [u32],
+    xforms: [Rigid],
+    dc_depth: Texture<R32Float>,
+    batch_id: u32,
+    v: View,
+    frag: FragCoord,
+) -> WithDepthBehind<vec2u> {
+    let ch = vary.cell_lo_h.value
+    let lo = ch.xyz
+    let h = ch.w
+    let hi = lo + vec3(h)
+    let rel = vary.wp - v.at
+    let dist0 = length(rel)
+    let d = rel / max(dist0, 1.0e-6)
+    let xf = xforms[0]
+    let sc = if xf.meta.y == 0.0 { 1.0 } else { max(xf.scale_factor(), 1.0e-6) }
+    let rb = ray_box_bracket_scaled(
+        rigid_inv_point(xf, v.at),
+        rigid_inv_dir(xf, d),
+        d,
+        v.forward,
+        lo,
+        hi,
+        sc,
+    )
+    let z_dc = dc_depth.load(u32(frag.position.x), u32(frag.position.y))
+    let bg_z = if z_dc > 0.0 { NEAR / z_dc } else { 1.0e30 }
+    match prove_box_unseen(rb, bg_z) {
+        Some(proof) => discard_proven(proof),
+        None => {},
+    }
+    let px = max(max(rb.t_enter, 0.004) * v.pixel(), 1.0e-6)
+    let (t0, t1) = seen_part(rb, bg_z, margin: HOLE_PX * px)
+    let hb = vary.cell_meta.value.x * HEAD_WORDS
+    let n = class_cells(heads[hb + HEAD_CLASS])
+    let off = heads[hb + HEAD_OFF]
+    let lip = bitcast_f32(heads[hb + HEAD_SLOPE]) * 1.001
+    let range = kept_range(n, h, sc)
+    var t_hit = t0
+    var gv = -d
+    match solve_ray_lipschitz_grad(
+        |q: vec3| kept_distance(arena, off, n, lo, h, range, rigid_inv_point(xf, q)),
+        v.at,
+        d,
+        t0,
+        t1,
+        px,
+        lip,
+        want_grad: true,
+    ) {
+        CellRayGrad::Hit(t, g) => {
+            t_hit = max(t, t0)
+            gv = g
+        },
+        CellRayGrad::Empty(proof) => {
+            discard_proven(proof)
+        },
+    }
+    let hit_p = v.at + d * t_hit
+    let nrm = normalize_safe(gv, -d)
+    let hdr = 2147483648 | (2 << 29) | ((batch_id & 8191) << 16)
+    WithDepthBehind { color: vec2u(hdr, pack_oct16_normal(nrm)), depth: depth_of(v, hit_p) }
+}
+
+/// `kept_box_hit_fs` with its judge: each pixel's ray is solved against the cell's kept samples,
+/// which is what it draws, and against the field too (as `exact_box_hit_fs` solves it, the
+/// parts live in the cell the block's own), and the two answers' difference is tallied
+/// (`kept::JUDGE_*`). Drawn in place of `kept_box_hit_fs` only while a sight judges its kept
+/// samples (`MeshSight::judge_kept`): it costs what both solves cost.
+@fragment
+@budget(work: 36000)
+pub(package) fn kept_box_judge_fs<M: Field<Substance>>(
+    vary: ExactVary,
+    field: M,
+    heads: [u32],
+    arena: [u32],
+    xforms: [Rigid],
+    dc_depth: Texture<R32Float>,
+    batch_id: u32,
+    v: View,
+    tally: mut Atomics<u32>,
+    frag: FragCoord,
+) -> WithDepthBehind<vec2u> {
+    let ch = vary.cell_lo_h.value
+    let lo = ch.xyz
+    let h = ch.w
+    let hi = lo + vec3(h)
+    let rel = vary.wp - v.at
+    let dist0 = length(rel)
+    let d = rel / max(dist0, 1.0e-6)
+    let xf = xforms[0]
+    let sc = if xf.meta.y == 0.0 { 1.0 } else { max(xf.scale_factor(), 1.0e-6) }
+    let rb = ray_box_bracket_scaled(
+        rigid_inv_point(xf, v.at),
+        rigid_inv_dir(xf, d),
+        d,
+        v.forward,
+        lo,
+        hi,
+        sc,
+    )
+    let z_dc = dc_depth.load(u32(frag.position.x), u32(frag.position.y))
+    let bg_z = if z_dc > 0.0 { NEAR / z_dc } else { 1.0e30 }
+    match prove_box_unseen(rb, bg_z) {
+        Some(proof) => discard_proven(proof),
+        None => {},
+    }
+    let px = max(max(rb.t_enter, 0.004) * v.pixel(), 1.0e-6)
+    let (t0, t1) = seen_part(rb, bg_z, margin: HOLE_PX * px)
+    let hb = vary.cell_meta.value.x * HEAD_WORDS
+    let n = class_cells(heads[hb + HEAD_CLASS])
+    let off = heads[hb + HEAD_OFF]
+    let field_lip = bitcast_f32(heads[hb + HEAD_LIP])
+    let range = kept_range(n, h, sc)
+    let live = Live { words: vec4u(heads[hb + HEAD_LIVE], heads[hb + HEAD_LIVE + 1], heads[hb + HEAD_LIVE + 2], heads[hb + HEAD_LIVE + 3]) }
+    let by_kept = solve_ray_lipschitz_grad(
+        |q: vec3| kept_distance(arena, off, n, lo, h, range, rigid_inv_point(xf, q)),
+        v.at,
+        d,
+        t0,
+        t1,
+        px,
+        bitcast_f32(heads[hb + HEAD_SLOPE]) * 1.001,
+        want_grad: true,
+    )
+    let by_field = solve_cell_ray_lipschitz_grad(field, live, v.at, d, t0, t1, px, field_lip, want_grad: false)
+    let _ = tally.add(i: JUDGE_SOLVED, value: 1)
+    var kept_hit = false
+    var kept_t = t0
+    var kept_g = -d
+    match by_kept {
+        CellRayGrad::Hit(t, g) => {
+            kept_hit = true
+            kept_t = max(t, t0)
+            kept_g = g
+        },
+        CellRayGrad::Empty(_) => {},
+    }
+    match by_field {
+        CellRayGrad::Hit(_, _) => {
+            let _ = tally.add(i: if kept_hit { JUDGE_BOTH } else { JUDGE_FIELD_ONLY }, value: 1)
+        },
+        CellRayGrad::Empty(_) => {
+            if kept_hit {
+                let _ = tally.add(i: JUDGE_KEPT_ONLY, value: 1)
+            }
+        },
+    }
+    if kept_hit {
+        // Where the samples' hit stands by the field: its distance there, and its slope as the
+        // field's own solver takes one (four points a quarter pixel about the hit).
+        let at = v.at + d * kept_t
+        let fv = field.distance_live(at, live)
+        let ne = max(0.25 * px, 1.0e-5)
+        var fg = vec3(0.0)
+        for k in 0..4 {
+            let kv = vec3(
+                if k == 0 || k == 3 { 1.0 } else { -1.0 },
+                if k >= 2 { 1.0 } else { -1.0 },
+                if k == 1 || k == 3 { 1.0 } else { -1.0 },
+            )
+            fg = fg + kv * field.distance_live(at + kv * ne, live)
+        }
+        let off_px = min(abs(fv) / px, JUDGE_PX_MOST)
+        let steps = u32(off_px * 64.0 + 0.5)
+        let _ = tally.add(i: JUDGE_OFF_SUM, value: steps)
+        let _ = tally.max(i: JUDGE_OFF_MOST, value: steps)
+        if off_px > HOLE_REACH_PX {
+            let _ = tally.add(i: JUDGE_OFF_OVER, value: 1)
+        }
+        let turn = acos(clamp(dot(normalize_safe(fg, -d), normalize_safe(kept_g, -d)), -1.0, 1.0))
+        let turns = u32(turn * 256.0 + 0.5)
+        let _ = tally.add(i: JUDGE_NORMAL_SUM, value: turns)
+        let _ = tally.max(i: JUDGE_NORMAL_MOST, value: turns)
+    }
+    match by_kept {
+        CellRayGrad::Hit(_, _) => {},
+        CellRayGrad::Empty(proof) => {
+            discard_proven(proof)
+        },
+    }
+    let hit_p = v.at + d * kept_t
+    let nrm = normalize_safe(kept_g, -d)
+    let hdr = 2147483648 | (2 << 29) | ((batch_id & 8191) << 16)
+    WithDepthBehind { color: vec2u(hdr, pack_oct16_normal(nrm)), depth: depth_of(v, hit_p) }
 }
 
 /// 1× pixel-rate material resolve for winning Tier-2 exact hits written by `exact_box_hit_fs`:
