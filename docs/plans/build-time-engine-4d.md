@@ -766,6 +766,47 @@ sampled). The flutes were repaired before (`5160766`: `std::field::wave_cos` and
 whose steepness the compiler bounds by `n / r0`): the pillars' derived bound is 2.35 (from
 12,039), the column's flutes are `wave_sin` too.
 
+**State (2026-11-28): step 0 done, step 1's carving repaired; SCENE 13 VIEW 3 55.5 ms on the
+M4, 42 ms from its target.**
+
+- **The census** (`game/world/thin_census.wrela`: `study_thin_census`, `leg_thin_census`,
+  `study_sheet_census`). Of 300 of the table's thin candidates at 1.95, 3.9 and 7.8 mm, 110, 40
+  and 11 failed; of the failing, none held the surface in its core at 3.9 and 7.8 mm and 3 at
+  1.95; every one's enclosure had no slope; every one was put to a carved layer (the frieze's or
+  the legs'), and the leg's lathe alone proved all 300. The cause: `Carved::slope_box` was a ball
+  about its distance wherever the carving reached the box.
+- **The repair** (`96ff221`). A carving's enclosure is now its part's, less its motif's range over
+  the box's (s, t) (`Motif::height_range`): a blade's from its lens (0 past half its width and its
+  bow from its spine, and below its cushion's height at the box's least distance from it), a
+  groove's from its stroke, a row's and a ring's the union over the cells and sectors the box
+  reaches, a set's, a mirror's and a pair's by their maps. Failing thin candidates 110, 40, 11 to
+  30 (3 holding surface), 14, 7; the legs' 121 to 35 at 1.95 mm. Every motif's range holds every
+  height at 68 points of each of 10,800 boxes 0.1 mm to 2 cm across
+  (`each_motif_s_range_holds_its_heights`). SCENE 13 VIEW 3, M4 paired: 66.77 to 55.46 ms (the
+  exact pass 37.00 to 24.33, the kept thin cells' watch 1.21 to 0.53).
+- **Tried and not kept.** First-order forms of the motifs (the compiler's affine form of a
+  blade's, a groove's or a row's one cell's height, carried through the face's coordinates):
+  the table's sheet certificates within the watch's need rose on the CPU (151, 181, 199 of 300 at
+  7.8, 3.9, 1.95 mm to 184, 212, 231), but the GPU's outline certificates that fail did not move
+  (21,433 to 21,439 a frame on the desk), the span was 1 ms slower and `certify_watched` kept
+  7.7 KB an invocation of the guard's 8. A slab per exact cell (its enclosure's plane, a ray
+  clipped to it or proven empty by it before it marches): the exact pass 23.38 to 22.90 ms for
+  2.5 ms of slabs. A profile passing over its far segments (bit for bit the same distance, 11.9
+  of 15 segments a point passed over): the exact pass 22.8 to 24.7 ms slower on the GPU, and its
+  derived ranges looser (the bound proofs' boxes sampled rose by half).
+- **What the exact pass is now** (SCENE 13 VIEW 3, frame 150, the desk, a counting build): 2.38
+  million fragments, of which 370,000 reach the march (the rest behind the mesh); of those 7% hit
+  and 93% are proven empty, at 6.2 evaluations of the field a fragment, each about 3,700 work
+  (`leg_distance_work`: a leg's 3,992, its lathe's 1,900, its three carvings' 1,670). Steps 2.5
+  times as long cut it 35% and a march capped at 12 steps 30%; a tolerance of 0.1 pixel 15%. The
+  pool's room is not the lever: with twice the slots the desk is drawn at the rule (0.05 levels
+  coarser) and its exact pass is 21.8 ms, its outlines finer than a pixel's certificate anywhere
+  so near. The compiler's Lipschitz bound of the table over its cells is 4 or more everywhere
+  (`table_cell_lipschitz`), so no march can step by it. What is left is the field's cost a step
+  where a cell is (the plan's step 2, by its parts: a cell of a leg reads one part of four, but
+  every segment of the lathe's profile and every element of its carvings) and the steps of an
+  empty ray at the outline.
+
 **Revision 4 (2026-11-28).** Section 18 found SCENE 13 VIEW 3's 66 ms to be its exact pass
 (36.7 ms at the median): about 30,000 kept thin cells a frame on the carved table whose proofs
 fail, each an exact box marched at every pixel it covers; and halving a failing octant once made
