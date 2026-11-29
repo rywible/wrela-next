@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""What the marcher (`engine::march`) does on a scene, as the plan's table of steps records it
+(docs/plans/one-field-one-marcher.md, section 6 and phase 0). Usage:
+
+    tools/march SCENE[/VIEW] [SCENE[/VIEW] ...] [--size WxH] [--frames A-B] [--count N]
+                [--set NAME=VALUE]... [--json FILE] [--no-span] [--timeout S]
+
+For each scene it builds the scenes with `MARCH=true` (and a counting build, `--tally`), then
+runs, through tools/gpu (the guard, the GPU's lock, the timeout):
+
+  span     tools/bench's span at --size (default 1280x832) over frames A-B (default 10-39; a
+           moving view, 10-129): the GPU's clock from the frame's first pass to its last, passes
+           overlapped, frames back to back. Its median and range.
+  passes   one run with `--timestamps --serial`: each label's time alone, summed over its
+           draws, the mean of frames 1 and 2.
+  rays     the marcher's own counts of frame N (`MARCH_COUNT`, default 8): the eye's rays and
+           the sun's, hit, missed and out of steps, their steps (mean, most, a histogram by
+           powers of two), and the eye's rays' steps by how far they went.
+  work     the counting build's frame N: the work each pipeline's invocations did, as the
+           compiler counts it, and so the work of a step (the rounds' work over the steps the
+           rays took) and the work rate (the work over the time of the passes alone, against
+           the GPU's peak: `PEAK`, a kernel of multiply-adds on this machine, measured by
+           `tools/march --peak`).
+
+Prints a block a scene, and with --json writes every number. Exit status: 0; 2 for a usage
+error; else the failed run's.
+
+    tools/march --peak [--size WxH]
+
+measures the GPU's peak work rate: a pass of multiply-adds, each pixel a fixed count, timed
+alone (serial), its work counted (`--tally`). The rate is the counted work over the time.
+"""
+
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+TOOLS = os.path.join(ROOT, "tools")
+SCRATCH = os.environ.get("WRELA_MARCH_DIR", os.path.join(os.path.expanduser("~"), ".wrela", "march"))
+
+TALLY = re.compile(r"^tally frame (\d+) (\S+) (\d+) (\d+) (\d+)$")
+TIMED = re.compile(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us$")
+MARCH = re.compile(r"^(?:wrela: )?march: (.*)$")
+SPAN = re.compile(r"^frame span: ([\d.]+) ms frames \[([\d.]+), ([\d.]+)\]")
+# The work rate of a pass of multiply-adds on the M4 (work a second), from `--peak`.
+PEAK = {"m4": None, "radeon": None}
+
+
+def run(cmd, timeout=1800):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+    return p.returncode, p.stdout
+
+
+def build(scene, view, sets, out, tally=False):
+    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out,
+           "--set", f"SCENE={scene}", "--set", f"VIEW={view}", "--set", "MARCH=true"]
+    for s in sets:
+        cmd += ["--set", s]
+    if tally:
+        cmd.append("--tally")
+    code, text = run(cmd)
+    if code != 0:
+        errors = [l for l in text.splitlines() if l.startswith("error")]
+        sys.stderr.write(f"march: the build failed: {' '.join(cmd)}\n" + "\n".join(errors[:20]) + "\n")
+        sys.exit(code)
+
+
+def gpu(build_dir, size, frames, extra, timeout):
+    return run([os.path.join(TOOLS, "gpu"), "--timeout", str(timeout), build_dir, "--size", size,
+                "--frames", str(frames)] + extra, timeout + 60)
+
+
+def passes(text):
+    per = {}
+    for line in text.splitlines():
+        m = TIMED.match(line.strip())
+        if m and int(m.group(1)) in (1, 2):
+            per.setdefault(m.group(2), [0.0, 0.0])[int(m.group(1)) - 1] += float(m.group(3)) / 1000.0
+    return {k: sum(v) / 2.0 for k, v in per.items()}
+
+
+def tallies(text, frame):
+    did = {}
+    for line in text.splitlines():
+        m = TALLY.match(line.strip())
+        if m and int(m.group(1)) == frame:
+            w, n, st = did.get(m.group(2), (0, 0, 0))
+            did[m.group(2)] = (w + int(m.group(3)), n + int(m.group(4)), st + int(m.group(5)))
+    return did
+
+
+def numbers(lines, key):
+    for l in lines:
+        if key in l:
+            return [float(x) for x in re.findall(r"-?[\d.]+(?:e-?\d+)?", l.split(key, 1)[1])]
+    return []
+
+
+def rays(text):
+    lines = [MARCH.match(l.strip()).group(1) for l in text.splitlines() if MARCH.match(l.strip())]
+    out = {"said": lines}
+    for l in lines:
+        m = re.search(r"eye rays (\d+) hit, (\d+) missed, (\d+) out of steps; steps (\d+) \(([\d.]+) a ray, (\d+) at most\)", l)
+        if m:
+            out["eye"] = dict(zip(["hit", "missed", "out", "steps", "mean", "most"], [float(x) for x in m.groups()]))
+        m = re.search(r"sun rays (\d+) met matter, (\d+) got out, (\d+) out of steps, (\d+) not asked; steps (\d+) \(([\d.]+) a ray, (\d+) at most\)", l)
+        if m:
+            out["sun"] = dict(zip(["hit", "missed", "out", "unasked", "steps", "mean", "most"], [float(x) for x in m.groups()]))
+        m = re.search(r"step work (\d+)", l)
+        if m:
+            out["step_bound"] = int(m.group(1))
+        m = re.search(r"eye steps histogram \([^)]*\):([\d ]+)$", l)
+        if m:
+            out["eye_hist"] = [int(x) for x in m.group(1).split()]
+        m = re.search(r"sun steps histogram \([^)]*\):([\d ]+)$", l)
+        if m:
+            out["sun_hist"] = [int(x) for x in m.group(1).split()]
+        if "eye steps by distance" in l:
+            out["by_distance"] = [(int(a), int(b), float(c)) for a, b, c in
+                                  re.findall(r"\[(\d+)\] (\d+) rays ([\d.]+) steps", l)]
+        m = re.search(r"subgroups (\w+) of (\d+) to (\d+)", l)
+        if m:
+            out["subgroups"] = [int(m.group(2)), int(m.group(3))]
+    return out
+
+
+def machine():
+    import platform
+    return "m4" if platform.system() == "Darwin" else "radeon"
+
+
+def peak(size, timeout):
+    out = os.path.join(SCRATCH, "peak")
+    code, text = run([os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out,
+                      "--set", "SCENE=13", "--set", "MARCH=true", "--set", "MARCH_PEAK=true"])
+    if code != 0:
+        sys.stderr.write(text[-3000:])
+        return code
+    code, text2 = run([os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out + "_t",
+                       "--set", "SCENE=13", "--set", "MARCH=true", "--set", "MARCH_PEAK=true", "--tally"])
+    if code != 0:
+        sys.stderr.write(text2[-3000:])
+        return code
+    code, t = gpu(out, size, 3, ["--timestamps", "--serial"], timeout)
+    ms = passes(t).get("march_peak")
+    code, tt = gpu(out + "_t", size, 3, [], timeout)
+    did = tallies(tt, 1)
+    work = sum(w for k, (w, n, s) in did.items() if "peak" in k)
+    if not ms or not work:
+        sys.stderr.write("march: --peak found no `march_peak` pass\n" + t[-2000:])
+        return 1
+    print(f"peak: {work} work in {ms:.3f} ms alone: {work / (ms / 1000.0):.4g} work a second ({machine()})")
+    return 0
+
+
+def main(argv):
+    size, frames, count, sets, js, span, timeout = "1280x832", None, 8, [], None, True, 900
+    scenes = []
+    i = 0
+    if "--peak" in argv:
+        sz = argv[argv.index("--size") + 1] if "--size" in argv else "1280x832"
+        return peak(sz, timeout)
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--size", "--frames", "--count", "--set", "--json", "--timeout"):
+            if i + 1 >= len(argv):
+                print(__doc__, file=sys.stderr)
+                return 2
+            v = argv[i + 1]
+            i += 2
+            if a == "--size":
+                size = v
+            elif a == "--frames":
+                frames = v
+            elif a == "--count":
+                count = int(v)
+            elif a == "--set":
+                sets.append(v)
+            elif a == "--json":
+                js = v
+            else:
+                timeout = int(v)
+            continue
+        if a == "--no-span":
+            span = False
+        elif a.startswith("-"):
+            print(__doc__, file=sys.stderr)
+            return 2
+        else:
+            scenes.append(a)
+        i += 1
+    if not scenes:
+        print(__doc__, file=sys.stderr)
+        return 2
+    os.makedirs(SCRATCH, exist_ok=True)
+    results = {}
+    # Every build first, so the sources may change while the GPU's runs go on.
+    built = {}
+    for sv in scenes:
+        scene, view = (sv.split("/") + ["0"])[:2]
+        tag = f"{scene}_{view}_" + "_".join(s.replace("=", "") for s in sets)
+        b = os.path.join(SCRATCH, "b_" + tag)
+        t = os.path.join(SCRATCH, "t_" + tag)
+        build(scene, view, sets + [f"MARCH_COUNT={count}"], b)
+        build(scene, view, sets + [f"MARCH_COUNT={count}"], t, tally=True)
+        built[sv] = (scene, view, b, t)
+    print(f"march: built {len(built)} scenes; the runs follow", flush=True)
+    for sv in scenes:
+        scene, view, b, t = built[sv]
+        r = {"scene": scene, "view": view, "size": size, "sets": sets}
+        fr = frames or ("10-129" if view in ("3", "4", "5") else "10-39")
+        if span:
+            code, text = run([os.path.join(TOOLS, "bench"), b, "--size", size, "--frames", fr, "--no-cpu",
+                              "--no-passes", "--timeout", str(timeout)], timeout * 2)
+            m = [SPAN.match(l.strip()) for l in text.splitlines() if SPAN.match(l.strip())]
+            if code != 0 or not m:
+                sys.stderr.write(text[-3000:])
+                return code or 1
+            r["span"] = [float(x) for x in m[0].groups()]
+            r["span_frames"] = fr
+            r["settled"] = "WARNING" not in text or "settling" not in text
+        code, text = gpu(b, size, 3, ["--timestamps", "--serial"], timeout)
+        if code != 0:
+            sys.stderr.write(text[-3000:])
+            return code
+        r["passes"] = passes(text)
+        code, text = gpu(t, size, count + 2, [], timeout)
+        if code != 0:
+            sys.stderr.write(text[-3000:])
+            return code
+        r.update(rays(text))
+        did = tallies(text, count)
+        r["tally"] = {k: list(v) for k, v in did.items()}
+        eye_w = sum(w for k, (w, n, s) in did.items() if "eye_round" in k)
+        sun_w = sum(w for k, (w, n, s) in did.items() if "sun_round" in k)
+        all_w = sum(w for k, (w, n, s) in did.items())
+        steps_e = r.get("eye", {}).get("steps", 0)
+        steps_s = r.get("sun", {}).get("steps", 0)
+        r["work_step_eye"] = eye_w / steps_e if steps_e else None
+        r["work_step_sun"] = sun_w / steps_s if steps_s else None
+        w, h = (int(x) for x in size.split("x"))
+        r["work_pixel"] = all_w / (w * h)
+        ms_e = r["passes"].get("march_eye", 0.0)
+        ms_s = r["passes"].get("march_sun", 0.0)
+        r["rate_eye"] = eye_w / (ms_e / 1000.0) if ms_e else None
+        r["rate_sun"] = sun_w / (ms_s / 1000.0) if ms_s else None
+        results[sv] = r
+        say(sv, r)
+        sys.stdout.flush()
+        if js:
+            with open(js, "w") as f:
+                json.dump(results, f, indent=1)
+    if js:
+        with open(js, "w") as f:
+            json.dump(results, f, indent=1)
+    return 0
+
+
+def say(sv, r):
+    print(f"== SCENE {r['scene']} VIEW {r['view']} at {r['size']} {' '.join(r['sets'])}")
+    if "span" in r:
+        print(f"span: {r['span'][0]:.2f} ms [{r['span'][1]:.2f}, {r['span'][2]:.2f}], frames {r['span_frames']}")
+    tot = sum(r["passes"].values())
+    print("passes alone: " + ", ".join(f"{k} {v:.2f}" for k, v in r["passes"].items()) + f"; sum {tot:.2f} ms")
+    e, s = r.get("eye", {}), r.get("sun", {})
+    if e:
+        print(f"eye rays: {e['mean']:.2f} steps a ray, {int(e['most'])} at most; {int(e['hit'])} hit, {int(e['missed'])} missed, {int(e['out'])} out of steps; histogram {r.get('eye_hist')}")
+    if s:
+        print(f"sun rays: {s['mean']:.2f} steps a ray, {int(s['most'])} at most; {int(s['hit'])} met matter, {int(s['missed'])} got out, {int(s['out'])} out of steps; histogram {r.get('sun_hist')}")
+    we, ws = r.get("work_step_eye"), r.get("work_step_sun")
+    print(f"work: a step (counted, done) eye {we and round(we)}, sun {ws and round(ws)}; the compiler's bound {r.get('step_bound')}; a pixel, all passes, {r['work_pixel']:.0f}")
+    re_, rs = r.get("rate_eye"), r.get("rate_sun")
+    print(f"work rate: eye {re_ and f'{re_:.3g}'} a second, sun {rs and f'{rs:.3g}'} a second")
+    if r.get("by_distance"):
+        print("eye steps by distance: " + "; ".join(f"[{k}] {n} rays {st:.1f}" for k, n, st in r["by_distance"] if n))
+    if r.get("subgroups"):
+        print(f"subgroups: {r['subgroups'][0]} to {r['subgroups'][1]} invocations")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

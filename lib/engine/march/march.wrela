@@ -1,0 +1,1036 @@
+// The marcher: one way to draw any world, by its field alone. Each pixel's ray from the eye is
+// moved through the world's field in proven steps (its distance over its steepness bound,
+// `Matter::far`: never past a surface) until the distance is under half the pixel's footprint
+// there (a hit) or the ray is past where any matter can be (a miss); then a ray from the hit
+// toward the sun is moved through the same field by the same rule; then the light is the
+// surface's own glow, the sun where its ray got out, and the sky's light over the hemisphere.
+// Nothing about the world is kept between frames, and the engine builds no structure of its own:
+// what the marcher knows of the world it asks of the field (docs/plans/one-field-one-marcher.md,
+// section 6).
+//
+// The work is cut so no draw holds the GPU long (AGENTS.md, rule 2): a ray is moved in rounds of
+// a fixed count of steps (`round_steps`: as many as keep one invocation's work within what a lane
+// may do), its state kept in a texture between rounds, and each round is drawn in bands of rows
+// (`bands`: as many as keep a draw's bound short), each a draw the host can put in a submission of
+// its own. A ray that has no more steps is a hit, not a miss (an extra surface is a smaller fault
+// than a hole).
+//
+// What it says of itself (`MarchSight::count`): each ray's steps, as a histogram, for the eye's
+// rays and the sun's; how many hit, missed and ran out of steps; and the pixels and their steps
+// by how far the eye's ray went, so the work for a pixel against its distance is read.
+
+use matter::matter::{Matter, SCOPE, matter}
+use matter::sky::{Sky, Sun}
+use matter::substance::Substance
+use matter::world::World
+use mesh::light::{SkyCache, sky_cache, sky_specular}
+use mesh::proof::{SunVisibility, prove_sun_backfacing, sun_marched}
+use picture::eye::{Eye, View, view}
+use picture::look::{Look, Seen}
+use picture::picture::{Picture, picture}
+use picture::screen::cover
+use std::collections::Vec
+use std::field::{Field, Held, Sphere, With, held}
+use std::gpu::{
+    Atomics, FragCoord, GlobalId, GpuBuffer, GpuSpan, buffer_of, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass, buffer,
+    dispatch, draw, features, label, limits, read, texture, write,
+}
+use std::io::{Pending, print}
+use std::math::{PI, TAU}
+
+/// The most steps an eye's ray takes, and a ray toward the sun.
+pub const EYE_STEPS: u32 = 512
+pub const SUN_STEPS: u32 = 256
+
+/// The farthest a ray goes (m), where the world's bound reaches farther.
+pub const FAR: f32 = 10000.0
+
+/// A ray's state between rounds (`Rgba32Float`): `x` how far along it is (m: where it asks
+/// next), `y` its steps times 4 plus what it is (one of these), `z` how far along it the empty
+/// spheres it has asked reach (m: the ray is proven clear of matter up to there), `w` the sun's
+/// ray's least share of the disc it has passed (its penumbra, 1 where nothing came near).
+pub const MARCHING: u32 = 0
+pub const HIT: u32 = 1
+pub const MISSED: u32 = 2
+/// The surface faces away from the sun, or there is no surface: nothing marched.
+pub const UNASKED: u32 = 3
+
+/// What a ray's state (`MARCHING`...) says it is, its steps, and whether it has stopped taking
+/// longer steps (`plain`: one failed, so it is near what it nearly met).
+fn what_of(s: vec4) -> u32 {
+    u32(s.y) % 4
+}
+
+fn steps_of(s: vec4) -> u32 {
+    u32(s.y) / 8
+}
+
+fn plain_of(s: vec4) -> bool {
+    (u32(s.y) / 4) % 2 == 1
+}
+
+/// A ray's state of `t`, `steps` taken, being `what`, `plain`, proven clear to `reach`, penumbra
+/// `least`.
+fn state(t: f32, steps: u32, what: u32, plain: bool, reach: f32, least: f32) -> vec4 {
+    vec4(t, f32(steps * 8 + (if plain { 4 } else { 0 }) + what), reach, least)
+}
+
+/// How much longer a step is than what matter allows (`marched`): kept only where the sphere
+/// it reaches overlaps the one it left (J. Keinert et al., "Enhanced Sphere Tracing", 2014).
+/// (`MarchSight::steps_of_plan` sets 1 for the plan's steps before it, to measure them.)
+pub const OVER: f32 = 1.6
+
+/// The plan's steps of the marcher built (section 6: 0 the plain march, 1 kernels not strict,
+/// 2 the field skipping far parts, 3 longer steps, 4 a coarse round first, 5 rounds of fixed
+/// steps with a list, 6 a start from the last frame's depth).
+pub const PLAN_STEPS: u32 = 3
+
+/// The ways the sky's light is gathered from over a hemisphere, a pixel.
+pub const SKY_WAYS: u32 = 4
+
+/// The steps of a round, as one invocation may do them: the most of 256, 128, 64, 32, 16 and 8
+/// whose work, at `step` work a step and a fifth more, is within the line's work at an idle clock
+/// (`IDLE_SHARE` of what one lane may do, `limits().lane_work`: W0016's line), so no lane of a
+/// round's draw holds its tile long even on a GPU that has slowed its clock.
+pub fn round_steps(step: u32) -> u32 {
+    let each = f32(max(step, 1)) * 1.2 + 24.0
+    let most = IDLE_SHARE * f32(limits().lane_work)
+    if 256.0 * each <= most {
+        256
+    } else if 128.0 * each <= most {
+        128
+    } else if 64.0 * each <= most {
+        64
+    } else if 32.0 * each <= most {
+        32
+    } else if 16.0 * each <= most {
+        16
+    } else {
+        8
+    }
+}
+
+/// The share of a lane's line (its work at the warm clock) it does in the line at an idle clock:
+/// the M4's 567,768 of 2,441,406 (the Radeon's 1,190,929 of 4,882,812 is a little more).
+const IDLE_SHARE: f32 = 0.2325
+
+/// How many bands of rows a round of `steps` steps of `step` work over `width` x `height` pixels
+/// is drawn in: each band's bound (every ray marching every step) at most `BAND_MS` of the GPU's
+/// time at its unit (`limits().step_work` thousand units in 50 ms).
+pub fn bands(width: u32, height: u32, steps: u32, step: u32) -> u32 {
+    let work = f64(width) * f64(height) * f64(steps) * (f64(max(step, 1)) * 1.2 + 24.0)
+    let ms = work * 50.0 / (f64(limits().step_work) * 1000.0)
+    u32(clamp(ceil(ms / BAND_MS), 1.0, f64(max(height / 2, 1))))
+}
+
+/// The most of the GPU's time one band's bound may be (ms).
+const BAND_MS: f64 = 8.0
+
+/// The most things a crowd holds (`MarchSight::draw_crowd`), and the most of them a point asks
+/// whole (`Asked::crowd_within`).
+pub const CROWD_MOST: u32 = 1024
+pub const CROWD_NEAR: u32 = 4
+
+/// The world as the marcher asks it: its field (`Matter`: the world's things joined, each with
+/// its bound kept) and a crowd of things of one kind read from a buffer (`crowd`, its first `n`),
+/// each with its bound kept (`std::field::Held`), as steep as `crowd_steep` at the most, all
+/// within the sphere `held` (the world's and the crowd's). Everything a ray asks goes through
+/// it: how far matter is, which way it faces, what it is made of. Whether there is a crowd
+/// (`crowded`) is each pipeline's constant, so a world with none has none of its code.
+pub borrow struct Asked<M, P> {
+    pub m: borrow Matter<M>,
+    pub crowd: GpuSpan<Held<P>>,
+    pub n: u32,
+    pub crowd_steep: f32,
+    pub held: vec4,
+    /// How much longer a step is than what matter allows (`OVER`).
+    pub over: f32,
+}
+
+impl<M: Field<Substance>, P: Field<Substance>> Asked<M, P> {
+    /// The steepness a step is divided by: the world's or the crowd's, the more.
+    fn steep(self) -> f32 {
+        max(self.m.steep, self.crowd_steep)
+    }
+
+    /// The crowd's distance at `p` within `most`, and the nearest thing (`CROWD_MOST` for none).
+    /// The things are told apart by their kept bounds in one cheap pass, the `CROWD_NEAR` whose
+    /// bounds come nearest kept; then those are asked in turn (`Surface::distance_within`, each
+    /// within what is nearer already). Every other thing is at least as far as the nearest bound
+    /// not kept (`rest`), so the distance is at most that: never more than the true distance,
+    /// and the true one wherever no more than `CROWD_NEAR` things' bounds come within it. (One
+    /// pass a thing of a few operations, and a fixed few things asked whole: the most a step can
+    /// do is what the compiler counts, so a crowd's step is no thing's whole work times its
+    /// count.)
+    fn crowd_within(self, p: vec3, most: f32) -> (f32, u32) {
+        var lb = [most; CROWD_NEAR]
+        var at = [CROWD_MOST; CROWD_NEAR]
+        var rest = most
+        for i in 0..min(self.n, CROWD_MOST) {
+            var b = self.crowd[i].held.below(p)
+            var k = i
+            if b < lb[CROWD_NEAR - 1] {
+                // Into its place among the kept, nearest first; the farthest kept goes out.
+                for j in 0..CROWD_NEAR {
+                    if b < lb[j] {
+                        let ob = lb[j]
+                        let ok = at[j]
+                        lb[j] = b
+                        at[j] = k
+                        b = ob
+                        k = ok
+                    }
+                }
+            }
+            if k != CROWD_MOST {
+                rest = min(rest, b)
+            }
+        }
+        var d = rest
+        var near = CROWD_MOST
+        for j in 0..CROWD_NEAR {
+            if at[j] < self.n && lb[j] < d {
+                let dj = self.crowd[at[j]].inner.distance_within(p, d)
+                if dj < d {
+                    d = dj
+                    near = at[j]
+                }
+            }
+        }
+        (d, near)
+    }
+
+    /// How far matter is from `p` (m), at the least (`Matter::far`'s rule, the crowd's too).
+    fn far(self, p: vec3, crowded: bool) -> f32 {
+        let f = self.m.far(p)
+        if !crowded {
+            return f
+        }
+        let (dc, _) = self.crowd_within(p, min(SCOPE, f * self.crowd_steep))
+        min(f, clamp(dc, -SCOPE, SCOPE) / self.crowd_steep)
+    }
+
+    /// Where a ray from `o` along `d` (unit) enters and leaves the sphere that holds all matter.
+    fn span(self, o: vec3, d: vec3) -> vec2 {
+        let oc = o - self.held.xyz
+        let b = dot(oc, d)
+        let h = b * b - (dot(oc, oc) - self.held.w * self.held.w)
+        if !(h >= 0.0) {
+            return vec2(1.0, 0.0)
+        }
+        let r = sqrt(h)
+        vec2(-b - r, -b + r)
+    }
+
+    /// The world's distance and the crowd's, the nearer, within `SCOPE`.
+    fn within(self, p: vec3, crowded: bool) -> f32 {
+        let a = self.m.field.distance_within(p, SCOPE)
+        if !crowded {
+            return a
+        }
+        min(a, self.crowd_within(p, min(SCOPE, a)).0)
+    }
+
+    /// Which way matter faces at `p` on its surface as a footprint `across` m wide sees it
+    /// (`Matter::facing_over`'s tetrahedron, the crowd's too).
+    fn facing_over(self, p: vec3, came: vec3, across: f32, crowded: bool) -> vec3 {
+        let h = 0.5 * max(across, 1.0e-5)
+        var g = vec3(0.0)
+        for k in 0..4 {
+            let e = vec3(
+                if k == 0 || k == 3 { 1.0 } else { -1.0 },
+                if k >= 2 { 1.0 } else { -1.0 },
+                if k == 1 || k == 3 { 1.0 } else { -1.0 },
+            )
+            g += e * self.within(p + e * h, crowded)
+        }
+        if dot(g, g) > 1.0e-20 {
+            return normalize(g)
+        }
+        came
+    }
+
+    /// What matter is made of at `p`: the nearer's, the world's or the crowd's thing's (one
+    /// asked for its channels, once the nearer is known).
+    fn made_of(self, p: vec3, crowded: bool) -> Substance {
+        var near = CROWD_MOST
+        if crowded {
+            let a = self.m.field.distance_within(p, SCOPE)
+            let (dc, i) = self.crowd_within(p, min(SCOPE, a))
+            if dc < a {
+                near = i
+            }
+        }
+        if near < self.n { self.crowd[near].channels(p) } else { self.m.made_of(p) }
+    }
+}
+
+/// A pixel's footprint a metre along the view (m): its width at `t` m is `t` times this.
+fn footprint(v: View) -> f32 {
+    v.pixel()
+}
+
+/// An eye's ray afresh: from where it enters the sphere that holds all matter to where it leaves
+/// it (or `FAR`); missed where it doesn't meet the sphere.
+fn eye_begun<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, o: vec3, d: vec3) -> vec4 {
+    let span = w.span(o, d)
+    let end = min(span.y, FAR)
+    if !(end > max(span.x, 0.0)) {
+        return state(0.0, 0, MISSED, false, 0.0, 1.0)
+    }
+    let t = max(span.x, 0.0)
+    state(t, 0, MARCHING, false, t, 1.0)
+}
+
+/// A ray from `o` along `d` (unit) moved on from its state `s` by up to `steps` steps: each step
+/// `OVER` times the field's distance over its steepness (`Asked::far`), kept where the sphere
+/// it reaches overlaps the empty ones before it (else the ray goes back to where they reach and
+/// takes plain steps from there on), until that distance is under `half` plus `grows` times how far along it
+/// is (half its footprint there: a hit), or it is past `end` (a miss). A ray still marching is
+/// left so, for the next round. `track` keeps the least share of a disc `tan` wide the ray
+/// passed (`min distance / (t tan)`: its penumbra).
+fn marched<M: Field<Substance>, P: Field<Substance>>(
+    w: Asked<M, P>,
+    o: vec3,
+    d: vec3,
+    s: vec4,
+    end: f32,
+    half: f32,
+    grows: f32,
+    steps: u32,
+    track: bool,
+    tan: f32,
+    crowded: bool,
+) -> vec4 {
+    var t = s.x
+    var taken = steps_of(s)
+    var what = what_of(s)
+    var reach = s.z
+    var least = s.w
+    var plain = plain_of(s)
+    var i: u32 = 0
+    while i < steps && what == MARCHING {
+        i += 1
+        if t > end {
+            what = MISSED
+        } else {
+            let f = w.far(o + d * t, crowded)
+            taken += 1
+            if t > reach && t - f > reach {
+                // Past what the spheres before it hold empty: back to where they reach, and
+                // plain steps from there on (Keinert et al.'s rule: it is near something).
+                t = reach
+                plain = true
+            } else if f < half + grows * t {
+                what = HIT
+            } else {
+                if track && t > 0.0 {
+                    least = min(least, f / (t * tan))
+                }
+                reach = t + f
+                t += if plain { f } else { w.over * f }
+            }
+        }
+    }
+    state(t, taken, what, plain, reach, least)
+}
+
+/// A round of the eye's rays: each pixel's ray, afresh (`begun` 0) or from its state in `prev`,
+/// moved by up to `steps` steps.
+@fragment
+fn eye_round<M: Field<Substance>, P: Field<Substance>>(
+    pixel: FragCoord,
+    w: Asked<M, P>,
+    v: View,
+    prev: Texture<Rgba32Float>,
+    begun: u32,
+    steps: const u32,
+    crowded: const bool,
+) -> vec4 {
+    let d = v.ray(pixel.position.xy)
+    let s = if begun == 0 {
+        eye_begun(w, v.at, d)
+    } else {
+        prev.load(u32(pixel.position.x), u32(pixel.position.y))
+    }
+    if what_of(s) != MARCHING {
+        return s
+    }
+    let end = min(w.span(v.at, d).y, FAR)
+    marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, crowded: crowded)
+}
+
+/// Where each pixel's ray met matter (`Picture::place`): the way the matter faces there and how
+/// far along the ray (`w`; 0 where it met none). A ray still marching after its last round has
+/// no more steps: it is a hit where it stands.
+@fragment
+fn surfaced<M: Field<Substance>, P: Field<Substance>>(pixel: FragCoord, w: Asked<M, P>, v: View, eye: Texture<Rgba32Float>, crowded: const bool) -> vec4 {
+    let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
+    if what_of(s) == MISSED {
+        return vec4(0.0)
+    }
+    let d = v.ray(pixel.position.xy)
+    let t = max(s.x, 1.0e-6)
+    vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t, crowded), t)
+}
+
+/// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's
+/// surface (`place`), afresh (`begun` 0) or from its state in `prev`, moved by up to `steps`
+/// steps. Each starts a footprint and the field's steepness off its surface, along the way it
+/// faces, so it doesn't meet the surface it leaves, and meets matter where the distance is under
+/// half that footprint. A surface that faces away from the sun asks nothing.
+@fragment
+fn sun_round<M: Field<Substance>, P: Field<Substance>>(
+    pixel: FragCoord,
+    w: Asked<M, P>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    prev: Texture<Rgba32Float>,
+    begun: u32,
+    way: vec3,
+    tan: f32,
+    steps: const u32,
+    crowded: const bool,
+) -> vec4 {
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let at = place.load(x, y)
+    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
+        return state(0.0, 0, UNASKED, false, 0.0, 1.0)
+    }
+    let s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
+    if what_of(s) != MARCHING {
+        return s
+    }
+    let fp = footprint(v) * at.w
+    let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * (fp * w.steep())
+    let end = min(w.span(o, way).y, FAR)
+    marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, crowded: crowded)
+}
+
+/// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none
+/// where it faces away (`n` its facing, `way` the sun's), where the ray met matter or ran out of
+/// steps; where it got out, its penumbra (the least share of the disc it passed, eased).
+fn sun_seen(sun: vec4, n: vec3, way: vec3) -> SunVisibility {
+    match prove_sun_backfacing(dot(n, way)) {
+        Some(dark) => dark,
+        None => {
+            let out = what_of(sun) == MISSED
+            let s = clamp(0.5 + 0.5 * sun.w, 0.0, 1.0)
+            sun_marched(out, s * s * (3.0 - 2.0 * s))
+        },
+    }
+}
+
+/// Way `k` of `SKY_WAYS` over the hemisphere about `n` (unit), as likely as its cosine to `n`
+/// (Malley's method on a fixed pattern of points, turned by `turn` of a whole turn).
+fn sky_way(n: vec3, k: u32, turn: f32) -> vec3 {
+    let u = (f32(k) + 0.5) / f32(SKY_WAYS)
+    let a = TAU * (f32(k) * 0.618034 + turn)
+    let r = sqrt(u)
+    let s = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let q = -1.0 / (s + n.z)
+    let b = n.x * n.y * q
+    let e1 = vec3(1.0 + s * n.x * n.x * q, s * b, -s * n.x)
+    let e2 = vec3(b, s + n.y * n.y * q, -n.y)
+    normalize(e1 * (r * cos(a)) + e2 * (r * sin(a)) + n * sqrt(max(1.0 - u, 0.0)))
+}
+
+/// The sky's light along `way` (unit), as the sky's cache holds it (`mesh::light::SkyCache`:
+/// its mirror map, `spec0`), the sun's disc (`star`) apart.
+fn sky_along(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Texture<Rgba16Float>, diff: Texture<Rgba16Float>, smp: Sampler, way: vec3) -> vec3 {
+    sky_specular(spec0, spec1, spec2, diff, smp, way, roughness: 0.0)
+}
+
+/// Each pixel's colour (linear, the look's): the sky where its ray met nothing (with the sun's
+/// disc); else the light leaving its surface toward the eye: what it gives off, the sun as its
+/// ray toward it found it, and the sky's light over its hemisphere (as if nothing were in its
+/// way), along `SKY_WAYS` ways.
+@fragment
+fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
+    pixel: FragCoord,
+    w: Asked<M, P>,
+    look: L,
+    v: View,
+    place: Texture<Rgba32Float>,
+    sun: Texture<Rgba32Float>,
+    star: Sun,
+    spec0: Texture<Rgba16Float>,
+    spec1: Texture<Rgba16Float>,
+    spec2: Texture<Rgba16Float>,
+    diff: Texture<Rgba16Float>,
+    smp: Sampler,
+    turn: f32,
+    crowded: const bool,
+) -> vec4 {
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let d = v.ray(pixel.position.xy)
+    let at = place.load(x, y)
+    if at.w <= 0.0 {
+        var behind = sky_along(spec0, spec1, spec2, diff, smp, d)
+        let c = cos(star.size)
+        if dot(d, star.way) >= c {
+            behind += star.light / (TAU * max(1.0 - c, 1.0e-9))
+        }
+        return vec4(look.tone(Seen { light: behind }), 1.0)
+    }
+    let n = at.xyz
+    let p = v.at + d * at.w
+    let s = w.made_of(p, crowded)
+    let to = -d
+    let vis = sun_seen(sun.load(x, y), n, star.way)
+    var e = s.emits
+    e += s.scatters(n, star.way, to) * star.light * (max(dot(n, star.way), 0.0) * vis.vis())
+    for k in 0..SKY_WAYS {
+        let w = sky_way(n, k, turn)
+        e += s.scatters(n, w, to) * sky_along(spec0, spec1, spec2, diff, smp, w) * (PI / f32(SKY_WAYS))
+    }
+    vec4(look.tone(Seen { light: e }), 1.0)
+}
+
+/// The GPU's peak work rate's pass (`MarchSight::peak`): `PEAK_PASSES` multiply-adds of four
+/// independent vectors a pixel, from the pixel's place and a uniform, so nothing folds.
+const PEAK_PASSES: u32 = 1024
+
+@fragment
+fn peaked(pixel: FragCoord, k: vec4) -> vec4 {
+    var a = vec4(pixel.position.x, pixel.position.y, 1.0, 2.0) * 1.0e-4
+    var b = a + vec4(0.25)
+    var c = a + vec4(0.5)
+    var d = a + vec4(0.75)
+    for _i in 0..PEAK_PASSES {
+        a = a * k + d
+        b = b * k + a
+        c = c * k + b
+        d = d * k + c
+    }
+    a + b + c + d
+}
+
+/// The counts a frame's rays are said by (`count`), as words of `MarchSight::counts`:
+const STEP_BINS: u32 = 12
+/// The eye's rays: hit, missed, ran out of steps; their steps summed; the most; a histogram of
+/// their steps by powers of two (0, 1, 2-3, 4-7, ... 1024 or more).
+const EYE_HIT: u32 = 0
+const EYE_MISSED: u32 = 1
+const EYE_OUT: u32 = 2
+const EYE_SUM: u32 = 3
+const EYE_MOST: u32 = 4
+const EYE_BINS: u32 = 5
+/// The sun's rays the same, and those not asked (no surface, or one facing away).
+const SUN_HIT: u32 = EYE_BINS + STEP_BINS
+const SUN_MISSED: u32 = SUN_HIT + 1
+const SUN_OUT: u32 = SUN_HIT + 2
+const SUN_SUM: u32 = SUN_HIT + 3
+const SUN_MOST: u32 = SUN_HIT + 4
+const SUN_BINS: u32 = SUN_HIT + 5
+const SUN_UNASKED: u32 = SUN_BINS + STEP_BINS
+/// The eye's rays by how far they went (`FAR_BINS` by powers of two from under 0.25 m to 256 m or
+/// more, the misses after them): each bin's rays, then their steps summed.
+const FAR_BINS: u32 = 12
+const FAR_RAYS: u32 = SUN_UNASKED + 1
+const FAR_STEPS: u32 = FAR_RAYS + FAR_BINS + 1
+const COUNTS: u32 = FAR_STEPS + FAR_BINS + 1
+
+/// The bin of a ray of `steps` steps: 0 for none, then by powers of two.
+fn step_bin(steps: u32) -> u32 {
+    if steps == 0 {
+        return 0
+    }
+    min(32 - steps.leading_zeros(), STEP_BINS - 1)
+}
+
+/// The bin of an eye's ray that went `t` m: by powers of two from under 0.25 m.
+fn far_bin(t: f32) -> u32 {
+    if t < 0.25 {
+        return 0
+    }
+    min(u32(floor(log2(t / 0.25))) + 1, FAR_BINS - 1)
+}
+
+/// The pixel `id`'s rays counted into `counts` (`COUNTS` words), from their states after their
+/// last rounds (`eye`, `sun`).
+@compute(8, 8)
+fn counted(eye: Texture<Rgba32Float>, sun: Texture<Rgba32Float>, counts: mut Atomics<u32>, id: GlobalId) {
+    let e = eye.load(id.x, id.y)
+    let steps = steps_of(e)
+    let ew = what_of(e)
+    let what = if ew == MARCHING { EYE_OUT } else if ew == HIT { EYE_HIT } else { EYE_MISSED }
+    counts.add(i: what, value: 1)
+    counts.add(i: EYE_SUM, value: steps)
+    counts.max(i: EYE_MOST, value: steps)
+    counts.add(i: EYE_BINS + step_bin(steps), value: 1)
+    let fb = if ew == MISSED { FAR_BINS } else { far_bin(e.x) }
+    counts.add(i: FAR_RAYS + fb, value: 1)
+    counts.add(i: FAR_STEPS + fb, value: steps)
+    let s = sun.load(id.x, id.y)
+    let sw0 = what_of(s)
+    if sw0 == UNASKED {
+        let _ = counts.add(i: SUN_UNASKED, value: 1)
+    } else {
+        let ss = steps_of(s)
+        let sw = if sw0 == MARCHING { SUN_OUT } else if sw0 == HIT { SUN_HIT } else { SUN_MISSED }
+        counts.add(i: sw, value: 1)
+        counts.add(i: SUN_SUM, value: ss)
+        counts.max(i: SUN_MOST, value: ss)
+        let _ = counts.add(i: SUN_BINS + step_bin(ss), value: 1)
+    }
+}
+
+/// The marcher as a way to see a world: what it drew (`drawn`), its rays' states between rounds,
+/// and what it said of them.
+pub struct MarchSight {
+    pub drawn: Picture,
+    /// Each pixel's ray's state, by turns in one and the other, the eye's and then the sun's.
+    state_a: Texture<Rgba32Float>,
+    state_b: Texture<Rgba32Float>,
+    sun_a: Texture<Rgba32Float>,
+    sun_b: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    /// The counts of a counted frame (`count`), and their read.
+    counts: GpuBuffer<u32>,
+    reads: Vec<Pending<u32>>,
+    /// The sky's light, cached as the mesh's sight caches it.
+    sky: SkyCache,
+    /// The frame asked to be counted, and how many frames have been drawn.
+    asked: bool,
+    asked_at: u32,
+    frames: u32,
+    /// The step's work said, and the field's numbers, once.
+    said: bool,
+    step_work: u32,
+    /// The work of a pixel's facing (its normal, by the field's gradient) and of its light, by
+    /// the compiler's count: what the surface's and the light's passes are banded by.
+    surface_work: u32,
+    light_work: u32,
+    /// The last of the plan's steps of the marcher it takes (docs/plans/one-field-one-marcher.md,
+    /// section 6: each step measured after the ones before it): all of them unless said.
+    plan_step: u32,
+}
+
+/// A marcher, as yet with nothing drawn.
+pub fn march_sight() -> MarchSight {
+    MarchSight {
+        drawn: picture(width: 1, height: 1),
+        state_a: texture(width: 1, height: 1),
+        state_b: texture(width: 1, height: 1),
+        sun_a: texture(width: 1, height: 1),
+        sun_b: texture(width: 1, height: 1),
+        width: 0,
+        height: 0,
+        counts: buffer(COUNTS),
+        reads: Vec::new(),
+        sky: sky_cache(),
+        asked: false,
+        asked_at: 0,
+        frames: 0,
+        said: false,
+        step_work: 0,
+        surface_work: 0,
+        light_work: 0,
+        plan_step: PLAN_STEPS,
+    }
+}
+
+/// `kind` rounds of `steps` steps a ray: how many to reach `most` steps.
+fn rounds(most: u32, steps: u32) -> u32 {
+    (most + steps - 1) / steps
+}
+
+impl MarchSight {
+    fn sized(mut self, width: u32, height: u32) {
+        if self.width == width && self.height == height {
+            return
+        }
+        self.drawn = picture(width, height)
+        self.drawn.placed = true
+        self.state_a = texture(width: width, height: height)
+        self.state_b = texture(width: width, height: height)
+        self.sun_a = texture(width: width, height: height)
+        self.sun_b = texture(width: width, height: height)
+        self.width = width
+        self.height = height
+    }
+
+    /// Takes the plan's steps of the marcher up to `step` only (section 6's order), to measure
+    /// each against the ones before it.
+    pub fn steps_of_plan(mut self, step: u32) {
+        self.plan_step = min(step, PLAN_STEPS)
+    }
+
+    /// Asks the next frame's rays to be counted and said (`march: ...` lines), once its counts
+    /// are back.
+    pub fn count(mut self) {
+        self.asked = true
+    }
+
+    /// A frame of nothing but the peak work rate's pass (`peaked`), `width` x `height`, into
+    /// `drawn.colour`: what `tools/march --peak` times alone and counts.
+    pub fn peak(mut self, width: u32, height: u32) {
+        self.sized(width, height)
+        label("march_peak")
+        let pp = begin_pass(mut self.drawn.colour, keep: false)
+        draw(pp, cover, peaked.bind(k: vec4(0.999, 0.998, 0.997, 0.996)), vertices: 3)
+        pp.end()
+    }
+
+    /// A frame of `world` under `sky` through `eye`, `width` x `height`, toned by `look`, into
+    /// `drawn`.
+    pub fn draw<W: World, S: Sky, L: Look>(
+        mut self,
+        world: W,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+    ) {
+        let none: Vec<With<Sphere, Substance>> = Vec::new()
+        self.draw_crowd(world, none, sky, look, eye, width, height)
+    }
+
+    /// A frame of `world` and a `crowd` of things of one kind (each its own thing, read from a
+    /// buffer: as many as `CROWD_MOST`), as `draw`.
+    pub fn draw_crowd<W: World, P: Field<Substance>, S: Sky, L: Look>(
+        mut self,
+        world: W,
+        crowd: Vec<P>,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+    ) {
+        self.sized(width, height)
+        self.frames += 1
+        self.sky.sync(sky)
+        let m = matter(world.field())
+        let v = view(eye, width, height)
+        // The crowd, each with its bound kept; its steepness and the sphere that holds it all.
+        let n = min(crowd.len(), CROWD_MOST)
+        var items: Vec<Held<P>> = Vec::new()
+        var crowd_steep: f32 = 1.0
+        var all = std::field::Bound { centre: m.held.xyz, radius: m.held.w, slope: 1.0 }
+        var item_work: u32 = 0
+        for i in 0..n {
+            let h = held(crowd[i])
+            crowd_steep = max(crowd_steep, crowd[i].lipschitz(SCOPE))
+            all = all.and(h.held)
+            items.push(h)
+            if i == 0 {
+                item_work = std::derive::work(|p: vec3| h.distance_within(p, SCOPE))
+            }
+        }
+        // (A buffer holds one thing at the least: with no crowd, none of it is asked.)
+        let cb: GpuBuffer<Held<P>> = if n == 0 { buffer(1) } else { buffer_of(items) }
+        let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: if self.plan_step >= 3 { OVER } else { 1.0 } }
+        // A step's work: the world's, each thing's kept bound asked, and two things asked whole.
+        let step = std::derive::work(|p: vec3| m.far(p)) + n * 40 + (if n > 0 { CROWD_NEAR * item_work } else { 0 })
+        let steps = round_steps(step)
+        let b = bands(width, height, steps, step)
+        if !self.said {
+            self.said = true
+            self.step_work = step
+            self.surface_work = std::derive::work(|p: vec3| m.facing_over(p, vec3(0.0, 1.0, 0.0), 0.001).x) + 4 * (n * 40 + CROWD_NEAR * item_work)
+            self.light_work = std::derive::work(|p: vec3| m.made_of(p).albedo.x) + 4 * 400 + n * 40 + CROWD_NEAR * item_work
+            let f = features()
+            print(f"march: the plan's steps to {self.plan_step}; step work {step} (the world's field, `Matter::far`), steepness {m.steep} (a crowd of {n}: {crowd_steep}), bound radius {w.held.w} m, rounds of {steps} steps in {b} bands, a facing {self.surface_work} work and a light {self.light_work}, eye {rounds(EYE_STEPS, steps)} rounds, sun {rounds(SUN_STEPS, steps)} rounds; subgroups {f.subgroups} of {f.subgroup_min} to {f.subgroup_max} invocations")
+        }
+        // The eye's rays, round by round, by turns into one state and the other.
+        label("march_eye")
+        let eye_rounds = rounds(EYE_STEPS, steps)
+        var into_a = true
+        for r in 0..eye_rounds {
+            if into_a {
+                let pass = begin_pass(mut self.state_a, keep: false)
+                banded_eye(pass, w, v, self.state_b, r, steps, b, width, height, n > 0)
+                pass.end()
+            } else {
+                let pass = begin_pass(mut self.state_b, keep: false)
+                banded_eye(pass, w, v, self.state_a, r, steps, b, width, height, n > 0)
+                pass.end()
+            }
+            into_a = !into_a
+        }
+        let eye_last_a = !into_a
+        // Where each ray met matter.
+        label("march_surface")
+        let sb = bands_of(width, height, self.surface_work)
+        let sp = begin_pass(mut self.drawn.place, keep: false)
+        if eye_last_a {
+            if n > 0 {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a, crowded: true), vertices: 3)
+                }
+            } else {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a, crowded: false), vertices: 3)
+                }
+            }
+        } else {
+            if n > 0 {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b, crowded: true), vertices: 3)
+                }
+            } else {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b, crowded: false), vertices: 3)
+                }
+            }
+        }
+        sp.end()
+        // The rays toward the sun.
+        label("march_sun")
+        let star = sky.sun()
+        let tan = tan(star.size)
+        let sun_rounds = rounds(SUN_STEPS, steps)
+        var sun_into_a = true
+        for r in 0..sun_rounds {
+            if sun_into_a {
+                let pass = begin_pass(mut self.sun_a, keep: false)
+                banded_sun(pass, w, v, self.drawn.place, self.sun_b, r, star.way, tan, steps, b, width, height, n > 0)
+                pass.end()
+            } else {
+                let pass = begin_pass(mut self.sun_b, keep: false)
+                banded_sun(pass, w, v, self.drawn.place, self.sun_a, r, star.way, tan, steps, b, width, height, n > 0)
+                pass.end()
+            }
+            sun_into_a = !sun_into_a
+        }
+        let sun_last_a = !sun_into_a
+        // The light.
+        label("march_light")
+        let turn = f32(self.frames % 64) * 0.015625
+        let lb = bands_of(width, height, self.light_work)
+        let lp = begin_pass(mut self.drawn.colour, keep: false)
+        borrow c = self.sky
+        if sun_last_a {
+            if n > 0 {
+                for k in 0..band_count(lb, height) {
+                    band(lp, k, lb, width, height)
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: true), vertices: 3)
+                }
+            } else {
+                for k in 0..band_count(lb, height) {
+                    band(lp, k, lb, width, height)
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: false), vertices: 3)
+                }
+            }
+        } else {
+            if n > 0 {
+                for k in 0..band_count(lb, height) {
+                    band(lp, k, lb, width, height)
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: true), vertices: 3)
+                }
+            } else {
+                for k in 0..band_count(lb, height) {
+                    band(lp, k, lb, width, height)
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: false), vertices: 3)
+                }
+            }
+        }
+        lp.end()
+        if self.asked {
+            self.asked = false
+            label("march_count")
+            write(mut self.counts, 0, [0; COUNTS])
+            if eye_last_a && sun_last_a {
+                dispatch(counted.bind(eye: self.state_a, sun: self.sun_a, counts: mut self.counts), over: (width, height))
+            } else if eye_last_a {
+                dispatch(counted.bind(eye: self.state_a, sun: self.sun_b, counts: mut self.counts), over: (width, height))
+            } else if sun_last_a {
+                dispatch(counted.bind(eye: self.state_b, sun: self.sun_a, counts: mut self.counts), over: (width, height))
+            } else {
+                dispatch(counted.bind(eye: self.state_b, sun: self.sun_b, counts: mut self.counts), over: (width, height))
+            }
+            self.reads.push(read(self.counts.items()))
+            self.asked_at = self.frames
+        }
+        self.said_counts()
+    }
+
+    /// The counts of a counted frame, said once they are back.
+    fn said_counts(mut self) {
+        if self.reads.len() == 0 {
+            return
+        }
+        match self.reads[0].poll() {
+            Some(Ok(c)) => {
+                let px = f64(self.width) * f64(self.height)
+                let eye_rays = f64(c[EYE_HIT] + c[EYE_MISSED] + c[EYE_OUT])
+                let sun_rays = f64(c[SUN_HIT] + c[SUN_MISSED] + c[SUN_OUT])
+                print(f"march: frame {self.asked_at} {self.width}x{self.height}: eye rays {c[EYE_HIT]} hit, {c[EYE_MISSED]} missed, {c[EYE_OUT]} out of steps; steps {c[EYE_SUM]} ({f64(c[EYE_SUM]) / max(eye_rays, 1.0)} a ray, {c[EYE_MOST]} at most)")
+                print(f"march: frame {self.asked_at}: sun rays {c[SUN_HIT]} met matter, {c[SUN_MISSED]} got out, {c[SUN_OUT]} out of steps, {c[SUN_UNASKED]} not asked; steps {c[SUN_SUM]} ({f64(c[SUN_SUM]) / max(sun_rays, 1.0)} a ray, {c[SUN_MOST]} at most)")
+                print(f"march: frame {self.asked_at}: steps a pixel {f64(c[EYE_SUM] + c[SUN_SUM]) / px}, counted work a pixel {f64(c[EYE_SUM] + c[SUN_SUM]) * f64(self.step_work) / px} (at {self.step_work} a step)")
+                var eh = String::new()
+                var sh = String::new()
+                for k in 0..STEP_BINS {
+                    eh.push_str(f" {c[EYE_BINS + k]}")
+                    sh.push_str(f" {c[SUN_BINS + k]}")
+                }
+                print(f"march: frame {self.asked_at}: eye steps histogram (0, 1, 2-3, 4-7, ..., 1024+):{eh}")
+                print(f"march: frame {self.asked_at}: sun steps histogram (0, 1, 2-3, 4-7, ..., 1024+):{sh}")
+                var fr = String::new()
+                for k in 0..(FAR_BINS + 1) {
+                    let n = c[FAR_RAYS + k]
+                    let st = c[FAR_STEPS + k]
+                    fr.push_str(f" [{k}] {n} rays {f64(st) / max(f64(n), 1.0)} steps;")
+                }
+                print(f"march: frame {self.asked_at}: eye steps by distance (bin 0 under 0.25 m, k from 0.25*2^(k-1) m, last the misses):{fr}")
+                self.reads = Vec::new()
+            },
+            Some(Err(_)) => {
+                self.reads = Vec::new()
+            },
+            None => {},
+        }
+    }
+}
+
+/// How many bands of `rows_of(b, height)` rows cover `height` rows (`b` at the most).
+fn band_count(b: u32, height: u32) -> u32 {
+    let rows = (height + b - 1) / b
+    (height + rows - 1) / rows
+}
+
+/// The draws after it in `pass` clipped to band `k` of `b` across a target `width` x `height`:
+/// so each band is a draw of its own, no draw's bound holds the GPU long, and the host can put
+/// each in a submission of its own.
+fn band<P: std::gpu::RenderPass>(pass: P, k: u32, b: u32, width: u32, height: u32) {
+    let rows = (height + b - 1) / b
+    let y = k * rows
+    pass.scissor(0, y, width, min(rows, height - y))
+}
+
+/// How many bands a pass whose fragment does `work` work over `width` x `height` pixels is drawn
+/// in (`bands`' rule: each band's bound within `BAND_MS`).
+fn bands_of(width: u32, height: u32, work: u32) -> u32 {
+    bands(width, height, 1, work)
+}
+
+/// A round of the eye's rays drawn in `b` bands of rows.
+fn banded_eye<M: Field<Substance>, P: Field<Substance>>(
+    pass: std::gpu::Pass<Rgba32Float>,
+    w: Asked<M, P>,
+    v: View,
+    prev: Texture<Rgba32Float>,
+    round: u32,
+    steps: u32,
+    b: u32,
+    width: u32,
+    height: u32,
+    crowded: bool,
+) {
+    let rows = (height + b - 1) / b
+    var y: u32 = 0
+    while y < height {
+        let h = min(rows, height - y)
+        pass.scissor(0, y, width, h)
+        if steps == 256 {
+            if crowded {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 256, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 256, crowded: false), vertices: 3)
+            }
+        } else if steps == 128 {
+            if crowded {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 128, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 128, crowded: false), vertices: 3)
+            }
+        } else if steps == 64 {
+            if crowded {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 64, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 64, crowded: false), vertices: 3)
+            }
+        } else if steps == 32 {
+            if crowded {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 32, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 32, crowded: false), vertices: 3)
+            }
+        } else if steps == 16 {
+            if crowded {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 16, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 16, crowded: false), vertices: 3)
+            }
+        } else {
+            if crowded {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 8, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, begun: round, steps: 8, crowded: false), vertices: 3)
+            }
+        }
+        y += h
+    }
+}
+
+/// A round of the sun's rays drawn in `b` bands of rows.
+fn banded_sun<M: Field<Substance>, P: Field<Substance>>(
+    pass: std::gpu::Pass<Rgba32Float>,
+    w: Asked<M, P>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    prev: Texture<Rgba32Float>,
+    round: u32,
+    way: vec3,
+    tan: f32,
+    steps: u32,
+    b: u32,
+    width: u32,
+    height: u32,
+    crowded: bool,
+) {
+    let rows = (height + b - 1) / b
+    var y: u32 = 0
+    while y < height {
+        let h = min(rows, height - y)
+        pass.scissor(0, y, width, h)
+        if steps == 256 {
+            if crowded {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 256, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 256, crowded: false), vertices: 3)
+            }
+        } else if steps == 128 {
+            if crowded {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 128, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 128, crowded: false), vertices: 3)
+            }
+        } else if steps == 64 {
+            if crowded {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 64, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 64, crowded: false), vertices: 3)
+            }
+        } else if steps == 32 {
+            if crowded {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 32, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 32, crowded: false), vertices: 3)
+            }
+        } else if steps == 16 {
+            if crowded {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 16, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 16, crowded: false), vertices: 3)
+            }
+        } else {
+            if crowded {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 8, crowded: true), vertices: 3)
+            } else {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, begun: round, way: way, tan: tan, steps: 8, crowded: false), vertices: 3)
+            }
+        }
+        y += h
+    }
+}

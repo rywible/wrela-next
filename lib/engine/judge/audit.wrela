@@ -23,6 +23,8 @@ use judge::bits::{CornerBits, corner_bits}
 use matter::matter::{Matter, matter}
 use matter::sky::Sky
 use matter::substance::Substance
+use march::march::MarchSight
+use matter::world::World
 use mesh::draw::{MeshSight, MeshWorld, mesh_sight}
 use picture::eye::{Eye, View, view}
 use picture::look::Look
@@ -30,7 +32,7 @@ use picture::screen::show
 use reference::traced::{FAR, HALVINGS, LEAST, LEAST_FAR}
 use std::field::{Field, Union, UnionAll}
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, Rgba32Float, Slots, Texture, buffer_of, copy_texture, dispatch,
+    Atomics, GlobalId, GpuBuffer, Rgba16Float, Rgba32Float, Slots, Texture, buffer_of, copy_texture, dispatch,
     label, limits, read, texture, write,
 }
 use std::collections::Vec
@@ -847,6 +849,8 @@ pub struct Auditing {
     kept_state: u32,
     kept_reads: Vec<(u64, Pending<u32>)>,
     kept_stores: Vec<Pending<u8>>,
+    /// A thing's counts were said and the next is begun: the sight draws afresh.
+    restart: bool,
 }
 
 // ---- an eye's march, kept ------------------------------------------------------------------------
@@ -911,6 +915,7 @@ pub fn auditing() -> Auditing {
         kept_state: MARCH_FRESH,
         kept_reads: Vec::new(),
         kept_stores: Vec::new(),
+        restart: false,
     }
 }
 
@@ -1075,13 +1080,61 @@ impl Auditing {
         width: u32,
         height: u32,
     ) {
+        match self.begun(thing, b, what, eyes, width, height) {
+            Some(eye) => {
+                mesh.drawn_only(world, sky, look, eye, width, height, subframes: 1)
+                let settled = mesh.settled()
+                let why = if settled { String::new() } else { mesh.unsettled_why() }
+                let state = vec3u(if settled { 1 } else { 0 }, if mesh.kept_whole() { 1 } else { 0 }, mesh.overflowed())
+                self.drawn_as(thing, eye, what, mesh.drawn.place, mesh.drawn.colour, state, why, width, height)
+            },
+            None => {
+                if self.restart {
+                    self.restart = false
+                    mesh = mesh_sight(gi: false, place: mesh.place, cell_px: mesh.cell_px)
+                }
+            },
+        }
+    }
+
+    /// A frame of the audit of `thing`, as `frame`, its eyes drawn by the marcher (`engine::march`)
+    /// from `world`'s field and `crowd`'s things: a march keeps nothing between frames, so each eye is settled at its
+    /// first frame.
+    pub fn frame_marched<W: World, P: Field<Substance>, T: Marched, S: Sky, L: Look>(
+        mut self,
+        march: mut MarchSight,
+        world: W,
+        crowd: Vec<P>,
+        thing: T,
+        b: vec4,
+        what: str,
+        eyes: u32,
+        sky: S,
+        look: L,
+        width: u32,
+        height: u32,
+    ) {
+        match self.begun(thing, b, what, eyes, width, height) {
+            Some(eye) => {
+                march.draw_crowd(world, crowd, sky, look, eye, width, height)
+                self.drawn_as(thing, eye, what, march.drawn.place, march.drawn.colour, vec3u(1, 1, 0), String::new(), width, height)
+            },
+            None => {
+                self.restart = false
+            },
+        }
+    }
+
+    /// The eye of the audit's next frame of `thing`, or none where this frame has no picture to
+    /// draw (a thing's counts being said, the next begun: `restart`; the cut's picture made).
+    fn begun<T: Marched>(mut self, thing: T, b: vec4, what: str, eyes: u32, width: u32, height: u32) -> Option<Eye> {
         if self.only < eyes && self.eye_k < self.only {
             self.eye_k = self.only
         }
         if self.eye_k >= eyes || (self.only < eyes && self.eye_k > self.only) {
             if !self.cut_said {
                 self.cut_said = self.cut.say(f"{what}, the frame of the cut to each of {eyes} eyes")
-                return
+                return None
             }
             if self.audit.say(f"{what}, {eyes} eyes, settled") {
                 self.cut_said = false
@@ -1100,9 +1153,9 @@ impl Auditing {
                 self.stroll_step = vec3(0.0)
                 self.moving = 0
                 self.moved = 0
-                mesh = mesh_sight(gi: false, place: mesh.place, cell_px: mesh.cell_px)
+                self.restart = true
             }
-            return
+            return None
         }
         let field = thing.field()
         // Each thing's strict corners held to the CPU's bits, once, while its eyes are drawn.
@@ -1142,19 +1195,37 @@ impl Auditing {
         }
         if self.cut_place.width() != width || self.cut_place.height() != height {
             self.cut_place = texture(width: width, height: height)
-            return
+            return None
         }
-        mesh.drawn_only(world, sky, look, eye, width, height, subframes: 1)
+        Some(eye)
+    }
+
+    /// The frame's picture (`place`, `colour`), drawn through `eye`, taken: shown, kept as the
+    /// cut's where it is the eye's first, and held to the field once the eye is settled (`state`:
+    /// settled, its kept samples whole, the bits it overflowed; `why` it isn't settled).
+    fn drawn_as<T: Marched>(
+        mut self,
+        thing: T,
+        eye: Eye,
+        what: str,
+        place: Texture<Rgba32Float>,
+        colour: Texture<Rgba16Float>,
+        state: vec3u,
+        why: String,
+        width: u32,
+        height: u32,
+    ) {
+        let n = 5 * width * height
         if self.moving > 0 && self.eye_k % 2 == 1 && self.moved + 1 < self.moving {
             // A frame of the thing's motion: drawn, not held.
             self.moved += 1
-            show(mesh.drawn.colour)
+            show(colour)
             return
         }
         self.drawn += 1
-        show(mesh.drawn.colour)
+        show(colour)
         if self.drawn == 1 {
-            copy_texture(from: mesh.drawn.place.level(0), to: self.cut_place.level_mut(0))
+            copy_texture(from: place.level(0), to: self.cut_place.level_mut(0))
             self.marched = 0
             // Its march as it was kept, asked for (`kept_march`).
             var h = Hasher::new()
@@ -1204,8 +1275,8 @@ impl Auditing {
             // (Settled, and its exact cells drawn from their kept samples where it keeps any
             // (`MeshSight::kept_whole`), so the picture judged is the one the frames after show: an
             // eye whose samples are not whole by `settle_most` is judged as it is, and counted.)
-            let settled = mesh.settled()
-            let whole = mesh.kept_whole()
+            let settled = state.x != 0
+            let whole = state.y != 0
             if (settled && whole) || self.drawn >= self.settle_most {
                 self.settle_drawn = self.drawn
                 if settled && !whole {
@@ -1213,11 +1284,11 @@ impl Auditing {
                 }
                 if !settled {
                     self.unsettled += 1
-                    print(f"audit: {what}: eye {self.eye_k} held unsettled at frame {self.drawn}: {mesh.unsettled_why()}")
+                    print(f"audit: {what}: eye {self.eye_k} held unsettled at frame {self.drawn}: {why}")
                 }
-                if mesh.overflowed() != 0 {
+                if state.z != 0 {
                     self.overflows += 1
-                    self.overflow_bits |= mesh.overflowed()
+                    self.overflow_bits |= state.z
                 }
             }
         }
@@ -1225,7 +1296,7 @@ impl Auditing {
             return
         }
         self.cut.held(self.hits, eye, self.cut_place, width, height, self.eye_k)
-        self.audit.held(self.hits, eye, mesh.drawn.place, width, height, self.eye_k)
+        self.audit.held(self.hits, eye, place, width, height, self.eye_k)
         self.most = max(self.most, self.settle_drawn)
         self.summed += self.settle_drawn
         self.drawn = 0
@@ -1234,6 +1305,7 @@ impl Auditing {
         self.eye_k += 1
     }
 }
+
 
 /// `eye`, moved out of `field`'s matter along its way from the middle of the view where it is in it.
 fn out_of<M: Field<Substance>>(field: M, eye: Eye) -> Eye {

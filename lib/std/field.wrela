@@ -722,6 +722,10 @@ impl<S: Surface> Surface for Skinned<S> {
         self.posed.distance(p)
     }
 
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.posed.distance_within(p, most)
+    }
+
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.posed.masked(p, live, first)
     }
@@ -956,6 +960,11 @@ impl<S: Surface + StateHash, D: Deform> Surface for Deformed<S, D> {
 
     fn distance(self, p: vec3) -> f32 {
         self.inner.distance(self.by.inverse(p)) / self.by.stretch()
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let st = self.by.stretch()
+        self.inner.distance_within(self.by.inverse(p), most * st) / st
     }
 
     /// The rest surface's ball, carried (`Deform::bound`). Outside it the distance rises no
@@ -2011,7 +2020,7 @@ fn joined(a: Interval, b: Pruned, first: u32, na: u32, nb: u32, k: f32) -> Prune
 /// `p` is at least `slope` times `p`'s distance from the sphere: exactly so for a surface whose
 /// distance is exact (slope 1); for one whose distance is a bound, `slope` is what the surface
 /// states (the ellipsoid's 0.5 is an assumption, not a proof).
-pub struct Bound: Copy + GpuData {
+pub struct Bound: Copy + GpuData + Eq + StateHash {
     pub centre: vec3,
     pub radius: f32,
     pub slope: f32,
@@ -2413,6 +2422,11 @@ impl Surface for Sphere {
         length(p) - self.radius
     }
 
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
     fn bound(self) -> Bound {
         Bound { centre: vec3(), radius: self.radius, slope: 1.0 }
     }
@@ -2558,6 +2572,11 @@ impl Surface for Ellipsoid {
         (k0 - 1.0) * clamp(k0 / max(k1, 0.000000001), shortest, longest)
     }
 
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
     fn bound(self) -> Bound {
         // The usual bound's distance, assumed to fall off at least half as fast as the true
         // distance does.
@@ -2617,6 +2636,11 @@ impl Surface for Oval {
         k0 * (k0 - 1.0) / max(k1, 0.000000001)
     }
 
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
     fn bound(self) -> Bound {
         ellipsoid(self.radii).bound()
     }
@@ -2669,6 +2693,11 @@ impl<const N: u32> Surface for Tube<N> {
             d = min(d, c.distance(p))
         }
         d
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
     }
 
     /// Its cones' bounds, joined.
@@ -2763,6 +2792,11 @@ impl Surface for RoundCone {
         }
     }
 
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
     fn bound(self) -> Bound {
         let half = 0.5 * length(self.b - self.a)
         Bound { centre: 0.5 * (self.a + self.b), radius: half + max(self.r1, self.r2), slope: 1.0 }
@@ -2800,6 +2834,11 @@ impl Surface for Cuboid {
     /// straddling on faces, keeping affine bounds and gradients exact there.
     fn distance(self, p: vec3) -> f32 {
         box_distance(p, vec3(0.0), self.half)
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
     }
 
     fn bound(self) -> Bound {
@@ -3837,6 +3876,16 @@ impl<A: Surface, B: Surface> Surface for Intersect<A, B> {
         max(self.a.distance(p), self.b.distance(p))
     }
 
+    /// `a` within `most` first: its `max` with `b` is at least it, so where `a` is at least
+    /// `most` nothing more is asked.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let a = self.a.distance_within(p, most)
+        if a >= most {
+            return a
+        }
+        max(a, self.b.distance_within(p, most))
+    }
+
     fn bound(self) -> Bound {
         // Its distance is at least each operand's: the tighter bound holds.
         let (a, b) = (self.a.bound(), self.b.bound())
@@ -3978,6 +4027,13 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
 
     fn distance(self, p: vec3) -> f32 {
         self.map.distance_out(self.inner.distance(self.map.local(p)))
+    }
+
+    /// Its surface's, asked where the map takes the point within `most` in its own space.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.map.distance_out(
+            self.inner.distance_within(self.map.local(p), self.map.distance_in(most)),
+        )
     }
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
@@ -4292,6 +4348,17 @@ impl<S: Surface, N: Noise> Surface for Displace<S, N> {
         self.inner.distance(p) + self.amp * self.noise.value(p)
     }
 
+    /// Its surface within `most` and its reach: where that is past it, the displacement can
+    /// bring it no nearer than `most`.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let reach = self.reach()
+        let d = self.inner.distance_within(p, most + reach)
+        if d >= most + reach {
+            return d - reach
+        }
+        d + self.amp * self.noise.value(p)
+    }
+
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.inner.masked(p, live, first) + self.amp * self.noise.value(p)
     }
@@ -4487,6 +4554,21 @@ impl<A: Surface, B: Surface> Surface for SmoothSubtract<A, B> {
         smax(self.a.distance(p), -self.b.distance(p), self.k)
     }
 
+    /// `a` within `most` (the smooth maximum is at least `a`), then `b` only within `k` less
+    /// `a`: past that `-b` is `k` or more below `a`, where `smax` is `a` exactly.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let a = self.a.distance_within(p, most)
+        if a >= most {
+            return a
+        }
+        let k = max(self.k, 0.0)
+        let b = self.b.distance_within(p, k - a)
+        if b >= k - a {
+            return a
+        }
+        smax(a, -b, self.k)
+    }
+
     /// `a`'s: the smooth maximum is at least the larger, so at least `a`'s distance.
     fn bound(self) -> Bound {
         self.a.bound()
@@ -4579,6 +4661,19 @@ impl<A: Surface, B: Surface> Surface for SmoothIntersect<A, B> {
 
     fn distance(self, p: vec3) -> f32 {
         smax(self.a.distance(p), self.b.distance(p), self.k)
+    }
+
+    /// Each within `most`: the smooth maximum is at least either.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let a = self.a.distance_within(p, most)
+        if a >= most {
+            return a
+        }
+        let b = self.b.distance_within(p, most)
+        if b >= most {
+            return b
+        }
+        smax(a, b, self.k)
     }
 
     /// The tighter operand's: the smooth maximum is at least each distance.
@@ -4684,6 +4779,10 @@ impl<S: Surface> Surface for Mirror<S> {
         self.inner.distance(mirrored(p))
     }
 
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(mirrored(p), most)
+    }
+
     /// The surface's bound and its image's, joined.
     fn bound(self) -> Bound {
         let b = self.inner.bound()
@@ -4769,6 +4868,10 @@ impl<S: Surface> Surface for Named<S> {
 
     fn distance(self, p: vec3) -> f32 {
         self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
     }
 
     fn bound(self) -> Bound {
@@ -5061,6 +5164,11 @@ impl<S: Surface> Surface for ToBound<S> {
 
     fn distance(self, p: vec3) -> f32 {
         clamp(self.inner.distance(p), -self.near, self.near) * self.scale
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let d = self.inner.distance_within(p, most / max(self.scale, 1.0e-30))
+        clamp(d, -self.near, self.near) * self.scale
     }
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
@@ -5711,6 +5819,10 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
         self.inner.distance(p)
     }
 
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
     /// Its surface's: a skinned surface's rest pose (`skin_shape_hash`, the `rest_` asks, all
     /// passed on) is in this frame's local space, and is drawn moved by it.
     fn rigid_frame(self) -> Rigid {
@@ -6231,6 +6343,197 @@ impl<C, S: Field<C>> Field<C> for Named<S> {
 
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
+    }
+}
+
+/// A surface with its bound worked out once where it was made (on the CPU, `held`), kept beside
+/// it: what `distance_within` reads to skip it whole with one test, where working out a deep
+/// tree's bound at each point asked would cost more than the test saves. A thing of the world
+/// is one (`engine::matter::world`): so the world's field is a tree of unions, each thing with
+/// its bound. Everything else is its surface's.
+pub struct Held<S>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub held: Bound,
+}
+
+/// `inner`, its bound worked out now and kept (`Held`).
+pub fn held<S: Surface>(inner: S) -> Held<S> {
+    Held { inner, held: inner.bound() }
+}
+
+impl<S: Surface> Surface for Held<S> {
+    const MAY_SKIN: bool = S::MAY_SKIN
+    const DEFORMED: bool = S::DEFORMED
+
+    /// Past `most` by its kept bound, that bound; else its surface's, within `most`.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most {
+            return below
+        }
+        self.inner.distance_within(p, most)
+    }
+
+    fn bound(self) -> Bound {
+        self.held
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_state(self, i: u32, h: mut Hasher) -> bool {
+        self.inner.part_state(i, mut h)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, stretch: f32, live: Live, first: u32) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, to: MapBox, live: Live, first: u32) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn rigid_frame(self) -> Rigid {
+        self.inner.rigid_frame()
+    }
+
+    fn rigid_shape_hash(self) -> Option<u64> {
+        self.inner.rigid_shape_hash()
+    }
+
+    fn skin_shape_hash(self) -> Option<u64> {
+        self.inner.skin_shape_hash()
+    }
+
+    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
+        self.inner.rest_distance_live(p, live)
+    }
+
+    fn rest_pruned<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, stretch: f32, live: Live, first: u32) -> Pruned {
+        self.inner.rest_pruned(over, at, stretch, live, first)
+    }
+
+    fn rest_bound(self) -> Bound {
+        self.inner.rest_bound()
+    }
+
+    fn rest_interval_near(self, b: Box3) -> Interval {
+        self.inner.rest_interval_near(b)
+    }
+
+    fn rest_skin_weights(self, p: vec3) -> vec2u {
+        self.inner.rest_skin_weights(p)
+    }
+
+    fn skin_bone_count(self) -> u32 {
+        self.inner.skin_bone_count()
+    }
+
+    fn skin_bone(self, i: u32) -> DualQuat {
+        self.inner.skin_bone(i)
+    }
+
+    fn posed_local_distance(self, p: vec3) -> f32 {
+        self.inner.posed_local_distance(p)
+    }
+
+    fn deform(self, p: vec3, n: vec3) -> (vec3, vec3) {
+        self.inner.deform(p, n)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+}
+
+impl<C, S: Field<C>> Field<C> for Held<S> {
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(p)
+    }
+
+    fn has_constant_channels(self) -> bool {
+        self.inner.has_constant_channels()
+    }
+
+    fn has_local_channels(self) -> bool {
+        self.inner.has_local_channels()
+    }
+
+    fn rest_channels(self, p: vec3) -> C {
+        self.inner.rest_channels(p)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+
+    fn uses_kept(self) -> bool {
+        self.inner.uses_kept()
+    }
+
+    fn kept(self, p: vec3, part: u32) -> vec4 {
+        self.inner.kept(p, part)
+    }
+
+    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
+        self.inner.channels_kept(p, part, kept)
+    }
+
+    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
+        self.inner.channels_kept_exact(p, part, kept)
+    }
+
+    fn kept_at(self, p: vec3) -> (f32, u32, vec4) {
+        self.inner.kept_at(p)
     }
 }
 

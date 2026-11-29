@@ -55,7 +55,9 @@ impl<M: Field<Substance>> Matter<M> {
     /// surface, so a ray may step this far and not pass it. Under 0 inside matter (and then, as
     /// far as its size goes, how far in at the least).
     pub fn far(self, p: vec3) -> f32 {
-        let v = clamp(self.field.distance(p), -SCOPE, SCOPE) / self.steep
+        // Only what is within `SCOPE` is asked (`Surface::distance_within`: a part whose bound
+        // is past what is nearer already is skipped); past it, the step is `SCOPE` anyway.
+        let v = clamp(self.field.distance_within(p, SCOPE), -SCOPE, SCOPE) / self.steep
         // Outside the sphere that holds it, the field says how far it is at the least.
         let out = self.slope * (length(p - self.held.xyz) - self.held.w)
         max(v, out)
@@ -98,6 +100,29 @@ impl<M: Field<Substance>> Matter<M> {
         )
         if dot(side, side) > 1.0e-16 {
             return normalize(side)
+        }
+        came
+    }
+
+    /// Which way matter faces at `p` on its surface as a footprint `across` m wide sees it
+    /// (unit, out of it): its distance's slope over a tetrahedron of four points `across` / 2
+    /// from `p`, each asked within `SCOPE` (`Surface::distance_within`: bit for bit the distance
+    /// there, a part whose bound is past the nearest not asked). Where the slope vanishes, back
+    /// along `came` (unit). The four asks are one call in a loop, so the field's code is written
+    /// once. (M. Quilez, "Normals for an SDF", the tetrahedron technique.)
+    pub fn facing_over(self, p: vec3, came: vec3, across: f32) -> vec3 {
+        let h = 0.5 * max(across, 1.0e-5)
+        var g = vec3(0.0)
+        for k in 0..4 {
+            let e = vec3(
+                if k == 0 || k == 3 { 1.0 } else { -1.0 },
+                if k >= 2 { 1.0 } else { -1.0 },
+                if k == 1 || k == 3 { 1.0 } else { -1.0 },
+            )
+            g += e * self.field.distance_within(p + e * h, SCOPE)
+        }
+        if dot(g, g) > 1.0e-20 {
+            return normalize(g)
         }
         came
     }

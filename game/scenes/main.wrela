@@ -47,6 +47,7 @@ use engine::mesh::rings::{COARSE_BATCHES, COARSE_ROWS, COARSE_ROW_WORDS}
 use engine::picture::screen::show
 use engine::matter::edits::{WorldEdits, edit_capsule_sub, edit_sphere_sub, edited, world_edits}
 use engine::mesh::draw::{MeshSight, MeshWorld, mesh_sight}
+use engine::march::march::{MarchSight, march_sight}
 use engine::picture::eye::Eye
 use engine::matter::height::{Height, HeightSample}
 use engine::matter::medium::{Medium, MediumSample}
@@ -82,13 +83,24 @@ use world::shelf::shelf
 use world::stack::{TALL_STACK, stack}
 use world::table::table
 use world::stage::{Block, PAINT, Stage, stage}
-use std::field::{Surface, Translate, cuboid, sphere}
+use std::field::{Field, Sphere, Surface, Translate, With, cuboid, sphere}
 
 /// Which scene (see the head of the file).
 pub const SCENE: u32 = 0
 
 /// Whether the engine's picture is held to the reference.
 pub const JUDGE: bool = false
+
+/// Whether the scene is drawn by the marcher (`engine::march`: the world's field asked along each
+/// ray, no mesh) in place of the mesh, and the frame whose rays it counts and says (`march: ...`;
+/// 0 for none).
+pub const MARCH: bool = false
+pub const MARCH_COUNT: u32 = 40
+/// The last of the plan's steps of the marcher taken (`MarchSight::steps_of_plan`: section 6 of
+/// docs/plans/one-field-one-marcher.md), to measure each; past the last, all of them.
+pub const MARCH_STEP: u32 = 1000
+/// Whether each frame is the marcher's peak work rate's pass alone (`tools/march --peak`).
+pub const MARCH_PEAK: bool = false
 
 /// Whether the engine's sun visibility is held to the reference's shadow rays
 /// (`engine::judge::sunlight`): the scene is drawn until its meshes are settled (`SUN_SETTLE` frames
@@ -267,6 +279,7 @@ impl Medium for SeaMist {
 
 pub struct Program {
     mesh: MeshSight,
+    march: MarchSight,
     judging: Judging<SHOW>,
     walk: Move,
     rig: Rig,
@@ -299,6 +312,7 @@ pub struct Program {
 pub fn init() -> Program {
     Program {
         mesh: mesh_sight(gi: !JUDGE || SKY_HIDDEN, place: PLACE, cell_px: CELL_PX),
+        march: marched_sight(),
         judging: judging::<SHOW>(
             reference(looks: LOOKS, rays: RAYS, bounces: 0, light: if SKY_HIDDEN { WHOLE } else {
                 SIMPLE
@@ -659,6 +673,30 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             intensity: 0.85,
         )
         let arena_look = cinema(EXPOSURE * 0.88, bloom_strength: 0.065, bloom_threshold: 1.65)
+        let arena_eye = if VIEW == 3 {
+            arena_walk_eye(p.frames)
+        } else if VIEW == 4 {
+            running_eye(ARENA_EYE, p.frames)
+        } else if VIEW == 5 {
+            turning_eye(ARENA_EYE, p.frames)
+        } else { ARENA_EYE }
+        if MARCH {
+            // The marcher asks one field: the pools' things joined (the sea, the mist and the
+            // sand's grains are not marched yet).
+            let marched_world = one(arena_courtyard())
+                .and(one(arena_pillars()))
+                .and(one(arena_brazier_stands()))
+                .and(one(arena_flames(t).union()))
+                .and(one(parry_arc(t)))
+                .and(one(ward_halo(t)))
+                .and(one(ward_tether(t)))
+                .and(one(rival_orb(t)))
+                .and(one(glass_barrage(t).union()))
+                .and(one(hero))
+                .and(one(rival))
+            marched(mut p, marched_world, arena_sky, arena_look, arena_eye, width, height)
+            return
+        }
         drawn_whole(
             mut p,
             world,
@@ -667,13 +705,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             parry_sand_cloud(t),
             arena_sky,
             arena_look,
-            if VIEW == 3 {
-                arena_walk_eye(p.frames)
-            } else if VIEW == 4 {
-                running_eye(ARENA_EYE, p.frames)
-            } else if VIEW == 5 {
-                turning_eye(ARENA_EYE, p.frames)
-            } else { ARENA_EYE },
+            arena_eye,
             width,
             height,
         )
@@ -683,14 +715,23 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // 100 m occluded stone citadel + 256 walking creatures: stresses 2-pass Reversed-Z Hi-Z
         // occlusion culling (`> 60%` occluded bricks culled, `< 10 ms` on Apple M4).
         let n_creatures = if CREATURES > 1 { CREATURES } else { 256 }
+        let cit_sky = atmosphere(vec3(-0.42, 0.36, 0.83), turbidity: 2.2, intensity: 1.05)
+        let cit_look = cinema(EXPOSURE * 1.05, bloom_strength: 0.05, bloom_threshold: 1.5)
+        if MARCH {
+            // The marcher asks the citadel's field and its bodies, a crowd read from a buffer.
+            var crowd: Vec<Translate<Creature>> = Vec::new()
+            for i in 0..n_creatures {
+                crowd.push(creature(posed(p, t + 0.29 * f32(i))).translate(in_the_citadel(i, n_creatures)))
+            }
+            marched_crowd(mut p, one(citadel()), crowd, cit_sky, cit_look, CITADEL_EYE, width, height)
+            return
+        }
         var bodies: Vec<Translate<Creature>> = Vec::new()
         for i in 0..n_creatures {
             let at = in_the_citadel(i, n_creatures)
             bodies.push(creature(posed(p, t + 0.29 * f32(i))).translate(at))
         }
         let world = one(citadel()).and(pool(take bodies))
-        let cit_sky = atmosphere(vec3(-0.42, 0.36, 0.83), turbidity: 2.2, intensity: 1.05)
-        let cit_look = cinema(EXPOSURE * 1.05, bloom_strength: 0.05, bloom_threshold: 1.5)
         p.mesh.draw(world, cit_sky, cit_look, CITADEL_EYE, width, height)
         coarse_counted(mut p, CITADEL_EYE, width, height)
         if p.frames == 30 {
@@ -790,6 +831,17 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             intensity: 0.85,
         )
         let parry_look = cinema(EXPOSURE * 0.88, bloom_strength: 0.065, bloom_threshold: 1.65)
+        if MARCH {
+            // The marcher asks one field: the pieces joined (the sand is not marched yet).
+            let marched_world = one(arena_courtyard())
+                .and(one(arena_pillars()))
+                .and(one(arena_brazier_stands()))
+                .and(one(now.bolt))
+                .and(one(now.branch))
+                .and(one(now.pieces.union()))
+            marched(mut p, marched_world, parry_sky, parry_look, PARRY_EYE, width, height)
+            return
+        }
         // The sand is a cloud of grains far finer than a pixel: a medium, drawn in the volume.
         drawn_whole(mut p, world, engine::matter::height::NoHeight {}, now.sand, NoSwarm {}, parry_sky, parry_look, PARRY_EYE, width, height)
         return
@@ -920,10 +972,59 @@ fn framed<W: engine::matter::world::World + MeshWorld, S: engine::matter::sky::S
         if FAULTS {
             p.judging.faults(p.mesh, eye, FAULT_AT)
         }
+    } else if MARCH {
+        marched(mut p, world, sky, look, eye, width, height)
     } else {
         p.mesh.draw(world, sky, look, eye, width, height)
         coarse_counted(mut p, eye, width, height)
     }
+}
+
+/// The marcher, taking the plan's steps to `MARCH_STEP`.
+fn marched_sight() -> MarchSight {
+    var m = march_sight()
+    m.steps_of_plan(MARCH_STEP)
+    m
+}
+
+/// A frame of `world` through `eye` drawn by the marcher, its rays counted at `MARCH_COUNT`.
+fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
+    p: mut Program,
+    world: W,
+    sky: S,
+    look: L,
+    eye: Eye,
+    width: u32,
+    height: u32,
+) {
+    if MARCH_PEAK {
+        p.march.peak(width, height)
+        show(p.march.drawn.colour)
+        return
+    }
+    if p.frames == MARCH_COUNT {
+        p.march.count()
+    }
+    p.march.draw(world, sky, look, eye, width, height)
+    show(p.march.drawn.colour)
+}
+
+/// A frame of `world` and `crowd` through `eye` drawn by the marcher, as `marched`.
+fn marched_crowd<W: engine::matter::world::World, P: Field<engine::matter::substance::Substance>, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
+    p: mut Program,
+    world: W,
+    crowd: Vec<P>,
+    sky: S,
+    look: L,
+    eye: Eye,
+    width: u32,
+    height: u32,
+) {
+    if p.frames == MARCH_COUNT {
+        p.march.count()
+    }
+    p.march.draw_crowd(world, crowd, sky, look, eye, width, height)
+    show(p.march.drawn.colour)
 }
 
 /// The last frame the gate reads of a still view and of a moving one (`tools/gate`'s
@@ -1095,6 +1196,29 @@ const AUDIT_MOVES: u32 = 8
 /// creatures (one `Pool`), the citadel's gate with a crowd behind it (occlusion culling), a column
 /// cut while seen, a stroll past the pillars, the glass barrage, the carved table, and the
 /// grimoire, in turn.
+/// A frame of the hole audit of `thing` (`Auditing::frame`): its eye drawn by the mesh from
+/// `world`, or (`MARCH`) by the marcher from `marched` and `crowd`, the same things.
+fn audit_kind<W: MeshWorld, V: engine::matter::world::World, P: Field<engine::matter::substance::Substance>, T: engine::judge::audit::Marched, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
+    p: mut Program,
+    world: W,
+    marched: V,
+    crowd: Vec<P>,
+    thing: T,
+    b: vec4,
+    what: str,
+    eyes: u32,
+    sky: S,
+    look: L,
+    width: u32,
+    height: u32,
+) {
+    if MARCH {
+        p.auditing.frame_marched(mut p.march, marched, crowd, thing, b, what, eyes, sky, look, width, height)
+    } else {
+        p.auditing.frame(mut p.mesh, world, thing, b, what, eyes, sky, look, width, height)
+    }
+}
+
 fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     p: mut Program,
     sky: S,
@@ -1120,9 +1244,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     }
     if k == 0 {
         let field = stage()
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             vec4(0.0, 1.0, 0.0, 9.0),
             "the stage",
@@ -1135,9 +1261,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     } else if k == 1 {
         // (Walking from eye to eye, still while an eye settles.)
         let body = creature(posed(p, PACE * f32(AUDIT_EYES + 2 + p.auditing.eye())))
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(body),
+            one(body),
+            no_crowd(),
             whole(body),
             vec4(0.0, 0.62, 0.0, 0.8),
             "the creature walking",
@@ -1149,9 +1277,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 2 {
         let field = stack(TALL_STACK)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             vec4(0.0, 20.0, 0.0, 28.0),
             "the stack",
@@ -1163,9 +1293,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 3 {
         let field = arena_pillars()
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "the arena's pillars",
@@ -1177,9 +1309,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 4 {
         let field = arena_brazier_stands()
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "the arena's braziers",
@@ -1191,9 +1325,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 5 {
         let field = arena_flames(0.0)[0]
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "a brazier's flame",
@@ -1205,9 +1341,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 6 {
         let field = parry_arc(0.0)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "the ward",
@@ -1229,9 +1367,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
             ),
         )
         let field = edited(marble_column(), log)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "the CSG-cut column",
@@ -1243,9 +1383,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 8 {
         let bodies = crowd(p, AUDIT_EYES + 2 + p.auditing.eye())
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             pool_of(bodies),
+            one(bodies[0]),
+            crowd_after_first(bodies),
             each(bodies),
             bounded(bodies.union()),
             "a crowd",
@@ -1273,9 +1415,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
             )
         }
         let field = edited(marble_column(), log)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             // Eyes from four times its bound out: a cut patches in place only where it meets
             // no seam between levels (`try_patch_dirty`), as seen from farther.
@@ -1292,9 +1436,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         // eye sees was made for an eye a step back (within `eye_step` of it, or re-made).
         p.auditing.stroll(vec3(0.0049, 0.0021, 0.0049))
         let field = arena_pillars()
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "a walk past the pillars",
@@ -1308,9 +1454,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         // The glass barrage: fourteen faceted shards, transmissive, as one `Pool` (the audit sees
         // glass: `MeshSight::drawn_only` puts it in its picture's place).
         let shards = glass_barrage(0.5)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             pool_of(shards),
+            one(shards.union()),
+            no_crowd(),
             each(shards),
             bounded(shards.union()),
             "the glass barrage",
@@ -1322,9 +1470,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 9 {
         let bodies = crowd(p, AUDIT_EYES + 2 + p.auditing.eye())
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(citadel()).and(pool_of(bodies)),
+            one(citadel()),
+            bodies_of(bodies),
             both(whole(citadel()), each(bodies)),
             bounded(citadel().union(bodies.union())),
             "the citadel's gate with a crowd behind it",
@@ -1336,9 +1486,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else if k == 13 {
         let field = table()
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             vec4(0.0, 0.38, 0.0, 0.8),
             "the carved table",
@@ -1353,9 +1505,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         p.auditing.move_eyes(AUDIT_MOVES)
         let at = 0.31 * f32(p.auditing.eye() / 2) + PACE * f32(p.auditing.moment())
         let field = bolt(time: at, struck: 1.0)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             vec4(bounded(field).xyz, 4.0 * bounded(field).w),
             "the bolt as it strikes",
@@ -1379,9 +1533,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
             }
         }
         let field = world::parry::branch_pieces(since, landings)[which]
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             vec4(bounded(field).xyz, 4.0 * bounded(field).w),
             "a piece of the branch as it falls",
@@ -1394,9 +1550,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     } else if k == 18 {
         // The branch of glass, a third of a second after the stroke fused it.
         let field = glass_branch(age: 0.3, whole: 1.0)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "the branch of glass",
@@ -1414,9 +1572,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         p.auditing.move_eyes(AUDIT_MOVES)
         let at = 0.9 * f32(p.auditing.eye() / 2) + PACE * f32(p.auditing.moment())
         let field = arena_flames(at)[0]
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             // Eyes from four times its bound out, where one grid holds it (no seam between
             // levels): a camera's distance, and where a mesh may be carried from frame to frame.
@@ -1433,9 +1593,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         p.auditing.move_eyes(AUDIT_MOVES)
         let at = 0.9 * f32(p.auditing.eye() / 2) + PACE * f32(p.auditing.moment())
         let field = parry_arc(at)
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             // Eyes from four times its bound out, where one grid holds it (no seam between
             // levels): a camera's distance, and where a mesh may be carried from frame to frame.
@@ -1449,9 +1611,11 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         )
     } else {
         let field = grimoire()
-        p.auditing.frame(
-            mut p.mesh,
+        audit_kind(
+            mut p,
             one(field),
+            one(field),
+            no_crowd(),
             whole(field),
             bounded(field),
             "the grimoire",
@@ -1466,6 +1630,29 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
 
 /// The audit's crowd: twelve creatures out of step, where the citadel's vanguard stands (in its
 /// forecourt and behind its gate), at moment `k`.
+/// No crowd: the marcher's world alone (`audit_kind`).
+fn no_crowd() -> Vec<With<Sphere, engine::matter::substance::Substance>> {
+    Vec::new()
+}
+
+/// The things of `bodies` as a crowd of the marcher's.
+fn bodies_of<M: Copy, const N: u32>(bodies: [M; N]) -> Vec<M> {
+    var out: Vec<M> = Vec::new()
+    for i in 0..N {
+        out.push(bodies[i])
+    }
+    out
+}
+
+/// The things of `bodies` but the first (the marcher's world), as its crowd.
+fn crowd_after_first<M: Copy, const N: u32>(bodies: [M; N]) -> Vec<M> {
+    var out: Vec<M> = Vec::new()
+    for i in 1..N {
+        out.push(bodies[i])
+    }
+    out
+}
+
 fn crowd(p: Program, k: u32) -> [Translate<Creature>; 12] {
     let t = PACE * f32(k)
     var bodies = [creature(posed(p, t)).translate(AT); 12]
@@ -1484,7 +1671,6 @@ fn bounded<M: Surface>(field: M) -> vec4 {
 // ---- The paced reference against `traced`'s, on the CPU, by bits ------------------------------------------
 use engine::matter::matter::{Matter, matter}
 use engine::matter::substance::Substance
-use std::field::Field
 use engine::picture::eye::view
 use engine::reference::paced::{DONE, PacedAt, UNITS, paced_begun, paced_step, said_begun, same_said}
 use engine::reference::traced::traced_said

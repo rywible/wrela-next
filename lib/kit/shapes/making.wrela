@@ -834,6 +834,28 @@ impl<A: Shaped, B: Shaped> Surface for Joined<A, B> {
         seamed(self.a.distance(p), self.b.distance(p), self.gap, self.depth)
     }
 
+    /// Each part asked once: `a` within `most` and the gap (`reach`), `b` within that or the gap
+    /// less `a`, whichever is more. The seam is at least the nearer part's distance, so where both
+    /// are past `most` it is too. The seam is the nearer part's distance exactly where the other
+    /// is past it by the gap less it (`seamed`): so where `b` was not asked to its end, `a` is the
+    /// seam's; where `a` was not, `b` is, unless `b` is inside its part by more than `most`, where
+    /// `b` is a bound of the seam's (it is never above it), not its value.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let reach = max(most, 0.0) + self.gap
+        let a = self.a.distance_within(p, reach)
+        let b = self.b.distance_within(p, max(reach, self.gap - a))
+        if a >= most && b >= most {
+            return min(a, b)
+        }
+        if a >= reach {
+            return b
+        }
+        if b >= max(reach, self.gap - a) {
+            return a
+        }
+        seamed(a, b, self.gap, self.depth)
+    }
+
     fn parts(self) -> u32 {
         self.a.parts() + self.b.parts()
     }
@@ -990,6 +1012,10 @@ impl<S: Shaped> Surface for Folded<S> {
     }
     fn distance(self, p: vec3) -> f32 {
         self.part.distance(self.fold(p))
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.part.distance_within(self.fold(p), most)
     }
 
     /// The part's bound and its images', joined.
@@ -1150,6 +1176,10 @@ impl<S: Shaped> Surface for Placed<S> {
         self.part.distance(self.local(p))
     }
 
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.part.distance_within(self.local(p), most)
+    }
+
     fn parts(self) -> u32 {
         self.part.parts()
     }
@@ -1252,6 +1282,12 @@ impl<A: Shaped, B: Shaped> Surface for Both<A, B> {
     }
     fn distance(self, p: vec3) -> f32 {
         min(self.a.distance(p), self.b.distance(p))
+    }
+
+    /// As `std::field::Union`'s: `b` asked only within what `a` gave.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let a = self.a.distance_within(p, most)
+        min(a, self.b.distance_within(p, min(most, a)))
     }
 
     fn parts(self) -> u32 {
@@ -1372,6 +1408,10 @@ impl<S: Shaped> Surface for Grown<S> {
         self.part.distance(p) - self.by
     }
 
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.part.distance_within(p, most + self.by) - self.by
+    }
+
     fn parts(self) -> u32 {
         self.part.parts()
     }
@@ -1486,6 +1526,16 @@ impl<S: Shaped, R: Surface + StateHash + Eq> Surface for Sheathed<S, R> {
     }
     fn distance(self, p: vec3) -> f32 {
         self.sheet(self.part.distance(p), self.region.distance(p))
+    }
+
+    /// The region within `most` (the sheet is at least the region's distance), then the part
+    /// within `most` and the sheet's thickness: past that, the sheet is past `most` too.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let r = self.region.distance_within(p, most)
+        if r >= most {
+            return r
+        }
+        self.sheet(self.part.distance_within(p, most + self.thick), r)
     }
 
     /// The region's, where the sheet can be.
