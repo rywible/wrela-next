@@ -428,6 +428,8 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-29 | `r2` (L4): a test: ACCAD's runs alone with the muscles' force lengthened (1.5 times the strength, Katz): f5's weights, 600 updates, as r1, done | 2.41 |
 | 2026-11-29 | `r3` (L4): a test: ACCAD's runs alone with Hill's force-velocity relation (a 0.25, the damping passive): f5's weights, 600 updates, as r1, done | 2.60 |
 | 2026-11-29 | `r4` (L4): a test: ACCAD's runs alone with the servos damping toward the clip's speed (--feed-forward): f5's weights, 600 updates, as r1, done | 2.39 |
+| 2026-11-29 | `r5` (L4): a test: ACCAD's runs alone, the servos damping toward the clip's speed, trained long (can a tracker learn to run): r4's weights, 3000 updates, stopped | 8.17 |
+| 2026-11-29 | `r5` (L4): a test: ACCAD's runs alone, the servos damping toward the clip's speed, trained long (can a tracker learn to run): r4's weights, 3000 updates, stopped by a signal | 8.18 |
 
 #### A new machine
 
