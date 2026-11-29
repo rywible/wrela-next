@@ -1,12 +1,16 @@
 # Plan: one field, one marcher
 
-Status: draft (2026-11-29, revision 2). The owner has not approved this plan. It records the
-discussion of 2026-11-29. If the owner approves it and phase 0 passes, it replaces the open work
-of `docs/plans/build-time-engine-4d.md` (the old plan).
+Status: draft (2026-11-29, revision 3). The owner agreed with the decisions of section 13 on
+2026-11-29. The owner has not approved the plan as a whole. It records the discussion of
+2026-11-29. If the owner approves it and phase 0 passes, it replaces the open work of
+`docs/plans/build-time-engine-4d.md` (the old plan).
 
 Revision 2 removes the store of distance samples from the design. The marcher asks the field
 itself for each ray. The contract says what an author gives to the compiler. Level of detail is
 a property of a field, and the first build has none. Revision 1 is commit `4e7f224`.
+
+Revision 3 adds what the hardware does for the marcher (section 6) and one rule from the owner:
+the upscale is the engine's own, and no code of the platform is in the path of the picture.
 
 This plan has no new measurements. Each number comes from section 20 of the old plan (M4,
 1080p) unless a line gives a different source. Phase 0 gets the numbers that are not there.
@@ -263,6 +267,46 @@ Rules for the marcher:
 - Each dispatch stays below 50 ms (`AGENTS.md`, rule 2). The list of rays that are not done makes
   this bound a count.
 
+### What the hardware does for the marcher
+
+The two machines are an Apple M4 (Metal, a tile-based GPU of 8 cores) and an AMD "Lucienne"
+(Vulkan, a GPU in the processor). Each method below works on the two machines. `std::gpu` has
+each feature today unless the table says differently.
+
+**Build these.** Each one replaces work that the marcher does itself.
+
+| # | Method | What the hardware does | Evidence |
+| --- | --- | --- | --- |
+| 1 | Draw the box of each part as triangles, with a depth that is never nearer than the box (`std::gpu`, conservative depth). The fragment kernel of a box marches only in that box. | The rasterizer finds the pixels of each box. The depth test selects the nearest hit and does not run a fragment that is hidden. Each box runs the kernel of its own live parts. | The exact pass uses this today. A render pass also obeys rule 2 of `AGENTS.md`. |
+| 2 | Draw the boxes from near to far | A hit that is near stops the fragments of the boxes behind it before their kernels run | Not measured |
+| 3 | Kernels of the marcher are not strict. Their enclosures are made wider by the error bounds of the target. | The GPU can use its fast operations (a multiply and an add as one operation) | The watch's proofs went from 4.04 ms to 1.28 ms, and the pose kernel from 1.04 ms to 0.48 ms, when they became not strict (commits `702e9ff` and `3626bc6`) |
+| 4 | A round of the marcher has a fixed count of steps. A ray that is not done goes to a list. A compute pass continues only the list. Subgroup operations make the list (`Features::subgroups`). | All lanes of a group do work. One count for each group replaces one count for each ray. | The exact pass runs at 0.33 T each second and the resolve at 2.06 T each second |
+| 5 | Half floats (`Features::f16`) for the light passes, the upscale and the network | Half the memory traffic, and faster operations on the M4 | Not measured. Do not use half floats for a distance or a position: a half float has 11 bits. |
+| 6 | A generator table is a texture with smaller copies | One filtered read gives the value at a footprint. The sampler does the mix of 8 samples. | Not measured |
+| 7 | The marcher and the light passes are one render pass where the host can join them | On a tile-based GPU the hit of a pixel stays in the memory of the tile | `std::gpu` joins passes on the same targets today |
+
+Methods 1 and 4 together are the form of the marcher that phase 0 measures first: the first
+round in the fragment kernel of each box, then the rays that are not done in compute rounds.
+Method 1 is the beam pass and the tree of boxes for the ray of the eye. The ray to the sun and a
+ray through glass do not start at the eye, thus they use the tree of boxes in a kernel.
+
+The simulation stays strict. Method 3 changes only kernels that make the picture.
+
+**Measure before the build.**
+
+| Method | The question |
+| --- | --- |
+| A stencil test as the list of method 4 | Is a second round in a render pass faster than a compute round? `std::gpu` has no stencil today. |
+| The rate of rays for each tile set by the marcher | Section 9, step 2. The hardware's own variable rate is not necessary. |
+
+**Do not build these.**
+
+| Method | Cause |
+| --- | --- |
+| Ray tracing in hardware, with the boxes as its primitives | The M4 has it. The Lucienne does not, thus the second machine cannot check it. `std::gpu` does not have it. It would be a second method for one machine. |
+| Tile shaders of the M4 | No equal on Vulkan |
+| The upscale of the platform, and the neural processor of the platform | Rule of the owner: no code of the platform is in the path of the picture. Agents cannot examine it, and the two machines do not have the same one. |
+
 ### Indirect light
 
 Indirect light changes slowly in space, and a small error in it is not a hole. The engine keeps
@@ -363,11 +407,13 @@ Improve the upscale in this order. Stop when the judge holds its target.
    learned.
 3. **A small network that the engine trains.** The network gives the weights that mix the
    history with the new frame. It does not make pixels. The reference makes its examples from
-   the content of the game, thus the rights are clean. Its cost must be a measured part of the
-   span.
+   the content of the game, thus the rights are clean. It runs as kernels of the engine on the
+   GPU, in half floats, at the drawn size. Its cost must be a measured part of the span.
 
-The upscale of the platform (MetalFX on the Mac) is a comparison in phase 0 only. Agents did not
-write it and cannot examine it, and the Radeon does not have it.
+**Rule of the owner: the upscale is the engine's own.** The engine does not use the upscale of
+a platform (for example MetalFX) or the neural processor of a platform. This is true for the
+game, for a measurement and for a comparison. The reference is the only thing that the upscale
+is compared with.
 
 For the delay:
 
@@ -432,17 +478,20 @@ Purpose: decide with numbers if the design can hold the target. Do not remove co
    `VIEW 3`, `4`, `5`. This is the line that the new design must be better than, in time or in
    simplicity.
 2. Make build A: each pixel marched on the field itself, with live parts, with no mesh and no
-   kept samples. Use the solvers that are there. Do not tune it.
+   kept samples. Use the solvers that are there. Its form is methods 1 and 4 of section 6: the
+   box of each part drawn, a round of fixed steps, then compute rounds for the list. Do not tune
+   it more than that.
 3. Make build B: the same, with the kept samples first and then the field. It shows what a store
    gives.
 4. Run A and B at 1280 x 832 on `SCENE 13 VIEW 3`, `SCENE 14`, `SCENE 10` and `SCENE 11`.
    Include the ray of the eye and the ray to the sun. Record the table of passes.
 5. For A, record the steps for each ray (a histogram), the work for each step, the work rate of
-   each pass and the work for each pixel against distance.
+   each pass and the work for each pixel against distance. Record each of these with strict
+   kernels and with kernels that are not strict (method 3). Record the subgroup sizes of the two
+   machines.
 6. Calculate the bound of A: its counted work at the work rate of the resolve. This is the frame
    of the best possible marcher on the fields of today.
-7. Measure the upscale of today from 1280 x 832 to 2560 x 1664 against the reference. Measure
-   the upscale of the platform on the same frames as a comparison.
+7. Measure the upscale of today from 1280 x 832 to 2560 x 1664 against the reference.
 8. Measure the time from an input to its light on the engine of today.
 
 Done when: this plan records these numbers, and the owner decides. The recommendations are:
@@ -500,8 +549,8 @@ Done when: no kind uses a mesh, and the moving audit passes on the two machines.
 
 ### Phase 5: the speed of the marcher
 
-1. Build the properties of section 6 in the order that the table of passes gives, largest first.
-   For each one, record the number of its row before and after.
+1. Build the properties and the hardware methods of section 6 in the order that the table of
+   passes gives, largest first. For each one, record its number before and after.
 2. Build the control of the drawn size (section 7).
 3. Build the two checks of section 8.
 
@@ -532,25 +581,28 @@ flicker check holds its target.
 
 ## 13. Decisions of the owner
 
-| # | Decision | Recommendation |
-| --- | --- | --- |
-| 1 | The target: 30 frames each second at 2560 x 1664 with an upscale | Yes, with the input delay in the gate |
-| 2 | No store: the marcher asks the field itself | Yes, if phase 0 shows that the bound of build A is below the target |
-| 3 | When a frame is too long: draw fewer pixels, and the smallest size that is permitted | Yes. Set the smallest size in phase 6 from the upscale judge. |
-| 4 | A body: rigid parts with joint blends, or an inverse map | Rigid parts (option A, section 10), after the measurement of phase 4 |
-| 5 | The mesh path: remove it fully, or keep it for some kinds | Remove it fully. Two methods are the fault that this plan repairs. |
-| 6 | Level of detail: none in the first build | Yes. The two checks say when to add it. |
-| 7 | The upscale of the platform | A comparison only. Do not ship it. |
+The owner made these decisions on 2026-11-29.
 
-Decision 1 is necessary before phase 0, because it sets the size of each measurement. Decision 2
-is the result of phase 0. Decision 4 is necessary before phase 4.
+| # | Subject | Decision |
+| --- | --- | --- |
+| 1 | The target | 30 frames each second at 2560 x 1664 with an upscale, and the input delay in the gate |
+| 2 | The store | No store: the marcher asks the field itself, if phase 0 shows that the bound of build A is below the target |
+| 3 | A frame that is too long | Draw fewer pixels. Phase 6 sets the smallest size from the upscale judge. |
+| 4 | A body | Rigid parts with joint blends (option A, section 10), after the measurement of phase 4 |
+| 5 | The mesh path | Remove it fully. Two methods are the fault that this plan repairs. |
+| 6 | Level of detail | None in the first build. The two checks say when to add it. |
+| 7 | The upscale | The engine's own. No upscale of a platform and no neural processor of a platform, for the game or for a comparison. |
+
+Decision 2 waits for the numbers of phase 0. Decision 4 waits for the numbers of phase 4.
 
 ## 14. Risks
 
 | Risk | What we do |
 | --- | --- |
 | The field is too expensive to ask at each step. It was half of the tour. | Phase 0, build A and its bound. The fallback is the design of revision 1. |
-| Rays wait for one another (0.33 T each second against 2.06) | The list of rays that are not done (section 6). Phase 0 records the work rate. |
+| Rays wait for one another (0.33 T each second against 2.06) | Rounds of fixed steps and a list made with subgroup operations (section 6, method 4). Phase 0 records the work rate. |
+| A method of the hardware works on one machine only | Section 6 permits only methods that the two machines have. The Radeon's gate checks each one. |
+| The engine's own upscale is not as good as the upscale of a platform | The reference is the measure. Section 9 gives three steps, and the marcher can send more rays where the upscale is not sure. |
 | The marcher costs more than the mesh on plain scenes | Phase 0, step 1 gives the line. The owner decides with that fact. |
 | Rays at a grazing angle take many steps | The histogram of phase 0, then the beam pass |
 | One expensive kind breaks the frame | The work budget refuses it at build. The drawn size holds the frame. |
