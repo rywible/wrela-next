@@ -111,7 +111,7 @@ is the measured force of the ground.
 | Source | Contents | Licence | Read |
 | --- | --- | --- | --- |
 | Moore et al. 2015, Zenodo 13030 | 15 persons on a treadmill with random changes of belt speed. Approximately 6 hours. GRF. Full body | CC0 | 2 |
-| Chatagnon 2024, Zenodo 10512652 | 21 persons pushed at the shoulder from different directions. Full body. No GRF | CC BY 4.0 | 2 |
+| Chatagnon 2024, Zenodo 10512652 | 21 persons pushed at the shoulder from different directions. Full body. No GRF | CC BY 4.0 | Imported (2026-11-29: 1,260 trials as BVH from their landmarks), in `docs/citations.md` |
 | Alizadeh Noghani et al. 2025, `doi.org/10.7274/28689221` | 10 persons: 14 balance tasks. GRF. Full body | CC BY 4.0 | 2 |
 | Lorenz and van den Bogert 2023, Zenodo 10557913 | 10 persons: sudden jumps of belt speed | CC BY 4.0 | 1 |
 | Leestma et al. 2023, `doi.org/10.35090/gatech/70293` | The ground moves below a person who walks | CC BY 4.0 | 1 |

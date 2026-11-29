@@ -2,9 +2,11 @@
 bones of `skeleton_bvh.py`: each segment's frame and joint's centre built from its landmarks as the
 ISB recommends them (Wu et al. 2002, 2005), the hips' centres by the pelvis's (Harrington et al.
 2007). A source here is the Multi-Activity Optical-Inertial set (`multiact`: 22 people walking,
-running, boxing, dancing, at badminton, golf and yoga; CC BY 4.0), its markers' names ISB's own.
+running, boxing, dancing, at badminton, golf and yoga; CC BY 4.0), its markers' names ISB's own,
+and the push-recovery set (`pushes`: 21 people pushed at the shoulder from five directions, CC BY
+4.0), its names `NAMES`'.
 
-    python3 tools/movement/landmarks_bvh.py multiact [--workers N] [--only TEXT]
+    python3 tools/movement/landmarks_bvh.py multiact|pushes [--workers N] [--only TEXT]
 
 reads `.movement/capture/multiact/x/SUBJECT/ACTIVITY/{Tpose,Trial}/marker.csv` (z up, mm), writes
 `.movement/capture/multiact/bvh/SUBJECT-ACTIVITY.bvh`, each at rest in its T-pose's recording.
@@ -48,9 +50,35 @@ def read_csv(path):
     return m, rate
 
 
-def bones(m):
+# Each source's names for the landmarks (ISB's names, multiact's own): the push-recovery set's
+# (Qualisys, a marker set of Plug-in Gait's names: the waist's for the iliac spines, the knees' and
+# ankles' outer and inner, the 5th and 1st metatarsals' heads, the clavicle's notch, the elbow's two
+# epicondyles, the wrist's two styloids; and the head's four and each hand's one, which multiact has
+# not).
+NAMES = {
+    "multiact": {},
+    "pushes": {
+        "RIAS": "RFWT", "LIAS": "LFWT", "RIPS": "RBWT", "LIPS": "LBWT",
+        "RFLE": "RKNE", "RFME": "RKNI", "LFLE": "LKNE", "LFME": "LKNI",
+        "RFAL": "RANE", "RTAM": "RANI", "LFAL": "LANE", "LTAM": "LANI",
+        "RFCC": "RHEE", "RFM2": "RTARI", "RFM5": "RTAR", "LFCC": "LHEE", "LFM2": "LTARI", "LFM5": "LTAR",
+        "SJN": "CLAV", "CV7": "C7", "SXS": "STRN", "LAC": "LSHO", "RAC": "RSHO",
+        "RHLE": "RHUM", "RHME": "RRAD", "LHLE": "LHUM", "LHME": "LRAD",
+        "RRSP": "RWRA", "RUSP": "RWRB", "LRSP": "LWRA", "LUSP": "LWRB",
+    },
+}
+
+
+def bones(m, names=None):
     """Each bone's frame (anterior, left, proximal), joint and end, of the landmarks `m` (each
-    frames x 3, z up, mm)."""
+    frames x 3, z up, mm), by a source's `names` for them (ISB's where it has none): the head's
+    and the hands' from their own markers where a source has them (LFHD, RFHD, LBHD, RBHD; LCAR,
+    RCAR), else turning with the thorax and the forearms."""
+    if names:
+        m = dict(m)
+        for role, name in names.items():
+            if name in m:
+                m[role] = m[name]
     g = lambda k: m[k]  # noqa: E731
     mid = lambda a, b: (g(a) + g(b)) / 2.0  # noqa: E731
     T, J, E = {}, {}, {}
@@ -117,6 +145,11 @@ def bones(m):
     T["Spine"] = T["Spine1"]
     T["Neck"] = T["Spine1"]
     T["Head"] = T["Spine1"]
+    if all(k in m for k in ("LFHD", "RFHD", "LBHD", "RBHD")):
+        front, back = mid("LFHD", "RFHD"), mid("LBHD", "RBHD")
+        ha = unit(front - back)
+        hl = square(ha, mid("LFHD", "LBHD") - mid("RFHD", "RBHD"))
+        T["Head"] = frame(ha, hl, np.cross(ha, hl))
     rel = np.einsum("fji,fjk->fik", T["Hips"], T["Spine1"])
     T["ToSpine"] = T["Hips"] @ half(rel)
     J["ToSpine"] = J["Hips"] + 0.15 * (top - J["Hips"])
@@ -125,6 +158,8 @@ def bones(m):
     J["Neck"] = top
     J["Head"] = top + p * 60.0
     E["Head"] = top + p * 250.0
+    if all(k in m for k in ("LFHD", "RFHD", "LBHD", "RBHD")):
+        E["Head"] = (mid("LFHD", "RFHD") + mid("LBHD", "RBHD")) / 2.0
     for side, name in (("L", "Left"), ("R", "Right")):
         sg = -1.0 if side == "L" else 1.0
         ac = g(f"{side}AC")
@@ -145,6 +180,12 @@ def bones(m):
         J[f"{name}ForeArm"] = ejc
         J[f"{name}Hand"] = wjc
         E[f"{name}Hand"] = wjc - q * 80.0
+        if f"{side}CAR" in m:
+            car = g(f"{side}CAR")
+            hq = unit(wjc - car)
+            hr = square(hq, (g(f"{side}RSP") - g(f"{side}USP")) * sg)
+            T[f"{name}Hand"] = frame(np.cross(hq, hr), -hr, hq)
+            E[f"{name}Hand"] = car - hq * 40.0
     ok = np.ones(len(J["Hips"]), dtype=bool)
     for v in list(T.values()) + list(J.values()) + list(E.values()):
         ok &= np.isfinite(v.reshape(len(v), -1)).all(1)
@@ -180,19 +221,60 @@ def activity(job):
     return write(trials, rest, out_dir, 1)
 
 
+def pushes_subject(job):
+    """One person of the push-recovery set (`S13`: its blocks `S13_NI` and `S13_SI`, a C3D file a
+    push): each push's trial at 100 frames a second (each 2nd of 200), all at rest in its first
+    trial's first frame with every bone (each trial starts standing still, feet side by side)."""
+    from accad_c3d import c3d
+    files, out_dir = job
+    trials = []
+    for f in files:
+        try:
+            labels, pts, rate = c3d(f)
+        except Exception as e:  # noqa: BLE001
+            print(f"pushes: {os.path.basename(f)}: unreadable ({e})", flush=True)
+            continue
+        m = {}
+        for i, l in enumerate(labels):
+            m.setdefault(l, pts[:, i])
+        try:
+            T, J, E, ok = bones(m, NAMES["pushes"])
+        except KeyError as e:
+            print(f"pushes: {os.path.basename(f)}: no landmark {e}", flush=True)
+            continue
+        block, push = f.split(os.sep)[-3], f.split(os.sep)[-2]
+        trials.append({"stem": f"{block}-{push}", "T": T, "J": J, "E": E, "rate": rate, "ok": ok})
+    if not trials:
+        return []
+    okt = np.flatnonzero(trials[0]["ok"])
+    if len(okt) == 0:
+        return [f"{trials[0]['stem']}: no frame with every bone"]
+    return write(trials, (0, int(okt[0])), out_dir, 2)
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("source", choices=["multiact"])
+    p.add_argument("source", choices=["multiact", "pushes"])
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--only", default="")
     a = p.parse_args()
     base = os.path.join(ROOT, ".movement", "capture", a.source)
     out_dir = os.path.join(base, "bvh")
-    jobs = [(d, out_dir, a.source) for d in sorted(glob.glob(os.path.join(base, "x", "*", "*")))
-            if os.path.isdir(os.path.join(d, "Trial")) and (not a.only or a.only in d)]
-    print(f"{a.source}: {len(jobs)} activities", flush=True)
+    if a.source == "pushes":
+        by = {}
+        for f in sorted(glob.glob(os.path.join(base, "x", "*", "S*_*", "*", "*.c3d"))):
+            subject = f.split(os.sep)[-3].split("_")[0]
+            if not a.only or a.only in f:
+                by.setdefault(subject, []).append(f)
+        jobs, fn = [(v, out_dir) for k, v in sorted(by.items())], pushes_subject
+        print(f"{a.source}: {len(jobs)} people", flush=True)
+    else:
+        jobs = [(d, out_dir, a.source) for d in sorted(glob.glob(os.path.join(base, "x", "*", "*")))
+                if os.path.isdir(os.path.join(d, "Trial")) and (not a.only or a.only in d)]
+        fn = activity
+        print(f"{a.source}: {len(jobs)} activities", flush=True)
     with mp.Pool(a.workers) as pool:
-        for lines in pool.imap_unordered(activity, jobs):
+        for lines in pool.imap_unordered(fn, jobs):
             for line in lines:
                 print(f"{a.source}: {line}", flush=True)
 
