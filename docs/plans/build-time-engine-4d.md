@@ -887,6 +887,20 @@ drawn as they physically are); and the Radeon's SCENE 16 span, which is the one 
 faster than its baseline (23.48 to 23.94 ms). Step 4's proofs over a cast's parameters wait in
 section 14 for the game rules that give a cast parameters.
 
+**State (2026-11-28): two of the three checks built.** The contact's moment is held to its bits
+on every machine (`CONTACT_BITS`, 1065353290: 1.0000088 s, the M4's), so each machine's gate
+holds it to the other's. The glass's glow is a surface of its temperature's light
+(`engine::matter::thermal::thermal_light`: Planck's spectrum weighed by the CIE 1931 observer
+into linear sRGB, its luminance 0.3% off the 1948 candela's black body at platinum's freezing
+point), held by `the_glass_glows_as_a_body_of_its_temperature` to Kim et al.'s Planckian locus
+within 0.005 in (x, y) (0.0047 off, the observer's fit's; the single wavelength a channel it was
+made from left it 0.085 off), and brought into sRGB's gamut with its luminance kept (a body below
+about 1,900 K is redder than sRGB holds: 0.0126 at most). Its luminance just fused stays a stated
+number: the picture states no physical unit and the glass no emissivity yet, and both are owed
+before its brightness is physics. Not built: the sand's shadow on the court held to its extinction
+(a judge of a drawn picture against `exp(-∫σ)` along the sun's rays), and the Radeon's SCENE 16
+span.
+
 Purpose: complete the target game scene (`SCENE 16`) with a real moving sand veil and derive the
 fused glass branch from the instant the bolt meets the sand.
 
@@ -975,6 +989,17 @@ placements), each phase's measurements recorded at its heading on the way:
   the Radeon.
 - Moving less still under 2 ms on `SCENE 10` and `SCENE 13`.
 - The candlestick's exact cells under 2.5 ms on `SCENE 14` (from 8.2 ms).
+
+**What "moving less still" measures (2026-11-28).** SCENE 13 VIEW 3 tours from the room's eye
+(SCENE 13, 12.29 ms on the M4 at `c491221`) to the carving's (VIEW 1, still: 41.4 ms) and the
+book's (VIEW 2, still: 24.9 ms), so most of its 55.35 ms is what its close views cost when the eye
+stands, not what moving costs. The target as written holds the close views' own cost to the
+room's; motion's own cost is the tour against its eyes held still. Measured with the scene's `HOLD`
+(the tour's eye stops at a frame and stands; frames 40 to 99 after it, M4, 1080p): held at frames
+40, 80, 120, 160 and 200, 34.1, 54.7, 42.4, 52.5 and 31.7 ms, a mean of 43.1 against the moving
+tour's median of 55.35. So moving costs the tour about 12 ms, the target's 2 ms; and its views,
+held, cost 32 to 55 ms, which is the target of 16.6 ms a still view and phase 5's (the exact
+pass) more than any moving eye's.
 
 Before phase 5's step 1 and phase 4, two measurements on both machines: the schedule floor (a
 frame with every dispatch emptied: what submission and the passes' order cost alone), and the
