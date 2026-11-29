@@ -954,3 +954,93 @@ fn table_cell_lipschitz() {
         )
     }
 }
+
+/// What a cell of the table's leg asks of its field (the plan's revision 5, its kill test): the
+/// leg's distance as a tape (`std::derive::tape`), and that tape pruned to each of 300 cells on
+/// its surface (`Taped::prune`: each min, max and choice whose sides don't overlap there made the
+/// side it always takes, and what the value then no longer reads dropped), at 3.9 and 7.8 mm: how
+/// many of its operations a cell's evaluation needs.
+@test
+fn a_leg_cell_s_pruned_tape() {
+    let leg = table::turning()
+    let t = std::derive::tape(|p: vec3| leg.distance(p))
+    print(f"tape: the carved leg's distance, {t.len()} operations")
+    for h in [0.0078125, 0.00390625] {
+        let b = leg.bound()
+        let r = min(b.radius, 1.0e4)
+        let shift = vec3(0.000317, 0.000469, 0.000233)
+        var n: u32 = 0
+        var k: u32 = 0
+        var sum: u32 = 0
+        var most: u32 = 0
+        var least: u32 = 1000000
+        while n < 300 && k < 40000 {
+            let o = b.centre +
+                (vec3(cu01(k * 7 + 1), cu01(k * 7 + 2), cu01(k * 7 + 3)) - vec3(0.5)) * r
+            let dv = vec3(cu01(k * 7 + 4), cu01(k * 7 + 5), cu01(k * 7 + 6)) - vec3(0.5)
+            k += 1
+            if length(dv) < 0.05 {
+                continue
+            }
+            let d = normalize(dv)
+            var s = 0.0
+            var hit = false
+            for _ in 0..256 {
+                let fd = leg.distance(o + d * s)
+                if abs(fd) < 1.0e-5 {
+                    hit = true
+                    break
+                }
+                s += abs(fd)
+                if s > 2.0 * r {
+                    break
+                }
+            }
+            if !hit {
+                continue
+            }
+            let p = o + d * s
+            let lo = shift + floor((p - shift) / h) * h
+            let pruned = t.prune(Box3 { lo, hi: lo + vec3(h) })
+            n += 1
+            sum += pruned.len()
+            most = max(most, pruned.len())
+            least = min(least, pruned.len())
+        }
+        print(
+            f"tape: pruned to {n} cells {h * 1000.0} mm on its surface: mean {f32(sum) / f32(max(n, 1))} operations, least {least}, most {most}, of {t.len()} (a cell of the lathe alone about 150, of a carving about 1,000: what is undecided where the surface is)",
+        )
+    }
+}
+
+/// A tape rounds as the shaders do, half to even (MSL's `rint`, SPIR-V's `RoundEven`), the
+/// halves and their neighbours included; and pruning a tape to a box folds what reads only
+/// constants, its value the same bits inside the box.
+@test
+fn a_tape_rounds_as_the_shaders_do_and_folds_its_constants() {
+    let t = std::derive::tape(|p: vec3| round(p.x * 2.0) + round(p.y))
+    for i in 0..41 {
+        let x = -5.0 + 0.25 * f32(i)
+        for j in 0..9 {
+            let y = -2.0 + 0.5 * f32(j)
+            let p = vec3(x, y, 0.0)
+            let want = round(x * 2.0) + round(y)
+            assert(
+                bitcast_u32(std::stage::interpret(t, p)) == bitcast_u32(want),
+                f"a tape's round at {p}: {std::stage::interpret(t, p)}, not {want}",
+            )
+        }
+    }
+    let k = std::derive::tape(|p: vec3| p.x + round(1.5) * sqrt(4.0 + floor(p.y)))
+    let b = std::derive::Box3 { lo: vec3(0.0, 2.1, 0.0), hi: vec3(1.0, 2.9, 1.0) }
+    let pruned = k.prune(b)
+    assert(pruned.len() < k.len(), f"a pruned tape of {pruned.len()} operations of {k.len()}")
+    for i in 0..9 {
+        let p = vec3(0.125 * f32(i), 2.5, 0.5)
+        assert(
+            bitcast_u32(std::stage::interpret(pruned, p)) ==
+                bitcast_u32(std::stage::interpret(k, p)),
+            f"a pruned tape at {p}",
+        )
+    }
+}

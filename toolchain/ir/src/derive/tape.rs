@@ -39,6 +39,7 @@ const MIX: u32 = 22;
 const CLAMP01: u32 = 23;
 const POW: u32 = 24;
 const LOG: u32 = 25;
+const MOD: u32 = 26;
 const LOAD: u32 = 27;
 const NOISE3: u32 = 29;
 const DOT3: u32 = 32;
@@ -1528,6 +1529,33 @@ impl Tp<'_> {
     }
 
     /// `x` toward zero: `x > 0 ? floor(x) : -floor(-x)`.
+    /// `round(x)` as the shaders round (half to even: MSL's `rint`, SPIR-V's `RoundEven`), the
+    /// zero's sign included: `floor(x)`, one more past a half, and at a half exactly (`x -
+    /// floor(x)` is exact) one more where `floor(x)` is odd.
+    fn round_even(&mut self, out: &mut Block, x: ValueId) -> Result<ValueId> {
+        let f = self.op(out, FLOOR, &[x], None)?;
+        let d = self.op(out, SUB, &[x, f], None)?;
+        let half = self.constant(out, 0.5)?;
+        let one = self.constant(out, 1.0)?;
+        let two = self.constant(out, 2.0)?;
+        let past = self.op(out, STEP, &[half, d], None)?;
+        let short = self.op(out, STEP, &[d, half], None)?;
+        let off = self.op(out, ADD, &[past, short], None)?;
+        let at_half = self.op(out, SUB, &[one, off], None)?;
+        let odd = self.op(out, MOD, &[f, two], None)?;
+        let tie = self.op(out, MUL, &[at_half, odd], None)?;
+        let up = self.op(out, ADD, &[past, tie], None)?;
+        // The zero's sign as `rint`'s: `floor(x)` itself where nothing is added (`-0` stays), and
+        // `-|r|` for a negative `x` (`-0.25` rounds to `-0`, where `-1 + 1` is `+0`).
+        let sum = self.op(out, ADD, &[f, up], None)?;
+        let r = self.op(out, SELECT, &[up, sum, f], None)?;
+        let zero = self.constant(out, 0.0)?;
+        let neg = self.op(out, STEP, &[x, zero], None)?;
+        let a = self.op(out, ABS, &[r], None)?;
+        let na = self.op(out, NEG, &[a], None)?;
+        self.op(out, SELECT, &[neg, na, r], None)
+    }
+
     fn trunc(&mut self, out: &mut Block, x: ValueId) -> Result<ValueId> {
         let fl = self.op(out, FLOOR, &[x], None)?;
         let nx = self.op(out, NEG, &[x], None)?;
@@ -1733,6 +1761,10 @@ impl Tp<'_> {
             B::Trunc => {
                 let r = self.regs(out, args[0])?;
                 self.each(out, ty, &[r], |s, out, p| s.trunc(out, p[0]))?
+            }
+            B::Round => {
+                let r = self.regs(out, args[0])?;
+                self.each(out, ty, &[r], |s, out, p| s.round_even(out, p[0]))?
             }
             B::Sign => {
                 let r = self.regs(out, args[0])?;

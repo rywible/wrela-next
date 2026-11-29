@@ -1162,7 +1162,82 @@ impl<const N: u32, const K: u32> Taped<N, K> {
                 }
             }
         }
-        self.drop_unused(ops, self.keep)
+        self.drop_unused(self.folded(ops, iv), self.keep)
+    }
+
+    /// `ops` with each operation that reads only constants made the constant it computes, as
+    /// `interpret` computes it (the same bits; a constant's gradient is 0, as its arithmetic's
+    /// is), and each whose interval over the box (`iv`) is one number made it: what a choice
+    /// `prune` decided leaves behind it, a repeat's cell number and its hash, computed once and
+    /// not at every point.
+    fn folded(self, ops: [Op; N], iv: [Interval; N]) -> [Op; N] {
+        var out = ops
+        var r = [0.0; N]
+        var known = [false; N]
+        for i in 0..self.len {
+            let op = out[i]
+            let code = op.opcode()
+            if code == CONST {
+                r[i] = op.c
+                known[i] = true
+                continue
+            }
+            // A register whose interval over the box is one number (a repeat's cell, `floor` of
+            // a coordinate that stays in one cell there) is that number at every point of it.
+            if !integer_op(code) && iv[i].lo == iv[i].hi && is_finite(iv[i].lo) {
+                r[i] = iv[i].lo
+                known[i] = true
+                out[i] = Op { code: CONST, a: 0, b: 0, c: iv[i].lo }
+                continue
+            }
+            if code == X || code == Y || code == Z || code == FBM3 || code == BOXNOISE3 {
+                continue
+            }
+            let n = arity(code)
+            let wa = if vector_op(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+            let wb = if two_vectors(code) { 3 } else if pair_op(code) { 2 } else { 1 }
+            var all = true
+            if n >= 1 {
+                for k in 0..wa {
+                    all = all && known[op.a + k]
+                }
+            }
+            if n >= 2 {
+                for k in 0..wb {
+                    all = all && known[op.b + k]
+                }
+            }
+            if n == 3 {
+                let w3 = if code == IMAD { 2 } else { 1 }
+                for k in 0..w3 {
+                    all = all && known[op.third() + k]
+                }
+            }
+            if !all || n == 0 {
+                continue
+            }
+            let v = if code >= IADD && pair_op(code) {
+                let t = if code == IMAD { whole(r[op.third()], r[op.third() + 1]) } else { 0 }
+                integer(op, whole(r[op.a], r[op.a + 1]), whole(r[op.b], r[op.b + 1]), t)
+            } else if vector_op(code) {
+                let u = vec3(r[op.a], r[op.a + 1], r[op.a + 2])
+                if code == DOT3 {
+                    dot(u, vec3(r[op.b], r[op.b + 1], r[op.b + 2]))
+                } else if code == LEN3 {
+                    length(u)
+                } else {
+                    vector_component(normalize(u), op.c)
+                }
+            } else if code == LOAD || code == LERP_LOAD {
+                table(self, op, r[op.a])
+            } else {
+                apply(op, vec3(0.0), r[op.a], r[op.b], r[op.third()])
+            }
+            r[i] = v
+            known[i] = true
+            out[i] = Op { code: CONST, a: 0, b: 0, c: v }
+        }
+        out
     }
 
     /// The tape with operations `ops`: the ones its last `keep` registers use (its value, and

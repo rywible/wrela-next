@@ -767,6 +767,29 @@ sampled). The flutes were repaired before (`5160766`: `std::field::wave_cos` and
 whose steepness the compiler bounds by `n / r0`): the pillars' derived bound is 2.35 (from
 12,039), the column's flutes are `wave_sin` too.
 
+**Revision 5 (2026-11-28): what would take the exact pass down by an order, measured first.**
+The exact pass is fragments × steps × the field's work a step (370,000 marched, 6.2, about 3,700
+on the desk), and the last was taken for the lever: the field evaluated whole where a cell asks a
+segment or two of a profile and one element of a carving. Its kill test (`a_leg_cell_s_pruned_tape`):
+a carved leg's distance as a tape (`std::derive::tape`, which now holds `round`, half to even as
+the shaders round, signed zero included), pruned to each of 300 cells on its surface
+(`Taped::prune`, which now also folds what reads only constants and what is one number over the
+box): 2,167 operations whole, 387 a cell at 3.9 mm on the mean and 476 at 7.8 mm, about 150 where
+only the lathe is near and about 1,000 on a carving, whose choices are exactly what is undecided
+where the surface is. So a cell needs a fifth of the field on the mean and a half on a carving,
+where the exact cells are; and a tape is interpreted, several times slower an operation than
+compiled code. Neither a pruned tape at run time nor kernels specialized by cell clusters (step 2)
+is the order sought: step 2's bound on the desk's exact pass is about 2.5×. What is left to
+weigh, each with its bound measured before it is built:
+
+- a carving's distance bound that is not divided by its steepest flank where its nearest element
+  is gentler (steps 2.5 times as long cut the pass 35%);
+- the outline's exact cells amortized over frames (each frame proves a share of the outline's
+  pixels and the rest are carried by the motion of the eye), which changes what a frame promises
+  of holes and is the user's to decide;
+- relief drawn over its base mesh as a height (the march in a shell of the carving's height over
+  the mesh, reading the motif and not the part), which would also drop the lathe's work a step.
+
 **State (2026-11-28): step 0 done, step 1's carving repaired; SCENE 13 VIEW 3 55.5 ms on the
 M4, 42 ms from its target.**
 
