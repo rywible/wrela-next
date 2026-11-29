@@ -10,6 +10,7 @@
 // The bolt and the branch hold their contracts at every moment (`verify_moving_soundness`), not
 // at one, and the contract says how fast each can change.
 
+use engine::matter::thermal::{chromaticity, in_gamut, luminance, planckian_locus, thermal_light}
 use arena::arena_courtyard
 use engine::matter::substance::Substance
 use engine::matter::contact::{Contact, contact}
@@ -338,22 +339,46 @@ const FUSED_K: f32 = 1950.0
 const AIR_K: f32 = 290.0
 const COOLING: f32 = 0.9
 
-/// Planck's radiance at wavelength `metres` and temperature `kelvin`, over the same at
-/// `FUSED_K`: how much dimmer that colour is as the glass cools.
-fn dimmer(metres: f32, kelvin: f32) -> f32 {
-    // The second radiation constant, hc / k (m K).
-    let c2 = 0.014388
-    (exp(c2 / (metres * FUSED_K)) - 1.0) / (exp(c2 / (metres * kelvin)) - 1.0)
-}
+/// How bright the glass is in the picture when the stroke has just fused it: its luminance, in
+/// the picture's units (the light a sunlit face here gives, `sky`, is about 3): the picture states
+/// no physical unit yet, nor the glass its emissivity, so this one number stands for both.
+const FUSED_LUMINANCE: f32 = 18.6
 
-/// What the glass emits `age` s after the stroke fused it: a black body's light at its
-/// temperature, which falls to the air's (Newton's cooling), in red, green and blue at 610, 550
-/// and 465 nm. Just fused it is the yellow-white of 1,950 K; it reddens and dims as it cools.
+/// What the glass emits `age` s after the stroke fused it: the light of a surface at its
+/// temperature (`engine::matter::thermal::thermal_light`: Planck's spectrum as the eye sees it),
+/// the temperature falling to the air's (Newton's cooling). Just fused it is the orange-white of
+/// 1,950 K; it reddens and dims as it cools, as a body that hot does.
 fn glow(age: f32) -> vec3 {
     let kelvin = AIR_K + (FUSED_K - AIR_K) * exp(-max(age, 0.0) / COOLING)
-    // At 1,950 K, in the picture's units: its red against its green and blue by Planck's law.
-    let fused = vec3(34.0, 15.5, 4.2)
-    fused * vec3(dimmer(6.1e-7, kelvin), dimmer(5.5e-7, kelvin), dimmer(4.65e-7, kelvin))
+    let fused = luminance(thermal_light(FUSED_K))
+    in_gamut(thermal_light(kelvin)) * (FUSED_LUMINANCE / fused)
+}
+
+/// The glass's glow is a hot surface's light as it cools: the light it is made from on the
+/// Planckian locus (`planckian_locus`, Kim et al.'s, an independent reference) within 0.005 in
+/// (x, y) while it is hotter than 1,667 K, and the glow that light's luminance, brought into the
+/// picture's gamut (the shift said, not held: it is sRGB's, not the glass's).
+@test
+fn the_glass_glows_as_a_body_of_its_temperature() {
+    var worst = 0.0
+    var shift = 0.0
+    var kept = 0.0
+    let scale = FUSED_LUMINANCE / luminance(thermal_light(FUSED_K))
+    for i in 0..40 {
+        let age = 0.01 * f32(i)
+        let kelvin = AIR_K + (FUSED_K - AIR_K) * exp(-age / COOLING)
+        if kelvin < 1667.0 {
+            continue
+        }
+        let light = thermal_light(kelvin) * scale
+        let g = glow(age)
+        worst = max(worst, length(chromaticity(light) - planckian_locus(kelvin)))
+        shift = max(shift, length(chromaticity(g) - chromaticity(light)))
+        kept = max(kept, abs(luminance(g) / luminance(light) - 1.0))
+    }
+    std::io::print(f"the glass's glow: its light most off the Planckian locus {worst} in (x, y); brought into sRGB's gamut by at most {shift}, its luminance kept to {kept}")
+    assert(worst < 0.005, f"the glow's light {worst} off a hot body's colour")
+    assert(kept < 1.0e-4, f"the glow's luminance moved {kept} into the gamut")
 }
 
 /// The branch a bolt leaves: the bolt's path as it is at `PARRY_HIT`, the moment its leader met
