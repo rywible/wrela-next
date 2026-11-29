@@ -438,11 +438,42 @@ impl Lip<'_> {
         }
     }
 
+    /// `a op b`, a `bool` for scalars and a vector of them for vectors, compared a component at
+    /// a time (the IR compares scalars only: `verify::binary`).
     fn cmp(&mut self, out: &mut Block, op: BinOp, a: ValueId, b: ValueId) -> ValueId {
         let ty = self.ty(a);
         let bt = self.bool_of(ty);
         let b = self.coerce(out, b, ty);
-        self.emit(out, bt, Expr::Binary(op, a, b))
+        let Some(k) = self.width(ty) else {
+            return self.emit(out, bt, Expr::Binary(op, a, b));
+        };
+        let elem = match self.m.types.get(ty) {
+            &TypeDef::Vector(s, _) => self.m.types.intern(TypeDef::Scalar(s)),
+            _ => unreachable!(),
+        };
+        let mut parts = Vec::with_capacity(k as usize);
+        for j in 0..k as u32 {
+            let aj = self.emit(out, elem, Expr::Extract(a, j));
+            let bj = self.emit(out, elem, Expr::Extract(b, j));
+            parts.push(self.emit(out, self.bool_ty, Expr::Binary(op, aj, bj)));
+        }
+        self.emit(out, bt, Expr::Construct(bt, parts))
+    }
+
+    /// `a && b` (`BinOp::And`) or `a || b` (`BinOp::Or`) of two `bool`s, or of two vectors of them
+    /// a component at a time (the IR's `And` and `Or` are of `bool`s).
+    fn logic(&mut self, out: &mut Block, op: BinOp, a: ValueId, b: ValueId) -> ValueId {
+        let bt = self.ty(a);
+        let Some(k) = self.width(bt) else {
+            return self.emit(out, bt, Expr::Binary(op, a, b));
+        };
+        let mut parts = Vec::with_capacity(k as usize);
+        for j in 0..k as u32 {
+            let aj = self.emit(out, self.bool_ty, Expr::Extract(a, j));
+            let bj = self.emit(out, self.bool_ty, Expr::Extract(b, j));
+            parts.push(self.emit(out, self.bool_ty, Expr::Binary(op, aj, bj)));
+        }
+        self.emit(out, bt, Expr::Construct(bt, parts))
     }
 
     fn sel(&mut self, out: &mut Block, cond: ValueId, t: ValueId, f: ValueId) -> ValueId {
@@ -515,16 +546,35 @@ impl Lip<'_> {
         hi: ValueId,
         ty: TypeId,
     ) -> (ValueId, ValueId) {
+        // A vector's ends are clamped a component at a time: the IR compares scalars only
+        // (`verify::binary`), and its `And` is of `bool`s.
+        if let Some(k) = self.width(ty) {
+            let elem = match self.m.types.get(ty) {
+                &TypeDef::Vector(s, _) => self.m.types.intern(TypeDef::Scalar(s)),
+                _ => unreachable!(),
+            };
+            let mut los = Vec::with_capacity(k as usize);
+            let mut his = Vec::with_capacity(k as usize);
+            for j in 0..k as u32 {
+                let lj = self.emit(out, elem, Expr::Extract(lo, j));
+                let hj = self.emit(out, elem, Expr::Extract(hi, j));
+                let (lj, hj) = self.clamp_iv(out, lj, hj, elem);
+                los.push(lj);
+                his.push(hj);
+            }
+            let lo = self.emit(out, ty, Expr::Construct(ty, los));
+            let hi = self.emit(out, ty, Expr::Construct(ty, his));
+            return (lo, hi);
+        }
         let big = self.k(out, ty, BIG);
         let nbig = self.k(out, ty, -BIG);
         let lo_ok = self.cmp(out, BinOp::Ge, lo, nbig);
         let lo_ok2 = self.cmp(out, BinOp::Le, lo, big);
-        let bt = self.bool_of(ty);
-        let lo_fin = self.emit(out, bt, Expr::Binary(BinOp::And, lo_ok, lo_ok2));
+        let lo_fin = self.logic(out, BinOp::And, lo_ok, lo_ok2);
         let lo = self.sel(out, lo_fin, lo, nbig);
         let hi_ok = self.cmp(out, BinOp::Ge, hi, nbig);
         let hi_ok2 = self.cmp(out, BinOp::Le, hi, big);
-        let hi_fin = self.emit(out, bt, Expr::Binary(BinOp::And, hi_ok, hi_ok2));
+        let hi_fin = self.logic(out, BinOp::And, hi_ok, hi_ok2);
         let hi = self.sel(out, hi_fin, hi, big);
         (lo, hi)
     }
@@ -580,15 +630,14 @@ impl Lip<'_> {
     ) -> (ValueId, ValueId) {
         let cap = self.k(out, ty, CAP);
         let ncap = self.k(out, ty, -CAP);
-        let bt = self.bool_of(ty);
         let ok_iv = |s: &mut Self, out: &mut Block, (l, h): (ValueId, ValueId)| -> ValueId {
             let a1 = s.cmp(out, BinOp::Ge, l, ncap);
             let a2 = s.cmp(out, BinOp::Le, h, cap);
-            s.emit(out, bt, Expr::Binary(BinOp::And, a1, a2))
+            s.logic(out, BinOp::And, a1, a2)
         };
         let oka = ok_iv(self, out, a);
         let okb = ok_iv(self, out, b);
-        let ok = self.emit(out, bt, Expr::Binary(BinOp::And, oka, okb));
+        let ok = self.logic(out, BinOp::And, oka, okb);
         let z = self.zero(out, ty);
         let a0 = self.sel(out, ok, a.0, z);
         let a1 = self.sel(out, ok, a.1, z);
@@ -618,8 +667,7 @@ impl Lip<'_> {
         let pos = self.cmp(out, BinOp::Ge, a.0, z);
         let neg = self.cmp(out, BinOp::Le, a.1, z);
         let lo_nz = self.sel(out, pos, a.0, ah);
-        let bt = self.bool_of(ty);
-        let any_nz = self.emit(out, bt, Expr::Binary(BinOp::Or, pos, neg));
+        let any_nz = self.logic(out, BinOp::Or, pos, neg);
         let lo = self.sel(out, any_nz, lo_nz, z);
         (lo, hi)
     }
@@ -806,7 +854,7 @@ impl Lip<'_> {
         let mut acc = self.emit(out, bt, Expr::Extract(c, 0));
         for j in 1..k as u32 {
             let cj = self.emit(out, bt, Expr::Extract(c, j));
-            acc = self.emit(out, bt, Expr::Binary(BinOp::And, acc, cj));
+            acc = self.logic(out, BinOp::And, acc, cj);
         }
         acc
     }
@@ -1418,7 +1466,7 @@ impl Lip<'_> {
                     BinOp::Eq | BinOp::Ne => {
                         let above = self.cmp(out, BinOp::Gt, dlo, z);
                         let below = self.cmp(out, BinOp::Lt, dhi, z);
-                        let apart = self.emit(out, bt, Expr::Binary(BinOp::Or, above, below));
+                        let apart = self.logic(out, BinOp::Or, above, below);
                         let never = self.bconst(out, false);
                         if *op == BinOp::Eq { (never, apart) } else { (apart, never) }
                     }
@@ -1557,8 +1605,7 @@ impl Lip<'_> {
             let z = self.zero(out, ty);
             let pos = self.cmp(out, BinOp::Gt, k, z);
             let neg = self.cmp(out, BinOp::Lt, k, z);
-            let bt = self.bool_of(ty);
-            let nz = self.emit(out, bt, Expr::Binary(BinOp::Or, pos, neg));
+            let nz = self.logic(out, BinOp::Or, pos, neg);
             let one = self.k(out, ty, 1.0);
             let ks = self.sel(out, nz, k, one);
             let div_iv = |s: &mut Self, out: &mut Block, (l, h): (ValueId, ValueId)| {
@@ -1606,8 +1653,7 @@ impl Lip<'_> {
         let z = self.zero(out, ty);
         let pos = self.cmp(out, BinOp::Gt, bb.lo, z);
         let neg = self.cmp(out, BinOp::Lt, bb.hi, z);
-        let bt = self.bool_of(ty);
-        let ok = self.emit(out, bt, Expr::Binary(BinOp::Or, pos, neg));
+        let ok = self.logic(out, BinOp::Or, pos, neg);
         let one = self.k(out, ty, 1.0);
         let bl = self.sel(out, ok, bb.lo, one);
         let bh = self.sel(out, ok, bb.hi, one);
@@ -2004,16 +2050,15 @@ impl Lip<'_> {
                 let at_hi = self.bin(out, BinOp::Mul, six, th_omth, ty);
                 let p_lo = self.builtin(out, Builtin::Min, vec![at_lo, at_hi], ty);
                 let p_hi0 = self.builtin(out, Builtin::Max, vec![at_lo, at_hi], ty);
-                let bt = self.bool_of(ty);
                 let le_h = self.cmp(out, BinOp::Le, tlo, half);
                 let ge_h = self.cmp(out, BinOp::Ge, thi, half);
-                let spans_half = self.emit(out, bt, Expr::Binary(BinOp::And, le_h, ge_h));
+                let spans_half = self.logic(out, BinOp::And, le_h, ge_h);
                 let peak = self.k(out, ty, 1.5);
                 let p_hi = self.sel(out, spans_half, peak, p_hi0);
                 // Clamped outside `[0, 1]` -> zero derivative.
                 let le_z = self.cmp(out, BinOp::Le, thi, z);
                 let ge_o = self.cmp(out, BinOp::Ge, tlo, one);
-                let clamped = self.emit(out, bt, Expr::Binary(BinOp::Or, le_z, ge_o));
+                let clamped = self.logic(out, BinOp::Or, le_z, ge_o);
                 let p_lo = self.sel(out, clamped, z, p_lo);
                 let p_hi = self.sel(out, clamped, z, p_hi);
                 let d0 = self.bin(out, BinOp::Div, p_lo, w, ty);

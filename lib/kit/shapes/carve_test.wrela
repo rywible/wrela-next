@@ -197,7 +197,12 @@ fn a_turned_part_carries_carving_round_it() {
 
 @test
 fn a_wandering_running_scroll_stays_continuous_across_cells() {
-    let run = row(scroll(period: 0.1, span: 0.08, height: 0.005), period: 0.1, count: 4, wander: 0.4)
+    let run = row(
+        scroll(period: 0.1, span: 0.08, height: 0.005),
+        period: 0.1,
+        count: 4,
+        wander: 0.4,
+    )
     let slope_m = measured_slope(run, vec2(-0.18, -0.04), vec2(0.18, 0.04), n: 120, step: 2.0e-5)
     assert(slope_m <= run.slope(), f"scroll slope {slope_m} > {run.slope()}")
     // At the cell seam s = 0 between cells 1 and 2 (arch springpoint boss at y = -0.30 * span),
@@ -219,4 +224,96 @@ fn a_wandering_running_scroll_stays_continuous_across_cells() {
     let a = wrapped.height(vec2(seam - 2.0e-5, 0.05))
     let b = wrapped.height(vec2(-seam + 2.0e-5, 0.05))
     assert(abs(a - b) < 5.0e-5, f"wrapped round seam tear: {a} vs {b}")
+}
+
+/// How many of `boxes` boxes over `lo`..`hi` (each up to `most` m across a side) hold a height
+/// outside the motif's range over them (`Motif::height_range`), tried at 64 points a box and its
+/// corners; and the range's mean width over the box's own spread of heights (1 tight).
+fn range_misses<M: Motif>(m: M, lo: vec2, hi: vec2, most: f32, boxes: u32) -> (u32, f32) {
+    var misses: u32 = 0
+    var loose = 0.0
+    var counted: u32 = 0
+    for b in 0..boxes {
+        let c = lo + (hi - lo) * vec2(unit(b * 5 + 1), unit(b * 5 + 2))
+        let r = vec2(unit(b * 5 + 3), unit(b * 5 + 4)) * (0.5 * most) * unit(b * 5 + 5)
+        let x = m.height_range(c, r)
+        var seen_lo = 1.0e30
+        var seen_hi = -1.0e30
+        for k in 0..68 {
+            let u = if k < 64 {
+                vec2(unit(b * 977 + k * 2 + 11), unit(b * 977 + k * 2 + 12)) * 2.0 - vec2(1.0)
+            } else {
+                vec2(if (k & 1) == 0 { -1.0 } else { 1.0 }, if (k & 2) == 0 { -1.0 } else { 1.0 })
+            }
+            let h = m.height(c + r * u)
+            seen_lo = min(seen_lo, h)
+            seen_hi = max(seen_hi, h)
+            if !(h >= x.lo && h <= x.hi) {
+                misses += 1
+                if misses <= 3 {
+                    print(f"  a height {h} at {c + r * u} is outside {x.lo}..{x.hi} over {c} ± {r}")
+                }
+            }
+        }
+        if seen_hi - seen_lo > 1.0e-6 {
+            loose += (x.hi - x.lo) / (seen_hi - seen_lo)
+            counted += 1
+        }
+    }
+    (misses, loose / max(f32(counted), 1.0))
+}
+
+fn unit(k: u32) -> f32 {
+    f32(std::field::hash_u32(k) >> 8) * (1.0 / 16777216.0)
+}
+
+/// Each motif's range over a box holds every height in it: the classical motifs, alone and as
+/// the rules repeat them (rows with and without end, wandering and alternating, wrapped round a
+/// turned part; rings; sets; pairs), over boxes from a tenth of a millimetre to 2 cm.
+@test
+fn each_motif_s_range_holds_its_heights() {
+    let leaf = mirrored(acanthus(length: 0.08, width: 0.06, height: 0.004, curl: 0.6))
+    let beads = row(bead_and_reel(bead: 0.012, reel: 0.006, height: 0.003), period: 0.018, count: 0)
+    let eggs = row(egg_and_dart(egg: 0.02, height: 0.004), period: 0.016, count: 5, alternate: true)
+    let rose = rosette(radius: 0.03, petals: 8, height: 0.004)
+    let fl = row(flute(length: 0.1, width: 0.008, depth: 0.002), period: 0.012, count: 0, wrap: 12)
+    let lobes = row(
+        shapes::ornament::lobe(length: 0.12, width: 0.024, height: 0.0034, belly: 0.58),
+        period: 0.026,
+        count: 0,
+        wander: 0.1,
+        wrap: 12,
+    )
+    let scrolls = mirrored(
+        row(
+            scroll(period: 0.098, span: 0.084, height: 0.0056),
+            period: 0.098,
+            count: 4,
+            wander: 0.24,
+        ),
+    )
+    let leaves = row(leaf, period: 0.042, count: 0, wander: 0.17, wrap: 6)
+    let placed = shapes::ornament::set(rose, at: vec2(0.01, 0.02), turn: 0.3, size: 0.8)
+    let both = shapes::ornament::pair(placed, eggs)
+    var total: u32 = 0
+    for most in [0.0001, 0.002, 0.008, 0.02] {
+        let r = [
+            range_misses(leaf, vec2(-0.04, -0.01), vec2(0.04, 0.09), most, 300),
+            range_misses(beads, vec2(-0.03, -0.01), vec2(0.03, 0.01), most, 300),
+            range_misses(eggs, vec2(-0.05, -0.02), vec2(0.05, 0.02), most, 300),
+            range_misses(rose, vec2(-0.035, -0.035), vec2(0.035, 0.035), most, 300),
+            range_misses(fl, vec2(-0.08, -0.01), vec2(0.08, 0.11), most, 300),
+            range_misses(lobes, vec2(-0.2, -0.01), vec2(0.2, 0.13), most, 300),
+            range_misses(scrolls, vec2(-0.25, -0.05), vec2(0.25, 0.05), most, 300),
+            range_misses(leaves, vec2(-0.15, -0.01), vec2(0.15, 0.1), most, 300),
+            range_misses(both, vec2(-0.05, -0.03), vec2(0.06, 0.05), most, 300),
+        ]
+        var line = f"boxes up to {most * 1000.0} mm: misses, and width over the heights' spread:"
+        for i in 0..9 {
+            total += r[i].0
+            line = f"{line} {r[i].0} {r[i].1};"
+        }
+        print(line)
+    }
+    assert(total == 0, f"{total} heights outside their motif's range")
 }

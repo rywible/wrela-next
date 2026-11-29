@@ -99,3 +99,37 @@ fn a_debug_build_catches_a_wrong_bound() {
     let err = host.call_export("bound_at", &[]).expect_err("a panic").to_string();
     assert!(err.contains("a Lipschitz bound of 0.5 for |distance| < 0.1 is too small"), "{err}");
 }
+
+/// A kernel's derived bound through a vector map (a point shifted, as `std::field::Shift`
+/// shifts it) builds for the GPU: the bound's ranges of vectors are clamped a component at a
+/// time, where they were compared whole (`Ge of vec3 and vec3`, malformed IR).
+#[test]
+fn a_kernel_derives_a_bound_through_a_vector_map() {
+    let dir = crate::package(
+        "lipschitz/vector-map",
+        r#"
+use std::derive::{Box3, lipschitz}
+use std::gpu::{GlobalId, GpuBuffer, Slots, buffer, dispatch}
+
+pub struct State {
+    out: GpuBuffer<f32>,
+}
+
+@compute(64)
+fn bound_of(by: vec3, out: mut Slots<f32>, id: GlobalId) {
+    let lo = vec3(f32(id.x) * 0.01)
+    out[id] = lipschitz(|q: vec3| length(q - by) - 0.5, Box3 { lo, hi: lo + vec3(0.1) })
+}
+
+pub fn init() -> State {
+    State { out: buffer(64) }
+}
+
+pub fn frame(s: mut State, time: f32, width: u32, height: u32) {
+    dispatch(bound_of.bind(vec3(0.1, 0.2, 0.3), mut s.out), groups: 1)
+}
+"#,
+    );
+    let built = wrela_driver::build(&dir);
+    assert!(!built.has_errors(), "{:?}", built.diagnostics);
+}

@@ -26,7 +26,12 @@
 // Motifs that reach over each other are two rows, `pair`ed. (Reading the next cell too doubled
 // every repeat's code, which a carved table's shaders could not hold.)
 
-use shapes::carve::{Carving, Cuts, Motif, Raised, blade, carving, cuts, groove, raised}
+use shapes::carve::{
+    Carving, Cuts, Motif, Raised, blade, carving, cushion_most, cuts, groove, lip_range, meet,
+    raised,
+}
+use std::derive::Interval
+use std::field::SLOPE_EPS
 use std::cmp::Eq
 use std::hash::StateHash
 
@@ -54,6 +59,45 @@ impl<M: Motif> Motif for Mirrored<M> {
     fn slope(self) -> f32 {
         self.motif.slope()
     }
+
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let (c, r) = folded_box(st_c, st_r)
+        self.motif.height_range(c, r)
+    }
+}
+
+/// The box `c ± r` folded across s = 0 (`(|s|, t)`): its image's middle and half-widths.
+fn folded_box(c: vec2, r: vec2) -> (vec2, vec2) {
+    if abs(c.x) >= r.x {
+        return (vec2(abs(c.x), c.y), r)
+    }
+    let most = 0.5 * (abs(c.x) + r.x)
+    (vec2(most, c.y), vec2(most, r.y))
+}
+
+/// The box `c ± r` turned by `-a` (`unturned`): its middle's image, and half-widths holding the
+/// turned box, rounded outward.
+fn unturned_box(c: vec2, r: vec2, a: f32) -> (vec2, vec2) {
+    let co = abs(cos(a))
+    let si = abs(sin(a))
+    let rr = vec2(co * r.x + si * r.y, si * r.x + co * r.y)
+    let pad = (length(c) + length(r)) * (8.0 * SLOPE_EPS) + 1.0e-9
+    (unturned(c, a), rr + vec2(pad))
+}
+
+/// The range of a positive gain in `[g_lo, g_hi]` times a value in `x`.
+fn scaled(x: Interval, g_lo: f32, g_hi: f32) -> Interval {
+    Interval { lo: min(g_lo * x.lo, g_hi * x.lo), hi: max(g_lo * x.hi, g_hi * x.hi) }
+}
+
+/// The range of `cos(clamp(u, -0.5, 0.5) π)` (a repeat's edge taper) over `u` in `[lo, hi]`.
+fn taper_range(lo: f32, hi: f32) -> Interval {
+    let a = clamp(lo, -0.5, 0.5)
+    let b = clamp(hi, -0.5, 0.5)
+    let ca = cos(a * 3.14159265)
+    let cb = cos(b * 3.14159265)
+    let top = if a <= 0.0 && b >= 0.0 { 1.0 } else { max(ca, cb) }
+    Interval { lo: max(min(ca, cb) - 1.0e-6, 0.0), hi: min(top + 1.0e-6, 1.0) }
 }
 
 /// A motif repeated along s (`row`).
@@ -127,6 +171,63 @@ impl<M: Motif> Motif for Row<M> {
     fn slope(self) -> f32 {
         self.motif.slope() * (1.0 + 0.45 * self.wander)
     }
+
+    /// The union over the cells the box reaches (each point reads its own cell's motif, so the
+    /// whole box read through each such cell holds it), each cell's shift and gain over the
+    /// taper's range there; more than three cells, the steepness's.
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let middle = if self.count > 0 { 0.5 * f32(self.count - 1) } else { 0.0 }
+        let slack = (abs(st_c.x) + st_r.x) * (8.0 * SLOPE_EPS) + 1.0e-7
+        var k_lo = round((st_c.x - st_r.x - slack) / self.period + middle)
+        var k_hi = round((st_c.x + st_r.x + slack) / self.period + middle)
+        if self.count > 0 {
+            k_lo = clamp(k_lo, 0.0, f32(self.count - 1))
+            k_hi = clamp(k_hi, 0.0, f32(self.count - 1))
+        }
+        let w = self.wander * self.period
+        if !(k_hi - k_lo <= 2.0) {
+            // Any cell's: its motif over its whole cell (s within half a period of its centre,
+            // either way up), shifted and gained as far as a hand may.
+            let sh = vec2(0.10 * w, 0.08 * w)
+            let g = 0.12 * self.wander
+            let x = self.motif.height_range(
+                vec2(0.0, st_c.y),
+                vec2(0.5 * self.period + sh.x, st_r.y + sh.y) * (1.0 + 8.0 * SLOPE_EPS),
+            )
+            return scaled(x, 1.0 - g, 1.0 + g)
+        }
+        var out = Interval { lo: 1.0e30, hi: -1.0e30 }
+        for i in 0..min(u32(k_hi - k_lo + 1.0), 3) {
+            let k = k_lo + f32(i)
+            let s = st_c.x - (k - middle) * self.period
+            let k_id = if self.wrap > 0 {
+                let m = f32(self.wrap)
+                k - m * floor(k / m)
+            } else {
+                k
+            }
+            let odd = self.alternate && abs(k_id - 2.0 * floor(0.5 * k_id)) > 0.5
+            let tp = taper_range(
+                (s - st_r.x - slack) / self.period,
+                (s + st_r.x + slack) / self.period,
+            )
+            let (u1, u2, u3) = (unit_of(k_id, 1), unit_of(k_id, 2), unit_of(k_id, 3))
+            // The shift's middle and reach over the taper's range.
+            let tm = 0.5 * (tp.lo + tp.hi)
+            let tr = 0.5 * (tp.hi - tp.lo)
+            let sh_c = vec2(0.10 * w * u1, 0.08 * w * u2) * tm
+            let sh_r = abs(vec2(0.10 * w * u1, 0.08 * w * u2)) * tr
+            let qc = vec2(if odd { -s } else { s }, st_c.y) - sh_c
+            let qr = st_r + sh_r + vec2(slack)
+            let g1 = 0.12 * self.wander * u3
+            let g_lo = 1.0 + min(g1 * tp.lo, g1 * tp.hi)
+            let g_hi = 1.0 + max(g1 * tp.lo, g1 * tp.hi)
+            let x = scaled(self.motif.height_range(qc, qr), g_lo, g_hi)
+            out = Interval { lo: min(out.lo, x.lo), hi: max(out.hi, x.hi) }
+        }
+        let pad = (abs(out.lo) + abs(out.hi)) * (8.0 * SLOPE_EPS) + 1.0e-9
+        Interval { lo: out.lo - pad, hi: out.hi + pad }
+    }
 }
 
 /// A motif turned about (0, 0) `n` times (`ring`).
@@ -158,6 +259,34 @@ impl<M: Motif> Motif for Ring<M> {
     fn slope(self) -> f32 {
         self.motif.slope()
     }
+
+    /// The union over the sectors the box's angles reach, the box turned back by each; a box
+    /// about the centre, or reaching more than three sectors, the steepness's.
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let step = 6.2831853 / f32(self.n)
+        let d = length(st_c)
+        let rr = length(st_r)
+        // Every sector's, turned: the motif over the disc the box lies in.
+        let reach = (d + rr) * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-9
+        if !(rr < 0.9 * d) {
+            return self.motif.height_range(vec2(0.0), vec2(reach))
+        }
+        let a = atan2(st_c.x, st_c.y)
+        let spread = asin(min(rr / d, 1.0)) * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-5
+        let k_lo = round((a - spread) / step)
+        let k_hi = round((a + spread) / step)
+        if !(k_hi - k_lo <= 2.0) {
+            return self.motif.height_range(vec2(0.0), vec2(reach))
+        }
+        var out = Interval { lo: 1.0e30, hi: -1.0e30 }
+        for i in 0..min(u32(k_hi - k_lo + 1.0), 3) {
+            let k = k_lo + f32(i)
+            let (qc, qr) = unturned_box(st_c, st_r, -k * step)
+            let x = self.motif.height_range(qc, qr)
+            out = Interval { lo: min(out.lo, x.lo), hi: max(out.hi, x.hi) }
+        }
+        out
+    }
 }
 
 /// A motif moved, turned and scaled within its face (`set`).
@@ -181,6 +310,13 @@ impl<M: Motif> Motif for Set<M> {
     fn slope(self) -> f32 {
         self.motif.slope()
     }
+
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let (qc, qr) = unturned_box(st_c - self.at, st_r, -self.turn)
+        let sz = abs(self.size)
+        let x = self.motif.height_range(qc / self.size, qr / max(sz, 1.0e-12))
+        scaled(x, self.size, self.size)
+    }
 }
 
 /// Two motifs on one face (`pair`).
@@ -201,6 +337,13 @@ impl<A: Motif, B: Motif> Motif for Pair<A, B> {
 
     fn slope(self) -> f32 {
         max(self.a.slope(), self.b.slope())
+    }
+
+    /// `joined` grows with each of its operands, so its range is its operands' ends joined.
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let a = self.a.height_range(st_c, st_r)
+        let b = self.b.height_range(st_c, st_r)
+        Interval { lo: joined(a.lo, b.lo), hi: joined(a.hi, b.hi) }
     }
 }
 
@@ -412,6 +555,60 @@ impl Motif for Scroll {
         let half_w = max(0.095 * self.span, 1.0e-6)
         4.2 * abs(self.height) / half_w
     }
+
+    /// Each element's range over the box folded across s = 0: the arch below its cushion at the
+    /// box's least distance from its circle (0 below its springing), the bosses below theirs at
+    /// the least distance from their centres, the fan's blades and vein their own.
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let p = self.period
+        let sp = self.span
+        let h = self.height
+        let y0 = -0.30 * sp
+        let rad = min(0.50 * p, 0.58 * sp)
+        let half_w = 0.095 * sp
+        let (c, r) = folded_box(st_c, st_r)
+        let rr = length(r) * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-9
+        let q = c - vec2(0.0, y0)
+        let dq = length(q)
+        let r_lo = max(dq - rr, 0.0)
+        let r_hi = dq + rr
+        let ring_gap = max(max(rad - r_hi, r_lo - rad), 0.0)
+        let arch = if q.y + r.y < -half_w { 0.0 } else {
+            0.96 * h * cushion_most(ring_gap / half_w)
+        }
+        let near = |at: vec2, size: f32| max(length(c - at) - rr, 0.0) / size
+        let u_lo = min(
+            near(vec2(0.5 * p, y0), 0.125 * sp),
+            min(near(vec2(0.5 * p, y0 + 0.90 * rad), 0.095 * sp), near(vec2(0.0, y0), 0.13 * sp)),
+        )
+        let boss = 0.98 * h * cushion_most(u_lo)
+        let fan_c = blade(
+            vec2(0.0, y0 + 0.04 * sp),
+            vec2(0.0, y0 + 0.72 * rad),
+            width: 0.22 * sp,
+            belly: 0.62,
+            height: h,
+        ).height_range_of(c, r)
+        let fan_side = blade(
+            vec2(0.04 * p, y0 + 0.06 * sp),
+            vec2(0.55 * rad, y0 + 0.54 * rad),
+            bend: 0.04 * sp,
+            width: 0.20 * sp,
+            belly: 0.60,
+            height: 0.92 * h,
+        ).height_range_of(c, r)
+        let vein = groove(
+            vec2(0.0, y0 + 0.14 * sp),
+            vec2(0.0, y0 + 0.62 * rad),
+            depth: 0.28 * h,
+            tool: 0.036 * sp,
+        ).cut_range(c, r)
+        let fan_hi = max(fan_c.hi, fan_side.hi) - vein.lo
+        let fan_lo = max(fan_c.lo, fan_side.lo) - vein.hi
+        let top = max(max(max(arch, boss), fan_hi), 0.0)
+        let own = Interval { lo: max(fan_lo, 0.0), hi: top * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-9 }
+        meet(own, lip_range(self.height(st_c), self.slope(), st_r))
+    }
 }
 
 /// A true circular domed button with a crisp surrounding ring shadow (a rosette's heart).
@@ -433,6 +630,16 @@ impl Motif for Button {
     fn slope(self) -> f32 {
         1.6 * abs(self.height) / max(self.radius, 1.0e-6)
     }
+
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let rr = length(st_r) * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-9
+        let r_lo = max(length(st_c) - rr, 0.0) / max(self.radius, 1.0e-6)
+        let v = self.height * cushion_most(r_lo)
+        meet(
+            Interval { lo: min(v, 0.0), hi: max(v, 0.0) },
+            lip_range(self.height(st_c), self.slope(), st_r),
+        )
+    }
 }
 
 /// One petal of a rosette `radius` m round, pointing along +t from near the centre, `height` m
@@ -443,7 +650,13 @@ pub type Petal = Carving<1, 1>
 /// dark ground reads sharply around every carved petal.
 pub fn petal(radius: f32, petals: u32, height: f32) -> Petal {
     let w = 6.2831853 * 0.56 * radius / f32(max(petals, 3))
-    let p = blade(vec2(0.0, 0.25 * radius), vec2(0.0, radius), width: w, belly: 0.64, height: height)
+    let p = blade(
+        vec2(0.0, 0.25 * radius),
+        vec2(0.0, radius),
+        width: w,
+        belly: 0.64,
+        height: height,
+    )
     let v = groove(
         vec2(0.0, 0.30 * radius),
         vec2(0.0, 0.88 * radius),

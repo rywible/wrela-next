@@ -23,10 +23,10 @@ use shapes::made::{Shaped, Story}
 use shapes::outline::along
 use std::cmp::Eq
 use shapes::made::{stepped, stepped_near}
-use std::derive::{Box3, Interval}
+use std::derive::{Box3, Interval, affine_form, interval}
 use std::field::{
-    ALL_LIVE, Bound, Live, MapBox, PartName, Pruned, SLOPE_EPS, SlopeBox, Surface, slope_lip,
-    slope_max, slope_scale,
+    ALL_LIVE, Bound, Live, MapBox, PartName, Pruned, SLOPE_EPS, SlopeBox, Surface, slope_add,
+    slope_max, slope_min, slope_neg, slope_of_form, slope_scale,
 }
 use std::hash::{StateHash, state_hash}
 
@@ -200,6 +200,55 @@ pub trait Motif: Copy + GpuData + Eq + StateHash {
     fn is_zero_in(self, st_c: vec2, st_r: vec2) -> bool {
         false
     }
+    /// A range holding `height(st)` for every `st` within `st_r` of `st_c` on each axis, as the
+    /// target rounds: what `Carved::slope_box` reads. The default is the steepness's (`slope`
+    /// over the box's half-diagonal about the middle's height); a motif that knows where it
+    /// stands (a blade's lens, a groove's stroke) or how it repeats states a tighter one.
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        lip_range(self.height(st_c), self.slope(), st_r)
+    }
+}
+
+/// `h` give or take `slope` times the half-diagonal of `r`, rounded outward.
+pub fn lip_range(h: f32, slope: f32, r: vec2) -> Interval {
+    let w = abs(slope) * length(r) * (1.0 + 8.0 * SLOPE_EPS) + abs(h) * (4.0 * SLOPE_EPS) + 1.0e-9
+    Interval { lo: h - w, hi: h + w }
+}
+
+/// What two ranges of one value both hold (each sound, so their meet is; where rounding leaves
+/// them apart, the first).
+pub fn meet(a: Interval, b: Interval) -> Interval {
+    let lo = max(a.lo, b.lo)
+    let hi = min(a.hi, b.hi)
+    if lo <= hi { Interval { lo, hi } } else { a }
+}
+
+/// A lower bound on the distance from any point within `r` of `c` (on each axis) to the segment
+/// from `a` to `b`, rounded down.
+pub fn segment_gap(c: vec2, r: vec2, a: vec2, b: vec2) -> f32 {
+    let e = b - a
+    let l2 = max(dot(e, e), 1.0e-20)
+    let k = clamp(dot(c - a, e) / l2, 0.0, 1.0)
+    let d = length(c - a - e * k)
+    let reach = length(r) + (d + length(e) + length(c - a)) * (8.0 * SLOPE_EPS) + 1.0e-9
+    max(d - reach, 0.0)
+}
+
+/// The most `(1 - x²)^(3/2)` (a blade's cushion, 0 past 1) takes for `x` at least `x_lo` (and
+/// `x ≥ 0`), rounded up.
+pub fn cushion_most(x_lo: f32) -> f32 {
+    if x_lo >= 1.0 {
+        return 0.0
+    }
+    let x = max(x_lo, 0.0)
+    let m = 1.0 - x * x
+    m * sqrt(m) * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-9
+}
+
+/// The range of `scale` times a value in `[0, most]` (most at least 0), its ends ordered.
+fn signed_up_to(scale: f32, most: f32) -> Interval {
+    let v = scale * most
+    Interval { lo: min(v, 0.0), hi: max(v, 0.0) }
 }
 
 /// A lens-shaped lobe along a spine from `a` to `b` bowed `bend` (m, to the right going from `a`
@@ -264,6 +313,33 @@ impl Blade {
             (min(self.belly, 1.0 - self.belly) * l)
         (across + swell) * (1.0 + 4.0 * abs(self.bend) / l)
     }
+
+    /// A range of `height_at` over the box `st_c ± st_r`: 0 where the box is past its lens (a
+    /// point it stands over is within half its width and its bow of its spine, its cushion falling
+    /// to 0 there), and below its cushion's height at the box's least distance from its spine.
+    pub fn height_range_of(self, st_c: vec2, st_r: vec2) -> Interval {
+        let gap = max(segment_gap(st_c, st_r, self.a, self.b) - abs(self.bend), 0.0)
+        // How far along the spine the box lies (`along`'s u, linear in st), and the most the
+        // lens's share is over it: 1 at its belly, falling to its ends.
+        let e = self.b - self.a
+        let l2 = max(dot(e, e), 1.0e-20)
+        let u_c = dot(st_c - self.a, e) / l2
+        let u_r = (abs(e.x) * st_r.x + abs(e.y) * st_r.y) / l2 * (1.0 + 8.0 * SLOPE_EPS) +
+            abs(u_c) * (8.0 * SLOPE_EPS) +
+            1.0e-6
+        let (u_lo, u_hi) = (max(u_c - u_r, 0.0), min(u_c + u_r, 1.0))
+        let lens_most = if u_lo > u_hi {
+            0.0
+        } else if u_lo <= self.belly && u_hi >= self.belly {
+            1.0
+        } else {
+            max(lens(u_lo, self.belly), lens(u_hi, self.belly)) * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-7
+        }
+        let share = min(mix(lens_most, 1.0, self.fill), 1.0)
+        let x_lo = gap / max(0.5 * abs(self.width) * share, 1.0e-9)
+        let own = signed_up_to(self.height, share * cushion_most(x_lo))
+        meet(own, lip_range(self.height_at(st_c), self.slope_of(), st_r))
+    }
 }
 
 /// The cut a U-gouge of radius `tool` makes along a stroke from `a` to `b` bowed `bend`: `depth` m
@@ -309,6 +385,20 @@ impl Groove {
             max(1.0 - full / self.tool, 0.4)
         (wall + full / (ENTRY * l)) * (1.0 + 4.0 * abs(self.bend) / l)
     }
+
+    /// A range of `cut_at` over the box `st_c ± st_r`: 0 where the box is past the gouge's reach
+    /// of its stroke, and no deeper than its section at the box's least distance from it.
+    pub fn cut_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let r = self.tool
+        let rho = max(segment_gap(st_c, st_r, self.a, self.b) - abs(self.bend), 0.0)
+        let full = min(abs(self.depth), 0.6 * r)
+        let most = if rho >= r {
+            0.0
+        } else {
+            max(full - r + sqrt(r * r - rho * rho), 0.0) * (1.0 + 8.0 * SLOPE_EPS) + 1.0e-9
+        }
+        meet(Interval { lo: 0.0, hi: most }, lip_range(self.cut_at(st_c), self.slope_of(), st_r))
+    }
 }
 
 /// `B` blades standing up and `G` grooves cut into them: one carved element, its numbers all
@@ -352,6 +442,33 @@ impl<const B: u32, const G: u32> Motif for Carving<B, G> {
         }
         a + g
     }
+
+    /// Its proudest blade's range less its deepest groove's.
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let up = raised_range(self.blades, st_c, st_r)
+        let cut = cuts_range(self.grooves, st_c, st_r)
+        Interval { lo: up.lo - cut.hi, hi: up.hi - cut.lo }
+    }
+}
+
+/// The range of the proudest of `blades` (at least 0) over the box.
+fn raised_range<const B: u32>(blades: [Blade; B], st_c: vec2, st_r: vec2) -> Interval {
+    var x = Interval { lo: 0.0, hi: 0.0 }
+    for i in 0..B {
+        let b = blades[i].height_range_of(st_c, st_r)
+        x = Interval { lo: max(x.lo, b.lo), hi: max(x.hi, b.hi) }
+    }
+    x
+}
+
+/// The range of the deepest of `grooves`' cuts (at least 0) over the box.
+fn cuts_range<const G: u32>(grooves: [Groove; G], st_c: vec2, st_r: vec2) -> Interval {
+    var x = Interval { lo: 0.0, hi: 0.0 }
+    for i in 0..G {
+        let g = grooves[i].cut_range(st_c, st_r)
+        x = Interval { lo: max(x.lo, g.lo), hi: max(x.hi, g.hi) }
+    }
+    x
 }
 
 /// `B` blades standing up, and nothing cut into them (beads, reels, bands, a boss).
@@ -380,6 +497,10 @@ impl<const B: u32> Motif for Raised<B> {
         }
         a
     }
+
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        raised_range(self.blades, st_c, st_r)
+    }
 }
 
 /// `G` grooves cut into the ground, and nothing standing (flutes, tooled lines, a crease).
@@ -407,6 +528,11 @@ impl<const G: u32> Motif for Cuts<G> {
             g = max(g, self.grooves[i].slope_of())
         }
         g
+    }
+
+    fn height_range(self, st_c: vec2, st_r: vec2) -> Interval {
+        let c = cuts_range(self.grooves, st_c, st_r)
+        Interval { lo: -c.hi, hi: -c.lo }
     }
 
     fn is_zero_in(self, st_c: vec2, st_r: vec2) -> bool {
@@ -462,6 +588,15 @@ pub fn carved<S: Shaped, F: Face, M: Motif>(
     Carved { part, face, motif, ground, region, steep, tooling }
 }
 
+/// A range alone as an enclosure: its middle, no slope, its half width.
+fn slope_of_span(x: Interval) -> SlopeBox {
+    let c = 0.5 * x.lo + 0.5 * x.hi
+    let e = (0.5 * x.hi - 0.5 * x.lo) * (1.0 + 4.0 * SLOPE_EPS) +
+        abs(c) * (2.0 * SLOPE_EPS) +
+        1.0e-30
+    SlopeBox { c, l: vec3(0.0), r: vec3(0.0), e, range: x }
+}
+
 /// The signed distance in (s, t) from the rectangle from `r.xy` to `r.zw` (positive outside).
 fn region_distance(st: vec2, r: vec4) -> f32 {
     let c = 0.5 * (r.xy + r.zw)
@@ -485,6 +620,22 @@ impl<S: Shaped, F: Face, M: Motif> Carved<S, F, M> {
         let scoop = 0.5 - 0.5 * cos(6.2831853 * u)
         let stands = clamp((h + self.ground) / max(0.3 * self.ground, 1.0e-5), 0.0, 1.0)
         h - self.tooling.y * scoop * stands
+    }
+
+    /// A range of `surface_at` over the face's coordinates of the box `over` (through the maps
+    /// `at` above): the motif's own range (`Motif::height_range`) over their range, never above
+    /// the face, less the gouge's facets' depth at most.
+    fn surface_range<G: Copy + fn(vec3) -> vec3>(self, over: Box3, at: G) -> Interval {
+        let face = self.face
+        let st = interval(|q: vec3| face.local(at(q), 0.0).xy, over)
+        let c = 0.5 * (st.lo + st.hi)
+        let r = 0.5 * (st.hi - st.lo) * (1.0 + 4.0 * SLOPE_EPS) +
+            (abs(c) * (4.0 * SLOPE_EPS) + vec2(1.0e-9))
+        let m = self.motif.height_range(c, r)
+        let lo = min(-self.ground + m.lo, 0.0) - max(self.tooling.y, 0.0)
+        let hi = min(-self.ground + m.hi, 0.0)
+        let pad = (abs(lo) + abs(hi) + self.ground) * (4.0 * SLOPE_EPS) + 1.0e-9
+        Interval { lo: lo - pad, hi: hi + pad }
     }
 
     /// The part's distance and its story, the cut's distance, and the carved height at `p`.
@@ -533,22 +684,24 @@ impl<S: Shaped, F: Face, M: Motif> Surface for Carved<S, F, M> {
                 }
             }
         }
-        let l = self.face.local(la, sp.c)
-        let inside = -region_distance(l.xy, self.region) / self.face.stretch()
-        let d_est = if inside <= sp.c {
-            sp.c
+        // `max(d, min(inside, (w - h) / steep))`, each term its own enclosure: the part's (`sp`),
+        // the region's from the compiler's form of the face's coordinates through the maps
+        // above (`std::derive::affine_form`), and the carved height's range from the motif's own
+        // over those coordinates' range (`Motif::height_range`); w the part's distance on a face
+        // that is one (round, draped), the plane's height on a flat one.
+        let (face, region) = (self.face, self.region)
+        let stretch = face.stretch()
+        let inside_of = |q: vec3| -region_distance(face.local(at(q), 0.0).xy, region) / stretch
+        let inside = slope_of_form(affine_form(inside_of, over), interval(inside_of, over))
+        let carved = slope_of_span(self.surface_range(over, at))
+        let w = if face.flat() {
+            let wz = |q: vec3| face.local(at(q), 0.0).z
+            slope_of_form(affine_form(wz, over), interval(wz, over))
         } else {
-            max(sp.c, min(inside, (l.z - self.surface_at(l.xy)) / self.steep))
+            sp
         }
-        let sb = slope_lip(d_at: d_est, l: self.lipschitz(1.0e30), rad: lrad)
-        let e = sb.err + sp.e
-        SlopeBox {
-            c: d_est,
-            l: vec3(0.0),
-            r: vec3(0.0),
-            e,
-            range: Interval { lo: max(d_est - e, sp.range.lo), hi: d_est + e },
-        }
+        let cut = slope_add(w, slope_neg(carved))
+        slope_max(sp, slope_min(inside, slope_scale(cut, 1.0 / self.steep)))
     }
 
     fn interval_near(self, b: Box3) -> Interval {
