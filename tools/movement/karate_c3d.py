@@ -32,6 +32,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from accad_c3d import c3d  # noqa: E402
+from skeleton_bvh import half, write  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 KARATE = os.path.join(ROOT, ".movement", "capture", "karate")
@@ -91,42 +92,6 @@ def tpose_score(R):
     for k in ("LFE", "RFE", "LTI", "RTI"):
         s = s + np.arccos(np.clip(R[k][:, 2, 2], -1, 1))
     return s
-
-
-def euler_zxy(M):
-    """The angles (degrees) z, x, y of rotations M (... x 3 x 3) as Rz(a) Rx(b) Ry(c)."""
-    b = np.arcsin(np.clip(M[..., 2, 1], -1.0, 1.0))
-    a = np.arctan2(-M[..., 0, 1], M[..., 1, 1])
-    c = np.arctan2(-M[..., 2, 0], M[..., 2, 2])
-    return np.degrees(np.stack([a, b, c], -1))
-
-
-def half(M):
-    """The rotations halfway from none to M (... x 3 x 3), by their axis and angle."""
-    from numpy.linalg import norm
-    ang = np.arccos(np.clip((np.trace(M, axis1=-2, axis2=-1) - 1.0) / 2.0, -1.0, 1.0))
-    ax = np.stack([M[..., 2, 1] - M[..., 1, 2], M[..., 0, 2] - M[..., 2, 0], M[..., 1, 0] - M[..., 0, 1]], -1)
-    n = norm(ax, axis=-1, keepdims=True)
-    ax = np.where(n > 1e-9, ax / np.maximum(n, 1e-9), np.array([1.0, 0.0, 0.0]))
-    t = ang[..., None, None] / 2.0
-    x, y, z = ax[..., 0, None, None], ax[..., 1, None, None], ax[..., 2, None, None]
-    c, s, C = np.cos(t), np.sin(t), 1 - np.cos(t)
-    return np.concatenate([
-        np.concatenate([c + x * x * C, x * y * C - z * s, x * z * C + y * s], -1),
-        np.concatenate([y * x * C + z * s, c + y * y * C, y * z * C - x * s], -1),
-        np.concatenate([z * x * C - y * s, z * y * C + x * s, c + z * z * C], -1)], -2)
-
-
-# The BVH's bones: name, parent, the segment whose turn it carries (or a share of one), and its joint.
-BONES = [
-    ("Hips", None), ("ToSpine", "Hips"), ("Spine", "ToSpine"), ("Spine1", "Spine"), ("Neck", "Spine1"),
-    ("Head", "Neck"),
-    ("LeftShoulder", "Spine1"), ("LeftArm", "LeftShoulder"), ("LeftForeArm", "LeftArm"), ("LeftHand", "LeftForeArm"),
-    ("RightShoulder", "Spine1"), ("RightArm", "RightShoulder"), ("RightForeArm", "RightArm"),
-    ("RightHand", "RightForeArm"),
-    ("LeftUpLeg", "Hips"), ("LeftLeg", "LeftUpLeg"), ("LeftFoot", "LeftLeg"), ("LeftToeBase", "LeftFoot"),
-    ("RightUpLeg", "Hips"), ("RightLeg", "RightUpLeg"), ("RightFoot", "RightLeg"), ("RightToeBase", "RightFoot"),
-]
 
 
 def joints(R, O):
@@ -197,106 +162,12 @@ def session(job):
         if best is None or sc[j] < best[0]:
             best = (sc[j], i, j)
     score, bi, bj = best
-    _, R0, O0, _, _ = loaded[bi]
-    rest_R = {k: v[bj] for k, v in R0.items() if not k.endswith("len")}
-    rest_R.update({k: v[bj:bj + 1] for k, v in R0.items() if k.endswith("len")})
-    # The world turned about the vertical alone: the rest's pelvis anterior to +z, its left +x.
-    a = rest_R["PEL"][:, 0]
-    yaw = np.arctan2(a[0], -a[1])  # heading in the capture's ground plane (x, y), z up
-    c, s = np.cos(yaw), np.sin(yaw)
-    turn = np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])  # the anterior to -y
-    swap = np.array([[1.0, 0, 0], [0, 0, 1.0], [0, -1.0, 0]])  # (x left, y back, z up) to (left, up, forward)
-    M = swap @ turn
-    Rr = {k: v[bj:bj + 1] for k, v in R0.items()}
-    Or = {k: v[bj:bj + 1] for k, v in O0.items()}
-    Jr, Er = joints(Rr, Or)
-    Tr = {k: v[0] for k, v in turns(Rr).items()}
-    # Each bone's offset: its joint's place in its parent's frame (the parent bone's segment), the
-    # median over the session's frames, set in the rest; and each end's in its own bone's. The rest
-    # frame's own offsets put the bones 15 to 20 mm from their trials' lengths.
-    allJ, allE, allT = {}, {}, {}
+    trials = []
     for f, R, O, rate, ok in loaded:
-        Rk = {k: v[ok] for k, v in R.items()}
-        Ok = {k: v[ok] for k, v in O.items()}
-        Jk, Ek = joints(Rk, Ok)
-        Tk = turns(Rk)
-        for k in Jk:
-            allJ.setdefault(k, []).append(Jk[k])
-        for k in Ek:
-            allE.setdefault(k, []).append(Ek[k])
-        for k in Tk:
-            allT.setdefault(k, []).append(Tk[k])
-    allJ = {k: np.concatenate(v) for k, v in allJ.items()}
-    allE = {k: np.concatenate(v) for k, v in allE.items()}
-    allT = {k: np.concatenate(v) for k, v in allT.items()}
-    offs = {}
-    for name, parent in BONES:
-        if parent is None:
-            offs[name] = np.zeros(3)
-        else:
-            local = np.einsum("fji,fj->fi", allT[parent], allJ[name] - allJ[parent])
-            offs[name] = M @ Tr[parent] @ np.median(local, axis=0) / 10.0
-    end_offs = {}
-    for k in Er:
-        local = np.einsum("fji,fj->fi", allT[k], allE[k] - allJ[k])
-        end_offs[k] = M @ Tr[k] @ np.median(local, axis=0) / 10.0
-    lines_head = ["HIERARCHY\n"]
-    children = {}
-    for name, parent in BONES:
-        children.setdefault(parent, []).append(name)
-
-    def write(name, depth):
-        ind = "  " * depth
-        kw = "ROOT" if depth == 0 else "JOINT"
-        lines_head.append(f"{ind}{kw} {name}\n{ind}{{\n")
-        o = offs[name]
-        lines_head.append(f"{ind}  OFFSET {o[0]:.4f} {o[1]:.4f} {o[2]:.4f}\n")
-        ch = "Xposition Yposition Zposition Zrotation Xrotation Yrotation" if depth == 0 else \
-            "Zrotation Xrotation Yrotation"
-        lines_head.append(f"{ind}  CHANNELS {6 if depth == 0 else 3} {ch}\n")
-        for k in children.get(name, []):
-            write(k, depth + 1)
-        if name in end_offs:
-            e = end_offs[name]
-            lines_head.append(f"{ind}  End Site\n{ind}  {{\n{ind}    OFFSET {e[0]:.4f} {e[1]:.4f} {e[2]:.4f}\n{ind}  }}\n")
-        lines_head.append(f"{ind}}}\n")
-    write("Hips", 0)
-    order = []
-
-    def walk(name):
-        order.append(name)
-        for k in children.get(name, []):
-            walk(k)
-    walk("Hips")
-    out = []
-    for f, R, O, rate, ok in loaded:
-        sel = np.arange(0, len(ok), STEP)
-        sel = sel[ok[sel]]
-        if len(sel) < 30:
-            continue
-        Rs = {k: v[sel] for k, v in R.items()}
-        Os = {k: v[sel] for k, v in O.items()}
-        J, _ = joints(Rs, Os)
-        T = turns(Rs)
-        G = {}
-        for name in order:
-            # The bone's turn from its rest, in the BVH's space: M T(f) T(rest)^-1 M^-1.
-            G[name] = M @ T[name] @ Tr[name].T @ M.T
-        rows = [(M @ J["Hips"].T).T / 10.0]
-        for name, parent in [(n, dict(BONES)[n]) for n in order]:
-            loc = G[name] if parent is None else np.einsum("fji,fjk->fik", G[parent], G[name])
-            rows.append(euler_zxy(loc))
-        data = np.concatenate(rows, 1)
-        stem = os.path.basename(f)[:-4]
-        path = os.path.join(out_dir, f"{stem}.bvh")
-        with open(path, "w") as fh:
-            fh.writelines(lines_head)
-            fh.write(f"MOTION\nFrames:\t{len(data)}\nFrame Time:\t{STEP / rate:.7f}\n")
-            for r in data:
-                fh.write(" ".join(f"{v:.4f}" for v in r) + "\n")
-        out.append(f"{stem}: {len(data)} frames at {rate / STEP:.0f} a second, its session's rest "
-                   f"{np.degrees(score):.0f} degrees from a T-pose")
-    return out
+        J, E = joints(R, O)
+        trials.append({"stem": os.path.basename(f)[:-4], "T": turns(R), "J": J, "E": E, "rate": rate, "ok": ok})
+    lines = write(trials, (bi, bj), out_dir, STEP)
+    return [f"{line}, its session's rest {np.degrees(score):.0f} degrees from a T-pose" for line in lines]
 
 
 def main():
