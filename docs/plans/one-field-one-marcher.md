@@ -557,7 +557,14 @@ the marcher, `Auditing::frame_marched`): 0 holes in each of the 20 kinds, at the
 and settled, at step 2 and with all six steps. It fails on extras at the outline (16 to 736 a
 kind, nearly all one pixel out): the hit rule of section 6 stops a ray within half a footprint of
 a surface, so an outline grows by up to half a pixel. Phase 2 makes the audit judge the marcher
-by its own rule.
+by its own rule. The Radeon (Vulkan, SPIR-V, commit `4596206`, with all six steps): 0 holes in
+each of the 20 kinds, and the same extras as the M4's to the count (the first 11 kinds in one run,
+which then ran out of `tools/audit`'s frames; the other 9 a kind at a time).
+
+**The time from an input to its light**, the marcher's, on the Radeon (headless Weston, input
+sampled to shown, median): 154.8 ms at 1280 x 832 (3.8 frames each second), 292.3 ms at 2560 x
+1664 from 1280 x 832 (2.5). The Radeon has no frame-time target; the M4's number waits for the
+owner's yes to a window.
 
 **The bound** (step 6's counted work at the best work rate a pass has shown, 1.79 x 10^12 a
 second, the sun's round, SCENE 13, step 2; at the multiply-add peak, 2.61 x 10^12, in brackets):
