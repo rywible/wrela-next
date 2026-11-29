@@ -141,10 +141,12 @@ def main():
             r = struct.unpack_from("<f", b, 20)[0]
             row = q + 7 * segs
             data = np.frombuffer(b, dtype="<f4", offset=24, count=n * row).reshape(n, row)[:, :q]
-            assert nq in (None, q) and rate in (None, r)
-            nq, rate = q, r
+            # Clips at any rate where each is resampled to `--rate`; at one rate otherwise.
+            assert nq in (None, q) and (a.rate or rate in (None, r)), f"{name}: {r} frames a second, others {rate}"
+            nq, rate = q, (a.rate or r)
             i0, i1 = longest_clean_span(data, r, a.max_root_speed, a.max_joint_speed, a.max_start_accel)
-            if i1 - i0 < a.min_frames:
+            # The shortest span in frames at the rate packed.
+            if (i1 - i0) * (a.rate or r) / r < a.min_frames:
                 dropped += 1
                 continue
             if i0 > 0 or i1 < n:

@@ -16,7 +16,8 @@
 // 2. scales the capture to the body: lengths by the ratio of the body's leg (hip to ankle) to the
 //    capture's, and time by that ratio's square root, which keeps the Froude number (a body with
 //    shorter legs moves with a shorter period);
-// 3. fits a pose of the body to each frame at `RATE` frames a second (`engine::body::fit`): each
+// 3. fits a pose of the body to each frame at the capture's own rate (`engine::body::fit`), the
+//    capture between its frames where the body's time falls between them: each
 //    mapped segment turned from its rest as the capture's bone turned from its own, its root, its
 //    hands and its feet where the scaled capture puts them, each joint kept in its range field;
 // 4. writes the poses (`out/BODY/SOURCE/CLIP.pose`) and the clip's record (`CLIP.json`: the
@@ -42,9 +43,6 @@ use std::tool::files
 use engine::body::skin::Cone
 use world::creature_segments as cs
 use world::human as hs
-
-/// The poses' rate (frames a second, in the body's time).
-const RATE: f32 = 30.0
 
 /// How much a number's change from the frame before weighs in the fit (per rad): a number no aim
 /// fixes (a straight arm's twist) holds still rather than wander. With the fit's own default
@@ -204,6 +202,28 @@ fn parse(whole: String) -> Result<Bvh, ToolError> {
 
 /// Each bone's place and turn in the capture's space in frame `f` (`world`), the capture's
 /// units.
+/// Each bone's place and turn at `t` frames into the capture (a fraction of a frame between its
+/// two frames: the places on the line between them, the turns on the sphere). The nearest frame,
+/// until 2026-11-28, skipped or kept a capture's frame each time the body's time and the
+/// capture's drifted a frame apart (each 50th of ACCAD's at its time scale of 0.98): the body moved
+/// twice as fast, or stood, for a frame.
+fn posed_at(b: Bvh, t: f32, last: u32, places: mut Vec<vec3>, turns: mut Vec<Quat>) {
+    let f0 = min(u32(floor(max(t, 0.0))), last)
+    let f1 = min(f0 + 1, last)
+    let w = clamp(t - f32(f0), 0.0, 1.0)
+    posed(b, f0, mut places, mut turns)
+    if f1 == f0 || w <= 0.0 {
+        return
+    }
+    var p1: Vec<vec3> = Vec::new()
+    var q1: Vec<Quat> = Vec::new()
+    posed(b, f1, mut p1, mut q1)
+    for i in 0..places.len() {
+        places[i] = places[i] + (p1[i] - places[i]) * w
+        turns[i] = turns[i].nlerp(q1[i], w)
+    }
+}
+
 fn posed(b: Bvh, f: u32, places: mut Vec<vec3>, turns: mut Vec<Quat>) {
     places.clear()
     turns.clear()
@@ -690,11 +710,13 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
     let leg_ours = length(at0[t.shank].t - at0[t.thigh].t) + length(at0[t.foot].t - at0[t.shank].t)
     let s = leg_ours / leg_cap
     let k = sqrt(s)
-    // The frames: the clean part, at `RATE` a second of the body's time.
+    // The frames: the clean part, at the capture's own rate (in the body's time). At 30 a second
+    // whatever the capture's, until 2026-11-28: a run's flight, a tenth of a second, three frames.
+    let rate = 1.0 / bvh.frame_time
     let first = min(c.first, bvh.frames - 1)
     let last = min(c.last, bvh.frames - 1)
     let span_cap = f32(last - first) * bvh.frame_time
-    let n = u32(floor(span_cap * k * RATE)) + 1
+    let n = u32(floor(span_cap * k * rate)) + 1
     // The capture's floor: the height its ankles keep most (in stance), frame by frame of the
     // scaled capture.
     let (ankle_l, ankle_r) = (
@@ -705,9 +727,8 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
     var pl: Vec<vec3> = Vec::new()
     var tu: Vec<Quat> = Vec::new()
     for j in 0..n {
-        let t_cap = f32(j) / RATE / k
-        let f = min(first + u32(round(t_cap / bvh.frame_time)), last)
-        posed(bvh, f, mut pl, mut tu)
+        let t_cap = f32(j) / rate / k
+        posed_at(bvh, f32(first) + t_cap / bvh.frame_time, last, mut pl, mut tu)
         heights.push(pl[ankle_l].y * (u * s))
         heights.push(pl[ankle_r].y * (u * s))
     }
@@ -748,7 +769,7 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
     w.write_u32(1)
     w.write_u32(D)
     w.write_u32(n)
-    w.write_u32(bitcast_u32(RATE))
+    w.write_u32(bitcast_u32(rate))
     // An arm's places are aimed from the body's own shoulder, not the capture's: each mapped
     // segment of an arm that is aimed at a place (an elbow, a hand) has its `anchor`, the nearest
     // mapped segment above it on the arm that is aimed by its turn alone (the upper arm), and its
@@ -815,9 +836,8 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
     var worst_range = -1.0e9
     for j in 0..n {
         // The capture's frame at this moment of the body's time.
-        let t_cap = f32(j) / RATE / k
-        let f = min(first + u32(round(t_cap / bvh.frame_time)), last)
-        posed(bvh, f, mut places, mut turns)
+        let t_cap = f32(j) / rate / k
+        posed_at(bvh, f32(first) + t_cap / bvh.frame_time, last, mut places, mut turns)
         // Where the frame's fit starts: the frame before, its root where the capture has its
         // pelvis now and its legs (each mapped segment at or below a thigh) turned as their bones
         // are (each joint's numbers nearest that turn, in its range, parents first); and in the
@@ -969,13 +989,13 @@ fn import_into<const S: u32, const D: u32, const P: u32>(
             f", \"{ms[i].bone}\": {v}"
         })
     }
-    let record = f"{{\"source\": \"{c.source}\", \"file\": \"{c.file}\", \"sha256\": \"{digest}\", \"credit\": \"{credit(c.source.as_str())}\", \"body\": \"{t.name}\", \"capture_frames\": [{first}, {last}], \"frames\": {n}, \"rate\": {RATE}, \"seconds\": {f32(n) / RATE}, \"length_scale\": {s}, \"time_scale\": {k}, \"mean_joint_mm\": {mm}, \"aimed_mm\": {aimed / f32(max(aimed_n, 1))}, \"joint_mm_by_bone\": {{{bones_mm}}}, \"frames_out_of_range\": {out_of_range}, \"worst_range\": {worst_range}}}\n"
+    let record = f"{{\"source\": \"{c.source}\", \"file\": \"{c.file}\", \"sha256\": \"{digest}\", \"credit\": \"{credit(c.source.as_str())}\", \"body\": \"{t.name}\", \"capture_frames\": [{first}, {last}], \"frames\": {n}, \"rate\": {rate}, \"seconds\": {f32(n) / rate}, \"length_scale\": {s}, \"time_scale\": {k}, \"mean_joint_mm\": {mm}, \"aimed_mm\": {aimed / f32(max(aimed_n, 1))}, \"joint_mm_by_bone\": {{{bones_mm}}}, \"frames_out_of_range\": {out_of_range}, \"worst_range\": {worst_range}}}\n"
     write_all(f"{dir}/{c.name}.json", Vec::from(record.as_bytes()))?
     Ok(
         Done {
             clip: c.name.clone(),
             frames: n,
-            seconds: f32(n) / RATE,
+            seconds: f32(n) / rate,
             joint_mm: mm,
             out_of_range,
             worst_range,
@@ -1039,14 +1059,28 @@ fn clips_accad() -> Result<Vec<Clip>, ToolError> {
         }
     }
     names.sort_by(|a, b| a.as_str() < b.as_str())
+    // A clip solved from its take's markers at their 120 Hz (`tools/movement/accad_c3d.py`) where
+    // one is, its BVH file at 30 a second where none is.
+    var faster: Vec<String> = Vec::new()
+    if let Ok(es) = files::list("capture/accad/bvh120").wait() {
+        for e in es {
+            faster.push(e.name.clone())
+        }
+    }
     for n in names {
+        var dir = "bvh"
+        for x in faster.clone() {
+            if x.as_str() == n.as_str() {
+                dir = "bvh120"
+            }
+        }
         out.push(
             Clip {
                 body: String::new(),
                 steps: STEPS,
                 smooth_hz: TREMOR_HZ,
                 source: String::from("accad"),
-                file: f"accad/bvh/{n}",
+                file: f"accad/{dir}/{n}",
                 name: String::from(n.as_str().slice(0, n.len() - 4)),
                 first: 0,
                 last: 4294967295,
