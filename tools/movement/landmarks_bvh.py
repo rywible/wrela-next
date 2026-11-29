@@ -109,7 +109,9 @@ def bones(m):
     # The thorax: up from the xiphoid to the jugular notch's and C7's middle, anterior from C7 to
     # the notch.
     top = mid("SJN", "CV7")
-    p = unit(top - g("SXS"))
+    # Without the xiphoid (two of multiact's people): up from the pelvis's middle.
+    low = g("SXS") if "SXS" in m else (asis + psis) / 2.0
+    p = unit(top - low)
     a = square(p, g("SJN") - g("CV7"))
     T["Spine1"] = frame(a, np.cross(p, a), p)
     T["Spine"] = T["Spine1"]
@@ -155,18 +157,27 @@ def activity(job):
     try:
         trials = []
         for kind in ("Tpose", "Trial"):
-            m, rate = read_csv(os.path.join(d, kind, "marker.csv"))
+            path = os.path.join(d, kind, "marker.csv")
+            if kind == "Tpose" and not os.path.exists(path):
+                continue
+            m, rate = read_csv(path)
             T, J, E, ok = bones(m)
             trials.append({"stem": None if kind == "Tpose" else f"{subject}-{act}", "T": T, "J": J, "E": E,
                            "rate": rate, "ok": ok})
     except (FileNotFoundError, KeyError, ValueError) as e:
         return [f"{subject}-{act}: unreadable ({e})"]
-    # The rest: the T-pose recording's frame nearest its middle with every bone.
-    okr = np.flatnonzero(trials[0]["ok"])
-    if len(okr) == 0:
-        return [f"{subject}-{act}: no frame of its T-pose with every bone"]
-    fi = int(okr[np.argmin(np.abs(okr - len(trials[0]["ok"]) // 2))])
-    return write(trials, (0, fi), out_dir, 1)
+    # The rest: the T-pose recording's frame nearest its middle with every bone; where it has none
+    # (a marker unseen through it), the trial's first frame with every bone (each starts standing).
+    okr = np.flatnonzero(trials[0]["ok"]) if trials[0]["stem"] is None else np.array([], dtype=int)
+    if len(okr):
+        rest = (0, int(okr[np.argmin(np.abs(okr - len(trials[0]["ok"]) // 2))]))
+    else:
+        trials = [t for t in trials if t["stem"] is not None]
+        okt = np.flatnonzero(trials[0]["ok"])
+        if len(okt) == 0:
+            return [f"{subject}-{act}: no frame with every bone"]
+        rest = (0, int(okt[0]))
+    return write(trials, rest, out_dir, 1)
 
 
 def main():
