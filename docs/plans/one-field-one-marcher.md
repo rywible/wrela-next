@@ -11,6 +11,7 @@ a property of a field, and the first build has none. Revision 1 is commit `4e7f2
 
 Revision 3 adds what the hardware does for the marcher (section 6) and one rule from the owner:
 the upscale is the engine's own, and no code of the platform is in the path of the picture.
+Half floats are not in the plan (a decision of the owner).
 
 This plan has no new measurements. Each number comes from section 20 of the old plan (M4,
 1080p) unless a line gives a different source. Phase 0 gets the numbers that are not there.
@@ -281,9 +282,8 @@ each feature today unless the table says differently.
 | 2 | Draw the boxes from near to far | A hit that is near stops the fragments of the boxes behind it before their kernels run | Not measured |
 | 3 | Kernels of the marcher are not strict. Their enclosures are made wider by the error bounds of the target. | The GPU can use its fast operations (a multiply and an add as one operation) | The watch's proofs went from 4.04 ms to 1.28 ms, and the pose kernel from 1.04 ms to 0.48 ms, when they became not strict (commits `702e9ff` and `3626bc6`) |
 | 4 | A round of the marcher has a fixed count of steps. A ray that is not done goes to a list. A compute pass continues only the list. Subgroup operations make the list (`Features::subgroups`). | All lanes of a group do work. One count for each group replaces one count for each ray. | The exact pass runs at 0.33 T each second and the resolve at 2.06 T each second |
-| 5 | Half floats (`Features::f16`) for the light passes, the upscale and the network | Half the memory traffic, and faster operations on the M4 | Not measured. Do not use half floats for a distance or a position: a half float has 11 bits. |
-| 6 | A generator table is a texture with smaller copies | One filtered read gives the value at a footprint. The sampler does the mix of 8 samples. | Not measured |
-| 7 | The marcher and the light passes are one render pass where the host can join them | On a tile-based GPU the hit of a pixel stays in the memory of the tile | `std::gpu` joins passes on the same targets today |
+| 5 | A generator table is a texture with smaller copies | One filtered read gives the value at a footprint. The sampler does the mix of 8 samples. | Not measured |
+| 6 | The marcher and the light passes are one render pass where the host can join them | On a tile-based GPU the hit of a pixel stays in the memory of the tile | `std::gpu` joins passes on the same targets today |
 
 Methods 1 and 4 together are the form of the marcher that phase 0 measures first: the first
 round in the fragment kernel of each box, then the rays that are not done in compute rounds.
@@ -305,6 +305,7 @@ The simulation stays strict. Method 3 changes only kernels that make the picture
 | --- | --- |
 | Ray tracing in hardware, with the boxes as its primitives | The M4 has it. The Lucienne does not, thus the second machine cannot check it. `std::gpu` does not have it. It would be a second method for one machine. |
 | Tile shaders of the M4 | No equal on Vulkan |
+| Half floats | Decision of the owner (2026-11-29): each experiment in this repository showed no gain that was worth the second number type. All kernels use `f32`. |
 | The upscale of the platform, and the neural processor of the platform | Rule of the owner: no code of the platform is in the path of the picture. Agents cannot examine it, and the two machines do not have the same one. |
 
 ### Indirect light
@@ -408,7 +409,7 @@ Improve the upscale in this order. Stop when the judge holds its target.
 3. **A small network that the engine trains.** The network gives the weights that mix the
    history with the new frame. It does not make pixels. The reference makes its examples from
    the content of the game, thus the rights are clean. It runs as kernels of the engine on the
-   GPU, in half floats, at the drawn size. Its cost must be a measured part of the span.
+   GPU, at the drawn size. Its cost must be a measured part of the span.
 
 **Rule of the owner: the upscale is the engine's own.** The engine does not use the upscale of
 a platform (for example MetalFX) or the neural processor of a platform. This is true for the
