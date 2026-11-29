@@ -412,24 +412,21 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-28 | `b10` (L4): the benchmark at 60 frames a second: b9's weights, 400 updates, the servos damping toward the clip's speed, the joints' speeds as DeepMimic's, stopped by a signal | 1.35 |
 | 2026-11-28 | `b11` (L4): the benchmark at 60 frames a second, the servos damping 0.4 s of strength toward the clip's speed: b10's weights, 400 updates, stopped by a signal | 1.06 |
 | 2026-11-28 | `b12` (L4): the benchmark from scratch, every fix of the night: 60 frames a second, servos damping 0.3 s of strength, the muscles' activation (30 ms), the actions smooth (10, 10), the joints' speeds as DeepMimic's, the ball joints held to their cones, 2000 updates, done | 7.81 |
-| 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped | 0.57 |
 | 2026-11-28 | `b13` (L4): the clean benchmark (130 clips: the first frame settled, held clips and far fits left out, landings above the floor): b12's weights, 800 updates, stopped by a signal | 0.57 |
 | 2026-11-28 | `b14` (L4): the clean benchmark resampled to 60 a second on a cubic spline (130 clips): b12's weights, 800 updates, done | 3.62 |
-| 2026-11-28 | `f1` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped | 0.58 |
 | 2026-11-28 | `f1` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped by a signal | 0.58 |
-| 2026-11-28 | `f2` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped | 4.19 |
 | 2026-11-28 | `f2` (L4): the whole import, every repair of 2026-11-28 (2,061 clips at 60 a second on the spline, none with a fault), the horizon a time (3.3 s): b14's weights, 5000 updates, stopped by a signal | 4.20 |
-| 2026-11-28 | `f3` (L4): the whole import from f2's 986 updates, PPO's step a quarter (KL 0.0003 a dimension, 0.02 in all, where 0.002 a dimension held the rate at its cap and 55% of samples clipped): 4000 updates, stopped | 10.54 |
 | 2026-11-28 | `f3` (L4): the whole import from f2's 986 updates, PPO's step a quarter (KL 0.0003 a dimension, 0.02 in all, where 0.002 a dimension held the rate at its cap and 55% of samples clipped): 4000 updates, stopped by a signal | 10.54 |
-| 2026-11-28 | `f4` (L4): the whole import from f3's 2867 updates, each training clip started as often as any other (by length ACCAD's 180 clips had 1.2% of the starts): 2000 updates, stopped | 3.81 |
 | 2026-11-28 | `f4` (L4): the whole import from f3's 2867 updates, each training clip started as often as any other (by length ACCAD's 180 clips had 1.2% of the starts): 2000 updates, stopped by a signal | 3.81 |
 | 2026-11-29 | `f5` (L4): the whole import with ACCAD from its markers at 120 Hz (2,066 clips): f4's weights, 2000 updates, stopped | 2.99 |
 | 2026-11-29 | `r1` (L4): a test: ACCAD's runs alone (60 clips from its markers), can a tracker learn to run: f5's weights, 600 updates, done | 2.36 |
 | 2026-11-29 | `r2` (L4): a test: ACCAD's runs alone with the muscles' force lengthened (1.5 times the strength, Katz): f5's weights, 600 updates, as r1, done | 2.41 |
 | 2026-11-29 | `r3` (L4): a test: ACCAD's runs alone with Hill's force-velocity relation (a 0.25, the damping passive): f5's weights, 600 updates, as r1, done | 2.60 |
 | 2026-11-29 | `r4` (L4): a test: ACCAD's runs alone with the servos damping toward the clip's speed (--feed-forward): f5's weights, 600 updates, as r1, done | 2.39 |
-| 2026-11-29 | `r5` (L4): a test: ACCAD's runs alone, the servos damping toward the clip's speed, trained long (can a tracker learn to run): r4's weights, 3000 updates, stopped | 8.17 |
 | 2026-11-29 | `r5` (L4): a test: ACCAD's runs alone, the servos damping toward the clip's speed, trained long (can a tracker learn to run): r4's weights, 3000 updates, stopped by a signal | 8.18 |
+| 2026-11-29 | `a1` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch mlp, 600 updates, done | 3.42 |
+| 2026-11-29 | `a2` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch res, 600 updates, stopped by a signal | 4.25 |
+| 2026-11-29 | `a3` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch moe, 600 updates, done | 5.38 |
 
 #### A new machine
 
@@ -1152,6 +1149,19 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   against 9.4 and 7% against 22%: its servos let it run and its net does not. `r5`: the runs alone
   for 3,000 updates from `r4`, to see whether a net learns to run with the samples it is given
   (79 million over 56 clips in 600 updates, a single clip's tracker commonly tens of millions).
+  It did: 12.5% of the runs followed at the start, 60.7% at 2,250 updates. The servos damping
+  toward the clip's speed is now the tracker's only way (its flag is gone).
+- The nets measured (2026-11-29, the benchmark of 128 clips from scratch, 600 updates each, one
+  L4): the stack of 1024, 512, 256 (`a1`, 1.55 M weights, 22,370 samples a second) followed 15,
+  19, 20, 21% of its training clips at 150, 300, 450, 600 updates and 10.7% of its test clips;
+  the residual net (`a2`, 9.35 M, 8,600 a second) 18.0 and 7.1% at 300 (stopped at 397); 8
+  experts and a gate (`a3`, 5.5 M, 10,750 a second) 16, 18, 22, 21% and 10.7%. A larger net
+  learns no more an update and costs two to three times the time: the stack stays, and the
+  game's net is to be taught by it (`--teacher`, DAgger) at 3 x 256, 0.37 M (`d1`: `f5` teaches
+  it on the benchmark).
+- The whole import with the karate, multi-activity and push-recovery sets (2026-11-29): 4,514
+  clips at 60 a second, 32.4 h (562 not exported, 1,017 trimmed at spikes), none with a fault
+  (karate 1,189, pushes 1,135, multiact 124 of the clips).
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:

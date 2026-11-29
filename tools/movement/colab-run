@@ -233,7 +233,11 @@ def plan_used():
     return used
 
 
-def plan_add_row(date, what, u):
+def plan_add_row(date, name, what, u):
+    """The run's row in the plan's table of units: its one row (`name` in its second cell) replaced,
+    or a row added. A run stopped and followed again keeps one row of all its sessions' units: the
+    `stop` command and the follower it signals each wrote one before (f2 to a2, 2026-11-28 to 29,
+    33.5 units counted twice)."""
     with open(PLAN) as f:
         text = f.read()
     m = re.search(r"\| Date \| Run \| Units \|\n\| --- \| --- \| --- \|\n((?:\|.*\|\n)*)", text)
@@ -241,7 +245,16 @@ def plan_add_row(date, what, u):
         say("the plan has no table of units: the row is not written")
         return
     row = f"| {date} | {what} | {u:.2f} |\n"
-    text = text[:m.end()] + row + text[m.end():]
+    lines = m.group(1).splitlines(keepends=True)
+    mine = [i for i, line in enumerate(lines) if line.split("|")[2].strip().startswith(f"`{name}` (")]
+    if mine:
+        date = lines[mine[0]].split("|")[1].strip()  # the run's first day
+        row = f"| {date} | {what} | {u:.2f} |\n"
+        lines = [line for i, line in enumerate(lines) if i not in mine[1:]]
+        lines[mine[0]] = row
+    else:
+        lines.append(row)
+    text = text[:m.start(1)] + "".join(lines) + text[m.end(1):]
     with open(PLAN, "w") as f:
         f.write(text)
     say(f"the plan's table of units: {row.strip()}")
@@ -547,12 +560,9 @@ def close_session(run, reason):
 
 
 def write_row(run, state):
-    """Adds the run's row to the plan's table of units, or updates nothing if it has one."""
-    if run.get("row_written"):
-        return
+    """The run's row in the plan's table of units, its units all its sessions' so far."""
     what = f"`{run['name']}` ({run['gpu']}): {run.get('note') or run['script']}, {state}"
-    plan_add_row(datetime.date.today().isoformat(), what, units(run))
-    run["row_written"] = True
+    plan_add_row(datetime.date.today().isoformat(), run["name"], what, units(run))
 
 
 def finish(run, state, args):
