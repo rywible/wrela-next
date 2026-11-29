@@ -455,6 +455,143 @@ decides:
   target and the table shows where the difference is.
 - If it stops short, the owner decides on the first held-back method (section 6).
 
+#### Phase 0 records
+
+Machine: the M4, at 1280 x 832 unless said. A span is `tools/bench`'s median (frames 10 to 39
+still, 10 to 129 moving). "Serial" is the sum of the passes timed alone (`--timestamps
+--serial`, frames 1 and 2). Work is the compiler's count, done, from a counting build (`--tally`,
+frame 8). `tools/march SCENE/VIEW --set MARCH_STEP=k` makes each row. Step 0 is commit `717025c`'s
+parent state (`b_*` of the first run), steps 2 to 6 commit `4114ab7`.
+
+**Step 1 of phase 0: the lines (the engine of `ffdd581`).** Spans, still: SCENE 10 10.24 ms, 11
+10.19, 13 6.65, 14 7.61, 16 5.21. Moving (frames 30 to 269): 10/3 15.38, 10/4 16.05, 10/5 11.55,
+13/3 30.40, 13/4 16.76, 13/5 9.68. The engine has no upscale (`mesh::tsr` resolves at the drawn
+size), thus there is no upscale of it to judge. The time from an input to its light: the M4's
+needs a window on the Mac, which needs the owner's yes; on the Radeon (headless Weston, a window,
+input sampled to shown, median): the engine 48.6 ms at 1280 x 832 (38 frames each second).
+
+**The steps (section 6).** Spans (ms):
+
+| Scene | step 0 | step 2 | step 3 | step 4 | step 5 | step 6 |
+|---|---|---|---|---|---|---|
+| 13 still | 367.2 | 66.7 | 64.2 | 48.5 | 49.0 | 25.9 |
+| 13 tour (VIEW 3) | 463.9 | 127.1 | 103.9 | 77.8 | 80.1 | 82.1 |
+| 14 still | 1044.6 | 104.5 | 90.5 | 73.1 | 81.8 | 43.0 |
+| 10 | 635.3 | 101.9 | 72.6 | 52.1 | 53.2 | 55.1 |
+| 11 | not run | 1193.5 | 913.2 | 726.3 | 781.7 | 810.6 |
+| 16 | 244.3 | 46.3 | 32.7 | 19.1 | 19.1 | 16.5 |
+
+Steps for each ray (eye / sun, the mean) and work done for each step (eye / sun):
+
+| Scene | step 0 | step 2 | step 3 | step 4 | step 5 | step 6 |
+|---|---|---|---|---|---|---|
+| 13 still | 14.1 / 25.0; 11,168 / 10,401 | 15.1 / 25.1; 2,808 / 1,441 | 15.3 / 17.1; 3,106 / 1,619 | 6.9 / 17.1; 2,224 / 1,619 | 6.9 / 17.1; 1,968 / 1,617 | 1.0 / 0.04 |
+| 13 tour | 14.2 / 25.1 | 15.2 / 25.1 | 15.3 / 17.1 | 6.9 / 17.1 | 6.9 / 17.1; 1,993 / 1,640 | as step 5 |
+| 14 still | 14.2 / 24.2; 23,231 / 21,659 | 15.2 / 24.3; 3,328 / 1,610 | 15.2 / 16.8 | 6.8 / 16.8 | 6.8 / 16.8; 2,581 / 1,800 | 1.0 / 0.05 |
+| 10 | 39.3 / 60.2; 15,357 / 15,290 | 39.9 / 60.7; 2,360 / 2,714 | 30.6 / 44.5 | 10.4 / 44.5 | 10.4 / 44.5; 2,587 / 2,619 | 10.4 / 44.2 |
+| 11 | not run | 21.4 / 41.2; 13,877 / 13,377 | 18.3 / 28.2 | 7.0 / 28.2 | 7.0 / 28.2; 13,675 / 13,435 | as step 5 |
+| 16 | 34.7 / 56.0; 4,290 / 4,313 | 35.2 / 56.6; 1,639 / 1,315 | 25.4 / 41.0 | 6.6 / 41.0 | 6.6 / 41.0; 1,266 / 1,295 | 6.6 / 28.4 |
+
+Serial sum (ms); work for each pixel, all passes; work rate of the eye's and the sun's rounds
+(10^12 a second; the GPU's peak, a pass of multiply-adds, `tools/march --peak`: 2.61):
+
+| Scene | step 0 | step 2 | step 3 | step 4 | step 5 | step 6 |
+|---|---|---|---|---|---|---|
+| 13 still | 433.5; 466,167; 1.01/1.34 | 88.7; 112,544; 0.92/1.79 | 85.4; 108,991; 1.03/1.63 | 69.8; 77,425; 0.52/1.56 | 55.6; 75,714; 0.92/1.47 | 25.4; 36,608 |
+| 13 tour | 421.6; 466,966 | 90.5 (step 3) | 90.5; 110,357 | 76.4; 78,143 | 54.8; 76,434; 0.92/1.56 | 56.0; 76,434 |
+| 14 still | 1091.0; 942,249 | 178.8; 145,484 | 169.3; 139,394 | 111.4; 106,062 | 99.1; 104,335 | 65.6; 59,062 |
+| 10 | 746.3; 968,193 | 166.7; 172,558 | 106.6; 135,967 | 86.5; 89,483 | 71.9; 88,552 | 76.5; 89,751; 0.75/1.56 |
+| 11 | not run | 1193.8; 887,060 | 985.2; 681,912 | 713.8; 527,637 | 709.8; 525,772 | 723.0; 525,772; 0.65/0.77 |
+| 16 | 230.6; 237,751 | 155.5; 88,081 | 45.5; 64,296 | 25.9; 32,627 | 21.4; 32,448 | 18.6; 28,057; 1.21/1.71 |
+
+The tour's step-2 serial run was taken while another run held the GPU warm (346 ms, every pass
+about 3.5 times step 3's); its span is the step's number.
+
+What each step is, as built (`lib/engine/march/march.wrela`):
+
+- **Step 0.** The plain march: each ray stepped by the world's distance over its steepness
+  (`Matter::far`) to under half its footprint, in rounds of fixed steps drawn in bands of rows
+  (no draw over the line), the ray to the sun by the same kernel, its normal by the derived
+  gradient. SCENE 11 did not run: its 256 bodies as one uniform union are past what one command
+  holds (1,142,912 bytes of 1,048,320), and the crowd's buffer came with step 2.
+- **Step 1.** The kernels were never strict. Made strict, as a measured trial (SCENE 13, step 3
+  state): eye 90.6 ms and sun 57.6 ms serial against 44.8 and 20.6, so not strict is 2.0 and 2.8
+  times faster. The pure marcher has no enclosure to widen: a step is a value over a bound, and the
+  hit's threshold, half a footprint, is far wider than the target's error in a value.
+- **Step 2.** `Surface::distance_within` passes through every combinator of `std::field` and the
+  kit (each part asked only within what is nearer), each thing of the world keeps its bound
+  (`std::field::Held`, worked out once on the CPU: a deep tree's bound worked out at each point
+  was refused by the compiler, E0712), a primitive asks its distance whole (cheaper than its
+  bound), the normal is the slope over a tetrahedron of four asks a quarter of the footprint
+  across (`facing_over`), and a crowd of one kind is read from a buffer, its four nearest kept
+  bounds asked whole (`Asked::crowd_within`; the host charges a loop its worst pass, and a crowd's
+  every pass asking a body whole ran out of fuel in three steps). The rays are the same to the
+  bit as step 0's. Two faults found on the way: the kit's `Joined` asked a part twice and doubled
+  the shader (eye 166 ms to 218 before the repair, 75 after), and a branch for a crowd a world
+  doesn't have made the light pass 13 times slower until whether there is a crowd became each
+  pipeline's constant.
+- **Step 3.** Steps 1.6 times longer, kept only where the spheres overlap; after a failed one the
+  ray takes plain steps (Keinert et al.'s rule). Sun rays 25 to 17 steps; eye rays meet surfaces
+  head on and gain nothing (15.1 to 15.3).
+- **Step 4.** A coarse round, a ray for each tile of 8 x 8 pixels whose step keeps the tile's
+  cone in the sphere, stopped where the sphere holds less than twice the cone (closer, its steps
+  shrink toward nothing: 438 steps a tile before that stop). Eye rays 15 to 7 steps; the round
+  costs 0.18 steps a pixel.
+- **Step 5.** The rounds after the first draw only the tiles still marching (`tiles_listed`,
+  `subgroup_any`), as instanced quads, one indirect draw for each band. The serial sum falls
+  (SCENE 13 69.8 to 55.6 ms) but not the span (48.5 to 49.0): overlapped frames already hid the
+  first method's empty rounds. A compute round over a list of rays was not built: the host weighs
+  a compute dispatch by its worst case, so the rounds would need hundreds of empty dispatches a
+  frame.
+- **Step 6.** A ray starts where the last frame proved it clear, the same ray through a world
+  whose unchanged things are the same (`World::things`: each thing's state and bound), less where
+  it enters a changed thing's bound then or now; the ray to the sun the same where its surface
+  is the same to the bit. Still views: 1 step a ray. A moving eye: no gain (another ray). A
+  jittered eye (the upscale's) is another ray too: with the upscale on, this step gives nothing.
+
+**Subgroups:** the M4 4 to 64 invocations, the Radeon 64. The Radeon draws the same rays (SCENE
+13 at 320 x 180: 412,783 eye steps against the M4's 412,782).
+
+**The hole audit** (`tools/audit --size 160x90 --eyes 12 --set MARCH=true`, the audit pointed at
+the marcher, `Auditing::frame_marched`): 0 holes in each of the 20 kinds, at the frame of the cut
+and settled, at step 2 and with all six steps. It fails on extras at the outline (16 to 736 a
+kind, nearly all one pixel out): the hit rule of section 6 stops a ray within half a footprint of
+a surface, so an outline grows by up to half a pixel. Phase 2 makes the audit judge the marcher
+by its own rule.
+
+**The bound** (step 6's counted work at the best work rate a pass has shown, 1.79 x 10^12 a
+second, the sun's round, SCENE 13, step 2; at the multiply-add peak, 2.61 x 10^12, in brackets):
+
+| Scene | span | bound | largest shares of the work |
+|---|---|---|---|
+| 13 still | 25.9 | 21.7 (14.9) | light 77%, normal 16% |
+| 13 tour | 82.1 | 45.4 (31.2) | sun 37%, light 37%, eye 18% |
+| 14 still | 43.0 | 35.1 (24.1) | light 83%, normal 12% |
+| 10 | 55.1 | 53.3 (36.6) | sun 48%, eye 31%, light 13% |
+| 11 | 810.6 | 312.1 (214.5) | sun 68%, eye 18% |
+| 16 | 16.5 | 16.7 (11.4) | sun 47%, eye 30% |
+
+Where the difference is:
+
+- **The light pass** asks a hit's substance of the whole world: a union's channels ask every
+  part (`Union::channels` through `distance_and_channels`), and a kit's asset asks its whole
+  shape for its story. It is most of a still view's work (13: 28,000 of 36,600 a pixel). Asking
+  only the nearer part's channels by the same rule as step 2 was tried: the recursion writes each
+  subtree's code twice, and the pass went from 16 to 92 ms; not kept. The repair is the
+  contract's: channels with their own fineness (structure 8) and a story asked within, in the kit
+  (phase 1, phase 3 step 2).
+- **The ray to the sun** is the largest share of every moving view, 17 to 44 steps a ray. Nothing
+  of the six steps but step 3 shortens it.
+- **SCENE 11's citadel** is one closed function of 100 m (`Citadel::distance`): nothing in it can
+  be skipped, 13,700 work a step. Contract structure 1 refuses it (phase 1).
+- **A moving eye** gets nothing from step 6, and the upscale's jitter makes a still eye a moving
+  one.
+
+**The upscale** (`lib/engine/march/upscale.wrela`, the engine's own, section 9 order 1): judged
+at 640 x 416 from 320 x 208 against a reference of 8 looks a half (SCENE 13): lit pixels over
+8/255 10.5% (the reference's own floor 9.4%), inner edge pixels over 8/255 94.9% (floor 51.0%),
+outline holes 70 (floor 63). Its pass is 0.11 ms at 640 x 416. The judge at 2560 x 1664 is below.
+
 ### Phase 1: the contract in the compiler
 
 1. Add the facts of section 5 that are absent: the smallest feature, the motion class, the work
