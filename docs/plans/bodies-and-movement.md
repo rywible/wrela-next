@@ -1093,7 +1093,7 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
 - The whole import again with each repair (2026-11-28: 2,669 clips, none failed, in 5.3 h on 10
   helpers, the fit 1.75 times as fast as it was): the export keeps 2,062 (505 held up by what
   the simulator has not, or fitted far from their capture), packed at 60 a second on the spline
-  2,061 clips, 49.0 h; the clips' check finds no fault in any (100STYLE 716, ACCAD 200, CeTI
+  2,061 clips, 24.5 h (49.0 written then: the packer counted 60 a second's frames at 30); the clips' check finds no fault in any (100STYLE 716, ACCAD 200, CeTI
   1,145), where it found one in 11.8, 41.6 and 9.3% of each source's that morning.
 - The tracker on the whole import (`f2`, from `b14`'s weights): training clips followed for 20 s
   67.0, 76.4, 76.1% at 0, 500, 1,000 updates (test 49.0, 60.8, 62.7%), its reward flat after 500:
@@ -1120,6 +1120,17 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   and the smoothing's cutoff where the faster capture lets it (a run's content reaches past
   6 Hz). Fewer steps of smoothing raised the residual on the BVH (6 Hz 0.43, 10 Hz 0.64, none 0.82
   on 8 runs: the fit's jitter at 30 a second), so the cutoff is set on the faster capture.
+  Done (2026-11-29): ACCAD's takes solved from their markers (`tools/movement/accad_c3d.py`: 285
+  of 295, the BVH skeleton 4.8 mm from its markers on the median), its poses at 120 a second, each
+  between the capture's frames. Its runs at 60 a second: the centre of mass's speed swings 0.12
+  m/s about its mean (the 30 Hz BVH's 0.25, the actor's markers 0.11 to 0.16), the grip asked at
+  the 95th percentile 0.68 of the floor's friction (1.00); 10 Hz of smoothing left 0.15 and 1.09,
+  so 6 Hz it stays. The judge measures every clip at 30 a second (each 2nd or 4th pose of one at
+  60 or 120: a second difference over a 120th of a second read sixteen times the fit's jitter);
+  so judged, 8 runs and skips ask 0.27 of the weight of the root from nothing (0.43 from the BVH)
+  and float 38 mm (48), and 4 walks 0.17 (0.10), their feet sliding 418 mm/s (314): the solve
+  holds a foot's pitch in stance less than ACCAD's own did. The whole import with them: 2,066
+  clips, none with a fault.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:

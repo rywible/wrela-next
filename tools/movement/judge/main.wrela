@@ -47,9 +47,32 @@ fn next(r: mut Reader) -> u32 {
     }
 }
 
-/// The clip `name` of the capture of body `body` (`--read poses=...`).
+/// The rate (frames a second) the judge measures each movement at: its forces are second
+/// differences over a frame, so a clip's own rate set how much of its jitter they read (at 120 Hz
+/// sixteen times what 30 does: ACCAD's walks from its markers read 0.20 of the weight from no
+/// contact where at 30 a second 0.10), and the judge's targets were measured at 30.
+const JUDGED_RATE: f32 = 30.0
+
+/// The clip `name` of the capture of body `body` (`--read poses=...`), at `JUDGED_RATE`.
 fn load<const D: u32>(body: str, name: str) -> Result<Clip<D>, ToolError> {
-    clips::clips::load("poses", body, name)
+    load_at("poses", body, name)
+}
+
+/// The clip `name` under root `root` at `JUDGED_RATE`: each `k`th pose of a clip at `k` times it
+/// (the capture at 60 or 120 a second, the tracker's at 60), a clip at another rate as it is.
+fn load_at<const D: u32>(root: str, body: str, name: str) -> Result<Clip<D>, ToolError> {
+    let c = clips::clips::load::<D>(root, body, name)?
+    let k = u32(round(c.rate / JUDGED_RATE))
+    if k <= 1 || abs(c.rate - f32(k) * JUDGED_RATE) > 0.5 {
+        return Ok(c)
+    }
+    var poses: Vec<Pose<D>> = Vec::with_capacity(c.poses.len() / k + 1)
+    var f = 0
+    while f < c.poses.len() {
+        poses.push(c.poses[f])
+        f += k
+    }
+    Ok(Clip { name: c.name.clone(), rate: c.rate / f32(k), poses })
 }
 
 // ---- damage ---------------------------------------------------------------------------------------
@@ -408,7 +431,7 @@ fn judge_play<const S: u32, const D: u32, const P: u32>(
     var all_passed = 0
     var n = 0
     for name in names {
-        let Ok(p) = clips::clips::load::<D>("play", def.name, name.as_str()) else { continue }
+        let Ok(p) = load_at::<D>("play", def.name, name.as_str()) else { continue }
         let c = load::<D>(def.name, name.as_str())?
         var goals = velocity_goals(c.poses.clone(), c.rate, 1.0)
         goals.truncate(p.poses.len())
@@ -457,7 +480,7 @@ fn judge_goals<const S: u32, const D: u32, const P: u32>(
     let target = targets(def)?
     var all_passed = 0
     for name in names {
-        let p = clips::clips::load::<D>("play", def.name, f"goal/{name}".as_str())?
+        let p = load_at::<D>("play", def.name, f"goal/{name}".as_str())?
         let bytes = read_all(f"play/{def.name}/goal/{name}.vel")?
         var r = Reader::new(take bytes)
         var goals: Vec<vec2> = Vec::new()
@@ -644,7 +667,7 @@ fn judged_clip<const S: u32, const D: u32, const P: u32>(def: Def<S, D, P>, j: J
         seconds: 0.0,
         lines: Vec::new(),
     }
-    let Ok(c) = clips::clips::load::<D>(j.root.as_str(), def.name, j.name.as_str()) else {
+    let Ok(c) = load_at::<D>(j.root.as_str(), def.name, j.name.as_str()) else {
         return out
     }
     if bodies::bodies::seated(def, c.poses.clone(), c.rate) {
