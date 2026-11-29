@@ -54,6 +54,9 @@ def frames_of(labels, pts):
             v = pts[:, L[s + k]] - o
             cols.append(v / np.linalg.norm(v, axis=1, keepdims=True))
         m = np.stack(cols, -1)
+        # A frame missing one of the points: no turn (the frames with every point are those kept).
+        bad = ~np.isfinite(m).all((1, 2))
+        m[bad] = np.eye(3)
         u, _, vt = np.linalg.svd(m)  # the nearest rotation (the axes are orthogonal to 1e-3)
         R[s] = u @ vt
         O[s] = o
