@@ -8,8 +8,8 @@
 
 use matter::substance::Substance
 use std::collections::Vec
-use std::field::{Field, Held, Surface, Union, held}
-use std::hash::StateHash
+use std::field::{Bound, Field, Held, Surface, Union, held}
+use std::hash::{StateHash, state_hash}
 
 /// A statically composed world that can also be folded into one uniform `Field<Substance>` for
 /// the brute-force path-traced reference and hole audit.
@@ -22,6 +22,22 @@ pub trait World {
 
     /// How many things it is.
     fn count(self) -> u32
+
+    /// Each thing's state and bound, in order, into `out`: what tells a frame which things
+    /// changed since the last one, and where they can be (`engine::march`'s start from the last
+    /// frame's depth).
+    fn things(self, out: mut Vec<Thing>)
+}
+
+/// A thing of the world as one frame saw it: its field's state (`StateHash`) and its bound.
+pub struct Thing: Copy {
+    pub state: u64,
+    pub bound: Bound,
+}
+
+/// `field` as a thing (`Thing`).
+pub fn thing<M: Surface + StateHash>(field: M) -> Thing {
+    Thing { state: state_hash(field), bound: field.bound() }
 }
 
 /// One thing: a field.
@@ -94,6 +110,10 @@ impl<M: Field<Substance> + StateHash> World for One<M> {
     fn count(self) -> u32 {
         1
     }
+
+    fn things(self, out: mut Vec<Thing>) {
+        out.push(thing(self.field))
+    }
 }
 
 impl<A: World, B: World> World for And<A, B> {
@@ -105,5 +125,10 @@ impl<A: World, B: World> World for And<A, B> {
 
     fn count(self) -> u32 {
         self.a.count() + self.b.count()
+    }
+
+    fn things(self, out: mut Vec<Thing>) {
+        self.a.things(mut out)
+        self.b.things(mut out)
     }
 }
