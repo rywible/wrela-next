@@ -427,6 +427,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-29 | `a1` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch mlp, 600 updates, done | 3.42 |
 | 2026-11-29 | `a2` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch res, 600 updates, stopped by a signal | 4.25 |
 | 2026-11-29 | `a3` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch moe, 600 updates, done | 5.38 |
+| 2026-11-29 | `d1` (L4): distillation probe: f5 (1.55 M) teaches mlp 256,256,256 on the benchmark (128 clips), DAgger, 400 steps, done | 1.07 |
 
 #### A new machine
 
@@ -1157,8 +1158,13 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   the residual net (`a2`, 9.35 M, 8,600 a second) 18.0 and 7.1% at 300 (stopped at 397); 8
   experts and a gate (`a3`, 5.5 M, 10,750 a second) 16, 18, 22, 21% and 10.7%. A larger net
   learns no more an update and costs two to three times the time: the stack stays, and the
-  game's net is to be taught by it (`--teacher`, DAgger) at 3 x 256, 0.37 M (`d1`: `f5` teaches
-  it on the benchmark).
+  game's net is to be taught by it (`--teacher`, DAgger) at 3 x 256, 0.37 M. `d1` (`f5` the
+  teacher, on the benchmark, 400 steps, 52 million samples, 1.07 units): the teacher followed
+  60.0% of the training clips and 46.4% of the test clips; the student 55.0 and 35.7% at 100
+  steps, 59.0 and 46.4% at 300, 60.0 and 46.4% at 400 (its joints 83 mm from the clips against
+  the teacher's 83, its tremor 0.053 against 0.054). A net of a quarter of the weights holds all
+  a tracker learns: the game's net is taught by the best tracker, and training goes to the
+  teacher.
 - The whole import with the karate, multi-activity and push-recovery sets (2026-11-29): 4,514
   clips at 60 a second, 32.4 h (562 not exported, 1,017 trimmed at spikes), none with a fault
   (karate 1,189, pushes 1,135, multiact 124 of the clips).
