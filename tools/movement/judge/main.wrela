@@ -58,21 +58,25 @@ fn load<const D: u32>(body: str, name: str) -> Result<Clip<D>, ToolError> {
     load_at("poses", body, name)
 }
 
-/// The clip `name` under root `root` at `JUDGED_RATE`: each `k`th pose of a clip at `k` times it
-/// (the capture at 60 or 120 a second, the tracker's at 60), a clip at another rate as it is.
+/// The clip `name` under root `root` at `JUDGED_RATE`: each pose at a 30th of a second between
+/// the clip's two nearest (`between`: each 2nd or 4th of a clip at 60 or 120, the karate set's at
+/// 100 between its own), a clip at the rate or slower as it is.
 fn load_at<const D: u32>(root: str, body: str, name: str) -> Result<Clip<D>, ToolError> {
     let c = clips::clips::load::<D>(root, body, name)?
-    let k = u32(round(c.rate / JUDGED_RATE))
-    if k <= 1 || abs(c.rate - f32(k) * JUDGED_RATE) > 0.5 {
+    if c.rate <= JUDGED_RATE + 0.5 || c.poses.len() < 2 {
         return Ok(c)
     }
-    var poses: Vec<Pose<D>> = Vec::with_capacity(c.poses.len() / k + 1)
-    var f = 0
-    while f < c.poses.len() {
-        poses.push(c.poses[f])
-        f += k
+    let n = c.poses.len()
+    let span = f32(n - 1) / c.rate
+    let m = u32(floor(span * JUDGED_RATE + 1.0e-4)) + 1
+    var poses: Vec<Pose<D>> = Vec::with_capacity(m)
+    for i in 0..m {
+        let t = f32(i) / JUDGED_RATE * c.rate
+        let f0 = min(u32(floor(t)), n - 1)
+        let f1 = min(f0 + 1, n - 1)
+        poses.push(between(c.poses[f0], c.poses[f1], t - f32(f0)))
     }
-    Ok(Clip { name: c.name.clone(), rate: c.rate / f32(k), poses })
+    Ok(Clip { name: c.name.clone(), rate: JUDGED_RATE, poses })
 }
 
 // ---- damage ---------------------------------------------------------------------------------------
