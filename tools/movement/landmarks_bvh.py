@@ -1,0 +1,190 @@
+"""Captures of anatomical markers as BVH files the capture reads (`tools/movement/capture`), by the
+bones of `skeleton_bvh.py`: each segment's frame and joint's centre built from its landmarks as the
+ISB recommends them (Wu et al. 2002, 2005), the hips' centres by the pelvis's (Harrington et al.
+2007). A source here is the Multi-Activity Optical-Inertial set (`multiact`: 22 people walking,
+running, boxing, dancing, at badminton, golf and yoga; CC BY 4.0), its markers' names ISB's own.
+
+    python3 tools/movement/landmarks_bvh.py multiact [--workers N] [--only TEXT]
+
+reads `.movement/capture/multiact/x/SUBJECT/ACTIVITY/{Tpose,Trial}/marker.csv` (z up, mm), writes
+`.movement/capture/multiact/bvh/SUBJECT-ACTIVITY.bvh`, each at rest in its T-pose's recording.
+
+Where a set has no landmark for it: the head turns with the thorax and each hand with its forearm;
+a knee with one epicondyle (multiact's left) has its centre the width of the other knee from it.
+"""
+import argparse
+import csv
+import glob
+import multiprocessing as mp
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from skeleton_bvh import frame, half, write  # noqa: E402
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def unit(v):
+    return v / np.linalg.norm(v, axis=-1, keepdims=True)
+
+
+def square(primary, secondary):
+    """`secondary` made square to `primary` (both frames x 3), unit."""
+    return unit(secondary - (secondary * primary).sum(-1, keepdims=True) * primary)
+
+
+def read_csv(path):
+    rows = list(csv.reader(open(path)))
+    head = rows[0]
+    data = np.array([[float(x) if x not in ("", "nan", "NaN") else np.nan for x in r] for r in rows[1:] if r])
+    rate = 1.0 / np.median(np.diff(data[:, 0]))
+    m = {}
+    for i, h in enumerate(head):
+        if h.endswith("_X"):
+            m[h[:-2]] = data[:, i:i + 3]
+    return m, rate
+
+
+def bones(m):
+    """Each bone's frame (anterior, left, proximal), joint and end, of the landmarks `m` (each
+    frames x 3, z up, mm)."""
+    g = lambda k: m[k]  # noqa: E731
+    mid = lambda a, b: (g(a) + g(b)) / 2.0  # noqa: E731
+    T, J, E = {}, {}, {}
+    # The pelvis: its right from the anterior spines, its anterior from the posterior's middle.
+    right = unit(g("RIAS") - g("LIAS"))
+    asis, psis = mid("LIAS", "RIAS"), mid("LIPS", "RIPS")
+    up = unit(np.cross(right, asis - psis))
+    fwd = unit(np.cross(up, right))
+    T["Hips"] = frame(fwd, -right, up)
+    pw = np.linalg.norm(g("RIAS") - g("LIAS"), axis=-1)[:, None]
+    pd = np.linalg.norm(asis - psis, axis=-1)[:, None]
+    hjc = {}
+    for side, sg in (("L", -1.0), ("R", 1.0)):
+        # Harrington et al. 2007 (mm, the pelvis's frame: anterior, superior, right).
+        hjc[side] = asis + fwd * (-0.24 * pd - 9.9) + up * (-0.30 * pw - 10.9) + right * (sg * (0.33 * pw + 7.3))
+    J["Hips"] = (hjc["L"] + hjc["R"]) / 2.0
+    # The knees: the epicondyles' middle; with one, the other knee's width from it, laterally.
+    width = None
+    if "RFLE" in m and "RFME" in m:
+        width = np.nanmedian(np.linalg.norm(g("RFLE") - g("RFME"), axis=-1))
+    elif "LFLE" in m and "LFME" in m:
+        width = np.nanmedian(np.linalg.norm(g("LFLE") - g("LFME"), axis=-1))
+    kjc, lat = {}, {}
+    for side, sg in (("L", -1.0), ("R", 1.0)):
+        if f"{side}FLE" in m and f"{side}FME" in m:
+            kjc[side] = mid(f"{side}FLE", f"{side}FME")
+            lat[side] = unit(g(f"{side}FLE") - g(f"{side}FME"))
+        else:
+            med = g(f"{side}FME")
+            axis = unit(hjc[side] - med)
+            out = square(axis, right * sg)
+            kjc[side] = med + out * (width / 2.0)
+            lat[side] = out
+    for side, name in (("L", "Left"), ("R", "Right")):
+        sg = -1.0 if side == "L" else 1.0
+        ajc = mid(f"{side}TAM", f"{side}FAL")
+        # The thigh: from the knee to the hip, its right from its epicondyles.
+        p = unit(hjc[side] - kjc[side])
+        r = square(p, lat[side] * sg)
+        T[f"{name}UpLeg"] = frame(np.cross(p, r), -r, p)
+        J[f"{name}UpLeg"] = hjc[side]
+        # The shank: from the ankle to the knee, its right from its malleoli.
+        p = unit(kjc[side] - ajc)
+        r = square(p, (g(f"{side}FAL") - g(f"{side}TAM")) * sg)
+        T[f"{name}Leg"] = frame(np.cross(p, r), -r, p)
+        J[f"{name}Leg"] = kjc[side]
+        # The foot: from the heel to the metatarsals' heads, its right from the 2nd to the 5th.
+        toe = mid(f"{side}FM2", f"{side}FM5")
+        a = unit(toe - g(f"{side}FCC"))
+        r = square(a, (g(f"{side}FM5") - g(f"{side}FM2")) * sg)
+        T[f"{name}Foot"] = frame(a, -r, np.cross(r, a))
+        T[f"{name}ToeBase"] = T[f"{name}Foot"]
+        J[f"{name}Foot"] = ajc
+        J[f"{name}ToeBase"] = toe
+        E[f"{name}ToeBase"] = toe + a * 40.0
+    # The thorax: up from the xiphoid to the jugular notch's and C7's middle, anterior from C7 to
+    # the notch.
+    top = mid("SJN", "CV7")
+    p = unit(top - g("SXS"))
+    a = square(p, g("SJN") - g("CV7"))
+    T["Spine1"] = frame(a, np.cross(p, a), p)
+    T["Spine"] = T["Spine1"]
+    T["Neck"] = T["Spine1"]
+    T["Head"] = T["Spine1"]
+    rel = np.einsum("fji,fjk->fik", T["Hips"], T["Spine1"])
+    T["ToSpine"] = T["Hips"] @ half(rel)
+    J["ToSpine"] = J["Hips"] + 0.15 * (top - J["Hips"])
+    J["Spine"] = J["Hips"] + 0.5 * (top - J["Hips"])
+    J["Spine1"] = J["Hips"] + 0.8 * (top - J["Hips"])
+    J["Neck"] = top
+    J["Head"] = top + p * 60.0
+    E["Head"] = top + p * 250.0
+    for side, name in (("L", "Left"), ("R", "Right")):
+        sg = -1.0 if side == "L" else 1.0
+        ac = g(f"{side}AC")
+        sjc = ac - p * 50.0  # the shoulder's centre a little under the acromion
+        r = square(p, (ac - g("SJN")) * sg)
+        T[f"{name}Shoulder"] = frame(np.cross(p, r), -r, p)
+        J[f"{name}Shoulder"] = top + 0.25 * (ac - top)
+        ejc = mid(f"{side}HLE", f"{side}HME")
+        wjc = mid(f"{side}RSP", f"{side}USP")
+        q = unit(sjc - ejc)
+        r = square(q, (g(f"{side}HLE") - g(f"{side}HME")) * sg)
+        T[f"{name}Arm"] = frame(np.cross(q, r), -r, q)
+        J[f"{name}Arm"] = sjc
+        q = unit(ejc - wjc)
+        r = square(q, (g(f"{side}RSP") - g(f"{side}USP")) * sg)
+        T[f"{name}ForeArm"] = frame(np.cross(q, r), -r, q)
+        T[f"{name}Hand"] = T[f"{name}ForeArm"]
+        J[f"{name}ForeArm"] = ejc
+        J[f"{name}Hand"] = wjc
+        E[f"{name}Hand"] = wjc - q * 80.0
+    ok = np.ones(len(J["Hips"]), dtype=bool)
+    for v in list(T.values()) + list(J.values()) + list(E.values()):
+        ok &= np.isfinite(v.reshape(len(v), -1)).all(1)
+    return T, J, E, ok
+
+
+def activity(job):
+    d, out_dir, src = job
+    subject, act = d.split(os.sep)[-2:]
+    try:
+        trials = []
+        for kind in ("Tpose", "Trial"):
+            m, rate = read_csv(os.path.join(d, kind, "marker.csv"))
+            T, J, E, ok = bones(m)
+            trials.append({"stem": None if kind == "Tpose" else f"{subject}-{act}", "T": T, "J": J, "E": E,
+                           "rate": rate, "ok": ok})
+    except (FileNotFoundError, KeyError, ValueError) as e:
+        return [f"{subject}-{act}: unreadable ({e})"]
+    # The rest: the T-pose recording's frame nearest its middle with every bone.
+    okr = np.flatnonzero(trials[0]["ok"])
+    if len(okr) == 0:
+        return [f"{subject}-{act}: no frame of its T-pose with every bone"]
+    fi = int(okr[np.argmin(np.abs(okr - len(trials[0]["ok"]) // 2))])
+    return write(trials, (0, fi), out_dir, 1)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("source", choices=["multiact"])
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--only", default="")
+    a = p.parse_args()
+    base = os.path.join(ROOT, ".movement", "capture", a.source)
+    out_dir = os.path.join(base, "bvh")
+    jobs = [(d, out_dir, a.source) for d in sorted(glob.glob(os.path.join(base, "x", "*", "*")))
+            if os.path.isdir(os.path.join(d, "Trial")) and (not a.only or a.only in d)]
+    print(f"{a.source}: {len(jobs)} activities", flush=True)
+    with mp.Pool(a.workers) as pool:
+        for lines in pool.imap_unordered(activity, jobs):
+            for line in lines:
+                print(f"{a.source}: {line}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

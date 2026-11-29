@@ -109,6 +109,8 @@ def write(trials, rest, out_dir, step=1):
     out = []
     os.makedirs(out_dir, exist_ok=True)
     for t in trials:
+        if t["stem"] is None:  # a trial for the offsets and the rest alone (a T-pose's recording)
+            continue
         sel = np.arange(0, len(t["ok"]), step)
         sel = sel[t["ok"][sel]]
         if len(sel) < 30:
