@@ -70,25 +70,24 @@ const BAND: u32 = 256
 /// The most rays of an eye's march a frame marches (`Auditing::frame`, `march_frame`).
 const MARCH_FRAME: u32 = 256 * BAND
 
-/// The rays of an eye's march a frame marches for `field`: as many as `MARCH_FRAMES_WORK`
+/// The rays of an eye's march a frame marches for `thing`, a step's work its march's (`Marched::
+/// step_work`: a union marched a part at a time pays every part's): as many as `MARCH_FRAMES_WORK`
 /// dispatches' most work (`limits().step_work`) holds at `STEPS` steps each, in whole bands, at
-/// least a quarter of `MARCH_FRAME` (`tools/audit` gives an eye frames for that) and at most it. So an eye's march is spread over frames by what a
+/// least one band and at most `MARCH_FRAME`. So an eye's march is spread over frames by what a
 /// step of its field costs, and no frame holds the GPU long however slow its field is to march:
 /// a fixed 65,536 rays took the grimoire's frames 414 to 571 ms, and with frames queued one was
-/// still undone 1.5 s after it was submitted, which stops the run.
-fn march_frame<M: Field<Substance>>(field: M) -> u32 {
-    let m = matter(field)
-    let step = f64(max(std::derive::work(|p: vec3| m.far(p)), 1)) * 1.2 + 16.0
+/// still undone 1.5 s after it was submitted, which stops the run; at least a quarter of them held
+/// the Radeon 101.5 to 316 ms a frame of the stack's march, whose kept one its field had outgrown.
+fn march_frame<T: Marched>(thing: T) -> u32 {
+    let step = f64(max(thing.step_work(), 1)) * 1.2 + 16.0
     let rays = f64(MARCH_FRAMES_WORK) * f64(limits().step_work) * 1000.0 / (f64(STEPS) * step)
-    let bands = u32(clamp(rays / f64(BAND), f64(MARCH_FRAME / BAND / 4), f64(MARCH_FRAME / BAND)))
+    let bands = u32(clamp(rays / f64(BAND), 1.0, f64(MARCH_FRAME / BAND)))
     bands * BAND
 }
 
 /// The dispatches' worth of work (`limits().step_work`, about 50 ms each) a frame's march may do
 /// at most, its rays all marching every step: no more than the host lets one submission hold the
-/// GPU (twice a dispatch's line). At 4, a march no kept one stood for (the carvings' enclosures
-/// changed, so every carved kind's state did) held the Radeon 101.5 ms in one frame of the small
-/// audit, and the run, which kept nothing, failed so again each time it was run.
+/// GPU (twice a dispatch's line).
 const MARCH_FRAMES_WORK: u32 = 2
 
 /// A ray's march as far as it has gone (`marching`): how far along it is, where its last step
@@ -228,6 +227,12 @@ pub trait Marched: Copy {
     /// Its fields' state into `h`: what its march is kept under (`Auditing`'s `kept_name`).
     fn state(self, h: mut Hasher)
 
+    /// The work of one step of its march at a ray, by the compiler's count: a whole field's, or
+    /// its parts' together where it marches them a part at a time (each over every ray). The
+    /// union's own (`field`) asks only the parts near a point, so a crowd's march budgeted by it
+    /// did each part's whole share at once.
+    fn step_work(self) -> u32
+
     /// Rays `first` to `last` of the `n` of a picture `w` wide through `v` (`ray_at`) marched
     /// into `hits`: joined with what it holds (`keep`), or replacing it.
     fn march(
@@ -262,6 +267,11 @@ impl<M: Field<Substance> + StateHash> Marched for Whole<M> {
 
     fn state(self, h: mut Hasher) {
         self.field.state_hash(mut h)
+    }
+
+    fn step_work(self) -> u32 {
+        let m = matter(self.field)
+        std::derive::work(|p: vec3| m.far(p))
     }
 
     fn march(
@@ -383,6 +393,11 @@ impl<M: Field<Substance> + StateHash, const N: u32> Marched for Each<M, N> {
         }
     }
 
+    fn step_work(self) -> u32 {
+        let m = matter(self.parts[0])
+        N * std::derive::work(|p: vec3| m.far(p))
+    }
+
     fn march(
         self,
         v: View,
@@ -430,6 +445,10 @@ impl<A: Marched, B: Marched> Marched for Both<A, B> {
     fn state(self, h: mut Hasher) {
         self.a.state(mut h)
         self.b.state(mut h)
+    }
+
+    fn step_work(self) -> u32 {
+        self.a.step_work() + self.b.step_work()
     }
 
     fn march(
@@ -1157,7 +1176,7 @@ impl Auditing {
         self.keep_marches()
         if self.marched < n && self.kept_state != MARCH_READING {
             label("audit")
-            let last = min(self.marched + march_frame(thing.field()), n)
+            let last = min(self.marched + march_frame(thing), n)
             thing.march(
                 view(eye, width, height),
                 width,
