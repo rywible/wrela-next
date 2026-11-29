@@ -426,6 +426,8 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-29 | `f5` (L4): the whole import with ACCAD from its markers at 120 Hz (2,066 clips): f4's weights, 2000 updates, stopped | 2.99 |
 | 2026-11-29 | `r1` (L4): a test: ACCAD's runs alone (60 clips from its markers), can a tracker learn to run: f5's weights, 600 updates, done | 2.36 |
 | 2026-11-29 | `r2` (L4): a test: ACCAD's runs alone with the muscles' force lengthened (1.5 times the strength, Katz): f5's weights, 600 updates, as r1, done | 2.41 |
+| 2026-11-29 | `r3` (L4): a test: ACCAD's runs alone with Hill's force-velocity relation (a 0.25, the damping passive): f5's weights, 600 updates, as r1, done | 2.60 |
+| 2026-11-29 | `r4` (L4): a test: ACCAD's runs alone with the servos damping toward the clip's speed (--feed-forward): f5's weights, 600 updates, as r1, done | 2.39 |
 
 #### A new machine
 
@@ -1134,6 +1136,20 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   and float 38 mm (48), and 4 walks 0.17 (0.10), their feet sliding 418 mm/s (314): the solve
   holds a foot's pitch in stance less than ACCAD's own did. The whole import with them: 2,066
   clips, none with a fault.
+  Trained on (`f5`, from `f4`'s weights): ACCAD's training clips followed 53 to 54% (59 to 60%
+  from the BVH), the rest as before (CeTI 96%, 100STYLE 90%). By its kinds (f5's weights, 185
+  clips): walks 44 of 52, strikes and blocks 26 of 30, stances 9 of 12, its general 16 of 23,
+  kicks 2 of 12, runs 4 of 56: the body does not run, and CeTI and 100STYLE have no running.
+  A tracker of the runs alone (60 clips, 600 updates from `f5`'s weights) followed 12.5% of them
+  four ways: as it is (`r1`), its servos' force to 1.5 times their strength while a muscle is
+  lengthened (`r2`, Katz), Hill's relation with the damping a passive 0.02 s (`r3`: the shake
+  back, tremor 0.21, the joints' speed above 2 Hz 1.43 times the clips'; 5.4%), and the servos
+  damping toward the clip's speed (`r4`, `--feed-forward`), and the feet's torsional friction
+  changed nothing on the CPU. In `r1` the knees reach 6.6 rad/s (95th percentile) where the runs
+  ask 9.3, and the body is in the air 2% of the frames where the clips are 19%; in `r4` 9.7 rad/s
+  against 9.4 and 7% against 22%: its servos let it run and its net does not. `r5`: the runs alone
+  for 3,000 updates from `r4`, to see whether a net learns to run with the samples it is given
+  (79 million over 56 clips in 600 updates, a single clip's tracker commonly tens of millions).
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
