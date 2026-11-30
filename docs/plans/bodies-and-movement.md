@@ -435,6 +435,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `k2a` (L4): karate from k1's last checkpoint, 500 updates, as it is or reading 0.6 and 0.8 s ahead too: k2a (as it is), done | 2.15 |
 | 2026-11-30 | `k2b` (L4): karate from k1's last checkpoint, 500 updates, as it is or reading 0.6 and 0.8 s ahead too: k2b --far 18,24, done | 2.43 |
 | 2026-11-30 | `k3` (L4): karate long: its 1,026 training clips alone (164 test held out), k2a's end (64.7%), 3000 updates, done | 11.29 |
+| 2026-11-30 | `c1` (L4): a accad specialist: its training clips alone (its test clips held out), w2's 1474 updates, 1500 updates, done | 5.85 |
 
 #### A new machine
 
@@ -1223,6 +1224,10 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   `k3` to its end (3,000 updates, 11.29 units): 77.5, 78.1, 79.7, 79.1% at 2,250 to 3,000, 79.3%
   of the training clips and 77.4% of the test clips at its end: karate from 30.5% of its test
   clips (`w2`) to 77.4% over 5,000 updates of its clips alone, the last 1,500 adding 3.5.
+  `c1` (ACCAD's 186 training clips alone, its 21 test clips held out, from `w2`, 1,500 updates,
+  5.85 units): its training clips 58.1, 64.0, 69.9, 74.2, 73.7, 76.9, 76.9%, its test clips 66.7,
+  71.4, 66.7, 66.7, 61.9, 57.1, 61.9% (one clip 4.8): 0.33 h of clips teach a tracker its own clips
+  and not others (karate's 3 h, 1,026 clips, carried to its test clips). ACCAD stays `w2`'s.
   into the joint's numbers, not a bent trunk; the pushes, so pinned, are followed 100%.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
