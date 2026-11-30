@@ -883,6 +883,16 @@ What the counts say is next, in this order:
    the search is half of a ray's cost, and the one way tried to take it out of the read did not
    hold the judge.
 
+**The owner's decision (2026-11-29): the third comes in.** Each brick's box is drawn by the
+rasterizer for the eye's rays (section 6's first held-back method), so a pixel starts in its
+brick and searches nothing. The store, its bake and its judges stay. The rays that go any way
+(the sun's, bounce light, a ray through glass) still march the store. To build with it, as
+counted and not yet measured: a box that holds only the part of a brick its surface is in; a
+slab between two planes where the field's enclosure proves the surface thin; and the sun's
+rays sharing work (each starts in the brick its eye's ray ended in, reads levels only as fine
+as its shadow's edge is wide there, and past a few centimetres one ray a tile over the dense
+grids answers for the tile where it is all lit or all dark).
+
 Tried after the list was first written, and not kept: **a ray telling the field how near the
 surface is** (a `Surface::distance_near` given the ray's last distance and step, so a read asks
 the one level whose brick is that wide, and one coarser, in place of the search). Predicted:
