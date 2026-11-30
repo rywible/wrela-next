@@ -773,16 +773,10 @@ impl Audit {
     }
 }
 
-/// The most frames an eye is drawn for while the engine's meshes for it settle
-/// (`MeshSight::settled`) before it is held to the field as it stands.
-pub const SETTLE_MOST: u32 = 12
-
 /// The audit as a scene runs it: things one after another, each from `eyes` eyes round it
-/// (`eye_round`), each eye drawn until the engine's meshes for it are settled (at most
-/// `SETTLE_MOST` frames) and its field's march through it is in (a slice a frame), and then held to
-/// the field, as is its first frame's picture; each thing said once its eyes are in, and the next
-/// begun. A new eye is a camera cut: the frames it takes to settle are the engine's lag after one,
-/// and are said with the holes.
+/// (`eye_round`), each eye drawn and, once its field's march through it is in (a slice a frame),
+/// held to the field, as is its first frame's picture (the frame of the cut to it); each thing
+/// said once its eyes are in, and the next begun.
 pub struct Auditing {
     audit: Audit,
     /// The same eyes held to the field at the frame of the cut to them (their first), and
@@ -795,35 +789,17 @@ pub struct Auditing {
     state: GpuBuffer<vec4>,
     marched: u32,
     cut_place: Texture<Rgba32Float>,
-    /// The frames the eye took to settle, once it has (0 till then).
-    settle_drawn: u32,
     /// The thing being audited (its place in the scene's list), and its next eye.
     thing: u32,
     eye_k: u32,
-    /// Frames the eye being audited has been drawn for, and over this thing's eyes: the most an
-    /// eye took to settle, the frames summed, the eyes held unsettled (at `SETTLE_MOST`), and any
-    /// eyes whose settled mesh still reported a non-zero `OVERFLOW_*` bitflag.
+    /// Frames the eye being audited has been drawn for.
     drawn: u32,
-    most: u32,
-    summed: u32,
-    unsettled: u32,
-    /// The eyes judged with exact cells still waiting for their kept samples (`MeshSight::
-    /// kept_whole` false at `settle_most`).
-    unkept: u32,
-    overflows: u32,
-    /// The `OVERFLOW_*` bits those eyes' meshes raised, together.
-    overflow_bits: u32,
     /// The one eye of each thing audited (`only_eye`), or every eye (`eyes` or more).
     only: u32,
-    /// The frames each eye is drawn at least (`hold_eyes`): 0, as few as it settles in.
-    hold: u32,
-    /// The most frames an eye is given to settle (`settle_within`): `SETTLE_MOST` unless said.
-    settle_most: u32,
     /// Eyes in pairs (`pair_eyes`): eye `2j + 1` is eye `2j`'s place again, so what changed
-    /// between them (an edit, a pose) is met by the mesh as it was, not by a mesh begun afresh.
+    /// between them (an edit, a pose) is seen from the same place.
     paired: bool,
-    /// A stroll (`stroll`): eye `k` is eye 1's place moved `k` times this far, so each eye is the
-    /// mesh of the eye before it, moved a little.
+    /// A stroll (`stroll`): eye `k` is eye 1's place moved `k` times this far.
     stroll_step: vec3,
     /// A thing that moves (`move_eyes`): the frames of motion each odd eye's thing is drawn
     /// through before it is held (0: none), and those the eye being audited has been drawn.
@@ -851,7 +827,7 @@ pub struct Auditing {
 //
 // An eye's march is what its field is, seen from it: the same every run until the field, the eye
 // or the march's own kernels change, and most of an audit's frames (18 to 70 of an eye's, at
-// 640 × 360, to the 5 its mesh settles in). So each is kept in the program's storage, under a
+// 640 × 360). So each is kept in the program's storage, under a
 // name made of the thing's place in the scene's list, its eye, the picture's size, the eye itself
 // and the field's state (`StateHash`), and read back where it is there; `tools/audit` gives the
 // storage a directory named by the build's march kernels (the field's code is in them), so a
@@ -881,19 +857,10 @@ pub fn auditing() -> Auditing {
         state: buffer_of(Vec::filled(1, vec4(0.0))),
         marched: 0,
         cut_place: texture(width: 1, height: 1),
-        settle_drawn: 0,
         thing: 0,
         eye_k: 0,
         drawn: 0,
-        most: 0,
-        summed: 0,
-        unsettled: 0,
-        unkept: 0,
-        overflows: 0,
-        overflow_bits: 0,
         only: 4294967295,
-        hold: 0,
-        settle_most: SETTLE_MOST,
         paired: false,
         stroll_step: vec3(0.0),
         moving: 0,
@@ -1008,22 +975,6 @@ impl Auditing {
         self.only = k
     }
 
-    /// Each eye drawn `frames` frames at least before the next: what its mesh does of itself once
-    /// settled (a reach grown on its readbacks, a pool rebased) is what the next eye is cut from,
-    /// as it is where an eye stands a while. (Eyes held no longer than they took to settle, three
-    /// frames with their marches kept, passed where eyes held seventy did not: the walking
-    /// creature, the stack.)
-    pub fn hold_eyes(mut self, frames: u32) {
-        self.hold = frames
-    }
-
-    /// An eye given `frames` frames to settle (0: `SETTLE_MOST`): where its readbacks are made
-    /// to come late (the host's `WRELA_READS_AFTER`), each step of its settling, a cut and its
-    /// readback, is that much longer, and what is held is that nothing is drawn wrong meanwhile.
-    pub fn settle_within(mut self, frames: u32) {
-        self.settle_most = if frames > 0 { frames } else { SETTLE_MOST }
-    }
-
     /// Eyes in pairs: each odd eye stands where the even eye before it stood (`paired`).
     pub fn pair_eyes(mut self) {
         self.paired = true
@@ -1037,8 +988,8 @@ impl Auditing {
     /// A thing that moves while it is seen: eyes in pairs (`pair_eyes`), and each odd eye's thing
     /// is first drawn through `steps` frames of its motion (`moment` says which the next frame
     /// is), then held. So the odd eye's frame of the cut is what the engine draws of a thing in
-    /// its `steps`th frame of motion, whatever it kept of the frames before (a mesh carried along,
-    /// a patch), and its settled frame what it draws of a thing that moved and then stopped.
+    /// its `steps`th frame of motion, whatever it kept of the frames before, and its settled
+    /// frame what it draws of a thing that moved and then stopped.
     pub fn move_eyes(mut self, steps: u32) {
         self.paired = true
         self.moving = steps
@@ -1077,7 +1028,7 @@ impl Auditing {
         match self.begun(thing, b, what, eyes, width, height) {
             Some(eye) => {
                 march.draw_crowd(world, crowd, sky, look, eye, width, height)
-                self.drawn_as(thing, eye, what, march.drawn.place, march.drawn.colour, vec3u(1, 1, 0), String::new(), width, height)
+                self.drawn_as(thing, eye, march.drawn.place, march.drawn.colour, width, height)
             },
             None => {
                 self.restart = false
@@ -1098,17 +1049,8 @@ impl Auditing {
             }
             if self.audit.say(f"{what}, {eyes} eyes, settled") {
                 self.cut_said = false
-                print(
-                    f"audit: {what}: frames to settle after a cut: most {self.most}, mean {f32(self.summed) / f32(max(eyes, 1))}; eyes held unsettled {self.unsettled}; overflows {self.overflows} (bits {self.overflow_bits}); eyes judged before their kept samples were whole {self.unkept}",
-                )
                 self.thing += 1
                 self.eye_k = 0
-                self.most = 0
-                self.summed = 0
-                self.unsettled = 0
-                self.unkept = 0
-                self.overflows = 0
-                self.overflow_bits = 0
                 self.paired = false
                 self.stroll_step = vec3(0.0)
                 self.moving = 0
@@ -1147,17 +1089,13 @@ impl Auditing {
     }
 
     /// The frame's picture (`place`, `colour`), drawn through `eye`, taken: shown, kept as the
-    /// cut's where it is the eye's first, and held to the field once the eye is settled (`state`:
-    /// settled, its kept samples whole, the bits it overflowed; `why` it isn't settled).
+    /// cut's where it is the eye's first, and held to the field once the eye's march is in.
     fn drawn_as<T: Marched>(
         mut self,
         thing: T,
         eye: Eye,
-        what: str,
         place: Texture<Rgba32Float>,
         colour: Texture<Rgba16Float>,
-        state: vec3u,
-        why: String,
         width: u32,
         height: u32,
     ) {
@@ -1217,36 +1155,12 @@ impl Auditing {
                 self.kept_state = MARCH_KEPT
             }
         }
-        if self.settle_drawn == 0 {
-            // (Settled, and its exact cells drawn from their kept samples where it keeps any
-            // (`MeshSight::kept_whole`), so the picture judged is the one the frames after show: an
-            // eye whose samples are not whole by `settle_most` is judged as it is, and counted.)
-            let settled = state.x != 0
-            let whole = state.y != 0
-            if (settled && whole) || self.drawn >= self.settle_most {
-                self.settle_drawn = self.drawn
-                if settled && !whole {
-                    self.unkept += 1
-                }
-                if !settled {
-                    self.unsettled += 1
-                    print(f"audit: {what}: eye {self.eye_k} held unsettled at frame {self.drawn}: {why}")
-                }
-                if state.z != 0 {
-                    self.overflows += 1
-                    self.overflow_bits |= state.z
-                }
-            }
-        }
-        if self.settle_drawn == 0 || self.marched < n || self.drawn < self.hold {
+        if self.marched < n {
             return
         }
         self.cut.held(self.hits, eye, self.cut_place, width, height, self.eye_k)
         self.audit.held(self.hits, eye, place, width, height, self.eye_k)
-        self.most = max(self.most, self.settle_drawn)
-        self.summed += self.settle_drawn
         self.drawn = 0
-        self.settle_drawn = 0
         self.moved = 0
         self.eye_k += 1
     }

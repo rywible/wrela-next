@@ -1,6 +1,6 @@
 # Plan: the samples engine
 
-Status: proposed on 2026-11-29. The owner has not approved it.
+Status: the owner directs this plan. Phase 1 is done (2026-11-29).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -169,45 +169,8 @@ Obey `AGENTS.md` in each phase. These rules are added:
 
 ### Phase 1: one engine
 
-Goal: the tree holds only the samples engine and what it needs. The gate judges it.
-
-Do this phase in one change.
-
-**Remove:**
-
-1. Remove `lib/engine/mesh`. Before that, move out the three things that the samples engine
-   uses: the proofs that permit a discard, the sky's light, and each simulation that is in
-   that directory. A simulation is not a method to draw.
-2. Remove each judge and each test that judges only a mesh.
-3. Remove the certificates that prove only a mesh, in the engine and in the game.
-4. Remove each setting of the scenes that selects a method to draw or a step of an experiment.
-   A scene gives a world, a sky, a look and an eye.
-5. Remove the paths of the experiments in the engine: each choice between two methods for the
-   same work.
-6. Remove the plans of the removed engine from `docs/plans`. Keep the plans of movement.
-7. Correct `docs/citations.md`: remove each source that only removed code used.
-
-The rule for a file is: keep it only if a pass of the frame, the reference, or a check of the
-gate uses it.
-
-**Start:**
-
-8. Draw each scene through the one path. A world of still things is drawn from the store. A
-   thing that the store cannot hold yet is drawn by the marcher from its field.
-9. Make the gate of the engine. It has these steps: the layers, the tests, the hole audit of
-   the marcher, the judge of samples against the field, the span of a tour, the longest late
-   run, and the memory of the store.
-10. Start `tools/gate.json` with no marks. Do a run on the M4. Set the marks from that run.
-11. Change `AGENTS.md` rules 4 and 5: the M4 is the machine, and rule 5 names the steps of the
-    new gate.
-12. Make the tools agree with the one path: `tools/gate`, `tools/audit`, `tools/bench` and
-    `tools/march`.
-
-After this phase, a scene with a body, a medium or particles is not complete. A body is drawn
-slowly from its field. A medium and particles are not drawn. Phases 6 and 7 complete them.
-
-Done when: `lib/engine/mesh` is not there, no setting selects a method to draw, each scene
-compiles and shows a picture, and `tools/gate --full` passes.
+Done on 2026-11-29. The tree holds the samples engine only, each scene is drawn through one
+path, and `tools/gate --full` passes on the M4.
 
 ### Phase 2: the engine finds the kinds
 
@@ -233,6 +196,10 @@ Goal: an author writes a world, and the engine makes its kinds and instances.
 11. Add a report of each kind: its box, its materials, its mass. Add a test that holds each
     material's values to a physical range. A density that is not between 1 and 25,000
     kg/m³ fails it. This test finds a wrong unit.
+
+12. Remove what the first cut left: the marcher's switches that are now constants, the plan
+    `docs/plans/engine-at-build.md` and the lines of the toolchain that name it, and the notes
+    in `theory/`, in `lib/std` and in `docs/spec` that name a mesh.
 
 Done when: no game file names a kind's box or an instance, each still scene passes the judge, a
 kind that is in the world two times is baked one time, each kind of the game has a material and
@@ -285,6 +252,9 @@ Do these steps in the order of the measured cost. Stop when the targets hold.
 4. Decrease the cost of the boxes. Examine the boxes that a pixel marches and does not keep.
 5. Decrease the cost of the rays to the sun. Examine the steps of a ray near its own surface.
 6. Make sure that no box of the store's space is baked two times.
+7. Make a run of the store the same each time. The bricks that it bakes differ between two
+   runs of one build, because two asks that meet in the list are kept by the order of their
+   writes. The judge's numbers differ with them, and the gate gives each mark room for it.
 
 Done when, on the M4 at 1280 x 832, on each still scene:
 
@@ -327,7 +297,8 @@ Goal: the engine draws each thing of the game.
 4. Hold the work of each such field to a budget in the compiler. A field above it is a compiler
    error with the part that causes it.
 5. Build the pass of the media. It uses the depth of the frame.
-6. Draw the particles of each simulation.
+6. Build the solver of the grains on the GPU and draw the grains. The contract of a swarm
+   (`matter::swarm`) is there. Its solver went with the removed engine.
 7. Make a height field a kind. Its samples are bricks, as for each other kind.
 8. Draw the scene of the parry fully: the bolt, the sand, the glass that hangs and breaks.
 
@@ -419,7 +390,7 @@ Do these in the order that the owner sets.
 
 | Phase | Needs |
 | --- | --- |
-| 1. One engine | Nothing |
+| 1. One engine | Done |
 | 2. The engine finds the kinds | 1 |
 | 3. The tree of each kind | 2 |
 | 4. The grid of near things | 2 |
@@ -463,8 +434,8 @@ Each of these was measured and did not hold, or is against a decision.
 
 | Risk | What the plan does |
 | --- | --- |
-| Phase 1 removes something that a later phase needs | The rule for a file is exact. Git keeps what was removed. A later phase builds its part new. |
-| A scene is not complete for some phases | Phase 1 says which scenes. Phases 6 and 7 complete them. The gate holds only what is complete. |
+| A later phase needs something that was removed | Git keeps what was removed. A later phase builds its part new. |
+| A scene is not complete for some phases | A body is drawn slowly from its field, and a medium and particles are not drawn. Phases 6 and 7 complete them. The gate holds only what is complete. |
 | The time of a still frame stays above its budget | Phase 5 has a limit for each pass. The gate holds each pass, not only the total. |
 | Late detail stays longer than 10 frames | Phase 3 removes the tests of flat bricks at run time. Phase 2 makes a brick cheaper. Phase 5 asks for bricks before the eye needs them. |
 | A joint of a body costs too much or looks wrong | Phase 6 starts with an experiment and a judge. The owner decides before the full build. |
@@ -484,7 +455,8 @@ Each of these was measured and did not hold, or is against a decision.
 
 ## 12. How to keep this plan
 
-- This file holds only the work that remains. When a phase is complete, remove its section.
+- This file holds the work that remains. When a phase is complete, replace its section with
+  one line that says it is done, and the date.
 - Change this file in the same commit as the work that makes a line wrong.
 - Keep the language of this file as it is: short sentences, one fact or one instruction in
   each, the same word for the same thing.

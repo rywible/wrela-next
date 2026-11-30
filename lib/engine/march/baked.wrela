@@ -1268,12 +1268,6 @@ pub fn bake(side: u32) -> Bake {
 }
 
 impl Bake {
-    /// Sets the finest grid's voxel (m) in place of the one the world's size gives: for a close
-    /// view, where a voxel is to be about a pixel. Before the first `step`.
-    pub fn finest(mut self, voxel: f32) {
-        self.want = voxel
-    }
-
     /// The point the grids are about.
     pub fn focus(self) -> vec3 {
         self.focus
@@ -1461,99 +1455,9 @@ impl Bake {
         self.held
     }
 
-    /// The baked field as an eye sees it: its grid at a point chosen by the eye's pixel there
-    /// (`Baked::lod`: 1 the finest no finer than the pixel, 2 two grids blended), `bias` levels
-    /// coarser. `pixel` is a pixel's width a metre from `eye` (`View::pixel`).
-    pub fn field_seen(self, eye: vec3, pixel: f32, lod: u32, bias: f32) -> Baked {
-        var b = self.field()
-        b.lod = lod
-        b.eye = eye
-        b.pixel = pixel
-        b.bias = bias
-        b.version = 2 + u32(bias * 4096.0 + 65536.0)
-        b
-    }
-
-    /// Counts how much of a frame's picture (`colour`, with its surfaces `place` through `v`)
-    /// changed since the frame before, over the pixels whose surface is within `reach` of the
-    /// focus along every axis, and keeps the picture for the next frame. Said by `said_changed`.
-    pub fn changed(mut self, v: View, place: Texture<Rgba32Float>, colour: Texture<Rgba16Float>, reach: f32, frame: u32) {
-        let w = u32(v.size.x)
-        let h = u32(v.size.y)
-        if self.last.width() != w || self.last.height() != h {
-            self.last = texture(width: w, height: h)
-            self.last_valid = false
-        }
-        if self.last_valid {
-            label("march_baked_changed")
-            write(mut self.change, 0, [0; CHANGED])
-            dispatch(baked_changed.bind(v: v, focus: self.focus, reach: reach, place: place, now: colour, was: self.last, counts: mut self.change), over: (w, h))
-            self.change_reads.push(read(self.change.items()))
-            self.change_frames.push(frame)
-        }
-        copy_texture(from: colour.level(0), to: self.last.level_mut(0))
-        self.last_valid = true
-    }
-
-    /// Says each counted frame's change once its counts are back, and keeps the run's sums.
-    pub fn said_changed(mut self) {
-        while self.change_reads.len() > self.change_said {
-            match self.change_reads[self.change_said].poll() {
-                Some(Ok(c)) => {
-                    let f = self.change_frames[self.change_said]
-                    print(f"baked change: frame {f}: {c[0]} pixels; changed by more than 2/255 {c[1]}, more than 8 {c[2]}, more than 32 {c[3]}; summed {c[4]}")
-                    self.change_said += 1
-                },
-                Some(Err(_)) => {
-                    self.change_said += 1
-                },
-                None => {
-                    return
-                },
-            }
-        }
-    }
 }
 
 /// The words of a frame's change (`baked_changed`): the pixels counted, those changed by more
 /// than 2, 8 and 32 255ths (the most of a channel, as the screen shows them), and the change
 /// summed in 255ths.
 const CHANGED: u32 = 5
-
-/// Pixel `id` of a frame's change counted (`Bake::changed`).
-@compute(8, 8)
-fn baked_changed(
-    v: View,
-    focus: vec3,
-    reach: f32,
-    place: Texture<Rgba32Float>,
-    now: Texture<Rgba16Float>,
-    was: Texture<Rgba16Float>,
-    counts: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    if f32(id.x) >= v.size.x || f32(id.y) >= v.size.y {
-        return
-    }
-    let s = place.load(id.x, id.y)
-    if s.w <= 0.0 {
-        return
-    }
-    let r = abs(v.at + v.ray(vec2(f32(id.x) + 0.5, f32(id.y) + 0.5)) * s.w - focus)
-    if max(r.x, max(r.y, r.z)) > reach {
-        return
-    }
-    let e = abs(encoded(now.load(id.x, id.y).xyz) - encoded(was.load(id.x, id.y).xyz)) * 255.0
-    let hue = max(e.x, max(e.y, e.z))
-    counts.add(i: 0, value: 1)
-    if hue > 2.0 {
-        let _ = counts.add(i: 1, value: 1)
-    }
-    if hue > 8.0 {
-        let _ = counts.add(i: 2, value: 1)
-    }
-    if hue > 32.0 {
-        let _ = counts.add(i: 3, value: 1)
-    }
-    let _ = counts.add(i: 4, value: u32(hue))
-}

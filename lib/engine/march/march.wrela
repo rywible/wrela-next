@@ -5,8 +5,8 @@
 // toward the sun is moved through the same field by the same rule; then the light is the
 // surface's own glow, the sun where its ray got out, and the sky's light over the hemisphere.
 // Nothing about the world is kept between frames, and the engine builds no structure of its own:
-// what the marcher knows of the world it asks of the field (docs/plans/one-field-one-marcher.md,
-// section 6).
+// what the marcher knows of the world it asks of the field. It draws the things that stay fields,
+// and the pixels and the rays a store's samples leave it (`march::sight`).
 //
 // The work is cut so no draw holds the GPU long (AGENTS.md, rule 2): a ray is moved in rounds of
 // a fixed count of steps (`round_steps`: as many as keep one invocation's work within what a lane
@@ -85,7 +85,6 @@ fn state(t: f32, steps: u32, what: u32, plain: bool, reach: f32, least: f32) -> 
 
 /// How much longer a step is than what matter allows (`marched`): kept only where the sphere
 /// it reaches overlaps the one it left (J. Keinert et al., "Enhanced Sphere Tracing", 2014).
-/// (`MarchSight::steps_of_plan` sets 1 for the plan's steps before it, to measure them.)
 pub const OVER: f32 = 1.6
 
 
@@ -692,21 +691,6 @@ fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
 /// independent vectors a pixel, from the pixel's place and a uniform, so nothing folds.
 const PEAK_PASSES: u32 = 1024
 
-@fragment
-fn peaked(pixel: FragCoord, k: vec4) -> vec4 {
-    var a = vec4(pixel.position.x, pixel.position.y, 1.0, 2.0) * 1.0e-4
-    var b = a + vec4(0.25)
-    var c = a + vec4(0.5)
-    var d = a + vec4(0.75)
-    for _i in 0..PEAK_PASSES {
-        a = a * k + d
-        b = b * k + a
-        c = c * k + b
-        d = d * k + c
-    }
-    a + b + c + d
-}
-
 /// The counts a frame's rays are said by (`count`), as words of `MarchSight::counts`:
 const STEP_BINS: u32 = 12
 /// The eye's rays: hit, missed, ran out of steps; their steps summed; the most; a histogram of
@@ -924,7 +908,7 @@ pub struct MarchSight {
     /// The counts of a counted frame (`count`), and their read.
     counts: GpuBuffer<u32>,
     reads: Vec<Pending<u32>>,
-    /// The sky's light, cached as the mesh's sight caches it.
+    /// The sky's light, kept (`march::skylight`).
     sky: SkyCache,
     /// The frame asked to be counted, and how many frames have been drawn.
     asked: bool,
@@ -937,8 +921,6 @@ pub struct MarchSight {
     /// the compiler's count: what the surface's and the light's passes are banded by.
     surface_work: u32,
     light_work: u32,
-    /// The last of the plan's steps of the marcher it takes (docs/plans/one-field-one-marcher.md,
-    /// section 6: each step measured after the ones before it): all of them unless said.
 }
 
 /// A marcher, as yet with nothing drawn.
@@ -1105,27 +1087,10 @@ impl MarchSight {
         self.over_met = met
     }
 
-    /// Holds a round to `most` steps (256, 128, 64, 32, 16 or 8). A round's draws are cut by
-    /// what every ray taking every step would cost, and most rays stop within a few: a short
-    /// first round is few draws, and the rounds after it draw only the tiles still marching.
-    pub fn rounds_of(mut self, most: u32) {
-        self.round_most = if most >= 256 { 256 } else if most >= 128 { 128 } else if most >= 64 { 64 } else if most >= 32 { 32 } else if most >= 16 { 16 } else { 8 }
-    }
-
     /// Asks the next frame's rays to be counted and said (`march: ...` lines), once its counts
     /// are back.
     pub fn count(mut self) {
         self.asked = true
-    }
-
-    /// A frame of nothing but the peak work rate's pass (`peaked`), `width` x `height`, into
-    /// `drawn.colour`: what `tools/march --peak` times alone and counts.
-    pub fn peak(mut self, width: u32, height: u32) {
-        self.sized(width, height)
-        label("march_peak")
-        let pp = begin_pass(mut self.drawn.colour, keep: false)
-        draw(pp, cover, peaked.bind(k: vec4(0.999, 0.998, 0.997, 0.996)), vertices: 3)
-        pp.end()
     }
 
     /// A frame of `world` under `sky` through `eye`, `width` x `height`, toned by `look`, into

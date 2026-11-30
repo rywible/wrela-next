@@ -973,8 +973,7 @@ pub(crate) struct Gpu {
     reads_after: Option<usize>,
     /// `WRELA_EMPTY_WORK=N`: from frame `N` on, every dispatch is recorded with no groups and
     /// every draw left out, its passes kept as they are: a frame's span is then what submitting
-    /// and scheduling its passes cost alone, the schedule floor (`docs/plans/build-time-engine-4d.md`
-    /// §17). The frames before it run whole (a start's checks read their work back), and after it
+    /// and scheduling its passes cost alone, the schedule floor. The frames before it run whole (a start's checks read their work back), and after it
     /// every buffer keeps what it last held, so the program makes the passes it made then. The
     /// picture is nothing; only a measurement of time reads such a run.
     empty_from: Option<usize>,

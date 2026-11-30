@@ -1,31 +1,27 @@
 #!/usr/bin/env python3
-"""Automated GPU zero-hole audit gate (SCENE 6). Usage:
+"""The hole audit (SCENE 6): each kind of thing alone, drawn by the marcher from eyes round it,
+held to the thing's own field. Usage:
 
     tools/audit [--size WxH] [--eyes N] [--kind K] [--eye E] [--set NAME=VALUE]... [--timeout S]
-                [--keep DIR | --built DIR]
+                [--keep DIR | --built DIR] [--json FILE]
 
-Builds `game/scenes` with `SCENE=6` (and optional `AUDIT_EYES=N`), launches it through `tools/gpu`
-until `scene: done`, and fails non-zero if ANY audited kind reports, on the frame of a cut or
-settled:
-  - a crack: a hole 3 px or more inside the field's own outline (solid matter seen through), or
-    an extra 3 px or more outside it (matter where there is none)
-  - more holes and extras within 2 px of the outline than OUTLINE_BUDGET of the pixels the field
-    meets: an outline a pixel or two off is the outline's error (the judges'), held to a budget,
-    not a hole
-  - overflows > 0 (any `OVERFLOW_*` extraction capacity truncation)
-  - eyes held unsettled > 0
-  - fewer kinds completed than the scene says it audits (`audit: kinds N`), or a kind whose
-    field met matter at no pixel (an audit of nothing)
+Builds `game/scenes` with `SCENE=6` (and `AUDIT_EYES=N`), runs it through `tools/gpu` until
+`scene: done`, and fails if, of any kind:
+  - a pixel is a hole: the field meets matter along the pixel's rays and the picture has none
+  - the field met matter at no pixel (an audit of nothing)
+  - fewer kinds were said than the scene says it audits (`audit: kinds N`)
 
-Defaults: `--size 640x360`, `--eyes 24`, `--timeout 300`.
-Use `--size 160x90 --eyes 12` for a quick smoke gate during iteration, and `--kind K` to audit
-the scene's Kth kind alone (its place in `audited`'s list in game/scenes/main.wrela), `--eye E` to
-hold each kind to its Eth eye alone (as the full audit places it), `--set NAME=VALUE` to pass a
-setting of the scene's on to its build (`--set BY_FIELD=true`). `--keep DIR`
-keeps the build and the last frame drawn (`DIR/audit.png`). `--built DIR` audits the build
-already in DIR and builds nothing (tools/gate makes its builds together, ahead): the build must
-be SCENE=6 with the AUDIT_EYES that `--eyes` says, and `--kind`, `--eye` and `--set` are its
-builder's to pass.
+An extra (the picture has matter where the field's rays meet none) is counted and not refused
+here: a marched ray stops within half its pixel's width of a surface, so an outline is up to a
+pixel wide of the field's. `--json FILE` writes each kind's counts (the pixels its field meets,
+its holes, its extras, those 3 px or more outside the outline); tools/gate holds them to its
+marks.
+
+Defaults: `--size 640x360`, `--eyes 24`, `--timeout 300`. `--size 160x90 --eyes 12` is the quick
+one. `--kind K` audits the scene's Kth kind alone (its place in `audited`'s list in
+game/scenes/main.wrela), `--eye E` holds each kind to its Eth eye alone, `--set NAME=VALUE`
+passes a setting on to the build. `--keep DIR` keeps the build and the last frame drawn
+(`DIR/audit.png`). `--built DIR` audits the build already in DIR and builds nothing.
 """
 
 import hashlib
@@ -50,26 +46,22 @@ AUDIT_DEPTHS = re.compile(
     r"(?P<h1>\d+), (?P<h2>\d+), (?P<h3>\d+), (?P<h5>\d+); extras by how far outside it: "
     r"(?P<e1>\d+), (?P<e2>\d+), (?P<e3>\d+), (?P<e5>\d+)"
 )
-# Holes and extras within 2 px of the field's outline a kind may have, as a share of the pixels
-# its field meets (one in ten thousand).
-OUTLINE_BUDGET = 1.0e-4
-AUDIT_SETTLE = re.compile(
-    r"^audit:\s+(?P<what>.+?):\s+frames to settle after a cut:.*?eyes held unsettled\s+(?P<unsettled>\d+);\s+overflows\s+(?P<overflows>\d+)"
-)
 
 
 def parse_args(argv):
     opts = {"size": "640x360", "eyes": 24, "timeout": 300, "keep": None, "built": None, "kind": None,
-            "eye": None, "set": []}
+            "eye": None, "set": [], "json": None}
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("-h", "--help"):
             print(__doc__.strip())
             sys.exit(0)
-        if a in ("--size", "--eyes", "--timeout", "--keep", "--built", "--kind", "--eye", "--set") and i + 1 < len(argv):
+        if a in ("--size", "--eyes", "--timeout", "--keep", "--built", "--kind", "--eye", "--set", "--json") and i + 1 < len(argv):
             val = argv[i + 1]
-            if a == "--eyes":
+            if a == "--json":
+                opts["json"] = val
+            elif a == "--eyes":
                 opts["eyes"] = int(val)
             elif a == "--set":
                 opts["set"].append(val)
@@ -121,14 +113,14 @@ def main():
 
         kept_marches(out_dir)
 
-        # An eye is drawn till it settles (SETTLE_MOST, 12) and its march is in (as many of
-        # MARCH_FRAME's 65,536 rays a frame, of 5 a pixel, as its field's step costs hold under the
-        # host's line, at least a band of 256: lib/engine/judge/audit.wrela's `march_frame`). A
-        # kept march stands for most kinds; a cold one of a heavy field takes the most frames, so
-        # the ceiling is for a frame's quarter of MARCH_FRAME, sixteen times over.
+        # An eye is drawn till its field's march is in (as many of MARCH_FRAME's 65,536 rays a
+        # frame, of 5 a pixel, as its field's step costs hold under the host's line, at least a
+        # band of 256: lib/engine/judge/audit.wrela's `march_frame`). A kept march stands for
+        # most kinds; a cold one of a heavy field takes the most frames, so the ceiling is for a
+        # frame's quarter of MARCH_FRAME, for every kind cold (the timeout holds the run's time).
         w, h = (int(x) for x in opts["size"].split("x"))
         per_eye = max(14, -(-5 * w * h // 16384) + 2)
-        max_frames = 16 * (opts["eyes"] * per_eye + 32)
+        max_frames = 64 * (opts["eyes"] * per_eye + 32)
         png_path = os.path.join(out_dir, "audit.png")
         run_cmd = [
             GPU, "--timeout", str(opts["timeout"]),
@@ -139,8 +131,7 @@ def main():
             "--png", png_path,
         ]
         # A readback is answered the frame after it is asked (the host's `WRELA_READS_AFTER`),
-        # unless the caller says otherwise: an eye settles in as few frames as its extractions take,
-        # and a run's readbacks fall on the same frames every time.
+        # unless the caller says otherwise: a run's readbacks fall on the same frames every time.
         env = dict(os.environ)
         env.setdefault("WRELA_READS_AFTER", "1")
         proc = subprocess.run(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -156,9 +147,7 @@ def main():
         cut_seen = 0
         done_seen = False
         kinds = None
-        met = {}
-        depths_seen = set()
-        pending = {}
+        counts = {}
         for raw in proc.stdout.splitlines():
             line = raw.strip()
             if line.startswith("wrela: "):
@@ -172,42 +161,21 @@ def main():
             if m:
                 what = m.group("what")
                 holes = int(m.group("holes"))
-                extra = int(m.group("extra"))
                 if "settled" in what:
                     settled_seen += 1
                 elif "frame of the cut" in what:
                     cut_seen += 1
-                met[what] = int(m.group("met"))
-                if holes + extra > 0 and what not in depths_seen:
-                    pending[what] = (holes, extra)
+                counts[what] = {"met": int(m.group("met")), "holes": holes, "extra": int(m.group("extra")),
+                                "off": int(m.group("off")), "deep": 0}
+                if holes > 0:
+                    faults.append(f"{what}: {holes} holes (the field's surface, and none in the picture)")
                 if int(m.group("met")) == 0:
                     faults.append(f"{what}: the field met matter at no pixel (an audit of nothing)")
                 continue
             md = AUDIT_DEPTHS.match(line)
-            if md:
-                what = md.group("what")
-                depths_seen.add(what)
-                pending.pop(what, None)
-                g = {k: int(v) for k, v in md.groupdict().items() if k != "what"}
-                cracks = g["h3"] + g["h5"]
-                ghosts = g["e3"] + g["e5"]
-                near = g["h1"] + g["h2"] + g["e1"] + g["e2"]
-                if cracks > 0 or ghosts > 0:
-                    faults.append(f"{what}: {cracks} holes 3 px or more inside the outline (cracks), {ghosts} extras 3 px or more outside it")
-                allowed = OUTLINE_BUDGET * met.get(what, 0)
-                if near > allowed:
-                    faults.append(f"{what}: {near} holes and extras at the outline, over its budget of {allowed:.0f}")
-                continue
-            ms = AUDIT_SETTLE.match(line)
-            if ms:
-                what = ms.group("what")
-                unsettled = int(ms.group("unsettled"))
-                overflows = int(ms.group("overflows"))
-                if unsettled > 0 or overflows > 0:
-                    faults.append(f"{what}: unsettled={unsettled}, overflows={overflows}")
+            if md and md.group("what") in counts:
+                counts[md.group("what")]["deep"] = int(md.group("e3")) + int(md.group("e5"))
 
-        for what, (holes, extra) in pending.items():
-            faults.append(f"{what}: holes={holes}, extra={extra}, and no line saying how deep they are")
         if not done_seen:
             faults.append("did not reach `scene: done`")
         if kinds is None:
@@ -216,6 +184,9 @@ def main():
             faults.append(
                 f"incomplete audit: saw {cut_seen} cut and {settled_seen} settled reports (expected {kinds})"
             )
+        if opts["json"]:
+            with open(opts["json"], "w") as f:
+                json.dump(counts, f, indent=1, sort_keys=True)
 
         if faults:
             print("audit: FAILED:", file=sys.stderr)
@@ -223,7 +194,8 @@ def main():
                 print(f"  - {f}", file=sys.stderr)
             return 1
 
-        print(f"audit: PASSED ({kinds} kinds, {opts['eyes']} eyes @ {opts['size']}: no cracks, outlines within budget, 0 overflows)", file=sys.stderr)
+        extras = sum(c["extra"] for c in counts.values())
+        print(f"audit: PASSED ({kinds} kinds, {opts['eyes']} eyes @ {opts['size']}: no holes; {extras} extras at outlines, counted)", file=sys.stderr)
         return 0
     finally:
         if tmp is not None:

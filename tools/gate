@@ -1,96 +1,40 @@
 #!/usr/bin/env python3
-"""The gate a change to how anything is drawn passes before it is called done. Usage:
+"""The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,pool,kept,sun,frames] [--update]
-               [--machine NAME] [--keep DIR] [--fresh] [--all]
-    tools/gate --seen [REV | REV..REV] [--machine NAME]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,tour] [--update]
 
-Runs, in turn, each through the tools that already hold the machine's rules (tools/wrela,
-tools/audit, tools/bench, tools/gpu: one GPU job at a time, every dispatch under its line):
+Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
+through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
 
   layers   tools/layers: the layers' rules.
-  tests    `wrela test` of lib/engine (and of lib/kit and game/world unless --quick).
-  audit    The hole audit: small (160x90, 12 eyes, every kind) always; with --full the full one
-           too (640x360, 24 eyes). A kind may fail only if the baseline names it as failing
-           already (a debt, written down with what it is), and then no worse than it did.
-  pool     The pool's judge (POOLJUDGE, `engine::judge::pool`) at `POOL_SIZE`: each pooled kind
-           of the arena and the study drawn along a run and a turn at the game's fastest, its
-           pooled mesh then held to a cold extraction of its cut, bit for bit (triangles, exact
-           cells, outline records). It passes only when every kind is held.
-  kept     The kept samples' judge (KEPTJUDGE, `MeshSight::judge_kept`) on each of `KEPT_VIEWS`
-           at 1920x1080: every pixel of an exact cell drawn from kept samples is solved against
-           the field too, from frame 30 to the view's last. Held: the pixels the field hits and
-           the samples miss, and those the samples hit where the field is empty (counts over the
-           run); how far the samples' hits stand from the field's surface (the mean, in pixels,
-           and how many are over a hole's reach); and their normals' mean angle to the field's.
-  sun      The sun's judge (SUNJUDGE) on each of `SUN_VIEWS`, judged at 320x180 (drawn at
-           640x360, a judged pixel's light the mean of its footprint's four): hard leaks, hard
-           acne, the mean and 99th percentile error against 64 rays a pixel to the sun's disc,
-           each the mean over `SUN_RUNS`: eight placements of the world's lattice of cells
-           (`PLACE`) and cells a tenth narrower and wider (`CELL_PX`); and how far the mean
-           error moves among them (the most less the least), which a judge of the light, not of
-           where the cells fall, keeps small.
-  frames   A frame's cost at 1920x1080 on each of `FRAME_SCENES`: tools/bench's span (the GPU's
-           clock from a frame's first pass to its last, passes overlapped, frames back to back:
-           the one measure of a frame used anywhere), the median of frames 30 to 89, the mean
-           over `FRAME_PLACES` placements. And with the eye moving, on each of `MOVING_VIEWS`
-           (a scene's `VIEW`: the arena's walk, the study's tour, and each eye running and
-           turning at the game's fastest), over frames 30 to 269: the
-           median span and the span 19 frames in 20 are within (what the frames that mesh again
-           for the eye cost), each the mean over the placements.
+  tests    `wrela test` of lib/engine (and, without --quick, lib/kit and game/world): all pass.
+  audit    The hole audit of the marcher (tools/audit: SCENE 6, each kind alone from eyes round
+           it): no hole in any kind, and each kind's extras at its outline no more than its
+           mark. Small (160x90, 12 eyes) always; with --full, the full one too (640x360, 24).
+  samples  The judge of samples against the field (SCENE 13 from 0.7 m, 1280x832, every pixel):
+           the same frame drawn from the store and by the marcher from the field. No hole and
+           no extra; the hits more than half a pixel off the field's surface, the facing's mean
+           error and the colours more than 8/255 apart, each no more than its mark and a little;
+           and the frame's passes alone, summed.
+  tour     The tour of SCENE 13 (1280x832): the frame's span over the walk (its median), the
+           longest run of frames with over 0.1% of the pixels more than one level coarse, the
+           bricks the store refused (none), and the store's memory (no more than its limit).
 
-The placements. Where the cells fall moves these numbers past their slack on its own: with the
-cells 1% larger, SCENE 13 VIEW 0's hard leaks went from 754 to 882 and SCENE 13's span from 18.20
-to 19.30 ms, and the lattice moved by a few mm, 677 to 816 and 19.2 to 20.5 ms. One placement is
-one draw of that, so a change to the mesh would pass or fail by where it put the cells; each is
-held as its mean over several placements (`engine::mesh::grid::placement`), the spread noted.
+--quick leaves the tour out and tests lib/engine alone. --only runs the steps named. --update
+writes what was measured as the marks of the steps that ran (after a change that is meant to
+move them: say why in the commit).
 
-The Radeon's gate holds correctness alone, every step but `frames` (`HELD`): a frame's cost is
-held on the M4. `--only frames` times the Radeon when asked.
+A mark is held with a little room, because a run differs a little from the last: a time by
+`TIME_ROOM` of itself, a share of the pixels by `SHARE_ROOM` points, the facing by `TURN_ROOM`
+degrees, the late run by `LATE_ROOM` frames.
 
-Each number is held to this machine's line in tools/gate.json (`--machine`: `m4` on macOS,
-`radeon` on Linux, unless given): a count may not grow by more than `COUNT_SLACK`, an error or
-a span by more than `REL_SLACK` and `ABS_SLACK`. A number that got better is said so; --update
-writes what was measured as the machine's new baseline, to be committed with the change that
-moved it and named in its message. A run with --only or --quick checks what it ran and leaves
-the rest of the baseline as it was.
-
-The builds. Every build the steps need (one a sun view, one a timed scene, one an audit) is made
-before any step runs: the first alone (it proves the content's contracts and fills the machine's
-cache of constants), the rest `WRELA_GATE_JOBS` at a time (3 unless set; a build is one thread
-and under 1 GB). No build runs while the GPU is timed.
-
-The times. The gate says how long the builds and each step took, and the whole.
-
-What was seen. A run's result is kept on this machine by what was measured, not by when: a key
-of every file under lib/, game/, toolchain/ and tools/ (tools/gate.json aside), so a commit
-whose files are those has that result whether the gate ran before or after it was committed.
-`--seen REV` prints what this machine's gate saw of a commit (HEAD unless given), and
-`--seen A..B` a line a commit in that range: look there before a failure is bisected by running.
-Results are under `~/.wrela/gate/<machine>/` (`WRELA_GATE_SEEN` names another directory). A run
-whose files changed while it ran is not kept.
-
-A RUN IS KEPT BY WHAT IT RAN. Each of the gate's runs (an audit, the pool's judge, a sun judging,
-a bench, a package's tests) is a tool run on a build: what it printed is kept under
-`~/.wrela/gate-runs/<machine>/`, named by the build's bytes (its manifest, shaders and program), the
-tools' and the host's own bytes, and the run's arguments, and a later gate whose build and tools
-are the same takes it without running anything (its step says `kept`). So a change costs the gate
-only the rows it changes: none for a change to a document or a baseline, the rows of one scene
-for a change to it. Only runs that ended well are kept, so a failure is run again. `--fresh`
-keeps nothing and takes nothing kept. The tests run beside the GPU's steps (they use no GPU), and
-the gate stops at the first step that fails: `--all` runs every step whatever fails.
-
-Exit status: 0 when everything run held its line; 1 when something didn't; 2 for a usage error.
-`--seen REV`: 0 when the commit was seen to pass, 1 seen to fail, 3 not seen.
+Exit status: 0 when every step holds; 1 when one does not; 2 for a usage error.
 """
 
-import concurrent.futures
-import hashlib
 import json
 import os
-import platform
 import re
-import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -98,1035 +42,283 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOOLS = os.path.join(ROOT, "tools")
-BASELINE = os.path.join(TOOLS, "gate.json")
+MARKS = os.path.join(TOOLS, "gate.json")
+SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
-# (scene, view) the sun's judge holds, and the scenes whose frame is timed.
-SUN_VIEWS = [(13, 0), (13, 1), (13, 2)]
-FRAME_SCENES = [10, 11, 13, 14, 16]
-# The placement of the world's lattice a frame's span is read at (the scenes' `PLACE`; three, and
-# their mean, were two thirds of the frames' five minutes and moved a span by a few tenths).
-# The sun's judge's runs: (placement, the cells' width in pixels).
-SUN_RUNS = [(p, 2.5) for p in range(8)] + [(0, 2.25), (0, 2.75)]
-FRAME_PLACES = [0]
-FRAME_SIZE = "1920x1080"
-FRAME_RANGE = "30-89"
-# (scene, view) whose frame is timed with the eye moving, and the frames read: the arena's walk
-# and the study's tour, and in each the eye running and turning at the most the game's rules
-# allow (`rules::caster`: VIEW 4 and 5).
-MOVING_VIEWS = [(10, 3), (13, 3), (10, 4), (10, 5), (13, 4), (13, 5)]
-MOVING_RANGE = "30-269"
-# Drawn at twice the judged size each way (`judge::sunlight::SUN_FOOT`): judged at 320x180.
-SUN_SIZE = "640x360"
-# The most frames a sun judging is given: it is drawn until its meshes settle, judged, and says
-# `scene: done`.
-SUN_FRAMES = 2000
-# The hole audit's two sizes: its eyes, the size, and the seconds it may take.
-AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000), "late": (12, "160x90", 1500)}
-# The slowest machine's unit of GPU work (fs: the Radeon's, its `~/.wrela/units`): a faster
-# machine runs the small audit again at it (`WRELA_GPU_UNIT_FS`), so its dispatches are cut into as
-# many slices as the slowest machine's are, and a fault of a dispatch's later slices shows on it
-# too. (A triangle kernel's edge lanes past its first slice were all out of range, and every
-# brick past a chunk's first slice was left unmeshed: the Radeon's audit failed every kind while
-# the M4's, at one slice a chunk, passed.)
-SLOWEST_UNIT_FS = 5000
-
-# How far past its baseline a number may be before the gate fails: a count of pixels (the judge's
-# rays are fixed, so a count moves only with the picture), and a time or a mean (the GPU's
-# clock is not still).
-COUNT_SLACK = (0.03, 8)
-REL_SLACK = 0.04
-ABS_SLACK = {"ms": 0.25, "err": 0.1, "px": 0.01, "rad": 0.01}
-
-STEPS = ["layers", "tests", "audit", "pool", "kept", "sun", "frames"]
-
-# The steps each machine's gate holds unless `--only` names others. The Radeon holds correctness
-# (its Vulkan and SPIR-V: the layers, the tests, the audits, the pool's and the sun's judges); a
-# frame's cost is held on the M4 alone, the machine the frame-time targets are of.
-HELD = {"radeon": ["layers", "tests", "audit", "pool", "kept", "sun"]}
+STEPS = ["layers", "tests", "audit", "samples", "tour"]
+AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
+SIZE = "1280x832"
+# The judge's frame (the scene's `JUDGE_AT`, and the frames the samples under the store take to
+# bake before it), and the frame whose passes are timed alone.
+JUDGE_FRAMES = 240
+PASSES_FRAME = 236
+# The tour: the frames its eye stands first (the scene's `TOUR_STILL`), the frames of its walk
+# that are timed, and the frames of the whole walk.
+TOUR_STILL = 120
+TOUR_TIMED = (10, 129)
+TOUR_WALK = 240
+# The store's memory at the most (MiB): docs/plans/samples-engine.md, section 2.
+STORE_MOST = 2048.0
+# The room a mark has. The judge's numbers differ from run to run of one build (six runs on the
+# M4: the hits 1.13% to 1.22%, the facing 1.16 to 1.22 degrees, the colours 8.90% to 8.97%): the
+# bricks the store bakes differ a little with the order the GPU's writes land in.
+TIME_ROOM = 0.07
+SHARE_ROOM = 0.2
+TURN_ROOM = 0.1
+LATE_ROOM = 8
 
 
-def held_steps(machine):
-    return HELD.get(machine, STEPS)
-# The kept samples' judge: the views it is held on (a scene and its `VIEW`: the forge's set
-# still, and the study's tour), its size, and what it says at a view's last frame.
-KEPT_VIEWS = [(14, 0), (13, 3)]
-KEPT_SIZE = "1920x1080"
-KEPT_LINE = re.compile(
-    r"judge kept: SCENE (\d+) VIEW (\d+): ([\d.eE+-]+) pixels of kept cells solved both ways over (\d+) frames; "
-    r"the field hits at ([\d.eE+-]+) of them, where the samples miss at ([\d.eE+-]+); "
-    r"the samples hit at ([\d.eE+-]+), where the field is empty at ([\d.eE+-]+); "
-    r"the samples' hits stand ([\d.eE+-]+) px off the field's surface on the mean and ([\d.eE+-]+) px at most, "
-    r"([\d.eE+-]+) of them more than a hole's reach; "
-    r"their normals ([\d.eE+-]+) rad off the field's on the mean"
-)
-
-# The pool's judge: its size, the frames it may take, and what it says once every kind is held.
-POOL_SIZE = "640x360"
-POOL_FRAMES = 3000
-POOL_HELD = re.compile(r"judge pool: (\d+) kinds held")
-
-# What a result depends on, for its key: every file under these, but for the baseline itself
-# (which says whether a number passes, never what it is).
-KEY_PATHS = ["lib", "game", "toolchain", "tools"]
-KEY_SKIP = {"tools/gate.json"}
-
-
-def run(cmd, **kw):
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
-
-
-# Runs kept by what they ran (the doc's "A RUN IS KEPT BY WHAT IT RAN").
-KEPT = {"on": True, "machine": None, "tools": None, "builds": {}, "taken": 0, "ran": 0, "build_now": None}
-
-
-class Kept:
-    """A kept run, as `subprocess.run` gives one."""
-
-    def __init__(self, stdout):
-        self.stdout = stdout
-        self.returncode = 0
-        self.kept = True
-
-
-def file_hash(h, path):
-    try:
-        with open(path, "rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
-                h.update(block)
-    except OSError:
-        h.update(b"(missing)")
-
-
-def tools_hash():
-    """The bytes of what runs a build: the tools and the host."""
-    if KEPT["tools"] is None:
-        h = hashlib.sha256()
-        for name in ("gpu", "audit", "bench", "gpulock.py", "wrela-host"):
-            file_hash(h, os.path.join(TOOLS, name))
-        file_hash(h, os.path.join(ROOT, "toolchain", "target", "release", "wrela-host"))
-        KEPT["tools"] = h.hexdigest()
-    return KEPT["tools"]
-
-
-def build_hash(out):
-    """The bytes of the build in `out`: its manifest and what the manifest names."""
-    if out not in KEPT["builds"]:
-        h = hashlib.sha256()
-        try:
-            with open(os.path.join(out, "manifest.json"), "rb") as f:
-                raw = f.read()
-            h.update(raw)
-            m = json.loads(raw)
-            names = sorted({p["shader"] for p in m.get("pipelines", [])} | {str(m.get("wasm"))})
-            for name in names:
-                h.update(name.encode())
-                file_hash(h, os.path.join(out, name))
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        KEPT["builds"][out] = h.hexdigest()
-    return KEPT["builds"][out]
-
-
-def kept_path(key):
-    base = os.environ.get("WRELA_GATE_RUNS") or os.path.expanduser("~/.wrela/gate-runs")
-    return os.path.join(base, KEPT["machine"] or "any", key + ".json")
-
-
-def run_kept(cmd, out, tmp, files=(), env=None, extra=""):
-    """Runs `cmd` on the build in `out`, or takes what the same run printed before (and the
-    `files` it wrote): the same build, tools, host and arguments (with `tmp`, where this gate's
-    builds are, left out of them)."""
-    bh = build_hash(out) if KEPT["on"] else None
-    key = None
-    if bh is not None:
-        h = hashlib.sha256()
-        h.update(bh.encode())
-        h.update(tools_hash().encode())
-        h.update(json.dumps([a.replace(tmp, "@") for a in cmd]).encode())
-        h.update(extra.encode())
-        key = h.hexdigest()[:40]
-        try:
-            with open(kept_path(key)) as f:
-                rec = json.load(f)
-            for path, text in zip(files, rec["files"]):
-                with open(path, "w") as f:
-                    f.write(text)
-            KEPT["taken"] += 1
-            return Kept(rec["stdout"])
-        except (OSError, ValueError, KeyError):
-            pass
-    if KEPT["build_now"] is not None:
-        KEPT["build_now"](out)
-    p = run(cmd, env=env)
-    KEPT["ran"] += 1
-    if key is not None and p.returncode == 0:
-        try:
-            texts = []
-            for path in files:
-                with open(path) as f:
-                    texts.append(f.read())
-            os.makedirs(os.path.dirname(kept_path(key)), exist_ok=True)
-            part = kept_path(key) + f".{os.getpid()}"
-            with open(part, "w") as f:
-                json.dump({"stdout": p.stdout, "files": texts, "cmd": cmd[1:]}, f)
-            os.replace(part, kept_path(key))
-        except OSError:
-            pass
-    return p
+def run(cmd, timeout=3600):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
 
 
 def say(msg):
     print(f"gate: {msg}", file=sys.stderr, flush=True)
 
 
-# The builds: each a directory, the settings it is built with, and how its build went.
-
-
-class Builds:
-    def __init__(self):
-        self.want = []  # (out, settings), in the order the steps use them
-        self.failed = {}  # out -> why
-        self.seconds = 0.0
-        self.sources = None  # the sources' key (`known`)
-        self.unbuilt = {}  # out -> settings, of builds taken as known
-        self.made = []  # (out, settings) of builds made
-        self.futures = {}  # out -> its build, being made beside the steps
-        self.pool = None
-
-    def add(self, out, settings):
-        self.want.append((out, settings))
-
-    def one(self, out, settings):
-        cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out]
-        for k, v in settings.items():
-            cmd += ["--set", f"{k}={v}"]
-        began = time.monotonic()
-        p = run(cmd)
-        took = time.monotonic() - began
-        if p.returncode != 0:
-            tail = "\n".join(l for l in p.stdout.splitlines() if l.startswith("error"))
-            self.failed[out] = f"the build of {settings} failed:\n{tail or p.stdout[-2000:]}"
-        self.made.append((out, settings))
-        say(f"built {os.path.basename(out)} in {took:.0f} s" + (" (FAILED)" if out in self.failed else ""))
-
-    def known(self):
-        """Takes each wanted build's bytes' name from what the same sources and settings built
-        before (the doc's "A RUN IS KEPT BY WHAT IT RAN"): such a build is not made, unless a run
-        on it turns out not to be kept (`now`). The rest are left wanted."""
-        if not KEPT["on"]:
-            return
-        try:
-            listed = git("ls-files", "-c", "-o", "--exclude-standard", "-z", "--", "lib", "game", "toolchain").split("\0")
-            files = sorted({f for f in listed if f and os.path.isfile(os.path.join(ROOT, f))})
-            blobs = git("hash-object", "--stdin-paths", stdin="".join(f + "\n" for f in files)).split()
-            self.sources = key_of(zip(files, blobs))
-        except RuntimeError:
-            return
-        left = []
-        for out, settings in self.want:
-            try:
-                with open(kept_path(self.memo(settings))) as f:
-                    KEPT["builds"][out] = json.load(f)["hash"]
-                self.unbuilt[out] = settings
-            except (OSError, ValueError, KeyError):
-                left.append((out, settings))
-        self.want = left
-
-    def memo(self, settings):
-        return "build-" + hashlib.sha256((self.sources + json.dumps(settings, sort_keys=True)).encode()).hexdigest()[:34]
-
-    def now(self, out):
-        """Makes a build `known` took as known, a run on it not being kept."""
-        settings = self.unbuilt.pop(out, None)
-        if settings is not None:
-            p = run([os.path.join(TOOLS, "built"), "wrela"])
-            self.one(out, settings)
-
-    def remember(self):
-        """Keeps each build's bytes' name by its sources and settings."""
-        if not KEPT["on"] or self.sources is None:
-            return
-        for out, settings in self.made:
-            bh = build_hash(out)
-            if bh is not None and out not in self.failed:
-                try:
-                    os.makedirs(os.path.dirname(kept_path("x")), exist_ok=True)
-                    with open(kept_path(self.memo(settings)), "w") as f:
-                        json.dump({"hash": bh}, f)
-                except OSError:
-                    pass
-
-    def make(self, jobs):
-        self.known()
-        if not self.want:
-            return
-        # The builds are made beside the steps, in the order the steps use them (a step waits
-        # for its own, `need`): the compiler has the cores while the GPU has the first steps'
-        # runs, where the builds all came first and the GPU stood idle through them.
-        say(f"{len(self.want)} builds, {jobs} at a time, beside the steps")
-        # The toolchain first, once: a build is `tools/wrela`, which builds it when it is stale.
-        p = run([os.path.join(TOOLS, "built"), "wrela"])
-        if p.returncode != 0:
-            for out, _ in self.want:
-                self.failed[out] = "the toolchain didn't build:\n" + p.stdout[-2000:]
-            return
-        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs))
-        for out, settings in self.want:
-            self.futures[out] = self.pool.submit(self.timed, out, settings)
-
-    def timed(self, out, settings):
-        began = time.monotonic()
-        self.one(out, settings)
-        self.seconds += time.monotonic() - began
-
-    def broke(self, out):
-        """Whether `out` didn't build, once its build is done."""
-        f = self.futures.get(out)
-        if f is not None:
-            f.result()
-        return out in self.failed
-
-    def need(self, out):
-        """Raises why, if `out` didn't build."""
-        if self.broke(out):
-            raise RuntimeError(self.failed[out])
-
-    def done(self):
-        """Every build made, and each one's name kept (`remember`)."""
-        for f in list(self.futures.values()):
-            f.result()
-        self.remember()
-
-
-def audit_dir(tmp, what):
-    return os.path.join(tmp, f"audit_{what}")
-
-
-def sun_dir(tmp, scene, view, place, cell_px):
-    return os.path.join(tmp, f"sun_{scene}_{view}_p{place}_c{cell_px}")
-
-
-def pool_dir(tmp):
-    return os.path.join(tmp, "pool")
-
-
-def kept_dir(tmp, scene, view):
-    return os.path.join(tmp, f"kept_{scene}_{view}")
-
-
-def frame_dir(tmp, scene, place):
-    return os.path.join(tmp, f"frame_{scene}_p{place}")
-
-
-def moving_dir(tmp, scene, view, place):
-    return os.path.join(tmp, f"moving_{scene}_{view}_p{place}")
-
-
-def audits(opts):
-    return ["small", "full"] if opts["full"] else ["small"]
-
-
-def plan(builds, steps, opts, tmp):
-    """Every build `steps` will run, in the steps' order."""
-    if "audit" in steps:
-        for what in audits(opts):
-            builds.add(audit_dir(tmp, what), {"SCENE": 6, "AUDIT_EYES": AUDITS[what][0]})
-        # The small audit again with readbacks made late (`LATE_READS`): an eye given the frames
-        # that many late readbacks take to settle in (`LATE_SETTLE`).
-        builds.add(audit_dir(tmp, "late"), {"SCENE": 6, "AUDIT_EYES": AUDITS["late"][0], "AUDIT_SETTLE": LATE_SETTLE})
-    if "pool" in steps:
-        builds.add(pool_dir(tmp), {"POOLJUDGE": "true"})
-    if "kept" in steps:
-        for scene, view in KEPT_VIEWS:
-            builds.add(kept_dir(tmp, scene, view), {"SCENE": scene, "VIEW": view, "KEPTJUDGE": "true"})
-    if "sun" in steps:
-        # One build and one run a view: its judgings (`SUN_RUNS`) one after another in it
-        # (the scenes' `SUN_ROUND`).
-        for scene, view in SUN_VIEWS:
-            builds.add(sun_dir(tmp, scene, view, 0, 2.5),
-                       {"SCENE": scene, "VIEW": view, "SUNJUDGE": "true", "SUN_ROUND": "true"})
-    if "frames" in steps:
-        for scene in FRAME_SCENES:
-            for place in FRAME_PLACES:
-                builds.add(frame_dir(tmp, scene, place), {"SCENE": scene, "PLACE": place})
-        for scene, view in MOVING_VIEWS:
-            for place in FRAME_PLACES:
-                builds.add(moving_dir(tmp, scene, view, place),
-                           {"SCENE": scene, "VIEW": view, "PLACE": place})
-
-
-class Result:
-    def __init__(self):
+class Results:
+    def __init__(self, marks, update):
+        self.marks = marks
+        self.update = update
         self.rows = []
-        self.failed = False
-        self.measured = {}
+        self.ok = True
+        self.new = {}
 
-    def row(self, what, base, now, ok, note=""):
-        self.rows.append((what, base, now, ok, note))
-        if not ok:
-            self.failed = True
+    def row(self, what, mark, now, ok, note=""):
+        self.rows.append((what, mark, now, ok, note))
+        self.ok = self.ok and ok
 
-    def hold(self, key, what, now, base, kind, spread=""):
-        """Holds the number `now` (lower is better) to `base` (None: no baseline yet); `spread`
-        (the placements' own numbers) is noted beside it."""
-        self.measured[key] = now if kind == "count" else round(now, 3)
-        if base is None:
-            self.row(what, "-", fmt(now, kind), True, "no baseline: --update writes one")
+    def hold(self, key, what, now, room=0.0, share=None, unit=""):
+        """`now` held to the mark at `key`: no more than it and its room (`share` of itself and
+        `room` flat). With no mark yet, or --update, what was measured is the mark."""
+        self.new[key] = now
+        mark = self.marks.get(key)
+        if mark is None or self.update:
+            self.row(what, "none" if mark is None else f"{mark:g}{unit}", f"{now:g}{unit}", True,
+                     "marked" if self.update or mark is None else "")
             return
-        if kind == "count":
-            limit = base + max(COUNT_SLACK[1], COUNT_SLACK[0] * base)
-        else:
-            limit = base + max(ABS_SLACK[kind], REL_SLACK * base)
-        ok = now <= limit
-        note = "" if ok else f"over its line of {fmt(limit, kind)}"
-        if ok and now < base - (limit - base):
-            note = "better: --update the baseline"
-        if spread:
-            note = f"{note} ({spread})" if note else f"({spread})"
-        self.row(what, fmt(base, kind), fmt(now, kind), ok, note)
+        most = mark * (1.0 + (share or 0.0)) + room
+        self.row(what, f"{mark:g}{unit}", f"{now:g}{unit}", now <= most + 1.0e-9,
+                 "" if now <= most + 1.0e-9 else f"over {most:g}{unit}")
+
+    def must(self, what, want, now, ok, note=""):
+        self.row(what, want, now, ok, note)
 
 
-def fmt(x, kind):
-    if kind == "count":
-        return f"{int(x)}"
-    if kind in ("px", "rad"):
-        return f"{x:.3f}"
-    return f"{x:.2f}"
+def build(out, settings):
+    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out]
+    for k, v in settings.items():
+        cmd += ["--set", f"{k}={v}"]
+    p = run(cmd)
+    errs = [l for l in p.stdout.splitlines() if l.startswith("error")]
+    return p.returncode == 0 and not errs, (errs[0] if errs else p.stdout.strip().splitlines()[-1] if p.stdout.strip() else "")
 
 
-def step_layers(res, base, opts, tmp, builds):
+def step_layers(res, opts):
     p = run([sys.executable, os.path.join(TOOLS, "layers")])
-    res.row("layers", "ok", "ok" if p.returncode == 0 else "broken", p.returncode == 0,
-            "" if p.returncode == 0 else p.stdout.strip().splitlines()[-1][:120])
+    res.must("layers", "ok", "ok" if p.returncode == 0 else "broken", p.returncode == 0,
+             "" if p.returncode == 0 else p.stdout.strip().splitlines()[-1][:120])
 
 
-def step_tests(res, base, opts, tmp, builds):
-    pkgs = ["lib/engine"] if opts["quick"] else ["lib/engine", "lib/kit", "game/world"]
-    for pkg in pkgs:
-        p = tests_kept(pkg)
+def step_tests(res, opts):
+    for pkg in (["lib/engine"] if opts["quick"] else ["lib/engine", "lib/kit", "game/world"]):
+        p = run([os.path.join(TOOLS, "wrela"), "test", os.path.join(ROOT, pkg)])
         m = re.findall(r"(\d+) passed, (\d+) failed", p.stdout)
         passed, failed = (int(m[-1][0]), int(m[-1][1])) if m else (0, 1)
         ok = p.returncode == 0 and failed == 0 and passed > 0
-        note = ""
-        if not ok:
-            bad = [l for l in p.stdout.splitlines() if l.startswith("FAILED") or l.startswith("error")]
-            note = (bad[0] if bad else "the tests didn't run")[:120]
-        res.row(f"tests {pkg}", "all pass", f"{passed} passed, {failed} failed", ok, note)
+        bad = [l for l in p.stdout.splitlines() if l.startswith("FAILED") or l.startswith("error")]
+        res.must(f"tests {pkg}", "all pass", f"{passed} passed, {failed} failed", ok,
+                 "" if ok else (bad[0] if bad else "the tests didn't run")[:120])
 
 
-def JUDGE_ENV():
-    """A judge's run: each readback answered the frame after it is asked (the host's
-    `WRELA_READS_AFTER`), so its meshes settle in as few frames as their extractions take and the
-    run is the same every time. (The frames' benches run as a game does: no such thing.)"""
-    return dict(os.environ, WRELA_READS_AFTER="1")
-
-
-# The readbacks' lateness the small audit is run again at: what a game's are, about (a mesh that
-# trusts a readback to be the last run's is found only where it comes late: the citadel's floor).
-LATE_READS = 4
-# The frames an eye is given to settle there: a cut, a growth of its reach and the outline's watch,
-# each a readback apart, and half again (the audit's own 12 are for readbacks a frame late).
-LATE_SETTLE = 24
-
-
-def tests_kept(pkg):
-    """A package's tests, or what they said of the same sources (every file under lib/, game/ and
-    toolchain/, as git names its bytes) before."""
-    key = None
-    if KEPT["on"]:
-        try:
-            listed = git("ls-files", "-c", "-o", "--exclude-standard", "-z", "--", "lib", "game", "toolchain").split("\0")
-            files = sorted({f for f in listed if f and os.path.isfile(os.path.join(ROOT, f))})
-            blobs = git("hash-object", "--stdin-paths", stdin="".join(f + "\n" for f in files)).split()
-            key = "tests-" + hashlib.sha256((pkg + key_of(zip(files, blobs))).encode()).hexdigest()[:34]
-            with open(kept_path(key)) as f:
-                rec = json.load(f)
-            KEPT["taken"] += 1
-            return Kept(rec["stdout"])
-        except (OSError, ValueError, KeyError, RuntimeError):
-            pass
-    p = run([os.path.join(TOOLS, "wrela"), "test", os.path.join(ROOT, pkg)])
-    KEPT["ran"] += 1
-    if key is not None and p.returncode == 0:
-        try:
-            os.makedirs(os.path.dirname(kept_path(key)), exist_ok=True)
-            with open(kept_path(key), "w") as f:
-                json.dump({"stdout": p.stdout, "files": []}, f)
-        except OSError:
-            pass
-    return p
-
-
-AUDIT_FAIL = re.compile(r"^\s+- (?P<kind>.+?)(?:,|:) ")
-
-
-def audit(res, base, what, tmp, builds, unit_fs=None, reads=None):
-    eyes, size, timeout = AUDITS[what]
-    out = audit_dir(tmp, what)
-    builds.need(out)
-    env = None
-    if unit_fs is not None:
-        env = dict(os.environ, WRELA_GPU_UNIT_FS=str(unit_fs))
-        what = f"{what} at {unit_fs} fs"
-    if reads is not None:
-        env = dict(env or os.environ, WRELA_READS_AFTER=str(reads))
-        what = f"small, readbacks {reads} frames late"
-    say(f"hole audit, {what}")
-    p = run_kept([os.path.join(TOOLS, "audit"), "--built", out, "--size", size, "--eyes", str(eyes),
-                  "--timeout", str(timeout)], out, tmp, env=env, extra=f"{unit_fs} {reads}")
-    kinds = sorted({m.group("kind") for l in p.stdout.splitlines() if (m := AUDIT_FAIL.match(l))})
-    host_died = "host exited" in p.stdout or "error: GPU error" in p.stdout
-    known = sorted((base or {}).get("failing", []))
-    res.measured[f"audit.{what}"] = {"failing": kinds}
-    if host_died or (p.returncode != 0 and not kinds):
-        err = [l for l in p.stdout.splitlines() if l.startswith("error")]
-        res.row(f"audit {what}", "passes", "did not run", False, (err[0] if err else p.stdout[-200:])[:140])
-        return
-    new = [k for k in kinds if k not in known]
-    now = "passes" if not kinds else "fails: " + ", ".join(kinds)
-    was = "passes" if not known else "fails: " + ", ".join(known)
-    note = ""
-    if new:
-        note = "newly failing: " + ", ".join(new)
-    elif kinds != known:
-        note = "better: --update the baseline"
-    elif kinds:
-        note = "a debt the baseline names"
-    res.row(f"audit {what}", was, now, not new, note)
-
-
-def step_audit(res, base, opts, tmp, builds):
-    b = base.get("audit", {})
-    for what in audits(opts):
-        try:
-            audit(res, b.get(what), what, tmp, builds)
-        except RuntimeError as e:
-            res.row(f"audit {what}", "passes", "did not run", False, str(e).splitlines()[-1][:140])
-    if (opts["machine"] or ("m4" if platform.system() == "Darwin" else "radeon")) != "radeon":
-        try:
-            audit(res, b.get(f"small at {SLOWEST_UNIT_FS} fs"), "small", tmp, builds, unit_fs=SLOWEST_UNIT_FS)
-        except RuntimeError as e:
-            res.row(f"audit small at {SLOWEST_UNIT_FS} fs", "passes", "did not run", False, str(e).splitlines()[-1][:140])
-    late = f"small, readbacks {LATE_READS} frames late"
-    try:
-        audit(res, b.get(late), "late", tmp, builds, reads=LATE_READS)
-    except RuntimeError as e:
-        res.row(f"audit {late}", "passes", "did not run", False, str(e).splitlines()[-1][:140])
-
-
-def step_pool(res, base, opts, tmp, builds):
-    out = pool_dir(tmp)
-    builds.need(out)
-    say("the pool's judge")
-    p = run_kept([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", POOL_SIZE,
-                  "--frames", str(POOL_FRAMES), "--until", "scene: done",
-                  "--png", os.path.join(out, "pool.png")], out, tmp, env=JUDGE_ENV(), extra="reads 1")
-    held = [l.split("wrela: ", 1)[-1] for l in p.stdout.splitlines() if "judge pool:" in l]
-    m = POOL_HELD.search(p.stdout)
-    if p.returncode != 0 or not m:
-        err = [l for l in p.stdout.splitlines() if "panic" in l or "error" in l]
-        res.row("pool judge", "every kind held", "not held", False,
-                (err[0] if err else (held[-1] if held else "the judge said nothing"))[:200])
-        return
-    res.measured["pool.kinds"] = int(m.group(1))
-    res.row("pool judge", "every kind held", f"{m.group(1)} kinds held", True, "")
-
-
-def step_kept(res, base, opts, tmp, builds):
-    b = base.get("kept", {})
-    for scene, view in KEPT_VIEWS:
-        key = f"{scene}/{view}"
-        out = kept_dir(tmp, scene, view)
-        builds.need(out)
-        say(f"kept samples' judge, SCENE {scene} VIEW {view}")
-        last = int((MOVING_RANGE if view >= 3 else FRAME_RANGE).split("-")[1])
-        p = run_kept([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", KEPT_SIZE,
-                      "--frames", str(last + 3)], out, tmp, env=JUDGE_ENV(), extra="reads 1")
-        m = KEPT_LINE.search(p.stdout)
-        if p.returncode != 0 or not m or float(m.group(3)) <= 0:
-            err = [l for l in p.stdout.splitlines() if "panic" in l or "error" in l]
-            res.row(f"kept {key}", "judged", "no verdict", False,
-                    (err[0] if err else ("no pixel of a kept cell was judged" if m else "the judge said nothing"))[:200])
+def step_audit(res, opts):
+    for what in (["small", "full"] if opts["full"] else ["small"]):
+        eyes, size, timeout = AUDITS[what]
+        say(f"hole audit, {what}")
+        out = os.path.join(SCRATCH, f"audit_{what}")
+        counts = os.path.join(SCRATCH, f"audit_{what}.json")
+        if os.path.exists(counts):
+            os.remove(counts)
+        p = run([os.path.join(TOOLS, "audit"), "--keep", out, "--size", size, "--eyes", str(eyes),
+                 "--timeout", str(timeout), "--json", counts], timeout=timeout + 600)
+        fails = [l.strip()[2:] for l in p.stdout.splitlines() if l.startswith("  - ")]
+        res.must(f"audit {what}: no hole", "passes", "passes" if p.returncode == 0 else "fails", p.returncode == 0,
+                 (fails[0] if fails else "the audit didn't run")[:120] if p.returncode != 0 else "")
+        if not os.path.exists(counts):
             continue
-        was = b.get(key, {})
-        solved, frames = float(m.group(3)), int(m.group(4))
-        res.measured[f"kept.{key}.solved"] = int(solved)
-        res.measured[f"kept.{key}.frames"] = frames
-        res.hold(f"kept.{key}.missed", f"kept {key} field's hits the samples miss (px, {frames} frames)",
-                 int(float(m.group(6))), was.get("missed"), "count")
-        res.hold(f"kept.{key}.extra", f"kept {key} samples' hits where the field is empty (px)",
-                 int(float(m.group(8))), was.get("extra"), "count")
-        res.hold(f"kept.{key}.off_mean", f"kept {key} samples' hits off the surface, mean (px)",
-                 float(m.group(9)), was.get("off_mean"), "px")
-        res.hold(f"kept.{key}.off_over", f"kept {key} samples' hits off by more than a hole's reach (px)",
-                 int(float(m.group(11))), was.get("off_over"), "count")
-        res.hold(f"kept.{key}.normal_mean", f"kept {key} normals off the field's, mean (rad)",
-                 float(m.group(12)), was.get("normal_mean"), "rad")
+        with open(counts) as f:
+            got = json.load(f)
+        # Each kind's extras, its two reports (the frame of a cut, and settled) together.
+        kinds = {}
+        for name, c in got.items():
+            kind = name.split(",")[0]
+            k = kinds.setdefault(kind, {"extra": 0, "deep": 0})
+            k["extra"] = max(k["extra"], c["extra"])
+            k["deep"] = max(k["deep"], c["deep"])
+        worse = []
+        for kind in sorted(kinds):
+            for part in ("extra", "deep"):
+                key = f"audit {what}/{kind}/{part}"
+                now = kinds[kind][part]
+                res.new[key] = now
+                mark = res.marks.get(key)
+                if mark is not None and not res.update and now > mark:
+                    worse.append(f"{kind}: {part} {now} over {mark}")
+        res.must(f"audit {what}: extras at outlines", "no more than marked",
+                 f"{sum(k['extra'] for k in kinds.values())} in {len(kinds)} kinds", not worse,
+                 "; ".join(worse)[:160])
 
 
-SUN_LINE = re.compile(
-    r"SUN SCENE (\d+) VIEW (\d+): judged (\d+) px.*?hard leaks (\d+); acne px \d+ \([^)]*\), "
-    r"hard acne (\d+); mean \|err\| ([\d.]+)/255.*?p99 \|err\| (\d+)/255"
-)
+JUDGE = re.compile(r"baked judge: (.*)$")
 
 
-def step_sun(res, base, opts, tmp, builds):
-    b = base.get("sun", {})
-    for scene, view in SUN_VIEWS:
-        key = f"{scene}/{view}"
-        seen, untraced, failed = [], [], None
-        out = sun_dir(tmp, scene, view, 0, 2.5)
-        if builds.broke(out):
-            failed = builds.failed[out].splitlines()[-1][:140]
-        else:
-            say(f"sun judge, SCENE {scene} VIEW {view}, {len(SUN_RUNS)} placements and cell widths")
-            p = run_kept([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SUN_SIZE,
-                          "--frames", str(SUN_FRAMES * len(SUN_RUNS)), "--until", "scene: done",
-                          "--png", os.path.join(out, "sun.png")], out, tmp, env=JUDGE_ENV(), extra="reads 1")
-            for m in SUN_LINE.finditer(p.stdout):
-                seen.append((int(m.group(4)), int(m.group(5)), float(m.group(6)), float(m.group(7))))
-            untraced = [int(u) for u in re.findall(r"fields untraced (\d+)", p.stdout)]
-            if len(seen) != len(SUN_RUNS):
-                err = [l for l in p.stdout.splitlines() if "error" in l]
-                failed = (err[0] if err else f"the judge said {len(seen)} of its {len(SUN_RUNS)} judgings")[:140]
-        if failed is not None:
-            res.row(f"sun {key}", "judged", "no verdict", False, failed)
-            continue
-        was = b.get(key, {})
-        for i, (name, what, kind) in enumerate([("hard_leaks", "hard leaks (px)", "count"),
-                                                 ("hard_acne", "hard acne (px)", "count"),
-                                                 ("mean_err", "mean error (/255)", "err"),
-                                                 ("p99_err", "99th percentile error (/255)", "err")]):
-            each = [s[i] for s in seen]
-            mean = sum(each) / len(each)
-            spread = " ".join(fmt(x, kind) for x in each)
-            res.hold(f"sun.{key}.{name}", f"sun {key} {what}", round(mean, 1) if kind == "count" else mean,
-                     was.get(name), "err" if kind == "err" else "count", spread=spread)
-        errs = [s[2] for s in seen]
-        res.hold(f"sun.{key}.mean_err_moves", f"sun {key} mean error's move (/255)",
-                 max(errs) - min(errs), was.get("mean_err_moves"), "err")
-        # Fields whose exact rays a frame left untraced for want of dispatches: their near band
-        # was taken as open, an estimate. None past the baseline's (0 where it says none), at any
-        # placement.
-        if untraced:
-            n, most = max(untraced), was.get("untraced", 0)
-            res.measured[f"sun.{key}.untraced"] = n
-            res.row(f"sun {key} fields untraced", str(most), str(n), n <= most,
-                    "" if n <= most else "the exact rays left fields untraced")
-
-
-COARSE_LINE = re.compile(r"coarse: SCENE (\d+) VIEW (\d+): ([\d.eE+-]+) levels coarser than the rule wants")
-
-
-def coarse_of(stdout):
-    """The levels a judged pixel of a run was drawn coarser than the rule wants, on average, in
-    thousandths of a level (`MeshSight::count_coarse`: 0 where every pixel's cell is the rule's or
-    finer, 1000 where each is twice it), or None if the run didn't say."""
-    m = COARSE_LINE.search(stdout)
-    if not m:
-        return None
-    return 1000.0 * float(m.group(3))
-
-
-def step_frames(res, base, opts, tmp, builds):
-    # (A span is read on a quiet machine: every build is made first.)
-    builds.done()
-    b = base.get("frames", {})
-    bc = base.get("coarse", {})
-    for scene in FRAME_SCENES:
-        spans, coarse, failed = [], [], None
-        for place in FRAME_PLACES:
-            out = frame_dir(tmp, scene, place)
-            if builds.broke(out):
-                failed = builds.failed[out].splitlines()[-1][:140]
-                break
-            say(f"frame's span, SCENE {scene} at {FRAME_SIZE}, placement {place}")
-            js = os.path.join(tmp, f"bench_{scene}_p{place}.json")
-            p = run_kept([os.path.join(TOOLS, "bench"), out, "--size", FRAME_SIZE, "--frames", FRAME_RANGE,
-                          "--runs", "1", "--no-passes", "--no-cpu", "--json", js, "--timeout", "600"],
-                         out, tmp, files=[js])
-            try:
-                with open(js) as f:
-                    spans.append(json.load(f)["span_runs"][0]["span"]["median"])
-                c = coarse_of(p.stdout)
-                if c is not None:
-                    coarse.append(c)
-            except (OSError, KeyError, IndexError, ValueError):
-                err = [l for l in p.stdout.splitlines() if "error" in l]
-                failed = (err[0] if err else p.stdout[-200:])[:140]
-                break
-        if failed is not None:
-            res.row(f"frame SCENE {scene}", "runs", "did not run", False, failed)
-            continue
-        mean = sum(spans) / len(spans)
-        res.hold(f"frames.{scene}", f"frame SCENE {scene} span (ms)", mean, b.get(str(scene)), "ms",
-                 spread=" ".join(fmt(x, "ms") for x in spans))
-        if coarse:
-            res.hold(f"coarse.{scene}", f"frame SCENE {scene} levels a pixel is drawn coarser than the rule wants (/1000)",
-                     sum(coarse) / len(coarse), bc.get(str(scene)), "err",
-                     spread=" ".join(fmt(x, "err") for x in coarse))
-    m = base.get("moving", {})
-    late_re = re.compile(r"lateness: SCENE (\d+) VIEW (\d+): late_frames (\d+), max_streak (\d+)")
-    again_re = re.compile(r"pool: SCENE (\d+) VIEW (\d+): resident bricks meshed again (\d+)")
-    short_re = re.compile(r"watch: SCENE (\d+) VIEW (\d+): (\d+) of (\d+) runs short of their lists \((\d+) cells")
-    for scene, view in MOVING_VIEWS:
-        key = f"{scene}/{view}"
-        medians, highs, late_frames, max_streaks, coarse, failed = [], [], [], [], [], None
-        again, shorts, runs, unasked = [], [], [], []
-        for place in FRAME_PLACES:
-            out = moving_dir(tmp, scene, view, place)
-            if builds.broke(out):
-                failed = builds.failed[out].splitlines()[-1][:140]
-                break
-            say(f"frame's span with the eye moving, SCENE {scene} VIEW {view} at {FRAME_SIZE}, "
-                f"placement {place}")
-            js = os.path.join(tmp, f"bench_{scene}_{view}_p{place}.json")
-            p = run_kept([os.path.join(TOOLS, "bench"), out, "--size", FRAME_SIZE, "--frames",
-                          MOVING_RANGE, "--runs", "1", "--no-passes", "--no-cpu", "--json", js,
-                          "--timeout", "600"], out, tmp, files=[js])
-            try:
-                with open(js) as f:
-                    each = sorted(json.load(f)["span_runs"][0]["spans"])
-                medians.append(each[len(each) // 2])
-                # The span 19 frames in 20 are within.
-                highs.append(each[max(0, -(-len(each) * 19 // 20) - 1)])
-                c = coarse_of(p.stdout)
-                if c is not None:
-                    coarse.append(c)
-                lm = late_re.search(p.stdout)
-                if lm:
-                    late_frames.append(int(lm.group(3)))
-                    max_streaks.append(int(lm.group(4)))
-                am = again_re.search(p.stdout)
-                if am:
-                    again.append(int(am.group(3)))
-                sm = short_re.search(p.stdout)
-                if sm:
-                    shorts.append(int(sm.group(3)))
-                    runs.append(int(sm.group(4)))
-                    unasked.append(int(sm.group(5)))
-            except (OSError, KeyError, IndexError, ValueError):
-                err = [l for l in p.stdout.splitlines() if "error" in l]
-                failed = (err[0] if err else p.stdout[-200:])[:140]
-                break
-        if failed is not None:
-            res.row(f"moving SCENE {scene} VIEW {view}", "runs", "did not run", False, failed)
-            continue
-        was = m.get(key, {})
-        res.hold(f"moving.{key}.median", f"moving SCENE {scene} VIEW {view} median span (ms)",
-                 sum(medians) / len(medians), was.get("median"), "ms",
-                 spread=" ".join(fmt(x, "ms") for x in medians))
-        res.hold(f"moving.{key}.high", f"moving SCENE {scene} VIEW {view} span of 19 in 20 (ms)",
-                 sum(highs) / len(highs), was.get("high"), "ms",
-                 spread=" ".join(fmt(x, "ms") for x in highs))
-        if coarse:
-            res.hold(f"moving.{key}.coarse", f"moving SCENE {scene} VIEW {view} levels a pixel is drawn coarser than the rule wants (/1000)",
-                     sum(coarse) / len(coarse), was.get("coarse"), "err",
-                     spread=" ".join(fmt(x, "err") for x in coarse))
-        if late_frames:
-            lf, ms = max(late_frames), max(max_streaks)
-            res.measured[f"moving.{key}.late_frames"] = lf
-            res.measured[f"moving.{key}.max_late_streak"] = ms
-            res.row(f"moving SCENE {scene} VIEW {view} lateness (frames/streak)", "0/0", f"{lf}/{ms}",
-                    lf == 0, "" if lf == 0 else "drew coarser than wanted during motion")
-        # The pool's promise (the plan's phase 3): no brick it holds is meshed again along a path.
-        if len(again) == len(medians):
-            n = max(again)
-            res.measured[f"moving.{key}.meshed_again"] = n
-            res.row(f"moving SCENE {scene} VIEW {view} resident bricks meshed again", "0", str(n),
-                    n == 0, "" if n == 0 else "a pool let go bricks it then meshed again")
-        else:
-            res.row(f"moving SCENE {scene} VIEW {view} resident bricks meshed again", "0", "not said",
-                    False, "the run didn't say its pools' count")
-        # An outline's watch short of its lists draws its frame without the rest's exact cells.
-        if len(shorts) == len(medians):
-            n = max(shorts)
-            res.measured[f"moving.{key}.short_runs"] = n
-            res.row(f"moving SCENE {scene} VIEW {view} watch runs short of their lists", "0",
-                    f"{n} of {max(runs)}", n == 0,
-                    "" if n == 0 else f"{max(unasked)} cells unasked: frames drawn without their exact cells")
-        else:
-            res.row(f"moving SCENE {scene} VIEW {view} watch runs short of their lists", "0", "not said",
-                    False, "the run didn't say its watches' count")
-
-
-def nest(flat):
-    """`a.b.c: v` keys as nested dicts (the baseline's shape)."""
+def judged(text):
+    """The judge's numbers from a run's output, or none."""
     out = {}
-    for key, v in flat.items():
-        at = out
-        parts = key.split(".")
-        for part in parts[:-1]:
-            at = at.setdefault(part, {})
-        at[parts[-1]] = v
-    return out
+    for line in text.splitlines():
+        m = JUDGE.search(line)
+        if not m:
+            continue
+        l = m.group(1)
+        g = re.search(r"holes [^0-9]*(\d+), extras (\d+)", l)
+        if g:
+            out["holes"], out["extras"] = int(g.group(1)), int(g.group(2))
+        g = re.search(r"hits off.*?under 0.25 (\d+), to 0.5 (\d+), to 1 (\d+), to 2 (\d+), more (\d+)", l)
+        if g:
+            a = [int(x) for x in g.groups()]
+            out["hits"] = 100.0 * sum(a[2:]) / max(sum(a), 1)
+        g = re.search(r"facing.*?mean ([\d.]+);", l)
+        if g:
+            out["facing"] = float(g.group(1))
+        g = re.search(r"colours apart.*?mean [\d.]+; to 2 (\d+), to 8 (\d+), to 32 (\d+), more (\d+)", l)
+        if g:
+            a = [int(x) for x in g.groups()]
+            out["colours"] = 100.0 * sum(a[2:]) / max(sum(a), 1)
+    return out if len(out) == 5 else None
 
 
-def merge(into, new):
-    for k, v in new.items():
-        if isinstance(v, dict) and isinstance(into.get(k), dict) and "failing" not in v:
-            merge(into[k], v)
-        else:
-            into[k] = v
+def step_samples(res, opts):
+    say("the judge of samples against the field")
+    out = os.path.join(SCRATCH, "samples")
+    ok, note = build(out, {"SCENE": 13, "VIEW": 1, "JUDGE": "true"})
+    if not ok:
+        res.must("samples: the build", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SIZE, "--frames", str(JUDGE_FRAMES)])
+    j = judged(p.stdout)
+    if p.returncode != 0 or j is None:
+        res.must("samples: the judge", "runs", "fails", False, "no judge's lines in the run")
+        return
+    res.must("samples: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+    res.hold("samples/hits", "samples: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
+    res.hold("samples/facing", "samples: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
+    res.hold("samples/colours", "samples: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SIZE, "--frames", str(PASSES_FRAME + 2),
+             "--timestamps", "--serial"])
+    passes = {}
+    for f, label, us in re.findall(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us", p.stdout, re.M):
+        if int(f) == PASSES_FRAME:
+            passes[label] = passes.get(label, 0.0) + float(us) / 1000.0
+    if not passes:
+        res.must("samples: the passes", "timed", "none", False)
+        return
+    res.hold("samples/passes", "samples: the passes alone, summed", round(sum(passes.values()), 2), share=TIME_ROOM, unit=" ms")
+    for label in ("store_boxes", "store_sun", "march_light"):
+        res.hold(f"samples/{label}", f"samples: {label}", round(passes.get(label, 0.0), 2), share=TIME_ROOM, room=0.1, unit=" ms")
 
 
-# What was seen: a result kept by a key of the files it measured.
+STORE = re.compile(r"store: frame (\d+): seen (\d+); levels late \(0 to \d+\):((?: \d+)+); asked (\d+), flat (\d+), taken (\d+), refused (\d+)")
 
 
-def git(*args, stdin=None):
-    p = subprocess.run(["git", "-C", ROOT, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, input=stdin)
-    if p.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args[:2])}: {p.stderr.strip()[:200]}")
-    return p.stdout
-
-
-def key_of(pairs):
-    """The key of files as (path, the id git gives its bytes)."""
-    h = hashlib.sha256()
-    for path, blob in sorted(pairs):
-        if path not in KEY_SKIP:
-            h.update(f"{path}\0{blob}\n".encode())
-    return h.hexdigest()[:32]
-
-
-def commit_key(rev):
-    """The key of the commit `rev`'s files."""
-    pairs = []
-    for rec in git("ls-tree", "-r", "-z", rev, "--", *KEY_PATHS).split("\0"):
-        if rec:
-            meta, path = rec.split("\t", 1)
-            _, kind, blob = meta.split()
-            if kind == "blob":
-                pairs.append((path, blob))
-    return key_of(pairs)
-
-
-def tree_key():
-    """The key of the files as they are on disk now: a commit's, when they are that commit's.
-    Nothing is written to the repository."""
-    listed = git("ls-files", "-c", "-o", "--exclude-standard", "-z", "--", *KEY_PATHS).split("\0")
-    files = sorted({f for f in listed if f and os.path.isfile(os.path.join(ROOT, f))})
-    blobs = git("hash-object", "--stdin-paths", stdin="".join(f + "\n" for f in files)).split()
-    return key_of(zip(files, blobs))
-
-
-def seen_dir(machine):
-    base = os.environ.get("WRELA_GATE_SEEN") or os.path.expanduser("~/.wrela/gate")
-    return os.path.join(base, machine)
-
-
-def seen_read(machine, key):
-    try:
-        with open(os.path.join(seen_dir(machine), key + ".json")) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
-
-
-def seen_write(machine, key, res, steps, opts, times):
-    """Keeps this run's result under `key`, over what an earlier run of the same files saw of
-    the same things (a run of some steps adds to a run of the others)."""
-    rec = seen_read(machine, key) or {"key": key, "machine": machine, "rows": [], "steps": [],
-                                      "measured": {}, "times": {}}
-    now = {r[0] for r in res.rows}
-    rec["rows"] = [r for r in rec["rows"] if r[0] not in now] + [list(r) for r in res.rows]
-    rec["steps"] = [s for s in STEPS if s in steps or s in rec["steps"]]
-    rec["full"] = bool(opts["full"] or rec.get("full"))
-    merge(rec["measured"], nest(res.measured))
-    rec["times"].update({k: round(v, 1) for k, v in times.items() if k != "whole"})
-    rec["passed"] = all(r[3] for r in rec["rows"])
-    rec["when"] = time.strftime("%Y-%m-%d %H:%M")
-    try:
-        rec["commit"] = git("rev-parse", "--short", "HEAD").strip()
-    except RuntimeError:
-        rec["commit"] = "?"
-    d = seen_dir(machine)
-    os.makedirs(d, exist_ok=True)
-    part = os.path.join(d, f".{key}.{os.getpid()}")
-    with open(part, "w") as f:
-        json.dump(rec, f, indent=1, sort_keys=True)
-        f.write("\n")
-    os.replace(part, os.path.join(d, key + ".json"))
-
-
-def verdict(rec):
-    if rec is None:
-        return "not seen"
-    what = "passed" if rec["passed"] else "FAILED"
-    steps = "every step" if rec["steps"] == held_steps(rec.get("machine")) else "only " + ", ".join(rec["steps"])
-    return f"{what} ({steps}{', full audit' if rec.get('full') else ''}; {rec['when']})"
-
-
-def seen(machine, rev):
-    """Prints what this machine's gate saw of `rev`, or of each commit in `A..B`."""
-    try:
-        if ".." in rev:
-            code = 0
-            for line in git("log", "--format=%h %s", rev).splitlines():
-                short, subject = line.split(" ", 1)
-                rec = seen_read(machine, commit_key(short))
-                print(f"{short}  {verdict(rec):<58}  {subject[:60]}")
-                if rec is None:
-                    code = max(code, 3) if code != 1 else 1
-                elif not rec["passed"]:
-                    code = 1
-            return code
-        short = git("rev-parse", "--short", rev).strip()
-        rec = seen_read(machine, commit_key(short))
-    except RuntimeError as e:
-        print(f"gate: {e}", file=sys.stderr)
-        return 2
-    print(f"gate on {machine}, {short}: {verdict(rec)}")
-    if rec is None:
-        return 3
-    table(rec["rows"])
-    print("gate: times: " + times_line({**rec["times"], "whole": sum(rec["times"].values())}))
-    return 0 if rec["passed"] else 1
-
-
-def table(rows):
-    w = max(len(r[0]) for r in rows) if rows else 10
-    for what, was, now, ok, note in rows:
-        mark = "ok  " if ok else "FAIL"
-        print(f"  {mark} {what:<{w}}  {str(was):>12} -> {str(now):<12} {note}")
-
-
-def times_line(times):
-    order = ["builds"] + STEPS + ["whole"]
-    return ", ".join(f"{k} {times[k]:.0f} s" for k in order if k in times)
+def step_tour(res, opts):
+    say("the tour")
+    out = os.path.join(SCRATCH, "tour")
+    ok, note = build(out, {"SCENE": 13, "VIEW": 3})
+    if not ok:
+        res.must("tour: the build", "builds", "fails", False, note[:120])
+        return
+    # (The frames the samples under the store take to bake are not the scene's: 60 is room.)
+    frames = 60 + TOUR_STILL + TOUR_WALK + 10
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(frames), "--timestamps"])
+    m = re.search(r"baked: done in (\d+) frames", p.stdout)
+    spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
+    if p.returncode != 0 or not m or not spans:
+        res.must("tour: the run", "runs", "fails", False)
+        return
+    first = int(m.group(1)) + TOUR_STILL
+    timed = [spans[f] for f in range(first + TOUR_TIMED[0], first + TOUR_TIMED[1] + 1) if f in spans]
+    res.hold("tour/span", "tour: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
+    run_now, run_most, refused = 0, 0, 0
+    for g in STORE.finditer(p.stdout):
+        f, seen = int(g.group(1)), int(g.group(2))
+        late = [int(x) for x in g.group(3).split()]
+        refused += int(g.group(7))
+        if f < TOUR_STILL or f >= TOUR_STILL + TOUR_WALK:
+            continue
+        run_now = run_now + 1 if sum(late[2:]) > 0.001 * max(seen, 1) else 0
+        run_most = max(run_most, run_now)
+    res.hold("tour/late", "tour: longest late run", run_most, room=LATE_ROOM, unit=" frames")
+    res.must("tour: bricks refused", "0", str(refused), refused == 0)
+    g = re.search(r"store: (\d+) bricks of \d+ cells \(([\d.]+) MiB of samples\)", p.stdout)
+    mib = float(g.group(2)) if g else 1.0e9
+    res.must("tour: the store's memory", f"{STORE_MOST:g} MiB at the most", f"{mib:g} MiB", mib <= STORE_MOST)
 
 
 def main():
-    opts = {"quick": False, "full": False, "update": False, "only": None, "machine": None,
-            "keep": None, "seen": None, "fresh": False, "all": False}
     argv = sys.argv[1:]
+    opts = {"quick": False, "full": False, "update": False, "only": None}
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("-h", "--help"):
-            print(__doc__)
+            print(__doc__.strip())
             return 0
-        if a in ("--quick", "--full", "--update", "--fresh", "--all"):
-            opts[a[2:]] = True
-        elif a in ("--only", "--machine", "--keep") and i + 1 < len(argv):
+        if a == "--quick":
+            opts["quick"] = True
+        elif a == "--full":
+            opts["full"] = True
+        elif a == "--update":
+            opts["update"] = True
+        elif a == "--only" and i + 1 < len(argv):
+            opts["only"] = argv[i + 1].split(",")
             i += 1
-            opts[a[2:]] = argv[i]
-        elif a == "--seen":
-            opts["seen"] = "HEAD"
-            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
-                i += 1
-                opts["seen"] = argv[i]
         else:
-            print(f"gate: unknown argument `{a}`\n{__doc__}", file=sys.stderr)
+            print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    machine = opts["machine"] or ("m4" if platform.system() == "Darwin" else "radeon")
-    KEPT["machine"] = machine
-    KEPT["on"] = not opts["fresh"]
-    if opts["seen"] is not None:
-        return seen(machine, opts["seen"])
-    steps = held_steps(machine) if opts["only"] is None else opts["only"].split(",")
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s == "tour")]
     for s in steps:
         if s not in STEPS:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
             return 2
-    if opts["quick"] and opts["only"] is None:
-        steps = ["layers", "tests", "audit", "pool"]
+    os.makedirs(SCRATCH, exist_ok=True)
     try:
-        with open(BASELINE) as f:
-            baselines = json.load(f)
-    except OSError:
-        baselines = {}
-    base = baselines.get(machine, {})
-
-    began = time.monotonic()
-    try:
-        key = tree_key()
-    except RuntimeError as e:
-        say(f"this run won't be kept: {e}")
-        key = None
-    res = Result()
-    fns = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "pool": step_pool,
-           "kept": step_kept,
-           "sun": step_sun, "frames": step_frames}
-    tmp = opts["keep"] or tempfile.mkdtemp(prefix="wrela-gate-")
-    os.makedirs(tmp, exist_ok=True)
-    try:
-        times = {}
-        builds = Builds()
-        KEPT["build_now"] = lambda out: (builds.now(out), builds.remember())
-        plan(builds, steps, opts, tmp)
-        try:
-            jobs = int(os.environ.get("WRELA_GATE_JOBS", "3"))
-        except ValueError:
-            jobs = 3
-        builds.make(jobs)
-        # The tests beside the GPU's steps (they use none of it), their rows put after `layers`'.
-        tests_res, tests_job = Result(), None
-        if "tests" in steps:
-            def tests():
-                t = time.monotonic()
-                try:
-                    step_tests(tests_res, base, opts, tmp, builds)
-                except RuntimeError as e:
-                    tests_res.row("tests", "run", "did not run", False, str(e).splitlines()[-1][:140])
-                times["tests"] = time.monotonic() - t
-            tests_job = concurrent.futures.ThreadPoolExecutor(max_workers=1).submit(tests)
-        stopped = None
-        for s in STEPS:
-            if s in steps and s != "tests":
-                if res.failed and not opts["all"] and not opts["update"]:
-                    stopped = stopped or s
-                    res.row(s, "runs", "not run", False, "an earlier step failed: --all runs every step")
-                    continue
-                step_began = time.monotonic()
-                taken = KEPT["taken"]
-                try:
-                    fns[s](res, base, opts, tmp, builds)
-                except RuntimeError as e:
-                    res.row(s, "runs", "did not run", False, str(e).splitlines()[-1][:140])
-                times[s] = time.monotonic() - step_began
-                say(f"{s}: {times[s]:.0f} s" + (f" ({KEPT['taken'] - taken} runs kept)" if KEPT["taken"] > taken else ""))
-        builds.done()
-        if tests_job is not None:
-            tests_job.result()
-            at = 1 if res.rows and res.rows[0][0] == "layers" else 0
-            res.rows[at:at] = tests_res.rows
-            res.failed = res.failed or tests_res.failed
-            res.measured.update(tests_res.measured)
-        if builds.made:
-            times["builds"] = builds.seconds
-        times["whole"] = time.monotonic() - began
-    finally:
-        if not opts["keep"]:
-            shutil.rmtree(tmp, ignore_errors=True)
-
-    print(f"gate on {machine}:")
-    table(res.rows)
-    print("gate: times: " + times_line(times) + f"; {KEPT['ran']} runs made, {KEPT['taken']} taken as kept")
-    if key is not None:
-        try:
-            still = tree_key() == key
-        except RuntimeError:
-            still = False
-        if still:
-            seen_write(machine, key, res, steps, opts, times)
-        else:
-            say("files under lib/, game/, toolchain/ or tools/ changed while the gate ran: this run is not kept")
-    if opts["update"]:
-        if res.failed and any(not ok and "did not run" in str(now) for _, _, now, ok, _ in res.rows):
-            print("gate: not updating the baseline: something didn't run", file=sys.stderr)
-            return 1
-        merge(base, nest(res.measured))
-        baselines[machine] = base
-        with open(BASELINE, "w") as f:
-            json.dump(baselines, f, indent=2, sort_keys=True)
+        with open(MARKS) as f:
+            marks = json.load(f)
+    except (OSError, ValueError):
+        marks = {}
+    res = Results(marks, opts["update"])
+    times = {}
+    todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples, "tour": step_tour}
+    for s in STEPS:
+        if s in steps:
+            t0 = time.time()
+            todo[s](res, opts)
+            times[s] = time.time() - t0
+    print("gate:")
+    for what, mark, now, ok, note in res.rows:
+        print(f"  {'ok  ' if ok else 'FAIL'} {what:<42} {mark:>22} -> {now:<22} {note}")
+    print("gate: times: " + ", ".join(f"{k} {v:.0f} s" for k, v in times.items()))
+    # Marks are set where there were none, and where --update asks.
+    fresh = {k: v for k, v in res.new.items() if opts["update"] or k not in marks}
+    if fresh:
+        marks.update(fresh)
+        with open(MARKS, "w") as f:
+            json.dump(marks, f, indent=1, sort_keys=True)
             f.write("\n")
-        print(f"gate: wrote {machine}'s baseline to tools/gate.json")
-        return 0
-    print("gate: " + ("FAILED" if res.failed else "passed"))
-    return 1 if res.failed else 0
+        print(f"gate: {len(fresh)} marks written to tools/gate.json")
+    print("gate: passed" if res.ok else "gate: FAILED")
+    return 0 if res.ok else 1
 
 
 if __name__ == "__main__":
