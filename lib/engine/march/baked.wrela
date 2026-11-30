@@ -23,7 +23,7 @@ use std::field::{Blend, Bound, Field, Surface}
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, Rgba16Float, Rgba32Float, Texels3d, Texture, Texture3d,
+    Atomics, GlobalId, GpuBuffer, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Texels3d, Texture, Texture3d,
     Texture3dHandle, buffer, copy_texture, dispatch, kernel_work, label, limits, read, texture, texture3d, write,
 }
 use std::hash::{Hasher, StateHash}
@@ -31,6 +31,52 @@ use std::io::{Pending, print}
 
 /// The nested grids.
 pub const LEVELS: u32 = 5
+
+/// The store's levels (`march::store`): `SPARSE` of them finer than the finest dense grid, each
+/// half the voxel of the next, kept as bricks of `BRICK` cells a side (`TEX` samples a side,
+/// its neighbours' edge samples its own too, so a point is read from one brick) where a surface
+/// is seen; a brick's substances `STUFF_TEX` a side, every other sample's place.
+pub const SPARSE: u32 = 5
+pub const BRICK: u32 = 8
+pub const TEX: u32 = 9
+pub const STUFF_TEX: u32 = 5
+/// The store's table: buckets of `WAYS` entries, an entry two words (a key's first word and 1,
+/// 0 for none; then its `z` and the brick's slot), in a texture `TABLE_W` across.
+pub const WAYS: u32 = 4
+pub const TABLE_W: u32 = 2048
+/// No slot; and the slot of a brick proven flat (`store::store_take`): it has no samples of
+/// its own, and what is read there is its coarser level's, which holds the same plane.
+pub const NO_SLOT: u32 = 0xFFFFFFFF
+pub const FLAT_SLOT: u32 = 262143
+
+/// A brick's key's first word: its level and its place across and up (14 bits each).
+pub fn key_word(k: u32, c: vec3u) -> u32 {
+    (k << 28) | (c.x << 14) | c.y
+}
+
+/// The bucket of the brick of first word `w` and depth `z`, of `mask` + 1 buckets.
+pub fn bucket_of(w: u32, z: u32, mask: u32) -> u32 {
+    mixed(w.wrapping_add(mixed(z.wrapping_add(2654435769)))) & mask
+}
+
+/// A word's bits mixed, each of them into all of them (Austin Appleby's MurmurHash3 finalizer,
+/// public domain): neighbouring bricks' keys differ in a few low bits, and a bucket is a
+/// key's low bits.
+fn mixed(x: u32) -> u32 {
+    var h = x
+    h = h ^ (h >> 16)
+    h = h.wrapping_mul(2246822507)
+    h = h ^ (h >> 13)
+    h = h.wrapping_mul(3266489909)
+    h ^ (h >> 16)
+}
+
+/// The brick of level `k` that holds `p`: its place in bricks from the store's low corner
+/// `origin`, the finest voxel `fine` m.
+pub fn brick_at(p: vec3, origin: vec3, fine: f32, k: u32) -> vec3u {
+    let side = fine * f32(BRICK << k)
+    vec3u(clamp(floor((p - origin) / side), vec3(0.0), vec3(16383.0)))
+}
 
 /// The share of the GPU's step (`limits().step_work`: about 50 ms) one run of a bake may be, and
 /// the share a frame's runs together may be.
@@ -163,6 +209,20 @@ pub struct Baked: Copy + GpuData {
     pub eye: vec3,
     pub pixel: f32,
     pub bias: f32,
+    /// The store's bricks (`march::store`; `sparse` 0: none, and then nothing of it is read): its
+    /// table, its distances and its substances; its low corner, its finest voxel (m), how many
+    /// bricks its atlas is across and up, and its table's buckets less 1.
+    pub table: Texture3dHandle<Rg32Uint>,
+    pub atlas: Texture3dHandle<R16Float>,
+    pub qa: Texture3dHandle<Rgba16Float>,
+    pub qb: Texture3dHandle<Rgba16Float>,
+    pub qc: Texture3dHandle<Rgba16Float>,
+    pub sparse: u32,
+    pub origin: vec3,
+    pub fine: f32,
+    pub ax: u32,
+    pub ay: u32,
+    pub mask: u32,
 }
 
 impl Eq for Baked {
@@ -220,7 +280,7 @@ impl Baked {
     /// grid alone): by place, or by the eye's pixel there too (`lod`).
     fn level_at(self, p: vec3) -> (u32, f32) {
         let place = self.level(p)
-        if self.lod == 0 {
+        if self.lod == 0 || self.sparse != 0 {
             return (place, 0.0)
         }
         let foot = max(length(p - self.eye) * self.pixel, 1.0e-9)
@@ -264,18 +324,174 @@ impl Baked {
     }
 }
 
-impl Surface for Baked {
-    /// The distance its grid there holds (`level_at`), between the eight samples round `p`; past the
-    /// last grid, that at the nearest point of its box and how far `p` is from the box. Where
-    /// two grids are blended, the coarser is read only within a few of its voxels of the
-    /// surface: farther off, the finer's distance is a step's length either way.
-    fn distance(self, p: vec3) -> f32 {
+impl Baked {
+    /// The slot of the brick of level `k` at `c` (`brick_at`), or `NO_SLOT`.
+    fn found(self, k: u32, c: vec3u) -> u32 {
+        let t = self.table
+        let w = key_word(k, c) + 1
+        let b = bucket_of(w - 1, c.z, self.mask) * WAYS
+        var slot = NO_SLOT
+        for j in 0..WAYS {
+            let e = b + j
+            let v = t.load(x: e % TABLE_W, y: e / TABLE_W, z: 0)
+            if v.x == w && (v.y >> 18) == c.z {
+                slot = v.y & 262143
+            }
+        }
+        slot
+    }
+
+    /// Where `p` is in the brick of level `k` at `c`, in its cells (0 to `BRICK`).
+    fn within(self, p: vec3, k: u32, c: vec3u) -> vec3 {
+        let v = self.fine * f32(1 << k)
+        clamp((p - self.origin) / v - vec3(c) * f32(BRICK), vec3(0.0), vec3(f32(BRICK)))
+    }
+
+    /// The distance at `q` (`within`) of the brick in slot `slot`, between its eight samples.
+    fn brick_far(self, slot: u32, q: vec3) -> f32 {
+        let t = self.atlas
+        let lo = min(floor(q), vec3(f32(BRICK - 1)))
+        let f = q - lo
+        let s = vec3u(slot % self.ax, (slot / self.ax) % self.ay, slot / (self.ax * self.ay)) * TEX
+        let i = s + vec3u(lo)
+        let n = i + vec3u(1)
+        let d000 = t.load(x: i.x, y: i.y, z: i.z)
+        let d100 = t.load(x: n.x, y: i.y, z: i.z)
+        let d010 = t.load(x: i.x, y: n.y, z: i.z)
+        let d110 = t.load(x: n.x, y: n.y, z: i.z)
+        let d001 = t.load(x: i.x, y: i.y, z: n.z)
+        let d101 = t.load(x: n.x, y: i.y, z: n.z)
+        let d011 = t.load(x: i.x, y: n.y, z: n.z)
+        let d111 = t.load(x: n.x, y: n.y, z: n.z)
+        let y0 = mix(mix(d000, d100, f.x), mix(d010, d110, f.x), f.y)
+        let y1 = mix(mix(d001, d101, f.x), mix(d011, d111, f.x), f.y)
+        mix(y0, y1, f.z)
+    }
+
+    /// The substance at `q` (`within`) of the brick in slot `slot`, between its samples (one
+    /// every other cell).
+    fn brick_stuff(self, slot: u32, q: vec3) -> Substance {
+        let ta = self.qa
+        let tb = self.qb
+        let tc = self.qc
+        let h = q * 0.5
+        let lo = min(floor(h), vec3(f32(STUFF_TEX - 2)))
+        let f = h - lo
+        let s = vec3u(slot % self.ax, (slot / self.ax) % self.ay, slot / (self.ax * self.ay)) * STUFF_TEX
+        let i = s + vec3u(lo)
+        let n = i + vec3u(1)
+        let va = mix(
+            mix(mix(ta.load(x: i.x, y: i.y, z: i.z), ta.load(x: n.x, y: i.y, z: i.z), f.x), mix(ta.load(x: i.x, y: n.y, z: i.z), ta.load(x: n.x, y: n.y, z: i.z), f.x), f.y),
+            mix(mix(ta.load(x: i.x, y: i.y, z: n.z), ta.load(x: n.x, y: i.y, z: n.z), f.x), mix(ta.load(x: i.x, y: n.y, z: n.z), ta.load(x: n.x, y: n.y, z: n.z), f.x), f.y),
+            f.z,
+        )
+        let vb = mix(
+            mix(mix(tb.load(x: i.x, y: i.y, z: i.z), tb.load(x: n.x, y: i.y, z: i.z), f.x), mix(tb.load(x: i.x, y: n.y, z: i.z), tb.load(x: n.x, y: n.y, z: i.z), f.x), f.y),
+            mix(mix(tb.load(x: i.x, y: i.y, z: n.z), tb.load(x: n.x, y: i.y, z: n.z), f.x), mix(tb.load(x: i.x, y: n.y, z: n.z), tb.load(x: n.x, y: n.y, z: n.z), f.x), f.y),
+            f.z,
+        )
+        let vc = mix(
+            mix(mix(tc.load(x: i.x, y: i.y, z: i.z), tc.load(x: n.x, y: i.y, z: i.z), f.x), mix(tc.load(x: i.x, y: n.y, z: i.z), tc.load(x: n.x, y: n.y, z: i.z), f.x), f.y),
+            mix(mix(tc.load(x: i.x, y: i.y, z: n.z), tc.load(x: n.x, y: i.y, z: n.z), f.x), mix(tc.load(x: i.x, y: n.y, z: n.z), tc.load(x: n.x, y: n.y, z: n.z), f.x), f.y),
+            f.z,
+        )
+        Substance {
+            albedo: va.xyz,
+            roughness: va.w,
+            emits: vb.xyz,
+            metallic: vb.w,
+            ior: vc.x,
+            transmission: vc.y,
+            subsurface: vc.z,
+            coat: vc.w,
+            micro: 0.0,
+            bump: 0.0,
+            pad1: 0.0,
+            pad2: 0.0,
+        }
+    }
+
+    /// The level the eye's pixel asks at `p`, in the store's levels (0 its finest; `SPARSE`
+    /// and over: the dense grids').
+    pub fn asked(self, p: vec3) -> f32 {
+        let foot = max(length(p - self.eye) * self.pixel, 1.0e-9)
+        log2(foot / self.fine) + self.bias
+    }
+
+    /// The dense grids' distance at `p`: the grid by place, or by the eye's pixel (`level_at`).
+    fn dense(self, p: vec3) -> f32 {
         let (k, fr) = self.level_at(p)
         let a = self.read(p, k)
         if fr > 0.0 && k + 1 < LEVELS && abs(a) < 4.0 * self.voxel_of(k + 1) {
             return mix(a, self.read(p, k + 1), fr)
         }
         a
+    }
+
+    /// The store's distance at `p`, where the eye's pixel asks a level of the store's and a
+    /// brick that holds `p` is there: the finest such brick no finer than asked, blended toward
+    /// the next coarser (or the dense grids' `dd`) where it is the one asked. `(false, _)`
+    /// where the dense grids' distance is the answer: `p` farther from a surface than a brick
+    /// reaches, or no brick there yet.
+    fn stored(self, p: vec3, dd: f32) -> (bool, f32) {
+        let l = self.asked(p)
+        if l >= f32(SPARSE) {
+            return (false, dd)
+        }
+        // A brick holds a surface: a point farther from one than a brick's diagonal is in none.
+        let clear = dd - self.voxel_of(self.level(p))
+        let diag = 1.7321 * f32(BRICK) * self.fine
+        if clear > diag * f32(1 << (SPARSE - 1)) {
+            return (false, dd)
+        }
+        let want = u32(max(floor(l), 0.0))
+        let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
+        var out = dd
+        var got = false
+        var flat = false
+        for step in 0..SPARSE {
+            let k = want + step
+            if !got && k < SPARSE && clear <= diag * f32(1 << k) {
+                let c = brick_at(p, self.origin, self.fine, k)
+                let slot = self.found(k, c)
+                if slot == FLAT_SLOT {
+                    // Flat here: the next coarser brick that has samples holds the same plane.
+                    flat = true
+                } else if slot != NO_SLOT {
+                    got = true
+                    out = self.brick_far(slot, self.within(p, k, c))
+                    if step == 0 && !flat && fr > 0.0 && abs(out) < 4.0 * self.fine * f32(2 << k) {
+                        // The next coarser, where it is there; the dense grids' past the last.
+                        if k + 1 < SPARSE {
+                            let c2 = brick_at(p, self.origin, self.fine, k + 1)
+                            let s2 = self.found(k + 1, c2)
+                            if s2 != NO_SLOT {
+                                out = mix(out, self.brick_far(s2, self.within(p, k + 1, c2)), fr)
+                            }
+                        } else {
+                            out = mix(out, dd, fr)
+                        }
+                    }
+                }
+            }
+        }
+        (got, out)
+    }
+}
+
+impl Surface for Baked {
+    /// The distance its samples hold at `p`: the store's brick's where one is asked and there
+    /// (`stored`), else its dense grid's there (`level_at`), between the eight samples round
+    /// `p`; past the last grid, that at the nearest point of its box and how far `p` is from
+    /// the box. Where two levels are blended, the coarser is read only within a few of its
+    /// voxels of the surface: farther off, the finer's distance is a step's length either way.
+    fn distance(self, p: vec3) -> f32 {
+        let dd = self.dense(p)
+        if self.sparse == 0 {
+            return dd
+        }
+        let (_, d) = self.stored(p, dd)
+        d
     }
 
     /// Its distance: a read, cheaper than a bound's test.
@@ -311,8 +527,49 @@ impl Surface for Baked {
 }
 
 impl Field<Substance> for Baked {
-    /// What its grid there holds at `p` (`level_at`), two grids' blended as their distances are.
+    /// What its samples hold at `p`: the store's brick's where one is asked and there (the
+    /// finest no finer than asked, blended toward the next coarser where both are there), else
+    /// its dense grid's (`level_at`), two grids' blended as their distances are.
     fn channels(self, p: vec3) -> Substance {
+        if self.sparse != 0 {
+            let l = self.asked(p)
+            if l < f32(SPARSE) {
+                let want = u32(max(floor(l), 0.0))
+                let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
+                var got = false
+                var flat = false
+                var out = self.stuff(p, self.level(p))
+                for step in 0..SPARSE {
+                    let k = want + step
+                    if !got && k < SPARSE {
+                        let c = brick_at(p, self.origin, self.fine, k)
+                        let slot = self.found(k, c)
+                        if slot == FLAT_SLOT {
+                            flat = true
+                        } else if slot != NO_SLOT {
+                            got = true
+                            let a = self.brick_stuff(slot, self.within(p, k, c))
+                            if step == 0 && !flat && fr > 0.0 {
+                                if k + 1 < SPARSE {
+                                    let c2 = brick_at(p, self.origin, self.fine, k + 1)
+                                    let s2 = self.found(k + 1, c2)
+                                    if s2 != NO_SLOT {
+                                        out = a.blend(self.brick_stuff(s2, self.within(p, k + 1, c2)), fr)
+                                    } else {
+                                        out = a
+                                    }
+                                } else {
+                                    out = a.blend(out, fr)
+                                }
+                            } else {
+                                out = a
+                            }
+                        }
+                    }
+                }
+                return out
+            }
+        }
         let (k, fr) = self.level_at(p)
         let a = self.stuff(p, k)
         if fr > 0.0 && k + 1 < LEVELS {
@@ -516,6 +773,10 @@ pub struct Bake {
     counts: GpuBuffer<u32>,
     reads: Vec<Pending<u32>>,
     judged_px: f32,
+    /// What a field with no store names as its store's textures (nothing reads them).
+    no_table: Texture3d<Rg32Uint>,
+    no_atlas: Texture3d<R16Float>,
+    no_stuff: Texture3d<Rgba16Float>,
     /// The last frame's picture and the counts of what changed since (`changed`).
     last: Texture<Rgba16Float>,
     last_valid: bool,
@@ -564,6 +825,9 @@ pub fn bake(side: u32) -> Bake {
         counts: buffer(JUDGED),
         reads: Vec::new(),
         judged_px: 0.0,
+        no_table: texture3d(width: 1, height: 1, depth: 1),
+        no_atlas: texture3d(width: 1, height: 1, depth: 1),
+        no_stuff: texture3d(width: 1, height: 1, depth: 1),
         last: texture(width: 1, height: 1),
         last_valid: false,
         change: buffer(CHANGED),
@@ -748,7 +1012,28 @@ impl Bake {
             eye: vec3(0.0),
             pixel: 0.0,
             bias: 0.0,
+            table: self.no_table.to_handle(),
+            atlas: self.no_atlas.to_handle(),
+            qa: self.no_stuff.to_handle(),
+            qb: self.no_stuff.to_handle(),
+            qc: self.no_stuff.to_handle(),
+            sparse: 0,
+            origin: vec3(0.0),
+            fine: 1.0,
+            ax: 1,
+            ay: 1,
+            mask: 0,
         }
+    }
+
+    /// The finest dense grid's voxel (m), the sphere that holds all matter, and whether the
+    /// dense grids are whole.
+    pub fn voxel(self) -> f32 {
+        self.voxel
+    }
+
+    pub fn held(self) -> vec4 {
+        self.held
     }
 
     /// The baked field as an eye sees it: its grid at a point chosen by the eye's pixel there

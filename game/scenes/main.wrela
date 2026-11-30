@@ -48,6 +48,7 @@ use engine::picture::screen::show
 use engine::matter::edits::{WorldEdits, edit_capsule_sub, edit_sphere_sub, edited, world_edits}
 use engine::mesh::draw::{MeshSight, MeshWorld, mesh_sight}
 use engine::march::baked::{Bake, bake}
+use engine::march::store::{Store, store}
 use engine::march::march::{MarchSight, march_sight}
 use engine::picture::eye::Eye
 use engine::matter::height::{Height, HeightSample}
@@ -129,6 +130,17 @@ pub const BAKED_AIM_Y: f32 = 0.5
 /// `BAKED_SWEEP_FRAMES` frames, as if the eye drew back, each frame's change from the last
 /// counted (`Bake::changed`) over the pixels within grid `BAKED_SWEEP_FROM`'s reach.
 pub const BAKED_LOD: u32 = 0
+/// With `BAKED`: the store (`engine::march::store`): under the dense grids, bricks of samples
+/// kept where the eye sees a surface, at the fineness its pixel asks, baked as they are asked
+/// for. `STORE` is the atlas's depth in bricks (0: no store; its width and height are 64), and
+/// `STORE_BIAS` is added to the level a pixel asks (-1: a voxel half a pixel to a pixel).
+pub const STORE: u32 = 0
+pub const STORE_BIAS: f32 = 0.0
+/// The bricks the store takes a frame at the most, and the frames the scene stands at its first
+/// view while the store fills before its frames are counted (a walk is then measured from a
+/// store that holds its first view).
+pub const STORE_JOBS: u32 = 1024
+pub const STORE_WARM: u32 = 0
 pub const BAKED_SWEEP_FRAMES: u32 = 0
 pub const BAKED_SWEEP_FROM: f32 = 1.0
 pub const BAKED_SWEEP_TO: f32 = 4.0
@@ -315,6 +327,9 @@ pub struct Program {
     /// to (`BAKED_JUDGE`).
     bake: Bake,
     march2: MarchSight,
+    /// The store's bricks (`STORE`), and the frames it has filled at the first view.
+    store: Store,
+    warmed: u32,
     judging: Judging<SHOW>,
     walk: Move,
     rig: Rig,
@@ -350,6 +365,8 @@ pub fn init() -> Program {
         march: marched_sight(),
         bake: baked_sight(),
         march2: marched_sight(),
+        store: stored_sight(),
+        warmed: 0,
         judging: judging::<SHOW>(
             reference(looks: LOOKS, rays: RAYS, bounces: 0, light: if SKY_HIDDEN { WHOLE } else {
                 SIMPLE
@@ -720,7 +737,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         if MARCH && BAKED > 0 && BAKED_MOVERS {
             // The still things as samples, the moving ones as their fields beside them.
             let still = one(arena_courtyard()).and(one(arena_pillars())).and(one(arena_brazier_stands()))
-            if !baked_ready(mut p, still, arena_eye.toward) {
+            if !baked_ready(mut p, engine::matter::matter::matter(still.field()), arena_eye.toward) {
                 return
             }
             let beside = one(p.bake.field())
@@ -881,7 +898,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                     along += f
                 }
             }
-            if !baked_ready(mut p, world, eye.at + dir * along) {
+            if !baked_ready(mut p, m0, eye.at + dir * along) {
                 return
             }
             if BAKED_SWEEP_FRAMES > 0 {
@@ -1100,6 +1117,13 @@ fn baked_sight() -> Bake {
     b
 }
 
+/// The store of `STORE`'s size, taking `STORE_JOBS` bricks a frame.
+fn stored_sight() -> Store {
+    var s = store(if STORE > 0 { 64 } else { 1 }, if STORE > 0 { 64 } else { 1 }, if STORE > 0 { STORE } else { 1 })
+    s.paced(STORE_JOBS)
+    s
+}
+
 /// The marcher, taking the plan's steps to `MARCH_STEP`.
 fn marched_sight() -> MarchSight {
     var m = march_sight()
@@ -1124,7 +1148,27 @@ fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engi
         return
     }
     if BAKED > 0 {
-        if !baked_ready(mut p, world, eye.toward) {
+        let m = engine::matter::matter::matter(world.field())
+        if !baked_ready(mut p, m, eye.toward) {
+            return
+        }
+        if STORE > 0 {
+            // The store's bricks under the dense grids, then the store's frame: what this
+            // frame saw, and the bricks it asks for baked for the next.
+            let v = engine::picture::eye::view(eye, width, height)
+            let stored = p.store.seen(p.bake.field(), eye.at, v.pixel(), STORE_BIAS)
+            if p.warmed < STORE_WARM {
+                // The store fills at the first view: the frame isn't counted.
+                p.warmed += 1
+                p.frames -= 1
+                p.march.draw(one(stored), sky, look, eye, width, height)
+                p.march.show()
+                p.store.tend(m, v, STORE_BIAS, p.march.drawn.place, 0)
+                return
+            }
+            marched_now(mut p, one(stored), sky, look, eye, width, height)
+            p.store.tend(m, v, STORE_BIAS, p.march.drawn.place, p.frames)
+            p.store.said()
             return
         }
         marched_now(mut p, one(p.bake.field()), sky, look, eye, width, height)
@@ -1136,8 +1180,8 @@ fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engi
 /// A frame's share of the bake of `world` about `focus` (`BAKED`: the first call's world and
 /// focus are the bake's). False while it goes on: the frame then draws nothing and isn't
 /// counted, so the scene's time and its eye stand until the samples are whole.
-fn baked_ready<W: engine::matter::world::World>(p: mut Program, world: W, focus: vec3) -> bool {
-    if p.bake.step(matter(world.field()), focus) {
+fn baked_ready<M: Field<engine::matter::substance::Substance>>(p: mut Program, m: engine::matter::matter::Matter<M>, focus: vec3) -> bool {
+    if p.bake.step(m, focus) {
         return true
     }
     p.frames -= 1
@@ -1175,7 +1219,7 @@ fn marched_crowd<W: engine::matter::world::World, P: Field<engine::matter::subst
 ) {
     if BAKED > 0 {
         // The world as samples; the crowd as its fields beside them, or left out.
-        if !baked_ready(mut p, world, eye.toward) {
+        if !baked_ready(mut p, engine::matter::matter::matter(world.field()), eye.toward) {
             return
         }
         if p.frames == MARCH_COUNT {

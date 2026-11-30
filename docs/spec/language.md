@@ -2338,7 +2338,7 @@ A kernel's `mut` parameters must be safe for its invocations to share, so each i
 - **`Texels<F>`:** each invocation writes only its own texel, at its `GlobalId`'s x and y, with `out.store(id, value)`. The value is of the format's texel type.
   - CPU code passes `mut tex` of a `Texture<F>` made by `writable_texture`. Kernels and passes may write that texture, and shaders may also read it.
   - Only a kernel takes a `Texels<F>` (E0602 elsewhere).
-- **`Texels3d<F>`:** the same as `Texels<F>`, for a `Texture3d<F>`, at the `GlobalId`'s x, y and z.
+- **`Texels3d<F>`:** the same as `Texels<F>`, for a `Texture3d<F>`, at the `GlobalId`'s x, y and z. `out.store_at(x, y, z, value)` writes a texel that is not the invocation's own, where only the dispatch's data says which texels are written (the slots of an atlas a buffer names): no two invocations of a dispatch may write one texel, and the kernel keeps them apart.
 
 ### 18.5 Workgroup memory
 
