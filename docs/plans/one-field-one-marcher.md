@@ -875,15 +875,22 @@ What was found on the way:
 
 What the counts say is next, in this order:
 
-1. **A ray says how near the surface is.** The marcher knows a ray's last distance. A read that
-   is given it asks one level (the one whose brick is that wide) in place of a search: a change
-   to `std::field::Surface` (a distance asked with what the asker knows) and to the marcher's
-   loop. Predicted: the passes' sum from 22.6 to about 16 at the tour's frame 2.
-2. **One filtered sample a read** (phase B's change to the compiler): eight loads become one.
-3. **A kind's bricks from the kind's own field** (phase B): a substance then asks one kind, not
+1. **One filtered sample a read** (phase B's change to the compiler): eight loads become one.
+2. **A kind's bricks from the kind's own field** (phase B): a substance then asks one kind, not
    the union, so a brick costs about half, and its flat test is a proof.
-4. If the span is still over: the owner's decision on section 6's first held-back method (each
-   brick's box drawn by the rasterizer, so an eye's ray starts in its brick and searches nothing).
+3. **The owner's decision on section 6's first held-back method**: each brick's box drawn by the
+   rasterizer, so an eye's ray starts in its brick and searches nothing. The counts point here:
+   the search is half of a ray's cost, and the one way tried to take it out of the read did not
+   hold the judge.
+
+Tried after the list was first written, and not kept: **a ray telling the field how near the
+surface is** (a `Surface::distance_near` given the ray's last distance and step, so a read asks
+the one level whose brick is that wide, and one coarser, in place of the search). Predicted:
+the passes' sum from 22.6 to about 16 at the tour's frame 2. Measured: 19.6, 25.0 and 27.7 at
+the three frames (the eye's rays 5.5, 8.1 and 9.6), and the judge no longer held: 6.9% of the
+hits over half a pixel off the field's surface (13,935 pixels over 2), the colours over 8/255
+apart at 13.5%. A read that asks one level meets a coarser brick or the dense grids near the
+surface more often than the search did, and a hit is taken there.
 
 **Phase B: samples as a leaf of a field's tree.** Each kind has its bricks in its own frame and
 is placed by a transform. A read is one filtered sample (a change to the compiler: a texture's
