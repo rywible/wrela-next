@@ -34,8 +34,11 @@ use picture::eye::View
 use std::collections::Vec
 use std::field::Field
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Texels3d, Texture,
-    Texture3d, buffer, dispatch, kernel_work, label, limits, read, texture3d, write,
+    Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DrawArgs, Filter, Flat,
+    GlobalId, GpuBuffer, Slots, append_buffer,
+    InstanceIndex, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texels3d, Texture, Texture3d,
+    VertexIndex, WithDepthBehind, begin_pass_with_depth, buffer, depth_texture, discard, dispatch, draw,
+    kernel_work, label, limits, read, sampler, texture3d, write,
 }
 use std::io::{Pending, print}
 
@@ -326,6 +329,7 @@ fn store_take(
     probes: [u32],
     tints: [u32],
     used: mut Atomics<u32>,
+    parts: mut Atomics<u32>,
     keys: mut Atomics<u32>,
     jobs: mut Atomics<u32>,
     state: mut Atomics<u32>,
@@ -395,6 +399,7 @@ fn store_take(
         return
     }
     used.store(slot, frame)
+    parts.store(slot, 0)
     jobs.store(o + 2, slot)
     jobs.store(o + 3, keys.load(slot * 2))
     jobs.store(o + 4, keys.load(slot * 2 + 1))
@@ -547,6 +552,300 @@ fn store_stuff<M: Field<Substance>>(
     c.store_at(at.x, at.y, at.z, vec4(sub.ior, sub.transmission, sub.subsurface, sub.coat))
 }
 
+// ---- The bricks' boxes: an eye's ray starts in its brick ---------------------------------------
+//
+// A step of a ray through the store's field asks the index where it stands, and near a surface
+// it searches the levels (docs/plans/one-field-one-marcher.md, section 16: half of a ray's
+// cost). The rasterizer answers that for the eye's rays: each brick's box is drawn, and a pixel
+// the box covers marches that brick alone, from where its ray enters the box to where it
+// leaves, with one filtered sample a step. The nearest hit a pixel stays (the depth test). A
+// brick's pixel is kept only where the brick is the finest with samples that the eye's pixel
+// asks no finer than, as the marcher's own read chooses (`Baked::distance`).
+
+/// How near the eye a surface may be (m): what a pixel's depth is counted from (reversed: 1 at
+/// `NEAR`, toward 0 far off).
+const NEAR: f32 = 0.001
+
+/// A box's 12 triangles, outward and counter-clockwise, as corners `k = x | (y << 1) | (z << 2)`,
+/// a face (2 triangles) at a time: -Z, +Z, -X, +X, -Y, +Y.
+const BOX_CORNERS: [u32; 36] = [
+    0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6,
+    7, 2, 7, 3,
+]
+
+/// A point of the world in the eye's clip space (its depth reversed, `NEAR` over how far along
+/// the eye's way it is; no far plane).
+fn clip_of(v: View, wp: vec3) -> ClipPosition {
+    let rel = wp - v.at
+    let x = dot(rel, v.right)
+    let y = dot(rel, v.up)
+    let z = dot(rel, v.forward)
+    let aspect = v.size.y / max(v.size.x, 1.0)
+    let jx = 2.0 * v.jitter.x / max(v.size.x, 1.0)
+    let jy = 2.0 * v.jitter.y / max(v.size.y, 1.0)
+    ClipPosition { position: vec4(x * v.focal * aspect - z * jx, y * v.focal + z * jy, NEAR, z) }
+}
+
+/// What a brick's box hands its pixels: where on the box the pixel's ray enters (`wp`), the
+/// brick's low corner and side (m), and the brick's slot, its level and which of its parts hold
+/// surface.
+struct BoxVary: Copy {
+    clip: ClipPosition,
+    wp: vec3,
+    lo_side: Flat<vec4>,
+    brick: Flat<vec3u>,
+}
+
+/// The part of a brick its surface is in, as shares of its side (a low corner and a high one,
+/// each 0, a half or 1 an axis): the box round the parts that hold surface (`held`: bit
+/// `x | y << 1 | z << 2` a part). What is drawn and marched of a brick: the rest of it has no
+/// surface within a voxel.
+fn held_box(held: u32) -> (vec3, vec3) {
+    // (The parts with a low half along an axis are those whose bit of that axis is 0.)
+    let low_x = held & 85
+    let low_y = held & 51
+    let low_z = held & 15
+    (
+        vec3(if low_x != 0 { 0.0 } else { 0.5 }, if low_y != 0 { 0.0 } else { 0.5 }, if low_z != 0 { 0.0 } else { 0.5 }),
+        vec3(if held & 170 != 0 { 1.0 } else { 0.5 }, if held & 204 != 0 { 1.0 } else { 0.5 }, if held & 240 != 0 { 1.0 } else { 0.5 }),
+    )
+}
+
+/// Which of a job's brick's eight parts (its halves along each axis: bit `x | y << 1 | z << 2`)
+/// hold surface, from its samples as baked: a part some sample of which is within a voxel of the
+/// surface. Into `parts` at the brick's slot.
+@compute(64)
+fn store_parts(jobs: [u32], most: u32, ax: u32, ay: u32, atlas: Texture3d<R16Float>, fine: f32, parts: mut Atomics<u32>, id: GlobalId) {
+    // (An invocation a part of a job: a GPU is fast across invocations.)
+    let j = id.x / 8
+    let part = id.x % 8
+    if j >= most {
+        return
+    }
+    let o = j * JOB_WORDS
+    if jobs[o] == 0 || jobs[o + 2] == FLAT_SLOT {
+        return
+    }
+    let slot = jobs[o + 2]
+    let voxel = fine * f32(1 << ((jobs[o] - 1) >> 28))
+    let s = vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay)) * TEX
+    let half = BRICK / 2
+    let lo = s + vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
+    var near: f32 = 1.0e30
+    for t in 0..((half + 1) * (half + 1) * (half + 1)) {
+        let l = vec3u(t % (half + 1), (t / (half + 1)) % (half + 1), t / ((half + 1) * (half + 1)))
+        near = min(near, abs(atlas.load(lo.x + l.x, lo.y + l.y, lo.z + l.z)))
+    }
+    if near <= voxel {
+        let _ = parts.or(slot, 1 << part)
+    }
+}
+
+/// The bricks whose boxes a frame draws, listed (`id.x` a slot): a slot with a brick whose box
+/// may be in view, no more than a level finer than the eye's pixel asks at its middle, and,
+/// where the pixel asks finer than it, not wholly answered by finer bricks: one of its parts
+/// that hold surface (`parts`) has no finer brick with samples (it is late, or flat). A brick
+/// left out is one every pixel of whose box a finer brick answers. (No brick is listed by what
+/// a frame before showed: a brick that fell out of such a list would never be seen again.)
+@compute(64)
+fn box_listed(
+    keys: [u32],
+    parts: [u32],
+    index: [u32],
+    mask: u32,
+    slots: u32,
+    v: View,
+    origin: vec3,
+    fine: f32,
+    bias: f32,
+    list: mut Append<u32>,
+    id: GlobalId,
+) {
+    if id.x >= slots {
+        return
+    }
+    let w = keys[id.x * 2]
+    if w == 0 {
+        return
+    }
+    let key = w - 1
+    let k = key >> 28
+    let c = vec3u((key >> 14) & 16383, key & 16383, keys[id.x * 2 + 1])
+    let side = fine * f32(BRICK << k)
+    let centre = origin + (vec3(c) + vec3(0.5)) * side
+    let rel = centre - v.at
+    let asked = log2(max(length(rel) * v.pixel(), 1.0e-9) / fine) + bias
+    // (A pixel of its box may ask a level finer than its middle does, and no more.)
+    if f32(k) + 1.0 < floor(asked) || parts[id.x] == 0 {
+        return
+    }
+    // In view: its middle no farther outside the view's four sides than its half diagonal.
+    let r = 0.8661 * side
+    let z = dot(rel, v.forward)
+    let fx = v.focal * v.size.y / max(v.size.x, 1.0)
+    if z < -r || abs(dot(rel, v.right)) * fx > z + r * (fx + 1.0) || abs(dot(rel, v.up)) * v.focal > z + r * (v.focal + 1.0) {
+        return
+    }
+    if k > 0 && asked < f32(k) {
+        var whole = true
+        let held = parts[id.x]
+        for part in 0..8 {
+            if whole && (held >> part) & 1 == 1 {
+                let s = found_in(index, mask, k - 1, c * 2 + vec3u(part & 1, (part >> 1) & 1, (part >> 2) & 1))
+                if s == NO_SLOT || s == FLAT_SLOT {
+                    whole = false
+                }
+            }
+        }
+        if whole {
+            return
+        }
+    }
+    let _ = list.push(id.x)
+}
+
+/// The one draw of the listed bricks' boxes: 36 vertices a box, `count[0]` boxes. (Drawn in
+/// lists by distance, the nearest first, the pass took 5.83 ms where 5.88: a pixel does not
+/// drop a box behind a surface already drawn before it marches it, and the lists went.)
+@compute(1)
+fn box_draws(count: [u32], args: mut Slots<DrawArgs>, id: GlobalId) {
+    args[id] = DrawArgs { vertices: 36, instances: count[0], first_vertex: 0, first_instance: 0 }
+}
+
+/// A vertex of listed brick `ii`'s box (36 a box, no culling: a face turned from the eye is
+/// folded to nothing, so a pixel is drawn once, from the box's near side; with the eye in the
+/// box every face is kept and set at the near plane).
+@vertex
+fn box_vs(list: [u32], keys: [u32], parts: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
+    let slot = list[ii.index]
+    let key = keys[slot * 2] - 1
+    let k = key >> 28
+    let side = fine * f32(BRICK << k)
+    let lo = origin + vec3(f32((key >> 14) & 16383), f32(key & 16383), f32(keys[slot * 2 + 1])) * side
+    // The box drawn: the part of the brick its surface is in.
+    let (a, b) = held_box(parts[slot])
+    let blo = lo + a * side
+    let bhi = lo + b * side
+    let centre = 0.5 * (blo + bhi)
+    let half = 0.5 * (bhi - blo)
+    let c = BOX_CORNERS[vi.index]
+    let face = vi.index / 6
+    let axis = face / 2
+    let sign = if (face & 1) == 1 { 1.0 } else { -1.0 }
+    let n = vec3(if axis == 1 { sign } else { 0.0 }, if axis == 2 { sign } else { 0.0 }, if axis == 0 { sign } else { 0.0 })
+    let wp = mix(blo, bhi, vec3(f32(c & 1), f32((c >> 1) & 1), f32((c >> 2) & 1)))
+    let from = abs(v.at - centre) - half
+    let inside = max(from.x, max(from.y, from.z)) < 2.0 * NEAR
+    var clip = clip_of(v, wp)
+    if inside {
+        clip.position.z = clip.position.w
+    } else if dot(n, v.at - (centre + n * half)) <= 0.0 {
+        clip.position = vec4(0.0, 0.0, 0.0, 1.0)
+    }
+    BoxVary { clip: clip, wp: wp, lo_side: Flat { value: vec4(lo, side) }, brick: Flat { value: vec3u(slot, k, parts[slot]) } }
+}
+
+/// The steps a pixel's ray takes through one brick at the most.
+const BOX_STEPS: u32 = 24
+
+/// A pixel of a brick's box: its ray marched through the brick's samples alone, from where it
+/// enters the box to where it leaves, a filtered sample a step, to within half its footprint of
+/// the surface. Where it meets none, or the brick is not the one the marcher's read would
+/// choose there (a finer brick with samples is there that the pixel asks no finer than, or the
+/// pixel asks coarser), nothing is drawn. Else the surface's facing (its slope over four
+/// samples half a voxel off) and how far along the ray it is, as the marcher's surfaces are
+/// (`Picture::place`), and its depth.
+@fragment
+fn box_fs(
+    vary: BoxVary,
+    v: View,
+    origin: vec3,
+    fine: f32,
+    bias: f32,
+    mask: u32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    kept: [u32],
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> WithDepthBehind<vec4> {
+    let lo = vary.lo_side.value.xyz
+    let side = vary.lo_side.value.w
+    let slot = vary.brick.value.x
+    let k = vary.brick.value.y
+    let voxel = side / f32(BRICK)
+    let rel = vary.wp - v.at
+    let d = rel / max(length(rel), 1.0e-9)
+    // Where the ray is in the box drawn: the part of the brick its surface is in.
+    let (ha, hb) = held_box(vary.brick.value.z)
+    let inv = vec3(1.0) / d
+    let a = (lo + ha * side - v.at) * inv
+    let b = (lo + hb * side - v.at) * inv
+    let t_in = max(max(min(a.x, b.x), min(a.y, b.y)), max(min(a.z, b.z), 0.0))
+    let t_out = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z))
+    // The brick's samples' place in the atlas: sample (i, j, k) at texel (s + (i, j, k)), read
+    // between by its middle.
+    let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
+    let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+    var t = t_in
+    var hit = false
+    for _i in 0..BOX_STEPS {
+        if !hit && t <= t_out {
+            let q = clamp((v.at + d * t - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
+            let f = atlas.sample_level(smp, (s0 + q) / dims)
+            if f < 0.5 * v.pixel() * t {
+                hit = true
+            } else {
+                t += f
+            }
+        }
+    }
+    if !hit {
+        discard()
+    }
+    let p = v.at + d * t
+    // The brick the marcher's read would choose here: the finest with samples no finer than
+    // the pixel asks. A flat brick between says the same plane holds: this one stands for it.
+    let l = log2(max(t * v.pixel(), 1.0e-9) / fine) + bias
+    let want = u32(clamp(floor(l), 0.0, f32(SPARSE - 1)))
+    if k < want {
+        discard()
+    }
+    var stands = true
+    var open = true
+    for j in 0..SPARSE {
+        // (From this brick's level down to the level asked.)
+        let at = k - min(j + 1, k)
+        if open && j < k && at >= want {
+            let sl = found_in(kept, mask, at, brick_at(p, origin, fine, at))
+            if sl == FLAT_SLOT {
+                open = false
+            } else if sl != NO_SLOT {
+                stands = false
+                open = false
+            }
+        }
+    }
+    if !stands {
+        discard()
+    }
+    let q = clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
+    // (Its four samples no farther off than the brick's nearest side, so none is held at a
+    // side and the slope is the samples' own there.)
+    let room = min(q, vec3(f32(BRICK)) - q)
+    let h = clamp(min(room.x, min(room.y, room.z)), 0.05, 0.5)
+    var g = vec3(0.0)
+    for c in 0..4 {
+        let e = vec3(if c == 0 || c == 3 { 1.0 } else { -1.0 }, if c >= 2 { 1.0 } else { -1.0 }, if c == 1 || c == 3 { 1.0 } else { -1.0 })
+        let at = clamp(q + e * h, vec3(0.0), vec3(f32(BRICK)))
+        let fs = atlas.sample_level(smp, (s0 + at) / dims)
+        g = g + e * fs
+    }
+    let n = if dot(g, g) > 1.0e-20 { normalize(g) } else { -d }
+    WithDepthBehind { color: vec4(n, t), depth: NEAR / max(t * dot(d, v.forward), NEAR) }
+}
+
 /// The store: its atlases, its index (kept, and as the marcher reads it), and a frame's lists.
 pub struct Store {
     /// The atlas in bricks, its slots, and the index's buckets.
@@ -565,6 +864,9 @@ pub struct Store {
     /// frame; the place round the atlas and the jobs taken; a frame's counts.
     keys: GpuBuffer<u32>,
     used: GpuBuffer<u32>,
+    /// Which of each slot's brick's eight parts hold surface (`store_parts`): what the boxes
+    /// drawn are chosen by.
+    parts: GpuBuffer<u32>,
     asks: GpuBuffer<u32>,
     jobs: GpuBuffer<u32>,
     probes: GpuBuffer<u32>,
@@ -580,6 +882,12 @@ pub struct Store {
     frame: u32,
     /// The bricks a frame takes at the most (`JOBS` or fewer: `Store::paced`).
     most: u32,
+    /// The boxes' depth (`boxed`), and how the atlas is read between its samples.
+    depth: DepthTexture,
+    smp: Sampler,
+    /// The bricks a frame's boxes are drawn of (`box_listed`), and their draw's arguments.
+    listed: AppendBuffer<u32>,
+    box_args: GpuBuffer<DrawArgs>,
     /// The counts read back, the frame each is of, and how many are said.
     reads: Vec<Pending<u32>>,
     read_frames: Vec<u32>,
@@ -621,6 +929,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         kept: buffer(buckets * WAYS * 2),
         keys: buffer(slots * 2),
         used: buffer(slots),
+        parts: buffer(slots),
         asks: buffer(ASKS * ASK_WORDS),
         jobs: buffer(JOBS * JOB_WORDS),
         probes: buffer(JOBS * PROBES),
@@ -634,6 +943,10 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         begun: false,
         frame: 1000,
         most: JOBS,
+        depth: depth_texture(width: 1, height: 1),
+        smp: sampler(filter: Filter::Linear, address: Address::Clamp),
+        listed: append_buffer(slots),
+        box_args: buffer(1),
         reads: Vec::new(),
         read_frames: Vec::new(),
         said: 0,
@@ -686,6 +999,36 @@ impl Store {
         b
     }
 
+    /// The store's bricks' boxes drawn into a frame's surfaces (`place`, cleared: the frame's
+    /// first surfaces) through `v`: a pixel a brick's box covers takes the brick's surface where
+    /// the brick is the one the marcher's read would choose (`box_fs`), the nearest of them.
+    /// The pixels left with none are the marcher's to march (`MarchSight::over`). `bias` as
+    /// `seen`'s.
+    pub fn boxed(mut self, v: View, bias: f32, place: mut Texture<Rgba32Float>) {
+        let w = u32(v.size.x)
+        let h = u32(v.size.y)
+        if self.depth.width() != w || self.depth.height() != h {
+            self.depth = depth_texture(width: w, height: h)
+        }
+        label("store_boxes")
+        self.listed.clear()
+        dispatch(
+            box_listed.bind(keys: self.keys.items(), parts: self.parts.items(), index: self.kept.items(), mask: self.buckets - 1, slots: self.slots, v: v, origin: self.origin, fine: self.fine, bias: bias, list: mut self.listed),
+            over: self.slots,
+        )
+        dispatch(box_draws.bind(count: self.listed.count(), args: mut self.box_args), groups: 1)
+        let pass = begin_pass_with_depth(mut place, mut self.depth, clear: vec4(0.0), keep: false, clear_depth: 0.0)
+        draw(
+            pass,
+            box_vs.bind(list: self.listed.items(), keys: self.keys.items(), parts: self.parts.items(), v: v, origin: self.origin, fine: self.fine),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), atlas: self.atlas, smp: self.smp),
+            indirect: self.box_args.at(0),
+            cull: Cull::None,
+            depth: Depth { compare: Compare::Greater, write: true },
+        )
+        pass.end()
+    }
+
     /// A frame of the store, after the marcher drew `place` through `v` from `Store::seen`'s
     /// field with this `bias`: what the frame saw, the bricks it asks for taken and baked from
     /// `m` (the field the dense grids were baked from), and the index made for the next frame.
@@ -722,7 +1065,7 @@ impl Store {
             dispatch(store_tint.bind(m: m, origin: self.origin, fine: self.fine, first: pfirst, count: c, jobs: self.jobs.items(), tints: mut self.tints), over: c * TINTS)
             pfirst += nper
         }
-        dispatch(store_take.bind(fine: self.fine, frame: self.frame, slots: self.slots, most: self.most, probes: self.probes.items(), tints: self.tints.items(), used: mut self.used, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: self.most)
+        dispatch(store_take.bind(fine: self.fine, frame: self.frame, slots: self.slots, most: self.most, probes: self.probes.items(), tints: self.tints.items(), used: mut self.used, parts: mut self.parts, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: self.most)
         dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: JOBS)
         dispatch(store_put.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index, counts: mut self.counts), over: JOBS)
         label("store_bake")
@@ -734,6 +1077,7 @@ impl Store {
             dispatch(store_far.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: first, jobs: self.jobs.items(), out: mut self.atlas), over: min(per, self.most - first) * n)
             first += per
         }
+        dispatch(store_parts.bind(jobs: self.jobs.items(), most: self.most, ax: self.ax, ay: self.ay, atlas: self.atlas, fine: self.fine, parts: mut self.parts), over: self.most * 8)
         let sn = STUFF_TEX * STUFF_TEX * STUFF_TEX
         let sw = kernel_work(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: 0, jobs: self.jobs.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
         let sper = clamp(u32(step / ((f32(sw) + 200.0) * f32(sn))), 1, JOBS)

@@ -33,7 +33,7 @@ use picture::screen::cover
 use std::collections::Vec
 use std::field::{Field, Held, Sphere, With, held}
 use std::gpu::{
-    AppendBuffer, Append, Atomics, ClipPosition, Cull, DrawArgs, FragCoord, GlobalId, GpuBuffer, GpuSpan, InstanceIndex, LocalId,
+    AppendBuffer, Append, Atomics, ClipPosition, Cull, DrawArgs, FragCoord, GlobalId, GpuBuffer, GpuSpan, InstanceIndex, LocalId, discard,
     SharedAtomics, Slots, VertexIndex, WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
     subgroup_exclusive_add, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass, buffer,
     dispatch, draw, features, label, limits, read, texture, write,
@@ -58,6 +58,10 @@ pub const HIT: u32 = 1
 pub const MISSED: u32 = 2
 /// The surface faces away from the sun, or there is no surface: nothing marched.
 pub const UNASKED: u32 = 3
+
+/// A ray's reach (its state's `z`) where its surface was drawn before its first round by another
+/// way and nothing of it is marched (`MarchSight::over`).
+const MET: f32 = -1.0
 
 /// What a ray's state (`MARCHING`...) says it is, its steps, and whether it has stopped taking
 /// longer steps (`plain`: one failed, so it is near what it nearly met).
@@ -375,7 +379,15 @@ fn eye_round<M: Field<Substance>, P: Field<Substance>>(
                 // From where its tile's coarse ray proved the tile's cone clear (`coarse_round`).
                 t0 = max(t0, coarse.load(u32(pixel.position.x) / TILE, u32(pixel.position.y) / TILE).x)
             }
-            if again != 0 {
+            if again == 2 {
+                // Its surface is drawn already (`MarchSight::over`: a store's brick's): nothing
+                // is marched, and the surfaces' pass leaves what is there (`MET`).
+                let met = last.load(u32(pixel.position.x), u32(pixel.position.y)).w
+                if met > 0.0 {
+                    return state(met, 0, HIT, false, MET, 1.0)
+                }
+            }
+            if again == 1 {
                 // The same ray as the last frame's, through a world whose unchanged things are
                 // the same: clear as far as it was then (its hit, or its end), less where it
                 // enters what changed (`spheres`: each changed thing's bound, then and now).
@@ -521,6 +533,10 @@ fn tile_quad(tiles: [u32], inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -
 @fragment
 fn surfaced<M: Field<Substance>, P: Field<Substance>>(pixel: FragCoord, w: Asked<M, P>, v: View, eye: Texture<Rgba32Float>, crowded: const bool) -> vec4 {
     let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
+    if what_of(s) == HIT && s.z == MET {
+        // Drawn already, by another way (`MarchSight::over`): it stands.
+        discard()
+    }
     if what_of(s) == MISSED {
         return vec4(0.0)
     }
@@ -849,6 +865,12 @@ pub struct MarchSight {
     sky_held: bool,
     /// The most steps a round is (`rounds_of`; 256: as many as a lane may do).
     round_most: u32,
+    /// The stages a draw does (`only`): 1 the eye's rays and their surfaces, 2 the sun's rays,
+    /// the light and what follows; and which of its two states the eye's last round wrote.
+    stages: u32,
+    eye_last_a: bool,
+    /// Whether `drawn.place` holds surfaces drawn already this frame, which stand (`over`).
+    over_met: bool,
     /// The crowd's grid (`crowd_celled`), the cells of a counted frame that hold more things
     /// than they list, their read, and how many cells that frame's grid had.
     cell_short: GpuBuffer<u32>,
@@ -912,6 +934,9 @@ pub fn march_sight() -> MarchSight {
         probe: buffer(64),
         sky_held: false,
         round_most: 256,
+        stages: 3,
+        eye_last_a: true,
+        over_met: false,
         cell_short: buffer(1),
         cell_reads: Vec::new(),
         cell_total: 0,
@@ -1024,6 +1049,27 @@ impl MarchSight {
         self.sky_held = true
     }
 
+    /// Draws only some of a frame's stages from now on: 1 the eye's rays and where they met
+    /// matter (`drawn.place`), 2 the sun's rays from those places, the light and what follows, 3
+    /// both. So a frame's surfaces can be drawn from one world, changed by another way to
+    /// draw (a store's bricks, `store::Store::boxed`), and lit from another world.
+    pub fn only(mut self, stages: u32) {
+        self.stages = stages & 3
+    }
+
+    /// Sizes what it draws into for a picture `width` x `height` (as a draw does first), so
+    /// another way to draw can fill `drawn.place` before its own stages.
+    pub fn size(mut self, width: u32, height: u32) {
+        self.sized(max(width / self.scale, 1), max(height / self.scale, 1))
+    }
+
+    /// Says whether `drawn.place` holds surfaces already drawn this frame by another way (a
+    /// store's bricks' boxes): a pixel that has one (its distance along its ray over 0) marches
+    /// no ray of the eye's and keeps it, and only the pixels with none are marched.
+    pub fn over(mut self, met: bool) {
+        self.over_met = met
+    }
+
     /// Holds a round to `most` steps (256, 128, 64, 32, 16 or 8). A round's draws are cut by
     /// what every ray taking every step would cost, and most rays stop within a few: a short
     /// first round is few draws, and the rounds after it draw only the tiles still marching.
@@ -1085,7 +1131,11 @@ impl MarchSight {
         let width = max(screen_w / self.scale, 1)
         let height = max(screen_h / self.scale, 1)
         self.sized(width, height)
-        self.frames += 1
+        let eye_stage = self.stages & 1 != 0
+        let light_stage = self.stages & 2 != 0
+        if eye_stage {
+            self.frames += 1
+        }
         self.sky.sync(sky)
         let m = matter(world.field())
         let v = if self.scale > 1 { view(eye, width, height).moved(jitter_of(self.frames)) } else {
@@ -1183,7 +1233,7 @@ impl MarchSight {
         if n_spheres > 0 && same {
             self.spheres = buffer_of(changed)
         }
-        let again: u32 = if same { 1 } else { 0 }
+        let again: u32 = if self.over_met { 2 } else if same { 1 } else { 0 }
         self.last_things = take now
         self.last_view = v
         self.last_valid = true
@@ -1191,7 +1241,7 @@ impl MarchSight {
         let coarsened = if self.plan_step >= 4 { 1 } else { 0 }
         let cw = (width + TILE - 1) / TILE
         let ch = (height + TILE - 1) / TILE
-        if coarsened != 0 {
+        if coarsened != 0 && eye_stage {
             label("march_coarse")
             let cb = bands(cw, ch, steps, step)
             var c_into_a = true
@@ -1219,7 +1269,7 @@ impl MarchSight {
         let listing = self.plan_step >= 5
         let slices = b
         let per = (cw * ch + slices - 1) / slices
-        if listing {
+        if listing && eye_stage {
             let pass = begin_pass(mut self.state_a, keep: false)
             banded_eye(pass, w, v, self.state_b, self.coarse_a, coarsened, self.drawn.place, again, self.spheres.items(), n_spheres, 0, steps, b, width, height, n > 0)
             pass.end()
@@ -1237,7 +1287,7 @@ impl MarchSight {
             }
             into_a = eye_rounds % 2 == 0
         }
-        for r in 0..(if listing { 0 } else { eye_rounds }) {
+        for r in 0..(if listing || !eye_stage { 0 } else { eye_rounds }) {
             if into_a {
                 let pass = begin_pass(mut self.state_a, keep: false)
                 banded_eye(pass, w, v, self.state_b, self.coarse_a, coarsened, self.drawn.place, again, self.spheres.items(), n_spheres, r, steps, b, width, height, n > 0)
@@ -1249,11 +1299,16 @@ impl MarchSight {
             }
             into_a = !into_a
         }
-        let eye_last_a = !into_a
+        if eye_stage {
+            self.eye_last_a = !into_a
+        }
+        let eye_last_a = self.eye_last_a
+        // (The surfaces and what follows them, by stage: `only`. Their lines stand as they stood.)
+        if eye_stage {
         // Where each ray met matter.
         label("march_surface")
         let sb = bands_of(width, height, self.surface_work)
-        let sp = begin_pass(mut self.drawn.place, keep: false)
+        let sp = begin_pass(mut self.drawn.place, keep: self.over_met)
         if eye_last_a {
             if n > 0 {
                 for k in 0..band_count(sb, height) {
@@ -1280,11 +1335,13 @@ impl MarchSight {
             }
         }
         sp.end()
+        }
+        if light_stage {
         // The rays toward the sun.
         label("march_sun")
         let star = sky.sun()
         let tan = tan(star.size)
-        let sun_again: u32 = if again != 0 && self.last_sun_way == star.way { 1 } else { 0 }
+        let sun_again: u32 = if again == 1 && self.last_sun_way == star.way { 1 } else { 0 }
         self.last_sun_way = star.way
         let sun_rounds = rounds(SUN_STEPS, steps)
         var sun_into_a = true
@@ -1387,6 +1444,7 @@ impl MarchSight {
             }
             self.reads.push(read(self.counts.items()))
             self.asked_at = self.frames
+        }
         }
         self.said_counts()
         if self.cell_reads.len() > 0 {

@@ -143,6 +143,10 @@ pub const STORE_BIAS: f32 = 0.0
 /// store that holds its first view).
 pub const STORE_JOBS: u32 = 1024
 pub const STORE_WARM: u32 = 0
+/// Whether the eye's rays are answered by the store's bricks' boxes, drawn by the rasterizer
+/// over the dense grids' surfaces (`Store::boxed`), where otherwise the marcher's rays read the
+/// store a step at a time.
+pub const STORE_BOXES: bool = false
 pub const BAKED_SWEEP_FRAMES: u32 = 0
 pub const BAKED_SWEEP_FROM: f32 = 1.0
 pub const BAKED_SWEEP_TO: f32 = 4.0
@@ -929,7 +933,11 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             p.march2.hold_sky()
             if STORE > 0 {
                 let stored = p.store.seen(p.bake.field(), eye.at, v0.pixel(), STORE_BIAS)
-                p.march.draw(one(stored), study_sky, study_look, eye, width, height)
+                if STORE_BOXES {
+                    boxed_frame(mut p, stored, study_sky, study_look, eye, width, height)
+                } else {
+                    p.march.draw(one(stored), study_sky, study_look, eye, width, height)
+                }
                 p.store.tend(m0, v0, STORE_BIAS, p.march.drawn.place, p.frames)
             } else {
                 p.march.draw(one(p.bake.field_seen(eye.at, v0.pixel(), BAKED_LOD, 0.0)), study_sky, study_look, eye, width, height)
@@ -1183,7 +1191,12 @@ fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engi
                 p.store.tend(m, v, STORE_BIAS, p.march.drawn.place, 0)
                 return
             }
-            marched_now(mut p, one(stored), sky, look, eye, width, height)
+            if STORE_BOXES {
+                boxed_frame(mut p, stored, sky, look, eye, width, height)
+                p.march.show()
+            } else {
+                marched_now(mut p, one(stored), sky, look, eye, width, height)
+            }
             p.store.tend(m, v, STORE_BIAS, p.march.drawn.place, p.frames)
             p.store.said()
             return
@@ -1192,6 +1205,30 @@ fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engi
         return
     }
     marched_now(mut p, world, sky, look, eye, width, height)
+}
+
+/// A frame of the store's field `stored` with the eye's rays answered by its bricks' boxes
+/// (`STORE_BOXES`): the boxes first; the pixels they leave are marched from the dense grids
+/// alone; then the sun's rays and the light from the store's field.
+fn boxed_frame<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
+    p: mut Program,
+    stored: engine::march::baked::Baked,
+    sky: S,
+    look: L,
+    eye: Eye,
+    width: u32,
+    height: u32,
+) {
+    let v = engine::picture::eye::view(eye, width, height)
+    p.march.size(width, height)
+    p.store.boxed(v, STORE_BIAS, mut p.march.drawn.place)
+    p.march.over(true)
+    p.march.only(1)
+    p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+    p.march.over(false)
+    p.march.only(2)
+    p.march.draw(one(stored), sky, look, eye, width, height)
+    p.march.only(3)
 }
 
 /// A frame's share of the bake of `world` about `focus` (`BAKED`: the first call's world and
