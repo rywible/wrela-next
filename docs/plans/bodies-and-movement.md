@@ -1167,7 +1167,18 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   teacher.
 - The whole import with the karate, multi-activity and push-recovery sets (2026-11-29): 4,514
   clips at 60 a second, 32.4 h (562 not exported, 1,017 trimmed at spikes), none with a fault
-  (karate 1,189, pushes 1,135, multiact 124 of the clips).
+  (karate 1,189, pushes 1,135, multiact 124 of the clips). Trained on (`w1`, from `r5`'s weights,
+  500 updates): 58.7% of the training clips followed, karate's 11% (pushes 98%, CeTI 78%). The
+  karate set's kicks: the pelvis rolled 60 degrees over the stance leg, past the hip's 0.8 rad,
+  the fit kept the pelvis's place (its weight twice a foot's) and the stance foot left the floor,
+  the whole body 50 to 100 mm in the air for up to 0.25 s where the capture's toe was 3 mm from
+  it; such stretches fell at 2.9 m/s2 (ACCAD's flights 10.1). A foot's weight raised near the
+  capture's floor did not hold it (the capture's own foot 4 to 5 cm over its stance height in a
+  kick, Plug-in Gait's knee 4 cm low on one side). The grounding lowers a stretch off the floor
+  whose root does not fall at g (its parabola outside -0.7 g to -1.5 g, or under 4 frames) to the
+  floor: of 36 karate clips 11 to 1 with the body more than 50 mm up, 2.00% of the frames to
+  0.01%; ACCAD's 23 runs, jumps and kicks keep their flights (19 to 17, falling at 9.7 and 9.8
+  m/s2); the ground pass alone on the poses as the whole import (the same numbers).
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:

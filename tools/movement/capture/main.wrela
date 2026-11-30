@@ -617,6 +617,45 @@ const SOLE: f32 = 10.0
 /// How many steps the fit takes for a frame stood again above its floor (`grounded`).
 const REFIT_STEPS: u32 = 8
 
+/// How far over the floor a body's lowest point is off it (`grounded`: a flight, or a support the
+/// fit lost), and how long before and after such a stretch its drop to the floor is spread.
+const LIFTED: f32 = 0.02
+const DROP_SECONDS: f32 = 0.05
+const GRAVITY: f32 = 9.81
+
+/// The acceleration (m/s2) of the parabola nearest the heights `ys[f] - shifts[f]` of frames
+/// `from` to `to` (least squares, the times about their middle), at `rate` frames a second.
+fn fall_of(ys: Vec<f32>, shifts: Vec<f32>, from: u32, to: u32, rate: f32) -> f32 {
+    let mid = 0.5 * f32(from + to - 1)
+    var s0 = 0.0
+    var s1 = 0.0
+    var s2 = 0.0
+    var s3 = 0.0
+    var s4 = 0.0
+    var y0 = 0.0
+    var y1 = 0.0
+    var y2 = 0.0
+    for f in from..to {
+        let t = (f32(f) - mid) / rate
+        let y = ys[f] - shifts[f]
+        s0 += 1.0
+        s1 += t
+        s2 += t * t
+        s3 += t * t * t
+        s4 += t * t * t * t
+        y0 += y
+        y1 += y * t
+        y2 += y * t * t
+    }
+    // y = a + b t + c t^2: the normal equations, solved by Cramer's rule for c.
+    let det = s0 * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2)
+    if abs(det) < 1.0e-12 {
+        return 0.0
+    }
+    let dc = s0 * (s2 * y2 - s3 * y1) - s1 * (s1 * y2 - s2 * y1) + y0 * (s1 * s3 - s2 * s2)
+    2.0 * dc / det
+}
+
 fn import_into<const S: u32, const D: u32, const P: u32>(
     body: Body<S>,
     rest: Pose<D>,
@@ -1362,6 +1401,7 @@ fn grounded_into<const S: u32, const D: u32, const P: u32>(
     let head = 20
     let n = (bytes.len() - head) / (4 * (7 + D))
     var lows: Vec<f32> = Vec::with_capacity(n)
+    var roots: Vec<f32> = Vec::with_capacity(n)
     let row = 4 * (7 + D)
     for f in 0..n {
         let o = head + f * row
@@ -1381,6 +1421,7 @@ fn grounded_into<const S: u32, const D: u32, const P: u32>(
             low = min(low, min(a.y - cone.ra, b.y - cone.rb))
         }
         lows.push(low)
+        roots.push(x[1])
     }
     // The floor under each frame: the height the body's lowest point keeps within a second either
     // way (the lower quartile of those frames' lowest points: a foot flat in its stance, not the
@@ -1419,6 +1460,68 @@ fn grounded_into<const S: u32, const D: u32, const P: u32>(
         let sh = sum / weight
         shifts.push(sh)
         shift += sh / f32(max(n, 1))
+    }
+    // A body off the floor is in flight, and in flight its height falls at g: a stretch of frames
+    // with its lowest point more than `LIFTED` over the floor whose root does not fall so (its
+    // height's fitted acceleration outside -2 g to -g / 2, or a stretch of fewer than 4 frames,
+    // too short to lift a body so far) is a support the fit lost, and each of its frames is lowered
+    // until its lowest point is on the floor. The drop is smoothed (each frame's the most of the
+    // drops within `DROP_SECONDS`, then a Gaussian of half that), and never more than the frame's
+    // own height over the floor, so it starts and ends with the stretch. Where the body's ranges
+    // cannot give both a capture's pelvis and its stance foot (a karate kick, the pelvis rolled 60
+    // degrees over the stance leg, past the hip's 0.8 rad), the fit kept the pelvis: 43% of the
+    // set's clips had the body more than 50 mm off the floor for up to 0.25 s, falling at 2.9 m/s2
+    // where ACCAD's flights fall at 10.1, and 4% of them were followed.
+    var drop: Vec<f32> = Vec::filled(n, 0.0)
+    var lost = 0
+    var f0 = 0
+    while f0 < n {
+        if lows[f0] - shifts[f0] <= LIFTED {
+            f0 += 1
+            continue
+        }
+        var g0 = f0
+        while g0 < n && lows[g0] - shifts[g0] > LIFTED {
+            g0 += 1
+        }
+        var flight = false
+        if g0 - f0 >= 4 {
+            let a = fall_of(roots, shifts, f0, g0, rate)
+            flight = a < -0.7 * GRAVITY && a > -1.5 * GRAVITY
+        }
+        if !flight {
+            for k in f0..g0 {
+                drop[k] = lows[k] - shifts[k]
+                lost += 1
+            }
+        }
+        f0 = g0
+    }
+    if lost > 0 {
+        let wide = max(u32(DROP_SECONDS * rate), 1)
+        var most: Vec<f32> = Vec::with_capacity(n)
+        for f in 0..n {
+            var m = 0.0
+            let from = if f > wide { f - wide } else { 0 }
+            for g in from..min(f + wide + 1, n) {
+                m = max(m, drop[g])
+            }
+            most.push(m)
+        }
+        let sd = max(0.5 * DROP_SECONDS * rate, 1.0)
+        let reach_d = u32(3.0 * sd)
+        for f in 0..n {
+            var sum = 0.0
+            var weight = 0.0
+            let from = if f > reach_d { f - reach_d } else { 0 }
+            for g in from..min(f + reach_d + 1, n) {
+                let d = (f32(g) - f32(f)) / sd
+                let wgt = exp(-0.5 * d * d)
+                sum += wgt * most[g]
+                weight += wgt
+            }
+            shifts[f] += max(min(sum / weight, lows[f] - shifts[f]), 0.0)
+        }
     }
     // Each frame stood on its floor; a frame with a part still under it fitted again from itself,
     // each segment held where it is and each part's ends held above the floor, as the fit holds
@@ -1524,7 +1627,7 @@ fn grounded_into<const S: u32, const D: u32, const P: u32>(
                 Some(i) => i,
                 None => t.len() - 1,
             }
-            let rec = f"{t.slice(0, cut)}, \"ground_shift\": {shift}}}\n"
+            let rec = f"{t.slice(0, cut)}, \"ground_shift\": {shift}, \"lost_support_frames\": {lost}}}\n"
             let _ = write_all(f"{path}.json", Vec::from(rec.as_bytes()))
         }
     }
