@@ -42,7 +42,7 @@ use march::baked::{
     TEX, VOID_BIT, WAYS, box_turned, brick_at, bucket_of, holders_of, is_flat, is_real, is_void, key_word, placing_of,
 }
 use matter::extent::extent
-use matter::mass::{Body, Grid, MOMENT_WORDS, SLAB, body_of, check_material, grid, mass_added, mass_cells}
+use matter::mass::{Inertial, Grid, MOMENT_WORDS, SLAB, inertial_of, check_material, grid, mass_added, mass_cells}
 use matter::matter::{Matter, matter}
 use matter::world::{Things, World}
 use march::proof::{discard_proven, prove_another_answers, prove_samples_empty}
@@ -1548,14 +1548,14 @@ pub struct Store {
     boxes: GpuBuffer<u32>,
     doing: u32,
     /// The build's table of materials (each kind's, each once), each kind's materials in it
-    /// (`kind_mats`, from `mats_first`, `mats_count` of them), each kind's body (its mass, centre
+    /// (`kind_mats`, from `mats_first`, `mats_count` of them), each kind's inertial properties (its mass, centre
     /// and inertia, once its sums are back: `matter::mass`), and the sums under way: each one's
     /// kind, its columns, its buffer and its read.
     materials: Vec<Material>,
     kind_mats: Vec<u32>,
     mats_first: Vec<u32>,
     mats_count: Vec<u32>,
-    bodies: Vec<Body>,
+    bodies: Vec<Inertial>,
     weighed: Vec<bool>,
     mass_kinds: Vec<u32>,
     mass_cols: Vec<u32>,
@@ -1818,7 +1818,7 @@ impl Store {
     /// (`matter::mass`, a column an invocation, in runs each a share of the GPU's step), read
     /// back for `said`.
     fn weigh<M: Physical>(mut self, k: u32, own: M, b: Box3) {
-        self.bodies.push(body_of([0.0; 10]))
+        self.bodies.push(inertial_of([0.0; 10]))
         self.weighed.push(false)
         let g = grid(b)
         let cols = g.n.x * g.n.y
@@ -1851,10 +1851,10 @@ impl Store {
         self.mass_cols.push(cols)
     }
 
-    /// The body of thing `i` of the world as it stands now (its kind's, turned and moved as the
+    /// The inertial properties of thing `i` of the world as it stands now (its kind's, turned and moved as the
     /// thing is placed: the centre in the world, the inertia along the world's axes), once its
     /// kind's sums are back: what the solver of movement takes.
-    pub fn body(self, i: u32) -> Option<Body> {
+    pub fn inertial(self, i: u32) -> Option<Inertial> {
         if i >= u32(self.of_thing.len()) {
             return None
         }
@@ -1869,7 +1869,7 @@ impl Store {
         let c = mat3(r.rotate(b.inertia[0]), r.rotate(b.inertia[1]), r.rotate(b.inertia[2]))
         let t = mat3(vec3(c[0].x, c[1].x, c[2].x), vec3(c[0].y, c[1].y, c[2].y), vec3(c[0].z, c[1].z, c[2].z))
         let i = mat3(r.rotate(t[0]), r.rotate(t[1]), r.rotate(t[2]))
-        Some(Body { mass: b.mass, centre: pl.to_world(b.centre), inertia: i })
+        Some(Inertial { mass: b.mass, centre: pl.to_world(b.centre), inertia: i })
     }
 
     /// Lists the runs of kind `k`'s kernel `kernel` this frame: `per` jobs a run, each job
@@ -2124,7 +2124,7 @@ impl Store {
                         }
                     }
                     let k = self.mass_kinds[self.mass_said]
-                    let b = body_of(sums)
+                    let b = inertial_of(sums)
                     self.bodies[k] = b
                     self.weighed[k] = true
                     let i = b.inertia

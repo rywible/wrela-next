@@ -190,7 +190,7 @@ These do not yet hold. Each is the work of a later phase:
   instances (the sun's rays, the light, the boxes), and the bricks that the asks along an
   outline bring. Phases 4 and 5 hold the passes to the budget.
 - The mass, the centre and the inertia are integrated on the GPU when the engine finds a kind,
-  not by the compiler at build. No solver of movement is built; `Sight::body` gives them.
+  not by the compiler at build. No solver of movement is built; `Sight::inertial` gives them.
 
 ### Phase 3: the tree of each kind, made at build
 
