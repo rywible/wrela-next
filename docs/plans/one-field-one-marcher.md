@@ -6,6 +6,10 @@ decision, the measurements and the phases that replace phases 1 to 7 of section 
 line above section 16 and section 16 differ, section 16 holds. This plan replaces the open work
 of `docs/plans/build-time-engine-4d.md`.
 
+The open work of this plan (phases B to D of section 16, and the work after D) is now in
+`docs/plans/samples-engine.md`, proposed on 2026-11-29. This file keeps the record of the
+experiments and of phase A.
+
 ## 1. Purpose
 
 The engine draws each kind by one method:
