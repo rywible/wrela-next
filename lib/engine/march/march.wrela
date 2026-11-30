@@ -135,6 +135,21 @@ const BAND_MS: f64 = 8.0
 pub const CROWD_MOST: u32 = 1024
 pub const CROWD_NEAR: u32 = 4
 
+/// The crowd's grid (`crowd_celled`): a box about the crowd cut in cells, at most `CELLS_ACROSS`
+/// along its longest side and about `CELLS_MOST` in all, each cell `CELL_WORDS` words: the
+/// `CROWD_NEAR` things whose bounds come nearest its middle (`CROWD_MOST` for none), then a
+/// distance (an `f32`'s bits) no thing but those is nearer than, anywhere in the cell. Made once
+/// a frame, so a step reads one cell where it tested every thing's bound.
+const CELL_WORDS: u32 = CROWD_NEAR + 1
+const CELLS_ACROSS: f32 = 128.0
+const CELLS_MOST: f32 = 131072.0
+/// The least a cell says of the things it doesn't list (m): a cell more than `CROWD_NEAR`
+/// things' bounds reach has no bound above 0 for the rest, and a ray there steps this far (not
+/// proven clear of them; `crowd_celled` counts such cells and the marcher says them).
+const CELL_LEAST: f32 = 0.01
+/// The work of reading a cell and testing its things' bounds, about (a step's bound adds it).
+const CELL_ASK: u32 = 400
+
 /// The world as the marcher asks it: its field (`Matter`: the world's things joined, each with
 /// its bound kept) and a crowd of things of one kind read from a buffer (`crowd`, its first `n`),
 /// each with its bound kept (`std::field::Held`), as steep as `crowd_steep` at the most, all
@@ -149,6 +164,11 @@ pub borrow struct Asked<M, P> {
     pub held: vec4,
     /// How much longer a step is than what matter allows (`OVER`).
     pub over: f32,
+    /// The crowd's grid: its cells, its low corner, a cell's side and how many each way.
+    pub cells: GpuSpan<u32>,
+    pub cell_lo: vec3,
+    pub cell: f32,
+    pub cell_dims: vec3u,
 }
 
 impl<M: Field<Substance>, P: Field<Substance>> Asked<M, P> {
@@ -158,46 +178,29 @@ impl<M: Field<Substance>, P: Field<Substance>> Asked<M, P> {
     }
 
     /// The crowd's distance at `p` within `most`, and the nearest thing (`CROWD_MOST` for none).
-    /// The things are told apart by their kept bounds in one cheap pass, the `CROWD_NEAR` whose
-    /// bounds come nearest kept; then those are asked in turn (`Surface::distance_within`, each
-    /// within what is nearer already). Every other thing is at least as far as the nearest bound
-    /// not kept (`rest`), so the distance is at most that: never more than the true distance,
-    /// and the true one wherever no more than `CROWD_NEAR` things' bounds come within it. (One
-    /// pass a thing of a few operations, and a fixed few things asked whole: the most a step can
-    /// do is what the compiler counts, so a crowd's step is no thing's whole work times its
-    /// count.)
+    /// The cell of the crowd's grid that holds `p` (or, past the grid's box, the point of the box
+    /// nearest `p`: nothing of the crowd is nearer `p` than it is that point) lists the
+    /// `CROWD_NEAR` things whose bounds come nearest it and says how far every other thing is at
+    /// the least; the listed are asked in turn (`Surface::distance_within`, each within what is
+    /// nearer already, and only where its own bound is). So the distance is never more than the
+    /// true one, and the true one wherever no more than `CROWD_NEAR` things' bounds reach the
+    /// cell. (One read a step and a few things asked, however many the crowd holds.)
     fn crowd_within(self, p: vec3, most: f32) -> (f32, u32) {
-        var lb = [most; CROWD_NEAR]
-        var at = [CROWD_MOST; CROWD_NEAR]
-        var rest = most
-        for i in 0..min(self.n, CROWD_MOST) {
-            var b = self.crowd[i].held.below(p)
-            var k = i
-            if b < lb[CROWD_NEAR - 1] {
-                // Into its place among the kept, nearest first; the farthest kept goes out.
-                for j in 0..CROWD_NEAR {
-                    if b < lb[j] {
-                        let ob = lb[j]
-                        let ok = at[j]
-                        lb[j] = b
-                        at[j] = k
-                        b = ob
-                        k = ok
-                    }
-                }
-            }
-            if k != CROWD_MOST {
-                rest = min(rest, b)
-            }
-        }
-        var d = rest
+        let top = self.cell_lo + vec3(self.cell_dims) * self.cell
+        let q = clamp(p, self.cell_lo, top)
+        let i = min(vec3u((q - self.cell_lo) / self.cell), self.cell_dims - vec3u(1))
+        let o = (i.x + (i.y + i.z * self.cell_dims.y) * self.cell_dims.x) * CELL_WORDS
+        var d = min(most, max(bitcast_f32(self.cells[o + CROWD_NEAR]), length(p - q)))
         var near = CROWD_MOST
         for j in 0..CROWD_NEAR {
-            if at[j] < self.n && lb[j] < d {
-                let dj = self.crowd[at[j]].inner.distance_within(p, d)
-                if dj < d {
-                    d = dj
-                    near = at[j]
+            let k = self.cells[o + j]
+            if k < self.n {
+                if self.crowd[k].held.below(p) < d {
+                    let dj = self.crowd[k].inner.distance_within(p, d)
+                    if dj < d {
+                        d = dj
+                        near = k
+                    }
                 }
             }
         }
@@ -757,23 +760,84 @@ fn counted(eye: Texture<Rgba32Float>, sun: Texture<Rgba32Float>, coarse: Texture
     }
 }
 
+/// Cells `first` to `first + count` of the crowd's grid (`CELL_WORDS`): each the `CROWD_NEAR` of
+/// the crowd's `n` things whose bounds come nearest its middle, and how far the nearest bound of
+/// the rest is from any point of the cell at the least (its distance from the middle less the
+/// cell's half diagonal: a bound's slope is 1 at the most), no less than `CELL_LEAST`. With
+/// `counting`, the cells held up to `CELL_LEAST` are counted into `short`.
+@compute(64)
+fn crowd_celled<P: Field<Substance>>(
+    crowd: [Held<P>],
+    n: u32,
+    lo: vec3,
+    cell: f32,
+    dims: vec3u,
+    first: u32,
+    count: u32,
+    counting: u32,
+    out: mut Atomics<u32>,
+    short: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if id.x >= count {
+        return
+    }
+    let c = first + id.x
+    let x = c % dims.x
+    let y = (c / dims.x) % dims.y
+    let z = c / (dims.x * dims.y)
+    let mid = lo + (vec3(f32(x), f32(y), f32(z)) + vec3(0.5)) * cell
+    var lb = [1.0e30; CROWD_NEAR]
+    var at = [CROWD_MOST; CROWD_NEAR]
+    var rest: f32 = 1.0e30
+    for i in 0..min(n, CROWD_MOST) {
+        var b = crowd[i].held.below(mid)
+        var k = i
+        if b < lb[CROWD_NEAR - 1] {
+            // Into its place among the kept, nearest first; the farthest kept goes out.
+            for j in 0..CROWD_NEAR {
+                if b < lb[j] {
+                    let ob = lb[j]
+                    let ok = at[j]
+                    lb[j] = b
+                    at[j] = k
+                    b = ob
+                    k = ok
+                }
+            }
+        }
+        if k != CROWD_MOST {
+            rest = min(rest, b)
+        }
+    }
+    let o = c * CELL_WORDS
+    for j in 0..CROWD_NEAR {
+        out.store(o + j, at[j])
+    }
+    let clear = rest - 0.8661 * cell
+    out.store(o + CROWD_NEAR, bitcast_u32(max(clear, CELL_LEAST)))
+    if counting != 0 && clear < CELL_LEAST {
+        let _ = short.add(i: 0, value: 1)
+    }
+}
+
 /// What one ask of matter costs, as the compiler counts a kernel that does it once
 /// (`std::gpu::kernel_work` of these; never dispatched): how far it is, which way it faces, what
 /// it is made of. (A kernel, not `std::derive::work` of a closure: a closure can't capture a
 /// field whose data is a texture, `march::baked`.)
 @compute(64)
-fn far_probed<M: Field<Substance>>(m: Matter<M>, out: mut Slots<f32>, id: GlobalId) {
-    out[id] = m.far(vec3(f32(id.x)))
+fn far_probed<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, out: mut Slots<f32>, id: GlobalId) {
+    out[id] = w.m.far(vec3(f32(id.x)))
 }
 
 @compute(64)
-fn facing_probed<M: Field<Substance>>(m: Matter<M>, out: mut Slots<f32>, id: GlobalId) {
-    out[id] = m.facing_over(vec3(f32(id.x)), vec3(0.0, 1.0, 0.0), 0.001).x
+fn facing_probed<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, out: mut Slots<f32>, id: GlobalId) {
+    out[id] = w.facing_over(vec3(f32(id.x)), vec3(0.0, 1.0, 0.0), 0.001, false).x
 }
 
 @compute(64)
-fn made_probed<M: Field<Substance>>(m: Matter<M>, out: mut Slots<f32>, id: GlobalId) {
-    out[id] = m.made_of(vec3(f32(id.x))).albedo.x
+fn made_probed<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, out: mut Slots<f32>, id: GlobalId) {
+    out[id] = w.m.made_of(vec3(f32(id.x))).albedo.x
 }
 
 /// The marcher as a way to see a world: what it drew (`drawn`), its rays' states between rounds,
@@ -781,6 +845,11 @@ fn made_probed<M: Field<Substance>>(m: Matter<M>, out: mut Slots<f32>, id: Globa
 pub struct MarchSight {
     /// Where the probes of an ask's work would write (`far_probed`).
     probe: GpuBuffer<f32>,
+    /// The crowd's grid (`crowd_celled`), the cells of a counted frame that hold more things
+    /// than they list, their read, and how many cells that frame's grid had.
+    cell_short: GpuBuffer<u32>,
+    cell_reads: Vec<Pending<u32>>,
+    cell_total: u32,
     /// What it drew, at its own size (the screen's over `scale`).
     pub drawn: Picture,
     /// How many times smaller than the screen it draws (1: the screen's size), the upscale that
@@ -837,6 +906,9 @@ pub fn march_sight() -> MarchSight {
     MarchSight {
         drawn: picture(width: 1, height: 1),
         probe: buffer(64),
+        cell_short: buffer(1),
+        cell_reads: Vec::new(),
+        cell_total: 0,
         scale: 1,
         up: upscale(),
         full: picture(width: 1, height: 1),
@@ -1005,8 +1077,12 @@ impl MarchSight {
         var crowd_steep: f32 = 1.0
         var all = std::field::Bound { centre: m.held.xyz, radius: m.held.w, slope: 1.0 }
         var item_work: u32 = 0
+        var box_lo = vec3(1.0e30)
+        var box_hi = vec3(-1.0e30)
         for i in 0..n {
             let h = held(crowd[i])
+            box_lo = min(box_lo, h.held.centre - vec3(h.held.radius))
+            box_hi = max(box_hi, h.held.centre + vec3(h.held.radius))
             crowd_steep = max(crowd_steep, crowd[i].lipschitz(SCOPE))
             all = all.and(h.held)
             items.push(h)
@@ -1016,16 +1092,49 @@ impl MarchSight {
         }
         // (A buffer holds one thing at the least: with no crowd, none of it is asked.)
         let cb: GpuBuffer<Held<P>> = if n == 0 { buffer(1) } else { buffer_of(items) }
-        let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: if self.plan_step >= 3 { OVER } else { 1.0 } }
+        // The crowd's grid, made afresh: the things move.
+        var cell_lo = vec3(0.0)
+        var cell: f32 = 1.0
+        var cell_dims = vec3u(1, 1, 1)
+        if n > 0 {
+            let ext = max(box_hi - box_lo, vec3(1.0e-3))
+            cell = max(max(ext.x, max(ext.y, ext.z)) / CELLS_ACROSS, pow(ext.x * ext.y * ext.z / CELLS_MOST, 1.0 / 3.0))
+            cell_lo = box_lo
+            cell_dims = vec3u(clamp(ceil(ext / cell), vec3(1.0), vec3(CELLS_ACROSS)))
+        }
+        // (A buffer of the frame's own, as the crowd's is: the asks borrow it while the frame
+        // changes the sight.)
+        var cells: GpuBuffer<u32> = buffer(cell_dims.x * cell_dims.y * cell_dims.z * CELL_WORDS)
+        if n > 0 {
+            let total = cell_dims.x * cell_dims.y * cell_dims.z
+            self.cell_total = total
+            let counting: u32 = if self.asked { 1 } else { 0 }
+            if self.asked {
+                write(mut self.cell_short, 0, [0])
+            }
+            label("march_cells")
+            let kw = kernel_work(crowd_celled.bind(crowd: cb.items(), n: n, lo: cell_lo, cell: cell, dims: cell_dims, first: 0, count: 0, counting: 0, out: mut cells, short: mut self.cell_short))
+            let per = max(u32(f32(limits().step_work) * 250.0 / (f32(kw) + 200.0)) / 64, 1) * 64
+            var at: u32 = 0
+            while at < total {
+                let c = min(per, total - at)
+                dispatch(crowd_celled.bind(crowd: cb.items(), n: n, lo: cell_lo, cell: cell, dims: cell_dims, first: at, count: c, counting: counting, out: mut cells, short: mut self.cell_short), over: c)
+                at += c
+            }
+            if self.asked {
+                self.cell_reads.push(read(self.cell_short.items()))
+            }
+        }
+        let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: if self.plan_step >= 3 { OVER } else { 1.0 }, cells: cells.items(), cell_lo: cell_lo, cell: cell, cell_dims: cell_dims }
         // A step's work: the world's, each thing's kept bound asked, and two things asked whole.
-        let step = kernel_work(far_probed.bind(m: m, out: mut self.probe)) + n * 40 + (if n > 0 { CROWD_NEAR * item_work } else { 0 })
+        let step = kernel_work(far_probed.bind(w: w, out: mut self.probe)) + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
         let steps = round_steps(step)
         let b = bands(width, height, steps, step)
         if !self.said {
             self.said = true
             self.step_work = step
-            self.surface_work = kernel_work(facing_probed.bind(m: m, out: mut self.probe)) + 4 * (n * 40 + CROWD_NEAR * item_work)
-            self.light_work = kernel_work(made_probed.bind(m: m, out: mut self.probe)) + 4 * 400 + n * 40 + CROWD_NEAR * item_work
+            self.surface_work = kernel_work(facing_probed.bind(w: w, out: mut self.probe)) + 4 * (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
+            self.light_work = kernel_work(made_probed.bind(w: w, out: mut self.probe)) + 4 * 400 + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
             let f = features()
             print(f"march: the plan's steps to {self.plan_step}; step work {step} (the world's field, `Matter::far`), steepness {m.steep} (a crowd of {n}: {crowd_steep}), bound radius {w.held.w} m, rounds of {steps} steps in {b} bands, a facing {self.surface_work} work and a light {self.light_work}, eye {rounds(EYE_STEPS, steps)} rounds, sun {rounds(SUN_STEPS, steps)} rounds; subgroups {f.subgroups} of {f.subgroup_min} to {f.subgroup_max} invocations")
         }
@@ -1260,6 +1369,18 @@ impl MarchSight {
             self.asked_at = self.frames
         }
         self.said_counts()
+        if self.cell_reads.len() > 0 {
+            match self.cell_reads[0].poll() {
+                Some(Ok(c)) => {
+                    print(f"march: frame {self.asked_at}: the crowd's grid {self.cell_total} cells, {c[0]} of them reached by more than {CROWD_NEAR} things' bounds (a ray there steps {CELL_LEAST} m, unproven)")
+                    self.cell_reads = Vec::new()
+                },
+                Some(Err(_)) => {
+                    self.cell_reads = Vec::new()
+                },
+                None => {},
+            }
+        }
     }
 
     /// The counts of a counted frame, said once they are back.
