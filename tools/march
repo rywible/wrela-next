@@ -77,13 +77,29 @@ def gpu(build_dir, size, frames, extra, timeout):
                 "--frames", str(frames)] + extra, timeout + 60)
 
 
-def passes(text):
+def passes(text, after=0):
     per = {}
     for line in text.splitlines():
         m = TIMED.match(line.strip())
-        if m and int(m.group(1)) in (1, 2):
-            per.setdefault(m.group(2), [0.0, 0.0])[int(m.group(1)) - 1] += float(m.group(3)) / 1000.0
+        if m and int(m.group(1)) - after in (1, 2):
+            per.setdefault(m.group(2), [0.0, 0.0])[int(m.group(1)) - after - 1] += float(m.group(3)) / 1000.0
     return {k: sum(v) / 2.0 for k, v in per.items()}
+
+
+def baked_frames(build_dir, sets, timeout):
+    """The frames a build's bake takes before its first marched frame (`BAKED`, an experiment:
+    `engine::march::baked`): 0 for a build with none, else found by a run at a small size (the
+    bake's frames don't depend on the picture's size). The scene counts no frame while it bakes,
+    so every frame this tool names is that many later for the host."""
+    if not any(s.startswith("BAKED=") and s != "BAKED=0" for s in sets):
+        return 0
+    code, text = gpu(build_dir, "64x64", 1200, [], timeout)
+    m = re.search(r"baked: done in (\d+) frames", text)
+    if code != 0 or not m:
+        sys.stderr.write("march: the bake didn't finish in 1200 frames\n" + text[-2000:])
+        sys.exit(code or 1)
+    print("march: " + [l for l in text.splitlines() if "baked: done" in l][0].split("baked: ", 1)[1], flush=True)
+    return int(m.group(1))
 
 
 def tallies(text, frame):
@@ -224,7 +240,12 @@ def main(argv):
     for sv in scenes:
         scene, view, b, t = built[sv]
         r = {"scene": scene, "view": view, "size": size, "sets": sets}
+        after = baked_frames(b, sets, timeout)
+        r["baked_frames"] = after
         fr = frames or ("10-129" if view in ("3", "4", "5") else "10-39")
+        if after:
+            lo, hi = (int(x) for x in fr.split("-"))
+            fr = f"{lo + after}-{hi + after}"
         if span:
             code, text = run([os.path.join(TOOLS, "bench"), b, "--size", size, "--frames", fr, "--no-cpu",
                               "--no-passes", "--timeout", str(timeout)], timeout * 2)
@@ -235,17 +256,17 @@ def main(argv):
             r["span"] = [float(x) for x in m[0].groups()]
             r["span_frames"] = fr
             r["settled"] = "WARNING" not in text or "settling" not in text
-        code, text = gpu(b, size, 3, ["--timestamps", "--serial"], timeout)
+        code, text = gpu(b, size, after + 3, ["--timestamps", "--serial"], timeout)
         if code != 0:
             sys.stderr.write(text[-3000:])
             return code
-        r["passes"] = passes(text)
-        code, text = gpu(t, size, count + 2, [], timeout)
+        r["passes"] = {k: v for k, v in passes(text, after).items() if k != "march_bake"}
+        code, text = gpu(t, size, after + count + 2, [], timeout)
         if code != 0:
             sys.stderr.write(text[-3000:])
             return code
         r.update(rays(text))
-        did = tallies(text, count)
+        did = tallies(text, after + count)
         r["tally"] = {k: list(v) for k, v in did.items()}
         eye_w = sum(w for k, (w, n, s) in did.items() if "eye_round" in k)
         sun_w = sum(w for k, (w, n, s) in did.items() if "sun_round" in k)

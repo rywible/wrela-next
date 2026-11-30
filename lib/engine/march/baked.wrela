@@ -1,0 +1,485 @@
+// A world's field kept as samples: an experiment (experiment 1 of the question "is the frame
+// fast when it reads samples in place of the author's field"). A world's distances
+// (`Matter::far`: its value over its steepness, never more than the true distance) and what it
+// is made of are asked of its field once, on nested grids about a point (`LEVELS` of them, each
+// `side` samples across, each twice as coarse and twice as wide as the one before), and kept in
+// 3D textures. `Baked` is the field of those samples: a `Field<Substance>` as any other, so the
+// marcher asks it as it asks an author's field, with no code of its own for it.
+//
+// What this is not: the store a real build would have. The grids are dense, not sparse; their
+// voxel is set by the world's size, not by a pixel; nothing is baked again when a thing moves;
+// and a distance is read by eight loads and blended in the shader, not by one filtered sample.
+// The picture is soft. What it measures is the frame's time when a ray's every ask is a read.
+//
+// The bake is cut so no dispatch holds the GPU long (AGENTS.md, rule 2): a grid's samples are
+// asked in runs of as many as a share of the GPU's step holds (`RUN_SHARE`), a few runs a frame
+// (`FRAME_SHARE`), into a buffer, and a light kernel moves the buffer into the texture.
+
+use matter::matter::{Matter}
+use matter::substance::Substance
+use std::cmp::Eq
+use std::collections::Vec
+use std::field::{Bound, Field, Surface}
+use std::gpu::{
+    Atomics, GlobalId, GpuBuffer, R16Float, Rgba16Float, Texels3d, Texture3d, Texture3dHandle, buffer,
+    dispatch, kernel_work, label, limits, texture3d,
+}
+use std::hash::{Hasher, StateHash}
+use std::io::print
+
+/// The nested grids.
+pub const LEVELS: u32 = 5
+
+/// The share of the GPU's step (`limits().step_work`: about 50 ms) one run of a bake may be, and
+/// the share a frame's runs together may be.
+const RUN_SHARE: f32 = 0.25
+const FRAME_SHARE: f32 = 0.5
+
+/// The most workgroups of 64 one run is (a dispatch's limit a dimension is 65,535).
+const RUN_GROUPS: u32 = 65535
+
+/// The words a sample of what matter is made of takes in the bake's buffer.
+const STUFF_WORDS: u32 = 12
+
+/// One grid's distances: texel (`i`, `j`, `k`) the distance at the grid's corner plus
+/// (`i`, `j`, `k`) + 0.5 voxels.
+pub struct Level: Copy + GpuData {
+    t: Texture3dHandle<R16Float>,
+}
+
+impl Level {
+    /// The distance between the eight texels round grid point `q` (in texels, centres at
+    /// `i + 0.5`), `q` held to the texels' centres.
+    fn between(self, q: vec3) -> f32 {
+        let t = self.t
+        let hi = vec3(f32(t.width()) - 1.0)
+        let c = clamp(q - vec3(0.5), vec3(0.0), hi)
+        let lo = min(floor(c), max(hi - vec3(1.0), vec3(0.0)))
+        let f = c - lo
+        let i = vec3u(lo)
+        let n = min(i + vec3u(1), vec3u(hi))
+        let d000 = t.load(x: i.x, y: i.y, z: i.z)
+        let d100 = t.load(x: n.x, y: i.y, z: i.z)
+        let d010 = t.load(x: i.x, y: n.y, z: i.z)
+        let d110 = t.load(x: n.x, y: n.y, z: i.z)
+        let d001 = t.load(x: i.x, y: i.y, z: n.z)
+        let d101 = t.load(x: n.x, y: i.y, z: n.z)
+        let d011 = t.load(x: i.x, y: n.y, z: n.z)
+        let d111 = t.load(x: n.x, y: n.y, z: n.z)
+        let y0 = mix(mix(d000, d100, f.x), mix(d010, d110, f.x), f.y)
+        let y1 = mix(mix(d001, d101, f.x), mix(d011, d111, f.x), f.y)
+        mix(y0, y1, f.z)
+    }
+}
+
+/// One grid's substances, half as many across as its distances: albedo and roughness (`a`),
+/// what it gives off and how metallic (`b`), and its index of refraction, transmission,
+/// subsurface and coat (`c`).
+pub struct Stuff: Copy + GpuData {
+    a: Texture3dHandle<Rgba16Float>,
+    b: Texture3dHandle<Rgba16Float>,
+    c: Texture3dHandle<Rgba16Float>,
+}
+
+impl Stuff {
+    /// The substance of the texel grid point `q` is in (in this grid's texels).
+    fn at(self, q: vec3) -> Substance {
+        let a = self.a
+        let b = self.b
+        let c = self.c
+        let hi = vec3(f32(a.width()) - 1.0)
+        let i = vec3u(clamp(floor(q), vec3(0.0), hi))
+        let va = a.load(x: i.x, y: i.y, z: i.z)
+        let vb = b.load(x: i.x, y: i.y, z: i.z)
+        let vc = c.load(x: i.x, y: i.y, z: i.z)
+        Substance {
+            albedo: va.xyz,
+            roughness: va.w,
+            emits: vb.xyz,
+            metallic: vb.w,
+            ior: vc.x,
+            transmission: vc.y,
+            subsurface: vc.z,
+            coat: vc.w,
+            micro: 0.0,
+            bump: 0.0,
+            pad1: 0.0,
+            pad2: 0.0,
+        }
+    }
+}
+
+/// A world's field as its samples (`Bake::field`): `LEVELS` grids about `focus`, the first's
+/// voxel `voxel` m and each next twice it, `side` samples across; all matter within the sphere
+/// `held`. `version` tells one bake from another (its state, for `StateHash`).
+pub struct Baked: Copy + GpuData {
+    l0: Level,
+    l1: Level,
+    l2: Level,
+    l3: Level,
+    l4: Level,
+    s0: Stuff,
+    s1: Stuff,
+    s2: Stuff,
+    s3: Stuff,
+    s4: Stuff,
+    pub focus: vec3,
+    pub voxel: f32,
+    pub held: vec4,
+    pub side: f32,
+    pub version: u32,
+}
+
+impl Eq for Baked {
+    fn eq(self, other: Baked) -> bool {
+        self.version == other.version
+    }
+}
+
+impl StateHash for Baked {
+    fn state_hash(self, h: mut Hasher) {
+        h.write_u32(self.version)
+    }
+}
+
+impl Baked {
+    /// The finest grid that holds `p` with a texel to spare on every side.
+    fn level(self, p: vec3) -> u32 {
+        let r = abs(p - self.focus)
+        let m = max(r.x, max(r.y, r.z))
+        let reach = self.voxel * (0.5 * self.side - 1.0)
+        if m <= reach {
+            0
+        } else if m <= 2.0 * reach {
+            1
+        } else if m <= 4.0 * reach {
+            2
+        } else if m <= 8.0 * reach {
+            3
+        } else {
+            4
+        }
+    }
+
+    /// Grid `k`'s voxel (m).
+    fn voxel_of(self, k: u32) -> f32 {
+        self.voxel * f32(1 << k)
+    }
+
+    /// `p` in grid `k`'s texels, held to the grid's box, and how far `p` is past the box (m).
+    fn placed(self, p: vec3, k: u32) -> (vec3, f32) {
+        let h = self.voxel_of(k)
+        let half = 0.5 * self.side * h
+        let near = clamp(p, self.focus - vec3(half), self.focus + vec3(half))
+        ((near - (self.focus - vec3(half))) / h, length(p - near))
+    }
+}
+
+impl Surface for Baked {
+    /// The distance its finest grid there holds, between the eight samples round `p`; past the
+    /// last grid, that at the nearest point of its box and how far `p` is from the box.
+    fn distance(self, p: vec3) -> f32 {
+        let k = self.level(p)
+        let (q, out) = self.placed(p, k)
+        let d = if k == 0 {
+            self.l0.between(q)
+        } else if k == 1 {
+            self.l1.between(q)
+        } else if k == 2 {
+            self.l2.between(q)
+        } else if k == 3 {
+            self.l3.between(q)
+        } else {
+            self.l4.between(q)
+        }
+        d + out
+    }
+
+    /// Its distance: a read, cheaper than a bound's test.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    /// Its distance's slope over a voxel of the grid there.
+    fn gradient(self, p: vec3) -> vec3 {
+        let h = 0.5 * self.voxel_of(self.level(p))
+        vec3(
+            self.distance(p + vec3(h, 0.0, 0.0)) - self.distance(p - vec3(h, 0.0, 0.0)),
+            self.distance(p + vec3(0.0, h, 0.0)) - self.distance(p - vec3(0.0, h, 0.0)),
+            self.distance(p + vec3(0.0, 0.0, h)) - self.distance(p - vec3(0.0, 0.0, h)),
+        ) / (2.0 * h)
+    }
+
+    fn sample(self, p: vec3) -> (f32, vec3) {
+        (self.distance(p), self.gradient(p))
+    }
+
+    /// The world's own.
+    fn bound(self) -> Bound {
+        Bound { centre: self.held.xyz, radius: self.held.w, slope: 1.0 }
+    }
+
+    /// As stated, not proven: its samples are distances (a slope of 1 at the most), and what
+    /// lies between eight of them is taken to be no steeper. (Between samples it can be, by up
+    /// to the square root of 3 at a crease; the experiment's question is the frame's time.)
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Field<Substance> for Baked {
+    /// What the grid there holds for the texel `p` is in.
+    fn channels(self, p: vec3) -> Substance {
+        let k = self.level(p)
+        let (q, _) = self.placed(p, k)
+        let h = q * 0.5
+        if k == 0 {
+            self.s0.at(h)
+        } else if k == 1 {
+            self.s1.at(h)
+        } else if k == 2 {
+            self.s2.at(h)
+        } else if k == 3 {
+            self.s3.at(h)
+        } else {
+            self.s4.at(h)
+        }
+    }
+}
+
+/// Sample `i` of a grid `side` across: where it is, from the grid's corner `origin`, each texel
+/// `voxel` on a side.
+fn sample_point(i: u32, side: u32, origin: vec3, voxel: f32) -> vec3 {
+    let x = i % side
+    let y = (i / side) % side
+    let z = i / (side * side)
+    origin + (vec3(f32(x), f32(y), f32(z)) + vec3(0.5)) * voxel
+}
+
+/// A run of a grid's distances: samples `first` to `first + count`, each how far matter is from
+/// it (`Matter::far`), into `out` as an `f32`'s bits.
+@compute(64)
+fn baked_far<M: Field<Substance>>(
+    m: Matter<M>,
+    origin: vec3,
+    voxel: f32,
+    side: u32,
+    first: u32,
+    count: u32,
+    out: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if id.x >= count {
+        return
+    }
+    let i = first + id.x
+    out.store(i, bitcast_u32(m.far(sample_point(i, side, origin, voxel))))
+}
+
+/// A grid's distances from the bake's buffer into its texture.
+@compute(4, 4, 4)
+fn baked_far_put(src: [u32], side: u32, out: mut Texels3d<R16Float>, id: GlobalId) {
+    if id.x >= side || id.y >= side || id.z >= side {
+        return
+    }
+    out.store(id, bitcast_f32(src[id.x + (id.y + id.z * side) * side]))
+}
+
+/// A run of a grid's substances: samples `first` to `first + count`, each what matter is made
+/// of there (`Matter::made_of`), `STUFF_WORDS` words a sample into `out`.
+@compute(64)
+fn baked_stuff<M: Field<Substance>>(
+    m: Matter<M>,
+    origin: vec3,
+    voxel: f32,
+    side: u32,
+    first: u32,
+    count: u32,
+    out: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if id.x >= count {
+        return
+    }
+    let i = first + id.x
+    let s = m.made_of(sample_point(i, side, origin, voxel))
+    let o = i * STUFF_WORDS
+    out.store(o, bitcast_u32(s.albedo.x))
+    out.store(o + 1, bitcast_u32(s.albedo.y))
+    out.store(o + 2, bitcast_u32(s.albedo.z))
+    out.store(o + 3, bitcast_u32(s.roughness))
+    out.store(o + 4, bitcast_u32(s.emits.x))
+    out.store(o + 5, bitcast_u32(s.emits.y))
+    out.store(o + 6, bitcast_u32(s.emits.z))
+    out.store(o + 7, bitcast_u32(s.metallic))
+    out.store(o + 8, bitcast_u32(s.ior))
+    out.store(o + 9, bitcast_u32(s.transmission))
+    out.store(o + 10, bitcast_u32(s.subsurface))
+    out.store(o + 11, bitcast_u32(s.coat))
+}
+
+/// Four of a grid's substances' numbers (`part` 0, 1 or 2: `Stuff`'s `a`, `b`, `c`) from the
+/// bake's buffer into their texture.
+@compute(4, 4, 4)
+fn baked_stuff_put(src: [u32], side: u32, part: u32, out: mut Texels3d<Rgba16Float>, id: GlobalId) {
+    if id.x >= side || id.y >= side || id.z >= side {
+        return
+    }
+    let o = (id.x + (id.y + id.z * side) * side) * STUFF_WORDS + part * 4
+    out.store(id, vec4(bitcast_f32(src[o]), bitcast_f32(src[o + 1]), bitcast_f32(src[o + 2]), bitcast_f32(src[o + 3])))
+}
+
+/// A bake under way or done: the grids' textures, the buffer a run writes, and how far it is.
+pub struct Bake {
+    side: u32,
+    d: Vec<Texture3d<R16Float>>,
+    a: Vec<Texture3d<Rgba16Float>>,
+    b: Vec<Texture3d<Rgba16Float>>,
+    c: Vec<Texture3d<Rgba16Float>>,
+    scratch: GpuBuffer<u32>,
+    focus: vec3,
+    voxel: f32,
+    held: vec4,
+    /// The grid being baked, whether its distances are done (its substances are next), and the
+    /// samples of the part under way that are asked.
+    level: u32,
+    stuff: bool,
+    at: u32,
+    begun: bool,
+    /// The frames and runs it took, and the samples' work as the compiler counts it.
+    frames: u32,
+    runs: u32,
+    far_work: u32,
+    stuff_work: u32,
+    pub done: bool,
+}
+
+/// A bake of grids `side` samples across (a multiple of 8), as yet with nothing asked.
+pub fn bake(side: u32) -> Bake {
+    var d: Vec<Texture3d<R16Float>> = Vec::new()
+    var a: Vec<Texture3d<Rgba16Float>> = Vec::new()
+    var b: Vec<Texture3d<Rgba16Float>> = Vec::new()
+    var c: Vec<Texture3d<Rgba16Float>> = Vec::new()
+    let half = max(side / 2, 1)
+    for _k in 0..LEVELS {
+        d.push(texture3d(width: side, height: side, depth: side))
+        a.push(texture3d(width: half, height: half, depth: half))
+        b.push(texture3d(width: half, height: half, depth: half))
+        c.push(texture3d(width: half, height: half, depth: half))
+    }
+    Bake {
+        side: side,
+        d: take d,
+        a: take a,
+        b: take b,
+        c: take c,
+        scratch: buffer(max(side * side * side, half * half * half * STUFF_WORDS)),
+        focus: vec3(0.0),
+        voxel: 1.0,
+        held: vec4(0.0, 0.0, 0.0, 1.0),
+        level: 0,
+        stuff: false,
+        at: 0,
+        begun: false,
+        frames: 0,
+        runs: 0,
+        far_work: 0,
+        stuff_work: 0,
+        done: false,
+    }
+}
+
+impl Bake {
+    /// A frame's share of the bake of `m` about `focus`: as many runs as `FRAME_SHARE` of the
+    /// GPU's step holds. The first call sets the grids: the last holds the sphere that holds all
+    /// matter. True once every grid is baked (and then it does nothing).
+    pub fn step<M: Field<Substance>>(mut self, m: Matter<M>, focus: vec3) -> bool {
+        if self.done {
+            return true
+        }
+        if !self.begun {
+            self.begun = true
+            self.focus = focus
+            self.held = m.held
+            // The last grid's half width reaches the far side of the sphere from the focus.
+            let reach = length(m.held.xyz - focus) + m.held.w
+            self.voxel = reach / (0.5 * f32(self.side) * f32(1 << (LEVELS - 1)))
+        }
+        self.frames += 1
+        label("march_bake")
+        let step = f32(limits().step_work) * 1000.0
+        var left = step * FRAME_SHARE
+        let half = max(self.side / 2, 1)
+        while left > 0.0 && !self.done {
+            let k = self.level
+            let h = self.voxel * f32(1 << k)
+            let origin = self.focus - vec3(0.5 * f32(self.side) * h)
+            if !self.stuff {
+                let total = self.side * self.side * self.side
+                let w = kernel_work(baked_far.bind(m: m, origin: origin, voxel: h, side: self.side, first: 0, count: 0, out: mut self.scratch))
+                self.far_work = w
+                let each = f32(w) + 200.0
+                let n = min(min(max(u32(step * RUN_SHARE / each) / 64, 1), RUN_GROUPS) * 64, total - self.at)
+                dispatch(baked_far.bind(m: m, origin: origin, voxel: h, side: self.side, first: self.at, count: n, out: mut self.scratch), over: n)
+                self.runs += 1
+                left -= f32(n) * each
+                self.at += n
+                if self.at >= total {
+                    dispatch(baked_far_put.bind(src: self.scratch.items(), side: self.side, out: mut self.d[k]), over: (self.side, self.side, self.side))
+                    self.stuff = true
+                    self.at = 0
+                }
+            } else {
+                let total = half * half * half
+                let w = kernel_work(baked_stuff.bind(m: m, origin: origin, voxel: 2.0 * h, side: half, first: 0, count: 0, out: mut self.scratch))
+                self.stuff_work = w
+                let each = f32(w) + 200.0
+                let n = min(min(max(u32(step * RUN_SHARE / each) / 64, 1), RUN_GROUPS) * 64, total - self.at)
+                dispatch(baked_stuff.bind(m: m, origin: origin, voxel: 2.0 * h, side: half, first: self.at, count: n, out: mut self.scratch), over: n)
+                self.runs += 1
+                left -= f32(n) * each
+                self.at += n
+                if self.at >= total {
+                    dispatch(baked_stuff_put.bind(src: self.scratch.items(), side: half, part: 0, out: mut self.a[k]), over: (half, half, half))
+                    dispatch(baked_stuff_put.bind(src: self.scratch.items(), side: half, part: 1, out: mut self.b[k]), over: (half, half, half))
+                    dispatch(baked_stuff_put.bind(src: self.scratch.items(), side: half, part: 2, out: mut self.c[k]), over: (half, half, half))
+                    self.stuff = false
+                    self.at = 0
+                    self.level += 1
+                    if self.level >= LEVELS {
+                        self.done = true
+                    }
+                }
+            }
+        }
+        if self.done {
+            let s = f64(self.side)
+            let samples = f64(LEVELS) * (s * s * s + s * s * s / 8.0)
+            let work = f64(LEVELS) * (s * s * s * f64(self.far_work) + s * s * s / 8.0 * f64(self.stuff_work))
+            let mib = f64(LEVELS) * (s * s * s * 2.0 + s * s * s / 8.0 * 24.0) / 1048576.0
+            print(f"baked: done in {self.frames} frames, {self.runs} runs: {LEVELS} grids {self.side} across about ({self.focus.x}, {self.focus.y}, {self.focus.z}), voxels {self.voxel * 1000.0} mm to {self.voxel * 1000.0 * f32(1 << (LEVELS - 1))} mm, {samples} samples, {mib} MiB; a distance {self.far_work} work, a substance {self.stuff_work}, {work} work in all")
+        }
+        self.done
+    }
+
+    /// The baked field: the grids' samples as a field.
+    pub fn field(self) -> Baked {
+        Baked {
+            l0: Level { t: self.d[0].to_handle() },
+            l1: Level { t: self.d[1].to_handle() },
+            l2: Level { t: self.d[2].to_handle() },
+            l3: Level { t: self.d[3].to_handle() },
+            l4: Level { t: self.d[4].to_handle() },
+            s0: Stuff { a: self.a[0].to_handle(), b: self.b[0].to_handle(), c: self.c[0].to_handle() },
+            s1: Stuff { a: self.a[1].to_handle(), b: self.b[1].to_handle(), c: self.c[1].to_handle() },
+            s2: Stuff { a: self.a[2].to_handle(), b: self.b[2].to_handle(), c: self.c[2].to_handle() },
+            s3: Stuff { a: self.a[3].to_handle(), b: self.b[3].to_handle(), c: self.c[3].to_handle() },
+            s4: Stuff { a: self.a[4].to_handle(), b: self.b[4].to_handle(), c: self.c[4].to_handle() },
+            focus: self.focus,
+            voxel: self.voxel,
+            held: self.held,
+            side: f32(self.side),
+            version: 1,
+        }
+    }
+}

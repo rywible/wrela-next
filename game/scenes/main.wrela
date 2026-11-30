@@ -47,6 +47,7 @@ use engine::mesh::rings::{COARSE_BATCHES, COARSE_ROWS, COARSE_ROW_WORDS}
 use engine::picture::screen::show
 use engine::matter::edits::{WorldEdits, edit_capsule_sub, edit_sphere_sub, edited, world_edits}
 use engine::mesh::draw::{MeshSight, MeshWorld, mesh_sight}
+use engine::march::baked::{Bake, bake}
 use engine::march::march::{MarchSight, march_sight}
 use engine::picture::eye::Eye
 use engine::matter::height::{Height, HeightSample}
@@ -104,6 +105,14 @@ pub const MARCH_STEP: u32 = 1000
 pub const MARCH_SCALE: u32 = 1
 /// Whether each frame is the marcher's peak work rate's pass alone (`tools/march --peak`).
 pub const MARCH_PEAK: bool = false
+/// An experiment (`engine::march::baked`): with `MARCH`, the marcher asks samples of the world's
+/// field in place of the field, nested grids `BAKED` samples across baked over the run's first
+/// frames (0: the field itself). The world is baked as it stands at the first frame: what moves
+/// is still. With `BAKED_MOVERS`, in the scenes that have things that move (10 and 11), only
+/// the still things are baked and the moving ones stay fields asked beside the samples (without
+/// it SCENE 11's bodies are left out: 256 of them are past what one field holds).
+pub const BAKED: u32 = 0
+pub const BAKED_MOVERS: bool = false
 
 /// Whether the engine's sun visibility is held to the reference's shadow rays
 /// (`engine::judge::sunlight`): the scene is drawn until its meshes are settled (`SUN_SETTLE` frames
@@ -283,6 +292,8 @@ impl Medium for SeaMist {
 pub struct Program {
     mesh: MeshSight,
     march: MarchSight,
+    /// The world's samples (`BAKED`).
+    bake: Bake,
     judging: Judging<SHOW>,
     walk: Move,
     rig: Rig,
@@ -316,6 +327,7 @@ pub fn init() -> Program {
     Program {
         mesh: mesh_sight(gi: !JUDGE || SKY_HIDDEN, place: PLACE, cell_px: CELL_PX),
         march: marched_sight(),
+        bake: bake(if BAKED > 0 { BAKED } else { 8 }),
         judging: judging::<SHOW>(
             reference(looks: LOOKS, rays: RAYS, bounces: 0, light: if SKY_HIDDEN { WHOLE } else {
                 SIMPLE
@@ -683,6 +695,24 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         } else if VIEW == 5 {
             turning_eye(ARENA_EYE, p.frames)
         } else { ARENA_EYE }
+        if MARCH && BAKED > 0 && BAKED_MOVERS {
+            // The still things as samples, the moving ones as their fields beside them.
+            let still = one(arena_courtyard()).and(one(arena_pillars())).and(one(arena_brazier_stands()))
+            if !baked_ready(mut p, still, arena_eye.toward) {
+                return
+            }
+            let beside = one(p.bake.field())
+                .and(one(arena_flames(t).union()))
+                .and(one(parry_arc(t)))
+                .and(one(ward_halo(t)))
+                .and(one(ward_tether(t)))
+                .and(one(rival_orb(t)))
+                .and(one(glass_barrage(t).union()))
+                .and(one(hero))
+                .and(one(rival))
+            marched_now(mut p, beside, arena_sky, arena_look, arena_eye, width, height)
+            return
+        }
         if MARCH {
             // The marcher asks one field: the pools' things joined (the sea, the mist and the
             // sand's grains are not marched yet).
@@ -1008,6 +1038,38 @@ fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engi
         p.march.show()
         return
     }
+    if BAKED > 0 {
+        if !baked_ready(mut p, world, eye.toward) {
+            return
+        }
+        marched_now(mut p, one(p.bake.field()), sky, look, eye, width, height)
+        return
+    }
+    marched_now(mut p, world, sky, look, eye, width, height)
+}
+
+/// A frame's share of the bake of `world` about `focus` (`BAKED`: the first call's world and
+/// focus are the bake's). False while it goes on: the frame then draws nothing and isn't
+/// counted, so the scene's time and its eye stand until the samples are whole.
+fn baked_ready<W: engine::matter::world::World>(p: mut Program, world: W, focus: vec3) -> bool {
+    if p.bake.step(matter(world.field()), focus) {
+        return true
+    }
+    p.frames -= 1
+    p.march.show()
+    false
+}
+
+/// A frame of `world` through `eye` drawn by the marcher, its rays counted at `MARCH_COUNT`.
+fn marched_now<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
+    p: mut Program,
+    world: W,
+    sky: S,
+    look: L,
+    eye: Eye,
+    width: u32,
+    height: u32,
+) {
     if p.frames == MARCH_COUNT {
         p.march.count()
     }
@@ -1026,6 +1088,22 @@ fn marched_crowd<W: engine::matter::world::World, P: Field<engine::matter::subst
     width: u32,
     height: u32,
 ) {
+    if BAKED > 0 {
+        // The world as samples; the crowd as its fields beside them, or left out.
+        if !baked_ready(mut p, world, eye.toward) {
+            return
+        }
+        if p.frames == MARCH_COUNT {
+            p.march.count()
+        }
+        if BAKED_MOVERS {
+            p.march.draw_crowd(one(p.bake.field()), crowd, sky, look, eye, width, height)
+        } else {
+            p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+        }
+        p.march.show()
+        return
+    }
     if p.frames == MARCH_COUNT {
         p.march.count()
     }

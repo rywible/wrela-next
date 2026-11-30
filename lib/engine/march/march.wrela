@@ -34,7 +34,7 @@ use std::collections::Vec
 use std::field::{Field, Held, Sphere, With, held}
 use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DrawArgs, FragCoord, GlobalId, GpuBuffer, GpuSpan, InstanceIndex, LocalId,
-    SharedAtomics, Slots, VertexIndex, WorkgroupId, append_buffer, buffer_of, copy_texture, subgroup_any,
+    SharedAtomics, Slots, VertexIndex, WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
     subgroup_exclusive_add, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass, buffer,
     dispatch, draw, features, label, limits, read, texture, write,
 }
@@ -757,9 +757,30 @@ fn counted(eye: Texture<Rgba32Float>, sun: Texture<Rgba32Float>, coarse: Texture
     }
 }
 
+/// What one ask of matter costs, as the compiler counts a kernel that does it once
+/// (`std::gpu::kernel_work` of these; never dispatched): how far it is, which way it faces, what
+/// it is made of. (A kernel, not `std::derive::work` of a closure: a closure can't capture a
+/// field whose data is a texture, `march::baked`.)
+@compute(64)
+fn far_probed<M: Field<Substance>>(m: Matter<M>, out: mut Slots<f32>, id: GlobalId) {
+    out[id] = m.far(vec3(f32(id.x)))
+}
+
+@compute(64)
+fn facing_probed<M: Field<Substance>>(m: Matter<M>, out: mut Slots<f32>, id: GlobalId) {
+    out[id] = m.facing_over(vec3(f32(id.x)), vec3(0.0, 1.0, 0.0), 0.001).x
+}
+
+@compute(64)
+fn made_probed<M: Field<Substance>>(m: Matter<M>, out: mut Slots<f32>, id: GlobalId) {
+    out[id] = m.made_of(vec3(f32(id.x))).albedo.x
+}
+
 /// The marcher as a way to see a world: what it drew (`drawn`), its rays' states between rounds,
 /// and what it said of them.
 pub struct MarchSight {
+    /// Where the probes of an ask's work would write (`far_probed`).
+    probe: GpuBuffer<f32>,
     /// What it drew, at its own size (the screen's over `scale`).
     pub drawn: Picture,
     /// How many times smaller than the screen it draws (1: the screen's size), the upscale that
@@ -815,6 +836,7 @@ pub struct MarchSight {
 pub fn march_sight() -> MarchSight {
     MarchSight {
         drawn: picture(width: 1, height: 1),
+        probe: buffer(64),
         scale: 1,
         up: upscale(),
         full: picture(width: 1, height: 1),
@@ -996,14 +1018,14 @@ impl MarchSight {
         let cb: GpuBuffer<Held<P>> = if n == 0 { buffer(1) } else { buffer_of(items) }
         let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: if self.plan_step >= 3 { OVER } else { 1.0 } }
         // A step's work: the world's, each thing's kept bound asked, and two things asked whole.
-        let step = std::derive::work(|p: vec3| m.far(p)) + n * 40 + (if n > 0 { CROWD_NEAR * item_work } else { 0 })
+        let step = kernel_work(far_probed.bind(m: m, out: mut self.probe)) + n * 40 + (if n > 0 { CROWD_NEAR * item_work } else { 0 })
         let steps = round_steps(step)
         let b = bands(width, height, steps, step)
         if !self.said {
             self.said = true
             self.step_work = step
-            self.surface_work = std::derive::work(|p: vec3| m.facing_over(p, vec3(0.0, 1.0, 0.0), 0.001).x) + 4 * (n * 40 + CROWD_NEAR * item_work)
-            self.light_work = std::derive::work(|p: vec3| m.made_of(p).albedo.x) + 4 * 400 + n * 40 + CROWD_NEAR * item_work
+            self.surface_work = kernel_work(facing_probed.bind(m: m, out: mut self.probe)) + 4 * (n * 40 + CROWD_NEAR * item_work)
+            self.light_work = kernel_work(made_probed.bind(m: m, out: mut self.probe)) + 4 * 400 + n * 40 + CROWD_NEAR * item_work
             let f = features()
             print(f"march: the plan's steps to {self.plan_step}; step work {step} (the world's field, `Matter::far`), steepness {m.steep} (a crowd of {n}: {crowd_steep}), bound radius {w.held.w} m, rounds of {steps} steps in {b} bands, a facing {self.surface_work} work and a light {self.light_work}, eye {rounds(EYE_STEPS, steps)} rounds, sun {rounds(SUN_STEPS, steps)} rounds; subgroups {f.subgroups} of {f.subgroup_min} to {f.subgroup_max} invocations")
         }
