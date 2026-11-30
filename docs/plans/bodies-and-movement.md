@@ -429,6 +429,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-29 | `a3` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch moe, 600 updates, done | 5.38 |
 | 2026-11-29 | `d1` (L4): distillation probe: f5 (1.55 M) teaches mlp 256,256,256 on the benchmark (128 clips), DAgger, 400 steps, done | 1.07 |
 | 2026-11-29 | `w1` (L4): the whole import with karate, multiact and pushes (4,514 clips, 32.4 h): r5's weights (runs 60.7%), 3000 updates, stopped | 5.32 |
+| 2026-11-29 | `w2` (L4): the whole import with each lost support lowered to the floor (4,517 clips): w1's weights (1052 updates, 69.4%), 2500 updates, stopped | 6.91 |
 
 #### A new machine
 
@@ -1187,6 +1188,14 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   codes by the movement (the set has no table of them): `S01` the hands' techniques (the feet
   rise 8 to 12 cm), `S02` to `S05` kicks (the foot 0.7 to 1.4 m up; `S05-E04` 18 cm): four
   fifths of its clips kick, each 7 to 12 s of kicks, as ACCAD's kicks (2 of 12 followed).
+  `w2` held at 74.8% of the training clips and 65.7% of the test clips from 1,000 updates to
+  1,250 (karate 29 and 28%), stopped at 1,474. Its checkpoint played on popos's CPU (34 karate
+  clips, 1 min 54 s): the hands' techniques 5 of 7 followed, the kicks 3 of 27, nearly each
+  falling in its first kick or half a second after. Before the kick the capture steps low and
+  fast (the foot 3 to 5 cm up at up to 2.25 m/s): the body's foot is in the air through it (no
+  friction holds it) and lands 250 to 380 mm short, its pelvis 250 to 300 mm off, and its kick
+  from there reaches half the height. A tracker of karate's clips alone (`k1`, from `w2`), as
+  the runs' (`r5`), then both taught to one net (`--teacher w2,k1 --teacher-for karate=1`).
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
