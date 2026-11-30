@@ -73,7 +73,7 @@ use std::time::now
 
 /// The bricks asked for that a frame holds (an index each is put in by its key: two that meet
 /// there, one waits a frame), and the bricks a frame takes and bakes at the most.
-const ASKS: u32 = 8192
+const ASKS: u32 = 32768
 pub const JOBS: u32 = 4096
 /// The store's finest voxel (m) where its space allows it: a pixel's footprint 30 cm off a
 /// 1280-wide eye, and less than a pixel's footprint 60 cm off one 2560 wide.
@@ -81,6 +81,9 @@ const FINE: f32 = 0.00025
 /// The frames a brick is kept after it was last seen; what a coarsest brick is marked used at
 /// (`PINNED`: kept while the store lives); and the bit of a job's depth that says it is one.
 const KEEP: u32 = 30
+/// The store's first frame's number: far enough past 0 that a slot never used (its frame 0) is
+/// past `KEEP` from the first frame on.
+const FIRST_FRAME: u32 = 1000
 const PINNED: u32 = 0xFFFFFFF0
 const PIN_BIT: u32 = 0x80000000
 /// The level whose brick is a cell of a split cell's own grid (`march::survey::SUB` a cell's side):
@@ -165,19 +168,39 @@ fn ask(asks: mut Atomics<u32>, k: u32, c: vec3u, late: u32) {
     ask_key(mut asks, key_word(k, c), c.z, late)
 }
 
-/// Asks for the brick of key `key` and depth `z`.
+/// Asks for a brick a ray toward the sun would read (key `key`, depth `z`), where no other ask
+/// holds its place in the list: an eye's asks come first, and a frame's rays toward the sun ask
+/// for more than the list holds.
+fn ask_spare(asks: mut Atomics<u32>, key: u32, z: u32) {
+    let w = key + 1
+    let i = bucket_of(w, z, ASKS - 1) * ASK_WORDS
+    let (_, free) = asks.compare_exchange_weak(i, 0, w)
+    if free {
+        asks.store(i + 1, z)
+        asks.store(i + 2, checked(w, z))
+        asks.store(i + 3, 0)
+    }
+}
+
+/// Asks for the brick of key `key` and depth `z`, `late` levels coarser than asked being there
+/// now: where another ask holds its place in the list, the later of the two (the lateness kept
+/// at the place first, so another no later does not overwrite it).
 fn ask_key(asks: mut Atomics<u32>, key: u32, z: u32, late: u32) {
     let w = key + 1
     let i = bucket_of(w, z, ASKS - 1) * ASK_WORDS
+    if asks.load(i) != 0 && asks.max(i + 3, late) >= late {
+        // (An ask as late, or later, holds the place: this one, or one more needed.)
+        return
+    }
+    asks.store(i + 3, late)
     asks.store(i, w)
     asks.store(i + 1, z)
     asks.store(i + 2, checked(w, z))
-    asks.store(i + 3, late)
 }
 
 /// What a point `p` of a seen surface in a samples cell does, its pixel asking level `want`: the
 /// finest brick there no finer than asked is marked used (a coarsest brick stays `PINNED`); where
-/// that is coarser than asked, the brick one level finer is asked for; where it is the one asked
+/// that is coarser than asked, the brick asked for is (the later, the sooner: `store_queue`); where it is the one asked
 /// and levels are blended, the next coarser is marked, or asked for. How many levels coarser than
 /// asked the brick is (`LEVELS` less `want` for none).
 fn seen_at(
@@ -455,32 +478,6 @@ fn store_runs(count: u32, descs: [u32], listed: [u32], args: mut Slots<DispatchA
     let first = descs[o + 1]
     let n = if have > first { min(have - first, descs[o + 2]) } else { 0 }
     args[id] = DispatchArgs { x: (n * descs[o + 3] + 63) / 64, y: 1, z: 1 }
-}
-
-/// A brick used this frame or the last keeps the brick one level coarser round it (`id.x` a
-/// slot): so the levels between a coarse brick and the fine ones in use stay, and a coarse brick
-/// whose every part has a brick one level finer is not drawn where those answer (`box_listed`).
-/// (A level a frame: a chain of them is kept while its finest is used.)
-@compute(64)
-fn store_kept_up(frame: u32, slots: u32, mask: u32, keys: [u32], index: [u32], used: mut Atomics<u32>, id: GlobalId) {
-    if id.x >= slots {
-        return
-    }
-    let u = used.load(id.x)
-    let w = keys[id.x * 2]
-    if w == 0 || u == PINNED || u + 1 < frame || (w - 1) & BARE_BIT != 0 {
-        return
-    }
-    let key = w - 1
-    let k = (key >> 26) & 7
-    if k + 1 >= LEVELS {
-        return
-    }
-    let c = vec3u((key >> 13) & 8191, key & 8191, keys[id.x * 2 + 1]) / 2
-    let s = found_in(index, mask, k + 1, c)
-    if is_real(s) {
-        let _ = used.max(s, frame)
-    }
 }
 
 /// Each job takes the next slot round the atlas whose brick was not used for `KEEP` frames, of
@@ -839,7 +836,10 @@ fn box_listed(
                 // diagonal.
                 if f32(k) + 1.0 >= floor(asked) && z >= -r && abs(dot(rel, v.right)) * fx <= z + r * (fx + 1.0) && abs(dot(rel, v.up)) * v.focal <= z + r * (v.focal + 1.0) {
                     var drawn = parts[id.x]
-                    let stands_in = k > 0 && asked < f32(k)
+                    // (Its parts answered by finer bricks are left out only where every pixel of
+                    // its box asks finer than it: by the level asked at its far side.)
+                    let far = log2(max((length(rel) + r) * v.pixel(), 1.0e-9) / fine) + bias
+                    let stands_in = k > 0 && far < f32(k)
                     if stands_in {
                         if !asked_whole {
                             asked_whole = true
@@ -982,7 +982,8 @@ fn box_fs(
         None => {},
     }
     let p = eye + d * t
-    // (Where its kind's tree proves no surface is, a coarse brick's blurred surface stands off.)
+    // (Where its kind's survey proves no surface is, or outside its grid, where none is, a coarse
+    // brick's blurred surface stands off.)
     let tw = survey_cell(trees, cells, placing_of(places, which).kind, p)
     match prove_surveyed_empty(tw != OUTSIDE && cell_what(tw) == EMPTY) {
         Some(proof) => discard_proven(proof),
@@ -1007,23 +1008,30 @@ fn box_fs(
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    let q = clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
-    // (Its four samples no farther off than the brick's nearest side, so none is held at a
-    // side and the slope is the samples' own there.)
-    let room = min(q, vec3(f32(BRICK)) - q)
-    let h = clamp(min(room.x, min(room.y, room.z)), 0.05, 0.5)
-    var g = vec3(0.0)
-    for c in 0..4 {
-        let e = vec3(if c == 0 || c == 3 { 1.0 } else { -1.0 }, if c >= 2 { 1.0 } else { -1.0 }, if c == 1 || c == 3 { 1.0 } else { -1.0 })
-        let at = clamp(q + e * h, vec3(0.0), vec3(f32(BRICK)))
-        let fs = atlas.sample_level(smp, (s0 + at) / dims)
-        g = g + e * fs
-    }
+    let g = brick_slope(s0, clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK))), dims, atlas, smp)
     // The surface's facing and the ray's way in the world: the store's, turned as the instance is.
     let turn = placing_of(places, which).turn
     let way = turn.rotate(d)
     let n = if dot(g, g) > 1.0e-20 { turn.rotate(normalize(g)) } else { -way }
     WithDepthBehind { color: vec4(n, t), depth: NEAR / max(t * dot(way, v.forward), NEAR) }
+}
+
+/// The slope of a brick's distance at `q` (in its cells; its samples' place in the atlas from
+/// `s0`): over four samples half a cell off, about a point within half a cell of `q` that holds
+/// them all in the brick. (Not nearer each other: the filter reads between samples to some
+/// 256ths of a cell, and two reads a twentieth of a cell apart differ by its steps, not the
+/// slope: a brick's side cut the surface into lines of wrong facings.)
+fn brick_slope(s0: vec3, q: vec3, dims: vec3, atlas: Texture3d<R16Float>, smp: Sampler) -> vec3 {
+    let h = 0.5
+    let m = clamp(q, vec3(h), vec3(f32(BRICK) - h))
+    var g = vec3(0.0)
+    for c in 0..4 {
+        let e = vec3(if c == 0 || c == 3 { 1.0 } else { -1.0 }, if c >= 2 { 1.0 } else { -1.0 }, if c == 1 || c == 3 { 1.0 } else { -1.0 })
+        let at = m + e * h
+        let fs = atlas.sample_level(smp, (s0 + at) / dims)
+        g = g + e * fs
+    }
+    g
 }
 
 // ---- The sun's rays: by each kind's tree and the store's samples --------------------------------
@@ -1114,7 +1122,7 @@ fn sun_bricks(
             }
             going = false
             if sl == NO_SLOT {
-                ask_key(mut asks, key | BARE_BIT, c.z, 0)
+                ask_spare(mut asks, key | BARE_BIT, c.z)
                 if fs > 1.0e29 {
                     // (The first not baked yet: a samples cell's coarsest brick, kept while its
                     // kind is in the world, says till it is.)
@@ -1856,7 +1864,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         origin: vec3(0.0),
         fine: 1.0,
         begun: false,
-        frame: 1000,
+        frame: FIRST_FRAME,
         most: JOBS,
         depth: depth_texture(width: 1, height: 1),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
@@ -2112,7 +2120,7 @@ impl Store {
             names.push_str("not matter")
         }
         let ms = (now() - began) * 1000.0
-        print(f"store: kind {k}: its tree {n.x} by {n.y} by {n.z} cells of {cell} m: {t.cells_of(EMPTY)} empty, {t.cells_of(SOLID)} solid, {t.cells_of(PLANE)} plane in {t.nodes_of(PLANE)} nodes, {t.cells_of(SAMPLES)} samples, {t.split()} split, {samples} with samples; {t.asked} boxes asked, {ms} ms; its materials: {names}")
+        print(f"store: kind {k}: its survey {n.x} by {n.y} by {n.z} cells of {cell} m: {t.cells_of(EMPTY)} empty, {t.cells_of(SOLID)} solid, {t.cells_of(PLANE)} plane in {t.nodes_of(PLANE)} nodes, {t.cells_of(SAMPLES)} samples, {t.split()} split, {samples} with samples; {t.asked} boxes asked, {ms} ms; its materials: {names}")
         self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
     }
 
@@ -2122,7 +2130,7 @@ impl Store {
         let done = self.begun && self.pins_sent * 2 >= u32(self.pins.len()) && self.frame >= self.pins_frame + 2
         if done && !self.loaded_said && self.load_began > 0.0 {
             self.loaded_said = true
-            print(f"store: loaded in {(now() - self.load_began) * 1000.0} ms: {u32(self.ids.len())} kinds, {u32(self.pins.len()) / 2} coarsest bricks, {u32(self.tree_cells.len())} cells, {u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)} nodes")
+            print(f"store: loaded in {(now() - self.load_began) * 1000.0} ms and {self.frame - FIRST_FRAME} frames: {u32(self.ids.len())} kinds, {u32(self.pins.len()) / 2} coarsest bricks, {u32(self.tree_cells.len())} cells, {u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)} nodes")
         }
         done
     }
@@ -2427,7 +2435,6 @@ impl Store {
             )
             row += rows
         }
-        dispatch(store_kept_up.bind(frame: self.frame, slots: self.slots, mask: mask, keys: self.keys.items(), index: self.kept.items(), used: mut self.used), over: self.slots)
         label("store_take")
         dispatch(store_queue.bind(most: self.most, turn: 0, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         dispatch(store_queue.bind(most: self.most, turn: 1, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)

@@ -238,7 +238,8 @@ def step_samples(res, opts):
         res.hold(f"samples/{label}", f"samples: {label}", round(passes.get(label, 0.0), 2), share=TIME_ROOM, room=0.1, unit=" ms")
 
 
-KIND = re.compile(r"store: kind (\d+), thing (\d+): .*its materials: (.*)$")
+KIND = re.compile(r"store: kind (\d+), thing (\d+): its box")
+MATERIALS = re.compile(r"store: kind (\d+): its survey .*its materials: (.*)$")
 AGAIN = re.compile(r"store: thing (\d+) is kind (\d+) again")
 WEIGHS = re.compile(r"store: kind (\d+) weighs ([\d.e+-]+) kg")
 
@@ -252,15 +253,19 @@ def step_kinds(res, opts):
         return
     p = run([os.path.join(TOOLS, "gpu"), "--timeout", "600", out, "--size", "640x416", "--frames", "120"])
     kinds = {}
+    made = {}
     for line in p.stdout.splitlines():
         m = KIND.search(line)
         if m:
-            kinds[int(m.group(1))] = (int(m.group(2)), m.group(3))
+            kinds[int(m.group(1))] = int(m.group(2))
+        m = MATERIALS.search(line)
+        if m:
+            made[int(m.group(1))] = m.group(2)
     again = {(int(a), int(b)) for a, b in AGAIN.findall(p.stdout)}
     weighs = {int(k): float(w) for k, w in WEIGHS.findall(p.stdout)}
     res.must("kinds: four things, three kinds", "3", str(len(kinds)), p.returncode == 0 and len(kinds) == 3)
     res.must("kinds: the second table is the first's", "thing 3 is kind 1", "yes" if (3, 1) in again else "no", (3, 1) in again)
-    named = all(m and m != "not matter" for _, m in kinds.values())
+    named = all(made.get(k) and made[k] != "not matter" for k in kinds)
     res.must("kinds: each has its materials", "all", "all" if named else "not all", named and len(kinds) > 0)
     heavy = all(weighs.get(k, 0.0) > 0.0 for k in kinds)
     res.must("kinds: each has its mass", "all", ", ".join(f"{weighs.get(k, 0.0):.4g} kg" for k in sorted(kinds)), heavy and len(kinds) > 0)
@@ -299,7 +304,8 @@ def step_tour(res, opts):
     # (The frames the samples under the store take to bake are not the scene's: 60 is room.)
     frames = 60 + TOUR_STILL + TOUR_WALK + 10
     p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(frames), "--timestamps"])
-    m = re.search(r"baked: done in (\d+) frames", p.stdout)
+    # (The frames the store takes to load its kinds' coarsest bricks are drawn by no one.)
+    m = re.search(r"store: loaded in [\d.]+ ms and (\d+) frames", p.stdout)
     spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
     if p.returncode != 0 or not m or not spans:
         res.must("tour: the run", "runs", "fails", False)

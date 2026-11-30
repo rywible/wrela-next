@@ -1,7 +1,7 @@
 # Plan: the samples engine
 
 Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is built, with three
-items open (its section).
+items open (its section). Phase 3 is done (2026-11-30), with two items open (its section).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -86,7 +86,7 @@ The judge compares the picture from samples with the picture from the field, on 
 | Brick | A cube of samples of one kind at one level: 8 cells on each side |
 | Level | The size of a voxel. Each level is two times the size of the level below it. |
 | Store | The memory that holds the bricks, and the index that finds them |
-| Survey of a kind | A small tree, made at build, that says what each part of the kind's box is |
+| Tree of a kind | A small tree, made at build, that says what each part of the kind's box is (the engine's `march::survey`) |
 | Node | One part of the tree of a kind: empty, solid, a plane, or samples |
 | Box | The box of a brick. The rasterizer draws it for the eye's rays. |
 | Marcher | The pass that sends a ray through a field's code |
@@ -212,6 +212,28 @@ Goal: each kind has its own coarse data in its own frame. Thus an instance can m
 
 Done when: no pass reads a grid in world space, an instance that turns and moves each frame
 passes the judge, and the gate passes.
+
+Done on 2026-11-30. Each kind has its tree (`engine::march::survey`), made on the CPU when the
+engine finds the kind. A cell that the proof cannot decide is split into its own grid of 4 cells
+on each side. An empty node also keeps the plane under its distances and the box of the empty
+node it was cut from. The store bakes the coarsest brick of each samples cell when the kind
+loads. The boxes, the rays to the sun, what the frame saw and the marcher's read all read the
+trees. The dense grids in world space are gone. SCENE 13 `VIEW` 7 turns and moves a table each
+frame, and the gate's `still` step judges it.
+
+The load time of each scene on the M4 (the engine finds the kinds, makes their trees and bakes
+their coarsest bricks): SCENE 0, 4, 9 and 15 under 0.4 s, SCENE 13 1.0 s, SCENE 14 1.2 s,
+SCENE 10 and 16 2.1 s, SCENE 8 6.0 s, SCENE 11 6.3 s, SCENE 1 8.9 s. The tree of a kind with
+an expensive field takes most of it (SCENE 1: 8.8 s for 740,000 boxes asked).
+
+These do not yet hold:
+
+- Five scenes load in more than 2 seconds. Section 9 makes a file on disk necessary there: keep
+  each kind's tree under its identity, and make the tree again only for a new kind. The host
+  has no file for a client yet. A faster tree (decided on the GPU) is the other method.
+- The passes went from 17.8 ms to 25.8 ms (the boxes 9.0, the sun 9.0, the light 3.7) and the
+  tour's span from 22.5 to 23.7 ms. The trees answer where the dense grids did, and each read
+  asks up to three instances. Phases 4 and 5 hold them to the budget.
 
 ### Phase 4: instances through the grid of near things
 
