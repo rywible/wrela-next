@@ -1208,6 +1208,18 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   `k2a` 59.9, 62.1, 64.7% (the test clips 66.5% at its end), `k2b` 60.3, 64.8, 65.2% (65.2%),
   12% slower (21,260 samples a second against 24,160): the same within 5 clips, and the option
   is gone.
+  `k3` (from `k2a`'s end, the karate clips alone): 64.6, 67.5, 70.7, 73.0, 73.3, 73.0, 75.8% at 0
+  to 1,500 updates (the test clips 65.9 to 78.0%). Its checkpoint at 1,475 on the 34 clips of the
+  CPU's sample: 26 followed (8 with `w2`). The 8 left are high kicks, each falling in a kick:
+  the capture rolls the pelvis 42 to 67 degrees over the stance leg and puts the toe 1.0 to 1.5
+  m up; the body rolls it 15 to 36 and its toe reaches half as high, its hips' speeds as the
+  capture's (4 to 9 rad/s against 3 to 11) and their torques under the hip's (220 N m flexion,
+  130 abduction). The stance hip's abduction (39 degrees, Norkin and White) and the trunk's side
+  bends are at their ends in such a frame of the capture.
+  Open: the upper thorax's second number (`s4h1`) is at its lower end (-0.209) in 77 to 100% of
+  the frames of every source but CeTI, where its segment stands level in the world (a push's
+  thorax upright and its left-right axis 0.6 degrees from level): how the fit splits that turn
+  into the joint's numbers, not a bent trunk; the pushes, so pinned, are followed 100%.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
