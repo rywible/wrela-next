@@ -27,7 +27,10 @@
 // high 14 bits and its slot in the low 18. A key is a brick's level and its place in bricks from
 // the store's low corner (14 bits each way).
 
-use march::baked::{BRICK, Bake, Baked, FLAT_SLOT, GONE, NO_SLOT, SPARSE, STUFF_TEX, INDEX_W, TEX, WAYS, brick_at, bucket_of, key_word}
+use march::baked::{
+    BRICK, Bake, Baked, FLAT_BIT, GONE, INDEX_W, NO_SLOT, BARE_BIT, SPARSE, STUFF_TEX, TEX, WAYS, brick_at, bucket_of,
+    is_flat, is_real, key_word,
+}
 use matter::matter::Matter
 use mesh::proof::{discard_proven, prove_another_answers, prove_samples_empty}
 use matter::substance::Substance
@@ -53,6 +56,8 @@ pub const JOBS: u32 = 4096
 const FLAT_MOST: f32 = 0.1
 const FLAT_ACROSS: u32 = 5
 const FLAT_STUFF: f32 = 0.004
+/// The flat bricks whose planes are kept: the next taken goes into the next place round them.
+const PLANES: u32 = 262144
 /// The frames a brick is kept after it was last seen.
 const KEEP: u32 = 30
 /// The words of a brick asked for (its key's first word and 1, its depth, a check of the two,
@@ -83,10 +88,11 @@ fn checked(w: u32, z: u32) -> u32 {
     w ^ z.wrapping_mul(2654435761)
 }
 
-/// The slot of the brick of level `k` at `c` in the index as it is kept, or `NO_SLOT`.
-fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
-    let w = key_word(k, c) + 1
-    let b = bucket_of(w - 1, c.z, mask) * WAYS
+/// What the index as it is kept holds for the brick of key `key` (its first word) and depth
+/// `z`: its slot, a flat brick's plane's place with `FLAT_BIT`, or `NO_SLOT`.
+fn found_key(index: [u32], mask: u32, key: u32, z: u32) -> u32 {
+    let w = key + 1
+    let b = bucket_of(key, z, mask) * WAYS
     var slot = NO_SLOT
     var more = true
     for j in 0..WAYS {
@@ -94,8 +100,8 @@ fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
             let e = (b + j) * 2
             if index[e] == 0 {
                 more = false
-            } else if index[e] == w && (index[e + 1] >> 18) == c.z {
-                slot = index[e + 1] & 262143
+            } else if (index[e] & 0x7FFFFFFF) == w && (index[e + 1] >> 19) == z {
+                slot = (index[e + 1] & 524287) | (index[e] & FLAT_BIT)
                 more = false
             }
         }
@@ -103,13 +109,23 @@ fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
     slot
 }
 
+/// What the index holds for the brick of level `k` at `c` as an eye sees it.
+fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
+    found_key(index, mask, key_word(k, c), c.z)
+}
+
 /// Asks for the brick of level `k` at `c`, what is there now `late` levels coarser than asked.
 fn ask(asks: mut Atomics<u32>, k: u32, c: vec3u, late: u32) {
-    let w = key_word(k, c) + 1
-    let i = bucket_of(w, c.z, ASKS - 1) * ASK_WORDS
+    ask_key(mut asks, key_word(k, c), c.z, late)
+}
+
+/// Asks for the brick of key `key` and depth `z`.
+fn ask_key(asks: mut Atomics<u32>, key: u32, z: u32, late: u32) {
+    let w = key + 1
+    let i = bucket_of(w, z, ASKS - 1) * ASK_WORDS
     asks.store(i, w)
-    asks.store(i + 1, c.z)
-    asks.store(i + 2, checked(w, c.z))
+    asks.store(i + 1, z)
+    asks.store(i + 2, checked(w, z))
     asks.store(i + 3, late)
 }
 
@@ -139,7 +155,7 @@ fn seen_at(
         let k = want + step
         if slot == NO_SLOT && k < SPARSE {
             let s = found_in(index, mask, k, brick_at(p, origin, fine, k))
-            if s == FLAT_SLOT {
+            if is_flat(s) {
                 if first == SPARSE {
                     first = k
                     flat = true
@@ -166,7 +182,7 @@ fn seen_at(
         let s2 = found_in(index, mask, want + 1, c2)
         if s2 == NO_SLOT {
             ask(mut asks, want + 1, c2, 0)
-        } else if s2 != FLAT_SLOT {
+        } else if is_real(s2) {
             used.store(s2, frame)
         }
     }
@@ -224,8 +240,9 @@ const TINT_WORDS: u32 = 12
 
 /// Each brick asked for takes a job (`id.x` its place among those asked for), `most` a frame:
 /// its key into the job's first two words (its slot is `store_take`'s to say). In turns: `turn`
-/// 0 takes those whose place is now more than a level coarser than asked, 1 the rest, so what
-/// is most late is baked first.
+/// 0 takes those whose place an eye sees now more than a level coarser than asked, 1 those a
+/// level coarser, 2 those no eye waits for (a ray toward the sun's), so what is most late is
+/// baked first.
 @compute(64)
 fn store_queue(most: u32, turn: u32, asks: [u32], jobs: mut Atomics<u32>, state: mut Atomics<u32>, counts: mut Atomics<u32>, id: GlobalId) {
     if id.x >= ASKS {
@@ -237,7 +254,7 @@ fn store_queue(most: u32, turn: u32, asks: [u32], jobs: mut Atomics<u32>, state:
     if w == 0 || asks[i + 2] != checked(w, z) {
         return
     }
-    if (asks[i + 3] >= 2) != (turn == 0) {
+    if 2 - min(asks[i + 3], 2) != turn {
         return
     }
     counts.add(i: C_ASKED, value: 1)
@@ -253,8 +270,8 @@ fn store_queue(most: u32, turn: u32, asks: [u32], jobs: mut Atomics<u32>, state:
 /// A job's brick's box: its low corner and its side (m).
 fn job_box(jobs: [u32], j: u32, origin: vec3, fine: f32) -> (vec3, f32) {
     let key = jobs[j * JOB_WORDS] - 1
-    let side = fine * f32(BRICK << (key >> 28))
-    (origin + vec3(f32((key >> 14) & 16383), f32(key & 16383), f32(jobs[j * JOB_WORDS + 1])) * side, side)
+    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    (origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs[j * JOB_WORDS + 1])) * side, side)
 }
 
 /// The flat test's distances: point `id.x` of the jobs' (`PROBES` a job, from job `first`), how
@@ -268,7 +285,7 @@ fn store_probe<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, first
         return
     }
     let key = jobs[j * JOB_WORDS]
-    if key == 0 || ((key - 1) >> 28) + 1 >= SPARSE {
+    if key == 0 || (((key - 1) >> 26) & 7) + 1 >= SPARSE {
         return
     }
     let (lo, side) = job_box(jobs, j, origin, fine)
@@ -289,7 +306,7 @@ fn store_tint<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, first:
         return
     }
     let key = jobs[j * JOB_WORDS]
-    if key == 0 || ((key - 1) >> 28) + 1 >= SPARSE {
+    if key == 0 || (((key - 1) >> 26) & 7) + 1 >= SPARSE {
         return
     }
     let (lo, side) = job_box(jobs, j, origin, fine)
@@ -318,12 +335,14 @@ fn store_tint<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, first:
 /// same to `FLAT_STUFF`. (A test at samples, not a proof: detail that passes between them is not
 /// seen. The field's own enclosure, `Surface::slope_affine`, is the proof, and a world's whole
 /// field keeps more in an invocation than a kernel may: one kind's does not.) A flat brick takes
-/// no slot (`FLAT_SLOT`): nothing of it is baked, and its coarser level is read for it. Any
+/// no slot: nothing of it is baked, its plane is kept (`planes`, the next place round them: the
+/// flat brick that was there leaves the index), and its coarser level is read for it. Any
 /// other takes the next slot round the atlas whose brick was not used for `KEEP` frames, of
 /// eight tried; one that finds none is no job (its first word 0). `state` holds the place round
 /// the atlas and the jobs queued this frame; `keys` each slot's key.
 @compute(64)
 fn store_take(
+    origin: vec3,
     fine: f32,
     frame: u32,
     slots: u32,
@@ -332,6 +351,8 @@ fn store_take(
     tints: [u32],
     used: mut Atomics<u32>,
     parts: mut Atomics<u32>,
+    planes: mut Atomics<u32>,
+    plane_keys: mut Atomics<u32>,
     keys: mut Atomics<u32>,
     jobs: mut Atomics<u32>,
     state: mut Atomics<u32>,
@@ -348,7 +369,7 @@ fn store_take(
         return
     }
     let z = jobs.load(o + 1)
-    if ((w - 1) >> 28) + 1 < SPARSE {
+    if (((w - 1) >> 26) & 7) + 1 < SPARSE {
         let b = j * PROBES
         let c0 = bitcast_f32(probes[b])
         let c1 = bitcast_f32(probes[b + 1])
@@ -366,21 +387,46 @@ fn store_take(
             let y1 = mix(mix(c4, c5, u.x), mix(c6, c7, u.x), u.y)
             worst = max(worst, abs(bitcast_f32(probes[b + 8 + t]) - mix(y0, y1, u.z)))
         }
-        if worst <= FLAT_MOST * fine {
+        // Its plane: the slope its corners have on the mean, and its middle's distance. A brick
+        // whose corners stand off that plane (a twist) is not flat.
+        let key = w - 1
+        let side = fine * f32(BRICK << ((key >> 26) & 7))
+        let g = vec3((c1 + c3 + c5 + c7) - (c0 + c2 + c4 + c6), (c2 + c3 + c6 + c7) - (c0 + c1 + c4 + c5), (c4 + c5 + c6 + c7) - (c0 + c1 + c2 + c3)) / (4.0 * side)
+        let mid = 0.125 * (c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7)
+        let h = 0.5 * side
+        let twist = max(
+            max(max(abs(c0 - (mid + h * (-g.x - g.y - g.z))), abs(c1 - (mid + h * (g.x - g.y - g.z)))), max(abs(c2 - (mid + h * (-g.x + g.y - g.z))), abs(c3 - (mid + h * (g.x + g.y - g.z))))),
+            max(max(abs(c4 - (mid + h * (-g.x - g.y + g.z))), abs(c5 - (mid + h * (g.x - g.y + g.z)))), max(abs(c6 - (mid + h * (-g.x + g.y + g.z))), abs(c7 - (mid + h * (g.x + g.y + g.z))))),
+        )
+        if worst <= FLAT_MOST * fine && twist <= FLAT_MOST * fine {
+            // (A brick kept for its distances alone is flat by its distances alone.)
             var off: f32 = 0.0
-            for q in 0..TINT_WORDS {
-                var least: f32 = 1.0e30
-                var top: f32 = -1.0e30
-                for c in 0..TINTS {
-                    let v = bitcast_f32(tints[(j * TINTS + c) * TINT_WORDS + q])
-                    least = min(least, v)
-                    top = max(top, v)
+            if key & BARE_BIT == 0 {
+                for q in 0..TINT_WORDS {
+                    var least: f32 = 1.0e30
+                    var top: f32 = -1.0e30
+                    for c in 0..TINTS {
+                        let v = bitcast_f32(tints[(j * TINTS + c) * TINT_WORDS + q])
+                        least = min(least, v)
+                        top = max(top, v)
+                    }
+                    off = max(off, top - least)
                 }
-                off = max(off, top - least)
             }
             if off <= FLAT_STUFF {
-                jobs.store(o + 2, FLAT_SLOT)
-                jobs.store(o + 3, 0)
+                // Its plane into the next place round the planes, as the distance at a point
+                // `p`: `dot(g, p)` and a constant.
+                let pi = state.add(i: 2, value: 1) % PLANES
+                let centre = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) + vec3(0.5)) * side
+                planes.store(pi * 4, bitcast_u32(g.x))
+                planes.store(pi * 4 + 1, bitcast_u32(g.y))
+                planes.store(pi * 4 + 2, bitcast_u32(g.z))
+                planes.store(pi * 4 + 3, bitcast_u32(mid - dot(g, centre)))
+                jobs.store(o + 2, FLAT_BIT | pi)
+                jobs.store(o + 3, plane_keys.load(pi * 2))
+                jobs.store(o + 4, plane_keys.load(pi * 2 + 1))
+                plane_keys.store(pi * 2, w | FLAT_BIT)
+                plane_keys.store(pi * 2 + 1, z)
                 let _ = counts.add(i: C_FLAT, value: 1)
                 return
             }
@@ -423,12 +469,12 @@ fn store_drop(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3
     }
     let z = jobs[o + 4]
     let slot = jobs[o + 2]
-    let b = bucket_of(old - 1, z, mask) * WAYS
+    let b = bucket_of((old & 0x7FFFFFFF) - 1, z, mask) * WAYS
     for j in 0..WAYS {
         let e = b + j
-        if index.load(e * 2) == old && index.load(e * 2 + 1) == ((z << 18) | slot) {
+        if index.load(e * 2) == old && index.load(e * 2 + 1) == ((z << 19) | (slot & 524287)) {
             index.store(e * 2, GONE)
-            seen.store_at(e % INDEX_W, e / INDEX_W, 0, vec2u(GONE, 0))
+            seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(GONE, 0))
         }
     }
 }
@@ -460,11 +506,12 @@ fn store_put(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3d
                 if now != 0 && now != GONE {
                     taken = true
                 } else {
-                    let (_, did) = index.compare_exchange_weak(e * 2, now, w)
+                    let first = w | (jobs[o + 2] & FLAT_BIT)
+                    let (_, did) = index.compare_exchange_weak(e * 2, now, first)
                     if did {
-                        let v = (z << 18) | jobs[o + 2]
+                        let v = (z << 19) | (jobs[o + 2] & 524287)
                         index.store(e * 2 + 1, v)
-                        seen.store_at(e % INDEX_W, e / INDEX_W, 0, vec2u(w, v))
+                        seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(first, v))
                         put = true
                     }
                 }
@@ -483,8 +530,8 @@ fn job_of(jobs: [u32], j: u32, ax: u32, ay: u32) -> (u32, vec3, vec3u) {
     let key = jobs[o] - 1
     let slot = jobs[o + 2]
     (
-        key >> 28,
-        vec3(f32((key >> 14) & 16383), f32(key & 16383), f32(jobs[o + 1])),
+        (key >> 26) & 7,
+        vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs[o + 1])),
         vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay)),
     )
 }
@@ -508,7 +555,7 @@ fn store_far<M: Field<Substance>>(
     if j >= JOBS {
         return
     }
-    if jobs[j * JOB_WORDS] == 0 || jobs[j * JOB_WORDS + 2] == FLAT_SLOT {
+    if jobs[j * JOB_WORDS] == 0 || is_flat(jobs[j * JOB_WORDS + 2]) {
         return
     }
     let (k, c, s) = job_of(jobs, j, ax, ay)
@@ -540,7 +587,7 @@ fn store_stuff<M: Field<Substance>>(
     if j >= JOBS {
         return
     }
-    if jobs[j * JOB_WORDS] == 0 || jobs[j * JOB_WORDS + 2] == FLAT_SLOT {
+    if jobs[j * JOB_WORDS] == 0 || is_flat(jobs[j * JOB_WORDS + 2]) || (jobs[j * JOB_WORDS] - 1) & BARE_BIT != 0 {
         return
     }
     let (k, cc, s) = job_of(jobs, j, ax, ay)
@@ -625,11 +672,11 @@ fn store_parts(jobs: [u32], most: u32, ax: u32, ay: u32, atlas: Texture3d<R16Flo
         return
     }
     let o = j * JOB_WORDS
-    if jobs[o] == 0 || jobs[o + 2] == FLAT_SLOT {
+    if jobs[o] == 0 || is_flat(jobs[o + 2]) {
         return
     }
     let slot = jobs[o + 2]
-    let voxel = fine * f32(1 << ((jobs[o] - 1) >> 28))
+    let voxel = fine * f32(1 << (((jobs[o] - 1) >> 26) & 7))
     let s = vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay)) * TEX
     let half = BRICK / 2
     let lo = s + vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
@@ -667,12 +714,12 @@ fn box_listed(
         return
     }
     let w = keys[id.x * 2]
-    if w == 0 {
+    if w == 0 || (w - 1) & BARE_BIT != 0 {
         return
     }
     let key = w - 1
-    let k = key >> 28
-    let c = vec3u((key >> 14) & 16383, key & 16383, keys[id.x * 2 + 1])
+    let k = (key >> 26) & 7
+    let c = vec3u((key >> 13) & 8191, key & 8191, keys[id.x * 2 + 1])
     let side = fine * f32(BRICK << k)
     let centre = origin + (vec3(c) + vec3(0.5)) * side
     let rel = centre - v.at
@@ -694,7 +741,7 @@ fn box_listed(
         for part in 0..8 {
             if whole && (held >> part) & 1 == 1 {
                 let s = found_in(index, mask, k - 1, c * 2 + vec3u(part & 1, (part >> 1) & 1, (part >> 2) & 1))
-                if s == NO_SLOT || s == FLAT_SLOT {
+                if !is_real(s) {
                     whole = false
                 }
             }
@@ -721,9 +768,9 @@ fn box_draws(count: [u32], args: mut Slots<DrawArgs>, id: GlobalId) {
 fn box_vs(list: [u32], keys: [u32], parts: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
     let slot = list[ii.index]
     let key = keys[slot * 2] - 1
-    let k = key >> 28
+    let k = (key >> 26) & 7
     let side = fine * f32(BRICK << k)
-    let lo = origin + vec3(f32((key >> 14) & 16383), f32(key & 16383), f32(keys[slot * 2 + 1])) * side
+    let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(keys[slot * 2 + 1])) * side
     // The box drawn: the part of the brick its surface is in.
     let (a, b) = held_box(parts[slot])
     let blo = lo + a * side
@@ -819,9 +866,9 @@ fn box_fs(
         let at = k - min(j + 1, k)
         if open && j < k && at >= want {
             let sl = found_in(kept, mask, at, brick_at(p, origin, fine, at))
-            if sl == FLAT_SLOT {
+            if is_flat(sl) {
                 open = false
-            } else if sl != NO_SLOT {
+            } else if is_real(sl) {
                 stands = false
                 open = false
             }
@@ -847,29 +894,55 @@ fn box_fs(
     WithDepthBehind { color: vec4(n, t), depth: NEAR / max(t * dot(d, v.forward), NEAR) }
 }
 
-// ---- The sun's rays' first part: from brick to brick -------------------------------------
+// ---- The sun's rays: by the store's samples where they are, the dense grids' elsewhere ---------
 //
-// A ray toward the sun starts on the surface the eye's ray met, in a brick that is there. Its
-// first steps, climbing off that surface through the detail round it, are what the store's
-// read costs most for (a search of the levels a step). Here a ray goes from brick to brick instead: it asks the
-// index once for the brick it stands in, marches that brick's samples to where it leaves the
-// brick, and asks for the next. Where it meets the surface it is in shadow. Where no brick of
-// its level is, the coarsest level says whether any surface is near: none, and the ray crosses;
-// one far off, and it steps by how far; one near (a flat one's, which has no samples of its
-// own, or one still to come), and the marcher carries on from there over the dense grids
-// (`MarchSight::sun_span`), as it does where its boxes run out.
+// A ray toward the sun starts on the surface the eye's ray met. Its first steps, climbing off
+// that surface through the detail round it, are what the marcher's read costs most for (a
+// search of the levels a step). Here a ray keeps what a step learns: how far the surface is
+// says which level's brick can hold the next point (the one whose brick is twice as wide as the
+// surface is far, no finer than the eye's pixel asks), so a step is one read of the index and
+// one filtered sample. A flat brick is read as its plane. Where the store has no brick the
+// step is the dense grids', and where that answer decides the ray's light (it says the ray met
+// matter, or narrows the share of the sun's disc it passed) the brick fine enough to say is
+// read, or asked for: kept for its distances alone, since no eye sees a surface in it. (Asking for
+// every brick of air a ray crosses was measured: four times the bricks the eye asks for,
+// nearly all of them flat.) What is fine enough is the wider of the eye's pixel and half the
+// sun's disc at that far along the ray: a shadow's edge shows nothing finer. A ray is in
+// shadow by a brick no coarser than that: on a coarser one, it reads again at that level.
 
-/// The bricks a ray toward the sun goes through at the most, and its steps in one.
-const THROUGH_BRICKS: u32 = 16
-const THROUGH_STEPS: u32 = 10
-/// Its steps over the dense grids after them at the most.
-const DENSE_STEPS: u32 = 48
+/// A ray toward the sun's steps at the most.
+const SUN_STEPS: u32 = 72
 
-/// A pixel's ray toward the sun (`way`, unit; its disc `tan` wide), taken from its surface
-/// (`place`) through the bricks of the level the eye's pixel asks there, as the marcher keeps a
-/// ray's state: how far along it got, what it is (1 met matter, 2 to be carried on, 3 not
-/// asked: no surface, or one facing away), how far it is proven clear, and the least share of
-/// the sun's disc it passed.
+/// How far matter is from `p` by what the index holds as `s` for the brick of level `level` at
+/// `c`: a slot's samples, read between them by the GPU's filter, or a flat brick's plane.
+fn brick_read(
+    s: u32,
+    p: vec3,
+    c: vec3u,
+    level: u32,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    dims: vec3,
+    planes: [u32],
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> f32 {
+    if is_flat(s) {
+        let pi = (s & 524287) * 4
+        return dot(vec3(bitcast_f32(planes[pi]), bitcast_f32(planes[pi + 1]), bitcast_f32(planes[pi + 2])), p) + bitcast_f32(planes[pi + 3])
+    }
+    let voxel = fine * f32(1 << level)
+    let lo = origin + vec3(c) * (voxel * f32(BRICK))
+    let s0 = vec3(f32(s % ax), f32((s / ax) % ay), f32(s / (ax * ay))) * f32(TEX) + vec3(0.5)
+    atlas.sample_level(smp, (s0 + clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))) / dims)
+}
+
+/// A pixel's ray toward the sun (`way`, unit; its disc `tan` wide), from its surface (`place`),
+/// as the marcher keeps a ray's state: how far along it got, what it is (1 met matter, 2 to be
+/// carried on, 3 not asked: no surface, or one facing away), how far it is proven clear, and
+/// the least share of the sun's disc it passed.
 @fragment
 fn sun_through(
     pixel: FragCoord,
@@ -880,11 +953,15 @@ fn sun_through(
     fine: f32,
     bias: f32,
     mask: u32,
+    frame: u32,
     ax: u32,
     ay: u32,
     az: u32,
     place: Texture<Rgba32Float>,
     kept: [u32],
+    planes: [u32],
+    used: mut Atomics<u32>,
+    asks: mut Atomics<u32>,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
     focus: vec3,
@@ -905,8 +982,9 @@ fn sun_through(
     let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * fp
     let l = log2(max(fp, 1.0e-9) / fine) + bias
     let k = u32(max(floor(l), 0.0))
-    let voxel = fine * f32(1 << k)
-    let side = voxel * f32(BRICK)
+    // (A pixel that asks no level of the store's is the dense grids' all the way.)
+    let sparse = l < f32(SPARSE)
+    let side = fine * f32(BRICK)
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
     // (No way along an axis is nothing: a ray's place in a box is found by dividing by it.)
     let w = vec3(
@@ -914,118 +992,89 @@ fn sun_through(
         if abs(way.y) < 1.0e-6 { 1.0e-6 } else { way.y },
         if abs(way.z) < 1.0e-6 { 1.0e-6 } else { way.z },
     )
-    var t: f32 = 0.0
-    var least: f32 = 1.0
-    var met = false
-    // (A pixel that asks no level of the store's goes through no brick.)
-    var going = l < f32(SPARSE)
-    for _b in 0..THROUGH_BRICKS {
-        if going {
-            let c = brick_at(o + w * t, origin, fine, k)
-            let slot = found_in(kept, mask, k, c)
-            let lo = origin + vec3(c) * side
-            let a = (lo - o) / w
-            let b = (lo + vec3(side) - o) / w
-            let t_out = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z))
-            if slot == FLAT_SLOT {
-                // A flat surface is here, which the dense grids hold: the marcher's from here.
-                going = false
-            } else if slot == NO_SLOT {
-                // No brick of this level. Where none of the coarsest level is either, the eye
-                // has seen no surface here at all (a brick is asked for wherever it sees one,
-                // the coarsest first), and the ray crosses that brick's whole box. Where one is,
-                // its samples say how far the surface is: well off, the ray steps by that; near,
-                // a surface is here with no brick of this level (a flat one's, or one still to
-                // come), and the marcher carries on from here.
-                let top = SPARSE - 1
-                let ct = brick_at(o + w * t, origin, fine, top)
-                let st = found_in(kept, mask, top, ct)
-                let vt = fine * f32(1 << top)
-                let lt = origin + vec3(ct) * (vt * f32(BRICK))
-                if st == NO_SLOT || st == FLAT_SLOT {
-                    let at2 = (lt - o) / w
-                    let bt2 = (lt + vec3(vt * f32(BRICK)) - o) / w
-                    t = max(t, min(min(max(at2.x, bt2.x), max(at2.y, bt2.y)), max(at2.z, bt2.z)) + 0.02 * voxel)
-                } else {
-                    let s1 = vec3(f32(st % ax), f32((st / ax) % ay), f32(st / (ax * ay))) * f32(TEX) + vec3(0.5)
-                    let q1 = clamp((o + w * t - lt) / vt, vec3(0.0), vec3(f32(BRICK)))
-                    let f1 = atlas.sample_level(smp, (s1 + q1) / dims)
-                    if f1 > 2.0 * vt {
-                        if t > 0.0 {
-                            least = min(least, (f1 - vt) / (t * tan))
-                        }
-                        t += f1 - vt
-                    } else {
-                        going = false
-                    }
-                }
-            } else {
-                let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
-                var inside = true
-                for _i in 0..THROUGH_STEPS {
-                    if going && inside {
-                        if t > t_out {
-                            inside = false
-                        } else {
-                            let q = clamp((o + w * t - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
-                            let f = atlas.sample_level(smp, (s0 + q) / dims)
-                            if f < 0.5 * fp {
-                                met = true
-                                going = false
-                            } else {
-                                if t > 0.0 {
-                                    least = min(least, f / (t * tan))
-                                }
-                                t += f
-                            }
-                        }
-                    }
-                }
-                if going && inside && t <= t_out {
-                    // Its steps in this brick ran out before it left: the marcher's from here.
-                    going = false
-                } else if going {
-                    t = max(t, t_out + 0.02 * voxel)
-                }
-            }
-        }
-    }
-    if met {
-        return vec4(t, 1.0, t, least)
-    }
-    // The dense grids from here: the grid by place (the finest that holds the point), read
-    // between its samples by the GPU's filter, to where the ray leaves the sphere that holds
-    // all matter. A ray whose steps run out is the marcher's from where it stands.
+    // Where the ray leaves the sphere that holds all matter.
     let oc = o - held.xyz
     let half_b = dot(oc, w)
     let disc = half_b * half_b - (dot(oc, oc) - held.w * held.w)
     let end = if disc >= 0.0 { sqrt(disc) - half_b } else { -1.0 }
     let reach = coarse * (0.5 * across - 1.0)
-    var left = true
+    var t: f32 = 0.0
+    var least: f32 = 1.0
+    var met = false
     var out = false
-    for _i in 0..DENSE_STEPS {
-        if left {
+    var going = true
+    var level = if sparse { k } else { SPARSE }
+    for _i in 0..SUN_STEPS {
+        if going {
             if t > end {
-                left = false
+                going = false
                 out = true
             } else {
                 let p = o + w * t
-                let r = abs(p - focus)
-                let m = max(r.x, max(r.y, r.z))
-                let k = if m <= reach { 0 } else if m <= 2.0 * reach { 1 } else if m <= 4.0 * reach { 2 } else if m <= 8.0 * reach { 3 } else { 4 }
-                let hk = coarse * f32(1 << k)
-                let half = 0.5 * across * hk
-                let near = clamp(p, focus - vec3(half), focus + vec3(half))
-                let uvw = (near - (focus - vec3(half))) / (hk * across)
-                let f = (if k == 0 { d0.sample_level(smp, uvw) } else if k == 1 { d1.sample_level(smp, uvw) } else if k == 2 { d2.sample_level(smp, uvw) } else if k == 3 { d3.sample_level(smp, uvw) } else { d4.sample_level(smp, uvw) }) + length(p - near)
+                // What is fine enough to say here: the coarsest level whose voxel is under
+                // half the sun's disc at this far along the ray, no finer than the eye's pixel
+                // asks (`SPARSE`: the dense grids are).
+                let need = if sparse { u32(clamp(floor(log2(max(t * tan, 1.0e-12) / fine)) - 1.0, f32(k), f32(SPARSE))) } else { SPARSE }
+                var f: f32 = 0.0
+                // (The level of what answers: `SPARSE` the dense grids, over it nothing yet.)
+                var by = SPARSE + 1
+                if level < SPARSE {
+                    let c = brick_at(p, origin, fine, level)
+                    let s = found_key(kept, mask, key_word(level, c), c.z)
+                    if s != NO_SLOT {
+                        if is_real(s) {
+                            used.store(s, frame)
+                        }
+                        f = brick_read(s, p, c, level, origin, fine, ax, ay, dims, planes, atlas, smp)
+                        by = level
+                    }
+                }
+                if by > SPARSE {
+                    // The dense grids: the grid by place (the finest that holds the point).
+                    let r = abs(p - focus)
+                    let m = max(r.x, max(r.y, r.z))
+                    let g = if m <= reach { 0 } else if m <= 2.0 * reach { 1 } else if m <= 4.0 * reach { 2 } else if m <= 8.0 * reach { 3 } else { 4 }
+                    let hk = coarse * f32(1 << g)
+                    let half = 0.5 * across * hk
+                    let near = clamp(p, focus - vec3(half), focus + vec3(half))
+                    let uvw = (near - (focus - vec3(half))) / (hk * across)
+                    f = (if g == 0 { d0.sample_level(smp, uvw) } else if g == 1 { d1.sample_level(smp, uvw) } else if g == 2 { d2.sample_level(smp, uvw) } else if g == 3 { d3.sample_level(smp, uvw) } else { d4.sample_level(smp, uvw) }) + length(p - near)
+                    by = SPARSE
+                    if need < SPARSE && (f < 0.5 * fp || (t > 0.0 && f < t * tan)) {
+                        // This answer decides the ray's light: the brick fine enough to say is
+                        // read (the one kept for its distances alone, or the one an eye sees), or
+                        // asked for, and the dense grids' answer stands until it comes.
+                        let c = brick_at(p, origin, fine, need)
+                        let key = key_word(need, c)
+                        var s = found_key(kept, mask, key | BARE_BIT, c.z)
+                        if s == NO_SLOT && need != level {
+                            s = found_key(kept, mask, key, c.z)
+                        }
+                        if s != NO_SLOT {
+                            if is_real(s) {
+                                used.store(s, frame)
+                            }
+                            f = brick_read(s, p, c, need, origin, fine, ax, ay, dims, planes, atlas, smp)
+                            by = need
+                        } else {
+                            ask_key(mut asks, key | BARE_BIT, c.z, 0)
+                        }
+                    }
+                }
                 if f < 0.5 * fp {
-                    met = true
-                    left = false
+                    if by < SPARSE && by > need {
+                        level = need
+                    } else {
+                        met = true
+                        going = false
+                    }
                 } else {
                     if t > 0.0 {
                         least = min(least, f / (t * tan))
                     }
                     t += f
+                    // The level whose brick is twice as wide as the surface is far.
+                    level = if sparse { u32(clamp(ceil(log2(2.0 * f / side)), f32(k), f32(SPARSE))) } else { SPARSE }
                 }
             }
         }
@@ -1033,7 +1082,8 @@ fn sun_through(
     if met {
         return vec4(t, 1.0, t, least)
     }
-    // (Out of the sphere: far past any end, so the marcher's first step leaves it out.)
+    // (Out of the sphere: far past any end, so the marcher's first step leaves it out. A ray
+    // whose steps ran out is the marcher's from where it stands.)
     vec4(if out { 1.0e9 } else { t }, 2.0, if out { 1.0e9 } else { t }, least)
 }
 
@@ -1055,6 +1105,10 @@ pub struct Store {
     /// frame; the place round the atlas and the jobs taken; a frame's counts.
     keys: GpuBuffer<u32>,
     used: GpuBuffer<u32>,
+    /// The flat bricks' planes (four numbers a plane: the distance at a point `p` is the first
+    /// three's `dot` with `p` and the fourth), and each plane's brick's key.
+    planes: GpuBuffer<u32>,
+    plane_keys: GpuBuffer<u32>,
     /// Which of each slot's brick's eight parts hold surface (`store_parts`): what the boxes
     /// drawn are chosen by.
     parts: GpuBuffer<u32>,
@@ -1088,8 +1142,8 @@ pub struct Store {
 /// A store whose atlas is `ax` by `ay` by `az` bricks (at most 262,144 in all).
 pub fn store(ax: u32, ay: u32, az: u32) -> Store {
     let slots = ax * ay * az
-    if slots >= FLAT_SLOT {
-        panic("engine::march::store: a store holds at most 262,142 bricks")
+    if slots > 524288 {
+        panic("engine::march::store: a store holds at most 524,288 bricks")
     }
     // Four times as many buckets as slots at the least, a power of two: a bucket holds a
     // quarter of a brick on the mean (and the flat bricks' entries) and four at the most.
@@ -1116,16 +1170,18 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         qa: texture3d(width: ax * STUFF_TEX, height: ay * STUFF_TEX, depth: az * STUFF_TEX),
         qb: texture3d(width: ax * STUFF_TEX, height: ay * STUFF_TEX, depth: az * STUFF_TEX),
         qc: texture3d(width: ax * STUFF_TEX, height: ay * STUFF_TEX, depth: az * STUFF_TEX),
-        index: texture3d(width: INDEX_W, height: rows, depth: 1),
+        index: texture3d(width: INDEX_W, height: min(rows, INDEX_W), depth: (rows + INDEX_W - 1) / INDEX_W),
         kept: buffer(buckets * WAYS * 2),
         keys: buffer(slots * 2),
         used: buffer(slots),
         parts: buffer(slots),
+        planes: buffer(PLANES * 4),
+        plane_keys: buffer(PLANES * 2),
         asks: buffer(ASKS * ASK_WORDS),
         jobs: buffer(JOBS * JOB_WORDS),
         probes: buffer(JOBS * PROBES),
         tints: buffer(JOBS * TINTS * TINT_WORDS),
-        state: buffer(2),
+        state: buffer(3),
         counts: buffer(COUNTS),
         no_asks: no_asks,
         no_jobs: no_jobs,
@@ -1161,7 +1217,7 @@ impl Store {
         }
         self.begun = true
         self.origin = dense.held.xyz - vec3(dense.held.w)
-        self.fine = max(dense.voxel / f32(1 << SPARSE), 2.0 * dense.held.w / (16383.0 * f32(BRICK)))
+        self.fine = max(dense.voxel / f32(1 << SPARSE), 2.0 * dense.held.w / (8191.0 * f32(BRICK)))
         let mib = f64(self.slots) * (f64(TEX * TEX * TEX) * 2.0 + f64(STUFF_TEX * STUFF_TEX * STUFF_TEX) * 24.0) / 1048576.0
         print(f"store: {self.slots} bricks of {BRICK} cells ({mib} MiB of samples), {SPARSE} levels of voxels {self.fine * 1000.0} mm to {self.fine * 1000.0 * f32(1 << (SPARSE - 1))} mm, an index of {self.buckets} buckets of {WAYS}, {self.most} bricks taken a frame at the most")
     }
@@ -1226,12 +1282,15 @@ impl Store {
     /// `MarchSight::sun_given`; the few whose steps ran out are the marcher's to carry on).
     /// `bias` as `seen`'s.
     pub fn sun_begun(mut self, v: View, way: vec3, tan: f32, bias: f32, place: Texture<Rgba32Float>, states: mut Texture<Rgba32Float>, dense: Baked, grids: Bake) {
+        if !self.begun {
+            return
+        }
         label("store_sun")
         let pass = begin_pass(mut states, keep: false)
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, place: place, kept: self.kept.items(), atlas: self.atlas, smp: self.smp, focus: dense.focus, coarse: dense.voxel, across: dense.side, held: dense.held, d0: grids.d[0], d1: grids.d[1], d2: grids.d[2], d3: grids.d[3], d4: grids.d[4]),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, place: place, kept: self.kept.items(), planes: self.planes.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp, focus: dense.focus, coarse: dense.voxel, across: dense.side, held: dense.held, d0: grids.d[0], d1: grids.d[1], d2: grids.d[2], d3: grids.d[3], d4: grids.d[4]),
             vertices: 3,
         )
         pass.end()
@@ -1244,7 +1303,6 @@ impl Store {
     pub fn tend<M: Field<Substance>>(mut self, m: Matter<M>, v: View, bias: f32, place: Texture<Rgba32Float>, frame: u32) {
         self.frame += 1
         let mask = self.buckets - 1
-        write(mut self.asks, 0, self.no_asks)
         write(mut self.jobs, 0, self.no_jobs)
         write(mut self.state, 1, [0])
         write(mut self.counts, 0, [0; COUNTS])
@@ -1257,6 +1315,7 @@ impl Store {
         let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
         dispatch(store_queue.bind(most: self.most, turn: 0, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         dispatch(store_queue.bind(most: self.most, turn: 1, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_queue.bind(most: self.most, turn: 2, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         let pw = kernel_work(store_probe.bind(m: m, origin: self.origin, fine: self.fine, first: 0, count: 0, jobs: self.jobs.items(), probes: mut self.probes))
         let pper = clamp(u32(step / ((f32(pw) + 200.0) * f32(PROBES))), 1, JOBS)
         var pfirst: u32 = 0
@@ -1273,9 +1332,12 @@ impl Store {
             dispatch(store_tint.bind(m: m, origin: self.origin, fine: self.fine, first: pfirst, count: c, jobs: self.jobs.items(), tints: mut self.tints), over: c * TINTS)
             pfirst += nper
         }
-        dispatch(store_take.bind(fine: self.fine, frame: self.frame, slots: self.slots, most: self.most, probes: self.probes.items(), tints: self.tints.items(), used: mut self.used, parts: mut self.parts, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: self.most)
+        dispatch(store_take.bind(origin: self.origin, fine: self.fine, frame: self.frame, slots: self.slots, most: self.most, probes: self.probes.items(), tints: self.tints.items(), used: mut self.used, parts: mut self.parts, planes: mut self.planes, plane_keys: mut self.plane_keys, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: self.most)
         dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: JOBS)
         dispatch(store_put.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index, counts: mut self.counts), over: JOBS)
+        // (The bricks asked for are taken: the list is emptied for the next frame's rays toward
+        // the sun, which ask before the frame is seen.)
+        write(mut self.asks, 0, self.no_asks)
         label("store_bake")
         let n = TEX * TEX * TEX
         let fw = kernel_work(store_far.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: 0, jobs: self.jobs.items(), out: mut self.atlas))

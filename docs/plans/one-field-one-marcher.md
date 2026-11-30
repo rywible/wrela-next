@@ -946,10 +946,40 @@ grids answers for the tile where it is all lit or all dark).
   proves the tile all lit would stand for most of them (in SCENE 13, 96% of the sun's rays get
   out). Counted at up to 3 ms, with a tile whose pixels' depths differ still marched a pixel
   at a time.
-- **What the sun's rays want next:** bricks in the air a ray crosses near a surface (asked for
-  by the rays themselves, at the level whose brick is as wide as the surface is far), so a ray
-  never leaves samples for the dense grids near detail; and a flat brick kept as its plane, so
-  a ray can cross it and a shadow can fall on it from samples.
+- **Shadows near detail, from samples** (`sun_through`, the whole ray in the store's pass). A
+  ray keeps what a step learns: how far the surface is says which level's brick can hold the
+  next point (the one whose brick is twice as wide as the surface is far), so a step is one
+  read of the index and one filtered sample. Where the store has no brick the step is the
+  dense grids'. Where the dense grids' answer decides the ray's light (it says the ray met
+  matter, or narrows the share of the sun's disc it passed), the brick fine enough to say is
+  read, or asked for by the ray itself and kept for its distances alone (`BARE_BIT`: no eye
+  sees a surface in it, so it has no substances and no box). Fine enough is the wider of the
+  eye's pixel and half the sun's disc at that far along the ray. The eye's asks are queued
+  before the sun's. From 0.7 m: colours over 8/255 apart 8.92% where 11.1% (the mark 8.9%; with the
+  sun's rays from the store's field by the marcher's read, 9.18% and 12.9 ms), the
+  sun's rays 4.5 ms where 2.8 (the pass 4.2, the marcher's rounds after it 0.29), the frame's
+  passes 13.2 ms where 11.35. With that branch off the pass is 3.96 ms and the colours 10.25%:
+  the asking is 0.25 ms and most of the gain. The sun's asks add 10,300 bricks and 11,500 flat
+  ones to the 53,700 and 13,500 taken without them, and nothing is asked for from frame 94.
+- **Tried and not kept: a brick for every box of air a ray crosses near a surface.** The rays
+  asked for 30,000 bricks and over 250,000 flat ones where the eye asks 53,700 and 13,500.
+  At 1,024 bricks a frame the eye's bricks were starved (10.8% of the hits over half a pixel
+  off after 200 frames), at 4,096 the flat bricks' planes went round their 262,144 places and
+  were asked for again without end, and the colours read 9.6%.
+- **A flat brick is kept as its plane** (`store_take`: fitted to its eight corners' distances,
+  into a ring of 262,144 planes; its index entry has `FLAT_BIT` and the plane's place). A ray
+  toward the sun reads the plane where it crosses a flat brick, so a shadow falls on a flat
+  surface, and is cast by one, from the store. The eye's read is as it was: a flat brick is
+  its coarser level's.
+- **A larger store.** An index entry holds a 19-bit slot (524,288 bricks at the most where
+  262,143), a key 13 bits a coordinate, and the index's texture runs to layers. The tour at
+  393,216 bricks (`STORE` 96, 1.67 GiB of samples) refuses none at 1,024, 2,048 and 3,072
+  bricks a frame; at 196,608 bricks, with the sun's bricks in it, 59,648 were refused at 3,072.
+- **The tour with these** (the bake in the span, 393,216 bricks): 18.40 ms (14.8 to 20.1) at
+  1,024 bricks a frame, 20.17 at 2,048 and 20.23 (15.6 to 26.1) at 3,072, where 16.64, 18.29
+  and 18.47: the shadows' cost. Lateness, the longest run of frames with over 0.1% of the
+  pixels more than one level coarse: 110, 57 and 31 frames where 108, 59 and 38; at the tour's
+  frame 90, 8.3%, 0.28% and 0.28% of the pixels.
 
 Tried after the list was first written, and not kept: **a ray telling the field how near the
 surface is** (a `Surface::distance_near` given the ray's last distance and step, so a read asks

@@ -41,13 +41,31 @@ pub const BRICK: u32 = 8
 pub const TEX: u32 = 9
 pub const STUFF_TEX: u32 = 5
 /// The store's index: buckets of `WAYS` entries, an entry two words (a key's first word and 1,
-/// 0 for none; then its `z` and the brick's slot), in a texture `INDEX_W` across.
+/// 0 for none; then its `z` and the brick's slot), in a texture `INDEX_W` across and as many
+/// down at the most, in layers.
 pub const WAYS: u32 = 4
 pub const INDEX_W: u32 = 2048
-/// No slot; and the slot of a brick proven flat (`store::store_take`): it has no samples of
-/// its own, and what is read there is its coarser level's, which holds the same plane.
-pub const NO_SLOT: u32 = 0xFFFFFFFF
-pub const FLAT_SLOT: u32 = 262143
+/// What a search of the index gives where no brick is; and the bit that says a brick is flat
+/// (`store::store_take`): it has no samples, and the rest of what the search gives is its
+/// plane's place among the store's planes. A brick with samples gives its slot.
+pub const NO_SLOT: u32 = 0x7FFFFFFF
+pub const FLAT_BIT: u32 = 0x80000000
+
+/// Whether a search found a brick with samples (`s` its slot), and whether a flat one.
+pub fn is_real(s: u32) -> bool {
+    s < NO_SLOT
+}
+
+pub fn is_flat(s: u32) -> bool {
+    s & FLAT_BIT != 0
+}
+
+/// A key's bit that says its brick is kept for its distances alone (`store`: a brick in the air a
+/// ray toward the sun crosses, which no eye's pixel is drawn from, so it has no substances and
+/// is flat by its distances alone). Such a brick's key is another key than the same box's as an
+/// eye sees it.
+pub const BARE_BIT: u32 = 0x20000000
+
 /// The first word of an index's entry whose brick has gone: not free (a bucket's entries are
 /// taken from its first that is free or gone, so a free one ends the bucket and a search stops
 /// there), and no key's.
@@ -71,9 +89,9 @@ fn lambertless() -> Substance {
     }
 }
 
-/// A brick's key's first word: its level and its place across and up (14 bits each).
+/// A brick's key's first word: its level and its place across and up (13 bits each).
 pub fn key_word(k: u32, c: vec3u) -> u32 {
-    (k << 28) | (c.x << 14) | c.y
+    (k << 26) | (c.x << 13) | c.y
 }
 
 /// The bucket of the brick of first word `w` and depth `z`, of `mask` + 1 buckets.
@@ -97,7 +115,7 @@ fn mixed(x: u32) -> u32 {
 /// `origin`, the finest voxel `fine` m.
 pub fn brick_at(p: vec3, origin: vec3, fine: f32, k: u32) -> vec3u {
     let side = fine * f32(BRICK << k)
-    vec3u(clamp(floor((p - origin) / side), vec3(0.0), vec3(16383.0)))
+    vec3u(clamp(floor((p - origin) / side), vec3(0.0), vec3(8191.0)))
 }
 
 /// The share of the GPU's step (`limits().step_work`: about 50 ms) one run of a bake may be, and
@@ -391,7 +409,8 @@ impl Baked {
 }
 
 impl Baked {
-    /// The slot of the brick of level `k` at `c` (`brick_at`), or `NO_SLOT`.
+    /// What the index holds for the brick of level `k` at `c` (`brick_at`): its slot, a flat
+    /// brick's plane's place with `FLAT_BIT`, or `NO_SLOT`.
     fn found(self, k: u32, c: vec3u) -> u32 {
         let t = self.index
         let w = key_word(k, c) + 1
@@ -401,11 +420,11 @@ impl Baked {
         for j in 0..WAYS {
             if more {
                 let e = b + j
-                let v = t.load(x: e % INDEX_W, y: e / INDEX_W, z: 0)
+                let v = t.load(x: e % INDEX_W, y: (e / INDEX_W) % INDEX_W, z: e / (INDEX_W * INDEX_W))
                 if v.x == 0 {
                     more = false
-                } else if v.x == w && (v.y >> 18) == c.z {
-                    slot = v.y & 262143
+                } else if (v.x & 0x7FFFFFFF) == w && (v.y >> 19) == c.z {
+                    slot = (v.y & 524287) | (v.x & FLAT_BIT)
                     more = false
                 }
             }
@@ -530,7 +549,7 @@ impl Baked {
             let k = want + step
             if slot == NO_SLOT && k < SPARSE && clear <= diag * f32(1 << k) {
                 let s = self.found(k, vec3u(c0.x >> k, c0.y >> k, c0.z >> k))
-                if s != FLAT_SLOT && s != NO_SLOT {
+                if is_real(s) {
                     slot = s
                     at = k
                 }
@@ -572,14 +591,14 @@ impl Surface for Baked {
         let want = u32(max(floor(l), 0.0))
         let c = brick_at(p, self.origin, self.fine, want)
         let slot = self.found(want, c)
-        if slot != NO_SLOT && slot != FLAT_SLOT {
+        if is_real(slot) {
             let a = self.brick_far(slot, self.within(p, want, c), self.fine * f32(1 << want))
             let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
             if fr > 0.0 && abs(a) < 2.0 * self.fine * f32(2 << want) {
                 if want + 1 < SPARSE {
                     let c2 = brick_at(p, self.origin, self.fine, want + 1)
                     let s2 = self.found(want + 1, c2)
-                    if s2 != NO_SLOT && s2 != FLAT_SLOT {
+                    if is_real(s2) {
                         return mix(a, self.brick_far(s2, self.within(p, want + 1, c2), self.fine * f32(2 << want)), fr)
                     }
                 } else {
@@ -641,16 +660,16 @@ impl Field<Substance> for Baked {
                     if !got && k < SPARSE {
                         let c = brick_at(p, self.origin, self.fine, k)
                         let slot = self.found(k, c)
-                        if slot == FLAT_SLOT {
+                        if is_flat(slot) {
                             flat = true
-                        } else if slot != NO_SLOT {
+                        } else if is_real(slot) {
                             got = true
                             let a = self.brick_stuff(slot, self.within(p, k, c))
                             if step == 0 && !flat && fr > 0.0 {
                                 if k + 1 < SPARSE {
                                     let c2 = brick_at(p, self.origin, self.fine, k + 1)
                                     let s2 = self.found(k + 1, c2)
-                                    if s2 != NO_SLOT {
+                                    if is_real(s2) {
                                         out = a.blend(self.brick_stuff(s2, self.within(p, k + 1, c2)), fr)
                                     } else {
                                         out = a
