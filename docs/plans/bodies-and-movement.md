@@ -1218,7 +1218,7 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   the capture rolls the pelvis 42 to 67 degrees over the stance leg and puts the toe 1.0 to 1.5
   m up; the body rolls it 15 to 36 and its toe reaches half as high, its hips' speeds as the
   capture's (4 to 9 rad/s against 3 to 11) and their torques under the hip's (220 N m flexion,
-  130 abduction). The stance hip's abduction (39 degrees, Norkin and White) and the trunk's side
+  130 abduction). The stance hip's abduction (39 degrees, Roaas and Andersson) and the trunk's side
   bends are at their ends in such a frame of the capture.
   Open: the upper thorax's second number (`s4h1`) is at its lower end (-0.209) in 77 to 100% of
   the frames of every source but CeTI, where its segment stands level in the world (a push's
