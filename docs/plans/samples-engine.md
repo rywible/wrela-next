@@ -386,19 +386,25 @@ These do not yet hold:
 
 ### Phase 11: the upscale and the full display
 
-Goal: 2560 x 1664 in 33.3 ms, with a judged error.
+Done on 2026-11-30. The engine draws 1280 x 832 and its upscale makes 2560 x 1664 (the scenes'
+`SCALE`, 2, from these measures). A drawn view says how many of the screen's pixels its own are
+across (`picture::eye::View::across`): a ray stops within the screen pixel's footprint, so detail
+the screen shows is kept, while the store's bricks are as fine as the drawn pixel needs. Each
+instance's motion moves the upscale's history (`store::Store::motions`). The judge of the upscale
+(`tools/upscale`, the gate's `upscale` step) holds the upscaled picture to the screen-size one: a
+still view 1.68% of pixels over 8/255 apart from the screen-size picture supersampled (8.0% before
+the footprint), the eye running 3.27%, turning 0.81%, a table turning and moving 5.45%. At 2560 x
+1664 the tour (a walk) takes 25.8 ms a frame, 1,000 things 17.6, 256 creatures 31.8. A window keeps
+the GPU's clock up (the host's `--let-clock-fall` leaves it to the system: the pacer's gaps let it
+fall, and a frame of 12 ms took 55); the gate's `window` step, run only when named and with the
+owner's yes, measures 40.7 ms from a frame's input to its being shown, on the median, against
+66.7 (two frames).
 
-1. Judge the upscale against a full-size picture of the reference, still and moving.
-2. If the error is above its target, send more rays to the edges and to the surfaces that the
-   last frame did not see.
-3. Give the upscale the motion of each instance. A box knows the instance that it draws.
-4. Set the drawn size from the measurements.
-5. Measure the time from an input to its light on the display. Put it in the gate.
+These do not yet hold:
 
-Done when: each gate scene holds 33.3 ms at 2560 x 1664, still, with a walk and with a turn,
-the upscale holds its error, and the input delay holds its limit.
-
-A window on the M4 needs the owner's approval for each run (`AGENTS.md`, rule 2).
+- A moving thing's surface is 5.45% of pixels apart against a still view's 1.68%: what it uncovers
+  has no history, and its history is resampled each frame.
+- The tour's bake is 3.7 to 4.03 ms a frame on the median against its 4 ms.
 
 ### Phase 12: after the frame holds
 
