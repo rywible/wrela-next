@@ -1179,7 +1179,14 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   whose root does not fall at g (its parabola outside -0.7 g to -1.5 g, or under 4 frames) to the
   floor: of 36 karate clips 11 to 1 with the body more than 50 mm up, 2.00% of the frames to
   0.01%; ACCAD's 23 runs, jumps and kicks keep their flights (19 to 17, falling at 9.7 and 9.8
-  m/s2); the ground pass alone on the poses as the whole import (the same numbers).
+  m/s2); the ground pass alone on the poses as the whole import (the same numbers). Trained on
+  (`w2`, from `w1`'s 1,052 updates, the 4,517 clips with the drop): 69.9% of the training clips
+  followed at the start and 72.3% at 250 updates, karate's 23 and 27%. The set's own measures
+  are as the others' (25 clips a source, the judge's medians: karate's slide 308 mm/s against
+  ACCAD's 321 and 100STYLE's 398, its residual 0.055 of the weight against 0.089 and 0.053). Its
+  codes by the movement (the set has no table of them): `S01` the hands' techniques (the feet
+  rise 8 to 12 cm), `S02` to `S05` kicks (the foot 0.7 to 1.4 m up; `S05-E04` 18 cm): four
+  fifths of its clips kick, each 7 to 12 s of kicks, as ACCAD's kicks (2 of 12 followed).
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
