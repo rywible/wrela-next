@@ -434,6 +434,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `k1` (L4): a karate specialist (its test clips held out): karate's 1,190 clips alone, w2's 1474 updates (karate 28%), 1500 updates, done | 6.05 |
 | 2026-11-30 | `k2a` (L4): karate from k1's last checkpoint, 500 updates, as it is or reading 0.6 and 0.8 s ahead too: k2a (as it is), done | 2.15 |
 | 2026-11-30 | `k2b` (L4): karate from k1's last checkpoint, 500 updates, as it is or reading 0.6 and 0.8 s ahead too: k2b --far 18,24, done | 2.43 |
+| 2026-11-30 | `k3` (L4): karate long: its 1,026 training clips alone (164 test held out), k2a's end (64.7%), 3000 updates, done | 11.29 |
 
 #### A new machine
 
@@ -1219,6 +1220,9 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   Open: the upper thorax's second number (`s4h1`) is at its lower end (-0.209) in 77 to 100% of
   the frames of every source but CeTI, where its segment stands level in the world (a push's
   thorax upright and its left-right axis 0.6 degrees from level): how the fit splits that turn
+  `k3` to its end (3,000 updates, 11.29 units): 77.5, 78.1, 79.7, 79.1% at 2,250 to 3,000, 79.3%
+  of the training clips and 77.4% of the test clips at its end: karate from 30.5% of its test
+  clips (`w2`) to 77.4% over 5,000 updates of its clips alone, the last 1,500 adding 3.5.
   into the joint's numbers, not a bent trunk; the pushes, so pinned, are followed 100%.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
