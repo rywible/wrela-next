@@ -10,7 +10,7 @@ use matter::swarm::{GrainSeed, Swarm}
 use picture::eye::View
 use std::gpu::{
     ClipPosition, Compare, Cull, Depth, DepthTexture, DrawArgs, Flat, GlobalId, GpuBuffer, InstanceIndex,
-    Rgba16Float, Rgba32Float, Slots, Targets4, Texture, VertexIndex, WithDepthBehind, begin_pass4_with_depth,
+    R32Uint, Rgba16Float, Rgba32Float, Slots, Targets5, Texture, VertexIndex, WithDepthBehind, begin_pass5_with_depth,
     buffer, dispatch, draw, label,
 }
 
@@ -144,9 +144,9 @@ fn grain_vs(grains: [GrainState], v: View, vi: VertexIndex, ii: InstanceIndex) -
 
 /// A pixel of a grain's box: where its ray meets the grain's sphere (none where it misses it),
 /// facing out of it, made of what the swarm says the grain is made of there; as the store's boxes
-/// are drawn (`Picture::place` and the substances' three targets), and its depth.
+/// are drawn (`Picture::place`, the substances' three targets, and no instance's), and its depth.
 @fragment
-fn grain_fs<SW: Swarm>(vary: GrainVary, swarm: SW, grains: [GrainState], v: View, pixel: std::gpu::FragCoord) -> WithDepthBehind<Targets4<vec4, vec4, vec4, vec4>> {
+fn grain_fs<SW: Swarm>(vary: GrainVary, swarm: SW, grains: [GrainState], v: View, pixel: std::gpu::FragCoord) -> WithDepthBehind<Targets5<vec4, vec4, vec4, vec4, u32>> {
     let g = grains[vary.grain.value]
     let d = v.ray(pixel.position.xy)
     let oc = v.at - g.at.xyz
@@ -161,11 +161,12 @@ fn grain_fs<SW: Swarm>(vary: GrainVary, swarm: SW, grains: [GrainState], v: View
     let n = normalize(p - g.at.xyz)
     let s: Substance = swarm.substance_at(g.at.xyz, g.way.xyz, g.way.w, g.life.y)
     WithDepthBehind {
-        color: Targets4 {
+        color: Targets5 {
             first: vec4(n, t),
             second: vec4(s.albedo, s.roughness),
             third: vec4(s.emits, s.metallic),
             fourth: vec4(s.ior, s.transmission, s.subsurface, s.coat),
+            fifth: 0,
         },
         depth: NEAR / max(t * dot(d, v.forward), NEAR),
     }
@@ -224,12 +225,12 @@ impl Grains {
 
     /// The grains in the air drawn through `v` into a frame's first surfaces (`place` and the
     /// substances' three, as the store's boxes drew them), against `depth` (the boxes').
-    pub fn drawn<SW: Swarm>(self, swarm: SW, v: View, place: mut Texture<Rgba32Float>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, depth: mut DepthTexture) {
+    pub fn drawn<SW: Swarm>(self, swarm: SW, v: View, place: mut Texture<Rgba32Float>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, which: mut Texture<R32Uint>, depth: mut DepthTexture) {
         if !SW::ACTIVE || !self.thrown {
             return
         }
         label("grains_drawn")
-        let pass = begin_pass4_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut depth, clear: vec4(0.0), keep: true, clear_depth: 0.0)
+        let pass = begin_pass5_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut which, mut depth, clear: vec4(0.0), keep: true, clear_depth: 0.0)
         // (The last written: `into_a` names the one written next.)
         if self.into_a {
             draw(pass, grain_vs.bind(grains: self.b.items(), v: v), grain_fs.bind(swarm: swarm, grains: self.b.items(), v: v), vertices: 36, instances: self.n, cull: Cull::None, depth: Depth { compare: Compare::Greater, write: true })

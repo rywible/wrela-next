@@ -4,7 +4,7 @@ Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is bu
 items open (its section). Phase 3 is done (2026-11-30), with two items open (its section). Phase 4
 is done (2026-11-30). Phase 5 is built, with two items open (its section). Phase 6 is done
 (2026-11-30), with one item open (its section). Phase 7 is done (2026-11-30), with two items open
-(its section).
+(its section). Phase 8 is done (2026-11-30), with one item open (its section).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -324,19 +324,21 @@ These do not yet hold:
 
 ### Phase 8: substances at the fineness of a pixel
 
-Goal: the colour error is 4% or less.
+Done on 2026-11-30. Each pixel the store draws says its instance (`MarchSight::which`); a pass a
+kind works out its finish as code at the pixel's point (`store::finish_fs`), where the finish's
+work is the most or less (`FINISH_WORK_MOST`) and not alike over the kind's box, and keeps the last
+frame's finish where the point is the same instance's within half a pixel (an eighth of the
+pixels afresh each frame). A plane node may carry a pattern where its kind's finish is worked out
+so; a kind that may let light into its matter (`FieldFacts::may_transmit`, proven at build) keeps
+samples inside it, for the light's path through it. The judge's view's colours more than 8/255
+apart are 3.56% (7.18% before), the book's 2.88% (17.4%); the light and the finishes take 1.9 ms
+a frame on the still view.
 
-1. Separate the shape of a brick from its substance. A sample keeps the number of its material
-   and of its finish. The constants of a material are in the table of the build, not in a
-   voxel.
-2. At a hit, run the finish of that part as code, if its work is inside the budget.
-3. Keep a sampled finish for a part whose finish is above the budget.
-4. Let a flat surface with a pattern be a plane node.
-5. Add "opaque or not" to the contract. The compiler calculates it for each material. The
-   store keeps no samples inside an opaque kind.
+This does not yet hold:
 
-Done when: colours more than 8/255 apart are 4% or less on the judge's view, the light at the
-surface is inside its budget, and the gate passes.
+- SCENE 13 `VIEW` 6 and 7 (a second table, turned and moving) have 5.3% and 5.4% of their
+  colours more than 8/255 apart: the moving table's finish is worked out afresh each frame, and
+  the turned table's grain is the finest the view holds.
 
 ### Phase 9: thin things, far things and turned frames
 

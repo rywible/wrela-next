@@ -47,13 +47,13 @@ use march::baked::{
     brick_at, bucket_of, cell_node, cell_what, is_real, joined_of, key_word,
     placing_of, texel_of, survey_cell,
 }
-use march::survey::{EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SOLID, SPLIT, SUB, Survey, survey_of, word}
+use march::survey::{EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SOLID, SPLIT, SUB, Survey, Ways, survey_of, word}
 use matter::extent::extent
 use matter::mass::{Inertial, Grid, MOMENT_WORDS, SLAB, inertial_of, check_material, grid, mass_added, mass_cells}
 use matter::matter::{Matter, matter}
 use matter::world::{Things, World}
 use march::march::OVER
-use march::proof::{discard_proven, prove_another_answers, prove_behind_drawn, prove_unjoined, prove_plane_elsewhere, prove_samples_empty, prove_surveyed_empty}
+use march::proof::{discard_proven, prove_another_answers, prove_another_kind, prove_behind_drawn, prove_unjoined, prove_plane_elsewhere, prove_samples_empty, prove_surveyed_empty}
 use matter::substance::Substance
 use picture::eye::View
 use picture::screen::cover
@@ -63,7 +63,7 @@ use std::field::{Field, Material, Physical, Placement, Surface, smin_and_weight}
 use std::gpu::{
     Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter, Flat,
     FragCoord, GlobalId, GpuBuffer, InstanceIndex, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Slots,
-    Targets4, Texels3d, Texture, Texture3d, VertexIndex, WithDepthBehind, append_buffer, begin_pass, begin_pass4_with_depth,
+    Targets3, Targets4, Targets5, Texels3d, Texture, Texture3d, VertexIndex, WithDepthBehind, append_buffer, begin_pass, begin_pass3, begin_pass4_with_depth, begin_pass5_with_depth,
     begin_pass_with_depth, buffer, copy_texture, depth_texture, dispatch, draw, kernel_work, label, limits, read, sampler,
     texture, texture3d, write,
 }
@@ -136,6 +136,11 @@ const KERNELS: u32 = 2
 const MEASURING: u32 = 3
 const PLACING: u32 = 4
 const SIZING: u32 = 5
+const FINISHING: u32 = 6
+/// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
+/// or where it is alike everywhere in its box (its samples are its finish), its pixels keep its
+/// bricks' substances.
+const FINISH_WORK_MOST: u32 = 32768
 /// The words of a run's description (`store_runs`): its kind, its first job of the kind's list,
 /// its jobs at the most, and the invocations a job takes.
 const RUN_WORDS: u32 = 4
@@ -1370,7 +1375,7 @@ fn box_fs(
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
-) -> WithDepthBehind<Targets4<vec4, vec4, vec4, vec4>> {
+) -> WithDepthBehind<Targets5<vec4, vec4, vec4, vec4, u32>> {
     let lo = vary.lo_side.value.xyz
     let side = vary.lo_side.value.w
     let slot = vary.brick.value.x
@@ -1447,11 +1452,12 @@ fn box_fs(
     let sd = vec3(f32(ax * STUFF_TEX), f32(ay * STUFF_TEX), f32(az * STUFF_TEX))
     let st = (vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(STUFF_TEX) + clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK))) * 0.5 + vec3(0.5)) / sd
     WithDepthBehind {
-        color: Targets4 {
+        color: Targets5 {
             first: vec4(n, t),
             second: qa.sample_level(smp, st),
             third: qb.sample_level(smp, st),
             fourth: qc.sample_level(smp, st),
+            fifth: which + 1,
         },
         depth: NEAR / max(t * dot(way, v.forward), NEAR),
     }
@@ -1504,15 +1510,16 @@ fn stands_here(k: u32, t: f32, p: vec3, v: View, origin: vec3, fine: f32, bias: 
 /// A brick's pixel as drawn: the surface's facing `n` and how far along the ray it is, as the
 /// marcher's surfaces are (`Picture::place`), what it is made of there (its brick's substances at
 /// `q`, its cells, every other sample's place, read between by the GPU's filter), and its depth.
-fn brick_drawn(n: vec3, t: f32, way: vec3, slot: u32, q: vec3, v: View, ax: u32, ay: u32, az: u32, qa: Texture3d<Rgba16Float>, qb: Texture3d<Rgba16Float>, qc: Texture3d<Rgba16Float>, smp: Sampler) -> WithDepthBehind<Targets4<vec4, vec4, vec4, vec4>> {
+fn brick_drawn(n: vec3, t: f32, way: vec3, slot: u32, q: vec3, which: u32, v: View, ax: u32, ay: u32, az: u32, qa: Texture3d<Rgba16Float>, qb: Texture3d<Rgba16Float>, qc: Texture3d<Rgba16Float>, smp: Sampler) -> WithDepthBehind<Targets5<vec4, vec4, vec4, vec4, u32>> {
     let sd = vec3(f32(ax * STUFF_TEX), f32(ay * STUFF_TEX), f32(az * STUFF_TEX))
     let st = (vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
     WithDepthBehind {
-        color: Targets4 {
+        color: Targets5 {
             first: vec4(n, t),
             second: qa.sample_level(smp, st),
             third: qb.sample_level(smp, st),
             fourth: qc.sample_level(smp, st),
+            fifth: which + 1,
         },
         depth: NEAR / max(t * dot(way, v.forward), NEAR),
     }
@@ -1550,7 +1557,7 @@ fn joined_fs(
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
-) -> WithDepthBehind<Targets4<vec4, vec4, vec4, vec4>> {
+) -> WithDepthBehind<Targets5<vec4, vec4, vec4, vec4, u32>> {
     let lo = vary.lo_side.value.xyz
     let side = vary.lo_side.value.w
     let slot = vary.brick.value.x
@@ -1630,7 +1637,7 @@ fn joined_fs(
     let n_own = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
     let g3 = mat3(ra.slope(t, most, places, dims, atlas, smp), rb.slope(t, most, places, dims, atlas, smp), rc.slope(t, most, places, dims, atlas, smp))
     let n = facing_folded(which, own, n_own, ids, e, g3, rd.slope(t, most, places, dims, atlas, smp), join)
-    brick_drawn(n, t, way, slot, q_hit, v, ax, ay, az, qa, qb, qc, smp)
+    brick_drawn(n, t, way, slot, q_hit, which, v, ax, ay, az, qa, qb, qc, smp)
 }
 
 /// A partner of a part of a body as a pixel's ray reads it in the part's box (`joined_fs`): its
@@ -2582,7 +2589,7 @@ fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32], v: View, vi
 /// that is in the box (to a thousandth of its size); its facing and how far along the ray, as
 /// the bricks' surfaces are (`box_fs`), and its depth.
 @fragment
-fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], eyes: [u32]) -> WithDepthBehind<Targets4<vec4, vec4, vec4, vec4>> {
+fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], eyes: [u32]) -> WithDepthBehind<Targets5<vec4, vec4, vec4, vec4, u32>> {
     let node = vary.node.value.x
     let which = vary.node.value.y
     let b = node * NODE_TEXELS * 4
@@ -2607,15 +2614,78 @@ fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], eyes: [u32]) 
     // (And its finish, every point's alike.)
     let f = |k: u32| bitcast_f32(nodes[b + k])
     WithDepthBehind {
-        color: Targets4 {
+        color: Targets5 {
             first: vec4(turn.rotate(n), t),
             second: vec4(f(4), f(5), f(6), f(7)),
             third: vec4(f(8), f(9), f(10), f(11)),
             fourth: vec4(f(12), f(13), f(14), f(15)),
+            fifth: which + 1,
         },
         depth: NEAR / max(t * dot(way, v.forward), NEAR),
     }
 }
+
+/// What a pixel of kind `kind`'s surface is made of (`Store::finished`), its finish worked out as
+/// code at its point (`m`: the kind's own field in the store's space, `Matter::made_of`), its
+/// instance's (`which`) point of the surface the frame drew there (`place`, through `v`); a pixel
+/// of another kind's left as it is. Where the last frame's finishes stand (`reuse`), a pixel of an
+/// instance that has not moved since (`places`: the frame it last moved before this, `frame`) whose
+/// point the last frame saw (`last_place`, `last_which`, through `lv`) as the same instance's, no
+/// farther off than half its pixel, keeps what it was made of then (`last_a` to
+/// `last_c`): a still thing's finish is its point's. (An eighth of the pixels, in tiles of 8 x
+/// 8, are worked out afresh each frame, in turn: what the store bakes reaches every pixel.)
+@fragment
+fn finish_fs<M: Field<Substance>>(
+    pixel: FragCoord,
+    m: Matter<M>,
+    kind: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    places: [u32],
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_a: Texture<Rgba16Float>,
+    last_b: Texture<Rgba16Float>,
+    last_c: Texture<Rgba16Float>,
+) -> Targets3<vec4, vec4, vec4> {
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let w = which.load(x, y)
+    let at = place.load(x, y)
+    let i = if w > 0 { w - 1 } else { 0 }
+    let pl = placing_of(places, i)
+    match prove_another_kind(w == 0 || at.w <= 0.0 || pl.kind != kind) {
+        Some(proof) => discard_proven(proof),
+        None => {},
+    }
+    let p = v.at + v.ray(pixel.position.xy) * at.w
+    // (An instance that moved since the last frame's finishes: its point then is not its point now.)
+    if reuse != 0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % FINISH_FRESH != 0 {
+        let lp = lv.pixel_of(p)
+        if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p - lv.at, lv.forward) > 0.0 {
+            let lx = u32(lp.x)
+            let ly = u32(lp.y)
+            let was = last_place.load(lx, ly)
+            if last_which.load(lx, ly) == w && was.w > 0.0 && length(lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w - p) < 0.5 * v.pixel() * at.w {
+                return Targets3 { first: last_a.load(lx, ly), second: last_b.load(lx, ly), third: last_c.load(lx, ly) }
+            }
+        }
+    }
+    let s = m.made_of(pl.to_store(p))
+    Targets3 {
+        first: vec4(s.albedo, s.roughness),
+        second: vec4(s.emits, s.metallic),
+        third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
+    }
+}
+
+/// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
+/// this many (`finish_fs`).
+const FINISH_FRESH: u32 = 8
 
 /// The store: its atlases, its index (kept, and as the marcher reads it), and a frame's lists.
 pub struct Store {
@@ -2794,6 +2864,24 @@ pub struct Store {
     /// The boxes' depth (`boxed`), and how the atlas is read between its samples.
     pub depth: DepthTexture,
     smp: Sampler,
+    /// A frame's finishes (`finished`): what each pixel is made of, as the kinds' passes write
+    /// it, the frame's surfaces and instances and view they read, and each kind's finish's work.
+    fin_a: Texture<Rgba16Float>,
+    fin_b: Texture<Rgba16Float>,
+    fin_c: Texture<Rgba16Float>,
+    fin_place: Texture<Rgba32Float>,
+    fin_which: Texture<R32Uint>,
+    /// (And the frame before's, by turns with these: `fin_odd` says which is this frame's.)
+    fin2_a: Texture<Rgba16Float>,
+    fin2_b: Texture<Rgba16Float>,
+    fin2_c: Texture<Rgba16Float>,
+    fin2_place: Texture<Rgba32Float>,
+    fin2_which: Texture<R32Uint>,
+    fin_odd: bool,
+    fin_view: View,
+    fin_last_view: View,
+    fin_kept: bool,
+    finish_work: Vec<u32>,
     /// The bricks a frame's boxes are drawn of (`box_listed`: those of the level asked, and the
     /// coarser ones that stand in where it is late) and their draws' arguments; the plane nodes
     /// the same (`plane_listed`).
@@ -2970,6 +3058,21 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         most: JOBS,
         depth: depth_texture(width: 1, height: 1),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
+        fin_a: texture(width: 1, height: 1),
+        fin_b: texture(width: 1, height: 1),
+        fin_c: texture(width: 1, height: 1),
+        fin_place: texture(width: 1, height: 1),
+        fin_which: texture(width: 1, height: 1),
+        fin2_a: texture(width: 1, height: 1),
+        fin2_b: texture(width: 1, height: 1),
+        fin2_c: texture(width: 1, height: 1),
+        fin2_place: texture(width: 1, height: 1),
+        fin2_which: texture(width: 1, height: 1),
+        fin_odd: false,
+        fin_kept: false,
+        fin_last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), spare: 0.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        fin_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), spare: 0.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        finish_work: Vec::new(),
         listed: append_buffer(slots),
         box_args: buffer(1),
         late_listed: append_buffer(slots),
@@ -3209,7 +3312,16 @@ impl Store {
         let b = self.part_hi[k]
         let n = vec3u((b - a) / cell + vec3(0.5))
         let m = matter(own.translate(self.shifts[k]))
-        let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k])
+        while u32(self.finish_work.len()) <= k {
+            self.finish_work.push(0)
+        }
+        // (A kind whose finish is alike everywhere in its box: its samples are its finish.)
+        self.finish_work[k] = if own.uniform(Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] }) { FINISH_WORK_MOST + 1 } else { std::derive::work(|p: vec3| own.channels(p).albedo.x) }
+        print(f"store: kind {k}: its finish {self.finish_work[k]} work at a point{if self.finish_work[k] <= FINISH_WORK_MOST { ", worked out at each pixel" } else { ", alike everywhere or over the most: its bricks' substances" }}")
+        // (Its tree as it is read: a plane may carry a pattern where its finish is worked out at
+        // each pixel; a kind that may let light into its matter keeps samples inside.)
+        let ways = Ways { patterned: self.finish_work[k] <= FINISH_WORK_MOST, opaque: !own.field_facts().may_transmit }
+        let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
         let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
         let cell_base = u32(self.tree_cells.len())
         for j in 0..u32(t.nodes.len()) {
@@ -3786,7 +3898,7 @@ impl Store {
     /// (`box_fs`), a pixel a plane node's covers the plane's where it is in the box (`plane_fs`),
     /// the nearest of them. The pixels left with none are the marcher's to march
     /// (`MarchSight::over`). `bias` as `seen`'s.
-    pub fn boxed(mut self, v: View, bias: f32, place: mut Texture<Rgba32Float>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>) {
+    pub fn boxed(mut self, v: View, bias: f32, place: mut Texture<Rgba32Float>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, which: mut Texture<R32Uint>) {
         let w = u32(v.size.x)
         let h = u32(v.size.y)
         if self.depth.width() != w || self.depth.height() != h {
@@ -3848,7 +3960,7 @@ impl Store {
         }
         dispatch(box_draws.bind(count: self.planes_listed.count(), args: mut self.plane_args), groups: 1)
         label("store_boxes")
-        let pass = begin_pass4_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut self.depth, clear: vec4(0.0), keep: false, clear_depth: 0.0)
+        let pass = begin_pass5_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut which, mut self.depth, clear: vec4(0.0), keep: false, clear_depth: 0.0)
         // (The planes first, then the bricks asked, then those that stand in where it is late:
         // what is drawn first hides what is behind it from the rest.)
         draw(
@@ -3884,7 +3996,7 @@ impl Store {
             self.drawn_first = texture(width: w, height: h)
         }
         copy_texture(from: place.level(0), to: self.drawn_first.level_mut(0))
-        let again = begin_pass4_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut self.depth, clear: vec4(0.0), keep: true, clear_depth: 0.0)
+        let again = begin_pass5_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut which, mut self.depth, clear: vec4(0.0), keep: true, clear_depth: 0.0)
         // The bricks of bodies whose partners may join their surfaces, again, joined: a join only
         // adds matter (`std::field::smin`), so a body's joined surface is nowhere behind its parts'
         // own, drawn above, and a box behind what is drawn is passed by before its pixels march.
@@ -3897,6 +4009,58 @@ impl Store {
             depth: Depth { compare: Compare::Greater, write: true },
         )
         again.end()
+    }
+
+    /// What each pixel the store drew is made of, its kind's finish worked out as code at its
+    /// point (`finish_fs`, a pass a kind over the frame, `world`'s kinds), where the finish's work
+    /// is `FINISH_WORK_MOST` or less; else as the boxes drew it, its bricks' substances. `place`
+    /// and `which` are the frame's surfaces and their instances (through `v`); `stuff_a` to
+    /// `stuff_c` what each is made of, written over.
+    pub fn finished<W: World>(mut self, world: W, v: View, place: Texture<Rgba32Float>, which: Texture<R32Uint>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>) {
+        label("store_finish")
+        let w = stuff_a.width()
+        let h = stuff_a.height()
+        if self.fin_a.width() != w || self.fin_a.height() != h {
+            self.fin_a = texture(width: w, height: h)
+            self.fin_b = texture(width: w, height: h)
+            self.fin_c = texture(width: w, height: h)
+            self.fin_place = texture(width: w, height: h)
+            self.fin_which = texture(width: w, height: h)
+            self.fin2_a = texture(width: w, height: h)
+            self.fin2_b = texture(width: w, height: h)
+            self.fin2_c = texture(width: w, height: h)
+            self.fin2_place = texture(width: w, height: h)
+            self.fin2_which = texture(width: w, height: h)
+            self.fin_kept = false
+        }
+        self.fin_odd = !self.fin_odd
+        if self.fin_odd {
+            copy_texture(from: stuff_a.level(0), to: self.fin2_a.level_mut(0))
+            copy_texture(from: stuff_b.level(0), to: self.fin2_b.level_mut(0))
+            copy_texture(from: stuff_c.level(0), to: self.fin2_c.level_mut(0))
+            copy_texture(from: place.level(0), to: self.fin2_place.level_mut(0))
+            copy_texture(from: which.level(0), to: self.fin2_which.level_mut(0))
+        } else {
+            copy_texture(from: stuff_a.level(0), to: self.fin_a.level_mut(0))
+            copy_texture(from: stuff_b.level(0), to: self.fin_b.level_mut(0))
+            copy_texture(from: stuff_c.level(0), to: self.fin_c.level_mut(0))
+            copy_texture(from: place.level(0), to: self.fin_place.level_mut(0))
+            copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
+        }
+        self.fin_view = v
+        self.doing = FINISHING
+        world.each(0, mut self)
+        if self.fin_odd {
+            copy_texture(from: self.fin2_a.level(0), to: stuff_a.level_mut(0))
+            copy_texture(from: self.fin2_b.level(0), to: stuff_b.level_mut(0))
+            copy_texture(from: self.fin2_c.level(0), to: stuff_c.level_mut(0))
+        } else {
+            copy_texture(from: self.fin_a.level(0), to: stuff_a.level_mut(0))
+            copy_texture(from: self.fin_b.level(0), to: stuff_b.level_mut(0))
+            copy_texture(from: self.fin_c.level(0), to: stuff_c.level_mut(0))
+        }
+        self.fin_last_view = v
+        self.fin_kept = true
     }
 
     /// A frame's rays toward the sun (`way`, its disc `tan` wide), taken from the frame's surfaces
@@ -4123,6 +4287,23 @@ impl Things for Store {
             return
         }
         let m = matter(field.unplaced().translate(self.shifts[k]))
+        if self.doing == FINISHING {
+            if k < u32(self.finish_work.len()) && self.finish_work[k] <= FINISH_WORK_MOST {
+                // (Into this frame's set, the last frame's read: `fin_odd`. Where an instance moved,
+                // its last finishes are not its points': none stands.)
+                let reuse: u32 = if self.fin_kept { 1 } else { 0 }
+                if self.fin_odd {
+                    let pass = begin_pass3(mut self.fin2_a, mut self.fin2_b, mut self.fin2_c, keep: true)
+                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin2_place, which: self.fin2_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin_place, last_which: self.fin_which, last_a: self.fin_a, last_b: self.fin_b, last_c: self.fin_c), vertices: 3)
+                    pass.end()
+                } else {
+                    let pass = begin_pass3(mut self.fin_a, mut self.fin_b, mut self.fin_c, keep: true)
+                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin_place, which: self.fin_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin2_place, last_which: self.fin2_which, last_a: self.fin2_a, last_b: self.fin2_b, last_c: self.fin2_c), vertices: 3)
+                    pass.end()
+                }
+            }
+            return
+        }
         if self.doing == SIZING {
             let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
             let n = TEX * TEX * TEX
