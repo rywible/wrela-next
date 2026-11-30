@@ -1,4 +1,4 @@
-//! A frame's schedule, as the build makes it (docs/plans/engine-at-build.md phase 4 step 4): the
+//! A frame's schedule, as the build makes it: the
 //! passes a function records, in the order its code records them, each a label
 //! (`std::gpu::label`) and the pipelines its dispatches and draws record until the next label.
 //! It's read from the CPU module after inlining and the folding of constant branches, so a pass

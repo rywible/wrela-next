@@ -1,12 +1,13 @@
 /-
 Air from points, part 3: a step. What a point on a ray says where the field is convex along it.
 
-Engine: `lib/engine/mesh/proof.wrela`, `solve_cell_ray_lipschitz_grad` (an exact cell's ray: up
-to 34 steps of `f / lipschitz`, 5 to refine, 4 for the slope).
+Engine: a ray through a brick's samples (`march::store`, `box_fs`: up to `BOX_STEPS` steps of
+the distance read between its samples) and the marcher's (`march::march`, steps of
+`f / lipschitz`).
 
 `g t` is the field along a ray. A step of `g / L` is the ball of part 1 on the ray. A ray that
-passes a surface at a grazing angle keeps `g` small all the way and takes the most steps; every
-exact cell is at an outline, where rays graze. Where `g` is convex (the ray crosses a convex
+passes a surface at a grazing angle keeps `g` small all the way and takes the most steps: an
+outline is where rays graze. Where `g` is convex (the ray crosses a convex
 part's air), with `m` its slope at `t`:
 
 * `miss_ahead`: `g t > 0` and `m ≥ 0`: nothing ahead, however far. One point ends a miss.

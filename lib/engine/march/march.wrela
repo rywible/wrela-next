@@ -687,10 +687,6 @@ fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
     vec4(look.tone(Seen { light: e }), 1.0)
 }
 
-/// The GPU's peak work rate's pass (`MarchSight::peak`): `PEAK_PASSES` multiply-adds of four
-/// independent vectors a pixel, from the pixel's place and a uniform, so nothing folds.
-const PEAK_PASSES: u32 = 1024
-
 /// The counts a frame's rays are said by (`count`), as words of `MarchSight::counts`:
 const STEP_BINS: u32 = 12
 /// The eye's rays: hit, missed, ran out of steps; their steps summed; the most; a histogram of
@@ -855,8 +851,6 @@ pub struct MarchSight {
     probe: GpuBuffer<f32>,
     /// Whether the ways the sky's light is gathered along stand from frame to frame (`hold_sky`).
     sky_held: bool,
-    /// The most steps a round is (`rounds_of`; 256: as many as a lane may do).
-    round_most: u32,
     /// The stages a draw does (`only`): 1 the eye's rays and their surfaces, 2 the sun's rays,
     /// 4 the light and what follows; and which of their two states the eye's last round and
     /// the sun's wrote.
@@ -929,7 +923,6 @@ pub fn march_sight() -> MarchSight {
         drawn: picture(width: 1, height: 1),
         probe: buffer(64),
         sky_held: false,
-        round_most: 256,
         stages: 7,
         eye_last_a: true,
         sun_last_a: true,
@@ -1140,7 +1133,7 @@ impl MarchSight {
         let n = min(crowd.len(), CROWD_MOST)
         var items: Vec<Held<P>> = Vec::new()
         var crowd_steep: f32 = 1.0
-        var all = std::field::Bound { centre: m.held.xyz, radius: m.held.w, slope: 1.0 }
+        var all = std::field::Bound::round(m.held.xyz, m.held.w, 1.0)
         var item_work: u32 = 0
         var box_lo = vec3(1.0e30)
         var box_hi = vec3(-1.0e30)
@@ -1193,7 +1186,7 @@ impl MarchSight {
         let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: OVER, cells: cells.items(), cell_lo: cell_lo, cell: cell, cell_dims: cell_dims }
         // A step's work: the world's, each thing's kept bound asked, and two things asked whole.
         let step = kernel_work(far_probed.bind(w: w, out: mut self.probe)) + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
-        let steps = min(round_steps(step), self.round_most)
+        let steps = round_steps(step)
         let b = bands(width, height, steps, step)
         if !self.said {
             self.said = true

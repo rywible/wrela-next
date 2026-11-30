@@ -226,11 +226,7 @@ impl<const N: u32> Surface for Turned<N> {
     fn bound(self) -> Bound {
         let e = self.profile.extent()
         let half = 0.5 * (e.z - e.y)
-        Bound {
-            centre: vec3(0.0, 0.5 * (e.y + e.z), 0.0),
-            radius: length(vec2(e.x, half)),
-            slope: 1.0,
-        }
+        Bound { lo: vec3(-e.x, e.y, -e.x), hi: vec3(e.x, e.z, e.x), ..Bound::round(vec3(0.0, 0.5 * (e.y + e.z), 0.0), length(vec2(e.x, half)), 1.0) }
     }
 
     /// A 2D distance of the point's radius and height: exact.
@@ -238,9 +234,6 @@ impl<const N: u32> Surface for Turned<N> {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 impl<const N: u32> Shaped for Turned<N> {
@@ -332,10 +325,9 @@ impl<const N: u32> Surface for Moulded<N> {
 
     fn bound(self) -> Bound {
         let e = self.edge.extent()
-        let r = length(
-            vec3(self.half.x + max(e.x, 0.0), 0.5 * (e.z - e.y), self.half.y + max(e.x, 0.0)),
-        )
-        Bound { centre: vec3(0.0, 0.5 * (e.y + e.z), 0.0), radius: r, slope: 1.0 }
+        let w = vec2(self.half.x + max(e.x, 0.0), self.half.y + max(e.x, 0.0))
+        let r = length(vec3(w.x, 0.5 * (e.z - e.y), w.y))
+        Bound { lo: vec3(-w.x, e.y, -w.y), hi: vec3(w.x, e.z, w.y), ..Bound::round(vec3(0.0, 0.5 * (e.y + e.z), 0.0), r, 1.0) }
     }
 
     /// A 2D distance of a 1-Lipschitz map of the point (the plan's distance, the height).
@@ -343,9 +335,6 @@ impl<const N: u32> Surface for Moulded<N> {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 impl<const N: u32> Shaped for Moulded<N> {
@@ -429,17 +418,14 @@ impl<const N: u32> Surface for Banded<N> {
     fn bound(self) -> Bound {
         let y = self.section.points[0].y
         let reach = self.section.reach(vec2(0.0, y))
-        let r = length(vec3(self.half.x + reach, reach, self.half.y + reach))
-        Bound { centre: vec3(0.0, y, 0.0), radius: r, slope: 1.0 }
+        let w = vec3(self.half.x + reach, reach, self.half.y + reach)
+        Bound { lo: vec3(-w.x, y - w.y, -w.z), hi: vec3(w.x, y + w.y, w.z), ..Bound::round(vec3(0.0, y, 0.0), length(w), 1.0) }
     }
 
     fn lipschitz(self, near: f32) -> f32 {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 impl<const N: u32> Shaped for Banded<N> {
@@ -544,20 +530,14 @@ impl<const N: u32> Surface for Extruded<N> {
     fn bound(self) -> Bound {
         let c = self.section.points[0]
         let reach = self.section.reach(c)
-        Bound {
-            centre: vec3(0.0, c.y, c.x),
-            radius: length(vec2(0.5 * self.length, reach)),
-            slope: 1.0,
-        }
+        let w = vec3(0.5 * self.length, reach, reach)
+        Bound { lo: vec3(0.0, c.y, c.x) - w, hi: vec3(0.0, c.y, c.x) + w, ..Bound::round(vec3(0.0, c.y, c.x), length(vec2(0.5 * self.length, reach)), 1.0) }
     }
 
     fn lipschitz(self, near: f32) -> f32 {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 impl<const N: u32> Shaped for Extruded<N> {
@@ -693,16 +673,13 @@ impl Surface for Board {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: vec3(), radius: length(self.half), slope: 1.0 }
+        Bound { lo: -self.half, hi: self.half, ..Bound::round(vec3(), length(self.half), 1.0) }
     }
 
     fn lipschitz(self, near: f32) -> f32 {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 impl Shaped for Board {
@@ -895,12 +872,6 @@ impl<A: Shaped, B: Shaped> Surface for Joined<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        match (self.a.rigid_shape_hash(), self.b.rigid_shape_hash()) {
-            (Some(_), Some(_)) => Some(state_hash(self)),
-            _ => None,
-        }
-    }
 }
 
 impl<A: Shaped, B: Shaped> Shaped for Joined<A, B> {
@@ -1021,26 +992,18 @@ impl<S: Shaped> Surface for Folded<S> {
     /// The part's bound and its images', joined.
     fn bound(self) -> Bound {
         let b = self.part.bound()
-        let c = b.centre
         let m = vec3(1.0) - 2.0 * self.across
         // The image across every folded plane at once holds the others' between it and the part.
-        let far = Bound { centre: c * m, ..b }
-        let x = Bound { centre: c * vec3(m.x, 1.0, 1.0), ..b }
-        let z = Bound { centre: c * vec3(1.0, 1.0, m.z), ..b }
-        let y = Bound { centre: c * vec3(1.0, m.y, 1.0), ..b }
+        let far = b.through(vec3(m.x, 0.0, 0.0), vec3(0.0, m.y, 0.0), vec3(0.0, 0.0, m.z), vec3(0.0))
+        let x = b.through(vec3(m.x, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0))
+        let z = b.through(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, m.z), vec3(0.0))
+        let y = b.through(vec3(1.0, 0.0, 0.0), vec3(0.0, m.y, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0))
         b.and(far).and(x).and(y).and(z)
     }
 
     /// The part's (folding is 1-Lipschitz).
     fn lipschitz(self, near: f32) -> f32 {
         self.part.lipschitz(near)
-    }
-
-    fn rigid_shape_hash(self) -> Option<u64> {
-        match self.part.rigid_shape_hash() {
-            Some(_) => Some(state_hash(self)),
-            None => None,
-        }
     }
 
     fn parts(self) -> u32 {
@@ -1202,20 +1165,13 @@ impl<S: Shaped> Surface for Placed<S> {
 
     fn bound(self) -> Bound {
         let b = self.part.bound()
-        let c = b.centre
-        Bound { centre: self.axes.x * c.x + self.axes.y * c.y + self.axes.z * c.z + self.at, ..b }
+        b.through(self.axes.x, self.axes.y, self.axes.z, self.at)
     }
 
     fn lipschitz(self, near: f32) -> f32 {
         self.part.lipschitz(near)
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        match self.part.rigid_shape_hash() {
-            Some(_) => Some(state_hash(self)),
-            None => None,
-        }
-    }
 }
 
 impl<S: Shaped> Shaped for Placed<S> {
@@ -1327,12 +1283,6 @@ impl<A: Shaped, B: Shaped> Surface for Both<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        match (self.a.rigid_shape_hash(), self.b.rigid_shape_hash()) {
-            (Some(_), Some(_)) => Some(state_hash(self)),
-            _ => None,
-        }
-    }
 }
 
 impl<A: Shaped, B: Shaped> Shaped for Both<A, B> {
@@ -1440,12 +1390,6 @@ impl<S: Shaped> Surface for Grown<S> {
         self.part.lipschitz(near + abs(self.by))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        match self.part.rigid_shape_hash() {
-            Some(_) => Some(state_hash(self)),
-            None => None,
-        }
-    }
 }
 
 impl<S: Shaped> Shaped for Grown<S> {
@@ -1547,12 +1491,6 @@ impl<S: Shaped, R: Surface + StateHash + Eq> Surface for Sheathed<S, R> {
         max(self.part.lipschitz(near + self.thick), self.region.lipschitz(near))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        match (self.part.rigid_shape_hash(), self.region.rigid_shape_hash()) {
-            (Some(_), Some(_)) => Some(state_hash(self)),
-            _ => None,
-        }
-    }
 }
 
 impl<S: Shaped, R: Surface + StateHash + Eq> Shaped for Sheathed<S, R> {

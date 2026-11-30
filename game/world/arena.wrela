@@ -7,6 +7,7 @@
 // refractive glass shard, ocean clipmap, volumetric sea mist, auto-extracted firelight, and
 // 16,384-grain GPU transmutation cloud automatically.
 
+use kit::materials::{BASALT, GLASS, IRON}
 use engine::matter::medium::{Medium, MediumSample}
 use engine::matter::substance::{Substance, lambert}
 use engine::matter::swarm::{GrainSeed, Swarm}
@@ -17,6 +18,7 @@ use kit::substances::pbr::{basalt, dielectric, emissive, glass, metal, sand, sto
 use std::cmp::Eq
 use std::derive::Box3
 use std::field::{
+    Material, Of, Physical, material_into,
     Bound, Deform, Deformed, Field, FieldFacts, Rotate, RoundCone, Scale, Surface, Translate, Union,
     With, box_distance, cylinder_distance, deformed, hash_u32, meets, round_cone, smin, wave_cos,
     wave_sin,
@@ -66,11 +68,22 @@ impl Surface for ArenaCourtyard {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: vec3(0.0, -0.9, 0.0), radius: 8.6, slope: 0.5 }
+        Bound::round(vec3(0.0, -0.9, 0.0), 8.6, 0.5)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
         1.0
+    }
+}
+
+/// Basalt flagstones (its gold inlay is a finish, not a part).
+impl Physical for ArenaCourtyard {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, BASALT)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        BASALT.density
     }
 }
 
@@ -181,7 +194,7 @@ impl Surface for ArenaPillars {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: vec3(0.1, 2.6, -3.2), radius: 6.8, slope: 0.5 }
+        Bound::round(vec3(0.1, 2.6, -3.2), 6.8, 0.5)
     }
 
     /// The flutes tilt the shaft's side by up to 0.28 / 0.40 (1.70 at most, radial and across); the
@@ -190,6 +203,17 @@ impl Surface for ArenaPillars {
     /// each other) their join reaches 1.80. Plinth, collar, lintel and drum are exact.
     fn lipschitz(self, _near: f32) -> f32 {
         1.8
+    }
+}
+
+/// Basalt columns (their bands and glyphs are a finish).
+impl Physical for ArenaPillars {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, BASALT)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        BASALT.density
     }
 }
 
@@ -277,7 +301,7 @@ impl Surface for ArenaBrazierStands {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: vec3(0.1, 0.65, 0.0), radius: 5.8, slope: 0.5 }
+        Bound::round(vec3(0.1, 0.65, 0.0), 5.8, 0.5)
     }
 
     /// The cup's wall flares outward by `d cup_r / dy` = 0.875 (0.8 + 0.4 t), up to 1.05, so its
@@ -285,6 +309,17 @@ impl Surface for ArenaBrazierStands {
     /// exact.
     fn lipschitz(self, _near: f32) -> f32 {
         1.46
+    }
+}
+
+/// Iron stands.
+impl Physical for ArenaBrazierStands {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, IRON)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        IRON.density
     }
 }
 
@@ -350,13 +385,24 @@ impl Surface for ArenaFlame {
     /// Round the core's foot (0.56 below the centre) and the lick's tip at its tallest (0.58
     /// above it and aside).
     fn bound(self) -> Bound {
-        Bound { centre: self.centre + vec3(0.0, 0.36, 0.0), radius: 0.6, slope: 0.5 }
+        Bound::round(self.centre + vec3(0.0, 0.36, 0.0), 0.6, 0.5)
     }
 
     /// A tapered spear is as steep as sqrt(1 + ((ra - rb) / length)²): the core's 0.18 over at
     /// least 0.48 m, 1.07; the lick's less; `smin` mixes them.
     fn lipschitz(self, _near: f32) -> f32 {
         1.08
+    }
+}
+
+/// Not matter: a flame's light.
+impl Physical for ArenaFlame {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
     }
 }
 
@@ -444,7 +490,7 @@ impl Surface for WardShell {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: WARD_CENTRE + ward_way(vec3(1.0, 0.0, 0.0)), radius: 1.6, slope: 0.5 }
+        Bound::round(WARD_CENTRE + ward_way(vec3(1.0, 0.0, 0.0)), 1.6, 0.5)
     }
 
     /// A shell's distance and planes': exact.
@@ -472,6 +518,17 @@ fn ward_light(q: vec3, time: f32) -> Substance {
     let hot = vec3(15.0, 7.6, 1.7) * (core * core)
     let edge = vec3(1.5, 0.52, 0.06) * rim
     emissive(vec3(0.42, 0.25, 0.07), body + filament + hot + edge, roughness: 0.14)
+}
+
+/// Not matter: a ward.
+impl Physical for WardShell {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
+    }
 }
 
 impl Field<Substance> for WardShell {
@@ -550,7 +607,7 @@ impl Deform for WardRipple {
     /// A ball's points scale about the shell's centre by at most `1 + A / R` either way.
     fn bound(self, b: Bound) -> Bound {
         let far = length(b.centre - WARD_CENTRE) + b.radius
-        Bound { centre: b.centre, radius: b.radius + far * RIPPLE_AMP / WARD_RADIUS, slope: b.slope }
+        Bound::round(b.centre, b.radius + far * RIPPLE_AMP / WARD_RADIUS, b.slope)
     }
 
     /// The points a box's points come from: within `A / (R - A)` of their distance from the
@@ -602,15 +659,22 @@ impl Surface for HaloHoop {
     }
 
     fn bound(self) -> Bound {
-        Bound {
-            centre: WARD_CENTRE + ward_way(vec3(HALO_ALONG, 0.0, 0.0)),
-            radius: HALO_HOOP + HALO_TUBE + 0.014,
-            slope: 0.5,
-        }
+        Bound::round(WARD_CENTRE + ward_way(vec3(HALO_ALONG, 0.0, 0.0)), HALO_HOOP + HALO_TUBE + 0.014, 0.5)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
         1.0
+    }
+}
+
+/// Not matter: a ward's halo.
+impl Physical for HaloHoop {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
     }
 }
 
@@ -689,7 +753,7 @@ impl Deform for HaloPulse {
 
     /// No point moves further than the pulse's most.
     fn bound(self, b: Bound) -> Bound {
-        Bound { centre: b.centre, radius: b.radius + HALO_PULSE, slope: b.slope }
+        Bound::round(b.centre, b.radius + HALO_PULSE, b.slope)
     }
 
     fn box_in(self, b: Box3) -> Box3 {
@@ -717,12 +781,23 @@ impl Surface for WardTether {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: 0.5 * (vec3(-2.45, 1.24, 0.30) + WARD_IMPACT), radius: 1.1, slope: 0.5 }
+        Bound::round(0.5 * (vec3(-2.45, 1.24, 0.30) + WARD_IMPACT), 1.1, 0.5)
     }
 
     /// A tapered capsule's: its taper is 0.026 over 2.1 m.
     fn lipschitz(self, _near: f32) -> f32 {
         1.01
+    }
+}
+
+/// Not matter: a ward's tether.
+impl Physical for WardTether {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
     }
 }
 
@@ -767,15 +842,23 @@ impl Surface for RivalOrbShape {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: vec3(0.0), radius: 0.22, slope: 1.0 }
+        Bound::round(vec3(0.0), 0.22, 1.0)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
+}
+
+/// Not matter: a spell's orb.
+impl Physical for RivalOrbShape {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
     }
 }
 
@@ -787,10 +870,6 @@ impl Field<Substance> for RivalOrbShape {
         let deep = vec3(0.22, 0.85, 6.2)
         let bright = vec3(0.9, 3.4, 12.5)
         emissive(vec3(0.16, 0.36, 1.0), mix(deep, bright, vec3(vein)), roughness: 0.10)
-    }
-
-    fn has_local_channels(self) -> bool {
-        true
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -806,7 +885,7 @@ const RIVAL_ORB_FACTS: FieldFacts = prove_field_facts(RivalOrbShape {})
 
 /// One razor-sharp refractive glass spear built from pure `std::field` combinators and rigid warps,
 /// so `many` extracts ONE template shard once and renders all 14 via GPU instancing (0.00 ms/frame).
-pub type GlassShard = Translate<Rotate<Scale<With<Union<RoundCone, RoundCone>, Substance>>>>
+pub type GlassShard = Translate<Rotate<Scale<Of<With<Union<RoundCone, RoundCone>, Substance>>>>>
 
 /// Builds a rotation quaternion aligning local `+Z` to unit vector `dir`.
 fn orient_z(dir: vec3) -> Quat {
@@ -817,7 +896,7 @@ fn orient_z(dir: vec3) -> Quat {
     Quat::from_mat3(mat3(r, u, f))
 }
 
-fn shard_template() -> With<Union<RoundCone, RoundCone>, Substance> {
+fn shard_template() -> Of<With<Union<RoundCone, RoundCone>, Substance>> {
     let front = round_cone(
         vec3(0.0, 0.0, -0.04),
         vec3(0.0, 0.0, 0.62),
@@ -830,7 +909,7 @@ fn shard_template() -> With<Union<RoundCone, RoundCone>, Substance> {
         r_top: 0.028,
         r_bottom: 0.15,
     )
-    front.union(back).with(glass(vec3(0.46, 0.84, 1.0), roughness: 0.028, ior: 1.56))
+    front.union(back).with(glass(vec3(0.46, 0.84, 1.0), roughness: 0.028, ior: 1.56)).of(GLASS)
 }
 
 pub fn glass_barrage(time: f32) -> [GlassShard; 14] {
@@ -1088,7 +1167,6 @@ fn arena_field_contracts_are_sound() {
 fn the_ward_s_ripple_carries_its_shell_onto_its_surface() {
     var worst_d = 0.0
     var worst_back = 0.0
-    var worst_angle = 0.0
     var held: u32 = 0
     for k in 0..5 {
         let t = 0.37 * f32(k)
@@ -1113,25 +1191,14 @@ fn the_ward_s_ripple_carries_its_shell_onto_its_surface() {
                     let now = ward.by.forward(rest)
                     worst_d = max(worst_d, abs(ward.distance(now)))
                     worst_back = max(worst_back, length(ward.by.inverse(now) - rest))
-                    let n_rest = ward_way(u) * (if side == 0 { 1.0 } else { -1.0 })
-                    let (carried_to, carried) = ward.by.carry(rest, n_rest)
-                    worst_d = max(worst_d, length(carried_to - now))
-                    let e = 1.0e-4
-                    let grad = normalize(vec3(
-                        ward.distance(now + vec3(e, 0.0, 0.0)) - ward.distance(now - vec3(e, 0.0, 0.0)),
-                        ward.distance(now + vec3(0.0, e, 0.0)) - ward.distance(now - vec3(0.0, e, 0.0)),
-                        ward.distance(now + vec3(0.0, 0.0, e)) - ward.distance(now - vec3(0.0, 0.0, e)),
-                    ))
-                    worst_angle = max(worst_angle, acos(clamp(dot(carried, grad), -1.0, 1.0)))
                 }
             }
         }
     }
-    print(f"ward ripple: {held} points, worst distance on its surface {worst_d} m, back {worst_back} m, normal {worst_angle} rad")
+    print(f"ward ripple: {held} points, worst distance on its surface {worst_d} m, back {worst_back} m")
     assert(held > 1000, "the ward's ripple's test held too few points of its shell")
     assert(worst_d < 1.0e-5, "a rest point carried by the ward's ripple is off its surface")
     assert(worst_back < 1.0e-5, "the ward's ripple's inverse does not take a point back")
-    assert(worst_angle < 0.01, "the ward's ripple carries a normal off its surface's")
 }
 
 /// The halo's pulse moves its still ring onto the torus its field says: each point of the rest

@@ -3,7 +3,7 @@
 //! CPU code dispatches or draws it: what to look at when a program makes more shaders than it
 //! means to (D-044, D-070).
 //!
-//! With `--schedule`, the frame's schedule instead (docs/plans/engine-at-build.md phase 4 step 4):
+//! With `--schedule`, the frame's schedule instead:
 //! each pass the client's `frame` records, in order (its label), and the pipelines it records,
 //! as the build leaves them after folding constant branches: a pass no kind of the scene uses
 //! isn't there.

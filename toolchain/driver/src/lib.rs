@@ -72,8 +72,7 @@ pub struct Output {
     pub schedule: Vec<SchedulePass>,
 }
 
-/// A pass of the frame's schedule (`ir::schedule`, docs/plans/engine-at-build.md phase 4 step
-/// 4): its label and the pipelines it records.
+/// A pass of the frame's schedule (`ir::schedule`): its label and the pipelines it records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchedulePass {
     pub label: String,
@@ -1368,7 +1367,7 @@ fn conditional_commands(
 
 /// The function each dispatch and draw that holds one of `sites` is in, by its statement's span
 /// (`Type::method`, or a closure of one): the code that made the command, which the
-/// pipeline-count query names at each site (docs/plans/engine-at-build.md phase 4 step 7).
+/// pipeline-count query names at each site.
 fn command_fns(
     checked: &wrela_sema::Checked,
     sites: &[Span],

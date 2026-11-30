@@ -27,29 +27,39 @@
 // high 13 bits and its slot in the low 19. A key is a brick's level and its place in bricks from
 // the store's low corner (13 bits each way).
 //
-// The store has its own space. With no kinds it is the world's. With kinds (`Store::kind`),
-// each has its own part of it, and a kind's bricks are baked once there and are in the world
-// wherever an instance puts them (`Store::place`, `baked::Placing`): each of the store's passes
-// asks a point of the world of the store through every instance that holds it.
+// The store has its own space, where each kind has its own part. A kind is a thing of the world
+// in its own frame: the store finds the kinds of a world from its things (`Store::found`, through
+// `World::each`), each the thing's field with its outer turn and move taken off
+// (`Surface::unplaced`), two things whose own fields' states are the same one kind. A kind's
+// bricks are baked once, from its own field alone, and are in the world wherever an instance puts
+// them (the thing's turn and move, `Surface::placement`; `baked::Placing`): each of the store's
+// passes asks a point of the world of the store through every instance that holds it. A frame's
+// bricks to bake are listed by kind (`store_sorted`), and each kind's are baked by its own field's
+// kernels, in runs sized by that field's work (`store_runs`).
 
 use march::baked::{
     BARE_BIT, BRICK, Bake, Baked, FLAT_BIT, GONE, HELD, INDEX_W, NO_SLOT, PLACED, PLACE_WORDS, SPARSE, STUFF_TEX,
     TEX, VOID_BIT, WAYS, box_turned, brick_at, bucket_of, holders_of, is_flat, is_real, is_void, key_word, placing_of,
 }
-use matter::matter::Matter
+use matter::extent::extent
+use matter::mass::{Body, Grid, MOMENT_WORDS, SLAB, body_of, check_material, grid, mass_added, mass_cells}
+use matter::matter::{Matter, matter}
+use matter::world::{Things, World}
 use march::proof::{discard_proven, prove_another_answers, prove_samples_empty}
 use matter::substance::Substance
 use picture::eye::View
 use picture::screen::cover
 use std::collections::Vec
-use std::field::Field
+use std::derive::Box3
+use std::field::{Field, Material, Physical, Placement, Surface}
 use std::gpu::{
-    Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DrawArgs, Filter, Flat,
+    Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter, Flat,
     FragCoord, GlobalId, GpuBuffer, Slots, append_buffer, begin_pass,
     InstanceIndex, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texels3d, Texture, Texture3d,
     VertexIndex, WithDepthBehind, begin_pass_with_depth, buffer, depth_texture, dispatch, draw,
     kernel_work, label, limits, read, sampler, texture3d, write,
 }
+use std::hash::{StateHash, state_hash}
 use std::io::{Pending, print}
 use std::quat::Quat
 
@@ -73,6 +83,27 @@ const ASK_WORDS: u32 = 4
 const JOB_WORDS: u32 = 5
 /// The share of the GPU's step one dispatch of a bake may be.
 const RUN_SHARE: f32 = 0.25
+
+/// The kinds a store holds at the most, the words of a kind's part of the store's space (its low
+/// and high corners, each three and one unused), and what is said of a kind that has none.
+pub const KINDS: u32 = PLACED
+const KIND_WORDS: u32 = 8
+const NO_KIND: u32 = 0xFFFFFFFF
+
+/// The kernels a kind's bake runs, in turn (`Store::thing`): the flat test's distances and
+/// substances, then the samples' distances and substances. And what a pass of the kinds does:
+/// places the world's things, sizes their kernels' runs, or bakes.
+const K_PROBE: u32 = 0
+const K_TINT: u32 = 1
+const K_FAR: u32 = 2
+const K_STUFF: u32 = 3
+const PLACING: u32 = 4
+const SIZING: u32 = 5
+/// The words of a run's description (`store_runs`): its kind, its first job of the kind's list,
+/// its jobs at the most, and the invocations a job takes.
+const RUN_WORDS: u32 = 4
+/// The runs a frame's bake may take at the most.
+const RUNS: u32 = 16384
 
 /// A frame's counts: the surfaces seen that ask a level of the store's; those by how many
 /// levels coarser than asked the finest brick there is (`SPARSE` + 1 bins, the last: none, the
@@ -236,6 +267,12 @@ fn store_seen(
     let p = v.at + d * s.w
     // (And a few voxels before the surface along the ray, where the ray's last steps read.)
     let before = p - d * (3.0 * fine * f32(1 << want))
+    // A pixel's ray meets the surface where it passes within half the pixel's footprint of it
+    // (as the marcher's does): a brick beside the surface's own, across a face that is nearer
+    // than that, is where such a ray stops past an edge, and is asked for too (no hit lands in
+    // it, so nothing else would ask it).
+    let reach = 0.5 * s.w * pixel
+    let side = fine * f32(BRICK << want)
     var late: u32 = 0
     var held = false
     let h = holders_of(places, count, p)
@@ -248,12 +285,92 @@ fn store_seen(
                 held = true
                 late = max(late, seen_at(q, want, blend, origin, fine, mask, frame, index, mut used, mut asks))
                 let _ = seen_at(pl.to_store(before), want, blend, origin, fine, mask, frame, index, mut used, mut asks)
+                let u = (q - origin) / side
+                let w = u - floor(u)
+                let m = reach / side
+                for a in 0..3 {
+                    let e = if a == 0 { vec3(1.0, 0.0, 0.0) } else if a == 1 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }
+                    let wa = if a == 0 { w.x } else if a == 1 { w.y } else { w.z }
+                    if wa < m {
+                        let _ = seen_at(q - e * reach, want, blend, origin, fine, mask, frame, index, mut used, mut asks)
+                    } else if wa > 1.0 - m {
+                        let _ = seen_at(q + e * reach, want, blend, origin, fine, mask, frame, index, mut used, mut asks)
+                    }
+                }
             }
         }
     }
     if held {
         counts.add(i: C_SEEN, value: 1)
         counts.add(i: C_LATE + late, value: 1)
+    }
+}
+
+/// The bricks along a ray beside an outline that are asked for (`store_outline`).
+const GRAZED: u32 = 8
+
+/// Each pixel of a drawn frame (`place`, through `v`, a pixel `pixel` m wide a metre off, `bias`
+/// levels added to what it asks) whose surface is beside a pixel that sees past it (to nothing,
+/// or to something farther): the field's outline is half a pixel wider than its surface, and
+/// where the samples' outline is narrower (a rounded edge, a brick not there) no surface of the
+/// pixel beside is seen, so nothing would ask for the brick its ray grazes. That ray is asked
+/// for from this surface's depth on, a brick at a time for `GRAZED` bricks (at a grazing angle
+/// a pixel spans many voxels of a face, and the edge is as far behind the surface seen), through
+/// the first instance that holds the ray, as a seen surface is (`seen_at`: what is there is
+/// marked used, and the brick a level finer than it asked for).
+@compute(8, 8)
+fn store_outline(
+    v: View,
+    pixel: f32,
+    bias: f32,
+    origin: vec3,
+    fine: f32,
+    mask: u32,
+    frame: u32,
+    count: u32,
+    places: [u32],
+    place: Texture<Rgba32Float>,
+    index: [u32],
+    used: mut Atomics<u32>,
+    asks: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if f32(id.x) >= v.size.x || f32(id.y) >= v.size.y {
+        return
+    }
+    let s = place.load(id.x, id.y)
+    if s.w <= 0.0 {
+        return
+    }
+    let l = log2(max(s.w * pixel, 1.0e-9) / fine) + bias
+    if l >= f32(SPARSE) {
+        return
+    }
+    let want = u32(max(floor(l), 0.0))
+    let side = fine * f32(BRICK << want)
+    for nb in 0..4 {
+        let nx = if nb == 0 { id.x + 1 } else if nb == 1 { max(id.x, 1) - 1 } else { id.x }
+        let ny = if nb == 2 { id.y + 1 } else if nb == 3 { max(id.y, 1) - 1 } else { id.y }
+        if f32(nx) < v.size.x && f32(ny) < v.size.y && (nx != id.x || ny != id.y) {
+            let o = place.load(nx, ny)
+            if o.w <= 0.0 || o.w > s.w * 1.05 {
+                let dn = v.ray(vec2(f32(nx) + 0.5, f32(ny) + 0.5))
+                // (The instance that holds the ray where it starts holds it for these bricks.)
+                let i = holders_of(places, count, v.at + dn * s.w).x
+                if i < PLACED {
+                    let pl = placing_of(places, i)
+                    for g in 0..GRAZED {
+                        let tn = s.w + f32(g) * side
+                        if o.w <= 0.0 || tn < o.w {
+                            let q = pl.to_store(v.at + dn * tn)
+                            if pl.holds(q) {
+                                let _ = seen_at(q, want, 0, origin, fine, mask, frame, index, mut used, mut asks)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -304,11 +421,12 @@ fn job_box(jobs: [u32], j: u32, origin: vec3, fine: f32) -> (vec3, f32) {
 /// fast across invocations, and an invocation that asked a brick's points in turn held its
 /// lane 8 ms.)
 @compute(64)
-fn store_probe<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, first: u32, count: u32, jobs: [u32], probes: mut Atomics<u32>, id: GlobalId) {
-    let j = first + id.x / PROBES
-    if id.x / PROBES >= count {
+fn store_probe<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, kind: u32, first: u32, listed: [u32], lists: [u32], jobs: [u32], probes: mut Atomics<u32>, id: GlobalId) {
+    let r = first + id.x / PROBES
+    if r >= listed[kind] {
         return
     }
+    let j = lists[kind * JOBS + r]
     let key = jobs[j * JOB_WORDS]
     if key == 0 || (((key - 1) >> 26) & 7) + 1 >= SPARSE {
         return
@@ -325,11 +443,12 @@ fn store_probe<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, first
 /// The flat test's substances: at corner `id.x % TINTS` of the jobs' boxes (the last the
 /// middle), what matter is made of, `TINT_WORDS` words into `tints`.
 @compute(64)
-fn store_tint<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, first: u32, count: u32, jobs: [u32], tints: mut Atomics<u32>, id: GlobalId) {
-    let j = first + id.x / TINTS
-    if id.x / TINTS >= count {
+fn store_tint<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, kind: u32, first: u32, listed: [u32], lists: [u32], jobs: [u32], tints: mut Atomics<u32>, id: GlobalId) {
+    let r = first + id.x / TINTS
+    if r >= listed[kind] {
         return
     }
+    let j = lists[kind * JOBS + r]
     let key = jobs[j * JOB_WORDS]
     if key == 0 || (((key - 1) >> 26) & 7) + 1 >= SPARSE {
         return
@@ -351,6 +470,55 @@ fn store_tint<M: Field<Substance>>(m: Matter<M>, origin: vec3, fine: f32, first:
     tints.store(o + 9, bitcast_u32(sub.transmission))
     tints.store(o + 10, bitcast_u32(sub.subsurface))
     tints.store(o + 11, bitcast_u32(sub.coat))
+}
+
+/// Each job of the frame (`id.x`) listed under the kind whose part of the store's space holds
+/// its brick's middle (`boxes`, `kinds` of them): its place in the kind's list is the kind's
+/// count, and the count one more. A job no kind's part holds is no job (its first word 0).
+@compute(64)
+fn store_sorted(most: u32, kinds: u32, boxes: [u32], origin: vec3, fine: f32, jobs: mut Atomics<u32>, listed: mut Atomics<u32>, lists: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= most {
+        return
+    }
+    let o = id.x * JOB_WORDS
+    let w = jobs.load(o)
+    if w == 0 {
+        return
+    }
+    let key = w - 1
+    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    let c = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs.load(o + 1))) + vec3(0.5)) * side
+    var found = false
+    for k in 0..KINDS {
+        if !found && k < kinds {
+            let b = k * KIND_WORDS
+            let lo = vec3(bitcast_f32(boxes[b]), bitcast_f32(boxes[b + 1]), bitcast_f32(boxes[b + 2]))
+            let hi = vec3(bitcast_f32(boxes[b + 4]), bitcast_f32(boxes[b + 5]), bitcast_f32(boxes[b + 6]))
+            if c.x >= lo.x && c.y >= lo.y && c.z >= lo.z && c.x <= hi.x && c.y <= hi.y && c.z <= hi.z {
+                found = true
+                let n = listed.add(i: k, value: 1)
+                lists.store(k * JOBS + n, id.x)
+            }
+        }
+    }
+    if !found {
+        jobs.store(o, 0)
+    }
+}
+
+/// Each run of a frame's bake (`id.x`, `count` of them: `descs`, `RUN_WORDS` a run) as the
+/// groups it dispatches: its kind's jobs listed from its first, as many as it takes at the most,
+/// each `descs`' invocations.
+@compute(64)
+fn store_runs(count: u32, descs: [u32], listed: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
+    if id.x >= count {
+        return
+    }
+    let o = id.x * RUN_WORDS
+    let have = listed[descs[o]]
+    let first = descs[o + 1]
+    let n = if have > first { min(have - first, descs[o + 2]) } else { 0 }
+    args[id] = DispatchArgs { x: (n * descs[o + 3] + 63) / 64, y: 1, z: 1 }
 }
 
 /// Each job is flat or takes a slot. A brick finer than the coarsest level is flat where its
@@ -582,8 +750,9 @@ fn job_of(jobs: [u32], j: u32, ax: u32, ay: u32) -> (u32, vec3, vec3u) {
     )
 }
 
-/// The distances of the jobs' bricks from `first` on: sample `id.x` of them (`TEX` cubed a
-/// brick), how far matter is from it (`Matter::far`), into the brick's slot.
+/// The distances of kind `kind`'s jobs' bricks (`lists`) from its `first` on: sample `id.x` of
+/// them (`TEX` cubed a brick), how far the kind's matter is from it (`Matter::far`), into the
+/// brick's slot.
 @compute(64)
 fn store_far<M: Field<Substance>>(
     m: Matter<M>,
@@ -591,16 +760,20 @@ fn store_far<M: Field<Substance>>(
     fine: f32,
     ax: u32,
     ay: u32,
+    kind: u32,
     first: u32,
+    listed: [u32],
+    lists: [u32],
     jobs: [u32],
     out: mut Texels3d<R16Float>,
     id: GlobalId,
 ) {
     let n = TEX * TEX * TEX
-    let j = first + id.x / n
-    if j >= JOBS {
+    let r = first + id.x / n
+    if r >= listed[kind] {
         return
     }
+    let j = lists[kind * JOBS + r]
     if jobs[j * JOB_WORDS] == 0 || is_flat(jobs[j * JOB_WORDS + 2]) {
         return
     }
@@ -612,8 +785,9 @@ fn store_far<M: Field<Substance>>(
     out.store_at(at.x, at.y, at.z, m.far(p))
 }
 
-/// The substances of the jobs' bricks from `first` on: sample `id.x` of them (`STUFF_TEX` cubed
-/// a brick, one every other cell), what matter is made of there, into the brick's slot.
+/// The substances of kind `kind`'s jobs' bricks from its `first` on: sample `id.x` of them
+/// (`STUFF_TEX` cubed a brick, one every other cell), what the kind's matter is made of there,
+/// into the brick's slot.
 @compute(64)
 fn store_stuff<M: Field<Substance>>(
     m: Matter<M>,
@@ -621,7 +795,10 @@ fn store_stuff<M: Field<Substance>>(
     fine: f32,
     ax: u32,
     ay: u32,
+    kind: u32,
     first: u32,
+    listed: [u32],
+    lists: [u32],
     jobs: [u32],
     a: mut Texels3d<Rgba16Float>,
     b: mut Texels3d<Rgba16Float>,
@@ -629,10 +806,11 @@ fn store_stuff<M: Field<Substance>>(
     id: GlobalId,
 ) {
     let n = STUFF_TEX * STUFF_TEX * STUFF_TEX
-    let j = first + id.x / n
-    if j >= JOBS {
+    let r = first + id.x / n
+    if r >= listed[kind] {
         return
     }
+    let j = lists[kind * JOBS + r]
     if jobs[j * JOB_WORDS] == 0 || is_flat(jobs[j * JOB_WORDS + 2]) || (jobs[j * JOB_WORDS] - 1) & BARE_BIT != 0 {
         return
     }
@@ -1357,6 +1535,45 @@ pub struct Store {
     shifts: Vec<vec3>,
     up: f32,
     span: f32,
+    /// The kinds it has found (`found`): each one's own field's state, its box in its own frame,
+    /// and the thing its bricks are baked from this frame; each thing's kind and placement; each
+    /// kind's part of the store's space as the GPU reads it (`KIND_WORDS` a kind); and what a
+    /// pass of the kinds does now (`Things::thing`).
+    ids: Vec<u64>,
+    kind_lo: Vec<vec3>,
+    kind_hi: Vec<vec3>,
+    sources: Vec<u32>,
+    of_thing: Vec<u32>,
+    placed_at: Vec<Placement>,
+    boxes: GpuBuffer<u32>,
+    doing: u32,
+    /// The build's table of materials (each kind's, each once), each kind's materials in it
+    /// (`kind_mats`, from `mats_first`, `mats_count` of them), each kind's body (its mass, centre
+    /// and inertia, once its sums are back: `matter::mass`), and the sums under way: each one's
+    /// kind, its columns, its buffer and its read.
+    materials: Vec<Material>,
+    kind_mats: Vec<u32>,
+    mats_first: Vec<u32>,
+    mats_count: Vec<u32>,
+    bodies: Vec<Body>,
+    weighed: Vec<bool>,
+    mass_kinds: Vec<u32>,
+    mass_cols: Vec<u32>,
+    mass_bufs: Vec<GpuBuffer<u32>>,
+    mass_reads: Vec<Pending<u32>>,
+    mass_said: u32,
+    /// A frame's bake by kind: each kind's jobs (`store_sorted`, `JOBS` a kind) and how many;
+    /// the frame's runs (`RUN_WORDS` a run, as the CPU lists them and as the GPU reads them) and
+    /// their groups (`store_runs`); and each kind's kernel's first run, its jobs a run, and its
+    /// runs (`KINDS` by the four kernels).
+    job_count: GpuBuffer<u32>,
+    lists: GpuBuffer<u32>,
+    descs: Vec<u32>,
+    run_descs: GpuBuffer<u32>,
+    run_args: GpuBuffer<DispatchArgs>,
+    run_first: Vec<u32>,
+    run_per: Vec<u32>,
+    run_count: Vec<u32>,
     /// Its low corner and finest voxel (set by the first frame's dense grids), and its frames.
     origin: vec3,
     fine: f32,
@@ -1403,6 +1620,10 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         words.push(0)
     }
     placed_words(mut words, 0, Quat::identity(), vec3(0.0), vec3(-1.0e30), vec3(1.0e30))
+    var by_kind: Vec<u32> = Vec::new()
+    for _i in 0..(KINDS * 4) {
+        by_kind.push(0)
+    }
     Store {
         ax: ax,
         ay: ay,
@@ -1438,6 +1659,33 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         shifts: Vec::new(),
         up: 0.0,
         span: 0.0,
+        ids: Vec::new(),
+        kind_lo: Vec::new(),
+        kind_hi: Vec::new(),
+        sources: Vec::new(),
+        of_thing: Vec::new(),
+        placed_at: Vec::new(),
+        boxes: buffer(KINDS * KIND_WORDS),
+        doing: PLACING,
+        materials: Vec::new(),
+        kind_mats: Vec::new(),
+        mats_first: Vec::new(),
+        mats_count: Vec::new(),
+        bodies: Vec::new(),
+        weighed: Vec::new(),
+        mass_kinds: Vec::new(),
+        mass_cols: Vec::new(),
+        mass_bufs: Vec::new(),
+        mass_reads: Vec::new(),
+        mass_said: 0,
+        job_count: buffer(KINDS),
+        lists: buffer(KINDS * JOBS),
+        descs: Vec::new(),
+        run_descs: buffer(RUNS * RUN_WORDS),
+        run_args: buffer(RUNS),
+        run_first: by_kind.clone(),
+        run_per: by_kind.clone(),
+        run_count: by_kind,
         origin: vec3(0.0),
         fine: 1.0,
         begun: false,
@@ -1460,17 +1708,14 @@ impl Store {
         self.most = clamp(most, 1, JOBS)
     }
 
-    /// Gives kind `n` (kinds are given in turn from 0, before the store's first frame) its own
-    /// part of the store's space: `lo` to `hi` its box in its own frame. What its field is moved
-    /// by to be there: the field `tend` bakes from is every kind's, each moved by its own.
-    /// With kinds, the store's space is no longer the world's, and what is in the world is what
-    /// `place` puts there.
-    pub fn kind(mut self, n: u32, lo: vec3, hi: vec3) -> vec3 {
-        if n < u32(self.shifts.len()) {
-            return self.shifts[n]
-        }
-        if self.begun || n != u32(self.shifts.len()) {
-            panic("engine::march::store: kinds are given in turn, before the store's first frame")
+    /// Takes a kind whose own field's state is `id` and whose box in its own frame is `lo` to
+    /// `hi`: its own part of the store's space, above the last kind's, and what its field is
+    /// moved by to be there. The first kind makes the store's space its kinds' (and no longer
+    /// the world's): what is in the world is then what its instances put there.
+    fn add_kind(mut self, id: u64, lo: vec3, hi: vec3) -> vec3 {
+        let n = u32(self.shifts.len())
+        if n >= KINDS {
+            panic("engine::march::store: a store holds `KINDS` kinds at the most")
         }
         if n == 0 {
             self.count = 0
@@ -1479,14 +1724,174 @@ impl Store {
         let shift = vec3(REACH, self.up + REACH, REACH) - lo
         self.up += hi.y - lo.y + 2.0 * REACH + APART
         self.span = max(self.span, max(self.up, max(hi.x - lo.x, hi.z - lo.z) + 2.0 * REACH))
+        if self.begun && self.span > 8191.0 * f32(BRICK) * self.fine {
+            panic("engine::march::store: a kind found after the store's first frame passes the store's space")
+        }
         self.shifts.push(shift)
+        self.ids.push(id)
+        self.kind_lo.push(lo)
+        self.kind_hi.push(hi)
+        self.sources.push(NO_KIND)
+        // Its part of the store's space, as `store_sorted` reads it.
+        let a = lo + shift - vec3(REACH)
+        let b = hi + shift + vec3(REACH)
+        write(mut self.boxes, n * KIND_WORDS, [bitcast_u32(a.x), bitcast_u32(a.y), bitcast_u32(a.z), 0, bitcast_u32(b.x), bitcast_u32(b.y), bitcast_u32(b.z), 0])
         shift
+    }
+
+    /// Finds the kinds of `world` and places its things (`placed`, each thing in turn): what
+    /// the store's frame reads and bakes is then this world's.
+    pub fn found<W: World>(mut self, world: W) {
+        for k in 0..u32(self.sources.len()) {
+            self.sources[k] = NO_KIND
+        }
+        self.doing = PLACING
+        world.each(0, mut self)
+    }
+
+    /// Thing `i` of the world, `field`: its kind (its own field, `Surface::unplaced`; a new
+    /// kind where no kind has its own field's state, its box found in its own frame,
+    /// `matter::extent`) and its instance (where `Surface::placement` puts it). A kind's bricks
+    /// are baked from the first of its things.
+    fn placed<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M) {
+        let own = field.unplaced()
+        let id = state_hash(own)
+        var k = NO_KIND
+        for n in 0..u32(self.ids.len()) {
+            if k == NO_KIND && self.ids[n] == id {
+                k = n
+            }
+        }
+        if k == NO_KIND {
+            let b = own.bound()
+            let (bx, asked) = extent(own, max(b.radius / 1024.0, 1.0e-5))
+            k = u32(self.ids.len())
+            let _ = self.add_kind(id, bx.lo, bx.hi)
+            // Its materials, each held to the ranges of real matter, into the build's table.
+            var mats: Vec<Material> = Vec::new()
+            own.materials(mut mats)
+            var names = String::new()
+            self.mats_first.push(u32(self.kind_mats.len()))
+            self.mats_count.push(u32(mats.len()))
+            for j in 0..u32(mats.len()) {
+                check_material(mats[j])
+                let t = self.material_index(mats[j])
+                self.kind_mats.push(t)
+                names.push_str(f"{if j > 0 { ", " } else { "" }}{mats[j].name} ({mats[j].density} kg/m³)")
+            }
+            if mats.len() == 0 {
+                names.push_str("not matter")
+            }
+            print(f"store: kind {k}, thing {i}: its box in its own frame ({bx.lo.x}, {bx.lo.y}, {bx.lo.z}) to ({bx.hi.x}, {bx.hi.y}, {bx.hi.z}) m, {asked} boxes asked; its materials: {names}")
+            self.weigh(k, own, bx)
+        }
+        if self.sources[k] == NO_KIND {
+            self.sources[k] = i
+        }
+        while u32(self.of_thing.len()) <= i {
+            self.of_thing.push(NO_KIND)
+            self.placed_at.push(Placement::identity())
+        }
+        let pl = field.placement()
+        if self.of_thing[i] != k || self.placed_at[i] != pl {
+            if self.of_thing[i] != k && self.sources[k] != i {
+                print(f"store: thing {i} is kind {k} again, placed apart: its bricks are the kind's, baked from thing {self.sources[k]}")
+            }
+            self.of_thing[i] = k
+            self.placed_at[i] = pl
+            self.place(i, self.shifts[k], self.kind_lo[k], self.kind_hi[k], pl.turn, pl.at)
+        }
+    }
+
+    /// Material `m`'s place in the build's table of materials, where it is put if it is new.
+    fn material_index(mut self, m: Material) -> u32 {
+        for j in 0..u32(self.materials.len()) {
+            if self.materials[j] == m {
+                return j
+            }
+        }
+        self.materials.push(m)
+        u32(self.materials.len()) - 1
+    }
+
+    /// Kind `k`'s mass, centre and inertia summed from its own field `own` over its box `b`
+    /// (`matter::mass`, a column an invocation, in runs each a share of the GPU's step), read
+    /// back for `said`.
+    fn weigh<M: Physical>(mut self, k: u32, own: M, b: Box3) {
+        self.bodies.push(body_of([0.0; 10]))
+        self.weighed.push(false)
+        let g = grid(b)
+        let cols = g.n.x * g.n.y
+        var out: GpuBuffer<u32> = buffer(cols * MOMENT_WORDS)
+        var zeros: Vec<u32> = Vec::new()
+        for _i in 0..(cols * MOMENT_WORDS) {
+            zeros.push(0)
+        }
+        write(mut out, 0, zeros)
+        var slab: GpuBuffer<u32> = buffer(cols * SLAB * MOMENT_WORDS)
+        let w = kernel_work(mass_cells.bind(field: own, g: g, z0: 0, zs: 0, first: 0, count: 0, slab: mut slab))
+        let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
+        let per = clamp(u32(step / (f32(w) + 200.0)), 64, cols * SLAB)
+        label("store_weigh")
+        var z0: u32 = 0
+        while z0 < g.n.z {
+            let zs = min(SLAB, g.n.z - z0)
+            var first: u32 = 0
+            while first < cols * zs {
+                let c = min(per, cols * zs - first)
+                dispatch(mass_cells.bind(field: own, g: g, z0: z0, zs: zs, first: first, count: c, slab: mut slab), over: c)
+                first += per
+            }
+            dispatch(mass_added.bind(g: g, zs: zs, slab: slab.items(), out: mut out), over: cols)
+            z0 += SLAB
+        }
+        self.mass_bufs.push(take out)
+        self.mass_reads.push(read(self.mass_bufs[u32(self.mass_bufs.len()) - 1].items()))
+        self.mass_kinds.push(k)
+        self.mass_cols.push(cols)
+    }
+
+    /// The body of thing `i` of the world as it stands now (its kind's, turned and moved as the
+    /// thing is placed: the centre in the world, the inertia along the world's axes), once its
+    /// kind's sums are back: what the solver of movement takes.
+    pub fn body(self, i: u32) -> Option<Body> {
+        if i >= u32(self.of_thing.len()) {
+            return None
+        }
+        let k = self.of_thing[i]
+        if k == NO_KIND || !self.weighed[k] {
+            return None
+        }
+        let b = self.bodies[k]
+        let pl = self.placed_at[i]
+        // (R I Rᵀ: the inertia's columns turned, then its rows.)
+        let r = pl.turn
+        let c = mat3(r.rotate(b.inertia[0]), r.rotate(b.inertia[1]), r.rotate(b.inertia[2]))
+        let t = mat3(vec3(c[0].x, c[1].x, c[2].x), vec3(c[0].y, c[1].y, c[2].y), vec3(c[0].z, c[1].z, c[2].z))
+        let i = mat3(r.rotate(t[0]), r.rotate(t[1]), r.rotate(t[2]))
+        Some(Body { mass: b.mass, centre: pl.to_world(b.centre), inertia: i })
+    }
+
+    /// Lists the runs of kind `k`'s kernel `kernel` this frame: `per` jobs a run, each job
+    /// `samples` invocations.
+    fn sized(mut self, k: u32, kernel: u32, per: u32, samples: u32) {
+        let runs = (self.most + per - 1) / per
+        let o = k * 4 + kernel
+        self.run_first[o] = u32(self.descs.len()) / RUN_WORDS
+        self.run_per[o] = per
+        self.run_count[o] = runs
+        for r in 0..runs {
+            self.descs.push(k)
+            self.descs.push(r * per)
+            self.descs.push(per)
+            self.descs.push(samples)
+        }
     }
 
     /// Sets instance `i`: the kind whose place in the store's space is `shift` (`kind`) and
     /// whose box is `lo` to `hi`, in the world turned by `turn` and moved by `at` (a point `x`
     /// of the kind's frame is the world's `turn` of `x`, and `at`).
-    pub fn place(mut self, i: u32, shift: vec3, lo: vec3, hi: vec3, turn: Quat, at: vec3) {
+    fn place(mut self, i: u32, shift: vec3, lo: vec3, hi: vec3, turn: Quat, at: vec3) {
         if i >= PLACED {
             panic("engine::march::store: a store holds `PLACED` instances at the most")
         }
@@ -1639,10 +2044,10 @@ impl Store {
     }
 
     /// A frame of the store, after the marcher drew `place` through `v` from `Store::seen`'s
-    /// field with this `bias`: what the frame saw, the bricks it asks for taken and baked from
-    /// `m` (the field the dense grids were baked from), and the index made for the next frame.
-    /// `frame` is the scene's, for what is said.
-    pub fn tend<M: Field<Substance>>(mut self, m: Matter<M>, v: View, bias: f32, place: Texture<Rgba32Float>, frame: u32) {
+    /// field with this `bias`: what the frame saw, the bricks it asks for taken and baked, each
+    /// from its kind's own field (`world`'s things, `found` before), and the index made for the
+    /// next frame. `frame` is the scene's, for what is said.
+    pub fn tend<W: World>(mut self, world: W, v: View, bias: f32, place: Texture<Rgba32Float>, frame: u32) {
         self.frame += 1
         let mask = self.buckets - 1
         write(mut self.jobs, 0, self.no_jobs)
@@ -1653,27 +2058,43 @@ impl Store {
             store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 1, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, count: self.count, places: self.places.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts),
             over: ((u32(v.size.x) + 1) / 2, (u32(v.size.y) + 1) / 2),
         )
+        // (In bands of rows, each a share of the GPU's step at the most: every pixel an outline is
+        // the bound, and few are.)
+        let ow = kernel_work(store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, count: self.count, places: self.places.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks))
+        let across = u32(v.size.x)
+        let down = u32(v.size.y)
+        let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 2.0 / ((f32(ow) + 200.0) * f32(across))) / 8, 1) * 8
+        var row: u32 = 0
+        while row < down {
+            dispatch(
+                store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, count: self.count, places: self.places.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks),
+                over: (across, min(rows, down - row)),
+                origin: (0, row),
+            )
+            row += rows
+        }
         label("store_take")
-        let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
         dispatch(store_queue.bind(most: self.most, turn: 0, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         dispatch(store_queue.bind(most: self.most, turn: 1, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         dispatch(store_queue.bind(most: self.most, turn: 2, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
-        let pw = kernel_work(store_probe.bind(m: m, origin: self.origin, fine: self.fine, first: 0, count: 0, jobs: self.jobs.items(), probes: mut self.probes))
-        let pper = clamp(u32(step / ((f32(pw) + 200.0) * f32(PROBES))), 1, JOBS)
-        var pfirst: u32 = 0
-        while pfirst < self.most {
-            let c = min(pper, self.most - pfirst)
-            dispatch(store_probe.bind(m: m, origin: self.origin, fine: self.fine, first: pfirst, count: c, jobs: self.jobs.items(), probes: mut self.probes), over: c * PROBES)
-            pfirst += pper
+        // The jobs listed by kind, and each kind's kernels' runs sized by its own field's work.
+        write(mut self.job_count, 0, [0; KINDS])
+        dispatch(store_sorted.bind(most: self.most, kinds: u32(self.ids.len()), boxes: self.boxes.items(), origin: self.origin, fine: self.fine, jobs: mut self.jobs, listed: mut self.job_count, lists: mut self.lists), over: self.most)
+        self.descs = Vec::new()
+        self.doing = SIZING
+        world.each(0, mut self)
+        let runs = u32(self.descs.len()) / RUN_WORDS
+        if runs > RUNS {
+            panic("engine::march::store: a frame's bake takes more than `RUNS` runs")
         }
-        let nw = kernel_work(store_tint.bind(m: m, origin: self.origin, fine: self.fine, first: 0, count: 0, jobs: self.jobs.items(), tints: mut self.tints))
-        let nper = clamp(u32(step / ((f32(nw) + 200.0) * f32(TINTS))), 1, JOBS)
-        pfirst = 0
-        while pfirst < self.most {
-            let c = min(nper, self.most - pfirst)
-            dispatch(store_tint.bind(m: m, origin: self.origin, fine: self.fine, first: pfirst, count: c, jobs: self.jobs.items(), tints: mut self.tints), over: c * TINTS)
-            pfirst += nper
+        if runs > 0 {
+            write(mut self.run_descs, 0, self.descs)
+            dispatch(store_runs.bind(count: runs, descs: self.run_descs.items(), listed: self.job_count.items(), args: mut self.run_args), over: runs)
         }
+        self.doing = K_PROBE
+        world.each(0, mut self)
+        self.doing = K_TINT
+        world.each(0, mut self)
         dispatch(store_take.bind(origin: self.origin, fine: self.fine, frame: self.frame, slots: self.slots, most: self.most, probes: self.probes.items(), tints: self.tints.items(), used: mut self.used, parts: mut self.parts, planes: mut self.planes, plane_keys: mut self.plane_keys, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: self.most)
         dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: JOBS)
         dispatch(store_put.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index, counts: mut self.counts), over: JOBS)
@@ -1681,29 +2102,43 @@ impl Store {
         // the sun, which ask before the frame is seen.)
         write(mut self.asks, 0, self.no_asks)
         label("store_bake")
-        let n = TEX * TEX * TEX
-        let fw = kernel_work(store_far.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: 0, jobs: self.jobs.items(), out: mut self.atlas))
-        let per = clamp(u32(step / ((f32(fw) + 200.0) * f32(n))), 1, JOBS)
-        var first: u32 = 0
-        while first < self.most {
-            dispatch(store_far.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: first, jobs: self.jobs.items(), out: mut self.atlas), over: min(per, self.most - first) * n)
-            first += per
-        }
+        self.doing = K_FAR
+        world.each(0, mut self)
         dispatch(store_parts.bind(jobs: self.jobs.items(), most: self.most, ax: self.ax, ay: self.ay, atlas: self.atlas, fine: self.fine, parts: mut self.parts), over: self.most * 8)
-        let sn = STUFF_TEX * STUFF_TEX * STUFF_TEX
-        let sw = kernel_work(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: 0, jobs: self.jobs.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
-        let sper = clamp(u32(step / ((f32(sw) + 200.0) * f32(sn))), 1, JOBS)
-        first = 0
-        while first < self.most {
-            dispatch(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: first, jobs: self.jobs.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), over: min(sper, self.most - first) * sn)
-            first += sper
-        }
+        self.doing = K_STUFF
+        world.each(0, mut self)
         self.reads.push(read(self.counts.items()))
         self.read_frames.push(frame)
     }
 
-    /// Says each frame's counts once they are back (`store: frame ...`).
+    /// Says each frame's counts once they are back (`store: frame ...`), and each kind's body
+    /// once its sums are (`store: kind ... weighs ...`).
     pub fn said(mut self) {
+        while u32(self.mass_reads.len()) > self.mass_said {
+            match self.mass_reads[self.mass_said].poll() {
+                Some(Ok(c)) => {
+                    var sums: [f64; 10] = [0.0; 10]
+                    for col in 0..self.mass_cols[self.mass_said] {
+                        for w in 0..MOMENT_WORDS {
+                            sums[w] += f64(bitcast_f32(c[col * MOMENT_WORDS + w]))
+                        }
+                    }
+                    let k = self.mass_kinds[self.mass_said]
+                    let b = body_of(sums)
+                    self.bodies[k] = b
+                    self.weighed[k] = true
+                    let i = b.inertia
+                    print(f"store: kind {k} weighs {b.mass} kg, its centre ({b.centre.x}, {b.centre.y}, {b.centre.z}) m in its own frame, its inertia about it ({i[0].x}, {i[1].y}, {i[2].z}; {i[1].x}, {i[2].x}, {i[2].y}) kg m²")
+                    self.mass_said += 1
+                },
+                Some(Err(_)) => {
+                    self.mass_said += 1
+                },
+                None => {
+                    break
+                },
+            }
+        }
         while self.reads.len() > self.said {
             match self.reads[self.said].poll() {
                 Some(Ok(c)) => {
@@ -1720,6 +2155,56 @@ impl Store {
                 None => {
                     return
                 },
+            }
+        }
+    }
+}
+
+/// A pass of the store over a world's things (`World::each`): as `Store::doing` says, each
+/// thing found and placed (`Store::placed`), or, for the thing each kind is baked from, its
+/// kernels' runs sized, or run, its field its own (`Surface::unplaced`) moved to its kind's part
+/// of the store's space.
+impl Things for Store {
+    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M) {
+        if self.doing == PLACING {
+            self.placed(i, field)
+            return
+        }
+        if i >= u32(self.of_thing.len()) {
+            return
+        }
+        let k = self.of_thing[i]
+        if k == NO_KIND || self.sources[k] != i {
+            return
+        }
+        let m = matter(field.unplaced().translate(self.shifts[k]))
+        if self.doing == SIZING {
+            let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
+            let pw = kernel_work(store_probe.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), probes: mut self.probes))
+            self.sized(k, K_PROBE, clamp(u32(step / ((f32(pw) + 200.0) * f32(PROBES))), 1, JOBS), PROBES)
+            let nw = kernel_work(store_tint.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), tints: mut self.tints))
+            self.sized(k, K_TINT, clamp(u32(step / ((f32(nw) + 200.0) * f32(TINTS))), 1, JOBS), TINTS)
+            let n = TEX * TEX * TEX
+            let fw = kernel_work(store_far.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), out: mut self.atlas))
+            self.sized(k, K_FAR, clamp(u32(step / ((f32(fw) + 200.0) * f32(n))), 1, JOBS), n)
+            let sn = STUFF_TEX * STUFF_TEX * STUFF_TEX
+            let sw = kernel_work(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
+            self.sized(k, K_STUFF, clamp(u32(step / ((f32(sw) + 200.0) * f32(sn))), 1, JOBS), sn)
+            return
+        }
+        let o = k * 4 + self.doing
+        let at = self.run_first[o]
+        let per = self.run_per[o]
+        for r in 0..self.run_count[o] {
+            let first = r * per
+            if self.doing == K_PROBE {
+                dispatch(store_probe.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), probes: mut self.probes), groups: self.run_args.at(at + r))
+            } else if self.doing == K_TINT {
+                dispatch(store_tint.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), tints: mut self.tints), groups: self.run_args.at(at + r))
+            } else if self.doing == K_FAR {
+                dispatch(store_far.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), out: mut self.atlas), groups: self.run_args.at(at + r))
+            } else {
+                dispatch(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r))
             }
         }
     }

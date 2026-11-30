@@ -19,12 +19,13 @@ use matter::matter::{Matter}
 use matter::substance::Substance
 use std::cmp::Eq
 use std::collections::Vec
-use std::field::{Blend, Bound, Field, Surface}
+use std::field::{Blend, Bound, Field, Material, Physical, Surface}
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Texels3d, Texture, Texture3d,
-    Texture3dHandle, buffer, copy_texture, dispatch, kernel_work, label, limits, read, texture, texture3d, write,
+    Atomics, GlobalId, GpuBuffer, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Texels, Texels3d, Texture, Texture3d,
+    Texture3dHandle, buffer, copy_texture, dispatch, kernel_work, label, limits, read, texture, texture3d,
+    writable_texture, write,
 }
 use std::hash::{Hasher, StateHash}
 use std::quat::Quat
@@ -552,21 +553,48 @@ impl Baked {
     }
 
     /// How far the store's point `q` is from the surface of the finest brick with samples that
-    /// holds it, from level `want` up, in that brick's voxels; 1.0e30 where none does.
+    /// holds it, from level `want` up, in that brick's voxels; 1.0e30 where none does, or where a
+    /// brick says nothing of its kind is in it (`VOID_BIT`: no surface within half its side, so
+    /// no coarser brick's surface is nearer than that either).
     fn near(self, q: vec3, want: u32) -> f32 {
         var a: f32 = 1.0e30
+        var open = true
         for step in 0..SPARSE {
             let k = want + step
-            if a > 1.0e29 && k < SPARSE {
+            if open && k < SPARSE {
                 let c = brick_at(q, self.origin, self.fine, k)
                 let slot = self.found(k, c)
                 if is_real(slot) {
                     let v = self.fine * f32(1 << k)
                     a = abs(self.brick_far(slot, self.within(q, k, c), v)) / v
+                    open = false
+                } else if is_void(slot) {
+                    open = false
                 }
             }
         }
         a
+    }
+
+    /// Which of the store's levels have a brick at `p` with samples (`x`, a bit a level), and
+    /// which a flat one (`y`), through the first instance that holds it: what the judge's marks
+    /// say at a hole.
+    pub fn levels_at(self, p: vec3) -> vec2u {
+        var real: u32 = 0
+        var flat: u32 = 0
+        let h = self.holders(p)
+        if h.x < PLACED {
+            let q = self.placing(h.x).to_store(p)
+            for k in 0..SPARSE {
+                let s = self.found(k, brick_at(q, self.origin, self.fine, k))
+                if is_real(s) {
+                    real = real | (1 << k)
+                } else if is_flat(s) {
+                    flat = flat | (1 << k)
+                }
+            }
+        }
+        vec2u(real, flat)
     }
 
     /// What the index holds for the brick of level `k` at `c` (`brick_at`): its slot, a flat
@@ -820,7 +848,7 @@ impl Surface for Baked {
 
     /// The world's own.
     fn bound(self) -> Bound {
-        Bound { centre: self.held.xyz, radius: self.held.w, slope: 1.0 }
+        Bound::round(self.held.xyz, self.held.w, 1.0)
     }
 
     /// As stated, not proven: its samples are distances (a slope of 1 at the most), and what
@@ -920,6 +948,24 @@ impl Field<Substance> for Baked {
     }
 }
 
+/// Samples are no thing of the world: the things they are samples of are (the store's kinds,
+/// each its own field's), and what each is made of is theirs.
+impl Physical for Baked {
+    fn materials(self, out: mut Vec<Material>) {}
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
+    }
+}
+
+impl Physical for Dense {
+    fn materials(self, out: mut Vec<Material>) {}
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
+    }
+}
+
 impl Baked {
     /// What the dense grids hold at `p` (`level_at`), two grids' blended as their distances
     /// are.
@@ -981,7 +1027,7 @@ impl Surface for Dense {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: self.b.held.xyz, radius: self.b.held.w, slope: 1.0 }
+        Bound::round(self.b.held.xyz, self.b.held.w, 1.0)
     }
 
     /// As `Baked`'s: stated, not proven.
@@ -1091,7 +1137,16 @@ const J_OFF: u32 = 4
 const J_OWN: u32 = 10
 const J_TURN: u32 = 16
 const J_HUE: u32 = 21
-const JUDGED: u32 = 26
+/// And at each hole, how far the samples say the field's hit is (in the eye's pixels there): under
+/// half a pixel (the samples hold it: the ray that should have met it did not stop), to 1, to
+/// 2, and more (the samples' surface is not there).
+const J_HOLE_AT: u32 = 26
+/// The pixels on an outline that the two take differently, and are neither a hole nor an extra:
+/// the field's ray grazes its surface there (it is within half a pixel of it, and does not enter
+/// it within a pixel more), or the samples' hit is within a pixel of the field's surface. Where
+/// a ray passes a surface by half a pixel, which picture holds it is a matter of the last bit.
+const J_OUTLINE: u32 = 30
+const JUDGED: u32 = 31
 
 /// The bin of a hit `off` pixels from the surface.
 fn off_bin(off: f32) -> u32 {
@@ -1108,13 +1163,24 @@ fn off_bin(off: f32) -> u32 {
     }
 }
 
+/// What a judged frame's marks show (`Bake::marks`): a hole red (its green and blue the store's
+/// levels there: `Baked::levels_at`), an extra blue, a hit over half a pixel off the field's
+/// surface yellow, a facing over 5 degrees off cyan, colours over 8/255 apart magenta; elsewhere
+/// the samples' picture, dimmed.
+const MARK_EXTRA = vec4(0.0, 0.2, 1.0, 1.0)
+const MARK_OFF = vec4(1.0, 1.0, 0.0, 1.0)
+const MARK_TURN = vec4(0.0, 1.0, 1.0, 1.0)
+const MARK_HUE = vec4(1.0, 0.0, 1.0, 1.0)
+
 /// Pixel `id` of a judged frame counted (`Bake::judged`): the marcher's surface there from the
 /// samples (`sp`: its facing and how far along the ray, 0 for none) and from the field (`fp`),
 /// and their colours (`sc`, `fc`), where the surface (the field's, or the samples' where the
-/// field has none) is within `reach` of `focus` along every axis: in the finest grid.
+/// field has none) is within `reach` of `focus` along every axis: in the finest grid. What it
+/// finds is marked at its pixel (`marks`).
 @compute(8, 8)
 fn baked_judged<M: Field<Substance>>(
     m: Matter<M>,
+    stored: Baked,
     v: View,
     focus: vec3,
     reach: f32,
@@ -1122,16 +1188,16 @@ fn baked_judged<M: Field<Substance>>(
     fp: Texture<Rgba32Float>,
     sc: Texture<Rgba16Float>,
     fc: Texture<Rgba16Float>,
-    row: u32,
     counts: mut Atomics<u32>,
-    gid: GlobalId,
+    marks: mut Texels<Rgba16Float>,
+    id: GlobalId,
 ) {
-    let id = vec2u(gid.x, gid.y + row)
     if f32(id.x) >= v.size.x || f32(id.y) >= v.size.y {
         return
     }
     let s = sp.load(id.x, id.y)
     let f = fp.load(id.x, id.y)
+    marks.store(id, vec4(sc.load(id.x, id.y).xyz * 0.3, 1.0))
     if s.w <= 0.0 && f.w <= 0.0 {
         return
     }
@@ -1148,12 +1214,37 @@ fn baked_judged<M: Field<Substance>>(
         counts.add(i: J_OWN + off_bin(own), value: 1)
         counts.add(i: J_OWN + 5, value: u32(own * 256.0))
     }
+    let foot = v.pixel()
     if f.w > 0.0 && s.w <= 0.0 {
+        // Does the field's ray go into matter within a pixel past where it stopped?
+        var enters = false
+        for k in 1..5 {
+            let t = f.w + 0.25 * f32(k) * foot * f.w
+            if m.far(v.at + d * t) < 0.0 {
+                enters = true
+            }
+        }
+        if !enters {
+            let _ = counts.add(i: J_OUTLINE, value: 1)
+            return
+        }
         let _ = counts.add(i: J_HOLE, value: 1)
+        let at = stored.distance(pf) / (v.pixel() * f.w)
+        let hb = if at < 0.5 { 0 } else if at < 1.0 { 1 } else if at < 2.0 { 2 } else { 3 }
+        let _ = counts.add(i: J_HOLE_AT + hb, value: 1)
+        // (Its green and blue say which of the store's levels have a brick there with samples
+        // and which a flat one, a bit a level: `levels_at`.)
+        let lv = stored.levels_at(pf)
+        marks.store(id, vec4(1.0, f32(lv.x) / 64.0, f32(lv.y) / 64.0, 1.0))
         return
     }
     if f.w <= 0.0 {
+        if abs(m.far(ps)) < foot * s.w {
+            let _ = counts.add(i: J_OUTLINE, value: 1)
+            return
+        }
         let _ = counts.add(i: J_EXTRA, value: 1)
+        marks.store(id, MARK_EXTRA)
         return
     }
     counts.add(i: J_BOTH, value: 1)
@@ -1171,6 +1262,13 @@ fn baked_judged<M: Field<Substance>>(
     let hb = if hue <= 2.0 { 0 } else if hue <= 8.0 { 1 } else if hue <= 32.0 { 2 } else { 3 }
     counts.add(i: J_HUE + hb, value: 1)
     let _ = counts.add(i: J_HUE + 4, value: u32(hue))
+    if off >= 0.5 {
+        marks.store(id, MARK_OFF)
+    } else if tb >= 2 {
+        marks.store(id, MARK_TURN)
+    } else if hue > 8.0 {
+        marks.store(id, MARK_HUE)
+    }
 }
 
 /// A bake under way or done: the grids' textures, the buffer a run writes, and how far it is.
@@ -1188,8 +1286,10 @@ pub struct Bake {
     /// The finest grid's voxel as asked (`finest`; 0: as the world's size sets it).
     want: f32,
     held: vec4,
-    /// The counts of a judged frame (`judged`), their read, and the voxel in the eye's pixels.
+    /// The counts of a judged frame (`judged`), their read, and the voxel in the eye's pixels;
+    /// and where it found what it counted, as a picture (`baked_judged`'s marks).
     counts: GpuBuffer<u32>,
+    pub marks: Texture<Rgba16Float>,
     reads: Vec<Pending<u32>>,
     judged_px: f32,
     /// What a field with no store names as its store's textures (nothing reads them).
@@ -1243,6 +1343,7 @@ pub fn bake(side: u32) -> Bake {
         want: 0.0,
         held: vec4(0.0, 0.0, 0.0, 1.0),
         counts: buffer(JUDGED),
+        marks: writable_texture(1, 1),
         reads: Vec::new(),
         judged_px: 0.0,
         no_index: texture3d(width: 1, height: 1, depth: 1),
@@ -1281,6 +1382,7 @@ impl Bake {
     pub fn judged<M: Field<Substance>>(
         mut self,
         m: Matter<M>,
+        stored: Baked,
         v: View,
         samples_place: Texture<Rgba32Float>,
         field_place: Texture<Rgba32Float>,
@@ -1295,13 +1397,17 @@ impl Bake {
         // In bands of rows, each a quarter of the GPU's step at the most.
         let w = u32(v.size.x)
         let h = u32(v.size.y)
-        let kw = kernel_work(baked_judged.bind(m: m, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, row: 0, counts: mut self.counts))
+        if self.marks.width() != w || self.marks.height() != h {
+            self.marks = writable_texture(w, h)
+        }
+        let kw = kernel_work(baked_judged.bind(m: m, stored: stored, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, counts: mut self.counts, marks: mut self.marks))
         let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / ((f32(kw) + 200.0) * f32(w))) / 8, 1) * 8
         var row: u32 = 0
         while row < h {
             dispatch(
-                baked_judged.bind(m: m, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, row: row, counts: mut self.counts),
+                baked_judged.bind(m: m, stored: stored, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, counts: mut self.counts, marks: mut self.marks),
                 over: (w, min(rows, h - row)),
+                origin: (0, row),
             )
             row += rows
         }
@@ -1319,6 +1425,7 @@ impl Bake {
                 let n = max(f64(c[J_BOTH]), 1.0)
                 let nf = max(f64(c[J_BOTH] + c[J_HOLE]), 1.0)
                 print(f"baked judge: voxel {self.voxel * 1000.0} mm ({self.judged_px} of the eye's pixel at its focus), {c[J_PIXELS]} pixels of the finest grid: both meet matter at {c[J_BOTH]}, holes (the field's surface, the samples' none) {c[J_HOLE]}, extras {c[J_EXTRA]}")
+                print(f"baked judge: at the holes, the samples' distance to the field's hit (px): under 0.5 {c[J_HOLE_AT]}, to 1 {c[J_HOLE_AT + 1]}, to 2 {c[J_HOLE_AT + 2]}, more {c[J_HOLE_AT + 3]}; on outlines, taken differently (neither a hole nor an extra) {c[J_OUTLINE]}")
                 print(f"baked judge: the samples' hits off the field's surface (px): mean {f64(c[J_OFF + 5]) / 256.0 / n}; under 0.25 {c[J_OFF]}, to 0.5 {c[J_OFF + 1]}, to 1 {c[J_OFF + 2]}, to 2 {c[J_OFF + 3]}, more {c[J_OFF + 4]}; the field's own hits: mean {f64(c[J_OWN + 5]) / 256.0 / nf}; under 0.25 {c[J_OWN]}, to 0.5 {c[J_OWN + 1]}, to 1 {c[J_OWN + 2]}, to 2 {c[J_OWN + 3]}, more {c[J_OWN + 4]}")
                 print(f"baked judge: the samples' facing off the field's (degrees): mean {f64(c[J_TURN + 4]) / 1000.0 * 57.29578 / n}; under 2 {c[J_TURN]}, to 5 {c[J_TURN + 1]}, to 15 {c[J_TURN + 2]}, more {c[J_TURN + 3]}")
                 print(f"baked judge: the colours apart (255ths, as the screen shows them, the most of a channel): mean {f64(c[J_HUE + 4]) / n}; to 2 {c[J_HUE]}, to 8 {c[J_HUE + 1]}, to 32 {c[J_HUE + 2]}, more {c[J_HUE + 3]}")

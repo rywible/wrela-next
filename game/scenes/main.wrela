@@ -16,7 +16,8 @@
 //     SCENE 12 three marble columns, one cut while it is seen
 //     SCENE 13 the carved oak table with the grimoire on it, before its wall; `VIEW` 0 the
 //              room's eye, 1 the carving's (60 cm from the frieze), 2 the book's, 3 a tour of
-//              the three, 4 a run across the room, 5 a turn in place
+//              the three, 4 a run across the room, 5 a turn in place, 6 a second table beside
+//              the first, turned and moved (one kind placed twice: its bricks baked once)
 //     SCENE 14 SCENE 13's table and grimoire, a candlestick, a chair and a shelf
 //     SCENE 15 a slab and three blocks, and a ball circling them
 //     SCENE 16 the parry the game is built toward (`world::parry`): the lightning, the branch
@@ -39,6 +40,7 @@ use engine::reference::paced::{DONE, PacedAt, UNITS, paced_begun, paced_step, sa
 use engine::reference::traced::{SIMPLE, WHOLE, traced_said}
 use kit::motion::humanoid::{Rig, palette}
 use kit::motion::playback::Move
+use kit::materials::{BASALT, GOLD, GRANITE, LIMESTONE, OAK, QUARTZ}
 use kit::sky::atmosphere::atmosphere
 use kit::substances::matte::matte
 use kit::substances::pbr::{emissive, glass, glazed, metal}
@@ -72,8 +74,8 @@ pub const SCENE: u32 = 0
 /// Which of a scene's eyes (SCENE 10: 3 a walk round the casters, 4 a run, 5 a turn; SCENE 13:
 /// see the head of the file).
 pub const VIEW: u32 = 0
-/// SCENE 13: the picture from samples held to the picture from the field (`Sight::judged`), at
-/// the `JUDGE_AT`th frame drawn, when the store has filled.
+/// A still scene (SCENE 1, 4, 13 and 14): the picture from samples held to the picture from the
+/// field (`Sight::judged`), at the `JUDGE_AT`th frame drawn, when the store has filled.
 pub const JUDGE: bool = false
 pub const JUDGE_AT: u32 = 203
 /// The frames the tour's eye (SCENE 13, `VIEW` 3) stands at its first place before it walks,
@@ -127,6 +129,11 @@ const CARVING_EYE = Eye { at: vec3(0.62, 0.6, 2.18), toward: vec3(0.12, 0.52, 1.
 const BOOK_EYE = Eye { at: vec3(0.42, 1.28, 1.92), toward: vec3(0.2, 0.8, 1.48), wide: 0.6 }
 const GOLD_EYE = Eye { at: vec3(2.3, 1.55, 4.1), toward: vec3(0.0, 0.8, 1.2), wide: 0.62 }
 const WALL_FACE: f32 = 0.1
+/// SCENE 13 `VIEW` 6: where the second table stands from the first and how far it is turned
+/// about the upright, and an eye that sees both.
+const SECOND_AT = vec3(-1.9, 0.0, 0.9)
+const SECOND_TURN: f32 = 0.9
+const SECOND_EYE = Eye { at: vec3(0.6, 1.5, 4.4), toward: vec3(-0.9, 0.6, 1.8), wide: 0.6 }
 /// Where on the screen (0 to 1 each way) the carving's eye's judge aims the samples under the
 /// store: its middle ray passes under the table.
 const CARVING_AIM = vec2(0.5, 0.16)
@@ -243,7 +250,7 @@ fn in_the_citadel(i: u32, n: u32) -> vec3 {
 
 /// `BOXES` small still boxes strewn on the stage (SCENE 8).
 fn strewn() -> [Block; BOXES] {
-    var boxes = [cuboid(vec3(0.08)).translate(vec3(0.0)).with(matte(PAINT)); BOXES]
+    var boxes = [cuboid(vec3(0.08)).translate(vec3(0.0)).with(matte(PAINT)).of(OAK); BOXES]
     for i in 0..BOXES {
         let f = f32(i) + 0.5
         boxes[i] = cuboid(vec3(0.06 + 0.06 * fract(f * 0.754878)))
@@ -251,6 +258,7 @@ fn strewn() -> [Block; BOXES] {
                 vec3(fract(f * 0.618034) * 15.0 - 7.5, 0.12, fract(f * 0.569840) * 15.0 - 7.5),
             )
             .with(matte(PAINT))
+            .of(OAK)
     }
     boxes
 }
@@ -270,6 +278,16 @@ const AUDIT_MOVES: u32 = 8
 /// The creature as the walk poses it at its first moment, on the CPU (the reference's tests).
 fn rest_body() -> Creature {
     creature(on_rig(palette(rig(), walk().pose(0.0), translate(vec3(0.0)))))
+}
+
+/// A frame of a still world: drawn, or with `JUDGE` held to its field (`Sight::judged`, the
+/// samples under the store aimed where `aim` of the screen looks).
+fn still<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(p: mut Program, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, aim: vec2) -> bool {
+    if JUDGE {
+        p.sight.judged(world, sky, look, eye, width, height, aim, JUDGE_AT)
+    } else {
+        p.sight.draw(world, sky, look, eye, width, height)
+    }
 }
 
 pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
@@ -306,9 +324,9 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         return
     }
     if SCENE == 1 {
-        drawn = p.sight.draw(one(stack(TALL_STACK)), sky, look, STACK_EYE, width, height)
+        drawn = still(mut p, one(stack(TALL_STACK)), sky, look, STACK_EYE, width, height, vec2(0.5, 0.5))
     } else if SCENE == 4 {
-        drawn = p.sight.draw(one(stage()), sky, look, STAGE_EYE, width, height)
+        drawn = still(mut p, one(stage()), sky, look, STAGE_EYE, width, height, vec2(0.5, 0.5))
     } else if SCENE == 8 {
         // The stage and its boxes stand; the creatures walk out of step on a grid across it.
         var bodies: Vec<Translate<Creature>> = Vec::new()
@@ -324,16 +342,20 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             .smooth_union(cuboid(vec3(0.28)), 0.14)
             .translate(vec3(-0.7, 1.30 + 0.16 * sin(t * 2.2), 2.3))
             .with(emissive(vec3(1.0, 0.85, 0.60), vec3(24.0, 9.5, 2.2), roughness: 0.2))
+            .not_matter()
         let crystal = cuboid(vec3(0.45, 1.15, 0.22))
             .smooth_union(sphere(0.32).translate(vec3(0.0, 0.75, 0.0)), 0.12)
             .translate(vec3(1.35, 1.15, 1.9))
             .with(glass(vec3(0.72, 0.92, 1.0), roughness: 0.04, ior: 1.52))
+            .of(QUARTZ)
         let gold = sphere(0.42)
             .translate(vec3(-2.1, 0.55, 1.6))
             .with(metal(vec3(0.96, 0.76, 0.34), roughness: 0.18))
+            .of(GOLD)
         let wet_slab = cuboid(vec3(2.8, 0.08, 2.4))
             .translate(vec3(-0.2, 0.04, 1.8))
             .with(glazed(vec3(0.14, 0.15, 0.17), roughness: 0.28, coat: 0.85))
+            .of(BASALT)
         let still = one(stage()).and(one(wet_slab)).and(one(crystal)).and(one(gold))
         let moving = one(body).and(one(orb))
         let golden_sky = atmosphere(vec3(-0.65, 0.24, 0.72), turbidity: 2.4, intensity: 1.1)
@@ -410,6 +432,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let floor = cuboid(vec3(6.0, 0.25, 4.5))
             .translate(vec3(0.0, -0.25, 0.0))
             .with(glazed(vec3(0.14, 0.15, 0.17), roughness: 0.34, coat: 0.55))
+            .of(GRANITE)
         let world = one(floor)
             .and(one(marble_column(centre_x: -2.35, centre_z: 0.0)))
             .and(one(edited(marble_column(centre_x: 0.0, centre_z: 0.0), p.edits)))
@@ -425,12 +448,15 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let study_floor = cuboid(vec3(10.0, 0.25, 10.0))
             .translate(vec3(0.0, -0.25, 0.0))
             .with(glazed(vec3(0.24, 0.22, 0.20), roughness: 0.80, coat: 0.0, micro: 0.03))
+            .of(OAK)
         let study_wall = cuboid(vec3(9.0, 2.4, WALL_FACE))
             .translate(vec3(0.0, 2.4, 0.0))
             .with(glazed(vec3(0.38, 0.34, 0.28), roughness: 0.90, coat: 0.0, micro: 0.04))
+            .of(LIMESTONE)
         let skirting = cuboid(vec3(9.0, 0.075, 0.014))
             .translate(vec3(0.0, 0.075, WALL_FACE + 0.014))
             .with(glazed(vec3(0.14, 0.10, 0.068), roughness: 0.65, coat: 0.0, micro: 0.02))
+            .of(OAK)
         let room = study_floor.union(study_wall).union(skirting)
         let study_sky = clear(vec3(0.54, 0.52, 0.66))
         let study_look = photo(EXPOSURE * 1.05)
@@ -446,7 +472,13 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 .and(one(light))
                 .and(one(seat))
                 .and(one(ledge))
-            drawn = p.sight.draw(world, study_sky, study_look, GOLD_EYE, width, height)
+            drawn = still(mut p, world, study_sky, study_look, GOLD_EYE, width, height, vec2(0.5, 0.5))
+        } else if VIEW == 6 {
+            let second = table()
+                .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), SECOND_TURN))
+                .translate(TABLE_AT + SECOND_AT)
+            let world = one(room).and(one(desk)).and(one(book)).and(one(second))
+            drawn = still(mut p, world, study_sky, study_look, SECOND_EYE, width, height, vec2(0.5, 0.5))
         } else {
             let world = one(room).and(one(desk)).and(one(book))
             let eye = if VIEW == 1 { CARVING_EYE } else if VIEW == 2 { BOOK_EYE } else if VIEW == 3 {
@@ -456,24 +488,22 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             } else if VIEW == 5 {
                 turning_eye(ROOM_EYE, p.frames)
             } else { ROOM_EYE }
-            if JUDGE {
-                let aim = if VIEW == 1 { CARVING_AIM } else { vec2(0.5, 0.5) }
-                drawn = p.sight.judged(world, study_sky, study_look, eye, width, height, aim, JUDGE_AT)
-            } else {
-                drawn = p.sight.draw(world, study_sky, study_look, eye, width, height)
-            }
+            let aim = if VIEW == 1 { CARVING_AIM } else { vec2(0.5, 0.5) }
+            drawn = still(mut p, world, study_sky, study_look, eye, width, height, aim)
         }
     } else if SCENE == 15 {
         // A slab and three blocks stand; a ball circles them.
         let ball = sphere(0.35)
             .translate(vec3(2.2 * cos(t * 0.8), 0.9, 2.2 * sin(t * 0.8)))
             .with(matte(vec3(0.6, 0.55, 0.5)))
+            .of(GRANITE)
         let still = cuboid(vec3(4.0, 0.2, 4.0))
             .translate(vec3(0.0, -0.2, 0.0))
             .union(cuboid(vec3(0.3, 0.8, 0.3)).translate(vec3(-1.2, 0.8, 0.0)))
             .union(cuboid(vec3(0.3, 0.8, 0.3)).translate(vec3(1.2, 0.8, 0.0)))
             .union(cuboid(vec3(0.3, 0.8, 0.3)).translate(vec3(0.0, 0.8, -1.2)))
             .with(matte(vec3(0.6, 0.55, 0.5)))
+            .of(GRANITE)
         drawn = p.sight.draw_beside(one(still), one(ball), sky, look, STAGE_EYE, width, height)
     } else if SCENE == 16 {
         // The parry the game is built toward (`world::parry`), on the arena's court, from behind

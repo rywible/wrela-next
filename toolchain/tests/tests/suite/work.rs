@@ -426,8 +426,7 @@ fn strict_builtins_cost_what_std_s_code_does() {
     assert!(wrong.is_empty(), "the table is not std's code:\n{}", wrong.join("\n"));
 }
 
-/// A dispatch whose size the build knows is held to the host's line at build (E0714, phase 4
-/// step 6 of docs/plans/engine-at-build.md): a kernel of 8,000 sines' work an invocation over a
+/// A dispatch whose size the build knows is held to the host's line at build (E0714): a kernel of 8,000 sines' work an invocation over a
 /// constant 1,048,576 invocations is past it on both targets, and names the kernel; over 64 it
 /// is under it, and a size the build doesn't know is the host's to refuse.
 #[test]
@@ -457,7 +456,7 @@ fn a_dispatch_the_build_sizes_past_the_line_is_e0714() {
     assert!(!errs && unknown.is_empty(), "{unknown:?}");
 }
 
-/// A counting build (`wrela build --tally`, phase 4 step 5 of docs/plans/engine-at-build.md):
+/// A counting build (`wrela build --tally`):
 /// every pipeline that runs a compute or fragment stage keeps the debug flag's buffer, and the
 /// manifest says how many words that buffer holds, the flag and six a pipeline (its work, its
 /// invocations and its subgroups' streams, each two words); a build without it has none of either.

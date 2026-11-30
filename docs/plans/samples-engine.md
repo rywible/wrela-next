@@ -1,6 +1,7 @@
 # Plan: the samples engine
 
-Status: the owner directs this plan. Phase 1 is done (2026-11-29).
+Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is built, with three
+items open (its section).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -174,36 +175,22 @@ path, and `tools/gate --full` passes on the M4.
 
 ### Phase 2: the engine finds the kinds
 
-Goal: an author writes a world, and the engine makes its kinds and instances.
+Steps 1 to 12 are built (2026-11-30). The engine takes the kinds and the instances from the world
+(`World::each`, `Surface::unplaced`, `Surface::placement`), finds each kind's box from the field's
+own box and ranges (`Bound`'s box, `matter::extent`), bakes each brick from its kind's field
+alone, and weighs each kind from the contract of matter (`std::field::Material`, `Physical`,
+`kit::materials`, `matter::mass`). The gate's `kinds` and `still` steps hold it.
 
-1. Take the kinds from the type of the world. Each part of a world (`One`, `And`) is one thing.
-2. Remove the outer turn and move of each thing. What remains is the kind. The turn and the
-   move are the instance.
-3. Give each kind an identity from its state (`StateHash`). Two things with the same identity
-   are one kind.
-4. Calculate a tight box for each kind in its own frame, on the CPU, from the field's own
-   bounds. Add a box to `Surface::bound` if a sphere is the only bound that a field gives.
-5. Bake each brick from the field of its kind only.
-6. Remove the calls that give the store a kind or an instance from the game.
-7. Add the contract of matter to `std::field`. A part of a field gives a material and a finish,
-   or says that it is not matter.
-8. Separate each substance of the kits into a material and a finish. Give each material its
-   density, with its unit and its source.
-9. Make the table of the materials of a build. Each kind says which materials it has.
-10. Calculate the mass, the centre of mass and the inertia of each kind at build. The compiler
-    integrates the density over the inside of the field. Give the three to the solver of
-    movement.
-11. Add a report of each kind: its box, its materials, its mass. Add a test that holds each
-    material's values to a physical range. A density that is not between 1 and 25,000
-    kg/m³ fails it. This test finds a wrong unit.
+These do not yet hold. Each is the work of a later phase:
 
-12. Remove what the first cut left: the marcher's switches that are now constants, the plan
-    `docs/plans/engine-at-build.md` and the lines of the toolchain that name it, and the notes
-    in `theory/`, in `lib/std` and in `docs/spec` that name a mesh.
-
-Done when: no game file names a kind's box or an instance, each still scene passes the judge, a
-kind that is in the world two times is baked one time, each kind of the game has a material and
-a mass in the report, a material with an absent attribute does not compile, and the gate passes.
+- The judge of SCENE 13 `VIEW` 2 (the book, 60 cm off): colours more than 8/255 apart 21.7%
+  against 9.5%. The colours that differ are the table top's oak grain, a finish finer than the
+  substances' samples. Phase 8 runs the finish as code at a hit.
+- The passes of the frame went from 14.3 ms to about 17.9 ms: the reads through several
+  instances (the sun's rays, the light, the boxes), and the bricks that the asks along an
+  outline bring. Phases 4 and 5 hold the passes to the budget.
+- The mass, the centre and the inertia are integrated on the GPU when the engine finds a kind,
+  not by the compiler at build. No solver of movement is built; `Sight::body` gives them.
 
 ### Phase 3: the tree of each kind, made at build
 

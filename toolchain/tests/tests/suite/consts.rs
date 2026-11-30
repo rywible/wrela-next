@@ -688,8 +688,7 @@ pub fn frame(s: mut State, time: f32, width: u32, height: u32) {
 }
 "#;
 
-/// The frame's schedule (`wrela pipelines --schedule`, docs/plans/engine-at-build.md phase 4
-/// step 4) is the passes the build leaves, in the order the frame records them: a pass behind a
+/// The frame's schedule (`wrela pipelines --schedule`) is the passes the build leaves, in the order the frame records them: a pass behind a
 /// constant that's off isn't in it (nor its pipeline in the build), a dispatch in a loop is
 /// marked so, and one behind the frame's own test is conditional.
 #[test]

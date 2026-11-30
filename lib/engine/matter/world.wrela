@@ -8,7 +8,7 @@
 
 use matter::substance::Substance
 use std::collections::Vec
-use std::field::{Bound, Field, Held, Surface, Union, held}
+use std::field::{Bound, Field, Held, Physical, Surface, Union, held}
 use std::hash::{StateHash, state_hash}
 
 /// A statically composed world that can also be folded into one uniform `Field<Substance>` for
@@ -27,6 +27,16 @@ pub trait World {
     /// changed since the last one, and where they can be (`engine::march`'s start from the last
     /// frame's depth).
     fn things(self, out: mut Vec<Thing>)
+
+    /// Each thing's field handed to `to` in order (`Things::thing`), the first numbered
+    /// `first`: how the engine finds the kinds of a world and bakes each from its own field.
+    fn each<T: Things>(self, first: u32, to: mut T)
+}
+
+/// What is handed each thing of a world in turn (`World::each`): its number in the world and
+/// its field, as the author wrote it.
+pub trait Things {
+    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M)
 }
 
 /// A thing of the world as one frame saw it: its field's state (`StateHash`) and its bound.
@@ -45,8 +55,9 @@ pub struct One<M>: Copy {
     pub field: M,
 }
 
-/// `field` as one thing.
-pub fn one<M: Field<Substance> + StateHash>(field: M) -> One<M> {
+/// `field` as one thing. Each of its parts says what it physically is (`std::field::Physical`:
+/// a material, or not matter).
+pub fn one<M: Field<Substance> + StateHash + Physical>(field: M) -> One<M> {
     One { field }
 }
 
@@ -77,7 +88,7 @@ pub struct And<A, B> {
     pub b: B,
 }
 
-impl<M: Field<Substance> + StateHash> One<M> {
+impl<M: Field<Substance> + StateHash + Physical> One<M> {
     /// This thing and the things of `other`.
     pub fn and<B>(self, other: take B) -> And<One<M>, B> {
         And { a: self, b: other }
@@ -98,7 +109,7 @@ impl<A, B> And<A, B> {
     }
 }
 
-impl<M: Field<Substance> + StateHash> World for One<M> {
+impl<M: Field<Substance> + StateHash + Physical> World for One<M> {
     type Field = Held<M>
 
     /// Its field with its bound kept (`std::field::Held`): a march asks it only where its bound
@@ -113,6 +124,10 @@ impl<M: Field<Substance> + StateHash> World for One<M> {
 
     fn things(self, out: mut Vec<Thing>) {
         out.push(thing(self.field))
+    }
+
+    fn each<T: Things>(self, first: u32, to: mut T) {
+        to.thing(first, self.field)
     }
 }
 
@@ -130,5 +145,10 @@ impl<A: World, B: World> World for And<A, B> {
     fn things(self, out: mut Vec<Thing>) {
         self.a.things(mut out)
         self.b.things(mut out)
+    }
+
+    fn each<T: Things>(self, first: u32, to: mut T) {
+        self.a.each(first, mut to)
+        self.b.each(first + self.a.count(), mut to)
     }
 }

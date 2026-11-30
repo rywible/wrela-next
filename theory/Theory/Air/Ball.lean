@@ -1,20 +1,19 @@
 /-
 Air from points, part 1: a ball.
 
-Engine: `lib/engine/mesh/outline.wrela` (the outline's watch), `lib/engine/mesh/proof.wrela`
-(`solve_cell_ray_lipschitz_grad`: a step of `f / lipschitz` along a ray is the same ball).
+Engine: `lib/engine/matter/matter.wrela` (`Matter::far`: a step of `f / lipschitz` along a ray
+is this ball), and the store's proof that a brick holds nothing (`march::store`, `store_take`).
 
-A sheet certificate (`Theory/Sheet`) asks the field's ENCLOSURE over a cell for a slab. Where the
-enclosure is poor (a crease, a turned or carved part) it gives none, the cell is given an exact
-cell, and each of its pixels pays a ray's march. This part asks the field itself, at points:
+An enclosure of the field over a box (`Surface::slope_affine`) can fail where the field is poor
+for it (a crease, a turned or carved part). This part asks the field itself, at points:
 
 * `air_ball`, `solid_ball`: a point where the field reads `v` has no surface within `v / L` of
   it, `L` a bound on how fast the field changes (the engine's `lipschitz`). No enclosure.
 * `hull_in_ball`, `copy_is_air`: a ball that holds a triangle's corners holds the triangle, so a
-  copy of a mesh's triangle pushed out by `δ` is air where one ball holds its three corners.
-* `far_corner`, `held_from_afar`: WHERE to ask. A point `H` above the mesh, over a copy `δ`
-  above it whose corners are within `R` of the point's foot: a ball of radius `H` (what a true
-  distance reads there, the surface at the mesh) holds the copy when `R² + δ² < 2 H δ`. Asked on
+  flat triangle pushed out by `δ` from a surface is air where one ball holds its three corners.
+* `far_corner`, `held_from_afar`: WHERE to ask. A point `H` above a flat patch of the surface,
+  over a copy `δ` above it whose corners are within `R` of the point's foot: a ball of radius `H`
+  (what a true distance reads there) holds the copy when `R² + δ² < 2 H δ`. Asked on
   the copy itself the ball's radius is `δ`; asked from `H` it holds a disc of radius
   `√(2 H δ - δ²)`. So a copy `R` wide wants one point at `H > (R² + δ²) / 2δ`, not `(R / δ)²`
   points.
@@ -72,7 +71,7 @@ theorem copy_is_air {f : E → ℝ} {L : ℝ} (hL : 0 < L) {q : E} {s : Set E}
   rw [h3] at h2
   exact air_ball (hlip p) h2
 
-/-- A corner of the copy (`u` along the mesh from the foot `g`, `δ` above it) seen from the
+/-- A corner of the copy (`u` along the patch from the foot `g`, `δ` above it) seen from the
 point `H` above the foot. -/
 theorem far_corner {g n u : E} {δ H : ℝ} (hn : ‖n‖ = 1) (hu : ⟪u, n⟫ = 0) :
     ‖(g + u + δ • n) - (g + H • n)‖ ^ 2 = ‖u‖ ^ 2 + (H - δ) ^ 2 := by
@@ -83,7 +82,7 @@ theorem far_corner {g n u : E} {δ H : ℝ} (hn : ‖n‖ = 1) (hu : ⟪u, n⟫ 
     mul_zero, add_zero, mul_one, sq_abs]
   ring
 
-/-- **Asked from afar.** A ball of radius `H` about the point `H` above the mesh holds every
+/-- **Asked from afar.** A ball of radius `H` about the point `H` above the patch holds every
 corner of the copy within `R` of its foot, when `R² + δ² < 2 H δ`. -/
 theorem held_from_afar {g n u : E} {δ H R : ℝ} (hn : ‖n‖ = 1) (hu : ⟪u, n⟫ = 0)
     (hR : ‖u‖ ≤ R) (hH : 0 < H) (h : R ^ 2 + δ ^ 2 < 2 * H * δ) :

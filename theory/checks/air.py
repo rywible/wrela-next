@@ -3,7 +3,7 @@
 
 1. `loose_reach`: the widest copy one far point holds, by the field's bound L, and how many
    points a triangle of a cell wants (its copy cut in four until each piece is held).
-2. `tangent_step`, `miss_ahead`: field evaluations a ray takes through an exact cell beside a
+2. `tangent_step`, `miss_ahead`: field evaluations a ray takes through a brick beside a
    board's eased edge, by ball steps (f / L, as the engine's march) and by tangent steps (f over
    its slope along the ray). A tangent step's evaluation carries its slope: counted twice."""
 import math, random

@@ -1,0 +1,212 @@
+// A thing's mass, the centre of its mass and its inertia, worked out from its field: the density
+// of each part's material (std::field::Material, `Physical::density_near`) integrated over the
+// field's inside. Nothing is given by hand: what a thing is made of and its shape say it.
+//
+// The integral is a sum over the cells of a grid round the thing's box, `MOST` cells along its
+// longest side at the most: each cell's middle's density times how much of the cell is inside
+// (from the distance there: 0 a half cell out, 1 a half cell in, between in a line), times the
+// cell's volume. A cell's sums are the same code on the GPU (`mass_cells`, a cell an invocation,
+// a slab of layers at a time, each slab added into its columns' sums by `mass_added`, at load)
+// and on the CPU (`moments_of`, its tests).
+// From the sums: the mass, the centre (the first moments over the mass) and the inertia about the
+// centre (the second moments, moved to it: `body_of`).
+
+use std::collections::Vec
+use std::derive::Box3
+use std::field::{Material, Physical, Surface}
+use std::gpu::{Atomics, GlobalId}
+
+/// The range a density of real matter is in (kg/m³): from a light foam's to past osmium's
+/// (22,590). A density outside it is a wrong value, most often a wrong unit.
+pub const DENSITY_LEAST: f32 = 1.0
+pub const DENSITY_MOST: f32 = 25000.0
+
+/// Holds `m`'s values to the ranges of real matter (`DENSITY_LEAST` to `DENSITY_MOST`).
+pub fn check_material(m: Material) {
+    assert(
+        m.density >= DENSITY_LEAST && m.density <= DENSITY_MOST,
+        f"engine::matter::mass: the material `{m.name}` has a density of {m.density} kg/m³, outside the {DENSITY_LEAST} to {DENSITY_MOST} kg/m³ that real matter has (a wrong unit?)",
+    )
+}
+
+/// The most cells along a box's longest side.
+pub const MOST: u32 = 192
+
+/// The words of a column's sums: its mass (kg), its first moments (kg m), its second moments
+/// along the axes (xx, yy, zz) and across them (xy, xz, yz) (kg m²).
+pub const MOMENT_WORDS: u32 = 10
+
+/// A thing's mass (kg), the centre of its mass (m, in its own frame), and its inertia about that
+/// centre along its own frame's axes (kg m², a symmetric matrix).
+pub struct Body: Copy {
+    pub mass: f32,
+    pub centre: vec3,
+    pub inertia: mat3,
+}
+
+/// The grid of a box (`grid`): its low corner, its cell (m), and its cells each way.
+pub struct Grid: Copy + GpuData {
+    pub lo: vec3,
+    pub cell: f32,
+    pub n: vec3u,
+}
+
+/// The grid round `b`: cubes, `MOST` along its longest side.
+pub fn grid(b: Box3) -> Grid {
+    let w = b.hi - b.lo
+    let cell = max(max(w.x, max(w.y, w.z)) / f32(MOST), 1.0e-6)
+    let n = vec3u(min(u32(ceil(w.x / cell)), MOST), min(u32(ceil(w.y / cell)), MOST), min(u32(ceil(w.z / cell)), MOST))
+    Grid { lo: b.lo, cell, n: max(n, vec3u(1)) }
+}
+
+/// The sums of cell (`ix`, `iy`, `iz`) of grid `g` over `field` (`MOMENT_WORDS` of them).
+pub fn cell<S: Physical>(field: S, g: Grid, ix: u32, iy: u32, iz: u32) -> [f32; 10] {
+    var out = [0.0; 10]
+    let p = g.lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * g.cell
+    let d = field.distance(p)
+    let fill = clamp(0.5 - d / g.cell, 0.0, 1.0)
+    if fill > 0.0 {
+        let dm = field.density_near(p) * fill * g.cell * g.cell * g.cell
+        out[0] = dm
+        out[1] = dm * p.x
+        out[2] = dm * p.y
+        out[3] = dm * p.z
+        out[4] = dm * p.x * p.x
+        out[5] = dm * p.y * p.y
+        out[6] = dm * p.z * p.z
+        out[7] = dm * p.x * p.y
+        out[8] = dm * p.x * p.z
+        out[9] = dm * p.y * p.z
+    }
+    out
+}
+
+/// The layers of cells a slab is (`mass_cells`, `mass_added`).
+pub const SLAB: u32 = 8
+
+/// Cells `first` to `first + count` of the slab of grid `g` from layer `z0` (`zs` layers, `SLAB`
+/// at the most), a cell an invocation (`id.x` from `first`: across, then up, then the slab's
+/// layer), each cell's sums into `slab` (`MOMENT_WORDS` a cell, an `f32`'s bits each).
+@compute(64)
+pub fn mass_cells<S: Physical>(field: S, g: Grid, z0: u32, zs: u32, first: u32, count: u32, slab: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= count {
+        return
+    }
+    let c = first + id.x
+    let cols = g.n.x * g.n.y
+    if c >= cols * zs {
+        return
+    }
+    let col = c % cols
+    let s = cell(field, g, col % g.n.x, col / g.n.x, z0 + c / cols)
+    for k in 0..MOMENT_WORDS {
+        slab.store(c * MOMENT_WORDS + k, bitcast_u32(s[k]))
+    }
+}
+
+/// Each column of grid `g` (`id.x`): its cells of the slab (`zs` layers) added to its sums in
+/// `out` (`MOMENT_WORDS` a column, an `f32`'s bits each).
+@compute(64)
+pub fn mass_added(g: Grid, zs: u32, slab: [u32], out: mut Atomics<u32>, id: GlobalId) {
+    let cols = g.n.x * g.n.y
+    if id.x >= cols {
+        return
+    }
+    for k in 0..MOMENT_WORDS {
+        var sum = bitcast_f32(out.load(id.x * MOMENT_WORDS + k))
+        for dz in 0..SLAB {
+            if dz < zs {
+                sum += bitcast_f32(slab[((dz * cols) + id.x) * MOMENT_WORDS + k])
+            }
+        }
+        out.store(id.x * MOMENT_WORDS + k, bitcast_u32(sum))
+    }
+}
+
+/// The body that sums `s` say (`MOMENT_WORDS` of them, summed over every column).
+pub fn body_of(s: [f64; 10]) -> Body {
+    let m = s[0]
+    if !(m > 0.0) {
+        return Body { mass: 0.0, centre: vec3(0.0), inertia: mat3(vec3(0.0), vec3(0.0), vec3(0.0)) }
+    }
+    let c = vec3(f32(s[1] / m), f32(s[2] / m), f32(s[3] / m))
+    // The second moments about the centre: each less the mass times the centre's.
+    let cx = s[1] / m
+    let cy = s[2] / m
+    let cz = s[3] / m
+    let xx = s[4] - m * cx * cx
+    let yy = s[5] - m * cy * cy
+    let zz = s[6] - m * cz * cz
+    let xy = s[7] - m * cx * cy
+    let xz = s[8] - m * cx * cz
+    let yz = s[9] - m * cy * cz
+    Body {
+        mass: f32(m),
+        centre: c,
+        inertia: mat3(
+            vec3(f32(yy + zz), f32(-xy), f32(-xz)),
+            vec3(f32(-xy), f32(xx + zz), f32(-yz)),
+            vec3(f32(-xz), f32(-yz), f32(xx + yy)),
+        ),
+    }
+}
+
+/// `field`'s body, its box `b`, summed on the CPU: the reference the GPU's sums are held to,
+/// and its tests'.
+pub fn moments_of<S: Physical>(field: S, b: Box3) -> Body {
+    let g = grid(b)
+    var sums: [f64; 10] = [0.0; 10]
+    for iz in 0..g.n.z {
+        for iy in 0..g.n.y {
+            for ix in 0..g.n.x {
+                let s = cell(field, g, ix, iy, iz)
+                for k in 0..MOMENT_WORDS {
+                    sums[k] += f64(s[k])
+                }
+            }
+        }
+    }
+    body_of(sums)
+}
+
+@test
+fn a_ball_of_water_weighs_what_its_volume_does() {
+    let r = 0.5
+    let ball = std::field::sphere(r).translate(vec3(1.0, 2.0, 3.0)).of(Material { name: "water", density: 1000.0 })
+    let b = moments_of(ball, Box3 { lo: vec3(0.5, 1.5, 2.5), hi: vec3(1.5, 2.5, 3.5) })
+    let want = 4.0 / 3.0 * 3.14159265 * r * r * r * 1000.0
+    assert(abs(b.mass - want) < 0.005 * want, f"a ball's mass {b.mass} kg, where {want}")
+    assert(length(b.centre - vec3(1.0, 2.0, 3.0)) < 0.001, f"a ball's centre {b.centre}")
+    let i = 0.4 * want * r * r
+    assert(abs(b.inertia[0].x - i) < 0.01 * i && abs(b.inertia[1].y - i) < 0.01 * i && abs(b.inertia[2].z - i) < 0.01 * i, f"a ball's inertia {b.inertia[0].x}, where {i}")
+    assert(abs(b.inertia[0].y) < 0.001 * i && abs(b.inertia[1].z) < 0.001 * i, "a ball's inertia has no cross terms")
+}
+
+@test
+fn a_box_of_two_materials_weighs_what_each_part_does() {
+    // A slab of oak 1 m by 0.1 m by 0.5 m, and on it a block of iron 0.2 m each way.
+    let oak = Material { name: "oak", density: 762.0 }
+    let iron = Material { name: "iron", density: 7870.0 }
+    let slab = std::field::cuboid(vec3(0.5, 0.05, 0.25)).of(oak)
+    let block = std::field::cuboid(vec3(0.1)).translate(vec3(0.3, 0.15, 0.0)).of(iron)
+    let both = slab.union(block)
+    let b = moments_of(both, Box3 { lo: vec3(-0.5, -0.05, -0.25), hi: vec3(0.5, 0.25, 0.25) })
+    let want = 0.05 * 762.0 + 0.008 * 7870.0
+    assert(abs(b.mass - want) < 0.01 * want, f"two parts' mass {b.mass} kg, where {want}")
+    let cx = (0.008 * 7870.0 * 0.3) / want
+    assert(abs(b.centre.x - cx) < 0.01, f"two parts' centre {b.centre.x}, where {cx}")
+}
+
+@test
+fn what_is_not_matter_weighs_nothing() {
+    let glow = std::field::sphere(0.3).not_matter()
+    let b = moments_of(glow, Box3 { lo: vec3(-0.3), hi: vec3(0.3) })
+    assert(b.mass == 0.0, "a glow has no mass")
+}
+
+@test
+fn a_wrong_unit_is_found() {
+    // (A density written in g/cm³: a thousand times too small.)
+    let m = Material { name: "oak in the wrong unit", density: 0.762 }
+    assert(!(m.density >= DENSITY_LEAST && m.density <= DENSITY_MOST))
+}

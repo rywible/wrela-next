@@ -45,7 +45,7 @@ pub struct Checks {
     /// multiply and add contracted into one rounding (MSL `fp contract(off)`, SPIR-V
     /// `NoContraction` on float arithmetic) and safe math on Metal, so a function's bits don't
     /// depend on the code around it. Strict geometry kernels cost SCENE 10 2.9% of its span on
-    /// the M4 (docs/plans/engine-at-build.md, phase 0.1).
+    /// the M4.
     pub exact: bool,
 }
 

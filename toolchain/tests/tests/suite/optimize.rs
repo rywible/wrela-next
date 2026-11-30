@@ -345,7 +345,7 @@ pub fn frame(s: mut State, _time: f32, _width: u32, _height: u32) {
 /// `bool`s) and through a call that returns a condition: each is unsure over a box that straddles
 /// it, and the form is the sides' hull, its slope along `y` kept (before either had a rule, the
 /// whole field's form fell to its interval: a kit outline's crossing test, `crosses`, cost every
-/// turned and moulded thing its outline certificates, docs/plans/engine-at-build.md phase 5).
+/// turned and moulded thing the proofs over its boxes).
 #[test]
 fn an_affine_form_keeps_its_slopes_through_conditions_of_conditions_and_calls() {
     let dir = crate::package(

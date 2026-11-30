@@ -1,4 +1,4 @@
-//! A counting build's tally (docs/plans/engine-at-build.md phase 4 step 5): each invocation adds
+//! A counting build's tally: each invocation adds
 //! up the work it does, as the work count counts it (`crate::work`), and as it returns adds its
 //! sum into its pipeline's two words of the debug flag's buffer (`crate::fuel::flag`), the low
 //! word and the carries out of it, so the host can read how much work each pipeline did in a

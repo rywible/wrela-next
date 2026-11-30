@@ -11,14 +11,14 @@ region `U` (its matter there a convex body) a point says far more:
 * `Minorant`, `air_halfspace`, `solid_behind`: the plane under a convex field at `q` (its
   tangent, `minorant_of_convex`) is under it everywhere in `U`. So one point with its slope
   proves a HALF-SPACE of air, not a ball, and all the matter in `U` lies behind one plane.
-* `inside_hull`: a convex field is at most its greatest corner value on a triangle. A mesh whose
-  corners are on the surface is inside the matter: no extra, with no proof asked of the field.
+* `inside_hull`: a convex field is at most its greatest corner value on a triangle. A triangle
+  whose corners are on the surface is inside the matter, with no proof asked of the field.
 * `cap_below`: a convex body with a point under a plane and no point on it is all under it. So
   air on ONE flat patch `δ` above a triangle holds the whole body under it: the sandwich's outer
   copy is the whole proof, and the inner copy is `inside_hull`.
 * `push_in`: planes pushed out by `δ` hold a body no further than `δ / c` from the one they held,
   `c` the least the planes' normals have along one direction. Two faces at a right angle:
-  `δ √2`. A wedge is held as a sheet is, by its two planes.
+  `δ √2`. A wedge is held by its two planes.
 -/
 module
 

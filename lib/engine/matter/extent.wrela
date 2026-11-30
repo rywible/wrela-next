@@ -1,0 +1,181 @@
+// The box that holds a field's matter, tight: what the engine keeps of a kind in its own frame
+// (the store's part of its space, what an instance's box in the world is round). A field states
+// a box of its own (`Surface::bound`: each primitive its own, each combinator its operands'
+// joined, cut, moved or turned); where a part states only a sphere, the box is that sphere's cube
+// and wider than the thing. Here each face of the field's box is narrowed by the field's own
+// ranges over boxes (`Surface::interval_near`).
+//
+// Along each of the six ways, a face is kept where a point just inside it is proven matter (its
+// distance at most 0): no box can be tighter there. Else the boxes of the field's box are
+// searched farthest first: a box whose range is above 0 everywhere holds no matter and is put
+// aside; the farthest box left is halved each way, until the farthest is no wider than the
+// tolerance. Its far face is the box's face that way: no matter is past it, since every box past
+// it was proven empty. (The ranges are never narrower than the truth, so the box is never smaller
+// than the matter; it can be wider by the tolerance and by how loose a range is.)
+
+use std::collections::Vec
+use std::derive::{Box3, Interval}
+use std::field::Surface
+
+/// The most boxes one way's search asks; past it the farthest box left is the face (never
+/// nearer than the truth). And the points across a face asked whether they are matter.
+const ASKS: u32 = 4000
+const ACROSS: u32 = 9
+
+/// A cube of the search and how far it reaches the way searched.
+struct Cell: Copy {
+    b: Box3,
+    reach: f32,
+}
+
+fn push(h: mut Vec<Cell>, c: Cell) {
+    h.push(c)
+    var i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[i].reach <= h[up].reach {
+            break
+        }
+        let t = h[i]
+        h[i] = h[up]
+        h[up] = t
+        i = up
+    }
+}
+
+fn pop(h: mut Vec<Cell>) -> Cell {
+    let top = h[0]
+    let last = h.pop().unwrap()
+    let n = h.len()
+    if n > 0 {
+        h[0] = last
+        var i: u32 = 0
+        loop {
+            let l = 2 * i + 1
+            let r = l + 1
+            var m = i
+            if l < n && h[l].reach > h[m].reach {
+                m = l
+            }
+            if r < n && h[r].reach > h[m].reach {
+                m = r
+            }
+            if m == i {
+                break
+            }
+            let t = h[i]
+            h[i] = h[m]
+            h[m] = t
+            i = m
+        }
+    }
+    top
+}
+
+/// How far box `b` reaches along axis `axis`, the way `sign` (1 or -1).
+fn reach_of(b: Box3, axis: u32, sign: f32) -> f32 {
+    let lo = if axis == 0 { b.lo.x } else if axis == 1 { b.lo.y } else { b.lo.z }
+    let hi = if axis == 0 { b.hi.x } else if axis == 1 { b.hi.y } else { b.hi.z }
+    if sign > 0.0 { hi } else { -lo }
+}
+
+/// How wide box `b` is along `axis`.
+fn width_of(b: Box3, axis: u32) -> f32 {
+    let w = b.hi - b.lo
+    if axis == 0 { w.x } else if axis == 1 { w.y } else { w.z }
+}
+
+/// The farthest any matter of `field` can be along `axis` the way `sign`, within `whole`, to
+/// `tol`, and the cubes asked.
+fn face<S: Surface>(field: S, whole: Box3, axis: u32, sign: f32, tol: f32) -> (f32, u32) {
+    // A point just inside the face that is matter: the face is tight.
+    let at = reach_of(whole, axis, sign)
+    let inner = sign * (at - 0.5 * tol)
+    for t in 0..(ACROSS * ACROSS) {
+        let u = (f32(t % ACROSS) + 0.5) / f32(ACROSS)
+        let v = (f32(t / ACROSS) + 0.5) / f32(ACROSS)
+        let lo = whole.lo
+        let w = whole.hi - whole.lo
+        let p = if axis == 0 { vec3(inner, lo.y + u * w.y, lo.z + v * w.z) } else if axis == 1 { vec3(lo.x + u * w.x, inner, lo.z + v * w.z) } else { vec3(lo.x + u * w.x, lo.y + v * w.y, inner) }
+        if field.distance(p) <= 0.0 {
+            return (at, t + 1)
+        }
+    }
+    var h: Vec<Cell> = Vec::new()
+    push(mut h, Cell { b: whole, reach: reach_of(whole, axis, sign) })
+    var asks: u32 = 0
+    while h.len() > 0 {
+        let c = pop(mut h)
+        if asks >= ASKS {
+            return (c.reach, asks)
+        }
+        asks += 1
+        let x: Interval = field.interval_near(c.b)
+        if x.lo > 0.0 {
+            continue
+        }
+        if width_of(c.b, axis) <= tol {
+            return (c.reach, asks)
+        }
+        let m = 0.5 * (c.b.lo + c.b.hi)
+        for j in 0..8 {
+            let lo = vec3(if j & 1 == 0 { c.b.lo.x } else { m.x }, if j & 2 == 0 { c.b.lo.y } else { m.y }, if j & 4 == 0 { c.b.lo.z } else { m.z })
+            let hi = vec3(if j & 1 == 0 { m.x } else { c.b.hi.x }, if j & 2 == 0 { m.y } else { c.b.hi.y }, if j & 4 == 0 { m.z } else { c.b.hi.z })
+            let b = Box3 { lo, hi }
+            push(mut h, Cell { b, reach: reach_of(b, axis, sign) })
+        }
+    }
+    // (No matter anywhere.)
+    (-1.0e30, asks)
+}
+
+/// The box that holds `field`'s matter, to `tol` m (`face`), and the cubes asked in all. A
+/// field that holds no matter gives an empty box (its low corner above its high one). Panics
+/// where the field states no bound: what is unbounded has no box.
+pub fn extent<S: Surface>(field: S, tol: f32) -> (Box3, u32) {
+    let b = field.bound()
+    if !(b.radius < 1.0e29) {
+        panic("engine::matter::extent: a field that states no bound has no box")
+    }
+    let whole = Box3 { lo: b.lo, hi: b.hi }
+    var lo = vec3(0.0)
+    var hi = vec3(0.0)
+    var asked: u32 = 0
+    for axis in 0..3 {
+        let (up, a) = face(field, whole, axis, 1.0, tol)
+        let (down, c) = face(field, whole, axis, -1.0, tol)
+        asked += a + c
+        if axis == 0 {
+            hi.x = up
+            lo.x = -down
+        } else if axis == 1 {
+            hi.y = up
+            lo.y = -down
+        } else {
+            hi.z = up
+            lo.z = -down
+        }
+    }
+    (Box3 { lo, hi }, asked)
+}
+
+@test
+fn a_box_is_tight_round_a_box() {
+    let c = std::field::cuboid(vec3(0.6, 0.38, 0.1)).translate(vec3(0.0, 0.38, 1.4))
+    let (b, asked) = extent(c, 0.002)
+    assert(b.lo.x <= -0.6 && b.lo.x > -0.61)
+    assert(b.hi.x >= 0.6 && b.hi.x < 0.61)
+    assert(b.lo.y <= 0.0 && b.lo.y > -0.01)
+    assert(b.hi.y >= 0.76 && b.hi.y < 0.77)
+    assert(b.lo.z <= 1.3 && b.lo.z > 1.29)
+    assert(b.hi.z >= 1.5 && b.hi.z < 1.51)
+    assert(asked < 6 * ASKS)
+}
+
+@test
+fn a_sphere_box_holds_the_sphere() {
+    let s = std::field::sphere(0.5).translate(vec3(1.0, 2.0, 3.0))
+    let (b, _) = extent(s, 0.001)
+    assert(b.lo.x <= 0.5 && b.lo.x > 0.49)
+    assert(b.hi.z >= 3.5 && b.hi.z < 3.51)
+}

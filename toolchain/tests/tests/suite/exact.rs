@@ -81,7 +81,7 @@ pub fn frame(time: f32, width: u32, height: u32) {}
     assert!(!text.contains("`own`"), "{text}");
 }
 
-/// A strict kernel gives the CPU's bits (docs/plans/engine-at-build.md, phase 1 step 10):
+/// A strict kernel gives the CPU's bits:
 /// toolchain/tests/strict_bits runs std's strict functions, a division, a root and a remainder for
 /// 4,096 arguments (the hard ones and random normals of every exponent) in a `@strict` kernel, and
 /// the CPU computes the same; no result differs but a subnormal the GPU flushes (the strict model).

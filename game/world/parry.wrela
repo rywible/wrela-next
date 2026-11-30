@@ -10,6 +10,7 @@
 // The bolt and the branch hold their contracts at every moment (`verify_moving_soundness`), not
 // at one, and the contract says how fast each can change.
 
+use kit::materials::SILICA_GLASS
 use engine::matter::thermal::{chromaticity, in_gamut, luminance, planckian_locus, thermal_light}
 use arena::arena_courtyard
 use engine::matter::substance::Substance
@@ -20,6 +21,7 @@ use kit::substances::pbr::{emissive, glass, sand}
 use std::cmp::Eq
 use std::derive::Box3
 use std::field::{
+    Material, Of, Physical, material_into,
     Bound, Field, FieldFacts, Rotate, RoundCone, Scale, Surface, Translate, Union, With, hash_u32,
     round_cone, smax, smin, value_noise,
 }
@@ -132,16 +134,21 @@ impl Surface for Bolt {
     /// Round the middle of the hands: half the way between them, the most a joint strays (both
     /// its ways at once), and the channel.
     fn bound(self) -> Bound {
-        Bound {
-            centre: 0.5 * (BOLT_FROM + BOLT_TO),
-            radius: 0.5 * length(BOLT_TO - BOLT_FROM) + 1.5 * WANDER + BOLT_RADIUS,
-            slope: 1.0,
-        }
+        Bound::round(0.5 * (BOLT_FROM + BOLT_TO), 0.5 * length(BOLT_TO - BOLT_FROM) + 1.5 * WANDER + BOLT_RADIUS, 1.0)
     }
 
     /// The least of exact distances to segments, less a radius: exact.
     fn lipschitz(self, _near: f32) -> f32 {
         1.0
+    }
+}
+
+/// Not matter: lightning's light.
+impl Physical for Bolt {
+    fn materials(self, out: mut std::collections::Vec<Material>) {}
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
     }
 }
 
@@ -279,7 +286,7 @@ impl Surface for SandHull {
     /// Round the region at its widest.
     fn bound(self) -> Bound {
         let v = self.veil
-        Bound { centre: v.centre, radius: max(v.reach.x, max(v.reach.y, v.reach.z)), slope: 0.4 }
+        Bound::round(v.centre, max(v.reach.x, max(v.reach.y, v.reach.z)), 0.4)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
@@ -435,13 +442,24 @@ impl Surface for GlassBranch {
     /// grows along its longest reach as its least reach is to that (0.42 to 0.95): 0.44 a metre.
     fn bound(self) -> Bound {
         let r = self.sand_reach.xyz
-        Bound { centre: self.sand_at.xyz, radius: max(r.x, max(r.y, r.z)) + 0.05, slope: 0.4 }
+        Bound::round(self.sand_at.xyz, max(r.x, max(r.y, r.z)) + 0.05, 0.4)
     }
 
     /// A tapering bead is as steep as sqrt(1 + (0.022 / 0.9)²) over its segment (the joints are
     /// 0.93 m apart at least), a spur's 0.04 over 0.24 m: 1.02; the smooth joins mix them.
     fn lipschitz(self, _near: f32) -> f32 {
         1.03
+    }
+}
+
+/// Fused silica: the glass lightning melts out of quartz sand.
+impl Physical for GlassBranch {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, SILICA_GLASS)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        SILICA_GLASS.density
     }
 }
 
@@ -464,13 +482,13 @@ const GLASS_BRANCH_FACTS: FieldFacts = prove_field_facts(glass_branch(age: 0.3, 
 // =================================================================================================
 
 /// One piece of the broken branch: a short rod of the same glass, turned and fallen.
-pub type BranchPiece = Translate<Rotate<Scale<With<Union<RoundCone, RoundCone>, Substance>>>>
+pub type BranchPiece = Translate<Rotate<Scale<Of<With<Union<RoundCone, RoundCone>, Substance>>>>>
 
 /// A piece as it is made: a rod thicker at its middle, along its own z.
-fn piece() -> With<Union<RoundCone, RoundCone>, Substance> {
+fn piece() -> Of<With<Union<RoundCone, RoundCone>, Substance>> {
     let front = round_cone(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.5), r_top: 0.11, r_bottom: 0.05)
     let back = round_cone(vec3(0.0, 0.0, -0.5), vec3(0.0, 0.0, 0.0), r_top: 0.05, r_bottom: 0.11)
-    front.union(back).with(glass(vec3(0.80, 0.93, 0.86), roughness: 0.12, ior: 1.46))
+    front.union(back).with(glass(vec3(0.80, 0.93, 0.86), roughness: 0.12, ior: 1.46)).of(SILICA_GLASS)
 }
 
 /// The stretches of the path that were glass (in the veil) and how long each one's piece falls

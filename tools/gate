@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,tour] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -16,11 +16,18 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            no extra; the hits more than half a pixel off the field's surface, the facing's mean
            error and the colours more than 8/255 apart, each no more than its mark and a little;
            and the frame's passes alone, summed.
+  kinds    The kinds the engine finds (SCENE 13 VIEW 6: the room, the table, the book and a second
+           table turned and moved): three kinds for four things, the second table its first's
+           kind, its bricks baked once; every kind's materials named and in the range of real
+           matter, and its mass, centre and inertia worked out (`store: kind ... weighs`).
+  still    The judge of every still scene (SCENE 1, 4, 13 VIEW 0, 1, 2 and 6, 14), at 1280x832,
+           once its store has settled (`STILL_AT`): no hole and no extra; the hits, the facing and
+           the colours each no more than its scene's mark.
   tour     The tour of SCENE 13 (1280x832): the frame's span over the walk (its median), the
            longest run of frames with over 0.1% of the pixels more than one level coarse, the
            bricks the store refused (none), and the store's memory (no more than its limit).
 
---quick leaves the tour out and tests lib/engine alone. --only runs the steps named. --update
+--quick leaves the still scenes and the tour out and tests lib/engine alone. --only runs the steps named. --update
 writes what was measured as the marks of the steps that ran (after a change that is meant to
 move them: say why in the commit).
 
@@ -45,7 +52,7 @@ TOOLS = os.path.join(ROOT, "tools")
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
-STEPS = ["layers", "tests", "audit", "samples", "tour"]
+STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour"]
 AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
 SIZE = "1280x832"
 # The judge's frame (the scene's `JUDGE_AT`, and the frames the samples under the store take to
@@ -57,6 +64,9 @@ PASSES_FRAME = 236
 TOUR_STILL = 120
 TOUR_TIMED = (10, 129)
 TOUR_WALK = 240
+# The still scenes judged (SCENE, VIEW), and the frame each is judged at: its store settled.
+STILL = [(1, 0), (4, 0), (13, 0), (13, 1), (13, 2), (13, 6), (14, 0)]
+STILL_AT = 800
 # The store's memory at the most (MiB): docs/plans/samples-engine.md, section 2.
 STORE_MOST = 2048.0
 # The room a mark has. The judge's numbers differ from run to run of one build (six runs on the
@@ -227,6 +237,54 @@ def step_samples(res, opts):
         res.hold(f"samples/{label}", f"samples: {label}", round(passes.get(label, 0.0), 2), share=TIME_ROOM, room=0.1, unit=" ms")
 
 
+KIND = re.compile(r"store: kind (\d+), thing (\d+): .*its materials: (.*)$")
+AGAIN = re.compile(r"store: thing (\d+) is kind (\d+) again")
+WEIGHS = re.compile(r"store: kind (\d+) weighs ([\d.e+-]+) kg")
+
+
+def step_kinds(res, opts):
+    say("the kinds")
+    out = os.path.join(SCRATCH, "kinds")
+    ok, note = build(out, {"SCENE": 13, "VIEW": 6})
+    if not ok:
+        res.must("kinds: the build", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "600", out, "--size", "640x416", "--frames", "120"])
+    kinds = {}
+    for line in p.stdout.splitlines():
+        m = KIND.search(line)
+        if m:
+            kinds[int(m.group(1))] = (int(m.group(2)), m.group(3))
+    again = {(int(a), int(b)) for a, b in AGAIN.findall(p.stdout)}
+    weighs = {int(k): float(w) for k, w in WEIGHS.findall(p.stdout)}
+    res.must("kinds: four things, three kinds", "3", str(len(kinds)), p.returncode == 0 and len(kinds) == 3)
+    res.must("kinds: the second table is the first's", "thing 3 is kind 1", "yes" if (3, 1) in again else "no", (3, 1) in again)
+    named = all(m and m != "not matter" for _, m in kinds.values())
+    res.must("kinds: each has its materials", "all", "all" if named else "not all", named and len(kinds) > 0)
+    heavy = all(weighs.get(k, 0.0) > 0.0 for k in kinds)
+    res.must("kinds: each has its mass", "all", ", ".join(f"{weighs.get(k, 0.0):.4g} kg" for k in sorted(kinds)), heavy and len(kinds) > 0)
+
+
+def step_still(res, opts):
+    for scene, view in STILL:
+        say(f"the judge of SCENE {scene} VIEW {view}")
+        out = os.path.join(SCRATCH, f"still_{scene}_{view}")
+        ok, note = build(out, {"SCENE": scene, "VIEW": view, "JUDGE": "true", "JUDGE_AT": STILL_AT})
+        what = f"still {scene}/{view}"
+        if not ok:
+            res.must(f"{what}: the build", "builds", "fails", False, note[:120])
+            continue
+        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(STILL_AT + 40)])
+        j = judged(p.stdout)
+        if p.returncode != 0 or j is None:
+            res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
+            continue
+        res.must(f"{what}: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+        res.hold(f"still/{scene}_{view}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
+        res.hold(f"still/{scene}_{view}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
+        res.hold(f"still/{scene}_{view}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
+
+
 STORE = re.compile(r"store: frame (\d+): seen (\d+); levels late \(0 to \d+\):((?: \d+)+); asked (\d+), flat (\d+), taken (\d+), refused (\d+)")
 
 
@@ -286,7 +344,7 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s == "tour")]
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour"))]
     for s in steps:
         if s not in STEPS:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
@@ -299,7 +357,8 @@ def main():
         marks = {}
     res = Results(marks, opts["update"])
     times = {}
-    todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples, "tour": step_tour}
+    todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
+            "kinds": step_kinds, "still": step_still, "tour": step_tour}
     for s in STEPS:
         if s in steps:
             t0 = time.time()

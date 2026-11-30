@@ -45,10 +45,13 @@ pub struct Sight {
     store: Store,
     made: bool,
     drawn: u32,
+    /// Whether the screen shows the judge's marks (`judged`, from its frame on) in place of the
+    /// frame.
+    marked: bool,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), bake: bake(8), store: store(1, 1, 1), made: false, drawn: 0 }
+    Sight { march: march_sight(), truth: march_sight(), bake: bake(8), store: store(1, 1, 1), made: false, drawn: 0, marked: false }
 }
 
 impl Sight {
@@ -56,13 +59,19 @@ impl Sight {
     /// `focus`: false while they are baked, over a view's first frames, and then nothing is
     /// drawn.
     fn ready<M: Field<Substance>>(mut self, m: Matter<M>, focus: vec3) -> bool {
+        self.bake.step(m, focus)
+    }
+
+    /// The store and the dense grids made, once (they are large: made when first a world is
+    /// drawn from samples), and `world`'s kinds found and its things placed in the store.
+    fn found<W: World>(mut self, world: W) {
         if !self.made {
             self.made = true
             self.bake = bake(GRID)
             self.store = store(ATLAS.x, ATLAS.y, ATLAS.z)
             self.store.paced(PACE)
         }
-        self.bake.step(m, focus)
+        self.store.found(world)
     }
 
     /// The frame's picture from the store: the boxes of its bricks for the eye's rays, the
@@ -96,11 +105,12 @@ impl Sight {
     /// baked (a view's first frames): nothing is drawn then, and the scene's time should stand.
     pub fn draw<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
         let m = matter(world.field())
+        self.found(world)
         if !self.ready(m, eye.toward) {
             return false
         }
         self.from_store(sky, look, eye, width, height)
-        self.store.tend(m, view(eye, width, height), BIAS, self.march.drawn.place, self.drawn)
+        self.store.tend(world, view(eye, width, height), BIAS, self.march.drawn.place, self.drawn)
         self.store.said()
         self.drawn += 1
         true
@@ -111,13 +121,14 @@ impl Sight {
     /// the two as one world.
     pub fn draw_beside<W: World, M: World, S: Sky, L: Look>(mut self, still: W, moving: take M, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
         let m = matter(still.field())
+        self.found(still)
         if !self.ready(m, eye.toward) {
             return false
         }
         let v = view(eye, width, height)
         let stored = self.store.seen(self.bake.field(), eye.at, v.pixel(), BIAS)
         self.march.draw(one(stored).and(take moving), sky, look, eye, width, height)
-        self.store.tend(m, v, BIAS, self.march.drawn.place, self.drawn)
+        self.store.tend(still, v, BIAS, self.march.drawn.place, self.drawn)
         self.store.said()
         self.drawn += 1
         true
@@ -127,13 +138,14 @@ impl Sight {
     /// move, each its own field, found through the grid of near things, as `draw`.
     pub fn draw_crowd<W: World, P: Field<Substance> + StateHash, S: Sky, L: Look>(mut self, still: W, crowd: Vec<P>, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
         let m = matter(still.field())
+        self.found(still)
         if !self.ready(m, eye.toward) {
             return false
         }
         let v = view(eye, width, height)
         let stored = self.store.seen(self.bake.field(), eye.at, v.pixel(), BIAS)
         self.march.draw_crowd(one(stored), crowd, sky, look, eye, width, height)
-        self.store.tend(m, v, BIAS, self.march.drawn.place, self.drawn)
+        self.store.tend(still, v, BIAS, self.march.drawn.place, self.drawn)
         self.store.said()
         self.drawn += 1
         true
@@ -152,6 +164,7 @@ impl Sight {
     /// eye's ray through `aim` of the screen (0 to 1 each way) meets the field.
     pub fn judged<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, aim: vec2, at: u32) -> bool {
         let m = matter(world.field())
+        self.found(world)
         let v = view(eye, width, height)
         var focus = self.bake.focus()
         if !self.bake.done {
@@ -175,21 +188,36 @@ impl Sight {
         self.march.hold_sky()
         self.truth.hold_sky()
         self.from_store(sky, look, eye, width, height)
-        self.store.tend(m, v, BIAS, self.march.drawn.place, self.drawn)
+        self.store.tend(world, v, BIAS, self.march.drawn.place, self.drawn)
         self.store.said()
         if self.drawn + 2 >= at && self.drawn <= at {
             self.truth.draw(world, sky, look, eye, width, height)
         }
         if self.drawn == at {
-            self.bake.judged(m, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, length(self.bake.focus() - eye.at), all: true)
+            let stored = self.store.seen(self.bake.field(), eye.at, v.pixel(), BIAS)
+            self.bake.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, length(self.bake.focus() - eye.at), all: true)
+            self.marked = true
         }
         self.bake.said_judged()
         self.drawn += 1
         true
     }
 
-    /// The screen's picture: the frame last drawn.
+    /// The body of thing `i` of the still world last drawn (its kind's mass, centre and inertia,
+    /// worked out from what it is made of: `matter::mass`), as it stands in the world: what the
+    /// solver of movement takes. None until the kind's sums are back.
+    pub fn body(self, i: u32) -> Option<matter::mass::Body> {
+        self.store.body(i)
+    }
+
+    /// The screen's picture: the frame last drawn; from a judged frame on (`judged`), the judge's
+    /// marks of what it found (`Bake::marks`: holes red, extras blue, hits over half a pixel off
+    /// yellow, facings over 5 degrees off cyan, colours over 8/255 apart magenta).
     pub fn show(self) {
-        self.march.show()
+        if self.marked {
+            picture::screen::show(self.bake.marks)
+        } else {
+            self.march.show()
+        }
     }
 }

@@ -39,13 +39,6 @@ use std::gpu::{R32Float, Texture3dHandle}
 /// assert(blob().distance(vec3(2.0, 0.0, 0.0)) > 0.0)    // outside
 /// ```
 pub trait Surface: Copy + GpuData {
-    /// Whether `skin_shape_hash` may be `Some`: a constant of the kind, true for `Skinned` and
-    /// what forwards its hash (`Warp`, `With`, `WithAt`), so a kind that can't be skinned has no
-    /// skinned path in the engine's extraction and draws, and a scene none of whose kinds can be,
-    /// no skinned or deformed draw's pipeline. A kind that overrides `skin_shape_hash` says true;
-    /// `engine::mesh` stops a skinned field whose kind says false.
-    const MAY_SKIN: bool = false
-
     /// The signed distance from `p` to the surface.
     fn distance(self, p: vec3) -> f32
 
@@ -171,6 +164,16 @@ pub trait Surface: Copy + GpuData {
         With { inner: self, value }
     }
 
+    /// The same surface, made of `material`: what it physically is (`Physical`).
+    fn of(self, material: Material) -> Of<Self> {
+        Of { inner: self, material }
+    }
+
+    /// The same surface, which says it is not matter (a bolt, a ward, a glow: `Physical`).
+    fn not_matter(self) -> NotMatter<Self> {
+        NotMatter { inner: self }
+    }
+
     /// The same surface, whose channels at `p` are `at(p)`: `.with_at(|p| Tissue { albedo:
     /// dapple(p, seed), ..HIDE })`. The closure is stored in the field, so it captures values
     /// only (§6.7).
@@ -234,15 +237,6 @@ pub trait Surface: Copy + GpuData {
     /// scaled and displaced as the combinators above it move, turn, scale and displace it.
     fn part_distance(self, p: vec3, i: u32) -> f32 {
         self.distance(p)
-    }
-
-    /// Writes into `h` what part `i`'s own geometry and channels are made of (its own data and
-    /// that of the combinators above it that move or change it, none of the other parts'), and
-    /// says whether it can: where a part's hash is the same from one frame to the next, its
-    /// cells are too (`MeshBatch` extracts again only the bricks of the parts whose hash moved).
-    /// A surface std doesn't know the data of can't, and says so: its whole is hashed instead.
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        false
     }
 
     /// Part `i`'s bound, moved as the combinators above it move it: the whole surface's where a
@@ -351,84 +345,20 @@ pub trait Surface: Copy + GpuData {
         slope_to_affine(self.slope_box(over, |q: vec3| q, MapBox::of(over), live, 0))
     }
 
-    /// A rigid similarity transform `(R * s, t)` mapping this surface's local frame into world
-    /// space when the surface is built from outer rigid `translate` / `rotate` / `scale` warps.
-    /// Defaults to the identity transform.
-    fn rigid_frame(self) -> Rigid {
-        Rigid::identity()
+    /// The turn and the move above its shape: the outer `translate`s and `rotate`s that place
+    /// it in the world (`Placement`), through what passes them on (a constant channel, a kept
+    /// bound, a name). What is under the first combinator that is no placement is the thing's
+    /// own: none where the outermost is no placement.
+    fn placement(self) -> Placement {
+        Placement::identity()
     }
 
-    /// A hash of this surface's geometry in its local frame (independent of outer rigid warps),
-    /// or `None` when the surface cannot be factored into a local shape plus `rigid_frame()`.
-    fn rigid_shape_hash(self) -> Option<u64> {
-        None
-    }
-
-    /// Skinning template identity: `Some(hash)` when this surface is a `Skinned` rest-pose field
-    /// (possibly wrapped in outer `Translate`/`Rotate`/`Scale`/`With`), `None` otherwise.
-    fn skin_shape_hash(self) -> Option<u64> {
-        None
-    }
-
-    /// Evaluates the rest-pose local distance at `p` (before skeletal deformation and outer rigid
-    /// transforms). Used once when extracting a skinned surface's reusable rest-pose meshlet.
-    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
-        self.distance_live(p, live)
-    }
-
-    /// Interval-prunes the rest-pose local field over `over`.
-    fn rest_pruned<F: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: F,
-        stretch: f32,
-        live: Live,
-        first: u32,
-    ) -> Pruned {
-        self.pruned(over, at, stretch, live, first)
-    }
-
-    /// Bounding sphere of the rest-pose local field.
-    fn rest_bound(self) -> Bound {
-        self.bound()
-    }
-
-    /// Tight interval of the rest-pose local field over `b`.
-    fn rest_interval_near(self, b: Box3) -> Interval {
-        self.interval_near(b)
-    }
-
-    /// Auto-computed packed 4-bone indices (`x`) and 4 normalized 8-bit weights (`y`, summing to
-    /// 255) at rest-pose local point `p`, derived from per-part signed distances.
-    fn rest_skin_weights(self, p: vec3) -> vec2u {
-        vec2u(0, 255)
-    }
-
-    /// Number of active bones in this surface's skinning palette (`0` when not skinned).
-    fn skin_bone_count(self) -> u32 {
-        0
-    }
-
-    /// Bone `i`'s current Dual Quaternion transform in the rest-pose field's local space.
-    fn skin_bone(self, i: u32) -> DualQuat {
-        DualQuat::identity()
-    }
-
-    /// Evaluates the exact posed field's distance in local space (before outer rigid warps) for
-    /// exact analytical Newton projection of GPU-skinned hero vertices.
-    fn posed_local_distance(self, p: vec3) -> f32 {
-        self.distance(p)
-    }
-
-    /// Whether this surface is a rest surface moved by a smooth map (`Deformed`): its skinned
-    /// template is meshed at rest (`rest_distance_live`) and each vertex moved by the map
-    /// (`deform`) where a skinned body's is by its bones. A constant of the kind.
-    const DEFORMED: bool = false
-
-    /// Where a point `p` of the rest surface (`rest_distance_live`'s space) is now, and its
-    /// normal `n` there (`DEFORMED`).
-    fn deform(self, p: vec3, n: vec3) -> (vec3, vec3) {
-        (p, n)
+    /// The same surface in its own frame: its outer turns and moves set to none (`placement`),
+    /// so `self.distance(p)` is `self.unplaced().distance(self.placement().to_local(p))` and its
+    /// channels the same. Two things whose `unplaced` states are the same are one thing placed
+    /// twice. A surface that is no placement is its own.
+    fn unplaced(self) -> Self {
+        self
     }
 
     /// Optional world-space dirty box modified since the previous edit epoch (e.g. a CSG cut),
@@ -441,463 +371,6 @@ pub trait Surface: Copy + GpuData {
     /// with `dirty_region()` to detect in-place incremental updates.
     fn edit_base_hash(self) -> Option<u64> {
         None
-    }
-}
-
-/// Maximum bones supported in a single `Skinned` field's GPU Dual Quaternion palette.
-pub const MAX_SKIN_BONES: u32 = 24
-
-/// Maximum leaf parts mapped in `Skinned::part_bones` (packed 4 × u8 per `u32`).
-pub const MAX_SKIN_PARTS: u32 = 32
-
-/// Unit Dual Quaternion representing a 3D rigid transform `(q: Quat, t: vec3)` in 32 bytes
-/// (Kavan et al., I3D 2007 / ACM TOG 2008): `real` is unit rotation quaternion `(qx, qy, qz, qw)`
-/// and `dual = 0.5 * (tx, ty, tz, 0) * real`.
-pub struct DualQuat: Copy + GpuData + Eq + StateHash {
-    pub real: vec4,
-    pub dual: vec4,
-}
-
-impl DualQuat {
-    /// Identity rigid transform (no rotation, zero translation).
-    pub fn identity() -> DualQuat {
-        DualQuat { real: vec4(0.0, 0.0, 0.0, 1.0), dual: vec4(0.0) }
-    }
-
-    /// Builds a unit dual quaternion from unit rotation `q` and translation `t`.
-    pub fn from_qt(q: Quat, t: vec3) -> DualQuat {
-        let r = q.v
-        let d = vec4(
-            0.5 * (t.x * r.w + t.y * r.z - t.z * r.y),
-            0.5 * (-t.x * r.z + t.y * r.w + t.z * r.x),
-            0.5 * (t.x * r.y - t.y * r.x + t.z * r.w),
-            -0.5 * (t.x * r.x + t.y * r.y + t.z * r.z),
-        )
-        DualQuat { real: r, dual: d }
-    }
-
-    /// Extracts a unit dual quaternion from a rigid 4×4 matrix `m` (with translation scaled by `s`,
-    /// matching uniform skeleton scale `p_posed * s = R * (p_rest * s) + t * s`).
-    pub fn from_mat4_scaled(m: mat4, s: f32) -> DualQuat {
-        let q = Quat::from_mat3(mat3(m[0].xyz, m[1].xyz, m[2].xyz))
-        DualQuat::from_qt(q, m[3].xyz * s)
-    }
-
-    /// Extracts a unit dual quaternion from a rigid 4×4 matrix `m`.
-    pub fn from_mat4(m: mat4) -> DualQuat {
-        DualQuat::from_mat4_scaled(m, 1.0)
-    }
-
-    /// Normalizes a blended dual quaternion by `1 / |real|`.
-    pub fn normalized(self) -> DualQuat {
-        let l2 = dot(self.real, self.real)
-        let inv = if l2 > 1.0e-12 { 1.0 / sqrt(l2) } else { 1.0 }
-        DualQuat { real: self.real * inv, dual: self.dual * inv }
-    }
-
-    /// Applies this unit dual quaternion's rigid transform to point `p`.
-    pub fn apply_point(self, p: vec3) -> vec3 {
-        let r = self.real
-        let d = self.dual
-        let t = 2.0 * (r.w * d.xyz - d.w * r.xyz + cross(r.xyz, d.xyz))
-        let uv = 2.0 * cross(r.xyz, p)
-        p + r.w * uv + cross(r.xyz, uv) + t
-    }
-
-    /// Rotates unit normal `n` by this unit dual quaternion's rotation part.
-    pub fn apply_normal(self, n: vec3) -> vec3 {
-        let r = self.real
-        let uv = 2.0 * cross(r.xyz, n)
-        let out = n + r.w * uv + cross(r.xyz, uv)
-        let l2 = dot(out, out)
-        if l2 > 1.0e-12 { out * (1.0 / sqrt(l2)) } else { n }
-    }
-}
-
-/// Packs up to 32 per-part bone indices (`0..23`) into 8 `u32` words (4 × u8 per word).
-pub fn pack_part_bones(bones: [u32; MAX_SKIN_PARTS]) -> [u32; 8] {
-    var out = [0; 8]
-    for w in 0..8 {
-        let i = w * 4
-        out[w] = (bones[i] & 255) |
-            ((bones[i + 1] & 255) << 8) |
-            ((bones[i + 2] & 255) << 16) |
-            ((bones[i + 3] & 255) << 24)
-    }
-    out
-}
-
-/// Unpacks part `i`'s bone index from `packed`.
-fn unpack_part_bone(packed: [u32; 8], i: u32) -> u32 {
-    let idx = min(i, MAX_SKIN_PARTS - 1)
-    let word = packed[idx >> 2]
-    (word >> ((idx & 3) * 8)) & 255
-}
-
-/// Accumulates weight `w` for bone `bone` into a register-allocated top-4 `(b0..b3, w0..w3)` set.
-struct Top4Weights: Copy {
-    b0: u32,
-    b1: u32,
-    b2: u32,
-    b3: u32,
-    w0: f32,
-    w1: f32,
-    w2: f32,
-    w3: f32,
-}
-
-impl Top4Weights {
-    fn empty() -> Top4Weights {
-        Top4Weights { b0: 0, b1: 0, b2: 0, b3: 0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0 }
-    }
-
-    fn add(mut self, bone: u32, w: f32) {
-        if w <= 1.0e-6 {
-            return
-        }
-        if self.w0 > 0.0 && self.b0 == bone {
-            self.w0 += w
-            return
-        }
-        if self.w1 > 0.0 && self.b1 == bone {
-            self.w1 += w
-            return
-        }
-        if self.w2 > 0.0 && self.b2 == bone {
-            self.w2 += w
-            return
-        }
-        if self.w3 > 0.0 && self.b3 == bone {
-            self.w3 += w
-            return
-        }
-        if self.w0 <= self.w1 && self.w0 <= self.w2 && self.w0 <= self.w3 {
-            if w > self.w0 {
-                self.b0 = bone
-                self.w0 = w
-            }
-        } else if self.w1 <= self.w2 && self.w1 <= self.w3 {
-            if w > self.w1 {
-                self.b1 = bone
-                self.w1 = w
-            }
-        } else if self.w2 <= self.w3 {
-            if w > self.w2 {
-                self.b2 = bone
-                self.w2 = w
-            }
-        } else if w > self.w3 {
-            self.b3 = bone
-            self.w3 = w
-        }
-    }
-
-    /// Normalizes and packs the top 4 bones into `(bones_u32, weights_u32)` with weights summing
-    /// to 255 and the strongest bone in slot 0 (antipodal anchor for Dual Quaternion Skinning).
-    fn pack(self) -> vec2u {
-        var b0 = self.b0
-        var b1 = self.b1
-        var b2 = self.b2
-        var b3 = self.b3
-        var w0 = self.w0
-        var w1 = self.w1
-        var w2 = self.w2
-        var w3 = self.w3
-        // Place the largest weight in slot 0 so DQS antipodal sign alignment uses the dominant bone.
-        if w1 > w0 {
-            let tb = b0
-            let tw = w0
-            b0 = b1
-            w0 = w1
-            b1 = tb
-            w1 = tw
-        }
-        if w2 > w0 {
-            let tb = b0
-            let tw = w0
-            b0 = b2
-            w0 = w2
-            b2 = tb
-            w2 = tw
-        }
-        if w3 > w0 {
-            let tb = b0
-            let tw = w0
-            b0 = b3
-            w0 = w3
-            b3 = tb
-            w3 = tw
-        }
-        let sum = w0 + w1 + w2 + w3
-        if sum <= 1.0e-7 {
-            return vec2u(b0 & 255, 255)
-        }
-        let inv = 255.0 / sum
-        let q1 = u32(clamp(w1 * inv + 0.5, 0.0, 255.0))
-        let q2 = u32(clamp(w2 * inv + 0.5, 0.0, 255.0))
-        let q3 = u32(clamp(w3 * inv + 0.5, 0.0, 255.0))
-        let rem = q1 + q2 + q3
-        var q0: u32 = if rem < 255 { 255 - rem } else { 0 }
-        var a1 = q1
-        var a2 = q2
-        var a3 = q3
-        if rem > 255 {
-            let over = rem - 255
-            let d3 = min(a3, over)
-            a3 -= d3
-            let o2 = over - d3
-            let d2 = min(a2, o2)
-            a2 -= d2
-            let o1 = o2 - d2
-            a1 = if a1 > o1 { a1 - o1 } else { 0 }
-            q0 = 255 - (a1 + a2 + a3)
-        }
-        let bones_u = (b0 & 255) | ((b1 & 255) << 8) | ((b2 & 255) << 16) | ((b3 & 255) << 24)
-        let weights_u = (q0 & 255) | ((a1 & 255) << 8) | ((a2 & 255) << 16) | ((a3 & 255) << 24)
-        vec2u(bones_u, weights_u)
-    }
-}
-
-/// A skeletal/articulated pure field: `posed` gives the exact analytical distance and channels for
-/// reference raymarching, probes, and SDF splatting, while `rest` + `bones` (`[DualQuat; 24]`) let
-/// the engine extract the rest-pose meshlet ONCE with auto-computed per-vertex skin weights from
-/// `rest.part_distance` and deform it every frame on the GPU via Dual Quaternion Skinning.
-pub struct Skinned<S>: Copy + GpuData + Eq + StateHash {
-    pub posed: S,
-    pub rest: S,
-    pub bones: [DualQuat; MAX_SKIN_BONES],
-    pub joints: [vec4; MAX_SKIN_BONES],
-    pub bone_count: u32,
-    pub part_bones: [u32; 8],
-    pub part_end_bones: [u32; 8],
-    pub blend_k: f32,
-    pub rest_key_lo: u32,
-    pub rest_key_hi: u32,
-    pub pad0: u32,
-    pub pad1: u32,
-}
-
-/// Wraps an articulated pure field `posed` with its rest-pose template `rest`, per-bone Dual
-/// Quaternions `bones`, rest-pose joint positions `joints`, per-part start/end bone mappings, and
-/// smooth-union blend width `blend_k` for automatic GPU Dual Quaternion Skinning.
-pub fn skinned<S: Surface + StateHash>(
-    posed: S,
-    rest: S,
-    bones: [DualQuat; MAX_SKIN_BONES],
-    joints: [vec4; MAX_SKIN_BONES],
-    bone_count: u32,
-    part_bones: [u32; 8],
-    part_end_bones: [u32; 8],
-    blend_k: f32,
-) -> Skinned<S> {
-    var h = Hasher::new()
-    StateHash::state_hash(rest, mut h)
-    StateHash::state_hash(bone_count, mut h)
-    StateHash::state_hash(part_bones, mut h)
-    StateHash::state_hash(part_end_bones, mut h)
-    StateHash::state_hash(blend_k, mut h)
-    // The joints split a two-bone part's weights (`rest_skin_weights`), which the template keeps.
-    StateHash::state_hash(joints, mut h)
-    let key = h.finish()
-    Skinned {
-        posed,
-        rest,
-        bones,
-        joints,
-        bone_count: min(bone_count, MAX_SKIN_BONES),
-        part_bones,
-        part_end_bones,
-        blend_k,
-        rest_key_lo: u32(key),
-        rest_key_hi: u32(key >> 32),
-        pad0: 0,
-        pad1: 0,
-    }
-}
-
-impl<S: Surface> Surface for Skinned<S> {
-    const MAY_SKIN: bool = true
-
-    fn distance(self, p: vec3) -> f32 {
-        self.posed.distance(p)
-    }
-
-    fn distance_within(self, p: vec3, most: f32) -> f32 {
-        self.posed.distance_within(p, most)
-    }
-
-    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
-        self.posed.masked(p, live, first)
-    }
-
-    /// Its posed body's.
-    fn slope_box<F: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: F,
-        to: MapBox,
-        live: Live,
-        first: u32,
-    ) -> SlopeBox {
-        self.posed.slope_box(over, at, to, live, first)
-    }
-
-    fn pruned<F: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: F,
-        stretch: f32,
-        live: Live,
-        first: u32,
-    ) -> Pruned {
-        self.posed.pruned(over, at, stretch, live, first)
-    }
-
-    fn bound(self) -> Bound {
-        self.posed.bound()
-    }
-
-    fn filtered(self, p: vec3, footprint: f32) -> f32 {
-        self.posed.filtered(p, footprint)
-    }
-
-    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
-        self.posed.part_offset(p, i, by)
-    }
-
-    fn parts(self) -> u32 {
-        self.posed.parts()
-    }
-
-    fn part_at(self, p: vec3) -> (f32, u32) {
-        self.posed.part_at(p)
-    }
-
-    fn part_distance(self, p: vec3, i: u32) -> f32 {
-        self.posed.part_distance(p, i)
-    }
-
-    fn part_name(self, i: u32) -> PartName {
-        self.posed.part_name(i)
-    }
-
-    fn lipschitz(self, near: f32) -> f32 {
-        self.posed.lipschitz(near)
-    }
-
-    fn interval_near(self, b: Box3) -> Interval {
-        self.posed.interval_near(b)
-    }
-
-    fn skin_shape_hash(self) -> Option<u64> {
-        Some((u64(self.rest_key_hi) << 32) | u64(self.rest_key_lo))
-    }
-
-    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
-        self.rest.distance_live(p, live)
-    }
-
-    fn rest_pruned<F: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: F,
-        stretch: f32,
-        live: Live,
-        first: u32,
-    ) -> Pruned {
-        self.rest.pruned(over, at, stretch, live, first)
-    }
-
-    fn rest_bound(self) -> Bound {
-        self.rest.bound()
-    }
-
-    fn rest_interval_near(self, b: Box3) -> Interval {
-        self.rest.interval_near(b)
-    }
-
-    fn rest_skin_weights(self, p: vec3) -> vec2u {
-        let n_parts = min(self.rest.parts(), MAX_SKIN_PARTS)
-        if n_parts == 0 || self.bone_count == 0 {
-            return vec2u(0, 255)
-        }
-        var d_min = 1.0e20
-        var best_part: u32 = 0
-        for i in 0..n_parts {
-            let d = self.rest.part_distance(p, i)
-            if d < d_min {
-                d_min = d
-                best_part = i
-            }
-        }
-        let blend_w = max(self.blend_k * 1.5, 0.008)
-        var top = Top4Weights::empty()
-        for i in 0..n_parts {
-            let d = self.rest.part_distance(p, i)
-            let gap = max(d - d_min, 0.0)
-            if gap < blend_w {
-                let u = 1.0 - gap / blend_w
-                let pw = u * u
-                let ba = min(unpack_part_bone(self.part_bones, i), self.bone_count - 1)
-                let bb = min(unpack_part_bone(self.part_end_bones, i), self.bone_count - 1)
-                if ba == bb {
-                    top.add(ba, pw)
-                } else {
-                    let ja = self.joints[ba].xyz
-                    let jb = self.joints[bb].xyz
-                    let seg = jb - ja
-                    let l2 = max(dot(seg, seg), 1.0e-8)
-                    let frac = clamp(dot(p - ja, seg) / l2, 0.0, 1.0)
-                    top.add(ba, pw * (1.0 - frac))
-                    top.add(bb, pw * frac)
-                }
-            }
-        }
-        if top.w0 <= 1.0e-6 {
-            let ba = min(unpack_part_bone(self.part_bones, best_part), self.bone_count - 1)
-            return vec2u(ba & 255, 255)
-        }
-        top.pack()
-    }
-
-    fn skin_bone_count(self) -> u32 {
-        self.bone_count
-    }
-
-    fn skin_bone(self, i: u32) -> DualQuat {
-        self.bones[min(i, MAX_SKIN_BONES - 1)]
-    }
-
-    /// Its posed body's distance, each part asked only where it can matter (`distance_within`
-    /// with nothing asked of it beyond: bit for bit `distance`).
-    fn posed_local_distance(self, p: vec3) -> f32 {
-        self.posed.distance_within(p, EMPTY)
-    }
-}
-
-impl<C, S: Field<C>> Field<C> for Skinned<S> {
-    fn channels(self, p: vec3) -> C {
-        self.posed.channels(p)
-    }
-
-    fn distance_and_channels(self, p: vec3) -> (f32, C) {
-        self.posed.distance_and_channels(p)
-    }
-
-    fn has_constant_channels(self) -> bool {
-        self.posed.has_constant_channels()
-    }
-
-    fn has_local_channels(self) -> bool {
-        self.posed.has_local_channels()
-    }
-
-    fn rest_channels(self, p: vec3) -> C {
-        self.rest.channels(p)
-    }
-
-    fn field_facts(self) -> FieldFacts {
-        self.posed.field_facts()
     }
 }
 
@@ -925,25 +398,12 @@ pub trait Deform: Copy + GpuData {
     /// A box holding `inverse(p)` for every `p` in `b`: where the rest surface's range is asked.
     fn box_in(self, b: Box3) -> Box3
 
-    /// Where the map takes the point `p`, and the normal `n` there: the plane through `p` across
-    /// `n` is, where the map takes it, the points `x` with `dot(n, inverse(x) - p) = 0`, and its
-    /// normal at `forward(p)` that function's gradient there, by the compiler's derivative of
-    /// `inverse` (exact: no step to choose, and one derived evaluation where differences of
-    /// `forward` took three more of it).
-    fn carry(self, p: vec3, n: vec3) -> (vec3, vec3) {
-        let at = self.forward(p)
-        let g = gradient(|x: vec3| dot(n, self.inverse(x)), at)
-        let l = length(g)
-        (at, if l > 0.0 { g / l } else { n })
-    }
 }
 
 /// A still surface `inner` moved by the map `by` (`Deform`): its distance here is the rest
 /// surface's at the point's source (`Deform::inverse`) over the inverse's stretch, a bound no
 /// greater than the distance (the surface's nearest point here came from one of the rest
-/// surface's, no farther than `stretch` times as far), and the engine meshes it once at rest and
-/// moves the mesh's vertices by the map each frame (a skinned template's path, `DEFORMED`), so a
-/// moving thing whose motion is a map is meshed no more often than its rest surface changes.
+/// surface's, no farther than `stretch` times as far).
 pub struct Deformed<S, D>: Copy + GpuData + Eq + StateHash {
     pub inner: S,
     pub by: D,
@@ -955,8 +415,6 @@ pub fn deformed<S: Surface, D: Deform>(inner: S, by: D) -> Deformed<S, D> {
 }
 
 impl<S: Surface + StateHash, D: Deform> Surface for Deformed<S, D> {
-    const MAY_SKIN: bool = true
-    const DEFORMED: bool = true
 
     fn distance(self, p: vec3) -> f32 {
         self.inner.distance(self.by.inverse(p)) / self.by.stretch()
@@ -975,7 +433,7 @@ impl<S: Surface + StateHash, D: Deform> Surface for Deformed<S, D> {
     fn bound(self) -> Bound {
         let b = self.inner.bound()
         let c = self.by.bound(b)
-        Bound { centre: c.centre, radius: c.radius, slope: b.slope / (self.by.stretch() * self.by.forward_stretch()) }
+        Bound { slope: b.slope / (self.by.stretch() * self.by.forward_stretch()), ..c }
     }
 
     /// The rest surface's, where it is asked as far as this one's distance reaches at its source:
@@ -993,47 +451,6 @@ impl<S: Surface + StateHash, D: Deform> Surface for Deformed<S, D> {
         Interval { lo: i.lo / k, hi: i.hi / k }
     }
 
-    /// The template is the rest surface's: a hash of what its distance reads.
-    fn skin_shape_hash(self) -> Option<u64> {
-        var h = Hasher::new()
-        std::derive::kept_deps(|s: S, q: vec3| s.distance(q), self.inner).state_hash(mut h)
-        Some(h.finish())
-    }
-
-    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
-        self.inner.distance_live(p, live)
-    }
-
-    fn rest_pruned<F: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: F,
-        stretch: f32,
-        live: Live,
-        first: u32,
-    ) -> Pruned {
-        self.inner.pruned(over, at, stretch, live, first)
-    }
-
-    fn rest_bound(self) -> Bound {
-        self.inner.bound()
-    }
-
-    fn rest_interval_near(self, b: Box3) -> Interval {
-        self.inner.interval_near(b)
-    }
-
-    fn skin_bone_count(self) -> u32 {
-        1
-    }
-
-    fn posed_local_distance(self, p: vec3) -> f32 {
-        self.distance(p)
-    }
-
-    fn deform(self, p: vec3, n: vec3) -> (vec3, vec3) {
-        self.by.carry(p, n)
-    }
 }
 
 impl<C, S: Field<C> + StateHash, D: Deform> Field<C> for Deformed<S, D> {
@@ -1041,167 +458,38 @@ impl<C, S: Field<C> + StateHash, D: Deform> Field<C> for Deformed<S, D> {
         self.inner.channels(self.by.inverse(p))
     }
 
-    fn rest_channels(self, p: vec3) -> C {
-        self.inner.channels(p)
-    }
-
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
     }
 }
 
-/// A 3D rigid similarity transform (`world(p) = s * R * p + t`, `s > 0`, `R` orthonormal) stored
-/// as three `vec4` rows of the affine matrix plus `meta = (s, active_flag, 0, 0)` so vertex and
-/// compute shaders apply points and normals with 3 dot products.
-pub struct Rigid: Copy + GpuData + Eq + StateHash {
-    pub row0: vec4,
-    pub row1: vec4,
-    pub row2: vec4,
-    pub meta: vec4,
+/// Where a thing stands: the turn and the move that take its own frame into the world's
+/// (`Surface::placement`). A point `q` of its own frame is the world's `turn` of `q`, moved by
+/// `at`. A turn and a move keep every distance, so a field placed is the same field in its own
+/// frame (`Surface::unplaced`), asked at the point placed back.
+pub struct Placement: Copy + GpuData + Eq + StateHash {
+    pub turn: Quat,
+    pub at: vec3,
 }
 
-impl Rigid {
-    /// Identity transform (`active = 0.0`, indicating no outer rigid warp).
-    pub fn identity() -> Rigid {
-        Rigid {
-            row0: vec4(1.0, 0.0, 0.0, 0.0),
-            row1: vec4(0.0, 1.0, 0.0, 0.0),
-            row2: vec4(0.0, 0.0, 1.0, 0.0),
-            meta: vec4(1.0, 0.0, 0.0, 0.0),
-        }
+impl Placement {
+    /// Where nothing is turned or moved.
+    pub fn identity() -> Placement {
+        Placement { turn: Quat::identity(), at: vec3(0.0) }
     }
 
-    /// Pure translation `world(p) = p + by`.
-    pub fn translation(by: vec3) -> Rigid {
-        Rigid {
-            row0: vec4(1.0, 0.0, 0.0, by.x),
-            row1: vec4(0.0, 1.0, 0.0, by.y),
-            row2: vec4(0.0, 0.0, 1.0, by.z),
-            meta: vec4(1.0, 1.0, 0.0, 0.0),
-        }
+    /// The world's point that the own frame's `q` is, and the own frame's that the world's `p` is.
+    pub fn to_world(self, q: vec3) -> vec3 {
+        self.turn.rotate(q) + self.at
     }
 
-    /// Pure rotation from `Turn::to_local` (`local(p) = to_local * p`, so `world(q) = to_local^T * q`,
-    /// whose rows are the columns of `to_local`).
-    pub fn rotation(to_local: mat3) -> Rigid {
-        Rigid {
-            row0: vec4(to_local[0], 0.0),
-            row1: vec4(to_local[1], 0.0),
-            row2: vec4(to_local[2], 0.0),
-            meta: vec4(1.0, 1.0, 0.0, 0.0),
-        }
+    pub fn to_local(self, p: vec3) -> vec3 {
+        self.turn.inverse().rotate(p - self.at)
     }
 
-    /// Pure positive uniform scale `world(p) = s * p`.
-    pub fn uniform_scale(s: f32) -> Rigid {
-        Rigid {
-            row0: vec4(s, 0.0, 0.0, 0.0),
-            row1: vec4(0.0, s, 0.0, 0.0),
-            row2: vec4(0.0, 0.0, s, 0.0),
-            meta: vec4(s, 1.0, 0.0, 0.0),
-        }
-    }
-
-    /// Whether this transform came from at least one rigid warp (`translate`, `rotate`, `scale`).
-    pub fn is_rigid(self) -> bool {
-        self.meta.y > 0.5
-    }
-
-    /// Positive uniform scale factor.
-    pub fn scale_factor(self) -> f32 {
-        self.meta.x
-    }
-
-    /// Maps local point `p` to world space (`M * p + t`).
-    pub fn apply_point(self, p: vec3) -> vec3 {
-        vec3(
-            dot(self.row0.xyz, p) + self.row0.w,
-            dot(self.row1.xyz, p) + self.row1.w,
-            dot(self.row2.xyz, p) + self.row2.w,
-        )
-    }
-
-    /// Maps local unit normal `n` to world space (uniform positive scale preserves normal direction).
-    pub fn apply_normal(self, n: vec3) -> vec3 {
-        let v = vec3(
-            dot(self.row0.xyz, n),
-            dot(self.row1.xyz, n),
-            dot(self.row2.xyz, n),
-        )
-        let l2 = dot(v, v)
-        if l2 > 1.0e-12 { v * (1.0 / sqrt(l2)) } else { n }
-    }
-
-    /// Composes `self(inner(p))`.
-    pub fn compose(self, inner: Rigid) -> Rigid {
-        let c0 = vec3(inner.row0.x, inner.row1.x, inner.row2.x)
-        let c1 = vec3(inner.row0.y, inner.row1.y, inner.row2.y)
-        let c2 = vec3(inner.row0.z, inner.row1.z, inner.row2.z)
-        let t = vec3(inner.row0.w, inner.row1.w, inner.row2.w)
-        let nt = self.apply_point(t)
-        Rigid {
-            row0: vec4(
-                dot(self.row0.xyz, c0),
-                dot(self.row0.xyz, c1),
-                dot(self.row0.xyz, c2),
-                nt.x,
-            ),
-            row1: vec4(
-                dot(self.row1.xyz, c0),
-                dot(self.row1.xyz, c1),
-                dot(self.row1.xyz, c2),
-                nt.y,
-            ),
-            row2: vec4(
-                dot(self.row2.xyz, c0),
-                dot(self.row2.xyz, c1),
-                dot(self.row2.xyz, c2),
-                nt.z,
-            ),
-            meta: vec4(self.meta.x * inner.meta.x, max(self.meta.y, inner.meta.y), 0.0, 0.0),
-        }
-    }
-
-    /// Exact inverse of `self` (`M^{-1} = (1 / s²) * M^T`, `t^{-1} = -M^{-1} * t`).
-    pub fn inverse(self) -> Rigid {
-        let s = max(self.meta.x, 1.0e-6)
-        let inv_s2 = 1.0 / (s * s)
-        let r0 = vec3(self.row0.x, self.row1.x, self.row2.x) * inv_s2
-        let r1 = vec3(self.row0.y, self.row1.y, self.row2.y) * inv_s2
-        let r2 = vec3(self.row0.z, self.row1.z, self.row2.z) * inv_s2
-        let t = vec3(self.row0.w, self.row1.w, self.row2.w)
-        Rigid {
-            row0: vec4(r0, -dot(r0, t)),
-            row1: vec4(r1, -dot(r1, t)),
-            row2: vec4(r2, -dot(r2, t)),
-            meta: vec4(1.0 / s, self.meta.y, 0.0, 0.0),
-        }
-    }
-
-    /// Delta transform mapping vertices extracted at pose `extracted` into this pose (`self * inv(extracted)`).
-    pub fn delta_from(self, extracted: Rigid) -> Rigid {
-        self.compose(extracted.inverse())
-    }
-}
-
-/// Combines two child surfaces' local shape hashes (and their internal relative transforms) with
-/// an operator tag `tag` and blend width `k`.
-fn pair_shape_hash<A: Surface, B: Surface>(tag: u32, a: A, b: B, k: f32) -> Option<u64> {
-    match a.rigid_shape_hash() {
-        Some(ha) => match b.rigid_shape_hash() {
-            Some(hb) => {
-                var h = Hasher::new()
-                std::hash::StateHash::state_hash(tag, mut h)
-                std::hash::StateHash::state_hash(ha, mut h)
-                std::hash::StateHash::state_hash(a.rigid_frame(), mut h)
-                std::hash::StateHash::state_hash(hb, mut h)
-                std::hash::StateHash::state_hash(b.rigid_frame(), mut h)
-                std::hash::StateHash::state_hash(k, mut h)
-                Some(h.finish())
-            },
-            None => None,
-        },
-        None => None,
+    /// `inner` and then this: a point of `inner`'s own frame taken by `inner` and then by this.
+    pub fn after(self, inner: Placement) -> Placement {
+        Placement { turn: self.turn.mul(inner.turn), at: self.turn.rotate(inner.at) + self.at }
     }
 }
 
@@ -2016,20 +1304,49 @@ fn joined(a: Interval, b: Pruned, first: u32, na: u32, nb: u32, k: f32) -> Prune
     Pruned { live: b.live, range: smin_range(a, b.range, kk) }
 }
 
-/// Where a surface is: a sphere, and how fast its distance grows outside it. Its distance at
-/// `p` is at least `slope` times `p`'s distance from the sphere: exactly so for a surface whose
-/// distance is exact (slope 1); for one whose distance is a bound, `slope` is what the surface
-/// states (the ellipsoid's 0.5 is an assumption, not a proof).
+/// Where a surface is: a sphere and a box, and how fast its distance grows outside the sphere.
+/// Its distance at `p` is at least `slope` times `p`'s distance from the sphere: exactly so for
+/// a surface whose distance is exact (slope 1); for one whose distance is a bound, `slope` is what
+/// the surface states (the ellipsoid's 0.5 is an assumption, not a proof). No matter is outside
+/// the box (`lo` to `hi`, along the axes): a thing's box in its own frame is its tight extent
+/// (what the engine keeps of a kind), where a sphere round a long or flat thing holds far more.
+/// A surface that states only a sphere has the sphere's cube (`Bound::round`).
 pub struct Bound: Copy + GpuData + Eq + StateHash {
     pub centre: vec3,
     pub radius: f32,
     pub slope: f32,
+    pub lo: vec3,
+    pub hi: vec3,
 }
 
 /// A bound that holds nothing out: everywhere is inside it.
-pub const UNBOUNDED: Bound = Bound { centre: vec3(), radius: 1.0e30, slope: 1.0 }
+pub const UNBOUNDED: Bound = Bound::round(vec3(), 1.0e30, 1.0)
 
 impl Bound {
+    /// The sphere at `centre`, `radius` wide, its distance growing at `slope` outside it; its
+    /// box the sphere's cube.
+    pub fn round(centre: vec3, radius: f32, slope: f32) -> Bound {
+        if radius >= 1.0e30 {
+            return Bound { centre, radius: 1.0e30, slope, lo: vec3(-1.0e30), hi: vec3(1.0e30) }
+        }
+        Bound { centre, radius, slope, lo: centre - vec3(radius), hi: centre + vec3(radius) }
+    }
+
+    /// The box `lo` to `hi`, its distance growing at `slope` outside the sphere round it.
+    pub fn boxed(lo: vec3, hi: vec3, slope: f32) -> Bound {
+        Bound { centre: 0.5 * (lo + hi), radius: 0.5 * length(hi - lo), slope, lo, hi }
+    }
+
+    /// The same, its box narrowed to `lo` to `hi` as well: what holds where both say.
+    pub fn within(self, lo: vec3, hi: vec3) -> Bound {
+        Bound { lo: max(self.lo, lo), hi: min(self.hi, hi), ..self }
+    }
+
+    /// Whether it holds nothing out.
+    pub fn unbounded(self) -> bool {
+        self.radius >= 1.0e30
+    }
+
     /// The least the surface's distance can be at `p`.
     pub fn below(self, p: vec3) -> f32 {
         self.slope * (length(p - self.centre) - self.radius)
@@ -2040,28 +1357,61 @@ impl Bound {
         if self.radius >= 1.0e30 || other.radius >= 1.0e30 {
             return UNBOUNDED
         }
+        let lo = min(self.lo, other.lo)
+        let hi = max(self.hi, other.hi)
+        let slope = min(self.slope, other.slope)
         let d = length(other.centre - self.centre)
         if d + other.radius <= self.radius {
-            return Bound { slope: min(self.slope, other.slope), ..self }
+            return Bound { slope, lo, hi, ..self }
         }
         if d + self.radius <= other.radius {
-            return Bound { slope: min(self.slope, other.slope), ..other }
+            return Bound { slope, lo, hi, ..other }
         }
         let r = 0.5 * (d + self.radius + other.radius)
         let centre = self.centre +
             (other.centre - self.centre) * ((r - self.radius) / max(d, 1.0e-30))
-        Bound { centre, radius: r, slope: min(self.slope, other.slope) }
+        Bound { centre, radius: r, slope, lo, hi }
     }
 
     /// The bound grown so the distance may be `by` lower anywhere (a blend's seam, a
     /// displacement).
     pub fn lowered(self, by: f32) -> Bound {
-        Bound { radius: self.radius + abs(by) / max(self.slope, 1.0e-30), ..self }
+        if self.radius >= 1.0e30 {
+            return self
+        }
+        let grow = abs(by) / max(self.slope, 1.0e-30)
+        Bound { radius: self.radius + grow, lo: self.lo - vec3(grow), hi: self.hi + vec3(grow), ..self }
     }
 
     /// Moved by `by`.
     pub fn moved(self, by: vec3) -> Bound {
-        Bound { centre: self.centre + by, ..self }
+        if self.radius >= 1.0e30 {
+            return self
+        }
+        Bound { centre: self.centre + by, lo: self.lo + by, hi: self.hi + by, ..self }
+    }
+
+    /// Taken through the map whose columns are `x`, `y` and `z` and which moves by `at` (a
+    /// point `p` goes to `x * p.x + y * p.y + z * p.z + at`; a turn, or a turn and a mirror): its
+    /// sphere's centre taken, its box the box round its box's corners taken.
+    pub fn through(self, x: vec3, y: vec3, z: vec3, at: vec3) -> Bound {
+        if self.radius >= 1.0e30 {
+            return self
+        }
+        let c = 0.5 * (self.lo + self.hi)
+        let h = 0.5 * (self.hi - self.lo)
+        let mid = x * c.x + y * c.y + z * c.z + at
+        let w = abs(x) * h.x + abs(y) * h.y + abs(z) * h.z
+        Bound { centre: x * self.centre.x + y * self.centre.y + z * self.centre.z + at, lo: mid - w, hi: mid + w, ..self }
+    }
+
+    /// Scaled by `by` about the origin (`by` not 0; a negative one mirrors through it).
+    pub fn sized(self, by: f32) -> Bound {
+        if self.radius >= 1.0e30 {
+            return self
+        }
+        let (u, v) = (self.lo * by, self.hi * by)
+        Bound { centre: self.centre * by, radius: self.radius * abs(by), slope: self.slope, lo: min(u, v), hi: max(u, v) }
     }
 }
 
@@ -2413,10 +1763,6 @@ pub fn sphere(radius: f32) -> Sphere {
 }
 
 impl Surface for Sphere {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     fn distance(self, p: vec3) -> f32 {
         length(p) - self.radius
@@ -2428,7 +1774,7 @@ impl Surface for Sphere {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: vec3(), radius: self.radius, slope: 1.0 }
+        Bound::round(vec3(), self.radius, 1.0)
     }
 
     /// Exact: its gradient is a unit vector.
@@ -2436,9 +1782,6 @@ impl Surface for Sphere {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 /// A surface whose distance is a texture's data (language.md §20.3): a 3D texture of distances,
@@ -2554,10 +1897,6 @@ pub fn ellipsoid(radii: vec3) -> Ellipsoid {
 }
 
 impl Surface for Ellipsoid {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     fn distance(self, p: vec3) -> f32 {
         let k0 = length(p / self.radii)
@@ -2580,11 +1919,7 @@ impl Surface for Ellipsoid {
     fn bound(self) -> Bound {
         // The usual bound's distance, assumed to fall off at least half as fast as the true
         // distance does.
-        Bound {
-            centre: vec3(),
-            radius: max(self.radii.x, max(self.radii.y, self.radii.z)),
-            slope: 0.5,
-        }
+        Bound { lo: -self.radii, hi: self.radii, ..Bound::round(vec3(), max(self.radii.x, max(self.radii.y, self.radii.z)), 0.5) }
     }
 
     /// The bound k0 (k0 − 1) / k1, with k0 = |p / r| and k1 = |p / r²|, has a gradient that
@@ -2603,9 +1938,6 @@ impl Surface for Ellipsoid {
         (first + e * r * r / (1.0 - e)) * 1.001
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 /// An ellipsoid whose distance stays well behaved: outside it's `Ellipsoid`'s, which is near
@@ -2622,10 +1954,6 @@ pub fn oval(radii: vec3) -> Oval {
 }
 
 impl Surface for Oval {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     fn distance(self, p: vec3) -> f32 {
         let k0 = length(p / self.radii)
@@ -2656,9 +1984,6 @@ impl Surface for Oval {
         max(1.0, 2.0 - 1.0 / (1.0 + e) + e * r * r / (1.0 + e)) * 1.001
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 /// Round cones through `points`, each `radii` thick there, joined end to end: a limb, a neck
@@ -2676,10 +2001,6 @@ pub fn tube<const N: u32>(points: [vec3; N], radii: [f32; N]) -> Tube<N> {
 }
 
 impl<const N: u32> Surface for Tube<N> {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     fn distance(self, p: vec3) -> f32 {
         var d = length(p - self.points[0]) - self.radii[0]
@@ -2702,7 +2023,7 @@ impl<const N: u32> Surface for Tube<N> {
 
     /// Its cones' bounds, joined.
     fn bound(self) -> Bound {
-        var b = Bound { centre: self.points[0], radius: self.radii[0], slope: 1.0 }
+        var b = Bound::round(self.points[0], self.radii[0], 1.0)
         for i in 1..N {
             let c = round_cone(
                 self.points[i - 1],
@@ -2720,9 +2041,6 @@ impl<const N: u32> Surface for Tube<N> {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 /// The hull of two spheres, centred at `a` with radius `r1` and at `b` with radius `r2`.
@@ -2754,10 +2072,6 @@ pub fn round_cone(a: vec3, b: vec3, r_top: f32, r_bottom: f32) -> RoundCone {
 }
 
 impl Surface for RoundCone {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     fn distance(self, p: vec3) -> f32 {
         let l = self.l
@@ -2799,7 +2113,9 @@ impl Surface for RoundCone {
 
     fn bound(self) -> Bound {
         let half = 0.5 * length(self.b - self.a)
-        Bound { centre: 0.5 * (self.a + self.b), radius: half + max(self.r1, self.r2), slope: 1.0 }
+        let lo = min(self.a - vec3(self.r1), self.b - vec3(self.r2))
+        let hi = max(self.a + vec3(self.r1), self.b + vec3(self.r2))
+        Bound { lo, hi, ..Bound::round(0.5 * (self.a + self.b), half + max(self.r1, self.r2), 1.0) }
     }
 
     /// Exact.
@@ -2807,9 +2123,6 @@ impl Surface for RoundCone {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 /// A box centred at the origin, with half-extents `half`. Exact.
@@ -2823,10 +2136,6 @@ pub fn cuboid(half: vec3) -> Cuboid {
 }
 
 impl Surface for Cuboid {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     /// Outside an edge or corner (at least two components of `q` positive), the Euclidean distance
     /// to it; on every face and throughout the interior (at most one component positive), simply the
@@ -2842,7 +2151,7 @@ impl Surface for Cuboid {
     }
 
     fn bound(self) -> Bound {
-        Bound { centre: vec3(), radius: length(self.half), slope: 1.0 }
+        Bound { lo: -self.half, hi: self.half, ..Bound::round(vec3(), length(self.half), 1.0) }
     }
 
     /// Exact.
@@ -2850,9 +2159,6 @@ impl Surface for Cuboid {
         1.0
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        Some(state_hash(self))
-    }
 }
 
 /// Everything on the negative side of a plane: `dot(p, normal) < offset`. The distance is
@@ -2873,10 +2179,6 @@ pub fn half_space(normal: vec3, offset: f32) -> HalfSpace {
 }
 
 impl Surface for HalfSpace {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     fn distance(self, p: vec3) -> f32 {
         dot(p, self.normal) - self.offset
@@ -2979,11 +2281,6 @@ fn pair_parts<A: Surface, B: Surface>(a: A, b: B) -> u32 {
 fn pair_part_distance<A: Surface, B: Surface>(a: A, b: B, p: vec3, i: u32) -> f32 {
     let n = a.parts()
     if i < n { a.part_distance(p, i) } else { b.part_distance(p, i - n) }
-}
-
-fn pair_part_state<A: Surface, B: Surface>(a: A, b: B, i: u32, h: mut Hasher) -> bool {
-    let n = a.parts()
-    if i < n { a.part_state(i, mut h) } else { b.part_state(i - n, mut h) }
 }
 
 fn pair_part_bound<A: Surface, B: Surface>(a: A, b: B, i: u32) -> Bound {
@@ -3157,11 +2454,6 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
         pair_slope(self.a, self.b, over, at, to, live, first, 0.0)
     }
 
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        
-        pair_part_state(self.a, self.b, i, mut h)
-    }
-
     fn part_bound(self, i: u32) -> Bound {
         pair_part_bound(self.a, self.b, i)
     }
@@ -3242,9 +2534,6 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        pair_shape_hash(1, self.a, self.b, 0.0)
-    }
 }
 
 /// Two surfaces joined by a rounded seam: `a.smooth_union(b, k)`.
@@ -3266,11 +2555,6 @@ impl<A: Surface, B: Surface> Surface for SmoothUnion<A, B> {
         first: u32,
     ) -> SlopeBox {
         pair_slope(self.a, self.b, over, at, to, live, first, self.k)
-    }
-
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        h.write_u32(canonical_bits(self.k))
-        pair_part_state(self.a, self.b, i, mut h)
     }
 
     /// Its operand's part's bound lowered by how far the seam lets it reach (`smooth_reach`).
@@ -3360,9 +2644,6 @@ impl<A: Surface, B: Surface> Surface for SmoothUnion<A, B> {
         max(self.a.lipschitz(scope), self.b.lipschitz(scope))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        pair_shape_hash(2, self.a, self.b, self.k)
-    }
 }
 
 /// The parts of a fixed array of surfaces of one type, joined (§20): `legs.union()`,
@@ -3396,19 +2677,6 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
         first: u32,
     ) -> SlopeBox {
         array_slope(self.parts, over, at, to, live, first, 0.0)
-    }
-
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        
-        var first: u32 = 0
-        for j in 0..N {
-            let n = self.parts[j].parts()
-            if i < first + n {
-                return self.parts[j].part_state(i - first, mut h)
-            }
-            first += n
-        }
-        false
     }
 
     fn part_bound(self, i: u32) -> Bound {
@@ -3606,19 +2874,6 @@ impl<S: Surface, const N: u32> Surface for SmoothUnionAll<S, N> {
         first: u32,
     ) -> SlopeBox {
         array_slope(self.parts, over, at, to, live, first, self.k)
-    }
-
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        h.write_u32(canonical_bits(self.k))
-        var first: u32 = 0
-        for j in 0..N {
-            let n = self.parts[j].parts()
-            if i < first + n {
-                return self.parts[j].part_state(i - first, mut h)
-            }
-            first += n
-        }
-        false
     }
 
     /// Its part's bound lowered by how far the fold lets it reach: the fold `F` takes part `j`
@@ -3854,11 +3109,6 @@ impl<A: Surface, B: Surface> Surface for Intersect<A, B> {
         )
     }
 
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        
-        pair_part_state(self.a, self.b, i, mut h)
-    }
-
     fn part_bound(self, i: u32) -> Bound {
         pair_part_bound(self.a, self.b, i)
     }
@@ -3889,7 +3139,7 @@ impl<A: Surface, B: Surface> Surface for Intersect<A, B> {
     fn bound(self) -> Bound {
         // Its distance is at least each operand's: the tighter bound holds.
         let (a, b) = (self.a.bound(), self.b.bound())
-        if a.radius <= b.radius { a } else { b }
+        if a.radius <= b.radius { a.within(b.lo, b.hi) } else { b.within(a.lo, a.hi) }
     }
 
     fn filtered(self, p: vec3, footprint: f32) -> f32 {
@@ -3924,20 +3174,12 @@ impl<A: Surface, B: Surface> Surface for Intersect<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        pair_shape_hash(3, self.a, self.b, 0.0)
-    }
 }
 
 /// How a warp takes a point into its surface's own space (`translate`, `rotate`, `scale`), and
 /// its distances back: what each combinator that moves the point does, while the warp passes
 /// every method of the surface on through it, once for all of them.
 pub trait PointMap: Copy + GpuData {
-    /// Writes what the map is made of into `h`, and says whether it can (`Surface::part_state`):
-    /// a map std doesn't know can't.
-    fn map_state(self, h: mut Hasher) -> bool {
-        false
-    }
 
     /// `p` in the surface's own space.
     fn local(self, p: vec3) -> vec3
@@ -3965,10 +3207,16 @@ pub trait PointMap: Copy + GpuData {
     /// surface's own space (`Surface::interval_near`). Every map states it.
     fn box_in(self, b: Box3) -> Box3
 
-    /// If this map is an orientation-preserving rigid similarity (`s > 0`), its local-to-world
-    /// matrix; `None` otherwise.
-    fn rigid(self) -> Option<Rigid> {
+    /// Where the map places its surface, if it is a turn or a move (`Surface::placement`):
+    /// `None` for any other map (a scale is the surface's own size, not where it stands).
+    fn placement(self) -> Option<Placement> {
         None
+    }
+
+    /// The same map placing nothing (`Surface::unplaced`): a turn or a move set to none; any
+    /// other map as it is.
+    fn unplaced(self) -> Self {
+        self
     }
 
     /// Where the maps above take a box, to first order (`MapBox`), with this map after them:
@@ -3990,7 +3238,6 @@ pub struct Warp<S, M>: Copy + GpuData + Eq + StateHash {
 }
 
 impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
-    const MAY_SKIN: bool = S::MAY_SKIN
 
     /// Its surface's enclosure through its map too (`PointMap::through`), as a distance in
     /// this space (`PointMap::slope_out`).
@@ -4006,10 +3253,6 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
         map.slope_out(
             self.inner.slope_box(over, |q: vec3| map.local(at(q)), map.through(to), live, first),
         )
-    }
-
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.map.map_state(mut h) && self.inner.part_state(i, mut h)
     }
 
     fn part_bound(self, i: u32) -> Bound {
@@ -4102,65 +3345,22 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
         self.inner.lipschitz(self.map.length_in(near))
     }
 
-    fn rigid_frame(self) -> Rigid {
-        match self.map.rigid() {
-            Some(outer) => outer.compose(self.inner.rigid_frame()),
-            None => Rigid::identity(),
+    /// Its map's placement and its surface's under it, where its map is a turn or a move.
+    fn placement(self) -> Placement {
+        match self.map.placement() {
+            Some(outer) => outer.after(self.inner.placement()),
+            None => Placement::identity(),
         }
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        match self.map.rigid() {
-            Some(_) => self.inner.rigid_shape_hash(),
-            None => None,
+    /// Its map and its surface placing nothing, where its map is a turn or a move.
+    fn unplaced(self) -> Warp<S, M> {
+        match self.map.placement() {
+            Some(_) => Warp { inner: self.inner.unplaced(), map: self.map.unplaced() },
+            None => self,
         }
     }
 
-    fn skin_shape_hash(self) -> Option<u64> {
-        match self.map.rigid() {
-            Some(_) => self.inner.skin_shape_hash(),
-            None => None,
-        }
-    }
-
-    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
-        self.inner.rest_distance_live(p, live)
-    }
-
-    fn rest_pruned<F: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: F,
-        stretch: f32,
-        live: Live,
-        first: u32,
-    ) -> Pruned {
-        self.inner.rest_pruned(over, at, stretch, live, first)
-    }
-
-    fn rest_bound(self) -> Bound {
-        self.inner.rest_bound()
-    }
-
-    fn rest_interval_near(self, b: Box3) -> Interval {
-        self.inner.rest_interval_near(b)
-    }
-
-    fn rest_skin_weights(self, p: vec3) -> vec2u {
-        self.inner.rest_skin_weights(p)
-    }
-
-    fn skin_bone_count(self) -> u32 {
-        self.inner.skin_bone_count()
-    }
-
-    fn skin_bone(self, i: u32) -> DualQuat {
-        self.inner.skin_bone(i)
-    }
-
-    fn posed_local_distance(self, p: vec3) -> f32 {
-        self.inner.posed_local_distance(p)
-    }
 }
 
 /// A surface moved by `by`: `s.translate(by)`.
@@ -4174,15 +3374,21 @@ pub type Rotate<S> = Warp<S, Turn>
 pub type Scale<S> = Warp<S, Size>
 
 /// Moved by `by`.
-pub struct Shift: Copy + GpuData + Eq + StateHash {
+pub struct Shift: Copy + GpuData + Eq {
     pub by: vec3,
 }
 
-impl PointMap for Shift {
-    fn map_state(self, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
+/// A move of nothing is no move: it writes nothing, so a surface under it has the state it has
+/// alone (what tells two things placed apart that they are one: `Surface::unplaced`).
+impl StateHash for Shift {
+    fn state_hash(self, h: mut Hasher) {
+        if self.by.x != 0.0 || self.by.y != 0.0 || self.by.z != 0.0 {
+            self.by.state_hash(mut h)
+        }
     }
+}
+
+impl PointMap for Shift {
 
     fn local(self, p: vec3) -> vec3 {
         p - self.by
@@ -4197,8 +3403,12 @@ impl PointMap for Shift {
         Box3 { lo: self.local(b.lo), hi: self.local(b.hi) }
     }
 
-    fn rigid(self) -> Option<Rigid> {
-        Some(Rigid::translation(self.by))
+    fn placement(self) -> Option<Placement> {
+        Some(Placement { turn: Quat::identity(), at: self.by })
+    }
+
+    fn unplaced(self) -> Shift {
+        Shift { by: vec3(0.0) }
     }
 
     fn through(self, to: MapBox) -> MapBox {
@@ -4207,15 +3417,22 @@ impl PointMap for Shift {
 }
 
 /// Turned about the origin: `to_local` takes a point into the surface's own space.
-pub struct Turn: Copy + GpuData + Eq + StateHash {
+pub struct Turn: Copy + GpuData + Eq {
     pub to_local: mat3,
 }
 
-impl PointMap for Turn {
-    fn map_state(self, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
+/// A turn of nothing is no turn: it writes nothing (as `Shift`'s).
+impl StateHash for Turn {
+    fn state_hash(self, h: mut Hasher) {
+        let m = self.to_local
+        let none = m[0].x == 1.0 && m[0].y == 0.0 && m[0].z == 0.0 && m[1].x == 0.0 && m[1].y == 1.0 && m[1].z == 0.0 && m[2].x == 0.0 && m[2].y == 0.0 && m[2].z == 1.0
+        if !none {
+            m.state_hash(mut h)
+        }
     }
+}
+
+impl PointMap for Turn {
 
     /// Column by column, as a derived interval needs (it has no matrix arithmetic).
     fn local(self, p: vec3) -> vec3 {
@@ -4226,8 +3443,9 @@ impl PointMap for Turn {
     /// Its centre turned back: `to_local` is a rotation, so its inverse is its transpose, and
     /// the radius and slope stay.
     fn bound(self, b: Bound) -> Bound {
+        // (The inverse of `to_local` is its transpose: its rows are the turn's columns.)
         let m = self.to_local
-        Bound { centre: vec3(dot(m[0], b.centre), dot(m[1], b.centre), dot(m[2], b.centre)), ..b }
+        b.through(vec3(m[0].x, m[1].x, m[2].x), vec3(m[0].y, m[1].y, m[2].y), vec3(m[0].z, m[1].z, m[2].z), vec3(0.0))
     }
 
     /// Its centre turned, its half-widths by the turn's entries' sizes, widened by the rounding
@@ -4245,8 +3463,13 @@ impl PointMap for Turn {
         Box3 { lo: c - w - e, hi: c + w + e }
     }
 
-    fn rigid(self) -> Option<Rigid> {
-        Some(Rigid::rotation(self.to_local))
+    /// (`to_local` is the turn's inverse.)
+    fn placement(self) -> Option<Placement> {
+        Some(Placement { turn: Quat::from_mat3(self.to_local).inverse(), at: vec3(0.0) })
+    }
+
+    fn unplaced(self) -> Turn {
+        Turn { to_local: mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)) }
     }
 
     /// `local`'s rows: its columns' components.
@@ -4267,10 +3490,6 @@ pub struct Size: Copy + GpuData + Eq + StateHash {
 }
 
 impl PointMap for Size {
-    fn map_state(self, h: mut Hasher) -> bool {
-        self.state_hash(mut h)
-        true
-    }
 
     fn local(self, p: vec3) -> vec3 {
         p / self.by
@@ -4293,21 +3512,13 @@ impl PointMap for Size {
         if b.radius >= 1.0e30 {
             return UNBOUNDED
         }
-        Bound { centre: b.centre * self.by, radius: b.radius * abs(self.by), slope: b.slope }
+        b.sized(self.by)
     }
 
     /// Divided by the factor: its corners' images, ordered (a negative factor swaps them).
     fn box_in(self, b: Box3) -> Box3 {
         let (u, v) = (self.local(b.lo), self.local(b.hi))
         Box3 { lo: min(u, v), hi: max(u, v) }
-    }
-
-    fn rigid(self) -> Option<Rigid> {
-        if self.by > 0.0 {
-            Some(Rigid::uniform_scale(self.by))
-        } else {
-            None
-        }
     }
 
     fn through(self, to: MapBox) -> MapBox {
@@ -4335,10 +3546,6 @@ impl<S, N: Noise> Displace<S, N> {
 }
 
 impl<S: Surface, N: Noise> Surface for Displace<S, N> {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        h.write_u32(canonical_bits(self.amp))
-        self.noise.noise_state(mut h) && self.inner.part_state(i, mut h)
-    }
 
     fn part_bound(self, i: u32) -> Bound {
         self.inner.part_bound(i).lowered(self.reach())
@@ -4532,11 +3739,6 @@ impl<A: Surface, B: Surface> Surface for SmoothSubtract<A, B> {
         )
     }
 
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        h.write_u32(canonical_bits(self.k))
-        pair_part_state(self.a, self.b, i, mut h)
-    }
-
     /// Its operand's part's bound lowered by how far the seam lets it reach (`smooth_reach`).
     fn part_bound(self, i: u32) -> Bound {
         pair_part_bound(self.a, self.b, i).lowered(smooth_reach(self.k))
@@ -4611,9 +3813,6 @@ impl<A: Surface, B: Surface> Surface for SmoothSubtract<A, B> {
         max(self.a.lipschitz(scope), self.b.lipschitz(scope))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        pair_shape_hash(4, self.a, self.b, self.k)
-    }
 }
 
 /// What two surfaces hold in common, rounded: `a.smooth_intersect(b, k)`.
@@ -4638,11 +3837,6 @@ impl<A: Surface, B: Surface> Surface for SmoothIntersect<A, B> {
             self.b.slope_box(over, at, to, ALL_LIVE, 0),
             self.k,
         )
-    }
-
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        h.write_u32(canonical_bits(self.k))
-        pair_part_state(self.a, self.b, i, mut h)
     }
 
     /// Its operand's part's bound lowered by how far the seam lets it reach (`smooth_reach`).
@@ -4679,7 +3873,7 @@ impl<A: Surface, B: Surface> Surface for SmoothIntersect<A, B> {
     /// The tighter operand's: the smooth maximum is at least each distance.
     fn bound(self) -> Bound {
         let (a, b) = (self.a.bound(), self.b.bound())
-        if a.radius <= b.radius { a } else { b }
+        if a.radius <= b.radius { a.within(b.lo, b.hi) } else { b.within(a.lo, a.hi) }
     }
 
     fn filtered(self, p: vec3, footprint: f32) -> f32 {
@@ -4715,9 +3909,6 @@ impl<A: Surface, B: Surface> Surface for SmoothIntersect<A, B> {
         max(self.a.lipschitz(scope), self.b.lipschitz(scope))
     }
 
-    fn rigid_shape_hash(self) -> Option<u64> {
-        pair_shape_hash(5, self.a, self.b, self.k)
-    }
 }
 
 /// A surface and its mirror image in x = 0: `s.mirror_x()`.
@@ -4728,11 +3919,6 @@ pub struct Mirror<S>: Copy + GpuData + Eq + StateHash {
 /// `p` reflected into x ≥ 0, where a mirrored surface is written.
 fn mirrored(p: vec3) -> vec3 {
     vec3(abs(p.x), p.y, p.z)
-}
-
-/// A point's image in x = 0.
-fn mirrored_centre(c: vec3) -> vec3 {
-    vec3(-c.x, c.y, c.z)
 }
 
 impl<S: Surface> Surface for Mirror<S> {
@@ -4755,13 +3941,9 @@ impl<S: Surface> Surface for Mirror<S> {
         )
     }
 
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.inner.part_state(i, mut h)
-    }
-
     fn part_bound(self, i: u32) -> Bound {
         let b = self.inner.part_bound(i)
-        b.and(Bound { centre: mirrored_centre(b.centre), ..b })
+        b.and(b.through(vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0)))
     }
 
     /// Its surface's own over the box mirrored into x >= 0, within its own
@@ -4786,7 +3968,7 @@ impl<S: Surface> Surface for Mirror<S> {
     /// The surface's bound and its image's, joined.
     fn bound(self) -> Bound {
         let b = self.inner.bound()
-        b.and(Bound { centre: mirrored_centre(b.centre), ..b })
+        b.and(b.through(vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0)))
     }
 
     fn filtered(self, p: vec3, footprint: f32) -> f32 {
@@ -4846,6 +4028,14 @@ pub struct Named<S>: Copy + GpuData + Eq + StateHash {
 }
 
 impl<S: Surface> Surface for Named<S> {
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> Named<S> {
+        Named { inner: self.inner.unplaced(), name: self.name }
+    }
+
     /// Its surface's. It is one part and asks all of its surface.
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -4856,10 +4046,6 @@ impl<S: Surface> Surface for Named<S> {
         first: u32,
     ) -> SlopeBox {
         self.inner.slope_box(over, at, to, ALL_LIVE, 0)
-    }
-
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.inner.part_state(i, mut h)
     }
 
     fn part_bound(self, i: u32) -> Bound {
@@ -5156,11 +4342,6 @@ pub struct ToBound<S>: Copy + GpuData + Eq + StateHash {
 }
 
 impl<S: Surface> Surface for ToBound<S> {
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        h.write_u32(canonical_bits(self.near))
-        h.write_u32(canonical_bits(self.scale))
-        self.inner.part_state(i, mut h)
-    }
 
     fn distance(self, p: vec3) -> f32 {
         clamp(self.inner.distance(p), -self.near, self.near) * self.scale
@@ -5482,23 +4663,6 @@ pub trait Field<C>: Surface {
         (self.distance(p), self.channels(p))
     }
 
-    /// True when `channels(p)` is independent of `p` (e.g. `With<S, C>` or a rigid warp of one).
-    fn has_constant_channels(self) -> bool {
-        false
-    }
-
-    /// True when `channels(p)` depends only on local coordinates in `rigid_frame()`'s local space
-    /// and is completely determined by `rigid_shape_hash()`.
-    fn has_local_channels(self) -> bool {
-        false
-    }
-
-    /// Evaluates channels at rest-pose local point `p` for skinned fields (falling back to
-    /// `channels(p)` for non-skinned fields).
-    fn rest_channels(self, p: vec3) -> C {
-        self.channels(p)
-    }
-
     /// Build-time proven static facts about this field (Lipschitz bound, transmission, emission,
     /// coat, subsurface, micro-detail, bump). Override to return a `const` witness so the compiler
     /// erases dead branches and verifiers at build time.
@@ -5506,45 +4670,6 @@ pub trait Field<C>: Surface {
         FieldFacts::unknown()
     }
 
-    /// True when this field overrides `kept` / `channels_kept` so the mesher should run
-    /// `keep_verts` and the visibility resolve should shade via `channels_kept`; false by default
-    /// so fields without per-vertex kept data pay zero memory, dispatch, or register overhead.
-    fn uses_kept(self) -> bool {
-        false
-    }
-
-    /// What the field keeps at a point `p` of its surface where the engine makes a mesh of it,
-    /// `part` being the part there (`part_at`): four numbers in [0, 1] that change slowly across
-    /// the surface (how worn a point is, how deep a cut, from the shape that made it), worked out
-    /// once, at each vertex, and blended across each triangle, so a pixel need not work them out
-    /// again (`channels_kept`). None by default.
-    fn kept(self, p: vec3, part: u32) -> vec4 {
-        vec4(0.0)
-    }
-
-    /// The channels at `p`, `part` being the part it is on (as the mesh keeps it, the part at the
-    /// triangle's first vertex) and `kept` what `kept` gave there, blended: what a pixel asks. A
-    /// union asks only the part, not every part; a field that keeps what it would otherwise work
-    /// out again at every pixel answers from it. By default, `channels(p)`.
-    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.channels(p)
-    }
-
-    /// Like `channels_kept`, when `kept` was evaluated at the exact point `p` (via `kept_at(p)`)
-    /// rather than interpolated from coarse triangle vertices, so a field can evaluate its
-    /// material directly without re-evaluating per-pixel geometric detail motifs already captured
-    /// in `kept`. Defaults to `channels_kept`.
-    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.channels_kept(p, part, kept)
-    }
-
-    /// The distance at `p`, the part there (`part_at`) and what the field keeps there (`kept`),
-    /// from one evaluation where a field can give them so: what the engine asks of each vertex
-    /// of its mesh.
-    fn kept_at(self, p: vec3) -> (f32, u32, vec4) {
-        let (d, i) = self.part_at(p)
-        (d, i, self.kept(p, i))
-    }
 }
 
 /// How channels mix where surfaces blend. A channel struct declares it and gets it field by
@@ -5643,7 +4768,15 @@ pub struct With<S, C>: Copy + GpuData + Eq + StateHash {
 }
 
 impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
-    const MAY_SKIN: bool = S::MAY_SKIN
+    /// Its surface's: its channels are the same at every point, so they go with it.
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> With<S, C> {
+        With { inner: self.inner.unplaced(), value: self.value }
+    }
+
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -5654,12 +4787,6 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         first: u32,
     ) -> SlopeBox {
         self.inner.slope_box(over, at, to, live, first)
-    }
-
-    /// The material isn't hashed: where only it changes, every part's state is the same and
-    /// the whole field's hash, which moved, rebuilds the batch.
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.inner.part_state(i, mut h)
     }
 
     fn part_bound(self, i: u32) -> Bound {
@@ -5725,56 +4852,6 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         self.inner.interval_near(b)
     }
 
-    fn rigid_frame(self) -> Rigid {
-        self.inner.rigid_frame()
-    }
-
-    fn rigid_shape_hash(self) -> Option<u64> {
-        self.inner.rigid_shape_hash()
-    }
-
-    fn skin_shape_hash(self) -> Option<u64> {
-        self.inner.skin_shape_hash()
-    }
-
-    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
-        self.inner.rest_distance_live(p, live)
-    }
-
-    fn rest_pruned<F: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: F,
-        stretch: f32,
-        live: Live,
-        first: u32,
-    ) -> Pruned {
-        self.inner.rest_pruned(over, at, stretch, live, first)
-    }
-
-    fn rest_bound(self) -> Bound {
-        self.inner.rest_bound()
-    }
-
-    fn rest_interval_near(self, b: Box3) -> Interval {
-        self.inner.rest_interval_near(b)
-    }
-
-    fn rest_skin_weights(self, p: vec3) -> vec2u {
-        self.inner.rest_skin_weights(p)
-    }
-
-    fn skin_bone_count(self) -> u32 {
-        self.inner.skin_bone_count()
-    }
-
-    fn skin_bone(self, i: u32) -> DualQuat {
-        self.inner.skin_bone(i)
-    }
-
-    fn posed_local_distance(self, p: vec3) -> f32 {
-        self.inner.posed_local_distance(p)
-    }
 }
 
 impl<S: Surface, C: Copy + GpuData> Field<C> for With<S, C> {
@@ -5786,13 +4863,6 @@ impl<S: Surface, C: Copy + GpuData> Field<C> for With<S, C> {
         (self.inner.distance(p), self.value)
     }
 
-    fn has_constant_channels(self) -> bool {
-        true
-    }
-
-    fn rest_channels(self, p: vec3) -> C {
-        self.value
-    }
 }
 
 /// A surface whose channels a function computes at each point: `.with_at(...)`.
@@ -5802,7 +4872,6 @@ pub struct WithAt<S, F>: Copy + GpuData + Eq + StateHash {
 }
 
 impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
-    const MAY_SKIN: bool = S::MAY_SKIN
 
     fn slope_box<G: Copy + fn(vec3) -> vec3>(
         self,
@@ -5821,12 +4890,6 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
 
     fn distance_within(self, p: vec3, most: f32) -> f32 {
         self.inner.distance_within(p, most)
-    }
-
-    /// Its surface's: a skinned surface's rest pose (`skin_shape_hash`, the `rest_` asks, all
-    /// passed on) is in this frame's local space, and is drawn moved by it.
-    fn rigid_frame(self) -> Rigid {
-        self.inner.rigid_frame()
     }
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
@@ -5880,48 +4943,6 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
         self.inner.interval_near(b)
     }
 
-    fn skin_shape_hash(self) -> Option<u64> {
-        self.inner.skin_shape_hash()
-    }
-
-    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
-        self.inner.rest_distance_live(p, live)
-    }
-
-    fn rest_pruned<G: Copy + fn(vec3) -> vec3>(
-        self,
-        over: Box3,
-        at: G,
-        stretch: f32,
-        live: Live,
-        first: u32,
-    ) -> Pruned {
-        self.inner.rest_pruned(over, at, stretch, live, first)
-    }
-
-    fn rest_bound(self) -> Bound {
-        self.inner.rest_bound()
-    }
-
-    fn rest_interval_near(self, b: Box3) -> Interval {
-        self.inner.rest_interval_near(b)
-    }
-
-    fn rest_skin_weights(self, p: vec3) -> vec2u {
-        self.inner.rest_skin_weights(p)
-    }
-
-    fn skin_bone_count(self) -> u32 {
-        self.inner.skin_bone_count()
-    }
-
-    fn skin_bone(self, i: u32) -> DualQuat {
-        self.inner.skin_bone(i)
-    }
-
-    fn posed_local_distance(self, p: vec3) -> f32 {
-        self.inner.posed_local_distance(p)
-    }
 }
 
 impl<S: Surface, C, F: Copy + GpuData + fn(vec3) -> C> Field<C> for WithAt<S, F> {
@@ -5929,9 +4950,6 @@ impl<S: Surface, C, F: Copy + GpuData + fn(vec3) -> C> Field<C> for WithAt<S, F>
         (self.at)(p)
     }
 
-    fn rest_channels(self, p: vec3) -> C {
-        (self.at)(p)
-    }
 }
 
 /// How much of `b` a smooth union of distances `a` and `b` takes, from 0 to 1: the weight
@@ -5966,34 +4984,6 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
         self.distance_and_channels(p).1
     }
 
-    /// The part's own operand's.
-    fn kept(self, p: vec3, part: u32) -> vec4 {
-        let n = self.a.parts()
-        if part < n { self.a.kept(p, part) } else { self.b.kept(p, part - n) }
-    }
-
-    /// The part's own operand's, the other not asked.
-    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
-        let n = self.a.parts()
-        if part < n { self.a.channels_kept(p, part, kept) } else {
-            self.b.channels_kept(p, part - n, kept)
-        }
-    }
-
-    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
-        let n = self.a.parts()
-        if part < n { self.a.channels_kept_exact(p, part, kept) } else {
-            self.b.channels_kept_exact(p, part - n, kept)
-        }
-    }
-
-    /// The nearer operand's; a tie takes `a`'s.
-    fn kept_at(self, p: vec3) -> (f32, u32, vec4) {
-        let (da, ia, ka) = self.a.kept_at(p)
-        let (db, ib, kb) = self.b.kept_at(p)
-        if da <= db { (da, ia, ka) } else { (db, self.a.parts() + ib, kb) }
-    }
-
     /// The nearer part's channels; a tie takes `a`'s.
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (da, ca) = self.a.distance_and_channels(p)
@@ -6005,9 +4995,6 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
         self.a.field_facts().join(self.b.field_facts())
     }
 
-    fn uses_kept(self) -> bool {
-        self.a.uses_kept() || self.b.uses_kept()
-    }
 }
 
 impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothUnion<A, B> {
@@ -6050,47 +5037,15 @@ impl<C, S: Field<C>, M: PointMap> Field<C> for Warp<S, M> {
         self.inner.channels(self.map.local(p))
     }
 
-    fn kept(self, p: vec3, part: u32) -> vec4 {
-        self.inner.kept(self.map.local(p), part)
-    }
-
-    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.inner.channels_kept(self.map.local(p), part, kept)
-    }
-
-    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.inner.channels_kept_exact(self.map.local(p), part, kept)
-    }
-
-    fn kept_at(self, p: vec3) -> (f32, u32, vec4) {
-        let (d, i, k) = self.inner.kept_at(self.map.local(p))
-        (self.map.distance_out(d), i, k)
-    }
-
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (d, c) = self.inner.distance_and_channels(self.map.local(p))
         (self.map.distance_out(d), c)
-    }
-
-    fn has_constant_channels(self) -> bool {
-        self.inner.has_constant_channels()
-    }
-
-    fn has_local_channels(self) -> bool {
-        self.inner.has_local_channels()
-    }
-
-    fn rest_channels(self, p: vec3) -> C {
-        self.inner.rest_channels(p)
     }
 
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
     }
 
-    fn uses_kept(self) -> bool {
-        self.inner.uses_kept()
-    }
 }
 
 impl<C, S: Field<C>, N: Noise> Field<C> for Displace<S, N> {
@@ -6121,60 +5076,9 @@ impl<C, S: Field<C>, N: Noise> Field<C> for Displace<S, N> {
 /// The nearest part's channels; a tie takes the earlier part's, as `a.union(b)` does. A union
 /// of no parts has no channels: asking for them indexes past the end (§11).
 impl<C: Blend, S: Field<C>, const N: u32> Field<C> for UnionAll<S, N> {
-    fn uses_kept(self) -> bool {
-        if N == 0 {
-            return false
-        }
-        self.parts[0].uses_kept()
-    }
 
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
-    }
-
-    /// The part's own element's, its parts numbered after the elements' before it.
-    fn kept(self, p: vec3, part: u32) -> vec4 {
-        var first: u32 = 0
-        var k = vec4(0.0)
-        for i in 0..N {
-            let n = self.parts[i].parts()
-            if part >= first && part < first + n {
-                k = self.parts[i].kept(p, part - first)
-            }
-            first += n
-        }
-        k
-    }
-
-    /// The part's own element's, no other asked.
-    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
-        var first: u32 = 0
-        var at: u32 = 0
-        var local: u32 = 0
-        for i in 0..N {
-            let n = self.parts[i].parts()
-            if part >= first && part < first + n {
-                at = i
-                local = part - first
-            }
-            first += n
-        }
-        self.parts[at].channels_kept(p, local, kept)
-    }
-
-    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
-        var first: u32 = 0
-        var at: u32 = 0
-        var local: u32 = 0
-        for i in 0..N {
-            let n = self.parts[i].parts()
-            if part >= first && part < first + n {
-                at = i
-                local = part - first
-            }
-            first += n
-        }
-        self.parts[at].channels_kept_exact(p, local, kept)
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
@@ -6281,25 +5185,9 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothIntersect<A, B> {
 }
 
 impl<C, S: Field<C>> Field<C> for Mirror<S> {
-    fn uses_kept(self) -> bool {
-        self.inner.uses_kept()
-    }
 
     fn channels(self, p: vec3) -> C {
         self.inner.channels(mirrored(p))
-    }
-
-    /// A part as written or its image (`parts`): the part's own, at the point mirrored.
-    fn kept(self, p: vec3, part: u32) -> vec4 {
-        self.inner.kept(mirrored(p), part % self.inner.parts())
-    }
-
-    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.inner.channels_kept(mirrored(p), part % self.inner.parts(), kept)
-    }
-
-    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.inner.channels_kept_exact(mirrored(p), part % self.inner.parts(), kept)
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
@@ -6312,29 +5200,8 @@ impl<C, S: Field<C>> Field<C> for Mirror<S> {
 }
 
 impl<C, S: Field<C>> Field<C> for Named<S> {
-    fn uses_kept(self) -> bool {
-        self.inner.parts() == 1 && self.inner.uses_kept()
-    }
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
-    }
-
-    /// Its inner field's, where that is one part; one named part of several parts can't say which
-    /// of them a point is on, so it keeps nothing and a pixel asks the whole.
-    fn kept(self, p: vec3, part: u32) -> vec4 {
-        if self.inner.parts() == 1 { self.inner.kept(p, 0) } else { vec4(0.0) }
-    }
-
-    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
-        if self.inner.parts() == 1 { self.inner.channels_kept(p, 0, kept) } else {
-            self.inner.channels(p)
-        }
-    }
-
-    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
-        if self.inner.parts() == 1 { self.inner.channels_kept_exact(p, 0, kept) } else {
-            self.inner.channels(p)
-        }
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
@@ -6362,8 +5229,15 @@ pub fn held<S: Surface>(inner: S) -> Held<S> {
 }
 
 impl<S: Surface> Surface for Held<S> {
-    const MAY_SKIN: bool = S::MAY_SKIN
-    const DEFORMED: bool = S::DEFORMED
+    /// Its surface's, its kept bound placed back with it.
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> Held<S> {
+        held(self.inner.unplaced())
+    }
+
 
     /// Past `most` by its kept bound, that bound; else its surface's, within `most`.
     fn distance_within(self, p: vec3, most: f32) -> f32 {
@@ -6406,10 +5280,6 @@ impl<S: Surface> Surface for Held<S> {
         self.inner.part_distance(p, i)
     }
 
-    fn part_state(self, i: u32, h: mut Hasher) -> bool {
-        self.inner.part_state(i, mut h)
-    }
-
     fn part_bound(self, i: u32) -> Bound {
         self.inner.part_bound(i)
     }
@@ -6434,54 +5304,6 @@ impl<S: Surface> Surface for Held<S> {
         self.inner.slope_box(over, at, to, live, first)
     }
 
-    fn rigid_frame(self) -> Rigid {
-        self.inner.rigid_frame()
-    }
-
-    fn rigid_shape_hash(self) -> Option<u64> {
-        self.inner.rigid_shape_hash()
-    }
-
-    fn skin_shape_hash(self) -> Option<u64> {
-        self.inner.skin_shape_hash()
-    }
-
-    fn rest_distance_live(self, p: vec3, live: Live) -> f32 {
-        self.inner.rest_distance_live(p, live)
-    }
-
-    fn rest_pruned<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, stretch: f32, live: Live, first: u32) -> Pruned {
-        self.inner.rest_pruned(over, at, stretch, live, first)
-    }
-
-    fn rest_bound(self) -> Bound {
-        self.inner.rest_bound()
-    }
-
-    fn rest_interval_near(self, b: Box3) -> Interval {
-        self.inner.rest_interval_near(b)
-    }
-
-    fn rest_skin_weights(self, p: vec3) -> vec2u {
-        self.inner.rest_skin_weights(p)
-    }
-
-    fn skin_bone_count(self) -> u32 {
-        self.inner.skin_bone_count()
-    }
-
-    fn skin_bone(self, i: u32) -> DualQuat {
-        self.inner.skin_bone(i)
-    }
-
-    fn posed_local_distance(self, p: vec3) -> f32 {
-        self.inner.posed_local_distance(p)
-    }
-
-    fn deform(self, p: vec3, n: vec3) -> (vec3, vec3) {
-        self.inner.deform(p, n)
-    }
-
     fn dirty_region(self) -> Option<Box3> {
         self.inner.dirty_region()
     }
@@ -6500,61 +5322,479 @@ impl<C, S: Field<C>> Field<C> for Held<S> {
         self.inner.distance_and_channels(p)
     }
 
-    fn has_constant_channels(self) -> bool {
-        self.inner.has_constant_channels()
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
     }
 
-    fn has_local_channels(self) -> bool {
-        self.inner.has_local_channels()
+}
+
+// ---- matter: what each part of a field physically is ----------------------------------------
+//
+// A field says what each of its parts is (docs/plans/samples-engine.md, the contract of a field):
+// a material (`.of`), or that it is not matter (`.not_matter`). A material is constants with
+// units, the same at every point of its part (a thing of two materials is two parts); how the
+// surface looks is its channels, which may change from point to point. An attribute is in a
+// material only where something reads it, and every attribute must be given: a material that
+// leaves one out does not compile. A kit gives materials with their values and their sources
+// (docs/citations.md), so an author writes no physical number.
+
+/// What a part of a field physically is: constants with units.
+pub struct Material: Copy + GpuData + Eq + StateHash {
+    /// What it is called (for a report).
+    pub name: Text,
+    /// Its mass in a cubic metre (kg/m³): what a thing's mass, centre and inertia are worked out
+    /// from (`engine::matter::mass`).
+    pub density: f32,
+}
+
+/// A field each of whose parts says what it physically is: a material (`Surface::of`), or not
+/// matter (`Surface::not_matter`). Every combinator passes it on: a join's parts are each
+/// what they are, a cut is what it cuts, a move or a turn what it moves.
+pub trait Physical: Surface {
+    /// The materials of its parts into `out`, each once, in the order its parts are written.
+    fn materials(self, out: mut Vec<Material>)
+
+    /// The density (kg/m³) of the part that decides its distance at `p` (the nearest of a join,
+    /// what a cut cuts): 0 where that part is not matter.
+    fn density_near(self, p: vec3) -> f32
+}
+
+/// `m` into `out` where it is not there yet.
+pub fn material_into(out: mut Vec<Material>, m: Material) {
+    var i: u32 = 0
+    while i < u32(out.len()) {
+        if out[i] == m {
+            return
+        }
+        i += 1
+    }
+    out.push(m)
+}
+
+/// The density of `field`'s matter at `p` (kg/m³): its part's material's inside it, 0 outside.
+pub fn density_at<S: Physical>(field: S, p: vec3) -> f32 {
+    if field.distance(p) <= 0.0 { field.density_near(p) } else { 0.0 }
+}
+
+/// A surface made of a material: `s.of(material)`. Its surface and its channels are its inner
+/// surface's.
+pub struct Of<S>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub material: Material,
+}
+
+/// A surface that is not matter: `s.not_matter()`. Its surface and its channels are its inner
+/// surface's.
+pub struct NotMatter<S>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+}
+
+impl<S: Surface> Surface for Of<S> {
+    /// Its surface's: its material is the same at every point, so it goes with it.
+    fn placement(self) -> Placement {
+        self.inner.placement()
     }
 
-    fn rest_channels(self, p: vec3) -> C {
-        self.inner.rest_channels(p)
+    fn unplaced(self) -> Of<S> {
+        Of { inner: self.inner.unplaced(), material: self.material }
+    }
+
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound()
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+}
+
+impl<S: Surface> Surface for NotMatter<S> {
+    /// Its surface's.
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> NotMatter<S> {
+        NotMatter { inner: self.inner.unplaced() }
+    }
+
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound()
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+}
+
+impl<C, S: Field<C>> Field<C> for Of<S> {
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(p)
     }
 
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
     }
+}
 
-    fn uses_kept(self) -> bool {
-        self.inner.uses_kept()
+impl<C, S: Field<C>> Field<C> for NotMatter<S> {
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
     }
 
-    fn kept(self, p: vec3, part: u32) -> vec4 {
-        self.inner.kept(p, part)
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(p)
     }
 
-    fn channels_kept(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.inner.channels_kept(p, part, kept)
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+}
+
+impl<S: Surface> Physical for Of<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        material_into(mut out, self.material)
     }
 
-    fn channels_kept_exact(self, p: vec3, part: u32, kept: vec4) -> C {
-        self.inner.channels_kept_exact(p, part, kept)
+    fn density_near(self, p: vec3) -> f32 {
+        self.material.density
+    }
+}
+
+impl<S: Surface> Physical for NotMatter<S> {
+    fn materials(self, out: mut Vec<Material>) {}
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
+    }
+}
+
+impl<A: Physical, B: Physical> Physical for Union<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+        self.b.materials(mut out)
     }
 
-    fn kept_at(self, p: vec3) -> (f32, u32, vec4) {
-        self.inner.kept_at(p)
+    fn density_near(self, p: vec3) -> f32 {
+        if self.a.distance(p) <= self.b.distance(p) { self.a.density_near(p) } else { self.b.density_near(p) }
+    }
+}
+
+impl<A: Physical, B: Physical> Physical for SmoothUnion<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+        self.b.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        if self.a.distance(p) <= self.b.distance(p) { self.a.density_near(p) } else { self.b.density_near(p) }
+    }
+}
+
+impl<S: Physical, const N: u32> Physical for UnionAll<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        for i in 0..N {
+            self.parts[i].materials(mut out)
+        }
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        var best = 1.0e30
+        var rho = 0.0
+        for i in 0..N {
+            let d = self.parts[i].distance(p)
+            if d < best {
+                best = d
+                rho = self.parts[i].density_near(p)
+            }
+        }
+        rho
+    }
+}
+
+impl<S: Physical, const N: u32> Physical for SmoothUnionAll<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        for i in 0..N {
+            self.parts[i].materials(mut out)
+        }
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        var best = 1.0e30
+        var rho = 0.0
+        for i in 0..N {
+            let d = self.parts[i].distance(p)
+            if d < best {
+                best = d
+                rho = self.parts[i].density_near(p)
+            }
+        }
+        rho
+    }
+}
+
+impl<A: Physical, B: Surface> Physical for Intersect<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.a.density_near(p)
+    }
+}
+
+impl<A: Physical, B: Surface> Physical for SmoothIntersect<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.a.density_near(p)
+    }
+}
+
+impl<A: Physical, B: Surface> Physical for SmoothSubtract<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.a.density_near(p)
+    }
+}
+
+impl<S: Physical, M: PointMap> Physical for Warp<S, M> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(self.map.local(p))
+    }
+}
+
+impl<S: Physical, N: Noise> Physical for Displace<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical> Physical for Mirror<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        let q = mirrored(p)
+        if self.inner.distance(p) <= self.inner.distance(q) { self.inner.density_near(p) } else { self.inner.density_near(q) }
+    }
+}
+
+impl<S: Physical> Physical for Named<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical> Physical for Held<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical, C: Copy + GpuData> Physical for With<S, C> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical, F: Copy + GpuData> Physical for WithAt<S, F> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical + StateHash, D: Deform> Physical for Deformed<S, D> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(self.by.inverse(p))
+    }
+}
+
+impl<S: Physical> Physical for ToBound<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
     }
 }
 
 // ---- tests (the suite runs std's: `std_tests_pass`) --------------------------------------------
-
-@test
-fn dual_quat_matches_rigid_matrix() {
-    let q = Quat::axis_angle(vec3(0.3, 0.8, -0.5), 1.23)
-    let r = q.to_mat3()
-    let t = vec3(1.4, -0.7, 2.2)
-    let m = mat4(vec4(r[0], 0.0), vec4(r[1], 0.0), vec4(r[2], 0.0), vec4(t, 1.0))
-    let s = 0.6
-    let dq = DualQuat::from_mat4_scaled(m, s)
-    let p = vec3(0.4, 1.1, -0.3)
-    let expected = (m * vec4(p, 1.0)).xyz * s
-    let got = dq.apply_point(p * s)
-    assert(length(got - expected) < 0.0001)
-    let n = normalize(vec3(-0.2, 0.9, 0.4))
-    let n_exp = normalize(r * n)
-    assert(length(dq.apply_normal(n) - n_exp) < 0.0001)
-}
 
 @test
 fn a_hit_can_start_inside_the_surface() {
@@ -6896,9 +6136,9 @@ fn a_bound_claiming_more_room_than_the_surface_leaves_is_found() {
     let s = sphere(1.0).translate(vec3(0.5, 0.0, 0.0))
     assert(bound_broken(s, s.bound()).is_none())
     assert(
-        bound_broken(s, Bound { centre: vec3(0.5, 0.0, 0.0), radius: 0.6, slope: 1.0 }).is_some(),
+        bound_broken(s, Bound::round(vec3(0.5, 0.0, 0.0), 0.6, 1.0)).is_some(),
     )
-    assert(bound_broken(s, Bound { centre: vec3(), radius: 1.0, slope: 1.0 }).is_some())
+    assert(bound_broken(s, Bound::round(vec3(), 1.0, 1.0)).is_some())
 }
 
 @test

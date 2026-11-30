@@ -4,8 +4,7 @@
 //! reciprocal for all 2³² inputs, and a division, an add, a subtract and a multiply over a set of
 //! difficult operands and a large random set from a fixed seed. An operation that gives the CPU's
 //! bits for every input (a NaN for a NaN) is a safe operation: a strict function's result made
-//! of safe operations has the same bits on every GPU that passes and on the CPU
-//! (docs/plans/engine-at-build.md, phase 1). One that doesn't is written in software for strict
+//! of safe operations has the same bits on every GPU that passes and on the CPU. One that doesn't is written in software for strict
 //! functions (std::strict).
 //!
 //! Each dispatch is `CHUNK` invocations, far under the 50 ms line on both machines.
