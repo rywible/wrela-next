@@ -428,6 +428,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-29 | `a2` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch res, 600 updates, stopped by a signal | 4.25 |
 | 2026-11-29 | `a3` (L4): the nets measured: the benchmark (128 clips, ACCAD from its markers) from scratch, --arch moe, 600 updates, done | 5.38 |
 | 2026-11-29 | `d1` (L4): distillation probe: f5 (1.55 M) teaches mlp 256,256,256 on the benchmark (128 clips), DAgger, 400 steps, done | 1.07 |
+| 2026-11-29 | `w1` (L4): the whole import with karate, multiact and pushes (4,514 clips, 32.4 h): r5's weights (runs 60.7%), 3000 updates, stopped | 5.32 |
 
 #### A new machine
 

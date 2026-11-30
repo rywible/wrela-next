@@ -610,6 +610,12 @@ def follow(run, args):
             save(run)
             return
         sname = run.get("session")
+        if os.path.exists(os.path.join(run_dir(run["name"]), "stop")):
+            # `colab-run stop` closed the session: the follower ends here, never starting another
+            # (until 2026-11-29 it took the closed session for one lost and started a new one,
+            # billed until it was killed).
+            say("stopped by `colab-run stop`: the follower ends")
+            return
         if not sname:
             if run.get("units_cap") and units(run) >= run["units_cap"]:
                 say(f"the run's cap of {run['units_cap']} units is reached")
@@ -747,10 +753,26 @@ def cmd_follow(args):
     run = load(args.run)
     if run["state"] in ("done", "failed"):
         raise SystemExit(f"colab-run: run {args.run} is {run['state']}")
+    marker = os.path.join(run_dir(args.run), "stop")
+    if os.path.exists(marker):
+        os.remove(marker)
     follow(run, args)
 
 
 def cmd_stop(args):
+    """Stops the run: marks it stopped (`stop` in its folder, which its follower reads before it
+    starts a session), signals its follower and waits for it to close its session, then closes
+    any session left."""
+    d = run_dir(args.run)
+    open(os.path.join(d, "stop"), "w").close()
+    if follower_alive(args.run):
+        with open(os.path.join(d, "follow.pid")) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(120):
+            if not follower_alive(args.run):
+                break
+            time.sleep(1)
     run = load(args.run)
     close_session(run, "stopped by `colab-run stop`")
     run["state"] = "stopped"
