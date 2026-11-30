@@ -1,0 +1,89 @@
+// The judge of light: the engine's picture of a still view held to the reference's
+// (`reference::Reference`, the world lit by brute force), pixel by pixel, as the screen shows
+// each (`picture::screen::encoded`): how many pixels are more than 8/255 apart, and how far apart
+// on the mean. And the reference held to itself (its first half of looks to its second), the
+// judge's floor: what it says of two pictures that differ only by the reference's own noise.
+// With the reference's simple light (the sun by its ray, the sky as if nothing were in its way,
+// nothing bounced: `reference::traced::SIMPLE`) and the engine's light without its probes, it
+// judges the sun's light; with all of the reference's light (`WHOLE`) and the engine's with its
+// probes (`march::probes`), the light that comes from the world round each surface too.
+
+use picture::screen::encoded
+use std::gpu::{Atomics, GlobalId, GpuBuffer, Rgba16Float, Texture, buffer, dispatch, read, write}
+use std::io::{Pending, print}
+
+/// The words of its counts: the pixels; the engine against the reference, its pixels over
+/// 8/255 apart and its 255ths summed; the reference's halves the same.
+const L_PIXELS: u32 = 0
+const L_OVER: u32 = 1
+const L_SUM: u32 = 2
+const L_FLOOR_OVER: u32 = 3
+const L_FLOOR_SUM: u32 = 4
+const L_WORDS: u32 = 5
+
+/// How far apart two colours are as the screen shows them (255ths, the most of a channel).
+fn apart(a: vec4, b: vec4) -> f32 {
+    let d = abs(encoded(a.xyz) - encoded(b.xyz)) * 255.0
+    max(d.x, max(d.y, d.z))
+}
+
+/// Each pixel (`id.xy`, of `w` x `h`): the engine's colour (`engine`) against the reference's
+/// (`whole`), and its first half's against its second's (`first`, `second`).
+@compute(8, 8)
+fn light_apart(w: u32, h: u32, engine: Texture<Rgba16Float>, whole: Texture<Rgba16Float>, first: Texture<Rgba16Float>, second: Texture<Rgba16Float>, counts: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= w || id.y >= h {
+        return
+    }
+    let e = apart(engine.load(id.x, id.y), whole.load(id.x, id.y))
+    let f = apart(first.load(id.x, id.y), second.load(id.x, id.y))
+    let _ = counts.add(i: L_PIXELS, value: 1)
+    let _ = counts.add(i: L_SUM, value: u32(e + 0.5))
+    let _ = counts.add(i: L_FLOOR_SUM, value: u32(f + 0.5))
+    if e > 8.0 {
+        let _ = counts.add(i: L_OVER, value: 1)
+    }
+    if f > 8.0 {
+        let _ = counts.add(i: L_FLOOR_OVER, value: 1)
+    }
+}
+
+/// The judge of light: its counts, and their read.
+pub struct LightJudge {
+    counts: GpuBuffer<u32>,
+    reads: Vec<Pending<u32>>,
+}
+
+pub fn light_judge() -> LightJudge {
+    LightJudge { counts: buffer(L_WORDS), reads: Vec::new() }
+}
+
+impl LightJudge {
+    /// The engine's picture (`engine`) held to the reference's (`whole`, and its halves `first`
+    /// and `second`), said once its counts are back (`said`).
+    pub fn judged(mut self, engine: Texture<Rgba16Float>, whole: Texture<Rgba16Float>, first: Texture<Rgba16Float>, second: Texture<Rgba16Float>) {
+        let w = engine.width()
+        let h = engine.height()
+        write(mut self.counts, 0, [0; L_WORDS])
+        dispatch(light_apart.bind(w: w, h: h, engine: engine, whole: whole, first: first, second: second, counts: mut self.counts), over: (w, h))
+        self.reads.push(read(self.counts.items()))
+    }
+
+    /// Says its counts once they are back (`light judge: ...`), `light` the reference's light
+    /// named.
+    pub fn said(mut self, light: Text) {
+        if self.reads.len() == 0 {
+            return
+        }
+        match self.reads[0].poll() {
+            Some(Ok(c)) => {
+                let n = max(f64(c[L_PIXELS]), 1.0)
+                print(f"light judge: {light}: {c[L_PIXELS]} pixels: the engine against the reference over 8/255 apart {100.0 * f64(c[L_OVER]) / n}%, mean {f64(c[L_SUM]) / n}/255; the reference's halves over 8/255 apart {100.0 * f64(c[L_FLOOR_OVER]) / n}%, mean {f64(c[L_FLOOR_SUM]) / n}/255")
+                self.reads = Vec::new()
+            },
+            Some(Err(_)) => {
+                self.reads = Vec::new()
+            },
+            None => {},
+        }
+    }
+}

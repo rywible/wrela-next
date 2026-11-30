@@ -15,6 +15,10 @@
 // and from the field, and what differs counted.
 
 use judge::flicker::{Flicker, flicker}
+use judge::light::{LightJudge, light_judge}
+use picture::picture::{Picture, picture}
+use reference::reference::{Reference, Truth, reference, truth}
+use reference::traced::SIMPLE
 use march::baked::{Judge, judge}
 use march::grains::{Grains, grains}
 use march::march::{MarchSight, march_sight}
@@ -56,10 +60,20 @@ pub struct Sight {
     made: bool,
     drawn: u32,
     marked: bool,
+    /// The judge of light (`light_judged`): the reference and its pictures (all its looks, and
+    /// each half's), the judge, and whether it has judged.
+    reference: Reference,
+    ref_scratch: Truth,
+    ref_whole: Picture,
+    ref_first: Picture,
+    ref_second: Picture,
+    light_judge: LightJudge,
+    light_made: bool,
+    light_done: bool,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false }
 }
 
 impl Sight {
@@ -87,6 +101,7 @@ impl Sight {
         let v = view(eye, width, height)
         let stored = self.store.seen(eye.at, v.pixel(), BIAS)
         self.march.lights.begun()
+        self.store.lights_placed(mut self.march.lights)
         self.march.size(width, height)
         self.store.boxed(v, BIAS, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which)
         self.store.finished(world, v, self.march.drawn.place, self.march.which, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c)
@@ -107,6 +122,9 @@ impl Sight {
         } else {
             self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place)
         }
+        self.march.lights.cast(stored)
+        self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.count, eye.at)
+        self.truth.lent = Some(self.march.probes.field())
         self.march.only(4)
         self.march.draw(one(stored), sky, look, eye, width, height)
         self.march.only(7)
@@ -152,6 +170,7 @@ impl Sight {
         self.march.beside(false)
         // The frame's lights: each moving thing that gives off light.
         self.march.lights.begun()
+        self.store.lights_placed(mut self.march.lights)
         moving.each(0, mut self.march.lights)
         self.march.only(2)
         let star = sky.sun()
@@ -168,6 +187,7 @@ impl Sight {
         self.march.sun_aside(true)
         self.march.sun_within(true)
         self.march.lights.cast(stored)
+        self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.count, eye.at)
         self.march.only(6)
         self.march.draw_in(moving, medium, sky, look, eye, width, height)
         self.march.sun_within(false)
@@ -233,6 +253,40 @@ impl Sight {
         self.marked = true
     }
 
+    /// As `draw`, with the judge of light (`judge::light`): from the `at`-th frame drawn, the
+    /// reference (`reference::Reference`, `looks` looks a half, `rays` rays over each stop's
+    /// hemisphere, followed through `bounces` stops, by its `light`: `traced::WHOLE`, or
+    /// `SIMPLE`, which the engine's light is held to without its probes) works on the same view;
+    /// once its looks are in, the engine's last picture is held to it, and said.
+    pub fn light_judged<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, at: u32, looks: u32, rays: u32, bounces: u32, light: u32) -> bool {
+        if !self.found(world) {
+            return false
+        }
+        if !self.light_made {
+            self.reference = reference(looks: looks, rays: rays, bounces: bounces, light: light)
+            self.light_made = true
+        }
+        let v = view(eye, width, height)
+        self.march.hold_sky()
+        self.march.unprobed(light == SIMPLE)
+        self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, BIAS, self.march.drawn.place, self.drawn)
+        self.store.said()
+        if self.drawn >= at && !self.light_done {
+            self.reference.work(world, sky, look, eye, width, height)
+            if self.reference.done() {
+                self.reference.picture(0, look, mut self.ref_whole, mut self.ref_scratch)
+                self.reference.picture(1, look, mut self.ref_first, mut self.ref_scratch)
+                self.reference.picture(2, look, mut self.ref_second, mut self.ref_scratch)
+                self.light_judge.judged(self.march.drawn.colour, self.ref_whole.colour, self.ref_first.colour, self.ref_second.colour)
+                self.light_done = true
+            }
+        }
+        self.light_judge.said(if light == SIMPLE { "the sun and the open sky" } else { "all the light" })
+        self.drawn += 1
+        true
+    }
+
     /// As `draw`, with the judge of flicker (`judge::flicker`): from the `from`-th frame drawn to
     /// the `to`-th, each frame also drawn by the marcher from the field, and how much each
     /// picture's pixels change from frame to frame counted; said once the run ends, with the
@@ -270,10 +324,13 @@ impl Sight {
 
     /// The screen's picture: the frame last drawn; from a judged frame on (`judged`), the judge's
     /// marks of what it found (`Judge::marks`: holes red, extras blue, hits over half a pixel off
-    /// yellow, facings over 5 degrees off cyan, colours over 8/255 apart magenta).
+    /// yellow, facings over 5 degrees off cyan, colours over 8/255 apart magenta); once the judge of
+    /// light has judged (`light_judged`), the reference's picture.
     pub fn show(self) {
         if self.marked {
             picture::screen::show(self.judge.marks)
+        } else if self.light_done {
+            picture::screen::show(self.ref_whole.colour)
         } else {
             self.march.show()
         }

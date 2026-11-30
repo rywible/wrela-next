@@ -1,9 +1,11 @@
 // The reference: a world drawn by brute force and nothing
 // clever (`traced`), against which any picture is judged (`judge`). Each pixel is the mean of many
 // looks, each look's ray moved to another place in the pixel (Halton's points, J. H. Halton,
-// Numer. Math. 2, 1960) and lit by its own dice; the mean of the looks' colours (each toned by the
-// look, as the screen would show that ray alone) is what the pixel would show if it saw all of
-// itself.
+// Numer. Math. 2, 1960) and lit by its own dice; the mean of the looks' light (linear), toned by
+// the look once, is what the pixel would show if it saw all of itself: as a camera's sensor
+// gathers the light over a pixel and the picture tones what it gathered. (Toned look by look, a
+// few bright paths among dark ones, as a small glow lights a surface, were squeezed by the tone
+// and the mean came out darker than the light.)
 //
 // The looks are kept in two halves, each with its own points and dice. Each half alone is a
 // reference of half as many looks; the two together are the reference; and how far one half is
@@ -39,16 +41,21 @@ use std::field::{Field, hash_u32}
 use std::gpu::{
     AppendBuffer, DispatchArgs, FragCoord, GpuBuffer, append_buffer, Rgba32Float, Targets2,
     Targets3, Texture, begin_pass, begin_pass2, begin_pass3, buffer, copy, copy_texture, dispatch,
-    draw, label, read, texture,
+    draw, kernel_work, label, limits, read, texture,
 }
 use std::io::Pending
 use std::io::print
 
-/// How many pixels a run of the screen holds (its state's room), how many a dispatch takes, and
-/// how many dispatches a frame sends at the most.
+/// How many pixels a run of the screen holds (its state's room), how many a dispatch takes at the
+/// least (as many more as its world's field's work lets it, `RUN_SHARE`), and how many
+/// dispatches a frame sends at the most.
 pub const REGION: u32 = 65536
-pub const CHUNK: u32 = 128
+pub const CHUNK_LEAST: u32 = 64
 pub const DISPATCHES: u32 = 64
+
+/// The share of the GPU's step (`limits().step_work`: about 50 ms) one dispatch of the paced
+/// reference may be, by its bound.
+const RUN_SHARE: f32 = 0.4
 
 /// Point `i` of the Halton sequence in base `base`: from 0 to 1.
 pub fn halton(i: u32, base: u32) -> f32 {
@@ -135,10 +142,11 @@ pub fn settled(
     }
 }
 
-/// A reference's means as a picture's colour (linear, in half floats, as a picture gives it).
+/// A reference's means (linear light) as a picture's colour, toned by `look` (linear, in half
+/// floats, as a picture gives it).
 @fragment
-pub fn pictured(pixel: FragCoord, mean: Texture<Rgba32Float>) -> vec4 {
-    vec4(mean.load(u32(pixel.position.x), u32(pixel.position.y)).xyz, 1.0)
+pub fn pictured<L: Look>(pixel: FragCoord, mean: Texture<Rgba32Float>, look: L) -> vec4 {
+    vec4(look.tone(Seen { light: mean.load(u32(pixel.position.x), u32(pixel.position.y)).xyz }), 1.0)
 }
 
 /// What the reference says of each pixel, as the judges read it.
@@ -195,6 +203,7 @@ pub struct Reference {
     slice: u32,
     finished: u32,
     dispatches: u32,
+    chunk: u32,
     width: u32,
     height: u32,
     said_bound: bool,
@@ -236,6 +245,7 @@ pub fn reference(
         slice: 0,
         finished: NONE,
         dispatches: 0,
+        chunk: 0,
         width: 1,
         height: 1,
         said_bound: false,
@@ -282,7 +292,7 @@ impl Reference {
         self.found = buffer(REGION * SAID_WORDS)
         self.undone0 = append_buffer(REGION)
         self.undone1 = append_buffer(REGION)
-        self.args = buffer((REGION + CHUNK - 1) / CHUNK)
+        self.args = buffer((REGION + CHUNK_LEAST - 1) / CHUNK_LEAST)
         self.begin()
     }
 
@@ -306,9 +316,10 @@ impl Reference {
         if !self.said_bound {
             self.said_bound = true
             print(
-                f"reference: a dispatch is at most {CHUNK} pixels of {UNITS} steps, each at most {SURFACE_ASKS} asks of matter ({world.count()} things an ask): a lane at most {UNITS * SURFACE_ASKS} asks; a frame at most {DISPATCHES} dispatches",
+                f"reference: a dispatch is at most {self.chunk_of(m, sky, look, middle, width)} pixels of {UNITS} steps, each at most {SURFACE_ASKS} asks of matter ({world.count()} things an ask): a lane at most {UNITS * SURFACE_ASKS} asks; a frame at most {DISPATCHES} dispatches",
             )
         }
+        let chunk = self.chunk_of(m, sky, look, middle, width)
         label("reference")
         var sent: u32 = 0
         while sent < DISPATCHES && !self.done() {
@@ -344,7 +355,7 @@ impl Reference {
             }
             if self.slice == 0 {
                 // A round begun: as many slices as the last count back can need.
-                self.slices = (self.most + CHUNK - 1) / CHUNK
+                self.slices = (self.most + chunk - 1) / chunk
                 if self.slices == 0 {
                     // (Nothing can be left: the count that said so ends the run once heard.)
                     return
@@ -354,7 +365,7 @@ impl Reference {
                     dispatch(
                         sliced.bind(
                             count: self.undone0.count(),
-                            chunk: CHUNK,
+                            chunk: chunk,
                             slices: self.slices,
                             args: mut self.args,
                         ),
@@ -365,7 +376,7 @@ impl Reference {
                     dispatch(
                         sliced.bind(
                             count: self.undone1.count(),
-                            chunk: CHUNK,
+                            chunk: chunk,
                             slices: self.slices,
                             args: mut self.args,
                         ),
@@ -391,13 +402,13 @@ impl Reference {
                         undone: self.undone0.items(),
                         count: self.undone0.count(),
                         k: k,
-                        chunk: CHUNK,
+                        chunk: chunk,
                         state: mut self.state,
                         found: mut self.found,
                         still: mut self.undone1,
                     ),
                     groups: self.args.at(k),
-                    most: CHUNK / 64,
+                    most: chunk / 64,
                 )
             } else {
                 dispatch(
@@ -416,13 +427,13 @@ impl Reference {
                         undone: self.undone1.items(),
                         count: self.undone1.count(),
                         k: k,
-                        chunk: CHUNK,
+                        chunk: chunk,
                         state: mut self.state,
                         found: mut self.found,
                         still: mut self.undone0,
                     ),
                     groups: self.args.at(k),
-                    most: CHUNK / 64,
+                    most: chunk / 64,
                 )
             }
             sent += 1
@@ -446,6 +457,18 @@ impl Reference {
                 f"reference: done: {2 * self.looks} looks of {self.rays} rays and {self.bounces} bounces ({lit_by(self.light)}) at {width}x{height}, in {self.dispatches} dispatches",
             )
         }
+    }
+
+    /// How many pixels a dispatch of the paced reference of `m` takes: as many as its bound (the
+    /// work of a call of `UNITS` steps, each its asks of the field) lets in `RUN_SHARE` of the
+    /// GPU's step, whole groups of 64, `CHUNK_LEAST` to a run's.
+    fn chunk_of<M: Field<Substance>, S: Sky, L: Look>(mut self, m: Matter<M>, sky: S, look: L, middle: View, width: u32) -> u32 {
+        if self.chunk == 0 {
+            let w = kernel_work(paced.bind(m: m, sky: sky, look: look, view: middle, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found, still: mut self.undone1))
+            let n = u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / (f32(w) + 200.0))
+            self.chunk = clamp(n / 64 * 64, CHUNK_LEAST, REGION)
+        }
+        self.chunk
     }
 
     /// The rounds' counts back so far, in order: each bounds the rounds after it, and the first
@@ -517,7 +540,7 @@ impl Reference {
 
     /// What it says of each pixel as a picture (`which` as `settle` takes it): its mean colour,
     /// and its middle rays' places.
-    pub fn picture(self, which: u32, out: mut Picture, scratch: mut Truth) {
+    pub fn picture<L: Look>(self, which: u32, look: L, out: mut Picture, scratch: mut Truth) {
         self.settle(which, mut scratch)
         if out.colour.width() != self.width || out.colour.height() != self.height {
             out.colour = texture(width: self.width, height: self.height)
@@ -525,7 +548,7 @@ impl Reference {
         }
         label("reference pictured")
         let p = begin_pass(mut out.colour)
-        draw(p, cover, pictured.bind(mean: scratch.mean), vertices: 3)
+        draw(p, cover, pictured.bind(mean: scratch.mean, look: look), vertices: 3)
         p.end()
         copy_texture(from: scratch.centre.level(0), to: out.place.level_mut(0))
         out.placed = true

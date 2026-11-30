@@ -24,6 +24,7 @@ use matter::medium::{Medium, NoMedium}
 use matter::sky::{Sky, Sun}
 use matter::substance::Substance
 use march::lights::{Light, Lights, lights, lights_scattered}
+use march::probes::{ProbeField, Probes, probed_along, probes, probes_read}
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
 use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
@@ -653,6 +654,7 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     lights_n: u32,
     light_depth: Texture3d<R32Float>,
     around: [vec4],
+    probes: ProbeField,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -686,9 +688,12 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     if lights_n > 0 {
         e += lights_scattered(s, p, n, to, lights, lights_n, light_depth)
     }
+    // (The sky's light along each way as much as the world round the surface lets it through, and
+    // the world's light along it: the probes round it, `march::probes`.)
+    let read = probes_read(probes, p, n)
     for k in 0..SKY_WAYS {
         let w = sky_way(n, k, turn)
-        e += s.scatters(n, w, to) * sky_along(spec0, spec1, spec2, diff, smp, w) * (PI / f32(SKY_WAYS))
+        e += s.scatters(n, w, to) * probed_along(read, sky_along(spec0, spec1, spec2, diff, smp, w), w) * (PI / f32(SKY_WAYS))
     }
     if D::ACTIVE {
         e = through_medium(medium, v.at, d, at.w, e, star, around[0].xyz, jitter)
@@ -940,7 +945,7 @@ pub struct MarchSight {
     counts: GpuBuffer<u32>,
     reads: Vec<Pending<u32>>,
     /// The sky's light, kept (`march::skylight`).
-    sky: SkyCache,
+    pub sky: SkyCache,
     /// The frame asked to be counted, and how many frames have been drawn.
     asked: bool,
     asked_at: u32,
@@ -952,8 +957,12 @@ pub struct MarchSight {
     /// the compiler's count: what the surface's and the light's passes are banded by.
     surface_work: u32,
     light_work: u32,
-    /// The frame's lights other than the sun (`march::lights`).
+    /// The frame's lights other than the sun (`march::lights`), and the probes of the light from
+    /// the world round each surface (`march::probes`), or another marcher's (`lent`).
     pub lights: Lights,
+    pub probes: Probes,
+    pub lent: Option<ProbeField>,
+    unprobed: bool,
     /// The sky's light about a point, once a frame (`sky_meaned`).
     around: GpuBuffer<vec4>,
 }
@@ -1010,6 +1019,9 @@ pub fn march_sight() -> MarchSight {
         surface_work: 0,
         light_work: 0,
         lights: lights(),
+        probes: probes(),
+        lent: None,
+        unprobed: false,
         around: buffer(1),
     }
 }
@@ -1138,6 +1150,21 @@ impl MarchSight {
     /// is marched no farther than its surface, and where it meets nothing nearer, that stands.
     pub fn beside(mut self, met: bool) {
         self.beside_met = met
+    }
+
+    /// The probes the light reads: another marcher's where it lent them, else its own.
+    fn probed(self) -> ProbeField {
+        let f = match self.lent {
+            Some(f) => f,
+            None => self.probes.field(),
+        }
+        if self.unprobed { ProbeField { on: 0, ..f } } else { f }
+    }
+
+    /// Says whether the light leaves out its probes (`on`): the sky's light as if nothing were in
+    /// its way, and nothing from the world round a surface (as `reference::traced::SIMPLE`).
+    pub fn unprobed(mut self, on: bool) {
+        self.unprobed = on
     }
 
     /// Keeps the sun's rays as the draw before left them aside (another way's, the store's), and
@@ -1403,18 +1430,19 @@ impl MarchSight {
         if D::ACTIVE {
             dispatch(sky_meaned.bind(spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, around: mut self.around), over: 1)
         }
+        let pf = self.probed()
         let lp = begin_pass(mut self.drawn.colour, keep: false)
         if sun_last_a {
             for k in 0..band_count(lb, height) {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items()), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items()), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items()), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         } else {
@@ -1422,12 +1450,12 @@ impl MarchSight {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items()), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items()), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items()), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         }

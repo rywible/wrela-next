@@ -13,6 +13,7 @@
 // at the surface takes each light's shadow from its cube.
 
 use march::baked::Baked
+use matter::matter::{Matter, matter}
 use matter::substance::Substance
 use matter::thermal::luminance
 use matter::world::Things
@@ -21,7 +22,7 @@ use std::hash::StateHash
 use picture::eye::View
 use std::derive::Box3
 use std::field::{Bound, Field, Surface}
-use std::gpu::{GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d}
+use std::gpu::{GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 
 /// The most lights a frame has.
 pub const LIGHTS_MOST: u32 = 16
@@ -62,36 +63,51 @@ pub fn light_grid(b: Bound) -> LightGrid {
     LightGrid { lo, cell, n: vec3u(LIGHT_CELLS), spare: 0 }
 }
 
-/// The sums of column `id.x` of grid `g` over field `m` (into `light` and `moment`): over its cells the surface crosses (within half a cell of it, a slab a
-/// cell thick: its area there a cell's face, `A = n h²` over many), what the surface gives off
-/// times its area over four (`xyz`) and that light's luminance (`w`); and that luminance's first
-/// moments (`xyz`) and its moment about the grid's low corner squared (`w`).
+/// Cell `id.x` of grid `g` over matter `m` (into `lit` and `moments`, its place): where the
+/// surface crosses it (within half a cell of it: a slab a cell thick, its area there a cell's
+/// face, `A = n h²` over many), what the surface gives off times its area over four (`xyz`) and
+/// that light's luminance (`w`); and that luminance's first moments (`xyz`) and its moment about
+/// the grid's low corner squared (`w`). Nothing elsewhere.
 @compute(64)
-pub fn light_columns<M: Field<Substance>>(m: M, g: LightGrid, lit: mut Slots<vec4>, moments: mut Slots<vec4>, id: GlobalId) {
+pub fn light_cells<M: Field<Substance>>(m: Matter<M>, g: LightGrid, lit: mut Slots<vec4>, moments: mut Slots<vec4>, id: GlobalId) {
+    let n = g.n.x * g.n.y * g.n.z
+    if id.x >= n {
+        return
+    }
+    let c = vec3u(id.x % g.n.x, (id.x / g.n.x) % g.n.y, id.x / (g.n.x * g.n.y))
+    let p = g.lo + (vec3(c) + vec3(0.5)) * g.cell
+    let d = m.far(p) * m.steep
+    var light = vec4(0.0)
+    var moment = vec4(0.0)
+    if abs(d) < 0.5 * g.cell {
+        let l = m.made_of(p).given_off() * (g.cell * g.cell * 0.25)
+        let y = luminance(l)
+        let q = p - g.lo
+        light = vec4(l, y)
+        moment = vec4(q * y, dot(q, q) * y)
+    }
+    lit[id] = light
+    moments[id] = moment
+}
+
+/// Column `id.x` of grid `g`'s cells' sums (`light_cells`) summed, into `col_lit` and
+/// `col_moments`.
+@compute(64)
+pub fn light_columns(g: LightGrid, lit: [vec4], moments: [vec4], col_lit: mut Slots<vec4>, col_moments: mut Slots<vec4>, id: GlobalId) {
     let cols = g.n.x * g.n.y
     if id.x >= cols {
         return
     }
-    let ix = id.x % g.n.x
-    let iy = id.x / g.n.x
     var light = vec4(0.0)
     var moment = vec4(0.0)
-    let area = g.cell * g.cell * 0.25
     for iz in 0..LIGHT_CELLS {
         if iz < g.n.z {
-            let p = g.lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * g.cell
-            let d = m.distance(p)
-            if abs(d) < 0.5 * g.cell {
-                let l = m.channels(p).given_off() * area
-                let y = luminance(l)
-                let q = p - g.lo
-                light += vec4(l, y)
-                moment += vec4(q * y, dot(q, q) * y)
-            }
+            light += lit[id.x + iz * cols]
+            moment += moments[id.x + iz * cols]
         }
     }
-    lit[id] = light
-    moments[id] = moment
+    col_lit[id] = light
+    col_moments[id] = moment
 }
 
 /// A thing's light from its grid's column sums (`light_columns`, `cols` of them in `lit` and
@@ -129,6 +145,10 @@ pub const FACE: u32 = 32
 const DEPTH_STEPS: u32 = 40
 const DEPTH_REACH: f32 = 80.0
 
+/// How far (m, and a hundredth of the way come) a light's ray is from matter when it is clear of
+/// the matter the light is in.
+const CLEAR: f32 = 0.02
+
 /// The way through texel (`u`, `v`, 0 to 1 across) of a cube's face `face` (+x, -x, +y, -y, +z,
 /// -z), unit.
 fn cube_way(face: u32, u: f32, v: f32) -> vec3 {
@@ -151,10 +171,11 @@ fn cube_texel(w: vec3) -> (u32, vec2) {
 }
 
 /// Rays `first` to `first + count` of light `slot`'s cube (`id.x` from `first`: a face's rows,
-/// then its faces), each from the light's ball out along its way through the store's samples
+/// then its faces), each from the light's middle out along its way through the store's samples
 /// (`stored`) to the matter it meets: how far that is from the light's middle (m, `DEPTH_REACH`
-/// where it meets none), into `depth` (its face's texel, the light's layer). A ray stops within
-/// a hair of matter, its share of the way it has come.
+/// where it meets none), into `depth` (its face's texel, the light's layer). A ray first leaves
+/// the matter the light is in (a hot thing's own: it does not shade its own light) until it is
+/// clear of it; then it stops within a hair of matter, its share of the way it has come.
 @compute(64)
 pub fn light_depths(stored: Baked, lights: [Light], slot: u32, first: u32, count: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
     if id.x >= count {
@@ -170,12 +191,18 @@ pub fn light_depths(stored: Baked, lights: [Light], slot: u32, first: u32, count
         return
     }
     let w = cube_way(face, (f32(x) + 0.5) / f32(FACE), (f32(y) + 0.5) / f32(FACE))
-    var at = l.radius
+    var at = 0.0
     var met = false
+    var leaving = true
     for _i in 0..DEPTH_STEPS {
         if !met && at < DEPTH_REACH {
             let h = stored.distance(l.at + w * at)
-            if h < 0.002 * at + 0.002 {
+            if leaving {
+                if h > CLEAR + 0.01 * at {
+                    leaving = false
+                }
+                at += max(abs(h), CLEAR)
+            } else if h < 0.002 * at + 0.002 {
                 met = true
             } else {
                 at += h
@@ -194,7 +221,10 @@ fn light_seen(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>) ->
     let far = length(from)
     let (face, uv) = cube_texel(from / max(far, 1.0e-9))
     let texel = 2.0 * far / f32(FACE)
-    let short = far - 1.5 * texel
+    // (Short by a texel and a half, more where the surface leans from the light: a texel's ray
+    // meets a leaning face nearer or farther across the texel.)
+    let lean = max(dot(n, -from / max(far, 1.0e-9)), 0.1)
+    let short = far - texel * min(1.5 + 2.0 * sqrt(max(1.0 - lean * lean, 0.0)) / lean, 12.0)
     let q = uv * f32(FACE) - vec2(0.5)
     let c = floor(q)
     let f = q - c
@@ -240,17 +270,43 @@ pub struct Lights {
     pub depth: Texture3d<R32Float>,
     lit: GpuBuffer<vec4>,
     moments: GpuBuffer<vec4>,
+    col_lit: GpuBuffer<vec4>,
+    col_moments: GpuBuffer<vec4>,
     one: GpuBuffer<Light>,
 }
 
 pub fn lights() -> Lights {
-    Lights { lights: buffer(LIGHTS_MOST), count: 0, depth: texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST), lit: buffer(LIGHT_CELLS * LIGHT_CELLS), moments: buffer(LIGHT_CELLS * LIGHT_CELLS), one: buffer(1) }
+    Lights { lights: buffer(LIGHTS_MOST), count: 0, depth: texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST), lit: buffer(LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS), moments: buffer(LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS), col_lit: buffer(LIGHT_CELLS * LIGHT_CELLS), col_moments: buffer(LIGHT_CELLS * LIGHT_CELLS), one: buffer(1) }
 }
 
 impl Lights {
     /// Empties the list for a new frame.
     pub fn begun(mut self) {
         self.count = 0
+    }
+
+    /// Light `l` put in the list (its next place, where it has one), as the CPU has it.
+    pub fn put(mut self, l: Light) {
+        if self.count >= LIGHTS_MOST {
+            return
+        }
+        write(mut self.lights, self.count, [l])
+        self.count += 1
+    }
+
+    /// Field `field`'s light summed (in its own frame: a kind's) into `out[slot]`.
+    pub fn summed_into<M: Field<Substance>>(mut self, field: M, out: mut GpuBuffer<Light>, slot: u32) {
+        let b = field.bound()
+        if !(b.radius > 0.0 && b.radius < 1.0e4) {
+            return
+        }
+        label("lights_gathered")
+        let g = light_grid(b)
+        let cols = g.n.x * g.n.y
+        dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, moments: mut self.moments), over: cols * g.n.z)
+        dispatch(light_columns.bind(g: g, lit: self.lit.items(), moments: self.moments.items(), col_lit: mut self.col_lit, col_moments: mut self.col_moments), over: cols)
+        dispatch(light_summed.bind(g: g, cols: cols, lit: self.col_lit.items(), moments: self.col_moments.items(), one: mut self.one), over: 1)
+        copy(self.one.span(0, 1), out.span_mut(slot, 1))
     }
 
     /// Thing `field`'s light summed into the list (its next place, where it has one): its
@@ -264,8 +320,9 @@ impl Lights {
         label("lights_gathered")
         let g = light_grid(b)
         let cols = g.n.x * g.n.y
-        dispatch(light_columns.bind(m: field, g: g, lit: mut self.lit, moments: mut self.moments), over: cols)
-        dispatch(light_summed.bind(g: g, cols: cols, lit: self.lit.items(), moments: self.moments.items(), one: mut self.one), over: 1)
+        dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, moments: mut self.moments), over: cols * g.n.z)
+        dispatch(light_columns.bind(g: g, lit: self.lit.items(), moments: self.moments.items(), col_lit: mut self.col_lit, col_moments: mut self.col_moments), over: cols)
+        dispatch(light_summed.bind(g: g, cols: cols, lit: self.col_lit.items(), moments: self.col_moments.items(), one: mut self.one), over: 1)
         copy(self.one.span(0, 1), self.lights.span_mut(self.count, 1))
         self.count += 1
     }

@@ -69,6 +69,8 @@ use std::gpu::{
 }
 use std::hash::{Hasher, StateHash, canonical_bits, state_hash}
 use std::io::{Pending, print}
+use march::lights::{Light, Lights, lights, no_light}
+use matter::thermal::LIGHT_UNIT
 use std::quat::Quat
 use std::time::now
 
@@ -2859,6 +2861,12 @@ pub struct Store {
     mass_bufs: Vec<GpuBuffer<u32>>,
     mass_reads: Vec<Pending<u32>>,
     mass_said: u32,
+    /// Each kind's light (`march::lights`, summed in its own frame when it is found), read back:
+    /// the kinds' lights on the GPU, the reads and their kinds, and each kind's once back.
+    kind_light_buf: GpuBuffer<Light>,
+    light_reads: Vec<Pending<Light>>,
+    light_kinds: Vec<u32>,
+    kind_lights: Vec<Light>,
     /// A frame's bake by kind: each kind's jobs (`store_sorted`, `JOBS` a kind) and how many;
     /// the frame's runs (`RUN_WORDS` a run, as the CPU lists them and as the GPU reads them) and
     /// their groups (`store_runs`); and each kind's kernel's first run, its jobs a run, and its
@@ -3060,6 +3068,10 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         mass_bufs: Vec::new(),
         mass_reads: Vec::new(),
         mass_said: 0,
+        kind_light_buf: buffer(KINDS),
+        light_reads: Vec::new(),
+        light_kinds: Vec::new(),
+        kind_lights: Vec::new(),
         job_count: buffer(KINDS),
         lists: buffer(KINDS * JOBS),
         descs: Vec::new(),
@@ -3427,6 +3439,51 @@ impl Store {
         let ms = (now() - began) * 1000.0
         print(f"store: kind {k}: its survey {n.x} by {n.y} by {n.z} cells of {cell} m: {t.cells_of(EMPTY)} empty, {t.cells_of(SOLID)} solid, {t.cells_of(PLANE)} plane in {t.nodes_of(PLANE)} nodes, {t.cells_of(SAMPLES)} samples, {t.split()} split, {samples} with samples; {t.asked} boxes asked, {ms} ms; its materials: {names}")
         self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
+        // (Its light, where it may give off any, summed in its own frame and read back.)
+        while u32(self.kind_lights.len()) <= k {
+            self.kind_lights.push(no_light())
+        }
+        if own.field_facts().may_emit {
+            var summer = lights()
+            summer.summed_into(own, mut self.kind_light_buf, k)
+            self.light_reads.push(read(self.kind_light_buf.span(k, 1)))
+            self.light_kinds.push(k)
+        }
+    }
+
+    /// Each instance of a kind that gives off light, its kind's light placed as it stands, put in
+    /// `out` (`march::lights`).
+    pub fn lights_placed(mut self, out: mut Lights) {
+        while self.light_reads.len() > 0 {
+            match self.light_reads[0].poll() {
+                Some(Ok(c)) => {
+                    let k = self.light_kinds[0]
+                    self.kind_lights[k] = c[0]
+                    let p = c[0].power
+                    if p.x + p.y + p.z > 0.0 {
+                        print(f"store: kind {k} gives off light: {p} (the engine's units times m², {LIGHT_UNIT * (0.2126 * p.x + 0.7152 * p.y + 0.0722 * p.z)} cd) from round {c[0].at}, {c[0].radius} m round")
+                    }
+                    let _ = self.light_reads.remove(0)
+                    let _ = self.light_kinds.remove(0)
+                },
+                Some(Err(_)) => {
+                    let _ = self.light_reads.remove(0)
+                    let _ = self.light_kinds.remove(0)
+                },
+                None => {
+                    break
+                },
+            }
+        }
+        for i in 0..u32(self.of_thing.len()) {
+            let k = self.of_thing[i]
+            if k != NO_KIND && k < u32(self.kind_lights.len()) {
+                let l = self.kind_lights[k]
+                if l.power.x + l.power.y + l.power.z > 0.0 {
+                    out.put(Light { at: self.placed_at[i].to_world(l.at), ..l })
+                }
+            }
+        }
     }
 
     /// Whether every kind's coarsest bricks are baked: until then a frame's reads may find none

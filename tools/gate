@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies,far] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies,far,light] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -43,6 +43,12 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            holes over the run (each no more than its mark), and the judge of samples against the
            field on its last frame (no hole and no extra). The work against distance: the
            passes alone at 100 m and at 30 m (each no more than its mark).
+  light    The judge of light (640x416): the engine's picture held to the reference's (the world lit
+           by brute force), pixel by pixel. SCENE 19 VIEW 1 (the stage by day) by the sun and the
+           open sky alone (the engine without its probes) and by all the light (with them), and
+           SCENE 19 VIEW 2 (the stage at night by a hot block of iron, a light the engine finds):
+           the pixels over 8/255 apart, each no more than its mark (the reference's own noise, its
+           halves apart, said beside it).
 
 --quick leaves the still scenes, the tour, the many, the bodies and the long view out and tests lib/engine alone. --only runs the steps named. --update
 writes what was measured as the marks of the steps that ran (after a change that is meant to
@@ -69,7 +75,7 @@ TOOLS = os.path.join(ROOT, "tools")
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
-STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies", "far"]
+STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies", "far", "light"]
 AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
 SIZE = "1280x832"
 # The judge's frame (the scene's `JUDGE_AT`, and the frames the samples under the store take to
@@ -97,6 +103,10 @@ FAR_RUN = (200, 320)
 FAR_AT = (180, 199)
 NEAR_AT = (321, 339)
 FLICKER_MOST = 0.05
+# (The judge of light: each judge's view, the reference's light, its looks a half, and the frames
+# the run takes at the most.)
+LIGHTS = [("sun", 1, 1, 16, 600), ("whole", 1, 0, 16, 600), ("lights", 2, 0, 256, 2400)]
+LIGHT_SIZE = "640x416"
 # The bake's budget in a frame (ms): docs/plans/samples-engine.md, section 2.
 BAKE_MOST = 4.0
 # The store's memory at the most (MiB): docs/plans/samples-engine.md, section 2.
@@ -415,6 +425,26 @@ def step_far(res, opts):
     res.hold("far/passes_30", "far: the passes alone at 30 m, median", round(statistics.median(near), 2), share=TIME_ROOM, unit=" ms")
 
 
+LIGHT_SAID = re.compile(r"light judge: [^:]*: (\d+) pixels: the engine against the reference over 8/255 apart ([\d.e-]+)%, mean ([\d.e-]+)/255; the reference's halves over 8/255 apart ([\d.e-]+)%")
+
+
+def step_light(res, opts):
+    for name, view, light, looks, frames in LIGHTS:
+        say(f"the judge of light: {name}")
+        out = os.path.join(SCRATCH, f"light_{name}")
+        ok, note = build(out, {"SCENE": 19, "VIEW": view, "LIGHT_JUDGE": "true", "LIGHT": light, "LIGHT_LOOKS": looks})
+        what = f"light: {name}"
+        if not ok:
+            res.must(f"{what}: the build", "builds", "fails", False, note[:120])
+            continue
+        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1800", out, "--size", LIGHT_SIZE, "--frames", str(frames)])
+        m = LIGHT_SAID.search(p.stdout)
+        if p.returncode != 0 or m is None:
+            res.must(f"{what}: the judge", "runs", "fails", False, "no judge's line in the run")
+            continue
+        res.hold(f"light/{name}", f"{what}: over 8/255 apart (the reference's own {float(m.group(4)):.2f}%)", round(float(m.group(2)), 2), room=SHARE_ROOM, unit="%")
+
+
 def step_many(res, opts):
     say("the many")
     out = os.path.join(SCRATCH, "many")
@@ -497,7 +527,7 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies", "far"))]
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies", "far", "light"))]
     for s in steps:
         if s not in STEPS:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
@@ -511,7 +541,7 @@ def main():
     res = Results(marks, opts["update"])
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
-            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies, "far": step_far}
+            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies, "far": step_far, "light": step_light}
     for s in STEPS:
         if s in steps:
             t0 = time.time()

@@ -33,7 +33,9 @@
 //              to 4); `VIEW` 5 its first pose 25 m off, a pixel wider than its wand; `VIEW` 6
 //              61 m off, its wand under half a pixel wide
 //     SCENE 19 thin things on the long view: a row of staves (`world::staves`), 2 mm to 128 mm
-//              round, before the stage's wall, from 61 m (a pixel 4.5 cm there)
+//              round, before the stage's wall, from 61 m (a pixel 4.5 cm there); `VIEW` 1 the
+//              stage alone from near (the judge of light's: `LIGHT_JUDGE`); `VIEW` 2 the
+//              stage at night by a block of iron at 1,250 K (the judge of the lights')
 //
 //     wrela build game/scenes -o <out> [--set SCENE=13] [--set VIEW=1] [--set JUDGE=true]
 
@@ -53,7 +55,7 @@ use engine::reference::paced::{DONE, PacedAt, UNITS, paced_begun, paced_step, sa
 use engine::reference::traced::{SIMPLE, WHOLE, traced_said}
 use kit::motion::humanoid::{Rig, palette}
 use kit::motion::playback::Move
-use kit::materials::{BASALT, GOLD, GRANITE, LIMESTONE, OAK, QUARTZ, WATER}
+use kit::materials::{BASALT, GOLD, GRANITE, IRON, LIMESTONE, OAK, QUARTZ, WATER}
 use kit::sky::atmosphere::atmosphere
 use kit::substances::matte::matte
 use kit::substances::pbr::{emissive, glass, glazed, metal}
@@ -98,6 +100,15 @@ pub const JUDGE_AT: u32 = 283
 /// `FLICKER_TO`-th, each frame drawn from the field too and how much each picture changes from
 /// frame to frame counted. SCENE 1 `VIEW` 1 walks its eye toward the stack for it.
 pub const FLICKER: bool = false
+/// The judge of light (`Sight::light_judged`): from the `LIGHT_AT`-th frame drawn, the reference
+/// works on the view (`LIGHT_LOOKS` looks a half, `LIGHT_RAYS` rays a stop, `LIGHT_BOUNCES` stops,
+/// `LIGHT` its light: 0 all of it, 1 the sun and the open sky alone).
+pub const LIGHT_JUDGE: bool = false
+pub const LIGHT_AT: u32 = 120
+pub const LIGHT_LOOKS: u32 = 8
+pub const LIGHT_RAYS: u32 = 4
+pub const LIGHT_BOUNCES: u32 = 3
+pub const LIGHT: u32 = 0
 pub const FLICKER_FROM: u32 = 200
 pub const FLICKER_TO: u32 = 320
 /// The frames the tour's eye (SCENE 13, `VIEW` 3) stands at its first place before it walks,
@@ -149,6 +160,12 @@ const FAR_POSE_EYE = Eye { at: vec3(16.0, 3.0, 23.5), toward: vec3(2.0, 0.55, 3.
 /// SCENE 18 `VIEW` 6 and SCENE 19: the creature or the staves 61 m off, its wand under half a
 /// pixel wide.
 const FARTHEST_POSE_EYE = Eye { at: vec3(37.0, 6.675, 53.5), toward: vec3(2.0, 0.55, 3.5), wide: 0.6 }
+/// SCENE 19 `VIEW` 2: the hot block of iron (its half side, m; where it stands; its heat, K), and
+/// the look's exposure over the day's.
+const HOT_HALF: f32 = 0.5
+const HOT_AT = vec3(2.5, 0.5, 2.0)
+const HOT_K: f32 = 1250.0
+const HOT_EXPOSURE: f32 = 200.0
 /// SCENE 19: where the staves stand (the middle one's foot), before the stage's wall.
 const STAVES_AT = vec3(1.5, 0.0, 2.0)
 
@@ -340,6 +357,8 @@ fn still<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engine
         p.sight.judged(world, sky, look, eye, width, height, JUDGE_AT)
     } else if FLICKER {
         p.sight.flickered(world, sky, look, eye, width, height, FLICKER_FROM, FLICKER_TO)
+    } else if LIGHT_JUDGE {
+        p.sight.light_judged(world, sky, look, eye, width, height, LIGHT_AT, LIGHT_LOOKS, LIGHT_RAYS, LIGHT_BOUNCES, LIGHT)
     } else {
         p.sight.draw(world, sky, look, eye, width, height)
     }
@@ -617,7 +636,19 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let world = one(stage()).and(creature_body(posed(p, POSES[VIEW % 5]), Quat::identity(), AT))
         drawn = still(mut p, world, sky, look, if VIEW == 5 { FAR_POSE_EYE } else if VIEW == 6 { FARTHEST_POSE_EYE } else { POSE_EYE }, width, height)
     } else if SCENE == 19 {
-        drawn = still(mut p, one(stage()).and(one(staves(STAVES_AT))), sky, look, FARTHEST_POSE_EYE, width, height)
+        // (`VIEW` 1: the stage alone, near: the judge of light's.)
+        if VIEW == 1 {
+            drawn = still(mut p, one(stage()), sky, look, STAGE_EYE, width, height)
+        } else if VIEW == 2 {
+            // (At night, by a block of iron hot enough to glow: the judge of the lights'.)
+            let hot = cuboid(vec3(HOT_HALF))
+                .translate(HOT_AT)
+                .with(Substance { kelvin: HOT_K, emissivity: 0.9, ..metal(vec3(0.3, 0.29, 0.28), roughness: 0.7) })
+                .of(IRON)
+            drawn = still(mut p, one(stage()).and(one(hot)), night(MOON), photo(EXPOSURE * HOT_EXPOSURE), STAGE_EYE, width, height)
+        } else {
+            drawn = still(mut p, one(stage()).and(one(staves(STAVES_AT))), sky, look, FARTHEST_POSE_EYE, width, height)
+        }
     } else if SCENE == 16 {
         // The parry the game is built toward (`world::parry`), on the arena's court, from behind
         // the shoulder of the caster the lightning is thrown at: the bolt strikes, meets the
