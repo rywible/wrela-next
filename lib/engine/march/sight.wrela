@@ -118,17 +118,41 @@ impl Sight {
         true
     }
 
-    /// A frame of `still`, whose things stand still and are read from the store, and of
-    /// `moving`, whose things change each frame and stay fields, as `draw`. The marcher draws
-    /// the two as one world.
-    pub fn draw_beside<W: World, M: World, S: Sky, L: Look>(mut self, still: W, moving: take M, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
+    /// A frame of `still`, read from the store, and of `moving`, whose things change each frame
+    /// and stay fields, as `draw`: the store's boxes drawn, then the eye's rays through the
+    /// fields alone, each no farther than the surface the boxes drew at its pixel; the rays toward
+    /// the sun through the store (`from_store`'s) and, apart, through the fields; and the light,
+    /// by the less of the two.
+    pub fn draw_beside<W: World, M: World + Copy, S: Sky, L: Look>(mut self, still: W, moving: M, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
         if !self.found(still) {
             return false
         }
         let v = view(eye, width, height)
         let stored = self.store.seen(eye.at, v.pixel(), BIAS)
-        self.march.given(false)
-        self.march.draw(one(stored).and(take moving), sky, look, eye, width, height)
+        self.march.size(width, height)
+        self.store.boxed(v, BIAS, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c)
+        self.march.beside(true)
+        self.march.given(true)
+        self.march.only(1)
+        self.march.draw(moving, sky, look, eye, width, height)
+        self.march.beside(false)
+        self.march.only(2)
+        let star = sky.sun()
+        self.store.sun_begun(v, star.way, tan(star.size), BIAS, self.march.drawn.place, mut self.march.sun_b)
+        self.march.sun_given()
+        self.march.sun_span(1.0e9, true)
+        self.march.draw(one(stored), sky, look, eye, width, height)
+        self.march.sun_span(1.0e9, false)
+        if self.march.sun_last_a {
+            self.store.sun_kept(v, star.way, self.march.sun_a, self.march.drawn.place)
+        } else {
+            self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place)
+        }
+        self.march.sun_aside(true)
+        self.march.only(6)
+        self.march.draw(moving, sky, look, eye, width, height)
+        self.march.sun_aside(false)
+        self.march.only(7)
         self.store.tend(still, v, BIAS, self.march.drawn.place, self.drawn)
         self.store.said()
         self.drawn += 1

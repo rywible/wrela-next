@@ -3,7 +3,7 @@
 Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is built, with three
 items open (its section). Phase 3 is done (2026-11-30), with two items open (its section). Phase 4
 is done (2026-11-30). Phase 5 is built, with two items open (its section). Phase 6 is done
-(2026-11-30), with two items open (its section).
+(2026-11-30), with one item open (its section). Phase 7 is begun (its section).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -294,11 +294,8 @@ near things and of the sun's shadows list a body once. The creature of every sce
 drawn from samples, and the marcher's crowd is gone. The gate's `bodies` step judges SCENE 18 in
 five poses and holds the spans of SCENE 0 and SCENE 11.
 
-These do not yet hold:
+This does not yet hold:
 
-- SCENE 9 and SCENE 10 draw their still things beside things that stay fields, and the marcher
-  marches the store's samples for every pixel of them (SCENE 9 68 ms, SCENE 10 172 ms). Phase 7
-  step 2 draws the store's boxes first and marches the fields alone.
 - The citadel's far wall (SCENE 11, behind the gate) is drawn off the field's surface: its judge,
   the citadel alone, has 2.3% of hits more than half a pixel off and a facing 3 degrees off, the
   same before this phase. Phase 9 finds the cause.
@@ -321,6 +318,12 @@ Goal: the engine draws each thing of the game.
 
 Done when: the scene of the parry holds 33.3 ms, each scene of the game is complete, and the
 gate passes.
+
+Steps 2 and 3 are built (2026-11-30). A frame of still things beside things that stay fields
+(`march::sight::Sight::draw_beside`) draws the store's boxes, then marches the eye's rays through
+the fields alone, each no farther than the surface the boxes drew at its pixel. The rays toward
+the sun go through the store and, apart, through the fields; the light takes the less of the two.
+SCENE 9 takes 10.6 ms a frame where 68, SCENE 10 27.4 where 172, SCENE 16 14.9.
 
 ### Phase 8: substances at the fineness of a pixel
 
@@ -354,6 +357,10 @@ Goal: the picture is correct where a voxel is larger than the detail.
 
 Done when: the checks are in the gate with marks, a thin thing does not go out of the picture
 on the long view, and the facing error of a turned frame is 1.5 degrees or less.
+
+Step 4 is seen on 2026-11-30: a cuboid's edge, two planes' crease, is rounded by its samples over
+a voxel. Seen at a grazing angle, its face's band along the edge is drawn off the field (SCENE 15's
+still things: 0.28% of hits more than half a pixel off), turned, and shadowed in specks.
 
 ### Phase 10: light
 
