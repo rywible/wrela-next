@@ -1,7 +1,10 @@
 # Plan: one field, one marcher
 
-Status: approved by the owner. Phase 0 is the first work. This plan replaces the open work of
-`docs/plans/build-time-engine-4d.md`.
+Status: approved by the owner. Revision 5 (2026-11-29, the owner's decision after phase 0 and
+three experiments): the frame reads samples of a field, not the field. Section 16 has the
+decision, the measurements and the phases that replace phases 1 to 7 of section 12. Where a
+line above section 16 and section 16 differ, section 16 holds. This plan replaces the open work
+of `docs/plans/build-time-engine-4d.md`.
 
 ## 1. Purpose
 
@@ -9,8 +12,10 @@ The engine draws each kind by one method:
 
 - **One abstraction for content.** A field, with a contract that the compiler checks.
 - **One method to draw.** A marcher that sends each ray through the field itself.
-- **No memory of the surface between frames.** The engine keeps no mesh and no samples of a
-  kind. A field that moves costs the same as a field that is still.
+- **One memory of the surface: samples of the field.** (Revision 5. Before it: no memory of the
+  surface between frames.) The engine keeps no mesh. It keeps samples of a field's distances
+  and substances, which the marcher reads in place of the field's code. A field that is cheap
+  or that changes fully stays a field (section 16).
 - **One frame target.** 30 frames each second on the M4 at its full display, with an upscale
   that is the engine's own.
 
@@ -448,6 +453,9 @@ there, and record how far it is from the target. Do not remove code in this phas
 
 The span of step 3 will be large. It is the line for the steps, not the result.
 
+Phase 0 ended on the owner's decision of revision 5 (section 16): the pure marcher's bound is
+over the target on the views that move, and the frame reads samples.
+
 Done when: this plan has the table of the steps, with the span after each one, and the owner
 decides:
 
@@ -590,7 +598,10 @@ Where the difference is:
 - **The ray to the sun** is the largest share of every moving view, 17 to 44 steps a ray. Nothing
   of the six steps but step 3 shortens it.
 - **SCENE 11's citadel** is one closed function of 100 m (`Citadel::distance`): nothing in it can
-  be skipped, 13,700 work a step. Contract structure 1 refuses it (phase 1).
+  be skipped, 13,700 work a step. Contract structure 1 refuses it (phase 1). (Corrected in
+  revision 5: the citadel's distance is bounded at 850 work. The 13,700 was the crowd: each step
+  tested the bound of each of the 256 bodies. With a grid of the near bodies made once a frame,
+  the same scene from its field takes 33.88 ms where it took 811.45: section 16.)
 - **A moving eye** gets nothing from step 6, and the upscale's jitter makes a still eye a moving
   one.
 
@@ -709,3 +720,150 @@ flicker check holds its target.
 - Change this file in the same commit as the work that makes a line wrong.
 - Put each measurement at the heading of its phase, with the commit, the machine and the size.
 - When a phase ends, write what the plan tried and did not build, with the counts.
+
+## 16. Revision 5 (2026-11-29): the frame reads samples
+
+### The decision
+
+Phase 0 showed that the pure marcher's bound is over the target on each view that moves (section
+12: 45.4 ms on the SCENE 13 tour, 53.3 on SCENE 10, before an upscale or indirect light). The
+cause is general: the frame's time grows with the cost of the author's field.
+
+The owner's decision: **the frame never runs a field that is over the work budget. It reads
+samples of that field.** The rules that follow from it:
+
+- A field is a tree. The compiler or a kit says where the tree is cut. Below a cut, a part is
+  read from its samples (`Baked`, a field type). Above it, the operators (a union, a smooth
+  join, a rigid placement, a subtraction) stay code that the shader runs on what it read.
+- Samples are in the part's own frame, in bricks, at levels whose voxel matches the pixel that
+  sees them. A point is read from two levels, blended by the pixel's footprint.
+- A brick is a pure function of its part's shape, its level and its place. It is never changed
+  in place. A change to a field (an edit) is an operator at once and a new brick later.
+- A brick that is not there yet is read from its coarser level. Late detail is soft. It is not
+  absent and it does not stop the frame.
+- A field that is cheap, or that changes fully each frame (the bolt, the sand), stays a field.
+- The things that move are found through a grid of the near things, made once a frame. No step
+  tests each thing.
+- The picture is held to its field by judges, in numbers. The promise is a stated error, not
+  zero holes by proof.
+
+This replaces three lines above: "no memory of the surface between frames" (section 1), "the
+engine has no boxes, no tree and no list of its own" (section 4: it has the samples' store and
+the grid of near things), and held-back method 5 of section 6 (the store is now the plan).
+
+### What was measured
+
+Machine: the M4, 1280 x 832, on branch `one-marcher` (`0a6ea8f` to `b3f27dd`). The samples were
+a prototype (`engine::march::baked`): five dense nested grids about one point, baked over a
+run's first frames, read by eight loads. A span is `tools/march`'s (`tools/bench`'s median).
+The field's spans are of the same session.
+
+**Experiment 1: the frame's time when each ask is a read** (grids 256 across, 400 MiB, voxels
+5.6 to 44 mm at the finest, the picture soft):
+
+| Scene | From the field | From samples |
+|---|---|---|
+| 13 still, rays marching (step 5) | 47.67 | 6.67 |
+| 13 tour | 79.24 | 7.93 |
+| 10 walking, all baked as it stood | 55.67 | 8.26 |
+| 10 walking, its moving things kept as fields | 55.67 | 32.36 |
+| 11, the citadel alone, rays marching | not run alone | 8.52 |
+
+A read is about 290 work a step where the fields' were 1,600 to 2,700. The rays take the same
+steps. The sun's rays are the largest pass (3.5 to 5.2 ms).
+
+**The grid of near things** (`engine::march` `crowd_celled`: each cell the four things whose
+bounds come nearest it, and how far the rest are at the least). SCENE 11, its 256 bodies
+walking:
+
+| Build | Each step tests each body | With the grid |
+|---|---|---|
+| The citadel from its field | 811.45 | 33.88 |
+| The citadel from samples | 880.56 | 24.98 |
+
+The grid takes 0.93 ms a frame (38,784 cells, none reached by more than four bounds). The
+marcher's small hole audit finds 0 holes in all 20 kinds, each kind's counts the same as at
+`13e7b38`.
+
+**Experiment 2: the picture at a voxel about a pixel** (`Bake::judged`: the same frame drawn by
+the marcher from the field and from samples; SCENE 13 VIEW 1, the frieze from 0.7 m, grids 384
+across):
+
+| Voxel (pixels) | Holes, extras | Hits more than half a pixel off | Facing off, mean | Facing more than 15 degrees off | Colours more than 8/255 apart |
+|---|---|---|---|---|---|
+| 0.38 | 0, 0 | 0.8% | 0.8 degrees | 1.6% | 2.2% |
+| 0.76 | 0, 0 | 1.3% | 1.4 | 3.0% | 8.9% |
+| 1.5 | 0, 0 | 2.6% | 2.4 | 5.0% | 18.2% |
+| 3.0 | 0, 0 | 7.9% | 4.9 | 10.7% | 23.7% |
+
+The field's own hits stand 0.41 to 0.45 px off its surface on the mean, and the samples' the
+same. The substances were kept at half the distances' fineness: the colours' error follows that.
+The view takes 6.06 ms from samples and 94.14 from the field.
+
+**Experiment 3: the blend of two levels** (`Bake::field_seen`, `Bake::changed`: the eye still,
+the level asked at the frieze taken through three levels in 180 frames, 57,100 pixels):
+
+| | A hard switch | Two levels blended |
+|---|---|---|
+| Pixels that change by more than 8/255 in one frame, at the most | 1.39% | 0.035% |
+| The same, summed over the 180 frames | 15,703 | 1,198 |
+| More than 2/255 in one frame, at the most | 4.96% | 0.196% |
+
+**Not measured:** the second machine (its checkout held another branch's work on 2026-11-29; the
+shaders of SCENE 6, 11 and 13 built for Vulkan pass `spirv-val` on the M4); a store that bakes on
+demand; bodies from samples; thin things; the upscale and indirect light over samples.
+
+### The phases that replace phases 1 to 7
+
+Follow `AGENTS.md` and section 12's first paragraph in each phase.
+
+**Phase A: the store.** Sparse bricks at levels matched to the pixel, baked on demand within a
+fixed share of a frame, the coarse levels first. A brick that is absent is read from its
+coarser level. Two levels are blended by the footprint. The bricks not used for the longest go
+when the store is full. First on SCENE 13, all of it still, the tour as the test. Not in this
+phase: things that move, edits, a disk, substances as procedures.
+
+Done when, on the M4 at 1280 x 832:
+
+| Check | Target |
+|---|---|
+| The tour's span, the bake in it | 15 ms or less |
+| Lateness: the pixels drawn more than one level coarser than the footprint wants | No run of more than 10 frames with over 0.1% of the pixels so, while the eye walks |
+| The judge of experiment 2, on all pixels | As measured at 0.76 px a voxel |
+| Memory | Inside the store's set size over the whole tour |
+
+**Phase B: samples as a leaf of a field's tree.** Each kind has its bricks in its own frame and
+is placed by a transform. A read is one filtered sample (a change to the compiler: a texture's
+handle can be sampled). The prototype's dense grids go.
+
+Done when: SCENE 13 and SCENE 14 are drawn from kinds placed by transforms, a kind drawn twice
+is baked once, and phase A's checks hold.
+
+**Phase C: bodies.** The creature as baked bones, each in its own frame, joined smoothly, found
+through the grid of near things.
+
+Done when: SCENE 10 and SCENE 11 hold 33.3 ms with their bodies from samples, and a judge holds
+the body's picture to its field at stated numbers.
+
+**Phase D: the mesh goes.** The hole audit and the judges are pointed at the samples. The mesh
+path, its pool, its kept samples, its watch and their judges are removed in one change (section
+4's list). `tools/gate.json`, `tools/gate` and `AGENTS.md` rule 5 change with it.
+
+Done when: the audit passes from samples on the two machines and no pass of a frame reads a
+mesh.
+
+**After D, in the order the counts say:** the sun's rays (the largest pass), the things that
+move in SCENE 10, substances as procedures, coverage at coarse levels for thin things, edits,
+the upscale and the full display (section 9), level of detail's checks (section 8).
+
+### Risks of revision 5
+
+| Risk | What we do |
+|---|---|
+| The store brings back the pool's states (jammed, stuck, late) | Three rules: a brick is never changed in place, a miss reads coarser, one queue fills coarse first. Phase A's lateness check is a number in the gate. |
+| A detailed body costs too much, or its joints look wrong | Phase C measures it on the creature before the mesh goes |
+| Thin things vanish at coarse levels | Coverage at coarse levels, after D. Until then a thin kind stays a field. |
+| Creases go soft closer than the finest level | A crease of two smooth parts is an operator above the cut: the parts are sampled, the minimum is code |
+| Substances at a voxel's fineness lose detail | Substances as procedures: a voxel says which part it is of, and the hit runs that part's substance |
+| A method works on one machine only | Each phase ends on the second machine's run |
+
