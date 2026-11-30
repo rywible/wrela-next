@@ -321,6 +321,42 @@ impl WorldEdits {
         }
     }
 
+    /// The box round every edit of the log, if each is bounded (a plane's is not): where the
+    /// edited field differs from its base, whatever edits came since a cache last read it.
+    pub fn all_box(self) -> Option<Box3> {
+        var lo = vec3(1.0e30)
+        var hi = vec3(-1.0e30)
+        let n = min(self.count, MAX_WORLD_EDITS)
+        for i in 0..MAX_WORLD_EDITS {
+            if i < n {
+                match self.ops[i].affected_box() {
+                    Some(bx) => {
+                        lo = min(lo, bx.lo)
+                        hi = max(hi, bx.hi)
+                    },
+                    None => {
+                        return None
+                    },
+                }
+            }
+        }
+        if n == 0 {
+            return None
+        }
+        Some(Box3 { lo, hi })
+    }
+
+    /// Whether every edit of the log takes matter away (none adds any).
+    pub fn only_cuts(self) -> bool {
+        let n = min(self.count, MAX_WORLD_EDITS)
+        for i in 0..MAX_WORLD_EDITS {
+            if i < n && self.ops[i].mode() != MODE_SUBTRACT {
+                return false
+            }
+        }
+        true
+    }
+
     /// Returns the dirty region modified by the most recent edit, if bounded.
     pub fn dirty_box(self) -> Option<Box3> {
         if self.has_dirty != 0 {
@@ -521,11 +557,28 @@ impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
         Pruned { live: pr.live, range: Interval { lo: rlo, hi: rhi } }
     }
 
+    /// Where it differs from its base: round every edit (whatever edits came since a cache last
+    /// read it), or the base's whole box where an edit is a plane.
     fn dirty_region(self) -> Option<Box3> {
-        self.edits.dirty_box()
+        if self.edits.count == 0 {
+            return None
+        }
+        match self.edits.all_box() {
+            Some(bx) => Some(bx),
+            None => {
+                let b = self.base.bound()
+                Some(Box3 { lo: b.centre - vec3(b.radius), hi: b.centre + vec3(b.radius) })
+            },
+        }
     }
 
+    /// Its base's state, where every edit takes matter away: then a cache of the base can be the
+    /// edited field's by making again only what is within `dirty_region` (where an edit adds
+    /// matter, what is near it outside that region changes too: none).
     fn edit_base_hash(self) -> Option<u64> {
+        if !self.edits.only_cuts() {
+            return None
+        }
         var h = Hasher::new()
         self.base.state_hash(mut h)
         Some(h.finish())

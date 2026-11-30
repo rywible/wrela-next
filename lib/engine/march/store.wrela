@@ -659,6 +659,46 @@ fn store_drop(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3
     }
 }
 
+/// Whether the boxes `alo` to `ahi` and `blo` to `bhi` meet.
+fn boxes_meet(alo: vec3, ahi: vec3, blo: vec3, bhi: vec3) -> bool {
+    ahi.x >= blo.x && ahi.y >= blo.y && ahi.z >= blo.z && alo.x <= bhi.x && alo.y <= bhi.y && alo.z <= bhi.z
+}
+
+/// Each slot (`id.x`) whose brick meets the box `lo` to `hi` of the store's space: its brick
+/// leaves the index, as it is kept and as the marcher reads it, and the slot is free (a pinned
+/// slot too). A thing's bricks where it was cut (`Store::reshaped`): asked again, they are baked
+/// from its field as it is now.
+@compute(64)
+fn store_forgot(lo: vec3, hi: vec3, origin: vec3, fine: f32, slots: u32, mask: u32, keys: mut Atomics<u32>, used: mut Atomics<u32>, index: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, id: GlobalId) {
+    let s = id.x
+    if s >= slots {
+        return
+    }
+    let w = keys.load(s * 2)
+    if w == 0 {
+        return
+    }
+    let key = w - 1
+    let z = keys.load(s * 2 + 1)
+    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    let blo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) * side
+    let bhi = blo + vec3(side)
+    if !boxes_meet(blo, bhi, lo, hi) {
+        return
+    }
+    let b = bucket_of(key, z, mask) * WAYS
+    for j in 0..WAYS {
+        let e = b + j
+        if index.load(e * 2) == w && index.load(e * 2 + 1) == ((z << 19) | (s & 524287)) {
+            index.store(e * 2, GONE)
+            seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(GONE, 0))
+        }
+    }
+    keys.store(s * 2, 0)
+    keys.store(s * 2 + 1, 0)
+    used.store(s, 0)
+}
+
 /// Each job's brick enters the index, as it is kept and as the marcher reads it: the first
 /// entry of its bucket that is free or whose brick has gone, claimed against the other jobs of
 /// the frame. (A weak exchange may
@@ -2829,6 +2869,13 @@ pub struct Store {
     of_thing: Vec<u32>,
     thing_states: Vec<u64>,
     thing_ids: Vec<u64>,
+    /// Each kind's base (`Surface::edit_base_hash`: the field its edits cut, 0 for none), and the
+    /// kinds to make again within a box of their own frame this frame (`reshaped`).
+    base_ids: Vec<u64>,
+    reshapes: Vec<u32>,
+    reshape_boxes: Vec<Box3>,
+    forgets: Vec<vec3>,
+    trees_due: bool,
     placed_at: Vec<Placement>,
     /// The things the grids of near things and of the sun's shadows list (`instances_sent`).
     listed_things: GpuBuffer<u32>,
@@ -2857,6 +2904,9 @@ pub struct Store {
     /// frame the last was, and when the first was made (s).
     pins: Vec<u32>,
     pins_sent: u32,
+    /// The pins a store is loaded once it has sent (every kind's when it was made: a kind made
+    /// again within its edits asks for its own and the store draws on, `reshaped`).
+    pins_needed: u32,
     pins_frame: u32,
     load_began: f64,
     loaded_said: bool,
@@ -3051,6 +3101,11 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         of_thing: Vec::new(),
         thing_states: Vec::new(),
         thing_ids: Vec::new(),
+        base_ids: Vec::new(),
+        reshapes: Vec::new(),
+        reshape_boxes: Vec::new(),
+        forgets: Vec::new(),
+        trees_due: false,
         placed_at: Vec::new(),
         listed_things: buffer(1),
         listed_n: 0,
@@ -3071,6 +3126,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         trees_sent: true,
         pins: Vec::new(),
         pins_sent: 0,
+        pins_needed: 0,
         pins_frame: 0,
         load_began: 0.0,
         loaded_said: false,
@@ -3245,6 +3301,22 @@ impl Store {
                 return
             }
         }
+        // (A thing cut since the last frame, its kind its alone: its kind made again within the
+        // cuts' box, `reshaped`, not a kind made anew.)
+        match (own.edit_base_hash(), own.dirty_region()) {
+            (Some(base), Some(dirty)) => {
+                if i < u32(self.of_thing.len()) {
+                    let kp = self.of_thing[i]
+                    if kp != NO_KIND && kp < u32(self.base_ids.len()) && self.base_ids[kp] == base && self.alone_in(kp, i) {
+                        self.ids[kp] = id
+                        self.reshapes.push(kp)
+                        self.reshape_boxes.push(dirty)
+                        return
+                    }
+                }
+            },
+            _ => {},
+        }
         if u32(self.ids.len()) >= KINDS {
             panic("engine::march::store: a store holds `KINDS` kinds at the most")
         }
@@ -3254,6 +3326,10 @@ impl Store {
             self.load_began = now()
         }
         self.ids.push(id)
+        self.base_ids.push(match own.edit_base_hash() {
+            Some(h) => h,
+            None => 0,
+        })
         self.kind_lo.push(bx.lo - vec3(JOIN_REACH * join))
         self.kind_hi.push(bx.hi + vec3(JOIN_REACH * join))
         self.kind_join.push(join)
@@ -3328,6 +3404,12 @@ impl Store {
         if !self.treed[k] {
             self.grown(k, own)
         }
+        for r in 0..u32(self.reshapes.len()) {
+            if self.reshapes[r] == k {
+                self.reshaped(k, own, self.reshape_boxes[r])
+                self.reshapes[r] = NO_KIND
+            }
+        }
         if self.sources[k] == NO_KIND {
             self.sources[k] = i
         }
@@ -3343,6 +3425,187 @@ impl Store {
             self.of_thing[i] = k
             self.placed_at[i] = pl
             self.place(i, k, pl.turn, pl.at, body)
+        }
+    }
+
+    /// Whether thing `i` is the only thing of kind `k`.
+    fn alone_in(self, k: u32, i: u32) -> bool {
+        for j in 0..u32(self.of_thing.len()) {
+            if j != i && self.of_thing[j] == k {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Kind `k` made again from its own field `own` within `dirty` (its own frame: where `own`
+    /// differs from the field the kind was made of, `Surface::dirty_region`): its tree's cells
+    /// there decided again (and every cell whose node's box meets there: a node of many cells
+    /// is drawn by its box), its plane nodes there put by the new ones, its bricks there dropped
+    /// from the store (`store_forgot`: asked again, they are baked from `own`), its coarsest
+    /// bricks there asked for again, and the kind weighed and its light summed again. An edit's
+    /// cost is its box's, not its thing's.
+    fn reshaped<M: Field<Substance> + Physical>(mut self, k: u32, own: M, dirty: Box3) {
+        let began = now()
+        let cell = self.cell()
+        let a = self.part_lo[k]
+        let n = vec3u((self.part_hi[k] - a) / cell + vec3(0.5))
+        let o = k * SURVEY_WORDS
+        let first = self.tree_words[o + 7]
+        let dlo = dirty.lo + self.shifts[k]
+        let dhi = dirty.hi + self.shifts[k]
+        // The cells there, and every cell whose node's box meets there.
+        var c0 = n
+        var c1 = vec3u(0)
+        for idx in 0..(n.x * n.y * n.z) {
+            let c = vec3u(idx % n.x, (idx / n.x) % n.y, idx / (n.x * n.y))
+            let clo = a + vec3(c) * cell
+            var meets = boxes_meet(clo, clo + vec3(cell), dlo, dhi)
+            let w = self.tree_cells[first + idx]
+            if !meets {
+                if cell_what(w) == SPLIT {
+                    for j in 0..(SUB * SUB * SUB) {
+                        meets = meets || self.node_meets(cell_node(self.tree_cells[cell_node(w) + j]), dlo, dhi)
+                    }
+                } else {
+                    meets = self.node_meets(cell_node(w), dlo, dhi)
+                }
+            }
+            if meets {
+                c0 = min(c0, c)
+                c1 = max(c1, c + vec3u(1))
+            }
+        }
+        if c1.x <= c0.x || c1.y <= c0.y || c1.z <= c0.z {
+            return
+        }
+        let ns = c1 - c0
+        let m = matter(own.translate(self.shifts[k]))
+        let ways = Ways { patterned: self.finish_work[k] <= FINISH_WORK_MOST, opaque: !own.field_facts().may_transmit }
+        let t = survey_of(m, a + vec3(c0) * cell, cell, ns, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
+        let rlo = a + vec3(c0) * cell
+        let rhi = a + vec3(c1) * cell
+        // Its nodes, after every node; its plane nodes put for the kind's there.
+        let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
+        var planes: Vec<u32> = Vec::new()
+        self.nodes_kept(t, mut planes)
+        var kept: Vec<u32> = Vec::new()
+        var at = NO_KIND
+        for j in 0..(u32(self.plane_list.len()) / 2) {
+            let pn = self.plane_list[j * 2]
+            let pk = self.plane_list[j * 2 + 1]
+            if pk == k {
+                if at == NO_KIND {
+                    at = u32(kept.len())
+                }
+                if !self.node_meets(pn, rlo + vec3(1.0e-4), rhi - vec3(1.0e-4)) {
+                    kept.push(pn)
+                    kept.push(pk)
+                }
+            } else {
+                kept.push(pn)
+                kept.push(pk)
+            }
+        }
+        if at == NO_KIND {
+            at = u32(kept.len())
+        }
+        var list: Vec<u32> = Vec::new()
+        for j in 0..at {
+            list.push(kept[j])
+        }
+        for j in 0..u32(planes.len()) {
+            list.push(node_base + planes[j])
+            list.push(k)
+        }
+        for j in at..u32(kept.len()) {
+            list.push(kept[j])
+        }
+        self.plane_list = take list
+        // Its cells, each where it is in the kind's grid; a split cell's own grid after every cell.
+        let subs_base = u32(self.tree_cells.len())
+        for j in 0..u32(t.subs.len()) {
+            let w = t.subs[j]
+            self.tree_cells.push(word(w >> 29, node_base + (w & 0x1FFFFFFF)))
+        }
+        var samples: u32 = 0
+        for c in 0..u32(t.cells.len()) {
+            let w = t.cells[c]
+            let what = w >> 29
+            let sc = vec3u(c % ns.x, (c / ns.x) % ns.y, c / (ns.x * ns.y))
+            let g = c0 + sc
+            self.tree_cells[first + g.x + (g.y + g.z * n.y) * n.x] = if what == SPLIT { word(SPLIT, subs_base + (w & 0x1FFFFFFF)) } else { word(what, node_base + (w & 0x1FFFFFFF)) }
+            var has = what == SAMPLES
+            if what == SPLIT {
+                for j in 0..(SUB * SUB * SUB) {
+                    if t.subs[(w & 0x1FFFFFFF) + j] >> 29 == SAMPLES {
+                        has = true
+                    }
+                }
+            }
+            if has {
+                samples += 1
+                let bc = brick_at(a + (vec3(g) + vec3(0.5)) * cell, self.origin, self.fine, LEVELS - 1)
+                self.pins.push(key_word(LEVELS - 1, bc) + 1)
+                self.pins.push(bc.z | PIN_BIT)
+            }
+        }
+        // (Its tree as the GPU reads it, sent with its bricks dropped: at this frame's bake.)
+        self.trees_due = true
+        // Its bricks there dropped, at this frame's bake (the frame draws them as they were, and
+        // its bake takes the coarsest asked again first): asked again, they are baked from the
+        // field as it is now.
+        self.forgets.push(rlo)
+        self.forgets.push(rhi)
+        let ms = (now() - began) * 1000.0
+        print(f"store: kind {k} made again within its edits: {ns.x} by {ns.y} by {ns.z} cells of {n.x} by {n.y} by {n.z}, {samples} with samples, {t.asked} boxes asked, {ms} ms")
+        self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
+        self.kind_lit(k, own)
+    }
+
+    /// Whether node `nd`'s box (the store's space) meets the box `lo` to `hi`.
+    fn node_meets(self, nd: u32, lo: vec3, hi: vec3) -> bool {
+        let b = nd * NODE_TEXELS * 4
+        let nlo = vec3(bitcast_f32(self.tree_nodes[b + 16]), bitcast_f32(self.tree_nodes[b + 17]), bitcast_f32(self.tree_nodes[b + 18]))
+        let nhi = vec3(bitcast_f32(self.tree_nodes[b + 20]), bitcast_f32(self.tree_nodes[b + 21]), bitcast_f32(self.tree_nodes[b + 22]))
+        boxes_meet(nlo, nhi, lo, hi)
+    }
+
+    /// A survey's nodes after every node (`tree_nodes`, `NODE_TEXELS` texels each), and its plane
+    /// nodes' places among them into `planes`.
+    fn nodes_kept(mut self, t: Survey, planes: mut Vec<u32>) {
+        for j in 0..u32(t.nodes.len()) {
+            let nd = t.nodes[j]
+            let f = nd.finish
+            let fe = f.given_off()
+            let e = nd.what == EMPTY
+            let ws = [
+                nd.plane.x, nd.plane.y, nd.plane.z, nd.plane.w,
+                if e { nd.outer_lo.x } else { f.albedo.x }, if e { nd.outer_lo.y } else { f.albedo.y }, if e { nd.outer_lo.z } else { f.albedo.z }, if e { nd.outer } else { f.roughness },
+                if e { nd.outer_hi.x } else { fe.x }, if e { nd.outer_hi.y } else { fe.y }, if e { nd.outer_hi.z } else { fe.z }, if e { nd.middle } else { f.metallic },
+                if e { nd.low.x } else { f.ior }, if e { nd.low.y } else { f.transmission }, if e { nd.low.z } else { f.subsurface }, if e { nd.low.w } else { f.coat },
+                nd.lo.x, nd.lo.y, nd.lo.z, 0.0,
+                nd.hi.x, nd.hi.y, nd.hi.z, 0.0,
+            ]
+            for w in 0..(NODE_TEXELS * 4) {
+                self.tree_nodes.push(bitcast_u32(ws[w]))
+            }
+            if nd.what == PLANE {
+                planes.push(j)
+            }
+        }
+    }
+
+    /// Kind `k`'s light, where it may give off any, summed in its own frame (`own`) and read back.
+    fn kind_lit<M: Field<Substance>>(mut self, k: u32, own: M) {
+        while u32(self.kind_lights.len()) <= k {
+            self.kind_lights.push(no_light())
+        }
+        if own.field_facts().may_emit {
+            var summer = lights()
+            summer.summed_into(own, mut self.kind_light_buf, k)
+            self.light_reads.push(read(self.kind_light_buf.span(k, 1)))
+            self.light_kinds.push(k)
         }
     }
 
@@ -3370,26 +3633,11 @@ impl Store {
         let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
         let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
         let cell_base = u32(self.tree_cells.len())
-        for j in 0..u32(t.nodes.len()) {
-            let nd = t.nodes[j]
-            let f = nd.finish
-            let fe = f.given_off()
-            let e = nd.what == EMPTY
-            let ws = [
-                nd.plane.x, nd.plane.y, nd.plane.z, nd.plane.w,
-                if e { nd.outer_lo.x } else { f.albedo.x }, if e { nd.outer_lo.y } else { f.albedo.y }, if e { nd.outer_lo.z } else { f.albedo.z }, if e { nd.outer } else { f.roughness },
-                if e { nd.outer_hi.x } else { fe.x }, if e { nd.outer_hi.y } else { fe.y }, if e { nd.outer_hi.z } else { fe.z }, if e { nd.middle } else { f.metallic },
-                if e { nd.low.x } else { f.ior }, if e { nd.low.y } else { f.transmission }, if e { nd.low.z } else { f.subsurface }, if e { nd.low.w } else { f.coat },
-                nd.lo.x, nd.lo.y, nd.lo.z, 0.0,
-                nd.hi.x, nd.hi.y, nd.hi.z, 0.0,
-            ]
-            for w in 0..(NODE_TEXELS * 4) {
-                self.tree_nodes.push(bitcast_u32(ws[w]))
-            }
-            if nd.what == PLANE {
-                self.plane_list.push(node_base + j)
-                self.plane_list.push(k)
-            }
+        var planes: Vec<u32> = Vec::new()
+        self.nodes_kept(t, mut planes)
+        for j in 0..u32(planes.len()) {
+            self.plane_list.push(node_base + planes[j])
+            self.plane_list.push(k)
         }
         // The cells, then the split cells' own grids after them: a node's number and a split
         // cell's grid's start made every kind's.
@@ -3438,6 +3686,7 @@ impl Store {
         self.tree_words[o + 6] = n.z
         self.tree_words[o + 7] = cell_base
         self.trees_sent = false
+        self.pins_needed = u32(self.pins.len())
         // Its materials, each held to the ranges of real matter, into the build's table.
         var mats: Vec<Material> = Vec::new()
         own.materials(mut mats)
@@ -3456,16 +3705,7 @@ impl Store {
         let ms = (now() - began) * 1000.0
         print(f"store: kind {k}: its survey {n.x} by {n.y} by {n.z} cells of {cell} m: {t.cells_of(EMPTY)} empty, {t.cells_of(SOLID)} solid, {t.cells_of(PLANE)} plane in {t.nodes_of(PLANE)} nodes, {t.cells_of(SAMPLES)} samples, {t.split()} split, {samples} with samples; {t.asked} boxes asked, {ms} ms; its materials: {names}")
         self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
-        // (Its light, where it may give off any, summed in its own frame and read back.)
-        while u32(self.kind_lights.len()) <= k {
-            self.kind_lights.push(no_light())
-        }
-        if own.field_facts().may_emit {
-            var summer = lights()
-            summer.summed_into(own, mut self.kind_light_buf, k)
-            self.light_reads.push(read(self.kind_light_buf.span(k, 1)))
-            self.light_kinds.push(k)
-        }
+        self.kind_lit(k, own)
     }
 
     /// Each thing's motion since the last frame this was asked, into `out` (two words a thing,
@@ -3532,7 +3772,7 @@ impl Store {
     /// Whether every kind's coarsest bricks are baked: until then a frame's reads may find none
     /// (the scene should not run its time).
     pub fn loaded(mut self) -> bool {
-        let done = self.begun && self.pins_sent * 2 >= u32(self.pins.len()) && self.frame >= self.pins_frame + 2
+        let done = self.begun && self.pins_sent * 2 >= self.pins_needed && self.frame >= self.pins_frame + 2
         if done && !self.loaded_said && self.load_began > 0.0 {
             self.loaded_said = true
             print(f"store: loaded in {(now() - self.load_began) * 1000.0} ms and {self.frame - FIRST_FRAME} frames: {u32(self.ids.len())} kinds, {u32(self.pins.len()) / 2} coarsest bricks, {u32(self.tree_cells.len())} cells, {u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)} nodes")
@@ -3554,8 +3794,11 @@ impl Store {
     /// (`matter::mass`, a column an invocation, in runs each a share of the GPU's step), read
     /// back for `said`.
     fn weigh<M: Physical>(mut self, k: u32, own: M, b: Box3) {
-        self.bodies.push(inertial_of([0.0; 10]))
-        self.weighed.push(false)
+        while u32(self.bodies.len()) <= k {
+            self.bodies.push(inertial_of([0.0; 10]))
+            self.weighed.push(false)
+        }
+        self.weighed[k] = false
         let g = grid(b)
         let cols = g.n.x * g.n.y
         var out: GpuBuffer<u32> = buffer(cols * MOMENT_WORDS)
@@ -4248,6 +4491,19 @@ impl Store {
     pub fn tend<W: World>(mut self, world: W, v: View, bias: f32, place: Texture<Rgba32Float>, frame: u32) {
         self.frame += 1
         let mask = self.buckets - 1
+        // (The bricks of kinds made again within their edits, dropped, and their trees sent:
+        // `reshaped`; the next frame draws both as the kinds are now.)
+        if self.trees_due {
+            self.trees_due = false
+            self.trees_sent = false
+        }
+        if self.forgets.len() > 0 {
+            label("store_forgot")
+            for j in 0..(u32(self.forgets.len()) / 2) {
+                dispatch(store_forgot.bind(lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], origin: self.origin, fine: self.fine, slots: self.slots, mask: self.buckets - 1, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index), over: self.slots)
+            }
+            self.forgets = Vec::new()
+        }
         self.pinned(self.most / 2)
         label("store_seen")
         // (In bands of rows, each a share of the GPU's step at the most: every point the bound,
@@ -4310,7 +4566,11 @@ impl Store {
             jobs[n * JOB_WORDS + 1] = self.pins[self.pins_sent * 2 + 1]
             n += 1
             self.pins_sent += 1
-            self.pins_frame = self.frame
+            // (The frame the pins a store is loaded by were sent: a kind made again within its
+            // edits draws on as its own are baked.)
+            if self.pins_sent * 2 <= self.pins_needed {
+                self.pins_frame = self.frame
+            }
         }
         write(mut self.jobs, 0, jobs)
         write(mut self.state, 1, [n])
