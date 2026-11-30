@@ -93,13 +93,56 @@ pub fn survey_cell(trees: [u32], cells: [u32], kind: u32, q: vec3) -> u32 {
     cells[cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
 }
 
-/// The instances a store holds at the most, an instance's words in its list of them (its
-/// turn's four; then `at` and its kind (a word), `lo` and `hi`, each three and one unused; then
-/// the low and high corners of its box in the world, the same), and the instances a point is
-/// asked of at the most (`HELD`).
-pub const PLACED: u32 = 16
+/// An instance's words in the store's list of them: its turn's four; then `at` and its kind (a
+/// word), `lo` and `hi`, each three and one unused; then the low and high corners of its box in
+/// the world, the same.
 pub const PLACE_WORDS: u32 = 24
-pub const HELD: u32 = 3
+
+/// The grid of near things (`store::near_put`): a box round every instance's box in the world,
+/// cut in cells, `NEAR_ACROSS` at the most along its longest side; each cell `NEAR_WORDS` words:
+/// how many instances' boxes meet it, how near any other instance's box comes to it (an `f32`'s
+/// bits), and the first `NEAR_MOST` of those that meet it. A read asks the cell that holds its
+/// point, and no other instance.
+pub const NEAR_ACROSS: f32 = 32.0
+pub const NEAR_MOST: u32 = 16
+pub const NEAR_WORDS: u32 = NEAR_MOST + 2
+/// The instances whose boxes hold a point that a read asks of their matter, at the most (those
+/// listed first; a point is in more than this many boxes nowhere in the game's worlds).
+pub const HELD: u32 = 4
+
+/// A grid of near things: its low corner, its cell (m) and its cells each way.
+pub struct NearGrid: Copy + GpuData {
+    pub lo: vec3,
+    pub cell: f32,
+    pub dims: vec3u,
+    pub pad: u32,
+}
+
+/// A point outside a grid of near things (`NearGrid::at`).
+pub const NO_CELL: u32 = 0xFFFFFFFF
+
+impl NearGrid {
+    /// The first word of the cell that holds `p`, or `NO_CELL`.
+    pub fn at(self, p: vec3) -> u32 {
+        let u = (p - self.lo) / self.cell
+        if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= f32(self.dims.x) || u.y >= f32(self.dims.y) || u.z >= f32(self.dims.z) {
+            return NO_CELL
+        }
+        let c = vec3u(u)
+        (c.x + (c.y + c.z * self.dims.y) * self.dims.x) * NEAR_WORDS
+    }
+
+    /// How far `p` is from the grid's box (0 inside it).
+    pub fn beyond(self, p: vec3) -> f32 {
+        let hi = self.lo + vec3(self.dims) * self.cell
+        length(max(max(self.lo - p, p - hi), vec3(0.0)))
+    }
+}
+
+/// How far `p` is from an instance's box in the world, `lo` to `hi` (0 inside it).
+pub fn box_beyond(lo: vec3, hi: vec3, p: vec3) -> f32 {
+    length(max(max(lo - p, p - hi), vec3(0.0)))
+}
 
 /// An instance: a part of the store's own space (`lo` to `hi`: a kind's box and a brick's reach
 /// round it) placed in the world. A kind's bricks are baked once, where the kind is in the
@@ -150,30 +193,13 @@ pub fn placing_of(places: [u32], i: u32) -> Placing {
     }
 }
 
-/// The instances whose boxes in the world hold `p` (a box along the world's axes round the
-/// instance's part of the store's space as placed: a point outside it is not the instance's,
-/// at two reads), `HELD` at the most (`PLACED` for none), and 1 where more do.
-pub fn holders_of(places: [u32], count: u32, p: vec3) -> vec4u {
-    var h = vec4u(PLACED, PLACED, PLACED, 0)
-    for i in 0..PLACED {
-        if i < count {
-            let o = i * PLACE_WORDS + 16
-            let lo = vec3(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2]))
-            let hi = vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6]))
-            if p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z {
-                if h.x == PLACED {
-                    h.x = i
-                } else if h.y == PLACED {
-                    h.y = i
-                } else if h.z == PLACED {
-                    h.z = i
-                } else {
-                    h.w = 1
-                }
-            }
-        }
-    }
-    h
+/// Instance `i`'s box in the world, from a store's list of instances.
+pub fn box_of(places: [u32], i: u32) -> (vec3, vec3) {
+    let o = i * PLACE_WORDS + 16
+    (
+        vec3(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2])),
+        vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6])),
+    )
 }
 
 /// The box along the axes round the box `lo` to `hi` turned by `turn`: its low and high corners.
@@ -253,7 +279,8 @@ const FAR_LESS: f32 = 0.8661
 
 /// The store's samples of a still world as a field (`Store::seen`): its index, its distances and
 /// its substances; its instances (`Placing`, six texels each: its turn; `at` and its kind; `lo`;
-/// `hi`; its box in the world's low and high corners) and how many; every kind's tree (`trees`,
+/// `hi`; its box in the world's low and high corners) and the grid of near things that lists
+/// them (`near`, its words a texel each, and `grid`); every kind's tree (`trees`,
 /// two texels a kind: its grid's low corner and cell, its cells each way and where its cells
 /// start), their cells (`cells`) and their nodes (`nodes`, `NODE_TEXELS` a node); the store's
 /// low corner, finest voxel (m), atlas across and up in bricks, and index's buckets less 1; the
@@ -266,7 +293,8 @@ pub struct Baked: Copy + GpuData {
     pub qb: Texture3dHandle<Rgba16Float>,
     pub qc: Texture3dHandle<Rgba16Float>,
     pub places: Texture3dHandle<Rgba32Float>,
-    pub count: u32,
+    pub near: Texture3dHandle<R32Uint>,
+    pub grid: NearGrid,
     pub trees: Texture3dHandle<Rgba32Float>,
     pub cells: Texture3dHandle<R32Uint>,
     pub nodes: Texture3dHandle<Rgba32Float>,
@@ -308,23 +336,43 @@ impl Baked {
         }
     }
 
-    /// The instances whose boxes in the world hold `p` (`holders_of`, from the texture).
-    fn holders(self, p: vec3) -> vec4u {
-        let t = self.places
-        var h = vec4u(PLACED, PLACED, PLACED, 0)
-        for i in 0..PLACED {
-            if i < self.count {
-                let lo = t.load(x: 4, y: i, z: 0)
-                let hi = t.load(x: 5, y: i, z: 0)
-                if p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z {
-                    if h.x == PLACED {
-                        h.x = i
-                    } else if h.y == PLACED {
-                        h.y = i
-                    } else if h.z == PLACED {
-                        h.z = i
-                    } else {
-                        h.w = 1
+    /// The instances listed in cell `c` (its first word) whose boxes in the world hold `p`, `HELD`
+    /// at the most (`NO_CELL` for none); and, into `f`, how near the boxes of the rest come
+    /// (`margin`). (A box is a cheap ask; an instance's matter is not: the most a point asks of
+    /// is bounded apart from how many its cell lists.)
+    fn holders(self, c: u32, p: vec3, f: mut f32) -> vec4u {
+        var h = vec4u(NO_CELL)
+        var held: u32 = 0
+        let margin = self.margin()
+        let n = min(self.near_word(c), NEAR_MOST)
+        for j in 0..NEAR_MOST {
+            if j < n {
+                let i = self.near_word(c + 2 + j)
+                let (lo, hi) = self.box_of(i)
+                let e = box_beyond(lo, hi, p)
+                if e > 0.0 {
+                    f = min(f, max(e, margin))
+                } else if held < HELD {
+                    if held == 0 { h.x = i } else if held == 1 { h.y = i } else if held == 2 { h.z = i } else { h.w = i }
+                    held += 1
+                }
+            }
+        }
+        h
+    }
+
+    /// The first instance listed where `p` is whose box in the world holds it, or `NO_CELL`.
+    fn first_holder(self, p: vec3) -> u32 {
+        let c = self.grid.at(p)
+        var h = NO_CELL
+        if c != NO_CELL {
+            let n = min(self.near_word(c), NEAR_MOST)
+            for j in 0..NEAR_MOST {
+                if h == NO_CELL && j < n {
+                    let i = self.near_word(c + 2 + j)
+                    let (lo, hi) = self.box_of(i)
+                    if box_beyond(lo, hi, p) <= 0.0 {
+                        h = i
                     }
                 }
             }
@@ -332,25 +380,22 @@ impl Baked {
         h
     }
 
-    /// How far `p` is from the matter of the instances that do not hold it, at the least: no
-    /// nearer than the nearest of their boxes in the world, and no nearer than a tree's cell (a
-    /// kind's matter is a cell or more inside its part, `store::Store::lay_out`, and a point
-    /// outside an instance's box is outside its part), so a ray is not stopped at a box's face.
-    fn outside(self, p: vec3) -> f32 {
-        let t = self.places
-        let cell = self.fine * f32(BRICK << (LEVELS - 1))
-        var d: f32 = 1.0e30
-        for i in 0..PLACED {
-            if i < self.count {
-                let lo = t.load(x: 4, y: i, z: 0).xyz
-                let hi = t.load(x: 5, y: i, z: 0).xyz
-                let e = length(max(max(lo - p, p - hi), vec3(0.0)))
-                if e > 0.0 {
-                    d = min(d, max(e, cell))
-                }
-            }
-        }
-        d
+    /// Word `w` of the grid of near things.
+    fn near_word(self, w: u32) -> u32 {
+        let e = texel_of(w)
+        self.near.load(x: e.x, y: e.y, z: e.z)
+    }
+
+    /// Instance `i`'s box in the world.
+    fn box_of(self, i: u32) -> (vec3, vec3) {
+        (self.places.load(x: 4, y: i, z: 0).xyz, self.places.load(x: 5, y: i, z: 0).xyz)
+    }
+
+    /// A tree's cell (m): a kind's matter is a cell or more inside its part
+    /// (`store::Store::lay_out`), so a point outside an instance's box is that far from its
+    /// matter at the least, and a ray is not stopped at a box's face.
+    fn margin(self) -> f32 {
+        self.fine * f32(BRICK << (LEVELS - 1))
     }
 
     /// The cell word of kind `kind`'s tree at the store's point `q` (`survey_cell`, from the
@@ -417,9 +462,9 @@ impl Baked {
     pub fn levels_at(self, p: vec3) -> vec2u {
         var real: u32 = 0
         var what: u32 = 4
-        let h = self.holders(p)
-        if h.x < PLACED {
-            let pl = self.placing(h.x)
+        let h = self.first_holder(p)
+        if h != NO_CELL {
+            let pl = self.placing(h)
             let q = pl.to_store(p)
             let w = self.cell(pl.kind, q)
             what = if w == OUTSIDE { 4 } else { cell_what(w) }
@@ -633,27 +678,33 @@ impl Baked {
     /// samples) and nearest: its cell's word and `p` in the store's space (`OUTSIDE` for none);
     /// and a solid node's word there, if any.
     fn surface_at(self, p: vec3, want: u32, fr: f32) -> (u32, vec3, u32) {
-        let h = self.holders(p)
         var best: f32 = 1.0e30
         var w = OUTSIDE
         var solid = OUTSIDE
         var q = p
-        for j in 0..HELD {
-            let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
-            if i < PLACED {
-                let (d, wi) = self.instance_far(i, p, want, fr)
-                if wi != OUTSIDE && cell_what(wi) >= PLANE && abs(d) < best {
-                    best = abs(d)
-                    w = wi
-                    q = self.placing(i).to_store(p)
-                }
-                if wi != OUTSIDE && cell_what(wi) == SOLID {
-                    solid = wi
+        let c = self.grid.at(p)
+        if c != NO_CELL {
+            var f: f32 = 1.0e30
+            let h = self.holders(c, p, mut f)
+            for j in 0..HELD {
+                let i = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else { h.w }
+                if i != NO_CELL {
+                    let (d, wi) = self.instance_far(i, p, want, fr)
+                    if wi != OUTSIDE && cell_what(wi) >= PLANE && abs(d) < best {
+                        best = abs(d)
+                        w = wi
+                        q = self.placing(i).to_store(p)
+                    }
+                    if wi != OUTSIDE && cell_what(wi) == SOLID {
+                        solid = wi
+                    }
                 }
             }
         }
         (w, q, solid)
     }
+
+
 }
 
 /// An empty node's distance at the least, in the eye's pixels there (`Baked::instance_far`):
@@ -664,24 +715,29 @@ const MET_LESS: f32 = 0.6
 const NEAR_PIXELS: f32 = 8.0
 
 impl Surface for Baked {
-    /// Through each instance that holds `p`, the nearest of what its kind's tree and bricks say
-    /// (`instance_far`), and no farther than the box of any instance that does not (`outside`).
+    /// Through each instance the grid of near things lists where `p` is: of those whose boxes hold
+    /// `p`, what its kind's tree and bricks say (`instance_far`); of the rest, how near their
+    /// boxes are (`margin`); and no nearer than the cell's bound for every other instance.
     fn distance(self, p: vec3) -> f32 {
-        let h = self.holders(p)
-        if h.x == PLACED {
-            return self.outside(p)
+        let c = self.grid.at(p)
+        let margin = self.margin()
+        if c == NO_CELL {
+            return max(self.grid.beyond(p), margin)
         }
         let (want, fr) = self.level_at(p)
-        var f: f32 = self.outside(p)
+        // (No instance the cell does not list comes nearer it than its bound.)
+        var f = max(bitcast_f32(self.near_word(c + 1)), margin)
+        let h = self.holders(c, p, mut f)
         for j in 0..HELD {
-            let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
-            if i < PLACED {
+            let i = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else { h.w }
+            if i != NO_CELL {
                 let (d, _) = self.instance_far(i, p, want, fr)
                 f = min(f, d)
             }
         }
         f
     }
+
 
     /// Its distance: a read, cheaper than a bound's test.
     fn distance_within(self, p: vec3, most: f32) -> f32 {

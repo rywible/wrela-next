@@ -42,8 +42,9 @@
 // the store's low corner (13 bits each way).
 
 use march::baked::{
-    BARE_BIT, BRICK, Baked, GONE, Placing, HELD, INDEX_W, LEVELS, NO_SLOT, OUTSIDE, PLACED, PLACE_WORDS, STUFF_TEX, TEX,
-    SURVEY_WORDS, WAYS, box_turned, brick_at, bucket_of, cell_node, cell_what, holders_of, is_real, key_word,
+    BARE_BIT, BRICK, Baked, GONE, Placing, INDEX_W, LEVELS, NEAR_ACROSS, NEAR_MOST, NEAR_WORDS, NO_CELL, NO_SLOT,
+    NearGrid, OUTSIDE, PLACE_WORDS, STUFF_TEX, TEX, SURVEY_WORDS, WAYS, box_beyond, box_of, box_turned, brick_at,
+    bucket_of, cell_node, cell_what, is_real, key_word,
     placing_of, texel_of, survey_cell,
 }
 use march::survey::{EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SOLID, SPLIT, SUB, Survey, survey_of, word}
@@ -66,7 +67,7 @@ use std::gpu::{
     VertexIndex, WithDepthBehind, begin_pass_with_depth, buffer, depth_texture, dispatch, draw,
     kernel_work, label, limits, read, sampler, texture3d, write,
 }
-use std::hash::{Hasher, StateHash, canonical_bits}
+use std::hash::{Hasher, StateHash, canonical_bits, state_hash}
 use std::io::{Pending, print}
 use std::quat::Quat
 use std::time::now
@@ -84,6 +85,8 @@ const KEEP: u32 = 30
 /// The store's first frame's number: far enough past 0 that a slot never used (its frame 0) is
 /// past `KEEP` from the first frame on.
 const FIRST_FRAME: u32 = 1000
+/// The slots round the atlas a job tries for one free (`store_take`): a store near full has few.
+const TAKE_TRIES: u32 = 32
 const PINNED: u32 = 0xFFFFFFF0
 const PIN_BIT: u32 = 0x80000000
 /// The level whose brick is a cell of a split cell's own grid (`march::survey::SUB` a cell's side):
@@ -99,7 +102,11 @@ const RUN_SHARE: f32 = 0.25
 
 /// The kinds a store holds at the most, the words of a kind's part of the store's space (its low
 /// and high corners, each three and one unused), and what is said of a kind that has none.
-pub const KINDS: u32 = PLACED
+pub const KINDS: u32 = 16
+/// The instances a store's buffers hold first: they grow, a power of two, with the world's.
+const INSTANCES_FIRST: u32 = 16
+/// The instances a run of `near_put` puts in the grid of near things.
+const NEAR_RUN: u32 = 256
 const KIND_WORDS: u32 = 8
 const NO_KIND: u32 = 0xFFFFFFFF
 
@@ -265,7 +272,8 @@ fn store_seen(
     fine: f32,
     mask: u32,
     frame: u32,
-    count: u32,
+    grid: NearGrid,
+    near: [u32],
     places: [u32],
     trees: [u32],
     cells: [u32],
@@ -299,11 +307,11 @@ fn store_seen(
     let side = fine * f32(BRICK << want)
     var late: u32 = 0
     var held = false
-    let h = holders_of(places, count, p)
-    for j in 0..HELD {
-        let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
-        if i < PLACED {
-            let pl = placing_of(places, i)
+    let nc = grid.at(p)
+    let nn = if nc == NO_CELL { 0 } else { min(near[nc], NEAR_MOST) }
+    for j in 0..NEAR_MOST {
+        if j < nn {
+            let pl = placing_of(places, near[nc + 2 + j])
             let q = pl.to_store(p)
             if pl.holds(q) {
                 if in_samples(trees, cells, pl, q) {
@@ -355,7 +363,8 @@ fn store_outline(
     fine: f32,
     mask: u32,
     frame: u32,
-    count: u32,
+    grid: NearGrid,
+    near: [u32],
     places: [u32],
     trees: [u32],
     cells: [u32],
@@ -383,8 +392,8 @@ fn store_outline(
             if o.w <= 0.0 || o.w > s.w * 1.05 {
                 let dn = v.ray(vec2(f32(nx) + 0.5, f32(ny) + 0.5))
                 // (The instance that holds the ray where it starts holds it for these bricks.)
-                let i = holders_of(places, count, v.at + dn * s.w).x
-                if i < PLACED {
+                let i = first_holder(grid, near, places, v.at + dn * s.w)
+                if i != NO_CELL {
                     let pl = placing_of(places, i)
                     for g in 0..GRAZED {
                         let tn = s.w + f32(g) * side
@@ -399,6 +408,26 @@ fn store_outline(
             }
         }
     }
+}
+
+/// The first instance the grid of near things lists where `p` is whose box in the world holds it
+/// (`near`, from a store's buffer), or `NO_CELL`.
+fn first_holder(grid: NearGrid, near: [u32], places: [u32], p: vec3) -> u32 {
+    let c = grid.at(p)
+    var h = NO_CELL
+    if c != NO_CELL {
+        let n = min(near[c], NEAR_MOST)
+        for j in 0..NEAR_MOST {
+            if h == NO_CELL && j < n {
+                let i = near[c + 2 + j]
+                let (lo, hi) = box_of(places, i)
+                if box_beyond(lo, hi, p) <= 0.0 {
+                    h = i
+                }
+            }
+        }
+    }
+    h
 }
 
 /// Each brick asked for takes a job (`id.x` its place among those asked for), `most` a frame:
@@ -510,7 +539,7 @@ fn store_take(
     let zp = jobs.load(o + 1)
     let z = zp & 0x7FFFFFFF
     var slot = NO_SLOT
-    for _t in 0..8 {
+    for _t in 0..TAKE_TRIES {
         if slot == NO_SLOT {
             let s = state.add(i: 0, value: 1) % slots
             let u = used.load(s)
@@ -779,90 +808,178 @@ fn store_parts(jobs: [u32], most: u32, ax: u32, ay: u32, atlas: Texture3d<R16Flo
     }
 }
 
-/// The bricks whose boxes a frame draws, listed (`id.x` a slot), each once for every instance
-/// that holds it (its slot, the instance from bit 19, and from bit 24 the parts drawn): a slot
-/// with a brick whose box may be in view, no more than a level finer than the eye's pixel asks
-/// at its middle, and, where the pixel asks finer than it, not wholly answered by finer bricks:
-/// its parts drawn are those that hold surface (`parts`) and have no finer brick with samples
-/// (it is late there): such a brick, a level coarser than asked or more, into `late`, drawn
-/// after the rest, so a part behind them
-/// fails the depth test before its pixels march. A brick left out is one every pixel of whose box
-/// a finer brick answers.
-/// (No brick is listed by what a frame before showed: a brick that fell out of such a list would
-/// never be seen again.)
+/// The instances whose boxes in the world may be in view (`id.x` an instance), into `visible`:
+/// what the boxes and the planes are listed for (`box_listed`, `plane_listed`).
+@compute(64)
+fn instances_seen(count: u32, places: [u32], v: View, visible: mut Append<u32>, id: GlobalId) {
+    if id.x >= count {
+        return
+    }
+    let (lo, hi) = box_of(places, id.x)
+    if in_view(v, 0.5 * (lo + hi), 0.5 * length(hi - lo)) {
+        let _ = visible.push(id.x)
+    }
+}
+
+/// Whether a sphere about `centre`, `r` m round, may be in view: its middle no farther outside
+/// the view's four sides than `r`.
+fn in_view(v: View, centre: vec3, r: f32) -> bool {
+    let rel = centre - v.at
+    let fx = v.focal * v.size.y / max(v.size.x, 1.0)
+    let z = dot(rel, v.forward)
+    z >= -r && abs(dot(rel, v.right)) * fx <= z + r * (fx + 1.0) && abs(dot(rel, v.up)) * v.focal <= z + r * (v.focal + 1.0)
+}
+
+/// The kind whose part of the store's space holds the middle of the brick of key `key` and depth
+/// `z` (`KINDS` for none).
+fn kind_holding(kinds: u32, boxes: [u32], origin: vec3, fine: f32, key: u32, z: u32) -> u32 {
+    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    let c = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) + vec3(0.5)) * side
+    var at = KINDS
+    for k in 0..KINDS {
+        if at == KINDS && k < kinds {
+            let b = k * KIND_WORDS
+            let lo = vec3(bitcast_f32(boxes[b]), bitcast_f32(boxes[b + 1]), bitcast_f32(boxes[b + 2]))
+            let hi = vec3(bitcast_f32(boxes[b + 4]), bitcast_f32(boxes[b + 5]), bitcast_f32(boxes[b + 6]))
+            if c.x >= lo.x && c.y >= lo.y && c.z >= lo.z && c.x <= hi.x && c.y <= hi.y && c.z <= hi.z {
+                at = k
+            }
+        }
+    }
+    at
+}
+
+/// Whether slot `slot` holds a brick an eye may draw (a key, not kept for its distances alone,
+/// some part of it holding surface), and its key.
+fn drawable(keys: [u32], parts: [u32], slot: u32) -> (bool, u32) {
+    let w = keys[slot * 2]
+    (w != 0 && (w - 1) & BARE_BIT == 0 && parts[slot] != 0, w - 1)
+}
+
+/// Each slot whose brick an eye may draw counted under its kind (`counts`), or (`fill`) put in
+/// its kind's place in `slotted` (from `firsts`, the kinds' counts summed before it): a kind's
+/// bricks, listed once a frame, for each instance of it to draw (`box_listed`).
+@compute(64)
+fn kinds_slotted(fill: u32, slots: u32, keys: [u32], parts: [u32], kinds: u32, boxes: [u32], origin: vec3, fine: f32, firsts: [u32], counts: mut Atomics<u32>, slotted: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= slots {
+        return
+    }
+    let (ok, key) = drawable(keys, parts, id.x)
+    if !ok {
+        return
+    }
+    let k = kind_holding(kinds, boxes, origin, fine, key, keys[id.x * 2 + 1])
+    if k >= KINDS {
+        return
+    }
+    let n = counts.add(i: k, value: 1)
+    if fill != 0 {
+        slotted.store(firsts[k] + n, id.x)
+    }
+}
+
+/// The kinds' counts summed (`firsts`: where each kind's bricks start, then the most of any
+/// kind), and the groups of the pairs of the visible instances and their kinds' bricks
+/// (`args`, invocation 0) and plane nodes (1), `PAIR_ROW` groups a row.
+@compute(1)
+fn kinds_summed(kinds: u32, counts: [u32], seen: [u32], planes: u32, firsts: mut Atomics<u32>, args: mut Slots<DispatchArgs>, id: GlobalId) {
+    var at: u32 = 0
+    var most: u32 = 0
+    for k in 0..KINDS {
+        if id.x == 0 {
+            firsts.store(k, at)
+        }
+        if k < kinds {
+            at += counts[k]
+            most = max(most, counts[k])
+        }
+    }
+    if id.x == 0 {
+        firsts.store(KINDS, most)
+    }
+    // (Invocation 0 the bricks', 1 the plane nodes'.)
+    let pairs = (seen[0] * (if id.x == 0 { most } else { planes }) + 63) / 64
+    args[id] = DispatchArgs { x: min(pairs, PAIR_ROW), y: (pairs + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
+}
+
+/// The groups of a row of a dispatch of pairs (`kinds_summed`): a pair's number is
+/// `id.x + id.y * PAIR_ROW * 64`.
+const PAIR_ROW: u32 = 32768
+
+/// The bricks whose boxes a frame draws, listed (a pair of an instance in view, `visible`, and a
+/// brick of its kind, `slotted`) as each brick's slot and the parts of it drawn (from bit 24),
+/// and its instance: a brick whose box may be in view, no more than a level finer than the
+/// eye's pixel asks at its middle, and, where the pixel asks finer than it, not wholly answered
+/// by finer bricks: its parts drawn are those that hold surface (`parts`) and have no finer
+/// brick with samples (it is late there): such a brick, a level coarser than asked or more, into
+/// `late`, drawn after the rest, so a part behind them fails the depth test before its pixels
+/// march. A brick left out is one every pixel of whose box a finer brick answers. (No brick is
+/// listed by what a frame before showed: a brick that fell out of such a list would never be
+/// seen again.)
 @compute(64)
 fn box_listed(
     keys: [u32],
     parts: [u32],
     index: [u32],
     mask: u32,
-    slots: u32,
-    count: u32,
+    visible: [u32],
+    seen: [u32],
+    firsts: [u32],
+    counts: [u32],
+    slotted: [u32],
     places: [u32],
     v: View,
     origin: vec3,
     fine: f32,
     bias: f32,
-    list: mut Append<u32>,
-    late: mut Append<u32>,
+    list: mut Append<vec2u>,
+    late: mut Append<vec2u>,
     id: GlobalId,
 ) {
-    if id.x >= slots {
+    let most = firsts[KINDS]
+    let pair = id.x + id.y * PAIR_ROW * 64
+    if most == 0 || pair >= seen[0] * most {
         return
     }
-    let w = keys[id.x * 2]
-    if w == 0 || (w - 1) & BARE_BIT != 0 || parts[id.x] == 0 {
+    let i = visible[pair / most]
+    let pl = placing_of(places, i)
+    let n = pair % most
+    if n >= counts[pl.kind] {
         return
     }
-    let key = w - 1
+    let slot = slotted[firsts[pl.kind] + n]
+    let key = keys[slot * 2] - 1
     let k = (key >> 26) & 7
-    let c = vec3u((key >> 13) & 8191, key & 8191, keys[id.x * 2 + 1])
+    let c = vec3u((key >> 13) & 8191, key & 8191, keys[slot * 2 + 1])
     let side = fine * f32(BRICK << k)
     let centre = origin + (vec3(c) + vec3(0.5)) * side
     let r = 0.8661 * side
-    let fx = v.focal * v.size.y / max(v.size.x, 1.0)
-    // (Its parts finer bricks do not answer: asked once, of the first instance that needs it.)
-    var asked_whole = false
-    var open: u32 = 0
-    for i in 0..PLACED {
-        if i < count {
-            let pl = placing_of(places, i)
-            if pl.holds(centre) {
-                let rel = pl.to_world(centre) - v.at
-                let asked = log2(max(length(rel) * v.pixel(), 1.0e-9) / fine) + bias
-                let z = dot(rel, v.forward)
-                // A pixel of its box may ask a level finer than its middle does, and no more.
-                // In view: its middle no farther outside the view's four sides than its half
-                // diagonal.
-                if f32(k) + 1.0 >= floor(asked) && z >= -r && abs(dot(rel, v.right)) * fx <= z + r * (fx + 1.0) && abs(dot(rel, v.up)) * v.focal <= z + r * (v.focal + 1.0) {
-                    var drawn = parts[id.x]
-                    // (Its parts answered by finer bricks are left out only where every pixel of
-                    // its box asks finer than it: by the level asked at its far side.)
-                    let far = log2(max((length(rel) + r) * v.pixel(), 1.0e-9) / fine) + bias
-                    let stands_in = k > 0 && far < f32(k)
-                    if stands_in {
-                        if !asked_whole {
-                            asked_whole = true
-                            let held = parts[id.x]
-                            for part in 0..8 {
-                                if (held >> part) & 1 == 1 {
-                                    let s = found_in(index, mask, k - 1, c * 2 + vec3u(part & 1, (part >> 1) & 1, (part >> 2) & 1))
-                                    if !is_real(s) {
-                                        open = open | (1 << part)
-                                    }
-                                }
-                            }
-                        }
-                        drawn = open
-                    }
-                    if drawn != 0 && asked + 1.0 < f32(k) {
-                        let _ = late.push(id.x | (i << 19) | (drawn << 24))
-                    } else if drawn != 0 {
-                        let _ = list.push(id.x | (i << 19) | (drawn << 24))
-                    }
+    let rel = pl.to_world(centre) - v.at
+    let asked = log2(max(length(rel) * v.pixel(), 1.0e-9) / fine) + bias
+    // A pixel of its box may ask a level finer than its middle does, and no more.
+    if f32(k) + 1.0 < floor(asked) || !in_view(v, pl.to_world(centre), r) {
+        return
+    }
+    var drawn = parts[slot]
+    // (Its parts answered by finer bricks are left out only where every pixel of its box asks
+    // finer than it: by the level asked at its far side.)
+    let far = log2(max((length(rel) + r) * v.pixel(), 1.0e-9) / fine) + bias
+    if k > 0 && far < f32(k) {
+        var open: u32 = 0
+        for part in 0..8 {
+            if (drawn >> part) & 1 == 1 {
+                let s = found_in(index, mask, k - 1, c * 2 + vec3u(part & 1, (part >> 1) & 1, (part >> 2) & 1))
+                if !is_real(s) {
+                    open = open | (1 << part)
                 }
             }
         }
+        drawn = open
+    }
+    if drawn != 0 && asked + 1.0 < f32(k) {
+        let _ = late.push(vec2u(slot | (drawn << 24), i))
+    } else if drawn != 0 {
+        let _ = list.push(vec2u(slot | (drawn << 24), i))
     }
 }
 
@@ -878,10 +995,10 @@ fn box_draws(count: [u32], args: mut Slots<DrawArgs>, id: GlobalId) {
 /// the eye is folded to nothing, so a pixel is drawn once, from the box's near side; with the
 /// eye in the box every face is kept and set at the near plane).
 @vertex
-fn box_vs(list: [u32], keys: [u32], places: [u32], eyes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
-    let slot = list[ii.index] & 524287
-    let which = (list[ii.index] >> 19) & 31
-    let drawn = list[ii.index] >> 24
+fn box_vs(list: [vec2u], keys: [u32], places: [u32], eyes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
+    let slot = list[ii.index].x & 524287
+    let which = list[ii.index].y
+    let drawn = list[ii.index].x >> 24
     let pl = placing_of(places, which)
     let key = keys[slot * 2] - 1
     let k = (key >> 26) & 7
@@ -1051,7 +1168,7 @@ fn brick_slope(s0: vec3, q: vec3, dims: vec3, atlas: Texture3d<R16Float>, smp: S
 // shadow's edge shows nothing finer. A brick not there is asked for: kept for its distances alone,
 // since no eye sees a surface in it.
 
-/// A ray toward the sun's steps at the most.
+/// A ray toward the sun's steps at the most (past them the marcher carries it on).
 const SUN_STEPS: u32 = 72
 
 /// How far into an instance's part a ray toward the sun starts (m): on the part's face, its point
@@ -1167,7 +1284,8 @@ fn sun_through(
     ax: u32,
     ay: u32,
     az: u32,
-    count: u32,
+    sun: SunGrid,
+    shadows: [u32],
     places: [u32],
     ways: [u32],
     trees: [u32],
@@ -1189,123 +1307,59 @@ fn sun_through(
     let l = log2(max(fp, 1.0e-9) / fine) + bias
     let k = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
-    // The instances the ray crosses, the `HELD` it enters first: each as the ray in the store's
-    // space (from `a`, along `b`), its kind, and from where to where along it the ray is in the
-    // instance's part (`s`). Where it is in another's (`past`, from the first of them to the
-    // last), the marcher carries it on.
-    var a0 = vec3(0.0)
-    var a1 = vec3(0.0)
-    var a2 = vec3(0.0)
-    var b0 = vec3(1.0)
-    var b1 = vec3(1.0)
-    var b2 = vec3(1.0)
-    var k0: u32 = 0
-    var k1: u32 = 0
-    var k2: u32 = 0
-    var s0 = vec2(1.0, 0.0)
-    var s1 = vec2(1.0, 0.0)
-    var s2 = vec2(1.0, 0.0)
-    var past = vec2(1.0, 0.0)
-    var crossed: u32 = 0
-    for i in 0..min(count, PLACED) {
-        if i < count {
-            let pl = placing_of(places, i)
-            let a = pl.to_store(o)
-            // (The sun's way in the instance's space is every pixel's alike: `ways`.)
-            let b = vec3(bitcast_f32(ways[i * 4]), bitcast_f32(ways[i * 4 + 1]), bitcast_f32(ways[i * 4 + 2]))
-            let t0 = (pl.lo - a) / b
-            let t1 = (pl.hi - a) / b
-            let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
-            let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
-            if t_in <= t_out {
-                var left = vec2(t_in, t_out)
-                let lk = pl.kind
-                let la = a
-                let lb = b
-                if crossed == 0 {
-                    a0 = a
-                    b0 = b
-                    k0 = lk
-                    s0 = left
-                } else if crossed == 1 {
-                    a1 = a
-                    b1 = b
-                    k1 = lk
-                    s1 = left
-                } else if crossed == 2 {
-                    a2 = a
-                    b2 = b
-                    k2 = lk
-                    s2 = left
-                } else {
-                    // The one of the four entered last is left out.
-                    if s0.x > left.x && s0.x >= s1.x && s0.x >= s2.x {
-                        let was = s0
-                        a0 = la
-                        b0 = lb
-                        k0 = lk
-                        s0 = left
-                        left = was
-                    } else if s1.x > left.x && s1.x >= s2.x {
-                        let was = s1
-                        a1 = la
-                        b1 = lb
-                        k1 = lk
-                        s1 = left
-                        left = was
-                    } else if s2.x > left.x {
-                        let was = s2
-                        a2 = la
-                        b2 = lb
-                        k2 = lk
-                        s2 = left
-                        left = was
-                    }
-                    past = if past.x > past.y { left } else { vec2(min(past.x, left.x), max(past.y, left.y)) }
-                }
-                crossed += 1
-            }
-        }
-    }
-    // Each instance in turn (`j`), from where the ray enters its part (`t`: `INSIDE` in, so the
-    // point is in its kind's grid however its last bit falls); a step reads its kind's tree alone.
-    var j: u32 = 0
-    var t = s0.x + INSIDE
+    // Each instance the grid of the sun's shadows lists where the ray starts (no other is on it),
+    // in turn (`jn`): the ray as it is in the instance's space (from `a`, along `bd`), its kind,
+    // and from where to where along it the ray is in the instance's part (`span`), marched from
+    // where it enters the part (`t`: `INSIDE` in, so the point is in its kind's grid however its
+    // last bit falls) to where it leaves; a step reads its kind's tree alone.
+    let sc = sun.at(o)
+    let nn = if sc == NO_CELL { 0 } else { min(shadows[sc], SUN_MOST) }
+    var jn: u32 = 0
+    var live = false
+    var a = vec3(0.0)
+    var bd = vec3(1.0)
+    var kind: u32 = 0
+    var span = vec2(1.0, 0.0)
+    var t: f32 = 0.0
     var least: f32 = 1.0
     var met = false
     var at_met: f32 = 0.0
-    // (The least `t` an instance left unproven where the steps ran out.)
-    var carry: f32 = 1.0e30
+    var spent = false
     var steps: u32 = 0
     // (How far the spheres of the steps before hold the ray clear: a step longer than its
     // sphere (`OVER`) is kept only where its sphere overlaps theirs, as the marcher's.)
     var reach: f32 = 0.0
     var plain = false
-    for _i in 0..(SUN_STEPS + HELD) {
-        if !met && j < HELD {
-            let span = if j == 0 { s0 } else if j == 1 { s1 } else { s2 }
-            if t > span.y || span.x > span.y {
-                // (This instance's part left, or none: the next's.)
-                j += 1
-                t = (if j == 1 { s1.x } else { s2.x }) + INSIDE
-                reach = t
-                plain = false
+    for _i in 0..(SUN_STEPS + SUN_MOST) {
+        if !met && !spent {
+            if !live {
+                if jn < nn {
+                    let i = shadows[sc + 2 + jn]
+                    jn += 1
+                    let pl = placing_of(places, i)
+                    a = pl.to_store(o)
+                    // (The sun's way in the instance's space is every pixel's alike: `ways`.)
+                    bd = vec3(bitcast_f32(ways[i * 4]), bitcast_f32(ways[i * 4 + 1]), bitcast_f32(ways[i * 4 + 2]))
+                    kind = pl.kind
+                    let t0 = (pl.lo - a) / bd
+                    let t1 = (pl.hi - a) / bd
+                    let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
+                    let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
+                    if t_in <= t_out {
+                        live = true
+                        span = vec2(t_in, t_out)
+                        t = t_in + INSIDE
+                        reach = t
+                        plain = false
+                    }
+                }
+            } else if t > span.y {
+                live = false
             } else if steps >= SUN_STEPS {
-                // (The steps ran out: from here, and from where each instance not marched yet
-                // starts, the marcher's.)
-                carry = min(carry, t)
-                if j < 1 && s1.x <= s1.y {
-                    carry = min(carry, s1.x)
-                }
-                if j < 2 && s2.x <= s2.y {
-                    carry = min(carry, s2.x)
-                }
-                j = HELD
+                spent = true
             } else {
                 steps += 1
-                let bd = if j == 0 { b0 } else if j == 1 { b1 } else { b2 }
-                let q = (if j == 0 { a0 } else if j == 1 { a1 } else { a2 }) + bd * t
-                let kind = if j == 0 { k0 } else if j == 1 { k1 } else { k2 }
+                let q = a + bd * t
                 // What is fine enough to say here: the coarsest level whose voxel is under half
                 // the sun's disc at this far along the ray, no finer than the eye's pixel asks.
                 let need = u32(clamp(floor(log2(max(t * tan, 1.0e-12) / fine)) - 1.0, f32(k), f32(LEVELS - 1)))
@@ -1401,11 +1455,29 @@ fn sun_through(
     if met {
         return vec4(at_met, 1.0, at_met, least)
     }
-    if past.x <= past.y {
-        carry = min(carry, past.x)
+    // (The steps ran out: from where they did, and from where each instance not marched yet
+    // enters, the marcher's.)
+    var carry: f32 = 1.0e30
+    if spent {
+        carry = t
+        for jr in 0..SUN_MOST {
+            if jr >= jn && jr < nn {
+                let i = shadows[sc + 2 + jr]
+                let pl = placing_of(places, i)
+                let ar = pl.to_store(o)
+                let br = vec3(bitcast_f32(ways[i * 4]), bitcast_f32(ways[i * 4 + 1]), bitcast_f32(ways[i * 4 + 2]))
+                let t0 = (pl.lo - ar) / br
+                let t1 = (pl.hi - ar) / br
+                let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
+                let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
+                if t_in <= t_out {
+                    carry = min(carry, t_in)
+                }
+            }
+        }
     }
     // (Out: far past any end, so the marcher's first step leaves it out. A ray whose steps ran
-    // out, or that crossed more instances than are asked, is the marcher's from where it stands.)
+    // out is the marcher's from where it stands.)
     if carry < 1.0e29 {
         return vec4(carry, 2.0, carry, least)
     }
@@ -1473,13 +1545,141 @@ fn placed_words(words: mut Vec<u32>, i: u32, turn: Quat, at: vec3, kind: u32, lo
 /// The store's list of instances into the texture a field reads it from: a texel each of an
 /// instance's six parts (`id.x`), a row an instance; the second's fourth number its kind.
 @compute(64)
-fn places_put(places: [u32], out: mut Texels3d<Rgba32Float>, id: GlobalId) {
-    if id.x >= PLACED * 6 {
+fn places_put(count: u32, places: [u32], out: mut Texels3d<Rgba32Float>, id: GlobalId) {
+    if id.x >= count * 6 {
         return
     }
     let o = id.x * 4
     let last = if id.x % 6 == 1 { f32(places[o + 3]) } else { bitcast_f32(places[o + 3]) }
     out.store_at(id.x % 6, id.x / 6, 0, vec4(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2]), last))
+}
+
+/// Instances `from` to `from + NEAR_RUN` (of `count`) into each cell of the grid of near things
+/// (`id.x` a pair of a cell and an instance; `NearGrid`), its words made empty first
+/// (`near_emptied`): an instance whose box in the world meets the cell counted, and listed while
+/// the cell lists fewer than `NEAR_MOST`; how near the box of each other comes to it (m), the
+/// least kept.
+@compute(64)
+fn near_put(grid: NearGrid, cells: u32, count: u32, from: u32, places: [u32], out: mut Atomics<u32>, id: GlobalId) {
+    let c = id.x % cells
+    let i = from + id.x / cells
+    if id.x >= cells * NEAR_RUN || i >= count {
+        return
+    }
+    let at = vec3u(c % grid.dims.x, (c / grid.dims.x) % grid.dims.y, c / (grid.dims.x * grid.dims.y))
+    let clo = grid.lo + vec3(at) * grid.cell
+    let chi = clo + vec3(grid.cell)
+    let o = c * NEAR_WORDS
+    let (lo, hi) = box_of(places, i)
+    let gap = length(max(max(lo - chi, clo - hi), vec3(0.0)))
+    if gap <= 0.0 {
+        let m = out.add(i: o, value: 1)
+        if m < NEAR_MOST {
+            out.store(o + 2 + m, i)
+        }
+    } else {
+        // (A distance's bits order as it does: it is not under 0.)
+        let _ = out.min(o + 1, bitcast_u32(gap))
+    }
+}
+
+/// The grid of the sun's shadows (`sun_put`): the plane square to the sun's way cut in cells,
+/// `SUN_ACROSS` along its longer side, round every instance's box seen along that way; each cell
+/// `SUN_WORDS` words: how many instances' boxes, seen so, cover it, and the first `SUN_MOST` of
+/// them. A ray toward the sun from a point is in the cell that holds the point seen so, and
+/// crosses no instance that cell does not list.
+pub struct SunGrid: Copy + GpuData {
+    pub across: vec3,
+    pub lo_u: f32,
+    pub up: vec3,
+    pub lo_v: f32,
+    pub cell: f32,
+    pub du: u32,
+    pub dv: u32,
+    pub pad: u32,
+}
+
+const SUN_ACROSS: f32 = 64.0
+const SUN_MOST: u32 = 30
+const SUN_WORDS: u32 = SUN_MOST + 2
+
+impl SunGrid {
+    /// The first word of the cell that holds `p` seen along the sun's way, or `NO_CELL`.
+    fn at(self, p: vec3) -> u32 {
+        let u = (dot(p, self.across) - self.lo_u) / self.cell
+        let v = (dot(p, self.up) - self.lo_v) / self.cell
+        if u < 0.0 || v < 0.0 || u >= f32(self.du) || v >= f32(self.dv) {
+            return NO_CELL
+        }
+        (u32(u) + u32(v) * self.du) * SUN_WORDS
+    }
+}
+
+/// Instances `from` to `from + NEAR_RUN` (of `count`) into each cell of the grid of the sun's
+/// shadows (`id.x` a pair of a cell and an instance; `SunGrid`), its counts made 0 first: an
+/// instance whose box, seen along the sun's way, covers the cell counted, and listed while the
+/// cell lists fewer than `SUN_MOST`.
+@compute(64)
+fn sun_put(sun: SunGrid, cells: u32, count: u32, from: u32, places: [u32], out: mut Atomics<u32>, id: GlobalId) {
+    let c = id.x % cells
+    let i = from + id.x / cells
+    if id.x >= cells * NEAR_RUN || i >= count {
+        return
+    }
+    let (lo, hi) = box_of(places, i)
+    let mid = 0.5 * (lo + hi)
+    let half = 0.5 * (hi - lo)
+    // (The box seen along the way: its middle, and its half widths across and up.)
+    let ru = abs(sun.across.x) * half.x + abs(sun.across.y) * half.y + abs(sun.across.z) * half.z
+    let rv = abs(sun.up.x) * half.x + abs(sun.up.y) * half.y + abs(sun.up.z) * half.z
+    let mu = dot(mid, sun.across) - sun.lo_u
+    let mv = dot(mid, sun.up) - sun.lo_v
+    let cu = f32(c % sun.du) * sun.cell
+    let cv = f32(c / sun.du) * sun.cell
+    if mu + ru >= cu && mu - ru <= cu + sun.cell && mv + rv >= cv && mv - rv <= cv + sun.cell {
+        let o = c * SUN_WORDS
+        let m = out.add(i: o, value: 1)
+        if m < SUN_MOST {
+            out.store(o + 2 + m, i)
+        }
+    }
+}
+
+/// The grid of the sun's shadows' cells (`id.x` a cell) made empty.
+@compute(64)
+fn sun_emptied(cells: u32, out: mut Atomics<u32>, id: GlobalId) {
+    if id.x < cells {
+        out.store(id.x * SUN_WORDS, 0)
+    }
+}
+
+/// The grid of near things' cells (`id.x` a cell) made empty: none listed, nothing near.
+@compute(64)
+fn near_emptied(cells: u32, out: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= cells {
+        return
+    }
+    out.store(id.x * NEAR_WORDS, 0)
+    out.store(id.x * NEAR_WORDS + 1, bitcast_u32(1.0e30))
+}
+
+/// The cells that meet more instances than they list (`id.x` a cell), counted.
+@compute(64)
+fn near_counted(cells: u32, near: [u32], short: mut Atomics<u32>, id: GlobalId) {
+    if id.x < cells && near[id.x * NEAR_WORDS] > NEAR_MOST {
+        let _ = short.add(i: 0, value: 1)
+    }
+}
+
+/// The grid of near things' words into the texture a field reads them from (`id.x` a word, its
+/// texel `texel_of`'s).
+@compute(64)
+fn near_tex_put(n: u32, near: [u32], out: mut Texels3d<R32Uint>, id: GlobalId) {
+    if id.x >= n {
+        return
+    }
+    let e = texel_of(id.x)
+    out.store_at(e.x, e.y, e.z, near[id.x])
 }
 
 /// Every kind's tree into the textures a field reads them from (`baked::Baked`): kind `id.x`'s two
@@ -1523,33 +1723,27 @@ fn nodes_put(n: u32, nodes: [u32], out: mut Texels3d<Rgba32Float>, id: GlobalId)
 // in view, with the bricks' boxes (the same depth); a pixel the box covers meets the plane where
 // its ray does, kept where that is in the box.
 
-/// Each plane node (`id.x` of `planes`: a node's number and its kind's, two words) in each
-/// instance of its kind whose box may be in view (its middle no farther outside the view's four
-/// sides than its half diagonal), listed: its number and the instance from bit 24.
+/// Each plane node (`planes`: a node's number and its kind's, two words) in each instance of
+/// its kind in view (a pair of an instance in `visible` and a node), whose box may be in view,
+/// listed: its number and its instance.
 @compute(64)
-fn plane_listed(n: u32, planes: [u32], nodes: [u32], count: u32, places: [u32], v: View, list: mut Append<u32>, id: GlobalId) {
-    if id.x >= n {
+fn plane_listed(n: u32, planes: [u32], nodes: [u32], visible: [u32], seen: [u32], places: [u32], v: View, list: mut Append<vec2u>, id: GlobalId) {
+    let pair = id.x + id.y * PAIR_ROW * 64
+    if n == 0 || pair >= seen[0] * n {
         return
     }
-    let node = planes[id.x * 2]
-    let kind = planes[id.x * 2 + 1]
+    let i = visible[pair / n]
+    let pl = placing_of(places, i)
+    let j = pair % n
+    let node = planes[j * 2]
+    if planes[j * 2 + 1] != pl.kind {
+        return
+    }
     let b = node * NODE_TEXELS * 4
     let lo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
     let hi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
-    let centre = 0.5 * (lo + hi)
-    let r = 0.5 * length(hi - lo)
-    let fx = v.focal * v.size.y / max(v.size.x, 1.0)
-    for i in 0..PLACED {
-        if i < count {
-            let pl = placing_of(places, i)
-            if pl.kind == kind {
-                let rel = pl.to_world(centre) - v.at
-                let z = dot(rel, v.forward)
-                if z >= -r && abs(dot(rel, v.right)) * fx <= z + r * (fx + 1.0) && abs(dot(rel, v.up)) * v.focal <= z + r * (v.focal + 1.0) {
-                    let _ = list.push(node | (i << 24))
-                }
-            }
-        }
+    if in_view(v, pl.to_world(0.5 * (lo + hi)), 0.5 * length(hi - lo)) {
+        let _ = list.push(vec2u(node, i))
     }
 }
 
@@ -1564,9 +1758,9 @@ struct PlaneVary: Copy {
 /// A vertex of listed plane node `ii`'s box in its instance (36 a box, as `box_vs`'s: a face
 /// turned from the eye folded to nothing; with the eye in the box every face at the near plane).
 @vertex
-fn plane_vs(list: [u32], nodes: [u32], places: [u32], eyes: [u32], v: View, vi: VertexIndex, ii: InstanceIndex) -> PlaneVary {
-    let node = list[ii.index] & 0xFFFFFF
-    let which = list[ii.index] >> 24
+fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32], v: View, vi: VertexIndex, ii: InstanceIndex) -> PlaneVary {
+    let node = list[ii.index].x
+    let which = list[ii.index].y
     let pl = placing_of(places, which)
     let b = node * NODE_TEXELS * 4
     let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
@@ -1657,6 +1851,29 @@ pub struct Store {
     placed: Texture3d<Rgba32Float>,
     count: u32,
     sent: bool,
+    /// How many instances the buffers above hold (a power of two; they grow with the world),
+    /// and the grid of near things that lists the instances (`near_put`: its words, as a
+    /// texture, and its cells that meet more instances than they list, counted).
+    cap: u32,
+    grid: NearGrid,
+    near: GpuBuffer<u32>,
+    near_tex: Texture3d<R32Uint>,
+    near_short: GpuBuffer<u32>,
+    near_reads: Vec<Pending<u32>>,
+    /// The grid of the sun's shadows (`sun_put`), and the sun's way and the instances' version it
+    /// was made for.
+    sun: SunGrid,
+    shadows: GpuBuffer<u32>,
+    sun_way: vec3,
+    sun_made: u32,
+    placed_version: u32,
+    /// The instances in view (`instances_seen`), each kind's bricks an eye may draw counted and
+    /// listed (`kinds_slotted`, `kinds_summed`), and the groups of the pairs listed of them.
+    visible: AppendBuffer<u32>,
+    kind_counts: GpuBuffer<u32>,
+    kind_firsts: GpuBuffer<u32>,
+    slotted: GpuBuffer<u32>,
+    pair_args: GpuBuffer<DispatchArgs>,
     /// The kinds it has found (`found`): each one's own field's state and its box in its own
     /// frame; how many are laid out in the store's space (`lay_out`), and each one's place there
     /// (what its field is moved by) and its part (its tree's grid, round its box), how far up the
@@ -1675,6 +1892,8 @@ pub struct Store {
     treed: Vec<bool>,
     sources: Vec<u32>,
     of_thing: Vec<u32>,
+    thing_states: Vec<u64>,
+    thing_ids: Vec<u64>,
     placed_at: Vec<Placement>,
     boxes: GpuBuffer<u32>,
     doing: u32,
@@ -1741,11 +1960,11 @@ pub struct Store {
     /// The bricks a frame's boxes are drawn of (`box_listed`: those of the level asked, and the
     /// coarser ones that stand in where it is late) and their draws' arguments; the plane nodes
     /// the same (`plane_listed`).
-    listed: AppendBuffer<u32>,
+    listed: AppendBuffer<vec2u>,
     box_args: GpuBuffer<DrawArgs>,
-    late_listed: AppendBuffer<u32>,
+    late_listed: AppendBuffer<vec2u>,
     late_args: GpuBuffer<DrawArgs>,
-    planes_listed: AppendBuffer<u32>,
+    planes_listed: AppendBuffer<vec2u>,
     plane_args: GpuBuffer<DrawArgs>,
     /// The counts read back, the frame each is of, and how many are said.
     reads: Vec<Pending<u32>>,
@@ -1775,7 +1994,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         no_jobs.push(0)
     }
     var words: Vec<u32> = Vec::new()
-    for _i in 0..(PLACED * PLACE_WORDS) {
+    for _i in 0..(INSTANCES_FIRST * PLACE_WORDS) {
         words.push(0)
     }
     var by_kind: Vec<u32> = Vec::new()
@@ -1804,12 +2023,28 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         no_asks: no_asks,
         no_jobs: no_jobs,
         words: words,
-        ways: buffer(PLACED * 4),
-        eyes: buffer(PLACED * 4),
-        places: buffer(PLACED * PLACE_WORDS),
-        placed: texture3d(width: 6, height: PLACED, depth: 1),
+        ways: buffer(INSTANCES_FIRST * 4),
+        eyes: buffer(INSTANCES_FIRST * 4),
+        places: buffer(INSTANCES_FIRST * PLACE_WORDS),
+        placed: texture3d(width: 6, height: INSTANCES_FIRST, depth: 1),
         count: 0,
         sent: false,
+        cap: INSTANCES_FIRST,
+        grid: NearGrid { lo: vec3(0.0), cell: 1.0, dims: vec3u(1), pad: 0 },
+        near: buffer(NEAR_WORDS),
+        near_tex: texture3d(width: 1, height: 1, depth: 1),
+        near_short: buffer(1),
+        near_reads: Vec::new(),
+        sun: SunGrid { across: vec3(1.0, 0.0, 0.0), lo_u: 0.0, up: vec3(0.0, 1.0, 0.0), lo_v: 0.0, cell: 1.0, du: 1, dv: 1, pad: 0 },
+        shadows: buffer(SUN_WORDS),
+        sun_way: vec3(0.0),
+        sun_made: 0,
+        placed_version: 1,
+        visible: append_buffer(INSTANCES_FIRST),
+        kind_counts: buffer(KINDS),
+        kind_firsts: buffer(KINDS + 1),
+        slotted: buffer(slots),
+        pair_args: buffer(2),
         ids: Vec::new(),
         kind_lo: Vec::new(),
         kind_hi: Vec::new(),
@@ -1822,6 +2057,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         treed: Vec::new(),
         sources: Vec::new(),
         of_thing: Vec::new(),
+        thing_states: Vec::new(),
+        thing_ids: Vec::new(),
         placed_at: Vec::new(),
         boxes: buffer(KINDS * KIND_WORDS),
         doing: PLACING,
@@ -1914,11 +2151,27 @@ impl Store {
         world.each(0, mut self)
     }
 
+    /// Thing `i`'s kind's identity (`kind_id`), its own field `own`: as the last frame found it
+    /// where its own field's state is the same (a world's thing `i` is one field's from frame to
+    /// frame: its type is the world's), else found again.
+    fn thing_kind_id<M: Field<Substance> + StateHash>(mut self, i: u32, own: M) -> u64 {
+        let state = state_hash(own)
+        while u32(self.thing_states.len()) <= i {
+            self.thing_states.push(0)
+            self.thing_ids.push(0)
+        }
+        if self.thing_states[i] != state || self.thing_ids[i] == 0 {
+            self.thing_states[i] = state
+            self.thing_ids[i] = kind_id(own)
+        }
+        self.thing_ids[i]
+    }
+
     /// Thing `i`'s kind, found or new: its own field (`Surface::unplaced`) and its state, and,
     /// where no kind has that state, its box in its own frame (`matter::extent`).
     fn measured<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M) {
         let own = field.unplaced()
-        let id = kind_id(own)
+        let id = self.thing_kind_id(i, own)
         for n in 0..u32(self.ids.len()) {
             if self.ids[n] == id {
                 return
@@ -1994,7 +2247,7 @@ impl Store {
     /// are baked from the first of its things.
     fn placed<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M) {
         let own = field.unplaced()
-        let id = kind_id(own)
+        let id = self.thing_kind_id(i, own)
         var k = NO_KIND
         for n in 0..u32(self.ids.len()) {
             if k == NO_KIND && self.ids[n] == id {
@@ -2222,8 +2475,8 @@ impl Store {
     /// Sets instance `i`: kind `k`'s part of the store's space, in the world turned by `turn` and
     /// moved by `at` (a point `x` of the kind's own frame is the world's `turn` of `x`, and `at`).
     fn place(mut self, i: u32, k: u32, turn: Quat, at: vec3) {
-        if i >= PLACED {
-            panic("engine::march::store: a store holds `PLACED` instances at the most")
+        while u32(self.words.len()) < (i + 1) * PLACE_WORDS {
+            self.words.push(0)
         }
         // (The store's point `q` is the kind's `q - shift`.)
         placed_words(mut self.words, i, turn, at - turn.rotate(self.shifts[k]), k, self.part_lo[k], self.part_hi[k])
@@ -2234,11 +2487,102 @@ impl Store {
     /// The store's bricks as a field (`baked::Baked`), as an eye at `eye` sees it: a pixel
     /// `pixel` m wide a metre off, `bias` levels added to what it asks, two levels blended. What
     /// the CPU changed is sent first: the instances, and the trees.
+    /// The instances to the GPU: their list (its buffers grown with the world), its texture, and
+    /// the grid of near things made again over their boxes in the world.
+    fn instances_sent(mut self) {
+        if self.count > self.cap {
+            while self.cap < self.count {
+                self.cap = self.cap * 2
+            }
+            self.ways = buffer(self.cap * 4)
+            self.eyes = buffer(self.cap * 4)
+            self.places = buffer(self.cap * PLACE_WORDS)
+            self.placed = texture3d(width: 6, height: self.cap, depth: 1)
+            self.visible = append_buffer(self.cap)
+        }
+        write(mut self.places, 0, self.words)
+        dispatch(places_put.bind(count: self.count, places: self.places.items(), out: mut self.placed), over: self.count * 6)
+        self.placed_version += 1
+        // The grid: round every instance's box, `NEAR_ACROSS` cells along its longest side.
+        let (lo, hi) = self.boxed_all()
+        let span = max(hi - lo, vec3(1.0e-3))
+        let cell = max(span.x, max(span.y, span.z)) / NEAR_ACROSS
+        let dims = max(vec3u(ceil(span / cell)), vec3u(1))
+        self.grid = NearGrid { lo: lo, cell: cell, dims: dims, pad: 0 }
+        let cells = dims.x * dims.y * dims.z
+        let words = cells * NEAR_WORDS
+        if self.near.len() < words {
+            self.near = buffer(words)
+            let d = listed_dims(words)
+            self.near_tex = texture3d(width: d.x, height: d.y, depth: d.z)
+        }
+        write(mut self.near_short, 0, [0])
+        dispatch(near_emptied.bind(cells: cells, out: mut self.near), over: cells)
+        var from: u32 = 0
+        while from < self.count {
+            dispatch(near_put.bind(grid: self.grid, cells: cells, count: self.count, from: from, places: self.places.items(), out: mut self.near), over: cells * NEAR_RUN)
+            from += NEAR_RUN
+        }
+        dispatch(near_counted.bind(cells: cells, near: self.near.items(), short: mut self.near_short), over: cells)
+        dispatch(near_tex_put.bind(n: words, near: self.near.items(), out: mut self.near_tex), over: words)
+        self.near_reads.push(read(self.near_short.items()))
+    }
+
+    /// The grid of the sun's shadows (`SunGrid`) made again for the sun's way `way`: the plane
+    /// square to it round every instance's box seen along it, `SUN_ACROSS` cells along its longer
+    /// side.
+    fn shadows_made(mut self, way: vec3) {
+        let a = normalize(if abs(way.y) < 0.9 { cross(way, vec3(0.0, 1.0, 0.0)) } else { cross(way, vec3(1.0, 0.0, 0.0)) })
+        let b = cross(way, a)
+        var lo = vec2(1.0e30)
+        var hi = vec2(-1.0e30)
+        for i in 0..self.count {
+            let o = i * PLACE_WORDS + 16
+            let blo = vec3(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2]))
+            let bhi = vec3(bitcast_f32(self.words[o + 4]), bitcast_f32(self.words[o + 5]), bitcast_f32(self.words[o + 6]))
+            for c in 0..8 {
+                let p = vec3(if c & 1 == 0 { blo.x } else { bhi.x }, if c & 2 == 0 { blo.y } else { bhi.y }, if c & 4 == 0 { blo.z } else { bhi.z })
+                let q = vec2(dot(p, a), dot(p, b))
+                lo = min(lo, q)
+                hi = max(hi, q)
+            }
+        }
+        let span = max(hi - lo, vec2(1.0e-3))
+        let cell = max(span.x, span.y) / SUN_ACROSS
+        let du = max(u32(ceil(span.x / cell)), 1)
+        let dv = max(u32(ceil(span.y / cell)), 1)
+        self.sun = SunGrid { across: a, lo_u: lo.x, up: b, lo_v: lo.y, cell: cell, du: du, dv: dv, pad: 0 }
+        let cells = du * dv
+        if self.shadows.len() < cells * SUN_WORDS {
+            self.shadows = buffer(cells * SUN_WORDS)
+        }
+        dispatch(sun_emptied.bind(cells: cells, out: mut self.shadows), over: cells)
+        var from: u32 = 0
+        while from < self.count {
+            dispatch(sun_put.bind(sun: self.sun, cells: cells, count: self.count, from: from, places: self.places.items(), out: mut self.shadows), over: cells * NEAR_RUN)
+            from += NEAR_RUN
+        }
+    }
+
+    /// The box round every instance's box in the world.
+    fn boxed_all(self) -> (vec3, vec3) {
+        var lo = vec3(1.0e30)
+        var hi = vec3(-1.0e30)
+        for i in 0..self.count {
+            let o = i * PLACE_WORDS + 16
+            lo = min(lo, vec3(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2])))
+            hi = max(hi, vec3(bitcast_f32(self.words[o + 4]), bitcast_f32(self.words[o + 5]), bitcast_f32(self.words[o + 6])))
+        }
+        if self.count == 0 {
+            return (vec3(0.0), vec3(1.0))
+        }
+        (lo, hi)
+    }
+
     pub fn seen(mut self, eye: vec3, pixel: f32, bias: f32) -> Baked {
         if !self.sent {
             self.sent = true
-            write(mut self.places, 0, self.words)
-            dispatch(places_put.bind(places: self.places.items(), out: mut self.placed), over: PLACED * 6)
+            self.instances_sent()
         }
         if !self.trees_sent {
             self.trees_sent = true
@@ -2271,7 +2615,8 @@ impl Store {
             qb: self.qb.to_handle(),
             qc: self.qc.to_handle(),
             places: self.placed.to_handle(),
-            count: self.count,
+            near: self.near_tex.to_handle(),
+            grid: self.grid,
             trees: self.trees_tex.to_handle(),
             cells: self.cells_tex.to_handle(),
             nodes: self.nodes_tex.to_handle(),
@@ -2290,30 +2635,18 @@ impl Store {
 
     /// The sphere that holds every instance's box in the world.
     fn held(self) -> vec4 {
-        var lo = vec3(1.0e30)
-        var hi = vec3(-1.0e30)
-        for i in 0..self.count {
-            let o = i * PLACE_WORDS + 16
-            lo = min(lo, vec3(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2])))
-            hi = max(hi, vec3(bitcast_f32(self.words[o + 4]), bitcast_f32(self.words[o + 5]), bitcast_f32(self.words[o + 6])))
-        }
-        if self.count == 0 {
-            return vec4(0.0, 0.0, 0.0, 1.0)
-        }
+        let (lo, hi) = self.boxed_all()
         vec4(0.5 * (lo + hi), 0.5 * length(hi - lo))
     }
 
     /// The eye's place (or the sun's way, `way`) in each instance's space, as words.
     fn in_each(self, p: vec3, way: bool) -> Vec<u32> {
         var out: Vec<u32> = Vec::new()
-        for i in 0..PLACED {
+        for i in 0..self.count {
             let o = i * PLACE_WORDS
             let turn = Quat { v: vec4(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2]), bitcast_f32(self.words[o + 3])) }
             let at = vec3(bitcast_f32(self.words[o + 4]), bitcast_f32(self.words[o + 5]), bitcast_f32(self.words[o + 6]))
-            var e = vec3(1.0, 0.0, 0.0)
-            if i < self.count {
-                e = if way { turn.inverse().rotate(p) } else { turn.inverse().rotate(p - at) }
-            }
+            var e = if way { turn.inverse().rotate(p) } else { turn.inverse().rotate(p - at) }
             if way {
                 // (No way along an axis is nothing: a ray's place in a box is found by dividing
                 // by it.)
@@ -2341,21 +2674,32 @@ impl Store {
         }
         let eyes = self.in_each(v.at, false)
         write(mut self.eyes, 0, eyes)
-        label("store_boxes")
+        label("store_listed")
+        // The instances in view; each kind's bricks an eye may draw, counted, then listed in
+        // its place; and each pair of an instance in view and a brick (or plane node) of its
+        // kind asked whether it is drawn.
+        self.visible.clear()
+        dispatch(instances_seen.bind(count: self.count, places: self.places.items(), v: v, visible: mut self.visible), over: self.count)
+        let np = u32(self.plane_list.len()) / 2
+        write(mut self.kind_counts, 0, [0; KINDS])
+        dispatch(kinds_slotted.bind(fill: 0, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
+        dispatch(kinds_summed.bind(kinds: self.laid, counts: self.kind_counts.items(), seen: self.visible.count(), planes: np, firsts: mut self.kind_firsts, args: mut self.pair_args), groups: 2)
+        write(mut self.kind_counts, 0, [0; KINDS])
+        dispatch(kinds_slotted.bind(fill: 1, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
         self.listed.clear()
         self.late_listed.clear()
         dispatch(
-            box_listed.bind(keys: self.keys.items(), parts: self.parts.items(), index: self.kept.items(), mask: self.buckets - 1, slots: self.slots, count: self.count, places: self.places.items(), v: v, origin: self.origin, fine: self.fine, bias: bias, list: mut self.listed, late: mut self.late_listed),
-            over: self.slots,
+            box_listed.bind(keys: self.keys.items(), parts: self.parts.items(), index: self.kept.items(), mask: self.buckets - 1, visible: self.visible.items(), seen: self.visible.count(), firsts: self.kind_firsts.items(), counts: self.kind_counts.items(), slotted: self.slotted.items(), places: self.places.items(), v: v, origin: self.origin, fine: self.fine, bias: bias, list: mut self.listed, late: mut self.late_listed),
+            groups: self.pair_args.at(0),
         )
         dispatch(box_draws.bind(count: self.listed.count(), args: mut self.box_args), groups: 1)
         dispatch(box_draws.bind(count: self.late_listed.count(), args: mut self.late_args), groups: 1)
-        let np = u32(self.plane_list.len()) / 2
         self.planes_listed.clear()
         if np > 0 {
-            dispatch(plane_listed.bind(n: np, planes: self.plane_nodes.items(), nodes: self.nodes.items(), count: self.count, places: self.places.items(), v: v, list: mut self.planes_listed), over: np)
+            dispatch(plane_listed.bind(n: np, planes: self.plane_nodes.items(), nodes: self.nodes.items(), visible: self.visible.items(), seen: self.visible.count(), places: self.places.items(), v: v, list: mut self.planes_listed), groups: self.pair_args.at(1))
         }
         dispatch(box_draws.bind(count: self.planes_listed.count(), args: mut self.plane_args), groups: 1)
+        label("store_boxes")
         let pass = begin_pass_with_depth(mut place, mut self.depth, clear: vec4(0.0), keep: false, clear_depth: 0.0)
         // (The planes first, then the bricks asked, then those that stand in where it is late:
         // what is drawn first hides what is behind it from the rest.)
@@ -2397,11 +2741,16 @@ impl Store {
         let ways = self.in_each(way, true)
         write(mut self.ways, 0, ways)
         label("store_sun")
+        if self.sun_way != way || self.sun_made != self.placed_version {
+            self.sun_way = way
+            self.sun_made = self.placed_version
+            self.shadows_made(way)
+        }
         let pass = begin_pass(mut states, keep: false)
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, count: self.count, places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
             vertices: 3,
         )
         pass.end()
@@ -2416,20 +2765,31 @@ impl Store {
         let mask = self.buckets - 1
         self.pinned(self.most / 2)
         label("store_seen")
-        dispatch(
-            store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 1, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, count: self.count, places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts),
-            over: ((u32(v.size.x) + 1) / 2, (u32(v.size.y) + 1) / 2),
-        )
+        // (In bands of rows, each a share of the GPU's step at the most: every point the bound,
+        // the most instances listed where it is.)
+        let sw = kernel_work(store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 1, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts))
+        let half_x = (u32(v.size.x) + 1) / 2
+        let half_y = (u32(v.size.y) + 1) / 2
+        let seen_rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 2.0 / ((f32(sw) + 200.0) * f32(half_x))), 1)
+        var seen_row: u32 = 0
+        while seen_row < half_y {
+            dispatch(
+                store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 1, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts),
+                over: (half_x, min(seen_rows, half_y - seen_row)),
+                origin: (0, seen_row),
+            )
+            seen_row += seen_rows
+        }
         // (In bands of rows, each a share of the GPU's step at the most: every pixel an outline is
         // the bound, and few are.)
-        let ow = kernel_work(store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, count: self.count, places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks))
+        let ow = kernel_work(store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks))
         let across = u32(v.size.x)
         let down = u32(v.size.y)
         let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 2.0 / ((f32(ow) + 200.0) * f32(across))) / 8, 1) * 8
         var row: u32 = 0
         while row < down {
             dispatch(
-                store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, count: self.count, places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks),
+                store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks),
                 over: (across, min(rows, down - row)),
                 origin: (0, row),
             )

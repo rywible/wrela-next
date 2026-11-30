@@ -1,14 +1,14 @@
 // The world as the author hands it to the engine: things, each a pure field (std::field, its points
-// carrying a `Substance`), as plain data each frame: `one(stage()).and(pool(entities))`.
+// carrying a `Substance`), as plain data each frame: `one(stage()).and(many(chairs))`.
 //
-// `One` and `And` of `One`s also form one combined field (`World::field`): what the brute-force
-// reference asks, so it checks the engine against the author's own matter. `Pool<M>` holds a
-// dynamic `Vec<M>` of arbitrary runtime count (MMO players, monsters, projectiles, spell effects)
-// realised directly by `MeshWorld` on the GPU.
+// A world also forms one combined field (`World::field`): what the brute-force reference asks, so
+// it checks the engine against the author's own matter. `Many<M, N>` is `N` things written alike
+// (a field each, placed apart: their kinds are the engine's to find); `Pool<M>` holds a dynamic
+// `Vec<M>` of things of one type (a crowd: `MarchSight::draw_crowd`).
 
 use matter::substance::Substance
 use std::collections::Vec
-use std::field::{Bound, Field, Held, Physical, Surface, Union, held}
+use std::field::{Bound, Field, Held, Physical, Placement, Rotate, Surface, Translate, Union, UnionAll, held}
 use std::hash::{StateHash, state_hash}
 
 /// A statically composed world that can also be folded into one uniform `Field<Substance>` for
@@ -80,6 +80,60 @@ pub fn pool_of<M: Field<Substance> + Surface + StateHash + GpuData, const N: u32
         out.push(fields[i])
     }
     Pool { fields: out }
+}
+
+/// `N` things of one field, each where its placement puts it (`many`): turned by its turn, then
+/// moved by its `at`. Each thing is made as it is handed on (`World::each`), so the world holds
+/// the field once and the placements.
+pub struct Many<M, const N: u32>: Copy {
+    pub field: M,
+    pub at: [Placement; N],
+}
+
+/// `field`, once at each of `at`: each its own thing of the world.
+pub fn many<M: Field<Substance> + StateHash + Physical, const N: u32>(field: M, at: [Placement; N]) -> Many<M, N> {
+    Many { field, at }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32> Many<M, N> {
+    /// These things and the things of `other`.
+    pub fn and<B>(self, other: take B) -> And<Many<M, N>, B> {
+        And { a: self, b: other }
+    }
+
+    /// Thing `i`: the field where its placement puts it.
+    pub fn thing(self, i: u32) -> Translate<Rotate<M>> {
+        self.field.rotate(self.at[i].turn).translate(self.at[i].at)
+    }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for Many<M, N> {
+    type Field = UnionAll<Translate<Rotate<M>>, N>
+
+    /// The things joined (a reference's field: it holds the field `N` times).
+    fn field(self) -> UnionAll<Translate<Rotate<M>>, N> {
+        var parts = [self.thing(0); N]
+        for i in 0..N {
+            parts[i] = self.thing(i)
+        }
+        UnionAll { parts }
+    }
+
+    fn count(self) -> u32 {
+        N
+    }
+
+    fn things(self, out: mut Vec<Thing>) {
+        for i in 0..N {
+            out.push(thing(self.thing(i)))
+        }
+    }
+
+    fn each<T: Things>(self, first: u32, to: mut T) {
+        for i in 0..N {
+            to.thing(first + i, self.thing(i))
+        }
+    }
 }
 
 /// Two worlds as one.
