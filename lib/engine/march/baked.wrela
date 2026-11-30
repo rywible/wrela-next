@@ -19,12 +19,12 @@ use matter::matter::{Matter}
 use matter::substance::Substance
 use std::cmp::Eq
 use std::collections::Vec
-use std::field::{Bound, Field, Surface}
+use std::field::{Blend, Bound, Field, Surface}
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
     Atomics, GlobalId, GpuBuffer, R16Float, Rgba16Float, Rgba32Float, Texels3d, Texture, Texture3d,
-    Texture3dHandle, buffer, dispatch, kernel_work, label, limits, read, texture3d, write,
+    Texture3dHandle, buffer, copy_texture, dispatch, kernel_work, label, limits, read, texture, texture3d, write,
 }
 use std::hash::{Hasher, StateHash}
 use std::io::{Pending, print}
@@ -155,6 +155,14 @@ pub struct Baked: Copy + GpuData {
     pub held: vec4,
     pub side: f32,
     pub version: u32,
+    /// How a grid is chosen at a point (`Bake::field_seen`): 0 by place alone (the finest that
+    /// holds it); 1 by the eye's pixel there as well, the finest grid whose voxel is no finer
+    /// than the pixel's width (`pixel` m a metre from `eye`, `bias` levels added); 2 as 1 with
+    /// the two grids either side of that width blended by where it lies between their voxels.
+    pub lod: u32,
+    pub eye: vec3,
+    pub pixel: f32,
+    pub bias: f32,
 }
 
 impl Eq for Baked {
@@ -207,11 +215,22 @@ impl Baked {
     }
 }
 
-impl Surface for Baked {
-    /// The distance its finest grid there holds, between the eight samples round `p`; past the
-    /// last grid, that at the nearest point of its box and how far `p` is from the box.
-    fn distance(self, p: vec3) -> f32 {
-        let k = self.level(p)
+impl Baked {
+    /// The grid a point is read from, and how far toward the next coarser it is blended (0: that
+    /// grid alone): by place, or by the eye's pixel there too (`lod`).
+    fn level_at(self, p: vec3) -> (u32, f32) {
+        let place = self.level(p)
+        if self.lod == 0 {
+            return (place, 0.0)
+        }
+        let foot = max(length(p - self.eye) * self.pixel, 1.0e-9)
+        let l = clamp(log2(foot / self.voxel) + self.bias, f32(place), f32(LEVELS - 1))
+        let k = min(u32(floor(l)), LEVELS - 1)
+        (k, if self.lod == 2 { l - f32(k) } else { 0.0 })
+    }
+
+    /// Grid `k`'s distance at `p`.
+    fn read(self, p: vec3, k: u32) -> f32 {
         let (q, out) = self.placed(p, k)
         let d = if k == 0 {
             self.l0.between(q)
@@ -225,6 +244,38 @@ impl Surface for Baked {
             self.l4.between(q)
         }
         d + out
+    }
+
+    /// Grid `k`'s substance at `p`.
+    fn stuff(self, p: vec3, k: u32) -> Substance {
+        let (q, _) = self.placed(p, k)
+        let h = q * 0.5
+        if k == 0 {
+            self.s0.at(h)
+        } else if k == 1 {
+            self.s1.at(h)
+        } else if k == 2 {
+            self.s2.at(h)
+        } else if k == 3 {
+            self.s3.at(h)
+        } else {
+            self.s4.at(h)
+        }
+    }
+}
+
+impl Surface for Baked {
+    /// The distance its grid there holds (`level_at`), between the eight samples round `p`; past the
+    /// last grid, that at the nearest point of its box and how far `p` is from the box. Where
+    /// two grids are blended, the coarser is read only within a few of its voxels of the
+    /// surface: farther off, the finer's distance is a step's length either way.
+    fn distance(self, p: vec3) -> f32 {
+        let (k, fr) = self.level_at(p)
+        let a = self.read(p, k)
+        if fr > 0.0 && k + 1 < LEVELS && abs(a) < 4.0 * self.voxel_of(k + 1) {
+            return mix(a, self.read(p, k + 1), fr)
+        }
+        a
     }
 
     /// Its distance: a read, cheaper than a bound's test.
@@ -260,22 +311,14 @@ impl Surface for Baked {
 }
 
 impl Field<Substance> for Baked {
-    /// What the grid there holds for the texel `p` is in.
+    /// What its grid there holds at `p` (`level_at`), two grids' blended as their distances are.
     fn channels(self, p: vec3) -> Substance {
-        let k = self.level(p)
-        let (q, _) = self.placed(p, k)
-        let h = q * 0.5
-        if k == 0 {
-            self.s0.at(h)
-        } else if k == 1 {
-            self.s1.at(h)
-        } else if k == 2 {
-            self.s2.at(h)
-        } else if k == 3 {
-            self.s3.at(h)
-        } else {
-            self.s4.at(h)
+        let (k, fr) = self.level_at(p)
+        let a = self.stuff(p, k)
+        if fr > 0.0 && k + 1 < LEVELS {
+            return a.blend(self.stuff(p, k + 1), fr)
         }
+        a
     }
 }
 
@@ -473,6 +516,13 @@ pub struct Bake {
     counts: GpuBuffer<u32>,
     reads: Vec<Pending<u32>>,
     judged_px: f32,
+    /// The last frame's picture and the counts of what changed since (`changed`).
+    last: Texture<Rgba16Float>,
+    last_valid: bool,
+    change: GpuBuffer<u32>,
+    change_reads: Vec<Pending<u32>>,
+    change_frames: Vec<u32>,
+    change_said: u32,
     /// The grid being baked, whether its distances are done (its substances are next), and the
     /// samples of the part under way that are asked.
     level: u32,
@@ -514,6 +564,12 @@ pub fn bake(side: u32) -> Bake {
         counts: buffer(JUDGED),
         reads: Vec::new(),
         judged_px: 0.0,
+        last: texture(width: 1, height: 1),
+        last_valid: false,
+        change: buffer(CHANGED),
+        change_reads: Vec::new(),
+        change_frames: Vec::new(),
+        change_said: 0,
         level: 0,
         stuff: false,
         at: 0,
@@ -688,6 +744,106 @@ impl Bake {
             held: self.held,
             side: f32(self.side),
             version: 1,
+            lod: 0,
+            eye: vec3(0.0),
+            pixel: 0.0,
+            bias: 0.0,
         }
     }
+
+    /// The baked field as an eye sees it: its grid at a point chosen by the eye's pixel there
+    /// (`Baked::lod`: 1 the finest no finer than the pixel, 2 two grids blended), `bias` levels
+    /// coarser. `pixel` is a pixel's width a metre from `eye` (`View::pixel`).
+    pub fn field_seen(self, eye: vec3, pixel: f32, lod: u32, bias: f32) -> Baked {
+        var b = self.field()
+        b.lod = lod
+        b.eye = eye
+        b.pixel = pixel
+        b.bias = bias
+        b.version = 2 + u32(bias * 4096.0 + 65536.0)
+        b
+    }
+
+    /// Counts how much of a frame's picture (`colour`, with its surfaces `place` through `v`)
+    /// changed since the frame before, over the pixels whose surface is within `reach` of the
+    /// focus along every axis, and keeps the picture for the next frame. Said by `said_changed`.
+    pub fn changed(mut self, v: View, place: Texture<Rgba32Float>, colour: Texture<Rgba16Float>, reach: f32, frame: u32) {
+        let w = u32(v.size.x)
+        let h = u32(v.size.y)
+        if self.last.width() != w || self.last.height() != h {
+            self.last = texture(width: w, height: h)
+            self.last_valid = false
+        }
+        if self.last_valid {
+            label("march_baked_changed")
+            write(mut self.change, 0, [0; CHANGED])
+            dispatch(baked_changed.bind(v: v, focus: self.focus, reach: reach, place: place, now: colour, was: self.last, counts: mut self.change), over: (w, h))
+            self.change_reads.push(read(self.change.items()))
+            self.change_frames.push(frame)
+        }
+        copy_texture(from: colour.level(0), to: self.last.level_mut(0))
+        self.last_valid = true
+    }
+
+    /// Says each counted frame's change once its counts are back, and keeps the run's sums.
+    pub fn said_changed(mut self) {
+        while self.change_reads.len() > self.change_said {
+            match self.change_reads[self.change_said].poll() {
+                Some(Ok(c)) => {
+                    let f = self.change_frames[self.change_said]
+                    print(f"baked change: frame {f}: {c[0]} pixels; changed by more than 2/255 {c[1]}, more than 8 {c[2]}, more than 32 {c[3]}; summed {c[4]}")
+                    self.change_said += 1
+                },
+                Some(Err(_)) => {
+                    self.change_said += 1
+                },
+                None => {
+                    return
+                },
+            }
+        }
+    }
+}
+
+/// The words of a frame's change (`baked_changed`): the pixels counted, those changed by more
+/// than 2, 8 and 32 255ths (the most of a channel, as the screen shows them), and the change
+/// summed in 255ths.
+const CHANGED: u32 = 5
+
+/// Pixel `id` of a frame's change counted (`Bake::changed`).
+@compute(8, 8)
+fn baked_changed(
+    v: View,
+    focus: vec3,
+    reach: f32,
+    place: Texture<Rgba32Float>,
+    now: Texture<Rgba16Float>,
+    was: Texture<Rgba16Float>,
+    counts: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if f32(id.x) >= v.size.x || f32(id.y) >= v.size.y {
+        return
+    }
+    let s = place.load(id.x, id.y)
+    if s.w <= 0.0 {
+        return
+    }
+    let r = abs(v.at + v.ray(vec2(f32(id.x) + 0.5, f32(id.y) + 0.5)) * s.w - focus)
+    if max(r.x, max(r.y, r.z)) > reach {
+        return
+    }
+    let e = abs(encoded(now.load(id.x, id.y).xyz) - encoded(was.load(id.x, id.y).xyz)) * 255.0
+    let hue = max(e.x, max(e.y, e.z))
+    counts.add(i: 0, value: 1)
+    if hue > 2.0 {
+        let _ = counts.add(i: 1, value: 1)
+    }
+    if hue > 8.0 {
+        let _ = counts.add(i: 2, value: 1)
+    }
+    if hue > 32.0 {
+        let _ = counts.add(i: 3, value: 1)
+    }
+    let _ = counts.add(i: 4, value: u32(hue))
 }

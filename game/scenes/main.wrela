@@ -123,6 +123,15 @@ pub const BAKED_JUDGE: bool = false
 /// are centred on, where it meets the field.
 pub const BAKED_AIM_X: f32 = 0.5
 pub const BAKED_AIM_Y: f32 = 0.5
+/// With `BAKED_JUDGE`: how the samples' grid is chosen at a point (`Baked::lod`: 0 by place, 1 by
+/// the eye's pixel, 2 two grids blended); and, over 0, a sweep: the eye stands and the level
+/// asked at the grids' focus goes from `BAKED_SWEEP_FROM` to `BAKED_SWEEP_TO` over
+/// `BAKED_SWEEP_FRAMES` frames, as if the eye drew back, each frame's change from the last
+/// counted (`Bake::changed`) over the pixels within grid `BAKED_SWEEP_FROM`'s reach.
+pub const BAKED_LOD: u32 = 0
+pub const BAKED_SWEEP_FRAMES: u32 = 0
+pub const BAKED_SWEEP_FROM: f32 = 1.0
+pub const BAKED_SWEEP_TO: f32 = 4.0
 
 /// Whether the engine's sun visibility is held to the reference's shadow rays
 /// (`engine::judge::sunlight`): the scene is drawn until its meshes are settled (`SUN_SETTLE` frames
@@ -875,7 +884,24 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             if !baked_ready(mut p, world, eye.at + dir * along) {
                 return
             }
-            p.march.draw(one(p.bake.field()), study_sky, study_look, eye, width, height)
+            if BAKED_SWEEP_FRAMES > 0 {
+                // The eye stands; the level asked at the focus goes up a little each frame.
+                p.march.hold_sky()
+                let v = engine::picture::eye::view(eye, width, height)
+                let b0 = p.bake.field()
+                let at_focus = log2(length(b0.focus - eye.at) * v.pixel() / b0.voxel)
+                let s = min(f32(p.frames) / f32(BAKED_SWEEP_FRAMES), 1.0)
+                let bias = BAKED_SWEEP_FROM + (BAKED_SWEEP_TO - BAKED_SWEEP_FROM) * s - at_focus
+                p.march.draw(one(p.bake.field_seen(eye.at, v.pixel(), BAKED_LOD, bias)), study_sky, study_look, eye, width, height)
+                if p.frames <= BAKED_SWEEP_FRAMES + 1 {
+                    p.bake.changed(v, p.march.drawn.place, p.march.drawn.colour, b0.reach() * exp2(floor(BAKED_SWEEP_FROM)), p.frames)
+                }
+                p.bake.said_changed()
+                p.march.show()
+                return
+            }
+            let v0 = engine::picture::eye::view(eye, width, height)
+            p.march.draw(one(p.bake.field_seen(eye.at, v0.pixel(), BAKED_LOD, 0.0)), study_sky, study_look, eye, width, height)
             if p.frames <= 3 {
                 p.march2.draw(one(room).and(one(desk)).and(one(book)), study_sky, study_look, eye, width, height)
             }
