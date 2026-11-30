@@ -163,11 +163,13 @@ impl Survey {
 }
 
 /// What the box `b` of `m` is, if it is one of the first three (`EMPTY`, `SOLID`, `PLANE`) by
-/// proof: within `tol` m of a plane for a plane.
-fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Option<Node> {
+/// proof: within `tol` m of a plane for a plane; empty where matter is farther than `reach` m
+/// (a joined part's distances are read where they are under its join's reach: there they are
+/// samples, `matter::world::Body`).
+fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32) -> Option<Node> {
     let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, pad1: 0.0, pad2: 0.0 }
     let x: Interval = m.field.interval_near(b)
-    if x.lo > 0.0 {
+    if x.lo > reach * m.steep {
         let d = min(x.lo, SCOPE) / m.steep
         let side = max(b.hi.x - b.lo.x, max(b.hi.y - b.lo.y, b.hi.z - b.lo.z))
         let low = if d < side { low_plane(m, b, d) } else { vec4(0.0, 0.0, 0.0, d) }
@@ -202,7 +204,7 @@ fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Option<Node>
 /// first), decided by proof (`decided`, planes within `tol` m), each split the longer way in
 /// halves while it is undecided and more than a cell; each cell's node into `cells` (its place
 /// `index` of it), and how many boxes were asked. An undecided cell is a `SAMPLES` node.
-fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32, nodes: mut Vec<Node>, cells: mut Vec<u32>, per_cell_air: bool) -> u32 {
+fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32, reach: f32, nodes: mut Vec<Node>, cells: mut Vec<u32>, per_cell_air: bool) -> u32 {
     var asked: u32 = 0
     var todo_lo: Vec<vec3u> = Vec::new()
     var todo_hi: Vec<vec3u> = Vec::new()
@@ -215,7 +217,7 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
         let w = b - a
         let bx = Box3 { lo: lo + vec3(a) * cell, hi: lo + vec3(b) * cell }
         asked += 1
-        let node = decided(m, bx, tol)
+        let node = decided(m, bx, tol, reach)
         if node.is_none() && w.x * w.y * w.z > 1 {
             // Split the longest way in halves.
             let axis = if w.x >= w.y && w.x >= w.z { 0 } else if w.y >= w.z { 1 } else { 2 }
@@ -265,17 +267,17 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
 }
 
 /// The tree of matter `m` (in the store's space) over the grid of `n` cells from `lo`, `cell` m
-/// a cell, its planes within `tol` m (`decide_grid`); and each cell left undecided split into its
-/// own grid of `SUB` cells each way, decided the same, and kept split where any of them is
-/// decided (`SPLIT`).
-pub fn survey_of<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32) -> Survey {
+/// a cell, its planes within `tol` m and its air farther than `reach` m from matter
+/// (`decide_grid`); and each cell left undecided split into its own grid of `SUB` cells each way,
+/// decided the same, and kept split where any of them is decided (`SPLIT`).
+pub fn survey_of<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32, reach: f32) -> Survey {
     var cells: Vec<u32> = Vec::new()
     for _i in 0..(n.x * n.y * n.z) {
         cells.push(0)
     }
     var nodes: Vec<Node> = Vec::new()
     var subs: Vec<u32> = Vec::new()
-    var asked = decide_grid(m, lo, cell, n, tol, mut nodes, mut cells, per_cell_air: true)
+    var asked = decide_grid(m, lo, cell, n, tol, reach, mut nodes, mut cells, per_cell_air: true)
     let sub = vec3u(SUB)
     for i in 0..u32(cells.len()) {
         if cells[i] >> 29 == SAMPLES {
@@ -285,7 +287,7 @@ pub fn survey_of<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3
                 own.push(0)
             }
             let first = u32(nodes.len())
-            asked += decide_grid(m, lo + vec3(c) * cell, cell / f32(SUB), sub, tol, mut nodes, mut own, per_cell_air: false)
+            asked += decide_grid(m, lo + vec3(c) * cell, cell / f32(SUB), sub, tol, reach, mut nodes, mut own, per_cell_air: false)
             var decided_any = false
             for j in 0..(SUB * SUB * SUB) {
                 if own[j] >> 29 != SAMPLES {
@@ -313,7 +315,7 @@ fn a_thin_wall_is_planes_and_solid() {
     // A wall 20 cm through in cells of 34 cm: its faces are planes in its cells' own grids.
     let wall = std::field::cuboid(vec3(1.0, 1.0, 0.1)).with(engine_test_white()).of(std::field::Material { name: "test", density: 1000.0 })
     let m = matter::matter::matter(wall)
-    let t = survey_of(m, vec3(-1.36, -1.36, -0.34), 0.34, vec3u(8, 8, 2), 0.0001)
+    let t = survey_of(m, vec3(-1.36, -1.36, -0.34), 0.34, vec3u(8, 8, 2), tol: 0.0001, reach: 0.0)
     std::io::print(f"wall: {t.cells_of(PLANE)} plane cells, {t.cells_of(SOLID)} solid, {t.cells_of(SAMPLES)} samples, {t.split()} split")
     assert(t.split() > 0, "a thin wall's cells are split")
     assert(t.node_at(vec3(0.0, 0.0, 0.099)).what == PLANE, "a thin wall's face is a plane")
@@ -325,7 +327,7 @@ fn a_slab_in_the_open_is_planes_and_air() {
     let slab = std::field::cuboid(vec3(1.0, 0.25, 1.0)).with(engine_test_white()).of(std::field::Material { name: "test", density: 1000.0 })
     let m = matter::matter::matter(slab)
     // A grid of 0.25 m cells over the slab and two cells round it.
-    let t = survey_of(m, vec3(-1.5, -0.75, -1.5), 0.25, vec3u(12, 6, 12), 0.0001)
+    let t = survey_of(m, vec3(-1.5, -0.75, -1.5), 0.25, vec3u(12, 6, 12), tol: 0.0001, reach: 0.0)
     let empty = t.cells_of(EMPTY)
     let planes = t.cells_of(PLANE)
     let samples = t.cells_of(SAMPLES)
@@ -341,7 +343,7 @@ fn a_slab_in_the_open_is_planes_and_air() {
 fn a_ball_is_samples_where_its_surface_is() {
     let ball = std::field::sphere(0.5).with(engine_test_white()).of(std::field::Material { name: "test", density: 1000.0 })
     let m = matter::matter::matter(ball)
-    let t = survey_of(m, vec3(-0.75), 0.25, vec3u(6), 0.0001)
+    let t = survey_of(m, vec3(-0.75), 0.25, vec3u(6), tol: 0.0001, reach: 0.0)
     assert(t.cells_of(PLANE) == 0, "a ball has no planes")
     assert(t.nodes_of(SAMPLES) > 0 && t.cells_of(EMPTY) > 0, "a ball's surface is samples, its air empty")
     // Its middle is inside it: solid.

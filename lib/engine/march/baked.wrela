@@ -13,7 +13,7 @@ use matter::matter::Matter
 use matter::substance::Substance
 use std::cmp::Eq
 use std::collections::Vec
-use std::field::{Bound, Field, Material, Physical, Surface}
+use std::field::{Bound, Field, Material, Physical, Surface, smin}
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
@@ -94,9 +94,20 @@ pub fn survey_cell(trees: [u32], cells: [u32], kind: u32, q: vec3) -> u32 {
 }
 
 /// An instance's words in the store's list of them: its turn's four; then `at` and its kind (a
-/// word), `lo` and `hi`, each three and one unused; then the low and high corners of its box in
-/// the world, the same.
+/// word); `lo` and its body (the number of the body's first part, its own where it is no part:
+/// `matter::world::Joined`); `hi` and how wide its body's parts are joined (m, 0 for none); then
+/// the low corner of its box in the world and how far its matter is inside the box at the least
+/// (`slack`); and the box's high corner and a word unused. A part of a body's box is its kind's
+/// matter's and the reach of its join round it (`JOIN_REACH`): what a join reads of its parts is
+/// in their boxes. Any other's is its part of the store's space.
 pub const PLACE_WORDS: u32 = 24
+
+/// How far a part of a body reaches the joined surface, in its join's widths (`std::field::smin`
+/// is a part's distance where another's is a width more, and a join lowers the least distance
+/// by a quarter of a width at the most: a part farther than this from a point leaves the join
+/// there as it is); and how far the joined surface stands off its parts at the most.
+pub const JOIN_REACH: f32 = 1.25
+pub const JOIN_RISE: f32 = 0.25
 
 /// The grid of near things (`store::near_put`): a box round every instance's box in the world,
 /// cut in cells, `NEAR_ACROSS` at the most along its longest side; each cell `NEAR_WORDS` words:
@@ -107,15 +118,18 @@ pub const NEAR_ACROSS: f32 = 32.0
 pub const NEAR_MOST: u32 = 16
 pub const NEAR_WORDS: u32 = NEAR_MOST + 2
 /// The instances whose boxes hold a point that a read asks of their matter, at the most (those
-/// listed first; a point is in more than this many boxes nowhere in the game's worlds).
-pub const HELD: u32 = 4
+/// listed first; a point is in more than this many boxes nowhere in the game's worlds: a joint of
+/// a body is in its parts' boxes, a few at a time).
+pub const HELD: u32 = 8
 
-/// A grid of near things: its low corner, its cell (m) and its cells each way.
+/// A grid of near things: its low corner, its cell (m), its cells each way, and how far matter
+/// is inside any instance's box at the least (each instance's `slack`'s least): a point outside
+/// the grid is that far past its box from matter at the least.
 pub struct NearGrid: Copy + GpuData {
     pub lo: vec3,
     pub cell: f32,
     pub dims: vec3u,
-    pub pad: u32,
+    pub slack: f32,
 }
 
 /// A point outside a grid of near things (`NearGrid::at`).
@@ -191,6 +205,11 @@ pub fn placing_of(places: [u32], i: u32) -> Placing {
         hi: vec3(bitcast_f32(places[o + 12]), bitcast_f32(places[o + 13]), bitcast_f32(places[o + 14])),
         kind: places[o + 7],
     }
+}
+
+/// Instance `i`'s body and how wide its parts are joined (`PLACE_WORDS`), from a store's list.
+pub fn joined_of(places: [u32], i: u32) -> (u32, f32) {
+    (places[i * PLACE_WORDS + 11], bitcast_f32(places[i * PLACE_WORDS + 15]))
 }
 
 /// Instance `i`'s box in the world, from a store's list of instances.
@@ -337,28 +356,36 @@ impl Baked {
     }
 
     /// The instances listed in cell `c` (its first word) whose boxes in the world hold `p`, `HELD`
-    /// at the most (`NO_CELL` for none); and, into `f`, how near the boxes of the rest come
-    /// (`margin`). (A box is a cheap ask; an instance's matter is not: the most a point asks of
-    /// is bounded apart from how many its cell lists.)
-    fn holders(self, c: u32, p: vec3, f: mut f32) -> vec4u {
+    /// at the most, in two fours (`NO_CELL` for none); and, into `f`, how near the matter of the
+    /// rest comes (past its box, by the box's slack at the least). (A box is a cheap ask; an
+    /// instance's matter is not: the most a point asks of is bounded apart from how many its cell
+    /// lists.)
+    fn holders(self, c: u32, p: vec3, f: mut f32) -> (vec4u, vec4u) {
         var h = vec4u(NO_CELL)
+        var g = vec4u(NO_CELL)
         var held: u32 = 0
-        let margin = self.margin()
         let n = min(self.near_word(c), NEAR_MOST)
         for j in 0..NEAR_MOST {
             if j < n {
                 let i = self.near_word(c + 2 + j)
-                let (lo, hi) = self.box_of(i)
-                let e = box_beyond(lo, hi, p)
+                let lo = self.places.load(x: 4, y: i, z: 0)
+                let hi = self.places.load(x: 5, y: i, z: 0).xyz
+                let e = box_beyond(lo.xyz, hi, p)
                 if e > 0.0 {
-                    f = min(f, max(e, margin))
+                    f = min(f, max(e, lo.w))
                 } else if held < HELD {
-                    if held == 0 { h.x = i } else if held == 1 { h.y = i } else if held == 2 { h.z = i } else { h.w = i }
+                    if held == 0 { h.x = i } else if held == 1 { h.y = i } else if held == 2 { h.z = i } else if held == 3 { h.w = i } else if held == 4 { g.x = i } else if held == 5 { g.y = i } else if held == 6 { g.z = i } else { g.w = i }
                     held += 1
                 }
             }
         }
-        h
+        (h, g)
+    }
+
+    /// Instance `i`'s body (its first part's number) and how wide its parts are joined (0 for
+    /// none).
+    fn joined(self, i: u32) -> (u32, f32) {
+        (u32(self.places.load(x: 2, y: i, z: 0).w), self.places.load(x: 3, y: i, z: 0).w)
     }
 
     /// The first instance listed where `p` is whose box in the world holds it, or `NO_CELL`.
@@ -389,13 +416,6 @@ impl Baked {
     /// Instance `i`'s box in the world.
     fn box_of(self, i: u32) -> (vec3, vec3) {
         (self.places.load(x: 4, y: i, z: 0).xyz, self.places.load(x: 5, y: i, z: 0).xyz)
-    }
-
-    /// A tree's cell (m): a kind's matter is a cell or more inside its part
-    /// (`store::Store::lay_out`), so a point outside an instance's box is that far from its
-    /// matter at the least, and a ray is not stopped at a box's face.
-    fn margin(self) -> f32 {
-        self.fine * f32(BRICK << (LEVELS - 1))
     }
 
     /// The cell word of kind `kind`'s tree at the store's point `q` (`survey_cell`, from the
@@ -687,9 +707,9 @@ impl Baked {
         let c = self.grid.at(p)
         if c != NO_CELL {
             var f: f32 = 1.0e30
-            let h = self.holders(c, p, mut f)
+            let (h, g) = self.holders(c, p, mut f)
             for j in 0..HELD {
-                let i = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else { h.w }
+                let i = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else if j == 3 { h.w } else if j == 4 { g.x } else if j == 5 { g.y } else if j == 6 { g.z } else { g.w }
                 if i != NO_CELL {
                     let (d, wi) = self.instance_far(i, p, want, fr)
                     if wi != OUTSIDE && cell_what(wi) >= PLANE && abs(d) < best {
@@ -722,22 +742,44 @@ impl Surface for Baked {
     /// boxes are (`margin`); and no nearer than the cell's bound for every other instance.
     fn distance(self, p: vec3) -> f32 {
         let c = self.grid.at(p)
-        let margin = self.margin()
         if c == NO_CELL {
-            return max(self.grid.beyond(p), margin)
+            return max(self.grid.beyond(p), self.grid.slack)
         }
         let (want, fr) = self.level_at(p)
         // (No instance the cell does not list comes nearer it than its bound.)
-        var f = max(bitcast_f32(self.near_word(c + 1)), margin)
-        let h = self.holders(c, p, mut f)
-        for j in 0..HELD {
-            let i = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else { h.w }
+        var f = bitcast_f32(self.near_word(c + 1))
+        let (h, g) = self.holders(c, p, mut f)
+        // Each holder's in the order of their numbers: a body's parts, one after another, folded
+        // by its join in its order (`matter::world::Joined`), the rest the least. (A part whose box
+        // does not hold `p` is farther than its join's reach: it leaves the join as it is.)
+        var after: u32 = 0
+        var body = NO_CELL
+        var joined: f32 = 1.0e30
+        for _n in 0..HELD {
+            var i = NO_CELL
+            for j in 0..HELD {
+                let e = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else if j == 3 { h.w } else if j == 4 { g.x } else if j == 5 { g.y } else if j == 6 { g.z } else { g.w }
+                if e != NO_CELL && e >= after && (i == NO_CELL || e < i) {
+                    i = e
+                }
+            }
             if i != NO_CELL {
+                after = i + 1
                 let (d, _) = self.instance_far(i, p, want, fr)
-                f = min(f, d)
+                let (b, k) = self.joined(i)
+                if k > 0.0 {
+                    if b != body {
+                        f = min(f, joined)
+                        joined = 1.0e30
+                        body = b
+                    }
+                    joined = smin(joined, d, k)
+                } else {
+                    f = min(f, d)
+                }
             }
         }
-        f
+        min(f, joined)
     }
 
 

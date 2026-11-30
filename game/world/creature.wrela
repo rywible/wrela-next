@@ -14,18 +14,20 @@ use kit::materials::{FLESH, OAK}
 use kit::substances::matte::matte
 use skeleton::{
     BALL_LEFT, CALF_LEFT, CALF_RIGHT, FINGERS_LEFT, FINGERS_RIGHT, FOOT_LEFT, FOOT_RIGHT,
-    FOREARM_LEFT, FOREARM_RIGHT, HAND_LEFT, HAND_RIGHT, HEAD, NECK, PELVIS, REST, SPINE_3,
+    FOREARM_LEFT, FOREARM_RIGHT, HAND_LEFT, HAND_RIGHT, HEAD, NECK, PELVIS, REST, SPINE_1, SPINE_3,
     THIGH_LEFT, THIGH_RIGHT, UPPER_ARM_LEFT, UPPER_ARM_RIGHT, posed,
 }
 use engine::matter::substance::Substance
 use engine::matter::verify::prove_field_facts
+use engine::matter::world::{And, Joined, One, joined, one}
 use std::cmp::Eq
 use std::derive::{Box3, Interval}
 use std::field::{
-    Material, Of, Physical,
-    Bound, Field, FieldFacts, Live, MapBox, PartName, Pruned, RoundCone, SlopeBox, SmoothUnion,
-    SmoothUnionAll, Surface, With, round_cone,
+    Material, Of, Physical, Placement,
+    Bound, Field, FieldFacts, Live, MapBox, PartName, Pruned, Rotate, RoundCone, SlopeBox, SmoothUnion,
+    SmoothUnionAll, Surface, Translate, With, round_cone,
 }
+use std::quat::Quat
 use std::hash::StateHash
 use std::transform::{rotate, rotate_z, translate}
 
@@ -339,4 +341,71 @@ fn creature_field_contracts_are_sound() {
             !f_cr.may_micro,
         f"creature facts: lip={f_cr.lip} tx={f_cr.may_transmit} em={f_cr.may_emit} coat={f_cr.may_coat} micro={f_cr.may_micro}",
     )
+}
+
+/// A part of the creature as its body holds it: a round cone of flesh (or the wand's oak).
+pub type Limb = Of<With<RoundCone, Substance>>
+
+/// The creature as a body (`engine::matter::world::Joined`): each of its 17 parts of flesh on the
+/// one bone it rides, at rest (the creature's scale), joined `JOIN` wide; and its wand, on its
+/// right hand, a thing of its own (its join to the hand is 4 mm wide and stands a millimetre off
+/// the two at the most: it is left out).
+pub type Bones = And<Joined<Limb, 17>, One<Translate<Rotate<Limb>>>>
+
+/// Each part of flesh at rest and the bone it rides, in `creature`'s order (its trunk rides the
+/// lower spine: the cone from the pelvis to the chest bends no more as the spine does).
+fn rest_parts() -> ([Limb; 17], [u32; 17]) {
+    let j = |bone: u32, off: vec3| (REST[bone] + off) * SCALE
+    let flesh = |a: vec3, ra: f32, b: vec3, rb: f32| part(a, ra, b, rb).with(matte(FUR)).of(FLESH)
+    var parts = [flesh(vec3(0.0), 0.0, vec3(0.0), 0.0); 17]
+    var bones = [0; 17]
+    parts[0] = flesh(j(PELVIS, vec3(0.0)), 0.17, j(SPINE_3, vec3(0.0)), 0.16)
+    bones[0] = SPINE_1
+    parts[1] = flesh(j(SPINE_3, vec3(0.0)), 0.16, j(NECK, vec3(0.0)), 0.1)
+    bones[1] = SPINE_3
+    parts[2] = flesh(j(HEAD, vec3(0.0, 0.1, 0.02)), 0.25, j(HEAD, vec3(0.0, 0.16, 0.03)), 0.23)
+    bones[2] = HEAD
+    var n: u32 = 3
+    for side in 0..2 {
+        parts[n] = flesh(j(UPPER_ARM_LEFT + side, vec3(0.0)), 0.065, j(FOREARM_LEFT + side, vec3(0.0)), 0.058)
+        bones[n] = UPPER_ARM_LEFT + side
+        parts[n + 1] = flesh(j(FOREARM_LEFT + side, vec3(0.0)), 0.058, j(HAND_LEFT + side, vec3(0.0)), 0.05)
+        bones[n + 1] = FOREARM_LEFT + side
+        parts[n + 2] = flesh(j(HAND_LEFT + side, vec3(0.0)), 0.05, j(FINGERS_LEFT + side, vec3(0.0)), 0.045)
+        bones[n + 2] = HAND_LEFT + side
+        parts[n + 3] = flesh(j(THIGH_LEFT + side, vec3(0.0)), 0.09, j(CALF_LEFT + side, vec3(0.0)), 0.072)
+        bones[n + 3] = THIGH_LEFT + side
+        parts[n + 4] = flesh(j(CALF_LEFT + side, vec3(0.0)), 0.072, j(FOOT_LEFT + side, vec3(0.0)), 0.056)
+        bones[n + 4] = CALF_LEFT + side
+        parts[n + 5] = flesh(j(FOOT_LEFT + side, vec3(0.0)), 0.056, j(BALL_LEFT + side, vec3(0.0)), 0.046)
+        bones[n + 5] = FOOT_LEFT + side
+        let out = if side == 0 { 1.0 } else { -1.0 }
+        parts[n + 6] = flesh(j(HEAD, vec3(0.13 * out, 0.3, 0.02)), 0.05, j(HEAD, vec3(0.2 * out, 0.52, 0.0)), 0.0125)
+        bones[n + 6] = HEAD
+        n += 7
+    }
+    (parts, bones)
+}
+
+/// Where `pose` puts bone `bone`, in the creature's scale, then turned by `turn` and moved by
+/// `at`: a point `x` of a part at rest on the bone is the world's `turn` of the bone's turn of
+/// `x` and its move, and `at`.
+fn bone_placed(pose: [mat4; 64], bone: u32, turn: Quat, at: vec3) -> Placement {
+    let m = pose[bone]
+    let r = Quat::from_mat3(mat3(normalize(m[0].xyz), normalize(m[1].xyz), normalize(m[2].xyz)))
+    Placement { turn: turn.mul(r), at: turn.rotate(m[3].xyz * SCALE) + at }
+}
+
+/// The creature as `pose` stands it, turned by `turn` and moved by `at`, as a body: its parts of
+/// flesh each placed by its bone and joined, and its wand.
+pub fn creature_body(pose: [mat4; 64], turn: Quat, at: vec3) -> Bones {
+    let (parts, bones) = rest_parts()
+    var placed = [Placement::identity(); 17]
+    for i in 0..17 {
+        placed[i] = bone_placed(pose, bones[i], turn, at)
+    }
+    let j = |bone: u32, off: vec3| (REST[bone] + off) * SCALE
+    let wand = part(j(HAND_RIGHT, vec3(0.0)), 0.0084, j(HAND_RIGHT, vec3(-0.12, 0.3, 0.5)), 0.0084).with(matte(WOOD)).of(OAK)
+    let hand = bone_placed(pose, HAND_RIGHT, turn, at)
+    joined(parts, placed, JOIN).and(one(wand.rotate(hand.turn).translate(hand.at)))
 }

@@ -3,12 +3,13 @@
 //
 // A world also forms one combined field (`World::field`): what the brute-force reference asks, so
 // it checks the engine against the author's own matter. `Many<M, N>` is `N` things written alike
-// (a field each, placed apart: their kinds are the engine's to find); `Pool<M>` holds a dynamic
+// (a field each, placed apart: their kinds are the engine's to find); `Joined<M, N>` is `N` parts,
+// each placed by its own bone's pose, joined smoothly as flesh is; `Pool<M>` holds a dynamic
 // `Vec<M>` of things of one type (a crowd: `MarchSight::draw_crowd`).
 
 use matter::substance::Substance
 use std::collections::Vec
-use std::field::{Bound, Field, Held, Physical, Placement, Rotate, Surface, Translate, Union, UnionAll, held}
+use std::field::{Bound, Field, Held, Physical, Placement, Rotate, SmoothUnionAll, Surface, Translate, Union, UnionAll, held}
 use std::hash::{StateHash, state_hash}
 
 /// A statically composed world that can also be folded into one uniform `Field<Substance>` for
@@ -33,10 +34,13 @@ pub trait World {
     fn each<T: Things>(self, first: u32, to: mut T)
 }
 
-/// What is handed each thing of a world in turn (`World::each`): its number in the world and
-/// its field, as the author wrote it.
+/// What is handed each thing of a world in turn (`World::each`): its number in the world, its
+/// field, as the author wrote it, and the body it is a part of: `body` the number of the body's
+/// first part (a thing's own number where it is no part), `join` how wide the body's parts are
+/// joined (m, `std::field::smin`; 0 for none). A body's parts are handed in its order, numbered
+/// one after another: its field is theirs folded in that order (`Joined`).
 pub trait Things {
-    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M)
+    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32)
 }
 
 /// A thing of the world as one frame saw it: its field's state (`StateHash`) and its bound.
@@ -131,7 +135,64 @@ impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for Many<M,
 
     fn each<T: Things>(self, first: u32, to: mut T) {
         for i in 0..N {
-            to.thing(first + i, self.thing(i))
+            to.thing(first + i, self.thing(i), first + i, 0.0)
+        }
+    }
+}
+
+/// A body: `N` parts, each a field in its own frame (a bone's flesh about the bone at rest)
+/// placed where its placement puts it (the bone as a pose stands it), joined smoothly `k` m wide
+/// (`std::field::smin`, folded in the parts' order, as `SmoothUnionAll` is). Each part is a thing
+/// of the world, whose kind is its field: a body that moves changes its parts' placements, not
+/// their kinds, and the joins are worked out where the parts meet, each frame.
+pub struct Joined<M, const N: u32>: Copy {
+    pub parts: [M; N],
+    pub at: [Placement; N],
+    pub k: f32,
+}
+
+/// `parts`, each where its placement in `at` puts it, joined smoothly `k` m wide: one body.
+pub fn joined<M: Field<Substance> + StateHash + Physical, const N: u32>(parts: [M; N], at: [Placement; N], k: f32) -> Joined<M, N> {
+    Joined { parts, at, k }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32> Joined<M, N> {
+    /// This body and the things of `other`.
+    pub fn and<B>(self, other: take B) -> And<Joined<M, N>, B> {
+        And { a: self, b: other }
+    }
+
+    /// Part `i`: its field where its placement puts it.
+    pub fn thing(self, i: u32) -> Translate<Rotate<M>> {
+        self.parts[i].rotate(self.at[i].turn).translate(self.at[i].at)
+    }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for Joined<M, N> {
+    type Field = SmoothUnionAll<Translate<Rotate<M>>, N>
+
+    /// The parts placed and joined.
+    fn field(self) -> SmoothUnionAll<Translate<Rotate<M>>, N> {
+        var parts = [self.thing(0); N]
+        for i in 0..N {
+            parts[i] = self.thing(i)
+        }
+        SmoothUnionAll { parts, k: self.k }
+    }
+
+    fn count(self) -> u32 {
+        N
+    }
+
+    fn things(self, out: mut Vec<Thing>) {
+        for i in 0..N {
+            out.push(thing(self.thing(i)))
+        }
+    }
+
+    fn each<T: Things>(self, first: u32, to: mut T) {
+        for i in 0..N {
+            to.thing(first + i, self.thing(i), first, self.k)
         }
     }
 }
@@ -181,7 +242,7 @@ impl<M: Field<Substance> + StateHash + Physical> World for One<M> {
     }
 
     fn each<T: Things>(self, first: u32, to: mut T) {
-        to.thing(first, self.field)
+        to.thing(first, self.field, first, 0.0)
     }
 }
 
