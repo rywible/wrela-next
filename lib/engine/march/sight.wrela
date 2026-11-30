@@ -1,10 +1,10 @@
 // The engine's sight: a frame of a world through an eye. The one way a scene is drawn.
 //
-// A world of still things is drawn from samples of its field (`march::store`): the eye's rays
-// meet the boxes of its bricks, the rays toward the sun go through the bricks, and the light at
-// each surface reads them. The store bakes the bricks a frame asks for, a share of a frame at a
-// time. Under the store, until each kind has its own coarse levels, are dense grids of the
-// whole world about where the eye looks (`march::baked`), baked over a view's first frames.
+// A world of still things is drawn from samples of its fields (`march::store`): the eye's rays
+// meet the boxes of its bricks and of its kinds' plane nodes, the rays toward the sun go through
+// its kinds' trees and bricks, and the light at each surface reads them. The store bakes the
+// bricks a frame asks for, a share of a frame at a time. When a kind is found, its tree is made
+// and its coarsest bricks baked (`Store::loaded`): until then nothing is drawn.
 //
 // A thing that changes each frame stays a field, and the marcher (`march::march`) sends its
 // rays through the field's code: beside a still world read from the store (`draw_beside`,
@@ -13,9 +13,10 @@
 // The picture is held to the field by a judge (`judged`): the same frame drawn from the store
 // and from the field, and what differs counted.
 
-use march::baked::{Bake, bake}
+use march::baked::{Judge, judge}
 use march::march::{MarchSight, march_sight}
 use march::store::{Store, store}
+use matter::mass::Inertial
 use matter::matter::{Matter, matter}
 use matter::sky::Sky
 use matter::substance::Substance
@@ -26,74 +27,66 @@ use std::collections::Vec
 use std::field::Field
 use std::hash::StateHash
 
-/// The dense grids' samples across, the store's atlas in bricks (across, up and deep), the
-/// bricks a frame bakes at the most, and the levels added to what a pixel asks (-1: a voxel
-/// half a pixel to a pixel).
-const GRID: u32 = 128
+/// The store's atlas in bricks (across, up and deep), the bricks a frame bakes at the most, and
+/// the levels added to what a pixel asks (-1: a voxel half a pixel to a pixel).
 const ATLAS = vec3u(64, 64, 96)
 const PACE: u32 = 1024
 const BIAS: f32 = -1.0
 
 /// The sight: the marcher, a second one that draws the field a judge holds the samples to, the
-/// dense grids, the store, whether the two are made (they are large: made when first a world
-/// is drawn from samples), and the frames drawn from samples.
+/// judge, the store, whether the store is made (it is large: made when first a world is drawn
+/// from samples), the frames drawn from samples, and whether the screen shows the judge's marks.
 pub struct Sight {
     /// (Open to a check that draws through the marcher itself: `judge::audit`.)
     pub march: MarchSight,
     truth: MarchSight,
-    bake: Bake,
+    judge: Judge,
     store: Store,
     made: bool,
     drawn: u32,
-    /// Whether the screen shows the judge's marks (`judged`, from its frame on) in place of the
-    /// frame.
     marked: bool,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), bake: bake(8), store: store(1, 1, 1), made: false, drawn: 0, marked: false }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), store: store(1, 1, 1), made: false, drawn: 0, marked: false }
 }
 
 impl Sight {
-    /// Whether the samples under the store are whole for the world of matter `m`, about
-    /// `focus`: false while they are baked, over a view's first frames, and then nothing is
-    /// drawn.
-    fn ready<M: Field<Substance>>(mut self, m: Matter<M>, focus: vec3) -> bool {
-        self.bake.step(m, focus)
-    }
-
-    /// The store and the dense grids made, once (they are large: made when first a world is
-    /// drawn from samples), and `world`'s kinds found and its things placed in the store.
-    fn found<W: World>(mut self, world: W) {
+    /// The store made, once, and `world`'s kinds found and its things placed in it: false while
+    /// a kind's coarsest bricks are baked (a new kind's first frames), and then nothing is drawn.
+    fn found<W: World>(mut self, world: W) -> bool {
         if !self.made {
             self.made = true
-            self.bake = bake(GRID)
             self.store = store(ATLAS.x, ATLAS.y, ATLAS.z)
             self.store.paced(PACE)
         }
         self.store.found(world)
+        if self.store.loaded() {
+            return true
+        }
+        self.store.load(world)
+        false
     }
 
-    /// The frame's picture from the store: the boxes of its bricks for the eye's rays, the
-    /// pixels they leave marched from the dense grids; the rays toward the sun through the
-    /// bricks, those with steps left carried on by the marcher; the light from the store's
-    /// field.
+    /// The frame's picture from the store: the boxes of its bricks and its plane nodes for the
+    /// eye's rays, the pixels they leave marched through the store's field; the rays toward the
+    /// sun through the kinds' trees and bricks, those with steps left carried on by the marcher;
+    /// the light from the store's field.
     fn from_store<S: Sky, L: Look>(mut self, sky: S, look: L, eye: Eye, width: u32, height: u32) {
         let v = view(eye, width, height)
-        let dense = self.bake.field()
-        let stored = self.store.seen(dense, eye.at, v.pixel(), BIAS)
+        let stored = self.store.seen(eye.at, v.pixel(), BIAS)
         self.march.size(width, height)
         self.store.boxed(v, BIAS, mut self.march.drawn.place)
         self.march.over(true)
         self.march.only(1)
-        self.march.draw(one(dense.alone()), sky, look, eye, width, height)
+        self.march.draw(one(stored), sky, look, eye, width, height)
         self.march.over(false)
         self.march.only(2)
         let star = sky.sun()
-        self.store.sun_begun(v, star.way, tan(star.size), BIAS, self.march.drawn.place, mut self.march.sun_b, dense, self.bake)
+        self.store.sun_begun(v, star.way, tan(star.size), BIAS, self.march.drawn.place, mut self.march.sun_b)
         self.march.sun_given()
         self.march.sun_span(1.0e9, true)
-        self.march.draw(one(dense.alone()), sky, look, eye, width, height)
+        self.march.draw(one(stored), sky, look, eye, width, height)
         self.march.sun_span(1.0e9, false)
         self.march.only(4)
         self.march.draw(one(stored), sky, look, eye, width, height)
@@ -104,9 +97,7 @@ impl Sight {
     /// `height`, toned by `look`: from the store. False while the samples under the store are
     /// baked (a view's first frames): nothing is drawn then, and the scene's time should stand.
     pub fn draw<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
-        let m = matter(world.field())
-        self.found(world)
-        if !self.ready(m, eye.toward) {
+        if !self.found(world) {
             return false
         }
         self.from_store(sky, look, eye, width, height)
@@ -120,13 +111,11 @@ impl Sight {
     /// `moving`, whose things change each frame and stay fields, as `draw`. The marcher draws
     /// the two as one world.
     pub fn draw_beside<W: World, M: World, S: Sky, L: Look>(mut self, still: W, moving: take M, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
-        let m = matter(still.field())
-        self.found(still)
-        if !self.ready(m, eye.toward) {
+        if !self.found(still) {
             return false
         }
         let v = view(eye, width, height)
-        let stored = self.store.seen(self.bake.field(), eye.at, v.pixel(), BIAS)
+        let stored = self.store.seen(eye.at, v.pixel(), BIAS)
         self.march.draw(one(stored).and(take moving), sky, look, eye, width, height)
         self.store.tend(still, v, BIAS, self.march.drawn.place, self.drawn)
         self.store.said()
@@ -137,13 +126,11 @@ impl Sight {
     /// A frame of `still`, read from the store, and of a `crowd` of things of one kind that
     /// move, each its own field, found through the grid of near things, as `draw`.
     pub fn draw_crowd<W: World, P: Field<Substance> + StateHash, S: Sky, L: Look>(mut self, still: W, crowd: Vec<P>, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
-        let m = matter(still.field())
-        self.found(still)
-        if !self.ready(m, eye.toward) {
+        if !self.found(still) {
             return false
         }
         let v = view(eye, width, height)
-        let stored = self.store.seen(self.bake.field(), eye.at, v.pixel(), BIAS)
+        let stored = self.store.seen(eye.at, v.pixel(), BIAS)
         self.march.draw_crowd(one(stored), crowd, sky, look, eye, width, height)
         self.store.tend(still, v, BIAS, self.march.drawn.place, self.drawn)
         self.store.said()
@@ -159,30 +146,14 @@ impl Sight {
 
     /// As `draw`, with the picture held to the field: at the `at`-th frame drawn, the same
     /// frame is drawn by the marcher from the field, and the two are counted against each other
-    /// over every pixel (`Bake::judged`: the surfaces met, how far the hits are apart, the
-    /// facing, the colours), and said. The samples under the store are baked about where the
-    /// eye's ray through `aim` of the screen (0 to 1 each way) meets the field.
-    pub fn judged<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, aim: vec2, at: u32) -> bool {
-        let m = matter(world.field())
-        self.found(world)
-        let v = view(eye, width, height)
-        var focus = self.bake.focus()
-        if !self.bake.done {
-            // (A march on the CPU, once.)
-            let way = v.ray(vec2(aim.x * f32(width), aim.y * f32(height)))
-            var along: f32 = 0.0
-            for _i in 0..400 {
-                let f = m.far(eye.at + way * along)
-                if f < 0.0002 {
-                    break
-                }
-                along += f
-            }
-            focus = eye.at + way * along
-        }
-        if !self.ready(m, focus) {
+    /// over every pixel (`Judge::judged`: the surfaces met, how far the hits are apart, the
+    /// facing, the colours), and said.
+    pub fn judged<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, at: u32) -> bool {
+        if !self.found(world) {
             return false
         }
+        let m = matter(world.field())
+        let v = view(eye, width, height)
         // (The two marchers gather the sky's light along the same ways: they have drawn
         // different numbers of frames, and the ways turn with the frame.)
         self.march.hold_sky()
@@ -194,11 +165,22 @@ impl Sight {
             self.truth.draw(world, sky, look, eye, width, height)
         }
         if self.drawn == at {
-            let stored = self.store.seen(self.bake.field(), eye.at, v.pixel(), BIAS)
-            self.bake.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, length(self.bake.focus() - eye.at), all: true)
+            let stored = self.store.seen(eye.at, v.pixel(), BIAS)
+            let star = sky.sun()
+            if self.march.sun_last_a {
+                if self.truth.sun_last_a {
+                    self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_a, self.truth.sun_a, star.way)
+                } else {
+                    self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_a, self.truth.sun_b, star.way)
+                }
+            } else if self.truth.sun_last_a {
+                self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_b, self.truth.sun_a, star.way)
+            } else {
+                self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_b, self.truth.sun_b, star.way)
+            }
             self.marked = true
         }
-        self.bake.said_judged()
+        self.judge.said_judged()
         self.drawn += 1
         true
     }
@@ -206,16 +188,16 @@ impl Sight {
     /// The inertial properties of thing `i` of the still world last drawn (its kind's mass, centre and inertia,
     /// worked out from what it is made of: `matter::mass`), as it stands in the world: what the
     /// solver of movement takes. None until the kind's sums are back.
-    pub fn inertial(self, i: u32) -> Option<matter::mass::Inertial> {
+    pub fn inertial(self, i: u32) -> Option<Inertial> {
         self.store.inertial(i)
     }
 
     /// The screen's picture: the frame last drawn; from a judged frame on (`judged`), the judge's
-    /// marks of what it found (`Bake::marks`: holes red, extras blue, hits over half a pixel off
+    /// marks of what it found (`Judge::marks`: holes red, extras blue, hits over half a pixel off
     /// yellow, facings over 5 degrees off cyan, colours over 8/255 apart magenta).
     pub fn show(self) {
         if self.marked {
-            picture::screen::show(self.bake.marks)
+            picture::screen::show(self.judge.marks)
         } else {
             self.march.show()
         }

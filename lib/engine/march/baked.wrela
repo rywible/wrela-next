@@ -1,44 +1,35 @@
-// A world's field kept as samples: an experiment (experiment 1 of the question "is the frame
-// fast when it reads samples in place of the author's field"). A world's distances
-// (`Matter::far`: its value over its steepness, never more than the true distance) and what it
-// is made of are asked of its field once, on nested grids about a point (`LEVELS` of them, each
-// `side` samples across, each twice as coarse and twice as wide as the one before), and kept in
-// 3D textures. `Baked` is the field of those samples: a `Field<Substance>` as any other, so the
-// marcher asks it as it asks an author's field, with no code of its own for it.
-//
-// What this is not: the store a real build would have. The grids are dense, not sparse; their
-// voxel is set by the world's size, not by a pixel; nothing is baked again when a thing moves;
-// and a distance is read by eight loads and blended in the shader, not by one filtered sample.
-// The picture is soft. What it measures is the frame's time when a ray's every ask is a read.
-//
-// The bake is cut so no dispatch holds the GPU long (AGENTS.md, rule 2): a grid's samples are
-// asked in runs of as many as a share of the GPU's step holds (`RUN_SHARE`), a few runs a frame
-// (`FRAME_SHARE`), into a buffer, and a light kernel moves the buffer into the texture.
+// The store's samples as a field (`Baked`): what the marcher and the light read of a still world,
+// a `Field<Substance>` as any author's, with no code of its own in the marcher. A point of the
+// world is asked of each instance whose box in the world holds it (`Placing`): its kind's tree
+// says what the point's node is (`march::survey`: empty, solid, a plane, or samples), and a samples
+// node is read from the finest brick there no finer than the eye's pixel asks (`asked`), blended
+// toward the next coarser where both are there. The coarsest level is there wherever the tree
+// says samples, so every read has an answer. And the judge (`Judge`): a frame from the samples
+// held to the same frame from the field, counted.
 
-use matter::matter::{Matter}
+use march::march::sun_seen
+use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, SPLIT, SUB}
+use matter::matter::Matter
 use matter::substance::Substance
 use std::cmp::Eq
 use std::collections::Vec
-use std::field::{Blend, Bound, Field, Material, Physical, Surface}
+use std::field::{Bound, Field, Material, Physical, Surface}
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Texels, Texels3d, Texture, Texture3d,
-    Texture3dHandle, buffer, copy_texture, dispatch, kernel_work, label, limits, read, texture, texture3d,
-    writable_texture, write,
+    Atomics, GlobalId, GpuBuffer, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Texels, Texture, Texture3dHandle,
+    buffer, dispatch, kernel_work, label, limits, read, writable_texture, write,
 }
 use std::hash::{Hasher, StateHash}
-use std::quat::Quat
 use std::io::{Pending, print}
+use std::quat::Quat
 
-/// The nested grids.
-pub const LEVELS: u32 = 5
-
-/// The store's levels (`march::store`): `SPARSE` of them finer than the finest dense grid, each
-/// half the voxel of the next, kept as bricks of `BRICK` cells a side (`TEX` samples a side,
-/// its neighbours' edge samples its own too, so a point is read from one brick) where a surface
-/// is seen; a brick's substances `STUFF_TEX` a side, every other sample's place.
-pub const SPARSE: u32 = 5
+/// The store's levels (`march::store`), each half the voxel of the next, kept as bricks of
+/// `BRICK` cells a side (`TEX` samples a side, its neighbours' edge samples its own too, so a
+/// point is read from one brick) where a surface is seen; a brick's substances `STUFF_TEX` a
+/// side, every other sample's place. The coarsest level's brick is a cell of each kind's tree
+/// (`march::survey`): it is there wherever the tree says samples.
+pub const LEVELS: u32 = 8
 pub const BRICK: u32 = 8
 pub const TEX: u32 = 9
 pub const STUFF_TEX: u32 = 5
@@ -47,39 +38,65 @@ pub const STUFF_TEX: u32 = 5
 /// down at the most, in layers.
 pub const WAYS: u32 = 4
 pub const INDEX_W: u32 = 2048
-/// What a search of the index gives where no brick is; and the bit that says a brick is flat
-/// (`store::store_take`): it has no samples, and the rest of what the search gives is its
-/// plane's place among the store's planes. A brick with samples gives its slot.
+/// What a search of the index gives where no brick is. A brick gives its slot.
 pub const NO_SLOT: u32 = 0x7FFFFFFF
-pub const FLAT_BIT: u32 = 0x80000000
 
-/// Whether a search found a brick with samples (`s` its slot), and whether a flat one.
+/// Whether a search found a brick (`s` its slot).
 pub fn is_real(s: u32) -> bool {
     s < NO_SLOT
 }
 
-pub fn is_flat(s: u32) -> bool {
-    s & FLAT_BIT != 0
+/// Entry `i` of a list kept in a 3D texture `INDEX_W` across and as many down, in layers.
+pub fn texel_of(i: u32) -> vec3u {
+    vec3u(i % INDEX_W, (i / INDEX_W) % INDEX_W, i / (INDEX_W * INDEX_W))
 }
 
-/// A key's bit that says its brick is kept for its distances alone (`store`: a brick in the air a
-/// ray toward the sun crosses, which no eye's pixel is drawn from, so it has no substances and
-/// is flat by its distances alone). Such a brick's key is another key than the same box's as an
-/// eye sees it.
+/// A key's bit that says its brick is kept for its distances alone (`store`: a brick a ray toward
+/// the sun crosses, which no eye's pixel is drawn from, so it has no substances). Such a
+/// brick's key is another key than the same box's as an eye sees it.
 pub const BARE_BIT: u32 = 0x20000000
 
-/// With `FLAT_BIT`, the bit that says nothing is in the brick (`store::store_take`): no surface
-/// is nearer any point of it than half its side. Its plane has no slope: that distance.
-pub const VOID_BIT: u32 = 0x40000
+/// A cell of a kind's tree (`march::survey`) as its readers take it: what its node is (its top three
+/// bits: `EMPTY`, `SOLID`, `PLANE`, `SAMPLES`; `SPLIT` where its own grid's words are) and the
+/// node's number among every kind's nodes (a split cell's: where its own grid's words start
+/// among every kind's cells); and what a read outside the kind's grid gives.
+pub fn cell_what(w: u32) -> u32 {
+    w >> 29
+}
 
-pub fn is_void(s: u32) -> bool {
-    s & FLAT_BIT != 0 && s & VOID_BIT != 0
+pub fn cell_node(w: u32) -> u32 {
+    w & 0x1FFFFFFF
+}
+
+pub const OUTSIDE: u32 = 0xFFFFFFFF
+
+/// The words of a kind's tree as the store's kernels read it (`trees`): its grid's low corner
+/// (three floats) and cell (m), its cells each way and where its cells start among every kind's.
+pub const SURVEY_WORDS: u32 = 8
+
+/// The cell word of kind `kind`'s tree at the store's point `q` (`trees`, `cells`: every kind's),
+/// `OUTSIDE` where the kind's grid does not hold it.
+pub fn survey_cell(trees: [u32], cells: [u32], kind: u32, q: vec3) -> u32 {
+    let o = kind * SURVEY_WORDS
+    let lo = vec3(bitcast_f32(trees[o]), bitcast_f32(trees[o + 1]), bitcast_f32(trees[o + 2]))
+    let u = (q - lo) / bitcast_f32(trees[o + 3])
+    let n = vec3u(trees[o + 4], trees[o + 5], trees[o + 6])
+    if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= f32(n.x) || u.y >= f32(n.y) || u.z >= f32(n.z) {
+        return OUTSIDE
+    }
+    let c = vec3u(u)
+    let w = cells[trees[o + 7] + c.x + (c.y + c.z * n.y) * n.x]
+    if cell_what(w) != SPLIT {
+        return w
+    }
+    let f = min(vec3u((u - vec3(c)) * f32(SUB)), vec3u(SUB - 1))
+    cells[cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
 }
 
 /// The instances a store holds at the most, an instance's words in its list of them (its
-/// turn's four; then `at`, `lo` and `hi`, each three and one unused; then the low and high
-/// corners of its box in the world, the same), and the instances a point is asked of at the
-/// most (`HELD`: where more hold it, the dense grids say too).
+/// turn's four; then `at` and its kind (a word), `lo` and `hi`, each three and one unused; then
+/// the low and high corners of its box in the world, the same), and the instances a point is
+/// asked of at the most (`HELD`).
 pub const PLACED: u32 = 16
 pub const PLACE_WORDS: u32 = 24
 pub const HELD: u32 = 3
@@ -93,6 +110,7 @@ pub struct Placing: Copy {
     pub at: vec3,
     pub lo: vec3,
     pub hi: vec3,
+    pub kind: u32,
 }
 
 impl Placing {
@@ -128,6 +146,7 @@ pub fn placing_of(places: [u32], i: u32) -> Placing {
         at: vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6])),
         lo: vec3(bitcast_f32(places[o + 8]), bitcast_f32(places[o + 9]), bitcast_f32(places[o + 10])),
         hi: vec3(bitcast_f32(places[o + 12]), bitcast_f32(places[o + 13]), bitcast_f32(places[o + 14])),
+        kind: places[o + 7],
     }
 }
 
@@ -175,7 +194,7 @@ pub fn box_turned(turn: Quat, lo: vec3, hi: vec3) -> (vec3, vec3) {
 pub const GONE: u32 = 0xFFFFFFFF
 
 /// A substance of nothing (what a search starts from before it finds one).
-fn lambertless() -> Substance {
+pub fn lambertless() -> Substance {
     Substance {
         albedo: vec3(0.0),
         roughness: 1.0,
@@ -221,183 +240,46 @@ pub fn brick_at(p: vec3, origin: vec3, fine: f32, k: u32) -> vec3u {
     vec3u(clamp(floor((p - origin) / side), vec3(0.0), vec3(8191.0)))
 }
 
-/// The share of the GPU's step (`limits().step_work`: about 50 ms) one run of a bake may be, and
-/// the share a frame's runs together may be.
+
+/// The share of the GPU's step (`limits().step_work`: about 50 ms) one dispatch of the judge may
+/// be.
 const RUN_SHARE: f32 = 0.25
-const FRAME_SHARE: f32 = 0.5
-
-/// The most workgroups of 64 one run is (a dispatch's limit a dimension is 65,535).
-const RUN_GROUPS: u32 = 65535
-
-/// The words a sample of what matter is made of takes in the bake's buffer.
-const STUFF_WORDS: u32 = 12
-
-/// One grid's distances: texel (`i`, `j`, `k`) the distance at the grid's corner plus
-/// (`i`, `j`, `k`) + 0.5 voxels.
-pub struct Level: Copy + GpuData {
-    t: Texture3dHandle<R16Float>,
-}
 
 /// How many voxels from a surface a point is read from its nearest sample alone: that sample's
 /// distance less how far the point can be from it (`FAR_LESS` voxels, half a voxel's diagonal),
-/// which is never more than the distance there (a distance changes by no more than the way
-/// gone), in one load where the eight round the point take eight. Nearer, the eight are read.
+/// which is never more than the distance there, in one load where the eight round it take eight.
 const FAR_VOXELS: f32 = 4.0
 const FAR_LESS: f32 = 0.8661
 
-impl Level {
-    /// The distance at grid point `q` (in texels, centres at `i + 0.5`), in voxels' terms `v` m
-    /// a voxel: from the nearest sample where that is far (`FAR_VOXELS`), else between the
-    /// eight round `q` (`between`).
-    fn at(self, q: vec3, v: f32) -> f32 {
-        let t = self.t
-        let i = vec3u(clamp(floor(q), vec3(0.0), vec3(f32(t.width()) - 1.0)))
-        let d = t.load(x: i.x, y: i.y, z: i.z)
-        if d > FAR_VOXELS * v {
-            return d - FAR_LESS * v
-        }
-        self.between(q)
-    }
-
-    /// The sample nearest grid point `q`.
-    fn near(self, q: vec3) -> f32 {
-        let t = self.t
-        let i = vec3u(clamp(floor(q), vec3(0.0), vec3(f32(t.width()) - 1.0)))
-        t.load(x: i.x, y: i.y, z: i.z)
-    }
-
-    /// The distance between the eight texels round grid point `q` (in texels, centres at
-    /// `i + 0.5`), `q` held to the texels' centres.
-    fn between(self, q: vec3) -> f32 {
-        let t = self.t
-        let hi = vec3(f32(t.width()) - 1.0)
-        let c = clamp(q - vec3(0.5), vec3(0.0), hi)
-        let lo = min(floor(c), max(hi - vec3(1.0), vec3(0.0)))
-        let f = c - lo
-        let i = vec3u(lo)
-        let n = min(i + vec3u(1), vec3u(hi))
-        let d000 = t.load(x: i.x, y: i.y, z: i.z)
-        let d100 = t.load(x: n.x, y: i.y, z: i.z)
-        let d010 = t.load(x: i.x, y: n.y, z: i.z)
-        let d110 = t.load(x: n.x, y: n.y, z: i.z)
-        let d001 = t.load(x: i.x, y: i.y, z: n.z)
-        let d101 = t.load(x: n.x, y: i.y, z: n.z)
-        let d011 = t.load(x: i.x, y: n.y, z: n.z)
-        let d111 = t.load(x: n.x, y: n.y, z: n.z)
-        let y0 = mix(mix(d000, d100, f.x), mix(d010, d110, f.x), f.y)
-        let y1 = mix(mix(d001, d101, f.x), mix(d011, d111, f.x), f.y)
-        mix(y0, y1, f.z)
-    }
-}
-
-/// Four of a grid's substances' numbers: a texture read between the eight texels round a point.
-pub struct Quad: Copy + GpuData {
-    t: Texture3dHandle<Rgba16Float>,
-}
-
-impl Quad {
-    /// The four numbers between the eight texels round grid point `q` (in texels, centres at
-    /// `i + 0.5`), `q` held to the texels' centres.
-    fn between(self, q: vec3) -> vec4 {
-        let t = self.t
-        let hi = vec3(f32(t.width()) - 1.0)
-        let c = clamp(q - vec3(0.5), vec3(0.0), hi)
-        let lo = min(floor(c), max(hi - vec3(1.0), vec3(0.0)))
-        let f = c - lo
-        let i = vec3u(lo)
-        let n = min(i + vec3u(1), vec3u(hi))
-        let d000 = t.load(x: i.x, y: i.y, z: i.z)
-        let d100 = t.load(x: n.x, y: i.y, z: i.z)
-        let d010 = t.load(x: i.x, y: n.y, z: i.z)
-        let d110 = t.load(x: n.x, y: n.y, z: i.z)
-        let d001 = t.load(x: i.x, y: i.y, z: n.z)
-        let d101 = t.load(x: n.x, y: i.y, z: n.z)
-        let d011 = t.load(x: i.x, y: n.y, z: n.z)
-        let d111 = t.load(x: n.x, y: n.y, z: n.z)
-        let y0 = mix(mix(d000, d100, f.x), mix(d010, d110, f.x), f.y)
-        let y1 = mix(mix(d001, d101, f.x), mix(d011, d111, f.x), f.y)
-        mix(y0, y1, f.z)
-    }
-}
-
-/// One grid's substances, half as many across as its distances: albedo and roughness (`a`),
-/// what it gives off and how metallic (`b`), and its index of refraction, transmission,
-/// subsurface and coat (`c`).
-pub struct Stuff: Copy + GpuData {
-    a: Quad,
-    b: Quad,
-    c: Quad,
-}
-
-impl Stuff {
-    /// The substance at grid point `q` (in this grid's texels), between the texels round it.
-    fn at(self, q: vec3) -> Substance {
-        let va = self.a.between(q)
-        let vb = self.b.between(q)
-        let vc = self.c.between(q)
-        Substance {
-            albedo: va.xyz,
-            roughness: va.w,
-            emits: vb.xyz,
-            metallic: vb.w,
-            ior: vc.x,
-            transmission: vc.y,
-            subsurface: vc.z,
-            coat: vc.w,
-            micro: 0.0,
-            bump: 0.0,
-            pad1: 0.0,
-            pad2: 0.0,
-        }
-    }
-}
-
-/// A world's field as its samples (`Bake::field`): `LEVELS` grids about `focus`, the first's
-/// voxel `voxel` m and each next twice it, `side` samples across; all matter within the sphere
-/// `held`. `version` tells one bake from another (its state, for `StateHash`).
+/// The store's samples of a still world as a field (`Store::seen`): its index, its distances and
+/// its substances; its instances (`Placing`, six texels each: its turn; `at` and its kind; `lo`;
+/// `hi`; its box in the world's low and high corners) and how many; every kind's tree (`trees`,
+/// two texels a kind: its grid's low corner and cell, its cells each way and where its cells
+/// start), their cells (`cells`) and their nodes (`nodes`, `NODE_TEXELS` a node); the store's
+/// low corner, finest voxel (m), atlas across and up in bricks, and index's buckets less 1; the
+/// eye whose pixel a point asks a level by (`pixel` m wide a metre off, `bias` levels added);
+/// the sphere that holds every instance; and `version`, what tells one frame's from another's.
 pub struct Baked: Copy + GpuData {
-    l0: Level,
-    l1: Level,
-    l2: Level,
-    l3: Level,
-    l4: Level,
-    s0: Stuff,
-    s1: Stuff,
-    s2: Stuff,
-    s3: Stuff,
-    s4: Stuff,
-    pub focus: vec3,
-    pub voxel: f32,
-    pub held: vec4,
-    pub side: f32,
-    pub version: u32,
-    /// How a grid is chosen at a point (`Bake::field_seen`): 0 by place alone (the finest that
-    /// holds it); 1 by the eye's pixel there as well, the finest grid whose voxel is no finer
-    /// than the pixel's width (`pixel` m a metre from `eye`, `bias` levels added); 2 as 1 with
-    /// the two grids either side of that width blended by where it lies between their voxels.
-    pub lod: u32,
-    pub eye: vec3,
-    pub pixel: f32,
-    pub bias: f32,
-    /// The store's bricks (`march::store`; `sparse` 0: none, and then nothing of it is read): its
-    /// index, its distances and its substances; its low corner, its finest voxel (m), how many
-    /// bricks its atlas is across and up, and its index's buckets less 1.
     pub index: Texture3dHandle<Rg32Uint>,
     pub atlas: Texture3dHandle<R16Float>,
     pub qa: Texture3dHandle<Rgba16Float>,
     pub qb: Texture3dHandle<Rgba16Float>,
     pub qc: Texture3dHandle<Rgba16Float>,
-    pub sparse: u32,
+    pub places: Texture3dHandle<Rgba32Float>,
+    pub count: u32,
+    pub trees: Texture3dHandle<Rgba32Float>,
+    pub cells: Texture3dHandle<R32Uint>,
+    pub nodes: Texture3dHandle<Rgba32Float>,
     pub origin: vec3,
     pub fine: f32,
     pub ax: u32,
     pub ay: u32,
     pub mask: u32,
-    /// The store's instances (`Placing`: a texel each of an instance's four parts, a row an
-    /// instance) and how many: a point of the world is asked of the store through each that
-    /// holds it.
-    pub places: Texture3dHandle<Rgba32Float>,
-    pub count: u32,
+    pub eye: vec3,
+    pub pixel: f32,
+    pub bias: f32,
+    pub held: vec4,
+    pub version: u32,
 }
 
 impl Eq for Baked {
@@ -413,118 +295,16 @@ impl StateHash for Baked {
 }
 
 impl Baked {
-    /// How far from the focus, along each axis, the finest grid reaches with a texel to spare.
-    pub fn reach(self) -> f32 {
-        self.voxel * (0.5 * self.side - 1.0)
-    }
-
-    /// The finest grid that holds `p` with a texel to spare on every side.
-    pub fn level(self, p: vec3) -> u32 {
-        let r = abs(p - self.focus)
-        let m = max(r.x, max(r.y, r.z))
-        let reach = self.voxel * (0.5 * self.side - 1.0)
-        if m <= reach {
-            0
-        } else if m <= 2.0 * reach {
-            1
-        } else if m <= 4.0 * reach {
-            2
-        } else if m <= 8.0 * reach {
-            3
-        } else {
-            4
-        }
-    }
-
-    /// Grid `k`'s voxel (m).
-    fn voxel_of(self, k: u32) -> f32 {
-        self.voxel * f32(1 << k)
-    }
-
-    /// `p` in grid `k`'s texels, held to the grid's box, and how far `p` is past the box (m).
-    fn placed(self, p: vec3, k: u32) -> (vec3, f32) {
-        let h = self.voxel_of(k)
-        let half = 0.5 * self.side * h
-        let near = clamp(p, self.focus - vec3(half), self.focus + vec3(half))
-        ((near - (self.focus - vec3(half))) / h, length(p - near))
-    }
-}
-
-impl Baked {
-    /// The grid a point is read from, and how far toward the next coarser it is blended (0: that
-    /// grid alone): by place, or by the eye's pixel there too (`lod`).
-    fn level_at(self, p: vec3) -> (u32, f32) {
-        let place = self.level(p)
-        if self.lod == 0 || self.sparse != 0 {
-            return (place, 0.0)
-        }
-        let foot = max(length(p - self.eye) * self.pixel, 1.0e-9)
-        let l = clamp(log2(foot / self.voxel) + self.bias, f32(place), f32(LEVELS - 1))
-        let k = min(u32(floor(l)), LEVELS - 1)
-        (k, if self.lod == 2 { l - f32(k) } else { 0.0 })
-    }
-
-    /// Grid `k`'s distance at `p`.
-    fn read(self, p: vec3, k: u32) -> f32 {
-        let (q, out) = self.placed(p, k)
-        let d = if k == 0 {
-            self.l0.at(q, self.voxel_of(0))
-        } else if k == 1 {
-            self.l1.at(q, self.voxel_of(1))
-        } else if k == 2 {
-            self.l2.at(q, self.voxel_of(2))
-        } else if k == 3 {
-            self.l3.at(q, self.voxel_of(3))
-        } else {
-            self.l4.at(q, self.voxel_of(4))
-        }
-        d + out
-    }
-
-    /// Grid `k`'s sample nearest `p`, and how far `p` is past the grid's box.
-    fn nearest(self, p: vec3, k: u32) -> (f32, f32) {
-        let (q, out) = self.placed(p, k)
-        let d = if k == 0 {
-            self.l0.near(q)
-        } else if k == 1 {
-            self.l1.near(q)
-        } else if k == 2 {
-            self.l2.near(q)
-        } else if k == 3 {
-            self.l3.near(q)
-        } else {
-            self.l4.near(q)
-        }
-        (d, out)
-    }
-
-    /// Grid `k`'s substance at `p`.
-    fn stuff(self, p: vec3, k: u32) -> Substance {
-        let (q, _) = self.placed(p, k)
-        let h = q * 0.5
-        if k == 0 {
-            self.s0.at(h)
-        } else if k == 1 {
-            self.s1.at(h)
-        } else if k == 2 {
-            self.s2.at(h)
-        } else if k == 3 {
-            self.s3.at(h)
-        } else {
-            self.s4.at(h)
-        }
-    }
-}
-
-impl Baked {
-    /// Instance `i` of the store's.
+    /// Instance `i`.
     fn placing(self, i: u32) -> Placing {
         let t = self.places
+        let at = t.load(x: 1, y: i, z: 0)
         Placing {
             turn: Quat { v: t.load(x: 0, y: i, z: 0) },
-            at: t.load(x: 1, y: i, z: 0).xyz,
+            at: at.xyz,
             lo: t.load(x: 2, y: i, z: 0).xyz,
             hi: t.load(x: 3, y: i, z: 0).xyz,
+            kind: u32(at.w),
         }
     }
 
@@ -552,53 +332,64 @@ impl Baked {
         h
     }
 
-    /// How far the store's point `q` is from the surface of the finest brick with samples that
-    /// holds it, from level `want` up, in that brick's voxels; 1.0e30 where none does, or where a
-    /// brick says nothing of its kind is in it (`VOID_BIT`: no surface within half its side, so
-    /// no coarser brick's surface is nearer than that either).
-    fn near(self, q: vec3, want: u32) -> f32 {
-        var a: f32 = 1.0e30
-        var open = true
-        for step in 0..SPARSE {
-            let k = want + step
-            if open && k < SPARSE {
-                let c = brick_at(q, self.origin, self.fine, k)
-                let slot = self.found(k, c)
-                if is_real(slot) {
-                    let v = self.fine * f32(1 << k)
-                    a = abs(self.brick_far(slot, self.within(q, k, c), v)) / v
-                    open = false
-                } else if is_void(slot) {
-                    open = false
+    /// How far `p` is from the matter of the instances that do not hold it, at the least: no
+    /// nearer than the nearest of their boxes in the world, and no nearer than a tree's cell (a
+    /// kind's matter is a cell or more inside its part, `store::Store::lay_out`, and a point
+    /// outside an instance's box is outside its part), so a ray is not stopped at a box's face.
+    fn outside(self, p: vec3) -> f32 {
+        let t = self.places
+        let cell = self.fine * f32(BRICK << (LEVELS - 1))
+        var d: f32 = 1.0e30
+        for i in 0..PLACED {
+            if i < self.count {
+                let lo = t.load(x: 4, y: i, z: 0).xyz
+                let hi = t.load(x: 5, y: i, z: 0).xyz
+                let e = length(max(max(lo - p, p - hi), vec3(0.0)))
+                if e > 0.0 {
+                    d = min(d, max(e, cell))
                 }
             }
         }
-        a
+        d
     }
 
-    /// Which of the store's levels have a brick at `p` with samples (`x`, a bit a level), and
-    /// which a flat one (`y`), through the first instance that holds it: what the judge's marks
-    /// say at a hole.
-    pub fn levels_at(self, p: vec3) -> vec2u {
-        var real: u32 = 0
-        var flat: u32 = 0
-        let h = self.holders(p)
-        if h.x < PLACED {
-            let q = self.placing(h.x).to_store(p)
-            for k in 0..SPARSE {
-                let s = self.found(k, brick_at(q, self.origin, self.fine, k))
-                if is_real(s) {
-                    real = real | (1 << k)
-                } else if is_flat(s) {
-                    flat = flat | (1 << k)
-                }
-            }
+    /// The cell word of kind `kind`'s tree at the store's point `q` (`survey_cell`, from the
+    /// textures).
+    fn cell(self, kind: u32, q: vec3) -> u32 {
+        let a = self.trees.load(x: kind * 2, y: 0, z: 0)
+        let b = self.trees.load(x: kind * 2 + 1, y: 0, z: 0)
+        let u = (q - a.xyz) / a.w
+        if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= b.x || u.y >= b.y || u.z >= b.z {
+            return OUTSIDE
         }
-        vec2u(real, flat)
+        let c = vec3u(u)
+        let n = vec3u(b.xyz)
+        let e = texel_of(u32(b.w) + c.x + (c.y + c.z * n.y) * n.x)
+        let w = self.cells.load(x: e.x, y: e.y, z: e.z)
+        if cell_what(w) != SPLIT {
+            return w
+        }
+        let f = min(vec3u((u - vec3(c)) * f32(SUB)), vec3u(SUB - 1))
+        let e2 = texel_of(cell_node(w) + f.x + (f.y + f.z * SUB) * SUB)
+        self.cells.load(x: e2.x, y: e2.y, z: e2.z)
     }
 
-    /// What the index holds for the brick of level `k` at `c` (`brick_at`): its slot, a flat
-    /// brick's plane's place with `FLAT_BIT`, or `NO_SLOT`.
+    /// Texel `k` of node `node`.
+    fn node(self, node: u32, k: u32) -> vec4 {
+        let e = texel_of(node * NODE_TEXELS + k)
+        self.nodes.load(x: e.x, y: e.y, z: e.z)
+    }
+
+    /// A plane or solid node's finish.
+    fn node_finish(self, node: u32) -> Substance {
+        let a = self.node(node, 1)
+        let b = self.node(node, 2)
+        let c = self.node(node, 3)
+        Substance { albedo: a.xyz, roughness: a.w, emits: b.xyz, metallic: b.w, ior: c.x, transmission: c.y, subsurface: c.z, coat: c.w, micro: 0.0, bump: 0.0, pad1: 0.0, pad2: 0.0 }
+    }
+
+    /// What the index holds for the brick of level `k` at `c` (`brick_at`): its slot, or
+    /// `NO_SLOT`.
     fn found(self, k: u32, c: vec3u) -> u32 {
         let t = self.index
         let w = key_word(k, c) + 1
@@ -607,17 +398,38 @@ impl Baked {
         var more = true
         for j in 0..WAYS {
             if more {
-                let e = b + j
-                let v = t.load(x: e % INDEX_W, y: (e / INDEX_W) % INDEX_W, z: e / (INDEX_W * INDEX_W))
+                let e = texel_of(b + j)
+                let v = t.load(x: e.x, y: e.y, z: e.z)
                 if v.x == 0 {
                     more = false
-                } else if (v.x & 0x7FFFFFFF) == w && (v.y >> 19) == c.z {
-                    slot = (v.y & 524287) | (v.x & FLAT_BIT)
+                } else if v.x == w && (v.y >> 19) == c.z {
+                    slot = v.y & 524287
                     more = false
                 }
             }
         }
         slot
+    }
+
+    /// Which of the store's levels have a brick at the world's `p`, a bit a level, through the
+    /// first instance that holds it, and what its node there is (`y`): what the judge's marks say
+    /// at a hole.
+    pub fn levels_at(self, p: vec3) -> vec2u {
+        var real: u32 = 0
+        var what: u32 = 4
+        let h = self.holders(p)
+        if h.x < PLACED {
+            let pl = self.placing(h.x)
+            let q = pl.to_store(p)
+            let w = self.cell(pl.kind, q)
+            what = if w == OUTSIDE { 4 } else { cell_what(w) }
+            for k in 0..LEVELS {
+                if self.found(k, brick_at(q, self.origin, self.fine, k)) != NO_SLOT {
+                    real = real | (1 << k)
+                }
+            }
+        }
+        vec2u(real, what)
     }
 
     /// Where `p` is in the brick of level `k` at `c`, in its cells (0 to `BRICK`).
@@ -633,7 +445,6 @@ impl Baked {
         let lo = min(floor(q), vec3(f32(BRICK - 1)))
         let f = q - lo
         let s = vec3u(slot % self.ax, (slot / self.ax) % self.ay, slot / (self.ax * self.ay)) * TEX
-        // (Far from the surface: the nearest sample, as the dense grids' `Level::at`.)
         let r = s + vec3u(floor(q + vec3(0.5)))
         let dn = t.load(x: r.x, y: r.y, z: r.z)
         if dn > FAR_VOXELS * v {
@@ -697,132 +508,158 @@ impl Baked {
         }
     }
 
-    /// The level the eye's pixel asks at `p`, in the store's levels (0 its finest; `SPARSE`
-    /// and over: the dense grids').
+    /// The level the eye's pixel asks at `p`, in the store's levels (0 its finest).
     pub fn asked(self, p: vec3) -> f32 {
         let foot = max(length(p - self.eye) * self.pixel, 1.0e-9)
         log2(foot / self.fine) + self.bias
     }
 
-    /// The dense grids' distance at `p`: the grid by place, or by the eye's pixel (`level_at`).
-    fn dense(self, p: vec3) -> f32 {
-        let (k, fr) = self.level_at(p)
-        let a = self.read(p, k)
-        if fr > 0.0 && k + 1 < LEVELS && abs(a) < 4.0 * self.voxel_of(k + 1) {
-            return mix(a, self.read(p, k + 1), fr)
+    /// The level asked at `p` as a level and how far toward the next coarser it is blended.
+    fn level_at(self, p: vec3) -> (u32, f32) {
+        let l = clamp(self.asked(p), 0.0, f32(LEVELS - 1))
+        let want = min(u32(floor(l)), LEVELS - 1)
+        (want, if want + 1 < LEVELS { l - f32(want) } else { 0.0 })
+    }
+
+    /// The finest brick at the store's `q` no finer than level `want`: its level, its place and
+    /// its slot (`LEVELS` and `NO_SLOT` where none is).
+    fn finest(self, q: vec3, want: u32) -> (u32, vec3u, u32) {
+        var at = LEVELS
+        var c = vec3u(0)
+        var slot = NO_SLOT
+        for step in 0..LEVELS {
+            let k = want + step
+            if at == LEVELS && k < LEVELS {
+                let ck = brick_at(q, self.origin, self.fine, k)
+                let s = self.found(k, ck)
+                if s != NO_SLOT {
+                    at = k
+                    c = ck
+                    slot = s
+                }
+            }
+        }
+        (at, c, slot)
+    }
+
+    /// A samples node's distance at the store's `q`: the finest brick's there no finer than
+    /// `want`, blended toward the next coarser's by `fr` where the brick is the one asked and
+    /// both are there. 1.0e30 where no brick is there (a kind not yet whole).
+    fn samples_far(self, q: vec3, want: u32, fr: f32) -> f32 {
+        let (k, c, slot) = self.finest(q, want)
+        if k == LEVELS {
+            return 1.0e30
+        }
+        let v = self.fine * f32(1 << k)
+        var a = self.brick_far(slot, self.within(q, k, c), v)
+        if k == want && fr > 0.0 && k + 1 < LEVELS && abs(a) < 4.0 * v {
+            let c2 = brick_at(q, self.origin, self.fine, k + 1)
+            let s2 = self.found(k + 1, c2)
+            if is_real(s2) {
+                a = mix(a, self.brick_far(s2, self.within(q, k + 1, c2), 2.0 * v), fr)
+            }
         }
         a
     }
 
-    /// The store's distance at its point `q` (the world's `p`) from the levels coarser than the
-    /// one asked (`want`), where a brick that holds `q` is there: the finest such. `dd` (the
-    /// dense grids' at `p`) where none is, or `p` is farther from a surface than a brick reaches. (The levels are searched by
-    /// the index alone, and one brick is read after: a brick read at each level was written out
-    /// a level at a time, and every ray near a surface paid for all of them.)
-    fn coarser(self, q: vec3, p: vec3, want: u32, dd: f32) -> f32 {
-        // Well clear of every surface by the dense grids' own distance: that, less what lies
-        // between its samples at the most, and no search.
-        let vd = self.voxel_of(self.level(p))
-        if dd > 2.0 * vd {
-            return dd - FAR_LESS * vd
+    /// A samples node's substance at the store's `q`, as `samples_far` reads its distance.
+    fn samples_stuff(self, q: vec3, want: u32, fr: f32) -> Substance {
+        let (k, c, slot) = self.finest(q, want)
+        if k == LEVELS {
+            return lambertless()
         }
-        // A brick holds a surface: a point farther from one than a brick's diagonal is in none.
-        let clear = dd - vd
-        let diag = 1.7321 * f32(BRICK) * self.fine
-        // (A level's brick's place is the finest level's, halved a level at a time.)
-        let c0 = brick_at(q, self.origin, self.fine, 0)
-        var slot = NO_SLOT
-        var at: u32 = 0
-        for step in 1..SPARSE {
-            let k = want + step
-            if slot == NO_SLOT && k < SPARSE && clear <= diag * f32(1 << k) {
-                let s = self.found(k, vec3u(c0.x >> k, c0.y >> k, c0.z >> k))
-                if is_real(s) {
-                    slot = s
-                    at = k
-                }
+        let a = self.brick_stuff(slot, self.within(q, k, c))
+        if k == want && fr > 0.0 && k + 1 < LEVELS {
+            let c2 = brick_at(q, self.origin, self.fine, k + 1)
+            let s2 = self.found(k + 1, c2)
+            if is_real(s2) {
+                return a.blend(self.brick_stuff(s2, self.within(q, k + 1, c2)), fr)
             }
         }
-        if slot == NO_SLOT {
-            return dd
+        a
+    }
+
+    /// How far matter of instance `i` is from the world's `p`, as its kind's tree and bricks say
+    /// (1.0e30 where the instance's part does not hold `p`), and the cell word there.
+    fn instance_far(self, i: u32, p: vec3, want: u32, fr: f32) -> (f32, u32) {
+        let pl = self.placing(i)
+        let q = pl.to_store(p)
+        if !pl.holds(q) {
+            return (1.0e30, OUTSIDE)
         }
-        self.brick_far(slot, self.within(q, at, vec3u(c0.x >> at, c0.y >> at, c0.z >> at)), self.fine * f32(1 << at))
+        let w = self.cell(pl.kind, q)
+        if w == OUTSIDE {
+            return (1.0e30, OUTSIDE)
+        }
+        let what = cell_what(w)
+        if what == SAMPLES {
+            return (self.samples_far(q, want, fr), w)
+        }
+        let n = self.node(cell_node(w), 0)
+        if what == PLANE {
+            return (dot(n.xyz, q) + n.w, w)
+        }
+        if what == EMPTY {
+            // No nearer than its least distance, nor than the plane under its distances
+            // (`survey::Node::low`); and, since it is proven to hold no surface, never near enough
+            // to be met (over half the eye's pixel there: a ray steps on, and a step can pass a
+            // surface beyond the node by no more than a ray stops short of one).
+            let l = self.node(cell_node(w), 3)
+            let foot = length(p - self.eye) * self.pixel
+            return (max(max(n.w, dot(l.xyz, q) + l.w), MET_LESS * foot), w)
+        }
+        (n.w, w)
     }
 }
 
-impl Surface for Baked {
-    /// The distance its samples hold at `p`: the store's brick's of the level the eye's pixel
-    /// asks there, blended toward the next coarser's; where that brick is not there (or is flat),
-    /// the finest coarser brick's (`coarser`); else its dense grid's there (`level_at`), between
-    /// the eight samples round `p`; past the last grid, that at the nearest point of its box and
-    /// how far `p` is from the box. Where two levels are blended, the coarser is read only within
-    /// two of its voxels of the surface: farther off, the finer's distance is a step's length
-    /// either way.
-    fn distance(self, p: vec3) -> f32 {
-        if self.sparse == 0 {
-            return self.dense(p)
-        }
-        // Far from every surface by the dense grids' nearest sample: that sample alone is the
-        // answer (`FAR_VOXELS`), and nothing of the store is asked. Most of a ray's steps.
-        let kd = self.level(p)
-        let vd = self.voxel_of(kd)
-        let (dn, out) = self.nearest(p, kd)
-        if dn > FAR_VOXELS * vd {
-            return dn - FAR_LESS * vd + out
-        }
-        let l = self.asked(p)
-        if l >= f32(SPARSE) {
-            return self.dense(p)
-        }
-        // Through each instance that holds the point, the nearest of what they say. The level
-        // asked first: where its brick is there, nothing else is read but, near the surface,
-        // the next coarser to blend toward; else the finest coarser brick's, or the dense
-        // grids'. An instance that says nothing is in its brick there says no more.
-        let want = u32(max(floor(l), 0.0))
-        let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
-        var f: f32 = 1.0e30
-        var dd: f32 = 0.0
-        var have = false
+impl Baked {
+    /// Of the instances that hold `p`, the one whose tree says a surface is there (a plane or
+    /// samples) and nearest: its cell's word and `p` in the store's space (`OUTSIDE` for none);
+    /// and a solid node's word there, if any.
+    fn surface_at(self, p: vec3, want: u32, fr: f32) -> (u32, vec3, u32) {
         let h = self.holders(p)
-        if h.w != 0 {
-            dd = self.dense(p)
-            have = true
-            f = dd
-        }
+        var best: f32 = 1.0e30
+        var w = OUTSIDE
+        var solid = OUTSIDE
+        var q = p
         for j in 0..HELD {
             let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
             if i < PLACED {
-                let pl = self.placing(i)
-                let q = pl.to_store(p)
-                if pl.holds(q) {
-                    let c = brick_at(q, self.origin, self.fine, want)
-                    let slot = self.found(want, c)
-                    if is_real(slot) {
-                        var a = self.brick_far(slot, self.within(q, want, c), self.fine * f32(1 << want))
-                        if fr > 0.0 && abs(a) < 2.0 * self.fine * f32(2 << want) {
-                            if want + 1 < SPARSE {
-                                let c2 = brick_at(q, self.origin, self.fine, want + 1)
-                                let s2 = self.found(want + 1, c2)
-                                if is_real(s2) {
-                                    a = mix(a, self.brick_far(s2, self.within(q, want + 1, c2), self.fine * f32(2 << want)), fr)
-                                }
-                            } else {
-                                a = mix(a, self.dense(p), fr)
-                            }
-                        }
-                        f = min(f, a)
-                    } else if !is_void(slot) {
-                        if !have {
-                            dd = self.dense(p)
-                            have = true
-                        }
-                        f = min(f, self.coarser(q, p, want, dd))
-                    }
+                let (d, wi) = self.instance_far(i, p, want, fr)
+                if wi != OUTSIDE && cell_what(wi) >= PLANE && abs(d) < best {
+                    best = abs(d)
+                    w = wi
+                    q = self.placing(i).to_store(p)
+                }
+                if wi != OUTSIDE && cell_what(wi) == SOLID {
+                    solid = wi
                 }
             }
         }
-        if f > 1.0e29 {
-            return self.dense(p)
+        (w, q, solid)
+    }
+}
+
+/// An empty node's distance at the least, in the eye's pixels there (`Baked::instance_far`):
+/// past where the marcher's eye takes a ray to have met a surface (half its footprint).
+const MET_LESS: f32 = 0.6
+
+impl Surface for Baked {
+    /// Through each instance that holds `p`, the nearest of what its kind's tree and bricks say
+    /// (`instance_far`), and no farther than the box of any instance that does not (`outside`).
+    fn distance(self, p: vec3) -> f32 {
+        let h = self.holders(p)
+        if h.x == PLACED {
+            return self.outside(p)
+        }
+        let (want, fr) = self.level_at(p)
+        var f: f32 = self.outside(p)
+        for j in 0..HELD {
+            let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
+            if i < PLACED {
+                let (d, _) = self.instance_far(i, p, want, fr)
+                f = min(f, d)
+            }
         }
         f
     }
@@ -832,9 +669,10 @@ impl Surface for Baked {
         self.distance(p)
     }
 
-    /// Its distance's slope over a voxel of the grid there.
+    /// Its distance's slope over half a voxel of the level asked there.
     fn gradient(self, p: vec3) -> vec3 {
-        let h = 0.5 * self.voxel_of(self.level(p))
+        let (want, _) = self.level_at(p)
+        let h = 0.5 * self.fine * f32(1 << want)
         vec3(
             self.distance(p + vec3(h, 0.0, 0.0)) - self.distance(p - vec3(h, 0.0, 0.0)),
             self.distance(p + vec3(0.0, h, 0.0)) - self.distance(p - vec3(0.0, h, 0.0)),
@@ -846,105 +684,49 @@ impl Surface for Baked {
         (self.distance(p), self.gradient(p))
     }
 
-    /// The world's own.
+    /// The sphere that holds every instance.
     fn bound(self) -> Bound {
         Bound::round(self.held.xyz, self.held.w, 1.0)
     }
 
     /// As stated, not proven: its samples are distances (a slope of 1 at the most), and what
-    /// lies between eight of them is taken to be no steeper. (Between samples it can be, by up
-    /// to the square root of 3 at a crease; the experiment's question is the frame's time.)
+    /// lies between eight of them is taken to be no steeper.
     fn lipschitz(self, near: f32) -> f32 {
         1.0
     }
 }
 
 impl Field<Substance> for Baked {
-    /// What its samples hold at `p`: the store's brick's where one is asked and there (the
-    /// finest no finer than asked, blended toward the next coarser where both are there), else
-    /// its dense grid's (`level_at`), two grids' blended as their distances are.
+    /// What matter is made of at `p`: of the instances that hold it whose trees say a surface can
+    /// be there (a plane or samples: an empty or solid node's distance is a bound, not a surface),
+    /// the one whose surface is nearest, its plane node's finish or its bricks' substance. Where
+    /// none does (a hit a little before a surface, in an empty node, or a little inside it, in a
+    /// solid one), what is there one distance on down the slope, onto the surface; else a solid
+    /// node's.
     fn channels(self, p: vec3) -> Substance {
-        if self.sparse != 0 {
-            let l = self.asked(p)
-            if l < f32(SPARSE) {
-                let want = u32(max(floor(l), 0.0))
-                let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
-                // The instance whose surface `p` is on: the one that holds it, or of those that
-                // do, the one whose bricks say its surface is nearest (within two voxels: else
-                // none says, and the dense grids do).
-                var q = p
-                var holders: u32 = 0
-                let h = self.holders(p)
-                for j in 0..HELD {
-                    let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
-                    if i < PLACED {
-                        let pl = self.placing(i)
-                        let qi = pl.to_store(p)
-                        if pl.holds(qi) {
-                            if holders == 0 {
-                                q = qi
-                            }
-                            holders += 1
-                        }
-                    }
-                }
-                if holders > 1 {
-                    var best: f32 = 2.0
-                    holders = 0
-                    for j in 0..HELD {
-                        let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
-                        if i < PLACED {
-                            let pl = self.placing(i)
-                            let qi = pl.to_store(p)
-                            if pl.holds(qi) {
-                                let a = self.near(qi, want)
-                                if a < best {
-                                    best = a
-                                    q = qi
-                                    holders = 1
-                                }
-                            }
-                        }
-                    }
-                }
-                var got = false
-                var flat = false
-                var out = lambertless()
-                for step in 0..SPARSE {
-                    let k = want + step
-                    if holders > 0 && !got && k < SPARSE {
-                        let c = brick_at(q, self.origin, self.fine, k)
-                        let slot = self.found(k, c)
-                        if is_flat(slot) {
-                            flat = true
-                        } else if is_real(slot) {
-                            got = true
-                            let a = self.brick_stuff(slot, self.within(q, k, c))
-                            if step == 0 && !flat && fr > 0.0 {
-                                if k + 1 < SPARSE {
-                                    let c2 = brick_at(q, self.origin, self.fine, k + 1)
-                                    let s2 = self.found(k + 1, c2)
-                                    if is_real(s2) {
-                                        out = a.blend(self.brick_stuff(s2, self.within(q, k + 1, c2)), fr)
-                                    } else {
-                                        out = a
-                                    }
-                                } else {
-                                    out = a.blend(self.stuff(p, self.level(p)), fr)
-                                }
-                            } else {
-                                out = a
-                            }
-                        }
-                    }
-                }
-                if got {
-                    return out
-                }
-                return self.stuff(p, self.level(p))
+        let (want, fr) = self.level_at(p)
+        let (w0, q0, solid) = self.surface_at(p, want, fr)
+        var w = w0
+        var q = q0
+        if w == OUTSIDE {
+            let g = self.gradient(p)
+            if dot(g, g) > 1.0e-12 {
+                let (w2, q2, _) = self.surface_at(p - normalize(g) * self.distance(p), want, fr)
+                w = w2
+                q = q2
             }
         }
-        self.dense_stuff(p)
+        if w == OUTSIDE {
+            return if solid != OUTSIDE { self.node_finish(cell_node(solid)) } else { lambertless() }
+        }
+        let what = cell_what(w)
+        if what == PLANE {
+            return self.node_finish(cell_node(w))
+        }
+        if what == SAMPLES {
+            return self.samples_stuff(q, want, fr)
+        }
+        lambertless()
     }
 }
 
@@ -956,172 +738,6 @@ impl Physical for Baked {
     fn density_near(self, p: vec3) -> f32 {
         0.0
     }
-}
-
-impl Physical for Dense {
-    fn materials(self, out: mut Vec<Material>) {}
-
-    fn density_near(self, p: vec3) -> f32 {
-        0.0
-    }
-}
-
-impl Baked {
-    /// What the dense grids hold at `p` (`level_at`), two grids' blended as their distances
-    /// are.
-    fn dense_stuff(self, p: vec3) -> Substance {
-        let (k, fr) = self.level_at(p)
-        let a = self.stuff(p, k)
-        if fr > 0.0 && k + 1 < LEVELS {
-            return a.blend(self.stuff(p, k + 1), fr)
-        }
-        a
-    }
-
-    /// Its dense grids alone, as a field with none of the store's reads in it.
-    pub fn alone(self) -> Dense {
-        Dense { b: self }
-    }
-}
-
-/// A baked field's dense grids alone (`Baked::alone`): what a pass that asks nothing of the
-/// store marches. (A kernel is held to what its field's code may cost at the most, so a field
-/// with the store's reads in it is marched as if it made them.)
-pub struct Dense: Copy + GpuData {
-    b: Baked,
-}
-
-impl Eq for Dense {
-    fn eq(self, other: Dense) -> bool {
-        self.b.version == other.b.version
-    }
-}
-
-impl StateHash for Dense {
-    fn state_hash(self, h: mut Hasher) {
-        h.write_u32(self.b.version)
-    }
-}
-
-impl Surface for Dense {
-    fn distance(self, p: vec3) -> f32 {
-        self.b.dense(p)
-    }
-
-    fn distance_within(self, p: vec3, most: f32) -> f32 {
-        self.b.dense(p)
-    }
-
-    /// Its distance's slope over a voxel of the grid there.
-    fn gradient(self, p: vec3) -> vec3 {
-        let h = 0.5 * self.b.voxel_of(self.b.level(p))
-        vec3(
-            self.b.dense(p + vec3(h, 0.0, 0.0)) - self.b.dense(p - vec3(h, 0.0, 0.0)),
-            self.b.dense(p + vec3(0.0, h, 0.0)) - self.b.dense(p - vec3(0.0, h, 0.0)),
-            self.b.dense(p + vec3(0.0, 0.0, h)) - self.b.dense(p - vec3(0.0, 0.0, h)),
-        ) / (2.0 * h)
-    }
-
-    fn sample(self, p: vec3) -> (f32, vec3) {
-        (self.distance(p), self.gradient(p))
-    }
-
-    fn bound(self) -> Bound {
-        Bound::round(self.b.held.xyz, self.b.held.w, 1.0)
-    }
-
-    /// As `Baked`'s: stated, not proven.
-    fn lipschitz(self, near: f32) -> f32 {
-        1.0
-    }
-}
-
-impl Field<Substance> for Dense {
-    fn channels(self, p: vec3) -> Substance {
-        self.b.dense_stuff(p)
-    }
-}
-
-/// Sample `i` of a grid `side` across: where it is, from the grid's corner `origin`, each texel
-/// `voxel` on a side.
-fn sample_point(i: u32, side: u32, origin: vec3, voxel: f32) -> vec3 {
-    let x = i % side
-    let y = (i / side) % side
-    let z = i / (side * side)
-    origin + (vec3(f32(x), f32(y), f32(z)) + vec3(0.5)) * voxel
-}
-
-/// A run of a grid's distances: samples `first` to `first + count`, each how far matter is from
-/// it (`Matter::far`), into `out` as an `f32`'s bits.
-@compute(64)
-fn baked_far<M: Field<Substance>>(
-    m: Matter<M>,
-    origin: vec3,
-    voxel: f32,
-    side: u32,
-    first: u32,
-    count: u32,
-    out: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    if id.x >= count {
-        return
-    }
-    let i = first + id.x
-    out.store(i, bitcast_u32(m.far(sample_point(i, side, origin, voxel))))
-}
-
-/// A grid's distances from the bake's buffer into its texture.
-@compute(4, 4, 4)
-fn baked_far_put(src: [u32], side: u32, out: mut Texels3d<R16Float>, id: GlobalId) {
-    if id.x >= side || id.y >= side || id.z >= side {
-        return
-    }
-    out.store(id, bitcast_f32(src[id.x + (id.y + id.z * side) * side]))
-}
-
-/// A run of a grid's substances: samples `first` to `first + count`, each what matter is made
-/// of there (`Matter::made_of`), `STUFF_WORDS` words a sample into `out`.
-@compute(64)
-fn baked_stuff<M: Field<Substance>>(
-    m: Matter<M>,
-    origin: vec3,
-    voxel: f32,
-    side: u32,
-    first: u32,
-    count: u32,
-    out: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    if id.x >= count {
-        return
-    }
-    let i = first + id.x
-    let s = m.made_of(sample_point(i, side, origin, voxel))
-    let o = i * STUFF_WORDS
-    out.store(o, bitcast_u32(s.albedo.x))
-    out.store(o + 1, bitcast_u32(s.albedo.y))
-    out.store(o + 2, bitcast_u32(s.albedo.z))
-    out.store(o + 3, bitcast_u32(s.roughness))
-    out.store(o + 4, bitcast_u32(s.emits.x))
-    out.store(o + 5, bitcast_u32(s.emits.y))
-    out.store(o + 6, bitcast_u32(s.emits.z))
-    out.store(o + 7, bitcast_u32(s.metallic))
-    out.store(o + 8, bitcast_u32(s.ior))
-    out.store(o + 9, bitcast_u32(s.transmission))
-    out.store(o + 10, bitcast_u32(s.subsurface))
-    out.store(o + 11, bitcast_u32(s.coat))
-}
-
-/// Four of a grid's substances' numbers (`part` 0, 1 or 2: `Stuff`'s `a`, `b`, `c`) from the
-/// bake's buffer into their texture.
-@compute(4, 4, 4)
-fn baked_stuff_put(src: [u32], side: u32, part: u32, out: mut Texels3d<Rgba16Float>, id: GlobalId) {
-    if id.x >= side || id.y >= side || id.z >= side {
-        return
-    }
-    let o = (id.x + (id.y + id.z * side) * side) * STUFF_WORDS + part * 4
-    out.store(id, vec4(bitcast_f32(src[o]), bitcast_f32(src[o + 1]), bitcast_f32(src[o + 2]), bitcast_f32(src[o + 3])))
 }
 
 /// The words of a judged frame's counts (`baked_judged`): the pixels judged, those where both
@@ -1146,7 +762,12 @@ const J_HOLE_AT: u32 = 26
 /// it within a pixel more), or the samples' hit is within a pixel of the field's surface. Where
 /// a ray passes a surface by half a pixel, which picture holds it is a matter of the last bit.
 const J_OUTLINE: u32 = 30
-const JUDGED: u32 = 31
+/// And the light of the sun (where both meet matter facing it): the pixels that see the sun in
+/// one picture and are in shadow in the other (by more than a quarter of its disc), and the
+/// share of the disc apart summed (in 256ths).
+const J_SUN: u32 = 31
+const J_SUN_SUM: u32 = 32
+const JUDGED: u32 = 33
 
 /// The bin of a hit `off` pixels from the surface.
 fn off_bin(off: f32) -> u32 {
@@ -1163,31 +784,32 @@ fn off_bin(off: f32) -> u32 {
     }
 }
 
-/// What a judged frame's marks show (`Bake::marks`): a hole red (its green and blue the store's
-/// levels there: `Baked::levels_at`), an extra blue, a hit over half a pixel off the field's
+/// What a judged frame's marks show (`Judge::marks`): a hole red (its green and blue the store's
+/// levels there: `Baked::levels_at`: its levels' bricks, and blue its node, a quarter a kind), an extra blue, a hit over half a pixel off the field's
 /// surface yellow, a facing over 5 degrees off cyan, colours over 8/255 apart magenta; elsewhere
 /// the samples' picture, dimmed.
 const MARK_EXTRA = vec4(0.0, 0.2, 1.0, 1.0)
 const MARK_OFF = vec4(1.0, 1.0, 0.0, 1.0)
 const MARK_TURN = vec4(0.0, 1.0, 1.0, 1.0)
 const MARK_HUE = vec4(1.0, 0.0, 1.0, 1.0)
+const MARK_SUN = vec4(1.0, 0.5, 0.0, 1.0)
 
-/// Pixel `id` of a judged frame counted (`Bake::judged`): the marcher's surface there from the
+/// Pixel `id` of a judged frame counted (`Judge::judged`): the marcher's surface there from the
 /// samples (`sp`: its facing and how far along the ray, 0 for none) and from the field (`fp`),
-/// and their colours (`sc`, `fc`), where the surface (the field's, or the samples' where the
-/// field has none) is within `reach` of `focus` along every axis: in the finest grid. What it
-/// finds is marked at its pixel (`marks`).
+/// and their colours (`sc`, `fc`), and their rays toward the sun (`ss`, `fs`: the marcher's
+/// states; the sun's way `way`). What it finds is marked at its pixel (`marks`).
 @compute(8, 8)
 fn baked_judged<M: Field<Substance>>(
     m: Matter<M>,
     stored: Baked,
     v: View,
-    focus: vec3,
-    reach: f32,
     sp: Texture<Rgba32Float>,
     fp: Texture<Rgba32Float>,
     sc: Texture<Rgba16Float>,
     fc: Texture<Rgba16Float>,
+    ss: Texture<Rgba32Float>,
+    fs: Texture<Rgba32Float>,
+    way: vec3,
     counts: mut Atomics<u32>,
     marks: mut Texels<Rgba16Float>,
     id: GlobalId,
@@ -1204,10 +826,6 @@ fn baked_judged<M: Field<Substance>>(
     let d = v.ray(vec2(f32(id.x) + 0.5, f32(id.y) + 0.5))
     let ps = v.at + d * s.w
     let pf = v.at + d * f.w
-    let r = abs((if f.w > 0.0 { pf } else { ps }) - focus)
-    if max(r.x, max(r.y, r.z)) > reach {
-        return
-    }
     counts.add(i: J_PIXELS, value: 1)
     if f.w > 0.0 {
         let own = min(abs(m.far(pf)) / (v.pixel() * f.w), 8.0)
@@ -1232,10 +850,10 @@ fn baked_judged<M: Field<Substance>>(
         let at = stored.distance(pf) / (v.pixel() * f.w)
         let hb = if at < 0.5 { 0 } else if at < 1.0 { 1 } else if at < 2.0 { 2 } else { 3 }
         let _ = counts.add(i: J_HOLE_AT + hb, value: 1)
-        // (Its green and blue say which of the store's levels have a brick there with samples
-        // and which a flat one, a bit a level: `levels_at`.)
+        // (Its green and blue say which of the store's levels have a brick there, a bit a level,
+        // and what its kind's tree says is there: `levels_at`.)
         let lv = stored.levels_at(pf)
-        marks.store(id, vec4(1.0, f32(lv.x) / 64.0, f32(lv.y) / 64.0, 1.0))
+        marks.store(id, vec4(1.0, f32(lv.x) / 256.0, f32(lv.y) / 4.0, 1.0))
         return
     }
     if f.w <= 0.0 {
@@ -1262,8 +880,21 @@ fn baked_judged<M: Field<Substance>>(
     let hb = if hue <= 2.0 { 0 } else if hue <= 8.0 { 1 } else if hue <= 32.0 { 2 } else { 3 }
     counts.add(i: J_HUE + hb, value: 1)
     let _ = counts.add(i: J_HUE + 4, value: u32(hue))
+    // The sun's light at each, by each picture's own facing.
+    var sun_apart = false
+    if dot(f.xyz, way) > 0.0 && dot(s.xyz, way) > 0.0 {
+        let vs = sun_seen(ss.load(id.x, id.y), s.xyz, way).vis()
+        let vf = sun_seen(fs.load(id.x, id.y), f.xyz, way).vis()
+        counts.add(i: J_SUN_SUM, value: u32(abs(vs - vf) * 256.0))
+        if abs(vs - vf) > 0.25 {
+            sun_apart = true
+            let _ = counts.add(i: J_SUN, value: 1)
+        }
+    }
     if off >= 0.5 {
         marks.store(id, MARK_OFF)
+    } else if sun_apart {
+        marks.store(id, MARK_SUN)
     } else if tb >= 2 {
         marks.store(id, MARK_TURN)
     } else if hue > 8.0 {
@@ -1271,114 +902,23 @@ fn baked_judged<M: Field<Substance>>(
     }
 }
 
-/// A bake under way or done: the grids' textures, the buffer a run writes, and how far it is.
-pub struct Bake {
-    side: u32,
-    /// The dense grids' distances, the finest first: a pass that marches them itself binds
-    /// them and reads between their samples by the GPU's own filter (`store::Store::sun_begun`).
-    pub d: Vec<Texture3d<R16Float>>,
-    a: Vec<Texture3d<Rgba16Float>>,
-    b: Vec<Texture3d<Rgba16Float>>,
-    c: Vec<Texture3d<Rgba16Float>>,
-    scratch: GpuBuffer<u32>,
-    focus: vec3,
-    voxel: f32,
-    /// The finest grid's voxel as asked (`finest`; 0: as the world's size sets it).
-    want: f32,
-    held: vec4,
-    /// The counts of a judged frame (`judged`), their read, and the voxel in the eye's pixels;
-    /// and where it found what it counted, as a picture (`baked_judged`'s marks).
+/// The judge of samples against the field (`judged`): its counts on the GPU, their read, and
+/// where it found what it counted, as a picture (`baked_judged`'s marks).
+pub struct Judge {
     counts: GpuBuffer<u32>,
-    pub marks: Texture<Rgba16Float>,
     reads: Vec<Pending<u32>>,
-    judged_px: f32,
-    /// What a field with no store names as its store's textures (nothing reads them).
-    no_index: Texture3d<Rg32Uint>,
-    no_places: Texture3d<Rgba32Float>,
-    no_atlas: Texture3d<R16Float>,
-    no_stuff: Texture3d<Rgba16Float>,
-    /// The last frame's picture and the counts of what changed since (`changed`).
-    last: Texture<Rgba16Float>,
-    last_valid: bool,
-    change: GpuBuffer<u32>,
-    change_reads: Vec<Pending<u32>>,
-    change_frames: Vec<u32>,
-    change_said: u32,
-    /// The grid being baked, whether its distances are done (its substances are next), and the
-    /// samples of the part under way that are asked.
-    level: u32,
-    stuff: bool,
-    at: u32,
-    begun: bool,
-    /// The frames and runs it took, and the samples' work as the compiler counts it.
-    frames: u32,
-    runs: u32,
-    far_work: u32,
-    stuff_work: u32,
-    pub done: bool,
+    pub marks: Texture<Rgba16Float>,
 }
 
-/// A bake of grids `side` samples across (a multiple of 8), as yet with nothing asked.
-pub fn bake(side: u32) -> Bake {
-    var d: Vec<Texture3d<R16Float>> = Vec::new()
-    var a: Vec<Texture3d<Rgba16Float>> = Vec::new()
-    var b: Vec<Texture3d<Rgba16Float>> = Vec::new()
-    var c: Vec<Texture3d<Rgba16Float>> = Vec::new()
-    let half = max(side / 2, 1)
-    for _k in 0..LEVELS {
-        d.push(texture3d(width: side, height: side, depth: side))
-        a.push(texture3d(width: half, height: half, depth: half))
-        b.push(texture3d(width: half, height: half, depth: half))
-        c.push(texture3d(width: half, height: half, depth: half))
-    }
-    Bake {
-        side: side,
-        d: take d,
-        a: take a,
-        b: take b,
-        c: take c,
-        scratch: buffer(max(side * side * side, half * half * half * STUFF_WORDS)),
-        focus: vec3(0.0),
-        voxel: 1.0,
-        want: 0.0,
-        held: vec4(0.0, 0.0, 0.0, 1.0),
-        counts: buffer(JUDGED),
-        marks: writable_texture(1, 1),
-        reads: Vec::new(),
-        judged_px: 0.0,
-        no_index: texture3d(width: 1, height: 1, depth: 1),
-        no_places: texture3d(width: 1, height: 1, depth: 1),
-        no_atlas: texture3d(width: 1, height: 1, depth: 1),
-        no_stuff: texture3d(width: 1, height: 1, depth: 1),
-        last: texture(width: 1, height: 1),
-        last_valid: false,
-        change: buffer(CHANGED),
-        change_reads: Vec::new(),
-        change_frames: Vec::new(),
-        change_said: 0,
-        level: 0,
-        stuff: false,
-        at: 0,
-        begun: false,
-        frames: 0,
-        runs: 0,
-        far_work: 0,
-        stuff_work: 0,
-        done: false,
-    }
+pub fn judge() -> Judge {
+    Judge { counts: buffer(JUDGED), reads: Vec::new(), marks: writable_texture(1, 1) }
 }
 
-impl Bake {
-    /// The point the grids are about.
-    pub fn focus(self) -> vec3 {
-        self.focus
-    }
-
+impl Judge {
     /// Holds the samples to their field: a frame drawn by the marcher from the samples
-    /// (`samples`: its surfaces and its colours) against the same frame drawn from the field
-    /// `m` (`field`), through `v`, over the pixels whose surface is in the finest grid (or, `all`,
-    /// over every pixel: a store's picture has no one grid). Counted
-    /// on the GPU (`baked_judged`) and said once (`said_judged`).
+    /// (`stored`; `samples`: its surfaces and its colours) against the same frame drawn from the
+    /// field `m` (`field`), through `v`, over every pixel. Counted on the GPU (`baked_judged`)
+    /// and said once (`said_judged`).
     pub fn judged<M: Field<Substance>>(
         mut self,
         m: Matter<M>,
@@ -1388,31 +928,30 @@ impl Bake {
         field_place: Texture<Rgba32Float>,
         samples_colour: Texture<Rgba16Float>,
         field_colour: Texture<Rgba16Float>,
-        at: f32,
-        all: bool,
+        samples_sun: Texture<Rgba32Float>,
+        field_sun: Texture<Rgba32Float>,
+        way: vec3,
     ) {
         label("march_baked_judge")
         write(mut self.counts, 0, [0; JUDGED])
-        let reach = if all { 1.0e9 } else { self.voxel * (0.5 * f32(self.side) - 1.0) }
         // In bands of rows, each a quarter of the GPU's step at the most.
         let w = u32(v.size.x)
         let h = u32(v.size.y)
         if self.marks.width() != w || self.marks.height() != h {
             self.marks = writable_texture(w, h)
         }
-        let kw = kernel_work(baked_judged.bind(m: m, stored: stored, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, counts: mut self.counts, marks: mut self.marks))
+        let kw = kernel_work(baked_judged.bind(m: m, stored: stored, v: v, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, ss: samples_sun, fs: field_sun, way: way, counts: mut self.counts, marks: mut self.marks))
         let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / ((f32(kw) + 200.0) * f32(w))) / 8, 1) * 8
         var row: u32 = 0
         while row < h {
             dispatch(
-                baked_judged.bind(m: m, stored: stored, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, counts: mut self.counts, marks: mut self.marks),
+                baked_judged.bind(m: m, stored: stored, v: v, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, ss: samples_sun, fs: field_sun, way: way, counts: mut self.counts, marks: mut self.marks),
                 over: (w, min(rows, h - row)),
                 origin: (0, row),
             )
             row += rows
         }
         self.reads.push(read(self.counts.items()))
-        self.judged_px = self.voxel / (v.pixel() * at)
     }
 
     /// Says a judged frame's counts once they are back.
@@ -1424,11 +963,12 @@ impl Bake {
             Some(Ok(c)) => {
                 let n = max(f64(c[J_BOTH]), 1.0)
                 let nf = max(f64(c[J_BOTH] + c[J_HOLE]), 1.0)
-                print(f"baked judge: voxel {self.voxel * 1000.0} mm ({self.judged_px} of the eye's pixel at its focus), {c[J_PIXELS]} pixels of the finest grid: both meet matter at {c[J_BOTH]}, holes (the field's surface, the samples' none) {c[J_HOLE]}, extras {c[J_EXTRA]}")
+                print(f"baked judge: {c[J_PIXELS]} pixels: both meet matter at {c[J_BOTH]}, holes (the field's surface, the samples' none) {c[J_HOLE]}, extras {c[J_EXTRA]}")
                 print(f"baked judge: at the holes, the samples' distance to the field's hit (px): under 0.5 {c[J_HOLE_AT]}, to 1 {c[J_HOLE_AT + 1]}, to 2 {c[J_HOLE_AT + 2]}, more {c[J_HOLE_AT + 3]}; on outlines, taken differently (neither a hole nor an extra) {c[J_OUTLINE]}")
                 print(f"baked judge: the samples' hits off the field's surface (px): mean {f64(c[J_OFF + 5]) / 256.0 / n}; under 0.25 {c[J_OFF]}, to 0.5 {c[J_OFF + 1]}, to 1 {c[J_OFF + 2]}, to 2 {c[J_OFF + 3]}, more {c[J_OFF + 4]}; the field's own hits: mean {f64(c[J_OWN + 5]) / 256.0 / nf}; under 0.25 {c[J_OWN]}, to 0.5 {c[J_OWN + 1]}, to 1 {c[J_OWN + 2]}, to 2 {c[J_OWN + 3]}, more {c[J_OWN + 4]}")
                 print(f"baked judge: the samples' facing off the field's (degrees): mean {f64(c[J_TURN + 4]) / 1000.0 * 57.29578 / n}; under 2 {c[J_TURN]}, to 5 {c[J_TURN + 1]}, to 15 {c[J_TURN + 2]}, more {c[J_TURN + 3]}")
                 print(f"baked judge: the colours apart (255ths, as the screen shows them, the most of a channel): mean {f64(c[J_HUE + 4]) / n}; to 2 {c[J_HUE]}, to 8 {c[J_HUE + 1]}, to 32 {c[J_HUE + 2]}, more {c[J_HUE + 3]}")
+                print(f"baked judge: the sun's light apart (a share of its disc) over a quarter at {c[J_SUN]} pixels, mean {f64(c[J_SUN_SUM]) / 256.0 / n}")
                 self.reads = Vec::new()
             },
             Some(Err(_)) => {
@@ -1438,133 +978,4 @@ impl Bake {
         }
     }
 
-    /// A frame's share of the bake of `m` about `focus`: as many runs as `FRAME_SHARE` of the
-    /// GPU's step holds. The first call sets the grids: the last holds the sphere that holds all
-    /// matter. True once every grid is baked (and then it does nothing).
-    pub fn step<M: Field<Substance>>(mut self, m: Matter<M>, focus: vec3) -> bool {
-        if self.done {
-            return true
-        }
-        if !self.begun {
-            self.begun = true
-            self.focus = focus
-            self.held = m.held
-            // The last grid's half width reaches the far side of the sphere from the focus.
-            let reach = length(m.held.xyz - focus) + m.held.w
-            self.voxel = reach / (0.5 * f32(self.side) * f32(1 << (LEVELS - 1)))
-            if self.want > 0.0 {
-                // (Then the last grid may not hold the world: what is past it isn't drawn.)
-                self.voxel = self.want
-            }
-        }
-        self.frames += 1
-        label("march_bake")
-        let step = f32(limits().step_work) * 1000.0
-        var left = step * FRAME_SHARE
-        let half = max(self.side / 2, 1)
-        while left > 0.0 && !self.done {
-            let k = self.level
-            let h = self.voxel * f32(1 << k)
-            let origin = self.focus - vec3(0.5 * f32(self.side) * h)
-            if !self.stuff {
-                let total = self.side * self.side * self.side
-                let w = kernel_work(baked_far.bind(m: m, origin: origin, voxel: h, side: self.side, first: 0, count: 0, out: mut self.scratch))
-                self.far_work = w
-                let each = f32(w) + 200.0
-                let n = min(min(max(u32(step * RUN_SHARE / each) / 64, 1), RUN_GROUPS) * 64, total - self.at)
-                dispatch(baked_far.bind(m: m, origin: origin, voxel: h, side: self.side, first: self.at, count: n, out: mut self.scratch), over: n)
-                self.runs += 1
-                left -= f32(n) * each
-                self.at += n
-                if self.at >= total {
-                    dispatch(baked_far_put.bind(src: self.scratch.items(), side: self.side, out: mut self.d[k]), over: (self.side, self.side, self.side))
-                    self.stuff = true
-                    self.at = 0
-                }
-            } else {
-                let total = half * half * half
-                let w = kernel_work(baked_stuff.bind(m: m, origin: origin, voxel: 2.0 * h, side: half, first: 0, count: 0, out: mut self.scratch))
-                self.stuff_work = w
-                let each = f32(w) + 200.0
-                let n = min(min(max(u32(step * RUN_SHARE / each) / 64, 1), RUN_GROUPS) * 64, total - self.at)
-                dispatch(baked_stuff.bind(m: m, origin: origin, voxel: 2.0 * h, side: half, first: self.at, count: n, out: mut self.scratch), over: n)
-                self.runs += 1
-                left -= f32(n) * each
-                self.at += n
-                if self.at >= total {
-                    dispatch(baked_stuff_put.bind(src: self.scratch.items(), side: half, part: 0, out: mut self.a[k]), over: (half, half, half))
-                    dispatch(baked_stuff_put.bind(src: self.scratch.items(), side: half, part: 1, out: mut self.b[k]), over: (half, half, half))
-                    dispatch(baked_stuff_put.bind(src: self.scratch.items(), side: half, part: 2, out: mut self.c[k]), over: (half, half, half))
-                    self.stuff = false
-                    self.at = 0
-                    self.level += 1
-                    if self.level >= LEVELS {
-                        self.done = true
-                    }
-                }
-            }
-        }
-        if self.done {
-            let s = f64(self.side)
-            let samples = f64(LEVELS) * (s * s * s + s * s * s / 8.0)
-            let work = f64(LEVELS) * (s * s * s * f64(self.far_work) + s * s * s / 8.0 * f64(self.stuff_work))
-            let mib = f64(LEVELS) * (s * s * s * 2.0 + s * s * s / 8.0 * 24.0) / 1048576.0
-            print(f"baked: done in {self.frames} frames, {self.runs} runs: {LEVELS} grids {self.side} across about ({self.focus.x}, {self.focus.y}, {self.focus.z}), voxels {self.voxel * 1000.0} mm to {self.voxel * 1000.0 * f32(1 << (LEVELS - 1))} mm, {samples} samples, {mib} MiB; a distance {self.far_work} work, a substance {self.stuff_work}, {work} work in all")
-        }
-        self.done
-    }
-
-    /// The baked field: the grids' samples as a field.
-    pub fn field(self) -> Baked {
-        Baked {
-            l0: Level { t: self.d[0].to_handle() },
-            l1: Level { t: self.d[1].to_handle() },
-            l2: Level { t: self.d[2].to_handle() },
-            l3: Level { t: self.d[3].to_handle() },
-            l4: Level { t: self.d[4].to_handle() },
-            s0: Stuff { a: Quad { t: self.a[0].to_handle() }, b: Quad { t: self.b[0].to_handle() }, c: Quad { t: self.c[0].to_handle() } },
-            s1: Stuff { a: Quad { t: self.a[1].to_handle() }, b: Quad { t: self.b[1].to_handle() }, c: Quad { t: self.c[1].to_handle() } },
-            s2: Stuff { a: Quad { t: self.a[2].to_handle() }, b: Quad { t: self.b[2].to_handle() }, c: Quad { t: self.c[2].to_handle() } },
-            s3: Stuff { a: Quad { t: self.a[3].to_handle() }, b: Quad { t: self.b[3].to_handle() }, c: Quad { t: self.c[3].to_handle() } },
-            s4: Stuff { a: Quad { t: self.a[4].to_handle() }, b: Quad { t: self.b[4].to_handle() }, c: Quad { t: self.c[4].to_handle() } },
-            focus: self.focus,
-            voxel: self.voxel,
-            held: self.held,
-            side: f32(self.side),
-            version: 1,
-            lod: 0,
-            eye: vec3(0.0),
-            pixel: 0.0,
-            bias: 0.0,
-            index: self.no_index.to_handle(),
-            atlas: self.no_atlas.to_handle(),
-            qa: self.no_stuff.to_handle(),
-            qb: self.no_stuff.to_handle(),
-            qc: self.no_stuff.to_handle(),
-            sparse: 0,
-            origin: vec3(0.0),
-            fine: 1.0,
-            ax: 1,
-            ay: 1,
-            mask: 0,
-            places: self.no_places.to_handle(),
-            count: 0,
-        }
-    }
-
-    /// The finest dense grid's voxel (m), the sphere that holds all matter, and whether the
-    /// dense grids are whole.
-    pub fn voxel(self) -> f32 {
-        self.voxel
-    }
-
-    pub fn held(self) -> vec4 {
-        self.held
-    }
-
 }
-
-/// The words of a frame's change (`baked_changed`): the pixels counted, those changed by more
-/// than 2, 8 and 32 255ths (the most of a channel, as the screen shows them), and the change
-/// summed in 255ths.
-const CHANGED: u32 = 5

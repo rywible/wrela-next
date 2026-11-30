@@ -4422,6 +4422,10 @@ impl<S: Surface> Surface for ToBound<S> {
 }
 
 impl<C, S: Field<C>> Field<C> for ToBound<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
     }
@@ -4670,6 +4674,20 @@ pub trait Field<C>: Surface {
         FieldFacts::unknown()
     }
 
+    /// Whether its channels are the same at every point of its surface in `over`, proven by its
+    /// structure: a surface with one value (`With`) is; a join is where the box holds the
+    /// surface of one operand alone (the other's box, grown by the blend, misses it); a move or
+    /// a turn as its surface over the box moved in. The default says no: a channel that changes
+    /// from point to point (a finish's grain) is not the same.
+    fn uniform(self, over: Box3) -> bool {
+        false
+    }
+}
+
+/// Whether the box `b` of a bound, grown by `by`, meets `over`.
+fn bound_meets(b: Bound, by: f32, over: Box3) -> bool {
+    b.lo.x - by <= over.hi.x && b.lo.y - by <= over.hi.y && b.lo.z - by <= over.hi.z &&
+        b.hi.x + by >= over.lo.x && b.hi.y + by >= over.lo.y && b.hi.z + by >= over.lo.z
 }
 
 /// How channels mix where surfaces blend. A channel struct declares it and gets it field by
@@ -4855,6 +4873,11 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
 }
 
 impl<S: Surface, C: Copy + GpuData> Field<C> for With<S, C> {
+    /// One value everywhere.
+    fn uniform(self, over: Box3) -> bool {
+        true
+    }
+
     fn channels(self, p: vec3) -> C {
         self.value
     }
@@ -4980,6 +5003,17 @@ pub fn smin_and_weight(a: f32, b: f32, k: f32) -> (f32, f32) {
 // O(n²) times.
 
 impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
+    /// One operand's where the other's box misses `over`: its surface there is that one's.
+    fn uniform(self, over: Box3) -> bool {
+        if !bound_meets(self.b.bound(), 0.0, over) {
+            self.a.uniform(over)
+        } else if !bound_meets(self.a.bound(), 0.0, over) {
+            self.b.uniform(over)
+        } else {
+            false
+        }
+    }
+
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
     }
@@ -4998,6 +5032,17 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
 }
 
 impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothUnion<A, B> {
+    /// As `Union`'s, each box grown by the blend's width.
+    fn uniform(self, over: Box3) -> bool {
+        if !bound_meets(self.b.bound(), max(self.k, 0.0), over) {
+            self.a.uniform(over)
+        } else if !bound_meets(self.a.bound(), max(self.k, 0.0), over) {
+            self.b.uniform(over)
+        } else {
+            false
+        }
+    }
+
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
     }
@@ -5033,6 +5078,10 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Intersect<A, B> {
 }
 
 impl<C, S: Field<C>, M: PointMap> Field<C> for Warp<S, M> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(self.map.box_in(over))
+    }
+
     fn channels(self, p: vec3) -> C {
         self.inner.channels(self.map.local(p))
     }
@@ -5049,6 +5098,10 @@ impl<C, S: Field<C>, M: PointMap> Field<C> for Warp<S, M> {
 }
 
 impl<C, S: Field<C>, N: Noise> Field<C> for Displace<S, N> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
     }
@@ -5076,6 +5129,22 @@ impl<C, S: Field<C>, N: Noise> Field<C> for Displace<S, N> {
 /// The nearest part's channels; a tie takes the earlier part's, as `a.union(b)` does. A union
 /// of no parts has no channels: asking for them indexes past the end (§11).
 impl<C: Blend, S: Field<C>, const N: u32> Field<C> for UnionAll<S, N> {
+    /// The one part whose box meets `over`'s, where one does.
+    fn uniform(self, over: Box3) -> bool {
+        var meets: u32 = 0
+        var at: u32 = 0
+        for i in 0..N {
+            if bound_meets(self.parts[i].bound(), 0.0, over) {
+                meets += 1
+                at = i
+            }
+        }
+        if meets == 0 {
+            return true
+        }
+        meets == 1 && self.parts[at].uniform(over)
+    }
+
 
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
@@ -5112,6 +5181,22 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for UnionAll<S, N> {
 /// .smooth_union(c, k)` blends them. A union of no parts has no channels: asking for them
 /// indexes past the end (§11).
 impl<C: Blend, S: Field<C>, const N: u32> Field<C> for SmoothUnionAll<S, N> {
+    /// The one part whose box meets `over`'s, where one does.
+    fn uniform(self, over: Box3) -> bool {
+        var meets: u32 = 0
+        var at: u32 = 0
+        for i in 0..N {
+            if bound_meets(self.parts[i].bound(), max(self.k, 0.0), over) {
+                meets += 1
+                at = i
+            }
+        }
+        if meets == 0 {
+            return true
+        }
+        meets == 1 && self.parts[at].uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
     }
@@ -5143,6 +5228,11 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for SmoothUnionAll<S, N> {
 
 /// `a`'s channels: the cut takes away, and its face is `a`'s.
 impl<C, A: Field<C>, B: Surface> Field<C> for SmoothSubtract<A, B> {
+    /// What it cuts is what it is: its channels are its first operand's.
+    fn uniform(self, over: Box3) -> bool {
+        self.a.uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.a.channels(p)
     }
@@ -5200,6 +5290,10 @@ impl<C, S: Field<C>> Field<C> for Mirror<S> {
 }
 
 impl<C, S: Field<C>> Field<C> for Named<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
     }
@@ -5314,6 +5408,10 @@ impl<S: Surface> Surface for Held<S> {
 }
 
 impl<C, S: Field<C>> Field<C> for Held<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
     }
@@ -5564,6 +5662,10 @@ impl<S: Surface> Surface for NotMatter<S> {
 }
 
 impl<C, S: Field<C>> Field<C> for Of<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
     }
@@ -5578,6 +5680,10 @@ impl<C, S: Field<C>> Field<C> for Of<S> {
 }
 
 impl<C, S: Field<C>> Field<C> for NotMatter<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
     }

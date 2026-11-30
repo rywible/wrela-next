@@ -1,0 +1,350 @@
+// The tree of a kind: what each part of a kind's box is, decided once when the kind is found, on
+// the CPU, by proof (docs/plans/samples-engine.md, phase 3). A node is one of four:
+//
+//   empty    no matter in it, and how near matter can be at the least (the field's range over
+//            the node's box, `Surface::interval_near`);
+//   solid    all matter;
+//   plane    its surface is one plane, its finish one value (the field's first-order enclosure
+//            over the box, `Surface::slope_affine`, within a tenth of the store's finest voxel of
+//            that plane; `Field::uniform`): drawn as the plane, a pixel one intersection;
+//   samples  none of these could be proven: the store keeps its samples, in bricks.
+//
+// A node is split only where it is none of the first three, the longer way first, down to the
+// cell: the store's coarsest brick. A cell left undecided is split into its own grid of `SUB`
+// cells each way, decided the same (a wall thinner than a cell: its faces planes, its inside
+// solid). So a wall in the open is a few nodes, and a carving's cells are samples. The tree is
+// kept as a grid of those cells, each its node's number (a split cell's, where its own grid is),
+// so one read (two in a split cell) says what a point's node is (`baked::Baked::cell`, `baked::survey_cell`); a node's numbers are
+// six texels (`NODE_TEXELS`): its plane (or its least distance), its finish, and its box.
+//
+// A samples cell's coarsest brick is baked when the kind is found, and the store keeps it while
+// the kind is in the world: every read has an answer.
+
+use matter::matter::{Matter, SCOPE}
+use matter::substance::Substance
+use std::collections::Vec
+use std::derive::{Box3, Interval}
+use std::field::{ALL_LIVE, Field}
+
+/// What a node is, and a cell that is split (`SPLIT`: its own grid of `SUB` cells each way).
+pub const EMPTY: u32 = 0
+pub const SOLID: u32 = 1
+pub const PLANE: u32 = 2
+pub const SAMPLES: u32 = 3
+pub const SPLIT: u32 = 4
+pub const SUB: u32 = 4
+
+/// A cell's word: what it is (its top three bits) and its node's number, or for a split cell
+/// where its own grid's words start (`SUB` cubed of them, each a cell's word).
+pub fn word(what: u32, index: u32) -> u32 {
+    (what << 29) | index
+}
+
+/// How far a plane node's surface may stand off its plane, in the store's finest voxels.
+pub const PLANE_MOST: f32 = 0.1
+
+/// The words of a node as the GPU reads it: six texels of four numbers. The first is its plane
+/// (`n`, and `c`: the distance at `p` is `dot(n, p) + c`), or for an empty or solid node
+/// `(0, 0, 0, d)`, `d` its least distance (an empty node's) or its greatest (a solid node's,
+/// under 0); the next three a plane or solid node's finish (`Substance`'s albedo and roughness,
+/// emits and metallic, then ior, transmission, subsurface and coat), or an empty node's outer box's
+/// low corner and its bound, then its high corner (`Node::outer`), then the plane under its
+/// distances (`Node::low`); the last two its box's low
+/// and high corners (the store's space), what a plane node's draw draws.
+pub const NODE_TEXELS: u32 = 6
+
+/// A node: what it is, its numbers (`NODE_TEXELS` above), and its box (m, the grid's space);
+/// and an empty cell's (`decide_grid`) the box of the empty node it was cut from and that node's
+/// least distance (`outer`): a ray far enough from matter crosses all of it in one step. (A node
+/// not so cut: its own.)
+pub struct Node: Copy {
+    pub what: u32,
+    pub plane: vec4,
+    pub finish: Substance,
+    pub lo: vec3,
+    pub hi: vec3,
+    pub outer_lo: vec3,
+    pub outer_hi: vec3,
+    pub outer: f32,
+    pub low: vec4,
+}
+
+/// A plane under an empty box's distances (`n`, and `c`: at `p` matter is no nearer than
+/// `dot(n, p) + c`), from the field's first-order enclosure over the box: above a floor, how far
+/// the floor is, where the box's least distance (`d`) says only how near its nearest corner is.
+/// `(0, 0, 0, d)` where the enclosure holds nothing.
+fn low_plane<M: Field<Substance>>(m: Matter<M>, b: Box3, d: f32) -> vec4 {
+    let a = m.field.slope_affine(b, ALL_LIVE)
+    let lo = a.lo()
+    if !a.valid() || !(lo > -1.0e30) {
+        return vec4(0.0, 0.0, 0.0, d)
+    }
+    let half = max(0.5 * (b.hi - b.lo), vec3(1.0e-9))
+    let g = a.l / half
+    let mid = 0.5 * (b.lo + b.hi)
+    let c = lo + abs(a.l.x) + abs(a.l.y) + abs(a.l.z) - dot(g, mid)
+    vec4(g, c) / m.steep
+}
+
+/// A kind's tree: its grid's low corner (the store's space) and cell (m, the store's coarsest
+/// brick), its cells each way, each cell's word (`word`), the split cells' own grids' words
+/// (`subs`, where a split cell's word says), and the nodes; and what was asked of the field.
+pub struct Survey {
+    pub lo: vec3,
+    pub cell: f32,
+    pub n: vec3u,
+    pub cells: Vec<u32>,
+    pub subs: Vec<u32>,
+    pub nodes: Vec<Node>,
+    pub asked: u32,
+}
+
+impl Survey {
+    /// How many cells (a split cell's own cells each `1 / SUB` cubed of one) are of nodes that
+    /// are `what`, in whole cells, rounded down.
+    pub fn cells_of(self, what: u32) -> u32 {
+        var c: u32 = 0
+        for i in 0..u32(self.cells.len()) {
+            if self.cells[i] >> 29 == SPLIT {
+                for j in 0..(SUB * SUB * SUB) {
+                    if self.nodes[self.subs[(self.cells[i] & 0x1FFFFFFF) + j] & 0x1FFFFFFF].what == what {
+                        c += 1
+                    }
+                }
+            } else if self.nodes[self.cells[i] & 0x1FFFFFFF].what == what {
+                c += SUB * SUB * SUB
+            }
+        }
+        c / (SUB * SUB * SUB)
+    }
+
+    /// How many nodes are `what`, and how many cells are split.
+    pub fn nodes_of(self, what: u32) -> u32 {
+        var c: u32 = 0
+        for i in 0..u32(self.nodes.len()) {
+            if self.nodes[i].what == what {
+                c += 1
+            }
+        }
+        c
+    }
+
+    pub fn split(self) -> u32 {
+        var c: u32 = 0
+        for i in 0..u32(self.cells.len()) {
+            if self.cells[i] >> 29 == SPLIT {
+                c += 1
+            }
+        }
+        c
+    }
+
+    /// Cell (`x`, `y`, `z`)'s place in `cells`.
+    pub fn index(self, c: vec3u) -> u32 {
+        c.x + (c.y + c.z * self.n.y) * self.n.x
+    }
+
+    /// What the tree says is at the grid's point `p`: its node (a split cell's own cell's).
+    pub fn node_at(self, p: vec3) -> Node {
+        let u = (p - self.lo) / self.cell
+        let c = min(vec3u(max(u, vec3(0.0))), self.n - vec3u(1))
+        let w = self.cells[self.index(c)]
+        if w >> 29 != SPLIT {
+            return self.nodes[w & 0x1FFFFFFF]
+        }
+        let f = min(vec3u((u - vec3(c)) * f32(SUB)), vec3u(SUB - 1))
+        self.nodes[self.subs[(w & 0x1FFFFFFF) + f.x + (f.y + f.z * SUB) * SUB] & 0x1FFFFFFF]
+    }
+}
+
+/// What the box `b` of `m` is, if it is one of the first three (`EMPTY`, `SOLID`, `PLANE`) by
+/// proof: within `tol` m of a plane for a plane.
+fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Option<Node> {
+    let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, pad1: 0.0, pad2: 0.0 }
+    let x: Interval = m.field.interval_near(b)
+    if x.lo > 0.0 {
+        let d = min(x.lo, SCOPE) / m.steep
+        let side = max(b.hi.x - b.lo.x, max(b.hi.y - b.lo.y, b.hi.z - b.lo.z))
+        let low = if d < side { low_plane(m, b, d) } else { vec4(0.0, 0.0, 0.0, d) }
+        return Some(Node { what: EMPTY, plane: vec4(0.0, 0.0, 0.0, d), finish: none, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: d, low })
+    }
+    if x.hi < 0.0 {
+        // (Its finish: what its matter is made of at its middle, for a hit that lands a little
+        // inside a surface, `baked::Baked::channels`.)
+        return Some(Node { what: SOLID, plane: vec4(0.0, 0.0, 0.0, max(x.hi, -SCOPE) / m.steep), finish: m.made_of(0.5 * (b.lo + b.hi)), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0) })
+    }
+    let a = m.field.slope_affine(b, ALL_LIVE)
+    if !a.valid() {
+        return None
+    }
+    // The form's value at the box's middle, its slope over the half-widths, and how far the
+    // field stands off it: a plane's distance where the slope is a distance's (length 1).
+    let half = max(0.5 * (b.hi - b.lo), vec3(1.0e-9))
+    let g = a.l / half
+    let gl = length(g)
+    if !(gl > 0.95 && gl < 1.05) || a.e / gl > tol {
+        return None
+    }
+    if !m.field.uniform(b) {
+        return None
+    }
+    let mid = 0.5 * (b.lo + b.hi)
+    let n = g / gl
+    Some(Node { what: PLANE, plane: vec4(n, (a.c - dot(g, mid)) / gl), finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0) })
+}
+
+/// The nodes of the grid of `n` cells from `lo`, `cell` m a cell (the boxes of cells `a` to `b`
+/// first), decided by proof (`decided`, planes within `tol` m), each split the longer way in
+/// halves while it is undecided and more than a cell; each cell's node into `cells` (its place
+/// `index` of it), and how many boxes were asked. An undecided cell is a `SAMPLES` node.
+fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32, nodes: mut Vec<Node>, cells: mut Vec<u32>, per_cell_air: bool) -> u32 {
+    var asked: u32 = 0
+    var todo_lo: Vec<vec3u> = Vec::new()
+    var todo_hi: Vec<vec3u> = Vec::new()
+    todo_lo.push(vec3u(0))
+    todo_hi.push(n)
+    let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, pad1: 0.0, pad2: 0.0 }
+    while todo_lo.len() > 0 {
+        let a = todo_lo.pop().unwrap()
+        let b = todo_hi.pop().unwrap()
+        let w = b - a
+        let bx = Box3 { lo: lo + vec3(a) * cell, hi: lo + vec3(b) * cell }
+        asked += 1
+        let node = decided(m, bx, tol)
+        if node.is_none() && w.x * w.y * w.z > 1 {
+            // Split the longest way in halves.
+            let axis = if w.x >= w.y && w.x >= w.z { 0 } else if w.y >= w.z { 1 } else { 2 }
+            let cut = if axis == 0 { vec3u(a.x + w.x / 2, b.y, b.z) } else if axis == 1 { vec3u(b.x, a.y + w.y / 2, b.z) } else { vec3u(b.x, b.y, a.z + w.z / 2) }
+            let from = if axis == 0 { vec3u(a.x + w.x / 2, a.y, a.z) } else if axis == 1 { vec3u(a.x, a.y + w.y / 2, a.z) } else { vec3u(a.x, a.y, a.z + w.z / 2) }
+            todo_lo.push(a)
+            todo_hi.push(cut)
+            todo_lo.push(from)
+            todo_hi.push(b)
+            continue
+        }
+        let nd = match node {
+            Some(d) => d,
+            None => Node { what: SAMPLES, plane: vec4(0.0), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0) },
+        }
+        if per_cell_air && nd.what == EMPTY && w.x * w.y * w.z > 1 {
+            // An empty node's cells each their own, each with how near matter is to it: the
+            // node's bound is its nearest cell's, and a cell far from matter steps farther. Each
+            // keeps the node's box and bound too (`Node::outer`).
+            for z in a.z..b.z {
+                for y in a.y..b.y {
+                    for x in a.x..b.x {
+                        let c = vec3u(x, y, z)
+                        let cb = Box3 { lo: lo + vec3(c) * cell, hi: lo + vec3(c + vec3u(1)) * cell }
+                        let x0: Interval = m.field.interval_near(cb)
+                        asked += 1
+                        cells[x + (y + z * n.y) * n.x] = word(EMPTY, u32(nodes.len()))
+                        let dc = max(min(x0.lo, SCOPE) / m.steep, nd.plane.w)
+                        let low = if dc < cell { low_plane(m, cb, dc) } else { vec4(0.0, 0.0, 0.0, dc) }
+                        nodes.push(Node { what: EMPTY, plane: vec4(0.0, 0.0, 0.0, dc), finish: none, lo: cb.lo, hi: cb.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: nd.plane.w, low })
+                    }
+                }
+            }
+            continue
+        }
+        let k = u32(nodes.len())
+        nodes.push(nd)
+        for z in a.z..b.z {
+            for y in a.y..b.y {
+                for x in a.x..b.x {
+                    cells[x + (y + z * n.y) * n.x] = word(nd.what, k)
+                }
+            }
+        }
+    }
+    asked
+}
+
+/// The tree of matter `m` (in the store's space) over the grid of `n` cells from `lo`, `cell` m
+/// a cell, its planes within `tol` m (`decide_grid`); and each cell left undecided split into its
+/// own grid of `SUB` cells each way, decided the same, and kept split where any of them is
+/// decided (`SPLIT`).
+pub fn survey_of<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32) -> Survey {
+    var cells: Vec<u32> = Vec::new()
+    for _i in 0..(n.x * n.y * n.z) {
+        cells.push(0)
+    }
+    var nodes: Vec<Node> = Vec::new()
+    var subs: Vec<u32> = Vec::new()
+    var asked = decide_grid(m, lo, cell, n, tol, mut nodes, mut cells, per_cell_air: true)
+    let sub = vec3u(SUB)
+    for i in 0..u32(cells.len()) {
+        if cells[i] >> 29 == SAMPLES {
+            let c = vec3u(i % n.x, (i / n.x) % n.y, i / (n.x * n.y))
+            var own: Vec<u32> = Vec::new()
+            for _j in 0..(SUB * SUB * SUB) {
+                own.push(0)
+            }
+            let first = u32(nodes.len())
+            asked += decide_grid(m, lo + vec3(c) * cell, cell / f32(SUB), sub, tol, mut nodes, mut own, per_cell_air: false)
+            var decided_any = false
+            for j in 0..(SUB * SUB * SUB) {
+                if own[j] >> 29 != SAMPLES {
+                    decided_any = true
+                }
+            }
+            if decided_any {
+                cells[i] = word(SPLIT, u32(subs.len()))
+                for j in 0..(SUB * SUB * SUB) {
+                    subs.push(own[j])
+                }
+            } else {
+                // (Nothing of it decided: one samples cell, its own nodes not kept.)
+                while u32(nodes.len()) > first {
+                    let _ = nodes.pop()
+                }
+            }
+        }
+    }
+    Survey { lo, cell, n, cells, subs, nodes, asked }
+}
+
+@test
+fn a_thin_wall_is_planes_and_solid() {
+    // A wall 20 cm through in cells of 34 cm: its faces are planes in its cells' own grids.
+    let wall = std::field::cuboid(vec3(1.0, 1.0, 0.1)).with(engine_test_white()).of(std::field::Material { name: "test", density: 1000.0 })
+    let m = matter::matter::matter(wall)
+    let t = survey_of(m, vec3(-1.36, -1.36, -0.34), 0.34, vec3u(8, 8, 2), 0.0001)
+    std::io::print(f"wall: {t.cells_of(PLANE)} plane cells, {t.cells_of(SOLID)} solid, {t.cells_of(SAMPLES)} samples, {t.split()} split")
+    assert(t.split() > 0, "a thin wall's cells are split")
+    assert(t.node_at(vec3(0.0, 0.0, 0.099)).what == PLANE, "a thin wall's face is a plane")
+    assert(t.node_at(vec3(0.0, 0.0, 0.0)).what == SOLID || t.node_at(vec3(0.0, 0.0, 0.0)).what == PLANE, "a thin wall's inside is solid")
+}
+
+@test
+fn a_slab_in_the_open_is_planes_and_air() {
+    let slab = std::field::cuboid(vec3(1.0, 0.25, 1.0)).with(engine_test_white()).of(std::field::Material { name: "test", density: 1000.0 })
+    let m = matter::matter::matter(slab)
+    // A grid of 0.25 m cells over the slab and two cells round it.
+    let t = survey_of(m, vec3(-1.5, -0.75, -1.5), 0.25, vec3u(12, 6, 12), 0.0001)
+    let empty = t.cells_of(EMPTY)
+    let planes = t.cells_of(PLANE)
+    let samples = t.cells_of(SAMPLES)
+    std::io::print(f"slab: {empty} empty cells, {t.cells_of(SOLID)} solid, {planes} plane, {samples} samples, {t.split()} split; {t.nodes_of(EMPTY)} empty nodes, {t.nodes_of(PLANE)} plane nodes, {t.nodes_of(SAMPLES)} samples nodes; {t.asked} boxes asked")
+    // Its faces' cells, away from its edges, are planes, in fewer nodes than cells; its edges'
+    // cells samples; the air round it empty.
+    assert(planes >= 2 * 36, "a slab's faces are planes")
+    assert(samples > 0, "a slab's edges are samples")
+    assert(empty > 0, "the air round a slab is empty")
+}
+
+@test
+fn a_ball_is_samples_where_its_surface_is() {
+    let ball = std::field::sphere(0.5).with(engine_test_white()).of(std::field::Material { name: "test", density: 1000.0 })
+    let m = matter::matter::matter(ball)
+    let t = survey_of(m, vec3(-0.75), 0.25, vec3u(6), 0.0001)
+    assert(t.cells_of(PLANE) == 0, "a ball has no planes")
+    assert(t.nodes_of(SAMPLES) > 0 && t.cells_of(EMPTY) > 0, "a ball's surface is samples, its air empty")
+    // Its middle is inside it: solid.
+    assert(t.node_at(vec3(0.0)).what == SOLID, "a ball's middle is solid")
+}
+
+fn engine_test_white() -> Substance {
+    matter::substance::lambert(vec3(0.8))
+}
+
+

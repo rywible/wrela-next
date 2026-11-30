@@ -86,7 +86,7 @@ The judge compares the picture from samples with the picture from the field, on 
 | Brick | A cube of samples of one kind at one level: 8 cells on each side |
 | Level | The size of a voxel. Each level is two times the size of the level below it. |
 | Store | The memory that holds the bricks, and the index that finds them |
-| Tree of a kind | A small tree, made at build, that says what each part of the kind's box is |
+| Survey of a kind | A small tree, made at build, that says what each part of the kind's box is |
 | Node | One part of the tree of a kind: empty, solid, a plane, or samples |
 | Box | The box of a brick. The rasterizer draws it for the eye's rays. |
 | Marcher | The pass that sends a ray through a field's code |

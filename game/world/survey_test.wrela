@@ -1,0 +1,74 @@
+// The tree of each kind of the game holds its field (engine::march::tree): points in its empty
+// nodes are outside matter by at least the node's least distance and the plane under its
+// distances (`Node::low`), and points of the box a ray crosses it by (`Node::outer`) by that
+// box's, points in its solid nodes are
+// inside, and points in its plane nodes are within the plane's tolerance of the plane's distance.
+// A tree that says empty where there is matter lets a ray pass through it.
+
+use engine::march::survey::{EMPTY, PLANE, SOLID, Survey, survey_of}
+use engine::matter::matter::{Matter, matter}
+use engine::matter::substance::Substance
+use kit::materials::{LIMESTONE, OAK}
+use std::field::{Field, Surface, cuboid}
+use std::io::print
+use table::table
+use grimoire::grimoire
+
+/// Holds `t`, the tree of `m` (in the grid's space), to `m` at `n` points in each of its nodes:
+/// how many points broke it.
+fn held<M: Field<Substance>>(m: Matter<M>, t: Survey, n: u32, tol: f32, name: Text) -> u32 {
+    var broke: u32 = 0
+    var worst: f32 = 0.0
+    for j in 0..u32(t.nodes.len()) {
+        let nd = t.nodes[j]
+        for i in 0..n {
+            let f = f32(i) + 0.5
+            let u = vec3(fract(f * 0.618034), fract(f * 0.754878), fract(f * 0.569840))
+            let p = nd.lo + u * (nd.hi - nd.lo)
+            let d = m.far(p)
+            var bad = false
+            if nd.what == EMPTY {
+                // (And the box it is crossed by, `Node::outer`: no nearer matter than its bound.)
+                let po = nd.outer_lo + u * (nd.outer_hi - nd.outer_lo)
+                bad = d < max(nd.plane.w, dot(nd.low.xyz, p) + nd.low.w) - 1.0e-6 || m.field.distance(p) <= 0.0 || m.far(po) < nd.outer - 1.0e-6
+            } else if nd.what == SOLID {
+                bad = m.field.distance(p) > 0.0
+            } else if nd.what == PLANE {
+                let e = abs(m.field.distance(p) - (dot(nd.plane.xyz, p) + nd.plane.w))
+                worst = max(worst, e)
+                bad = e > tol * 4.0 + 1.0e-5
+            }
+            if bad {
+                broke += 1
+            }
+        }
+    }
+    print(f"{name}: {u32(t.nodes.len())} nodes, {broke} points broke them, a plane's worst {worst} m")
+    broke
+}
+
+@test
+fn the_table_s_tree_holds_its_field() {
+    let m = matter(table())
+    let t = survey_of(m, vec3(-0.68, -0.34, -0.68), 0.34, vec3u(4, 4, 4), 0.00003)
+    assert(held(m, t, 64, 0.00003, "table") == 0, "the table's tree says what its field does not")
+}
+
+@test
+fn the_grimoire_s_tree_holds_its_field() {
+    let m = matter(grimoire())
+    let t = survey_of(m, vec3(-0.17, -0.17, -0.17), 0.17, vec3u(2, 2, 2), 0.00003)
+    assert(held(m, t, 64, 0.00003, "grimoire") == 0, "the grimoire's tree says what its field does not")
+}
+
+@test
+fn a_room_s_tree_holds_its_field() {
+    // A floor and a wall, as a room's kind is: the air above the floor and before the wall in
+    // cells of 25.6 cm, each with the plane under its distances.
+    let white = engine::matter::substance::lambert(vec3(0.8))
+    let floor = cuboid(vec3(2.0, 0.25, 2.0)).translate(vec3(0.0, -0.25, 0.0)).with(white).of(OAK)
+    let wall = cuboid(vec3(2.0, 1.2, 0.1)).translate(vec3(0.0, 1.2, -1.0)).with(white).of(LIMESTONE)
+    let m = matter(floor.union(wall))
+    let t = survey_of(m, vec3(-2.048, -0.512, -2.048), 0.256, vec3u(16, 12, 16), 0.00003)
+    assert(held(m, t, 16, 0.00003, "room") == 0, "a room's tree says what its field does not")
+}
