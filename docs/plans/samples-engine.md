@@ -121,6 +121,33 @@ The judge compares the picture from samples with the picture from the field, on 
 - The judges and the reference read the field only.
 - The engine has one path. No setting selects a method to draw.
 
+### The contract of a field
+
+An author can draw each thing. The contract makes each thing say what it is.
+
+- A field gives its shape: a distance, its bounds and its steepness.
+- A field gives its matter. Each part of a field has a material and a finish. A thing that is
+  not matter (a bolt, a ward, a glow) says that it is not matter.
+- A material says what the part physically is. It is a set of constants with units. It does
+  not change from point to point.
+- A finish says how the surface looks. It can change from point to point.
+- A kit gives materials with real values. Each value has its source in `docs/citations.md`. An
+  author who uses a kit's material writes no physical number.
+- A material that an author makes must give each attribute that the contract has. An absent
+  attribute is a compiler error.
+
+One rule holds the contract small: **an attribute is in the contract only if the compiler or a
+pass reads it.** Add an attribute in the same change as its first reader and its check.
+
+| Attribute | Its reader | Phase |
+| --- | --- | --- |
+| Density | The compiler calculates the mass, the centre and the inertia of each kind | 2 |
+| Opaque or not (from the index of refraction and the absorption) | The store keeps no interior for an opaque kind. Glass gets the path of refracted light. | 8 |
+| Emissivity | The light pass makes the glow from the temperature | 10 |
+| Melt point, heat capacity, thermal conductivity | The simulation of heat | 12 |
+| Strength, brittle or ductile, size of a fragment | The compiler cuts a kind into pieces at build | 12 |
+| Electrical conductivity | The path of a bolt | 12 |
+
 ### The layers
 
 The three layers of `AGENTS.md` do not change. A game file gives the world as fields. A game
@@ -195,9 +222,21 @@ Goal: an author writes a world, and the engine makes its kinds and instances.
    bounds. Add a box to `Surface::bound` if a sphere is the only bound that a field gives.
 5. Bake each brick from the field of its kind only.
 6. Remove the calls that give the store a kind or an instance from the game.
+7. Add the contract of matter to `std::field`. A part of a field gives a material and a finish,
+   or says that it is not matter.
+8. Separate each substance of the kits into a material and a finish. Give each material its
+   density, with its unit and its source.
+9. Make the table of the materials of a build. Each kind says which materials it has.
+10. Calculate the mass, the centre of mass and the inertia of each kind at build. The compiler
+    integrates the density over the inside of the field. Give the three to the solver of
+    movement.
+11. Add a report of each kind: its box, its materials, its mass. Add a test that holds each
+    material's values to a physical range. A density that is not between 1 and 25,000
+    kg/m³ fails it. This test finds a wrong unit.
 
 Done when: no game file names a kind's box or an instance, each still scene passes the judge, a
-kind that is in the world two times is baked one time, and the gate passes.
+kind that is in the world two times is baked one time, each kind of the game has a material and
+a mass in the report, a material with an absent attribute does not compile, and the gate passes.
 
 ### Phase 3: the tree of each kind, made at build
 
@@ -299,11 +338,14 @@ gate passes.
 
 Goal: the colour error is 4% or less.
 
-1. Separate the shape of a brick from its substance. A sample says which part of the kind it is
-   of.
-2. At a hit, run the substance of that part as code, if its work is inside the budget.
-3. Keep sampled substances for a part whose substance is above the budget.
+1. Separate the shape of a brick from its substance. A sample keeps the number of its material
+   and of its finish. The constants of a material are in the table of the build, not in a
+   voxel.
+2. At a hit, run the finish of that part as code, if its work is inside the budget.
+3. Keep a sampled finish for a part whose finish is above the budget.
 4. Let a flat surface with a pattern be a plane node.
+5. Add "opaque or not" to the contract. The compiler calculates it for each material. The
+   store keeps no samples inside an opaque kind.
 
 Done when: colours more than 8/255 apart are 4% or less on the judge's view, the light at the
 surface is inside its budget, and the gate passes.
@@ -332,7 +374,9 @@ Goal: all light of a frame is correct and inside its budget.
 1. Make indirect light from the coarse levels of the store.
 2. Add lights other than the sun: a candle, the bolt. The pass of the rays to the sun takes a
    list of lights.
-3. Add a judge of the sun's light and a judge of indirect light, each against the reference.
+3. Add emissivity to the contract. The glow of a surface is the light of its temperature times
+   its emissivity. Remove each glow that an author set by hand for a hot thing.
+4. Add a judge of the sun's light and a judge of indirect light, each against the reference.
 
 Done when: the scene with a candle and the scene of the parry hold their judges, the light is
 inside its budgets, and the gate passes.
@@ -359,6 +403,14 @@ Do these in the order that the owner sets.
 
 - **Edits.** A thing breaks, burns or is cut. The edit is an operator at once. The bricks in
   its box are baked again from the changed field.
+- **Pieces at build.** Add the strength, brittle or ductile, and the size of a fragment to the
+  contract. The compiler cuts each kind that can break into its pieces at build. Each piece is
+  a kind with its own bricks. Thus a thing that breaks changes one instance for many, and no
+  brick is baked at that moment.
+- **The kinds that can change.** Add the melt point, the heat capacity, the thermal
+  conductivity and the electrical conductivity to the contract. The compiler compares each
+  material with the strongest source of force and of heat in the game. A kind that cannot break
+  or melt takes the cheapest path.
 - **A file on disk.** The tree and the coarse levels of each kind, made at build and read at
   load.
 - **The open world.** Kinds that load and go as the eye moves through the world.
@@ -392,6 +444,9 @@ Each of these was measured and did not hold, or is against a decision.
 - Boxes listed by what the last frame showed.
 - A network that makes pixels. The upscale mixes pixels that the engine drew.
 - A second method to draw a kind.
+- An attribute of the contract that nothing reads.
+- A density, or a different constant of a material, that changes from point to point. A thing
+  of two materials is two parts.
 
 ## 9. Decisions for the owner
 
@@ -401,7 +456,8 @@ Each of these was measured and did not hold, or is against a decision.
 | The limit of the store's memory | 2 GiB on the M4 |
 | The load time that makes a file on disk necessary (phase 3) | 2 seconds for a scene |
 | Bodies: the method if rigid bones do not hold the numbers | Decide after the experiment of phase 6 |
-| The order of phase 12 | Edits first, because the game is about a spell that changes matter |
+| The order of phase 12 | Edits and the pieces at build first, because the game is about a spell that changes matter |
+| Units as types in the compiler. Today only a number with a unit suffix has its unit examined. | Not in this plan. The test of physical ranges finds a wrong unit until then. |
 
 ## 10. Risks
 
@@ -414,6 +470,8 @@ Each of these was measured and did not hold, or is against a decision.
 | A joint of a body costs too much or looks wrong | Phase 6 starts with an experiment and a judge. The owner decides before the full build. |
 | The proof cannot decide many nodes | An undecided node is a samples node. The picture stays correct. Only the saving decreases. |
 | A turned frame loses detail at creases | Phase 9 keeps a crease as an operator, with a judge of a turned frame. |
+| An author gives a material wrong values | A kit gives the materials. The test of physical ranges and the report of each kind's mass show a wrong value. |
+| The contract grows and no one reads its attributes | The rule of the contract: an attribute comes with its first reader and its check |
 | The store is larger than its limit on a large world | The gate holds the store's memory on each gate scene. Phase 12 loads kinds as the eye moves. |
 
 ## 11. Work that is not in this plan
