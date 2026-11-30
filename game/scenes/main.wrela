@@ -104,6 +104,8 @@ pub const MARCH_STEP: u32 = 1000
 /// How many times smaller than the screen the marcher draws each way (1: the screen's size), the
 /// upscale making the screen's picture (`engine::march::upscale`).
 pub const MARCH_SCALE: u32 = 1
+/// The most steps a round of the marcher is (`MarchSight::rounds_of`).
+pub const MARCH_ROUND: u32 = 256
 /// Whether each frame is the marcher's peak work rate's pass alone (`tools/march --peak`).
 pub const MARCH_PEAK: bool = false
 /// An experiment (`engine::march::baked`): with `MARCH`, the marcher asks samples of the world's
@@ -918,11 +920,24 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 return
             }
             let v0 = engine::picture::eye::view(eye, width, height)
-            p.march.draw(one(p.bake.field_seen(eye.at, v0.pixel(), BAKED_LOD, 0.0)), study_sky, study_look, eye, width, height)
-            if p.frames <= 3 {
+            // (With the store, the frame is judged once the store has had `STORE_WARM` frames
+            // to fill: its picture, over every pixel.)
+            let judged_at = if STORE > 0 { STORE_WARM + 3 } else { 3 }
+            // (The two marchers gather the sky's light along the same ways: they have drawn
+            // different numbers of frames, and the ways turn with the frame.)
+            p.march.hold_sky()
+            p.march2.hold_sky()
+            if STORE > 0 {
+                let stored = p.store.seen(p.bake.field(), eye.at, v0.pixel(), STORE_BIAS)
+                p.march.draw(one(stored), study_sky, study_look, eye, width, height)
+                p.store.tend(m0, v0, STORE_BIAS, p.march.drawn.place, p.frames)
+            } else {
+                p.march.draw(one(p.bake.field_seen(eye.at, v0.pixel(), BAKED_LOD, 0.0)), study_sky, study_look, eye, width, height)
+            }
+            if p.frames + 2 >= judged_at && p.frames <= judged_at {
                 p.march2.draw(one(room).and(one(desk)).and(one(book)), study_sky, study_look, eye, width, height)
             }
-            if p.frames == 3 {
+            if p.frames == judged_at {
                 let truth = one(room).and(one(desk)).and(one(book))
                 p.bake.judged(
                     engine::matter::matter::matter(truth.field()),
@@ -932,6 +947,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                     p.march.drawn.colour,
                     p.march2.drawn.colour,
                     length(p.bake.focus() - eye.at),
+                    STORE > 0,
                 )
             }
             p.bake.said_judged()
@@ -1129,6 +1145,7 @@ fn marched_sight() -> MarchSight {
     var m = march_sight()
     m.steps_of_plan(MARCH_STEP)
     m.scaled(MARCH_SCALE)
+    m.rounds_of(MARCH_ROUND)
     m
 }
 

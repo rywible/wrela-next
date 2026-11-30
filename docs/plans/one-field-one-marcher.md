@@ -832,6 +832,59 @@ Done when, on the M4 at 1280 x 832:
 | The judge of experiment 2, on all pixels | As measured at 0.76 px a voxel |
 | Memory | Inside the store's set size over the whole tour |
 
+#### Phase A records (2026-11-29, work in progress: two of its four checks hold)
+
+Built: `engine::march::store` (the bricks, their index, a frame's `tend`) and the store's reads in
+`engine::march::baked` (`Baked::distance`, `channels`). M4, 1280 x 832, SCENE 13, dense grids 128
+across, a store of 196,608 bricks (836 MiB of samples) in five levels of voxels 0.48 to 7.7 mm,
+`STORE_BIAS` -1 (a voxel half a pixel to a pixel), 1,024 bricks taken a frame at the most.
+
+| Check | Target | Measured |
+|---|---|---|
+| The judge, on all pixels, from 0.7 m (VIEW 1) | As at 0.76 px a voxel: hits over half a pixel off 1.3%, facing 1.4 degrees off on the mean, colours over 8/255 apart 8.9% | Holds: 0 holes, 0 extras; 0.42%; 0.83 degrees; 8.45% (the room's view: 0.17%, 0.30 degrees, 5.1%) |
+| Memory | Inside the store's set size | Holds: no brick refused for want of a slot over the tour |
+| The tour's span, the bake in it | 15 ms or less | Does not hold: 30.1 ms (24.1 to 36.1). Passes alone at the tour's frames 2, 60 and 90: 22.6, 29.4 and 32.7 ms, of which the eye's rays 6.6, 9.6 and 11.9, the sun's 6.9, 9.3 and 11.3, the bake 3.1 |
+| Lateness while the eye walks | No run of more than 10 frames with over 0.1% of the pixels more than one level coarse | Does not hold: a run of 101 frames, 8.5% at the worst (the tour's frame 90) |
+
+What was found on the way:
+
+- **A flat brick is not baked.** A brick whose distances at 125 points lie on what its corners
+  span, and whose substances at its corners and middle are one, takes no slot, and its coarser
+  level is read for it (the wall and the floor: 27,299 of the room's 74,309 bricks). It is a
+  test at samples. The proof is the field's own enclosure (`Surface::slope_affine`), and a
+  world's whole field keeps 9,768 B an invocation in it, past the guard's 8,192: a kind's own
+  field does not (phase B).
+- **A GPU is fast across invocations, not down one.** The flat test in one invocation a brick
+  (133 asks of the field in turn) took 8.5 ms a frame; a point an invocation, 0.34.
+- **The index's entries are written to a texture as they are taken** (`Texels3d::store_at`, new in
+  `std::gpu`): a kernel could write only its own texel, and a brick's slot is a place only its
+  job names.
+- **The search through the coarser levels is half of a ray's cost.** A step near a surface that
+  finds no brick of the level asked looks for a coarser one, a level at a time. With that search
+  left out (a build to measure by: the dense grids read in its place) the eye's rays take 3.3,
+  4.6 and 5.2 ms at the three frames and the sun's 4.3, 5.4 and 6.6, and the passes sum to 15.2,
+  19.2 and 19.6. Four things tried and not kept as gains, each within the noise of the
+  passes: the table's search stopped at its first free entry, a point far from every surface
+  read from one sample, the search by the index alone with one brick read after it, and a
+  cheaper hash. The cost is the search's being there for every step near a surface, not the
+  count of its operations.
+- **The bake does not keep up with the tour's approach.** The tour asks for 3,000 to 5,700
+  bricks a frame as the eye closes from 2.9 m to 0.7 m, and 1,024 are taken (3.1 ms). A brick
+  costs about 5.5 M work, 3.6 M of it its 125 substances: a substance asks every part of the
+  world's union (28,700 work).
+
+What the counts say is next, in this order:
+
+1. **A ray says how near the surface is.** The marcher knows a ray's last distance. A read that
+   is given it asks one level (the one whose brick is that wide) in place of a search: a change
+   to `std::field::Surface` (a distance asked with what the asker knows) and to the marcher's
+   loop. Predicted: the passes' sum from 22.6 to about 16 at the tour's frame 2.
+2. **One filtered sample a read** (phase B's change to the compiler): eight loads become one.
+3. **A kind's bricks from the kind's own field** (phase B): a substance then asks one kind, not
+   the union, so a brick costs about half, and its flat test is a proof.
+4. If the span is still over: the owner's decision on section 6's first held-back method (each
+   brick's box drawn by the rasterizer, so an eye's ray starts in its brick and searches nothing).
+
 **Phase B: samples as a leaf of a field's tree.** Each kind has its bricks in its own frame and
 is placed by a transform. A read is one filtered sample (a change to the compiler: a texture's
 handle can be sampled). The prototype's dense grids go.

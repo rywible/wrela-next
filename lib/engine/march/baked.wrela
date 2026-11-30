@@ -40,14 +40,36 @@ pub const SPARSE: u32 = 5
 pub const BRICK: u32 = 8
 pub const TEX: u32 = 9
 pub const STUFF_TEX: u32 = 5
-/// The store's table: buckets of `WAYS` entries, an entry two words (a key's first word and 1,
-/// 0 for none; then its `z` and the brick's slot), in a texture `TABLE_W` across.
+/// The store's index: buckets of `WAYS` entries, an entry two words (a key's first word and 1,
+/// 0 for none; then its `z` and the brick's slot), in a texture `INDEX_W` across.
 pub const WAYS: u32 = 4
-pub const TABLE_W: u32 = 2048
+pub const INDEX_W: u32 = 2048
 /// No slot; and the slot of a brick proven flat (`store::store_take`): it has no samples of
 /// its own, and what is read there is its coarser level's, which holds the same plane.
 pub const NO_SLOT: u32 = 0xFFFFFFFF
 pub const FLAT_SLOT: u32 = 262143
+/// The first word of an index's entry whose brick has gone: not free (a bucket's entries are
+/// taken from its first that is free or gone, so a free one ends the bucket and a search stops
+/// there), and no key's.
+pub const GONE: u32 = 0xFFFFFFFF
+
+/// A substance of nothing (what a search starts from before it finds one).
+fn lambertless() -> Substance {
+    Substance {
+        albedo: vec3(0.0),
+        roughness: 1.0,
+        emits: vec3(0.0),
+        metallic: 0.0,
+        ior: 1.0,
+        transmission: 0.0,
+        subsurface: 0.0,
+        coat: 0.0,
+        micro: 0.0,
+        bump: 0.0,
+        pad1: 0.0,
+        pad2: 0.0,
+    }
+}
 
 /// A brick's key's first word: its level and its place across and up (14 bits each).
 pub fn key_word(k: u32, c: vec3u) -> u32 {
@@ -56,7 +78,7 @@ pub fn key_word(k: u32, c: vec3u) -> u32 {
 
 /// The bucket of the brick of first word `w` and depth `z`, of `mask` + 1 buckets.
 pub fn bucket_of(w: u32, z: u32, mask: u32) -> u32 {
-    mixed(w.wrapping_add(mixed(z.wrapping_add(2654435769)))) & mask
+    mixed(w.wrapping_mul(2654435761) ^ z.wrapping_mul(2246822519)) & mask
 }
 
 /// A word's bits mixed, each of them into all of them (Austin Appleby's MurmurHash3 finalizer,
@@ -95,7 +117,34 @@ pub struct Level: Copy + GpuData {
     t: Texture3dHandle<R16Float>,
 }
 
+/// How many voxels from a surface a point is read from its nearest sample alone: that sample's
+/// distance less how far the point can be from it (`FAR_LESS` voxels, half a voxel's diagonal),
+/// which is never more than the distance there (a distance changes by no more than the way
+/// gone), in one load where the eight round the point take eight. Nearer, the eight are read.
+const FAR_VOXELS: f32 = 4.0
+const FAR_LESS: f32 = 0.8661
+
 impl Level {
+    /// The distance at grid point `q` (in texels, centres at `i + 0.5`), in voxels' terms `v` m
+    /// a voxel: from the nearest sample where that is far (`FAR_VOXELS`), else between the
+    /// eight round `q` (`between`).
+    fn at(self, q: vec3, v: f32) -> f32 {
+        let t = self.t
+        let i = vec3u(clamp(floor(q), vec3(0.0), vec3(f32(t.width()) - 1.0)))
+        let d = t.load(x: i.x, y: i.y, z: i.z)
+        if d > FAR_VOXELS * v {
+            return d - FAR_LESS * v
+        }
+        self.between(q)
+    }
+
+    /// The sample nearest grid point `q`.
+    fn near(self, q: vec3) -> f32 {
+        let t = self.t
+        let i = vec3u(clamp(floor(q), vec3(0.0), vec3(f32(t.width()) - 1.0)))
+        t.load(x: i.x, y: i.y, z: i.z)
+    }
+
     /// The distance between the eight texels round grid point `q` (in texels, centres at
     /// `i + 0.5`), `q` held to the texels' centres.
     fn between(self, q: vec3) -> f32 {
@@ -210,9 +259,9 @@ pub struct Baked: Copy + GpuData {
     pub pixel: f32,
     pub bias: f32,
     /// The store's bricks (`march::store`; `sparse` 0: none, and then nothing of it is read): its
-    /// table, its distances and its substances; its low corner, its finest voxel (m), how many
-    /// bricks its atlas is across and up, and its table's buckets less 1.
-    pub table: Texture3dHandle<Rg32Uint>,
+    /// index, its distances and its substances; its low corner, its finest voxel (m), how many
+    /// bricks its atlas is across and up, and its index's buckets less 1.
+    pub index: Texture3dHandle<Rg32Uint>,
     pub atlas: Texture3dHandle<R16Float>,
     pub qa: Texture3dHandle<Rgba16Float>,
     pub qb: Texture3dHandle<Rgba16Float>,
@@ -293,17 +342,34 @@ impl Baked {
     fn read(self, p: vec3, k: u32) -> f32 {
         let (q, out) = self.placed(p, k)
         let d = if k == 0 {
-            self.l0.between(q)
+            self.l0.at(q, self.voxel_of(0))
         } else if k == 1 {
-            self.l1.between(q)
+            self.l1.at(q, self.voxel_of(1))
         } else if k == 2 {
-            self.l2.between(q)
+            self.l2.at(q, self.voxel_of(2))
         } else if k == 3 {
-            self.l3.between(q)
+            self.l3.at(q, self.voxel_of(3))
         } else {
-            self.l4.between(q)
+            self.l4.at(q, self.voxel_of(4))
         }
         d + out
+    }
+
+    /// Grid `k`'s sample nearest `p`, and how far `p` is past the grid's box.
+    fn nearest(self, p: vec3, k: u32) -> (f32, f32) {
+        let (q, out) = self.placed(p, k)
+        let d = if k == 0 {
+            self.l0.near(q)
+        } else if k == 1 {
+            self.l1.near(q)
+        } else if k == 2 {
+            self.l2.near(q)
+        } else if k == 3 {
+            self.l3.near(q)
+        } else {
+            self.l4.near(q)
+        }
+        (d, out)
     }
 
     /// Grid `k`'s substance at `p`.
@@ -327,15 +393,21 @@ impl Baked {
 impl Baked {
     /// The slot of the brick of level `k` at `c` (`brick_at`), or `NO_SLOT`.
     fn found(self, k: u32, c: vec3u) -> u32 {
-        let t = self.table
+        let t = self.index
         let w = key_word(k, c) + 1
         let b = bucket_of(w - 1, c.z, self.mask) * WAYS
         var slot = NO_SLOT
+        var more = true
         for j in 0..WAYS {
-            let e = b + j
-            let v = t.load(x: e % TABLE_W, y: e / TABLE_W, z: 0)
-            if v.x == w && (v.y >> 18) == c.z {
-                slot = v.y & 262143
+            if more {
+                let e = b + j
+                let v = t.load(x: e % INDEX_W, y: e / INDEX_W, z: 0)
+                if v.x == 0 {
+                    more = false
+                } else if v.x == w && (v.y >> 18) == c.z {
+                    slot = v.y & 262143
+                    more = false
+                }
             }
         }
         slot
@@ -347,12 +419,19 @@ impl Baked {
         clamp((p - self.origin) / v - vec3(c) * f32(BRICK), vec3(0.0), vec3(f32(BRICK)))
     }
 
-    /// The distance at `q` (`within`) of the brick in slot `slot`, between its eight samples.
-    fn brick_far(self, slot: u32, q: vec3) -> f32 {
+    /// The distance at `q` (`within`) of the brick in slot `slot`, its voxel `v` m: between its
+    /// eight samples there, or from the nearest alone where that is far.
+    fn brick_far(self, slot: u32, q: vec3, v: f32) -> f32 {
         let t = self.atlas
         let lo = min(floor(q), vec3(f32(BRICK - 1)))
         let f = q - lo
         let s = vec3u(slot % self.ax, (slot / self.ax) % self.ay, slot / (self.ax * self.ay)) * TEX
+        // (Far from the surface: the nearest sample, as the dense grids' `Level::at`.)
+        let r = s + vec3u(floor(q + vec3(0.5)))
+        let dn = t.load(x: r.x, y: r.y, z: r.z)
+        if dn > FAR_VOXELS * v {
+            return dn - FAR_LESS * v
+        }
         let i = s + vec3u(lo)
         let n = i + vec3u(1)
         let d000 = t.load(x: i.x, y: i.y, z: i.z)
@@ -428,70 +507,88 @@ impl Baked {
         a
     }
 
-    /// The store's distance at `p`, where the eye's pixel asks a level of the store's and a
-    /// brick that holds `p` is there: the finest such brick no finer than asked, blended toward
-    /// the next coarser (or the dense grids' `dd`) where it is the one asked. `(false, _)`
-    /// where the dense grids' distance is the answer: `p` farther from a surface than a brick
-    /// reaches, or no brick there yet.
-    fn stored(self, p: vec3, dd: f32) -> (bool, f32) {
-        let l = self.asked(p)
-        if l >= f32(SPARSE) {
-            return (false, dd)
+    /// The store's distance at `p` from the levels coarser than the one asked (`want`), where a
+    /// brick that holds `p` is there: the finest such. `dd` (the dense grids' there) where none
+    /// is, or `p` is farther from a surface than a brick reaches. (The levels are searched by
+    /// the index alone, and one brick is read after: a brick read at each level was written out
+    /// a level at a time, and every ray near a surface paid for all of them.)
+    fn coarser(self, p: vec3, want: u32, dd: f32) -> f32 {
+        // Well clear of every surface by the dense grids' own distance: that, less what lies
+        // between its samples at the most, and no search.
+        let vd = self.voxel_of(self.level(p))
+        if dd > 2.0 * vd {
+            return dd - FAR_LESS * vd
         }
         // A brick holds a surface: a point farther from one than a brick's diagonal is in none.
-        let clear = dd - self.voxel_of(self.level(p))
+        let clear = dd - vd
         let diag = 1.7321 * f32(BRICK) * self.fine
-        if clear > diag * f32(1 << (SPARSE - 1)) {
-            return (false, dd)
-        }
-        let want = u32(max(floor(l), 0.0))
-        let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
-        var out = dd
-        var got = false
-        var flat = false
-        for step in 0..SPARSE {
+        // (A level's brick's place is the finest level's, halved a level at a time.)
+        let c0 = brick_at(p, self.origin, self.fine, 0)
+        var slot = NO_SLOT
+        var at: u32 = 0
+        for step in 1..SPARSE {
             let k = want + step
-            if !got && k < SPARSE && clear <= diag * f32(1 << k) {
-                let c = brick_at(p, self.origin, self.fine, k)
-                let slot = self.found(k, c)
-                if slot == FLAT_SLOT {
-                    // Flat here: the next coarser brick that has samples holds the same plane.
-                    flat = true
-                } else if slot != NO_SLOT {
-                    got = true
-                    out = self.brick_far(slot, self.within(p, k, c))
-                    if step == 0 && !flat && fr > 0.0 && abs(out) < 4.0 * self.fine * f32(2 << k) {
-                        // The next coarser, where it is there; the dense grids' past the last.
-                        if k + 1 < SPARSE {
-                            let c2 = brick_at(p, self.origin, self.fine, k + 1)
-                            let s2 = self.found(k + 1, c2)
-                            if s2 != NO_SLOT {
-                                out = mix(out, self.brick_far(s2, self.within(p, k + 1, c2)), fr)
-                            }
-                        } else {
-                            out = mix(out, dd, fr)
-                        }
-                    }
+            if slot == NO_SLOT && k < SPARSE && clear <= diag * f32(1 << k) {
+                let s = self.found(k, vec3u(c0.x >> k, c0.y >> k, c0.z >> k))
+                if s != FLAT_SLOT && s != NO_SLOT {
+                    slot = s
+                    at = k
                 }
             }
         }
-        (got, out)
+        if slot == NO_SLOT {
+            return dd
+        }
+        self.brick_far(slot, self.within(p, at, vec3u(c0.x >> at, c0.y >> at, c0.z >> at)), self.fine * f32(1 << at))
     }
 }
 
 impl Surface for Baked {
-    /// The distance its samples hold at `p`: the store's brick's where one is asked and there
-    /// (`stored`), else its dense grid's there (`level_at`), between the eight samples round
-    /// `p`; past the last grid, that at the nearest point of its box and how far `p` is from
-    /// the box. Where two levels are blended, the coarser is read only within a few of its
-    /// voxels of the surface: farther off, the finer's distance is a step's length either way.
+    /// The distance its samples hold at `p`: the store's brick's of the level the eye's pixel
+    /// asks there, blended toward the next coarser's; where that brick is not there (or is flat),
+    /// the finest coarser brick's (`coarser`); else its dense grid's there (`level_at`), between
+    /// the eight samples round `p`; past the last grid, that at the nearest point of its box and
+    /// how far `p` is from the box. Where two levels are blended, the coarser is read only within
+    /// two of its voxels of the surface: farther off, the finer's distance is a step's length
+    /// either way.
     fn distance(self, p: vec3) -> f32 {
-        let dd = self.dense(p)
         if self.sparse == 0 {
-            return dd
+            return self.dense(p)
         }
-        let (_, d) = self.stored(p, dd)
-        d
+        // Far from every surface by the dense grids' nearest sample: that sample alone is the
+        // answer (`FAR_VOXELS`), and nothing of the store is asked. Most of a ray's steps.
+        let kd = self.level(p)
+        let vd = self.voxel_of(kd)
+        let (dn, out) = self.nearest(p, kd)
+        if dn > FAR_VOXELS * vd {
+            return dn - FAR_LESS * vd + out
+        }
+        let l = self.asked(p)
+        if l >= f32(SPARSE) {
+            return self.dense(p)
+        }
+        // The level asked first: where its brick is there, nothing else is read but, near the
+        // surface, the next coarser to blend toward.
+        let want = u32(max(floor(l), 0.0))
+        let c = brick_at(p, self.origin, self.fine, want)
+        let slot = self.found(want, c)
+        if slot != NO_SLOT && slot != FLAT_SLOT {
+            let a = self.brick_far(slot, self.within(p, want, c), self.fine * f32(1 << want))
+            let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
+            if fr > 0.0 && abs(a) < 2.0 * self.fine * f32(2 << want) {
+                if want + 1 < SPARSE {
+                    let c2 = brick_at(p, self.origin, self.fine, want + 1)
+                    let s2 = self.found(want + 1, c2)
+                    if s2 != NO_SLOT && s2 != FLAT_SLOT {
+                        return mix(a, self.brick_far(s2, self.within(p, want + 1, c2), self.fine * f32(2 << want)), fr)
+                    }
+                } else {
+                    return mix(a, self.dense(p), fr)
+                }
+            }
+            return a
+        }
+        self.coarser(p, want, self.dense(p))
     }
 
     /// Its distance: a read, cheaper than a bound's test.
@@ -538,7 +635,7 @@ impl Field<Substance> for Baked {
                 let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
                 var got = false
                 var flat = false
-                var out = self.stuff(p, self.level(p))
+                var out = lambertless()
                 for step in 0..SPARSE {
                     let k = want + step
                     if !got && k < SPARSE {
@@ -559,7 +656,7 @@ impl Field<Substance> for Baked {
                                         out = a
                                     }
                                 } else {
-                                    out = a.blend(out, fr)
+                                    out = a.blend(self.stuff(p, self.level(p)), fr)
                                 }
                             } else {
                                 out = a
@@ -567,7 +664,10 @@ impl Field<Substance> for Baked {
                         }
                     }
                 }
-                return out
+                if got {
+                    return out
+                }
+                return self.stuff(p, self.level(p))
             }
         }
         let (k, fr) = self.level_at(p)
@@ -774,7 +874,7 @@ pub struct Bake {
     reads: Vec<Pending<u32>>,
     judged_px: f32,
     /// What a field with no store names as its store's textures (nothing reads them).
-    no_table: Texture3d<Rg32Uint>,
+    no_index: Texture3d<Rg32Uint>,
     no_atlas: Texture3d<R16Float>,
     no_stuff: Texture3d<Rgba16Float>,
     /// The last frame's picture and the counts of what changed since (`changed`).
@@ -825,7 +925,7 @@ pub fn bake(side: u32) -> Bake {
         counts: buffer(JUDGED),
         reads: Vec::new(),
         judged_px: 0.0,
-        no_table: texture3d(width: 1, height: 1, depth: 1),
+        no_index: texture3d(width: 1, height: 1, depth: 1),
         no_atlas: texture3d(width: 1, height: 1, depth: 1),
         no_stuff: texture3d(width: 1, height: 1, depth: 1),
         last: texture(width: 1, height: 1),
@@ -860,7 +960,8 @@ impl Bake {
 
     /// Holds the samples to their field: a frame drawn by the marcher from the samples
     /// (`samples`: its surfaces and its colours) against the same frame drawn from the field
-    /// `m` (`field`), through `v`, over the pixels whose surface is in the finest grid. Counted
+    /// `m` (`field`), through `v`, over the pixels whose surface is in the finest grid (or, `all`,
+    /// over every pixel: a store's picture has no one grid). Counted
     /// on the GPU (`baked_judged`) and said once (`said_judged`).
     pub fn judged<M: Field<Substance>>(
         mut self,
@@ -871,10 +972,11 @@ impl Bake {
         samples_colour: Texture<Rgba16Float>,
         field_colour: Texture<Rgba16Float>,
         at: f32,
+        all: bool,
     ) {
         label("march_baked_judge")
         write(mut self.counts, 0, [0; JUDGED])
-        let reach = self.voxel * (0.5 * f32(self.side) - 1.0)
+        let reach = if all { 1.0e9 } else { self.voxel * (0.5 * f32(self.side) - 1.0) }
         // In bands of rows, each a quarter of the GPU's step at the most.
         let w = u32(v.size.x)
         let h = u32(v.size.y)
@@ -1012,7 +1114,7 @@ impl Bake {
             eye: vec3(0.0),
             pixel: 0.0,
             bias: 0.0,
-            table: self.no_table.to_handle(),
+            index: self.no_index.to_handle(),
             atlas: self.no_atlas.to_handle(),
             qa: self.no_stuff.to_handle(),
             qb: self.no_stuff.to_handle(),

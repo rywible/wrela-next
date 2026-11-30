@@ -847,6 +847,8 @@ pub struct MarchSight {
     probe: GpuBuffer<f32>,
     /// Whether the ways the sky's light is gathered along stand from frame to frame (`hold_sky`).
     sky_held: bool,
+    /// The most steps a round is (`rounds_of`; 256: as many as a lane may do).
+    round_most: u32,
     /// The crowd's grid (`crowd_celled`), the cells of a counted frame that hold more things
     /// than they list, their read, and how many cells that frame's grid had.
     cell_short: GpuBuffer<u32>,
@@ -909,6 +911,7 @@ pub fn march_sight() -> MarchSight {
         drawn: picture(width: 1, height: 1),
         probe: buffer(64),
         sky_held: false,
+        round_most: 256,
         cell_short: buffer(1),
         cell_reads: Vec::new(),
         cell_total: 0,
@@ -1019,6 +1022,13 @@ impl MarchSight {
     /// counts what changed between two frames of a still eye.
     pub fn hold_sky(mut self) {
         self.sky_held = true
+    }
+
+    /// Holds a round to `most` steps (256, 128, 64, 32, 16 or 8). A round's draws are cut by
+    /// what every ray taking every step would cost, and most rays stop within a few: a short
+    /// first round is few draws, and the rounds after it draw only the tiles still marching.
+    pub fn rounds_of(mut self, most: u32) {
+        self.round_most = if most >= 256 { 256 } else if most >= 128 { 128 } else if most >= 64 { 64 } else if most >= 32 { 32 } else if most >= 16 { 16 } else { 8 }
     }
 
     /// Takes the plan's steps of the marcher up to `step` only (section 6's order), to measure
@@ -1138,7 +1148,7 @@ impl MarchSight {
         let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: if self.plan_step >= 3 { OVER } else { 1.0 }, cells: cells.items(), cell_lo: cell_lo, cell: cell, cell_dims: cell_dims }
         // A step's work: the world's, each thing's kept bound asked, and two things asked whole.
         let step = kernel_work(far_probed.bind(w: w, out: mut self.probe)) + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
-        let steps = round_steps(step)
+        let steps = min(round_steps(step), self.round_most)
         let b = bands(width, height, steps, step)
         if !self.said {
             self.said = true

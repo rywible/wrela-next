@@ -2,7 +2,7 @@
 // pixel asks there (docs/plans/one-field-one-marcher.md, section 16, phase A). Below the finest
 // of the dense grids (`march::baked`) are `SPARSE` levels, each half the voxel of the next. A
 // level is kept as bricks (`BRICK` cells a side), only those a seen surface is in, each in a
-// slot of one atlas of distances and three of substances, found through a table of buckets.
+// slot of one atlas of distances and three of substances, found through an index of buckets.
 //
 // A frame of it (`Store::tend`), after the marcher has drawn:
 //
@@ -15,7 +15,7 @@
 //           frame.
 //   bake    the taken bricks' samples are asked of the field, into their slots.
 //
-// The table is kept twice: a buffer the kernels claim entries in, and a texture the marcher
+// The index is kept twice: a buffer the kernels claim entries in, and a texture the marcher
 // reads (a field's data is a texture's). Each change is written to both.
 //
 // Three rules keep it simple. A brick is a pure function of its level and its place: it is
@@ -23,11 +23,11 @@
 // is (`Baked::stored`), down to the dense grids, which are always there: late detail is soft,
 // never absent. And one queue fills it, a level finer than what is there at a time.
 //
-// The table's entry is two words: a key's first word and 1 (0: none), then its depth in the
+// The index's entry is two words: a key's first word and 1 (0: none), then its depth in the
 // high 14 bits and its slot in the low 18. A key is a brick's level and its place in bricks from
 // the store's low corner (14 bits each way).
 
-use march::baked::{BRICK, Baked, FLAT_SLOT, NO_SLOT, SPARSE, STUFF_TEX, TABLE_W, TEX, WAYS, brick_at, bucket_of, key_word}
+use march::baked::{BRICK, Baked, FLAT_SLOT, GONE, NO_SLOT, SPARSE, STUFF_TEX, INDEX_W, TEX, WAYS, brick_at, bucket_of, key_word}
 use matter::matter::Matter
 use matter::substance::Substance
 use picture::eye::View
@@ -39,7 +39,7 @@ use std::gpu::{
 }
 use std::io::{Pending, print}
 
-/// The bricks asked for that a frame holds (a table each is put in by its key: two that meet
+/// The bricks asked for that a frame holds (an index each is put in by its key: two that meet
 /// there, one waits a frame), and the bricks a frame takes and bakes at the most.
 const ASKS: u32 = 8192
 pub const JOBS: u32 = 2048
@@ -50,9 +50,10 @@ const FLAT_ACROSS: u32 = 5
 const FLAT_STUFF: f32 = 0.004
 /// The frames a brick is kept after it was last seen.
 const KEEP: u32 = 30
-/// The words of a brick asked for (its key's first word and 1, its depth, a check of the two)
+/// The words of a brick asked for (its key's first word and 1, its depth, a check of the two,
+/// and how many levels coarser than asked what is there now is: the most late are taken first)
 /// and of a job (the same two, its slot, and the key that was in the slot: 0 for none).
-const ASK_WORDS: u32 = 3
+const ASK_WORDS: u32 = 4
 const JOB_WORDS: u32 = 5
 /// The share of the GPU's step one dispatch of a bake may be.
 const RUN_SHARE: f32 = 0.25
@@ -77,27 +78,34 @@ fn checked(w: u32, z: u32) -> u32 {
     w ^ z.wrapping_mul(2654435761)
 }
 
-/// The slot of the brick of level `k` at `c` in the table as it is kept, or `NO_SLOT`.
-fn found_in(table: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
+/// The slot of the brick of level `k` at `c` in the index as it is kept, or `NO_SLOT`.
+fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
     let w = key_word(k, c) + 1
     let b = bucket_of(w - 1, c.z, mask) * WAYS
     var slot = NO_SLOT
+    var more = true
     for j in 0..WAYS {
-        let e = (b + j) * 2
-        if table[e] == w && (table[e + 1] >> 18) == c.z {
-            slot = table[e + 1] & 262143
+        if more {
+            let e = (b + j) * 2
+            if index[e] == 0 {
+                more = false
+            } else if index[e] == w && (index[e + 1] >> 18) == c.z {
+                slot = index[e + 1] & 262143
+                more = false
+            }
         }
     }
     slot
 }
 
-/// Asks for the brick of level `k` at `c`.
-fn ask(asks: mut Atomics<u32>, k: u32, c: vec3u) {
+/// Asks for the brick of level `k` at `c`, what is there now `late` levels coarser than asked.
+fn ask(asks: mut Atomics<u32>, k: u32, c: vec3u, late: u32) {
     let w = key_word(k, c) + 1
     let i = bucket_of(w, c.z, ASKS - 1) * ASK_WORDS
     asks.store(i, w)
     asks.store(i + 1, c.z)
     asks.store(i + 2, checked(w, c.z))
+    asks.store(i + 3, late)
 }
 
 /// What a point `p` of a seen surface does, its pixel asking level `want`: the finest brick
@@ -114,7 +122,7 @@ fn seen_at(
     fine: f32,
     mask: u32,
     frame: u32,
-    table: [u32],
+    index: [u32],
     used: mut Atomics<u32>,
     asks: mut Atomics<u32>,
 ) -> u32 {
@@ -125,7 +133,7 @@ fn seen_at(
     for step in 0..SPARSE {
         let k = want + step
         if slot == NO_SLOT && k < SPARSE {
-            let s = found_in(table, mask, k, brick_at(p, origin, fine, k))
+            let s = found_in(index, mask, k, brick_at(p, origin, fine, k))
             if s == FLAT_SLOT {
                 if first == SPARSE {
                     first = k
@@ -147,12 +155,12 @@ fn seen_at(
         return 0
     }
     if first > want {
-        ask(mut asks, first - 1, brick_at(p, origin, fine, first - 1))
+        ask(mut asks, first - 1, brick_at(p, origin, fine, first - 1), first - want)
     } else if blend != 0 && want + 1 < SPARSE {
         let c2 = brick_at(p, origin, fine, want + 1)
-        let s2 = found_in(table, mask, want + 1, c2)
+        let s2 = found_in(index, mask, want + 1, c2)
         if s2 == NO_SLOT {
-            ask(mut asks, want + 1, c2)
+            ask(mut asks, want + 1, c2, 0)
         } else if s2 != FLAT_SLOT {
             used.store(s2, frame)
         }
@@ -174,7 +182,7 @@ fn store_seen(
     mask: u32,
     frame: u32,
     place: Texture<Rgba32Float>,
-    table: [u32],
+    index: [u32],
     used: mut Atomics<u32>,
     asks: mut Atomics<u32>,
     counts: mut Atomics<u32>,
@@ -197,10 +205,10 @@ fn store_seen(
     let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let p = v.at + d * s.w
     counts.add(i: C_SEEN, value: 1)
-    let late = seen_at(p, want, blend, origin, fine, mask, frame, table, mut used, mut asks)
+    let late = seen_at(p, want, blend, origin, fine, mask, frame, index, mut used, mut asks)
     counts.add(i: C_LATE + late, value: 1)
     // And a few voxels before the surface along the ray, where the ray's last steps read.
-    let _ = seen_at(p - d * (3.0 * fine * f32(1 << want)), want, blend, origin, fine, mask, frame, table, mut used, mut asks)
+    let _ = seen_at(p - d * (3.0 * fine * f32(1 << want)), want, blend, origin, fine, mask, frame, index, mut used, mut asks)
 }
 
 /// The points a brick's flat test asks: its eight corners, then `FLAT_ACROSS` cubed over its
@@ -210,9 +218,11 @@ const TINTS: u32 = 9
 const TINT_WORDS: u32 = 12
 
 /// Each brick asked for takes a job (`id.x` its place among those asked for), `most` a frame:
-/// its key into the job's first two words (its slot is `store_take`'s to say).
+/// its key into the job's first two words (its slot is `store_take`'s to say). In turns: `turn`
+/// 0 takes those whose place is now more than a level coarser than asked, 1 the rest, so what
+/// is most late is baked first.
 @compute(64)
-fn store_queue(most: u32, asks: [u32], jobs: mut Atomics<u32>, state: mut Atomics<u32>, counts: mut Atomics<u32>, id: GlobalId) {
+fn store_queue(most: u32, turn: u32, asks: [u32], jobs: mut Atomics<u32>, state: mut Atomics<u32>, counts: mut Atomics<u32>, id: GlobalId) {
     if id.x >= ASKS {
         return
     }
@@ -220,6 +230,9 @@ fn store_queue(most: u32, asks: [u32], jobs: mut Atomics<u32>, state: mut Atomic
     let w = asks[i]
     let z = asks[i + 1]
     if w == 0 || asks[i + 2] != checked(w, z) {
+        return
+    }
+    if (asks[i + 3] >= 2) != (turn == 0) {
         return
     }
     counts.add(i: C_ASKED, value: 1)
@@ -390,9 +403,9 @@ fn store_take(
     let _ = counts.add(i: C_TAKEN, value: 1)
 }
 
-/// Each job's slot's old brick leaves the table, as it is kept and as the marcher reads it.
+/// Each job's slot's old brick leaves the index, as it is kept and as the marcher reads it.
 @compute(64)
-fn store_drop(mask: u32, jobs: [u32], table: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, id: GlobalId) {
+fn store_drop(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, id: GlobalId) {
     if id.x >= JOBS {
         return
     }
@@ -406,18 +419,19 @@ fn store_drop(mask: u32, jobs: [u32], table: mut Atomics<u32>, seen: mut Texels3
     let b = bucket_of(old - 1, z, mask) * WAYS
     for j in 0..WAYS {
         let e = b + j
-        if table.load(e * 2) == old && table.load(e * 2 + 1) == ((z << 18) | slot) {
-            table.store(e * 2, 0)
-            seen.store_at(e % TABLE_W, e / TABLE_W, 0, vec2u(0, 0))
+        if index.load(e * 2) == old && index.load(e * 2 + 1) == ((z << 18) | slot) {
+            index.store(e * 2, GONE)
+            seen.store_at(e % INDEX_W, e / INDEX_W, 0, vec2u(GONE, 0))
         }
     }
 }
 
-/// Each job's brick enters the table, as it is kept and as the marcher reads it: the first
-/// free entry of its bucket, claimed against the other jobs of the frame. (A weak exchange may
+/// Each job's brick enters the index, as it is kept and as the marcher reads it: the first
+/// entry of its bucket that is free or whose brick has gone, claimed against the other jobs of
+/// the frame. (A weak exchange may
 /// fail for no cause: tried again a few times while the entry reads free.)
 @compute(64)
-fn store_put(mask: u32, jobs: [u32], table: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, counts: mut Atomics<u32>, id: GlobalId) {
+fn store_put(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, counts: mut Atomics<u32>, id: GlobalId) {
     if id.x >= JOBS {
         return
     }
@@ -431,17 +445,21 @@ fn store_put(mask: u32, jobs: [u32], table: mut Atomics<u32>, seen: mut Texels3d
     var put = false
     for j in 0..WAYS {
         let e = b + j
+        // (Free, or its brick gone: either is taken.)
         var taken = false
         for _t in 0..4 {
             if !put && !taken {
-                let (old, did) = table.compare_exchange_weak(e * 2, 0, w)
-                if did {
-                    let v = (z << 18) | jobs[o + 2]
-                    table.store(e * 2 + 1, v)
-                    seen.store_at(e % TABLE_W, e / TABLE_W, 0, vec2u(w, v))
-                    put = true
-                } else if old != 0 {
+                let now = index.load(e * 2)
+                if now != 0 && now != GONE {
                     taken = true
+                } else {
+                    let (_, did) = index.compare_exchange_weak(e * 2, now, w)
+                    if did {
+                        let v = (z << 18) | jobs[o + 2]
+                        index.store(e * 2 + 1, v)
+                        seen.store_at(e % INDEX_W, e / INDEX_W, 0, vec2u(w, v))
+                        put = true
+                    }
                 }
             }
         }
@@ -529,9 +547,9 @@ fn store_stuff<M: Field<Substance>>(
     c.store_at(at.x, at.y, at.z, vec4(sub.ior, sub.transmission, sub.subsurface, sub.coat))
 }
 
-/// The store: its atlases, its table (kept, and as the marcher reads it), and a frame's lists.
+/// The store: its atlases, its index (kept, and as the marcher reads it), and a frame's lists.
 pub struct Store {
-    /// The atlas in bricks, its slots, and the table's buckets.
+    /// The atlas in bricks, its slots, and the index's buckets.
     ax: u32,
     ay: u32,
     az: u32,
@@ -541,7 +559,7 @@ pub struct Store {
     qa: Texture3d<Rgba16Float>,
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
-    table: Texture3d<Rg32Uint>,
+    index: Texture3d<Rg32Uint>,
     kept: GpuBuffer<u32>,
     /// Each slot's key and the frame it was last used; the bricks asked for and the jobs of a
     /// frame; the place round the atlas and the jobs taken; a frame's counts.
@@ -576,11 +594,11 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
     }
     // Four times as many buckets as slots at the least, a power of two: a bucket holds a
     // quarter of a brick on the mean (and the flat bricks' entries) and four at the most.
-    var buckets: u32 = TABLE_W
+    var buckets: u32 = INDEX_W
     while buckets < slots * 4 {
         buckets = buckets * 2
     }
-    let rows = buckets * WAYS / TABLE_W
+    let rows = buckets * WAYS / INDEX_W
     var no_asks: Vec<u32> = Vec::new()
     for _i in 0..(ASKS * ASK_WORDS) {
         no_asks.push(0)
@@ -599,7 +617,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         qa: texture3d(width: ax * STUFF_TEX, height: ay * STUFF_TEX, depth: az * STUFF_TEX),
         qb: texture3d(width: ax * STUFF_TEX, height: ay * STUFF_TEX, depth: az * STUFF_TEX),
         qc: texture3d(width: ax * STUFF_TEX, height: ay * STUFF_TEX, depth: az * STUFF_TEX),
-        table: texture3d(width: TABLE_W, height: rows, depth: 1),
+        index: texture3d(width: INDEX_W, height: rows, depth: 1),
         kept: buffer(buckets * WAYS * 2),
         keys: buffer(slots * 2),
         used: buffer(slots),
@@ -641,7 +659,7 @@ impl Store {
         self.origin = dense.held.xyz - vec3(dense.held.w)
         self.fine = max(dense.voxel / f32(1 << SPARSE), 2.0 * dense.held.w / (16383.0 * f32(BRICK)))
         let mib = f64(self.slots) * (f64(TEX * TEX * TEX) * 2.0 + f64(STUFF_TEX * STUFF_TEX * STUFF_TEX) * 24.0) / 1048576.0
-        print(f"store: {self.slots} bricks of {BRICK} cells ({mib} MiB of samples), {SPARSE} levels of voxels {self.fine * 1000.0} mm to {self.fine * 1000.0 * f32(1 << (SPARSE - 1))} mm, a table of {self.buckets} buckets of {WAYS}, {self.most} bricks taken a frame at the most")
+        print(f"store: {self.slots} bricks of {BRICK} cells ({mib} MiB of samples), {SPARSE} levels of voxels {self.fine * 1000.0} mm to {self.fine * 1000.0 * f32(1 << (SPARSE - 1))} mm, an index of {self.buckets} buckets of {WAYS}, {self.most} bricks taken a frame at the most")
     }
 
     /// `dense` with the store's bricks under it, as an eye at `eye` sees it: a pixel `pixel` m
@@ -653,7 +671,7 @@ impl Store {
         b.eye = eye
         b.pixel = pixel
         b.bias = bias
-        b.table = self.table.to_handle()
+        b.index = self.index.to_handle()
         b.atlas = self.atlas.to_handle()
         b.qa = self.qa.to_handle()
         b.qb = self.qb.to_handle()
@@ -670,7 +688,7 @@ impl Store {
 
     /// A frame of the store, after the marcher drew `place` through `v` from `Store::seen`'s
     /// field with this `bias`: what the frame saw, the bricks it asks for taken and baked from
-    /// `m` (the field the dense grids were baked from), and the table made for the next frame.
+    /// `m` (the field the dense grids were baked from), and the index made for the next frame.
     /// `frame` is the scene's, for what is said.
     pub fn tend<M: Field<Substance>>(mut self, m: Matter<M>, v: View, bias: f32, place: Texture<Rgba32Float>, frame: u32) {
         self.frame += 1
@@ -681,12 +699,13 @@ impl Store {
         write(mut self.counts, 0, [0; COUNTS])
         label("store_seen")
         dispatch(
-            store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 1, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, place: place, table: self.kept.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts),
+            store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 1, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, place: place, index: self.kept.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts),
             over: ((u32(v.size.x) + 1) / 2, (u32(v.size.y) + 1) / 2),
         )
         label("store_take")
         let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
-        dispatch(store_queue.bind(most: self.most, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_queue.bind(most: self.most, turn: 0, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_queue.bind(most: self.most, turn: 1, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         let pw = kernel_work(store_probe.bind(m: m, origin: self.origin, fine: self.fine, first: 0, count: 0, jobs: self.jobs.items(), probes: mut self.probes))
         let pper = clamp(u32(step / ((f32(pw) + 200.0) * f32(PROBES))), 1, JOBS)
         var pfirst: u32 = 0
@@ -704,8 +723,8 @@ impl Store {
             pfirst += nper
         }
         dispatch(store_take.bind(fine: self.fine, frame: self.frame, slots: self.slots, most: self.most, probes: self.probes.items(), tints: self.tints.items(), used: mut self.used, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: self.most)
-        dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), table: mut self.kept, seen: mut self.table), over: JOBS)
-        dispatch(store_put.bind(mask: mask, jobs: self.jobs.items(), table: mut self.kept, seen: mut self.table, counts: mut self.counts), over: JOBS)
+        dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: JOBS)
+        dispatch(store_put.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index, counts: mut self.counts), over: JOBS)
         label("store_bake")
         let n = TEX * TEX * TEX
         let fw = kernel_work(store_far.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, first: 0, jobs: self.jobs.items(), out: mut self.atlas))
