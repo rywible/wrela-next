@@ -1,8 +1,9 @@
 # Plan: the samples engine
 
 Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is built, with three
-items open (its section). Phase 3 is done (2026-11-30), with two items open (its section). Phase 4 is done (2026-11-30).
-Phase 5 is built, with two items open (its section).
+items open (its section). Phase 3 is done (2026-11-30), with two items open (its section). Phase 4
+is done (2026-11-30). Phase 5 is built, with two items open (its section). Phase 6 is done
+(2026-11-30), with two items open (its section).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -238,23 +239,7 @@ These do not yet hold:
 
 ### Phase 4: instances through the grid of near things
 
-Goal: the number of instances has no limit, and no read tests each instance.
-
-1. Put the instances in the grid of near things.
-2. Make each reader get the instances near a point from the grid.
-3. List the boxes for the instances in view only.
-4. Remove the fixed list of instances and its loop.
-5. Add a test scene with 1,000 instances of 4 kinds. Put its span in the gate.
-
-Done when: the test scene holds 33.3 ms, the passes of a scene with 4 instances and with 1,000
-instances of the same kinds in view are inside the budget, and the gate passes.
-
-Done on 2026-11-30. The store holds as many instances as a world has (`matter::world::Many`: one
-field placed N times). A grid of near things lists them (`march::baked::NearGrid`): a read asks
-the cell that holds its point. A grid of the sun's shadows lists, for each cell of the plane
-square to the sun, the instances on a ray toward the sun from it. The boxes are listed for the
-instances in view, from each kind's bricks; the plane nodes for each kind's instances in view.
-SCENE 17 holds 1,000 instances of four kinds, and the gate's `many` step holds its span.
+Done on 2026-11-30.
 
 ### Phase 5: the time and the lateness of the still scenes
 
@@ -301,24 +286,22 @@ These do not yet hold:
 
 ### Phase 6: bodies
 
-Goal: a creature is drawn from samples, and it moves.
+Done on 2026-11-30. A body is its parts, each a kind placed by its own bone, joined smoothly
+(`matter::world::Joined`; many alike, `JoinedMany`). A part's survey keeps samples within its
+join's reach. The boxes draw each part's own surface; a second pass draws again the bricks a
+partner may join, each partner read through its brick there (`store::joined_fs`). The grids of
+near things and of the sun's shadows list a body once. The creature of every scene is a body
+drawn from samples, and the marcher's crowd is gone. The gate's `bodies` step judges SCENE 18 in
+five poses and holds the spans of SCENE 0 and SCENE 11.
 
-Start with an experiment. Do not build the full path first.
+These do not yet hold:
 
-1. Make each bone of the creature a kind. Make each bone an instance with the pose of its
-   frame.
-2. Keep a joint as an operator above the cut. It joins the samples of two bones smoothly.
-3. Draw a pixel near a joint from the two bones. Measure the cost of that pixel against a pixel
-   of one bone.
-4. Add a judge of the body: the picture from samples against the picture from the field, with
-   the body in five poses.
-5. If the numbers hold, build the path for all bodies. If they do not hold, give the owner the
-   numbers. The other method moves a ray through the inverse of the pose.
-6. Draw the far bodies from coarse levels.
-7. Give each body's shadow from the same bricks.
-
-Done when: the scene of one creature and the scene of 256 creatures hold 33.3 ms with their
-bodies from samples, the judge of the body holds the targets of section 2, and the gate passes.
+- SCENE 9 and SCENE 10 draw their still things beside things that stay fields, and the marcher
+  marches the store's samples for every pixel of them (SCENE 9 68 ms, SCENE 10 172 ms). Phase 7
+  step 2 draws the store's boxes first and marches the fields alone.
+- The citadel's far wall (SCENE 11, behind the gate) is drawn off the field's surface: its judge,
+  the citadel alone, has 2.3% of hits more than half a pixel off and a facing 3 degrees off, the
+  same before this phase. Phase 9 finds the cause.
 
 ### Phase 7: the things that stay fields
 

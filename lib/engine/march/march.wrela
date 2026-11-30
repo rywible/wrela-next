@@ -129,91 +129,25 @@ pub fn bands(width: u32, height: u32, steps: u32, step: u32) -> u32 {
 /// The most of the GPU's time one band's bound may be (ms).
 const BAND_MS: f64 = 8.0
 
-/// The most things a crowd holds (`MarchSight::draw_crowd`), and the most of them a point asks
-/// whole (`Asked::crowd_within`).
-pub const CROWD_MOST: u32 = 1024
-pub const CROWD_NEAR: u32 = 4
-
-/// The crowd's grid (`crowd_celled`): a box about the crowd cut in cells, at most `CELLS_ACROSS`
-/// along its longest side and about `CELLS_MOST` in all, each cell `CELL_WORDS` words: the
-/// `CROWD_NEAR` things whose bounds come nearest its middle (`CROWD_MOST` for none), then a
-/// distance (an `f32`'s bits) no thing but those is nearer than, anywhere in the cell. Made once
-/// a frame, so a step reads one cell where it tested every thing's bound.
-const CELL_WORDS: u32 = CROWD_NEAR + 1
-const CELLS_ACROSS: f32 = 128.0
-const CELLS_MOST: f32 = 131072.0
-/// The least a cell says of the things it doesn't list (m): a cell more than `CROWD_NEAR`
-/// things' bounds reach has no bound above 0 for the rest, and a ray there steps this far (not
-/// proven clear of them; `crowd_celled` counts such cells and the marcher says them).
-const CELL_LEAST: f32 = 0.01
-/// The work of reading a cell and testing its things' bounds, about (a step's bound adds it).
-const CELL_ASK: u32 = 400
-
 /// The world as the marcher asks it: its field (`Matter`: the world's things joined, each with
-/// its bound kept) and a crowd of things of one kind read from a buffer (`crowd`, its first `n`),
-/// each with its bound kept (`std::field::Held`), as steep as `crowd_steep` at the most, all
-/// within the sphere `held` (the world's and the crowd's). Everything a ray asks goes through
-/// it: how far matter is, which way it faces, what it is made of. Whether there is a crowd
-/// (`crowded`) is each pipeline's constant, so a world with none has none of its code.
-pub borrow struct Asked<M, P> {
+/// its bound kept), within the sphere `held`. Everything a ray asks goes through it: how far
+/// matter is, which way it faces, what it is made of.
+pub borrow struct Asked<M> {
     pub m: borrow Matter<M>,
-    pub crowd: GpuSpan<Held<P>>,
-    pub n: u32,
-    pub crowd_steep: f32,
     pub held: vec4,
     /// How much longer a step is than what matter allows (`OVER`).
     pub over: f32,
-    /// The crowd's grid: its cells, its low corner, a cell's side and how many each way.
-    pub cells: GpuSpan<u32>,
-    pub cell_lo: vec3,
-    pub cell: f32,
-    pub cell_dims: vec3u,
 }
 
-impl<M: Field<Substance>, P: Field<Substance>> Asked<M, P> {
-    /// The steepness a step is divided by: the world's or the crowd's, the more.
+impl<M: Field<Substance>> Asked<M> {
+    /// The steepness a step is divided by: the world's.
     fn steep(self) -> f32 {
-        max(self.m.steep, self.crowd_steep)
+        self.m.steep
     }
 
-    /// The crowd's distance at `p` within `most`, and the nearest thing (`CROWD_MOST` for none).
-    /// The cell of the crowd's grid that holds `p` (or, past the grid's box, the point of the box
-    /// nearest `p`: nothing of the crowd is nearer `p` than it is that point) lists the
-    /// `CROWD_NEAR` things whose bounds come nearest it and says how far every other thing is at
-    /// the least; the listed are asked in turn (`Surface::distance_within`, each within what is
-    /// nearer already, and only where its own bound is). So the distance is never more than the
-    /// true one, and the true one wherever no more than `CROWD_NEAR` things' bounds reach the
-    /// cell. (One read a step and a few things asked, however many the crowd holds.)
-    fn crowd_within(self, p: vec3, most: f32) -> (f32, u32) {
-        let top = self.cell_lo + vec3(self.cell_dims) * self.cell
-        let q = clamp(p, self.cell_lo, top)
-        let i = min(vec3u((q - self.cell_lo) / self.cell), self.cell_dims - vec3u(1))
-        let o = (i.x + (i.y + i.z * self.cell_dims.y) * self.cell_dims.x) * CELL_WORDS
-        var d = min(most, max(bitcast_f32(self.cells[o + CROWD_NEAR]), length(p - q)))
-        var near = CROWD_MOST
-        for j in 0..CROWD_NEAR {
-            let k = self.cells[o + j]
-            if k < self.n {
-                if self.crowd[k].held.below(p) < d {
-                    let dj = self.crowd[k].inner.distance_within(p, d)
-                    if dj < d {
-                        d = dj
-                        near = k
-                    }
-                }
-            }
-        }
-        (d, near)
-    }
-
-    /// How far matter is from `p` (m), at the least (`Matter::far`'s rule, the crowd's too).
-    fn far(self, p: vec3, crowded: bool) -> f32 {
-        let f = self.m.far(p)
-        if !crowded {
-            return f
-        }
-        let (dc, _) = self.crowd_within(p, min(SCOPE, f * self.crowd_steep))
-        min(f, clamp(dc, -SCOPE, SCOPE) / self.crowd_steep)
+    /// How far matter is from `p` (m), at the least (`Matter::far`).
+    fn far(self, p: vec3) -> f32 {
+        self.m.far(p)
     }
 
     /// Where a ray from `o` along `d` (unit) enters and leaves the sphere that holds all matter.
@@ -228,18 +162,14 @@ impl<M: Field<Substance>, P: Field<Substance>> Asked<M, P> {
         vec2(-b - r, -b + r)
     }
 
-    /// The world's distance and the crowd's, the nearer, within `SCOPE`.
-    fn within(self, p: vec3, crowded: bool) -> f32 {
-        let a = self.m.field.distance_within(p, SCOPE)
-        if !crowded {
-            return a
-        }
-        min(a, self.crowd_within(p, min(SCOPE, a)).0)
+    /// The world's distance within `SCOPE`.
+    fn within(self, p: vec3) -> f32 {
+        self.m.field.distance_within(p, SCOPE)
     }
 
     /// Which way matter faces at `p` on its surface as a footprint `across` m wide sees it
-    /// (`Matter::facing_over`'s tetrahedron, the crowd's too).
-    fn facing_over(self, p: vec3, came: vec3, across: f32, crowded: bool) -> vec3 {
+    /// (`Matter::facing_over`'s tetrahedron).
+    fn facing_over(self, p: vec3, came: vec3, across: f32) -> vec3 {
         let h = 0.5 * max(across, 1.0e-5)
         var g = vec3(0.0)
         for k in 0..4 {
@@ -248,7 +178,7 @@ impl<M: Field<Substance>, P: Field<Substance>> Asked<M, P> {
                 if k >= 2 { 1.0 } else { -1.0 },
                 if k == 1 || k == 3 { 1.0 } else { -1.0 },
             )
-            g += e * self.within(p + e * h, crowded)
+            g += e * self.within(p + e * h)
         }
         if dot(g, g) > 1.0e-20 {
             return normalize(g)
@@ -256,18 +186,9 @@ impl<M: Field<Substance>, P: Field<Substance>> Asked<M, P> {
         came
     }
 
-    /// What matter is made of at `p`: the nearer's, the world's or the crowd's thing's (one
-    /// asked for its channels, once the nearer is known).
-    fn made_of(self, p: vec3, crowded: bool) -> Substance {
-        var near = CROWD_MOST
-        if crowded {
-            let a = self.m.field.distance_within(p, SCOPE)
-            let (dc, i) = self.crowd_within(p, min(SCOPE, a))
-            if dc < a {
-                near = i
-            }
-        }
-        if near < self.n { self.crowd[near].channels(p) } else { self.m.made_of(p) }
+    /// What matter is made of at `p`.
+    fn made_of(self, p: vec3) -> Substance {
+        self.m.made_of(p)
     }
 }
 
@@ -278,7 +199,7 @@ fn footprint(v: View) -> f32 {
 
 /// An eye's ray afresh: from where it enters the sphere that holds all matter to where it leaves
 /// it (or `FAR`); missed where it doesn't meet the sphere.
-fn eye_begun<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, o: vec3, d: vec3) -> vec4 {
+fn eye_begun<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3) -> vec4 {
     let span = w.span(o, d)
     let end = min(span.y, FAR)
     if !(end > max(span.x, 0.0)) {
@@ -298,8 +219,8 @@ fn eye_begun<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, o: vec3, 
 /// `cone` times as wide as it is far: it steps only as far as the sphere holds the whole cone
 /// (to `t + s` where `sqrt(s² + (cone (t + s))²) <= f`, which `s = (f - cone t) / (1 + cone)`
 /// keeps), and stops where the sphere no longer holds the cone (`grows` = `cone`).
-fn marched<M: Field<Substance>, P: Field<Substance>>(
-    w: Asked<M, P>,
+fn marched<M: Field<Substance>>(
+    w: Asked<M>,
     o: vec3,
     d: vec3,
     s: vec4,
@@ -310,7 +231,6 @@ fn marched<M: Field<Substance>, P: Field<Substance>>(
     track: bool,
     tan: f32,
     cone: f32,
-    crowded: bool,
 ) -> vec4 {
     var t = s.x
     var taken = steps_of(s)
@@ -324,7 +244,7 @@ fn marched<M: Field<Substance>, P: Field<Substance>>(
         if t > end {
             what = MISSED
         } else {
-            let f = w.far(o + d * t, crowded)
+            let f = w.far(o + d * t)
             taken += 1
             if t > reach && t - f > reach {
                 // Past what the spheres before it hold empty: back to where they reach, and
@@ -350,9 +270,9 @@ fn marched<M: Field<Substance>, P: Field<Substance>>(
 /// A round of the eye's rays: each pixel's ray, afresh (`begun` 0) or from its state in `prev`,
 /// moved by up to `steps` steps.
 @fragment
-fn eye_round<M: Field<Substance>, P: Field<Substance>>(
+fn eye_round<M: Field<Substance>>(
     pixel: FragCoord,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
     coarse: Texture<Rgba32Float>,
@@ -362,7 +282,6 @@ fn eye_round<M: Field<Substance>, P: Field<Substance>>(
     n_spheres: u32,
     begun: u32,
     steps: const u32,
-    crowded: const bool,
 ) -> vec4 {
     let d = v.ray(pixel.position.xy)
     let s = if begun == 0 {
@@ -404,7 +323,7 @@ fn eye_round<M: Field<Substance>, P: Field<Substance>>(
         return s
     }
     let end = min(w.span(v.at, d).y, FAR)
-    marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0, crowded: crowded)
+    marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0)
 }
 
 /// The most changed things' spheres a frame's start from the last frame's depth takes (step 6):
@@ -441,14 +360,13 @@ const TILE_REACH: f32 = 4.95 * 1.02
 /// the tile's pixels start there (`eye_round`). Plain steps (a cone's step is
 /// already short of the sphere).
 @fragment
-fn coarse_round<M: Field<Substance>, P: Field<Substance>>(
+fn coarse_round<M: Field<Substance>>(
     pixel: FragCoord,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
     begun: u32,
     steps: const u32,
-    crowded: const bool,
 ) -> vec4 {
     let d = v.ray(floor(pixel.position.xy) * f32(TILE) + vec2(0.5 * f32(TILE)))
     let s = if begun == 0 {
@@ -462,7 +380,7 @@ fn coarse_round<M: Field<Substance>, P: Field<Substance>>(
     }
     let cone = TILE_REACH * footprint(v)
     let end = min(w.span(v.at, d).y, FAR)
-    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, track: false, tan: 0.0, cone: cone, crowded: crowded)
+    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, track: false, tan: 0.0, cone: cone)
 }
 
 /// The tiles of `TILE` x `TILE` pixels whose rays are still marching after a round (`state`),
@@ -526,7 +444,7 @@ fn tile_quad(tiles: [u32], inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -
 /// far along the ray (`w`; 0 where it met none). A ray still marching after its last round has
 /// no more steps: it is a hit where it stands.
 @fragment
-fn surfaced<M: Field<Substance>, P: Field<Substance>>(pixel: FragCoord, w: Asked<M, P>, v: View, eye: Texture<Rgba32Float>, crowded: const bool) -> vec4 {
+fn surfaced<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>) -> vec4 {
     let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
     if what_of(s) == HIT {
         // Drawn already, by another way (`MarchSight::over`): it stands.
@@ -540,7 +458,7 @@ fn surfaced<M: Field<Substance>, P: Field<Substance>>(pixel: FragCoord, w: Asked
     }
     let d = v.ray(pixel.position.xy)
     let t = max(s.x, 1.0e-6)
-    vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t, crowded), t)
+    vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t), t)
 }
 
 /// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's
@@ -549,9 +467,9 @@ fn surfaced<M: Field<Substance>, P: Field<Substance>>(pixel: FragCoord, w: Asked
 /// faces, so it doesn't meet the surface it leaves, and meets matter where the distance is under
 /// half that footprint. A surface that faces away from the sun asks nothing.
 @fragment
-fn sun_round<M: Field<Substance>, P: Field<Substance>>(
+fn sun_round<M: Field<Substance>>(
     pixel: FragCoord,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
     prev: Texture<Rgba32Float>,
@@ -565,7 +483,6 @@ fn sun_round<M: Field<Substance>, P: Field<Substance>>(
     tan: f32,
     most: f32,
     steps: const u32,
-    crowded: const bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -603,7 +520,7 @@ fn sun_round<M: Field<Substance>, P: Field<Substance>>(
     if what_of(s) != MARCHING {
         return s
     }
-    marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, crowded: crowded)
+    marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0)
 }
 
 /// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none
@@ -653,9 +570,9 @@ fn sky_along(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Te
 /// ray toward it found it, and the sky's light over its hemisphere (as if nothing were in its
 /// way), along `SKY_WAYS` ways.
 @fragment
-fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
+fn lit<M: Field<Substance>, L: Look>(
     pixel: FragCoord,
-    w: Asked<M, P>,
+    w: Asked<M>,
     look: L,
     v: View,
     place: Texture<Rgba32Float>,
@@ -671,7 +588,6 @@ fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
     stuff_b: Texture<Rgba16Float>,
     stuff_c: Texture<Rgba16Float>,
     given: const bool,
-    crowded: const bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -687,7 +603,7 @@ fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
     }
     let n = at.xyz
     let p = v.at + d * at.w
-    let s = if given { given_at(stuff_a, stuff_b, stuff_c, x, y) } else { w.made_of(p, crowded) }
+    let s = if given { given_at(stuff_a, stuff_b, stuff_c, x, y) } else { w.made_of(p) }
     let to = -d
     let vis = sun_seen(sun.load(x, y), n, star.way)
     var e = s.emits
@@ -776,83 +692,22 @@ fn counted(eye: Texture<Rgba32Float>, sun: Texture<Rgba32Float>, coarse: Texture
     }
 }
 
-/// Cells `first` to `first + count` of the crowd's grid (`CELL_WORDS`): each the `CROWD_NEAR` of
-/// the crowd's `n` things whose bounds come nearest its middle, and how far the nearest bound of
-/// the rest is from any point of the cell at the least (its distance from the middle less the
-/// cell's half diagonal: a bound's slope is 1 at the most), no less than `CELL_LEAST`. With
-/// `counting`, the cells held up to `CELL_LEAST` are counted into `short`.
-@compute(64)
-fn crowd_celled<P: Field<Substance>>(
-    crowd: [Held<P>],
-    n: u32,
-    lo: vec3,
-    cell: f32,
-    dims: vec3u,
-    first: u32,
-    count: u32,
-    counting: u32,
-    out: mut Atomics<u32>,
-    short: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    if id.x >= count {
-        return
-    }
-    let c = first + id.x
-    let x = c % dims.x
-    let y = (c / dims.x) % dims.y
-    let z = c / (dims.x * dims.y)
-    let mid = lo + (vec3(f32(x), f32(y), f32(z)) + vec3(0.5)) * cell
-    var lb = [1.0e30; CROWD_NEAR]
-    var at = [CROWD_MOST; CROWD_NEAR]
-    var rest: f32 = 1.0e30
-    for i in 0..min(n, CROWD_MOST) {
-        var b = crowd[i].held.below(mid)
-        var k = i
-        if b < lb[CROWD_NEAR - 1] {
-            // Into its place among the kept, nearest first; the farthest kept goes out.
-            for j in 0..CROWD_NEAR {
-                if b < lb[j] {
-                    let ob = lb[j]
-                    let ok = at[j]
-                    lb[j] = b
-                    at[j] = k
-                    b = ob
-                    k = ok
-                }
-            }
-        }
-        if k != CROWD_MOST {
-            rest = min(rest, b)
-        }
-    }
-    let o = c * CELL_WORDS
-    for j in 0..CROWD_NEAR {
-        out.store(o + j, at[j])
-    }
-    let clear = rest - 0.8661 * cell
-    out.store(o + CROWD_NEAR, bitcast_u32(max(clear, CELL_LEAST)))
-    if counting != 0 && clear < CELL_LEAST {
-        let _ = short.add(i: 0, value: 1)
-    }
-}
-
 /// What one ask of matter costs, as the compiler counts a kernel that does it once
 /// (`std::gpu::kernel_work` of these; never dispatched): how far it is, which way it faces, what
 /// it is made of. (A kernel, not `std::derive::work` of a closure: a closure can't capture a
 /// field whose data is a texture, `march::baked`.)
 @compute(64)
-fn far_probed<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, out: mut Slots<f32>, id: GlobalId) {
+fn far_probed<M: Field<Substance>>(w: Asked<M>, out: mut Slots<f32>, id: GlobalId) {
     out[id] = w.m.far(vec3(f32(id.x)))
 }
 
 @compute(64)
-fn facing_probed<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, out: mut Slots<f32>, id: GlobalId) {
-    out[id] = w.facing_over(vec3(f32(id.x)), vec3(0.0, 1.0, 0.0), 0.001, false).x
+fn facing_probed<M: Field<Substance>>(w: Asked<M>, out: mut Slots<f32>, id: GlobalId) {
+    out[id] = w.facing_over(vec3(f32(id.x)), vec3(0.0, 1.0, 0.0), 0.001).x
 }
 
 @compute(64)
-fn made_probed<M: Field<Substance>, P: Field<Substance>>(w: Asked<M, P>, out: mut Slots<f32>, id: GlobalId) {
+fn made_probed<M: Field<Substance>>(w: Asked<M>, out: mut Slots<f32>, id: GlobalId) {
     out[id] = w.m.made_of(vec3(f32(id.x))).albedo.x
 }
 
@@ -875,11 +730,6 @@ pub struct MarchSight {
     sun_on: bool,
     /// Whether `drawn.place` holds surfaces drawn already this frame, which stand (`over`).
     over_met: bool,
-    /// The crowd's grid (`crowd_celled`), the cells of a counted frame that hold more things
-    /// than they list, their read, and how many cells that frame's grid had.
-    cell_short: GpuBuffer<u32>,
-    cell_reads: Vec<Pending<u32>>,
-    cell_total: u32,
     /// What it drew, at its own size (the screen's over `scale`).
     pub drawn: Picture,
     /// What each pixel's surface is made of where another way drew it (a store's boxes and plane
@@ -952,9 +802,6 @@ pub fn march_sight() -> MarchSight {
         sun_to: 2.0 * FAR,
         sun_on: false,
         over_met: false,
-        cell_short: buffer(1),
-        cell_reads: Vec::new(),
-        cell_total: 0,
         scale: 1,
         up: upscale(),
         full: picture(width: 1, height: 1),
@@ -1129,22 +976,6 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
-        let none: Vec<With<Sphere, Substance>> = Vec::new()
-        self.draw_crowd(world, none, sky, look, eye, width, height)
-    }
-
-    /// A frame of `world` and a `crowd` of things of one kind (each its own thing, read from a
-    /// buffer: as many as `CROWD_MOST`), as `draw`.
-    pub fn draw_crowd<W: World, P: Field<Substance> + StateHash, S: Sky, L: Look>(
-        mut self,
-        world: W,
-        crowd: Vec<P>,
-        sky: S,
-        look: L,
-        eye: Eye,
-        width: u32,
-        height: u32,
-    ) {
         let screen_w = width
         let screen_h = height
         let width = max(screen_w / self.scale, 1)
@@ -1161,81 +992,24 @@ impl MarchSight {
         let v = if self.scale > 1 { view(eye, width, height).moved(jitter_of(self.frames)) } else {
             view(eye, width, height)
         }
-        // The crowd, each with its bound kept; its steepness and the sphere that holds it all.
-        let n = min(crowd.len(), CROWD_MOST)
-        var items: Vec<Held<P>> = Vec::new()
-        var crowd_steep: f32 = 1.0
-        var all = std::field::Bound::round(m.held.xyz, m.held.w, 1.0)
-        var item_work: u32 = 0
-        var box_lo = vec3(1.0e30)
-        var box_hi = vec3(-1.0e30)
-        for i in 0..n {
-            let h = held(crowd[i])
-            box_lo = min(box_lo, h.held.centre - vec3(h.held.radius))
-            box_hi = max(box_hi, h.held.centre + vec3(h.held.radius))
-            crowd_steep = max(crowd_steep, crowd[i].lipschitz(SCOPE))
-            all = all.and(h.held)
-            items.push(h)
-            if i == 0 {
-                item_work = std::derive::work(|p: vec3| h.distance_within(p, SCOPE))
-            }
-        }
-        // (A buffer holds one thing at the least: with no crowd, none of it is asked.)
-        let cb: GpuBuffer<Held<P>> = if n == 0 { buffer(1) } else { buffer_of(items) }
-        // The crowd's grid, made afresh: the things move.
-        var cell_lo = vec3(0.0)
-        var cell: f32 = 1.0
-        var cell_dims = vec3u(1, 1, 1)
-        if n > 0 {
-            let ext = max(box_hi - box_lo, vec3(1.0e-3))
-            cell = max(max(ext.x, max(ext.y, ext.z)) / CELLS_ACROSS, pow(ext.x * ext.y * ext.z / CELLS_MOST, 1.0 / 3.0))
-            cell_lo = box_lo
-            cell_dims = vec3u(clamp(ceil(ext / cell), vec3(1.0), vec3(CELLS_ACROSS)))
-        }
-        // (A buffer of the frame's own, as the crowd's is: the asks borrow it while the frame
-        // changes the sight.)
-        var cells: GpuBuffer<u32> = buffer(cell_dims.x * cell_dims.y * cell_dims.z * CELL_WORDS)
-        if n > 0 {
-            let total = cell_dims.x * cell_dims.y * cell_dims.z
-            self.cell_total = total
-            let counting: u32 = if self.asked { 1 } else { 0 }
-            if self.asked {
-                write(mut self.cell_short, 0, [0])
-            }
-            label("march_cells")
-            let kw = kernel_work(crowd_celled.bind(crowd: cb.items(), n: n, lo: cell_lo, cell: cell, dims: cell_dims, first: 0, count: 0, counting: 0, out: mut cells, short: mut self.cell_short))
-            let per = max(u32(f32(limits().step_work) * 250.0 / (f32(kw) + 200.0)) / 64, 1) * 64
-            var at: u32 = 0
-            while at < total {
-                let c = min(per, total - at)
-                dispatch(crowd_celled.bind(crowd: cb.items(), n: n, lo: cell_lo, cell: cell, dims: cell_dims, first: at, count: c, counting: counting, out: mut cells, short: mut self.cell_short), over: c)
-                at += c
-            }
-            if self.asked {
-                self.cell_reads.push(read(self.cell_short.items()))
-            }
-        }
-        let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: OVER, cells: cells.items(), cell_lo: cell_lo, cell: cell, cell_dims: cell_dims }
+        let w = Asked { m: m, held: m.held, over: OVER }
         // A step's work: the world's, each thing's kept bound asked, and two things asked whole.
-        let step = kernel_work(far_probed.bind(w: w, out: mut self.probe)) + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
+        let step = kernel_work(far_probed.bind(w: w, out: mut self.probe))
         let steps = round_steps(step)
         let b = bands(width, height, steps, step)
         if !self.said {
             self.said = true
             self.step_work = step
-            self.surface_work = kernel_work(facing_probed.bind(w: w, out: mut self.probe)) + 4 * (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
-            self.light_work = kernel_work(made_probed.bind(w: w, out: mut self.probe)) + 4 * 400 + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
+            self.surface_work = kernel_work(facing_probed.bind(w: w, out: mut self.probe))
+            self.light_work = kernel_work(made_probed.bind(w: w, out: mut self.probe)) + 4 * 400
             let f = features()
-            print(f"march: step work {step} (the world's field, `Matter::far`), steepness {m.steep} (a crowd of {n}: {crowd_steep}), bound radius {w.held.w} m, rounds of {steps} steps in {b} bands, a facing {self.surface_work} work and a light {self.light_work}, eye {rounds(EYE_STEPS, steps)} rounds, sun {rounds(SUN_STEPS, steps)} rounds; subgroups {f.subgroups} of {f.subgroup_min} to {f.subgroup_max} invocations")
+            print(f"march: step work {step} (the world's field, `Matter::far`), steepness {m.steep}, bound radius {w.held.w} m, rounds of {steps} steps in {b} bands, a facing {self.surface_work} work and a light {self.light_work}, eye {rounds(EYE_STEPS, steps)} rounds, sun {rounds(SUN_STEPS, steps)} rounds; subgroups {f.subgroups} of {f.subgroup_min} to {f.subgroup_max} invocations")
         }
         // The eye's rays, round by round, by turns into one state and the other.
         // The start from the last frame's depth (step 6): where the eye's rays are the last
         // frame's, each changed thing's bounds then and now, as spheres the rays start before.
         var now: Vec<Thing> = Vec::new()
         world.things(mut now)
-        for i in 0..n {
-            now.push(thing(crowd[i]))
-        }
         var changed: Vec<vec4> = Vec::new()
         // (A draw of some stages only is a part of a frame another way to draw began: it starts
         // from nothing of the frame before.)
@@ -1269,11 +1043,11 @@ impl MarchSight {
             for r in 0..rounds(EYE_STEPS, steps) {
                 if c_into_a {
                     let pass = begin_pass(mut self.coarse_a, keep: false)
-                    banded_coarse(pass, w, v, self.coarse_b, r, steps, cb, cw, ch, n > 0)
+                    banded_coarse(pass, w, v, self.coarse_b, r, steps, cb, cw, ch)
                     pass.end()
                 } else {
                     let pass = begin_pass(mut self.coarse_b, keep: false)
-                    banded_coarse(pass, w, v, self.coarse_a, r, steps, cb, cw, ch, n > 0)
+                    banded_coarse(pass, w, v, self.coarse_a, r, steps, cb, cw, ch)
                     pass.end()
                 }
                 c_into_a = !c_into_a
@@ -1294,17 +1068,17 @@ impl MarchSight {
         let marching = eye_stage && !self.over_met
         if marching {
             let pass = begin_pass(mut self.state_a, keep: false)
-            banded_eye(pass, w, v, self.state_b, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, 0, steps, b, width, height, n > 0)
+            banded_eye(pass, w, v, self.state_b, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, 0, steps, b, width, height)
             pass.end()
             self.listed_after(eye: true, width: width, height: height, slices: slices, per: per)
             for r in 1..eye_rounds {
                 if r % 2 == 1 {
                     let pass = begin_pass(mut self.state_b, keep: true)
-                    listed_eye(pass, w, v, self.state_a, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
+                    listed_eye(pass, w, v, self.state_a, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, self.tiles.items(), self.tile_args, slices, r, steps)
                     pass.end()
                 } else {
                     let pass = begin_pass(mut self.state_a, keep: true)
-                    listed_eye(pass, w, v, self.state_b, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
+                    listed_eye(pass, w, v, self.state_b, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, self.tiles.items(), self.tile_args, slices, r, steps)
                     pass.end()
                 }
             }
@@ -1321,28 +1095,14 @@ impl MarchSight {
         let sb = bands_of(width, height, self.surface_work)
         let sp = begin_pass(mut self.drawn.place, keep: self.over_met)
         if eye_last_a {
-            if n > 0 {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a, crowded: true), vertices: 3)
-                }
-            } else {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a, crowded: false), vertices: 3)
-                }
+            for k in 0..band_count(sb, height) {
+                band(sp, k, sb, width, height)
+                draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a), vertices: 3)
             }
         } else {
-            if n > 0 {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b, crowded: true), vertices: 3)
-                }
-            } else {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b, crowded: false), vertices: 3)
-                }
+            for k in 0..band_count(sb, height) {
+                band(sp, k, sb, width, height)
+                draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b), vertices: 3)
             }
         }
         sp.end()
@@ -1363,17 +1123,17 @@ impl MarchSight {
         var sun_into_a = true
         {
             let pass = begin_pass(mut self.sun_a, keep: false)
-            banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, 0, steps, b, width, height, n > 0)
+            banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, 0, steps, b, width, height)
             pass.end()
             self.listed_after(eye: false, width: width, height: height, slices: slices, per: per)
             for r in 1..sun_rounds {
                 if r % 2 == 1 {
                     let pass = begin_pass(mut self.sun_b, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
+                    listed_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps)
                     pass.end()
                 } else {
                     let pass = begin_pass(mut self.sun_a, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
+                    listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps)
                     pass.end()
                 }
             }
@@ -1400,43 +1160,21 @@ impl MarchSight {
         let lp = begin_pass(mut self.drawn.colour, keep: false)
         borrow c = self.sky
         if sun_last_a {
-            if n > 0 {
-                for k in 0..band_count(lb, height) {
-                    band(lp, k, lb, width, height)
-                    if self.stuff_given {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: true), vertices: 3)
-                    } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: true), vertices: 3)
-                    }
-                }
-            } else {
-                for k in 0..band_count(lb, height) {
-                    band(lp, k, lb, width, height)
-                    if self.stuff_given {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: false), vertices: 3)
-                    } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: false), vertices: 3)
-                    }
+            for k in 0..band_count(lb, height) {
+                band(lp, k, lb, width, height)
+                if self.stuff_given {
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true), vertices: 3)
+                } else {
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false), vertices: 3)
                 }
             }
         } else {
-            if n > 0 {
-                for k in 0..band_count(lb, height) {
-                    band(lp, k, lb, width, height)
-                    if self.stuff_given {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: true), vertices: 3)
-                    } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: true), vertices: 3)
-                    }
-                }
-            } else {
-                for k in 0..band_count(lb, height) {
-                    band(lp, k, lb, width, height)
-                    if self.stuff_given {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: false), vertices: 3)
-                    } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: false), vertices: 3)
-                    }
+            for k in 0..band_count(lb, height) {
+                band(lp, k, lb, width, height)
+                if self.stuff_given {
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true), vertices: 3)
+                } else {
+                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false), vertices: 3)
                 }
             }
         }
@@ -1471,18 +1209,6 @@ impl MarchSight {
         }
         }
         self.said_counts()
-        if self.cell_reads.len() > 0 {
-            match self.cell_reads[0].poll() {
-                Some(Ok(c)) => {
-                    print(f"march: frame {self.asked_at}: the crowd's grid {self.cell_total} cells, {c[0]} of them reached by more than {CROWD_NEAR} things' bounds (a ray there steps {CELL_LEAST} m, unproven)")
-                    self.cell_reads = Vec::new()
-                },
-                Some(Err(_)) => {
-                    self.cell_reads = Vec::new()
-                },
-                None => {},
-            }
-        }
     }
 
     /// The counts of a counted frame, said once they are back.
@@ -1546,9 +1272,9 @@ fn bands_of(width: u32, height: u32, work: u32) -> u32 {
 }
 
 /// A round of the eye's rays drawn in `b` bands of rows, `steps` steps a ray.
-fn banded_eye<M: Field<Substance>, P: Field<Substance>>(
+fn banded_eye<M: Field<Substance>>(
     pass: std::gpu::Pass<Rgba32Float>,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
     coarse: Texture<Rgba32Float>,
@@ -1561,54 +1287,29 @@ fn banded_eye<M: Field<Substance>, P: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
-    crowded: bool,
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
         if steps == 256 {
-            if crowded {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256), vertices: 3)
         } else if steps == 128 {
-            if crowded {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128), vertices: 3)
         } else if steps == 64 {
-            if crowded {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64), vertices: 3)
         } else if steps == 32 {
-            if crowded {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32), vertices: 3)
         } else if steps == 16 {
-            if crowded {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16), vertices: 3)
         } else {
-            if crowded {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8), vertices: 3)
         }
     }
 }
 
 /// A round of the coarse rays drawn in `b` bands of rows, `steps` steps a ray.
-fn banded_coarse<M: Field<Substance>, P: Field<Substance>>(
+fn banded_coarse<M: Field<Substance>>(
     pass: std::gpu::Pass<Rgba32Float>,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
     round: u32,
@@ -1616,54 +1317,29 @@ fn banded_coarse<M: Field<Substance>, P: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
-    crowded: bool,
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
         if steps == 256 {
-            if crowded {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 256, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 256, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 256), vertices: 3)
         } else if steps == 128 {
-            if crowded {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 128, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 128, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 128), vertices: 3)
         } else if steps == 64 {
-            if crowded {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 64, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 64, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 64), vertices: 3)
         } else if steps == 32 {
-            if crowded {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 32, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 32, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 32), vertices: 3)
         } else if steps == 16 {
-            if crowded {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 16, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 16, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 16), vertices: 3)
         } else {
-            if crowded {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 8, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 8, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 8), vertices: 3)
         }
     }
 }
 
 /// A round of the sun's rays drawn in `b` bands of rows, `steps` steps a ray.
-fn banded_sun<M: Field<Substance>, P: Field<Substance>>(
+fn banded_sun<M: Field<Substance>>(
     pass: std::gpu::Pass<Rgba32Float>,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
     prev: Texture<Rgba32Float>,
@@ -1680,54 +1356,29 @@ fn banded_sun<M: Field<Substance>, P: Field<Substance>>(
     b: u32,
     width: u32,
     height: u32,
-    crowded: bool,
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
         if steps == 256 {
-            if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256), vertices: 3)
         } else if steps == 128 {
-            if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128), vertices: 3)
         } else if steps == 64 {
-            if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64), vertices: 3)
         } else if steps == 32 {
-            if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32), vertices: 3)
         } else if steps == 16 {
-            if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16), vertices: 3)
         } else {
-            if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: true), vertices: 3)
-            } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: false), vertices: 3)
-            }
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8), vertices: 3)
         }
     }
 }
 
 /// A round of the eye's rays drawn over the listed tiles only (`tiles_listed`), in `slices` draws (`tile_draws`).
-fn listed_eye<M: Field<Substance>, P: Field<Substance>>(
+fn listed_eye<M: Field<Substance>>(
     pass: std::gpu::Pass<Rgba32Float>,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
     coarse: Texture<Rgba32Float>,
@@ -1740,54 +1391,29 @@ fn listed_eye<M: Field<Substance>, P: Field<Substance>>(
     slices: u32,
     round: u32,
     steps: u32,
-    crowded: bool,
 ) {
     let inv_size = vec2(1.0 / max(v.size.x, 1.0), 1.0 / max(v.size.y, 1.0))
     for k in 0..slices {
         if steps == 256 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256), indirect: args.at(k), cull: Cull::None)
         } else if steps == 128 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128), indirect: args.at(k), cull: Cull::None)
         } else if steps == 64 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64), indirect: args.at(k), cull: Cull::None)
         } else if steps == 32 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32), indirect: args.at(k), cull: Cull::None)
         } else if steps == 16 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16), indirect: args.at(k), cull: Cull::None)
         } else {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8), indirect: args.at(k), cull: Cull::None)
         }
     }
 }
 
 /// A round of the sun's rays drawn over the listed tiles only (`tiles_listed`), in `slices` draws (`tile_draws`).
-fn listed_sun<M: Field<Substance>, P: Field<Substance>>(
+fn listed_sun<M: Field<Substance>>(
     pass: std::gpu::Pass<Rgba32Float>,
-    w: Asked<M, P>,
+    w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
     prev: Texture<Rgba32Float>,
@@ -1804,46 +1430,21 @@ fn listed_sun<M: Field<Substance>, P: Field<Substance>>(
     slices: u32,
     round: u32,
     steps: u32,
-    crowded: bool,
 ) {
     let inv_size = vec2(1.0 / max(v.size.x, 1.0), 1.0 / max(v.size.y, 1.0))
     for k in 0..slices {
         if steps == 256 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256), indirect: args.at(k), cull: Cull::None)
         } else if steps == 128 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128), indirect: args.at(k), cull: Cull::None)
         } else if steps == 64 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64), indirect: args.at(k), cull: Cull::None)
         } else if steps == 32 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32), indirect: args.at(k), cull: Cull::None)
         } else if steps == 16 {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16), indirect: args.at(k), cull: Cull::None)
         } else {
-            if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: true), indirect: args.at(k), cull: Cull::None)
-            } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: false), indirect: args.at(k), cull: Cull::None)
-            }
+            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8), indirect: args.at(k), cull: Cull::None)
         }
     }
 }

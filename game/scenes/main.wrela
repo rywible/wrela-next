@@ -3,6 +3,7 @@
 // still is read from samples of its field; what changes each frame stays a field beside it.
 //
 //     SCENE 0  the stage (`world::stage`) with the creature (`world::creature`) walking on it
+//              (the creature here and in every scene a body of joined limbs, drawn from samples)
 //     SCENE 1  the stone stack (`world::stack`) alone, from 100 m with a long lens
 //     SCENE 2  the creature alone, 6 m off; SCENE 3, 1.5 m off
 //     SCENE 4  the stage alone
@@ -38,7 +39,7 @@ use engine::matter::edits::{WorldEdits, edit_capsule_sub, edit_sphere_sub, edite
 use engine::matter::matter::{Matter, matter}
 use engine::matter::ranges::{heard, probe}
 use engine::matter::substance::Substance
-use engine::matter::world::{And, One, many, one}
+use engine::matter::world::{And, One, joined_many, many, one}
 use engine::picture::eye::Eye
 use engine::picture::eye::view
 use engine::reference::paced::{DONE, PacedAt, UNITS, paced_begun, paced_step, said_begun, same_said}
@@ -64,7 +65,7 @@ use world::arena::{
 use world::candlestick::candlestick
 use world::chair::chair
 use world::citadel::{citadel, marble_column}
-use world::creature::{Creature, creature, creature_body}
+use world::creature::{Creature, creature, creature_body, limbs, limbs_placed, wand, wand_placed}
 use world::grimoire::grimoire
 use world::parry::{bolt, glass_branch}
 use world::shelf::shelf
@@ -93,9 +94,10 @@ pub const TOUR_FRAMES: u32 = 120
 pub const AUDIT_EYES: u32 = 24
 pub const AUDIT_KIND: u32 = 1000
 pub const AUDIT_EYE: u32 = 1000
-/// SCENE 8's creatures (SCENE 11's, where over 1) and boxes.
+/// SCENE 8's creatures and boxes, and SCENE 11's creatures.
 pub const CREATURES: u32 = 1
 pub const BOXES: u32 = 256
+const CITADEL_CROWD: u32 = 256
 
 /// A frame's share of the scenes' time (s), a walker's pace (m/s), and where SCENE 0's creature
 /// stands.
@@ -348,14 +350,17 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         drawn = still(mut p, one(stage()), sky, look, STAGE_EYE, width, height)
     } else if SCENE == 8 {
         // The stage and its boxes stand; the creatures walk out of step on a grid across it.
-        var bodies: Vec<Translate<Creature>> = Vec::new()
+        var limbs_at = [[Placement::identity(); 17]; CREATURES]
+        var wands_at = [Placement::identity(); CREATURES]
         for i in 0..CREATURES {
+            let pose = posed(p, t + 0.37 * f32(i))
             let at = if CREATURES == 1 { AT } else { on_the_stage(i, CREATURES) }
-            bodies.push(creature(posed(p, t + 0.37 * f32(i))).translate(at))
+            limbs_at[i] = limbs_placed(pose, Quat::identity(), at)
+            wands_at[i] = wand_placed(pose, Quat::identity(), at)
         }
-        drawn = p.sight.draw_crowd(one(stage()).and(one(strewn().union())), bodies, sky, look, STAGE_EYE, width, height)
+        let world = one(stage()).and(one(strewn().union())).and(joined_many(limbs(), limbs_at, world::creature::JOIN)).and(many(wand(), wands_at))
+        drawn = still(mut p, world, sky, look, STAGE_EYE, width, height)
     } else if SCENE == 9 {
-        let body = creature(posed(p, t)).translate(AT)
         let pulse = 0.40 + 0.06 * sin(t * 4.0)
         let orb = sphere(pulse)
             .smooth_union(cuboid(vec3(0.28)), 0.14)
@@ -375,27 +380,21 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             .translate(vec3(-0.2, 0.04, 1.8))
             .with(glazed(vec3(0.14, 0.15, 0.17), roughness: 0.28, coat: 0.85))
             .of(BASALT)
-        let still = one(stage()).and(one(wet_slab)).and(one(crystal)).and(one(gold))
-        let moving = one(body).and(one(orb))
+        let still = one(stage()).and(one(wet_slab)).and(one(crystal)).and(one(gold)).and(creature_body(posed(p, t), Quat::identity(), AT))
+        let moving = one(orb)
         let golden_sky = atmosphere(vec3(-0.65, 0.24, 0.72), turbidity: 2.4, intensity: 1.1)
         let cin_look = cinema(EXPOSURE * 1.15, bloom_strength: 0.09, bloom_threshold: 1.2)
         drawn = p.sight.draw_beside(still, take moving, golden_sky, cin_look, STAGE_EYE, width, height)
     } else if SCENE == 10 {
-        let hero = creature(posed(p, t))
-            .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), 1.5707963))
-            .translate(vec3(-2.75, 0.0, 0.20))
-        let rival = creature(posed(p, t + 0.55))
-            .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), -1.5707963))
-            .translate(vec3(3.75, 0.0, 0.05))
-        let still = one(arena_courtyard()).and(one(arena_pillars())).and(one(arena_brazier_stands()))
+        let hero = creature_body(posed(p, t), Quat::axis_angle(vec3(0.0, 1.0, 0.0), 1.5707963), vec3(-2.75, 0.0, 0.20))
+        let rival = creature_body(posed(p, t + 0.55), Quat::axis_angle(vec3(0.0, 1.0, 0.0), -1.5707963), vec3(3.75, 0.0, 0.05))
+        let still = one(arena_courtyard()).and(one(arena_pillars())).and(one(arena_brazier_stands())).and(take hero).and(take rival)
         let moving = one(arena_flames(t).union())
             .and(one(parry_arc(t)))
             .and(one(ward_halo(t)))
             .and(one(ward_tether(t)))
             .and(one(rival_orb(t)))
             .and(one(glass_barrage(t).union()))
-            .and(one(hero))
-            .and(one(rival))
         let arena_sky = atmosphere(
             vec3(0.62, 0.14, -0.77),
             turbidity: 2.8,
@@ -412,14 +411,19 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         } else { ARENA_EYE }
         drawn = p.sight.draw_beside(still, take moving, arena_sky, arena_look, arena_eye, width, height)
     } else if SCENE == 11 {
-        let n_creatures = if CREATURES > 1 { CREATURES } else { 256 }
         let cit_sky = atmosphere(vec3(-0.42, 0.36, 0.83), turbidity: 2.2, intensity: 1.05)
         let cit_look = cinema(EXPOSURE * 1.05, bloom_strength: 0.05, bloom_threshold: 1.5)
-        var crowd: Vec<Translate<Creature>> = Vec::new()
-        for i in 0..n_creatures {
-            crowd.push(creature(posed(p, t + 0.29 * f32(i))).translate(in_the_citadel(i, n_creatures)))
+        // Each creature a body of joined limbs, out of step with the next, and its wand.
+        var limbs_at = [[Placement::identity(); 17]; CITADEL_CROWD]
+        var wands_at = [Placement::identity(); CITADEL_CROWD]
+        for i in 0..CITADEL_CROWD {
+            let pose = posed(p, t + 0.29 * f32(i))
+            let at = in_the_citadel(i, CITADEL_CROWD)
+            limbs_at[i] = limbs_placed(pose, Quat::identity(), at)
+            wands_at[i] = wand_placed(pose, Quat::identity(), at)
         }
-        drawn = p.sight.draw_crowd(one(citadel()), crowd, cit_sky, cit_look, CITADEL_EYE, width, height)
+        let world = one(citadel()).and(joined_many(limbs(), limbs_at, world::creature::JOIN)).and(many(wand(), wands_at))
+        drawn = still(mut p, world, cit_sky, cit_look, CITADEL_EYE, width, height)
     } else if SCENE == 12 {
         // Three marble columns: the left whole; the middle cut by a sphere at frame 6 and by a
         // slash at frame 10, its veins shown inside; the right cut before, its inside seared
@@ -569,11 +573,11 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let parry_look = cinema(EXPOSURE * 0.88, bloom_strength: 0.065, bloom_threshold: 1.65)
         drawn = p.sight.draw_beside(still, take moving, parry_sky, parry_look, PARRY_EYE, width, height)
     } else if SCENE >= 2 {
-        // The creature alone: all of the world moves.
+        // The creature alone.
         let eye = if SCENE == 2 { BODY_FAR } else { BODY_NEAR }
-        p.sight.draw_fields(one(creature(posed(p, t))), sky, look, eye, width, height)
+        drawn = still(mut p, creature_body(posed(p, t), Quat::identity(), vec3(0.0)), sky, look, eye, width, height)
     } else {
-        drawn = p.sight.draw_beside(one(stage()), one(creature(posed(p, t)).translate(AT)), sky, look, STAGE_EYE, width, height)
+        drawn = still(mut p, one(stage()).and(creature_body(posed(p, t), Quat::identity(), AT)), sky, look, STAGE_EYE, width, height)
     }
     if !drawn {
         p.frames -= 1
@@ -582,11 +586,10 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
 }
 
 /// A frame of the hole audit of `thing` (`Auditing::frame`): its eye drawn by the marcher from
-/// `world` and `crowd`.
-fn audit_kind<V: engine::matter::world::World, P: Field<Substance> + std::hash::StateHash, T: engine::judge::audit::Marched, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
+/// `world`.
+fn audit_kind<V: engine::matter::world::World, T: engine::judge::audit::Marched, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     p: mut Program,
     world: V,
-    crowd: Vec<P>,
     thing: T,
     b: vec4,
     what: str,
@@ -596,7 +599,7 @@ fn audit_kind<V: engine::matter::world::World, P: Field<Substance> + std::hash::
     width: u32,
     height: u32,
 ) {
-    p.auditing.frame(mut p.sight.march, world, crowd, thing, b, what, eyes, sky, look, width, height)
+    p.auditing.frame(mut p.sight.march, world, thing, b, what, eyes, sky, look, width, height)
 }
 
 fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
@@ -625,7 +628,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             vec4(0.0, 1.0, 0.0, 9.0),
             "the stage",
@@ -641,7 +643,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(body),
-            no_crowd(),
             whole(body),
             vec4(0.0, 0.62, 0.0, 0.8),
             "the creature walking",
@@ -656,7 +657,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             vec4(0.0, 20.0, 0.0, 28.0),
             "the stack",
@@ -671,7 +671,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "the arena's pillars",
@@ -686,7 +685,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "the arena's braziers",
@@ -701,7 +699,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "a brazier's flame",
@@ -716,7 +713,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "the ward",
@@ -741,7 +737,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "the CSG-cut column",
@@ -752,14 +747,15 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
             height,
         )
     } else if k == 8 {
-        let bodies = crowd(p, AUDIT_EYES + 2 + p.auditing.eye())
+        // The creature as a body: its limbs joined (`engine::matter::world::Joined`).
+        let body = creature_body(posed(p, PACE * f32(AUDIT_EYES + 2 + p.auditing.eye())), Quat::identity(), AT)
+        let field = body.field()
         audit_kind(
             mut p,
-            one(bodies[0]),
-            crowd_after_first(bodies),
-            each(bodies),
-            bounded(bodies.union()),
-            "a crowd",
+            body,
+            whole(field),
+            bounded(field),
+            "the creature as a body",
             AUDIT_EYES,
             sky,
             look,
@@ -787,7 +783,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             // Eyes from four times its bound out: a cut patches in place only where it meets
             // no seam between levels (`try_patch_dirty`), as seen from farther.
@@ -807,7 +802,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "a walk past the pillars",
@@ -823,7 +817,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(shards.union()),
-            no_crowd(),
             each(shards),
             bounded(shards.union()),
             "the glass barrage",
@@ -834,14 +827,14 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
             height,
         )
     } else if k == 9 {
-        let bodies = crowd(p, AUDIT_EYES + 2 + p.auditing.eye())
+        let world = one(citadel()).and(creature_body(posed(p, PACE * f32(AUDIT_EYES + 2 + p.auditing.eye())), Quat::identity(), in_the_citadel(4, 256)))
+        let field = world.field()
         audit_kind(
             mut p,
-            one(citadel()),
-            bodies_of(bodies),
-            both(whole(citadel()), each(bodies)),
-            bounded(citadel().union(bodies.union())),
-            "the citadel's gate with a crowd behind it",
+            world,
+            whole(field),
+            bounded(field),
+            "the citadel's gate with a creature behind it",
             AUDIT_EYES,
             sky,
             look,
@@ -853,7 +846,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             vec4(0.0, 0.38, 0.0, 0.8),
             "the carved table",
@@ -871,7 +863,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             vec4(bounded(field).xyz, 4.0 * bounded(field).w),
             "the bolt as it strikes",
@@ -898,7 +889,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             vec4(bounded(field).xyz, 4.0 * bounded(field).w),
             "a piece of the branch as it falls",
@@ -914,7 +904,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "the branch of glass",
@@ -935,7 +924,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             // Eyes from four times its bound out, where one grid holds it (no seam between
             // levels): a camera's distance, and where a mesh may be carried from frame to frame.
@@ -955,7 +943,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             // Eyes from four times its bound out, where one grid holds it (no seam between
             // levels): a camera's distance, and where a mesh may be carried from frame to frame.
@@ -972,7 +959,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         audit_kind(
             mut p,
             one(field),
-            no_crowd(),
             whole(field),
             bounded(field),
             "the grimoire",
@@ -983,38 +969,6 @@ fn audited<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
             height,
         )
     }
-}
-
-/// No crowd: the marcher's world alone (`audit_kind`).
-fn no_crowd() -> Vec<With<Sphere, engine::matter::substance::Substance>> {
-    Vec::new()
-}
-
-/// The things of `bodies` as a crowd of the marcher's.
-fn bodies_of<M: Copy, const N: u32>(bodies: [M; N]) -> Vec<M> {
-    var out: Vec<M> = Vec::new()
-    for i in 0..N {
-        out.push(bodies[i])
-    }
-    out
-}
-
-/// The things of `bodies` but the first (the marcher's world), as its crowd.
-fn crowd_after_first<M: Copy, const N: u32>(bodies: [M; N]) -> Vec<M> {
-    var out: Vec<M> = Vec::new()
-    for i in 1..N {
-        out.push(bodies[i])
-    }
-    out
-}
-
-fn crowd(p: Program, k: u32) -> [Translate<Creature>; 12] {
-    let t = PACE * f32(k)
-    var bodies = [creature(posed(p, t)).translate(AT); 12]
-    for i in 0..12 {
-        bodies[i] = creature(posed(p, t + 0.37 * f32(i))).translate(in_the_citadel(i, 256))
-    }
-    bodies
 }
 
 /// A thing's stated bound as the audit takes it: its centre and radius.

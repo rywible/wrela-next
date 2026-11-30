@@ -5,7 +5,7 @@
 // it checks the engine against the author's own matter. `Many<M, N>` is `N` things written alike
 // (a field each, placed apart: their kinds are the engine's to find); `Joined<M, N>` is `N` parts,
 // each placed by its own bone's pose, joined smoothly as flesh is; `Pool<M>` holds a dynamic
-// `Vec<M>` of things of one type (a crowd: `MarchSight::draw_crowd`).
+// `Vec<M>` of things of one type.
 
 use matter::substance::Substance
 use std::collections::Vec
@@ -193,6 +193,61 @@ impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for Joined<
     fn each<T: Things>(self, first: u32, to: mut T) {
         for i in 0..N {
             to.thing(first + i, self.thing(i), first, self.k)
+        }
+    }
+}
+
+/// `B` bodies built alike: one body's parts at rest (`parts`), each body's parts' placements
+/// (`at[b]`), each body joined `k` wide (`Joined`). The world holds the parts once: each body is
+/// made as it is handed on (`World::each`), and its parts are the kinds of every body's.
+pub struct JoinedMany<M, const N: u32, const B: u32>: Copy {
+    pub parts: [M; N],
+    pub at: [[Placement; N]; B],
+    pub k: f32,
+}
+
+/// `B` bodies of `parts`, each placed by its row of `at`, joined `k` wide (`JoinedMany`).
+pub fn joined_many<M: Field<Substance> + StateHash + Physical, const N: u32, const B: u32>(parts: [M; N], at: [[Placement; N]; B], k: f32) -> JoinedMany<M, N, B> {
+    JoinedMany { parts, at, k }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32, const B: u32> JoinedMany<M, N, B> {
+    /// These bodies and the things of `other`.
+    pub fn and<O>(self, other: take O) -> And<JoinedMany<M, N, B>, O> {
+        And { a: self, b: other }
+    }
+
+    /// Body `b`.
+    pub fn one_of(self, b: u32) -> Joined<M, N> {
+        Joined { parts: self.parts, at: self.at[b], k: self.k }
+    }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32, const B: u32> World for JoinedMany<M, N, B> {
+    type Field = UnionAll<SmoothUnionAll<Translate<Rotate<M>>, N>, B>
+
+    /// The bodies, each its parts joined (a reference's field: it holds the parts `N B` times).
+    fn field(self) -> UnionAll<SmoothUnionAll<Translate<Rotate<M>>, N>, B> {
+        var all = [self.one_of(0).field(); B]
+        for b in 0..B {
+            all[b] = self.one_of(b).field()
+        }
+        UnionAll { parts: all }
+    }
+
+    fn count(self) -> u32 {
+        N * B
+    }
+
+    fn things(self, out: mut Vec<Thing>) {
+        for b in 0..B {
+            self.one_of(b).things(mut out)
+        }
+    }
+
+    fn each<T: Things>(self, first: u32, to: mut T) {
+        for b in 0..B {
+            self.one_of(b).each(first + b * N, mut to)
         }
     }
 }

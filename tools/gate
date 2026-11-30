@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -30,8 +30,13 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            bricks the store refused (none), and the store's memory (no more than its limit).
   many     SCENE 17 (1280x832): a thousand instances of four kinds, the frame's span (its median
            over `MANY_TIMED` frames once its store has settled), no more than its mark.
+  bodies   The creature as a body of joined limbs drawn from samples: the judge of SCENE 18 in each
+           of its five poses (`VIEW` 0 to 4, 1280x832, at `BODY_AT`): no hole and no extra; the
+           hits, the facing and the colours each no more than its mark; and the frame's span of
+           SCENE 0 (one creature walking) and of SCENE 11 (256 creatures walking), each no more
+           than its mark and than 33.3 ms.
 
---quick leaves the still scenes, the tour and the many out and tests lib/engine alone. --only runs the steps named. --update
+--quick leaves the still scenes, the tour, the many and the bodies out and tests lib/engine alone. --only runs the steps named. --update
 writes what was measured as the marks of the steps that ran (after a change that is meant to
 move them: say why in the commit).
 
@@ -56,7 +61,7 @@ TOOLS = os.path.join(ROOT, "tools")
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
-STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many"]
+STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies"]
 AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
 SIZE = "1280x832"
 # The judge's frame (the scene's `JUDGE_AT`, and the frames the samples under the store take to
@@ -74,6 +79,10 @@ STILL_AT = 800
 # SCENE 17's frames whose spans are timed (its store settled), of `MANY_FRAMES`.
 MANY_TIMED = (300, 329)
 MANY_FRAMES = 330
+# SCENE 18's poses and the frame each is judged at; SCENE 0's and SCENE 11's frames timed, of
+# `MANY_FRAMES`.
+BODY_POSES = 5
+BODY_AT = 300
 # The bake's budget in a frame (ms): docs/plans/samples-engine.md, section 2.
 BAKE_MOST = 4.0
 # The store's memory at the most (MiB): docs/plans/samples-engine.md, section 2.
@@ -302,6 +311,42 @@ def step_still(res, opts):
 STORE = re.compile(r"store: frame (\d+): seen (\d+); levels late \(0 to \d+\):((?: \d+)+); asked (\d+), taken (\d+), refused (\d+)")
 
 
+def step_bodies(res, opts):
+    for view in range(BODY_POSES):
+        say(f"the judge of the body, pose {view}")
+        out = os.path.join(SCRATCH, f"body_{view}")
+        ok, note = build(out, {"SCENE": 18, "VIEW": view, "JUDGE": "true", "JUDGE_AT": BODY_AT})
+        what = f"bodies: pose {view}"
+        if not ok:
+            res.must(f"{what}: the build", "builds", "fails", False, note[:120])
+            continue
+        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SIZE, "--frames", str(BODY_AT + 40)])
+        j = judged(p.stdout)
+        if p.returncode != 0 or j is None:
+            res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
+            continue
+        res.must(f"{what}: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+        res.hold(f"bodies/{view}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
+        res.hold(f"bodies/{view}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
+        res.hold(f"bodies/{view}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
+    for scene, name in ((0, "one creature"), (11, "256 creatures")):
+        say(f"the span of SCENE {scene}")
+        out = os.path.join(SCRATCH, f"bodies_{scene}")
+        ok, note = build(out, {"SCENE": scene})
+        what = f"bodies: {name}"
+        if not ok:
+            res.must(f"{what}: the build", "builds", "fails", False, note[:120])
+            continue
+        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(MANY_FRAMES), "--timestamps"])
+        spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
+        timed = [spans[f] for f in range(MANY_TIMED[0], MANY_TIMED[1] + 1) if f in spans]
+        if p.returncode != 0 or not timed:
+            res.must(f"{what}: the run", "runs", "fails", False)
+            continue
+        res.hold(f"bodies/{scene}/span", f"{what}: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
+        res.must(f"{what}: holds a frame", "33.3 ms at the most", f"{statistics.median(timed):.2f} ms", statistics.median(timed) <= 33.3)
+
+
 def step_many(res, opts):
     say("the many")
     out = os.path.join(SCRATCH, "many")
@@ -384,7 +429,7 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many"))]
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies"))]
     for s in steps:
         if s not in STEPS:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
@@ -398,7 +443,7 @@ def main():
     res = Results(marks, opts["update"])
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
-            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many}
+            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies}
     for s in STEPS:
         if s in steps:
             t0 = time.time()

@@ -97,10 +97,25 @@ pub fn survey_cell(trees: [u32], cells: [u32], kind: u32, q: vec3) -> u32 {
 /// word); `lo` and its body (the number of the body's first part, its own where it is no part:
 /// `matter::world::Joined`); `hi` and how wide its body's parts are joined (m, 0 for none); then
 /// the low corner of its box in the world and how far its matter is inside the box at the least
-/// (`slack`); and the box's high corner and a word unused. A part of a body's box is its kind's
+/// (`slack`); the box's high corner and the store's frame it last moved; and the box it is
+/// listed by (its box and its box when last sent, the world's: what the grid of the sun's
+/// shadows lists, `store::SunGrid`), and for a body's first part its body's (round its parts')
+/// with how many parts the body has and the last frame any moved (its low corner and the count,
+/// 0 for any other instance; its high corner and the frame). A part of a body's box is its kind's
 /// matter's and the reach of its join round it (`JOIN_REACH`): what a join reads of its parts is
 /// in their boxes. Any other's is its part of the store's space.
-pub const PLACE_WORDS: u32 = 24
+pub const PLACE_WORDS: u32 = 32
+
+/// The texels of an instance in a field's texture of them (`Baked::places`), four words each.
+pub const PLACE_TEXELS: u32 = 8
+/// The rows of a layer of that texture: an instance a row, in layers.
+pub const PLACE_ROWS: u32 = 2048
+
+/// The bit of an entry of a grid of things (`NearGrid`, `store::SunGrid`) that says it is a body,
+/// listed once for its parts (its first part's number with the bit: `PLACE_WORDS`); and the most
+/// parts a body has.
+pub const JOINED_BIT: u32 = 0x80000000
+pub const JOINED_MOST: u32 = 32
 
 /// How far a part of a body reaches the joined surface, in its join's widths (`std::field::smin`
 /// is a part's distance where another's is a width more, and a join lowers the least distance
@@ -121,6 +136,9 @@ pub const NEAR_WORDS: u32 = NEAR_MOST + 2
 /// listed first; a point is in more than this many boxes nowhere in the game's worlds: a joint of
 /// a body is in its parts' boxes, a few at a time).
 pub const HELD: u32 = 8
+/// The turns a walk of a cell of the grid of near things takes at the most (`Baked::holders`): a
+/// turn opens an entry or tests a part of a body listed in it.
+pub const NEAR_TURNS: u32 = 48
 
 /// A grid of near things: its low corner, its cell (m), its cells each way, and how far matter
 /// is inside any instance's box at the least (each instance's `slack`'s least): a point outside
@@ -210,6 +228,17 @@ pub fn placing_of(places: [u32], i: u32) -> Placing {
 /// Instance `i`'s body and how wide its parts are joined (`PLACE_WORDS`), from a store's list.
 pub fn joined_of(places: [u32], i: u32) -> (u32, f32) {
     (places[i * PLACE_WORDS + 11], bitcast_f32(places[i * PLACE_WORDS + 15]))
+}
+
+/// Instance `i`'s body's box in the world and its parts (`PLACE_WORDS`: 0 parts unless `i` is a
+/// body's first part), from a store's list of instances.
+pub fn joined_box_of(places: [u32], i: u32) -> (vec3, vec3, u32) {
+    let o = i * PLACE_WORDS + 24
+    (
+        vec3(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2])),
+        vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6])),
+        places[o + 3],
+    )
 }
 
 /// Instance `i`'s box in the world, from a store's list of instances.
@@ -342,15 +371,20 @@ impl StateHash for Baked {
 }
 
 impl Baked {
+    /// Texel `x` of instance `i`'s (`PLACE_TEXELS`, its row `i`'s place in the texture's
+    /// `PLACE_ROWS` rows a layer).
+    fn place_texel(self, x: u32, i: u32) -> vec4 {
+        self.places.load(x: x, y: i % PLACE_ROWS, z: i / PLACE_ROWS)
+    }
+
     /// Instance `i`.
     fn placing(self, i: u32) -> Placing {
-        let t = self.places
-        let at = t.load(x: 1, y: i, z: 0)
+        let at = self.place_texel(1, i)
         Placing {
-            turn: Quat { v: t.load(x: 0, y: i, z: 0) },
+            turn: Quat { v: self.place_texel(0, i) },
             at: at.xyz,
-            lo: t.load(x: 2, y: i, z: 0).xyz,
-            hi: t.load(x: 3, y: i, z: 0).xyz,
+            lo: self.place_texel(2, i).xyz,
+            hi: self.place_texel(3, i).xyz,
             kind: u32(at.w),
         }
     }
@@ -365,17 +399,52 @@ impl Baked {
         var g = vec4u(NO_CELL)
         var held: u32 = 0
         let n = min(self.near_word(c), NEAR_MOST)
-        for j in 0..NEAR_MOST {
-            if j < n {
-                let i = self.near_word(c + 2 + j)
-                let lo = self.places.load(x: 4, y: i, z: 0)
-                let hi = self.places.load(x: 5, y: i, z: 0).xyz
-                let e = box_beyond(lo.xyz, hi, p)
-                if e > 0.0 {
-                    f = min(f, max(e, lo.w))
+        // (A body listed, `JOINED_BIT`: each of its parts, where its box round them holds `p`. A
+        // walk of the cell's entries and those parts, a turn each, `NEAR_TURNS` at the most.)
+        var turns: u32 = 0
+        for j in 0..n {
+            let e = self.near_word(c + 2 + j)
+            // (A turn to open it, and one a part to test.)
+            turns += 1
+            if e & JOINED_BIT != 0 {
+                let first = e & (JOINED_BIT - 1)
+                let bl = self.place_texel(6, first)
+                let eb = box_beyond(bl.xyz, self.place_texel(7, first).xyz, p)
+                if eb > 0.0 {
+                    f = min(f, max(eb, self.place_texel(4, first).w))
+                } else {
+                    turns += u32(bl.w)
+                }
+            } else {
+                turns += 1
+            }
+        }
+        var j: u32 = 0
+        var first: u32 = 0
+        var m: u32 = 0
+        var parts: u32 = 0
+        for _t in 0..min(turns, NEAR_TURNS) {
+            if m < parts {
+                let i = first + m
+                m += 1
+                let lo = self.place_texel(4, i)
+                let hi = self.place_texel(5, i).xyz
+                let b = box_beyond(lo.xyz, hi, p)
+                if b > 0.0 {
+                    f = min(f, max(b, lo.w))
                 } else if held < HELD {
                     if held == 0 { h.x = i } else if held == 1 { h.y = i } else if held == 2 { h.z = i } else if held == 3 { h.w = i } else if held == 4 { g.x = i } else if held == 5 { g.y = i } else if held == 6 { g.z = i } else { g.w = i }
                     held += 1
+                }
+            } else if j < n {
+                let e = self.near_word(c + 2 + j)
+                j += 1
+                first = e & (JOINED_BIT - 1)
+                m = 0
+                parts = 1
+                if e & JOINED_BIT != 0 {
+                    let bl = self.place_texel(6, first)
+                    parts = if box_beyond(bl.xyz, self.place_texel(7, first).xyz, p) > 0.0 { 0 } else { u32(bl.w) }
                 }
             }
         }
@@ -385,26 +454,18 @@ impl Baked {
     /// Instance `i`'s body (its first part's number) and how wide its parts are joined (0 for
     /// none).
     fn joined(self, i: u32) -> (u32, f32) {
-        (u32(self.places.load(x: 2, y: i, z: 0).w), self.places.load(x: 3, y: i, z: 0).w)
+        (u32(self.place_texel(2, i).w), self.place_texel(3, i).w)
     }
 
-    /// The first instance listed where `p` is whose box in the world holds it, or `NO_CELL`.
+    /// The first instance listed where `p` is whose box in the world holds it (a body's first
+    /// part that does), or `NO_CELL`.
     fn first_holder(self, p: vec3) -> u32 {
         let c = self.grid.at(p)
-        var h = NO_CELL
-        if c != NO_CELL {
-            let n = min(self.near_word(c), NEAR_MOST)
-            for j in 0..NEAR_MOST {
-                if h == NO_CELL && j < n {
-                    let i = self.near_word(c + 2 + j)
-                    let (lo, hi) = self.box_of(i)
-                    if box_beyond(lo, hi, p) <= 0.0 {
-                        h = i
-                    }
-                }
-            }
+        if c == NO_CELL {
+            return NO_CELL
         }
-        h
+        var f: f32 = 1.0e30
+        self.holders(c, p, mut f).0.x
     }
 
     /// Word `w` of the grid of near things.
@@ -415,7 +476,7 @@ impl Baked {
 
     /// Instance `i`'s box in the world.
     fn box_of(self, i: u32) -> (vec3, vec3) {
-        (self.places.load(x: 4, y: i, z: 0).xyz, self.places.load(x: 5, y: i, z: 0).xyz)
+        (self.place_texel(4, i).xyz, self.place_texel(5, i).xyz)
     }
 
     /// The cell word of kind `kind`'s tree at the store's point `q` (`survey_cell`, from the
