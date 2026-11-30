@@ -3,7 +3,8 @@
 Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is built, with three
 items open (its section). Phase 3 is done (2026-11-30), with two items open (its section). Phase 4
 is done (2026-11-30). Phase 5 is built, with two items open (its section). Phase 6 is done
-(2026-11-30), with one item open (its section). Phase 7 is begun (its section).
+(2026-11-30), with one item open (its section). Phase 7 is done (2026-11-30), with two items open
+(its section).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -302,49 +303,24 @@ This does not yet hold:
 
 ### Phase 7: the things that stay fields
 
-Goal: the engine draws each thing of the game.
-
-1. Make the list of the things that change fully each frame: the bolt, the sand in the air, the
-   pulse of the ward, a flame. Each stays a field.
-2. Draw them with the marcher after the boxes. Compare depth with the boxes.
-3. Let them make and get shadows. A ray to a light asks the bricks and these fields.
-4. Hold the work of each such field to a budget in the compiler. A field above it is a compiler
-   error with the part that causes it.
-5. Build the pass of the media. It uses the depth of the frame.
-6. Build the solver of the grains on the GPU and draw the grains. The contract of a swarm
-   (`matter::swarm`) is there. Its solver went with the removed engine.
-7. Make a height field a kind. Its samples are bricks, as for each other kind.
-8. Draw the scene of the parry fully: the bolt, the sand, the glass that hangs and breaks.
-
-Done when: the scene of the parry holds 33.3 ms, each scene of the game is complete, and the
-gate passes.
-
-Steps 1 to 4 are built (2026-11-30). The things that stay fields today: the bolt
-(`world::parry::bolt`), the branch of glass and its pieces as they hang and fall, the ward's
-halo and tether, the braziers' flames, the spell's orb, the glass barrage, and SCENE 15's ball;
-the sand in the air and the sea are not drawn yet (steps 5 to 7). A field's work is held to its
-stated budget by the compiler (`@budget(work: n)`, E0710, naming the calls that do most of it),
-no more than `matter::verify::FIELD_WORK_MOST` (`tools/layers` rule 7). A frame of still things beside things that stay fields
-(`march::sight::Sight::draw_beside`) draws the store's boxes, then marches the eye's rays through
-the fields alone, each no farther than the surface the boxes drew at its pixel. The rays toward
-the sun go through the store and, apart, through the fields; the light takes the less of the two.
-SCENE 9 takes 10.6 ms a frame where 68, SCENE 16 12.7.
-
-Steps 5 and 7 are built (2026-11-30). A medium (`matter::medium::Medium`: the arena's mist, the
-parry's veil of sand) is taken along each eye's ray as the light of its pixel is worked out
-(`march::march`'s `through_medium`): the light it takes away, what it scatters of the sun (as
-much as reaches it through the medium) and of the sky, and what it gives off, a step each 0.75 m
-of the ray in the medium's bound. A height (`matter::height::Height`) is a thing as a field
-(`HeightField`): its matter below its surface, over its region. The arena's sea is drawn. A
-world's things each keep their bound (`matter::world::All`), and a ray toward the sun beside a
-store is marched only within the things' boxes.
+Done on 2026-11-30. A frame of still things beside things that stay fields
+(`march::sight::Sight::draw_beside`) draws the store's boxes and a swarm's grains
+(`march::grains`: moved on the GPU against the store's samples, drawn as spheres), then marches
+the eye's rays through the fields alone, each no farther than the surface drawn first. The rays
+toward the sun go through the store and, apart, through the fields' boxes; the light takes the
+less of the two, and a medium along each eye's ray (`through_medium`). A height is a thing as a
+field (`matter::height::HeightField`). A field's work is held to its budget by the compiler
+(`@budget`, E0710). The parry (SCENE 16) holds 12.7 ms a frame with its bolt, its veil of sand,
+its branch of glass and its pieces; the arena (SCENE 10) draws its mist, its sea and its 16,384
+grains.
 
 These do not yet hold:
 
-- What of the sun matter hides from a step of a medium is not asked: a mist in a shadow is lit.
-- SCENE 10 takes 51 ms a frame. Its sea's rays toward the low sun (8 degrees up) run over the
-  swells about 50 steps each (the marcher's sun 20 ms, the sea's share 14). A height's ray toward
-  the sun asked of its height alone is the next method.
+- SCENE 10 takes 36.6 ms a frame: the rays toward the low sun from its sea and through its
+  fields (the store's 4.8 ms, the marcher's 7.6). A height's ray toward the sun asked of its
+  height alone is the next method.
+- What of the sun matter hides from a step of a medium is not asked: a mist in a shadow is lit
+  (phase 10).
 
 ### Phase 8: substances at the fineness of a pixel
 

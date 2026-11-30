@@ -503,7 +503,22 @@ fn sun_round<M: Field<Substance>>(
     }
     let fp = footprint(v) * at.w
     let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * (fp * w.steep())
-    let end = min(min(w.span(o, way).y, FAR), most)
+    var end = min(min(w.span(o, way).y, FAR), most)
+    // (Within the world's things alone, `again` 4: no farther than it leaves the last box it
+    // enters.)
+    if again == 4 {
+        var last: f32 = 0.0
+        for k in 0..min(n_spheres / 2, SPHERES_MOST / 2) {
+            let t0 = (spheres[2 * k].xyz - o) / way
+            let t1 = (spheres[2 * k + 1].xyz - o) / way
+            let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
+            let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
+            if t_in <= t_out {
+                last = max(last, t_out)
+            }
+        }
+        end = min(end, last)
+    }
     var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
     if begun == 0 && again == 3 {
         // Carried on from where another draw of the sun's rays left it (`MarchSight::sun_span`:
@@ -527,7 +542,7 @@ fn sun_round<M: Field<Substance>>(
                 first = min(first, t_in)
             }
         }
-        if first >= 2.0 * FAR {
+        if first >= 2.0 * FAR || first >= end {
             return state(end + 1.0, 0, MISSED, false, end, 1.0)
         }
         s = state(first, 0, MARCHING, false, first, 1.0)

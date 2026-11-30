@@ -1,0 +1,241 @@
+// The grains of a swarm (`matter::swarm::Swarm`): each grain a small sphere, moved on the GPU a
+// step a frame by the swarm's force, its drag, and its contacts with the still world (the store's
+// samples: their distance and their slope), and drawn as a sphere into a frame's first surfaces,
+// beside the store's boxes (`Grains::drawn`), what it is made of the swarm's at the grain.
+
+use march::baked::Baked
+use march::proof::{discard_proven, prove_grain_missed}
+use matter::substance::Substance
+use matter::swarm::{GrainSeed, Swarm}
+use picture::eye::View
+use std::gpu::{
+    ClipPosition, Compare, Cull, Depth, DepthTexture, DrawArgs, Flat, GlobalId, GpuBuffer, InstanceIndex,
+    Rgba16Float, Rgba32Float, Slots, Targets4, Texture, VertexIndex, WithDepthBehind, begin_pass4_with_depth,
+    buffer, dispatch, draw, label,
+}
+
+/// The grains a swarm has at the most.
+pub const GRAINS_MOST: u32 = 65536
+
+/// The depth of a frame's nearest place, as the store's boxes write it (`store::NEAR`).
+const NEAR: f32 = 0.001
+
+/// A grain as it is: where it is and how wide (m), how it moves and how old it is (s, under 0
+/// while it waits to be thrown), how long it lasts, its own number in 0 to 1 (`h`, what the swarm
+/// tells its grains apart by) and whether it is in the air (1) or gone (0).
+pub struct GrainState: Copy + GpuData {
+    pub at: vec4,
+    pub way: vec4,
+    pub life: vec4,
+}
+
+/// A number in 0 to 1 that grain `i` is known by (a hash of it).
+fn grain_h(i: u32) -> f32 {
+    var x = i.wrapping_mul(747796405).wrapping_add(2891336453)
+    x = ((x >> ((x >> 28) + 4)) ^ x).wrapping_mul(277803737)
+    x = (x >> 22) ^ x
+    f32(x & 16777215) / 16777216.0
+}
+
+/// Grain `i` as its swarm first throws it: waiting its delay, then where its seed puts it.
+fn seeded<SW: Swarm>(swarm: SW, i: u32) -> GrainState {
+    let s: GrainSeed = swarm.seed_at(i)
+    GrainState {
+        at: vec4(s.pos, s.radius),
+        way: vec4(s.vel, -swarm.seed_delay(i)),
+        life: vec4(s.life, grain_h(i), if s.life > 0.0 { 1.0 } else { 0.0 }, 0.0),
+    }
+}
+
+/// Each grain a step of `dt` s on (`id.x` a grain of `n`): afresh from its seed (`seed`), or from
+/// `prev`; into `next`. A grain waiting to be thrown waits; one past its life is thrown again
+/// (where the swarm loops) or gone. In the air, the swarm's force and its drag move it; where it
+/// meets the still world (`world`: the distance there under its radius) it is put back on the
+/// surface along its slope, what moves it into the surface is turned back by the swarm's
+/// restitution and what moves it along kept by its friction.
+@compute(64)
+fn grains_stepped<SW: Swarm>(swarm: SW, world: Baked, dt: f32, n: u32, seed: u32, prev: [GrainState], next: mut Slots<GrainState>, id: GlobalId) {
+    if id.x >= n {
+        return
+    }
+    var g = if seed != 0 { seeded(swarm, id.x) } else { prev[id.x] }
+    var age = g.way.w + dt
+    if age >= 0.0 && g.life.z > 0.0 {
+        if age > g.life.x {
+            if swarm.looping() {
+                let s = seeded(swarm, id.x)
+                g = GrainState { at: s.at, way: vec4(s.way.xyz, 0.0), life: s.life }
+                age = 0.0
+            } else {
+                g.life.z = 0.0
+            }
+        }
+        if g.life.z > 0.0 {
+            var pos = g.at.xyz
+            var vel = g.way.xyz
+            let f = swarm.force_at(pos, vel, age, g.life.y)
+            vel = (vel + f * dt) * exp(-swarm.drag() * dt)
+            pos += vel * dt
+            let r = g.at.w
+            let d = world.distance(pos)
+            if d < r {
+                let gr = world.gradient(pos)
+                if dot(gr, gr) > 1.0e-12 {
+                    let nrm = normalize(gr)
+                    pos += nrm * (r - d)
+                    let vn = dot(vel, nrm)
+                    if vn < 0.0 {
+                        let along = vel - nrm * vn
+                        vel = along * swarm.friction() - nrm * (vn * swarm.restitution())
+                    }
+                }
+            }
+            g.at = vec4(pos, r)
+            g.way = vec4(vel, age)
+        }
+    } else {
+        g.way.w = age
+    }
+    next[id] = g
+}
+
+/// A box's 12 triangles, outward and counter-clockwise, as corners `k = x | (y << 1) | (z << 2)`.
+const CORNERS: [u32; 36] = [
+    0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6,
+    7, 2, 7, 3,
+]
+
+/// What a grain's box hands its pixels: the grain.
+struct GrainVary: Copy {
+    clip: ClipPosition,
+    grain: Flat<u32>,
+}
+
+/// A point of the world in the eye's clip space (its depth reversed: `NEAR` over how far along
+/// the eye's way it is), as the store's boxes are drawn.
+fn clip_of(v: View, wp: vec3) -> ClipPosition {
+    let rel = wp - v.at
+    let x = dot(rel, v.right)
+    let y = dot(rel, v.up)
+    let z = dot(rel, v.forward)
+    let aspect = v.size.y / max(v.size.x, 1.0)
+    let jx = 2.0 * v.jitter.x / max(v.size.x, 1.0)
+    let jy = 2.0 * v.jitter.y / max(v.size.y, 1.0)
+    ClipPosition { position: vec4(x * v.focal * aspect - z * jx, y * v.focal + z * jy, NEAR, z) }
+}
+
+/// A vertex of grain `ii`'s box (36 a box): nothing where the grain is not in the air; with the
+/// eye in the box, every face at the near plane.
+@vertex
+fn grain_vs(grains: [GrainState], v: View, vi: VertexIndex, ii: InstanceIndex) -> GrainVary {
+    let g = grains[ii.index]
+    let c = CORNERS[vi.index]
+    let r = g.at.w
+    let lo = g.at.xyz - vec3(r)
+    let wp = lo + vec3(f32(c & 1), f32((c >> 1) & 1), f32((c >> 2) & 1)) * (2.0 * r)
+    var clip = clip_of(v, wp)
+    if g.life.z <= 0.0 || g.way.w < 0.0 {
+        clip.position = vec4(0.0, 0.0, 0.0, 1.0)
+    } else if length(v.at - g.at.xyz) < 1.733 * r + 2.0 * NEAR {
+        clip.position.z = clip.position.w
+    }
+    GrainVary { clip: clip, grain: Flat { value: ii.index } }
+}
+
+/// A pixel of a grain's box: where its ray meets the grain's sphere (none where it misses it),
+/// facing out of it, made of what the swarm says the grain is made of there; as the store's boxes
+/// are drawn (`Picture::place` and the substances' three targets), and its depth.
+@fragment
+fn grain_fs<SW: Swarm>(vary: GrainVary, swarm: SW, grains: [GrainState], v: View, pixel: std::gpu::FragCoord) -> WithDepthBehind<Targets4<vec4, vec4, vec4, vec4>> {
+    let g = grains[vary.grain.value]
+    let d = v.ray(pixel.position.xy)
+    let oc = v.at - g.at.xyz
+    let b = dot(oc, d)
+    let h = b * b - (dot(oc, oc) - g.at.w * g.at.w)
+    match prove_grain_missed(h >= 0.0 && -b + sqrt(max(h, 0.0)) > 0.0) {
+        Some(proof) => discard_proven(proof),
+        None => {},
+    }
+    let t = max(-b - sqrt(h), 0.0)
+    let p = v.at + d * t
+    let n = normalize(p - g.at.xyz)
+    let s: Substance = swarm.substance_at(g.at.xyz, g.way.xyz, g.way.w, g.life.y)
+    WithDepthBehind {
+        color: Targets4 {
+            first: vec4(n, t),
+            second: vec4(s.albedo, s.roughness),
+            third: vec4(s.emits, s.metallic),
+            fourth: vec4(s.ior, s.transmission, s.subsurface, s.coat),
+        },
+        depth: NEAR / max(t * dot(d, v.forward), NEAR),
+    }
+}
+
+/// A swarm's grains on the GPU, by turns in one buffer and the other, how many, the swarm's
+/// epoch they were thrown at, and whether they are.
+pub struct Grains {
+    a: GpuBuffer<GrainState>,
+    b: GpuBuffer<GrainState>,
+    into_a: bool,
+    n: u32,
+    epoch: u32,
+    thrown: bool,
+}
+
+pub fn grains() -> Grains {
+    Grains { a: buffer(1), b: buffer(1), into_a: true, n: 0, epoch: 0, thrown: false }
+}
+
+impl Grains {
+    /// `swarm`'s grains moved on a frame: thrown afresh where its epoch changed (and moved on its
+    /// warming steps), else a step of its own (`Swarm::step_dt`), meeting the still world
+    /// `world` (the store's samples).
+    pub fn stepped<SW: Swarm>(mut self, swarm: SW, world: Baked) {
+        if !SW::ACTIVE {
+            return
+        }
+        let n = min(swarm.count(), GRAINS_MOST)
+        if n == 0 {
+            return
+        }
+        label("grains_step")
+        var steps: u32 = 1
+        var seed: u32 = 0
+        if !self.thrown || swarm.epoch() != self.epoch || n != self.n {
+            if self.a.len() < n {
+                self.a = buffer(n)
+                self.b = buffer(n)
+            }
+            self.thrown = true
+            self.epoch = swarm.epoch()
+            self.n = n
+            seed = 1
+            steps = 1 + min(swarm.prewarm_steps(), 60)
+        }
+        for k in 0..steps {
+            if self.into_a {
+                dispatch(grains_stepped.bind(swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: if k == 0 { seed } else { 0 }, prev: self.b.items(), next: mut self.a), over: n)
+            } else {
+                dispatch(grains_stepped.bind(swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: if k == 0 { seed } else { 0 }, prev: self.a.items(), next: mut self.b), over: n)
+            }
+            self.into_a = !self.into_a
+        }
+    }
+
+    /// The grains in the air drawn through `v` into a frame's first surfaces (`place` and the
+    /// substances' three, as the store's boxes drew them), against `depth` (the boxes').
+    pub fn drawn<SW: Swarm>(self, swarm: SW, v: View, place: mut Texture<Rgba32Float>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, depth: mut DepthTexture) {
+        if !SW::ACTIVE || !self.thrown {
+            return
+        }
+        label("grains_drawn")
+        let pass = begin_pass4_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut depth, clear: vec4(0.0), keep: true, clear_depth: 0.0)
+        // (The last written: `into_a` names the one written next.)
+        if self.into_a {
+            draw(pass, grain_vs.bind(grains: self.b.items(), v: v), grain_fs.bind(swarm: swarm, grains: self.b.items(), v: v), vertices: 36, instances: self.n, cull: Cull::None, depth: Depth { compare: Compare::Greater, write: true })
+        } else {
+            draw(pass, grain_vs.bind(grains: self.a.items(), v: v), grain_fs.bind(swarm: swarm, grains: self.a.items(), v: v), vertices: 36, instances: self.n, cull: Cull::None, depth: Depth { compare: Compare::Greater, write: true })
+        }
+        pass.end()
+    }
+}
