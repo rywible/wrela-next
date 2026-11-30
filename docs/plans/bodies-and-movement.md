@@ -437,6 +437,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `k3` (L4): karate long: its 1,026 training clips alone (164 test held out), k2a's end (64.7%), 3000 updates, done | 11.29 |
 | 2026-11-30 | `c1` (L4): a accad specialist: its training clips alone (its test clips held out), w2's 1474 updates, 1500 updates, done | 5.85 |
 | 2026-11-30 | `y1` (L4): a 100style specialist: its training clips alone (its test clips held out), w2's 1474 updates, 1500 updates, done | 6.12 |
+| 2026-11-30 | `s1` (L4): one net (1024,512,256) taught by w2, k3 (karate) and y1 (100STYLE) on the whole import, DAgger, 800 steps, done | 3.09 |
 
 #### A new machine
 
@@ -1233,6 +1234,20 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   updates): its training clips 81.9, 88.0, 88.5, 90.6, 90.9, 91.4, 91.5%, its test clips 62.2,
   66.7, 71.1, 71.1, 71.1, 76.7, 73.3% (75.6% at its end). `s1`: one net (1024, 512, 256) taught by
   `w2`, `k3` (karate) and `y1` (100STYLE) on the whole import.
+  `s1` (800 steps, 3.09 units): 86.6, 88.1, 88.4, 88.6% of the training clips and 80.2, 82.8,
+  83.3, 82.8% of the test clips at 200 to 800 (`w2` 76.1 and 64.8%; each source's teacher together
+  about 89%); at 800 100STYLE 91.9 and 71.1%, ACCAD 58 and 62%, CeTI 94.1 and 90.9%, karate 76
+  and 76%, the multi-activity set 83.3 and 90.5%, pushes 99.6 and 100%.
+- The target by kind (2026-11-30, the owner's decision; `Done when` below): 95% of each set for
+  the kinds a caster needs, high kicks trained on and reported but not gating. 100STYLE, the
+  multi-activity set, CeTI and pushes together are at 95.2% of their training clips and 88.4% of
+  their test clips under `s1`; 100STYLE's test clips (71.1%) the largest gap, ACCAD's runs
+  likely the other. `s1` played over the whole import, each clip's result, splits ACCAD and
+  karate by kind before more training.
+- Deferred: a hip whose abduction grows as it bends (athletes about 37 degrees with the leg
+  straight and 65 with the hip bent, de Ste Croix 2020, against the body's one 39). No hip
+  joint is among the joints most often at their ends in any source; it serves the high kicks,
+  now out of the target.
   into the joint's numbers, not a bent trunk; the pushes, so pinned, are followed 100%.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
@@ -1356,8 +1371,15 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
 
 ### Done when
 
-- The tracker follows not less than 95% of the clips, test clips included, to the end with no
-  fall (first value).
+- The tracker follows not less than 95% of the training clips and 95% of the test clips to the
+  end with no fall, each kind of movement a caster needs on its own: walking and its styles
+  (100STYLE), running (ACCAD's runs among them), turning, standing and stances, push recovery,
+  everyday tasks (CeTI, the multi-activity set), and the hands' techniques and strikes (karate's
+  `S01`, ACCAD's strikes). High kicks (karate's `S02` to `S05`, ACCAD's kicks) are trained on and
+  reported, and they do not gate the phase. (The owner's decision, 2026-11-30. It was 95% of all
+  clips, a first value: the caster needs no head-high kick, and such a kick needs more hip than
+  the body has, the average adult's 39 degrees of abduction with no more for a bent hip, where
+  karate's athletes roll the pelvis 42 to 67 degrees over the stance leg.)
 - The mean distance of a segment from its place in the capture is not more than 50 mm (first
   value).
 - The simulator and the engine agree on each mass to 0.1%. (Done: 0.00000%.)
