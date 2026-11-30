@@ -27,6 +27,7 @@ use std::gpu::{
     Texture3dHandle, buffer, copy_texture, dispatch, kernel_work, label, limits, read, texture, texture3d, write,
 }
 use std::hash::{Hasher, StateHash}
+use std::quat::Quat
 use std::io::{Pending, print}
 
 /// The nested grids.
@@ -65,6 +66,107 @@ pub fn is_flat(s: u32) -> bool {
 /// is flat by its distances alone). Such a brick's key is another key than the same box's as an
 /// eye sees it.
 pub const BARE_BIT: u32 = 0x20000000
+
+/// With `FLAT_BIT`, the bit that says nothing is in the brick (`store::store_take`): no surface
+/// is nearer any point of it than half its side. Its plane has no slope: that distance.
+pub const VOID_BIT: u32 = 0x40000
+
+pub fn is_void(s: u32) -> bool {
+    s & FLAT_BIT != 0 && s & VOID_BIT != 0
+}
+
+/// The instances a store holds at the most, an instance's words in its list of them (its
+/// turn's four; then `at`, `lo` and `hi`, each three and one unused; then the low and high
+/// corners of its box in the world, the same), and the instances a point is asked of at the
+/// most (`HELD`: where more hold it, the dense grids say too).
+pub const PLACED: u32 = 16
+pub const PLACE_WORDS: u32 = 24
+pub const HELD: u32 = 3
+
+/// An instance: a part of the store's own space (`lo` to `hi`: a kind's box and a brick's reach
+/// round it) placed in the world. A kind's bricks are baked once, where the kind is in the
+/// store's space, and are in the world wherever an instance puts them: the store's point `q` is
+/// the world's `turn` of `q`, moved by `at`.
+pub struct Placing: Copy {
+    pub turn: Quat,
+    pub at: vec3,
+    pub lo: vec3,
+    pub hi: vec3,
+}
+
+impl Placing {
+    /// The store's point that the world's `p` is, and the world's that the store's `q` is.
+    pub fn to_store(self, p: vec3) -> vec3 {
+        self.turn.inverse().rotate(p - self.at)
+    }
+
+    pub fn to_world(self, q: vec3) -> vec3 {
+        self.turn.rotate(q) + self.at
+    }
+
+    /// The store's way that the world's `d` is, and the world's that the store's is.
+    pub fn way_to_store(self, d: vec3) -> vec3 {
+        self.turn.inverse().rotate(d)
+    }
+
+    pub fn way_to_world(self, d: vec3) -> vec3 {
+        self.turn.rotate(d)
+    }
+
+    /// Whether the store's point `q` is in its part of the store's space.
+    pub fn holds(self, q: vec3) -> bool {
+        q.x >= self.lo.x && q.y >= self.lo.y && q.z >= self.lo.z && q.x <= self.hi.x && q.y <= self.hi.y && q.z <= self.hi.z
+    }
+}
+
+/// Instance `i` of a store's list `places`.
+pub fn placing_of(places: [u32], i: u32) -> Placing {
+    let o = i * PLACE_WORDS
+    Placing {
+        turn: Quat { v: vec4(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2]), bitcast_f32(places[o + 3])) },
+        at: vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6])),
+        lo: vec3(bitcast_f32(places[o + 8]), bitcast_f32(places[o + 9]), bitcast_f32(places[o + 10])),
+        hi: vec3(bitcast_f32(places[o + 12]), bitcast_f32(places[o + 13]), bitcast_f32(places[o + 14])),
+    }
+}
+
+/// The instances whose boxes in the world hold `p` (a box along the world's axes round the
+/// instance's part of the store's space as placed: a point outside it is not the instance's,
+/// at two reads), `HELD` at the most (`PLACED` for none), and 1 where more do.
+pub fn holders_of(places: [u32], count: u32, p: vec3) -> vec4u {
+    var h = vec4u(PLACED, PLACED, PLACED, 0)
+    for i in 0..PLACED {
+        if i < count {
+            let o = i * PLACE_WORDS + 16
+            let lo = vec3(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2]))
+            let hi = vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6]))
+            if p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z {
+                if h.x == PLACED {
+                    h.x = i
+                } else if h.y == PLACED {
+                    h.y = i
+                } else if h.z == PLACED {
+                    h.z = i
+                } else {
+                    h.w = 1
+                }
+            }
+        }
+    }
+    h
+}
+
+/// The box along the axes round the box `lo` to `hi` turned by `turn`: its low and high corners.
+pub fn box_turned(turn: Quat, lo: vec3, hi: vec3) -> (vec3, vec3) {
+    var a = vec3(1.0e30)
+    var b = vec3(-1.0e30)
+    for c in 0..8 {
+        let q = turn.rotate(vec3(if c & 1 == 0 { lo.x } else { hi.x }, if c & 2 == 0 { lo.y } else { hi.y }, if c & 4 == 0 { lo.z } else { hi.z }))
+        a = min(a, q)
+        b = max(b, q)
+    }
+    (a, b)
+}
 
 /// The first word of an index's entry whose brick has gone: not free (a bucket's entries are
 /// taken from its first that is free or gone, so a free one ends the bucket and a search stops
@@ -290,6 +392,11 @@ pub struct Baked: Copy + GpuData {
     pub ax: u32,
     pub ay: u32,
     pub mask: u32,
+    /// The store's instances (`Placing`: a texel each of an instance's four parts, a row an
+    /// instance) and how many: a point of the world is asked of the store through each that
+    /// holds it.
+    pub places: Texture3dHandle<Rgba32Float>,
+    pub count: u32,
 }
 
 impl Eq for Baked {
@@ -409,6 +516,59 @@ impl Baked {
 }
 
 impl Baked {
+    /// Instance `i` of the store's.
+    fn placing(self, i: u32) -> Placing {
+        let t = self.places
+        Placing {
+            turn: Quat { v: t.load(x: 0, y: i, z: 0) },
+            at: t.load(x: 1, y: i, z: 0).xyz,
+            lo: t.load(x: 2, y: i, z: 0).xyz,
+            hi: t.load(x: 3, y: i, z: 0).xyz,
+        }
+    }
+
+    /// The instances whose boxes in the world hold `p` (`holders_of`, from the texture).
+    fn holders(self, p: vec3) -> vec4u {
+        let t = self.places
+        var h = vec4u(PLACED, PLACED, PLACED, 0)
+        for i in 0..PLACED {
+            if i < self.count {
+                let lo = t.load(x: 4, y: i, z: 0)
+                let hi = t.load(x: 5, y: i, z: 0)
+                if p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z {
+                    if h.x == PLACED {
+                        h.x = i
+                    } else if h.y == PLACED {
+                        h.y = i
+                    } else if h.z == PLACED {
+                        h.z = i
+                    } else {
+                        h.w = 1
+                    }
+                }
+            }
+        }
+        h
+    }
+
+    /// How far the store's point `q` is from the surface of the finest brick with samples that
+    /// holds it, from level `want` up, in that brick's voxels; 1.0e30 where none does.
+    fn near(self, q: vec3, want: u32) -> f32 {
+        var a: f32 = 1.0e30
+        for step in 0..SPARSE {
+            let k = want + step
+            if a > 1.0e29 && k < SPARSE {
+                let c = brick_at(q, self.origin, self.fine, k)
+                let slot = self.found(k, c)
+                if is_real(slot) {
+                    let v = self.fine * f32(1 << k)
+                    a = abs(self.brick_far(slot, self.within(q, k, c), v)) / v
+                }
+            }
+        }
+        a
+    }
+
     /// What the index holds for the brick of level `k` at `c` (`brick_at`): its slot, a flat
     /// brick's plane's place with `FLAT_BIT`, or `NO_SLOT`.
     fn found(self, k: u32, c: vec3u) -> u32 {
@@ -526,12 +686,12 @@ impl Baked {
         a
     }
 
-    /// The store's distance at `p` from the levels coarser than the one asked (`want`), where a
-    /// brick that holds `p` is there: the finest such. `dd` (the dense grids' there) where none
-    /// is, or `p` is farther from a surface than a brick reaches. (The levels are searched by
+    /// The store's distance at its point `q` (the world's `p`) from the levels coarser than the
+    /// one asked (`want`), where a brick that holds `q` is there: the finest such. `dd` (the
+    /// dense grids' at `p`) where none is, or `p` is farther from a surface than a brick reaches. (The levels are searched by
     /// the index alone, and one brick is read after: a brick read at each level was written out
     /// a level at a time, and every ray near a surface paid for all of them.)
-    fn coarser(self, p: vec3, want: u32, dd: f32) -> f32 {
+    fn coarser(self, q: vec3, p: vec3, want: u32, dd: f32) -> f32 {
         // Well clear of every surface by the dense grids' own distance: that, less what lies
         // between its samples at the most, and no search.
         let vd = self.voxel_of(self.level(p))
@@ -542,7 +702,7 @@ impl Baked {
         let clear = dd - vd
         let diag = 1.7321 * f32(BRICK) * self.fine
         // (A level's brick's place is the finest level's, halved a level at a time.)
-        let c0 = brick_at(p, self.origin, self.fine, 0)
+        let c0 = brick_at(q, self.origin, self.fine, 0)
         var slot = NO_SLOT
         var at: u32 = 0
         for step in 1..SPARSE {
@@ -558,7 +718,7 @@ impl Baked {
         if slot == NO_SLOT {
             return dd
         }
-        self.brick_far(slot, self.within(p, at, vec3u(c0.x >> at, c0.y >> at, c0.z >> at)), self.fine * f32(1 << at))
+        self.brick_far(slot, self.within(q, at, vec3u(c0.x >> at, c0.y >> at, c0.z >> at)), self.fine * f32(1 << at))
     }
 }
 
@@ -586,28 +746,57 @@ impl Surface for Baked {
         if l >= f32(SPARSE) {
             return self.dense(p)
         }
-        // The level asked first: where its brick is there, nothing else is read but, near the
-        // surface, the next coarser to blend toward.
+        // Through each instance that holds the point, the nearest of what they say. The level
+        // asked first: where its brick is there, nothing else is read but, near the surface,
+        // the next coarser to blend toward; else the finest coarser brick's, or the dense
+        // grids'. An instance that says nothing is in its brick there says no more.
         let want = u32(max(floor(l), 0.0))
-        let c = brick_at(p, self.origin, self.fine, want)
-        let slot = self.found(want, c)
-        if is_real(slot) {
-            let a = self.brick_far(slot, self.within(p, want, c), self.fine * f32(1 << want))
-            let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
-            if fr > 0.0 && abs(a) < 2.0 * self.fine * f32(2 << want) {
-                if want + 1 < SPARSE {
-                    let c2 = brick_at(p, self.origin, self.fine, want + 1)
-                    let s2 = self.found(want + 1, c2)
-                    if is_real(s2) {
-                        return mix(a, self.brick_far(s2, self.within(p, want + 1, c2), self.fine * f32(2 << want)), fr)
+        let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
+        var f: f32 = 1.0e30
+        var dd: f32 = 0.0
+        var have = false
+        let h = self.holders(p)
+        if h.w != 0 {
+            dd = self.dense(p)
+            have = true
+            f = dd
+        }
+        for j in 0..HELD {
+            let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
+            if i < PLACED {
+                let pl = self.placing(i)
+                let q = pl.to_store(p)
+                if pl.holds(q) {
+                    let c = brick_at(q, self.origin, self.fine, want)
+                    let slot = self.found(want, c)
+                    if is_real(slot) {
+                        var a = self.brick_far(slot, self.within(q, want, c), self.fine * f32(1 << want))
+                        if fr > 0.0 && abs(a) < 2.0 * self.fine * f32(2 << want) {
+                            if want + 1 < SPARSE {
+                                let c2 = brick_at(q, self.origin, self.fine, want + 1)
+                                let s2 = self.found(want + 1, c2)
+                                if is_real(s2) {
+                                    a = mix(a, self.brick_far(s2, self.within(q, want + 1, c2), self.fine * f32(2 << want)), fr)
+                                }
+                            } else {
+                                a = mix(a, self.dense(p), fr)
+                            }
+                        }
+                        f = min(f, a)
+                    } else if !is_void(slot) {
+                        if !have {
+                            dd = self.dense(p)
+                            have = true
+                        }
+                        f = min(f, self.coarser(q, p, want, dd))
                     }
-                } else {
-                    return mix(a, self.dense(p), fr)
                 }
             }
-            return a
         }
-        self.coarser(p, want, self.dense(p))
+        if f > 1.0e29 {
+            return self.dense(p)
+        }
+        f
     }
 
     /// Its distance: a read, cheaper than a bound's test.
@@ -652,25 +841,63 @@ impl Field<Substance> for Baked {
             if l < f32(SPARSE) {
                 let want = u32(max(floor(l), 0.0))
                 let fr = if self.lod == 2 { clamp(l - f32(want), 0.0, 1.0) } else { 0.0 }
+                // The instance whose surface `p` is on: the one that holds it, or of those that
+                // do, the one whose bricks say its surface is nearest (within two voxels: else
+                // none says, and the dense grids do).
+                var q = p
+                var holders: u32 = 0
+                let h = self.holders(p)
+                for j in 0..HELD {
+                    let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
+                    if i < PLACED {
+                        let pl = self.placing(i)
+                        let qi = pl.to_store(p)
+                        if pl.holds(qi) {
+                            if holders == 0 {
+                                q = qi
+                            }
+                            holders += 1
+                        }
+                    }
+                }
+                if holders > 1 {
+                    var best: f32 = 2.0
+                    holders = 0
+                    for j in 0..HELD {
+                        let i = if j == 0 { h.x } else if j == 1 { h.y } else { h.z }
+                        if i < PLACED {
+                            let pl = self.placing(i)
+                            let qi = pl.to_store(p)
+                            if pl.holds(qi) {
+                                let a = self.near(qi, want)
+                                if a < best {
+                                    best = a
+                                    q = qi
+                                    holders = 1
+                                }
+                            }
+                        }
+                    }
+                }
                 var got = false
                 var flat = false
                 var out = lambertless()
                 for step in 0..SPARSE {
                     let k = want + step
-                    if !got && k < SPARSE {
-                        let c = brick_at(p, self.origin, self.fine, k)
+                    if holders > 0 && !got && k < SPARSE {
+                        let c = brick_at(q, self.origin, self.fine, k)
                         let slot = self.found(k, c)
                         if is_flat(slot) {
                             flat = true
                         } else if is_real(slot) {
                             got = true
-                            let a = self.brick_stuff(slot, self.within(p, k, c))
+                            let a = self.brick_stuff(slot, self.within(q, k, c))
                             if step == 0 && !flat && fr > 0.0 {
                                 if k + 1 < SPARSE {
-                                    let c2 = brick_at(p, self.origin, self.fine, k + 1)
+                                    let c2 = brick_at(q, self.origin, self.fine, k + 1)
                                     let s2 = self.found(k + 1, c2)
                                     if is_real(s2) {
-                                        out = a.blend(self.brick_stuff(s2, self.within(p, k + 1, c2)), fr)
+                                        out = a.blend(self.brick_stuff(s2, self.within(q, k + 1, c2)), fr)
                                     } else {
                                         out = a
                                     }
@@ -689,12 +916,83 @@ impl Field<Substance> for Baked {
                 return self.stuff(p, self.level(p))
             }
         }
+        self.dense_stuff(p)
+    }
+}
+
+impl Baked {
+    /// What the dense grids hold at `p` (`level_at`), two grids' blended as their distances
+    /// are.
+    fn dense_stuff(self, p: vec3) -> Substance {
         let (k, fr) = self.level_at(p)
         let a = self.stuff(p, k)
         if fr > 0.0 && k + 1 < LEVELS {
             return a.blend(self.stuff(p, k + 1), fr)
         }
         a
+    }
+
+    /// Its dense grids alone, as a field with none of the store's reads in it.
+    pub fn alone(self) -> Dense {
+        Dense { b: self }
+    }
+}
+
+/// A baked field's dense grids alone (`Baked::alone`): what a pass that asks nothing of the
+/// store marches. (A kernel is held to what its field's code may cost at the most, so a field
+/// with the store's reads in it is marched as if it made them.)
+pub struct Dense: Copy + GpuData {
+    b: Baked,
+}
+
+impl Eq for Dense {
+    fn eq(self, other: Dense) -> bool {
+        self.b.version == other.b.version
+    }
+}
+
+impl StateHash for Dense {
+    fn state_hash(self, h: mut Hasher) {
+        h.write_u32(self.b.version)
+    }
+}
+
+impl Surface for Dense {
+    fn distance(self, p: vec3) -> f32 {
+        self.b.dense(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.b.dense(p)
+    }
+
+    /// Its distance's slope over a voxel of the grid there.
+    fn gradient(self, p: vec3) -> vec3 {
+        let h = 0.5 * self.b.voxel_of(self.b.level(p))
+        vec3(
+            self.b.dense(p + vec3(h, 0.0, 0.0)) - self.b.dense(p - vec3(h, 0.0, 0.0)),
+            self.b.dense(p + vec3(0.0, h, 0.0)) - self.b.dense(p - vec3(0.0, h, 0.0)),
+            self.b.dense(p + vec3(0.0, 0.0, h)) - self.b.dense(p - vec3(0.0, 0.0, h)),
+        ) / (2.0 * h)
+    }
+
+    fn sample(self, p: vec3) -> (f32, vec3) {
+        (self.distance(p), self.gradient(p))
+    }
+
+    fn bound(self) -> Bound {
+        Bound { centre: self.b.held.xyz, radius: self.b.held.w, slope: 1.0 }
+    }
+
+    /// As `Baked`'s: stated, not proven.
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Field<Substance> for Dense {
+    fn channels(self, p: vec3) -> Substance {
+        self.b.dense_stuff(p)
     }
 }
 
@@ -896,6 +1194,7 @@ pub struct Bake {
     judged_px: f32,
     /// What a field with no store names as its store's textures (nothing reads them).
     no_index: Texture3d<Rg32Uint>,
+    no_places: Texture3d<Rgba32Float>,
     no_atlas: Texture3d<R16Float>,
     no_stuff: Texture3d<Rgba16Float>,
     /// The last frame's picture and the counts of what changed since (`changed`).
@@ -947,6 +1246,7 @@ pub fn bake(side: u32) -> Bake {
         reads: Vec::new(),
         judged_px: 0.0,
         no_index: texture3d(width: 1, height: 1, depth: 1),
+        no_places: texture3d(width: 1, height: 1, depth: 1),
         no_atlas: texture3d(width: 1, height: 1, depth: 1),
         no_stuff: texture3d(width: 1, height: 1, depth: 1),
         last: texture(width: 1, height: 1),
@@ -1146,6 +1446,8 @@ impl Bake {
             ax: 1,
             ay: 1,
             mask: 0,
+            places: self.no_places.to_handle(),
+            count: 0,
         }
     }
 

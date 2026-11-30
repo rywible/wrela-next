@@ -981,6 +981,51 @@ grids answers for the tile where it is all lit or all dark).
   pixels more than one level coarse: 110, 57 and 31 frames where 108, 59 and 38; at the tour's
   frame 90, 8.3%, 0.28% and 0.28% of the pixels.
 
+- **Kinds, each in its own part of the store's space, placed by instances** (phase B's first
+  part; `Store::kind`, `Store::place`, `baked::Placing`). A kind's bricks are baked once, where
+  the kind is in the store's space, and are in the world wherever an instance puts them (a turn
+  and a move). Every reader asks a world's point of the store through the instances whose boxes
+  hold it, three at the most: what the frame saw (`store_seen`), the boxes (a box is drawn once
+  for each instance that holds its brick, its ray marched in the store's space), the sun's rays
+  (the instances a ray crosses are found once before its steps, the three it enters first), and
+  the marcher's read (`Baked::distance`, `channels`). A brick with nothing in it is kept as
+  that (`VOID_BIT`: no surface nearer than half its side), so an instance whose surface a point
+  is not on says so at one read. The dense grids alone are a field of their own
+  (`Baked::alone`): a kernel is held to what its field's code may cost at the most, and a pass
+  that asks nothing of the store was marched as if it did. With no kinds the store's space is
+  the world's and there is one instance.
+- **Measured** (M4, 1280 x 832, SCENE 13 from 0.7 m, the judge over every pixel; before
+  instances: 0 holes, hits over half a pixel off 1.22%, facing 1.17 degrees, colours over
+  8/255 apart 8.92%, passes 13.2 ms):
+
+  | | Holes, extras | Hits over half a pixel off | Facing off, mean | Colours over 8/255 | Passes |
+  |---|---|---|---|---|---|
+  | No kinds, one instance | 0, 0 | 1.14% | 1.16 degrees | 8.90% | 14.3 ms |
+  | Floor, wall, desk, book each a kind (`KINDS` 1, `KIND_TURN` 0) | 0, 0 | 0.94% | 1.15 | 9.54% | 15.7 |
+  | The same, the desk's own frame turned 0.6 rad about an axis off every world axis and turned back where placed | 0, 0 | 0.92% | 1.58 | 9.52% | 16.8 |
+
+  A turned lattice holds the surface (hits) and loses facing at creases: 1.58 degrees where
+  1.15, over 15 degrees off 3.7% of pixels where 2.6%. The colours' 0.6% between one instance
+  and four kinds was looked at in the pictures: a false shadow that was a fault is gone (a ray
+  that crossed more than three instances' boxes anywhere was the dense grids' at every step),
+  and what is left is the samples' phase and the shadows' edges a pixel apart; it is not
+  separated further.
+- **A kind drawn twice is baked once.** Two desks in view, the second turned 0.9 rad and moved
+  (`KINDS` 2 against 3, the same world with no kinds): 54,871 bricks taken where 66,172, the
+  pictures 5.4% of pixels over 8/255 apart (1.1% over 32/255). Not half: the floor and wall are
+  most of the bricks, and the second desk is seen from another side and distance.
+- **What instances cost, and what is left.** The passes with no kinds are 14.3 ms where 13.2
+  (the sun's rays 5.2 where 4.5, the boxes 6.16 where 5.84), and with four kinds 15.7. The
+  tour's span at 1,024 bricks a frame: 19.70 ms with no kinds where 18.40, 22.15 with four
+  kinds; its longest late run 110 and 122 frames. Tried on the way: a loop over all 16
+  instances in each read (the marcher's passes 1.9 ms where 0.24: its work is sized by a
+  kernel's worst case), the eye and turn handed from a box's vertex to its pixels (the boxes
+  6.99 ms: what a vertex hands on is kept for every vertex), a part reaching 0.25 m round its
+  box (16.4 ms: most points asked of two instances). Left: instances found through the grid of
+  near things (16 at the most now, by a loop); a body's bones as kinds, which need the dense
+  grids' part done for each kind (the dense grids are the world's, so an instance cannot move
+  yet); SCENE 14 from kinds; the frame's time back under what it was.
+
 Tried after the list was first written, and not kept: **a ray telling the field how near the
 surface is** (a `Surface::distance_near` given the ray's last distance and step, so a read asks
 the one level whose brick is that wide, and one coarser, in place of the search). Predicted:

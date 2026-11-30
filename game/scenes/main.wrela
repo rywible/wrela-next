@@ -47,7 +47,7 @@ use engine::mesh::rings::{COARSE_BATCHES, COARSE_ROWS, COARSE_ROW_WORDS}
 use engine::picture::screen::show
 use engine::matter::edits::{WorldEdits, edit_capsule_sub, edit_sphere_sub, edited, world_edits}
 use engine::mesh::draw::{MeshSight, MeshWorld, mesh_sight}
-use engine::march::baked::{Bake, bake}
+use engine::march::baked::{Bake, bake, box_turned}
 use engine::march::store::{Store, store}
 use engine::march::march::{MarchSight, march_sight}
 use engine::picture::eye::Eye
@@ -155,6 +155,17 @@ pub const STORE_SUN: u32 = 0
 /// With `STORE_BOXES` and `STORE_SUN` 0: how far along a ray toward the sun the store's field is
 /// asked (m; 0: all the way): past it the dense grids alone are.
 pub const STORE_SUN_NEAR: f32 = 0.0
+/// With `STORE`, in SCENE 13: its things as kinds (`Store::kind`). 0: none, the store's space is
+/// the world's. 1: the floor, the wall, the desk and the book are each a kind with its own part of
+/// the store's space, and the desk's own frame is turned `KIND_TURN` (radians, about an axis off
+/// every one of the world's) from where it stands: its bricks are baked turned, and drawn
+/// turned back. 2: as 1, with a second desk (`SECOND_AT` from the first, turned `SECOND_TURN`
+/// about the upright) in the world, and no brick baked for it. 3: that world with no kinds, the
+/// two desks' bricks each baked.
+pub const KINDS: u32 = 0
+pub const KIND_TURN: f32 = 0.6
+pub const SECOND_AT = vec3(-1.9, 0.0, 0.9)
+pub const SECOND_TURN: f32 = 0.9
 pub const BAKED_SWEEP_FRAMES: u32 = 0
 pub const BAKED_SWEEP_FROM: f32 = 1.0
 pub const BAKED_SWEEP_TO: f32 = 4.0
@@ -291,6 +302,15 @@ const BOOK_TURN: f32 = 0.35
 /// The showcase's eyes: the room's, 2.9 m off, the whole table in view; the carving's, 60 cm from
 /// the frieze's front corner, a little below the top, the frieze, a leg's vase and the rosette in
 /// view; the book's, 60 cm above and before its nearer brass corner.
+/// SCENE 13's floor's box and its wall's (the wall and its skirting), and an eye that sees its
+/// desk and a second beside it (`KINDS`).
+const TABLE_LO = vec3(-0.62, 0.0, -0.39)
+const TABLE_HI = vec3(0.62, 0.78, 0.39)
+const FLOOR_LO = vec3(-10.0, -0.5, -10.0)
+const FLOOR_HI = vec3(10.0, 0.0, 10.0)
+const WALL_LO = vec3(-9.0, 0.0, -WALL_FACE)
+const WALL_HI = vec3(9.0, 4.8, WALL_FACE + 0.028)
+const SECOND_EYE = Eye { at: vec3(0.6, 1.5, 4.4), toward: vec3(-0.9, 0.6, 1.8), wide: 0.6 }
 const ROOM_EYE = Eye { at: vec3(1.9, 1.5, 3.6), toward: vec3(0.0, 0.55, 1.4), wide: 0.6 }
 const CARVING_EYE = Eye { at: vec3(0.62, 0.6, 2.18), toward: vec3(0.12, 0.52, 1.69), wide: 0.6 }
 /// The stage's wall's face toward the table (z = its half thickness), and the gold set's eye.
@@ -754,7 +774,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             if !baked_ready(mut p, engine::matter::matter::matter(still.field()), arena_eye.toward) {
                 return
             }
-            let beside = one(p.bake.field())
+            let beside = one(p.bake.field().alone())
                 .and(one(arena_flames(t).union()))
                 .and(one(parry_arc(t)))
                 .and(one(ward_halo(t)))
@@ -888,7 +908,42 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let room = study_floor.union(study_wall).union(skirting)
         let study_sky = clear(vec3(0.54, 0.52, 0.66))
         let study_look = photo(EXPOSURE * 1.05)
+        if KINDS >= 2 {
+            // The world with a second desk, and its things as kinds: the second desk is the
+            // first's bricks again.
+            let second_turn = Quat::axis_angle(vec3(0.0, 1.0, 0.0), SECOND_TURN)
+            let second = table().rotate(second_turn).translate(TABLE_AT + SECOND_AT)
+            let world = one(room).and(one(desk)).and(one(book)).and(one(second))
+            let eye = if VIEW == 3 { tour_eye(if HOLD > 0 { min(p.frames, HOLD) } else { p.frames }) } else { SECOND_EYE }
+            if KINDS == 3 {
+                marched_with(mut p, world, world, study_sky, study_look, eye, width, height)
+                return
+            }
+            let turn = Quat::axis_angle(normalize(vec3(0.3, 1.0, 0.2)), KIND_TURN)
+            let own = table().rotate(turn)
+            let desk_held = engine::matter::matter::matter(own).held
+            let book_held = engine::matter::matter::matter(book).held
+            let (s_floor, s_wall, s_desk, s_book) = study_kinds(mut p, turn, desk_held, book_held)
+            let (desk_lo, desk_hi) = box_turned(turn, TABLE_LO, TABLE_HI)
+            p.store.place(4, s_desk, desk_lo, desk_hi, second_turn.mul(turn.inverse()), TABLE_AT + SECOND_AT)
+            let kinds = one(study_floor.translate(s_floor))
+                .and(one(study_wall.union(skirting).translate(s_wall)))
+                .and(one(own.translate(s_desk)))
+                .and(one(book.translate(s_book)))
+            marched_with(mut p, world, kinds, study_sky, study_look, eye, width, height)
+            return
+        }
         let world = one(room).and(one(desk)).and(one(book))
+        // (`KINDS` 1: the same world, its things kinds, the desk's own frame turned.)
+        let turn = Quat::axis_angle(normalize(vec3(0.3, 1.0, 0.2)), KIND_TURN)
+        let own = table().rotate(turn)
+        let (s_floor, s_wall, s_desk, s_book) = if KINDS == 1 {
+            study_kinds(mut p, turn, engine::matter::matter::matter(own).held, engine::matter::matter::matter(book).held)
+        } else { (vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0)) }
+        let kinds = one(study_floor.translate(s_floor))
+            .and(one(study_wall.union(skirting).translate(s_wall)))
+            .and(one(own.translate(s_desk)))
+            .and(one(book.translate(s_book)))
         let eye = if VIEW == 1 { CARVING_EYE } else if VIEW == 2 { BOOK_EYE } else if VIEW == 3 {
             tour_eye(if HOLD > 0 { min(p.frames, HOLD) } else { p.frames })
         } else if VIEW == 4 {
@@ -923,7 +978,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 let at_focus = log2(length(b0.focus - eye.at) * v.pixel() / b0.voxel)
                 let s = min(f32(p.frames) / f32(BAKED_SWEEP_FRAMES), 1.0)
                 let bias = BAKED_SWEEP_FROM + (BAKED_SWEEP_TO - BAKED_SWEEP_FROM) * s - at_focus
-                p.march.draw(one(p.bake.field_seen(eye.at, v.pixel(), BAKED_LOD, bias)), study_sky, study_look, eye, width, height)
+                p.march.draw(one(p.bake.field_seen(eye.at, v.pixel(), BAKED_LOD, bias).alone()), study_sky, study_look, eye, width, height)
                 if p.frames <= BAKED_SWEEP_FRAMES + 1 {
                     p.bake.changed(v, p.march.drawn.place, p.march.drawn.colour, b0.reach() * exp2(floor(BAKED_SWEEP_FROM)), p.frames)
                 }
@@ -946,10 +1001,14 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 } else {
                     p.march.draw(one(stored), study_sky, study_look, eye, width, height)
                 }
-                p.store.tend(m0, v0, STORE_BIAS, p.march.drawn.place, p.frames)
+                if KINDS == 1 {
+                    p.store.tend(engine::matter::matter::matter(kinds.field()), v0, STORE_BIAS, p.march.drawn.place, p.frames)
+                } else {
+                    p.store.tend(m0, v0, STORE_BIAS, p.march.drawn.place, p.frames)
+                }
                 p.store.said()
             } else {
-                p.march.draw(one(p.bake.field_seen(eye.at, v0.pixel(), BAKED_LOD, 0.0)), study_sky, study_look, eye, width, height)
+                p.march.draw(one(p.bake.field_seen(eye.at, v0.pixel(), BAKED_LOD, 0.0).alone()), study_sky, study_look, eye, width, height)
             }
             if p.frames + 2 >= judged_at && p.frames <= judged_at {
                 p.march2.draw(one(room).and(one(desk)).and(one(book)), study_sky, study_look, eye, width, height)
@@ -969,6 +1028,10 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             }
             p.bake.said_judged()
             p.march.show()
+            return
+        }
+        if KINDS == 1 && MARCH {
+            marched_with(mut p, world, kinds, study_sky, study_look, eye, width, height)
             return
         }
         framed(mut p, world, study_sky, study_look, eye, width, height, t)
@@ -1166,10 +1229,46 @@ fn marched_sight() -> MarchSight {
     m
 }
 
+/// SCENE 13's floor, wall, desk and book given to the store as kinds 0 to 3, and placed as
+/// instances 0 to 3: the desk's own frame is turned `turn` from where it stands (`desk_held`
+/// and `book_held` the spheres that hold the desk in its own frame and the book). What each
+/// kind's field is moved by to be in the store's space. (A kind's box is tight round it: a
+/// point is asked of every instance whose box holds it. The desk's is its own box, turned as
+/// its frame is.)
+fn study_kinds(p: mut Program, turn: Quat, desk_held: vec4, book_held: vec4) -> (vec3, vec3, vec3, vec3) {
+    let (desk_lo, desk_hi) = box_turned(turn, TABLE_LO, TABLE_HI)
+    let book_lo = book_held.xyz - vec3(book_held.w)
+    let book_hi = book_held.xyz + vec3(book_held.w)
+    let s_floor = p.store.kind(0, FLOOR_LO, FLOOR_HI)
+    let s_wall = p.store.kind(1, WALL_LO, WALL_HI)
+    let s_desk = p.store.kind(2, desk_lo, desk_hi)
+    let s_book = p.store.kind(3, book_lo, book_hi)
+    p.store.place(0, s_floor, FLOOR_LO, FLOOR_HI, Quat::identity(), vec3(0.0))
+    p.store.place(1, s_wall, WALL_LO, WALL_HI, Quat::identity(), vec3(0.0))
+    p.store.place(2, s_desk, desk_lo, desk_hi, turn.inverse(), TABLE_AT)
+    p.store.place(3, s_book, book_lo, book_hi, Quat::identity(), vec3(0.0))
+    (s_floor, s_wall, s_desk, s_book)
+}
+
 /// A frame of `world` through `eye` drawn by the marcher, its rays counted at `MARCH_COUNT`.
 fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     p: mut Program,
     world: W,
+    sky: S,
+    look: L,
+    eye: Eye,
+    width: u32,
+    height: u32,
+) {
+    marched_with(mut p, world, world, sky, look, eye, width, height)
+}
+
+/// `marched`, the store's bricks baked from `kinds`: the world's kinds, each in its own part of
+/// the store's space (`Store::kind`); the world itself where it has none.
+fn marched_with<W: engine::matter::world::World, K: engine::matter::world::World, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
+    p: mut Program,
+    world: W,
+    kinds: K,
     sky: S,
     look: L,
     eye: Eye,
@@ -1197,7 +1296,7 @@ fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engi
                 p.frames -= 1
                 p.march.draw(one(stored), sky, look, eye, width, height)
                 p.march.show()
-                p.store.tend(m, v, STORE_BIAS, p.march.drawn.place, 0)
+                p.store.tend(engine::matter::matter::matter(kinds.field()), v, STORE_BIAS, p.march.drawn.place, 0)
                 return
             }
             if STORE_BOXES {
@@ -1206,11 +1305,11 @@ fn marched<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engi
             } else {
                 marched_now(mut p, one(stored), sky, look, eye, width, height)
             }
-            p.store.tend(m, v, STORE_BIAS, p.march.drawn.place, p.frames)
+            p.store.tend(engine::matter::matter::matter(kinds.field()), v, STORE_BIAS, p.march.drawn.place, p.frames)
             p.store.said()
             return
         }
-        marched_now(mut p, one(p.bake.field()), sky, look, eye, width, height)
+        marched_now(mut p, one(p.bake.field().alone()), sky, look, eye, width, height)
         return
     }
     marched_now(mut p, world, sky, look, eye, width, height)
@@ -1233,7 +1332,7 @@ fn boxed_frame<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     p.store.boxed(v, STORE_BIAS, mut p.march.drawn.place)
     p.march.over(true)
     p.march.only(1)
-    p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+    p.march.draw(one(p.bake.field().alone()), sky, look, eye, width, height)
     p.march.over(false)
     p.march.only(2)
     if STORE_SUN == 2 {
@@ -1241,16 +1340,16 @@ fn boxed_frame<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
         p.store.sun_begun(v, star.way, tan(star.size), STORE_BIAS, p.march.drawn.place, mut p.march.sun_b, p.bake.field(), p.bake)
         p.march.sun_given()
         p.march.sun_span(1.0e9, true)
-        p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+        p.march.draw(one(p.bake.field().alone()), sky, look, eye, width, height)
         p.march.sun_span(1.0e9, false)
     } else if STORE_SUN == 1 {
-        p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+        p.march.draw(one(p.bake.field().alone()), sky, look, eye, width, height)
     } else if STORE_SUN_NEAR > 0.0 {
         // The store's field near the surface a ray leaves, the dense grids past that.
         p.march.sun_span(STORE_SUN_NEAR, false)
         p.march.draw(one(stored), sky, look, eye, width, height)
         p.march.sun_span(1.0e9, true)
-        p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+        p.march.draw(one(p.bake.field().alone()), sky, look, eye, width, height)
         p.march.sun_span(1.0e9, false)
     } else {
         p.march.draw(one(stored), sky, look, eye, width, height)
@@ -1309,9 +1408,9 @@ fn marched_crowd<W: engine::matter::world::World, P: Field<engine::matter::subst
             p.march.count()
         }
         if BAKED_MOVERS {
-            p.march.draw_crowd(one(p.bake.field()), crowd, sky, look, eye, width, height)
+            p.march.draw_crowd(one(p.bake.field().alone()), crowd, sky, look, eye, width, height)
         } else {
-            p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+            p.march.draw(one(p.bake.field().alone()), sky, look, eye, width, height)
         }
         p.march.show()
         return
