@@ -11,7 +11,7 @@
 // at one, and the contract says how fast each can change.
 
 use kit::materials::SILICA_GLASS
-use engine::matter::thermal::{chromaticity, in_gamut, luminance, planckian_locus, thermal_light}
+use engine::matter::thermal::{LIGHT_UNIT, chromaticity, luminance, planckian_locus, thermal_light}
 use arena::arena_courtyard
 use engine::matter::substance::Substance
 use engine::matter::contact::{Contact, contact}
@@ -152,11 +152,18 @@ impl Physical for Bolt {
     }
 }
 
+/// A stroke's channel's temperature (K), and its emissivity in the visible: a channel of
+/// ionised air a few centimetres through is far from black, and gives off about 6·10⁶ cd/m²
+/// (an estimate; a black body at its heat would give 10¹¹).
+const STROKE_K: f32 = 30000.0
+const STROKE_EMISSIVITY: f32 = 5.0e-5
+
 impl Field<Substance> for Bolt {
-    /// A stroke's channel is about 30,000 K: blue-white, and far brighter than anything it
-    /// lights.
+    /// A stroke's channel is about 30,000 K (its air ionised: the temperature its spectra give),
+    /// and so thin and clear that it gives off a small share of a black body's light at that
+    /// heat (`STROKE_EMISSIVITY`): blue-white, and far brighter than anything it lights.
     fn channels(self, _p: vec3) -> Substance {
-        emissive(vec3(0.82, 0.88, 1.0), vec3(150.0, 175.0, 260.0), roughness: 0.3)
+        Substance { kelvin: STROKE_K, emissivity: STROKE_EMISSIVITY, ..emissive(vec3(0.82, 0.88, 1.0), vec3(0.0), roughness: 0.3) }
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -340,8 +347,8 @@ pub struct GlassBranch: Copy + GpuData + Eq + StateHash {
     /// The spurs: each from a joint (`xyz`, `w` its radius there) to its tip (`xyz`, `w` its
     /// radius there).
     pub spurs: [vec4; 4],
-    /// Its emitted radiance (`xyz`), and how much of it is there (`w`: 1 whole, 0 none).
-    pub glow: vec4,
+    /// Its temperature (`x`, K), and how much of it is there (`w`: 1 whole, 0 none).
+    pub heat: vec4,
     /// The sand's region at the moment the bolt met it: its middle (`xyz`), and its reach.
     pub sand_at: vec4,
     pub sand_reach: vec4,
@@ -354,46 +361,42 @@ const FUSED_K: f32 = 1950.0
 const AIR_K: f32 = 290.0
 const COOLING: f32 = 0.9
 
-/// How bright the glass is in the picture when the stroke has just fused it: its luminance, in
-/// the picture's units (the light a sunlit face here gives, `sky`, is about 3): the picture states
-/// no physical unit yet, nor the glass its emissivity, so this one number stands for both.
-const FUSED_LUMINANCE: f32 = 18.6
+/// The glass's emissivity in the visible: fulgurite is silica fused round the sand's grains and
+/// the iron it held, dark and rough, and glows as a near-black body (an estimate: molten silicate
+/// glass's is 0.8 to 0.95 through the near infrared).
+const FUSED_EMISSIVITY: f32 = 0.85
 
-/// What the glass emits `age` s after the stroke fused it: the light of a surface at its
-/// temperature (`engine::matter::thermal::thermal_light`: Planck's spectrum as the eye sees it),
-/// the temperature falling to the air's (Newton's cooling). Just fused it is the orange-white of
-/// 1,950 K; it reddens and dims as it cools, as a body that hot does.
-fn glow(age: f32) -> vec3 {
-    let kelvin = AIR_K + (FUSED_K - AIR_K) * exp(-max(age, 0.0) / COOLING)
-    let fused = luminance(thermal_light(FUSED_K))
-    in_gamut(thermal_light(kelvin)) * (FUSED_LUMINANCE / fused)
+/// The glass's temperature `age` s after the stroke fused it (K): Newton's cooling, from 1,950 K
+/// to the air's. Just fused it gives off the orange-white of 1,950 K; it reddens and dims as it
+/// cools, as a body that hot does (`Substance::given_off`).
+fn fused_kelvin(age: f32) -> f32 {
+    AIR_K + (FUSED_K - AIR_K) * exp(-max(age, 0.0) / COOLING)
 }
 
-/// The glass's glow is a hot surface's light as it cools: the light it is made from on the
-/// Planckian locus (`planckian_locus`, Kim et al.'s, an independent reference) within 0.005 in
-/// (x, y) while it is hotter than 1,667 K, and the glow that light's luminance, brought into the
-/// picture's gamut (the shift said, not held: it is sRGB's, not the glass's).
+/// The glass's light is a hot surface's as it cools: its colour on the Planckian locus
+/// (`planckian_locus`, Kim et al.'s, an independent reference) within 0.005 in (x, y) while it is
+/// hotter than 1,667 K, brought into the picture's gamut (the shift said, not held: it is sRGB's,
+/// not the glass's), and its luminance its emissivity times a black body's within 1%.
 @test
 fn the_glass_glows_as_a_body_of_its_temperature() {
     var worst = 0.0
     var shift = 0.0
     var kept = 0.0
-    let scale = FUSED_LUMINANCE / luminance(thermal_light(FUSED_K))
     for i in 0..40 {
         let age = 0.01 * f32(i)
-        let kelvin = AIR_K + (FUSED_K - AIR_K) * exp(-age / COOLING)
+        let kelvin = fused_kelvin(age)
         if kelvin < 1667.0 {
             continue
         }
-        let light = thermal_light(kelvin) * scale
-        let g = glow(age)
+        let light = thermal_light(kelvin) * (FUSED_EMISSIVITY / LIGHT_UNIT)
+        let g = glass_branch(age, 1.0).channels(VEIL_AT).given_off()
         worst = max(worst, length(chromaticity(light) - planckian_locus(kelvin)))
         shift = max(shift, length(chromaticity(g) - chromaticity(light)))
         kept = max(kept, abs(luminance(g) / luminance(light) - 1.0))
     }
     std::io::print(f"the glass's glow: its light most off the Planckian locus {worst} in (x, y); brought into sRGB's gamut by at most {shift}, its luminance kept to {kept}")
     assert(worst < 0.005, f"the glow's light {worst} off a hot body's colour")
-    assert(kept < 1.0e-4, f"the glow's luminance moved {kept} into the gamut")
+    assert(kept < 0.01, f"the glow's luminance {kept} off its emissivity times a black body's")
 }
 
 /// The branch a bolt leaves: the bolt's path as it is at `PARRY_HIT`, the moment its leader met
@@ -422,7 +425,7 @@ pub fn glass_branch(age: f32, whole: f32) -> GlassBranch {
     GlassBranch {
         joints,
         spurs,
-        glow: vec4(glow(age), w),
+        heat: vec4(fused_kelvin(age), 0.0, 0.0, w),
         sand_at: vec4(sand.centre, 0.0),
         sand_reach: vec4(sand.reach, 0.0),
     }
@@ -443,7 +446,7 @@ impl Surface for GlassBranch {
         }
         // Only where the sand was. (None of it: a path of no width, kept out by a hair.)
         smax(d, ellipsoid_below(p, self.sand_at.xyz, self.sand_reach.xyz), 0.03) +
-            1.0e-4 * (1.0 - self.glow.w)
+            1.0e-4 * (1.0 - self.heat.w)
     }
 
     /// Round the veil: the glass is nowhere else. Past it the distance is the veil's, which
@@ -475,7 +478,7 @@ impl Field<Substance> for GlassBranch {
     /// Fulgurite: fused silica, greenish where the sand held iron, rough from the grains it took
     /// up, and glowing as hot as it still is.
     fn channels(self, _p: vec3) -> Substance {
-        Substance { emits: self.glow.xyz, ..glass(vec3(0.80, 0.93, 0.86), roughness: 0.12, ior: 1.46) }
+        Substance { kelvin: self.heat.x, emissivity: FUSED_EMISSIVITY, ..glass(vec3(0.80, 0.93, 0.86), roughness: 0.12, ior: 1.46) }
     }
 
     fn field_facts(self) -> FieldFacts {

@@ -64,6 +64,62 @@ pub fn thermal_light(kelvin: f32) -> vec3 {
     xyz_to_srgb(xyz * (683.0 * 5.0e-9))
 }
 
+/// The engine's unit of light: a radiance of 1 is this many cd/m² (and an irradiance of 1, a
+/// radiance of 1 over a steradian, this many lux). A clear noon's sun, about 100,000 lux, lays 3
+/// on a face square to it, and a clear sky's zenith, about 5,000 cd/m², is about 0.15: the units
+/// the skies have been stated in (`world::sky`), now named. (The luminance of daylight and of the
+/// clear sky: CIE 110-1994; the sun at noon on a clear day, 10⁵ lux.)
+pub const LIGHT_UNIT: f32 = 33000.0
+
+/// The temperatures the glow's table spans (K): below the least, a thing at the air's (its
+/// light under 10⁻⁷ of the unit); to the most, a stroke's channel. The table's entries are as
+/// many, a like share hotter each.
+pub const GLOW_COLDEST: f32 = 700.0
+const GLOW_HOTTEST: f32 = 40000.0
+const GLOW_ENTRIES: u32 = 128
+
+/// The glow's table: each entry the natural log of each channel of a black surface's light at
+/// its temperature (`thermal_light`, brought into the gamut), in the engine's unit, worked out
+/// when the program is built.
+const GLOW_TABLE: [vec3; 128] = glow_table()
+
+fn glow_table() -> [vec3; 128] {
+    var t: [vec3; 128] = [vec3(0.0); 128]
+    for i in 0..GLOW_ENTRIES {
+        let k = GLOW_COLDEST * pow(GLOW_HOTTEST / GLOW_COLDEST, f32(i) / f32(GLOW_ENTRIES - 1))
+        let c = in_gamut(thermal_light(k)) / LIGHT_UNIT
+        t[i] = vec3(log(max(c.x, 1.0e-30)), log(max(c.y, 1.0e-30)), log(max(c.z, 1.0e-30)))
+    }
+    t
+}
+
+/// A black surface's light at `kelvin` (radiance, the engine's units, in the picture's gamut):
+/// `thermal_light` read from its table, between entries by the log of each channel, so a
+/// shader asks it in a few reads. Nothing below the table's coldest.
+pub fn glow(kelvin: f32) -> vec3 {
+    if !(kelvin > GLOW_COLDEST) {
+        return vec3(0.0)
+    }
+    let u = clamp(log(kelvin / GLOW_COLDEST) / log(GLOW_HOTTEST / GLOW_COLDEST), 0.0, 1.0) * f32(GLOW_ENTRIES - 1)
+    let i = min(u32(u), GLOW_ENTRIES - 2)
+    let f = u - f32(i)
+    exp(mix(GLOW_TABLE[i], GLOW_TABLE[i + 1], vec3(f)))
+}
+
+/// The glow's table holds `thermal_light`: within 1% of its luminance from 900 K to 30,000 K, at
+/// temperatures between its entries.
+@test
+fn the_glow_s_table_is_planck_s() {
+    var worst = 0.0
+    for i in 0..40 {
+        let k = 900.0 * pow(30000.0 / 900.0, (f32(i) + 0.37) / 40.0)
+        let want = luminance(in_gamut(thermal_light(k))) / LIGHT_UNIT
+        worst = max(worst, abs(luminance(glow(k)) / want - 1.0))
+    }
+    std::io::print(f"the glow's table: most off thermal_light's luminance {worst}")
+    assert(worst < 0.01, f"the glow's table {worst} off thermal_light")
+}
+
 /// Linear sRGB `c` brought into sRGB's gamut, its luminance kept: moved toward the grey of its
 /// luminance just as far as makes no component negative, so its hue stays and its saturation is
 /// the most the picture holds. A hot thing below about 1,900 K is redder than sRGB's red–green

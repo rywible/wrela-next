@@ -1,0 +1,306 @@
+// The lights of a frame other than the sun: each thing that gives off light (`Substance::
+// given_off`: a flame, a stroke, glass still hot from it, a lamp's glow) is a light. The engine
+// finds them; the game says only what each thing is made of. A thing's light is summed over its
+// surface (`light_columns`, `light_summed`): its intensity, the mean over every way of what its
+// surface gives off toward it (radiance times area over four: a surface element gives `L dA
+// cos θ` toward a way it faces), where that light is from (its middle) and how far it spreads
+// round it (its radius). A light lays its intensity over the square of its distance on a face
+// square to it, as a ball of light does past its radius.
+//
+// Each light casts a cube of rays from its ball out through the store's samples (`light_depths`,
+// `baked::Baked`), each to the matter it meets; a surface sees a light where the light's rays
+// toward it passed it (`light_seen`: the four rays round its way, each its share), so the light
+// at the surface takes each light's shadow from its cube.
+
+use march::baked::Baked
+use matter::substance::Substance
+use matter::thermal::luminance
+use matter::world::Things
+use std::field::Physical
+use std::hash::StateHash
+use picture::eye::View
+use std::derive::Box3
+use std::field::{Bound, Field, Surface}
+use std::gpu::{GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d}
+
+/// The most lights a frame has.
+pub const LIGHTS_MOST: u32 = 16
+
+/// The cells of the grid a thing's light is summed over, along its box's longest side.
+pub const LIGHT_CELLS: u32 = 32
+
+/// A light: where its light is from (its middle, m), how far round it its light spreads (m), and
+/// its intensity (the engine's units of radiance times m²: what it lays on a face square to it
+/// at a metre, `thermal::LIGHT_UNIT` cd).
+pub struct Light: Copy + GpuData + Plain {
+    pub at: vec3,
+    pub radius: f32,
+    pub power: vec3,
+    pub spare: f32,
+}
+
+/// No light: it lays nothing.
+pub fn no_light() -> Light {
+    Light { at: vec3(0.0), radius: 1.0, power: vec3(0.0), spare: 0.0 }
+}
+
+/// The grid a thing's light is summed over: its box's low corner, its cell (m), its cells each
+/// way.
+pub struct LightGrid: Copy + GpuData {
+    pub lo: vec3,
+    pub cell: f32,
+    pub n: vec3u,
+    pub spare: u32,
+}
+
+/// The grid round the box of a thing whose bound is `b`: cubes, `LIGHT_CELLS` along its longest
+/// side.
+pub fn light_grid(b: Bound) -> LightGrid {
+    let r = vec3(b.radius)
+    let lo = b.centre - r
+    let cell = max(2.0 * b.radius / f32(LIGHT_CELLS), 1.0e-6)
+    LightGrid { lo, cell, n: vec3u(LIGHT_CELLS), spare: 0 }
+}
+
+/// The sums of column `id.x` of grid `g` over field `m` (into `light` and `moment`): over its cells the surface crosses (within half a cell of it, a slab a
+/// cell thick: its area there a cell's face, `A = n h²` over many), what the surface gives off
+/// times its area over four (`xyz`) and that light's luminance (`w`); and that luminance's first
+/// moments (`xyz`) and its moment about the grid's low corner squared (`w`).
+@compute(64)
+pub fn light_columns<M: Field<Substance>>(m: M, g: LightGrid, lit: mut Slots<vec4>, moments: mut Slots<vec4>, id: GlobalId) {
+    let cols = g.n.x * g.n.y
+    if id.x >= cols {
+        return
+    }
+    let ix = id.x % g.n.x
+    let iy = id.x / g.n.x
+    var light = vec4(0.0)
+    var moment = vec4(0.0)
+    let area = g.cell * g.cell * 0.25
+    for iz in 0..LIGHT_CELLS {
+        if iz < g.n.z {
+            let p = g.lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * g.cell
+            let d = m.distance(p)
+            if abs(d) < 0.5 * g.cell {
+                let l = m.channels(p).given_off() * area
+                let y = luminance(l)
+                let q = p - g.lo
+                light += vec4(l, y)
+                moment += vec4(q * y, dot(q, q) * y)
+            }
+        }
+    }
+    lit[id] = light
+    moments[id] = moment
+}
+
+/// A thing's light from its grid's column sums (`light_columns`, `cols` of them in `lit` and
+/// `moments`), into `one`: its intensity, its middle, and its radius (how far its light's luminance
+/// spreads round its middle, half a cell at the least).
+@compute(1)
+pub fn light_summed(g: LightGrid, cols: u32, lit: [vec4], moments: [vec4], one: mut Slots<Light>, id: GlobalId) {
+    var light = vec4(0.0)
+    var moment = vec4(0.0)
+    for c in 0..min(cols, LIGHT_CELLS * LIGHT_CELLS) {
+        light += lit[c]
+        moment += moments[c]
+    }
+    if !(light.w > 0.0) {
+        one[id] = no_light()
+        return
+    }
+    let mid = moment.xyz / light.w
+    let spread = sqrt(max(moment.w / light.w - dot(mid, mid), 0.0))
+    one[id] = Light { at: g.lo + mid, radius: max(spread, 0.5 * g.cell), power: light.xyz, spare: 0.0 }
+}
+
+/// The light `l` lays on a face at `p` square to it (irradiance), and the way to it (unit): its
+/// intensity over the square of its distance, its radius the least distance (within its ball,
+/// as at its edge).
+pub fn laid(l: Light, p: vec3) -> (vec3, vec3) {
+    let to = l.at - p
+    let d2 = max(dot(to, to), l.radius * l.radius)
+    (l.power / d2, to / max(length(to), 1.0e-9))
+}
+
+/// A light's cube of rays (`light_depths`): its six faces' rays each way, the steps a ray takes
+/// at the most, and how far it goes at the most (m).
+pub const FACE: u32 = 32
+const DEPTH_STEPS: u32 = 40
+const DEPTH_REACH: f32 = 80.0
+
+/// The way through texel (`u`, `v`, 0 to 1 across) of a cube's face `face` (+x, -x, +y, -y, +z,
+/// -z), unit.
+fn cube_way(face: u32, u: f32, v: f32) -> vec3 {
+    let a = 2.0 * u - 1.0
+    let b = 2.0 * v - 1.0
+    let w = if face == 0 { vec3(1.0, -b, -a) } else if face == 1 { vec3(-1.0, -b, a) } else if face == 2 { vec3(a, 1.0, b) } else if face == 3 { vec3(a, -1.0, -b) } else if face == 4 { vec3(a, -b, 1.0) } else { vec3(-a, -b, -1.0) }
+    normalize(w)
+}
+
+/// The face of a cube way `w` (unit) passes, and where on it (`cube_way` undone: 0 to 1 across).
+fn cube_texel(w: vec3) -> (u32, vec2) {
+    let m = abs(w)
+    if m.x >= m.y && m.x >= m.z {
+        if w.x > 0.0 { (0, vec2(-w.z / m.x, -w.y / m.x) * 0.5 + vec2(0.5)) } else { (1, vec2(w.z / m.x, -w.y / m.x) * 0.5 + vec2(0.5)) }
+    } else if m.y >= m.z {
+        if w.y > 0.0 { (2, vec2(w.x / m.y, w.z / m.y) * 0.5 + vec2(0.5)) } else { (3, vec2(w.x / m.y, -w.z / m.y) * 0.5 + vec2(0.5)) }
+    } else {
+        if w.z > 0.0 { (4, vec2(w.x / m.z, -w.y / m.z) * 0.5 + vec2(0.5)) } else { (5, vec2(-w.x / m.z, -w.y / m.z) * 0.5 + vec2(0.5)) }
+    }
+}
+
+/// Rays `first` to `first + count` of light `slot`'s cube (`id.x` from `first`: a face's rows,
+/// then its faces), each from the light's ball out along its way through the store's samples
+/// (`stored`) to the matter it meets: how far that is from the light's middle (m, `DEPTH_REACH`
+/// where it meets none), into `depth` (its face's texel, the light's layer). A ray stops within
+/// a hair of matter, its share of the way it has come.
+@compute(64)
+pub fn light_depths(stored: Baked, lights: [Light], slot: u32, first: u32, count: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
+    if id.x >= count {
+        return
+    }
+    let r = first + id.x
+    let face = r / (FACE * FACE)
+    let t = r % (FACE * FACE)
+    let x = t % FACE
+    let y = t / FACE
+    let l = lights[slot]
+    if !(luminance(l.power) > 0.0) {
+        return
+    }
+    let w = cube_way(face, (f32(x) + 0.5) / f32(FACE), (f32(y) + 0.5) / f32(FACE))
+    var at = l.radius
+    var met = false
+    for _i in 0..DEPTH_STEPS {
+        if !met && at < DEPTH_REACH {
+            let h = stored.distance(l.at + w * at)
+            if h < 0.002 * at + 0.002 {
+                met = true
+            } else {
+                at += h
+            }
+        }
+    }
+    depth.store_at(face * FACE + x, y, slot, if met { at } else { DEPTH_REACH })
+}
+
+/// How much of light `l` (`j` of the cubes in `depth`) a point `p` facing `n` sees: where its
+/// cube's rays toward the point met matter, against how far the point is, over the four texels
+/// round its way (their shares as the way falls between them), each a little short of the
+/// point (a texel's width there, and along its facing): 1 where the rays passed it.
+fn light_seen(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>) -> f32 {
+    let from = p - l.at
+    let far = length(from)
+    let (face, uv) = cube_texel(from / max(far, 1.0e-9))
+    let texel = 2.0 * far / f32(FACE)
+    let short = far - 1.5 * texel
+    let q = uv * f32(FACE) - vec2(0.5)
+    let c = floor(q)
+    let f = q - c
+    var seen = 0.0
+    for k in 0..4 {
+        let dx = k & 1
+        let dy = k >> 1
+        let tx = u32(clamp(c.x + f32(dx), 0.0, f32(FACE - 1)))
+        let ty = u32(clamp(c.y + f32(dy), 0.0, f32(FACE - 1)))
+        let met = depth.load(face * FACE + tx, ty, j)
+        let share = (if dx == 1 { f.x } else { 1.0 - f.x }) * (if dy == 1 { f.y } else { 1.0 - f.y })
+        if met >= short {
+            seen += share
+        }
+    }
+    seen
+}
+
+/// The light each of the frame's lights (`count` of `lights`, their cubes in `depth`) lays on a
+/// surface at `p` facing `n`, toward `to`, as substance `s` scatters it, as much of each as the
+/// surface sees (`light_seen`).
+pub fn lights_scattered(s: Substance, p: vec3, n: vec3, to: vec3, lights: [Light], count: u32, depth: Texture3d<R32Float>) -> vec3 {
+    var e = vec3(0.0)
+    for j in 0..LIGHTS_MOST {
+        if j < count {
+            let l = lights[j]
+            let (lit, w) = laid(l, p)
+            let facing = dot(n, w)
+            if facing > 0.0 && luminance(lit) > 0.0 {
+                e += s.scatters(n, w, to) * lit * (facing * light_seen(l, j, p + n * (0.002 * length(p - l.at)), n, depth))
+            }
+        }
+    }
+    e
+}
+
+/// A frame's lights: the list (`lights`, `LIGHTS_MOST`), how many are in it this frame, each
+/// one's cube of rays (`depth`, `light_depths`: a layer a light), and the buffers of a thing's
+/// grid's column sums.
+pub struct Lights {
+    pub lights: GpuBuffer<Light>,
+    pub count: u32,
+    pub depth: Texture3d<R32Float>,
+    lit: GpuBuffer<vec4>,
+    moments: GpuBuffer<vec4>,
+    one: GpuBuffer<Light>,
+}
+
+pub fn lights() -> Lights {
+    Lights { lights: buffer(LIGHTS_MOST), count: 0, depth: texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST), lit: buffer(LIGHT_CELLS * LIGHT_CELLS), moments: buffer(LIGHT_CELLS * LIGHT_CELLS), one: buffer(1) }
+}
+
+impl Lights {
+    /// Empties the list for a new frame.
+    pub fn begun(mut self) {
+        self.count = 0
+    }
+
+    /// Thing `field`'s light summed into the list (its next place, where it has one): its
+    /// surface's light where it gives off any (none where its bound is no ball: a thing that
+    /// fills the world is no light).
+    pub fn gathered<M: Field<Substance>>(mut self, field: M) {
+        let b = field.bound()
+        if self.count >= LIGHTS_MOST || !(b.radius > 0.0 && b.radius < 1.0e4) {
+            return
+        }
+        label("lights_gathered")
+        let g = light_grid(b)
+        let cols = g.n.x * g.n.y
+        dispatch(light_columns.bind(m: field, g: g, lit: mut self.lit, moments: mut self.moments), over: cols)
+        dispatch(light_summed.bind(g: g, cols: cols, lit: self.lit.items(), moments: self.moments.items(), one: mut self.one), over: 1)
+        copy(self.one.span(0, 1), self.lights.span_mut(self.count, 1))
+        self.count += 1
+    }
+
+    /// Each light's cube of rays cast through the store's samples (`stored`, `light_depths`), in
+    /// runs each a share of the GPU's step.
+    pub fn cast(mut self, stored: Baked) {
+        if self.count == 0 {
+            return
+        }
+        label("lights_cast")
+        let rays = 6 * FACE * FACE
+        let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), slot: 0, first: 0, count: 0, depth: mut self.depth))
+        let per = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)), 64, rays)
+        for j in 0..self.count {
+            var first: u32 = 0
+            while first < rays {
+                let c = min(per, rays - first)
+                dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), slot: j, first: first, count: c, depth: mut self.depth), over: c)
+                first += per
+            }
+        }
+    }
+}
+
+/// The share of the GPU's step (`limits().step_work`: about 50 ms) one run of a light's rays may
+/// be.
+const CAST_SHARE: f32 = 0.5
+
+/// A world's things handed in turn (`World::each`): each that may give off light (its field's
+/// facts say so, or say nothing) gathered (`Lights::gathered`).
+impl Things for Lights {
+    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
+        if field.field_facts().may_emit {
+            self.gathered(field)
+        }
+    }
+}

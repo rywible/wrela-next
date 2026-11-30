@@ -145,6 +145,7 @@ densities over each thing's inside for its mass, its centre and its inertia
 | Brick Industry Association, Technical Note 4 (2016), table 1 note b ([PDF](https://www.gobrick.com/media/file/4-introduction-to-energy-performance-of-brick-masonry.pdf)) | © BIA; facts only | `BRICK`: most fired clay brick 120 to 130 lb/ft³ (a value the note takes from the ASHRAE Handbook); the kit takes the middle, 2,002 kg/m³ |
 | NIST Chemistry WebBook (SRD 69), water by IAPWS-95 ([webbook.nist.gov](https://webbook.nist.gov/cgi/fluid.cgi)) | NIST database; the values are facts | `WATER`: 998.2 kg/m³ at 20 °C and one atmosphere |
 | NIST X-Ray Mass Attenuation Coefficients (SRD 126), tables 1 and 2 ([table 1](https://pml.nist.gov/PhysRefData/XrayMassCoef/tab1.html), [table 2](https://pml.nist.gov/PhysRefData/XrayMassCoef/tab2.html)) | NIST database; the values are facts | `IRON` (7,874 kg/m³), `GOLD` (19,320), and `FLESH` (ICRU-44 soft tissue, 1,060) |
+| Museum of Fine Arts, Boston, CAMEO, "Paraffin wax" (citing the *CRC Handbook of Chemistry and Physics*, 61st ed., 1980) and "Cotton" ([paraffin](https://cameo.mfa.org/wiki/Paraffin_wax), [cotton](https://cameo.mfa.org/wiki/Cotton)), read on 2026-11-30 | © MFA Boston; facts only | `PARAFFIN`: solid paraffin wax 0.896 to 0.925 g/cm³, the kit takes 900 kg/m³; `COTTON`: cotton fibre 1.54 to 1.56 g/cm³, the kit takes 1,550 kg/m³ (a candle's wick, `world::candle`) |
 
 ## Bodies and motion
 

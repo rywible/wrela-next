@@ -406,12 +406,20 @@ impl Physical for ArenaFlame {
     }
 }
 
+/// A brazier's flame: its soot's temperature where the fire is hottest, low in it, and at its
+/// tip (K; a wood fire's flame is 1,300 to 1,800 K), and its emissivity in the visible (a sooty
+/// flame a decimetre through: about half as bright as a black body at its heat).
+const FLAME_HOT_K: f32 = 1750.0
+const FLAME_TIP_K: f32 = 1350.0
+const FLAME_EMISSIVITY: f32 = 0.5
+
 impl Field<Substance> for ArenaFlame {
+    /// The flame gives off its soot's heat (`Substance::given_off`): hottest low in it, cooler to
+    /// its tip, its heat flickering by a few percent.
     fn channels(self, p: vec3) -> Substance {
         let h = clamp((p.y - self.centre.y) / 0.68, 0.0, 1.0)
-        let flicker = 0.90 + 0.14 * sin(self.time * 9.0 + self.phase)
-        let emit = mix(vec3(22.0, 9.5, 1.8), vec3(13.0, 3.2, 0.45), vec3(h)) * flicker
-        emissive(vec3(1.0, 0.72, 0.28), emit, roughness: 0.25)
+        let flicker = 1.0 + 0.025 * sin(self.time * 9.0 + self.phase)
+        Substance { kelvin: mix(FLAME_HOT_K, FLAME_TIP_K, h) * flicker, emissivity: FLAME_EMISSIVITY, ..emissive(vec3(1.0, 0.72, 0.28), vec3(0.0), roughness: 0.25) }
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -952,6 +960,21 @@ pub fn parry_sand_cloud(time: f32) -> ParrySandCloud {
     ParrySandCloud { time, pad0: 0.0, pad1: 0.0, pad2: 0.0 }
 }
 
+/// A spark of the sand the parry throws: struck at the heat of fused silica (K), cooling to the
+/// air's as a grain a millimetre round does (its time to lose all but a part in e of its heat, s,
+/// radiating and in moving air), a hotter or cooler grain by its own number `h`; and its
+/// emissivity in the visible.
+const SPARK_K: f32 = 2050.0
+const SPARK_AIR_K: f32 = 300.0
+const SPARK_COOLING: f32 = 0.35
+const SPARK_EMISSIVITY: f32 = 0.8
+
+/// A spark's temperature `age` s after the parry threw it (Newton's cooling, from its strike at
+/// 0.12 s; its own number `h` a tenth hotter or cooler).
+fn spark_kelvin(age: f32, h: f32) -> f32 {
+    SPARK_AIR_K + (SPARK_K * (0.9 + 0.2 * h) - SPARK_AIR_K) * exp(-max(age - 0.12, 0.0) / SPARK_COOLING)
+}
+
 impl Swarm for ParrySandCloud {
     fn count(self) -> u32 {
         16384
@@ -1035,12 +1058,11 @@ impl Swarm for ParrySandCloud {
         // Phase 2 (`0.12 .. 0.40 s`): Incandescent amber-gold transmutation sparks cooling into sand.
         if age < 0.40 {
             let f = clamp((age - 0.12) / 0.28, 0.0, 1.0)
-            let glow = (1.0 - f) * (1.0 - f)
-            let gold_emit = vec3(14.5, 6.8, 1.2) * glow * (0.55 + 0.70 * h)
             let col = mix(vec3(1.0, 0.80, 0.36), vec3(0.80, 0.64, 0.38), vec3(f))
             return Substance {
                 roughness: mix(0.20, 0.72, f),
-                emits: gold_emit,
+                kelvin: spark_kelvin(age, h),
+                emissivity: SPARK_EMISSIVITY,
                 metallic: mix(0.35, 0.0, f),
                 ior: 1.54,
                 subsurface: 0.12,
@@ -1049,12 +1071,10 @@ impl Swarm for ParrySandCloud {
         }
         // Phase 3 (`age >= 0.40 s`): Warm golden-ochre desert sand settling and bouncing on the basalt floor.
         let base = sand(mix(vec3(0.72, 0.56, 0.32), vec3(0.88, 0.72, 0.44), vec3(h)))
-        let ember = if h > 0.93 {
-            vec3(5.5, 2.4, 0.4) * exp(-(age - 0.40) * 1.9)
-        } else {
-            vec3(0.0)
+        if h > 0.93 {
+            return Substance { kelvin: spark_kelvin(age, h), emissivity: SPARK_EMISSIVITY, ..base }
         }
-        Substance { emits: ember, ..base }
+        base
     }
 }
 

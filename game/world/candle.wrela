@@ -1,0 +1,111 @@
+// A candle of paraffin wax standing in the brass candlestick's socket (`candlestick`: bored
+// 10.5 mm round from 200 mm up), its cotton wick charred at the top, and its flame: the cloud of
+// glowing soot over the wick, a teardrop about 8 mm round and 25 mm tall, swaying a little. The
+// flame is not matter; it gives off its soot's heat (`Substance::given_off`): soot near 1,650 K
+// where it is hottest in a candle's flame, the cloud thin enough to give off a third of a black
+// body's light. What the engine finds of its light (`engine::march::lights`) is held to a
+// candle's: about one candela, the unit's old definition (`a_candle_s_flame_is_a_candela`).
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::thermal::LIGHT_UNIT
+use engine::matter::verify::verify_field_soundness
+use kit::materials::{COTTON, PARAFFIN}
+use kit::shapes::craft::{Craft, lathe, pt}
+use kit::shapes::made::{Asset, Finish, Story}
+use std::field::{NotMatter, Of, RoundCone, Surface, With, round_cone}
+use std::hash::StateHash
+use std::units::mm
+
+/// Where the candle stands on the candlestick (its foot, m above the stick's foot), how tall it
+/// is, and its wick's top above the candle's foot.
+pub const CANDLE_FOOT: f32 = 0.200
+pub const CANDLE_TALL: f32 = 0.140
+pub const WICK_TOP: f32 = 0.151
+
+/// The flame's soot's temperature where it glows (K: a candle's luminous zone is 1,400 to
+/// 1,700 K, its hottest soot near the upper), and the soot cloud's emissivity in the visible.
+pub const FLAME_K: f32 = 1650.0
+pub const FLAME_EMISSIVITY: f32 = 0.3
+
+/// The flame's base and tip above the wick's top (m), and its radius there.
+const FLAME_BASE: f32 = 0.003
+const FLAME_TIP: f32 = 0.026
+const FLAME_WIDE: f32 = 0.0042
+const FLAME_POINT: f32 = 0.0006
+
+/// Paraffin wax's finish: a pale ivory, smooth, and light carried within it (a candle glows
+/// through its wax).
+struct Wax: Copy + GpuData + Eq + StateHash {
+    tint: vec3,
+}
+
+impl Finish for Wax {
+    fn at(self, _p: vec3, s: Story) -> Substance {
+        Substance { roughness: 0.38, ior: 1.43, subsurface: 0.75, ..lambert(self.tint * (0.96 + 0.04 * s.exposure)) }
+    }
+
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    fn may_micro(self) -> bool {
+        false
+    }
+}
+
+/// The candle's wax: a turned rod 10.5 mm round, its top cupped where it has burned.
+pub fn candle() -> Asset {
+    lathe(
+        [
+            pt(vec2(10.5mm, 0mm)),
+            pt(vec2(10.5mm, 140mm), bow: 0.5mm),
+            pt(vec2(8mm, 139mm), bow: -1mm),
+            pt(vec2(0mm, 136mm)),
+        ],
+    ).named_piece(0, "candle").made(of: PARAFFIN, finish: Wax { tint: vec3(0.86, 0.82, 0.70) })
+}
+
+pub type Wick = Of<With<RoundCone, Substance>>
+
+/// The wick: spun cotton 0.8 mm round, from within the wax to its top, charred black.
+pub fn wick() -> Wick {
+    round_cone(vec3(0.0, CANDLE_TALL - 0.008, 0.0), vec3(0.0, WICK_TOP, 0.0), r_top: 0.0007, r_bottom: 0.0008)
+        .with(lambert(vec3(0.03, 0.025, 0.02)))
+        .of(COTTON)
+}
+
+pub type Flame = NotMatter<With<RoundCone, Substance>>
+
+/// The flame `time` s in, over a wick whose top is at `at` (the world's): its glowing soot as a
+/// teardrop over the wick, its tip swaying (a few millimetres, a few times a second).
+pub fn flame(at: vec3, time: f32) -> Flame {
+    let sway = vec3(0.0012 * sin(time * 7.3) + 0.0006 * sin(time * 17.1), 0.0008 * sin(time * 11.7), 0.001 * cos(time * 5.9))
+    let soot = Substance { kelvin: FLAME_K, emissivity: FLAME_EMISSIVITY, roughness: 1.0, ..lambert(vec3(0.0)) }
+    round_cone(at + vec3(0.0, FLAME_BASE + FLAME_WIDE, 0.0), at + vec3(0.0, FLAME_TIP, 0.0) + sway, r_top: FLAME_POINT, r_bottom: FLAME_WIDE)
+        .with(soot)
+        .not_matter()
+}
+
+/// The flame's light as a candle's: its surface's light, summed as the engine sums a light's
+/// (its area over four times what it gives off), is a candela within a factor of two (the light
+/// of a candle, which the candela was named for). The area by the round cone's own form: its two
+/// caps' and its side's.
+@test
+fn a_candle_s_flame_is_a_candela() {
+    let f = flame(vec3(0.0), 0.0)
+    let l = Substance { kelvin: FLAME_K, emissivity: FLAME_EMISSIVITY, ..lambert(vec3(0.0)) }.given_off()
+    let y = 0.2126 * l.x + 0.7152 * l.y + 0.0722 * l.z
+    let h = FLAME_TIP - FLAME_BASE - FLAME_WIDE
+    let slant = sqrt(h * h + (FLAME_WIDE - FLAME_POINT) * (FLAME_WIDE - FLAME_POINT))
+    let area = 3.14159265 * (FLAME_WIDE + FLAME_POINT) * slant + 2.0 * 3.14159265 * (FLAME_WIDE * FLAME_WIDE + FLAME_POINT * FLAME_POINT)
+    let cd = y * area * 0.25 * LIGHT_UNIT
+    std::io::print(f"a candle's flame: {y * LIGHT_UNIT} cd/m² over {area * 1.0e4} cm², {cd} cd")
+    assert(cd > 0.5 && cd < 2.0, f"a candle's flame gives {cd} cd, not about one")
+    verify_field_soundness(f, "flame")
+}
+
+@test
+fn candle_fields_are_sound() {
+    verify_field_soundness(candle(), "candle")
+    verify_field_soundness(wick(), "wick")
+}

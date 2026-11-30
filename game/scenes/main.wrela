@@ -21,7 +21,8 @@
 //              the three, 4 a run across the room, 5 a turn in place, 6 a second table beside
 //              the first, turned and moved (one kind placed twice: its bricks baked once), 7
 //              that second table turning and moving each frame
-//     SCENE 14 SCENE 13's table and grimoire, a candlestick, a chair and a shelf
+//     SCENE 14 SCENE 13's table and grimoire, a candlestick, a chair and a shelf; `VIEW` 1 at
+//              night, a candle burning in the candlestick (the light of a candle: phase 10)
 //     SCENE 15 a slab and three blocks, and a ball circling them
 //     SCENE 16 the parry the game is built toward (`world::parry`): the lightning, the branch
 //              of glass it leaves, and the pieces it breaks into
@@ -68,6 +69,7 @@ use world::arena::{
     arena_brazier_stands, arena_courtyard, arena_flames, arena_mist, arena_sea, parry_sand_cloud, arena_pillars, glass_barrage, parry_arc, rival_orb,
     ward_halo, ward_tether,
 }
+use world::candle::{CANDLE_FOOT, WICK_TOP, candle, flame, wick}
 use world::candlestick::candlestick
 use world::chair::chair
 use world::citadel::{citadel, marble_column}
@@ -76,7 +78,7 @@ use world::grimoire::grimoire
 use world::parry::{bolt, glass_branch}
 use world::shelf::shelf
 use world::skeleton::on_rig
-use world::sky::clear
+use world::sky::{clear, night}
 use world::stack::{TALL_STACK, stack}
 use world::stage::{Block, PAINT, Stage, stage}
 use world::staves::staves
@@ -153,6 +155,12 @@ const STAVES_AT = vec3(1.5, 0.0, 2.0)
 /// Where the showcase's table stands (its feet's middle), and the grimoire on it: turned 20°,
 /// lying on the top's face, toward the front right.
 const TABLE_AT = vec3(0.0, 0.0, 1.4)
+/// SCENE 14: the candlestick on the table (its foot, from `TABLE_AT`); `VIEW` 1, the moon's way
+/// and the look's exposure at night: twelve stops over the day's (a camera's from a sunlit day to
+/// a room by a candle).
+const CANDLESTICK_AT = vec3(-0.32, 0.76, -0.16)
+const MOON = vec3(-0.4, 0.55, 0.75)
+const NIGHT_EXPOSURE: f32 = 4096.0
 const BOOK_AT = vec3(0.16, 0.76 + 0.5 * world::grimoire::THICK + 0.0002, 0.06)
 const BOOK_TURN: f32 = 0.35
 
@@ -481,8 +489,9 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 vec3(2.05, 2.20, 0.42),
                 radius: 0.52,
                 k: 0.05,
+                // (Seared: stone at 1,450 K, near black, giving off its heat.)
                 interior: Some(
-                    emissive(vec3(1.0, 0.55, 0.20), vec3(7.5, 2.2, 0.35), roughness: 0.5),
+                    Substance { kelvin: 1450.0, emissivity: 0.9, ..emissive(vec3(1.0, 0.55, 0.20), vec3(0.0), roughness: 0.5) },
                 ),
             ),
         )
@@ -518,18 +527,34 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let study_sky = clear(vec3(0.54, 0.52, 0.66))
         let study_look = photo(EXPOSURE * 1.05)
         if SCENE == 14 {
-            let light = candlestick().translate(TABLE_AT + vec3(-0.32, 0.76, -0.16))
+            let light = candlestick().translate(TABLE_AT + CANDLESTICK_AT)
             let seat = chair()
                 .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), 3.1415927))
                 .translate(TABLE_AT + vec3(-0.3, 0.0, 0.62))
             let ledge = shelf().translate(vec3(0.4, 1.45, WALL_FACE))
-            let world = one(room)
-                .and(one(desk))
-                .and(one(book))
-                .and(one(light))
-                .and(one(seat))
-                .and(one(ledge))
-            drawn = still(mut p, world, study_sky, study_look, GOLD_EYE, width, height)
+            if VIEW == 1 {
+                // At night, by the candle: the moon's light through the open side, and the
+                // candle's flame, the room's light.
+                let foot = TABLE_AT + CANDLESTICK_AT + vec3(0.0, CANDLE_FOOT, 0.0)
+                let world = one(room)
+                    .and(one(desk))
+                    .and(one(book))
+                    .and(one(light))
+                    .and(one(candle().translate(foot)))
+                    .and(one(wick().translate(foot)))
+                    .and(one(seat))
+                    .and(one(ledge))
+                let lit = one(flame(foot + vec3(0.0, WICK_TOP, 0.0), t))
+                drawn = p.sight.draw_beside(world, lit, NoMedium {}, NoSwarm {}, night(MOON), photo(EXPOSURE * NIGHT_EXPOSURE), GOLD_EYE, width, height)
+            } else {
+                let world = one(room)
+                    .and(one(desk))
+                    .and(one(book))
+                    .and(one(light))
+                    .and(one(seat))
+                    .and(one(ledge))
+                drawn = still(mut p, world, study_sky, study_look, GOLD_EYE, width, height)
+            }
         } else if VIEW == 6 {
             let second = table()
                 .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), SECOND_TURN))
