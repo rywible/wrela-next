@@ -20,12 +20,14 @@ use matter::substance::Substance
 use std::cmp::Eq
 use std::collections::Vec
 use std::field::{Bound, Field, Surface}
+use picture::eye::View
+use picture::screen::encoded
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, Rgba16Float, Texels3d, Texture3d, Texture3dHandle, buffer,
-    dispatch, kernel_work, label, limits, texture3d,
+    Atomics, GlobalId, GpuBuffer, R16Float, Rgba16Float, Rgba32Float, Texels3d, Texture, Texture3d,
+    Texture3dHandle, buffer, dispatch, kernel_work, label, limits, read, texture3d, write,
 }
 use std::hash::{Hasher, StateHash}
-use std::io::print
+use std::io::{Pending, print}
 
 /// The nested grids.
 pub const LEVELS: u32 = 5
@@ -72,26 +74,51 @@ impl Level {
     }
 }
 
+/// Four of a grid's substances' numbers: a texture read between the eight texels round a point.
+pub struct Quad: Copy + GpuData {
+    t: Texture3dHandle<Rgba16Float>,
+}
+
+impl Quad {
+    /// The four numbers between the eight texels round grid point `q` (in texels, centres at
+    /// `i + 0.5`), `q` held to the texels' centres.
+    fn between(self, q: vec3) -> vec4 {
+        let t = self.t
+        let hi = vec3(f32(t.width()) - 1.0)
+        let c = clamp(q - vec3(0.5), vec3(0.0), hi)
+        let lo = min(floor(c), max(hi - vec3(1.0), vec3(0.0)))
+        let f = c - lo
+        let i = vec3u(lo)
+        let n = min(i + vec3u(1), vec3u(hi))
+        let d000 = t.load(x: i.x, y: i.y, z: i.z)
+        let d100 = t.load(x: n.x, y: i.y, z: i.z)
+        let d010 = t.load(x: i.x, y: n.y, z: i.z)
+        let d110 = t.load(x: n.x, y: n.y, z: i.z)
+        let d001 = t.load(x: i.x, y: i.y, z: n.z)
+        let d101 = t.load(x: n.x, y: i.y, z: n.z)
+        let d011 = t.load(x: i.x, y: n.y, z: n.z)
+        let d111 = t.load(x: n.x, y: n.y, z: n.z)
+        let y0 = mix(mix(d000, d100, f.x), mix(d010, d110, f.x), f.y)
+        let y1 = mix(mix(d001, d101, f.x), mix(d011, d111, f.x), f.y)
+        mix(y0, y1, f.z)
+    }
+}
+
 /// One grid's substances, half as many across as its distances: albedo and roughness (`a`),
 /// what it gives off and how metallic (`b`), and its index of refraction, transmission,
 /// subsurface and coat (`c`).
 pub struct Stuff: Copy + GpuData {
-    a: Texture3dHandle<Rgba16Float>,
-    b: Texture3dHandle<Rgba16Float>,
-    c: Texture3dHandle<Rgba16Float>,
+    a: Quad,
+    b: Quad,
+    c: Quad,
 }
 
 impl Stuff {
-    /// The substance of the texel grid point `q` is in (in this grid's texels).
+    /// The substance at grid point `q` (in this grid's texels), between the texels round it.
     fn at(self, q: vec3) -> Substance {
-        let a = self.a
-        let b = self.b
-        let c = self.c
-        let hi = vec3(f32(a.width()) - 1.0)
-        let i = vec3u(clamp(floor(q), vec3(0.0), hi))
-        let va = a.load(x: i.x, y: i.y, z: i.z)
-        let vb = b.load(x: i.x, y: i.y, z: i.z)
-        let vc = c.load(x: i.x, y: i.y, z: i.z)
+        let va = self.a.between(q)
+        let vb = self.b.between(q)
+        let vc = self.c.between(q)
         Substance {
             albedo: va.xyz,
             roughness: va.w,
@@ -143,8 +170,13 @@ impl StateHash for Baked {
 }
 
 impl Baked {
+    /// How far from the focus, along each axis, the finest grid reaches with a texel to spare.
+    pub fn reach(self) -> f32 {
+        self.voxel * (0.5 * self.side - 1.0)
+    }
+
     /// The finest grid that holds `p` with a texel to spare on every side.
-    fn level(self, p: vec3) -> u32 {
+    pub fn level(self, p: vec3) -> u32 {
         let r = abs(p - self.focus)
         let m = max(r.x, max(r.y, r.z))
         let reach = self.voxel * (0.5 * self.side - 1.0)
@@ -329,6 +361,101 @@ fn baked_stuff_put(src: [u32], side: u32, part: u32, out: mut Texels3d<Rgba16Flo
     out.store(id, vec4(bitcast_f32(src[o]), bitcast_f32(src[o + 1]), bitcast_f32(src[o + 2]), bitcast_f32(src[o + 3])))
 }
 
+/// The words of a judged frame's counts (`baked_judged`): the pixels judged, those where both
+/// meet matter, holes and extras; the samples' hits by how far off the field's surface they
+/// stand (five bins and a sum in 256ths of a pixel), the field's own hits the same; the samples'
+/// facing by its angle from the field's (four bins and a sum in milliradians); and the colours
+/// by how far apart (four bins and a sum in 255ths).
+const J_PIXELS: u32 = 0
+const J_BOTH: u32 = 1
+const J_HOLE: u32 = 2
+const J_EXTRA: u32 = 3
+const J_OFF: u32 = 4
+const J_OWN: u32 = 10
+const J_TURN: u32 = 16
+const J_HUE: u32 = 21
+const JUDGED: u32 = 26
+
+/// The bin of a hit `off` pixels from the surface.
+fn off_bin(off: f32) -> u32 {
+    if off < 0.25 {
+        0
+    } else if off < 0.5 {
+        1
+    } else if off < 1.0 {
+        2
+    } else if off < 2.0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Pixel `id` of a judged frame counted (`Bake::judged`): the marcher's surface there from the
+/// samples (`sp`: its facing and how far along the ray, 0 for none) and from the field (`fp`),
+/// and their colours (`sc`, `fc`), where the surface (the field's, or the samples' where the
+/// field has none) is within `reach` of `focus` along every axis: in the finest grid.
+@compute(8, 8)
+fn baked_judged<M: Field<Substance>>(
+    m: Matter<M>,
+    v: View,
+    focus: vec3,
+    reach: f32,
+    sp: Texture<Rgba32Float>,
+    fp: Texture<Rgba32Float>,
+    sc: Texture<Rgba16Float>,
+    fc: Texture<Rgba16Float>,
+    row: u32,
+    counts: mut Atomics<u32>,
+    gid: GlobalId,
+) {
+    let id = vec2u(gid.x, gid.y + row)
+    if f32(id.x) >= v.size.x || f32(id.y) >= v.size.y {
+        return
+    }
+    let s = sp.load(id.x, id.y)
+    let f = fp.load(id.x, id.y)
+    if s.w <= 0.0 && f.w <= 0.0 {
+        return
+    }
+    let d = v.ray(vec2(f32(id.x) + 0.5, f32(id.y) + 0.5))
+    let ps = v.at + d * s.w
+    let pf = v.at + d * f.w
+    let r = abs((if f.w > 0.0 { pf } else { ps }) - focus)
+    if max(r.x, max(r.y, r.z)) > reach {
+        return
+    }
+    counts.add(i: J_PIXELS, value: 1)
+    if f.w > 0.0 {
+        let own = min(abs(m.far(pf)) / (v.pixel() * f.w), 8.0)
+        counts.add(i: J_OWN + off_bin(own), value: 1)
+        counts.add(i: J_OWN + 5, value: u32(own * 256.0))
+    }
+    if f.w > 0.0 && s.w <= 0.0 {
+        let _ = counts.add(i: J_HOLE, value: 1)
+        return
+    }
+    if f.w <= 0.0 {
+        let _ = counts.add(i: J_EXTRA, value: 1)
+        return
+    }
+    counts.add(i: J_BOTH, value: 1)
+    let off = min(abs(m.far(ps)) / (v.pixel() * s.w), 8.0)
+    counts.add(i: J_OFF + off_bin(off), value: 1)
+    counts.add(i: J_OFF + 5, value: u32(off * 256.0))
+    let turn = acos(clamp(dot(s.xyz, f.xyz), -1.0, 1.0))
+    let tb = if turn < 0.0349 { 0 } else if turn < 0.0873 { 1 } else if turn < 0.2618 { 2 } else { 3 }
+    counts.add(i: J_TURN + tb, value: 1)
+    counts.add(i: J_TURN + 4, value: u32(turn * 1000.0))
+    let a = encoded(sc.load(id.x, id.y).xyz)
+    let b = encoded(fc.load(id.x, id.y).xyz)
+    let e = abs(a - b) * 255.0
+    let hue = max(e.x, max(e.y, e.z))
+    let hb = if hue <= 2.0 { 0 } else if hue <= 8.0 { 1 } else if hue <= 32.0 { 2 } else { 3 }
+    counts.add(i: J_HUE + hb, value: 1)
+    let _ = counts.add(i: J_HUE + 4, value: u32(hue))
+}
+
 /// A bake under way or done: the grids' textures, the buffer a run writes, and how far it is.
 pub struct Bake {
     side: u32,
@@ -339,7 +466,13 @@ pub struct Bake {
     scratch: GpuBuffer<u32>,
     focus: vec3,
     voxel: f32,
+    /// The finest grid's voxel as asked (`finest`; 0: as the world's size sets it).
+    want: f32,
     held: vec4,
+    /// The counts of a judged frame (`judged`), their read, and the voxel in the eye's pixels.
+    counts: GpuBuffer<u32>,
+    reads: Vec<Pending<u32>>,
+    judged_px: f32,
     /// The grid being baked, whether its distances are done (its substances are next), and the
     /// samples of the part under way that are asked.
     level: u32,
@@ -376,7 +509,11 @@ pub fn bake(side: u32) -> Bake {
         scratch: buffer(max(side * side * side, half * half * half * STUFF_WORDS)),
         focus: vec3(0.0),
         voxel: 1.0,
+        want: 0.0,
         held: vec4(0.0, 0.0, 0.0, 1.0),
+        counts: buffer(JUDGED),
+        reads: Vec::new(),
+        judged_px: 0.0,
         level: 0,
         stuff: false,
         at: 0,
@@ -390,6 +527,73 @@ pub fn bake(side: u32) -> Bake {
 }
 
 impl Bake {
+    /// Sets the finest grid's voxel (m) in place of the one the world's size gives: for a close
+    /// view, where a voxel is to be about a pixel. Before the first `step`.
+    pub fn finest(mut self, voxel: f32) {
+        self.want = voxel
+    }
+
+    /// The point the grids are about.
+    pub fn focus(self) -> vec3 {
+        self.focus
+    }
+
+    /// Holds the samples to their field: a frame drawn by the marcher from the samples
+    /// (`samples`: its surfaces and its colours) against the same frame drawn from the field
+    /// `m` (`field`), through `v`, over the pixels whose surface is in the finest grid. Counted
+    /// on the GPU (`baked_judged`) and said once (`said_judged`).
+    pub fn judged<M: Field<Substance>>(
+        mut self,
+        m: Matter<M>,
+        v: View,
+        samples_place: Texture<Rgba32Float>,
+        field_place: Texture<Rgba32Float>,
+        samples_colour: Texture<Rgba16Float>,
+        field_colour: Texture<Rgba16Float>,
+        at: f32,
+    ) {
+        label("march_baked_judge")
+        write(mut self.counts, 0, [0; JUDGED])
+        let reach = self.voxel * (0.5 * f32(self.side) - 1.0)
+        // In bands of rows, each a quarter of the GPU's step at the most.
+        let w = u32(v.size.x)
+        let h = u32(v.size.y)
+        let kw = kernel_work(baked_judged.bind(m: m, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, row: 0, counts: mut self.counts))
+        let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / ((f32(kw) + 200.0) * f32(w))) / 8, 1) * 8
+        var row: u32 = 0
+        while row < h {
+            dispatch(
+                baked_judged.bind(m: m, v: v, focus: self.focus, reach: reach, sp: samples_place, fp: field_place, sc: samples_colour, fc: field_colour, row: row, counts: mut self.counts),
+                over: (w, min(rows, h - row)),
+            )
+            row += rows
+        }
+        self.reads.push(read(self.counts.items()))
+        self.judged_px = self.voxel / (v.pixel() * at)
+    }
+
+    /// Says a judged frame's counts once they are back.
+    pub fn said_judged(mut self) {
+        if self.reads.len() == 0 {
+            return
+        }
+        match self.reads[0].poll() {
+            Some(Ok(c)) => {
+                let n = max(f64(c[J_BOTH]), 1.0)
+                let nf = max(f64(c[J_BOTH] + c[J_HOLE]), 1.0)
+                print(f"baked judge: voxel {self.voxel * 1000.0} mm ({self.judged_px} of the eye's pixel at its focus), {c[J_PIXELS]} pixels of the finest grid: both meet matter at {c[J_BOTH]}, holes (the field's surface, the samples' none) {c[J_HOLE]}, extras {c[J_EXTRA]}")
+                print(f"baked judge: the samples' hits off the field's surface (px): mean {f64(c[J_OFF + 5]) / 256.0 / n}; under 0.25 {c[J_OFF]}, to 0.5 {c[J_OFF + 1]}, to 1 {c[J_OFF + 2]}, to 2 {c[J_OFF + 3]}, more {c[J_OFF + 4]}; the field's own hits: mean {f64(c[J_OWN + 5]) / 256.0 / nf}; under 0.25 {c[J_OWN]}, to 0.5 {c[J_OWN + 1]}, to 1 {c[J_OWN + 2]}, to 2 {c[J_OWN + 3]}, more {c[J_OWN + 4]}")
+                print(f"baked judge: the samples' facing off the field's (degrees): mean {f64(c[J_TURN + 4]) / 1000.0 * 57.29578 / n}; under 2 {c[J_TURN]}, to 5 {c[J_TURN + 1]}, to 15 {c[J_TURN + 2]}, more {c[J_TURN + 3]}")
+                print(f"baked judge: the colours apart (255ths, as the screen shows them, the most of a channel): mean {f64(c[J_HUE + 4]) / n}; to 2 {c[J_HUE]}, to 8 {c[J_HUE + 1]}, to 32 {c[J_HUE + 2]}, more {c[J_HUE + 3]}")
+                self.reads = Vec::new()
+            },
+            Some(Err(_)) => {
+                self.reads = Vec::new()
+            },
+            None => {},
+        }
+    }
+
     /// A frame's share of the bake of `m` about `focus`: as many runs as `FRAME_SHARE` of the
     /// GPU's step holds. The first call sets the grids: the last holds the sphere that holds all
     /// matter. True once every grid is baked (and then it does nothing).
@@ -404,6 +608,10 @@ impl Bake {
             // The last grid's half width reaches the far side of the sphere from the focus.
             let reach = length(m.held.xyz - focus) + m.held.w
             self.voxel = reach / (0.5 * f32(self.side) * f32(1 << (LEVELS - 1)))
+            if self.want > 0.0 {
+                // (Then the last grid may not hold the world: what is past it isn't drawn.)
+                self.voxel = self.want
+            }
         }
         self.frames += 1
         label("march_bake")
@@ -470,11 +678,11 @@ impl Bake {
             l2: Level { t: self.d[2].to_handle() },
             l3: Level { t: self.d[3].to_handle() },
             l4: Level { t: self.d[4].to_handle() },
-            s0: Stuff { a: self.a[0].to_handle(), b: self.b[0].to_handle(), c: self.c[0].to_handle() },
-            s1: Stuff { a: self.a[1].to_handle(), b: self.b[1].to_handle(), c: self.c[1].to_handle() },
-            s2: Stuff { a: self.a[2].to_handle(), b: self.b[2].to_handle(), c: self.c[2].to_handle() },
-            s3: Stuff { a: self.a[3].to_handle(), b: self.b[3].to_handle(), c: self.c[3].to_handle() },
-            s4: Stuff { a: self.a[4].to_handle(), b: self.b[4].to_handle(), c: self.c[4].to_handle() },
+            s0: Stuff { a: Quad { t: self.a[0].to_handle() }, b: Quad { t: self.b[0].to_handle() }, c: Quad { t: self.c[0].to_handle() } },
+            s1: Stuff { a: Quad { t: self.a[1].to_handle() }, b: Quad { t: self.b[1].to_handle() }, c: Quad { t: self.c[1].to_handle() } },
+            s2: Stuff { a: Quad { t: self.a[2].to_handle() }, b: Quad { t: self.b[2].to_handle() }, c: Quad { t: self.c[2].to_handle() } },
+            s3: Stuff { a: Quad { t: self.a[3].to_handle() }, b: Quad { t: self.b[3].to_handle() }, c: Quad { t: self.c[3].to_handle() } },
+            s4: Stuff { a: Quad { t: self.a[4].to_handle() }, b: Quad { t: self.b[4].to_handle() }, c: Quad { t: self.c[4].to_handle() } },
             focus: self.focus,
             voxel: self.voxel,
             held: self.held,

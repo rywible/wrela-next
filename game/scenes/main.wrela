@@ -113,6 +113,16 @@ pub const MARCH_PEAK: bool = false
 /// it SCENE 11's bodies are left out: 256 of them are past what one field holds).
 pub const BAKED: u32 = 0
 pub const BAKED_MOVERS: bool = false
+/// With `BAKED`: the finest grid's voxel (mm; 0: as the world's size sets it), for a close view
+/// where a voxel is to be about a pixel (what is past the last grid is then not drawn); and
+/// whether SCENE 13's samples are held to their field (`Bake::judged`: the frame drawn both ways
+/// by the marcher, at the third frame after the bake).
+pub const BAKED_VOXEL: f32 = 0.0
+pub const BAKED_JUDGE: bool = false
+/// With `BAKED_JUDGE`: where on the screen (0 to 1 across and down) the ray goes that the grids
+/// are centred on, where it meets the field.
+pub const BAKED_AIM_X: f32 = 0.5
+pub const BAKED_AIM_Y: f32 = 0.5
 
 /// Whether the engine's sun visibility is held to the reference's shadow rays
 /// (`engine::judge::sunlight`): the scene is drawn until its meshes are settled (`SUN_SETTLE` frames
@@ -292,8 +302,10 @@ impl Medium for SeaMist {
 pub struct Program {
     mesh: MeshSight,
     march: MarchSight,
-    /// The world's samples (`BAKED`).
+    /// The world's samples (`BAKED`), and a second marcher that draws the field they are held
+    /// to (`BAKED_JUDGE`).
     bake: Bake,
+    march2: MarchSight,
     judging: Judging<SHOW>,
     walk: Move,
     rig: Rig,
@@ -327,7 +339,8 @@ pub fn init() -> Program {
     Program {
         mesh: mesh_sight(gi: !JUDGE || SKY_HIDDEN, place: PLACE, cell_px: CELL_PX),
         march: marched_sight(),
-        bake: bake(if BAKED > 0 { BAKED } else { 8 }),
+        bake: baked_sight(),
+        march2: marched_sight(),
         judging: judging::<SHOW>(
             reference(looks: LOOKS, rays: RAYS, bounces: 0, light: if SKY_HIDDEN { WHOLE } else {
                 SIMPLE
@@ -843,6 +856,45 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         } else if VIEW == 5 {
             turning_eye(ROOM_EYE, p.frames)
         } else { ROOM_EYE }
+        if MARCH && BAKED > 0 && BAKED_JUDGE {
+            // The samples held to their field: the frame drawn both ways by the marcher. The
+            // grids are about where the eye's ray through (`BAKED_AIM_X`, `BAKED_AIM_Y`) of the
+            // screen meets the field (a march on the CPU).
+            let m0 = engine::matter::matter::matter(one(room).and(one(desk)).and(one(book)).field())
+            let dir = engine::picture::eye::view(eye, width, height).ray(vec2(BAKED_AIM_X * f32(width), BAKED_AIM_Y * f32(height)))
+            var along = 0.0
+            if !p.bake.done {
+                for _i in 0..400 {
+                    let f = m0.far(eye.at + dir * along)
+                    if f < 0.0002 {
+                        break
+                    }
+                    along += f
+                }
+            }
+            if !baked_ready(mut p, world, eye.at + dir * along) {
+                return
+            }
+            p.march.draw(one(p.bake.field()), study_sky, study_look, eye, width, height)
+            if p.frames <= 3 {
+                p.march2.draw(one(room).and(one(desk)).and(one(book)), study_sky, study_look, eye, width, height)
+            }
+            if p.frames == 3 {
+                let truth = one(room).and(one(desk)).and(one(book))
+                p.bake.judged(
+                    engine::matter::matter::matter(truth.field()),
+                    engine::picture::eye::view(eye, width, height),
+                    p.march.drawn.place,
+                    p.march2.drawn.place,
+                    p.march.drawn.colour,
+                    p.march2.drawn.colour,
+                    length(p.bake.focus() - eye.at),
+                )
+            }
+            p.bake.said_judged()
+            p.march.show()
+            return
+        }
         framed(mut p, world, study_sky, study_look, eye, width, height, t)
         return
     }
@@ -1013,6 +1065,13 @@ fn framed<W: engine::matter::world::World + MeshWorld, S: engine::matter::sky::S
         p.mesh.draw(world, sky, look, eye, width, height)
         coarse_counted(mut p, eye, width, height)
     }
+}
+
+/// The bake of `BAKED`'s grids, its finest voxel `BAKED_VOXEL`'s where that is given.
+fn baked_sight() -> Bake {
+    var b = bake(if BAKED > 0 { BAKED } else { 8 })
+    b.finest(BAKED_VOXEL * 0.001)
+    b
 }
 
 /// The marcher, taking the plan's steps to `MARCH_STEP`.
