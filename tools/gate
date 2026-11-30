@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies,far] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -20,8 +20,9 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            table turned and moved): three kinds for four things, the second table its first's
            kind, its bricks baked once; every kind's materials named and in the range of real
            matter, and its mass, centre and inertia worked out (`store: kind ... weighs`).
-  still    The judge of every still scene (SCENE 1, 4, 13 VIEW 0, 1, 2 and 6, 14), and of SCENE 13
-           VIEW 7 (its second table turning and moving each frame), at 1280x832, once its store
+  still    The judge of every still scene (SCENE 1, 4, 13 VIEW 0, 1, 2 and 6, 14, and 19: thin
+           staves on the long view), and of SCENE 13 VIEW 7 (its second table turning and moving
+           each frame), at 1280x832, once its store
            has settled (`STILL_AT`): no hole and no extra; the hits, the facing and the colours
            each no more than its scene's mark.
   tour     The tour of SCENE 13 (1280x832): the frame's span over the walk (its median), the
@@ -35,8 +36,15 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            hits, the facing and the colours each no more than its mark; and the frame's span of
            SCENE 0 (one creature walking) and of SCENE 11 (256 creatures walking), each no more
            than its mark and than 33.3 ms.
+  far      The long view: SCENE 1 VIEW 1 (the stack from 100 m, the eye coming to 30 m of it over
+           `FAR_RUN` frames), at 1280x832. The judge of flicker (`FLICKER`): the pixels that change
+           more than 8/255 a frame in the picture from samples where the field's picture changes
+           2/255 at the most (no more than 0.05% and its mark), the two pictures apart and the
+           holes over the run (each no more than its mark), and the judge of samples against the
+           field on its last frame (no hole and no extra). The work against distance: the
+           passes alone at 100 m and at 30 m (each no more than its mark).
 
---quick leaves the still scenes, the tour, the many and the bodies out and tests lib/engine alone. --only runs the steps named. --update
+--quick leaves the still scenes, the tour, the many, the bodies and the long view out and tests lib/engine alone. --only runs the steps named. --update
 writes what was measured as the marks of the steps that ran (after a change that is meant to
 move them: say why in the commit).
 
@@ -61,7 +69,7 @@ TOOLS = os.path.join(ROOT, "tools")
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
-STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies"]
+STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies", "far"]
 AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
 SIZE = "1280x832"
 # The judge's frame (the scene's `JUDGE_AT`, and the frames the samples under the store take to
@@ -74,7 +82,7 @@ TOUR_STILL = 120
 TOUR_TIMED = (10, 129)
 TOUR_WALK = 240
 # The still scenes judged (SCENE, VIEW), and the frame each is judged at: its store settled.
-STILL = [(1, 0), (4, 0), (13, 0), (13, 1), (13, 2), (13, 6), (13, 7), (14, 0)]
+STILL = [(1, 0), (4, 0), (13, 0), (13, 1), (13, 2), (13, 6), (13, 7), (14, 0), (19, 0)]
 STILL_AT = 800
 # SCENE 17's frames whose spans are timed (its store settled), of `MANY_FRAMES`.
 MANY_TIMED = (300, 329)
@@ -83,6 +91,12 @@ MANY_FRAMES = 330
 # `MANY_FRAMES`.
 BODY_POSES = 5
 BODY_AT = 300
+# (The long view: the frames the eye stands at 100 m, then comes to 30 m over, as main.wrela's
+# `FLICKER_FROM` and `FLICKER_TO` say; the frames timed at each end.)
+FAR_RUN = (200, 320)
+FAR_AT = (180, 199)
+NEAR_AT = (321, 339)
+FLICKER_MOST = 0.05
 # The bake's budget in a frame (ms): docs/plans/samples-engine.md, section 2.
 BAKE_MOST = 4.0
 # The store's memory at the most (MiB): docs/plans/samples-engine.md, section 2.
@@ -208,6 +222,9 @@ def judged(text):
         if not m:
             continue
         l = m.group(1)
+        g = re.search(r"not a number.*?the samples' (\d+), the field's (\d+)", l)
+        if g:
+            out["bad"] = (int(g.group(1)), int(g.group(2)))
         g = re.search(r"holes [^0-9]*(\d+), extras (\d+)", l)
         if g:
             out["holes"], out["extras"] = int(g.group(1)), int(g.group(2))
@@ -222,7 +239,7 @@ def judged(text):
         if g:
             a = [int(x) for x in g.groups()]
             out["colours"] = 100.0 * sum(a[2:]) / max(sum(a), 1)
-    return out if len(out) == 5 else None
+    return out if len(out) == 6 else None
 
 
 def step_samples(res, opts):
@@ -238,6 +255,7 @@ def step_samples(res, opts):
         res.must("samples: the judge", "runs", "fails", False, "no judge's lines in the run")
         return
     res.must("samples: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+    res.must("samples: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
     res.hold("samples/hits", "samples: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
     res.hold("samples/facing", "samples: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
     res.hold("samples/colours", "samples: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
@@ -303,6 +321,7 @@ def step_still(res, opts):
             res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
             continue
         res.must(f"{what}: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+        res.must(f"{what}: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
         res.hold(f"still/{scene}_{view}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
         res.hold(f"still/{scene}_{view}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
         res.hold(f"still/{scene}_{view}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
@@ -326,6 +345,7 @@ def step_bodies(res, opts):
             res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
             continue
         res.must(f"{what}: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+        res.must(f"{what}: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
         res.hold(f"bodies/{view}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
         res.hold(f"bodies/{view}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
         res.hold(f"bodies/{view}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
@@ -345,6 +365,54 @@ def step_bodies(res, opts):
             continue
         res.hold(f"bodies/{scene}/span", f"{what}: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
         res.must(f"{what}: holds a frame", "33.3 ms at the most", f"{statistics.median(timed):.2f} ms", statistics.median(timed) <= 33.3)
+
+
+FLICKERED = re.compile(r"flicker: (\d+) frames, (\d+) pixels: .*over 8/255 where the other changed 2/255 at the most: the samples' ([\d.e-]+)%, the field's ([\d.e-]+)%; the two apart over 8/255 ([\d.e-]+)%, over 32/255 ([\d.e-]+)%; holes (\d+)")
+
+
+def passes_of(text):
+    """Each frame's passes alone, summed (ms), from a run with --timestamps."""
+    frames = {}
+    for f, label, us in re.findall(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us", text, re.M):
+        frames[int(f)] = frames.get(int(f), 0.0) + float(us) / 1000.0
+    return frames
+
+
+def step_far(res, opts):
+    say("the judge of flicker on the long view")
+    out = os.path.join(SCRATCH, "far_flicker")
+    ok, note = build(out, {"SCENE": 1, "VIEW": 1, "FLICKER": "true", "FLICKER_FROM": FAR_RUN[0], "FLICKER_TO": FAR_RUN[1]})
+    if not ok:
+        res.must("far: the build", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(NEAR_AT[1] + 1)])
+    m = FLICKERED.search(p.stdout)
+    j = judged(p.stdout)
+    if p.returncode != 0 or m is None or j is None:
+        res.must("far: the judge of flicker", "runs", "fails", False, "no flicker's or judge's lines in the run")
+    else:
+        alone = float(m.group(3))
+        res.must("far: flicker, the samples' alone", f"{FLICKER_MOST}% at the most", f"{alone:.4f}%", alone <= FLICKER_MOST)
+        res.hold("far/flicker", "far: flicker, the samples' alone", round(alone, 4), room=0.005, unit="%")
+        res.hold("far/apart", "far: the two apart over 8/255 over the run", round(float(m.group(5)), 4), room=0.01, unit="%")
+        res.hold("far/holes", "far: holes over the run", int(m.group(7)), room=40)
+        res.must("far: last frame's holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+        res.must("far: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
+    say("the work against distance on the long view")
+    out = os.path.join(SCRATCH, "far_work")
+    ok, note = build(out, {"SCENE": 1, "VIEW": 1, "FLICKER_FROM": FAR_RUN[0], "FLICKER_TO": FAR_RUN[1]})
+    if not ok:
+        res.must("far: the build of the work", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(NEAR_AT[1] + 1), "--timestamps", "--serial"])
+    frames = passes_of(p.stdout)
+    far = [frames[f] for f in range(FAR_AT[0], FAR_AT[1] + 1) if f in frames]
+    near = [frames[f] for f in range(NEAR_AT[0], NEAR_AT[1] + 1) if f in frames]
+    if p.returncode != 0 or not far or not near:
+        res.must("far: the passes", "timed", "none", False)
+        return
+    res.hold("far/passes_100", "far: the passes alone at 100 m, median", round(statistics.median(far), 2), share=TIME_ROOM, unit=" ms")
+    res.hold("far/passes_30", "far: the passes alone at 30 m, median", round(statistics.median(near), 2), share=TIME_ROOM, unit=" ms")
 
 
 def step_many(res, opts):
@@ -429,7 +497,7 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies"))]
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies", "far"))]
     for s in steps:
         if s not in STEPS:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
@@ -443,7 +511,7 @@ def main():
     res = Results(marks, opts["update"])
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
-            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies}
+            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies, "far": step_far}
     for s in STEPS:
         if s in steps:
             t0 = time.time()

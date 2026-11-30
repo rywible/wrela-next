@@ -14,6 +14,7 @@ use matter::substance::Substance
 use std::cmp::Eq
 use std::collections::Vec
 use std::field::{Bound, Field, Material, Physical, Surface, smin}
+use std::math::is_finite
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
@@ -947,7 +948,16 @@ const J_OUTLINE: u32 = 30
 /// share of the disc apart summed (in 256ths).
 const J_SUN: u32 = 31
 const J_SUN_SUM: u32 = 32
-const JUDGED: u32 = 33
+/// The pixels whose colour, facing or place is not a number, or is infinite: the samples' and
+/// the field's. Each is a fault, whatever the other picture holds there (a channel that is not a
+/// number passes each test of how far apart).
+const J_BAD: u32 = 33
+const JUDGED: u32 = 35
+
+/// Whether each of `x`'s channels is a number and finite.
+fn finite4(x: vec4) -> bool {
+    is_finite(x.x) && is_finite(x.y) && is_finite(x.z) && is_finite(x.w)
+}
 
 /// The bin of a hit `off` pixels from the surface.
 fn off_bin(off: f32) -> u32 {
@@ -965,7 +975,7 @@ fn off_bin(off: f32) -> u32 {
 }
 
 /// What a judged frame's marks show (`Judge::marks`): a hole red (its green and blue the store's
-/// levels there: `Baked::levels_at`: its levels' bricks, and blue its node, a quarter a kind), an extra blue, a hit over half a pixel off the field's
+/// levels there: `Baked::levels_at`: its levels' bricks, and blue its node, a quarter a kind), a colour, facing or place not a number white, an extra blue, a hit over half a pixel off the field's
 /// surface yellow, a facing over 5 degrees off cyan, colours over 8/255 apart magenta; elsewhere
 /// the samples' picture, dimmed.
 const MARK_EXTRA = vec4(0.0, 0.2, 1.0, 1.0)
@@ -973,6 +983,7 @@ const MARK_OFF = vec4(1.0, 1.0, 0.0, 1.0)
 const MARK_TURN = vec4(0.0, 1.0, 1.0, 1.0)
 const MARK_HUE = vec4(1.0, 0.0, 1.0, 1.0)
 const MARK_SUN = vec4(1.0, 0.5, 0.0, 1.0)
+const MARK_BAD = vec4(1.0, 1.0, 1.0, 1.0)
 
 /// Pixel `id` of a judged frame counted (`Judge::judged`): the marcher's surface there from the
 /// samples (`sp`: its facing and how far along the ray, 0 for none) and from the field (`fp`),
@@ -1000,6 +1011,18 @@ fn baked_judged<M: Field<Substance>>(
     let s = sp.load(id.x, id.y)
     let f = fp.load(id.x, id.y)
     marks.store(id, vec4(sc.load(id.x, id.y).xyz * 0.3, 1.0))
+    let s_bad = !finite4(s) || !finite4(sc.load(id.x, id.y))
+    let f_bad = !finite4(f) || !finite4(fc.load(id.x, id.y))
+    if s_bad || f_bad {
+        if s_bad {
+            let _ = counts.add(i: J_BAD, value: 1)
+        }
+        if f_bad {
+            let _ = counts.add(i: J_BAD + 1, value: 1)
+        }
+        marks.store(id, MARK_BAD)
+        return
+    }
     if s.w <= 0.0 && f.w <= 0.0 {
         return
     }
@@ -1144,6 +1167,7 @@ impl Judge {
                 let n = max(f64(c[J_BOTH]), 1.0)
                 let nf = max(f64(c[J_BOTH] + c[J_HOLE]), 1.0)
                 print(f"baked judge: {c[J_PIXELS]} pixels: both meet matter at {c[J_BOTH]}, holes (the field's surface, the samples' none) {c[J_HOLE]}, extras {c[J_EXTRA]}")
+                print(f"baked judge: not a number (a colour, facing or place): the samples' {c[J_BAD]}, the field's {c[J_BAD + 1]}")
                 print(f"baked judge: at the holes, the samples' distance to the field's hit (px): under 0.5 {c[J_HOLE_AT]}, to 1 {c[J_HOLE_AT + 1]}, to 2 {c[J_HOLE_AT + 2]}, more {c[J_HOLE_AT + 3]}; on outlines, taken differently (neither a hole nor an extra) {c[J_OUTLINE]}")
                 print(f"baked judge: the samples' hits off the field's surface (px): mean {f64(c[J_OFF + 5]) / 256.0 / n}; under 0.25 {c[J_OFF]}, to 0.5 {c[J_OFF + 1]}, to 1 {c[J_OFF + 2]}, to 2 {c[J_OFF + 3]}, more {c[J_OFF + 4]}; the field's own hits: mean {f64(c[J_OWN + 5]) / 256.0 / nf}; under 0.25 {c[J_OWN]}, to 0.5 {c[J_OWN + 1]}, to 1 {c[J_OWN + 2]}, to 2 {c[J_OWN + 3]}, more {c[J_OWN + 4]}")
                 print(f"baked judge: the samples' facing off the field's (degrees): mean {f64(c[J_TURN + 4]) / 1000.0 * 57.29578 / n}; under 2 {c[J_TURN]}, to 5 {c[J_TURN + 1]}, to 15 {c[J_TURN + 2]}, more {c[J_TURN + 3]}")

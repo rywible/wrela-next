@@ -14,6 +14,7 @@
 // The picture is held to the field by a judge (`judged`): the same frame drawn from the store
 // and from the field, and what differs counted.
 
+use judge::flicker::{Flicker, flicker}
 use march::baked::{Judge, judge}
 use march::grains::{Grains, grains}
 use march::march::{MarchSight, march_sight}
@@ -25,7 +26,7 @@ use matter::matter::{Matter, matter}
 use matter::sky::Sky
 use matter::substance::Substance
 use matter::world::{World, one}
-use picture::eye::{Eye, view}
+use picture::eye::{Eye, View, view}
 use picture::look::Look
 use std::collections::Vec
 use std::field::Field
@@ -49,6 +50,7 @@ pub struct Sight {
     pub march: MarchSight,
     truth: MarchSight,
     judge: Judge,
+    flicker: Flicker,
     store: Store,
     grains: Grains,
     made: bool,
@@ -57,7 +59,7 @@ pub struct Sight {
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false }
 }
 
 impl Sight {
@@ -187,7 +189,6 @@ impl Sight {
         if !self.found(world) {
             return false
         }
-        let m = matter(world.field())
         let v = view(eye, width, height)
         // (The two marchers gather the sky's light along the same ways: they have drawn
         // different numbers of frames, and the ways turn with the frame.)
@@ -200,21 +201,56 @@ impl Sight {
             self.truth.draw(world, sky, look, eye, width, height)
         }
         if self.drawn == at {
-            let stored = self.store.seen(eye.at, v.pixel(), BIAS)
-            let star = sky.sun()
-            if self.march.sun_last_a {
-                if self.truth.sun_last_a {
-                    self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_a, self.truth.sun_a, star.way)
-                } else {
-                    self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_a, self.truth.sun_b, star.way)
-                }
-            } else if self.truth.sun_last_a {
-                self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_b, self.truth.sun_a, star.way)
-            } else {
-                self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_b, self.truth.sun_b, star.way)
-            }
-            self.marked = true
+            self.judge_now(world, sky, eye, v)
         }
+        self.judge.said_judged()
+        self.drawn += 1
+        true
+    }
+
+    /// The judge of samples against the field on the frame just drawn both ways, its marks shown
+    /// from now on.
+    fn judge_now<W: World, S: Sky>(mut self, world: W, sky: S, eye: Eye, v: View) {
+        let m = matter(world.field())
+        let stored = self.store.seen(eye.at, v.pixel(), BIAS)
+        let star = sky.sun()
+        if self.march.sun_last_a {
+            if self.truth.sun_last_a {
+                self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_a, self.truth.sun_a, star.way)
+            } else {
+                self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_a, self.truth.sun_b, star.way)
+            }
+        } else if self.truth.sun_last_a {
+            self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_b, self.truth.sun_a, star.way)
+        } else {
+            self.judge.judged(m, stored, v, self.march.drawn.place, self.truth.drawn.place, self.march.drawn.colour, self.truth.drawn.colour, self.march.sun_b, self.truth.sun_b, star.way)
+        }
+        self.marked = true
+    }
+
+    /// As `draw`, with the judge of flicker (`judge::flicker`): from the `from`-th frame drawn to
+    /// the `to`-th, each frame also drawn by the marcher from the field, and how much each
+    /// picture's pixels change from frame to frame counted; said once the run ends, with the
+    /// judge of samples against the field on its last frame (`judged`).
+    pub fn flickered<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, from: u32, to: u32) -> bool {
+        if !self.found(world) {
+            return false
+        }
+        let v = view(eye, width, height)
+        self.march.hold_sky()
+        self.truth.hold_sky()
+        self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, BIAS, self.march.drawn.place, self.drawn)
+        self.store.said()
+        if self.drawn >= from && self.drawn <= to {
+            self.truth.draw(world, sky, look, eye, width, height)
+            self.flicker.counted(self.march.drawn.colour, self.truth.drawn.colour, self.march.drawn.place, self.truth.drawn.place)
+            if self.drawn == to {
+                self.flicker.ended()
+                self.judge_now(world, sky, eye, v)
+            }
+        }
+        self.flicker.said()
         self.judge.said_judged()
         self.drawn += 1
         true

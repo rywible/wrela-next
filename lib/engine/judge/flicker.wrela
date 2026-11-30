@@ -1,0 +1,130 @@
+// The judge of flicker: how much a picture's pixels change from one frame to the next as its eye
+// moves, the picture from samples against the picture from the field (`march::sight::Sight::
+// flickered`). A far surface read from coarse bricks, whose levels change as the eye comes nearer,
+// can change more from frame to frame than the field it is samples of: what the samples' picture
+// changes past the field's is the flicker the samples add.
+
+use picture::screen::encoded
+use std::gpu::{Atomics, GlobalId, GpuBuffer, Rgba16Float, Rgba32Float, Texture, buffer, copy_texture, dispatch, read, texture, write}
+use std::io::{Pending, print}
+
+/// The words of a run's counts: the pixels compared; each picture's change summed (in 255ths,
+/// the most of a channel, as the screen shows it) and its pixels changed more than 8/255.
+const F_PIXELS: u32 = 0
+const F_SAMPLES: u32 = 1
+const F_FIELD: u32 = 2
+const F_SAMPLES_OVER: u32 = 3
+const F_FIELD_OVER: u32 = 4
+const F_SAMPLES_ALONE: u32 = 5
+const F_FIELD_ALONE: u32 = 6
+/// And the pixels where the two pictures are more than 8/255 apart, and more than 32/255.
+const F_APART: u32 = 7
+/// And the holes: the pixels where the field's ray meets matter and the samples' does not.
+const F_HOLES: u32 = 9
+const F_WORDS: u32 = 10
+/// And each frame's holes, for the first `F_FRAMES` of a run.
+const F_FRAMES: u32 = 256
+
+/// Each pixel (`id.xy`, of `w` x `h`): how far its colour as the screen shows it moved since the
+/// last frame in the samples' picture (`now_a`, `last_a`) and the field's (`now_b`, `last_b`).
+@compute(8, 8)
+fn flickered(w: u32, h: u32, now_a: Texture<Rgba16Float>, last_a: Texture<Rgba16Float>, now_b: Texture<Rgba16Float>, last_b: Texture<Rgba16Float>, place_a: Texture<Rgba32Float>, place_b: Texture<Rgba32Float>, frame: u32, counts: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= w || id.y >= h {
+        return
+    }
+    if place_b.load(id.x, id.y).w > 0.0 && place_a.load(id.x, id.y).w <= 0.0 {
+        let _ = counts.add(i: F_HOLES, value: 1)
+        if frame < F_FRAMES {
+            let _ = counts.add(i: F_WORDS + frame, value: 1)
+        }
+    }
+    let da = abs(encoded(now_a.load(id.x, id.y).xyz) - encoded(last_a.load(id.x, id.y).xyz)) * 255.0
+    let db = abs(encoded(now_b.load(id.x, id.y).xyz) - encoded(last_b.load(id.x, id.y).xyz)) * 255.0
+    let dn = abs(encoded(now_a.load(id.x, id.y).xyz) - encoded(now_b.load(id.x, id.y).xyz)) * 255.0
+    let mn = max(dn.x, max(dn.y, dn.z))
+    if mn > 8.0 {
+        let _ = counts.add(i: F_APART, value: 1)
+    }
+    if mn > 32.0 {
+        let _ = counts.add(i: F_APART + 1, value: 1)
+    }
+    let ma = max(da.x, max(da.y, da.z))
+    let mb = max(db.x, max(db.y, db.z))
+    let _ = counts.add(i: F_PIXELS, value: 1)
+    let _ = counts.add(i: F_SAMPLES, value: u32(ma + 0.5))
+    let _ = counts.add(i: F_FIELD, value: u32(mb + 0.5))
+    if ma > 8.0 {
+        let _ = counts.add(i: F_SAMPLES_OVER, value: 1)
+    }
+    if mb > 8.0 {
+        let _ = counts.add(i: F_FIELD_OVER, value: 1)
+    }
+    if ma > 8.0 && mb <= 2.0 {
+        let _ = counts.add(i: F_SAMPLES_ALONE, value: 1)
+    }
+    if mb > 8.0 && ma <= 2.0 {
+        let _ = counts.add(i: F_FIELD_ALONE, value: 1)
+    }
+}
+
+/// A run of the judge of flicker: the last frame's two pictures, the counts, how many frames are
+/// counted, and the counts' read once the run ends.
+pub struct Flicker {
+    last_a: Texture<Rgba16Float>,
+    last_b: Texture<Rgba16Float>,
+    counts: GpuBuffer<u32>,
+    frames: u32,
+    reads: Vec<Pending<u32>>,
+}
+
+pub fn flicker() -> Flicker {
+    Flicker { last_a: texture(width: 1, height: 1), last_b: texture(width: 1, height: 1), counts: buffer(F_WORDS + F_FRAMES), frames: 0, reads: Vec::new() }
+}
+
+impl Flicker {
+    /// A frame's two pictures (`samples`, `field`) counted against the last frame's (none the
+    /// first), then kept.
+    pub fn counted(mut self, samples: Texture<Rgba16Float>, field: Texture<Rgba16Float>, samples_place: Texture<Rgba32Float>, field_place: Texture<Rgba32Float>) {
+        let w = samples.width()
+        let h = samples.height()
+        if self.last_a.width() != w || self.last_a.height() != h {
+            self.last_a = texture(width: w, height: h)
+            self.last_b = texture(width: w, height: h)
+            write(mut self.counts, 0, [0; F_WORDS + F_FRAMES])
+            self.frames = 0
+        } else {
+            dispatch(flickered.bind(w: w, h: h, now_a: samples, last_a: self.last_a, now_b: field, last_b: self.last_b, place_a: samples_place, place_b: field_place, frame: self.frames, counts: mut self.counts), over: (w, h))
+            self.frames += 1
+        }
+        copy_texture(from: samples.level(0), to: self.last_a.level_mut(0))
+        copy_texture(from: field.level(0), to: self.last_b.level_mut(0))
+    }
+
+    /// The run's counts read, to be said (`said`).
+    pub fn ended(mut self) {
+        self.reads.push(read(self.counts.items()))
+    }
+
+    /// Says the run's counts once they are back (`flicker: ...`).
+    pub fn said(mut self) {
+        if self.reads.len() == 0 {
+            return
+        }
+        match self.reads[0].poll() {
+            Some(Ok(c)) => {
+                let n = max(f64(c[F_PIXELS]), 1.0)
+                print(f"flicker: {self.frames} frames, {c[F_PIXELS]} pixels: the samples' change a pixel a frame (255ths) mean {f64(c[F_SAMPLES]) / n}, over 8/255 {100.0 * f64(c[F_SAMPLES_OVER]) / n}%; the field's mean {f64(c[F_FIELD]) / n}, over 8/255 {100.0 * f64(c[F_FIELD_OVER]) / n}%; over 8/255 where the other changed 2/255 at the most: the samples' {100.0 * f64(c[F_SAMPLES_ALONE]) / n}%, the field's {100.0 * f64(c[F_FIELD_ALONE]) / n}%; the two apart over 8/255 {100.0 * f64(c[F_APART]) / n}%, over 32/255 {100.0 * f64(c[F_APART + 1]) / n}%; holes {c[F_HOLES]}")
+                var each = String::new()
+                for k in 0..min(self.frames, F_FRAMES) {
+                    each.push_str(f" {c[F_WORDS + k]}")
+                }
+                print(f"flicker: each frame's holes:{each}")
+                self.reads = Vec::new()
+            },
+            Some(Err(_)) => {
+                self.reads = Vec::new()
+            },
+            None => {},
+        }
+    }
+}

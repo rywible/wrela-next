@@ -1369,6 +1369,7 @@ fn box_fs(
     eyes: [u32],
     trees: [u32],
     cells: [u32],
+    nodes: [u32],
     tight: [u32],
     atlas: Texture3d<R16Float>,
     qa: Texture3d<Rgba16Float>,
@@ -1416,32 +1417,20 @@ fn box_fs(
         None => {},
     }
     let p = eye + d * t
-    // (Where its kind's survey proves no surface is, or outside its grid, where none is, a coarse
-    // brick's blurred surface stands off.)
+    // (Where its kind's survey proves no surface is within the hit's reach, half the pixel's
+    // footprint, a coarse brick's blurred surface stands off.)
     let tw = survey_cell(trees, cells, placing_of(places, which).kind, p)
-    match prove_surveyed_empty(tw != OUTSIDE && cell_what(tw) == EMPTY) {
+    match prove_surveyed_empty(surveyed_empty(tw, nodes, 0.5 * v.pixel() * t)) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    // The brick the marcher's read would choose here: the finest no finer than the pixel asks.
-    let l = log2(max(t * v.pixel(), 1.0e-9) / fine) + bias
-    let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
-    var stands = k >= want
-    var open = true
-    for j in 0..LEVELS {
-        // (From this brick's level down to the level asked.)
-        let at = k - min(j + 1, k)
-        if open && j < k && at >= want {
-            if is_real(found_in(kept, mask, at, brick_at(p, origin, fine, at))) {
-                stands = false
-                open = false
-            }
-        }
-    }
-    match prove_another_answers(stands) {
+    let on = stands_here(k, t, p, v, origin, fine, bias, kept, mask, dims, ax, ay, atlas, smp)
+    match prove_another_answers(on >= 0.0) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
+    let t = t + on
+    let p = eye + d * t
     let g = brick_slope(s0, clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK))), dims, atlas, smp)
     // The surface's facing and the ray's way in the world: the store's, turned as the instance is.
     let turn = placing_of(places, which).turn
@@ -1486,25 +1475,44 @@ fn brick_ray(vary: BoxVary, eyes: [u32], tight: [u32]) -> (vec3, vec3, f32, f32)
     )
 }
 
-/// Whether a brick of level `k` is the one the marcher's read would choose at the store's `p`,
-/// `t` along its pixel's ray: the finest there no finer than the pixel asks (no finer brick with
-/// samples is there that the pixel asks no finer than, and the pixel asks no coarser).
-fn stands_here(k: u32, t: f32, p: vec3, v: View, origin: vec3, fine: f32, bias: f32, kept: [u32], mask: u32) -> bool {
+/// Whether the hit of a brick of level `k` at the store's `p`, `t` along its pixel's ray, is
+/// drawn, and how much farther along the ray (m): under 0 where it is not. It is drawn where the
+/// pixel asks no coarser, and no finer brick the pixel asks no finer than is there (as it is); or
+/// where the finest such brick there (the one the marcher's read would choose) holds `p` within
+/// the hit's reach of its surface, half the pixel's footprint (moved on by that brick's distance
+/// there, onto its surface): where that brick's own box drew its surface, its hit is as near and
+/// is drawn over this one; where its ray met no surface there (it ran past its surface at a
+/// grazing way, or its box's drawn part ends there), this one is drawn and the pixel is no hole.
+/// Where the finest brick holds `p` farther out of its matter, this brick's surface is a coarse
+/// level's that stands off: it is not drawn.
+fn stands_here(k: u32, t: f32, p: vec3, v: View, origin: vec3, fine: f32, bias: f32, kept: [u32], mask: u32, dims: vec3, ax: u32, ay: u32, atlas: Texture3d<R16Float>, smp: Sampler) -> f32 {
     let l = log2(max(t * v.pixel(), 1.0e-9) / fine) + bias
     let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
-    var stands = k >= want
-    var open = true
+    // (The finest brick there no finer than asked, from this brick's level down to the level
+    // asked: its slot, its level.)
+    var finest = NO_SLOT
+    var fk: u32 = 0
     for j in 0..LEVELS {
-        // (From this brick's level down to the level asked.)
         let at = k - min(j + 1, k)
-        if open && j < k && at >= want {
-            if is_real(found_in(kept, mask, at, brick_at(p, origin, fine, at))) {
-                stands = false
-                open = false
+        if j < k && at >= want {
+            let found = found_in(kept, mask, at, brick_at(p, origin, fine, at))
+            if is_real(found) {
+                finest = found
+                fk = at
             }
         }
     }
-    stands
+    if k < want {
+        return -1.0
+    }
+    if !is_real(finest) {
+        return 0.0
+    }
+    let side = fine * f32(BRICK << fk)
+    let q = clamp((p - (origin + vec3(brick_at(p, origin, fine, fk)) * side)) / (side / f32(BRICK)), vec3(0.0), vec3(f32(BRICK)))
+    let sf = vec3(f32(finest % ax), f32((finest / ax) % ay), f32(finest / (ax * ay))) * f32(TEX) + vec3(0.5)
+    let df = atlas.sample_level(smp, (sf + q) / dims)
+    if df < 0.5 * v.pixel() * t { max(df, 0.0) } else { -1.0 }
 }
 
 /// A brick's pixel as drawn: the surface's facing `n` and how far along the ray it is, as the
@@ -1549,6 +1557,7 @@ fn joined_fs(
     eyes: [u32],
     trees: [u32],
     cells: [u32],
+    nodes: [u32],
     tight: [u32],
     keys: [u32],
     partners_of: [u32],
@@ -1614,7 +1623,7 @@ fn joined_fs(
     }
     let p = eye + d * t
     let tw = survey_cell(trees, cells, pl.kind, p)
-    match prove_surveyed_empty(tw != OUTSIDE && cell_what(tw) == EMPTY) {
+    match prove_surveyed_empty(surveyed_empty(tw, nodes, 0.5 * v.pixel() * t)) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
@@ -1627,7 +1636,7 @@ fn joined_fs(
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    match prove_another_answers(stands_here(k, t, p, v, origin, fine, bias, kept, mask)) {
+    match prove_another_answers(stands_here(k, t, p, v, origin, fine, bias, kept, mask, dims, ax, ay, atlas, smp) >= 0.0) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
@@ -1831,6 +1840,14 @@ fn brick_read(
     let lo = origin + vec3(c) * (voxel * f32(BRICK))
     let s0 = vec3(f32(s % ax), f32((s / ax) % ay), f32(s / (ax * ay))) * f32(TEX) + vec3(0.5)
     atlas.sample_level(smp, (s0 + clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))) / dims)
+}
+
+/// Whether a kind's survey proves no surface within `reach` m of a point in its cell `tw`
+/// (`baked::survey_cell`): an empty node whose least distance to matter is more (`march::survey`:
+/// its plane's `w`). A ray stops within half its footprint of a surface, so a hit may lie just
+/// outside its surface, in an empty cell whose side the surface is on.
+fn surveyed_empty(tw: u32, nodes: [u32], reach: f32) -> bool {
+    tw != OUTSIDE && cell_what(tw) == EMPTY && node_word(nodes, cell_node(tw), 3) > reach
 }
 
 /// Word `k` of node `node`'s first texel (`nodes`: `NODE_TEXELS` texels of four words a node,
@@ -3974,7 +3991,7 @@ impl Store {
         draw(
             pass,
             box_vs.bind(list: self.listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
             indirect: self.box_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -3982,7 +3999,7 @@ impl Store {
         draw(
             pass,
             box_vs.bind(list: self.late_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
             indirect: self.late_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -4003,7 +4020,7 @@ impl Store {
         draw(
             again,
             joined_vs.bind(list: self.joined_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            joined_fs.bind(drawn: self.drawn_first, v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), tight: self.tight.items(), keys: self.keys.items(), partners_of: self.joined_partners.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
+            joined_fs.bind(drawn: self.drawn_first, v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), keys: self.keys.items(), partners_of: self.joined_partners.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
             indirect: self.joined_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
