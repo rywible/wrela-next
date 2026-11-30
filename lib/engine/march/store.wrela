@@ -782,7 +782,7 @@ fn held_box(held: u32) -> (vec3, vec3) {
 /// hold surface, from its samples as baked: a part some sample of which is within a voxel of the
 /// surface. Into `parts` at the brick's slot.
 @compute(64)
-fn store_parts(jobs: [u32], most: u32, ax: u32, ay: u32, atlas: Texture3d<R16Float>, fine: f32, parts: mut Atomics<u32>, id: GlobalId) {
+fn store_parts(jobs: [u32], most: u32, ax: u32, ay: u32, atlas: Texture3d<R16Float>, fine: f32, parts: mut Atomics<u32>, tight: mut Atomics<u32>, id: GlobalId) {
     // (An invocation a part of a job: a GPU is fast across invocations.)
     let j = id.x / 8
     let part = id.x % 8
@@ -799,13 +799,41 @@ fn store_parts(jobs: [u32], most: u32, ax: u32, ay: u32, atlas: Texture3d<R16Flo
     let half = BRICK / 2
     let lo = s + vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
     var near: f32 = 1.0e30
+    // (And the box of its samples within a voxel of the surface: every point of the surface in
+    // the part is within that of one of them, the nearest, at most half a cell's diagonal off.)
+    var a = vec3u(half)
+    var b = vec3u(0)
     for t in 0..((half + 1) * (half + 1) * (half + 1)) {
         let l = vec3u(t % (half + 1), (t / (half + 1)) % (half + 1), t / ((half + 1) * (half + 1)))
-        near = min(near, abs(atlas.load(lo.x + l.x, lo.y + l.y, lo.z + l.z)))
+        let d = abs(atlas.load(lo.x + l.x, lo.y + l.y, lo.z + l.z))
+        near = min(near, d)
+        if d <= voxel {
+            a = min(a, l)
+            b = max(b, l)
+        }
     }
     if near <= voxel {
         let _ = parts.or(slot, 1 << part)
+        let off = lo - s
+        let ta = off + max(a, vec3u(1)) - vec3u(1)
+        let tb = off + min(b + vec3u(1), vec3u(half))
+        tight.store(slot * 8 + part, ta.x | (ta.y << 4) | (ta.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20))
     }
+}
+
+/// The box of the surface in the parts `drawn` of the brick in slot `slot` (each part's own,
+/// `store_parts`), as shares of the brick's side: what is drawn and marched of it.
+fn tight_box(tight: [u32], slot: u32, drawn: u32) -> (vec3, vec3) {
+    var a = vec3u(BRICK)
+    var b = vec3u(0)
+    for part in 0..8 {
+        if (drawn >> part) & 1 == 1 {
+            let w = tight[slot * 8 + part]
+            a = min(a, vec3u(w & 15, (w >> 4) & 15, (w >> 8) & 15))
+            b = max(b, vec3u((w >> 12) & 15, (w >> 16) & 15, (w >> 20) & 15))
+        }
+    }
+    (vec3(a) / f32(BRICK), vec3(b) / f32(BRICK))
 }
 
 /// The instances whose boxes in the world may be in view (`id.x` an instance), into `visible`:
@@ -995,7 +1023,7 @@ fn box_draws(count: [u32], args: mut Slots<DrawArgs>, id: GlobalId) {
 /// the eye is folded to nothing, so a pixel is drawn once, from the box's near side; with the
 /// eye in the box every face is kept and set at the near plane).
 @vertex
-fn box_vs(list: [vec2u], keys: [u32], places: [u32], eyes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
+fn box_vs(list: [vec2u], keys: [u32], tight: [u32], places: [u32], eyes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
     let slot = list[ii.index].x & 524287
     let which = list[ii.index].y
     let drawn = list[ii.index].x >> 24
@@ -1005,7 +1033,7 @@ fn box_vs(list: [vec2u], keys: [u32], places: [u32], eyes: [u32], v: View, origi
     let side = fine * f32(BRICK << k)
     let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(keys[slot * 2 + 1])) * side
     // The box drawn: the part of the brick its surface is in that is drawn (`box_listed`).
-    let (a, b) = held_box(drawn)
+    let (a, b) = tight_box(tight, slot, drawn)
     let blo = lo + a * side
     let bhi = lo + b * side
     let centre = 0.5 * (blo + bhi)
@@ -1056,6 +1084,7 @@ fn box_fs(
     eyes: [u32],
     trees: [u32],
     cells: [u32],
+    tight: [u32],
     atlas: Texture3d<R16Float>,
     smp: Sampler,
 ) -> WithDepthBehind<vec4> {
@@ -1071,7 +1100,7 @@ fn box_fs(
     let srel = vary.sp - eye
     let d = srel / max(length(srel), 1.0e-9)
     // Where the ray is in the box drawn: the part of the brick its surface is in.
-    let (ha, hb) = held_box(vary.brick.value.z)
+    let (ha, hb) = tight_box(tight, slot, vary.brick.value.z)
     let inv = vec3(1.0) / d
     let a = (lo + ha * side - eye) * inv
     let b = (lo + hb * side - eye) * inv
@@ -1835,6 +1864,8 @@ pub struct Store {
     keys: GpuBuffer<u32>,
     used: GpuBuffer<u32>,
     parts: GpuBuffer<u32>,
+    /// Each slot's parts' boxes of their surface (`store_parts`, `tight_box`), a word a part.
+    tight: GpuBuffer<u32>,
     asks: GpuBuffer<u32>,
     jobs: GpuBuffer<u32>,
     state: GpuBuffer<u32>,
@@ -2016,6 +2047,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         keys: buffer(slots * 2),
         used: buffer(slots),
         parts: buffer(slots),
+        tight: buffer(slots * 8),
         asks: buffer(ASKS * ASK_WORDS),
         jobs: buffer(JOBS * JOB_WORDS),
         state: buffer(3),
@@ -2713,16 +2745,16 @@ impl Store {
         )
         draw(
             pass,
-            box_vs.bind(list: self.listed.items(), keys: self.keys.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), atlas: self.atlas, smp: self.smp),
+            box_vs.bind(list: self.listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), tight: self.tight.items(), atlas: self.atlas, smp: self.smp),
             indirect: self.box_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
         )
         draw(
             pass,
-            box_vs.bind(list: self.late_listed.items(), keys: self.keys.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), atlas: self.atlas, smp: self.smp),
+            box_vs.bind(list: self.late_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), tight: self.tight.items(), atlas: self.atlas, smp: self.smp),
             indirect: self.late_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -2860,7 +2892,7 @@ impl Store {
         label("store_bake")
         self.doing = K_FAR
         world.each(0, mut self)
-        dispatch(store_parts.bind(jobs: self.jobs.items(), most: self.most, ax: self.ax, ay: self.ay, atlas: self.atlas, fine: self.fine, parts: mut self.parts), over: self.most * 8)
+        dispatch(store_parts.bind(jobs: self.jobs.items(), most: self.most, ax: self.ax, ay: self.ay, atlas: self.atlas, fine: self.fine, parts: mut self.parts, tight: mut self.tight), over: self.most * 8)
         self.doing = K_STUFF
         world.each(0, mut self)
     }
