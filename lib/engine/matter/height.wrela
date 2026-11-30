@@ -1,8 +1,12 @@
 // Vast planar surfaces (`Height`): continuous ocean swells, distant terrain, ground planes.
-// Authors write pure math over `(x, z)`; the engine realises any `Height` as nested GPU clipmap
-// meshlets drawn into the exact same 4× MSAA depth buffer and One Light store as solid `Surface`s.
+// Authors write pure math over `(x, z)`; a height is a thing of the world as a field
+// (`HeightField`): its matter below its surface, over its region. A height that stands still is a
+// kind, its samples bricks as any kind's; one that moves (a sea's swells) stays a field.
 
 use matter::substance::{Substance, lambert}
+use std::derive::{Box3, Interval}
+use std::field::{Bound, Field, Material, Physical, Surface, box_distance, material_into}
+use std::hash::{Hasher, StateHash}
 
 /// Surface sample of a `Height` field at horizontal coordinate `xz`.
 pub struct HeightSample: Copy + GpuData {
@@ -46,5 +50,66 @@ impl Height for NoHeight {
             normal: vec3(0.0, 1.0, 0.0),
             sub: lambert(vec3(0.0)),
         }
+    }
+}
+
+/// A height as a thing (`height_field`): its matter below its surface (`Height::height_at`) and
+/// above `lo.y`, over the region `lo.xz` to `hi.xz`, its surface below `hi.y`; made of `material`.
+/// `slope` is its surface's greatest rise over run: its height's distance down to the surface
+/// shrunk by `sqrt(1 + slope²)` is no more than the distance to it.
+pub struct HeightField<H>: Copy + GpuData {
+    pub h: H,
+    pub lo: vec3,
+    pub slope: f32,
+    pub hi: vec3,
+    pub pad: f32,
+    pub material: Material,
+}
+
+/// `h` over the region `lo` to `hi` (its matter from `lo.y` up to its surface, its surface under
+/// `hi.y`), as steep as `slope` at the most, made of `material`.
+pub fn height_field<H: Height + GpuData + StateHash>(h: H, lo: vec3, hi: vec3, slope: f32, material: Material) -> HeightField<H> {
+    HeightField { h, lo, slope, hi, pad: 0.0, material }
+}
+
+impl<H: Height + GpuData + StateHash> StateHash for HeightField<H> {
+    fn state_hash(self, hs: mut Hasher) {
+        self.h.state_hash(mut hs)
+        self.lo.state_hash(mut hs)
+        self.hi.state_hash(mut hs)
+        self.slope.state_hash(mut hs)
+    }
+}
+
+impl<H: Height + GpuData + StateHash> Surface for HeightField<H> {
+    fn distance(self, p: vec3) -> f32 {
+        let above = (p.y - self.h.height_at(p.xz).y) / sqrt(1.0 + self.slope * self.slope)
+        max(above, box_distance(p, 0.5 * (self.lo + self.hi), 0.5 * (self.hi - self.lo)))
+    }
+
+    fn bound(self) -> Bound {
+        Bound::boxed(self.lo, self.hi, 1.0)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+}
+
+/// Its material, as stated.
+impl<H: Height + GpuData + StateHash> Physical for HeightField<H> {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, self.material)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.material.density
+    }
+}
+
+/// Its surface's finish where it is (`Height::height_at`).
+impl<H: Height + GpuData + StateHash> Field<Substance> for HeightField<H> {
+    fn channels(self, p: vec3) -> Substance {
+        self.h.height_at(p.xz).sub
     }
 }

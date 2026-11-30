@@ -328,7 +328,23 @@ no more than `matter::verify::FIELD_WORK_MOST` (`tools/layers` rule 7). A frame 
 (`march::sight::Sight::draw_beside`) draws the store's boxes, then marches the eye's rays through
 the fields alone, each no farther than the surface the boxes drew at its pixel. The rays toward
 the sun go through the store and, apart, through the fields; the light takes the less of the two.
-SCENE 9 takes 10.6 ms a frame where 68, SCENE 10 27.4 where 172, SCENE 16 14.9.
+SCENE 9 takes 10.6 ms a frame where 68, SCENE 16 12.7.
+
+Steps 5 and 7 are built (2026-11-30). A medium (`matter::medium::Medium`: the arena's mist, the
+parry's veil of sand) is taken along each eye's ray as the light of its pixel is worked out
+(`march::march`'s `through_medium`): the light it takes away, what it scatters of the sun (as
+much as reaches it through the medium) and of the sky, and what it gives off, a step each 0.75 m
+of the ray in the medium's bound. A height (`matter::height::Height`) is a thing as a field
+(`HeightField`): its matter below its surface, over its region. The arena's sea is drawn. A
+world's things each keep their bound (`matter::world::All`), and a ray toward the sun beside a
+store is marched only within the things' boxes.
+
+These do not yet hold:
+
+- What of the sun matter hides from a step of a medium is not asked: a mist in a shadow is lit.
+- SCENE 10 takes 51 ms a frame. Its sea's rays toward the low sun (8 degrees up) run over the
+  swells about 50 steps each (the marcher's sun 20 ms, the sea's share 14). A height's ray toward
+  the sun asked of its height alone is the next method.
 
 ### Phase 8: substances at the fineness of a pixel
 

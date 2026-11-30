@@ -37,16 +37,18 @@ use engine::judge::audit::{Auditing, auditing, both, each, eye_round, whole}
 use engine::march::sight::{Sight, sight}
 use engine::matter::edits::{WorldEdits, edit_capsule_sub, edit_sphere_sub, edited, world_edits}
 use engine::matter::matter::{Matter, matter}
+use engine::matter::height::height_field
+use engine::matter::medium::NoMedium
 use engine::matter::ranges::{heard, probe}
 use engine::matter::substance::Substance
-use engine::matter::world::{And, One, joined_many, many, one}
+use engine::matter::world::{And, One, all, joined_many, many, one}
 use engine::picture::eye::Eye
 use engine::picture::eye::view
 use engine::reference::paced::{DONE, PacedAt, UNITS, paced_begun, paced_step, said_begun, same_said}
 use engine::reference::traced::{SIMPLE, WHOLE, traced_said}
 use kit::motion::humanoid::{Rig, palette}
 use kit::motion::playback::Move
-use kit::materials::{BASALT, GOLD, GRANITE, LIMESTONE, OAK, QUARTZ}
+use kit::materials::{BASALT, GOLD, GRANITE, LIMESTONE, OAK, QUARTZ, WATER}
 use kit::sky::atmosphere::atmosphere
 use kit::substances::matte::matte
 use kit::substances::pbr::{emissive, glass, glazed, metal}
@@ -59,7 +61,7 @@ use std::io::print
 use std::quat::Quat
 use std::transform::translate
 use world::arena::{
-    arena_brazier_stands, arena_courtyard, arena_flames, arena_pillars, glass_barrage, parry_arc, rival_orb,
+    arena_brazier_stands, arena_courtyard, arena_flames, arena_mist, arena_sea, arena_pillars, glass_barrage, parry_arc, rival_orb,
     ward_halo, ward_tether,
 }
 use world::candlestick::candlestick
@@ -105,6 +107,9 @@ const PACE: f32 = 0.016667
 const WALK_SPEED: f32 = 1.4
 const AT = vec3(2.0, 0.0, 3.5)
 const SUN = vec3(0.3, 0.6, 0.74)
+/// The arena's sea's greatest rise over run: its three swells' heights times their rates across
+/// it, summed (`world::arena::ArenaSea`), and a little over.
+const SEA_SLOPE: f32 = 0.2
 const EXPOSURE: f32 = 1.2
 
 /// The rays a look of the reference's sends (its tests, at the end of the file).
@@ -384,17 +389,18 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let moving = one(orb)
         let golden_sky = atmosphere(vec3(-0.65, 0.24, 0.72), turbidity: 2.4, intensity: 1.1)
         let cin_look = cinema(EXPOSURE * 1.15, bloom_strength: 0.09, bloom_threshold: 1.2)
-        drawn = p.sight.draw_beside(still, moving, golden_sky, cin_look, STAGE_EYE, width, height)
+        drawn = p.sight.draw_beside(still, moving, NoMedium {}, golden_sky, cin_look, STAGE_EYE, width, height)
     } else if SCENE == 10 {
         let hero = creature_body(posed(p, t), Quat::axis_angle(vec3(0.0, 1.0, 0.0), 1.5707963), vec3(-2.75, 0.0, 0.20))
         let rival = creature_body(posed(p, t + 0.55), Quat::axis_angle(vec3(0.0, 1.0, 0.0), -1.5707963), vec3(3.75, 0.0, 0.05))
         let still = one(arena_courtyard()).and(one(arena_pillars())).and(one(arena_brazier_stands())).and(take hero).and(take rival)
-        let moving = one(arena_flames(t).union())
+        let moving = all(arena_flames(t))
             .and(one(parry_arc(t)))
             .and(one(ward_halo(t)))
             .and(one(ward_tether(t)))
             .and(one(rival_orb(t)))
-            .and(one(glass_barrage(t).union()))
+            .and(all(glass_barrage(t)))
+            .and(one(height_field(arena_sea(t), lo: vec3(-60.0, -4.0, -60.0), hi: vec3(60.0, -0.4, 60.0), slope: SEA_SLOPE, material: WATER)))
         let arena_sky = atmosphere(
             vec3(0.62, 0.14, -0.77),
             turbidity: 2.8,
@@ -409,7 +415,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         } else if VIEW == 5 {
             turning_eye(ARENA_EYE, p.frames)
         } else { ARENA_EYE }
-        drawn = p.sight.draw_beside(still, moving, arena_sky, arena_look, arena_eye, width, height)
+        drawn = p.sight.draw_beside(still, moving, arena_mist(t), arena_sky, arena_look, arena_eye, width, height)
     } else if SCENE == 11 {
         let cit_sky = atmosphere(vec3(-0.42, 0.36, 0.83), turbidity: 2.2, intensity: 1.05)
         let cit_look = cinema(EXPOSURE * 1.05, bloom_strength: 0.05, bloom_threshold: 1.5)
@@ -532,7 +538,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             .union(cuboid(vec3(0.3, 0.8, 0.3)).translate(vec3(0.0, 0.8, -1.2)))
             .with(matte(vec3(0.6, 0.55, 0.5)))
             .of(GRANITE)
-        drawn = p.sight.draw_beside(one(still), one(ball), sky, look, STAGE_EYE, width, height)
+        drawn = p.sight.draw_beside(one(still), one(ball), NoMedium {}, sky, look, STAGE_EYE, width, height)
     } else if SCENE == 17 {
         let floor = cuboid(vec3(40.0, 0.25, 40.0))
             .translate(vec3(0.0, -0.25, 0.0))
@@ -571,7 +577,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             intensity: 0.85,
         )
         let parry_look = cinema(EXPOSURE * 0.88, bloom_strength: 0.065, bloom_threshold: 1.65)
-        drawn = p.sight.draw_beside(still, moving, parry_sky, parry_look, PARRY_EYE, width, height)
+        drawn = p.sight.draw_beside(still, moving, now.sand, parry_sky, parry_look, PARRY_EYE, width, height)
     } else if SCENE >= 2 {
         // The creature alone.
         let eye = if SCENE == 2 { BODY_FAR } else { BODY_NEAR }
