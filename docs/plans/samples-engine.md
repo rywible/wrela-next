@@ -30,7 +30,7 @@ This plan does not promise these things:
 
 ## 2. Targets
 
-All targets are for the M4. The second machine is for correctness only.
+All work and all targets of this plan are on the M4. This plan uses no other machine.
 
 ### The frame
 
@@ -132,7 +132,6 @@ Obey `AGENTS.md` in each phase. These rules are added:
 
 - Start each phase with its check. If the check is not there, build the check first.
 - Put each new number in `tools/gate.json` in the phase that makes it.
-- Complete each phase on the two machines. Do the frame-time measurements on the M4 only.
 - Put the measurements in the commit message. Do not put them in this file.
 - If a phase does not get to its target, find the cause and use a different method. If the
   target is wrong, tell the owner how far the work is from it. The owner decides.
@@ -171,9 +170,9 @@ gate uses it.
 9. Make the gate of the engine. It has these steps: the layers, the tests, the hole audit of
    the marcher, the judge of samples against the field, the span of a tour, the longest late
    run, and the memory of the store.
-10. Start `tools/gate.json` with no marks. Do a run on each machine. Set the marks from those
-    runs.
-11. Change `AGENTS.md` rule 5 to name the steps of the new gate.
+10. Start `tools/gate.json` with no marks. Do a run on the M4. Set the marks from that run.
+11. Change `AGENTS.md` rules 4 and 5: the M4 is the machine, and rule 5 names the steps of the
+    new gate.
 12. Make the tools agree with the one path: `tools/gate`, `tools/audit`, `tools/bench` and
     `tools/march`.
 
@@ -181,7 +180,7 @@ After this phase, a scene with a body, a medium or particles is not complete. A 
 slowly from its field. A medium and particles are not drawn. Phases 6 and 7 complete them.
 
 Done when: `lib/engine/mesh` is not there, no setting selects a method to draw, each scene
-compiles and shows a picture, and `tools/gate --full` passes on the two machines.
+compiles and shows a picture, and `tools/gate --full` passes.
 
 ### Phase 2: the engine finds the kinds
 
@@ -381,7 +380,7 @@ Do these in the order that the owner sets.
 | 11. The upscale | 5, 6, 7, 10 |
 
 Phases 5 to 9 do not need each other. Different agents can do them at the same time, each on
-its own branch. Only one run can use the GPU of a machine at a time.
+its own branch. Only one run can use the GPU at a time.
 
 ## 8. Do not build these
 
@@ -399,7 +398,6 @@ Each of these was measured and did not hold, or is against a decision.
 | Decision | The recommendation |
 | --- | --- |
 | Approve this plan and its order | Approve |
-| The second machine: its checkout holds the work of a different session | Free it, or permit a second checkout for this branch |
 | The limit of the store's memory | 2 GiB on the M4 |
 | The load time that makes a file on disk necessary (phase 3) | 2 seconds for a scene |
 | Bodies: the method if rigid bones do not hold the numbers | Decide after the experiment of phase 6 |
@@ -416,7 +414,6 @@ Each of these was measured and did not hold, or is against a decision.
 | A joint of a body costs too much or looks wrong | Phase 6 starts with an experiment and a judge. The owner decides before the full build. |
 | The proof cannot decide many nodes | An undecided node is a samples node. The picture stays correct. Only the saving decreases. |
 | A turned frame loses detail at creases | Phase 9 keeps a crease as an operator, with a judge of a turned frame. |
-| A method works on one machine only | Each phase is complete only after the run on the second machine |
 | The store is larger than its limit on a large world | The gate holds the store's memory on each gate scene. Phase 12 loads kinds as the eye moves. |
 
 ## 11. Work that is not in this plan
