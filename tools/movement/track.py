@@ -377,10 +377,6 @@ class Sim:
 # ---- what the net reads, and the reward --------------------------------------------------------
 
 AHEAD = (1, 3, 6, 12)
-# Frames farther ahead (`--far`, at 30 a second), read after all else so a net trained without
-# them widens to them (`widened`): a karate kick's step into it, 0.3 s at up to 2.25 m/s, set up
-# by a weight shift before it, against 0.4 s seen.
-FAR = ()
 
 
 def rot6d(q):
@@ -413,8 +409,8 @@ def observe(sim):
     parts.append(0.1 * sim.qvel[:, 6:])
     rel = act_x[:, 1:] - root_x[:, None]
     parts.append(quat_rotate(hq[:, None].expand(-1, rel.shape[1], -1), rel).reshape(n, -1))
-    def ahead(a):
-        # `a` is in frames at 30 a second: the same times at the clips' rate.
+    for a in AHEAD:
+        # `AHEAD` is in frames at 30 a second: the same times at the clips' rate.
         g = sim.global_frame(max(1, int(round(a * sim.rate / 30.0))))
         # Direct per-body error vector to target (includes both root drift and local pose),
         # plus target root orientation, target root linear velocity, and joint angle deltas.
@@ -423,13 +419,9 @@ def observe(sim):
         parts.append(rot6d(quat_mul(hq, sim.ref_r[g][:, 0])))
         parts.append(quat_rotate(hq, sim.ref_vel(g)[:, :3]))
         parts.append(sim.ref_q[g][:, 7:] - sim.qpos[:, 7:])
-    for a in AHEAD:
-        ahead(a)
     if sim.read_last:
         # The muscles' state: what is applied (the last action itself where there is no lag).
         parts.append(sim.applied if sim.activation_ms > 0.0 else sim.last_act)
-    for a in FAR:
-        ahead(a)
     return torch.cat(parts, -1)
 
 
@@ -1384,7 +1376,6 @@ def main():
                         "speed) and write them as a filtered capture")
     p.add_argument("--clip", default="100style/Neutral_FW", help="the clip of --variants")
     p.add_argument("--teacher", default="", help="distill: a trained tracker (a checkpoint or tracker.pt) the net learns from")
-    p.add_argument("--far", default="", help="frames farther ahead the net reads (at 30 a second, e.g. 18,24), after all else")
     p.add_argument("--teacher-for", default="", help="distill from several teachers: SOURCE=K,... the clips of SOURCE to the Kth of --teacher (others to the first)")
     p.add_argument("--teacher-hidden", default="1024,512,256")
     p.add_argument("--teacher-arch", default="mlp", choices=["mlp", "res", "moe"])
@@ -1397,8 +1388,6 @@ def main():
     p.add_argument("--weights", default="",
                    help="a trained tracker (tracker.pt): train nothing, play every clip of the refs to its end")
     a = p.parse_args(run.args)
-    global FAR
-    FAR = tuple(int(x) for x in a.far.split(",") if x)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     wp.init()
     torch.manual_seed(run.seed)

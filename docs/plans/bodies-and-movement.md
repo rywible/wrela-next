@@ -432,6 +432,8 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-29 | `w2` (L4): the whole import with each lost support lowered to the floor (4,517 clips): w1's weights (1052 updates, 69.4%), 2500 updates, stopped | 6.91 |
 | 2026-11-29 | `k1-leaked` (L4): a karate specialist (trained on its 166 test clips too: stopped): karate's 1,190 clips alone, w2's 1474 updates (karate 28%), 1500 updates, stopped | 1.88 |
 | 2026-11-30 | `k1` (L4): a karate specialist (its test clips held out): karate's 1,190 clips alone, w2's 1474 updates (karate 28%), 1500 updates, done | 6.05 |
+| 2026-11-30 | `k2a` (L4): karate from k1's last checkpoint, 500 updates, as it is or reading 0.6 and 0.8 s ahead too: k2a (as it is), done | 2.15 |
+| 2026-11-30 | `k2b` (L4): karate from k1's last checkpoint, 500 updates, as it is or reading 0.6 and 0.8 s ahead too: k2b --far 18,24, done | 2.43 |
 
 #### A new machine
 
@@ -1202,7 +1204,10 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   units): 32.0, 37.9, 44.2, 48.0, 51.4, 57.0, 60.2% of the training clips followed at 0 to 1,500
   updates, the test clips with them (30.5% to 61.0% at its end). Then 500 updates more from its
   end as it is (`k2a`) and reading 0.6 and 0.8 s ahead too (`k2b`, `--far 18,24`: the net saw 0.4
-  s, and a kick's step into it lasts 0.3 s after its weight shift).
+  s, and a kick's step into it lasts 0.3 s after its weight shift). 500 updates each, the same seed:
+  `k2a` 59.9, 62.1, 64.7% (the test clips 66.5% at its end), `k2b` 60.3, 64.8, 65.2% (65.2%),
+  12% slower (21,260 samples a second against 24,160): the same within 5 clips, and the option
+  is gone.
 - The clips' own check on the whole import at 60 frames a second (2026-11-28, `refs_check.py`):
   ACCAD 41.6% of its clips with a fault, 100STYLE 11.8%, CeTI 9.3% (the benchmark 20.9, 10.7,
   13.3%): what a tracker is given before any training. Found and repaired:
