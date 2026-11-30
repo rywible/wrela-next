@@ -127,6 +127,11 @@ def main():
     names, starts, lengths, chunks, which = [], [], [], [], []
     nq, rate, total, missing, trimmed, dropped = None, None, 0, 0, 0, 0
     for s in a.sets:
+        # A set is named by its file (`training`, `test`, `calibration`): the tracker holds out
+        # the clips of `test` alone, and a list named otherwise (`karate-test.txt`, 2026-11-29: k1
+        # trained on karate's 166 test clips) would be trained on.
+        if (os.path.basename(s)[:-4] if s.endswith(".txt") else s) not in ("training", "test", "calibration"):
+            raise SystemExit(f"pack: {s}: a set's file is training.txt, test.txt or calibration.txt")
         path = s if s.endswith(".txt") else os.path.join(ROOT, "tools/movement/split", f"{s}.txt")
         lines = [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
         if a.most:

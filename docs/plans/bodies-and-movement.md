@@ -430,6 +430,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-29 | `d1` (L4): distillation probe: f5 (1.55 M) teaches mlp 256,256,256 on the benchmark (128 clips), DAgger, 400 steps, done | 1.07 |
 | 2026-11-29 | `w1` (L4): the whole import with karate, multiact and pushes (4,514 clips, 32.4 h): r5's weights (runs 60.7%), 3000 updates, stopped | 5.32 |
 | 2026-11-29 | `w2` (L4): the whole import with each lost support lowered to the floor (4,517 clips): w1's weights (1052 updates, 69.4%), 2500 updates, stopped | 6.91 |
+| 2026-11-29 | `k1-leaked` (L4): a karate specialist (trained on its 166 test clips too: stopped): karate's 1,190 clips alone, w2's 1474 updates (karate 28%), 1500 updates, stopped | 1.88 |
 
 #### A new machine
 
