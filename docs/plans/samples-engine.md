@@ -319,7 +319,12 @@ Goal: the engine draws each thing of the game.
 Done when: the scene of the parry holds 33.3 ms, each scene of the game is complete, and the
 gate passes.
 
-Steps 2 and 3 are built (2026-11-30). A frame of still things beside things that stay fields
+Steps 1 to 4 are built (2026-11-30). The things that stay fields today: the bolt
+(`world::parry::bolt`), the branch of glass and its pieces as they hang and fall, the ward's
+halo and tether, the braziers' flames, the spell's orb, the glass barrage, and SCENE 15's ball;
+the sand in the air and the sea are not drawn yet (steps 5 to 7). A field's work is held to its
+stated budget by the compiler (`@budget(work: n)`, E0710, naming the calls that do most of it),
+no more than `matter::verify::FIELD_WORK_MOST` (`tools/layers` rule 7). A frame of still things beside things that stay fields
 (`march::sight::Sight::draw_beside`) draws the store's boxes, then marches the eye's rays through
 the fields alone, each no farther than the surface the boxes drew at its pixel. The rays toward
 the sun go through the store and, apart, through the fields; the light takes the less of the two.
