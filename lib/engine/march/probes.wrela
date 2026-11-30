@@ -16,7 +16,7 @@
 // The light at a surface reads the probes round it (`ProbeField::read`, the eight round the
 // point a little off the surface, each as near as it is and as much as it is on the surface's
 // side): the sky's light along each way it gathers, times how much of the sky the probes see
-// that way, and the world's light along it (`probed_along`).
+// that way, and the world's light along it (`probed_round`).
 //
 // (Spherical harmonics for light: R. Ramamoorthi and P. Hanrahan, "An Efficient Representation
 // for Irradiance Environment Maps", SIGGRAPH 2001. The probes' grid moving with the eye, each
@@ -40,7 +40,7 @@ pub const PY: u32 = 16
 pub const PZ: u32 = 32
 pub const FINE_STEP: f32 = 0.5
 pub const COARSE_STEP: f32 = 2.0
-pub const PROBE_SHARE: u32 = 32
+pub const PROBE_SHARE: u32 = 64
 pub const PROBE_RAYS: u32 = 16
 
 /// The probes a frame sends rays from.
@@ -177,17 +177,24 @@ fn along(c: vec4, w: vec3) -> f32 {
     c.x * SH_0 + SH_1 * dot(c.yzw, w)
 }
 
-/// The light along `w` (unit) at a surface the probes round it saw as `read` (`probes_read`), its
-/// sky's light along `w` being `sky`: the sky times how much of it they see that way, and the
-/// world's light; where they are not trusted, the sky as if nothing were in its way.
-pub fn probed_along(read: (vec4, vec4, vec4, vec4, f32), sky: vec3, w: vec3) -> vec3 {
+/// The light all round a surface facing `n`, its reflection `refl` (unit), as the probes round it
+/// saw it (`read`, `probes_read`): the open sky's irradiance on it (`irradiance`) and its light
+/// along the reflection (`glossy`, `sharp`, prefiltered), each as much as the probes see of the
+/// sky that way (over the cosine's lobe, and along the reflection), with the world's light added;
+/// where they are not trusted, the open sky's.
+pub fn probed_round(read: (vec4, vec4, vec4, vec4, f32), n: vec3, refl: vec3, irradiance: vec3, glossy: vec3, sharp: vec3) -> (vec3, vec3, vec3) {
     let (a, r, g, b, trust) = read
     if trust <= 0.0 {
-        return sky
+        return (irradiance, glossy, sharp)
     }
-    let seen = clamp(along(a, w), 0.0, 1.0)
-    let world = max(vec3(along(r, w), along(g, w), along(b, w)), vec3(0.0))
-    mix(sky, sky * seen + world, trust)
+    let seen_n = clamp(cosined(a, n) / PI, 0.0, 1.0)
+    let seen_r = clamp(along(a, refl), 0.0, 1.0)
+    let world_r = max(vec3(along(r, refl), along(g, refl), along(b, refl)), vec3(0.0))
+    (
+        mix(irradiance, irradiance * seen_n + world_irradiance(r, g, b, n), trust),
+        mix(glossy, glossy * seen_r + world_r, trust),
+        mix(sharp, sharp * seen_r + world_r, trust),
+    )
 }
 
 /// The irradiance the probes' world's light (`r`, `g`, `b`) lays on a face facing `n`: each band
@@ -473,10 +480,10 @@ impl Probes {
         let turn = fract(f32(self.frame) * 0.0618034)
         let all = self.field()
         self.fine.sent(stored, star, diff, smp, lights, count, all, eye, phase, turn)
-        // (The coarse grid, whose light changes the slowest across it, every other frame: each of
-        // its probes renewed each `2 * PROBE_SHARE` frames.)
-        if self.frame % 2 == 0 || !self.on {
-            self.coarse.sent(stored, star, diff, smp, lights, count, all, eye, (self.frame / 2) % PROBE_SHARE, turn)
+        // (The coarse grid, whose light changes the slowest across it, every fourth frame: each of
+        // its probes renewed each `4 * PROBE_SHARE` frames.)
+        if self.frame % 4 == 0 || !self.on {
+            self.coarse.sent(stored, star, diff, smp, lights, count, all, eye, (self.frame / 4) % PROBE_SHARE, turn)
         }
         self.frame += 1
         self.on = true

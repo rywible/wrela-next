@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""The judge of the upscale: the engine's picture made by its upscale, from a picture `--scale`
+times smaller each way, held to the picture it draws at the screen's own size. Usage:
+
+    tools/upscale --scene N [--view V] [--size 2560x1664] [--scale 2] [--from F] [--frames K]
+                  [--moving] [--json FILE] [--keep DIR]
+
+Builds game/scenes with SCENE, VIEW and SCALE set (and SCALE 1), runs each through tools/gpu to
+frame F + K, and keeps frames F to F + K - 1 of each as PNGs.
+
+Still (the default): the eye stands. The screen-size picture's rays move through their pixels a
+frame at a time (`JITTER`), and its K frames' mean (of their light, linear, as a sensor gathers
+it) is it supersampled; its noise is its first half's mean against its second's. The upscale's
+last frame (all it has gathered) is held to that mean.
+
+--moving: the eye moves (a walk, a turn). Each frame of the upscale is held to the same frame at
+the screen's size; the measures are their means over the K frames, and the noise is the
+screen-size picture's frames against each one before.
+
+Printed, over all pixels and over edge pixels alone (where the screen-size picture steps more
+than 24/255 to a neighbour), as tools/same: the share over 8/255 apart and the mean difference
+(255ths, the most of a channel). With --json, written to FILE too.
+
+Exit status: 0; 1 where a run fails; 2 for a usage error.
+"""
+
+import glob
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+from PIL import Image
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TOOLS)
+SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "upscale")
+EDGE = 24
+
+
+def build(out, settings):
+    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out]
+    for k, v in settings.items():
+        cmd += ["--set", f"{k}={v}"]
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return p.returncode == 0 and not any(l.startswith("error") for l in p.stdout.splitlines())
+
+
+def frames(build_dir, size, first, count, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    for f in glob.glob(os.path.join(out_dir, "*.png")):
+        os.remove(f)
+    base = os.path.join(out_dir, "f.png")
+    status = subprocess.call([os.path.join(TOOLS, "gpu"), "--timeout", "1800", build_dir, "--frames", str(first + count), "--size", size,
+                              "--png", base, "--every", "1", "--png-from", str(first)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    names = sorted(glob.glob(os.path.join(out_dir, "f-*.png")))
+    if status != 0 or len(names) < count:
+        return None
+    return [np.asarray(Image.open(n).convert("RGB")).astype(np.float32) for n in names[-count:]]
+
+
+def linear(a):
+    """An encoded (sRGB) picture's linear light, 0 to 1."""
+    c = a / 255.0
+    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+
+
+def encoded(l):
+    """Linear light, 0 to 1, as the screen shows it (sRGB), 0 to 255."""
+    l = np.clip(l, 0.0, 1.0)
+    return np.where(l <= 0.0031308, l * 12.92, 1.055 * l ** (1.0 / 2.4) - 0.055) * 255.0
+
+
+def mean_light(pics):
+    """The mean of pictures as light: their linear light averaged (as a sensor gathers it over
+    the frames), shown as the screen shows it."""
+    return encoded(np.mean([linear(p) for p in pics], axis=0))
+
+
+def edges(a):
+    g = np.abs(np.diff(a, axis=1)).max(axis=2) > EDGE
+    h = np.abs(np.diff(a, axis=0)).max(axis=2) > EDGE
+    e = np.zeros(a.shape[:2], dtype=bool)
+    e[:, :-1] |= g
+    e[:, 1:] |= g
+    e[:-1, :] |= h
+    e[1:, :] |= h
+    return e
+
+
+def apart(a, b, e):
+    d = np.abs(a - b).max(axis=2)
+    return {"over8": float((d > 8).mean() * 100), "mean": float(d.mean()),
+            "edge_over8": float((d[e] > 8).mean() * 100) if e.any() else 0.0, "edge_mean": float(d[e].mean()) if e.any() else 0.0}
+
+
+def main(argv):
+    scene, view, size, scale, first, count, moving, out, keep = None, 0, "2560x1664", 2, 300, 32, False, None, None
+    i = 0
+    try:
+        while i < len(argv):
+            a = argv[i]
+            if a == "--moving":
+                moving = True
+                i += 1
+                continue
+            v = argv[i + 1]
+            if a == "--scene":
+                scene = int(v)
+            elif a == "--view":
+                view = int(v)
+            elif a == "--size":
+                size = v
+            elif a == "--scale":
+                scale = int(v)
+            elif a == "--from":
+                first = int(v)
+            elif a == "--frames":
+                count = int(v)
+            elif a == "--json":
+                out = v
+            elif a == "--keep":
+                keep = v
+            else:
+                raise ValueError(a)
+            i += 2
+        assert scene is not None and count >= 2
+    except (ValueError, AssertionError, IndexError):
+        print(__doc__, file=sys.stderr)
+        return 2
+    work = keep or os.path.join(SCRATCH, f"{scene}_{view}")
+    pics = {}
+    for name, s in (("native", 1), ("upscaled", scale)):
+        b = os.path.join(work, f"build_{name}")
+        # (Still, the screen-size picture's rays move through their pixels a frame at a time, so
+        # its frames' mean is the picture supersampled.)
+        if not build(b, {"SCENE": scene, "VIEW": view, "SCALE": s, "JITTER": "true" if s == 1 and not moving else "false"}):
+            print(f"upscale: the {name} build fails", file=sys.stderr)
+            return 1
+        got = frames(b, size, first, count, os.path.join(work, name))
+        if got is None:
+            print(f"upscale: the {name} run fails", file=sys.stderr)
+            return 1
+        pics[name] = got
+    n, u = pics["native"], pics["upscaled"]
+    if moving:
+        meas = [apart(n[k], u[k], edges(n[k])) for k in range(count)]
+        noise = [apart(n[k], n[k - 1], edges(n[k])) for k in range(1, count)]
+        avg = lambda ms: {k: float(np.mean([m[k] for m in ms])) for k in ms[0]}
+        res, floor = avg(meas), avg(noise)
+    else:
+        mean = mean_light(n)
+        half = count // 2
+        e = edges(mean)
+        res = apart(mean, u[-1], e)
+        floor = apart(mean_light(n[:half]), mean_light(n[half:]), e)
+    print(f"upscale: SCENE {scene} VIEW {view} {'moving' if moving else 'still'}, {size} from 1/{scale}: over 8/255 apart {res['over8']:.3f}% (edges {res['edge_over8']:.3f}%), mean {res['mean']:.3f}/255 (edges {res['edge_mean']:.3f}); the screen-size picture's own noise {floor['over8']:.3f}% (edges {floor['edge_over8']:.3f}%), mean {floor['mean']:.3f}")
+    if out:
+        with open(out, "w") as f:
+            json.dump({"result": res, "noise": floor}, f)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

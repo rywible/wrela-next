@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies,far,light] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies,far,light,upscale,window] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -49,6 +49,20 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            SCENE 19 VIEW 2 (the stage at night by a hot block of iron, a light the engine finds):
            the pixels over 8/255 apart, each no more than its mark (the reference's own noise, its
            halves apart, said beside it).
+  upscale  The judge of the upscale (`tools/upscale`, 2560x1664 from 1280x832): SCENE 13 VIEW 1
+           still (held to its screen-size picture supersampled), VIEW 4 running, VIEW 5 turning and
+           VIEW 7 (its second table turning and moving), each frame held to the screen-size frame:
+           the pixels over 8/255 apart, each no more than its mark.
+
+  window   The delay from an input to its light on the display (2560x1600, a window: run only when
+           named, `--only window`, and only after the owner says yes to that run, AGENTS.md rule
+           2): SCENE 13 VIEW 4 (the eye running) for `WINDOW_FRAMES` frames at the display's
+           refresh, the host's pacer taking each frame's input as late as it can; the median, once
+           settled, from a frame's input to its being shown, no more than `DELAY_MOST` (two frames
+           of 33.3 ms) and its mark.
+
+The frames are timed at the screen's size, 2560x1664 (`SHOWN`), the engine drawing 1280x832;
+the judges of samples, of flicker and of light draw 1280x832 at that size (`SCALE` 1).
 
 --quick leaves the still scenes, the tour, the many, the bodies and the long view out and tests lib/engine alone. --only runs the steps named. --update
 writes what was measured as the marks of the steps that ran (after a change that is meant to
@@ -75,9 +89,15 @@ TOOLS = os.path.join(ROOT, "tools")
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
-STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies", "far", "light"]
+# (The steps a run takes only where named: `window` opens a window, which the owner says yes to
+# each time, AGENTS.md rule 2.)
+NAMED = ["window"]
+STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies", "far", "light", "upscale"]
 AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
 SIZE = "1280x832"
+# (The screen's size, which the frames are timed at: the engine draws half of it each way, `SCALE`,
+# and its upscale makes the screen's picture.)
+SHOWN = "2560x1664"
 # The judge's frame (the scene's `JUDGE_AT`, and the frames the samples under the store take to
 # bake before it), and the frame whose passes are timed alone.
 JUDGE_FRAMES = 320
@@ -255,7 +275,7 @@ def judged(text):
 def step_samples(res, opts):
     say("the judge of samples against the field")
     out = os.path.join(SCRATCH, "samples")
-    ok, note = build(out, {"SCENE": 13, "VIEW": 1, "JUDGE": "true"})
+    ok, note = build(out, {"SCENE": 13, "VIEW": 1, "JUDGE": "true", "SCALE": 1})
     if not ok:
         res.must("samples: the build", "builds", "fails", False, note[:120])
         return
@@ -292,7 +312,7 @@ WEIGHS = re.compile(r"store: kind (\d+) weighs ([\d.e+-]+) kg")
 def step_kinds(res, opts):
     say("the kinds")
     out = os.path.join(SCRATCH, "kinds")
-    ok, note = build(out, {"SCENE": 13, "VIEW": 6})
+    ok, note = build(out, {"SCENE": 13, "VIEW": 6, "SCALE": 1})
     if not ok:
         res.must("kinds: the build", "builds", "fails", False, note[:120])
         return
@@ -320,7 +340,7 @@ def step_still(res, opts):
     for scene, view in STILL:
         say(f"the judge of SCENE {scene} VIEW {view}")
         out = os.path.join(SCRATCH, f"still_{scene}_{view}")
-        ok, note = build(out, {"SCENE": scene, "VIEW": view, "JUDGE": "true", "JUDGE_AT": STILL_AT})
+        ok, note = build(out, {"SCENE": scene, "VIEW": view, "JUDGE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1})
         what = f"still {scene}/{view}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
@@ -344,7 +364,7 @@ def step_bodies(res, opts):
     for view in range(BODY_POSES):
         say(f"the judge of the body, pose {view}")
         out = os.path.join(SCRATCH, f"body_{view}")
-        ok, note = build(out, {"SCENE": 18, "VIEW": view, "JUDGE": "true", "JUDGE_AT": BODY_AT})
+        ok, note = build(out, {"SCENE": 18, "VIEW": view, "JUDGE": "true", "JUDGE_AT": BODY_AT, "SCALE": 1})
         what = f"bodies: pose {view}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
@@ -367,7 +387,7 @@ def step_bodies(res, opts):
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
             continue
-        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(MANY_FRAMES), "--timestamps"])
+        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(MANY_FRAMES), "--timestamps"])
         spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
         timed = [spans[f] for f in range(MANY_TIMED[0], MANY_TIMED[1] + 1) if f in spans]
         if p.returncode != 0 or not timed:
@@ -391,7 +411,7 @@ def passes_of(text):
 def step_far(res, opts):
     say("the judge of flicker on the long view")
     out = os.path.join(SCRATCH, "far_flicker")
-    ok, note = build(out, {"SCENE": 1, "VIEW": 1, "FLICKER": "true", "FLICKER_FROM": FAR_RUN[0], "FLICKER_TO": FAR_RUN[1]})
+    ok, note = build(out, {"SCENE": 1, "VIEW": 1, "FLICKER": "true", "FLICKER_FROM": FAR_RUN[0], "FLICKER_TO": FAR_RUN[1], "SCALE": 1})
     if not ok:
         res.must("far: the build", "builds", "fails", False, note[:120])
         return
@@ -414,7 +434,7 @@ def step_far(res, opts):
     if not ok:
         res.must("far: the build of the work", "builds", "fails", False, note[:120])
         return
-    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(NEAR_AT[1] + 1), "--timestamps", "--serial"])
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(NEAR_AT[1] + 1), "--timestamps", "--serial"])
     frames = passes_of(p.stdout)
     far = [frames[f] for f in range(FAR_AT[0], FAR_AT[1] + 1) if f in frames]
     near = [frames[f] for f in range(NEAR_AT[0], NEAR_AT[1] + 1) if f in frames]
@@ -432,7 +452,7 @@ def step_light(res, opts):
     for name, view, light, looks, frames in LIGHTS:
         say(f"the judge of light: {name}")
         out = os.path.join(SCRATCH, f"light_{name}")
-        ok, note = build(out, {"SCENE": 19, "VIEW": view, "LIGHT_JUDGE": "true", "LIGHT": light, "LIGHT_LOOKS": looks})
+        ok, note = build(out, {"SCENE": 19, "VIEW": view, "LIGHT_JUDGE": "true", "LIGHT": light, "LIGHT_LOOKS": looks, "SCALE": 1})
         what = f"light: {name}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
@@ -445,6 +465,44 @@ def step_light(res, opts):
         res.hold(f"light/{name}", f"{what}: over 8/255 apart (the reference's own {float(m.group(4)):.2f}%)", round(float(m.group(2)), 2), room=SHARE_ROOM, unit="%")
 
 
+UPSCALES = [("still", 1, ["--frames", "64", "--from", "500"]), ("running", 4, ["--frames", "32", "--from", "300", "--moving"]),
+            ("turning", 5, ["--frames", "32", "--from", "300", "--moving"]), ("table", 7, ["--frames", "32", "--from", "300", "--moving"])]
+UPSCALE_SAID = re.compile(r"upscale: .*over 8/255 apart ([\d.]+)% \(edges ([\d.]+)%\)")
+
+
+def step_upscale(res, opts):
+    for name, view, args in UPSCALES:
+        say(f"the judge of the upscale: {name}")
+        p = run([os.path.join(TOOLS, "upscale"), "--scene", "13", "--view", str(view)] + args)
+        m = UPSCALE_SAID.search(p.stdout)
+        if p.returncode != 0 or m is None:
+            res.must(f"upscale: {name}", "runs", "fails", False, (p.stdout.strip().splitlines() or [""])[-1][:120])
+            continue
+        res.hold(f"upscale/{name}", f"upscale: {name}: over 8/255 apart (edges {float(m.group(2)):.1f}%)", round(float(m.group(1)), 2), room=SHARE_ROOM, unit="%")
+
+
+WINDOW_FRAMES = 300
+DELAY_MOST = 66.7
+SETTLED = re.compile(r"settled \(the second half\): median ([\d.]+) ms, 90th percentile ([\d.]+) ms, worst ([\d.]+) ms; ([\d.]+) frames a second")
+
+
+def step_window(res, opts):
+    say("the delay from an input to the display (a window)")
+    out = os.path.join(SCRATCH, "window")
+    ok, note = build(out, {"SCENE": 13, "VIEW": 4})
+    if not ok:
+        res.must("window: the build", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "300", out, "--window", "--frames", str(WINDOW_FRAMES), "--size", "2560x1600"])
+    m = SETTLED.search(p.stdout)
+    if p.returncode != 0 or m is None:
+        res.must("window: the run", "runs", "fails", False)
+        return
+    median = float(m.group(1))
+    res.must("window: input to shown, median", f"{DELAY_MOST} ms at the most", f"{median:.1f} ms (90th {float(m.group(2)):.1f}, {float(m.group(4)):.1f} frames a second)", median <= DELAY_MOST)
+    res.hold("window/delay", "window: input to shown, median", round(median, 1), share=TIME_ROOM, room=4.0, unit=" ms")
+
+
 def step_many(res, opts):
     say("the many")
     out = os.path.join(SCRATCH, "many")
@@ -452,7 +510,7 @@ def step_many(res, opts):
     if not ok:
         res.must("many: the build", "builds", "fails", False, note[:120])
         return
-    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(MANY_FRAMES), "--timestamps"])
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(MANY_FRAMES), "--timestamps"])
     spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
     timed = [spans[f] for f in range(MANY_TIMED[0], MANY_TIMED[1] + 1) if f in spans]
     if p.returncode != 0 or not timed:
@@ -471,7 +529,7 @@ def step_tour(res, opts):
         return
     # (The frames the samples under the store take to bake are not the scene's: 60 is room.)
     frames = 60 + TOUR_STILL + TOUR_WALK + 10
-    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(frames), "--timestamps"])
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(frames), "--timestamps"])
     # (The frames the store takes to load its kinds' coarsest bricks are drawn by no one.)
     m = re.search(r"store: loaded in [\d.]+ ms and (\d+) frames", p.stdout)
     spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
@@ -527,9 +585,9 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies", "far", "light"))]
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies", "far", "light", "upscale"))]
     for s in steps:
-        if s not in STEPS:
+        if s not in STEPS + NAMED:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
             return 2
     os.makedirs(SCRATCH, exist_ok=True)
@@ -541,8 +599,8 @@ def main():
     res = Results(marks, opts["update"])
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
-            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies, "far": step_far, "light": step_light}
-    for s in STEPS:
+            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies, "far": step_far, "light": step_light, "upscale": step_upscale, "window": step_window}
+    for s in STEPS + NAMED:
         if s in steps:
             t0 = time.time()
             todo[s](res, opts)

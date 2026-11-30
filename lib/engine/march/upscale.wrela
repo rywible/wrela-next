@@ -14,9 +14,10 @@
 use picture::eye::View
 use picture::screen::{cover, luma}
 use std::gpu::{
-    Address, Filter, FragCoord, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass, copy_texture,
+    Address, Filter, FragCoord, GpuSpan, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass,
     draw, label, sampler, texture,
 }
+use std::quat::Quat
 
 /// The most a pixel's history weighs, in this frame's samples: about as many frames as it
 /// gathers when nothing moves.
@@ -84,6 +85,9 @@ fn upscaled(
     last_v: View,
     scale: f32,
     valid: u32,
+    which: Texture<R32Uint>,
+    moves: [vec4],
+    moves_n: u32,
 ) -> vec4 {
     let lw = i32(low_v.size.x)
     let lh = i32(low_v.size.y)
@@ -95,8 +99,6 @@ fn upscaled(
     var weight = 0.0
     var lo = vec3(1.0e6)
     var hi = vec3(-1.0e6)
-    var near_t = 0.0
-    var near_d = 1.0e9
     for dy in -1..2 {
         for dx in -1..2 {
             let k = vec2i(clamp(c.x + dx, 0, lw - 1), clamp(c.y + dy, 0, lh - 1))
@@ -109,20 +111,21 @@ fn upscaled(
             let y = ycocg(col)
             lo = min(lo, y)
             hi = max(hi, y)
-            let dd = dot(d, d)
-            if dd < near_d {
-                near_d = dd
-                near_t = place.load(u32(k.x), u32(k.y)).w
-            }
         }
     }
     let now = sum / max(weight, 1.0e-6)
+    // (The sample nearest the output pixel's middle: its surface, and which instance it is.)
+    let nk = vec2u(u32(clamp(i32(round(at.x - 0.5)), 0, lw - 1)), u32(clamp(i32(round(at.y - 0.5)), 0, lh - 1)))
+    let near_t = place.load(nk.x, nk.y).w
+    let near_w = which.load(nk.x, nk.y)
     if valid == 0 {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
     }
     // Where the output pixel's surface (the nearest sample's) was: its pixel through `last_v`.
     let ray = full.ray(pixel.position.xy)
-    let p = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
+    let here = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
+    // (Where a thing's matter is, where it was: its own motion since, `store::Store::motions`.)
+    let p = if near_w > 0 && near_w - 1 < moves_n { Quat { v: moves[(near_w - 1) * 2] }.rotate(here) + moves[(near_w - 1) * 2 + 1].xyz } else { here }
     let was = last_v.pixel_of(p)
     if was.x < 0.0 || was.y < 0.0 || was.x > last_v.size.x || was.y > last_v.size.y {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
@@ -138,7 +141,6 @@ fn upscaled(
 /// The upscale's history: the full picture by turns in one and the other (its weight in `w`),
 /// the view it was made through, and whether it holds anything.
 pub struct Upscale {
-    pub picture: Texture<Rgba16Float>,
     hist_a: Texture<Rgba16Float>,
     hist_b: Texture<Rgba16Float>,
     smp: Sampler,
@@ -152,7 +154,6 @@ pub struct Upscale {
 /// An upscale, with no history yet.
 pub fn upscale() -> Upscale {
     Upscale {
-        picture: texture(width: 1, height: 1),
         hist_a: texture(width: 1, height: 1),
         hist_b: texture(width: 1, height: 1),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
@@ -162,7 +163,7 @@ pub fn upscale() -> Upscale {
             at: vec3(0.0),
             focal: 1.0,
             forward: vec3(0.0, 0.0, -1.0),
-            spare: 0.0,
+            across: 1.0,
             right: vec3(1.0, 0.0, 0.0),
             spare2: 0.0,
             up: vec3(0.0, 1.0, 0.0),
@@ -176,13 +177,21 @@ pub fn upscale() -> Upscale {
 }
 
 impl Upscale {
+    /// The screen's picture: the history written last.
+    pub fn shown(self) {
+        if self.into_a {
+            picture::screen::show(self.hist_b)
+        } else {
+            picture::screen::show(self.hist_a)
+        }
+    }
+
     /// The full picture (`full`, the screen's size, unjittered) from this frame's smaller one
     /// (`low`, drawn through `low_v`, its surfaces `place`) and the history, into `picture`.
-    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rgba32Float>, full: View, low_v: View) {
+    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rgba32Float>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, full: View, low_v: View) {
         let w = u32(full.size.x)
         let h = u32(full.size.y)
         if self.width != w || self.height != h {
-            self.picture = texture(width: w, height: h)
             self.hist_a = texture(width: w, height: h)
             self.hist_b = texture(width: w, height: h)
             self.valid = false
@@ -194,14 +203,12 @@ impl Upscale {
         let valid: u32 = if self.valid { 1 } else { 0 }
         if self.into_a {
             let pass = begin_pass(mut self.hist_a, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid), vertices: 3)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n), vertices: 3)
             pass.end()
-            copy_texture(from: self.hist_a.level(0), to: self.picture.level_mut(0))
         } else {
             let pass = begin_pass(mut self.hist_b, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid), vertices: 3)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n), vertices: 3)
             pass.end()
-            copy_texture(from: self.hist_b.level(0), to: self.picture.level_mut(0))
         }
         self.into_a = !self.into_a
         self.valid = true

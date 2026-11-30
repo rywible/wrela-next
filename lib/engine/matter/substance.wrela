@@ -183,6 +183,32 @@ impl Substance {
         brdf
     }
 
+    /// The light it sends toward `to` (unit) facing `n` of the light all round it, as the
+    /// split sum takes it (Lazarov, Karis): what it scatters diffusely of `irradiance` (the light
+    /// on a face facing `n`), and what it reflects of `glossy` (the light along its reflection,
+    /// prefiltered for its roughness) by the environment BRDF's scale and bias; a coat reflects
+    /// `sharp` too (the light along the reflection, prefiltered for a coat's gloss), and what is
+    /// under it gets what the coat lets through.
+    pub fn ambient(self, n: vec3, to: vec3, irradiance: vec3, glossy: vec3, sharp: vec3) -> vec3 {
+        let ndv = max(dot(n, to), 1.0e-4)
+        let sw = self.spec_weight()
+        let keep = 1.0 - clamp(self.transmission, 0.0, 1.0)
+        if sw <= 1.0e-5 && self.coat <= 1.0e-5 {
+            return self.albedo * (irradiance * (ONE_OVER_PI * keep))
+        }
+        let r = clamp(self.roughness, 0.04, 1.0)
+        let f0 = self.f0()
+        let f = fresnel_schlick_rough(f0, ndv, r) * sw
+        let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
+        let e = env_brdf_approx(r, ndv)
+        var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * ((f0 * e.x + vec3(e.y)) * sw)
+        if self.coat > 1.0e-4 {
+            let fc = fresnel_schlick(vec3(0.04), ndv).x * clamp(self.coat, 0.0, 1.0)
+            out = out * ((1.0 - fc) * (1.0 - fc)) + sharp * fc
+        }
+        out
+    }
+
     /// Direct light contribution from a directional or local emitter with irradiance `light_rad`
     /// arriving from unit direction `from`, including optional subsurface wrap translucency.
     pub fn shade_direct(self, n: vec3, from: vec3, to: vec3, light_rad: vec3) -> vec3 {

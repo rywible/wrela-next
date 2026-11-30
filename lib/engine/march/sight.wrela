@@ -70,10 +70,15 @@ pub struct Sight {
     light_judge: LightJudge,
     light_made: bool,
     light_done: bool,
+    /// The level of the store a pixel asks, from a voxel of a pixel (`BIAS`): of the pixel it
+    /// draws, where it draws smaller than the screen (`scaled`; where its rays stop is the
+    /// screen's pixel's, `picture::eye::View::across`, but its bricks are as fine as its own
+    /// pixels need).
+    bias: f32,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS }
 }
 
 impl Sight {
@@ -97,13 +102,13 @@ impl Sight {
     /// eye's rays, the pixels they leave marched through the store's field; the rays toward the
     /// sun through the kinds' trees and bricks, those with steps left carried on by the marcher;
     /// the light from the store's field.
-    fn from_store<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32) {
-        let v = view(eye, width, height)
-        let stored = self.store.seen(eye.at, v.pixel(), BIAS)
+    fn from_store<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32) -> View {
+        let v = self.march.view_for(eye, width, height)
+        let stored = self.store.seen(eye.at, v.pixel(), self.bias)
         self.march.lights.begun()
         self.store.lights_placed(mut self.march.lights)
         self.march.size(width, height)
-        self.store.boxed(v, BIAS, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which)
+        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which)
         self.store.finished(world, v, self.march.drawn.place, self.march.which, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c)
         self.march.over(true)
         self.march.given(true)
@@ -112,7 +117,7 @@ impl Sight {
         self.march.over(false)
         self.march.only(2)
         let star = sky.sun()
-        self.store.sun_begun(v, star.way, tan(star.size), BIAS, self.march.drawn.place, mut self.march.sun_b)
+        self.store.sun_begun(v, star.way, tan(star.size), self.bias, self.march.drawn.place, mut self.march.sun_b)
         self.march.sun_given()
         self.march.sun_span(1.0e9, true)
         self.march.draw(one(stored), sky, look, eye, width, height)
@@ -124,10 +129,12 @@ impl Sight {
         }
         self.march.lights.cast(stored)
         self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.count, eye.at)
+        self.march.moves_n = self.store.motions(mut self.march.moves)
         self.truth.lent = Some(self.march.probes.field())
         self.march.only(4)
         self.march.draw(one(stored), sky, look, eye, width, height)
         self.march.only(7)
+        v
     }
 
     /// A frame of `world`, whose things stand still, under `sky` through `eye`, `width` x
@@ -137,8 +144,8 @@ impl Sight {
         if !self.found(world) {
             return false
         }
-        self.from_store(world, sky, look, eye, width, height)
-        self.store.tend(world, view(eye, width, height), BIAS, self.march.drawn.place, self.drawn)
+        let v = self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, self.bias, self.march.drawn.place, self.drawn)
         self.store.said()
         self.drawn += 1
         true
@@ -156,10 +163,10 @@ impl Sight {
         if !self.found(still) {
             return false
         }
-        let v = view(eye, width, height)
-        let stored = self.store.seen(eye.at, v.pixel(), BIAS)
+        let v = self.march.view_for(eye, width, height)
+        let stored = self.store.seen(eye.at, v.pixel(), self.bias)
         self.march.size(width, height)
-        self.store.boxed(v, BIAS, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which)
+        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which)
         self.store.finished(still, v, self.march.drawn.place, self.march.which, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c)
         self.grains.stepped(swarm, stored)
         self.grains.drawn(swarm, v, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, mut self.store.depth)
@@ -174,7 +181,7 @@ impl Sight {
         moving.each(0, mut self.march.lights)
         self.march.only(2)
         let star = sky.sun()
-        self.store.sun_begun(v, star.way, tan(star.size), BIAS, self.march.drawn.place, mut self.march.sun_b)
+        self.store.sun_begun(v, star.way, tan(star.size), self.bias, self.march.drawn.place, mut self.march.sun_b)
         self.march.sun_given()
         self.march.sun_span(1.0e9, true)
         self.march.draw(one(stored), sky, look, eye, width, height)
@@ -188,15 +195,29 @@ impl Sight {
         self.march.sun_within(true)
         self.march.lights.cast(stored)
         self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.count, eye.at)
+        self.march.moves_n = self.store.motions(mut self.march.moves)
         self.march.only(6)
         self.march.draw_in(moving, medium, sky, look, eye, width, height)
         self.march.sun_within(false)
         self.march.sun_aside(false)
         self.march.only(7)
-        self.store.tend(still, v, BIAS, self.march.drawn.place, self.drawn)
+        self.store.tend(still, v, self.bias, self.march.drawn.place, self.drawn)
         self.store.said()
         self.drawn += 1
         true
+    }
+
+    /// Draws `by` times smaller than the screen each way, the upscale making the screen's
+    /// picture (`march::upscale`).
+    pub fn scaled(mut self, by: u32) {
+        self.march.scaled(by)
+        self.bias = BIAS + log2(f32(max(by, 1)))
+    }
+
+    /// Moves the rays through their pixels a frame at a time at the screen's size too
+    /// (`MarchSight::jittered`).
+    pub fn jittered(mut self, on: bool) {
+        self.march.jittered(on)
     }
 
     /// A frame of `world` by its fields alone: each ray through the fields' code. For a world
@@ -214,13 +235,8 @@ impl Sight {
         if !self.found(world) {
             return false
         }
-        let v = view(eye, width, height)
-        // (The two marchers gather the sky's light along the same ways: they have drawn
-        // different numbers of frames, and the ways turn with the frame.)
-        self.march.hold_sky()
-        self.truth.hold_sky()
-        self.from_store(world, sky, look, eye, width, height)
-        self.store.tend(world, v, BIAS, self.march.drawn.place, self.drawn)
+        let v = self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, self.bias, self.march.drawn.place, self.drawn)
         self.store.said()
         if self.drawn + 2 >= at && self.drawn <= at {
             self.truth.draw(world, sky, look, eye, width, height)
@@ -237,7 +253,7 @@ impl Sight {
     /// from now on.
     fn judge_now<W: World, S: Sky>(mut self, world: W, sky: S, eye: Eye, v: View) {
         let m = matter(world.field())
-        let stored = self.store.seen(eye.at, v.pixel(), BIAS)
+        let stored = self.store.seen(eye.at, v.pixel(), self.bias)
         let star = sky.sun()
         if self.march.sun_last_a {
             if self.truth.sun_last_a {
@@ -266,11 +282,9 @@ impl Sight {
             self.reference = reference(looks: looks, rays: rays, bounces: bounces, light: light)
             self.light_made = true
         }
-        let v = view(eye, width, height)
-        self.march.hold_sky()
         self.march.unprobed(light == SIMPLE)
-        self.from_store(world, sky, look, eye, width, height)
-        self.store.tend(world, v, BIAS, self.march.drawn.place, self.drawn)
+        let v = self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, self.bias, self.march.drawn.place, self.drawn)
         self.store.said()
         if self.drawn >= at && !self.light_done {
             self.reference.work(world, sky, look, eye, width, height)
@@ -295,11 +309,8 @@ impl Sight {
         if !self.found(world) {
             return false
         }
-        let v = view(eye, width, height)
-        self.march.hold_sky()
-        self.truth.hold_sky()
-        self.from_store(world, sky, look, eye, width, height)
-        self.store.tend(world, v, BIAS, self.march.drawn.place, self.drawn)
+        let v = self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, self.bias, self.march.drawn.place, self.drawn)
         self.store.said()
         if self.drawn >= from && self.drawn <= to {
             self.truth.draw(world, sky, look, eye, width, height)

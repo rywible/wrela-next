@@ -2011,7 +2011,8 @@ fn sun_through(
         let pl = lv.pixel_of(x)
         if pl.x >= 0.0 && pl.y >= 0.0 && pl.x < lv.size.x && pl.y < lv.size.y && dot(x - lv.at, lv.forward) > 0.0 {
             let was = last_place.load(u32(pl.x), u32(pl.y))
-            if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && length(lv.at + lv.ray(floor(pl) + vec2(0.5)) * was.w - x) < 2.0 * fp {
+            // (Within two of the pixels it draws: its rays move through them a frame at a time.)
+            if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && length(lv.at + lv.ray(floor(pl) + vec2(0.5)) * was.w - x) < 2.0 * fp * max(v.across, 1.0) {
                 return last_sun.load(u32(pl.x), u32(pl.y))
             }
         }
@@ -2368,12 +2369,13 @@ fn places_put(count: u32, places: [u32], out: mut Texels3d<Rgba32Float>, id: Glo
 /// the cell lists fewer than `NEAR_MOST`; how near the matter of each other comes to it (m: past
 /// its box, by its slack at the least), the least kept.
 @compute(64)
-fn near_put(grid: NearGrid, cells: u32, count: u32, from: u32, run: u32, places: [u32], out: mut Atomics<u32>, id: GlobalId) {
+fn near_put(grid: NearGrid, cells: u32, count: u32, from: u32, run: u32, listed: [u32], places: [u32], out: mut Atomics<u32>, id: GlobalId) {
     let c = id.x % cells
-    let i = from + id.x / cells
-    if id.x >= cells * run || i >= count {
+    let k = from + id.x / cells
+    if id.x >= cells * run || k >= count {
         return
     }
+    let i = listed[k]
     let at = vec3u(c % grid.dims.x, (c / grid.dims.x) % grid.dims.y, c / (grid.dims.x * grid.dims.y))
     let clo = grid.lo + vec3(at) * grid.cell
     let chi = clo + vec3(grid.cell)
@@ -2438,12 +2440,13 @@ impl SunGrid {
 /// instance whose box, seen along the sun's way, covers the cell counted, and listed while the
 /// cell lists fewer than `SUN_MOST`.
 @compute(64)
-fn sun_put(sun: SunGrid, cells: u32, count: u32, from: u32, run: u32, places: [u32], out: mut Atomics<u32>, id: GlobalId) {
+fn sun_put(sun: SunGrid, cells: u32, count: u32, from: u32, run: u32, listed: [u32], places: [u32], out: mut Atomics<u32>, id: GlobalId) {
     let c = id.x % cells
-    let i = from + id.x / cells
-    if id.x >= cells * run || i >= count {
+    let k = from + id.x / cells
+    if id.x >= cells * run || k >= count {
         return
     }
+    let i = listed[k]
     // (A body is listed once, by its first part, round all its parts: `JOINED_BIT`.)
     let (body, join) = joined_of(places, i)
     if join > 0.0 && body != i {
@@ -2650,7 +2653,9 @@ fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], eyes: [u32]) 
 /// of another kind's left as it is. Where the last frame's finishes stand (`reuse`), a pixel of an
 /// instance that has not moved since (`places`: the frame it last moved before this, `frame`) whose
 /// point the last frame saw (`last_place`, `last_which`, through `lv`) as the same instance's, no
-/// farther off than half its pixel, keeps what it was made of then (`last_a` to
+/// farther off than `FINISH_SAME` of its pixel (the same point: where the rays move through their
+/// pixels a frame at a time, each frame's point is its own, and the frames gather the finish over
+/// the pixel), keeps what it was made of then (`last_a` to
 /// `last_c`): a still thing's finish is its point's. (An eighth of the pixels, in tiles of 8 x
 /// 8, are worked out afresh each frame, in turn: what the store bakes reaches every pixel.)
 @fragment
@@ -2689,7 +2694,7 @@ fn finish_fs<M: Field<Substance>>(
             let lx = u32(lp.x)
             let ly = u32(lp.y)
             let was = last_place.load(lx, ly)
-            if last_which.load(lx, ly) == w && was.w > 0.0 && length(lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w - p) < 0.5 * v.pixel() * at.w {
+            if last_which.load(lx, ly) == w && was.w > 0.0 && length(lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w - p) < FINISH_SAME * v.pixel() * at.w {
                 return Targets3 { first: last_a.load(lx, ly), second: last_b.load(lx, ly), third: last_c.load(lx, ly) }
             }
         }
@@ -2701,6 +2706,10 @@ fn finish_fs<M: Field<Substance>>(
         third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
     }
 }
+
+/// How near (in a pixel's footprint) the last frame's point is to a pixel's for its finish to be
+/// kept (`finish_fs`).
+const FINISH_SAME: f32 = 0.5
 
 /// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
 /// this many (`finish_fs`).
@@ -2821,6 +2830,11 @@ pub struct Store {
     thing_states: Vec<u64>,
     thing_ids: Vec<u64>,
     placed_at: Vec<Placement>,
+    /// The things the grids of near things and of the sun's shadows list (`instances_sent`).
+    listed_things: GpuBuffer<u32>,
+    listed_n: u32,
+    /// Each thing's placement as the last frame's motions left it (`motions`).
+    last_placed: Vec<Placement>,
     boxes: GpuBuffer<u32>,
     doing: u32,
     /// Every kind's tree (`march::survey`): as the CPU holds them (each kind's `SURVEY_WORDS`, every
@@ -3002,7 +3016,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         clear_at: buffer(1),
         last_sun: texture(width: 1, height: 1),
         last_place: texture(width: 1, height: 1),
-        last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), spare: 0.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         last_kept: false,
         last_frame: 0,
         moved_at: 0,
@@ -3038,6 +3052,9 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         thing_states: Vec::new(),
         thing_ids: Vec::new(),
         placed_at: Vec::new(),
+        listed_things: buffer(1),
+        listed_n: 0,
+        last_placed: Vec::new(),
         boxes: buffer(KINDS * KIND_WORDS),
         doing: PLACING,
         tree_words: Vec::new(),
@@ -3099,8 +3116,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         fin2_which: texture(width: 1, height: 1),
         fin_odd: false,
         fin_kept: false,
-        fin_last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), spare: 0.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
-        fin_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), spare: 0.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        fin_last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        fin_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         finish_work: Vec::new(),
         listed: append_buffer(slots),
         box_args: buffer(1),
@@ -3451,6 +3468,32 @@ impl Store {
         }
     }
 
+    /// Each thing's motion since the last frame this was asked, into `out` (two words a thing,
+    /// `march::upscale`'s: the rotation that takes its matter's point now to where it was, and
+    /// the move after it: where it was is `turn.rotate(p) + at`); how many things there are.
+    pub fn motions(mut self, out: mut GpuBuffer<vec4>) -> u32 {
+        let n = u32(self.placed_at.len())
+        while u32(self.last_placed.len()) < n {
+            self.last_placed.push(self.placed_at[u32(self.last_placed.len())])
+        }
+        if out.len() < n * 2 {
+            out = buffer(max(n * 2, 2))
+        }
+        var words: Vec<vec4> = Vec::new()
+        for i in 0..n {
+            let now = self.placed_at[i]
+            let was = self.last_placed[i]
+            let r = was.turn.mul(now.turn.inverse())
+            words.push(r.v)
+            words.push(vec4(was.at - r.rotate(now.at), 0.0))
+            self.last_placed[i] = now
+        }
+        if n > 0 {
+            write(mut out, 0, words)
+        }
+        n
+    }
+
     /// Each instance of a kind that gives off light, its kind's light placed as it stands, put in
     /// `out` (`march::lights`).
     pub fn lights_placed(mut self, out: mut Lights) {
@@ -3610,6 +3653,22 @@ impl Store {
     /// The instances to the GPU: their list (its buffers grown with the world), its texture, and
     /// the grid of near things made again over their boxes in the world.
     fn instances_sent(mut self) {
+        // (The things the grids list: each body once, by its first part, and every other
+        // instance: `near_put`, `sun_put`.)
+        var listed: Vec<u32> = Vec::new()
+        for i in 0..self.count {
+            let o = i * PLACE_WORDS
+            if bitcast_f32(self.words[o + 15]) <= 0.0 || self.words[o + 11] == i {
+                listed.push(i)
+            }
+        }
+        self.listed_n = u32(listed.len())
+        if self.listed_things.len() < max(self.listed_n, 1) {
+            self.listed_things = buffer(max(self.listed_n, 1))
+        }
+        if self.listed_n > 0 {
+            write(mut self.listed_things, 0, listed)
+        }
         if self.count > self.cap {
             while self.cap < self.count {
                 self.cap = self.cap * 2
@@ -3727,9 +3786,9 @@ impl Store {
         write(mut self.near_short, 0, [0])
         dispatch(near_emptied.bind(cells: cells, out: mut self.near), over: cells)
         var from: u32 = 0
-        while from < self.count {
-            let run = put_run(cells, self.count - from)
-            dispatch(near_put.bind(grid: self.grid, cells: cells, count: self.count, from: from, run: run, places: self.places.items(), out: mut self.near), over: cells * run)
+        while from < self.listed_n {
+            let run = put_run(cells, self.listed_n - from)
+            dispatch(near_put.bind(grid: self.grid, cells: cells, count: self.listed_n, from: from, run: run, listed: self.listed_things.items(), places: self.places.items(), out: mut self.near), over: cells * run)
             from += run
         }
         dispatch(near_counted.bind(cells: cells, near: self.near.items(), short: mut self.near_short), over: cells)
@@ -3767,9 +3826,9 @@ impl Store {
         }
         dispatch(sun_emptied.bind(cells: cells, out: mut self.shadows), over: cells)
         var from: u32 = 0
-        while from < self.count {
-            let run = put_run(cells, self.count - from)
-            dispatch(sun_put.bind(sun: self.sun, cells: cells, count: self.count, from: from, run: run, places: self.places.items(), out: mut self.shadows), over: cells * run)
+        while from < self.listed_n {
+            let run = put_run(cells, self.listed_n - from)
+            dispatch(sun_put.bind(sun: self.sun, cells: cells, count: self.listed_n, from: from, run: run, listed: self.listed_things.items(), places: self.places.items(), out: mut self.shadows), over: cells * run)
             from += run
         }
     }

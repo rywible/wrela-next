@@ -24,11 +24,11 @@ use matter::medium::{Medium, NoMedium}
 use matter::sky::{Sky, Sun}
 use matter::substance::Substance
 use march::lights::{Light, Lights, lights, lights_scattered}
-use march::probes::{ProbeField, Probes, probed_along, probes, probes_read}
+use march::probes::{ProbeField, Probes, probed_round, probes, probes_read}
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
 use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
-use march::skylight::{SkyCache, sky_cache, sky_specular}
+use march::skylight::{SkyCache, sky_cache, sky_irradiance, sky_specular}
 use picture::eye::{Eye, View, view}
 use picture::look::{Look, Seen}
 use picture::picture::{Picture, picture}
@@ -91,8 +91,6 @@ fn state(t: f32, steps: u32, what: u32, plain: bool, reach: f32, least: f32) -> 
 pub const OVER: f32 = 1.6
 
 
-/// The ways the sky's light is gathered from over a hemisphere, a pixel.
-pub const SKY_WAYS: u32 = 4
 
 /// The steps of a round, as one invocation may do them: the most of 256, 128, 64, 32, 16 and 8
 /// whose work, at `step` work a step and a fifth more, is within the line's work at an idle clock
@@ -604,19 +602,6 @@ fn given_at(a: Texture<Rgba16Float>, b: Texture<Rgba16Float>, c: Texture<Rgba16F
     Substance { albedo: va.xyz, roughness: va.w, emits: vb.xyz, metallic: vb.w, ior: vc.x, transmission: vc.y, subsurface: vc.z, coat: vc.w, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0 }
 }
 
-/// Way `k` of `SKY_WAYS` over the hemisphere about `n` (unit), as likely as its cosine to `n`
-/// (Malley's method on a fixed pattern of points, turned by `turn` of a whole turn).
-fn sky_way(n: vec3, k: u32, turn: f32) -> vec3 {
-    let u = (f32(k) + 0.5) / f32(SKY_WAYS)
-    let a = TAU * (f32(k) * 0.618034 + turn)
-    let r = sqrt(u)
-    let s = if n.z >= 0.0 { 1.0 } else { -1.0 }
-    let q = -1.0 / (s + n.z)
-    let b = n.x * n.y * q
-    let e1 = vec3(1.0 + s * n.x * n.x * q, s * b, -s * n.x)
-    let e2 = vec3(b, s + n.y * n.y * q, -n.y)
-    normalize(e1 * (r * cos(a)) + e2 * (r * sin(a)) + n * sqrt(max(1.0 - u, 0.0)))
-}
 
 /// The sky's light along `way` (unit), as the sky's cache holds it (`march::skylight::SkyCache`:
 /// its mirror map, `spec0`), the sun's disc (`star`) apart.
@@ -626,8 +611,9 @@ fn sky_along(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Te
 
 /// Each pixel's colour (linear, the look's): the sky where its ray met nothing (with the sun's
 /// disc); else the light leaving its surface toward the eye: what it gives off, the sun as its
-/// ray toward it found it, and the sky's light over its hemisphere (as if nothing were in its
-/// way), along `SKY_WAYS` ways.
+/// ray toward it found it, the frame's other lights as theirs did, and the light all round it
+/// (`Substance::ambient`: the sky's, prefiltered, as much as the world round it lets through, and
+/// the world's own, as the probes round it saw them).
 @fragment
 fn lit<M: Field<Substance>, L: Look, D: Medium>(
     pixel: FragCoord,
@@ -643,7 +629,6 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     spec2: Texture<Rgba16Float>,
     diff: Texture<Rgba16Float>,
     smp: Sampler,
-    turn: f32,
     stuff_a: Texture<Rgba16Float>,
     stuff_b: Texture<Rgba16Float>,
     stuff_c: Texture<Rgba16Float>,
@@ -688,13 +673,12 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     if lights_n > 0 {
         e += lights_scattered(s, p, n, to, lights, lights_n, light_depth)
     }
-    // (The sky's light along each way as much as the world round the surface lets it through, and
-    // the world's light along it: the probes round it, `march::probes`.)
-    let read = probes_read(probes, p, n)
-    for k in 0..SKY_WAYS {
-        let w = sky_way(n, k, turn)
-        e += s.scatters(n, w, to) * probed_along(read, sky_along(spec0, spec1, spec2, diff, smp, w), w) * (PI / f32(SKY_WAYS))
-    }
+    // (The light all round it: the sky's, prefiltered (`march::skylight`), as much as the world
+    // round the surface lets it through, and the world's own: the probes round it,
+    // `march::probes`.)
+    let refl = n * (2.0 * dot(n, to)) - to
+    let (irr, glossy, sharp) = probed_round(probes_read(probes, p, n), n, refl, sky_irradiance(diff, smp, n), sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness), sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04))
+    e += s.ambient(n, to, irr, glossy, sharp)
     if D::ACTIVE {
         e = through_medium(medium, v.at, d, at.w, e, star, around[0].xyz, jitter)
     }
@@ -879,8 +863,6 @@ fn made_probed<M: Field<Substance>>(w: Asked<M>, out: mut Slots<f32>, id: Global
 pub struct MarchSight {
     /// Where the probes of an ask's work would write (`far_probed`).
     probe: GpuBuffer<f32>,
-    /// Whether the ways the sky's light is gathered along stand from frame to frame (`hold_sky`).
-    sky_held: bool,
     /// The stages a draw does (`only`): 1 the eye's rays and their surfaces, 2 the sun's rays,
     /// 4 the light and what follows; and which of their two states the eye's last round and
     /// the sun's wrote.
@@ -912,12 +894,12 @@ pub struct MarchSight {
     /// another way): what its finish is worked out by (`store::Store::finished`).
     pub which: Texture<R32Uint>,
     stuff_given: bool,
-    /// How many times smaller than the screen it draws (1: the screen's size), the upscale that
-    /// makes the screen's picture from it, and that picture as the judges take it (`full`: its
-    /// colour alone).
+    /// How many times smaller than the screen it draws (1: the screen's size), whether its rays
+    /// move through their pixels at the screen's size too (`jittered`), and the upscale that makes
+    /// the screen's picture from what it draws.
     scale: u32,
+    jitter: bool,
     pub up: Upscale,
-    pub full: Picture,
     /// Each pixel's ray's state, by turns in one and the other, the eye's and then the sun's.
     state_a: Texture<Rgba32Float>,
     state_b: Texture<Rgba32Float>,
@@ -957,6 +939,10 @@ pub struct MarchSight {
     /// the compiler's count: what the surface's and the light's passes are banded by.
     surface_work: u32,
     light_work: u32,
+    /// Each instance's motion since the last frame (`store::Store::motions`), as the upscale moves
+    /// its history by, and how many.
+    pub moves: GpuBuffer<vec4>,
+    pub moves_n: u32,
     /// The frame's lights other than the sun (`march::lights`), and the probes of the light from
     /// the world round each surface (`march::probes`), or another marcher's (`lent`).
     pub lights: Lights,
@@ -977,7 +963,6 @@ pub fn march_sight() -> MarchSight {
         which: texture(width: 1, height: 1),
         stuff_given: false,
         probe: buffer(64),
-        sky_held: false,
         stages: 7,
         eye_last_a: true,
         sun_last_a: true,
@@ -989,8 +974,8 @@ pub fn march_sight() -> MarchSight {
         two_suns: false,
         sun_within: false,
         scale: 1,
+        jitter: false,
         up: upscale(),
-        full: picture(width: 1, height: 1),
         state_a: texture(width: 1, height: 1),
         state_b: texture(width: 1, height: 1),
         sun_a: texture(width: 1, height: 1),
@@ -1018,6 +1003,8 @@ pub fn march_sight() -> MarchSight {
         step_work: 0,
         surface_work: 0,
         light_work: 0,
+        moves: buffer(2),
+        moves_n: 0,
         lights: lights(),
         probes: probes(),
         lent: None,
@@ -1089,21 +1076,32 @@ impl MarchSight {
         self.scale = max(by, 1)
     }
 
+    /// Moves its rays through their pixels a frame at a time where it draws the screen's size too
+    /// (`on`): the frames' mean is then the picture supersampled, what the judge of the upscale
+    /// holds the upscale to (`tools/upscale`).
+    pub fn jittered(mut self, on: bool) {
+        self.jitter = on
+    }
+
+    /// The view its next eye stage draws through for a screen `width` x `height` (`draw_in`): its
+    /// own size, and where it draws smaller, its rays moved through their pixels by the next
+    /// frame's jitter.
+    pub fn view_for(self, eye: Eye, width: u32, height: u32) -> View {
+        let w = max(width / self.scale, 1)
+        let h = max(height / self.scale, 1)
+        let v = view(eye, w, h).drawn_for(f32(self.scale))
+        if self.scale > 1 || self.jitter { v.moved(jitter_of(self.frames + 1)) } else { v }
+    }
+
     /// The screen's picture: the upscale's, or what it drew where it draws the screen's size.
     pub fn show(self) {
         if self.scale > 1 {
-            picture::screen::show(self.full.colour)
+            self.up.shown()
         } else {
             picture::screen::show(self.drawn.colour)
         }
     }
 
-    /// Holds the ways the sky's light is gathered along the same every frame (they turn a
-    /// little each frame otherwise, which the upscale's history averages): for a check that
-    /// counts what changed between two frames of a still eye.
-    pub fn hold_sky(mut self) {
-        self.sky_held = true
-    }
 
     /// Draws only some of a frame's stages from now on: 1 the eye's rays and where they met
     /// matter (`drawn.place`), 2 the sun's rays from those places, 4 the light and what
@@ -1241,7 +1239,7 @@ impl MarchSight {
         }
         self.sky.sync(sky)
         let m = matter(world.field())
-        let v = if self.scale > 1 { view(eye, width, height).moved(jitter_of(self.frames)) } else {
+        let v = if self.scale > 1 || self.jitter { view(eye, width, height).drawn_for(f32(self.scale)).moved(jitter_of(self.frames)) } else {
             view(eye, width, height)
         }
         let w = Asked { m: m, held: m.held, over: OVER }
@@ -1422,7 +1420,6 @@ impl MarchSight {
         }
         // The light.
         label("march_light")
-        let turn = if self.sky_held { 0.0 } else { f32(self.frames % 64) * 0.015625 }
         // (A medium's steps, each its sample and its ray's toward the sun, are a pixel's work too.)
         let mw = if D::ACTIVE { MEDIUM_STEPS * (MEDIUM_SUN_STEPS + 1) * std::derive::work(|p: vec3| medium.sample_at(p).density) } else { 0 }
         let lb = bands_of(width, height, self.light_work + mw)
@@ -1437,12 +1434,12 @@ impl MarchSight {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         } else {
@@ -1450,27 +1447,18 @@ impl MarchSight {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         }
         lp.end()
         if self.scale > 1 {
-            self.up.made(self.drawn.colour, self.drawn.place, view(eye, screen_w, screen_h), v)
-            if self.full.width() != screen_w || self.full.height() != screen_h {
-                self.full = Picture {
-                    colour: texture(width: screen_w, height: screen_h),
-                    place: texture(width: 1, height: 1),
-                    placed: false,
-                    sun: texture(width: 1, height: 1),
-                }
-            }
-            copy_texture(from: self.up.picture.level(0), to: self.full.colour.level_mut(0))
+            self.up.made(self.drawn.colour, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
         }
         if self.asked {
             self.asked = false

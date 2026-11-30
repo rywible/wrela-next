@@ -67,7 +67,7 @@ const USAGE: &str = "usage:
   wrela-host --no-gpu <build-dir> --ticks N [--input script.json] [--log out.ticks] [--workers N]
   wrela-host --replay <log> [--no-gpu] <build-dir> [--workers N]
   wrela-host --compare-ticks <a.ticks> <b.ticks>
-  wrela-host <build-dir> --window [--present fifo|fifo-relaxed|mailbox|immediate] [--frames N] [--fps F] [--size WxH] [--input script.json] [--arrive script.json] [--record out.json] [--log out.ticks] [--workers N]
+  wrela-host <build-dir> --window [--present fifo|fifo-relaxed|mailbox|immediate] [--let-clock-fall] [--frames N] [--fps F] [--size WxH] [--input script.json] [--arrive script.json] [--record out.json] [--log out.ticks] [--workers N]
   wrela-host --adapter
 
 With a GPU: runs the build's frame(i / fps, width, height) for i in 0..N (default 1 frame at 60
@@ -84,7 +84,9 @@ first start to its last end); --serial runs each pass and dispatch alone, so eac
 --keep-clocked keeps the GPU's clock up while the program works on the CPU: a thread with a
 device of its own runs a piece of ~0.1 ms whenever the GPU has had nothing in flight for 1 ms,
 so a pass after the program's CPU work runs at the GPU's height, not many times slower (a judge's
-or a timing run's; it costs power, and a game is not run so).
+or a timing run's; it costs power). A window's run keeps it so unless --let-clock-fall: its
+pacer leaves the GPU idle between frames, and a frame of 12 ms of work took 55 ms in the gaps'
+lower clock on the M4.
 --cpu prints each frame's CPU time on the host's thread to stderr (`frame N  cpu total T ms
 program P check C record R blocked B`): the program's WASM and ticks, checking what it
 submits, recording the GPU's work, and waiting for the GPU. Without --timestamps: with them,
@@ -138,6 +140,8 @@ struct Args {
     timestamps: bool,
     serial: bool,
     cpu: bool,
+    /// `--let-clock-fall`: a window's run leaves the GPU's clock to the system.
+    let_clock_fall: bool,
     pipelines: bool,
     capture: Option<(u32, PathBuf)>,
     no_gpu: bool,
@@ -171,6 +175,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         timestamps: false,
         serial: false,
         cpu: false,
+        let_clock_fall: false,
         pipelines: false,
         capture: None,
         no_gpu: false,
@@ -231,6 +236,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             #[cfg(feature = "gpu")]
             "--keep-clocked" => wrela_host::keep_clocked(),
             "--cpu" => args.cpu = true,
+            "--let-clock-fall" => args.let_clock_fall = true,
             "--pipelines" => args.pipelines = true,
             #[cfg(feature = "gpu")]
             "--steps" => wrela_host::step::log_steps(),
@@ -530,6 +536,13 @@ fn run(args: &Args) -> Result<(), Failure> {
         return ticks_alone(args);
     }
     if let Some(present) = args.window {
+        // (A window's frames keep the GPU's clock up: its pacer takes each frame's input as late
+        // as it can, the GPU idles between frames, and the M4 lowers its clock in the gaps: a
+        // frame of 12 ms of work took 55 ms, 12 frames a second where 49 with the clock kept.)
+        #[cfg(feature = "gpu")]
+        if !args.let_clock_fall {
+            wrela_host::keep_clocked();
+        }
         return windowed(args, present);
     }
     frames(args)
