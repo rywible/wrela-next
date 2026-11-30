@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -27,8 +27,10 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
   tour     The tour of SCENE 13 (1280x832): the frame's span over the walk (its median), the
            longest run of frames with over 0.1% of the pixels more than one level coarse, the
            bricks the store refused (none), and the store's memory (no more than its limit).
+  many     SCENE 17 (1280x832): a thousand instances of four kinds, the frame's span (its median
+           over `MANY_TIMED` frames once its store has settled), no more than its mark.
 
---quick leaves the still scenes and the tour out and tests lib/engine alone. --only runs the steps named. --update
+--quick leaves the still scenes, the tour and the many out and tests lib/engine alone. --only runs the steps named. --update
 writes what was measured as the marks of the steps that ran (after a change that is meant to
 move them: say why in the commit).
 
@@ -53,7 +55,7 @@ TOOLS = os.path.join(ROOT, "tools")
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
-STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour"]
+STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many"]
 AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
 SIZE = "1280x832"
 # The judge's frame (the scene's `JUDGE_AT`, and the frames the samples under the store take to
@@ -68,6 +70,9 @@ TOUR_WALK = 240
 # The still scenes judged (SCENE, VIEW), and the frame each is judged at: its store settled.
 STILL = [(1, 0), (4, 0), (13, 0), (13, 1), (13, 2), (13, 6), (13, 7), (14, 0)]
 STILL_AT = 800
+# SCENE 17's frames whose spans are timed (its store settled), of `MANY_FRAMES`.
+MANY_TIMED = (300, 329)
+MANY_FRAMES = 330
 # The store's memory at the most (MiB): docs/plans/samples-engine.md, section 2.
 STORE_MOST = 2048.0
 # The room a mark has. The judge's numbers differ from run to run of one build (six runs on the
@@ -294,6 +299,23 @@ def step_still(res, opts):
 STORE = re.compile(r"store: frame (\d+): seen (\d+); levels late \(0 to \d+\):((?: \d+)+); asked (\d+), taken (\d+), refused (\d+)")
 
 
+def step_many(res, opts):
+    say("the many")
+    out = os.path.join(SCRATCH, "many")
+    ok, note = build(out, {"SCENE": 17})
+    if not ok:
+        res.must("many: the build", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(MANY_FRAMES), "--timestamps"])
+    spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
+    timed = [spans[f] for f in range(MANY_TIMED[0], MANY_TIMED[1] + 1) if f in spans]
+    if p.returncode != 0 or not timed:
+        res.must("many: the run", "runs", "fails", False)
+        return
+    res.hold("many/span", "many: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
+    res.must("many: holds a frame", "33.3 ms at the most", f"{statistics.median(timed):.2f} ms", statistics.median(timed) <= 33.3)
+
+
 def step_tour(res, opts):
     say("the tour")
     out = os.path.join(SCRATCH, "tour")
@@ -351,7 +373,7 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour"))]
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many"))]
     for s in steps:
         if s not in STEPS:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
@@ -365,7 +387,7 @@ def main():
     res = Results(marks, opts["update"])
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
-            "kinds": step_kinds, "still": step_still, "tour": step_tour}
+            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many}
     for s in STEPS:
         if s in steps:
             t0 = time.time()

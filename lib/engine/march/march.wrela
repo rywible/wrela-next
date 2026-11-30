@@ -620,6 +620,14 @@ pub fn sun_seen(sun: vec4, n: vec3, way: vec3) -> SunVisibility {
     }
 }
 
+/// What pixel (`x`, `y`)'s surface is made of, as another way drew it (`MarchSight::given`).
+fn given_at(a: Texture<Rgba16Float>, b: Texture<Rgba16Float>, c: Texture<Rgba16Float>, x: u32, y: u32) -> Substance {
+    let va = a.load(x, y)
+    let vb = b.load(x, y)
+    let vc = c.load(x, y)
+    Substance { albedo: va.xyz, roughness: va.w, emits: vb.xyz, metallic: vb.w, ior: vc.x, transmission: vc.y, subsurface: vc.z, coat: vc.w, micro: 0.0, bump: 0.0, pad1: 0.0, pad2: 0.0 }
+}
+
 /// Way `k` of `SKY_WAYS` over the hemisphere about `n` (unit), as likely as its cosine to `n`
 /// (Malley's method on a fixed pattern of points, turned by `turn` of a whole turn).
 fn sky_way(n: vec3, k: u32, turn: f32) -> vec3 {
@@ -659,6 +667,10 @@ fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
     diff: Texture<Rgba16Float>,
     smp: Sampler,
     turn: f32,
+    stuff_a: Texture<Rgba16Float>,
+    stuff_b: Texture<Rgba16Float>,
+    stuff_c: Texture<Rgba16Float>,
+    given: const bool,
     crowded: const bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
@@ -675,7 +687,7 @@ fn lit<M: Field<Substance>, P: Field<Substance>, L: Look>(
     }
     let n = at.xyz
     let p = v.at + d * at.w
-    let s = w.made_of(p, crowded)
+    let s = if given { given_at(stuff_a, stuff_b, stuff_c, x, y) } else { w.made_of(p, crowded) }
     let to = -d
     let vis = sun_seen(sun.load(x, y), n, star.way)
     var e = s.emits
@@ -870,6 +882,13 @@ pub struct MarchSight {
     cell_total: u32,
     /// What it drew, at its own size (the screen's over `scale`).
     pub drawn: Picture,
+    /// What each pixel's surface is made of where another way drew it (a store's boxes and plane
+    /// nodes: `Substance`'s albedo and roughness, emits and metallic, then ior, transmission,
+    /// subsurface and coat), and whether the light takes it from there (`given`).
+    pub stuff_a: Texture<Rgba16Float>,
+    pub stuff_b: Texture<Rgba16Float>,
+    pub stuff_c: Texture<Rgba16Float>,
+    stuff_given: bool,
     /// How many times smaller than the screen it draws (1: the screen's size), the upscale that
     /// makes the screen's picture from it, and that picture as the judges take it (`full`: its
     /// colour alone).
@@ -921,6 +940,10 @@ pub struct MarchSight {
 pub fn march_sight() -> MarchSight {
     MarchSight {
         drawn: picture(width: 1, height: 1),
+        stuff_a: texture(width: 1, height: 1),
+        stuff_b: texture(width: 1, height: 1),
+        stuff_c: texture(width: 1, height: 1),
+        stuff_given: false,
         probe: buffer(64),
         sky_held: false,
         stages: 7,
@@ -982,6 +1005,9 @@ impl MarchSight {
         }
         self.drawn = picture(width, height)
         self.drawn.placed = true
+        self.stuff_a = texture(width: width, height: height)
+        self.stuff_b = texture(width: width, height: height)
+        self.stuff_c = texture(width: width, height: height)
         self.state_a = texture(width: width, height: height)
         self.state_b = texture(width: width, height: height)
         self.sun_a = texture(width: width, height: height)
@@ -1078,6 +1104,12 @@ impl MarchSight {
     /// over 0) marches no ray of the eye's and keeps it, and a pixel with none met nothing.
     pub fn over(mut self, met: bool) {
         self.over_met = met
+    }
+
+    /// Says whether what each pixel's surface is made of is given (`stuff_a` to `stuff_c`, drawn
+    /// with `drawn.place` by another way): the light reads it there, not of the world.
+    pub fn given(mut self, on: bool) {
+        self.stuff_given = on
     }
 
     /// Asks the next frame's rays to be counted and said (`march: ...` lines), once its counts
@@ -1368,24 +1400,40 @@ impl MarchSight {
             if n > 0 {
                 for k in 0..band_count(lb, height) {
                     band(lp, k, lb, width, height)
-                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: true), vertices: 3)
+                    if self.stuff_given {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: true), vertices: 3)
+                    } else {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: true), vertices: 3)
+                    }
                 }
             } else {
                 for k in 0..band_count(lb, height) {
                     band(lp, k, lb, width, height)
-                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: false), vertices: 3)
+                    if self.stuff_given {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: false), vertices: 3)
+                    } else {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: false), vertices: 3)
+                    }
                 }
             }
         } else {
             if n > 0 {
                 for k in 0..band_count(lb, height) {
                     band(lp, k, lb, width, height)
-                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: true), vertices: 3)
+                    if self.stuff_given {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: true), vertices: 3)
+                    } else {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: true), vertices: 3)
+                    }
                 }
             } else {
                 for k in 0..band_count(lb, height) {
                     band(lp, k, lb, width, height)
-                    draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, crowded: false), vertices: 3)
+                    if self.stuff_given {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, crowded: false), vertices: 3)
+                    } else {
+                        draw(lp, cover, lit.bind(w: w, look: look, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, turn: turn, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, crowded: false), vertices: 3)
+                    }
                 }
             }
         }
