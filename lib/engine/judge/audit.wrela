@@ -19,13 +19,11 @@
 // field's stated steepness, as the reference does), or that it reaches only past `STEPS` steps
 // (such a ray is not counted); and only the middle ray of each pixel.
 
-use judge::bits::{CornerBits, corner_bits}
 use matter::matter::{Matter, matter}
 use matter::sky::Sky
 use matter::substance::Substance
 use march::march::MarchSight
 use matter::world::World
-use mesh::draw::{MeshSight, MeshWorld, mesh_sight}
 use picture::eye::{Eye, View, view}
 use picture::look::Look
 use picture::screen::show
@@ -834,10 +832,6 @@ pub struct Auditing {
     /// The even eye a thing that moves was last seen from: its odd eye's too, though the thing
     /// (which the eyes are placed by) has moved.
     pair_eye: Eye,
-    /// The strict corner kernel's bits held to the CPU's for the thing being audited
-    /// (`judge::bits`): under way, and the thing (its place, plus one) last held.
-    bits: Option<CornerBits>,
-    bits_held: u32,
     /// The eye's march kept from run to run (`kept_march`): the name it is kept under, its
     /// pieces being read, how it stands (`MARCH_*`), and the marches read back to be kept and the
     /// pieces being written.
@@ -905,8 +899,6 @@ pub fn auditing() -> Auditing {
         moving: 0,
         moved: 0,
         pair_eye: Eye { at: vec3(0.0), toward: vec3(0.0, 0.0, -1.0), wide: 1.0 },
-        bits: None,
-        bits_held: 0,
         kept_name: 0,
         kept_loads: Vec::new(),
         kept_next: 0,
@@ -1064,43 +1056,11 @@ impl Auditing {
         self.eye_k
     }
 
-    /// A frame of the audit of `thing` (named `what`, drawn as `world`, within the bound `b`:
-    /// centre, radius): its next of `eyes` eyes drawn by `mesh` and held to it; or, its eyes all
-    /// in, its counts said once they are back, and the next thing begun (`mesh` begun again).
-    pub fn frame<W: MeshWorld, T: Marched, S: Sky, L: Look>(
-        mut self,
-        mesh: mut MeshSight,
-        world: W,
-        thing: T,
-        b: vec4,
-        what: str,
-        eyes: u32,
-        sky: S,
-        look: L,
-        width: u32,
-        height: u32,
-    ) {
-        match self.begun(thing, b, what, eyes, width, height) {
-            Some(eye) => {
-                mesh.drawn_only(world, sky, look, eye, width, height, subframes: 1)
-                let settled = mesh.settled()
-                let why = if settled { String::new() } else { mesh.unsettled_why() }
-                let state = vec3u(if settled { 1 } else { 0 }, if mesh.kept_whole() { 1 } else { 0 }, mesh.overflowed())
-                self.drawn_as(thing, eye, what, mesh.drawn.place, mesh.drawn.colour, state, why, width, height)
-            },
-            None => {
-                if self.restart {
-                    self.restart = false
-                    mesh = mesh_sight(gi: false, place: mesh.place, cell_px: mesh.cell_px)
-                }
-            },
-        }
-    }
-
-    /// A frame of the audit of `thing`, as `frame`, its eyes drawn by the marcher (`engine::march`)
-    /// from `world`'s field and `crowd`'s things: a march keeps nothing between frames, so each eye is settled at its
-    /// first frame.
-    pub fn frame_marched<W: World, P: Field<Substance> + StateHash, T: Marched, S: Sky, L: Look>(
+    /// A frame of the audit of `thing` (named `what`, within the bound `b`: centre, radius): its
+    /// next of `eyes` eyes drawn by the marcher from `world`'s field and `crowd`'s things, and
+    /// held to it; or, its eyes all in, its counts said once they are back, and the next thing
+    /// begun. A march keeps nothing between frames, so each eye is settled at its first frame.
+    pub fn frame<W: World, P: Field<Substance> + StateHash, T: Marched, S: Sky, L: Look>(
         mut self,
         march: mut MarchSight,
         world: W,
@@ -1158,20 +1118,6 @@ impl Auditing {
             return None
         }
         let field = thing.field()
-        // Each thing's strict corners held to the CPU's bits, once, while its eyes are drawn.
-        if self.bits_held != self.thing + 1 {
-            match mut self.bits {
-                Some(c) => {
-                    if c.held(field, what) {
-                        self.bits = None
-                        self.bits_held = self.thing + 1
-                    }
-                },
-                None => {
-                    self.bits = Some(corner_bits(field))
-                },
-            }
-        }
         let seed = if self.paired { self.eye_k - (self.eye_k % 2) } else { self.eye_k }
         let strolling = dot(self.stroll_step, self.stroll_step) > 0.0
         let placed = eye_round(field, b, if strolling { 1 } else { seed })

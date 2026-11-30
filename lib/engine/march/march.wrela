@@ -24,8 +24,8 @@ use matter::sky::{Sky, Sun}
 use matter::substance::Substance
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
-use mesh::light::{SkyCache, sky_cache, sky_specular}
-use mesh::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
+use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
+use march::skylight::{SkyCache, sky_cache, sky_specular}
 use picture::eye::{Eye, View, view}
 use picture::look::{Look, Seen}
 use picture::picture::{Picture, picture}
@@ -88,10 +88,6 @@ fn state(t: f32, steps: u32, what: u32, plain: bool, reach: f32, least: f32) -> 
 /// (`MarchSight::steps_of_plan` sets 1 for the plan's steps before it, to measure them.)
 pub const OVER: f32 = 1.6
 
-/// The plan's steps of the marcher built (section 6: 0 the plain march, 1 kernels not strict,
-/// 2 the field skipping far parts, 3 longer steps, 4 a coarse round first, 5 rounds of fixed
-/// steps with a list, 6 a start from the last frame's depth).
-pub const PLAN_STEPS: u32 = 6
 
 /// The ways the sky's light is gathered from over a hemisphere, a pixel.
 pub const SKY_WAYS: u32 = 4
@@ -639,7 +635,7 @@ fn sky_way(n: vec3, k: u32, turn: f32) -> vec3 {
     normalize(e1 * (r * cos(a)) + e2 * (r * sin(a)) + n * sqrt(max(1.0 - u, 0.0)))
 }
 
-/// The sky's light along `way` (unit), as the sky's cache holds it (`mesh::light::SkyCache`:
+/// The sky's light along `way` (unit), as the sky's cache holds it (`march::skylight::SkyCache`:
 /// its mirror map, `spec0`), the sun's disc (`star`) apart.
 fn sky_along(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Texture<Rgba16Float>, diff: Texture<Rgba16Float>, smp: Sampler, way: vec3) -> vec3 {
     sky_specular(spec0, spec1, spec2, diff, smp, way, roughness: 0.0)
@@ -943,7 +939,6 @@ pub struct MarchSight {
     light_work: u32,
     /// The last of the plan's steps of the marcher it takes (docs/plans/one-field-one-marcher.md,
     /// section 6: each step measured after the ones before it): all of them unless said.
-    plan_step: u32,
 }
 
 /// A marcher, as yet with nothing drawn.
@@ -992,7 +987,6 @@ pub fn march_sight() -> MarchSight {
         step_work: 0,
         surface_work: 0,
         light_work: 0,
-        plan_step: PLAN_STEPS,
     }
 }
 
@@ -1118,12 +1112,6 @@ impl MarchSight {
         self.round_most = if most >= 256 { 256 } else if most >= 128 { 128 } else if most >= 64 { 64 } else if most >= 32 { 32 } else if most >= 16 { 16 } else { 8 }
     }
 
-    /// Takes the plan's steps of the marcher up to `step` only (section 6's order), to measure
-    /// each against the ones before it.
-    pub fn steps_of_plan(mut self, step: u32) {
-        self.plan_step = min(step, PLAN_STEPS)
-    }
-
     /// Asks the next frame's rays to be counted and said (`march: ...` lines), once its counts
     /// are back.
     pub fn count(mut self) {
@@ -1237,7 +1225,7 @@ impl MarchSight {
                 self.cell_reads.push(read(self.cell_short.items()))
             }
         }
-        let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: if self.plan_step >= 3 { OVER } else { 1.0 }, cells: cells.items(), cell_lo: cell_lo, cell: cell, cell_dims: cell_dims }
+        let w = Asked { m: m, crowd: cb.items(), n: n, crowd_steep: crowd_steep, held: vec4(all.centre, all.radius), over: OVER, cells: cells.items(), cell_lo: cell_lo, cell: cell, cell_dims: cell_dims }
         // A step's work: the world's, each thing's kept bound asked, and two things asked whole.
         let step = kernel_work(far_probed.bind(w: w, out: mut self.probe)) + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
         let steps = min(round_steps(step), self.round_most)
@@ -1248,7 +1236,7 @@ impl MarchSight {
             self.surface_work = kernel_work(facing_probed.bind(w: w, out: mut self.probe)) + 4 * (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
             self.light_work = kernel_work(made_probed.bind(w: w, out: mut self.probe)) + 4 * 400 + (if n > 0 { CELL_ASK + CROWD_NEAR * item_work } else { 0 })
             let f = features()
-            print(f"march: the plan's steps to {self.plan_step}; step work {step} (the world's field, `Matter::far`), steepness {m.steep} (a crowd of {n}: {crowd_steep}), bound radius {w.held.w} m, rounds of {steps} steps in {b} bands, a facing {self.surface_work} work and a light {self.light_work}, eye {rounds(EYE_STEPS, steps)} rounds, sun {rounds(SUN_STEPS, steps)} rounds; subgroups {f.subgroups} of {f.subgroup_min} to {f.subgroup_max} invocations")
+            print(f"march: step work {step} (the world's field, `Matter::far`), steepness {m.steep} (a crowd of {n}: {crowd_steep}), bound radius {w.held.w} m, rounds of {steps} steps in {b} bands, a facing {self.surface_work} work and a light {self.light_work}, eye {rounds(EYE_STEPS, steps)} rounds, sun {rounds(SUN_STEPS, steps)} rounds; subgroups {f.subgroups} of {f.subgroup_min} to {f.subgroup_max} invocations")
         }
         // The eye's rays, round by round, by turns into one state and the other.
         // The start from the last frame's depth (step 6): where the eye's rays are the last
@@ -1259,7 +1247,9 @@ impl MarchSight {
             now.push(thing(crowd[i]))
         }
         var changed: Vec<vec4> = Vec::new()
-        var same = self.plan_step >= 6 && self.last_valid && same_view(v, self.last_view) && now.len() == self.last_things.len()
+        // (A draw of some stages only is a part of a frame another way to draw began: it starts
+        // from nothing of the frame before.)
+        var same = self.stages == 7 && self.last_valid && same_view(v, self.last_view) && now.len() == self.last_things.len()
         if same {
             for i in 0..now.len() {
                 if now[i].state != self.last_things[i].state {
@@ -1280,7 +1270,7 @@ impl MarchSight {
         self.last_view = v
         self.last_valid = true
         // The coarse round (step 4): a ray a tile, its cone proven clear as far as it goes.
-        let coarsened = if self.plan_step >= 4 { 1 } else { 0 }
+        let coarsened = 1
         let cw = (width + TILE - 1) / TILE
         let ch = (height + TILE - 1) / TILE
         if coarsened != 0 && eye_stage {
@@ -1308,7 +1298,7 @@ impl MarchSight {
         let eye_rounds = rounds(EYE_STEPS, steps)
         var into_a = true
         // Step 5: the rounds after the first draw only the tiles still marching after it.
-        let listing = self.plan_step >= 5
+        let listing = true
         let slices = b
         let per = (cw * ch + slices - 1) / slices
         if listing && eye_stage {
@@ -1427,8 +1417,8 @@ impl MarchSight {
         let sun_last_a = self.sun_last_a
         if light_stage {
         let star = sky.sun()
-        // What the next frame starts from (step 6): this frame's surfaces and sun rays.
-        if self.plan_step >= 6 {
+        // What the next frame starts from: this frame's surfaces and sun rays.
+        if self.stages == 7 {
             copy_texture(from: self.drawn.place.level(0), to: self.last_place.level_mut(0))
             if sun_last_a {
                 copy_texture(from: self.sun_a.level(0), to: self.last_sun.level_mut(0))

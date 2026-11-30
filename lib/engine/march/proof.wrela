@@ -1,0 +1,74 @@
+// What a pass may not do without saying why. A pixel is discarded only on an `EmptyProof`, and
+// the sun lights a surface only through a `SunVisibility`: each is made only here, by a function
+// named for what decided it (`tools/layers` holds the rest of the engine to that). What the
+// samples say is not a proof of the field they were taken from: a judge holds the samples to
+// the field (`march::baked::Bake::judged`).
+
+use std::gpu::discard
+
+/// That a pixel has no surface to draw in the pass that asks. Its one part is private, so it is
+/// made only in this module, and it takes no bytes on the CPU or in a shader (an
+/// `Option<EmptyProof>` is a `bool`).
+pub struct EmptyProof: Copy {
+    seal: (),
+}
+
+/// That a pass draws nothing at a pixel because the pixel's surface is drawn already by another
+/// way and stands (`march::MarchSight::over`: the marcher's surfaces' pass over a store's
+/// bricks' boxes): `reach` is the ray's state's, `met` the mark of such a ray.
+pub fn prove_met(reach: f32, met: f32) -> Option<EmptyProof> {
+    if reach == met { Some(EmptyProof { seal: () }) } else { None }
+}
+
+/// That a brick's samples hold no surface along a ray's span in the brick's box (`hit` false:
+/// the ray was stepped through them, no step longer than the distance read, and left the box).
+/// What the samples say, not a proof of the field they were taken from: a judge holds the
+/// samples to the field (`march::baked::Bake::judged`).
+pub fn prove_samples_empty(hit: bool) -> Option<EmptyProof> {
+    if hit { None } else { Some(EmptyProof { seal: () }) }
+}
+
+/// That a brick's pixel is another brick's to draw (`stands` false: a finer brick with samples
+/// is at the surface there that the eye's pixel asks no finer than, or the pixel asks coarser
+/// than this brick): each pixel is drawn from the one brick the marcher's read would choose.
+pub fn prove_another_answers(stands: bool) -> Option<EmptyProof> {
+    if stands { None } else { Some(EmptyProof { seal: () }) }
+}
+
+/// The one place in `lib/engine` that calls `std::gpu::discard()`.
+pub fn discard_proven(_proof: EmptyProof) {
+    discard()
+}
+
+/// How much of the sun's disc a surface point sees (0 to 1). Its part is private, so it is made
+/// only here, by a function named for what decided it: the surface faces away, or a ray toward
+/// the sun was marched.
+pub struct SunVisibility: Copy {
+    vis: f32,
+}
+
+impl SunVisibility {
+    /// How much of the sun's disc the point sees.
+    pub fn vis(self) -> f32 {
+        self.vis
+    }
+}
+
+/// The surface's geometric normal faces away from the sun (`ndl`, its cosine to the sun's way,
+/// at most 0): it hides the whole disc from itself.
+pub fn prove_sun_backfacing(ndl: f32) -> Option<SunVisibility> {
+    if ndl <= 0.0 {
+        Some(SunVisibility { vis: 0.0 })
+    } else {
+        None
+    }
+}
+
+/// What the marcher's ray toward the sun found (`engine::march`): stepped through the field by
+/// its distance over its steepness, never past a surface, it got out (`out`) with `penumbra` of
+/// the disc seen past what it came near; or it met matter or ran out of steps, and sees none.
+pub fn sun_marched(out: bool, penumbra: f32) -> SunVisibility {
+    SunVisibility {
+        vis: if out { clamp(penumbra, 0.0, 1.0) } else { 0.0 },
+    }
+}

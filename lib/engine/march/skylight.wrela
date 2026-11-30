@@ -1,0 +1,267 @@
+// The sky's light, kept: for any sky (`matter::sky::Sky`), its light on a surface that faces a
+// way (the cosine-weighted irradiance) and along a reflected way at a roughness (three levels
+// prefiltered for GGX), in small octahedral maps made again only when the sky changes. What
+// the light at a surface reads for the sky, at one or two samples.
+
+use matter::sky::{Sky, seen}
+use matter::substance::ONE_OVER_PI
+use std::gpu::{
+    Address, Filter, GlobalId, Rgba16Float, Sampler, Texels, Texture, dispatch, label, sampler, writable_texture,
+}
+use std::hash::{Hasher, StateHash}
+use std::math::{PI, TAU}
+
+/// Sky irradiance table resolution (octahedral hemisphere map, texels per side).
+pub const IRRADIANCE_SIDE: u32 = 32
+
+const GATHER: u32 = 24
+
+/// Specular PMREM octahedral map resolutions (mirror sky dome `128×128`, glossy `32×32`, satin `16×16`).
+pub const SPEC0_SIDE: u32 = 128
+
+pub const SPEC1_SIDE: u32 = 32
+
+pub const SPEC2_SIDE: u32 = 16
+
+/// The perceptual roughness each specular level is prefiltered for (`spec0` is the mirror level).
+const SPEC0_ROUGH: f32 = 0.04
+
+const SPEC1_ROUGH: f32 = 0.35
+
+const SPEC2_ROUGH: f32 = 0.68
+
+/// Folds a unit direction onto the octahedron `[-1, 1]²` about the z axis (Cigolle et al. 2014):
+/// the one octahedral map of the engine (packed vertex normals here, the sky maps in `light`).
+pub fn octa(n: vec3) -> vec2 {
+    let a = n / max(abs(n.x) + abs(n.y) + abs(n.z), 1.0e-8)
+    if a.z >= 0.0 {
+        return a.xy
+    }
+    (vec2(1.0) - abs(vec2(a.y, a.x))) * vec2(if a.x >= 0.0 { 1.0 } else { -1.0 }, if a.y >= 0.0 {
+        1.0
+    } else { -1.0 })
+}
+
+/// Unfolds an octahedral coordinate in `[-1, 1]²` back to a unit direction (`octa`'s inverse).
+pub fn unocta(e: vec2) -> vec3 {
+    var v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y))
+    let t = max(-v.z, 0.0)
+    v.x += if v.x >= 0.0 { -t } else { t }
+    v.y += if v.y >= 0.0 { -t } else { t }
+    normalize(v)
+}
+
+/// A direction in the sky maps' frame, and back (it is its own inverse): the sky's up (+y) on the
+/// octahedron's pole, so the whole upper hemisphere is the map's inner square and its fold lies
+/// on the horizon, below which the sky changes slowly.
+fn sky_frame(d: vec3) -> vec3 {
+    vec3(d.x, d.z, d.y)
+}
+
+/// Builds an orthonormal tangent frame `(u, v)` around unit vector `n` (Duff et al. 2017).
+fn basis(n: vec3) -> (vec3, vec3) {
+    let s = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    let u = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x)
+    let v = vec3(b, s + n.y * n.y * a, -n.y)
+    (u, v)
+}
+
+/// Integrates the open sky's cosine-weighted irradiance for every octahedral direction into a
+/// `IRRADIANCE_SIDE×IRRADIANCE_SIDE` lookup texture (runs only when the sky changes; 0 ms/frame when still).
+@compute(8, 8)
+@budget(work: 80000)
+pub fn skylit<S: Sky>(sky: S, out: mut Texels<Rgba16Float>, id: GlobalId) {
+    if id.x >= IRRADIANCE_SIDE || id.y >= IRRADIANCE_SIDE {
+        return
+    }
+    let n = sky_frame(
+        unocta(vec2(f32(id.x), f32(id.y)) / f32(IRRADIANCE_SIDE - 1) * 2.0 - vec2(1.0)),
+    )
+    let (u, v) = basis(n)
+    var sum = vec3(0.0)
+    for i in 0..(GATHER * GATHER) {
+        let e = (vec2(f32(i % GATHER), f32(i / GATHER)) + vec2(0.5)) / f32(GATHER)
+        let c = sqrt(1.0 - e.x)
+        let r = sqrt(max(1.0 - c * c, 0.0))
+        let turn = TAU * e.y
+        sum += sky.light(normalize(u * (r * cos(turn)) + v * (r * sin(turn)) + n * c))
+    }
+    out.store(id, vec4(sum * (PI / f32(GATHER * GATHER)), 1.0))
+}
+
+/// Radical-inverse base 2 for Hammersley quasi-Monte Carlo sampling (0..32).
+fn van_der_corput(bits_in: u32) -> f32 {
+    var b = (bits_in << 16) | (bits_in >> 16)
+    b = ((b & 0x55555555) << 1) | ((b & 0xAAAAAAAA) >> 1)
+    b = ((b & 0x33333333) << 2) | ((b & 0xCCCCCCCC) >> 2)
+    b = ((b & 0x0F0F0F0F) << 4) | ((b & 0xF0F0F0F0) >> 4)
+    b = ((b & 0x00FF00FF) << 8) | ((b & 0xFF00FF00) >> 8)
+    f32(b) * 2.3283064365386963e-10
+}
+
+/// Prefilters ANY `S: Sky` for GGX specular reflection at perceptual `roughness` into an octahedral
+/// texture of side `side` (runs only when the sky changes; 0 ms/frame when static).
+@compute(8, 8)
+@budget(work: 80000)
+pub fn sky_spec<S: Sky>(
+    sky: S,
+    side: u32,
+    roughness: f32,
+    out: mut Texels<Rgba16Float>,
+    id: GlobalId,
+) {
+    if id.x >= side || id.y >= side {
+        return
+    }
+    let n = sky_frame(unocta(vec2(f32(id.x), f32(id.y)) / f32(side - 1) * 2.0 - vec2(1.0)))
+    if roughness <= SPEC0_ROUGH {
+        // Mirror level: direct sky evaluation (excluding raw sun disc so direct sun specular isn't
+        // double-counted, while keeping atmospheric Mie corona and horizon glow razor sharp).
+        out.store(id, vec4(sky.light(n), 1.0))
+        return
+    }
+    let (u, v) = basis(n)
+    let a = roughness * roughness
+    let a2 = a * a
+    let n_samples: u32 = 32
+    var sum = vec3(0.0)
+    var total_w = 0.0
+    for i in 0..n_samples {
+        let xi1 = (f32(i) + 0.5) / f32(n_samples)
+        let xi2 = van_der_corput(i)
+        let phi = TAU * xi1
+        let cos_t = sqrt(clamp((1.0 - xi2) / max(1.0 + (a2 - 1.0) * xi2, 1.0e-5), 0.0, 1.0))
+        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0))
+        let h = normalize(u * (cos(phi) * sin_t) + v * (sin(phi) * sin_t) + n * cos_t)
+        let l = normalize(h * (2.0 * dot(n, h)) - n)
+        let ndl = max(dot(n, l), 0.0)
+        if ndl > 0.0 {
+            sum += sky.light(l) * ndl
+            total_w += ndl
+        }
+    }
+    let rad = if total_w > 1.0e-5 { sum / total_w } else { sky.light(n) }
+    out.store(id, vec4(rad, 1.0))
+}
+
+/// Persistent GPU cache for ANY `S: Sky`: diffuse irradiance + 3-level GGX specular PMREM.
+pub struct SkyCache {
+    pub diff: Texture<Rgba16Float>,
+    pub spec0: Texture<Rgba16Float>,
+    pub spec1: Texture<Rgba16Float>,
+    pub spec2: Texture<Rgba16Float>,
+    pub s: Sampler,
+    key: u64,
+    ready: bool,
+}
+
+/// Allocates a fresh `SkyCache` (~50 KB total VRAM).
+pub fn sky_cache() -> SkyCache {
+    SkyCache {
+        diff: writable_texture(width: IRRADIANCE_SIDE, height: IRRADIANCE_SIDE),
+        spec0: writable_texture(width: SPEC0_SIDE, height: SPEC0_SIDE),
+        spec1: writable_texture(width: SPEC1_SIDE, height: SPEC1_SIDE),
+        spec2: writable_texture(width: SPEC2_SIDE, height: SPEC2_SIDE),
+        s: sampler(filter: Filter::Linear, address: Address::Clamp),
+        key: 0,
+        ready: false,
+    }
+}
+
+impl SkyCache {
+    /// The hash of the sky its maps were made from ([`sky_key`]): what light from the sky
+    /// depends on.
+    pub fn key(self) -> u64 {
+        self.key
+    }
+
+    /// Recomputes sky irradiance and specular PMREM only when `sky` changes (0 ms/frame when static).
+    pub fn sync<S: Sky>(mut self, sky: S) {
+        let key = sky_key(sky)
+        if self.ready && key == self.key {
+            return
+        }
+        label("sky_kept")
+        dispatch(
+            skylit.bind(sky: sky, out: mut self.diff),
+            over: (IRRADIANCE_SIDE, IRRADIANCE_SIDE),
+        )
+        dispatch(
+            sky_spec.bind(sky: sky, side: SPEC0_SIDE, roughness: SPEC0_ROUGH, out: mut self.spec0),
+            over: (SPEC0_SIDE, SPEC0_SIDE),
+        )
+        dispatch(
+            sky_spec.bind(sky: sky, side: SPEC1_SIDE, roughness: SPEC1_ROUGH, out: mut self.spec1),
+            over: (SPEC1_SIDE, SPEC1_SIDE),
+        )
+        dispatch(
+            sky_spec.bind(sky: sky, side: SPEC2_SIDE, roughness: SPEC2_ROUGH, out: mut self.spec2),
+            over: (SPEC2_SIDE, SPEC2_SIDE),
+        )
+        self.key = key
+        self.ready = true
+    }
+}
+
+/// What the cached maps depend on: the sky's own state (`Sky: StateHash`), so any change of the
+/// sky (another sky, its sun, its ground, its haze, its brightness) rebuilds them.
+fn sky_key<S: Sky>(sky: S) -> u64 {
+    var h = Hasher::new()
+    sky.state_hash(mut h)
+    h.finish()
+}
+
+/// Reads an octahedral map of resolution `side` at direction `d`.
+fn sample_octa(tex: Texture<Rgba16Float>, s: Sampler, d: vec3, side: u32) -> vec3 {
+    let e = octa(sky_frame(d)) * 0.5 + vec2(0.5)
+    let fside = f32(side)
+    tex.sample_level(s, (e * (fside - 1.0) + vec2(0.5)) / fside, 0.0).xyz
+}
+
+/// Reads the cached sky dome (`spec0`) plus crisp analytic sun disc for `sky_fs` (1 texture tap,
+/// 0.05 ms at 1080p regardless of how expensive `Sky::light` is).
+pub fn sky_background<S: Sky>(sky: S, spec0: Texture<Rgba16Float>, s: Sampler, way: vec3) -> vec3 {
+    let base = sample_octa(spec0, s, way, SPEC0_SIDE)
+    let sun = sky.sun()
+    let c = cos(sun.size)
+    if dot(way, sun.way) >= c {
+        return base + sun.light / (TAU * max(1.0 - c, 1.0e-9))
+    }
+    base
+}
+
+/// Reads the open sky's cosine-weighted irradiance on a surface facing `n`.
+pub fn sky_irradiance(table: Texture<Rgba16Float>, s: Sampler, n: vec3) -> vec3 {
+    sample_octa(table, s, n, IRRADIANCE_SIDE)
+}
+
+/// Reads the prefiltered sky specular radiance along reflection vector `refl` at `roughness`.
+pub fn sky_specular(
+    spec0: Texture<Rgba16Float>,
+    spec1: Texture<Rgba16Float>,
+    spec2: Texture<Rgba16Float>,
+    diff: Texture<Rgba16Float>,
+    s: Sampler,
+    refl: vec3,
+    roughness: f32,
+) -> vec3 {
+    let r = clamp(roughness, 0.0, 1.0)
+    if r <= SPEC1_ROUGH {
+        let t = clamp((r - SPEC0_ROUGH) / (SPEC1_ROUGH - SPEC0_ROUGH), 0.0, 1.0)
+        let a = sample_octa(spec0, s, refl, SPEC0_SIDE)
+        let b = sample_octa(spec1, s, refl, SPEC1_SIDE)
+        return mix(a, b, vec3(t))
+    }
+    if r <= SPEC2_ROUGH {
+        let t = (r - SPEC1_ROUGH) / (SPEC2_ROUGH - SPEC1_ROUGH)
+        let a = sample_octa(spec1, s, refl, SPEC1_SIDE)
+        let b = sample_octa(spec2, s, refl, SPEC2_SIDE)
+        return mix(a, b, vec3(t))
+    }
+    let t = (r - SPEC2_ROUGH) / (1.0 - SPEC2_ROUGH)
+    let a = sample_octa(spec2, s, refl, SPEC2_SIDE)
+    let b = sample_octa(diff, s, refl, IRRADIANCE_SIDE) * ONE_OVER_PI
+    mix(a, b, vec3(t))
+}
