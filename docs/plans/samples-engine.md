@@ -361,17 +361,28 @@ This does not yet hold:
 
 ### Phase 10: light
 
-Goal: all light of a frame is correct and inside its budget.
+Built on 2026-11-30. A substance states its temperature and its emissivity, and gives off its
+emissivity times a black body's light at its temperature (`matter::thermal::glow`), in the
+engine's unit of light (a radiance of 1 is 33,000 cd/m²); no hot thing sets its glow by hand. Each
+thing that gives off light is a light the engine finds (`march::lights`: a still kind's summed by
+the store when it is found, a moving thing's each frame), shadowed by a cube of rays it casts
+through the store's samples; a candle's flame (`world::candle`, soot at 1,650 K) is 1.03 cd by its
+own physics and lights SCENE 14 VIEW 1. Light from the world round each surface is read from
+probes on two grids round the eye (`march::probes`), 3.0 ms a frame with their reading. The judge
+of light (`judge::light`, the gate's `light` step) holds the engine's picture to the reference's:
+the stage by day 1.84% of pixels over 8/255 apart by all the light (5.59% without the probes; the
+reference's own noise 0.33%), 1.09% by the sun and the open sky alone.
 
-1. Make indirect light from the coarse levels of the store.
-2. Add lights other than the sun: a candle, the bolt. The pass of the rays to the sun takes a
-   list of lights.
-3. Add emissivity to the contract. The glow of a surface is the light of its temperature times
-   its emissivity. Remove each glow that an author set by hand for a hot thing.
-4. Add a judge of the sun's light and a judge of indirect light, each against the reference.
+These do not yet hold:
 
-Done when: the scene with a candle and the scene of the parry hold their judges, the light is
-inside its budgets, and the gate passes.
+- The reference cannot draw the scene with a candle or the scene of the parry: their fields are
+  over a pipeline's weight (the study's 397,049 against 300,000), and a path that never seeks out
+  a small glow does not settle on a flame. The lights are judged on a block of hot iron instead
+  (SCENE 19 VIEW 2): 40.6% of pixels over 8/255 apart against the reference's own 20.7%. A light
+  is a ball at its middle; near a large hot thing (and under a face that lies on the ground) that
+  is not its light.
+- A light's shadow does not take things that stay fields (the bolt's light passes the creature's
+  wand); the probes' rays do not either.
 
 ### Phase 11: the upscale and the full display
 
