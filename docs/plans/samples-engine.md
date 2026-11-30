@@ -295,11 +295,8 @@ near things and of the sun's shadows list a body once. The creature of every sce
 drawn from samples, and the marcher's crowd is gone. The gate's `bodies` step judges SCENE 18 in
 five poses and holds the spans of SCENE 0 and SCENE 11.
 
-This does not yet hold:
-
-- The citadel's far wall (SCENE 11, behind the gate) is drawn off the field's surface: its judge,
-  the citadel alone, has 2.3% of hits more than half a pixel off and a facing 3 degrees off, the
-  same before this phase. Phase 9 finds the cause.
+The citadel's far wall, drawn off the field's surface at the end of this phase, holds the targets
+after phase 9.
 
 ### Phase 7: the things that stay fields
 
@@ -342,24 +339,25 @@ This does not yet hold:
 
 ### Phase 9: thin things, far things and turned frames
 
-Goal: the picture is correct where a voxel is larger than the detail.
+Done on 2026-11-30. The judge of flicker (`judge::flicker`) counts each pixel's change from frame
+to frame in the picture from samples against the picture from the field; the gate's `far` step
+holds it, and the passes at 100 m and at 30 m, on SCENE 1 VIEW 1 (the stack, the eye coming from
+100 m to 30 m): 0.0013% of the pixels change over 8/255 in the samples' picture alone a frame. A
+ray stops within half its footprint of a surface, in the samples as in the field, so a thin thing
+stays a pixel wide: SCENE 19's staves, 2 mm to 128 mm round from 61 m, are all drawn, with no
+hole. The turned table (SCENE 13 VIEW 7) has a facing 0.67 degrees off. The citadel's far wall
+(phase 6) is now within the targets: the citadel alone has 0.65% of hits over half a pixel off
+and a facing 0.19 degrees off.
 
-1. Add the check of flicker: the change of a far surface from frame to frame against the
-   reference.
-2. Add the check of work against distance: the work of a pixel on a long view.
-3. Keep the cover of a thin thing at a coarse level. A voxel says how much of it the surface
-   fills.
-4. Keep a crease of two smooth parts as an operator above the cut. The parts are sampled. The
-   minimum is code.
-5. Add a judge of a kind in a frame that is turned from the world's axes. Use the method of
-   step 4 where a kind has creases.
+This does not yet hold:
 
-Done when: the checks are in the gate with marks, a thin thing does not go out of the picture
-on the long view, and the facing error of a turned frame is 1.5 degrees or less.
-
-Step 4 is seen on 2026-11-30: a cuboid's edge, two planes' crease, is rounded by its samples over
-a voxel. Seen at a grazing angle, its face's band along the edge is drawn off the field (SCENE 15's
-still things: 0.28% of hits more than half a pixel off), turned, and shadowed in specks.
+- Step 4, the crease. A crease is rounded over a voxel, and its faces' band along the edge is a
+  pixel wide on the long view (SCENE 19: a facing 1.8 degrees off, most of it there and on the
+  staves under a pixel). A crease built from its cell's corners' tangent planes (their greatest
+  at a convex crease, their least at a hollow one) cost the boxes 2.9 ms (7.75 to 10.68 ms on the
+  judge's view) for 0.02% of the hits, and was not kept. Near a crease the corners' slopes are
+  themselves blended; the field's own hit, within half a pixel outside an edge, faces between
+  its parts too.
 
 ### Phase 10: light
 
