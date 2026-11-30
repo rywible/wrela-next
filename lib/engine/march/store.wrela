@@ -525,6 +525,11 @@ fn store_take(
     jobs: mut Atomics<u32>,
     state: mut Atomics<u32>,
     counts: mut Atomics<u32>,
+    kinds: u32,
+    boxes: [u32],
+    origin: vec3,
+    fine: f32,
+    kind_of: mut Atomics<u32>,
     id: GlobalId,
 ) {
     let j = id.x
@@ -561,6 +566,8 @@ fn store_take(
     jobs.store(o + 4, keys.load(slot * 2 + 1))
     keys.store(slot * 2, w)
     keys.store(slot * 2 + 1, z)
+    // (Its kind: the one whose part of the store's space holds it, `kinds_slotted`'s to read.)
+    kind_of.store(slot, kind_holding(kinds, boxes, origin, fine, w - 1, z))
     let _ = counts.add(i: C_TAKEN, value: 1)
 }
 
@@ -839,14 +846,26 @@ fn tight_box(tight: [u32], slot: u32, drawn: u32) -> (vec3, vec3) {
 /// The instances whose boxes in the world may be in view (`id.x` an instance), into `visible`:
 /// what the boxes and the planes are listed for (`box_listed`, `plane_listed`).
 @compute(64)
-fn instances_seen(count: u32, places: [u32], v: View, visible: mut Append<u32>, id: GlobalId) {
+fn instances_seen(count: u32, cap: u32, places: [u32], v: View, visible: mut Append<u32>, kind_seen: mut Atomics<u32>, of_kind: mut Atomics<u32>, id: GlobalId) {
     if id.x >= count {
         return
     }
     let (lo, hi) = box_of(places, id.x)
     if in_view(v, 0.5 * (lo + hi), 0.5 * length(hi - lo)) {
         let _ = visible.push(id.x)
+        // (And among its kind's: what its kind's plane nodes are listed for, `plane_listed`.)
+        let k = placing_of(places, id.x).kind
+        let n = kind_seen.add(i: k, value: 1)
+        of_kind.store(k * cap + n, id.x)
     }
+}
+
+/// The groups of each kind's pairs of its plane nodes and its instances in view
+/// (`plane_listed`; `id.x` a kind): `PAIR_ROW` groups a row.
+@compute(1)
+fn planes_paired(planes: [u32], kind_seen: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
+    let pairs = (planes[id.x * 2 + 1] * kind_seen[id.x] + 63) / 64
+    args[id] = DispatchArgs { x: min(pairs, PAIR_ROW), y: (pairs + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
 }
 
 /// Whether a sphere about `centre`, `r` m round, may be in view: its middle no farther outside
@@ -888,15 +907,15 @@ fn drawable(keys: [u32], parts: [u32], slot: u32) -> (bool, u32) {
 /// its kind's place in `slotted` (from `firsts`, the kinds' counts summed before it): a kind's
 /// bricks, listed once a frame, for each instance of it to draw (`box_listed`).
 @compute(64)
-fn kinds_slotted(fill: u32, slots: u32, keys: [u32], parts: [u32], kinds: u32, boxes: [u32], origin: vec3, fine: f32, firsts: [u32], counts: mut Atomics<u32>, slotted: mut Atomics<u32>, id: GlobalId) {
+fn kinds_slotted(fill: u32, slots: u32, keys: [u32], parts: [u32], kind_of: [u32], firsts: [u32], counts: mut Atomics<u32>, slotted: mut Atomics<u32>, id: GlobalId) {
     if id.x >= slots {
         return
     }
-    let (ok, key) = drawable(keys, parts, id.x)
+    let (ok, _) = drawable(keys, parts, id.x)
     if !ok {
         return
     }
-    let k = kind_holding(kinds, boxes, origin, fine, key, keys[id.x * 2 + 1])
+    let k = kind_of[id.x]
     if k >= KINDS {
         return
     }
@@ -908,9 +927,9 @@ fn kinds_slotted(fill: u32, slots: u32, keys: [u32], parts: [u32], kinds: u32, b
 
 /// The kinds' counts summed (`firsts`: where each kind's bricks start, then the most of any
 /// kind), and the groups of the pairs of the visible instances and their kinds' bricks
-/// (`args`, invocation 0) and plane nodes (1), `PAIR_ROW` groups a row.
+/// (`args`), `PAIR_ROW` groups a row.
 @compute(1)
-fn kinds_summed(kinds: u32, counts: [u32], seen: [u32], planes: u32, firsts: mut Atomics<u32>, args: mut Slots<DispatchArgs>, id: GlobalId) {
+fn kinds_summed(kinds: u32, counts: [u32], seen: [u32], firsts: mut Atomics<u32>, args: mut Slots<DispatchArgs>, id: GlobalId) {
     var at: u32 = 0
     var most: u32 = 0
     for k in 0..KINDS {
@@ -925,8 +944,7 @@ fn kinds_summed(kinds: u32, counts: [u32], seen: [u32], planes: u32, firsts: mut
     if id.x == 0 {
         firsts.store(KINDS, most)
     }
-    // (Invocation 0 the bricks', 1 the plane nodes'.)
-    let pairs = (seen[0] * (if id.x == 0 { most } else { planes }) + 63) / 64
+    let pairs = (seen[0] * most + 63) / 64
     args[id] = DispatchArgs { x: min(pairs, PAIR_ROW), y: (pairs + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
 }
 
@@ -1850,22 +1868,18 @@ fn nodes_put(n: u32, nodes: [u32], out: mut Texels3d<Rgba32Float>, id: GlobalId)
 // in view, with the bricks' boxes (the same depth); a pixel the box covers meets the plane where
 // its ray does, kept where that is in the box.
 
-/// Each plane node (`planes`: a node's number and its kind's, two words) in each instance of
-/// its kind in view (a pair of an instance in `visible` and a node), whose box may be in view,
-/// listed: its number and its instance.
+/// Each plane node of kind `kind` (`planes` from `first`, `n` of them: a node's number and its
+/// kind's, two words) in each instance of the kind in view (`of_kind`, from `instances_seen`),
+/// whose box may be in view, listed: its number and its instance.
 @compute(64)
-fn plane_listed(n: u32, planes: [u32], nodes: [u32], visible: [u32], seen: [u32], places: [u32], v: View, list: mut Append<vec2u>, id: GlobalId) {
+fn plane_listed(kind: u32, cap: u32, first: u32, n: u32, planes: [u32], nodes: [u32], kind_seen: [u32], of_kind: [u32], places: [u32], v: View, list: mut Append<vec2u>, id: GlobalId) {
     let pair = id.x + id.y * PAIR_ROW * 64
-    if n == 0 || pair >= seen[0] * n {
+    if n == 0 || pair >= kind_seen[kind] * n {
         return
     }
-    let i = visible[pair / n]
+    let i = of_kind[kind * cap + pair / n]
     let pl = placing_of(places, i)
-    let j = pair % n
-    let node = planes[j * 2]
-    if planes[j * 2 + 1] != pl.kind {
-        return
-    }
+    let node = planes[(first + pair % n) * 2]
     let b = node * NODE_TEXELS * 4
     let lo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
     let hi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
@@ -1974,6 +1988,8 @@ pub struct Store {
     parts: GpuBuffer<u32>,
     /// Each slot's parts' boxes of their surface (`store_parts`, `tight_box`), a word a part.
     tight: GpuBuffer<u32>,
+    /// Each slot's kind (`store_take`).
+    kind_of: GpuBuffer<u32>,
     asks: GpuBuffer<u32>,
     jobs: GpuBuffer<u32>,
     state: GpuBuffer<u32>,
@@ -2026,6 +2042,14 @@ pub struct Store {
     kind_firsts: GpuBuffer<u32>,
     slotted: GpuBuffer<u32>,
     pair_args: GpuBuffer<DispatchArgs>,
+    /// Each kind's instances in view, how many (`instances_seen`), and each kind's plane nodes
+    /// (`plane_spans`: where its first is among the planes listed and how many, on the CPU and
+    /// as `plane_ranges`) and the groups of its pairs (`planes_paired`).
+    kind_seen: GpuBuffer<u32>,
+    of_kind: GpuBuffer<u32>,
+    plane_spans: Vec<u32>,
+    plane_ranges: GpuBuffer<u32>,
+    plane_pairs: GpuBuffer<DispatchArgs>,
     /// The kinds it has found (`found`): each one's own field's state and its box in its own
     /// frame; how many are laid out in the store's space (`lay_out`), and each one's place there
     /// (what its field is moved by) and its part (its tree's grid, round its box), how far up the
@@ -2169,6 +2193,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         used: buffer(slots),
         parts: buffer(slots),
         tight: buffer(slots * 8),
+        kind_of: buffer(slots),
         asks: buffer(ASKS * ASK_WORDS),
         jobs: buffer(JOBS * JOB_WORDS),
         state: buffer(3),
@@ -2205,7 +2230,12 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         kind_counts: buffer(KINDS),
         kind_firsts: buffer(KINDS + 1),
         slotted: buffer(slots),
-        pair_args: buffer(2),
+        pair_args: buffer(1),
+        kind_seen: buffer(KINDS),
+        of_kind: buffer(KINDS * INSTANCES_FIRST),
+        plane_spans: Vec::new(),
+        plane_ranges: buffer(KINDS * 2),
+        plane_pairs: buffer(KINDS),
         ids: Vec::new(),
         kind_lo: Vec::new(),
         kind_hi: Vec::new(),
@@ -2660,6 +2690,7 @@ impl Store {
             self.places = buffer(self.cap * PLACE_WORDS)
             self.placed = texture3d(width: 6, height: self.cap, depth: 1)
             self.visible = append_buffer(self.cap)
+            self.of_kind = buffer(KINDS * self.cap)
         }
         write(mut self.places, 0, self.words)
         dispatch(places_put.bind(count: self.count, places: self.places.items(), out: mut self.placed), over: self.count * 6)
@@ -2839,6 +2870,23 @@ impl Store {
             dispatch(nodes_put.bind(n: nt, nodes: self.nodes.items(), out: mut self.nodes_tex), over: nt)
             self.plane_nodes = buffer(max(u32(self.plane_list.len()), 2))
             write(mut self.plane_nodes, 0, self.plane_list)
+            // (Each kind's plane nodes: they are listed a kind after another.)
+            self.plane_spans = Vec::new()
+            for k in 0..KINDS {
+                var first: u32 = 0
+                var n: u32 = 0
+                for j in 0..(u32(self.plane_list.len()) / 2) {
+                    if self.plane_list[j * 2 + 1] == k {
+                        if n == 0 {
+                            first = j
+                        }
+                        n += 1
+                    }
+                }
+                self.plane_spans.push(first)
+                self.plane_spans.push(n)
+            }
+            write(mut self.plane_ranges, 0, self.plane_spans.clone())
         }
         Baked {
             index: self.index.to_handle(),
@@ -2911,13 +2959,14 @@ impl Store {
         // its place; and each pair of an instance in view and a brick (or plane node) of its
         // kind asked whether it is drawn.
         self.visible.clear()
-        dispatch(instances_seen.bind(count: self.count, places: self.places.items(), v: v, visible: mut self.visible), over: self.count)
+        write(mut self.kind_seen, 0, [0; KINDS])
+        dispatch(instances_seen.bind(count: self.count, cap: self.cap, places: self.places.items(), v: v, visible: mut self.visible, kind_seen: mut self.kind_seen, of_kind: mut self.of_kind), over: self.count)
         let np = u32(self.plane_list.len()) / 2
         write(mut self.kind_counts, 0, [0; KINDS])
-        dispatch(kinds_slotted.bind(fill: 0, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
-        dispatch(kinds_summed.bind(kinds: self.laid, counts: self.kind_counts.items(), seen: self.visible.count(), planes: np, firsts: mut self.kind_firsts, args: mut self.pair_args), groups: 2)
+        dispatch(kinds_slotted.bind(fill: 0, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kind_of: self.kind_of.items(), firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
+        dispatch(kinds_summed.bind(kinds: self.laid, counts: self.kind_counts.items(), seen: self.visible.count(), firsts: mut self.kind_firsts, args: mut self.pair_args), groups: 1)
         write(mut self.kind_counts, 0, [0; KINDS])
-        dispatch(kinds_slotted.bind(fill: 1, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
+        dispatch(kinds_slotted.bind(fill: 1, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kind_of: self.kind_of.items(), firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
         self.listed.clear()
         self.late_listed.clear()
         dispatch(
@@ -2928,7 +2977,13 @@ impl Store {
         dispatch(box_draws.bind(count: self.late_listed.count(), args: mut self.late_args), groups: 1)
         self.planes_listed.clear()
         if np > 0 {
-            dispatch(plane_listed.bind(n: np, planes: self.plane_nodes.items(), nodes: self.nodes.items(), visible: self.visible.items(), seen: self.visible.count(), places: self.places.items(), v: v, list: mut self.planes_listed), groups: self.pair_args.at(1))
+            dispatch(planes_paired.bind(planes: self.plane_ranges.items(), kind_seen: self.kind_seen.items(), args: mut self.plane_pairs), groups: KINDS)
+            for k in 0..self.laid {
+                let n = self.plane_spans[k * 2 + 1]
+                if n > 0 {
+                    dispatch(plane_listed.bind(kind: k, cap: self.cap, first: self.plane_spans[k * 2], n: n, planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(k))
+                }
+            }
         }
         dispatch(box_draws.bind(count: self.planes_listed.count(), args: mut self.plane_args), groups: 1)
         label("store_boxes")
@@ -3101,7 +3156,7 @@ impl Store {
             write(mut self.run_descs, 0, self.descs)
             dispatch(store_runs.bind(count: runs, descs: self.run_descs.items(), listed: self.job_count.items(), args: mut self.run_args), over: runs)
         }
-        dispatch(store_take.bind(frame: self.frame, slots: self.slots, most: self.most, used: mut self.used, parts: mut self.parts, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: self.most)
+        dispatch(store_take.bind(frame: self.frame, slots: self.slots, most: self.most, used: mut self.used, parts: mut self.parts, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts, kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, kind_of: mut self.kind_of), over: self.most)
         dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: JOBS)
         dispatch(store_put.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index, counts: mut self.counts), over: JOBS)
         // (The bricks asked for are taken: the list is emptied for the next frame's rays toward

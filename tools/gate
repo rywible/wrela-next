@@ -25,6 +25,7 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            has settled (`STILL_AT`): no hole and no extra; the hits, the facing and the colours
            each no more than its scene's mark.
   tour     The tour of SCENE 13 (1280x832): the frame's span over the walk (its median), the
+           bake's time a frame (its median, no more than its budget), the
            longest run of frames with over 0.1% of the pixels more than one level coarse, the
            bricks the store refused (none), and the store's memory (no more than its limit).
   many     SCENE 17 (1280x832): a thousand instances of four kinds, the frame's span (its median
@@ -73,6 +74,8 @@ STILL_AT = 800
 # SCENE 17's frames whose spans are timed (its store settled), of `MANY_FRAMES`.
 MANY_TIMED = (300, 329)
 MANY_FRAMES = 330
+# The bake's budget in a frame (ms): docs/plans/samples-engine.md, section 2.
+BAKE_MOST = 4.0
 # The store's memory at the most (MiB): docs/plans/samples-engine.md, section 2.
 STORE_MOST = 2048.0
 # The room a mark has. The judge's numbers differ from run to run of one build (six runs on the
@@ -335,6 +338,14 @@ def step_tour(res, opts):
     first = int(m.group(1)) + TOUR_STILL
     timed = [spans[f] for f in range(first + TOUR_TIMED[0], first + TOUR_TIMED[1] + 1) if f in spans]
     res.hold("tour/span", "tour: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
+    # The bake's share of each timed frame (its passes summed), its median: no more than its
+    # budget (docs/plans/samples-engine.md, section 2).
+    bakes = {}
+    for f, us in re.findall(r"^frame\s+(\d+)\s+store_bake\s+([\d.]+) us", p.stdout, re.M):
+        if first + TOUR_TIMED[0] <= int(f) <= first + TOUR_TIMED[1]:
+            bakes[int(f)] = bakes.get(int(f), 0.0) + float(us) / 1000.0
+    bake = statistics.median(bakes.values()) if bakes else 0.0
+    res.must("tour: the bake, median", f"{BAKE_MOST:g} ms at the most", f"{bake:.2f} ms", bake <= BAKE_MOST)
     run_now, run_most, refused = 0, 0, 0
     for g in STORE.finditer(p.stdout):
         f, seen = int(g.group(1)), int(g.group(2))

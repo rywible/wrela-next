@@ -1,7 +1,8 @@
 # Plan: the samples engine
 
 Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is built, with three
-items open (its section). Phase 3 is done (2026-11-30), with two items open (its section).
+items open (its section). Phase 3 is done (2026-11-30), with two items open (its section). Phase 4 is done (2026-11-30).
+Phase 5 is built, with two items open (its section).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -248,6 +249,13 @@ Goal: the number of instances has no limit, and no read tests each instance.
 Done when: the test scene holds 33.3 ms, the passes of a scene with 4 instances and with 1,000
 instances of the same kinds in view are inside the budget, and the gate passes.
 
+Done on 2026-11-30. The store holds as many instances as a world has (`matter::world::Many`: one
+field placed N times). A grid of near things lists them (`march::baked::NearGrid`): a read asks
+the cell that holds its point. A grid of the sun's shadows lists, for each cell of the plane
+square to the sun, the instances on a ray toward the sun from it. The boxes are listed for the
+instances in view, from each kind's bricks; the plane nodes for each kind's instances in view.
+SCENE 17 holds 1,000 instances of four kinds, and the gate's `many` step holds its span.
+
 ### Phase 5: the time and the lateness of the still scenes
 
 Goal: the still scenes are inside the budget of section 2, and late detail is short.
@@ -273,6 +281,23 @@ Done when, on the M4 at 1280 x 832, on each still scene:
 | The bake, on the tour | 4 ms or less |
 | The longest late run, on the tour | 10 frames or less |
 | The judge | The targets of section 2 |
+
+Built on 2026-11-30. The eye's rays, the rays to the sun and the light at the surface take 3.6 to
+10.7 ms together on the still scenes. The marcher marches no pixel of a still scene: every
+surface of the store's matter is in a box or a plane node. A pixel asks a voxel of a pixel
+(`march::sight::BIAS`). The boxes give the light each pixel's substance. A ray toward the sun
+keeps the last frame's answer where its surface was seen then and nothing has moved, and an
+instance's cells keep their clearance toward the sun. The store bakes 3,072 bricks a frame. The
+bake takes 3.9 ms a frame on the tour (its median, in the gate).
+
+These do not yet hold:
+
+- The longest late run on the tour is 14 frames against 10. Asking for the level a pixel asks
+  at once made the boxes cost 11.7 ms where 6.8 (a coarse brick's parts are left out only where
+  bricks a level finer answer them), and asking a level ahead where the eye comes toward a
+  surface flooded the store's queue (63 frames).
+- The colours of the book's view are 17.4% apart against 9.5%: the oak's grain is finer than the
+  substances' samples. Phase 8 runs the finish as code at a hit.
 
 ### Phase 6: bodies
 
