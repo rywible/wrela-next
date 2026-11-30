@@ -893,6 +893,52 @@ rays sharing work (each starts in the brick its eye's ray ended in, reads levels
 as its shadow's edge is wide there, and past a few centimetres one ray a tile over the dense
 grids answers for the tile where it is all lit or all dark).
 
+**Built on that decision (2026-11-29, M4, 1280 x 832, SCENE 13, the same store):**
+
+| | The marcher's read (the search) | Now |
+|---|---|---|
+| The eye's side from 0.7 m, passes alone | 13 to 15 ms | 6.4: the boxes 5.88, the pixels they leave 0.56 |
+| The sun's rays from 0.7 m | 12.5 to 13.1 | 6.1: the bricks gone through 1.17, the dense grids 4.97 |
+| The frame from 0.7 m, passes summed, nothing baked | about 33 | 14.7 |
+| The tour's span, the bake in it | 30.1 | 20.0 (16.4 to 22.4) |
+| The judge from 0.7 m: hits over half a pixel off; colours over 8/255 apart | 0.42%; 8.45% | 1.22%; 11.1% (9.1% with the sun's rays from the store's field) |
+
+- **The boxes** (`Store::boxed`). Listed each frame on the GPU: a brick in view, no more than a
+  level finer than its middle's pixel asks, and not wholly answered by finer bricks (each brick
+  keeps which of its eight parts hold surface, `store_parts`; it is left out where every such
+  part has a finer brick with samples). A box is the part of its brick that holds surface. A
+  pixel marches its brick alone by a filtered sample a step (a texture bound to the pass is
+  sampled between its texels: the boxes' reads are one sample, with no change to the compiler)
+  and is kept where its brick is the one the marcher's read would choose. The pixels the boxes
+  leave are marched from the dense grids (`MarchSight::over`). Lateness is as it was: the bake
+  sets it.
+- **Tried and not kept for the boxes.** Listing a brick by whether it was the answer at a seen
+  surface in the frames before (3.9 ms where 8.1 with every level listed): a brick that fell
+  out of the list was never seen again, and the picture kept holes. Drawing the boxes nearest
+  first in six lists by distance: 5.83 ms against 5.88 (a pixel does not drop a box behind a
+  drawn surface before it marches it).
+- **The sun's rays** (`Store::sun_begun`, `MarchSight::sun_span`). What was measured first: the
+  store's field asked only for a ray's first 0.2, 0.05 and 0.02 m and the dense grids past it
+  takes 11.3, 9.6 and 8.6 ms (colours over 8/255 apart 9.3%, 9.9%, 10.0%), and the dense grids
+  alone 5.1 ms (11.7%). So the store's cost to the sun is in a ray's first centimetres, where it
+  climbs off its own surface. Built: a ray goes from brick to brick there (one read of the index
+  a brick, its samples marched by a filtered sample a step), and the marcher carries on over
+  the dense grids. It is half the time and it is not the store's shadows: 11.1% against 9.1%.
+  A ray leaves its surface's bricks within millimetres, into boxes that have no brick (bricks
+  are baked only where the eye sees a surface), and where the coarsest level says a surface is
+  near it is given to the dense grids, whose shapes then cast the shadow. (Crossing every box
+  with no brick as empty read 10.4%, and let light through flat surfaces, which have no
+  bricks of their own: not kept.)
+- **Not built: one ray a tile for the sun's far part.** The dense grids' part is 5.0 ms of the
+  6.1. A tile's rays past a few centimetres share what is in their way; one ray a tile that
+  proves the tile all lit would stand for most of them (in SCENE 13, 96% of the sun's rays get
+  out). Counted at up to 3 ms, with a tile whose pixels' depths differ still marched a pixel
+  at a time.
+- **What the sun's rays want next:** bricks in the air a ray crosses near a surface (asked for
+  by the rays themselves, at the level whose brick is as wide as the surface is far), so a ray
+  never leaves samples for the dense grids near detail; and a flat brick kept as its plane, so
+  a ray can cross it and a shadow can fall on it from samples.
+
 Tried after the list was first written, and not kept: **a ray telling the field how near the
 surface is** (a `Surface::distance_near` given the ray's last distance and step, so a read asks
 the one level whose brick is that wide, and one coarser, in place of the search). Predicted:

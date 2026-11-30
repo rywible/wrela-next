@@ -29,15 +29,17 @@
 
 use march::baked::{BRICK, Baked, FLAT_SLOT, GONE, NO_SLOT, SPARSE, STUFF_TEX, INDEX_W, TEX, WAYS, brick_at, bucket_of, key_word}
 use matter::matter::Matter
+use mesh::proof::{discard_proven, prove_another_answers, prove_samples_empty}
 use matter::substance::Substance
 use picture::eye::View
+use picture::screen::cover
 use std::collections::Vec
 use std::field::Field
 use std::gpu::{
     Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DrawArgs, Filter, Flat,
-    GlobalId, GpuBuffer, Slots, append_buffer,
+    FragCoord, GlobalId, GpuBuffer, Slots, append_buffer, begin_pass,
     InstanceIndex, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texels3d, Texture, Texture3d,
-    VertexIndex, WithDepthBehind, begin_pass_with_depth, buffer, depth_texture, discard, dispatch, draw,
+    VertexIndex, WithDepthBehind, begin_pass_with_depth, buffer, depth_texture, dispatch, draw,
     kernel_work, label, limits, read, sampler, texture3d, write,
 }
 use std::io::{Pending, print}
@@ -801,18 +803,16 @@ fn box_fs(
             }
         }
     }
-    if !hit {
-        discard()
+    match prove_samples_empty(hit) {
+        Some(proof) => discard_proven(proof),
+        None => {},
     }
     let p = v.at + d * t
     // The brick the marcher's read would choose here: the finest with samples no finer than
     // the pixel asks. A flat brick between says the same plane holds: this one stands for it.
     let l = log2(max(t * v.pixel(), 1.0e-9) / fine) + bias
     let want = u32(clamp(floor(l), 0.0, f32(SPARSE - 1)))
-    if k < want {
-        discard()
-    }
-    var stands = true
+    var stands = k >= want
     var open = true
     for j in 0..SPARSE {
         // (From this brick's level down to the level asked.)
@@ -827,8 +827,9 @@ fn box_fs(
             }
         }
     }
-    if !stands {
-        discard()
+    match prove_another_answers(stands) {
+        Some(proof) => discard_proven(proof),
+        None => {},
     }
     let q = clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
     // (Its four samples no farther off than the brick's nearest side, so none is held at a
@@ -844,6 +845,143 @@ fn box_fs(
     }
     let n = if dot(g, g) > 1.0e-20 { normalize(g) } else { -d }
     WithDepthBehind { color: vec4(n, t), depth: NEAR / max(t * dot(d, v.forward), NEAR) }
+}
+
+// ---- The sun's rays' first part: from brick to brick -------------------------------------
+//
+// A ray toward the sun starts on the surface the eye's ray met, in a brick that is there. Its
+// first steps, climbing off that surface through the detail round it, are what the store's
+// read costs most for (a search of the levels a step). Here a ray goes from brick to brick instead: it asks the
+// index once for the brick it stands in, marches that brick's samples to where it leaves the
+// brick, and asks for the next. Where it meets the surface it is in shadow. Where no brick of
+// its level is, the coarsest level says whether any surface is near: none, and the ray crosses;
+// one far off, and it steps by how far; one near (a flat one's, which has no samples of its
+// own, or one still to come), and the marcher carries on from there over the dense grids
+// (`MarchSight::sun_span`), as it does where its boxes run out.
+
+/// The bricks a ray toward the sun goes through at the most, and its steps in one.
+const THROUGH_BRICKS: u32 = 16
+const THROUGH_STEPS: u32 = 10
+
+/// A pixel's ray toward the sun (`way`, unit; its disc `tan` wide), taken from its surface
+/// (`place`) through the bricks of the level the eye's pixel asks there, as the marcher keeps a
+/// ray's state: how far along it got, what it is (1 met matter, 2 to be carried on, 3 not
+/// asked: no surface, or one facing away), how far it is proven clear, and the least share of
+/// the sun's disc it passed.
+@fragment
+fn sun_through(
+    pixel: FragCoord,
+    v: View,
+    way: vec3,
+    tan: f32,
+    origin: vec3,
+    fine: f32,
+    bias: f32,
+    mask: u32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    place: Texture<Rgba32Float>,
+    kept: [u32],
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> vec4 {
+    let at = place.load(u32(pixel.position.x), u32(pixel.position.y))
+    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
+        return vec4(0.0, 3.0, 0.0, 1.0)
+    }
+    let fp = v.pixel() * at.w
+    let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * fp
+    let l = log2(max(fp, 1.0e-9) / fine) + bias
+    if l >= f32(SPARSE) {
+        return vec4(0.0, 2.0, 0.0, 1.0)
+    }
+    let k = u32(max(floor(l), 0.0))
+    let voxel = fine * f32(1 << k)
+    let side = voxel * f32(BRICK)
+    let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
+    // (No way along an axis is nothing: a ray's place in a box is found by dividing by it.)
+    let w = vec3(
+        if abs(way.x) < 1.0e-6 { 1.0e-6 } else { way.x },
+        if abs(way.y) < 1.0e-6 { 1.0e-6 } else { way.y },
+        if abs(way.z) < 1.0e-6 { 1.0e-6 } else { way.z },
+    )
+    var t: f32 = 0.0
+    var least: f32 = 1.0
+    var met = false
+    var going = true
+    for _b in 0..THROUGH_BRICKS {
+        if going {
+            let c = brick_at(o + w * t, origin, fine, k)
+            let slot = found_in(kept, mask, k, c)
+            let lo = origin + vec3(c) * side
+            let a = (lo - o) / w
+            let b = (lo + vec3(side) - o) / w
+            let t_out = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z))
+            if slot == FLAT_SLOT {
+                // A flat surface is here, which the dense grids hold: the marcher's from here.
+                going = false
+            } else if slot == NO_SLOT {
+                // No brick of this level. Where none of the coarsest level is either, the eye
+                // has seen no surface here at all (a brick is asked for wherever it sees one,
+                // the coarsest first), and the ray crosses that brick's whole box. Where one is,
+                // its samples say how far the surface is: well off, the ray steps by that; near,
+                // a surface is here with no brick of this level (a flat one's, or one still to
+                // come), and the marcher carries on from here.
+                let top = SPARSE - 1
+                let ct = brick_at(o + w * t, origin, fine, top)
+                let st = found_in(kept, mask, top, ct)
+                let vt = fine * f32(1 << top)
+                let lt = origin + vec3(ct) * (vt * f32(BRICK))
+                if st == NO_SLOT || st == FLAT_SLOT {
+                    let at2 = (lt - o) / w
+                    let bt2 = (lt + vec3(vt * f32(BRICK)) - o) / w
+                    t = max(t, min(min(max(at2.x, bt2.x), max(at2.y, bt2.y)), max(at2.z, bt2.z)) + 0.02 * voxel)
+                } else {
+                    let s1 = vec3(f32(st % ax), f32((st / ax) % ay), f32(st / (ax * ay))) * f32(TEX) + vec3(0.5)
+                    let q1 = clamp((o + w * t - lt) / vt, vec3(0.0), vec3(f32(BRICK)))
+                    let f1 = atlas.sample_level(smp, (s1 + q1) / dims)
+                    if f1 > 2.0 * vt {
+                        if t > 0.0 {
+                            least = min(least, (f1 - vt) / (t * tan))
+                        }
+                        t += f1 - vt
+                    } else {
+                        going = false
+                    }
+                }
+            } else {
+                let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+                var inside = true
+                for _i in 0..THROUGH_STEPS {
+                    if going && inside {
+                        if t > t_out {
+                            inside = false
+                        } else {
+                            let q = clamp((o + w * t - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
+                            let f = atlas.sample_level(smp, (s0 + q) / dims)
+                            if f < 0.5 * fp {
+                                met = true
+                                going = false
+                            } else {
+                                if t > 0.0 {
+                                    least = min(least, f / (t * tan))
+                                }
+                                t += f
+                            }
+                        }
+                    }
+                }
+                if going && inside && t <= t_out {
+                    // Its steps in this brick ran out before it left: the marcher's from here.
+                    going = false
+                } else if going {
+                    t = max(t, t_out + 0.02 * voxel)
+                }
+            }
+        }
+    }
+    vec4(t, if met { 1.0 } else { 2.0 }, t, least)
 }
 
 /// The store: its atlases, its index (kept, and as the marcher reads it), and a frame's lists.
@@ -1025,6 +1163,21 @@ impl Store {
             indirect: self.box_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
+        )
+        pass.end()
+    }
+
+    /// The first part of a frame's rays toward the sun (`way`, its disc `tan` wide), taken from
+    /// the frame's surfaces (`place`, through `v`) brick to brick (`sun_through`), into `states`
+    /// (the marcher's `sun_b`: `MarchSight::sun_given`). `bias` as `seen`'s.
+    pub fn sun_begun(mut self, v: View, way: vec3, tan: f32, bias: f32, place: Texture<Rgba32Float>, states: mut Texture<Rgba32Float>) {
+        label("store_sun")
+        let pass = begin_pass(mut states, keep: false)
+        draw(
+            pass,
+            cover,
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, place: place, kept: self.kept.items(), atlas: self.atlas, smp: self.smp),
+            vertices: 3,
         )
         pass.end()
     }

@@ -147,6 +147,14 @@ pub const STORE_WARM: u32 = 0
 /// over the dense grids' surfaces (`Store::boxed`), where otherwise the marcher's rays read the
 /// store a step at a time.
 pub const STORE_BOXES: bool = false
+/// With `STORE_BOXES`: what the sun's rays ask (0 the store's field, 1 the dense grids alone:
+/// a measure of what the store's reads cost the sun's rays, its shadows cast by the dense
+/// grids' shapes; 2 the store's bricks gone through one to the next for a ray's first part,
+/// `Store::sun_begun`, and the dense grids from where that ends).
+pub const STORE_SUN: u32 = 0
+/// With `STORE_BOXES` and `STORE_SUN` 0: how far along a ray toward the sun the store's field is
+/// asked (m; 0: all the way): past it the dense grids alone are.
+pub const STORE_SUN_NEAR: f32 = 0.0
 pub const BAKED_SWEEP_FRAMES: u32 = 0
 pub const BAKED_SWEEP_FROM: f32 = 1.0
 pub const BAKED_SWEEP_TO: f32 = 4.0
@@ -1227,8 +1235,28 @@ fn boxed_frame<S: engine::matter::sky::Sky, L: engine::picture::look::Look>(
     p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
     p.march.over(false)
     p.march.only(2)
+    if STORE_SUN == 2 {
+        let star = sky.sun()
+        p.store.sun_begun(v, star.way, tan(star.size), STORE_BIAS, p.march.drawn.place, mut p.march.sun_b)
+        p.march.sun_given()
+        p.march.sun_span(1.0e9, true)
+        p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+        p.march.sun_span(1.0e9, false)
+    } else if STORE_SUN == 1 {
+        p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+    } else if STORE_SUN_NEAR > 0.0 {
+        // The store's field near the surface a ray leaves, the dense grids past that.
+        p.march.sun_span(STORE_SUN_NEAR, false)
+        p.march.draw(one(stored), sky, look, eye, width, height)
+        p.march.sun_span(1.0e9, true)
+        p.march.draw(one(p.bake.field()), sky, look, eye, width, height)
+        p.march.sun_span(1.0e9, false)
+    } else {
+        p.march.draw(one(stored), sky, look, eye, width, height)
+    }
+    p.march.only(4)
     p.march.draw(one(stored), sky, look, eye, width, height)
-    p.march.only(3)
+    p.march.only(7)
 }
 
 /// A frame's share of the bake of `world` about `focus` (`BAKED`: the first call's world and

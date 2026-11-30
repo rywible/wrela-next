@@ -25,7 +25,7 @@ use matter::substance::Substance
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
 use mesh::light::{SkyCache, sky_cache, sky_specular}
-use mesh::proof::{SunVisibility, prove_sun_backfacing, sun_marched}
+use mesh::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
 use picture::eye::{Eye, View, view}
 use picture::look::{Look, Seen}
 use picture::picture::{Picture, picture}
@@ -33,7 +33,7 @@ use picture::screen::cover
 use std::collections::Vec
 use std::field::{Field, Held, Sphere, With, held}
 use std::gpu::{
-    AppendBuffer, Append, Atomics, ClipPosition, Cull, DrawArgs, FragCoord, GlobalId, GpuBuffer, GpuSpan, InstanceIndex, LocalId, discard,
+    AppendBuffer, Append, Atomics, ClipPosition, Cull, DrawArgs, FragCoord, GlobalId, GpuBuffer, GpuSpan, InstanceIndex, LocalId,
     SharedAtomics, Slots, VertexIndex, WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
     subgroup_exclusive_add, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass, buffer,
     dispatch, draw, features, label, limits, read, texture, write,
@@ -533,9 +533,12 @@ fn tile_quad(tiles: [u32], inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -
 @fragment
 fn surfaced<M: Field<Substance>, P: Field<Substance>>(pixel: FragCoord, w: Asked<M, P>, v: View, eye: Texture<Rgba32Float>, crowded: const bool) -> vec4 {
     let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
-    if what_of(s) == HIT && s.z == MET {
+    if what_of(s) == HIT {
         // Drawn already, by another way (`MarchSight::over`): it stands.
-        discard()
+        match prove_met(s.z, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
     }
     if what_of(s) == MISSED {
         return vec4(0.0)
@@ -565,6 +568,7 @@ fn sun_round<M: Field<Substance>, P: Field<Substance>>(
     begun: u32,
     way: vec3,
     tan: f32,
+    most: f32,
     steps: const u32,
     crowded: const bool,
 ) -> vec4 {
@@ -576,8 +580,16 @@ fn sun_round<M: Field<Substance>, P: Field<Substance>>(
     }
     let fp = footprint(v) * at.w
     let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * (fp * w.steep())
-    let end = min(w.span(o, way).y, FAR)
+    let end = min(min(w.span(o, way).y, FAR), most)
     var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
+    if begun == 0 && again == 3 {
+        // Carried on from where another draw of the sun's rays left it (`MarchSight::sun_span`:
+        // that one marched to its own end and no farther): a ray that got that far goes on.
+        s = prev.load(x, y)
+        if what_of(s) == MISSED {
+            s = state(s.x, steps_of(s), MARCHING, false, s.x, s.w)
+        }
+    }
     if begun == 0 && again != 0 && last_place.load(x, y) == at {
         // The same ray as the last frame's (its surface the same to the bit, the sun the same),
         // through a world whose unchanged things are the same: clear as far as it was then,
@@ -866,9 +878,15 @@ pub struct MarchSight {
     /// The most steps a round is (`rounds_of`; 256: as many as a lane may do).
     round_most: u32,
     /// The stages a draw does (`only`): 1 the eye's rays and their surfaces, 2 the sun's rays,
-    /// the light and what follows; and which of its two states the eye's last round wrote.
+    /// 4 the light and what follows; and which of their two states the eye's last round and
+    /// the sun's wrote.
     stages: u32,
     eye_last_a: bool,
+    sun_last_a: bool,
+    /// How far along a ray toward the sun a draw marches at the most (m), and whether it
+    /// carries on from the rays as the draw before left them (`sun_span`).
+    sun_to: f32,
+    sun_on: bool,
     /// Whether `drawn.place` holds surfaces drawn already this frame, which stand (`over`).
     over_met: bool,
     /// The crowd's grid (`crowd_celled`), the cells of a counted frame that hold more things
@@ -888,7 +906,8 @@ pub struct MarchSight {
     state_a: Texture<Rgba32Float>,
     state_b: Texture<Rgba32Float>,
     sun_a: Texture<Rgba32Float>,
-    sun_b: Texture<Rgba32Float>,
+    /// (The second of the sun's rays' two states can be given: `sun_given`.)
+    pub sun_b: Texture<Rgba32Float>,
     /// The coarse round's rays' states (a ray a tile: `coarse_round`), by turns.
     coarse_a: Texture<Rgba32Float>,
     coarse_b: Texture<Rgba32Float>,
@@ -934,8 +953,11 @@ pub fn march_sight() -> MarchSight {
         probe: buffer(64),
         sky_held: false,
         round_most: 256,
-        stages: 3,
+        stages: 7,
         eye_last_a: true,
+        sun_last_a: true,
+        sun_to: 2.0 * FAR,
+        sun_on: false,
         over_met: false,
         cell_short: buffer(1),
         cell_reads: Vec::new(),
@@ -1050,17 +1072,36 @@ impl MarchSight {
     }
 
     /// Draws only some of a frame's stages from now on: 1 the eye's rays and where they met
-    /// matter (`drawn.place`), 2 the sun's rays from those places, the light and what follows, 3
-    /// both. So a frame's surfaces can be drawn from one world, changed by another way to
-    /// draw (a store's bricks, `store::Store::boxed`), and lit from another world.
+    /// matter (`drawn.place`), 2 the sun's rays from those places, 4 the light and what
+    /// follows, 7 all of them. So a frame's surfaces can be drawn from one world, changed by
+    /// another way to draw (a store's bricks, `store::Store::boxed`), and its sun's rays and
+    /// its light each asked of another.
     pub fn only(mut self, stages: u32) {
-        self.stages = stages & 3
+        self.stages = stages & 7
     }
 
     /// Sizes what it draws into for a picture `width` x `height` (as a draw does first), so
     /// another way to draw can fill `drawn.place` before its own stages.
     pub fn size(mut self, width: u32, height: u32) {
         self.sized(max(width / self.scale, 1), max(height / self.scale, 1))
+    }
+
+    /// Sets how far along its ray toward the sun a draw's sun stage marches (`to` m: a ray that
+    /// gets there is left as one that got out), and whether it carries on from the rays as the
+    /// draw before left them (`on`: those that got out go on, from where they got to). So the
+    /// first part of the sun's rays can be asked of one world (a store's bricks, near the
+    /// surface a ray leaves) and the rest of another (the dense grids).
+    pub fn sun_span(mut self, to: f32, on: bool) {
+        self.sun_to = to
+        self.sun_on = on
+    }
+
+    /// Says that the sun's rays' states were written by another way to march their first part
+    /// (into `sun_b`, as a ray's state is kept: how far along it is, its steps times 8 and what
+    /// it is, how far it is proven clear, its penumbra): the next draw's sun stage, set to carry
+    /// on (`sun_span`), goes on from them.
+    pub fn sun_given(mut self) {
+        self.sun_last_a = false
     }
 
     /// Says whether `drawn.place` holds surfaces already drawn this frame by another way (a
@@ -1132,7 +1173,8 @@ impl MarchSight {
         let height = max(screen_h / self.scale, 1)
         self.sized(width, height)
         let eye_stage = self.stages & 1 != 0
-        let light_stage = self.stages & 2 != 0
+        let sun_stage = self.stages & 2 != 0
+        let light_stage = self.stages & 4 != 0
         if eye_stage {
             self.frames += 1
         }
@@ -1336,28 +1378,33 @@ impl MarchSight {
         }
         sp.end()
         }
-        if light_stage {
+        if sun_stage {
         // The rays toward the sun.
         label("march_sun")
         let star = sky.sun()
         let tan = tan(star.size)
-        let sun_again: u32 = if again == 1 && self.last_sun_way == star.way { 1 } else { 0 }
+        let sun_again: u32 = if self.sun_on { 3 } else if again == 1 && self.last_sun_way == star.way { 1 } else { 0 }
+        if self.sun_on && self.sun_last_a {
+            // (Carried on from the first of the sun's two states: into the second, where the
+            // first round reads it.)
+            copy_texture(from: self.sun_a.level(0), to: self.sun_b.level_mut(0))
+        }
         self.last_sun_way = star.way
         let sun_rounds = rounds(SUN_STEPS, steps)
         var sun_into_a = true
         if listing {
             let pass = begin_pass(mut self.sun_a, keep: false)
-            banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, 0, steps, b, width, height, n > 0)
+            banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, 0, steps, b, width, height, n > 0)
             pass.end()
             self.listed_after(eye: false, width: width, height: height, slices: slices, per: per)
             for r in 1..sun_rounds {
                 if r % 2 == 1 {
                     let pass = begin_pass(mut self.sun_b, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
+                    listed_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
                     pass.end()
                 } else {
                     let pass = begin_pass(mut self.sun_a, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
+                    listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps, n > 0)
                     pass.end()
                 }
             }
@@ -1366,16 +1413,20 @@ impl MarchSight {
         for r in 0..(if listing { 0 } else { sun_rounds }) {
             if sun_into_a {
                 let pass = begin_pass(mut self.sun_a, keep: false)
-                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, r, steps, b, width, height, n > 0)
+                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, r, steps, b, width, height, n > 0)
                 pass.end()
             } else {
                 let pass = begin_pass(mut self.sun_b, keep: false)
-                banded_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, r, steps, b, width, height, n > 0)
+                banded_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), n_spheres, star.way, tan, self.sun_to, r, steps, b, width, height, n > 0)
                 pass.end()
             }
             sun_into_a = !sun_into_a
         }
-        let sun_last_a = !sun_into_a
+        self.sun_last_a = !sun_into_a
+        }
+        let sun_last_a = self.sun_last_a
+        if light_stage {
+        let star = sky.sun()
         // What the next frame starts from (step 6): this frame's surfaces and sun rays.
         if self.plan_step >= 6 {
             copy_texture(from: self.drawn.place.level(0), to: self.last_place.level_mut(0))
@@ -1651,6 +1702,7 @@ fn banded_sun<M: Field<Substance>, P: Field<Substance>>(
     n_spheres: u32,
     way: vec3,
     tan: f32,
+    most: f32,
     round: u32,
     steps: u32,
     b: u32,
@@ -1662,39 +1714,39 @@ fn banded_sun<M: Field<Substance>, P: Field<Substance>>(
         band(pass, k, b, width, height)
         if steps == 256 {
             if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 256, crowded: true), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: true), vertices: 3)
             } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 256, crowded: false), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: false), vertices: 3)
             }
         } else if steps == 128 {
             if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 128, crowded: true), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: true), vertices: 3)
             } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 128, crowded: false), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: false), vertices: 3)
             }
         } else if steps == 64 {
             if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 64, crowded: true), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: true), vertices: 3)
             } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 64, crowded: false), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: false), vertices: 3)
             }
         } else if steps == 32 {
             if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 32, crowded: true), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: true), vertices: 3)
             } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 32, crowded: false), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: false), vertices: 3)
             }
         } else if steps == 16 {
             if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 16, crowded: true), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: true), vertices: 3)
             } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 16, crowded: false), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: false), vertices: 3)
             }
         } else {
             if crowded {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 8, crowded: true), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: true), vertices: 3)
             } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 8, crowded: false), vertices: 3)
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: false), vertices: 3)
             }
         }
     }
@@ -1775,6 +1827,7 @@ fn listed_sun<M: Field<Substance>, P: Field<Substance>>(
     n_spheres: u32,
     way: vec3,
     tan: f32,
+    most: f32,
     tiles: GpuSpan<u32>,
     args: GpuBuffer<DrawArgs>,
     slices: u32,
@@ -1786,39 +1839,39 @@ fn listed_sun<M: Field<Substance>, P: Field<Substance>>(
     for k in 0..slices {
         if steps == 256 {
             if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 256, crowded: true), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: true), indirect: args.at(k), cull: Cull::None)
             } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 256, crowded: false), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256, crowded: false), indirect: args.at(k), cull: Cull::None)
             }
         } else if steps == 128 {
             if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 128, crowded: true), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: true), indirect: args.at(k), cull: Cull::None)
             } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 128, crowded: false), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128, crowded: false), indirect: args.at(k), cull: Cull::None)
             }
         } else if steps == 64 {
             if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 64, crowded: true), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: true), indirect: args.at(k), cull: Cull::None)
             } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 64, crowded: false), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64, crowded: false), indirect: args.at(k), cull: Cull::None)
             }
         } else if steps == 32 {
             if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 32, crowded: true), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: true), indirect: args.at(k), cull: Cull::None)
             } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 32, crowded: false), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32, crowded: false), indirect: args.at(k), cull: Cull::None)
             }
         } else if steps == 16 {
             if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 16, crowded: true), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: true), indirect: args.at(k), cull: Cull::None)
             } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 16, crowded: false), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16, crowded: false), indirect: args.at(k), cull: Cull::None)
             }
         } else {
             if crowded {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 8, crowded: true), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: true), indirect: args.at(k), cull: Cull::None)
             } else {
-                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, steps: 8, crowded: false), indirect: args.at(k), cull: Cull::None)
+                draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8, crowded: false), indirect: args.at(k), cull: Cull::None)
             }
         }
     }
