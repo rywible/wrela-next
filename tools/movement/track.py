@@ -1218,7 +1218,7 @@ def load_weights(path, dev):
             ts._load_from_bytes = was
 
 
-def distill(run, sim, student, teacher, norm, a, gen, t0, head):
+def distill(run, sim, student, teachers, norms, pick, norm, a, gen, t0, head):
     """A smaller net taught by a trained one (`--teacher`): each step of `--steps`, the worlds
     played `--horizon` frames, each driven by the teacher with a chance that falls from 1 to 0 over
     the first `--distill-mix` of the steps and by the student after (DAgger, Ross et al. 2011: the
@@ -1226,11 +1226,19 @@ def distill(run, sim, student, teacher, norm, a, gen, t0, head):
     little noise (`--distill-noise`), and the student fitted to the teacher's actions' means over
     every frame seen (its mean squared error, 2 epochs of minibatches of 8,192). The observations
     are scaled as the teacher's were, and held so. Each `--eval-every` steps the student is played
-    from each clip's start (`evaluate`), as a tracker is; the teacher once, at the start."""
+    from each clip's start (`evaluate`), as a tracker is; the teacher once, at the start.
+
+    Several teachers (`teachers`, each with its scale `norms`): a world's teacher is its clip's
+    (`pick`, a teacher a clip), each fed the observation scaled as it was trained; the student sees
+    them scaled by `norm`."""
     dev = sim.dev
     opt = torch.optim.Adam(student.parameters(), lr=a.distill_lr)
-    t_eval = evaluate(sim, teacher, norm)
-    print(f"evaluate the teacher: {json.dumps(t_eval)}", flush=True)
+    t_eval = {}
+    for k, (t, nk) in enumerate(zip(teachers, norms)):
+        t_eval[k] = evaluate(sim, t, nk)
+        print(f"evaluate teacher {k}: {json.dumps(t_eval[k])}", flush=True)
+    if len(teachers) == 1:
+        t_eval = t_eval[0]
     s_eval = evaluate(sim, student, norm)
     print(f"evaluate at 0 (init): {json.dumps(s_eval)}", flush=True)
     best = {"followed": s_eval["training"].get("followed", 0.0), "step": 0, "evaluation": s_eval,
@@ -1243,9 +1251,18 @@ def distill(run, sim, student, teacher, norm, a, gen, t0, head):
         loss_sum = 0.0
         with torch.no_grad():
             for _ in range(a.horizon):
-                o = norm(observe(sim))
-                mu_t = teacher.pi(o)
+                raw = observe(sim)
+                o = norm(raw)
                 mu_s = student.pi(o)
+                if len(teachers) == 1:
+                    mu_t = teachers[0].pi(norms[0](raw))
+                else:
+                    mu_t = torch.zeros_like(mu_s)
+                    mine = pick[sim.clip]
+                    for k, (t, nk) in enumerate(zip(teachers, norms)):
+                        sel = mine == k
+                        if sel.any():
+                            mu_t[sel] = t.pi(nk(raw[sel]))
                 drive = (torch.rand(sim.n, 1, device=dev, generator=gen) < beta).float()
                 act = drive * mu_t + (1.0 - drive) * mu_s
                 act = act + a.distill_noise * torch.randn(act.shape, device=dev, generator=gen)
@@ -1359,6 +1376,7 @@ def main():
                         "speed) and write them as a filtered capture")
     p.add_argument("--clip", default="100style/Neutral_FW", help="the clip of --variants")
     p.add_argument("--teacher", default="", help="distill: a trained tracker (a checkpoint or tracker.pt) the net learns from")
+    p.add_argument("--teacher-for", default="", help="distill from several teachers: SOURCE=K,... the clips of SOURCE to the Kth of --teacher (others to the first)")
     p.add_argument("--teacher-hidden", default="1024,512,256")
     p.add_argument("--teacher-arch", default="mlp", choices=["mlp", "res", "moe"])
     p.add_argument("--distill-mix", type=float, default=0.2, help="the share of the steps over which the teacher hands the driving to the student")
@@ -1409,7 +1427,7 @@ def main():
         state = run.resume()
         if a.weights:
             # Phase 5 step 12: the tracker as the slow reference of the solver's movements.
-            w = torch.load(a.weights, map_location=dev, weights_only=False)
+            w = load_weights(a.weights, dev)
             agent.load_state_dict(w["agent"])
             norm.load(w["norm"], dev)
             if kinds is not None:
@@ -1430,30 +1448,31 @@ def main():
             run.finish({"played": full, "seconds": time.time() - t0})
             return
         if a.teacher:
+            # One teacher or several (`--teacher A,B`), each with its own scale of the
+            # observations; `--teacher-for SOURCE=K,...` gives the clips of a source to teacher K
+            # (the first teaches the rest). The student keeps the first teacher's scale.
             th = [int(x) for x in a.teacher_hidden.split(",")]
-            teacher = make_agent(n_obs, n_act, th, log_std_arg, arch=a.teacher_arch).to(dev)
-            w = load_weights(a.teacher, dev)
-            teacher.load_state_dict(widened(teacher.state_dict(), w["agent"], dev))
-            norm.load(widened_norm(w["norm"], n_obs), dev)
+            teachers, norms = [], []
+            for path in a.teacher.split(","):
+                t = make_agent(n_obs, n_act, th, log_std_arg, arch=a.teacher_arch).to(dev)
+                w = load_weights(path, dev)
+                t.load_state_dict(widened(t.state_dict(), w["agent"], dev))
+                nk = Normal(n_obs, dev)
+                nk.load(widened_norm(w["norm"], n_obs), dev)
+                teachers.append(t)
+                norms.append(nk)
+            norm.load(widened_norm(load_weights(a.teacher.split(",")[0], dev)["norm"], n_obs), dev)
+            given = dict(x.split("=") for x in a.teacher_for.split(",") if x)
+            pick = torch.tensor([int(given.get(n.split("/")[0], 0)) for n in head["names"]], device=dev,
+                                dtype=torch.long)
             ns = sum(p.numel() for p in agent.pi.parameters())
-            nt = sum(p.numel() for p in teacher.pi.parameters())
-            print(f"distill: a student of {ns / 1e6:.2f} M weights ({a.arch} {hidden}) from a teacher of "
-                  f"{nt / 1e6:.2f} M ({a.teacher_arch} {th}, {a.teacher})", flush=True)
-            return distill(run, sim, agent, teacher, norm, a, gen, t0, head)
+            nt = sum(p.numel() for p in teachers[0].pi.parameters())
+            print(f"distill: a student of {ns / 1e6:.2f} M weights ({a.arch} {hidden}) from {len(teachers)} "
+                  f"teacher(s) of {nt / 1e6:.2f} M ({a.teacher_arch} {th}, {a.teacher}; {a.teacher_for or 'all clips to the first'})",
+                  flush=True)
+            return distill(run, sim, agent, teachers, norms, pick, norm, a, gen, t0, head)
         if state is None and a.init:
-            try:
-                w = torch.load(a.init, map_location=dev, weights_only=False)
-            except Exception:
-                import io
-                import pickle
-                import torch.storage as ts
-                was = ts._load_from_bytes
-                ts._load_from_bytes = lambda b: torch.load(io.BytesIO(b), map_location=dev, weights_only=False)
-                try:
-                    with open(a.init, "rb") as fh:
-                        w = pickle.load(fh)
-                finally:
-                    ts._load_from_bytes = was
+            w = load_weights(a.init, dev)
             agent.load_state_dict(widened(agent.state_dict(), w["agent"], dev))
             norm.load(widened_norm(w["norm"], n_obs), dev)
             if "vnorm" in w:
