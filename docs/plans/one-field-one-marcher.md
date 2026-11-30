@@ -900,7 +900,7 @@ grids answers for the tile where it is all lit or all dark).
 | The eye's side from 0.7 m, passes alone | 13 to 15 ms | 6.4: the boxes 5.88, the pixels they leave 0.56 |
 | The sun's rays from 0.7 m | 12.5 to 13.1 | 6.1: the bricks gone through 1.17, the dense grids 4.97 |
 | The frame from 0.7 m, passes summed, nothing baked | about 33 | 14.7 |
-| The tour's span, the bake in it | 30.1 | 20.0 (16.4 to 22.4) |
+| The tour's span, the bake in it | 30.1 | 20.0 (16.4 to 22.4); 16.6 with the sun's dense part in the store's pass (below) |
 | The judge from 0.7 m: hits over half a pixel off; colours over 8/255 apart | 0.42%; 8.45% | 1.22%; 11.1% (9.1% with the sun's rays from the store's field) |
 
 - **The boxes** (`Store::boxed`). Listed each frame on the GPU: a brick in view, no more than a
@@ -929,8 +929,20 @@ grids answers for the tile where it is all lit or all dark).
   near it is given to the dense grids, whose shapes then cast the shadow. (Crossing every box
   with no brick as empty read 10.4%, and let light through flat surfaces, which have no
   bricks of their own: not kept.)
-- **Not built: one ray a tile for the sun's far part.** The dense grids' part is 5.0 ms of the
-  6.1. A tile's rays past a few centimetres share what is in their way; one ray a tile that
+- **The dense grids' part of the sun's rays in the same pass.** The store's pass binds the
+  dense grids' textures and marches them itself by a filtered sample a step (48 steps at the
+  most; a ray with more to go is the marcher's): the sun's rays 2.8 ms where 6.1 (the pass 2.44,
+  the marcher's rounds after it 0.34), the frame's passes from 0.7 m 11.35 ms, the same shadows
+  (11.1%). This is phase B's "one filtered sample a read" with no change to the compiler: a
+  texture a field holds is read a texel at a time, and a texture a pass binds is sampled
+  between its texels. The reads that cost are now passes of the store's own.
+- **The tour with it** (the bake in the span): 16.64 ms (13.8 to 18.6) at 1,024 bricks a frame,
+  18.29 at 2,048 and 18.47 (14.0 to 24.7) at 3,072. Lateness, the longest run of frames with
+  over 0.1% of the pixels more than one level coarse: 108, 59 and 38 frames; at the tour's
+  frame 90, 7.9%, 0.19% and 0.18% of the pixels. At 2,048 and 3,072 the store is full at
+  times (330 and 309 bricks refused a slot over the tour).
+- **Not built: one ray a tile for the sun's far part.** The dense grids' part was 5.0 ms of the
+  6.1 when this was counted, and is under 2.5 now, so the count is no longer worth its work. A tile's rays past a few centimetres share what is in their way; one ray a tile that
   proves the tile all lit would stand for most of them (in SCENE 13, 96% of the sun's rays get
   out). Counted at up to 3 ms, with a tile whose pixels' depths differ still marched a pixel
   at a time.

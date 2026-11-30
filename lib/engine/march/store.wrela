@@ -27,7 +27,7 @@
 // high 14 bits and its slot in the low 18. A key is a brick's level and its place in bricks from
 // the store's low corner (14 bits each way).
 
-use march::baked::{BRICK, Baked, FLAT_SLOT, GONE, NO_SLOT, SPARSE, STUFF_TEX, INDEX_W, TEX, WAYS, brick_at, bucket_of, key_word}
+use march::baked::{BRICK, Bake, Baked, FLAT_SLOT, GONE, NO_SLOT, SPARSE, STUFF_TEX, INDEX_W, TEX, WAYS, brick_at, bucket_of, key_word}
 use matter::matter::Matter
 use mesh::proof::{discard_proven, prove_another_answers, prove_samples_empty}
 use matter::substance::Substance
@@ -47,7 +47,7 @@ use std::io::{Pending, print}
 /// The bricks asked for that a frame holds (an index each is put in by its key: two that meet
 /// there, one waits a frame), and the bricks a frame takes and bakes at the most.
 const ASKS: u32 = 8192
-pub const JOBS: u32 = 2048
+pub const JOBS: u32 = 4096
 /// How far from a plane a brick's distances may be for the brick to be flat, in the store's
 /// finest voxels; and how far apart the substances at its corners and middle may be (a 255th).
 const FLAT_MOST: f32 = 0.1
@@ -862,6 +862,8 @@ fn box_fs(
 /// The bricks a ray toward the sun goes through at the most, and its steps in one.
 const THROUGH_BRICKS: u32 = 16
 const THROUGH_STEPS: u32 = 10
+/// Its steps over the dense grids after them at the most.
+const DENSE_STEPS: u32 = 48
 
 /// A pixel's ray toward the sun (`way`, unit; its disc `tan` wide), taken from its surface
 /// (`place`) through the bricks of the level the eye's pixel asks there, as the marcher keeps a
@@ -885,6 +887,15 @@ fn sun_through(
     kept: [u32],
     atlas: Texture3d<R16Float>,
     smp: Sampler,
+    focus: vec3,
+    coarse: f32,
+    across: f32,
+    held: vec4,
+    d0: Texture3d<R16Float>,
+    d1: Texture3d<R16Float>,
+    d2: Texture3d<R16Float>,
+    d3: Texture3d<R16Float>,
+    d4: Texture3d<R16Float>,
 ) -> vec4 {
     let at = place.load(u32(pixel.position.x), u32(pixel.position.y))
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
@@ -893,9 +904,6 @@ fn sun_through(
     let fp = v.pixel() * at.w
     let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * fp
     let l = log2(max(fp, 1.0e-9) / fine) + bias
-    if l >= f32(SPARSE) {
-        return vec4(0.0, 2.0, 0.0, 1.0)
-    }
     let k = u32(max(floor(l), 0.0))
     let voxel = fine * f32(1 << k)
     let side = voxel * f32(BRICK)
@@ -909,7 +917,8 @@ fn sun_through(
     var t: f32 = 0.0
     var least: f32 = 1.0
     var met = false
-    var going = true
+    // (A pixel that asks no level of the store's goes through no brick.)
+    var going = l < f32(SPARSE)
     for _b in 0..THROUGH_BRICKS {
         if going {
             let c = brick_at(o + w * t, origin, fine, k)
@@ -981,7 +990,51 @@ fn sun_through(
             }
         }
     }
-    vec4(t, if met { 1.0 } else { 2.0 }, t, least)
+    if met {
+        return vec4(t, 1.0, t, least)
+    }
+    // The dense grids from here: the grid by place (the finest that holds the point), read
+    // between its samples by the GPU's filter, to where the ray leaves the sphere that holds
+    // all matter. A ray whose steps run out is the marcher's from where it stands.
+    let oc = o - held.xyz
+    let half_b = dot(oc, w)
+    let disc = half_b * half_b - (dot(oc, oc) - held.w * held.w)
+    let end = if disc >= 0.0 { sqrt(disc) - half_b } else { -1.0 }
+    let reach = coarse * (0.5 * across - 1.0)
+    var left = true
+    var out = false
+    for _i in 0..DENSE_STEPS {
+        if left {
+            if t > end {
+                left = false
+                out = true
+            } else {
+                let p = o + w * t
+                let r = abs(p - focus)
+                let m = max(r.x, max(r.y, r.z))
+                let k = if m <= reach { 0 } else if m <= 2.0 * reach { 1 } else if m <= 4.0 * reach { 2 } else if m <= 8.0 * reach { 3 } else { 4 }
+                let hk = coarse * f32(1 << k)
+                let half = 0.5 * across * hk
+                let near = clamp(p, focus - vec3(half), focus + vec3(half))
+                let uvw = (near - (focus - vec3(half))) / (hk * across)
+                let f = (if k == 0 { d0.sample_level(smp, uvw) } else if k == 1 { d1.sample_level(smp, uvw) } else if k == 2 { d2.sample_level(smp, uvw) } else if k == 3 { d3.sample_level(smp, uvw) } else { d4.sample_level(smp, uvw) }) + length(p - near)
+                if f < 0.5 * fp {
+                    met = true
+                    left = false
+                } else {
+                    if t > 0.0 {
+                        least = min(least, f / (t * tan))
+                    }
+                    t += f
+                }
+            }
+        }
+    }
+    if met {
+        return vec4(t, 1.0, t, least)
+    }
+    // (Out of the sphere: far past any end, so the marcher's first step leaves it out.)
+    vec4(if out { 1.0e9 } else { t }, 2.0, if out { 1.0e9 } else { t }, least)
 }
 
 /// The store: its atlases, its index (kept, and as the marcher reads it), and a frame's lists.
@@ -1167,16 +1220,18 @@ impl Store {
         pass.end()
     }
 
-    /// The first part of a frame's rays toward the sun (`way`, its disc `tan` wide), taken from
-    /// the frame's surfaces (`place`, through `v`) brick to brick (`sun_through`), into `states`
-    /// (the marcher's `sun_b`: `MarchSight::sun_given`). `bias` as `seen`'s.
-    pub fn sun_begun(mut self, v: View, way: vec3, tan: f32, bias: f32, place: Texture<Rgba32Float>, states: mut Texture<Rgba32Float>) {
+    /// A frame's rays toward the sun (`way`, its disc `tan` wide), taken from the frame's surfaces
+    /// (`place`, through `v`) brick to brick and then over the dense grids (`dense`, their
+    /// textures `grids`'s: `sun_through`), into `states` (the marcher's `sun_b`:
+    /// `MarchSight::sun_given`; the few whose steps ran out are the marcher's to carry on).
+    /// `bias` as `seen`'s.
+    pub fn sun_begun(mut self, v: View, way: vec3, tan: f32, bias: f32, place: Texture<Rgba32Float>, states: mut Texture<Rgba32Float>, dense: Baked, grids: Bake) {
         label("store_sun")
         let pass = begin_pass(mut states, keep: false)
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, place: place, kept: self.kept.items(), atlas: self.atlas, smp: self.smp),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, place: place, kept: self.kept.items(), atlas: self.atlas, smp: self.smp, focus: dense.focus, coarse: dense.voxel, across: dense.side, held: dense.held, d0: grids.d[0], d1: grids.d[1], d2: grids.d[2], d3: grids.d[3], d4: grids.d[4]),
             vertices: 3,
         )
         pass.end()
