@@ -803,6 +803,56 @@ fn tree_path(name: u64, piece: u32) -> String {
     f"trees/{name}.{piece}"
 }
 
+/// The weight file's version and word count: version (1), mass (1), centre (3), symmetric inertia
+/// `(Ixx, Iyy, Izz, Ixy, Ixz, Iyz)` (6) = 11 words (44 bytes).
+const MASS_VERSION: u32 = 1
+const MASS_FILE_WORDS: u32 = 11
+
+fn mass_path(name: u64) -> String {
+    f"mass/{name}"
+}
+
+fn mass_encode(b: Inertial) -> Vec<u8> {
+    let i = b.inertia
+    let words = [
+        MASS_VERSION,
+        bitcast_u32(b.mass),
+        bitcast_u32(b.centre.x),
+        bitcast_u32(b.centre.y),
+        bitcast_u32(b.centre.z),
+        bitcast_u32(i[0].x),
+        bitcast_u32(i[1].y),
+        bitcast_u32(i[2].z),
+        bitcast_u32(i[1].x),
+        bitcast_u32(i[2].x),
+        bitcast_u32(i[2].y),
+    ]
+    var bytes: Vec<u8> = Vec::new()
+    for x in words {
+        bytes.push(u8(x & 255))
+        bytes.push(u8((x >> 8) & 255))
+        bytes.push(u8((x >> 16) & 255))
+        bytes.push(u8(x >> 24))
+    }
+    bytes
+}
+
+fn mass_decode(words: Vec<u32>) -> Inertial {
+    let mass = bitcast_f32(words[1])
+    let centre = vec3(bitcast_f32(words[2]), bitcast_f32(words[3]), bitcast_f32(words[4]))
+    let ixx = bitcast_f32(words[5])
+    let iyy = bitcast_f32(words[6])
+    let izz = bitcast_f32(words[7])
+    let ixy = bitcast_f32(words[8])
+    let ixz = bitcast_f32(words[9])
+    let iyz = bitcast_f32(words[10])
+    Inertial {
+        mass,
+        centre,
+        inertia: mat3(vec3(ixx, ixy, ixz), vec3(ixy, iyy, iyz), vec3(ixz, iyz, izz)),
+    }
+}
+
 /// A survey's words, as a kind's tree is kept and filed (`TREE_HEAD`): its nodes as the GPU reads
 /// them, its plane nodes, its cells and its split cells' own grids.
 fn tree_words(t: Survey) -> Vec<u32> {
@@ -3346,6 +3396,8 @@ pub struct Store {
     tree_files: Vec<Vec<u32>>,
     tree_asked: Vec<bool>,
     tree_writes: Vec<Pending<u8>>,
+    mass_file_reads: Vec<Vec<Pending<u8>>>,
+    mass_files: Vec<Vec<u32>>,
     placed_at: Vec<Placement>,
     /// Each thing of the world (`found`): the body it is a part of (its first part's number), how
     /// wide it looks from the eye as a share of the eye's pixel (a body's first part's: the most
@@ -3423,6 +3475,7 @@ pub struct Store {
     bodies: Vec<Inertial>,
     weighed: Vec<bool>,
     mass_kinds: Vec<u32>,
+    mass_names: Vec<u64>,
     mass_cols: Vec<u32>,
     mass_bufs: Vec<GpuBuffer<u32>>,
     mass_reads: Vec<Pending<u32>>,
@@ -3624,6 +3677,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         tree_files: Vec::new(),
         tree_asked: Vec::new(),
         tree_writes: Vec::new(),
+        mass_file_reads: Vec::new(),
+        mass_files: Vec::new(),
         placed_at: Vec::new(),
         body_of: Vec::new(),
         shares: Vec::new(),
@@ -3673,6 +3728,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         bodies: Vec::new(),
         weighed: Vec::new(),
         mass_kinds: Vec::new(),
+        mass_names: Vec::new(),
         mass_cols: Vec::new(),
         mass_bufs: Vec::new(),
         mass_reads: Vec::new(),
@@ -4307,6 +4363,10 @@ impl Store {
             self.tree_files[k] = Vec::new()
             self.tree_asked[k] = false
         }
+        if k < u32(self.mass_file_reads.len()) {
+            self.mass_file_reads[k] = Vec::new()
+            self.mass_files[k] = Vec::new()
+        }
         for r in 0..u32(self.reshapes.len()) {
             if self.reshapes[r] == k {
                 self.reshapes[r] = NO_KIND
@@ -4753,18 +4813,55 @@ impl Store {
         }
     }
 
-    /// Whether kind `k`'s tree can be made now: its file read (`tree_files[k]` its words), or found
-    /// missing (made by a survey), or not asked for and asked now (and not yet).
+    /// Kind `k`'s weight file's name: its state and its own-frame box.
+    fn mass_name(self, k: u32) -> u64 {
+        var h = Hasher::new()
+        h.write_u64(self.ids[k])
+        h.write_u32(MASS_VERSION)
+        for x in [
+            canonical_bits(self.kind_lo[k].x), canonical_bits(self.kind_lo[k].y), canonical_bits(self.kind_lo[k].z),
+            canonical_bits(self.kind_hi[k].x), canonical_bits(self.kind_hi[k].y), canonical_bits(self.kind_hi[k].z),
+        ] {
+            h.write_u32(x)
+        }
+        h.finish()
+    }
+
+    /// Whether kind `k`'s tree (and cached weight, if present) can be made now: its files read, or
+    /// found missing (made by a survey / GPU weigh), or not asked for and asked now (and not yet).
     fn tree_ready(mut self, k: u32) -> bool {
         while u32(self.tree_reads.len()) <= k {
             self.tree_reads.push(Vec::new())
             self.tree_files.push(Vec::new())
             self.tree_asked.push(false)
+            self.mass_file_reads.push(Vec::new())
+            self.mass_files.push(Vec::new())
         }
         if !self.tree_asked[k] {
             self.tree_asked[k] = true
             self.tree_reads[k].push(load(tree_path(self.tree_name(k), 0)))
+            self.mass_file_reads[k].push(load(mass_path(self.mass_name(k))))
             return false
+        }
+        // Poll the weight file alongside the tree pieces.
+        while u32(self.mass_file_reads[k].len()) > 0 {
+            match self.mass_file_reads[k][0].poll() {
+                Some(Ok(bytes)) => {
+                    var j: u32 = 0
+                    while j + 3 < u32(bytes.len()) {
+                        self.mass_files[k].push(u32(bytes[j]) | (u32(bytes[j + 1]) << 8) | (u32(bytes[j + 2]) << 16) | (u32(bytes[j + 3]) << 24))
+                        j += 4
+                    }
+                    let _ = self.mass_file_reads[k].remove(0)
+                },
+                Some(Err(_)) => {
+                    self.mass_file_reads[k] = Vec::new()
+                    self.mass_files[k] = Vec::new()
+                },
+                None => {
+                    break
+                },
+            }
         }
         // Its pieces in turn: the first says how many words.
         while u32(self.tree_reads[k].len()) > 0 {
@@ -4796,9 +4893,15 @@ impl Store {
                 },
             }
         }
+        if u32(self.mass_file_reads[k].len()) > 0 {
+            return false
+        }
         // (A file whose words are not what its first says is made again.)
         if u32(self.tree_files[k].len()) > 0 && self.tree_files[k][0] != u32(self.tree_files[k].len()) {
             self.tree_files[k] = Vec::new()
+        }
+        if u32(self.mass_files[k].len()) != MASS_FILE_WORDS || self.mass_files[k][0] != MASS_VERSION {
+            self.mass_files[k] = Vec::new()
         }
         true
     }
@@ -4849,7 +4952,20 @@ impl Store {
         }
         let ms = (now() - began) * 1000.0
         print(f"store: kind {k}: its tree {n.x} by {n.y} by {n.z} cells of {cell} m, {samples} with samples, {if made { "made" } else { "read from its file" }} in {ms} ms; its materials: {names}")
-        self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
+        if u32(self.mass_files[k].len()) == MASS_FILE_WORDS {
+            while u32(self.bodies.len()) <= k {
+                self.bodies.push(inertial_of([0.0; 10]))
+                self.weighed.push(false)
+            }
+            let b = mass_decode(self.mass_files[k].clone())
+            self.mass_files[k] = Vec::new()
+            self.bodies[k] = b
+            self.weighed[k] = true
+            let i = b.inertia
+            print(f"store: kind {k} weighs {b.mass} kg, its centre ({b.centre.x}, {b.centre.y}, {b.centre.z}) m in its own frame, its inertia about it ({i[0].x}, {i[1].y}, {i[2].z}; {i[1].x}, {i[2].x}, {i[2].y}) kg m² (read from its file)")
+        } else {
+            self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
+        }
         self.kind_lit(k, own)
     }
 
@@ -5016,6 +5132,7 @@ impl Store {
         self.mass_bufs.push(take out)
         self.mass_reads.push(read(self.mass_bufs[u32(self.mass_bufs.len()) - 1].items()))
         self.mass_kinds.push(k)
+        self.mass_names.push(self.mass_name(k))
         self.mass_cols.push(cols)
     }
 
@@ -5914,6 +6031,7 @@ impl Store {
         let _ = self.mass_reads.remove(0)
         let _ = self.mass_bufs.remove(0)
         let _ = self.mass_kinds.remove(0)
+        let _ = self.mass_names.remove(0)
         let _ = self.mass_cols.remove(0)
     }
 
@@ -5947,6 +6065,7 @@ impl Store {
                         let b = inertial_of(sums)
                         self.bodies[k] = b
                         self.weighed[k] = true
+                        self.tree_writes.push(std::io::store(mass_path(self.mass_names[0]), mass_encode(b)))
                         let i = b.inertia
                         print(f"store: kind {k} weighs {b.mass} kg, its centre ({b.centre.x}, {b.centre.y}, {b.centre.z}) m in its own frame, its inertia about it ({i[0].x}, {i[1].y}, {i[2].z}; {i[1].x}, {i[2].x}, {i[2].y}) kg m²")
                     }
@@ -6209,4 +6328,32 @@ fn beam_clearance_bounds_every_ray() {
             }
         }
     }
+}
+
+@test
+fn mass_file_round_trips_exactly() {
+    let orig = Inertial {
+        mass: 54909224.0,
+        centre: vec3(0.125, 2.811081, -37.370083),
+        inertia: mat3(
+            vec3(45980.0, -55.73564, -244.88127),
+            vec3(-55.73564, 93481.0, 597.1768),
+            vec3(-244.88127, 597.1768, 48868.0),
+        ),
+    }
+    let bytes = mass_encode(orig)
+    assert(u32(bytes.len()) == MASS_FILE_WORDS * 4)
+    var words: Vec<u32> = Vec::new()
+    var j: u32 = 0
+    while j + 3 < u32(bytes.len()) {
+        words.push(u32(bytes[j]) | (u32(bytes[j + 1]) << 8) | (u32(bytes[j + 2]) << 16) | (u32(bytes[j + 3]) << 24))
+        j += 4
+    }
+    assert(words[0] == MASS_VERSION)
+    let back = mass_decode(words)
+    assert(back.mass == orig.mass)
+    assert(back.centre == orig.centre)
+    assert(back.inertia[0] == orig.inertia[0])
+    assert(back.inertia[1] == orig.inertia[1])
+    assert(back.inertia[2] == orig.inertia[2])
 }
