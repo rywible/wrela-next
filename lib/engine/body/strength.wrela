@@ -55,17 +55,40 @@ pub fn segment_radius<const P: u32>(parts: [Cone; P], s: u32) -> f32 {
     best
 }
 
-/// Returns a copy of `b` with each non-root joint's `strength` computed from the cross-section of
-/// its segment (or its parent segment if the segment carries no part of its own).
+/// Returns a copy of `b` with each non-root joint's `strength` computed from the physiological
+/// cross-section of the muscles crossing it.
+///
+/// In vertebrate limbs, a distal joint (elbow, knee, carpus/wrist, hock/ankle, paw/toes) is driven
+/// by muscle bellies located in the proximal (parent) segment — and for cursorial tendon-driven
+/// distal joints (metatarsus/metacarpus/digits), by extrinsic muscles one segment further proximal
+/// (grandparent, attenuated by tendon transmission). Root-attached and axial chain joints (hip,
+/// shoulder, spine, neck, tail) take the cross-section of their own segment so limb torque is
+/// never inflated by trunk girth.
 pub fn from_cross_sections<const S: u32, const P: u32>(b: Body<S>, parts: [Cone; P]) -> Body<S> {
     var out = b
     for s in 1..S {
+        let k = out.segments[s].joint.kind
+        let p = out.segments[s].joint.parent
         var r = segment_radius(parts, s)
-        if r <= 1.0e-4 {
-            r = segment_radius(parts, out.segments[s].joint.parent)
+        if r <= 1.0e-4 && p < S {
+            r = segment_radius(parts, p)
+        }
+        // Distal limb hinge/universal joints (parent is itself a limb segment, not root/axial chain)
+        // are powered by proximal muscle bellies in the parent (and extrinsic tendons from grandparent).
+        if (k == Kind::Hinge || k == Kind::Universal) && p > 0 && p < S {
+            let pk = out.segments[p].joint.kind
+            if pk != Kind::Chain && pk != Kind::Fixed {
+                r = max(r, segment_radius(parts, p))
+                let gp = out.segments[p].joint.parent
+                if gp > 0 && gp < S {
+                    let gpk = out.segments[gp].joint.kind
+                    if gpk != Kind::Chain && gpk != Kind::Fixed {
+                        r = max(r, 0.72 * segment_radius(parts, gp))
+                    }
+                }
+            }
         }
         let tq = torque_from_radius(r)
-        let k = out.segments[s].joint.kind
         out.segments[s].joint.strength = match k {
             Kind::Fixed => vec3(0.0),
             Kind::Hinge => vec3(tq.x, 0.0, 0.0),

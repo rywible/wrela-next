@@ -608,8 +608,8 @@ def main():
                         fh = sim.terrain_height(sim.xpos[:, sim.feet, 0], sim.xpos[:, sim.feet, 2])
                         in_contact = (sim.xpos[:, sim.feet, 1] - fh) < contact_h
                         first_contact = in_contact & ~sim.feet_contact
-                        air_bonus = (first_contact.float() * (sim.feet_air / t_swing_opt).clamp(0.0, 1.5)).sum(-1)
-                        r_air = torch.where(moving, 0.4 * r_prog * air_bonus, torch.zeros_like(air_bonus))
+                        air_bonus = (first_contact.float() * (sim.feet_air / t_swing_opt).clamp(0.0, 1.0)).mean(-1)
+                        r_air = torch.where(moving, 0.06 * r_prog * air_bonus, torch.zeros_like(air_bonus))
                         sim.feet_air = torch.where(in_contact, torch.zeros_like(sim.feet_air), sim.feet_air + 1.0 / sim.rate)
                         sim.feet_contact = in_contact
                         # 2. Heading alignment & upright posture & root height above local ground.
