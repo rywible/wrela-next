@@ -15,7 +15,7 @@ lightning melts the sand into a branch of glass that hangs in the air, glows, an
 - Do not name or copy other games, films or books in code, documents, commit messages or image
   prompts.
 - Make light, materials and motion physically correct first. Then add style.
-- Lore goes in `docs/lore.md` (not written). Lore changes to fit the game.
+- Lore and the design it serves go in `docs/lore.md`. Lore changes to fit the game.
 
 ## Three layers
 
