@@ -56,7 +56,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 RUNS = os.path.join(ROOT, ".movement", "runs")
 PLAN = os.path.join(ROOT, "docs", "plans", "bodies-and-movement.md")
-LIMIT = 300.0
+LIMIT = 500.0
 PREFIX = "mv-"
 REMOTE = "/content/mvrun"
 # Units an hour of each accelerator, measured in 0.4 (2026-11-25): for the estimate only.
@@ -238,26 +238,31 @@ def plan_add_row(date, name, what, u):
     or a row added. A run stopped and followed again keeps one row of all its sessions' units: the
     `stop` command and the follower it signals each wrote one before (f2 to a2, 2026-11-28 to 29,
     33.5 units counted twice)."""
-    with open(PLAN) as f:
-        text = f.read()
-    m = re.search(r"\| Date \| Run \| Units \|\n\| --- \| --- \| --- \|\n((?:\|.*\|\n)*)", text)
-    if not m:
-        say("the plan has no table of units: the row is not written")
-        return
-    row = f"| {date} | {what} | {u:.2f} |\n"
-    lines = m.group(1).splitlines(keepends=True)
-    mine = [i for i, line in enumerate(lines) if line.split("|")[2].strip().startswith(f"`{name}` (")]
-    if mine:
-        date = lines[mine[0]].split("|")[1].strip()  # the run's first day
+    import fcntl
+    lock_path = os.path.join(RUNS, ".plan.lock")
+    os.makedirs(RUNS, exist_ok=True)
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        with open(PLAN) as f:
+            text = f.read()
+        m = re.search(r"\| Date \| Run \| Units \|\n\| --- \| --- \| --- \|\n((?:\|.*\|\n)*)", text)
+        if not m:
+            say("the plan has no table of units: the row is not written")
+            return
         row = f"| {date} | {what} | {u:.2f} |\n"
-        lines = [line for i, line in enumerate(lines) if i not in mine[1:]]
-        lines[mine[0]] = row
-    else:
-        lines.append(row)
-    text = text[:m.start(1)] + "".join(lines) + text[m.end(1):]
-    with open(PLAN, "w") as f:
-        f.write(text)
-    say(f"the plan's table of units: {row.strip()}")
+        lines = m.group(1).splitlines(keepends=True)
+        mine = [i for i, line in enumerate(lines) if line.split("|")[2].strip().startswith(f"`{name}` (")]
+        if mine:
+            date = lines[mine[0]].split("|")[1].strip()  # the run's first day
+            row = f"| {date} | {what} | {u:.2f} |\n"
+            lines = [line for i, line in enumerate(lines) if i not in mine[1:]]
+            lines[mine[0]] = row
+        else:
+            lines.append(row)
+        text = text[:m.start(1)] + "".join(lines) + text[m.end(1):]
+        with open(PLAN, "w") as f:
+            f.write(text)
+        say(f"the plan's table of units: {row.strip()}")
 
 
 def follower_alive(name):
@@ -294,21 +299,24 @@ def sweep(keep=()):
         say("sweep: `colab sessions` could not be read")
         return None
     live = set(keep)
+    live_prefixes = []
     if os.path.isdir(RUNS):
         for r in os.listdir(RUNS):
             try:
                 run = load(r)
             except (OSError, ValueError):
                 continue
-            if run.get("state") == "running" and run.get("session") and follower_alive(r):
-                live.add(run["session"])
+            if follower_alive(r):
+                live_prefixes.append(f"{PREFIX}{r}-")
+                if run.get("session"):
+                    live.add(run["session"])
     left = []
     for n in names:
         if n.startswith("?"):
             say(f"sweep: a session with no local record on this machine: {n[1:]} (another "
                 f"machine's, or one a cut start made: `colab-run sweep --orphans` releases it)")
             left.append(n)
-        elif n in live:
+        elif n in live or any(n.startswith(p) for p in live_prefixes):
             left.append(n)
         else:
             stop_session(n, "no live run uses it")
@@ -335,7 +343,13 @@ def new_session(run, args):
                        "start_seconds": now() - t0, "tries": attempt, "rate": None,
                        "end_reason": None}
                 r = rate_now()
-                rec["rate"] = r if r else RATES.get(gpu)
+                # When multiple sessions run concurrently, `colab usage` reports the combined rate:
+                # cap per-session rate to the known GPU rate unless only one session is active.
+                active = sessions() or [sname]
+                if r and len(active) <= 1:
+                    rec["rate"] = r
+                else:
+                    rec["rate"] = RATES.get(gpu) or (r / max(len(active), 1) if r else 0.0)
                 say(f"session {sname} ready in {now() - t0:.0f} s, rate {rec['rate']} units/h")
                 run["start_tries"] = run.get("start_tries", 0) + attempt
                 return rec

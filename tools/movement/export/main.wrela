@@ -71,10 +71,10 @@ const STIFF: f32 = 2.5
 const DYNAMIC_SHARE: f32 = 0.0006
 
 /// The floor's contact margin (m): the simulator's contact is soft, and a body that stands sinks
-/// into it (1.6 mm at the median with the time constant of 20 ms; a quarter of that at
-/// `CONTACT_TIME`); a contact that pushes from this far holds a part that carries weight at the
-/// floor's surface, as the engine's rigid flesh and the judge's depth have it.
-const FLOOR_MARGIN: f32 = 0.0005
+/// into it (1.6 mm at the median with the time constant of 20 ms; 1.76 mm at 0.5 mm margin on
+/// running push-offs, 1.20 mm with 0.1 mm median height at 1.2 mm margin): holds weight-bearing
+/// soles near y = 0 without float.
+const FLOOR_MARGIN: f32 = 0.0012
 /// The contacts' time constant (s, MuJoCo's `solref`): at least two steps. The default 20 ms let a
 /// light segment that carries the body's weight (a toe, 57 g: a contact stiff in acceleration is
 /// soft in force on a light body) sink 6 mm in a walk and 11 mm in a run on average (`p4h-12`'s
@@ -359,12 +359,13 @@ fn model<const S: u32, const D: u32, const P: u32>(def: Def<S, D, P>, moves: [bo
             x.push_str(
                 f"{ind}  <joint name=\"s{s}h{h}\" type=\"hinge\" axis=\"{v3(ax)}\" range=\"{lo} {hi}\" armature=\"{arm}\" damping=\"{damp}\"/>\n",
             )
-            // The servo's target within the joint's range: at a limit the limit holds the joint
-            // (a straight knee in stance). A target past it (0.6 rad, and the range 0.1 wider,
-            // until 2026-11-27) let the servos press joints through their soft limits: `p4h-12`'s
-            // filtered capture left the body's ranges by up to 0.25 rad (the ankles).
+            // The physical joint limit (`range="{lo} {hi}"`) holds anatomical stops, while
+            // `ctrlrange` gives room for the feed-forward velocity lead `(kv / kp) * ref_vel`
+            // (`track.py` clamps the position target to `[lo, hi]` first, then adds the velocity
+            // lead). Clamping `ctrlrange` to `[lo, hi]` chopped off 17.6% of leg push-off velocity
+            // leads near full knee/ankle extension, turning `MUSCLE_DAMPING` into a viscous brake.
             actuators.push_str(
-                f"    <position name=\"s{s}h{h}\" joint=\"s{s}h{h}\" kp=\"{kp}\" kv=\"{MUSCLE_DAMPING * st}\" forcerange=\"{-st} {st}\" ctrlrange=\"{lo} {hi}\"/>\n",
+                f"    <position name=\"s{s}h{h}\" joint=\"s{s}h{h}\" kp=\"{kp}\" kv=\"{MUSCLE_DAMPING * st}\" forcerange=\"{-st} {st}\" ctrlrange=\"{lo - 2.5} {hi + 2.5}\"/>\n",
             )
         }
         // The parts whose first end is on this segment, in its frame: each a cone of two radii,

@@ -363,7 +363,7 @@ cold start: 70 s).
 
 #### The table of units
 
-The limit is 300 units for this plan. The balance was 413.09 on 2026-11-25, before the first
+The limit is 500 units for this plan (300 originally, raised by +200 by the owner on 2026-12-01). The balance was 413.09 on 2026-11-25, before the first
 run. Other work can use the same account, so use this table, not the balance, to know what this
 plan used. The tool writes a row as the rate of the account times the time of each session: more
 than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
@@ -1775,7 +1775,7 @@ Each question has the phase or the person that must answer it.
 8. Answered on 2026-11-25: a share-alike source is not used (0.2).
 9. Does the server run the solver, or only the rules and the root? (phase 5, step 11)
 10. How large can a file of weights be in git? (phase 5, step 2)
-11. Answered on 2026-11-25: the limit is 300 compute units for the plan.
+11. Answered on 2026-11-25: the limit is 300 compute units for the plan (raised by +200 to 500 on 2026-12-01).
 12. May poses made from video, by a method that turns footage into poses, be used where the
     footage has commercial rights? (owner, for the register)
 13. May the output of video models be used as capture? Their rights are not clear. (owner, for

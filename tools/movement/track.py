@@ -189,6 +189,9 @@ class Sim:
         # Each training clip as likely to start a world as any other (`weigh`): the tracker is
         # judged clip by clip.
         self.weights = torch.ones(self.train.shape[0], device=device)
+        # Fail-point RSI: last observed failure frame for each failed clip (-1 if followed/unknown).
+        self.fail_frame = torch.full((self.starts.shape[0],), -1, dtype=torch.long, device=device)
+        self.perturb = 0.0
         # Each world's clip and frame.
         self.clip = torch.zeros(worlds, dtype=torch.long, device=device)
         self.frame = torch.zeros(worlds, dtype=torch.long, device=device)
@@ -253,17 +256,11 @@ class Sim:
         else:
             self.applied = a
         g = self.global_frame(1)
-        target = self.ref_q[g][:, 7:] + self.act_scale * self.applied
-        # The servo damps toward the clip's speed, not toward none: its target moved on by kv / kp
-        # of the clip's speed makes kp (q* - q) - kv q' into kp (q* - q) + kv (q*' - q'), as a
-        # servo following a path does. Damping toward none (until 2026-11-29) braked each joint the
-        # clip moved fast: a running knee's swing, at 9.3 rad/s in ACCAD's runs, 2.7 times its
-        # strength, and a tracker of the runs alone swung its knees at 6.6 rad/s, was in the air
-        # 2% of the frames where the clips were 19%, and followed 12.5% of them after 600 updates
-        # whatever else it was given (`r1`, `r2`); so damped, 9.7 rad/s and 7% (`r4`), and with
-        # 3,000 updates more it learned to run (`r5`: 12.5, 30.4, 41.1, 50.0% at 0, 500, 1,000,
-        # 1,500 updates).
-        target = target + self.kv_over_kp * self.ref_vel(g)[:, 6:]
+        # Clamp the position target to anatomical joint limits first, then add the feed-forward
+        # velocity lead `(kv / kp) * ref_vel` so `MUSCLE_DAMPING` damps tracking velocity error
+        # `(ref_vel - qdot)` even near full knee/ankle extension at running push-off.
+        pos_target = (self.ref_q[g][:, 7:] + self.act_scale * self.applied).clamp(self.jnt_lo, self.jnt_hi)
+        target = pos_target + self.kv_over_kp * self.ref_vel(g)[:, 6:]
         return target
 
     def tilt(self, g):
@@ -319,6 +316,15 @@ class Sim:
                                          generator=self.gen)]
         span = (self.lengths[c] - 2).clamp(min=1)
         f = (torch.rand(idx.numel(), device=self.dev, generator=self.gen) * span).long()
+        # Fail-point RSI: for clips that failed the last evaluation, start half of resets 0.25-2.0 s
+        # before the failure frame so the tracker focuses directly on hard transitions (turns, push-offs).
+        ff = self.fail_frame[c]
+        use_fail = (ff >= int(0.25 * self.rate)) & (torch.rand(idx.numel(), device=self.dev, generator=self.gen) < 0.5)
+        if use_fail.any():
+            win_hi = (ff - int(0.25 * self.rate)).clamp(min=1)
+            win_lo = (ff - int(2.0 * self.rate)).clamp(min=0)
+            f_fail = win_lo + (torch.rand(idx.numel(), device=self.dev, generator=self.gen) * (win_hi - win_lo + 1).clamp(min=1)).long()
+            f = torch.where(use_fail, torch.minimum(f_fail, span - 1), f)
         first = torch.rand(idx.numel(), device=self.dev, generator=self.gen) < self.start_share
         f = torch.where(first, torch.zeros_like(f), f)
         self.clip[idx] = c
@@ -328,6 +334,15 @@ class Sim:
         lift = self.ref_lift[g]
         self.qpos[idx, 1] += torch.where(lift > 0.002, lift, torch.zeros_like(lift))
         self.qvel[idx] = self.ref_vel(g)
+        if self.perturb > 0.0:
+            # Gentle horizontal velocity and pose perturbations on half of resets teach recovery
+            # from small drift before it snowballs on long unseen test clips.
+            p_mask = (torch.rand(idx.numel(), device=self.dev, generator=self.gen) < 0.5).float()[:, None]
+            dv = torch.randn(idx.numel(), 3, device=self.dev, generator=self.gen) * self.perturb
+            dv[:, 1] = 0.0
+            self.qvel[idx, :3] += p_mask * dv
+            dq = torch.randn(idx.numel(), self.nq - 7, device=self.dev, generator=self.gen) * (0.15 * self.perturb)
+            self.qpos[idx, 7:] = (self.qpos[idx, 7:] + p_mask * dq).clamp(self.jnt_lo, self.jnt_hi)
         self.warm[idx] = 0.0
         self.last_act[idx] = 0.0
         self.applied[idx] = 0.0
@@ -337,12 +352,10 @@ class Sim:
     def weigh(self, results):
         """Gives each training clip that `results` (of `play`) shows was not followed extra weight
         (4x normally, 8x once fewer than 15% of clips fail so hard-example mining stays focused on
-        the remaining tail), each clip otherwise as likely to start a world as any other: the
-        tracker is judged clip by clip. By length, until 2026-11-28, ACCAD's 180 training clips
-        (4 s each, its runs, skips, kicks: 9.4% of the clips) had 1.2% of the starts and some 3%
-        with their failures' weight, a 60 s clip that failed 15 times a 4 s one's, and 57% of
-        them were followed where CeTI's and 100STYLE's were 92 and 89%."""
+        the remaining tail) and records each failed clip's failure frame for fail-point RSI."""
         failed = {r["clip"] for r in results if not r["followed"]}
+        for r in results:
+            self.fail_frame[r["clip"]] = -1 if r["followed"] else int(r["frames"])
         fail_rate = len(failed) / max(len(results), 1)
         boost = 8.0 if fail_rate < 0.15 else 4.0
         extra = torch.tensor([boost if int(c) in failed else 1.0 for c in self.train.tolist()],
@@ -931,13 +944,16 @@ def play(sim, agent, norm, clips, most_frames=None, record=False, push=None):
                 extras.append(extra_of(sim, a.clamp(-1, 1))[:k].half().cpu())
         joints = torch.stack(joints)
         for j in range(k):
+            qf = joints[:min(int(fell_at[j]), joints.shape[0]), j].float()
+            stride30 = max(1, int(round(sim.rate / 30.0)))
             entry = {"clip": batch[j], "followed": bool(alive[j]), "frames": int(fell_at[j]),
                      "mean_m": float(dist[j] / max(float(count[j]), 1.0)),
                      "past_range": float(past[j] / max(float(count[j]), 1.0)),
                      "worst_range": float(worst[j]),
-                     "tremor": tremor(joints[:min(int(fell_at[j]), joints.shape[0]), j].float(), sim.rate),
-                     "ringing": ringing(joints[:min(int(fell_at[j]), joints.shape[0]), j].float(), sim.rate),
-                     "excess_speed": excess_speed(joints[:min(int(fell_at[j]), joints.shape[0]), j].float(),
+                     "tremor": tremor(qf, sim.rate),
+                     "tremor30": tremor(qf[::stride30], sim.rate / stride30),
+                     "ringing": ringing(qf, sim.rate),
+                     "excess_speed": excess_speed(qf,
                                                   sim.ref_q[int(sim.starts[batch[j]]):int(sim.starts[batch[j]]) +
                                                             min(int(fell_at[j]), joints.shape[0]), 7:].float().cpu(),
                                                   sim.rate)}
@@ -1122,6 +1138,9 @@ def summary(results, names=None):
         out["range_in_target"] = sum(r["worst_range"] <= RANGE_TARGET for r in results) / len(results)
         out["tremor"] = sum(r["tremor"] * r["frames"] for r in results) / max(frames, 1)
         out["tremor_in_target"] = sum(r["tremor"] <= TREMOR_TARGET for r in results) / len(results)
+        if "tremor30" in results[0]:
+            out["tremor30"] = sum(r["tremor30"] * r["frames"] for r in results) / max(frames, 1)
+            out["tremor30_in_target"] = sum(r["tremor30"] <= TREMOR_TARGET for r in results) / len(results)
         out["ringing"] = sum(r["ringing"] * r["frames"] for r in results) / max(frames, 1)
         xs = sorted(r["excess_speed"] for r in results)
         out["excess_speed_median"] = xs[len(xs) // 2]
@@ -1373,6 +1392,8 @@ def main():
                    help="GAE's horizon (s): its discount times lambda a step 1 - 1 / (it x rate); 0.99 x 0.95 at 30 a second")
     p.add_argument("--fall-mean", type=float, default=0.5,
                    help="a fall: the segments this far from their places on average (m)")
+    p.add_argument("--perturb", type=float, default=0.0,
+                   help="std of gentle horizontal root velocity perturbation (m/s) on half of resets")
     p.add_argument("--init", default="",
                    help="start from these weights (a run's checkpoint or a tracker.pt): the net and the "
                         "observations' scale, with a new optimiser")
@@ -1408,6 +1429,7 @@ def main():
         sim = Sim(a.model, head, refs, a.worlds, dev, a.substeps, gen)
         sim.start_share = a.start_share
         sim.fall_mean = a.fall_mean
+        sim.perturb = a.perturb
         sim.range_weight = a.range_weight
         sim.read_last = a.read_last
         sim.activation_ms = a.activation_ms
