@@ -197,8 +197,11 @@ class BodySim:
             self.feet = torch.tensor(low_idx, device=dev, dtype=torch.long)
         # Effective leg length for Froude number: root height above lowest contact.
         self.leg_len = max(self.root_h, 0.05)
-        self.applied = torch.zeros(worlds, self.nu, device=dev)
-        self.last_act = torch.zeros(worlds, self.nu, device=dev)
+        self.n_act = self.nq - 7
+        self.applied = torch.zeros(worlds, self.nu if self.muscles else self.n_act, device=dev)
+        self.last_act = torch.zeros(worlds, self.n_act, device=dev)
+        self.feet_air = torch.zeros(worlds, self.feet.numel(), device=dev)
+        self.feet_contact = torch.ones(worlds, self.feet.numel(), dtype=torch.bool, device=dev)
         child, parent, frame, lo, hi = [], [], [], [], []
         for i in range(self.mjm.nnumeric):
             name = self.mjm.numeric(i).name
@@ -218,6 +221,8 @@ class BodySim:
         self.balls = len(child) > 0
         self.jnt_qadr = torch.tensor(self.mjm.jnt_qposadr[jnt_ids], device=dev, dtype=torch.long)
         self.jnt_vadr = torch.tensor(self.mjm.jnt_dofadr[jnt_ids], device=dev, dtype=torch.long)
+        self.mus_jnt_idx = (self.jnt_qadr - 7).clamp(min=0, max=max(self.n_act - 1, 0))
+        self.mus_sgn = torch.sign(self.act_gear)
         self.graph = None
 
     def terrain_height(self, wx, wz):
@@ -262,19 +267,26 @@ class BodySim:
         if self.muscles:
             self.act_state[idx] = 0.0
             self.applied[idx] = 0.0
-            self.last_act[idx] = 0.0
+            self.last_act[idx] = ((q[:, 7:] - self.rest_jnt) / self.act_scale).clamp(-1, 1)
         else:
             self.applied[idx] = ((q[:, 7:] - self.rest_jnt) / self.act_scale).clamp(-1, 1)
             self.last_act[idx] = self.applied[idx]
+        self.feet_air[idx] = 0.0
+        self.feet_contact[idx] = True
         mjw.kinematics(self.m, self.d)
 
     def step(self, act):
         a_c = act.clamp(-1, 1)
         if self.muscles:
-            # Map policy output to relaxed-resting Hill muscle excitation u in (0, 1):
-            # act = 0 -> u = 0.12 (resting tone, NOT 0.50 locked co-contraction!),
-            # act = +1 -> u = 0.50, act = +2 -> u = 0.88, act = -1 -> u = 0.018.
-            u = torch.sigmoid(2.0 * act.clamp(-3.0, 3.0) - 2.0)
+            # Physiological spinal muscle-spindle stretch reflex (Feldman 1986 λ-model):
+            # policy commands desired joint equilibrium posture `q_des`, and each agonist/antagonist
+            # Hill `<muscle>` receives stretch-reflex excitation `u in [0, 1]` with full Hill
+            # force-length, force-velocity, and 15 ms / 50 ms activation dynamics.
+            q_des = (self.rest_jnt + a_c * self.act_scale).clamp(self.dof_lo, self.dof_hi)
+            err = q_des[:, self.mus_jnt_idx] - self.qpos[:, self.jnt_qadr]
+            vel = self.qvel[:, self.jnt_vadr]
+            # MuJoCo muscle force is negative (pulling), so positive torque requires opposite gear sign.
+            u = (-self.mus_sgn * (4.0 * err - 0.35 * vel)).clamp(0.0, 1.0)
             self.ctrl.copy_(u)
             if self.dev == "cuda":
                 if self.graph is None:
@@ -412,7 +424,7 @@ def eval_gait_sweep(sim, agent, norm, froude_list, frames=180, kept=8):
                 contacts_hist.append(c_ft[:min(64, sim.n)].cpu())
                 if alive.any():
                     speed_errs.append((sim.qvel[alive, 2] - speed).abs().cpu())
-            fell = alive & (track.exploded(sim) | ((sim.qpos[:, 1] - h0) < 0.45 * sim.root_h))
+            fell = alive & (track.exploded(sim) | ((sim.qpos[:, 1] - h0) < 0.62 * sim.root_h))
             fell_at = torch.where(fell, torch.full_like(fell_at, t), fell_at)
             alive &= ~fell
             rec.append(sim.qpos[:k_rec].float().cpu().clone())
@@ -462,10 +474,10 @@ def main():
     p.add_argument("--substeps", type=int, default=0)
     p.add_argument("--hidden", default="512,256")
     p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--target-kl", type=float, default=0.008)
+    p.add_argument("--target-kl", type=float, default=0.02)
     p.add_argument("--max-froude", type=float, default=2.6)
-    p.add_argument("--cot-weight", type=float, default=0.04, help="energy-per-metre multiplicative cost weight")
-    p.add_argument("--rate-weight", type=float, default=0.5)
+    p.add_argument("--cot-weight", type=float, default=0.06, help="energy-per-metre multiplicative cost weight")
+    p.add_argument("--rate-weight", type=float, default=0.25)
     p.add_argument("--range-weight", type=float, default=5.0)
     p.add_argument("--episode", type=int, default=300)
     p.add_argument("--activation-ms", type=float, default=30.0)
@@ -499,26 +511,38 @@ def main():
                   f"max_speed={max_speed:.2f} m/s, feet={sim.feet.tolist()}), terrain={a.terrain}, "
                   f"{N} worlds set up in {time.time() - t0:.0f} s", flush=True)
 
-            def sample_goals(k):
-                yaw = torch.rand(k, device=dev, generator=gen) * 2.0 * math.pi
-                # 15% standing idle, 85% moving across full Froude range [0.2, max_speed].
+            v_char = math.sqrt(9.81 * sim.leg_len)
+            # Local-frame vectors that point world +Y (up) and +Z (forward) in rest_qpos (body-agnostic!).
+            inv_rest = track.quat_conj(sim.rest_qpos[3:7][None])
+            local_up = track.quat_rotate(inv_rest, torch.tensor([[0.0, 1.0, 0.0]], device=dev)).expand(N, 3)
+            local_fwd = track.quat_rotate(inv_rest, torch.tensor([[0.0, 0.0, 1.0]], device=dev)).expand(N, 3)
+
+            def sample_goals(idx):
+                k = idx.numel()
+                # Sample heading within ±55 deg of the body's current forward heading so forward
+                # locomotion has immediate gradient from step 0 while still learning full turns.
+                cf = track.quat_rotate(sim.xquat[idx, 1], local_fwd[:k])
+                base_yaw = torch.atan2(cf[:, 0], cf[:, 2])
+                yaw = base_yaw + (torch.rand(k, device=dev, generator=gen) * 2.0 - 1.0) * (55.0 * math.pi / 180.0)
+                # 10% standing idle, 90% moving across [0.25 * v_char, max_speed] (Fr 0.06..max_froude).
+                min_spd = 0.25 * v_char
                 spd = torch.where(
-                    torch.rand(k, device=dev, generator=gen) < 0.15,
+                    torch.rand(k, device=dev, generator=gen) < 0.10,
                     torch.zeros(k, device=dev),
-                    torch.rand(k, device=dev, generator=gen) * max_speed,
+                    min_spd + torch.rand(k, device=dev, generator=gen) * max(max_speed - min_spd, 0.1),
                 )
                 vel = torch.stack([spd * torch.sin(yaw), spd * torch.cos(yaw)], -1)
                 face = torch.stack([torch.sin(yaw), torch.zeros(k, device=dev), torch.cos(yaw)], -1)
                 return vel, face
 
-            wish_vel, wish_face = sample_goals(N)
+            wish_vel, wish_face = sample_goals(torch.arange(N, device=dev))
             wish_left = torch.randint(60, 150, (N,), device=dev, generator=gen)
             n_obs = observe(sim, wish_vel, wish_face).shape[1]
-            n_act = sim.nu
+            n_act = sim.n_act
             hidden = [int(x) for x in a.hidden.split(",")]
             agent = track.make_agent(n_obs, n_act, hidden).to(dev)
             with torch.no_grad():
-                agent.log_std.fill_(-1.1 if sim.muscles else -1.5)
+                agent.log_std.fill_(-1.2 if sim.muscles else -1.5)
             opt = torch.optim.Adam(agent.parameters(), lr=a.lr)
             norm = track.Normal(n_obs, dev)
             vnorm = track.ValNorm(dev)
@@ -548,12 +572,8 @@ def main():
             val_b = torch.zeros(H + 1, N, device=dev)
             tv_b = torch.zeros(H, N, device=dev)
             rate_t, rate_s = time.time(), samples
-            # Local-frame vectors that point world +Y (up) and +Z (forward) in rest_qpos (body-agnostic!).
-            inv_rest = track.quat_conj(sim.rest_qpos[3:7][None])
-            local_up = track.quat_rotate(inv_rest, torch.tensor([[0.0, 1.0, 0.0]], device=dev)).expand(N, 3)
-            local_fwd = track.quat_rotate(inv_rest, torch.tensor([[0.0, 0.0, 1.0]], device=dev)).expand(N, 3)
-
-            v_char = math.sqrt(9.81 * sim.leg_len)
+            contact_h = max(0.015, 0.09 * sim.leg_len)
+            t_swing_opt = 0.25 * math.sqrt(max(sim.leg_len, 0.04) / 0.50)
             while step < a.steps:
                 ep_r, ep_f, ep_p = 0.0, 0.0, 0.0
                 with torch.no_grad():
@@ -566,26 +586,32 @@ def main():
                         obs_b[h], act_b[h] = o, act
                         lp_b[h] = dist.log_prob(act).sum(-1)
                         val_b[h] = vnorm.denorm(agent.v(o).squeeze(-1))
-                        act_c = act.clamp(-3.0, 3.0) if sim.muscles else act.clamp(-1.0, 1.0)
+                        act_c = act.clamp(-1.0, 1.0)
                         power = sim.step(act_c)
                         # Universal body-agnostic objective (phase 6 step 3):
-                        # 1. Zero-standstill-trap velocity tracking: when asked to move, standstill
-                        #    gets 0.0 reward (never a local optimum!), climbing smoothly to 1.0 at target speed.
+                        # 1. Zero-standstill-trap velocity tracking: linear progress gradient right
+                        #    from v = 0 combined with relative speed accuracy. Standstill gives 0.0!
                         v_xz = sim.qvel[:, [0, 2]]
-                        v_err_n = ((v_xz - wish_vel) ** 2).sum(-1) / (v_char * v_char)
                         wish_spd = wish_vel.norm(dim=-1)
                         moving = wish_spd > 0.05
                         wish_dir = wish_vel / wish_spd.clamp(min=1e-4)[:, None]
                         v_along = (v_xz * wish_dir).sum(-1)
-                        r_prog = (v_along / wish_spd.clamp(min=0.05)).clamp(min=0.0, max=1.05)
-                        r_move = r_prog.clamp(max=1.0) * (0.5 + 0.5 * torch.exp(-2.0 * v_err_n))
-                        r_stand = torch.exp(-4.0 * (v_xz ** 2).sum(-1) / (v_char * v_char))
+                        r_prog = (v_along / wish_spd.clamp(min=0.25 * v_char)).clamp(min=0.0, max=1.0)
+                        v_scale = wish_spd.clamp(min=0.4 * v_char)
+                        v_err_rel = ((v_xz - wish_vel) ** 2).sum(-1) / (v_scale * v_scale)
+                        r_move = 0.35 * r_prog + 0.65 * r_prog * torch.exp(-2.0 * v_err_rel)
+                        r_stand = 0.5 * torch.exp(-4.0 * (v_xz ** 2).sum(-1) / (v_char * v_char))
                         r_vel = torch.where(moving, r_move, r_stand)
-                        # Body-agnostic alternating swing clearance bonus when moving (breaks frozen stance).
+                        # Touchdown air-time reward (ONLY paid on landing a stride while moving forward;
+                        # holding a paw statically in the air earns 0.000!).
                         h0 = sim.terrain_height(sim.qpos[:, 0], sim.qpos[:, 2])
                         fh = sim.terrain_height(sim.xpos[:, sim.feet, 0], sim.xpos[:, sim.feet, 2])
-                        in_air = ((sim.xpos[:, sim.feet, 1] - fh) > max(0.02, 0.06 * sim.leg_len)).float().mean(-1)
-                        r_swing = torch.where(moving, 0.12 * torch.minimum(in_air, 1.0 - in_air) * 2.0, torch.zeros_like(in_air))
+                        in_contact = (sim.xpos[:, sim.feet, 1] - fh) < contact_h
+                        first_contact = in_contact & ~sim.feet_contact
+                        air_bonus = (first_contact.float() * (sim.feet_air / t_swing_opt).clamp(0.0, 1.5)).sum(-1)
+                        r_air = torch.where(moving, 0.4 * r_prog * air_bonus, torch.zeros_like(air_bonus))
+                        sim.feet_air = torch.where(in_contact, torch.zeros_like(sim.feet_air), sim.feet_air + 1.0 / sim.rate)
+                        sim.feet_contact = in_contact
                         # 2. Heading alignment & upright posture & root height above local ground.
                         cur_up = track.quat_rotate(sim.xquat[:, 1], local_up)
                         cur_fwd = track.quat_rotate(sim.xquat[:, 1], local_fwd)
@@ -598,15 +624,15 @@ def main():
                         r_post = 0.4 * torch.exp(-3.0 * h_err) + 0.3 * r_up + 0.3 * r_face
                         # 3. Energy per metre / metabolic power normalized by body weight * v_char.
                         p_norm = power / max(sim.total_mass * 9.81 * v_char, 1.0)
-                        # 4. Posture-gated velocity + swing clearance + multiplicative energy efficiency & smoothness.
+                        # 4. Posture-gated velocity + stride touchdown + multiplicative metabolic efficiency.
                         da = act_c - sim.last_act
                         r_smooth = a.rate_weight * (da * da).mean(-1)
-                        r_tot = (r_vel + r_swing) * r_post * torch.exp(-a.cot_weight * p_norm * 2.0 - r_smooth)
+                        r_tot = (r_vel + r_air) * r_post * torch.exp(-a.cot_weight * p_norm - r_smooth)
                         if a.range_weight > 0.0 and sim.balls:
                             r_tot = r_tot * torch.exp(-a.range_weight * track.range_excess(sim))
                         sim.last_act = act_c
                         bad = track.exploded(sim)
-                        fell = bad | ((sim.qpos[:, 1] - h0) < 0.45 * sim.root_h) | (cur_up[:, 1] < 0.4) | ~torch.isfinite(r_tot)
+                        fell = bad | ((sim.qpos[:, 1] - h0) < 0.62 * sim.root_h) | (cur_up[:, 1] < 0.5) | ~torch.isfinite(r_tot)
                         r_tot = torch.where(fell, torch.zeros_like(r_tot), r_tot)
                         age += 1
                         ended = age >= a.episode
@@ -622,11 +648,11 @@ def main():
                         age[again] = 0
                         wish_left -= 1
                         chg = (wish_left <= 0) | again
-                        k_c = int(chg.sum())
-                        if k_c:
-                            nv, nf = sample_goals(k_c)
-                            wish_vel[chg], wish_face[chg] = nv, nf
-                            wish_left[chg] = torch.randint(60, 150, (k_c,), device=dev, generator=gen)
+                        chg_idx = chg.nonzero().flatten()
+                        if chg_idx.numel():
+                            nv, nf = sample_goals(chg_idx)
+                            wish_vel[chg_idx], wish_face[chg_idx] = nv, nf
+                            wish_left[chg_idx] = torch.randint(60, 150, (chg_idx.numel(),), device=dev, generator=gen)
                     val_b[H] = vnorm.denorm(agent.v(norm(observe(sim, wish_vel, wish_face))).squeeze(-1))
                     adv = torch.zeros(H, N, device=dev)
                     last = torch.zeros(N, device=dev)
@@ -642,7 +668,7 @@ def main():
                 kl, clipped, vloss, epochs = track.ppo(
                     agent, opt, obs_b.reshape(H * N, -1), act_b.reshape(H * N, -1),
                     lp_b.reshape(-1), ba, ret.reshape(-1), gen, a.target_kl,
-                    bounds=(0.0 if sim.muscles else 0.01), vnorm=vnorm,
+                    bounds=0.01, vnorm=vnorm,
                 )
                 step += 1
                 samples += H * N
