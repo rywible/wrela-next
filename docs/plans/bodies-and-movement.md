@@ -445,6 +445,8 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-12-01 | `p4-run-v2` (L4): phase 4 ACCAD runs probe: split-clamp unclamped velocity feed-forward + 1.2mm floor margin + fail-point RSI + perturb 0.04 from s2.pt, 1000 updates, done | 3.79 |
 | 2026-12-01 | `p4-bench-v2` (L4): phase 4 benchmark probe: split-clamp + 1.2mm margin + rate-weight 8 + smooth 25/15 + fail-point RSI + perturb 0.08 from s2.pt, 800 updates, done | 3.63 |
 | 2026-12-01 | `p4-loco-v3` (L4): phase 4 sim-new5 locomotion specialist (923 clips 100STYLE+ACCAD, split-clamp push-off, 1.2mm margin) from s2.pt with critic-warmup 40, fail-point RSI, perturb 0.05, 1500 updates, done | 6.16 |
+| 2026-12-01 | `p4-all-v3` (L4): phase 4 full sim-new5 (4572 clips, fixed CeTI, split-clamp push-off, 1.2mm margin) from s2.pt with critic-warmup 40, fail-point RSI, perturb 0.04, 1500 updates, done | 6.89 |
+| 2026-12-01 | `sec10c-muscle-probe` (L4): section 10c step 2: measure L4 simulator speed with Hill-type muscles vs torque servos at 4096 worlds on hound.xml, done | 0.09 |
 
 #### A new machine
 
@@ -1682,10 +1684,12 @@ the cross-section of its segment, so muscles are the next step of the same idea.
 2. **Measure the simulator's speed with muscles on the L4** before a decision: bodies a second at
    4,096 worlds, as 0.4 measured without them. Estimate: 0.5 units. Record the result here
    either way.
+   - Done (2026-12-01, `sec10c-muscle-probe` on Colab L4, 0.09 units, `hound.xml` at 4,096 worlds, 120 frames × 8 substeps): 54 cross-section torque servos `33,111 bodies/s` (`14.84 s`), 108 agonist-antagonist Hill-type MuJoCo `<muscle>` actuators `34,410 bodies/s` (`14.28 s`), slowdown **`0.962x`** (within measurement noise of 1.0x: contact resolution dominates, not actuator count).
 3. **Decide:** if the simulator with muscles is within a factor of three of the speed without them,
    phase 6 trains muscle-driven bodies; if not, phase 6 trains with torques from the
    cross-section and muscles wait. Estimate of a muscle-driven phase 6: 40 to 80 units more than
    with torques.
+   - Decision (2026-12-01): **`0.962x <= 3.0x` → train Phase 6 muscle-driven** (`quadruped.py --muscles`, using Hill-type agonist-antagonist muscle actuators with physiological 15 ms rise / 50 ms fall neural delay and metabolic power cost).
 
 ## 11. Phase 6: bodies and ground that have no capture
 

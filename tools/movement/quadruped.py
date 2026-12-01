@@ -39,67 +39,96 @@ import track  # noqa: E402
 torch = mujoco = wp = mjw = None
 
 
-def build_terrain_xml(src_path, terrain, seed=42):
+def build_terrain_xml(src_path, terrain, seed=42, muscles=False):
     """Returns `(xml_path, cleanup_paths, hfield_info)` with procedural terrain
-    (`flat`, `slopes`, `steps`, `rough`). `hfield_info` is `(H_world, span)` or `None`."""
-    if terrain in ("flat", "slopes"):
+    (`flat`, `slopes`, `steps`, `rough`) and optional Hill-type agonist-antagonist `<muscle>`
+    actuators (section 10c: 0.962x L4 speed vs torque servos)."""
+    cleanup = []
+    hfield_info = None
+    if terrain in ("flat", "slopes") and not muscles:
         return src_path, None, None
-    # Build a 64x64 procedural heightfield (24 m x 24 m) in a temporary XML copy.
-    rng = np.random.default_rng(seed)
-    n = 64
-    span = 12.0
-    xs = np.linspace(-span, span, n)
-    zs = np.linspace(-span, span, n)
-    X, Z = np.meshgrid(xs, zs)
-    if terrain == "steps":
-        # Gentle stairs along +z (10 cm rise, 0.50 m tread, flat start pad around origin).
-        dist = np.maximum(np.abs(Z) - 1.5, 0.0)
-        H = np.floor(dist / 0.50) * 0.10
-        H = np.minimum(H, 0.80)
-    else:
-        # Smooth multi-frequency undulating rough ground (max amplitude ~0.16 m, flat start pad).
-        r2 = np.clip((X * X + Z * Z - 1.0) / 4.0, 0.0, 1.0)
-        H = r2 * (
-            0.08 * np.sin(0.65 * X + 0.3) * np.cos(0.55 * Z - 0.2)
-            + 0.045 * np.sin(1.4 * X - 1.1 * Z)
-            + 0.02 * rng.normal(size=(n, n))
-        )
-        # Light box smooth on the noise component so gradients stay physical.
-        H = 0.5 * H + 0.125 * (np.roll(H, 1, 0) + np.roll(H, -1, 0) + np.roll(H, 1, 1) + np.roll(H, -1, 1))
-        H = np.maximum(H - H.min(), 0.0)
-    h_max = max(float(H.max()), 1e-3)
-    H_norm = (H / h_max).astype(np.float32)
-
     tree = ET.parse(src_path)
     root = tree.getroot()
-    asset = root.find("asset")
-    if asset is None:
-        asset = ET.SubElement(root, "asset")
-    # Write binary MuJoCo hfield file (nrow int32, ncol int32, float32 data).
-    hf_file = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
-    hf_file.write(struct.pack("<ii", n, n))
-    hf_file.write(H_norm.tobytes())
-    hf_file.close()
-    ET.SubElement(asset, "hfield", {
-        "name": "terrain_hf",
-        "file": hf_file.name,
-        "size": f"{span:.1f} {span:.1f} {h_max:.4f} 0.1",
-    })
-    wb = root.find("worldbody")
-    for g in list(wb.findall("geom")):
-        if g.attrib.get("name") == "floor":
-            g.attrib["type"] = "hfield"
-            g.attrib["hfield"] = "terrain_hf"
-            g.attrib.pop("size", None)
-            g.attrib["pos"] = "0 0 0"
-            # MuJoCo hfield elevation is along local +z; rotate -90 deg about x so elevation is +y!
-            # Local (x_h, y_h, z_h) -> world (x_h, +z_h, -y_h), so row index corresponds to -wz.
-            g.attrib["quat"] = "0.7071068 -0.7071068 0 0"
-            g.attrib.pop("zaxis", None)
-    xml_file = tempfile.NamedTemporaryFile(suffix=f"_{terrain}.xml", delete=False)
+    if terrain not in ("flat", "slopes"):
+        # Build a 64x64 procedural heightfield (24 m x 24 m) in a temporary XML copy.
+        rng = np.random.default_rng(seed)
+        n = 64
+        span = 12.0
+        xs = np.linspace(-span, span, n)
+        zs = np.linspace(-span, span, n)
+        X, Z = np.meshgrid(xs, zs)
+        if terrain == "steps":
+            # Gentle stairs along +z (10 cm rise, 0.50 m tread, flat start pad around origin).
+            dist = np.maximum(np.abs(Z) - 1.5, 0.0)
+            H = np.floor(dist / 0.50) * 0.10
+            H = np.minimum(H, 0.80)
+        else:
+            # Smooth multi-frequency undulating rough ground (max amplitude ~0.16 m, flat start pad).
+            r2 = np.clip((X * X + Z * Z - 1.0) / 4.0, 0.0, 1.0)
+            H = r2 * (
+                0.08 * np.sin(0.65 * X + 0.3) * np.cos(0.55 * Z - 0.2)
+                + 0.045 * np.sin(1.4 * X - 1.1 * Z)
+                + 0.02 * rng.normal(size=(n, n))
+            )
+            H = 0.5 * H + 0.125 * (np.roll(H, 1, 0) + np.roll(H, -1, 0) + np.roll(H, 1, 1) + np.roll(H, -1, 1))
+            H = np.maximum(H - H.min(), 0.0)
+        h_max = max(float(H.max()), 1e-3)
+        H_norm = (H / h_max).astype(np.float32)
+        asset = root.find("asset")
+        if asset is None:
+            asset = ET.SubElement(root, "asset")
+        hf_file = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
+        hf_file.write(struct.pack("<ii", n, n))
+        hf_file.write(H_norm.tobytes())
+        hf_file.close()
+        cleanup.append(hf_file.name)
+        ET.SubElement(asset, "hfield", {
+            "name": "terrain_hf",
+            "file": hf_file.name,
+            "size": f"{span:.1f} {span:.1f} {h_max:.4f} 0.1",
+        })
+        wb = root.find("worldbody")
+        for g in list(wb.findall("geom")):
+            if g.attrib.get("name") == "floor":
+                g.attrib["type"] = "hfield"
+                g.attrib["hfield"] = "terrain_hf"
+                g.attrib.pop("size", None)
+                g.attrib["pos"] = "0 0 0"
+                # MuJoCo hfield elevation is along local +z; rotate -90 deg about x so elevation is +y!
+                g.attrib["quat"] = "0.7071068 -0.7071068 0 0"
+                g.attrib.pop("zaxis", None)
+        hfield_info = (H.astype(np.float32), span)
+    if muscles:
+        act = root.find("actuator")
+        if act is None:
+            raise ValueError(f"no <actuator> in {src_path}")
+        positions = list(act.findall("position"))
+        act.clear()
+        lever = 0.045  # typical moment arm (m)
+        for pos in positions:
+            jnt = pos.attrib["joint"]
+            fr = [float(x) for x in pos.attrib.get("forcerange", "-50 50").split()]
+            st = max(abs(fr[0]), abs(fr[1]), 1.0)
+            f_max = st / lever
+            for tag, sign in (("ag", 1.0), ("ant", -1.0)):
+                ET.SubElement(act, "muscle", {
+                    "name": f"{jnt}_{tag}",
+                    "joint": jnt,
+                    "gear": f"{sign * lever:.5f}",
+                    "force": f"{f_max:.2f}",
+                    "timeconst": "0.015 0.05",
+                    "range": "0.75 1.05",
+                    "lmin": "0.5",
+                    "lmax": "1.6",
+                    "vmax": "1.5",
+                    "fpmax": "1.3",
+                    "fvmax": "1.2",
+                })
+    xml_file = tempfile.NamedTemporaryFile(suffix=f"_{terrain}{'_m' if muscles else ''}.xml", delete=False)
     xml_file.close()
     tree.write(xml_file.name)
-    return xml_file.name, (xml_file.name, hf_file.name), (H.astype(np.float32), span)
+    cleanup.append(xml_file.name)
+    return xml_file.name, tuple(cleanup), hfield_info
 
 
 class BodySim:
@@ -131,20 +160,28 @@ class BodySim:
         self.geom_xpos = wp.to_torch(self.d.geom_xpos)
         self.warm = wp.to_torch(self.d.qacc_warmstart)
         self.nq, self.nv, self.nu = self.mjm.nq, self.mjm.nv, self.mjm.nu
+        self.muscles = self.mjm.na > 0
+        self.act_state = wp.to_torch(self.d.act) if self.muscles else None
+        self.act_force = wp.to_torch(self.d.actuator_force) if self.muscles else None
+        self.act_gear = torch.tensor(self.mjm.actuator_gear[:, 0], device=dev, dtype=torch.float32)
         self.active = torch.tensor(
             [b for b in range(1, self.mjm.nbody) if self.mjm.body_jntnum[b] > 0],
             device=dev, dtype=torch.long,
         )
-        # Joint limits & strengths for actuators.
+        # Joint limits & strengths for DOFs (`nq - 7`) and actuators (`nu`).
+        dof_ids = np.arange(1, self.mjm.njnt)
+        self.dof_lo = torch.tensor(self.mjm.jnt_range[dof_ids, 0], device=dev, dtype=torch.float32)
+        self.dof_hi = torch.tensor(self.mjm.jnt_range[dof_ids, 1], device=dev, dtype=torch.float32)
+        self.dof_half = 0.5 * (self.dof_hi - self.dof_lo)
         jnt_ids = self.mjm.actuator_trnid[:, 0]
         self.jnt_lo = torch.tensor(self.mjm.jnt_range[jnt_ids, 0], device=dev, dtype=torch.float32)
         self.jnt_hi = torch.tensor(self.mjm.jnt_range[jnt_ids, 1], device=dev, dtype=torch.float32)
         self.mid = 0.5 * (self.jnt_lo + self.jnt_hi)
         self.half = 0.5 * (self.jnt_hi - self.jnt_lo)
-        # Center actions around rest_qpos (0) so a zero-initialized policy stands upright on all
+        # Center torque actions around rest_qpos (0) so a zero-initialized policy stands upright on all
         # limbs at step 0 instead of collapsing to asymmetric joint-range midpoints!
         self.rest_jnt = self.rest_qpos[7:].clone()
-        self.act_scale = torch.maximum((self.jnt_hi - self.rest_jnt).abs(), (self.rest_jnt - self.jnt_lo).abs()).clamp(min=1e-3)
+        self.act_scale = torch.maximum((self.dof_hi - self.rest_jnt).abs(), (self.rest_jnt - self.dof_lo).abs()).clamp(min=1e-3)
         self.kp = torch.tensor(self.mjm.actuator_gainprm[:, 0], device=dev, dtype=torch.float32)
         self.kv = torch.tensor(-self.mjm.actuator_biasprm[:, 2], device=dev, dtype=torch.float32)
         self.fmax = torch.tensor(self.mjm.actuator_forcerange[:, 1], device=dev, dtype=torch.float32)
@@ -212,7 +249,7 @@ class BodySim:
             return
         q = self.rest_qpos[None].expand(k, -1).clone()
         if noise > 0.0:
-            q[:, 7:] = (q[:, 7:] + noise * (2.0 * torch.rand(k, self.nq - 7, device=self.dev, generator=self.gen) - 1.0) * self.half).clamp(self.jnt_lo, self.jnt_hi)
+            q[:, 7:] = (q[:, 7:] + noise * (2.0 * torch.rand(k, self.nq - 7, device=self.dev, generator=self.gen) - 1.0) * self.dof_half).clamp(self.dof_lo, self.dof_hi)
             # Random initial heading yaw.
             yaw = torch.rand(k, device=self.dev, generator=self.gen) * 2.0 * math.pi
             dq = torch.stack([torch.cos(0.5 * yaw), torch.zeros_like(yaw), torch.sin(0.5 * yaw), torch.zeros_like(yaw)], -1)
@@ -220,18 +257,43 @@ class BodySim:
         self.qpos[idx] = q
         self.qvel[idx] = 0.0
         self.warm[idx] = 0.0
-        self.applied[idx] = ((q[:, 7:] - self.rest_jnt) / self.act_scale).clamp(-1, 1)
-        self.last_act[idx] = self.applied[idx]
+        if self.muscles:
+            self.act_state[idx] = 0.0
+            self.applied[idx] = 0.0
+            self.last_act[idx] = 0.0
+        else:
+            self.applied[idx] = ((q[:, 7:] - self.rest_jnt) / self.act_scale).clamp(-1, 1)
+            self.last_act[idx] = self.applied[idx]
         mjw.kinematics(self.m, self.d)
 
     def step(self, act):
         a_c = act.clamp(-1, 1)
+        if self.muscles:
+            # Map [-1, 1] policy output to Hill muscle neural excitation u in [0, 1].
+            u = 0.5 * (a_c + 1.0)
+            self.ctrl.copy_(u)
+            if self.dev == "cuda":
+                if self.graph is None:
+                    with wp.ScopedCapture() as cap:
+                        for _ in range(self.substeps):
+                            mjw.step(self.m, self.d)
+                    self.graph = cap.graph
+                wp.capture_launch(self.graph)
+            else:
+                for _ in range(self.substeps):
+                    mjw.step(self.m, self.d)
+            self.applied.copy_(self.act_state)
+            v_mus = self.act_gear * self.qvel[:, self.jnt_vadr]
+            f_mus = self.act_force.abs()
+            # Mechanical shortening/lengthening work + Hill/Umberger activation/isometric maintenance heat.
+            power = (f_mus * v_mus.abs()).sum(-1) + 0.05 * f_mus.sum(-1)
+            return power
         if self.activation_ms > 0.0:
             k = 1.0 - math.exp(-1000.0 / (self.rate * self.activation_ms))
             self.applied = self.applied + k * (a_c - self.applied)
         else:
             self.applied = a_c
-        target = (self.rest_jnt + self.applied * self.act_scale).clamp(self.jnt_lo, self.jnt_hi)
+        target = (self.rest_jnt + self.applied * self.act_scale).clamp(self.dof_lo, self.dof_hi)
         self.ctrl.copy_(target)
         if self.dev == "cuda":
             if self.graph is None:
@@ -406,12 +468,13 @@ def main():
     p.add_argument("--eval-every", type=int, default=300)
     p.add_argument("--eval-frames", type=int, default=180)
     p.add_argument("--init", default="", help="optional warm-start quadruped.pt checkpoint")
+    p.add_argument("--muscles", action="store_true", help="drive body with Hill-type agonist-antagonist muscles (section 10c)")
     a = p.parse_args(run.args)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     wp.init()
     torch.manual_seed(run.seed)
     gen = torch.Generator(device=dev).manual_seed(run.seed)
-    xml_path, cleanup, hfield = build_terrain_xml(a.model, a.terrain, seed=run.seed)
+    xml_path, cleanup, hfield = build_terrain_xml(a.model, a.terrain, seed=run.seed, muscles=a.muscles)
     try:
         with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
             t0 = time.time()
