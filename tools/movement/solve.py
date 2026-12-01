@@ -313,26 +313,47 @@ def pack(argv):
         i = argv.index("--smooth-hz")
         smooth_hz = float(argv[i + 1])
         del argv[i:i + 2]
+    target_rate = 30.0
+    if "--rate" in argv:
+        i = argv.index("--rate")
+        target_rate = float(argv[i + 1])
+        del argv[i:i + 2]
     out = argv[argv.index("-o") + 1]
     sets = [a for a in argv[:argv.index("-o")]]
     names, which, starts, lengths, chunks = [], [], [], [], []
-    rate, d, total = None, None, 0
+    rate, d, total = target_rate, None, 0
     for given in sets:
         # A set's name (tools/movement/split), or the path of a list of clips named for its set.
         path = given if given.endswith(".txt") else os.path.join(ROOT, "tools/movement/split", f"{given}.txt")
-        st = os.path.basename(path)[:-4]
+        stem = os.path.basename(path)[:-4]
+        st = "training" if ("train" in stem and "test" not in stem) else ("test" if "test" in stem else stem)
         for line in open(path):
             name = line.strip()
             if not name or name.startswith("#"):
                 continue
-            path = f"{POSES}/{name}.pose"
-            if not os.path.exists(path):
+            p = f"{POSES}/{name}.pose"
+            if not os.path.exists(p):
                 continue
-            r, x = read_pose(path)
+            r, x = read_pose(p)
             if smooth_hz > 0.0:
                 x = lowpass_poses(x, smooth_hz, r)
-            assert rate in (None, r)
-            rate, d = r, x.shape[1] - 7
+            if abs(r - target_rate) > 1e-3:
+                # Resample to `target_rate` cleanly (anti-alias first if not already low-passed).
+                if smooth_hz <= 0.0 and r > target_rate:
+                    x = lowpass_poses(x, 0.4 * target_rate, r)
+                step_r = r / target_rate
+                idx_f = np.arange(0.0, x.shape[0] - 1.0 + 1e-6, step_r)
+                i0 = np.floor(idx_f).astype(int)
+                i1 = np.minimum(i0 + 1, x.shape[0] - 1)
+                u = (idx_f - i0)[:, None].astype(np.float32)
+                y = x[i0] * (1.0 - u) + x[i1] * u
+                qa, qb = x[i0, 3:7], x[i1, 3:7].copy()
+                qb[(qa * qb).sum(-1) < 0.0] *= -1.0
+                qr = qa * (1.0 - u) + qb * u
+                y[:, 3:7] = qr / np.maximum(np.linalg.norm(qr, axis=-1, keepdims=True), 1e-8)
+                x = y.astype(np.float32)
+                r = target_rate
+            d = x.shape[1] - 7
             names.append(name)
             which.append(st)
             starts.append(total)
@@ -344,7 +365,7 @@ def pack(argv):
                        "rate": rate, "d": d, "smooth_hz": smooth_hz}).encode()
     with open(out, "wb") as f:
         f.write(b"WPSE" + struct.pack("<I", len(head)) + head + body)
-    print(f"pack: {len(names)} clips, {total} frames, smooth_hz={smooth_hz}, {os.path.getsize(out) / 1e6:.1f} MB")
+    print(f"pack: {len(names)} clips, {total} frames, rate={rate}, smooth_hz={smooth_hz}, {os.path.getsize(out) / 1e6:.1f} MB")
     return 0
 
 

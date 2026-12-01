@@ -457,9 +457,15 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-12-01 | `p4-everyday-v1` (L4): phase 4 everyday+pushes specialist on sim-new5/everyday60.bin (2459 clips CeTI+multiact+pushes) from converged-critic t-w2.ckpt, 4x uniform RSI, total KL 0.02, smooth 4/4, 1000 updates on L4, done | 4.18 |
 | 2026-12-01 | `p6-hound-flat-v4` (L4): phase 6 step 5: muscle-driven 27-segment digitigrade hound on flat ground with zero-standstill moving reward + swing clearance + relaxed muscles, Froude 0..2.6, 2000 updates, stopped | 0.99 |
 | 2026-12-01 | `p4-loco-v6` (L4): phase 4 locomotion specialist on sim-new5/loco60.bin (923 clips) from converged-critic t-l1.ckpt, 4x uniform RSI, total KL 0.02, smooth 4/4, 1500 updates on L4, done | 6.88 |
-| 2026-12-01 | `s3` (T4): phase 4 unified 4-teacher DAgger student s3 (1024,512,256) from t-everyday + t-k3 + t-loco + t-run on sim-new5/refs60s.bin (4572 clips) with full-clip filtered capture, failed | 0.28 |
+| 2026-12-01 | `s3` (T4): phase 4 unified 4-teacher DAgger student s3 (1024,512,256) from t-everyday + t-k3 + t-loco + t-run on sim-new5/refs60s.bin (4572 clips, 1024 worlds x 32 horizon for safe T4 VRAM) with full-clip filtered capture, stopped | 1.79 |
 | 2026-12-01 | `p6-hound-flat-v5` (T4): phase 6 step 5: muscle-driven 27-segment digitigrade hound with spinal muscle-spindle reflex + zero-standstill progress + touchdown air-time, Froude 0..2.6, 2000 updates, stopped | 2.05 |
 | 2026-12-01 | `p6-hound-flat-v6` (T4): phase 6 step 5: muscle-driven 27-segment digitigrade hound with proximal-muscle-belly limb strengths (hock 37.7 Nm, knee 101 Nm, carpus 15.4 Nm) + spinal muscle-spindle reflex + capped r_air, Froude 0..2.6, 2000 updates, stopped | 0.81 |
+| 2026-12-01 | `p6-hound-flat-v7` (T4): phase 6 step 5: muscle-driven 27-segment digitigrade hound with full-trunk clearance & posture (blocks nose-stand/elbow-crawl) + proximal muscle strengths + spinal stretch reflex, Froude 0..2.6, 2000 updates, stopped | 1.42 |
+| 2026-12-01 | `s3b` (T4): phase 4 unified 4-teacher DAgger student s3b (1024,512,256) with streaming filtered.bin compression + distillation checkpoints on sim-new5/refs60s.bin (4572 clips, 1024 worlds x 32 horizon), failed | 0.58 |
+| 2026-12-01 | `p6-hound-flat-v8` (T4): phase 6 step 5: muscle-driven 27-segment digitigrade hound with 240Hz per-substep Warp spinal stretch reflex (kp=2.0, kd=0.05, eliminates 727W->1.8W chatter) + high-Froude progress gradient, Froude 0..2.6, 2000 updates, stopped | 2.00 |
+| 2026-12-01 | `s3c` (T4): phase 4 unified 4-teacher DAgger student s3c (1024,512,256) with streaming filtered.bin compression + distillation checkpoints on sim-new5/refs60s.bin (4572 clips, 1024 worlds x 32 horizon), stopped | 1.41 |
+| 2026-12-01 | `human9-proto` (T4): human9-proto athletic solver v2 (speed/turn stratified + 3D FK + anti-cheat contact slide + heading goal + jerk + KL warmup, 16k steps on curated athletic 100style+accad), stopped | 0.05 |
+| 2026-12-01 | `s3-ppo` (L4): phase 4 PPO polish of unified human tracker s3c (88.0% train / 82.6% test) with critic warmup 30, tight std -2.2..-2.8, sole+accel+rate+range smoothness targeting >=95% gating and <50mm segment error, stopped | 1.27 |
 
 #### A new machine
 

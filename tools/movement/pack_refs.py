@@ -121,9 +121,61 @@ def main():
     p.add_argument("--rate", type=float, default=0.0,
                    help="resample each clip to this many frames a second (0: as exported); the tracker acts once a "
                         "frame, so 60 halves the delay of its loop")
+    p.add_argument("--from-filtered", default="",
+                   help="extract followed physics-filtered clips from a WFLT filtered.bin into WRFS instead of raw .ref files")
     p.add_argument("--min-frames", type=int, default=60,
                    help="drop clean spans shorter than this many frames")
     a = p.parse_args()
+    if a.from_filtered:
+        b = open(a.from_filtered, "rb").read()
+        assert b[:4] == b"WFLT", f"{a.from_filtered}: expected WFLT"
+        hn = struct.unpack_from("<I", b, 4)[0]
+        fh = json.loads(b[8:8 + hn])
+        raw = np.frombuffer(zlib.decompress(b[8 + hn:]), dtype="<f4").reshape(-1, fh["nq"])
+        f_rate = float(fh["rate"])
+        want = {}
+        for s in a.sets:
+            stem = os.path.basename(s)[:-4] if s.endswith(".txt") else s
+            st = "training" if ("train" in stem and "test" not in stem) else ("test" if "test" in stem else stem)
+            path = s if s.endswith(".txt") else os.path.join(ROOT, "tools/movement/split", f"{s}.txt")
+            lines = [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
+            if a.most:
+                lines = lines[:a.most]
+            for name in lines:
+                want[name] = st
+        names, starts, lengths, chunks, which = [], [], [], [], []
+        total, pos, kept, skipped_unfollowed = 0, 0, 0, 0
+        for c in fh["clips"]:
+            nf = int(c["frames"])
+            seg = raw[pos:pos + nf]
+            pos += nf
+            nm = c["name"]
+            if nm not in want:
+                continue
+            if not c.get("followed", False):
+                skipped_unfollowed += 1
+                continue
+            if nf < a.min_frames:
+                continue
+            data = seg
+            if a.rate and abs(a.rate - f_rate) > 1e-3:
+                data = resampled(data, f_rate, a.rate)
+            names.append(nm)
+            which.append(want[nm])
+            starts.append(total)
+            lengths.append(int(data.shape[0]))
+            total += int(data.shape[0])
+            chunks.append(np.ascontiguousarray(data, dtype="<f4"))
+            kept += 1
+        out_rate = a.rate or f_rate
+        body = zlib.compress(np.concatenate(chunks).astype("<f4").tobytes(), 6)
+        head = json.dumps({"names": names, "starts": starts, "lengths": lengths, "nq": int(fh["nq"]),
+                           "rate": out_rate, "sets": which}).encode()
+        with open(a.o, "wb") as f:
+            f.write(b"WRFS" + struct.pack("<I", len(head)) + head + body)
+        print(f"pack (--from-filtered): {kept} followed clips ({skipped_unfollowed} unfollowed skipped), "
+              f"{total} frames ({total / out_rate / 3600:.2f} h) at {out_rate} Hz, {os.path.getsize(a.o) / 1e6:.1f} MB")
+        return
     names, starts, lengths, chunks, which = [], [], [], [], []
     nq, rate, total, missing, trimmed, dropped = None, None, 0, 0, 0, 0
     for s in a.sets:

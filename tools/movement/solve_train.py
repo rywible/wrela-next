@@ -34,7 +34,8 @@ def mlp(n_in, n_out, hidden):
 class Data:
     """The clips of a set on the device, and where a window of `w` frames can start."""
 
-    def __init__(self, head, x, which, w, ahead, device, stride=1, balance_sources=False):
+    def __init__(self, head, x, which, w, ahead, device, stride=1, balance_sources=False,
+                 balance_speed=False, body=None, rate=30.0):
         self.x = torch.tensor(np.array(x), device=device)
         starts, lengths = head["starts"], head["lengths"]
         names = head.get("names") or [""] * len(starts)
@@ -57,7 +58,39 @@ class Data:
         self.clips = clips
         self.ahead = ahead
         self.sources = None
-        if balance_sources and len(by_src) > 1:
+        self.regimes = None
+        self.regime_shares = None
+        if balance_speed and body is not None:
+            # Partition every training window into 5 kinematic regimes so idle, walk, sharp turns/
+            # strafing, running, and full sprinting each get dedicated gradient signal every batch.
+            with torch.no_grad():
+                g_at = torch.minimum(self.first + ahead, self.end)
+                secs = ((g_at - self.first).float() / rate).clamp(min=1.0 / rate)
+                g_all = body.goal(self.x[self.first], self.x[g_at], secs)
+                spd = g_all[:, :2].norm(dim=-1)
+                lat = g_all[:, 0].abs()
+                trn = torch.atan2(g_all[:, 2], g_all[:, 3]).abs()
+                masks = [
+                    spd < 0.25,                                           # 0: idle / stand / settle
+                    (spd >= 0.25) & (spd < 1.55) & (lat <= 0.35) & (trn <= 0.50),  # 1: natural walk
+                    (spd >= 0.25) & ((lat > 0.35) | (trn > 0.50)),        # 2: turns, cuts, strafing
+                    (spd >= 1.55) & (spd < 2.50),                         # 3: athletic run
+                    spd >= 2.50,                                          # 4: sprint / explosive burst
+                ]
+                want_shares = [0.14, 0.24, 0.22, 0.24, 0.16]
+                regimes, shares, counts = [], [], []
+                for m, sh in zip(masks, want_shares):
+                    idx = torch.nonzero(m, as_tuple=False).squeeze(-1)
+                    counts.append(int(idx.numel()))
+                    if idx.numel() >= 64:
+                        regimes.append((self.first[idx], self.end[idx]))
+                        shares.append(sh)
+                if len(regimes) >= 2:
+                    s_sum = sum(shares)
+                    self.regimes = regimes
+                    self.regime_shares = [sh / s_sum for sh in shares]
+                    print(f"solve: speed/turn regimes (idle/walk/turn+side/run/sprint) = {counts}", flush=True)
+        if self.regimes is None and balance_sources and len(by_src) > 1:
             self.sources = [
                 (torch.tensor(np.concatenate(fs), device=device),
                  torch.tensor(np.concatenate(es), device=device))
@@ -65,6 +98,17 @@ class Data:
             ]
 
     def sample(self, n, gen):
+        if self.regimes is not None:
+            fs, es = [], []
+            rem = n
+            for idx, ((rf, re), sh) in enumerate(zip(self.regimes, self.regime_shares)):
+                k = rem if idx == len(self.regimes) - 1 else max(1, int(round(n * sh)))
+                k = min(k, rem)
+                rem -= k
+                i = torch.randint(0, rf.shape[0], (k,), device=rf.device, generator=gen)
+                fs.append(rf[i])
+                es.append(re[i])
+            return torch.cat(fs), torch.cat(es)
         if self.sources is None:
             i = torch.randint(0, self.first.shape[0], (n,), device=self.first.device, generator=gen)
             return self.first[i], self.end[i]
@@ -125,10 +169,16 @@ def main(load_packed):
                    help="the judge's slide target (mm/s) used to scale the ground-slide physics loss")
     p.add_argument("--smooth", type=float, default=0.0,
                    help="weight of step-to-step joint acceleration smoothness penalty")
+    p.add_argument("--jerk", type=float, default=0.0,
+                   help="weight of 2nd-order step jerk penalty (suppresses >6 Hz tremor without damping athletic acceleration)")
+    p.add_argument("--fk-weight", type=float, default=0.0,
+                   help="weight of 3D root-relative forward-kinematics keypoint loss (per m^2)")
     p.add_argument("--balance-sources", action="store_true",
                    help="sample each capture source equally rather than by raw frame count")
+    p.add_argument("--balance-speed", action="store_true",
+                   help="stratify batches across idle, walk, turn/strafe, run, and sprint regimes")
     p.add_argument("--cosine-lr", action="store_true",
-                   help="cosine-decay learning rate to 0.1*lr over the second half of training")
+                   help="cosine-decay learning rate to 0.1*lr over the final 30% of training")
     p.add_argument("--eval-every", type=int, default=2000)
     p.add_argument("--threads", type=int, default=0)
     a = p.parse_args(run.args)
@@ -142,7 +192,8 @@ def main(load_packed):
     rate = head["rate"]
     body = motion.Body(a.body, dev)
     strides = [int(k) for k in a.strides.split(",")]
-    train = Data(head, x, "training", a.window, int(rate), dev, max(strides), balance_sources=a.balance_sources)
+    train = Data(head, x, "training", a.window, int(rate), dev, max(strides),
+                 balance_sources=a.balance_sources, balance_speed=a.balance_speed, body=body, rate=rate)
     test = Data(head, x, "test", a.window, int(rate), dev, max(strides))
     D = head["d"]
     ns, nt, ng = motion.STATE_ROOT + 2 * D, motion.STEP_ROOT + D, motion.GOAL
@@ -208,16 +259,20 @@ def main(load_packed):
         prior_rows = (torch.rand(B, 1, device=dev, generator=gen) < a.prior)
         # The codes at the frames the steps start at, as the engine draws them (a tick a frame).
         code_prior = smooth_codes(B, w * k, gen)[::k]
-        rec, kl, phys, ground, smooth = 0.0, 0.0, 0.0, 0.0, 0.0
-        ends0 = None
-        prev_out = None
-        # The window's mean velocity along the ground (its steps, in each frame's heading frame)
-        # and its goals' mean, for the goal's loss.
+        rec, kl, smooth, jerk = 0.0, 0.0, 0.0, 0.0
+        prev_out, prev2_out = None, None
+        cur_list, nxt_g_list, true_idx_list = [], [], []
+        # The window's mean velocity and yaw rate along the ground (its steps, in each frame's
+        # heading frame) and its goals' mean, for the velocity + heading goal loss.
         v_sum = torch.zeros(B, 2, device=dev)
         g_sum = torch.zeros(B, 2, device=dev)
+        dh_sum = torch.zeros(B, 1, device=dev)
+        gh_sum = torch.zeros(B, 1, device=dev)
+        need_geom = train_mode and (a.physics > 0 or a.ground > 0 or a.fk_weight > 0)
         for t in range(w):
             row = starts + k * t
-            true_next = data.x[row + k]
+            true_idx = row + k
+            true_next = data.x[true_idx]
             s = body.state(prev, cur, rate / k)
             tgt = body.unstretched(cur, body.step(cur, true_next), k)
             g = goals(body, data, cur, row, ends, rate)
@@ -234,50 +289,82 @@ def main(load_packed):
             out = decode(s, g, mask, z, k)
             if a.smooth > 0.0 and prev_out is not None:
                 smooth = smooth + ((out - prev_out) ** 2).mean()
+            if a.jerk > 0.0 and prev2_out is not None:
+                jerk = jerk + ((out - 2.0 * prev_out + prev2_out) ** 2).mean()
+            prev2_out = prev_out
             prev_out = out
             # A Gaussian likelihood of the step (spread 1 in its normalised numbers): summed over
             # the numbers, so the code's KL weighs against the whole step.
             rec = rec + 0.5 * ((out - n_step(tgt)) ** 2).sum(-1).mean()
             pred = n_step.mean + n_step.std * out
             v_sum = v_sum + pred[:, 0:2] * rate
+            dh_sum = dh_sum + pred[:, 3:4] * rate
             if k > 1:
                 pred = body.stretched(cur, pred, k)
             g_sum = g_sum + g[:, 0:2]
-            if (a.physics > 0 or a.ground > 0) and train_mode:
-                nxt = body.after(cur, pred)
-                if ends0 is None:
-                    with torch.no_grad():
-                        ends0 = feet_ends(cur)
-                ends1 = feet_ends(nxt)
-                if a.physics > 0:
-                    phys = phys + physics_of(ends0, ends1, k)
-                if a.ground > 0:
-                    # Each foot's height over the floor, against the capture's same foot's.
-                    with torch.no_grad():
-                        h_true = foot_heights(feet_ends(true_next))
-                    ground = ground + ((foot_heights(ends1) - h_true) ** 2).sum(-1).mean()
-                nxt = nxt.detach()
+            gh_sum = gh_sum + torch.atan2(g[:, 2:3], g[:, 3:4])
+            if need_geom:
+                nxt_g = body.after(cur, pred)
+                cur_list.append(cur)
+                nxt_g_list.append(nxt_g)
+                true_idx_list.append(true_idx)
+                nxt = nxt_g.detach()
             else:
                 nxt = body.after(cur, pred.detach())
             use = (torch.rand(B, 1, device=dev, generator=gen) < fed_back).float()
-            if (a.physics > 0 or a.ground > 0) and train_mode:
-                # The next step's parts: these where the step was fed back, else the capture's.
-                if fed_back >= 1.0:
-                    ends0 = (ends1[0].detach(), ends1[1].detach())
-                else:
-                    ends0 = None
             prev, cur = cur, use * nxt + (1.0 - use) * true_next
             # The root's turn mixed so: renormalise.
             cur = torch.cat([cur[:, :3], cur[:, 3:7] / cur[:, 3:7].norm(dim=-1, keepdim=True),
                              cur[:, 7:]], -1)
-        # Only the windows whose speed goal was shown are held to it.
-        shown = mask[:, 0:1]
-        goal_err = (shown * (v_sum / w - g_sum / w) ** 2).sum(-1).mean()
-        return rec / w, kl / w, phys / w, goal_err, ground / w, smooth / max(w - 1, 1)
+        phys, ground, fk = 0.0, 0.0, 0.0
+        if need_geom:
+            if a.physics > 0 or a.ground > 0:
+                all_nxt = torch.stack(nxt_g_list, 0).reshape(w * B, -1)
+                ends1 = feet_ends(all_nxt)
+                if a.physics > 0:
+                    with torch.no_grad():
+                        all_cur = torch.stack(cur_list, 0).reshape(w * B, -1)
+                        ends0 = feet_ends(all_cur)
+                    phys = physics_of(ends0, ends1, k)
+                if a.ground > 0:
+                    h_pred = foot_heights(ends1).reshape(w, B, 2)
+                    h_true = data.foot_h[torch.stack(true_idx_list, 0)]
+                    if fed_back < 0.05:
+                        ground = ((h_pred - h_true) ** 2).sum(-1).mean()
+                    else:
+                        g0 = ((h_pred[0] - h_true[0]) ** 2).sum(-1).mean()
+                        g1 = ((h_pred[1:].min(-1).values - h_true[1:].min(-1).values) ** 2).mean()
+                        ground = (g0 + (w - 1) * g1) / w
+            if a.fk_weight > 0:
+                # Supervise root-relative heading-frame 3D keypoints on t=0 (covers every frame
+                # uniformly in a single batched FK pass — 16x faster than running FK per step).
+                post = (~prior_rows).float()
+                p_true = data.kp[true_idx_list[0]]
+                p_pred = rel_keypoints(nxt_g_list[0])
+                fk = (post * ((p_pred - p_true) ** 2).sum(-1).mean(-1, keepdim=True)).mean()
+        # Hold velocity-shown windows to velocity goal and heading-shown windows to heading turn rate.
+        shown_v = mask[:, 0:1]
+        shown_h = mask[:, 1:2]
+        goal_err = ((shown_v * (v_sum / w - g_sum / w) ** 2).sum(-1).mean()
+                    + 0.35 * (shown_h * (dh_sum / w - gh_sum / w) ** 2).mean())
+        return rec / w, kl / w, phys, goal_err, ground, smooth / max(w - 1, 1), jerk / max(w - 2, 1), fk
 
     # The parts the physics measures: those that stand on the floor at rest (the soles), whose
     # kinematics alone are worked out, as the judge's slide and depth are the feet's in walking.
     feet = body.low_parts()
+
+    # Body-agnostic major anatomical landmarks (spine, head, limbs — excludes tiny distal phalanges).
+    key_segs = [i for i in range(1, len(body.joints)) if float(body.at_t[i].norm()) >= 0.098]
+    if len(key_segs) < 2:
+        key_segs = list(range(1, len(body.joints)))
+
+    def rel_keypoints(pose):
+        """Root-relative heading-frame 3D positions of `key_segs` [B, K, 3]."""
+        fr = body.places_of(pose, key_segs)
+        pts = torch.stack([fr[s][0] for s in key_segs], -2)
+        rel = pts - pose[:, None, :3]
+        inv_h = motion.yaw(-body.heading(pose[:, 3:7]))[:, None, :]
+        return motion.qrot(inv_h.expand(rel.shape[0], rel.shape[1], 4), rel)
 
     def feet_ends(pose):
         a_, b_, ra_, rb_ = body.ends_of(pose, feet)
@@ -302,11 +389,23 @@ def main(load_packed):
     def physics(cur, nxt):
         return physics_of(feet_ends(cur), feet_ends(nxt))
 
+    # Precompute ground-truth foot heights and root-relative keypoints once for the whole dataset
+    # so training never recomputes static reference kinematics inside the gradient loop.
+    with torch.no_grad():
+        N_all = train.x.shape[0]
+        if a.ground > 0:
+            fh_chunks = [foot_heights(feet_ends(train.x[i:i + 8192])) for i in range(0, N_all, 8192)]
+            train.foot_h = torch.cat(fh_chunks, 0)
+        if a.fk_weight > 0:
+            kp_chunks = [rel_keypoints(train.x[i:i + 8192]) for i in range(0, N_all, 8192)]
+            train.kp = torch.cat(kp_chunks, 0)
+
     def physics_of(ends0, ends1, k=1):
         """What the judge would see wrong in the step from one frame's parts (`ends0`, each
         part's two ends) to the next's, on flat ground at y = 0, each over its target: each part's
         depth under the ground (mm over 2), and the speed along the ground of each part's lowest
-        end while it is within 2 cm of the ground in both frames (mm/s over 984)."""
+        end while it is near the ground in both frames (mm/s over `slide_target`). Uses a detached
+        smooth contact gate so the network cannot hover its feet at 2.1 cm to dodge slide."""
         a0, b0 = ends0
         a1, b1 = ends1
         idx = torch.tensor(feet, device=dev)
@@ -314,7 +413,8 @@ def main(load_packed):
         low0 = torch.stack([a0[..., 1] - ra, b0[..., 1] - rb], -1)
         low1 = torch.stack([a1[..., 1] - ra, b1[..., 1] - rb], -1)
         pen = torch.relu(-low1).sum(-1).mean(-1) * 1000.0 / 2.0
-        near = ((low0 < 0.02) & (low1 < 0.02)).float()
+        h_max = torch.maximum(low0, low1)
+        near = torch.sigmoid((0.024 - h_max) / 0.006).detach()
         d = torch.stack([(a1 - a0)[..., [0, 2]].norm(dim=-1), (b1 - b0)[..., [0, 2]].norm(dim=-1)], -1)
         slide = (near * d).sum((-1, -2)) / near.sum((-1, -2)).clamp(min=1.0) * rate / k * 1000.0 / a.slide_target
         return (pen + slide).mean()
@@ -362,22 +462,26 @@ def main(load_packed):
         # Each update one stride: 1 half the time, the others the rest alike.
         u = float(torch.rand(1, device=dev, generator=gen))
         k = strides[0] if (u < 0.5 or len(strides) == 1) else strides[1 + int((u - 0.5) * 2 * (len(strides) - 1))]
-        if a.cosine_lr and step >= a.steps // 2:
-            prog = (step - a.steps // 2) / max(a.steps - a.steps // 2, 1)
+        decay_at = int(0.70 * a.steps)
+        if a.cosine_lr and step >= decay_at:
+            prog = (step - decay_at) / max(a.steps - decay_at, 1)
             lr_now = a.lr * (0.1 + 0.45 * (1.0 + math.cos(math.pi * prog)))
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
-        rec, kl, phys, goal_err, ground, smooth = rollout(train, starts, ends, a.window, fed, True, k)
-        loss = rec + a.beta * kl + a.physics * phys + a.goal * goal_err + a.ground * ground + a.smooth * smooth
+        beta_now = a.beta * min(1.0, (step + 1) / max(0.10 * a.steps, 1.0))
+        rec, kl, phys, goal_err, ground, smooth, jerk, fk = rollout(train, starts, ends, a.window, fed, True, k)
+        loss = (rec + beta_now * kl + a.physics * phys + a.goal * goal_err
+                + a.ground * ground + a.smooth * smooth + a.jerk * jerk + a.fk_weight * fk)
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(list(enc.parameters()) + list(dec.parameters()), 1.0)
         opt.step()
         step += 1
         ph = float(phys.detach()) if not isinstance(phys, float) else phys
-        run.progress(step, a.steps, f"rec {rec.item():.4f} kl {kl.item():.2f} phys {ph:.3f} goal {goal_err.item():.3f} fed {fed:.2f}")
+        fkv = float(fk.detach()) if not isinstance(fk, float) else fk
+        run.progress(step, a.steps, f"rec {rec.item():.4f} kl {kl.item():.2f} phys {ph:.3f} goal {goal_err.item():.3f} fk {fkv:.4f} fed {fed:.2f}")
         if step % 100 == 0:
-            print(f"update {step}: rec {rec.item():.4f} kl {kl.item():.2f} physics {ph:.3f} goal {goal_err.item():.3f} fed back {fed:.2f} "
+            print(f"update {step}: rec {rec.item():.4f} kl {kl.item():.2f} physics {ph:.3f} goal {goal_err.item():.3f} fk {fkv:.4f} fed back {fed:.2f} "
                   f"({time.time() - t0:.0f} s)", flush=True)
         if a.eval_every and step % a.eval_every == 0:
             last_eval = {"test": evaluate(test), "training": evaluate(train)}

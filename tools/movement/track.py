@@ -828,7 +828,7 @@ def ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, target_kl, bounds=0
         return (kl, skipped), clipped, vloss, epochs
     for g in opt.param_groups:
         if kl > 1.5 * target_kl:
-            g["lr"] = max(g["lr"] / 1.25, 3e-5)
+            g["lr"] = max(g["lr"] / 1.25, 3e-6)
         elif kl < 0.5 * target_kl:
             g["lr"] = min(g["lr"] * 1.25, 5e-4)
     return (kl, skipped), clipped, vloss, epochs

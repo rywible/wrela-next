@@ -36,7 +36,8 @@ use clips::clips::{load, pose_bytes, read_all, write_all}
 use engine::body::body::Pose
 use engine::body::joint::Kind
 use engine::body::motion::{
-    GOAL, Reach, Wish, between, goal, heading, looking, on_floor, reaching, solved, state, step, yaw,
+    GOAL, Reach, Wish, alive, alive_state, between, goal, heading, looking, on_floor, reaching,
+    solved, state, step, wrapped, yaw,
 }
 use engine::learned::net
 use std::collections::Vec
@@ -284,15 +285,23 @@ fn goaltest<const S: u32, const D: u32, const P: u32>(
         let look_at = yaw(h0).rotate(vec3(1.0, 0.0, 2.0)) +
             vec3(clip[1].root.t.x, 1.6, clip[1].root.t.z)
         var poses: Vec<Pose<D>> = Vec::new()
+        var sim_poses: Vec<Pose<D>> = Vec::new()
         var vel: Vec<u8> = Vec::new()
         poses.push(clip[0])
         poses.push(clip[1])
+        sim_poses.push(clip[0])
+        sim_poses.push(clip[1])
+        var life = alive_state()
         // The body solved each `period` frames (phase 5 step 10: a body far from the eye) after
         // its first frames, each solved; the frames between are the poses between.
+        // Keep the solver's autoregressive state (`sim_poses`) clean of `alive()` offsets so
+        // gentle spine/head anticipation never compounds across ticks, while `reaching`/`looking`
+        // accumulate cleanly on `sim_poses`.
         var t = 1
         while t < ticks {
-            let now = poses[t]
+            let now = sim_poses[t]
             let p = if t < period { 1 } else { period }
+            let dt = f32(p) / rate
             let a = asked(k, f32(t) / rate)
             let later = asked(k, f32(t) / rate + 1.0)
             // The velocity asked, in the world, and in the body's own heading frame now.
@@ -305,31 +314,31 @@ fn goaltest<const S: u32, const D: u32, const P: u32>(
                 speed: true,
                 heading: true,
             }
-            var next = on_floor(
+            var sim_next = on_floor(
                 def.body,
                 def.parts,
-                solved(def.body, it, poses[t - p], now, rate, p, wish, seed, t),
+                solved(def.body, it, sim_poses[t - p], now, rate, p, wish, seed, t),
                 0.0,
             )
             let tick = t + p
             if k == 6 && tick >= u32(REACH_SET * rate) && t < u32(REACH_SET * rate) {
                 // The point, from where the body is and the speed it is asked for.
                 let ahead = yaw(h).rotate(vec3(-0.2, 0.0, 0.45 + WALK * (REACH_AT - REACH_SET)))
-                reach.at = vec3(next.root.t.x + ahead.x, 1.15, next.root.t.z + ahead.z)
+                reach.at = vec3(sim_next.root.t.x + ahead.x, 1.15, sim_next.root.t.z + ahead.z)
             }
             if k == 6 && tick >= u32(REACH_SET * rate) && t < reach.tick {
-                next = reaching(def.body, next, reach, tick)
+                sim_next = reaching(def.body, sim_next, reach, tick)
                 if tick >= reach.tick {
-                    let hand = def.body.places(next)[def.hand_right].apply(palm)
+                    let hand = def.body.places(sim_next)[def.hand_right].apply(palm)
                     print(
                         f"solver: reach: the palm at tick {tick} is {1000.0 * length(hand - reach.at)} mm from its point",
                     )
                 }
             }
             if k == 7 && tick >= u32(LOOK_FROM * rate) {
-                next = looking(def.body, next, def.head, look_at, 0.2)
+                sim_next = looking(def.body, sim_next, def.head, look_at, 0.2)
                 if tick >= ticks && t < ticks {
-                    let f = def.body.places(next)[def.head]
+                    let f = def.body.places(sim_next)[def.head]
                     let ahead = f.q.rotate(vec3(0.0, 0.0, 1.0))
                     let angle = acos(clamp(dot(ahead, normalize(look_at - f.t)), -1.0, 1.0))
                     print(
@@ -337,9 +346,34 @@ fn goaltest<const S: u32, const D: u32, const P: u32>(
                     )
                 }
             }
-            for j in 1..p {
-                poses.push(between(poses[t - p], now, next, f32(j) / f32(p)))
+            let spd_now = length(vec2(sim_next.root.t.x - now.root.t.x, sim_next.root.t.z - now.root.t.z)) / dt
+            let yaw_now = wrapped(heading(rest, sim_next.root.q) - h) / dt
+            let next = if k == 6 || k == 7 {
+                sim_next
+            } else {
+                on_floor(
+                    def.body,
+                    def.parts,
+                    alive(
+                        def.body,
+                        sim_next,
+                        wish,
+                        def.head,
+                        def.upper_chest,
+                        spd_now,
+                        yaw_now,
+                        f32(t + p) / rate,
+                        dt,
+                        mut life,
+                    ),
+                    0.0,
+                )
             }
+            for j in 1..p {
+                sim_poses.push(between(sim_poses[t - p], now, sim_next, f32(j) / f32(p)))
+                poses.push(between(poses[t - p], poses[t], next, f32(j) / f32(p)))
+            }
+            sim_poses.push(sim_next)
             poses.push(next)
             t += p
         }
@@ -415,6 +449,122 @@ fn time_ticks<const S: u32, const D: u32, const P: u32>(def: Def<S, D, P>, net_n
     0
 }
 
+const SHOWCASE_TESTS: [Text; 6] = [
+    "idle_breath",
+    "athletic_walk",
+    "athletic_sprint",
+    "banked_cut",
+    "burst_stop",
+    "combat_strafe",
+]
+
+fn showcase_asked(test: u32, t: f32) -> vec3 {
+    let quarter = 1.5707963
+    if test == 0 {
+        return vec3(0.0, 0.0, 0.0)
+    }
+    if test == 1 {
+        return vec3(1.30, 0.0, 0.0)
+    }
+    if test == 2 {
+        return vec3(2.90, 0.0, 0.0)
+    }
+    if test == 3 {
+        return vec3(2.20, 0.0, quarter * clamp((t - 1.2) / 1.4, 0.0, 1.0))
+    }
+    if test == 4 {
+        let spd = if t < 0.8 { 0.0 } else if t < 3.4 { 2.40 } else { 0.0 }
+        return vec3(spd, 0.0, 0.0)
+    }
+    vec3(0.0, 0.85, 0.0)
+}
+
+fn showcase<const S: u32, const D: u32, const P: u32>(
+    def: Def<S, D, P>,
+    net_name: str,
+    seed: u32,
+) -> u32 {
+    let Ok(bytes) = read_all(f"out/{net_name}.wnet") else {
+        print(f"solver: no net out/{net_name}.wnet")
+        return 1
+    }
+    let Some(it) = net::read(bytes) else { return 1 }
+    let (rate, clip) = if let Ok(c) = load::<D>("poses", def.name, "100style/Neutral_ID") {
+        (c.rate, take c.poses)
+    } else {
+        let rest_pose = on_floor(def.body, def.parts, def.body.rest(), 0.0)
+        var pair: Vec<Pose<D>> = Vec::new()
+        pair.push(rest_pose)
+        pair.push(rest_pose)
+        (30.0, take pair)
+    }
+    let rest = def.body.segments[0].joint.at.q
+    let h0 = heading(rest, clip[1].root.q)
+    let ticks = u32(6.0 * rate)
+    let dt = 1.0 / rate
+    var failed = 0
+    for k in 0..6 {
+        var poses: Vec<Pose<D>> = Vec::new()
+        var sim_poses: Vec<Pose<D>> = Vec::new()
+        var vel: Vec<u8> = Vec::new()
+        poses.push(clip[0])
+        poses.push(clip[1])
+        sim_poses.push(clip[0])
+        sim_poses.push(clip[1])
+        var life = alive_state()
+        for t in 1..ticks {
+            let now = sim_poses[t]
+            let a = showcase_asked(k, f32(t) / rate)
+            let later = showcase_asked(k, f32(t) / rate + 1.0)
+            let world = yaw(h0 + a.z).rotate(vec3(a.y, 0.0, a.x))
+            let h = heading(rest, now.root.q)
+            let own = yaw(-h).rotate(world)
+            let turn = h0 + later.z - h
+            let wish = Wish { goal: [own.x, own.z, sin(turn), cos(turn)], speed: true, heading: true }
+            let sim_next = on_floor(
+                def.body,
+                def.parts,
+                solved(def.body, it, sim_poses[t - 1], now, rate, 1, wish, seed, t),
+                0.0,
+            )
+            let spd_now = length(vec2(sim_next.root.t.x - now.root.t.x, sim_next.root.t.z - now.root.t.z)) / dt
+            let yaw_now = wrapped(heading(rest, sim_next.root.q) - h) / dt
+            let next = on_floor(
+                def.body,
+                def.parts,
+                alive(
+                    def.body,
+                    sim_next,
+                    wish,
+                    head_seg: def.head,
+                    chest_seg: def.upper_chest,
+                    speed: spd_now,
+                    yaw_rate: yaw_now,
+                    time_s: f32(t + 1) / rate,
+                    dt: dt,
+                    st: mut life,
+                ),
+                0.0,
+            )
+            sim_poses.push(sim_next)
+            poses.push(next)
+        }
+        for f in 0..poses.len() {
+            let a = showcase_asked(k, f32(max(f, 1)) / rate)
+            let world = yaw(h0 + a.z).rotate(vec3(a.y, 0.0, a.x))
+            push_f32(mut vel, world.x)
+            push_f32(mut vel, world.z)
+        }
+        let name = SHOWCASE_TESTS[k]
+        if write_all(f"out/showcase/{def.name}/show/{name}.pose", pose_bytes(poses, rate)).is_err() ||
+            write_all(f"out/showcase/{def.name}/show/{name}.vel", vel).is_err() {
+            failed += 1
+        }
+    }
+    print(f"solver: 6 athletic showcase tests, {failed} failed")
+    if failed > 0 { 1 } else { 0 }
+}
+
 fn command<const S: u32, const D: u32, const P: u32>(
     def: Def<S, D, P>,
     all_args: Vec<String>,
@@ -447,6 +597,9 @@ fn command<const S: u32, const D: u32, const P: u32>(
     if command == "goaltest" && a.len() >= 3 {
         let period = if a.len() > 3 { a[3].as_str().parse_u32().unwrap_or(1) } else { 1 }
         return goaltest(def, a[1].as_str(), a[2].as_str().parse_u32().unwrap_or(1), max(period, 1))
+    }
+    if command == "showcase" && a.len() >= 3 {
+        return showcase(def, a[1].as_str(), a[2].as_str().parse_u32().unwrap_or(1))
     }
     if command == "play" && a.len() >= 5 {
         let seed = a[2].as_str().parse_u32().unwrap_or(1)

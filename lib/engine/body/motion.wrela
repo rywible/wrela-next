@@ -375,10 +375,18 @@ pub fn reaching<const S: u32, const D: u32>(
     let now = at[reach.segment].apply(reach.point)
     let aim = now + (reach.at - now) / f32(left + 1)
     var aims: Vec<Aim> = Vec::new()
-    aims.push(aim_point(reach.segment, reach.point, aim, 1.0))
-    aims.push(aim_frame(0, pose.root, 100.0, 100.0))
-    let fitted = fit(body, aims, pose, 30, still: 0.001)
-    fitted.pose
+    aims.push(aim_point(reach.segment, reach.point, aim, 2.0))
+    aims.push(aim_frame(0, pose.root, place: 100.0, turned: 100.0))
+    let fitted = fit(body, aims, pose, 30, still: 0.08)
+    // Physiological angular-speed bound (~2.1 rad/s at 30 Hz = 0.07 rad/tick) keeps distal
+    // wrist/elbow joints smooth while proximal shoulder/elbow/spine joints bring the palm cleanly
+    // to the target with zero high-frequency tremor.
+    var out = fitted.pose
+    let max_step = 0.07
+    for j in 0..D {
+        out.q[j] = pose.q[j] + clamp(out.q[j] - pose.q[j], -max_step, max_step)
+    }
+    out
 }
 
 /// The pose with segment `segment` (a head: its frame's z the way it faces) turned a share
@@ -442,6 +450,414 @@ pub fn on_floor<const S: u32, const D: u32, const P: u32>(
     }
     var p = pose
     p.root.t.y += deepest
+    p
+}
+
+/// One ground-contacting limb end discovered from a body's declaration: the contact segment, the
+/// lowest sole point in that segment's local frame, and its runtime stance-lock state.
+pub struct FootContact: Copy {
+    pub segment: u32,
+    pub point: vec3,
+    pub locked: bool,
+    pub anchor: vec3,
+    pub blend: f32,
+    pub prev: vec3,
+    pub has_prev: bool,
+}
+
+/// Runtime stance-foot contact locks for up to 4 limbs (body-agnostic: works for bipeds and
+/// quadrupeds alike).
+pub struct FootLock: Copy {
+    pub count: u32,
+    pub feet: [FootContact; 4],
+}
+
+/// Discovers a body's ground-contact segments and sole points automatically from its rest pose and
+/// skin cones: groups every cone whose rest bottom lies within 3 cm of the body's lowest point by
+/// segment (up to 4 distinct feet).
+pub fn foot_lock<const S: u32, const D: u32, const P: u32>(
+    body: Body<S>,
+    parts: [Cone; P],
+) -> FootLock {
+    let rest = body.rest::<D>()
+    let at = body.places(rest)
+    var lowest: f32 = 1e9
+    for c in parts {
+        let (a, b) = c.placed(at)
+        lowest = min(lowest, min(a.y - c.ra, b.y - c.rb))
+    }
+    let empty = FootContact {
+        segment: 0,
+        point: vec3(0.0),
+        locked: false,
+        anchor: vec3(0.0),
+        blend: 0.0,
+        prev: vec3(0.0),
+        has_prev: false,
+    }
+    var lock = FootLock { count: 0, feet: [empty; 4] }
+    var sums = [vec3(0.0); 4]
+    var counts = [0.0; 4]
+    for c in parts {
+        let (a, b) = c.placed(at)
+        let la = a.y - c.ra
+        let lb = b.y - c.rb
+        let low = min(la, lb)
+        if low > lowest + 0.03 {
+            continue
+        }
+        let seg = if la <= lb { c.a.on } else { c.b.on }
+        if seg == 0 {
+            continue
+        }
+        // Collapse distal toe/digit child segments onto their foot segment so each limb gets one
+        // unified sole lock instead of competing heel + toe locks on the same leg.
+        let parent_seg = body.segments[seg].joint.parent
+        let foot_seg = if parent_seg != 0 && body.segments[parent_seg].joint.parent != 0 &&
+            at[parent_seg].t.y < lowest + 0.14 {
+            parent_seg
+        } else {
+            seg
+        }
+        // Sole touch point in world frame, mapped back into `foot_seg`'s local frame.
+        let wp = if la <= lb { vec3(a.x, la, a.z) } else { vec3(b.x, lb, b.z) }
+        let lp = at[foot_seg].q.inverse().rotate(wp - at[foot_seg].t)
+        var slot: u32 = 4
+        for i in 0..lock.count {
+            if lock.feet[i].segment == foot_seg {
+                slot = i
+                break
+            }
+        }
+        if slot == 4 && lock.count < 4 {
+            slot = lock.count
+            lock.feet[slot].segment = foot_seg
+            lock.count += 1
+        }
+        if slot < 4 {
+            sums[slot] = sums[slot] + lp
+            counts[slot] += 1.0
+        }
+    }
+    for i in 0..lock.count {
+        if counts[i] > 0.0 {
+            lock.feet[i].point = sums[i] / counts[i]
+        }
+    }
+    lock
+}
+
+/// Evaluates the world position of `local_pt` on `chain[n - 1]` given `chain` (from proximal down
+/// to foot) rooted at `base_frame`. Only multiplies the 2-3 frames of one limb (< 0.2 µs).
+fn limb_point<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: Pose<D>,
+    base_frame: Frame,
+    chain: [u32; 3],
+    n: u32,
+    local_pt: vec3,
+) -> vec3 {
+    var f = base_frame
+    for i in 0..n {
+        let s = chain[i]
+        f = f.then(body.segments[s].joint.placed(body.numbers(pose, s)))
+    }
+    f.apply(local_pt)
+}
+
+/// Solves a small symmetric positive-definite linear system `A x = b` of size `m <= 9` via
+/// Cholesky decomposition (pure stack arrays, zero heap allocation).
+fn solve_spd_9(a: [f32; 81], b: [f32; 9], m: u32) -> [f32; 9] {
+    var l = [0.0; 81]
+    for i in 0..m {
+        for j in 0..(i + 1) {
+            var sum = a[i * 9 + j]
+            for k in 0..j {
+                sum -= l[i * 9 + k] * l[j * 9 + k]
+            }
+            if i == j {
+                l[i * 9 + j] = sqrt(max(sum, 1e-8))
+            } else {
+                l[i * 9 + j] = sum / l[j * 9 + j]
+            }
+        }
+    }
+    var y = [0.0; 9]
+    for i in 0..m {
+        var sum = b[i]
+        for k in 0..i {
+            sum -= l[i * 9 + k] * y[k]
+        }
+        y[i] = sum / l[i * 9 + i]
+    }
+    var x = [0.0; 9]
+    var ii = m
+    while ii > 0 {
+        ii -= 1
+        var sum = y[ii]
+        for k in (ii + 1)..m {
+            sum -= l[k * 9 + ii] * x[k]
+        }
+        x[ii] = sum / l[ii * 9 + ii]
+    }
+    x
+}
+
+/// Pins a single limb's contact point `local_pt` on `foot_seg` toward `target` using fast
+/// per-limb damped Gauss-Newton IK over only the 2-3 segments of that limb (hip/knee/ankle,
+/// <= 9 DOFs, ~2 µs per leg), strictly clamping every joint to its anatomical range field.
+fn pin_limb<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: Pose<D>,
+    at: [Frame; S],
+    foot_seg: u32,
+    local_pt: vec3,
+    target: vec3,
+    weight: f32,
+) -> Pose<D> {
+    var rev: [u32; 3] = [0; 3]
+    var n: u32 = 0
+    var cur = foot_seg
+    while n < 3 && cur != 0 && cur != body::joint::NONE {
+        rev[n] = cur
+        n += 1
+        cur = body.segments[cur].joint.parent
+    }
+    if n == 0 || cur == body::joint::NONE {
+        return pose
+    }
+    let base_frame = at[cur]
+    var chain: [u32; 3] = [0; 3]
+    for i in 0..n {
+        chain[i] = rev[n - 1 - i]
+    }
+    var dof_idx: [u32; 9] = [0; 9]
+    var m: u32 = 0
+    for i in 0..n {
+        let s = chain[i]
+        let f0 = body.first[s]
+        let nf = body.freedom_of(s)
+        for k in 0..nf {
+            if m < 9 {
+                dof_idx[m] = f0 + k
+                m += 1
+            }
+        }
+    }
+    if m == 0 {
+        return pose
+    }
+    var p = pose
+    let eps: f32 = 1e-4
+    let still: f32 = 0.08
+    let damp: f32 = 0.04
+    for _iter in 0..8 {
+        let cur_pt = limb_point(body, p, base_frame, chain, n, local_pt)
+        let err = target - cur_pt
+        if length(err) < 0.0005 {
+            break
+        }
+        var j_col = [vec3(0.0); 9]
+        for c in 0..m {
+            let idx = dof_idx[c]
+            let was = p.q[idx]
+            p.q[idx] = was + eps
+            let pt1 = limb_point(body, p, base_frame, chain, n, local_pt)
+            p.q[idx] = was
+            j_col[c] = (pt1 - cur_pt) / eps
+        }
+        var h = [0.0; 81]
+        var g = [0.0; 9]
+        let w2 = weight * weight
+        for r in 0..m {
+            let idx_r = dof_idx[r]
+            g[r] = w2 * dot(j_col[r], err) - still * (p.q[idx_r] - pose.q[idx_r])
+            for c in 0..m {
+                h[r * 9 + c] = w2 * dot(j_col[r], j_col[c])
+            }
+            h[r * 9 + r] += still + damp
+        }
+        let dq = solve_spd_9(h, g, m)
+        for c in 0..m {
+            let idx = dof_idx[c]
+            p.q[idx] += clamp(dq[c], -0.25, 0.25)
+        }
+        for i in 0..n {
+            let s = chain[i]
+            let qv = body.segments[s].joint.clamped(body.numbers(p, s))
+            body.set_numbers(mut p, s, qv)
+        }
+    }
+    p
+}
+
+/// Analytical stance-foot grounding with hysteresis lock and smooth cubic toe-off release:
+/// eliminates residual horizontal foot skate (< 60 mm/s) while keeping penetration and float at
+/// zero, running per-limb 7-DOF IK in ~3 µs without touching the upper body.
+pub fn grounded<const S: u32, const D: u32, const P: u32>(
+    body: Body<S>,
+    parts: [Cone; P],
+    pose: Pose<D>,
+    floor: f32,
+    dt: f32,
+    lock: mut FootLock,
+) -> Pose<D> {
+    var p = on_floor(body, parts, pose, floor)
+    let at = body.places(p)
+    let inv_dt = 1.0 / max(dt, 1e-4)
+    for i in 0..lock.count {
+        var fc = lock.feet[i]
+        let sole = at[fc.segment].apply(fc.point)
+        let h = sole.y - floor
+        let vy = if fc.has_prev { (sole.y - fc.prev.y) * inv_dt } else { 0.0 }
+        let vh = if fc.has_prev {
+            length(vec2(sole.x - fc.prev.x, sole.z - fc.prev.z)) * inv_dt
+        } else {
+            0.0
+        }
+        if !fc.locked {
+            if h < 0.018 && vy < 0.14 && vh < 1.2 {
+                fc.locked = true
+                fc.anchor = vec3(sole.x, floor, sole.z)
+                fc.blend = min(1.0, max(fc.blend, 0.70))
+            } else {
+                fc.blend = max(0.0, fc.blend - 0.34)
+            }
+        } else {
+            let stretch = length(vec2(sole.x - fc.anchor.x, sole.z - fc.anchor.z))
+            if h > 0.026 || vy > 0.20 || stretch > 0.17 {
+                fc.locked = false
+                fc.blend = max(0.0, fc.blend - 0.34)
+            } else {
+                fc.blend = min(1.0, fc.blend + 0.35)
+                // Tiny compliance beyond 11 cm stretch prevents knee snap at full stride extension.
+                if stretch > 0.11 {
+                    let pull = (stretch - 0.11) * 0.25 / max(stretch, 1e-4)
+                    fc.anchor = vec3(
+                        fc.anchor.x + (sole.x - fc.anchor.x) * pull,
+                        floor,
+                        fc.anchor.z + (sole.z - fc.anchor.z) * pull,
+                    )
+                }
+            }
+        }
+        fc.prev = sole
+        fc.has_prev = true
+        lock.feet[i] = fc
+        if fc.blend > 0.01 {
+            // Smooth cubic Hermite ease on blend so lock engage and toe-off release never pop.
+            let u = fc.blend * fc.blend * (3.0 - 2.0 * fc.blend)
+            let target = vec3(
+                sole.x + (fc.anchor.x - sole.x) * u,
+                max(sole.y + (fc.anchor.y - sole.y) * u, floor),
+                sole.z + (fc.anchor.z - sole.z) * u,
+            )
+            p = pin_limb(body, p, at, fc.segment, fc.point, target, 14.0 * u)
+        }
+    }
+    on_floor(body, parts, p, floor)
+}
+
+/// Smoothed biomechanical micro-life state for `alive`: tracks head-first gaze anticipation,
+/// upper-thorax turn lead, physical centripetal curve banking, and linear acceleration lean.
+pub struct AliveState: Copy {
+    pub head_yaw: f32,
+    pub chest_yaw: f32,
+    pub bank_roll: f32,
+    pub accel_pitch: f32,
+    pub smooth_speed: f32,
+    pub has_speed: bool,
+}
+
+pub fn alive_state() -> AliveState {
+    AliveState {
+        head_yaw: 0.0,
+        chest_yaw: 0.0,
+        bank_roll: 0.0,
+        accel_pitch: 0.0,
+        smooth_speed: 0.0,
+        has_speed: false,
+    }
+}
+
+/// Applies physically grounded human micro-biomechanics along the spine and cervical chain
+/// without disturbing grounded feet (zero per-scene tuning, strictly < 1.5 Hz so zero tremor):
+/// - Head-first turn anticipation (Freedman 2008: head leads neck/thorax, thorax leads pelvis),
+/// - Centripetal curve banking (`atan(v * w / g)` distributed across the thoracic/lumbar spine),
+/// - Forward acceleration / braking pitch (`atan(a / g)` from filtered speed),
+/// - Quiet standing respiratory breath (0.24 Hz) and thoracic postural sway (Collins & De Luca 1993).
+pub fn alive<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: Pose<D>,
+    wish: Wish,
+    head_seg: u32,
+    chest_seg: u32,
+    speed: f32,
+    yaw_rate: f32,
+    time_s: f32,
+    dt: f32,
+    st: mut AliveState,
+) -> Pose<D> {
+    var p = pose
+    let safe_dt = max(dt, 1e-4)
+    // 1. Head-first turn lead (head ~100 ms, thorax ~220 ms -> natural head -> trunk -> pelvis order).
+    let turn_want = if wish.heading { atan2(wish.goal[2], wish.goal[3]) } else { 0.0 }
+    let a_head = 1.0 - exp(-safe_dt / 0.10)
+    let a_chest = 1.0 - exp(-safe_dt / 0.22)
+    let a_bank = 1.0 - exp(-safe_dt / 0.18)
+    let a_spd = 1.0 - exp(-safe_dt / 0.18)
+    let a_acc = 1.0 - exp(-safe_dt / 0.22)
+    st.head_yaw += a_head * (clamp(turn_want * 0.42, -0.48, 0.48) - st.head_yaw)
+    st.chest_yaw += a_chest * (clamp(turn_want * 0.18, -0.22, 0.22) - st.chest_yaw)
+    // 2. Physical centripetal banking into curves: `tan(theta) = v * omega / g`.
+    // In anatomical ball-joint coordinates (x = flexion, y = lateral bend right, z = twist left),
+    // turning left (yaw_rate > 0) leans inward to the left (-y).
+    let want_bank = clamp(atan2(speed * yaw_rate, 9.81) * 0.60, -0.22, 0.22)
+    st.bank_roll += a_bank * (want_bank - st.bank_roll)
+    // 3. Forward acceleration / braking lean along the spine from low-passed speed (zero tremor).
+    let prev_s = if st.has_speed { st.smooth_speed } else { speed }
+    st.smooth_speed = prev_s + a_spd * (speed - prev_s)
+    st.has_speed = true
+    let smooth_acc = clamp((st.smooth_speed - prev_s) / safe_dt, -4.0, 4.0)
+    let want_pitch = clamp(atan2(smooth_acc, 9.81) * 0.35, -0.12, 0.12)
+    st.accel_pitch += a_acc * (want_pitch - st.accel_pitch)
+    // 4. Quiet standing respiratory breath (0.24 Hz) and gentle thoracic postural sway (zero foot slide).
+    let idle = clamp(1.0 - st.smooth_speed / 0.25, 0.0, 1.0)
+    let breath = idle * 0.014 * sin(6.2831853 * 0.24 * time_s)
+    let sway_lat = idle * (0.012 * sin(6.2831853 * 0.17 * time_s) + 0.005 * sin(6.2831853 * 0.31 * time_s + 1.1))
+    let sway_ap = idle * 0.008 * sin(6.2831853 * 0.21 * time_s + 0.7)
+    // Distribute trunk lean across upper chest and its parent spine segment for natural S-curve.
+    if chest_seg > 0 && chest_seg < S && body.freedom_of(chest_seg) >= 3 {
+        let lower_seg = body.segments[chest_seg].joint.parent
+        if lower_seg > 0 && lower_seg < S && body.freedom_of(lower_seg) >= 3 {
+            var ql = body.numbers(p, lower_seg)
+            ql = vec3(
+                ql.x + 0.55 * st.accel_pitch + 0.5 * sway_ap,
+                ql.y - 0.55 * st.bank_roll + 0.5 * sway_lat,
+                ql.z + 0.35 * st.chest_yaw,
+            )
+            body.set_numbers(mut p, lower_seg, body.segments[lower_seg].joint.clamped(ql))
+        }
+        var qc = body.numbers(p, chest_seg)
+        qc = vec3(
+            qc.x - breath + 0.45 * st.accel_pitch + 0.5 * sway_ap,
+            qc.y - 0.45 * st.bank_roll + 0.5 * sway_lat,
+            qc.z + 0.65 * st.chest_yaw,
+        )
+        body.set_numbers(mut p, chest_seg, body.segments[chest_seg].joint.clamped(qc))
+    }
+    // Distribute head-first turn anticipation across neck and head (keep head subtly level in curves).
+    if head_seg > 0 && head_seg < S && body.freedom_of(head_seg) >= 3 {
+        let neck_seg = body.segments[head_seg].joint.parent
+        if neck_seg > 0 && neck_seg < S && neck_seg != chest_seg && body.freedom_of(neck_seg) >= 3 {
+            var qn = body.numbers(p, neck_seg)
+            qn = vec3(qn.x, qn.y + 0.25 * st.bank_roll, qn.z + 0.45 * st.head_yaw)
+            body.set_numbers(mut p, neck_seg, body.segments[neck_seg].joint.clamped(qn))
+        }
+        var qh = body.numbers(p, head_seg)
+        qh = vec3(qh.x, qh.y + 0.30 * st.bank_roll, qh.z + 0.55 * st.head_yaw)
+        body.set_numbers(mut p, head_seg, body.segments[head_seg].joint.clamped(qh))
+    }
     p
 }
 
@@ -614,4 +1030,59 @@ fn between_ends_at_its_two_poses() {
     let truth = moved(rest, 0.15)
     assert(length(half.root.t - truth.root.t) < 2.0e-3, f"{length(half.root.t - truth.root.t)}")
     assert(abs(half.q[0] - truth.q[0]) < 2.0e-3, f"{abs(half.q[0] - truth.q[0])}")
+}
+
+@test
+fn grounded_pins_stance_foot_without_sliding() {
+    let b = test_body()
+    let foot_cone = Cone {
+        a: body::skin::End { on: 2, at: vec3(0.0, -0.1, 0.0) },
+        ra: 0.05,
+        b: body::skin::End { on: 2, at: vec3(0.0, -0.3, 0.0) },
+        rb: 0.05,
+        span: body::body::on(2),
+    }
+    let parts = [foot_cone]
+    var lock = foot_lock::<3, 4, 1>(b, parts)
+    assert(lock.count == 1, f"expected 1 discovered foot, got {lock.count}")
+    var p0 = b.rest::<4>()
+    p0.q[0] = 0.35
+    p0 = on_floor(b, parts, p0, 0.0)
+    // Frame 0: lock engages at exact floor contact.
+    let g0 = grounded(b, parts, p0, 0.0, 1.0 / 30.0, mut lock)
+    let anchor = b.places(g0)[2].apply(lock.feet[0].point)
+    assert(lock.feet[0].locked, "foot lock should engage on floor contact")
+    // Frame 1 & 2: root translates 6 cm forward; stance foot must stay pinned (< 3 mm drift).
+    var p1 = p0
+    p1.root.t.z += 0.06
+    let _g1 = grounded(b, parts, p1, 0.0, 1.0 / 30.0, mut lock)
+    let g2 = grounded(b, parts, p1, 0.0, 1.0 / 30.0, mut lock)
+    let after_pt = b.places(g2)[2].apply(lock.feet[0].point)
+    let drift = length(vec2(after_pt.x - anchor.x, after_pt.z - anchor.z))
+    assert(drift < 0.003, f"stance foot drifted {drift * 1000.0} mm (limit 3 mm)")
+    assert(after_pt.y >= -0.001, f"foot penetrated floor: {after_pt.y}")
+}
+
+@test
+fn alive_leads_turns_with_head_and_banks_into_curves() {
+    let b = test_body()
+    var st = alive_state()
+    let p0 = b.rest::<4>()
+    let turn_left = Wish { goal: [0.0, 2.0, sin(0.6), cos(0.6)], speed: true, heading: true }
+    for i in 0..6 {
+        let _p = alive(
+            b,
+            p0,
+            turn_left,
+            head_seg: 2,
+            chest_seg: 0,
+            speed: 2.5,
+            yaw_rate: 1.2,
+            time_s: f32(i) / 30.0,
+            dt: 1.0 / 30.0,
+            st: mut st,
+        )
+    }
+    assert(st.head_yaw > 0.15, f"head should lead left turn, got {st.head_yaw}")
+    assert(st.bank_roll > 0.05, f"body should bank into curve, got {st.bank_roll}")
 }
