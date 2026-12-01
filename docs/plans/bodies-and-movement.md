@@ -1260,7 +1260,12 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   its test clips, ACCAD 61 to 60% and 67%, flat from 500 updates. ACCAD's runs fall as the body
   runs crouched (its centre of mass 0.80 to 0.85 m up where the capture's is 0.95 to 1.04) and
   never leaves the floor where the capture flies (its lowest point 28 to 69 mm up), its feet
-  0.3 to 0.9 m behind by the fall. `s2`: one net taught by `w2`, `k3` and `l1`.
+  0.3 to 0.9 m behind by the fall. Under `s1` its servos are at their strength in more of the
+  runs' frames than of 100STYLE's (ankles 6.0 to 6.4% against 3.0 to 3.7, knees 3.4 against 0.3,
+  hips' flexion 2.6 to 3.2 against 0.1 to 0.2; 100STYLE's walks 0.0 to 0.7), the ankles two thirds
+  of those frames lengthening (landing) and a third shortening (push-off), the knees half and
+  half: strength past the isometric while lengthening (`r2`, no gain) would serve some of them.
+  `s2`: one net taught by `w2`, `k3` and `l1`.
 - Deferred: a hip whose abduction grows as it bends (athletes about 37 degrees with the leg
   straight and 65 with the hip bent, de Ste Croix 2020, against the body's one 39). No hip
   joint is among the joints most often at their ends in any source; it serves the high kicks,
