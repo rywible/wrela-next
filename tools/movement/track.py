@@ -146,7 +146,8 @@ class Sim:
         self.xipos = wp.to_torch(self.d.xipos)
         self.xfrc = wp.to_torch(self.d.xfrc_applied)
         self.geom_xpos = wp.to_torch(self.d.geom_xpos)
-        self.geom_xmat = wp.to_torch(self.d.geom_xmat)
+        self.geom_xmat = wp.to_torch(self.d.geom_xmat) if hasattr(self.d, "geom_xmat") else None
+        self.geom_xquat = wp.to_torch(self.d.geom_xquat) if hasattr(self.d, "geom_xquat") else None
         self.warm = wp.to_torch(self.d.qacc_warmstart)
         self.nq, self.nv, self.nb = self.mjm.nq, self.mjm.nv, self.mjm.nbody
         # Dynamically active bodies: every body that has a joint (the root freejoint and every
@@ -268,6 +269,16 @@ class Sim:
         Set before the first step (the step's graph reads the array it finds then)."""
         self.m.opt.gravity = wp.from_torch(g.contiguous().float(), dtype=wp.vec3)
 
+    def geom_zaxis(self, geoms, k=None):
+        """Local +z axis in world coordinates for selected geoms; compatible with both
+        `mujoco_warp` `geom_xmat` (<=4.0.1) and `geom_xquat` (>=4.0.2)."""
+        n = self.n if k is None else k
+        if self.geom_xmat is not None:
+            return self.geom_xmat[:n, geoms].reshape(n, -1, 3, 3)[..., :, 2]
+        q = self.geom_xquat[:n, geoms]
+        ez = torch.tensor([0.0, 0.0, 1.0], device=q.device, dtype=q.dtype).expand(*q.shape[:-1], 3)
+        return quat_rotate(q, ez)
+
     def frames_of(self, q):
         """Each body's place and turn for each of the qpos `q`, plus the vertical lift (m) needed
         to clear floor penetration on reset."""
@@ -282,8 +293,7 @@ class Sim:
             out_r.append(self.xquat[:k, self.active].clone())
             if self.caps.numel():
                 gpos = self.geom_xpos[:k, self.caps, 1]
-                gmat = self.geom_xmat[:k, self.caps].reshape(k, -1, 3, 3)
-                axis_y = gmat[..., 1, 2].abs()
+                axis_y = self.geom_zaxis(self.caps, k=k)[..., 1].abs()
                 min_y = (gpos - axis_y * self.cap_h - self.cap_r).amin(dim=-1)
                 out_l.append((-min_y).clamp(min=0.0).clone())
             else:

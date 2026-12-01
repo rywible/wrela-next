@@ -346,7 +346,7 @@ class Dodge:
         """Each world's least distance between the spell's surface and a capsule's."""
         sim = self.sim
         c = sim.geom_xpos[:, self.caps]
-        axis = sim.geom_xmat[:, self.caps].reshape(sim.n, -1, 3, 3)[..., :, 2]
+        axis = sim.geom_zaxis(self.caps)
         half, radius = self.cap_size[:, 1], self.cap_size[:, 0]
         rel = self.spell[:, None] - c
         t = (rel * axis).sum(-1).clamp(-half, half)
