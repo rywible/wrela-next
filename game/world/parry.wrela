@@ -11,6 +11,7 @@
 // at one, and the contract says how fast each can change.
 
 use kit::materials::SILICA_GLASS
+use engine::matter::fragments::{FRAGMENTS_MOST, Fragment, fragment_size, fragments_of}
 use engine::matter::thermal::{LIGHT_UNIT, chromaticity, luminance, planckian_locus, thermal_light}
 use arena::arena_courtyard
 use engine::matter::substance::Substance
@@ -492,27 +493,34 @@ const GLASS_BRANCH_FACTS: FieldFacts = prove_field_facts(glass_branch(age: 0.3, 
 // The pieces it breaks into
 // =================================================================================================
 
-/// One piece of the broken branch: a short rod of the same glass, turned and fallen.
-pub type BranchPiece = Translate<Rotate<Scale<Of<With<Union<RoundCone, RoundCone>, Substance>>>>>
+/// How fast the branch is strained as it breaks (its length a second): glass cooled under its
+/// own weight and its seams' pull, broken slowly. What the size of its pieces is worked out from,
+/// with what it is made of (`engine::matter::fragments::fragment_size`: fused silica, about 0.42 m).
+pub const BREAK_RATE: f32 = 1.0
 
-/// A piece as it is made: a rod thicker at its middle, along its own z.
-fn piece() -> Of<With<Union<RoundCone, RoundCone>, Substance>> {
-    let front = round_cone(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.5), r_top: 0.11, r_bottom: 0.05)
-    let back = round_cone(vec3(0.0, 0.0, -0.5), vec3(0.0, 0.0, 0.0), r_top: 0.05, r_bottom: 0.11)
-    front.union(back).with(glass(vec3(0.80, 0.93, 0.86), roughness: 0.12, ior: 1.46)).of(SILICA_GLASS)
-}
+/// A piece of the branch: its glass within one cell of its cut (`engine::matter::fragments`), as
+/// the branch was when it broke.
+pub type BranchShard = Fragment<GlassBranch>
 
-/// The stretches of the path that were glass (in the veil) and how long each one's piece falls
-/// before it lies on the court (s; below 0 for a stretch that was no glass): worked out once,
+/// A piece of the broken branch as it lies or falls: turned about its seed and moved.
+pub type BranchPiece = Translate<Rotate<Translate<BranchShard>>>
+
+/// The branch's pieces, cut when the program is built: the branch as it is at the break, cut
+/// into pieces of its glass's size as it breaks (`BREAK_RATE`), and how many.
+pub const BRANCH_PIECES: ([BranchShard; FRAGMENTS_MOST], u32) = fragments_of(glass_branch(age: PARRY_BREAK - PARRY_HIT, whole: 1.0), fragment_size(SILICA_GLASS, BREAK_RATE), 1)
+
+/// How many pieces the branch breaks into (`BRANCH_PIECES`'s count, which
+/// `the_branch_breaks_into_its_pieces` holds this to): the world holds that many things for them.
+/// (An array's length is a literal's: no call is worked out for it.)
+pub const PIECES: u32 = 5
+
+/// How long each piece falls before it lies on the court (s; below 0 for none): worked out once,
 /// at the moment the branch breaks (`Parry::at`), and kept.
-pub fn break_landings() -> [f32; 6] {
-    var out = [-1.0; 6]
-    for k in 0..6 {
-        let mid = 0.5 * (joint(k, PARRY_HIT) + joint(k + 1, PARRY_HIT))
-        let sand = sand_veil(PARRY_HIT)
-        if ellipsoid_below(mid, sand.centre, sand.reach) <= 0.0 {
-            out[k] = landing(mid, out_way(k))
-        }
+pub fn break_landings() -> [f32; PIECES] {
+    let (pieces, _) = BRANCH_PIECES
+    var out = [-1.0; PIECES]
+    for k in 0..PIECES {
+        out[k] = landing(pieces[k].cell.seed, out_way(k))
     }
     out
 }
@@ -523,35 +531,41 @@ fn out_way(k: u32) -> vec3 {
 }
 
 /// The pieces of the branch `since` s after it broke (below 0: not broken, and they are under
-/// the ground): one where each stretch of the path was, falling as things fall, each thrown a
-/// little outward and tumbling, until it lies on the ground at its landing (`break_landings`).
-pub fn branch_pieces(since: f32, landings: [f32; 6]) -> [BranchPiece; 6] {
-    let base = piece()
-    var out = [base.scale(0.3).rotate(Quat::identity()).translate(vec3(0.0, -4.0, 0.0)); 6]
-    if since < 0.0 {
-        return out
-    }
-    for k in 0..6 {
-        let a = joint(k, PARRY_HIT)
-        let b = joint(k + 1, PARRY_HIT)
-        let mid = 0.5 * (a + b)
-        // Only what was glass: the stretches in the veil.
+/// the ground): each where it was in the branch, falling as things fall, thrown a little outward
+/// and tumbling about its seed, until it lies on the ground at its landing (`break_landings`).
+pub fn branch_pieces(since: f32, landings: [f32; PIECES]) -> [BranchPiece; PIECES] {
+    let (pieces, _) = BRANCH_PIECES
+    var out = [pieces[0].translate(vec3(0.0)).rotate(Quat::identity()).translate(vec3(0.0)); PIECES]
+    for k in 0..PIECES {
+        let seed = pieces[k].cell.seed
+        // (Under the court till it breaks: each its kind from the start, nothing made then.)
+        out[k] = pieces[k].translate(-seed).rotate(Quat::identity()).translate(seed + vec3(0.0, -8.0, 0.0))
         let down = landings[k]
-        if down < 0.0 {
-            continue
+        if since >= 0.0 && down >= 0.0 {
+            // It lies where it lands on the court: the first moment of its fall it is within a
+            // rod's half thickness of the ground.
+            let landed = since >= down
+            let at = fallen(seed, out_way(k), min(since, down))
+            let spin = if landed { 0.6 * f32(k) } else { since * (5.0 + 4.0 * unit(k * 701 + 37)) }
+            let axis = normalize(vec3(unit(k * 733 + 41) - 0.5, 0.2, unit(k * 769 + 43) - 0.5))
+            out[k] = pieces[k].translate(-seed).rotate(Quat::axis_angle(axis, if landed { 1.4 } else { spin })).translate(at)
         }
-        // It lies where it lands on the court: the first moment of its fall it is within a rod's
-        // half thickness of the ground.
-        let landed = since >= down
-        let at = fallen(mid, out_way(k), min(since, down))
-        let spin = if landed { 0.6 * f32(k) } else { since * (5.0 + 4.0 * unit(k * 701 + 37)) }
-        let axis = normalize(vec3(unit(k * 733 + 41) - 0.5, 0.2, unit(k * 769 + 43) - 0.5))
-        let along = normalize(b - a)
-        let turn = Quat::axis_angle(axis, spin)
-        let lean = if landed { vec3(along.x, 0.0, along.z) } else { along }
-        out[k] = base.scale(0.32).rotate(turn.mul(aim_z(lean))).translate(at)
     }
     out
+}
+
+/// The branch breaks into `PIECES` pieces, each of its glass (`BRANCH_PIECES`: its size the
+/// glass's, `fragment_size`), and each lands on the court.
+@test
+fn the_branch_breaks_into_its_pieces() {
+    let (pieces, n) = BRANCH_PIECES
+    std::io::print(f"parry: the branch breaks into {n} pieces of {fragment_size(SILICA_GLASS, BREAK_RATE)} m")
+    assert(n == PIECES, f"the branch breaks into {n} pieces, and `PIECES` says {PIECES}: set it to {n}")
+    let landings = break_landings()
+    for k in 0..PIECES {
+        assert(landings[k] > 0.0, f"piece {k} lands")
+        assert(pieces[k].distance(pieces[k].cell.seed) < 0.0, f"piece {k}'s seed is in its glass")
+    }
 }
 
 /// Where a piece that broke off at `from`, thrown `out_way`, is `t` s on: thrown, and falling as
@@ -586,15 +600,6 @@ fn landing(from: vec3, out_way: vec3) -> f32 {
     after
 }
 
-/// The turn that takes a thing's own z to `way`.
-fn aim_z(way: vec3) -> Quat {
-    let f = normalize(way)
-    let up = if abs(f.y) < 0.95 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
-    let r = normalize(cross(up, f))
-    let u = cross(f, r)
-    Quat::from_mat3(mat3(r, u, f))
-}
-
 // =================================================================================================
 // The parry, a moment of it
 // =================================================================================================
@@ -606,18 +611,18 @@ pub struct Parry: Copy {
     pub bolt: Bolt,
     pub sand: SandVeil,
     pub branch: GlassBranch,
-    pub pieces: [BranchPiece; 6],
+    pub pieces: [BranchPiece; PIECES],
 }
 
 /// A parry as it goes on: what its break leaves (`break_landings`, once it has broken: worked
 /// out at that moment, and kept), so a moment of it asks nothing of the court again.
 pub struct ParryLoop: Copy {
-    pub landings: [f32; 6],
+    pub landings: [f32; PIECES],
     pub broken: bool,
 }
 
 pub fn parry_loop() -> ParryLoop {
-    ParryLoop { landings: [-1.0; 6], broken: false }
+    ParryLoop { landings: [-1.0; PIECES], broken: false }
 }
 
 impl ParryLoop {

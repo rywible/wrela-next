@@ -149,7 +149,7 @@ pass reads it.** Add an attribute in the same change as its first reader and its
 | Opaque or not (from the index of refraction and the absorption) | The store keeps no interior for an opaque kind. Glass gets the path of refracted light. | 8 |
 | Emissivity | The light pass makes the glow from the temperature | 10 |
 | Melt point, heat capacity, thermal conductivity | The simulation of heat | 12 |
-| Strength, brittle or ductile, size of a fragment | The compiler cuts a kind into pieces at build | 12 |
+| Brittle or not, fracture toughness, Young's modulus | The engine works out the size of a fragment (`fragment_size`), and the compiler cuts a thing into fragments of it at build | 12 (done) |
 | Electrical conductivity | The path of a bolt | 12 |
 
 ### The layers
@@ -410,18 +410,29 @@ These do not yet hold:
 
 Do these in the order that the owner sets.
 
-- **Edits.** A thing breaks, burns or is cut. The edit is an operator at once. The bricks in
-  its box are baked again from the changed field.
-- **Pieces at build.** Add the strength, brittle or ductile, and the size of a fragment to the
-  contract. The compiler cuts each kind that can break into its pieces at build. Each piece is
-  a kind with its own bricks. Thus a thing that breaks changes one instance for many, and no
-  brick is baked at that moment.
+- **Edits.** Done: a thing cut since the last frame, its kind its alone, is made again by the
+  store within its cuts' box (`Store::reshaped`). Open: an edit that adds matter outside the
+  kind's box, and a cut of a kind that other things share (it needs a kind of its own first).
+- **Pieces at build.** Done: a material says whether it is brittle, its fracture toughness and
+  its Young's modulus (`std::field::Fracture`, held to real matter's ranges by
+  `check_material`). The engine works out the size of its fragments as it breaks strained at a
+  rate (`matter::fragments::fragment_size`, Grady's), and cuts a thing into fragments of that
+  size as the compiler builds the program (`fragments_of`: a Voronoi cut, each fragment the
+  thing's matter in one cell). The parry's branch breaks into 5 fragments of 0.42 m, each a
+  kind of the store from the start: the break moves them and bakes nothing (SCENE 16 on the M4,
+  every frame across the break 6.2 to 9.9 ms). Two faults of the engine it showed are repaired: a
+  thing of no thickness was summed as a light (a line was counted as a surface; the stroke after
+  it struck lit the whole court), and a ray toward the sun went dark at any matter it met, so a
+  rod thinner than the sun's disc cast a hard, dark shadow ten metres long (now `march::hidden`:
+  the disc's inner penumbra). Open: the count of a thing's fragments is a literal the game holds
+  to the cut by a test (an array's length takes no call); and a thing of no thickness is still
+  drawn as a line a pixel wide (the stroke and the branch once they are gone).
 - **The kinds that can change.** Add the melt point, the heat capacity, the thermal
   conductivity and the electrical conductivity to the contract. The compiler compares each
   material with the strongest source of force and of heat in the game. A kind that cannot break
   or melt takes the cheapest path.
-- **A file on disk.** The tree and the coarse levels of each kind, made at build and read at
-  load.
+- **A file on disk.** Done for the tree: each kind's tree is kept in a file and read at the next
+  load (`Store::tree_ready`, `tree_stored`). Open: the coarse levels, baked at load.
 - **The open world.** Kinds that load and go as the eye moves through the world.
 
 ## 7. What each phase needs

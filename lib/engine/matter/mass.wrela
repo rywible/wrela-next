@@ -21,12 +21,34 @@ use std::gpu::{Atomics, GlobalId}
 pub const DENSITY_LEAST: f32 = 1.0
 pub const DENSITY_MOST: f32 = 25000.0
 
-/// Holds `m`'s values to the ranges of real matter (`DENSITY_LEAST` to `DENSITY_MOST`).
+/// The range a brittle material's fracture toughness is in (Pa·m^0.5): from ice's (about 0.1
+/// MPa·m^0.5) to past the toughest ceramics' (about 20); and its Young's modulus (Pa): from
+/// a brittle plastic's (about 1 GPa) to past diamond's (about 1,100 GPa).
+pub const TOUGHNESS_LEAST: f32 = 5.0e4
+pub const TOUGHNESS_MOST: f32 = 5.0e7
+pub const STIFFNESS_LEAST: f32 = 5.0e8
+pub const STIFFNESS_MOST: f32 = 1.5e12
+
+/// Holds `m`'s values to the ranges of real matter: its density (`DENSITY_LEAST` to
+/// `DENSITY_MOST`), and a brittle one's fracture toughness and Young's modulus
+/// (`TOUGHNESS_LEAST`..., `STIFFNESS_LEAST`...). A value outside them is most often a wrong unit
+/// (MPa written as Pa).
 pub fn check_material(m: Material) {
     assert(
         m.density >= DENSITY_LEAST && m.density <= DENSITY_MOST,
         f"engine::matter::mass: the material `{m.name}` has a density of {m.density} kg/m³, outside the {DENSITY_LEAST} to {DENSITY_MOST} kg/m³ that real matter has (a wrong unit?)",
     )
+    let f = m.fracture
+    if f.brittle {
+        assert(
+            f.toughness >= TOUGHNESS_LEAST && f.toughness <= TOUGHNESS_MOST,
+            f"engine::matter::mass: the brittle material `{m.name}` has a fracture toughness of {f.toughness} Pa·m^0.5, outside the {TOUGHNESS_LEAST} to {TOUGHNESS_MOST} that real matter has (a wrong unit?)",
+        )
+        assert(
+            f.stiffness >= STIFFNESS_LEAST && f.stiffness <= STIFFNESS_MOST,
+            f"engine::matter::mass: the brittle material `{m.name}` has a Young's modulus of {f.stiffness} Pa, outside the {STIFFNESS_LEAST} to {STIFFNESS_MOST} that real matter has (a wrong unit?)",
+        )
+    }
 }
 
 /// The most cells along a box's longest side.
@@ -172,7 +194,7 @@ pub fn moments_of<S: Physical>(field: S, b: Box3) -> Inertial {
 @test
 fn a_ball_of_water_weighs_what_its_volume_does() {
     let r = 0.5
-    let ball = std::field::sphere(r).translate(vec3(1.0, 2.0, 3.0)).of(Material { name: "water", density: 1000.0 })
+    let ball = std::field::sphere(r).translate(vec3(1.0, 2.0, 3.0)).of(Material { name: "water", density: 1000.0, fracture: std::field::NO_FRACTURE })
     let b = moments_of(ball, Box3 { lo: vec3(0.5, 1.5, 2.5), hi: vec3(1.5, 2.5, 3.5) })
     let want = 4.0 / 3.0 * 3.14159265 * r * r * r * 1000.0
     assert(abs(b.mass - want) < 0.005 * want, f"a ball's mass {b.mass} kg, where {want}")
@@ -185,8 +207,8 @@ fn a_ball_of_water_weighs_what_its_volume_does() {
 @test
 fn a_box_of_two_materials_weighs_what_each_part_does() {
     // A slab of oak 1 m by 0.1 m by 0.5 m, and on it a block of iron 0.2 m each way.
-    let oak = Material { name: "oak", density: 762.0 }
-    let iron = Material { name: "iron", density: 7870.0 }
+    let oak = Material { name: "oak", density: 762.0, fracture: std::field::NO_FRACTURE }
+    let iron = Material { name: "iron", density: 7870.0, fracture: std::field::NO_FRACTURE }
     let slab = std::field::cuboid(vec3(0.5, 0.05, 0.25)).of(oak)
     let block = std::field::cuboid(vec3(0.1)).translate(vec3(0.3, 0.15, 0.0)).of(iron)
     let both = slab.union(block)
@@ -207,6 +229,6 @@ fn what_is_not_matter_weighs_nothing() {
 @test
 fn a_wrong_unit_is_found() {
     // (A density written in g/cm³: a thousand times too small.)
-    let m = Material { name: "oak in the wrong unit", density: 0.762 }
+    let m = Material { name: "oak in the wrong unit", density: 0.762, fracture: std::field::NO_FRACTURE }
     assert(!(m.density >= DENSITY_LEAST && m.density <= DENSITY_MOST))
 }

@@ -55,7 +55,8 @@ pub const FAR: f32 = 10000.0
 /// A ray's state between rounds (`Rgba32Float`): `x` how far along it is (m: where it asks
 /// next), `y` its steps times 4 plus what it is (one of these), `z` how far along it the empty
 /// spheres it has asked reach (m: the ray is proven clear of matter up to there), `w` the sun's
-/// ray's least share of the disc it has passed (its penumbra, 1 where nothing came near).
+/// ray's least share of the disc it has passed (its penumbra, 1 where nothing came near, under 0
+/// as far into matter as it went, -1 all of the disc hidden).
 pub const MARCHING: u32 = 0
 pub const HIT: u32 = 1
 pub const MISSED: u32 = 2
@@ -210,13 +211,33 @@ fn eye_begun<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3) -> vec4 {
     state(t, 0, MARCHING, false, t, 1.0)
 }
 
+/// How far a ray toward a disc asks on past where it met matter (`hidden`): the disc's radius
+/// there (`wide`), or half the eye's footprint (`half`), the wider.
+pub fn across(wide: f32, half: f32) -> f32 {
+    max(wide, half)
+}
+
+/// The share of the disc that matter a ray toward it met hides, as its penumbra (its distance
+/// over the disc's radius `wide`: under 0 as deep in matter as the ray goes, -1 all of the disc
+/// hidden): from its distance where it met it (`f`), and `across` on (`f1`) and twice that on
+/// (`f2`). Where matter is still there twice across on, or near (within half the disc's radius:
+/// a ray that runs along a surface meets it again and again), it is as deep as the disc is
+/// wide: all of the disc hidden. Else it was thinner, and hides as much as the ray went into it (the
+/// deeper of the two asks within it): the disc's inner penumbra, which a thing thinner than the
+/// disc is wide (a rod far from what it shades) casts alone. Two asks for each thing met, so the
+/// ray's work is bounded.
+pub fn hidden(f: f32, f1: f32, f2: f32, wide: f32, half: f32) -> f32 {
+    if f2 < max(half, 0.5 * wide) { -1.0 } else { max(min(f, f1) / wide, -1.0) }
+}
+
 /// A ray from `o` along `d` (unit) moved on from its state `s` by up to `steps` steps: each step
 /// `OVER` times the field's distance over its steepness (`Asked::far`), kept where the sphere
 /// it reaches overlaps the empty ones before it (else the ray goes back to where they reach and
 /// takes plain steps from there on), until that distance is under `half` plus `grows` times how far along it
 /// is (half its footprint there: a hit), or it is past `end` (a miss). A ray still marching is
 /// left so, for the next round. `track` keeps the least share of a disc `tan` wide the ray
-/// passed (`min distance / (t tan)`: its penumbra). With `cone` over 0 the ray stands for a cone
+/// passed (`min distance / (t tan)`: its penumbra), and the ray goes on past what it meets
+/// where that hides part of the disc (`hidden`), a hit only where it hides all of it. With `cone` over 0 the ray stands for a cone
 /// `cone` times as wide as it is far: it steps only as far as the sphere holds the whole cone
 /// (to `t + s` where `sqrt(s² + (cone (t + s))²) <= f`, which `s = (f - cone t) / (1 + cone)`
 /// keeps), and stops where the sphere no longer holds the cone (`grows` = `cone`).
@@ -239,21 +260,59 @@ fn marched<M: Field<Substance>>(
     var reach = s.z
     var least = s.w
     var plain = plain_of(s)
+    // (A ray toward the disc that met matter asks on past it (`hidden`), with the loop's one ask
+    // a step so its work is a step's: where it met (`mt`), the least of its distances since
+    // (`mlow`), and the disc's radius there (`mwide`: over 0 as it asks `across` on, under 0 as it
+    // asks twice that, 0 as it marches).)
+    var mt: f32 = 0.0
+    var mlow: f32 = 0.0
+    var mwide: f32 = 0.0
     var i: u32 = 0
     while i < steps && what == MARCHING {
         i += 1
-        if t > end {
+        if t > end && mwide == 0.0 {
             what = MISSED
         } else {
-            let f = w.far(o + d * t)
+            // (Past its end, an ask past what it met finds nothing.)
+            let f = if t > end { 1.0e30 } else { w.far(o + d * t) }
             taken += 1
-            if t > reach && t - f > reach {
+            if mwide > 0.0 {
+                if f <= -mwide {
+                    // A disc's radius deep: all of it hidden.
+                    what = HIT
+                } else {
+                    mlow = min(mlow, f)
+                    t = mt + 2.0 * across(mwide, half)
+                    mwide = -mwide
+                }
+            } else if mwide < 0.0 {
+                least = min(least, hidden(mlow, mlow, f, -mwide, half))
+                mwide = 0.0
+                if least <= -1.0 {
+                    what = HIT
+                } else {
+                    // Past what it met, a plain step on from here.
+                    reach = t + f
+                    t += f
+                    plain = true
+                }
+            } else if t > reach && t - f > reach {
                 // Past what the spheres before it hold empty: back to where they reach, and
                 // plain steps from there on (Keinert et al.'s rule: it is near something).
                 t = reach
                 plain = true
             } else if f < half + grows * t {
-                what = HIT
+                if track && t * tan > half {
+                    // A ray toward the disc: as much of it as what it met hides (`hidden`), and
+                    // on past it where that is not all. (Where the disc is no wider than the
+                    // eye's footprint, its penumbra is under a pixel: a hit.)
+                    mt = t
+                    mlow = f
+                    mwide = t * tan
+                    t = mt + across(mwide, half)
+                } else {
+                    what = HIT
+                }
             } else {
                 if track && t > 0.0 {
                     least = min(least, f / (t * tan))
@@ -264,6 +323,10 @@ fn marched<M: Field<Substance>>(
                 t += if plain { step } else { w.over * step }
             }
         }
+    }
+    // (A round that ends as it asks past what it met: back to where it met it, to meet it again.)
+    if mwide != 0.0 {
+        t = mt
     }
     state(t, taken, what, plain, reach, least)
 }

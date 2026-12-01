@@ -52,7 +52,7 @@ use matter::extent::extent
 use matter::mass::{Inertial, Grid, MOMENT_WORDS, SLAB, inertial_of, check_material, grid, mass_added, mass_cells}
 use matter::matter::{Matter, matter}
 use matter::world::{Things, World}
-use march::march::OVER
+use march::march::{OVER, across, hidden}
 use march::proof::{discard_proven, prove_another_answers, prove_another_kind, prove_behind_drawn, prove_unjoined, prove_plane_elsewhere, prove_samples_empty, prove_surveyed_empty}
 use matter::substance::Substance
 use picture::eye::View
@@ -1984,10 +1984,11 @@ fn grid_cell(cells: [u32], lo: vec3, cell: f32, n: vec3u, first: u32, q: vec3) -
 /// cell (`SUB_LEVEL`, kept for each own cell with samples), finer while the read is near enough
 /// that a finer brick could say otherwise (nearer than its voxel's diagonal, than half the eye's
 /// pixel `fp`, or than the sun's disc is wide there, `wide`), to level `need`. A brick not there
-/// is asked for, kept for its distances alone; where the first is not there, a samples cell's
+/// is asked for (where `ask`), kept for its distances alone; where the first is not there, a samples cell's
 /// coarsest brick says (1.0e30 where none is).
 fn sun_bricks(
     q: vec3,
+    ask: bool,
     need: u32,
     fp: f32,
     wide: f32,
@@ -2033,7 +2034,9 @@ fn sun_bricks(
             }
             going = false
             if sl == NO_SLOT {
-                ask_spare(mut asks, key | BARE_BIT, c.z)
+                if ask {
+                    ask_spare(mut asks, key | BARE_BIT, c.z)
+                }
                 if fs > 1.0e29 {
                     // (The first not baked yet: a samples cell's coarsest brick, kept while its
                     // kind is in the world, says till it is.)
@@ -2161,6 +2164,13 @@ fn sun_through(
     var next: u32 = 0
     var left: u32 = 0
     var body: u32 = 0
+    // (A ray that met matter asks on past it (`march::hidden`), with the loop's one read a step,
+    // as the marcher's: where it met (`mt`), the least of its distances since (`mlow`), and the
+    // disc's radius there (`mwide`: over 0 as it reads `across` on, under 0 as it reads twice
+    // that, 0 as it marches).)
+    var mt: f32 = 0.0
+    var mlow: f32 = 0.0
+    var mwide: f32 = 0.0
     for _i in 0..(SUN_STEPS + SUN_TURNS) {
         if !met && !spent {
             if !live {
@@ -2217,7 +2227,7 @@ fn sun_through(
                         plain = false
                     }
                 }
-            } else if t > span.y {
+            } else if t > span.y && mwide == 0.0 {
                 live = false
             } else if steps >= SUN_STEPS {
                 spent = true
@@ -2292,7 +2302,8 @@ fn sun_through(
                         f = d
                     }
                     if close {
-                        let fs = sun_bricks(q, need, fp, t * tan, origin, fine, mask, frame, ax, ay, dims, kept, mut used, mut asks, atlas, smp, mut last_brick)
+                        // (A read past what the ray met asks for no brick: what is there says.)
+                        let fs = sun_bricks(q, mwide == 0.0, need, fp, t * tan, origin, fine, mask, frame, ax, ay, dims, kept, mut used, mut asks, atlas, smp, mut last_brick)
                         if fs < 1.0e29 {
                             f = fs
                         } else if what == EMPTY {
@@ -2304,14 +2315,50 @@ fn sun_through(
                         }
                     }
                 }
-                if t > reach && t - f > reach {
+                // (A probe past the instance's part, or out of its grid: not known, where another
+                // thing or a part of its body may go on, so taken as deep in matter.)
+                if mwide != 0.0 && (t > span.y || cw == OUTSIDE) {
+                    f = -1.0e30
+                }
+                if mwide > 0.0 {
+                    if f <= -mwide {
+                        // A disc's radius deep: all of it hidden.
+                        met = true
+                        at_met = mt
+                    } else {
+                        mlow = min(mlow, f)
+                        t = mt + 2.0 * across(mwide, 0.5 * fp)
+                        mwide = -mwide
+                    }
+                } else if mwide < 0.0 {
+                    least = min(least, hidden(mlow, mlow, f, -mwide, 0.5 * fp))
+                    mwide = 0.0
+                    if least <= -1.0 {
+                        met = true
+                        at_met = mt
+                    } else {
+                        // Past what it met: on from here.
+                        reach = t
+                        plain = true
+                    }
+                } else if t > reach && t - f > reach {
                     // (Past what the spheres before it hold clear: back to where they reach, and
                     // plain steps from there on.)
                     t = reach
                     plain = true
                 } else if f < 0.5 * fp {
-                    met = true
-                    at_met = t
+                    if t * tan > 0.5 * fp {
+                        // As much of the disc as what it met hides (`march::hidden`), and on past
+                        // it where that is not all. (Where the disc is no wider than the eye's
+                        // footprint, its penumbra is under a pixel: met.)
+                        mt = t
+                        mlow = f
+                        mwide = t * tan
+                        t = mt + across(mwide, 0.5 * fp)
+                    } else {
+                        met = true
+                        at_met = t
+                    }
                 } else {
                     if t > 0.0 {
                         least = min(least, min(f, clear) / (t * tan))
@@ -2329,6 +2376,10 @@ fn sun_through(
     }
     if met {
         return vec4(at_met, 1.0, at_met, least)
+    }
+    // (Steps that ran out as it asked past what it met: from where it met it.)
+    if mwide != 0.0 {
+        t = mt
     }
     // (The steps ran out, or the turns, with things left: from where they did, and from where
     // each thing not marched yet enters its box, the marcher's.)
