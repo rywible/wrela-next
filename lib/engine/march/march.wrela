@@ -22,7 +22,7 @@
 use matter::matter::{Matter, SCOPE, matter}
 use matter::medium::{Medium, NoMedium}
 use matter::sky::{Sky, Sun}
-use matter::substance::{Substance, apply_tilt, fresnel_schlick, ior_to_f0, lambert, micro_grad, pack_tilt}
+use matter::substance::{Substance, apply_tilt, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
 use march::lights::{Light, LightPatch, Lights, light_seen_fast, lights, lights_scattered}
 use march::post::{Post, post}
 use march::probes::{ProbeField, Probes, probed_round, probes, probes_read}
@@ -810,6 +810,7 @@ fn lit<M: Field<Substance>, D: Medium>(
     let at = place.load(x, y)
     let p_raw = if at.w > 0.0 { v.at + d * at.w } else { vec3(0.0) }
     let fp = footprint(v) * max(at.w, 0.0)
+    let fp_in = fp * max(v.across, 1.0)
     // Resolve surface material and height offset in uniform control flow so screen-space Mikkelsen
     // 2010 derivatives (`dpdx`, `dpdy`) evaluate legally across every 2x2 pixel quad.
     var h_bump = 0.0
@@ -855,6 +856,10 @@ fn lit<M: Field<Substance>, D: Medium>(
                 h_bump = s.bump
                 if s.micro > 0.01 {
                     m_tilt = pack_tilt(n, micro_grad(pm, s.micro, fp))
+                    let m_var = micro_rough_var(s.micro, fp)
+                    if m_var > 1.0e-5 {
+                        s.roughness = sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0))
+                    }
                 }
             }
         }
@@ -881,7 +886,7 @@ fn lit<M: Field<Substance>, D: Medium>(
     let to = -d
     var tilt = m_tilt
     let max_dp2 = max(dot(dpx, dpx), dot(dpy, dpy))
-    if (abs(dhx) + abs(dhy) > 1.0e-7) && max_dp2 < 25.0 * fp * fp {
+    if (abs(dhx) + abs(dhy) > 1.0e-7) && max_dp2 < 25.0 * fp_in * fp_in {
         let r1 = cross(dpy, n)
         let r2 = cross(n, dpx)
         let det = dot(dpx, r1)
@@ -1030,11 +1035,11 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
     let y = u32(pixel.position.y)
     let base = hdr_in.load(x, y)
     if base.w <= 0.01 {
-        return vec4(base.xyz, 1.0)
+        return vec4(base.xyz, 0.0)
     }
     let at = place.load(x, y)
     if at.w <= 0.0 {
-        return vec4(base.xyz, 1.0)
+        return vec4(base.xyz, 0.0)
     }
     let d = v.ray(pixel.position.xy)
     let n = at.xyz

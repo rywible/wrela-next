@@ -91,7 +91,16 @@ pub fn emit_shader(
     let out = match target {
         wrela_abi::Target::Metal => {
             p.sizes = metal::buffer_sizes(m, p);
-            let out = metal::write(m, p, checks)?;
+            let out = if !checks.exact {
+                let mut narrowed = m.clone();
+                if ir::opt::narrow_f16(&mut narrowed) > 0 {
+                    metal::write(&narrowed, p, checks)?
+                } else {
+                    metal::write(m, p, checks)?
+                }
+            } else {
+                metal::write(m, p, checks)?
+            };
             Shader { bytes: out.text.into_bytes(), entry_points: out.entry_points }
         }
         wrela_abi::Target::Vulkan => {

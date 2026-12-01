@@ -137,12 +137,18 @@ fn upscaled(
     var hi = vec3(-1.0e6)
     var best_t: f32 = 1.0e30
     var best_k = vec2u(u32(nk_i.x), u32(nk_i.y))
+    var max_trans: f32 = 0.0
+    var max_luma: f32 = 0.0
     for dy in -1..2 {
         for dx in -1..2 {
             let k = vec2i(clamp(nk_i.x + dx, 0, lw - 1), clamp(nk_i.y + dy, 0, lh - 1))
             let s = vec2(f32(k.x) + 0.5, f32(k.y) + 0.5)
             let d = (s - at) * scale
-            let col = squashed(low.load(u32(k.x), u32(k.y)).xyz)
+            let raw = low.load(u32(k.x), u32(k.y))
+            let raw_c = max(raw.xyz, vec3(0.0))
+            max_trans = max(max_trans, raw.w)
+            max_luma = max(max_luma, luma(raw_c))
+            let col = squashed(raw_c)
             let wk = weight_of(d)
             sum += col * wk
             weight += wk
@@ -161,7 +167,8 @@ fn upscaled(
         }
     }
     let now = sum / max(weight, 1.0e-6)
-    let near_t = if best_t < 1.0e29 { best_t } else { place.load(u32(nk_i.x), u32(nk_i.y)).w }
+    let center_t = place.load(u32(nk_i.x), u32(nk_i.y)).w
+    let near_t = if best_t < 1.0e29 { best_t } else { center_t }
     let near_w = which.load(best_k.x, best_k.y)
     if valid == 0 {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
@@ -181,17 +188,39 @@ fn upscaled(
     } else {
         history.sample_level(smp, was / last_v.size, 0.0)
     }
-    // Salvi variance clipping tightened on motion and relaxed to the full 3x3 box when still so
-    // converged sub-pixel detail is preserved without ghosting moving edges.
+    // Salvi variance clipping tightened on motion, relaxed when still so converged sub-pixel detail
+    // is preserved without ghosting moving edges.
     let mu = m1 * (1.0 / 9.0)
     let sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)))
-    let gamma = mix(2.25, 1.25, clamp(motion, 0.0, 1.0))
+    // Reactive mask for moving direct fields / grain swarms (`near_w == 0`), refractive glass,
+    // and intense HDR spell emitters, active only under motion or temporal divergence so static
+    // frames still converge cleanly to full Halton(2,3) supersampling.
+    let moving_dyn = near_w == 0 && near_t > 0.0
+    var reactive: f32 = 0.0
+    if motion > 0.125 {
+        if moving_dyn {
+            reactive = max(reactive, 0.72)
+        }
+        if max_trans > 0.1 {
+            reactive = max(reactive, 0.65)
+        }
+        if max_luma > 4.0 {
+            reactive = max(reactive, clamp((max_luma - 4.0) * 0.10, 0.0, 0.72))
+        }
+    }
+    let gamma = mix(2.25, 1.15, clamp(max(motion, reactive), 0.0, 1.0))
     let vlo = max(lo, mu - sigma * gamma)
     let vhi = min(hi, mu + sigma * gamma)
     let hy = ycocg(squashed(h.xyz))
     let held = clamp(hy, vlo, vhi)
     let clip_dist = length(hy - held)
-    let hw = if motion > 0.25 && clip_dist > 0.08 { min(h.w, 2.0) } else { h.w }
+    if moving_dyn && clip_dist > 0.03 {
+        reactive = max(reactive, 0.72)
+    }
+    var hw = if motion > 0.25 && clip_dist > 0.07 { min(h.w, 1.8) } else { h.w }
+    if reactive > 0.05 {
+        hw = min(hw, mix(HISTORY_MOST, 1.5, reactive))
+    }
     let total = hw + weight
     let out = (rgb(held) * hw + now * weight) / max(total, 1.0e-6)
     vec4(unsquashed(out), min(total, HISTORY_MOST))

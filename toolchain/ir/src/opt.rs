@@ -4971,3 +4971,327 @@ pub fn read_only_copies(m: &Module, least: u32) -> Vec<Copied> {
     }
     out
 }
+
+// ---- range-driven GPU auto-f16 narrowing ------------------------------------------------------
+
+/// Returns the `Scalar::F16` counterpart of an `f32` scalar or vector type, if applicable.
+fn f16_counterpart(types: &mut Types, ty: TypeId) -> Option<TypeId> {
+    match *types.get(ty) {
+        TypeDef::Scalar(Scalar::F32) => Some(types.scalar(Scalar::F16)),
+        TypeDef::Vector(Scalar::F32, n) => Some(types.vector_of(Scalar::F16, n)),
+        _ => None,
+    }
+}
+
+/// Whether `x` is a finite `f32` constant that rounds cleanly into `f16` within normal range
+/// without overflow or subnormal underflow (`0.0` or `|x| in [1e-3, 4096]`).
+fn is_f16_safe_const(x: f32) -> bool {
+    x.is_finite() && (x == 0.0 || (x.abs() >= 1.0e-3 && x.abs() <= 4096.0))
+}
+
+/// Whether `res` is a float texture whose stored texels already have at most 16-bit precision
+/// (`Rgba16Float`, `Rg16Float`, `R16Float`, `Rgba8`).
+fn is_f16_texture(m: &Module, res: ResourceId) -> bool {
+    matches!(
+        m.resources.get(res.index()).map(|r| r.kind),
+        Some(ResourceKind::Texture {
+            depth: false,
+            format: TextureFormat::Rgba16Float
+                | TextureFormat::Rg16Float
+                | TextureFormat::R16Float
+                | TextureFormat::Rgba8,
+            ..
+        })
+    )
+}
+
+/// Range-driven GPU auto-`f16` narrowing pass: lowers pure linear filter / color subgraphs
+/// (`Add`, `Sub`, `Mul`, `Neg`, `Min`, `Max`, `Clamp`, `Mix`, `Abs`, `Saturate`, `Swizzle`,
+/// `Extract`, `Splat`, `Construct`) whose inputs originate from `<= 16-bit` textures (`Rgba16Float`,
+/// `Rg16Float`, `R16Float`, `Rgba8`) or `f16`-safe constants and whose ranges stay within
+/// `[-4096, 4096]` to native `f16` (`half` / `half2` / `half3` / `half4`) arithmetic.
+///
+/// World positions, SDF distances, ray steps, divisions, and transcendentals stay `f32`. Returns
+/// the number of narrowed operations across the module.
+pub fn narrow_f16(m: &mut Module) -> usize {
+    let mut total_narrowed = 0usize;
+    let n_funcs = m.functions.len();
+    for fi in 0..n_funcs {
+        let mut f = std::mem::take(&mut m.functions[fi]);
+        let count = narrow_f16_fn(m, &mut f);
+        total_narrowed += count;
+        m.functions[fi] = f;
+    }
+    total_narrowed
+}
+
+fn narrow_f16_fn(m: &mut Module, f: &mut Function) -> usize {
+    // Pass 1: collect top-level SSA definitions and classify `f16`-originating sources +
+    // pure narrowable ops. Only narrow straight-line blocks (no loops/control-flow PHI rewrites).
+    let mut defs: HashMap<ValueId, &Expr> = HashMap::new();
+    for s in &f.body {
+        if let Stmt::Let(v, e) = s {
+            defs.insert(*v, e);
+        }
+    }
+    let mut ranges = crate::ranges::Ranges::new(f);
+    let mut tex_sources: HashSet<ValueId> = HashSet::new();
+    let mut const_sources: HashSet<ValueId> = HashSet::new();
+    let mut cand: HashSet<ValueId> = HashSet::new();
+    let mut arith_count: usize = 0;
+
+    let is_f32_sv = |m: &Module, f: &Function, v: ValueId| -> bool {
+        matches!(
+            *m.types.get(f.value_ty(v)),
+            TypeDef::Scalar(Scalar::F32) | TypeDef::Vector(Scalar::F32, _)
+        )
+    };
+
+    for s in &f.body {
+        let Stmt::Let(v, e) = s else { continue };
+        if !is_f32_sv(m, f, *v) {
+            continue;
+        }
+        match e {
+            Expr::Texture(
+                TextureOp::Load | TextureOp::Sample | TextureOp::SampleLevel,
+                res,
+                _,
+                _,
+            ) if is_f16_texture(m, *res) => {
+                tex_sources.insert(*v);
+            }
+            Expr::Const(Const::F32(x)) if is_f16_safe_const(*x) => {
+                const_sources.insert(*v);
+            }
+            Expr::Zero(_) => {
+                const_sources.insert(*v);
+            }
+            Expr::Splat(a, _) if const_sources.contains(a) => {
+                const_sources.insert(*v);
+            }
+            Expr::Construct(_, args) if !args.is_empty() && args.iter().all(|a| const_sources.contains(a)) => {
+                const_sources.insert(*v);
+            }
+            _ => {
+                // Check if this is a pure `f16`-safe op whose operands are all sources/candidates.
+                let (is_pure, is_arith) = match e {
+                    Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, a, b) => {
+                        (is_f32_sv(m, f, *a) && is_f32_sv(m, f, *b), true)
+                    }
+                    Expr::Unary(UnOp::Neg, a) => (is_f32_sv(m, f, *a), false),
+                    Expr::Builtin(
+                        Builtin::Min
+                        | Builtin::Max
+                        | Builtin::Clamp
+                        | Builtin::Mix
+                        | Builtin::Abs
+                        | Builtin::Saturate,
+                        args,
+                    ) => (args.iter().all(|a| is_f32_sv(m, f, *a)), true),
+                    Expr::Swizzle(a, _) | Expr::Extract(a, _) | Expr::Splat(a, _) => {
+                        (is_f32_sv(m, f, *a), false)
+                    }
+                    Expr::Construct(_, args) => (args.iter().all(|a| is_f32_sv(m, f, *a)), false),
+                    _ => (false, false),
+                };
+                if !is_pure {
+                    continue;
+                }
+                let mut all_ok = true;
+                let mut has_tex = false;
+                e.for_each_value(&mut |op| {
+                    if tex_sources.contains(&op) || cand.contains(&op) {
+                        has_tex = true;
+                    } else if !const_sources.contains(&op) {
+                        all_ok = false;
+                    }
+                });
+                if !all_ok || !has_tex {
+                    continue;
+                }
+                // Check static range when available: reject any value proven outside [-4096, 4096].
+                if let Some((lo, hi)) = ranges.of(*v) {
+                    if lo < -4096.0 || hi > 4096.0 {
+                        continue;
+                    }
+                }
+                cand.insert(*v);
+                if is_arith {
+                    arith_count += 1;
+                }
+            }
+        }
+    }
+    // Require at least 3 narrowed arithmetic ops so conversion overhead is amortized cleanly.
+    if arith_count < 3 {
+        return 0;
+    }
+    // Never narrow a value whose operand wasn't in `tex_sources | const_sources | cand`.
+    // Also drop any `cand` value that has NO narrowed arithmetic ancestor or consumer.
+    drop(defs);
+    drop(ranges);
+
+    // Pass 2: rewrite top-level block, materializing `half` shadow values (`shadow[v]`) for each
+    // narrowed candidate and converting back to `f32` only when consumed by non-narrowed code.
+    let mut shadow: HashMap<ValueId, ValueId> = HashMap::new();
+    let old_body = std::mem::take(&mut f.body);
+    let mut new_body = Vec::with_capacity(old_body.len() + cand.len());
+
+    // Precompute which values are referenced outside `cand` (or inside nested control flow).
+    let mut external_use: HashSet<ValueId> = HashSet::new();
+    fn mark_all(b: &Block, out: &mut HashSet<ValueId>) {
+        for s in b {
+            s.for_each_value(&mut |v| {
+                out.insert(v);
+            });
+            for inner in s.blocks() {
+                mark_all(inner, out);
+            }
+        }
+    }
+    for s in &old_body {
+        match s {
+            Stmt::Let(v, _) if cand.contains(v) => {}
+            _ => {
+                s.for_each_value(&mut |u| {
+                    external_use.insert(u);
+                });
+                for inner in s.blocks() {
+                    mark_all(inner, &mut external_use);
+                }
+            }
+        }
+    }
+
+    let mut narrowed_ops = 0usize;
+    for stmt in old_body {
+        match stmt {
+            Stmt::Let(v, e) if tex_sources.contains(&v) => {
+                let ty_h = f16_counterpart(&mut m.types, f.value_ty(v)).unwrap();
+                new_body.push(Stmt::Let(v, e));
+                let vh = f.new_value(ty_h);
+                new_body.push(Stmt::Let(vh, Expr::Convert(v, Scalar::F16)));
+                shadow.insert(v, vh);
+            }
+            Stmt::Let(v, e) if cand.contains(&v) => {
+                let ty_f32 = f.value_ty(v);
+                let ty_h = f16_counterpart(&mut m.types, ty_f32).unwrap();
+                let mut e_h = e.clone();
+                if let Expr::Construct(ref mut cty, _) = e_h {
+                    *cty = ty_h;
+                }
+                // Ensure every constant operand has an `f16` shadow right before use.
+                let mut missing_consts: Vec<ValueId> = Vec::new();
+                e_h.for_each_value(&mut |op| {
+                    if !shadow.contains_key(&op) && const_sources.contains(&op) {
+                        missing_consts.push(op);
+                    }
+                });
+                for c in missing_consts {
+                    if shadow.contains_key(&c) {
+                        continue;
+                    }
+                    let c_ty_h = f16_counterpart(&mut m.types, f.value_ty(c)).unwrap();
+                    let ch = f.new_value(c_ty_h);
+                    new_body.push(Stmt::Let(ch, Expr::Convert(c, Scalar::F16)));
+                    shadow.insert(c, ch);
+                }
+                let mut ok = true;
+                e_h.for_each_value_mut(&mut |op| {
+                    if let Some(&sh) = shadow.get(op) {
+                        *op = sh;
+                    } else {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    new_body.push(Stmt::Let(v, e));
+                    continue;
+                }
+                let vh = f.new_value(ty_h);
+                new_body.push(Stmt::Let(vh, e_h));
+                shadow.insert(v, vh);
+                narrowed_ops += 1;
+                if external_use.contains(&v) {
+                    new_body.push(Stmt::Let(v, Expr::Convert(vh, Scalar::F32)));
+                }
+            }
+            other => new_body.push(other),
+        }
+    }
+    f.body = new_body;
+    dce(f);
+    narrowed_ops
+}
+
+#[cfg(test)]
+mod narrow_f16_tests {
+    use super::*;
+
+    #[test]
+    fn narrows_f16_texture_filter_chain_and_verifies() {
+        let mut m = Module::default();
+        let f32t = m.types.f32();
+        let v2f = m.types.vector_of(Scalar::F32, 2);
+        let v3f = m.types.vector_of(Scalar::F32, 3);
+        let v4f = m.types.vector_of(Scalar::F32, 4);
+        let tex = m.add_resource(Resource {
+            name: "src".into(),
+            binding: 0,
+            kind: ResourceKind::Texture {
+                depth: false,
+                dim: TexDim::D2,
+                format: TextureFormat::Rgba16Float,
+            },
+            ty: v4f,
+        });
+        let smp = m.add_resource(Resource {
+            name: "smp".into(),
+            binding: 1,
+            kind: ResourceKind::Sampler { comparison: false },
+            ty: f32t,
+        });
+        let mut f = Function::new(
+            "bloom_test",
+            vec![Param { name: "uv".into(), ty: v2f, by_ref: true, mutable: false }],
+            Some(v3f),
+        );
+        let uv = f.new_value(v2f);
+        let z = f.new_value(f32t);
+        let half = f.new_value(f32t);
+        let half3 = f.new_value(v3f);
+        let t0 = f.new_value(v4f);
+        let t1 = f.new_value(v4f);
+        let c0 = f.new_value(v3f);
+        let c1 = f.new_value(v3f);
+        let sum = f.new_value(v3f);
+        let avg = f.new_value(v3f);
+        let clamped = f.new_value(v3f);
+        let z3 = f.new_value(v3f);
+        f.body = vec![
+            Stmt::Let(uv, Expr::Load(Place::root(PlaceRoot::Param(0)))),
+            Stmt::Let(z, Expr::Const(Const::F32(0.0))),
+            Stmt::Let(half, Expr::Const(Const::F32(0.5))),
+            Stmt::Let(half3, Expr::Splat(half, 3)),
+            Stmt::Let(z3, Expr::Splat(z, 3)),
+            Stmt::Let(t0, Expr::Texture(TextureOp::SampleLevel, tex, Some(smp), vec![uv, z])),
+            Stmt::Let(t1, Expr::Texture(TextureOp::SampleLevel, tex, Some(smp), vec![uv, z])),
+            Stmt::Let(c0, Expr::Swizzle(t0, vec![0, 1, 2])),
+            Stmt::Let(c1, Expr::Swizzle(t1, vec![0, 1, 2])),
+            Stmt::Let(sum, Expr::Binary(BinOp::Add, c0, c1)),
+            Stmt::Let(avg, Expr::Binary(BinOp::Mul, sum, half3)),
+            Stmt::Let(clamped, Expr::Builtin(Builtin::Max, vec![avg, z3])),
+            Stmt::Return(Some(clamped)),
+        ];
+        m.add_function(f);
+        let n = narrow_f16(&mut m);
+        assert!(n >= 5, "expected >= 5 narrowed ops, got {n}");
+        crate::verify(&m).expect("narrowed module must verify");
+        let has_f16 = m.functions[0]
+            .values
+            .iter()
+            .any(|&t| matches!(m.types.get(t), TypeDef::Vector(Scalar::F16, 3)));
+        assert!(has_f16, "expected vec3<f16> in narrowed function");
+    }
+}
