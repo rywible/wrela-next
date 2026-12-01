@@ -1,10 +1,9 @@
 # Plan: the samples engine
 
-Status: the owner directs this plan. Phase 1 is done (2026-11-29). Phase 2 is built, with three
-items open (its section). Phase 3 is done (2026-11-30), with two items open (its section). Phase 4
-is done (2026-11-30). Phase 5 is built, with two items open (its section). Phase 6 is done
-(2026-11-30), with one item open (its section). Phase 7 is done (2026-11-30), with two items open
-(its section). Phase 8 is done (2026-11-30), with one item open (its section).
+Status: the owner directs this plan. The work stopped on 2026-11-30 at the owner's request
+(section 13 says where, and what is left). Phases 1, 3, 4, 6, 7, 8, 9 and 11 are done. Phases 2,
+5 and 10 are built, with items open. Each item of phase 12 is done, with items open. Each
+section lists its open items. Five targets of section 2 do not hold yet (section 13).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -559,3 +558,74 @@ Each of these was measured and did not hold, or is against a decision.
 - Change this file in the same commit as the work that makes a line wrong.
 - Keep the language of this file as it is: short sentences, one fact or one instruction in
   each, the same word for the same thing.
+
+## 13. Where the work stopped
+
+The work stopped on 2026-11-30 at the owner's request. The last commit on `samples-engine` is
+`62463d2`. On that commit, `tools/gate --full` passes on the M4 with no mark moved. The time
+steps of the gate change with the state of the machine: after long runs on the GPU, HEAD itself
+measured the tour's span from 24.5 to 29.5 ms and the crowd of 256 creatures from 31.8 to 34.8 ms.
+Compare HEAD and a change back to back, in turn, before you trust one slow run.
+
+### Work in progress
+
+- Phase 5, the late run: a change to the store is on the branch `samples-engine-late-run-wip`
+  (`d28541d`). It asks each brick from a level finer than the brick that is there to the level
+  that the pixel asks, all at once. It ranks each ask by how coarse its point is read without
+  the brick (`rank_of`). The take serves the highest rank first (`store_cut`). The change is not
+  built, not measured and not judged. Build it, measure the tour, and keep it only if the late
+  run, the bake and the boxes hold their targets.
+
+### Targets of section 2 that do not hold
+
+1. The longest late run on the tour is 14 frames. The target is 10 frames or less (phase 5).
+   Two methods failed before: a pixel that asks its level at once made the boxes cost 11.7 ms
+   where 6.8 ms, and an ask a level ahead along the eye's movement flooded the queue (63
+   frames). The branch above is the third method.
+2. The colours of SCENE 13 `VIEW` 6 and 7 (a second table, turned and moving) are 5.14% and
+   5.27% more than 8/255 apart. The target after phase 8 is 4% or less (phase 8). The moving
+   table's finish is made again each frame, and the turned table's grain is the finest that the
+   view holds.
+3. The rays to the sun and to the lights in the crowd of 256 creatures (SCENE 11) take about
+   11 ms in the store and 11 ms in the marcher at 2560 x 1664. The budget is 4.5 ms. The frame
+   is 31 to 34 ms against 33.3 ms, so the gate's "holds a frame" step for this scene fails on a
+   slow run (HEAD too). Many rays toward the sun run out of the store's steps (`SUN_STEPS`) or
+   its list of things in a cell (`SUN_MOST`) and the marcher carries them through the store's
+   samples.
+4. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
+   of pixels more than 8/255 apart. The reference's own noise is 20.69% (phase 10). A light is a
+   ball at its middle, which is not true near a large hot thing.
+5. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
+   over the weight of a pipeline (phase 10). So no judge of light holds those scenes.
+
+### Other items that are open
+
+- Phase 10: the shadow of a light does not include the things that stay fields, and the probes'
+  rays do not include them.
+- Phase 12, edits: an edit that adds matter outside the kind's box, and a cut of a kind that
+  other things share.
+- Phase 12, pieces: the count of a thing's fragments is a literal that a test holds to the cut
+  (the length of an array cannot come from a call). A field thinner than a pixel is drawn a
+  pixel wide.
+- Phase 12, the kinds that can change: no cost of the engine belongs only to a kind that can
+  change, so no kind takes a cheaper path. The strongest force of the game is not stated.
+  Electrical conductivity has no reader and is not in the contract. The heat constants are the
+  values at 20 °C. The fragments of the branch keep the heat that they broke at, because their
+  glow is in their samples.
+- Phase 12, a file on disk: the coarse levels are baked at load, because on the M4 a file of them
+  is slower than the bake. A kind's file can keep its weight (157 ms of GPU at the citadel's
+  load).
+- Phase 12, the open world: a new kind that the store's space cannot hold waits; a far light that
+  is not loaded does not light near things; the reference crosses open air in short steps, so
+  the judge holds the open world only near the eye; a thin part of a thick kind is drawn first
+  from its coarsest samples.
+- Lights: a cube of rays keeps the level of detail of the frame that cast it; a falling piece
+  makes every cube within 80 m cast again; more than 64 moved boxes in a frame are merged into one.
+
+### The order to continue
+
+1. Phase 5's late run, from the branch above (target 1).
+2. The rays to the sun in the crowd (target 3), so the crowd holds its frame on a slow run.
+3. The colours of the second table (target 2).
+4. The judge of light near large hot things and on the candle and the parry (targets 4 and 5).
+5. The open items above, in the order that the owner sets.
