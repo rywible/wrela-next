@@ -456,8 +456,8 @@ def main(load_packed):
 
     last_eval = None
     while step < a.steps:
-        # Scheduled sampling: none fed back for the first fifth, then more to all by three fifths.
-        fed = min(max((step / a.steps - 0.2) / 0.4, 0.0), 1.0)
+        # Scheduled sampling: none fed back for the first 15%, ramp to 1.0 by 55%, then 45% full closed-loop.
+        fed = min(max((step / a.steps - 0.15) / 0.40, 0.0), 1.0)
         starts, ends = train.sample(a.batch, gen)
         # Each update one stride: 1 half the time, the others the rest alike.
         u = float(torch.rand(1, device=dev, generator=gen))
