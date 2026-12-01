@@ -3651,6 +3651,7 @@ pub struct Store {
     fin_bias: f32,
     finish_work: Vec<u32>,
     kind_transmits: Vec<bool>,
+    kind_bumps: Vec<bool>,
     /// Tile-binned finish lists (`finish_tiles`, `finish_args`, `fin_tile_vs`).
     fin_counts: GpuBuffer<u32>,
     fin_tiles: GpuBuffer<u32>,
@@ -3892,6 +3893,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         fin_last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         finish_work: Vec::new(),
         kind_transmits: Vec::new(),
+        kind_bumps: Vec::new(),
         fin_counts: buffer(KINDS),
         fin_tiles: buffer(KINDS),
         fin_args: buffer(KINDS),
@@ -5062,8 +5064,11 @@ impl Store {
         while u32(self.finish_work.len()) <= k {
             self.finish_work.push(0)
             self.kind_transmits.push(false)
+            self.kind_bumps.push(false)
         }
-        self.kind_transmits[k] = own.field_facts().may_transmit
+        let own_facts = own.field_facts()
+        self.kind_transmits[k] = own_facts.may_transmit
+        self.kind_bumps[k] = own_facts.may_bump
         // (A kind whose finish is alike everywhere in its box: its samples are its finish.)
         self.finish_work[k] = if own.uniform(Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] }) { FINISH_WORK_MOST + 1 } else { std::derive::work(|p: vec3| own.channels(p).albedo.x) }
         print(f"store: kind {k}: its finish {self.finish_work[k]} work at a point{if self.finish_work[k] <= FINISH_WORK_MOST { ", worked out at each pixel" } else { ", alike everywhere or over the most: its bricks' substances" }}")
@@ -5929,6 +5934,16 @@ impl Store {
     pub fn has_transmissive(self) -> bool {
         for k in 0..min(u32(self.kind_transmits.len()), u32(self.kind_shown.len())) {
             if self.kind_shown[k] > 0 && self.kind_transmits[k] {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Whether any currently shown kind in the store may produce `Substance::bump` relief.
+    pub fn has_bump(self) -> bool {
+        for k in 0..min(u32(self.kind_bumps.len()), u32(self.kind_shown.len())) {
+            if self.kind_shown[k] > 0 && self.kind_bumps[k] {
                 return true
             }
         }

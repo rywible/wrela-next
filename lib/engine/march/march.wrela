@@ -803,32 +803,119 @@ fn lit<M: Field<Substance>, D: Medium>(
     around: [vec4],
     probes: ProbeField,
     raw_ao: Texture<Rgba16Float>,
+    has_bump: const bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
     let d = v.ray(pixel.position.xy)
     let at = place.load(x, y)
+    let jitter = fract(52.9829189 * fract(0.06711056 * pixel.position.x + 0.00583715 * pixel.position.y))
     let p_raw = if at.w > 0.0 { v.at + d * at.w } else { vec3(0.0) }
     let fp = footprint(v) * max(at.w, 0.0)
     let fp_in = fp * max(v.across, 1.0)
-    // Resolve surface material and height offset in uniform control flow so screen-space Mikkelsen
-    // 2010 derivatives (`dpdx`, `dpdy`) evaluate legally across every 2x2 pixel quad.
     var h_bump = 0.0
     var m_tilt = vec2(0.0)
     var s = lambert(vec3(0.0))
-    if at.w > 0.0 {
+    if has_bump {
+        if at.w > 0.0 {
+            let n = at.xyz
+            if given && (!two || which.load(x, y) != 0) {
+                let bm = shade_n.load(x, y)
+                h_bump = bm.x
+                m_tilt = bm.yz
+                s = given_at(stuff_a, stuff_b, stuff_c, x, y)
+            } else {
+                let f0 = w.within(p_raw)
+                if given && f0 > 0.75 * fp {
+                    let bm = shade_n.load(x, y)
+                    h_bump = bm.x
+                    m_tilt = bm.yz
+                    s = given_at(stuff_a, stuff_b, stuff_c, x, y)
+                } else {
+                    var pm = p_raw
+                    let cos_in = -dot(d, n)
+                    let st = w.steep()
+                    if cos_in > 0.15 && abs(f0) < 0.75 * st * fp {
+                        let p1 = p_raw + d * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
+                        let f1 = w.within(p1)
+                        if abs(f1) < abs(f0) {
+                            pm = p1
+                            if abs(f1) > 0.05 * fp {
+                                let p2 = pm + d * clamp(f1 / cos_in, -4.0 * fp, 4.0 * fp)
+                                if abs(w.within(p2)) < abs(f1) {
+                                    pm = p2
+                                }
+                            }
+                        } else if st > 1.001 {
+                            let pc = p_raw + d * clamp(f0 / (st * cos_in), -4.0 * fp, 4.0 * fp)
+                            if abs(w.within(pc)) < abs(f0) {
+                                pm = pc
+                            }
+                        }
+                    }
+                    s = w.made_of(pm)
+                    h_bump = s.bump
+                    if s.micro > 0.01 {
+                        m_tilt = pack_tilt(n, micro_grad(pm, s.micro, fp))
+                        let m_var = micro_rough_var(s.micro, fp)
+                        if m_var > 1.0e-5 {
+                            s.roughness = sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0))
+                        }
+                    }
+                }
+            }
+        }
+        let dpx = dpdx(p_raw)
+        let dpy = dpdy(p_raw)
+        let dhx = dpdx(h_bump)
+        let dhy = dpdy(h_bump)
+        if at.w <= 0.0 {
+            var behind = sky_along(spec0, spec1, spec2, diff, smp, d)
+            let c = cos(star.size)
+            if dot(d, star.way) >= c {
+                behind += star.light / (TAU * max(1.0 - c, 1.0e-9))
+            }
+            if D::ACTIVE {
+                behind = through_medium(medium, med_sun, ms, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, lights, lights_n, light_depth, jitter)
+            }
+            return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
+        }
+        let n_b = at.xyz
+        let max_dp2 = max(dot(dpx, dpx), dot(dpy, dpy))
+        if (abs(dhx) + abs(dhy) > 1.0e-7) && max_dp2 < 25.0 * fp_in * fp_in {
+            let r1 = cross(dpy, n_b)
+            let r2 = cross(n_b, dpx)
+            let det = dot(dpx, r1)
+            if abs(det) > 1.0e-12 {
+                let sg = (r1 * dhx + r2 * dhy) / det
+                let sg2 = dot(sg, sg)
+                if sg2 > 1.0e-12 && sg2 < 1.0e8 {
+                    // Band-limit screen-space quad derivatives so sub-pixel wood pores and leather
+                    // pebbles add crisp tactile relief without 45-degree quad-aliasing spikes.
+                    m_tilt += pack_tilt(n_b, sg * 0.35)
+                }
+            }
+        }
+    } else {
+        if at.w <= 0.0 {
+            var behind = sky_along(spec0, spec1, spec2, diff, smp, d)
+            let c = cos(star.size)
+            if dot(d, star.way) >= c {
+                behind += star.light / (TAU * max(1.0 - c, 1.0e-9))
+            }
+            if D::ACTIVE {
+                behind = through_medium(medium, med_sun, ms, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, lights, lights_n, light_depth, jitter)
+            }
+            return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
+        }
         let n = at.xyz
         if given && (!two || which.load(x, y) != 0) {
-            let bm = shade_n.load(x, y)
-            h_bump = bm.x
-            m_tilt = bm.yz
+            m_tilt = shade_n.load(x, y).yz
             s = given_at(stuff_a, stuff_b, stuff_c, x, y)
         } else {
             let f0 = w.within(p_raw)
             if given && f0 > 0.75 * fp {
-                let bm = shade_n.load(x, y)
-                h_bump = bm.x
-                m_tilt = bm.yz
+                m_tilt = shade_n.load(x, y).yz
                 s = given_at(stuff_a, stuff_b, stuff_c, x, y)
             } else {
                 var pm = p_raw
@@ -853,7 +940,6 @@ fn lit<M: Field<Substance>, D: Medium>(
                     }
                 }
                 s = w.made_of(pm)
-                h_bump = s.bump
                 if s.micro > 0.01 {
                     m_tilt = pack_tilt(n, micro_grad(pm, s.micro, fp))
                     let m_var = micro_rough_var(s.micro, fp)
@@ -864,47 +950,19 @@ fn lit<M: Field<Substance>, D: Medium>(
             }
         }
     }
-    let dpx = dpdx(p_raw)
-    let dpy = dpdy(p_raw)
-    let dhx = dpdx(h_bump)
-    let dhy = dpdy(h_bump)
-    // (The medium's light along the ray, before what is behind it: `through_medium`.)
-    let jitter = fract(52.9829189 * fract(0.06711056 * pixel.position.x + 0.00583715 * pixel.position.y))
-    if at.w <= 0.0 {
-        var behind = sky_along(spec0, spec1, spec2, diff, smp, d)
-        let c = cos(star.size)
-        if dot(d, star.way) >= c {
-            behind += star.light / (TAU * max(1.0 - c, 1.0e-9))
-        }
-        if D::ACTIVE {
-            behind = through_medium(medium, med_sun, ms, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, lights, lights_n, light_depth, jitter)
-        }
-        return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
-    }
     let n = at.xyz
     let p = p_raw
     let to = -d
-    var tilt = m_tilt
-    let max_dp2 = max(dot(dpx, dpx), dot(dpy, dpy))
-    if (abs(dhx) + abs(dhy) > 1.0e-7) && max_dp2 < 25.0 * fp_in * fp_in {
-        let r1 = cross(dpy, n)
-        let r2 = cross(n, dpx)
-        let det = dot(dpx, r1)
-        if abs(det) > 1.0e-12 {
-            let sg = (r1 * dhx + r2 * dhy) / det
-            let sg2 = dot(sg, sg)
-            if sg2 > 1.0e-12 && sg2 < 1.0e8 {
-                tilt += pack_tilt(n, sg)
-            }
-        }
-    }
-    let ns = if dot(tilt, tilt) > 1.0e-8 { apply_tilt(n, tilt, to) } else { n }
+    let ns = if dot(m_tilt, m_tilt) > 1.0e-8 { apply_tilt(n, m_tilt, to) } else { n }
     // (And, `two`, the sun as another way's rays toward it saw it too: the less of the two.)
     let seen = sun_seen(sun.load(x, y), n, star.way)
     let vis = if two { sun_seen(min_sun(sun.load(x, y), also.load(x, y)), n, star.way) } else { seen }
-    var e = s.given_off()
-    e += s.scatters(ns, star.way, to) * star.light * (max(dot(ns, star.way), 0.0) * vis.vis())
-    if s.subsurface > 1.0e-4 {
+    var e = if s.transmission > 0.01 { vec3(0.0) } else { s.given_off() }
+    let sun_w = max(dot(ns, star.way), 0.0) * vis.vis()
+    if sun_w > 1.0e-5 {
+        e += s.scatters(ns, star.way, to) * (star.light * sun_w)
+    }
+    if s.subsurface > 0.03 {
         // Approximate sun subsurface wrap and backlit glow (0.04 m nominal optical path when
         // shadowed from behind, 0.015 m across sunlit terminator).
         let sun_thick = if vis.vis() > 0.5 { 0.015 } else { 0.06 }
@@ -919,12 +977,20 @@ fn lit<M: Field<Substance>, D: Medium>(
     // `march::probes`.) Only fetch specular/clearcoat sky maps when the substance actually uses them.
     let refl = ns * (2.0 * dot(ns, to)) - to
     let sky_irr = sky_irradiance(diff, smp, ns)
-    let sky_gl = if s.spec_weight() > 1.0e-5 { sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness) } else { vec3(0.0) }
+    let sky_gl = if s.spec_weight() > 1.0e-5 {
+        if s.roughness >= 0.78 && s.metallic < 0.01 {
+            sky_irr * (1.0 / PI)
+        } else {
+            sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness)
+        }
+    } else {
+        vec3(0.0)
+    }
     let sky_sh = if s.coat > 1.0e-4 { sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04) } else { vec3(0.0) }
     let (irr, glossy, sharp) = probed_round(probes_read(probes, p, ns), ns, refl, sky_irr, sky_gl, sky_sh)
     var ao = 1.0
     if probes.on != 0 {
-        let a_tap = raw_ao.load(min(x / 2, raw_ao.width() - 1), min(y / 2, raw_ao.height() - 1))
+        let a_tap = raw_ao.sample_level(smp, pixel.position.xy / max(v.size, vec2(1.0)), 0.0)
         if a_tap.y > 0.0 && abs(a_tap.y - at.w) < 0.18 * max(at.w, 0.15) {
             ao = a_tap.x
         }
@@ -1164,10 +1230,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
         bg_rad = vec3(sky_r, sky_g, sky_b)
     }
 
-    // 4. Physical Beer-Lambert optical absorption through glass thickness `thick`.
+    // 4. Physical Beer-Lambert optical absorption and Kirchhoff volumetric thermal emission
+    // (`1 - exp(-kappa * thick)`) through glass thickness `thick`: thick molten cores glow bright
+    // while thin grazing edges remain transparent and refractive.
     let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
     let absorb = exp(-sigma_a * thick)
-    var total = base.xyz + bg_rad * (absorb * ((1.0 - f_in) * trans * tir_boost))
+    let vol_emit = 1.0 - exp(-thick * 14.0)
+    var total = base.xyz + s.given_off() * vol_emit + bg_rad * (absorb * ((1.0 - f_in) * trans * tir_boost))
     if D::ACTIVE {
         let jitter = fract(52.9829189 * fract(0.06711056 * pixel.position.x + 0.00583715 * pixel.position.y))
         total = through_medium(medium, med_sun, ms, v.at, d, at.w, total, star, around[0].xyz, lights, lights_n, light_depth, jitter)
@@ -1447,6 +1516,7 @@ pub struct MarchSight {
     reflect: ReflectAo,
     pub post: Post,
     transmissive: bool,
+    bumped: bool,
     /// Each pixel's ray's state, by turns in one and the other, the eye's and then the sun's.
     state_a: Texture<Rgba32Float>,
     state_b: Texture<Rgba32Float>,
@@ -1531,6 +1601,7 @@ pub fn march_sight() -> MarchSight {
         reflect: reflect_ao(),
         post: post(),
         transmissive: false,
+        bumped: false,
         state_a: texture(width: 1, height: 1),
         state_b: texture(width: 1, height: 1),
         sun_a: texture(width: 1, height: 1),
@@ -1664,6 +1735,12 @@ impl MarchSight {
     /// runs only when glass, water, or crystal is present.
     pub fn set_transmissive(mut self, has: bool) {
         self.transmissive = has
+    }
+
+    /// Tells the marcher whether the stored world has any bump-mapped kinds so `lit` skips
+    /// screen-space bump derivatives on scenes with zero bump relief.
+    pub fn set_bump(mut self, has: bool) {
+        self.bumped = has
     }
 
 
@@ -2077,18 +2154,31 @@ impl MarchSight {
             self.reflect.trace_ao(v, self.drawn.place, width, height)
         }
         label("march_light")
+        let do_bump = if self.stuff_given && !self.two_suns {
+            self.bumped
+        } else {
+            self.bumped || world.field().field_facts().may_bump
+        }
         let lp = begin_pass(mut self.hdr, keep: false)
         if sun_last_a {
             for k in 0..band_count(lb, height) {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao), vertices: 3)
+                        if do_bump {
+                            draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: true), vertices: 3)
+                        } else {
+                            draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: false), vertices: 3)
+                        }
+                    } else if do_bump {
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: true), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: false), vertices: 3)
                     }
+                } else if do_bump {
+                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: true), vertices: 3)
                 } else {
-                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: false), vertices: 3)
                 }
             }
         } else {
@@ -2096,12 +2186,20 @@ impl MarchSight {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao), vertices: 3)
+                        if do_bump {
+                            draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: true), vertices: 3)
+                        } else {
+                            draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: false), vertices: 3)
+                        }
+                    } else if do_bump {
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: true), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: false), vertices: 3)
                     }
+                } else if do_bump {
+                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: true), vertices: 3)
                 } else {
-                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf, raw_ao: self.reflect.raw_ao, has_bump: false), vertices: 3)
                 }
             }
         }

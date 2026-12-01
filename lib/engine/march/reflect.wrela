@@ -1,7 +1,6 @@
 // Half-resolution screen-space horizon contact ambient occlusion (Jimenez et al., "Practical
-// Real-Time Strategies for Accurate Indirect Occlusion", SIGGRAPH 2016) and hybrid glossy
-// reflections (screen-space ray march + 3D SDF cone fallback on mirror/wet surfaces; S. Aaltonen,
-// GDC 2018).
+// Real-Time Strategies for Accurate Indirect Occlusion", SIGGRAPH 2016) and screen-space glossy
+// reflections (exponential ray march with binary refinement and sub-pixel joint-bilateral upsample).
 //
 // `contact_ao_trace` uses exact hit positions and normals from `place` (zero octree/SDF queries,
 // 100% consistent between stored samples and analytical field reference) and runs before `lit` so
@@ -197,21 +196,34 @@ fn reflect_trace<W: Field<Substance>, O: Field<Substance>>(
         let t_eye = length(q - v.at)
         let thick = max(0.16, step_len * 1.45)
         if buf.w > 0.0 && t_eye > buf.w + 0.01 && t_eye < buf.w + thick {
-            let mid = 0.5 * (t_prev + t_cur)
-            let qm = start + refl * mid
-            let spm = v.pixel_of(qm)
+            var t_lo = t_prev
+            var t_hi = t_cur
             var best_sp = sp
-            if spm.x >= 1.0 && spm.y >= 1.0 && spm.x < v.size.x - 1.0 && spm.y < v.size.y - 1.0 {
-                let bm_w = place.load(u32(spm.x), u32(spm.y)).w
-                if bm_w > 0.0 && length(qm - v.at) > bm_w {
-                    best_sp = spm
+            for _b in 0..3 {
+                let mid = 0.5 * (t_lo + t_hi)
+                let qm = start + refl * mid
+                let spm = v.pixel_of(qm)
+                if spm.x >= 1.0 && spm.y >= 1.0 && spm.x < v.size.x - 1.0 && spm.y < v.size.y - 1.0 {
+                    let bm_w = place.load(u32(spm.x), u32(spm.y)).w
+                    let mid_eye = length(qm - v.at)
+                    if bm_w > 0.0 && mid_eye > bm_w + 0.01 && mid_eye < bm_w + thick {
+                        t_hi = mid
+                        best_sp = spm
+                    } else {
+                        t_lo = mid
+                    }
+                } else {
+                    break
                 }
             }
             let ex = min(best_sp.x, v.size.x - 1.0 - best_sp.x) / max(v.size.x * 0.08, 1.0)
             let ey = min(best_sp.y, v.size.y - 1.0 - best_sp.y) / max(v.size.y * 0.08, 1.0)
             let edge_fade = clamp(min(ex, ey), 0.0, 1.0)
-            let sample_c = hdr.load(u32(best_sp.x), u32(best_sp.y)).xyz
-            hit_col = min(max(sample_c, vec3(0.0)), vec3(60.0))
+            let sample_c = max(hdr.sample_level(smp, best_sp / max(v.size, vec2(1.0)), 0.0).xyz, vec3(0.0))
+            // Smooth firefly roll-off for half-res SSR so extreme 60,000-radiance lightning arcs
+            // reflect cleanly without 2x2 square pixel spikes.
+            let peak = max(sample_c.x, max(sample_c.y, sample_c.z))
+            hit_col = sample_c * (36.0 / (36.0 + peak))
             hit_alpha = edge_fade * clamp(1.0 - (eff_rough - 0.12) / 0.36, 0.2, 1.0)
             ssr_hit = true
             break
@@ -221,31 +233,6 @@ fn reflect_trace<W: Field<Substance>, O: Field<Substance>>(
         step_len *= 1.42
         if t_cur > 18.0 {
             break
-        }
-    }
-
-    // 2. Coarse 3D SDF cone fallback for off-screen architecture on mirror/wet surfaces only.
-    if !ssr_hit && refl.y < 0.20 && (eff_rough < 0.18 || s.coat > 0.30) {
-        var tr: f32 = 0.15
-        var hit3d = false
-        for _k in 0..6 {
-            let dv = if two { occ.distance(start + refl * tr) } else { w.distance(start + refl * tr) }
-            if dv < max(0.02, 0.025 * tr) {
-                hit3d = true
-                break
-            }
-            tr += max(dv, 0.12)
-            if tr > 16.0 {
-                break
-            }
-        }
-        if hit3d {
-            let ph = start + refl * tr
-            let sh = if two { occ.channels(ph) } else { w.channels(ph) }
-            let nh = vec3(0.0, 1.0, 0.0)
-            let ch = sh.given_off() + sh.albedo * ((star.light * (max(dot(nh, star.way), 0.0) * 0.35) + sky_irradiance(diff, smp, nh)) * ONE_OVER_PI)
-            hit_col = min(max(ch, vec3(0.0)), vec3(60.0))
-            hit_alpha = 0.55 * clamp(1.0 - (eff_rough - 0.10) / 0.25, 0.15, 1.0)
         }
     }
 
@@ -368,9 +355,11 @@ fn reflect_apply<W: Field<Substance>>(
     let base_w = ((f0 * e.x + vec3(e.y)) + f_ms_col * (1.0 - ev)) * sw
     let coat_w = if s.coat > 1.0e-4 { fresnel_schlick(vec3(0.04), ndv).x * clamp(s.coat, 0.0, 1.0) } else { 0.0 }
     let under = (1.0 - coat_w) * (1.0 - coat_w)
-    let old_spec = (old_glossy * base_w * under + old_sharp * coat_w) * ao_eff
-    let new_spec = r_avg.xyz * (base_w * under + vec3(coat_w))
-    let col = max(base.xyz + (new_spec - old_spec) * r_avg.w, vec3(0.0))
+    let base_alpha = r_avg.w * clamp(1.0 - (r - 0.08) / 0.34, 0.0, 1.0)
+    let coat_alpha = r_avg.w
+    let delta_base = (r_avg.xyz - old_glossy * ao_eff) * (base_w * under * base_alpha)
+    let delta_coat = (r_avg.xyz - old_sharp * ao_eff) * (coat_w * coat_alpha)
+    let col = max(base.xyz + delta_base + delta_coat, vec3(0.0))
     vec4(min(col, vec3(60000.0)), base.w)
 }
 

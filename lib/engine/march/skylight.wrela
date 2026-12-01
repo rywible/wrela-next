@@ -213,11 +213,16 @@ fn sky_key<S: Sky>(sky: S) -> u64 {
     h.finish()
 }
 
+/// Reads an octahedral map of resolution `side` at precomputed octahedral UV `e` in `[0, 1]^2`.
+fn sample_octa_e(tex: Texture<Rgba16Float>, s: Sampler, e: vec2, side: u32) -> vec3 {
+    let fside = f32(side)
+    tex.sample_level(s, (e * (fside - 1.0) + vec2(0.5)) / fside, 0.0).xyz
+}
+
 /// Reads an octahedral map of resolution `side` at direction `d`.
 fn sample_octa(tex: Texture<Rgba16Float>, s: Sampler, d: vec3, side: u32) -> vec3 {
     let e = octa(sky_frame(d)) * 0.5 + vec2(0.5)
-    let fside = f32(side)
-    tex.sample_level(s, (e * (fside - 1.0) + vec2(0.5)) / fside, 0.0).xyz
+    sample_octa_e(tex, s, e, side)
 }
 
 /// Reads the cached sky dome (`spec0`) plus crisp analytic sun disc for `sky_fs` (1 texture tap,
@@ -248,20 +253,24 @@ pub fn sky_specular(
     roughness: f32,
 ) -> vec3 {
     let r = clamp(roughness, 0.0, 1.0)
+    let e = octa(sky_frame(refl)) * 0.5 + vec2(0.5)
     if r <= SPEC1_ROUGH {
         let t = clamp((r - SPEC0_ROUGH) / (SPEC1_ROUGH - SPEC0_ROUGH), 0.0, 1.0)
-        let a = sample_octa(spec0, s, refl, SPEC0_SIDE)
-        let b = sample_octa(spec1, s, refl, SPEC1_SIDE)
+        let a = sample_octa_e(spec0, s, e, SPEC0_SIDE)
+        let b = sample_octa_e(spec1, s, e, SPEC1_SIDE)
         return mix(a, b, vec3(t))
     }
     if r <= SPEC2_ROUGH {
         let t = (r - SPEC1_ROUGH) / (SPEC2_ROUGH - SPEC1_ROUGH)
-        let a = sample_octa(spec1, s, refl, SPEC1_SIDE)
-        let b = sample_octa(spec2, s, refl, SPEC2_SIDE)
+        let a = sample_octa_e(spec1, s, e, SPEC1_SIDE)
+        let b = sample_octa_e(spec2, s, e, SPEC2_SIDE)
         return mix(a, b, vec3(t))
     }
+    if r >= 0.99 {
+        return sample_octa_e(diff, s, e, IRRADIANCE_SIDE) * ONE_OVER_PI
+    }
     let t = (r - SPEC2_ROUGH) / (1.0 - SPEC2_ROUGH)
-    let a = sample_octa(spec2, s, refl, SPEC2_SIDE)
-    let b = sample_octa(diff, s, refl, IRRADIANCE_SIDE) * ONE_OVER_PI
+    let a = sample_octa_e(spec2, s, e, SPEC2_SIDE)
+    let b = sample_octa_e(diff, s, e, IRRADIANCE_SIDE) * ONE_OVER_PI
     mix(a, b, vec3(t))
 }
