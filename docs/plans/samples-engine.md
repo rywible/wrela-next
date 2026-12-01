@@ -1,9 +1,8 @@
 # Plan: the samples engine
 
-Status: the owner directs this plan. The work stopped on 2026-11-30 at the owner's request
-(section 13 says where, and what is left). Phases 1, 3, 4, 6, 7, 8, 9 and 11 are done. Phases 2,
-5 and 10 are built, with items open. Each item of phase 12 is done, with items open. Each
-section lists its open items. Five targets of section 2 do not hold yet (section 13).
+Status: the owner directs this plan. Phases 1, 3, 4, 5, 6, 7, 8, 9 and 11 are done. Phases 2
+and 10 are built, with items open. Each item of phase 12 is done, with items open. Each section
+lists its open items. Four targets of section 2 do not hold yet (section 13).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -243,46 +242,12 @@ Done on 2026-11-30.
 
 ### Phase 5: the time and the lateness of the still scenes
 
-Goal: the still scenes are inside the budget of section 2, and late detail is short.
-
-Do these steps in the order of the measured cost. Stop when the targets hold.
-
-1. Measure each pass on the tour.
-2. Ask for bricks before the eye needs them: one level finer than the pixel asks, where the
-   eye moves toward a surface.
-3. Set the bricks of each frame from the time that the frame has left, not from a fixed number.
-4. Decrease the cost of the boxes. Examine the boxes that a pixel marches and does not keep.
-5. Decrease the cost of the rays to the sun. Examine the steps of a ray near its own surface.
-6. Make sure that no box of the store's space is baked two times.
-7. Make a run of the store the same each time. The bricks that it bakes differ between two
-   runs of one build, because two asks that meet in the list are kept by the order of their
-   writes. The judge's numbers differ with them, and the gate gives each mark room for it.
-
-Done when, on the M4 at 1280 x 832, on each still scene:
-
-| Check | Target |
-| --- | --- |
-| The eye's rays, the rays to the sun and the light at the surface | 13 ms or less together |
-| The bake, on the tour | 4 ms or less |
-| The longest late run, on the tour | 10 frames or less |
-| The judge | The targets of section 2 |
-
-Built on 2026-11-30. The eye's rays, the rays to the sun and the light at the surface take 3.6 to
-10.7 ms together on the still scenes. The marcher marches no pixel of a still scene: every
-surface of the store's matter is in a box or a plane node. A pixel asks a voxel of a pixel
-(`march::sight::BIAS`). The boxes give the light each pixel's substance. A ray toward the sun
-keeps the last frame's answer where its surface was seen then and nothing has moved, and an
-instance's cells keep their clearance toward the sun. The store bakes 3,072 bricks a frame. The
-bake takes 3.9 ms a frame on the tour (its median, in the gate).
-
-These do not yet hold:
-
-- The longest late run on the tour is 14 frames against 10. Asking for the level a pixel asks
-  at once made the boxes cost 11.7 ms where 6.8 (a coarse brick's parts are left out only where
-  bricks a level finer answer them), and asking a level ahead where the eye comes toward a
-  surface flooded the store's queue (63 frames).
-- The colours of the book's view are 17.4% apart against 9.5%: the oak's grain is finer than the
-  substances' samples. Phase 8 runs the finish as code at a hit.
+Done on 2026-12-01. The eye's rays, the rays to the sun and the light at the surface take 3.6 to
+10.7 ms together on the still scenes. A pixel asks each brick from a level finer than what is
+there to the one it asks at once, ranked by how coarse its point is read without it (`rank_of`),
+and the take serves the highest ranks first (`store_cut`). The longest late run on the tour is 7
+frames against 10, the bake takes 3.8 ms a frame on the median against 4, and no brick is
+refused.
 
 ### Phase 6: bodies
 
@@ -567,35 +532,22 @@ steps of the gate change with the state of the machine: after long runs on the G
 measured the tour's span from 24.5 to 29.5 ms and the crowd of 256 creatures from 31.8 to 34.8 ms.
 Compare HEAD and a change back to back, in turn, before you trust one slow run.
 
-### Work in progress
-
-- Phase 5, the late run: a change to the store is on the branch `samples-engine-late-run-wip`
-  (`d28541d`). It asks each brick from a level finer than the brick that is there to the level
-  that the pixel asks, all at once. It ranks each ask by how coarse its point is read without
-  the brick (`rank_of`). The take serves the highest rank first (`store_cut`). The change is not
-  built, not measured and not judged. Build it, measure the tour, and keep it only if the late
-  run, the bake and the boxes hold their targets.
-
 ### Targets of section 2 that do not hold
 
-1. The longest late run on the tour is 14 frames. The target is 10 frames or less (phase 5).
-   Two methods failed before: a pixel that asks its level at once made the boxes cost 11.7 ms
-   where 6.8 ms, and an ask a level ahead along the eye's movement flooded the queue (63
-   frames). The branch above is the third method.
-2. The colours of SCENE 13 `VIEW` 6 and 7 (a second table, turned and moving) are 5.14% and
-   5.27% more than 8/255 apart. The target after phase 8 is 4% or less (phase 8). The moving
+1. The colours of SCENE 13 `VIEW` 6 and 7 (a second table, turned and moving) are 5.13% and
+   5.26% more than 8/255 apart. The target after phase 8 is 4% or less (phase 8). The moving
    table's finish is made again each frame, and the turned table's grain is the finest that the
    view holds.
-3. The rays to the sun and to the lights in the crowd of 256 creatures (SCENE 11) take about
+2. The rays to the sun and to the lights in the crowd of 256 creatures (SCENE 11) take about
    11 ms in the store and 11 ms in the marcher at 2560 x 1664. The budget is 4.5 ms. The frame
    is 31 to 34 ms against 33.3 ms, so the gate's "holds a frame" step for this scene fails on a
    slow run (HEAD too). Many rays toward the sun run out of the store's steps (`SUN_STEPS`) or
    its list of things in a cell (`SUN_MOST`) and the marcher carries them through the store's
    samples.
-4. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
+3. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
    of pixels more than 8/255 apart. The reference's own noise is 20.69% (phase 10). A light is a
    ball at its middle, which is not true near a large hot thing.
-5. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
+4. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
    over the weight of a pipeline (phase 10). So no judge of light holds those scenes.
 
 ### Other items that are open

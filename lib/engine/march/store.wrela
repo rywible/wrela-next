@@ -27,11 +27,12 @@
 //   seen    each pixel's surface in a samples cell says the level its pixel asks there and the
 //           finest brick there is of it: that brick is marked used this frame, how many levels
 //           it is coarser than asked is counted (the lateness), and where a finer one is asked
-//           the brick one level finer than what is there is asked for (so the coarse levels come
-//           first).
-//   take    each brick asked for takes a slot: the next round the atlas whose brick was not
-//           used for `KEEP` frames (so the store is its set size and no more), up to `JOBS` a
-//           frame. A frame's bricks are listed by kind (`store_sorted`), and each kind's are
+//           each brick from a level finer than what is there to the one asked is asked for,
+//           ranked by how coarse its point is read without it (`rank_of`: a coarser brick
+//           before a finer).
+//   take    the bricks asked for, the highest ranked first (`store_cut`), each take a slot: the
+//           next round the atlas whose brick was not used for `KEEP` frames (so the store is its
+//           set size and no more), up to `most` a frame. A frame's bricks are listed by kind (`store_sorted`), and each kind's are
 //           baked by its own field's kernels, in runs sized by that field's work (`store_runs`).
 //   bake    the taken bricks' samples are asked of their kind's field, into their slots.
 //
@@ -41,7 +42,7 @@
 // Three rules keep it simple. A brick is a pure function of its level and its place: it is
 // baked whole and never changed. A brick that is not there is read from the next coarser that
 // is, down to the coarsest, which is always there: late detail is soft, never absent. And one
-// queue fills it, a level finer than what is there at a time.
+// queue fills it, the most late first and a coarser brick before a finer.
 //
 // The index's entry is two words: a key's first word and 1 (0: none), then its depth in the
 // high 13 bits and its slot in the low 19. A key is a brick's level and its place in bricks from
@@ -107,10 +108,16 @@ const FIRST_MOST: u32 = 512
 /// where a ray toward the sun starts to read a cell's bricks (`sun_bricks`).
 const SUB_LEVEL: u32 = LEVELS - 3
 /// The words of a brick asked for (its key's first word and 1, its depth, a check of the two,
-/// and how many levels coarser than asked what is there now is: the most late are taken first)
-/// and of a job (the same two, its slot, and the key that was in the slot: 0 for none).
+/// and its rank, `rank_of`: the highest are taken first) and of a job (the same two, its slot,
+/// and the key that was in the slot: 0 for none).
 const ASK_WORDS: u32 = 4
 const JOB_WORDS: u32 = 5
+/// The ranks of a brick asked for (`rank_of`), and how many a level of lateness spans: a brick
+/// no eye waits for (a ray toward the sun's, a coarser brick to blend with) is rank 0; one an
+/// eye's point is read without by `u` levels coarser than its pixel asks is ranked by `u`, in
+/// steps of `RANK_STEPS` a level, the last rank all of `RANKS - 2` steps and more.
+const RANKS: u32 = 64
+const RANK_STEPS: f32 = 16.0
 /// The share of the GPU's step one dispatch of a bake may be.
 const RUN_SHARE: f32 = 0.25
 
@@ -219,9 +226,17 @@ fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
     found_key(index, mask, key_word(k, c), c.z)
 }
 
-/// Asks for the brick of level `k` at `c`, what is there now `late` levels coarser than asked.
-fn ask(asks: mut Atomics<u32>, k: u32, c: vec3u, late: u32) {
-    ask_key(mut asks, key_word(k, c), c.z, late)
+/// Asks for the brick of level `k` at `c`, of rank `rank` (`rank_of`).
+fn ask(asks: mut Atomics<u32>, k: u32, c: vec3u, rank: u32) {
+    ask_key(mut asks, key_word(k, c), c.z, rank)
+}
+
+/// The rank of a brick an eye's point would be read without by `late` levels coarser than its
+/// pixel asks (`RANKS`, a fraction of a level): the later, the higher. Of two points read a level
+/// coarse, the one whose pixel asks nearest the next level finer is about to be read two levels
+/// coarse as the eye comes nearer, and its brick is taken first.
+fn rank_of(late: f32) -> u32 {
+    1 + min(u32(max(late, 0.0) * RANK_STEPS), RANKS - 2)
 }
 
 /// Asks for a brick a ray toward the sun would read (key `key`, depth `z`), where no other ask
@@ -238,30 +253,32 @@ fn ask_spare(asks: mut Atomics<u32>, key: u32, z: u32) {
     }
 }
 
-/// Asks for the brick of key `key` and depth `z`, `late` levels coarser than asked being there
-/// now: where another ask holds its place in the list, the later of the two (the lateness kept
-/// at the place first, so another no later does not overwrite it).
-fn ask_key(asks: mut Atomics<u32>, key: u32, z: u32, late: u32) {
+/// Asks for the brick of key `key` and depth `z`, of rank `rank` (`rank_of`): where another ask
+/// holds its place in the list, the higher of the two (the rank kept at the place first, so
+/// another no higher does not overwrite it).
+fn ask_key(asks: mut Atomics<u32>, key: u32, z: u32, rank: u32) {
     let w = key + 1
     let i = bucket_of(w, z, ASKS - 1) * ASK_WORDS
-    if asks.load(i) != 0 && asks.max(i + 3, late) >= late {
-        // (An ask as late, or later, holds the place: this one, or one more needed.)
+    if asks.load(i) != 0 && asks.max(i + 3, rank) >= rank {
+        // (An ask as high, or higher, holds the place: this one, or one more needed.)
         return
     }
-    asks.store(i + 3, late)
+    asks.store(i + 3, rank)
     asks.store(i, w)
     asks.store(i + 1, z)
     asks.store(i + 2, checked(w, z))
 }
 
-/// What a point `p` of a seen surface in a samples cell does, its pixel asking level `want`: the
-/// finest brick there no finer than asked is marked used (a coarsest brick stays `PINNED`); where
-/// that is coarser than asked, the brick asked for is (the later, the sooner: `store_queue`); where it is the one asked
-/// and levels are blended, the next coarser is marked, or asked for. How many levels coarser than
-/// asked the brick is (`LEVELS` less `want` for none).
+/// What a point `p` of a seen surface in a samples cell does, its pixel asking level `l` (a
+/// fraction of a level; the level asked, `want`, its floor): the finest brick there no finer than
+/// asked is marked used (a coarsest brick stays `PINNED`); where that is coarser than asked, each
+/// brick from a level finer than it to the one asked is asked for at once, ranked by how coarse
+/// the point is read without it (`rank_of`: a coarser before a finer, the later the sooner,
+/// `store_queue`); where it is the one asked and levels are blended, the next coarser is marked,
+/// or asked for. How many levels coarser than asked the brick is (`LEVELS` less `want` for none).
 fn seen_at(
     p: vec3,
-    want: u32,
+    l: f32,
     blend: u32,
     origin: vec3,
     fine: f32,
@@ -271,6 +288,8 @@ fn seen_at(
     used: mut Atomics<u32>,
     asks: mut Atomics<u32>,
 ) -> u32 {
+    let lc = clamp(l, 0.0, f32(LEVELS - 1))
+    let want = u32(floor(lc))
     var first = LEVELS
     var slot = NO_SLOT
     for step in 0..LEVELS {
@@ -287,7 +306,12 @@ fn seen_at(
         let _ = used.max(slot, frame)
     }
     if first > want {
-        ask(mut asks, first - 1, brick_at(p, origin, fine, first - 1), first - want)
+        for step in 0..LEVELS {
+            let k = want + step
+            if k < first {
+                ask(mut asks, k, brick_at(p, origin, fine, k), rank_of(f32(k + 1) - lc))
+            }
+        }
     } else if blend != 0 && want + 1 < LEVELS {
         let c2 = brick_at(p, origin, fine, want + 1)
         let s2 = found_in(index, mask, want + 1, c2)
@@ -365,15 +389,15 @@ fn store_seen(
             if pl.holds(q) {
                 if in_samples(trees, cells, pl, q) {
                     held = true
-                    late = max(late, seen_at(q, want, blend, origin, fine, mask, frame, index, mut used, mut asks))
+                    late = max(late, seen_at(q, l, blend, origin, fine, mask, frame, index, mut used, mut asks))
                     // (A part of a body is read by its partners `PARTNER_LEVELS` coarser.)
                     if joined_of(places, i).1 > 0.0 {
-                        let _ = seen_at(q, min(want + PARTNER_LEVELS, LEVELS - 1), 0, origin, fine, mask, frame, index, mut used, mut asks)
+                        let _ = seen_at(q, l + f32(PARTNER_LEVELS), 0, origin, fine, mask, frame, index, mut used, mut asks)
                     }
                 }
                 let qb = pl.to_store(before)
                 if in_samples(trees, cells, pl, qb) {
-                    let _ = seen_at(qb, want, blend, origin, fine, mask, frame, index, mut used, mut asks)
+                    let _ = seen_at(qb, l, blend, origin, fine, mask, frame, index, mut used, mut asks)
                 }
                 let u = (q - origin) / side
                 let w = u - floor(u)
@@ -383,7 +407,7 @@ fn store_seen(
                     let wa = if a == 0 { w.x } else if a == 1 { w.y } else { w.z }
                     let qn = if wa < m { q - e * reach } else { q + e * reach }
                     if (wa < m || wa > 1.0 - m) && in_samples(trees, cells, pl, qn) {
-                        let _ = seen_at(qn, want, blend, origin, fine, mask, frame, index, mut used, mut asks)
+                        let _ = seen_at(qn, l, blend, origin, fine, mask, frame, index, mut used, mut asks)
                     }
                 }
             }
@@ -406,7 +430,7 @@ const GRAZED: u32 = 8
 /// for from this surface's depth on, a brick at a time for `GRAZED` bricks (at a grazing angle
 /// a pixel spans many voxels of a face, and the edge is as far behind the surface seen), through
 /// the first instance that holds the ray, as a seen surface is (`seen_at`: what is there is
-/// marked used, and the brick a level finer than it asked for).
+/// marked used, and the bricks finer than it to the one asked, asked for).
 @compute(8, 8)
 fn store_outline(
     v: View,
@@ -453,7 +477,7 @@ fn store_outline(
                         if o.w <= 0.0 || tn < o.w {
                             let q = pl.to_store(v.at + dn * tn)
                             if pl.holds(q) && in_samples(trees, cells, pl, q) {
-                                let _ = seen_at(q, want, 0, origin, fine, mask, frame, index, mut used, mut asks)
+                                let _ = seen_at(q, l, 0, origin, fine, mask, frame, index, mut used, mut asks)
                             }
                         }
                     }
@@ -520,13 +544,10 @@ fn first_holder(grid: NearGrid, near: [u32], places: [u32], p: vec3) -> u32 {
     holders_in(grid, near, places, p).0.x
 }
 
-/// Each brick asked for takes a job (`id.x` its place among those asked for), `most` a frame:
-/// its key into the job's first two words (its slot is `store_take`'s to say). In turns: `turn`
-/// 0 takes those whose place an eye sees now more than a level coarser than asked, 1 those a
-/// level coarser, 2 those no eye waits for (a ray toward the sun's), so what is most late is
-/// baked first.
+/// Each brick asked for counted under its rank (`id.x` its place among those asked for; `ranks`,
+/// `RANKS` of them), for `store_cut`.
 @compute(64)
-fn store_queue(most: u32, turn: u32, asks: [u32], jobs: mut Atomics<u32>, state: mut Atomics<u32>, counts: mut Atomics<u32>, id: GlobalId) {
+fn store_ranked(asks: [u32], ranks: mut Atomics<u32>, id: GlobalId) {
     if id.x >= ASKS {
         return
     }
@@ -536,10 +557,60 @@ fn store_queue(most: u32, turn: u32, asks: [u32], jobs: mut Atomics<u32>, state:
     if w == 0 || asks[i + 2] != checked(w, z) {
         return
     }
-    if 2 - min(asks[i + 3], 2) != turn {
+    let _ = ranks.add(i: min(asks[i + 3], RANKS - 1), value: 1)
+}
+
+/// The rank a frame's jobs are cut at (into `ranks`' last word): the highest whose bricks asked
+/// for, with all those ranked above it, are more than the jobs left of `most` (those queued
+/// already, `state`'s second word: a kind's coarsest bricks); 0 where all are taken.
+@compute(64)
+fn store_cut(most: u32, state: [u32], ranks: mut Atomics<u32>, id: GlobalId) {
+    if id.x != 0 {
+        return
+    }
+    let room = most - min(state[1], most)
+    var above: u32 = 0
+    var cut: u32 = 0
+    var found = false
+    for s in 0..RANKS {
+        let r = RANKS - 1 - s
+        if !found {
+            above += ranks.load(r)
+            if above > room {
+                cut = r
+                found = true
+            }
+        }
+    }
+    ranks.store(RANKS, cut)
+}
+
+/// Each brick asked for takes a job (`id.x` its place among those asked for), `most` a frame:
+/// its key into the job's first two words (its slot is `store_take`'s to say). The highest
+/// ranks first (`rank_of`), so what is most late is baked first: in turns, `turn` 0 takes
+/// those ranked above the frame's cut (`store_cut`: all of them are taken), 1 those at it, as
+/// many as are left, and leaves those below.
+@compute(64)
+fn store_queue(most: u32, turn: u32, asks: [u32], ranks: [u32], jobs: mut Atomics<u32>, state: mut Atomics<u32>, counts: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= ASKS {
+        return
+    }
+    let i = id.x * ASK_WORDS
+    let w = asks[i]
+    let z = asks[i + 1]
+    if w == 0 || asks[i + 2] != checked(w, z) {
+        return
+    }
+    let r = min(asks[i + 3], RANKS - 1)
+    let cut = ranks[RANKS]
+    if (turn == 0) != (r > cut) {
         return
     }
     counts.add(i: C_ASKED, value: 1)
+    if r < cut {
+        let _ = counts.add(i: C_OVER, value: 1)
+        return
+    }
     let j = state.add(i: 1, value: 1)
     if j >= most {
         let _ = counts.add(i: C_OVER, value: 1)
@@ -3004,6 +3075,8 @@ pub struct Store {
     asks: GpuBuffer<u32>,
     jobs: GpuBuffer<u32>,
     state: GpuBuffer<u32>,
+    /// The bricks asked for a frame by rank, and the rank its jobs are cut at (`store_cut`).
+    ranks: GpuBuffer<u32>,
     counts: GpuBuffer<u32>,
     no_asks: Vec<u32>,
     no_jobs: Vec<u32>,
@@ -3302,6 +3375,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         asks: buffer(ASKS * ASK_WORDS),
         jobs: buffer(JOBS * JOB_WORDS),
         state: buffer(3),
+        ranks: buffer(RANKS + 1),
         counts: buffer(COUNTS),
         no_asks: no_asks,
         no_jobs: no_jobs,
@@ -5443,9 +5517,10 @@ impl Store {
             row += rows
         }
         label("store_take")
-        dispatch(store_queue.bind(most: self.most, turn: 0, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
-        dispatch(store_queue.bind(most: self.most, turn: 1, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
-        dispatch(store_queue.bind(most: self.most, turn: 2, asks: self.asks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_ranked.bind(asks: self.asks.items(), ranks: mut self.ranks), over: ASKS)
+        dispatch(store_cut.bind(most: self.most, state: self.state.items(), ranks: mut self.ranks), over: 1)
+        dispatch(store_queue.bind(most: self.most, turn: 0, asks: self.asks.items(), ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_queue.bind(most: self.most, turn: 1, asks: self.asks.items(), ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         self.baked(world)
         self.reads.push(read(self.counts.items()))
         self.read_frames.push(frame)
@@ -5508,6 +5583,7 @@ impl Store {
         }
         write(mut self.jobs, 0, jobs)
         write(mut self.state, 1, [n])
+        write(mut self.ranks, 0, [0; RANKS + 1])
         write(mut self.counts, 0, [0; COUNTS])
     }
 
@@ -5680,4 +5756,20 @@ impl Things for Store {
             }
         }
     }
+}
+
+@test
+fn a_coarser_brick_and_a_later_point_are_taken_first() {
+    // A point read three levels coarse, its pixel asking level 2.3: its bricks of levels 4, 3
+    // and 2, each ranked by how coarse it is read without it, the coarser the higher.
+    let l = 2.3
+    let r4 = rank_of(5.0 - l)
+    let r3 = rank_of(4.0 - l)
+    let r2 = rank_of(3.0 - l)
+    assert(r4 > r3 && r3 > r2 && r2 > 0)
+    // Two points read a level coarse: the one whose pixel asks nearest the next level finer
+    // (2.05, about to be read two levels coarse) before the one that has just begun to ask (2.95).
+    assert(rank_of(3.0 - 2.05) > rank_of(3.0 - 2.95))
+    // A point read two levels coarse before either; none past the last rank.
+    assert(rank_of(1.01) > rank_of(0.99) && rank_of(100.0) == RANKS - 1)
 }
