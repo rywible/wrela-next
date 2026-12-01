@@ -269,8 +269,10 @@ class BodySim:
     def step(self, act):
         a_c = act.clamp(-1, 1)
         if self.muscles:
-            # Map [-1, 1] policy output to Hill muscle neural excitation u in [0, 1].
-            u = 0.5 * (a_c + 1.0)
+            # Map policy output to relaxed-resting Hill muscle excitation u in (0, 1):
+            # act = 0 -> u = 0.12 (resting tone, NOT 0.50 locked co-contraction!),
+            # act = +1 -> u = 0.50, act = +2 -> u = 0.88, act = -1 -> u = 0.018.
+            u = torch.sigmoid(2.0 * act.clamp(-3.0, 3.0) - 2.0)
             self.ctrl.copy_(u)
             if self.dev == "cuda":
                 if self.graph is None:
@@ -514,7 +516,7 @@ def main():
             hidden = [int(x) for x in a.hidden.split(",")]
             agent = track.make_agent(n_obs, n_act, hidden).to(dev)
             with torch.no_grad():
-                agent.log_std.fill_(-1.6)
+                agent.log_std.fill_(-1.1 if sim.muscles else -1.5)
             opt = torch.optim.Adam(agent.parameters(), lr=a.lr)
             norm = track.Normal(n_obs, dev)
             vnorm = track.ValNorm(dev)
@@ -549,6 +551,7 @@ def main():
             local_up = track.quat_rotate(inv_rest, torch.tensor([[0.0, 1.0, 0.0]], device=dev)).expand(N, 3)
             local_fwd = track.quat_rotate(inv_rest, torch.tensor([[0.0, 0.0, 1.0]], device=dev)).expand(N, 3)
 
+            v_char = math.sqrt(9.81 * sim.leg_len)
             while step < a.steps:
                 ep_r, ep_f, ep_p = 0.0, 0.0, 0.0
                 with torch.no_grad():
@@ -561,13 +564,22 @@ def main():
                         obs_b[h], act_b[h] = o, act
                         lp_b[h] = dist.log_prob(act).sum(-1)
                         val_b[h] = vnorm.denorm(agent.v(o).squeeze(-1))
-                        act_c = act.clamp(-1, 1)
+                        act_c = act.clamp(-3.0, 3.0) if sim.muscles else act.clamp(-1.0, 1.0)
                         power = sim.step(act_c)
                         # Universal body-agnostic objective (phase 6 step 3):
-                        # 1. Velocity tracking along ground.
+                        # 1. Multi-scale Froude-normalized velocity tracking + forward progress
+                        #    (strong gradient from standstill across walk, trot, and gallop!).
                         v_xz = sim.qvel[:, [0, 2]]
-                        v_err = ((v_xz - wish_vel) ** 2).sum(-1)
-                        r_vel = torch.exp(-2.0 * v_err)
+                        v_err_n = ((v_xz - wish_vel) ** 2).sum(-1) / (v_char * v_char)
+                        wish_spd = wish_vel.norm(dim=-1)
+                        wish_dir = wish_vel / wish_spd.clamp(min=1e-4)[:, None]
+                        v_along = (v_xz * wish_dir).sum(-1)
+                        r_prog = torch.where(
+                            wish_spd > 0.05,
+                            (v_along / wish_spd.clamp(min=0.05)).clamp(min=0.0, max=1.0),
+                            torch.exp(-4.0 * (v_xz ** 2).sum(-1) / (v_char * v_char)),
+                        )
+                        r_vel = 0.45 * torch.exp(-2.0 * v_err_n) + 0.35 * torch.exp(-0.35 * v_err_n) + 0.20 * r_prog
                         # 2. Heading alignment & upright posture & root height above local ground.
                         h0 = sim.terrain_height(sim.qpos[:, 0], sim.qpos[:, 2])
                         cur_up = track.quat_rotate(sim.xquat[:, 1], local_up)
@@ -579,12 +591,13 @@ def main():
                         r_up = torch.exp(-4.0 * (1.0 - cur_up[:, 1].clamp(-1.0, 1.0)))
                         h_err = ((sim.qpos[:, 1] - h0 - sim.root_h) / max(sim.root_h, 0.1)) ** 2
                         r_post = 0.4 * torch.exp(-3.0 * h_err) + 0.3 * r_up + 0.3 * r_face
-                        # 3. Energy per metre / metabolic power normalized by body weight * characteristic speed.
-                        p_norm = power / max(sim.total_mass * 9.81 * math.sqrt(9.81 * sim.leg_len), 1.0)
-                        # 4. Multiplicative energy efficiency & smoothness (never clamps gradient to 0!).
+                        # 3. Energy per metre / metabolic power normalized by body weight * v_char.
+                        p_norm = power / max(sim.total_mass * 9.81 * v_char, 1.0)
+                        # 4. Posture-gated velocity + multiplicative energy efficiency & smoothness
+                        #    (standing still when asked to run never beats stepping!).
                         da = act_c - sim.last_act
                         r_smooth = a.rate_weight * (da * da).mean(-1)
-                        r_tot = (0.70 * r_vel + 0.30 * r_post) * torch.exp(-a.cot_weight * p_norm * 5.0 - r_smooth)
+                        r_tot = (0.10 + 0.90 * r_vel) * r_post * torch.exp(-a.cot_weight * p_norm * 2.0 - r_smooth)
                         if a.range_weight > 0.0 and sim.balls:
                             r_tot = r_tot * torch.exp(-a.range_weight * track.range_excess(sim))
                         sim.last_act = act_c
@@ -624,7 +637,8 @@ def main():
                 ba = (ba - ba.mean()) / (ba.std() + 1e-8)
                 kl, clipped, vloss, epochs = track.ppo(
                     agent, opt, obs_b.reshape(H * N, -1), act_b.reshape(H * N, -1),
-                    lp_b.reshape(-1), ba, ret.reshape(-1), gen, a.target_kl, vnorm=vnorm,
+                    lp_b.reshape(-1), ba, ret.reshape(-1), gen, a.target_kl,
+                    bounds=(0.0 if sim.muscles else 0.01), vnorm=vnorm,
                 )
                 step += 1
                 samples += H * N
