@@ -10,7 +10,7 @@
 // `scatters` reduces identically to pure Lambertian `albedo / π` (bit-exact with matte references).
 
 use std::cmp::Eq
-use std::field::{Blend, value_noise}
+use std::field::Blend
 use std::hash::StateHash
 use matter::thermal::glow
 use std::math::PI
@@ -56,8 +56,52 @@ impl Substance {
     /// (`emits`: a light that is not its heat's) and its heat's light, its emissivity times a
     /// black surface's at its temperature (`thermal::glow`).
     pub fn given_off(self) -> vec3 {
-        self.emits + glow(self.kelvin) * self.emissivity
+        if self.emissivity > 0.0 { self.emits + glow(self.kelvin) * self.emissivity } else { self.emits }
     }
+}
+
+/// Fast 3D lattice hash in `[0, 1]` for analytic value-noise derivatives.
+fn micro_hash(ix: i32, iy: i32, iz: i32) -> f32 {
+    var h = u32(ix).wrapping_mul(374761393)
+        .wrapping_add(u32(iy).wrapping_mul(668265263))
+        .wrapping_add(u32(iz).wrapping_mul(2147483647))
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177)
+    f32((h ^ (h >> 16)) & 0x00FFFFFF) * (1.0 / 16777216.0)
+}
+
+/// Exact analytical gradient of quintic-interpolated 3D value noise in ONE 8-corner lattice
+/// evaluation (6x fewer hashes than 6-tap finite differences).
+fn noise3_grad(q: vec3) -> vec3 {
+    let fl = floor(q)
+    let f = q - fl
+    let ix = i32(fl.x)
+    let iy = i32(fl.y)
+    let iz = i32(fl.z)
+    let jx = ix.wrapping_add(1)
+    let jy = iy.wrapping_add(1)
+    let jz = iz.wrapping_add(1)
+    let a = micro_hash(ix, iy, iz)
+    let b = micro_hash(jx, iy, iz)
+    let c = micro_hash(ix, jy, iz)
+    let d = micro_hash(jx, jy, iz)
+    let e = micro_hash(ix, iy, jz)
+    let f1 = micro_hash(jx, iy, jz)
+    let g = micro_hash(ix, jy, jz)
+    let h = micro_hash(jx, jy, jz)
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    let du = f * f * (f * (f - 2.0) + 1.0) * 30.0
+    let k1 = b - a
+    let k2 = c - a
+    let k3 = e - a
+    let k4 = a - b - c + d
+    let k5 = a - c - e + g
+    let k6 = a - b - e + f1
+    let k7 = -a + b + c - d + e - f1 - g + h
+    vec3(
+        du.x * (k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z),
+        du.y * (k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x),
+        du.z * (k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y),
+    )
 }
 
 /// Branchless orthonormal tangent basis about unit normal `n` (Duff et al., JCGT 2017).
@@ -69,8 +113,8 @@ pub fn tangent_basis(n: vec3) -> (vec3, vec3) {
 }
 
 /// Band-limited 3D microsurface height gradient at position `p` for material `micro` amplitude
-/// (`0..1`) and pixel footprint `fp` (m), using rotated octaves so lattice axes never show as
-/// grid squares and smoothly attenuating each octave past Nyquist.
+/// (`0..1`) and pixel footprint `fp` (m), using analytical quintic value-noise derivatives across
+/// 3 orthonormal-rotated octaves smoothly attenuated past Nyquist.
 pub fn micro_grad(p: vec3, micro: f32, fp: f32) -> vec3 {
     if micro <= 1.0e-3 {
         return vec3(0.0)
@@ -84,35 +128,16 @@ pub fn micro_grad(p: vec3, micro: f32, fp: f32) -> vec3 {
     let r2 = vec3(0.00, 0.60, 0.80)
     var g = vec3(0.0)
     if w1 > 0.01 {
-        let q = p * 24.0
-        let h = 0.06
-        let g1 = vec3(
-            value_noise(q + vec3(h, 0.0, 0.0)) - value_noise(q - vec3(h, 0.0, 0.0)),
-            value_noise(q + vec3(0.0, h, 0.0)) - value_noise(q - vec3(0.0, h, 0.0)),
-            value_noise(q + vec3(0.0, 0.0, h)) - value_noise(q - vec3(0.0, 0.0, h)),
-        ) * (0.5 * w1 / h)
-        g += g1
+        g += noise3_grad(p * 24.0) * (0.50 * w1)
     }
     if w2 > 0.01 {
         let pr = vec3(dot(r0, p), dot(r1, p), dot(r2, p))
-        let q = pr * 64.0 + vec3(17.3, -9.1, 5.7)
-        let h = 0.06
-        let gl = vec3(
-            value_noise(q + vec3(h, 0.0, 0.0)) - value_noise(q - vec3(h, 0.0, 0.0)),
-            value_noise(q + vec3(0.0, h, 0.0)) - value_noise(q - vec3(0.0, h, 0.0)),
-            value_noise(q + vec3(0.0, 0.0, h)) - value_noise(q - vec3(0.0, 0.0, h)),
-        ) * (0.32 * w2 / h)
+        let gl = noise3_grad(pr * 64.0 + vec3(17.3, -9.1, 5.7)) * (0.32 * w2)
         g += r0 * gl.x + r1 * gl.y + r2 * gl.z
     }
     if w3 > 0.01 {
         let pr = vec3(dot(r2, p), dot(r0, p), dot(r1, p))
-        let q = pr * 160.0 + vec3(-23.7, 11.4, -31.2)
-        let h = 0.06
-        let gl = vec3(
-            value_noise(q + vec3(h, 0.0, 0.0)) - value_noise(q - vec3(h, 0.0, 0.0)),
-            value_noise(q + vec3(0.0, h, 0.0)) - value_noise(q - vec3(0.0, h, 0.0)),
-            value_noise(q + vec3(0.0, 0.0, h)) - value_noise(q - vec3(0.0, 0.0, h)),
-        ) * (0.18 * w3 / h)
+        let gl = noise3_grad(pr * 160.0 + vec3(-23.7, 11.4, -31.2)) * (0.18 * w3)
         g += r2 * gl.x + r0 * gl.y + r1 * gl.z
     }
     g * (micro * 0.085)
@@ -259,18 +284,18 @@ impl Substance {
         let a2 = a * a
         let f0 = self.f0()
         let f = fresnel_schlick(f0, vdh) * sw
-        // Reciprocal multi-scatter GGX compensation (Kulla-Conty 2017): adds the multiple-bounce
-        // microfacet lobe f_ms = F_ms * (1 - E(v)) * (1 - E(l)) / (π * (1 - E_avg)) using an
-        // analytic directional-albedo fit for height-correlated Smith-GGX so rough metals recover
-        // lost energy while strictly conserving energy (white furnace <= 1.0).
-        let inv_a = 1.0 / (1.0 + 0.45 * a)
-        let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
-        let el = clamp(1.0 - a * (0.30 - 0.10 * max(ndl, 1.0e-4)) * inv_a, 0.5, 1.0)
-        let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
-        let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
-        let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
-        let spec_ms = f_ms_col * ((1.0 - ev) * (1.0 - el) * ONE_OVER_PI / max(1.0 - e_avg, 1.0e-4)) * sw
-        let spec = f * (ggx_d(ndh, a2) * ggx_v(max(ndl, 1.0e-4), ndv, a2)) + spec_ms
+        // Reciprocal multi-scatter GGX compensation (Kulla-Conty 2017): active on conductors and
+        // high-IOR dielectrics (negligible < 0.001 on ordinary low-F0 dielectrics).
+        var spec = f * (ggx_d(ndh, a2) * ggx_v(max(ndl, 1.0e-4), ndv, a2))
+        if self.metallic > 0.01 || self.ior > 1.8 {
+            let inv_a = 1.0 / (1.0 + 0.45 * a)
+            let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+            let el = clamp(1.0 - a * (0.30 - 0.10 * max(ndl, 1.0e-4)) * inv_a, 0.5, 1.0)
+            let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
+            let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
+            let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
+            spec += f_ms_col * ((1.0 - ev) * (1.0 - el) * ONE_OVER_PI / max(1.0 - e_avg, 1.0e-4)) * sw
+        }
 
         let kd = (vec3(1.0) - f) *
             (1.0 - clamp(self.metallic, 0.0, 1.0)) *
@@ -293,6 +318,80 @@ impl Substance {
         brdf
     }
 
+    /// Diffuse component of `scatters` (including clearcoat Fresnel transmission attenuation),
+    /// paired with `scatters_spec` for area-light Most Representative Point shading (Karis 2013).
+    pub fn scatters_diff(self, n: vec3, from: vec3, to: vec3) -> vec3 {
+        let sw = self.spec_weight()
+        let keep = 1.0 - clamp(self.transmission, 0.0, 1.0)
+        if sw <= 1.0e-5 && self.coat <= 1.0e-5 {
+            return self.albedo * (ONE_OVER_PI * keep)
+        }
+        let ndl = max(dot(n, from), 0.0)
+        let ndv = max(dot(n, to), 1.0e-4)
+        let h_raw = from + to
+        let hl2 = dot(h_raw, h_raw)
+        let h = if hl2 > 1.0e-10 { h_raw * (1.0 / sqrt(hl2)) } else { n }
+        let vdh = max(dot(to, h), 0.0)
+        let f = fresnel_schlick(self.f0(), vdh) * sw
+        let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
+        var diff = self.albedo * (kd * ONE_OVER_PI)
+        if self.coat > 1.0e-4 {
+            let k = clamp(self.coat, 0.0, 1.0)
+            let fc_in = fresnel_schlick(vec3(0.04), ndl).x * k
+            let fc_out = fresnel_schlick(vec3(0.04), ndv).x * k
+            diff *= (1.0 - fc_in) * (1.0 - fc_out)
+        }
+        diff
+    }
+
+    /// Specular + clearcoat component of `scatters` with Karis 2013 area-light angular roughness
+    /// widening `extra_alpha` (`rad / (2 * dist)`) and energy normalization `(a / a_p)^2`.
+    pub fn scatters_spec(self, n: vec3, from: vec3, to: vec3, extra_alpha: f32) -> vec3 {
+        let sw = self.spec_weight()
+        if sw <= 1.0e-5 && self.coat <= 1.0e-5 {
+            return vec3(0.0)
+        }
+        let ndl = max(dot(n, from), 0.0)
+        let ndv = max(dot(n, to), 1.0e-4)
+        let h_raw = from + to
+        let hl2 = dot(h_raw, h_raw)
+        let h = if hl2 > 1.0e-10 { h_raw * (1.0 / sqrt(hl2)) } else { n }
+        let ndh = max(dot(n, h), 0.0)
+        let vdh = max(dot(to, h), 0.0)
+
+        let r = clamp(self.roughness, 0.04, 1.0)
+        let a = r * r
+        let ea = max(extra_alpha, 0.0)
+        let a2 = a * a
+        let a2_p = clamp(a2 + ea * ea, a2, 1.0)
+        let norm = a2 / max(a2_p, 1.0e-7)
+        let f0 = self.f0()
+        let f = fresnel_schlick(f0, vdh) * sw
+        var spec = f * (ggx_d(ndh, a2_p) * norm * ggx_v(max(ndl, 1.0e-4), ndv, a2))
+        if self.metallic > 0.01 || self.ior > 1.8 {
+            let inv_a = 1.0 / (1.0 + 0.45 * a)
+            let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+            let el = clamp(1.0 - a * (0.30 - 0.10 * max(ndl, 1.0e-4)) * inv_a, 0.5, 1.0)
+            let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
+            let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
+            let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
+            spec += f_ms_col * ((1.0 - ev) * (1.0 - el) * ONE_OVER_PI / max(1.0 - e_avg, 1.0e-4)) * sw
+        }
+
+        if self.coat > 1.0e-4 {
+            let k = clamp(self.coat, 0.0, 1.0)
+            let fc = fresnel_schlick(vec3(0.04), vdh).x * k
+            let fc_in = fresnel_schlick(vec3(0.04), ndl).x * k
+            let fc_out = fresnel_schlick(vec3(0.04), ndv).x * k
+            let ca2 = 0.0016
+            let ca2_p = clamp(ca2 + ea * ea, ca2, 1.0)
+            let c_norm = ca2 / max(ca2_p, 1.0e-7)
+            let coat_spec = fc * ggx_d(ndh, ca2_p) * c_norm * ggx_v(max(ndl, 1.0e-4), ndv, ca2)
+            spec = spec * ((1.0 - fc_in) * (1.0 - fc_out)) + vec3(coat_spec)
+        }
+        spec
+    }
+
     /// The light it sends toward `to` (unit) facing `n` of the light all round it, as the
     /// split sum takes it (Lazarov, Karis): what it scatters diffusely of `irradiance` (the light
     /// on a face facing `n`), and what it reflects of `glossy` (the light along its reflection,
@@ -311,13 +410,16 @@ impl Substance {
         let f = fresnel_schlick_rough(f0, ndv, r) * sw
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
         let e = env_brdf_approx(r, ndv)
-        let a = r * r
-        let inv_a = 1.0 / (1.0 + 0.45 * a)
-        let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
-        let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
-        let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
-        let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
-        let spec_env = ((f0 * e.x + vec3(e.y)) + f_ms_col * (1.0 - ev)) * sw
+        var spec_env = (f0 * e.x + vec3(e.y)) * sw
+        if self.metallic > 0.01 || self.ior > 1.8 {
+            let a = r * r
+            let inv_a = 1.0 / (1.0 + 0.45 * a)
+            let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+            let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
+            let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
+            let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
+            spec_env += f_ms_col * ((1.0 - ev) * sw)
+        }
         var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * spec_env
         if self.coat > 1.0e-4 {
             let fc = fresnel_schlick(vec3(0.04), ndv).x * clamp(self.coat, 0.0, 1.0)

@@ -1,0 +1,472 @@
+// Half-resolution screen-space horizon contact ambient occlusion (Jimenez et al., "Practical
+// Real-Time Strategies for Accurate Indirect Occlusion", SIGGRAPH 2016) and hybrid glossy
+// reflections (screen-space ray march + 3D SDF cone fallback on mirror/wet surfaces; S. Aaltonen,
+// GDC 2018).
+//
+// `contact_ao_trace` uses exact hit positions and normals from `place` (zero octree/SDF queries,
+// 100% consistent between stored samples and analytical field reference) and runs before `lit` so
+// `lit` applies contact AO strictly to `s.ambient` in one hardware-filtered fetch. `reflect_trace`
+// and `reflect_apply` early-exit in one fetch on matte and unreflected pixels.
+
+use march::probes::{ProbeField, probed_round, probes_read}
+use march::skylight::{sky_irradiance, sky_specular}
+use matter::sky::Sun
+use matter::substance::{
+    ONE_OVER_PI, Substance, apply_tilt, env_brdf_approx, fresnel_schlick, micro_grad, pack_tilt,
+}
+use picture::eye::View
+use picture::screen::cover
+use std::field::Field
+use std::gpu::{
+    FragCoord, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass, draw, label,
+    texture,
+}
+use std::math::TAU
+
+/// Deterministic spatial interleaved gradient noise (Jimenez 2014) so jitter is view-consistent
+/// and matches between stored samples (`Sight`) and field reference (`Truth`).
+fn ign(p: vec2) -> f32 {
+    fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y))
+}
+
+/// Unpacks G-buffer substance at pixel `(x, y)`.
+fn unpack_gb(a: Texture<Rgba16Float>, b: Texture<Rgba16Float>, c: Texture<Rgba16Float>, x: u32, y: u32) -> Substance {
+    let va = a.load(x, y)
+    let vb = b.load(x, y)
+    let vc = c.load(x, y)
+    Substance {
+        albedo: va.xyz,
+        roughness: va.w,
+        emits: vb.xyz,
+        metallic: vb.w,
+        ior: vc.x,
+        transmission: vc.y,
+        subsurface: vc.z,
+        coat: vc.w,
+        micro: 0.0,
+        bump: 0.0,
+        kelvin: 0.0,
+        emissivity: 0.0,
+    }
+}
+
+/// Half-resolution short-range screen-space horizon contact AO (4 rotated directions x 2 radii,
+/// clamped to `<= 0.16 m` world radius so it resolves sub-probe-grid crevices without double-
+/// occluding the 0.5 m GI probe grid). Writes `(ao, hit_t, 0, 0)`.
+@fragment
+fn contact_ao_trace(
+    pixel: FragCoord,
+    v: View,
+    place: Texture<Rgba32Float>,
+) -> vec4 {
+    let fw = u32(v.size.x)
+    let fh = u32(v.size.y)
+    let x = min(u32(pixel.position.x) * 2, fw - 1)
+    let y = min(u32(pixel.position.y) * 2, fh - 1)
+    let at = place.load(x, y)
+    if at.w <= 0.0 {
+        return vec4(1.0, 0.0, 0.0, 0.0)
+    }
+    let p_px = vec2(f32(x) + 0.5, f32(y) + 0.5)
+    let d = v.ray(p_px)
+    let n = at.xyz
+    let p = v.at + d * at.w
+    let fp = max(v.pixel() * at.w, 1.0e-4)
+    // World reach 0.16 m (strictly below 0.5 m GI probe spacing), mapped to screen pixels.
+    let reach_m = 0.16
+    let max_px = clamp(reach_m / fp, 2.0, 14.0)
+    let ang0 = ign(pixel.position.xy) * (TAU / 3.0)
+
+    var occ_sum = 0.0
+    for di in 0..3 {
+        let ang = ang0 + f32(di) * (TAU / 3.0)
+        let dir2 = vec2(cos(ang), sin(ang))
+        var max_h = 0.0
+        for si in 0..2 {
+            let frac = if si == 0 { 0.42 } else { 1.0 }
+            let sp = p_px + dir2 * (max_px * frac)
+            if sp.x >= 0.0 && sp.y >= 0.0 && sp.x < v.size.x && sp.y < v.size.y {
+                let st = place.load(u32(sp.x), u32(sp.y))
+                if st.w > 0.0 {
+                    let q = v.at + v.ray(sp) * st.w
+                    let dv = q - p
+                    let dist2 = dot(dv, dv)
+                    if dist2 > 1.0e-5 && dist2 < reach_m * reach_m {
+                        let dist = sqrt(dist2)
+                        let sin_h = dot(dv, n) / dist
+                        // Bias 0.16 prevents self-occlusion on gently curved surfaces; smooth range falloff.
+                        let falloff = 1.0 - dist / reach_m
+                        let h = max(sin_h - 0.16, 0.0) * (falloff * falloff)
+                        max_h = max(max_h, h)
+                    }
+                }
+            }
+        }
+        occ_sum += max_h
+    }
+    let ao = clamp(1.0 - occ_sum * 0.20, 0.72, 1.0)
+    vec4(ao, at.w, 0.0, 0.0)
+}
+
+/// Half-resolution hybrid glossy reflections (10-step exponential screen-space ray march with
+/// binary refinement, plus 6-step 3D SDF cone fallback on mirror/wet surfaces). Early-exits in
+/// one branch on matte, sky, and transmissive pixels. Writes `(radiance.rgb, confidence)`.
+@fragment
+fn reflect_trace<W: Field<Substance>, O: Field<Substance>>(
+    pixel: FragCoord,
+    w: W,
+    occ: O,
+    v: View,
+    hdr: Texture<Rgba16Float>,
+    place: Texture<Rgba32Float>,
+    stuff_a: Texture<Rgba16Float>,
+    stuff_b: Texture<Rgba16Float>,
+    stuff_c: Texture<Rgba16Float>,
+    shade_n: Texture<Rgba16Float>,
+    which: Texture<R32Uint>,
+    given: const bool,
+    two: const bool,
+    star: Sun,
+    diff: Texture<Rgba16Float>,
+    smp: Sampler,
+) -> vec4 {
+    let fw = u32(v.size.x)
+    let fh = u32(v.size.y)
+    let x = min(u32(pixel.position.x) * 2, fw - 1)
+    let y = min(u32(pixel.position.y) * 2, fh - 1)
+    let at = place.load(x, y)
+    if at.w <= 0.0 {
+        return vec4(0.0)
+    }
+    let from_given = given && (!two || which.load(x, y) != 0)
+    // Early-out before ray/position/G-buffer unpack when a stored surface is rough/matte or glass.
+    if from_given {
+        let rough_g = stuff_a.load(x, y).w
+        let vc_g = stuff_c.load(x, y)
+        let eff_r = if vc_g.w > 0.05 { min(rough_g, 0.12) } else { rough_g }
+        if vc_g.y > 0.5 || (eff_r >= 0.42 && vc_g.w <= 0.08) {
+            return vec4(0.0)
+        }
+    }
+    let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+    let n = at.xyz
+    let p = v.at + d * at.w
+    let to = -d
+    let s = if from_given {
+        unpack_gb(stuff_a, stuff_b, stuff_c, x, y)
+    } else {
+        w.channels(p)
+    }
+    let eff_rough = if s.coat > 0.05 { min(s.roughness, 0.12) } else { s.roughness }
+    let has_spec = (s.spec_weight() > 1.0e-4 && eff_rough < 0.42) || s.coat > 0.08
+    if !has_spec || s.transmission > 0.5 {
+        return vec4(0.0)
+    }
+
+    let tilt = if from_given {
+        shade_n.load(x, y).yz
+    } else if s.micro > 0.01 {
+        pack_tilt(n, micro_grad(p, s.micro, v.pixel() * at.w))
+    } else {
+        vec2(0.0)
+    }
+    let ns_raw = apply_tilt(n, tilt, to)
+    let ns = normalize(mix(n, ns_raw, 0.45))
+    let refl = normalize(ns * (2.0 * dot(ns, to)) - to)
+
+    // 1. Screen-space ray march (10 exponentially spaced steps + binary midpoint refinement).
+    let jit = ign(pixel.position.xy)
+    let start = p + n * max(v.pixel() * at.w * 2.5, 0.018)
+    var hit_col = vec3(0.0)
+    var hit_alpha = 0.0
+    var t_prev: f32 = 0.0
+    var t_cur: f32 = 0.06 + 0.05 * jit
+    var step_len: f32 = 0.085
+    var ssr_hit = false
+    for _i in 0..10 {
+        let q = start + refl * t_cur
+        let sp = v.pixel_of(q)
+        if sp.x < 1.0 || sp.y < 1.0 || sp.x >= v.size.x - 1.0 || sp.y >= v.size.y - 1.0 || dot(q - v.at, v.forward) <= 0.05 {
+            break
+        }
+        let sx = u32(sp.x)
+        let sy = u32(sp.y)
+        let buf = place.load(sx, sy)
+        let t_eye = length(q - v.at)
+        let thick = max(0.16, step_len * 1.45)
+        if buf.w > 0.0 && t_eye > buf.w + 0.01 && t_eye < buf.w + thick {
+            let mid = 0.5 * (t_prev + t_cur)
+            let qm = start + refl * mid
+            let spm = v.pixel_of(qm)
+            var best_sp = sp
+            if spm.x >= 1.0 && spm.y >= 1.0 && spm.x < v.size.x - 1.0 && spm.y < v.size.y - 1.0 {
+                let bm_w = place.load(u32(spm.x), u32(spm.y)).w
+                if bm_w > 0.0 && length(qm - v.at) > bm_w {
+                    best_sp = spm
+                }
+            }
+            let ex = min(best_sp.x, v.size.x - 1.0 - best_sp.x) / max(v.size.x * 0.08, 1.0)
+            let ey = min(best_sp.y, v.size.y - 1.0 - best_sp.y) / max(v.size.y * 0.08, 1.0)
+            let edge_fade = clamp(min(ex, ey), 0.0, 1.0)
+            let sample_c = hdr.load(u32(best_sp.x), u32(best_sp.y)).xyz
+            hit_col = min(max(sample_c, vec3(0.0)), vec3(60.0))
+            hit_alpha = edge_fade * clamp(1.0 - (eff_rough - 0.12) / 0.36, 0.2, 1.0)
+            ssr_hit = true
+            break
+        }
+        t_prev = t_cur
+        t_cur += step_len
+        step_len *= 1.42
+        if t_cur > 18.0 {
+            break
+        }
+    }
+
+    // 2. Coarse 3D SDF cone fallback for off-screen architecture on mirror/wet surfaces only.
+    if !ssr_hit && refl.y < 0.20 && (eff_rough < 0.18 || s.coat > 0.30) {
+        var tr: f32 = 0.15
+        var hit3d = false
+        for _k in 0..6 {
+            let dv = if two { occ.distance(start + refl * tr) } else { w.distance(start + refl * tr) }
+            if dv < max(0.02, 0.025 * tr) {
+                hit3d = true
+                break
+            }
+            tr += max(dv, 0.12)
+            if tr > 16.0 {
+                break
+            }
+        }
+        if hit3d {
+            let ph = start + refl * tr
+            let sh = if two { occ.channels(ph) } else { w.channels(ph) }
+            let nh = vec3(0.0, 1.0, 0.0)
+            let ch = sh.given_off() + sh.albedo * ((star.light * (max(dot(nh, star.way), 0.0) * 0.35) + sky_irradiance(diff, smp, nh)) * ONE_OVER_PI)
+            hit_col = min(max(ch, vec3(0.0)), vec3(60.0))
+            hit_alpha = 0.55 * clamp(1.0 - (eff_rough - 0.10) / 0.25, 0.15, 1.0)
+        }
+    }
+
+    vec4(hit_col, hit_alpha)
+}
+
+/// Full-resolution 2x2 sub-pixel depth-aware joint-bilateral upsample and energy-conserving
+/// specular replacement. Fast-exits in ONE hardware bilinear fetch on matte and unreflected pixels.
+@fragment
+fn reflect_apply<W: Field<Substance>>(
+    pixel: FragCoord,
+    w: W,
+    v: View,
+    hdr_in: Texture<Rgba16Float>,
+    raw_refl: Texture<Rgba16Float>,
+    raw_ao: Texture<Rgba16Float>,
+    place: Texture<Rgba32Float>,
+    stuff_a: Texture<Rgba16Float>,
+    stuff_b: Texture<Rgba16Float>,
+    stuff_c: Texture<Rgba16Float>,
+    shade_n: Texture<Rgba16Float>,
+    which: Texture<R32Uint>,
+    given: const bool,
+    two: const bool,
+    spec0: Texture<Rgba16Float>,
+    spec1: Texture<Rgba16Float>,
+    spec2: Texture<Rgba16Float>,
+    diff: Texture<Rgba16Float>,
+    smp: Sampler,
+    probes: ProbeField,
+) -> vec4 {
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let base = hdr_in.load(x, y)
+    let uv = pixel.position.xy / max(v.size, vec2(1.0))
+    // 1-fetch bilinear pre-check: if all 4 half-res neighbors have zero reflection confidence,
+    // skip the 2x2 bilateral loop, G-buffer unpack, and probe/sky lookups entirely.
+    if raw_refl.sample_level(smp, uv, 0.0).w <= 0.005 {
+        return base
+    }
+    let at = place.load(x, y)
+    if at.w <= 0.0 {
+        return base
+    }
+    let hw = i32(raw_refl.width())
+    let hh = i32(raw_refl.height())
+    let hf = pixel.position.xy * 0.5 - vec2(0.5)
+    let cx = i32(floor(hf.x))
+    let cy = i32(floor(hf.y))
+    let fx = clamp(hf.x - floor(hf.x), 0.0, 1.0)
+    let fy = clamp(hf.y - floor(hf.y), 0.0, 1.0)
+
+    var r_sum = vec4(0.0)
+    var r_w = 0.0
+    var ao_sum = 0.0
+    let inv_t = 1.0 / max(at.w, 0.15)
+    for dy in 0..2 {
+        let wy = if dy == 0 { 1.0 - fy } else { fy }
+        for dx in 0..2 {
+            let wx = if dx == 0 { 1.0 - fx } else { fx }
+            let hx = clamp(cx + dx, 0, hw - 1)
+            let hy = clamp(cy + dy, 0, hh - 1)
+            let r_tap = raw_refl.load(u32(hx), u32(hy))
+            let a_tap = raw_ao.load(u32(hx), u32(hy))
+            let dz = abs(a_tap.y - at.w) * inv_t
+            let dw = exp2(-dz * 18.0) * (if a_tap.y > 0.0 { 1.0 } else { 0.0 })
+            let wt = (wx * wy) * dw
+            r_sum += r_tap * wt
+            ao_sum += a_tap.x * wt
+            r_w += wt
+        }
+    }
+    let r_avg = if r_w > 1.0e-5 { r_sum / r_w } else { vec4(0.0) }
+    if r_avg.w <= 0.01 {
+        return base
+    }
+    let ao_eff = if r_w > 1.0e-5 { ao_sum / r_w } else { 1.0 }
+
+    let d = v.ray(pixel.position.xy)
+    let p = v.at + d * at.w
+    let to = -d
+    let n = at.xyz
+    let from_given = given && (!two || which.load(x, y) != 0)
+    let s = if from_given {
+        unpack_gb(stuff_a, stuff_b, stuff_c, x, y)
+    } else {
+        w.channels(p)
+    }
+    if s.transmission > 0.5 {
+        return base
+    }
+    let tilt = if from_given {
+        shade_n.load(x, y).yz
+    } else if s.micro > 0.01 {
+        pack_tilt(n, micro_grad(p, s.micro, v.pixel() * at.w))
+    } else {
+        vec2(0.0)
+    }
+    let ns = apply_tilt(n, tilt, to)
+    let ndv = max(dot(ns, to), 1.0e-4)
+    let refl = ns * (2.0 * dot(ns, to)) - to
+    let (_, old_glossy, old_sharp) = probed_round(
+        probes_read(probes, p, ns),
+        ns,
+        refl,
+        sky_irradiance(diff, smp, ns),
+        sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness),
+        sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04),
+    )
+    let r = clamp(s.roughness, 0.04, 1.0)
+    let f0 = s.f0()
+    let sw = s.spec_weight()
+    let e = env_brdf_approx(r, ndv)
+    let a = r * r
+    let inv_a = 1.0 / (1.0 + 0.45 * a)
+    let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+    let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
+    let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
+    let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
+    let base_w = ((f0 * e.x + vec3(e.y)) + f_ms_col * (1.0 - ev)) * sw
+    let coat_w = if s.coat > 1.0e-4 { fresnel_schlick(vec3(0.04), ndv).x * clamp(s.coat, 0.0, 1.0) } else { 0.0 }
+    let under = (1.0 - coat_w) * (1.0 - coat_w)
+    let old_spec = (old_glossy * base_w * under + old_sharp * coat_w) * ao_eff
+    let new_spec = r_avg.xyz * (base_w * under + vec3(coat_w))
+    let col = max(base.xyz + (new_spec - old_spec) * r_avg.w, vec3(0.0))
+    vec4(min(col, vec3(60000.0)), base.w)
+}
+
+/// Half-res contact AO and hybrid glossy reflection state.
+pub struct ReflectAo {
+    raw_refl: Texture<Rgba16Float>,
+    pub raw_ao: Texture<Rgba16Float>,
+    pub out: Texture<Rgba16Float>,
+    half_w: u32,
+    half_h: u32,
+    full_w: u32,
+    full_h: u32,
+}
+
+pub fn reflect_ao() -> ReflectAo {
+    ReflectAo {
+        raw_refl: texture(width: 1, height: 1),
+        raw_ao: texture(width: 1, height: 1),
+        out: texture(width: 1, height: 1),
+        half_w: 0,
+        half_h: 0,
+        full_w: 0,
+        full_h: 0,
+    }
+}
+
+impl ReflectAo {
+    fn ensure(mut self, fw: u32, fh: u32) {
+        let hw = max(fw / 2, 1)
+        let hh = max(fh / 2, 1)
+        if self.half_w != hw || self.half_h != hh {
+            self.raw_refl = texture(width: hw, height: hh)
+            self.raw_ao = texture(width: hw, height: hh)
+            self.half_w = hw
+            self.half_h = hh
+        }
+        if self.full_w != fw || self.full_h != fh {
+            self.out = texture(width: fw, height: fh)
+            self.full_w = fw
+            self.full_h = fh
+        }
+    }
+
+    /// Runs half-res screen-space horizon contact AO before `lit`.
+    pub fn trace_ao(mut self, v: View, place: Texture<Rgba32Float>, fw: u32, fh: u32) {
+        self.ensure(fw, fh)
+        label("march_ao")
+        let p = begin_pass(mut self.raw_ao, keep: false)
+        draw(p, cover, contact_ao_trace.bind(v: v, place: place), vertices: 3)
+        p.end()
+    }
+
+    /// Runs half-res hybrid SSR/SDF reflections after `lit` and composites into `self.out`.
+    pub fn apply<W: Field<Substance>, O: Field<Substance>>(
+        mut self,
+        w: W,
+        occ: O,
+        v: View,
+        hdr_in: Texture<Rgba16Float>,
+        place: Texture<Rgba32Float>,
+        stuff_a: Texture<Rgba16Float>,
+        stuff_b: Texture<Rgba16Float>,
+        stuff_c: Texture<Rgba16Float>,
+        shade_n: Texture<Rgba16Float>,
+        which: Texture<R32Uint>,
+        given: bool,
+        two: bool,
+        star: Sun,
+        spec0: Texture<Rgba16Float>,
+        spec1: Texture<Rgba16Float>,
+        spec2: Texture<Rgba16Float>,
+        diff: Texture<Rgba16Float>,
+        smp: Sampler,
+        probes: ProbeField,
+    ) {
+        self.ensure(hdr_in.width(), hdr_in.height())
+        label("march_reflect")
+        let p0 = begin_pass(mut self.raw_refl, keep: false)
+        if given {
+            if two {
+                draw(p0, cover, reflect_trace.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, two: true, star: star, diff: diff, smp: smp), vertices: 3)
+            } else {
+                draw(p0, cover, reflect_trace.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, two: false, star: star, diff: diff, smp: smp), vertices: 3)
+            }
+        } else {
+            draw(p0, cover, reflect_trace.bind(w: w, occ: occ, v: v, hdr: hdr_in, place: place, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, two: false, star: star, diff: diff, smp: smp), vertices: 3)
+        }
+        p0.end()
+        let p1 = begin_pass(mut self.out, keep: false)
+        if given {
+            if two {
+                draw(p1, cover, reflect_apply.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, place: place, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, two: true, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, probes: probes), vertices: 3)
+            } else {
+                draw(p1, cover, reflect_apply.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, place: place, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, two: false, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, probes: probes), vertices: 3)
+            }
+        } else {
+            draw(p1, cover, reflect_apply.bind(w: w, v: v, hdr_in: hdr_in, raw_refl: self.raw_refl, raw_ao: self.raw_ao, place: place, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, two: false, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, probes: probes), vertices: 3)
+        }
+        p1.end()
+    }
+}

@@ -683,6 +683,19 @@ pub fn light_seen(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>
     seen
 }
 
+/// Fast 1-tap shadow-cube visibility check for jittered participating-medium marching
+/// (`through_medium`), where ray jitter and temporal accumulation naturally filter the boundary.
+pub fn light_seen_fast(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) -> f32 {
+    let from = p - l.at
+    let far = length(from)
+    let (face, uv) = cube_texel(from / max(far, 1.0e-9))
+    let tx = u32(clamp(uv.x * f32(FACE), 0.0, f32(FACE - 1)))
+    let ty = u32(clamp(uv.y * f32(FACE), 0.0, f32(FACE - 1)))
+    let met = depth.load(face * FACE + tx, ty, j)
+    let short = far - (3.0 * far / f32(FACE))
+    if met >= short { 1.0 } else { 0.0 }
+}
+
 /// Physical thickness (m) of matter between light `l` (`j` of `depth`) and point `p`: bilinear
 /// distance past the light's first surface hit along the ray from `l.at` to `p` (0 where lit).
 pub fn light_thickness(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) -> f32 {
@@ -705,9 +718,35 @@ pub fn light_thickness(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) ->
     thick
 }
 
+/// Most Representative Point direction (Karis 2013) from surface `p` along reflection ray `refl`
+/// onto oriented area patch `pt`, returning `(unit_dir, angular_radius)`.
+fn patch_mrp(pt: LightPatch, p: vec3, refl: vec3) -> (vec3, f32) {
+    let pos = pt.pos.xyz
+    let u = pt.norm.xyz
+    let to = pos - p
+    let denom = dot(refl, u)
+    var t_ray = max(dot(to, refl), 0.0)
+    if abs(denom) > 1.0e-4 {
+        let t_plane = dot(to, u) / denom
+        if t_plane > 0.0 {
+            t_ray = t_plane
+        }
+    }
+    let hit_rel = (p + refl * t_ray) - pos
+    let e1 = pt.e1.xyz
+    let e2 = pt.e2.xyz
+    let c1 = clamp(dot(hit_rel, e1) * pt.pos.w, -1.0, 1.0)
+    let c2 = clamp(dot(hit_rel, e2) * pt.flux.w, -1.0, 1.0)
+    let mrp = to + e1 * c1 + e2 * c2
+    let ml = max(length(mrp), 1.0e-5)
+    let ang_r = clamp(sqrt(max(pt.e2.w, 0.0)) / max(2.0 * ml, 1.0e-3), 0.0, 0.5)
+    (mrp / ml, ang_r)
+}
+
 /// The light each of the frame's lights (`count` of `lights`, their six patches in `patches`,
 /// their shadow cubes in `depth`) lays on a surface at `p` facing `n`, toward `to`, as substance
-/// `s` scatters it, as much of each as the surface sees (`light_seen`).
+/// `s` scatters it, as much of each as the surface sees (`light_seen`). Uses Karis 2013 Most
+/// Representative Point area-light specular for glossy/coated materials.
 pub fn lights_scattered(
     s: Substance,
     p: vec3,
@@ -720,6 +759,8 @@ pub fn lights_scattered(
 ) -> vec3 {
     var e = vec3(0.0)
     let n_lights = min(count, LIGHTS_MOST)
+    let has_spec = s.spec_weight() > 1.0e-4 || s.coat > 1.0e-4
+    let refl = n * (2.0 * dot(n, to)) - to
     for j in 0..n_lights {
         let l = lights[j]
         let pw = l.power.x + l.power.y + l.power.z
@@ -737,21 +778,34 @@ pub fn lights_scattered(
                         let base = j * PATCHES_PER_LIGHT
                         var irrad_sum = vec3(0.0)
                         var w_sum = vec3(0.0)
+                        var spec_sum = vec3(0.0)
                         for f in 0..PATCHES_PER_LIGHT {
-                            let pf = patches[base + f].flux
+                            let pt = patches[base + f]
+                            let pf = pt.flux
                             if pf.x + pf.y + pf.z > 0.0 {
-                                let (irrad, w_rep) = patch_irradiance(patches[base + f], p, n)
+                                let (irrad, w_rep) = patch_irradiance(pt, p, n)
                                 let iw = irrad.x + irrad.y + irrad.z
                                 if iw > 0.0 {
                                     irrad_sum += irrad
                                     w_sum += w_rep * iw
+                                    if has_spec {
+                                        let (w_mrp, ang_r) = patch_mrp(pt, p, refl)
+                                        let ndl_mrp = dot(n, w_mrp)
+                                        let w_use = if ndl_mrp > 0.12 { w_mrp } else { w_rep }
+                                        let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(dot(n, w_rep), 0.05), 0.0, 1.25)
+                                        spec_sum += s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
+                                    }
                                 }
                             }
                         }
                         if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
                             let wl = length(w_sum)
                             let w_avg = if wl > 1.0e-9 { w_sum / wl } else { d_vec / dist }
-                            e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
+                            if has_spec {
+                                e += (s.scatters_diff(n, w_avg, to) * irrad_sum + spec_sum) * vis
+                            } else {
+                                e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
+                            }
                         }
                     }
                 }

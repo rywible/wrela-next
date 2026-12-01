@@ -52,8 +52,9 @@ const PROBE_STEPS: u32 = 24
 const PROBE_REACH: f32 = 48.0
 const PROBE_SUN_STEPS: u32 = 8
 
-/// How much of what a probe had it keeps when its rays come back (the rest is theirs).
+/// How much of what a probe had it keeps when its rays come back (slightly faster when dynamic lights are active).
 const PROBE_KEEP: f32 = 0.6
+const PROBE_KEEP_DYNAMIC: f32 = 0.55
 
 /// The spherical harmonics' first two bands' constants: Y₀₀, and Y₁ₘ over the way's component.
 const SH_0: f32 = 0.2820948
@@ -336,11 +337,11 @@ pub fn probe_rays<S: Field<Substance>>(stored: S, diff: Texture<Rgba16Float>, sm
 }
 
 /// Each probe's slot (`id.x`): the probes this frame sent rays from mix them (`rays`) into what
-/// they had (`was`, as `PROBE_KEEP` says; all of them where what they had was another cell's);
+/// they had (`was`, as `keep_w` says; all of them where what they had was another cell's);
 /// every other keeps what it had, or none where the grid has moved off its cell. Into the next
 /// set (`sky` to `cells`).
 @compute(64)
-pub fn probes_summed(was: ProbeGrid, low: vec3, phase: u32, turn: f32, rays: Texture3dHandle<Rgba16Float>, sky: mut Texels3d<Rgba16Float>, red: mut Texels3d<Rgba16Float>, green: mut Texels3d<Rgba16Float>, blue: mut Texels3d<Rgba16Float>, cells: mut Texels3d<Rgba32Float>, id: GlobalId) {
+pub fn probes_summed(was: ProbeGrid, low: vec3, phase: u32, turn: f32, keep_w: f32, rays: Texture3dHandle<Rgba16Float>, sky: mut Texels3d<Rgba16Float>, red: mut Texels3d<Rgba16Float>, green: mut Texels3d<Rgba16Float>, blue: mut Texels3d<Rgba16Float>, cells: mut Texels3d<Rgba32Float>, id: GlobalId) {
     let g = id.x
     if g >= PX * PY * PZ {
         return
@@ -375,7 +376,7 @@ pub fn probes_summed(was: ProbeGrid, low: vec3, phase: u32, turn: f32, rays: Tex
         }
         // (A probe whose rays meet the backs of surfaces is in matter: not trusted.)
         let good = if back * 4 > PROBE_RAYS { 0.0 } else { 1.0 }
-        let keep = if trust0 > 0.0 && good > 0.0 { PROBE_KEEP } else { 0.0 }
+        let keep = if trust0 > 0.0 && good > 0.0 { keep_w } else { 0.0 }
         a = mix(na, a0, keep)
         rr = mix(nr, r0, keep)
         gg = mix(ng, g0, keep)
@@ -420,7 +421,14 @@ struct Cascade {
 }
 
 fn cascade(step: f32) -> Cascade {
-    Cascade { a: probe_set(), b: probe_set(), last_a: true, rays: texture3d(width: PROBE_RAYS, height: 256, depth: (PROBES_A_FRAME + 255) / 256), low: vec3(0.0), step }
+    Cascade {
+        a: probe_set(),
+        b: probe_set(),
+        last_a: true,
+        rays: texture3d(width: PROBE_RAYS, height: 256, depth: (PROBES_A_FRAME + 255) / 256),
+        low: vec3(0.0),
+        step,
+    }
 }
 
 impl Cascade {
@@ -447,10 +455,11 @@ impl Cascade {
             dispatch(probe_rays.bind(stored: stored, diff: diff, smp: smp, star: star, lights: lights, patches: patches, light_depth: light_depth, count_lights: count, all: all, f: now, phase: phase, turn: turn, first: first, count: c, rays: mut self.rays), over: c)
             first += per
         }
+        let keep_w = if count > 0 { PROBE_KEEP_DYNAMIC } else { PROBE_KEEP }
         if self.last_a {
-            dispatch(probes_summed.bind(was: was, low: low, phase: phase, turn: turn, rays: self.rays.to_handle(), sky: mut self.b.sky, red: mut self.b.red, green: mut self.b.green, blue: mut self.b.blue, cells: mut self.b.cells), over: PX * PY * PZ)
+            dispatch(probes_summed.bind(was: was, low: low, phase: phase, turn: turn, keep_w: keep_w, rays: self.rays.to_handle(), sky: mut self.b.sky, red: mut self.b.red, green: mut self.b.green, blue: mut self.b.blue, cells: mut self.b.cells), over: PX * PY * PZ)
         } else {
-            dispatch(probes_summed.bind(was: was, low: low, phase: phase, turn: turn, rays: self.rays.to_handle(), sky: mut self.a.sky, red: mut self.a.red, green: mut self.a.green, blue: mut self.a.blue, cells: mut self.a.cells), over: PX * PY * PZ)
+            dispatch(probes_summed.bind(was: was, low: low, phase: phase, turn: turn, keep_w: keep_w, rays: self.rays.to_handle(), sky: mut self.a.sky, red: mut self.a.red, green: mut self.a.green, blue: mut self.a.blue, cells: mut self.a.cells), over: PX * PY * PZ)
         }
         self.last_a = !self.last_a
         self.low = low
