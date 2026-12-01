@@ -442,6 +442,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `p1` (L4): s1 played over the whole import, each clip to its end: each clip's result and the filtered capture, done | 1.73 |
 | 2026-11-30 | `l1` (L4): a locomotion specialist: 100STYLE's and ACCAD's training clips (their test clips held out), y1's end, 1500 updates, done | 6.02 |
 | 2026-11-30 | `s2` (L4): one net (1024,512,256) taught by w2, k3 (karate) and l1 (100STYLE and ACCAD) on the whole import, DAgger, 800 steps, done | 3.09 |
+| 2026-12-01 | `p4-run-v2` (L4): phase 4 ACCAD runs probe: split-clamp unclamped velocity feed-forward + 1.2mm floor margin + fail-point RSI + perturb 0.04 from s2.pt, 1000 updates, done | 3.79 |
 
 #### A new machine
 

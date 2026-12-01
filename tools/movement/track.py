@@ -764,7 +764,7 @@ BOUND = 1.1
 
 
 
-def ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, target_kl, bounds=0.01, vnorm=None, smooth=None):
+def ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, target_kl, bounds=0.01, vnorm=None, smooth=None, critic_only=False):
     """PPO's epochs over the rollout (clipped at 0.2, 4 minibatches of 32,768 an epoch), actor and
     critic gradients clipped to 1 apart, value targets normalized by `vnorm` when given, actions'
     means held within `BOUND` (weight `bounds`), and smooth KL-adaptive learning rate using
@@ -796,21 +796,25 @@ def ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, target_kl, bounds=0
             ratio = torch.exp(log_ratio)
             pg = -torch.min(ratio * b_adv[j], ratio.clamp(0.8, 1.2) * b_adv[j]).mean()
             vl = 0.5 * ((agent.v(b_obs[j]).squeeze(-1) - b_ret_t[j]) ** 2).mean()
-            mu = dist.mean
-            bl = (torch.relu(mu - BOUND) ** 2 + torch.relu(-BOUND - mu) ** 2).sum(-1).mean()
-            loss = pg + vl + bounds * bl
-            if smooth is not None:
-                nxt, pair, lam_t, lam_s, sigma = smooth
-                in_time = (((mu - agent.pi(nxt[j])) ** 2).mean(-1) * pair[j]).mean()
-                near = b_obs[j] + sigma * torch.randn(b_obs[j].shape, device=dev, generator=gen)
-                in_place = ((mu - agent.pi(near)) ** 2).mean()
-                loss = loss + lam_t * in_time + lam_s * in_place
+            if critic_only:
+                loss = vl
+            else:
+                mu = dist.mean
+                bl = (torch.relu(mu - BOUND) ** 2 + torch.relu(-BOUND - mu) ** 2).sum(-1).mean()
+                loss = pg + vl + bounds * bl
+                if smooth is not None:
+                    nxt, pair, lam_t, lam_s, sigma = smooth
+                    in_time = (((mu - agent.pi(nxt[j])) ** 2).mean(-1) * pair[j]).mean()
+                    near = b_obs[j] + sigma * torch.randn(b_obs[j].shape, device=dev, generator=gen)
+                    in_place = ((mu - agent.pi(near)) ** 2).mean()
+                    loss = loss + lam_t * in_time + lam_s * in_place
             if not torch.isfinite(loss):
                 skipped += 1
                 continue
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(actor, 1.0)
+            if not critic_only:
+                torch.nn.utils.clip_grad_norm_(actor, 1.0)
             torch.nn.utils.clip_grad_norm_(critic, 1.0)
             opt.step()
             with torch.no_grad():
@@ -823,7 +827,7 @@ def ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, target_kl, bounds=0
             kl, clipped, vloss = sum(kls) / len(kls), sum(clips) / len(clips), sum(vls) / len(vls)
         if 0 < target_kl and kl > 4.0 * target_kl:
             break
-    if target_kl <= 0:
+    if target_kl <= 0 or critic_only:
         return (kl, skipped), clipped, vloss, epochs
     for g in opt.param_groups:
         if kl > 1.5 * target_kl:
@@ -1394,6 +1398,8 @@ def main():
                    help="a fall: the segments this far from their places on average (m)")
     p.add_argument("--perturb", type=float, default=0.0,
                    help="std of gentle horizontal root velocity perturbation (m/s) on half of resets")
+    p.add_argument("--critic-warmup", type=int, default=0,
+                   help="number of initial updates to train only the critic (preserves distilled --init actor)")
     p.add_argument("--init", default="",
                    help="start from these weights (a run's checkpoint or a tracker.pt): the net and the "
                         "observations' scale, with a new optimiser")
@@ -1596,7 +1602,7 @@ def main():
                     nxt = torch.cat([obs_buf[1:], norm(observe(sim))[None]], 0).reshape(H * N, -1)
                 smooth = (nxt, (1.0 - done_buf).reshape(-1), a.smooth_time, a.smooth_place, a.smooth_noise)
             kl, clipped, vloss, epochs = ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, a.target_kl,
-                                             a.bounds, vnorm=vnorm, smooth=smooth)
+                                             a.bounds, vnorm=vnorm, smooth=smooth, critic_only=(step < a.critic_warmup))
             skipped += kl[1]
             step += 1
             samples += H * N
