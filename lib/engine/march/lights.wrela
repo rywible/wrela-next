@@ -683,6 +683,28 @@ pub fn light_seen(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>
     seen
 }
 
+/// Physical thickness (m) of matter between light `l` (`j` of `depth`) and point `p`: bilinear
+/// distance past the light's first surface hit along the ray from `l.at` to `p` (0 where lit).
+pub fn light_thickness(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) -> f32 {
+    let from = p - l.at
+    let far = length(from)
+    let (face, uv) = cube_texel(from / max(far, 1.0e-9))
+    let q = uv * f32(FACE) - vec2(0.5)
+    let c = floor(q)
+    let f = q - c
+    var thick = 0.0
+    for k in 0..4 {
+        let dx = k & 1
+        let dy = k >> 1
+        let tx = u32(clamp(c.x + f32(dx), 0.0, f32(FACE - 1)))
+        let ty = u32(clamp(c.y + f32(dy), 0.0, f32(FACE - 1)))
+        let met = depth.load(face * FACE + tx, ty, j)
+        let share = (if dx == 1 { f.x } else { 1.0 - f.x }) * (if dy == 1 { f.y } else { 1.0 - f.y })
+        thick += max(far - met, 0.0) * share
+    }
+    thick
+}
+
 /// The light each of the frame's lights (`count` of `lights`, their six patches in `patches`,
 /// their shadow cubes in `depth`) lays on a surface at `p` facing `n`, toward `to`, as substance
 /// `s` scatters it, as much of each as the surface sees (`light_seen`).
@@ -707,29 +729,36 @@ pub fn lights_scattered(
             let r2 = l.radius * l.radius
             let eff_d2 = max(d2, r2)
             let nd = dot(d_vec, n)
-            if pw > 1.0e-5 * eff_d2 && nd + l.radius > 0.0 {
+            if pw > 1.0e-5 * eff_d2 {
                 let dist = sqrt(max(d2, 1.0e-12))
-                let vis = light_seen(l, j, p + n * (0.002 * dist), n, depth)
-                if vis > 0.0 {
-                    let base = j * PATCHES_PER_LIGHT
-                    var irrad_sum = vec3(0.0)
-                    var w_sum = vec3(0.0)
-                    for f in 0..PATCHES_PER_LIGHT {
-                        let pf = patches[base + f].flux
-                        if pf.x + pf.y + pf.z > 0.0 {
-                            let (irrad, w_rep) = patch_irradiance(patches[base + f], p, n)
-                            let iw = irrad.x + irrad.y + irrad.z
-                            if iw > 0.0 {
-                                irrad_sum += irrad
-                                w_sum += w_rep * iw
+                if nd + l.radius > 0.0 {
+                    let vis = light_seen(l, j, p + n * (0.002 * dist), n, depth)
+                    if vis > 0.0 {
+                        let base = j * PATCHES_PER_LIGHT
+                        var irrad_sum = vec3(0.0)
+                        var w_sum = vec3(0.0)
+                        for f in 0..PATCHES_PER_LIGHT {
+                            let pf = patches[base + f].flux
+                            if pf.x + pf.y + pf.z > 0.0 {
+                                let (irrad, w_rep) = patch_irradiance(patches[base + f], p, n)
+                                let iw = irrad.x + irrad.y + irrad.z
+                                if iw > 0.0 {
+                                    irrad_sum += irrad
+                                    w_sum += w_rep * iw
+                                }
                             }
                         }
+                        if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
+                            let wl = length(w_sum)
+                            let w_avg = if wl > 1.0e-9 { w_sum / wl } else { d_vec / dist }
+                            e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
+                        }
                     }
-                    if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
-                        let wl = length(w_sum)
-                        let w_avg = if wl > 1.0e-9 { w_sum / wl } else { d_vec / dist }
-                        e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
-                    }
+                }
+                if s.subsurface > 1.0e-4 {
+                    let thick = light_thickness(l, j, p, depth)
+                    let light_rad = l.power / eff_d2
+                    e += s.subsurface_direct(n, d_vec / dist, to, light_rad, thick)
                 }
             }
         }

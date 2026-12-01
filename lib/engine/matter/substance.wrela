@@ -10,7 +10,7 @@
 // `scatters` reduces identically to pure Lambertian `albedo / π` (bit-exact with matte references).
 
 use std::cmp::Eq
-use std::field::Blend
+use std::field::{Blend, value_noise}
 use std::hash::StateHash
 use matter::thermal::glow
 use std::math::PI
@@ -57,6 +57,105 @@ impl Substance {
     /// black surface's at its temperature (`thermal::glow`).
     pub fn given_off(self) -> vec3 {
         self.emits + glow(self.kelvin) * self.emissivity
+    }
+}
+
+/// Branchless orthonormal tangent basis about unit normal `n` (Duff et al., JCGT 2017).
+pub fn tangent_basis(n: vec3) -> (vec3, vec3) {
+    let s = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    (vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3(b, s + n.y * n.y * a, -n.y))
+}
+
+/// Band-limited 3D microsurface height gradient at position `p` for material `micro` amplitude
+/// (`0..1`) and pixel footprint `fp` (m), using rotated octaves so lattice axes never show as
+/// grid squares and smoothly attenuating each octave past Nyquist.
+pub fn micro_grad(p: vec3, micro: f32, fp: f32) -> vec3 {
+    if micro <= 1.0e-3 {
+        return vec3(0.0)
+    }
+    let w1 = clamp(1.0 - (fp * 24.0 - 0.12) * 1.4, 0.0, 1.0)
+    let w2 = clamp(1.0 - (fp * 64.0 - 0.12) * 1.4, 0.0, 1.0)
+    let w3 = clamp(1.0 - (fp * 160.0 - 0.12) * 1.4, 0.0, 1.0)
+    // Orthonormal 3D rotation to break axis-aligned lattice artifacts between octaves.
+    let r0 = vec3(0.80, -0.48, 0.36)
+    let r1 = vec3(0.60, 0.64, -0.48)
+    let r2 = vec3(0.00, 0.60, 0.80)
+    var g = vec3(0.0)
+    if w1 > 0.01 {
+        let q = p * 24.0
+        let h = 0.06
+        let g1 = vec3(
+            value_noise(q + vec3(h, 0.0, 0.0)) - value_noise(q - vec3(h, 0.0, 0.0)),
+            value_noise(q + vec3(0.0, h, 0.0)) - value_noise(q - vec3(0.0, h, 0.0)),
+            value_noise(q + vec3(0.0, 0.0, h)) - value_noise(q - vec3(0.0, 0.0, h)),
+        ) * (0.5 * w1 / h)
+        g += g1
+    }
+    if w2 > 0.01 {
+        let pr = vec3(dot(r0, p), dot(r1, p), dot(r2, p))
+        let q = pr * 64.0 + vec3(17.3, -9.1, 5.7)
+        let h = 0.06
+        let gl = vec3(
+            value_noise(q + vec3(h, 0.0, 0.0)) - value_noise(q - vec3(h, 0.0, 0.0)),
+            value_noise(q + vec3(0.0, h, 0.0)) - value_noise(q - vec3(0.0, h, 0.0)),
+            value_noise(q + vec3(0.0, 0.0, h)) - value_noise(q - vec3(0.0, 0.0, h)),
+        ) * (0.32 * w2 / h)
+        g += r0 * gl.x + r1 * gl.y + r2 * gl.z
+    }
+    if w3 > 0.01 {
+        let pr = vec3(dot(r2, p), dot(r0, p), dot(r1, p))
+        let q = pr * 160.0 + vec3(-23.7, 11.4, -31.2)
+        let h = 0.06
+        let gl = vec3(
+            value_noise(q + vec3(h, 0.0, 0.0)) - value_noise(q - vec3(h, 0.0, 0.0)),
+            value_noise(q + vec3(0.0, h, 0.0)) - value_noise(q - vec3(0.0, h, 0.0)),
+            value_noise(q + vec3(0.0, 0.0, h)) - value_noise(q - vec3(0.0, 0.0, h)),
+        ) * (0.18 * w3 / h)
+        g += r2 * gl.x + r0 * gl.y + r1 * gl.z
+    }
+    g * (micro * 0.085)
+}
+
+/// Projects a world-space surface height gradient `grad` onto the tangent plane of unit normal `n`
+/// (Mikkelsen 2010), clamps steep jumps, guards NaN/Inf, and packs `(du, dv)` in `tangent_basis(n)`.
+pub fn pack_tilt(n: vec3, grad: vec3) -> vec2 {
+    let g2 = dot(grad, grad)
+    if !(g2 > 1.0e-12 && g2 < 1.0e12) {
+        return vec2(0.0)
+    }
+    var gt = grad - n * dot(grad, n)
+    let l2 = dot(gt, gt)
+    if !(l2 > 1.0e-12 && l2 < 1.0e12) {
+        return vec2(0.0)
+    }
+    if l2 > 0.81 {
+        gt = gt * (0.9 / sqrt(l2))
+    }
+    let (u, v) = tangent_basis(n)
+    vec2(dot(gt, u), dot(gt, v))
+}
+
+/// Applies packed tangent-space bump tilt `(du, dv)` to geometric normal `n` while keeping the
+/// perturbed shading normal finite and facing the viewer (`dot(n_shade, to) > 0.03`).
+pub fn apply_tilt(n: vec3, tilt: vec2, to: vec3) -> vec3 {
+    let t2 = dot(tilt, tilt)
+    if !(t2 > 1.0e-8 && t2 < 4.0) {
+        return n
+    }
+    let (u, v) = tangent_basis(n)
+    let raw = n - u * tilt.x - v * tilt.y
+    let r2 = dot(raw, raw)
+    if !(r2 > 1.0e-6 && r2 < 1.0e6) {
+        return n
+    }
+    let n_raw = raw * (1.0 / sqrt(r2))
+    let ndv = dot(n_raw, to)
+    if ndv >= 0.03 {
+        n_raw
+    } else {
+        normalize(mix(n, n_raw, clamp(dot(n, to) / max(dot(n, to) - ndv, 1.0e-4), 0.0, 0.85)))
     }
 }
 
@@ -160,7 +259,18 @@ impl Substance {
         let a2 = a * a
         let f0 = self.f0()
         let f = fresnel_schlick(f0, vdh) * sw
-        let spec = f * (ggx_d(ndh, a2) * ggx_v(max(ndl, 1.0e-4), ndv, a2))
+        // Reciprocal multi-scatter GGX compensation (Kulla-Conty 2017): adds the multiple-bounce
+        // microfacet lobe f_ms = F_ms * (1 - E(v)) * (1 - E(l)) / (π * (1 - E_avg)) using an
+        // analytic directional-albedo fit for height-correlated Smith-GGX so rough metals recover
+        // lost energy while strictly conserving energy (white furnace <= 1.0).
+        let inv_a = 1.0 / (1.0 + 0.45 * a)
+        let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+        let el = clamp(1.0 - a * (0.30 - 0.10 * max(ndl, 1.0e-4)) * inv_a, 0.5, 1.0)
+        let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
+        let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
+        let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
+        let spec_ms = f_ms_col * ((1.0 - ev) * (1.0 - el) * ONE_OVER_PI / max(1.0 - e_avg, 1.0e-4)) * sw
+        let spec = f * (ggx_d(ndh, a2) * ggx_v(max(ndl, 1.0e-4), ndv, a2)) + spec_ms
 
         let kd = (vec3(1.0) - f) *
             (1.0 - clamp(self.metallic, 0.0, 1.0)) *
@@ -201,7 +311,14 @@ impl Substance {
         let f = fresnel_schlick_rough(f0, ndv, r) * sw
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
         let e = env_brdf_approx(r, ndv)
-        var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * ((f0 * e.x + vec3(e.y)) * sw)
+        let a = r * r
+        let inv_a = 1.0 / (1.0 + 0.45 * a)
+        let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+        let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
+        let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
+        let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
+        let spec_env = ((f0 * e.x + vec3(e.y)) + f_ms_col * (1.0 - ev)) * sw
+        var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * spec_env
         if self.coat > 1.0e-4 {
             let fc = fresnel_schlick(vec3(0.04), ndv).x * clamp(self.coat, 0.0, 1.0)
             out = out * ((1.0 - fc) * (1.0 - fc)) + sharp * fc
@@ -209,21 +326,34 @@ impl Substance {
         out
     }
 
+    /// Physical subsurface wrap and thickness-attenuated back-scattering from an emitter with
+    /// incident radiance `light_rad` arriving from unit direction `from`, through `thickness` m of
+    /// matter. Returns zero when `subsurface <= 1e-4`.
+    pub fn subsurface_direct(self, n: vec3, from: vec3, to: vec3, light_rad: vec3, thickness: f32) -> vec3 {
+        if self.subsurface <= 1.0e-4 {
+            return vec3(0.0)
+        }
+        let sss = clamp(self.subsurface, 0.0, 1.0) * (1.0 - clamp(self.metallic, 0.0, 1.0))
+        let ndl_raw = dot(n, from)
+        let ndl = max(ndl_raw, 0.0)
+        // Beer-Lambert optical extinction through `thickness` m of translucent medium (wax/flesh).
+        let sigma = 18.0 / max(sss, 0.08)
+        let atten = exp(-max(thickness, 0.0) * sigma)
+        // Energy-conserving wrap diffuse across the terminator + forward-peaked back-scatter lobe.
+        let wrap = clamp((ndl_raw + 0.55) / 1.55, 0.0, 1.0)
+        let back = pow(clamp(dot(to, normalize(-from + n * 0.4)), 0.0, 1.0), 3.0)
+        // Deep saturated scatter tint (albedo^1.5 shifts wax/skin warmer as light penetrates).
+        let tint = self.albedo * sqrt(max(self.albedo, vec3(0.02)))
+        tint * light_rad * (sss * ONE_OVER_PI * atten * (max(wrap - ndl, 0.0) * 0.55 + back * 0.45))
+    }
+
     /// Direct light contribution from a directional or local emitter with irradiance `light_rad`
     /// arriving from unit direction `from`, including optional subsurface wrap translucency.
     pub fn shade_direct(self, n: vec3, from: vec3, to: vec3, light_rad: vec3) -> vec3 {
-        let ndl_raw = dot(n, from)
-        let ndl = max(ndl_raw, 0.0)
+        let ndl = max(dot(n, from), 0.0)
         var out = if ndl > 0.0 { self.scatters(n, from, to) * light_rad * ndl } else { vec3(0.0) }
         if self.subsurface > 1.0e-4 {
-            let sss = clamp(self.subsurface, 0.0, 1.0) * (1.0 - clamp(self.metallic, 0.0, 1.0))
-            // Energy-conserving wrap diffuse + view-dependent back-scattered glow.
-            let wrap = clamp((ndl_raw + 0.5) / 1.5, 0.0, 1.0)
-            let back = pow(clamp(dot(to, normalize(-from + n * 0.45)), 0.0, 1.0), 3.0)
-            let sss_tint = self.albedo * sqrt(max(self.albedo, vec3(0.02)))
-            out += sss_tint *
-                light_rad *
-                (sss * ONE_OVER_PI * (max(wrap - ndl, 0.0) * 0.45 + back * 0.35))
+            out += self.subsurface_direct(n, from, to, light_rad, 0.03)
         }
         out
     }

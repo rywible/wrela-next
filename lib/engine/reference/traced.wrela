@@ -19,7 +19,7 @@
 
 use matter::matter::Matter
 use matter::sky::{Sky, Sun, seen}
-use matter::substance::Substance
+use matter::substance::{Substance, fresnel_schlick, ior_to_f0}
 use picture::eye::View
 use picture::look::{Look, Seen}
 use picture::screen::luma
@@ -295,6 +295,61 @@ pub fn lit<M: Field<Substance>, S: Sky>(
         if t_sun < 0.0 {
             e += sun_val
         }
+        if s.subsurface > 1.0e-4 {
+            let sun_thick = if t_sun < 0.0 { 0.015 } else { 0.06 }
+            e += s.subsurface_direct(n, sun.way, to, sun.light * (if t_sun < 0.0 { 1.0 } else { 0.25 }), sun_thick)
+        }
+    } else if s.subsurface > 1.0e-4 {
+        e += s.subsurface_direct(n, sun.way, to, sun.light * 0.25, 0.06)
+    }
+    if s.transmission > 0.01 && s.ior > 1.001 {
+        let ior = max(s.ior, 1.02)
+        let f_in = fresnel_schlick(vec3(ior_to_f0(ior)), max(dot(n, to), 0.0)).x
+        let inc = -to
+        let eta = 1.0 / ior
+        let cos_i = clamp(-dot(inc, n), 0.0, 1.0)
+        let k_in = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
+        let r_in = normalize(inc * eta + n * (eta * cos_i - sqrt(max(k_in, 0.0))))
+        var p_cur = p - n * 0.002
+        var thick: f32 = 0.0
+        for _step in 0..64 {
+            let dv = m.far(p_cur)
+            if dv >= 0.0 {
+                break
+            }
+            let adv = max(-dv, 0.001)
+            p_cur += r_in * adv
+            thick += adv
+            if thick > 2.0 {
+                break
+            }
+        }
+        thick = max(thick, 0.004)
+        var n_exit = facing_far(m, p_cur, r_in)
+        if dot(n_exit, r_in) < 0.0 {
+            n_exit = -n_exit
+        }
+        let cos_e = clamp(-dot(r_in, -n_exit), 0.0, 1.0)
+        let k_out = 1.0 - ior * ior * (1.0 - cos_e * cos_e)
+        let r_out = if k_out >= 0.0 {
+            normalize(r_in * ior - n_exit * (ior * cos_e - sqrt(k_out)))
+        } else {
+            r_in - n_exit * (2.0 * dot(r_in, n_exit))
+        }
+        let o_bg = p_cur + n_exit * 0.004
+        let t_bg = entered(m, o_bg, r_out, 0.0, ends(m, o_bg, r_out))
+        var bg_rad = vec3(0.0)
+        if t_bg < 0.0 {
+            bg_rad = seen(sky, r_out)
+        } else {
+            let p_bg = o_bg + r_out * t_bg
+            let s_bg = m.made_of(p_bg)
+            let n_bg = facing_far(m, p_bg, -r_out)
+            bg_rad = s_bg.given_off() + s_bg.scatters(n_bg, sun.way, -r_out) * (sun.light * max(dot(n_bg, sun.way), 0.0)) + s_bg.scatters(n_bg, n_bg, -r_out) * (sky.light(n_bg) * PI)
+        }
+        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
+        let absorb = exp(-sigma_a * thick)
+        e += bg_rad * (absorb * ((1.0 - f_in) * clamp(s.transmission, 0.0, 1.0)))
     }
     var r: u32 = 0
     while r < MOST_RAYS && r < rays {

@@ -22,15 +22,16 @@
 use matter::matter::{Matter, SCOPE, matter}
 use matter::medium::{Medium, NoMedium}
 use matter::sky::{Sky, Sun}
-use matter::substance::Substance
+use matter::substance::{Substance, apply_tilt, fresnel_schlick, ior_to_f0, lambert, micro_grad, pack_tilt}
 use march::lights::{Light, LightPatch, Lights, lights, lights_scattered}
+use march::post::{Post, post}
 use march::probes::{ProbeField, Probes, probed_round, probes, probes_read}
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
 use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
 use march::skylight::{SkyCache, sky_cache, sky_irradiance, sky_specular}
 use picture::eye::{Eye, View, view}
-use picture::look::{Look, Seen}
+use picture::look::Look
 use picture::picture::{Picture, picture}
 use picture::screen::cover
 use std::collections::Vec
@@ -709,6 +710,12 @@ impl Surface for NoOccluder {
     }
 }
 
+impl Field<Substance> for NoOccluder {
+    fn channels(self, _p: vec3) -> Substance {
+        lambert(vec3(0.0))
+    }
+}
+
 /// Orthographic sun shadow map parameters for a medium (`med_sun_cast`, `through_medium`):
 /// `bound = (cx, cy, cz, radius)`, `axis_a = (ax, ay, az, inv_diam)`, `axis_c = (cx, cy, cz, 0)`.
 pub struct MedSun: Copy + GpuData {
@@ -760,16 +767,14 @@ fn med_sun_cast<O: Surface>(occ: O, ms: MedSun, sun_way: vec3, out: mut Texels<R
     out.store(id, if hit { r - t } else { -1.0e9 })
 }
 
-/// Each pixel's colour (linear, the look's): the sky where its ray met nothing (with the sun's
-/// disc); else the light leaving its surface toward the eye: what it gives off, the sun as its
-/// ray toward it found it, the frame's other lights as theirs did, and the light all round it
-/// (`Substance::ambient`: the sky's, prefiltered, as much as the world round it lets through, and
-/// the world's own, as the probes round it saw them).
+/// Each pixel's linear HDR radiance (`xyz`, clamped to f16-safe range, and `s.transmission` in `w`):
+/// the sky where its ray met nothing (with the sun's disc); else the light leaving its surface
+/// toward the eye: what it gives off, the sun as its ray toward it found it, the frame's other
+/// lights as theirs did, and the light all round it (`Substance::ambient`).
 @fragment
-fn lit<M: Field<Substance>, L: Look, D: Medium>(
+fn lit<M: Field<Substance>, D: Medium>(
     pixel: FragCoord,
     w: Asked<M>,
-    look: L,
     medium: D,
     med_sun: Texture<R32Float>,
     ms: MedSun,
@@ -785,6 +790,7 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     stuff_a: Texture<Rgba16Float>,
     stuff_b: Texture<Rgba16Float>,
     stuff_c: Texture<Rgba16Float>,
+    shade_n: Texture<Rgba16Float>,
     which: Texture<R32Uint>,
     given: const bool,
     also: Texture<Rgba32Float>,
@@ -800,6 +806,61 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     let y = u32(pixel.position.y)
     let d = v.ray(pixel.position.xy)
     let at = place.load(x, y)
+    let p_raw = if at.w > 0.0 { v.at + d * at.w } else { vec3(0.0) }
+    let fp = footprint(v) * max(at.w, 0.0)
+    // Resolve surface material and height offset in uniform control flow so screen-space Mikkelsen
+    // 2010 derivatives (`dpdx`, `dpdy`) evaluate legally across every 2x2 pixel quad.
+    var h_bump = 0.0
+    var m_tilt = vec2(0.0)
+    var s = lambert(vec3(0.0))
+    if at.w > 0.0 {
+        let n = at.xyz
+        if given && (!two || which.load(x, y) != 0) {
+            let bm = shade_n.load(x, y)
+            h_bump = bm.x
+            m_tilt = bm.yz
+            s = given_at(stuff_a, stuff_b, stuff_c, x, y)
+        } else {
+            let f0 = w.within(p_raw)
+            if given && f0 > 0.75 * fp {
+                let bm = shade_n.load(x, y)
+                h_bump = bm.x
+                m_tilt = bm.yz
+                s = given_at(stuff_a, stuff_b, stuff_c, x, y)
+            } else {
+                var pm = p_raw
+                let cos_in = -dot(d, n)
+                let st = w.steep()
+                if cos_in > 0.15 && abs(f0) < 0.75 * st * fp {
+                    let p1 = p_raw + d * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
+                    let f1 = w.within(p1)
+                    if abs(f1) < abs(f0) {
+                        pm = p1
+                        if abs(f1) > 0.05 * fp {
+                            let p2 = pm + d * clamp(f1 / cos_in, -4.0 * fp, 4.0 * fp)
+                            if abs(w.within(p2)) < abs(f1) {
+                                pm = p2
+                            }
+                        }
+                    } else if st > 1.001 {
+                        let pc = p_raw + d * clamp(f0 / (st * cos_in), -4.0 * fp, 4.0 * fp)
+                        if abs(w.within(pc)) < abs(f0) {
+                            pm = pc
+                        }
+                    }
+                }
+                s = w.made_of(pm)
+                h_bump = s.bump
+                if s.micro > 0.01 {
+                    m_tilt = pack_tilt(n, micro_grad(pm, s.micro, fp))
+                }
+            }
+        }
+    }
+    let dpx = dpdx(p_raw)
+    let dpy = dpdy(p_raw)
+    let dhx = dpdx(h_bump)
+    let dhy = dpdy(h_bump)
     // (The medium's light along the ray, before what is behind it: `through_medium`.)
     let jitter = fract(52.9829189 * fract(0.06711056 * pixel.position.x + 0.00583715 * pixel.position.y))
     if at.w <= 0.0 {
@@ -811,65 +872,280 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
         if D::ACTIVE {
             behind = through_medium(medium, med_sun, ms, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, jitter)
         }
-        return vec4(look.tone(Seen { light: behind }), 1.0)
+        return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
     }
     let n = at.xyz
-    let p = v.at + d * at.w
-    // (Given where another way drew the surface; beside it, `two`, where the world's own matter
-    // is at it, the world's. Pull a field hit along the ray onto the zero level set before asking
-    // its finish, matching `Store::finish_fs`, so grazing surfaces don't shift across fine grain.)
-    let s = if given && (!two || which.load(x, y) != 0) {
-        given_at(stuff_a, stuff_b, stuff_c, x, y)
-    } else {
-        let fp = footprint(v) * at.w
-        let f0 = w.within(p)
-        if given && f0 > 0.75 * fp {
-            given_at(stuff_a, stuff_b, stuff_c, x, y)
-        } else {
-            var pm = p
-            let cos_in = -dot(d, n)
-            let st = w.steep()
-            if cos_in > 0.15 && abs(f0) < 0.75 * st * fp {
-                let p1 = p + d * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
-                let f1 = w.within(p1)
-                if abs(f1) < abs(f0) {
-                    pm = p1
-                    if abs(f1) > 0.05 * fp {
-                        let p2 = pm + d * clamp(f1 / cos_in, -4.0 * fp, 4.0 * fp)
-                        if abs(w.within(p2)) < abs(f1) {
-                            pm = p2
-                        }
-                    }
-                } else if st > 1.001 {
-                    let pc = p + d * clamp(f0 / (st * cos_in), -4.0 * fp, 4.0 * fp)
-                    if abs(w.within(pc)) < abs(f0) {
-                        pm = pc
-                    }
-                }
+    let p = p_raw
+    let to = -d
+    var tilt = m_tilt
+    let max_dp2 = max(dot(dpx, dpx), dot(dpy, dpy))
+    if (abs(dhx) + abs(dhy) > 1.0e-7) && max_dp2 < 25.0 * fp * fp {
+        let r1 = cross(dpy, n)
+        let r2 = cross(n, dpx)
+        let det = dot(dpx, r1)
+        if abs(det) > 1.0e-12 {
+            let sg = (r1 * dhx + r2 * dhy) / det
+            let sg2 = dot(sg, sg)
+            if sg2 > 1.0e-12 && sg2 < 1.0e8 {
+                tilt += pack_tilt(n, sg)
             }
-            w.made_of(pm)
         }
     }
-    let to = -d
+    let ns = if dot(tilt, tilt) > 1.0e-8 { apply_tilt(n, tilt, to) } else { n }
     // (And, `two`, the sun as another way's rays toward it saw it too: the less of the two.)
     let seen = sun_seen(sun.load(x, y), n, star.way)
     let vis = if two { sun_seen(min_sun(sun.load(x, y), also.load(x, y)), n, star.way) } else { seen }
     var e = s.given_off()
-    e += s.scatters(n, star.way, to) * star.light * (max(dot(n, star.way), 0.0) * vis.vis())
+    e += s.scatters(ns, star.way, to) * star.light * (max(dot(ns, star.way), 0.0) * vis.vis())
+    if s.subsurface > 1.0e-4 {
+        // Approximate sun subsurface wrap and backlit glow (0.04 m nominal optical path when
+        // shadowed from behind, 0.015 m across sunlit terminator).
+        let sun_thick = if vis.vis() > 0.5 { 0.015 } else { 0.06 }
+        e += s.subsurface_direct(ns, star.way, to, star.light * max(vis.vis(), 0.25), sun_thick)
+    }
     // (And the frame's other lights, each pixel's brightest, as their rays saw them.)
     if lights_n > 0 {
-        e += lights_scattered(s, p, n, to, lights, light_patches, lights_n, light_depth)
+        e += lights_scattered(s, p, ns, to, lights, light_patches, lights_n, light_depth)
     }
     // (The light all round it: the sky's, prefiltered (`march::skylight`), as much as the world
     // round the surface lets it through, and the world's own: the probes round it,
     // `march::probes`.)
-    let refl = n * (2.0 * dot(n, to)) - to
-    let (irr, glossy, sharp) = probed_round(probes_read(probes, p, n), n, refl, sky_irradiance(diff, smp, n), sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness), sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04))
-    e += s.ambient(n, to, irr, glossy, sharp)
-    if D::ACTIVE {
+    let refl = ns * (2.0 * dot(ns, to)) - to
+    let (irr, glossy, sharp) = probed_round(probes_read(probes, p, ns), ns, refl, sky_irradiance(diff, smp, ns), sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness), sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04))
+    e += s.ambient(ns, to, irr, glossy, sharp)
+    if D::ACTIVE && s.transmission <= 0.01 {
         e = through_medium(medium, med_sun, ms, v.at, d, at.w, e, star, around[0].xyz, jitter)
     }
-    vec4(look.tone(Seen { light: e }), 1.0)
+    vec4(min(max(e, vec3(0.0)), vec3(60000.0)), s.transmission)
+}
+
+/// Fast 3-tap forward-difference outward normal for refraction exit/background hits.
+fn refract_normal_w<M: Field<Substance>>(w: Asked<M>, p: vec3, d0: f32, h: f32) -> vec3 {
+    let g = vec3(
+        w.within(p + vec3(h, 0.0, 0.0)) - d0,
+        w.within(p + vec3(0.0, h, 0.0)) - d0,
+        w.within(p + vec3(0.0, 0.0, h)) - d0,
+    )
+    let l2 = dot(g, g)
+    if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+}
+
+fn refract_normal_occ<O: Field<Substance>>(occ: O, p: vec3, d0: f32, h: f32) -> vec3 {
+    let g = vec3(
+        occ.distance(p + vec3(h, 0.0, 0.0)) - d0,
+        occ.distance(p + vec3(0.0, h, 0.0)) - d0,
+        occ.distance(p + vec3(0.0, 0.0, h)) - d0,
+    )
+    let l2 = dot(g, g)
+    if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+}
+
+/// Snell's law refraction of unit incident ray `inc` against outward normal `n` with ratio `eta = n1 / n2`.
+/// Returns `(dir, ok)` where `ok == false` signals total internal reflection.
+fn snell(inc: vec3, n: vec3, eta: f32) -> (vec3, bool) {
+    let cos_i = clamp(-dot(inc, n), 0.0, 1.0)
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
+    if k < 0.0 {
+        (inc - n * (2.0 * dot(inc, n)), false)
+    } else {
+        let r = inc * eta + n * (eta * cos_i - sqrt(k))
+        let l2 = dot(r, r)
+        (if l2 > 1.0e-12 { r * (1.0 / sqrt(l2)) } else { inc }, true)
+    }
+}
+
+/// Sky radiance along `way` including the sun's disc and roughness blur.
+fn refract_sky(
+    spec0: Texture<Rgba16Float>,
+    spec1: Texture<Rgba16Float>,
+    spec2: Texture<Rgba16Float>,
+    diff: Texture<Rgba16Float>,
+    smp: Sampler,
+    star: Sun,
+    way: vec3,
+    rough: f32,
+) -> vec3 {
+    var col = sky_specular(spec0, spec1, spec2, diff, smp, way, rough)
+    let c = cos(max(star.size, rough * 0.08))
+    if dot(way, star.way) >= c {
+        col += star.light / (TAU * max(1.0 - c, 1.0e-9))
+    }
+    col
+}
+
+/// Dedicated real-time physical refraction pass (runs only when a scene has transmissive matter):
+/// opaque pixels copy `hdr_in` in one load; transmissive pixels trace Snell refraction through the
+/// glass SDF interior (`w` or `occ`), handle total internal reflection, apply Beer-Lambert optical
+/// absorption and 3-channel chromatic dispersion, and sample screen-space HDR or traced background
+/// geometry and dispersed sky.
+@fragment
+fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
+    pixel: FragCoord,
+    w: Asked<M>,
+    occ: O,
+    medium: D,
+    med_sun: Texture<R32Float>,
+    ms: MedSun,
+    v: View,
+    hdr_in: Texture<Rgba16Float>,
+    place: Texture<Rgba32Float>,
+    star: Sun,
+    spec0: Texture<Rgba16Float>,
+    spec1: Texture<Rgba16Float>,
+    spec2: Texture<Rgba16Float>,
+    diff: Texture<Rgba16Float>,
+    smp: Sampler,
+    stuff_a: Texture<Rgba16Float>,
+    stuff_b: Texture<Rgba16Float>,
+    stuff_c: Texture<Rgba16Float>,
+    which: Texture<R32Uint>,
+    given: const bool,
+    two: const bool,
+    around: [vec4],
+    probes: ProbeField,
+) -> vec4 {
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let base = hdr_in.load(x, y)
+    if base.w <= 0.01 {
+        return vec4(base.xyz, 1.0)
+    }
+    let at = place.load(x, y)
+    if at.w <= 0.0 {
+        return vec4(base.xyz, 1.0)
+    }
+    let d = v.ray(pixel.position.xy)
+    let n = at.xyz
+    let p = v.at + d * at.w
+    let fp = footprint(v) * at.w
+    let from_store = given && (!two || which.load(x, y) != 0)
+    let s = if from_store {
+        given_at(stuff_a, stuff_b, stuff_c, x, y)
+    } else {
+        w.made_of(p)
+    }
+    let trans = clamp(s.transmission, 0.0, 1.0)
+    let ior = max(s.ior, 1.02)
+    let to = -d
+    let ndv = clamp(dot(n, to), 0.0, 1.0)
+    let f_in = fresnel_schlick(vec3(ior_to_f0(ior)), ndv).x
+
+    // 1. Snell refraction into the dielectric interior (at most 10 steps on the glass's own SDF).
+    let (r_in, _) = snell(d, n, 1.0 / ior)
+    var p_cur = p - n * max(fp * 1.5, 0.003)
+    var thick: f32 = 0.0
+    var dv_exit: f32 = 0.0
+    for _step in 0..10 {
+        let dv = if from_store && two { occ.distance(p_cur) } else { w.within(p_cur) }
+        dv_exit = dv
+        if dv >= 0.0 {
+            break
+        }
+        let adv = max(-dv, 0.005)
+        p_cur += r_in * adv
+        thick += adv
+        if thick > 1.2 {
+            break
+        }
+    }
+    thick = max(thick, 0.006)
+    let nh = max(fp * 1.5, 0.0025)
+    var n_exit = if from_store && two {
+        refract_normal_occ(occ, p_cur, dv_exit, nh)
+    } else {
+        refract_normal_w(w, p_cur, dv_exit, nh)
+    }
+    if dot(n_exit, r_in) < 0.0 {
+        n_exit = -n_exit
+    }
+
+    // 2. Exit refraction into air with total-internal-reflection detection.
+    let (r_out, ok_exit) = snell(r_in, -n_exit, ior)
+    let tir_boost = if ok_exit { 1.0 } else { 1.35 }
+
+    // 3. Trace refracted exit ray through the stored scene (or world) in <= 16 steps.
+    let o_bg = p_cur + n_exit * max(fp * 2.0, 0.006)
+    var t_bg: f32 = 0.0
+    var hit_bg = false
+    var dv_bg: f32 = 0.0
+    for _step in 0..16 {
+        let dv = if two { occ.distance(o_bg + r_out * t_bg) } else { w.within(o_bg + r_out * t_bg) }
+        dv_bg = dv
+        if dv < max(0.004, 0.004 * t_bg) {
+            hit_bg = true
+            break
+        }
+        t_bg += max(dv, 0.015)
+        if t_bg > 35.0 {
+            break
+        }
+    }
+
+    let rough_bg = clamp(s.roughness * 0.5, 0.0, 0.6)
+    var bg_rad = vec3(0.0)
+    if hit_bg {
+        let p_bg = o_bg + r_out * t_bg
+        // Try screen-space linear HDR first when the refracted background hit is visible and
+        // unoccluded on screen (carries full shadows, local lights, and reflections for free).
+        let sp = v.pixel_of(p_bg)
+        var used_ss = false
+        if sp.x >= 1.0 && sp.y >= 1.0 && sp.x < v.size.x - 1.0 && sp.y < v.size.y - 1.0 {
+            let sx = u32(sp.x)
+            let sy = u32(sp.y)
+            let ss_h = hdr_in.load(sx, sy)
+            let ss_p = place.load(sx, sy)
+            let eye_dist = length(p_bg - v.at)
+            if ss_h.w <= 0.01 && ss_p.w > 0.0 && abs(ss_p.w - eye_dist) < 0.25 + 0.08 * eye_dist {
+                bg_rad = ss_h.xyz
+                used_ss = true
+            }
+        }
+        if !used_ss {
+            let s_bg = if two { occ.channels(p_bg) } else { w.made_of(p_bg) }
+            let bg_h = max(0.004, 0.004 * t_bg)
+            let n_bg = if two {
+                refract_normal_occ(occ, p_bg, dv_bg, bg_h)
+            } else {
+                refract_normal_w(w, p_bg, dv_bg, bg_h)
+            }
+            let to_bg = -r_out
+            let ndl_bg = max(dot(n_bg, star.way), 0.0)
+            var e_bg = s_bg.given_off()
+            e_bg += s_bg.scatters(n_bg, star.way, to_bg) * star.light * (ndl_bg * 0.7)
+            let refl_bg = n_bg * (2.0 * dot(n_bg, to_bg)) - to_bg
+            let (irr_bg, glossy_bg, sharp_bg) = probed_round(
+                probes_read(probes, p_bg, n_bg),
+                n_bg,
+                refl_bg,
+                sky_irradiance(diff, smp, n_bg),
+                sky_specular(spec0, spec1, spec2, diff, smp, refl_bg, s_bg.roughness),
+                sky_specular(spec0, spec1, spec2, diff, smp, refl_bg, 0.04),
+            )
+            e_bg += s_bg.ambient(n_bg, to_bg, irr_bg, glossy_bg, sharp_bg)
+            bg_rad = e_bg
+        }
+    } else {
+        // Chromatically dispersed sky refraction (3-channel IOR spread across RGB).
+        let disp = 0.028
+        let (r_r, ok_r) = snell(r_in, -n_exit, max(ior - disp, 1.01))
+        let (r_b, ok_b) = snell(r_in, -n_exit, ior + disp)
+        let dir_r = if ok_r { r_r } else { r_out }
+        let dir_b = if ok_b { r_b } else { r_out }
+        let sky_r = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_r, rough_bg).x
+        let sky_g = refract_sky(spec0, spec1, spec2, diff, smp, star, r_out, rough_bg).y
+        let sky_b = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_b, rough_bg).z
+        bg_rad = vec3(sky_r, sky_g, sky_b)
+    }
+
+    // 4. Physical Beer-Lambert optical absorption through glass thickness `thick`.
+    let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
+    let absorb = exp(-sigma_a * thick)
+    var total = base.xyz + bg_rad * (absorb * ((1.0 - f_in) * trans * tir_boost))
+    if D::ACTIVE {
+        let jitter = fract(52.9829189 * fract(0.06711056 * pixel.position.x + 0.00583715 * pixel.position.y))
+        total = through_medium(medium, med_sun, ms, v.at, d, at.w, total, star, around[0].xyz, jitter)
+    }
+    vec4(min(max(total, vec3(0.0)), vec3(60000.0)), 1.0)
 }
 
 /// The steps an eye's ray takes through a medium (`through_medium`): one each `MEDIUM_STEP` m of
@@ -1096,6 +1372,8 @@ pub struct MarchSight {
     pub stuff_a: Texture<Rgba16Float>,
     pub stuff_b: Texture<Rgba16Float>,
     pub stuff_c: Texture<Rgba16Float>,
+    /// Per-pixel packed tangent-space bump/micro normal tilt (`Rgba16Float`, `.xy = (du, dv)`).
+    pub shade_n: Texture<Rgba16Float>,
     /// Which instance of a store each pixel's surface is (its number and 1; 0 for none: drawn
     /// another way): what its finish is worked out by (`store::Store::finished`).
     pub which: Texture<R32Uint>,
@@ -1106,6 +1384,11 @@ pub struct MarchSight {
     scale: u32,
     jitter: bool,
     pub up: Upscale,
+    /// Linear HDR render target (`lit` -> optional `refract_glass` -> `up` / `post`).
+    hdr: Texture<Rgba16Float>,
+    hdr_b: Texture<Rgba16Float>,
+    pub post: Post,
+    transmissive: bool,
     /// Each pixel's ray's state, by turns in one and the other, the eye's and then the sun's.
     state_a: Texture<Rgba32Float>,
     state_b: Texture<Rgba32Float>,
@@ -1168,6 +1451,7 @@ pub fn march_sight() -> MarchSight {
         stuff_a: texture(width: 1, height: 1),
         stuff_b: texture(width: 1, height: 1),
         stuff_c: texture(width: 1, height: 1),
+        shade_n: texture(width: 1, height: 1),
         which: texture(width: 1, height: 1),
         stuff_given: false,
         probe: buffer(64),
@@ -1184,6 +1468,10 @@ pub fn march_sight() -> MarchSight {
         scale: 1,
         jitter: false,
         up: upscale(),
+        hdr: texture(width: 1, height: 1),
+        hdr_b: texture(width: 1, height: 1),
+        post: post(),
+        transmissive: false,
         state_a: texture(width: 1, height: 1),
         state_b: texture(width: 1, height: 1),
         sun_a: texture(width: 1, height: 1),
@@ -1239,9 +1527,11 @@ impl MarchSight {
         }
         self.drawn = picture(width, height)
         self.drawn.placed = true
+        self.hdr = texture(width: width, height: height)
         self.stuff_a = texture(width: width, height: height)
         self.stuff_b = texture(width: width, height: height)
         self.stuff_c = texture(width: width, height: height)
+        self.shade_n = texture(width: width, height: height)
         self.which = texture(width: width, height: height)
         self.state_a = texture(width: width, height: height)
         self.state_b = texture(width: width, height: height)
@@ -1302,13 +1592,19 @@ impl MarchSight {
         if self.scale > 1 || self.jitter { v.moved(jitter_of(self.frames + 1)) } else { v }
     }
 
-    /// The screen's picture: the upscale's, or what it drew where it draws the screen's size.
+    /// The screen's picture: the post-processed upscaled frame, or what it drew at screen size.
     pub fn show(self) {
         if self.scale > 1 {
-            self.up.shown()
+            self.post.shown()
         } else {
             picture::screen::show(self.drawn.colour)
         }
+    }
+
+    /// Tells the marcher whether the stored world has any transmissive kinds so `refract_glass`
+    /// runs only when glass, water, or crystal is present.
+    pub fn set_transmissive(mut self, has: bool) {
+        self.transmissive = has
     }
 
 
@@ -1438,8 +1734,9 @@ impl MarchSight {
         self.draw_in_shadowed(world, NoOccluder {}, medium, sky, look, eye, width, height)
     }
 
-    /// As `draw_in`, with `occ` shadowing the sun along each step of `medium`.
-    pub fn draw_in_shadowed<W: World, O: Surface + Copy + GpuData, D: Medium, S: Sky, L: Look>(
+    /// As `draw_in`, with `occ` shadowing the sun along each step of `medium` and providing stored
+    /// background geometry and materials to `refract_glass`.
+    pub fn draw_in_shadowed<W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
         mut self,
         world: W,
         occ: O,
@@ -1716,18 +2013,18 @@ impl MarchSight {
             dispatch(med_sun_cast.bind(occ: occ, ms: ms, sun_way: star.way, out: mut self.med_sun), over: (MED_SUN_SIZE, MED_SUN_SIZE))
         }
         let pf = self.probed()
-        let lp = begin_pass(mut self.drawn.colour, keep: false)
+        let lp = begin_pass(mut self.hdr, keep: false)
         if sun_last_a {
             for k in 0..band_count(lb, height) {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         } else {
@@ -1735,18 +2032,55 @@ impl MarchSight {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, shade_n: self.shade_n, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         }
         lp.end()
+        let do_refract = if self.stuff_given && !self.two_suns {
+            self.transmissive
+        } else {
+            self.transmissive || world.field().field_facts().may_transmit
+        }
+        if do_refract {
+            if self.hdr_b.width() != width || self.hdr_b.height() != height {
+                self.hdr_b = texture(width: width, height: height)
+            }
+            label("march_refract")
+            let rp = begin_pass(mut self.hdr_b, keep: false)
+            if self.stuff_given {
+                if self.two_suns {
+                    draw(rp, cover, refract_glass.bind(w: w, occ: occ, medium: medium, med_sun: self.med_sun, ms: ms, v: v, hdr_in: self.hdr, place: self.drawn.place, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, two: true, around: self.around.items(), probes: pf), vertices: 3)
+                } else {
+                    draw(rp, cover, refract_glass.bind(w: w, occ: occ, medium: medium, med_sun: self.med_sun, ms: ms, v: v, hdr_in: self.hdr, place: self.drawn.place, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, two: false, around: self.around.items(), probes: pf), vertices: 3)
+                }
+            } else {
+                draw(rp, cover, refract_glass.bind(w: w, occ: occ, medium: medium, med_sun: self.med_sun, ms: ms, v: v, hdr_in: self.hdr, place: self.drawn.place, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: false, two: false, around: self.around.items(), probes: pf), vertices: 3)
+            }
+            rp.end()
+        }
         if self.scale > 1 {
-            self.up.made(self.drawn.colour, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+            if do_refract {
+                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+            } else {
+                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+            }
+            if self.up.into_a {
+                self.post.apply(look, self.up.hist_b)
+            } else {
+                self.post.apply(look, self.up.hist_a)
+            }
+        } else {
+            if do_refract {
+                self.post.apply_into(look, self.hdr_b, mut self.drawn.colour)
+            } else {
+                self.post.apply_into(look, self.hdr, mut self.drawn.colour)
+            }
         }
         if self.asked {
             self.asked = false
