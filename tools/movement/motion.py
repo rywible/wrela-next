@@ -102,11 +102,11 @@ class Body:
         hi = torch.zeros(self.freedom, device=device)
         self.balls = []
         for j in self.joints:
-            n = {"fixed": 0, "hinge": 1, "universal": 2, "ball": 3}[j["kind"]]
+            n = {"fixed": 0, "hinge": 1, "universal": 2, "ball": 3, "chain": 3, "slide": 3}[j["kind"]]
             for k in range(n):
                 lo[j["first"] + k] = j["lo"][k]
                 hi[j["first"] + k] = j["hi"][k]
-            if j["kind"] == "ball":
+            if j["kind"] in ("ball", "chain"):
                 self.balls.append(j["first"])
         self.lo, self.hi = lo, hi
         self.balls = torch.tensor(self.balls, dtype=torch.long, device=device)
@@ -131,13 +131,23 @@ class Body:
             return _about(0, q[..., f])
         if j["kind"] == "universal":
             return qmul(_about(0, q[..., f]), _about(1, q[..., f + 1]))
-        if j["kind"] == "ball":
+        if j["kind"] in ("ball", "chain"):
             r = torch.stack([q[..., f], torch.zeros_like(q[..., f]), q[..., f + 1]], -1)
             return qmul(turn_of_vector(r), _about(1, q[..., f + 2]))
+        if j["kind"] == "slide":
+            return _about(0, q[..., f + 2])
         shape = q.shape[:-1] + (4,)
         out = torch.zeros(shape, dtype=q.dtype, device=q.device)
         out[..., 3] = 1.0
         return out
+
+    def shift(self, s, q):
+        """Segment `s`'s joint's local translation (`joint::shift`, nonzero for `slide`)."""
+        j = self.joints[s]
+        if j["kind"] == "slide":
+            f = j["first"]
+            return torch.stack([torch.zeros_like(q[..., f]), q[..., f], q[..., f + 1]], -1)
+        return None
 
     def places(self, pose):
         """Each segment's frame (`Body::places`): its place [..., S, 3] and turn [..., S, 4]."""
@@ -146,8 +156,12 @@ class Body:
         for s in range(1, len(self.joints)):
             p = self.parent[s]
             at_q = self.at_q[s].expand(q.shape[:-1] + (4,))
+            at_t = self.at_t[s].expand(q.shape[:-1] + (3,))
+            sh = self.shift(s, q)
+            if sh is not None:
+                at_t = at_t + qrot(at_q, sh)
             fq = qmul(at_q, self.turn(s, q))
-            ts.append(ts[p] + qrot(qs[p], self.at_t[s].expand(q.shape[:-1] + (3,))))
+            ts.append(ts[p] + qrot(qs[p], at_t))
             qs.append(qmul(qs[p], fq))
         return torch.stack(ts, -2), torch.stack(qs, -2)
 
@@ -167,8 +181,12 @@ class Body:
             p = self.parent[s]
             pt, pq = out[p]
             at_q = self.at_q[s].expand(q.shape[:-1] + (4,))
+            at_t = self.at_t[s].expand(q.shape[:-1] + (3,))
+            sh = self.shift(s, q)
+            if sh is not None:
+                at_t = at_t + qrot(at_q, sh)
             fq = qmul(at_q, self.turn(s, q))
-            out[s] = (pt + qrot(pq, self.at_t[s].expand(q.shape[:-1] + (3,))), qmul(pq, fq))
+            out[s] = (pt + qrot(pq, at_t), qmul(pq, fq))
         return out
 
     def ends_of(self, pose, parts):
