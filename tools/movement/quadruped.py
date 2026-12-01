@@ -40,28 +40,29 @@ torch = mujoco = wp = mjw = None
 
 
 def build_terrain_xml(src_path, terrain, seed=42):
-    """Returns path to an XML with procedural terrain (`flat`, `slopes`, `steps`, `rough`).
-    For `flat` or `slopes` (tilted gravity), returns `src_path` directly."""
+    """Returns `(xml_path, cleanup_paths, hfield_info)` with procedural terrain
+    (`flat`, `slopes`, `steps`, `rough`). `hfield_info` is `(H_world, span)` or `None`."""
     if terrain in ("flat", "slopes"):
-        return src_path, None
+        return src_path, None, None
     # Build a 64x64 procedural heightfield (24 m x 24 m) in a temporary XML copy.
     rng = np.random.default_rng(seed)
     n = 64
-    xs = np.linspace(-12.0, 12.0, n)
-    zs = np.linspace(-12.0, 12.0, n)
+    span = 12.0
+    xs = np.linspace(-span, span, n)
+    zs = np.linspace(-span, span, n)
     X, Z = np.meshgrid(xs, zs)
     if terrain == "steps":
-        # Gentle stairs along +z (12 cm rise, 0.45 m tread, flat start pad around origin).
+        # Gentle stairs along +z (10 cm rise, 0.50 m tread, flat start pad around origin).
         dist = np.maximum(np.abs(Z) - 1.5, 0.0)
-        H = np.floor(dist / 0.45) * 0.12
-        H = np.minimum(H, 0.96)
+        H = np.floor(dist / 0.50) * 0.10
+        H = np.minimum(H, 0.80)
     else:
-        # Smooth multi-frequency undulating rough ground (max amplitude ~0.18 m, flat start pad).
+        # Smooth multi-frequency undulating rough ground (max amplitude ~0.16 m, flat start pad).
         r2 = np.clip((X * X + Z * Z - 1.0) / 4.0, 0.0, 1.0)
         H = r2 * (
-            0.09 * np.sin(0.65 * X + 0.3) * np.cos(0.55 * Z - 0.2)
-            + 0.05 * np.sin(1.4 * X - 1.1 * Z)
-            + 0.025 * rng.normal(size=(n, n))
+            0.08 * np.sin(0.65 * X + 0.3) * np.cos(0.55 * Z - 0.2)
+            + 0.045 * np.sin(1.4 * X - 1.1 * Z)
+            + 0.02 * rng.normal(size=(n, n))
         )
         # Light box smooth on the noise component so gradients stay physical.
         H = 0.5 * H + 0.125 * (np.roll(H, 1, 0) + np.roll(H, -1, 0) + np.roll(H, 1, 1) + np.roll(H, -1, 1))
@@ -82,7 +83,7 @@ def build_terrain_xml(src_path, terrain, seed=42):
     ET.SubElement(asset, "hfield", {
         "name": "terrain_hf",
         "file": hf_file.name,
-        "size": f"12.0 12.0 {h_max:.4f} 0.1",
+        "size": f"{span:.1f} {span:.1f} {h_max:.4f} 0.1",
     })
     wb = root.find("worldbody")
     for g in list(wb.findall("geom")):
@@ -92,19 +93,22 @@ def build_terrain_xml(src_path, terrain, seed=42):
             g.attrib.pop("size", None)
             g.attrib["pos"] = "0 0 0"
             # MuJoCo hfield elevation is along local +z; rotate -90 deg about x so elevation is +y!
+            # Local (x_h, y_h, z_h) -> world (x_h, +z_h, -y_h), so row index corresponds to -wz.
             g.attrib["quat"] = "0.7071068 -0.7071068 0 0"
             g.attrib.pop("zaxis", None)
     xml_file = tempfile.NamedTemporaryFile(suffix=f"_{terrain}.xml", delete=False)
     xml_file.close()
     tree.write(xml_file.name)
-    return xml_file.name, (xml_file.name, hf_file.name)
+    return xml_file.name, (xml_file.name, hf_file.name), (H.astype(np.float32), span)
 
 
 class BodySim:
     """Capture-free batched MuJoCo Warp simulator for any exported body declaration."""
 
-    def __init__(self, xml_path, worlds, dev, substeps, gen, rate=30.0, activation_ms=30.0):
+    def __init__(self, xml_path, worlds, dev, substeps, gen, rate=30.0, activation_ms=30.0, hfield=None):
         self.mjm = mujoco.MjModel.from_xml_path(xml_path)
+        self.hf_grid = torch.tensor(hfield[0], device=dev, dtype=torch.float32) if hfield is not None else None
+        self.hf_span = float(hfield[1]) if hfield is not None else 12.0
         mjd = mujoco.MjData(self.mjm)
         mujoco.mj_forward(self.mjm, mjd)
         self.rest_qpos = torch.tensor(mjd.qpos, device=dev, dtype=torch.float32)
@@ -179,6 +183,25 @@ class BodySim:
         self.jnt_vadr = torch.tensor(self.mjm.jnt_dofadr[jnt_ids], device=dev, dtype=torch.long)
         self.graph = None
 
+    def terrain_height(self, wx, wz):
+        """Bilinear terrain elevation at world (wx, wz). Matches MuJoCo's -90 deg X-rotated hfield."""
+        if self.hf_grid is None:
+            return torch.zeros_like(wx)
+        n = self.hf_grid.shape[0]
+        # col = x_h = wx, row = y_h = -wz
+        u = ((wx + self.hf_span) / (2.0 * self.hf_span)).clamp(0.0, 1.0) * (n - 1)
+        v = ((-wz + self.hf_span) / (2.0 * self.hf_span)).clamp(0.0, 1.0) * (n - 1)
+        c0 = u.floor().long().clamp(0, n - 2)
+        r0 = v.floor().long().clamp(0, n - 2)
+        fu = (u - c0.float()).clamp(0.0, 1.0)
+        fv = (v - r0.float()).clamp(0.0, 1.0)
+        g = self.hf_grid
+        h00 = g[r0, c0]
+        h01 = g[r0, c0 + 1]
+        h10 = g[r0 + 1, c0]
+        h11 = g[r0 + 1, c0 + 1]
+        return (1 - fv) * ((1 - fu) * h00 + fu * h01) + fv * ((1 - fu) * h10 + fu * h11)
+
     def set_gravity(self, g):
         self.m.opt.gravity = wp.from_torch(g.contiguous().float(), dtype=wp.vec3)
 
@@ -230,9 +253,10 @@ class BodySim:
 
 
 def observe(sim, wish_vel, wish_yaw_vec):
-    """Body-agnostic proprioception + velocity/heading goal in the root's heading frame."""
+    """Body-agnostic proprioception + local terrain height scan + velocity/heading goal in heading frame."""
     T = track
     hq = T.quat_conj(T.heading(sim.xquat[:, 1]))
+    hq_fwd = T.heading(sim.xquat[:, 1])
     ex = torch.tensor([1.0, 0.0, 0.0], device=sim.dev).expand(sim.n, 3)
     ey = torch.tensor([0.0, 1.0, 0.0], device=sim.dev).expand(sim.n, 3)
     local = T.quat_mul(hq, sim.xquat[:, 1])
@@ -240,10 +264,19 @@ def observe(sim, wish_vel, wish_yaw_vec):
     w3[:, 0], w3[:, 2] = wish_vel[:, 0], wish_vel[:, 1]
     wish_local = T.quat_rotate(hq, w3)[:, [0, 2]]
     face_local = T.quat_rotate(hq, wish_yaw_vec)[:, [0, 2]]
-    # Feet heights above floor (for stance/swing awareness, body-agnostic).
-    feet_y = sim.xpos[:, sim.feet, 1]
+    h0 = sim.terrain_height(sim.qpos[:, 0], sim.qpos[:, 2])
+    feet_h = sim.terrain_height(sim.xpos[:, sim.feet, 0], sim.xpos[:, sim.feet, 2])
+    feet_y = sim.xpos[:, sim.feet, 1] - feet_h
+    # 5-point local terrain scan around root in heading frame (scales with leg length).
+    s = max(sim.leg_len, 0.15)
+    probes = torch.tensor([
+        [0.0, 0.0, 0.7 * s], [0.0, 0.0, 1.4 * s], [0.0, 0.0, -0.7 * s],
+        [0.5 * s, 0.0, 0.0], [-0.5 * s, 0.0, 0.0],
+    ], device=sim.dev)
+    p_world = T.quat_rotate(hq_fwd[:, None].expand(-1, 5, -1), probes[None].expand(sim.n, -1, -1))
+    scan = sim.terrain_height(sim.qpos[:, 0:1] + p_world[..., 0], sim.qpos[:, 2:3] + p_world[..., 2]) - h0[:, None]
     return torch.cat([
-        sim.qpos[:, 1:2],
+        sim.qpos[:, 1:2] - h0[:, None],
         T.quat_rotate(local, ex),
         T.quat_rotate(local, ey),
         T.quat_rotate(hq, sim.qvel[:, :3]),
@@ -251,23 +284,33 @@ def observe(sim, wish_vel, wish_yaw_vec):
         sim.qpos[:, 7:],
         sim.qvel[:, 6:] * 0.1,
         feet_y,
+        scan,
         sim.applied,
         wish_local,
         face_local,
     ], -1)
 
 
+def _pair_corr(a, b):
+    a = a - a.mean(0, keepdim=True)
+    b = b - b.mean(0, keepdim=True)
+    denom = (a.norm(dim=0) * b.norm(dim=0)).clamp(min=1e-6)
+    return float(((a * b).sum(0) / denom).mean())
+
+
 def eval_gait_sweep(sim, agent, norm, froude_list, frames=180, kept=8):
     """Evaluates the policy across a Froude speed sweep: measures speed tracking error,
-    duty factor (fraction of frames feet are within 4 cm of floor), dimensionless COT
-    `E / (M * g * d)`, and fall rate, and writes `WFLT` filtered trajectories."""
+    duty factor, aerial phase, left-right/diagonal contact correlations, gait class,
+    dimensionless COT `E / (M * g * d)`, and fall rate, and writes `WFLT` trajectories."""
     g = 9.81
     results = []
     chunks, listed = [], []
+    # Identify left/right and fore/hind feet from rest positions for gait phase analysis.
+    fx = sim.xpos[0, sim.feet, 0].cpu().numpy() if sim.feet.numel() >= 4 else None
+    fz = sim.xpos[0, sim.feet, 2].cpu().numpy() if sim.feet.numel() >= 4 else None
     for fi, fr in enumerate(froude_list):
         speed = math.sqrt(max(fr, 0.0) * g * sim.leg_len)
         sim.reset(torch.ones(sim.n, dtype=torch.bool, device=sim.dev), noise=0.0)
-        # Point all worlds along +z at target speed `speed`.
         sim.qpos[:, 3:7] = sim.rest_qpos[3:7]
         mjw.kinematics(sim.m, sim.d)
         wish_vel = torch.zeros(sim.n, 2, device=sim.dev)
@@ -281,35 +324,51 @@ def eval_gait_sweep(sim, agent, norm, froude_list, frames=180, kept=8):
         energy = torch.zeros(sim.n, device=sim.dev)
         dist = torch.zeros(sim.n, device=sim.dev)
         duty_sum = torch.zeros(sim.n, device=sim.dev)
+        aerial_sum = torch.zeros(sim.n, device=sim.dev)
+        contacts_hist = []
         speed_errs = []
         z_prev = sim.qpos[:, 2].clone()
+        contact_h = max(0.015, 0.09 * sim.leg_len)
         for t in range(frames):
             with torch.no_grad():
                 act = agent.pi(norm(observe(sim, wish_vel, wish_face)))
             power = sim.step(act)
             dz = (sim.qpos[:, 2] - z_prev).clamp(min=0.0)
             z_prev = sim.qpos[:, 2].clone()
+            h0 = sim.terrain_height(sim.qpos[:, 0], sim.qpos[:, 2])
             if t >= 30:  # steady state after 1 s acceleration
                 energy += power * (1.0 / sim.rate) * alive.float()
                 dist += dz * alive.float()
-                contact_h = max(0.012, 0.08 * sim.leg_len)
-                on_ground = (sim.xpos[:, sim.feet, 1] < contact_h).float().mean(-1)
-                duty_sum += on_ground * alive.float()
+                fh = sim.terrain_height(sim.xpos[:, sim.feet, 0], sim.xpos[:, sim.feet, 2])
+                c_ft = ((sim.xpos[:, sim.feet, 1] - fh) < contact_h).float()
+                duty_sum += c_ft.mean(-1) * alive.float()
+                aerial_sum += (c_ft.sum(-1) == 0).float() * alive.float()
+                contacts_hist.append(c_ft[:min(64, sim.n)].cpu())
                 if alive.any():
                     speed_errs.append((sim.qvel[alive, 2] - speed).abs().cpu())
-            up_y = track.quat_rotate(sim.xquat[:, 1], torch.tensor([0.0, 0.0, -1.0], device=sim.dev).expand(sim.n, 3))[:, 1]
-            fell = alive & (track.exploded(sim) | (sim.qpos[:, 1] < 0.48 * sim.root_h))
+            fell = alive & (track.exploded(sim) | ((sim.qpos[:, 1] - h0) < 0.45 * sim.root_h))
             fell_at = torch.where(fell, torch.full_like(fell_at, t), fell_at)
             alive &= ~fell
             rec.append(sim.qpos[:k_rec].float().cpu().clone())
         ss_frames = max(frames - 30, 1)
         cot = float((energy[alive] / (sim.total_mass * g * dist[alive].clamp(min=0.1))).median()) if alive.any() else 99.0
         duty = float((duty_sum[alive] / ss_frames).mean()) if alive.any() else 0.0
+        aerial = float((aerial_sum[alive] / ss_frames).mean()) if alive.any() else 0.0
         s_err = float(torch.cat(speed_errs).median()) if speed_errs else speed
+        lr_corr, diag_corr = 0.0, 0.0
+        if contacts_hist and sim.feet.numel() == 4:
+            ch = torch.stack(contacts_hist, 0)  # (T, B, 4)
+            # Order feet into FL, FR, HL, HR by rest z (fore > hind) and x (left > right or vice versa).
+            order = sorted(range(4), key=lambda idx: (-fz[idx], -fx[idx]))
+            fl, fr_i, hl, hr = order[0], order[1], order[2], order[3]
+            lr_corr = 0.5 * (_pair_corr(ch[:, :, fl], ch[:, :, fr_i]) + _pair_corr(ch[:, :, hl], ch[:, :, hr]))
+            diag_corr = 0.5 * (_pair_corr(ch[:, :, fl], ch[:, :, hr]) + _pair_corr(ch[:, :, fr_i], ch[:, :, hl]))
+        gait = "stand" if speed < 0.05 else ("walk" if duty >= 0.50 else ("gallop" if (duty < 0.40 and (aerial > 0.05 or lr_corr > 0.15)) else "trot"))
         row = {
             "froude": fr, "target_speed": round(speed, 3),
             "median_speed_err": round(s_err, 3), "duty_factor": round(duty, 3),
-            "cot": round(cot, 3), "fell": round(float((~alive).float().mean()), 4),
+            "aerial": round(aerial, 3), "lr_corr": round(lr_corr, 3), "diag_corr": round(diag_corr, 3),
+            "gait": gait, "cot": round(cot, 3), "fell": round(float((~alive).float().mean()), 4),
         }
         results.append(row)
         # Keep 2 trajectories per speed for judge/film/solver.
@@ -338,7 +397,7 @@ def main():
     p.add_argument("--hidden", default="512,256")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--target-kl", type=float, default=0.002)
-    p.add_argument("--max-froude", type=float, default=2.2)
+    p.add_argument("--max-froude", type=float, default=2.6)
     p.add_argument("--cot-weight", type=float, default=0.004, help="energy-per-metre cost weight")
     p.add_argument("--rate-weight", type=float, default=0.5)
     p.add_argument("--range-weight", type=float, default=5.0)
@@ -346,16 +405,17 @@ def main():
     p.add_argument("--activation-ms", type=float, default=30.0)
     p.add_argument("--eval-every", type=int, default=300)
     p.add_argument("--eval-frames", type=int, default=180)
+    p.add_argument("--init", default="", help="optional warm-start quadruped.pt checkpoint")
     a = p.parse_args(run.args)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     wp.init()
     torch.manual_seed(run.seed)
     gen = torch.Generator(device=dev).manual_seed(run.seed)
-    xml_path, cleanup = build_terrain_xml(a.model, a.terrain, seed=run.seed)
+    xml_path, cleanup, hfield = build_terrain_xml(a.model, a.terrain, seed=run.seed)
     try:
         with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
             t0 = time.time()
-            sim = BodySim(xml_path, a.worlds, dev, a.substeps, gen, activation_ms=a.activation_ms)
+            sim = BodySim(xml_path, a.worlds, dev, a.substeps, gen, activation_ms=a.activation_ms, hfield=hfield)
             if a.terrain == "slopes":
                 # Random slope pitch/roll up to ±10 degrees per world via tilted gravity.
                 ang = (torch.rand(a.worlds, 2, device=dev, generator=gen) * 2.0 - 1.0) * (10.0 * math.pi / 180.0)
@@ -406,6 +466,12 @@ def main():
                 step, samples = state["step"], state["samples"]
                 gen.set_state(state["gen"].cpu())
                 torch.set_rng_state(state["torch_rng"])
+            elif a.init:
+                ck = torch.load(a.init, map_location=dev, weights_only=False)
+                if ck.get("n_obs") == n_obs and ck.get("n_act") == n_act:
+                    agent.load_state_dict(ck["agent"])
+                    norm.load(ck["norm"], dev)
+                    print(f"quadruped: warm-started from {a.init}", flush=True)
 
             obs_b = torch.zeros(H, N, n_obs, device=dev)
             act_b = torch.zeros(H, N, n_act, device=dev)
@@ -415,7 +481,10 @@ def main():
             val_b = torch.zeros(H + 1, N, device=dev)
             tv_b = torch.zeros(H, N, device=dev)
             rate_t, rate_s = time.time(), samples
-            rest_up = track.quat_rotate(sim.rest_qpos[3:7][None], torch.tensor([[0.0, 1.0, 0.0]], device=dev))[0]
+            # Local-frame vectors that point world +Y (up) and +Z (forward) in rest_qpos (body-agnostic!).
+            inv_rest = track.quat_conj(sim.rest_qpos[3:7][None])
+            local_up = track.quat_rotate(inv_rest, torch.tensor([[0.0, 1.0, 0.0]], device=dev)).expand(N, 3)
+            local_fwd = track.quat_rotate(inv_rest, torch.tensor([[0.0, 0.0, 1.0]], device=dev)).expand(N, 3)
 
             while step < a.steps:
                 ep_r, ep_f, ep_p = 0.0, 0.0, 0.0
@@ -436,20 +505,28 @@ def main():
                         v_xz = sim.qvel[:, [0, 2]]
                         v_err = ((v_xz - wish_vel) ** 2).sum(-1)
                         r_vel = torch.exp(-2.0 * v_err)
-                        # 2. Upright posture & root height near rest.
-                        h_err = ((sim.qpos[:, 1] - sim.root_h) / max(sim.root_h, 0.1)) ** 2
-                        r_post = torch.exp(-3.0 * h_err)
+                        # 2. Heading alignment & upright posture & root height above local ground.
+                        h0 = sim.terrain_height(sim.qpos[:, 0], sim.qpos[:, 2])
+                        cur_up = track.quat_rotate(sim.xquat[:, 1], local_up)
+                        cur_fwd = track.quat_rotate(sim.xquat[:, 1], local_fwd)
+                        fwd_xz = cur_fwd[:, [0, 2]]
+                        fwd_xz = fwd_xz / fwd_xz.norm(dim=-1, keepdim=True).clamp(min=1e-5)
+                        face_dot = (fwd_xz * wish_face[:, [0, 2]]).sum(-1).clamp(-1.0, 1.0)
+                        r_face = torch.exp(-2.0 * (1.0 - face_dot))
+                        r_up = torch.exp(-4.0 * (1.0 - cur_up[:, 1].clamp(-1.0, 1.0)))
+                        h_err = ((sim.qpos[:, 1] - h0 - sim.root_h) / max(sim.root_h, 0.1)) ** 2
+                        r_post = 0.4 * torch.exp(-3.0 * h_err) + 0.3 * r_up + 0.3 * r_face
                         # 3. Energy per metre / metabolic power normalized by body weight * characteristic speed.
                         p_norm = power / max(sim.total_mass * 9.81 * math.sqrt(9.81 * sim.leg_len), 1.0)
                         # 4. Smoothness & joint range limits.
                         da = act_c - sim.last_act
                         r_smooth = a.rate_weight * (da * da).mean(-1)
-                        r_tot = (0.75 * r_vel + 0.25 * r_post - a.cot_weight * p_norm * 50.0 - r_smooth).clamp(min=0.0)
+                        r_tot = (0.70 * r_vel + 0.30 * r_post - a.cot_weight * p_norm * 50.0 - r_smooth).clamp(min=0.0)
                         if a.range_weight > 0.0 and sim.balls:
                             r_tot = r_tot * torch.exp(-a.range_weight * track.range_excess(sim))
                         sim.last_act = act_c
                         bad = track.exploded(sim)
-                        fell = bad | (sim.qpos[:, 1] < 0.45 * sim.root_h) | ~torch.isfinite(r_tot)
+                        fell = bad | ((sim.qpos[:, 1] - h0) < 0.45 * sim.root_h) | (cur_up[:, 1] < 0.4) | ~torch.isfinite(r_tot)
                         r_tot = torch.where(fell, torch.zeros_like(r_tot), r_tot)
                         age += 1
                         ended = age >= a.episode
@@ -508,7 +585,7 @@ def main():
                     run.abandon()
                     return
 
-            sweep, wflt = eval_gait_sweep(sim, agent, norm, [0.1, 0.25, 0.5, 0.8, 1.2, 1.8, 2.2], frames=a.eval_frames, kept=8)
+            sweep, wflt = eval_gait_sweep(sim, agent, norm, [0.1, 0.25, 0.5, 0.8, 1.2, 1.8, 2.4], frames=a.eval_frames, kept=8)
             print(f"final gait sweep: {json.dumps(sweep)}", flush=True)
             run.output("played.bin", wflt)
             buf = io.BytesIO()

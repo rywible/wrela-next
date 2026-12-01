@@ -331,23 +331,54 @@ def check(disc, clips):
 # ---- the net that moves under the prior ---------------------------------------------------------
 
 
+def terrain_height(hf_grid, hf_span, wx, wz):
+    """Bilinear terrain elevation at world (wx, wz). Returns 0 tensor when `hf_grid` is None."""
+    if hf_grid is None:
+        return torch.zeros_like(wx)
+    n = hf_grid.shape[0]
+    u = ((wx + hf_span) / (2.0 * hf_span)).clamp(0.0, 1.0) * (n - 1)
+    v = ((-wz + hf_span) / (2.0 * hf_span)).clamp(0.0, 1.0) * (n - 1)
+    c0 = u.floor().long().clamp(0, n - 2)
+    r0 = v.floor().long().clamp(0, n - 2)
+    fu = (u - c0.float()).clamp(0.0, 1.0)
+    fv = (v - r0.float()).clamp(0.0, 1.0)
+    h00 = hf_grid[r0, c0]
+    h01 = hf_grid[r0, c0 + 1]
+    h10 = hf_grid[r0 + 1, c0]
+    h11 = hf_grid[r0 + 1, c0 + 1]
+    return (1 - fv) * ((1 - fu) * h00 + fu * h01) + fv * ((1 - fu) * h10 + fu * h11)
+
+
 def observe(sim, task):
     """The body's state in its heading's frame (active bodies only, continuous 6D root orientation)
     and what the task gives of its goal (`tasks`), in the same frame."""
     T = track
     root_q = sim.xquat[:, 1]
     root_x = sim.xpos[:, 1]
-    hq = T.quat_conj(T.heading(root_q))
+    hq_fwd = T.heading(root_q)
+    hq = T.quat_conj(hq_fwd)
     local = T.quat_mul(hq, root_q)
     n = sim.n
     act_x = sim.xpos[:, sim.active]
     rel = act_x[:, 1:] - root_x[:, None]
+    hf_grid = getattr(sim, "hf_grid", None)
+    hf_span = getattr(sim, "hf_span", 12.0)
+    h0 = terrain_height(hf_grid, hf_span, root_x[:, 0], root_x[:, 2])
     parts = [
-        root_x[:, 1:2], T.rot6d(local), T.quat_rotate(hq, sim.qvel[:, :3]), T.quat_rotate(local, sim.qvel[:, 3:6]),
+        root_x[:, 1:2] - h0[:, None], T.rot6d(local), T.quat_rotate(hq, sim.qvel[:, :3]), T.quat_rotate(local, sim.qvel[:, 3:6]),
         sim.qpos[:, 7:], 0.1 * sim.qvel[:, 6:],
         T.quat_rotate(hq[:, None].expand(-1, rel.shape[1], -1), rel).reshape(n, -1),
         task.observe(),
     ]
+    if hf_grid is not None or getattr(sim, "terrain_kind", "flat") != "flat":
+        # 5-point local terrain scan around root in heading frame (m) for slopes/steps/rough ground.
+        probes = torch.tensor([
+            [0.0, 0.0, 0.45], [0.0, 0.0, 0.90], [0.0, 0.0, -0.45],
+            [0.35, 0.0, 0.0], [-0.35, 0.0, 0.0],
+        ], device=sim.dev)
+        p_world = T.quat_rotate(hq_fwd[:, None].expand(-1, 5, -1), probes[None].expand(n, -1, -1))
+        scan = terrain_height(hf_grid, hf_span, root_x[:, 0:1] + p_world[..., 0], root_x[:, 2:3] + p_world[..., 2]) - h0[:, None]
+        parts.append(scan)
     if sim.read_last:
         parts.append(sim.applied if sim.activation_ms > 0.0 else sim.last_act)
     return torch.cat(parts, -1)
@@ -444,6 +475,8 @@ def main():
     p.add_argument("--range-weight", type=float, default=10.0, help="ball-joint anatomical cone penalty")
     p.add_argument("--spells", default="", help="spells.json exported from game/rules/spells.wrela (phase 5b)")
     p.add_argument("--init", default="", help="warm-start policy/discriminator from an earlier style.pt or ckpt")
+    p.add_argument("--terrain", default="flat", choices=["flat", "slopes", "steps", "rough"],
+                   help="terrain geometry for phase 6 non-flat humanoid locomotion")
     p.add_argument("--offline", action="store_true", help="the discriminator alone against damaged capture")
     a = p.parse_args(run.args)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -451,11 +484,21 @@ def main():
     torch.manual_seed(run.seed)
     gen = torch.Generator(device=dev).manual_seed(run.seed)
     head, refs = track.load_refs(a.refs)
-    with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
-        mjm = mujoco.MjModel.from_xml_path(a.model)
-        if a.offline:
-            return offline(a, run, dev, gen, head, refs, mjm)
-        train(a, run, dev, gen, head, refs, mjm)
+    xml_path, cleanup, hfield = a.model, None, None
+    if a.terrain != "flat":
+        import quadruped
+        xml_path, cleanup, hfield = quadruped.build_terrain_xml(a.model, a.terrain, seed=run.seed)
+    try:
+        with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
+            mjm = mujoco.MjModel.from_xml_path(a.model)
+            if a.offline:
+                return offline(a, run, dev, gen, head, refs, mjm)
+            train(a, run, dev, gen, head, refs, mjm, sim_xml=xml_path, hfield=hfield)
+    finally:
+        if cleanup:
+            for path in cleanup:
+                if os.path.exists(path):
+                    os.remove(path)
 
 
 def goal_test(a, sim, agent, norm, clips, head, fall_height, frames=600, kept=16):
@@ -488,7 +531,8 @@ def goal_test(a, sim, agent, norm, clips, head, fall_height, frames=600, kept=16
         sim.last_act = act.clamp(-1, 1)
         hist_q = torch.cat([hist_q[:, 1:], sim.qpos[:, None]], 1)
         task.reward(hist_q, clips.rate)
-        fell = alive & (track.exploded(sim) | (sim.qpos[:, 1] < fall_height))
+        h0 = terrain_height(getattr(sim, "hf_grid", None), getattr(sim, "hf_span", 12.0), sim.qpos[:, 0], sim.qpos[:, 2])
+        fell = alive & (track.exploded(sim) | ((sim.qpos[:, 1] - h0) < fall_height))
         fell_at = torch.where(fell, torch.full_like(fell_at, t), fell_at)
         alive &= ~fell
         task.counted = alive.clone()
@@ -507,11 +551,22 @@ def goal_test(a, sim, agent, norm, clips, head, fall_height, frames=600, kept=16
     return measures, b"WFLT" + struct.pack("<I", len(h)) + h + body
 
 
-def train(a, run, dev, gen, head, refs, mjm):
+def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
     T = track
     t0 = time.time()
     allow = load_allow(a.style_clips)
-    sim = T.Sim(a.model, head, refs, a.worlds, dev, a.substeps, gen)
+    sim = T.Sim(sim_xml or a.model, head, refs, a.worlds, dev, a.substeps, gen)
+    sim.terrain_kind = a.terrain
+    sim.hf_grid = torch.tensor(hfield[0], device=dev, dtype=torch.float32) if hfield is not None else None
+    sim.hf_span = float(hfield[1]) if hfield is not None else 12.0
+    if a.terrain == "slopes":
+        ang = (torch.rand(a.worlds, 2, device=dev, generator=gen) * 2.0 - 1.0) * (10.0 * math.pi / 180.0)
+        g_vec = torch.stack([
+            9.81 * torch.sin(ang[:, 0]),
+            -9.81 * torch.cos(ang[:, 0]) * torch.cos(ang[:, 1]),
+            9.81 * torch.sin(ang[:, 1]),
+        ], -1)
+        sim.m.opt.gravity = wp.from_torch(g_vec.contiguous().float(), dtype=wp.vec3)
     sim.activation_ms = a.activation_ms
     sim.read_last = a.read_last
     sim.rate_weight = a.rate_weight
@@ -598,7 +653,15 @@ def train(a, run, dev, gen, head, refs, mjm):
                 blown += int(bad.sum())
                 hist_q = torch.cat([hist_q[:, 1:], sim.qpos[:, None]], 1)
                 hist_x = torch.cat([hist_x[:, 1:], sim.xpos[:, sim.active][:, None]], 1)
-                feat_buf[h] = torch.nan_to_num(features(hist_q, hist_x, clips.rate), 0.0, 0.0, 0.0)
+                if sim.hf_grid is not None:
+                    h_hist = terrain_height(sim.hf_grid, sim.hf_span, hist_q[:, :, 0], hist_q[:, :, 2])
+                    hq_rel = hist_q.clone()
+                    hq_rel[:, :, 1] = hq_rel[:, :, 1] - h_hist
+                    hx_rel = hist_x.clone()
+                    hx_rel[:, :, :, 1] = hx_rel[:, :, :, 1] - h_hist[:, :, None]
+                    feat_buf[h] = torch.nan_to_num(features(hq_rel, hx_rel, clips.rate), 0.0, 0.0, 0.0)
+                else:
+                    feat_buf[h] = torch.nan_to_num(features(hist_q, hist_x, clips.rate), 0.0, 0.0, 0.0)
                 r_task = task.reward(hist_q, clips.rate)
                 if sim.rate_weight > 0.0:
                     da = act_c - sim.last_act
@@ -606,7 +669,8 @@ def train(a, run, dev, gen, head, refs, mjm):
                 if sim.range_weight > 0.0:
                     r_task = r_task * torch.exp(-sim.range_weight * T.range_excess(sim))
                 sim.last_act = act_c
-                fell = bad | (sim.qpos[:, 1] < fall_height) | ~torch.isfinite(r_task)
+                h0_now = terrain_height(sim.hf_grid, sim.hf_span, sim.qpos[:, 0], sim.qpos[:, 2])
+                fell = bad | ((sim.qpos[:, 1] - h0_now) < fall_height) | ~torch.isfinite(r_task)
                 r_task = torch.where(fell, torch.zeros_like(r_task), r_task)
                 age += 1
                 ended = age >= a.episode
