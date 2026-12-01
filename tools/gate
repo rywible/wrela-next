@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,many,bodies,far,light,upscale,window] [--update]
+    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,open,many,bodies,far,light,upscale,window] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -29,6 +29,16 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
            bake's time a frame (its median, no more than its budget), the
            longest run of frames with over 0.1% of the pixels more than one level coarse, the
            bricks the store refused (none), and the store's memory (no more than its limit).
+  open     The open world: SCENE 20 (2560x1664), an eye walking a trail of 64 stones, each its own
+           kind, out and back (`OPEN_FRAMES`): the run ends (no panic), the most kinds in the store
+           at once (no more than `KINDS`, and its mark), kinds freed (some) and found again (some),
+           every kind found again read from its file, the longest run of frames a thing the store
+           would load waits for its kind (its mark), the trees' words at the most (its mark), the
+           store's memory (no more than its limit), the bricks refused (none), and the frame's
+           span over the walk (its median, its mark); and the judge of SCENE 20 VIEW 1 (the first
+           group of stones from 45 cm, the rest of the trail behind the eye, most of it not
+           loaded; 1280x832 at `STILL_AT`): no hole and no extra; the hits, the facing and the
+           colours each no more than its mark.
   many     SCENE 17 (1280x832): a thousand instances of four kinds, the frame's span (its median
            over `MANY_TIMED` frames once its store has settled), no more than its mark.
   bodies   The creature as a body of joined limbs drawn from samples: the judge of SCENE 18 in each
@@ -64,7 +74,7 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
 The frames are timed at the screen's size, 2560x1664 (`SHOWN`), the engine drawing 1280x832;
 the judges of samples, of flicker and of light draw 1280x832 at that size (`SCALE` 1).
 
---quick leaves the still scenes, the tour, the many, the bodies and the long view out and tests lib/engine alone. --only runs the steps named. --update
+--quick leaves the still scenes, the tour, the open world, the many, the bodies and the long view out and tests lib/engine alone. --only runs the steps named. --update
 writes what was measured as the marks of the steps that ran (after a change that is meant to
 move them: say why in the commit).
 
@@ -92,7 +102,7 @@ SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 # (The steps a run takes only where named: `window` opens a window, which the owner says yes to
 # each time, AGENTS.md rule 2.)
 NAMED = ["window"]
-STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "many", "bodies", "far", "light", "upscale"]
+STEPS = ["layers", "tests", "audit", "samples", "kinds", "still", "tour", "open", "many", "bodies", "far", "light", "upscale"]
 AUDITS = {"small": (12, "160x90", 1500), "full": (24, "640x360", 3000)}
 SIZE = "1280x832"
 # (The screen's size, which the frames are timed at: the engine draws half of it each way, `SCALE`,
@@ -110,6 +120,12 @@ TOUR_WALK = 240
 # The still scenes judged (SCENE, VIEW), and the frame each is judged at: its store settled.
 STILL = [(1, 0), (4, 0), (12, 0), (13, 0), (13, 1), (13, 2), (13, 6), (13, 7), (14, 0), (19, 0)]
 STILL_AT = 800
+# The open world (SCENE 20): the frames of its run (its walk out and back, 1,944 m each way at 2 m a
+# frame, and its load), the frames of the walk timed (after its load), and the kinds a store holds
+# at once at the most (engine::march::store::KINDS).
+OPEN_FRAMES = 2080
+OPEN_TIMED = (10, 1940)
+KINDS_MOST = 32
 # SCENE 17's frames whose spans are timed (its store settled), of `MANY_FRAMES`.
 MANY_TIMED = (300, 329)
 MANY_FRAMES = 330
@@ -563,6 +579,93 @@ def step_tour(res, opts):
     res.must("tour: the store's memory", f"{STORE_MOST:g} MiB at the most", f"{mib:g} MiB", mib <= STORE_MOST)
 
 
+OPEN_KINDS = re.compile(r"store: kinds at frame (\d+): (\d+) in the store \(the most at once (\d+)\), (\d+) things of (\d+) loaded, (\d+) waiting, (\d+) kinds freed in all; the trees (\d+) words")
+OPEN_FOUND = re.compile(r"store: kind (\d+), thing (\d+): its box")
+OPEN_TREE = re.compile(r"store: kind (\d+): its tree .*?(made|read from its file) in")
+
+
+def step_open(res, opts):
+    say("the open world")
+    out = os.path.join(SCRATCH, "open")
+    ok, note = build(out, {"SCENE": 20})
+    if not ok:
+        res.must("open: the build", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(OPEN_FRAMES), "--timestamps"])
+    said = [g.groups() for g in OPEN_KINDS.finditer(p.stdout)]
+    m = re.search(r"store: loaded in [\d.]+ ms and (\d+) frames", p.stdout)
+    spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
+    ended = p.returncode == 0 and "panic" not in p.stdout and len(spans) >= OPEN_FRAMES
+    res.must("open: the walk runs to its end", "no panic", "ends" if ended else "fails", ended,
+             "" if ended else (p.stdout.strip().splitlines() or [""])[-1][:120])
+    if not said or not m:
+        res.must("open: the store's kinds", "said", "none", False)
+        return
+    most = max(int(g[2]) for g in said)
+    res.must("open: the most kinds in the store at once", f"{KINDS_MOST} at the most", str(most), most <= KINDS_MOST)
+    res.hold("open/kinds", "open: the most kinds in the store at once", most, room=2)
+    freed = int(said[-1][6])
+    # Each kind found, by the thing it was found for; a thing found again, its kind read from its
+    # file (where it was made the first time, the file is the store's from then).
+    found, again, read, pending = {}, 0, 0, {}
+    for line in p.stdout.splitlines():
+        g = OPEN_FOUND.search(line)
+        if g:
+            k, i = int(g.group(1)), int(g.group(2))
+            found[i] = found.get(i, 0) + 1
+            pending[k] = i
+            continue
+        g = OPEN_TREE.search(line)
+        if g and int(g.group(1)) in pending:
+            i = pending.pop(int(g.group(1)))
+            if found[i] > 1:
+                again += 1
+                read += 1 if g.group(2) != "made" else 0
+    res.must("open: kinds freed, found again", "some, some", f"{freed}, {again}", freed > 0 and again > 0)
+    res.must("open: a kind found again read from its file", "every one", f"{read} of {again}", again > 0 and read == again)
+    # The longest run of frames a thing the store would load waits for its kind (once loaded).
+    run_now, run_most, last = 0, 0, None
+    loaded_at = int(m.group(1))
+    for g in said:
+        f, waiting = int(g[0]), int(g[5])
+        if f < loaded_at:
+            continue
+        if last is not None and last[1] > 0:
+            run_now += f - last[0]
+            run_most = max(run_most, run_now)
+        else:
+            run_now = 0
+        last = (f, waiting)
+    res.hold("open/waits", "open: longest run of a thing waiting", run_most, room=LATE_ROOM, unit=" frames")
+    words = max(int(g[7]) for g in said)
+    res.hold("open/words", "open: the trees' words at the most", words, share=0.1)
+    refused = sum(int(g.group(6)) for g in STORE.finditer(p.stdout))
+    res.must("open: bricks refused", "0", str(refused), refused == 0)
+    g = re.search(r"store: (\d+) bricks of \d+ cells \(([\d.]+) MiB of samples\)", p.stdout)
+    mib = float(g.group(2)) if g else 1.0e9
+    res.must("open: the store's memory", f"{STORE_MOST:g} MiB at the most", f"{mib:g} MiB", mib <= STORE_MOST)
+    first = loaded_at
+    timed = [spans[f] for f in range(first + OPEN_TIMED[0], first + OPEN_TIMED[1] + 1) if f in spans]
+    if timed:
+        res.hold("open/span", "open: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
+    say("the judge of the open world")
+    out = os.path.join(SCRATCH, "open_judge")
+    ok, note = build(out, {"SCENE": 20, "VIEW": 1, "JUDGE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1})
+    if not ok:
+        res.must("open: the judge's build", "builds", "fails", False, note[:120])
+        return
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(STILL_AT + 40)])
+    j = judged(p.stdout)
+    if p.returncode != 0 or j is None:
+        res.must("open: the judge", "runs", "fails", False, "no judge's lines in the run")
+        return
+    res.must("open: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+    res.must("open: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
+    res.hold("open/hits", "open: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
+    res.hold("open/facing", "open: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
+    res.hold("open/colours", "open: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
+
+
 def main():
     argv = sys.argv[1:]
     opts = {"quick": False, "full": False, "update": False, "only": None}
@@ -585,7 +688,7 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "many", "bodies", "far", "light", "upscale"))]
+    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "open", "many", "bodies", "far", "light", "upscale"))]
     for s in steps:
         if s not in STEPS + NAMED:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
@@ -599,7 +702,7 @@ def main():
     res = Results(marks, opts["update"])
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
-            "kinds": step_kinds, "still": step_still, "tour": step_tour, "many": step_many, "bodies": step_bodies, "far": step_far, "light": step_light, "upscale": step_upscale, "window": step_window}
+            "kinds": step_kinds, "still": step_still, "tour": step_tour, "open": step_open, "many": step_many, "bodies": step_bodies, "far": step_far, "light": step_light, "upscale": step_upscale, "window": step_window}
     for s in STEPS + NAMED:
         if s in steps:
             t0 = time.time()

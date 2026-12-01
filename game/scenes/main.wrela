@@ -36,6 +36,10 @@
 //              round, before the stage's wall, from 61 m (a pixel 4.5 cm there); `VIEW` 1 the
 //              stage alone from near (the judge of light's: `LIGHT_JUDGE`); `VIEW` 2 the
 //              stage at night by a block of iron at 1,250 K (the judge of the lights')
+//     SCENE 20 the open world: a trail of 64 stones hanging in the air, each its own kind, in
+//              16 groups 128 m apart (`world::trail`); the eye walks it out and back
+//              (`TRAIL_PACE`), the store loading the kinds it could see and freeing those it
+//              left; `VIEW` 1 the first group from 45 cm, the rest of the trail behind the eye
 //
 //     wrela build game/scenes -o <out> [--set SCENE=13] [--set VIEW=1] [--set JUDGE=true]
 
@@ -85,6 +89,7 @@ use world::stack::{TALL_STACK, stack}
 use world::stage::{Block, PAINT, Stage, stage}
 use world::staves::staves
 use world::table::table
+use world::trail::{STATIONS, STATION_APART, TRAIL_HIGH, station_at, trail}
 
 /// Which scene (see the head of the file).
 pub const SCENE: u32 = 0
@@ -198,6 +203,17 @@ const BOOK_TURN: f32 = 0.35
 const HALL_EACH: u32 = 333
 const HALL_SIDE: u32 = 32
 const HALL_STEP: f32 = 2.4
+/// SCENE 20: how far the eye walks a frame along the trail (m), how wide it sees, how far beside
+/// the stones it walks and how far before the first group and past the last it turns (m); `VIEW`
+/// 1's eye on the first group, looking away from the trail; and the sun, on the side the trail
+/// begins (where the reference's rays, the judge's, leave the world at once: what it marches
+/// through, 2 km of air, it crosses a third of a metre a step, `engine::matter::matter::SCOPE`).
+pub const TRAIL_PACE: f32 = 2.0
+const TRAIL_WIDE: f32 = 1.6
+const TRAIL_BESIDE: f32 = 0.3
+const TRAIL_BEYOND: f32 = 12.0
+const TRAIL_EYE = Eye { at: vec3(0.0, TRAIL_HIGH, 0.45), toward: vec3(0.0, TRAIL_HIGH, 0.0), wide: 0.6 }
+const TRAIL_SUN = vec3(0.6, 0.55, -0.3)
 const HALL_EYE = Eye { at: vec3(0.0, 7.0, -42.0), toward: vec3(0.0, 0.0, 6.0), wide: 0.7 }
 const ROOM_EYE = Eye { at: vec3(1.9, 1.5, 3.6), toward: vec3(0.0, 0.55, 1.4), wide: 0.6 }
 const CARVING_EYE = Eye { at: vec3(0.62, 0.6, 2.18), toward: vec3(0.12, 0.52, 1.69), wide: 0.6 }
@@ -256,6 +272,19 @@ fn tour_eye(k: u32) -> Eye {
     }
     let w = u * u * (3.0 - 2.0 * u)
     Eye { at: mix(a.at, b.at, vec3(w)), toward: mix(a.toward, b.toward, vec3(w)), wide: a.wide }
+}
+
+/// The eye `k` frames into its walk along the trail (SCENE 20): from before its first group to
+/// past its last, `TRAIL_PACE` a frame, `TRAIL_BESIDE` beside the stones and looking along the
+/// trail, then back; then it stands where it began.
+fn trail_eye(k: u32) -> Eye {
+    let from = station_at(0).z - TRAIL_BEYOND
+    let to = station_at(STATIONS - 1).z + TRAIL_BEYOND
+    let gone = TRAIL_PACE * f32(k)
+    let span = to - from
+    let (z, way) = if gone < span { (from + gone, 1.0) } else { (max(to - (gone - span), from), -1.0) }
+    let at = vec3(TRAIL_BESIDE, TRAIL_HIGH, z)
+    Eye { at, toward: at + vec3(0.0, 0.0, way), wide: TRAIL_WIDE }
 }
 
 /// The arena's eye `k` frames into a walk round the casters: `ARENA_EYE` carried round the
@@ -659,6 +688,11 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         } else {
             drawn = still(mut p, one(stage()).and(one(staves(STAVES_AT))), sky, look, FARTHEST_POSE_EYE, width, height)
         }
+    } else if SCENE == 20 {
+        // The open world: the store loads a stone's kind where the eye could see it, and frees
+        // it once the eye has left it far behind (`engine::march::store`).
+        let eye = if VIEW == 1 { TRAIL_EYE } else { trail_eye(p.frames) }
+        drawn = still(mut p, all(trail()), clear(TRAIL_SUN), look, eye, width, height)
     } else if SCENE == 16 {
         // The parry the game is built toward (`world::parry`), on the arena's court, from behind
         // the shoulder of the caster the lightning is thrown at: the bolt strikes, meets the

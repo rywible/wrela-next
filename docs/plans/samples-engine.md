@@ -433,7 +433,23 @@ Do these in the order that the owner sets.
   or melt takes the cheapest path.
 - **A file on disk.** Done for the tree: each kind's tree is kept in a file and read at the next
   load (`Store::tree_ready`, `tree_stored`). Open: the coarse levels, baked at load.
-- **The open world.** Kinds that load and go as the eye moves through the world.
+- **The open world.** Done: the store loads a thing only where the eye can see it. A thing is
+  loaded where its bound looks at least an eighth of the eye's pixel wide (`LOAD_SHARE`:
+  narrower, it covers at most 1.2% of one pixel, under 3/255 of its colour), a body by its widest
+  part, and is dropped where it looks under half of that. A thing not loaded has no instance
+  (`Store::absent`): no pass draws it, lights it, lists it or casts its shadow. A thing is drawn
+  once its kind's first bricks are baked, and the frame does not wait for it. A kind none of whose
+  things is loaded for `KIND_KEEP` frames (60) is freed: its index, its part of the store's space,
+  its tree's words (`trees_compacted`) and its bricks (`Store::freed`). Its tree's file stays, in
+  its part's own frame, so the kind is read from it where it comes back. A kind thinner than two
+  of the coarsest voxels has its first bricks as fine as it is thin (`first_level`): its coarsest
+  samples hold no surface, so no pixel saw it to ask for finer. SCENE 20 walks a trail of 64
+  kinds out and back (the gate's `open` step). Open: a new kind that the store's space cannot
+  hold waits (the first kinds set the finest voxel); the light of a thing that is not loaded is
+  not in the frame (a far lamp lights what is near it); the reference marcher crosses open air
+  in steps of a third of a metre (`SCOPE` over the steepness), so the judge holds the open world
+  only where its rays leave the world at once; and a part of a thick kind that is thinner than a
+  coarsest voxel (a chair's leg) is still drawn first from its coarsest samples.
 
 ## 7. What each phase needs
 
@@ -492,7 +508,7 @@ Each of these was measured and did not hold, or is against a decision.
 | A turned frame loses detail at creases | Phase 9 keeps a crease as an operator, with a judge of a turned frame. |
 | An author gives a material wrong values | A kit gives the materials. The test of physical ranges and the report of each kind's mass show a wrong value. |
 | The contract grows and no one reads its attributes | The rule of the contract: an attribute comes with its first reader and its check |
-| The store is larger than its limit on a large world | The gate holds the store's memory on each gate scene. Phase 12 loads kinds as the eye moves. |
+| The store is larger than its limit on a large world | The gate holds the store's memory on each gate scene. The store loads kinds as the eye moves and frees those it left (phase 12; the gate's `open` step). |
 
 ## 11. Work that is not in this plan
 

@@ -14,7 +14,13 @@
 // Each kind has its tree (`march::survey`), made when it is found: a grid of the store's coarsest
 // bricks over its part, each cell's node proven empty, solid, a plane, or not (samples). Only a
 // samples cell has bricks; its coarsest brick is baked when the kind is found and kept while the
-// store lives, so every read has an answer. A plane node is drawn as its plane.
+// kind is in the store, so every read has an answer. A plane node is drawn as its plane.
+//
+// The world is open: a thing is loaded only where the eye can see it (`LOAD_SHARE` of a pixel
+// wide), its instance drawn once its kind's coarsest bricks are baked, and a kind none of whose
+// things is loaded for `KIND_KEEP` frames goes, its index, its part of the store's space, its
+// tree's words and its bricks given back (`Store::freed`); its tree's file stays, and where it
+// comes back its tree is read.
 //
 // A frame of it (`Store::tend`), after the marcher has drawn:
 //
@@ -59,7 +65,7 @@ use picture::eye::View
 use picture::screen::cover
 use std::collections::Vec
 use std::derive::Box3
-use std::field::{Field, Material, Physical, Placement, Surface, smin_and_weight}
+use std::field::{Bound, Field, Material, Physical, Placement, Surface, smin_and_weight}
 use std::gpu::{
     Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter, Flat,
     FragCoord, GlobalId, GpuBuffer, InstanceIndex, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Slots,
@@ -82,15 +88,21 @@ pub const JOBS: u32 = 4096
 /// 1280-wide eye, and less than a pixel's footprint 60 cm off one 2560 wide.
 const FINE: f32 = 0.00025
 /// The frames a brick is kept after it was last seen; what a coarsest brick is marked used at
-/// (`PINNED`: kept while the store lives); and the bit of a job's depth that says it is one.
+/// (`PINNED`: kept while its kind is in the store); and the bit of a job's depth that says it is one.
 const KEEP: u32 = 30
 /// The store's first frame's number: far enough past 0 that a slot never used (its frame 0) is
 /// past `KEEP` from the first frame on.
 const FIRST_FRAME: u32 = 1000
 /// The slots round the atlas a job tries for one free (`store_take`): a store near full has few.
 const TAKE_TRIES: u32 = 32
+/// The pinned slots a job passes at the most as it tries for one (`store_take`).
+const PINNED_PASSED: u32 = 480
 const PINNED: u32 = 0xFFFFFFF0
 const PIN_BIT: u32 = 0x80000000
+/// The words of a pin (`Store::pins`), and the most bricks a kind's first bricks finer than its
+/// coarsest may be (`Store::first_level`).
+const PIN_WORDS: u32 = 3
+const FIRST_MOST: u32 = 512
 /// The level whose brick is a cell of a split cell's own grid (`march::survey::SUB` a cell's side):
 /// where a ray toward the sun starts to read a cell's bricks (`sun_bricks`).
 const SUB_LEVEL: u32 = LEVELS - 3
@@ -102,9 +114,10 @@ const JOB_WORDS: u32 = 5
 /// The share of the GPU's step one dispatch of a bake may be.
 const RUN_SHARE: f32 = 0.25
 
-/// The kinds a store holds at the most, the words of a kind's part of the store's space (its low
-/// corner and how wide its join is, 0 for none; its high corner and one unused), and what is said
-/// of a kind that has none.
+/// The kinds a store holds at once at the most (a kind freed gives its index to the next:
+/// `Store::freed`), the words of a kind's part of the store's space (its low corner and how wide
+/// its join is, 0 for none; its high corner and one unused), and what is said of a kind that has
+/// none.
 pub const KINDS: u32 = 32
 /// The instances a store's buffers hold first: they grow, a power of two, with the world's.
 const INSTANCES_FIRST: u32 = 16
@@ -112,6 +125,18 @@ const INSTANCES_FIRST: u32 = 16
 const NEAR_RUN: u32 = 256
 const KIND_WORDS: u32 = 8
 const NO_KIND: u32 = 0xFFFFFFFF
+/// How wide a thing must look from the eye, as a share of the eye's pixel, for the store to load
+/// it (`Store::found`; a body's parts by the widest of them): its bound's width over its nearest
+/// distance. A thing narrower than an eighth of a pixel covers at most π/256 of it (1.2%), under
+/// 3/255 of the pixel's colour at the most contrast, less than the judges count (8/255). A thing
+/// loaded is dropped only where it looks under half of that (the eye twice as far): one at the
+/// edge is not loaded and dropped by turns.
+const LOAD_SHARE: f32 = 0.125
+/// The frames a kind stays in the store after any of its things was last loaded (an eye that
+/// turns back within a second at 60 frames a second finds it): then its index, its part of the
+/// store's space, its tree's words and its bricks are freed (`Store::freed`). A kind no thing of
+/// the world is of goes at once.
+const KIND_KEEP: u32 = 60
 /// The words of an instance's partners (`Store::instances_sent`): how many, then the parts of
 /// its body whose boxes meet its own, in their order, `JOIN_WORDS - 1` at the most (a body's
 /// parts are its partners' and theirs its).
@@ -575,7 +600,8 @@ fn store_runs(count: u32, descs: [u32], listed: [u32], args: mut Slots<DispatchA
 }
 
 /// Each job takes the next slot round the atlas whose brick was not used for `KEEP` frames, of
-/// eight tried (a `PINNED` slot, a kind's coarsest brick, never is); one that finds none is no
+/// `TAKE_TRIES` tried (a `PINNED` slot, a kind's first brick, never is, and is passed untried, up to
+/// `PINNED_PASSED`); one that finds none is no
 /// job (its first word 0). A job whose depth has `PIN_BIT` (a coarsest brick asked when its kind
 /// was found) pins its slot, and the bit is taken off its depth. `state` holds the place round
 /// the atlas and the jobs queued this frame; `keys` each slot's key.
@@ -609,12 +635,18 @@ fn store_take(
     let zp = jobs.load(o + 1)
     let z = zp & 0x7FFFFFFF
     var slot = NO_SLOT
-    for _t in 0..TAKE_TRIES {
-        if slot == NO_SLOT {
+    // (A pinned slot is not a try: a kind's first bricks lie in a run as long as its load, which
+    // a job passes, up to `PINNED_PASSED` of them.)
+    var tries: u32 = 0
+    for _t in 0..(TAKE_TRIES + PINNED_PASSED) {
+        if slot == NO_SLOT && tries < TAKE_TRIES {
             let s = state.add(i: 0, value: 1) % slots
             let u = used.load(s)
-            if u != PINNED && u + KEEP < frame {
-                slot = s
+            if u != PINNED {
+                tries += 1
+                if u + KEEP < frame {
+                    slot = s
+                }
             }
         }
     }
@@ -664,8 +696,10 @@ fn store_drop(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3
 /// `NODE_TEXELS * 4` words, the plane nodes' places, the cells' words and the split cells'.
 const TREE_HEAD: u32 = 5
 
-/// The survey's version, in a kind's file's name: a file made by another survey is not read.
-const TREE_VERSION: u32 = 1
+/// The survey's version, in a kind's file's name: a file made by another survey is not read. (2:
+/// a file's tree is in its kind's part's own frame, its low corner at 0, `tree_moved`: it is read
+/// wherever the kind is laid out.)
+const TREE_VERSION: u32 = 2
 
 /// The words of a piece of a kind's file (a request holds 1 MiB at the most).
 const TREE_PIECE: u32 = 250000
@@ -707,6 +741,44 @@ fn tree_words(t: Survey) -> Vec<u32> {
     }
     w[0] = u32(w.len())
     w
+}
+
+/// A tree's words (`tree_words`) moved by `by` in the store's space: each node's box and plane,
+/// and an empty node's outer box and the plane under its distances (what a node is, its cells'
+/// words say: a node no cell is of is never read, and its plane alone is moved).
+fn tree_moved(words: mut Vec<u32>, by: vec3) {
+    let nn = words[1]
+    let nc = words[2]
+    let ns = words[3]
+    let np = words[4]
+    let cells_at = TREE_HEAD + nn * NODE_TEXELS * 4 + np
+    var empty: Vec<bool> = Vec::filled(nn, value: false)
+    for c in 0..(nc + ns) {
+        let w = words[cells_at + c]
+        if w >> 29 == EMPTY && (w & 0x1FFFFFFF) < nn {
+            empty[w & 0x1FFFFFFF] = true
+        }
+    }
+    for j in 0..nn {
+        let o = TREE_HEAD + j * NODE_TEXELS * 4
+        let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
+        words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
+        moved_at(mut words, o + 16, by)
+        moved_at(mut words, o + 20, by)
+        if empty[j] {
+            let low = vec3(bitcast_f32(words[o + 12]), bitcast_f32(words[o + 13]), bitcast_f32(words[o + 14]))
+            words[o + 15] = bitcast_u32(bitcast_f32(words[o + 15]) - dot(low, by))
+            moved_at(mut words, o + 4, by)
+            moved_at(mut words, o + 8, by)
+        }
+    }
+}
+
+/// The point whose three words start at `o` moved by `by`.
+fn moved_at(words: mut Vec<u32>, o: u32, by: vec3) {
+    words[o] = bitcast_u32(bitcast_f32(words[o]) + by.x)
+    words[o + 1] = bitcast_u32(bitcast_f32(words[o + 1]) + by.y)
+    words[o + 2] = bitcast_u32(bitcast_f32(words[o + 2]) + by.z)
 }
 
 /// A node's numbers as the GPU reads them (`NODE_TEXELS` texels of four): its plane (or its least
@@ -1021,17 +1093,21 @@ fn tight_box(tight: [u32], slot: u32, drawn: u32) -> (vec3, vec3) {
 }
 
 /// The instances whose boxes in the world may be in view (`id.x` an instance), into `visible`:
-/// what the boxes and the planes are listed for (`box_listed`, `plane_listed`).
+/// what the boxes and the planes are listed for (`box_listed`, `plane_listed`). A thing not
+/// loaded (its kind `NO_KIND`: `Store::absent`) is none.
 @compute(64)
 fn instances_seen(count: u32, cap: u32, places: [u32], v: View, visible: mut Append<u32>, kind_seen: mut Atomics<u32>, of_kind: mut Atomics<u32>, id: GlobalId) {
     if id.x >= count {
+        return
+    }
+    let k = places[id.x * PLACE_WORDS + 7]
+    if k >= KINDS {
         return
     }
     let (lo, hi) = box_of(places, id.x)
     if in_view(v, 0.5 * (lo + hi), 0.5 * length(hi - lo)) {
         let _ = visible.push(id.x)
         // (And among its kind's: what its kind's plane nodes are listed for, `plane_listed`.)
-        let k = placing_of(places, id.x).kind
         let n = kind_seen.add(i: k, value: 1)
         of_kind.store(k * cap + n, id.x)
     }
@@ -2505,6 +2581,34 @@ fn placed_words(words: mut Vec<u32>, i: u32, turn: Quat, at: vec3, kind: u32, lo
     words[o + 22] = bitcast_u32(b.z + at.z)
 }
 
+/// Instance `i`'s words (`PLACE_WORDS`) where its thing is not loaded (`Store::absent`): no
+/// kind, no body, and an empty box in the world (its low corner above its high).
+fn absent_words(words: mut Vec<u32>, i: u32) {
+    let o = i * PLACE_WORDS
+    for w in 0..PLACE_WORDS {
+        words[o + w] = 0
+    }
+    words[o + 3] = bitcast_u32(1.0)
+    words[o + 7] = NO_KIND
+    words[o + 11] = NO_KIND
+    for a in 0..3 {
+        words[o + 16 + a] = bitcast_u32(1.0e30)
+        words[o + 20 + a] = bitcast_u32(-1.0e30)
+    }
+}
+
+/// Node `old` of `from` (`NODE_TEXELS` texels each) as it is numbered in `nodes`, where it is put
+/// the first time (`moved`: each old node's new number, `NO_KIND` for none yet).
+fn node_moved(moved: mut Vec<u32>, nodes: mut Vec<u32>, from: Vec<u32>, old: u32) -> u32 {
+    if moved[old] == NO_KIND {
+        moved[old] = u32(nodes.len()) / (NODE_TEXELS * 4)
+        for w in 0..(NODE_TEXELS * 4) {
+            nodes.push(from[old * NODE_TEXELS * 4 + w])
+        }
+    }
+    moved[old]
+}
+
 /// The store's list of instances into the texture a field reads it from: a texel each of an
 /// instance's `PLACE_TEXELS` fours of words (`id.x`), a row an instance; the second's, third's
 /// and seventh's fourth numbers its kind, its body and its body's parts, as floats.
@@ -2921,7 +3025,6 @@ pub struct Store {
     near: GpuBuffer<u32>,
     near_tex: Texture3d<R32Uint>,
     near_short: GpuBuffer<u32>,
-    near_reads: Vec<Pending<u32>>,
     /// The grid of the sun's shadows (`sun_put`), and the sun's way and the instances' version it
     /// was made for.
     sun: SunGrid,
@@ -2980,7 +3083,6 @@ pub struct Store {
     part_lo: Vec<vec3>,
     part_hi: Vec<vec3>,
     pack: Pack,
-    span: f32,
     treed: Vec<bool>,
     sources: Vec<u32>,
     of_thing: Vec<u32>,
@@ -3000,6 +3102,45 @@ pub struct Store {
     tree_asked: Vec<bool>,
     tree_writes: Vec<Pending<u8>>,
     placed_at: Vec<Placement>,
+    /// Each thing of the world (`found`): the body it is a part of (its first part's number), how
+    /// wide it looks from the eye as a share of the eye's pixel (a body's first part's: the most
+    /// of its parts'), whether it is loaded (a body's first part's says for its parts:
+    /// `LOAD_SHARE`), and whether it moved since the last frame; the eye it is seen from and the
+    /// eye's pixel (m a metre off); and how many things the last pass handed on.
+    body_of: Vec<u32>,
+    shares: Vec<f32>,
+    wanted: Vec<bool>,
+    moved_now: Vec<bool>,
+    eye: vec3,
+    pixel: f32,
+    handed: u32,
+    /// Each kind's index: free (`freed`: the next new kind takes it) or not; the frame any of its
+    /// things was last loaded; its coarsest bricks not yet sent and the frame its last was;
+    /// whether it is laid out in the store's space, and the cells of the store's space it was
+    /// given (a low corner and how many each way); how many of its things are loaded; and its
+    /// tree's words.
+    kind_free: Vec<bool>,
+    kind_seen_at: Vec<u32>,
+    pins_left: Vec<u32>,
+    pin_frame: Vec<u32>,
+    laid_out: Vec<bool>,
+    slot_base: Vec<vec3u>,
+    slot_foot: Vec<vec3u>,
+    kind_shown: Vec<u32>,
+    tree_size: Vec<u32>,
+    /// The parts of the store's space freed, each a low corner and how many cells each way (a
+    /// kind that fits takes one whole); the words of freed kinds' trees (`trees_compacted` drops
+    /// them past half of every tree's); the identities of kinds there was no room for (tried again
+    /// once a kind is freed); and what is said (`kinds_said`): the things wanted and not loaded,
+    /// those loaded, the kinds freed in all, the most in the store at once, and what was last said.
+    free_parts: Vec<vec3u>,
+    dead_words: u32,
+    refused_ids: Vec<u64>,
+    waiting: u32,
+    shown_things: u32,
+    freed_count: u32,
+    kinds_most: u32,
+    kinds_last: vec4u,
     /// The things the grids of near things and of the sun's shadows list (`instances_sent`).
     listed_things: GpuBuffer<u32>,
     listed_n: u32,
@@ -3023,31 +3164,23 @@ pub struct Store {
     nodes_tex: Texture3d<Rgba32Float>,
     trees_sent: bool,
     /// Each kind's coarsest bricks in its samples cells, asked for when the kind's tree is made
-    /// (a key's first word and 1, and its depth with `PIN_BIT`, a brick), how many are sent, the
-    /// frame the last was, and when the first was made (s).
+    /// (`PIN_WORDS` a brick: a key's first word and 1, its depth with `PIN_BIT`, and its kind,
+    /// with `PIN_BIT` where its kind is loaded once it is baked: `pins_left`; a kind made again
+    /// within its edits draws on as its own are baked, `reshaped`), how many are sent, and when
+    /// the first kind was found (s).
     pins: Vec<u32>,
     pins_sent: u32,
-    /// The pins a store is loaded once it has sent (every kind's when it was made: a kind made
-    /// again within its edits asks for its own and the store draws on, `reshaped`).
-    pins_needed: u32,
-    pins_frame: u32,
     load_began: f64,
     loaded_said: bool,
-    /// The build's table of materials (each kind's, each once), each kind's materials in it
-    /// (`kind_mats`, from `mats_first`, `mats_count` of them), each kind's inertial properties
-    /// (its mass, centre and inertia, once its sums are back: `matter::mass`), and the sums under
-    /// way: each one's kind, its columns, its buffer and its read.
-    materials: Vec<Material>,
-    kind_mats: Vec<u32>,
-    mats_first: Vec<u32>,
-    mats_count: Vec<u32>,
+    /// Each kind's inertial properties (its mass, centre and inertia, once its sums are back:
+    /// `matter::mass`), and the sums under way: each one's kind (`NO_KIND` once its kind is
+    /// freed), its columns, its buffer and its read.
     bodies: Vec<Inertial>,
     weighed: Vec<bool>,
     mass_kinds: Vec<u32>,
     mass_cols: Vec<u32>,
     mass_bufs: Vec<GpuBuffer<u32>>,
     mass_reads: Vec<Pending<u32>>,
-    mass_said: u32,
     /// Each kind's light (`march::lights`, summed in its own frame when it is found), read back:
     /// the kinds' lights on the GPU, the reads and their kinds, and each kind's once back.
     kind_light_buf: GpuBuffer<Light>,
@@ -3112,10 +3245,9 @@ pub struct Store {
     late_args: GpuBuffer<DrawArgs>,
     planes_listed: AppendBuffer<vec2u>,
     plane_args: GpuBuffer<DrawArgs>,
-    /// The counts read back, the frame each is of, and how many are said.
+    /// The counts read back not yet said, and the frame each is of.
     reads: Vec<Pending<u32>>,
     read_frames: Vec<u32>,
-    said: u32,
 }
 
 /// A store whose atlas is `ax` by `ay` by `az` bricks (at most 524,288 in all).
@@ -3138,10 +3270,6 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
     var no_jobs: Vec<u32> = Vec::new()
     for _i in 0..(JOBS * JOB_WORDS) {
         no_jobs.push(0)
-    }
-    var words: Vec<u32> = Vec::new()
-    for _i in 0..(INSTANCES_FIRST * PLACE_WORDS) {
-        words.push(0)
     }
     var by_kind: Vec<u32> = Vec::new()
     for _i in 0..(KINDS * KERNELS) {
@@ -3170,7 +3298,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         counts: buffer(COUNTS),
         no_asks: no_asks,
         no_jobs: no_jobs,
-        words: words,
+        words: Vec::new(),
         ways: buffer(INSTANCES_FIRST * 4),
         eyes: buffer(INSTANCES_FIRST * 4),
         places: buffer(INSTANCES_FIRST * PLACE_WORDS),
@@ -3182,7 +3310,6 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         near: buffer(NEAR_WORDS),
         near_tex: texture3d(width: 1, height: 1, depth: 1),
         near_short: buffer(1),
-        near_reads: Vec::new(),
         sun: SunGrid { across: vec3(1.0, 0.0, 0.0), lo_u: 0.0, up: vec3(0.0, 1.0, 0.0), lo_v: 0.0, cell: 1.0, du: 1, dv: 1, pad: 0 },
         shadows: buffer(SUN_WORDS),
         clear: buffer(1),
@@ -3218,7 +3345,6 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         part_lo: Vec::new(),
         part_hi: Vec::new(),
         pack: Pack { next: vec3u(0), row: 0, layer: 0 },
-        span: 0.0,
         treed: Vec::new(),
         sources: Vec::new(),
         of_thing: Vec::new(),
@@ -3234,6 +3360,30 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         tree_asked: Vec::new(),
         tree_writes: Vec::new(),
         placed_at: Vec::new(),
+        body_of: Vec::new(),
+        shares: Vec::new(),
+        wanted: Vec::new(),
+        moved_now: Vec::new(),
+        eye: vec3(0.0),
+        pixel: 1.0,
+        handed: 0,
+        kind_free: Vec::new(),
+        kind_seen_at: Vec::new(),
+        pins_left: Vec::new(),
+        pin_frame: Vec::new(),
+        laid_out: Vec::new(),
+        slot_base: Vec::new(),
+        slot_foot: Vec::new(),
+        kind_shown: Vec::new(),
+        tree_size: Vec::new(),
+        free_parts: Vec::new(),
+        dead_words: 0,
+        refused_ids: Vec::new(),
+        waiting: 0,
+        shown_things: 0,
+        freed_count: 0,
+        kinds_most: 0,
+        kinds_last: vec4u(0xFFFFFFFF),
         listed_things: buffer(1),
         listed_n: 0,
         last_placed: Vec::new(),
@@ -3253,21 +3403,14 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         trees_sent: true,
         pins: Vec::new(),
         pins_sent: 0,
-        pins_needed: 0,
-        pins_frame: 0,
         load_began: 0.0,
         loaded_said: false,
-        materials: Vec::new(),
-        kind_mats: Vec::new(),
-        mats_first: Vec::new(),
-        mats_count: Vec::new(),
         bodies: Vec::new(),
         weighed: Vec::new(),
         mass_kinds: Vec::new(),
         mass_cols: Vec::new(),
         mass_bufs: Vec::new(),
         mass_reads: Vec::new(),
-        mass_said: 0,
         kind_light_buf: buffer(KINDS),
         light_reads: Vec::new(),
         light_kinds: Vec::new(),
@@ -3316,7 +3459,6 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         plane_args: buffer(1),
         reads: Vec::new(),
         read_frames: Vec::new(),
-        said: 0,
     }
 }
 
@@ -3379,19 +3521,54 @@ impl Store {
         self.fine * f32(BRICK << (LEVELS - 1))
     }
 
-    /// Finds the kinds of `world` and places its things: what the store's frame reads and bakes is
-    /// then this world's. A new kind is measured (its own field's state and its box, `measured`),
-    /// laid out in the store's space (`lay_out`: the first kinds set the store's finest voxel),
-    /// and its tree made and its coarsest bricks asked for, and weighed (`placed`).
-    pub fn found<W: World>(mut self, world: W) {
+    /// Finds the kinds of `world` as an eye at `eye` sees it (a pixel `pixel` m wide a metre off)
+    /// and places its things: what the store's frame reads and bakes is then this world's. A thing
+    /// is loaded where it looks at least `LOAD_SHARE` of the eye's pixel wide (a body by its
+    /// widest part; one loaded is dropped where it looks under half of that). A new kind of a
+    /// thing to be loaded is measured (its own field's state and its box, `measured`), laid out in
+    /// the store's space (`lay_out`: the first kinds set the store's finest voxel), and its tree
+    /// made and its coarsest bricks asked for, and weighed (`placed`). A thing is drawn once its
+    /// kind's coarsest bricks are baked, and a kind none of whose things is loaded for `KIND_KEEP`
+    /// frames is freed (`kinds_placed`).
+    pub fn found<W: World>(mut self, world: W, eye: vec3, pixel: f32) {
+        self.eye = eye
+        self.pixel = pixel
+        self.handed = 0
         self.doing = MEASURING
         world.each(0, mut self)
+        for i in 0..self.handed {
+            if self.body_of[i] == i {
+                let s = self.shares[i]
+                self.wanted[i] = s >= LOAD_SHARE || (self.wanted[i] && s >= 0.5 * LOAD_SHARE)
+            }
+        }
         self.lay_out()
         for k in 0..u32(self.sources.len()) {
             self.sources[k] = NO_KIND
         }
         self.doing = PLACING
         world.each(0, mut self)
+        // (An edit of a kind whose tree is not yet made is in the tree it is made of.)
+        self.reshapes = Vec::new()
+        self.reshape_boxes = Vec::new()
+        self.kinds_placed()
+        self.kinds_said()
+    }
+
+    /// How wide a thing whose bound is `b` looks from the eye, as a share of the eye's pixel: the
+    /// bound's width (its sphere's or its box's, the less) over its nearest distance (the more of
+    /// the two's); where the eye is in it, or it holds everything, as wide as can be.
+    fn share_of(self, b: Bound) -> f32 {
+        if b.radius >= 1.0e29 {
+            return 1.0e30
+        }
+        let e = self.eye
+        let wide = min(2.0 * b.radius, length(b.hi - b.lo))
+        let near = max(length(b.centre - e) - b.radius, length(max(max(b.lo - e, e - b.hi), vec3(0.0))))
+        if near <= 0.0 {
+            return 1.0e30
+        }
+        wide / (near * max(self.pixel, 1.0e-9))
     }
 
     /// Thing `i`'s kind's identity (`kind_id`, and how wide its join is: a part of a body keeps
@@ -3417,24 +3594,54 @@ impl Store {
         self.thing_ids[i]
     }
 
-    /// Thing `i`'s kind, found or new: its own field (`Surface::unplaced`) and its state, and,
-    /// where no kind has that state, its box in its own frame (`matter::extent`), and, for a part
-    /// of a body joined `join` m wide, the reach of its join round it (`JOIN_REACH`).
-    fn measured<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, join: f32) {
+    /// The kind in the store whose identity is `id`, or `NO_KIND`.
+    fn kind_of_id(self, id: u64) -> u32 {
+        for n in 0..u32(self.ids.len()) {
+            if !self.kind_free[n] && self.ids[n] == id {
+                return n
+            }
+        }
+        NO_KIND
+    }
+
+    /// Thing `i` (a part of `body`, its first part's number; `i` for none) seen: how wide it looks
+    /// (`share_of`, its body's the most of its parts'), and, where it is to be loaded (it looks
+    /// wide enough, or its body was loaded the last frame), its kind, found or new: its own field
+    /// (`Surface::unplaced`) and its state, and, where no kind has that state, its box in its own
+    /// frame (`matter::extent`), and, for a part of a body joined `join` m wide, the reach of its
+    /// join round it (`JOIN_REACH`). A new kind takes a freed kind's index, or the next; where the
+    /// store holds `KINDS`, it waits till one is freed.
+    fn measured<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
+        while u32(self.body_of.len()) <= i {
+            self.body_of.push(u32(self.body_of.len()))
+            self.shares.push(0.0)
+            self.wanted.push(false)
+            self.moved_now.push(false)
+        }
+        self.handed = max(self.handed, i + 1)
+        self.body_of[i] = body
+        let share = self.share_of(field.bound())
+        self.shares[body] = if body == i { share } else { max(self.shares[body], share) }
+        if share < LOAD_SHARE && !self.wanted[body] {
+            return
+        }
         let own = field.unplaced()
         let id = self.thing_kind_id(i, own, join)
-        for n in 0..u32(self.ids.len()) {
-            if self.ids[n] == id {
+        if self.kind_of_id(id) != NO_KIND {
+            return
+        }
+        for r in 0..u32(self.refused_ids.len()) {
+            if self.refused_ids[r] == id {
                 return
             }
         }
-        // (A thing cut since the last frame, its kind its alone: its kind made again within the
-        // cuts' box, `reshaped`, not a kind made anew.)
+        // (A thing cut since the last frame, its kind its alone and its tree made: its kind made
+        // again within the cuts' box, `reshaped`, not a kind made anew.)
         match (own.edit_base_hash(), own.dirty_region()) {
             (Some(base), Some(dirty)) => {
                 if i < u32(self.of_thing.len()) {
                     let kp = self.of_thing[i]
-                    if kp != NO_KIND && kp < u32(self.base_ids.len()) && self.base_ids[kp] == base && self.alone_in(kp, i) {
+                    if kp != NO_KIND && self.treed[kp] && self.base_ids[kp] == base && self.alone_in(kp, i) {
                         self.ids[kp] = id
                         self.reshapes.push(kp)
                         self.reshape_boxes.push(dirty)
@@ -3444,34 +3651,88 @@ impl Store {
             },
             _ => {},
         }
-        if u32(self.ids.len()) >= KINDS {
-            panic("engine::march::store: a store holds `KINDS` kinds at the most")
+        var k = NO_KIND
+        for n in 0..u32(self.kind_free.len()) {
+            if k == NO_KIND && self.kind_free[n] {
+                k = n
+            }
+        }
+        if k == NO_KIND && u32(self.ids.len()) >= KINDS {
+            self.refused_ids.push(id)
+            print(f"store: no room for thing {i}'s kind: the store holds {KINDS} kinds; it waits till one is freed")
+            return
+        }
+        if k == NO_KIND {
+            k = u32(self.ids.len())
         }
         let b = own.bound()
         let (bx, asked) = extent(own, max(b.radius / 1024.0, 1.0e-5))
         if self.load_began == 0.0 {
             self.load_began = now()
         }
-        self.ids.push(id)
-        self.base_ids.push(match own.edit_base_hash() {
+        let base = match own.edit_base_hash() {
             Some(h) => h,
             None => 0,
-        })
-        self.kind_lo.push(bx.lo - vec3(JOIN_REACH * join))
-        self.kind_hi.push(bx.hi + vec3(JOIN_REACH * join))
-        self.kind_join.push(join)
-        self.treed.push(false)
-        self.sources.push(NO_KIND)
-        print(f"store: kind {u32(self.ids.len()) - 1}, thing {i}: its box in its own frame ({bx.lo.x}, {bx.lo.y}, {bx.lo.z}) to ({bx.hi.x}, {bx.hi.y}, {bx.hi.z}) m, {asked} boxes asked")
+        }
+        self.kind_made(k, id, base, bx.lo - vec3(JOIN_REACH * join), bx.hi + vec3(JOIN_REACH * join), join)
+        print(f"store: kind {k}, thing {i}: its box in its own frame ({bx.lo.x}, {bx.lo.y}, {bx.lo.z}) to ({bx.hi.x}, {bx.hi.y}, {bx.hi.z}) m, {asked} boxes asked")
     }
 
-    /// Lays out the kinds found and not yet laid out in the store's space (`packed`: in rows,
-    /// rows in layers), each its tree's grid of coarsest bricks with a cell of air round its box.
+    /// Kind `k` (a freed kind's index, or the next) made: its identity `id`, its base `base`
+    /// (`Surface::edit_base_hash`, 0 for none), its box `lo` to `hi` in its own frame (its join's
+    /// reach round it) and its join `join`; not yet laid out, its tree not yet made.
+    fn kind_made(mut self, k: u32, id: u64, base: u64, lo: vec3, hi: vec3, join: f32) {
+        if k == u32(self.ids.len()) {
+            self.ids.push(0)
+            self.base_ids.push(0)
+            self.kind_lo.push(lo)
+            self.kind_hi.push(hi)
+            self.kind_join.push(0.0)
+            self.treed.push(false)
+            self.sources.push(NO_KIND)
+            self.kind_free.push(false)
+            self.kind_seen_at.push(0)
+            self.pins_left.push(0)
+            self.pin_frame.push(0)
+            self.laid_out.push(false)
+            self.slot_base.push(vec3u(0))
+            self.slot_foot.push(vec3u(0))
+            self.kind_shown.push(0)
+            self.tree_size.push(0)
+            self.shifts.push(vec3(0.0))
+            self.part_lo.push(vec3(0.0))
+            self.part_hi.push(vec3(0.0))
+        }
+        self.ids[k] = id
+        self.base_ids[k] = base
+        self.kind_lo[k] = lo
+        self.kind_hi[k] = hi
+        self.kind_join[k] = join
+        self.treed[k] = false
+        self.sources[k] = NO_KIND
+        self.kind_free[k] = false
+        self.kind_seen_at[k] = self.frame
+        self.pins_left[k] = 0
+        self.pin_frame[k] = self.frame
+        self.laid_out[k] = false
+        self.kind_shown[k] = 0
+        self.tree_size[k] = 0
+        self.laid = u32(self.ids.len())
+    }
+
+    /// Lays out the kinds found and not yet laid out in the store's space, each its tree's grid of
+    /// coarsest bricks with a cell of air round its box: in a part a freed kind left that holds it
+    /// (taken whole), else the next in rows, rows in layers (`packed`), where the store's space
+    /// (8,191 bricks each way at the finest level) holds it; else it waits till a kind is freed.
     /// The first time, the store's finest voxel is set: `FINE`, or as fine as the store's space
-    /// (8,191 bricks each way at the finest level) holds every kind at.
+    /// holds every kind at.
     fn lay_out(mut self) {
         let n = u32(self.ids.len())
-        if n == self.laid {
+        var any = false
+        for k in 0..n {
+            any = any || (!self.kind_free[k] && !self.laid_out[k])
+        }
+        if !any {
             return
         }
         if !self.begun {
@@ -3483,9 +3744,11 @@ impl Store {
                 var at = Pack { next: vec3u(0), row: 0, layer: 0 }
                 var span: u32 = 0
                 for k in 0..n {
-                    let foot = footprint(self.kind_lo[k], self.kind_hi[k], cell)
-                    let c = at.packed(foot, limit)
-                    span = max(span, max(c.x + foot.x, max(c.y + foot.y, c.z + foot.z)))
+                    if !self.kind_free[k] {
+                        let foot = footprint(self.kind_lo[k], self.kind_hi[k], cell)
+                        let c = at.packed(foot, limit)
+                        span = max(span, max(c.x + foot.x, max(c.y + foot.y, c.z + foot.z)))
+                    }
                 }
                 fine = max(FINE, 1.01 * f32(span) * cell / (8191.0 * f32(BRICK)))
             }
@@ -3496,65 +3759,360 @@ impl Store {
         }
         let cell = self.cell()
         let limit = u32(8191.0 * f32(BRICK) * self.fine / cell)
-        for k in self.laid..n {
-            let lo = self.kind_lo[k]
-            let hi = self.kind_hi[k]
-            // Its box from two cells in, a cell of air before it and its grid from there.
-            let base = vec3(self.pack.packed(footprint(lo, hi, cell), limit)) * cell
-            let shift = base + vec3(2.0 * cell) - lo
-            let a = base + vec3(cell)
-            let b = (ceil((hi + shift) / cell) + vec3(1.0)) * cell
-            self.shifts.push(shift)
-            self.part_lo.push(a)
-            self.part_hi.push(b)
-            self.span = max(self.span, max(b.x, max(b.y, b.z)))
-            if self.span > 8191.0 * f32(BRICK) * self.fine {
-                panic("engine::march::store: a kind found after the store's first frame passes the store's space")
+        let room = 8191.0 * f32(BRICK) * self.fine
+        for k in 0..n {
+            if !self.kind_free[k] && !self.laid_out[k] {
+                let lo = self.kind_lo[k]
+                let hi = self.kind_hi[k]
+                let foot = footprint(lo, hi, cell)
+                var at = vec3u(0)
+                var given = vec3u(0)
+                var placed = false
+                var j: u32 = 0
+                while !placed && j < u32(self.free_parts.len()) {
+                    let f = self.free_parts[j + 1]
+                    if foot.x <= f.x && foot.y <= f.y && foot.z <= f.z {
+                        at = self.free_parts[j]
+                        given = f
+                        placed = true
+                        let _ = self.free_parts.remove(j + 1)
+                        let _ = self.free_parts.remove(j)
+                    } else {
+                        j += 2
+                    }
+                }
+                if !placed {
+                    // (Where its part's high corner is within the space: `footprint` holds a
+                    // cell between it and the next past it.)
+                    var next = self.pack
+                    let c = next.packed(foot, limit)
+                    let top = (ceil((hi + vec3(c) * cell + vec3(2.0 * cell) - lo) / cell) + vec3(1.0)) * cell
+                    if max(top.x, max(top.y, top.z)) <= room {
+                        self.pack = next
+                        at = c
+                        given = foot
+                        placed = true
+                    }
+                }
+                if placed {
+                    // Its box from two cells in, a cell of air before it and its grid from there.
+                    let base = vec3(at) * cell
+                    let shift = base + vec3(2.0 * cell) - lo
+                    let a = base + vec3(cell)
+                    let b = (ceil((hi + shift) / cell) + vec3(1.0)) * cell
+                    self.shifts[k] = shift
+                    self.part_lo[k] = a
+                    self.part_hi[k] = b
+                    self.slot_base[k] = at
+                    self.slot_foot[k] = given
+                    self.laid_out[k] = true
+                    write(mut self.boxes, k * KIND_WORDS, [bitcast_u32(a.x), bitcast_u32(a.y), bitcast_u32(a.z), bitcast_u32(self.kind_join[k]), bitcast_u32(b.x), bitcast_u32(b.y), bitcast_u32(b.z), 0])
+                } else {
+                    print(f"store: no room in the store's space for kind {k}: it waits till a kind is freed")
+                    self.refused_ids.push(self.ids[k])
+                    self.ids[k] = 0
+                    self.kind_free[k] = true
+                }
             }
-            write(mut self.boxes, k * KIND_WORDS, [bitcast_u32(a.x), bitcast_u32(a.y), bitcast_u32(a.z), bitcast_u32(self.kind_join[k]), bitcast_u32(b.x), bitcast_u32(b.y), bitcast_u32(b.z), 0])
         }
-        self.laid = n
     }
 
-    /// Thing `i` of the world, `field`, placed: its kind's tree made, and the kind weighed, where
-    /// the kind is new (`grown`); its instance where `Surface::placement` puts it, a part of
-    /// `body` joined `join` m wide. A kind's bricks are baked from the first of its things.
+    /// Thing `i` of the world, `field`, placed: its kind found (`of_thing`, `NO_KIND` for none in
+    /// the store), and, where it is to be loaded, its kind's tree made, and the kind weighed, where
+    /// the kind is new (`grown`); a part of `body` joined `join` m wide. A kind's bricks are baked
+    /// from the first of its things (`sources`), loaded or not. Its instance is set after
+    /// (`kinds_placed`).
     fn placed<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
         let own = field.unplaced()
         let id = self.thing_kind_id(i, own, join)
-        var k = NO_KIND
-        for n in 0..u32(self.ids.len()) {
-            if k == NO_KIND && self.ids[n] == id {
-                k = n
+        let k = self.kind_of_id(id)
+        while u32(self.of_thing.len()) <= i {
+            self.of_thing.push(NO_KIND)
+            self.placed_at.push(field.placement())
+        }
+        let pl = field.placement()
+        self.moved_now[i] = self.placed_at[i] != pl
+        self.placed_at[i] = pl
+        if k == NO_KIND {
+            self.of_thing[i] = NO_KIND
+            return
+        }
+        if self.sources[k] == NO_KIND {
+            self.sources[k] = i
+        }
+        if self.of_thing[i] != k && self.sources[k] != i {
+            print(f"store: thing {i} is kind {k} again, placed apart: its bricks are the kind's, baked from thing {self.sources[k]}")
+        }
+        self.of_thing[i] = k
+        if self.treed[k] {
+            for r in 0..u32(self.reshapes.len()) {
+                if self.reshapes[r] == k {
+                    self.reshaped(k, own, self.reshape_boxes[r])
+                    self.reshapes[r] = NO_KIND
+                }
             }
         }
+        if !self.wanted[self.body_of[i]] || !self.laid_out[k] {
+            return
+        }
+        self.kind_seen_at[k] = self.frame
         if !self.treed[k] {
             if !self.tree_ready(k) {
                 return
             }
             self.grown(k, own)
         }
+    }
+
+    /// Whether kind `k`'s tree is made and its coarsest bricks baked: its things can be drawn.
+    fn kind_ready(self, k: u32) -> bool {
+        self.treed[k] && self.pins_left[k] == 0 && self.frame >= self.pin_frame[k] + 2
+    }
+
+    /// Each thing's instance set from the pass just made (`placed`), a body's parts together: a
+    /// thing to be loaded whose kinds are ready (`kind_ready`) is placed where it moved or was
+    /// not; any other is no instance (`absent`). The world's things past its last are gone. And a
+    /// kind none of whose things is loaded for `KIND_KEEP` frames, or that no thing is of, is
+    /// freed (`freed`).
+    fn kinds_placed(mut self) {
+        let n = self.handed
+        if n < self.count {
+            self.of_thing.truncate(n)
+            self.placed_at.truncate(n)
+            self.last_placed.truncate(n)
+            self.thing_states.truncate(n)
+            self.thing_ids.truncate(n)
+            self.last_boxes.truncate(n * 2)
+            self.words.truncate(n * PLACE_WORDS)
+            self.moved_at = self.frame
+            self.sent = false
+        }
+        while u32(self.words.len()) < n * PLACE_WORDS {
+            let j = u32(self.words.len()) / PLACE_WORDS
+            for _w in 0..PLACE_WORDS {
+                self.words.push(0)
+            }
+            absent_words(mut self.words, j)
+            self.sent = false
+        }
+        self.count = n
+        for k in 0..u32(self.kind_shown.len()) {
+            self.kind_shown[k] = 0
+        }
+        self.waiting = 0
+        self.shown_things = 0
+        var i: u32 = 0
+        while i < n {
+            var e = i + 1
+            while e < n && self.body_of[e] == i {
+                e += 1
+            }
+            var ready = self.wanted[i]
+            var refused = false
+            for j in i..e {
+                let k = self.of_thing[j]
+                ready = ready && k != NO_KIND && self.kind_ready(k)
+                for r in 0..u32(self.refused_ids.len()) {
+                    refused = refused || (k == NO_KIND && self.refused_ids[r] == self.thing_ids[j])
+                }
+            }
+            for j in i..e {
+                let k = self.of_thing[j]
+                if ready {
+                    if self.words[j * PLACE_WORDS + 7] != k || self.moved_now[j] {
+                        let pl = self.placed_at[j]
+                        self.place(j, k, pl.turn, pl.at, i)
+                    }
+                    self.kind_shown[k] += 1
+                    self.shown_things += 1
+                } else if self.words[j * PLACE_WORDS + 7] != NO_KIND {
+                    self.absent(j)
+                }
+            }
+            if self.wanted[i] && !ready && !refused {
+                self.waiting += e - i
+            }
+            i = e
+        }
+        for k in 0..u32(self.ids.len()) {
+            if !self.kind_free[k] && (self.sources[k] == NO_KIND || self.kind_seen_at[k] + KIND_KEEP < self.frame) {
+                self.freed(k)
+            }
+        }
+        if self.dead_words > 0 && self.dead_words * 2 > u32(self.tree_cells.len()) + u32(self.tree_nodes.len()) {
+            self.trees_compacted()
+        }
+    }
+
+    /// Thing `i`'s instance made none: no kind (`NO_KIND`), no body, an empty box; the instances
+    /// sent again, as having moved.
+    fn absent(mut self, i: u32) {
+        absent_words(mut self.words, i)
+        self.moved_at = self.frame
+        self.sent = false
+    }
+
+    /// Kind `k` freed: its bricks dropped from the store (`store_forgot`, at the next frame's bake:
+    /// a pinned one too), its part of the store's space given back whole (`free_parts`), its
+    /// tree's words dropped (made none: `dead_words`, `trees_compacted`) and its plane nodes and
+    /// coarsest bricks not yet sent, what was under way for it let go (its light, its weight, its
+    /// file's reads), and its index free for the next new kind. Its file stays: where it comes
+    /// back, its tree is read (`tree_ready`).
+    fn freed(mut self, k: u32) {
+        let gone = self.sources[k] == NO_KIND
+        if self.laid_out[k] {
+            self.free_parts.push(self.slot_base[k])
+            self.free_parts.push(self.slot_foot[k])
+            // (Its bricks are within its part: those that meet it a little inside.)
+            let inset = vec3(0.5 * self.fine)
+            self.forgets.push(self.part_lo[k] + inset)
+            self.forgets.push(self.part_hi[k] - inset)
+            write(mut self.boxes, k * KIND_WORDS, [bitcast_u32(1.0e30), bitcast_u32(1.0e30), bitcast_u32(1.0e30), 0, bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), 0])
+        }
+        if self.treed[k] {
+            self.dead_words += self.tree_size[k]
+            let o = k * SURVEY_WORDS
+            for w in 0..SURVEY_WORDS {
+                self.tree_words[o + w] = 0
+            }
+            self.tree_words[o + 3] = bitcast_u32(1.0)
+            self.trees_sent = false
+        }
+        var planes: Vec<u32> = Vec::new()
+        for j in 0..(u32(self.plane_list.len()) / 2) {
+            if self.plane_list[j * 2 + 1] != k {
+                planes.push(self.plane_list[j * 2])
+                planes.push(self.plane_list[j * 2 + 1])
+            }
+        }
+        self.plane_list = take planes
+        var pins: Vec<u32> = Vec::new()
+        for j in self.pins_sent..(u32(self.pins.len()) / PIN_WORDS) {
+            if self.pins[j * PIN_WORDS + 2] & 0x7FFFFFFF != k {
+                for w in 0..PIN_WORDS {
+                    pins.push(self.pins[j * PIN_WORDS + w])
+                }
+            }
+        }
+        self.pins = take pins
+        self.pins_sent = 0
+        var j: u32 = 0
+        while j < u32(self.light_kinds.len()) {
+            if self.light_kinds[j] == k {
+                let _ = self.light_reads.remove(j)
+                let _ = self.light_kinds.remove(j)
+            } else {
+                j += 1
+            }
+        }
+        if k < u32(self.kind_lights.len()) {
+            self.kind_lights[k] = no_light()
+        }
+        for m in 0..u32(self.mass_kinds.len()) {
+            if self.mass_kinds[m] == k {
+                self.mass_kinds[m] = NO_KIND
+            }
+        }
+        if k < u32(self.weighed.len()) {
+            self.weighed[k] = false
+        }
+        if k < u32(self.tree_reads.len()) {
+            self.tree_reads[k] = Vec::new()
+            self.tree_files[k] = Vec::new()
+            self.tree_asked[k] = false
+        }
         for r in 0..u32(self.reshapes.len()) {
             if self.reshapes[r] == k {
-                self.reshaped(k, own, self.reshape_boxes[r])
                 self.reshapes[r] = NO_KIND
             }
         }
-        if self.sources[k] == NO_KIND {
-            self.sources[k] = i
-        }
-        while u32(self.of_thing.len()) <= i {
-            self.of_thing.push(NO_KIND)
-            self.placed_at.push(Placement::identity())
-        }
-        let pl = field.placement()
-        if self.of_thing[i] != k || self.placed_at[i] != pl {
-            if self.of_thing[i] != k && self.sources[k] != i {
-                print(f"store: thing {i} is kind {k} again, placed apart: its bricks are the kind's, baked from thing {self.sources[k]}")
+        for i in 0..u32(self.of_thing.len()) {
+            if self.of_thing[i] == k {
+                self.of_thing[i] = NO_KIND
             }
-            self.of_thing[i] = k
-            self.placed_at[i] = pl
-            self.place(i, k, pl.turn, pl.at, body)
+        }
+        self.ids[k] = 0
+        self.base_ids[k] = 0
+        self.sources[k] = NO_KIND
+        self.treed[k] = false
+        self.laid_out[k] = false
+        self.pins_left[k] = 0
+        self.kind_free[k] = true
+        self.freed_count += 1
+        // (A kind there was no room for may fit now.)
+        self.refused_ids = Vec::new()
+        if gone {
+            print(f"store: kind {k} freed: no thing of the world is of it")
+        } else {
+            print(f"store: kind {k} freed: none of its things loaded for {KIND_KEEP} frames")
+        }
+    }
+
+    /// Every kind's tree's words made again without the freed kinds' (`dead_words`): each kind's
+    /// cells and split cells' own grids, after one another, and the nodes they are of (and its
+    /// plane nodes), each once, numbered anew.
+    fn trees_compacted(mut self) {
+        let began = now()
+        let nn = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
+        var moved: Vec<u32> = Vec::filled(nn, NO_KIND)
+        var cells: Vec<u32> = Vec::new()
+        var nodes: Vec<u32> = Vec::new()
+        for k in 0..u32(self.ids.len()) {
+            if !self.kind_free[k] && self.treed[k] {
+                let o = k * SURVEY_WORDS
+                let nc = self.tree_words[o + 4] * self.tree_words[o + 5] * self.tree_words[o + 6]
+                let first = self.tree_words[o + 7]
+                let at = u32(cells.len())
+                for _c in 0..nc {
+                    cells.push(0)
+                }
+                for c in 0..nc {
+                    let w = self.tree_cells[first + c]
+                    if w >> 29 == SPLIT {
+                        let subs = u32(cells.len())
+                        for s in 0..(SUB * SUB * SUB) {
+                            let sw = self.tree_cells[(w & 0x1FFFFFFF) + s]
+                            cells.push(word(sw >> 29, node_moved(mut moved, mut nodes, self.tree_nodes, sw & 0x1FFFFFFF)))
+                        }
+                        cells[at + c] = word(SPLIT, subs)
+                    } else {
+                        cells[at + c] = word(w >> 29, node_moved(mut moved, mut nodes, self.tree_nodes, w & 0x1FFFFFFF))
+                    }
+                }
+                self.tree_words[o + 7] = at
+            }
+        }
+        var planes: Vec<u32> = Vec::new()
+        for j in 0..(u32(self.plane_list.len()) / 2) {
+            planes.push(node_moved(mut moved, mut nodes, self.tree_nodes, self.plane_list[j * 2]))
+            planes.push(self.plane_list[j * 2 + 1])
+        }
+        let was = u32(self.tree_cells.len()) + u32(self.tree_nodes.len())
+        self.tree_cells = take cells
+        self.tree_nodes = take nodes
+        self.plane_list = take planes
+        self.dead_words = 0
+        self.trees_sent = false
+        let ms = (now() - began) * 1000.0
+        print(f"store: the trees made again without the freed kinds': {u32(self.tree_cells.len()) + u32(self.tree_nodes.len())} words where {was}, {ms} ms")
+    }
+
+    /// What is said of the kinds when it changes: how many are in the store (and the most at
+    /// once), the things loaded of the world's and those wanted and not yet loaded, the kinds
+    /// freed in all, and the words of the kinds' trees.
+    fn kinds_said(mut self) {
+        var held: u32 = 0
+        for k in 0..u32(self.kind_free.len()) {
+            if !self.kind_free[k] {
+                held += 1
+            }
+        }
+        self.kinds_most = max(self.kinds_most, held)
+        let said = vec4u(held, self.shown_things, self.waiting, self.freed_count)
+        if said.x != self.kinds_last.x || said.y != self.kinds_last.y || said.z != self.kinds_last.z || said.w != self.kinds_last.w {
+            self.kinds_last = said
+            let words = u32(self.tree_cells.len()) + u32(self.tree_nodes.len()) + u32(self.tree_words.len()) + u32(self.plane_list.len()) + u32(self.pins.len())
+            print(f"store: kinds at frame {self.frame - FIRST_FRAME}: {held} in the store (the most at once {self.kinds_most}), {self.shown_things} things of {self.count} loaded, {self.waiting} waiting, {self.freed_count} kinds freed in all; the trees {words} words")
         }
     }
 
@@ -3654,6 +4212,7 @@ impl Store {
         self.plane_list = take list
         // Its cells, each where it is in the kind's grid; a split cell's own grid after every cell.
         let subs_base = u32(self.tree_cells.len())
+        self.tree_size[k] += u32(t.subs.len()) + u32(t.nodes.len()) * NODE_TEXELS * 4
         for j in 0..u32(t.subs.len()) {
             let w = t.subs[j]
             self.tree_cells.push(word(w >> 29, node_base + (w & 0x1FFFFFFF)))
@@ -3675,9 +4234,7 @@ impl Store {
             }
             if has {
                 samples += 1
-                let bc = brick_at(a + (vec3(g) + vec3(0.5)) * cell, self.origin, self.fine, LEVELS - 1)
-                self.pins.push(key_word(LEVELS - 1, bc) + 1)
-                self.pins.push(bc.z | PIN_BIT)
+                let _ = self.pins_put(k, a + vec3(g) * cell, self.first_level(k), k)
             }
         }
         // (Its tree as the GPU reads it, sent with its bricks dropped: at this frame's bake.)
@@ -3756,6 +4313,8 @@ impl Store {
         let subs_at = at + nc
         let subs_base = cell_base + nc
         var samples: u32 = 0
+        var pins: u32 = 0
+        let level = self.first_level(k)
         for c in 0..nc {
             let w = words[cells_at + c]
             let what = w >> 29
@@ -3777,9 +4336,7 @@ impl Store {
             }
             if has {
                 samples += 1
-                let bc = brick_at(a + (vec3(cc) + vec3(0.5)) * cell, self.origin, self.fine, LEVELS - 1)
-                self.pins.push(key_word(LEVELS - 1, bc) + 1)
-                self.pins.push(bc.z | PIN_BIT)
+                pins += self.pins_put(k, a + vec3(cc) * cell, level, k | PIN_BIT)
             }
         }
         for j in 0..ns {
@@ -3799,26 +4356,84 @@ impl Store {
         self.tree_words[o + 6] = n.z
         self.tree_words[o + 7] = cell_base
         self.trees_sent = false
-        self.pins_needed = u32(self.pins.len())
+        self.tree_size[k] = nc + ns + nn * NODE_TEXELS * 4
+        // (Its things are drawn once these are baked: `kind_ready`.)
+        self.pins_left[k] = pins
+        self.pin_frame[k] = self.frame
         samples
     }
 
-    /// Kind `k`'s file's name: its identity and where it is in the store's space (its tree is the
-    /// store's space's), and the survey's own version (`TREE_VERSION`).
+    /// The level of kind `k`'s first bricks finer than its coarsest: the coarsest whose voxel is no
+    /// more than half its box's least side, so its samples hold a point inside it (a thing
+    /// narrower than a voxel is no surface in its samples, and no pixel would see it to ask for
+    /// finer); no finer than where its box takes `FIRST_MOST` bricks. `LEVELS - 1` (none finer)
+    /// for a kind as thick as two of the coarsest voxels.
+    fn first_level(self, k: u32) -> u32 {
+        let e = self.kind_hi[k] - self.kind_lo[k]
+        let least = min(e.x, min(e.y, e.z))
+        var l = LEVELS - 1
+        var more = true
+        while more && l > 0 && self.fine * f32(1 << l) > 0.5 * least {
+            let n = ceil(e / (self.fine * f32(BRICK << (l - 1)))) + vec3(1.0)
+            if n.x * n.y * n.z > f32(FIRST_MOST) {
+                more = false
+            } else {
+                l -= 1
+            }
+        }
+        l
+    }
+
+    /// Kind `k`'s first bricks in its samples cell whose low corner is `lo` (the store's space),
+    /// asked for and kept while it is in the store (`pins`, each tagged `tag`): the cell's
+    /// coarsest brick, and its bricks at `level` within the kind's box there (`first_level`). How
+    /// many.
+    fn pins_put(mut self, k: u32, lo: vec3, level: u32, tag: u32) -> u32 {
+        let cell = self.cell()
+        let bc = brick_at(lo + vec3(0.5 * cell), self.origin, self.fine, LEVELS - 1)
+        self.pins.push(key_word(LEVELS - 1, bc) + 1)
+        self.pins.push(bc.z | PIN_BIT)
+        self.pins.push(tag)
+        var n: u32 = 1
+        if level < LEVELS - 1 {
+            let s = self.shifts[k]
+            let blo = max(lo, self.kind_lo[k] + s)
+            let bhi = min(lo + vec3(cell), self.kind_hi[k] + s)
+            if blo.x < bhi.x && blo.y < bhi.y && blo.z < bhi.z {
+                let c0 = brick_at(blo, self.origin, self.fine, level)
+                let c1 = brick_at(bhi - vec3(0.5 * self.fine), self.origin, self.fine, level)
+                for z in c0.z..(c1.z + 1) {
+                    for y in c0.y..(c1.y + 1) {
+                        for x in c0.x..(c1.x + 1) {
+                            self.pins.push(key_word(level, vec3u(x, y, z)) + 1)
+                            self.pins.push(z | PIN_BIT)
+                            self.pins.push(tag)
+                            n += 1
+                        }
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    /// Kind `k`'s file's name: its identity, the survey's own version (`TREE_VERSION`), the store's
+    /// finest voxel, and its part's size and where its own frame is in its part (its file's tree
+    /// is in its part's frame: `tree_moved`; these are its identity's and the voxel's, wherever
+    /// the kind is laid out).
     fn tree_name(self, k: u32) -> u64 {
         var h = Hasher::new()
         h.write_u64(self.ids[k])
         h.write_u32(TREE_VERSION)
-        h.write_u32(bitcast_u32(self.part_lo[k].x))
-        h.write_u32(bitcast_u32(self.part_lo[k].y))
-        h.write_u32(bitcast_u32(self.part_lo[k].z))
-        h.write_u32(bitcast_u32(self.part_hi[k].x))
-        h.write_u32(bitcast_u32(self.part_hi[k].y))
-        h.write_u32(bitcast_u32(self.part_hi[k].z))
         h.write_u32(bitcast_u32(self.fine))
-        h.write_u32(bitcast_u32(self.shifts[k].x))
-        h.write_u32(bitcast_u32(self.shifts[k].y))
-        h.write_u32(bitcast_u32(self.shifts[k].z))
+        // (Its part's cells each way, and its own frame's place in its part, `shift - part_lo`:
+        // the cell less its box's low corner, worked out so, as no place in the space rounds it.)
+        let cell = self.cell()
+        let n = vec3u((self.part_hi[k] - self.part_lo[k]) / cell + vec3(0.5))
+        let own = vec3(cell) - self.kind_lo[k]
+        for x in [n.x, n.y, n.z, canonical_bits(own.x), canonical_bits(own.y), canonical_bits(own.z)] {
+            h.write_u32(x)
+        }
         h.finish()
     }
 
@@ -3921,21 +4536,19 @@ impl Store {
             let ways = Ways { patterned: self.finish_work[k] <= FINISH_WORK_MOST, opaque: !own.field_facts().may_transmit }
             let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
             self.tree_files[k] = tree_words(t)
+            tree_moved(mut self.tree_files[k], -a)
             self.tree_stored(k)
         }
-        let words = self.tree_files[k].clone()
+        var words = self.tree_files[k].clone()
+        tree_moved(mut words, a)
         let samples = self.tree_kept(k, words)
         self.tree_files[k] = Vec::new()
-        // Its materials, each held to the ranges of real matter, into the build's table.
+        // Its materials, each held to the ranges of real matter.
         var mats: Vec<Material> = Vec::new()
         own.materials(mut mats)
         var names = String::new()
-        self.mats_first.push(u32(self.kind_mats.len()))
-        self.mats_count.push(u32(mats.len()))
         for j in 0..u32(mats.len()) {
             check_material(mats[j])
-            let ti = self.material_index(mats[j])
-            self.kind_mats.push(ti)
             names.push_str(f"{if j > 0 { ", " } else { "" }}{mats[j].name} ({mats[j].density} kg/m³)")
         }
         if mats.len() == 0 {
@@ -3951,7 +4564,7 @@ impl Store {
     /// `march::upscale`'s: the rotation that takes its matter's point now to where it was, and
     /// the move after it: where it was is `turn.rotate(p) + at`); how many things there are.
     pub fn motions(mut self, out: mut GpuBuffer<vec4>) -> u32 {
-        let n = u32(self.placed_at.len())
+        let n = min(u32(self.placed_at.len()), self.count)
         while u32(self.last_placed.len()) < n {
             self.last_placed.push(self.placed_at[u32(self.last_placed.len())])
         }
@@ -3997,8 +4610,8 @@ impl Store {
                 },
             }
         }
-        for i in 0..u32(self.of_thing.len()) {
-            let k = self.of_thing[i]
+        for i in 0..self.count {
+            let k = self.words[i * PLACE_WORDS + 7]
             if k != NO_KIND && k < u32(self.kind_lights.len()) {
                 let l = self.kind_lights[k]
                 if l.power.x + l.power.y + l.power.z > 0.0 {
@@ -4008,31 +4621,28 @@ impl Store {
         }
     }
 
-    /// Whether every kind's coarsest bricks are baked: until then a frame's reads may find none
-    /// (the scene should not run its time).
+    /// Whether the store has loaded the world it first found: every thing it would load drawn,
+    /// its kind's coarsest bricks baked (until then a frame's reads may find none: the scene should
+    /// not run its time). Once it has, a kind found after loads as the frames go (a thing is drawn
+    /// once its kind is ready: `kinds_placed`).
     pub fn loaded(mut self) -> bool {
-        var treed = true
-        for k in 0..u32(self.treed.len()) {
-            treed = treed && self.treed[k]
+        if self.loaded_said {
+            return true
         }
-        let done = self.begun && treed && self.pins_sent * 2 >= self.pins_needed && self.frame >= self.pins_frame + 2
-        if done && !self.loaded_said && self.load_began > 0.0 {
+        let done = self.begun && self.waiting == 0
+        if done {
             self.loaded_said = true
-            print(f"store: loaded in {(now() - self.load_began) * 1000.0} ms and {self.frame - FIRST_FRAME} frames: {u32(self.ids.len())} kinds, {u32(self.pins.len()) / 2} coarsest bricks, {u32(self.tree_cells.len())} cells, {u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)} nodes")
+            var kinds: u32 = 0
+            for k in 0..u32(self.kind_free.len()) {
+                if !self.kind_free[k] {
+                    kinds += 1
+                }
+            }
+            print(f"store: loaded in {(now() - self.load_began) * 1000.0} ms and {self.frame - FIRST_FRAME} frames: {kinds} kinds, {u32(self.tree_cells.len())} cells, {u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)} nodes")
         }
         done
     }
 
-    /// Material `m`'s place in the build's table of materials, where it is put if it is new.
-    fn material_index(mut self, m: Material) -> u32 {
-        for j in 0..u32(self.materials.len()) {
-            if self.materials[j] == m {
-                return j
-            }
-        }
-        self.materials.push(m)
-        u32(self.materials.len()) - 1
-    }
     /// Kind `k`'s mass, centre and inertia summed from its own field `own` over its box `b`
     /// (`matter::mass`, a column an invocation, in runs each a share of the GPU's step), read
     /// back for `said`.
@@ -4081,7 +4691,7 @@ impl Store {
             return None
         }
         let k = self.of_thing[i]
-        if k == NO_KIND || !self.weighed[k] {
+        if k == NO_KIND || k >= u32(self.weighed.len()) || !self.weighed[k] {
             return None
         }
         let b = self.bodies[k]
@@ -4114,9 +4724,6 @@ impl Store {
     /// moved by `at` (a point `x` of the kind's own frame is the world's `turn` of `x`, and `at`),
     /// a part of `body` (its first part's number, `i` for none).
     fn place(mut self, i: u32, k: u32, turn: Quat, at: vec3, body: u32) {
-        while u32(self.words.len()) < (i + 1) * PLACE_WORDS {
-            self.words.push(0)
-        }
         // (The store's point `q` is the kind's `q - shift`.) Its box is its kind's (a part of a
         // body's holds its matter and its join's reach round it), and a margin round it
         // (`BOX_MARGIN` of a tree's cell, or the join's reach): a point outside it is that far from
@@ -4129,7 +4736,6 @@ impl Store {
         placed_words(mut self.words, i, turn, at - turn.rotate(s), k, self.part_lo[k], self.part_hi[k], body, join, blo, bhi, slack)
         self.words[i * PLACE_WORDS + 23] = self.frame
         self.moved_at = self.frame
-        self.count = max(self.count, i + 1)
         self.sent = false
     }
 
@@ -4140,11 +4746,11 @@ impl Store {
     /// the grid of near things made again over their boxes in the world.
     fn instances_sent(mut self) {
         // (The things the grids list: each body once, by its first part, and every other
-        // instance: `near_put`, `sun_put`.)
+        // instance loaded: `near_put`, `sun_put`.)
         var listed: Vec<u32> = Vec::new()
         for i in 0..self.count {
             let o = i * PLACE_WORDS
-            if bitcast_f32(self.words[o + 15]) <= 0.0 || self.words[o + 11] == i {
+            if self.words[o + 7] != NO_KIND && (bitcast_f32(self.words[o + 15]) <= 0.0 || self.words[o + 11] == i) {
                 listed.push(i)
             }
         }
@@ -4223,7 +4829,9 @@ impl Store {
                 i += 1
             }
         }
-        write(mut self.places, 0, self.words)
+        if self.count > 0 {
+            write(mut self.places, 0, self.words)
+        }
         // Each part of a body's partners: the parts of its body whose boxes meet its own (a body's
         // parts are numbered one after another from its first).
         var jw: Vec<u32> = Vec::new()
@@ -4231,7 +4839,9 @@ impl Store {
         self.joined_any = false
         for i in 0..self.count {
             let o = i * PLACE_WORDS
-            slack = min(slack, bitcast_f32(self.words[o + 19]))
+            if self.words[o + 7] != NO_KIND {
+                slack = min(slack, bitcast_f32(self.words[o + 19]))
+            }
             let at = u32(jw.len())
             for _w in 0..JOIN_WORDS {
                 jw.push(0)
@@ -4253,8 +4863,10 @@ impl Store {
                 jw[at] = n
             }
         }
-        write(mut self.joins, 0, jw)
-        dispatch(places_put.bind(count: self.count, places: self.places.items(), out: mut self.placed), over: self.count * PLACE_TEXELS)
+        if self.count > 0 {
+            write(mut self.joins, 0, jw)
+            dispatch(places_put.bind(count: self.count, places: self.places.items(), out: mut self.placed), over: self.count * PLACE_TEXELS)
+        }
         self.placed_version += 1
         // The grid: round every instance's box, `NEAR_ACROSS` cells along its longest side.
         let (lo, hi) = self.boxed_all()
@@ -4264,8 +4876,8 @@ impl Store {
         self.grid = NearGrid { lo: lo, cell: cell, dims: dims, slack: slack }
         let cells = dims.x * dims.y * dims.z
         let words = cells * NEAR_WORDS
-        if self.near.len() < words {
-            self.near = buffer(words)
+        if self.near.len() < words || self.near_tex.width() * self.near_tex.height() * self.near_tex.depth() < words {
+            self.near = buffer(max(words, self.near.len()))
             let d = listed_dims(words)
             self.near_tex = texture3d(width: d.x, height: d.y, depth: d.z)
         }
@@ -4279,7 +4891,6 @@ impl Store {
         }
         dispatch(near_counted.bind(cells: cells, near: self.near.items(), short: mut self.near_short), over: cells)
         dispatch(near_tex_put.bind(n: words, near: self.near.items(), out: mut self.near_tex), over: words)
-        self.near_reads.push(read(self.near_short.items()))
     }
 
     /// The grid of the sun's shadows (`SunGrid`) made again for the sun's way `way`: the plane
@@ -4297,9 +4908,15 @@ impl Store {
             for c in 0..8 {
                 let p = vec3(if c & 1 == 0 { blo.x } else { bhi.x }, if c & 2 == 0 { blo.y } else { bhi.y }, if c & 4 == 0 { blo.z } else { bhi.z })
                 let q = vec2(dot(p, a), dot(p, b))
-                lo = min(lo, q)
-                hi = max(hi, q)
+                if self.words[i * PLACE_WORDS + 7] != NO_KIND {
+                    lo = min(lo, q)
+                    hi = max(hi, q)
+                }
             }
+        }
+        if lo.x > hi.x {
+            lo = vec2(0.0)
+            hi = vec2(1.0)
         }
         let span = max(hi - lo, vec2(1.0e-3))
         let cell = max(span.x, span.y) / SUN_ACROSS
@@ -4332,6 +4949,9 @@ impl Store {
         for i in 0..self.count {
             at.push(u32(words.len()))
             let o = i * PLACE_WORDS
+            if self.words[o + 7] == NO_KIND {
+                continue
+            }
             let turn = Quat { v: vec4(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2]), bitcast_f32(self.words[o + 3])) }
             let k = self.words[o + 7]
             let w = turn.inverse().rotate(way)
@@ -4404,11 +5024,12 @@ impl Store {
         var lo = vec3(1.0e30)
         var hi = vec3(-1.0e30)
         for i in 0..self.count {
+            // (A thing not loaded has an empty box: its low corner above its high.)
             let o = i * PLACE_WORDS + 16
             lo = min(lo, vec3(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2])))
             hi = max(hi, vec3(bitcast_f32(self.words[o + 4]), bitcast_f32(self.words[o + 5]), bitcast_f32(self.words[o + 6])))
         }
-        if self.count == 0 {
+        if lo.x > hi.x {
             return (vec3(0.0), vec3(1.0))
         }
         (lo, hi)
@@ -4496,6 +5117,7 @@ impl Store {
         var out: Vec<u32> = Vec::new()
         for i in 0..self.count {
             let o = i * PLACE_WORDS
+            // (A thing not loaded is turned by nothing: `absent_words`.)
             let turn = Quat { v: vec4(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2]), bitcast_f32(self.words[o + 3])) }
             let at = vec3(bitcast_f32(self.words[o + 4]), bitcast_f32(self.words[o + 5]), bitcast_f32(self.words[o + 6]))
             var e = if way { turn.inverse().rotate(p) } else { turn.inverse().rotate(p - at) }
@@ -4740,13 +5362,7 @@ impl Store {
             self.trees_due = false
             self.trees_sent = false
         }
-        if self.forgets.len() > 0 {
-            label("store_forgot")
-            for j in 0..(u32(self.forgets.len()) / 2) {
-                dispatch(store_forgot.bind(lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], origin: self.origin, fine: self.fine, slots: self.slots, mask: self.buckets - 1, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index), over: self.slots)
-            }
-            self.forgets = Vec::new()
-        }
+        self.forgot()
         self.pinned(self.most / 2)
         label("store_seen")
         // (In bands of rows, each a share of the GPU's step at the most: every point the bound,
@@ -4795,8 +5411,21 @@ impl Store {
             return
         }
         self.frame += 1
+        self.forgot()
         self.pinned(self.most)
         self.baked(world)
+    }
+
+    /// The bricks of the boxes of the store's space listed to be dropped (`forgets`: a kind's
+    /// within its edits, `reshaped`, or a kind's freed, `freed`) dropped, a pinned one too.
+    fn forgot(mut self) {
+        if self.forgets.len() > 0 {
+            label("store_forgot")
+            for j in 0..(u32(self.forgets.len()) / 2) {
+                dispatch(store_forgot.bind(lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], origin: self.origin, fine: self.fine, slots: self.slots, mask: self.buckets - 1, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index), over: self.slots)
+            }
+            self.forgets = Vec::new()
+        }
     }
 
     /// The frame's jobs made: the kinds' coarsest bricks first, `most` at the most, written as
@@ -4804,16 +5433,27 @@ impl Store {
     fn pinned(mut self, most: u32) {
         var jobs = self.no_jobs.clone()
         var n: u32 = 0
-        while self.pins_sent * 2 < u32(self.pins.len()) && n < most {
-            jobs[n * JOB_WORDS] = self.pins[self.pins_sent * 2]
-            jobs[n * JOB_WORDS + 1] = self.pins[self.pins_sent * 2 + 1]
+        while self.pins_sent * PIN_WORDS < u32(self.pins.len()) && n < most {
+            let o = self.pins_sent * PIN_WORDS
+            jobs[n * JOB_WORDS] = self.pins[o]
+            jobs[n * JOB_WORDS + 1] = self.pins[o + 1]
             n += 1
             self.pins_sent += 1
-            // (The frame the pins a store is loaded by were sent: a kind made again within its
-            // edits draws on as its own are baked.)
-            if self.pins_sent * 2 <= self.pins_needed {
-                self.pins_frame = self.frame
+            // (The frame a kind's last pin was sent: its things are drawn two after, `kind_ready`.
+            // A kind made again within its edits draws on as its own are baked.)
+            let tag = self.pins[o + 2]
+            if tag & PIN_BIT != 0 {
+                let k = tag & 0x7FFFFFFF
+                self.pins_left[k] -= 1
+                if self.pins_left[k] == 0 {
+                    self.pin_frame[k] = self.frame
+                }
             }
+        }
+        // (Every pin sent: the list is begun again.)
+        if self.pins_sent * PIN_WORDS >= u32(self.pins.len()) {
+            self.pins = Vec::new()
+            self.pins_sent = 0
         }
         write(mut self.jobs, 0, jobs)
         write(mut self.state, 1, [n])
@@ -4853,6 +5493,14 @@ impl Store {
         world.each(0, mut self)
     }
 
+    /// The first sum of a kind's weight under way let go (`said`).
+    fn mass_dropped(mut self) {
+        let _ = self.mass_reads.remove(0)
+        let _ = self.mass_bufs.remove(0)
+        let _ = self.mass_kinds.remove(0)
+        let _ = self.mass_cols.remove(0)
+    }
+
     /// Says each frame's counts once they are back (`store: frame ...`), and each kind's inertial
     /// properties once its sums are (`store: kind ... weighs ...`).
     pub fn said(mut self) {
@@ -4868,43 +5516,48 @@ impl Store {
                 },
             }
         }
-        while u32(self.mass_reads.len()) > self.mass_said {
-            match self.mass_reads[self.mass_said].poll() {
+        // (Each answer taken, and its buffer let go: a kind freed since is said of no more.)
+        while self.mass_reads.len() > 0 {
+            match self.mass_reads[0].poll() {
                 Some(Ok(c)) => {
-                    var sums: [f64; 10] = [0.0; 10]
-                    for col in 0..self.mass_cols[self.mass_said] {
-                        for w in 0..MOMENT_WORDS {
-                            sums[w] += f64(bitcast_f32(c[col * MOMENT_WORDS + w]))
+                    let k = self.mass_kinds[0]
+                    if k != NO_KIND {
+                        var sums: [f64; 10] = [0.0; 10]
+                        for col in 0..self.mass_cols[0] {
+                            for w in 0..MOMENT_WORDS {
+                                sums[w] += f64(bitcast_f32(c[col * MOMENT_WORDS + w]))
+                            }
                         }
+                        let b = inertial_of(sums)
+                        self.bodies[k] = b
+                        self.weighed[k] = true
+                        let i = b.inertia
+                        print(f"store: kind {k} weighs {b.mass} kg, its centre ({b.centre.x}, {b.centre.y}, {b.centre.z}) m in its own frame, its inertia about it ({i[0].x}, {i[1].y}, {i[2].z}; {i[1].x}, {i[2].x}, {i[2].y}) kg m²")
                     }
-                    let k = self.mass_kinds[self.mass_said]
-                    let b = inertial_of(sums)
-                    self.bodies[k] = b
-                    self.weighed[k] = true
-                    let i = b.inertia
-                    print(f"store: kind {k} weighs {b.mass} kg, its centre ({b.centre.x}, {b.centre.y}, {b.centre.z}) m in its own frame, its inertia about it ({i[0].x}, {i[1].y}, {i[2].z}; {i[1].x}, {i[2].x}, {i[2].y}) kg m²")
-                    self.mass_said += 1
+                    self.mass_dropped()
                 },
                 Some(Err(_)) => {
-                    self.mass_said += 1
+                    self.mass_dropped()
                 },
                 None => {
                     break
                 },
             }
         }
-        while self.reads.len() > self.said {
-            match self.reads[self.said].poll() {
+        while self.reads.len() > 0 {
+            match self.reads[0].poll() {
                 Some(Ok(c)) => {
                     var late = String::new()
                     for k in 0..(LEVELS + 1) {
                         late.push_str(f" {c[C_LATE + k]}")
                     }
-                    print(f"store: frame {self.read_frames[self.said]}: seen {c[C_SEEN]}; levels late (0 to {LEVELS}):{late}; asked {c[C_ASKED]}, taken {c[C_TAKEN]}, refused {c[C_REFUSED]}, full {c[C_FULL]}, over {c[C_OVER]}")
-                    self.said += 1
+                    print(f"store: frame {self.read_frames[0]}: seen {c[C_SEEN]}; levels late (0 to {LEVELS}):{late}; asked {c[C_ASKED]}, taken {c[C_TAKEN]}, refused {c[C_REFUSED]}, full {c[C_FULL]}, over {c[C_OVER]}")
+                    let _ = self.reads.remove(0)
+                    let _ = self.read_frames.remove(0)
                 },
                 Some(Err(_)) => {
-                    self.said += 1
+                    let _ = self.reads.remove(0)
+                    let _ = self.read_frames.remove(0)
                 },
                 None => {
                     return
@@ -4921,7 +5574,7 @@ impl Store {
 impl Things for Store {
     fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
         if self.doing == MEASURING {
-            self.measured(i, field, join)
+            self.measured(i, field, body, join)
             return
         }
         if self.doing == PLACING {
@@ -4937,7 +5590,8 @@ impl Things for Store {
         }
         let m = matter(field.unplaced().translate(self.shifts[k]))
         if self.doing == FINISHING {
-            if k < u32(self.finish_work.len()) && self.finish_work[k] <= FINISH_WORK_MOST {
+            // (A kind none of whose things is loaded has no pixel.)
+            if self.kind_shown[k] > 0 && k < u32(self.finish_work.len()) && self.finish_work[k] <= FINISH_WORK_MOST {
                 // (Into this frame's set, the last frame's read: `fin_odd`. Where an instance moved,
                 // its last finishes are not its points': none stands.)
                 let reuse: u32 = if self.fin_kept { 1 } else { 0 }
