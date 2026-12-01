@@ -1441,15 +1441,42 @@ impl MarchSight {
             }
         }
         let sun_again: u32 = if self.sun_on { 3 } else if self.sun_within { 4 } else if again == 1 && self.last_sun_way == star.way { 1 } else { 0 }
-        if self.sun_on && self.sun_last_a {
-            // (Carried on from the first of the sun's two states: into the second, where the
-            // first round reads it.)
-            copy_texture(from: self.sun_a.level(0), to: self.sun_b.level_mut(0))
-        }
         self.last_sun_way = star.way
         let sun_rounds = rounds(SUN_STEPS, steps)
         var sun_into_a = true
-        {
+        if self.sun_on && !self.sun_last_a {
+            // `sun_given()` wrote `self.sun_b`, marking only carried rays as `MARCHING` (0):
+            // skip the full-screen `banded_sun` pass and run only tiles with carried rays.
+            let cw = (width + TILE - 1) / TILE
+            let ch = (height + TILE - 1) / TILE
+            if self.tiles.capacity() < cw * ch {
+                self.tiles = append_buffer(cw * ch)
+            }
+            if self.tile_args.len() < slices {
+                self.tile_args = buffer(slices)
+            }
+            self.tiles.clear()
+            copy_texture(from: self.sun_b.level(0), to: self.sun_a.level_mut(0))
+            dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            dispatch(tile_draws.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_args), over: slices)
+            for r in 0..sun_rounds {
+                if r % 2 == 0 {
+                    let pass = begin_pass(mut self.sun_a, keep: true)
+                    listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r + 1, steps)
+                    pass.end()
+                } else {
+                    let pass = begin_pass(mut self.sun_b, keep: true)
+                    listed_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r + 1, steps)
+                    pass.end()
+                }
+            }
+            sun_into_a = sun_rounds % 2 == 0
+        } else {
+            if self.sun_on && self.sun_last_a {
+                // (Carried on from the first of the sun's two states: into the second, where the
+                // first round reads it.)
+                copy_texture(from: self.sun_a.level(0), to: self.sun_b.level_mut(0))
+            }
             let pass = begin_pass(mut self.sun_a, keep: false)
             banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, 0, steps, b, width, height)
             pass.end()

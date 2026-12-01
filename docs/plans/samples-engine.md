@@ -2,7 +2,7 @@
 
 Status: the owner directs this plan. Phases 1, 3, 4, 5, 6, 7, 8, 9 and 11 are done. Phases 2
 and 10 are built, with items open. Each item of phase 12 is done, with items open. Each section
-lists its open items. Four targets of section 2 do not hold yet (section 13).
+lists its open items. Three targets of section 2 do not hold yet (section 13).
 
 This plan uses Simplified Technical English. A sentence gives one instruction or one fact.
 
@@ -538,16 +538,10 @@ Compare HEAD and a change back to back, in turn, before you trust one slow run.
    5.26% more than 8/255 apart. The target after phase 8 is 4% or less (phase 8). The moving
    table's finish is made again each frame, and the turned table's grain is the finest that the
    view holds.
-2. The rays to the sun and to the lights in the crowd of 256 creatures (SCENE 11) take about
-   11 ms in the store and 11 ms in the marcher at 2560 x 1664. The budget is 4.5 ms. The frame
-   is 31 to 34 ms against 33.3 ms, so the gate's "holds a frame" step for this scene fails on a
-   slow run (HEAD too). Many rays toward the sun run out of the store's steps (`SUN_STEPS`) or
-   its list of things in a cell (`SUN_MOST`) and the marcher carries them through the store's
-   samples.
-3. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
+2. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
    of pixels more than 8/255 apart. The reference's own noise is 20.69% (phase 10). A light is a
    ball at its middle, which is not true near a large hot thing.
-4. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
+3. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
    over the weight of a pipeline (phase 10). So no judge of light holds those scenes.
 
 ### Other items that are open
@@ -576,8 +570,6 @@ Compare HEAD and a change back to back, in turn, before you trust one slow run.
 
 ### The order to continue
 
-1. Phase 5's late run, from the branch above (target 1).
-2. The rays to the sun in the crowd (target 3), so the crowd holds its frame on a slow run.
-3. The colours of the second table (target 2).
-4. The judge of light near large hot things and on the candle and the parry (targets 4 and 5).
-5. The open items above, in the order that the owner sets.
+1. The colours of the second table (target 1).
+2. The judge of light near large hot things and on the candle and the parry (targets 2 and 3).
+3. The open items above, in the order that the owner sets.

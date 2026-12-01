@@ -221,6 +221,29 @@ fn found_key(index: [u32], mask: u32, key: u32, z: u32) -> u32 {
     slot
 }
 
+/// What the index holds for the brick of key `key` (either full or bare) and depth `z`: its
+/// slot, or `NO_SLOT`. Both keys hash to one bucket (`bucket_of`), so one bucket read checks both.
+fn found_any_key(index: [u32], mask: u32, key: u32, z: u32) -> u32 {
+    let w = key + 1
+    let wb = (key | BARE_BIT) + 1
+    let b = bucket_of(key, z, mask) * WAYS
+    var slot = NO_SLOT
+    var more = true
+    for j in 0..WAYS {
+        if more {
+            let e = (b + j) * 2
+            let iw = index[e]
+            if iw == 0 {
+                more = false
+            } else if (iw == w || iw == wb) && (index[e + 1] >> 19) == z {
+                slot = index[e + 1] & 524287
+                more = false
+            }
+        }
+    }
+    slot
+}
+
 /// What the index holds for the brick of level `k` at `c` as an eye sees it.
 fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
     found_key(index, mask, key_word(k, c), c.z)
@@ -302,7 +325,7 @@ fn seen_at(
             }
         }
     }
-    if slot != NO_SLOT {
+    if slot != NO_SLOT && used.load(slot) < frame {
         let _ = used.max(slot, frame)
     }
     if first > want {
@@ -317,7 +340,7 @@ fn seen_at(
         let s2 = found_in(index, mask, want + 1, c2)
         if s2 == NO_SLOT {
             ask(mut asks, want + 1, c2, 0)
-        } else {
+        } else if used.load(s2) < frame {
             let _ = used.max(s2, frame)
         }
     }
@@ -2127,12 +2150,10 @@ fn grid_cell(cells: [u32], lo: vec3, cell: f32, n: vec3u, first: u32, q: vec3) -
     cells[cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
 }
 
-/// How far matter is from the store's `q` by its bricks: from the brick of a split cell's own
-/// cell (`SUB_LEVEL`, kept for each own cell with samples), finer while the read is near enough
-/// that a finer brick could say otherwise (nearer than its voxel's diagonal, than half the eye's
-/// pixel `fp`, or than the sun's disc is wide there, `wide`), to level `need`. A brick not there
-/// is asked for (where `ask`), kept for its distances alone; where the first is not there, a samples cell's
-/// coarsest brick says (1.0e30 where none is).
+/// How far matter is from the store's `q` by its bricks: tries the cached brick from the last
+/// step first (if fine enough for `need`), then level `need` directly (already baked near any
+/// surface the eye sees), and otherwise refines from `SUB_LEVEL` down only as far as `fs`
+/// requires (asking only for the level needed, never flooding fine bare bricks in open air).
 fn sun_bricks(
     q: vec3,
     ask: bool,
@@ -2153,65 +2174,64 @@ fn sun_bricks(
     smp: Sampler,
     last: mut vec4u,
 ) -> f32 {
-    var fs: f32 = 1.0e30
-    var at = SUB_LEVEL
-    // (The brick the ray read last, where its point is still in it: read from it on, and its slot
-    // not asked of the index again. `last`: its level and 1, its slot, its place's first word and
-    // its depth.)
-    if last.x != 0 && brick_at(q, origin, fine, last.x - 1).x == (last.z >> 13) && brick_at(q, origin, fine, last.x - 1).y == (last.z & 8191) && brick_at(q, origin, fine, last.x - 1).z == last.w {
-        at = last.x - 1
-    }
-    var going = true
-    for _s in 0..3 {
-        if going {
-            let c = brick_at(q, origin, fine, at)
-            let key = key_word(at, c)
-            var sl = NO_SLOT
-            if last.x == at + 1 && last.z == ((c.x << 13) | c.y) && last.w == c.z {
-                sl = last.y
-            } else {
-                sl = found_key(kept, mask, key, c.z)
-                if sl == NO_SLOT {
-                    sl = found_key(kept, mask, key | BARE_BIT, c.z)
-                }
-                if sl != NO_SLOT {
-                    let _ = used.max(sl, frame)
-                    last = vec4u(at + 1, sl, (c.x << 13) | c.y, c.z)
-                }
-            }
-            going = false
-            if sl == NO_SLOT {
-                if ask {
-                    ask_spare(mut asks, key | BARE_BIT, c.z)
-                }
-                if fs > 1.0e29 {
-                    // (The first not baked yet: a samples cell's coarsest brick, kept while its
-                    // kind is in the world, says till it is.)
-                    let cc = brick_at(q, origin, fine, LEVELS - 1)
-                    let sc = found_key(kept, mask, key_word(LEVELS - 1, cc), cc.z)
-                    if sc != NO_SLOT {
-                        fs = brick_read(sc, q, cc, LEVELS - 1, origin, fine, ax, ay, dims, atlas, smp)
-                    }
-                }
-            } else {
-                fs = brick_read(sl, q, c, at, origin, fine, ax, ay, dims, atlas, smp)
-                // The next: `need`'s where the read decides the ray's light; else, where a finer
-                // brick could say otherwise, the coarsest whose voxel's diagonal it is past.
-                let decides = fs < max(0.5 * fp, wide)
-                let by = if decides { need } else { u32(clamp(floor(log2(max(fs, 1.0e-9) / (1.75 * fine))), f32(min(need, at)), f32(at))) }
-                if by < at && (decides || fs < 1.75 * fine * f32(1 << at)) {
-                    at = by
-                    going = true
-                }
+    // 1. Reuse the last step's brick if it is fine enough and still holds `q`.
+    if last.x != 0 {
+        let la = last.x - 1
+        let lc = brick_at(q, origin, fine, la)
+        if lc.x == (last.z >> 13) && lc.y == (last.z & 8191) && lc.z == last.w {
+            let fs = brick_read(last.y, q, lc, la, origin, fine, ax, ay, dims, atlas, smp)
+            if la <= need || fs >= max(max(0.5 * fp, wide), 1.75 * fine * f32(1 << la)) {
+                return fs
             }
         }
     }
-    fs
+    // 2. Try `need` directly: one hash probe and one texture fetch where the eye's bricks stand.
+    let cn = brick_at(q, origin, fine, need)
+    let kn = key_word(need, cn)
+    let sn = found_any_key(kept, mask, kn, cn.z)
+    if sn != NO_SLOT {
+        if used.load(sn) < frame {
+            let _ = used.max(sn, frame)
+        }
+        last = vec4u(need + 1, sn, (cn.x << 13) | cn.y, cn.z)
+        return brick_read(sn, q, cn, need, origin, fine, ax, ay, dims, atlas, smp)
+    }
+    // 3. `need` is not baked yet: fall back to `SUB_LEVEL`, asking for `need` only when the
+    //    coarse read is within what decides the ray's light (`max(0.5 * fp, wide)`), so open air
+    //    never floods the queue with fine bare bricks.
+    if need < SUB_LEVEL {
+        let cs = brick_at(q, origin, fine, SUB_LEVEL)
+        let ks = key_word(SUB_LEVEL, cs)
+        let ss = found_any_key(kept, mask, ks, cs.z)
+        if ss != NO_SLOT {
+            if used.load(ss) < frame {
+                let _ = used.max(ss, frame)
+            }
+            last = vec4u(SUB_LEVEL + 1, ss, (cs.x << 13) | cs.y, cs.z)
+            let fs = brick_read(ss, q, cs, SUB_LEVEL, origin, fine, ax, ay, dims, atlas, smp)
+            if ask && fs < max(0.5 * fp, wide) {
+                ask_spare(mut asks, kn | BARE_BIT, cn.z)
+            }
+            return fs
+        }
+        if ask {
+            ask_spare(mut asks, ks | BARE_BIT, cs.z)
+        }
+    } else if ask {
+        ask_spare(mut asks, kn | BARE_BIT, cn.z)
+    }
+    let cc = brick_at(q, origin, fine, LEVELS - 1)
+    let sc = found_any_key(kept, mask, key_word(LEVELS - 1, cc), cc.z)
+    if sc != NO_SLOT {
+        last = vec4u(LEVELS, sc, (cc.x << 13) | cc.y, cc.z)
+        return brick_read(sc, q, cc, LEVELS - 1, origin, fine, ax, ay, dims, atlas, smp)
+    }
+    1.0e30
 }
 
 /// A pixel's ray toward the sun (`way`, unit; its disc `tan` wide), from its surface (`place`),
-/// as the marcher keeps a ray's state: how far along it got, what it is (1 met matter, 2 to be
-/// carried on, 3 not asked: no surface, or one facing away), how far it is proven clear, and
+/// as the marcher keeps a ray's state: how far along it got, what it is (0 to be carried on, 1 met
+/// matter, 2 missed, 3 not asked: no surface, or one facing away), how far it is proven clear, and
 /// the least share of the sun's disc it passed.
 @fragment
 fn sun_through(
@@ -2229,6 +2249,7 @@ fn sun_through(
     az: u32,
     sun: SunGrid,
     shadows: [u32],
+    wide: [u32],
     places: [u32],
     ways: [u32],
     trees: [u32],
@@ -2241,6 +2262,7 @@ fn sun_through(
     last_place: Texture<Rgba32Float>,
     lv: View,
     reuse: u32,
+    fresh: u32,
     moved: u32,
     last_frame: u32,
     kept: [u32],
@@ -2255,19 +2277,19 @@ fn sun_through(
     }
     let fp = v.pixel() * at.w
     let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * fp
-    // The last frame's answer, where the sun, every instance and the store are as they were
-    // (`reuse`) and the surface the pixel sees was seen then: its point where it was, facing as
-    // it did. (An eighth of the pixels, in turn, are asked afresh each frame: what the store
-    // bakes reaches every pixel in eight frames. In tiles of 8 x 8, so the GPU's lanes that run
-    // together ask alike.)
+    let safe_way = vec3(
+        if abs(way.x) < 1.0e-12 { 1.0e-12 } else { way.x },
+        if abs(way.y) < 1.0e-12 { 1.0e-12 } else { way.y },
+        if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
+    )
+    let inv_way = vec3(1.0) / safe_way
     let xi = u32(pixel.position.x) / 8
     let yi = u32(pixel.position.y) / 8
-    if reuse != 0 && (xi * 5 + yi * 3 + frame) % SUN_FRESH != 0 && (moved == 0 || still_since(sun, shadows, places, o, way, last_frame)) {
+    if reuse != 0 && (fresh == 0 || (xi * 5 + yi * 3 + frame) % SUN_FRESH != 0) && (moved == 0 || still_since(sun, shadows, wide, places, o, inv_way, last_frame)) {
         let x = v.at + v.ray(pixel.position.xy) * at.w
         let pl = lv.pixel_of(x)
         if pl.x >= 0.0 && pl.y >= 0.0 && pl.x < lv.size.x && pl.y < lv.size.y && dot(x - lv.at, lv.forward) > 0.0 {
             let was = last_place.load(u32(pl.x), u32(pl.y))
-            // (Within two of the pixels it draws: its rays move through them a frame at a time.)
             if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && length(lv.at + lv.ray(floor(pl) + vec2(0.5)) * was.w - x) < 2.0 * fp * max(v.across, 1.0) {
                 return last_sun.load(u32(pl.x), u32(pl.y))
             }
@@ -2276,315 +2298,313 @@ fn sun_through(
     let l = log2(max(fp, 1.0e-9) / fine) + bias
     let k = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
-    // Each instance the grid of the sun's shadows lists where the ray starts (no other is on it),
-    // in turn (`jn`): the ray as it is in the instance's space (from `a`, along `bd`), its kind,
-    // and from where to where along it the ray is in the instance's part (`span`), marched from
-    // where it enters the part (`t`: `INSIDE` in, so the point is in its kind's grid however its
-    // last bit falls) to where it leaves; a step reads its kind's tree alone.
     let sc = sun.at(o)
     let nn = if sc == NO_CELL { 0 } else { min(shadows[sc], SUN_MOST) }
+    let nw = min(wide[0], SUN_WIDE_MOST)
+    let total = nn + nw
+    let overflow = (sc != NO_CELL && shadows[sc] > SUN_MOST) || wide[0] > SUN_WIDE_MOST
     var jn: u32 = 0
     var live = false
     var a = vec3(0.0)
     var bd = vec3(1.0)
+    var inv_bd = vec3(1.0)
     var kind: u32 = 0
     var span = vec2(1.0, 0.0)
-    // (The instance's kind's tree's grid: its low corner, cell, cells each way and first cell.)
     var g_lo = vec3(0.0)
     var g_cell: f32 = 1.0
     var g_n = vec3u(0)
     var g_first: u32 = 0
     var g_clear: u32 = 0
-    // (The brick a step read last: `sun_bricks`.)
     var last_brick = vec4u(0)
     var t: f32 = 0.0
     var least: f32 = 1.0
     var met = false
     var at_met: f32 = 0.0
     var spent = false
+    var done = false
     var steps: u32 = 0
-    // (How far the spheres of the steps before hold the ray clear: a step longer than its
-    // sphere (`OVER`) is kept only where its sphere overlaps theirs, as the marcher's.)
     var reach: f32 = 0.0
     var plain = false
-    // (A body listed, `JOINED_BIT`: its parts in turn, `next` the next and `left` how many.)
     var next: u32 = 0
     var left: u32 = 0
     var body: u32 = 0
-    // (A ray that met matter asks on past it (`march::hidden`), with the loop's one read a step,
-    // as the marcher's: where it met (`mt`), the least of its distances since (`mlow`), and the
-    // disc's radius there (`mwide`: over 0 as it reads `across` on, under 0 as it reads twice
-    // that, 0 as it marches).)
     var mt: f32 = 0.0
     var mlow: f32 = 0.0
     var mwide: f32 = 0.0
-    for _i in 0..(SUN_STEPS + SUN_TURNS) {
-        if !met && !spent {
-            if !live {
+    while steps < SUN_STEPS && !met && !spent && !done {
+        if !live {
+            var pops: u32 = 0
+            while !live && pops < 256 && (left > 0 || jn < total) {
+                pops += 1
                 var i = NO_CELL
                 if left > 0 {
                     i = next
                     next += 1
                     left -= 1
-                } else if jn < nn {
-                    let e = shadows[sc + 2 + jn]
+                } else {
+                    let e = if jn < nw { wide[1 + jn] } else { shadows[sc + 2 + (jn - nw)] }
                     jn += 1
-                    i = e & (JOINED_BIT - 1)
+                    let idx = e & (JOINED_BIT - 1)
                     if e & JOINED_BIT != 0 {
-                        let (blo, bhi, count) = joined_box_of(places, i)
-                        body = i
-                        next = i + 1
-                        left = count - 1
-                        // (A body whose box the ray misses: none of its parts.)
-                        let w0 = (blo - o) / way
-                        let w1 = (bhi - o) / way
-                        if max(max(min(w0.x, w1.x), min(w0.y, w1.y)), max(min(w0.z, w1.z), 0.0)) > min(min(max(w0.x, w1.x), max(w0.y, w1.y)), max(w0.z, w1.z)) {
-                            left = 0
-                            i = NO_CELL
+                        let (blo, bhi, bcount) = joined_box_of(places, idx)
+                        let w0 = (blo - o) * inv_way
+                        let w1 = (bhi - o) * inv_way
+                        if max(max(min(w0.x, w1.x), min(w0.y, w1.y)), max(min(w0.z, w1.z), 0.0)) <= min(min(max(w0.x, w1.x), max(w0.y, w1.y)), max(w0.z, w1.z)) {
+                            body = idx
+                            next = idx + 1
+                            left = bcount - 1
+                            i = idx
                         }
+                    } else {
+                        i = idx
                     }
                 }
                 if i != NO_CELL {
-                    let pl = placing_of(places, i)
-                    a = pl.to_store(o)
-                    // (The sun's way in the instance's space is every pixel's alike: `ways`.)
-                    bd = vec3(bitcast_f32(ways[i * 4]), bitcast_f32(ways[i * 4 + 1]), bitcast_f32(ways[i * 4 + 2]))
-                    kind = pl.kind
-                    // (And within its box in the world: a part of a body's holds its matter and
-                    // its join's reach alone.)
                     let (wlo, whi) = box_of(places, i)
-                    let w0 = (wlo - o) / way
-                    let w1 = (whi - o) / way
-                    let boxed = vec2(max(max(min(w0.x, w1.x), min(w0.y, w1.y)), min(w0.z, w1.z)), min(min(max(w0.x, w1.x), max(w0.y, w1.y)), max(w0.z, w1.z)))
-                    let o = kind * SURVEY_WORDS
-                    g_lo = vec3(bitcast_f32(trees[o]), bitcast_f32(trees[o + 1]), bitcast_f32(trees[o + 2]))
-                    g_cell = bitcast_f32(trees[o + 3])
-                    g_n = vec3u(trees[o + 4], trees[o + 5], trees[o + 6])
-                    g_first = trees[o + 7]
-                    g_clear = clear_at[i]
-                    let t0 = (pl.lo - a) / bd
-                    let t1 = (pl.hi - a) / bd
-                    let t_in = max(max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0)), boxed.x)
-                    let t_out = min(min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z)), boxed.y)
-                    if t_in <= t_out {
-                        live = true
-                        span = vec2(t_in, t_out)
-                        t = t_in + INSIDE
-                        reach = t
-                        plain = false
+                    let w0 = (wlo - o) * inv_way
+                    let w1 = (whi - o) * inv_way
+                    let bt_in = max(max(min(w0.x, w1.x), min(w0.y, w1.y)), max(min(w0.z, w1.z), 0.0))
+                    let bt_out = min(min(max(w0.x, w1.x), max(w0.y, w1.y)), max(w0.z, w1.z))
+                    if bt_in <= bt_out {
+                        let pl = placing_of(places, i)
+                        a = pl.to_store(o)
+                        bd = vec3(bitcast_f32(ways[i * 4]), bitcast_f32(ways[i * 4 + 1]), bitcast_f32(ways[i * 4 + 2]))
+                        inv_bd = vec3(1.0) / bd
+                        let t0 = (pl.lo - a) * inv_bd
+                        let t1 = (pl.hi - a) * inv_bd
+                        let t_in = max(max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0)), bt_in)
+                        let t_out = min(min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z)), bt_out)
+                        if t_in <= t_out {
+                            kind = pl.kind
+                            let ko = kind * SURVEY_WORDS
+                            g_lo = vec3(bitcast_f32(trees[ko]), bitcast_f32(trees[ko + 1]), bitcast_f32(trees[ko + 2]))
+                            g_cell = bitcast_f32(trees[ko + 3])
+                            g_n = vec3u(trees[ko + 4], trees[ko + 5], trees[ko + 6])
+                            g_first = trees[ko + 7]
+                            g_clear = clear_at[i]
+                            live = true
+                            span = vec2(t_in, t_out)
+                            t = t_in + INSIDE
+                            reach = t
+                            plain = false
+                        }
                     }
                 }
-            } else if t > span.y && mwide == 0.0 {
-                live = false
-            } else if steps >= SUN_STEPS {
-                spent = true
-            } else {
-                steps += 1
-                let q = a + bd * t
-                // What is fine enough to say here: the coarsest level whose voxel is under half
-                // the sun's disc at this far along the ray, no finer than the eye's pixel asks.
-                let need = u32(clamp(floor(log2(max(t * tan, 1.0e-12) / fine)) - 1.0, f32(k), f32(LEVELS - 1)))
-                // How far matter is (a bound to step by: `f`), or how near it can be at the
-                // least and how far the ray may step (`clear`, `cross`).
-                var f: f32 = 1.0e30
-                var clear: f32 = 1.0e30
-                var cross: f32 = 1.0e30
-                let cw = grid_cell(cells, g_lo, g_cell, g_n, g_first, q)
-                if cw == OUTSIDE {
-                    cross = span.y - t + 0.05 * fp
+            }
+            if !live {
+                if left > 0 || jn < total {
+                    spent = true
                 } else {
-                    let what = cell_what(cw)
+                    done = true
+                }
+            }
+        }
+        if live {
+            steps += 1
+            let q = a + bd * t
+            let wide_t = t * tan
+            let need = if wide_t <= 2.0 * fp { k } else { u32(clamp(floor(log2(wide_t / fine)) - 1.0, f32(k), f32(LEVELS - 1))) }
+            var f: f32 = 1.0e30
+            var clear: f32 = 1.0e30
+            var cross: f32 = 1.0e30
+            let cw = grid_cell(cells, g_lo, g_cell, g_n, g_first, q)
+            if cw == OUTSIDE {
+                cross = span.y - t + 0.05 * fp
+            } else {
+                let what = cell_what(cw)
+                var close = what == SAMPLES
+                var empty_d: f32 = 0.0
+                var empty_exit: f32 = 0.0
+                if what == SOLID {
+                    f = node_word(nodes, cell_node(cw), 3)
+                } else if what == EMPTY {
                     let node = cell_node(cw)
                     let d = node_word(nodes, node, 3)
-                    // (Where the ray leaves the node.)
-                    let bw = node * NODE_TEXELS * 4
-                    let e0 = (vec3(bitcast_f32(nodes[bw + 16]), bitcast_f32(nodes[bw + 17]), bitcast_f32(nodes[bw + 18])) - q) / bd
-                    let e1 = (vec3(bitcast_f32(nodes[bw + 20]), bitcast_f32(nodes[bw + 21]), bitcast_f32(nodes[bw + 22])) - q) / bd
-                    let exit = min(min(max(e0.x, e1.x), max(e0.y, e1.y)), max(e0.z, e1.z))
-                    var close = what == SAMPLES
-                    // (A cell clear toward the sun, `Store::clear_made`: no matter of the
-                    // instance is on the ray from here, nor nearer it than the disc is wide where
-                    // the ray leaves the instance's part.)
                     let cu = vec3u(max((q - g_lo) / g_cell, vec3(0.0)))
                     let ci = cu.x + (cu.y + cu.z * g_n.y) * g_n.x
-                    let lit = what == EMPTY && bitcast_f32(lit_bits[g_clear + ci]) >= span.y * tan
-                    if lit {
+                    if bitcast_f32(lit_bits[g_clear + ci]) >= span.y * tan {
                         clear = d
                         cross = span.y - t + 0.05 * fp
-                    } else if what == EMPTY {
-                        // The empty node it was cut from, where no matter there can be nearer the
-                        // ray than the sun's disc is wide; else itself, where none in it can be
-                        // (its least distance, or the plane under its distances at either end of
-                        // the ray's way through it, and so between); else its samples say.
-                        let o0 = (vec3(bitcast_f32(nodes[bw + 4]), bitcast_f32(nodes[bw + 5]), bitcast_f32(nodes[bw + 6])) - q) / bd
-                        let o1 = (vec3(bitcast_f32(nodes[bw + 8]), bitcast_f32(nodes[bw + 9]), bitcast_f32(nodes[bw + 10])) - q) / bd
+                    } else {
+                        let bw = node * NODE_TEXELS * 4
+                        let o0 = (vec3(bitcast_f32(nodes[bw + 4]), bitcast_f32(nodes[bw + 5]), bitcast_f32(nodes[bw + 6])) - q) * inv_bd
+                        let o1 = (vec3(bitcast_f32(nodes[bw + 8]), bitcast_f32(nodes[bw + 9]), bitcast_f32(nodes[bw + 10])) - q) * inv_bd
                         let outer = min(min(max(o0.x, o1.x), max(o0.y, o1.y)), max(o0.z, o1.z))
+                        let bmin = vec3(bitcast_f32(nodes[bw + 16]), bitcast_f32(nodes[bw + 17]), bitcast_f32(nodes[bw + 18]))
+                        let bmax = vec3(bitcast_f32(nodes[bw + 20]), bitcast_f32(nodes[bw + 21]), bitcast_f32(nodes[bw + 22]))
+                        let e0 = (bmin - q) * inv_bd
+                        let e1 = (bmax - q) * inv_bd
+                        let exit = min(min(max(e0.x, e1.x), max(e0.y, e1.y)), max(e0.z, e1.z))
                         let ln = vec3(bitcast_f32(nodes[bw + 12]), bitcast_f32(nodes[bw + 13]), bitcast_f32(nodes[bw + 14]))
                         let l0 = dot(ln, q) + bitcast_f32(nodes[bw + 15])
                         let l1 = l0 + exit * dot(ln, bd)
-                        // (No nearer than the distance at its middle less how far from it.)
-                        let rs = bitcast_f32(nodes[bw + 11]) - length(q - 0.5 * (vec3(bitcast_f32(nodes[bw + 16]), bitcast_f32(nodes[bw + 17]), bitcast_f32(nodes[bw + 18])) + vec3(bitcast_f32(nodes[bw + 20]), bitcast_f32(nodes[bw + 21]), bitcast_f32(nodes[bw + 22]))))
+                        let rs = bitcast_f32(nodes[bw + 11]) - length(q - 0.5 * (bmin + bmax))
                         let near = max(max(d, l0), rs)
                         if bitcast_f32(nodes[bw + 7]) >= (t + outer) * tan {
                             clear = near
                             cross = max(outer + 0.05 * fp, near)
-                        } else if d >= (t + exit) * tan || (l0 >= t * tan && l1 >= (t + exit) * tan) {
+                        } else if d >= (t + exit) * tan || (l0 >= wide_t && l1 >= (t + exit) * tan) {
                             clear = near
                             cross = max(exit + 0.05 * fp, near)
                         } else {
                             close = true
+                            empty_d = d
+                            empty_exit = exit
                         }
-                    } else if what == PLANE {
-                        // Its plane; a ray going from it only goes farther from the node's
-                        // matter, and crosses the node in one step.
-                        let pn = vec3(node_word(nodes, node, 0), node_word(nodes, node, 1), node_word(nodes, node, 2))
-                        let pd = dot(pn, q) + d
-                        if dot(pn, bd) > 0.0 && pd > 0.0 {
-                            clear = pd
-                            cross = max(exit + 0.05 * fp, pd)
-                        } else {
-                            f = pd
-                        }
-                    } else if what == SOLID {
-                        f = d
                     }
-                    if close {
-                        // (A read past what the ray met asks for no brick: what is there says.)
-                        let fs = sun_bricks(q, mwide == 0.0, need, fp, t * tan, origin, fine, mask, frame, ax, ay, dims, kept, mut used, mut asks, atlas, smp, mut last_brick)
-                        if fs < 1.0e29 {
-                            f = fs
-                        } else if what == EMPTY {
-                            clear = d
-                            cross = max(exit + 0.05 * fp, d)
-                        } else {
-                            // (A kind not yet whole: a small step.)
-                            f = fine * f32(1 << k)
-                        }
+                } else if what == PLANE {
+                    let node = cell_node(cw)
+                    let d = node_word(nodes, node, 3)
+                    let pn = vec3(node_word(nodes, node, 0), node_word(nodes, node, 1), node_word(nodes, node, 2))
+                    let pd = dot(pn, q) + d
+                    if dot(pn, bd) > 0.0 && pd > 0.0 {
+                        let bw = node * NODE_TEXELS * 4
+                        let e0 = (vec3(bitcast_f32(nodes[bw + 16]), bitcast_f32(nodes[bw + 17]), bitcast_f32(nodes[bw + 18])) - q) * inv_bd
+                        let e1 = (vec3(bitcast_f32(nodes[bw + 20]), bitcast_f32(nodes[bw + 21]), bitcast_f32(nodes[bw + 22])) - q) * inv_bd
+                        let exit = min(min(max(e0.x, e1.x), max(e0.y, e1.y)), max(e0.z, e1.z))
+                        clear = pd
+                        cross = max(exit + 0.05 * fp, pd)
+                    } else {
+                        f = pd
                     }
                 }
-                // (A probe past the instance's part, or out of its grid: not known, where another
-                // thing or a part of its body may go on, so taken as deep in matter.)
-                if mwide != 0.0 && (t > span.y || cw == OUTSIDE) {
-                    f = -1.0e30
+                if close {
+                    let fs = sun_bricks(q, mwide == 0.0, need, fp, wide_t, origin, fine, mask, frame, ax, ay, dims, kept, mut used, mut asks, atlas, smp, mut last_brick)
+                    if fs < 1.0e29 {
+                        f = fs
+                    } else if what == EMPTY {
+                        clear = empty_d
+                        cross = max(empty_exit + 0.05 * fp, empty_d)
+                    } else {
+                        f = fine * f32(1 << k)
+                    }
                 }
-                if mwide > 0.0 {
-                    if f <= -mwide {
-                        // A disc's radius deep: all of it hidden.
-                        met = true
-                        at_met = mt
-                    } else {
-                        mlow = min(mlow, f)
-                        t = mt + 2.0 * across(mwide, 0.5 * fp)
-                        mwide = -mwide
-                    }
-                } else if mwide < 0.0 {
-                    least = min(least, hidden(mlow, mlow, f, -mwide, 0.5 * fp))
-                    mwide = 0.0
-                    if least <= -1.0 {
-                        met = true
-                        at_met = mt
-                    } else {
-                        // Past what it met: on from here.
-                        reach = t
-                        plain = true
-                    }
-                } else if t > reach && t - f > reach {
-                    // (Past what the spheres before it hold clear: back to where they reach, and
-                    // plain steps from there on.)
-                    t = reach
-                    plain = true
-                } else if f < 0.5 * fp {
-                    if t * tan > 0.5 * fp {
-                        // As much of the disc as what it met hides (`march::hidden`), and on past
-                        // it where that is not all. (Where the disc is no wider than the eye's
-                        // footprint, its penumbra is under a pixel: met.)
-                        mt = t
-                        mlow = f
-                        mwide = t * tan
-                        t = mt + across(mwide, 0.5 * fp)
-                    } else {
-                        met = true
-                        at_met = t
-                    }
+            }
+            if mwide != 0.0 && (t > span.y || cw == OUTSIDE) {
+                f = -1.0e30
+            }
+            if mwide > 0.0 {
+                if f <= -mwide {
+                    met = true
+                    at_met = mt
                 } else {
-                    if t > 0.0 {
-                        least = min(least, min(f, clear) / (t * tan))
-                    }
-                    if f < cross {
-                        reach = t + f
-                        t += if plain { f } else { OVER * f }
-                    } else {
-                        t += cross
-                        reach = t
-                    }
+                    mlow = min(mlow, f)
+                    t = mt + 2.0 * across(mwide, 0.5 * fp)
+                    mwide = -mwide
                 }
+            } else if mwide < 0.0 {
+                least = min(least, hidden(mlow, mlow, f, -mwide, 0.5 * fp))
+                mwide = 0.0
+                if least <= -1.0 {
+                    met = true
+                    at_met = mt
+                } else {
+                    reach = t
+                    plain = true
+                }
+            } else if t > reach && t - f > reach {
+                t = reach
+                plain = true
+            } else if f < 0.5 * fp {
+                if t * tan > 0.5 * fp {
+                    mt = t
+                    mlow = f
+                    mwide = t * tan
+                    t = mt + across(mwide, 0.5 * fp)
+                } else {
+                    met = true
+                    at_met = t
+                }
+            } else {
+                if t > 0.0 {
+                    least = min(least, min(f, clear) / (t * tan))
+                }
+                if f < cross {
+                    reach = t + f
+                    t += if plain { f } else { OVER * f }
+                } else {
+                    t += cross
+                    reach = t
+                }
+            }
+            if !met && t > span.y && mwide == 0.0 {
+                live = false
             }
         }
     }
     if met {
         return vec4(at_met, 1.0, at_met, least)
     }
-    // (Steps that ran out as it asked past what it met: from where it met it.)
     if mwide != 0.0 {
         t = mt
     }
-    // (The steps ran out, or the turns, with things left: from where they did, and from where
-    // each thing not marched yet enters its box, the marcher's.)
     var carry: f32 = 1.0e30
-    if spent || live || left > 0 || jn < nn {
+    if overflow {
+        carry = 0.0
+    } else if spent || live || left > 0 || jn < total {
         carry = if live { t } else { 1.0e30 }
         if left > 0 {
             let (blo, bhi, _) = joined_box_of(places, body)
-            carry = min(carry, ray_box_in(o, way, blo, bhi))
+            carry = min(carry, ray_box_in_inv(o, inv_way, blo, bhi))
         }
-        for jr in 0..SUN_MOST {
-            if jr >= jn && jr < nn {
-                let e = shadows[sc + 2 + jr]
+        for jr in 0..(SUN_MOST + SUN_WIDE_MOST) {
+            if jr >= jn && jr < total {
+                let e = if jr < nw { wide[1 + jr] } else { shadows[sc + 2 + (jr - nw)] }
                 let i = e & (JOINED_BIT - 1)
                 let (blo, bhi, _) = joined_box_of(places, i)
                 let (ilo, ihi) = box_of(places, i)
-                carry = min(carry, if e & JOINED_BIT != 0 { ray_box_in(o, way, blo, bhi) } else { ray_box_in(o, way, ilo, ihi) })
+                carry = min(carry, if e & JOINED_BIT != 0 { ray_box_in_inv(o, inv_way, blo, bhi) } else { ray_box_in_inv(o, inv_way, ilo, ihi) })
             }
         }
     }
-    // (Out: far past any end, so the marcher's first step leaves it out. A ray whose steps ran
-    // out is the marcher's from where it stands.)
     if carry < 1.0e29 {
-        return vec4(carry, 2.0, carry, least)
+        return vec4(carry, 0.0, carry, least)
     }
     vec4(1.0e9, 2.0, 1.0e9, least)
 }
 
 /// Whether nothing the grid of the sun's shadows lists where the world's `o` is that the ray
-/// from there along `way` crosses has moved since frame `last` (`PLACE_WORDS`: an instance's frame
-/// it last moved, a body's the last of its parts'; the box it is listed by, where it was and where
-/// it is): the ray meets what it met then. (A thing that moved out of the cell is listed there
-/// still: the grid lists each thing by that box, `Store::instances_sent`.)
-fn still_since(sun: SunGrid, shadows: [u32], places: [u32], o: vec3, way: vec3, last: u32) -> bool {
+/// from there along `way` (its inverse `inv_way`) crosses has moved since frame `last`
+/// (`PLACE_WORDS`: an instance's frame it last moved, a body's the last of its parts'; the box it
+/// is listed by, where it was and where it is): the ray meets what it met then. (A thing that
+/// moved out of the cell is listed there still: the grid lists each thing by that box,
+/// `Store::instances_sent`.)
+fn still_since(sun: SunGrid, shadows: [u32], wide: [u32], places: [u32], o: vec3, inv_way: vec3, last: u32) -> bool {
     let sc = sun.at(o)
-    if sc == NO_CELL {
-        return true
+    let nw = min(wide[0], SUN_WIDE_MOST)
+    var still = wide[0] <= SUN_WIDE_MOST && (sc == NO_CELL || shadows[sc] <= SUN_MOST)
+    for j in 0..SUN_WIDE_MOST {
+        if still && j < nw {
+            let e = wide[1 + j]
+            let i = e & (JOINED_BIT - 1)
+            if places[i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
+                let (lo, hi, _) = joined_box_of(places, i)
+                still = ray_box_in_inv(o, inv_way, lo, hi) > 1.0e29
+            }
+        }
+    }
+    if sc == NO_CELL || !still {
+        return still
     }
     let n = min(shadows[sc], SUN_MOST)
-    var still = shadows[sc] <= SUN_MOST
     for j in 0..SUN_MOST {
         if still && j < n {
             let e = shadows[sc + 2 + j]
             let i = e & (JOINED_BIT - 1)
             if places[i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
                 let (lo, hi, _) = joined_box_of(places, i)
-                still = ray_box_in(o, way, lo, hi) > 1.0e29
+                still = ray_box_in_inv(o, inv_way, lo, hi) > 1.0e29
             }
         }
     }
     still
 }
 
-/// How far along the ray from `o` along `way` it enters the box `lo` to `hi` (0 where it starts
-/// in it; 1.0e30 where it misses it).
-fn ray_box_in(o: vec3, way: vec3, lo: vec3, hi: vec3) -> f32 {
-    let t0 = (lo - o) / way
-    let t1 = (hi - o) / way
+/// How far along the ray from `o` (its direction's inverse `inv_way`) it enters the box `lo` to
+/// `hi` (0 where it starts in it; 1.0e30 where it misses it).
+fn ray_box_in_inv(o: vec3, inv_way: vec3, lo: vec3, hi: vec3) -> f32 {
+    let t0 = (lo - o) * inv_way
+    let t1 = (hi - o) * inv_way
     let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
     let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
     if t_in <= t_out { t_in } else { 1.0e30 }
@@ -2748,12 +2768,13 @@ pub struct SunGrid: Copy + GpuData {
     pub pad: u32,
 }
 
-const SUN_ACROSS: f32 = 64.0
+const SUN_ACROSS: f32 = 256.0
 const SUN_MOST: u32 = 30
 const SUN_WORDS: u32 = SUN_MOST + 2
-/// The turns a ray toward the sun takes from one listed thing to the next at the most (a body's
-/// parts each a turn; past them the marcher carries it on).
-const SUN_TURNS: u32 = 64
+/// Things whose projected box covers more than `SUN_WIDE_CELLS` cells of the sun's grid are listed
+/// once in `sun_wide` (up to `SUN_WIDE_MOST`) instead of repeating in every cell.
+const SUN_WIDE_MOST: u32 = 32
+const SUN_WIDE_CELLS: u32 = 256
 
 impl SunGrid {
     /// The first word of the cell that holds `p` seen along the sun's way, or `NO_CELL`.
@@ -2767,18 +2788,15 @@ impl SunGrid {
     }
 }
 
-/// Instances `from` to `from + run` (of `count`) into each cell of the grid of the sun's
-/// shadows (`id.x` a pair of a cell and an instance; `SunGrid`), its counts made 0 first: an
-/// instance whose box, seen along the sun's way, covers the cell counted, and listed while the
-/// cell lists fewer than `SUN_MOST`.
+/// Each listed instance (`id.x` of `count`) into the cells of the grid of the sun's shadows its
+/// box covers seen along the sun's way (`SunGrid`), or into `wide` where it covers more than
+/// `SUN_WIDE_CELLS` cells. Counts are made 0 first (`sun_emptied`).
 @compute(64)
-fn sun_put(sun: SunGrid, cells: u32, count: u32, from: u32, run: u32, listed: [u32], places: [u32], out: mut Atomics<u32>, id: GlobalId) {
-    let c = id.x % cells
-    let k = from + id.x / cells
-    if id.x >= cells * run || k >= count {
+fn sun_put(sun: SunGrid, count: u32, listed: [u32], places: [u32], out: mut Atomics<u32>, wide: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= count {
         return
     }
-    let i = listed[k]
+    let i = listed[id.x]
     // (A body is listed once, by its first part, round all its parts: `JOINED_BIT`.)
     let (body, join) = joined_of(places, i)
     if join > 0.0 && body != i {
@@ -2792,20 +2810,40 @@ fn sun_put(sun: SunGrid, cells: u32, count: u32, from: u32, run: u32, listed: [u
     let rv = abs(sun.up.x) * half.x + abs(sun.up.y) * half.y + abs(sun.up.z) * half.z
     let mu = dot(mid, sun.across) - sun.lo_u
     let mv = dot(mid, sun.up) - sun.lo_v
-    let cu = f32(c % sun.du) * sun.cell
-    let cv = f32(c / sun.du) * sun.cell
-    if mu + ru >= cu && mu - ru <= cu + sun.cell && mv + rv >= cv && mv - rv <= cv + sun.cell {
-        let o = c * SUN_WORDS
+    if mu + ru < 0.0 || mv + rv < 0.0 || mu - ru > f32(sun.du) * sun.cell || mv - rv > f32(sun.dv) * sun.cell {
+        return
+    }
+    let u0 = u32(clamp(floor((mu - ru) / sun.cell - 1.0e-4), 0.0, f32(sun.du - 1)))
+    let u1 = u32(clamp(floor((mu + ru) / sun.cell + 1.0e-4), 0.0, f32(sun.du - 1)))
+    let v0 = u32(clamp(floor((mv - rv) / sun.cell - 1.0e-4), 0.0, f32(sun.dv - 1)))
+    let v1 = u32(clamp(floor((mv + rv) / sun.cell + 1.0e-4), 0.0, f32(sun.dv - 1)))
+    let span_u = u1 - u0 + 1
+    let covered = span_u * (v1 - v0 + 1)
+    let entry = if join > 0.0 { i | JOINED_BIT } else { i }
+    if covered > SUN_WIDE_CELLS {
+        let m = wide.add(i: 0, value: 1)
+        if m < SUN_WIDE_MOST {
+            wide.store(1 + m, entry)
+        }
+        return
+    }
+    for s in 0..min(covered, SUN_WIDE_CELLS) {
+        let u = u0 + (s % span_u)
+        let v = v0 + (s / span_u)
+        let o = (u + v * sun.du) * SUN_WORDS
         let m = out.add(i: o, value: 1)
         if m < SUN_MOST {
-            out.store(o + 2 + m, if join > 0.0 { i | JOINED_BIT } else { i })
+            out.store(o + 2 + m, entry)
         }
     }
 }
 
-/// The grid of the sun's shadows' cells (`id.x` a cell) made empty.
+/// The grid of the sun's shadows' cells (`id.x` a cell) and its wide list made empty.
 @compute(64)
-fn sun_emptied(cells: u32, out: mut Atomics<u32>, id: GlobalId) {
+fn sun_emptied(cells: u32, out: mut Atomics<u32>, wide: mut Atomics<u32>, id: GlobalId) {
+    if id.x == 0 {
+        wide.store(0, 0)
+    }
     if id.x < cells {
         out.store(id.x * SUN_WORDS, 0)
     }
@@ -3098,14 +3136,22 @@ pub struct Store {
     near: GpuBuffer<u32>,
     near_tex: Texture3d<R32Uint>,
     near_short: GpuBuffer<u32>,
-    /// The grid of the sun's shadows (`sun_put`), and the sun's way and the instances' version it
-    /// was made for.
+    /// The grid of the sun's shadows (`sun_put`), its wide list, and the sun's way and the
+    /// instances' version it was made for.
     sun: SunGrid,
     shadows: GpuBuffer<u32>,
-    /// Each instance's cells' clearance toward the sun (`clear_made`: an `f32`'s bits a cell, from
-    /// its first word in `clear_at`).
+    sun_wide: GpuBuffer<u32>,
+    /// Each kind's cells' clearance toward the sun, cached by kind and direction signs
+    /// (`clear_made`: an `f32`'s bits a cell, each instance's first word in `clear_at`).
     clear: GpuBuffer<u32>,
     clear_at: GpuBuffer<u32>,
+    clear_words: Vec<u32>,
+    clear_cache: Vec<u32>,
+    clear_dirs_kind: Vec<u32>,
+    clear_dirs_w: Vec<vec3>,
+    clear_dirs_base: Vec<u32>,
+    clear_version: u32,
+    trees_version: u32,
     /// The last frame's rays toward the sun as the marcher left them, its surfaces and its view,
     /// and whether the sun, the instances and the store's bricks were as they are now
     /// (`sun_kept`, `sun_begun`).
@@ -3114,6 +3160,8 @@ pub struct Store {
     last_view: View,
     last_kept: bool,
     last_frame: u32,
+    /// Frames remaining to refresh still pixels' sun rays after a bake, drop or tree change.
+    sun_stale: u32,
     /// The frame an instance last moved (`place`).
     moved_at: u32,
     /// The boxes of the world instances moved in or out of since the lights last took them
@@ -3393,13 +3441,22 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         near_short: buffer(1),
         sun: SunGrid { across: vec3(1.0, 0.0, 0.0), lo_u: 0.0, up: vec3(0.0, 1.0, 0.0), lo_v: 0.0, cell: 1.0, du: 1, dv: 1, pad: 0 },
         shadows: buffer(SUN_WORDS),
+        sun_wide: buffer(SUN_WIDE_MOST + 1),
         clear: buffer(1),
         clear_at: buffer(1),
+        clear_words: Vec::new(),
+        clear_cache: Vec::new(),
+        clear_dirs_kind: Vec::new(),
+        clear_dirs_w: Vec::new(),
+        clear_dirs_base: Vec::new(),
+        clear_version: 0,
+        trees_version: 1,
         last_sun: texture(width: 1, height: 1),
         last_place: texture(width: 1, height: 1),
         last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         last_kept: false,
         last_frame: 0,
+        sun_stale: SUN_FRESH,
         moved_at: 0,
         lit_boxes: Vec::new(),
         edited: false,
@@ -5030,29 +5087,37 @@ impl Store {
         if self.shadows.len() < cells * SUN_WORDS {
             self.shadows = buffer(cells * SUN_WORDS)
         }
-        dispatch(sun_emptied.bind(cells: cells, out: mut self.shadows), over: cells)
-        var from: u32 = 0
-        while from < self.listed_n {
-            let run = put_run(cells, self.listed_n - from)
-            dispatch(sun_put.bind(sun: self.sun, cells: cells, count: self.listed_n, from: from, run: run, listed: self.listed_things.items(), places: self.places.items(), out: mut self.shadows), over: cells * run)
-            from += run
+        dispatch(sun_emptied.bind(cells: cells, out: mut self.shadows, wide: mut self.sun_wide), over: cells)
+        if self.listed_n > 0 {
+            dispatch(sun_put.bind(sun: self.sun, count: self.listed_n, listed: self.listed_things.items(), places: self.places.items(), out: mut self.shadows, wide: mut self.sun_wide), over: self.listed_n)
         }
     }
 
     /// Each instance's cells' clearance toward the sun (`way`): of an empty cell of its kind's
     /// tree (not split), how near matter comes to it or to any cell a ray toward the sun from it
-    /// enters after it in the grid (its least distance and its next cells', those across the faces
-    /// the way leaves by; past the grid, none); -1 for any other cell. A ray in a cell whose
-    /// clearance is no less than the sun's disc is wide where it leaves the instance's part meets
-    /// nothing of the instance on, and passes nothing of it near enough to dim the disc. Swept on
-    /// the CPU from the cells the way leaves by, once a sun's way and placing.
+    /// enters after it in the grid; -1 for any other cell. A ray in a cell whose clearance is no
+    /// less than the sun's disc is wide where it leaves the instance's part meets nothing of the
+    /// instance on, and passes nothing of it near enough to dim the disc. For large grids, swept
+    /// along the conservative beam of `w` and cached per `(kind, w)`; for small grids (or many
+    /// orientations of a kind), swept over the direction's octant and cached per `(kind, signs)`.
     fn clear_made(mut self, way: vec3) {
-        var words: Vec<u32> = Vec::new()
+        if self.clear_version != self.trees_version {
+            self.clear_version = self.trees_version
+            self.clear_words = Vec::new()
+            self.clear_cache = Vec::new()
+            self.clear_dirs_kind = Vec::new()
+            self.clear_dirs_w = Vec::new()
+            self.clear_dirs_base = Vec::new()
+            for _j in 0..(KINDS * 27) {
+                self.clear_cache.push(NO_CELL)
+            }
+        }
+        let old_len = self.clear_words.len()
         var at: Vec<u32> = Vec::new()
         for i in 0..self.count {
-            at.push(u32(words.len()))
             let o = i * PLACE_WORDS
             if self.words[o + 7] == NO_KIND {
+                at.push(0)
                 continue
             }
             let turn = Quat { v: vec4(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2]), bitcast_f32(self.words[o + 3])) }
@@ -5061,55 +5126,99 @@ impl Store {
             let t = k * SURVEY_WORDS
             let n = vec3u(self.tree_words[t + 4], self.tree_words[t + 5], self.tree_words[t + 6])
             let first = self.tree_words[t + 7]
-            let base = u32(words.len())
-            for _j in 0..(n.x * n.y * n.z) {
-                words.push(bitcast_u32(-1.0))
-            }
-            // (Each axis from the end the way leaves by: a cell's next cells are swept first.)
-            for zz in 0..n.z {
-                let z = if w.z > 0.0 { n.z - 1 - zz } else { zz }
-                for yy in 0..n.y {
-                    let y = if w.y > 0.0 { n.y - 1 - yy } else { yy }
-                    for xx in 0..n.x {
-                        let x = if w.x > 0.0 { n.x - 1 - xx } else { xx }
-                        let c = x + (y + z * n.y) * n.x
+            var found_base = NO_CELL
+            if n.x * n.y * n.z > 64 {
+                var same_kind: u32 = 0
+                for d in 0..u32(self.clear_dirs_kind.len()) {
+                    if self.clear_dirs_kind[d] == k {
+                        same_kind += 1
+                        if found_base == NO_CELL && length(self.clear_dirs_w[d] - w) < 1.0e-5 {
+                            found_base = self.clear_dirs_base[d]
+                        }
+                    }
+                }
+                if found_base == NO_CELL && same_kind < 8 {
+                    let base = u32(self.clear_words.len())
+                    var cell_d: Vec<f32> = Vec::new()
+                    for c in 0..(n.x * n.y * n.z) {
                         let cw = self.tree_cells[first + c]
-                        if cw >> 29 == EMPTY {
-                            var near = bitcast_f32(self.tree_nodes[(cw & 0x1FFFFFFF) * NODE_TEXELS * 4 + 3])
-                            // (A next cell out of the grid holds nothing.)
-                            if w.x > 0.0 && x + 1 < n.x {
-                                near = min(near, bitcast_f32(words[base + c + 1]))
+                        cell_d.push(if cw >> 29 == EMPTY { bitcast_f32(self.tree_nodes[(cw & 0x1FFFFFFF) * NODE_TEXELS * 4 + 3]) } else { -1.0 })
+                    }
+                    let beam = beam_clear(n, cell_d, w)
+                    for c in 0..(n.x * n.y * n.z) {
+                        self.clear_words.push(bitcast_u32(beam[c]))
+                    }
+                    self.clear_dirs_kind.push(k)
+                    self.clear_dirs_w.push(w)
+                    self.clear_dirs_base.push(base)
+                    found_base = base
+                }
+            }
+            if found_base != NO_CELL {
+                at.push(found_base)
+                continue
+            }
+            let sx: u32 = if w.x < 0.0 { 0 } else if w.x > 0.0 { 2 } else { 1 }
+            let sy: u32 = if w.y < 0.0 { 0 } else if w.y > 0.0 { 2 } else { 1 }
+            let sz: u32 = if w.z < 0.0 { 0 } else if w.z > 0.0 { 2 } else { 1 }
+            let ck = k * 27 + sx + sy * 3 + sz * 9
+            if self.clear_cache[ck] == NO_CELL {
+                let base = u32(self.clear_words.len())
+                self.clear_cache[ck] = base
+                for _j in 0..(n.x * n.y * n.z) {
+                    self.clear_words.push(bitcast_u32(-1.0))
+                }
+                // (Each axis from the end the way leaves by: a cell's next cells are swept first.)
+                for zz in 0..n.z {
+                    let z = if sz == 2 { n.z - 1 - zz } else { zz }
+                    for yy in 0..n.y {
+                        let y = if sy == 2 { n.y - 1 - yy } else { yy }
+                        for xx in 0..n.x {
+                            let x = if sx == 2 { n.x - 1 - xx } else { xx }
+                            let c = x + (y + z * n.y) * n.x
+                            let cw = self.tree_cells[first + c]
+                            if cw >> 29 == EMPTY {
+                                var near = bitcast_f32(self.tree_nodes[(cw & 0x1FFFFFFF) * NODE_TEXELS * 4 + 3])
+                                // (A next cell out of the grid holds nothing.)
+                                if sx == 2 && x + 1 < n.x {
+                                    near = min(near, bitcast_f32(self.clear_words[base + c + 1]))
+                                }
+                                if sx == 0 && x > 0 {
+                                    near = min(near, bitcast_f32(self.clear_words[base + c - 1]))
+                                }
+                                if sy == 2 && y + 1 < n.y {
+                                    near = min(near, bitcast_f32(self.clear_words[base + c + n.x]))
+                                }
+                                if sy == 0 && y > 0 {
+                                    near = min(near, bitcast_f32(self.clear_words[base + c - n.x]))
+                                }
+                                if sz == 2 && z + 1 < n.z {
+                                    near = min(near, bitcast_f32(self.clear_words[base + c + n.x * n.y]))
+                                }
+                                if sz == 0 && z > 0 {
+                                    near = min(near, bitcast_f32(self.clear_words[base + c - n.x * n.y]))
+                                }
+                                self.clear_words[base + c] = bitcast_u32(near)
                             }
-                            if w.x < 0.0 && x > 0 {
-                                near = min(near, bitcast_f32(words[base + c - 1]))
-                            }
-                            if w.y > 0.0 && y + 1 < n.y {
-                                near = min(near, bitcast_f32(words[base + c + n.x]))
-                            }
-                            if w.y < 0.0 && y > 0 {
-                                near = min(near, bitcast_f32(words[base + c - n.x]))
-                            }
-                            if w.z > 0.0 && z + 1 < n.z {
-                                near = min(near, bitcast_f32(words[base + c + n.x * n.y]))
-                            }
-                            if w.z < 0.0 && z > 0 {
-                                near = min(near, bitcast_f32(words[base + c - n.x * n.y]))
-                            }
-                            words[base + c] = bitcast_u32(near)
                         }
                     }
                 }
             }
+            at.push(self.clear_cache[ck])
         }
-        words.push(0)
         at.push(0)
-        if self.clear.len() < u32(words.len()) {
-            self.clear = buffer(u32(words.len()))
+        if self.clear_words.len() != old_len || self.clear.len() < max(u32(self.clear_words.len()), 1) {
+            if self.clear_words.len() == 0 {
+                self.clear_words.push(0)
+            }
+            if self.clear.len() < u32(self.clear_words.len()) {
+                self.clear = buffer(u32(self.clear_words.len()))
+            }
+            write(mut self.clear, 0, self.clear_words)
         }
         if self.clear_at.len() < u32(at.len()) {
             self.clear_at = buffer(u32(at.len()))
         }
-        write(mut self.clear, 0, words)
         write(mut self.clear_at, 0, at)
     }
 
@@ -5163,6 +5272,8 @@ impl Store {
         }
         if !self.trees_sent {
             self.trees_sent = true
+            self.trees_version += 1
+            self.sun_stale = SUN_FRESH
             let kinds = u32(self.tree_words.len()) / SURVEY_WORDS
             write(mut self.trees, 0, self.tree_words)
             dispatch(trees_put.bind(kinds: kinds, trees: self.trees.items(), out: mut self.trees_tex), over: kinds)
@@ -5438,7 +5549,12 @@ impl Store {
         write(mut self.ways, 0, ways)
         label("store_sun")
         let reuse = self.last_kept && self.last_way == way && self.last_sun.width() == u32(v.size.x) && self.last_sun.height() == u32(v.size.y)
-        if self.sun_way != way || self.sun_made != self.placed_version {
+        let same_view = self.last_view.at == v.at && self.last_view.forward == v.forward && self.last_view.right == v.right && self.last_view.up == v.up && self.last_view.focal == v.focal
+        let fresh = if !same_view || self.sun_stale > 0 { 1 } else { 0 }
+        if reuse && self.sun_stale > 0 {
+            self.sun_stale -= 1
+        }
+        if self.sun_way != way || self.sun_made != self.placed_version || self.clear_version != self.trees_version {
             self.sun_way = way
             self.sun_made = self.placed_version
             self.shadows_made(way)
@@ -5448,7 +5564,7 @@ impl Store {
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, last_frame: self.last_frame, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, last_frame: self.last_frame, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
             vertices: 3,
         )
         pass.end()
@@ -5546,6 +5662,7 @@ impl Store {
             self.relit = true
         }
         if self.forgets.len() > 0 {
+            self.sun_stale = SUN_FRESH
             label("store_forgot")
             for j in 0..(u32(self.forgets.len()) / 2) {
                 dispatch(store_forgot.bind(lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], origin: self.origin, fine: self.fine, slots: self.slots, mask: self.buckets - 1, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index), over: self.slots)
@@ -5674,6 +5791,9 @@ impl Store {
         while self.reads.len() > 0 {
             match self.reads[0].poll() {
                 Some(Ok(c)) => {
+                    if c[C_TAKEN] > 0 {
+                        self.sun_stale = SUN_FRESH
+                    }
                     var late = String::new()
                     for k in 0..(LEVELS + 1) {
                         late.push_str(f" {c[C_LATE + k]}")
@@ -5758,6 +5878,104 @@ impl Things for Store {
     }
 }
 
+/// For each cell of an `n.x` by `n.y` by `n.z` grid (`cell_d`: its least distance to matter, or
+/// `< 0` where not empty), the least `cell_d` across every cell intersected by any ray starting
+/// anywhere in the cell along unit direction `w` before leaving the grid (`-1.0` where any ray in
+/// the beam can touch a non-empty cell).
+fn beam_clear(n: vec3u, cell_d: Vec<f32>, w: vec3) -> Vec<f32> {
+    let total = n.x * n.y * n.z
+    var out: Vec<f32> = Vec::new()
+    for _j in 0..total {
+        out.push(-1.0)
+    }
+    let ax = abs(w.x)
+    let ay = abs(w.y)
+    let az = abs(w.z)
+    var m_n = n.z
+    var a_n = n.x
+    var b_n = n.y
+    var w_m = w.z
+    var w_a = w.x
+    var w_b = w.y
+    var s_m = n.x * n.y
+    var s_a: u32 = 1
+    var s_b = n.x
+    if ax >= ay && ax >= az {
+        m_n = n.x
+        a_n = n.y
+        b_n = n.z
+        w_m = w.x
+        w_a = w.y
+        w_b = w.z
+        s_m = 1
+        s_a = n.x
+        s_b = n.x * n.y
+    } else if ay >= az {
+        m_n = n.y
+        a_n = n.x
+        b_n = n.z
+        w_m = w.y
+        w_a = w.x
+        w_b = w.z
+        s_m = n.x
+        s_a = 1
+        s_b = n.x * n.y
+    }
+    let inv_wm = 1.0 / max(abs(w_m), 1.0e-9)
+    let step_m: i32 = if w_m >= 0.0 { 1 } else { -1 }
+    for cb in 0..b_n {
+        for ca in 0..a_n {
+            for cm in 0..m_n {
+                let idx0 = cm * s_m + ca * s_a + cb * s_b
+                var near = cell_d[idx0]
+                if near < 0.0 {
+                    continue
+                }
+                var k: u32 = 0
+                var going = true
+                while going && near >= 0.0 {
+                    let mm = i32(cm) + i32(k) * step_m
+                    if mm < 0 || mm >= i32(m_n) {
+                        going = false
+                    } else {
+                        let t_lo = if k == 0 { 0.0 } else { f32(k - 1) * inv_wm }
+                        let t_hi = f32(k + 1) * inv_wm
+                        let a_lo = f32(ca) + (if w_a > 0.0 { max(t_lo * w_a - 1.0e-5, 0.0) } else if w_a < 0.0 { t_hi * w_a - 1.0e-5 } else { 0.0 })
+                        let a_hi = f32(ca + 1) + (if w_a > 0.0 { t_hi * w_a + 1.0e-5 } else if w_a < 0.0 { min(t_lo * w_a + 1.0e-5, 0.0) } else { 0.0 })
+                        let b_lo = f32(cb) + (if w_b > 0.0 { max(t_lo * w_b - 1.0e-5, 0.0) } else if w_b < 0.0 { t_hi * w_b - 1.0e-5 } else { 0.0 })
+                        let b_hi = f32(cb + 1) + (if w_b > 0.0 { t_hi * w_b + 1.0e-5 } else if w_b < 0.0 { min(t_lo * w_b + 1.0e-5, 0.0) } else { 0.0 })
+                        if (w_a >= 0.0 && a_lo >= f32(a_n)) || (w_a <= 0.0 && a_hi <= 0.0) || (w_b >= 0.0 && b_lo >= f32(b_n)) || (w_b <= 0.0 && b_hi <= 0.0) {
+                            going = false
+                        } else {
+                            let ia0 = max(i32(floor(a_lo)), 0)
+                            let ia1 = min(i32(ceil(a_hi)) - 1, i32(a_n) - 1)
+                            let ib0 = max(i32(floor(b_lo)), 0)
+                            let ib1 = min(i32(ceil(b_hi)) - 1, i32(b_n) - 1)
+                            var ib = ib0
+                            while ib <= ib1 && near >= 0.0 {
+                                var ia = ia0
+                                while ia <= ia1 && near >= 0.0 {
+                                    let d = cell_d[u32(mm) * s_m + u32(ia) * s_a + u32(ib) * s_b]
+                                    if d < 0.0 {
+                                        near = -1.0
+                                    } else {
+                                        near = min(near, d)
+                                    }
+                                    ia += 1
+                                }
+                                ib += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                out[idx0] = near
+            }
+        }
+    }
+    out
+}
+
 @test
 fn a_coarser_brick_and_a_later_point_are_taken_first() {
     // A point read three levels coarse, its pixel asking level 2.3: its bricks of levels 4, 3
@@ -5772,4 +5990,51 @@ fn a_coarser_brick_and_a_later_point_are_taken_first() {
     assert(rank_of(3.0 - 2.05) > rank_of(3.0 - 2.95))
     // A point read two levels coarse before either; none past the last rank.
     assert(rank_of(1.01) > rank_of(0.99) && rank_of(100.0) == RANKS - 1)
+}
+
+@test
+fn beam_clearance_bounds_every_ray() {
+    // A 10x6x10 courtyard with a solid floor at y = 0 and a tower at x = 0, z = 9 (y = 0..5).
+    let n = vec3u(10, 6, 10)
+    var cell_d: Vec<f32> = Vec::new()
+    for z in 0..n.z {
+        for y in 0..n.y {
+            for x in 0..n.x {
+                let wall = y == 0 || (x == 0 && z == 9)
+                cell_d.push(if wall { -1.0 } else { f32(y) })
+            }
+        }
+    }
+    let w = normalize(vec3(-0.42, 0.36, 0.83))
+    let beam = beam_clear(n, cell_d, w)
+    // A cell in the open courtyard away from the tower clears up into the sky (octant sweep would
+    // have marked it blocked by the tower at x = 0, z = 9!).
+    let open = beam[8 + (2 + 1 * n.y) * n.x]
+    assert(open >= 2.0)
+    // Every ray from every empty cell never hits a lower distance than `beam` claims.
+    for z in 0..n.z {
+        for y in 0..n.y {
+            for x in 0..n.x {
+                let c = x + (y + z * n.y) * n.x
+                let claimed = beam[c]
+                if claimed >= 0.0 {
+                    for oz in 0..3 {
+                        for oy in 0..3 {
+                            for ox in 0..3 {
+                                let p0 = vec3(f32(x) + 0.05 + 0.45 * f32(ox), f32(y) + 0.05 + 0.45 * f32(oy), f32(z) + 0.05 + 0.45 * f32(oz))
+                                for step in 0..80 {
+                                    let p = p0 + w * (0.25 * f32(step))
+                                    if p.x >= 0.0 && p.y >= 0.0 && p.z >= 0.0 && p.x < f32(n.x) && p.y < f32(n.y) && p.z < f32(n.z) {
+                                        let q = vec3u(u32(p.x), u32(p.y), u32(p.z))
+                                        let d = cell_d[q.x + (q.y + q.z * n.y) * n.x]
+                                        assert(d >= claimed - 1.0e-5)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
