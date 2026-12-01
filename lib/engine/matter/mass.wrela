@@ -13,7 +13,7 @@
 
 use std::collections::Vec
 use std::derive::Box3
-use std::field::{Material, Physical, Surface}
+use std::field::{Heat, Material, Physical, Surface}
 use std::gpu::{Atomics, GlobalId}
 
 /// The range a density of real matter is in (kg/m³): from a light foam's to past osmium's
@@ -29,10 +29,23 @@ pub const TOUGHNESS_MOST: f32 = 5.0e7
 pub const STIFFNESS_LEAST: f32 = 5.0e8
 pub const STIFFNESS_MOST: f32 = 1.5e12
 
+/// The range the temperature a material stops being what it is falls in (K): from below a
+/// flesh's or a wax's (about 330) to past tungsten's melt (3,695); its heat capacity (J/(kg·K)):
+/// from below gold's and lead's (129) to past water's (4,184); and its thermal conductivity
+/// (W/(m·K)): from a still mass of fibres' (about 0.03) to past copper's (401). A heat capacity in
+/// kJ/(kg·K) is a thousand times too small, and a temperature in °C is under the least for most
+/// matter that changes in a fire.
+pub const CHANGES_LEAST: f32 = 250.0
+pub const CHANGES_MOST: f32 = 4000.0
+pub const CAPACITY_LEAST: f32 = 100.0
+pub const CAPACITY_MOST: f32 = 5000.0
+pub const CONDUCTIVITY_LEAST: f32 = 0.02
+pub const CONDUCTIVITY_MOST: f32 = 500.0
+
 /// Holds `m`'s values to the ranges of real matter: its density (`DENSITY_LEAST` to
-/// `DENSITY_MOST`), and a brittle one's fracture toughness and Young's modulus
-/// (`TOUGHNESS_LEAST`..., `STIFFNESS_LEAST`...). A value outside them is most often a wrong unit
-/// (MPa written as Pa).
+/// `DENSITY_MOST`), a brittle one's fracture toughness and Young's modulus (`TOUGHNESS_LEAST`...,
+/// `STIFFNESS_LEAST`...), and its heat's (`CHANGES_LEAST`..., `CAPACITY_LEAST`...,
+/// `CONDUCTIVITY_LEAST`...). A value outside them is most often a wrong unit (MPa written as Pa).
 pub fn check_material(m: Material) {
     assert(
         m.density >= DENSITY_LEAST && m.density <= DENSITY_MOST,
@@ -49,6 +62,26 @@ pub fn check_material(m: Material) {
             f"engine::matter::mass: the brittle material `{m.name}` has a Young's modulus of {f.stiffness} Pa, outside the {STIFFNESS_LEAST} to {STIFFNESS_MOST} that real matter has (a wrong unit?)",
         )
     }
+    let h = m.heat
+    assert(
+        h.changes >= CHANGES_LEAST && h.changes <= CHANGES_MOST,
+        f"engine::matter::mass: the material `{m.name}` stops being what it is at {h.changes} K, outside the {CHANGES_LEAST} to {CHANGES_MOST} K that real matter has (°C written as K?)",
+    )
+    assert(
+        h.capacity >= CAPACITY_LEAST && h.capacity <= CAPACITY_MOST,
+        f"engine::matter::mass: the material `{m.name}` has a heat capacity of {h.capacity} J/(kg·K), outside the {CAPACITY_LEAST} to {CAPACITY_MOST} that real matter has (kJ written as J?)",
+    )
+    assert(
+        h.conductivity >= CONDUCTIVITY_LEAST && h.conductivity <= CONDUCTIVITY_MOST,
+        f"engine::matter::mass: the material `{m.name}` has a thermal conductivity of {h.conductivity} W/(m·K), outside the {CONDUCTIVITY_LEAST} to {CONDUCTIVITY_MOST} that real matter has (a wrong unit?)",
+    )
+}
+
+/// Whether `m`'s heat is in the ranges of real matter (`check_material`'s, as a value: its test).
+fn heat_physical(m: Material) -> bool {
+    let h = m.heat
+    h.changes >= CHANGES_LEAST && h.changes <= CHANGES_MOST && h.capacity >= CAPACITY_LEAST && h.capacity <= CAPACITY_MOST &&
+        h.conductivity >= CONDUCTIVITY_LEAST && h.conductivity <= CONDUCTIVITY_MOST
 }
 
 /// The most cells along a box's longest side.
@@ -194,7 +227,7 @@ pub fn moments_of<S: Physical>(field: S, b: Box3) -> Inertial {
 @test
 fn a_ball_of_water_weighs_what_its_volume_does() {
     let r = 0.5
-    let ball = std::field::sphere(r).translate(vec3(1.0, 2.0, 3.0)).of(Material { name: "water", density: 1000.0, fracture: std::field::NO_FRACTURE })
+    let ball = std::field::sphere(r).translate(vec3(1.0, 2.0, 3.0)).of(Material { name: "water", density: 1000.0, fracture: std::field::NO_FRACTURE, heat: SOME_HEAT })
     let b = moments_of(ball, Box3 { lo: vec3(0.5, 1.5, 2.5), hi: vec3(1.5, 2.5, 3.5) })
     let want = 4.0 / 3.0 * 3.14159265 * r * r * r * 1000.0
     assert(abs(b.mass - want) < 0.005 * want, f"a ball's mass {b.mass} kg, where {want}")
@@ -207,8 +240,8 @@ fn a_ball_of_water_weighs_what_its_volume_does() {
 @test
 fn a_box_of_two_materials_weighs_what_each_part_does() {
     // A slab of oak 1 m by 0.1 m by 0.5 m, and on it a block of iron 0.2 m each way.
-    let oak = Material { name: "oak", density: 762.0, fracture: std::field::NO_FRACTURE }
-    let iron = Material { name: "iron", density: 7870.0, fracture: std::field::NO_FRACTURE }
+    let oak = Material { name: "oak", density: 762.0, fracture: std::field::NO_FRACTURE, heat: SOME_HEAT }
+    let iron = Material { name: "iron", density: 7870.0, fracture: std::field::NO_FRACTURE, heat: SOME_HEAT }
     let slab = std::field::cuboid(vec3(0.5, 0.05, 0.25)).of(oak)
     let block = std::field::cuboid(vec3(0.1)).translate(vec3(0.3, 0.15, 0.0)).of(iron)
     let both = slab.union(block)
@@ -226,9 +259,18 @@ fn what_is_not_matter_weighs_nothing() {
     assert(b.mass == 0.0, "a glow has no mass")
 }
 
+/// A heat for a test's material (oak's).
+const SOME_HEAT: Heat = Heat { changes: 573.0, capacity: 1650.0, conductivity: 0.19 }
+
 @test
 fn a_wrong_unit_is_found() {
     // (A density written in g/cm³: a thousand times too small.)
-    let m = Material { name: "oak in the wrong unit", density: 0.762, fracture: std::field::NO_FRACTURE }
+    let m = Material { name: "oak in the wrong unit", density: 0.762, fracture: std::field::NO_FRACTURE, heat: SOME_HEAT }
     assert(!(m.density >= DENSITY_LEAST && m.density <= DENSITY_MOST))
+    // Its heat: as given, then a heat capacity in kJ/(kg·K), a char point in °C, a conductivity
+    // in mW/(m·K).
+    assert(heat_physical(m), "oak's heat is physical")
+    assert(!heat_physical(Material { heat: Heat { capacity: 1.65, ..SOME_HEAT }, ..m }), "a heat capacity in kJ")
+    assert(!heat_physical(Material { heat: Heat { changes: 300.0 - 273.15, ..SOME_HEAT }, ..m }), "a char point in °C")
+    assert(!heat_physical(Material { heat: Heat { conductivity: 190.0 * 1000.0, ..SOME_HEAT }, ..m }), "a conductivity in mW")
 }

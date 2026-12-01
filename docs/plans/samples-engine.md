@@ -148,9 +148,9 @@ pass reads it.** Add an attribute in the same change as its first reader and its
 | Density | The compiler calculates the mass, the centre and the inertia of each kind | 2 |
 | Opaque or not (from the index of refraction and the absorption) | The store keeps no interior for an opaque kind. Glass gets the path of refracted light. | 8 |
 | Emissivity | The light pass makes the glow from the temperature | 10 |
-| Melt point, heat capacity, thermal conductivity | The simulation of heat | 12 |
+| The temperature it changes at (a melt point; or where it boils, chars or breaks down first), heat capacity, thermal conductivity | The engine cools a hot thing (`matter::thermal::cooled`: its heat conducted through it, given off as light and to the air), and holds a material to the strongest source of heat (`changed_depth`); the parry's glass cools by it from the sand's melt | 12 (done) |
 | Brittle or not, fracture toughness, Young's modulus | The engine works out the size of a fragment (`fragment_size`), and the compiler cuts a thing into fragments of it at build | 12 (done) |
-| Electrical conductivity | The path of a bolt | 12 |
+| Electrical conductivity | The path of a bolt. Not in the contract: no reader is built (phase 12, open) | 12 |
 
 ### The layers
 
@@ -427,10 +427,25 @@ Do these in the order that the owner sets.
   the disc's inner penumbra). Open: the count of a thing's fragments is a literal the game holds
   to the cut by a test (an array's length takes no call); and a thing of no thickness is still
   drawn as a line a pixel wide (the stroke and the branch once they are gone).
-- **The kinds that can change.** Add the melt point, the heat capacity, the thermal
-  conductivity and the electrical conductivity to the contract. The compiler compares each
-  material with the strongest source of force and of heat in the game. A kind that cannot break
-  or melt takes the cheapest path.
+- **The kinds that can change.** Done: a material says how it takes heat (`std::field::Heat`:
+  the temperature it stops being what it is, its heat capacity, its thermal conductivity), each
+  kit material's from its source and held to real matter's ranges by `check_material`. The
+  engine cools a plate, a rod or a ball of a material (`matter::thermal::cooled`: its heat
+  conducted through 16 shells, given off as light and to still air, `natural_convection`),
+  held to two closed forms. The parry's glass starts at the sand's melt (2,001 K) and cools as a
+  rod of fused silica 3.5 cm round: its Biot number 6, its surface 1,575 K as it breaks, its
+  middle still 2,001 K. The compiler compares a material with the strongest source of heat
+  (`changed_depth`: how deep a layer the source could bring to its change, none where the source
+  is not hotter): the parry does not build if its stroke cannot fuse its sand (it fuses 1.0 mm).
+  A thing whose material is not brittle cannot break, and `fragments_of` refuses it at build.
+  Open: no cost of the engine is a changeable kind's alone (an edit makes any kind again,
+  `reshaped`), so no kind takes a cheaper path for being unchangeable; the strongest force in
+  the game is not stated, so "can break" is "is brittle"; electrical conductivity has no reader
+  (the path of a bolt), and is not in the contract; the constants are at 20 °C (fused silica's
+  heat capacity and conductivity rise by about half by 1,500 K: its surface cools faster than it
+  would); the branch is thicker than a natural stroke fuses (1 mm of sand); the branch's pieces
+  keep the heat they broke at (their glow is in their samples), and as lights they cost 2.0 ms
+  of a frame (each light's cube of rays cast every frame).
 - **A file on disk.** Done for the tree: each kind's tree is kept in a file and read at the next
   load (`Store::tree_ready`, `tree_stored`). Open: the coarse levels, baked at load.
 - **The open world.** Done: the store loads a thing only where the eye can see it. A thing is

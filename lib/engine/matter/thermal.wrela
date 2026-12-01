@@ -1,6 +1,13 @@
 // The light a hot thing gives by its temperature alone: Planck's law, seen as the eye and the
 // picture see colour (the CIE 1931 standard observer, in linear sRGB). What a field that glows
 // because it is hot emits, so its colour as it cools is the physics', not a guess.
+//
+// And how hot a thing is: how a hot thing cools, from what it is made of (its material's heat:
+// `cooled`, heat conducted through it and given off from its surface as light and to the air), and
+// how deep a source of heat could change a material (`changed_depth`, the compiler's comparison
+// of a material with the strongest heat a game has).
+
+use std::field::Material
 
 /// Planck's radiance at wavelength `metres` and temperature `kelvin` (W m⁻² sr⁻¹ per metre of
 /// wavelength): `2hc² / λ⁵ / (exp(hc / λkT) - 1)`. 0 where it underflows (a cold thing's light).
@@ -174,4 +181,282 @@ fn a_hot_surface_s_light_is_planck_s() {
     std::io::print(f"thermal light: most off the Planckian locus {worst} in (x, y), 1667 to 2222 K; at platinum's freezing point {platinum} cd/m² (600000 by the 1948 candela)")
     assert(worst < 0.005, f"a hot surface's colour {worst} off the Planckian locus")
     assert(abs(platinum / 6.0e5 - 1.0) < 0.05, f"a black body at 2041.4 K is {platinum} cd/m², not 600000")
+}
+
+// =================================================================================================
+// How a hot thing cools
+// =================================================================================================
+
+/// The Stefan–Boltzmann constant (W m⁻² K⁻⁴, CODATA 2018), and the air's pressure (Pa), its gas
+/// constant (J/(kg·K)), its heat capacity (J/(kg·K), at 300 K) and gravity (m/s²): what the air
+/// that carries heat from a hot surface is worked out from (`natural_convection`).
+const STEFAN: f32 = 5.670374e-8
+const AIR_PRESSURE: f32 = 101325.0
+const AIR_GAS: f32 = 287.05
+const AIR_CAPACITY: f32 = 1006.0
+const GRAVITY: f32 = 9.80665
+
+/// The shells a thing is cut into across its thickness as its heat is conducted (`cooled`), each
+/// `SHELL_GROWTH` times as thick as the one outside it (the outermost 0.47% of the thickness, the
+/// innermost 24%), and the steps its cooling is taken in.
+pub const SHELLS: u32 = 16
+const SHELL_GROWTH: f32 = 1.3
+const COOLING_STEPS: u32 = 32
+
+/// A thing as it cools (`cooled`): its surface's temperature (K: what it glows at), its middle's,
+/// and its Biot number at the start (its surface's loss over its conduction: under 0.1, one
+/// temperature holds for the whole thing; over it, its surface cools ahead of its middle).
+pub struct Cooled: Copy {
+    pub surface: f32,
+    pub core: f32,
+    pub biot: f32,
+}
+
+/// `x` to the power `n` (0 to 3).
+fn power(x: f64, n: u32) -> f64 {
+    var p: f64 = 1.0
+    for _ in 0..n {
+        p *= x
+    }
+    p
+}
+
+/// The heat a square metre of a surface at `surface` K gives to still air at `air` K a second (W/m²
+/// over the difference: W/(m²·K)), the thing `width` m across and thin `ways` ways (1 a plate
+/// standing upright, 2 a rod lying, 3 a ball): the air's buoyant flow over it, from its Rayleigh
+/// number by Churchill and Chu's correlations (a plate's and a rod's, 1975) and Churchill's (a
+/// ball's, 1983), the air's properties at the mean of the two temperatures (its viscosity and
+/// conductivity by Sutherland's laws, its density an ideal gas's). 0 where they are as hot.
+pub fn natural_convection(ways: u32, width: f32, surface: f32, air: f32) -> f32 {
+    let dt = abs(surface - air)
+    if !(dt > 0.0) || !(width > 0.0) {
+        return 0.0
+    }
+    let tf = 0.5 * (surface + air)
+    let r = tf / 273.15
+    let viscosity = 1.716e-5 * r * sqrt(r) * (273.15 + 110.4) / (tf + 110.4)
+    let conductivity = 0.0241 * r * sqrt(r) * (273.15 + 194.0) / (tf + 194.0)
+    let density = AIR_PRESSURE / (AIR_GAS * tf)
+    let nu = viscosity / density
+    let alpha = conductivity / (density * AIR_CAPACITY)
+    let pr = nu / alpha
+    let ra = GRAVITY / tf * dt * width * width * width / (nu * alpha)
+    let nusselt = if ways == 3 {
+        2.0 + 0.589 * pow(ra, 0.25) / pow(1.0 + pow(0.469 / pr, 9.0 / 16.0), 4.0 / 9.0)
+    } else {
+        let lead = if ways == 1 { 0.825 } else { 0.60 }
+        let pr_c = if ways == 1 { 0.492 } else { 0.559 }
+        let n = lead + 0.387 * pow(ra, 1.0 / 6.0) / pow(1.0 + pow(pr_c / pr, 9.0 / 16.0), 8.0 / 27.0)
+        n * n
+    }
+    nusselt * conductivity / width
+}
+
+/// A thing of material `m`, `size` m from its middle to its surface (a plate's half thickness, a
+/// rod's or a ball's radius: `ways` 1, 2 or 3), at `start` K throughout, `age` s after, cooling in
+/// still air at `air` K: its heat conducted out through it (its density, heat capacity and thermal
+/// conductivity) and given off at its surface as light (`emissivity` εσ(T⁴ − T_air⁴), the air's
+/// light back the same) and to the air (`natural_convection`). Its thickness cut into `SHELLS`
+/// shells, thinner toward its surface, its heat stepped by backward Euler (every shell's temperature at a step's end worked
+/// out at once: stable at any step), the surface's loss taken in a line about its last
+/// temperature each step.
+pub fn cooled(m: Material, emissivity: f32, size: f32, ways: u32, start: f32, air: f32, age: f32) -> Cooled {
+    cooled_by(m, emissivity, size, ways, start, air, age, |t: f32| natural_convection(ways, 2.0 * size, t, air))
+}
+
+/// `cooled`, the air taking `convection(T)` W/(m²·K) from a surface at `T`.
+fn cooled_by<F: Copy + fn(f32) -> f32>(m: Material, emissivity: f32, size: f32, ways: u32, start: f32, air: f32, age: f32, convection: F) -> Cooled {
+    let n = SHELLS
+    let rc = m.density * m.heat.capacity
+    let k = m.heat.conductivity
+    let a4 = air * air * air * air
+    // The loss of a square metre of the surface at `t` (W/m²).
+    let loss = |t: f32| emissivity * STEFAN * (t * t * t * t - a4) + convection(t) * (t - air)
+    // The nodes, from the middle (0) to the surface (`n`), closer each step toward the surface
+    // (`SHELL_GROWTH` apart in turn), where the heat changes fastest; each node's heat capacity
+    // (its shell, from the half-way points to its neighbours), the conductance to the next node
+    // out, and the surface's measure (per radian or steradian).
+    let whole = pow(SHELL_GROWTH, f32(n)) - 1.0
+    var at = [0.0; 17]
+    for j in 0..(n + 1) {
+        at[j] = size * (1.0 - (pow(SHELL_GROWTH, f32(n - j)) - 1.0) / whole)
+    }
+    var cap: [f64; 17] = [f64(0.0); 17]
+    var g: [f64; 17] = [f64(0.0); 17]
+    for j in 0..(n + 1) {
+        let lo = if j > 0 { 0.5 * (at[j - 1] + at[j]) } else { 0.0 }
+        let hi = if j < n { 0.5 * (at[j] + at[j + 1]) } else { size }
+        cap[j] = f64(rc) * (power(f64(hi), ways) - power(f64(lo), ways)) / f64(ways)
+        if j < n {
+            g[j] = f64(k) * power(f64(hi), ways - 1) / (f64(at[j + 1]) - f64(at[j]))
+        }
+    }
+    let area = power(f64(size), ways - 1)
+    let span = max(start - air, 1.0e-3)
+    let biot = loss(start) / span * (size / f32(ways)) / k
+    if !(age > 0.0) {
+        return Cooled { surface: start, core: start, biot }
+    }
+    // Backward Euler's error is in a line with its step: its result at `COOLING_STEPS` steps
+    // twice, less its result at half as many (Richardson's), errs as the step's square.
+    let fine = stepped(cap, g, area, start, age, COOLING_STEPS, loss)
+    let coarse = stepped(cap, g, area, start, age, COOLING_STEPS / 2, loss)
+    Cooled { surface: 2.0 * fine.x - coarse.x, core: 2.0 * fine.y - coarse.y, biot }
+}
+
+/// The surface's and the middle's temperature (`x`, `y`) of the nodes of heat capacities `cap`
+/// and conductances `g`, its surface `area`, from `start` K, `age` s on, in `steps` steps of
+/// backward Euler, the surface losing `loss(T)` W/m². (In f64: a thin shell's heat capacity is
+/// a hundred-thousandth of its conductances, past what f32 solves.)
+fn stepped<L: Copy + fn(f32) -> f32>(cap: [f64; 17], g: [f64; 17], area: f64, start: f32, age: f32, steps: u32, loss: L) -> vec2 {
+    let n = SHELLS
+    var t: [f64; 17] = [f64(start); 17]
+    let dt = f64(age) / f64(steps)
+    var c2: [f64; 17] = [f64(0.0); 17]
+    var d2: [f64; 17] = [f64(0.0); 17]
+    for _ in 0..steps {
+        // The surface's loss in a line about its temperature now.
+        let ts = t[n]
+        let q = f64(loss(f32(ts)))
+        let dq = f64(loss(f32(ts) + 0.5) - loss(f32(ts) - 0.5))
+        // The rows: -g[j-1] T[j-1] + (cap/dt + g[j-1] + g[j]) T[j] - g[j] T[j+1] = cap/dt T[j],
+        // the surface's with its loss; solved by Thomas's sweep.
+        for j in 0..(n + 1) {
+            let below: f64 = if j > 0 { g[j - 1] } else { 0.0 }
+            let above: f64 = if j < n { g[j] } else { 0.0 }
+            var b = cap[j] / dt + below + above
+            var d = cap[j] / dt * t[j]
+            if j == n {
+                b += area * dq
+                d += area * (dq * ts - q)
+            }
+            let c = -above
+            if j > 0 {
+                let w = b + below * c2[j - 1]
+                c2[j] = c / w
+                d2[j] = (d + below * d2[j - 1]) / w
+            } else {
+                c2[j] = c / b
+                d2[j] = d / b
+            }
+        }
+        t[n] = d2[n]
+        var j = n
+        while j > 0 {
+            j -= 1
+            t[j] = d2[j] - c2[j] * t[j + 1]
+        }
+    }
+    vec2(f32(t[n]), f32(t[0]))
+}
+
+/// A source of heat: how hot it is (K), and the energy it lays on a square metre of what it
+/// touches (J/m²).
+pub struct Heating: Copy {
+    pub kelvin: f32,
+    pub energy: f32,
+}
+
+/// How deep a layer of material `m`, at the air's `air` K, the source `h` could bring to the
+/// temperature it changes at (m: it melts, chars or breaks down there): none where the source is
+/// no hotter than that (heat goes only from the hotter to the colder); else the source's energy
+/// over what a cubic metre takes to warm to it, `E / (ρ c (T_change − T_air))`. The most it could
+/// be: none of the heat conducted deeper, and the change itself taking none (its latent heat).
+/// What the compiler compares a material with the strongest source of heat a game has by: a
+/// material none of whose layer it could change, the source cannot melt.
+pub fn changed_depth(m: Material, h: Heating, air: f32) -> f32 {
+    let c = m.heat.changes
+    if !(h.kelvin > c) || !(h.energy > 0.0) {
+        return 0.0
+    }
+    h.energy / (m.density * m.heat.capacity * max(c - air, 1.0))
+}
+
+// ---- tests of cooling --------------------------------------------------------------------------
+
+/// A material for the tests: iron's density, heat capacity and conductivity, and fused silica's.
+const IRONLIKE: Material = Material { name: "iron", density: 7874.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 1811.0, capacity: 449.0, conductivity: 80.0 } }
+const SILICALIKE: Material = Material { name: "fused silica", density: 2201.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 1858.0, capacity: 788.0, conductivity: 1.30 } }
+
+/// `exp(x²) erfc(x)` for `x` ≥ 0: Abramowitz and Stegun's 7.1.26 (within 1.5·10⁻⁷ of erfc), its
+/// `exp(−x²)` left out.
+fn scaled_erfc(x: f32) -> f32 {
+    let t = 1.0 / (1.0 + 0.3275911 * x)
+    t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+}
+
+/// A small ball of iron (2 mm round, its Biot number 0.001) cooling by its light alone into the
+/// dark is one temperature throughout, and that temperature is the closed form's:
+/// `T₀ / (1 + 3 ε σ T₀³ t / (ρ c L))^(1/3)`, `L` its volume over its surface (r/3), within 0.2%.
+@test
+fn a_small_ball_of_iron_cools_as_one_temperature_does() {
+    let r = 0.002
+    let e = 0.8
+    var worst = 0.0
+    var biot = 0.0
+    for i in 1..9 {
+        let age = 2.0 * f32(i)
+        let c = cooled_by(IRONLIKE, e, r, 3, 1500.0, 0.0, age, |_t: f32| 0.0)
+        let want = 1500.0 / pow(1.0 + 3.0 * e * STEFAN * 1500.0 * 1500.0 * 1500.0 * age / (7874.0 * 449.0 * r / 3.0), 1.0 / 3.0)
+        worst = max(worst, abs(c.surface / want - 1.0))
+        worst = max(worst, abs(c.core / want - 1.0))
+        biot = c.biot
+    }
+    std::io::print(f"cooling: a ball of iron 2 mm round, its Biot number {biot}: at most {worst} off the lumped closed form over 16 s")
+    assert(biot < 0.1, f"its Biot number {biot}")
+    assert(worst < 0.002, f"{worst} off the closed form")
+}
+
+/// A thick plate of fused silica whose surface gives its heat to the air at a fixed rate (its Biot
+/// number large) cools at its surface first, as a body too deep to feel its far side does:
+/// `(T_s − T_i) / (T_air − T_i) = 1 − exp(β²) erfc(β)`, `β = h √(α t) / k`, within 0.5% of the
+/// difference, over the first 20 s.
+@test
+fn a_thick_plate_of_silica_cools_at_its_surface_first() {
+    let h = 400.0
+    let alpha = 1.30 / (2201.0 * 788.0)
+    var worst = 0.0
+    var core = 0.0
+    var biot = 0.0
+    for i in 1..11 {
+        let age = 2.0 * f32(i)
+        let c = cooled_by(SILICALIKE, 0.0, 0.08, 1, 1800.0, 300.0, age, |_t: f32| h)
+        let b = h * sqrt(alpha * age) / 1.30
+        let want = 1800.0 + (300.0 - 1800.0) * (1.0 - scaled_erfc(b))
+        worst = max(worst, abs(c.surface - want) / 1500.0)
+        core = c.core
+        biot = c.biot
+    }
+    std::io::print(f"cooling: a plate of silica 16 cm thick, its Biot number {biot}: its surface at most {worst} of the difference off the semi-infinite closed form over 20 s; its middle {core} K")
+    assert(biot > 10.0, f"its Biot number {biot}")
+    assert(worst < 0.005, f"{worst} off the closed form")
+    assert(core > 1799.0, f"its middle {core} K: it is not yet cooling")
+}
+
+/// The air takes about what a lying rod's correlation says from a rod 7 cm round at 2,000 K
+/// (Churchill and Chu: a few W/(m²·K), a few hundredths of its light's 400 or so), and from a
+/// hand-warm rod about what the simplified one for air at room temperature does (1.32 (ΔT/d)^¼).
+@test
+fn the_air_carries_heat_from_a_hot_rod() {
+    let hot = natural_convection(2, 0.074, 2000.0, 290.0)
+    let light = 0.85 * STEFAN * (2000.0 * 2000.0 * 2000.0 * 2000.0 - 290.0 * 290.0 * 290.0 * 290.0) / 1710.0
+    let warm = natural_convection(2, 0.074, 320.0, 290.0)
+    let simple = 1.32 * pow(30.0 / 0.074, 0.25)
+    std::io::print(f"convection: a rod 7.4 cm round at 2000 K {hot} W/(m²·K) (its light {light}); at 320 K {warm}, the simplified {simple}")
+    assert(hot > 3.0 && hot < 20.0, f"{hot} W/(m²·K)")
+    assert(abs(warm / simple - 1.0) < 0.15, f"{warm} against {simple}")
+}
+
+/// A source no hotter than a material changes at changes none of it (heat goes from the hotter
+/// only); a stroke's energy laid on sand fuses a layer of it a millimetre deep, about as thick as
+/// a fulgurite's wall.
+@test
+fn a_source_changes_only_what_it_is_hotter_than() {
+    let sand = Material { name: "dry sand", density: 1560.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 2001.0, capacity: 742.0, conductivity: 0.225 } }
+    let flame = Heating { kelvin: 1400.0, energy: 1.0e9 }
+    assert(changed_depth(sand, flame, 290.0) == 0.0, "a flame does not melt sand")
+    let stroke = Heating { kelvin: 30000.0, energy: 2.3e5 / (2.0 * 3.14159265 * 0.018) }
+    let d = changed_depth(sand, stroke, 290.0)
+    std::io::print(f"heat: a stroke's 2.3e5 J/m round a channel 1.8 cm across fuses at most {d * 1000.0} mm of dry sand")
+    assert(d > 5.0e-4 && d < 2.0e-3, f"{d} m")
 }

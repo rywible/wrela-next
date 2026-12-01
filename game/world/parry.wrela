@@ -10,9 +10,9 @@
 // The bolt and the branch hold their contracts at every moment (`verify_moving_soundness`), not
 // at one, and the contract says how fast each can change.
 
-use kit::materials::SILICA_GLASS
+use kit::materials::{SAND, SILICA_GLASS}
 use engine::matter::fragments::{FRAGMENTS_MOST, Fragment, fragment_size, fragments_of}
-use engine::matter::thermal::{LIGHT_UNIT, chromaticity, luminance, planckian_locus, thermal_light}
+use engine::matter::thermal::{Heating, LIGHT_UNIT, changed_depth, chromaticity, cooled, luminance, planckian_locus, thermal_light}
 use arena::arena_courtyard
 use engine::matter::substance::Substance
 use engine::matter::contact::{Contact, contact}
@@ -355,23 +355,84 @@ pub struct GlassBranch: Copy + GpuData + Eq + StateHash {
     pub sand_reach: vec4,
 }
 
-/// The glass's temperature when the stroke has just fused it (K: silica is worked near 2,000),
-/// the air's, and the time it takes to lose all but a part in e of the difference (s: a rod a
-/// few centimetres through, radiating and in moving air).
-const FUSED_K: f32 = 1950.0
+/// The energy a stroke lays in each metre of its channel (J/m: Krider and others measured 2.3 × 10⁵
+/// in a stroke to the ground, the one measure there is), and the heat it lays on what its
+/// channel touches: its temperature, and that energy over its channel's round (2 × 10⁶ J/m²).
+const STROKE_ENERGY: f32 = 2.3e5
+pub const STROKE_HEAT: Heating = Heating { kelvin: STROKE_K, energy: STROKE_ENERGY / (6.2831853 * BOLT_RADIUS) }
+
+/// The air's temperature (K).
 const AIR_K: f32 = 290.0
-const COOLING: f32 = 0.9
+
+/// The glass's temperature when the stroke has just fused it (K): its sand's melt (quartz's), the
+/// least it was to be glass. The compiler compares the sand with the strongest heat of the game
+/// first (`changed_depth`: the stroke fuses a layer of it about 1 mm deep, as thick as a
+/// fulgurite's wall): a stroke that could fuse none of it leaves no glass, and the parry does not
+/// build.
+const FUSED_K: f32 = fused_kelvin_at_first()
+
+fn fused_kelvin_at_first() -> f32 {
+    let d = changed_depth(SAND, STROKE_HEAT, AIR_K)
+    assert(d > 0.0, f"parry: the stroke ({STROKE_HEAT.kelvin} K, {STROKE_HEAT.energy} J/m²) cannot fuse `{SAND.name}`, so it leaves no glass")
+    SAND.heat.changes
+}
+
+/// The glass's radius (m): its beads' mean (`glass_branch`), what it cools as.
+const BRANCH_RADIUS: f32 = bead_mean()
+
+fn bead_mean() -> f32 {
+    var sum = 0.0
+    for k in 0..JOINTS {
+        sum += bead(k)
+    }
+    sum / f32(JOINTS)
+}
+
+/// The glass's radius at the `k`th joint (m): glass beads along a stroke's path, thicker and
+/// thinner by turns.
+fn bead(k: u32) -> f32 {
+    0.026 + 0.022 * unit(k * 599 + 3)
+}
 
 /// The glass's emissivity in the visible: fulgurite is silica fused round the sand's grains and
 /// the iron it held, dark and rough, and glows as a near-black body (an estimate: molten silicate
 /// glass's is 0.8 to 0.95 through the near infrared).
 const FUSED_EMISSIVITY: f32 = 0.85
 
-/// The glass's temperature `age` s after the stroke fused it (K): Newton's cooling, from 1,950 K
-/// to the air's. Just fused it gives off the orange-white of 1,950 K; it reddens and dims as it
-/// cools, as a body that hot does (`Substance::given_off`).
+/// The glass's temperature at its surface `age` s after the stroke fused it (K): a rod of fused
+/// silica of its radius cooling in still air, by its light and the air (`engine::matter::thermal::
+/// cooled`). Its surface cools ahead of its middle (its Biot number about 6): 2,001 K just fused,
+/// orange-white; about 1,570 K as it breaks, orange; its middle still at 2,001. (Its pieces, cut
+/// as it breaks, keep that heat: they are kinds of the store, their glow in their samples.)
 fn fused_kelvin(age: f32) -> f32 {
-    AIR_K + (FUSED_K - AIR_K) * exp(-max(age, 0.0) / COOLING)
+    cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS, 2, FUSED_K, AIR_K, age).surface
+}
+
+/// The branch cools as a rod of fused silica of its radius does (`cooled`): its surface ahead of
+/// its middle (its Biot number over 0.1, so one temperature for it would not hold), hotter each
+/// moment than the next, glowing (over 1,000 K) as it breaks, its middle near what it was fused at.
+/// And the stroke fuses a layer of the sand about a millimetre deep (`changed_depth`), and of each
+/// material of the kit the depth it could change is said.
+@test
+fn the_glass_cools_as_fused_silica_of_its_size() {
+    let at_break = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS, 2, FUSED_K, AIR_K, PARRY_BREAK - PARRY_HIT)
+    std::io::print(f"parry: the glass, {BRANCH_RADIUS} m round, fused at {FUSED_K} K: its Biot number {at_break.biot}; at its break ({PARRY_BREAK - PARRY_HIT} s) its surface {at_break.surface} K, its middle {at_break.core} K")
+    assert(at_break.biot > 0.1, f"its Biot number {at_break.biot}")
+    assert(at_break.surface > 1000.0 && at_break.surface < FUSED_K - 100.0, f"its surface {at_break.surface} K at its break")
+    assert(at_break.core > FUSED_K - 50.0, f"its middle {at_break.core} K")
+    var last = FUSED_K + 1.0
+    for i in 0..24 {
+        let k = fused_kelvin(0.1 * f32(i))
+        assert(k < last, f"at {0.1 * f32(i)} s the glass is {k} K, not cooler than {last}")
+        last = k
+    }
+    let d = changed_depth(SAND, STROKE_HEAT, AIR_K)
+    std::io::print(f"parry: the stroke fuses {d * 1000.0} mm of the sand")
+    assert(d > 5.0e-4 && d < 2.0e-3, f"the stroke fuses {d} m of the sand")
+    for i in 0..20 {
+        let m = kit::materials::ALL[i]
+        std::io::print(f"parry: the stroke could change {changed_depth(m, STROKE_HEAT, AIR_K) * 1000.0} mm of {m.name} at the most")
+    }
 }
 
 /// The glass's light is a hot surface's as it cools: its colour on the Planckian locus
@@ -401,15 +462,18 @@ fn the_glass_glows_as_a_body_of_its_temperature() {
 }
 
 /// The branch a bolt leaves: the bolt's path as it is at `PARRY_HIT`, the moment its leader met
-/// the sand, kept to the sand's region at that moment,, `age` s after it (`whole` of it
+/// the sand, kept to the sand's region at that moment, `age` s after it (`whole` of it
 /// there: 1, or 0 once it has broken).
 pub fn glass_branch(age: f32, whole: f32) -> GlassBranch {
+    glass_branch_at(fused_kelvin(age), whole)
+}
+
+/// The branch as `glass_branch`, its glass at `kelvin` at its surface.
+pub fn glass_branch_at(kelvin: f32, whole: f32) -> GlassBranch {
     let w = clamp(whole, 0.0, 1.0)
     var joints = [vec4(VEIL_AT, 0.0); 7]
     for k in 0..JOINTS {
-        // Glass beads along a stroke's path: thicker and thinner by turns.
-        let bead = 0.026 + 0.022 * unit(k * 599 + 3)
-        joints[k] = vec4(joint(k, PARRY_HIT), bead * w)
+        joints[k] = vec4(joint(k, PARRY_HIT), bead(k) * w)
     }
     // Two forks, from the joints either side of the middle, out into the sand and thinning.
     var spurs = [vec4(VEIL_AT, 0.0); 4]
@@ -426,7 +490,8 @@ pub fn glass_branch(age: f32, whole: f32) -> GlassBranch {
     GlassBranch {
         joints,
         spurs,
-        heat: vec4(fused_kelvin(age), 0.0, 0.0, w),
+        // (Gone, no glass glows: a path of no width gives no light.)
+        heat: vec4(if w > 0.0 { kelvin } else { 0.0 }, 0.0, 0.0, w),
         sand_at: vec4(sand.centre, 0.0),
         sand_reach: vec4(sand.reach, 0.0),
     }
@@ -698,7 +763,8 @@ fn parry_field_contracts_are_sound() {
     assert(thrown.rate < 1.0e12, "the sand's rate has no bound")
     // At every moment: the bolt for half a second of its strike, the branch as it cools.
     let struck = verify_moving_soundness(|t: f32| bolt(time: t, struck: 1.0), from: 0.0, to: 0.5, label: "bolt")
-    let cooled = verify_moving_soundness(|t: f32| glass_branch(age: t, whole: 1.0), from: 0.0, to: 2.0, label: "glass_branch")
+    // (Its temperature from just fused to past its break: `fused_kelvin`'s span, in a line.)
+    let cooled = verify_moving_soundness(|t: f32| glass_branch_at(kelvin: FUSED_K - 200.0 * t, whole: 1.0), from: 0.0, to: 2.0, label: "glass_branch")
     // The branch is still: only its light changes.
     assert(cooled.rate < 1.0e-3, f"the branch's shape changes at {cooled.rate} m a second")
     assert(struck.rate < 1.0e12, "the bolt's rate has no bound")
