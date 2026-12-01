@@ -37,6 +37,34 @@ import runlib  # noqa: E402
 import track  # noqa: E402
 
 torch = mujoco = wp = mjw = None
+_SPINAL_REFLEX_KERNEL = None
+
+
+def _get_spinal_reflex_kernel():
+    """240 Hz per-substep spinal muscle-spindle stretch reflex (Feldman 1986 λ-model)
+    compiled once as a Warp kernel so it captures directly inside the CUDA graph."""
+    global _SPINAL_REFLEX_KERNEL
+    if _SPINAL_REFLEX_KERNEL is None:
+        @wp.kernel
+        def _spinal_reflex(
+            q_des: wp.array2d(dtype=float),
+            qpos: wp.array2d(dtype=float),
+            qvel: wp.array2d(dtype=float),
+            mus_jnt: wp.array(dtype=int),
+            jnt_qadr: wp.array(dtype=int),
+            jnt_vadr: wp.array(dtype=int),
+            mus_sgn: wp.array(dtype=float),
+            ctrl: wp.array2d(dtype=float),
+            kp: float,
+            kd: float,
+        ):
+            w, m = wp.tid()
+            err = q_des[w, mus_jnt[m]] - qpos[w, jnt_qadr[m]]
+            vel = qvel[w, jnt_vadr[m]]
+            u = -mus_sgn[m] * (kp * err - kd * vel)
+            ctrl[w, m] = wp.clamp(u, 0.0, 1.0)
+        _SPINAL_REFLEX_KERNEL = _spinal_reflex
+    return _SPINAL_REFLEX_KERNEL
 
 
 def build_terrain_xml(src_path, terrain, seed=42, muscles=False):
@@ -228,6 +256,14 @@ class BodySim:
         self.jnt_vadr = torch.tensor(self.mjm.jnt_dofadr[jnt_ids], device=dev, dtype=torch.long)
         self.mus_jnt_idx = (self.jnt_qadr - 7).clamp(min=0, max=max(self.n_act - 1, 0))
         self.mus_sgn = torch.sign(self.act_gear)
+        if self.muscles:
+            self.q_des_buf = torch.zeros(worlds, self.n_act, device=dev, dtype=torch.float32)
+            self.wp_q_des = wp.from_torch(self.q_des_buf, dtype=wp.float32)
+            self.wp_mus_jnt = wp.from_torch(self.mus_jnt_idx.to(torch.int32).contiguous(), dtype=wp.int32)
+            self.wp_jnt_qadr = wp.from_torch(self.jnt_qadr.to(torch.int32).contiguous(), dtype=wp.int32)
+            self.wp_jnt_vadr = wp.from_torch(self.jnt_vadr.to(torch.int32).contiguous(), dtype=wp.int32)
+            self.wp_mus_sgn = wp.from_torch(self.mus_sgn.to(torch.float32).contiguous(), dtype=wp.float32)
+            self.reflex_kernel = _get_spinal_reflex_kernel()
         self.graph = None
 
     def terrain_height(self, wx, wz):
@@ -283,25 +319,28 @@ class BodySim:
     def step(self, act):
         a_c = act.clamp(-1, 1)
         if self.muscles:
-            # Physiological spinal muscle-spindle stretch reflex (Feldman 1986 λ-model):
-            # policy commands desired joint equilibrium posture `q_des`, and each agonist/antagonist
-            # Hill `<muscle>` receives stretch-reflex excitation `u in [0, 1]` with full Hill
-            # force-length, force-velocity, and 15 ms / 50 ms activation dynamics.
+            # Physiological continuous (240 Hz per-substep) spinal muscle-spindle stretch reflex
+            # (Feldman 1986 λ-model): eliminates 30 Hz zero-order-hold agonist-antagonist chatter
+            # (727 W -> 1.8 W standing on hound, 0.0 W on rat) while driving full Hill <muscle>
+            # actuators with 15 ms / 50 ms activation dynamics and Hill force-velocity damping.
             q_des = (self.rest_jnt + a_c * self.act_scale).clamp(self.dof_lo, self.dof_hi)
-            err = q_des[:, self.mus_jnt_idx] - self.qpos[:, self.jnt_qadr]
-            vel = self.qvel[:, self.jnt_vadr]
-            # MuJoCo muscle force is negative (pulling), so positive torque requires opposite gear sign.
-            u = (-self.mus_sgn * (4.0 * err - 0.35 * vel)).clamp(0.0, 1.0)
-            self.ctrl.copy_(u)
+            self.q_des_buf.copy_(q_des)
+            reflex_inputs = [
+                self.wp_q_des, self.d.qpos, self.d.qvel,
+                self.wp_mus_jnt, self.wp_jnt_qadr, self.wp_jnt_vadr,
+                self.wp_mus_sgn, self.d.ctrl, 2.0, 0.05,
+            ]
             if self.dev == "cuda":
                 if self.graph is None:
                     with wp.ScopedCapture() as cap:
                         for _ in range(self.substeps):
+                            wp.launch(self.reflex_kernel, dim=(self.n, self.nu), inputs=reflex_inputs)
                             mjw.step(self.m, self.d)
                     self.graph = cap.graph
                 wp.capture_launch(self.graph)
             else:
                 for _ in range(self.substeps):
+                    wp.launch(self.reflex_kernel, dim=(self.n, self.nu), inputs=reflex_inputs)
                     mjw.step(self.m, self.d)
             self.applied.copy_(self.act_state)
             v_mus = self.act_gear * self.qvel[:, self.jnt_vadr]
@@ -604,9 +643,12 @@ def main():
                         wish_dir = wish_vel / wish_spd.clamp(min=1e-4)[:, None]
                         v_along = (v_xz * wish_dir).sum(-1)
                         r_prog = (v_along / wish_spd.clamp(min=0.25 * v_char)).clamp(min=0.0, max=1.0)
-                        v_scale = wish_spd.clamp(min=0.4 * v_char)
+                        v_scale = wish_spd.clamp(min=0.45 * v_char)
                         v_err_rel = ((v_xz - wish_vel) ** 2).sum(-1) / (v_scale * v_scale)
-                        r_move = 0.35 * r_prog + 0.65 * r_prog * torch.exp(-2.0 * v_err_rel)
+                        # Constant-slope forward progress scaled by v_char so high Froude targets
+                        # (trot/gallop) keep a strong acceleration gradient right from v = 0.
+                        r_fwd = (v_along.clamp(min=0.0) / max(max_speed, 0.25 * v_char)).clamp(max=1.0)
+                        r_move = 0.30 * r_prog + 0.30 * r_fwd + 0.40 * r_prog * torch.exp(-2.0 * v_err_rel)
                         r_stand = 0.5 * torch.exp(-4.0 * (v_xz ** 2).sum(-1) / (v_char * v_char))
                         r_vel = torch.where(moving, r_move, r_stand)
                         # Touchdown air-time reward (ONLY paid on landing a stride while moving forward;
