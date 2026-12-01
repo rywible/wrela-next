@@ -1,0 +1,236 @@
+// Hill-type muscle model for bodies (docs/plans/bodies-and-movement.md, section 10c step 1):
+// each muscle declares its anatomical attachments on segments, its physiological cross-sectional
+// area (`pcsa`, m²), optimal fiber length (`l_opt`), tendon slack length (`l_slack`), maximum
+// shortening speed (`v_max`), and neural excitation-activation delay (`nerve_delay_ms`).
+//
+// References (docs/citations.md):
+// - A. V. Hill, "The heat of shortening and the dynamic constants of muscle" (1938)
+// - F. E. Zajac, "Muscle and tendon: properties, models, scaling..." (1989)
+// - D. G. Thelen, "Adjustment of muscle mechanics model parameters..." (2003)
+// - B. R. Umberger, K. G. M. Gerritsen and P. E. Martin, "A model of human muscle energy
+//   expenditure" (*Comput. Methods Biomech. Biomed. Eng.* 6(2), 2003)
+
+use body::body::{Body, Pose}
+use body::joint::{Frame, Kind}
+use body::strength::MUSCLE_STRESS
+
+/// An attachment point on segment `segment` at `local` (m) in that segment's frame.
+pub struct Attachment: Copy + Eq {
+    pub segment: u32,
+    pub local: vec3,
+}
+
+/// A skeletal muscle spanning one or more joints via `origin -> (optional via) -> insertion`.
+pub struct Muscle: Copy + Eq {
+    pub origin: Attachment,
+    pub via: Attachment,
+    pub has_via: bool,
+    pub insertion: Attachment,
+    /// Physiological cross-sectional area (m²); greatest isometric force `f_max = pcsa * MUSCLE_STRESS`.
+    pub pcsa: f32,
+    /// Optimal fiber length (m).
+    pub l_opt: f32,
+    /// Tendon slack length (m).
+    pub l_slack: f32,
+    /// Maximum shortening velocity in optimal fiber lengths per second (typically 10.0).
+    pub v_max: f32,
+    /// Neural excitation-activation time constant (ms; typically 30.0 ms).
+    pub nerve_delay_ms: f32,
+}
+
+impl Muscle {
+    /// Maximum isometric force (N) from cross-section and published muscle stress (`MUSCLE_STRESS`).
+    pub fn f_max(self) -> f32 {
+        self.pcsa * MUSCLE_STRESS
+    }
+
+    /// World-space path length (m) of the muscle-tendon unit in `pose`.
+    pub fn path_length<const S: u32, const D: u32>(self, b: Body<S>, pose: Pose<D>) -> f32 {
+        let at = b.places(pose)
+        let p0 = at[self.origin.segment].apply(self.origin.local)
+        let p2 = at[self.insertion.segment].apply(self.insertion.local)
+        if self.has_via {
+            let p1 = at[self.via.segment].apply(self.via.local)
+            length(p1 - p0) + length(p2 - p1)
+        } else {
+            length(p2 - p0)
+        }
+    }
+
+    /// Updates neural activation `a` toward neural excitation `u` over timestep `dt` (s) using
+    /// first-order activation dynamics with time constant `nerve_delay_ms`.
+    pub fn step_activation(self, a: f32, u: f32, dt: f32) -> f32 {
+        let tau = max(self.nerve_delay_ms * 0.001, 1.0e-4)
+        let k = 1.0 - exp(-dt / tau)
+        clamp(a + k * (clamp(u, 0.0, 1.0) - a), 0.0, 1.0)
+    }
+
+    /// Total Hill-type muscle force (N) at activation `act` in [0, 1], normalized fiber length
+    /// `l_norm = l_fiber / l_opt`, and normalized shortening speed `v_norm = -dl_fiber/dt / (v_max * l_opt)`
+    /// (positive when shortening, negative when lengthening).
+    pub fn force(self, act: f32, l_norm: f32, v_norm: f32) -> f32 {
+        let fl = force_length_active(l_norm)
+        let fv = force_velocity(v_norm)
+        let fp = force_length_passive(l_norm)
+        self.f_max() * (clamp(act, 0.0, 1.0) * fl * fv + fp)
+    }
+
+    /// Instantaneous metabolic power (W) after Umberger et al. (2003): basal/activation heat +
+    /// shortening heat + mechanical work rate.
+    pub fn metabolic_power(self, act: f32, l_norm: f32, v_norm: f32) -> f32 {
+        let f_m = self.f_max()
+        let v_short = v_norm * self.v_max * self.l_opt
+        // Activation & maintenance heat (~0.06 * f_max * v_max_m/s scaled by activation).
+        let h_act = 0.06 * f_m * self.v_max * self.l_opt * clamp(act, 0.0, 1.0)
+        // Shortening heat (Hill alpha ≈ 0.25 * f_max * max(v_short, 0)).
+        let h_short = 0.25 * f_m * clamp(act, 0.0, 1.0) * max(v_short, 0.0)
+        // Positive mechanical power.
+        let w_mech = max(self.force(act, l_norm, v_norm) * v_short, 0.0)
+        h_act + h_short + w_mech
+    }
+}
+
+/// Active Hill-type force-length relation (Thelen 2003 Gaussian, peaking at `l_norm = 1.0`).
+pub fn force_length_active(l_norm: f32) -> f32 {
+    let d = (l_norm - 1.0) / 0.45
+    exp(-d * d)
+}
+
+/// Passive parallel-elastic force-length relation (Thelen 2003 exponential for `l_norm > 1.0`).
+pub fn force_length_passive(l_norm: f32) -> f32 {
+    if l_norm <= 1.0 {
+        return 0.0
+    }
+    let e = min((l_norm - 1.0) / 0.6, 2.0)
+    (exp(4.0 * e) - 1.0) / (exp(4.0) - 1.0)
+}
+
+/// Hill (1938) force-velocity relation (`v_norm > 0` shortening, `v_norm < 0` eccentric lengthening).
+pub fn force_velocity(v_norm: f32) -> f32 {
+    let a = 0.25
+    if v_norm >= 0.0 {
+        if v_norm >= 1.0 {
+            return 0.0
+        }
+        (1.0 - v_norm) / (1.0 + v_norm / a)
+    } else {
+        let vn = max(v_norm, -1.0)
+        let f_ecc = 1.5
+        (1.0 - f_ecc * vn * (2.0 + 2.0 / a)) / (1.0 - vn * (2.0 + 2.0 / a))
+    }
+}
+
+/// Virtual-work moment arm (m) of muscle `m` about DOF `dof` of segment `seg`: `-d(path_length)/dq`,
+/// computed by central finite difference (`eps = 1e-4`).
+pub fn moment_arm_derivative<const S: u32, const D: u32>(
+    b: Body<S>,
+    pose: Pose<D>,
+    m: Muscle,
+    seg: u32,
+    dof: u32,
+) -> f32 {
+    let idx = b.first[seg] + dof
+    let eps = 1.0e-4
+    var p_plus = pose
+    var p_minus = pose
+    p_plus.q[idx] += eps
+    p_minus.q[idx] -= eps
+    -(m.path_length(b, p_plus) - m.path_length(b, p_minus)) / (2.0 * eps)
+}
+
+/// Geometric moment arm (m) of a muscle spanning joint `seg` (about local axis `axis_local`,
+/// e.g. `vec3(1, 0, 0)` for a hinge) computed directly from `dot(axis, cross(r_distal - r_joint, u_pull))`.
+pub fn moment_arm_geometric<const S: u32, const D: u32>(
+    b: Body<S>,
+    pose: Pose<D>,
+    m: Muscle,
+    seg: u32,
+    axis_local: vec3,
+) -> f32 {
+    let at: [Frame; S] = b.places(pose)
+    let j = b.segments[seg].joint
+    let joint_pos = at[seg].t
+    let axis = at[j.parent].q.mul(j.at.q).rotate(axis_local)
+    let p_orig = at[m.origin.segment].apply(m.origin.local)
+    let p_ins = at[m.insertion.segment].apply(m.insertion.local)
+    // Determine the distal segment point (the end on or below `seg`) and pull direction toward proximal.
+    let (r_dist, pull_to) = if m.has_via {
+        let p_via = at[m.via.segment].apply(m.via.local)
+        if b.above(seg, m.insertion.segment) && !b.above(seg, m.via.segment) {
+            (p_ins, p_via)
+        } else {
+            (p_via, p_orig)
+        }
+    } else if b.above(seg, m.insertion.segment) {
+        (p_ins, p_orig)
+    } else {
+        (p_orig, p_ins)
+    }
+    let dir = normalize(pull_to - r_dist)
+    dot(axis, cross(r_dist - joint_pos, dir))
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+use body::body::{Segment, body}
+use body::joint::{Joint, NONE}
+use body::strength::{AGONIST_PCSA_SHARE, LEVER_FLEX, torque_from_radius}
+use std::math::PI
+use std::quat::Quat
+
+@test
+fn moment_arm_agrees_with_length_derivative() {
+    // Two-segment hinge limb (e.g. upper arm + forearm, 0.30 m each) with a flexor muscle.
+    let root_j = Joint {
+        kind: Kind::Fixed,
+        parent: NONE,
+        at: Frame::identity(),
+        lo: vec3(0.0),
+        hi: vec3(0.0),
+        strength: vec3(0.0),
+    }
+    let elbow_j = Joint {
+        kind: Kind::Hinge,
+        parent: 0,
+        at: Frame { q: Quat::identity(), t: vec3(0.0, 0.30, 0.0) },
+        lo: vec3(-0.1, 0.0, 0.0),
+        hi: vec3(2.4, 0.0, 0.0),
+        strength: vec3(60.0, 0.0, 0.0),
+    }
+    let limb = body(
+        [
+            Segment { joint: root_j, tip: vec3(0.0, 0.30, 0.0) },
+            Segment { joint: elbow_j, tip: vec3(0.0, 0.28, 0.0) },
+        ],
+    )
+    let biceps = Muscle {
+        origin: Attachment { segment: 0, local: vec3(0.0, 0.05, 0.03) },
+        via: Attachment { segment: 0, local: vec3(0.0) },
+        has_via: false,
+        insertion: Attachment { segment: 1, local: vec3(0.0, 0.06, 0.025) },
+        pcsa: AGONIST_PCSA_SHARE * PI * 0.05 * 0.05,
+        l_opt: 0.22,
+        l_slack: 0.10,
+        v_max: 10.0,
+        nerve_delay_ms: 30.0,
+    }
+    for i in 0..8 {
+        var pose: Pose<1> = limb.rest()
+        pose.q[0] = 0.2 + 0.25 * f32(i)
+        let r_deriv = moment_arm_derivative(limb, pose, biceps, seg: 1, dof: 0)
+        let r_geom = moment_arm_geometric(limb, pose, biceps, 1, vec3(1.0, 0.0, 0.0))
+        assert(
+            abs(r_deriv - r_geom) < 1.0e-3,
+            f"angle {pose.q[0]}: deriv {r_deriv} m vs geom {r_geom} m",
+        )
+    }
+    // Peak isometric torque with moment arm `LEVER_FLEX * r` agrees with cross-section strength.
+    let r = 0.05
+    let peak_tq = biceps.f_max() * (LEVER_FLEX * r)
+    let want_tq = torque_from_radius(r).x
+    assert(abs(peak_tq / want_tq - 1.0) < 1.0e-4, f"peak_tq {peak_tq} vs {want_tq}")
+    // Hill curves and metabolic power sanity.
+    assert(abs(force_length_active(1.0) - 1.0) < 1.0e-6)
+    assert(force_velocity(0.0) == 1.0 && force_velocity(0.5) < 0.5 && force_velocity(-0.5) > 1.2)
+    assert(biceps.metabolic_power(act: 0.5, l_norm: 1.0, v_norm: 0.2) > 0.0)
+}

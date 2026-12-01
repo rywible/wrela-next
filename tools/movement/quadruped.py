@@ -1,0 +1,526 @@
+"""Capture-free energy-per-metre locomotion & non-flat terrain training (docs/plans/bodies-and-movement.md,
+phase 6 steps 3–8).
+
+General across ANY body declared with `engine::body` and exported to MuJoCo XML (anatomical hound,
+rat/bird validation body, or human on slopes/steps/rough ground). Zero per-body terms in the
+objective:
+- Velocity & heading tracking across a full speed range parameterized by Froude number
+  `Fr = v² / (g * h_leg)` up to `--max-froude` (default 2.2: spans walk Fr < 0.5, trot 0.5–1.5,
+  gallop >= 1.5; Alexander & Jayes 1983).
+- Energy per metre (Cost of Transport): mechanical work `|tau * qdot|` + isometric maintenance
+  `c_iso * |tau|`, encouraging natural low-energy gaits and spontaneous gait transitions.
+- Muscle activation lag (30 ms), action-rate smoothness, and anatomical range limits.
+- Optional non-flat terrain (`--terrain flat|slopes|steps|rough`): tilted gravity slopes + MuJoCo
+  procedural heightfield (`<hfield>`).
+
+Evaluates across a Froude speed sweep at the end, reporting duty factor, mechanical COT, speed
+tracking error, and fall rate per speed, and writes `played.bin` (`WFLT`) for `tools/movement/judge`,
+`tools/movement/film`, and `tools/movement/solve.py`.
+"""
+
+import argparse
+import io
+import json
+import math
+import os
+import struct
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+import zlib
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import runlib  # noqa: E402
+import track  # noqa: E402
+
+torch = mujoco = wp = mjw = None
+
+
+def build_terrain_xml(src_path, terrain, seed=42):
+    """Returns path to an XML with procedural terrain (`flat`, `slopes`, `steps`, `rough`).
+    For `flat` or `slopes` (tilted gravity), returns `src_path` directly."""
+    if terrain in ("flat", "slopes"):
+        return src_path, None
+    # Build a 64x64 procedural heightfield (24 m x 24 m) in a temporary XML copy.
+    rng = np.random.default_rng(seed)
+    n = 64
+    xs = np.linspace(-12.0, 12.0, n)
+    zs = np.linspace(-12.0, 12.0, n)
+    X, Z = np.meshgrid(xs, zs)
+    if terrain == "steps":
+        # Gentle stairs along +z (12 cm rise, 0.45 m tread, flat start pad around origin).
+        dist = np.maximum(np.abs(Z) - 1.5, 0.0)
+        H = np.floor(dist / 0.45) * 0.12
+        H = np.minimum(H, 0.96)
+    else:
+        # Smooth multi-frequency undulating rough ground (max amplitude ~0.18 m, flat start pad).
+        r2 = np.clip((X * X + Z * Z - 1.0) / 4.0, 0.0, 1.0)
+        H = r2 * (
+            0.09 * np.sin(0.65 * X + 0.3) * np.cos(0.55 * Z - 0.2)
+            + 0.05 * np.sin(1.4 * X - 1.1 * Z)
+            + 0.025 * rng.normal(size=(n, n))
+        )
+        # Light box smooth on the noise component so gradients stay physical.
+        H = 0.5 * H + 0.125 * (np.roll(H, 1, 0) + np.roll(H, -1, 0) + np.roll(H, 1, 1) + np.roll(H, -1, 1))
+        H = np.maximum(H - H.min(), 0.0)
+    h_max = max(float(H.max()), 1e-3)
+    H_norm = (H / h_max).astype(np.float32)
+
+    tree = ET.parse(src_path)
+    root = tree.getroot()
+    asset = root.find("asset")
+    if asset is None:
+        asset = ET.SubElement(root, "asset")
+    # Write binary MuJoCo hfield file (nrow int32, ncol int32, float32 data).
+    hf_file = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
+    hf_file.write(struct.pack("<ii", n, n))
+    hf_file.write(H_norm.tobytes())
+    hf_file.close()
+    ET.SubElement(asset, "hfield", {
+        "name": "terrain_hf",
+        "file": hf_file.name,
+        "size": f"12.0 12.0 {h_max:.4f} 0.1",
+    })
+    wb = root.find("worldbody")
+    for g in list(wb.findall("geom")):
+        if g.attrib.get("name") == "floor":
+            g.attrib["type"] = "hfield"
+            g.attrib["hfield"] = "terrain_hf"
+            g.attrib.pop("size", None)
+            g.attrib["pos"] = "0 0 0"
+            # MuJoCo hfield elevation is along local +z; rotate -90 deg about x so elevation is +y!
+            g.attrib["quat"] = "0.7071068 -0.7071068 0 0"
+            g.attrib.pop("zaxis", None)
+    xml_file = tempfile.NamedTemporaryFile(suffix=f"_{terrain}.xml", delete=False)
+    xml_file.close()
+    tree.write(xml_file.name)
+    return xml_file.name, (xml_file.name, hf_file.name)
+
+
+class BodySim:
+    """Capture-free batched MuJoCo Warp simulator for any exported body declaration."""
+
+    def __init__(self, xml_path, worlds, dev, substeps, gen, rate=30.0, activation_ms=30.0):
+        self.mjm = mujoco.MjModel.from_xml_path(xml_path)
+        mjd = mujoco.MjData(self.mjm)
+        mujoco.mj_forward(self.mjm, mjd)
+        self.rest_qpos = torch.tensor(mjd.qpos, device=dev, dtype=torch.float32)
+        self.root_h = float(mjd.qpos[1])
+        self.total_mass = float(self.mjm.body_mass[1:].sum())
+        nconmax = max(64, 2 * self.mjm.ngeom)
+        njmax = 4 * nconmax + self.mjm.njnt
+        self.m = mjw.put_model(self.mjm)
+        self.d = mjw.put_data(self.mjm, mjd, nworld=worlds, nconmax=nconmax, njmax=njmax,
+                              njmax_nnz=njmax * self.mjm.nv)
+        self.n, self.dev, self.gen = worlds, dev, gen
+        self.rate = rate
+        self.substeps = substeps or max(1, int(round(1.0 / (rate * self.mjm.opt.timestep))))
+        self.activation_ms = activation_ms
+        self.qpos = wp.to_torch(self.d.qpos)
+        self.qvel = wp.to_torch(self.d.qvel)
+        self.ctrl = wp.to_torch(self.d.ctrl)
+        self.xpos = wp.to_torch(self.d.xpos)
+        self.xquat = wp.to_torch(self.d.xquat)
+        self.geom_xpos = wp.to_torch(self.d.geom_xpos)
+        self.warm = wp.to_torch(self.d.qacc_warmstart)
+        self.nq, self.nv, self.nu = self.mjm.nq, self.mjm.nv, self.mjm.nu
+        self.active = torch.tensor(
+            [b for b in range(1, self.mjm.nbody) if self.mjm.body_jntnum[b] > 0],
+            device=dev, dtype=torch.long,
+        )
+        # Joint limits & strengths for actuators.
+        jnt_ids = self.mjm.actuator_trnid[:, 0]
+        self.jnt_lo = torch.tensor(self.mjm.jnt_range[jnt_ids, 0], device=dev, dtype=torch.float32)
+        self.jnt_hi = torch.tensor(self.mjm.jnt_range[jnt_ids, 1], device=dev, dtype=torch.float32)
+        self.mid = 0.5 * (self.jnt_lo + self.jnt_hi)
+        self.half = 0.5 * (self.jnt_hi - self.jnt_lo)
+        # Center actions around rest_qpos (0) so a zero-initialized policy stands upright on all
+        # limbs at step 0 instead of collapsing to asymmetric joint-range midpoints!
+        self.rest_jnt = self.rest_qpos[7:].clone()
+        self.act_scale = torch.maximum((self.jnt_hi - self.rest_jnt).abs(), (self.rest_jnt - self.jnt_lo).abs()).clamp(min=1e-3)
+        self.kp = torch.tensor(self.mjm.actuator_gainprm[:, 0], device=dev, dtype=torch.float32)
+        self.kv = torch.tensor(-self.mjm.actuator_biasprm[:, 2], device=dev, dtype=torch.float32)
+        self.fmax = torch.tensor(self.mjm.actuator_forcerange[:, 1], device=dev, dtype=torch.float32)
+        # Identify terminal foot/paw bodies (lowest resting bodies within 6 cm of y = 0).
+        ys = np.array([mjd.xpos[b, 1] for b in range(1, self.mjm.nbody)])
+        self.feet = torch.tensor(
+            [b for b in range(1, self.mjm.nbody) if mjd.xpos[b, 1] < 0.08 and self.mjm.body_jntnum[b] > 0],
+            device=dev, dtype=torch.long,
+        )
+        if self.feet.numel() == 0:
+            low_idx = np.argsort(ys)[:4] + 1
+            self.feet = torch.tensor(low_idx, device=dev, dtype=torch.long)
+        # Effective leg length for Froude number: root height above lowest contact.
+        self.leg_len = max(self.root_h, 0.05)
+        self.applied = torch.zeros(worlds, self.nu, device=dev)
+        self.last_act = torch.zeros(worlds, self.nu, device=dev)
+        child, parent, frame, lo, hi = [], [], [], [], []
+        for i in range(self.mjm.nnumeric):
+            name = self.mjm.numeric(i).name
+            if name.startswith("ball_s"):
+                b = self.mjm.body(f"s{name[6:]}").id
+                data = self.mjm.numeric(i).data
+                child.append(b)
+                parent.append(int(self.mjm.body_parentid[b]))
+                frame.append(self.mjm.body_quat[b].tolist())
+                lo.append(data[:3].tolist())
+                hi.append(data[3:6].tolist())
+        self.ball_child = torch.tensor(child, device=dev, dtype=torch.long)
+        self.ball_parent = torch.tensor(parent, device=dev, dtype=torch.long)
+        self.ball_frame = torch.tensor(frame, device=dev, dtype=torch.float32).reshape(-1, 4)
+        self.ball_lo = torch.tensor(lo, device=dev, dtype=torch.float32).reshape(-1, 3)
+        self.ball_hi = torch.tensor(hi, device=dev, dtype=torch.float32).reshape(-1, 3)
+        self.balls = len(child) > 0
+        self.jnt_qadr = torch.tensor(self.mjm.jnt_qposadr[jnt_ids], device=dev, dtype=torch.long)
+        self.jnt_vadr = torch.tensor(self.mjm.jnt_dofadr[jnt_ids], device=dev, dtype=torch.long)
+        self.graph = None
+
+    def set_gravity(self, g):
+        self.m.opt.gravity = wp.from_torch(g.contiguous().float(), dtype=wp.vec3)
+
+    def reset(self, which, noise=0.05):
+        idx = which.nonzero().flatten()
+        k = idx.numel()
+        if k == 0:
+            return
+        q = self.rest_qpos[None].expand(k, -1).clone()
+        if noise > 0.0:
+            q[:, 7:] = (q[:, 7:] + noise * (2.0 * torch.rand(k, self.nq - 7, device=self.dev, generator=self.gen) - 1.0) * self.half).clamp(self.jnt_lo, self.jnt_hi)
+            # Random initial heading yaw.
+            yaw = torch.rand(k, device=self.dev, generator=self.gen) * 2.0 * math.pi
+            dq = torch.stack([torch.cos(0.5 * yaw), torch.zeros_like(yaw), torch.sin(0.5 * yaw), torch.zeros_like(yaw)], -1)
+            q[:, 3:7] = track.quat_mul(dq, q[:, 3:7])
+        self.qpos[idx] = q
+        self.qvel[idx] = 0.0
+        self.warm[idx] = 0.0
+        self.applied[idx] = ((q[:, 7:] - self.rest_jnt) / self.act_scale).clamp(-1, 1)
+        self.last_act[idx] = self.applied[idx]
+        mjw.kinematics(self.m, self.d)
+
+    def step(self, act):
+        a_c = act.clamp(-1, 1)
+        if self.activation_ms > 0.0:
+            k = 1.0 - math.exp(-1000.0 / (self.rate * self.activation_ms))
+            self.applied = self.applied + k * (a_c - self.applied)
+        else:
+            self.applied = a_c
+        target = (self.rest_jnt + self.applied * self.act_scale).clamp(self.jnt_lo, self.jnt_hi)
+        self.ctrl.copy_(target)
+        if self.dev == "cuda":
+            if self.graph is None:
+                with wp.ScopedCapture() as cap:
+                    for _ in range(self.substeps):
+                        mjw.step(self.m, self.d)
+                self.graph = cap.graph
+            wp.capture_launch(self.graph)
+        else:
+            for _ in range(self.substeps):
+                mjw.step(self.m, self.d)
+        # Approximate actuator torque/force for energy-per-metre (COT) calculation.
+        q_cur = self.qpos[:, self.jnt_qadr]
+        qd_cur = self.qvel[:, self.jnt_vadr]
+        tau = (self.kp * (target - q_cur) - self.kv * qd_cur).clamp(-self.fmax, self.fmax)
+        # Instantaneous power (W): mechanical |tau * qdot| + isometric maintenance heat.
+        power = (tau * qd_cur).abs().sum(-1) + 0.05 * tau.abs().sum(-1)
+        return power
+
+
+def observe(sim, wish_vel, wish_yaw_vec):
+    """Body-agnostic proprioception + velocity/heading goal in the root's heading frame."""
+    T = track
+    hq = T.quat_conj(T.heading(sim.xquat[:, 1]))
+    ex = torch.tensor([1.0, 0.0, 0.0], device=sim.dev).expand(sim.n, 3)
+    ey = torch.tensor([0.0, 1.0, 0.0], device=sim.dev).expand(sim.n, 3)
+    local = T.quat_mul(hq, sim.xquat[:, 1])
+    w3 = torch.zeros(sim.n, 3, device=sim.dev)
+    w3[:, 0], w3[:, 2] = wish_vel[:, 0], wish_vel[:, 1]
+    wish_local = T.quat_rotate(hq, w3)[:, [0, 2]]
+    face_local = T.quat_rotate(hq, wish_yaw_vec)[:, [0, 2]]
+    # Feet heights above floor (for stance/swing awareness, body-agnostic).
+    feet_y = sim.xpos[:, sim.feet, 1]
+    return torch.cat([
+        sim.qpos[:, 1:2],
+        T.quat_rotate(local, ex),
+        T.quat_rotate(local, ey),
+        T.quat_rotate(hq, sim.qvel[:, :3]),
+        T.quat_rotate(hq, sim.qvel[:, 3:6]),
+        sim.qpos[:, 7:],
+        sim.qvel[:, 6:] * 0.1,
+        feet_y,
+        sim.applied,
+        wish_local,
+        face_local,
+    ], -1)
+
+
+def eval_gait_sweep(sim, agent, norm, froude_list, frames=180, kept=8):
+    """Evaluates the policy across a Froude speed sweep: measures speed tracking error,
+    duty factor (fraction of frames feet are within 4 cm of floor), dimensionless COT
+    `E / (M * g * d)`, and fall rate, and writes `WFLT` filtered trajectories."""
+    g = 9.81
+    results = []
+    chunks, listed = [], []
+    for fi, fr in enumerate(froude_list):
+        speed = math.sqrt(max(fr, 0.0) * g * sim.leg_len)
+        sim.reset(torch.ones(sim.n, dtype=torch.bool, device=sim.dev), noise=0.0)
+        # Point all worlds along +z at target speed `speed`.
+        sim.qpos[:, 3:7] = sim.rest_qpos[3:7]
+        mjw.kinematics(sim.m, sim.d)
+        wish_vel = torch.zeros(sim.n, 2, device=sim.dev)
+        wish_vel[:, 1] = speed
+        wish_face = torch.zeros(sim.n, 3, device=sim.dev)
+        wish_face[:, 2] = 1.0
+        alive = torch.ones(sim.n, dtype=torch.bool, device=sim.dev)
+        fell_at = torch.full((sim.n,), frames, dtype=torch.long, device=sim.dev)
+        k_rec = min(kept, sim.n)
+        rec = [sim.qpos[:k_rec].float().cpu().clone()]
+        energy = torch.zeros(sim.n, device=sim.dev)
+        dist = torch.zeros(sim.n, device=sim.dev)
+        duty_sum = torch.zeros(sim.n, device=sim.dev)
+        speed_errs = []
+        z_prev = sim.qpos[:, 2].clone()
+        for t in range(frames):
+            with torch.no_grad():
+                act = agent.pi(norm(observe(sim, wish_vel, wish_face)))
+            power = sim.step(act)
+            dz = (sim.qpos[:, 2] - z_prev).clamp(min=0.0)
+            z_prev = sim.qpos[:, 2].clone()
+            if t >= 30:  # steady state after 1 s acceleration
+                energy += power * (1.0 / sim.rate) * alive.float()
+                dist += dz * alive.float()
+                on_ground = (sim.xpos[:, sim.feet, 1] < 0.045).float().mean(-1)
+                duty_sum += on_ground * alive.float()
+                if alive.any():
+                    speed_errs.append((sim.qvel[alive, 2] - speed).abs().cpu())
+            up_y = track.quat_rotate(sim.xquat[:, 1], torch.tensor([0.0, 0.0, -1.0], device=sim.dev).expand(sim.n, 3))[:, 1]
+            fell = alive & (track.exploded(sim) | (sim.qpos[:, 1] < 0.48 * sim.root_h))
+            fell_at = torch.where(fell, torch.full_like(fell_at, t), fell_at)
+            alive &= ~fell
+            rec.append(sim.qpos[:k_rec].float().cpu().clone())
+        ss_frames = max(frames - 30, 1)
+        cot = float((energy[alive] / (sim.total_mass * g * dist[alive].clamp(min=0.1))).median()) if alive.any() else 99.0
+        duty = float((duty_sum[alive] / ss_frames).mean()) if alive.any() else 0.0
+        s_err = float(torch.cat(speed_errs).median()) if speed_errs else speed
+        row = {
+            "froude": fr, "target_speed": round(speed, 3),
+            "median_speed_err": round(s_err, 3), "duty_factor": round(duty, 3),
+            "cot": round(cot, 3), "fell": round(float((~alive).float().mean()), 4),
+        }
+        results.append(row)
+        # Keep 2 trajectories per speed for judge/film/solver.
+        for j in range(min(2, k_rec)):
+            n_f = int(fell_at[j]) + 1
+            chunks.append(torch.stack([f[j] for f in rec[:n_f]]).numpy().astype("<f4"))
+            listed.append({"name": f"gait/fr{int(round(fr * 100)):03d}_{j}", "set": "test",
+                           "followed": bool(alive[j]), "frames": n_f, "length": frames + 1, "mean_segment_mm": 0.0})
+    body = zlib.compress(np.concatenate(chunks).tobytes(), 6)
+    h = json.dumps({"clips": listed, "nq": sim.nq, "rate": sim.rate}).encode()
+    return results, b"WFLT" + struct.pack("<I", len(h)) + h + body
+
+
+def main():
+    global torch, mujoco, wp, mjw
+    run = runlib.Run()
+    track.load_packages()
+    torch, mujoco, wp, mjw = track.torch, track.mujoco, track.wp, track.mjw
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default="hound.xml")
+    p.add_argument("--terrain", default="flat", choices=["flat", "slopes", "steps", "rough"])
+    p.add_argument("--worlds", type=int, default=4096)
+    p.add_argument("--steps", type=int, default=1500)
+    p.add_argument("--horizon", type=int, default=32)
+    p.add_argument("--substeps", type=int, default=0)
+    p.add_argument("--hidden", default="512,256")
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--target-kl", type=float, default=0.002)
+    p.add_argument("--max-froude", type=float, default=2.2)
+    p.add_argument("--cot-weight", type=float, default=0.004, help="energy-per-metre cost weight")
+    p.add_argument("--rate-weight", type=float, default=0.5)
+    p.add_argument("--range-weight", type=float, default=5.0)
+    p.add_argument("--episode", type=int, default=300)
+    p.add_argument("--activation-ms", type=float, default=30.0)
+    p.add_argument("--eval-every", type=int, default=300)
+    p.add_argument("--eval-frames", type=int, default=180)
+    a = p.parse_args(run.args)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    wp.init()
+    torch.manual_seed(run.seed)
+    gen = torch.Generator(device=dev).manual_seed(run.seed)
+    xml_path, cleanup = build_terrain_xml(a.model, a.terrain, seed=run.seed)
+    try:
+        with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
+            t0 = time.time()
+            sim = BodySim(xml_path, a.worlds, dev, a.substeps, gen, activation_ms=a.activation_ms)
+            if a.terrain == "slopes":
+                # Random slope pitch/roll up to ±10 degrees per world via tilted gravity.
+                ang = (torch.rand(a.worlds, 2, device=dev, generator=gen) * 2.0 - 1.0) * (10.0 * math.pi / 180.0)
+                g_vec = torch.stack([
+                    9.81 * torch.sin(ang[:, 0]),
+                    -9.81 * torch.cos(ang[:, 0]) * torch.cos(ang[:, 1]),
+                    9.81 * torch.sin(ang[:, 1]),
+                ], -1)
+                sim.set_gravity(g_vec)
+            sim.reset(torch.ones(a.worlds, dtype=torch.bool, device=dev))
+            N, H = a.worlds, a.horizon
+            max_speed = math.sqrt(a.max_froude * 9.81 * sim.leg_len)
+            print(f"quadruped: {a.model} ({sim.total_mass:.2f} kg, leg={sim.leg_len:.3f} m, "
+                  f"max_speed={max_speed:.2f} m/s, feet={sim.feet.tolist()}), terrain={a.terrain}, "
+                  f"{N} worlds set up in {time.time() - t0:.0f} s", flush=True)
+
+            def sample_goals(k):
+                yaw = torch.rand(k, device=dev, generator=gen) * 2.0 * math.pi
+                # 15% standing idle, 85% moving across full Froude range [0.2, max_speed].
+                spd = torch.where(
+                    torch.rand(k, device=dev, generator=gen) < 0.15,
+                    torch.zeros(k, device=dev),
+                    torch.rand(k, device=dev, generator=gen) * max_speed,
+                )
+                vel = torch.stack([spd * torch.sin(yaw), spd * torch.cos(yaw)], -1)
+                face = torch.stack([torch.sin(yaw), torch.zeros(k, device=dev), torch.cos(yaw)], -1)
+                return vel, face
+
+            wish_vel, wish_face = sample_goals(N)
+            wish_left = torch.randint(60, 150, (N,), device=dev, generator=gen)
+            n_obs = observe(sim, wish_vel, wish_face).shape[1]
+            n_act = sim.nu
+            hidden = [int(x) for x in a.hidden.split(",")]
+            agent = track.make_agent(n_obs, n_act, hidden).to(dev)
+            with torch.no_grad():
+                agent.log_std.fill_(-1.6)
+            opt = torch.optim.Adam(agent.parameters(), lr=a.lr)
+            norm = track.Normal(n_obs, dev)
+            vnorm = track.ValNorm(dev)
+            age = torch.zeros(N, dtype=torch.long, device=dev)
+            step, samples = 0, 0
+            state = run.resume()
+            if state is not None:
+                agent.load_state_dict(state["agent"])
+                opt.load_state_dict(state["opt"])
+                norm.load(state["norm"], dev)
+                vnorm.load(state["vnorm"], dev)
+                step, samples = state["step"], state["samples"]
+                gen.set_state(state["gen"].cpu())
+                torch.set_rng_state(state["torch_rng"])
+
+            obs_b = torch.zeros(H, N, n_obs, device=dev)
+            act_b = torch.zeros(H, N, n_act, device=dev)
+            lp_b = torch.zeros(H, N, device=dev)
+            rew_b = torch.zeros(H, N, device=dev)
+            done_b = torch.zeros(H, N, device=dev)
+            val_b = torch.zeros(H + 1, N, device=dev)
+            tv_b = torch.zeros(H, N, device=dev)
+            rate_t, rate_s = time.time(), samples
+            rest_up = track.quat_rotate(sim.rest_qpos[3:7][None], torch.tensor([[0.0, 1.0, 0.0]], device=dev))[0]
+
+            while step < a.steps:
+                ep_r, ep_f, ep_p = 0.0, 0.0, 0.0
+                with torch.no_grad():
+                    for h in range(H):
+                        o_raw = observe(sim, wish_vel, wish_face)
+                        norm.update(o_raw)
+                        o = norm(o_raw)
+                        dist = agent.dist(o)
+                        act = dist.sample()
+                        obs_b[h], act_b[h] = o, act
+                        lp_b[h] = dist.log_prob(act).sum(-1)
+                        val_b[h] = vnorm.denorm(agent.v(o).squeeze(-1))
+                        act_c = act.clamp(-1, 1)
+                        power = sim.step(act_c)
+                        # Universal body-agnostic objective (phase 6 step 3):
+                        # 1. Velocity tracking along ground.
+                        v_xz = sim.qvel[:, [0, 2]]
+                        v_err = ((v_xz - wish_vel) ** 2).sum(-1)
+                        r_vel = torch.exp(-2.0 * v_err)
+                        # 2. Upright posture & root height near rest.
+                        h_err = ((sim.qpos[:, 1] - sim.root_h) / max(sim.root_h, 0.1)) ** 2
+                        r_post = torch.exp(-3.0 * h_err)
+                        # 3. Energy per metre / metabolic power normalized by body weight * characteristic speed.
+                        p_norm = power / max(sim.total_mass * 9.81 * math.sqrt(9.81 * sim.leg_len), 1.0)
+                        # 4. Smoothness & joint range limits.
+                        da = act_c - sim.last_act
+                        r_smooth = a.rate_weight * (da * da).mean(-1)
+                        r_tot = (0.75 * r_vel + 0.25 * r_post - a.cot_weight * p_norm * 50.0 - r_smooth).clamp(min=0.0)
+                        if a.range_weight > 0.0 and sim.balls:
+                            r_tot = r_tot * torch.exp(-a.range_weight * track.range_excess(sim))
+                        sim.last_act = act_c
+                        bad = track.exploded(sim)
+                        fell = bad | (sim.qpos[:, 1] < 0.45 * sim.root_h) | ~torch.isfinite(r_tot)
+                        r_tot = torch.where(fell, torch.zeros_like(r_tot), r_tot)
+                        age += 1
+                        ended = age >= a.episode
+                        again = fell | ended
+                        tv_b[h] = 0.0
+                        if ended.any():
+                            tv_b[h] = torch.where(ended & ~fell, vnorm.denorm(agent.v(norm(observe(sim, wish_vel, wish_face))).squeeze(-1)), 0.0)
+                        rew_b[h], done_b[h] = r_tot, again.float()
+                        ep_r += float(r_tot.mean())
+                        ep_f += float(fell.float().mean())
+                        ep_p += float(p_norm.mean())
+                        sim.reset(again)
+                        age[again] = 0
+                        wish_left -= 1
+                        chg = (wish_left <= 0) | again
+                        k_c = int(chg.sum())
+                        if k_c:
+                            nv, nf = sample_goals(k_c)
+                            wish_vel[chg], wish_face[chg] = nv, nf
+                            wish_left[chg] = torch.randint(60, 150, (k_c,), device=dev, generator=gen)
+                    val_b[H] = vnorm.denorm(agent.v(norm(observe(sim, wish_vel, wish_face))).squeeze(-1))
+                    adv = torch.zeros(H, N, device=dev)
+                    last = torch.zeros(N, device=dev)
+                    for h in reversed(range(H)):
+                        nt = 1.0 - done_b[h]
+                        nxt = val_b[h + 1] * nt + tv_b[h]
+                        delta = rew_b[h] + 0.99 * nxt - val_b[h]
+                        last = delta + 0.99 * 0.95 * nt * last
+                        adv[h] = last
+                    ret = adv + val_b[:H]
+                ba = adv.reshape(-1)
+                ba = (ba - ba.mean()) / (ba.std() + 1e-8)
+                kl, clipped, vloss, epochs = track.ppo(
+                    agent, opt, obs_b.reshape(H * N, -1), act_b.reshape(H * N, -1),
+                    lp_b.reshape(-1), ba, ret.reshape(-1), gen, a.target_kl, vnorm=vnorm,
+                )
+                step += 1
+                samples += H * N
+                sps = (samples - rate_s) / max(time.time() - rate_t, 1e-6)
+                run.progress(step, a.steps, f"rew {ep_r / H:.3f} falls {ep_f / H:.4f} pnorm {ep_p / H:.3f} at {sps:.0f}/s")
+                if step % 20 == 0:
+                    print(f"update {step}: rew {ep_r / H:.3f} falls {ep_f / H:.4f} pnorm {ep_p / H:.3f} "
+                          f"samples {samples} ({sps:.0f}/s) kl {kl[0]:.4f} std {float(agent.log_std.mean()):.2f}",
+                          flush=True)
+                if a.eval_every and step % a.eval_every == 0:
+                    sweep, _ = eval_gait_sweep(sim, agent, norm, [0.15, 0.5, 1.0, 1.8], frames=120, kept=4)
+                    print(f"sweep at {step}: {json.dumps(sweep)}", flush=True)
+                if run.due() or step == a.steps:
+                    run.checkpoint(step, {
+                        "agent": {k: v.cpu() for k, v in agent.state_dict().items()},
+                        "opt": opt.state_dict(), "norm": norm.state(), "vnorm": vnorm.state(),
+                        "step": step, "samples": samples, "gen": gen.get_state().cpu(),
+                        "torch_rng": torch.get_rng_state(), "n_obs": n_obs, "n_act": n_act, "hidden": hidden,
+                    })
+                if run.should_stop():
+                    run.abandon()
+                    return
+
+            sweep, wflt = eval_gait_sweep(sim, agent, norm, [0.1, 0.25, 0.5, 0.8, 1.2, 1.8, 2.2], frames=a.eval_frames, kept=8)
+            print(f"final gait sweep: {json.dumps(sweep)}", flush=True)
+            run.output("played.bin", wflt)
+            buf = io.BytesIO()
+            torch.save({"agent": {k: v.cpu() for k, v in agent.state_dict().items()}, "norm": norm.state(),
+                        "n_obs": n_obs, "n_act": n_act, "hidden": hidden, "seed": run.seed,
+                        "args": vars(a), "samples": samples}, buf)
+            run.output("quadruped.pt", buf.getvalue())
+            run.finish({"step": step, "samples": samples, "gait_sweep": sweep, "seconds": time.time() - t0})
+    finally:
+        if cleanup:
+            for path in cleanup:
+                if os.path.exists(path):
+                    os.remove(path)
+
+
+if __name__ == "__main__":
+    main()

@@ -1677,6 +1677,7 @@ the cross-section of its segment, so muscles are the next step of the same idea.
    a Hill-type relation of force to length and speed, its metabolic cost, and the delay of its
    nerve. Check: each muscle's moment arm about its joints against the derivative of its length
    (the same number two ways), and its greatest torque against the joint's strength of phase 6.
+   - Done (2026-12-01): `lib/engine/body/muscle.wrela` (`Attachment`, `Muscle`, Hill-type `force_length_active`, `force_length_passive`, `force_velocity`, `step_activation` with 30 ms neural lag, `metabolic_power` after Umberger et al. 2003, `moment_arm_geometric` vs `moment_arm_derivative`); `wrela test lib/engine` passes `moment_arm_agrees_with_length_derivative` (`< 1 mm` across 8 angles) and peak isometric torque matches `body::strength::torque_from_radius` to `1e-4`. `tools/movement/muscle_speed.py` ready for L4 4,096-world benchmark (CPU smoke on `hound.xml`: 54 torque servos vs 108 Hill muscles, 0.87x slowdown).
 2. **Measure the simulator's speed with muscles on the L4** before a decision: bodies a second at
    4,096 worlds, as 0.4 measured without them. Estimate: 0.5 units. Record the result here
    either way.
@@ -1706,15 +1707,20 @@ wrong. Expect more than one method before the targets are met.
    it. Checks as the human's: each segment's mass against the published share, the fast sum
    against the slow grid, each joint's numbers the anatomical way, no joint in its range puts a
    part into another.
+   - Done (2026-12-01): `game/world/hound.wrela` (27 segments, 54 DOFs: 3-link `Kind::Chain` spine, `Kind::Chain` neck and 3-link tail, clavicless `Kind::Slide` scapulae, digitigrade fore/hind limbs with carpus at `0.113 m` and hock at `0.167 m`, paws at `-0.35 mm`, total `31.94 kg` — trunk `50.5%`, head+neck `10.2%`, fore `18.1%`, hind `20.5%`, tail `0.75%`, matching Amit et al. 2009 and slow grid to `< 1.5%`, `sweep <= 2 mm`, `verify_field_soundness` proven, exported to `hound.xml` with `qpos 61` and `<joint type="slide">`).
 1. **Add the chain joint:** a spine or a tail with a limit on its curvature.
+   - Done (2026-12-01): `Kind::Chain` and `Kind::Slide` added in `lib/engine/body/joint.wrela` (`chain_joint`, `chain_curvature`, `shift`, `placed`, `range`, `clamped`, `range_gradient`), handled across `judge::movement` and `tools/movement/export`.
 2. **Calculate the strength of each degree of freedom** from the cross-section of its segment.
    Cite the source of the muscle stress.
+   - Done (2026-12-01): `lib/engine/body/strength.wrela` (`MUSCLE_STRESS = 300,000 N/m²`, Zajac 1989 / Alexander 1983, cubic torque scaling `torque_from_radius` and quadratic slide force `slide_force_from_radius`, `from_cross_sections` used directly by `game/world/hound.wrela`).
 3. **Write the objective for all bodies.** The body follows a speed and a direction and uses the
    least energy for each metre. It stays in its ranges and in its strengths. The objective has
    no term for one body.
+   - Done (2026-12-01): `tools/movement/quadruped.py` (body-agnostic Froude-parameterized velocity tracking + normalized mechanical/isometric energy-per-metre + 30 ms muscle lag + smoothness + range limits + `flat|slopes|steps|rough` heightfield terrain).
 4. **Set the targets before the first run.** Take them from published measurements of animals:
    the Froude number at which the gait changes, the duty factor against the speed and the energy
    for each metre against the mass. Cite each one.
+   - Set before first run (2026-12-01, from `docs/plans/movement-sources.md` §6): walk→trot transition `Fr ≈ 0.5` (`0.35–0.70`, Alexander & Jayes 1983); trot→gallop transition `Fr ∈ [1.8, 3.0]` (Heglund & Taylor 1988: `1.54 M^0.216 = 3.26 m/s`, `Fr = 1.92` for 31.9 kg hound); duty factor: walk `> 0.50` (dog ~0.60, Wimberly et al. 2021), trot `0.38–0.52` (dog 0.44–0.49, Charles et al. 2025), gallop `< 0.40`; dimensionless mechanical COT `E / (M g d)` in `0.10–0.65` (Taylor, Heglund & Maloiy 1982: incremental metabolic COT `10.7 M^-0.316 = 3.58 J/(kg·m)` ≈ `0.365` mechanical at 25% efficiency).
 5. **Train in the simulator** at a range of speeds, as in phase 4.
 6. **Train each body on ground that is not flat.** Make the ground from fields: slopes, steps
    and rough ground. For the humanoid, the tracker follows the capture of the register on such

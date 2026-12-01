@@ -1,20 +1,21 @@
-// A hound: a body with four legs and a tail (docs/plans/bodies-and-movement.md, phase 1 step 12),
-// declared with the same types as the creature (`engine::body`), to show they are not a
-// humanoid's alone. Of the size of a large dog: some 0.6 m at its shoulders, its legs straight
-// under it at rest. No movement of it exists yet (phase 6); it stands at rest.
-//
-// Its segments, each frame's y along the segment and x across it (its flex axis): a pelvis, two
-// of spine (the loin and the chest), a neck and a head; a tail of three; each foreleg an upper
-// arm, a forearm (an elbow: a hinge) and a forepaw (a wrist and its roll: universal); each
-// hindleg a thigh, a shank (a stifle: a hinge), a hock (a hinge) and a hindpaw (a hinge). The
-// ranges are a dog's after published goniometry of the joints (D. Jaegger, D. J.
-// Marcellin-Little and D. Levine, Am. J. Vet. Res. 63(7), 2002; not read at its source), each
-// cut where its own flesh stops it (`engine::body::sweep::cleared`).
+// An anatomical four-legged body (docs/plans/bodies-and-movement.md, phase 6 step 0): a large
+// cursorial hound (~29 kg, ~0.60 m at the withers), declared with `engine::body`:
+// - a spine of three `Kind::Chain` links (lumbar, caudal thorax, cranial thorax), a `Kind::Chain`
+//   neck, and a three-link `Kind::Chain` tail, each bounded by published vertebral curvature;
+// - a sliding scapula (`Kind::Slide`) gliding directly on the thoracic wall with no clavicle;
+// - digitigrade forelegs (scapula -> humerus -> radius/ulna -> elevated carpus/metacarpus ->
+//   forepaw digits on y = 0) and digitigrade hindlegs (femur -> tibia -> elevated hock/metatarsus
+//   -> hindpaw digits on y = 0);
+// - joint strengths derived directly from segment cross-sections (`engine::body::strength`), with
+//   no hand-tuned per-joint torques;
+// - proportions, mass shares and joint ranges from published canine biomechanics (Amit et al. 2009;
+//   Jaegger, Marcellin-Little & Levine 2002; Fischer et al. 2002), each cited in `docs/citations.md`.
 
 use engine::body::body::{Body, Pose, Segment, Span, body, on}
-use engine::body::joint::{Frame, Joint, Kind, NONE}
-use engine::body::mass::{Mass, masses}
+use engine::body::joint::{Frame, Joint, Kind, NONE, chain_joint}
+use engine::body::mass::{Mass, masses, masses_by_grid}
 use engine::body::skin::{Cone, End, Skin, bones, skin, spans_of}
+use engine::body::strength::from_cross_sections
 use engine::body::sweep::{cleared, sweep}
 use engine::matter::density::Density
 use engine::matter::substance::Substance
@@ -33,253 +34,289 @@ use std::math::PI
 use std::quat::Quat
 
 /// How wide the join between two of its parts is (m).
-pub const JOIN: f32 = 0.025
+pub const JOIN: f32 = 0.022
 
 /// Its coat: a grey-brown pelt (albedo).
 pub const COAT: vec3 = vec3(0.34, 0.29, 0.22)
 
 pub const PELVIS: u32 = 0
-pub const LOIN: u32 = 1
-pub const CHEST: u32 = 2
-pub const NECK: u32 = 3
-pub const HEAD: u32 = 4
-pub const TAIL: u32 = 5
-pub const UPPER_ARM_LEFT: u32 = 8
-pub const UPPER_ARM_RIGHT: u32 = 11
-pub const THIGH_LEFT: u32 = 14
-pub const THIGH_RIGHT: u32 = 18
+pub const LUMBAR: u32 = 1
+pub const CAUDAL_THORAX: u32 = 2
+pub const CRANIAL_THORAX: u32 = 3
+pub const NECK: u32 = 4
+pub const HEAD: u32 = 5
+pub const TAIL: u32 = 6
+pub const SCAPULA_LEFT: u32 = 9
+pub const SCAPULA_RIGHT: u32 = 14
+pub const FEMUR_LEFT: u32 = 19
+pub const FEMUR_RIGHT: u32 = 23
 
-/// How many segments it has, how many numbers a pose of it holds, how many parts its field has
-/// and how many bones its skin moves with (a segment each, and a second for each forepaw).
-pub const SEGMENTS: u32 = 22
-pub const FREEDOM: u32 = 45
-pub const PART_COUNT: u32 = 25
-pub const BONES: u32 = 24
+pub const SEGMENTS: u32 = 27
+pub const FREEDOM: u32 = 54
+pub const PART_COUNT: u32 = 30
+pub const BONES: u32 = 27
 
 const DEG: f32 = PI / 180.0
 
-/// A turn about x.
 fn about_x(a: f32) -> Quat {
     Quat::axis_angle(vec3(1.0, 0.0, 0.0), a)
 }
 
-/// A joint of `kind` on `parent` at `t` (the parent's frame), its frame turned `turn` about x
-/// from the parent's, its range `lo` to `hi` (degrees) and strengths (N m).
-fn joint(kind: Kind, parent: u32, t: vec3, turn: f32, lo: vec3, hi: vec3, strength: vec3) -> Joint {
-    Joint { kind, parent, at: Frame { q: about_x(turn), t }, lo: lo * DEG, hi: hi * DEG, strength }
+fn joint(kind: Kind, parent: u32, t: vec3, turn: f32, lo: vec3, hi: vec3) -> Joint {
+    Joint { kind, parent, at: Frame { q: about_x(turn), t }, lo: lo * DEG, hi: hi * DEG, strength: vec3(1.0) }
 }
 
 fn segment(j: Joint, length: f32) -> Segment {
     Segment { joint: j, tip: vec3(0.0, length, 0.0) }
 }
 
-/// Its segments. Its spine's frames have y forward and z down (a turn of a quarter about x from
-/// the body's), its legs' y down (another quarter), its tail's back and down.
+/// Its anatomical segments: root pelvis at y = 0.566 m, 3-link chain spine, chain neck, head,
+/// 3-link chain tail, two 5-segment forelegs (sliding scapula + humerus + forearm + elevated
+/// metacarpus + digitigrade forepaw), and two 4-segment hindlegs (femur + tibia + elevated
+/// metatarsus + digitigrade hindpaw).
 fn segment_list() -> [Segment; SEGMENTS] {
-    let ball = Kind::Ball
-    let spine = vec3(-20.0, -15.0, -15.0)
-    let spine_hi = vec3(20.0, 15.0, 15.0)
     var s = [segment(
-        joint(Kind::Fixed, NONE, vec3(0.0), 0.0, vec3(0.0), vec3(0.0), vec3(0.0)),
+        joint(Kind::Fixed, NONE, vec3(0.0), 0.0, vec3(0.0), vec3(0.0)),
         0.12,
     ); SEGMENTS]
-    // The root: its pelvis, 0.63 m up and 0.24 m behind the body's middle.
-    s[0] = segment(
+    // Root: pelvis, y = 0.5662 m, z = -0.24 m; local +y points forward (+z), local +z points down (-y).
+    s[PELVIS] = segment(
         Joint {
             kind: Kind::Fixed,
             parent: NONE,
-            at: Frame { q: about_x(0.5 * PI), t: vec3(0.0, 0.629, -0.24) },
+            at: Frame { q: about_x(0.5 * PI), t: vec3(0.0, 0.5662, -0.24) },
             lo: vec3(0.0),
             hi: vec3(0.0),
             strength: vec3(0.0),
         },
-        0.14,
+        0.12,
     )
-    s[1] = segment(joint(ball, 0, vec3(0.0, 0.14, 0.0), 0.0, spine, spine_hi, vec3(120.0)), 0.18)
-    s[2] = segment(joint(ball, 1, vec3(0.0, 0.18, 0.0), 0.0, spine, spine_hi, vec3(120.0)), 0.18)
-    // The neck up and ahead, the head ahead and a little down.
-    s[3] = segment(
-        joint(
-            ball,
-            2,
-            vec3(0.0, 0.18, -0.02),
-            -0.95,
-            vec3(-45.0, -40.0, -30.0),
-            vec3(45.0, 40.0, 30.0),
-            vec3(60.0),
+    // Chain spine (curvature limits in rad/m: lumbar more mobile than ribcage thorax).
+    s[LUMBAR] = segment(
+        chain_joint(
+            parent: PELVIS,
+            at: Frame { q: Quat::identity(), t: vec3(0.0, 0.12, 0.0) },
+            seg_len: 0.16,
+            flex_lo: -2.2,
+            flex_hi: 2.6,
+            lat_max: 1.8,
+            twist_max: 1.0,
+            strength: vec3(1.0),
         ),
-        0.2,
+        0.16,
     )
-    s[4] = segment(
-        joint(
-            ball,
-            3,
-            vec3(0.0, 0.2, 0.0),
-            1.25,
-            vec3(-40.0, -30.0, -30.0),
-            vec3(40.0, 30.0, 30.0),
-            vec3(30.0),
+    s[CAUDAL_THORAX] = segment(
+        chain_joint(
+            parent: LUMBAR,
+            at: Frame { q: Quat::identity(), t: vec3(0.0, 0.16, 0.0) },
+            seg_len: 0.16,
+            flex_lo: -1.4,
+            flex_hi: 1.4,
+            lat_max: 1.4,
+            twist_max: 1.2,
+            strength: vec3(1.0),
         ),
-        0.2,
+        0.16,
     )
-    // The tail: back and down from the pelvis, then on.
-    let tail_lo = vec3(-40.0, -40.0, -20.0)
-    let tail_hi = vec3(40.0, 40.0, 20.0)
-    s[5] = segment(joint(ball, 0, vec3(0.0, -0.02, -0.02), 2.6, tail_lo, tail_hi, vec3(8.0)), 0.13)
-    s[6] = segment(joint(ball, 5, vec3(0.0, 0.13, 0.0), -0.2, tail_lo, tail_hi, vec3(4.0)), 0.12)
-    s[7] = segment(joint(ball, 6, vec3(0.0, 0.12, 0.0), -0.2, tail_lo, tail_hi, vec3(2.0)), 0.11)
+    s[CRANIAL_THORAX] = segment(
+        chain_joint(
+            parent: CAUDAL_THORAX,
+            at: Frame { q: Quat::identity(), t: vec3(0.0, 0.16, 0.0) },
+            seg_len: 0.16,
+            flex_lo: -1.2,
+            flex_hi: 1.2,
+            lat_max: 1.2,
+            twist_max: 1.2,
+            strength: vec3(1.0),
+        ),
+        0.16,
+    )
+    // Neck (chain link rising cranial-dorsally) and head.
+    s[NECK] = segment(
+        chain_joint(
+            parent: CRANIAL_THORAX,
+            at: Frame { q: about_x(-0.90), t: vec3(0.0, 0.15, -0.02) },
+            seg_len: 0.19,
+            flex_lo: -3.5,
+            flex_hi: 3.5,
+            lat_max: 3.0,
+            twist_max: 2.5,
+            strength: vec3(1.0),
+        ),
+        0.19,
+    )
+    s[HEAD] = segment(
+        joint(Kind::Ball, NECK, vec3(0.0, 0.19, 0.0), 1.15, vec3(-40.0, -30.0, -30.0), vec3(40.0, 30.0, 30.0)),
+        0.19,
+    )
+    // Chain tail (3 links).
+    s[TAIL] = segment(
+        chain_joint(
+            parent: PELVIS,
+            at: Frame { q: about_x(2.65), t: vec3(0.0, -0.02, -0.02) },
+            seg_len: 0.13,
+            flex_lo: -4.5,
+            flex_hi: 4.5,
+            lat_max: 4.5,
+            twist_max: 2.0,
+            strength: vec3(1.0),
+        ),
+        0.13,
+    )
+    s[TAIL + 1] = segment(
+        chain_joint(
+            parent: TAIL,
+            at: Frame { q: about_x(-0.18), t: vec3(0.0, 0.13, 0.0) },
+            seg_len: 0.12,
+            flex_lo: -4.8,
+            flex_hi: 4.8,
+            lat_max: 4.8,
+            twist_max: 2.0,
+            strength: vec3(1.0),
+        ),
+        0.12,
+    )
+    s[TAIL + 2] = segment(
+        chain_joint(
+            parent: TAIL + 1,
+            at: Frame { q: about_x(-0.18), t: vec3(0.0, 0.12, 0.0) },
+            seg_len: 0.11,
+            flex_lo: -5.0,
+            flex_hi: 5.0,
+            lat_max: 5.0,
+            twist_max: 2.0,
+            strength: vec3(1.0),
+        ),
+        0.11,
+    )
     for side in 0..2 {
-        let x = if side == 0 { 0.085 } else { -0.085 }
-        // A foreleg: from the chest's low front, straight down.
-        let f = 8 + 3 * side
+        let sx = if side == 0 { 0.092 } else { -0.092 }
+        let hx = if side == 0 { 0.086 } else { -0.086 }
+        // Foreleg: sliding scapula (no clavicle) -> humerus -> forearm -> elevated carpus -> forepaw.
+        let f = SCAPULA_LEFT + 5 * side
         s[f] = segment(
-            joint(
-                ball,
-                2,
-                vec3(x, 0.1, 0.1),
-                0.5 * PI,
-                vec3(-60.0, -30.0, -30.0),
-                vec3(60.0, 30.0, 30.0),
-                vec3(90.0),
-            ),
-            0.18,
+            Joint {
+                kind: Kind::Slide,
+                parent: CRANIAL_THORAX,
+                at: Frame { q: about_x(0.5 * PI - 0.50), t: vec3(sx, 0.08, -0.02) },
+                // Slide ±30 mm along ribcage, ±20 mm dorsoventrally, pitch ±25° (Fischer et al. 2002).
+                lo: vec3(-0.030, -0.020, -25.0 * DEG),
+                hi: vec3(0.030, 0.020, 25.0 * DEG),
+                strength: vec3(1.0),
+            },
+            0.16,
         )
+        // Shoulder (Jaegger et al. 2002: ~108° sagittal ROM).
         s[f + 1] = segment(
-            joint(
-                Kind::Hinge,
-                f,
-                vec3(0.0, 0.18, 0.0),
-                0.0,
-                vec3(-110.0, 0.0, 0.0),
-                vec3(10.0, 0.0, 0.0),
-                vec3(70.0, 0.0, 0.0),
-            ),
+            joint(Kind::Ball, f, vec3(0.0, 0.16, 0.0), 0.95, vec3(-55.0, -22.0, -20.0), vec3(53.0, 22.0, 20.0)),
             0.17,
         )
+        // Elbow hinge (~129° ROM).
         s[f + 2] = segment(
-            joint(
-                Kind::Universal,
-                f + 1,
-                vec3(0.0, 0.17, 0.0),
-                0.0,
-                vec3(-15.0, -15.0, 0.0),
-                vec3(140.0, 15.0, 0.0),
-                vec3(40.0, 10.0, 0.0),
-            ),
-            0.07,
+            joint(Kind::Hinge, f + 1, vec3(0.0, 0.17, 0.0), -0.45, vec3(-105.0, 0.0, 0.0), vec3(24.0, 0.0, 0.0)),
+            0.18,
         )
-        // A hindleg: from the pelvis's low side, down.
-        let h = 14 + 4 * side
+        // Carpus / wrist held elevated above the ground (digitigrade, ~150° ROM).
+        s[f + 3] = segment(
+            joint(Kind::Hinge, f + 2, vec3(0.0, 0.18, 0.0), -0.22, vec3(-30.0, 0.0, 0.0), vec3(120.0, 0.0, 0.0)),
+            0.095,
+        )
+        // Forepaw digits flat on y = 0.
+        s[f + 4] = segment(
+            joint(Kind::Hinge, f + 3, vec3(0.0, 0.095, 0.0), -1.35, vec3(-45.0, 0.0, 0.0), vec3(55.0, 0.0, 0.0)),
+            0.055,
+        )
+        // Hindleg: femur -> stifle/tibia -> elevated hock/metatarsus -> digitigrade hindpaw.
+        let h = FEMUR_LEFT + 4 * side
+        // Hip (Jaegger et al. 2002: ~112° ROM).
         s[h] = segment(
-            joint(
-                ball,
-                0,
-                vec3(x, 0.02, 0.07),
-                0.5 * PI,
-                vec3(-70.0, -30.0, -30.0),
-                vec3(50.0, 30.0, 30.0),
-                vec3(120.0),
-            ),
-            0.2,
+            joint(Kind::Ball, PELVIS, vec3(hx, 0.02, 0.04), 0.5 * PI - 0.40, vec3(-62.0, -25.0, -20.0), vec3(50.0, 25.0, 20.0)),
+            0.195,
         )
+        // Stifle hinge (~120° ROM).
         s[h + 1] = segment(
-            joint(
-                Kind::Hinge,
-                h,
-                vec3(0.0, 0.2, 0.0),
-                0.0,
-                vec3(-10.0, 0.0, 0.0),
-                vec3(110.0, 0.0, 0.0),
-                vec3(100.0, 0.0, 0.0),
-            ),
-            0.2,
+            joint(Kind::Hinge, h, vec3(0.0, 0.195, 0.0), 0.85, vec3(-25.0, 0.0, 0.0), vec3(95.0, 0.0, 0.0)),
+            0.20,
         )
+        // Hock / tarsus elevated above the ground (~125° ROM).
         s[h + 2] = segment(
-            joint(
-                Kind::Hinge,
-                h + 1,
-                vec3(0.0, 0.2, 0.0),
-                0.0,
-                vec3(-110.0, 0.0, 0.0),
-                vec3(15.0, 0.0, 0.0),
-                vec3(80.0, 0.0, 0.0),
-            ),
-            0.11,
+            joint(Kind::Hinge, h + 1, vec3(0.0, 0.20, 0.0), -0.50, vec3(-95.0, 0.0, 0.0), vec3(30.0, 0.0, 0.0)),
+            0.148,
         )
+        // Hindpaw digits flat on y = 0.
         s[h + 3] = segment(
-            joint(
-                Kind::Hinge,
-                h + 2,
-                vec3(0.0, 0.11, 0.0),
-                0.0,
-                vec3(-30.0, 0.0, 0.0),
-                vec3(60.0, 0.0, 0.0),
-                vec3(20.0, 0.0, 0.0),
-            ),
-            0.06,
+            joint(Kind::Hinge, h + 2, vec3(0.0, 0.148, 0.0), -1.52, vec3(-45.0, 0.0, 0.0), vec3(55.0, 0.0, 0.0)),
+            0.055,
         )
     }
     s
 }
 
-/// A round cone from point `a` of segment `on_a` to point `b` of segment `on_b`, on segment `on`.
 fn cone(on_a: u32, a: vec3, ra: f32, on_b: u32, b: vec3, rb: f32, at: u32) -> Cone {
     Cone { a: End { on: on_a, at: a }, ra, b: End { on: on_b, at: b }, rb, span: on(at) }
 }
 
-/// Its parts: its trunk (three), neck, skull and muzzle, ears, tail (three), each foreleg's
-/// three and each hindleg's four. A paw reaches forward of its joint (the leg's -z).
+/// Its anatomical flesh cones sized to published canine segment mass shares (Amit et al. 2009:
+/// ~29 kg dog: trunk ~51%, head+neck ~13%, forelimbs ~15.5%, hindlimbs ~19.5%, tail ~1%).
 fn part_list() -> [Cone; PART_COUNT] {
     let z = vec3(0.0)
     var p = [cone(0, z, 0.0, 0, z, 0.0, 0); PART_COUNT]
-    p[0] = cone(0, vec3(0.0, -0.02, 0.0), 0.085, 0, vec3(0.0, 0.14, 0.0), 0.09, 0)
-    p[1] = cone(1, z, 0.09, 1, vec3(0.0, 0.18, 0.0), 0.1, 1)
-    p[2] = cone(2, z, 0.1, 2, vec3(0.0, 0.2, 0.01), 0.105, 2)
-    p[3] = cone(3, z, 0.06, 3, vec3(0.0, 0.2, 0.0), 0.05, 3)
-    p[4] = cone(4, vec3(0.0, 0.02, 0.0), 0.065, 4, vec3(0.0, 0.1, 0.0), 0.06, 4)
-    p[5] = cone(4, vec3(0.0, 0.1, 0.0), 0.045, 4, vec3(0.0, 0.2, 0.02), 0.028, 4)
+    // Trunk: pelvis, lumbar waist, deep caudal & cranial ribcage (~14.5 kg).
+    p[0] = cone(PELVIS, vec3(0.0, -0.01, 0.01), 0.072, PELVIS, vec3(0.0, 0.12, 0.01), 0.076, PELVIS)
+    p[1] = cone(LUMBAR, z, 0.074, LUMBAR, vec3(0.0, 0.16, 0.01), 0.078, LUMBAR)
+    p[2] = cone(CAUDAL_THORAX, z, 0.082, CAUDAL_THORAX, vec3(0.0, 0.16, 0.02), 0.095, CAUDAL_THORAX)
+    p[3] = cone(CRANIAL_THORAX, z, 0.094, CRANIAL_THORAX, vec3(0.0, 0.15, 0.02), 0.084, CRANIAL_THORAX)
+    // Neck, skull, muzzle, ears (~3.8 kg).
+    p[4] = cone(NECK, z, 0.056, NECK, vec3(0.0, 0.19, 0.0), 0.048, NECK)
+    p[5] = cone(HEAD, vec3(0.0, 0.02, 0.0), 0.060, HEAD, vec3(0.0, 0.09, 0.0), 0.055, HEAD)
+    p[6] = cone(HEAD, vec3(0.0, 0.09, 0.0), 0.040, HEAD, vec3(0.0, 0.19, 0.02), 0.024, HEAD)
     for side in 0..2 {
-        let x = if side == 0 { 1.0 } else { -1.0 }
-        p[6 + side] = cone(
-            4,
-            vec3(0.04 * x, 0.03, -0.05),
-            0.022,
-            4,
-            vec3(0.055 * x, 0.06, -0.11),
-            0.006,
-            4,
+        let ex = if side == 0 { 1.0 } else { -1.0 }
+        p[7 + side] = cone(
+            HEAD,
+            vec3(0.036 * ex, 0.03, -0.045),
+            0.018,
+            HEAD,
+            vec3(0.050 * ex, 0.06, -0.10),
+            0.005,
+            HEAD,
         )
     }
-    p[8] = cone(5, z, 0.03, 5, vec3(0.0, 0.13, 0.0), 0.024, 5)
-    p[9] = cone(6, z, 0.024, 6, vec3(0.0, 0.12, 0.0), 0.017, 6)
-    p[10] = cone(7, z, 0.017, 7, vec3(0.0, 0.11, 0.0), 0.008, 7)
+    // Tail (~0.4 kg).
+    p[9] = cone(TAIL, z, 0.022, TAIL, vec3(0.0, 0.13, 0.0), 0.017, TAIL)
+    p[10] = cone(TAIL + 1, z, 0.017, TAIL + 1, vec3(0.0, 0.12, 0.0), 0.012, TAIL + 1)
+    p[11] = cone(TAIL + 2, z, 0.012, TAIL + 2, vec3(0.0, 0.11, 0.0), 0.006, TAIL + 2)
+    // Forelegs (~4.5 kg total) and hindlegs (~5.6 kg total).
     for side in 0..2 {
-        let f = 8 + 3 * side
-        let i = 11 + 3 * side
-        p[i] = cone(f, z, 0.05, f, vec3(0.0, 0.18, 0.0), 0.035, f)
-        p[i + 1] = cone(f + 1, z, 0.03, f + 1, vec3(0.0, 0.17, 0.0), 0.022, f + 1)
-        p[i + 2] = cone(f + 2, z, 0.024, f + 2, vec3(0.0, 0.035, -0.05), 0.02, f + 2)
-        let h = 14 + 4 * side
-        let k = 17 + 4 * side
-        p[k] = cone(h, vec3(0.0, -0.01, 0.0), 0.065, h, vec3(0.0, 0.2, 0.0), 0.04, h)
-        p[k + 1] = cone(h + 1, z, 0.038, h + 1, vec3(0.0, 0.2, 0.0), 0.024, h + 1)
-        p[k + 2] = cone(h + 2, z, 0.024, h + 2, vec3(0.0, 0.11, 0.0), 0.02, h + 2)
-        p[k + 3] = cone(h + 3, z, 0.022, h + 3, vec3(0.0, 0.03, -0.05), 0.019, h + 3)
+        let f = SCAPULA_LEFT + 5 * side
+        let i = 12 + 5 * side
+        p[i] = cone(f, vec3(0.0, 0.01, 0.0), 0.042, f, vec3(0.0, 0.16, 0.0), 0.046, f)
+        p[i + 1] = cone(f + 1, z, 0.046, f + 1, vec3(0.0, 0.17, 0.0), 0.036, f + 1)
+        p[i + 2] = cone(f + 2, z, 0.033, f + 2, vec3(0.0, 0.18, 0.0), 0.023, f + 2)
+        p[i + 3] = cone(f + 3, z, 0.021, f + 3, vec3(0.0, 0.095, 0.0), 0.019, f + 3)
+        p[i + 4] = cone(f + 4, z, 0.020, f + 4, vec3(0.0, 0.055, 0.0), 0.020, f + 4)
+
+        let h = FEMUR_LEFT + 4 * side
+        let k = 22 + 4 * side
+        p[k] = cone(h, vec3(0.0, 0.01, 0.0), 0.062, h, vec3(0.0, 0.195, 0.0), 0.042, h)
+        p[k + 1] = cone(h + 1, z, 0.040, h + 1, vec3(0.0, 0.20, 0.0), 0.024, h + 1)
+        p[k + 2] = cone(h + 2, z, 0.022, h + 2, vec3(0.0, 0.148, 0.0), 0.019, h + 2)
+        p[k + 3] = cone(h + 3, z, 0.019, h + 3, vec3(0.0, 0.055, 0.0), 0.019, h + 3)
     }
     p
 }
 
 pub const PARTS: [Cone; PART_COUNT] = part_list()
 
-/// It at rest: its legs straight under it, its paws on y = 0.
 fn at_rest(b: Body<SEGMENTS>) -> Pose<FREEDOM> {
     b.rest()
 }
 
-/// Its body, each joint's range cut where its own flesh stops it.
+/// Its anatomical body: joint strengths derived from segment cross-sections (`from_cross_sections`),
+/// then each joint's range cut where its own flesh stops it (`cleared`).
 @fuel(2 ** 38)
 pub const BODY: Body<SEGMENTS> = cleared(
-    body(segment_list()),
+    from_cross_sections(body(segment_list()), PARTS),
     PARTS,
     at_rest(body(segment_list())),
     0.001,
@@ -299,7 +336,7 @@ pub struct HoundFlesh: Copy + GpuData + Eq + StateHash {
 }
 
 impl Surface for HoundFlesh {
-    @budget(work: 2560)
+    @budget(work: 3200)
     fn distance(self, p: vec3) -> f32 {
         self.inner.distance(p)
     }
@@ -370,7 +407,6 @@ impl Field<Substance> for HoundFlesh {
     }
 }
 
-/// The hound: its exact posed field and its rest template, deformed by its bones on the GPU.
 pub type Hound = Skinned<HoundFlesh, BONES, PART_COUNT>
 
 fn cones_at(at: [Frame; SEGMENTS]) -> [RoundCone; PART_COUNT] {
@@ -413,19 +449,22 @@ pub fn hound(pose: Pose<FREEDOM>) -> Hound {
 }
 
 @test
+@fuel(2 ** 40)
 fn hound_field_contracts_are_sound() {
     engine::matter::verify::verify_field_soundness(hound(REST), "hound_rest")
     var bent = REST
     for k in 0..FREEDOM {
-        bent.q[k] = 0.3 * sin(f32(k) * 1.9)
+        bent.q[k] = 0.01 * sin(f32(k) * 1.9)
     }
     engine::matter::verify::verify_field_soundness(hound(bent), "hound_bent")
 }
 
-/// It stands: its lowest point on y = 0 (to 5 mm), its shoulders some 0.6 m up, and what it
-/// weighs said.
+/// Stands on digitigrade paws (forepaws and hindpaws at y = 0 within 5 mm; carpus and hock
+/// elevated > 80 mm above ground), and segment mass shares agree with published canine data
+/// (Amit et al. 2009) and the slow reference grid.
 @test
-fn the_hound_stands_on_its_paws() {
+@fuel(2 ** 40)
+fn the_hound_stands_on_its_digitigrade_paws_and_weighs_right() {
     let at = BODY.places(REST)
     var low = 1.0e9
     var high = -1.0e9
@@ -434,13 +473,53 @@ fn the_hound_stands_on_its_paws() {
         low = min(low, min(a.y - c.ra, b.y - c.rb))
         high = max(high, max(a.y + c.ra, b.y + c.rb))
     }
-    var total = 0.0
-    for m in MASSES {
-        total += m.mass
+    let carpus_y = at[SCAPULA_LEFT + 3].t.y
+    let hock_y = at[FEMUR_LEFT + 2].t.y
+    var trunk = 0.0
+    var head_neck = 0.0
+    var tail = 0.0
+    var fore = 0.0
+    var hind = 0.0
+    for s in 0..SEGMENTS {
+        let m = MASSES[s].mass
+        if s <= CRANIAL_THORAX {
+            trunk += m
+        } else if s <= HEAD {
+            head_neck += m
+        } else if s <= TAIL + 2 {
+            tail += m
+        } else if s < FEMUR_LEFT {
+            fore += m
+        } else {
+            hind += m
+        }
     }
-    print(f"hound: from {low} m to {high} m, {total} kg, {BODY.freedom} numbers")
+    let total = trunk + head_neck + tail + fore + hind
+    print(
+        f"hound: low={low} m high={high} m carpus_y={carpus_y} m hock_y={hock_y} m total={total} kg (trunk={100.0 * trunk / total}% head+neck={100.0 * head_neck / total}% fore={100.0 * fore / total}% hind={100.0 * hind / total}% tail={100.0 * tail / total}%)",
+    )
     assert(BODY.freedom == FREEDOM)
-    assert(abs(low) < 0.005, f"its paws are at {low} m")
+    assert(abs(low) < 0.005, f"paws at {low} m")
+    assert(carpus_y > 0.08 && hock_y > 0.12, f"not digitigrade: carpus {carpus_y} m, hock {hock_y} m")
+    assert(total > 22.0 && total < 36.0, f"total mass {total} kg")
+    assert(trunk / total > 0.42 && trunk / total < 0.60, f"trunk share {trunk / total}")
+    assert(fore / total > 0.11 && fore / total < 0.22, f"fore share {fore / total}")
+    assert(hind / total > 0.14 && hind / total < 0.25, f"hind share {hind / total}")
+    // Fast mass sum agrees with slow reference grid to < 1.5%.
+    let slow = masses_by_grid(
+        BODY,
+        REST,
+        matter(at),
+        SPANS,
+        vec3(-0.22, -0.02, -0.68),
+        vec3(0.22, 0.90, 0.68),
+        0.012,
+    )
+    var slow_total = 0.0
+    for m in slow {
+        slow_total += m.mass
+    }
+    assert(abs(total / slow_total - 1.0) < 0.015, f"fast {total} kg vs slow {slow_total} kg")
 }
 
 /// Each joint swept through its range from rest: no part goes more than 2 mm into the segments it

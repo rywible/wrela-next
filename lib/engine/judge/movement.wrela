@@ -435,20 +435,40 @@ pub fn judge_into<const S: u32, const D: u32, const P: u32, W: Surface>(
             // The joint's axes in the world: its parent's frame then its own.
             let axes_q = b[j.parent].q.mul(j.at.q)
             let rel = w_now[k] - w_now[j.parent]
-            for d in 0..nf {
-                let axis_local = if j.kind == Kind::Hinge ||
-                    (j.kind == Kind::Universal && d == 0) ||
-                    (j.kind == Kind::Ball && d == 0) {
-                    vec3(1.0, 0.0, 0.0)
-                } else if (j.kind == Kind::Universal && d == 1) ||
-                    (j.kind == Kind::Ball && d == 2) {
-                    vec3(0.0, 1.0, 0.0)
-                } else { vec3(0.0, 0.0, 1.0) }
-                let axis = axes_q.rotate(axis_local)
-                let tq = dot(jm[k], axis)
-                let st = max(j.strength[d], 1.0e-6)
-                worst = max(worst, abs(tq) / st - 1.0)
-                energy += abs(tq * dot(rel, axis)) * dt
+            if j.kind == Kind::Slide {
+                // Sliding joint: DOFs 0 and 1 are linear forces (N) along local y and z;
+                // DOF 2 is torque (N m) about local x.
+                let slide_axes = [vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)]
+                let q_rate = (body.numbers(poses[f + 1], k) - body.numbers(poses[f - 1], k)) *
+                    (0.5 * rate)
+                for d in 0..2 {
+                    let axis = axes_q.rotate(slide_axes[d])
+                    let fc = dot(jf[k], axis)
+                    let st = max(j.strength[d], 1.0e-6)
+                    worst = max(worst, abs(fc) / st - 1.0)
+                    energy += abs(fc * q_rate[d]) * dt
+                }
+                let ax = axes_q.rotate(vec3(1.0, 0.0, 0.0))
+                let tq = dot(jm[k], ax)
+                let st2 = max(j.strength[2], 1.0e-6)
+                worst = max(worst, abs(tq) / st2 - 1.0)
+                energy += abs(tq * dot(rel, ax)) * dt
+            } else {
+                for d in 0..nf {
+                    let axis_local = if j.kind == Kind::Hinge ||
+                        (j.kind == Kind::Universal && d == 0) ||
+                        ((j.kind == Kind::Ball || j.kind == Kind::Chain) && d == 0) {
+                        vec3(1.0, 0.0, 0.0)
+                    } else if (j.kind == Kind::Universal && d == 1) ||
+                        ((j.kind == Kind::Ball || j.kind == Kind::Chain) && d == 2) {
+                        vec3(0.0, 1.0, 0.0)
+                    } else { vec3(0.0, 0.0, 1.0) }
+                    let axis = axes_q.rotate(axis_local)
+                    let tq = dot(jm[k], axis)
+                    let st = max(j.strength[d], 1.0e-6)
+                    worst = max(worst, abs(tq) / st - 1.0)
+                    energy += abs(tq * dot(rel, axis)) * dt
+                }
             }
         }
         let over = max(worst, 0.0)

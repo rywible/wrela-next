@@ -1,0 +1,100 @@
+// Joint strength from segment cross-section (docs/plans/bodies-and-movement.md, phase 6 step 2).
+//
+// Under geometric similarity (R. McN. Alexander, *Animal Mechanics*, 2nd ed., 1983), a limb of
+// radius `r` carries muscle physiological cross-sectional area proportional to `pi * r²` and
+// moment arm proportional to `r`, so its maximum isometric joint torque scales as
+// `MUSCLE_STRESS * r³` (N m) and a sliding joint's maximum isometric force scales as
+// `MUSCLE_STRESS * r²` (N). No per-body constant is needed: any body's strengths follow directly
+// from its declared `Cone` geometry.
+
+use body::body::Body
+use body::joint::Kind
+use body::skin::Cone
+use std::math::PI
+
+/// Specific tension (isometric peak stress) of mammalian skeletal muscle: 300,000 N/m² (30 N/cm²;
+/// F. E. Zajac, "Muscle and tendon: properties, models, scaling, and application to biomechanics
+/// and motor control", *Crit. Rev. Biomed. Eng.* 17(4), 1989; R. McN. Alexander, 1983).
+pub const MUSCLE_STRESS: f32 = 300000.0
+
+/// Effective agonist PCSA share of geometric limb cross-section `pi * r²` including pennation
+/// (~0.45 agonist volume share × ~2.0 pennation PCSA-to-ACSA factor ≈ 0.90).
+pub const AGONIST_PCSA_SHARE: f32 = 0.90
+
+/// Effective muscle moment arm as a fraction of segment radius `r` for flexion/extension (`x`),
+/// abduction/adduction (`z`), and axial twist (`y`).
+pub const LEVER_FLEX: f32 = 0.50
+pub const LEVER_SIDE: f32 = 0.40
+pub const LEVER_TWIST: f32 = 0.25
+
+/// Maximum isometric torque (N m) about flexion, lateral, and twist axes for a segment of
+/// effective radius `r` (m) crossing a joint.
+pub fn torque_from_radius(r: f32) -> vec3 {
+    let pcsa = AGONIST_PCSA_SHARE * PI * r * r
+    let f_max = MUSCLE_STRESS * pcsa
+    vec3(f_max * LEVER_FLEX * r, f_max * LEVER_SIDE * r, f_max * LEVER_TWIST * r)
+}
+
+/// Maximum isometric linear force (N) along a sliding joint (e.g. a quadruped scapula on the
+/// thorax) for a segment of effective radius `r` (m): `0.45 * pi * r² * MUSCLE_STRESS`.
+pub fn slide_force_from_radius(r: f32) -> f32 {
+    0.45 * PI * r * r * MUSCLE_STRESS
+}
+
+/// Effective proximal cross-sectional radius (m) of segment `s` from its declared `Cone` parts.
+pub fn segment_radius<const P: u32>(parts: [Cone; P], s: u32) -> f32 {
+    var best = 0.0
+    for c in parts {
+        if c.a.on == s {
+            best = max(best, c.ra)
+        }
+        if c.b.on == s {
+            best = max(best, c.rb)
+        }
+    }
+    best
+}
+
+/// Returns a copy of `b` with each non-root joint's `strength` computed from the cross-section of
+/// its segment (or its parent segment if the segment carries no part of its own).
+pub fn from_cross_sections<const S: u32, const P: u32>(b: Body<S>, parts: [Cone; P]) -> Body<S> {
+    var out = b
+    for s in 1..S {
+        var r = segment_radius(parts, s)
+        if r <= 1.0e-4 {
+            r = segment_radius(parts, out.segments[s].joint.parent)
+        }
+        let tq = torque_from_radius(r)
+        let k = out.segments[s].joint.kind
+        out.segments[s].joint.strength = match k {
+            Kind::Fixed => vec3(0.0),
+            Kind::Hinge => vec3(tq.x, 0.0, 0.0),
+            Kind::Universal => vec3(tq.x, tq.z, 0.0),
+            Kind::Ball | Kind::Chain => tq,
+            Kind::Slide => {
+                let f = slide_force_from_radius(r)
+                vec3(f, f, tq.x)
+            },
+        }
+    }
+    out
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+@test
+fn cross_section_strengths_match_published_scale() {
+    // Human thigh (~85 mm radius): ~260 N m flexion (Anderson et al. 2007: ~220-260 N m).
+    let thigh = torque_from_radius(0.085)
+    assert(thigh.x > 200.0 && thigh.x < 320.0, f"thigh torque {thigh.x} N m")
+    // Human elbow (~50 mm radius): ~53 N m (Holzbaur et al. 2007: ~55-75 N m).
+    let arm = torque_from_radius(0.050)
+    assert(arm.x > 40.0 && arm.x < 80.0, f"arm torque {arm.x} N m")
+    // Cubic scaling: doubling radius multiplies torque by 8x.
+    let doubled = torque_from_radius(0.100)
+    assert(abs(doubled.x / arm.x - 8.0) < 1.0e-4, f"cubic scaling {doubled.x / arm.x}")
+    // Quadratic scaling for linear slide force: doubling radius multiplies force by 4x.
+    let f1 = slide_force_from_radius(0.050)
+    let f2 = slide_force_from_radius(0.100)
+    assert(abs(f2 / f1 - 4.0) < 1.0e-4, f"quadratic slide scaling {f2 / f1}")
+}

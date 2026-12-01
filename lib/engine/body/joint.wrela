@@ -34,6 +34,13 @@ pub enum Kind: Copy + Eq {
     Hinge,
     Universal,
     Ball,
+    /// A spine or tail link: 3 rotational degrees of freedom (swing + twist) whose range is
+    /// derived from a curvature limit `kappa` (rad/m) times the segment length (phase 6 step 1).
+    Chain,
+    /// A gliding-and-turning joint (e.g. a quadruped scapula on the thorax without a clavicle):
+    /// translates along local y (`q.x`, m) and local z (`q.y`, m) and rotates about local x
+    /// (`q.z`, rad) (phase 6 step 0).
+    Slide,
 }
 
 /// How many numbers a joint of `kind` has.
@@ -43,6 +50,8 @@ pub fn freedom(kind: Kind) -> u32 {
         Kind::Hinge => 1,
         Kind::Universal => 2,
         Kind::Ball => 3,
+        Kind::Chain => 3,
+        Kind::Slide => 3,
     }
 }
 
@@ -126,12 +135,52 @@ pub fn turn(kind: Kind, q: vec3) -> Quat {
         Kind::Fixed => Quat::identity(),
         Kind::Hinge => about(vec3(1.0, 0.0, 0.0), q.x),
         Kind::Universal => about(vec3(1.0, 0.0, 0.0), q.x).mul(about(vec3(0.0, 1.0, 0.0), q.y)),
-        Kind::Ball => turn_of_vector(vec3(q.x, 0.0, q.y)).mul(about(vec3(0.0, 1.0, 0.0), q.z)),
+        Kind::Ball | Kind::Chain => {
+            turn_of_vector(vec3(q.x, 0.0, q.y)).mul(about(vec3(0.0, 1.0, 0.0), q.z))
+        },
+        Kind::Slide => about(vec3(1.0, 0.0, 0.0), q.z),
     }
 }
 
+/// The translation that a joint of `kind` makes with numbers `q`, in the joint's frame (m).
+pub fn shift(kind: Kind, q: vec3) -> vec3 {
+    match kind {
+        Kind::Slide => vec3(0.0, q.x, q.y),
+        _ => vec3(0.0),
+    }
+}
+
+/// Builds a `Kind::Chain` joint from a segment length `seg_len` (m) and maximum curvature
+/// `(flex_lo, flex_hi)` (rad/m), lateral curvature `lat_max` (rad/m), and axial twist rate
+/// `twist_max` (rad/m).
+pub fn chain_joint(
+    parent: u32,
+    at: Frame,
+    seg_len: f32,
+    flex_lo: f32,
+    flex_hi: f32,
+    lat_max: f32,
+    twist_max: f32,
+    strength: vec3,
+) -> Joint {
+    let l = max(seg_len, 1.0e-3)
+    Joint {
+        kind: Kind::Chain,
+        parent,
+        at,
+        lo: vec3(flex_lo * l, -lat_max * l, -twist_max * l),
+        hi: vec3(flex_hi * l, lat_max * l, twist_max * l),
+        strength,
+    }
+}
+
+/// Bending curvature (rad/m) of a `Kind::Chain` link with numbers `q` and length `seg_len` (m).
+pub fn chain_curvature(q: vec3, seg_len: f32) -> f32 {
+    length(q.xy) / max(seg_len, 1.0e-3)
+}
+
 /// The numbers of a joint of `kind` nearest to making turn `r` (in the joint's frame): exact
-/// for a ball joint, and for the others the part of `r` they can make.
+/// for a ball/chain joint, and for the others the part of `r` they can make.
 pub fn numbers_of(kind: Kind, r: Quat) -> vec3 {
     var v = r.v
     if v.w < 0.0 {
@@ -148,7 +197,7 @@ pub fn numbers_of(kind: Kind, r: Quat) -> vec3 {
             let rest = about(vec3(1.0, 0.0, 0.0), a).inverse().mul(Quat { v })
             vec3(a, 2.0 * atan2(rest.v.y, rest.v.w), 0.0)
         },
-        Kind::Ball => {
+        Kind::Ball | Kind::Chain => {
             // The twist about y, then the swing that is left.
             let tw = vec4(0.0, v.y, 0.0, v.w)
             let l = length(tw)
@@ -158,6 +207,7 @@ pub fn numbers_of(kind: Kind, r: Quat) -> vec3 {
             let s = vector_of_turn(swing)
             vec3(s.x, s.z, angle)
         },
+        Kind::Slide => vec3(0.0, 0.0, 2.0 * atan2(v.x, v.w)),
     }
 }
 
@@ -185,7 +235,7 @@ impl Joint {
                 let d = abs(q.xy - c) - h
                 length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0)
             },
-            Kind::Ball => {
+            Kind::Ball | Kind::Chain => {
                 // The swing's half axis on the side it leans to: `hi` for a positive number,
                 // `-lo` for a negative one.
                 let ax = if q.x >= 0.0 { self.hi.x } else { -self.lo.x }
@@ -194,12 +244,19 @@ impl Joint {
                 let twist = max(self.lo.z - q.z, q.z - self.hi.z)
                 max(swing, twist)
             },
+            Kind::Slide => {
+                // Signed distance to the 3D box `[lo, hi]` (two slide axes in m, one hinge in rad).
+                let c = 0.5 * (self.lo + self.hi)
+                let h = 0.5 * (self.hi - self.lo)
+                let d = abs(q - c) - h
+                length(max(d, vec3(0.0))) + min(max(d.x, max(d.y, d.z)), 0.0)
+            },
         }
     }
 
-    /// The numbers in its range nearest `q` along its own axes: a hinge's and a universal joint's
-    /// numbers each held to its interval; a ball joint's twist held to its interval and its swing
-    /// drawn in along its direction to the edge of its cone (the ellipse of its quarter).
+    /// The numbers in its range nearest `q` along its own axes: a hinge's, universal's, and
+    /// slide's numbers each held to its interval; a ball/chain joint's twist held to its interval
+    /// and its swing drawn in along its direction to the edge of its cone.
     pub fn clamped(self, q: vec3) -> vec3 {
         match self.kind {
             Kind::Fixed => vec3(0.0),
@@ -209,13 +266,18 @@ impl Joint {
                 clamp(q.y, self.lo.y, self.hi.y),
                 0.0,
             ),
-            Kind::Ball => {
+            Kind::Ball | Kind::Chain => {
                 let ax = max(if q.x >= 0.0 { self.hi.x } else { -self.lo.x }, 1.0e-4)
                 let ay = max(if q.y >= 0.0 { self.hi.y } else { -self.lo.y }, 1.0e-4)
                 let k = length(q.xy / vec2(ax, ay))
                 let swing = if k > 1.0 { q.xy / k } else { q.xy }
                 vec3(swing.x, swing.y, clamp(q.z, self.lo.z, self.hi.z))
             },
+            Kind::Slide => vec3(
+                clamp(q.x, self.lo.x, self.hi.x),
+                clamp(q.y, self.lo.y, self.hi.y),
+                clamp(q.z, self.lo.z, self.hi.z),
+            ),
         }
     }
 
@@ -225,9 +287,10 @@ impl Joint {
         gradient(|x: vec3| j.range(x), q)
     }
 
-    /// Its turn with numbers `q`, in the parent's frame: its frame, then its kind's turn.
+    /// Its placement with numbers `q`, in the parent's frame: its frame, then its kind's
+    /// translation and turn.
     pub fn placed(self, q: vec3) -> Frame {
-        self.at.then(Frame { q: turn(self.kind, q), t: vec3(0.0) })
+        self.at.then(Frame { q: turn(self.kind, q), t: shift(self.kind, q) })
     }
 }
 
@@ -290,4 +353,45 @@ fn a_range_field_is_negative_in_its_range_and_its_gradient_points_out() {
         }
     }
     assert(hinge.range_gradient(vec3(3.0, 0.0, 0.0)).x == 1.0)
+}
+
+@test
+fn chain_and_slide_joints_hold_their_ranges_and_placement() {
+    let ch = chain_joint(
+        parent: 0,
+        at: Frame::identity(),
+        seg_len: 0.12,
+        flex_lo: -2.0,
+        flex_hi: 2.5,
+        lat_max: 2.0,
+        twist_max: 1.5,
+        strength: vec3(80.0),
+    )
+    assert(ch.freedom() == 3)
+    assert(ch.range(vec3(0.0)) < 0.0)
+    // Curvature 2.0 rad/m * 0.12 m = 0.24 rad is in range; 0.35 rad is out.
+    assert(ch.range(vec3(0.24, 0.0, 0.0)) < 0.0)
+    assert(ch.range(vec3(0.35, 0.0, 0.0)) > 0.0)
+    assert(abs(chain_curvature(vec3(0.24, 0.0, 0.0), 0.12) - 2.0) < 1.0e-5)
+    let clamped_ch = ch.clamped(vec3(0.5, 0.4, 0.3))
+    assert(ch.range(clamped_ch) <= 1.0e-5)
+
+    // Sliding scapula joint: translates along y, z (m) and rotates about x (rad).
+    let sl = Joint {
+        kind: Kind::Slide,
+        parent: 0,
+        at: Frame { q: Quat::identity(), t: vec3(0.10, 0.0, 0.0) },
+        lo: vec3(-0.04, -0.03, -0.45),
+        hi: vec3(0.04, 0.03, 0.45),
+        strength: vec3(800.0, 800.0, 60.0),
+    }
+    assert(sl.freedom() == 3)
+    assert(sl.range(vec3(0.0)) < 0.0)
+    assert(sl.range(vec3(0.05, 0.0, 0.0)) > 0.0)
+    let g_sl = sl.range_gradient(vec3(0.06, 0.0, 0.0))
+    assert(g_sl.x > 0.5, f"slide gradient {g_sl}")
+    let f = sl.placed(vec3(0.02, -0.01, 0.3))
+    assert(length(f.t - vec3(0.10, 0.02, -0.01)) < 1.0e-6, f"slide pos {f.t}")
+    let back = numbers_of(Kind::Slide, f.q)
+    assert(abs(back.z - 0.3) < 1.0e-5, f"slide angle {back.z}")
 }
