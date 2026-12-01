@@ -567,21 +567,24 @@ def main():
                         act_c = act.clamp(-3.0, 3.0) if sim.muscles else act.clamp(-1.0, 1.0)
                         power = sim.step(act_c)
                         # Universal body-agnostic objective (phase 6 step 3):
-                        # 1. Multi-scale Froude-normalized velocity tracking + forward progress
-                        #    (strong gradient from standstill across walk, trot, and gallop!).
+                        # 1. Zero-standstill-trap velocity tracking: when asked to move, standstill
+                        #    gets 0.0 reward (never a local optimum!), climbing smoothly to 1.0 at target speed.
                         v_xz = sim.qvel[:, [0, 2]]
                         v_err_n = ((v_xz - wish_vel) ** 2).sum(-1) / (v_char * v_char)
                         wish_spd = wish_vel.norm(dim=-1)
+                        moving = wish_spd > 0.05
                         wish_dir = wish_vel / wish_spd.clamp(min=1e-4)[:, None]
                         v_along = (v_xz * wish_dir).sum(-1)
-                        r_prog = torch.where(
-                            wish_spd > 0.05,
-                            (v_along / wish_spd.clamp(min=0.05)).clamp(min=0.0, max=1.0),
-                            torch.exp(-4.0 * (v_xz ** 2).sum(-1) / (v_char * v_char)),
-                        )
-                        r_vel = 0.45 * torch.exp(-2.0 * v_err_n) + 0.35 * torch.exp(-0.35 * v_err_n) + 0.20 * r_prog
-                        # 2. Heading alignment & upright posture & root height above local ground.
+                        r_prog = (v_along / wish_spd.clamp(min=0.05)).clamp(min=0.0, max=1.05)
+                        r_move = r_prog.clamp(max=1.0) * (0.5 + 0.5 * torch.exp(-2.0 * v_err_n))
+                        r_stand = torch.exp(-4.0 * (v_xz ** 2).sum(-1) / (v_char * v_char))
+                        r_vel = torch.where(moving, r_move, r_stand)
+                        # Body-agnostic alternating swing clearance bonus when moving (breaks frozen stance).
                         h0 = sim.terrain_height(sim.qpos[:, 0], sim.qpos[:, 2])
+                        fh = sim.terrain_height(sim.xpos[:, sim.feet, 0], sim.xpos[:, sim.feet, 2])
+                        in_air = ((sim.xpos[:, sim.feet, 1] - fh) > max(0.02, 0.06 * sim.leg_len)).float().mean(-1)
+                        r_swing = torch.where(moving, 0.12 * torch.minimum(in_air, 1.0 - in_air) * 2.0, torch.zeros_like(in_air))
+                        # 2. Heading alignment & upright posture & root height above local ground.
                         cur_up = track.quat_rotate(sim.xquat[:, 1], local_up)
                         cur_fwd = track.quat_rotate(sim.xquat[:, 1], local_fwd)
                         fwd_xz = cur_fwd[:, [0, 2]]
@@ -593,11 +596,10 @@ def main():
                         r_post = 0.4 * torch.exp(-3.0 * h_err) + 0.3 * r_up + 0.3 * r_face
                         # 3. Energy per metre / metabolic power normalized by body weight * v_char.
                         p_norm = power / max(sim.total_mass * 9.81 * v_char, 1.0)
-                        # 4. Posture-gated velocity + multiplicative energy efficiency & smoothness
-                        #    (standing still when asked to run never beats stepping!).
+                        # 4. Posture-gated velocity + swing clearance + multiplicative energy efficiency & smoothness.
                         da = act_c - sim.last_act
                         r_smooth = a.rate_weight * (da * da).mean(-1)
-                        r_tot = (0.10 + 0.90 * r_vel) * r_post * torch.exp(-a.cot_weight * p_norm * 2.0 - r_smooth)
+                        r_tot = (r_vel + r_swing) * r_post * torch.exp(-a.cot_weight * p_norm * 2.0 - r_smooth)
                         if a.range_weight > 0.0 and sim.balls:
                             r_tot = r_tot * torch.exp(-a.range_weight * track.range_excess(sim))
                         sim.last_act = act_c
