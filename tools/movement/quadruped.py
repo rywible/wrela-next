@@ -254,6 +254,8 @@ class BodySim:
             yaw = torch.rand(k, device=self.dev, generator=self.gen) * 2.0 * math.pi
             dq = torch.stack([torch.cos(0.5 * yaw), torch.zeros_like(yaw), torch.sin(0.5 * yaw), torch.zeros_like(yaw)], -1)
             q[:, 3:7] = track.quat_mul(dq, q[:, 3:7])
+        if self.hf_grid is not None:
+            q[:, 1] = q[:, 1] + self.terrain_height(q[:, 0], q[:, 2])
         self.qpos[idx] = q
         self.qvel[idx] = 0.0
         self.warm[idx] = 0.0

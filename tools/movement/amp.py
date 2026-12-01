@@ -377,11 +377,69 @@ def observe(sim, task):
             [0.35, 0.0, 0.0], [-0.35, 0.0, 0.0],
         ], device=sim.dev)
         p_world = T.quat_rotate(hq_fwd[:, None].expand(-1, 5, -1), probes[None].expand(n, -1, -1))
-        scan = terrain_height(hf_grid, hf_span, root_x[:, 0:1] + p_world[..., 0], root_x[:, 2:3] + p_world[..., 2]) - h0[:, None]
+        if hf_grid is not None:
+            scan = terrain_height(hf_grid, hf_span, root_x[:, 0:1] + p_world[..., 0], root_x[:, 2:3] + p_world[..., 2]) - h0[:, None]
+        elif getattr(sim, "slope_up_xz", None) is not None:
+            # Elevation along -g_hat for tilted-gravity slope worlds.
+            up_xz = sim.slope_up_xz
+            scan = p_world[..., 0] * up_xz[:, 0:1] + p_world[..., 2] * up_xz[:, 1:2]
+        else:
+            scan = torch.zeros(n, 5, device=sim.dev)
         parts.append(scan)
     if sim.read_last:
         parts.append(sim.applied if sim.activation_ms > 0.0 else sim.last_act)
     return torch.cat(parts, -1)
+
+
+def terrain_reset(sim, which):
+    """Resets worlds `which` and lifts root onto local terrain heightfield when non-flat."""
+    sim.reset(which)
+    hf_grid = getattr(sim, "hf_grid", None)
+    if hf_grid is not None:
+        idx = which.nonzero().flatten()
+        if idx.numel() > 0:
+            h0 = terrain_height(hf_grid, sim.hf_span, sim.qpos[idx, 0], sim.qpos[idx, 2])
+            sim.qpos[idx, 1] = sim.qpos[idx, 1] + h0
+            mjw.kinematics(sim.m, sim.d)
+
+
+def load_agent_compat(agent, norm, ck, n_obs, n_act, has_read_last, dev):
+    """Loads policy/critic + obs normalizer from `ck`, zero-expanding inserted columns when `n_obs`
+    grows (e.g. adding `--spells` +2 or `--terrain` +5 before the trailing `read_last` slice)."""
+    old_obs = ck.get("n_obs", 0)
+    if ck.get("n_act") != n_act or old_obs <= 0 or old_obs > n_obs:
+        return False
+    if old_obs == n_obs:
+        agent.load_state_dict(ck["agent"])
+        norm.load(ck["norm"], dev)
+        return True
+    extra = n_obs - old_obs
+    tail = n_act if (has_read_last and old_obs > n_act) else 0
+    prefix = old_obs - tail
+    sd = {k: v.clone() for k, v in ck["agent"].items()}
+    for key in ("pi.0.weight", "v.0.weight"):
+        if key in sd and sd[key].shape[1] == old_obs:
+            w_old = sd[key]
+            w_new = torch.zeros(w_old.shape[0], n_obs, dtype=w_old.dtype)
+            w_new[:, :prefix] = w_old[:, :prefix]
+            if tail > 0:
+                w_new[:, prefix + extra:] = w_old[:, prefix:]
+            sd[key] = w_new
+    agent.load_state_dict(sd)
+    ns = ck["norm"]
+    mean_new = torch.zeros(n_obs, device=dev)
+    var_new = torch.ones(n_obs, device=dev)
+    old_m = ns["mean"].to(dev)
+    old_v = ns["var"].to(dev)
+    mean_new[:prefix] = old_m[:prefix]
+    var_new[:prefix] = old_v[:prefix]
+    if tail > 0:
+        mean_new[prefix + extra:] = old_m[prefix:]
+        var_new[prefix + extra:] = old_v[prefix:]
+    norm.mean.copy_(mean_new)
+    norm.var.copy_(var_new)
+    norm.count = ns["count"]
+    return True
 
 
 def apply_amp_action(sim, act, mid, half):
@@ -407,6 +465,11 @@ def remember(sim, clips, hist_q, hist_x, which):
     i = torch.maximum(g[:, None] - back, start[:, None])
     hist_q[idx] = clips.q[i]
     hist_x[idx] = clips.x[i]
+    hf_grid = getattr(sim, "hf_grid", None)
+    if hf_grid is not None:
+        h0 = terrain_height(hf_grid, sim.hf_span, sim.qpos[idx, 0], sim.qpos[idx, 2])
+        hist_q[idx, :, 1] = hist_q[idx, :, 1] + h0[:, None]
+        hist_x[idx, :, :, 1] = hist_x[idx, :, :, 1] + h0[:, None, None]
 
 
 def load_allow(path):
@@ -464,7 +527,7 @@ def main():
     p.add_argument("--fastest", type=float, default=2.0, help="the fastest wish (m/s)")
     p.add_argument("--episode", type=int, default=300, help="the most frames of a world before it starts again")
     p.add_argument("--eval-every", type=int, default=200)
-    p.add_argument("--target-kl", type=float, default=0.008)
+    p.add_argument("--target-kl", type=float, default=0.02)
     p.add_argument("--task", default="walk", choices=["walk", "cast", "parry", "dodge"],
                    help="what the net is rewarded for beside the style (tools/movement/tasks.py)")
     p.add_argument("--test-frames", type=int, default=600, help="the goal test's frames (20 s)")
@@ -511,7 +574,7 @@ def goal_test(a, sim, agent, norm, clips, head, fall_height, frames=600, kept=16
     sim.gen = gen
     kept = min(kept, sim.n)
     sim.start_share = 0.0
-    sim.reset(torch.ones(sim.n, dtype=torch.bool, device=sim.dev))
+    terrain_reset(sim, torch.ones(sim.n, dtype=torch.bool, device=sim.dev))
     mjw.kinematics(sim.m, sim.d)
     spells = tasks.load_spells(a.spells)
     task = tasks.make(a.task, sim, gen, a.fastest, spells=spells)
@@ -559,6 +622,7 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
     sim.terrain_kind = a.terrain
     sim.hf_grid = torch.tensor(hfield[0], device=dev, dtype=torch.float32) if hfield is not None else None
     sim.hf_span = float(hfield[1]) if hfield is not None else 12.0
+    sim.slope_up_xz = None
     if a.terrain == "slopes":
         ang = (torch.rand(a.worlds, 2, device=dev, generator=gen) * 2.0 - 1.0) * (10.0 * math.pi / 180.0)
         g_vec = torch.stack([
@@ -567,6 +631,7 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
             9.81 * torch.sin(ang[:, 1]),
         ], -1)
         sim.m.opt.gravity = wp.from_torch(g_vec.contiguous().float(), dtype=wp.vec3)
+        sim.slope_up_xz = -g_vec[:, [0, 2]] / 9.81
     sim.activation_ms = a.activation_ms
     sim.read_last = a.read_last
     sim.rate_weight = a.rate_weight
@@ -579,7 +644,7 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
     fall_height = a.fall * clips.root_height
     print(f"sim: {a.worlds} worlds, {len(clips.train)} style clips ({len(head['names'])} total), "
           f"root height {clips.root_height:.3f} m, set up in {time.time() - t0:.0f} s", flush=True)
-    sim.reset(torch.ones(a.worlds, dtype=torch.bool, device=dev))
+    terrain_reset(sim, torch.ones(a.worlds, dtype=torch.bool, device=dev))
     N, H = a.worlds, a.horizon
     hist_q = torch.zeros(N, WINDOW, sim.nq, device=dev)
     hist_x = torch.zeros(N, WINDOW, sim.active.numel(), 3, device=dev)
@@ -617,10 +682,8 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
         ck = torch.load(a.init, map_location=dev, weights_only=False)
         if "disc" in ck:
             disc.load(ck["disc"], dev)
-        if ck.get("n_obs") == n_obs and ck.get("n_act") == n_act:
-            agent.load_state_dict(ck["agent"])
-            norm.load(ck["norm"], dev)
-            print(f"amp: initialized policy + disc from {a.init}", flush=True)
+        if load_agent_compat(agent, norm, ck, n_obs, n_act, a.read_last, dev):
+            print(f"amp: initialized policy + disc from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
         else:
             print(f"amp: initialized disc from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
     obs_buf = torch.zeros(H, N, n_obs, device=dev)
@@ -683,7 +746,7 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
                 ep_task += float(r_task.mean())
                 ep_fall += float(fell.float().mean())
                 again = fell | ended
-                sim.reset(again)
+                terrain_reset(sim, again)
                 remember(sim, clips, hist_q, hist_x, again)
                 age[again] = 0
                 task.after(again)

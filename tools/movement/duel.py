@@ -186,13 +186,15 @@ class DuelArena:
     """N parallel two-caster duels (caster at z=0 facing +z, parrier at z=D facing -z) sharing
     exact declared spells (`spells.json`) with cast recoil and parry impact forces."""
 
-    # Duel observation dimensions added to each body's proprioception:
-    # Caster (14): target_from_palm (3), target_from_root (3), time_to_launch (1), active (1),
-    #              opponent_rel (3), spell_mass (1), spell_mom (1), firing (1).
+    # Duel observation dimensions added to each body's proprioception (first 16 match `tasks.Timed`
+    # with `--spells` exactly so `--init-caster` / `--init-parrier` transfer 100% of weights):
+    # Caster (20): target_from_palm (3), target_from_root (3), time_to_launch (1), active (1),
+    #              zeros (3), spell_vel (3), spell_mass (1), spell_mom (1),
+    #              opponent_rel (3), firing (1).
     # Parrier (20): intercept_from_palm (3), intercept_from_root (3), time_to_impact (1), active (1),
-    #               spell_from_root (3), spell_vel (3), caster_palm_from_root (3),
-    #               spell_mass (1), spell_mom (1), launched (1).
-    N_CASTER_OBS = 14
+    #               spell_from_root (3), spell_vel (3), spell_mass (1), spell_mom (1),
+    #               caster_palm_from_root (3), launched (1).
+    N_CASTER_OBS = 20
     N_PARRIER_OBS = 20
 
     def __init__(self, c_sim, p_sim, spells, gen):
@@ -232,8 +234,10 @@ class DuelArena:
         self.imp_force = torch.zeros(n, 3, device=dev)
         self.imp_left = torch.zeros(n, dtype=torch.long, device=dev)
         self.imp_palm = torch.zeros(n, dtype=torch.long, device=dev)
-        # Tracking metrics.
+        # Tracking metrics (including real closest-approach tick offset within arrival window).
         self.counted = torch.ones(n, dtype=torch.bool, device=dev)
+        self.best_pd = torch.full((n,), 1e9, device=dev)
+        self.best_tick = torch.zeros(n, dtype=torch.long, device=dev)
         self.parry_dists = []
         self.parry_stopped = []
         self.parry_tick_errs = []
@@ -256,6 +260,8 @@ class DuelArena:
         self.flight_left[idx] = 0
         self.imp_left[idx] = 0
         self.imp_force[idx] = 0.0
+        self.best_pd[idx] = 1e9
+        self.best_tick[idx] = 0
         self.c_sim.xfrc[idx] = 0.0
         self.p_sim.xfrc[idx] = 0.0
 
@@ -334,7 +340,11 @@ class DuelArena:
             tasks.in_heading(c_sim, self.cast_pt - palm) * windup,
             tasks.in_heading(c_sim, self.cast_pt - root) * windup,
             (self.timer.float() / c_sim.rate)[:, None] * windup,
-            windup, opp_rel, mass * windup, mom * windup, firing,
+            windup,
+            torch.zeros(self.n, 3, device=self.dev),
+            tasks.in_heading(c_sim, self.spell_vel) * 0.1 * windup,
+            mass * windup, mom * windup,
+            opp_rel, firing,
         ], -1)
 
     def observe_parrier(self):
@@ -356,7 +366,8 @@ class DuelArena:
             active,
             tasks.in_heading(p_sim, self.spell_pos - root) * launched * 0.2,
             tasks.in_heading(p_sim, self.spell_vel) * 0.1 * active,
-            c_palm_rel, mass * active, mom * active, launched,
+            mass * active, mom * active,
+            c_palm_rel, launched,
         ], -1)
 
     def step_rewards(self):
@@ -379,6 +390,11 @@ class DuelArena:
         p_soon = torch.exp(-ticks_left.clamp(min=0).float() / 8.0)
         r_p = torch.where(self.phase > 0, torch.exp(-4.0 * pd * pd) * (0.2 + 0.8 * p_soon),
                           torch.full_like(pd, 0.5))
+        # Track closest-approach tick within the final 6 ticks before/at arrival (`flight_left in [0..6]`).
+        in_win = (self.phase == 2) & (self.flight_left >= 0) & (self.flight_left <= 6)
+        better = in_win & (pd < self.best_pd)
+        self.best_pd = torch.where(better, pd, self.best_pd)
+        self.best_tick = torch.where(better, self.flight_left, self.best_tick)
         arrive_now = (self.phase == 2) & (self.flight_left == 0)
         r_p = r_p + torch.where(arrive_now, 6.0 * torch.exp(-(pd / tasks.AT_TICK) ** 2), torch.zeros_like(r_p))
         if arrive_now.any():
@@ -397,7 +413,11 @@ class DuelArena:
                 m = arrive_now & self.counted
                 self.parry_dists.append(pd[m].detach().cpu())
                 self.parry_stopped.append(caught[m].float().cpu())
-                self.parry_tick_errs.append(torch.zeros(int(m.sum())))
+                # Tick error is 0 when stopped at exact arrival tick, else offset to closest approach.
+                terr = torch.where(caught[m], torch.zeros_like(self.best_tick[m]), self.best_tick[m])
+                self.parry_tick_errs.append(terr.float().cpu())
+            self.best_pd[arrive_now] = 1e9
+            self.best_tick[arrive_now] = 0
         return r_c, r_p, launch_now, arrive_now
 
     def advance(self, launch_now, arrive_now, again):
@@ -449,13 +469,15 @@ class DuelArena:
         if self.parry_dists:
             pd = torch.cat(self.parry_dists)
             ps = torch.cat(self.parry_stopped)
+            pt = torch.cat(self.parry_tick_errs)
             self.parry_dists, self.parry_stopped, self.parry_tick_errs = [], [], []
             out["parries"] = int(pd.numel())
             out["parry_median_mm"] = 1000.0 * float(pd.median())
             out["parry_p95_mm"] = 1000.0 * float(pd.quantile(0.95))
             out["parry_within_20mm"] = float((pd < 0.02).float().mean())
             out["parry_stopped"] = float(ps.mean())
-            out["parry_tick_err"] = 0.0
+            out["parry_tick_err_mean"] = float(pt.mean())
+            out["parry_tick_err_median"] = float(pt.median())
         return out
 
 
@@ -463,13 +485,11 @@ def observe_body(sim, task_obs):
     T = track
     hq = T.quat_conj(T.heading(sim.xquat[:, 1]))
     h_act = hq[:, None].expand(-1, sim.active.numel(), -1)
-    ex = torch.tensor([1.0, 0.0, 0.0], device=sim.dev).expand(sim.n, 3)
-    ey = torch.tensor([0.0, 1.0, 0.0], device=sim.dev).expand(sim.n, 3)
     local = T.quat_mul(hq, sim.xquat[:, 1])
     rel_x = T.quat_rotate(h_act, sim.xpos[:, sim.active] - sim.xpos[:, 1:2])[:, 1:]
     parts = [
-        sim.qpos[:, 1:2], T.quat_rotate(local, ex), T.quat_rotate(local, ey),
-        T.quat_rotate(hq, sim.qvel[:, :3]), T.quat_rotate(hq, sim.qvel[:, 3:6]),
+        sim.qpos[:, 1:2], T.rot6d(local),
+        T.quat_rotate(hq, sim.qvel[:, :3]), T.quat_rotate(local, sim.qvel[:, 3:6]),
         sim.qpos[:, 7:], sim.qvel[:, 6:] * 0.1,
         rel_x.reshape(sim.n, -1), task_obs,
     ]
@@ -582,6 +602,14 @@ def train_duels(a, run, dev, gen, head, refs, mjm):
         if "disc" in ck:
             disc.load(ck["disc"], dev)
             print(f"duel: loaded discriminator from {a.init_disc}", flush=True)
+    if a.init_caster:
+        ck = torch.load(a.init_caster, map_location=dev, weights_only=False)
+        if amp.load_agent_compat(c_agent, c_norm, ck, n_c_obs, n_act, a.read_last, dev):
+            print(f"duel: warm-started caster from {a.init_caster} (obs {ck.get('n_obs')} -> {n_c_obs})", flush=True)
+    if a.init_parrier:
+        ck = torch.load(a.init_parrier, map_location=dev, weights_only=False)
+        if amp.load_agent_compat(p_agent, p_norm, ck, n_p_obs, n_act, a.read_last, dev):
+            print(f"duel: warm-started parrier from {a.init_parrier} (obs {ck.get('n_obs')} -> {n_p_obs})", flush=True)
     age = torch.zeros(N, dtype=torch.long, device=dev)
     step, samples = 0, 0
     state = run.resume()
@@ -791,6 +819,8 @@ def main():
     p.add_argument("--refs", default="refs.bin")
     p.add_argument("--style-clips", default="")
     p.add_argument("--init-disc", default="")
+    p.add_argument("--init-caster", default="")
+    p.add_argument("--init-parrier", default="")
     p.add_argument("--worlds", type=int, default=2048)
     p.add_argument("--steps", type=int, default=1200)
     p.add_argument("--horizon", type=int, default=32)
@@ -807,7 +837,7 @@ def main():
     p.add_argument("--style", type=float, default=0.45)
     p.add_argument("--episode", type=int, default=300)
     p.add_argument("--eval-every", type=int, default=200)
-    p.add_argument("--target-kl", type=float, default=0.008)
+    p.add_argument("--target-kl", type=float, default=0.02)
     p.add_argument("--test-frames", type=int, default=600)
     p.add_argument("--fall", type=float, default=0.6)
     p.add_argument("--activation-ms", type=float, default=30.0)
