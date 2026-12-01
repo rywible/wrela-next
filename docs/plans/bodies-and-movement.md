@@ -451,6 +451,8 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-12-01 | `p4-all-v4` (A100): phase 4 clean full-import sim-new5 tracker (4572 clips) from s2.pt with fixed warmup guard, log-std -2.9..-3.0, lr 1.5e-4, rate-weight 1.0, smooth 6/6, no perturb, 1500 updates on A100, stopped | 2.05 |
 | 2026-12-01 | `p6-hound-flat` (L4): phase 6 step 5: muscle-driven 27-segment digitigrade hound on flat ground, energy-per-metre + Froude 0..2.6, 2000 updates, stopped | 0.30 |
 | 2026-12-01 | `p6-hound-flat-v2` (L4): phase 6 step 5: muscle-driven 27-segment digitigrade hound on flat ground with torque-scaled multiplicative COT reward, Froude 0..2.6, 2000 updates, stopped | 1.09 |
+| 2026-12-01 | `p4-all-v5` (A100): phase 4 clean full-import sim-new5 tracker (4572 clips) from s2.pt with total KL 0.008, 10-step actor LR ramp, fixed warmup guard, lr 1e-4, log-std -2.9..-3.0, rate-weight 1.0, smooth 6/6, 1500 updates on A100, stopped | 5.18 |
+| 2026-12-01 | `p4-loco-v5` (L4): phase 4 agile locomotion specialist on sim-new5/loco60.bin (923 clips) from s2.pt with total KL 0.008, 10-step actor LR ramp, fixed warmup guard, lr 1e-4, log-std -2.8..-3.0, rate-weight 0.8, smooth 4/4, 2000 updates, stopped | 1.16 |
 
 #### A new machine
 

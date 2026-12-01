@@ -316,15 +316,6 @@ class Sim:
                                          generator=self.gen)]
         span = (self.lengths[c] - 2).clamp(min=1)
         f = (torch.rand(idx.numel(), device=self.dev, generator=self.gen) * span).long()
-        # Fail-point RSI: for clips that failed the last evaluation, start half of resets 0.25-2.0 s
-        # before the failure frame so the tracker focuses directly on hard transitions (turns, push-offs).
-        ff = self.fail_frame[c]
-        use_fail = (ff >= int(0.25 * self.rate)) & (torch.rand(idx.numel(), device=self.dev, generator=self.gen) < 0.5)
-        if use_fail.any():
-            win_hi = (ff - int(0.25 * self.rate)).clamp(min=1)
-            win_lo = (ff - int(2.0 * self.rate)).clamp(min=0)
-            f_fail = win_lo + (torch.rand(idx.numel(), device=self.dev, generator=self.gen) * (win_hi - win_lo + 1).clamp(min=1)).long()
-            f = torch.where(use_fail, torch.minimum(f_fail, span - 1), f)
         first = torch.rand(idx.numel(), device=self.dev, generator=self.gen) < self.start_share
         f = torch.where(first, torch.zeros_like(f), f)
         self.clip[idx] = c
@@ -354,11 +345,7 @@ class Sim:
         (4x normally, 8x once fewer than 15% of clips fail so hard-example mining stays focused on
         the remaining tail) and records each failed clip's failure frame for fail-point RSI."""
         failed = {r["clip"] for r in results if not r["followed"]}
-        for r in results:
-            self.fail_frame[r["clip"]] = -1 if r["followed"] else int(r["frames"])
-        fail_rate = len(failed) / max(len(results), 1)
-        boost = 8.0 if fail_rate < 0.15 else 4.0
-        extra = torch.tensor([boost if int(c) in failed else 1.0 for c in self.train.tolist()],
+        extra = torch.tensor([4.0 if int(c) in failed else 1.0 for c in self.train.tolist()],
                              device=self.dev)
         self.weights = extra
 
@@ -1357,7 +1344,7 @@ def main():
     p.add_argument("--log-std-end", type=float, default=-2.5,
                    help="final action log_std reached at 80%% of training steps")
     p.add_argument("--learn-std", action="store_true", help="learn action log_std instead of scheduling it")
-    p.add_argument("--target-kl", type=float, default=0.008,
+    p.add_argument("--target-kl", type=float, default=0.02,
                    help="target mean per-dimension KL per PPO update (adaptive LR); 0 disables. 0.0003 is "
                         "0.019 over the human's 62 actions; 0.002 (until 2026-11-28) was 0.12, held the rate "
                         "at its cap, clipped 55%% of the samples and stalled the whole import's tracker (f2: "
