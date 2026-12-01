@@ -342,12 +342,26 @@ def observe(sim, task):
     n = sim.n
     act_x = sim.xpos[:, sim.active]
     rel = act_x[:, 1:] - root_x[:, None]
-    return torch.cat([
+    parts = [
         root_x[:, 1:2], T.rot6d(local), T.quat_rotate(hq, sim.qvel[:, :3]), T.quat_rotate(local, sim.qvel[:, 3:6]),
         sim.qpos[:, 7:], 0.1 * sim.qvel[:, 6:],
         T.quat_rotate(hq[:, None].expand(-1, rel.shape[1], -1), rel).reshape(n, -1),
         task.observe(),
-    ], -1)
+    ]
+    if sim.read_last:
+        parts.append(sim.applied if sim.activation_ms > 0.0 else sim.last_act)
+    return torch.cat(parts, -1)
+
+
+def apply_amp_action(sim, act, mid, half):
+    """Maps [-1, 1] action through optional muscle activation lag into anatomical joint range."""
+    a_c = act.clamp(-1, 1)
+    if sim.activation_ms > 0.0:
+        k = 1.0 - math.exp(-1000.0 / (sim.rate * sim.activation_ms))
+        sim.applied = sim.applied + k * (a_c - sim.applied)
+    else:
+        sim.applied = a_c
+    return (mid + sim.applied * half).clamp(sim.jnt_lo, sim.jnt_hi)
 
 
 def remember(sim, clips, hist_q, hist_x, which):
@@ -424,6 +438,10 @@ def main():
                    help="what the net is rewarded for beside the style (tools/movement/tasks.py)")
     p.add_argument("--test-frames", type=int, default=600, help="the goal test's frames (20 s)")
     p.add_argument("--fall", type=float, default=0.6, help="a fall: the root under this share of its usual height")
+    p.add_argument("--activation-ms", type=float, default=30.0, help="muscle activation lag (ms; 0 disables)")
+    p.add_argument("--read-last", action="store_true", help="include applied/last action in observations")
+    p.add_argument("--rate-weight", type=float, default=2.0, help="action-rate smoothness reward penalty")
+    p.add_argument("--range-weight", type=float, default=10.0, help="ball-joint anatomical cone penalty")
     p.add_argument("--offline", action="store_true", help="the discriminator alone against damaged capture")
     a = p.parse_args(run.args)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -462,8 +480,8 @@ def goal_test(a, sim, agent, norm, clips, head, fall_height, frames=600, kept=16
     for t in range(frames):
         with torch.no_grad():
             act = agent.pi(norm(observe(sim, task)))
-        # Map [-1, 1] across each joint's actual range (avoids 50% dead zone on asymmetric joints).
-        sim.step(mid + act.clamp(-1, 1) * half)
+        sim.step(apply_amp_action(sim, act, mid, half))
+        sim.last_act = act.clamp(-1, 1)
         hist_q = torch.cat([hist_q[:, 1:], sim.qpos[:, None]], 1)
         task.reward(hist_q, clips.rate)
         fell = alive & (track.exploded(sim) | (sim.qpos[:, 1] < fall_height))
@@ -490,6 +508,10 @@ def train(a, run, dev, gen, head, refs, mjm):
     t0 = time.time()
     allow = load_allow(a.style_clips)
     sim = T.Sim(a.model, head, refs, a.worlds, dev, a.substeps, gen)
+    sim.activation_ms = a.activation_ms
+    sim.read_last = a.read_last
+    sim.rate_weight = a.rate_weight
+    sim.range_weight = a.range_weight
     kin = Kin(mjm, a.batch, active=sim.active)
     clips = Clips(head, refs, kin, dev, gen, q=sim.ref_q, x=sim.ref_x, active=sim.active, allow=allow)
     # Start episodes from the style prior's clips so worlds begin in the same motion distribution.
@@ -554,14 +576,20 @@ def train(a, run, dev, gen, head, refs, mjm):
                 obs_buf[h], act_buf[h] = o, act
                 logp_buf[h] = dist.log_prob(act).sum(-1)
                 val_buf[h] = vnorm.denorm(agent.v(o).squeeze(-1))
-                # Map [-1, 1] symmetrically across each joint's actual range.
-                sim.step(mid + act.clamp(-1, 1) * half)
+                act_c = act.clamp(-1, 1)
+                sim.step(apply_amp_action(sim, act_c, mid, half))
                 bad = T.exploded(sim)
                 blown += int(bad.sum())
                 hist_q = torch.cat([hist_q[:, 1:], sim.qpos[:, None]], 1)
                 hist_x = torch.cat([hist_x[:, 1:], sim.xpos[:, sim.active][:, None]], 1)
                 feat_buf[h] = torch.nan_to_num(features(hist_q, hist_x, clips.rate), 0.0, 0.0, 0.0)
                 r_task = task.reward(hist_q, clips.rate)
+                if sim.rate_weight > 0.0:
+                    da = act_c - sim.last_act
+                    r_task = (r_task - sim.rate_weight * (da * da).mean(-1)).clamp(min=0.0)
+                if sim.range_weight > 0.0:
+                    r_task = r_task * torch.exp(-sim.range_weight * T.range_excess(sim))
+                sim.last_act = act_c
                 fell = bad | (sim.qpos[:, 1] < fall_height) | ~torch.isfinite(r_task)
                 r_task = torch.where(fell, torch.zeros_like(r_task), r_task)
                 age += 1
