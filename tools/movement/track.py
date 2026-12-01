@@ -1315,12 +1315,21 @@ def distill(run, sim, student, teachers, norms, pick, norm, a, gen, t0, head):
                         "agent": {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}}
             sim.reset(torch.ones(sim.n, dtype=torch.bool, device=dev))
     import io
+    student.load_state_dict({k: v.to(dev) for k, v in best["agent"].items()})
     buf = io.BytesIO()
     torch.save({"agent": best["agent"], "norm": norm.state(), "hidden": a.hidden, "arch": a.arch,
                 "args": vars(a), "samples": samples, "teacher": t_eval, "step": best["step"]}, buf)
     run.output("tracker.pt", buf.getvalue())
+    full = {}
+    if a.filtered:
+        data, results, extra = filtered(sim, student, norm, head)
+        run.output("filtered.bin", data)
+        run.output("filtered_extra.bin", extra)
+        full = {"training": summary([r for r in results if r["clip"] in set(sim.train.tolist())], sim.names),
+                "test": summary([r for r in results if r["clip"] in set(sim.test.tolist())], sim.names)}
+        print(f"the filtered capture, every clip to its end: {json.dumps(full)}", flush=True)
     run.finish({"teacher": t_eval, "student": best["evaluation"], "student_step": best["step"],
-                "seconds": time.time() - t0})
+                "full": full, "seconds": time.time() - t0})
 
 
 def main():
