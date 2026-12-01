@@ -724,8 +724,40 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     let n = at.xyz
     let p = v.at + d * at.w
     // (Given where another way drew the surface; beside it, `two`, where the world's own matter
-    // is at it, the world's.)
-    let s = if given && (!two || w.within(p) > 0.75 * footprint(v) * at.w) { given_at(stuff_a, stuff_b, stuff_c, x, y) } else { w.made_of(p) }
+    // is at it, the world's. Pull a field hit along the ray onto the zero level set before asking
+    // its finish, matching `Store::finish_fs`, so grazing surfaces don't shift across fine grain.)
+    let s = if given && !two {
+        given_at(stuff_a, stuff_b, stuff_c, x, y)
+    } else {
+        let fp = footprint(v) * at.w
+        let f0 = w.within(p)
+        if given && f0 > 0.75 * fp {
+            given_at(stuff_a, stuff_b, stuff_c, x, y)
+        } else {
+            var pm = p
+            let cos_in = -dot(d, n)
+            let st = w.steep()
+            if cos_in > 0.15 && abs(f0) < 0.75 * st * fp {
+                let p1 = p + d * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
+                let f1 = w.within(p1)
+                if abs(f1) < abs(f0) {
+                    pm = p1
+                    if abs(f1) > 0.05 * fp {
+                        let p2 = pm + d * clamp(f1 / cos_in, -4.0 * fp, 4.0 * fp)
+                        if abs(w.within(p2)) < abs(f1) {
+                            pm = p2
+                        }
+                    }
+                } else if st > 1.001 {
+                    let pc = p + d * clamp(f0 / (st * cos_in), -4.0 * fp, 4.0 * fp)
+                    if abs(w.within(pc)) < abs(f0) {
+                        pm = pc
+                    }
+                }
+            }
+            w.made_of(pm)
+        }
+    }
     let to = -d
     // (And, `two`, the sun as another way's rays toward it saw it too: the less of the two.)
     let seen = sun_seen(sun.load(x, y), n, star.way)
@@ -1510,9 +1542,13 @@ impl MarchSight {
         }
         // The light.
         label("march_light")
-        // (A medium's steps, each its sample and its ray's toward the sun, are a pixel's work too.)
+        // (A medium's steps, each its sample and its ray's toward the sun, are a pixel's work too.
+        // Where another way already wrote each pixel's substance and there is no second field,
+        // `lit` never runs the field's `made_of` or `within`; otherwise it runs `made_of` plus up
+        // to three `within` evaluations to pull hits onto the zero level set.)
+        let lw = if self.stuff_given && !self.two_suns { 4 * 400 } else { 2 * self.light_work + 6 * self.step_work }
         let mw = if D::ACTIVE { MEDIUM_STEPS * (MEDIUM_SUN_STEPS + 1) * std::derive::work(|p: vec3| medium.sample_at(p).density) } else { 0 }
-        let lb = bands_of(width, height, self.light_work + mw)
+        let lb = bands_of(width, height, lw + mw)
         borrow c = self.sky
         if D::ACTIVE {
             dispatch(sky_meaned.bind(spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, around: mut self.around), over: 1)

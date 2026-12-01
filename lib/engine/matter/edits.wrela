@@ -400,35 +400,67 @@ impl WorldEdits {
             let op = self.ops[i]
             let dop = op.distance(p)
             let k = op.smooth_k()
+            var w = 0.0
             if op.mode() == MODE_SUBTRACT {
                 let neg_op = -dop
                 if op.has_sub() {
-                    let w = if k > 1.0e-5 {
+                    w = if k > 1.0e-5 {
                         clamp(0.5 + 0.5 * (neg_op - d) / k, 0.0, 1.0)
                     } else if neg_op >= d - 0.004 {
                         1.0
                     } else {
                         0.0
                     }
-                    if w > 0.001 {
-                        sub = sub.blend(op.substance(), w)
-                    }
                 }
                 d = if k > 1.0e-5 { smax(d, neg_op, k) } else { max(d, neg_op) }
             } else {
                 if op.has_sub() {
-                    let w = if k > 1.0e-5 {
+                    w = if k > 1.0e-5 {
                         clamp(0.5 + 0.5 * (d - dop) / k, 0.0, 1.0)
                     } else if dop <= d {
                         1.0
                     } else {
                         0.0
                     }
-                    if w > 0.001 {
-                        sub = sub.blend(op.substance(), w)
-                    }
                 }
                 d = if k > 1.0e-5 { smin(d, dop, k) } else { min(d, dop) }
+            }
+            if w > 0.001 {
+                let my = op.meta.y
+                let mz = op.meta.z
+                let mw = op.meta.w
+                let albedo = vec3(
+                    f32(my & 255) * (1.0 / 255.0),
+                    f32((my >> 8) & 255) * (1.0 / 255.0),
+                    f32((my >> 16) & 255) * (1.0 / 255.0),
+                )
+                let roughness = clamp(f32((my >> 24) & 255) * (1.0 / 255.0), 0.02, 1.0)
+                let em_s = f32((mz >> 24) & 255) * (1.0 / 255.0)
+                let em_peak = em_s * em_s * 32.0
+                let emits = vec3(
+                    f32(mz & 255) * (1.0 / 255.0),
+                    f32((mz >> 8) & 255) * (1.0 / 255.0),
+                    f32((mz >> 16) & 255) * (1.0 / 255.0),
+                ) * em_peak
+                let metallic = f32(mw & 255) * (1.0 / 255.0)
+                let coat = f32((mw >> 8) & 255) * (1.0 / 255.0)
+                let ior = 1.0 + f32((mw >> 16) & 255) * (2.0 / 255.0)
+                let micro = f32((mw >> 24) & 255) * (1.0 / 255.0)
+                let keep = 1.0 - w
+                sub = Substance {
+                    albedo: mix(sub.albedo, albedo, w),
+                    roughness: mix(sub.roughness, roughness, w),
+                    emits: mix(sub.emits, emits, w),
+                    metallic: mix(sub.metallic, metallic, w),
+                    ior: mix(sub.ior, ior, w),
+                    transmission: sub.transmission * keep,
+                    subsurface: sub.subsurface * keep,
+                    coat: mix(sub.coat, coat, w),
+                    micro: mix(sub.micro, micro, w),
+                    bump: sub.bump * keep,
+                    kelvin: sub.kelvin * keep,
+                    emissivity: sub.emissivity * keep,
+                }
             }
         }
         sub

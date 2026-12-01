@@ -285,21 +285,20 @@ These do not yet hold:
 
 ### Phase 8: substances at the fineness of a pixel
 
-Done on 2026-11-30. Each pixel the store draws says its instance (`MarchSight::which`); a pass a
+Done on 2026-12-01. Each pixel the store draws says its instance (`MarchSight::which`); a pass a
 kind works out its finish as code at the pixel's point (`store::finish_fs`), where the finish's
 work is the most or less (`FINISH_WORK_MOST`) and not alike over the kind's box, and keeps the last
 frame's finish where the point is the same instance's within half a pixel (an eighth of the
-pixels afresh each frame). A plane node may carry a pattern where its kind's finish is worked out
+pixels afresh each frame). Before asking its finish, both `store::finish_fs` (reading the baked
+atlas, never running the field's distance code) and `march::lit` (for field hits) pull the hit
+along the ray from the half-pixel stop tolerance onto the zero level set, so grazing surfaces do
+not shift across fine grain. A plane node may carry a pattern where its kind's finish is worked out
 so; a kind that may let light into its matter (`FieldFacts::may_transmit`, proven at build) keeps
 samples inside it, for the light's path through it. The judge's view's colours more than 8/255
-apart are 3.56% (7.18% before), the book's 2.88% (17.4%); the light and the finishes take 1.9 ms
-a frame on the still view.
-
-This does not yet hold:
-
-- SCENE 13 `VIEW` 6 and 7 (a second table, turned and moving) have 5.3% and 5.4% of their
-  colours more than 8/255 apart: the moving table's finish is worked out afresh each frame, and
-  the turned table's grain is the finest the view holds.
+apart are 2.3% (3.84% before the zero-set pull, 7.18% before phase 8), the book's 0.49% (2.70%
+before, 17.4% before phase 8), and SCENE 13 `VIEW` 6 and 7 (a second table, turned and moving)
+2.27% and 2.28% (5.13% and 5.26% before, under the 4% target). The light pass (`march_light`) takes
+1.45 ms on the still view.
 
 ### Phase 9: thin things, far things and turned frames
 
@@ -534,14 +533,10 @@ Compare HEAD and a change back to back, in turn, before you trust one slow run.
 
 ### Targets of section 2 that do not hold
 
-1. The colours of SCENE 13 `VIEW` 6 and 7 (a second table, turned and moving) are 5.13% and
-   5.26% more than 8/255 apart. The target after phase 8 is 4% or less (phase 8). The moving
-   table's finish is made again each frame, and the turned table's grain is the finest that the
-   view holds.
-2. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
+1. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
    of pixels more than 8/255 apart. The reference's own noise is 20.69% (phase 10). A light is a
    ball at its middle, which is not true near a large hot thing.
-3. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
+2. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
    over the weight of a pipeline (phase 10). So no judge of light holds those scenes.
 
 ### Other items that are open
@@ -570,6 +565,5 @@ Compare HEAD and a change back to back, in turn, before you trust one slow run.
 
 ### The order to continue
 
-1. The colours of the second table (target 1).
-2. The judge of light near large hot things and on the candle and the parry (targets 2 and 3).
-3. The open items above, in the order that the owner sets.
+1. The judge of light near large hot things and on the candle and the parry (targets 1 and 2).
+2. The open items above, in the order that the owner sets.

@@ -3028,6 +3028,34 @@ fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], eyes: [u32]) 
 /// the pixel), keeps what it was made of then (`last_a` to
 /// `last_c`): a still thing's finish is its point's. (An eighth of the pixels, in tiles of 8 x
 /// 8, are worked out afresh each frame, in turn: what the store bakes reaches every pixel.)
+/// The baked distance in `atlas` at store-space point `q` from level `k` up (first present
+/// brick), or `1.0e30` if none is in the store.
+fn store_dist_at(
+    q: vec3,
+    k: u32,
+    origin: vec3,
+    fine: f32,
+    mask: u32,
+    ax: u32,
+    ay: u32,
+    dims: vec3,
+    kept: [u32],
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> f32 {
+    for step in 0..LEVELS {
+        let lv = k + step
+        if lv < LEVELS {
+            let c = brick_at(q, origin, fine, lv)
+            let sl = found_in(kept, mask, lv, c)
+            if sl != NO_SLOT {
+                return brick_read(sl, q, c, lv, origin, fine, ax, ay, dims, atlas, smp)
+            }
+        }
+    }
+    1.0e30
+}
+
 @fragment
 fn finish_fs<M: Field<Substance>>(
     pixel: FragCoord,
@@ -3045,6 +3073,16 @@ fn finish_fs<M: Field<Substance>>(
     last_a: Texture<Rgba16Float>,
     last_b: Texture<Rgba16Float>,
     last_c: Texture<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    bias: f32,
+    mask: u32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    kept: [u32],
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
 ) -> Targets3<vec4, vec4, vec4> {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -3056,7 +3094,8 @@ fn finish_fs<M: Field<Substance>>(
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    let p = v.at + v.ray(pixel.position.xy) * at.w
+    let d = v.ray(pixel.position.xy)
+    let p = v.at + d * at.w
     // (An instance that moved since the last frame's finishes: its point then is not its point now.)
     if reuse != 0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % FINISH_FRESH != 0 {
         let lp = lv.pixel_of(p)
@@ -3069,7 +3108,37 @@ fn finish_fs<M: Field<Substance>>(
             }
         }
     }
-    let s = m.made_of(pl.to_store(p))
+    // Pull a face hit from the half-pixel stop tolerance along the ray onto the baked zero level
+    // set (reading `atlas`, never invoking the field's distance code) before asking its finish:
+    // grazing surfaces otherwise shift across fine grain.
+    var q = pl.to_store(p)
+    let cos_in = -dot(d, at.xyz)
+    if cos_in > 0.15 {
+        let fp = v.pixel() * at.w
+        let k = u32(clamp(floor(log2(max(fp, 1.0e-9) / fine) + bias), 0.0, f32(LEVELS - 1)))
+        let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
+        let f0 = store_dist_at(q, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+        if abs(f0) < 0.75 * fp {
+            let d_loc = pl.way_to_store(d)
+            let q1 = q + d_loc * clamp(f0 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+            let f1 = store_dist_at(q1, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+            if abs(f1) < abs(f0) {
+                q = q1
+                let q2 = q + d_loc * clamp(f1 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+                let f2 = store_dist_at(q2, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+                if abs(f2) < abs(f1) {
+                    q = q2
+                }
+            } else {
+                let qc = q + d_loc * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
+                let fc = store_dist_at(qc, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+                if abs(fc) < abs(f0) {
+                    q = qc
+                }
+            }
+        }
+    }
+    let s = m.made_of(q)
     Targets3 {
         first: vec4(s.albedo, s.roughness),
         second: vec4(s.given_off(), s.metallic),
@@ -3354,6 +3423,7 @@ pub struct Store {
     fin_view: View,
     fin_last_view: View,
     fin_kept: bool,
+    fin_bias: f32,
     finish_work: Vec<u32>,
     /// The bricks a frame's boxes are drawn of (`box_listed`: those of the level asked, and the
     /// coarser ones that stand in where it is late) and their draws' arguments; the plane nodes
@@ -3583,6 +3653,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         fin2_which: texture(width: 1, height: 1),
         fin_odd: false,
         fin_kept: false,
+        fin_bias: 0.0,
         fin_last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         fin_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         finish_work: Vec::new(),
@@ -5373,6 +5444,7 @@ impl Store {
     /// the nearest of them. The pixels left with none are the marcher's to march
     /// (`MarchSight::over`). `bias` as `seen`'s.
     pub fn boxed(mut self, v: View, bias: f32, place: mut Texture<Rgba32Float>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, which: mut Texture<R32Uint>) {
+        self.fin_bias = bias
         let w = u32(v.size.x)
         let h = u32(v.size.y)
         if self.depth.width() != w || self.depth.height() != h {
@@ -5844,11 +5916,11 @@ impl Things for Store {
                 let reuse: u32 = if self.fin_kept { 1 } else { 0 }
                 if self.fin_odd {
                     let pass = begin_pass3(mut self.fin2_a, mut self.fin2_b, mut self.fin2_c, keep: true)
-                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin2_place, which: self.fin2_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin_place, last_which: self.fin_which, last_a: self.fin_a, last_b: self.fin_b, last_c: self.fin_c), vertices: 3)
+                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin2_place, which: self.fin2_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin_place, last_which: self.fin_which, last_a: self.fin_a, last_b: self.fin_b, last_c: self.fin_c, origin: self.origin, fine: self.fine, bias: self.fin_bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), atlas: self.atlas, smp: self.smp), vertices: 3)
                     pass.end()
                 } else {
                     let pass = begin_pass3(mut self.fin_a, mut self.fin_b, mut self.fin_c, keep: true)
-                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin_place, which: self.fin_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin2_place, last_which: self.fin2_which, last_a: self.fin2_a, last_b: self.fin2_b, last_c: self.fin2_c), vertices: 3)
+                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin_place, which: self.fin_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin2_place, last_which: self.fin2_which, last_a: self.fin2_a, last_b: self.fin2_b, last_c: self.fin2_c, origin: self.origin, fine: self.fine, bias: self.fin_bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), atlas: self.atlas, smp: self.smp), vertices: 3)
                     pass.end()
                 }
             }
