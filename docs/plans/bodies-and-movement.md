@@ -440,6 +440,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `s1` (L4): one net (1024,512,256) taught by w2, k3 (karate) and y1 (100STYLE) on the whole import, DAgger, 800 steps, done | 3.09 |
 | 2026-11-30 | `p1-oom` (L4): s1 played over the whole import (out of the GPU's memory at 4,096 worlds), stopped by a signal | 1.33 |
 | 2026-11-30 | `p1` (L4): s1 played over the whole import, each clip to its end: each clip's result and the filtered capture, done | 1.73 |
+| 2026-11-30 | `l1` (L4): a locomotion specialist: 100STYLE's and ACCAD's training clips (their test clips held out), y1's end, 1500 updates, done | 6.02 |
 
 #### A new machine
 
@@ -1254,7 +1255,12 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   of 20, hops and jumps 20% of 20; kicks 69.4 and 70.6% (not gating). The kinds that gate: 91.4%
   of the training clips and 82.1% of the test clips. CeTI's falls in the first second (44) were
   its suit's first frames (a joint 0.95 m from frame 1 to 2), and its clips now start at frame
-  3. `l1`: a locomotion tracker, 100STYLE's and ACCAD's clips, from `y1`.
+  3. `l1` (a locomotion tracker: 100STYLE's and ACCAD's 812 training clips, their 111 test clips
+  held out, from `y1`, 1,500 updates): 100STYLE 91 to 92% of its training clips and 72 to 79% of
+  its test clips, ACCAD 61 to 60% and 67%, flat from 500 updates. ACCAD's runs fall as the body
+  runs crouched (its centre of mass 0.80 to 0.85 m up where the capture's is 0.95 to 1.04) and
+  never leaves the floor where the capture flies (its lowest point 28 to 69 mm up), its feet
+  0.3 to 0.9 m behind by the fall. `s2`: one net taught by `w2`, `k3` and `l1`.
 - Deferred: a hip whose abduction grows as it bends (athletes about 37 degrees with the leg
   straight and 65 with the hip bent, de Ste Croix 2020, against the body's one 39). No hip
   joint is among the joints most often at their ends in any source; it serves the high kicks,
