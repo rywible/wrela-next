@@ -445,8 +445,18 @@ Do these in the order that the owner sets.
   (the path of a bolt), and is not in the contract; the constants are at 20 °C (fused silica's
   heat capacity and conductivity rise by about half by 1,500 K: its surface cools faster than it
   would); the branch is thicker than a natural stroke fuses (1 mm of sand); the branch's pieces
-  keep the heat they broke at (their glow is in their samples), and as lights they cost 2.0 ms
-  of a frame (each light's cube of rays cast every frame).
+  keep the heat they broke at (their glow is in their samples).
+- **Lights that do not change.** Done: a light's cube of rays is cast again only where what its
+  rays find could have changed (`march::lights::light_again`): it moved more than its depths are
+  good to (`HAIR`, 2 mm), the store baked or dropped a brick since the last frame (`Store::
+  lights_placed` hands it the bake's count of bricks taken), a still thing moved in or out of a
+  box within its rays' reach (80 m; `Lights::moved`), or an edit dropped bricks (`Lights::
+  changed`). A light keeps its place in the list from frame to frame (its key: the store's
+  instance or the moving world's thing), and a moving thing whose state is as it was is not
+  summed again. SCENE 16 on the M4, frames 40 to 299: the cubes 0.036 ms a frame where 2.47 ms,
+  the frame 6.5 ms where 8.9; while the pieces fall every cube is cast (2.7 ms). Open: a cube is
+  cast at the levels the eye asked when it was cast, so it does not follow the eye; a piece that
+  falls casts every cube within 80 m again, not only the rays that cross it.
 - **A file on disk.** Done for the tree: each kind's tree is kept in a file and read at the next
   load (`Store::tree_ready`, `tree_stored`). The coarse levels are not kept in a file: baking them
   is faster than a file could be read. On the M4, with each tree read from its file, the stack

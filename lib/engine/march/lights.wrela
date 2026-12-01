@@ -11,6 +11,11 @@
 // `baked::Baked`), each to the matter it meets; a surface sees a light where the light's rays
 // toward it passed it (`light_seen`: the four rays round its way, each its share), so the light
 // at the surface takes each light's shadow from its cube.
+//
+// A cube is what its rays find from where the light stands through the store's samples, and
+// nothing else: it is cast again only where that could have changed (`light_again`). A light
+// keeps its slot from frame to frame (its key: the store's instance, or the moving world's
+// thing), so its cube stays its own; a thing whose state is as it was is not summed again.
 
 use march::baked::Baked
 use matter::matter::{Matter, matter}
@@ -18,11 +23,12 @@ use matter::substance::Substance
 use matter::thermal::luminance
 use matter::world::Things
 use std::field::Physical
-use std::hash::StateHash
+use std::collections::Vec
+use std::hash::{Hasher, StateHash, canonical_bits}
 use picture::eye::View
 use std::derive::Box3
 use std::field::{Bound, Field, Surface}
-use std::gpu::{GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
+use std::gpu::{DispatchArgs, GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 
 /// The most lights a frame has.
 pub const LIGHTS_MOST: u32 = 16
@@ -149,8 +155,24 @@ const DEPTH_STEPS: u32 = 40
 const DEPTH_REACH: f32 = 80.0
 
 /// How far (m, and a hundredth of the way come) a light's ray is from matter when it is clear of
-/// the matter the light is in.
+/// the matter the light is in; and how near (m, and a five-hundredth of the way come) it comes to
+/// matter where it stops: what a cube's depths are good to.
 const CLEAR: f32 = 0.02
+const HAIR: f32 = 0.002
+
+/// The boxes of the world a frame says its still things moved in or out of (`Lights::moved`) at
+/// the most: past it, the last is the box round it and every one after.
+pub const MOVED_MOST: u32 = 64
+
+/// A slot that holds no light this frame (`Lights::keys`), and the bit of a key that says its
+/// light is a moving world's thing's (`Lights::gathered`), not the store's (`Lights::put`).
+const NO_KEY: u32 = 0xFFFFFFFF
+const GATHERED: u32 = 0x80000000
+
+/// How far the box `lo` to `hi` is from `p` (0 within it).
+fn box_off(p: vec3, lo: vec3, hi: vec3) -> f32 {
+    length(max(max(lo - p, p - hi), vec3(0.0)))
+}
 
 /// The way through texel (`u`, `v`, 0 to 1 across) of a cube's face `face` (+x, -x, +y, -y, +z,
 /// -z), unit.
@@ -171,6 +193,52 @@ fn cube_texel(w: vec3) -> (u32, vec2) {
     } else {
         if w.z > 0.0 { (4, vec2(w.x / m.z, -w.y / m.z) * 0.5 + vec2(0.5)) } else { (5, vec2(-w.x / m.z, -w.y / m.z) * 0.5 + vec2(0.5)) }
     }
+}
+
+/// Whether light `id.x`'s cube (of `count` in `lights`) is cast again this frame, into `cast` (1
+/// where it is), and where it was cast from into `now_at` (none where it gives off no light). Its
+/// rays find what they found where it gives off light, its cube was cast last frame (`again`'s
+/// bit for its slot not set: the CPU sets it where the slot was empty or not cast then) from
+/// where it stands (`cast_at`: within `HAIR`, what its depths are good to, so a glow whose middle
+/// drifts by a rounding as it cools is not cast again), the store baked no brick and dropped none
+/// since (`baked[0]`), and no box the store's things moved in or out of since (`moved`, `moved_n`
+/// pairs of corners) is within its rays' reach (`DEPTH_REACH`).
+@compute(64)
+pub fn light_again(lights: [Light], count: u32, again: u32, baked: [u32], moved: [vec4], moved_n: u32, cast_at: [vec4], now_at: mut Slots<vec4>, cast: mut Slots<u32>, id: GlobalId) {
+    if id.x >= LIGHTS_MOST {
+        return
+    }
+    let j = id.x
+    var again_now = false
+    var from = vec4(0.0)
+    if j < count {
+        let l = lights[j]
+        if luminance(l.power) > 0.0 {
+            let was = cast_at[j]
+            again_now = (again >> j) & 1 != 0 || was.w <= 0.0 || !(length(was.xyz - l.at) <= HAIR) || baked[0] > 0
+            for m in 0..MOVED_MOST {
+                if !again_now && m < moved_n && box_off(l.at, moved[m * 2].xyz, moved[m * 2 + 1].xyz) < DEPTH_REACH {
+                    again_now = true
+                }
+            }
+            from = if again_now { vec4(l.at, 1.0) } else { was }
+        }
+    }
+    now_at[id] = from
+    cast[id] = if again_now { 1 } else { 0 }
+}
+
+/// Run `id.x % runs` of light `id.x / runs`'s cube (`runs` runs of `per` rays): its groups, none
+/// where it is not cast again (`light_again`).
+@compute(64)
+pub fn light_runs(cast: [u32], runs: u32, per: u32, args: mut Slots<DispatchArgs>, id: GlobalId) {
+    if id.x >= LIGHTS_MOST * runs {
+        return
+    }
+    let first = (id.x % runs) * per
+    let rays = 6 * FACE * FACE
+    let n = if cast[id.x / runs] != 0 && first < rays { min(per, rays - first) } else { 0 }
+    args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
 }
 
 /// Rays `first` to `first + count` of light `slot`'s cube (`id.x` from `first`: a face's rows,
@@ -205,7 +273,7 @@ pub fn light_depths(stored: Baked, lights: [Light], slot: u32, first: u32, count
                     leaving = false
                 }
                 at += max(abs(h), CLEAR)
-            } else if h < 0.002 * at + 0.002 {
+            } else if h < 0.002 * at + HAIR {
                 met = true
             } else {
                 at += h
@@ -264,37 +332,130 @@ pub fn lights_scattered(s: Substance, p: vec3, n: vec3, to: vec3, lights: [Light
     e
 }
 
-/// A frame's lights: the list (`lights`, `LIGHTS_MOST`), how many are in it this frame, each
-/// one's cube of rays (`depth`, `light_depths`: a layer a light), and the buffers of a thing's
-/// grid's column sums.
+/// The place in the list for the light whose key is `key` this frame, taken in `keys` (this
+/// frame's, `NO_KEY` where none is yet; `was` the last frame's): its place last frame, where it had
+/// one; else the first place no light held last frame (one that did may be taken again by its
+/// own); else the first not taken this frame. `NO_KEY` where every place is taken.
+fn place_for(keys: mut Vec<u32>, was: Vec<u32>, key: u32) -> u32 {
+    var s = NO_KEY
+    for j in 0..LIGHTS_MOST {
+        if s == NO_KEY && was[j] == key && keys[j] == NO_KEY {
+            s = j
+        }
+    }
+    for j in 0..LIGHTS_MOST {
+        if s == NO_KEY && was[j] == NO_KEY && keys[j] == NO_KEY {
+            s = j
+        }
+    }
+    for j in 0..LIGHTS_MOST {
+        if s == NO_KEY && keys[j] == NO_KEY {
+            s = j
+        }
+    }
+    if s != NO_KEY {
+        keys[s] = key
+    }
+    s
+}
+
+/// A frame's lights: the list (`lights`, `LIGHTS_MOST`), how many places of it this frame's
+/// lights reach to (a place between with no light holds `no_light`), each one's cube of rays
+/// (`depth`, `light_depths`: a layer a light), and the buffers of a thing's grid's column sums.
+/// Each place's key this frame and the last (`NO_KEY` for none), the state a moving thing's light
+/// was summed at there (`Lights::gathered`), and the frame its cube was last made current
+/// (`decided`, of `frames`); where each cube was cast from (`cast_at`), whether each is cast
+/// again and in how many runs (`args`, `runs` a light); the boxes the store's things moved in or
+/// out of since the last frame (`moved`), every cube to be cast again (`all`), and whether the
+/// store baked or dropped a brick since (`baked`, a word the store writes: `Store::lights_placed`).
 pub struct Lights {
     pub lights: GpuBuffer<Light>,
     pub count: u32,
     pub depth: Texture3d<R32Float>,
+    pub baked: GpuBuffer<u32>,
     lit: GpuBuffer<vec4>,
     moments: GpuBuffer<vec4>,
     col_lit: GpuBuffer<vec4>,
     col_moments: GpuBuffer<vec4>,
     one: GpuBuffer<Light>,
+    keys: Vec<u32>,
+    was: Vec<u32>,
+    states: Vec<u64>,
+    decided: Vec<u32>,
+    frames: u32,
+    cast_at: GpuBuffer<vec4>,
+    now_at: GpuBuffer<vec4>,
+    casting: GpuBuffer<u32>,
+    args: GpuBuffer<DispatchArgs>,
+    moved: Vec<vec4>,
+    moved_buf: GpuBuffer<vec4>,
+    all: bool,
 }
 
 pub fn lights() -> Lights {
-    Lights { lights: buffer(LIGHTS_MOST), count: 0, depth: texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST), lit: buffer(LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS), moments: buffer(LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS), col_lit: buffer(LIGHT_CELLS * LIGHT_CELLS), col_moments: buffer(LIGHT_CELLS * LIGHT_CELLS), one: buffer(1) }
+    var keys: Vec<u32> = Vec::new()
+    var states: Vec<u64> = Vec::new()
+    var decided: Vec<u32> = Vec::new()
+    for _j in 0..LIGHTS_MOST {
+        keys.push(NO_KEY)
+        states.push(0)
+        decided.push(0)
+    }
+    Lights { lights: buffer(LIGHTS_MOST), count: 0, depth: texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST), baked: buffer(1), lit: buffer(LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS), moments: buffer(LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS), col_lit: buffer(LIGHT_CELLS * LIGHT_CELLS), col_moments: buffer(LIGHT_CELLS * LIGHT_CELLS), one: buffer(1), keys: keys.clone(), was: keys, states, decided, frames: 1, cast_at: buffer(LIGHTS_MOST), now_at: buffer(LIGHTS_MOST), casting: buffer(LIGHTS_MOST), args: buffer(LIGHTS_MOST), moved: Vec::new(), moved_buf: buffer(MOVED_MOST * 2), all: true }
 }
 
 impl Lights {
-    /// Empties the list for a new frame.
+    /// Empties the list for a new frame: each place's key kept as the last frame's.
     pub fn begun(mut self) {
         self.count = 0
+        for j in 0..LIGHTS_MOST {
+            self.was[j] = self.keys[j]
+            self.keys[j] = NO_KEY
+        }
+        self.moved = Vec::new()
     }
 
-    /// Light `l` put in the list (its next place, where it has one), as the CPU has it.
-    pub fn put(mut self, l: Light) {
-        if self.count >= LIGHTS_MOST {
+    /// The place for the light whose key is `key` this frame (`place_for`), the list reaching to
+    /// it.
+    fn slot_for(mut self, key: u32) -> u32 {
+        let s = place_for(mut self.keys, self.was, key)
+        if s != NO_KEY {
+            self.count = max(self.count, s + 1)
+        }
+        s
+    }
+
+    /// Light `l` of the store's instance `i` put in the list (its place: `slot_for`), as the CPU
+    /// has it.
+    pub fn put(mut self, i: u32, l: Light) {
+        let s = self.slot_for(i & (GATHERED - 1))
+        if s == NO_KEY {
             return
         }
-        write(mut self.lights, self.count, [l])
-        self.count += 1
+        write(mut self.lights, s, [l])
+        self.states[s] = 0
+    }
+
+    /// The box `lo` to `hi` of the world, which a still thing moved in or out of since the last
+    /// frame: a cube whose rays reach it is cast again (`light_again`).
+    pub fn moved(mut self, lo: vec3, hi: vec3) {
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return
+        }
+        let n = u32(self.moved.len()) / 2
+        if n < MOVED_MOST {
+            self.moved.push(vec4(lo, 0.0))
+            self.moved.push(vec4(hi, 0.0))
+        } else {
+            let a = (n - 1) * 2
+            self.moved[a] = vec4(min(self.moved[a].xyz, lo), 0.0)
+            self.moved[a + 1] = vec4(max(self.moved[a + 1].xyz, hi), 0.0)
+        }
+    }
+
+    /// Every cube cast again this frame: the store's matter changed where no box says (an edit).
+    pub fn changed(mut self) {
+        self.all = true
     }
 
     /// Field `field`'s light summed (in its own frame: a kind's) into `out[slot]`.
@@ -312,27 +473,59 @@ impl Lights {
         copy(self.one.span(0, 1), out.span_mut(slot, 1))
     }
 
-    /// Thing `field`'s light summed into the list (its next place, where it has one): its
-    /// surface's light where it gives off any (none where its bound is no ball: a thing that
-    /// fills the world is no light).
-    pub fn gathered<M: Field<Substance>>(mut self, field: M) {
+    /// The moving world's thing `i`, `field`, its light summed into the list (its place:
+    /// `slot_for`): its surface's light where it gives off any (none where its bound is no ball:
+    /// a thing that fills the world is no light). Where its state and bound are as they were
+    /// when it was summed there, its light is.
+    pub fn gathered<M: Field<Substance> + StateHash>(mut self, i: u32, field: M) {
         let b = field.bound()
-        if self.count >= LIGHTS_MOST || !(b.radius > 0.0 && b.radius < 1.0e4) {
+        if !(b.radius > 0.0 && b.radius < 1.0e4) {
             return
         }
+        let key = GATHERED | i
+        let s = self.slot_for(key)
+        if s == NO_KEY {
+            return
+        }
+        var h = Hasher::new()
+        field.state_hash(mut h)
+        for c in [b.centre.x, b.centre.y, b.centre.z, b.radius] {
+            h.write_u32(canonical_bits(c))
+        }
+        let state = h.finish() | 1
+        if self.was[s] == key && self.states[s] == state {
+            return
+        }
+        self.states[s] = state
         label("lights_gathered")
         let g = light_grid(b)
         let cols = g.n.x * g.n.y
         dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, moments: mut self.moments), over: cols * g.n.z)
         dispatch(light_columns.bind(g: g, lit: self.lit.items(), moments: self.moments.items(), col_lit: mut self.col_lit, col_moments: mut self.col_moments), over: cols)
         dispatch(light_summed.bind(g: g, cols: cols, lit: self.col_lit.items(), moments: self.col_moments.items(), one: mut self.one), over: 1)
-        copy(self.one.span(0, 1), self.lights.span_mut(self.count, 1))
-        self.count += 1
+        copy(self.one.span(0, 1), self.lights.span_mut(s, 1))
     }
 
     /// Each light's cube of rays cast through the store's samples (`stored`, `light_depths`), in
-    /// runs each a share of the GPU's step.
+    /// runs each a share of the GPU's step, where what its rays find could have changed since it
+    /// was cast (`light_again`); a place with no light this frame holds none.
     pub fn cast(mut self, stored: Baked) {
+        self.frames += 1
+        var again: u32 = 0
+        for j in 0..LIGHTS_MOST {
+            if self.keys[j] == NO_KEY {
+                if j < self.count {
+                    write(mut self.lights, j, [no_light()])
+                }
+                self.states[j] = 0
+            } else {
+                if self.all || self.decided[j] + 1 != self.frames {
+                    again = again | (1 << j)
+                }
+                self.decided[j] = self.frames
+            }
+        }
+        self.all = false
         if self.count == 0 {
             return
         }
@@ -340,12 +533,21 @@ impl Lights {
         let rays = 6 * FACE * FACE
         let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), slot: 0, first: 0, count: 0, depth: mut self.depth))
         let per = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)), 64, rays)
+        let runs = (rays + per - 1) / per
+        if self.args.len() < LIGHTS_MOST * runs {
+            self.args = buffer(LIGHTS_MOST * runs)
+        }
+        let moved_n = u32(self.moved.len()) / 2
+        if moved_n > 0 {
+            write(mut self.moved_buf, 0, self.moved)
+        }
+        dispatch(light_again.bind(lights: self.lights.items(), count: self.count, again: again, baked: self.baked.items(), moved: self.moved_buf.items(), moved_n: moved_n, cast_at: self.cast_at.items(), now_at: mut self.now_at, cast: mut self.casting), over: LIGHTS_MOST)
+        copy(self.now_at.span(0, LIGHTS_MOST), self.cast_at.span_mut(0, LIGHTS_MOST))
+        dispatch(light_runs.bind(cast: self.casting.items(), runs: runs, per: per, args: mut self.args), over: LIGHTS_MOST * runs)
         for j in 0..self.count {
-            var first: u32 = 0
-            while first < rays {
-                let c = min(per, rays - first)
-                dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), slot: j, first: first, count: c, depth: mut self.depth), over: c)
-                first += per
+            for r in 0..runs {
+                let first = r * per
+                dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), slot: j, first: first, count: min(per, rays - first), depth: mut self.depth), groups: self.args.at(j * runs + r))
             }
         }
     }
@@ -360,7 +562,51 @@ const CAST_SHARE: f32 = 0.5
 impl Things for Lights {
     fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
         if field.field_facts().may_emit {
-            self.gathered(field)
+            self.gathered(i, field)
         }
     }
 }
+
+/// The frame's keys put in turn (`place_for`), each frame after `was`: their places.
+fn placed_in(keys: mut Vec<u32>, was: Vec<u32>, put: [u32]) -> Vec<u32> {
+    for j in 0..LIGHTS_MOST {
+        keys[j] = NO_KEY
+    }
+    var at: Vec<u32> = Vec::new()
+    for k in put {
+        at.push(place_for(mut keys, was, k))
+    }
+    at
+}
+
+@test
+fn a_light_keeps_its_place_as_others_come_and_go() {
+    var none: Vec<u32> = Vec::new()
+    for _j in 0..LIGHTS_MOST {
+        none.push(NO_KEY)
+    }
+    var keys = none.clone()
+    // Three lights; the first goes, and the two keep their places, the first left empty.
+    let a = placed_in(mut keys, none.clone(), [10, 11, 12])
+    assert(a[0] == 0 && a[1] == 1 && a[2] == 2)
+    var was = keys.clone()
+    let b = placed_in(mut keys, was, [11, 12])
+    assert(b[0] == 1 && b[1] == 2 && keys[0] == NO_KEY)
+    // A new light put first takes the place none held, not one of theirs.
+    was = keys.clone()
+    let c = placed_in(mut keys, was, [GATHERED | 5, 11, 12])
+    assert(c[0] == 0 && c[1] == 1 && c[2] == 2)
+    // Two new lights put before the old: the places none held, not the old lights' (nor the place
+    // of one that has gone, held last frame).
+    was = keys.clone()
+    let d = placed_in(mut keys, was, [7, 8, 12, GATHERED | 5])
+    assert(d[0] == 3 && d[1] == 4 && d[2] == 2 && d[3] == 0 && keys[1] == NO_KEY)
+    // Every place taken: a light past them has none.
+    var many: Vec<u32> = Vec::new()
+    for k in 0..(LIGHTS_MOST + 1) {
+        many.push(100 + k)
+    }
+    let e = placed_in(mut keys, keys.clone(), many)
+    assert(e[LIGHTS_MOST - 1] != NO_KEY && e[LIGHTS_MOST] == NO_KEY)
+}
+

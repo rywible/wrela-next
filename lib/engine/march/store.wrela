@@ -70,12 +70,12 @@ use std::gpu::{
     Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter, Flat,
     FragCoord, GlobalId, GpuBuffer, InstanceIndex, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Slots,
     Targets3, Targets4, Targets5, Texels3d, Texture, Texture3d, VertexIndex, WithDepthBehind, append_buffer, begin_pass, begin_pass3, begin_pass4_with_depth, begin_pass5_with_depth,
-    begin_pass_with_depth, buffer, copy_texture, depth_texture, dispatch, draw, kernel_work, label, limits, read, sampler,
+    begin_pass_with_depth, buffer, copy, copy_texture, depth_texture, dispatch, draw, kernel_work, label, limits, read, sampler,
     texture, texture3d, write,
 }
 use std::hash::{Hasher, StateHash, canonical_bits, state_hash}
 use std::io::{Pending, load, print}
-use march::lights::{Light, Lights, lights, no_light}
+use march::lights::{Light, Lights, MOVED_MOST, lights, no_light}
 use matter::thermal::LIGHT_UNIT
 use std::quat::Quat
 use std::time::now
@@ -3043,6 +3043,13 @@ pub struct Store {
     last_frame: u32,
     /// The frame an instance last moved (`place`).
     moved_at: u32,
+    /// The boxes of the world instances moved in or out of since the lights last took them
+    /// (`lit_moved`, pairs of corners, `MOVED_MOST` at the most: past it the last is the box round
+    /// it and every one after), and whether an edit's bricks were dropped since (`edited`, at its
+    /// `reshaped`; `relit`, once they are: every light's cube is cast again).
+    lit_boxes: Vec<vec3>,
+    edited: bool,
+    relit: bool,
     last_way: vec3,
     sun_way: vec3,
     sun_made: u32,
@@ -3320,6 +3327,9 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         last_kept: false,
         last_frame: 0,
         moved_at: 0,
+        lit_boxes: Vec::new(),
+        edited: false,
+        relit: false,
         last_way: vec3(0.0),
         sun_way: vec3(0.0),
         sun_made: 0,
@@ -3877,6 +3887,9 @@ impl Store {
     fn kinds_placed(mut self) {
         let n = self.handed
         if n < self.count {
+            for j in n..self.count {
+                self.lit_moved(j)
+            }
             self.of_thing.truncate(n)
             self.placed_at.truncate(n)
             self.last_placed.truncate(n)
@@ -3947,6 +3960,7 @@ impl Store {
     /// Thing `i`'s instance made none: no kind (`NO_KIND`), no body, an empty box; the instances
     /// sent again, as having moved.
     fn absent(mut self, i: u32) {
+        self.lit_moved(i)
         absent_words(mut self.words, i)
         self.moved_at = self.frame
         self.sent = false
@@ -4244,6 +4258,7 @@ impl Store {
         // field as it is now.
         self.forgets.push(rlo)
         self.forgets.push(rhi)
+        self.edited = true
         let ms = (now() - began) * 1000.0
         print(f"store: kind {k} made again within its edits: {ns.x} by {ns.y} by {ns.z} cells of {n.x} by {n.y} by {n.z}, {samples} with samples, {t.asked} boxes asked, {ms} ms")
         self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
@@ -4587,8 +4602,20 @@ impl Store {
     }
 
     /// Each instance of a kind that gives off light, its kind's light placed as it stands, put in
-    /// `out` (`march::lights`).
+    /// `out` (`march::lights`, keyed by the instance); and what changed in the store since the
+    /// last frame, for the lights' cubes: the boxes its instances moved in or out of, whether an
+    /// edit's bricks were dropped, and the bricks the last frame's bake took (`C_TAKEN`: each a
+    /// brick baked, and the one its slot held dropped).
     pub fn lights_placed(mut self, out: mut Lights) {
+        for j in 0..(u32(self.lit_boxes.len()) / 2) {
+            out.moved(self.lit_boxes[j * 2], self.lit_boxes[j * 2 + 1])
+        }
+        self.lit_boxes = Vec::new()
+        if self.relit {
+            self.relit = false
+            out.changed()
+        }
+        copy(self.counts.span(C_TAKEN, 1), out.baked.span_mut(0, 1))
         while self.light_reads.len() > 0 {
             match self.light_reads[0].poll() {
                 Some(Ok(c)) => {
@@ -4615,7 +4642,7 @@ impl Store {
             if k != NO_KIND && k < u32(self.kind_lights.len()) {
                 let l = self.kind_lights[k]
                 if l.power.x + l.power.y + l.power.z > 0.0 {
-                    out.put(Light { at: self.placed_at[i].to_world(l.at), ..l })
+                    out.put(i, Light { at: self.placed_at[i].to_world(l.at), ..l })
                 }
             }
         }
@@ -4733,7 +4760,9 @@ impl Store {
         let slack = if join > 0.0 { JOIN_REACH * join } else { BOX_MARGIN * self.cell() }
         let grow = if join > 0.0 { 0.0 } else { slack }
         let (blo, bhi) = (self.kind_lo[k] + s - vec3(grow), self.kind_hi[k] + s + vec3(grow))
+        self.lit_moved(i)
         placed_words(mut self.words, i, turn, at - turn.rotate(s), k, self.part_lo[k], self.part_hi[k], body, join, blo, bhi, slack)
+        self.lit_moved(i)
         self.words[i * PLACE_WORDS + 23] = self.frame
         self.moved_at = self.frame
         self.sent = false
@@ -5017,6 +5046,24 @@ impl Store {
             vec3(bitcast_f32(self.words[o]), bitcast_f32(self.words[o + 1]), bitcast_f32(self.words[o + 2])),
             vec3(bitcast_f32(self.words[o + 4]), bitcast_f32(self.words[o + 5]), bitcast_f32(self.words[o + 6])),
         )
+    }
+
+    /// Instance `i`'s box in the world, where it has one, listed for the lights (`lit_boxes`): a
+    /// thing moved in or out of it.
+    fn lit_moved(mut self, i: u32) {
+        let (lo, hi) = self.world_box(i)
+        if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+            return
+        }
+        let n = u32(self.lit_boxes.len()) / 2
+        if n < MOVED_MOST {
+            self.lit_boxes.push(lo)
+            self.lit_boxes.push(hi)
+        } else {
+            let a = (n - 1) * 2
+            self.lit_boxes[a] = min(self.lit_boxes[a], lo)
+            self.lit_boxes[a + 1] = max(self.lit_boxes[a + 1], hi)
+        }
     }
 
     /// The box round every instance's box in the world.
@@ -5419,6 +5466,10 @@ impl Store {
     /// The bricks of the boxes of the store's space listed to be dropped (`forgets`: a kind's
     /// within its edits, `reshaped`, or a kind's freed, `freed`) dropped, a pinned one too.
     fn forgot(mut self) {
+        if self.edited && self.forgets.len() > 0 {
+            self.edited = false
+            self.relit = true
+        }
         if self.forgets.len() > 0 {
             label("store_forgot")
             for j in 0..(u32(self.forgets.len()) / 2) {
