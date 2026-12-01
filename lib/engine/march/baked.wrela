@@ -923,6 +923,36 @@ impl Physical for Baked {
     }
 }
 
+/// The store's samples joined with moving things that stay fields (`Matter<M>`), so a light's
+/// shadow cube (`march::lights::light_depths`) and the probes' rays (`march::probes::probe_rays`)
+/// see both the store and the fields in one Lipschitz-safe distance and substance read.
+pub struct Beside<M>: Copy + GpuData {
+    pub stored: Baked,
+    pub moving: Matter<M>,
+}
+
+impl<M: Field<Substance>> Surface for Beside<M> {
+    fn distance(self, p: vec3) -> f32 {
+        min(self.stored.distance(p), self.moving.far(p))
+    }
+
+    fn bound(self) -> Bound {
+        self.stored.bound().and(Bound::round(self.moving.held.xyz, self.moving.held.w, self.moving.slope))
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl<M: Field<Substance>> Field<Substance> for Beside<M> {
+    fn channels(self, p: vec3) -> Substance {
+        let ds = self.stored.distance(p)
+        let dm = self.moving.far(p)
+        if dm < ds { self.moving.made_of(p) } else { self.stored.channels(p) }
+    }
+}
+
 /// The words of a judged frame's counts (`baked_judged`): the pixels judged, those where both
 /// meet matter, holes and extras; the samples' hits by how far off the field's surface they
 /// stand (five bins and a sum in 256ths of a pixel), the field's own hits the same; the samples'

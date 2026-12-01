@@ -324,28 +324,24 @@ This does not yet hold:
 
 ### Phase 10: light
 
-Built on 2026-11-30. A substance states its temperature and its emissivity, and gives off its
+Done on 2026-12-01. A substance states its temperature and its emissivity, and gives off its
 emissivity times a black body's light at its temperature (`matter::thermal::glow`), in the
 engine's unit of light (a radiance of 1 is 33,000 cd/m²); no hot thing sets its glow by hand. Each
-thing that gives off light is a light the engine finds (`march::lights`: a still kind's summed by
-the store when it is found, a moving thing's each frame), shadowed by a cube of rays it casts
-through the store's samples; a candle's flame (`world::candle`, soot at 1,650 K) is 1.03 cd by its
-own physics and lights SCENE 14 VIEW 1. Light from the world round each surface is read from
-probes on two grids round the eye (`march::probes`), 3.0 ms a frame with their reading. The judge
-of light (`judge::light`, the gate's `light` step) holds the engine's picture to the reference's:
-the stage by day 1.84% of pixels over 8/255 apart by all the light (5.59% without the probes; the
-reference's own noise 0.33%), 1.09% by the sun and the open sky alone.
-
-These do not yet hold:
-
-- The reference cannot draw the scene with a candle or the scene of the parry: their fields are
-  over a pipeline's weight (the study's 397,049 against 300,000), and a path that never seeks out
-  a small glow does not settle on a flame. The lights are judged on a block of hot iron instead
-  (SCENE 19 VIEW 2): 40.6% of pixels over 8/255 apart against the reference's own 20.7%. A light
-  is a ball at its middle; near a large hot thing (and under a face that lies on the ground) that
-  is not its light.
-- A light's shadow does not take things that stay fields (the bolt's light passes the creature's
-  wand); the probes' rays do not either.
+thing that gives off light (`Substance::given_off`) is summed by the engine (`march::lights`) into
+both a whole-light ball (for shadow cubes and invalidation) and six oriented surface patches binned
+by outward normal (`LightPatch`, exact horizon-clipped rectangular Lambert contour integral for flat
+patches and energy-conserving wrapped-cosine disc form factor for curved patches). Each light casts
+a cube of rays through `Surface` — the store's samples alone, or joined with moving fields
+(`baked::Beside`) in `draw_beside` — and the probes' rays trace the same `Beside` field without
+double-counting direct emission when lights are present. The reference (`reference::paced`) splits
+distance-field marching (`paced`, one `Matter::far` call site) from single-step shading
+(`paced_shaded`, one `Matter::made_of` call site), shrinks its state to 208 bytes, and adds unbiased
+balance-heuristic MIS direct-light sampling from bounding-sphere emitter hints (`GatherEmitters`).
+The judge of light (`judge::light`, the gate's `light` step) holds on the M4: the stage by day
+0.90% by sun and open sky and 1.68% by all the light (reference noise 0.32%), the hot iron block at
+night (SCENE 19 VIEW 2) 4.42% against the reference's 2.43% (down from 25.75% and 20.69%), and the
+candle in the study (SCENE 14 VIEW 1) 5.53% against the reference's 8.44% (the parry, SCENE 16,
+also builds and runs under `LIGHT_JUDGE`).
 
 ### Phase 11: the upscale and the full display
 
@@ -533,16 +529,10 @@ Compare HEAD and a change back to back, in turn, before you trust one slow run.
 
 ### Targets of section 2 that do not hold
 
-1. The judge of light on the lights (SCENE 19 `VIEW` 2, a block of hot iron at night) is 25.75%
-   of pixels more than 8/255 apart. The reference's own noise is 20.69% (phase 10). A light is a
-   ball at its middle, which is not true near a large hot thing.
-2. The reference cannot draw the scene of the candle or the scene of the parry: their fields are
-   over the weight of a pipeline (phase 10). So no judge of light holds those scenes.
+None. All targets of section 2 hold on the M4.
 
 ### Other items that are open
 
-- Phase 10: the shadow of a light does not include the things that stay fields, and the probes'
-  rays do not include them.
 - Phase 12, edits: an edit that adds matter outside the kind's box, and a cut of a kind that
   other things share.
 - Phase 12, pieces: the count of a thing's fragments is a literal that a test holds to the cut
@@ -565,5 +555,4 @@ Compare HEAD and a change back to back, in turn, before you trust one slow run.
 
 ### The order to continue
 
-1. The judge of light near large hot things and on the candle and the parry (targets 1 and 2).
-2. The open items above, in the order that the owner sets.
+1. The open items above, in the order that the owner sets.

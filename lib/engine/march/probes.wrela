@@ -23,11 +23,11 @@
 // keeping its cell, and their rays mixed into what they had: Z. Majercik et al., "Dynamic
 // Diffuse Global Illumination with Ray-Traced Irradiance Fields", JCGT 8(2), 2019.)
 
-use march::baked::Baked
-use march::lights::{LIGHTS_MOST, Light, laid}
+use march::lights::{LIGHTS_MOST, Light, LightPatch, light_irradiance, light_seen}
 use march::skylight::sky_irradiance
 use matter::sky::Sun
 use matter::substance::Substance
+use matter::thermal::luminance
 use std::field::{Field, Surface}
 use std::gpu::{GlobalId, GpuSpan, R32Float, Rgba16Float, Sampler, Texture, Rgba32Float, Texels3d, Texture3d, Texture3dHandle, dispatch, kernel_work, label, limits, texture3d}
 use std::math::{PI, TAU}
@@ -245,7 +245,7 @@ fn cell_of_slot(g: u32, low: vec3) -> vec3 {
 /// as much as a ray toward the sun from it gets out, of the frame's lights (unshadowed), of the
 /// sky's as the probes there see it, and of the world's light the probes there had.
 @compute(64)
-pub fn probe_rays(stored: Baked, diff: Texture<Rgba16Float>, smp: Sampler, star: Sun, lights: [Light], count_lights: u32, all: ProbeField, f: ProbeGrid, phase: u32, turn: f32, first: u32, count: u32, rays: mut Texels3d<Rgba16Float>, id: GlobalId) {
+pub fn probe_rays<S: Field<Substance>>(stored: S, diff: Texture<Rgba16Float>, smp: Sampler, star: Sun, lights: [Light], patches: [LightPatch], light_depth: Texture3d<R32Float>, count_lights: u32, all: ProbeField, f: ProbeGrid, phase: u32, turn: f32, first: u32, count: u32, rays: mut Texels3d<Rgba16Float>, id: GlobalId) {
     if id.x >= count {
         return
     }
@@ -309,8 +309,13 @@ pub fn probe_rays(stored: Baked, diff: Texture<Rgba16Float>, smp: Sampler, star:
                 var e = star.light * sun
                 for j in 0..LIGHTS_MOST {
                     if j < count_lights {
-                        let (lit, lw) = laid(lights[j], q)
-                        e += lit * max(dot(n, lw), 0.0)
+                        let l = lights[j]
+                        if luminance(l.power) > 0.0 {
+                            let irrad = light_irradiance(patches, j, q, n)
+                            if irrad.x + irrad.y + irrad.z > 0.0 {
+                                e += irrad * light_seen(l, j, q + n * (0.002 * length(q - l.at)), n, light_depth)
+                            }
+                        }
                     }
                 }
                 let (a, rr, gg, bb, trust) = probes_read(all, q, n)
@@ -319,7 +324,11 @@ pub fn probe_rays(stored: Baked, diff: Texture<Rgba16Float>, smp: Sampler, star:
                 // probes see that way, else all of it.)
                 let seen = if trust > 0.0 { mix(1.0, clamp(along(a, n) * 2.0, 0.0, 1.0), trust) } else { 1.0 }
                 e += sky_irradiance(diff, smp, n) * seen + world_irradiance(rr, gg, bb, n) * trust
-                out = vec4(s.given_off() + s.albedo * (e / PI), 0.0)
+                // (Direct emission from lights is shaded explicitly by `lights_scattered`; only
+                // reflected bounce light belongs in the probes when lights are active, avoiding
+                // double-counting bright emitters.)
+                let direct_em = if count_lights > 0 { vec3(0.0) } else { s.given_off() }
+                out = vec4(direct_em + s.albedo * (e / PI), 0.0)
             }
         }
     }
@@ -425,17 +434,17 @@ impl Cascade {
 
     /// A frame of the grid round the eye at `eye`: moved to it, this frame's share of it sent
     /// their rays (`probe_rays`, reading `all` the probes for the light they had), and mixed in.
-    fn sent(mut self, stored: Baked, star: Sun, diff: Texture<Rgba16Float>, smp: Sampler, lights: GpuSpan<Light>, count: u32, all: ProbeField, eye: vec3, phase: u32, turn: f32) {
+    fn sent<S: Field<Substance>>(mut self, stored: S, star: Sun, diff: Texture<Rgba16Float>, smp: Sampler, lights: GpuSpan<Light>, patches: GpuSpan<LightPatch>, light_depth: Texture3d<R32Float>, count: u32, all: ProbeField, eye: vec3, phase: u32, turn: f32) {
         let low = floor(eye / self.step) - vec3(f32(PX / 2), f32(PY / 2), f32(PZ / 2))
         let was = self.grid(all.on)
         let now = ProbeGrid { low, ..was }
         let total = PROBES_A_FRAME * PROBE_RAYS
-        let w = kernel_work(probe_rays.bind(stored: stored, diff: diff, smp: smp, star: star, lights: lights, count_lights: count, all: all, f: now, phase: phase, turn: turn, first: 0, count: 0, rays: mut self.rays))
+        let w = kernel_work(probe_rays.bind(stored: stored, diff: diff, smp: smp, star: star, lights: lights, patches: patches, light_depth: light_depth, count_lights: count, all: all, f: now, phase: phase, turn: turn, first: 0, count: 0, rays: mut self.rays))
         let per = clamp(u32(f32(limits().step_work) * 1000.0 * RAYS_SHARE / (f32(w) + 200.0)), 64, total)
         var first: u32 = 0
         while first < total {
             let c = min(per, total - first)
-            dispatch(probe_rays.bind(stored: stored, diff: diff, smp: smp, star: star, lights: lights, count_lights: count, all: all, f: now, phase: phase, turn: turn, first: first, count: c, rays: mut self.rays), over: c)
+            dispatch(probe_rays.bind(stored: stored, diff: diff, smp: smp, star: star, lights: lights, patches: patches, light_depth: light_depth, count_lights: count, all: all, f: now, phase: phase, turn: turn, first: first, count: c, rays: mut self.rays), over: c)
             first += per
         }
         if self.last_a {
@@ -474,16 +483,16 @@ impl Probes {
     /// A frame of the probes round the eye at `eye`: each grid moved to it, this frame's share of
     /// each sent their rays through the store's samples (`stored`) under `sky`, its sun and the
     /// frame's lights (`lights`, `count`), and mixed in.
-    pub fn sent(mut self, stored: Baked, star: Sun, diff: Texture<Rgba16Float>, smp: Sampler, lights: GpuSpan<Light>, count: u32, eye: vec3) {
+    pub fn sent<S: Field<Substance>>(mut self, stored: S, star: Sun, diff: Texture<Rgba16Float>, smp: Sampler, lights: GpuSpan<Light>, patches: GpuSpan<LightPatch>, light_depth: Texture3d<R32Float>, count: u32, eye: vec3) {
         label("probes")
         let phase = self.frame % PROBE_SHARE
         let turn = fract(f32(self.frame) * 0.0618034)
         let all = self.field()
-        self.fine.sent(stored, star, diff, smp, lights, count, all, eye, phase, turn)
+        self.fine.sent(stored, star, diff, smp, lights, patches, light_depth, count, all, eye, phase, turn)
         // (The coarse grid, whose light changes the slowest across it, every fourth frame: each of
         // its probes renewed each `4 * PROBE_SHARE` frames.)
         if self.frame % 4 == 0 || !self.on {
-            self.coarse.sent(stored, star, diff, smp, lights, count, all, eye, (self.frame / 4) % PROBE_SHARE, turn)
+            self.coarse.sent(stored, star, diff, smp, lights, patches, light_depth, count, all, eye, (self.frame / 4) % PROBE_SHARE, turn)
         }
         self.frame += 1
         self.on = true

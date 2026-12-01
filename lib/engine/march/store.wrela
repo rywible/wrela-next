@@ -76,7 +76,7 @@ use std::gpu::{
 }
 use std::hash::{Hasher, StateHash, canonical_bits, state_hash}
 use std::io::{Pending, load, print}
-use march::lights::{Light, Lights, MOVED_MOST, lights, no_light}
+use march::lights::{Light, LightPatch, Lights, MOVED_MOST, PATCHES_PER_LIGHT, lights, no_light, no_patch}
 use matter::thermal::LIGHT_UNIT
 use std::quat::Quat
 use std::time::now
@@ -3381,9 +3381,13 @@ pub struct Store {
     /// Each kind's light (`march::lights`, summed in its own frame when it is found), read back:
     /// the kinds' lights on the GPU, the reads and their kinds, and each kind's once back.
     kind_light_buf: GpuBuffer<Light>,
+    kind_patch_buf: GpuBuffer<LightPatch>,
     light_reads: Vec<Pending<Light>>,
     light_kinds: Vec<u32>,
+    patch_reads: Vec<Pending<LightPatch>>,
+    patch_kinds: Vec<u32>,
     kind_lights: Vec<Light>,
+    kind_patches: Vec<LightPatch>,
     /// A frame's bake by kind: each kind's jobs (`store_sorted`, `JOBS` a kind) and how many;
     /// the frame's runs (`RUN_WORDS` a run, as the CPU lists them and as the GPU reads them) and
     /// their groups (`store_runs`); and each kind's kernel's first run, its jobs a run, and its
@@ -3623,9 +3627,13 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         mass_bufs: Vec::new(),
         mass_reads: Vec::new(),
         kind_light_buf: buffer(KINDS),
+        kind_patch_buf: buffer(KINDS * PATCHES_PER_LIGHT),
         light_reads: Vec::new(),
         light_kinds: Vec::new(),
+        patch_reads: Vec::new(),
+        patch_kinds: Vec::new(),
         kind_lights: Vec::new(),
+        kind_patches: Vec::new(),
         job_count: buffer(KINDS),
         lists: buffer(KINDS * JOBS),
         descs: Vec::new(),
@@ -4221,8 +4229,20 @@ impl Store {
                 j += 1
             }
         }
+        var jp: u32 = 0
+        while jp < u32(self.patch_kinds.len()) {
+            if self.patch_kinds[jp] == k {
+                let _ = self.patch_reads.remove(jp)
+                let _ = self.patch_kinds.remove(jp)
+            } else {
+                jp += 1
+            }
+        }
         if k < u32(self.kind_lights.len()) {
             self.kind_lights[k] = no_light()
+            for f in 0..PATCHES_PER_LIGHT {
+                self.kind_patches[k * PATCHES_PER_LIGHT + f] = no_patch()
+            }
         }
         for m in 0..u32(self.mass_kinds.len()) {
             if self.mass_kinds[m] == k {
@@ -4489,16 +4509,22 @@ impl Store {
         }
     }
 
-    /// Kind `k`'s light, where it may give off any, summed in its own frame (`own`) and read back.
+    /// Kind `k`'s light and six oriented patches, where it may give off any, summed in its own
+    /// frame (`own`) and read back.
     fn kind_lit<M: Field<Substance>>(mut self, k: u32, own: M) {
         while u32(self.kind_lights.len()) <= k {
             self.kind_lights.push(no_light())
+            for _f in 0..PATCHES_PER_LIGHT {
+                self.kind_patches.push(no_patch())
+            }
         }
         if own.field_facts().may_emit {
             var summer = lights()
-            summer.summed_into(own, mut self.kind_light_buf, k)
+            summer.summed_into(own, mut self.kind_light_buf, mut self.kind_patch_buf, k)
             self.light_reads.push(read(self.kind_light_buf.span(k, 1)))
             self.light_kinds.push(k)
+            self.patch_reads.push(read(self.kind_patch_buf.span(k * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT)))
+            self.patch_kinds.push(k)
         }
     }
 
@@ -4839,12 +4865,43 @@ impl Store {
                 },
             }
         }
+        while self.patch_reads.len() > 0 {
+            match self.patch_reads[0].poll() {
+                Some(Ok(ps)) => {
+                    let k = self.patch_kinds[0]
+                    for f in 0..PATCHES_PER_LIGHT {
+                        self.kind_patches[k * PATCHES_PER_LIGHT + f] = ps[f]
+                    }
+                    let _ = self.patch_reads.remove(0)
+                    let _ = self.patch_kinds.remove(0)
+                },
+                Some(Err(_)) => {
+                    let _ = self.patch_reads.remove(0)
+                    let _ = self.patch_kinds.remove(0)
+                },
+                None => {
+                    break
+                },
+            }
+        }
         for i in 0..self.count {
             let k = self.words[i * PLACE_WORDS + 7]
             if k != NO_KIND && k < u32(self.kind_lights.len()) {
                 let l = self.kind_lights[k]
                 if l.power.x + l.power.y + l.power.z > 0.0 {
-                    out.put(i, Light { at: self.placed_at[i].to_world(l.at), ..l })
+                    let pl = self.placed_at[i]
+                    var wp = [no_patch(); PATCHES_PER_LIGHT]
+                    for f in 0..PATCHES_PER_LIGHT {
+                        let kp = self.kind_patches[k * PATCHES_PER_LIGHT + f]
+                        wp[f] = LightPatch {
+                            pos: vec4(pl.to_world(kp.pos.xyz), kp.pos.w),
+                            flux: kp.flux,
+                            norm: vec4(pl.turn.rotate(kp.norm.xyz), kp.norm.w),
+                            e1: vec4(pl.turn.rotate(kp.e1.xyz), kp.e1.w),
+                            e2: vec4(pl.turn.rotate(kp.e2.xyz), kp.e2.w),
+                        }
+                    }
+                    out.put(i, Light { at: pl.to_world(l.at), ..l }, wp)
                 }
             }
         }

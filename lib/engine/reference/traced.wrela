@@ -55,6 +55,100 @@ pub const LEAVE: f32 = 0.0001
 /// The farthest a ray goes (m), where the world's bound reaches farther.
 pub const FAR: f32 = 10000.0
 
+/// How far the tetrahedron facing steps to each corner (m).
+pub const FACING_H: f32 = 0.0002
+
+/// The most emitting things' bounding spheres the reference aims direct-light MIS rays toward.
+pub const EMITTERS_MOST: u32 = 8
+
+/// The bounding spheres of a world's emitting things (`xyz` centre, `w` radius), used solely as
+/// sampling hints for multiple importance sampling (Veach and Guibas, SIGGRAPH 1995): every ray
+/// still marches and shades the true field, so the estimate is unbiased.
+pub struct Emitters: Copy + GpuData {
+    pub spheres: [vec4; EMITTERS_MOST],
+    pub count: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+
+/// No emitter hints (hemisphere sampling alone).
+pub fn no_emitters() -> Emitters {
+    Emitters { spheres: [vec4(0.0); EMITTERS_MOST], count: 0, pad0: 0, pad1: 0, pad2: 0 }
+}
+
+/// Corner `k` (0..3) of the tetrahedron used to read a surface's facing via `Matter::far`.
+pub fn tetra_corner(k: u32) -> vec3 {
+    vec3(
+        if k == 0 || k == 3 { 1.0 } else { -1.0 },
+        if k >= 2 { 1.0 } else { -1.0 },
+        if k == 1 || k == 3 { 1.0 } else { -1.0 },
+    )
+}
+
+/// Which way matter faces at `p` on its surface (unit, out of it), from four `Matter::far` asks
+/// on a small tetrahedron (`FACING_H`), falling back to `came` where the slope vanishes.
+pub fn facing_far<M: Field<Substance>>(m: Matter<M>, p: vec3, came: vec3) -> vec3 {
+    var g = vec3(0.0)
+    for k in 0..4 {
+        let e = tetra_corner(k)
+        g += e * m.far(p + e * FACING_H)
+    }
+    if dot(g, g) > 1.0e-20 {
+        return normalize(g)
+    }
+    came
+}
+
+/// Cosine of the half-angle of the solid-angle cone from `o` covering bounding sphere `sp`
+/// (`xyz` centre, `w` radius), clamped so `sin² <= 0.98` when `o` is inside `sp`.
+pub fn emitter_cone_cos(o: vec3, sp: vec4) -> f32 {
+    let to_c = sp.xyz - o
+    let d2 = dot(to_c, to_c)
+    if d2 <= 1.0e-8 || sp.w <= 0.0 {
+        return 1.0
+    }
+    let sin2 = min((sp.w * sp.w) / d2, 0.98)
+    sqrt(max(1.0 - sin2, 0.0))
+}
+
+/// Mixture solid-angle PDF over `em` for unit direction `w` leaving `o`.
+pub fn emitter_pdf(o: vec3, em: Emitters, w: vec3) -> f32 {
+    if em.count == 0 {
+        return 0.0
+    }
+    var sum = 0.0
+    for i in 0..EMITTERS_MOST {
+        if i < em.count {
+            let sp = em.spheres[i]
+            let to_c = sp.xyz - o
+            let d2 = dot(to_c, to_c)
+            if d2 > 1.0e-8 && sp.w > 0.0 {
+                let axis = to_c / sqrt(d2)
+                let cmax = emitter_cone_cos(o, sp)
+                if dot(w, axis) >= cmax {
+                    sum += 1.0 / max(TAU * (1.0 - cmax), 1.0e-9)
+                }
+            }
+        }
+    }
+    sum / f32(em.count)
+}
+
+/// Samples a unit direction from `o` into the cone of one emitter chosen uniformly from `em`.
+pub fn sample_emitter(o: vec3, em: Emitters, u_pick: f32, u1: f32, u2: f32) -> vec3 {
+    let idx = min(u32(u_pick * f32(em.count)), em.count - 1)
+    let sp = em.spheres[idx]
+    let to_c = sp.xyz - o
+    let d2 = dot(to_c, to_c)
+    if d2 <= 1.0e-8 || sp.w <= 0.0 {
+        return vec3(0.0, 1.0, 0.0)
+    }
+    let axis = to_c / sqrt(d2)
+    let cmax = emitter_cone_cos(o, sp)
+    about(axis, 1.0 - u1 * (1.0 - cmax), u2)
+}
+
 /// How far along the ray from `o` along `d` (unit), between `from` and `to` m, it enters matter;
 /// under 0 if it doesn't: -1 if it got to `to`, -2 if it ran out of steps first (the reference
 /// failed there, and says so: the middle ray's in `Said::behind.w`, every other's counted in
@@ -83,7 +177,7 @@ pub fn entered<M: Field<Substance>>(m: Matter<M>, o: vec3, d: vec3, from: f32, t
     while k < HALVINGS {
         k += 1
         let mid = 0.5 * (lo + hi)
-        if m.inside(o + d * mid) {
+        if m.far(o + d * mid) < 0.0 {
             hi = mid
         } else {
             lo = mid
@@ -169,8 +263,10 @@ pub const SIMPLE: u32 = 1
 /// The light leaving a surface at `p`, facing `n`, made of `s`, toward the way `to` (unit, away
 /// from it): one look of it, from the dice of `at`. What it gives off; the sun on it; and the
 /// light of `rays` ways over its hemisphere, each followed on through up to `bounces` more stops
-/// (with `light` `SIMPLE`: each way's sky light alone, nothing in its way). Each march that ran
-/// out of steps (taken as getting out) is counted in `lost`.
+/// (with `light` `SIMPLE`: each way's sky light alone, nothing in its way). When `emitters` is
+/// non-empty under `WHOLE`, solid-angle cone sampling of emitting things is combined with cosine
+/// hemisphere sampling by Veach's balance heuristic (unbiased: every ray marches and shades the
+/// true field). Each march that ran out of steps (taken as getting out) is counted in `lost`.
 pub fn lit<M: Field<Substance>, S: Sky>(
     m: Matter<M>,
     sky: S,
@@ -183,17 +279,51 @@ pub fn lit<M: Field<Substance>, S: Sky>(
     bounces: u32,
     light: u32,
     lost: mut f32,
+    emitters: Emitters = no_emitters(),
 ) -> vec3 {
     var e = s.given_off()
     let sun = sky.sun()
-    e += s.scatters(n, sun.way, to) * sunlit(m, sky, p, n, die(at, 0), die(at, 1), mut lost)
+    let sun_w = sun_way(sun, die(at, 0), die(at, 1))
+    let sun_lean = dot(n, sun_w)
+    if sun_lean > 0.0 {
+        let sun_val = s.scatters(n, sun.way, to) * (sun.light * sun_lean)
+        let o_sun = p + n * LEAVE
+        let t_sun = entered(m, o_sun, sun_w, 0.0, ends(m, o_sun, sun_w))
+        if t_sun < -1.5 {
+            lost += 1.0
+        }
+        if t_sun < 0.0 {
+            e += sun_val
+        }
+    }
     var r: u32 = 0
     while r < MOST_RAYS && r < rays {
-        let k = 2 + 32 * r
+        let k = 2 + 64 * r
+        let inv_rays = 1.0 / f32(rays)
+        if light == WHOLE && emitters.count > 0 {
+            let o0 = p + n * LEAVE
+            let wl = sample_emitter(o0, emitters, die(at, k + 2), die(at, k + 3), die(at, k + 4))
+            let cos_l = dot(n, wl)
+            if cos_l > 0.0 {
+                let p_l = emitter_pdf(o0, emitters, wl)
+                if p_l > 0.0 {
+                    let p_b = cos_l / PI
+                    let wt = s.scatters(n, wl, to) * (cos_l / (p_l + p_b) * inv_rays)
+                    let tl = entered(m, o0, wl, 0.0, ends(m, o0, wl))
+                    if tl < -1.5 {
+                        lost += 1.0
+                    }
+                    if tl >= 0.0 {
+                        e += wt * m.made_of(o0 + wl * tl).given_off()
+                    }
+                }
+            }
+        }
         // A way chosen as likely as its cosine: its light times what the surface scatters, over
         // how likely the way was, is π times the scattering function times the light.
         var way = cosine_way(n, die(at, k), die(at, k + 1))
         var carried = s.scatters(n, way, to) * (PI / f32(rays))
+        var p_bsdf = max(dot(n, way), 0.0) / PI
         var o = p + n * LEAVE
         var depth: u32 = 0
         var going = true
@@ -213,18 +343,50 @@ pub fn lit<M: Field<Substance>, S: Sky>(
                 going = false
             } else {
                 let q = o + way * t
-                let nq = m.facing(q, -way)
+                let nq = facing_far(m, q, -way)
                 let sq = m.made_of(q)
-                e += carried * sq.given_off()
+                let p_l = emitter_pdf(o, emitters, way)
+                let w_b = if p_l > 0.0 { p_bsdf / max(p_bsdf + p_l, 1.0e-9) } else { 1.0 }
+                e += carried * (sq.given_off() * w_b)
                 if stop == bounces {
                     going = false
                 } else {
-                    let kq = k + 2 + 4 * stop
-                    e += carried *
-                        sq.scatters(nq, sun.way, -way) *
-                        sunlit(m, sky, q, nq, die(at, kq), die(at, kq + 1), mut lost)
+                    let kq = k + 8 + 8 * stop
+                    let sw = sun_way(sun, die(at, kq), die(at, kq + 1))
+                    let slean = dot(nq, sw)
+                    if slean > 0.0 {
+                        let sval = carried * sq.scatters(nq, sun.way, -way) * (sun.light * slean)
+                        let os = q + nq * LEAVE
+                        let ts = entered(m, os, sw, 0.0, ends(m, os, sw))
+                        if ts < -1.5 {
+                            lost += 1.0
+                        }
+                        if ts < 0.0 {
+                            e += sval
+                        }
+                    }
+                    if emitters.count > 0 {
+                        let oq = q + nq * LEAVE
+                        let wql = sample_emitter(oq, emitters, die(at, kq + 4), die(at, kq + 5), die(at, kq + 6))
+                        let cql = dot(nq, wql)
+                        if cql > 0.0 {
+                            let pql = emitter_pdf(oq, emitters, wql)
+                            if pql > 0.0 {
+                                let pqb = cql / PI
+                                let wqt = carried * sq.scatters(nq, wql, -way) * (cql / (pql + pqb))
+                                let tql = entered(m, oq, wql, 0.0, ends(m, oq, wql))
+                                if tql < -1.5 {
+                                    lost += 1.0
+                                }
+                                if tql >= 0.0 {
+                                    e += wqt * m.made_of(oq + wql * tql).given_off()
+                                }
+                            }
+                        }
+                    }
                     let next = cosine_way(nq, die(at, kq + 2), die(at, kq + 3))
                     carried = carried * sq.scatters(nq, next, -way) * PI
+                    p_bsdf = max(dot(nq, next), 0.0) / PI
                     way = next
                     o = q + nq * LEAVE
                 }
@@ -243,9 +405,13 @@ pub fn thickness<M: Field<Substance>>(m: Matter<M>, p: vec3, n: vec3, most: f32)
     let o = p - n * LEAVE
     var t = 0.0
     var steps: u32 = 0
-    while steps < 512 && t < most && m.inside(o - n * t) {
+    while steps < 512 && t < most {
+        let f = m.far(o - n * t)
+        if !(f < 0.0) {
+            break
+        }
         steps += 1
-        t += max(-m.far(o - n * t), LEAST)
+        t += max(-f, LEAST)
     }
     min(t + LEAVE, most)
 }
@@ -259,6 +425,7 @@ pub fn traced_said<M: Field<Substance>, S: Sky, L: Look>(
     look: L,
     middle: View,
     at: PacedAt,
+    emitters: Emitters = no_emitters(),
 ) -> Said {
     let px = vec2(f32(at.x) + 0.5, f32(at.y) + 0.5)
     var said = said_begun()
@@ -272,7 +439,7 @@ pub fn traced_said<M: Field<Substance>, S: Sky, L: Look>(
             said.behind.w = if t < -1.5 { 2.0 } else { 1.0 }
         } else {
             let p = middle.at + d0 * t
-            let n = m.facing(p, -d0)
+            let n = facing_far(m, p, -d0)
             said.centre = vec4(n, t)
             said.thick.x = thickness(m, p, n, THICK)
         }
@@ -297,7 +464,7 @@ pub fn traced_said<M: Field<Substance>, S: Sky, L: Look>(
             met[half] = met[half] + vec4(seen(sky, d), 0.0)
         } else {
             let p = v.at + d * t
-            let n = m.facing(p, -d)
+            let n = facing_far(m, p, -d)
             let s = m.made_of(p)
             let light = lit(
                 m,
@@ -311,6 +478,7 @@ pub fn traced_said<M: Field<Substance>, S: Sky, L: Look>(
                 at.bounces,
                 at.light,
                 mut lost,
+                emitters,
             )
             let c = light
             let l = luma(c)

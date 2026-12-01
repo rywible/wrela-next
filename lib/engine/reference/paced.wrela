@@ -1,10 +1,11 @@
 // The reference's work, paced: each pixel's middle ray and every look, as `traced` asks them and in
-// its order, cut into calls of at most `UNITS` steps (each step one ask of matter, or one surface:
-// its facing and what it is made of), the pixel's whole state kept between calls. So one call's work
-// a pixel is bounded before it is sent, whatever the pixel (a ray that grazes a surface for its
-// whole march, a sun's ray along a floor): AGENTS.md rule 2 for a brute force that is not allowed to
-// be cut by how long it takes. A pixel's answers are `traced`'s to the bit: the same arithmetic in
-// the same order, only paused.
+// its order, cut into calls of at most `UNITS` steps (each step at most one `Matter::far` ask or
+// one `Matter::made_of` ask, both at single call sites so the pipeline's weight stays small even on
+// complex scenes like the study or the parry), the pixel's whole state kept between calls. So one
+// call's work a pixel is bounded before it is sent, whatever the pixel (a ray that grazes a surface
+// for its whole march, a sun's ray along a floor): AGENTS.md rule 2 for a brute force that is not
+// allowed to be cut by how long it takes. A pixel's answers are `traced`'s to the bit: the same
+// arithmetic in the same order, only paused.
 
 use matter::matter::Matter
 use matter::sky::{Sky, seen}
@@ -14,27 +15,27 @@ use picture::look::{Look, Seen}
 use picture::screen::luma
 use reference::reference::{THICK, dice, jitter}
 use reference::traced::{
-    FAR, HALVINGS, LEAST, LEAST_DOUBLES, LEAST_FAR, LEAVE, MOST_BOUNCES, MOST_RAYS, MOST_STEPS,
-    SIMPLE, cosine_way, die, sun_way,
+    Emitters, FACING_H, FAR, HALVINGS, LEAST, LEAST_DOUBLES, LEAST_FAR, LEAVE, MOST_BOUNCES,
+    MOST_RAYS, MOST_STEPS, SIMPLE, WHOLE, cosine_way, die, emitter_pdf, no_emitters,
+    sample_emitter, sun_way, tetra_corner,
 }
 use std::field::Field
 use std::gpu::{Append, Atomics, DispatchArgs, GlobalId, Slots}
 use std::math::PI
 
-/// The most steps a call takes for a pixel: each one ask of matter (a step or a halving of a march,
-/// a step of a thickness) or one surface (its facing, the most asks a step makes: `SURFACE_ASKS`).
+/// The most steps a march call takes for a pixel: each at most one `Matter::far` ask
+/// (`SURFACE_ASKS`). Shading (`Matter::made_of`) runs in its own single-step pass (`paced_shaded`)
+/// so the compiler never multiplies `made_of` work by `UNITS`.
 pub const UNITS: u32 = 64
 
-/// The most asks of matter one step makes: the march's own ask, then at a surface its facing (its
-/// gradient, and where that vanishes six asks to either side) and what it is made of, and at a
-/// bounce whose sun isn't asked what it is made of again (`bounced`).
-pub const SURFACE_ASKS: u32 = 10
+/// The most asks of matter one march step makes: at most one `Matter::far`.
+pub const SURFACE_ASKS: u32 = 1
 
 /// A march under way (`traced::entered`, an ask at a time): where it starts (`o.xyz`) and how far
 /// it may go (`o.w`); its way (`d.xyz`) and how far it has come (`d.w`); the step before (`b.x`),
 /// the span being halved (`b.y` its far end, `b.z` its near) and its answer (`b.w`: m along the
-/// ray, or under 0 as `entered`'s); its steps, halvings and phase (`s`: 0 stepping, 1 halving, 2
-/// answered).
+/// ray, or under 0 as `entered`'s); its steps, halvings, phase (`s.z`: 0 stepping, 1 halving, 2
+/// answered) and facing return tag (`s.w`).
 pub struct March: Copy + GpuData {
     pub o: vec4,
     pub d: vec4,
@@ -52,57 +53,23 @@ pub fn march_done(r: March) -> bool {
     r.s.z == 2
 }
 
-/// One step of a march: `entered`'s loop's next turn (an ask at most).
-pub fn march_step<M: Field<Substance>>(m: Matter<M>, mr: March) -> March {
-    var r = mr
-    if r.s.z == 0 {
-        let t = r.d.w
-        if r.s.x < MOST_STEPS && t < r.o.w {
-            r.s.x += 1
-            let f = m.far(r.o.xyz + r.d.xyz * t)
-            if f < 0.0 {
-                r.s.z = 1
-                r.b.z = r.b.x
-                r.b.y = t
-            } else {
-                r.b.x = t
-                r.d.w = t + max(f, (LEAST + LEAST_FAR * t) * (1.0 + f32(r.s.x) / LEAST_DOUBLES))
-            }
-        } else {
-            r.b.w = if t < r.o.w { -2.0 } else { -1.0 }
-            r.s.z = 2
-        }
-    } else if r.s.z == 1 {
-        r.s.y += 1
-        let mid = 0.5 * (r.b.z + r.b.y)
-        if m.inside(r.o.xyz + r.d.xyz * mid) {
-            r.b.y = mid
-        } else {
-            r.b.z = mid
-        }
-        if r.s.y >= HALVINGS {
-            r.b.w = r.b.y
-            r.s.z = 2
-        }
-    }
-    r
-}
-
 /// A march's answer (`entered`'s).
 pub fn march_answer(r: March) -> f32 {
     r.b.w
 }
 
-/// A pixel's reference, paced: the march under way; the look's light so far (`e.rgb`) and where
-/// its ray met matter (`e.w`); the light a ray carries (`carried.rgb`) and the sun's lean on the
-/// look's surface (`carried.w`); the look's surface (`p`, `n`: point and facing); a bounce's surface
-/// (`q`, `nq`; `nq.w` the sun's lean there; `q.w` a thickness so far); a ray's way (`way`); and where
-/// it is (`st`: x its stage, y its look, z its ray, w a thickness's steps or a ray's depth). What it
-/// has found is kept apart (`Said`), so neither is a copy of 256 bytes or more (§18.13).
+/// A pixel's reference, paced: the march (or 4-step tetrahedron facing) under way; the look's light
+/// so far (`e.rgb`) and where its ray met matter (`e.w`); the light a ray carries (`carried.rgb`);
+/// the pending sun or direct-emitter MIS contribution (`extra.rgb`) and the current hemisphere
+/// ray's BSDF PDF (`extra.w`); the look's surface (`p`, `n`: `p.w` hit distance); a bounce's
+/// surface (`q`, `nq`: `q.w` thickness so far, `nq.w` MIS balance weight for emission); a ray's
+/// way (`way`); and where it is (`st`: x its stage, y its look, z its ray, w a thickness's steps
+/// or a ray's depth). Kept under 256 bytes (`PACED_WORDS = 52`, 208 bytes; §18.13).
 pub struct Paced: Copy + GpuData {
     pub march: March,
     pub e: vec4,
     pub carried: vec4,
+    pub extra: vec4,
     pub p: vec4,
     pub n: vec4,
     pub q: vec4,
@@ -112,10 +79,11 @@ pub struct Paced: Copy + GpuData {
 }
 
 /// What a pixel's reference has found, and says when it is done: the middle ray's facing and how
-/// far (`centre`), the sky behind it and 1, or 2 where it ran out of steps (`behind`), its thickness
-/// (`thick.x`), how many of its other marches (looks, sun rays, bounced rays) ran out of steps
-/// (`thick.y`: each taken as getting out, so the reference failed there), and the halves' sums (`met0`, `matter0`, `met1`, `matter1`; `far.xy` the first
-/// half's, `far.zw` the second's).
+/// far (`centre`), the sky behind it and 1, or 2 where it ran out of steps (`behind`), its
+/// thickness (`thick.x`), how many of its other marches (looks, sun rays, bounced rays, emitter
+/// rays) ran out of steps (`thick.y`: each taken as getting out, so the reference failed there),
+/// and the halves' sums (`met0`, `matter0`, `met1`, `matter1`; `far.xy` the first half's, `far.zw`
+/// the second's).
 pub struct Said: Copy + GpuData {
     pub centre: vec4,
     pub behind: vec4,
@@ -150,15 +118,28 @@ fn same4(a: vec4, b: vec4) -> bool {
 /// A pixel's stages.
 const BEGIN: u32 = 0
 const CENTRE: u32 = 1
-const THICKNESS: u32 = 2
-const LOOK: u32 = 3
-const LOOK_MARCH: u32 = 4
-const SUN: u32 = 5
-const RAY: u32 = 6
-const RAY_DEPTH: u32 = 7
-const RAY_MARCH: u32 = 8
-const RAY_SUN: u32 = 9
-pub const DONE: u32 = 10
+const FACING: u32 = 2
+const THICKNESS: u32 = 3
+const LOOK: u32 = 4
+const LOOK_MARCH: u32 = 5
+const LOOK_SHADE: u32 = 6
+const SUN: u32 = 7
+const RAY: u32 = 8
+const LIGHT_MARCH: u32 = 9
+const LIGHT_SHADE: u32 = 10
+const RAY_DEPTH: u32 = 11
+const RAY_MARCH: u32 = 12
+const RAY_SHADE: u32 = 13
+const RAY_SUN: u32 = 14
+const RAY_BOUNCE: u32 = 15
+const RAY_LIGHT_MARCH: u32 = 16
+const RAY_LIGHT_SHADE: u32 = 17
+pub const DONE: u32 = 18
+
+/// Which stage launched `FACING` (stored in `march.s.w`).
+const FACE_CENTRE: u32 = 0
+const FACE_LOOK: u32 = 1
+const FACE_RAY: u32 = 2
 
 /// A pixel's reference begun.
 pub fn paced_begun() -> Paced {
@@ -167,6 +148,7 @@ pub fn paced_begun() -> Paced {
         march: march_begun(vec3(0.0), vec3(0.0), 0.0, 0.0),
         e: z,
         carried: z,
+        extra: z,
         p: z,
         n: z,
         q: z,
@@ -217,9 +199,27 @@ fn summed(s: mut Said, index: u32, c: vec3, met: bool, t: f32) {
     }
 }
 
-/// One step of a pixel's reference (a march's step, or a surface, or a stage begun): the middle ray
-/// (`traced::entered`, its `thickness`), then each look, `lit`, in that order.
-pub fn paced_step<M: Field<Substance>, S: Sky, L: Look>(
+/// Begins a 4-step tetrahedron facing calculation at `pt` (fallback `came`, return tag `ret`).
+fn facing_begun(pt: vec3, came: vec3, ret: u32) -> March {
+    March { o: vec4(pt, 0.0), d: vec4(came, 0.0), b: vec4(0.0), s: vec4u(0, 0, 0, ret) }
+}
+
+/// Whether step `st` advances `s.march` by one step.
+fn is_marching(st: u32) -> bool {
+    st == CENTRE || st == LOOK_MARCH || st == SUN || st == LIGHT_MARCH || st == RAY_MARCH ||
+        st == RAY_SUN || st == RAY_LIGHT_MARCH
+}
+
+/// Whether step `st` evaluates the surface substance (`Matter::made_of`).
+pub fn needs_substance(st: u32) -> bool {
+    st == LOOK_SHADE || st == RAY || st == LIGHT_SHADE || st == RAY_SHADE || st == RAY_BOUNCE ||
+        st == RAY_LIGHT_SHADE
+}
+
+/// One distance-field step of a pixel's reference: at most ONE `m.far` evaluation and ZERO
+/// `m.made_of` evaluations. Handles all marching, halving, thickness, 4-step tetrahedron facing,
+/// and ray-launch steps, stopping whenever a shading step (`needs_substance`) is reached.
+pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
     m: Matter<M>,
     sky: S,
     look: L,
@@ -227,12 +227,70 @@ pub fn paced_step<M: Field<Substance>, S: Sky, L: Look>(
     at: PacedAt,
     ps: Paced,
     sd: mut Said,
+    emitters: Emitters = no_emitters(),
 ) -> Paced {
     var s = ps
     let stage = s.st.x
-    let sun = sky.sun()
+
+    let marching = is_marching(stage)
+    var need_far = false
+    var far_p = vec3(0.0)
+    if marching {
+        if s.march.s.z == 0 && s.march.s.x < MOST_STEPS && s.march.d.w < s.march.o.w {
+            need_far = true
+            far_p = s.march.o.xyz + s.march.d.xyz * s.march.d.w
+        } else if s.march.s.z == 1 {
+            need_far = true
+            far_p = s.march.o.xyz + s.march.d.xyz * (0.5 * (s.march.b.z + s.march.b.y))
+        }
+    } else if stage == THICKNESS {
+        if s.st.w < 512 && s.q.w < THICK {
+            need_far = true
+            far_p = s.q.xyz - s.n.xyz * s.q.w
+        }
+    } else if stage == FACING {
+        need_far = true
+        far_p = s.march.o.xyz + tetra_corner(s.march.s.x) * FACING_H
+    }
+    let far_val = if need_far { m.far(far_p) } else { 0.0 }
+
+    if marching {
+        if s.march.s.z == 0 {
+            let t = s.march.d.w
+            if s.march.s.x < MOST_STEPS && t < s.march.o.w {
+                s.march.s.x += 1
+                if far_val < 0.0 {
+                    s.march.s.z = 1
+                    s.march.b.z = s.march.b.x
+                    s.march.b.y = t
+                } else {
+                    s.march.b.x = t
+                    s.march.d.w = t +
+                        max(far_val, (LEAST + LEAST_FAR * t) * (1.0 + f32(s.march.s.x) / LEAST_DOUBLES))
+                }
+            } else {
+                s.march.b.w = if t < s.march.o.w { -2.0 } else { -1.0 }
+                s.march.s.z = 2
+            }
+        } else if s.march.s.z == 1 {
+            s.march.s.y += 1
+            let mid = 0.5 * (s.march.b.z + s.march.b.y)
+            if far_val < 0.0 {
+                s.march.b.y = mid
+            } else {
+                s.march.b.z = mid
+            }
+            if s.march.s.y >= HALVINGS {
+                s.march.b.w = s.march.b.y
+                s.march.s.z = 2
+            }
+        }
+        if !march_done(s.march) {
+            return s
+        }
+    }
+
     if stage == BEGIN {
-        // The middle ray (`traced::entered` from the pixel's middle, then its `thickness`).
         let d = view.ray(vec2(f32(at.x) + 0.5, f32(at.y) + 0.5))
         let span = m.span(view.at, d)
         sd.behind = vec4(look.tone(Seen { light: seen(sky, d) }), 1.0)
@@ -245,39 +303,58 @@ pub fn paced_step<M: Field<Substance>, S: Sky, L: Look>(
             s.st.x = CENTRE
         }
     } else if stage == CENTRE {
-        s.march = march_step(m, s.march)
-        if march_done(s.march) {
-            let t = march_answer(s.march)
-            if t < 0.0 {
-                sd.centre = vec4(0.0)
-                sd.behind.w = if t < -1.5 { 2.0 } else { 1.0 }
-                sd.thick.x = THICK
-                s.st.x = LOOK
-            } else {
-                let d = s.march.d.xyz
-                let p = view.at + d * t
-                let n = m.facing(p, -d)
-                sd.centre = vec4(n, t)
-                // Its thickness (`thickness`), from just inside it.
+        let t = march_answer(s.march)
+        if t < 0.0 {
+            sd.centre = vec4(0.0)
+            sd.behind.w = if t < -1.5 { 2.0 } else { 1.0 }
+            sd.thick.x = THICK
+            s.st.x = LOOK
+        } else {
+            let d = s.march.d.xyz
+            let p = view.at + d * t
+            s.e.w = t
+            s.march = facing_begun(p, -d, FACE_CENTRE)
+            s.st.x = FACING
+        }
+    } else if stage == FACING {
+        let e = tetra_corner(s.march.s.x)
+        let g = s.march.b.xyz + e * far_val
+        s.march.b = vec4(g, 0.0)
+        s.march.s.x += 1
+        if s.march.s.x >= 4 {
+            let n = if dot(g, g) > 1.0e-20 { normalize(g) } else { s.march.d.xyz }
+            let pt = s.march.o.xyz
+            let ret = s.march.s.w
+            if ret == FACE_CENTRE {
+                sd.centre = vec4(n, s.e.w)
                 s.n = vec4(n, 0.0)
-                s.q = vec4(p - n * LEAVE, 0.0)
+                s.q = vec4(pt - n * LEAVE, 0.0)
                 s.st.w = 0
                 s.st.x = THICKNESS
+            } else if ret == FACE_LOOK {
+                s.p = vec4(pt, s.e.w)
+                s.n = vec4(n, 0.0)
+                s.way = vec4(-s.march.d.xyz, 0.0)
+                s.st.x = LOOK_SHADE
+            } else {
+                // `FACE_RAY`: compute MIS weight using the ray's launch origin (still in `s.p`/`s.q`).
+                let o_prev = if s.st.w == 1 { s.p.xyz + s.n.xyz * LEAVE } else { s.q.xyz + s.nq.xyz * LEAVE }
+                let p_l = emitter_pdf(o_prev, emitters, s.way.xyz)
+                let w_b = if p_l > 0.0 { s.extra.w / max(s.extra.w + p_l, 1.0e-9) } else { 1.0 }
+                s.q = vec4(pt, 0.0)
+                s.nq = vec4(n, w_b)
+                s.st.x = RAY_SHADE
             }
         }
     } else if stage == THICKNESS {
-        let o = s.q.xyz
-        let n = s.n.xyz
-        let t = s.q.w
-        if s.st.w < 512 && t < THICK && m.inside(o - n * t) {
+        if need_far && far_val < 0.0 {
             s.st.w += 1
-            s.q.w = t + max(-m.far(o - n * t), LEAST)
+            s.q.w = s.q.w + max(-far_val, LEAST)
         } else {
-            sd.thick.x = min(t + LEAVE, THICK)
+            sd.thick.x = min(s.q.w + LEAVE, THICK)
             s.st.x = LOOK
         }
     } else if stage == LOOK {
-        // Look `st.y` (`entered`, then `lit`), the halves by turns.
         if s.st.y >= 2 * at.looks {
             s.st.x = DONE
         } else {
@@ -292,83 +369,44 @@ pub fn paced_step<M: Field<Substance>, S: Sky, L: Look>(
             }
         }
     } else if stage == LOOK_MARCH {
-        s.march = march_step(m, s.march)
-        if march_done(s.march) {
-            let t = march_answer(s.march)
-            let d = s.march.d.xyz
-            if t < -1.5 {
-                sd.thick.y += 1.0
-            }
-            if t < 0.0 {
-                summed(mut sd, s.st.y, seen(sky, d), false, 0.0)
-                s.st.y += 1
-                s.st.x = LOOK
-            } else {
-                // Its light (`lit`): what it gives off, then the sun by a shadow ray.
-                let p = view.at + d * t
-                let n = m.facing(p, -d)
-                let sub = m.made_of(p)
-                s.p = vec4(p, 0.0)
-                s.n = vec4(n, 0.0)
-                s.e = vec4(sub.given_off(), t)
-                let a = dice(at.x, at.y, s.st.y, at.salt)
-                let w = sun_way(sun, die(a, 0), die(a, 1))
-                let lean = dot(n, w)
-                s.carried.w = lean
-                if lean <= 0.0 {
-                    s.e = vec4(s.e.xyz + sub.scatters(n, sun.way, -d) * vec3(0.0), t)
-                    s.st.z = 0
-                    s.st.x = RAY
-                } else {
-                    let o = p + n * LEAVE
-                    s.march = march_begun(o, w, 0.0, min(m.span(o, w).y, FAR))
-                    s.way = vec4(d, 0.0)
-                    s.st.x = SUN
-                }
-            }
+        let t = march_answer(s.march)
+        let d = s.march.d.xyz
+        if t < -1.5 {
+            sd.thick.y += 1.0
+        }
+        if t < 0.0 {
+            summed(mut sd, s.st.y, seen(sky, d), false, 0.0)
+            s.st.y += 1
+            s.st.x = LOOK
+        } else {
+            let p = view.at + d * t
+            s.e.w = t
+            s.march = facing_begun(p, -d, FACE_LOOK)
+            s.st.x = FACING
         }
     } else if stage == SUN {
-        s.march = march_step(m, s.march)
-        if march_done(s.march) {
-            if march_answer(s.march) < -1.5 {
-                sd.thick.y += 1.0
-            }
-            let lit = if march_answer(s.march) >= 0.0 { vec3(0.0) } else { sun.light * s.carried.w }
-            let sub = m.made_of(s.p.xyz)
-            s.e = vec4(s.e.xyz + sub.scatters(s.n.xyz, sun.way, -s.way.xyz) * lit, s.e.w)
-            s.st.z = 0
-            s.st.x = RAY
+        let t = march_answer(s.march)
+        if t < -1.5 {
+            sd.thick.y += 1.0
         }
-    } else if stage == RAY {
-        // Ray `st.z` over the hemisphere, followed on through up to `bounces` stops.
-        let r = s.st.z
-        let index = s.st.y
-        if r < MOST_RAYS && r < at.rays {
-            let a = dice(at.x, at.y, index, at.salt)
-            let k = 2 + 32 * r
-            let p = s.p.xyz
-            let n = s.n.xyz
-            let to = -look_way(view, at, index)
-            let sub = m.made_of(p)
-            let way = cosine_way(n, die(a, k), die(a, k + 1))
-            s.carried = vec4(sub.scatters(n, way, to) * (PI / f32(at.rays)), s.carried.w)
-            s.way = vec4(way, 0.0)
-            s.st.w = 0
-            if at.light == SIMPLE {
-                s.e = vec4(s.e.xyz + s.carried.xyz * sky.light(way), s.e.w)
-                s.st.z = r + 1
-            } else {
-                s.st.x = RAY_DEPTH
-            }
+        if t < 0.0 {
+            s.e = vec4(s.e.xyz + s.extra.xyz, s.e.w)
+        }
+        s.st.z = 0
+        s.st.x = RAY
+    } else if stage == LIGHT_MARCH {
+        let t = march_answer(s.march)
+        if t < -1.5 {
+            sd.thick.y += 1.0
+        }
+        if t >= 0.0 {
+            s.q = vec4(s.march.o.xyz + s.march.d.xyz * t, 0.0)
+            s.st.x = LIGHT_SHADE
         } else {
-            // The look's light into its half (linear: a pixel's light is the mean of its looks',
-            // toned once, as a camera's sensor gathers light and the picture tones it).
-            summed(mut sd, index, s.e.xyz, true, s.e.w)
-            s.st.y = index + 1
-            s.st.x = LOOK
+            s.st.w = 0
+            s.st.x = RAY_DEPTH
         }
     } else if stage == RAY_DEPTH {
-        // (`st.w`: the depth reached; the stop is the depth before it.)
         let depth = s.st.w
         if depth <= MOST_BOUNCES && depth <= at.bounces {
             let o = if depth == 0 { s.p.xyz + s.n.xyz * LEAVE } else { s.q.xyz + s.nq.xyz * LEAVE }
@@ -381,86 +419,223 @@ pub fn paced_step<M: Field<Substance>, S: Sky, L: Look>(
             s.st.x = RAY
         }
     } else if stage == RAY_MARCH {
-        s.march = march_step(m, s.march)
-        if march_done(s.march) {
-            let t = march_answer(s.march)
-            let way = s.way.xyz
-            let stop = s.st.w - 1
-            if t < -1.5 {
-                sd.thick.y += 1.0
-            }
-            if t < 0.0 {
-                s.e = vec4(s.e.xyz + s.carried.xyz * sky.light(way), s.e.w)
-                s.st.z += 1
-                s.st.x = RAY
-            } else {
-                let q = s.march.o.xyz + way * t
-                let nq = m.facing(q, -way)
-                let sq = m.made_of(q)
-                s.e = vec4(s.e.xyz + s.carried.xyz * sq.given_off(), s.e.w)
-                s.q = vec4(q, 0.0)
-                if stop == at.bounces {
-                    s.nq = vec4(nq, 0.0)
-                    s.st.z += 1
-                    s.st.x = RAY
-                } else {
-                    let a = dice(at.x, at.y, s.st.y, at.salt)
-                    let kq = 2 + 32 * s.st.z + 2 + 4 * stop
-                    let w = sun_way(sun, die(a, kq), die(a, kq + 1))
-                    let lean = dot(nq, w)
-                    s.nq = vec4(nq, lean)
-                    if lean <= 0.0 {
-                        s = bounced(m, sky, at, s, vec3(0.0))
-                    } else {
-                        let o = q + nq * LEAVE
-                        s.march = march_begun(o, w, 0.0, min(m.span(o, w).y, FAR))
-                        s.st.x = RAY_SUN
-                    }
-                }
-            }
+        let t = march_answer(s.march)
+        let way = s.way.xyz
+        if t < -1.5 {
+            sd.thick.y += 1.0
+        }
+        if t < 0.0 {
+            s.e = vec4(s.e.xyz + s.carried.xyz * sky.light(way), s.e.w)
+            s.st.z += 1
+            s.st.x = RAY
+        } else {
+            let q = s.march.o.xyz + way * t
+            s.march = facing_begun(q, -way, FACE_RAY)
+            s.st.x = FACING
         }
     } else if stage == RAY_SUN {
-        s.march = march_step(m, s.march)
-        if march_done(s.march) {
-            if march_answer(s.march) < -1.5 {
-                sd.thick.y += 1.0
-            }
-            let lit = if march_answer(s.march) >= 0.0 { vec3(0.0) } else { sun.light * s.nq.w }
-            s = bounced(m, sky, at, s, lit)
+        let t = march_answer(s.march)
+        if t < -1.5 {
+            sd.thick.y += 1.0
+        }
+        if t < 0.0 {
+            s.e = vec4(s.e.xyz + s.extra.xyz, s.e.w)
+        }
+        s.st.x = RAY_BOUNCE
+    } else if stage == RAY_LIGHT_MARCH {
+        let t = march_answer(s.march)
+        if t < -1.5 {
+            sd.thick.y += 1.0
+        }
+        if t >= 0.0 {
+            s.march.o = vec4(s.march.o.xyz + s.march.d.xyz * t, 0.0)
+            s.st.x = RAY_LIGHT_SHADE
+        } else {
+            s.st.x = RAY_DEPTH
         }
     }
     s
 }
 
-/// After a bounce's sun (`lit` the sun's light on it), the way on from it (`lit`'s loop's end).
-fn bounced<M: Field<Substance>, S: Sky>(
+/// One shading step of a pixel's reference: at most ONE `m.made_of` evaluation and ZERO `m.far`
+/// evaluations. Handles the six `is_sub_stage` stages.
+pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
     m: Matter<M>,
     sky: S,
+    view: View,
     at: PacedAt,
     ps: Paced,
-    lit: vec3,
+    sd: mut Said,
+    emitters: Emitters = no_emitters(),
 ) -> Paced {
     var s = ps
+    let stage = s.st.x
     let sun = sky.sun()
-    let q = s.q.xyz
-    let nq = s.nq.xyz
-    let way = s.way.xyz
-    let stop = s.st.w - 1
-    let sq = m.made_of(q)
-    s.e = vec4(s.e.xyz + s.carried.xyz * sq.scatters(nq, sun.way, -way) * lit, s.e.w)
-    let a = dice(at.x, at.y, s.st.y, at.salt)
-    let kq = 2 + 32 * s.st.z + 2 + 4 * stop
-    let next = cosine_way(nq, die(a, kq + 2), die(a, kq + 3))
-    s.carried = vec4(s.carried.xyz * sq.scatters(nq, next, -way) * PI, s.carried.w)
-    s.way = vec4(next, 0.0)
-    s.st.x = RAY_DEPTH
+    let need_sub = stage != RAY || (s.st.z < MOST_RAYS && s.st.z < at.rays)
+    let sub_p = if stage == LOOK_SHADE || stage == RAY {
+        s.p.xyz
+    } else if stage == RAY_LIGHT_SHADE {
+        s.march.o.xyz
+    } else {
+        s.q.xyz
+    }
+    let sub = if need_sub { m.made_of(sub_p) } else { matter::substance::lambert(vec3(0.0)) }
+
+    if stage == LOOK_SHADE {
+        let p = s.p.xyz
+        let n = s.n.xyz
+        let d = s.way.xyz
+        s.e = vec4(sub.given_off(), s.p.w)
+        let a = dice(at.x, at.y, s.st.y, at.salt)
+        let w = sun_way(sun, die(a, 0), die(a, 1))
+        let lean = dot(n, w)
+        if lean > 0.0 {
+            s.extra = vec4(sub.scatters(n, sun.way, -d) * (sun.light * lean), 0.0)
+            let o = p + n * LEAVE
+            s.march = march_begun(o, w, 0.0, min(m.span(o, w).y, FAR))
+            s.st.x = SUN
+        } else {
+            s.st.z = 0
+            s.st.x = RAY
+        }
+    } else if stage == RAY {
+        let r = s.st.z
+        let index = s.st.y
+        if r < MOST_RAYS && r < at.rays {
+            let a = dice(at.x, at.y, index, at.salt)
+            let k = 2 + 64 * r
+            let p = s.p.xyz
+            let n = s.n.xyz
+            let to = -look_way(view, at, index)
+            let way = cosine_way(n, die(a, k), die(a, k + 1))
+            let carried = sub.scatters(n, way, to) * (PI / f32(at.rays))
+            let p_bsdf = max(dot(n, way), 0.0) / PI
+            s.carried = vec4(carried, 0.0)
+            s.way = vec4(way, 0.0)
+            s.st.w = 0
+            if at.light == SIMPLE {
+                s.e = vec4(s.e.xyz + carried * sky.light(way), s.e.w)
+                s.st.z = r + 1
+            } else {
+                var did_light = false
+                if emitters.count > 0 {
+                    let o0 = p + n * LEAVE
+                    let wl = sample_emitter(o0, emitters, die(a, k + 2), die(a, k + 3), die(a, k + 4))
+                    let cos_l = dot(n, wl)
+                    if cos_l > 0.0 {
+                        let p_l = emitter_pdf(o0, emitters, wl)
+                        if p_l > 0.0 {
+                            let p_b = cos_l / PI
+                            let inv_rays = 1.0 / f32(at.rays)
+                            let wt = sub.scatters(n, wl, to) * (cos_l / (p_l + p_b) * inv_rays)
+                            s.extra = vec4(wt, p_bsdf)
+                            s.march = march_begun(o0, wl, 0.0, min(m.span(o0, wl).y, FAR))
+                            s.st.x = LIGHT_MARCH
+                            did_light = true
+                        }
+                    }
+                }
+                if !did_light {
+                    s.extra = vec4(vec3(0.0), p_bsdf)
+                    s.st.x = RAY_DEPTH
+                }
+            }
+        } else {
+            summed(mut sd, index, s.e.xyz, true, s.e.w)
+            s.st.y = index + 1
+            s.st.x = LOOK
+        }
+    } else if stage == LIGHT_SHADE {
+        s.e = vec4(s.e.xyz + s.extra.xyz * sub.given_off(), s.e.w)
+        s.st.w = 0
+        s.st.x = RAY_DEPTH
+    } else if stage == RAY_SHADE {
+        let q = s.q.xyz
+        let nq = s.nq.xyz
+        let way = s.way.xyz
+        let stop = s.st.w - 1
+        s.e = vec4(s.e.xyz + s.carried.xyz * (sub.given_off() * s.nq.w), s.e.w)
+        if stop == at.bounces {
+            s.st.z += 1
+            s.st.x = RAY
+        } else {
+            let a = dice(at.x, at.y, s.st.y, at.salt)
+            let kq = 2 + 64 * s.st.z + 8 + 8 * stop
+            let sw = sun_way(sun, die(a, kq), die(a, kq + 1))
+            let slean = dot(nq, sw)
+            if slean > 0.0 {
+                s.extra = vec4(s.carried.xyz * sub.scatters(nq, sun.way, -way) * (sun.light * slean), s.extra.w)
+                let os = q + nq * LEAVE
+                s.march = march_begun(os, sw, 0.0, min(m.span(os, sw).y, FAR))
+                s.st.x = RAY_SUN
+            } else {
+                s.st.x = RAY_BOUNCE
+            }
+        }
+    } else if stage == RAY_BOUNCE {
+        let q = s.q.xyz
+        let nq = s.nq.xyz
+        let way = s.way.xyz
+        let stop = s.st.w - 1
+        let a = dice(at.x, at.y, s.st.y, at.salt)
+        let kq = 2 + 64 * s.st.z + 8 + 8 * stop
+        let next = cosine_way(nq, die(a, kq + 2), die(a, kq + 3))
+        let next_carried = s.carried.xyz * sub.scatters(nq, next, -way) * PI
+        let next_pb = max(dot(nq, next), 0.0) / PI
+        var did_light = false
+        if emitters.count > 0 {
+            let oq = q + nq * LEAVE
+            let wql = sample_emitter(oq, emitters, die(a, kq + 4), die(a, kq + 5), die(a, kq + 6))
+            let cql = dot(nq, wql)
+            if cql > 0.0 {
+                let pql = emitter_pdf(oq, emitters, wql)
+                if pql > 0.0 {
+                    let pqb = cql / PI
+                    let wqt = s.carried.xyz * sub.scatters(nq, wql, -way) * (cql / (pql + pqb))
+                    s.extra = vec4(wqt, next_pb)
+                    s.carried = vec4(next_carried, s.carried.w)
+                    s.way = vec4(next, 0.0)
+                    s.march = march_begun(oq, wql, 0.0, min(m.span(oq, wql).y, FAR))
+                    s.st.x = RAY_LIGHT_MARCH
+                    did_light = true
+                }
+            }
+        }
+        if !did_light {
+            s.extra = vec4(vec3(0.0), next_pb)
+            s.carried = vec4(next_carried, s.carried.w)
+            s.way = vec4(next, 0.0)
+            s.st.x = RAY_DEPTH
+        }
+    } else if stage == RAY_LIGHT_SHADE {
+        s.e = vec4(s.e.xyz + s.extra.xyz * sub.given_off(), s.e.w)
+        s.st.x = RAY_DEPTH
+    }
     s
+}
+
+/// One step of a pixel's reference (CPU helper & bit-exact test entry point).
+pub fn paced_step<M: Field<Substance>, S: Sky, L: Look>(
+    m: Matter<M>,
+    sky: S,
+    look: L,
+    view: View,
+    at: PacedAt,
+    ps: Paced,
+    sd: mut Said,
+    emitters: Emitters = no_emitters(),
+) -> Paced {
+    if needs_substance(ps.st.x) {
+        paced_sub_step(m, sky, view, at, ps, mut sd, emitters)
+    } else {
+        paced_far_step(m, sky, look, view, at, ps, mut sd, emitters)
+    }
 }
 
 /// Words a pixel's state takes (`Paced`), and what it has found (`Said`), each kept at the pixel's
 /// place in a buffer of words, so a round may take the pixels still undone in any order (a list),
 /// each read and written where its pixel is.
-pub const PACED_WORDS: u32 = 48
+pub const PACED_WORDS: u32 = 52
 pub const SAID_WORDS: u32 = 32
 
 fn w4(a: Atomics<u32>, at: u32) -> vec4 {
@@ -496,12 +671,13 @@ fn paced_read(a: Atomics<u32>, px: u32) -> Paced {
         march: March { o: w4(a, b), d: w4(a, b + 4), b: w4(a, b + 8), s: w4u(a, b + 12) },
         e: w4(a, b + 16),
         carried: w4(a, b + 20),
-        p: w4(a, b + 24),
-        n: w4(a, b + 28),
-        q: w4(a, b + 32),
-        nq: w4(a, b + 36),
-        way: w4(a, b + 40),
-        st: w4u(a, b + 44),
+        extra: w4(a, b + 24),
+        p: w4(a, b + 28),
+        n: w4(a, b + 32),
+        q: w4(a, b + 36),
+        nq: w4(a, b + 40),
+        way: w4(a, b + 44),
+        st: w4u(a, b + 48),
     }
 }
 
@@ -513,12 +689,13 @@ fn paced_write(a: mut Atomics<u32>, px: u32, s: Paced) {
     put4u(mut a, b + 12, s.march.s)
     put4(mut a, b + 16, s.e)
     put4(mut a, b + 20, s.carried)
-    put4(mut a, b + 24, s.p)
-    put4(mut a, b + 28, s.n)
-    put4(mut a, b + 32, s.q)
-    put4(mut a, b + 36, s.nq)
-    put4(mut a, b + 40, s.way)
-    put4u(mut a, b + 44, s.st)
+    put4(mut a, b + 24, s.extra)
+    put4(mut a, b + 28, s.p)
+    put4(mut a, b + 32, s.n)
+    put4(mut a, b + 36, s.q)
+    put4(mut a, b + 40, s.nq)
+    put4(mut a, b + 44, s.way)
+    put4u(mut a, b + 48, s.st)
 }
 
 fn said_read(a: Atomics<u32>, px: u32) -> Said {
@@ -578,16 +755,59 @@ pub fn sliced(count: [u32], chunk: u32, slices: u32, args: mut Slots<DispatchArg
     args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
 }
 
-/// Up to `UNITS` more steps of each pixel slice `k` of the list `undone` names (`count[0]` of them,
-/// `chunk` a slice; a pixel of a run of the screen from `first`, a row `width` wide): its state and
-/// what it has found read and written where its pixel is (`state`, `found`), and the pixel listed
-/// again in `still` while it is not done.
+/// Single shading step (`paced_sub_step`, at most ONE `Matter::made_of` evaluation and zero
+/// `Matter::far` evaluations) for any pixel in slice `k` currently at a shading stage.
+@compute(64)
+pub fn paced_shaded<M: Field<Substance>, S: Sky>(
+    m: Matter<M>,
+    sky: S,
+    view: View,
+    emitters: Emitters,
+    salt: u32,
+    looks: u32,
+    rays: u32,
+    bounces: u32,
+    light: u32,
+    first: u32,
+    width: u32,
+    undone: [u32],
+    count: [u32],
+    k: u32,
+    chunk: u32,
+    state: mut Atomics<u32>,
+    found: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let i = k * chunk + id.x
+    if id.x >= chunk || i >= count[0] {
+        return
+    }
+    let p = undone[i]
+    let st = state.load(i: p * PACED_WORDS + 48)
+    if !needs_substance(st) {
+        return
+    }
+    let px = first + p
+    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, spare: 0 }
+    let s = paced_read(state, p)
+    var sd = said_read(found, p)
+    let next = paced_sub_step(m, sky, view, pa, s, mut sd, emitters)
+    paced_write(mut state, p, next)
+    said_write(mut found, p, sd)
+}
+
+/// Up to `UNITS` distance-field steps (`paced_far_step`, zero `Matter::made_of` evaluations) of
+/// each pixel slice `k` of the list `undone` names (`count[0]` of them, `chunk` a slice; a pixel of
+/// a run of the screen from `first`, a row `width` wide): its state and what it has found read and
+/// written where its pixel is (`state`, `found`), and the pixel listed again in `still` while it is
+/// not done.
 @compute(64)
 pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     m: Matter<M>,
     sky: S,
     look: L,
     view: View,
+    emitters: Emitters,
     salt: u32,
     looks: u32,
     rays: u32,
@@ -615,9 +835,9 @@ pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     var sd = said_read(found, p)
     // (A while loop: a counted loop that may leave early is written out whole, a step in each.)
     var u: u32 = 0
-    while u < UNITS && s.st.x != DONE {
+    while u < UNITS && s.st.x != DONE && !needs_substance(s.st.x) {
         u += 1
-        s = paced_step(m, sky, look, view, pa, s, mut sd)
+        s = paced_far_step(m, sky, look, view, pa, s, mut sd, emitters)
     }
     paced_write(mut state, p, s)
     said_write(mut found, p, sd)

@@ -26,7 +26,7 @@
 // "reference: done" when every look is in.
 
 use matter::matter::{Matter, matter}
-use matter::world::World
+use matter::world::{Things, World}
 use matter::sky::{Sky, seen}
 use matter::substance::Substance
 use picture::eye::{Eye, View, view}
@@ -34,10 +34,12 @@ use picture::look::{Look, Seen}
 use picture::picture::Picture
 use picture::screen::{cover, luma}
 use reference::paced::{
-    PACED_WORDS, SAID_WORDS, Said, SURFACE_ASKS, UNITS, paced, paced_begun_all, sliced,
+    PACED_WORDS, SAID_WORDS, Said, SURFACE_ASKS, UNITS, paced, paced_begun_all, paced_shaded,
+    sliced,
 }
-use reference::traced::{SIMPLE, WHOLE}
-use std::field::{Field, hash_u32}
+use reference::traced::{EMITTERS_MOST, Emitters, SIMPLE, WHOLE, no_emitters}
+use std::field::{Field, Physical, hash_u32}
+use std::hash::StateHash
 use std::gpu::{
     AppendBuffer, DispatchArgs, FragCoord, GpuBuffer, append_buffer, Rgba32Float, Targets2,
     Targets3, Texture, begin_pass, begin_pass2, begin_pass3, buffer, copy, copy_texture, dispatch,
@@ -208,6 +210,8 @@ pub struct Reference {
     height: u32,
     said_bound: bool,
     said_done: bool,
+    emitters: Emitters,
+    emitters_ready: bool,
 }
 
 const NONE: u32 = 4294967295
@@ -250,7 +254,72 @@ pub fn reference(
         height: 1,
         said_bound: false,
         said_done: false,
+        emitters: no_emitters(),
+        emitters_ready: false,
     }
+}
+
+/// Gathers tight bounding spheres of things that actually emit light in a `World` (`World::each`)
+/// as MIS sampling hints for `Reference`: skips things whose `FieldFacts` prove no emission, and
+/// checks surface cells over an 8×8×8 grid (projecting onto the surface so thin emitters like a
+/// lightning bolt or candle flame are never missed, while non-emitting things with conservative
+/// facts are excluded).
+struct GatherEmitters {
+    out: Emitters,
+}
+
+impl Things for GatherEmitters {
+    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, _i: u32, field: M, _body: u32, _join: f32) {
+        if self.out.count >= EMITTERS_MOST || !field.field_facts().may_emit {
+            return
+        }
+        let b = field.bound()
+        if !(b.radius > 0.0 && b.radius < 1.0e4) {
+            return
+        }
+        let m = matter(field)
+        let n: u32 = 8
+        let cell = (2.0 * b.radius) / f32(n)
+        let lo = b.centre - vec3(b.radius)
+        let reach = 0.87 * cell
+        var elo = vec3(1.0e30)
+        var ehi = vec3(-1.0e30)
+        var any = false
+        for iz in 0..n {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let p = lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * cell
+                    let d = m.far(p)
+                    if abs(d) < reach {
+                        var ps = p
+                        let g = field.gradient(p)
+                        let gl = length(g)
+                        if gl > 1.0e-5 {
+                            ps = p - (g / gl) * (d * m.steep)
+                        }
+                        let em = m.made_of(ps).given_off()
+                        if max(em.x, max(em.y, em.z)) > 1.0e-4 {
+                            elo = min(elo, ps)
+                            ehi = max(ehi, ps)
+                            any = true
+                        }
+                    }
+                }
+            }
+        }
+        if any {
+            let c = 0.5 * (elo + ehi)
+            let r = min(0.5 * length(ehi - elo) + 0.5 * cell, b.radius)
+            self.out.spheres[self.out.count] = vec4(c, max(r, 1.0e-3))
+            self.out.count += 1
+        }
+    }
+}
+
+fn gather_emitters<W: World>(world: W) -> Emitters {
+    var g = GatherEmitters { out: no_emitters() }
+    world.each(0, mut g)
+    g.out
 }
 
 impl Reference {
@@ -265,6 +334,7 @@ impl Reference {
         self.ran()
         self.dispatches = 0
         self.said_done = false
+        self.emitters_ready = false
     }
 
     /// The run under way begun again from nothing (the next run's, or the first's).
@@ -312,14 +382,19 @@ impl Reference {
     ) {
         let m = matter(world.field())
         self.sized(width, height)
+        if !self.emitters_ready {
+            self.emitters = if self.light == WHOLE { gather_emitters(world) } else { no_emitters() }
+            self.emitters_ready = true
+        }
+        let em = self.emitters
         let middle = view(eye, width, height)
         if !self.said_bound {
             self.said_bound = true
             print(
-                f"reference: a dispatch is at most {self.chunk_of(m, sky, look, middle, width)} pixels of {UNITS} steps, each at most {SURFACE_ASKS} asks of matter ({world.count()} things an ask): a lane at most {UNITS * SURFACE_ASKS} asks; a frame at most {DISPATCHES} dispatches",
+                f"reference: a dispatch is at most {self.chunk_of(m, sky, look, middle, em, width)} pixels of {UNITS} steps, each at most {SURFACE_ASKS} asks of matter ({world.count()} things an ask, {em.count} emitter hints): a lane at most {UNITS * SURFACE_ASKS} asks; a frame at most {DISPATCHES} dispatches",
             )
         }
-        let chunk = self.chunk_of(m, sky, look, middle, width)
+        let chunk = self.chunk_of(m, sky, look, middle, em, width)
         label("reference")
         var sent: u32 = 0
         while sent < DISPATCHES && !self.done() {
@@ -387,11 +462,35 @@ impl Reference {
             let k = self.slice
             if self.cur == 0 {
                 dispatch(
+                    paced_shaded.bind(
+                        m: m,
+                        sky: sky,
+                        view: middle,
+                        emitters: em,
+                        salt: self.salt,
+                        looks: self.looks,
+                        rays: self.rays,
+                        bounces: self.bounces,
+                        light: self.light,
+                        first: self.run,
+                        width: width,
+                        undone: self.undone0.items(),
+                        count: self.undone0.count(),
+                        k: k,
+                        chunk: chunk,
+                        state: mut self.state,
+                        found: mut self.found,
+                    ),
+                    groups: self.args.at(k),
+                    most: chunk / 64,
+                )
+                dispatch(
                     paced.bind(
                         m: m,
                         sky: sky,
                         look: look,
                         view: middle,
+                        emitters: em,
                         salt: self.salt,
                         looks: self.looks,
                         rays: self.rays,
@@ -412,11 +511,35 @@ impl Reference {
                 )
             } else {
                 dispatch(
+                    paced_shaded.bind(
+                        m: m,
+                        sky: sky,
+                        view: middle,
+                        emitters: em,
+                        salt: self.salt,
+                        looks: self.looks,
+                        rays: self.rays,
+                        bounces: self.bounces,
+                        light: self.light,
+                        first: self.run,
+                        width: width,
+                        undone: self.undone1.items(),
+                        count: self.undone1.count(),
+                        k: k,
+                        chunk: chunk,
+                        state: mut self.state,
+                        found: mut self.found,
+                    ),
+                    groups: self.args.at(k),
+                    most: chunk / 64,
+                )
+                dispatch(
                     paced.bind(
                         m: m,
                         sky: sky,
                         look: look,
                         view: middle,
+                        emitters: em,
                         salt: self.salt,
                         looks: self.looks,
                         rays: self.rays,
@@ -436,8 +559,8 @@ impl Reference {
                     most: chunk / 64,
                 )
             }
-            sent += 1
-            self.dispatches += 1
+            sent += 2
+            self.dispatches += 2
             self.slice += 1
             if self.slice == self.slices {
                 // The round is sent: the count it leaves asked back.
@@ -460,11 +583,13 @@ impl Reference {
     }
 
     /// How many pixels a dispatch of the paced reference of `m` takes: as many as its bound (the
-    /// work of a call of `UNITS` steps, each its asks of the field) lets in `RUN_SHARE` of the
-    /// GPU's step, whole groups of 64, `CHUNK_LEAST` to a run's.
-    fn chunk_of<M: Field<Substance>, S: Sky, L: Look>(mut self, m: Matter<M>, sky: S, look: L, middle: View, width: u32) -> u32 {
+    /// max of the distance-field march kernel and the single-step shading kernel) lets in
+    /// `RUN_SHARE` of the GPU's step, whole groups of 64, `CHUNK_LEAST` to a run's.
+    fn chunk_of<M: Field<Substance>, S: Sky, L: Look>(mut self, m: Matter<M>, sky: S, look: L, middle: View, em: Emitters, width: u32) -> u32 {
         if self.chunk == 0 {
-            let w = kernel_work(paced.bind(m: m, sky: sky, look: look, view: middle, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found, still: mut self.undone1))
+            let wm = kernel_work(paced.bind(m: m, sky: sky, look: look, view: middle, emitters: em, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found, still: mut self.undone1))
+            let ws = kernel_work(paced_shaded.bind(m: m, sky: sky, view: middle, emitters: em, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found))
+            let w = max(wm, ws)
             let n = u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / (f32(w) + 200.0))
             self.chunk = clamp(n / 64 * 64, CHUNK_LEAST, REGION)
         }

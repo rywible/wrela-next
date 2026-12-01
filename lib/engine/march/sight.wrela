@@ -19,22 +19,22 @@ use judge::light::{LightJudge, light_judge}
 use picture::picture::{Picture, picture}
 use reference::reference::{Reference, Truth, reference, truth}
 use reference::traced::SIMPLE
-use march::baked::{Judge, judge}
+use march::baked::{Beside, Judge, judge}
 use march::grains::{Grains, grains}
 use march::march::{MarchSight, march_sight}
 use march::store::{Store, store}
 use matter::mass::Inertial
-use matter::medium::Medium
-use matter::swarm::Swarm
+use matter::medium::{Medium, NoMedium}
+use matter::swarm::{NoSwarm, Swarm}
 use matter::matter::{Matter, matter}
 use matter::sky::Sky
 use matter::substance::Substance
-use matter::world::{World, one}
+use matter::world::{And, Thing, World, one}
 use picture::eye::{Eye, View, view}
 use picture::look::Look
 use std::collections::Vec
 use std::field::Field
-use std::hash::StateHash
+use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The store's atlas in bricks (across, up and deep), the bricks a frame bakes at the most, and
 /// the levels added to what a pixel asks (0: a voxel a pixel to two). A voxel of a pixel holds
@@ -75,10 +75,13 @@ pub struct Sight {
     /// screen's pixel's, `picture::eye::View::across`, but its bricks are as fine as its own
     /// pixels need).
     bias: f32,
+    /// State hash of the moving world in `draw_beside` on the last frame, so light shadow cubes
+    /// re-cast when moving fields change while staying cached when they stand still.
+    moving_hash: u64,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0 }
 }
 
 impl Sight {
@@ -129,7 +132,7 @@ impl Sight {
             self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place)
         }
         self.march.lights.cast(stored)
-        self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.count, eye.at)
+        self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, eye.at)
         self.march.moves_n = self.store.motions(mut self.march.moves)
         self.truth.lent = Some(self.march.probes.field())
         self.march.only(4)
@@ -194,8 +197,29 @@ impl Sight {
         }
         self.march.sun_aside(true)
         self.march.sun_within(true)
-        self.march.lights.cast(stored)
-        self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.count, eye.at)
+        let both = Beside { stored, moving: matter(moving.field()) }
+        var moving_things: Vec<Thing> = Vec::new()
+        moving.things(mut moving_things)
+        var mh = Hasher::new()
+        for mt in moving_things {
+            mh.write_u64(mt.state)
+            mh.write_u32(canonical_bits(mt.bound.centre.x))
+            mh.write_u32(canonical_bits(mt.bound.centre.y))
+            mh.write_u32(canonical_bits(mt.bound.centre.z))
+            mh.write_u32(canonical_bits(mt.bound.radius))
+        }
+        let mhash = mh.finish() | 1
+        if mhash != self.moving_hash {
+            self.moving_hash = mhash
+            for mt in moving_things {
+                let b = mt.bound
+                if b.radius > 0.0 && b.radius < 1.0e4 {
+                    self.march.lights.moved(b.centre - vec3(b.radius), b.centre + vec3(b.radius))
+                }
+            }
+        }
+        self.march.lights.cast(both)
+        self.march.probes.sent(both, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, eye.at)
         self.march.moves_n = self.store.motions(mut self.march.moves)
         self.march.only(6)
         self.march.draw_in(moving, medium, sky, look, eye, width, height)
@@ -299,6 +323,32 @@ impl Sight {
         }
         self.light_judge.said(if light == SIMPLE { "the sun and the open sky" } else { "all the light" })
         self.drawn += 1
+        true
+    }
+
+    /// As `draw_beside` (without medium/swarm), with the judge of light (`judge::light`): from the
+    /// `at`-th frame drawn, the reference traces `still` joined with `moving` on the same view,
+    /// and once its looks are in, the engine's last picture is held to it and said.
+    pub fn light_judged_beside<W: World + Copy, M: World + Copy, S: Sky, L: Look>(mut self, still: W, moving: M, sky: S, look: L, eye: Eye, width: u32, height: u32, at: u32, looks: u32, rays: u32, bounces: u32, light: u32) -> bool {
+        if !self.light_made {
+            self.reference = reference(looks: looks, rays: rays, bounces: bounces, light: light)
+            self.light_made = true
+        }
+        self.march.unprobed(light == SIMPLE)
+        if !self.draw_beside(still, moving, NoMedium {}, NoSwarm {}, sky, look, eye, width, height) {
+            return false
+        }
+        if self.drawn >= at && !self.light_done {
+            self.reference.work(And { a: still, b: moving }, sky, look, eye, width, height)
+            if self.reference.done() {
+                self.reference.picture(0, look, mut self.ref_whole, mut self.ref_scratch)
+                self.reference.picture(1, look, mut self.ref_first, mut self.ref_scratch)
+                self.reference.picture(2, look, mut self.ref_second, mut self.ref_scratch)
+                self.light_judge.judged(self.march.drawn.colour, self.ref_whole.colour, self.ref_first.colour, self.ref_second.colour)
+                self.light_done = true
+            }
+        }
+        self.light_judge.said(if light == SIMPLE { "the sun and the open sky" } else { "all the light" })
         true
     }
 
