@@ -448,7 +448,15 @@ Do these in the order that the owner sets.
   keep the heat they broke at (their glow is in their samples), and as lights they cost 2.0 ms
   of a frame (each light's cube of rays cast every frame).
 - **A file on disk.** Done for the tree: each kind's tree is kept in a file and read at the next
-  load (`Store::tree_ready`, `tree_stored`). Open: the coarse levels, baked at load.
+  load (`Store::tree_ready`, `tree_stored`). The coarse levels are not kept in a file: baking them
+  is faster than a file could be read. On the M4, with each tree read from its file, the stack
+  (SCENE 1) loads in 0.28 s and 12 frames, the citadel (SCENE 11) in 0.72 s and 6, the hall
+  (SCENE 13 VIEW 1) in 0.56 s and 6, each under the 2 s of section 9. Their coarsest bricks bake in 19.8 ms, 2.9 ms and 1.6 ms of
+  the GPU (the stack's 22,882 at 3,072 a frame, 2.5 ms a frame). A brick is 4,458 bytes (729
+  distances of 2 bytes, 3 times 125 substances of 8), so the stack's would be a file of 102 MB,
+  and its tree's file of 30 MB reads in 56 ms. Open: the rest of a load is the CPU's (finding
+  the kinds, reading their trees) and the kinds' weights (`store_weigh`: 157 ms of the GPU in
+  the citadel's load), which a kind's file could keep.
 - **The open world.** Done: the store loads a thing only where the eye can see it. A thing is
   loaded where its bound looks at least an eighth of the eye's pixel wide (`LOAD_SHARE`:
   narrower, it covers at most 1.2% of one pixel, under 3/255 of its colour), a body by its widest
