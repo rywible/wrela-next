@@ -425,8 +425,9 @@ Do these in the order that the owner sets.
   it struck lit the whole court), and a ray toward the sun went dark at any matter it met, so a
   rod thinner than the sun's disc cast a hard, dark shadow ten metres long (now `march::hidden`:
   the disc's inner penumbra). Open: the count of a thing's fragments is a literal the game holds
-  to the cut by a test (an array's length takes no call); and a thing of no thickness is still
-  drawn as a line a pixel wide (the stroke and the branch once they are gone).
+  to the cut by a test (an array's length takes no call). (A field of no thickness, a line, is
+  still drawn a pixel wide, as any thing thinner than a pixel is: the stroke and the branch say
+  they are no matter once they are gone.)
 - **The kinds that can change.** Done: a material says how it takes heat (`std::field::Heat`:
   the temperature it stops being what it is, its heat capacity, its thermal conductivity), each
   kit material's from its source and held to real matter's ranges by `check_material`. The
