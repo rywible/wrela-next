@@ -1,0 +1,176 @@
+// Matter in motion: the mass of a bounded field with `Density` (`weigh_field`), and the momentum
+// and impulse of launching or intercepting matter (docs/plans/bodies-and-movement.md, phase 5b
+// step 1).
+//
+// Everything thrown in the world is matter with a `Density` field. Launching mass `m` at velocity
+// `v` imparts momentum `m * v` to the projectile and equal and opposite reaction impulse `-m * v`
+// to the launcher (Newton's third law). Intercepting an incoming mass `m` moving at `v_in` and
+// sending it out at `v_out` (zero for a full stop) imparts impulse `m * (v_in - v_out)` to the
+// interceptor. Total momentum is conserved identically across both events.
+
+use matter::density::Density
+use std::collections::Vec
+use std::derive::Box3
+use std::field::Field
+use std::math::PI
+
+/// A physical body of matter that can be launched and intercepted: its mass (kg, integrated from
+/// its `Field<Density>`), bounding radius (m), nominal speed (m/s), launch acceleration window
+/// `launch_time` (s), and interception deceleration window `stop_time` (s).
+pub struct Payload: Copy + Eq {
+    pub mass: f32,
+    pub radius: f32,
+    pub speed: f32,
+    pub launch_time: f32,
+    pub stop_time: f32,
+}
+
+/// Analytical mass of a uniform sphere of `radius` (m) and density `rho` (kg/m³), in kg.
+pub fn sphere_mass(radius: f32, rho: Density) -> f32 {
+    (4.0 / 3.0) * PI * radius * radius * radius * rho.kg_m3
+}
+
+/// Whether the density at all 8 corners of the cube centred at `o` (half-side `h`) equals the
+/// density at its centre.
+fn uniform_density<F: Field<Density>>(field: F, o: vec3, h: f32) -> bool {
+    let (_, c) = field.distance_and_channels(o)
+    for i in 0..8 {
+        let k = vec3(f32(i & 1), f32((i >> 1) & 1), f32(i >> 2)) * 2.0 - vec3(1.0)
+        let (_, r) = field.distance_and_channels(o + k * h)
+        if r.kg_m3 != c.kg_m3 {
+            return false
+        }
+    }
+    true
+}
+
+/// Integrates the mass (kg) of any bounded `Field<Density>` over its volume using octree
+/// subdivision with interval pruning down to leaf width `cell` (m), sampling 4³ points per leaf.
+pub fn weigh_field<F: Field<Density>>(field: F, cell: f32) -> f32 {
+    let b = field.bound()
+    var boxes: Vec<vec4> = Vec::new()
+    boxes.push(vec4(b.centre, b.radius))
+    var total: f64 = 0.0
+    while let Some(c) = boxes.pop() {
+        let (o, h) = (c.xyz, c.w)
+        let iv = field.interval_near(Box3 { lo: o - vec3(h), hi: o + vec3(h) })
+        if iv.lo > 0.0 {
+            continue
+        }
+        if iv.hi < 0.0 && uniform_density(field, o, h) {
+            let (_, rho) = field.distance_and_channels(o)
+            total += f64(rho.kg_m3) * f64(8.0 * h * h * h)
+            continue
+        }
+        if 2.0 * h <= cell {
+            let s = 2.0 * h / 4.0
+            let dv = f64(s * s * s)
+            for i in 0..64 {
+                let k = vec3(f32(i % 4), f32((i / 4) % 4), f32(i / 16)) - vec3(1.5)
+                let (d, rho) = field.distance_and_channels(o + k * s)
+                if d < 0.0 {
+                    total += f64(rho.kg_m3) * dv
+                }
+            }
+            continue
+        }
+        let q = 0.5 * h
+        for i in 0..8 {
+            let k = vec3(f32(i & 1), f32((i >> 1) & 1), f32(i >> 2)) * 2.0 - vec3(1.0)
+            boxes.push(vec4(o + k * q, q))
+        }
+    }
+    f32(total)
+}
+
+/// Linear momentum `p = m * v` (N·s) of matter with mass `mass` (kg) and velocity `velocity` (m/s).
+pub fn momentum(mass: f32, velocity: vec3) -> vec3 {
+    velocity * mass
+}
+
+/// Kinetic energy `0.5 * m * |v|²` (J).
+pub fn kinetic_energy(mass: f32, velocity: vec3) -> f32 {
+    0.5 * mass * dot(velocity, velocity)
+}
+
+/// Reaction impulse (N·s) imparted to a launcher that accelerates `mass` (kg) from rest to
+/// `velocity` (m/s): `-m * v`, conserving total momentum identically.
+pub fn launch_impulse(mass: f32, velocity: vec3) -> vec3 {
+    -velocity * mass
+}
+
+/// Constant reaction force (N) on the launcher during a launch of duration `duration` (s) that
+/// delivers `launch_impulse(mass, velocity)`.
+pub fn launch_force(mass: f32, velocity: vec3, duration: f32) -> vec3 {
+    launch_impulse(mass, velocity) / max(duration, 1.0e-6)
+}
+
+/// Impulse (N·s) imparted to an interceptor that changes `mass` (kg) from velocity `incoming`
+/// (m/s) to `outgoing` (m/s; zero for a full stop): `m * (incoming - outgoing)`.
+pub fn intercept_impulse(mass: f32, incoming: vec3, outgoing: vec3) -> vec3 {
+    (incoming - outgoing) * mass
+}
+
+/// Constant impact force (N) on the interceptor over deceleration duration `duration` (s) that
+/// delivers `intercept_impulse(mass, incoming, outgoing)`.
+pub fn intercept_force(mass: f32, incoming: vec3, outgoing: vec3, duration: f32) -> vec3 {
+    intercept_impulse(mass, incoming, outgoing) / max(duration, 1.0e-6)
+}
+
+/// Builds a `Payload` directly from a `Field<Density>`, integrating its mass to leaf width `cell`.
+pub fn payload_of<F: Field<Density>>(
+    field: F,
+    cell: f32,
+    speed: f32,
+    launch_time: f32,
+    stop_time: f32,
+) -> Payload {
+    Payload {
+        mass: weigh_field(field, cell),
+        radius: field.bound().radius,
+        speed,
+        launch_time,
+        stop_time,
+    }
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+use matter::density::density
+use std::field::{Surface, sphere}
+
+@test
+fn field_mass_matches_sphere_volume() {
+    let r = 0.062
+    let rho = density(1520.0)
+    let f = sphere(r).with(rho)
+    let got = weigh_field(f, 0.004)
+    let want = sphere_mass(r, rho)
+    assert(abs(got / want - 1.0) < 0.005, f"weigh_field {got} kg, analytical {want} kg")
+}
+
+@test
+fn momentum_is_conserved_in_launch_and_intercept() {
+    let m = 1.5
+    let v = vec3(0.0, 0.5, 12.0)
+    let dt = 0.1
+    // Launch from rest: p_launcher + p_projectile == 0.
+    let p_proj = momentum(m, v)
+    let j_launch = launch_impulse(m, v)
+    assert(length(p_proj + j_launch) < 1.0e-6, f"launch residual {p_proj + j_launch}")
+    let f_launch = launch_force(m, v, dt)
+    assert(length(f_launch * dt - j_launch) < 1.0e-5, f"force integral {f_launch * dt}")
+    // Full stop intercept: p_interceptor == p_proj.
+    let j_stop = intercept_impulse(m, incoming: v, outgoing: vec3(0.0))
+    assert(length(j_stop - p_proj) < 1.0e-6, f"stop residual {j_stop - p_proj}")
+    // Deflection intercept: p_interceptor + p_after == p_proj.
+    let v_out = vec3(6.0, 2.0, -4.0)
+    let j_deflect = intercept_impulse(m, incoming: v, outgoing: v_out)
+    assert(
+        length(j_deflect + momentum(m, v_out) - p_proj) < 1.0e-5,
+        f"deflect residual {j_deflect + momentum(m, v_out) - p_proj}",
+    )
+    // Twice the mass gives twice the impulse.
+    let j_double = launch_impulse(2.0 * m, v)
+    assert(length(j_double - j_launch * 2.0) < 1.0e-5, f"double {j_double} vs {j_launch * 2.0}")
+}

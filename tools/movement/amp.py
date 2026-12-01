@@ -442,6 +442,8 @@ def main():
     p.add_argument("--read-last", action="store_true", help="include applied/last action in observations")
     p.add_argument("--rate-weight", type=float, default=2.0, help="action-rate smoothness reward penalty")
     p.add_argument("--range-weight", type=float, default=10.0, help="ball-joint anatomical cone penalty")
+    p.add_argument("--spells", default="", help="spells.json exported from game/rules/spells.wrela (phase 5b)")
+    p.add_argument("--init", default="", help="warm-start policy/discriminator from an earlier style.pt or ckpt")
     p.add_argument("--offline", action="store_true", help="the discriminator alone against damaged capture")
     a = p.parse_args(run.args)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -468,7 +470,8 @@ def goal_test(a, sim, agent, norm, clips, head, fall_height, frames=600, kept=16
     sim.start_share = 0.0
     sim.reset(torch.ones(sim.n, dtype=torch.bool, device=sim.dev))
     mjw.kinematics(sim.m, sim.d)
-    task = tasks.make(a.task, sim, gen, a.fastest)
+    spells = tasks.load_spells(a.spells)
+    task = tasks.make(a.task, sim, gen, a.fastest, spells=spells)
     task.measures()
     alive = torch.ones(sim.n, dtype=torch.bool, device=sim.dev)
     fell_at = torch.full((sim.n,), frames, dtype=torch.long, device=sim.dev)
@@ -480,6 +483,7 @@ def goal_test(a, sim, agent, norm, clips, head, fall_height, frames=600, kept=16
     for t in range(frames):
         with torch.no_grad():
             act = agent.pi(norm(observe(sim, task)))
+        task.apply_forces()
         sim.step(apply_amp_action(sim, act, mid, half))
         sim.last_act = act.clamp(-1, 1)
         hist_q = torch.cat([hist_q[:, 1:], sim.qpos[:, None]], 1)
@@ -525,7 +529,8 @@ def train(a, run, dev, gen, head, refs, mjm):
     hist_q = torch.zeros(N, WINDOW, sim.nq, device=dev)
     hist_x = torch.zeros(N, WINDOW, sim.active.numel(), 3, device=dev)
     remember(sim, clips, hist_q, hist_x, torch.ones(N, dtype=torch.bool, device=dev))
-    task = tasks.make(a.task, sim, gen, a.fastest)
+    spells = tasks.load_spells(a.spells)
+    task = tasks.make(a.task, sim, gen, a.fastest, spells=spells)
     age = torch.zeros(N, dtype=torch.long, device=dev)
     n_obs = observe(sim, task).shape[1]
     n_act = sim.mjm.nu
@@ -553,6 +558,16 @@ def train(a, run, dev, gen, head, refs, mjm):
         step, samples = state["step"], state["samples"]
         gen.set_state(state["gen"].cpu())
         torch.set_rng_state(state["torch_rng"])
+    elif a.init:
+        ck = torch.load(a.init, map_location=dev, weights_only=False)
+        if "disc" in ck:
+            disc.load(ck["disc"], dev)
+        if ck.get("n_obs") == n_obs and ck.get("n_act") == n_act:
+            agent.load_state_dict(ck["agent"])
+            norm.load(ck["norm"], dev)
+            print(f"amp: initialized policy + disc from {a.init}", flush=True)
+        else:
+            print(f"amp: initialized disc from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
     obs_buf = torch.zeros(H, N, n_obs, device=dev)
     act_buf = torch.zeros(H, N, n_act, device=dev)
     logp_buf = torch.zeros(H, N, device=dev)
@@ -577,6 +592,7 @@ def train(a, run, dev, gen, head, refs, mjm):
                 logp_buf[h] = dist.log_prob(act).sum(-1)
                 val_buf[h] = vnorm.denorm(agent.v(o).squeeze(-1))
                 act_c = act.clamp(-1, 1)
+                task.apply_forces()
                 sim.step(apply_amp_action(sim, act_c, mid, half))
                 bad = T.exploded(sim)
                 blown += int(bad.sum())

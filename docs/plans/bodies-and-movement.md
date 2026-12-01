@@ -443,6 +443,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `l1` (L4): a locomotion specialist: 100STYLE's and ACCAD's training clips (their test clips held out), y1's end, 1500 updates, done | 6.02 |
 | 2026-11-30 | `s2` (L4): one net (1024,512,256) taught by w2, k3 (karate) and l1 (100STYLE and ACCAD) on the whole import, DAgger, 800 steps, done | 3.09 |
 | 2026-12-01 | `p4-run-v2` (L4): phase 4 ACCAD runs probe: split-clamp unclamped velocity feed-forward + 1.2mm floor margin + fail-point RSI + perturb 0.04 from s2.pt, 1000 updates, done | 3.79 |
+| 2026-12-01 | `p4-bench-v2` (L4): phase 4 benchmark probe: split-clamp + 1.2mm margin + rate-weight 8 + smooth 25/15 + fail-point RSI + perturb 0.08 from s2.pt, 800 updates, done | 3.63 |
 
 #### A new machine
 
@@ -1643,6 +1644,7 @@ capture set has them. This is where the plan can lead, not only match.
    numbers from the same declarations. Check: momentum is conserved across a cast and a parry
    to 1% in the simulator; a cast with twice the mass gives twice the impulse. First run: one
    cast against a fixed body, on the CPU.
+   - Done (2026-12-01): `lib/engine/matter/impulse.wrela` (`Payload`, `weigh_field`, `launch_impulse`, `intercept_impulse`), `lib/kit/substances/densities.wrela` (`SAND`, `STONE`, `GLASS`, `WATER`), `game/rules/spells.wrela` (`SAND_BOLT` 1.519 kg, `SAND_SCATTER` 0.797 kg, `GLASS_LANCE` 1.841 kg, `STONE_SHARD` 2.913 kg — all integrated directly from their `Field<Density>` shapes), exported to `.movement/sim-new5/spells.json` via `tools/movement/export -- spells` and consumed by `tools/movement/tasks.py` and `tools/movement/duel.py`. CPU conservation check (`duel.py --check` on `sim-new5/human.xml`): worst cast error `0.79%`, worst parry error `0.83%`, worst total-system error `0.99%` (all `< 1%`), 2x mass ratio `1.998–2.009` (`< 0.43%` error); grounded standing cast (`sand_bolt`, `-91.1 N` over 48 substeps, 4 foot contacts) displaces root `-94.1 mm` while keeping feet planted (`root_y = 0.891 m`).
 2. **Train bodies to cast and to parry under the prior of style** (phase 5 step 14), with the
    reaction forces of their own spells. Check: the root residual of the judge stays in its
    limit through a cast (the feet, not a hidden hand, take the recoil). First run: one body

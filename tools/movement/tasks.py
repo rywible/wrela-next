@@ -18,6 +18,7 @@ the simulator (30 a second): each task measures, at its goal's tick, the palm's 
 point (`cast`, `parry`) or whether the body was hit (`dodge`).
 """
 
+import json
 import math
 
 import torch
@@ -38,6 +39,19 @@ SPELL_RADIUS = 0.12
 # The reward of a timed goal: dense toward the point (sharper as the tick nears), and at the tick
 # a bonus by the distance in units of this (m).
 AT_TICK = 0.04
+# Capture radius for physical parry interception (m): spell radius + palm capture allowance.
+PARRY_CAPTURE = 0.14
+
+
+def load_spells(path):
+    """Loads spell declarations exported from game/rules/spells.wrela (`spells.json`)."""
+    if not path:
+        return None
+    with open(path) as f:
+        data = json.load(f)
+    if not data:
+        raise ValueError(f"empty spells file {path}")
+    return data
 
 
 def uniform(n, lo_hi, device, gen):
@@ -98,6 +112,9 @@ class Walk:
             self.wish[change] = self.new(k)
             self.left[change] = torch.randint(60, 150, (k,), device=self.sim.dev, generator=self.gen)
 
+    def apply_forces(self):
+        pass
+
     def measures(self):
         if not self.errors:
             return {}
@@ -109,14 +126,35 @@ class Walk:
 
 class Timed:
     """A palm at a point at a tick (`cast`: the right palm, a still point; `parry`: either palm,
-    the point a thrown spell's place where it reaches the body's front)."""
+    the point a thrown spell's place where it reaches the body's front). When `spells` (loaded from
+    `spells.json`, exported from `game/rules/spells.wrela`) is given, casting imparts exact reaction
+    impulse `-m * v` over `launch_time` on the casting palm, and parrying imparts exact impact
+    impulse `+m * v` over `stop_time` on the parrying palm (phase 5b step 1 & 2)."""
 
-    n_obs = 14
-
-    def __init__(self, sim, gen, palms, thrown):
+    def __init__(self, sim, gen, palms, thrown, spells=None):
         self.sim, self.gen, self.thrown = sim, gen, thrown
         self.palms = torch.tensor([sim.mjm.body(f"s{s}").id for s in palms], device=sim.dev)
+        self.spells = spells
+        self.n_obs = 16 if spells else 14
         n, dev = sim.n, sim.dev
+        if spells:
+            self.sp_mass = torch.tensor([float(s["mass"]) for s in spells], device=dev)
+            self.sp_speed = torch.tensor([float(s["speed"]) for s in spells], device=dev)
+            self.sp_radius = torch.tensor([float(s["radius"]) for s in spells], device=dev)
+            self.sp_launch_ticks = torch.tensor(
+                [max(1, int(round(float(s["launch_time"]) * sim.rate))) for s in spells],
+                dtype=torch.long, device=dev,
+            )
+            self.sp_stop_ticks = torch.tensor(
+                [max(1, int(round(float(s["stop_time"]) * sim.rate))) for s in spells],
+                dtype=torch.long, device=dev,
+            )
+            self.spell_idx = torch.zeros(n, dtype=torch.long, device=dev)
+            # Active impulse delivery state: force (N) on `imp_body` for `imp_left` remaining ticks.
+            self.imp_force = torch.zeros(n, 3, device=dev)
+            self.imp_left = torch.zeros(n, dtype=torch.long, device=dev)
+            self.imp_palm = torch.zeros(n, dtype=torch.long, device=dev)
+            self.cast_dir = torch.zeros(n, 3, device=dev)
         self.point = torch.zeros(n, 3, device=dev)
         self.spell = torch.zeros(n, 3, device=dev)
         self.velocity = torch.zeros(n, 3, device=dev)
@@ -124,6 +162,7 @@ class Timed:
         self.rest = torch.randint(*REST_TICKS, (n,), device=dev, generator=gen)
         self.active = torch.zeros(n, dtype=torch.bool, device=dev)
         self.errors = []
+        self.stopped = []
         self.counted = torch.ones(n, dtype=torch.bool, device=dev)
 
     def palm_places(self):
@@ -142,6 +181,9 @@ class Timed:
         p = sim.xpos[idx, 1] + T.quat_rotate(h, local)
         p[:, 1] = uniform(k, REACH_HEIGHT, dev, gen)
         self.point[idx] = p
+        if self.spells:
+            pick = torch.randint(0, len(self.spells), (k,), device=dev, generator=gen)
+            self.spell_idx[idx] = pick
         if self.thrown:
             # From ahead of the body (within 60 degrees of its heading), at a speed: the tick is
             # when it reaches the point.
@@ -150,7 +192,7 @@ class Timed:
             up = uniform(k, (-0.5, 1.0), dev, gen)
             d = torch.stack([torch.sin(turn) * far, up, torch.cos(turn) * far], -1)
             src = p + T.quat_rotate(h, d)
-            speed = uniform(k, SPELL_SPEED, dev, gen)
+            speed = self.sp_speed[self.spell_idx[idx]] if self.spells else uniform(k, SPELL_SPEED, dev, gen)
             way = p - src
             dist = way.norm(dim=-1)
             self.velocity[idx] = way / dist[:, None] * speed[:, None]
@@ -160,12 +202,46 @@ class Timed:
             self.left[idx] = ticks
         else:
             self.left[idx] = torch.randint(*CAST_TICKS, (k,), device=dev, generator=gen)
+            if self.spells:
+                # Cast forward in the body's heading direction (slightly pitched up/down).
+                turn = uniform(k, (-0.25, 0.25), dev, gen)
+                pitch = uniform(k, (-0.1, 0.2), dev, gen)
+                cp = torch.cos(pitch)
+                local_dir = torch.stack([torch.sin(turn) * cp, torch.sin(pitch), torch.cos(turn) * cp], -1)
+                self.cast_dir[idx] = T.quat_rotate(h, local_dir)
+                self.velocity[idx] = self.cast_dir[idx] * self.sp_speed[self.spell_idx[idx]][:, None]
         self.active[idx] = True
 
     def nearest(self):
         """Each world's distance from its point of its nearest palm."""
         d = (self.palm_places() - self.point[:, None]).norm(dim=-1)
         return d.min(-1).values, d.argmin(-1)
+
+    def apply_forces(self):
+        """Applies physical spell launch recoil (`cast`) or interception impact (`parry`) to the
+        palm body in `sim.xfrc` so momentum is conserved identically across the launch/stop window."""
+        if not self.spells:
+            return
+        sim = self.sim
+        sim.xfrc.zero_()
+        # Cast recoil: during the final `launch_ticks` leading up to release (`0 <= left < launch_ticks`),
+        # push the casting palm backward by `-m * v / (launch_ticks / rate)`.
+        if not self.thrown:
+            lt = self.sp_launch_ticks[self.spell_idx]
+            firing = self.active & (self.left >= 0) & (self.left < lt)
+            if firing.any():
+                idx = firing.nonzero().flatten()
+                dur = lt[idx].float() / sim.rate
+                mass = self.sp_mass[self.spell_idx[idx]]
+                force = -self.velocity[idx] * (mass / dur)[:, None]
+                sim.xfrc[idx, self.palms[0], :3] = force
+        else:
+            # Parry impact: active over `stop_ticks` after a parry interception.
+            on = self.imp_left > 0
+            if on.any():
+                idx = on.nonzero().flatten()
+                body_ids = self.palms[self.imp_palm[idx]]
+                sim.xfrc[idx, body_ids, :3] = self.imp_force[idx]
 
     def observe(self):
         sim = self.sim
@@ -178,16 +254,34 @@ class Timed:
         if self.thrown:
             parts += [in_heading(sim, self.spell - root) * act, in_heading(sim, self.velocity) * 0.1 * act]
         else:
-            parts += [torch.zeros(sim.n, 6, device=sim.dev)]
+            vel_obs = in_heading(sim, self.velocity) * 0.1 * act if self.spells else torch.zeros(sim.n, 3, device=sim.dev)
+            parts += [torch.zeros(sim.n, 3, device=sim.dev), vel_obs]
+        if self.spells:
+            mass = self.sp_mass[self.spell_idx][:, None]
+            mom = (self.sp_mass[self.spell_idx] * self.sp_speed[self.spell_idx])[:, None]
+            parts += [(mass / 3.0) * act, (mom / 30.0) * act]
         return torch.cat(parts, -1)
 
     def reward(self, hist_q, rate):
-        d, _ = self.nearest()
+        d, which = self.nearest()
         soon = torch.exp(-self.left.clamp(min=0).float() / 8.0)
         r = torch.where(self.active, torch.exp(-4.0 * d * d) * (0.2 + 0.8 * soon),
                         torch.full_like(d, 0.5))
         now = self.active & (self.left == 0)
         r = r + torch.where(now, 5.0 * torch.exp(-(d / AT_TICK) ** 2), torch.zeros_like(r))
+        if self.spells and self.thrown and now.any():
+            # Trigger physical parry impact force on palms that caught the spell at the tick.
+            caught = now & (d <= (self.sp_radius[self.spell_idx] + PARRY_CAPTURE))
+            if caught.any():
+                idx = caught.nonzero().flatten()
+                st = self.sp_stop_ticks[self.spell_idx[idx]]
+                dur = st.float() / self.sim.rate
+                mass = self.sp_mass[self.spell_idx[idx]]
+                self.imp_force[idx] = self.velocity[idx] * (mass / dur)[:, None]
+                self.imp_left[idx] = st
+                self.imp_palm[idx] = which[idx]
+            if (now & self.counted).any():
+                self.stopped.append(caught[now & self.counted].float().cpu())
         if (now & self.counted).any():
             self.errors.append(d[now & self.counted].detach().cpu())
         return r
@@ -195,6 +289,10 @@ class Timed:
     def after(self, again):
         sim = self.sim
         self.spell += self.velocity / sim.rate
+        if self.spells:
+            self.imp_left = (self.imp_left - 1).clamp(min=0)
+            self.imp_left[again] = 0
+            self.imp_force[again] = 0.0
         due = self.active & (self.left <= 0)
         self.active &= ~due
         self.left -= self.active.long()
@@ -210,8 +308,13 @@ class Timed:
             return {}
         e = torch.cat(self.errors)
         self.errors = []
-        return {"goals": int(e.numel()), "median_mm": 1000.0 * float(e.median()),
-                "p95_mm": 1000.0 * float(e.quantile(0.95)), "within_20mm": float((e < 0.02).float().mean())}
+        out = {"goals": int(e.numel()), "median_mm": 1000.0 * float(e.median()),
+               "p95_mm": 1000.0 * float(e.quantile(0.95)), "within_20mm": float((e < 0.02).float().mean())}
+        if self.stopped:
+            s = torch.cat(self.stopped)
+            self.stopped = []
+            out["stopped"] = float(s.mean())
+        return out
 
 
 class Dodge:
@@ -311,6 +414,9 @@ class Dodge:
         self.rest[again] = torch.randint(*REST_TICKS, (int(again.sum()),), device=sim.dev, generator=self.gen)
         self.start(~self.active & (self.rest <= 0))
 
+    def apply_forces(self):
+        pass
+
     def measures(self):
         if not self.outcomes:
             return {}
@@ -324,15 +430,15 @@ HAND_LEFT, HAND_RIGHT = 19, 24
 TRUNK_AND_HEAD = (0, 2, 3, 4, 6)
 
 
-def make(name, sim, gen, fastest=2.0):
+def make(name, sim, gen, fastest=2.0, spells=None):
     if name == "walk":
         return Walk(sim, gen, fastest)
     if name == "cast":
-        t = Timed(sim, gen, [HAND_RIGHT], thrown=False)
+        t = Timed(sim, gen, [HAND_RIGHT], thrown=False, spells=spells)
         t.name = "cast"
         return t
     if name == "parry":
-        t = Timed(sim, gen, [HAND_LEFT, HAND_RIGHT], thrown=True)
+        t = Timed(sim, gen, [HAND_LEFT, HAND_RIGHT], thrown=True, spells=spells)
         t.name = "parry"
         return t
     if name == "dodge":
