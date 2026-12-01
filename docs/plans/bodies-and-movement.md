@@ -439,6 +439,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `y1` (L4): a 100style specialist: its training clips alone (its test clips held out), w2's 1474 updates, 1500 updates, done | 6.12 |
 | 2026-11-30 | `s1` (L4): one net (1024,512,256) taught by w2, k3 (karate) and y1 (100STYLE) on the whole import, DAgger, 800 steps, done | 3.09 |
 | 2026-11-30 | `p1-oom` (L4): s1 played over the whole import (out of the GPU's memory at 4,096 worlds), stopped by a signal | 1.33 |
+| 2026-11-30 | `p1` (L4): s1 played over the whole import, each clip to its end: each clip's result and the filtered capture, done | 1.73 |
 
 #### A new machine
 
@@ -1245,6 +1246,15 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   their test clips under `s1`; 100STYLE's test clips (71.1%) the largest gap, ACCAD's runs
   likely the other. `s1` played over the whole import, each clip's result, splits ACCAD and
   karate by kind before more training.
+  `s1` so played (`p1`, 1.73 units; `tools/movement/kinds.py`), followed to the end, training
+  and test: push recovery 99.6 and 100%, standing 97.8 and 100%, the hands' techniques and
+  strikes 96.3 and 97.0%, everyday tasks 91.8 and 86.7%, walking 89.7 and 69.0% (88.1% of the
+  test for 20 s: 100STYLE's walks fall late in clips to 141 s), turning 76.7 and 28.6%, running
+  68.8 and 42.5% (ACCAD's 8 of 48 training runs, 39 falling in their first 5 s), stances 60%
+  of 20, hops and jumps 20% of 20; kicks 69.4 and 70.6% (not gating). The kinds that gate: 91.4%
+  of the training clips and 82.1% of the test clips. CeTI's falls in the first second (44) were
+  its suit's first frames (a joint 0.95 m from frame 1 to 2), and its clips now start at frame
+  3. `l1`: a locomotion tracker, 100STYLE's and ACCAD's clips, from `y1`.
 - Deferred: a hip whose abduction grows as it bends (athletes about 37 degrees with the leg
   straight and 65 with the hip bent, de Ste Croix 2020, against the body's one 39). No hip
   joint is among the joints most often at their ends in any source; it serves the high kicks,
