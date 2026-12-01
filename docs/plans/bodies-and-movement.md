@@ -438,6 +438,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `c1` (L4): a accad specialist: its training clips alone (its test clips held out), w2's 1474 updates, 1500 updates, done | 5.85 |
 | 2026-11-30 | `y1` (L4): a 100style specialist: its training clips alone (its test clips held out), w2's 1474 updates, 1500 updates, done | 6.12 |
 | 2026-11-30 | `s1` (L4): one net (1024,512,256) taught by w2, k3 (karate) and y1 (100STYLE) on the whole import, DAgger, 800 steps, done | 3.09 |
+| 2026-11-30 | `p1-oom` (L4): s1 played over the whole import (out of the GPU's memory at 4,096 worlds), stopped by a signal | 1.33 |
 
 #### A new machine
 
