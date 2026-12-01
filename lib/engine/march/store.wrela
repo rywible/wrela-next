@@ -47,7 +47,7 @@ use march::baked::{
     brick_at, bucket_of, cell_node, cell_what, is_real, joined_of, key_word,
     placing_of, texel_of, survey_cell,
 }
-use march::survey::{EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SOLID, SPLIT, SUB, Survey, Ways, survey_of, word}
+use march::survey::{EMPTY, NODE_TEXELS, Node, PLANE, PLANE_MOST, SAMPLES, SOLID, SPLIT, SUB, Survey, Ways, survey_of, word}
 use matter::extent::extent
 use matter::mass::{Inertial, Grid, MOMENT_WORDS, SLAB, inertial_of, check_material, grid, mass_added, mass_cells}
 use matter::matter::{Matter, matter}
@@ -68,7 +68,7 @@ use std::gpu::{
     texture, texture3d, write,
 }
 use std::hash::{Hasher, StateHash, canonical_bits, state_hash}
-use std::io::{Pending, print}
+use std::io::{Pending, load, print}
 use march::lights::{Light, Lights, lights, no_light}
 use matter::thermal::LIGHT_UNIT
 use std::quat::Quat
@@ -657,6 +657,72 @@ fn store_drop(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3
             seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(GONE, 0))
         }
     }
+}
+
+/// The words of a kind's tree's file's head (`tree_words`): its words in all, its nodes, its
+/// cells, its split cells' own grids' cells and its plane nodes; then each node's
+/// `NODE_TEXELS * 4` words, the plane nodes' places, the cells' words and the split cells'.
+const TREE_HEAD: u32 = 5
+
+/// The survey's version, in a kind's file's name: a file made by another survey is not read.
+const TREE_VERSION: u32 = 1
+
+/// The words of a piece of a kind's file (a request holds 1 MiB at the most).
+const TREE_PIECE: u32 = 250000
+
+/// Piece `piece` of the file `name`.
+fn tree_path(name: u64, piece: u32) -> String {
+    f"trees/{name}.{piece}"
+}
+
+/// A survey's words, as a kind's tree is kept and filed (`TREE_HEAD`): its nodes as the GPU reads
+/// them, its plane nodes, its cells and its split cells' own grids.
+fn tree_words(t: Survey) -> Vec<u32> {
+    var w: Vec<u32> = Vec::new()
+    var planes: Vec<u32> = Vec::new()
+    for j in 0..u32(t.nodes.len()) {
+        if t.nodes[j].what == PLANE {
+            planes.push(j)
+        }
+    }
+    w.push(0)
+    w.push(u32(t.nodes.len()))
+    w.push(u32(t.cells.len()))
+    w.push(u32(t.subs.len()))
+    w.push(u32(planes.len()))
+    for j in 0..u32(t.nodes.len()) {
+        let ws = node_words(t.nodes[j])
+        for k in 0..(NODE_TEXELS * 4) {
+            w.push(bitcast_u32(ws[k]))
+        }
+    }
+    for j in 0..u32(planes.len()) {
+        w.push(planes[j])
+    }
+    for c in 0..u32(t.cells.len()) {
+        w.push(t.cells[c])
+    }
+    for j in 0..u32(t.subs.len()) {
+        w.push(t.subs[j])
+    }
+    w[0] = u32(w.len())
+    w
+}
+
+/// A node's numbers as the GPU reads them (`NODE_TEXELS` texels of four): its plane (or its least
+/// distance); an empty node's box and bound, else its finish; and its box.
+fn node_words(nd: Node) -> [f32; 24] {
+    let f = nd.finish
+    let fe = f.given_off()
+    let e = nd.what == EMPTY
+    [
+        nd.plane.x, nd.plane.y, nd.plane.z, nd.plane.w,
+        if e { nd.outer_lo.x } else { f.albedo.x }, if e { nd.outer_lo.y } else { f.albedo.y }, if e { nd.outer_lo.z } else { f.albedo.z }, if e { nd.outer } else { f.roughness },
+        if e { nd.outer_hi.x } else { fe.x }, if e { nd.outer_hi.y } else { fe.y }, if e { nd.outer_hi.z } else { fe.z }, if e { nd.middle } else { f.metallic },
+        if e { nd.low.x } else { f.ior }, if e { nd.low.y } else { f.transmission }, if e { nd.low.z } else { f.subsurface }, if e { nd.low.w } else { f.coat },
+        nd.lo.x, nd.lo.y, nd.lo.z, 0.0,
+        nd.hi.x, nd.hi.y, nd.hi.z, 0.0,
+    ]
 }
 
 /// Whether the boxes `alo` to `ahi` and `blo` to `bhi` meet.
@@ -2876,6 +2942,12 @@ pub struct Store {
     reshape_boxes: Vec<Box3>,
     forgets: Vec<vec3>,
     trees_due: bool,
+    /// Each kind's file of its tree (`tree_ready`): its reads, its words as read, whether asked;
+    /// and the writes of new files.
+    tree_reads: Vec<Vec<Pending<u8>>>,
+    tree_files: Vec<Vec<u32>>,
+    tree_asked: Vec<bool>,
+    tree_writes: Vec<Pending<u8>>,
     placed_at: Vec<Placement>,
     /// The things the grids of near things and of the sun's shadows list (`instances_sent`).
     listed_things: GpuBuffer<u32>,
@@ -3106,6 +3178,10 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         reshape_boxes: Vec::new(),
         forgets: Vec::new(),
         trees_due: false,
+        tree_reads: Vec::new(),
+        tree_files: Vec::new(),
+        tree_asked: Vec::new(),
+        tree_writes: Vec::new(),
         placed_at: Vec::new(),
         listed_things: buffer(1),
         listed_n: 0,
@@ -3402,6 +3478,9 @@ impl Store {
             }
         }
         if !self.treed[k] {
+            if !self.tree_ready(k) {
+                return
+            }
             self.grown(k, own)
         }
         for r in 0..u32(self.reshapes.len()) {
@@ -3575,22 +3654,11 @@ impl Store {
     /// nodes' places among them into `planes`.
     fn nodes_kept(mut self, t: Survey, planes: mut Vec<u32>) {
         for j in 0..u32(t.nodes.len()) {
-            let nd = t.nodes[j]
-            let f = nd.finish
-            let fe = f.given_off()
-            let e = nd.what == EMPTY
-            let ws = [
-                nd.plane.x, nd.plane.y, nd.plane.z, nd.plane.w,
-                if e { nd.outer_lo.x } else { f.albedo.x }, if e { nd.outer_lo.y } else { f.albedo.y }, if e { nd.outer_lo.z } else { f.albedo.z }, if e { nd.outer } else { f.roughness },
-                if e { nd.outer_hi.x } else { fe.x }, if e { nd.outer_hi.y } else { fe.y }, if e { nd.outer_hi.z } else { fe.z }, if e { nd.middle } else { f.metallic },
-                if e { nd.low.x } else { f.ior }, if e { nd.low.y } else { f.transmission }, if e { nd.low.z } else { f.subsurface }, if e { nd.low.w } else { f.coat },
-                nd.lo.x, nd.lo.y, nd.lo.z, 0.0,
-                nd.hi.x, nd.hi.y, nd.hi.z, 0.0,
-            ]
+            let ws = node_words(t.nodes[j])
             for w in 0..(NODE_TEXELS * 4) {
                 self.tree_nodes.push(bitcast_u32(ws[w]))
             }
-            if nd.what == PLANE {
+            if t.nodes[j].what == PLANE {
                 planes.push(j)
             }
         }
@@ -3607,6 +3675,173 @@ impl Store {
             self.light_reads.push(read(self.kind_light_buf.span(k, 1)))
             self.light_kinds.push(k)
         }
+    }
+
+    /// Kind `k`'s tree from its words (`tree_words`: a survey's nodes, plane nodes, cells and
+    /// split cells' own grids, made or read from its file): its nodes and cells after every
+    /// kind's, its plane nodes listed, its grid's words, and its coarsest bricks in its samples
+    /// cells asked for. How many of its cells have samples.
+    fn tree_kept(mut self, k: u32, words: Vec<u32>) -> u32 {
+        let cell = self.cell()
+        let a = self.part_lo[k]
+        let n = vec3u((self.part_hi[k] - a) / cell + vec3(0.5))
+        let nn = words[1]
+        let nc = words[2]
+        let ns = words[3]
+        let np = words[4]
+        let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
+        let cell_base = u32(self.tree_cells.len())
+        var at = TREE_HEAD
+        for j in 0..(nn * NODE_TEXELS * 4) {
+            self.tree_nodes.push(words[at + j])
+        }
+        at += nn * NODE_TEXELS * 4
+        for j in 0..np {
+            self.plane_list.push(node_base + words[at + j])
+            self.plane_list.push(k)
+        }
+        at += np
+        let cells_at = at
+        let subs_at = at + nc
+        let subs_base = cell_base + nc
+        var samples: u32 = 0
+        for c in 0..nc {
+            let w = words[cells_at + c]
+            let what = w >> 29
+            if what == SPLIT {
+                self.tree_cells.push(word(SPLIT, subs_base + (w & 0x1FFFFFFF)))
+            } else {
+                self.tree_cells.push(word(what, node_base + (w & 0x1FFFFFFF)))
+            }
+            // A samples cell's coarsest brick, and a split cell's where any of its own cells
+            // has samples.
+            let cc = vec3u(c % n.x, (c / n.x) % n.y, c / (n.x * n.y))
+            var has = what == SAMPLES
+            if what == SPLIT {
+                for j in 0..(SUB * SUB * SUB) {
+                    if words[subs_at + (w & 0x1FFFFFFF) + j] >> 29 == SAMPLES {
+                        has = true
+                    }
+                }
+            }
+            if has {
+                samples += 1
+                let bc = brick_at(a + (vec3(cc) + vec3(0.5)) * cell, self.origin, self.fine, LEVELS - 1)
+                self.pins.push(key_word(LEVELS - 1, bc) + 1)
+                self.pins.push(bc.z | PIN_BIT)
+            }
+        }
+        for j in 0..ns {
+            let w = words[subs_at + j]
+            self.tree_cells.push(word(w >> 29, node_base + (w & 0x1FFFFFFF)))
+        }
+        let o = k * SURVEY_WORDS
+        while u32(self.tree_words.len()) < o + SURVEY_WORDS {
+            self.tree_words.push(0)
+        }
+        self.tree_words[o] = bitcast_u32(a.x)
+        self.tree_words[o + 1] = bitcast_u32(a.y)
+        self.tree_words[o + 2] = bitcast_u32(a.z)
+        self.tree_words[o + 3] = bitcast_u32(cell)
+        self.tree_words[o + 4] = n.x
+        self.tree_words[o + 5] = n.y
+        self.tree_words[o + 6] = n.z
+        self.tree_words[o + 7] = cell_base
+        self.trees_sent = false
+        self.pins_needed = u32(self.pins.len())
+        samples
+    }
+
+    /// Kind `k`'s file's name: its identity and where it is in the store's space (its tree is the
+    /// store's space's), and the survey's own version (`TREE_VERSION`).
+    fn tree_name(self, k: u32) -> u64 {
+        var h = Hasher::new()
+        h.write_u64(self.ids[k])
+        h.write_u32(TREE_VERSION)
+        h.write_u32(bitcast_u32(self.part_lo[k].x))
+        h.write_u32(bitcast_u32(self.part_lo[k].y))
+        h.write_u32(bitcast_u32(self.part_lo[k].z))
+        h.write_u32(bitcast_u32(self.part_hi[k].x))
+        h.write_u32(bitcast_u32(self.part_hi[k].y))
+        h.write_u32(bitcast_u32(self.part_hi[k].z))
+        h.write_u32(bitcast_u32(self.fine))
+        h.write_u32(bitcast_u32(self.shifts[k].x))
+        h.write_u32(bitcast_u32(self.shifts[k].y))
+        h.write_u32(bitcast_u32(self.shifts[k].z))
+        h.finish()
+    }
+
+    /// Kind `k`'s tree's words (`tree_files[k]`) stored in its file, a piece of `TREE_PIECE`
+    /// words a request.
+    fn tree_stored(mut self, k: u32) {
+        let name = self.tree_name(k)
+        let words = self.tree_files[k].clone()
+        var piece: u32 = 0
+        var at: u32 = 0
+        while at < u32(words.len()) {
+            let m = min(u32(words.len()) - at, TREE_PIECE)
+            var bytes: Vec<u8> = Vec::new()
+            for j in 0..m {
+                let x = words[at + j]
+                bytes.push(u8(x & 255))
+                bytes.push(u8((x >> 8) & 255))
+                bytes.push(u8((x >> 16) & 255))
+                bytes.push(u8(x >> 24))
+            }
+            self.tree_writes.push(std::io::store(tree_path(name, piece), bytes))
+            piece += 1
+            at += m
+        }
+    }
+
+    /// Whether kind `k`'s tree can be made now: its file read (`tree_files[k]` its words), or found
+    /// missing (made by a survey), or not asked for and asked now (and not yet).
+    fn tree_ready(mut self, k: u32) -> bool {
+        while u32(self.tree_reads.len()) <= k {
+            self.tree_reads.push(Vec::new())
+            self.tree_files.push(Vec::new())
+            self.tree_asked.push(false)
+        }
+        if !self.tree_asked[k] {
+            self.tree_asked[k] = true
+            self.tree_reads[k].push(load(tree_path(self.tree_name(k), 0)))
+            return false
+        }
+        // Its pieces in turn: the first says how many words.
+        while u32(self.tree_reads[k].len()) > 0 {
+            match self.tree_reads[k][0].poll() {
+                Some(Ok(bytes)) => {
+                    var j: u32 = 0
+                    while j + 3 < u32(bytes.len()) {
+                        self.tree_files[k].push(u32(bytes[j]) | (u32(bytes[j + 1]) << 8) | (u32(bytes[j + 2]) << 16) | (u32(bytes[j + 3]) << 24))
+                        j += 4
+                    }
+                    let _ = self.tree_reads[k].remove(0)
+                    // (Its first piece read: every other asked at once, read in turn.)
+                    let have = u32(self.tree_files[k].len())
+                    if have <= TREE_PIECE && have > 0 {
+                        let want = self.tree_files[k][0]
+                        let name = self.tree_name(k)
+                        for piece in 1..((want + TREE_PIECE - 1) / TREE_PIECE) {
+                            self.tree_reads[k].push(load(tree_path(name, piece)))
+                        }
+                    }
+                },
+                Some(Err(_)) => {
+                    // (No file, or a broken one: the tree is made.)
+                    self.tree_reads[k] = Vec::new()
+                    self.tree_files[k] = Vec::new()
+                },
+                None => {
+                    return false
+                },
+            }
+        }
+        // (A file whose words are not what its first says is made again.)
+        if u32(self.tree_files[k].len()) > 0 && self.tree_files[k][0] != u32(self.tree_files[k].len()) {
+            self.tree_files[k] = Vec::new()
+        }
+        true
     }
 
     /// Kind `k`'s tree made from its own field `own` (`survey_of`, over its part of the store's
@@ -3628,65 +3863,18 @@ impl Store {
         self.finish_work[k] = if own.uniform(Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] }) { FINISH_WORK_MOST + 1 } else { std::derive::work(|p: vec3| own.channels(p).albedo.x) }
         print(f"store: kind {k}: its finish {self.finish_work[k]} work at a point{if self.finish_work[k] <= FINISH_WORK_MOST { ", worked out at each pixel" } else { ", alike everywhere or over the most: its bricks' substances" }}")
         // (Its tree as it is read: a plane may carry a pattern where its finish is worked out at
-        // each pixel; a kind that may let light into its matter keeps samples inside.)
-        let ways = Ways { patterned: self.finish_work[k] <= FINISH_WORK_MOST, opaque: !own.field_facts().may_transmit }
-        let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
-        let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
-        let cell_base = u32(self.tree_cells.len())
-        var planes: Vec<u32> = Vec::new()
-        self.nodes_kept(t, mut planes)
-        for j in 0..u32(planes.len()) {
-            self.plane_list.push(node_base + planes[j])
-            self.plane_list.push(k)
+        // each pixel; a kind that may let light into its matter keeps samples inside.) Read from
+        // its file where it has one (`tree_file`), else made, and its file written.
+        let made = u32(self.tree_files[k].len()) == 0
+        if made {
+            let ways = Ways { patterned: self.finish_work[k] <= FINISH_WORK_MOST, opaque: !own.field_facts().may_transmit }
+            let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
+            self.tree_files[k] = tree_words(t)
+            self.tree_stored(k)
         }
-        // The cells, then the split cells' own grids after them: a node's number and a split
-        // cell's grid's start made every kind's.
-        let subs_base = cell_base + u32(t.cells.len())
-        var samples: u32 = 0
-        for c in 0..u32(t.cells.len()) {
-            let w = t.cells[c]
-            let what = w >> 29
-            if what == SPLIT {
-                self.tree_cells.push(word(SPLIT, subs_base + (w & 0x1FFFFFFF)))
-            } else {
-                self.tree_cells.push(word(what, node_base + (w & 0x1FFFFFFF)))
-            }
-            // A samples cell's coarsest brick, and a split cell's where any of its own cells
-            // has samples.
-            let at = vec3u(c % n.x, (c / n.x) % n.y, c / (n.x * n.y))
-            var has = what == SAMPLES
-            if what == SPLIT {
-                for j in 0..(SUB * SUB * SUB) {
-                    if t.subs[(w & 0x1FFFFFFF) + j] >> 29 == SAMPLES {
-                        has = true
-                    }
-                }
-            }
-            if has {
-                samples += 1
-                let bc = brick_at(a + (vec3(at) + vec3(0.5)) * cell, self.origin, self.fine, LEVELS - 1)
-                self.pins.push(key_word(LEVELS - 1, bc) + 1)
-                self.pins.push(bc.z | PIN_BIT)
-            }
-        }
-        for j in 0..u32(t.subs.len()) {
-            let w = t.subs[j]
-            self.tree_cells.push(word(w >> 29, node_base + (w & 0x1FFFFFFF)))
-        }
-        let o = k * SURVEY_WORDS
-        while u32(self.tree_words.len()) < o + SURVEY_WORDS {
-            self.tree_words.push(0)
-        }
-        self.tree_words[o] = bitcast_u32(a.x)
-        self.tree_words[o + 1] = bitcast_u32(a.y)
-        self.tree_words[o + 2] = bitcast_u32(a.z)
-        self.tree_words[o + 3] = bitcast_u32(cell)
-        self.tree_words[o + 4] = n.x
-        self.tree_words[o + 5] = n.y
-        self.tree_words[o + 6] = n.z
-        self.tree_words[o + 7] = cell_base
-        self.trees_sent = false
-        self.pins_needed = u32(self.pins.len())
+        let words = self.tree_files[k].clone()
+        let samples = self.tree_kept(k, words)
+        self.tree_files[k] = Vec::new()
         // Its materials, each held to the ranges of real matter, into the build's table.
         var mats: Vec<Material> = Vec::new()
         own.materials(mut mats)
@@ -3703,7 +3891,7 @@ impl Store {
             names.push_str("not matter")
         }
         let ms = (now() - began) * 1000.0
-        print(f"store: kind {k}: its survey {n.x} by {n.y} by {n.z} cells of {cell} m: {t.cells_of(EMPTY)} empty, {t.cells_of(SOLID)} solid, {t.cells_of(PLANE)} plane in {t.nodes_of(PLANE)} nodes, {t.cells_of(SAMPLES)} samples, {t.split()} split, {samples} with samples; {t.asked} boxes asked, {ms} ms; its materials: {names}")
+        print(f"store: kind {k}: its tree {n.x} by {n.y} by {n.z} cells of {cell} m, {samples} with samples, {if made { "made" } else { "read from its file" }} in {ms} ms; its materials: {names}")
         self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
         self.kind_lit(k, own)
     }
@@ -3772,7 +3960,11 @@ impl Store {
     /// Whether every kind's coarsest bricks are baked: until then a frame's reads may find none
     /// (the scene should not run its time).
     pub fn loaded(mut self) -> bool {
-        let done = self.begun && self.pins_sent * 2 >= self.pins_needed && self.frame >= self.pins_frame + 2
+        var treed = true
+        for k in 0..u32(self.treed.len()) {
+            treed = treed && self.treed[k]
+        }
+        let done = self.begun && treed && self.pins_sent * 2 >= self.pins_needed && self.frame >= self.pins_frame + 2
         if done && !self.loaded_said && self.load_began > 0.0 {
             self.loaded_said = true
             print(f"store: loaded in {(now() - self.load_began) * 1000.0} ms and {self.frame - FIRST_FRAME} frames: {u32(self.ids.len())} kinds, {u32(self.pins.len()) / 2} coarsest bricks, {u32(self.tree_cells.len())} cells, {u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)} nodes")
@@ -4613,6 +4805,18 @@ impl Store {
     /// Says each frame's counts once they are back (`store: frame ...`), and each kind's inertial
     /// properties once its sums are (`store: kind ... weighs ...`).
     pub fn said(mut self) {
+        // (Kinds' files written: each answer taken.)
+        var j: u32 = 0
+        while j < u32(self.tree_writes.len()) {
+            match self.tree_writes[j].poll() {
+                Some(_) => {
+                    let _ = self.tree_writes.remove(j)
+                },
+                None => {
+                    j += 1
+                },
+            }
+        }
         while u32(self.mass_reads.len()) > self.mass_said {
             match self.mass_reads[self.mass_said].poll() {
                 Some(Ok(c)) => {
