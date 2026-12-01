@@ -195,6 +195,11 @@ class BodySim:
         if self.feet.numel() == 0:
             low_idx = np.argsort(ys)[:4] + 1
             self.feet = torch.tensor(low_idx, device=dev, dtype=torch.long)
+        # Identify trunk/head/proximal-limb bodies whose rest height > 50% of root height so
+        # pitching onto the chest, head, or elbows terminates immediately as a fall (body-agnostic!).
+        trunk_idx = [b for b in range(1, self.mjm.nbody) if float(mjd.xpos[b, 1]) > 0.50 * self.root_h]
+        self.trunk_bodies = torch.tensor(trunk_idx or [1], device=dev, dtype=torch.long)
+        self.trunk_rest_y = torch.tensor([float(mjd.xpos[b, 1]) for b in (trunk_idx or [1])], device=dev, dtype=torch.float32)
         # Effective leg length for Froude number: root height above lowest contact.
         self.leg_len = max(self.root_h, 0.05)
         self.n_act = self.nq - 7
@@ -424,7 +429,9 @@ def eval_gait_sweep(sim, agent, norm, froude_list, frames=180, kept=8):
                 contacts_hist.append(c_ft[:min(64, sim.n)].cpu())
                 if alive.any():
                     speed_errs.append((sim.qvel[alive, 2] - speed).abs().cpu())
-            fell = alive & (track.exploded(sim) | ((sim.qpos[:, 1] - h0) < 0.62 * sim.root_h))
+            th_eval = sim.terrain_height(sim.xpos[:, sim.trunk_bodies, 0], sim.xpos[:, sim.trunk_bodies, 2])
+            trunk_low = ((sim.xpos[:, sim.trunk_bodies, 1] - th_eval) < 0.55 * sim.trunk_rest_y[None]).any(-1)
+            fell = alive & (track.exploded(sim) | ((sim.qpos[:, 1] - h0) < 0.65 * sim.root_h) | trunk_low)
             fell_at = torch.where(fell, torch.full_like(fell_at, t), fell_at)
             alive &= ~fell
             rec.append(sim.qpos[:k_rec].float().cpu().clone())
@@ -620,8 +627,10 @@ def main():
                         face_dot = (fwd_xz * wish_face[:, [0, 2]]).sum(-1).clamp(-1.0, 1.0)
                         r_face = torch.exp(-2.0 * (1.0 - face_dot))
                         r_up = torch.exp(-4.0 * (1.0 - cur_up[:, 1].clamp(-1.0, 1.0)))
-                        h_err = ((sim.qpos[:, 1] - h0 - sim.root_h) / max(sim.root_h, 0.1)) ** 2
-                        r_post = 0.4 * torch.exp(-3.0 * h_err) + 0.3 * r_up + 0.3 * r_face
+                        h_trunk = sim.terrain_height(sim.xpos[:, sim.trunk_bodies, 0], sim.xpos[:, sim.trunk_bodies, 2])
+                        trunk_y = sim.xpos[:, sim.trunk_bodies, 1] - h_trunk
+                        h_err = (((trunk_y - sim.trunk_rest_y[None]) / max(sim.root_h, 0.1)) ** 2).mean(-1)
+                        r_post = 0.4 * torch.exp(-4.0 * h_err) + 0.3 * r_up + 0.3 * r_face
                         # 3. Energy per metre / metabolic power normalized by body weight * v_char.
                         p_norm = power / max(sim.total_mass * 9.81 * v_char, 1.0)
                         # 4. Posture-gated velocity + stride touchdown + multiplicative metabolic efficiency.
@@ -632,7 +641,8 @@ def main():
                             r_tot = r_tot * torch.exp(-a.range_weight * track.range_excess(sim))
                         sim.last_act = act_c
                         bad = track.exploded(sim)
-                        fell = bad | ((sim.qpos[:, 1] - h0) < 0.62 * sim.root_h) | (cur_up[:, 1] < 0.5) | ~torch.isfinite(r_tot)
+                        trunk_low = (trunk_y < 0.55 * sim.trunk_rest_y[None]).any(-1)
+                        fell = bad | ((sim.qpos[:, 1] - h0) < 0.65 * sim.root_h) | trunk_low | (cur_up[:, 1] < 0.70) | ~torch.isfinite(r_tot)
                         r_tot = torch.where(fell, torch.zeros_like(r_tot), r_tot)
                         age += 1
                         ended = age >= a.episode

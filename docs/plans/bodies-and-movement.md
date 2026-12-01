@@ -459,6 +459,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-12-01 | `p4-loco-v6` (L4): phase 4 locomotion specialist on sim-new5/loco60.bin (923 clips) from converged-critic t-l1.ckpt, 4x uniform RSI, total KL 0.02, smooth 4/4, 1500 updates on L4, done | 6.88 |
 | 2026-12-01 | `s3` (T4): phase 4 unified 4-teacher DAgger student s3 (1024,512,256) from t-everyday + t-k3 + t-loco + t-run on sim-new5/refs60s.bin (4572 clips) with full-clip filtered capture, failed | 0.28 |
 | 2026-12-01 | `p6-hound-flat-v5` (T4): phase 6 step 5: muscle-driven 27-segment digitigrade hound with spinal muscle-spindle reflex + zero-standstill progress + touchdown air-time, Froude 0..2.6, 2000 updates, stopped | 2.05 |
+| 2026-12-01 | `p6-hound-flat-v6` (T4): phase 6 step 5: muscle-driven 27-segment digitigrade hound with proximal-muscle-belly limb strengths (hock 37.7 Nm, knee 101 Nm, carpus 15.4 Nm) + spinal muscle-spindle reflex + capped r_air, Froude 0..2.6, 2000 updates, stopped | 0.81 |
 
 #### A new machine
 
