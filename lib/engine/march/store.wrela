@@ -1209,10 +1209,35 @@ fn instances_seen(count: u32, cap: u32, places: [u32], v: View, visible: mut App
 
 /// The groups of each kind's pairs of its plane nodes and its instances in view
 /// (`plane_listed`; `id.x` a kind): `PAIR_ROW` groups a row.
+/// Binary search the prefix sums `ends[0..KINDS]` for the smallest kind `k` with `pair < ends[k]`
+/// (`KINDS = 32`, so 5 iterations always converge), returning `(k, pair - start_of_k)`.
+fn kind_for_pair(ends: [u32], pair: u32) -> (u32, u32) {
+    var lo: u32 = 0
+    var hi: u32 = KINDS - 1
+    for _ in 0..5 {
+        let mid = (lo + hi) >> 1
+        if pair < ends[mid] {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    let start = if lo == 0 { 0 } else { ends[lo - 1] }
+    (lo, pair - start)
+}
+
+/// Prefix-sums every kind's `(instance, plane)` pairs into `ends` and sizes one indirect dispatch.
 @compute(1)
-fn planes_paired(planes: [u32], kind_seen: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
-    let pairs = (planes[id.x * 2 + 1] * kind_seen[id.x] + 63) / 64
-    args[id] = DispatchArgs { x: min(pairs, PAIR_ROW), y: (pairs + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
+fn planes_paired(kinds: u32, planes: [u32], kind_seen: [u32], ends: mut Atomics<u32>, args: mut Slots<DispatchArgs>, id: GlobalId) {
+    var sum: u32 = 0
+    for k in 0..KINDS {
+        if k < kinds {
+            sum += planes[k * 2 + 1] * kind_seen[k]
+        }
+        ends.store(k, sum)
+    }
+    let groups = (sum + 63) / 64
+    args[id] = DispatchArgs { x: min(groups, PAIR_ROW), y: (groups + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
 }
 
 /// Whether a sphere about `centre`, `r` m round, may be in view: its middle no farther outside
@@ -1284,12 +1309,18 @@ fn kinds_summed(kinds: u32, counts: [u32], firsts: mut Atomics<u32>, id: GlobalI
     }
 }
 
-/// The groups of each kind's pairs of its instances in view and its bricks (`box_listed`; `id.x`
-/// a kind): `PAIR_ROW` groups a row.
+/// Prefix-sums every kind's `(instance, brick)` pairs into `ends` and sizes one indirect dispatch.
 @compute(1)
-fn kinds_paired(counts: [u32], kind_seen: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
-    let pairs = (kind_seen[id.x] * counts[id.x] + 63) / 64
-    args[id] = DispatchArgs { x: min(pairs, PAIR_ROW), y: (pairs + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
+fn kinds_paired(kinds: u32, counts: [u32], kind_seen: [u32], ends: mut Atomics<u32>, args: mut Slots<DispatchArgs>, id: GlobalId) {
+    var sum: u32 = 0
+    for k in 0..KINDS {
+        if k < kinds {
+            sum += kind_seen[k] * counts[k]
+        }
+        ends.store(k, sum)
+    }
+    let groups = (sum + 63) / 64
+    args[id] = DispatchArgs { x: min(groups, PAIR_ROW), y: (groups + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
 }
 
 /// The groups of a row of a dispatch of pairs (`kinds_summed`): a pair's number is
@@ -1309,7 +1340,7 @@ const PAIR_ROW: u32 = 32768
 /// into `joined`, with them (`PARTNER_WORDS`, into `partners`): drawn joined after the rest.
 @compute(64)
 fn box_listed(
-    kind: u32,
+    ends: [u32],
     cap: u32,
     keys: [u32],
     parts: [u32],
@@ -1330,8 +1361,12 @@ fn box_listed(
     joined: mut Append<vec2u>,
     id: GlobalId,
 ) {
+    let global_pair = id.x + id.y * PAIR_ROW * 64
+    if global_pair >= ends[KINDS - 1] {
+        return
+    }
+    let (kind, pair) = kind_for_pair(ends, global_pair)
     let bricks = counts[kind]
-    let pair = id.x + id.y * PAIR_ROW * 64
     if bricks == 0 || pair >= kind_seen[kind] * bricks {
         return
     }
@@ -2286,11 +2321,16 @@ fn sun_through(
     let xi = u32(pixel.position.x) / 8
     let yi = u32(pixel.position.y) / 8
     if reuse != 0 && (fresh == 0 || (xi * 5 + yi * 3 + frame) % SUN_FRESH != 0) && (moved == 0 || still_since(sun, shadows, wide, places, o, inv_way, last_frame)) {
-        let x = v.at + v.ray(pixel.position.xy) * at.w
+        let rd = v.ray(pixel.position.xy)
+        let x = v.at + rd * at.w
         let pl = lv.pixel_of(x)
         if pl.x >= 0.0 && pl.y >= 0.0 && pl.x < lv.size.x && pl.y < lv.size.y && dot(x - lv.at, lv.forward) > 0.0 {
             let was = last_place.load(u32(pl.x), u32(pl.y))
-            if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && length(lv.at + lv.ray(floor(pl) + vec2(0.5)) * was.w - x) < 2.0 * fp * max(v.across, 1.0) {
+            let diff = lv.at + lv.ray(floor(pl) + vec2(0.5)) * was.w - x
+            let dn = dot(diff, at.xyz)
+            let foot = fp * max(v.across, 1.0)
+            let cos_v = max(abs(dot(rd, at.xyz)), 0.15)
+            if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(dn) < 2.0 * foot && length(diff - at.xyz * dn) < 2.0 * foot / cos_v {
                 return last_sun.load(u32(pl.x), u32(pl.y))
             }
         }
@@ -2923,8 +2963,14 @@ fn nodes_put(n: u32, nodes: [u32], out: mut Texels3d<Rgba32Float>, id: GlobalId)
 /// kind's, two words) in each instance of the kind in view (`of_kind`, from `instances_seen`),
 /// whose box may be in view, listed: its number and its instance.
 @compute(64)
-fn plane_listed(kind: u32, cap: u32, first: u32, n: u32, planes: [u32], nodes: [u32], kind_seen: [u32], of_kind: [u32], places: [u32], v: View, list: mut Append<vec2u>, id: GlobalId) {
-    let pair = id.x + id.y * PAIR_ROW * 64
+fn plane_listed(ends: [u32], cap: u32, ranges: [u32], planes: [u32], nodes: [u32], kind_seen: [u32], of_kind: [u32], places: [u32], v: View, list: mut Append<vec2u>, id: GlobalId) {
+    let global_pair = id.x + id.y * PAIR_ROW * 64
+    if global_pair >= ends[KINDS - 1] {
+        return
+    }
+    let (kind, pair) = kind_for_pair(ends, global_pair)
+    let first = ranges[kind * 2]
+    let n = ranges[kind * 2 + 1]
     if n == 0 || pair >= kind_seen[kind] * n {
         return
     }
@@ -3250,6 +3296,7 @@ pub struct Store {
     kind_counts: GpuBuffer<u32>,
     kind_firsts: GpuBuffer<u32>,
     slotted: GpuBuffer<u32>,
+    pair_ends: GpuBuffer<u32>,
     pair_args: GpuBuffer<DispatchArgs>,
     /// Each kind's instances in view, how many (`instances_seen`), and each kind's plane nodes
     /// (`plane_spans`: where its first is among the planes listed and how many, on the CPU and
@@ -3258,6 +3305,7 @@ pub struct Store {
     of_kind: GpuBuffer<u32>,
     plane_spans: Vec<u32>,
     plane_ranges: GpuBuffer<u32>,
+    plane_ends: GpuBuffer<u32>,
     plane_pairs: GpuBuffer<DispatchArgs>,
     /// The kinds it has found (`found`): each one's own field's state and its box in its own
     /// frame; how many are laid out in the store's space (`lay_out`), and each one's place there
@@ -3543,12 +3591,14 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         kind_counts: buffer(KINDS),
         kind_firsts: buffer(KINDS + 1),
         slotted: buffer(slots),
-        pair_args: buffer(KINDS),
+        pair_ends: buffer(KINDS),
+        pair_args: buffer(1),
         kind_seen: buffer(KINDS),
         of_kind: buffer(KINDS * INSTANCES_FIRST),
         plane_spans: Vec::new(),
         plane_ranges: buffer(KINDS * 2),
-        plane_pairs: buffer(KINDS),
+        plane_ends: buffer(KINDS),
+        plane_pairs: buffer(1),
         ids: Vec::new(),
         kind_lo: Vec::new(),
         kind_hi: Vec::new(),
@@ -5525,14 +5575,12 @@ impl Store {
         self.listed.clear()
         self.late_listed.clear()
         self.joined_listed.clear()
-        // (Each kind's pairs of its instances in view and its bricks, a dispatch a kind.)
-        dispatch(kinds_paired.bind(counts: self.kind_counts.items(), kind_seen: self.kind_seen.items(), args: mut self.pair_args), groups: KINDS)
-        for k in 0..self.laid {
-            dispatch(
-                box_listed.bind(kind: k, cap: self.cap, keys: self.keys.items(), parts: self.parts.items(), index: self.kept.items(), mask: self.buckets - 1, kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), firsts: self.kind_firsts.items(), counts: self.kind_counts.items(), slotted: self.slotted.items(), places: self.places.items(), v: v, origin: self.origin, fine: self.fine, bias: bias, list: mut self.listed, late: mut self.late_listed, joined: mut self.joined_listed),
-                groups: self.pair_args.at(k),
-            )
-        }
+        // All kinds' pairs of instances in view and their bricks, in one indirect dispatch.
+        dispatch(kinds_paired.bind(kinds: self.laid, counts: self.kind_counts.items(), kind_seen: self.kind_seen.items(), ends: mut self.pair_ends, args: mut self.pair_args), groups: 1)
+        dispatch(
+            box_listed.bind(ends: self.pair_ends.items(), cap: self.cap, keys: self.keys.items(), parts: self.parts.items(), index: self.kept.items(), mask: self.buckets - 1, kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), firsts: self.kind_firsts.items(), counts: self.kind_counts.items(), slotted: self.slotted.items(), places: self.places.items(), v: v, origin: self.origin, fine: self.fine, bias: bias, list: mut self.listed, late: mut self.late_listed, joined: mut self.joined_listed),
+            groups: self.pair_args.at(0),
+        )
         dispatch(box_draws.bind(count: self.listed.count(), args: mut self.box_args), groups: 1)
         dispatch(box_draws.bind(count: self.late_listed.count(), args: mut self.late_args), groups: 1)
         dispatch(box_draws.bind(count: self.joined_listed.count(), args: mut self.joined_args), groups: 1)
@@ -5553,13 +5601,8 @@ impl Store {
         }
         self.planes_listed.clear()
         if np > 0 {
-            dispatch(planes_paired.bind(planes: self.plane_ranges.items(), kind_seen: self.kind_seen.items(), args: mut self.plane_pairs), groups: KINDS)
-            for k in 0..self.laid {
-                let n = self.plane_spans[k * 2 + 1]
-                if n > 0 {
-                    dispatch(plane_listed.bind(kind: k, cap: self.cap, first: self.plane_spans[k * 2], n: n, planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(k))
-                }
-            }
+            dispatch(planes_paired.bind(kinds: self.laid, planes: self.plane_ranges.items(), kind_seen: self.kind_seen.items(), ends: mut self.plane_ends, args: mut self.plane_pairs), groups: 1)
+            dispatch(plane_listed.bind(ends: self.plane_ends.items(), cap: self.cap, ranges: self.plane_ranges.items(), planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(0))
         }
         dispatch(box_draws.bind(count: self.planes_listed.count(), args: mut self.plane_args), groups: 1)
         label("store_boxes")

@@ -66,6 +66,23 @@ pub trait Surface: Copy + GpuData {
         self.distance(p)
     }
 
+    /// Safe isotropic step length from `p` (m), never more than the true distance to the surface
+    /// (negative inside matter), up to `most`. Uses `inv_steep` (`1 / max(lipschitz(1.0), 1.0)`)
+    /// within 1 m; `Held` overrides it with its own kept bound and steepness so distant or steep
+    /// parts of a union never cap steps elsewhere.
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        let lim = min(1.0, most / max(inv_steep, 1.0e-30))
+        clamp(self.distance_within(p, lim), -1.0, 1.0) * inv_steep
+    }
+
+    /// Safe step length from `p` along unit ray direction `d`, up to `most`: at most the true
+    /// distance to any surface intersection along `d` (negative inside matter), accounting for
+    /// marcher over-relaxation `over` (>= 1.0). Defaults to `safe_distance`; directional surfaces
+    /// such as heightfields override it using their slope bound along `d`.
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, _over: f32) -> f32 {
+        self.safe_distance(p, most, inv_steep)
+    }
+
     /// Its distance at `p` as something `footprint` wide sees it (a pixel's or a cell's span):
     /// detail finer than the footprint fades to its mean instead of aliasing. A displacement
     /// filters its noise (`Noise::filtered`), and every combinator passes the footprint on, so
@@ -2479,6 +2496,18 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
         min(a, b)
     }
 
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        let a = self.a.safe_distance(p, most, inv_steep)
+        let b = self.b.safe_distance(p, min(most, a), inv_steep)
+        min(a, b)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        let a = self.a.ray_step(p, d, most, inv_steep, over)
+        let b = self.b.ray_step(p, d, min(most, a), inv_steep, over)
+        min(a, b)
+    }
+
     /// An operand none of whose parts is live isn't asked: it counts as `EMPTY`, and `min` of
     /// the other and `EMPTY` is the other.
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
@@ -2720,6 +2749,22 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
             d = min(d, self.parts[i].distance_within(p, min(most, d)))
         }
         d
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        var best = EMPTY
+        for i in 0..N {
+            best = min(best, self.parts[i].safe_distance(p, min(most, best), inv_steep))
+        }
+        best
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        var best = EMPTY
+        for i in 0..N {
+            best = min(best, self.parts[i].ray_step(p, d, min(most, best), inv_steep, over))
+        }
+        best
     }
 
     /// The same `min`s, over the parts with a live part (`array_masked`).
@@ -4667,6 +4712,18 @@ pub trait Field<C>: Surface {
         (self.distance(p), self.channels(p))
     }
 
+    /// Updates `(best_d, best_c)` if `self` is strictly nearer at `p` than `best_d`. Combinators
+    /// (`Held`, `Union`, `UnionAll`) skip any operand whose bound proves it cannot beat `best_d`,
+    /// so asking a surface's channels evaluates only the nearest part instead of the whole union.
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        let (d, c) = self.distance_and_channels(p)
+        if d < best_d {
+            (d, c)
+        } else {
+            (best_d, best_c)
+        }
+    }
+
     /// Build-time proven static facts about this field (Lipschitz bound, transmission, emission,
     /// coat, subsurface, micro-detail, bump). Override to return a `const` witness so the compiler
     /// erases dead branches and verifiers at build time.
@@ -5025,6 +5082,11 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
         (min(da, db), if da <= db { ca } else { cb })
     }
 
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        let (da, ca) = self.a.nearer_channels(p, best_d, take best_c)
+        self.b.nearer_channels(p, da, take ca)
+    }
+
     fn field_facts(self) -> FieldFacts {
         self.a.field_facts().join(self.b.field_facts())
     }
@@ -5161,6 +5223,17 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for UnionAll<S, N> {
                 c = take ci
             }
             d = min(d, di)
+        }
+        (d, c)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels(p, d, take c)
+            d = di
+            c = take ci
         }
         (d, c)
     }
@@ -5302,6 +5375,10 @@ impl<C, S: Field<C>> Field<C> for Named<S> {
         self.inner.distance_and_channels(p)
     }
 
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
     }
@@ -5315,11 +5392,14 @@ impl<C, S: Field<C>> Field<C> for Named<S> {
 pub struct Held<S>: Copy + GpuData + Eq + StateHash {
     pub inner: S,
     pub held: Bound,
+    pub inv_steep: f32,
 }
 
-/// `inner`, its bound worked out now and kept (`Held`).
+/// `inner`, its bound and near-surface steepness worked out now and kept (`Held`).
 pub fn held<S: Surface>(inner: S) -> Held<S> {
-    Held { inner, held: inner.bound() }
+    let l = inner.lipschitz(1.0)
+    let inv = if l < 1.0e30 { 1.0 / max(l, 1.0) } else { 0.0 }
+    Held { inner, held: inner.bound(), inv_steep: inv }
 }
 
 impl<S: Surface> Surface for Held<S> {
@@ -5340,6 +5420,22 @@ impl<S: Surface> Surface for Held<S> {
             return below
         }
         self.inner.distance_within(p, most)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, _inv_steep: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.safe_distance(p, most, self.inv_steep), below)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.ray_step(p, d, most, self.inv_steep, over), below)
     }
 
     fn bound(self) -> Bound {
@@ -5418,6 +5514,13 @@ impl<C, S: Field<C>> Field<C> for Held<S> {
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         self.inner.distance_and_channels(p)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        self.inner.nearer_channels(p, best_d, take best_c)
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -5704,6 +5807,10 @@ impl<C, S: Field<C>> Field<C> for Of<S> {
         self.inner.distance_and_channels(p)
     }
 
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
     }
@@ -5720,6 +5827,10 @@ impl<C, S: Field<C>> Field<C> for NotMatter<S> {
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         self.inner.distance_and_channels(p)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels(p, best_d, take best_c)
     }
 
     fn field_facts(self) -> FieldFacts {

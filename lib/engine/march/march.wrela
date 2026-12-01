@@ -34,12 +34,12 @@ use picture::look::{Look, Seen}
 use picture::picture::{Picture, picture}
 use picture::screen::cover
 use std::collections::Vec
-use std::field::{Field, Held, Sphere, With, held}
+use std::field::{Bound, Field, Held, Sphere, Surface, With, held}
 use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DrawArgs, FragCoord, GlobalId, GpuBuffer, GpuSpan, InstanceIndex, LocalId,
-    SharedAtomics, Slots, VertexIndex, WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, begin_pass, buffer,
-    dispatch, draw, features, label, limits, read, texture, write,
+    SharedAtomics, Slots, Targets2, Texels, VertexIndex, WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
+    subgroup_exclusive_add, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, begin_pass, begin_pass2, buffer,
+    dispatch, draw, features, label, limits, read, texture, writable_texture, write,
 }
 use std::hash::StateHash
 use std::io::{Pending, print}
@@ -152,6 +152,11 @@ impl<M: Field<Substance>> Asked<M> {
         self.m.far(p)
     }
 
+    /// Safe step from `p` along unit ray `d` (`Matter::ray_far`).
+    fn ray_far(self, p: vec3, d: vec3, over: f32) -> f32 {
+        self.m.ray_far(p, d, over)
+    }
+
     /// Where a ray from `o` along `d` (unit) enters and leaves the sphere that holds all matter.
     fn span(self, o: vec3, d: vec3) -> vec2 {
         let oc = o - self.held.xyz
@@ -188,9 +193,9 @@ impl<M: Field<Substance>> Asked<M> {
         came
     }
 
-    /// What matter is made of at `p`.
+    /// What matter is made of at surface hit `p`.
     fn made_of(self, p: vec3) -> Substance {
-        self.m.made_of(p)
+        self.m.made_of_surface(p)
     }
 }
 
@@ -253,6 +258,7 @@ fn marched<M: Field<Substance>>(
     track: bool,
     tan: f32,
     cone: f32,
+    use_ray: bool,
 ) -> vec4 {
     var t = s.x
     var taken = steps_of(s)
@@ -274,7 +280,13 @@ fn marched<M: Field<Substance>>(
             what = MISSED
         } else {
             // (Past its end, an ask past what it met finds nothing.)
-            let f = if t > end { 1.0e30 } else { w.far(o + d * t) }
+            let f = if t > end {
+                1.0e30
+            } else if use_ray {
+                w.ray_far(o + d * t, d, if plain { 1.0 } else { w.over })
+            } else {
+                w.far(o + d * t)
+            }
             taken += 1
             if mwide > 0.0 {
                 if f <= -mwide {
@@ -393,7 +405,7 @@ fn eye_round<M: Field<Substance>>(
         return s
     }
     let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
-    let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0)
+    let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0, use_ray: true)
     if what_of(r) == MISSED && met > 0.0 {
         return state(met, 0, HIT, false, MET, 1.0)
     }
@@ -454,7 +466,7 @@ fn coarse_round<M: Field<Substance>>(
     }
     let cone = TILE_REACH * footprint(v)
     let end = min(w.span(v.at, d).y, FAR)
-    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, track: false, tan: 0.0, cone: cone)
+    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, track: false, tan: 0.0, cone: cone, use_ray: false)
 }
 
 /// The tiles of `TILE` x `TILE` pixels whose rays are still marching after a round (`state`),
@@ -535,6 +547,25 @@ fn surfaced<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Te
     vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t), t)
 }
 
+/// As `surfaced` when marching moving fields beside stored samples (`beside_met`): writes `which = 0`
+/// on moving hits so `lit` can skip calling `w.within(p)` on every surviving store pixel (`which != 0`).
+@fragment
+fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>) -> Targets2<vec4, u32> {
+    let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
+    if what_of(s) == HIT {
+        match prove_met(s.z, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+    }
+    if what_of(s) == MISSED {
+        return Targets2 { first: vec4(0.0), second: 0 }
+    }
+    let d = v.ray(pixel.position.xy)
+    let t = max(s.x, 1.0e-6)
+    Targets2 { first: vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t), t), second: 0 }
+}
+
 /// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's
 /// surface (`place`), afresh (`begun` 0) or from its state in `prev`, moved by up to `steps`
 /// steps. Each starts a footprint and the field's steepness off its surface, along the way it
@@ -564,25 +595,37 @@ fn sun_round<M: Field<Substance>>(
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
         return state(0.0, 0, UNASKED, false, 0.0, 1.0)
     }
+    if begun == 0 && again == 4 && what_of(last_sun.load(x, y)) != MISSED {
+        return state(0.0, 0, HIT, false, 0.0, -1.0)
+    }
     let fp = footprint(v) * at.w
     let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * (fp * w.steep())
     var end = min(min(w.span(o, way).y, FAR), most)
-    // (Within the world's things alone, `again` 4: no farther than it leaves the last box it
-    // enters.)
+    var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
+    // (Within the world's things alone, `again` 4: single pass over their bounds' boxes for both
+    // entry `first` and exit `last`.)
     if again == 4 {
+        var first = 2.0 * FAR
         var last: f32 = 0.0
+        let inv_way = vec3(1.0) / way
         for k in 0..min(n_spheres / 2, SPHERES_MOST / 2) {
-            let t0 = (spheres[2 * k].xyz - o) / way
-            let t1 = (spheres[2 * k + 1].xyz - o) / way
+            let t0 = (spheres[2 * k].xyz - o) * inv_way
+            let t1 = (spheres[2 * k + 1].xyz - o) * inv_way
             let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
             let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
             if t_in <= t_out {
+                first = min(first, t_in)
                 last = max(last, t_out)
             }
         }
         end = min(end, last)
+        if begun == 0 {
+            if first >= 2.0 * FAR || first >= end {
+                return state(end + 1.0, 0, MISSED, false, end, 1.0)
+            }
+            s = state(first, 0, MARCHING, false, first, 1.0)
+        }
     }
-    var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
     if begun == 0 && again == 3 {
         // Carried on from where another draw of the sun's rays left it (`MarchSight::sun_span`:
         // that one marched to its own end and no farther): a ray that got that far goes on.
@@ -590,25 +633,6 @@ fn sun_round<M: Field<Substance>>(
         if what_of(s) == MISSED {
             s = state(s.x, steps_of(s), MARCHING, false, s.x, s.w)
         }
-    }
-    if begun == 0 && again == 4 {
-        // Within the world's things alone (`MarchSight::sun_within`): a ray that enters none of
-        // their bounds' boxes (`spheres`, a box's corners a pair) gets out; else it is marched from
-        // where it enters the first.
-        var first = 2.0 * FAR
-        for k in 0..min(n_spheres / 2, SPHERES_MOST / 2) {
-            let t0 = (spheres[2 * k].xyz - o) / way
-            let t1 = (spheres[2 * k + 1].xyz - o) / way
-            let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
-            let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
-            if t_in <= t_out {
-                first = min(first, t_in)
-            }
-        }
-        if first >= 2.0 * FAR || first >= end {
-            return state(end + 1.0, 0, MISSED, false, end, 1.0)
-        }
-        s = state(first, 0, MARCHING, false, first, 1.0)
     }
     if begun == 0 && again != 0 && again != 4 && last_place.load(x, y) == at {
         // The same ray as the last frame's (its surface the same to the bit, the sun the same),
@@ -628,7 +652,7 @@ fn sun_round<M: Field<Substance>>(
     if what_of(s) != MARCHING {
         return s
     }
-    marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0)
+    marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true)
 }
 
 /// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none
@@ -672,6 +696,70 @@ fn sky_along(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Te
     sky_specular(spec0, spec1, spec2, diff, smp, way, roughness: 0.0)
 }
 
+/// Empty sun occluder for media when no store/world surface is supplied.
+pub struct NoOccluder: Copy + GpuData {}
+
+impl Surface for NoOccluder {
+    fn distance(self, _p: vec3) -> f32 {
+        1.0e9
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(vec3(0.0), radius: 0.0, slope: 1.0)
+    }
+}
+
+/// Orthographic sun shadow map parameters for a medium (`med_sun_cast`, `through_medium`):
+/// `bound = (cx, cy, cz, radius)`, `axis_a = (ax, ay, az, inv_diam)`, `axis_c = (cx, cy, cz, 0)`.
+pub struct MedSun: Copy + GpuData {
+    pub bound: vec4,
+    pub axis_a: vec4,
+    pub axis_c: vec4,
+}
+
+fn med_sun_frame(bound: vec4, sun_way: vec3) -> MedSun {
+    let a = normalize(if abs(sun_way.y) < 0.9 { cross(sun_way, vec3(0.0, 1.0, 0.0)) } else { cross(sun_way, vec3(1.0, 0.0, 0.0)) })
+    let c = cross(sun_way, a)
+    let inv_diam = 0.5 / max(bound.w, 1.0e-3)
+    MedSun {
+        bound,
+        axis_a: vec4(a, inv_diam),
+        axis_c: vec4(c, 0.0),
+    }
+}
+
+/// Resolution (each way) and max sphere-trace steps of the medium's orthographic sun shadow map.
+const MED_SUN_SIZE: u32 = 128
+const MED_SUN_STEPS: u32 = 32
+
+/// Casts the orthographic sun shadow depth map over `ms.bound` through `occ` along `-sun_way`,
+/// storing the highest projection along `sun_way` where matter blocks the sun (`-1e9` if clear).
+@compute(8, 8)
+fn med_sun_cast<O: Surface>(occ: O, ms: MedSun, sun_way: vec3, out: mut Texels<R32Float>, id: GlobalId) {
+    if id.x >= MED_SUN_SIZE || id.y >= MED_SUN_SIZE {
+        return
+    }
+    let r = ms.bound.w
+    let u = ((f32(id.x) + 0.5) / f32(MED_SUN_SIZE) * 2.0 - 1.0) * r
+    let v = ((f32(id.y) + 0.5) / f32(MED_SUN_SIZE) * 2.0 - 1.0) * r
+    let o = ms.bound.xyz + ms.axis_a.xyz * u + ms.axis_c.xyz * v + sun_way * r
+    let dir = -sun_way
+    let span = 2.0 * r
+    var t = 0.0
+    var hit = false
+    var step: u32 = 0
+    while step < MED_SUN_STEPS && !hit && t < span {
+        step += 1
+        let h = occ.distance(o + dir * t)
+        if h < 0.025 {
+            hit = true
+        } else {
+            t += h
+        }
+    }
+    out.store(id, if hit { r - t } else { -1.0e9 })
+}
+
 /// Each pixel's colour (linear, the look's): the sky where its ray met nothing (with the sun's
 /// disc); else the light leaving its surface toward the eye: what it gives off, the sun as its
 /// ray toward it found it, the frame's other lights as theirs did, and the light all round it
@@ -683,6 +771,8 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     w: Asked<M>,
     look: L,
     medium: D,
+    med_sun: Texture<R32Float>,
+    ms: MedSun,
     v: View,
     place: Texture<Rgba32Float>,
     sun: Texture<Rgba32Float>,
@@ -695,6 +785,7 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     stuff_a: Texture<Rgba16Float>,
     stuff_b: Texture<Rgba16Float>,
     stuff_c: Texture<Rgba16Float>,
+    which: Texture<R32Uint>,
     given: const bool,
     also: Texture<Rgba32Float>,
     two: const bool,
@@ -718,7 +809,7 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
             behind += star.light / (TAU * max(1.0 - c, 1.0e-9))
         }
         if D::ACTIVE {
-            behind = through_medium(medium, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, jitter)
+            behind = through_medium(medium, med_sun, ms, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, jitter)
         }
         return vec4(look.tone(Seen { light: behind }), 1.0)
     }
@@ -727,7 +818,7 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     // (Given where another way drew the surface; beside it, `two`, where the world's own matter
     // is at it, the world's. Pull a field hit along the ray onto the zero level set before asking
     // its finish, matching `Store::finish_fs`, so grazing surfaces don't shift across fine grain.)
-    let s = if given && !two {
+    let s = if given && (!two || which.load(x, y) != 0) {
         given_at(stuff_a, stuff_b, stuff_c, x, y)
     } else {
         let fp = footprint(v) * at.w
@@ -776,7 +867,7 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
     let (irr, glossy, sharp) = probed_round(probes_read(probes, p, n), n, refl, sky_irradiance(diff, smp, n), sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness), sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04))
     e += s.ambient(n, to, irr, glossy, sharp)
     if D::ACTIVE {
-        e = through_medium(medium, v.at, d, at.w, e, star, around[0].xyz, jitter)
+        e = through_medium(medium, med_sun, ms, v.at, d, at.w, e, star, around[0].xyz, jitter)
     }
     vec4(look.tone(Seen { light: e }), 1.0)
 }
@@ -784,22 +875,36 @@ fn lit<M: Field<Substance>, L: Look, D: Medium>(
 /// The steps an eye's ray takes through a medium (`through_medium`): one each `MEDIUM_STEP` m of
 /// its way in the medium's bound, `MEDIUM_STEPS_LEAST` to `MEDIUM_STEPS`; how far a ray that meets
 /// no surface is taken (m); and the steps and reach of a step's ray toward the sun through it.
-const MEDIUM_STEP: f32 = 0.75
-const MEDIUM_STEPS_LEAST: u32 = 8
-const MEDIUM_STEPS: u32 = 24
+const MEDIUM_STEP: f32 = 1.5
+const MEDIUM_STEPS_LEAST: u32 = 6
+const MEDIUM_STEPS: u32 = 12
 const MEDIUM_FAR: f32 = 80.0
-const MEDIUM_SUN_STEPS: u32 = 2
+const MEDIUM_SUN_STEPS: u32 = 1
 const MEDIUM_SUN_REACH: f32 = 12.0
+
+/// How much of the sun reaches point `p` inside `ms.bound` from the orthographic depth map
+/// `med_sun` (`med_sun_cast`), single jittered sample (ray jitter + temporal upscale filter it).
+fn med_sun_seen(p: vec3, star_way: vec3, ms: MedSun, med_sun: Texture<R32Float>) -> f32 {
+    let rel = p - ms.bound.xyz
+    let z = dot(rel, star_way) + 0.18
+    let u = dot(rel, ms.axis_a.xyz) * ms.axis_a.w + 0.5
+    let v = dot(rel, ms.axis_c.xyz) * ms.axis_a.w + 0.5
+    if u <= 0.0 || u >= 1.0 || v <= 0.0 || v >= 1.0 {
+        return 1.0
+    }
+    let tx = u32(clamp(u * f32(MED_SUN_SIZE), 0.0, f32(MED_SUN_SIZE - 1)))
+    let ty = u32(clamp(v * f32(MED_SUN_SIZE), 0.0, f32(MED_SUN_SIZE - 1)))
+    if z >= med_sun.load(tx, ty) { 1.0 } else { 0.0 }
+}
 
 /// The light that reaches the eye at `o` along `d` from `far` m along it, where the light leaving
 /// toward it is `behind`, through `medium`: at each of `MEDIUM_STEPS` steps (offset by `jitter`
 /// of a step) the medium takes light away by its extinction, and adds what it scatters toward the
-/// eye of the sun's light (by its phase, Henyey and Greenstein's, as much of the sun as reaches
-/// the step through the medium) and of the sky's (`ambient`, taken as alike from every way), and
-/// what it gives off. A step's light is integrated over the step as its extinction thins it
-/// (`(1 - e^(-σ s)) / σ`). (The sun is taken as seen from each step but for the medium itself:
-/// what of the sun matter hides from a step is not asked, `docs/plans/samples-engine.md` phase 10.)
-fn through_medium<D: Medium>(medium: D, o: vec3, d: vec3, far: f32, behind: vec3, star: Sun, ambient: vec3, jitter: f32) -> vec3 {
+/// eye of the sun's light (by its phase, Henyey and Greenstein's, attenuated both by optical depth
+/// through the medium and by the orthographic sun shadow map `med_sun`) and of the sky's
+/// (`ambient`, taken as alike from every way), and what it gives off. A step's light is integrated
+/// over the step as its extinction thins it (`(1 - e^(-σ s)) / σ`).
+fn through_medium<D: Medium>(medium: D, med_sun: Texture<R32Float>, ms: MedSun, o: vec3, d: vec3, far: f32, behind: vec3, star: Sun, ambient: vec3, jitter: f32) -> vec3 {
     // (Within the medium's bound: where the ray enters its sphere to where it leaves, or `far`.)
     let b = medium.bound()
     let oc = o - b.xyz
@@ -823,14 +928,19 @@ fn through_medium<D: Medium>(medium: D, o: vec3, d: vec3, far: f32, behind: vec3
         let p = o + d * (t0 + (f32(i) + jitter) * ds)
         let m = medium.sample_at(p)
         if m.density > 0.0 {
-            var od: f32 = 0.0
-            let us = MEDIUM_SUN_REACH / f32(MEDIUM_SUN_STEPS)
-            for j in 0..MEDIUM_SUN_STEPS {
-                od += medium.sample_at(p + star.way * ((f32(j) + 0.5) * us)).density * us
+            let sun_vis = med_sun_seen(p, star.way, ms, med_sun)
+            var sun_in = vec3(0.0)
+            if sun_vis > 0.0 {
+                var od: f32 = 0.0
+                let us = MEDIUM_SUN_REACH / f32(MEDIUM_SUN_STEPS)
+                for j in 0..MEDIUM_SUN_STEPS {
+                    od += medium.sample_at(p + star.way * ((f32(j) + 0.5) * us)).density * us
+                }
+                let g = clamp(m.g, -0.95, 0.95)
+                let hg = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosv, 1.0e-6), 1.5))
+                sun_in = star.light * (hg * exp(-od) * sun_vis)
             }
-            let g = clamp(m.g, -0.95, 0.95)
-            let hg = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosv, 1.0e-6), 1.5))
-            let scattered = m.albedo * (star.light * (hg * exp(-od)) + ambient)
+            let scattered = m.albedo * (sun_in + ambient)
             let thinned = exp(-m.density * ds)
             added += (scattered * (1.0 - thinned) + m.emits * ds) * through
             through *= thinned
@@ -1047,6 +1157,8 @@ pub struct MarchSight {
     unprobed: bool,
     /// The sky's light about a point, once a frame (`sky_meaned`).
     around: GpuBuffer<vec4>,
+    /// Orthographic sun shadow depth map over an active medium's bound (`med_sun_cast`).
+    med_sun: Texture<R32Float>,
 }
 
 /// A marcher, as yet with nothing drawn.
@@ -1106,6 +1218,7 @@ pub fn march_sight() -> MarchSight {
         lent: None,
         unprobed: false,
         around: buffer(1),
+        med_sun: writable_texture(width: 1, height: 1),
     }
 }
 
@@ -1322,6 +1435,21 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
+        self.draw_in_shadowed(world, NoOccluder {}, medium, sky, look, eye, width, height)
+    }
+
+    /// As `draw_in`, with `occ` shadowing the sun along each step of `medium`.
+    pub fn draw_in_shadowed<W: World, O: Surface + Copy + GpuData, D: Medium, S: Sky, L: Look>(
+        mut self,
+        world: W,
+        occ: O,
+        medium: D,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+    ) {
         let screen_w = width
         let screen_h = height
         let width = max(screen_w / self.scale, 1)
@@ -1439,19 +1567,35 @@ impl MarchSight {
         // Where each ray met matter.
         label("march_surface")
         let sb = bands_of(width, height, self.surface_work)
-        let sp = begin_pass(mut self.drawn.place, keep: self.over_met || self.beside_met)
-        if eye_last_a {
-            for k in 0..band_count(sb, height) {
-                band(sp, k, sb, width, height)
-                draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a), vertices: 3)
+        if self.beside_met {
+            let sp = begin_pass2(mut self.drawn.place, mut self.which, keep: true)
+            if eye_last_a {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced_beside.bind(w: w, v: v, eye: self.state_a), vertices: 3)
+                }
+            } else {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced_beside.bind(w: w, v: v, eye: self.state_b), vertices: 3)
+                }
             }
+            sp.end()
         } else {
-            for k in 0..band_count(sb, height) {
-                band(sp, k, sb, width, height)
-                draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b), vertices: 3)
+            let sp = begin_pass(mut self.drawn.place, keep: self.over_met)
+            if eye_last_a {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_a), vertices: 3)
+                }
+            } else {
+                for k in 0..band_count(sb, height) {
+                    band(sp, k, sb, width, height)
+                    draw(sp, cover, surfaced.bind(w: w, v: v, eye: self.state_b), vertices: 3)
+                }
             }
+            sp.end()
         }
-        sp.end()
         }
         if sun_stage {
         // The rays toward the sun.
@@ -1488,11 +1632,19 @@ impl MarchSight {
             if self.tile_args.len() < slices {
                 self.tile_args = buffer(slices)
             }
+            let carry_rounds = rounds(SUN_STEPS - 96, steps)
             self.tiles.clear()
             copy_texture(from: self.sun_b.level(0), to: self.sun_a.level_mut(0))
             dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
             dispatch(tile_draws.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_args), over: slices)
-            for r in 0..sun_rounds {
+            for r in 0..carry_rounds {
+                if r == 2 || r == 6 {
+                    // Sync ping-pong buffers and compact active tiles so finished tiles are skipped.
+                    self.tiles.clear()
+                    copy_texture(from: self.sun_b.level(0), to: self.sun_a.level_mut(0))
+                    dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                    dispatch(tile_draws.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_args), over: slices)
+                }
                 if r % 2 == 0 {
                     let pass = begin_pass(mut self.sun_a, keep: true)
                     listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r + 1, steps)
@@ -1503,7 +1655,7 @@ impl MarchSight {
                     pass.end()
                 }
             }
-            sun_into_a = sun_rounds % 2 == 0
+            sun_into_a = carry_rounds % 2 == 0
         } else {
             if self.sun_on && self.sun_last_a {
                 // (Carried on from the first of the sun's two states: into the second, where the
@@ -1511,7 +1663,11 @@ impl MarchSight {
                 copy_texture(from: self.sun_a.level(0), to: self.sun_b.level_mut(0))
             }
             let pass = begin_pass(mut self.sun_a, keep: false)
-            banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, 0, steps, b, width, height)
+            if sun_again == 4 && self.two_suns {
+                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.sun_also, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, 0, steps, b, width, height)
+            } else {
+                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, 0, steps, b, width, height)
+            }
             pass.end()
             self.listed_after(eye: false, width: width, height: height, slices: slices, per: per)
             for r in 1..sun_rounds {
@@ -1551,8 +1707,13 @@ impl MarchSight {
         let mw = if D::ACTIVE { MEDIUM_STEPS * (MEDIUM_SUN_STEPS + 1) * std::derive::work(|p: vec3| medium.sample_at(p).density) } else { 0 }
         let lb = bands_of(width, height, lw + mw)
         borrow c = self.sky
+        let ms = if D::ACTIVE { med_sun_frame(medium.bound(), star.way) } else { MedSun { bound: vec4(0.0, 0.0, 0.0, 1.0), axis_a: vec4(1.0, 0.0, 0.0, 0.5), axis_c: vec4(0.0, 0.0, 1.0, 0.0) } }
         if D::ACTIVE {
             dispatch(sky_meaned.bind(spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, around: mut self.around), over: 1)
+            if self.med_sun.width() != MED_SUN_SIZE || self.med_sun.height() != MED_SUN_SIZE {
+                self.med_sun = writable_texture(width: MED_SUN_SIZE, height: MED_SUN_SIZE)
+            }
+            dispatch(med_sun_cast.bind(occ: occ, ms: ms, sun_way: star.way, out: mut self.med_sun), over: (MED_SUN_SIZE, MED_SUN_SIZE))
         }
         let pf = self.probed()
         let lp = begin_pass(mut self.drawn.colour, keep: false)
@@ -1561,12 +1722,12 @@ impl MarchSight {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_a, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         } else {
@@ -1574,12 +1735,12 @@ impl MarchSight {
                 band(lp, k, lb, width, height)
                 if self.stuff_given {
                     if self.two_suns {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: true, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: true, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                     }
                 } else {
-                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, look: look, medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, sun: self.sun_b, star: star, spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, stuff_a: self.stuff_a, stuff_b: self.stuff_b, stuff_c: self.stuff_c, which: self.which, given: false, also: self.sun_also, two: false, lights: self.lights.lights.items(), light_patches: self.lights.patches.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), probes: pf), vertices: 3)
                 }
             }
         }

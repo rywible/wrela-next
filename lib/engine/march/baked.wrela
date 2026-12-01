@@ -9,7 +9,7 @@
 
 use march::march::sun_seen
 use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, SPLIT, SUB}
-use matter::matter::Matter
+use matter::matter::{Matter, SCOPE}
 use matter::substance::Substance
 use std::cmp::Eq
 use std::collections::Vec
@@ -852,6 +852,11 @@ impl Surface for Baked {
         self.distance(p)
     }
 
+    /// `Baked` distances are 1-Lipschitz everywhere, so they need no 1 m scope clamp.
+    fn safe_distance(self, p: vec3, _most: f32, _inv_steep: f32) -> f32 {
+        self.distance(p)
+    }
+
     /// Its distance's slope over half a voxel of the level asked there.
     fn gradient(self, p: vec3) -> vec3 {
         let (want, _) = self.level_at(p)
@@ -933,7 +938,35 @@ pub struct Beside<M>: Copy + GpuData {
 
 impl<M: Field<Substance>> Surface for Beside<M> {
     fn distance(self, p: vec3) -> f32 {
-        min(self.stored.distance(p), self.moving.far(p))
+        let ds = self.stored.distance(p)
+        let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
+        if mb >= ds {
+            return ds
+        }
+        let dm = max(self.moving.field.safe_distance(p, ds, 1.0 / self.moving.steep), mb)
+        min(ds, dm)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, _inv_steep: f32) -> f32 {
+        let ds = self.stored.distance(p)
+        let lim = min(most, ds)
+        let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
+        if mb >= lim {
+            return ds
+        }
+        let dm = max(self.moving.field.safe_distance(p, lim, 1.0 / self.moving.steep), mb)
+        min(ds, dm)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
+        let ds = self.stored.distance(p)
+        let lim = min(most, ds)
+        let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
+        if mb >= lim {
+            return ds
+        }
+        let dm = max(self.moving.field.ray_step(p, d, lim, 1.0 / self.moving.steep, over), mb)
+        min(ds, dm)
     }
 
     fn bound(self) -> Bound {
@@ -948,8 +981,12 @@ impl<M: Field<Substance>> Surface for Beside<M> {
 impl<M: Field<Substance>> Field<Substance> for Beside<M> {
     fn channels(self, p: vec3) -> Substance {
         let ds = self.stored.distance(p)
-        let dm = self.moving.far(p)
-        if dm < ds { self.moving.made_of(p) } else { self.stored.channels(p) }
+        let mb = length(p - self.moving.held.xyz) - self.moving.held.w
+        if mb < ds && self.moving.far(p) < ds {
+            self.moving.made_of(p)
+        } else {
+            self.stored.channels(p)
+        }
     }
 }
 

@@ -5,7 +5,7 @@
 
 use matter::substance::{Substance, lambert}
 use std::derive::{Box3, Interval}
-use std::field::{Bound, Field, Material, Physical, Surface, box_distance, material_into}
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, material_into}
 use std::hash::{Hasher, StateHash}
 
 /// Surface sample of a `Height` field at horizontal coordinate `xz`.
@@ -32,8 +32,17 @@ pub trait Height: Copy {
     /// of the kind, as `HAS_OPAQUE`.
     const HAS_TRANSMISSIVE: bool = true
 
+    /// Whether any point of this heightfield emits light: false by default (seas, terrain).
+    const MAY_EMIT: bool = false
+
     /// Elevation, normal, and substance at world horizontal point `xz`.
     fn height_at(self, xz: vec2) -> HeightSample
+
+    /// Elevation `y` (m) alone at world horizontal point `xz`: used by `HeightField::distance` so
+    /// ray steps don't compute normals or surface substances when a cheaper form exists.
+    fn elevation(self, xz: vec2) -> f32 {
+        self.height_at(xz).y
+    }
 }
 
 /// Absent heightfield (zero runtime cost).
@@ -51,6 +60,10 @@ impl Height for NoHeight {
             sub: lambert(vec3(0.0)),
         }
     }
+
+    fn elevation(self, _xz: vec2) -> f32 {
+        -1.0e6
+    }
 }
 
 /// A height as a thing (`height_field`): its matter below its surface (`Height::height_at`) and
@@ -62,14 +75,14 @@ pub struct HeightField<H>: Copy + GpuData {
     pub lo: vec3,
     pub slope: f32,
     pub hi: vec3,
-    pub pad: f32,
+    inv_steep: f32,
     pub material: Material,
 }
 
 /// `h` over the region `lo` to `hi` (its matter from `lo.y` up to its surface, its surface under
 /// `hi.y`), as steep as `slope` at the most, made of `material`.
 pub fn height_field<H: Height + GpuData + StateHash>(h: H, lo: vec3, hi: vec3, slope: f32, material: Material) -> HeightField<H> {
-    HeightField { h, lo, slope, hi, pad: 0.0, material }
+    HeightField { h, lo, slope, hi, inv_steep: 1.0 / sqrt(1.0 + slope * slope), material }
 }
 
 impl<H: Height + GpuData + StateHash> StateHash for HeightField<H> {
@@ -83,8 +96,47 @@ impl<H: Height + GpuData + StateHash> StateHash for HeightField<H> {
 
 impl<H: Height + GpuData + StateHash> Surface for HeightField<H> {
     fn distance(self, p: vec3) -> f32 {
-        let above = (p.y - self.h.height_at(p.xz).y) / sqrt(1.0 + self.slope * self.slope)
-        max(above, box_distance(p, 0.5 * (self.lo + self.hi), 0.5 * (self.hi - self.lo)))
+        let bd = box_distance(p, 0.5 * (self.lo + self.hi), 0.5 * (self.hi - self.lo))
+        if bd > 0.0 {
+            return bd
+        }
+        let above = (p.y - self.h.elevation(p.xz)) * self.inv_steep
+        max(above, bd)
+    }
+
+    /// `HeightField` is 1-Lipschitz everywhere, so its exact distance needs no 1 m scope clamp.
+    fn safe_distance(self, p: vec3, _most: f32, _inv_steep: f32) -> f32 {
+        self.distance(p)
+    }
+
+    /// Directional safe step along unit ray `d`: along `d`, the heightfield can rise at most
+    /// `slope * |d.xz|` per metre while the ray rises `d.y`, so the ray cannot hit the surface
+    /// before `vert / (slope * |d.xz| - d.y)` (or at all if `d.y >= slope * |d.xz|`).
+    fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
+        let bd = box_distance(p, 0.5 * (self.lo + self.hi), 0.5 * (self.hi - self.lo))
+        if bd > 0.0 {
+            if p.y > self.hi.y {
+                if d.y >= 0.02 {
+                    return most
+                }
+                if d.y < -1.0e-5 {
+                    let t_top = (self.hi.y - p.y) / d.y
+                    return min(most, max(bd, t_top / over))
+                }
+            }
+            return bd
+        }
+        let vert = p.y - self.h.elevation(p.xz)
+        if vert <= 0.0 {
+            return max(vert * self.inv_steep, bd)
+        }
+        let iso = vert * self.inv_steep
+        let denom = self.slope * length(d.xz) - d.y
+        if denom <= 1.0e-4 {
+            let t_top = if d.y > 1.0e-5 { (self.hi.y - p.y) / d.y + 0.01 } else { most }
+            return min(most, max(iso, t_top / over))
+        }
+        min(most, max(iso, vert / (denom * over)))
     }
 
     fn bound(self) -> Bound {
@@ -111,5 +163,9 @@ impl<H: Height + GpuData + StateHash> Physical for HeightField<H> {
 impl<H: Height + GpuData + StateHash> Field<Substance> for HeightField<H> {
     fn channels(self, p: vec3) -> Substance {
         self.h.height_at(p.xz).sub
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FieldFacts::asserted(1.0, H::HAS_TRANSMISSIVE, H::MAY_EMIT, true, true, true)
     }
 }

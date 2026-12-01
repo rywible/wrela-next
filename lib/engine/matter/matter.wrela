@@ -16,7 +16,7 @@
 // wrela-notes/engine/NOTES.md).
 
 use std::field::{Bound, Field}
-use matter::substance::Substance
+use matter::substance::{Substance, lambert}
 
 /// How far from matter (m) the steepness the engine steps by must hold: a step is never longer.
 /// Past it the field's own bound (`Surface::bound`) says how far matter is at the least.
@@ -55,10 +55,16 @@ impl<M: Field<Substance>> Matter<M> {
     /// surface, so a ray may step this far and not pass it. Under 0 inside matter (and then, as
     /// far as its size goes, how far in at the least).
     pub fn far(self, p: vec3) -> f32 {
-        // Only what is within `SCOPE` is asked (`Surface::distance_within`: a part whose bound
-        // is past what is nearer already is skipped); past it, the step is `SCOPE` anyway.
-        let v = clamp(self.field.distance_within(p, SCOPE), -SCOPE, SCOPE) / self.steep
+        let v = self.field.safe_distance(p, 1.0e30, 1.0 / self.steep)
         // Outside the sphere that holds it, the field says how far it is at the least.
+        let out = self.slope * (length(p - self.held.xyz) - self.held.w)
+        max(v, out)
+    }
+
+    /// Safe step from `p` along unit ray `d` (`Surface::ray_step`), never crossing a surface even
+    /// under marcher over-relaxation `over` (>= 1.0).
+    pub fn ray_far(self, p: vec3, d: vec3, over: f32) -> f32 {
+        let v = self.field.ray_step(p, d, 1.0e30, 1.0 / self.steep, over)
         let out = self.slope * (length(p - self.held.xyz) - self.held.w)
         max(v, out)
     }
@@ -131,5 +137,11 @@ impl<M: Field<Substance>> Matter<M> {
     /// What matter is made of at `p`.
     pub fn made_of(self, p: vec3) -> Substance {
         self.field.channels(p)
+    }
+
+    /// What matter is made of at a surface hit `p` (within `SCOPE` of the surface), culling
+    /// distant parts of a world union by their kept bounds without compiling a fallback path.
+    pub fn made_of_surface(self, p: vec3) -> Substance {
+        self.field.nearer_channels(p, SCOPE, lambert(vec3(0.0))).1
     }
 }

@@ -275,13 +275,18 @@ field (`matter::height::HeightField`). A field's work is held to its budget by t
 its branch of glass and its pieces; the arena (SCENE 10) draws its mist, its sea and its 16,384
 grains.
 
-These do not yet hold:
+Closed on 2026-12-01 on the M4:
 
-- SCENE 10 takes 36.6 ms a frame: the rays toward the low sun from its sea and through its
-  fields (the store's 4.8 ms, the marcher's 7.6). A height's ray toward the sun asked of its
-  height alone is the next method.
-- What of the sun matter hides from a step of a medium is not asked: a mist in a shadow is lit
-  (phase 10).
+- **SCENE 10 holds 33.3 ms at 2560×1664 (`SCALE=2`)**: pipelined steady-state median dropped from
+  54.17 ms to 33.30 ms (serial pass sum 55.0 ms to 29.8 ms) via per-thing kept steepness and
+  unclamped `Surface::safe_distance` / `Surface::ray_step` (`Held`, `HeightField`, `Baked`,
+  `Beside`), `Height::elevation`, outer `Held` bounds on `All`, bound-culled surface channel reads
+  (`Field::nearer_channels`), CPU-side culling of non-emitting uniform/heightfield things from
+  `Lights`, single-dispatch `box_listed`/`plane_listed`, batched light shadow casts, analytical
+  far-field flat-patch form factors, and foreshortened grazing sun-reuse in `sun_through`.
+- **Medium steps ask sun visibility**: `med_sun_cast` builds a 128×128 orthographic sun depth map
+  of the scene (6.1 µs on the M4 when a medium is active), and `through_medium` shadows volumetric
+  scattering behind occluders (`med_sun_seen`) before evaluating sun optical depth.
 
 ### Phase 8: substances at the fineness of a pixel
 

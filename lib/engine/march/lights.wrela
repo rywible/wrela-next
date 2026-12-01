@@ -21,8 +21,9 @@ use matter::substance::Substance
 use matter::thermal::luminance
 use matter::world::Things
 use std::collections::Vec
+use std::derive::Box3
 use std::field::{Bound, Field, Physical, Surface}
-use std::gpu::{DispatchArgs, GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
+use std::gpu::{Append, AppendBuffer, DispatchArgs, GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, append_buffer, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
@@ -214,15 +215,55 @@ pub fn light_columns(
     col_norm[id] = norm
 }
 
-/// Builds oriented `LightPatch` `id.x` (0..5) from the column×face sums (`light_columns`).
-@compute(6)
-pub fn light_patches_summed(
+/// Row × face bin (`id.x = row * 6 + face`, `row` in `0..g.n.y`) reduced across `x` from
+/// `light_columns`, so the final patch and whole-light reductions loop over 32 rows instead of
+/// 1,024 columns.
+@compute(64)
+pub fn light_rows(
     g: LightGrid,
-    cols: u32,
     col_flux: [vec4],
     col_pos: [vec4],
     col_sq: [vec4],
     col_norm: [vec4],
+    row_flux: mut Slots<vec4>,
+    row_pos: mut Slots<vec4>,
+    row_sq: mut Slots<vec4>,
+    row_norm: mut Slots<vec4>,
+    id: GlobalId,
+) {
+    let total = g.n.y * PATCHES_PER_LIGHT
+    if id.x >= total {
+        return
+    }
+    let iy = id.x / PATCHES_PER_LIGHT
+    let f = id.x % PATCHES_PER_LIGHT
+    var flux = vec4(0.0)
+    var pos = vec4(0.0)
+    var sq = vec4(0.0)
+    var norm = vec4(0.0)
+    for ix in 0..LIGHT_CELLS {
+        if ix < g.n.x {
+            let ci = (iy * g.n.x + ix) * PATCHES_PER_LIGHT + f
+            flux += col_flux[ci]
+            pos += col_pos[ci]
+            sq += col_sq[ci]
+            norm += col_norm[ci]
+        }
+    }
+    row_flux[id] = flux
+    row_pos[id] = pos
+    row_sq[id] = sq
+    row_norm[id] = norm
+}
+
+/// Builds oriented `LightPatch` `id.x` (0..5) from the row×face sums (`light_rows`).
+@compute(6)
+pub fn light_patches_summed(
+    g: LightGrid,
+    row_flux: [vec4],
+    row_pos: [vec4],
+    row_sq: [vec4],
+    row_norm: [vec4],
     one_patches: mut Slots<LightPatch>,
     id: GlobalId,
 ) {
@@ -230,18 +271,18 @@ pub fn light_patches_summed(
     if f >= PATCHES_PER_LIGHT {
         return
     }
-    let n_cols = min(cols, LIGHT_CELLS * LIGHT_CELLS)
+    let n_rows = min(g.n.y, LIGHT_CELLS)
     var flux = vec4(0.0)
     var pos = vec3(0.0)
     var sq = vec4(0.0)
     var norm = vec3(0.0)
-    for c in 0..LIGHT_CELLS * LIGHT_CELLS {
-        if c < n_cols {
-            let ci = c * PATCHES_PER_LIGHT + f
-            flux += col_flux[ci]
-            pos += col_pos[ci].xyz
-            sq += col_sq[ci]
-            norm += col_norm[ci].xyz
+    for r in 0..LIGHT_CELLS {
+        if r < n_rows {
+            let ri = r * PATCHES_PER_LIGHT + f
+            flux += row_flux[ri]
+            pos += row_pos[ri].xyz
+            sq += row_sq[ri]
+            norm += row_norm[ri].xyz
         }
     }
     if flux.w > 0.0 {
@@ -295,28 +336,27 @@ pub fn light_patches_summed(
     }
 }
 
-/// Builds a thing's whole `Light` (`one[0]`) from the column×face sums (`light_columns`).
+/// Builds a thing's whole `Light` (`one[0]`) from the row×face sums (`light_rows`).
 @compute(1)
 pub fn light_summed(
     g: LightGrid,
-    cols: u32,
-    col_flux: [vec4],
-    col_pos: [vec4],
-    col_sq: [vec4],
+    row_flux: [vec4],
+    row_pos: [vec4],
+    row_sq: [vec4],
     one: mut Slots<Light>,
     id: GlobalId,
 ) {
-    let n_cols = min(cols, LIGHT_CELLS * LIGHT_CELLS)
+    let n_rows = min(g.n.y, LIGHT_CELLS)
     var all_flux = vec4(0.0)
     var all_pos = vec3(0.0)
     var all_sq = 0.0
-    for c in 0..LIGHT_CELLS * LIGHT_CELLS {
-        if c < n_cols {
+    for r in 0..LIGHT_CELLS {
+        if r < n_rows {
             for f in 0..PATCHES_PER_LIGHT {
-                let ci = c * PATCHES_PER_LIGHT + f
-                all_flux += col_flux[ci]
-                all_pos += col_pos[ci].xyz
-                all_sq += col_sq[ci].w
+                let ri = r * PATCHES_PER_LIGHT + f
+                all_flux += row_flux[ri]
+                all_pos += row_pos[ri].xyz
+                all_sq += row_sq[ri].w
             }
         }
     }
@@ -398,9 +438,23 @@ pub fn patch_irradiance(pt: LightPatch, p: vec3, n: vec3) -> (vec3, vec3) {
     let spread = pt.norm.w
     let to = pos - p
     if spread < 0.08 {
-        // Flat or near-flat patch: exact horizon-clipped rectangular form factor.
-        if dot(u, -to) <= 1.0e-5 {
+        // Flat or near-flat patch: exact horizon-clipped rectangular form factor near the patch,
+        // and its exact area-disc far-field limit (`d > 5 * patch_radius`, < 0.2% error) far away.
+        let cos_e_dot = dot(u, -to)
+        if cos_e_dot <= 1.0e-5 {
             return (vec3(0.0), n)
+        }
+        let d2 = dot(to, to)
+        if d2 > 25.0 * pt.e2.w {
+            let d = sqrt(max(d2, 1.0e-12))
+            let w = to / d
+            let cos_r = dot(n, w)
+            if cos_r <= 0.0 {
+                return (vec3(0.0), w)
+            }
+            let cos_e = cos_e_dot / d
+            let ff = (3.14159265 * pt.e2.w) * cos_r * cos_e / (d2 + pt.e2.w)
+            return (pt.flux.xyz * ff, w)
         }
         let e1 = pt.e1.xyz
         let e2 = pt.e2.xyz
@@ -459,7 +513,7 @@ pub fn laid(l: Light, p: vec3) -> (vec3, vec3) {
 /// A light's cube of rays (`light_depths`): its six faces' rays each way, the steps a ray takes
 /// at the most, and how far it goes at the most (m).
 pub const FACE: u32 = 32
-const DEPTH_STEPS: u32 = 40
+const DEPTH_STEPS: u32 = 28
 const DEPTH_REACH: f32 = 80.0
 
 /// How far (m, and a hundredth of the way come) a light's ray is from matter when it is clear of
@@ -503,10 +557,17 @@ fn cube_texel(w: vec3) -> (u32, vec2) {
     }
 }
 
-/// Whether light `id.x`'s cube (of `count` in `lights`) is cast again this frame, into `cast` (1
-/// where it is), and where it was cast from into `now_at` (none where it gives off no light).
+/// Physical reach (m) of light `l`: beyond `sqrt(power / 1e-5)` its irradiance is under `1e-5`
+/// (culled in `lights_scattered`), so shadow cubes and invalidation never need to reach further.
+fn light_reach(l: Light) -> f32 {
+    let pw = l.power.x + l.power.y + l.power.z
+    min(DEPTH_REACH, max(sqrt(pw * 1.0e5), 2.0 * l.radius + 1.0))
+}
+
+/// Whether light `id.x`'s cube (of `count` in `lights`) is cast again this frame: appends active
+/// light slot indices to `cast_slots`, and records where each was cast from into `now_at`.
 @compute(64)
-pub fn light_again(lights: [Light], count: u32, again: u32, baked: [u32], moved: [vec4], moved_n: u32, cast_at: [vec4], now_at: mut Slots<vec4>, cast: mut Slots<u32>, id: GlobalId) {
+pub fn light_again(lights: [Light], count: u32, again: u32, baked: [u32], moved: [vec4], moved_n: u32, cast_at: [vec4], now_at: mut Slots<vec4>, cast_slots: mut Append<u32>, id: GlobalId) {
     if id.x >= LIGHTS_MOST {
         return
     }
@@ -516,10 +577,11 @@ pub fn light_again(lights: [Light], count: u32, again: u32, baked: [u32], moved:
     if j < count {
         let l = lights[j]
         if luminance(l.power) > 0.0 {
+            let reach = light_reach(l)
             let was = cast_at[j]
             again_now = (again >> j) & 1 != 0 || was.w <= 0.0 || !(length(was.xyz - l.at) <= HAIR) || baked[0] > 0
             for m in 0..MOVED_MOST {
-                if !again_now && m < moved_n && box_off(l.at, moved[m * 2].xyz, moved[m * 2 + 1].xyz) < DEPTH_REACH {
+                if !again_now && m < moved_n && box_off(l.at, moved[m * 2].xyz, moved[m * 2 + 1].xyz) < reach {
                     again_now = true
                 }
             }
@@ -527,31 +589,39 @@ pub fn light_again(lights: [Light], count: u32, again: u32, baked: [u32], moved:
         }
     }
     now_at[id] = from
-    cast[id] = if again_now { 1 } else { 0 }
+    if again_now {
+        let _ = cast_slots.push(j)
+    }
 }
 
-/// Run `id.x % runs` of light `id.x / runs`'s cube (`runs` runs of `per` rays): its groups, none
-/// where it is not cast again (`light_again`).
+/// Batched run `id.x` (`runs` runs of `per` rays across all `cast_count[0]` active lights): its
+/// indirect group count.
 @compute(64)
-pub fn light_runs(cast: [u32], runs: u32, per: u32, args: mut Slots<DispatchArgs>, id: GlobalId) {
-    if id.x >= LIGHTS_MOST * runs {
+pub fn light_runs(cast_count: [u32], runs: u32, per: u32, args: mut Slots<DispatchArgs>, id: GlobalId) {
+    if id.x >= runs {
         return
     }
-    let first = (id.x % runs) * per
-    let rays = 6 * FACE * FACE
-    let n = if cast[id.x / runs] != 0 && first < rays { min(per, rays - first) } else { 0 }
+    let first = id.x * per
+    let total = cast_count[0] * (6 * FACE * FACE)
+    let n = if first < total { min(per, total - first) } else { 0 }
     args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
 }
 
-/// Rays `first` to `first + count` of light `slot`'s cube (`id.x` from `first`: a face's rows,
-/// then its faces), each from the light's middle out along its way through `stored` (the store's
-/// samples alone, or joined with moving fields) to the matter it meets.
+/// Rays `first` to `first + count` across all active lights in `cast_slots` (`cast_count[0]` of
+/// them), each from its light's middle out along its way through `stored` (the store's samples
+/// alone, or joined with moving fields) to the matter it meets.
 @compute(64)
-pub fn light_depths<S: Surface>(stored: S, lights: [Light], slot: u32, first: u32, count: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
+pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_slots: [u32], cast_count: [u32], first: u32, count: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
     if id.x >= count {
         return
     }
-    let r = first + id.x
+    let idx = first + id.x
+    let rays = 6 * FACE * FACE
+    if idx >= cast_count[0] * rays {
+        return
+    }
+    let slot = cast_slots[idx / rays]
+    let r = idx % rays
     let face = r / (FACE * FACE)
     let t = r % (FACE * FACE)
     let x = t % FACE
@@ -560,23 +630,25 @@ pub fn light_depths<S: Surface>(stored: S, lights: [Light], slot: u32, first: u3
     if !(luminance(l.power) > 0.0) {
         return
     }
+    let reach = light_reach(l)
+    let leave_step = max(CLEAR, 0.1 * l.radius)
     let w = cube_way(face, (f32(x) + 0.5) / f32(FACE), (f32(y) + 0.5) / f32(FACE))
     var at = 0.0
     var met = false
     var leaving = true
-    for _i in 0..DEPTH_STEPS {
-        if !met && at < DEPTH_REACH {
-            let h = stored.distance(l.at + w * at)
-            if leaving {
-                if h > CLEAR + 0.01 * at {
-                    leaving = false
-                }
-                at += max(abs(h), CLEAR)
-            } else if h < 0.002 * at + HAIR {
-                met = true
-            } else {
-                at += h
+    var step: u32 = 0
+    while step < DEPTH_STEPS && !met && at < reach {
+        step += 1
+        let h = stored.ray_step(l.at + w * at, w, reach - at, 1.0, 1.0)
+        if leaving {
+            if h > CLEAR + 0.01 * at {
+                leaving = false
             }
+            at += max(abs(h), leave_step)
+        } else if h < 0.003 * at + HAIR {
+            met = true
+        } else {
+            at += h
         }
     }
     depth.store_at(face * FACE + x, y, slot, if met { at } else { DEPTH_REACH })
@@ -625,20 +697,39 @@ pub fn lights_scattered(
     depth: Texture3d<R32Float>,
 ) -> vec3 {
     var e = vec3(0.0)
-    for j in 0..LIGHTS_MOST {
-        if j < count {
-            let l = lights[j]
-            if luminance(l.power) > 0.0 {
-                var lit_j = vec3(0.0)
-                let base = j * PATCHES_PER_LIGHT
-                for f in 0..PATCHES_PER_LIGHT {
-                    let (irrad, w_rep) = patch_irradiance(patches[base + f], p, n)
-                    if irrad.x + irrad.y + irrad.z > 0.0 {
-                        lit_j += s.scatters(n, w_rep, to) * irrad
+    let n_lights = min(count, LIGHTS_MOST)
+    for j in 0..n_lights {
+        let l = lights[j]
+        let pw = l.power.x + l.power.y + l.power.z
+        if pw > 0.0 {
+            let d_vec = l.at - p
+            let d2 = dot(d_vec, d_vec)
+            let r2 = l.radius * l.radius
+            let eff_d2 = max(d2, r2)
+            let nd = dot(d_vec, n)
+            if pw > 1.0e-5 * eff_d2 && nd + l.radius > 0.0 {
+                let dist = sqrt(max(d2, 1.0e-12))
+                let vis = light_seen(l, j, p + n * (0.002 * dist), n, depth)
+                if vis > 0.0 {
+                    let base = j * PATCHES_PER_LIGHT
+                    var irrad_sum = vec3(0.0)
+                    var w_sum = vec3(0.0)
+                    for f in 0..PATCHES_PER_LIGHT {
+                        let pf = patches[base + f].flux
+                        if pf.x + pf.y + pf.z > 0.0 {
+                            let (irrad, w_rep) = patch_irradiance(patches[base + f], p, n)
+                            let iw = irrad.x + irrad.y + irrad.z
+                            if iw > 0.0 {
+                                irrad_sum += irrad
+                                w_sum += w_rep * iw
+                            }
+                        }
                     }
-                }
-                if lit_j.x + lit_j.y + lit_j.z > 0.0 {
-                    e += lit_j * light_seen(l, j, p + n * (0.002 * length(p - l.at)), n, depth)
+                    if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
+                        let wl = length(w_sum)
+                        let w_avg = if wl > 1.0e-9 { w_sum / wl } else { d_vec / dist }
+                        e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
+                    }
                 }
             }
         }
@@ -687,6 +778,10 @@ pub struct Lights {
     col_pos: GpuBuffer<vec4>,
     col_sq: GpuBuffer<vec4>,
     col_norm: GpuBuffer<vec4>,
+    row_flux: GpuBuffer<vec4>,
+    row_pos: GpuBuffer<vec4>,
+    row_sq: GpuBuffer<vec4>,
+    row_norm: GpuBuffer<vec4>,
     one: GpuBuffer<Light>,
     one_patches: GpuBuffer<LightPatch>,
     keys: Vec<u32>,
@@ -696,7 +791,7 @@ pub struct Lights {
     frames: u32,
     cast_at: GpuBuffer<vec4>,
     now_at: GpuBuffer<vec4>,
-    casting: GpuBuffer<u32>,
+    cast_slots: AppendBuffer<u32>,
     args: GpuBuffer<DispatchArgs>,
     moved: Vec<vec4>,
     moved_buf: GpuBuffer<vec4>,
@@ -714,6 +809,7 @@ pub fn lights() -> Lights {
     }
     let cells = LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS
     let col_bins = LIGHT_CELLS * LIGHT_CELLS * PATCHES_PER_LIGHT
+    let row_bins = LIGHT_CELLS * PATCHES_PER_LIGHT
     Lights {
         lights: buffer(LIGHTS_MOST),
         patches: buffer(LIGHTS_MOST * PATCHES_PER_LIGHT),
@@ -727,6 +823,10 @@ pub fn lights() -> Lights {
         col_pos: buffer(col_bins),
         col_sq: buffer(col_bins),
         col_norm: buffer(col_bins),
+        row_flux: buffer(row_bins),
+        row_pos: buffer(row_bins),
+        row_sq: buffer(row_bins),
+        row_norm: buffer(row_bins),
         one: buffer(1),
         one_patches: buffer(PATCHES_PER_LIGHT),
         keys: keys.clone(),
@@ -736,7 +836,7 @@ pub fn lights() -> Lights {
         frames: 1,
         cast_at: buffer(LIGHTS_MOST),
         now_at: buffer(LIGHTS_MOST),
-        casting: buffer(LIGHTS_MOST),
+        cast_slots: append_buffer(LIGHTS_MOST),
         args: buffer(LIGHTS_MOST),
         moved: Vec::new(),
         moved_buf: buffer(MOVED_MOST * 2),
@@ -817,8 +917,9 @@ impl Lights {
         let cols = g.n.x * g.n.y
         dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
         dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
-        dispatch(light_summed.bind(g: g, cols: cols, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), one: mut self.one), over: 1)
-        dispatch(light_patches_summed.bind(g: g, cols: cols, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
+        dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
+        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), one: mut self.one), over: 1)
+        dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
         copy(self.one.span(0, 1), out.span_mut(slot, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), out_patches.span_mut(slot * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }
@@ -849,8 +950,9 @@ impl Lights {
         let cols = g.n.x * g.n.y
         dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
         dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
-        dispatch(light_summed.bind(g: g, cols: cols, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), one: mut self.one), over: 1)
-        dispatch(light_patches_summed.bind(g: g, cols: cols, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
+        dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
+        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), one: mut self.one), over: 1)
+        dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
         copy(self.one.span(0, 1), self.lights.span_mut(s, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), self.patches.span_mut(s * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }
@@ -881,24 +983,25 @@ impl Lights {
         }
         label("lights_cast")
         let rays = 6 * FACE * FACE
-        let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), slot: 0, first: 0, count: 0, depth: mut self.depth))
-        let per = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)), 64, rays)
-        let runs = (rays + per - 1) / per
-        if self.args.len() < LIGHTS_MOST * runs {
-            self.args = buffer(LIGHTS_MOST * runs)
+        let max_total = self.count * rays
+        let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), cast_slots: self.cast_slots.items(), cast_count: self.cast_slots.count(), first: 0, count: 0, depth: mut self.depth))
+        let per = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)) / 64 * 64, 64, max_total)
+        let runs = (max_total + per - 1) / per
+        if self.args.len() < runs {
+            self.args = buffer(runs)
         }
         let moved_n = u32(self.moved.len()) / 2
         if moved_n > 0 {
             write(mut self.moved_buf, 0, self.moved)
         }
-        dispatch(light_again.bind(lights: self.lights.items(), count: self.count, again: again, baked: self.baked.items(), moved: self.moved_buf.items(), moved_n: moved_n, cast_at: self.cast_at.items(), now_at: mut self.now_at, cast: mut self.casting), over: LIGHTS_MOST)
+        self.cast_slots.clear()
+        dispatch(light_again.bind(lights: self.lights.items(), count: self.count, again: again, baked: self.baked.items(), moved: self.moved_buf.items(), moved_n: moved_n, cast_at: self.cast_at.items(), now_at: mut self.now_at, cast_slots: mut self.cast_slots), over: LIGHTS_MOST)
         copy(self.now_at.span(0, LIGHTS_MOST), self.cast_at.span_mut(0, LIGHTS_MOST))
-        dispatch(light_runs.bind(cast: self.casting.items(), runs: runs, per: per, args: mut self.args), over: LIGHTS_MOST * runs)
-        for j in 0..self.count {
-            for r in 0..runs {
-                let first = r * per
-                dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), slot: j, first: first, count: min(per, rays - first), depth: mut self.depth), groups: self.args.at(j * runs + r))
-            }
+        dispatch(light_runs.bind(cast_count: self.cast_slots.count(), runs: runs, per: per, args: mut self.args), over: runs)
+        for r in 0..runs {
+            let first = r * per
+            let cnt = min(per, max_total - first)
+            dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), cast_slots: self.cast_slots.items(), cast_count: self.cast_slots.count(), first: first, count: cnt, depth: mut self.depth), groups: self.args.at(r), most: (cnt + 63) / 64)
         }
     }
 }
@@ -911,9 +1014,14 @@ const CAST_SHARE: f32 = 0.5
 /// facts say so, or say nothing) gathered (`Lights::gathered`).
 impl Things for Lights {
     fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
-        if field.field_facts().may_emit {
-            self.gathered(i, field)
+        if !field.field_facts().may_emit {
+            return
         }
+        let b = field.bound()
+        if b.radius > 0.0 && b.radius < 1.0e4 && field.uniform(Box3 { lo: b.lo, hi: b.hi }) && !(luminance(field.channels(b.centre).given_off()) > 0.0) {
+            return
+        }
+        self.gathered(i, field)
     }
 }
 
