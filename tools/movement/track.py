@@ -894,7 +894,9 @@ def play(sim, agent, norm, clips, most_frames=None, record=False, push=None):
         dist = torch.zeros(sim.n, device=sim.dev)
         past = torch.zeros(sim.n, device=sim.dev)
         worst = torch.zeros(sim.n, device=sim.dev)
-        joints = [sim.qpos[:k, 7:].half().clone()]
+        # Each frame's joints kept in the host's memory: a whole clip's (100STYLE's to 141 s) for
+        # 4,096 worlds on the GPU, stacked, was more than an L4 holds (`p1`, 2026-11-30).
+        joints = [sim.qpos[:k, 7:].half().cpu()]
         count = torch.zeros(sim.n, device=sim.dev)
         steps = int(sim.lengths[c[:k]].max().item()) - 2
         if most_frames:
@@ -922,7 +924,7 @@ def play(sim, agent, norm, clips, most_frames=None, record=False, push=None):
             dist += ex * m
             past += range_excess(sim) * m
             worst = torch.maximum(worst, range_worst(sim) * m)
-            joints.append(sim.qpos[:k, 7:].half().clone())
+            joints.append(sim.qpos[:k, 7:].half().cpu())
             count += m
             if record:
                 frames.append(sim.qpos[:k].float().cpu().clone())
@@ -937,7 +939,8 @@ def play(sim, agent, norm, clips, most_frames=None, record=False, push=None):
                      "ringing": ringing(joints[:min(int(fell_at[j]), joints.shape[0]), j].float(), sim.rate),
                      "excess_speed": excess_speed(joints[:min(int(fell_at[j]), joints.shape[0]), j].float(),
                                                   sim.ref_q[int(sim.starts[batch[j]]):int(sim.starts[batch[j]]) +
-                                                            min(int(fell_at[j]), joints.shape[0]), 7:].float(), sim.rate)}
+                                                            min(int(fell_at[j]), joints.shape[0]), 7:].float().cpu(),
+                                                  sim.rate)}
             if record:
                 n = min(int(fell_at[j]), len(frames))
                 entry["qpos"] = torch.stack([f[j] for f in frames[:n]]).float().numpy()
@@ -1157,7 +1160,10 @@ def filtered(sim, agent, norm, head, push=None):
     qpos, up to a fall): the filtered capture (`WFLT`: a u32 length and a JSON head of each clip's
     name, set, whether it was followed and its frames; then zlib of the float32 qpos, clip after
     clip)."""
-    results = play(sim, agent, norm, list(range(sim.starts.shape[0])), record=True, push=push)
+    # The longest clips first, so each batch's clips end near together (a batch plays as long as
+    # its longest clip).
+    order = sorted(range(sim.starts.shape[0]), key=lambda c: -int(sim.lengths[c]))
+    results = play(sim, agent, norm, order, record=True, push=push)
     clips, chunks = [], []
     for r in results:
         clips.append({"name": head["names"][r["clip"]], "set": (head.get("sets") or ["training"] * 99999)[r["clip"]],
