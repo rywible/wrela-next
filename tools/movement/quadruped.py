@@ -285,8 +285,8 @@ class BodySim:
             self.applied.copy_(self.act_state)
             v_mus = self.act_gear * self.qvel[:, self.jnt_vadr]
             f_mus = self.act_force.abs()
-            # Mechanical shortening/lengthening work + Hill/Umberger activation/isometric maintenance heat.
-            power = (f_mus * v_mus.abs()).sum(-1) + 0.05 * f_mus.sum(-1)
+            # Mechanical shortening/lengthening work (W) + isometric maintenance heat scaled by lever arm (N*m).
+            power = (f_mus * v_mus.abs()).sum(-1) + 0.05 * (f_mus * self.act_gear.abs()).sum(-1)
             return power
         if self.activation_ms > 0.0:
             k = 1.0 - math.exp(-1000.0 / (self.rate * self.activation_ms))
@@ -458,9 +458,9 @@ def main():
     p.add_argument("--substeps", type=int, default=0)
     p.add_argument("--hidden", default="512,256")
     p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--target-kl", type=float, default=0.002)
+    p.add_argument("--target-kl", type=float, default=0.008)
     p.add_argument("--max-froude", type=float, default=2.6)
-    p.add_argument("--cot-weight", type=float, default=0.004, help="energy-per-metre cost weight")
+    p.add_argument("--cot-weight", type=float, default=0.04, help="energy-per-metre multiplicative cost weight")
     p.add_argument("--rate-weight", type=float, default=0.5)
     p.add_argument("--range-weight", type=float, default=5.0)
     p.add_argument("--episode", type=int, default=300)
@@ -581,10 +581,10 @@ def main():
                         r_post = 0.4 * torch.exp(-3.0 * h_err) + 0.3 * r_up + 0.3 * r_face
                         # 3. Energy per metre / metabolic power normalized by body weight * characteristic speed.
                         p_norm = power / max(sim.total_mass * 9.81 * math.sqrt(9.81 * sim.leg_len), 1.0)
-                        # 4. Smoothness & joint range limits.
+                        # 4. Multiplicative energy efficiency & smoothness (never clamps gradient to 0!).
                         da = act_c - sim.last_act
                         r_smooth = a.rate_weight * (da * da).mean(-1)
-                        r_tot = (0.70 * r_vel + 0.30 * r_post - a.cot_weight * p_norm * 50.0 - r_smooth).clamp(min=0.0)
+                        r_tot = (0.70 * r_vel + 0.30 * r_post) * torch.exp(-a.cot_weight * p_norm * 5.0 - r_smooth)
                         if a.range_weight > 0.0 and sim.balls:
                             r_tot = r_tot * torch.exp(-a.range_weight * track.range_excess(sim))
                         sim.last_act = act_c

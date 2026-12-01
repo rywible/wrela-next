@@ -819,7 +819,7 @@ def ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, target_kl, bounds=0
             opt.step()
             with torch.no_grad():
                 agent.log_std.clamp_(min=LEAST_LOG_STD)
-                kls.append(float(((ratio - 1.0) - log_ratio).mean()) / max(n_act, 1))
+                kls.append(float(((ratio - 1.0) - log_ratio).mean()))
                 clips.append(float(((ratio - 1.0).abs() > 0.2).float().mean()))
                 vls.append(float(vl))
         epochs += 1
@@ -1357,7 +1357,7 @@ def main():
     p.add_argument("--log-std-end", type=float, default=-2.5,
                    help="final action log_std reached at 80%% of training steps")
     p.add_argument("--learn-std", action="store_true", help="learn action log_std instead of scheduling it")
-    p.add_argument("--target-kl", type=float, default=0.0003,
+    p.add_argument("--target-kl", type=float, default=0.008,
                    help="target mean per-dimension KL per PPO update (adaptive LR); 0 disables. 0.0003 is "
                         "0.019 over the human's 62 actions; 0.002 (until 2026-11-28) was 0.12, held the rate "
                         "at its cap, clipped 55%% of the samples and stalled the whole import's tracker (f2: "
@@ -1452,7 +1452,12 @@ def main():
         hidden = [int(x) for x in a.hidden.split(",")]
         log_std_arg = None if a.learn_std else a.log_std
         agent = make_agent(n_obs, n_act, hidden, log_std_arg, arch=a.arch).to(dev)
-        opt = torch.optim.Adam(agent.parameters(), lr=a.lr)
+        actor_params = list(agent.pi.parameters()) + [agent.log_std]
+        critic_params = list(agent.v.parameters())
+        opt = torch.optim.Adam([
+            {"params": actor_params, "lr": a.lr},
+            {"params": critic_params, "lr": a.lr},
+        ])
         norm = Normal(n_obs, dev)
         vnorm = ValNorm(dev)
         print(f"net: n_obs={n_obs}, n_act={n_act}, hidden={hidden}, log_std={'learned' if a.learn_std else a.log_std}", flush=True)
@@ -1612,6 +1617,11 @@ def main():
                 with torch.no_grad():
                     nxt = torch.cat([obs_buf[1:], norm(observe(sim))[None]], 0).reshape(H * N, -1)
                 smooth = (nxt, (1.0 - done_buf).reshape(-1), a.smooth_time, a.smooth_place, a.smooth_noise)
+            # Gentle 10-update actor LR ramp after critic warmup so freshly-initialized Adam
+            # moments on a pre-trained policy (`--init`) never trigger a step-1 sign-gradient shock.
+            if a.critic_warmup > 0 and a.critic_warmup <= step < a.critic_warmup + 10:
+                frac = float(step - a.critic_warmup + 1) / 10.0
+                opt.param_groups[0]["lr"] = a.lr * (0.05 + 0.95 * frac)
             kl, clipped, vloss, epochs = ppo(agent, opt, b_obs, b_act, b_logp, b_adv, b_ret, gen, a.target_kl,
                                              a.bounds, vnorm=vnorm, smooth=smooth, critic_only=(step < a.critic_warmup))
             skipped += kl[1]
@@ -1632,7 +1642,8 @@ def main():
             # update come back with half the rate of learning.
             if step <= a.critic_warmup:
                 if step == a.critic_warmup:
-                    guard.rebase()
+                    guard.rewards = [ep_r / H]
+                    guard.best = ep_r / H
                     guard.keep(step, agent, opt, norm, vnorm)
             else:
                 guard.add(ep_r / H)

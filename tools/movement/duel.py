@@ -807,7 +807,7 @@ def main():
     p.add_argument("--style", type=float, default=0.45)
     p.add_argument("--episode", type=int, default=300)
     p.add_argument("--eval-every", type=int, default=200)
-    p.add_argument("--target-kl", type=float, default=0.002)
+    p.add_argument("--target-kl", type=float, default=0.008)
     p.add_argument("--test-frames", type=int, default=600)
     p.add_argument("--fall", type=float, default=0.6)
     p.add_argument("--activation-ms", type=float, default=30.0)
