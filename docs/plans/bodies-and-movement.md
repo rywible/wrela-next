@@ -444,6 +444,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `s2` (L4): one net (1024,512,256) taught by w2, k3 (karate) and l1 (100STYLE and ACCAD) on the whole import, DAgger, 800 steps, done | 3.09 |
 | 2026-12-01 | `p4-run-v2` (L4): phase 4 ACCAD runs probe: split-clamp unclamped velocity feed-forward + 1.2mm floor margin + fail-point RSI + perturb 0.04 from s2.pt, 1000 updates, done | 3.79 |
 | 2026-12-01 | `p4-bench-v2` (L4): phase 4 benchmark probe: split-clamp + 1.2mm margin + rate-weight 8 + smooth 25/15 + fail-point RSI + perturb 0.08 from s2.pt, 800 updates, done | 3.63 |
+| 2026-12-01 | `p4-loco-v3` (L4): phase 4 sim-new5 locomotion specialist (923 clips 100STYLE+ACCAD, split-clamp push-off, 1.2mm margin) from s2.pt with critic-warmup 40, fail-point RSI, perturb 0.05, 1500 updates, done | 6.16 |
 
 #### A new machine
 

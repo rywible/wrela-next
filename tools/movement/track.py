@@ -1496,8 +1496,19 @@ def main():
                 teachers.append(t)
                 norms.append(nk)
             norm.load(widened_norm(load_weights(a.teacher.split(",")[0], dev)["norm"], n_obs), dev)
-            given = dict(x.split("=") for x in a.teacher_for.split(",") if x)
-            pick = torch.tensor([int(given.get(n.split("/")[0], 0)) for n in head["names"]], device=dev,
+            given = [x.split("=", 1) for x in a.teacher_for.split(",") if x]
+            def pick_teacher(name):
+                src = name.split("/")[0]
+                chosen = 0
+                for pat, idx in given:
+                    if ":" in pat:
+                        s, sub = pat.split(":", 1)
+                        if src == s and sub in name:
+                            chosen = int(idx)
+                    elif src == pat:
+                        chosen = int(idx)
+                return chosen
+            pick = torch.tensor([pick_teacher(n) for n in head["names"]], device=dev,
                                 dtype=torch.long)
             ns = sum(p.numel() for p in agent.pi.parameters())
             nt = sum(p.numel() for p in teachers[0].pi.parameters())
@@ -1619,14 +1630,19 @@ def main():
             # A collapse (on 2026-11-26 three runs on the human fell from a reward of 0.77 to 0.42
             # in 30 updates at update 990, with no world blown up): the weights of the last good
             # update come back with half the rate of learning.
-            guard.add(ep_r / H)
-            if guard.collapsed():
-                print(f"update {step}: collapse (reward {guard.recent():.3f} against {guard.best:.3f}): "
-                      f"back to update {guard.good['step']}, rate of learning halved", flush=True)
-                guard.restore(agent, opt, norm, vnorm)
-                step = guard.good["step"]
-            elif step % 25 == 0:
-                guard.keep(step, agent, opt, norm, vnorm)
+            if step <= a.critic_warmup:
+                if step == a.critic_warmup:
+                    guard.rebase()
+                    guard.keep(step, agent, opt, norm, vnorm)
+            else:
+                guard.add(ep_r / H)
+                if guard.collapsed():
+                    print(f"update {step}: collapse (reward {guard.recent():.3f} against {guard.best:.3f}): "
+                          f"back to update {guard.good['step']}, rate of learning halved", flush=True)
+                    guard.restore(agent, opt, norm, vnorm)
+                    step = guard.good["step"]
+                elif step % 25 == 0:
+                    guard.keep(step, agent, opt, norm, vnorm)
             if a.eval_every and step % a.eval_every == 0:
                 last_eval = evaluate(sim, agent, norm)
                 print(f"evaluate at {step}: {json.dumps(last_eval)}", flush=True)
