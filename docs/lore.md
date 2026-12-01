@@ -208,11 +208,32 @@ duel. Level does not.
   "wider", "again", "on the ground".
 - **The parry.** One word, at the correct moment, added to the spell of another caster.
 
+### Two inputs, one duel
+
+The game supports a controller and a keyboard with a mouse. The input must not decide a duel.
+The skills of a duel are to read, to choose a word and to time it. These do not depend on the
+device. Design and tune on a controller first: it is the harder case, and the owner plays with
+one.
+
+- **Lock on in a duel.** A duel is one caster against one, so when it starts each caster locks
+  on to the other. A spell goes to the target or to a place that the sentence names relative to
+  it ("on the ground before them", "above"), not to a cursor. Precision comes from words, not from
+  aim.
+- **The same wheel.** Eight directions for each flick, on each input.
+- **The same timing.** Set the window of the parry from what a stick does with comfort. A mouse
+  that is a few milliseconds faster does not decide it.
+- **The same limits.** Each input has the same number of grimoire slots and wheel sets: the
+  number that fits with comfort on a controller.
+- **Measure it.** Record the arena's win rates by input (section 15). If one input wins more,
+  find the part of the duel that causes it and change that part. Do not add a handicap.
+
 ### The wheel
 
-- Hold a trigger. The right stick becomes a wheel of eight words.
-- Flick the stick to say a word. Flick again for the next word. Release the trigger to cast.
-- The left stick still moves the caster. While the trigger is held, the camera holds its aim.
+- Hold the speak control (a trigger, or a key or mouse button). The right stick or the mouse
+  becomes a wheel of eight words.
+- Flick to say a word. Flick again for the next word. Release the speak control to cast.
+- The left stick or the keys still move the caster. While the speak control is held, the camera
+  holds its aim.
 - The wheel changes with each word. After a word, it shows only the words that can follow it in
   the grammar. The grammar never guesses. It only prevents a sentence that cannot parse.
 - A word, when it is in a slot, stays in that slot. The memory of the hand needs slots that do
@@ -238,9 +259,12 @@ shape their trees to hide what they mean: two branches that start the same and e
 
 ### The glyph
 
-Each word has a glyph, and its shape comes from the seed. A caster can trace a glyph with the
-stick. Tracing is slower than a flick, but it can say any word that the caster knows. The traced
-glyph snaps to the true glyph. A caster who sees a glyph cut in a ruin can learn to trace it.
+Each word has a glyph. A glyph is a short sequence of strokes, each in one of eight directions
+(for example up, down-right, left), and the seed gives the sequence. A caster traces a glyph with
+the stick or the mouse. A stick does a sequence of strokes as well as a mouse does, so tracing is
+a skill of memory and rhythm, not of drawing. Tracing is slower than a flick, but it can say any
+word that the caster knows. The glyph that shows is the true glyph, not the caster's stroke. A
+caster who sees a glyph cut in a ruin can learn to trace it.
 
 ## 7. The parry
 
@@ -449,6 +473,10 @@ Change each judgement by eye into a number (AGENTS.md).
 - **A dominant combination.** Measure whether one sentence wins most duels among agents.
 - **Reading in time.** Measure how often a player reads a spell that comes and answers it in its
   window.
+- **Input parity.** Measure the arena's win rates by input among casters of equal rating. The
+  target is near half for each. If the measure shows a gap that design cannot close, the arena
+  can let a caster choose to meet only casters with the same input. Do not build that before the
+  measure asks for it.
 - **The spectator's view.** Measure whether the point of contact is in the frame, in focus and
   readable at the moment of a parry.
 - **The verification funnel.** Measure how many players reach the age check and stop. Test the
