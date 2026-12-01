@@ -360,6 +360,8 @@ enum Kind {
     /// Its shader needs device features this device hasn't (the manifest's `requires`): the
     /// checker refuses a command that records it.
     Unavailable,
+    /// A conditional (tier-1) pipeline deferred until its first dispatch or draw.
+    Pending,
 }
 
 /// The names of the passes the program named none: on the screen, and into textures.
@@ -1333,24 +1335,33 @@ impl Gpu {
         self.spare.retain(|_, (_, prepared)| *prepared);
         let mut kept = Vec::new();
         let mut missing = Vec::new();
+        let builder = self.builder();
         for (p, source) in manifest.pipelines.iter().zip(shaders) {
             let key = pipeline_key(p, source);
             let have = old.remove(&key).or_else(|| self.spare.remove(&key).map(|s| s.0));
             if have.is_none() {
-                missing.push((p, source.as_slice()));
+                if !self.report && p.conditional {
+                    kept.push(Some(builder.stub(p)));
+                } else {
+                    missing.push((p, source.as_slice()));
+                    kept.push(None);
+                }
+            } else {
+                kept.push(have);
             }
-            kept.push(have);
             self.pipeline_keys.push(key);
         }
         let began = std::time::Instant::now();
-        let mut built = self.builder().build_many(&missing)?.into_iter();
+        let mut built = builder.build_many(&missing)?.into_iter();
         self.build_ms += began.elapsed().as_secs_f64() * 1000.0;
         for have in kept {
             self.pipelines
                 .push(have.unwrap_or_else(|| built.next().expect("one built for each missing")));
         }
         for (key, pipeline) in old {
-            self.spare.entry(key).or_insert((pipeline, false));
+            if !matches!(pipeline.kind, Kind::Pending) {
+                self.spare.entry(key).or_insert((pipeline, false));
+            }
         }
         self.bind_groups = vec![HashMap::new(); manifest.pipelines.len()];
         // Built for the screen as it is (a build taken while it's HDR draws it HDR).
@@ -1536,6 +1547,34 @@ impl Builder {
             }
         });
         results.into_iter().map(|r| r.expect("every job ran")).collect()
+    }
+
+    /// Builds metadata and bind group layout for a deferred tier-1 pipeline without compiling its
+    /// shader until first use.
+    fn stub(&self, p: &wrela_abi::manifest::Pipeline) -> Pipeline {
+        let layout = self.device.create_bind_group_layout(&layout_entries(p));
+        Pipeline {
+            name: p.name.as_str().into(),
+            kind: Kind::Pending,
+            layout,
+            uniform: p.uniform.as_ref().map(|u| (u.binding, u.size)),
+            bindings: p.bindings.clone(),
+            debug_flag: p.debug_flag,
+            sizes: p.sizes.clone(),
+            bound: crate::step::Bound::of(p),
+            screen_depths: match &p.stage {
+                Stage::Render { targets, .. } => {
+                    targets.iter().filter(|t| t.screen).map(|t| t.depth).collect()
+                }
+                Stage::Compute { .. } => Vec::new(),
+            },
+            per_group: match &p.stage {
+                Stage::Compute { workgroup_size, .. } => {
+                    workgroup_size.iter().map(|&n| u64::from(n)).product()
+                }
+                Stage::Render { .. } => 1,
+            },
+        }
     }
 
     fn build(&self, p: &wrela_abi::manifest::Pipeline, source: &[u8]) -> Result<Pipeline> {
@@ -1815,6 +1854,31 @@ impl Gpu {
     /// The screen's format: what it is, or is made in once there's one.
     fn screen_format(&self) -> TextureFormat {
         self.screen_format
+    }
+
+    /// Compiles a deferred conditional pipeline on its first dispatch or draw.
+    fn ensure_pipeline(&mut self, pipeline: u32) -> Result<()> {
+        let i = pipeline as usize;
+        if !matches!(self.pipelines[i].kind, Kind::Pending) {
+            return Ok(());
+        }
+        let began = std::time::Instant::now();
+        let mut built = self.builder().build(&self.manifest.pipelines[i], &self.shaders[i])?;
+        self.build_ms += began.elapsed().as_secs_f64() * 1000.0;
+        let depths = built.screen_depths.clone();
+        for depth in depths {
+            let targets = (vec![self.screen_format], depth.then_some(TextureFormat::Depth32Float));
+            render_variant(&self.device, &built.name, &built.layout, &mut built.kind, targets)
+                .map_err(|e| {
+                    Error::Gpu(format!(
+                        "`{}` for the {:?} screen: {e}",
+                        built.name, self.screen_format
+                    ))
+                })?;
+        }
+        self.pipelines[i] = built;
+        self.bind_groups[i].clear();
+        Ok(())
     }
 
     /// Every render pipeline that draws the screen, built for the screen's format: those of a
@@ -2740,6 +2804,7 @@ impl Gpu {
         bindings: &[Binding],
         uniforms: &[u8],
     ) -> Result<()> {
+        self.ensure_pipeline(pipeline)?;
         self.label_fresh = false;
         // Weighed before anything is recorded: a dispatch that could hold the GPU too long never
         // reaches it (`crate::step`).
@@ -3170,6 +3235,11 @@ impl Gpu {
         first: bool,
         alone: bool,
     ) -> Result<()> {
+        for item in &items {
+            if let PassItem::Draw(d) = item {
+                self.ensure_pipeline(d.pipeline)?;
+            }
+        }
         // Everything that can flush happens before anything is recorded for this pass.
         let total = items
             .iter()

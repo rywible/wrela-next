@@ -85,6 +85,7 @@ degrees, the late run by `LATE_ROOM` frames.
 Exit status: 0 when every step holds; 1 when one does not; 2 for a usage error.
 """
 
+import concurrent.futures
 import json
 import os
 import re
@@ -204,6 +205,26 @@ def build(out, settings):
     p = run(cmd)
     errs = [l for l in p.stdout.splitlines() if l.startswith("error")]
     return p.returncode == 0 and not errs, (errs[0] if errs else p.stdout.strip().splitlines()[-1] if p.stdout.strip() else "")
+
+
+def prefetch_builds(items):
+    """Yields `(item, out, ok, note)` while building the next item on a background CPU thread
+    during the current item's GPU run (respecting one GPU job and one Rust build at a time)."""
+    if not items:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        it = iter(items)
+        first = next(it)
+        cur_item, cur_out, cur_settings = first
+        fut = pool.submit(build, cur_out, cur_settings)
+        for nxt in it:
+            ok, note = fut.result()
+            nxt_item, nxt_out, nxt_settings = nxt
+            fut = pool.submit(build, nxt_out, nxt_settings)
+            yield cur_item, cur_out, ok, note
+            cur_item, cur_out = nxt_item, nxt_out
+        ok, note = fut.result()
+        yield cur_item, cur_out, ok, note
 
 
 def step_layers(res, opts):
@@ -357,10 +378,13 @@ def step_kinds(res, opts):
 
 
 def step_still(res, opts):
-    for scene, view in STILL:
+    jobs = [
+        ((scene, view), os.path.join(SCRATCH, f"still_{scene}_{view}"),
+         {"SCENE": scene, "VIEW": view, "JUDGE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1})
+        for scene, view in STILL
+    ]
+    for (scene, view), out, ok, note in prefetch_builds(jobs):
         say(f"the judge of SCENE {scene} VIEW {view}")
-        out = os.path.join(SCRATCH, f"still_{scene}_{view}")
-        ok, note = build(out, {"SCENE": scene, "VIEW": view, "JUDGE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1})
         what = f"still {scene}/{view}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
@@ -381,10 +405,13 @@ STORE = re.compile(r"store: frame (\d+): seen (\d+); levels late \(0 to \d+\):((
 
 
 def step_bodies(res, opts):
-    for view in range(BODY_POSES):
+    pose_jobs = [
+        (view, os.path.join(SCRATCH, f"body_{view}"),
+         {"SCENE": 18, "VIEW": view, "JUDGE": "true", "JUDGE_AT": BODY_AT, "SCALE": 1})
+        for view in range(BODY_POSES)
+    ]
+    for view, out, ok, note in prefetch_builds(pose_jobs):
         say(f"the judge of the body, pose {view}")
-        out = os.path.join(SCRATCH, f"body_{view}")
-        ok, note = build(out, {"SCENE": 18, "VIEW": view, "JUDGE": "true", "JUDGE_AT": BODY_AT, "SCALE": 1})
         what = f"bodies: pose {view}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
@@ -399,10 +426,12 @@ def step_bodies(res, opts):
         res.hold(f"bodies/{view}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
         res.hold(f"bodies/{view}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
         res.hold(f"bodies/{view}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
-    for scene, name in ((0, "one creature"), (11, "256 creatures")):
+    span_jobs = [
+        ((scene, name), os.path.join(SCRATCH, f"bodies_{scene}"), {"SCENE": scene})
+        for scene, name in ((0, "one creature"), (11, "256 creatures"))
+    ]
+    for (scene, name), out, ok, note in prefetch_builds(span_jobs):
         say(f"the span of SCENE {scene}")
-        out = os.path.join(SCRATCH, f"bodies_{scene}")
-        ok, note = build(out, {"SCENE": scene})
         what = f"bodies: {name}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
@@ -469,10 +498,13 @@ LIGHT_SAID = re.compile(r"light judge: [^:]*: (\d+) pixels: the engine against t
 
 
 def step_light(res, opts):
-    for name, scene, view, light, looks, frames, size in LIGHTS:
+    jobs = [
+        ((name, scene, view, light, looks, frames, size), os.path.join(SCRATCH, f"light_{name}"),
+         {"SCENE": scene, "VIEW": view, "LIGHT_JUDGE": "true", "LIGHT": light, "LIGHT_LOOKS": looks, "SCALE": 1})
+        for name, scene, view, light, looks, frames, size in LIGHTS
+    ]
+    for (name, scene, view, light, looks, frames, size), out, ok, note in prefetch_builds(jobs):
         say(f"the judge of light: {name}")
-        out = os.path.join(SCRATCH, f"light_{name}")
-        ok, note = build(out, {"SCENE": scene, "VIEW": view, "LIGHT_JUDGE": "true", "LIGHT": light, "LIGHT_LOOKS": looks, "SCALE": 1})
         what = f"light: {name}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])

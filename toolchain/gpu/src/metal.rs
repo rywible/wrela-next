@@ -23,10 +23,12 @@ use crate::*;
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSError, NSRange, NSString, NSUInteger};
+use objc2_foundation::{NSArray, NSError, NSRange, NSString, NSUInteger, NSURL};
 use objc2_metal::*;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Id<T> = Retained<ProtocolObject<T>>;
@@ -75,6 +77,101 @@ struct Shared {
     belt: Mutex<Belt<Id<dyn MTLBuffer>>>,
     /// The table of texture views and samplers.
     table: Arc<Table>,
+    /// Persistent on-disk Metal binary archive for compiled pipelines (`$HOME/.wrela/metal-cache`).
+    archive: Option<Archive>,
+}
+
+/// Persistent `MTLBinaryArchive` and the set of pipeline keys already stored in it.
+struct Archive {
+    raw: Id<dyn MTLBinaryArchive>,
+    path: PathBuf,
+    keys_path: PathBuf,
+    keys: Mutex<HashSet<u64>>,
+    dirty: AtomicBool,
+}
+
+// SAFETY: `MTLBinaryArchive` reads are thread-safe and mutations are serialized by `keys`.
+unsafe impl Send for Archive {}
+unsafe impl Sync for Archive {}
+
+fn fnv1a_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    fnv1a_bytes(0xcbf29ce484222325, bytes)
+}
+
+fn open_archive(d: &ProtocolObject<dyn MTLDevice>, device_name: &str, os_ver: &str) -> Option<Archive> {
+    if std::env::var_os("WRELA_METAL_CACHE").is_some_and(|v| v == "off") {
+        return None;
+    }
+    let dir = std::env::var_os("WRELA_METAL_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".wrela/metal-cache")))?;
+    let _ = std::fs::create_dir_all(&dir);
+    let mut h = fnv1a(device_name.as_bytes());
+    h = fnv1a_bytes(h, b"|");
+    h = fnv1a_bytes(h, os_ver.as_bytes());
+    let path = dir.join(format!("v1_{h:016x}.mtla"));
+    let keys_path = dir.join(format!("v1_{h:016x}.keys"));
+    let mut keys = HashSet::new();
+    let raw = if path.exists() {
+        let desc = MTLBinaryArchiveDescriptor::new();
+        let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy()));
+        desc.setUrl(Some(&url));
+        match d.newBinaryArchiveWithDescriptor_error(&desc) {
+            Ok(a) => {
+                if let Ok(bytes) = std::fs::read(&keys_path) {
+                    for chunk in bytes.chunks_exact(8) {
+                        keys.insert(u64::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                }
+                a
+            }
+            Err(_) => {
+                let empty = MTLBinaryArchiveDescriptor::new();
+                d.newBinaryArchiveWithDescriptor_error(&empty).ok()?
+            }
+        }
+    } else {
+        let empty = MTLBinaryArchiveDescriptor::new();
+        d.newBinaryArchiveWithDescriptor_error(&empty).ok()?
+    };
+    Some(Archive { raw, path, keys_path, keys: Mutex::new(keys), dirty: AtomicBool::new(false) })
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let Some(archive) = &self.archive else { return };
+        if !archive.dirty.load(Ordering::Relaxed) {
+            return;
+        }
+        autoreleasepool(|_| {
+            let keys = archive.keys.lock().unwrap();
+            let pid = std::process::id();
+            let tmp = archive.path.with_extension(format!("mtla.tmp.{pid}"));
+            let url = NSURL::fileURLWithPath(&ns(&tmp.to_string_lossy()));
+            if archive.raw.serializeToURL_error(&url).is_ok() {
+                let _ = std::fs::rename(&tmp, &archive.path);
+                let mut bytes = Vec::with_capacity(keys.len() * 8);
+                for &k in keys.iter() {
+                    bytes.extend_from_slice(&k.to_le_bytes());
+                }
+                let ktmp = archive.keys_path.with_extension(format!("keys.tmp.{pid}"));
+                if std::fs::write(&ktmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&ktmp, &archive.keys_path);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        });
+    }
 }
 
 /// The device's table (`wrela_abi::table`): a shared buffer of `MTLResourceID`s, and its free
@@ -264,6 +361,7 @@ impl Device {
                 features.push("timestamp-query");
             }
             let anchor = timestamps.is_some().then(|| anchor_kernel(&raw)).transpose()?;
+            let archive = open_archive(&raw, &info.name, &info.driver_info);
             let features = options.features_of(features);
             Ok(Device(Arc::new(Shared {
                 raw,
@@ -278,6 +376,7 @@ impl Device {
                 clock: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 in_flight: Mutex::new(Vec::new()),
                 table,
+                archive,
                 pending: Mutex::new(Vec::new()),
                 fills: Mutex::new(Vec::new()),
                 errors: Arc::new(Mutex::new(Vec::new())),
@@ -564,7 +663,12 @@ impl Device {
     /// defaults: Metal's newest language, fast math, which the text states besides).
     pub fn create_shader_module(&self, label: &str, source: &[u8]) -> Result<ShaderModule> {
         let text = std::str::from_utf8(source).map_err(|_| Error("its MSL isn't UTF-8".into()))?;
-        autoreleasepool(|_| Ok(ShaderModule { library: library(&self.0.raw, label, text)? }))
+        autoreleasepool(|_| {
+            Ok(ShaderModule {
+                library: library(&self.0.raw, label, text)?,
+                hash: fnv1a(source),
+            })
+        })
     }
 
     pub fn create_compute_pipeline(
@@ -572,7 +676,34 @@ impl Device {
         desc: &ComputePipelineDesc<'_>,
     ) -> Result<ComputePipeline> {
         autoreleasepool(|_| {
-            let raw = compute_state(&self.0.raw, &desc.module.library, desc.entry, desc.label)?;
+            let d = MTLComputePipelineDescriptor::new();
+            let f = function(&desc.module.library, desc.entry)?;
+            d.setComputeFunction(Some(&f));
+            d.setLabel(Some(&ns(desc.label)));
+            if let Some(archive) = &self.0.archive {
+                let arr = NSArray::from_slice(&[archive.raw.as_ref()]);
+                d.setBinaryArchives(Some(&arr));
+            }
+            let raw = self
+                .0
+                .raw
+                .newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &d,
+                    MTLPipelineOption::empty(),
+                    None,
+                )
+                .map_err(|e| Error(format!("new compute pipeline state: {}", error_text(&e))))?;
+            if let Some(archive) = &self.0.archive {
+                let mut h = fnv1a_bytes(desc.module.hash, b"|C|");
+                h = fnv1a_bytes(h, desc.entry.as_bytes());
+                let mut keys = archive.keys.lock().unwrap();
+                if !keys.contains(&h)
+                    && archive.raw.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok()
+                {
+                    keys.insert(h);
+                    archive.dirty.store(true, Ordering::Relaxed);
+                }
+            }
             let [x, y, z] = desc.workgroup_size;
             // A kernel whose registers hold its threadgroups below its workgroup can't run one:
             // said here, not by each dispatch failing on the GPU.
@@ -639,11 +770,34 @@ impl Device {
                 }
                 None => None,
             };
+            if let Some(archive) = &self.0.archive {
+                let arr = NSArray::from_slice(&[archive.raw.as_ref()]);
+                d.setBinaryArchives(Some(&arr));
+            }
             let raw = self
                 .0
                 .raw
                 .newRenderPipelineStateWithDescriptor_error(&d)
                 .map_err(|e| Error(format!("new render pipeline state: {}", error_text(&e))))?;
+            if let Some(archive) = &self.0.archive {
+                let mut h = fnv1a_bytes(desc.module.hash, b"|R|");
+                h = fnv1a_bytes(h, desc.vertex_entry.as_bytes());
+                h = fnv1a_bytes(h, b"|");
+                h = fnv1a_bytes(h, desc.fragment_entry.as_bytes());
+                for c in desc.colors {
+                    h = fnv1a_bytes(h, &[c.format as u8, c.blend as u8]);
+                }
+                if let Some(dd) = &desc.depth {
+                    h = fnv1a_bytes(h, &[dd.format as u8]);
+                }
+                let mut keys = archive.keys.lock().unwrap();
+                if !keys.contains(&h)
+                    && archive.raw.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok()
+                {
+                    keys.insert(h);
+                    archive.dirty.store(true, Ordering::Relaxed);
+                }
+            }
             Ok(RenderPipeline {
                 raw,
                 depth_state,
@@ -1225,6 +1379,7 @@ impl QuerySet {
 #[derive(Clone)]
 pub struct ShaderModule {
     library: Id<dyn MTLLibrary>,
+    hash: u64,
 }
 
 #[derive(Clone)]

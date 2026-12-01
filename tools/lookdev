@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Lookdev capture and before/after visual comparison tool (hero PNG stills + H.264 MP4 clips).
+
+Usage:
+    tools/lookdev --out DIR [--only parry,arena,hall,candle,staves,table,stack]
+                  [--size 1280x832|2560x1664] [--stills-only] [--clips-only]
+                  [--compare BASE_DIR]
+
+Captures hero stills and hardware-encoded H.264 MP4 motion clips (via wrela-host --png --every 1
+and /opt/homebrew/bin/ffmpeg h264_videotoolbox). With --compare BASE_DIR, writes side-by-side
+before|after|8x-diff sheets and prints per-shot pixel diff stats.
+"""
+
+import concurrent.futures
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import numpy as np
+from PIL import Image
+
+TOOLS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TOOLS)
+FFMPEG = "/opt/homebrew/bin/ffmpeg"
+
+# Each entry: build settings, still frames {name: frame}, optional clip (name, from_frame, to_frame, fps).
+SUITES = {
+    "parry": {
+        "set": {"SCENE": 16, "VIEW": 0},
+        "frames": 255,
+        "stills": {"parry_strike": 62, "parry_glass": 86, "parry_shatter": 224},
+        "clip": ("parry_clip.mp4", 48, 254, 60),
+    },
+    "arena": {
+        "set": {"SCENE": 10, "VIEW": 0},
+        "frames": 110,
+        "stills": {"arena_hero": 105},
+        "clip": None,
+    },
+    "arena_orbit": {
+        "set": {"SCENE": 10, "VIEW": 3},
+        "frames": 180,
+        "stills": {},
+        "clip": ("arena_orbit.mp4", 60, 179, 60),
+    },
+    "hall": {
+        "set": {"SCENE": 13, "VIEW": 1},
+        "frames": 110,
+        "stills": {"hall_carving": 105},
+        "clip": None,
+    },
+    "book": {
+        "set": {"SCENE": 13, "VIEW": 2},
+        "frames": 110,
+        "stills": {"hall_book": 105},
+        "clip": None,
+    },
+    "candle": {
+        "set": {"SCENE": 14, "VIEW": 1},
+        "frames": 110,
+        "stills": {"candle_night": 105},
+        "clip": None,
+    },
+    "staves": {
+        "set": {"SCENE": 19, "VIEW": 0},
+        "frames": 110,
+        "stills": {"staves_creases": 105},
+        "clip": None,
+    },
+    "table": {
+        "set": {"SCENE": 13, "VIEW": 7},
+        "frames": 180,
+        "stills": {},
+        "clip": ("table_move.mp4", 60, 179, 60),
+    },
+    "tour": {
+        "set": {"SCENE": 13, "VIEW": 3},
+        "frames": 300,
+        "stills": {},
+        "clip": ("hall_tour.mp4", 120, 299, 60),
+    },
+}
+
+
+def build_suite(name, spec, build_root):
+    bdir = os.path.join(build_root, f"build_{name}")
+    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", bdir]
+    for k, v in spec["set"].items():
+        cmd += ["--set", f"{k}={v}"]
+    t0 = time.time()
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    dt = time.time() - t0
+    ok = p.returncode == 0 and not any(l.startswith("error") for l in p.stdout.splitlines())
+    return bdir, ok, dt, p.stdout
+
+
+def encode_mp4(frames_dir, prefix, out_mp4, fps):
+    pngs = sorted(glob.glob(os.path.join(frames_dir, f"{prefix}-*.png")))
+    if not pngs:
+        return False, "no frames captured"
+    # Rename sequentially for clean ffmpeg image2 pattern
+    seq_dir = os.path.join(frames_dir, "seq")
+    os.makedirs(seq_dir, exist_ok=True)
+    for idx, src in enumerate(pngs):
+        dst = os.path.join(seq_dir, f"f-{idx:05d}.png")
+        if os.path.exists(dst):
+            os.remove(dst)
+        os.link(src, dst)
+    cmd = [
+        FFMPEG, "-y", "-loglevel", "error",
+        "-framerate", str(fps),
+        "-i", os.path.join(seq_dir, "f-%05d.png"),
+        "-c:v", "h264_videotoolbox", "-b:v", "14M", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        out_mp4,
+    ]
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    shutil.rmtree(seq_dir, ignore_errors=True)
+    return p.returncode == 0, p.stdout
+
+
+def make_compare(base_png, new_png, out_png):
+    a = np.asarray(Image.open(base_png).convert("RGB"), dtype=np.int16)
+    b = np.asarray(Image.open(new_png).convert("RGB"), dtype=np.int16)
+    if a.shape != b.shape:
+        b_img = Image.fromarray(b.astype(np.uint8)).resize((a.shape[1], a.shape[0]), Image.BICUBIC)
+        b = np.asarray(b_img, dtype=np.int16)
+    diff = np.abs(a - b)
+    max_ch = diff.max(axis=2)
+    over8 = float((max_ch > 8).mean() * 100.0)
+    mean_d = float(max_ch.mean())
+    amp = np.clip(diff * 8, 0, 255).astype(np.uint8)
+    # Downscale horizontally so side-by-side stays crisp and readable
+    h, w, _ = a.shape
+    tw = min(w, 960)
+    th = int(h * tw / w)
+    ia = Image.fromarray(a.astype(np.uint8)).resize((tw, th), Image.LANCZOS)
+    ib = Image.fromarray(b.astype(np.uint8)).resize((tw, th), Image.LANCZOS)
+    idiff = Image.fromarray(amp).resize((tw, th), Image.LANCZOS)
+    sheet = Image.new("RGB", (tw * 3, th))
+    sheet.paste(ia, (0, 0))
+    sheet.paste(ib, (tw, 0))
+    sheet.paste(idiff, (tw * 2, 0))
+    sheet.save(out_png)
+    return over8, mean_d
+
+
+def main(argv):
+    out_dir = os.path.join(os.path.expanduser("~"), ".wrela", "lookdev", "latest")
+    only = ["parry", "arena", "hall", "book", "candle", "staves"]
+    size = "1280x832"
+    stills_only = False
+    clips_only = False
+    compare_dir = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        elif a == "--out" and i + 1 < len(argv):
+            out_dir = argv[i + 1]
+            i += 2
+        elif a == "--only" and i + 1 < len(argv):
+            only = [x.strip() for x in argv[i + 1].split(",") if x.strip()]
+            i += 2
+        elif a == "--size" and i + 1 < len(argv):
+            size = argv[i + 1]
+            i += 2
+        elif a == "--stills-only":
+            stills_only = True
+            i += 1
+        elif a == "--clips-only":
+            clips_only = True
+            i += 1
+        elif a == "--compare" and i + 1 < len(argv):
+            compare_dir = argv[i + 1]
+            i += 2
+        else:
+            print(f"lookdev: unknown arg {a}", file=sys.stderr)
+            return 2
+
+    os.makedirs(out_dir, exist_ok=True)
+    build_root = os.path.join(os.path.expanduser("~"), ".wrela", "lookdev", "_builds")
+    os.makedirs(build_root, exist_ok=True)
+    t_all = time.time()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        futs = []
+        for idx, name in enumerate(only):
+            if idx == 0:
+                futs.append(pool.submit(build_suite, name, SUITES[name], build_root))
+        for idx, name in enumerate(only):
+            spec = SUITES[name]
+            bdir, ok, bdt, bout = futs[idx].result()
+            if idx + 1 < len(only):
+                nxt = only[idx + 1]
+                futs.append(pool.submit(build_suite, nxt, SUITES[nxt], build_root))
+            if not ok:
+                print(f"lookdev: {name}: BUILD FAILED ({bdt:.1f}s)\n{bout[-600:]}", file=sys.stderr)
+                return 1
+
+            want_clip = (not stills_only) and (spec["clip"] is not None)
+            want_stills = (not clips_only) and bool(spec["stills"])
+            if not want_clip and not want_stills:
+                continue
+
+            if want_clip:
+                mp4_name, c_from, c_to, fps = spec["clip"]
+                f_min = min([c_from] + list(spec["stills"].values())) if want_stills else c_from
+                f_max = max([c_to] + list(spec["stills"].values())) if want_stills else c_to
+                tmp_frames = os.path.join(out_dir, f"_tmp_{name}")
+                shutil.rmtree(tmp_frames, ignore_errors=True)
+                os.makedirs(tmp_frames, exist_ok=True)
+                base_png = os.path.join(tmp_frames, "f.png")
+                cmd = [
+                    os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
+                    "--size", size, "--frames", str(f_max + 1),
+                    "--png", base_png, "--every", "1", "--png-from", str(f_min),
+                ]
+                t0 = time.time()
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                rdt = time.time() - t0
+                if p.returncode != 0:
+                    print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
+                    return 1
+                if want_stills:
+                    for sname, sframe in spec["stills"].items():
+                        src = os.path.join(tmp_frames, f"f-{sframe:04d}.png")
+                        if os.path.isfile(src):
+                            shutil.copy2(src, os.path.join(out_dir, f"{sname}.png"))
+                mp4_path = os.path.join(out_dir, mp4_name)
+                # Filter clip range frames
+                clip_dir = os.path.join(tmp_frames, "clip")
+                os.makedirs(clip_dir, exist_ok=True)
+                for fr in range(c_from, c_to + 1):
+                    src = os.path.join(tmp_frames, f"f-{fr:04d}.png")
+                    if os.path.isfile(src):
+                        os.link(src, os.path.join(clip_dir, f"c-{fr:04d}.png"))
+                ok_enc, enc_msg = encode_mp4(clip_dir, "c", mp4_path, fps)
+                shutil.rmtree(tmp_frames, ignore_errors=True)
+                if not ok_enc:
+                    print(f"lookdev: {name}: ffmpeg failed: {enc_msg}", file=sys.stderr)
+                    return 1
+                print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {mp4_path} (+{len(spec['stills'])} stills)")
+            elif want_stills:
+                # Single GPU run capturing the highest needed still frame (or --every if multiple)
+                sframes = sorted(spec["stills"].items(), key=lambda kv: kv[1])
+                if len(sframes) == 1:
+                    sname, sframe = sframes[0]
+                    dst = os.path.join(out_dir, f"{sname}.png")
+                    cmd = [
+                        os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
+                        "--size", size, "--frames", str(sframe + 1), "--png", dst,
+                    ]
+                    t0 = time.time()
+                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    rdt = time.time() - t0
+                    if p.returncode != 0:
+                        print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
+                        return 1
+                    print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {dst}")
+                else:
+                    f_min = sframes[0][1]
+                    f_max = sframes[-1][1]
+                    tmp_frames = os.path.join(out_dir, f"_tmp_{name}")
+                    shutil.rmtree(tmp_frames, ignore_errors=True)
+                    os.makedirs(tmp_frames, exist_ok=True)
+                    cmd = [
+                        os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
+                        "--size", size, "--frames", str(f_max + 1),
+                        "--png", os.path.join(tmp_frames, "f.png"), "--every", "1", "--png-from", str(f_min),
+                    ]
+                    t0 = time.time()
+                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    rdt = time.time() - t0
+                    if p.returncode != 0:
+                        print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
+                        return 1
+                    for sname, sframe in sframes:
+                        src = os.path.join(tmp_frames, f"f-{sframe:04d}.png")
+                        if os.path.isfile(src):
+                            shutil.copy2(src, os.path.join(out_dir, f"{sname}.png"))
+                    shutil.rmtree(tmp_frames, ignore_errors=True)
+                    print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {len(sframes)} stills")
+
+    if compare_dir and os.path.isdir(compare_dir):
+        cmp_dir = os.path.join(out_dir, "compare")
+        os.makedirs(cmp_dir, exist_ok=True)
+        for png in sorted(glob.glob(os.path.join(out_dir, "*.png"))):
+            base = os.path.join(compare_dir, os.path.basename(png))
+            if os.path.isfile(base):
+                out_cmp = os.path.join(cmp_dir, os.path.basename(png))
+                over8, mean_d = make_compare(base, png, out_cmp)
+                print(f"compare: {os.path.basename(png):<20} over8={over8:5.2f}% mean={mean_d:5.2f}/255 -> {out_cmp}")
+
+    print(f"lookdev: done in {time.time() - t_all:.1f}s -> {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
