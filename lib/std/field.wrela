@@ -5529,6 +5529,290 @@ impl<C, S: Field<C>> Field<C> for Held<S> {
 
 }
 
+/// A fixed array of surfaces joined (`UnionAll`), with the whole array's bound and near-surface
+/// steepness kept beside its parts so a far ray skips every part in one test without extracting
+/// the whole array out of its uniform block.
+pub struct HeldAll<S, const N: u32>: Copy + GpuData + Eq + StateHash {
+    pub parts: [S; N],
+    pub held: Bound,
+    pub inv_steep: f32,
+}
+
+/// `parts` joined, with their union's bound and near-surface steepness worked out now and kept
+/// (`HeldAll`).
+pub fn held_all<S: Surface, const N: u32>(parts: [S; N]) -> HeldAll<S, N> {
+    var b = UNBOUNDED
+    var l = 0.0
+    if N > 0 {
+        b = parts[0].bound()
+        l = parts[0].lipschitz(1.0)
+        for i in 1..N {
+            b = b.and(parts[i].bound())
+            l = max(l, parts[i].lipschitz(1.0))
+        }
+    }
+    let inv = if l < 1.0e30 { 1.0 / max(l, 1.0) } else { 0.0 }
+    HeldAll { parts, held: b, inv_steep: inv }
+}
+
+impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        array_slope(self.parts, over, at, to, live, first, 0.0)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        var first: u32 = 0
+        for j in 0..N {
+            let n = self.parts[j].parts()
+            if i < first + n {
+                return self.parts[j].part_bound(i - first)
+            }
+            first += n
+        }
+        self.held
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        let x = self.interval(b)
+        var v = Interval { lo: EMPTY, hi: EMPTY }
+        for i in 0..N {
+            v = smin_range(v, self.parts[i].interval_near(b), 0.0)
+        }
+        both(own_near(self, b, x), v)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        if N == 0 {
+            return EMPTY
+        }
+        var d = self.parts[0].distance(p)
+        for i in 1..N {
+            d = min(d, self.parts[i].distance(p))
+        }
+        d
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most {
+            return below
+        }
+        var d = EMPTY
+        for i in 0..N {
+            d = min(d, self.parts[i].distance_within(p, min(most, d)))
+        }
+        d
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, _inv_steep: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        for i in 0..N {
+            best = min(best, self.parts[i].safe_distance(p, min(most, best), self.inv_steep))
+        }
+        max(best, below)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        for i in 0..N {
+            best = min(best, self.parts[i].ray_step(p, d, min(most, best), self.inv_steep, over))
+        }
+        max(best, below)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        array_masked(self.parts, p, live, first, |x: f32, y: f32| min(x, y))
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        var out = live
+        var ranges = [Interval { lo: EMPTY, hi: EMPTY }; N]
+        var firsts = [first; N]
+        var f = first
+        var best: u32 = 0
+        for i in 0..N {
+            let r = self.parts[i].pruned(over, at, stretch, out, f)
+            out = r.live
+            ranges[i] = r.range
+            firsts[i] = f
+            f += self.parts[i].parts()
+            if ranges[i].hi < ranges[best].hi {
+                best = i
+            }
+        }
+        var range = Interval { lo: EMPTY, hi: EMPTY }
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(out, first, N)
+            for i in 0..N {
+                if i != best && apart(ranges[i].lo, ranges[best].hi, 0.0) {
+                    bits = bits & (4294967295 ^ (u32(1) << i))
+                } else {
+                    range = Interval {
+                        lo: min(range.lo, ranges[i].lo),
+                        hi: min(range.hi, ranges[i].hi),
+                    }
+                }
+            }
+            return Pruned { live: out.with_leaf_bits(first, N, bits), range }
+        }
+        for i in 0..N {
+            if i != best && apart(ranges[i].lo, ranges[best].hi, 0.0) {
+                out = out.without(firsts[i], self.parts[i].parts())
+            } else {
+                range = Interval {
+                    lo: min(range.lo, ranges[i].lo),
+                    hi: min(range.hi, ranges[i].hi),
+                }
+            }
+        }
+        Pruned { live: out, range }
+    }
+
+    fn bound(self) -> Bound {
+        self.held
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        if N == 0 {
+            return EMPTY
+        }
+        var d = self.parts[0].filtered(p, footprint)
+        for i in 1..N {
+            d = min(d, self.parts[i].filtered(p, footprint))
+        }
+        d
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        let (m, j) = locate(self.parts, i)
+        var d = EMPTY
+        for k in 0..N {
+            let dk = if k == m { self.parts[k].part_offset(p, j, by) } else {
+                self.parts[k].distance(p)
+            }
+            d = min(d, dk)
+        }
+        d
+    }
+
+    fn parts(self) -> u32 {
+        array_parts(self.parts)
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        var d = EMPTY
+        var part = 0
+        var first = 0
+        for i in 0..N {
+            let (di, pi) = self.parts[i].part_at(p)
+            if di < d {
+                part = first + pi
+            }
+            d = min(d, di)
+            first += self.parts[i].parts()
+        }
+        (d, part)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        array_part_distance(self.parts, p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        array_part_name(self.parts, i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        var l = 0.0
+        for i in 0..N {
+            l = max(l, self.parts[i].lipschitz(near))
+        }
+        l
+    }
+}
+
+impl<C: Blend, S: Field<C>, const N: u32> Field<C> for HeldAll<S, N> {
+    fn uniform(self, over: Box3) -> bool {
+        var meets: u32 = 0
+        var at: u32 = 0
+        for i in 0..N {
+            if bound_meets(self.parts[i].bound(), 0.0, over) {
+                meets += 1
+                at = i
+            }
+        }
+        if meets == 0 {
+            return true
+        }
+        meets == 1 && self.parts[at].uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (d0, c0) = self.parts[0].distance_and_channels(p)
+        var d = d0
+        var c = take c0
+        for i in 1..N {
+            let (di, ci) = self.parts[i].distance_and_channels(p)
+            if di < d {
+                c = take ci
+            }
+            d = min(d, di)
+        }
+        (d, c)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels(p, d, take c)
+            d = di
+            c = take ci
+        }
+        (d, c)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        if N == 0 {
+            return FieldFacts::unknown()
+        }
+        var f = self.parts[0].field_facts()
+        for i in 1..N {
+            f = f.join(self.parts[i].field_facts())
+        }
+        f
+    }
+}
+
 // ---- matter: what each part of a field physically is ----------------------------------------
 //
 // A field says what each of its parts is (docs/plans/samples-engine.md, the contract of a field):
@@ -5998,6 +6282,27 @@ impl<S: Physical> Physical for Held<S> {
 
     fn density_near(self, p: vec3) -> f32 {
         self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical, const N: u32> Physical for HeldAll<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        for i in 0..N {
+            self.parts[i].materials(mut out)
+        }
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        var best = 1.0e30
+        var rho = 0.0
+        for i in 0..N {
+            let d = self.parts[i].distance(p)
+            if d < best {
+                best = d
+                rho = self.parts[i].density_near(p)
+            }
+        }
+        rho
     }
 }
 
