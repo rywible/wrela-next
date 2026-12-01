@@ -1260,13 +1260,16 @@ def distill(run, sim, student, teachers, norms, pick, norm, a, gen, t0, head):
     dev = sim.dev
     opt = torch.optim.Adam(student.parameters(), lr=a.distill_lr)
     t_eval = {}
-    for k, (t, nk) in enumerate(zip(teachers, norms)):
-        t_eval[k] = evaluate(sim, t, nk)
-        print(f"evaluate teacher {k}: {json.dumps(t_eval[k])}", flush=True)
-    if len(teachers) == 1:
-        t_eval = t_eval[0]
+    if not getattr(a, "skip_teacher_eval", False):
+        for k, (t, nk) in enumerate(zip(teachers, norms)):
+            t_eval[k] = evaluate(sim, t, nk)
+            print(f"evaluate teacher {k}: {json.dumps(t_eval[k])}", flush=True)
+        if len(teachers) == 1:
+            t_eval = t_eval[0]
     s_eval = evaluate(sim, student, norm)
     print(f"evaluate at 0 (init): {json.dumps(s_eval)}", flush=True)
+    if dev == "cuda":
+        torch.cuda.empty_cache()
     best = {"followed": s_eval["training"].get("followed", 0.0), "step": 0, "evaluation": s_eval,
             "agent": {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}}
     sim.reset(torch.ones(sim.n, dtype=torch.bool, device=dev))
@@ -1421,6 +1424,7 @@ def main():
     p.add_argument("--distill-mix", type=float, default=0.2, help="the share of the steps over which the teacher hands the driving to the student")
     p.add_argument("--distill-noise", type=float, default=0.05)
     p.add_argument("--distill-lr", type=float, default=3e-4)
+    p.add_argument("--skip-teacher-eval", action="store_true", help="skip step-0 full-set teacher evaluation in distill")
     p.add_argument("--play-seconds", type=float, default=0.0,
                    help="with --weights (and not --filtered): each clip played this long at most, as an evaluation "
                         "plays 20 s (0: to its end)")
