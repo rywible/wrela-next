@@ -617,18 +617,24 @@ impl Device {
         let mut out = Vec::with_capacity(entries.len());
         let mut block = vec![0u8; layout.0.block];
         let (mut reads, mut writes, mut slots) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut read_bufs, mut write_bufs, mut read_texs, mut write_texs) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for e in entries {
             let Some(k) = layout.0.entries.iter().position(|l| l.binding == e.binding) else {
                 continue;
             };
+            let ty = layout.0.entries[k].ty;
             if let Some(at) = layout.0.entries[k].index_at {
                 let slot = match &e.resource {
                     Resource::View(v) => {
                         let r: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*v.raw);
-                        if matches!(layout.0.entries[k].ty, BindingType::StorageTexture { .. }) {
+                        if matches!(ty, BindingType::StorageTexture { .. }) {
                             writes.push(NonNull::from(r));
+                            write_texs.push(v.root_id);
+                            read_texs.push(v.root_id);
                         } else {
                             reads.push(NonNull::from(r));
+                            read_texs.push(v.root_id);
                         }
                         v.slot.clone().expect("a view in the table")
                     }
@@ -642,9 +648,21 @@ impl Device {
             }
             let bound = match &e.resource {
                 Resource::Buffer { buffer, offset, .. } => {
+                    let id = (&*buffer.raw as *const ProtocolObject<dyn MTLBuffer> as *const ())
+                        as usize;
+                    if matches!(ty, BindingType::Storage { read_only: false, .. }) {
+                        write_bufs.push(id);
+                    }
+                    read_bufs.push(id);
                     Bound::Buffer(buffer.raw.clone(), *offset)
                 }
-                Resource::View(v) => Bound::Texture(v.raw.clone()),
+                Resource::View(v) => {
+                    if matches!(ty, BindingType::StorageTexture { .. }) {
+                        write_texs.push(v.root_id);
+                    }
+                    read_texs.push(v.root_id);
+                    Bound::Texture(v.raw.clone())
+                }
                 Resource::Sampler(s) => Bound::Sampler(s.raw.clone()),
             };
             out.push((k, bound));
@@ -655,6 +673,10 @@ impl Device {
             block,
             reads,
             writes,
+            read_bufs,
+            write_bufs,
+            read_texs,
+            write_texs,
             _slots: slots,
         }))
     }
@@ -1347,7 +1369,8 @@ impl Texture {
         }
         .expect("Metal made no texture view");
         let slot = Some(self.table.take(raw.gpuResourceID(), Held::Texture(raw.clone())));
-        TextureView { raw, slot }
+        let root_id = (&*self.raw as *const ProtocolObject<dyn MTLTexture> as *const ()) as usize;
+        TextureView { raw, slot, root_id }
     }
 }
 
@@ -1356,6 +1379,9 @@ pub struct TextureView {
     raw: Id<dyn MTLTexture>,
     /// Its index in the device's table (none for a frame of a surface, only drawn into).
     slot: Option<Arc<Slot>>,
+    /// Underlying texture pointer identity (shared across all views of the same texture) for
+    /// compute hazard tracking.
+    root_id: usize,
 }
 
 #[derive(Clone)]
@@ -1472,6 +1498,11 @@ struct Group {
     /// those it writes (each held by its view's slot, in `_slots`).
     reads: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
     writes: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
+    /// Resource pointer identities for exact RAW/WAW/WAR compute barrier tracking.
+    read_bufs: Vec<usize>,
+    write_bufs: Vec<usize>,
+    read_texs: Vec<usize>,
+    write_texs: Vec<usize>,
     /// The indices it names, alive while it is.
     _slots: Vec<Arc<Slot>>,
 }
@@ -1501,14 +1532,15 @@ impl BindGroup {
 
 // ---- recording ----------------------------------------------------------------------------------------
 
-/// An untimed serial compute encoder kept open across consecutive untimed compute dispatches,
-/// avoiding per-dispatch encoder open/close overhead on Apple GPUs while preserving memory
-/// visibility via intra-encoder barriers.
+/// A serial compute encoder kept open across consecutive compute dispatches,
+/// avoiding per-dispatch encoder open/close overhead on Apple GPUs while inserting exact RAW/WAW
+/// barriers only when a dispatch touches a resource written by an earlier dispatch in the encoder.
 struct OpenCompute {
     encoder: Id<dyn MTLComputeCommandEncoder>,
     table_set: bool,
-    dispatched: bool,
-    wrote_texture: bool,
+    /// Resource identities written since the last barrier of their scope.
+    dirty_w_bufs: Vec<usize>,
+    dirty_w_texs: Vec<usize>,
     /// Its encoder samples the GPU's clock as it begins and ends (a timed pass): the passes
     /// recorded into it after the first are timed with it, as one run.
     timed: bool,
@@ -1728,8 +1760,8 @@ impl CommandEncoder {
                 open: Some(OpenCompute {
                     encoder,
                     table_set: false,
-                    dispatched: false,
-                    wrote_texture: false,
+                    dirty_w_bufs: Vec::new(),
+                    dirty_w_texs: Vec::new(),
                     timed: true,
                 }),
                 // Kept open as the encoder's compute run: an untimed pass after it joins it, so a
@@ -1741,7 +1773,7 @@ impl CommandEncoder {
                 anchor,
                 keep: &mut self.keep,
                 table,
-                cur_writes_texture: false,
+                cur_group: None,
             };
         }
         let open = match self.compute.take() {
@@ -1757,8 +1789,8 @@ impl CommandEncoder {
                 OpenCompute {
                     encoder,
                     table_set: false,
-                    dispatched: false,
-                    wrote_texture: false,
+                    dirty_w_bufs: Vec::new(),
+                    dirty_w_texs: Vec::new(),
                     timed: false,
                 }
             }
@@ -1770,7 +1802,7 @@ impl CommandEncoder {
             anchor: None,
             keep: &mut self.keep,
             table,
-            cur_writes_texture: false,
+            cur_group: None,
         }
     }
 
@@ -1889,7 +1921,7 @@ pub struct ComputePass<'a> {
     anchor: Option<Id<dyn MTLComputePipelineState>>,
     keep: &'a mut Vec<Arc<Group>>,
     table: Arc<Table>,
-    cur_writes_texture: bool,
+    cur_group: Option<Arc<Group>>,
 }
 
 impl ComputePass<'_> {
@@ -1920,7 +1952,7 @@ impl ComputePass<'_> {
     }
 
     pub fn set_bind_group(&mut self, group: &BindGroup, offsets: &[u32]) {
-        self.cur_writes_texture = !group.0.writes.is_empty();
+        self.cur_group = Some(group.0.clone());
         let table_buf = self.table.buffer.clone();
         let open = self.open_mut();
         let e = &open.encoder;
@@ -1968,20 +2000,56 @@ impl ComputePass<'_> {
         self.keep.push(g.clone());
     }
 
-    /// Synchronises writes from an earlier dispatch in a shared serial compute encoder before the
-    /// next dispatch reads them (indirect buffers, storage buffers, and table-bound textures).
-    fn barrier_if_reused(&mut self) {
+    /// Inserts an intra-encoder barrier only when the upcoming dispatch has a real RAW or WAW
+    /// hazard with an earlier write in this serial compute encoder.
+    fn barrier_if_hazard(&mut self, indirect_buf: Option<usize>) {
+        let cur = self.cur_group.clone();
         let open = self.open_mut();
-        if !open.dispatched {
-            return;
+        let mut need_buf = indirect_buf.is_some_and(|id| open.dirty_w_bufs.contains(&id));
+        let mut need_tex = false;
+        if let Some(g) = &cur {
+            if !need_buf && !open.dirty_w_bufs.is_empty() {
+                need_buf = g.read_bufs.iter().any(|id| open.dirty_w_bufs.contains(id))
+                    || g.write_bufs.iter().any(|id| open.dirty_w_bufs.contains(id));
+            }
+            if !open.dirty_w_texs.is_empty() {
+                need_tex = g.read_texs.iter().any(|id| open.dirty_w_texs.contains(id))
+                    || g.write_texs.iter().any(|id| open.dirty_w_texs.contains(id));
+            }
         }
-        let scope = if open.wrote_texture {
-            open.wrote_texture = false;
-            MTLBarrierScope::Buffers | MTLBarrierScope::Textures
-        } else {
-            MTLBarrierScope::Buffers
-        };
-        open.encoder.memoryBarrierWithScope(scope);
+        if need_buf || need_tex {
+            let scope = match (need_buf, need_tex) {
+                (true, true) => MTLBarrierScope::Buffers | MTLBarrierScope::Textures,
+                (true, false) => MTLBarrierScope::Buffers,
+                (false, true) => MTLBarrierScope::Textures,
+                (false, false) => unreachable!(),
+            };
+            open.encoder.memoryBarrierWithScope(scope);
+            if need_buf {
+                open.dirty_w_bufs.clear();
+            }
+            if need_tex {
+                open.dirty_w_texs.clear();
+            }
+        }
+    }
+
+    /// Records the resources written by the dispatch just encoded.
+    fn record_uses(&mut self) {
+        let cur = self.cur_group.clone();
+        let open = self.open_mut();
+        if let Some(g) = &cur {
+            for &id in &g.write_bufs {
+                if !open.dirty_w_bufs.contains(&id) {
+                    open.dirty_w_bufs.push(id);
+                }
+            }
+            for &id in &g.write_texs {
+                if !open.dirty_w_texs.contains(&id) {
+                    open.dirty_w_texs.push(id);
+                }
+            }
+        }
     }
 
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
@@ -1996,23 +2064,22 @@ impl ComputePass<'_> {
             return;
         }
         self.anchor = None;
-        self.barrier_if_reused();
+        self.barrier_if_hazard(None);
         let (_, wg) = self.pipeline.as_ref().expect("a pipeline is set");
         let wg = *wg;
-        let writes_tex = self.cur_writes_texture;
         let open = self.open_mut();
         open.encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, wg);
-        open.dispatched = true;
-        open.wrote_texture = writes_tex;
+        self.record_uses();
     }
 
     /// Dispatches the groups `buffer` holds at `offset`, as the GPU reads them.
     pub fn dispatch_indirect(&mut self, buffer: &Buffer, offset: u64) {
         self.anchor();
-        self.barrier_if_reused();
+        let ind_id =
+            (&*buffer.raw as *const ProtocolObject<dyn MTLBuffer> as *const ()) as usize;
+        self.barrier_if_hazard(Some(ind_id));
         let (_, wg) = self.pipeline.as_ref().expect("a pipeline is set");
         let wg = *wg;
-        let writes_tex = self.cur_writes_texture;
         let open = self.open_mut();
         unsafe {
             open.encoder
@@ -2022,8 +2089,7 @@ impl ComputePass<'_> {
                     wg,
                 );
         }
-        open.dispatched = true;
-        open.wrote_texture = writes_tex;
+        self.record_uses();
     }
 }
 
@@ -2541,10 +2607,11 @@ impl Surface {
         };
         let id = self.next_id;
         self.next_id += 1;
+        let root_id = (&*raw as *const ProtocolObject<dyn MTLTexture> as *const ()) as usize;
         Ok(SurfaceTexture {
             drawable,
             texture,
-            view: TextureView { raw, slot: None },
+            view: TextureView { raw, slot: None, root_id },
             id,
             presented: self.presented.clone(),
             submitted: std::cell::Cell::new(false),

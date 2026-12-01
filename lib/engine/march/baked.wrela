@@ -18,7 +18,7 @@ use std::math::is_finite
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Texels, Texture, Texture3dHandle,
+    Atomics, GlobalId, GpuBuffer, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, SamplerHandle, Texels, Texture, Texture3dHandle,
     buffer, dispatch, kernel_work, label, limits, read, writable_texture, write,
 }
 use std::hash::{Hasher, StateHash}
@@ -322,12 +322,6 @@ pub fn brick_at(p: vec3, origin: vec3, fine: f32, k: u32) -> vec3u {
 /// be.
 const RUN_SHARE: f32 = 0.25
 
-/// How many voxels from a surface a point is read from its nearest sample alone: that sample's
-/// distance less how far the point can be from it (`FAR_LESS` voxels, half a voxel's diagonal),
-/// which is never more than the distance there, in one load where the eight round it take eight.
-const FAR_VOXELS: f32 = 4.0
-const FAR_LESS: f32 = 0.8661
-
 /// The store's samples of a still world as a field (`Store::seen`): its index, its distances and
 /// its substances; its instances (`Placing`, six texels each: its turn; `at` and its kind; `lo`;
 /// `hi`; its box in the world's low and high corners) and the grid of near things that lists
@@ -353,7 +347,9 @@ pub struct Baked: Copy + GpuData {
     pub fine: f32,
     pub ax: u32,
     pub ay: u32,
+    pub az: u32,
     pub mask: u32,
+    pub smp: SamplerHandle,
     pub eye: vec3,
     pub pixel: f32,
     pub bias: f32,
@@ -567,60 +563,22 @@ impl Baked {
         clamp((p - self.origin) / v - vec3(c) * f32(BRICK), vec3(0.0), vec3(f32(BRICK)))
     }
 
-    /// The distance at `q` (`within`) of the brick in slot `slot`, its voxel `v` m: between its
-    /// eight samples there, or from the nearest alone where that is far.
-    fn brick_far(self, slot: u32, q: vec3, v: f32) -> f32 {
-        let t = self.atlas
-        let lo = min(floor(q), vec3(f32(BRICK - 1)))
-        let f = q - lo
-        let s = vec3u(slot % self.ax, (slot / self.ax) % self.ay, slot / (self.ax * self.ay)) * TEX
-        let r = s + vec3u(floor(q + vec3(0.5)))
-        let dn = t.load(x: r.x, y: r.y, z: r.z)
-        if dn > FAR_VOXELS * v {
-            return dn - FAR_LESS * v
-        }
-        let i = s + vec3u(lo)
-        let n = i + vec3u(1)
-        let d000 = t.load(x: i.x, y: i.y, z: i.z)
-        let d100 = t.load(x: n.x, y: i.y, z: i.z)
-        let d010 = t.load(x: i.x, y: n.y, z: i.z)
-        let d110 = t.load(x: n.x, y: n.y, z: i.z)
-        let d001 = t.load(x: i.x, y: i.y, z: n.z)
-        let d101 = t.load(x: n.x, y: i.y, z: n.z)
-        let d011 = t.load(x: i.x, y: n.y, z: n.z)
-        let d111 = t.load(x: n.x, y: n.y, z: n.z)
-        let y0 = mix(mix(d000, d100, f.x), mix(d010, d110, f.x), f.y)
-        let y1 = mix(mix(d001, d101, f.x), mix(d011, d111, f.x), f.y)
-        mix(y0, y1, f.z)
+    /// The distance at `q` (`within`) of the brick in slot `slot`, its voxel `v` m: hardware
+    /// trilinear sample of the brick's 9³ atlas slot.
+    fn brick_far(self, slot: u32, q: vec3, _v: f32) -> f32 {
+        let dims = vec3(f32(self.ax * TEX), f32(self.ay * TEX), f32(self.az * TEX))
+        let s0 = vec3(f32(slot % self.ax), f32((slot / self.ax) % self.ay), f32(slot / (self.ax * self.ay))) * f32(TEX) + vec3(0.5)
+        self.atlas.sample_level(self.smp, (s0 + q) / dims)
     }
 
-    /// The substance at `q` (`within`) of the brick in slot `slot`, between its samples (one
-    /// every other cell).
+    /// The substance at `q` (`within`) of the brick in slot `slot`, hardware-trilinear filtered
+    /// across its 5³ substance samples (one every other cell).
     fn brick_stuff(self, slot: u32, q: vec3) -> Substance {
-        let ta = self.qa
-        let tb = self.qb
-        let tc = self.qc
-        let h = q * 0.5
-        let lo = min(floor(h), vec3(f32(STUFF_TEX - 2)))
-        let f = h - lo
-        let s = vec3u(slot % self.ax, (slot / self.ax) % self.ay, slot / (self.ax * self.ay)) * STUFF_TEX
-        let i = s + vec3u(lo)
-        let n = i + vec3u(1)
-        let va = mix(
-            mix(mix(ta.load(x: i.x, y: i.y, z: i.z), ta.load(x: n.x, y: i.y, z: i.z), f.x), mix(ta.load(x: i.x, y: n.y, z: i.z), ta.load(x: n.x, y: n.y, z: i.z), f.x), f.y),
-            mix(mix(ta.load(x: i.x, y: i.y, z: n.z), ta.load(x: n.x, y: i.y, z: n.z), f.x), mix(ta.load(x: i.x, y: n.y, z: n.z), ta.load(x: n.x, y: n.y, z: n.z), f.x), f.y),
-            f.z,
-        )
-        let vb = mix(
-            mix(mix(tb.load(x: i.x, y: i.y, z: i.z), tb.load(x: n.x, y: i.y, z: i.z), f.x), mix(tb.load(x: i.x, y: n.y, z: i.z), tb.load(x: n.x, y: n.y, z: i.z), f.x), f.y),
-            mix(mix(tb.load(x: i.x, y: i.y, z: n.z), tb.load(x: n.x, y: i.y, z: n.z), f.x), mix(tb.load(x: i.x, y: n.y, z: n.z), tb.load(x: n.x, y: n.y, z: n.z), f.x), f.y),
-            f.z,
-        )
-        let vc = mix(
-            mix(mix(tc.load(x: i.x, y: i.y, z: i.z), tc.load(x: n.x, y: i.y, z: i.z), f.x), mix(tc.load(x: i.x, y: n.y, z: i.z), tc.load(x: n.x, y: n.y, z: i.z), f.x), f.y),
-            mix(mix(tc.load(x: i.x, y: i.y, z: n.z), tc.load(x: n.x, y: i.y, z: n.z), f.x), mix(tc.load(x: i.x, y: n.y, z: n.z), tc.load(x: n.x, y: n.y, z: n.z), f.x), f.y),
-            f.z,
-        )
+        let sd = vec3(f32(self.ax * STUFF_TEX), f32(self.ay * STUFF_TEX), f32(self.az * STUFF_TEX))
+        let st = (vec3(f32(slot % self.ax), f32((slot / self.ax) % self.ay), f32(slot / (self.ax * self.ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
+        let va = self.qa.sample_level(self.smp, st)
+        let vb = self.qb.sample_level(self.smp, st)
+        let vc = self.qc.sample_level(self.smp, st)
         Substance {
             albedo: va.xyz,
             roughness: va.w,

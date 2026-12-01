@@ -45,9 +45,41 @@ fn halton(i: u32, base: u32) -> f32 {
 }
 
 /// Karis's fit of a Blackman-Harris window of radius about 1.5 output pixels: a sample `d` output
-/// pixels from an output pixel's middle.
+/// pixels from an output pixel's middle (`exp(-2.29 * r²) = exp2(-3.30377 * r²)`).
 fn weight_of(d: vec2) -> f32 {
-    exp(-2.29 * dot(d, d))
+    exp2(-3.30377 * dot(d, d))
+}
+
+/// Jimenez / Filmic SMAA 5-tap Catmull-Rom history fetch: keeps moving edges sharp instead of
+/// blurring history with a single bilinear tap (J. Jimenez et al., SIGGRAPH 2016).
+fn sample_catmull_rom(tex: Texture<Rgba16Float>, smp: Sampler, uv: vec2, tex_size: vec2) -> vec4 {
+    let pos = uv * tex_size
+    let tc1 = floor(pos - vec2(0.5)) + vec2(0.5)
+    let f = pos - tc1
+    let f2 = f * f
+    let f3 = f2 * f
+    let w0 = f2 - 0.5 * (f3 + f)
+    let w1 = 1.5 * f3 - 2.5 * f2 + vec2(1.0)
+    let w3 = 0.5 * (f3 - f2)
+    let w2 = vec2(1.0) - w0 - w1 - w3
+    let w12 = w1 + w2
+    let inv = vec2(1.0) / tex_size
+    let uv0 = (tc1 - vec2(1.0)) * inv
+    let uv3 = (tc1 + vec2(2.0)) * inv
+    let uv12 = (tc1 + w2 / max(w12, vec2(1.0e-5))) * inv
+    let c0 = tex.sample_level(smp, vec2(uv12.x, uv0.y), 0.0)
+    let c1 = tex.sample_level(smp, vec2(uv0.x, uv12.y), 0.0)
+    let c2 = tex.sample_level(smp, vec2(uv12.x, uv12.y), 0.0)
+    let c3 = tex.sample_level(smp, vec2(uv3.x, uv12.y), 0.0)
+    let c4 = tex.sample_level(smp, vec2(uv12.x, uv3.y), 0.0)
+    let wt0 = w12.x * w0.y
+    let wt1 = w0.x * w12.y
+    let wt2 = w12.x * w12.y
+    let wt3 = w3.x * w12.y
+    let wt4 = w12.x * w3.y
+    let total = wt0 + wt1 + wt2 + wt3 + wt4
+    let res = (c0 * wt0 + c1 * wt1 + c2 * wt2 + c3 * wt3 + c4 * wt4) / max(total, 1.0e-5)
+    vec4(max(res.xyz, vec3(0.0)), max(c2.w, 0.0))
 }
 
 /// Brightness held in [0, 1) so one bright sample doesn't own a pixel's mean (Karis), and back.
@@ -94,14 +126,20 @@ fn upscaled(
     // Where the output pixel's middle is among the samples (a sample `i`'s ray passes at
     // `i + 0.5 + jitter`, in the small picture's pixels).
     let at = pixel.position.xy / scale - low_v.jitter
-    let c = vec2i(i32(floor(at.x)), i32(floor(at.y)))
+    let nk_i = vec2i(clamp(i32(round(at.x - 0.5)), 0, lw - 1), clamp(i32(round(at.y - 0.5)), 0, lh - 1))
+    // 3x3 neighbourhood around the nearest low-res sample: Blackman-Harris weights + YCoCg
+    // min/max and variance moments + 5-tap cross closest-depth velocity dilation.
     var sum = vec3(0.0)
     var weight = 0.0
+    var m1 = vec3(0.0)
+    var m2 = vec3(0.0)
     var lo = vec3(1.0e6)
     var hi = vec3(-1.0e6)
+    var best_t: f32 = 1.0e30
+    var best_k = vec2u(u32(nk_i.x), u32(nk_i.y))
     for dy in -1..2 {
         for dx in -1..2 {
-            let k = vec2i(clamp(c.x + dx, 0, lw - 1), clamp(c.y + dy, 0, lh - 1))
+            let k = vec2i(clamp(nk_i.x + dx, 0, lw - 1), clamp(nk_i.y + dy, 0, lh - 1))
             let s = vec2(f32(k.x) + 0.5, f32(k.y) + 0.5)
             let d = (s - at) * scale
             let col = squashed(low.load(u32(k.x), u32(k.y)).xyz)
@@ -109,19 +147,26 @@ fn upscaled(
             sum += col * wk
             weight += wk
             let y = ycocg(col)
+            m1 += y
+            m2 += y * y
             lo = min(lo, y)
             hi = max(hi, y)
+            if dx == 0 || dy == 0 {
+                let td = place.load(u32(k.x), u32(k.y)).w
+                if td > 0.0 && td < best_t {
+                    best_t = td
+                    best_k = vec2u(u32(k.x), u32(k.y))
+                }
+            }
         }
     }
     let now = sum / max(weight, 1.0e-6)
-    // (The sample nearest the output pixel's middle: its surface, and which instance it is.)
-    let nk = vec2u(u32(clamp(i32(round(at.x - 0.5)), 0, lw - 1)), u32(clamp(i32(round(at.y - 0.5)), 0, lh - 1)))
-    let near_t = place.load(nk.x, nk.y).w
-    let near_w = which.load(nk.x, nk.y)
+    let near_t = if best_t < 1.0e29 { best_t } else { place.load(u32(nk_i.x), u32(nk_i.y)).w }
+    let near_w = which.load(best_k.x, best_k.y)
     if valid == 0 {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
     }
-    // Where the output pixel's surface (the nearest sample's) was: its pixel through `last_v`.
+    // Where the output pixel's surface (the nearest dilated sample's) was: its pixel through `last_v`.
     let ray = full.ray(pixel.position.xy)
     let here = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
     // (Where a thing's matter is, where it was: its own motion since, `store::Store::motions`.)
@@ -130,9 +175,23 @@ fn upscaled(
     if was.x < 0.0 || was.y < 0.0 || was.x > last_v.size.x || was.y > last_v.size.y {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
     }
-    let h = history.sample_level(smp, was / last_v.size, 0.0)
-    let held = clamp(ycocg(squashed(h.xyz)), lo, hi)
-    let hw = h.w
+    let motion = length(was - pixel.position.xy)
+    let h = if motion > 0.125 {
+        sample_catmull_rom(history, smp, was / last_v.size, last_v.size)
+    } else {
+        history.sample_level(smp, was / last_v.size, 0.0)
+    }
+    // Salvi variance clipping tightened on motion and relaxed to the full 3x3 box when still so
+    // converged sub-pixel detail is preserved without ghosting moving edges.
+    let mu = m1 * (1.0 / 9.0)
+    let sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)))
+    let gamma = mix(2.25, 1.25, clamp(motion, 0.0, 1.0))
+    let vlo = max(lo, mu - sigma * gamma)
+    let vhi = min(hi, mu + sigma * gamma)
+    let hy = ycocg(squashed(h.xyz))
+    let held = clamp(hy, vlo, vhi)
+    let clip_dist = length(hy - held)
+    let hw = if motion > 0.25 && clip_dist > 0.08 { min(h.w, 2.0) } else { h.w }
     let total = hw + weight
     let out = (rgb(held) * hw + now * weight) / max(total, 1.0e-6)
     vec4(unsquashed(out), min(total, HISTORY_MOST))

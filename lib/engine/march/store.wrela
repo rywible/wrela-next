@@ -69,8 +69,8 @@ use std::derive::Box3
 use std::field::{Bound, Field, Material, Physical, Placement, Surface, smin_and_weight}
 use std::gpu::{
     Address, Append, AppendBuffer, Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter, Flat,
-    FragCoord, GlobalId, GpuBuffer, InstanceIndex, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Slots,
-    Targets3, Targets4, Targets5, Texels3d, Texture, Texture3d, VertexIndex, WithDepthBehind, append_buffer, begin_pass, begin_pass3, begin_pass4_with_depth, begin_pass5_with_depth,
+    FragCoord, GlobalId, GpuBuffer, InstanceIndex, LocalId, Pass3, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots,
+    Targets3, Targets4, Targets5, Texels3d, Texture, Texture3d, VertexIndex, WithDepthBehind, WorkgroupId, append_buffer, begin_pass, begin_pass3, begin_pass4_with_depth, begin_pass5_with_depth,
     begin_pass_with_depth, buffer, copy, copy_texture, depth_texture, dispatch, draw, kernel_work, label, limits, read, sampler,
     texture, texture3d, write,
 }
@@ -170,7 +170,6 @@ const KERNELS: u32 = 2
 const MEASURING: u32 = 3
 const PLACING: u32 = 4
 const SIZING: u32 = 5
-const FINISHING: u32 = 6
 /// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
 /// or where it is alike everywhere in its box (its samples are its finish), its pixels keep its
 /// bricks' substances.
@@ -1739,6 +1738,7 @@ fn box_fs(
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
+    patterned: u32,
 ) -> WithDepthBehind<Targets5<vec4, vec4, vec4, vec4, u32>> {
     let lo = vary.lo_side.value.xyz
     let side = vary.lo_side.value.w
@@ -1765,24 +1765,26 @@ fn box_fs(
     var t = t_in
     var hit = false
     for _i in 0..BOX_STEPS {
-        if !hit && t <= t_out {
-            let q = clamp((eye + d * t - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
-            let f = atlas.sample_level(smp, (s0 + q) / dims)
-            if f < 0.5 * v.pixel() * t {
-                hit = true
-            } else {
-                t += f
-            }
+        if t > t_out {
+            break
         }
+        let q = clamp((eye + d * t - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
+        let f = atlas.sample_level(smp, (s0 + q) / dims)
+        if f < 0.5 * v.pixel() * t {
+            hit = true
+            break
+        }
+        t += f
     }
     match prove_samples_empty(hit) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
     let p = eye + d * t
+    let pl = placing_of(places, which)
     // (Where its kind's survey proves no surface is within the hit's reach, half the pixel's
     // footprint, a coarse brick's blurred surface stands off.)
-    let tw = survey_cell(trees, cells, placing_of(places, which).kind, p)
+    let tw = survey_cell(trees, cells, pl.kind, p)
     match prove_surveyed_empty(surveyed_empty(tw, nodes, 0.5 * v.pixel() * t)) {
         Some(proof) => discard_proven(proof),
         None => {},
@@ -1796,19 +1798,26 @@ fn box_fs(
     let p = eye + d * t
     let g = brick_slope(s0, clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK))), dims, atlas, smp)
     // The surface's facing and the ray's way in the world: the store's, turned as the instance is.
-    let turn = placing_of(places, which).turn
+    let turn = pl.turn
     let way = turn.rotate(d)
     let n = if dot(g, g) > 1.0e-20 { turn.rotate(normalize(g)) } else { -way }
-    // What it is made of there: its brick's substances, every other sample's place, read between
-    // by the GPU's filter.
-    let sd = vec3(f32(ax * STUFF_TEX), f32(ay * STUFF_TEX), f32(az * STUFF_TEX))
-    let st = (vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(STUFF_TEX) + clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK))) * 0.5 + vec3(0.5)) / sd
+    // Skip 3D substance atlas reads for kinds whose finish runs per pixel in `finish_fs`.
+    var sa = vec4(0.0)
+    var sb = vec4(0.0)
+    var sc = vec4(0.0)
+    if pl.kind >= KINDS || (patterned & (1 << pl.kind)) == 0 {
+        let sd = vec3(f32(ax * STUFF_TEX), f32(ay * STUFF_TEX), f32(az * STUFF_TEX))
+        let st = (vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(STUFF_TEX) + clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK))) * 0.5 + vec3(0.5)) / sd
+        sa = qa.sample_level(smp, st)
+        sb = qb.sample_level(smp, st)
+        sc = qc.sample_level(smp, st)
+    }
     WithDepthBehind {
         color: Targets5 {
             first: vec4(n, t),
-            second: qa.sample_level(smp, st),
-            third: qb.sample_level(smp, st),
-            fourth: qc.sample_level(smp, st),
+            second: sa,
+            third: sb,
+            fourth: sc,
             fifth: which + 1,
         },
         depth: NEAR / max(t * dot(way, v.forward), NEAR),
@@ -1851,22 +1860,26 @@ fn brick_ray(vary: BoxVary, eyes: [u32], tight: [u32]) -> (vec3, vec3, f32, f32)
 fn stands_here(k: u32, t: f32, p: vec3, v: View, origin: vec3, fine: f32, bias: f32, kept: [u32], mask: u32, dims: vec3, ax: u32, ay: u32, atlas: Texture3d<R16Float>, smp: Sampler) -> f32 {
     let l = log2(max(t * v.pixel(), 1.0e-9) / fine) + bias
     let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
-    // (The finest brick there no finer than asked, from this brick's level down to the level
-    // asked: its slot, its level.)
+    if k < want {
+        return -1.0
+    }
+    if k == want {
+        return 0.0
+    }
+    // Search fine-to-coarse from `want` up to `k - 1` and stop at the first resident finer brick.
     var finest = NO_SLOT
     var fk: u32 = 0
     for j in 0..LEVELS {
-        let at = k - min(j + 1, k)
-        if j < k && at >= want {
-            let found = found_in(kept, mask, at, brick_at(p, origin, fine, at))
-            if is_real(found) {
-                finest = found
-                fk = at
-            }
+        let at = want + j
+        if at >= k {
+            break
         }
-    }
-    if k < want {
-        return -1.0
+        let found = found_in(kept, mask, at, brick_at(p, origin, fine, at))
+        if is_real(found) {
+            finest = found
+            fk = at
+            break
+        }
     }
     if !is_real(finest) {
         return 0.0
@@ -2347,6 +2360,7 @@ fn sun_through(
     last_place: Texture<Rgba32Float>,
     lv: View,
     reuse: u32,
+    same_view: u32,
     fresh: u32,
     moved: u32,
     last_frame: u32,
@@ -2356,23 +2370,33 @@ fn sun_through(
     atlas: Texture3d<R16Float>,
     smp: Sampler,
 ) -> vec4 {
-    let at = place.load(u32(pixel.position.x), u32(pixel.position.y))
+    let px = u32(pixel.position.x)
+    let py = u32(pixel.position.y)
+    let at = place.load(px, py)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
         return vec4(0.0, 3.0, 0.0, 1.0)
     }
     let fp = v.pixel() * at.w
-    let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * fp
+    let xi = px / 8
+    let yi = py / 8
+    // Exact same-pixel fast path when camera, jitter, and scene are static.
+    if reuse != 0 && same_view != 0 && fresh == 0 && moved == 0 {
+        let was = last_place.load(px, py)
+        let foot = fp * max(v.across, 1.0)
+        if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(was.w - at.w) < 2.0 * foot {
+            return last_sun.load(px, py)
+        }
+    }
+    let rd = v.ray(pixel.position.xy)
+    let x = v.at + rd * at.w
+    let o = x + at.xyz * fp
     let safe_way = vec3(
         if abs(way.x) < 1.0e-12 { 1.0e-12 } else { way.x },
         if abs(way.y) < 1.0e-12 { 1.0e-12 } else { way.y },
         if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
     )
     let inv_way = vec3(1.0) / safe_way
-    let xi = u32(pixel.position.x) / 8
-    let yi = u32(pixel.position.y) / 8
     if reuse != 0 && (fresh == 0 || (xi * 5 + yi * 3 + frame) % SUN_FRESH != 0) && (moved == 0 || still_since(sun, shadows, wide, places, o, inv_way, last_frame)) {
-        let rd = v.ray(pixel.position.xy)
-        let x = v.at + rd * at.w
         let pl = lv.pixel_of(x)
         if pl.x >= 0.0 && pl.y >= 0.0 && pl.x < lv.size.x && pl.y < lv.size.y && dot(x - lv.at, lv.forward) > 0.0 {
             let was = last_place.load(u32(pl.x), u32(pl.y))
@@ -3242,6 +3266,96 @@ fn finish_fs<M: Field<Substance>>(
     }
 }
 
+/// Tile size (pixels) for `finish_tiles` and `fin_tile_vs`.
+const FIN_TILE: u32 = 16
+
+/// Classifies each 16x16 screen tile by which patterned kinds appear in it (`which` -> `places`),
+/// appending active tile coordinates into per-kind slices of `tiles`.
+@compute(8, 8)
+fn finish_tiles(
+    which: Texture<R32Uint>,
+    places: [u32],
+    width: u32,
+    height: u32,
+    patterned: u32,
+    cap: u32,
+    mask_sh: mut SharedAtomics<1>,
+    counts: mut Atomics<u32>,
+    tiles: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        mask_sh.store(i: 0, value: 0)
+    }
+    mask_sh.barrier()
+    let bx = wid.x * FIN_TILE + lid.x * 2
+    let by = wid.y * FIN_TILE + lid.y * 2
+    var m: u32 = 0
+    for dy in 0..2 {
+        let y = by + dy
+        if y < height {
+            for dx in 0..2 {
+                let x = bx + dx
+                if x < width {
+                    let w = which.load(x, y)
+                    if w > 0 {
+                        let k = placing_of(places, w - 1).kind
+                        if k < KINDS {
+                            m = m | (1 << k)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hit = m & patterned
+    if hit != 0 {
+        let _ = mask_sh.or(i: 0, value: hit)
+    }
+    mask_sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        var bits = mask_sh.load(0)
+        let packed = wid.x | (wid.y << 16)
+        for _i in 0..KINDS {
+            if bits != 0 {
+                let k = bits.trailing_zeros()
+                bits = bits & (bits - 1)
+                let slot = counts.add(i: k, value: 1)
+                if slot < cap {
+                    tiles.store(i: k * cap + slot, value: packed)
+                }
+            }
+        }
+    }
+}
+
+/// Builds one indirect `DrawArgs` per kind from `finish_tiles` counts.
+@compute(32)
+fn finish_args(counts: [u32], cap: u32, args: mut Slots<DrawArgs>, id: GlobalId) {
+    if id.x < KINDS {
+        args[id] = DrawArgs {
+            vertices: 6,
+            instances: min(counts[id.x], cap),
+            first_vertex: 0,
+            first_instance: 0,
+        }
+    }
+}
+
+/// Draws 16x16 screen quads for active tiles of kind `base / cap`.
+@vertex
+fn fin_tile_vs(tiles: [u32], base: u32, inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -> ClipPosition {
+    let t = tiles[base + ii.index]
+    let side = f32(FIN_TILE)
+    let tx = f32(t & 65535) * side
+    let ty = f32(t >> 16) * side
+    let cx = if vi.index == 1 || vi.index == 2 || vi.index == 4 { side } else { 0.0 }
+    let cy = if vi.index == 2 || vi.index == 4 || vi.index == 5 { side } else { 0.0 }
+    let uv = vec2(tx + cx, ty + cy) * inv_size
+    ClipPosition { position: vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0) }
+}
+
 /// How near (in a pixel's footprint) the last frame's point is to a pixel's for its finish to be
 /// kept (`finish_fs`).
 const FINISH_SAME: f32 = 0.5
@@ -3511,25 +3625,22 @@ pub struct Store {
     /// The boxes' depth (`boxed`), and how the atlas is read between its samples.
     pub depth: DepthTexture,
     smp: Sampler,
-    /// A frame's finishes (`finished`): what each pixel is made of, as the kinds' passes write
-    /// it, the frame's surfaces and instances and view they read, and each kind's finish's work.
+    /// The last frame's finishes (`finished`): read for temporal reuse while this frame draws
+    /// directly into `stuff_a/b/c` in a single render pass (reuses `last_place` from `sun_kept`).
     fin_a: Texture<Rgba16Float>,
     fin_b: Texture<Rgba16Float>,
     fin_c: Texture<Rgba16Float>,
-    fin_place: Texture<Rgba32Float>,
     fin_which: Texture<R32Uint>,
-    /// (And the frame before's, by turns with these: `fin_odd` says which is this frame's.)
-    fin2_a: Texture<Rgba16Float>,
-    fin2_b: Texture<Rgba16Float>,
-    fin2_c: Texture<Rgba16Float>,
-    fin2_place: Texture<Rgba32Float>,
-    fin2_which: Texture<R32Uint>,
-    fin_odd: bool,
-    fin_view: View,
     fin_last_view: View,
     fin_kept: bool,
     fin_bias: f32,
     finish_work: Vec<u32>,
+    /// Tile-binned finish lists (`finish_tiles`, `finish_args`, `fin_tile_vs`).
+    fin_counts: GpuBuffer<u32>,
+    fin_tiles: GpuBuffer<u32>,
+    fin_args: GpuBuffer<DrawArgs>,
+    fin_tile_cap: u32,
+    fin_size: vec2,
     /// The bricks a frame's boxes are drawn of (`box_listed`: those of the level asked, and the
     /// coarser ones that stand in where it is late) and their draws' arguments; the plane nodes
     /// the same (`plane_listed`).
@@ -3758,19 +3869,16 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         fin_a: texture(width: 1, height: 1),
         fin_b: texture(width: 1, height: 1),
         fin_c: texture(width: 1, height: 1),
-        fin_place: texture(width: 1, height: 1),
         fin_which: texture(width: 1, height: 1),
-        fin2_a: texture(width: 1, height: 1),
-        fin2_b: texture(width: 1, height: 1),
-        fin2_c: texture(width: 1, height: 1),
-        fin2_place: texture(width: 1, height: 1),
-        fin2_which: texture(width: 1, height: 1),
-        fin_odd: false,
         fin_kept: false,
         fin_bias: 0.0,
         fin_last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
-        fin_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
         finish_work: Vec::new(),
+        fin_counts: buffer(KINDS),
+        fin_tiles: buffer(KINDS),
+        fin_args: buffer(KINDS),
+        fin_tile_cap: 1,
+        fin_size: vec2(1.0),
         listed: append_buffer(slots),
         box_args: buffer(1),
         late_listed: append_buffer(slots),
@@ -5639,7 +5747,9 @@ impl Store {
             fine: self.fine,
             ax: self.ax,
             ay: self.ay,
+            az: self.az,
             mask: self.buckets - 1,
+            smp: self.smp.to_handle(),
             eye: eye,
             pixel: pixel,
             bias: bias,
@@ -5749,10 +5859,16 @@ impl Store {
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
         )
+        var patterned_mask: u32 = 0
+        for k in 0..min(u32(self.finish_work.len()), KINDS) {
+            if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
+                patterned_mask = patterned_mask | (1 << k)
+            }
+        }
         draw(
             pass,
             box_vs.bind(list: self.listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
             indirect: self.box_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -5760,7 +5876,7 @@ impl Store {
         draw(
             pass,
             box_vs.bind(list: self.late_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
             indirect: self.late_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -5795,48 +5911,52 @@ impl Store {
     /// and `which` are the frame's surfaces and their instances (through `v`); `stuff_a` to
     /// `stuff_c` what each is made of, written over.
     pub fn finished<W: World>(mut self, world: W, v: View, place: Texture<Rgba32Float>, which: Texture<R32Uint>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>) {
+        var patterned: u32 = 0
+        for k in 0..min(u32(self.finish_work.len()), KINDS) {
+            if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
+                patterned = patterned | (1 << k)
+            }
+        }
+        if patterned == 0 {
+            self.fin_kept = false
+            return
+        }
         label("store_finish")
         let w = stuff_a.width()
         let h = stuff_a.height()
+        let tw = (w + FIN_TILE - 1) / FIN_TILE
+        let th = (h + FIN_TILE - 1) / FIN_TILE
+        let cap = max(tw * th, 1)
+        if self.fin_tile_cap < cap {
+            self.fin_tile_cap = cap
+            self.fin_tiles = buffer(KINDS * cap)
+        }
+        self.fin_size = vec2(f32(w), f32(h))
+        write(mut self.fin_counts, 0, [0; KINDS])
+        dispatch(
+            finish_tiles.bind(which: which, places: self.places.items(), width: w, height: h, patterned: patterned, cap: self.fin_tile_cap, counts: mut self.fin_counts, tiles: mut self.fin_tiles),
+            groups: (tw, th, 1),
+        )
+        dispatch(
+            finish_args.bind(counts: self.fin_counts.items(), cap: self.fin_tile_cap, args: mut self.fin_args),
+            groups: 1,
+        )
         if self.fin_a.width() != w || self.fin_a.height() != h {
             self.fin_a = texture(width: w, height: h)
             self.fin_b = texture(width: w, height: h)
             self.fin_c = texture(width: w, height: h)
-            self.fin_place = texture(width: w, height: h)
             self.fin_which = texture(width: w, height: h)
-            self.fin2_a = texture(width: w, height: h)
-            self.fin2_b = texture(width: w, height: h)
-            self.fin2_c = texture(width: w, height: h)
-            self.fin2_place = texture(width: w, height: h)
-            self.fin2_which = texture(width: w, height: h)
             self.fin_kept = false
         }
-        self.fin_odd = !self.fin_odd
-        if self.fin_odd {
-            copy_texture(from: stuff_a.level(0), to: self.fin2_a.level_mut(0))
-            copy_texture(from: stuff_b.level(0), to: self.fin2_b.level_mut(0))
-            copy_texture(from: stuff_c.level(0), to: self.fin2_c.level_mut(0))
-            copy_texture(from: place.level(0), to: self.fin2_place.level_mut(0))
-            copy_texture(from: which.level(0), to: self.fin2_which.level_mut(0))
-        } else {
-            copy_texture(from: stuff_a.level(0), to: self.fin_a.level_mut(0))
-            copy_texture(from: stuff_b.level(0), to: self.fin_b.level_mut(0))
-            copy_texture(from: stuff_c.level(0), to: self.fin_c.level_mut(0))
-            copy_texture(from: place.level(0), to: self.fin_place.level_mut(0))
-            copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
-        }
-        self.fin_view = v
-        self.doing = FINISHING
-        world.each(0, mut self)
-        if self.fin_odd {
-            copy_texture(from: self.fin2_a.level(0), to: stuff_a.level_mut(0))
-            copy_texture(from: self.fin2_b.level(0), to: stuff_b.level_mut(0))
-            copy_texture(from: self.fin2_c.level(0), to: stuff_c.level_mut(0))
-        } else {
-            copy_texture(from: self.fin_a.level(0), to: stuff_a.level_mut(0))
-            copy_texture(from: self.fin_b.level(0), to: stuff_b.level_mut(0))
-            copy_texture(from: self.fin_c.level(0), to: stuff_c.level_mut(0))
-        }
+        let reuse: u32 = if self.fin_kept && self.last_kept && self.last_place.width() == w && self.last_place.height() == h { 1 } else { 0 }
+        let inv_size = vec2(1.0) / max(self.fin_size, vec2(1.0))
+        var fp = FinishPass { store: self, pass: begin_pass3(mut stuff_a, mut stuff_b, mut stuff_c, keep: true), v: v, place: place, which: which, reuse: reuse, inv_size: inv_size }
+        world.each(0, mut fp)
+        fp.pass.end()
+        copy_texture(from: stuff_a.level(0), to: self.fin_a.level_mut(0))
+        copy_texture(from: stuff_b.level(0), to: self.fin_b.level_mut(0))
+        copy_texture(from: stuff_c.level(0), to: self.fin_c.level_mut(0))
+        copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
         self.fin_last_view = v
         self.fin_kept = true
     }
@@ -5864,11 +5984,12 @@ impl Store {
             self.shadows_made(way)
             self.clear_made(way)
         }
+        let same_pixel = same_view && self.last_view.jitter == v.jitter
         let pass = begin_pass(mut states, keep: false)
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, last_frame: self.last_frame, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, last_frame: self.last_frame, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
             vertices: 3,
         )
         pass.end()
@@ -6120,6 +6241,39 @@ impl Store {
     }
 }
 
+/// Single-pass finish sink: draws every patterned kind's active 16x16 tiles into one open
+/// `Pass3` over `stuff_a/b/c`, keeping all work inside TBDR tile memory on Apple GPUs.
+borrow struct FinishPass {
+    store: borrow Store,
+    pass: Pass3<Rgba16Float, Rgba16Float, Rgba16Float>,
+    v: View,
+    place: borrow Texture<Rgba32Float>,
+    which: borrow Texture<R32Uint>,
+    reuse: u32,
+    inv_size: vec2,
+}
+
+impl Things for FinishPass {
+    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, _body: u32, _join: f32) {
+        if i >= u32(self.store.of_thing.len()) {
+            return
+        }
+        let k = self.store.of_thing[i]
+        if k == NO_KIND || self.store.sources[k] != i {
+            return
+        }
+        if self.store.kind_shown[k] > 0 && k < u32(self.store.finish_work.len()) && self.store.finish_work[k] <= FINISH_WORK_MOST {
+            let m = matter(field.unplaced().translate(self.store.shifts[k]))
+            draw(
+                self.pass,
+                fin_tile_vs.bind(tiles: self.store.fin_tiles.items(), base: k * self.store.fin_tile_cap, inv_size: self.inv_size),
+                finish_fs.bind(m: m, kind: k, v: self.v, place: self.place, which: self.which, places: self.store.places.items(), reuse: self.reuse, frame: self.store.frame, lv: self.store.fin_last_view, last_place: self.store.last_place, last_which: self.store.fin_which, last_a: self.store.fin_a, last_b: self.store.fin_b, last_c: self.store.fin_c, origin: self.store.origin, fine: self.store.fine, bias: self.store.fin_bias, mask: self.store.buckets - 1, ax: self.store.ax, ay: self.store.ay, az: self.store.az, kept: self.store.kept.items(), atlas: self.store.atlas, smp: self.store.smp),
+                indirect: self.store.fin_args.at(k),
+            )
+        }
+    }
+}
+
 /// A pass of the store over a world's things (`World::each`): as `Store::doing` says, each
 /// thing's kind measured (`Store::measured`), each thing placed (`Store::placed`), or, for the
 /// thing each kind is baked from, its kernels' runs sized, or run, its field its own
@@ -6142,24 +6296,6 @@ impl Things for Store {
             return
         }
         let m = matter(field.unplaced().translate(self.shifts[k]))
-        if self.doing == FINISHING {
-            // (A kind none of whose things is loaded has no pixel.)
-            if self.kind_shown[k] > 0 && k < u32(self.finish_work.len()) && self.finish_work[k] <= FINISH_WORK_MOST {
-                // (Into this frame's set, the last frame's read: `fin_odd`. Where an instance moved,
-                // its last finishes are not its points': none stands.)
-                let reuse: u32 = if self.fin_kept { 1 } else { 0 }
-                if self.fin_odd {
-                    let pass = begin_pass3(mut self.fin2_a, mut self.fin2_b, mut self.fin2_c, keep: true)
-                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin2_place, which: self.fin2_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin_place, last_which: self.fin_which, last_a: self.fin_a, last_b: self.fin_b, last_c: self.fin_c, origin: self.origin, fine: self.fine, bias: self.fin_bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), atlas: self.atlas, smp: self.smp), vertices: 3)
-                    pass.end()
-                } else {
-                    let pass = begin_pass3(mut self.fin_a, mut self.fin_b, mut self.fin_c, keep: true)
-                    draw(pass, cover, finish_fs.bind(m: m, kind: k, v: self.fin_view, place: self.fin_place, which: self.fin_which, places: self.places.items(), reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.fin2_place, last_which: self.fin2_which, last_a: self.fin2_a, last_b: self.fin2_b, last_c: self.fin2_c, origin: self.origin, fine: self.fine, bias: self.fin_bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), atlas: self.atlas, smp: self.smp), vertices: 3)
-                    pass.end()
-                }
-            }
-            return
-        }
         if self.doing == SIZING {
             let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
             let n = TEX * TEX * TEX

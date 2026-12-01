@@ -2776,8 +2776,10 @@ impl<'c, 'a> Fl<'c, 'a> {
                     }
                 });
                 if r.is_none() {
-                    let handle =
-                        self.cx.checked.program.lang_of_ty(pt) == Some(Lang::Texture3dHandle);
+                    let handle = matches!(
+                        self.cx.checked.program.lang_of_ty(pt),
+                        Some(Lang::Texture3dHandle | Lang::SamplerHandle)
+                    );
                     let d = if handle {
                         Diagnostic::new(
                             codes::E0702,

@@ -468,7 +468,7 @@ pub fn hides_texture_handle(p: &Program, t: TyId, within: bool, depth: u32) -> b
         return false;
     }
     match p.types.kind(t) {
-        _ if p.lang_of_ty(t) == Some(Lang::Texture3dHandle) => within,
+        _ if matches!(p.lang_of_ty(t), Some(Lang::Texture3dHandle | Lang::SamplerHandle)) => within,
         TyKind::Tuple(ts) => ts.iter().any(|&e| hides_texture_handle(p, e, true, depth + 1)),
         &TyKind::Array(e, _) => hides_texture_handle(p, e, true, depth + 1),
         TyKind::Adt(a, args) if p.adt(*a).lang.is_none() => {
@@ -504,7 +504,8 @@ fn holds_texture_handle(p: &Program, t: TyId, depth: u32) -> bool {
         return false;
     }
     p.fields_of(*a, args, None).into_iter().any(|ft| {
-        p.lang_of_ty(ft) == Some(Lang::Texture3dHandle) || holds_texture_handle(p, ft, depth + 1)
+        matches!(p.lang_of_ty(ft), Some(Lang::Texture3dHandle | Lang::SamplerHandle))
+            || holds_texture_handle(p, ft, depth + 1)
     })
 }
 
@@ -536,7 +537,9 @@ fn check_group(
             );
         } else if lang.is_some_and(Lang::is_texture_or_sampler) {
             // A handle is a value, and a group holds it so.
-            if d.mode == RetMode::Owned && lang != Some(Lang::Texture3dHandle) {
+            if d.mode == RetMode::Owned
+                && !matches!(lang, Some(Lang::Texture3dHandle | Lang::SamplerHandle))
+            {
                 out.push(Diagnostic::new(
                     codes::E0602,
                     span,

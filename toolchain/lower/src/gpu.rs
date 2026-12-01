@@ -435,7 +435,7 @@ fn resource_class(cx: &Cx, ty: TyId) -> Option<ParamClass> {
         (Lang::Texture3d | Lang::Texture3dHandle, _) => colour(ir::TexDim::D3),
         (Lang::DepthTexture, _) => depth(ir::TexDim::D2),
         (Lang::DepthTextureArray, _) => depth(ir::TexDim::D2Array),
-        (Lang::Sampler, _) => ParamClass::Sampler { comparison: false },
+        (Lang::Sampler | Lang::SamplerHandle, _) => ParamClass::Sampler { comparison: false },
         (Lang::ComparisonSampler, _) => ParamClass::Sampler { comparison: true },
         (Lang::GpuSpan, TyKind::Adt(_, args)) => {
             ParamClass::Buffer { elem: args[0], read_write: false, atomic: false }
@@ -1977,6 +1977,7 @@ pub(crate) fn intrinsic(
             | Lang::Texture3dSampleLevel
             | Lang::Texture3dLoad
             | Lang::Texture3dHandleLoad
+            | Lang::Texture3dHandleSampleLevel
             | Lang::ArraySample
             | Lang::ArraySampleLevel
             | Lang::ArraySampleGrad
@@ -2401,6 +2402,7 @@ fn texture_read(
         Lang::TextureSample | Lang::ArraySample | Lang::CubeSample => T::Sample,
         Lang::TextureSampleLevel
         | Lang::Texture3dSampleLevel
+        | Lang::Texture3dHandleSampleLevel
         | Lang::ArraySampleLevel
         | Lang::CubeSampleLevel
         | Lang::MipStepSample => T::SampleLevel,

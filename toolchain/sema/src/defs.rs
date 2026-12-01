@@ -335,6 +335,7 @@ impl Lang {
                         | Lang::DepthTexture
                         | Lang::Texture3d
                         | Lang::Texture3dHandle
+                        | Lang::SamplerHandle
                         | Lang::TextureArray
                         | Lang::Cubemap
                         | Lang::DepthTextureArray
@@ -593,7 +594,9 @@ lang_items! {
     Texture3dSampleLevel = "std::gpu::texture3d_sample_level",
     Texture3dLoad = "std::gpu::texture3d_load",
     Texture3dHandle = "std::gpu::Texture3dHandle",
+    SamplerHandle = "std::gpu::SamplerHandle",
     Texture3dHandleLoad = "std::gpu::texture3d_handle_load",
+    Texture3dHandleSampleLevel = "std::gpu::texture3d_handle_sample_level",
     TextureWidth = "std::gpu::texture_width",
     TextureHeight = "std::gpu::texture_height",
     TextureDepth = "std::gpu::texture_depth",
