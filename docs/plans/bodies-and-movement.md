@@ -441,6 +441,7 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-11-30 | `p1-oom` (L4): s1 played over the whole import (out of the GPU's memory at 4,096 worlds), stopped by a signal | 1.33 |
 | 2026-11-30 | `p1` (L4): s1 played over the whole import, each clip to its end: each clip's result and the filtered capture, done | 1.73 |
 | 2026-11-30 | `l1` (L4): a locomotion specialist: 100STYLE's and ACCAD's training clips (their test clips held out), y1's end, 1500 updates, done | 6.02 |
+| 2026-11-30 | `s2` (L4): one net (1024,512,256) taught by w2, k3 (karate) and l1 (100STYLE and ACCAD) on the whole import, DAgger, 800 steps, done | 3.09 |
 
 #### A new machine
 
@@ -1265,7 +1266,10 @@ removes the faults of the retarget: slide, penetration and forces that cannot oc
   hips' flexion 2.6 to 3.2 against 0.1 to 0.2; 100STYLE's walks 0.0 to 0.7), the ankles two thirds
   of those frames lengthening (landing) and a third shortening (push-off), the knees half and
   half: strength past the isometric while lengthening (`r2`, no gain) would serve some of them.
-  `s2`: one net taught by `w2`, `k3` and `l1`.
+  `s2` (one net taught by `w2`, `k3` and `l1`, 800 steps, 3.09 units): 86.8, 88.3, 88.5, 89.6% of
+  the training clips and 82.2, 83.9, 83.7, 84.1% of the test clips at 200 to 800 (`s1` 88.6 and
+  82.8%): 100STYLE 93 and 82%, the multi-activity set 88 and 95%, karate 77 and 73%, ACCAD 63 and
+  62%, CeTI 94 and 91%, pushes 100 and 100%.
 - Deferred: a hip whose abduction grows as it bends (athletes about 37 degrees with the leg
   straight and 65 with the hip bent, de Ste Croix 2020, against the body's one 39). No hip
   joint is among the joints most often at their ends in any source; it serves the high kicks,
