@@ -374,9 +374,15 @@ These do not yet hold:
 
 Do these in the order that the owner sets.
 
-- **Edits.** Done: a thing cut since the last frame, its kind its alone, is made again by the
-  store within its cuts' box (`Store::reshaped`). Open: an edit that adds matter outside the
-  kind's box, and a cut of a kind that other things share (it needs a kind of its own first).
+- **Edits.** Done: a thing cut since the last frame, its kind its alone, is made again in place by
+  the store within its cuts' box (`Store::reshaped`). A cut of a kind shared by other things
+  (`!alone_in`) and an edit that adds matter (`edit_base_hash() == None`, including outside the
+  kind's original box) fork a dedicated kind with `extent(own)` and hand off without a single-frame
+  blink in `Store::kinds_placed` (keeping the previous kind drawn until the new kind's tree and
+  coarsest bricks are ready, then freeing the old kind if unreferenced); subsequent cuts on the
+  forked kind take the fast in-place `reshaped` path. Held by the gate on SCENE 12 VIEW 0 (in-place
+  cuts) and SCENE 12 VIEW 1 (shared-kind cut + outside-box addition + follow-up in-place cut: 0
+  holes, 0 extras, 0.34% hits > 0.5 px, 0.29° mean facing, 0.47% colours > 8/255).
 - **Pieces at build.** Done: a material says whether it is brittle, its fracture toughness and
   its Young's modulus (`std::field::Fracture`, held to real matter's ranges by
   `check_material`). The engine works out the size of its fragments as it breaks strained at a
@@ -539,8 +545,6 @@ None. All targets of section 2 hold on the M4.
 
 ### Other items that are open
 
-- Phase 12, edits: an edit that adds matter outside the kind's box, and a cut of a kind that
-  other things share.
 - Phase 12, pieces: the count of a thing's fragments is a literal that a test holds to the cut
   (the length of an array cannot come from a call). A field thinner than a pixel is drawn a
   pixel wide.
