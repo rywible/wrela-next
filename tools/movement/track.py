@@ -1477,6 +1477,7 @@ def main():
         a.worlds = a.variants
     t0 = time.time()
     with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
+        n_frames = refs.shape[0]
         sim = Sim(a.model, head, refs, a.worlds, dev, a.substeps, gen)
         del refs
         import gc
@@ -1491,7 +1492,7 @@ def main():
         sim.vel_scale = a.vel_scale
         sim.rate_weight = a.rate_weight
         sim.sole_weight = a.sole_weight
-        print(f"sim: {a.worlds} worlds, {len(head['names'])} clips, {refs.shape[0]} frames, "
+        print(f"sim: {a.worlds} worlds, {len(head['names'])} clips, {n_frames} frames, "
               f"{sim.active.numel()} active bodies, {sim.mjm.nu} actuators, "
               f"set up in {time.time() - t0:.0f} s", flush=True)
         sim.reset(torch.ones(a.worlds, dtype=torch.bool, device=dev))
