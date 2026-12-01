@@ -878,7 +878,7 @@ class Guard:
 
 
 
-def play(sim, agent, norm, clips, most_frames=None, record=False, push=None):
+def play(sim, agent, norm, clips, most_frames=None, record=False, push=None, on_clip=None):
     """The clips `clips` (indices) played by the net from their first frames (its mean action),
     `sim.n` at a time, to their ends (or `most_frames`): for each, whether it was followed to its
     end with no fall, the frame it fell at (or its length), the mean distance of a segment from
@@ -960,9 +960,15 @@ def play(sim, agent, norm, clips, most_frames=None, record=False, push=None):
                                                   sim.rate)}
             if record:
                 n = min(int(fell_at[j]), len(frames))
-                entry["qpos"] = torch.stack([f[j] for f in frames[:n]]).float().numpy()
-                entry["extra"] = torch.stack([e[j] for e in extras[:n]]).numpy()
+                q_arr = torch.stack([f[j] for f in frames[:n]]).float().numpy()
+                e_arr = torch.stack([e[j] for e in extras[:n]]).numpy()
+                if on_clip is not None:
+                    on_clip(entry, q_arr, e_arr)
+                else:
+                    entry["qpos"] = q_arr
+                    entry["extra"] = e_arr
             out.append(entry)
+        del joints, frames, extras
     return out
 
 
@@ -1179,22 +1185,32 @@ def filtered(sim, agent, norm, head, push=None):
     """Every clip played to its end by the net, as the simulator moved the body (each frame's
     qpos, up to a fall): the filtered capture (`WFLT`: a u32 length and a JSON head of each clip's
     name, set, whether it was followed and its frames; then zlib of the float32 qpos, clip after
-    clip)."""
-    # The longest clips first, so each batch's clips end near together (a batch plays as long as
-    # its longest clip).
+    clip). Streams each clip directly into zlib so peak host RAM stays small on 12 GB VMs."""
     order = sorted(range(sim.starts.shape[0]), key=lambda c: -int(sim.lengths[c]))
-    results = play(sim, agent, norm, order, record=True, push=push)
-    clips, chunks = [], []
-    for r in results:
-        clips.append({"name": head["names"][r["clip"]], "set": (head.get("sets") or ["training"] * 99999)[r["clip"]],
-                      "followed": r["followed"], "frames": int(r["qpos"].shape[0]),
-                      "length": int(sim.lengths[r["clip"]]), "mean_segment_mm": 1000.0 * r["mean_m"]})
-        chunks.append(r["qpos"].astype("<f4"))
-    body = zlib.compress(np.concatenate(chunks).tobytes(), 6)
+    clips = []
+    z_q = zlib.compressobj(4)
+    z_e = zlib.compressobj(4)
+    q_parts, e_parts = [], []
+
+    def _on_clip(entry, q_arr, e_arr):
+        clips.append({"name": head["names"][entry["clip"]],
+                      "set": (head.get("sets") or ["training"] * 99999)[entry["clip"]],
+                      "followed": entry["followed"], "frames": int(q_arr.shape[0]),
+                      "length": int(sim.lengths[entry["clip"]]), "mean_segment_mm": 1000.0 * entry["mean_m"]})
+        cq = z_q.compress(np.ascontiguousarray(q_arr, dtype="<f4").tobytes())
+        if cq:
+            q_parts.append(cq)
+        ce = z_e.compress(np.ascontiguousarray(e_arr, dtype="<f2").tobytes())
+        if ce:
+            e_parts.append(ce)
+
+    results = play(sim, agent, norm, order, record=True, push=push, on_clip=_on_clip)
+    q_parts.append(z_q.flush())
+    e_parts.append(z_e.flush())
+    body = b"".join(q_parts)
+    xs = b"".join(e_parts)
+    del q_parts, e_parts
     h = json.dumps({"clips": clips, "nq": head["nq"], "rate": head["rate"]}).encode()
-    # Beside it (`WFLX`, `filtered_extra.bin`): each frame's action, servos' forces and contact
-    # forces (`extra_of`, float16), the same frames clip after clip.
-    xs = zlib.compress(np.concatenate([r["extra"].astype("<f2") for r in results]).tobytes(), 6)
     xh = json.dumps({"clips": [c["name"] for c in clips], "frames": [c["frames"] for c in clips],
                      "columns": {"action": sim.mjm.nu, "servo_force": sim.mjm.nu,
                                  "contact_force": 3 * (sim.active.numel() - 1), "momentum": 3},
@@ -1260,21 +1276,31 @@ def distill(run, sim, student, teachers, norms, pick, norm, a, gen, t0, head):
     dev = sim.dev
     opt = torch.optim.Adam(student.parameters(), lr=a.distill_lr)
     t_eval = {}
-    if not getattr(a, "skip_teacher_eval", False):
-        for k, (t, nk) in enumerate(zip(teachers, norms)):
-            t_eval[k] = evaluate(sim, t, nk)
-            print(f"evaluate teacher {k}: {json.dumps(t_eval[k])}", flush=True)
-        if len(teachers) == 1:
-            t_eval = t_eval[0]
-    s_eval = evaluate(sim, student, norm)
-    print(f"evaluate at 0 (init): {json.dumps(s_eval)}", flush=True)
-    if dev == "cuda":
-        torch.cuda.empty_cache()
-    best = {"followed": s_eval["training"].get("followed", 0.0), "step": 0, "evaluation": s_eval,
-            "agent": {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}}
+    start_step, samples = 1, 0
+    best = None
+    state = run.resume()
+    if state is not None and "student" in state:
+        student.load_state_dict({k: v.to(dev) for k, v in state["student"].items()})
+        opt.load_state_dict(state["opt"])
+        start_step = int(state["step"]) + 1
+        samples = int(state["samples"])
+        best = state["best"]
+        print(f"distill: resumed at step {start_step - 1} (best followed {best['followed']:.3f})", flush=True)
+    else:
+        if not getattr(a, "skip_teacher_eval", False):
+            for k, (t, nk) in enumerate(zip(teachers, norms)):
+                t_eval[k] = evaluate(sim, t, nk)
+                print(f"evaluate teacher {k}: {json.dumps(t_eval[k])}", flush=True)
+            if len(teachers) == 1:
+                t_eval = t_eval[0]
+        s_eval = evaluate(sim, student, norm)
+        print(f"evaluate at 0 (init): {json.dumps(s_eval)}", flush=True)
+        if dev == "cuda":
+            torch.cuda.empty_cache()
+        best = {"followed": s_eval["training"].get("followed", 0.0), "step": 0, "evaluation": s_eval,
+                "agent": {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}}
     sim.reset(torch.ones(sim.n, dtype=torch.bool, device=dev))
-    samples = 0
-    for step in range(1, a.steps + 1):
+    for step in range(start_step, a.steps + 1):
         beta = max(0.0, 1.0 - (step - 1) / max(a.distill_mix * a.steps, 1.0))
         obs, tgt = [], []
         loss_sum = 0.0
@@ -1326,8 +1352,17 @@ def distill(run, sim, student, teachers, norms, pick, norm, a, gen, t0, head):
             if s_eval["training"].get("followed", 0.0) >= best["followed"]:
                 best = {"followed": s_eval["training"].get("followed", 0.0), "step": step, "evaluation": s_eval,
                         "agent": {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}}
+            run.checkpoint(step, {
+                "student": {k: v.detach().cpu() for k, v in student.state_dict().items()},
+                "opt": opt.state_dict(), "norm": norm.state(), "step": step,
+                "samples": samples, "best": best, "hidden": a.hidden, "arch": a.arch, "args": vars(a),
+            })
             sim.reset(torch.ones(sim.n, dtype=torch.bool, device=dev))
-    import io
+    import gc, io
+    del teachers, norms, opt
+    gc.collect()
+    if dev == "cuda":
+        torch.cuda.empty_cache()
     student.load_state_dict({k: v.to(dev) for k, v in best["agent"].items()})
     buf = io.BytesIO()
     torch.save({"agent": best["agent"], "norm": norm.state(), "hidden": a.hidden, "arch": a.arch,
@@ -1443,6 +1478,9 @@ def main():
     t0 = time.time()
     with wp.ScopedDevice("cuda:0" if dev == "cuda" else "cpu"):
         sim = Sim(a.model, head, refs, a.worlds, dev, a.substeps, gen)
+        del refs
+        import gc
+        gc.collect()
         sim.start_share = a.start_share
         sim.fall_mean = a.fall_mean
         sim.perturb = a.perturb
