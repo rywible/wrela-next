@@ -144,10 +144,11 @@ class BodySim:
         self.kp = torch.tensor(self.mjm.actuator_gainprm[:, 0], device=dev, dtype=torch.float32)
         self.kv = torch.tensor(-self.mjm.actuator_biasprm[:, 2], device=dev, dtype=torch.float32)
         self.fmax = torch.tensor(self.mjm.actuator_forcerange[:, 1], device=dev, dtype=torch.float32)
-        # Identify terminal foot/paw bodies (lowest resting bodies within 6 cm of y = 0).
+        # Identify terminal foot/paw bodies (lowest articulated bodies within 18% of root height).
         ys = np.array([mjd.xpos[b, 1] for b in range(1, self.mjm.nbody)])
+        foot_h = max(0.015, 0.18 * self.root_h)
         self.feet = torch.tensor(
-            [b for b in range(1, self.mjm.nbody) if mjd.xpos[b, 1] < 0.08 and self.mjm.body_jntnum[b] > 0],
+            [b for b in range(1, self.mjm.nbody) if mjd.xpos[b, 1] < foot_h and self.mjm.body_jntnum[b] > 0],
             device=dev, dtype=torch.long,
         )
         if self.feet.numel() == 0:
@@ -291,7 +292,8 @@ def eval_gait_sweep(sim, agent, norm, froude_list, frames=180, kept=8):
             if t >= 30:  # steady state after 1 s acceleration
                 energy += power * (1.0 / sim.rate) * alive.float()
                 dist += dz * alive.float()
-                on_ground = (sim.xpos[:, sim.feet, 1] < 0.045).float().mean(-1)
+                contact_h = max(0.012, 0.08 * sim.leg_len)
+                on_ground = (sim.xpos[:, sim.feet, 1] < contact_h).float().mean(-1)
                 duty_sum += on_ground * alive.float()
                 if alive.any():
                     speed_errs.append((sim.qvel[alive, 2] - speed).abs().cpu())

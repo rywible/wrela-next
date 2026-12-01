@@ -1,0 +1,255 @@
+// A laboratory rat body for phase 6 step 7 (docs/plans/bodies-and-movement.md): validates that
+// the capture-free energy-per-metre objective (`tools/movement/quadruped.py`) generalizes across
+// ~100x body mass (0.35 kg rat vs 31.9 kg hound) and reproduces published rat locomotion gaits
+// (Monsees et al. 2022, CC0; Gillis & Biewener 2001). Declared with the exact same `engine::body`
+// types: `Kind::Chain` spine/tail, `Kind::Slide` scapula, cross-section strengths, and `masses`.
+
+use engine::body::body::{Body, Pose, Segment, Span, body, on}
+use engine::body::joint::{Frame, Joint, Kind, NONE, chain_joint}
+use engine::body::mass::{Mass, masses}
+use engine::body::skin::{Cone, End, spans_of}
+use engine::body::strength::from_cross_sections
+use engine::body::sweep::cleared
+use engine::matter::density::{Density, density}
+use std::field::{RoundCone, SmoothUnionAll, Surface, With, round_cone}
+use std::math::PI
+use std::quat::Quat
+
+pub const PELVIS: u32 = 0
+pub const LUMBAR: u32 = 1
+pub const THORAX: u32 = 2
+pub const NECK: u32 = 3
+pub const HEAD: u32 = 4
+pub const TAIL: u32 = 5
+pub const SCAPULA_LEFT: u32 = 8
+pub const SCAPULA_RIGHT: u32 = 12
+pub const FEMUR_LEFT: u32 = 16
+pub const FEMUR_RIGHT: u32 = 20
+
+pub const SEGMENTS: u32 = 24
+pub const FREEDOM: u32 = 49
+pub const PART_COUNT: u32 = 24
+
+const DEG: f32 = PI / 180.0
+const RAT_TISSUE: Density = density(1060.0)
+
+fn about_x(a: f32) -> Quat {
+    Quat::axis_angle(vec3(1.0, 0.0, 0.0), a)
+}
+
+fn joint(kind: Kind, parent: u32, t: vec3, turn: f32, lo: vec3, hi: vec3) -> Joint {
+    Joint { kind, parent, at: Frame { q: about_x(turn), t }, lo: lo * DEG, hi: hi * DEG, strength: vec3(1.0) }
+}
+
+fn segment(j: Joint, length: f32) -> Segment {
+    Segment { joint: j, tip: vec3(0.0, length, 0.0) }
+}
+
+fn segment_list() -> [Segment; SEGMENTS] {
+    var s = [segment(joint(Kind::Fixed, NONE, vec3(0.0), 0.0, vec3(0.0), vec3(0.0)), 0.03); SEGMENTS]
+    s[PELVIS] = segment(
+        Joint {
+            kind: Kind::Fixed,
+            parent: NONE,
+            at: Frame { q: about_x(0.5 * PI), t: vec3(0.0, 0.056, -0.06) },
+            lo: vec3(0.0),
+            hi: vec3(0.0),
+            strength: vec3(0.0),
+        },
+        0.030,
+    )
+    s[LUMBAR] = segment(
+        chain_joint(
+            parent: PELVIS,
+            at: Frame { q: Quat::identity(), t: vec3(0.0, 0.030, 0.0) },
+            seg_len: 0.042,
+            flex_lo: -8.0,
+            flex_hi: 10.0,
+            lat_max: 7.0,
+            twist_max: 4.0,
+            strength: vec3(1.0),
+        ),
+        0.042,
+    )
+    s[THORAX] = segment(
+        chain_joint(
+            parent: LUMBAR,
+            at: Frame { q: Quat::identity(), t: vec3(0.0, 0.042, 0.0) },
+            seg_len: 0.048,
+            flex_lo: -5.0,
+            flex_hi: 6.0,
+            lat_max: 5.0,
+            twist_max: 4.0,
+            strength: vec3(1.0),
+        ),
+        0.048,
+    )
+    s[NECK] = segment(
+        chain_joint(
+            parent: THORAX,
+            at: Frame { q: about_x(-0.25), t: vec3(0.0, 0.048, 0.0) },
+            seg_len: 0.022,
+            flex_lo: -12.0,
+            flex_hi: 12.0,
+            lat_max: 10.0,
+            twist_max: 8.0,
+            strength: vec3(1.0),
+        ),
+        0.022,
+    )
+    s[HEAD] = segment(
+        joint(Kind::Ball, NECK, vec3(0.0, 0.022, 0.0), 0.25, vec3(-35.0, -30.0, -25.0), vec3(35.0, 30.0, 25.0)),
+        0.042,
+    )
+    s[TAIL] = segment(
+        chain_joint(
+            parent: PELVIS,
+            at: Frame { q: about_x(2.90), t: vec3(0.0, -0.005, 0.0) },
+            seg_len: 0.055,
+            flex_lo: -8.0,
+            flex_hi: 8.0,
+            lat_max: 8.0,
+            twist_max: 3.0,
+            strength: vec3(1.0),
+        ),
+        0.055,
+    )
+    s[TAIL + 1] = segment(
+        chain_joint(
+            parent: TAIL,
+            at: Frame { q: Quat::identity(), t: vec3(0.0, 0.055, 0.0) },
+            seg_len: 0.055,
+            flex_lo: -8.0,
+            flex_hi: 8.0,
+            lat_max: 8.0,
+            twist_max: 3.0,
+            strength: vec3(1.0),
+        ),
+        0.055,
+    )
+    s[TAIL + 2] = segment(
+        chain_joint(
+            parent: TAIL + 1,
+            at: Frame { q: Quat::identity(), t: vec3(0.0, 0.055, 0.0) },
+            seg_len: 0.055,
+            flex_lo: -8.0,
+            flex_hi: 8.0,
+            lat_max: 8.0,
+            twist_max: 3.0,
+            strength: vec3(1.0),
+        ),
+        0.055,
+    )
+    for side in 0..2 {
+        let sx = if side == 0 { 0.020 } else { -0.020 }
+        let f = SCAPULA_LEFT + 4 * side
+        s[f] = segment(
+            Joint {
+                kind: Kind::Slide,
+                parent: THORAX,
+                at: Frame { q: about_x(0.5 * PI - 0.45), t: vec3(sx, 0.025, 0.004) },
+                lo: vec3(-0.006, -0.004, -25.0 * DEG),
+                hi: vec3(0.006, 0.004, 25.0 * DEG),
+                strength: vec3(1.0),
+            },
+            0.018,
+        )
+        s[f + 1] = segment(
+            joint(Kind::Ball, f, vec3(0.0, 0.018, 0.0), 0.90, vec3(-55.0, -20.0, -20.0), vec3(55.0, 20.0, 20.0)),
+            0.018,
+        )
+        s[f + 2] = segment(
+            joint(Kind::Hinge, f + 1, vec3(0.0, 0.018, 0.0), -0.45, vec3(-100.0, 0.0, 0.0), vec3(25.0, 0.0, 0.0)),
+            0.015,
+        )
+        s[f + 3] = segment(
+            joint(Kind::Hinge, f + 2, vec3(0.0, 0.015, 0.0), -0.5 * PI, vec3(-45.0, 0.0, 0.0), vec3(60.0, 0.0, 0.0)),
+            0.014,
+        )
+        let h = FEMUR_LEFT + 4 * side
+        s[h] = segment(
+            joint(Kind::Ball, PELVIS, vec3(sx, 0.005, 0.004), 0.5 * PI - 0.55, vec3(-65.0, -25.0, -20.0), vec3(55.0, 25.0, 20.0)),
+            0.021,
+        )
+        s[h + 1] = segment(
+            joint(Kind::Hinge, h, vec3(0.0, 0.021, 0.0), 1.05, vec3(-30.0, 0.0, 0.0), vec3(95.0, 0.0, 0.0)),
+            0.022,
+        )
+        s[h + 2] = segment(
+            joint(Kind::Hinge, h + 1, vec3(0.0, 0.022, 0.0), -0.70, vec3(-95.0, 0.0, 0.0), vec3(35.0, 0.0, 0.0)),
+            0.0105,
+        )
+        s[h + 3] = segment(
+            joint(Kind::Hinge, h + 2, vec3(0.0, 0.0105, 0.0), -1.37, vec3(-45.0, 0.0, 0.0), vec3(60.0, 0.0, 0.0)),
+            0.018,
+        )
+    }
+    s
+}
+
+fn cone(on_a: u32, a: vec3, ra: f32, on_b: u32, b: vec3, rb: f32, at: u32) -> Cone {
+    Cone { a: End { on: on_a, at: a }, ra, b: End { on: on_b, at: b }, rb, span: on(at) }
+}
+
+fn part_list() -> [Cone; PART_COUNT] {
+    let z = vec3(0.0)
+    var p = [cone(0, z, 0.0, 0, z, 0.0, 0); PART_COUNT]
+    p[0] = cone(PELVIS, z, 0.022, PELVIS, vec3(0.0, 0.030, 0.0), 0.026, PELVIS)
+    p[1] = cone(LUMBAR, z, 0.026, LUMBAR, vec3(0.0, 0.042, 0.0), 0.028, LUMBAR)
+    p[2] = cone(THORAX, z, 0.027, THORAX, vec3(0.0, 0.048, 0.0), 0.022, THORAX)
+    p[3] = cone(NECK, z, 0.018, NECK, vec3(0.0, 0.022, 0.0), 0.016, NECK)
+    p[4] = cone(HEAD, z, 0.016, HEAD, vec3(0.0, 0.042, 0.0), 0.007, HEAD)
+    p[5] = cone(TAIL, z, 0.0055, TAIL, vec3(0.0, 0.055, 0.0), 0.0045, TAIL)
+    p[6] = cone(TAIL + 1, z, 0.0045, TAIL + 1, vec3(0.0, 0.055, 0.0), 0.0035, TAIL + 1)
+    p[7] = cone(TAIL + 2, z, 0.0035, TAIL + 2, vec3(0.0, 0.055, 0.0), 0.0020, TAIL + 2)
+    for side in 0..2 {
+        let f = SCAPULA_LEFT + 4 * side
+        let i = 8 + 4 * side
+        p[i] = cone(f, z, 0.007, f, vec3(0.0, 0.018, 0.0), 0.007, f)
+        p[i + 1] = cone(f + 1, z, 0.007, f + 1, vec3(0.0, 0.018, 0.0), 0.0055, f + 1)
+        p[i + 2] = cone(f + 2, z, 0.005, f + 2, vec3(0.0, 0.015, 0.0), 0.0045, f + 2)
+        p[i + 3] = cone(f + 3, z, 0.0045, f + 3, vec3(0.0, 0.014, 0.0), 0.0045, f + 3)
+
+        let h = FEMUR_LEFT + 4 * side
+        let k = 16 + 4 * side
+        p[k] = cone(h, z, 0.010, h, vec3(0.0, 0.021, 0.0), 0.0075, h)
+        p[k + 1] = cone(h + 1, z, 0.007, h + 1, vec3(0.0, 0.022, 0.0), 0.005, h + 1)
+        p[k + 2] = cone(h + 2, z, 0.0048, h + 2, vec3(0.0, 0.0105, 0.0), 0.0045, h + 2)
+        p[k + 3] = cone(h + 3, z, 0.0045, h + 3, vec3(0.0, 0.018, 0.0), 0.0045, h + 3)
+    }
+    p
+}
+
+pub const PARTS: [Cone; PART_COUNT] = part_list()
+pub const SPANS: [Span; PART_COUNT] = spans_of(PARTS)
+
+fn at_rest(b: Body<SEGMENTS>) -> Pose<FREEDOM> {
+    b.rest()
+}
+
+@fuel(2 ** 38)
+pub const BODY: Body<SEGMENTS> = cleared(
+    from_cross_sections(body(segment_list()), PARTS),
+    PARTS,
+    at_rest(body(segment_list())),
+    0.0005,
+    32,
+)
+
+pub const REST: Pose<FREEDOM> = at_rest(BODY)
+
+fn cones_at(at: [Frame; SEGMENTS]) -> [RoundCone; PART_COUNT] {
+    var out = [round_cone(vec3(0.0), vec3(0.0), r_top: 0.0, r_bottom: 0.0); PART_COUNT]
+    for i in 0..PART_COUNT {
+        let (a, b) = PARTS[i].placed(at)
+        out[i] = round_cone(a, b, r_top: PARTS[i].ra, r_bottom: PARTS[i].rb)
+    }
+    out
+}
+
+pub fn matter(at: [Frame; SEGMENTS]) -> With<SmoothUnionAll<RoundCone, PART_COUNT>, Density> {
+    cones_at(at).smooth_union(k: 0.004).with(RAT_TISSUE)
+}
+
+@fuel(2 ** 40)
+pub const MASSES: [Mass; SEGMENTS] = masses(BODY, REST, matter(BODY.places(REST)), SPANS, 0.002)
