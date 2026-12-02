@@ -1,0 +1,96 @@
+// Kiln-fired glazed porcelain / bone ceramic: smooth warm ivory-mineral body, subtle kiln blush,
+// delicate hairline crazing, vitreous satin glaze coat, and darkened kiln-ink recesses inside
+// carved lines and bevels (`Story::depth`, `Story::exposure`).
+
+use engine::matter::substance::Substance
+use shapes::made::{Finish, Story}
+use std::cmp::Eq
+use std::field::value_noise
+use std::hash::StateHash
+
+/// A kiln-fired porcelain finish: base glaze albedo (linear), vitreous glaze gloss (`0` unglazed
+/// bisque to `1` satin-gloss kiln glaze), hairline craze intensity (`0..1`), and a noise seed.
+pub struct Porcelain: Copy + GpuData + Eq + StateHash {
+    pub albedo: vec3,
+    pub glaze: f32,
+    pub craze: f32,
+    pub seed: f32,
+}
+
+/// Warm kiln-fired bone porcelain (`Porcelain`): satin vitreous glaze with delicate mineral
+/// variation and dark kiln-soot shading in carved channels.
+pub fn porcelain(
+    albedo: vec3 = vec3(0.74, 0.70, 0.64),
+    glaze: f32 = 0.72,
+    craze: f32 = 0.28,
+    seed: f32 = 0.0,
+) -> Porcelain {
+    Porcelain {
+        albedo,
+        glaze: clamp(glaze, 0.0, 1.0),
+        craze: clamp(craze, 0.0, 1.0),
+        seed,
+    }
+}
+
+/// Delicate porcelain glaze crazing: fast hairline mineral fracture veins from ridge noise.
+fn glaze_craze(p: vec3, seed: f32) -> f32 {
+    let s = vec3(seed * 1.7, seed * 2.9, seed * 3.3)
+    let a = abs(value_noise(p * 52.0 + s))
+    let b = abs(value_noise(p * 86.0 - s * 1.3 + vec3(4.1, 1.7, 2.9)))
+    max(smoothstep(0.055, 0.0, a), smoothstep(0.045, 0.0, b) * 0.72)
+}
+
+impl Finish for Porcelain {
+    /// Never: `a_material_is_what_it_says` holds it to that.
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    /// Never: `a_material_is_what_it_says` holds it to that.
+    fn may_micro(self) -> bool {
+        false
+    }
+
+    fn at(self, p: vec3, story: Story) -> Substance {
+        let s = vec3(self.seed * 2.3, self.seed * 3.7, self.seed * 1.9)
+        // Subtle kiln-blush warmth and fine kaolin mineral grain.
+        let blush = value_noise(p * 14.0 + s)
+        let grain = value_noise(p * 180.0 + s * 1.7)
+        let speck = smoothstep(0.76, 0.94, value_noise(p * 420.0 + s * 2.9))
+        let craze = glaze_craze(p, self.seed) * self.craze
+
+        let exposed = max(story.exposure, 0.0)
+        let recess = max(-story.exposure, 0.0)
+        let carved = clamp(story.depth * 180.0, 0.0, 1.0)
+
+        var albedo = self.albedo * (0.96 + 0.045 * blush + 0.018 * grain)
+        // Subtle bone-warmth lift on raised cheekbones/brow ridges and crisp dark mineral patina
+        // in carved eye-slits and ceremonial grooves.
+        albedo = mix(albedo, albedo * vec3(1.04, 1.03, 1.01), 0.25 * exposed)
+        albedo = mix(albedo, vec3(0.24, 0.21, 0.18), 0.35 * speck)
+        albedo = albedo * (1.0 - 0.28 * craze)
+        albedo = mix(albedo, vec3(0.022, 0.020, 0.024), clamp(carved * 0.85 + recess * 0.35, 0.0, 0.92))
+
+        let bump = 0.000018 * blush + 0.000010 * grain - 0.000045 * craze - 0.00008 * carved
+        let rough = clamp(
+            mix(0.62, 0.24, self.glaze) - 0.05 * exposed + 0.18 * craze + 0.28 * carved + 0.12 * recess,
+            0.16,
+            0.85,
+        )
+        Substance {
+            albedo: clamp(albedo, vec3(0.0), vec3(0.88)),
+            roughness: rough,
+            emits: vec3(0.0),
+            metallic: 0.0,
+            ior: 1.54,
+            transmission: 0.0,
+            subsurface: 0.06 * (1.0 - carved),
+            coat: 0.32 * self.glaze * (1.0 - carved) * (1.0 - 0.6 * craze),
+            micro: 0.0,
+            bump,
+            kelvin: 0.0,
+            emissivity: 0.0,
+        }
+    }
+}

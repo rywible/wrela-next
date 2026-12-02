@@ -1,0 +1,1596 @@
+// Layered physical caster garb & ceremonial mask worn directly over the living anatomical
+// `human_body` (`game/world/human.wrela`), built purely as 1-Lipschitz SDF fields with real
+// tailoring clearances, physically based materials (`Fabric`, `Leather`, `Brass`, `Porcelain`),
+// and real-time damped position-Verlet cloth physics (`kit::motion::cloth` + Catmull-Rom
+// `ClothRibbon<10>`) with exact body-capsule and ground collision clearance for the 5 split
+// coat tails, waist sash, and long trailing scarf.
+
+use engine::matter::substance::Substance
+use engine::matter::verify::verify_field_soundness
+use engine::matter::world::{And, Joined, One, joined, one}
+use kit::materials::{BRASS, COTTON, LEATHER, MARBLE}
+use kit::motion::body::Pose
+use kit::motion::cloth::{
+    BodyCapsule, ClothSpec, ClothStrip, capsule, cloth_init, cloth_max_penetration, cloth_step,
+    scarf_cloth, wool_panel,
+}
+use kit::shapes::drape::{ClothRibbon, cloth_ribbon}
+use kit::shapes::made::{Dressed, dressed}
+use kit::shapes::sculpt::{Sculpt, sculpt}
+use kit::substances::brass::{Brass, brass}
+use kit::substances::fabric::{Fabric, fabric}
+use kit::substances::leather::{Leather, leather}
+use kit::substances::porcelain::{Porcelain, porcelain}
+use std::field::{Of, Placement, Rotate, Surface, Translate}
+use std::math::PI
+use std::quat::Quat
+use human::{
+    FREEDOM, HumanBody, PARTS, human_body, human_placements, squat_pose, stride_pose,
+    turnaround_pose,
+}
+
+const DEG: f32 = PI / 180.0
+
+// ---- rest landmarks mirrored from `world::human` for millimeter-exact tailoring ----------------
+
+const ANKLE: vec3 = vec3(0.122, 0.074, -0.076)
+const KNEE: vec3 = vec3(0.105, 0.498, -0.028)
+const HIP: vec3 = vec3(0.098, 0.896, -0.008)
+const SHOULDER: vec3 = vec3(0.205, 1.384, -0.032)
+const ELBOW_HANG: vec3 = vec3(0.242, 1.102, -0.054)
+const WRIST_HANG: vec3 = vec3(0.272, 0.860, 0.012)
+const KNUCKLE_HANG: vec3 = vec3(0.274, 0.774, 0.032)
+const ARM_OUT: f32 = 2.0
+
+fn arm_point(p: vec3) -> vec3 {
+    SHOULDER + Quat::axis_angle(vec3(0.0, 0.0, 1.0), ARM_OUT * DEG).rotate(p - SHOULDER)
+}
+
+fn arm_dir(v: vec3) -> vec3 {
+    Quat::axis_angle(vec3(0.0, 0.0, 1.0), ARM_OUT * DEG).rotate(v)
+}
+
+// ---- physical material palette -----------------------------------------------------------------
+
+/// Deep midnight-obsidian indigo heavy wool broadcloth for the outer coat, cowl, and sleeves.
+fn coat_wool(seed: f32) -> Fabric {
+    fabric(
+        albedo: vec3(0.022, 0.032, 0.064),
+        accent: vec3(0.048, 0.064, 0.114),
+        weave: 0.0014,
+        sheen: 0.26,
+        wear: 0.28,
+        seed: seed,
+    )
+}
+
+/// Storm-charcoal woven twill for the pleated athletic trousers.
+fn trouser_twill(seed: f32) -> Fabric {
+    fabric(
+        albedo: vec3(0.064, 0.068, 0.082),
+        accent: vec3(0.098, 0.105, 0.122),
+        weave: 0.0013,
+        sheen: 0.28,
+        wear: 0.34,
+        seed: seed,
+    )
+}
+
+/// Deep ember-crimson / vermilion silk-twill for the neck wrap, inner collar flash, waist sash,
+/// and long trailing scarf.
+fn crimson_silk(seed: f32) -> Fabric {
+    fabric(
+        albedo: vec3(0.30, 0.034, 0.024),
+        accent: vec3(0.46, 0.070, 0.042),
+        weave: 0.0011,
+        sheen: 0.64,
+        wear: 0.16,
+        seed: seed,
+    )
+}
+
+/// Dark espresso-charcoal vegetable-tanned calfskin for the obi belt, pouch, bracers, gloves,
+/// and knee-high caster boots.
+fn dark_hide(seed: f32) -> Leather {
+    leather(
+        albedo: vec3(0.052, 0.032, 0.024),
+        pebble: 0.0010,
+        wear: 0.42,
+        gild: 0.10,
+        seed: seed,
+    )
+}
+
+/// Burnished antique caster brass for clasps, pins, buckles, studs, and mask brow inlay.
+fn caster_brass(seed: f32) -> Brass {
+    brass(
+        bright: vec3(0.88, 0.64, 0.24),
+        tarnish: 0.44,
+        verdigris: 0.02,
+        seed: seed,
+    )
+}
+
+/// Kiln-fired warm bone-ivory ceremonial porcelain for the faceted face mask.
+fn mask_porcelain() -> Porcelain {
+    porcelain(
+        albedo: vec3(0.79, 0.75, 0.69),
+        glaze: 0.80,
+        craze: 0.20,
+        seed: 7.0,
+    )
+}
+
+// ---- compact sculpted garment capacities & field types -----------------------------------------
+
+pub const GARB_CAP: u32 = 16
+pub const COAT_COUNT: u32 = 7
+pub const TRIM_COUNT: u32 = 2
+pub const TROUSER_COUNT: u32 = 5
+pub const LEATHER_COUNT: u32 = 9
+pub const BRASS_COUNT: u32 = 7
+pub const RIBBON_SEGS: u32 = 10
+pub const RIBBON_NODES: u32 = 7
+pub const RIBBON_COUNT: u32 = 7
+pub const COLLIDER_COUNT: u32 = 11
+
+pub type GarbCloth = Of<Dressed<Sculpt<GARB_CAP>, Fabric>>
+pub type GarbLeather = Of<Dressed<Sculpt<GARB_CAP>, Leather>>
+pub type GarbBrass = Of<Dressed<Sculpt<GARB_CAP>, Brass>>
+pub type GarbPorcelain = Of<Dressed<Sculpt<GARB_CAP>, Porcelain>>
+pub type GarbRibbon = Of<Dressed<ClothRibbon<RIBBON_SEGS>, Fabric>>
+
+/// Complete clothed caster `World`: the real anatomical `HumanBody` worn inside layered tailored
+/// wool coat, crimson silk scarf/trim, pleated charcoal trousers, dark leather harness/gloves/
+/// boots, antique brass hardware, kiln-fired porcelain mask, and 7 physics-simulated cloth panels.
+pub type ClothedCaster = And<
+    And<
+        And<
+            And<
+                And<
+                    And<
+                        And<HumanBody, Joined<GarbCloth, COAT_COUNT>>,
+                        Joined<GarbCloth, TRIM_COUNT>,
+                    >,
+                    Joined<GarbCloth, TROUSER_COUNT>,
+                >,
+                Joined<GarbLeather, LEATHER_COUNT>,
+            >,
+            Joined<GarbBrass, BRASS_COUNT>,
+        >,
+        One<Translate<Rotate<GarbPorcelain>>>,
+    >,
+    Joined<GarbRibbon, RIBBON_COUNT>,
+>
+
+// ---- 1. Tailored midnight-indigo wool coat, cowl/hood, upturned collar & sleeves ---------------
+
+/// Head cowl/hood: snug sculptural dark wool wrapping the back, sides, and crown of the skull
+/// with a deep shadowed opening that cleanly frames the proud porcelain mask (zero forehead clip!).
+fn sculpt_cowl() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Outer cranial wool hood (+16 mm clearance over neurocranium, ears & hair).
+        .add_mass(
+            vec3(0.0, 1.666, -0.012),
+            vec3(0.100, 0.098, 0.114),
+            v: vec3(0.0, 0.96, -0.26),
+            taper: -0.06,
+            k: 0.0,
+        )
+        // Sleek sculpted hood crown sweep tapering cleanly back into an aerodynamic anime silhouette.
+        .add_mass(
+            vec3(0.0, 1.702, -0.046),
+            vec3(0.090, 0.066, 0.108),
+            v: vec3(0.0, 0.78, -0.62),
+            taper: -0.20,
+            k: 0.018,
+        )
+        // Hood side-cheek drapes wrapping neatly around the jaw sides toward the upturned collar.
+        .add_stroke_pair(
+            vec3(0.082, 1.664, 0.036),
+            vec3(0.072, 1.538, 0.012),
+            r_a: 0.024,
+            r_m: 0.028,
+            r_b: 0.026,
+            t_peak: 0.45,
+            aspect: vec2(1.0, 1.35),
+            bow: vec3(0.008, 0.0, 0.008),
+            k: 0.014,
+        )
+        // Posterior nape hood drape flowing cleanly into the back of the upturned collar.
+        .add_stroke(
+            vec3(0.0, 1.640, -0.088),
+            vec3(0.0, 1.500, -0.072),
+            r_a: 0.074,
+            r_m: 0.070,
+            r_b: 0.068,
+            aspect: vec2(1.24, 1.0),
+            k: 0.018,
+        )
+        // Dark fitted wool under-gaiter sealing the throat & lower jaw cleanly in shadow beneath
+        // the porcelain mask chin!
+        .add_stroke(
+            vec3(0.0, 1.578, 0.026),
+            vec3(0.0, 1.460, 0.002),
+            r_a: 0.070,
+            r_m: 0.068,
+            r_b: 0.068,
+            aspect: vec2(1.06, 1.0),
+            k: 0.014,
+        )
+        // Sculpted upper hood brow overhang sitting cleanly ABOVE the porcelain mask crown!
+        .add_stroke(
+            vec3(-0.076, 1.686, 0.044),
+            vec3(0.076, 1.686, 0.044),
+            r_a: 0.014,
+            r_m: 0.017,
+            r_b: 0.014,
+            bow: vec3(0.0, 0.038, 0.044),
+            u_hint: vec3(0.0, 1.0, 0.0),
+            k: 0.012,
+        )
+        // Generous crisp face cutout so the ENTIRE porcelain mask sits proudly free of cowl bleed!
+        .carve_mass(vec3(0.0, 1.616, 0.104), vec3(0.082, 0.094, 0.076), taper: 0.16, k: 0.009)
+        // Subtle crown seam line along the cowl crest.
+        .carve_stroke(
+            vec3(0.0, 1.766, 0.018),
+            vec3(0.0, 1.716, -0.146),
+            r_a: 0.003,
+            r_m: 0.004,
+            r_b: 0.003,
+            k: 0.009,
+        )
+}
+
+/// Upper coat bodice, high flared upturned caster collar, and clean structured asymmetric shoulder
+/// mantle (`THORAX_HIGH`) with full +18–24 mm clearance over every torso muscle peak.
+fn sculpt_coat_thorax() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Primary athletic V-taper wool torso shell (completely envelops pecs, ribs, lats & back!).
+        .add_mass(
+            vec3(0.0, 1.296, -0.014),
+            vec3(0.208, 0.190, 0.154),
+            v: vec3(0.0, 0.985, -0.17),
+            taper: 0.16,
+            k: 0.0,
+        )
+        // Clean flat-planed tailored anterior chest coat panels (lean athletic chest, never puffy!).
+        .add_mass(
+            vec3(0.0, 1.312, 0.056),
+            vec3(0.184, 0.128, 0.088),
+            v: vec3(0.0, 0.98, -0.18),
+            taper: 0.14,
+            k: 0.022,
+        )
+        // Full tailored posterior back panel sweeping all the way down over the lower lats & spine!
+        .add_mass(
+            vec3(0.0, 1.288, -0.084),
+            vec3(0.206, 0.176, 0.114),
+            v: vec3(0.0, 0.98, -0.15),
+            taper: 0.14,
+            k: 0.024,
+        )
+        // Broad structured tailored shoulder yoke bridging cleanly into upper sleeves.
+        .add_stroke_pair(
+            vec3(0.056, 1.424, -0.012),
+            vec3(0.214, 1.392, -0.032),
+            r_a: 0.056,
+            r_m: 0.062,
+            r_b: 0.058,
+            t_peak: 0.55,
+            aspect: vec2(1.0, 1.44),
+            bow: vec3(0.0, 0.010, -0.004),
+            k: 0.024,
+        )
+        // Iconic high flared upturned caster collar framing the crimson scarf & bone-porcelain chin!
+        .add_stroke(
+            vec3(0.0, 1.404, -0.030),
+            vec3(0.0, 1.560, -0.018),
+            r_a: 0.094,
+            r_m: 0.104,
+            r_b: 0.116,
+            t_peak: 0.65,
+            aspect: vec2(1.06, 1.0),
+            k: 0.016,
+        )
+        // Clean inner bore hollowed around the crimson silk neck wrap!
+        .carve_stroke(
+            vec3(0.0, 1.434, -0.016),
+            vec3(0.0, 1.605, -0.002),
+            r_a: 0.072,
+            r_m: 0.080,
+            r_b: 0.092,
+            aspect: vec2(1.04, 1.0),
+            k: 0.007,
+        )
+        // Sharp front-throat V-notch opening the collar cleanly to showcase the crimson scarf!
+        .carve_mass(
+            vec3(0.0, 1.508, 0.078),
+            vec3(0.058, 0.094, 0.074),
+            v: vec3(0.0, 0.95, 0.31),
+            taper: 0.38,
+            k: 0.007,
+        )
+        // Structured layered asymmetric shoulder mantle (left dramatic sweep over upper arm!).
+        .add_fan(
+            vec3(0.038, 1.444, -0.012),
+            vec3(0.256, 1.302, -0.026),
+            w_a: 0.098,
+            w_m: 0.132,
+            w_b: 0.112,
+            th_a: 0.024,
+            th_m: 0.022,
+            th_b: 0.013,
+            u_hint: vec3(0.0, 0.0, 1.0),
+            bow: vec3(0.024, 0.030, -0.004),
+            k: 0.018,
+        )
+        // Sleek balanced right shoulder mantle (slightly shorter so the crimson scarf flows freely!).
+        .add_fan(
+            vec3(-0.038, 1.444, -0.012),
+            vec3(-0.242, 1.338, -0.024),
+            w_a: 0.092,
+            w_m: 0.114,
+            w_b: 0.094,
+            th_a: 0.022,
+            th_m: 0.020,
+            th_b: 0.012,
+            u_hint: vec3(0.0, 0.0, 1.0),
+            bow: vec3(-0.020, 0.026, -0.004),
+            k: 0.018,
+        )
+        // Sculpted upper-back capelet yoke draping smoothly across the scapulae!
+        .add_fan(
+            vec3(0.0, 1.448, -0.118),
+            vec3(0.0, 1.242, -0.184),
+            w_a: 0.154,
+            w_m: 0.194,
+            w_b: 0.168,
+            th_a: 0.018,
+            th_m: 0.016,
+            th_b: 0.011,
+            u_hint: vec3(1.0, 0.0, 0.0),
+            bow: vec3(0.0, 0.0, -0.016),
+            k: 0.018,
+        )
+        // Crisp diagonal double-breasted crossover front lapel seam!
+        .carve_stroke(
+            vec3(-0.044, 1.418, 0.128),
+            vec3(0.092, 1.158, 0.150),
+            r_a: 0.0038,
+            r_m: 0.0046,
+            r_b: 0.0038,
+            k: 0.007,
+        )
+        // Crisp center-back tailored spine seam.
+        .carve_stroke(
+            vec3(0.0, 1.434, -0.186),
+            vec3(0.0, 1.140, -0.182),
+            r_a: 0.0035,
+            r_m: 0.0042,
+            r_b: 0.0035,
+            k: 0.008,
+        )
+}
+
+/// Fitted coat waist (`LUMBAR_HIGH`), completely enveloping the abs, obliques & lower back with a
+/// lean V-tapered athletic silhouette tucking cleanly inside the wide leather obi belt.
+fn sculpt_coat_waist() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Lean tailored V-taper waist core (flatter front, generous oblique & lumbar coverage!).
+        .add_mass(vec3(0.0, 1.124, 0.006), vec3(0.186, 0.182, 0.146), taper: 0.16, k: 0.0)
+        // Full lower-waist & oblique drape bridging smoothly down behind the leather obi belt!
+        .add_mass(vec3(0.0, 1.012, 0.006), vec3(0.184, 0.118, 0.144), taper: -0.04, k: 0.024)
+        // Posterior lumbar & lower-lat coverage guaranteeing ZERO back poke-through when flexing!
+        .add_stroke_pair(
+            vec3(0.114, 1.258, -0.088),
+            vec3(0.082, 0.985, -0.090),
+            r_a: 0.078,
+            r_m: 0.076,
+            r_b: 0.064,
+            aspect: vec2(1.22, 1.0),
+            k: 0.024,
+        )
+        // Continuation of the diagonal crossover lapel seam into the obi belt!
+        .carve_stroke(
+            vec3(0.088, 1.186, 0.152),
+            vec3(0.056, 0.996, 0.146),
+            r_a: 0.0034,
+            r_m: 0.0040,
+            r_b: 0.0032,
+            k: 0.007,
+        )
+        // Tailored lumbar back dart lines.
+        .carve_stroke_pair(
+            vec3(0.054, 1.216, -0.152),
+            vec3(0.048, 0.990, -0.144),
+            r_a: 0.0032,
+            r_m: 0.0038,
+            r_b: 0.0032,
+            k: 0.009,
+        )
+}
+
+/// Tailored left upper coat sleeve (`UPPER_ARM_LEFT`, mirrored for right) — full clearance over
+/// all 3 deltoid heads, biceps, and triceps!
+fn sculpt_sleeve_upper_left() -> Sculpt<GARB_CAP> {
+    let sh = SHOULDER
+    let el = arm_point(ELBOW_HANG)
+    let ax = normalize(el - sh)
+    let lat = arm_dir(vec3(1.0, 0.0, 0.0))
+    let ant = vec3(0.0, 0.0, 1.0)
+    let len = length(el - sh)
+    let p_at = |t: f32, l: f32, a: f32| sh + ax * (t * len) + lat * l + ant * a
+    sculpt::<GARB_CAP>()
+        // Tailored wool sleeve cylinder (+16–18 mm over deltoid/biceps/triceps — sleek athletic taper!).
+        .add_stroke(
+            p_at(-0.09, -0.002, -0.002),
+            p_at(1.04, 0.0, -0.002),
+            r_a: 0.074,
+            r_m: 0.075,
+            r_b: 0.060,
+            t_peak: 0.36,
+            aspect: vec2(1.04, 1.16),
+            u_hint: lat,
+            k: 0.0,
+        )
+        // Full rounded shoulder cap completely enveloping lateral, anterior & posterior deltoids!
+        .add_mass(p_at(0.04, 0.012, -0.002), vec3(0.074, 0.074, 0.078), u: lat, v: -ax, k: 0.018)
+        // Subtle gathered cloth fold just above the elbow.
+        .add_stroke(
+            p_at(0.68, 0.004, -0.012),
+            p_at(0.88, 0.002, 0.014),
+            r_a: 0.056,
+            r_m: 0.058,
+            r_b: 0.054,
+            u_hint: lat,
+            k: 0.014,
+        )
+        // Outer sleeve tailored seam line.
+        .carve_stroke(
+            p_at(0.12, 0.080, -0.006),
+            p_at(0.92, 0.068, -0.006),
+            r_a: 0.0028,
+            r_m: 0.0032,
+            r_b: 0.0028,
+            u_hint: lat,
+            k: 0.008,
+        )
+}
+
+/// Tailored left upper forearm sleeve (`FOREARM_LEFT`, tucking cleanly into leather bracer at `t=0.42`).
+fn sculpt_sleeve_forearm_left() -> Sculpt<GARB_CAP> {
+    let el = arm_point(ELBOW_HANG)
+    let wr = arm_point(WRIST_HANG)
+    let ax = normalize(wr - el)
+    let lat = arm_dir(vec3(1.0, 0.0, 0.0))
+    let len = length(wr - el)
+    let p_at = |t: f32, l: f32, a: f32| el + ax * (t * len) + lat * l + vec3(0.0, 0.0, a)
+    sculpt::<GARB_CAP>()
+        // Tapered cloth sleeve covering elbow & proximal forearm cleanly into the bracer cuff.
+        .add_stroke(
+            p_at(-0.04, 0.0, -0.002),
+            p_at(0.45, 0.0, 0.0),
+            r_a: 0.058,
+            r_m: 0.056,
+            r_b: 0.048,
+            t_peak: 0.34,
+            aspect: vec2(1.02, 1.18),
+            u_hint: lat,
+            k: 0.0,
+        )
+        // Subtle gathered wool blousing ring just above the leather bracer cuff!
+        .add_mass(p_at(0.36, 0.0, 0.0), vec3(0.053, 0.020, 0.058), u: lat, v: -ax, k: 0.012)
+}
+
+// ---- 2. Ember-crimson silk neck scarf wrap & inner collar flash --------------------------------
+
+/// Plush layered ember-crimson silk scarf looped around the throat inside the upturned coat collar,
+/// cascading smoothly over the back-right collar edge directly into the live Verlet scarf tail!
+fn sculpt_scarf_wrap() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Lower plump silk fold seated inside the high upturned collar (`y=1.42..1.50`).
+        .add_mass(
+            vec3(0.0, 1.462, -0.010),
+            vec3(0.082, 0.040, 0.084),
+            v: vec3(0.05, 0.99, -0.10),
+            k: 0.0,
+        )
+        // Upper plush folded silk wrap rising cleanly up to meet the bone-porcelain V-chin!
+        .add_mass(
+            vec3(-0.003, 1.512, -0.004),
+            vec3(0.076, 0.036, 0.080),
+            v: vec3(-0.06, 0.99, 0.08),
+            k: 0.014,
+        )
+        // Continuous crimson silk drape sweeping OVER the right-rear collar rim directly onto the
+        // live physics-simulated scarf pin (`(-0.078, 1.454, -0.122)`) — ZERO detached gap!
+        .add_stroke(
+            vec3(-0.026, 1.502, 0.044),
+            vec3(-0.078, 1.454, -0.122),
+            r_a: 0.030,
+            r_m: 0.034,
+            r_b: 0.024,
+            t_peak: 0.45,
+            aspect: vec2(1.36, 1.0),
+            bow: vec3(-0.048, 0.024, 0.006),
+            k: 0.014,
+        )
+        // Soft folded crease separating upper and lower silk wraps.
+        .carve_stroke(
+            vec3(-0.066, 1.488, 0.056),
+            vec3(0.066, 1.482, 0.056),
+            r_a: 0.004,
+            r_m: 0.005,
+            r_b: 0.004,
+            bow: vec3(0.0, -0.004, 0.024),
+            u_hint: vec3(0.0, 1.0, 0.0),
+            k: 0.008,
+        )
+}
+
+/// Crisp ember-crimson silk inner collar lining peeking cleanly inside the upturned coat collar!
+fn sculpt_crimson_lapel() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Subtle crisp inner crimson silk lining crowning the inside of the high upturned collar!
+        .add_stroke(
+            vec3(-0.072, 1.548, 0.028),
+            vec3(0.072, 1.548, 0.028),
+            r_a: 0.009,
+            r_m: 0.009,
+            r_b: 0.009,
+            bow: vec3(0.0, 0.012, -0.122),
+            u_hint: vec3(0.0, 1.0, 0.0),
+            k: 0.0,
+        )
+        // Matching crimson silk V-piping framing the open front throat right below the scarf!
+        .add_stroke_pair(
+            vec3(0.054, 1.468, 0.068),
+            vec3(0.006, 1.384, 0.128),
+            r_a: 0.007,
+            r_m: 0.008,
+            r_b: 0.006,
+            aspect: vec2(1.25, 1.0),
+            k: 0.006,
+        )
+}
+
+// ---- 3. Storm-charcoal pleated athletic caster trousers ----------------------------------------
+
+/// Pelvic seat & hips of the pleated twill trousers (`PELVIS`).
+fn sculpt_trouser_pelvis() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Tailored hip/pelvis trouser shell (+18 mm clearance over clay pelvis & iliac crests).
+        .add_mass(vec3(0.0, 0.904, 0.002), vec3(0.188, 0.114, 0.148), taper: -0.06, k: 0.0)
+        // Draped seat bridge between upper thighs (zero bare gap in high-knee strides!).
+        .add_mass(vec3(0.0, 0.814, -0.010), vec3(0.142, 0.080, 0.122), taper: 0.18, k: 0.024)
+}
+
+/// Dual-bone hip-pivoted glute trouser drape (`GLUTE_L`, mirrored for `GLUTE_R`).
+fn sculpt_trouser_glute_left() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Generous tailored drape enveloping the flexing gluteus maximus (+16 mm clearance).
+        .add_mass(
+            vec3(0.068, 0.890, -0.078),
+            vec3(0.088, 0.114, 0.096),
+            v: vec3(-0.06, 0.99, -0.08),
+            taper: -0.10,
+            k: 0.0,
+        )
+}
+
+/// Pleated athletic left thigh trouser (`THIGH_LEFT`, mirrored for right): full hakama-inspired
+/// tapered athletic drape with zero quad/patella poke-through, tucking neatly into the boot cuff!
+fn sculpt_trouser_thigh_left() -> Sculpt<GARB_CAP> {
+    let hip = HIP
+    let kn = KNEE
+    let ax = normalize(kn - hip)
+    let lat = vec3(1.0, 0.0, 0.0)
+    let ant = vec3(0.0, 0.0, 1.0)
+    let len = length(kn - hip)
+    let p_at = |t: f32, l: f32, a: f32| hip + ax * (t * len) + lat * l + ant * a
+    sculpt::<GARB_CAP>()
+        // Full tapered woven trouser leg (+18–22 mm over quads, adductors, hamstrings & bent knee!).
+        .add_stroke(
+            p_at(-0.08, 0.004, 0.002),
+            p_at(1.13, 0.0, 0.006),
+            r_a: 0.110,
+            r_m: 0.114,
+            r_b: 0.080,
+            t_peak: 0.34,
+            aspect: vec2(1.06, 1.16),
+            u_hint: lat,
+            k: 0.0,
+        )
+        // Anterior quad & kneecap drape pad ensuring ZERO patellar poke-through even at 120 deg bend!
+        .add_stroke(
+            p_at(0.10, 0.004, 0.036),
+            p_at(1.08, 0.002, 0.032),
+            r_a: 0.064,
+            r_m: 0.068,
+            r_b: 0.056,
+            t_peak: 0.42,
+            aspect: vec2(1.24, 1.0),
+            u_hint: lat,
+            bow: vec3(0.0, 0.0, 0.012),
+            k: 0.022,
+        )
+        // Subtle outer-thigh pleated anime volume sweep!
+        .add_stroke(
+            p_at(0.06, 0.034, 0.008),
+            p_at(0.84, 0.018, 0.004),
+            r_a: 0.052,
+            r_m: 0.064,
+            r_b: 0.030,
+            t_peak: 0.38,
+            aspect: vec2(1.0, 1.30),
+            u_hint: lat,
+            bow: vec3(0.016, 0.0, 0.006),
+            k: 0.024,
+        )
+        // Gathered knee blousing sitting right above the folded leather boot cuff!
+        .add_mass(p_at(0.88, 0.0, 0.008), vec3(0.078, 0.042, 0.082), k: 0.018)
+        // Crisp tailored front trouser pleat crease.
+        .carve_stroke(
+            p_at(0.10, 0.016, 0.122),
+            p_at(0.82, 0.010, 0.102),
+            r_a: 0.0038,
+            r_m: 0.0044,
+            r_b: 0.0032,
+            u_hint: lat,
+            k: 0.010,
+        )
+        // Outer trouser seam crease.
+        .carve_stroke(
+            p_at(0.10, 0.128, 0.002),
+            p_at(0.84, 0.098, 0.002),
+            r_a: 0.0032,
+            r_m: 0.0038,
+            r_b: 0.0032,
+            u_hint: lat,
+            k: 0.010,
+        )
+}
+
+// ---- 4. Dark leather obi belt, hip spell-pouch, forearm bracers, gloves & boots ----------------
+
+/// Layered dark leather obi waist belt, diagonal hip cross-strap, and left-hip spell pouch (`PELVIS`)
+/// wrapping cleanly and proudly 360° around the tailored coat waist!
+fn sculpt_belt_and_pouch() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Wide structured calfskin waist obi sitting cleanly proud 360° around the coat waist!
+        .add_mass(vec3(0.0, 0.978, 0.008), vec3(0.202, 0.062, 0.166), k: 0.0)
+        // Raised central leather cinch belt strap riding tightly around the middle of the obi.
+        .add_mass(vec3(0.0, 0.978, 0.010), vec3(0.209, 0.022, 0.174), k: 0.005)
+        // Angled second leather utility belt dipping dramatically across the right hip!
+        .add_mass(
+            vec3(-0.004, 0.934, 0.008),
+            vec3(0.212, 0.020, 0.176),
+            v: vec3(0.22, 0.975, 0.0),
+            k: 0.006,
+        )
+        // Sculpted angular dark leather caster spell-scroll & reagent satchel on the left hip!
+        .add_slab(
+            vec3(0.212, 0.878, 0.014),
+            vec3(0.024, 0.064, 0.054),
+            round: 0.010,
+            u: vec3(0.96, 0.16, -0.22),
+            v: vec3(-0.16, 0.98, 0.04),
+            k: 0.006,
+        )
+        // Crisp folded top flap over the hip spell satchel.
+        .add_slab(
+            vec3(0.220, 0.918, 0.016),
+            vec3(0.022, 0.026, 0.056),
+            round: 0.007,
+            u: vec3(0.96, 0.16, -0.22),
+            v: vec3(-0.16, 0.98, 0.04),
+            k: 0.004,
+        )
+        // Smaller secondary reagent vial pouch tucked at the right-rear hip!
+        .add_slab(
+            vec3(-0.194, 0.892, -0.072),
+            vec3(0.024, 0.044, 0.034),
+            round: 0.009,
+            u: vec3(0.84, 0.0, 0.54),
+            v: vec3(0.0, 1.0, 0.0),
+            k: 0.006,
+        )
+        // Blind-tooled trim groove along top edge of the obi belt.
+        .carve_stroke(
+            vec3(-0.14, 1.012, 0.168),
+            vec3(0.14, 1.012, 0.168),
+            r_a: 0.0025,
+            r_m: 0.0030,
+            r_b: 0.0025,
+            bow: vec3(0.0, 0.0, 0.018),
+            u_hint: vec3(0.0, 1.0, 0.0),
+            k: 0.005,
+        )
+}
+
+/// Sleek contoured dark leather forearm caster bracer (`FOREARM_LEFT`, mirrored for right).
+fn sculpt_bracer_left() -> Sculpt<GARB_CAP> {
+    let el = arm_point(ELBOW_HANG)
+    let wr = arm_point(WRIST_HANG)
+    let ax = normalize(wr - el)
+    let lat = arm_dir(vec3(1.0, 0.0, 0.0))
+    let len = length(wr - el)
+    let p_at = |t: f32, l: f32, a: f32| el + ax * (t * len) + lat * l + vec3(0.0, 0.0, a)
+    sculpt::<GARB_CAP>()
+        // Tapered molded calfskin bracer shell (+10 mm over lower forearm & wrist).
+        .add_stroke(
+            p_at(0.38, 0.0, 0.0),
+            p_at(0.99, 0.0, -0.001),
+            r_a: 0.049,
+            r_m: 0.042,
+            r_b: 0.030,
+            t_peak: 0.45,
+            aspect: vec2(1.04, 1.26),
+            u_hint: lat,
+            k: 0.0,
+        )
+        // Raised upper bracer leather cuff collar where the wool sleeve tucks cleanly in!
+        .add_mass(p_at(0.40, 0.0, 0.0), vec3(0.052, 0.017, 0.060), u: lat, v: -ax, k: 0.006)
+        // Twin horizontal leather wrist cinch bands!
+        .add_mass(p_at(0.68, 0.0, 0.0), vec3(0.043, 0.013, 0.050), u: lat, v: -ax, k: 0.005)
+        .add_mass(p_at(0.92, 0.0, -0.001), vec3(0.033, 0.013, 0.041), u: lat, v: -ax, k: 0.005)
+        // Sleek dorsal forearm guard spine running down the outer/back forearm.
+        .add_stroke(
+            p_at(0.40, 0.026, -0.020),
+            p_at(0.94, 0.016, -0.014),
+            r_a: 0.017,
+            r_m: 0.016,
+            r_b: 0.012,
+            u_hint: lat,
+            k: 0.008,
+        )
+}
+
+/// Fitted dark leather caster glove (`HAND_LEFT`, mirrored for right) tailored cleanly over the
+/// sculpted anatomical palm and curled fingers (`+4 mm` glove hide clearance).
+fn sculpt_glove_left() -> Sculpt<GARB_CAP> {
+    let wr = arm_point(WRIST_HANG)
+    let kn = arm_point(KNUCKLE_HANG)
+    let ax = normalize(kn - wr)
+    let lat = arm_dir(vec3(1.0, 0.0, 0.0))
+    let ant = vec3(0.0, 0.0, 1.0)
+    let palm_c = 0.5 * (wr + kn)
+    var s = sculpt::<GARB_CAP>()
+        // Tailored calfskin palm wrapping cleanly from bracer wrist into metacarpals.
+        .add_stroke(
+            wr - ax * 0.006,
+            kn - ax * 0.002,
+            r_a: 0.021,
+            r_m: 0.021,
+            r_b: 0.019,
+            t_peak: 0.60,
+            aspect: vec2(1.0, 1.85),
+            u_hint: lat,
+            k: 0.0,
+        )
+        .add_mass(palm_c + ax * 0.008, vec3(0.019, 0.047, 0.042), u: lat, v: -ax, taper: -0.20, k: 0.010)
+        // Reinforced dorsal leather knuckle bar for crisp combat silhouette.
+        .add_stroke(
+            kn + lat * 0.015 + ant * 0.027,
+            kn + lat * 0.015 - ant * 0.027,
+            r_a: 0.008,
+            r_m: 0.010,
+            r_b: 0.008,
+            u_hint: ax,
+            k: 0.006,
+        )
+        // Gloved thumb wrapping naturally alongside the curled fingers.
+        .add_stroke(
+            wr + ax * 0.024 - lat * 0.006 + ant * 0.021,
+            wr + ax * 0.086 - lat * 0.028 + ant * 0.050,
+            r_a: 0.0150,
+            r_m: 0.0140,
+            r_b: 0.0120,
+            t_peak: 0.42,
+            bow: lat * 0.004 + ant * 0.010,
+            u_hint: lat,
+            k: 0.008,
+        )
+    let z_off = [0.022, 0.007, -0.0075, -0.0215]
+    let f_len = [0.072, 0.078, 0.072, 0.060]
+    let f_rad = [0.0128, 0.0132, 0.0126, 0.0114]
+    let f_curl = [-0.036, -0.042, -0.045, -0.044]
+    for i in 0..4 {
+        let base_pt = kn + ant * z_off[i] - ax * (0.003 * abs(f32(i) - 1.2))
+        let tip = base_pt + ax * f_len[i] + lat * f_curl[i] + ant * (0.002 * (1.5 - f32(i)))
+        s = s.add_stroke(
+            base_pt,
+            tip,
+            r_a: f_rad[i],
+            r_m: f_rad[i] * 0.90,
+            r_b: f_rad[i] * 0.74,
+            t_peak: 0.42,
+            bow: lat * 0.014,
+            u_hint: lat,
+            k: 0.0072,
+        )
+    }
+    s
+}
+
+/// Knee-high dark leather caster boot shaft (`SHANK_LEFT`, mirrored for right).
+fn sculpt_boot_shaft_left() -> Sculpt<GARB_CAP> {
+    let kn = KNEE
+    let an = ANKLE
+    let ax = normalize(an - kn)
+    let lat = vec3(1.0, 0.0, 0.0)
+    let ant = vec3(0.0, 0.0, 1.0)
+    let len = length(an - kn)
+    let p_at = |t: f32, l: f32, a: f32| kn + ax * (t * len) + lat * l + ant * a
+    sculpt::<GARB_CAP>()
+        // Athletic calf-hugging boot shaft (+12 mm over gastrocnemius, soleus & malleoli,
+        // overlapping cleanly up into the bent knee!).
+        .add_stroke(
+            p_at(0.02, 0.0, 0.002),
+            p_at(1.04, 0.0, -0.004),
+            r_a: 0.068,
+            r_m: 0.068,
+            r_b: 0.046,
+            t_peak: 0.34,
+            aspect: vec2(1.02, 1.24),
+            u_hint: lat,
+            bow: vec3(0.0, 0.0, -0.014),
+            k: 0.0,
+        )
+        // Folded leather knee-cuff collar with crisp front shin rise!
+        .add_mass(p_at(0.06, 0.0, 0.010), vec3(0.072, 0.026, 0.076), k: 0.008)
+        // Sculpted anterior leather shin guard ridge giving a sharp athletic anime boot profile!
+        .add_stroke(
+            p_at(0.06, 0.0, 0.044),
+            p_at(0.86, -0.002, 0.034),
+            r_a: 0.029,
+            r_m: 0.025,
+            r_b: 0.021,
+            aspect: vec2(1.38, 1.0),
+            u_hint: lat,
+            bow: vec3(0.0, 0.0, 0.006),
+            k: 0.010,
+        )
+        // Upper calf leather strap band & ankle strap band!
+        .add_mass(p_at(0.28, 0.0, -0.006), vec3(0.071, 0.013, 0.082), k: 0.005)
+        .add_mass(p_at(0.86, 0.0, -0.004), vec3(0.052, 0.013, 0.060), k: 0.005)
+}
+
+/// Sculpted dark leather caster boot foot (`FOOT_LEFT`, mirrored for right), ground-flush at `y = 0`.
+fn sculpt_boot_foot_left() -> Sculpt<GARB_CAP> {
+    let an = ANKLE
+    let cx = an.x
+    sculpt::<GARB_CAP>()
+        .add_mass(vec3(cx, 0.046, an.z - 0.024), vec3(0.043, 0.045, 0.055), k: 0.0)
+        .add_mass(vec3(cx + 0.004, 0.074, an.z + 0.022), vec3(0.045, 0.045, 0.055), k: 0.014)
+        .add_stroke(
+            vec3(cx + 0.006, 0.068, an.z + 0.026),
+            vec3(cx + 0.014, 0.028, an.z + 0.202),
+            r_a: 0.045,
+            r_m: 0.043,
+            r_b: 0.029,
+            t_peak: 0.36,
+            aspect: vec2(1.36, 1.0),
+            u_hint: vec3(1.0, 0.0, 0.0),
+            k: 0.014,
+        )
+        .add_slab(
+            vec3(cx + 0.010, 0.015, an.z + 0.078),
+            vec3(0.049, 0.015, 0.145),
+            round: 0.008,
+            k: 0.008,
+        )
+        .carve_slab(
+            vec3(cx + 0.010, -0.050, an.z + 0.078),
+            vec3(0.14, 0.050, 0.24),
+            round: 0.002,
+            k: 0.003,
+        )
+}
+
+// ---- 5. Ceremonial kiln-fired porcelain caster mask (`HEAD`) -----------------------------------
+
+/// Angular kiln-fired bone-ivory ceremonial caster mask sitting proudly inside the dark cowl
+/// opening (`+10–14 mm` over clay face, zero cowl forehead bleed!), with razor-crisp sculpted
+/// cheekbone bevels, proud central nasal crest, deeply carved slanted obsidian eye-slits, and
+/// crisp ceremonial cheek/brow lines.
+fn sculpt_mask() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Primary contoured oval-tapered porcelain face shell seated cleanly proud of the cowl rim!
+        .add_mass(
+            vec3(0.0, 1.620, 0.070),
+            vec3(0.079, 0.094, 0.066),
+            v: vec3(0.0, 0.99, -0.14),
+            taper: 0.25,
+            k: 0.0,
+        )
+        // Sharp tapered V-chin apex extending cleanly forward & down!
+        .add_stroke(
+            vec3(0.0, 1.592, 0.106),
+            vec3(0.0, 1.522, 0.122),
+            r_a: 0.036,
+            r_m: 0.027,
+            r_b: 0.012,
+            t_peak: 0.35,
+            aspect: vec2(1.45, 1.0),
+            k: 0.016,
+        )
+        // Crisp central sculpted nasal & brow ridge splitting the porcelain face into two clean planes!
+        .add_stroke(
+            vec3(0.0, 1.694, 0.116),
+            vec3(0.0, 1.576, 0.140),
+            r_a: 0.014,
+            r_m: 0.012,
+            r_b: 0.010,
+            t_peak: 0.50,
+            aspect: vec2(1.0, 1.58),
+            bow: vec3(0.0, 0.0, 0.010),
+            k: 0.009,
+        )
+        // Angular high cheekbone plane facets (razor-crisp porcelain silhouette!).
+        .shave_plane_pair(
+            vec3(0.066, 1.590, 0.114),
+            vec3(0.84, -0.18, 0.51),
+            vec3(0.068, 0.022, 0.056),
+            u_hint: vec3(0.0, 1.0, 0.0),
+            r_edge: 0.013,
+            k: 0.006,
+        )
+        // Sharp swept supraorbital brow wings framing the slanted eye-slits!
+        .add_stroke_pair(
+            vec3(0.008, 1.654, 0.132),
+            vec3(0.062, 1.665, 0.102),
+            r_a: 0.007,
+            r_m: 0.0085,
+            r_b: 0.006,
+            bow: vec3(0.0, 0.0045, 0.010),
+            u_hint: vec3(0.0, 1.0, 0.0),
+            k: 0.0065,
+        )
+        // Deeply carved narrow slanted obsidian eye-slits (upward-outward 14° focused gaze!).
+        .carve_stroke_pair(
+            vec3(0.015, 1.630, 0.136),
+            vec3(0.059, 1.643, 0.114),
+            r_a: 0.0040,
+            r_m: 0.0072,
+            r_b: 0.0030,
+            t_peak: 0.42,
+            aspect: vec2(1.0, 2.40),
+            bow: vec3(0.0, 0.001, 0.007),
+            u_hint: vec3(0.0, 1.0, 0.0),
+            k: 0.0022,
+        )
+        // Crisp carved vertical ceremonial brow line descending cleanly between the eyes.
+        .carve_stroke(
+            vec3(0.0, 1.696, 0.128),
+            vec3(0.0, 1.646, 0.142),
+            r_a: 0.0024,
+            r_m: 0.0030,
+            r_b: 0.0022,
+            k: 0.0026,
+        )
+        // Twin subtle curved cheek-to-chin ritual channels.
+        .carve_stroke_pair(
+            vec3(0.049, 1.622, 0.120),
+            vec3(0.022, 1.544, 0.126),
+            r_a: 0.0020,
+            r_m: 0.0024,
+            r_b: 0.0018,
+            bow: vec3(0.006, 0.0, 0.006),
+            k: 0.0026,
+        )
+        // Hollow out the back of the porcelain shell so it sits cleanly over the face!
+        .carve_mass(vec3(0.0, 1.620, 0.020), vec3(0.095, 0.115, 0.072), k: 0.008)
+}
+
+// ---- 6. Burnished antique brass hardware accents -----------------------------------------------
+
+/// Mask forehead diamond crest & twin temple pins (`HEAD`).
+fn sculpt_brass_mask() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Sleek proud vertical antique brass brow crest seated cleanly on the upper porcelain brow!
+        .add_slab(
+            vec3(0.0, 1.680, 0.130),
+            vec3(0.0048, 0.019, 0.0055),
+            round: 0.0022,
+            v: vec3(0.0, 0.96, -0.28),
+            k: 0.0,
+        )
+        // Twin small brass temple rivets pinning the mask to the cowl opening.
+        .add_mass_pair(vec3(0.072, 1.648, 0.082), vec3(0.006, 0.006, 0.005), k: 0.002)
+}
+
+/// Asymmetric collar clasp, shoulder mantle pins & front double-breasted clasps (`THORAX_HIGH`).
+fn sculpt_brass_coat() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Left shoulder mantle brass clasp bar seated cleanly proud on the mantle!
+        .add_slab(
+            vec3(0.124, 1.394, 0.110),
+            vec3(0.020, 0.008, 0.008),
+            round: 0.003,
+            u: vec3(0.86, 0.12, -0.50),
+            v: vec3(-0.10, 0.99, 0.08),
+            k: 0.0,
+        )
+        // Right shoulder balancing brass boss pin.
+        .add_mass(vec3(-0.116, 1.394, 0.108), vec3(0.012, 0.012, 0.008), k: 0.002)
+        // Three sleek diagonal double-breasted coat closure clasps along the front lapel!
+        .add_slab(
+            vec3(-0.018, 1.356, 0.146),
+            vec3(0.018, 0.005, 0.006),
+            round: 0.002,
+            k: 0.002,
+        )
+        .add_slab(
+            vec3(0.024, 1.288, 0.156),
+            vec3(0.018, 0.005, 0.006),
+            round: 0.002,
+            k: 0.002,
+        )
+        .add_slab(
+            vec3(0.060, 1.218, 0.160),
+            vec3(0.017, 0.005, 0.006),
+            round: 0.002,
+            k: 0.002,
+        )
+}
+
+/// Central leather obi buckle, diagonal strap ring & hip satchel clasp (`PELVIS`).
+fn sculpt_brass_belt() -> Sculpt<GARB_CAP> {
+    sculpt::<GARB_CAP>()
+        // Rectangular sculpted antique brass obi buckle seated cleanly proud at front waist!
+        .add_slab(vec3(0.0, 0.978, 0.184), vec3(0.034, 0.028, 0.008), round: 0.004, k: 0.0)
+        .carve_slab(vec3(0.0, 0.978, 0.187), vec3(0.019, 0.015, 0.010), round: 0.002, k: 0.002)
+        .add_slab(vec3(0.0, 0.978, 0.187), vec3(0.0045, 0.024, 0.0045), round: 0.0015, k: 0.002)
+        // Left-hip spell-satchel brass latch clasp.
+        .add_slab(
+            vec3(0.242, 0.896, 0.016),
+            vec3(0.006, 0.015, 0.011),
+            round: 0.0025,
+            k: 0.002,
+        )
+        // Right-hip diagonal belt brass ring.
+        .add_mass(vec3(-0.210, 0.910, 0.044), vec3(0.008, 0.017, 0.017), k: 0.002)
+}
+
+/// Forearm bracer wrist studs (`FOREARM_LEFT`, mirrored for right).
+fn sculpt_brass_bracer_left() -> Sculpt<GARB_CAP> {
+    let el = arm_point(ELBOW_HANG)
+    let wr = arm_point(WRIST_HANG)
+    let ax = normalize(wr - el)
+    let lat = arm_dir(vec3(1.0, 0.0, 0.0))
+    let len = length(wr - el)
+    let p_at = |t: f32, l: f32, a: f32| el + ax * (t * len) + lat * l + vec3(0.0, 0.0, a)
+    sculpt::<GARB_CAP>()
+        .add_mass(p_at(0.68, 0.043, -0.006), vec3(0.006, 0.008, 0.008), u: lat, v: -ax, k: 0.0)
+        .add_mass(p_at(0.92, 0.033, -0.006), vec3(0.005, 0.007, 0.007), u: lat, v: -ax, k: 0.002)
+}
+
+/// Knee-high boot strap buckles (`SHANK_LEFT`, mirrored for right).
+fn sculpt_brass_boot_left() -> Sculpt<GARB_CAP> {
+    let kn = KNEE
+    let an = ANKLE
+    let ax = normalize(an - kn)
+    let len = length(an - kn)
+    let p_at = |t: f32, l: f32, a: f32| kn + ax * (t * len) + vec3(l, 0.0, a)
+    sculpt::<GARB_CAP>()
+        .add_slab(p_at(0.28, 0.072, -0.006), vec3(0.005, 0.014, 0.014), round: 0.0025, k: 0.0)
+        .add_slab(p_at(0.86, 0.053, -0.004), vec3(0.005, 0.013, 0.013), round: 0.0025, k: 0.002)
+}
+
+// ---- compile-time dressed rest parts (static StateHash, zero per-frame rebaking!) --------------
+
+fn dress_coat(s: Sculpt<GARB_CAP>, seed: f32) -> GarbCloth {
+    dressed(s, coat_wool(seed)).of(COTTON)
+}
+
+fn dress_trim(s: Sculpt<GARB_CAP>, seed: f32) -> GarbCloth {
+    dressed(s, crimson_silk(seed)).of(COTTON)
+}
+
+fn dress_trouser(s: Sculpt<GARB_CAP>, seed: f32) -> GarbCloth {
+    dressed(s, trouser_twill(seed)).of(COTTON)
+}
+
+fn dress_leather(s: Sculpt<GARB_CAP>, seed: f32) -> GarbLeather {
+    dressed(s, dark_hide(seed)).of(LEATHER)
+}
+
+fn dress_brass(s: Sculpt<GARB_CAP>, seed: f32) -> GarbBrass {
+    dressed(s, caster_brass(seed)).of(BRASS)
+}
+
+const PART_COWL: GarbCloth = dress_coat(sculpt_cowl(), 10.0)
+const PART_COAT_THORAX: GarbCloth = dress_coat(sculpt_coat_thorax(), 11.0)
+const PART_COAT_WAIST: GarbCloth = dress_coat(sculpt_coat_waist(), 12.0)
+const PART_SLEEVE_UL: GarbCloth = dress_coat(sculpt_sleeve_upper_left(), 13.0)
+const PART_SLEEVE_UR: GarbCloth = dress_coat(sculpt_sleeve_upper_left().mirrored_x(), 14.0)
+const PART_SLEEVE_FL: GarbCloth = dress_coat(sculpt_sleeve_forearm_left(), 15.0)
+const PART_SLEEVE_FR: GarbCloth = dress_coat(sculpt_sleeve_forearm_left().mirrored_x(), 16.0)
+
+const PART_SCARF_WRAP: GarbCloth = dress_trim(sculpt_scarf_wrap(), 20.0)
+const PART_CRIMSON_LAPEL: GarbCloth = dress_trim(sculpt_crimson_lapel(), 21.0)
+
+const PART_TROUSER_PELVIS: GarbCloth = dress_trouser(sculpt_trouser_pelvis(), 30.0)
+const PART_TROUSER_GLUTE_L: GarbCloth = dress_trouser(sculpt_trouser_glute_left(), 31.0)
+const PART_TROUSER_GLUTE_R: GarbCloth = dress_trouser(sculpt_trouser_glute_left().mirrored_x(), 32.0)
+const PART_TROUSER_THIGH_L: GarbCloth = dress_trouser(sculpt_trouser_thigh_left(), 33.0)
+const PART_TROUSER_THIGH_R: GarbCloth = dress_trouser(sculpt_trouser_thigh_left().mirrored_x(), 34.0)
+
+const PART_BELT: GarbLeather = dress_leather(sculpt_belt_and_pouch(), 40.0)
+const PART_BRACER_L: GarbLeather = dress_leather(sculpt_bracer_left(), 41.0)
+const PART_BRACER_R: GarbLeather = dress_leather(sculpt_bracer_left().mirrored_x(), 42.0)
+const PART_GLOVE_L: GarbLeather = dress_leather(sculpt_glove_left(), 43.0)
+const PART_GLOVE_R: GarbLeather = dress_leather(sculpt_glove_left().mirrored_x(), 44.0)
+const PART_BOOT_SHAFT_L: GarbLeather = dress_leather(sculpt_boot_shaft_left(), 45.0)
+const PART_BOOT_SHAFT_R: GarbLeather = dress_leather(sculpt_boot_shaft_left().mirrored_x(), 46.0)
+const PART_BOOT_FOOT_L: GarbLeather = dress_leather(sculpt_boot_foot_left(), 47.0)
+const PART_BOOT_FOOT_R: GarbLeather = dress_leather(sculpt_boot_foot_left().mirrored_x(), 48.0)
+
+const PART_BRASS_MASK: GarbBrass = dress_brass(sculpt_brass_mask(), 50.0)
+const PART_BRASS_COAT: GarbBrass = dress_brass(sculpt_brass_coat(), 51.0)
+const PART_BRASS_BELT: GarbBrass = dress_brass(sculpt_brass_belt(), 52.0)
+const PART_BRASS_BRACER_L: GarbBrass = dress_brass(sculpt_brass_bracer_left(), 53.0)
+const PART_BRASS_BRACER_R: GarbBrass = dress_brass(sculpt_brass_bracer_left().mirrored_x(), 54.0)
+const PART_BRASS_BOOT_L: GarbBrass = dress_brass(sculpt_brass_boot_left(), 55.0)
+const PART_BRASS_BOOT_R: GarbBrass = dress_brass(sculpt_brass_boot_left().mirrored_x(), 56.0)
+
+const PART_MASK: GarbPorcelain = dressed(sculpt_mask(), mask_porcelain()).of(MARBLE)
+
+const REST_COAT: [GarbCloth; COAT_COUNT] = [
+    PART_COWL,
+    PART_COAT_THORAX,
+    PART_COAT_WAIST,
+    PART_SLEEVE_UL,
+    PART_SLEEVE_UR,
+    PART_SLEEVE_FL,
+    PART_SLEEVE_FR,
+]
+
+const REST_TRIM: [GarbCloth; TRIM_COUNT] = [PART_SCARF_WRAP, PART_CRIMSON_LAPEL]
+
+const REST_TROUSERS: [GarbCloth; TROUSER_COUNT] = [
+    PART_TROUSER_PELVIS,
+    PART_TROUSER_GLUTE_L,
+    PART_TROUSER_GLUTE_R,
+    PART_TROUSER_THIGH_L,
+    PART_TROUSER_THIGH_R,
+]
+
+const REST_LEATHER: [GarbLeather; LEATHER_COUNT] = [
+    PART_BELT,
+    PART_BRACER_L,
+    PART_BRACER_R,
+    PART_GLOVE_L,
+    PART_GLOVE_R,
+    PART_BOOT_SHAFT_L,
+    PART_BOOT_SHAFT_R,
+    PART_BOOT_FOOT_L,
+    PART_BOOT_FOOT_R,
+]
+
+const REST_BRASS: [GarbBrass; BRASS_COUNT] = [
+    PART_BRASS_MASK,
+    PART_BRASS_COAT,
+    PART_BRASS_BELT,
+    PART_BRASS_BRACER_L,
+    PART_BRASS_BRACER_R,
+    PART_BRASS_BOOT_L,
+    PART_BRASS_BOOT_R,
+]
+
+// ---- 7. Real-time Verlet cloth physics for 5 split coat tails, waist sash & trailing scarf -----
+
+fn placed_pt(hp: [Placement; PARTS], part_idx: u32, q: vec3) -> vec3 {
+    hp[part_idx].turn.rotate(q) + hp[part_idx].at
+}
+
+fn placed_dir(hp: [Placement; PARTS], part_idx: u32, v: vec3) -> vec3 {
+    hp[part_idx].turn.rotate(v)
+}
+
+/// Builds 11 live posed body+garment collision capsules from `hp = human_placements(pose, turn, at)`
+/// so all simulated coat tails, waist sash, and trailing scarf stay strictly outside the torso,
+/// hips, pumping thighs, calves, and swinging arms with zero interpenetration!
+pub fn caster_body_capsules(hp: [Placement; PARTS]) -> [BodyCapsule; COLLIDER_COUNT] {
+    let sh_l = SHOULDER
+    let el_l = arm_point(ELBOW_HANG)
+    let wr_l = arm_point(WRIST_HANG)
+    let sh_r = vec3(-sh_l.x, sh_l.y, sh_l.z)
+    let el_r = vec3(-el_l.x, el_l.y, el_l.z)
+    let wr_r = vec3(-wr_l.x, wr_l.y, wr_l.z)
+    let hip_r = vec3(-HIP.x, HIP.y, HIP.z)
+    let knee_r = vec3(-KNEE.x, KNEE.y, KNEE.z)
+    let ankle_r = vec3(-ANKLE.x, ANKLE.y, ANKLE.z)
+    [
+        capsule(placed_pt(hp, 2, vec3(0.0, 1.40, -0.018)), placed_pt(hp, 2, vec3(0.0, 1.21, -0.008)), 0.172),
+        capsule(placed_pt(hp, 1, vec3(0.0, 1.18, 0.010)), placed_pt(hp, 1, vec3(0.0, 0.99, 0.008)), 0.168),
+        capsule(placed_pt(hp, 0, vec3(0.0, 0.96, -0.004)), placed_pt(hp, 0, vec3(0.0, 0.82, -0.014)), 0.174),
+        capsule(placed_pt(hp, 11, HIP + vec3(0.0, -0.04, 0.0)), placed_pt(hp, 11, KNEE), 0.118),
+        capsule(placed_pt(hp, 12, hip_r + vec3(0.0, -0.04, 0.0)), placed_pt(hp, 12, knee_r), 0.118),
+        capsule(placed_pt(hp, 13, KNEE), placed_pt(hp, 13, ANKLE), 0.074),
+        capsule(placed_pt(hp, 14, knee_r), placed_pt(hp, 14, ankle_r), 0.074),
+        capsule(placed_pt(hp, 5, sh_l), placed_pt(hp, 5, el_l), 0.078),
+        capsule(placed_pt(hp, 6, sh_r), placed_pt(hp, 6, el_r), 0.078),
+        capsule(placed_pt(hp, 7, el_l), placed_pt(hp, 7, wr_l), 0.056),
+        capsule(placed_pt(hp, 8, el_r), placed_pt(hp, 8, wr_r), 0.056),
+    ]
+}
+
+struct PanelAnchor: Copy {
+    part_idx: u32,
+    pin: vec3,
+    exit_dir: vec3,
+    right_dir: vec3,
+    w_root: f32,
+    w_tip: f32,
+    half_thick: f32,
+    pleat_amp: f32,
+    pleat_cycles: f32,
+    is_crimson: bool,
+    spec: ClothSpec,
+}
+
+fn panel_anchors() -> [PanelAnchor; RIBBON_COUNT] {
+    [
+        // 0: Center-back long swallowtail coat panel (sweeping graceful A-line drape!).
+        PanelAnchor {
+            part_idx: 0,
+            pin: vec3(0.0, 0.942, -0.168),
+            exit_dir: vec3(0.0, -0.82, -0.57),
+            right_dir: vec3(1.0, 0.0, 0.0),
+            w_root: 0.068,
+            w_tip: 0.118,
+            half_thick: 0.0032,
+            pleat_amp: 0.0028,
+            pleat_cycles: 1.5,
+            is_crimson: false,
+            spec: wool_panel(seg_len: 0.115, clearance: 0.015, seed: 1.1),
+        },
+        // 1: Left rear-quarter coat panel (swept cleanly back & outward around left glute/thigh!).
+        PanelAnchor {
+            part_idx: 0,
+            pin: vec3(0.132, 0.942, -0.126),
+            exit_dir: vec3(0.36, -0.82, -0.44),
+            right_dir: normalize(vec3(0.68, 0.0, 0.73)),
+            w_root: 0.062,
+            w_tip: 0.102,
+            half_thick: 0.0032,
+            pleat_amp: 0.0024,
+            pleat_cycles: 1.25,
+            is_crimson: false,
+            spec: wool_panel(seg_len: 0.106, clearance: 0.015, seed: 2.3),
+        },
+        // 2: Right rear-quarter coat panel (mirror of panel 1).
+        PanelAnchor {
+            part_idx: 0,
+            pin: vec3(-0.132, 0.942, -0.126),
+            exit_dir: vec3(-0.36, -0.82, -0.44),
+            right_dir: normalize(vec3(0.68, 0.0, -0.73)),
+            w_root: 0.062,
+            w_tip: 0.102,
+            half_thick: 0.0032,
+            pleat_amp: 0.0024,
+            pleat_cycles: 1.25,
+            is_crimson: false,
+            spec: wool_panel(seg_len: 0.106, clearance: 0.015, seed: 3.7),
+        },
+        // 3: Left hip-side split coat panel (sleek shorter swept-back cut framing the hip!).
+        PanelAnchor {
+            part_idx: 0,
+            pin: vec3(0.194, 0.938, -0.008),
+            exit_dir: vec3(0.42, -0.84, -0.34),
+            right_dir: normalize(vec3(0.16, 0.0, 0.98)),
+            w_root: 0.052,
+            w_tip: 0.082,
+            half_thick: 0.0030,
+            pleat_amp: 0.0018,
+            pleat_cycles: 1.0,
+            is_crimson: false,
+            spec: wool_panel(seg_len: 0.088, clearance: 0.016, seed: 4.9),
+        },
+        // 4: Right hip-side split coat panel.
+        PanelAnchor {
+            part_idx: 0,
+            pin: vec3(-0.194, 0.938, -0.008),
+            exit_dir: vec3(-0.42, -0.84, -0.34),
+            right_dir: normalize(vec3(0.16, 0.0, -0.98)),
+            w_root: 0.052,
+            w_tip: 0.082,
+            half_thick: 0.0030,
+            pleat_amp: 0.0018,
+            pleat_cycles: 1.0,
+            is_crimson: false,
+            spec: wool_panel(seg_len: 0.088, clearance: 0.016, seed: 6.1),
+        },
+        // 5: Ember-crimson asymmetric hip waist sash ribbon streaming cleanly beside the right hip!
+        PanelAnchor {
+            part_idx: 0,
+            pin: vec3(-0.174, 0.922, 0.086),
+            exit_dir: vec3(-0.46, -0.85, -0.26),
+            right_dir: normalize(vec3(0.42, 0.0, -0.90)),
+            w_root: 0.028,
+            w_tip: 0.044,
+            half_thick: 0.0025,
+            pleat_amp: 0.0016,
+            pleat_cycles: 1.0,
+            is_crimson: true,
+            spec: scarf_cloth(seg_len: 0.088, clearance: 0.016, seed: 7.4),
+        },
+        // 6: HERO long trailing ember-crimson caster scarf emerging directly from the back-right
+        // neck wrap over the collar rim — sweeps in a silky S-curve behind his right shoulder!
+        PanelAnchor {
+            part_idx: 2,
+            pin: vec3(-0.078, 1.454, -0.122),
+            exit_dir: vec3(-0.26, -0.36, -0.90),
+            right_dir: normalize(vec3(0.92, 0.14, -0.36)),
+            w_root: 0.044,
+            w_tip: 0.074,
+            half_thick: 0.0026,
+            pleat_amp: 0.0024,
+            pleat_cycles: 1.25,
+            is_crimson: true,
+            spec: scarf_cloth(seg_len: 0.156, clearance: 0.018, seed: 9.2),
+        },
+    ]
+}
+
+/// Complete live cloth simulation state for all 7 flowing panels of a clothed caster.
+pub struct CasterCloth: Copy {
+    pub strips: [ClothStrip<RIBBON_NODES>; RIBBON_COUNT],
+}
+
+/// Initializes all 7 flowing cloth panels cleanly around `pose`, `turn`, and `at`.
+pub fn caster_cloth_init(pose: Pose<FREEDOM>, turn: Quat, at: vec3, floor_y: f32 = 0.0) -> CasterCloth {
+    let hp = human_placements(pose, turn, at)
+    let caps = caster_body_capsules(hp)
+    let anchors = panel_anchors()
+    var strips = [
+        cloth_init::<RIBBON_NODES, COLLIDER_COUNT>(
+            placed_pt(hp, anchors[0].part_idx, anchors[0].pin),
+            placed_dir(hp, anchors[0].part_idx, anchors[0].exit_dir),
+            placed_dir(hp, anchors[0].part_idx, anchors[0].right_dir),
+            anchors[0].spec,
+            caps,
+            COLLIDER_COUNT,
+            floor_y,
+        );
+        RIBBON_COUNT
+    ]
+    for i in 1..RIBBON_COUNT {
+        let a = anchors[i]
+        strips[i] = cloth_init::<RIBBON_NODES, COLLIDER_COUNT>(
+            placed_pt(hp, a.part_idx, a.pin),
+            placed_dir(hp, a.part_idx, a.exit_dir),
+            placed_dir(hp, a.part_idx, a.right_dir),
+            a.spec,
+            caps,
+            COLLIDER_COUNT,
+            floor_y,
+        )
+    }
+    CasterCloth { strips }
+}
+
+/// Steps all 7 flowing cloth panels forward by `dt` (s) under `wind` (m/s) with exact body-capsule
+/// and ground collision projection for `pose`, `turn`, `at`.
+pub fn caster_cloth_step(
+    cloth: mut CasterCloth,
+    pose: Pose<FREEDOM>,
+    turn: Quat,
+    at: vec3,
+    wind: vec3,
+    t: f32,
+    dt: f32,
+    floor_y: f32 = 0.0,
+) {
+    let hp = human_placements(pose, turn, at)
+    let caps = caster_body_capsules(hp)
+    let anchors = panel_anchors()
+    for i in 0..RIBBON_COUNT {
+        let a = anchors[i]
+        cloth_step(
+            mut cloth.strips[i],
+            a.spec,
+            placed_pt(hp, a.part_idx, a.pin),
+            placed_dir(hp, a.part_idx, a.exit_dir),
+            placed_dir(hp, a.part_idx, a.right_dir),
+            wind,
+            t,
+            dt,
+            caps,
+            COLLIDER_COUNT,
+            floor_y,
+        )
+    }
+}
+
+/// Settles all 7 flowing cloth panels smoothly into equilibrium under gravity plus `wind`.
+pub fn caster_cloth_settled(
+    pose: Pose<FREEDOM>,
+    turn: Quat,
+    at: vec3,
+    wind: vec3 = vec3(0.0),
+    t: f32 = 0.0,
+    steps: u32 = 54,
+    floor_y: f32 = 0.0,
+) -> CasterCloth {
+    var cloth = caster_cloth_init(pose, turn, at, floor_y: floor_y)
+    let dt = 1.0 / 110.0
+    let t0 = t - f32(steps) * dt
+    for s in 0..steps {
+        caster_cloth_step(
+            mut cloth,
+            pose,
+            turn,
+            at,
+            wind,
+            t0 + f32(s + 1) * dt,
+            dt,
+            floor_y: floor_y,
+        )
+    }
+    cloth
+}
+
+/// Builds the complete clothed caster `World` — the real living anatomical `human_body` inside
+/// tailored wool coat, crimson silk scarf/trim, pleated charcoal trousers, dark leather obi/pouch/
+/// bracers/gloves/boots, antique brass hardware, kiln-fired porcelain mask, and all 7 silky
+/// Catmull-Rom physics-simulated `ClothRibbon<10>` panels!
+pub fn clothed_caster(
+    pose: Pose<FREEDOM>,
+    turn: Quat,
+    at: vec3,
+    cloth: CasterCloth,
+) -> ClothedCaster {
+    let hp = human_placements(pose, turn, at)
+    let body = human_body(pose, turn, at)
+
+    let coat_at = [hp[4], hp[2], hp[1], hp[5], hp[6], hp[7], hp[8]]
+    let trim_at = [hp[3], hp[2]]
+    let trouser_at = [hp[0], hp[17], hp[18], hp[11], hp[12]]
+    let leather_at = [hp[0], hp[7], hp[8], hp[9], hp[10], hp[13], hp[14], hp[15], hp[16]]
+    let brass_at = [hp[4], hp[2], hp[0], hp[7], hp[8], hp[13], hp[14]]
+
+    let mask_field = PART_MASK.rotate(hp[4].turn).translate(hp[4].at)
+
+    let anchors = panel_anchors()
+    var ribbons = [
+        dressed(
+            cloth_ribbon::<RIBBON_NODES, RIBBON_SEGS>(
+                cloth.strips[0],
+                w_root: anchors[0].w_root,
+                w_tip: anchors[0].w_tip,
+                half_thick: anchors[0].half_thick,
+                pleat_amp: anchors[0].pleat_amp,
+                pleat_cycles: anchors[0].pleat_cycles,
+                join_k: 0.0012,
+            ),
+            coat_wool(60.0),
+        ).of(COTTON);
+        RIBBON_COUNT
+    ]
+    for i in 1..RIBBON_COUNT {
+        let a = anchors[i]
+        let fin = if a.is_crimson { crimson_silk(60.0 + f32(i)) } else { coat_wool(60.0 + f32(i)) }
+        ribbons[i] = dressed(
+            cloth_ribbon::<RIBBON_NODES, RIBBON_SEGS>(
+                cloth.strips[i],
+                w_root: a.w_root,
+                w_tip: a.w_tip,
+                half_thick: a.half_thick,
+                pleat_amp: a.pleat_amp,
+                pleat_cycles: a.pleat_cycles,
+                join_k: 0.0012,
+            ),
+            fin,
+        ).of(COTTON)
+    }
+    let ribbon_at = [Placement::identity(); RIBBON_COUNT]
+
+    body
+        .and(joined(REST_COAT, coat_at, 0.008))
+        .and(joined(REST_TRIM, trim_at, 0.0))
+        .and(joined(REST_TROUSERS, trouser_at, 0.010))
+        .and(joined(REST_LEATHER, leather_at, 0.004))
+        .and(joined(REST_BRASS, brass_at, 0.0))
+        .and(one(mask_field))
+        .and(joined(ribbons, ribbon_at, 0.0))
+}
+
+// ---- soundness, zero-poke-through & zero-clipping audits ---------------------------------------
+
+@test
+fn caster_coat_field_is_sound() {
+    verify_field_soundness(PART_COAT_THORAX, "garb_coat_thorax")
+}
+
+@test
+fn caster_leather_field_is_sound() {
+    verify_field_soundness(PART_BELT, "garb_belt")
+}
+
+@test
+fn caster_brass_field_is_sound() {
+    verify_field_soundness(PART_BRASS_BELT, "garb_brass_belt")
+}
+
+@test
+fn caster_mask_field_is_sound() {
+    verify_field_soundness(PART_MASK, "garb_porcelain_mask")
+}
+
+@test
+fn caster_zero_skin_poke_through() {
+    // Check key anatomical peak landmarks across torso, arms, pelvis, thighs, calves & feet
+    // against their covering garment SDFs: every covered muscle peak must lie strictly INSIDE
+    // its garment (`d < -0.003 m`) so zero clay skin ever pokes through clothing!
+    let chest_peaks = [
+        vec3(0.091, 1.320, 0.118),
+        vec3(-0.091, 1.320, 0.118),
+        vec3(0.110, 1.352, -0.140),
+        vec3(0.155, 1.250, -0.118),
+        vec3(0.0, 1.310, 0.128),
+    ]
+    for i in 0..5 {
+        let d = PART_COAT_THORAX.distance(chest_peaks[i])
+        assert(d < -0.003, f"chest peak {i} poked through coat_thorax: d={d}")
+    }
+    let waist_peaks = [
+        vec3(0.042, 1.196, 0.132),
+        vec3(0.040, 1.120, 0.134),
+        vec3(0.036, 1.032, 0.128),
+        vec3(0.148, 1.080, 0.024),
+        vec3(0.050, 1.110, -0.116),
+        vec3(0.095, 1.045, 0.108),
+        vec3(-0.095, 1.045, 0.108),
+        vec3(0.088, 1.185, -0.128),
+        vec3(-0.088, 1.185, -0.128),
+        vec3(0.158, 1.225, -0.108),
+        vec3(-0.158, 1.225, -0.108),
+    ]
+    for i in 0..11 {
+        let d = min(PART_COAT_WAIST.distance(waist_peaks[i]), PART_COAT_THORAX.distance(waist_peaks[i]))
+        assert(d < -0.003, f"waist peak {i} poked through coat: d={d}")
+    }
+    let sh = SHOULDER
+    let el = arm_point(ELBOW_HANG)
+    let arm_peaks = [
+        sh + vec3(0.056, 0.0, 0.0),
+        sh + vec3(0.0, 0.0, 0.058),
+        sh + vec3(0.0, 0.0, -0.058),
+        0.5 * (sh + el) + vec3(0.0, 0.0, 0.058),
+        0.5 * (sh + el) + vec3(0.0, 0.0, -0.056),
+    ]
+    for i in 0..5 {
+        let d = PART_SLEEVE_UL.distance(arm_peaks[i])
+        assert(d < -0.003, f"arm peak {i} poked through sleeve_upper: d={d}")
+    }
+    let thigh_peaks = [
+        mix(HIP, KNEE, 0.35) + vec3(0.0, 0.0, 0.092),
+        mix(HIP, KNEE, 0.35) + vec3(0.095, 0.0, 0.0),
+        mix(HIP, KNEE, 0.35) + vec3(0.0, 0.0, -0.092),
+        KNEE + vec3(0.0, 0.0, 0.058),
+    ]
+    for i in 0..4 {
+        let d = PART_TROUSER_THIGH_L.distance(thigh_peaks[i])
+        assert(d < -0.003, f"thigh peak {i} poked through trouser_thigh: d={d}")
+    }
+}
+
+@test
+fn caster_cloth_never_clips_body_across_poses() {
+    let poses = [turnaround_pose(), stride_pose(), squat_pose()]
+    let winds = [vec3(0.3, 0.0, -0.9), vec3(0.2, 0.0, -4.4), vec3(0.0, 0.0, -1.2)]
+    for k in 0..3 {
+        let p = poses[k]
+        let cloth = caster_cloth_settled(p, Quat::identity(), vec3(0.0), wind: winds[k], t: 1.2)
+        let hp = human_placements(p, Quat::identity(), vec3(0.0))
+        let caps = caster_body_capsules(hp)
+        for i in 0..RIBBON_COUNT {
+            let pen = cloth_max_penetration(cloth.strips[i], caps, COLLIDER_COUNT, 0.0)
+            assert(pen <= 0.002, f"pose {k} panel {i} clipped body: pen={pen} m")
+        }
+    }
+}

@@ -1,0 +1,110 @@
+// Woven textile finish: warp-and-weft yarn structure, organic fiber slub, natural fold darkening
+// (`Story::exposure`), and pressed seam/crease shading (`Story::depth`). Covers heavy matte wool
+// coats, charcoal twill trousers, linen wraps, and smoother silk-blend scarves via `sheen`.
+
+use engine::matter::substance::Substance
+use shapes::made::{Finish, Story}
+use std::cmp::Eq
+use std::field::value_noise
+use std::hash::StateHash
+use std::math::TAU
+
+/// A woven cloth finish: primary dye albedo (linear), secondary heather/weft yarn tint, inverse
+/// thread pitch (`1/m`), weave sheen (`0` heavy matte wool to `1` smooth satin-twill), edge/crease
+/// wear (`0..1`), and a noise seed.
+pub struct Fabric: Copy + GpuData + Eq + StateHash {
+    pub albedo: vec3,
+    pub accent: vec3,
+    pub inv_weave: f32,
+    pub sheen: f32,
+    pub wear: f32,
+    pub seed: f32,
+}
+
+/// Woven cloth (`Fabric`): defaults to deep midnight-indigo heavy wool broadcloth.
+pub fn fabric(
+    albedo: vec3 = vec3(0.032, 0.044, 0.088),
+    accent: vec3 = vec3(0.056, 0.070, 0.125),
+    weave: f32 = 0.0014,
+    sheen: f32 = 0.22,
+    wear: f32 = 0.35,
+    seed: f32 = 0.0,
+) -> Fabric {
+    Fabric {
+        albedo,
+        accent,
+        inv_weave: 1.0 / max(weave, 1.0e-5),
+        sheen: clamp(sheen, 0.0, 1.0),
+        wear: clamp(wear, 0.0, 1.0),
+        seed,
+    }
+}
+
+impl Finish for Fabric {
+    /// Never: `a_material_is_what_it_says` holds it to that.
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    /// Never: `a_material_is_what_it_says` holds it to that.
+    fn may_micro(self) -> bool {
+        false
+    }
+
+    fn at(self, p: vec3, story: Story) -> Substance {
+        let s = vec3(self.seed * 2.7, self.seed * 1.3, self.seed * 3.9)
+        // Subtle organic warp-and-weft drift so the weave never reads as a rigid machine grid.
+        let drift = value_noise(p * 18.0 + s) * 0.35
+        let q = (p * self.inv_weave + vec3(drift)) * TAU
+        // Triplanar-balanced twill weave: crossed diagonal ridges remain legible on every surface
+        // orientation (sleeves, flowing coat panels, upturned collars, pleated trousers).
+        let warp_xy = sin(q.x + q.y * 0.5) * cos(q.y - q.x * 0.5)
+        let warp_zy = sin(q.z + q.y * 0.5) * cos(q.y - q.z * 0.5)
+        let warp_xz = sin(q.x + q.z * 0.5) * cos(q.z - q.x * 0.5)
+        let weave = (warp_xy + warp_zy + warp_xz) * (1.0 / 3.0)
+        // Yarn slub (slightly thicker spun fibers) and broad dye-vat mottling.
+        let slub = value_noise(vec3(p.x * 95.0, p.y * 32.0, p.z * 95.0) + s * 1.4)
+        let fuzz = value_noise(p * 340.0 + s * 2.1)
+        let vat = value_noise(p * 9.0 + s * 0.6)
+
+        let exposed = max(story.exposure, 0.0)
+        let recess = max(-story.exposure, 0.0)
+        let seam = clamp(story.depth * 140.0, 0.0, 1.0)
+
+        // Blend primary dye with weft/heather yarn tint across the weave & slub.
+        let weft_mix = clamp(0.32 + 0.38 * weave + 0.16 * slub, 0.0, 1.0)
+        var albedo = mix(self.albedo, self.accent, weft_mix * 0.52)
+        albedo = albedo * (0.92 + 0.07 * vat + 0.05 * fuzz)
+        // Subtle grazing wool nap lift on raised folds and warm wear on rubbed hems/edges.
+        let edge_nap = clamp(exposed * (0.35 + 0.45 * self.wear), 0.0, 0.65)
+        albedo = mix(albedo, albedo * vec3(1.18, 1.17, 1.15) + vec3(0.008), edge_nap)
+        // Natural darkening inside deep drapery folds and stitched seam grooves.
+        albedo = albedo * (1.0 - 0.34 * recess) * (1.0 - 0.38 * seam)
+
+        // Tactile woven relief (m): yarn crossings + subtle fiber slub, recessed at stitched seams.
+        let bump = 0.000105 * weave + 0.000045 * slub + 0.000025 * fuzz - 0.00012 * seam
+
+        // Matte wool sits ~0.86-0.95 roughness; tighter silk-twill (`sheen -> 1`) drops to ~0.58-0.72
+        // so raking light glides smoothly across billowing coat panels and scarves.
+        let base_rough = mix(0.90, 0.62, self.sheen)
+        let rough = clamp(
+            base_rough - 0.07 * exposed - 0.04 * weave + 0.08 * recess + 0.06 * fuzz,
+            0.50,
+            0.97,
+        )
+        Substance {
+            albedo: clamp(albedo, vec3(0.0), vec3(0.88)),
+            roughness: rough,
+            emits: vec3(0.0),
+            metallic: 0.0,
+            ior: 1.54,
+            transmission: 0.0,
+            subsurface: mix(0.03, 0.07, self.sheen),
+            coat: 0.0,
+            micro: 0.0,
+            bump,
+            kelvin: 0.0,
+            emissivity: 0.0,
+        }
+    }
+}

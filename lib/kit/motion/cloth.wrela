@@ -1,0 +1,442 @@
+// Real-time damped position-Verlet cloth strip simulation (Verlet 1967, Jakobsen 2001,
+// Müller et al. 2007): simulates inextensible flowing fabric panels and scarves with gravity,
+// aerodynamic normal-pressure & skin-friction drag in relative airflow, 1-hop structural and
+// 2-hop bending stiffness, smooth parallel-transported ribbon width frames, and exact
+// point + segment-midpoint collision projection against posed body capsules and the ground.
+
+use std::math::TAU
+
+/// A collision capsule representing a body segment (`a` to `b`, radius `r` in metres).
+pub struct BodyCapsule: Copy {
+    pub a: vec3,
+    pub b: vec3,
+    pub r: f32,
+}
+
+/// Constructs a collision capsule from endpoints `a`, `b` and radius `r` (m).
+pub fn capsule(a: vec3, b: vec3, r: f32) -> BodyCapsule {
+    BodyCapsule { a, b, r }
+}
+
+/// Physical fabric parameters for one simulated cloth strip / panel.
+pub struct ClothSpec: Copy {
+    /// Rest distance between consecutive nodes (m).
+    pub seg_len: f32,
+    /// Per-step velocity damping factor in (0, 1] (closer to 1 = livelier, lower = heavier wool).
+    pub damping: f32,
+    /// Aerodynamic normal-pressure drag coefficient (m⁻¹; scales quadratic face-on wind force).
+    pub drag_normal: f32,
+    /// Aerodynamic tangential skin-friction coefficient (s⁻¹; aligns fabric with slipstream).
+    pub drag_tangent: f32,
+    /// Bending stiffness in [0, 1]: controls 2-hop curvature resistance and collar/waist set.
+    pub bend: f32,
+    /// Root tangent stiffness in [0, 1]: how strongly node 1 follows the anchor's exit direction.
+    pub root_stiff: f32,
+    /// Minimum surface clearance from body capsules and ground (m, half-thickness + air gap).
+    pub clearance: f32,
+    /// Vortex-shedding trailing-edge flutter amplitude (m/s² per (m/s)² of slipstream).
+    pub flutter: f32,
+    /// Deterministic phase seed for independent panel turbulence.
+    pub seed: f32,
+}
+
+/// Heavy tailored wool coat panel parameters: authoritative weight, clean bend, subtle flutter.
+pub fn wool_panel(seg_len: f32, clearance: f32 = 0.012, seed: f32 = 0.0) -> ClothSpec {
+    ClothSpec {
+        seg_len,
+        damping: 0.968,
+        drag_normal: 0.62,
+        drag_tangent: 1.85,
+        bend: 0.62,
+        root_stiff: 0.52,
+        clearance,
+        flutter: 0.055,
+        seed,
+    }
+}
+
+/// Light woven silk-linen scarf parameters: supple low-bend drape with sweeping S-curves and
+/// lively trailing-edge flutter in the slipstream.
+pub fn scarf_cloth(seg_len: f32, clearance: f32 = 0.010, seed: f32 = 0.0) -> ClothSpec {
+    ClothSpec {
+        seg_len,
+        damping: 0.978,
+        drag_normal: 1.28,
+        drag_tangent: 2.15,
+        bend: 0.14,
+        root_stiff: 0.24,
+        clearance,
+        flutter: 0.18,
+        seed,
+    }
+}
+
+/// Live state of an `N`-node simulated cloth ribbon: current and previous node positions plus the
+/// parallel-transported local width axis (`right`) at every node.
+pub struct ClothStrip<const N: u32>: Copy {
+    pub p: [vec3; N],
+    pub prev: [vec3; N],
+    pub right: [vec3; N],
+}
+
+/// Closest point on segment `a..b` to `q`.
+fn closest_on_segment(q: vec3, a: vec3, b: vec3) -> vec3 {
+    let ab = b - a
+    let d2 = dot(ab, ab)
+    if d2 < 1.0e-10 {
+        return a
+    }
+    let t = clamp(dot(q - a, ab) / d2, 0.0, 1.0)
+    a + ab * t
+}
+
+/// Signed distance from `q` to capsule `c` (negative inside).
+pub fn capsule_distance(q: vec3, c: BodyCapsule) -> f32 {
+    length(q - closest_on_segment(q, c.a, c.b)) - c.r
+}
+
+/// Projects point `q` strictly outside capsule `c` with extra `clearance` (m).
+fn push_outside_capsule(q: vec3, c: BodyCapsule, clearance: f32) -> vec3 {
+    let hit = closest_on_segment(q, c.a, c.b)
+    let diff = q - hit
+    let min_r = c.r + clearance
+    let d2 = dot(diff, diff)
+    if d2 >= min_r * min_r {
+        return q
+    }
+    let d = sqrt(max(d2, 1.0e-12))
+    let n = if d > 1.0e-5 { diff / d } else { vec3(0.0, 0.0, -1.0) }
+    hit + n * min_r
+}
+
+/// Projects point `q` outside all `M` body capsules and above `floor_y + clearance`.
+pub fn project_outside_body<const M: u32>(
+    q: vec3,
+    caps: [BodyCapsule; M],
+    cap_count: u32,
+    floor_y: f32,
+    clearance: f32,
+) -> vec3 {
+    var out = q
+    for j in 0..M {
+        if j >= cap_count {
+            break
+        }
+        out = push_outside_capsule(out, caps[j], clearance)
+    }
+    if out.y < floor_y + clearance {
+        out.y = floor_y + clearance
+    }
+    out
+}
+
+/// Initializes a cloth strip hanging smoothly from `anchor` along unit direction `dir` with
+/// transverse width axis `root_right`, immediately projected clear of the body.
+pub fn cloth_init<const N: u32, const M: u32>(
+    anchor: vec3,
+    dir: vec3,
+    root_right: vec3,
+    spec: ClothSpec,
+    caps: [BodyCapsule; M],
+    cap_count: u32,
+    floor_y: f32,
+) -> ClothStrip<N> {
+    let d = normalize(dir)
+    var p = [anchor; N]
+    var r = [normalize(root_right); N]
+    for i in 1..N {
+        let raw = anchor + d * (spec.seg_len * f32(i))
+        p[i] = project_outside_body(raw, caps, cap_count, floor_y, spec.clearance)
+    }
+    cloth_transport_frames(p, mut r, root_right)
+    ClothStrip { p, prev: p, right: r }
+}
+
+/// Parallel-transports the transverse width axis `right` smoothly from the pinned root down the
+/// strip so the rendered cloth ribbon never twists or kinks.
+fn cloth_transport_frames<const N: u32>(
+    p: [vec3; N],
+    right: mut [vec3; N],
+    root_right: vec3,
+) {
+    let _ = p
+    var cur = normalize(root_right)
+    right[0] = cur
+    for i in 1..N {
+        let seg = p[i] - p[i - 1]
+        let len = length(seg)
+        let t = if len > 1.0e-5 { seg / len } else { vec3(0.0, -1.0, 0.0) }
+        // Project previous width axis orthogonal to the current strip tangent.
+        let proj = cur - t * dot(cur, t)
+        let pl = length(proj)
+        cur = if pl > 1.0e-4 {
+            proj / pl
+        } else {
+            let fb = if abs(t.x) < 0.8 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }
+            normalize(fb - t * dot(fb, t))
+        }
+        right[i] = cur
+    }
+}
+
+/// Evaluates local turbulent wind gust at world point `pos` and time `t` (s).
+fn cloth_gust(pos: vec3, t: f32, base_wind: vec3, flutter: f32, seed: f32, frac: f32) -> vec3 {
+    let speed2 = dot(base_wind, base_wind)
+    let speed = sqrt(speed2)
+    // Gentle ambient breeze even when standing still so fabric feels alive, plus slipstream
+    // vortex-shedding waves growing toward the trailing hem (`frac^1.4`).
+    let w1 = sin(t * 7.3 - frac * 5.2 + seed * 2.1 + pos.x * 4.5)
+    let w2 = cos(t * 11.7 - frac * 8.1 + seed * 3.7 - pos.z * 3.8)
+    let w3 = sin(t * 4.1 - frac * 3.1 + seed * 5.3 + pos.y * 3.2)
+    let hem = frac * sqrt(max(frac, 0.0))
+    let amp = flutter * (0.35 + speed2) * hem
+    vec3(
+        amp * (0.65 * w1 + 0.35 * w2),
+        amp * (0.32 * w3 + 0.18 * w2) + 0.08 * speed * hem * abs(w1),
+        amp * 0.28 * w3,
+    )
+}
+
+/// Advances a cloth strip by one substep `dt` (s):
+/// 1. Damped position-Verlet integration with gravity and aerodynamic normal/tangential drag.
+/// 2. Iterative constraint projection: root pin, collar/waist tangent set, inextensible 1-hop
+///    length, 2-hop bending stiffness, and exact node + midpoint body-capsule & floor clearance.
+pub fn cloth_step<const N: u32, const M: u32>(
+    strip: mut ClothStrip<N>,
+    spec: ClothSpec,
+    anchor: vec3,
+    anchor_dir: vec3,
+    root_right: vec3,
+    base_wind: vec3,
+    t: f32,
+    dt: f32,
+    caps: [BodyCapsule; M],
+    cap_count: u32,
+    floor_y: f32,
+) {
+    let inv_dt = 1.0 / max(dt, 1.0e-5)
+    let dt2 = dt * dt
+    let gravity = vec3(0.0, -9.81, 0.0)
+    let exit_dir = normalize(anchor_dir)
+
+    // Pin root node cleanly to the rig anchor (preserving real anchor velocity in `prev`).
+    let prev_root = strip.p[0]
+    strip.p[0] = anchor
+    strip.prev[0] = prev_root
+
+    // 1. Damped Verlet + aerodynamic lift/drag on all free nodes.
+    let inv_n = 1.0 / f32(max(N - 1, 1))
+    for i in 1..N {
+        let cur = strip.p[i]
+        let vel = (cur - strip.prev[i]) * inv_dt
+        // Clamp extreme transient velocities (e.g., instant pose teleports).
+        let v_len = length(vel)
+        let vel_clamped = if v_len > 14.0 { vel * (14.0 / v_len) } else { vel }
+
+        // Local surface normal from strip tangent x width axis.
+        let seg = cur - strip.p[i - 1]
+        let sl = length(seg)
+        let tang = if sl > 1.0e-5 { seg / sl } else { vec3(0.0, -1.0, 0.0) }
+        let n_raw = cross(tang, strip.right[i])
+        let nl = length(n_raw)
+        let normal = if nl > 1.0e-5 { n_raw / nl } else { vec3(0.0, 0.0, -1.0) }
+
+        let frac = f32(i) * inv_n
+        let wind = base_wind + cloth_gust(cur, t, base_wind, spec.flutter, spec.seed, frac)
+        let v_rel = wind - vel_clamped
+        let vn = dot(v_rel, normal)
+        let v_tan = v_rel - normal * vn
+        // Normal bluff-body pressure + tangential skin friction.
+        let a_aero = normal * (spec.drag_normal * vn * abs(vn)) + v_tan * spec.drag_tangent
+        // Cap aero acceleration for unconditional numerical stability.
+        let a_tot = gravity + a_aero
+        let a_mag = length(a_tot)
+        let a_safe = if a_mag > 120.0 { a_tot * (120.0 / a_mag) } else { a_tot }
+
+        strip.prev[i] = cur
+        strip.p[i] = cur + vel_clamped * (spec.damping * dt) + a_safe * dt2
+    }
+
+    // 2. Iterative XPBD / Jakobsen constraint relaxation (6 passes = inextensible woven cloth).
+    let rest1 = spec.seg_len
+    let rest2 = spec.seg_len * 2.0
+    let min_bend_2 = rest2 * mix(0.76, 0.95, spec.bend)
+    for iter in 0..6 {
+        // Hard pin at root.
+        strip.p[0] = anchor
+
+        // Soft tailored exit direction at node 1 (e.g. coat leaving belt or scarf leaving collar).
+        if N > 1 && spec.root_stiff > 0.0 {
+            let target1 = anchor + exit_dir * rest1
+            let w = spec.root_stiff * (if iter == 0 { 0.45 } else { 0.18 })
+            strip.p[1] = mix(strip.p[1], target1, w)
+        }
+
+        // 1-hop structural distance constraints (inextensible fabric).
+        for i in 0..(N - 1) {
+            let a = strip.p[i]
+            let b = strip.p[i + 1]
+            let diff = b - a
+            let d = length(diff)
+            if d > 1.0e-6 {
+                let corr = diff * ((d - rest1) / d)
+                if i == 0 {
+                    strip.p[i + 1] = b - corr
+                } else {
+                    strip.p[i] = a + corr * 0.48
+                    strip.p[i + 1] = b - corr * 0.52
+                }
+            }
+        }
+
+        // 2-hop bending resistance (prevents cloth from kinking sharply).
+        if spec.bend > 0.01 && N >= 3 {
+            let bend_w = 0.24 * spec.bend
+            for i in 0..(N - 2) {
+                let a = strip.p[i]
+                let b = strip.p[i + 2]
+                let diff = b - a
+                let d = length(diff)
+                if d > 1.0e-6 && d < min_bend_2 {
+                    let corr = diff * ((min_bend_2 - d) / d) * bend_w
+                    if i == 0 {
+                        strip.p[i + 2] = b + corr
+                    } else {
+                        strip.p[i] = a - corr * 0.45
+                        strip.p[i + 2] = b + corr * 0.55
+                    }
+                }
+            }
+        }
+
+        // Exact node + segment-midpoint body-capsule and ground collision projection.
+        for i in 1..N {
+            strip.p[i] = project_outside_body(strip.p[i], caps, cap_count, floor_y, spec.clearance)
+        }
+        // Push segment midpoints clear too so chords never slice through a curved thigh or hip.
+        for i in 0..(N - 1) {
+            let mid = (strip.p[i] + strip.p[i + 1]) * 0.5
+            let pushed = project_outside_body(mid, caps, cap_count, floor_y, spec.clearance * 0.92)
+            let delta = pushed - mid
+            if dot(delta, delta) > 1.0e-10 {
+                if i == 0 {
+                    strip.p[i + 1] = strip.p[i + 1] + delta * 1.4
+                } else {
+                    strip.p[i] = strip.p[i] + delta * 0.65
+                    strip.p[i + 1] = strip.p[i + 1] + delta * 0.65
+                }
+            }
+        }
+    }
+
+    // Final hard pass guaranteeing strict non-penetration of every node AND exact segment lengths
+    // near the root while keeping the entire strip outside all capsules.
+    for i in 1..N {
+        strip.p[i] = project_outside_body(strip.p[i], caps, cap_count, floor_y, spec.clearance)
+    }
+    cloth_transport_frames(strip.p, mut strip.right, root_right)
+}
+
+/// Measures the deepest penetration (m, `<= 0` means strictly clear) of all strip nodes and
+/// segment midpoints against all `cap_count` body capsules and `floor_y`.
+pub fn cloth_max_penetration<const N: u32, const M: u32>(
+    strip: ClothStrip<N>,
+    caps: [BodyCapsule; M],
+    cap_count: u32,
+    floor_y: f32,
+) -> f32 {
+    var worst = -10.0
+    for i in 1..N {
+        let q = strip.p[i]
+        worst = max(worst, floor_y - q.y)
+        for j in 0..M {
+            if j >= cap_count {
+                break
+            }
+            worst = max(worst, -capsule_distance(q, caps[j]))
+        }
+    }
+    for i in 1..(N - 1) {
+        let mid = (strip.p[i] + strip.p[i + 1]) * 0.5
+        worst = max(worst, floor_y - mid.y)
+        for j in 0..M {
+            if j >= cap_count {
+                break
+            }
+            worst = max(worst, -capsule_distance(mid, caps[j]))
+        }
+    }
+    worst
+}
+
+// ---- unit tests --------------------------------------------------------------------------------
+
+@test
+fn cloth_hangs_billows_and_never_clips_body() {
+    let spec = wool_panel(seg_len: 0.10, clearance: 0.012, seed: 1.0)
+    // Standing thigh capsule right in front of the hanging strip.
+    let thigh_stand = [capsule(vec3(0.0, 0.90, 0.0), vec3(0.0, 0.48, 0.0), 0.085)]
+    var s = cloth_init::<7, 1>(
+        vec3(0.0, 0.92, -0.095),
+        vec3(0.0, -1.0, -0.15),
+        vec3(1.0, 0.0, 0.0),
+        spec,
+        thigh_stand,
+        1,
+        0.0,
+    )
+    // 1. Settle under gravity at rest (zero wind): strip hangs cleanly downward without stretching.
+    for step in 0..60 {
+        let t = f32(step) * (1.0 / 120.0)
+        cloth_step(
+            mut s,
+            spec,
+            vec3(0.0, 0.92, -0.095),
+            vec3(0.0, -1.0, -0.15),
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0),
+            t,
+            1.0 / 120.0,
+            thigh_stand,
+            1,
+            0.0,
+        )
+    }
+    let tip_rest = s.p[6]
+    assert(tip_rest.y < 0.40 && tip_rest.y > 0.25, f"resting cloth tip hangs cleanly: y={tip_rest.y}")
+    let pen_rest = cloth_max_penetration(s, thigh_stand, 1, 0.0)
+    assert(pen_rest <= 0.0, f"zero resting body penetration, got {pen_rest}")
+
+    // 2. Drive high-knee running stride + 4.2 m/s headwind: strip billows backward with zero clip.
+    for step in 0..90 {
+        let t = f32(step) * (1.0 / 120.0)
+        let swing = sin(t * TAU * 1.45)
+        let knee = vec3(0.0, 0.56 + 0.14 * max(swing, 0.0), 0.28 * swing)
+        let thigh_run = [capsule(vec3(0.0, 0.90, 0.0), knee, 0.088)]
+        cloth_step(
+            mut s,
+            spec,
+            vec3(0.0, 0.92, -0.095),
+            vec3(0.0, -0.85, -0.52),
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 0.0, -4.2),
+            t,
+            1.0 / 120.0,
+            thigh_run,
+            1,
+            0.0,
+        )
+        let pen = cloth_max_penetration(s, thigh_run, 1, 0.0)
+        assert(pen <= 0.001, f"running cloth clipped body at step {step}: pen={pen}")
+    }
+    let tip_run = s.p[6]
+    assert(
+        tip_run.z < tip_rest.z - 0.12,
+        f"headwind billows cloth backward: rest_z={tip_rest.z} run_z={tip_run.z}",
+    )
+    // Check segment inextensibility (< 3% stretch).
+    for i in 0..6 {
+        let seg = length(s.p[i + 1] - s.p[i])
+        assert(abs(seg - spec.seg_len) < 0.004, f"segment {i} stretched: {seg} vs {spec.seg_len}")
+    }
+}

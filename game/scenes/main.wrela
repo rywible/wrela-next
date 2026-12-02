@@ -58,7 +58,7 @@ use engine::picture::eye::view
 use engine::reference::paced::{DONE, PacedAt, UNITS, paced_begun, paced_step, said_begun, same_said}
 use engine::reference::traced::{SIMPLE, WHOLE, traced_said}
 use kit::motion::biomech::{
-    mind_athletic_run, mind_confident_sprint, mind_exhausted_run, mind_guarded_rush,
+    MindBody, mind_athletic_run, mind_confident_sprint, mind_exhausted_run, mind_guarded_rush,
     mind_relaxed_jog,
 }
 use kit::motion::humanoid::{Rig, palette}
@@ -85,6 +85,9 @@ use world::candlestick::candlestick
 use world::chair::chair
 use world::citadel::{citadel, marble_column}
 use world::creature::{Creature, creature, creature_body, limbs, limbs_placed, wand, wand_placed}
+use world::garb::{
+    CasterCloth, caster_cloth_init, caster_cloth_settled, caster_cloth_step, clothed_caster,
+}
 use world::grimoire::grimoire
 use world::human::{human_body, reach_pose, squat_pose, stride_pose, turnaround_pose}
 use world::parry::{bolt, glass_branch}
@@ -792,7 +795,84 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // SDF field (`Sight::draw_fields`).
         let s_sky = studio_sky(vec3(0.62, 0.64, 0.46))
         let s_look = photo(EXPOSURE * 0.96)
-        if VIEW == 13 {
+        if VIEW == 18 {
+            // 8-frame Clothed Caster Turnaround & Detail Sheet (0..3 full turnaround, 4 mask/collar
+            // portrait, 5 back mantle/scarf close-up, 6 belt/pouch/gloves close-up, 7 dynamic stride).
+            let mode = (p.frames + 7) % 8
+            let pose = if mode == 7 { stride_pose() } else { turnaround_pose() }
+            let wind = if mode == 7 { vec3(0.22, 0.0, -4.4) } else { vec3(0.32, 0.0, -0.95) }
+            let cloth = caster_cloth_settled(pose, Quat::identity(), vec3(0.0), wind: wind, t: 1.4)
+            let world = one(studio_floor()).and(clothed_caster(pose, Quat::identity(), vec3(0.0), cloth))
+            let eye = if mode == 0 {
+                Eye { at: vec3(0.0, 0.94, 3.55), toward: vec3(0.0, 0.88, 0.0), wide: 0.56 }
+            } else if mode == 1 {
+                Eye { at: vec3(-3.55, 0.94, 0.0), toward: vec3(0.0, 0.88, 0.0), wide: 0.56 }
+            } else if mode == 2 {
+                Eye { at: vec3(0.0, 0.94, -3.55), toward: vec3(0.0, 0.88, 0.0), wide: 0.56 }
+            } else if mode == 3 {
+                Eye { at: vec3(-2.35, 0.96, 2.65), toward: vec3(0.0, 0.88, 0.0), wide: 0.56 }
+            } else if mode == 4 {
+                // Close-up: ceremonial porcelain mask, cowl, crimson scarf & upturned collar
+                Eye { at: vec3(-0.34, 1.58, 0.94), toward: vec3(0.0, 1.54, 0.0), wide: 0.46 }
+            } else if mode == 5 {
+                // Close-up: back shoulder mantle, upturned collar, crimson scarf & coat tails
+                Eye { at: vec3(0.95, 1.24, -1.32), toward: vec3(0.0, 1.18, -0.05), wide: 0.54 }
+            } else if mode == 6 {
+                // Close-up: leather obi belt, hip spell-satchel, forearm bracer & gloves
+                Eye { at: vec3(1.15, 0.98, 1.22), toward: vec3(0.04, 0.94, 0.0), wide: 0.52 }
+            } else {
+                // Dynamic stride pose with slipstream billowing coat tails & crimson scarf
+                Eye { at: vec3(-2.75, 0.94, 1.95), toward: vec3(0.0, 0.86, -0.08), wide: 0.56 }
+            }
+            p.sight.draw_fields(world, s_sky, s_look, eye, width, height)
+            drawn = true
+        } else if VIEW == 19 || VIEW == 20 || VIEW == 21 {
+            // Live physics-draped clothed caster sprinting at 4.2 m/s (ACCAD raw-BVH mocap + pure-IK
+            // ground-lock + 44-substep Verlet cloth history over the trailing 0.42 s slipstream).
+            let st = mind_athletic_run(4.2)
+            let gf0 = human_run(0.0, st, treadmill: true)
+            let fi = (p.frames + 15) % 16
+            let sim_t = if VIEW == 19 {
+                (f32(fi % 8) / 8.0) * gf0.slip.stride_period
+            } else {
+                f32(p.frames - 1) / 60.0
+            }
+            let gf = human_run(sim_t, st, treadmill: true)
+            let steps: u32 = 44
+            let dt = 1.0 / 105.0
+            let t_start = sim_t - f32(steps) * dt
+            let p_init = human_run(t_start, st, treadmill: true).pose
+            var cloth = caster_cloth_init(p_init, Quat::identity(), vec3(0.0))
+            let wind = vec3(0.16, 0.0, -4.4)
+            for s in 0..steps {
+                let ts = t_start + f32(s + 1) * dt
+                let ps = human_run(ts, st, treadmill: true).pose
+                caster_cloth_step(mut cloth, ps, Quat::identity(), vec3(0.0), wind, ts, dt)
+            }
+            let tile_z = -((gf.travel_z * 2.0 - floor(gf.travel_z * 2.0)) * 0.5)
+            let floor = one(studio_floor().translate(vec3(0.0, 0.0, tile_z)))
+            let world = floor.and(clothed_caster(gf.pose, Quat::identity(), vec3(0.0), cloth))
+            let eye = if VIEW == 19 {
+                if fi < 8 {
+                    Eye { at: vec3(-3.75, 0.92, -0.05), toward: vec3(0.0, 0.88, -0.10), wide: 0.56 }
+                } else {
+                    Eye { at: vec3(-2.55, 0.98, 2.55), toward: vec3(0.0, 0.88, -0.05), wide: 0.56 }
+                }
+            } else if VIEW == 20 {
+                let prog = f32(p.frames - 1) / 180.0
+                let ang = -1.5708 + 1.10 * sin(prog * std::math::TAU)
+                Eye {
+                    at: vec3(sin(ang) * 3.55, 1.00 + 0.14 * cos(prog * std::math::TAU), cos(ang) * 3.55),
+                    toward: vec3(0.0, 0.88, -0.05),
+                    wide: 0.56,
+                }
+            } else {
+                // Behind-the-shoulder MMO gameplay camera showcasing billowing coat tails & crimson scarf!
+                Eye { at: vec3(-0.76, 1.48, -2.35), toward: vec3(0.06, 1.08, 2.20), wide: 0.68 }
+            }
+            p.sight.draw_fields(world, s_sky, s_look, eye, width, height)
+            drawn = true
+        } else if VIEW == 13 {
             // 16-frame ACCAD raw-BVH mocap + pure-IK run contact sheet: frames 0..7 = 8 phases
             // from right side profile, frames 8..15 = same 8 phases from front 3/4 (4.2 m/s run).
             let fi = (p.frames + 15) % 16
