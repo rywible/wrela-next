@@ -1,18 +1,25 @@
 // Organic field sculpting: forms built the way a figurative sculptor works clay — additive
-// masses, curved fusiform strokes with elliptical cross-sections, planar slabs, and smooth
-// subtractive hollows and furrows, each with its own blend width (`k`, m).
+// masses, curved fusiform strokes with elliptical cross-sections, tapered flat muscle fans,
+// planar slabs, localized planar chisel facets, and smooth subtractive hollows and furrows,
+// each with its own blend width (`k`, m).
 //
-// Every primitive (`Mass`, `Stroke`, `Slab`) is strictly 1-Lipschitz everywhere in R³:
+// Every primitive (`Mass`, `Stroke`, `Slab`, `Facet`, `Fan`) is strictly 1-Lipschitz everywhere in R³:
 //   - `Mass`: anisotropic ellipsoid with an optional axial taper, normalised by its exact global
 //     gradient bound `1 + r_min |taper| / ry`.
 //   - `Stroke`: curved fusiform stroke from `a` to `b` with elliptical cross-section aspect
 //     `(ax, az) >= 1`, C¹ quadratic-quartic bow `16 t²(1-t)²`, and asymmetric C¹ cubic-Hermite
 //     radius bulge peaking at `t_peak`, normalised by `1 + (|c'|_max + |r'|_max) / len`.
 //   - `Slab`: oriented rounded box (exact signed distance, gradient norm 1).
+//   - `Facet`: localized planar chisel (`smax(-q.y, ellipsoid(q), r_edge)` carved away), shaving a
+//     flat classical plane inside an oriented ellipsoid with feathered edges and zero effect outside.
+//   - `Fan`: curved tapered flat muscle sheet / fan (stadium cross-section tapering from `(w_a, th_a)`
+//     to `(w_b, th_b)` with midpoint bow and flare), normalised by its exact global Lipschitz bound.
 //
 // Because polynomial smooth union (`smin`) and smooth subtraction (`smax(d, -f, k)`) are convex
-// combinations of their inputs' gradients, any `Sculpt<N>` built from these forms has a global
-// Lipschitz bound of 1 everywhere, exact tight bounds, and compact GPU layout (`80 B` per form).
+// combinations of their inputs' gradients, any `Sculpt<N>` or `LayeredSculpt<A, B>` built from
+// these forms has a global Lipschitz bound of 1 everywhere, exact tight bounds, and compact GPU
+// layout (`80 B` per form). `LayeredSculpt<A, B>` separates primary sculptural mass (`base`) from
+// fine secondary carving (`detail`) with an exact bounding skip when far from `detail`.
 // `Shaped::shaped` also records sculptural recess (`Story::depth`, `Story::exposure`) wherever
 // carved hollows or muscle-group creases meet, so finishes like `kit::substances::clay` shade
 // anatomical concavities naturally from the geometry itself.
@@ -25,10 +32,12 @@ use std::field::{Bound, Live, MapBox, Pruned, SlopeBox, Surface, slope_lip}
 use std::hash::StateHash
 use std::quat::Quat
 
-/// Form kernel tags (packed in `kind_op & 3`).
+/// Form kernel tags.
 const KIND_MASS: u32 = 0
 const KIND_STROKE: u32 = 1
 const KIND_SLAB: u32 = 2
+const KIND_FACET: u32 = 3
+const KIND_FAN: u32 = 4
 
 /// Sculptural operation tags (stored as sign: +1.0 Add, -1.0 Carve).
 const OP_ADD: u32 = 0
@@ -180,6 +189,85 @@ fn make_slab(center: vec3, half: vec3, round: f32, rot: Quat, k: f32, op: u32) -
     }
 }
 
+/// Constructs a localized planar chisel `Form` (`KIND_FACET`), strictly 1-Lipschitz everywhere.
+/// Shaves away clay on the `+normal` side of the plane passing through `center`, localized inside
+/// an oriented ellipsoid of half-extents `radii` (in local `(u, normal, w)` axes) and feathered by
+/// `r_edge` (m) along the ellipsoid rim, with smooth chisel bevel `k` (m).
+fn make_facet(
+    center: vec3,
+    rot: Quat,
+    radii: vec3,
+    r_edge: f32,
+    k: f32,
+) -> Form {
+    let rx = max(radii.x, 1.0e-4)
+    let ry = max(radii.y, 1.0e-4)
+    let rz = max(radii.z, 1.0e-4)
+    let r_min = min(rx, min(ry, rz))
+    let re = max(r_edge, 0.0)
+    let q_inv_edge = if re > 1.0e-5 { 0.25 / re } else { 0.0 }
+    let kk = max(k, 0.0)
+    let q_inv_k = if kk > 1.0e-5 { 0.25 / kk } else { 0.0 }
+    Form {
+        origin_aux: vec4(center, re),
+        inv_rot: rot.inverse(),
+        p0: vec4(r_min / rx, r_min / ry, r_min / rz, r_min),
+        p1: vec4(q_inv_edge, 0.0, 0.0, 0.0),
+        blend: vec4(kk, 1.0, q_inv_k, -1.0),
+        kind: KIND_FACET,
+    }
+}
+
+/// Constructs a curved tapered flat muscle sheet / fan `Form` (`KIND_FAN`) from `a` to `b`,
+/// strictly 1-Lipschitz everywhere in R³.
+/// - `w_a`, `w_m`, `w_b`: total half-width along `u_hint` at start, midpoint, and end (m).
+/// - `th_a`, `th_m`, `th_b`: half-thickness perpendicular to the fan sheet at start, mid, end (m).
+/// - `bow`: midpoint curve displacement vector in the part's own space.
+fn make_fan(
+    a: vec3,
+    b: vec3,
+    w_a: f32,
+    w_m: f32,
+    w_b: f32,
+    th_a: f32,
+    th_m: f32,
+    th_b: f32,
+    u_hint: vec3,
+    bow: vec3,
+    k: f32,
+    op: u32,
+) -> Form {
+    let ab = b - a
+    let len = max(length(ab), 1.0e-4)
+    let v = if length(ab) > 1.0e-6 { ab / len } else { vec3(0.0, 1.0, 0.0) }
+    let rot = frame_uv(u_hint, v)
+    let m = rot.to_mat3()
+    let bow_local = vec2(dot(bow, m[0]), dot(bow, m[2]))
+    let ta = max(th_a, 5.0e-4)
+    let tm = max(th_m, 5.0e-4)
+    let tb = max(th_b, 5.0e-4)
+    let hwa = max(w_a - ta, 0.0)
+    let hwm = max(w_m - tm, 0.0)
+    let hwb = max(w_b - tb, 0.0)
+    let bulge_w = hwm - 0.5 * (hwa + hwb)
+    let bulge_th = tm - 0.5 * (ta + tb)
+    let dhw = abs(hwb - hwa) + 3.08 * abs(bulge_w)
+    let dth = abs(tb - ta) + 3.08 * abs(bulge_th)
+    let dc = 3.08 * length(bow_local)
+    let lip = 1.0 + (dhw + dth + dc) / len
+    let kk = max(k, 0.0)
+    let q_inv_k = if kk > 1.0e-5 { 0.25 / kk } else { 0.0 }
+    let sign = if op == OP_CARVE { -1.0 } else { 1.0 }
+    Form {
+        origin_aux: vec4(a, len),
+        inv_rot: rot.inverse(),
+        p0: vec4(hwa, hwb - hwa, ta, tb - ta),
+        p1: vec4(bulge_w, bulge_th, bow_local.x, bow_local.y),
+        blend: vec4(kk, 1.0 / (lip * 1.005), q_inv_k, sign),
+        kind: KIND_FAN,
+    }
+}
+
 /// Evaluates the strictly 1-Lipschitz signed distance of a single `Form` at `p`.
 fn eval_form(f: Form, p: vec3) -> f32 {
     let q = f.inv_rot.rotate(p - f.origin_aux.xyz)
@@ -205,12 +293,33 @@ fn eval_form(f: Form, p: vec3) -> f32 {
         let d_raw = sqrt(dot(e, e) + 1.0e-12) - r
         return d_raw * f.blend.y
     }
+    if f.kind == KIND_FACET {
+        let a = -q.y
+        let e = vec3(q.x * f.p0.x, q.y * f.p0.y, q.z * f.p0.z)
+        let b = sqrt(dot(e, e) + 1.0e-12) - f.p0.w
+        let h = max(f.origin_aux.w - abs(a - b), 0.0)
+        return max(a, b) + h * h * f.p1.x
+    }
+    if f.kind == KIND_FAN {
+        let len = f.origin_aux.w
+        let t = clamp(q.y / len, 0.0, 1.0)
+        let u = t * (1.0 - t)
+        let bb = 16.0 * u * u
+        let dx = q.x - f.p1.z * bb
+        let dy = q.y - t * len
+        let dz = q.z - f.p1.w * bb
+        let hw = max(f.p0.x + f.p0.y * t + f.p1.x * bb, 0.0)
+        let th = max(f.p0.z + f.p0.w * t + f.p1.y * bb, 5.0e-4)
+        let ex = max(abs(dx) - hw, 0.0)
+        let d_raw = sqrt(ex * ex + dy * dy + dz * dz + 1.0e-12) - th
+        return d_raw * f.blend.y
+    }
     // KIND_SLAB: exact rounded box distance.
     let w = abs(q) - f.p0.xyz
     length(max(w, vec3(0.0))) + min(max(w.x, max(w.y, w.z)), 0.0) - f.origin_aux.w
 }
 
-/// Conservative local AABB of a single additive `Form`.
+/// Conservative local AABB of a single `Form`.
 fn form_box_extents(f: Form) -> (vec3, vec3) {
     var h_local = vec3(0.01)
     var c_local = vec3(0.0)
@@ -230,6 +339,22 @@ fn form_box_extents(f: Form) -> (vec3, vec3) {
         let rz = r_peak / max(f.p0.y, 1.0e-4) + abs(f.p1.w)
         c_local = vec3(0.0, 0.5 * len, 0.0)
         h_local = vec3(rx, 0.5 * len + r_peak, rz)
+    } else if f.kind == KIND_FACET {
+        let r_min = f.p0.w
+        let rx = r_min / max(f.p0.x, 1.0e-4)
+        let ry = r_min / max(f.p0.y, 1.0e-4)
+        let rz = r_min / max(f.p0.z, 1.0e-4)
+        h_local = vec3(rx, ry, rz)
+    } else if f.kind == KIND_FAN {
+        let len = f.origin_aux.w
+        let hwa = f.p0.x
+        let hwb = hwa + f.p0.y
+        let hw_max = max(hwa, hwb) + max(f.p1.x, 0.0)
+        let ta = f.p0.z
+        let tb = ta + f.p0.w
+        let th_max = max(ta, tb) + max(f.p1.y, 0.0)
+        c_local = vec3(0.0, 0.5 * len, 0.0)
+        h_local = vec3(hw_max + th_max + abs(f.p1.z), 0.5 * len + th_max, th_max + abs(f.p1.w))
     } else {
         h_local = f.p0.xyz + vec3(f.origin_aux.w)
     }
@@ -258,6 +383,12 @@ fn form_min_slope(f: Form) -> f32 {
     }
     if f.kind == KIND_STROKE {
         return f.blend.y * min(f.p0.x, f.p0.y)
+    }
+    if f.kind == KIND_FACET {
+        return min(f.p0.x, min(f.p0.y, f.p0.z))
+    }
+    if f.kind == KIND_FAN {
+        return f.blend.y
     }
     1.0
 }
@@ -479,6 +610,83 @@ impl<const N: u32> Sculpt<N> {
         self.push(make_slab(center, half, round, rot, k, OP_CARVE))
     }
 
+    /// Shaves a flat classical sculptural plane passing through `center` with outward plane normal
+    /// `normal`, localized inside an oriented ellipsoid `radii = (r_u, r_normal, r_w)` with
+    /// feathered rim `r_edge` (m) and chisel bevel `k` (m). Strictly 1-Lipschitz everywhere.
+    pub fn shave_plane(
+        self,
+        center: vec3,
+        normal: vec3,
+        radii: vec3,
+        u_hint: vec3 = vec3(0.0, 1.0, 0.0),
+        r_edge: f32 = 0.012,
+        k: f32 = 0.006,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u_hint, normal)
+        self.push(make_facet(center, rot, radii, r_edge, k))
+    }
+
+    /// Shaves a bilaterally mirrored pair (`+x` and `-x`) of localized planar facets.
+    pub fn shave_plane_pair(
+        self,
+        center: vec3,
+        normal: vec3,
+        radii: vec3,
+        u_hint: vec3 = vec3(0.0, 1.0, 0.0),
+        r_edge: f32 = 0.012,
+        k: f32 = 0.006,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u_hint, normal)
+        let m_center = vec3(-center.x, center.y, center.z)
+        let m_rot = mirror_x_quat(rot)
+        self
+            .push(make_facet(center, rot, radii, r_edge, k))
+            .push(make_facet(m_center, m_rot, radii, r_edge, k))
+    }
+
+    /// Adds a curved, tapered flat anatomical muscle fan / sheet from `a` to `b` (`w_*` are total
+    /// half-widths along `u_hint`, `th_*` are half-thicknesses perpendicular to the sheet).
+    pub fn add_fan(
+        self,
+        a: vec3,
+        b: vec3,
+        w_a: f32,
+        w_m: f32,
+        w_b: f32,
+        th_a: f32,
+        th_m: f32,
+        th_b: f32,
+        u_hint: vec3 = vec3(0.0, 1.0, 0.0),
+        bow: vec3 = vec3(0.0),
+        k: f32 = 0.012,
+    ) -> Sculpt<N> {
+        self.push(make_fan(a, b, w_a, w_m, w_b, th_a, th_m, th_b, u_hint, bow, k, OP_ADD))
+    }
+
+    /// Adds a bilaterally mirrored pair (`+x` and `-x`) of curved tapered muscle fans.
+    pub fn add_fan_pair(
+        self,
+        a: vec3,
+        b: vec3,
+        w_a: f32,
+        w_m: f32,
+        w_b: f32,
+        th_a: f32,
+        th_m: f32,
+        th_b: f32,
+        u_hint: vec3 = vec3(0.0, 1.0, 0.0),
+        bow: vec3 = vec3(0.0),
+        k: f32 = 0.012,
+    ) -> Sculpt<N> {
+        let ma = vec3(-a.x, a.y, a.z)
+        let mb = vec3(-b.x, b.y, b.z)
+        let mu = vec3(-u_hint.x, u_hint.y, u_hint.z)
+        let mbow = vec3(-bow.x, bow.y, bow.z)
+        self
+            .push(make_fan(a, b, w_a, w_m, w_b, th_a, th_m, th_b, u_hint, bow, k, OP_ADD))
+            .push(make_fan(ma, mb, w_a, w_m, w_b, th_a, th_m, th_b, mu, mbow, k, OP_ADD))
+    }
+
     /// Mirrors an entire completed sculpt across `x = 0` (to turn a sculpted left limb into its
     /// exact right-side counterpart without duplicating authoring code).
     pub fn mirrored_x(self) -> Sculpt<N> {
@@ -490,7 +698,7 @@ impl<const N: u32> Sculpt<N> {
             var nf = f
             nf.origin_aux = vec4(m_origin, f.origin_aux.w)
             nf.inv_rot = m_rot.inverse()
-            if f.kind == KIND_STROKE {
+            if f.kind == KIND_STROKE || f.kind == KIND_FAN {
                 nf.p1 = vec4(f.p1.x, f.p1.y, -f.p1.z, f.p1.w)
             }
             out = out.push(nf)
@@ -521,9 +729,6 @@ impl<const N: u32> Sculpt<N> {
             let sgn = f.blend.w
             let sd = sgn * d
             let h = max(k - abs(sd - df), 0.0)
-            // Branchless crease (when adding, sgn = +1) & carved recess (when carving, sgn = -1).
-            // Concentrate crease darkening tightly (`nh^4`) on crisp narrow junctions only so
-            // broad anatomical muscles never show dark outline rings around individual forms.
             let nh = h * 4.0 * q_inv_k
             let nh2 = nh * nh
             let nh4 = nh2 * nh2
@@ -611,6 +816,193 @@ impl<const N: u32> Shaped for Sculpt<N> {
     }
 }
 
+/// Two-stage sculpted clay form separating primary sculptural masses (`base`) from secondary
+/// carved facets, tendons, and fine detail (`detail`). When a sample point lies outside `detail`'s
+/// exact conservative envelope (`detail_bound.below(p) >= abs(d) + detail_max_k`), the entire
+/// detail pass is skipped with zero approximation error, preserving strict 1-Lipschitz soundness.
+pub struct LayeredSculpt<const A: u32, const B: u32>: Copy + GpuData + Eq + StateHash {
+    pub base: Sculpt<A>,
+    pub detail: Sculpt<B>,
+    pub cached_bound: Bound,
+    pub detail_bound: Bound,
+    pub detail_max_k: f32,
+}
+
+/// Combines a primary `base` sculpt with a secondary `detail` sculpt (which may be empty).
+pub fn layered<const A: u32, const B: u32>(base: Sculpt<A>, detail: Sculpt<B>) -> LayeredSculpt<A, B> {
+    var lo = base.lo
+    var hi = base.hi
+    var min_slope = base.min_slope
+    var dlo = vec3(1.0e9)
+    var dhi = vec3(-1.0e9)
+    var d_slope = 1.0
+    var max_k = 0.0
+    for i in 0..detail.count {
+        let f = detail.forms[i]
+        let (flo, fhi) = form_box_extents(f)
+        let pad = vec3(0.30 * f.blend.x + 0.002)
+        let f_slope = form_min_slope(f) * 0.98
+        dlo = min(dlo, flo - pad)
+        dhi = max(dhi, fhi + pad)
+        d_slope = min(d_slope, f_slope)
+        max_k = max(max_k, f.blend.x)
+        if f.blend.w > 0.0 {
+            lo = min(lo, flo - pad)
+            hi = max(hi, fhi + pad)
+            min_slope = min(min_slope, f_slope)
+        }
+    }
+    let cached_bound = if base.count == 0 && detail.count == 0 {
+        Bound::boxed(vec3(-0.01), vec3(0.01), 1.0)
+    } else {
+        Bound::boxed(lo, hi, min_slope)
+    }
+    let detail_bound = if detail.count == 0 {
+        Bound::boxed(vec3(-0.01), vec3(0.01), 1.0)
+    } else {
+        Bound::boxed(dlo, dhi, d_slope)
+    }
+    LayeredSculpt { base, detail, cached_bound, detail_bound, detail_max_k: max_k }
+}
+
+impl<const A: u32, const B: u32> LayeredSculpt<A, B> {
+    /// Mirrors both the base and detail layers across `x = 0`.
+    pub fn mirrored_x(self) -> LayeredSculpt<A, B> {
+        layered(self.base.mirrored_x(), self.detail.mirrored_x())
+    }
+
+    fn eval(self, p: vec3) -> (f32, Story) {
+        if self.base.count == 0 {
+            return (1.0e9, plain())
+        }
+        if self.cached_bound.below(p) > 0.25 {
+            return (self.distance(p), plain())
+        }
+        var d = eval_form(self.base.forms[0], p)
+        var recess = 0.0
+        var crease = 0.0
+        for i in 1..A {
+            if i >= self.base.count {
+                break
+            }
+            let f = self.base.forms[i]
+            let df = eval_form(f, p)
+            let k = f.blend.x
+            let q_inv_k = f.blend.z
+            let sgn = f.blend.w
+            let sd = sgn * d
+            let h = max(k - abs(sd - df), 0.0)
+            let nh = h * 4.0 * q_inv_k
+            let nh2 = nh * nh
+            let nh4 = nh2 * nh2
+            let tight = min(nh4 * (q_inv_k * 0.028), nh4)
+            crease = max(crease, tight * sgn)
+            let neg_minus_d = -df - d
+            let t_cut = clamp(neg_minus_d * 60.0 + 0.35, 0.0, 1.0)
+            let cut = t_cut * t_cut * (3.0 - 2.0 * t_cut)
+            recess = max(recess, -(cut * clamp(max(neg_minus_d, 0.0), 0.0, 0.010) * sgn))
+            d = sgn * (min(sd, df) - h * h * q_inv_k)
+        }
+        if self.detail.count > 0 && self.detail_bound.below(p) < abs(d) + self.detail_max_k + 0.002 {
+            for i in 0..B {
+                if i >= self.detail.count {
+                    break
+                }
+                let f = self.detail.forms[i]
+                let df = eval_form(f, p)
+                let k = f.blend.x
+                let q_inv_k = f.blend.z
+                let sgn = f.blend.w
+                let sd = sgn * d
+                let h = max(k - abs(sd - df), 0.0)
+                let nh = h * 4.0 * q_inv_k
+                let nh2 = nh * nh
+                let nh4 = nh2 * nh2
+                let tight = min(nh4 * (q_inv_k * 0.028), nh4)
+                crease = max(crease, tight * sgn)
+                let neg_minus_d = -df - d
+                let t_cut = clamp(neg_minus_d * 60.0 + 0.35, 0.0, 1.0)
+                let cut = t_cut * t_cut * (3.0 - 2.0 * t_cut)
+                recess = max(recess, -(cut * clamp(max(neg_minus_d, 0.0), 0.0, 0.010) * sgn))
+                d = sgn * (min(sd, df) - h * h * q_inv_k)
+            }
+        }
+        let exp = -clamp(crease * 0.42 + recess * 52.0, 0.0, 0.85)
+        (d, story(exposure: exp, depth: recess))
+    }
+}
+
+impl<const A: u32, const B: u32> Surface for LayeredSculpt<A, B> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        var d = self.base.distance(p)
+        if self.detail.count == 0 || self.detail_bound.below(p) >= abs(d) + self.detail_max_k {
+            return d
+        }
+        for i in 0..B {
+            if i >= self.detail.count {
+                break
+            }
+            let f = self.detail.forms[i]
+            let df = eval_form(f, p)
+            let sgn = f.blend.w
+            let sd = sgn * d
+            let h = max(f.blend.x - abs(sd - df), 0.0)
+            d = sgn * (min(sd, df) - h * h * f.blend.z)
+        }
+        d
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<const A: u32, const B: u32> Shaped for LayeredSculpt<A, B> {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        self.eval(p)
+    }
+}
+
 // ---- tests --------------------------------------------------------------------------------------
 
 fn sample_sculpt() -> Sculpt<8> {
@@ -646,25 +1038,49 @@ fn a_sculpt_is_sound_and_mirrors_cleanly() {
     assert(s.distance(vec3(0.035, 0.04, 0.085)) > 0.0, "carved hollow indents the front face")
     let (_, st) = s.shaped(vec3(0.035, 0.04, 0.072))
     assert(st.depth > 0.0, "carved hollow records sculptural depth")
-    // Verify bilateral mirroring of an asymmetric limb.
-    let left = sculpt::<4>().add_stroke(
-        vec3(0.08, 0.0, 0.0),
-        vec3(0.11, 0.35, 0.02),
-        r_a: 0.04,
-        r_m: 0.065,
-        r_b: 0.03,
-        t_peak: 0.32,
-        aspect: vec2(1.25, 1.0),
-        bow: vec3(0.015, 0.0, 0.01),
-        k: 0.0,
+    // Verify bilateral mirroring of an asymmetric limb using Stroke, Fan, and Facet.
+    let left_base = sculpt::<6>()
+        .add_stroke(
+            vec3(0.08, 0.0, 0.0),
+            vec3(0.11, 0.35, 0.02),
+            r_a: 0.04,
+            r_m: 0.065,
+            r_b: 0.03,
+            t_peak: 0.32,
+            aspect: vec2(1.25, 1.0),
+            bow: vec3(0.015, 0.0, 0.01),
+            k: 0.0,
+        )
+        .add_fan(
+            vec3(0.02, 0.16, 0.05),
+            vec3(0.14, 0.24, 0.01),
+            w_a: 0.055,
+            w_m: 0.048,
+            w_b: 0.018,
+            th_a: 0.014,
+            th_m: 0.016,
+            th_b: 0.012,
+            u_hint: vec3(0.0, 1.0, 0.0),
+            bow: vec3(0.0, -0.008, 0.014),
+            k: 0.012,
+        )
+    let left_detail = sculpt::<4>().shave_plane(
+        vec3(0.155, 0.18, 0.005),
+        vec3(0.96, 0.0, 0.28),
+        vec3(0.11, 0.04, 0.055),
+        u_hint: vec3(0.0, 1.0, 0.0),
+        r_edge: 0.014,
+        k: 0.006,
     )
+    let left = layered(left_base, left_detail)
     let right = left.mirrored_x()
-    for i in 0..8 {
+    for i in 0..10 {
         let f = f32(i)
-        let p = vec3(0.04 + 0.02 * sin(f), 0.05 * f, 0.02 * cos(f))
+        let p = vec3(0.03 + 0.04 * sin(f), 0.038 * f, 0.03 * cos(f))
         let dl = left.distance(p)
         let dr = right.distance(vec3(-p.x, p.y, p.z))
-        assert(abs(dl - dr) < 1.0e-4, f"mirror mismatch at {p}: left={dl} right={dr}")
+        assert(abs(dl - dr) < 1.0e-4, f"layered mirror mismatch at {p}: left={dl} right={dr}")
     }
     verify_surface_soundness(s, "sculpt_sample")
+    verify_surface_soundness(left, "layered_sculpt_sample")
 }
