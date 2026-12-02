@@ -13,12 +13,18 @@ use engine::matter::substance::Substance
 use engine::matter::verify::verify_field_soundness
 use engine::matter::world::{Joined, joined}
 use kit::materials::FLESH
+use kit::motion::biomech::{
+    BodyMass, MindBody, SegMass, body_mass, massless, mind_athletic_run, mind_confident_sprint,
+    mind_exhausted_run, mind_guarded_rush, mind_relaxed_jog,
+}
 use kit::motion::body::{Body, Pose, Segment, body}
+use kit::motion::gait::{BipedSpec, GaitAudit, GaitFrame, audit_biped_gait, biped_step}
 use kit::motion::joint::{Frame, Joint, Kind, NONE}
 use kit::shapes::made::{Dressed, dressed}
 use kit::shapes::sculpt::{LayeredSculpt, Sculpt, layered, sculpt}
 use kit::substances::clay::{Clay, clay}
 use std::field::{Of, Placement}
+use std::io::print
 use std::math::PI
 use std::quat::Quat
 
@@ -191,9 +197,9 @@ fn bones_at_rest() -> [BoneSpec; SEGMENTS] {
     b[NECK] = bone_spec(ball, THORAX_HIGH, C7_T1, C0_C1, ahead, vec3(-36.0, -51.0, -32.0), vec3(55.0, 51.0, 32.0), neck)
     b[HEAD] = bone_spec(ball, NECK, C0_C1, VERTEX, ahead, vec3(-32.0, -10.0, -45.0), vec3(15.0, 10.0, 45.0), neck)
 
-    let thigh = bone_spec(ball, PELVIS, HIP, KNEE, ahead, vec3(-15.0, -30.0, -34.0), vec3(125.0, 39.0, 33.0), vec3(220.0, 130.0, 60.0))
+    let thigh = bone_spec(ball, PELVIS, HIP, KNEE, ahead, vec3(-22.0, -30.0, -34.0), vec3(125.0, 39.0, 33.0), vec3(220.0, 130.0, 60.0))
     let shank = bone_spec(hinge, THIGH_LEFT, KNEE, ANKLE, back, vec3(-1.0, 0.0, 0.0), vec3(140.0, 0.0, 0.0), vec3(220.0, 0.0, 0.0))
-    let foot = bone_spec(ball, SHANK_LEFT, ANKLE, TOE_JOINT, up, vec3(-47.0, -20.0, -28.0), vec3(15.0, 20.0, 28.0), vec3(150.0, 45.0, 45.0))
+    let foot = bone_spec(ball, SHANK_LEFT, ANKLE, TOE_JOINT, up, vec3(-52.0, -22.0, -28.0), vec3(32.0, 22.0, 28.0), vec3(150.0, 45.0, 45.0))
     let toes = bone_spec(hinge, FOOT_LEFT, TOE_JOINT, TOE_TIP, up, vec3(-45.0, 0.0, 0.0), vec3(70.0, 0.0, 0.0), vec3(20.0, 0.0, 0.0))
     b[THIGH_LEFT] = thigh
     b[SHANK_LEFT] = shank
@@ -677,17 +683,18 @@ fn sculpt_neck() -> ClayLayer {
             aspect: vec2(1.0, 1.06),
             k: 0.0,
         )
-        // Bold sternocleidomastoid (SCM) V-cords flowing cleanly from mastoid to sternal notch.
+        // Bold sternocleidomastoid (SCM) V-cords flowing cleanly from mastoid to sternal notch
+        // (tucked cleanly inside the throat so full running neck counter-rotation never pinches!).
         .add_stroke_pair(
-            vec3(0.050, 1.572, -0.010),
-            vec3(0.015, 1.404, 0.040),
-            r_a: 0.014,
-            r_m: 0.0145,
-            r_b: 0.010,
+            vec3(0.048, 1.572, -0.010),
+            vec3(0.014, 1.418, 0.032),
+            r_a: 0.0135,
+            r_m: 0.0135,
+            r_b: 0.0085,
             t_peak: 0.44,
-            aspect: vec2(1.0, 1.24),
-            bow: vec3(0.004, 0.0, 0.007),
-            k: 0.014,
+            aspect: vec2(1.0, 1.22),
+            bow: vec3(0.003, 0.0, 0.005),
+            k: 0.018,
         )
         // Posterior trapezius / splenius neck pillar flaring seamlessly into upper back.
         .add_stroke_pair(
@@ -1072,64 +1079,66 @@ fn sculpt_forearm_left() -> ClayLayer {
     let ant = vec3(0.0, 0.0, 1.0)
     let p_at = |t: f32, l: f32, a: f32| el + ax * (t * length(wr - el)) + lat * l + ant * a
     let base = sculpt::<PART_CAP>()
-        // Tapered elliptical forearm core (sleek athletic taper from elbow to slender wrist).
+        // Tapered elliptical forearm core (smooth athletic taper into a solid anatomical wrist).
         .add_stroke(
             el,
             wr,
-            r_a: 0.035,
-            r_m: 0.037,
-            r_b: 0.018,
-            t_peak: 0.24,
+            r_a: 0.034,
+            r_m: 0.036,
+            r_b: 0.020,
+            t_peak: 0.26,
             aspect: vec2(1.0, 1.32),
             u_hint: lat,
             k: 0.0,
         )
-        // Crisp diagonal brachioradialis sweeping from outer lower humerus onto thumb-side forearm!
+        // Crisp diagonal brachioradialis originating cleanly AT the elbow (t=0.02, never poking a
+        // rigid tail out the back of a 95 deg bent elbow!) sweeping down onto thumb-side forearm.
         .add_stroke(
-            p_at(-0.14, 0.020, 0.002),
-            p_at(0.82, 0.004, 0.018),
-            r_a: 0.016,
-            r_m: 0.027,
-            r_b: 0.011,
+            p_at(0.02, 0.014, 0.004),
+            p_at(0.84, 0.004, 0.016),
+            r_a: 0.018,
+            r_m: 0.026,
+            r_b: 0.012,
             t_peak: 0.30,
             aspect: vec2(1.0, 1.24),
             u_hint: lat,
-            bow: lat * 0.008 + ant * 0.009,
-            k: 0.010,
+            bow: lat * 0.006 + ant * 0.008,
+            k: 0.012,
         )
         // Flexor carpi / pronator medial-anterior upper forearm belly.
         .add_stroke(
-            p_at(0.02, -0.014, 0.008),
-            p_at(0.84, -0.004, 0.004),
-            r_a: 0.021,
-            r_m: 0.028,
-            r_b: 0.012,
+            p_at(0.04, -0.012, 0.008),
+            p_at(0.86, -0.003, 0.004),
+            r_a: 0.020,
+            r_m: 0.027,
+            r_b: 0.013,
             t_peak: 0.26,
             aspect: vec2(1.0, 1.20),
             u_hint: lat,
-            bow: -lat * 0.006 + ant * 0.004,
-            k: 0.011,
+            bow: -lat * 0.005 + ant * 0.004,
+            k: 0.012,
         )
-        // Posterior extensor group & crisp ulnar ridge tapering to ulnar styloid.
+        // Posterior extensor group & crisp ulnar ridge tapering smoothly to ulnar styloid.
         .add_stroke(
-            p_at(0.02, 0.006, -0.020),
-            p_at(0.95, 0.002, -0.014),
-            r_a: 0.021,
-            r_m: 0.025,
-            r_b: 0.010,
+            p_at(0.04, 0.005, -0.018),
+            p_at(0.96, 0.002, -0.012),
+            r_a: 0.020,
+            r_m: 0.024,
+            r_b: 0.011,
             t_peak: 0.25,
             u_hint: lat,
-            k: 0.010,
+            k: 0.012,
         )
-        // Sleek anatomical wrist & ulnar styloid matching the palm heel smoothly (no bulky cuff!).
-        .add_mass(p_at(0.98, 0.0, -0.002), vec3(0.016, 0.015, 0.025), u: lat, v: -ax, k: 0.010)
+        // Seamless anatomical wrist & styloid matching the palm heel width (zero cuff step-off!).
+        .add_mass(p_at(0.98, 0.0, -0.001), vec3(0.017, 0.018, 0.026), u: lat, v: -ax, k: 0.012)
     // Clean organic forearm sculpted from positive overlapping brachioradialis, flexors & extensors
     // (zero carved gouges!).
     layered(base, sculpt::<DETAIL_CAP>())
 }
 
-/// 9: Left hand: sleek sculpted palm (2.1 cm thick, tapering cleanly from slender wrist into
-/// metacarpal arch), refined thenar/hypothenar pads, and 5 gracefully curled proportioned digits.
+/// 9: Left hand: cohesive sculpted palm flowing seamlessly from the anatomical wrist into the
+/// metacarpal arch, full thenar/hypothenar pads, and 5 naturally curled cohesive athletic digits
+/// (zero wrist cuff step-off, zero splayed wireframe prongs during running!).
 fn sculpt_hand_left() -> ClayLayer {
     let wr = arm_point(WRIST_HANG)
     let kn = arm_point(KNUCKLE_HANG)
@@ -1138,54 +1147,55 @@ fn sculpt_hand_left() -> ClayLayer {
     let ant = vec3(0.0, 0.0, 1.0)
     let palm_c = 0.5 * (wr + kn)
     var base = sculpt::<PART_CAP>()
-        // Sleek tapered metacarpal palm (elliptical wedge from narrow wrist to knuckle arch).
+        // Seamless carpal-to-metacarpal palm matching wrist width at `wr` and flaring cleanly to knuckles.
         .add_stroke(
-            wr - ax * 0.004,
-            kn - ax * 0.004,
-            r_a: 0.012,
-            r_m: 0.0125,
-            r_b: 0.011,
-            t_peak: 0.55,
-            aspect: vec2(1.0, 2.85),
+            wr - ax * 0.002,
+            kn - ax * 0.002,
+            r_a: 0.0145,
+            r_m: 0.0150,
+            r_b: 0.0135,
+            t_peak: 0.62,
+            aspect: vec2(1.0, 1.95),
             u_hint: lat,
             k: 0.0,
         )
-        // Subtle flattened palm core giving crisp dorsal & palmar planes.
-        .add_mass(palm_c, vec3(0.012, 0.044, 0.036), u: lat, v: -ax, taper: -0.18, k: 0.008)
+        // Tapered metacarpal palm body giving crisp dorsal & palmar planes widening smoothly toward knuckles.
+        .add_mass(palm_c + ax * 0.008, vec3(0.014, 0.042, 0.036), u: lat, v: -ax, taper: -0.22, k: 0.011)
         // Thenar eminence (thumb-base muscle pad on anterior-medial palm).
-        .add_mass(wr + ax * 0.034 - lat * 0.008 + ant * 0.022, vec3(0.012, 0.026, 0.016), u: lat, v: -ax, k: 0.008)
+        .add_mass(wr + ax * 0.036 - lat * 0.008 + ant * 0.020, vec3(0.013, 0.026, 0.016), u: lat, v: -ax, k: 0.010)
         // Hypothenar eminence (pinky-side heel of palm).
-        .add_mass(wr + ax * 0.040 - lat * 0.005 - ant * 0.022, vec3(0.011, 0.026, 0.013), u: lat, v: -ax, k: 0.008)
-        // Thumb (gracefully angled forward-downward and slightly toward palm).
+        .add_mass(wr + ax * 0.042 - lat * 0.005 - ant * 0.020, vec3(0.012, 0.026, 0.014), u: lat, v: -ax, k: 0.010)
+        // Thumb nestled naturally forward-inward alongside the curled index finger (relaxed athletic grip).
         .add_stroke(
-            wr + ax * 0.026 - lat * 0.006 + ant * 0.022,
-            wr + ax * 0.088 - lat * 0.024 + ant * 0.062,
-            r_a: 0.0105,
-            r_m: 0.0095,
-            r_b: 0.0078,
+            wr + ax * 0.026 - lat * 0.006 + ant * 0.020,
+            wr + ax * 0.082 - lat * 0.028 + ant * 0.048,
+            r_a: 0.0115,
+            r_m: 0.0105,
+            r_b: 0.0090,
             t_peak: 0.42,
-            bow: -lat * 0.005 + ant * 0.005,
+            bow: lat * 0.004 + ant * 0.010,
             u_hint: lat,
-            k: 0.006,
+            k: 0.008,
         )
-    // Four slender, gracefully relaxed curled fingers (index, middle, ring, little).
-    let z_off = [0.025, 0.008, -0.010, -0.027]
-    let f_len = [0.086, 0.096, 0.088, 0.070]
-    let f_rad = [0.0082, 0.0086, 0.0080, 0.0070]
-    let f_curl = [-0.018, -0.022, -0.026, -0.028]
+    // Four full, cohesively packed, naturally curled athletic fingers (index, middle, ring, little)
+    // forming a graceful relaxed C-arch toward the palm (never splayed spidery prongs!).
+    let z_off = [0.022, 0.007, -0.0075, -0.0215]
+    let f_len = [0.068, 0.074, 0.068, 0.056]
+    let f_rad = [0.0094, 0.0098, 0.0092, 0.0082]
+    let f_curl = [-0.036, -0.042, -0.045, -0.044]
     for i in 0..4 {
-        let base_pt = kn + ant * z_off[i] - ax * (0.004 * abs(f32(i) - 1.2))
-        let tip = base_pt + ax * f_len[i] + lat * f_curl[i] + ant * (0.004 * (1.5 - f32(i)))
+        let base_pt = kn + ant * z_off[i] - ax * (0.003 * abs(f32(i) - 1.2))
+        let tip = base_pt + ax * f_len[i] + lat * f_curl[i] + ant * (0.002 * (1.5 - f32(i)))
         base = base.add_stroke(
             base_pt,
             tip,
             r_a: f_rad[i],
-            r_m: f_rad[i] * 0.86,
-            r_b: f_rad[i] * 0.64,
-            t_peak: 0.45,
-            bow: lat * 0.008,
+            r_m: f_rad[i] * 0.90,
+            r_b: f_rad[i] * 0.72,
+            t_peak: 0.42,
+            bow: lat * 0.014,
             u_hint: lat,
-            k: 0.0045,
+            k: 0.0062,
         )
     }
     layered(base, sculpt::<DETAIL_CAP>())
@@ -1726,8 +1736,7 @@ const REST_PARTS: [HumanClay; PARTS] = human_parts()
 /// Rigid delta placement moving rest-space part `i` onto bone `PART_BONE[i]` in `pose`, then
 /// turned by `turn` and moved by `at`.
 pub fn human_placements(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> [Placement; PARTS] {
-    let rig = human_rig()
-    let places = rig.places(pose)
+    let places = HUMAN_RIG.places(pose)
     var out = [Placement::identity(); PARTS]
     for i in 0..PARTS {
         let b = PART_BONE[i]
@@ -1836,6 +1845,132 @@ pub fn reach_pose() -> Pose<FREEDOM> {
     rig.set_numbers(mut p, UPPER_ARM_RIGHT, vec3(18.0 * DEG, -24.0 * DEG, 16.0 * DEG))
     rig.set_numbers(mut p, FOREARM_RIGHT, vec3(74.0 * DEG, 18.0 * DEG, 0.0))
     p
+}
+
+// ---- biomechanical mass model & pure-IK locomotion binding (de Leva 1996, 73.0 kg male) --------
+
+/// Anthropometric segment mass & inertia properties for the 55-segment `human_rig()` (de Leva 1996
+/// male proportions scaled to `MASS = 73.0 kg`), used by `kit::motion::biomech` for real CoM and
+/// whole-body vertical angular momentum balance.
+pub fn human_mass() -> BodyMass<SEGMENTS> {
+    var segs = [massless(); SEGMENTS]
+    // Trunk total ~43.46% of 73.0 kg = 31.73 kg (pelvis 11.17%, abdomen/lumbar 16.33%, thorax 15.96%).
+    segs[PELVIS] = SegMass { mass: MASS * 0.1117, com_local: vec3(0.0, 0.03, -0.01), rg: 0.095 }
+    segs[LUMBAR_LOW] = SegMass { mass: MASS * 0.0816, com_local: vec3(0.0, 0.06, 0.0), rg: 0.090 }
+    segs[LUMBAR_HIGH] = SegMass { mass: MASS * 0.0817, com_local: vec3(0.0, 0.04, 0.0), rg: 0.092 }
+    segs[THORAX_LOW] = SegMass { mass: MASS * 0.0896, com_local: vec3(0.0, 0.08, 0.0), rg: 0.115 }
+    segs[THORAX_HIGH] = SegMass { mass: MASS * 0.0700, com_local: vec3(0.0, 0.06, 0.0), rg: 0.112 }
+    // Head + neck ~6.94% of 73.0 kg = 5.07 kg.
+    segs[NECK] = SegMass { mass: MASS * 0.0144, com_local: vec3(0.0, 0.05, 0.0), rg: 0.045 }
+    segs[HEAD] = SegMass { mass: MASS * 0.0550, com_local: vec3(0.0, 0.08, 0.01), rg: 0.072 }
+    // Lower limbs (per side): thigh 14.16%, shank 4.33%, foot 1.37%.
+    let m_thigh = SegMass { mass: MASS * 0.1416, com_local: vec3(0.0, 0.18, 0.0), rg: 0.138 }
+    let m_shank = SegMass { mass: MASS * 0.0433, com_local: vec3(0.0, 0.18, 0.0), rg: 0.108 }
+    let m_foot = SegMass { mass: MASS * 0.0137, com_local: vec3(0.0, 0.06, 0.0), rg: 0.058 }
+    segs[THIGH_LEFT] = m_thigh
+    segs[SHANK_LEFT] = m_shank
+    segs[FOOT_LEFT] = m_foot
+    segs[THIGH_RIGHT] = m_thigh
+    segs[SHANK_RIGHT] = m_shank
+    segs[FOOT_RIGHT] = m_foot
+    // Upper limbs (per side): upper arm 2.71%, forearm 1.62%, hand 0.61%.
+    let m_uarm = SegMass { mass: MASS * 0.0271, com_local: vec3(0.0, 0.14, 0.0), rg: 0.085 }
+    let m_farm = SegMass { mass: MASS * 0.0162, com_local: vec3(0.0, 0.11, 0.0), rg: 0.072 }
+    let m_hand = SegMass { mass: MASS * 0.0061, com_local: vec3(0.0, 0.05, 0.0), rg: 0.032 }
+    segs[UPPER_ARM_LEFT] = m_uarm
+    segs[FOREARM_LEFT] = m_farm
+    segs[HAND_LEFT] = m_hand
+    segs[UPPER_ARM_RIGHT] = m_uarm
+    segs[FOREARM_RIGHT] = m_farm
+    segs[HAND_RIGHT] = m_hand
+    body_mass(segs)
+}
+
+/// Biped wiring for `human_rig()` binding our 55-segment skeleton to `kit::motion::gait`.
+pub fn human_biped_spec() -> BipedSpec {
+    BipedSpec {
+        pelvis: PELVIS,
+        lumbar_low: LUMBAR_LOW,
+        lumbar_high: LUMBAR_HIGH,
+        thorax_low: THORAX_LOW,
+        thorax_high: THORAX_HIGH,
+        neck: NECK,
+        head: HEAD,
+        thigh_l: THIGH_LEFT,
+        shank_l: SHANK_LEFT,
+        foot_l: FOOT_LEFT,
+        toes_l: TOES_LEFT,
+        thigh_r: THIGH_RIGHT,
+        shank_r: SHANK_RIGHT,
+        foot_r: FOOT_RIGHT,
+        toes_r: TOES_RIGHT,
+        clav_l: CLAVICLE_LEFT,
+        scap_l: SCAPULA_LEFT,
+        uarm_l: UPPER_ARM_LEFT,
+        farm_l: FOREARM_LEFT,
+        hand_l: HAND_LEFT,
+        clav_r: CLAVICLE_RIGHT,
+        scap_r: SCAPULA_RIGHT,
+        uarm_r: UPPER_ARM_RIGHT,
+        farm_r: FOREARM_RIGHT,
+        hand_r: HAND_RIGHT,
+        hip_y: HIP.y,
+        ankle_y: ANKLE.y,
+        foot_ball_fwd: TOE_JOINT.z - ANKLE.z,
+        foot_ball_y: TOE_JOINT.y,
+        stance_half_x: ANKLE.x,
+        fingers_l_start: FINGERS_LEFT,
+        fingers_r_start: FINGERS_RIGHT,
+        finger_count: 15,
+    }
+}
+
+const HUMAN_RIG: Body<SEGMENTS> = human_rig()
+const HUMAN_MASS: BodyMass<SEGMENTS> = human_mass()
+const HUMAN_BIPED: BipedSpec = human_biped_spec()
+
+/// Evaluates the biomechanical pure-IK human locomotion solver at time `t` (s) under physical &
+/// psychological state `state` (`treadmill: true` keeps pelvis centered at `z = 0` for studio review).
+pub fn human_gait(t: f32, state: MindBody, treadmill: bool = false) -> GaitFrame<FREEDOM> {
+    biped_step(HUMAN_RIG, HUMAN_MASS, HUMAN_BIPED, t, state, treadmill: treadmill)
+}
+
+@test
+fn human_biomechanical_run_passes_gait_judge() {
+    let rig = human_rig()
+    let bm = human_mass()
+    let spec = human_biped_spec()
+    let run = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_athletic_run(4.6), samples: 60)
+    let sprint = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_confident_sprint(5.8), samples: 60)
+    let guarded = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_guarded_rush(4.2), samples: 60)
+    let tired = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_exhausted_run(3.8), samples: 60)
+    let walk = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_relaxed_jog(1.4), samples: 60)
+    // Print quantitative biomechanical scorecard for every run state.
+    print(f"RUN 4.6m/s: slip={run.max_foot_slip_mm}mm pen={run.max_floor_penetration_mm}mm flight={run.flight_ratio} bounce={run.pelvis_excursion_mm}mm swKnee={run.peak_swing_knee_deg}deg stKnee={run.min_stance_knee_deg}deg headYaw={run.head_yaw_jitter_deg}deg momRes={run.yaw_momentum_residual} rng={run.worst_range_rad}")
+    print(f"SPRINT 5.8: slip={sprint.max_foot_slip_mm}mm pen={sprint.max_floor_penetration_mm}mm flight={sprint.flight_ratio} bounce={sprint.pelvis_excursion_mm}mm swKnee={sprint.peak_swing_knee_deg}deg stKnee={sprint.min_stance_knee_deg}deg headYaw={sprint.head_yaw_jitter_deg}deg momRes={sprint.yaw_momentum_residual}")
+    print(f"GUARD 4.2 : slip={guarded.max_foot_slip_mm}mm pen={guarded.max_floor_penetration_mm}mm flight={guarded.flight_ratio} bounce={guarded.pelvis_excursion_mm}mm swKnee={guarded.peak_swing_knee_deg}deg stKnee={guarded.min_stance_knee_deg}deg headYaw={guarded.head_yaw_jitter_deg}deg momRes={guarded.yaw_momentum_residual}")
+    print(f"TIRED 3.8 : slip={tired.max_foot_slip_mm}mm pen={tired.max_floor_penetration_mm}mm flight={tired.flight_ratio} bounce={tired.pelvis_excursion_mm}mm swKnee={tired.peak_swing_knee_deg}deg stKnee={tired.min_stance_knee_deg}deg headYaw={tired.head_yaw_jitter_deg}deg momRes={tired.yaw_momentum_residual}")
+    print(f"WALK 1.4  : slip={walk.max_foot_slip_mm}mm pen={walk.max_floor_penetration_mm}mm flight={walk.flight_ratio} bounce={walk.pelvis_excursion_mm}mm swKnee={walk.peak_swing_knee_deg}deg stKnee={walk.min_stance_knee_deg}deg headYaw={walk.head_yaw_jitter_deg}deg momRes={walk.yaw_momentum_residual}")
+    // Hard biomechanical invariants:
+    assert(run.worst_range_rad < 1.0e-5, f"joint range violated: {run.worst_range_rad}")
+    assert(sprint.worst_range_rad < 1.0e-5, f"sprint range violated: {sprint.worst_range_rad}")
+    assert(guarded.worst_range_rad < 1.0e-5, f"guarded range violated: {guarded.worst_range_rad}")
+    assert(tired.worst_range_rad < 1.0e-5, f"tired range violated: {tired.worst_range_rad}")
+    assert(walk.worst_range_rad < 1.0e-5, f"walk range violated: {walk.worst_range_rad}")
+    // Hard foot lock during stance (< 5 mm slip) and zero floor sink (< 3 mm):
+    assert(run.max_foot_slip_mm < 5.0, f"run foot slip {run.max_foot_slip_mm} mm")
+    assert(run.max_floor_penetration_mm < 3.0, f"run floor penetration {run.max_floor_penetration_mm} mm")
+    // True aerial flight phase when running vs zero flight when walking:
+    assert(run.flight_ratio > 0.15, f"run flight ratio too low: {run.flight_ratio}")
+    assert(walk.flight_ratio == 0.0, f"walk should not fly: {walk.flight_ratio}")
+    // Energy-minimizing swing knee recovery (> 95 deg) & tendon anti-hyperextension (>= 8 deg):
+    assert(run.peak_swing_knee_deg > 95.0, f"swing knee recovery too stiff: {run.peak_swing_knee_deg} deg")
+    assert(run.min_stance_knee_deg >= 8.0, f"stance knee locked/hyperextended: {run.min_stance_knee_deg} deg")
+    // Vestibulo-ocular gaze stability (< 4 deg head yaw jitter while sprinting):
+    assert(run.head_yaw_jitter_deg < 4.0, f"head yaw jitter too high: {run.head_yaw_jitter_deg} deg")
+    // Fatigue physically reduces flight phase & swing knee height compared to fresh sprint:
+    assert(tired.flight_ratio < sprint.flight_ratio, "fatigued runner should have less aerial flight than fresh sprint")
+    assert(tired.peak_swing_knee_deg < sprint.peak_swing_knee_deg, "fatigued runner should have lower swing knee lift")
 }
 
 @test

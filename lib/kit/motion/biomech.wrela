@@ -1,0 +1,732 @@
+// General biomechanical modeling for articulated bodies: segment mass & inertia, whole-body
+// center of mass and yaw angular momentum, spring-loaded inverted pendulum (SLIP) tendon bounce,
+// effort-weighted spinal distribution (1 / strength^2 energy minimization), social-psychological
+// posture & gait modulation (`MindBody`), scapulohumeral rhythm, bi-articular tendon coupling,
+// and exact analytical 2-bone limb IK with tendon anti-hyperextension cushioning.
+//
+// Zero game-specific names: every control has a physical or biomechanical meaning on any `Body<S>`.
+
+use motion::body::{Body, Pose}
+use motion::joint::{Frame, Joint, Kind, numbers_of}
+use std::math::{PI, TAU}
+use std::quat::Quat
+
+/// Standard gravitational acceleration (m/s^2).
+pub const GRAVITY: f32 = 9.81
+
+const DEG: f32 = PI / 180.0
+
+/// Mass properties of one rigid body segment in its own rest frame.
+pub struct SegMass: Copy + Eq {
+    /// Segment mass (kg).
+    pub mass: f32,
+    /// Center of mass in the segment's own frame (m).
+    pub com_local: vec3,
+    /// Radius of gyration about the segment's center of mass (m; `I = mass * rg^2`).
+    pub rg: f32,
+}
+
+/// Zero-mass placeholder for massless or unmodeled auxiliary segments.
+pub fn massless() -> SegMass {
+    SegMass { mass: 0.0, com_local: vec3(0.0), rg: 0.0 }
+}
+
+/// Mass specification for an entire `S`-segment articulated body.
+pub struct BodyMass<const S: u32>: Copy + Eq {
+    pub segs: [SegMass; S],
+    pub total_mass: f32,
+}
+
+/// Builds a `BodyMass<S>` from per-segment mass properties and sums total body mass (kg).
+pub fn body_mass<const S: u32>(segs: [SegMass; S]) -> BodyMass<S> {
+    var total = 0.0
+    for s in 0..S {
+        total += max(segs[s].mass, 0.0)
+    }
+    BodyMass { segs, total_mass: max(total, 1.0e-4) }
+}
+
+/// Whole-body center of mass (world space, m) and total mass (kg) in segment frames `at`.
+pub fn body_com<const S: u32>(bm: BodyMass<S>, at: [Frame; S]) -> (vec3, f32) {
+    var sum = vec3(0.0)
+    var m_tot = 0.0
+    for s in 0..S {
+        let m = bm.segs[s].mass
+        if m > 0.0 {
+            let c = at[s].apply(bm.segs[s].com_local)
+            sum = sum + c * m
+            m_tot += m
+        }
+    }
+    if m_tot < 1.0e-6 {
+        return (at[0].t, 0.0)
+    }
+    (sum / m_tot, m_tot)
+}
+
+/// Vertical-axis (`+y`) angular momentum (kg m^2/s) of segments `[from..to]` about the whole-body
+/// center of mass `com` (moving at `com_vel`), computed by finite difference between `at_prev` and
+/// `at_curr` separated by `dt` (s). Includes both orbital `r x (m v)` and spin `I omega` terms.
+pub fn yaw_angular_momentum<const S: u32>(
+    bm: BodyMass<S>,
+    at_prev: [Frame; S],
+    at_curr: [Frame; S],
+    dt: f32,
+    com: vec3,
+    com_vel: vec3,
+    from: u32,
+    to: u32,
+) -> f32 {
+    let inv_dt = 1.0 / max(dt, 1.0e-5)
+    var ly = 0.0
+    for s in from..to {
+        let sm = bm.segs[s]
+        if sm.mass <= 0.0 {
+            continue
+        }
+        let c0 = at_prev[s].apply(sm.com_local)
+        let c1 = at_curr[s].apply(sm.com_local)
+        let c_mid = 0.5 * (c0 + c1)
+        let r = c_mid - com
+        let v = (c1 - c0) * inv_dt - com_vel
+        // Orbital vertical angular momentum: (r x (m v)).y = m * (r.z * v.x - r.x * v.z).
+        let l_orb = sm.mass * (r.z * v.x - r.x * v.z)
+        // Spin vertical angular momentum about segment CoM.
+        let dq = at_curr[s].q.mul(at_prev[s].q.inverse())
+        let omega = motion::joint::vector_of_turn(dq) * inv_dt
+        let l_spin = sm.mass * sm.rg * sm.rg * omega.y
+        ly += l_orb + l_spin
+    }
+    ly
+}
+
+/// Continuous physical & social-psychological state governing locomotion, posture, effort
+/// allocation, and gaze telegraphing. Every field has a concrete biomechanical effect:
+/// - `speed`: target forward travel speed along the ground (m/s; 0 idle, 1.4 walk, 3.2 jog,
+///   4.6 athletic run, 6.5 sprint).
+/// - `turn_rate`: yaw angular velocity (rad/s; +left, -right) driving centripetal CoM banking.
+/// - `fatigue`: `[0, 1]` depleting effective joint `strength` capacity and tendon stiffness while
+///   increasing damping, trunk slump, and impact absorption.
+/// - `composure`: `[-1, +1]` social-psychological posture axis (`-1` guarded/wary protective coil,
+///   `0` neutral athletic, `+1` confident/dominant lifted sternum & expansive stride).
+/// - `urgency`: `[0, 1]` arousal / threat urgency increasing cadence, forward drive lean, and
+///   elbow fold tightness.
+/// - `gaze_dir`: world-space unit direction of visual attention (drives head -> neck -> thorax
+///   vestibulo-ocular stabilization and telegraphing cascade).
+/// - `gaze_weight`: `[0, 1]` strength of gaze lock toward `gaze_dir` vs. body heading.
+pub struct MindBody: Copy + Eq {
+    pub speed: f32,
+    pub turn_rate: f32,
+    pub fatigue: f32,
+    pub composure: f32,
+    pub urgency: f32,
+    pub gaze_dir: vec3,
+    pub gaze_weight: f32,
+}
+
+/// Neutral athletic run at `speed` (m/s), looking naturally down the track (~15 m ahead).
+pub fn mind_athletic_run(speed: f32) -> MindBody {
+    MindBody {
+        speed,
+        turn_rate: 0.0,
+        fatigue: 0.0,
+        composure: 0.25,
+        urgency: clamp((speed - 2.5) / 4.0, 0.0, 1.0),
+        gaze_dir: normalize(vec3(0.0, -0.06, 1.0)),
+        gaze_weight: 0.92,
+    }
+}
+
+/// Confident, dominant, expansive sprint at `speed` (m/s).
+pub fn mind_confident_sprint(speed: f32) -> MindBody {
+    MindBody {
+        speed,
+        turn_rate: 0.0,
+        fatigue: 0.0,
+        composure: 0.85,
+        urgency: 0.85,
+        gaze_dir: normalize(vec3(0.0, -0.02, 1.0)),
+        gaze_weight: 0.95,
+    }
+}
+
+/// Guarded, coiled combat rush (protective thoracic tuck, low CoM, tight ready arms, locked gaze).
+pub fn mind_guarded_rush(speed: f32) -> MindBody {
+    MindBody {
+        speed,
+        turn_rate: 0.0,
+        fatigue: 0.12,
+        composure: -0.85,
+        urgency: 0.78,
+        gaze_dir: normalize(vec3(0.0, -0.08, 1.0)),
+        gaze_weight: 1.0,
+    }
+}
+
+/// Exhausted, depleted heavy run (reduced joint strength, low flight, slouched spine, heavy strike).
+pub fn mind_exhausted_run(speed: f32) -> MindBody {
+    MindBody {
+        speed,
+        turn_rate: 0.0,
+        fatigue: 0.88,
+        composure: -0.45,
+        urgency: 0.30,
+        gaze_dir: normalize(vec3(0.0, -0.22, 0.97)),
+        gaze_weight: 0.65,
+    }
+}
+
+/// Relaxed, easy aerobic jog at `speed` (m/s).
+pub fn mind_relaxed_jog(speed: f32) -> MindBody {
+    MindBody {
+        speed,
+        turn_rate: 0.0,
+        fatigue: 0.05,
+        composure: 0.15,
+        urgency: 0.15,
+        gaze_dir: normalize(vec3(0.0, -0.06, 1.0)),
+        gaze_weight: 0.82,
+    }
+}
+
+/// Effective peak torque scale after accounting for muscular fatigue (`1.0` fresh -> `0.45` at full
+/// fatigue), used by effort-weighted spinal distribution and stance compression.
+pub fn strength_scale(state: MindBody) -> f32 {
+    let f = clamp(state.fatigue, 0.0, 1.0)
+    1.0 - 0.55 * f
+}
+
+/// Spring-Loaded Inverted Pendulum (SLIP) bipedal gait parameters derived from leg length `leg_len`
+/// (m), total mass `mass_kg` (kg), and `MindBody` state (Blickhan 1989; McMahon & Cheng 1990).
+pub struct SlipParams: Copy + Eq {
+    /// Full stride period (two steps: L + R, s).
+    pub stride_period: f32,
+    /// Stride frequency (`1 / stride_period`, Hz).
+    pub stride_freq: f32,
+    /// Full stride length (`speed * stride_period`, m).
+    pub stride_length: f32,
+    /// Single-foot ground contact duty factor (`contact_time / stride_period`; `< 0.5` = running
+    /// with true aerial flight phase, `>= 0.5` = walking with double support).
+    pub duty: f32,
+    /// Fraction of one step spent in aerial flight (`max(0, 0.5 - duty) * 2`).
+    pub flight_fraction: f32,
+    /// Running blend factor (`0` pure walk vault -> `1` pure running SLIP bounce).
+    pub run_blend: f32,
+    /// Effective leg spring stiffness (N/m, scaled by body mass and fatigue).
+    pub k_leg: f32,
+    /// Mean pelvis vertical drop below standing rest height (m).
+    pub pelvis_drop_mean: f32,
+    /// Stance-phase elastic compression depth below take-off height (m).
+    pub stance_compression: f32,
+    /// Ballistic flight apex height above take-off height (`0.125 * g * t_flight^2`, m).
+    pub flight_apex: f32,
+}
+
+/// Derives physically consistent SLIP stride frequency, duty factor, tendon stiffness, and vertical
+/// bounce amplitude for a biped of leg length `leg_len` (m) and mass `mass_kg` (kg).
+pub fn slip_params(leg_len: f32, mass_kg: f32, state: MindBody) -> SlipParams {
+    let v = max(state.speed, 0.0)
+    let f = clamp(state.fatigue, 0.0, 1.0)
+    let u = clamp(state.urgency, 0.0, 1.0)
+    let c = clamp(state.composure, -1.0, 1.0)
+    // Dimensionless Froude number Fr = v^2 / (g * L): humans transition walk->run around Fr ≈ 0.5
+    // (v ≈ 2.1 m/s for L = 0.90 m). Smooth transition between 1.9 and 2.8 m/s.
+    let froude = (v * v) / max(GRAVITY * leg_len, 0.1)
+    let run_t = clamp((froude - 0.35) / 0.55, 0.0, 1.0)
+    let run_blend = run_t * run_t * (3.0 - 2.0 * run_t)
+    // Duty factor: ~0.61 at walk -> ~0.39 at 3.2 m/s jog -> ~0.33 at 4.6 m/s run -> ~0.25 at 6.5 m/s.
+    // Fatigue increases contact time (+0.07) because depleted muscles/tendons produce less flight impulse.
+    let duty_walk = clamp(0.64 - 0.04 * v, 0.54, 0.64)
+    let duty_run = clamp(0.46 - 0.032 * v + 0.065 * f - 0.020 * u - 0.012 * c, 0.23, 0.46)
+    let duty = duty_walk + (duty_run - duty_walk) * run_blend
+    // Empirical human stride frequency (Hz), coupled with the exact geometric leg-reach bound:
+    // ground contact sweep `v * duty / freq` cannot exceed physical leg sweep (`~0.88 * leg_len`)!
+    let len_scale = sqrt(0.84 / max(leg_len, 0.2))
+    let base_freq = if v < 0.05 {
+        0.0
+    } else {
+        (0.82 + 0.175 * v - 0.004 * v * v) * len_scale
+    }
+    let max_contact_sweep = leg_len * (0.76 + 0.20 * run_blend - 0.12 * f)
+    let min_geom_freq = if v < 0.05 { 0.0 } else { (v * duty) / max(max_contact_sweep, 0.25) }
+    // Urgency quickens cadence (+7%); fatigue reduces flight & shortens stride rather than overstretching legs.
+    let freq = if v < 0.05 {
+        0.0
+    } else {
+        clamp(max(base_freq * (1.0 + 0.07 * u - 0.05 * f + 0.02 * c), min_geom_freq), 0.72, 2.40)
+    }
+    let period = if freq > 1.0e-4 { 1.0 / freq } else { 1.0 }
+    let stride_len = v * period
+    let t_step = 0.5 * period
+    let t_contact = duty * period
+    let t_flight = max(t_step - t_contact, 0.0)
+    let flight_fraction = clamp(t_flight / max(t_step, 1.0e-4), 0.0, 0.65)
+    // Exact C^1-matched ballistic flight apex and harmonic stance compression under real gravity g!
+    let flight_apex = 0.125 * GRAVITY * t_flight * t_flight
+    let stance_compression = if run_blend > 0.01 && t_flight > 1.0e-4 {
+        (GRAVITY * t_flight * t_contact) / TAU
+    } else {
+        0.014
+    }
+    // Leg stiffness k_leg ≈ m * (pi / t_contact)^2 (McMahon & Cheng 1990), softened by fatigue.
+    let omega_c = PI / max(t_contact, 0.08)
+    let k_leg = mass_kg * omega_c * omega_c * (1.0 - 0.28 * f)
+    // Mean pelvis drop below rest standing height:
+    // - Running naturally drops mean pelvis by ~35..55 mm (ACCAD Male1: 0.903 -> 0.855 m) so legs
+    //   have comfortable knee bend and reach at touch-down/push-off.
+    // - Guarded stance (`composure < 0`) drops CoM lower for combat readiness; fatigue droops hips.
+    let drop_speed = 0.024 * run_blend + 0.005 * min(v, 6.0)
+    let drop_psych = max(-c, 0.0) * 0.032 - max(c, 0.0) * 0.010 + 0.022 * f
+    let pelvis_drop_mean = clamp(drop_speed + drop_psych, 0.0, 0.115)
+    SlipParams {
+        stride_period: period,
+        stride_freq: freq,
+        stride_length: stride_len,
+        duty,
+        flight_fraction,
+        run_blend,
+        k_leg,
+        pelvis_drop_mean,
+        stance_compression,
+        flight_apex,
+    }
+}
+
+/// Sample of vertical SLIP mechanics at stride phase `phase` in `[0, 1)`.
+/// Phase convention:
+/// - `phase = 0.00`: Left foot touch-down (impact onset)
+/// - `phase = duty * 0.5`: Left mid-stance nadir (peak Achilles & patellar tendon compression)
+/// - `phase = duty`: Left toe-off (elastic rebound into flight)
+/// - `phase = 0.50`: Right foot touch-down
+/// - `phase = 0.50 + duty * 0.5`: Right mid-stance nadir
+/// - `phase = 0.50 + duty`: Right toe-off
+pub struct SlipSample: Copy + Eq {
+    /// Pelvis vertical offset relative to standing rest height (m).
+    pub pelvis_dy: f32,
+    /// Pelvis vertical velocity (m/s).
+    pub pelvis_vy: f32,
+    /// Normalized elastic tendon strain `[0, 1]` on the active stance leg (peaks at mid-stance).
+    pub tendon_strain: f32,
+    /// Whether the body is currently in true aerial flight (both feet off the ground).
+    pub in_flight: bool,
+}
+
+/// Evaluates the exact C^1-continuous SLIP vertical pelvis bounce (ballistic parabola in flight,
+/// harmonic tendon compression in stance, inverted-pendulum vault when walking) at `phase` in `[0, 1)`.
+pub fn slip_sample(sp: SlipParams, phase: f32) -> SlipSample {
+    let p = phase - floor(phase)
+    // Half-cycle step phase `u` in [0, 0.5): 0 = touch-down, duty = toe-off, 0.5 = next touch-down.
+    let u = if p < 0.5 { p } else { p - 0.5 }
+    let t_step = 0.5 * sp.stride_period
+    let t_c = min(sp.duty * sp.stride_period, t_step)
+    let t_f = max(t_step - t_c, 0.0)
+    let t_u = u * sp.stride_period
+    // Running SLIP bounce centered around take-off/touch-down height `y_to`:
+    var dy_run = 0.0
+    var vy_run = 0.0
+    var strain = 0.0
+    var in_flight = false
+    if sp.run_blend > 0.01 && t_f > 1.0e-4 {
+        let v_to = 0.5 * GRAVITY * t_f
+        // Mean height of the stance+flight curve over one step so `pelvis_drop_mean` stays exact.
+        let mean_stance = -(2.0 / PI) * sp.stance_compression
+        let mean_flight = (2.0 / 3.0) * sp.flight_apex
+        let mean_y = (mean_stance * t_c + mean_flight * t_f) / max(t_step, 1.0e-4)
+        if t_u < t_c {
+            let s = t_u / max(t_c, 1.0e-4)
+            let ang = PI * s
+            dy_run = -sp.stance_compression * sin(ang) - mean_y
+            vy_run = -sp.stance_compression * (PI / max(t_c, 1.0e-4)) * cos(ang)
+            strain = sin(ang)
+            in_flight = false
+        } else {
+            let tau = t_u - t_c
+            dy_run = (v_to * tau - 0.5 * GRAVITY * tau * tau) - mean_y
+            vy_run = v_to - GRAVITY * tau
+            strain = 0.0
+            in_flight = true
+        }
+    }
+    // Walking inverted-pendulum vault: highest at mid-stance (`u = 0.25`, `dy_walk = 0.0` — never
+    // levitating above full straight leg length!), lowest at double-support (`-2 * w_amp = -32 mm`).
+    let w_amp = 0.016
+    let ang_w = TAU * (u / 0.5)
+    let dy_walk = -w_amp * (1.0 + cos(ang_w))
+    let vy_walk = w_amp * (TAU / max(t_step, 1.0e-4)) * sin(ang_w)
+    if !(sp.run_blend > 0.01 && t_f > 1.0e-4) {
+        dy_run = dy_walk
+        vy_run = vy_walk
+        strain = 0.5 * (1.0 - cos(ang_w))
+        in_flight = false
+    }
+    let b = sp.run_blend
+    let dy = (dy_walk + (dy_run - dy_walk) * b) - sp.pelvis_drop_mean
+    let vy = vy_walk + (vy_run - vy_walk) * b
+    SlipSample { pelvis_dy: dy, pelvis_vy: vy, tendon_strain: strain, in_flight: in_flight && b > 0.35 }
+}
+
+/// Shortest-arc unit quaternion rotating unit vector `from` onto unit vector `to`.
+pub fn quat_from_to(from: vec3, to: vec3) -> Quat {
+    let a = normalize(from)
+    let b = normalize(to)
+    let d = clamp(dot(a, b), -1.0, 1.0)
+    if d > 0.999999 {
+        return Quat::identity()
+    }
+    if d < -0.999999 {
+        let ortho = if abs(a.x) < 0.8 { cross(a, vec3(1.0, 0.0, 0.0)) } else { cross(a, vec3(0.0, 1.0, 0.0)) }
+        return Quat::axis_angle(normalize(ortho), PI)
+    }
+    let c = cross(a, b)
+    Quat { v: normalize(vec4(c, 1.0 + d)) }
+}
+
+/// Exact analytical 2-bone limb IK for segments `upper` (ball joint) and `lower` (hinge or universal
+/// joint, positive `q.x` flexing toward local `+z`, so the middle joint bends toward local `-z`),
+/// placing the tip of `lower` (the child joint `end_seg`, e.g., ankle or wrist) at `target_world`
+/// with the middle joint bending toward `pole_dir_world`.
+///
+/// Includes a C^1 tendon soft-extension ceiling (`max_reach_frac`, e.g. `0.994`) so knees and
+/// elbows never snap into robotic hyperextended locks. Strictly respects `Joint::clamped`.
+pub fn solve_two_bone_ik<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: mut Pose<D>,
+    upper: u32,
+    lower: u32,
+    end_seg: u32,
+    target_world: vec3,
+    pole_dir_world: vec3,
+    max_reach_frac: f32 = 0.994,
+    soft_zone: f32 = 0.032,
+) {
+    let places = body.places(pose)
+    let j_u = body.segments[upper].joint
+    let j_l = body.segments[lower].joint
+    let j_e = body.segments[end_seg].joint
+    let f_u0 = places[j_u.parent].then(j_u.at)
+    let root_pt = f_u0.t
+    let l1 = length(j_l.at.t)
+    let l2 = length(j_e.at.t)
+    let to_t = target_world - root_pt
+    let d_raw = length(to_t)
+    if d_raw < 1.0e-5 || l1 < 1.0e-4 || l2 < 1.0e-4 {
+        return
+    }
+    let dir = to_t / d_raw
+    // Smooth C^1 tendon cushion approaching full extension (prevents knee/elbow pop).
+    let d_min = abs(l1 - l2) + 0.025
+    let d_ceil = (l1 + l2) * clamp(max_reach_frac, 0.85, 0.999)
+    let d_start = max(d_ceil - soft_zone, d_min)
+    let d_eff = if d_raw <= d_start {
+        max(d_raw, d_min)
+    } else {
+        let excess = d_raw - d_start
+        d_start + soft_zone * (excess / (excess + soft_zone))
+    }
+    // Exact Law of Cosines for triangle (root_pt, mid_pt, end_eff).
+    let cos_u = clamp((l1 * l1 + d_eff * d_eff - l2 * l2) / (2.0 * l1 * d_eff), -1.0, 1.0)
+    let sin_u = sqrt(max(1.0 - cos_u * cos_u, 0.0))
+    // Orthonormal pole direction perpendicular to `dir`.
+    var pole_perp = pole_dir_world - dir * dot(pole_dir_world, dir)
+    if length(pole_perp) < 1.0e-4 {
+        pole_perp = vec3(0.0, 0.0, 1.0) - dir * dir.z
+        if length(pole_perp) < 1.0e-4 {
+            pole_perp = vec3(1.0, 0.0, 0.0) - dir * dir.x
+        }
+    }
+    let bend_dir = normalize(pole_perp)
+    let mid_pt = root_pt + dir * (l1 * cos_u) + bend_dir * (l1 * sin_u)
+    let end_eff = root_pt + dir * d_eff
+    let dir_u = normalize(mid_pt - root_pt)
+    let dir_l = normalize(end_eff - mid_pt)
+    // 1. Orient `upper` so its bone axis matches `dir_u` and `lower`'s bend axis (-z) matches `bend_dir`.
+    let u_bone_local = normalize(j_l.at.t)
+    let u_bone_rest_w = f_u0.q.rotate(u_bone_local)
+    let q_swing = quat_from_to(u_bone_rest_w, dir_u)
+    let q_u_swung = q_swing.mul(f_u0.q)
+    // In `lower`'s rest frame, positive hinge flexion bends toward `+z`, so the joint apex protrudes
+    // along `-z`. Align that direction (projected perpendicular to `dir_u`) with `bend_dir`.
+    let bend_in_u = j_l.at.q.rotate(vec3(0.0, 0.0, -1.0))
+    let cur_bend = q_u_swung.rotate(bend_in_u)
+    let cur_p = cur_bend - dir_u * dot(cur_bend, dir_u)
+    let tgt_p = bend_dir - dir_u * dot(bend_dir, dir_u)
+    var q_u_world = q_u_swung
+    if length(cur_p) > 1.0e-4 && length(tgt_p) > 1.0e-4 {
+        let cp = normalize(cur_p)
+        let tp = normalize(tgt_p)
+        let twist_ang = atan2(dot(dir_u, cross(cp, tp)), clamp(dot(cp, tp), -1.0, 1.0))
+        q_u_world = Quat::axis_angle(dir_u, twist_ang).mul(q_u_swung)
+    }
+    let rel_u = f_u0.q.inverse().mul(q_u_world)
+    let q_u_num = j_u.clamped(numbers_of(j_u.kind, rel_u))
+    body.set_numbers(mut pose, upper, q_u_num)
+    // 2. Solve `lower` flexion cleanly in `lower`'s actual frame after clamping `upper`.
+    let f_u_actual = places[j_u.parent].then(j_u.placed(q_u_num))
+    let f_l0 = f_u_actual.then(j_l.at)
+    let l_dir_local = f_l0.q.inverse().rotate(dir_l)
+    // Positive hinge angle `a` rotates `(0, 1, 0)` to `(0, cos a, sin a)`.
+    let flex_l = atan2(l_dir_local.z, l_dir_local.y)
+    var q_l_num = body.numbers(pose, lower)
+    q_l_num.x = flex_l
+    q_l_num = j_l.clamped(q_l_num)
+    body.set_numbers(mut pose, lower, q_l_num)
+}
+
+/// Orients a single `segment` (e.g. a foot or head) to match desired world orientation `target_q`,
+/// strictly clamped within the joint's anatomical range.
+pub fn orient_segment_world<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: mut Pose<D>,
+    segment: u32,
+    target_q: Quat,
+) {
+    let places = body.places(pose)
+    let j = body.segments[segment].joint
+    let f0 = places[j.parent].then(j.at)
+    let rel = f0.q.inverse().mul(target_q)
+    let q_num = j.clamped(numbers_of(j.kind, rel))
+    body.set_numbers(mut pose, segment, q_num)
+}
+
+/// Effort-weighted spinal & cervical distribution (`min sum (tau_i / strength_i)^2`): distributes
+/// desired total trunk Euler angles `trunk_rot = (pitch_fwd, roll_side, yaw_twist)` across the
+/// 4 thoracolumbar joints `(l_low, l_high, t_low, t_high)` weighted by each joint's biological
+/// torque capacity (`strength^2`) and range width, then applies vestibulo-ocular gaze stabilization
+/// and telegraphing down `t_high -> neck -> head`!
+pub fn solve_spine_and_gaze<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: mut Pose<D>,
+    l_low: u32,
+    l_high: u32,
+    t_low: u32,
+    t_high: u32,
+    neck: u32,
+    head: u32,
+    trunk_rot: vec3,
+    state: MindBody,
+    pelvis_q: Quat,
+) {
+    let segs = [l_low, l_high, t_low, t_high]
+    let str_s = strength_scale(state)
+    // Effort-minimizing weights per axis: w_i ∝ (strength_i * str_s)^2 * span_i.
+    var w_x = [0.0; 4]
+    var w_y = [0.0; 4]
+    var w_z = [0.0; 4]
+    var sx = 0.0
+    var sy = 0.0
+    var sz = 0.0
+    for i in 0..4 {
+        let j = body.segments[segs[i]].joint
+        let span = max(j.hi - j.lo, vec3(0.05))
+        let st = max(j.strength * str_s, vec3(1.0))
+        w_x[i] = st.x * st.x * span.x
+        w_y[i] = st.y * st.y * span.y
+        w_z[i] = st.z * st.z * span.z
+        sx += w_x[i]
+        sy += w_y[i]
+        sz += w_z[i]
+    }
+    // Social-psychological spinal shaping:
+    // - Positive composure lifts the sternum (thoracic extension, -x pitch on upper thorax).
+    // - Negative composure (guarded) / high fatigue rounds the upper thorax slightly forward.
+    let comp = clamp(state.composure, -1.0, 1.0)
+    let fat = clamp(state.fatigue, 0.0, 1.0)
+    let upper_chest_bias = (-3.0 * comp + 6.5 * fat + max(-comp, 0.0) * 3.5) * DEG
+    for i in 0..4 {
+        let j = body.segments[segs[i]].joint
+        var q = vec3(
+            trunk_rot.x * (w_x[i] / max(sx, 1.0e-5)),
+            trunk_rot.y * (w_y[i] / max(sy, 1.0e-5)),
+            trunk_rot.z * (w_z[i] / max(sz, 1.0e-5)),
+        )
+        if i == 2 {
+            q.x += upper_chest_bias * 0.45
+        } else if i == 3 {
+            q.x += upper_chest_bias * 0.55
+        }
+        body.set_numbers(mut pose, segs[i], j.clamped(q))
+    }
+    // Vestibulo-ocular gaze stabilization & telegraphing cascade (eyes/head -> neck -> upper thorax):
+    // Compute world gaze basis aiming +z toward `state.gaze_dir` while keeping head level in roll.
+    let gw = clamp(state.gaze_weight, 0.0, 1.0)
+    if gw > 0.01 && length(state.gaze_dir) > 1.0e-4 {
+        let fwd = normalize(state.gaze_dir)
+        let world_up = vec3(0.0, 1.0, 0.0)
+        var left = cross(world_up, fwd)
+        if length(left) < 1.0e-4 {
+            left = vec3(1.0, 0.0, 0.0)
+        } else {
+            left = normalize(left)
+        }
+        let up = cross(fwd, left)
+        // Rest frame of head in `human_rig` has +y = up, +x = left (cross(up, ahead)), +z = ahead.
+        // Note: `frame_turn(up, ahead)` puts x = cross(up, ahead) = (+1, 0, 0) = left!
+        let head_target_q = Quat::from_mat3(mat3(left, up, fwd))
+        let places0 = body.places(pose)
+        let f_th_end = places0[t_high]
+        let delta_q = f_th_end.q.inverse().mul(head_target_q)
+        let delta_v = motion::joint::vector_of_turn(delta_q) * gw
+        // Telegraphing hierarchy: upper thorax takes 15% of horizontal gaze yaw, neck takes 50%
+        // of pitch/yaw/roll stabilization, and head finishes the remaining 50% crisply!
+        let j_th = body.segments[t_high].joint
+        var q_th = body.numbers(pose, t_high)
+        q_th.z += clamp(delta_v.y * 0.18, -10.0 * DEG, 10.0 * DEG)
+        body.set_numbers(mut pose, t_high, j_th.clamped(q_th))
+        // Recompute thorax frame, then split stabilization across neck (55%) and head (45%).
+        let places1 = body.places(pose)
+        let f_neck0 = places1[t_high].then(body.segments[neck].joint.at)
+        let err_neck = f_neck0.q.inverse().mul(head_target_q)
+        let err_vec = motion::joint::vector_of_turn(err_neck) * gw
+        let j_n = body.segments[neck].joint
+        // In Ball joint: swing = (q.x, 0, q.y), twist = q.z about y.
+        let q_n = j_n.clamped(vec3(err_vec.x * 0.55, err_vec.z * 0.55, err_vec.y * 0.60))
+        body.set_numbers(mut pose, neck, q_n)
+        // Head finishes remaining error cleanly so eyes stay dead-steady on target!
+        let places2 = body.places(pose)
+        let f_head0 = places2[neck].then(body.segments[head].joint.at)
+        let err_head = f_head0.q.inverse().mul(head_target_q)
+        let err_h = motion::joint::vector_of_turn(err_head) * gw
+        let j_h = body.segments[head].joint
+        let q_h = j_h.clamped(vec3(err_h.x, err_h.z, err_h.y))
+        body.set_numbers(mut pose, head, q_h)
+    }
+    let _ = pelvis_q
+}
+
+/// Scapulohumeral rhythm (Inman et al. 1944): couples clavicle elevation/protraction and scapular
+/// upward rotation naturally to humeral swing and social-psychological shoulder tension
+/// (`composure < 0` raises/guards shoulders; `composure > 0` sets shoulders broad and relaxed).
+pub fn apply_scapulohumeral<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: mut Pose<D>,
+    clavicle: u32,
+    scapula: u32,
+    upper_arm: u32,
+    side_sign: f32,
+    state: MindBody,
+) {
+    let q_arm = body.numbers(pose, upper_arm)
+    let flex = q_arm.x
+    let abd = q_arm.y * side_sign
+    let elev = max(flex, 0.0) + max(abd, 0.0)
+    // Past ~25 deg arm elevation, clavicle elevates at ~1:3 and protracts gently with forward swing.
+    let elev_excess = max(elev - 22.0 * DEG, 0.0)
+    let guard_shrug = max(-state.composure, 0.0) * 6.5 * DEG + state.fatigue * 3.5 * DEG
+    let proud_retract = max(state.composure, 0.0) * 4.5 * DEG
+    let j_c = body.segments[clavicle].joint
+    let clav_elev = elev_excess * 0.28 + guard_shrug
+    let clav_prot = flex * 0.14 - proud_retract
+    let q_c = j_c.clamped(vec3(clav_elev, clav_prot * side_sign, -elev_excess * 0.12 * side_sign))
+    body.set_numbers(mut pose, clavicle, q_c)
+    let j_s = body.segments[scapula].joint
+    let q_s = j_s.clamped(vec3(-elev_excess * 0.16, flex * 0.08 * side_sign, 0.0))
+    body.set_numbers(mut pose, scapula, q_s)
+}
+
+/// Bi-articular tendon tension coupling for a lower limb: models passive gastrocnemius & hamstring
+/// coupling so ankle plantarflexion softens gracefully under high knee flexion and toes curl/extend
+/// naturally across push-off and swing recovery.
+pub fn biarticular_ankle_pitch(
+    base_ankle_pitch: f32,
+    knee_flex: f32,
+    tendon_strain: f32,
+    fatigue: f32,
+) -> f32 {
+    // High knee flexion slacks the bi-articular gastrocnemius, allowing slightly deeper passive
+    // dorsiflexion; elastic Achilles strain adds subtle spring yield on mid-stance impact.
+    let gastroc_slack = clamp((knee_flex - 0.65) * 0.08, 0.0, 0.07)
+    let fatigue_drop = clamp(fatigue, 0.0, 1.0) * 0.06
+    base_ankle_pitch + gastroc_slack - fatigue_drop + tendon_strain * 0.04
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+use motion::body::{Segment, body}
+use motion::joint::NONE
+
+@test
+fn slip_mechanics_obey_gravity_and_fatigue_physics() {
+    let fresh = slip_params(leg_len: 0.90, mass_kg: 78.0, state: mind_athletic_run(4.6))
+    let tired = slip_params(leg_len: 0.90, mass_kg: 78.0, state: mind_exhausted_run(4.6))
+    let walk = slip_params(leg_len: 0.90, mass_kg: 78.0, state: mind_relaxed_jog(1.4))
+    // Athletic run at 4.6 m/s has true aerial flight (duty < 0.5) and realistic cadence (~1.4..1.8 Hz).
+    assert(fresh.duty < 0.45 && fresh.flight_fraction > 0.12, f"fresh run duty {fresh.duty}")
+    assert(fresh.stride_freq > 1.30 && fresh.stride_freq < 1.85, f"freq {fresh.stride_freq}")
+    // Walking at 1.4 m/s stays in double support (duty > 0.5, no flight).
+    assert(walk.duty > 0.52 && walk.flight_fraction == 0.0, f"walk duty {walk.duty}")
+    // Fatigue softens leg spring stiffness, increases ground contact time, reduces flight, and lowers pelvis.
+    assert(tired.k_leg < fresh.k_leg, f"k_leg {tired.k_leg} vs {fresh.k_leg}")
+    assert(tired.flight_fraction < fresh.flight_fraction * 0.75, f"tired flight {tired.flight_fraction} vs {fresh.flight_fraction}")
+    assert(tired.duty > fresh.duty + 0.04, f"tired duty {tired.duty} vs {fresh.duty}")
+    assert(tired.pelvis_drop_mean > fresh.pelvis_drop_mean, "tired hips should drop lower")
+    // Verify C^1 continuity of vertical position & velocity across take-off (phase = duty).
+    let eps = 0.0005
+    let before_to = slip_sample(fresh, fresh.duty - eps)
+    let after_to = slip_sample(fresh, fresh.duty + eps)
+    assert(abs(before_to.pelvis_dy - after_to.pelvis_dy) < 0.002, "SLIP height discontinuity")
+    assert(abs(before_to.pelvis_vy - after_to.pelvis_vy) < 0.02, "SLIP velocity discontinuity")
+    assert(!before_to.in_flight && after_to.in_flight, "flight flag must flip cleanly at toe-off")
+}
+
+@test
+fn analytical_two_bone_ik_places_end_effector_precisely() {
+    // Simple 3-segment leg (pelvis -> thigh -> shank -> foot) matching human_rig frame axes:
+    // thigh: y down, x right (-1,0,0), z ahead (+1); shank: y down, x left (+1,0,0), z back (-1).
+    let q_thigh = Quat::from_mat3(mat3(vec3(-1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0)))
+    let q_shank_rel = Quat::from_mat3(mat3(vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, -1.0)))
+    let b = body([
+        Segment {
+            joint: Joint {
+                kind: Kind::Fixed,
+                parent: NONE,
+                at: Frame { q: Quat::identity(), t: vec3(0.0, 0.90, 0.0) },
+                lo: vec3(0.0),
+                hi: vec3(0.0),
+                strength: vec3(0.0),
+            },
+            tip: vec3(0.0, 0.1, 0.0),
+        },
+        Segment {
+            joint: Joint {
+                kind: Kind::Ball,
+                parent: 0,
+                at: Frame { q: q_thigh, t: vec3(0.10, 0.0, 0.0) },
+                lo: vec3(-0.35, -0.6, -0.6),
+                hi: vec3(2.2, 0.7, 0.6),
+                strength: vec3(220.0, 130.0, 60.0),
+            },
+            tip: vec3(0.0, 0.42, 0.0),
+        },
+        Segment {
+            joint: Joint {
+                kind: Kind::Hinge,
+                parent: 1,
+                at: Frame { q: q_shank_rel, t: vec3(0.0, 0.42, 0.0) },
+                lo: vec3(-0.02, 0.0, 0.0),
+                hi: vec3(2.45, 0.0, 0.0),
+                strength: vec3(220.0, 0.0, 0.0),
+            },
+            tip: vec3(0.0, 0.40, 0.0),
+        },
+        Segment {
+            joint: Joint {
+                kind: Kind::Ball,
+                parent: 2,
+                at: Frame { q: Quat::identity(), t: vec3(0.0, 0.40, 0.0) },
+                lo: vec3(-0.9, -0.4, -0.5),
+                hi: vec3(0.4, 0.4, 0.5),
+                strength: vec3(150.0, 45.0, 45.0),
+            },
+            tip: vec3(0.0, 0.15, 0.0),
+        },
+    ])
+    var p: Pose<7> = b.rest()
+    let target = vec3(0.10, 0.18, 0.22)
+    solve_two_bone_ik(b, mut p, upper: 1, lower: 2, end_seg: 3, target_world: target, pole_dir_world: vec3(0.0, 0.0, 1.0))
+    let at = b.places(p)
+    let err = length(at[3].t - target)
+    // Knee must bend forward (+z) and ankle must land within 1 mm of target!
+    assert(err < 0.001, f"2-bone IK ankle error {err * 1000.0} mm")
+    assert(at[2].t.z > at[1].t.z && at[2].t.z > at[3].t.z - 0.10, "knee must point forward")
+    assert(b.numbers(p, 2).x > 0.2, f"knee flexion expected positive, got {b.numbers(p, 2).x}")
+}

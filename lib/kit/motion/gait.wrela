@@ -1,0 +1,598 @@
+// General pure-IK biomechanical bipedal locomotion solver and quantitative gait judge.
+// Unifies walk, jog, athletic run, sprint, guarded combat rush, and exhausted stagger in ONE
+// physical system driven by `Body<S>`, `BodyMass<S>`, `SlipParams`, and `MindBody` (zero capture
+// files read at runtime, zero game-specific names).
+
+use motion::biomech::{
+    BodyMass, GRAVITY, MindBody, SlipParams, apply_scapulohumeral, biarticular_ankle_pitch,
+    body_com, orient_segment_world, slip_params, slip_sample, solve_spine_and_gaze,
+    solve_two_bone_ik, strength_scale, yaw_angular_momentum,
+}
+use motion::body::{Body, Pose}
+use motion::joint::{Frame, numbers_of}
+use std::math::{PI, TAU}
+use std::quat::Quat
+
+const DEG: f32 = PI / 180.0
+
+/// Segment-index wiring and rest geometry of an articulated biped so `biped_step` and
+/// `audit_biped_gait` work on any humanoid-topology `Body<S>`.
+pub struct BipedSpec: Copy + Eq {
+    pub pelvis: u32,
+    pub lumbar_low: u32,
+    pub lumbar_high: u32,
+    pub thorax_low: u32,
+    pub thorax_high: u32,
+    pub neck: u32,
+    pub head: u32,
+    pub thigh_l: u32,
+    pub shank_l: u32,
+    pub foot_l: u32,
+    pub toes_l: u32,
+    pub thigh_r: u32,
+    pub shank_r: u32,
+    pub foot_r: u32,
+    pub toes_r: u32,
+    pub clav_l: u32,
+    pub scap_l: u32,
+    pub uarm_l: u32,
+    pub farm_l: u32,
+    pub hand_l: u32,
+    pub clav_r: u32,
+    pub scap_r: u32,
+    pub uarm_r: u32,
+    pub farm_r: u32,
+    pub hand_r: u32,
+    /// Standing rest hip height above floor (m).
+    pub hip_y: f32,
+    /// Standing rest ankle height above floor (m).
+    pub ankle_y: f32,
+    /// Horizontal distance from ankle joint to ball of foot (`toe_joint`, m).
+    pub foot_ball_fwd: f32,
+    /// Standing rest toe-joint height above floor (m).
+    pub foot_ball_y: f32,
+    /// Standing lateral half-width of hips/feet (m, positive left `+x`).
+    pub stance_half_x: f32,
+    /// First segment index of the left finger chain (or `0xffffffff` if unmodeled).
+    pub fingers_l_start: u32,
+    /// First segment index of the right finger chain (or `0xffffffff` if unmodeled).
+    pub fingers_r_start: u32,
+    /// Number of finger segments per hand (typically 15 for 5x3 phalanges, or 0).
+    pub finger_count: u32,
+}
+
+/// Output of one solved biomechanical locomotion instant.
+pub struct GaitFrame<const D: u32>: Copy {
+    pub pose: Pose<D>,
+    /// Forward travel distance along `+z` at time `t` (m).
+    pub travel_z: f32,
+    /// Stride phase in `[0, 1)`.
+    pub phase: f32,
+    /// Whether left foot is currently planted in stance.
+    pub left_stance: bool,
+    /// Whether right foot is currently planted in stance.
+    pub right_stance: bool,
+    /// True aerial flight (both feet off the floor).
+    pub in_flight: bool,
+    /// Active SLIP parameters for diagnostics.
+    pub slip: SlipParams,
+}
+
+/// Smooth C^1 cubic Hermite interpolation from `(y0, m0)` to `(y1, m1)` over `t in [0, 1]`.
+fn hermite(y0: f32, m0: f32, y1: f32, m1: f32, t: f32) -> f32 {
+    let u = clamp(t, 0.0, 1.0)
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h10 = u3 - 2.0 * u2 + u
+    let h01 = -2.0 * u3 + 3.0 * u2
+    let h11 = u3 - u2
+    h00 * y0 + h10 * m0 + h01 * y1 + h11 * m1
+}
+
+/// Smoothstep in `[0, 1]`.
+fn sstep(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes the world-space ankle target, foot pitch angle (rad; `+` dorsiflexed / toes up,
+/// `-` plantarflexed / heel up), toe extension angle (rad; `+` toes bent up against floor), and
+/// stance flag for one leg at single-leg cycle phase `u in [0, 1)` (`0` = touch-down, `duty` = toe-off).
+/// All positions are returned in the body's forward-moving treadmill frame (pelvis at `z = 0`).
+fn foot_trajectory(
+    spec: BipedSpec,
+    sp: SlipParams,
+    state: MindBody,
+    u: f32,
+    side_sign: f32,
+) -> (vec3, f32, f32, bool) {
+    let v = max(state.speed, 0.0)
+    let f = clamp(state.fatigue, 0.0, 1.0)
+    let c = clamp(state.composure, -1.0, 1.0)
+    let b = sp.run_blend
+    // Narrower foot track when running (near-collinear midline track reduces lateral CoM wobble);
+    // wider stable base when walking or in guarded combat stance.
+    let base_x = spec.stance_half_x * (1.0 - 0.34 * b) +
+        max(-c, 0.0) * 0.025 +
+        0.012 * f
+    let fx = base_x * side_sign
+    // Idle stand (zero speed).
+    if v < 0.05 {
+        return (vec3(fx, spec.ankle_y, 0.0), 0.0, 0.0, true)
+    }
+    let duty = sp.duty
+    let t_c = duty * sp.stride_period
+    let t_sw = (1.0 - duty) * sp.stride_period
+    let d_c = v * t_c
+    // Foot-strike horizontal lead ahead of CoM: real runners strike ~48% of contact sweep ahead of
+    // hip so push-off finishes cleanly inside hip extension ROM with zero overstretch!
+    let td_frac = 0.56 - 0.06 * b - 0.02 * clamp(state.urgency, 0.0, 1.0)
+    let z_ball_td = d_c * td_frac + spec.foot_ball_fwd * 0.55
+    let z_ball_to = z_ball_td - d_c
+    // Foot-strike pitch (rad): heel-strike when walking (+12 deg), midfoot when running (+2 deg),
+    // slight forefoot strike when sprinting (-3 deg).
+    let td_pitch = (12.0 * (1.0 - b) + (4.0 - 1.1 * min(v, 6.5)) * b) * DEG
+    // Explosive Achilles toe-off pitch (heel lifts while ball stays pinned to ground):
+    let to_pitch = -(24.0 + 22.0 * b - 8.0 * f + 4.0 * clamp(state.urgency, 0.0, 1.0)) * DEG
+    let l_ball = spec.foot_ball_fwd
+    let y_ball_floor = spec.foot_ball_y
+    if u < duty {
+        // ---- STANCE PHASE: ball-of-foot / sole locked to world ground (ZERO foot slip!) ----
+        let s = u / max(duty, 1.0e-4)
+        // Exact constant world-ground horizontal travel relative to moving pelvis:
+        let z_ball = z_ball_td - s * d_c
+        // Three rockers:
+        // 1) 0.00 -> 0.16: impact settle from `td_pitch` to flat sole (`0.0`).
+        // 2) 0.16 -> 0.62: full flat-foot weight-bearing mid-stance (Achilles tendon loading).
+        // 3) 0.62 -> 1.00: heel peels off ground pivoting cleanly around `z_ball` on the floor!
+        var pitch = 0.0
+        var toe_ext = 0.0
+        if s < 0.16 {
+            let k = sstep(s / 0.16)
+            pitch = td_pitch * (1.0 - k)
+        } else if s > 0.62 {
+            let k = sstep((s - 0.62) / 0.38)
+            pitch = to_pitch * k
+            // Toes stay flush against the floor as the heel rises!
+            toe_ext = clamp(-pitch * 0.85, 0.0, 48.0 * DEG)
+        }
+        // Derive exact ankle position from pinned ball-of-foot (y_ball_floor, z_ball) and `pitch`:
+        let dy0 = spec.ankle_y - y_ball_floor
+        let cp = cos(-pitch)
+        let sp_a = sin(-pitch)
+        let an_z = z_ball - l_ball * cp + dy0 * sp_a
+        // When dorsiflexed at heel strike (`pitch > 0`), lift ankle so heel clears y = 0 cleanly.
+        let an_y = max(y_ball_floor + dy0 * cp + l_ball * sp_a, spec.ankle_y + max(sin(pitch), 0.0) * 0.03)
+        return (vec3(fx, an_y, an_z), pitch, toe_ext, true)
+    }
+    // ---- SWING PHASE: energy-minimizing high-knee heel recovery + active pawback ----
+    let w = (u - duty) / max(1.0 - duty, 1.0e-4)
+    // Exact ankle boundary conditions at toe-off (`w=0`) and next touch-down (`w=1`) for C^1 motion:
+    let dy0 = spec.ankle_y - y_ball_floor
+    let cp0 = cos(-to_pitch)
+    let sp0 = sin(-to_pitch)
+    let z_to = z_ball_to - l_ball * cp0 + dy0 * sp0
+    let y_to = y_ball_floor + dy0 * cp0 + l_ball * sp0
+    let cp1 = cos(-td_pitch)
+    let sp1 = sin(-td_pitch)
+    let z_td = z_ball_td - l_ball * cp1 + dy0 * sp1
+    let y_td = max(y_ball_floor + dy0 * cp1 + l_ball * sp1, spec.ankle_y)
+    // C^1 Hermite horizontal curve with exact `-v * t_sw` slopes at toe-off and touch-down:
+    // Automatically creates follow-through behind at `w ≈ 0.10` AND athletic pawback before strike!
+    let m_sw = -v * t_sw * (0.78 + 0.16 * b)
+    let z_sw = hermite(z_to, m_sw, z_td, m_sw, w)
+    // Energy-minimizing heel-fold vertical arch:
+    // Walking lifts ~85 mm; athletic running kicks heel high (~340..440 mm) to halve hip inertia!
+    // Fatigue reduces swing clearance noticeably (heavier, lower-shuffling legs).
+    let peak_lift = (0.085 * (1.0 - b) + (0.22 + 0.048 * min(v, 6.5)) * b) *
+        (1.0 - 0.34 * f) *
+        (1.0 + 0.08 * c)
+    // Asymmetric bell peaking early-mid swing (`w ≈ 0.34` during heel-to-glute fold) and descending
+    // cleanly into pawback touch-down:
+    let base_y = y_to + (y_td - y_to) * sstep(w)
+    let s_arch = sin(PI * pow(clamp(w, 0.0, 1.0), 0.78))
+    let y_sw = base_y + peak_lift * s_arch * s_arch
+    // Swing foot pitch: stays relaxed/plantarflexed during heel fold, then dorsiflexes cleanly
+    // into touch-down preparation (never drags toes on the ground!).
+    let mid_pitch = -(22.0 * b + 6.0 * (1.0 - b)) * DEG
+    let pitch_sw = if w < 0.45 {
+        let k = sstep(w / 0.45)
+        to_pitch + (mid_pitch - to_pitch) * k
+    } else {
+        let k = sstep((w - 0.45) / 0.55)
+        mid_pitch + (td_pitch - mid_pitch) * k
+    }
+    (vec3(fx, y_sw, z_sw), pitch_sw, 0.0, false)
+}
+
+/// Evaluates one complete biomechanical locomotion pose for `body` at time `t` (s) under `state`.
+/// If `treadmill` is true, the root stays centered at `z = 0` (for studio cameras); if false, the
+/// root advances in world space by `state.speed * t` along `+z` (so stance feet stay frozen on the floor!).
+pub fn biped_step<const S: u32, const D: u32>(
+    body: Body<S>,
+    bm: BodyMass<S>,
+    spec: BipedSpec,
+    t: f32,
+    state: MindBody,
+    treadmill: bool = false,
+) -> GaitFrame<D> {
+    let leg_len = max(spec.hip_y - spec.ankle_y, 0.3)
+    let sp = slip_params(leg_len: leg_len, mass_kg: bm.total_mass, state: state)
+    let phase_raw = if sp.stride_freq > 1.0e-4 { t * sp.stride_freq } else { 0.0 }
+    let phase = phase_raw - floor(phase_raw)
+    let travel_z = max(state.speed, 0.0) * t
+    let world_z = if treadmill { 0.0 } else { travel_z }
+    let slip = slip_sample(sp, phase)
+    let v = max(state.speed, 0.0)
+    let f = clamp(state.fatigue, 0.0, 1.0)
+    let c = clamp(state.composure, -1.0, 1.0)
+    let u = clamp(state.urgency, 0.0, 1.0)
+    let b = sp.run_blend
+    let move_gate = clamp(v / 0.8, 0.0, 1.0)
+
+    var pose: Pose<D> = body.rest()
+
+    // ---- 1. PELVIS DYNAMICS (SLIP vertical bounce, lateral balance, Trendelenburg roll, yaw) ----
+    // Phase conventions:
+    //   Left stance centered near `phase = duty * 0.5` (~0.16); Right stance near `0.5 + duty * 0.5` (~0.66).
+    let p_rad = TAU * phase
+    // Weight shifts gently toward the active stance leg (`+x` = left, `-x` = right).
+    let sway_amp = (0.022 * (1.0 - 0.45 * b) + 0.008 * f) * move_gate
+    let pelvis_x = sway_amp * sin(p_rad)
+    let pelvis_y = spec.hip_y + slip.pelvis_dy
+    // Pelvis pitch (anterior tilt): leans forward with speed & urgency to align GRF through CoM!
+    let lean_speed = (2.5 + 2.2 * min(v, 6.5)) * DEG * move_gate
+    let lean_psych = (3.5 * u + 3.0 * f - 2.0 * c + max(-c, 0.0) * 3.0) * DEG
+    let pelvis_pitch = lean_speed * 0.55 + lean_psych * 0.35 + 1.8 * DEG * b * cos(2.0 * p_rad)
+    // Trendelenburg hip drop: during left stance (`sin(p_rad) > 0`), right unsupported hip dips
+    // down (`+z` roll tilts +x left side UP / -x right side DOWN).
+    let drop_amp = (4.8 * b + 3.2 * (1.0 - b) + 2.0 * f) * DEG * move_gate
+    // Centripetal banking roll when turning (`atan(v * turn_rate / g)`).
+    let bank_roll = atan2(v * state.turn_rate, GRAVITY) * 0.65
+    let pelvis_roll = drop_amp * sin(p_rad) + bank_roll
+    // Pelvic yaw: advances forward on the leading/striking leg side (`-y` twist brings +x left hip forward).
+    let pel_yaw_amp = (7.5 + 3.5 * b + 2.0 * c) * DEG * move_gate
+    let pelvis_yaw = -pel_yaw_amp * cos(p_rad - 0.45)
+    // Compose pelvis root frame (note: in rest frame +y up, +z ahead, +x left):
+    // +x pitch tilts +y forward toward +z; +z roll lifts +x left hip; +y yaw turns +z toward +x left.
+    let q_pel = Quat::axis_angle(vec3(0.0, 1.0, 0.0), pelvis_yaw)
+        .mul(Quat::axis_angle(vec3(0.0, 0.0, 1.0), pelvis_roll))
+        .mul(Quat::axis_angle(vec3(1.0, 0.0, 0.0), pelvis_pitch))
+    pose.root = Frame { q: q_pel, t: vec3(pelvis_x, pelvis_y, world_z) }
+
+    // ---- 2. EFFORT-WEIGHTED SPINE, ANGULAR MOMENTUM COUNTER-TWIST & GAZE CASCADE ----
+    // Remaining trunk forward lean beyond pelvis pitch:
+    let trunk_pitch = lean_speed * 0.48 + lean_psych * 0.65 + 1.5 * DEG * b * cos(2.0 * p_rad)
+    // Counter-roll keeps shoulder line nearly level despite pelvic Trendelenburg drop!
+    let trunk_roll = -pelvis_roll * 0.82 + bank_roll * 0.25
+    // Whole-body angular momentum cancellation: thorax counter-rotates strongly against pelvic yaw
+    // (scaled up with stride speed & leg inertia so net vertical angular momentum `L_y ≈ 0`!).
+    let leg_momentum_scale = 1.0 + 0.35 * b + 0.15 * c - 0.18 * f
+    let trunk_yaw = -pelvis_yaw * (1.85 * leg_momentum_scale)
+    // In `human_rig`, spine Ball joints have swing `(q.x = pitch_fwd, 0, q.y = side_roll)` and twist `q.z = yaw`!
+    // Wait: check `frame_turn(up, ahead)`: y = up, x = cross(y, ahead) = (+1, 0, 0) left, z = ahead!
+    // Positive rotation about +x tilts +y (up) toward +z (ahead) = FORWARD LEAN!
+    // Positive rotation about +z tilts +x toward +y (lifts left shoulder) = +roll!
+    // Positive rotation about +y turns +z toward +x (turns chest left) = +yaw!
+    solve_spine_and_gaze(
+        body,
+        mut pose,
+        l_low: spec.lumbar_low,
+        l_high: spec.lumbar_high,
+        t_low: spec.thorax_low,
+        t_high: spec.thorax_high,
+        neck: spec.neck,
+        head: spec.head,
+        trunk_rot: vec3(trunk_pitch, trunk_roll, trunk_yaw),
+        state: state,
+        pelvis_q: q_pel,
+    )
+
+    // ---- 3. EXACT PURE-IK LEGS WITH HARD STANCE FOOT-LOCK & BI-ARTICULAR ANKLE COUPLING ----
+    let u_l = phase
+    let u_r = phase + 0.5 - floor(phase + 0.5)
+    let (an_l_rel, pitch_l_raw, toe_l, st_l) = foot_trajectory(spec, sp, state, u_l, 1.0)
+    let (an_r_rel, pitch_r_raw, toe_r, st_r) = foot_trajectory(spec, sp, state, u_r, -1.0)
+    let an_l_w = an_l_rel + vec3(0.0, 0.0, world_z)
+    let an_r_w = an_r_rel + vec3(0.0, 0.0, world_z)
+    // Natural slight outward knee tracking (avoids valgus knock-knees under impact loading).
+    let knee_out = 0.08 + max(-c, 0.0) * 0.06
+    let pole_l = normalize(vec3(knee_out, 0.0, 1.0))
+    let pole_r = normalize(vec3(-knee_out, 0.0, 1.0))
+    // Soft tendon ceiling: `0.996` / `soft_zone = 0.008` prevents robotic hyperextended knee pop
+    // while keeping stance foot-lock exact to sub-millimeter precision!
+    solve_two_bone_ik(
+        body,
+        mut pose,
+        upper: spec.thigh_l,
+        lower: spec.shank_l,
+        end_seg: spec.foot_l,
+        target_world: an_l_w,
+        pole_dir_world: pole_l,
+        max_reach_frac: 0.996,
+        soft_zone: 0.008,
+    )
+    solve_two_bone_ik(
+        body,
+        mut pose,
+        upper: spec.thigh_r,
+        lower: spec.shank_r,
+        end_seg: spec.foot_r,
+        target_world: an_r_w,
+        pole_dir_world: pole_r,
+        max_reach_frac: 0.996,
+        soft_zone: 0.008,
+    )
+    // Orient feet in world space relative to the rig's exact flat-sole rest orientation!
+    // Pitching toes UP (`+pitch`) rotates about world `(-1, 0, 0)` (right); heel UP is `-pitch`.
+    let rest_pose: Pose<D> = body.rest()
+    let rest_at = body.places(rest_pose)
+    let foot_rest_l = rest_at[spec.foot_l].q
+    let foot_rest_r = rest_at[spec.foot_r].q
+    let kn_l = body.numbers(pose, spec.shank_l).x
+    let kn_r = body.numbers(pose, spec.shank_r).x
+    let pitch_l = if st_l {
+        pitch_l_raw
+    } else {
+        biarticular_ankle_pitch(pitch_l_raw, kn_l, 0.0, f)
+    }
+    let pitch_r = if st_r {
+        pitch_r_raw
+    } else {
+        biarticular_ankle_pitch(pitch_r_raw, kn_r, 0.0, f)
+    }
+    let turnout = 4.0 * DEG
+    let q_foot_l_w = Quat::axis_angle(vec3(0.0, 1.0, 0.0), -turnout)
+        .mul(Quat::axis_angle(vec3(-1.0, 0.0, 0.0), pitch_l))
+        .mul(foot_rest_l)
+    let q_foot_r_w = Quat::axis_angle(vec3(0.0, 1.0, 0.0), turnout)
+        .mul(Quat::axis_angle(vec3(-1.0, 0.0, 0.0), pitch_r))
+        .mul(foot_rest_r)
+    orient_segment_world(body, mut pose, spec.foot_l, q_foot_l_w)
+    orient_segment_world(body, mut pose, spec.foot_r, q_foot_r_w)
+    // Toe hinge stays flush with the floor during heel-rise push-off!
+    body.set_numbers(mut pose, spec.toes_l, body.segments[spec.toes_l].joint.clamped(vec3(toe_l, 0.0, 0.0)))
+    body.set_numbers(mut pose, spec.toes_r, body.segments[spec.toes_r].joint.clamped(vec3(toe_r, 0.0, 0.0)))
+
+    // ---- 4. ANGULAR-MOMENTUM CONTRALATERAL ARM PUMP + SCAPULOHUMERAL RHYTHM ----
+    // Measure actual solved thigh flexion angles directly so arm swing ALWAYS matches leg momentum!
+    // Calibrated to real ACCAD Male1/Male2 running kinematics: shoulder swings cleanly from ~-42 deg
+    // (back elbow behind ribs) to ~+36 deg (forward hand at chest/chin level — NEVER above forehead!).
+    let th_l_flex = body.numbers(pose, spec.thigh_l).x
+    let th_r_flex = body.numbers(pose, spec.thigh_r).x
+    let leg_diff = th_l_flex - th_r_flex // > 0 when Left leg is ahead of Right leg (~[-90..+90 deg])
+    // Contralateral arm drive scaled by speed, composure, urgency, and fatigue (tired arms hang looser):
+    let arm_gain = (0.30 + 0.16 * b + 0.07 * c + 0.05 * u) * (1.0 - 0.24 * f) * move_gate
+    let arm_base_fwd = (-2.0 - 2.0 * b + 9.0 * max(-c, 0.0) - 5.0 * f) * DEG * move_gate
+    // When Left leg is forward (`leg_diff > 0`), Right arm drives FORWARD and Left arm drives BACK!
+    let sh_l_flex = clamp(arm_base_fwd - leg_diff * arm_gain, -50.0 * DEG, 42.0 * DEG)
+    let sh_r_flex = clamp(arm_base_fwd + leg_diff * arm_gain, -50.0 * DEG, 42.0 * DEG)
+    // Subtle athletic midline convergence as hand drives up toward sternum (tucked tight to ribs!).
+    let inward_l = clamp(sh_l_flex * 0.26, -2.0 * DEG, 12.0 * DEG) + max(-c, 0.0) * 7.0 * DEG
+    let inward_r = clamp(sh_r_flex * 0.26, -2.0 * DEG, 12.0 * DEG) + max(-c, 0.0) * 7.0 * DEG
+    // Compact athletic elbow clearance (avoids chicken-wing flaring on back-swing while clearing hips).
+    let arm_clear = (3.5 + 2.5 * max(c, 0.0) + 1.5 * b) * DEG
+    // Energy-minimizing elbow flexion (ACCAD Male2: 76..106 deg — tighter on forward drive, opening
+    // ~16 deg on back-swing, looser & heavier when exhausted or walking!).
+    let elb_base = (16.0 * (1.0 - b) + (88.0 + 10.0 * u + 12.0 * max(-c, 0.0) - 24.0 * f) * b) * DEG
+    let elb_mod = (14.0 * b + 8.0 * (1.0 - b)) * DEG
+    let elb_l = elb_base + elb_mod * clamp(sh_l_flex / 0.65, -1.0, 1.0)
+    let elb_r = elb_base + elb_mod * clamp(sh_r_flex / 0.65, -1.0, 1.0)
+    let j_ual = body.segments[spec.uarm_l].joint
+    let j_uar = body.segments[spec.uarm_r].joint
+    body.set_numbers(
+        mut pose,
+        spec.uarm_l,
+        j_ual.clamped(vec3(sh_l_flex, arm_clear - inward_l * 0.45, -inward_l * 0.70)),
+    )
+    body.set_numbers(
+        mut pose,
+        spec.uarm_r,
+        j_uar.clamped(vec3(sh_r_flex, -(arm_clear - inward_r * 0.45), inward_r * 0.70)),
+    )
+    let j_fal = body.segments[spec.farm_l].joint
+    let j_far = body.segments[spec.farm_r].joint
+    // Rest forearm is already in neutral mid-pronation (thumbs forward/up when elbow flexes!),
+    // so apply only a gentle +6 deg inward pronation without twisting the wrist!
+    let pron = (4.0 + 4.0 * b) * DEG
+    body.set_numbers(mut pose, spec.farm_l, j_fal.clamped(vec3(elb_l, pron, 0.0)))
+    body.set_numbers(mut pose, spec.farm_r, j_far.clamped(vec3(elb_r, -pron, 0.0)))
+    // Scapulohumeral rhythm glides clavicles & scapulae organically with the swinging arms!
+    apply_scapulohumeral(body, mut pose, spec.clav_l, spec.scap_l, spec.uarm_l, 1.0, state)
+    apply_scapulohumeral(body, mut pose, spec.clav_r, spec.scap_r, spec.uarm_r, -1.0, state)
+
+    // ---- 5. NATURAL ATHLETIC HAND / FINGER CURL (semi-relaxed sprinter's / caster's hand) ----
+    if spec.finger_count > 0 && spec.fingers_l_start != 0xffffffff {
+        let curl = (18.0 + 34.0 * b + 18.0 * u - 10.0 * f) * DEG
+        for i in 0..spec.finger_count {
+            let sl = spec.fingers_l_start + i
+            let sr = spec.fingers_r_start + i
+            let jl = body.segments[sl].joint
+            let jr = body.segments[sr].joint
+            // Thumb (first 3 segments) curls lightly; fingers curl naturally across MCP/PIP/DIP.
+            let c_amt = if i < 3 { curl * 0.40 } else { curl }
+            body.set_numbers(mut pose, sl, jl.clamped(vec3(c_amt, 0.0, 0.0)))
+            body.set_numbers(mut pose, sr, jr.clamped(vec3(c_amt, 0.0, 0.0)))
+        }
+    }
+
+    GaitFrame {
+        pose,
+        travel_z,
+        phase,
+        left_stance: st_l,
+        right_stance: st_r,
+        in_flight: !st_l && !st_r,
+        slip: sp,
+    }
+}
+
+// ---- INDEPENDENT QUANTITATIVE BIOMECHANICAL GAIT JUDGE ----------------------------------------
+
+/// Quantitative physical & biomechanical scorecard over one complete stride cycle.
+pub struct GaitAudit: Copy {
+    /// Worst horizontal foot displacement during stance (mm; target < 3.0 mm).
+    pub max_foot_slip_mm: f32,
+    /// Worst sole/ankle sink below floor plane `y = 0` (mm; target < 1.5 mm).
+    pub max_floor_penetration_mm: f32,
+    /// Fraction of frames in true aerial flight (both feet off the floor).
+    pub flight_ratio: f32,
+    /// Peak-to-peak vertical pelvis bounce (mm).
+    pub pelvis_excursion_mm: f32,
+    /// Peak swing-phase knee flexion (deg; energy-minimizing heel recovery).
+    pub peak_swing_knee_deg: f32,
+    /// Minimum stance knee flexion (deg; > 5 deg proves zero hyperextended knee pop).
+    pub min_stance_knee_deg: f32,
+    /// Peak-to-peak head yaw jitter while running straight ahead (deg; vestibulo-ocular stability).
+    pub head_yaw_jitter_deg: f32,
+    /// Ratio of net `|L_total| / |L_legs|` yaw angular momentum (< 0.65 proves genuine cancellation!).
+    pub yaw_momentum_residual: f32,
+    /// Worst joint range violation across all segments & frames (rad; must be 0.0).
+    pub worst_range_rad: f32,
+}
+
+/// Evaluates `biped_step` across `samples` evenly spaced frames of a full stride cycle in world
+/// space (`treadmill: false`) and measures foot slip, floor penetration, flight phase, knee
+/// mechanics, head stability, angular momentum cancellation, and joint range compliance.
+pub fn audit_biped_gait<const S: u32, const D: u32>(
+    body: Body<S>,
+    bm: BodyMass<S>,
+    spec: BipedSpec,
+    state: MindBody,
+    samples: u32 = 48,
+) -> GaitAudit {
+    let leg_len = max(spec.hip_y - spec.ankle_y, 0.3)
+    let sp = slip_params(leg_len: leg_len, mass_kg: bm.total_mass, state: state)
+    let dt = sp.stride_period / f32(max(samples, 8))
+
+    var max_slip = 0.0
+    var max_pen = 0.0
+    var flight_frames: u32 = 0
+    var py_min = 1.0e9
+    var py_max = -1.0e9
+    var peak_knee = 0.0
+    var min_st_knee = 1.0e9
+    var hy_min = 1.0e9
+    var hy_max = -1.0e9
+    var worst_rng = 0.0
+
+    var prev_st_l = false
+    var prev_st_r = false
+    var lock_l = vec3(0.0)
+    var lock_r = vec3(0.0)
+
+    var prev_at = [Frame::identity(); S]
+    var prev_com = vec3(0.0)
+    var sum_l_legs = 0.0
+    var sum_l_tot = 0.0
+
+    // Exact local ball-of-foot, heel-sole, and ball-sole points derived from the rig's rest pose:
+    let rest_pose: Pose<D> = body.rest()
+    let rest_at = body.places(rest_pose)
+    let ball_l_rest = rest_at[spec.toes_l].t
+    let ball_r_rest = rest_at[spec.toes_r].t
+    let an_l_rest = rest_at[spec.foot_l].t
+    let an_r_rest = rest_at[spec.foot_r].t
+    let ball_l_local = rest_at[spec.foot_l].inverse().apply(ball_l_rest)
+    let ball_r_local = rest_at[spec.foot_r].inverse().apply(ball_r_rest)
+    let sole_l_local = rest_at[spec.foot_l].inverse().apply(vec3(ball_l_rest.x, 0.002, ball_l_rest.z))
+    let sole_r_local = rest_at[spec.foot_r].inverse().apply(vec3(ball_r_rest.x, 0.002, ball_r_rest.z))
+    let heel_l_local = rest_at[spec.foot_l].inverse().apply(vec3(an_l_rest.x, 0.002, an_l_rest.z - 0.025))
+    let heel_r_local = rest_at[spec.foot_r].inverse().apply(vec3(an_r_rest.x, 0.002, an_r_rest.z - 0.025))
+
+    for i in 0..samples {
+        let t = f32(i) * dt
+        let gf: GaitFrame<D> = biped_step(body, bm, spec, t, state, treadmill: false)
+        let at = body.places(gf.pose)
+        let (com, _m) = body_com(bm, at)
+
+        py_min = min(py_min, gf.pose.root.t.y)
+        py_max = max(py_max, gf.pose.root.t.y)
+
+        // Joint range compliance across every segment!
+        for s in 1..S {
+            let j = body.segments[s].joint
+            if j.freedom() > 0 {
+                worst_rng = max(worst_rng, max(j.range(body.numbers(gf.pose, s)), 0.0))
+            }
+        }
+
+        // Knee flexion metrics:
+        let kn_l = body.numbers(gf.pose, spec.shank_l).x / DEG
+        let kn_r = body.numbers(gf.pose, spec.shank_r).x / DEG
+        peak_knee = max(peak_knee, max(kn_l, kn_r))
+        if gf.left_stance {
+            min_st_knee = min(min_st_knee, kn_l)
+        }
+        if gf.right_stance {
+            min_st_knee = min(min_st_knee, kn_r)
+        }
+
+        // Head yaw stability:
+        let head_fwd = at[spec.head].q.rotate(vec3(0.0, 0.0, 1.0))
+        let hy = atan2(head_fwd.x, head_fwd.z) / DEG
+        hy_min = min(hy_min, hy)
+        hy_max = max(hy_max, hy)
+
+        // Floor penetration & foot slip measured across BOTH heel and ball contact points!
+        let ball_l = at[spec.foot_l].apply(ball_l_local)
+        let ball_r = at[spec.foot_r].apply(ball_r_local)
+        let sole_l = at[spec.foot_l].apply(sole_l_local)
+        let sole_r = at[spec.foot_r].apply(sole_r_local)
+        let heel_l = at[spec.foot_l].apply(heel_l_local)
+        let heel_r = at[spec.foot_r].apply(heel_r_local)
+        let foot_l_y = min(sole_l.y, heel_l.y)
+        let foot_r_y = min(sole_r.y, heel_r.y)
+        max_pen = max(max_pen, max(-foot_l_y, 0.0))
+        max_pen = max(max_pen, max(-foot_r_y, 0.0))
+        if foot_l_y > 0.008 && foot_r_y > 0.008 {
+            flight_frames += 1
+        }
+        // Track ball-of-foot slip while the ball is weight-bearing (sole_y < 12 mm).
+        let ball_l_down = gf.left_stance && sole_l.y < 0.012
+        let ball_r_down = gf.right_stance && sole_r.y < 0.012
+        if ball_l_down {
+            if prev_st_l {
+                let d = vec2(ball_l.x - lock_l.x, ball_l.z - lock_l.z)
+                max_slip = max(max_slip, length(d))
+            } else {
+                lock_l = ball_l
+            }
+        }
+        if ball_r_down {
+            if prev_st_r {
+                let d = vec2(ball_r.x - lock_r.x, ball_r.z - lock_r.z)
+                max_slip = max(max_slip, length(d))
+            } else {
+                lock_r = ball_r
+            }
+        }
+        prev_st_l = ball_l_down
+        prev_st_r = ball_r_down
+
+        // Yaw angular momentum cancellation (compare leg chain vs whole body):
+        if i > 0 {
+            let com_vel = (com - prev_com) / dt
+            let l_leg_l = yaw_angular_momentum(bm, prev_at, at, dt, com, com_vel, spec.thigh_l, spec.toes_l + 1)
+            let l_leg_r = yaw_angular_momentum(bm, prev_at, at, dt, com, com_vel, spec.thigh_r, spec.toes_r + 1)
+            let l_tot = yaw_angular_momentum(bm, prev_at, at, dt, com, com_vel, 0, S)
+            sum_l_legs += abs(l_leg_l + l_leg_r)
+            sum_l_tot += abs(l_tot)
+        }
+        prev_at = at
+        prev_com = com
+    }
+
+    GaitAudit {
+        max_foot_slip_mm: max_slip * 1000.0,
+        max_floor_penetration_mm: max_pen * 1000.0,
+        flight_ratio: f32(flight_frames) / f32(max(samples, 1)),
+        pelvis_excursion_mm: (py_max - py_min) * 1000.0,
+        peak_swing_knee_deg: peak_knee,
+        min_stance_knee_deg: min_st_knee,
+        head_yaw_jitter_deg: hy_max - hy_min,
+        yaw_momentum_residual: if sum_l_legs > 1.0e-5 { sum_l_tot / sum_l_legs } else { 0.0 },
+        worst_range_rad: worst_rng,
+    }
+}
