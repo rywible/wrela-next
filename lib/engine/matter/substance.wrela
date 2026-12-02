@@ -10,6 +10,7 @@
 // `scatters` reduces identically to pure Lambertian `albedo / π` (bit-exact with matte references).
 
 use std::cmp::Eq
+use std::derive::filtered
 use std::field::Blend
 use std::hash::StateHash
 use matter::thermal::glow
@@ -352,6 +353,73 @@ impl Substance {
         brdf
     }
 
+    /// Footprint-scaled stochastic discrete microfacet glint reflectance (Yan et al., SIGGRAPH
+    /// 2014; Deliot & Belcour 2023) for crystalline dielectric finishes (quartz sand, fractured
+    /// silica: `ior >= 1.53`, `micro >= 0.25`, `roughness >= 0.40`, `metallic < 0.05`, `coat < 0.1`).
+    /// Blends two adjacent log2 spatial-grid octaves straddling pixel footprint `fp` so sparkles
+    /// remain temporally stable in motion and fade smoothly into the base GGX lobe at far range.
+    pub fn crystal_glint(self, p: vec3, n: vec3, from: vec3, to: vec3, fp: f32) -> vec3 {
+        if self.ior < 1.53 || self.micro < 0.25 || self.roughness < 0.40 || self.metallic > 0.05 || self.coat > 0.10 {
+            return vec3(0.0)
+        }
+        let ndl = dot(n, from)
+        let ndv = dot(n, to)
+        if ndl <= 1.0e-4 || ndv <= 1.0e-4 {
+            return vec3(0.0)
+        }
+        let h_raw = from + to
+        let hl2 = dot(h_raw, h_raw)
+        if hl2 <= 1.0e-10 {
+            return vec3(0.0)
+        }
+        let h = h_raw * (1.0 / sqrt(hl2))
+        let ndh = dot(n, h)
+        if ndh <= 0.15 {
+            return vec3(0.0)
+        }
+        let dist_fade = clamp(1.0 - (fp - 0.015) / 0.065, 0.0, 1.0)
+        if dist_fade <= 1.0e-4 {
+            return vec3(0.0)
+        }
+        let (tu, tv) = tangent_basis(n)
+        let hu = dot(h, tu)
+        let hv = dot(h, tv)
+        let log_s = max(log2(max(fp, 0.0012) / 0.0012), 0.0)
+        let lv0 = floor(log_s)
+        let frac = log_s - lv0
+        let cell0 = 0.0012 * exp2(lv0)
+        let cell1 = cell0 * 2.0
+        var glint: f32 = 0.0
+        for oi in 0..2 {
+            let cell = if oi == 0 { cell0 } else { cell1 }
+            let w_oct = if oi == 0 { 1.0 - frac } else { frac }
+            let q = floor(p / cell)
+            let ix = i32(q.x)
+            let iy = i32(q.y)
+            let iz = i32(q.z)
+            let r0 = micro_hash(ix, iy, iz)
+            let r1 = micro_hash(ix.wrapping_add(131), iy.wrapping_add(37), iz.wrapping_add(73))
+            let r2 = micro_hash(ix.wrapping_add(59), iy.wrapping_add(197), iz.wrapping_add(17))
+            let ang = r0 * 6.2831853
+            let rad = sqrt(r1) * 0.55 * self.roughness
+            let mu = cos(ang) * rad
+            let mv = sin(ang) * rad
+            let du = hu - mu
+            let dv = hv - mv
+            let d2 = du * du + dv * dv
+            // Sharp facet cone widened slightly at coarser octaves to preserve average energy.
+            let cone = 0.042 + 0.025 * clamp(lv0 * 0.25, 0.0, 1.0)
+            let peak = exp(-d2 / max(cone * cone, 1.0e-5))
+            // Keep only crisp upper-tail crystal facets (~35% cell occupancy) with normalized
+            // microfacet NDF density `1 / (pi * cone^2)` scaled by facet area share.
+            let occ = clamp((r2 - 0.65) * 4.0, 0.0, 1.0)
+            let ndf = 0.25 / max(PI * cone * cone, 1.0e-4)
+            glint += peak * occ * ndf * w_oct
+        }
+        let f = fresnel_schlick(self.f0(), max(dot(to, h), 0.0))
+        f * (glint * dist_fade * clamp(self.micro, 0.0, 1.0) / max(4.0 * ndl * ndv, 0.25))
+    }
+
     /// Diffuse component of `scatters` (including clearcoat Fresnel transmission attenuation),
     /// paired with `scatters_spec` for area-light Most Representative Point shading (Karis 2013).
     pub fn scatters_diff(self, n: vec3, from: vec3, to: vec3) -> vec3 {
@@ -670,4 +738,55 @@ fn no_substance_reflects_more_than_falls_on_it() {
     std::io::print(
         f"reflectance: the most any substance in range reflects is {worst} of what falls on it",
     )
+}
+
+@test
+fn crystal_glints_are_bounded_and_scale_smoothly() {
+    let quartz = Substance {
+        roughness: 0.72,
+        ior: 1.54,
+        subsurface: 0.12,
+        micro: 0.35,
+        ..lambert(vec3(0.76, 0.63, 0.42)),
+    }
+    let stone_sub = Substance { roughness: 0.82, ior: 1.50, micro: 0.55, ..lambert(vec3(0.32)) }
+    let n = vec3(0.0, 1.0, 0.0)
+    let from = normalize(vec3(0.3, 0.9, 0.2))
+    let to = normalize(vec3(-0.2, 0.92, -0.15))
+    // Non-crystalline stone emits zero glint.
+    assert(stone_sub.crystal_glint(vec3(0.1, 0.0, 0.2), n, from, to, 0.002) == vec3(0.0))
+    // Far footprint smoothly fades to zero.
+    assert(quartz.crystal_glint(vec3(0.1, 0.0, 0.2), n, from, to, 0.12) == vec3(0.0))
+    // Close crystalline sand produces finite non-negative glints bounded well below 1.0 mean albedo.
+    var sum = 0.0
+    var peaks: u32 = 0
+    for ix in 0..32 {
+        for iz in 0..32 {
+            let p = vec3(f32(ix) * 0.0013, 0.0, f32(iz) * 0.0013)
+            let g = quartz.crystal_glint(p, n, from, to, 0.0015)
+            assert(g.x >= 0.0 && g.y >= 0.0 && g.z >= 0.0 && g.x < 10.0)
+            sum += g.x
+            if g.x > 0.02 {
+                peaks += 1
+            }
+        }
+    }
+    let mean = sum / 1024.0
+    assert(peaks > 0 && mean < 0.08, f"glint peaks={peaks} mean={mean}")
+}
+
+@test
+fn filtered_substance_folds_bump_slope_variance_into_roughness() {
+    let f = |p: vec3| Substance {
+        roughness: 0.2,
+        bump: 0.002 * sin(p.x * 80.0) + 0.002 * cos(p.y * 80.0),
+        ior: 1.5,
+        ..lambert(vec3(0.4))
+    }
+    let pt = vec3(0.01, 0.02, 0.0)
+    let raw = f(pt)
+    let zero = filtered(f, pt, vec3(0.0))
+    assert(zero.roughness == raw.roughness && zero.bump == raw.bump, "zero footprint keeps roughness bit-exact")
+    let wide = filtered(f, pt, vec3(0.006, 0.006, 0.0))
+    assert(wide.roughness > 0.205 && wide.roughness < 0.6, f"toksvig widened roughness {wide.roughness}")
 }

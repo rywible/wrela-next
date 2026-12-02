@@ -827,6 +827,7 @@ fn med_sun_cast<O: Surface>(occ: O, ms: MedSun, sun_way: vec3, out: mut Texels<R
 /// the field directly otherwise.
 fn lit_surface<M: Field<Substance>>(
     w: Asked<M>,
+    v: View,
     d: vec3,
     at: vec4,
     p_raw: vec3,
@@ -874,7 +875,11 @@ fn lit_surface<M: Field<Substance>>(
             }
         }
     }
-    var s = w.made_of(pm)
+    let nd = max(abs(dot(d, n)), 0.15)
+    let dp_x = (v.right - d * (dot(v.right, n) / nd)) * fp
+    let dp_y = (v.up - d * (dot(v.up, n) / nd)) * fp
+    let width = sqrt(dp_x * dp_x + dp_y * dp_y)
+    var s = w.m.made_of_surface_filtered(pm, width)
     let h_bump = if has_bump { s.bump } else { 0.0 }
     var m_tilt = vec2(0.0)
     if s.micro > 0.01 {
@@ -933,10 +938,17 @@ fn lit<M: Field<Substance>, D: Medium>(
     var s = lambert(vec3(0.0))
     if has_bump {
         if at.w > 0.0 {
-            let (s0, hb, mt) = lit_surface(w, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, true)
-            s = s0
-            h_bump = hb
-            m_tilt = mt
+            if given && !two {
+                let bm = shade_n.load(x, y)
+                s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+                h_bump = bm.x
+                m_tilt = bm.yz
+            } else {
+                let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, true)
+                s = s0
+                h_bump = hb
+                m_tilt = mt
+            }
         }
         let dpx = dpdx(p_raw)
         let dpy = dpdy(p_raw)
@@ -973,9 +985,15 @@ fn lit<M: Field<Substance>, D: Medium>(
             }
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
-        let (s0, _, mt) = lit_surface(w, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, false)
-        s = s0
-        m_tilt = mt
+        if given && !two {
+            let bm = shade_n.load(x, y)
+            s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+            m_tilt = bm.yz
+        } else {
+            let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, false)
+            s = s0
+            m_tilt = mt
+        }
     }
     let n = at.xyz
     let p = p_raw
@@ -987,7 +1005,7 @@ fn lit<M: Field<Substance>, D: Medium>(
     var e = if s.transmission > 0.01 { vec3(0.0) } else { s.given_off() }
     let sun_w = max(dot(ns, star.way), 0.0) * vis.vis()
     if sun_w > 1.0e-5 {
-        e += s.scatters(ns, star.way, to) * (star.light * sun_w)
+        e += (s.scatters(ns, star.way, to) + s.crystal_glint(p, ns, star.way, to, fp)) * (star.light * sun_w)
     }
     if s.subsurface > 0.03 {
         // Approximate sun subsurface wrap and backlit glow (0.04 m nominal optical path when

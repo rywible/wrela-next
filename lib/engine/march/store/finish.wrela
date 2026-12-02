@@ -8,6 +8,7 @@ use march::store::cache::{KINDS, found_in}
 use matter::matter::Matter
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
+use std::derive::filtered
 use std::field::Field
 use std::gpu::{
     Atomics, ClipPosition, DrawArgs, FragCoord, GlobalId, InstanceIndex, LocalId, R16Float,
@@ -147,7 +148,14 @@ pub(package) fn finish_fs<M: Field<Substance>>(
             }
         }
     }
-    let s = m.made_of(q)
+    // Closed-form tangent-plane anisotropic 3D store-space pixel footprint (zero `dpdx`/`dpdy`
+    // silhouette spikes; zero smearing along the surface normal; capped at ~6.7x grazing).
+    let n_world = at.xyz
+    let nd = max(abs(dot(d, n_world)), 0.15)
+    let dp_x = pl.way_to_store((v.right - d * (dot(v.right, n_world) / nd)) * fp)
+    let dp_y = pl.way_to_store((v.up - d * (dot(v.up, n_world) / nd)) * fp)
+    let width = sqrt(dp_x * dp_x + dp_y * dp_y)
+    let s = filtered(|pt: vec3| m.made_of(pt), q, width)
     let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, pl.turn.rotate(micro_grad(q, s.micro, fp))) } else { vec2(0.0) }
     let r_filt = if s.micro > 0.01 {
         let m_var = micro_rough_var(s.micro, fp)
