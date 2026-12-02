@@ -222,8 +222,8 @@ def main(load_packed):
         dec.load_state_dict(state["dec"])
         opt.load_state_dict(state["opt"])
         step = state["step"]
-        gen.set_state(state["gen"].to(gen.device) if dev == "cuda" else state["gen"])
-        torch.set_rng_state(state["torch_rng"])
+        gen.set_state(state["gen"].to(gen.device) if dev == "cuda" else state["gen"].cpu())
+        torch.set_rng_state(state["torch_rng"].cpu())
         for nm, nn_ in [("n_state", n_state), ("n_step", n_step), ("n_goal", n_goal)]:
             nn_.mean, nn_.std = state[nm]["mean"].to(dev), state[nm]["std"].to(dev)
 
@@ -321,19 +321,22 @@ def main(load_packed):
             if a.physics > 0 or a.ground > 0:
                 all_nxt = torch.stack(nxt_g_list, 0).reshape(w * B, -1)
                 ends1 = feet_ends(all_nxt)
+                h_true_all = data.foot_h[torch.stack(true_idx_list, 0)]
                 if a.physics > 0:
                     with torch.no_grad():
                         all_cur = torch.stack(cur_list, 0).reshape(w * B, -1)
                         ends0 = feet_ends(all_cur)
-                    phys = physics_of(ends0, ends1, k)
+                    phys = physics_of(ends0, ends1, k, h_true=h_true_all.reshape(w * B, 2))
                 if a.ground > 0:
                     h_pred = foot_heights(ends1).reshape(w, B, 2)
-                    h_true = data.foot_h[torch.stack(true_idx_list, 0)]
                     if fed_back < 0.05:
-                        ground = ((h_pred - h_true) ** 2).sum(-1).mean()
+                        dh = h_pred - h_true_all
+                        ground = (dh ** 2 + 0.04 * dh.abs()).sum(-1).mean()
                     else:
-                        g0 = ((h_pred[0] - h_true[0]) ** 2).sum(-1).mean()
-                        g1 = ((h_pred[1:].min(-1).values - h_true[1:].min(-1).values) ** 2).mean()
+                        dh0 = h_pred[0] - h_true_all[0]
+                        dh1 = h_pred[1:].min(-1).values - h_true_all[1:].min(-1).values
+                        g0 = (dh0 ** 2 + 0.04 * dh0.abs()).sum(-1).mean()
+                        g1 = (dh1 ** 2 + 0.04 * dh1.abs()).mean()
                         ground = (g0 + (w - 1) * g1) / w
             if a.fk_weight > 0:
                 # Supervise root-relative heading-frame 3D keypoints on t=0 (covers every frame
@@ -393,19 +396,20 @@ def main(load_packed):
     # so training never recomputes static reference kinematics inside the gradient loop.
     with torch.no_grad():
         N_all = train.x.shape[0]
-        if a.ground > 0:
+        if a.ground > 0 or a.physics > 0:
             fh_chunks = [foot_heights(feet_ends(train.x[i:i + 8192])) for i in range(0, N_all, 8192)]
             train.foot_h = torch.cat(fh_chunks, 0)
         if a.fk_weight > 0:
             kp_chunks = [rel_keypoints(train.x[i:i + 8192]) for i in range(0, N_all, 8192)]
             train.kp = torch.cat(kp_chunks, 0)
 
-    def physics_of(ends0, ends1, k=1):
+    def physics_of(ends0, ends1, k=1, h_true=None):
         """What the judge would see wrong in the step from one frame's parts (`ends0`, each
         part's two ends) to the next's, on flat ground at y = 0, each over its target: each part's
-        depth under the ground (mm over 2), and the speed along the ground of each part's lowest
-        end while it is near the ground in both frames (mm/s over `slide_target`). Uses a detached
-        smooth contact gate so the network cannot hover its feet at 2.1 cm to dodge slide."""
+        depth under the ground (mm over 2), and the horizontal speed of the stance foot (mm/s over
+        `slide_target`). When `h_true` is provided, stance is gated by whether the real capture has
+        a foot on the ground (`h_true.min < 0.025`) applied to the predicted lowest foot REGARDLESS
+        of predicted height — mathematically preventing the float-to-dodge-slide exploit."""
         a0, b0 = ends0
         a1, b1 = ends1
         idx = torch.tensor(feet, device=dev)
@@ -413,9 +417,17 @@ def main(load_packed):
         low0 = torch.stack([a0[..., 1] - ra, b0[..., 1] - rb], -1)
         low1 = torch.stack([a1[..., 1] - ra, b1[..., 1] - rb], -1)
         pen = torch.relu(-low1).sum(-1).mean(-1) * 1000.0 / 2.0
-        h_max = torch.maximum(low0, low1)
-        near = torch.sigmoid((0.024 - h_max) / 0.006).detach()
         d = torch.stack([(a1 - a0)[..., [0, 2]].norm(dim=-1), (b1 - b0)[..., [0, 2]].norm(dim=-1)], -1)
+        if h_true is not None:
+            # Ground-truth stance indicator: active whenever capture has >=1 foot within 2.5 cm.
+            stance = (h_true.min(-1).values < 0.025).float()  # [N]
+            # Pick the predicted lowest foot (left or right) detached so floating cannot turn off slide!
+            h_pred = foot_heights(ends1).detach()  # [N, 2]
+            is_left = (h_pred[:, 0] <= h_pred[:, 1])[:, None]  # [N, 1]
+            part_mask = torch.where(is_left, side_left[None, :], ~side_left[None, :]).float()[..., None]  # [N, F, 1]
+            near = (stance[:, None, None] * part_mask).expand_as(d)
+        else:
+            near = ((low0 < 0.02) & (low1 < 0.02)).float()
         slide = (near * d).sum((-1, -2)) / near.sum((-1, -2)).clamp(min=1.0) * rate / k * 1000.0 / a.slide_target
         return (pen + slide).mean()
 
@@ -501,15 +513,16 @@ def main(load_packed):
         final[f"test_period_{k}"] = evaluate(test, k=k)
     print(f"evaluate at the end: {json.dumps(final)}", flush=True)
     # The decoder as the engine reads it: the inputs' normalisation (state, goal, the goals'
-    # flags, z) and the outputs' scale folded into the last layer.
-    lin = [m for m in dec if isinstance(m, torch.nn.Linear)]
+    # flags, z) and the outputs' scale folded into the last layer (on CPU for numpy encoding).
+    lin = [m.cpu() for m in dec if isinstance(m, torch.nn.Linear)]
     last = torch.nn.Linear(lin[-1].in_features, lin[-1].out_features)
+    n_sp_std, n_sp_mean = n_step.std.cpu(), n_step.mean.cpu()
     with torch.no_grad():
-        last.weight.copy_(lin[-1].weight * n_step.std[:, None])
-        last.bias.copy_(lin[-1].bias * n_step.std + n_step.mean)
+        last.weight.copy_(lin[-1].weight * n_sp_std[:, None])
+        last.bias.copy_(lin[-1].bias * n_sp_std + n_sp_mean)
     lin = lin[:-1] + [last]
-    mean = torch.cat([n_state.mean, n_goal.mean, torch.zeros(3 + a.z, device=dev)])
-    scale = torch.cat([1.0 / n_state.std, 1.0 / n_goal.std, torch.ones(3 + a.z, device=dev)])
+    mean = torch.cat([n_state.mean.cpu(), n_goal.mean.cpu(), torch.zeros(3 + a.z)])
+    scale = torch.cat([1.0 / n_state.std.cpu(), 1.0 / n_goal.std.cpu(), torch.ones(3 + a.z)])
     acts = ["elu"] * (len(lin) - 1) + ["none"]
     run.output("solver.wnet", wnet.encode(lin, acts, mean, scale, CLIP))
     record = {"inputs": {"state": ns, "goal": ng, "goal_flags": 2, "period_log2": 1, "z": a.z}, "outputs": nt,

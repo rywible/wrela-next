@@ -385,17 +385,33 @@ class Dodge:
         return torch.cat([in_heading(sim, self.spell - root) * act, in_heading(sim, self.velocity) * 0.1 * act,
                           (self.left.float() / sim.rate)[:, None] * act, act, away], -1)
 
+    def line_clearance(self):
+        """Perpendicular distance from the body's trunk/head capsules to the incoming spell's
+        flight line (gives dense gradient to step/lean out of the line of fire immediately)."""
+        sim = self.sim
+        pts = sim.xipos[:, self.aims]
+        v = self.velocity
+        v_hat = v / v.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        rel = pts - self.spell[:, None]
+        proj = (rel * v_hat[:, None]).sum(-1, keepdim=True)
+        perp = (rel - proj * v_hat[:, None]).norm(dim=-1)
+        return perp.min(-1).values - (SPELL_RADIUS + 0.16)
+
     def reward(self, hist_q, rate):
         sim = self.sim
         clear = self.clearance()
+        lclear = self.line_clearance()
         self.hit |= self.active & (clear < 0.0)
         away = (sim.xpos[:, 1] - self.home)[:, [0, 2]].norm(dim=-1)
-        near = torch.exp(-away * away)
-        r = torch.where(self.active, 0.5 * near + 0.5 * (clear.clamp(0.0, 0.3) / 0.3), 0.5 * near + 0.5)
-        r = torch.where(self.active & self.hit, torch.zeros_like(r), r)
+        near = torch.exp(-0.5 * away * away)
+        # Dense reward for getting trunk/head out of the spell's flight line (+0.75) while staying
+        # near home (+0.25); big +6 bonus on clean dodge and -5 penalty on getting hit.
+        evade = (lclear.clamp(-0.2, 0.35) + 0.2) / 0.55
+        r = torch.where(self.active, 0.25 * near + 0.75 * evade, 0.5 * near + 0.5)
+        r = torch.where(self.active & self.hit, torch.full_like(r, -5.0), r)
         # It has passed (three ticks after the one it was thrown to reach), or it hit.
         passed = self.active & ~self.hit & (self.left < -int(0.1 * sim.rate))
-        r = r + torch.where(passed, torch.full_like(r, 5.0), torch.zeros_like(r))
+        r = r + torch.where(passed, torch.full_like(r, 6.0), torch.zeros_like(r))
         ends = passed | (self.active & self.hit)
         if (ends & self.counted).any():
             self.outcomes.append((~self.hit[ends & self.counted]).float().cpu())

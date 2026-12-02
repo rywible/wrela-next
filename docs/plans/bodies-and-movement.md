@@ -464,8 +464,13 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-12-01 | `s3b` (T4): phase 4 unified 4-teacher DAgger student s3b (1024,512,256) with streaming filtered.bin compression + distillation checkpoints on sim-new5/refs60s.bin (4572 clips, 1024 worlds x 32 horizon), failed | 0.58 |
 | 2026-12-01 | `p6-hound-flat-v8` (T4): phase 6 step 5: muscle-driven 27-segment digitigrade hound with 240Hz per-substep Warp spinal stretch reflex (kp=2.0, kd=0.05, eliminates 727W->1.8W chatter) + high-Froude progress gradient, Froude 0..2.6, 2000 updates, stopped | 2.00 |
 | 2026-12-01 | `s3c` (T4): phase 4 unified 4-teacher DAgger student s3c (1024,512,256) with streaming filtered.bin compression + distillation checkpoints on sim-new5/refs60s.bin (4572 clips, 1024 worlds x 32 horizon), stopped | 1.41 |
-| 2026-12-01 | `human9-proto` (T4): human9-proto athletic solver v2 (speed/turn stratified + 3D FK + anti-cheat contact slide + heading goal + jerk + KL warmup, 16k steps on curated athletic 100style+accad), stopped | 0.05 |
+| 2026-12-01 | `human9-proto` (T4): human9-proto athletic solver v2 (batched 20x faster FK + speed/turn stratified + anti-cheat contact slide + heading goal + jerk + KL warmup, 16k steps on curated athletic 100style+accad), stopped | 0.47 |
 | 2026-12-01 | `s3-ppo` (L4): phase 4 PPO polish of unified human tracker s3c (88.0% train / 82.6% test) with critic warmup 30, tight std -2.2..-2.8, sole+accel+rate+range smoothness targeting >=95% gating and <50mm segment error, stopped | 1.27 |
+| 2026-12-01 | `s3-ppo2` (L4): phase 4 zero-shock PPO polish of unified human tracker s3c_init.pt on L4 (2048 worlds, lr 2e-5, kl 0.008, floor 3e-6, critic warmup 40) targeting >=95% gating and <50mm, stopped | 2.77 |
+| 2026-12-01 | `s3c-filter` (L4): phase 4 fast physics-filtered capture + contact forces (filtered.bin + filtered_extra.bin) from s3c_init.pt on L4 (53 GB RAM) while s3-ppo polishes, done | 1.59 |
+| 2026-12-01 | `amp-dodge-h1` (T4): phase 5 step 15 physics-filtered athletic combat human AMP dodge (193.6 MB refs_human_athletic_combat.bin: 2200 followed athletic+martial+dodge+karate+pushes clips, 2048 worlds on T4, activation-ms 30, read-last, rate 2.0, range 10.0), done | 1.52 |
+| 2026-12-01 | `human10` (T4): human10 physics-filtered pure athletic human runtime solver v2 (s3c-filter 136 followed clips, 6.5 Hz Butterworth, 7000 steps with 45% full closed-loop fed_back=1.0, speed/turn stratification, 3D FK, anti-cheat contact slide 250 mm/s, heading goal, jerk smoothness), failed | 1.63 |
+| 2026-12-01 | `amp-walk-h1` (L4): phase 5 step 14 physics-filtered pure athletic human AMP walk/run/sprint up to 3.0 m/s (41.9 MB refs_human_athletic_loco.bin, zero zombie/comedy clips, 4096 worlds, activation-ms 30, read-last, rate 2.0, range 10.0), done | 3.12 |
 
 #### A new machine
 
