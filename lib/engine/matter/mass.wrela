@@ -106,15 +106,27 @@ pub struct Grid: Copy + GpuData {
     pub n: vec3u,
 }
 
-/// The grid round `b`: cubes, `MOST` along its longest side.
+impl Grid {
+    /// Local reference origin (the grid's centre) so `f32` second moments do not suffer
+    /// catastrophic cancellation when a kind sits far from `(0, 0, 0)`.
+    pub fn origin(self) -> vec3 {
+        self.lo + 0.5 * vec3(self.n) * self.cell
+    }
+}
+
+/// The grid round `b`: cubes, `MOST` along its longest side (empty grid if `b` is empty).
 pub fn grid(b: Box3) -> Grid {
     let w = b.hi - b.lo
+    if w.x <= 0.0 || w.y <= 0.0 || w.z <= 0.0 {
+        return Grid { lo: vec3(0.0), cell: 1.0, n: vec3u(0) }
+    }
     let cell = max(max(w.x, max(w.y, w.z)) / f32(MOST), 1.0e-6)
     let n = vec3u(min(u32(ceil(w.x / cell)), MOST), min(u32(ceil(w.y / cell)), MOST), min(u32(ceil(w.z / cell)), MOST))
     Grid { lo: b.lo, cell, n: max(n, vec3u(1)) }
 }
 
-/// The sums of cell (`ix`, `iy`, `iz`) of grid `g` over `field` (`MOMENT_WORDS` of them).
+/// The sums of cell (`ix`, `iy`, `iz`) of grid `g` over `field` (`MOMENT_WORDS` of them),
+/// taken about `g.origin()`.
 pub fn cell<S: Physical>(field: S, g: Grid, ix: u32, iy: u32, iz: u32) -> [f32; 10] {
     var out = [0.0; 10]
     let p = g.lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * g.cell
@@ -122,16 +134,17 @@ pub fn cell<S: Physical>(field: S, g: Grid, ix: u32, iy: u32, iz: u32) -> [f32; 
     let fill = clamp(0.5 - d / g.cell, 0.0, 1.0)
     if fill > 0.0 {
         let dm = field.density_near(p) * fill * g.cell * g.cell * g.cell
+        let q = p - g.origin()
         out[0] = dm
-        out[1] = dm * p.x
-        out[2] = dm * p.y
-        out[3] = dm * p.z
-        out[4] = dm * p.x * p.x
-        out[5] = dm * p.y * p.y
-        out[6] = dm * p.z * p.z
-        out[7] = dm * p.x * p.y
-        out[8] = dm * p.x * p.z
-        out[9] = dm * p.y * p.z
+        out[1] = dm * q.x
+        out[2] = dm * q.y
+        out[3] = dm * q.z
+        out[4] = dm * q.x * q.x
+        out[5] = dm * q.y * q.y
+        out[6] = dm * q.z * q.z
+        out[7] = dm * q.x * q.y
+        out[8] = dm * q.x * q.z
+        out[9] = dm * q.y * q.z
     }
     out
 }
@@ -178,20 +191,21 @@ pub fn mass_added(g: Grid, zs: u32, slab: [u32], out: mut Atomics<u32>, id: Glob
     }
 }
 
-/// The inertial properties that sums `s` say (`MOMENT_WORDS` of them, summed over every column).
-pub fn inertial_of(s: [f64; 10]) -> Inertial {
+/// The inertial properties that sums `s` say (`MOMENT_WORDS` of them, summed over every column
+/// about `origin`).
+pub fn inertial_of_at(s: [f64; 10], origin: vec3) -> Inertial {
     let m = s[0]
     if !(m > 0.0) {
         return Inertial { mass: 0.0, centre: vec3(0.0), inertia: mat3(vec3(0.0), vec3(0.0), vec3(0.0)) }
     }
-    let c = vec3(f32(s[1] / m), f32(s[2] / m), f32(s[3] / m))
-    // The second moments about the centre: each less the mass times the centre's.
     let cx = s[1] / m
     let cy = s[2] / m
     let cz = s[3] / m
-    let xx = s[4] - m * cx * cx
-    let yy = s[5] - m * cy * cy
-    let zz = s[6] - m * cz * cz
+    let c = origin + vec3(f32(cx), f32(cy), f32(cz))
+    // The second moments about the centre: each less the mass times the centre's.
+    let xx = max(s[4] - m * cx * cx, f64(0.0))
+    let yy = max(s[5] - m * cy * cy, f64(0.0))
+    let zz = max(s[6] - m * cz * cz, f64(0.0))
     let xy = s[7] - m * cx * cy
     let xz = s[8] - m * cx * cz
     let yz = s[9] - m * cy * cz
@@ -206,10 +220,18 @@ pub fn inertial_of(s: [f64; 10]) -> Inertial {
     }
 }
 
+/// The inertial properties that sums `s` about the origin say.
+pub fn inertial_of(s: [f64; 10]) -> Inertial {
+    inertial_of_at(s, vec3(0.0))
+}
+
 /// `field`'s inertial properties, its box `b`, summed on the CPU: the reference the GPU's sums are held to,
 /// and its tests'.
 pub fn moments_of<S: Physical>(field: S, b: Box3) -> Inertial {
     let g = grid(b)
+    if g.n.x == 0 || g.n.y == 0 || g.n.z == 0 {
+        return inertial_of([0.0; 10])
+    }
     var sums: [f64; 10] = [0.0; 10]
     for iz in 0..g.n.z {
         for iy in 0..g.n.y {
@@ -221,7 +243,7 @@ pub fn moments_of<S: Physical>(field: S, b: Box3) -> Inertial {
             }
         }
     }
-    inertial_of(sums)
+    inertial_of_at(sums, g.origin())
 }
 
 @test

@@ -2776,17 +2776,18 @@ impl<'c, 'a> Fl<'c, 'a> {
                     }
                 });
                 if r.is_none() {
-                    let handle = matches!(
-                        self.cx.checked.program.lang_of_ty(pt),
-                        Some(Lang::Texture3dHandle | Lang::SamplerHandle)
-                    );
-                    let d = if handle {
+                    let lang = self.cx.checked.program.lang_of_ty(pt);
+                    let d = if matches!(lang, Some(Lang::Texture3dHandle | Lang::SamplerHandle)) {
+                        let (what, ty_name) = match lang {
+                            Some(Lang::SamplerHandle) => ("a sampler", "SamplerHandle"),
+                            _ => ("a texture", "Texture3dHandle"),
+                        };
                         Diagnostic::new(
                             codes::E0702,
                             a.span(),
-                            "GPU code reads a texture through a handle only as the shader received it",
+                            format!("GPU code uses {what} through a handle only as the shader received it"),
                         )
-                        .with_note("a `Texture3dHandle` read from a buffer or built in GPU code names no texture the shader binds")
+                        .with_note(format!("a `{ty_name}` read from a buffer or built in GPU code names no resource the shader binds"))
                         .with_help("pass the handle in the entry point's arguments, at any depth of a struct's fields")
                     } else {
                         Diagnostic::new(

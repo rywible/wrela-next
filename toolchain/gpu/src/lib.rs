@@ -411,6 +411,9 @@ pub struct LayoutEntry {
     /// The byte of the block of indices that holds its index in the device's table, where the
     /// table holds it.
     pub index_at: Option<u32>,
+    /// True for atomic-only diagnostic buffers (such as `Entry::DebugFlag`) that GPU passes never
+    /// read back within the same compute encoder, so they do not force intra-encoder barriers.
+    pub order_independent: bool,
 }
 
 /// What a bind group binds at one of its layout's bindings.

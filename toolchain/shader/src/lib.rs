@@ -91,7 +91,7 @@ pub fn emit_shader(
     let out = match target {
         wrela_abi::Target::Metal => {
             p.sizes = metal::buffer_sizes(m, p);
-            let out = if !checks.exact {
+            let out = if !checks.exact && ir::opt::can_narrow_f16(m) {
                 let mut narrowed = m.clone();
                 if ir::opt::narrow_f16(&mut narrowed) > 0 {
                     metal::write(&narrowed, p, checks)?

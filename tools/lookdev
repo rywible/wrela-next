@@ -2,16 +2,15 @@
 """Lookdev capture and before/after visual comparison tool (hero PNG stills + H.264 MP4 clips).
 
 Usage:
-    tools/lookdev --out DIR [--only parry,arena,hall,candle,staves,table,stack]
+    tools/lookdev --out DIR [--only parry,arena,arena_orbit,hall,book,candle,staves,table,tour]
                   [--size 1280x832|2560x1664] [--stills-only] [--clips-only]
                   [--compare BASE_DIR]
 
 Captures hero stills and hardware-encoded H.264 MP4 motion clips (via wrela-host --png --every 1
-and /opt/homebrew/bin/ffmpeg h264_videotoolbox). With --compare BASE_DIR, writes side-by-side
+and ffmpeg h264_videotoolbox). With --compare BASE_DIR, writes side-by-side
 before|after|8x-diff sheets and prints per-shot pixel diff stats.
 """
 
-import concurrent.futures
 import glob
 import os
 import shutil
@@ -23,86 +22,66 @@ import numpy as np
 from PIL import Image
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(TOOLS)
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
+sys.path.insert(0, TOOLS)
+from _scenes import prefetch_builds, sorted_frame_pngs
+
+FFMPEG = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
 
 # Each entry: build settings, still frames {name: frame}, optional clip (name, from_frame, to_frame, fps).
 SUITES = {
     "parry": {
         "set": {"SCENE": 16, "VIEW": 0},
-        "frames": 255,
         "stills": {"parry_strike": 68, "parry_glass": 86, "parry_shatter": 224},
         "clip": ("parry_clip.mp4", 48, 254, 60),
     },
     "arena": {
         "set": {"SCENE": 10, "VIEW": 0},
-        "frames": 110,
         "stills": {"arena_hero": 105},
         "clip": None,
     },
     "arena_orbit": {
         "set": {"SCENE": 10, "VIEW": 3},
-        "frames": 180,
         "stills": {},
         "clip": ("arena_orbit.mp4", 60, 179, 60),
     },
     "hall": {
         "set": {"SCENE": 13, "VIEW": 1},
-        "frames": 110,
         "stills": {"hall_carving": 105},
         "clip": None,
     },
     "book": {
         "set": {"SCENE": 13, "VIEW": 2},
-        "frames": 110,
         "stills": {"hall_book": 105},
         "clip": None,
     },
     "candle": {
         "set": {"SCENE": 14, "VIEW": 1},
-        "frames": 110,
         "stills": {"candle_night": 105},
         "clip": None,
     },
     "staves": {
         "set": {"SCENE": 19, "VIEW": 0},
-        "frames": 110,
         "stills": {"staves_creases": 105},
         "clip": None,
     },
     "table": {
         "set": {"SCENE": 13, "VIEW": 7},
-        "frames": 180,
         "stills": {},
         "clip": ("table_move.mp4", 60, 179, 60),
     },
     "tour": {
         "set": {"SCENE": 13, "VIEW": 3},
-        "frames": 300,
         "stills": {},
         "clip": ("hall_tour.mp4", 120, 299, 60),
     },
 }
 
 
-def build_suite(name, spec, build_root):
-    bdir = os.path.join(build_root, f"build_{name}")
-    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", bdir]
-    for k, v in spec["set"].items():
-        cmd += ["--set", f"{k}={v}"]
-    t0 = time.time()
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    dt = time.time() - t0
-    ok = p.returncode == 0 and not any(l.startswith("error") for l in p.stdout.splitlines())
-    return bdir, ok, dt, p.stdout
-
-
-def encode_mp4(frames_dir, prefix, out_mp4, fps):
-    pngs = sorted(glob.glob(os.path.join(frames_dir, f"{prefix}-*.png")))
+def encode_mp4(pngs, tmp_root, out_mp4, fps):
     if not pngs:
         return False, "no frames captured"
-    # Rename sequentially for clean ffmpeg image2 pattern
-    seq_dir = os.path.join(frames_dir, "seq")
+    # Link sequentially once for clean ffmpeg image2 pattern.
+    seq_dir = os.path.join(tmp_root, "seq")
     os.makedirs(seq_dir, exist_ok=True)
     for idx, src in enumerate(pngs):
         dst = os.path.join(seq_dir, f"f-{idx:05d}.png")
@@ -183,43 +162,86 @@ def main(argv):
             print(f"lookdev: unknown arg {a}", file=sys.stderr)
             return 2
 
+    unknown = [n for n in only if n not in SUITES]
+    if unknown:
+        print(f"lookdev: unknown suite(s) {', '.join(unknown)} (available: {', '.join(SUITES)})", file=sys.stderr)
+        return 2
+    if compare_dir and not os.path.isdir(compare_dir):
+        print(f"lookdev: --compare directory does not exist: {compare_dir}", file=sys.stderr)
+        return 2
+
+    # Filter suites before building so --stills-only / --clips-only never compile skipped scenes.
+    active = []
+    for name in only:
+        spec = SUITES[name]
+        want_clip = (not stills_only) and (spec["clip"] is not None)
+        want_stills = (not clips_only) and bool(spec["stills"])
+        if want_clip or want_stills:
+            active.append((name, want_clip, want_stills))
+
     os.makedirs(out_dir, exist_ok=True)
     build_root = os.path.join(os.path.expanduser("~"), ".wrela", "lookdev", "_builds")
     os.makedirs(build_root, exist_ok=True)
     t_all = time.time()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        futs = []
-        for idx, name in enumerate(only):
-            if idx == 0:
-                futs.append(pool.submit(build_suite, name, SUITES[name], build_root))
-        for idx, name in enumerate(only):
-            spec = SUITES[name]
-            bdir, ok, bdt, bout = futs[idx].result()
-            if idx + 1 < len(only):
-                nxt = only[idx + 1]
-                futs.append(pool.submit(build_suite, nxt, SUITES[nxt], build_root))
-            if not ok:
-                print(f"lookdev: {name}: BUILD FAILED ({bdt:.1f}s)\n{bout[-600:]}", file=sys.stderr)
+    jobs = [((name, want_clip, want_stills), os.path.join(build_root, f"build_{name}"), SUITES[name]["set"])
+            for name, want_clip, want_stills in active]
+    for (name, want_clip, want_stills), bdir, ok, _, bdt, bout in prefetch_builds(jobs):
+        if not ok:
+            print(f"lookdev: {name}: BUILD FAILED ({bdt:.1f}s)\n{bout[-600:]}", file=sys.stderr)
+            return 1
+        spec = SUITES[name]
+        if want_clip:
+            mp4_name, c_from, c_to, fps = spec["clip"]
+            f_min = min([c_from] + list(spec["stills"].values())) if want_stills else c_from
+            f_max = max([c_to] + list(spec["stills"].values())) if want_stills else c_to
+            tmp_frames = os.path.join(out_dir, f"_tmp_{name}")
+            shutil.rmtree(tmp_frames, ignore_errors=True)
+            os.makedirs(tmp_frames, exist_ok=True)
+            base_png = os.path.join(tmp_frames, "f.png")
+            cmd = [
+                os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
+                "--size", size, "--frames", str(f_max + 1),
+                "--png", base_png, "--every", "1", "--png-from", str(f_min),
+            ]
+            t0 = time.time()
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            rdt = time.time() - t0
+            if p.returncode != 0:
+                print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
                 return 1
-
-            want_clip = (not stills_only) and (spec["clip"] is not None)
-            want_stills = (not clips_only) and bool(spec["stills"])
-            if not want_clip and not want_stills:
-                continue
-
-            if want_clip:
-                mp4_name, c_from, c_to, fps = spec["clip"]
-                f_min = min([c_from] + list(spec["stills"].values())) if want_stills else c_from
-                f_max = max([c_to] + list(spec["stills"].values())) if want_stills else c_to
-                tmp_frames = os.path.join(out_dir, f"_tmp_{name}")
-                shutil.rmtree(tmp_frames, ignore_errors=True)
-                os.makedirs(tmp_frames, exist_ok=True)
-                base_png = os.path.join(tmp_frames, "f.png")
+            copied_stills = 0
+            if want_stills:
+                for sname, sframe in spec["stills"].items():
+                    src = os.path.join(tmp_frames, f"f-{sframe:04d}.png")
+                    if not os.path.isfile(src):
+                        print(f"lookdev: {name}: missing expected still frame {src}", file=sys.stderr)
+                        return 1
+                    shutil.copy2(src, os.path.join(out_dir, f"{sname}.png"))
+                    copied_stills += 1
+            clip_pngs = [
+                os.path.join(tmp_frames, f"f-{fr:04d}.png")
+                for fr in range(c_from, c_to + 1)
+                if os.path.isfile(os.path.join(tmp_frames, f"f-{fr:04d}.png"))
+            ]
+            if len(clip_pngs) != (c_to - c_from + 1):
+                print(f"lookdev: {name}: captured {len(clip_pngs)} of {c_to - c_from + 1} clip frames", file=sys.stderr)
+                return 1
+            mp4_path = os.path.join(out_dir, mp4_name)
+            ok_enc, enc_msg = encode_mp4(clip_pngs, tmp_frames, mp4_path, fps)
+            shutil.rmtree(tmp_frames, ignore_errors=True)
+            if not ok_enc:
+                print(f"lookdev: {name}: ffmpeg failed: {enc_msg}", file=sys.stderr)
+                return 1
+            print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {mp4_path} (+{copied_stills} stills)")
+        elif want_stills:
+            sframes = sorted(spec["stills"].items(), key=lambda kv: kv[1])
+            if len(sframes) == 1:
+                sname, sframe = sframes[0]
+                dst = os.path.join(out_dir, f"{sname}.png")
                 cmd = [
                     os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
-                    "--size", size, "--frames", str(f_max + 1),
-                    "--png", base_png, "--every", "1", "--png-from", str(f_min),
+                    "--size", size, "--frames", str(sframe + 1), "--png", dst,
                 ]
                 t0 = time.time()
                 p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -227,67 +249,34 @@ def main(argv):
                 if p.returncode != 0:
                     print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
                     return 1
-                if want_stills:
-                    for sname, sframe in spec["stills"].items():
-                        src = os.path.join(tmp_frames, f"f-{sframe:04d}.png")
-                        if os.path.isfile(src):
-                            shutil.copy2(src, os.path.join(out_dir, f"{sname}.png"))
-                mp4_path = os.path.join(out_dir, mp4_name)
-                # Filter clip range frames
-                clip_dir = os.path.join(tmp_frames, "clip")
-                os.makedirs(clip_dir, exist_ok=True)
-                for fr in range(c_from, c_to + 1):
-                    src = os.path.join(tmp_frames, f"f-{fr:04d}.png")
-                    if os.path.isfile(src):
-                        os.link(src, os.path.join(clip_dir, f"c-{fr:04d}.png"))
-                ok_enc, enc_msg = encode_mp4(clip_dir, "c", mp4_path, fps)
+                print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {dst}")
+            else:
+                f_min = sframes[0][1]
+                f_max = sframes[-1][1]
+                tmp_frames = os.path.join(out_dir, f"_tmp_{name}")
                 shutil.rmtree(tmp_frames, ignore_errors=True)
-                if not ok_enc:
-                    print(f"lookdev: {name}: ffmpeg failed: {enc_msg}", file=sys.stderr)
+                os.makedirs(tmp_frames, exist_ok=True)
+                cmd = [
+                    os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
+                    "--size", size, "--frames", str(f_max + 1),
+                    "--png", os.path.join(tmp_frames, "f.png"), "--every", "1", "--png-from", str(f_min),
+                ]
+                t0 = time.time()
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                rdt = time.time() - t0
+                if p.returncode != 0:
+                    print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
                     return 1
-                print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {mp4_path} (+{len(spec['stills'])} stills)")
-            elif want_stills:
-                # Single GPU run capturing the highest needed still frame (or --every if multiple)
-                sframes = sorted(spec["stills"].items(), key=lambda kv: kv[1])
-                if len(sframes) == 1:
-                    sname, sframe = sframes[0]
-                    dst = os.path.join(out_dir, f"{sname}.png")
-                    cmd = [
-                        os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
-                        "--size", size, "--frames", str(sframe + 1), "--png", dst,
-                    ]
-                    t0 = time.time()
-                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                    rdt = time.time() - t0
-                    if p.returncode != 0:
-                        print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
+                for sname, sframe in sframes:
+                    src = os.path.join(tmp_frames, f"f-{sframe:04d}.png")
+                    if not os.path.isfile(src):
+                        print(f"lookdev: {name}: missing expected still frame {src}", file=sys.stderr)
                         return 1
-                    print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {dst}")
-                else:
-                    f_min = sframes[0][1]
-                    f_max = sframes[-1][1]
-                    tmp_frames = os.path.join(out_dir, f"_tmp_{name}")
-                    shutil.rmtree(tmp_frames, ignore_errors=True)
-                    os.makedirs(tmp_frames, exist_ok=True)
-                    cmd = [
-                        os.path.join(TOOLS, "gpu"), "--timeout", "600", bdir,
-                        "--size", size, "--frames", str(f_max + 1),
-                        "--png", os.path.join(tmp_frames, "f.png"), "--every", "1", "--png-from", str(f_min),
-                    ]
-                    t0 = time.time()
-                    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                    rdt = time.time() - t0
-                    if p.returncode != 0:
-                        print(f"lookdev: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
-                        return 1
-                    for sname, sframe in sframes:
-                        src = os.path.join(tmp_frames, f"f-{sframe:04d}.png")
-                        if os.path.isfile(src):
-                            shutil.copy2(src, os.path.join(out_dir, f"{sname}.png"))
-                    shutil.rmtree(tmp_frames, ignore_errors=True)
-                    print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {len(sframes)} stills")
+                    shutil.copy2(src, os.path.join(out_dir, f"{sname}.png"))
+                shutil.rmtree(tmp_frames, ignore_errors=True)
+                print(f"lookdev: {name:<11} build={bdt:.1f}s run={rdt:.1f}s -> {len(sframes)} stills")
 
-    if compare_dir and os.path.isdir(compare_dir):
+    if compare_dir:
         cmp_dir = os.path.join(out_dir, "compare")
         os.makedirs(cmp_dir, exist_ok=True)
         for png in sorted(glob.glob(os.path.join(out_dir, "*.png"))):

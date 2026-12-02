@@ -265,6 +265,32 @@ pub fn env_brdf_approx(roughness: f32, ndv: f32) -> vec2 {
     vec2(-1.04, 1.04) * a004 + vec2(r.z, r.w)
 }
 
+/// Kulla-Conty 2017 multi-scatter GGX average reflectance and color factor `(e_avg, f_ms_col)`.
+fn ggx_ms_color(f0: vec3, a: f32) -> (f32, vec3) {
+    let inv_a = 1.0 / (1.0 + 0.45 * a)
+    let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
+    let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
+    let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
+    (e_avg, f_ms_col)
+}
+
+/// Reciprocal Kulla-Conty direct multi-scatter GGX lobe.
+fn ggx_ms_direct(f0: vec3, a: f32, ndv: f32, ndl: f32) -> vec3 {
+    let inv_a = 1.0 / (1.0 + 0.45 * a)
+    let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+    let el = clamp(1.0 - a * (0.30 - 0.10 * ndl) * inv_a, 0.5, 1.0)
+    let (e_avg, f_ms_col) = ggx_ms_color(f0, a)
+    f_ms_col * ((1.0 - ev) * (1.0 - el) * ONE_OVER_PI / max(1.0 - e_avg, 1.0e-4))
+}
+
+/// Kulla-Conty environment multi-scatter GGX energy compensation weight.
+fn ggx_ms_env(f0: vec3, a: f32, ndv: f32) -> vec3 {
+    let inv_a = 1.0 / (1.0 + 0.45 * a)
+    let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
+    let (_, f_ms_col) = ggx_ms_color(f0, a)
+    f_ms_col * (1.0 - ev)
+}
+
 impl Substance {
     /// Base reflectance `F0` and Fresnel active weight (`0.0` only for pure vacuum-matched matte).
     pub fn f0(self) -> vec3 {
@@ -302,13 +328,7 @@ impl Substance {
         // high-IOR dielectrics (negligible < 0.001 on ordinary low-F0 dielectrics).
         var spec = f * (ggx_d(ndh, a2) * ggx_v(max(ndl, 1.0e-4), ndv, a2))
         if self.metallic > 0.01 || self.ior > 1.8 {
-            let inv_a = 1.0 / (1.0 + 0.45 * a)
-            let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
-            let el = clamp(1.0 - a * (0.30 - 0.10 * max(ndl, 1.0e-4)) * inv_a, 0.5, 1.0)
-            let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
-            let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
-            let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
-            spec += f_ms_col * ((1.0 - ev) * (1.0 - el) * ONE_OVER_PI / max(1.0 - e_avg, 1.0e-4)) * sw
+            spec += ggx_ms_direct(f0, a, ndv, max(ndl, 1.0e-4)) * sw
         }
 
         let kd = (vec3(1.0) - f) *
@@ -359,7 +379,9 @@ impl Substance {
     }
 
     /// Specular + clearcoat component of `scatters` with Karis 2013 area-light angular roughness
-    /// widening `extra_alpha` (`rad / (2 * dist)`) and energy normalization `(a / a_p)^2`.
+    /// widening `extra_alpha` (`rad / (2 * dist)`). `ggx_d(ndh, a2_p)` is already normalized so a
+    /// mirror (`a -> 0`) reflecting a disc emitter of radiance `L` and irradiance `L * pi * r^2 / d^2`
+    /// reproduces `F * L` without double-attenuating by `a^2 / a_p^2`.
     pub fn scatters_spec(self, n: vec3, from: vec3, to: vec3, extra_alpha: f32) -> vec3 {
         let sw = self.spec_weight()
         if sw <= 1.0e-5 && self.coat <= 1.0e-5 {
@@ -376,20 +398,17 @@ impl Substance {
         let r = clamp(self.roughness, 0.04, 1.0)
         let a = r * r
         let ea = max(extra_alpha, 0.0)
+        // Half-vector solid angle Jacobian: an emitter subtending cone half-angle `2 * ea`
+        // maps to half-vector variance `ea^2 / (v · h)` (`dω_h / dω_l = 1 / (4 (v · h))`), so a
+        // mirror (`a -> 0`) reproduces `F * L` at every viewing angle without grazing blowup.
+        let ea2 = ea * ea / max(vdh, 0.05)
         let a2 = a * a
-        let a2_p = clamp(a2 + ea * ea, a2, 1.0)
-        let norm = a2 / max(a2_p, 1.0e-7)
+        let a2_p = clamp(a2 + ea2, a2, 1.0)
         let f0 = self.f0()
         let f = fresnel_schlick(f0, vdh) * sw
-        var spec = f * (ggx_d(ndh, a2_p) * norm * ggx_v(max(ndl, 1.0e-4), ndv, a2))
+        var spec = f * (ggx_d(ndh, a2_p) * ggx_v(max(ndl, 1.0e-4), ndv, a2))
         if self.metallic > 0.01 || self.ior > 1.8 {
-            let inv_a = 1.0 / (1.0 + 0.45 * a)
-            let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
-            let el = clamp(1.0 - a * (0.30 - 0.10 * max(ndl, 1.0e-4)) * inv_a, 0.5, 1.0)
-            let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
-            let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
-            let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
-            spec += f_ms_col * ((1.0 - ev) * (1.0 - el) * ONE_OVER_PI / max(1.0 - e_avg, 1.0e-4)) * sw
+            spec += ggx_ms_direct(f0, a, ndv, max(ndl, 1.0e-4)) * sw
         }
 
         if self.coat > 1.0e-4 {
@@ -398,12 +417,29 @@ impl Substance {
             let fc_in = fresnel_schlick(vec3(0.04), ndl).x * k
             let fc_out = fresnel_schlick(vec3(0.04), ndv).x * k
             let ca2 = 0.0016
-            let ca2_p = clamp(ca2 + ea * ea, ca2, 1.0)
-            let c_norm = ca2 / max(ca2_p, 1.0e-7)
-            let coat_spec = fc * ggx_d(ndh, ca2_p) * c_norm * ggx_v(max(ndl, 1.0e-4), ndv, ca2)
+            let ca2_p = clamp(ca2 + ea2, ca2, 1.0)
+            let coat_spec = fc * ggx_d(ndh, ca2_p) * ggx_v(max(ndl, 1.0e-4), ndv, ca2)
             spec = spec * ((1.0 - fc_in) * (1.0 - fc_out)) + vec3(coat_spec)
         }
         spec
+    }
+
+    /// Environment specular weight for base glossy reflections (matching `ambient` exactly, so
+    /// hybrid reflection passes subtract and replace the identical weight).
+    pub fn ambient_spec_weight(self, ndv_in: f32) -> vec3 {
+        let sw = self.spec_weight()
+        if sw <= 1.0e-5 {
+            return vec3(0.0)
+        }
+        let ndv = max(ndv_in, 1.0e-4)
+        let r = clamp(self.roughness, 0.04, 1.0)
+        let f0 = self.f0()
+        let e = env_brdf_approx(r, ndv)
+        var spec_env = (f0 * e.x + vec3(e.y)) * sw
+        if self.metallic > 0.01 || self.ior > 1.8 {
+            spec_env += ggx_ms_env(f0, r * r, ndv) * sw
+        }
+        spec_env
     }
 
     /// The light it sends toward `to` (unit) facing `n` of the light all round it, as the
@@ -423,17 +459,7 @@ impl Substance {
         let f0 = self.f0()
         let f = fresnel_schlick_rough(f0, ndv, r) * sw
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
-        let e = env_brdf_approx(r, ndv)
-        var spec_env = (f0 * e.x + vec3(e.y)) * sw
-        if self.metallic > 0.01 || self.ior > 1.8 {
-            let a = r * r
-            let inv_a = 1.0 / (1.0 + 0.45 * a)
-            let ev = clamp(1.0 - a * (0.30 - 0.10 * ndv) * inv_a, 0.5, 1.0)
-            let e_avg = clamp(1.0 - a * 0.233 * inv_a, 0.5, 1.0)
-            let f_avg = f0 + (vec3(1.0) - f0) * (1.0 / 21.0)
-            let f_ms_col = (f_avg * f_avg * e_avg) / max(vec3(1.0) - f_avg * (1.0 - e_avg), vec3(0.05))
-            spec_env += f_ms_col * ((1.0 - ev) * sw)
-        }
+        let spec_env = self.ambient_spec_weight(ndv)
         var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * spec_env
         if self.coat > 1.0e-4 {
             let fc = fresnel_schlick(vec3(0.04), ndv).x * clamp(self.coat, 0.0, 1.0)
@@ -457,7 +483,8 @@ impl Substance {
         let atten = exp(-max(thickness, 0.0) * sigma)
         // Energy-conserving wrap diffuse across the terminator + forward-peaked back-scatter lobe.
         let wrap = clamp((ndl_raw + 0.55) / 1.55, 0.0, 1.0)
-        let back = pow(clamp(dot(to, normalize(-from + n * 0.4)), 0.0, 1.0), 3.0)
+        let b_dot = clamp(dot(to, normalize(-from + n * 0.4)), 0.0, 1.0)
+        let back = b_dot * b_dot * b_dot
         // Deep saturated scatter tint (albedo^1.5 shifts wax/skin warmer as light penetrates).
         let tint = self.albedo * sqrt(max(self.albedo, vec3(0.02)))
         tint * light_rad * (sss * ONE_OVER_PI * atten * (max(wrap - ndl, 0.0) * 0.55 + back * 0.45))

@@ -1,0 +1,78 @@
+// Shared GPU math, clip-projection, G-buffer unpacking, and geometry helpers for the marcher
+// and store passes.
+
+use matter::substance::Substance
+use picture::eye::View
+use std::gpu::{ClipPosition, Rgba16Float, Texture}
+
+/// Reversed-Z near plane distance (m): depth writes `NEAR / z`, with 1 at `NEAR` and 0 at infinity.
+pub(package) const NEAR: f32 = 0.001
+
+/// A unit box's 12 triangles (outward, counter-clockwise), encoded as corner indices
+/// `k = x | (y << 1) | (z << 2)`, two triangles per face in order: -Z, +Z, -X, +X, -Y, +Y.
+pub(package) const BOX_CORNERS: [u32; 36] = [
+    0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6,
+    7, 2, 7, 3,
+]
+
+/// Projects a world-space point into reversed-Z clip space for `v` (depth `NEAR / z`, no far plane).
+pub(package) fn clip_of(v: View, wp: vec3) -> ClipPosition {
+    let rel = wp - v.at
+    let x = dot(rel, v.right)
+    let y = dot(rel, v.up)
+    let z = dot(rel, v.forward)
+    let aspect = v.size.y / max(v.size.x, 1.0)
+    let jx = 2.0 * v.jitter.x / max(v.size.x, 1.0)
+    let jy = 2.0 * v.jitter.y / max(v.size.y, 1.0)
+    ClipPosition { position: vec4(x * v.focal * aspect - z * jx, y * v.focal + z * jy, NEAR, z) }
+}
+
+/// Component-wise reciprocal of a ray direction, avoiding division by zero on axis-aligned rays.
+pub(package) fn safe_inv(d: vec3) -> vec3 {
+    vec3(
+        1.0 / if abs(d.x) > 1.0e-9 { d.x } else if d.x < 0.0 { -1.0e-9 } else { 1.0e-9 },
+        1.0 / if abs(d.y) > 1.0e-9 { d.y } else if d.y < 0.0 { -1.0e-9 } else { 1.0e-9 },
+        1.0 / if abs(d.z) > 1.0e-9 { d.z } else if d.z < 0.0 { -1.0e-9 } else { 1.0e-9 },
+    )
+}
+
+/// Deterministic spatial Interleaved Gradient Noise (Jimenez 2014) in `[0, 1)`.
+pub(package) fn ign(p: vec2) -> f32 {
+    fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y))
+}
+
+/// Vertex `k` (`0..4`) of the regular tetrahedron used for 4-tap finite-difference SDF gradients.
+pub(package) fn tetra_corner(k: u32) -> vec3 {
+    vec3(
+        if k == 0 || k == 3 { 1.0 } else { -1.0 },
+        if k >= 2 { 1.0 } else { -1.0 },
+        if k == 1 || k == 3 { 1.0 } else { -1.0 },
+    )
+}
+
+/// Unpacks G-buffer substance channels at pixel `(x, y)`.
+pub(package) fn gbuffer_substance(
+    a: Texture<Rgba16Float>,
+    b: Texture<Rgba16Float>,
+    c: Texture<Rgba16Float>,
+    x: u32,
+    y: u32,
+) -> Substance {
+    let va = a.load(x, y)
+    let vb = b.load(x, y)
+    let vc = c.load(x, y)
+    Substance {
+        albedo: va.xyz,
+        roughness: va.w,
+        emits: vb.xyz,
+        metallic: vb.w,
+        ior: vc.x,
+        transmission: vc.y,
+        subsurface: vc.z,
+        coat: vc.w,
+        micro: 0.0,
+        bump: 0.0,
+        kelvin: 0.0,
+        emissivity: 0.0,
+    }
+}

@@ -808,7 +808,7 @@ pub fn verify_edits_soundness<M: Field<Substance> + StateHash>(
         None => {
             // No dirty region reported => edited field must match base everywhere.
             let b = base.bound()
-            let bx = Box3 { lo: b.centre - vec3(b.radius), hi: b.centre + vec3(b.radius) }
+            let bx = Box3 { lo: b.lo, hi: b.hi }
             for i in 0..samples {
                 let p = bx.sample(59, i)
                 assert(
@@ -878,7 +878,8 @@ fn channels_hold(
 fn substance_holds(c: Substance) -> bool {
     let point = |x: f32| Interval { lo: x, hi: x }
     let p3 = |v: vec3| Box3 { lo: v, hi: v }
-    c.kelvin >= 0.0 && c.kelvin < 1.0e6 && c.emissivity >= 0.0 && c.emissivity <= 1.0 && channels_hold(
+    c.kelvin >= 0.0 && c.kelvin < 1.0e6 && c.emissivity >= 0.0 && c.emissivity <= 1.0 &&
+        c.bump > -1.0e6 && c.bump < 1.0e6 && channels_hold(
         p3(c.albedo),
         point(c.roughness),
         p3(c.emits),
@@ -944,7 +945,11 @@ fn box_channels_ok<F: Field<Substance>>(f: F, b: Box3) -> bool {
         return false
     }
     let micro = affine(|q: vec3| f.channels(q).micro, b)
-    micro.lo >= -1.0e-4 && micro.hi <= 1.0 + 1.0e-4
+    if !(micro.lo >= -1.0e-4 && micro.hi <= 1.0 + 1.0e-4) {
+        return false
+    }
+    let bump = affine(|q: vec3| f.channels(q).bump, b)
+    bump.lo > -1.0e6 && bump.hi < 1.0e6
 }
 
 /// Proves `f`'s substance holds to `channels_hold`'s ranges over `b` where its surface can be
@@ -1103,7 +1108,7 @@ pub fn prove_field_facts<F: Field<Substance>>(f: F) -> FieldFacts {
     if !(b.radius > 0.0 && b.radius < 1.0e12) {
         return FieldFacts::unknown()
     }
-    let bx = Box3 { lo: b.centre - vec3(b.radius), hi: b.centre + vec3(b.radius) }
+    let bx = Box3 { lo: b.lo, hi: b.hi }
     let near = max(0.05 * b.radius, 0.02)
     let lip = prove_lip_zero_sample(f, bx, near)
     let trans = affine(|q: vec3| f.channels(q).transmission, bx)

@@ -3,7 +3,7 @@
 // Karis 2013 firefly-suppressing partial-block luma weights on the first downsample) followed by
 // `Look::tone` into linear display-toned colour.
 //
-// When `L::BLOOMS` is false, zero bloom textures are allocated and zero bloom passes are encoded.
+// When `L::BLOOMS` is false, zero bloom passes are encoded and bloom textures remain 1x1 placeholders.
 
 use picture::look::{Look, Seen}
 use picture::screen::{cover, luma}
@@ -27,7 +27,7 @@ fn soft_threshold(c: vec3, threshold: f32, knee: f32) -> vec3 {
 /// cannot blink into blocky bloom halos while preserving smooth energy.
 fn karis_avg(a: vec3, b: vec3, c: vec3, d: vec3) -> (vec3, f32) {
     let m = (a + b + c + d) * 0.25
-    let w = 1.0 / (1.0 + luma(max(m, vec3(0.0))))
+    let w = 1.0 / (1.0 + luma(m))
     (m, w)
 }
 
@@ -195,12 +195,15 @@ pub fn post() -> Post {
     }
 }
 
+/// Maximum base dimensions of the optical bloom pyramid: caps Retina/4K bloom at a fixed angular
+/// resolution (640x416) with zero step discontinuity across intermediate window widths.
+const BLOOM_MAX_W: u32 = 640
+const BLOOM_MAX_H: u32 = 416
+
 impl Post {
     fn ensure_bloom(mut self, w: u32, h: u32) {
-        // Start at quarter-res above 1600 px wide (640x416 for 2560x1664) so optical bloom covers
-        // the full screen glow radius at 4x fewer pixels and ~4x lower M4 cost.
-        let w0 = if w > 1600 { max(w / 4, 1) } else { max(w / 2, 1) }
-        let h0 = if w > 1600 { max(h / 4, 1) } else { max(h / 2, 1) }
+        let w0 = max(min(w / 2, BLOOM_MAX_W), 1)
+        let h0 = max(min(h / 2, BLOOM_MAX_H), 1)
         if self.bloom_w == w0 && self.bloom_h == h0 {
             return
         }
@@ -234,9 +237,8 @@ impl Post {
         let h = hdr.height()
         self.ensure_bloom(w, h)
         label("march_bloom")
-        let pre_step = if w > 1600 { 2.0 } else { 1.0 }
-        let inv_h = vec2(pre_step / f32(w), pre_step / f32(h))
         let inv0 = vec2(1.0 / f32(self.d0.width()), 1.0 / f32(self.d0.height()))
+        let inv_h = inv0 * 0.5
         let inv1 = vec2(1.0 / f32(self.d1.width()), 1.0 / f32(self.d1.height()))
         let inv2 = vec2(1.0 / f32(self.d2.width()), 1.0 / f32(self.d2.height()))
         let inv3 = vec2(1.0 / f32(self.d3.width()), 1.0 / f32(self.d3.height()))

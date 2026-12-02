@@ -1,0 +1,263 @@
+// Deferred per-pixel patterned finish pass (`Store::finished`): 16x16 screen tile classification,
+// indirect tile draw setup, temporal finish reuse, and zero-level-set surface pull.
+
+use march::baked::{LEVELS, NO_SLOT, PLACE_WORDS, TEX, brick_at, placing_of}
+use march::proof::{discard_proven, prove_another_kind}
+use march::store::boxes::brick_read
+use march::store::cache::{KINDS, found_in}
+use matter::matter::Matter
+use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
+use picture::eye::View
+use std::field::Field
+use std::gpu::{
+    Atomics, ClipPosition, DrawArgs, FragCoord, GlobalId, InstanceIndex, LocalId, R16Float,
+    R32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots, Targets4, Texture, Texture3d,
+    VertexIndex, WorkgroupId,
+}
+
+/// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
+/// or where it is alike everywhere in its box (its samples are its finish), its pixels keep its
+/// bricks' substances.
+pub(package) const FINISH_WORK_MOST: u32 = 32768
+
+/// What a pixel of kind `kind`'s surface is made of (`Store::finished`), its finish worked out as
+/// code at its point (`m`: the kind's own field in the store's space, `Matter::made_of`), its
+/// instance's (`which`) point of the surface the frame drew there (`place`, through `v`); a pixel
+/// of another kind's left as it is. Where the last frame's finishes stand (`reuse`), a pixel of an
+/// instance that has not moved since (`places`: the frame it last moved before this, `frame`) whose
+/// point the last frame saw (`last_place`, `last_which`, through `lv`) as the same instance's, no
+/// farther off than `FINISH_SAME` of its pixel (the same point: where the rays move through their
+/// pixels a frame at a time, each frame's point is its own, and the frames gather the finish over
+/// the pixel), keeps what it was made of then (`last_a` to
+/// `last_c`): a still thing's finish is its point's. (An eighth of the pixels, in tiles of 8 x
+/// 8, are worked out afresh each frame, in turn: what the store bakes reaches every pixel.)
+/// The baked distance in `atlas` at store-space point `q` from level `k` up (first present
+/// brick), or `1.0e30` if none is in the store.
+fn store_dist_at(
+    q: vec3,
+    k: u32,
+    origin: vec3,
+    fine: f32,
+    mask: u32,
+    ax: u32,
+    ay: u32,
+    dims: vec3,
+    kept: [u32],
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> f32 {
+    for step in 0..LEVELS {
+        let lv = k + step
+        if lv < LEVELS {
+            let c = brick_at(q, origin, fine, lv)
+            let sl = found_in(kept, mask, lv, c)
+            if sl != NO_SLOT {
+                return brick_read(sl, q, c, lv, origin, fine, ax, ay, dims, atlas, smp)
+            }
+        }
+    }
+    1.0e30
+}
+
+@fragment
+pub(package) fn finish_fs<M: Field<Substance>>(
+    pixel: FragCoord,
+    m: Matter<M>,
+    kind: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    places: [u32],
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_a: Texture<Rgba16Float>,
+    last_b: Texture<Rgba16Float>,
+    last_c: Texture<Rgba16Float>,
+    last_n: Texture<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    bias: f32,
+    mask: u32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    kept: [u32],
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+) -> Targets4<vec4, vec4, vec4, vec4> {
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let w = which.load(x, y)
+    let at = place.load(x, y)
+    let i = if w > 0 { w - 1 } else { 0 }
+    let pl = placing_of(places, i)
+    match prove_another_kind(w == 0 || at.w <= 0.0 || pl.kind != kind) {
+        Some(proof) => discard_proven(proof),
+        None => {},
+    }
+    let d = v.ray(pixel.position.xy)
+    let p = v.at + d * at.w
+    let fp = v.pixel() * at.w
+    // (An instance that moved since the last frame's finishes: its point then is not its point now.)
+    if reuse != 0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % FINISH_FRESH != 0 {
+        let lp = lv.pixel_of(p)
+        if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p - lv.at, lv.forward) > 0.0 {
+            let lx = u32(lp.x)
+            let ly = u32(lp.y)
+            let was = last_place.load(lx, ly)
+            if last_which.load(lx, ly) == w && was.w > 0.0 && length(lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w - p) < FINISH_SAME * fp {
+                return Targets4 {
+                    first: last_a.load(lx, ly),
+                    second: last_b.load(lx, ly),
+                    third: last_c.load(lx, ly),
+                    fourth: last_n.load(lx, ly),
+                }
+            }
+        }
+    }
+    // Pull a face hit from the half-pixel stop tolerance along the ray onto the baked zero level
+    // set (reading `atlas`, never invoking the field's distance code) before asking its finish:
+    // grazing surfaces otherwise shift across fine grain.
+    var q = pl.to_store(p)
+    let cos_in = -dot(d, at.xyz)
+    if cos_in > 0.15 {
+        let k = u32(clamp(floor(log2(max(fp, 1.0e-9) / fine) + bias), 0.0, f32(LEVELS - 1)))
+        let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
+        let f0 = store_dist_at(q, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+        if abs(f0) < 0.75 * fp {
+            let d_loc = pl.way_to_store(d)
+            let q1 = q + d_loc * clamp(f0 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+            let f1 = store_dist_at(q1, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+            if abs(f1) < abs(f0) {
+                q = q1
+                let q2 = q + d_loc * clamp(f1 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+                let f2 = store_dist_at(q2, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+                if abs(f2) < abs(f1) {
+                    q = q2
+                }
+            } else {
+                let qc = q + d_loc * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
+                let fc = store_dist_at(qc, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+                if abs(fc) < abs(f0) {
+                    q = qc
+                }
+            }
+        }
+    }
+    let s = m.made_of(q)
+    let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, pl.turn.rotate(micro_grad(q, s.micro, fp))) } else { vec2(0.0) }
+    let r_filt = if s.micro > 0.01 {
+        let m_var = micro_rough_var(s.micro, fp)
+        if m_var > 1.0e-5 { sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0)) } else { s.roughness }
+    } else {
+        s.roughness
+    }
+    Targets4 {
+        first: vec4(s.albedo, r_filt),
+        second: vec4(s.given_off(), s.metallic),
+        third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
+        fourth: vec4(s.bump, m_tilt.x, m_tilt.y, 0.0),
+    }
+}
+
+/// Tile size (pixels) for `finish_tiles` and `fin_tile_vs`.
+pub(package) const FIN_TILE: u32 = 16
+
+/// Classifies each 16x16 screen tile by which patterned kinds appear in it (`which` -> `places`),
+/// appending active tile coordinates into per-kind slices of `tiles`.
+@compute(8, 8)
+pub(package) fn finish_tiles(
+    which: Texture<R32Uint>,
+    places: [u32],
+    width: u32,
+    height: u32,
+    patterned: u32,
+    cap: u32,
+    mask_sh: mut SharedAtomics<1>,
+    counts: mut Atomics<u32>,
+    tiles: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        mask_sh.store(i: 0, value: 0)
+    }
+    mask_sh.barrier()
+    let bx = wid.x * FIN_TILE + lid.x * 2
+    let by = wid.y * FIN_TILE + lid.y * 2
+    var m: u32 = 0
+    for dy in 0..2 {
+        let y = by + dy
+        if y < height {
+            for dx in 0..2 {
+                let x = bx + dx
+                if x < width {
+                    let w = which.load(x, y)
+                    if w > 0 {
+                        let k = places[(w - 1) * PLACE_WORDS + 7]
+                        if k < KINDS {
+                            m = m | (1 << k)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hit = m & patterned
+    if hit != 0 {
+        let _ = mask_sh.or(i: 0, value: hit)
+    }
+    mask_sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        var bits = mask_sh.load(0)
+        let packed = wid.x | (wid.y << 16)
+        for _i in 0..KINDS {
+            if bits != 0 {
+                let k = bits.trailing_zeros()
+                bits = bits & (bits - 1)
+                let slot = counts.add(i: k, value: 1)
+                if slot < cap {
+                    tiles.store(i: k * cap + slot, value: packed)
+                }
+            }
+        }
+    }
+}
+
+/// Builds one indirect `DrawArgs` per kind from `finish_tiles` counts.
+@compute(32)
+pub(package) fn finish_args(counts: [u32], cap: u32, args: mut Slots<DrawArgs>, id: GlobalId) {
+    if id.x < KINDS {
+        args[id] = DrawArgs {
+            vertices: 6,
+            instances: min(counts[id.x], cap),
+            first_vertex: 0,
+            first_instance: 0,
+        }
+    }
+}
+
+/// Draws 16x16 screen quads for active tiles of kind `base / cap`.
+@vertex
+pub(package) fn fin_tile_vs(tiles: [u32], base: u32, inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -> ClipPosition {
+    let t = tiles[base + ii.index]
+    let side = f32(FIN_TILE)
+    let tx = f32(t & 65535) * side
+    let ty = f32(t >> 16) * side
+    let cx = if vi.index == 1 || vi.index == 2 || vi.index == 4 { side } else { 0.0 }
+    let cy = if vi.index == 2 || vi.index == 4 || vi.index == 5 { side } else { 0.0 }
+    let uv = vec2(tx + cx, ty + cy) * inv_size
+    ClipPosition { position: vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0) }
+}
+
+/// How near (in a pixel's footprint) the last frame's point is to a pixel's for its finish to be
+/// kept (`finish_fs`).
+const FINISH_SAME: f32 = 0.5
+
+/// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
+/// this many (`finish_fs`).
+const FINISH_FRESH: u32 = 8
+

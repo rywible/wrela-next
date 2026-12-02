@@ -39,11 +39,11 @@ pub fn atmosphere(
     let beta_m = 0.003996 * turb
     let solar = SOLAR * inten
     let horizon_vis = clamp((dir.y + 0.02) / 0.08, 0.0, 1.0)
-    let sun_light = solar * (transmittance(R0, max(dir.y, 0.0), beta_m) * horizon_vis)
-    let t_sun_g = transmittance(R0, max(dir.y, -0.05), beta_m)
+    let t_sun = transmittance(R0, max(dir.y, 0.0), beta_m)
+    let sun_light = solar * (t_sun * horizon_vis)
     let day_f = clamp(dir.y * 4.0 + 0.25, 0.02, 1.0)
     let ground_light = ground *
-        (solar * t_sun_g * max(dir.y, 0.0) * 0.22 +
+        (solar * t_sun * max(dir.y, 0.0) * 0.22 +
             vec3(0.08, 0.11, 0.17) * day_f * inten)
     Atmosphere {
         sun_dir: dir,
@@ -112,7 +112,8 @@ fn phase_rayleigh(cos_t: f32) -> f32 {
 fn phase_mie(cos_t: f32, g: f32) -> f32 {
     let g2 = g * g
     let num = 3.0 * (1.0 - g2) * (1.0 + cos_t * cos_t)
-    let den = 8.0 * PI * (2.0 + g2) * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1.0e-4), 1.5)
+    let base = max(1.0 + g2 - 2.0 * g * cos_t, 1.0e-4)
+    let den = 8.0 * PI * (2.0 + g2) * (base * sqrt(base))
     num / den
 }
 
@@ -153,11 +154,15 @@ impl Atmosphere {
             let dm = dens.y
             let doz = dens.z
 
+            let half_ds = 0.5 * ds
+            let mid_r = od_r + dr * half_ds
+            let mid_m = od_m + dm * half_ds
+            let mid_o = od_o + doz * half_ds
+
+            let t_view = exp(-(BETA_R * mid_r + vec3(beta_m * 1.11 * mid_m) + BETA_OZONE * mid_o))
             od_r += dr * ds
             od_m += dm * ds
             od_o += doz * ds
-
-            let t_view = exp(-(BETA_R * od_r + vec3(beta_m * 1.11 * od_m) + BETA_OZONE * od_o))
             let mu_s = clamp((R0 * sun_mu + tmid * cos_t) / max(ri, 1.0), -1.0, 1.0)
             let horizon_vis = clamp((mu_s + 0.06) / 0.12, 0.0, 1.0)
             let t_sun = transmittance(ri, max(mu_s, -0.02), beta_m) * horizon_vis
@@ -178,6 +183,9 @@ impl Sky for Atmosphere {
         let d = normalize(way)
         if d.y >= 0.0 {
             return self.scatter_sky(d)
+        }
+        if d.y <= -0.4 {
+            return self.ground_light
         }
         let hor = self.scatter_sky(normalize(vec3(d.x, 0.002, d.z)))
         mix(hor, self.ground_light, vec3(clamp(pow(-d.y * 2.5, 0.65), 0.0, 1.0)))

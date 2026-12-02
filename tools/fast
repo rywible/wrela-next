@@ -8,17 +8,17 @@ Overlaps CPU builds with GPU runs and prints median frame spans and pass times n
 tools/gate.json marks. Saves PNGs to --out (default ~/.wrela/fast).
 """
 
-import concurrent.futures
 import json
 import os
-import re
 import statistics
 import subprocess
 import sys
 import time
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(TOOLS)
+sys.path.insert(0, TOOLS)
+from _scenes import parse_passes_per_frame, parse_spans, prefetch_builds
+
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "fast")
 MARKS = os.path.join(TOOLS, "gate.json")
 
@@ -27,18 +27,6 @@ SCENES = {
     "arena": {"set": {"SCENE": 10, "VIEW": 0}, "frames": 90, "timed": (70, 89)},
     "hall":  {"set": {"SCENE": 13, "VIEW": 1}, "frames": 90, "timed": (70, 89)},
 }
-
-
-def build_scene(name, spec, out_dir):
-    bdir = os.path.join(out_dir, f"build_{name}")
-    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", bdir]
-    for k, v in spec["set"].items():
-        cmd += ["--set", f"{k}={v}"]
-    t0 = time.time()
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    dt = time.time() - t0
-    ok = p.returncode == 0 and not any(l.startswith("error") for l in p.stdout.splitlines())
-    return bdir, ok, dt, p.stdout
 
 
 def main(argv):
@@ -67,56 +55,46 @@ def main(argv):
         else:
             print(f"fast: unknown arg {a}", file=sys.stderr)
             return 2
+    unknown = [n for n in only if n not in SCENES]
+    if unknown:
+        print(f"fast: unknown scene(s) {', '.join(unknown)} (available: {', '.join(SCENES)})", file=sys.stderr)
+        return 2
     os.makedirs(out_dir, exist_ok=True)
     marks = {}
     try:
-        marks = json.load(open(MARKS))
-    except OSError:
+        with open(MARKS) as f:
+            marks = json.load(f)
+    except (OSError, ValueError):
         pass
     t_all = time.time()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        futs = []
-        for idx, name in enumerate(only):
-            spec = SCENES[name]
-            if idx == 0:
-                fut = pool.submit(build_scene, name, spec, out_dir)
-                futs.append((name, spec, fut))
-        for idx, name in enumerate(only):
-            spec = SCENES[name]
-            _, _, fut = futs[idx]
-            bdir, ok, bdt, bout = fut.result()
-            if idx + 1 < len(only):
-                nxt = only[idx + 1]
-                futs.append((nxt, SCENES[nxt], pool.submit(build_scene, nxt, SCENES[nxt], out_dir)))
-            if not ok:
-                print(f"fast: {name}: BUILD FAILED ({bdt:.1f}s)\n{bout[-600:]}", file=sys.stderr)
-                return 1
-            png = os.path.join(out_dir, f"{name}.png")
-            cmd = [
-                os.path.join(TOOLS, "gpu"), "--timeout", "300", bdir,
-                "--size", size, "--frames", str(spec["frames"]),
-                "--png", png, "--timestamps",
-            ]
-            if serial:
-                cmd.append("--serial")
-            t0 = time.time()
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            rdt = time.time() - t0
-            if p.returncode != 0:
-                print(f"fast: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
-                return 1
-            spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
-            f0, f1 = spec["timed"]
-            timed = [spans[f] for f in range(f0, f1 + 1) if f in spans]
-            med = statistics.median(timed) if timed else 0.0
-            passes = {}
-            for f, lbl, us in re.findall(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us", p.stdout, re.M):
-                fi = int(f)
-                if f0 <= fi <= f1:
-                    passes.setdefault(lbl, []).append(float(us) / 1000.0)
-            top = sorted(((statistics.median(v), k) for k, v in passes.items()), reverse=True)[:5]
-            top_s = ", ".join(f"{k}={v:.2f}ms" for v, k in top)
-            print(f"fast: {name:<6} build={bdt:.1f}s run={rdt:.1f}s span={med:.2f}ms  [{top_s}]  png={png}")
+    jobs = [(name, os.path.join(out_dir, f"build_{name}"), SCENES[name]["set"]) for name in only]
+    for name, bdir, ok, _, bdt, bout in prefetch_builds(jobs):
+        if not ok:
+            print(f"fast: {name}: BUILD FAILED ({bdt:.1f}s)\n{bout[-600:]}", file=sys.stderr)
+            return 1
+        spec = SCENES[name]
+        png = os.path.join(out_dir, f"{name}.png")
+        cmd = [
+            os.path.join(TOOLS, "gpu"), "--timeout", "300", bdir,
+            "--size", size, "--frames", str(spec["frames"]),
+            "--png", png, "--timestamps",
+        ]
+        if serial:
+            cmd.append("--serial")
+        t0 = time.time()
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        rdt = time.time() - t0
+        if p.returncode != 0:
+            print(f"fast: {name}: GPU FAILED ({rdt:.1f}s)\n{p.stdout[-600:]}", file=sys.stderr)
+            return 1
+        spans = parse_spans(p.stdout)
+        f0, f1 = spec["timed"]
+        timed = [spans[f] for f in range(f0, f1 + 1) if f in spans]
+        med = statistics.median(timed) if timed else 0.0
+        passes = parse_passes_per_frame(p.stdout, f0, f1)
+        top = sorted(((statistics.median(v), k) for k, v in passes.items()), reverse=True)[:5]
+        top_s = ", ".join(f"{k}={v:.2f}ms" for v, k in top)
+        print(f"fast: {name:<6} build={bdt:.1f}s run={rdt:.1f}s span={med:.2f}ms  [{top_s}]  png={png}")
     print(f"fast: total wall={time.time() - t_all:.1f}s (gate ref: store_boxes={marks.get('samples/store_boxes')}ms, tour={marks.get('tour/span')}ms)")
     return 0
 

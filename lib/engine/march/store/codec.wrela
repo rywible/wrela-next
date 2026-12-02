@@ -1,0 +1,444 @@
+// Disk serialization, coordinate translation, instance-word packing, kind hashing, and beam
+// clearance precomputation for the store.
+
+use march::baked::{PLACE_WORDS, box_turned}
+use march::store::cache::NO_KIND
+use march::survey::{EMPTY, NODE_TEXELS, Node, PLANE, SOLID, SPLIT, SUB, Survey}
+use matter::mass::{Inertial, inertial_of}
+use matter::substance::Substance
+use std::collections::Vec
+use std::field::Field
+use std::hash::{Hasher, StateHash, canonical_bits}
+use std::quat::Quat
+
+
+/// The words of a kind's tree's file's head (`tree_words`): its words in all, its nodes, its
+/// cells, its split cells' own grids' cells and its plane nodes; then each node's
+/// `NODE_TEXELS * 4` words, the plane nodes' places, the cells' words and the split cells'.
+pub(package) const TREE_HEAD: u32 = 5
+
+/// The survey's version, in a kind's file's name: a file made by another survey is not read. (2:
+/// a file's tree is in its kind's part's own frame, its low corner at 0, `tree_moved`: it is read
+/// wherever the kind is laid out.)
+pub(package) const TREE_VERSION: u32 = 2
+
+/// The words of a piece of a kind's file (a request holds 1 MiB at the most).
+pub(package) const TREE_CHUNK: u32 = 250000
+
+/// Piece `piece` of the file `name`.
+pub(package) fn tree_path(name: u64, piece: u32) -> String {
+    f"trees/{name}.{piece}"
+}
+
+/// The weight file's version and word count: version (1), mass (1), centre (3), symmetric inertia
+/// `(Ixx, Iyy, Izz, Ixy, Ixz, Iyz)` (6) = 11 words (44 bytes).
+pub(package) const MASS_VERSION: u32 = 1
+pub(package) const MASS_FILE_WORDS: u32 = 11
+
+pub(package) fn mass_path(name: u64) -> String {
+    f"mass/{name}"
+}
+
+pub(package) fn mass_encode(b: Inertial) -> Vec<u8> {
+    let i = b.inertia
+    let words = [
+        MASS_VERSION,
+        bitcast_u32(b.mass),
+        bitcast_u32(b.centre.x),
+        bitcast_u32(b.centre.y),
+        bitcast_u32(b.centre.z),
+        bitcast_u32(i[0].x),
+        bitcast_u32(i[1].y),
+        bitcast_u32(i[2].z),
+        bitcast_u32(i[1].x),
+        bitcast_u32(i[2].x),
+        bitcast_u32(i[2].y),
+    ]
+    var bytes: Vec<u8> = Vec::new()
+    for x in words {
+        bytes.push(u8(x & 255))
+        bytes.push(u8((x >> 8) & 255))
+        bytes.push(u8((x >> 16) & 255))
+        bytes.push(u8(x >> 24))
+    }
+    bytes
+}
+
+pub(package) fn mass_decode(words: Vec<u32>) -> Inertial {
+    let mass = bitcast_f32(words[1])
+    let centre = vec3(bitcast_f32(words[2]), bitcast_f32(words[3]), bitcast_f32(words[4]))
+    let ixx = bitcast_f32(words[5])
+    let iyy = bitcast_f32(words[6])
+    let izz = bitcast_f32(words[7])
+    let ixy = bitcast_f32(words[8])
+    let ixz = bitcast_f32(words[9])
+    let iyz = bitcast_f32(words[10])
+    Inertial {
+        mass,
+        centre,
+        inertia: mat3(vec3(ixx, ixy, ixz), vec3(ixy, iyy, iyz), vec3(ixz, iyz, izz)),
+    }
+}
+
+/// A survey's words, as a kind's tree is kept and filed (`TREE_HEAD`): its nodes as the GPU reads
+/// them, its plane nodes, its cells and its split cells' own grids.
+pub(package) fn tree_words(t: Survey) -> Vec<u32> {
+    var w: Vec<u32> = Vec::new()
+    var planes: Vec<u32> = Vec::new()
+    for j in 0..u32(t.nodes.len()) {
+        if t.nodes[j].what == PLANE {
+            planes.push(j)
+        }
+    }
+    w.push(0)
+    w.push(u32(t.nodes.len()))
+    w.push(u32(t.cells.len()))
+    w.push(u32(t.subs.len()))
+    w.push(u32(planes.len()))
+    for j in 0..u32(t.nodes.len()) {
+        let ws = node_words(t.nodes[j])
+        for k in 0..(NODE_TEXELS * 4) {
+            w.push(bitcast_u32(ws[k]))
+        }
+    }
+    for j in 0..u32(planes.len()) {
+        w.push(planes[j])
+    }
+    for c in 0..u32(t.cells.len()) {
+        w.push(t.cells[c])
+    }
+    for j in 0..u32(t.subs.len()) {
+        w.push(t.subs[j])
+    }
+    w[0] = u32(w.len())
+    w
+}
+
+/// A tree's words (`tree_words`) moved by `by` in the store's space: each node's box and plane,
+/// and an empty node's outer box and the plane under its distances (what a node is, its cells'
+/// words say: a node no cell is of is never read, and its plane alone is moved).
+pub(package) fn tree_moved(words: mut Vec<u32>, by: vec3) {
+    let nn = words[1]
+    let nc = words[2]
+    let ns = words[3]
+    let np = words[4]
+    let cells_at = TREE_HEAD + nn * NODE_TEXELS * 4 + np
+    var empty: Vec<bool> = Vec::filled(nn, value: false)
+    for c in 0..(nc + ns) {
+        let w = words[cells_at + c]
+        if w >> 29 == EMPTY && (w & 0x1FFFFFFF) < nn {
+            empty[w & 0x1FFFFFFF] = true
+        }
+    }
+    for j in 0..nn {
+        let o = TREE_HEAD + j * NODE_TEXELS * 4
+        let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
+        words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
+        moved_at(mut words, o + 16, by)
+        moved_at(mut words, o + 20, by)
+        if empty[j] {
+            let low = vec3(bitcast_f32(words[o + 12]), bitcast_f32(words[o + 13]), bitcast_f32(words[o + 14]))
+            words[o + 15] = bitcast_u32(bitcast_f32(words[o + 15]) - dot(low, by))
+            moved_at(mut words, o + 4, by)
+            moved_at(mut words, o + 8, by)
+        }
+    }
+}
+
+/// The point whose three words start at `o` moved by `by`.
+pub(package) fn moved_at(words: mut Vec<u32>, o: u32, by: vec3) {
+    words[o] = bitcast_u32(bitcast_f32(words[o]) + by.x)
+    words[o + 1] = bitcast_u32(bitcast_f32(words[o + 1]) + by.y)
+    words[o + 2] = bitcast_u32(bitcast_f32(words[o + 2]) + by.z)
+}
+
+/// A node's numbers as the GPU reads them (`NODE_TEXELS` texels of four): its plane (or its least
+/// distance); an empty node's box and bound, else its finish; and its box.
+pub(package) fn node_words(nd: Node) -> [f32; 24] {
+    let f = nd.finish
+    let fe = f.given_off()
+    let e = nd.what == EMPTY
+    [
+        nd.plane.x, nd.plane.y, nd.plane.z, nd.plane.w,
+        if e { nd.outer_lo.x } else { f.albedo.x }, if e { nd.outer_lo.y } else { f.albedo.y }, if e { nd.outer_lo.z } else { f.albedo.z }, if e { nd.outer } else { f.roughness },
+        if e { nd.outer_hi.x } else { fe.x }, if e { nd.outer_hi.y } else { fe.y }, if e { nd.outer_hi.z } else { fe.z }, if e { nd.middle } else { f.metallic },
+        if e { nd.low.x } else { f.ior }, if e { nd.low.y } else { f.transmission }, if e { nd.low.z } else { f.subsurface }, if e { nd.low.w } else { f.coat },
+        nd.lo.x, nd.lo.y, nd.lo.z, 0.0,
+        nd.hi.x, nd.hi.y, nd.hi.z, 0.0,
+    ]
+}
+
+/// Whether the boxes `alo` to `ahi` and `blo` to `bhi` meet.
+pub(package) fn boxes_meet(alo: vec3, ahi: vec3, blo: vec3, bhi: vec3) -> bool {
+    ahi.x >= blo.x && ahi.y >= blo.y && ahi.z >= blo.z && alo.x <= bhi.x && alo.y <= bhi.y && alo.z <= bhi.z
+}
+
+/// Each slot (`id.x`) whose brick meets the box `lo` to `hi` of the store's space: its brick
+/// leaves the index, as it is kept and as the marcher reads it, and the slot is free (a pinned
+/// slot too). A thing's bricks where it was cut (`Store::reshaped`): asked again, they are baked
+/// from its field as it is now.
+
+/// The points of a field's box its kind's identity reads (`kind_id`).
+const ID_POINTS: u32 = 16
+
+/// A kind's identity: its own field's state (`StateHash`, which writes what a value holds and not
+/// its type: two fields whose types hold nothing write alike), its box, and its distance and
+/// finish at `ID_POINTS` points spread through the box. Two things of one kind, placed apart,
+/// are one; two fields that differ anywhere these read are two.
+pub(package) fn kind_id<M: Field<Substance> + StateHash>(own: M) -> u64 {
+    var h = Hasher::new()
+    own.state_hash(mut h)
+    let b = own.bound()
+    let lo = vec3(max(b.lo.x, -1.0e6), max(b.lo.y, -1.0e6), max(b.lo.z, -1.0e6))
+    let hi = vec3(min(b.hi.x, 1.0e6), min(b.hi.y, 1.0e6), min(b.hi.z, 1.0e6))
+    for c in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, b.radius] {
+        h.write_u32(canonical_bits(c))
+    }
+    for k in 0..ID_POINTS {
+        // (A fixed spread of points: each axis a golden-ratio step apart.)
+        let f = f32(k) + 0.5
+        let u = vec3(fract(f * 0.618034), fract(f * 0.754878), fract(f * 0.569840))
+        let p = lo + u * (hi - lo)
+        let (d, s) = own.distance_and_channels(p)
+        for c in [d, s.albedo.x, s.albedo.y, s.albedo.z, s.roughness, s.metallic] {
+            h.write_u32(canonical_bits(c))
+        }
+    }
+    h.finish()
+}
+
+/// Instance `i`'s words (`PLACE_WORDS`): its turn, `at`, its kind, its part of the store's space,
+/// `lo` to `hi`, its body and its join; and its box in the world, round the store's box `blo` to
+/// `bhi` as placed, its matter `slack` m inside it at the least.
+pub(package) fn placed_words(words: mut Vec<u32>, i: u32, turn: Quat, at: vec3, kind: u32, lo: vec3, hi: vec3, body: u32, join: f32, blo: vec3, bhi: vec3, slack: f32) {
+    let o = i * PLACE_WORDS
+    words[o] = bitcast_u32(turn.v.x)
+    words[o + 1] = bitcast_u32(turn.v.y)
+    words[o + 2] = bitcast_u32(turn.v.z)
+    words[o + 3] = bitcast_u32(turn.v.w)
+    words[o + 4] = bitcast_u32(at.x)
+    words[o + 5] = bitcast_u32(at.y)
+    words[o + 6] = bitcast_u32(at.z)
+    words[o + 7] = kind
+    words[o + 8] = bitcast_u32(lo.x)
+    words[o + 9] = bitcast_u32(lo.y)
+    words[o + 10] = bitcast_u32(lo.z)
+    words[o + 11] = body
+    words[o + 12] = bitcast_u32(hi.x)
+    words[o + 13] = bitcast_u32(hi.y)
+    words[o + 14] = bitcast_u32(hi.z)
+    words[o + 15] = bitcast_u32(join)
+    // Its box in the world: along the world's axes, round its box in the store's space as
+    // placed.
+    let (a, b) = box_turned(turn, blo, bhi)
+    words[o + 16] = bitcast_u32(a.x + at.x)
+    words[o + 17] = bitcast_u32(a.y + at.y)
+    words[o + 18] = bitcast_u32(a.z + at.z)
+    words[o + 19] = bitcast_u32(slack)
+    words[o + 20] = bitcast_u32(b.x + at.x)
+    words[o + 21] = bitcast_u32(b.y + at.y)
+    words[o + 22] = bitcast_u32(b.z + at.z)
+}
+
+/// Instance `i`'s words (`PLACE_WORDS`) where its thing is not loaded (`Store::absent`): no
+/// kind, no body, and an empty box in the world (its low corner above its high).
+pub(package) fn absent_words(words: mut Vec<u32>, i: u32) {
+    let o = i * PLACE_WORDS
+    for w in 0..PLACE_WORDS {
+        words[o + w] = 0
+    }
+    words[o + 3] = bitcast_u32(1.0)
+    words[o + 7] = NO_KIND
+    words[o + 11] = NO_KIND
+    for a in 0..3 {
+        words[o + 16 + a] = bitcast_u32(1.0e30)
+        words[o + 20 + a] = bitcast_u32(-1.0e30)
+    }
+}
+
+/// Node `old` of `from` (`NODE_TEXELS` texels each) as it is numbered in `nodes`, where it is put
+/// the first time (`moved`: each old node's new number, `NO_KIND` for none yet).
+pub(package) fn node_moved(moved: mut Vec<u32>, nodes: mut Vec<u32>, from: Vec<u32>, old: u32) -> u32 {
+    if moved[old] == NO_KIND {
+        moved[old] = u32(nodes.len()) / (NODE_TEXELS * 4)
+        for w in 0..(NODE_TEXELS * 4) {
+            nodes.push(from[old * NODE_TEXELS * 4 + w])
+        }
+    }
+    moved[old]
+}
+
+
+/// For each cell of an `n.x` by `n.y` by `n.z` grid (`cell_d`: its least distance to matter, or
+/// `< 0` where not empty), the least `cell_d` across every cell intersected by any ray starting
+/// anywhere in the cell along unit direction `w` before leaving the grid (`-1.0` where any ray in
+/// the beam can touch a non-empty cell).
+pub(package) fn beam_clearance(n: vec3u, cell_d: Vec<f32>, w: vec3) -> Vec<f32> {
+    let total = n.x * n.y * n.z
+    var out: Vec<f32> = Vec::new()
+    for _j in 0..total {
+        out.push(-1.0)
+    }
+    let ax = abs(w.x)
+    let ay = abs(w.y)
+    let az = abs(w.z)
+    var m_n = n.z
+    var a_n = n.x
+    var b_n = n.y
+    var w_m = w.z
+    var w_a = w.x
+    var w_b = w.y
+    var s_m = n.x * n.y
+    var s_a: u32 = 1
+    var s_b = n.x
+    if ax >= ay && ax >= az {
+        m_n = n.x
+        a_n = n.y
+        b_n = n.z
+        w_m = w.x
+        w_a = w.y
+        w_b = w.z
+        s_m = 1
+        s_a = n.x
+        s_b = n.x * n.y
+    } else if ay >= az {
+        m_n = n.y
+        a_n = n.x
+        b_n = n.z
+        w_m = w.y
+        w_a = w.x
+        w_b = w.z
+        s_m = n.x
+        s_a = 1
+        s_b = n.x * n.y
+    }
+    let inv_wm = 1.0 / max(abs(w_m), 1.0e-9)
+    let step_m: i32 = if w_m >= 0.0 { 1 } else { -1 }
+    for cb in 0..b_n {
+        for ca in 0..a_n {
+            for cm in 0..m_n {
+                let idx0 = cm * s_m + ca * s_a + cb * s_b
+                var near = cell_d[idx0]
+                if near < 0.0 {
+                    continue
+                }
+                var k: u32 = 0
+                var going = true
+                while going && near >= 0.0 {
+                    let mm = i32(cm) + i32(k) * step_m
+                    if mm < 0 || mm >= i32(m_n) {
+                        going = false
+                    } else {
+                        let t_lo = if k == 0 { 0.0 } else { f32(k - 1) * inv_wm }
+                        let t_hi = f32(k + 1) * inv_wm
+                        let a_lo = f32(ca) + (if w_a > 0.0 { max(t_lo * w_a - 1.0e-5, 0.0) } else if w_a < 0.0 { t_hi * w_a - 1.0e-5 } else { 0.0 })
+                        let a_hi = f32(ca + 1) + (if w_a > 0.0 { t_hi * w_a + 1.0e-5 } else if w_a < 0.0 { min(t_lo * w_a + 1.0e-5, 0.0) } else { 0.0 })
+                        let b_lo = f32(cb) + (if w_b > 0.0 { max(t_lo * w_b - 1.0e-5, 0.0) } else if w_b < 0.0 { t_hi * w_b - 1.0e-5 } else { 0.0 })
+                        let b_hi = f32(cb + 1) + (if w_b > 0.0 { t_hi * w_b + 1.0e-5 } else if w_b < 0.0 { min(t_lo * w_b + 1.0e-5, 0.0) } else { 0.0 })
+                        if (w_a >= 0.0 && a_lo >= f32(a_n)) || (w_a <= 0.0 && a_hi <= 0.0) || (w_b >= 0.0 && b_lo >= f32(b_n)) || (w_b <= 0.0 && b_hi <= 0.0) {
+                            going = false
+                        } else {
+                            let ia0 = max(i32(floor(a_lo)), 0)
+                            let ia1 = min(i32(ceil(a_hi)) - 1, i32(a_n) - 1)
+                            let ib0 = max(i32(floor(b_lo)), 0)
+                            let ib1 = min(i32(ceil(b_hi)) - 1, i32(b_n) - 1)
+                            var ib = ib0
+                            while ib <= ib1 && near >= 0.0 {
+                                var ia = ia0
+                                while ia <= ia1 && near >= 0.0 {
+                                    let d = cell_d[u32(mm) * s_m + u32(ia) * s_a + u32(ib) * s_b]
+                                    if d < 0.0 {
+                                        near = -1.0
+                                    } else {
+                                        near = min(near, d)
+                                    }
+                                    ia += 1
+                                }
+                                ib += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                out[idx0] = near
+            }
+        }
+    }
+    out
+}
+
+
+@test
+fn beam_clearance_bounds_every_ray() {
+    // A 10x6x10 courtyard with a solid floor at y = 0 and a tower at x = 0, z = 9 (y = 0..5).
+    let n = vec3u(10, 6, 10)
+    var cell_d: Vec<f32> = Vec::new()
+    for z in 0..n.z {
+        for y in 0..n.y {
+            for x in 0..n.x {
+                let wall = y == 0 || (x == 0 && z == 9)
+                cell_d.push(if wall { -1.0 } else { f32(y) })
+            }
+        }
+    }
+    let w = normalize(vec3(-0.42, 0.36, 0.83))
+    let beam = beam_clearance(n, cell_d, w)
+    // A cell in the open courtyard away from the tower clears up into the sky (octant sweep would
+    // have marked it blocked by the tower at x = 0, z = 9!).
+    let open = beam[8 + (2 + 1 * n.y) * n.x]
+    assert(open >= 2.0)
+    // Every ray from every empty cell never hits a lower distance than `beam` claims.
+    for z in 0..n.z {
+        for y in 0..n.y {
+            for x in 0..n.x {
+                let c = x + (y + z * n.y) * n.x
+                let claimed = beam[c]
+                if claimed >= 0.0 {
+                    for oz in 0..3 {
+                        for oy in 0..3 {
+                            for ox in 0..3 {
+                                let p0 = vec3(f32(x) + 0.05 + 0.45 * f32(ox), f32(y) + 0.05 + 0.45 * f32(oy), f32(z) + 0.05 + 0.45 * f32(oz))
+                                for step in 0..80 {
+                                    let p = p0 + w * (0.25 * f32(step))
+                                    if p.x >= 0.0 && p.y >= 0.0 && p.z >= 0.0 && p.x < f32(n.x) && p.y < f32(n.y) && p.z < f32(n.z) {
+                                        let q = vec3u(u32(p.x), u32(p.y), u32(p.z))
+                                        let d = cell_d[q.x + (q.y + q.z * n.y) * n.x]
+                                        assert(d >= claimed - 1.0e-5)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn mass_file_round_trips_exactly() {
+    let orig = Inertial {
+        mass: 54909224.0,
+        centre: vec3(0.125, 2.811081, -37.370083),
+        inertia: mat3(
+            vec3(45980.0, -55.73564, -244.88127),
+            vec3(-55.73564, 93481.0, 597.1768),
+            vec3(-244.88127, 597.1768, 48868.0),
+        ),
+    }
+    let bytes = mass_encode(orig)
+    assert(u32(bytes.len()) == MASS_FILE_WORDS * 4)
+    var words: Vec<u32> = Vec::new()
+    var j: u32 = 0
+    while j + 3 < u32(bytes.len()) {
+        words.push(u32(bytes[j]) | (u32(bytes[j + 1]) << 8) | (u32(bytes[j + 2]) << 16) | (u32(bytes[j + 3]) << 24))
+        j += 4
+    }
+    assert(words[0] == MASS_VERSION)
+    let back = mass_decode(words)
+    assert(back.mass == orig.mass)
+    assert(back.centre == orig.centre)
+    assert(back.inertia[0] == orig.inertia[0])
+    assert(back.inertia[1] == orig.inertia[1])
+    assert(back.inertia[2] == orig.inertia[2])
+}

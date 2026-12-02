@@ -1338,7 +1338,18 @@ impl Gpu {
         let builder = self.builder();
         for (p, source) in manifest.pipelines.iter().zip(shaders) {
             let key = pipeline_key(p, source);
-            let have = old.remove(&key).or_else(|| self.spare.remove(&key).map(|s| s.0));
+            let have = match (old.remove(&key), self.spare.remove(&key).map(|s| s.0)) {
+                (Some(a), Some(b)) => {
+                    if matches!(a.kind, Kind::Pending) && !matches!(b.kind, Kind::Pending) {
+                        Some(b)
+                    } else {
+                        Some(a)
+                    }
+                }
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             if have.is_none() {
                 if !self.report && p.conditional {
                     kept.push(Some(builder.stub(p)));
@@ -1444,8 +1455,9 @@ impl Gpu {
     pub(crate) fn keep_ready(&mut self, ready: Ready, keys: &[u64]) {
         let pipelines =
             if ready.epoch == self.program_limits.epoch { ready.pipelines } else { Vec::new() };
+        let compiled = self.compiled_pipeline_keys();
         for (key, pipeline) in pipelines {
-            if !self.pipeline_keys.contains(&key) {
+            if !compiled.contains(&key) {
                 self.spare.insert(key, (pipeline, true));
             }
         }
@@ -1456,9 +1468,21 @@ impl Gpu {
         }
     }
 
-    /// The keys of the pipelines it holds: the running build's and the spares.
+    fn compiled_pipeline_keys(&self) -> HashSet<u64> {
+        self.pipeline_keys
+            .iter()
+            .zip(&self.pipelines)
+            .filter(|(_, p)| !matches!(p.kind, Kind::Pending))
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
+    /// The keys of the compiled pipelines it holds: the running build's (excluding deferred
+    /// `Kind::Pending` stubs) and the spares.
     pub(crate) fn pipeline_keys(&self) -> HashSet<u64> {
-        self.pipeline_keys.iter().chain(self.spare.keys()).copied().collect()
+        let mut keys = self.compiled_pipeline_keys();
+        keys.extend(self.spare.keys().copied());
+        keys
     }
 
     /// Drops the spare pipelines with these keys: those got ready for a build that's let go.
@@ -1704,6 +1728,7 @@ pub(crate) fn layout_entries(p: &wrela_abi::manifest::Pipeline) -> Vec<wrela_gpu
             visibility: e.visibility,
             ty: binding_type(e, p),
             index_at: if e.table { wrela_abi::table::index_offset(p, e.binding) } else { None },
+            order_independent: matches!(e.entry, wrela_abi::metal::Entry::DebugFlag),
         })
         .collect()
 }

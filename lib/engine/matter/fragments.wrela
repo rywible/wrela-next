@@ -151,20 +151,24 @@ pub fn fragments_of<M: Field<Substance> + StateHash>(base: M, size: f32, seed: u
     // and the program does not build.)
     assert(size > 0.0, f"engine::matter::fragments: a thing cut into pieces of {size} m: a thing whose material is not brittle cannot break (`fragment_size` is 0), and is not cut")
     let b = base.bound()
-    let lo = b.centre - vec3(b.radius)
-    let span = vec3(2.0 * b.radius)
+    let lo = b.lo
+    let span = max(b.hi - b.lo, vec3(1.0e-4))
     var seeds = [vec3(0.0); FRAGMENTS_MOST]
     var n: u32 = 0
     for k in 0..4096 {
         if n < FRAGMENTS_MOST {
-            let i = seed * 7919 + k * 3
-            var p = lo + span * vec3(hashed(i), hashed(i + 1), hashed(i + 2))
-            // Into its matter: along its slope by its distance and a little more, twice.
+            let i = seed.wrapping_mul(7919).wrapping_add(k.wrapping_mul(3))
+            var p = lo + span * vec3(hashed(i), hashed(i.wrapping_add(1)), hashed(i.wrapping_add(2)))
+            // Project exterior samples into matter along a Newton step (never push already-deep
+            // interior seeds back toward or through thin walls).
             for _s in 0..2 {
                 let d = base.distance(p)
-                let g = base.gradient(p)
-                if dot(g, g) > 1.0e-12 {
-                    p = p - normalize(g) * (d + 0.25 * min(size, 0.02))
+                if d >= 0.0 {
+                    let g = base.gradient(p)
+                    let g2 = dot(g, g)
+                    if g2 > 1.0e-12 {
+                        p = p - g * ((d + 0.1 * min(size, 0.01)) / g2)
+                    }
                 }
             }
             if base.distance(p) < 0.0 {

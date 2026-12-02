@@ -34,31 +34,35 @@ import numpy as np
 from PIL import Image
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(TOOLS)
+sys.path.insert(0, TOOLS)
+from _scenes import prefetch_builds, sorted_frame_pngs
+
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "upscale")
 EDGE = 24
 
 
-def build(out, settings):
-    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out]
-    for k, v in settings.items():
-        cmd += ["--set", f"{k}={v}"]
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return p.returncode == 0 and not any(l.startswith("error") for l in p.stdout.splitlines())
+def load_rgb(path):
+    return np.asarray(Image.open(path).convert("RGB"), dtype=np.float32)
 
 
-def frames(build_dir, size, first, count, out_dir):
+def run_frames(build_dir, size, first, count, out_dir, last_only=False):
     os.makedirs(out_dir, exist_ok=True)
     for f in glob.glob(os.path.join(out_dir, "*.png")):
         os.remove(f)
     base = os.path.join(out_dir, "f.png")
-    status = subprocess.call([os.path.join(TOOLS, "gpu"), "--timeout", "1800", build_dir, "--frames", str(first + count), "--size", size,
-                              "--png", base, "--every", "1", "--png-from", str(first)],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    names = sorted(glob.glob(os.path.join(out_dir, "f-*.png")))
-    if status != 0 or len(names) < count:
-        return None
-    return [np.asarray(Image.open(n).convert("RGB")).astype(np.float32) for n in names[-count:]]
+    cmd = [os.path.join(TOOLS, "gpu"), "--timeout", "1800", build_dir, "--frames", str(first + count), "--size", size,
+           "--png", base]
+    if not last_only:
+        cmd += ["--every", "1", "--png-from", str(first)]
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if p.returncode != 0:
+        return None, p.stdout
+    if last_only:
+        return ([base], "") if os.path.isfile(base) else (None, p.stdout)
+    names = sorted_frame_pngs(out_dir, "f")
+    if len(names) < count:
+        return None, p.stdout
+    return names[-count:], ""
 
 
 def linear(a):
@@ -73,10 +77,23 @@ def encoded(l):
     return np.where(l <= 0.0031308, l * 12.92, 1.055 * l ** (1.0 / 2.4) - 0.055) * 255.0
 
 
-def mean_light(pics):
-    """The mean of pictures as light: their linear light averaged (as a sensor gathers it over
-    the frames), shown as the screen shows it."""
-    return encoded(np.mean([linear(p) for p in pics], axis=0))
+def stream_still_means(paths):
+    """Streams PNGs one at a time into running linear-light sums (first half, second half, all),
+    keeping peak memory at O(1) frames instead of O(count) frames."""
+    half = len(paths) // 2
+    s1 = None
+    s2 = None
+    for idx, p in enumerate(paths):
+        lin = linear(load_rgb(p))
+        if idx < half:
+            s1 = lin if s1 is None else (s1 + lin)
+        else:
+            s2 = lin if s2 is None else (s2 + lin)
+    n2 = len(paths) - half
+    mean_all = encoded((s1 + s2) / float(len(paths)))
+    mean_1 = encoded(s1 / float(half))
+    mean_2 = encoded(s2 / float(n2))
+    return mean_all, mean_1, mean_2
 
 
 def edges(a):
@@ -131,31 +148,41 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     work = keep or os.path.join(SCRATCH, f"{scene}_{view}")
-    pics = {}
-    for name, s in (("native", 1), ("upscaled", scale)):
-        b = os.path.join(work, f"build_{name}")
-        # (Still, the screen-size picture's rays move through their pixels a frame at a time, so
-        # its frames' mean is the picture supersampled.)
-        if not build(b, {"SCENE": scene, "VIEW": view, "SCALE": s, "JITTER": "true" if s == 1 and not moving else "false"}):
-            print(f"upscale: the {name} build fails", file=sys.stderr)
+    jobs = [
+        (name, os.path.join(work, f"build_{name}"),
+         {"SCENE": scene, "VIEW": view, "SCALE": s, "JITTER": "true" if s == 1 and not moving else "false"})
+        for name, s in (("native", 1), ("upscaled", scale))
+    ]
+    paths = {}
+    for name, b, ok, note, _, bout in prefetch_builds(jobs):
+        if not ok:
+            print(f"upscale: the {name} build fails: {note}\n{bout[-600:]}", file=sys.stderr)
             return 1
-        got = frames(b, size, first, count, os.path.join(work, name))
+        got, gout = run_frames(b, size, first, count, os.path.join(work, name), last_only=(not moving and name == "upscaled"))
         if got is None:
-            print(f"upscale: the {name} run fails", file=sys.stderr)
+            print(f"upscale: the {name} run fails\n{gout[-600:]}", file=sys.stderr)
             return 1
-        pics[name] = got
-    n, u = pics["native"], pics["upscaled"]
+        paths[name] = got
     if moving:
-        meas = [apart(n[k], u[k], edges(n[k])) for k in range(count)]
-        noise = [apart(n[k], n[k - 1], edges(n[k])) for k in range(1, count)]
+        meas = []
+        noise = []
+        prev_n = None
+        for np_path, up_path in zip(paths["native"], paths["upscaled"]):
+            nk = load_rgb(np_path)
+            uk = load_rgb(up_path)
+            ek = edges(nk)
+            meas.append(apart(nk, uk, ek))
+            if prev_n is not None:
+                noise.append(apart(nk, prev_n, ek))
+            prev_n = nk
         avg = lambda ms: {k: float(np.mean([m[k] for m in ms])) for k in ms[0]}
         res, floor = avg(meas), avg(noise)
     else:
-        mean = mean_light(n)
-        half = count // 2
+        mean, mean_1, mean_2 = stream_still_means(paths["native"])
+        u_last = load_rgb(paths["upscaled"][-1])
         e = edges(mean)
-        res = apart(mean, u[-1], e)
-        floor = apart(mean_light(n[:half]), mean_light(n[half:]), e)
+        res = apart(mean, u_last, e)
+        floor = apart(mean_1, mean_2, e)
     print(f"upscale: SCENE {scene} VIEW {view} {'moving' if moving else 'still'}, {size} from 1/{scale}: over 8/255 apart {res['over8']:.3f}% (edges {res['edge_over8']:.3f}%), mean {res['mean']:.3f}/255 (edges {res['edge_mean']:.3f}); the screen-size picture's own noise {floor['over8']:.3f}% (edges {floor['edge_over8']:.3f}%), mean {floor['mean']:.3f}")
     if out:
         with open(out, "w") as f:

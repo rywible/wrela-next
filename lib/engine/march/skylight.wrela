@@ -3,7 +3,7 @@
 // prefiltered for GGX), in small octahedral maps made again only when the sky changes. What
 // the light at a surface reads for the sky, at one or two samples.
 
-use matter::sky::{Sky, seen}
+use matter::sky::{Sky, Sun, seen}
 use matter::substance::ONE_OVER_PI
 use std::gpu::{
     Address, Filter, GlobalId, Rgba16Float, Sampler, Texels, Texture, dispatch, label, sampler, writable_texture,
@@ -225,14 +225,13 @@ fn sample_octa(tex: Texture<Rgba16Float>, s: Sampler, d: vec3, side: u32) -> vec
     sample_octa_e(tex, s, e, side)
 }
 
-/// Reads the cached sky dome (`spec0`) plus crisp analytic sun disc for `sky_fs` (1 texture tap,
+/// Reads the cached sky dome (`spec0`) plus crisp analytic sun disc (1 texture tap,
 /// 0.05 ms at 1080p regardless of how expensive `Sky::light` is).
-pub fn sky_background<S: Sky>(sky: S, spec0: Texture<Rgba16Float>, s: Sampler, way: vec3) -> vec3 {
+pub fn sky_background(star: Sun, spec0: Texture<Rgba16Float>, s: Sampler, way: vec3) -> vec3 {
     let base = sample_octa(spec0, s, way, SPEC0_SIDE)
-    let sun = sky.sun()
-    let c = cos(sun.size)
-    if dot(way, sun.way) >= c {
-        return base + sun.light / (TAU * max(1.0 - c, 1.0e-9))
+    let c = cos(star.size)
+    if dot(way, star.way) >= c {
+        return base + star.light / (TAU * max(1.0 - c, 1.0e-9))
     }
     base
 }
@@ -254,8 +253,11 @@ pub fn sky_specular(
 ) -> vec3 {
     let r = clamp(roughness, 0.0, 1.0)
     let e = octa(sky_frame(refl)) * 0.5 + vec2(0.5)
+    if r <= SPEC0_ROUGH {
+        return sample_octa_e(spec0, s, e, SPEC0_SIDE)
+    }
     if r <= SPEC1_ROUGH {
-        let t = clamp((r - SPEC0_ROUGH) / (SPEC1_ROUGH - SPEC0_ROUGH), 0.0, 1.0)
+        let t = (r - SPEC0_ROUGH) / (SPEC1_ROUGH - SPEC0_ROUGH)
         let a = sample_octa_e(spec0, s, e, SPEC0_SIDE)
         let b = sample_octa_e(spec1, s, e, SPEC1_SIDE)
         return mix(a, b, vec3(t))

@@ -326,27 +326,52 @@ pub fn lit<M: Field<Substance>, S: Sky>(
             }
         }
         thick = max(thick, 0.004)
-        var n_exit = facing_far(m, p_cur, r_in)
-        if dot(n_exit, r_in) < 0.0 {
-            n_exit = -n_exit
+        var cur_dir = r_in
+        var r_out = r_in
+        var exited = false
+        for _bounce in 0..2 {
+            var n_exit = facing_far(m, p_cur, cur_dir)
+            if dot(n_exit, cur_dir) < 0.0 {
+                n_exit = -n_exit
+            }
+            let cos_e = clamp(-dot(cur_dir, -n_exit), 0.0, 1.0)
+            let k_out = 1.0 - ior * ior * (1.0 - cos_e * cos_e)
+            if k_out >= 0.0 {
+                r_out = normalize(cur_dir * ior - n_exit * (ior * cos_e - sqrt(k_out)))
+                p_cur = p_cur + n_exit * 0.004
+                exited = true
+                break
+            }
+            // Total internal reflection: reflect inward and march to a second exit face.
+            cur_dir = normalize(cur_dir - n_exit * (2.0 * dot(cur_dir, n_exit)))
+            p_cur = p_cur - n_exit * 0.004
+            for _step2 in 0..32 {
+                let dv2 = m.far(p_cur)
+                if dv2 >= 0.0 {
+                    break
+                }
+                let adv2 = max(-dv2, 0.001)
+                p_cur += cur_dir * adv2
+                thick += adv2
+                if thick > 2.5 {
+                    break
+                }
+            }
+            r_out = cur_dir
         }
-        let cos_e = clamp(-dot(r_in, -n_exit), 0.0, 1.0)
-        let k_out = 1.0 - ior * ior * (1.0 - cos_e * cos_e)
-        let r_out = if k_out >= 0.0 {
-            normalize(r_in * ior - n_exit * (ior * cos_e - sqrt(k_out)))
-        } else {
-            r_in - n_exit * (2.0 * dot(r_in, n_exit))
-        }
-        let o_bg = p_cur + n_exit * 0.004
-        let t_bg = entered(m, o_bg, r_out, 0.0, ends(m, o_bg, r_out))
         var bg_rad = vec3(0.0)
-        if t_bg < 0.0 {
+        if !exited {
             bg_rad = seen(sky, r_out)
         } else {
-            let p_bg = o_bg + r_out * t_bg
-            let s_bg = m.made_of(p_bg)
-            let n_bg = facing_far(m, p_bg, -r_out)
-            bg_rad = s_bg.given_off() + s_bg.scatters(n_bg, sun.way, -r_out) * (sun.light * max(dot(n_bg, sun.way), 0.0)) + s_bg.scatters(n_bg, n_bg, -r_out) * (sky.light(n_bg) * PI)
+            let t_bg = entered(m, p_cur, r_out, 0.0, ends(m, p_cur, r_out))
+            if t_bg < 0.0 {
+                bg_rad = seen(sky, r_out)
+            } else {
+                let p_bg = p_cur + r_out * t_bg
+                let s_bg = m.made_of(p_bg)
+                let n_bg = facing_far(m, p_bg, -r_out)
+                bg_rad = s_bg.given_off() + s_bg.scatters(n_bg, sun.way, -r_out) * (sun.light * max(dot(n_bg, sun.way), 0.0)) + s_bg.scatters(n_bg, n_bg, -r_out) * (sky.light(n_bg) * PI)
+            }
         }
         let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
         let absorb = exp(-sigma_a * thick)

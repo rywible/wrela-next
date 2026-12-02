@@ -142,25 +142,33 @@ pub fn light_cells<M: Field<Substance>>(
     }
     let c = vec3u(id.x % g.n.x, (id.x / g.n.x) % g.n.y, id.x / (g.n.x * g.n.y))
     let p = g.lo + (vec3(c) + vec3(0.5)) * g.cell
-    let d = m.far(p) * m.steep
+    let far = m.far(p)
+    let d = far * m.steep
     var light = vec4(0.0)
     var pf = vec4(0.0, 0.0, 0.0, -1.0)
     var nc = vec4(0.0)
-    // (A surface that bounds matter: just past it, down its slope, is inside. A thing of no
-    // thickness, a line or a point, has none, and gives off nothing.)
-    let gd = m.field.gradient(p)
-    let g2 = dot(gd, gd)
-    if abs(d) < 0.5 * g.cell && g2 > 1.0e-12 {
-        let nl = gd / sqrt(g2)
-        if m.inside(p - nl * (d + 0.01 * g.cell)) {
-            let ps = p - nl * d
-            let em = m.made_of(ps).given_off() * (g.cell * g.cell)
-            let y = luminance(em)
-            if y > 0.0 {
-                let q = ps - g.lo
-                light = vec4(em, y)
-                pf = vec4(q, f32(normal_face(nl)))
-                nc = vec4(nl, 0.0)
+    // Early-out on `|m.far(p)|` (guaranteed `<= |d|` since `m.steep >= 1`), skipping ~95% of
+    // gradient evaluations on empty/interior voxels; divide only by `max(|grad|, 1.0)` so creases
+    // and box edges where finite-difference `|grad| < 1` are never dropped or overshot.
+    if abs(far) < 0.5 * g.cell {
+        let gd = m.field.gradient(p)
+        let g2 = dot(gd, gd)
+        if g2 > 1.0e-12 {
+            let g_len = sqrt(g2)
+            let d_euc = d / max(g_len, 1.0)
+            if abs(d_euc) < 0.5 * g.cell {
+                let nl = gd / g_len
+                if m.inside(p - nl * (d_euc + 0.01 * g.cell)) {
+                    let ps = p - nl * d_euc
+                    let em = m.made_of(ps).given_off() * (g.cell * g.cell)
+                    let y = luminance(em)
+                    if y > 0.0 {
+                        let q = ps - g.lo
+                        light = vec4(em, y)
+                        pf = vec4(q, f32(normal_face(nl)))
+                        nc = vec4(nl, 0.0)
+                    }
+                }
             }
         }
     }
@@ -411,16 +419,17 @@ fn quad_form_factor(n: vec3, a0: vec3, a1: vec3, a2: vec3, a3: vec3) -> f32 {
         return 0.0
     }
     var sum = 0.0
+    let v_first = poly[0] / max(length(poly[0]), 1.0e-9)
+    var v_prev = v_first
     for k in 0..5 {
         if k < nv {
-            let nk = if k + 1 < nv { k + 1 } else { 0 }
-            let v0 = poly[k] / max(length(poly[k]), 1.0e-9)
-            let v1 = poly[nk] / max(length(poly[nk]), 1.0e-9)
-            let cr = cross(v1, v0)
+            let v1 = if k + 1 < nv { poly[k + 1] / max(length(poly[k + 1]), 1.0e-9) } else { v_first }
+            let cr = cross(v1, v_prev)
             let cl = length(cr)
             if cl > 1.0e-7 {
-                sum += acos(clamp(dot(v1, v0), -1.0, 1.0)) * dot(cr / cl, n)
+                sum += acos(clamp(dot(v1, v_prev), -1.0, 1.0)) * dot(cr / cl, n)
             }
+            v_prev = v1
         }
     }
     max(0.5 * sum, 0.0)
@@ -501,15 +510,6 @@ pub fn light_irradiance(patches: [LightPatch], j: u32, p: vec3, n: vec3) -> vec3
     sum
 }
 
-/// The light `l` lays on a face at `p` square to it (irradiance), and the way to it (unit): its
-/// intensity over the square of its distance, its radius the least distance (within its ball,
-/// as at its edge).
-pub fn laid(l: Light, p: vec3) -> (vec3, vec3) {
-    let to = l.at - p
-    let d2 = max(dot(to, to), l.radius * l.radius)
-    (l.power / d2, to / max(length(to), 1.0e-9))
-}
-
 /// A light's cube of rays (`light_depths`): its six faces' rays each way, the steps a ray takes
 /// at the most, and how far it goes at the most (m).
 pub const FACE: u32 = 32
@@ -579,13 +579,15 @@ pub fn light_again(lights: [Light], count: u32, again: u32, baked: [u32], moved:
         if luminance(l.power) > 0.0 {
             let reach = light_reach(l)
             let was = cast_at[j]
-            again_now = (again >> j) & 1 != 0 || was.w <= 0.0 || !(length(was.xyz - l.at) <= HAIR) || baked[0] > 0
+            // Recast if explicitly invalidated, uncast (`was.w <= 0`), moved > HAIR, or its
+            // reach grew beyond what the cached shadow cube traced.
+            again_now = (again >> j) & 1 != 0 || was.w <= 0.0 || reach > was.w + HAIR || !(length(was.xyz - l.at) <= HAIR) || baked[0] > 0
             for m in 0..MOVED_MOST {
                 if !again_now && m < moved_n && box_off(l.at, moved[m * 2].xyz, moved[m * 2 + 1].xyz) < reach {
                     again_now = true
                 }
             }
-            from = if again_now { vec4(l.at, 1.0) } else { was }
+            from = if again_now { vec4(l.at, reach) } else { was }
         }
     }
     now_at[id] = from
@@ -661,9 +663,10 @@ pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_slots: [u32], c
 pub fn light_seen(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>) -> f32 {
     let from = p - l.at
     let far = length(from)
-    let (face, uv) = cube_texel(from / max(far, 1.0e-9))
+    let dir = from / max(far, 1.0e-9)
+    let (face, uv) = cube_texel(dir)
     let texel = 2.0 * far / f32(FACE)
-    let lean = max(dot(n, -from / max(far, 1.0e-9)), 0.1)
+    let lean = max(dot(n, -dir), 0.1)
     let short = far - texel * min(1.5 + 2.0 * sqrt(max(1.0 - lean * lean, 0.0)) / lean, 12.0)
     let q = uv * f32(FACE) - vec2(0.5)
     let c = floor(q)
@@ -739,8 +742,10 @@ fn patch_mrp(pt: LightPatch, p: vec3, refl: vec3) -> (vec3, f32) {
     let c2 = clamp(dot(hit_rel, e2) * pt.flux.w, -1.0, 1.0)
     let mrp = to + e1 * c1 + e2 * c2
     let ml = max(length(mrp), 1.0e-5)
-    let ang_r = clamp(sqrt(max(pt.e2.w, 0.0)) / max(2.0 * ml, 1.0e-3), 0.0, 0.5)
-    (mrp / ml, ang_r)
+    let w_mrp = mrp / ml
+    let cos_e = clamp(dot(u, -w_mrp), 0.1, 1.0)
+    let ang_r = clamp(sqrt(max(pt.e2.w * cos_e, 0.0)) / max(2.0 * ml, 1.0e-3), 0.0, 0.5)
+    (w_mrp, ang_r)
 }
 
 /// The light each of the frame's lights (`count` of `lights`, their six patches in `patches`,
@@ -791,7 +796,8 @@ pub fn lights_scattered(
                                     if has_spec {
                                         let (w_mrp, ang_r) = patch_mrp(pt, p, refl)
                                         let ndl_mrp = dot(n, w_mrp)
-                                        let w_use = if ndl_mrp > 0.12 { w_mrp } else { w_rep }
+                                        let mrp_blend = clamp((ndl_mrp - 0.05) * (1.0 / 0.15), 0.0, 1.0)
+                                        let w_use = normalize(mix(w_rep, w_mrp, mrp_blend))
                                         let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(dot(n, w_rep), 0.05), 0.0, 1.25)
                                         spec_sum += s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
                                     }
@@ -982,6 +988,18 @@ impl Lights {
         self.all = true
     }
 
+    /// Runs the 5-stage light reduction for `field` (over bound `b`) into `self.one`/`self.one_patches`.
+    fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound) {
+        label("lights_gathered")
+        let g = light_grid(b)
+        let cols = g.n.x * g.n.y
+        dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
+        dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
+        dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
+        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), one: mut self.one), over: 1)
+        dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
+    }
+
     /// Field `field`'s light and six oriented patches summed (in its own frame: a kind's) into
     /// `out[slot]` and `out_patches[slot * 6 .. slot * 6 + 6]`.
     pub fn summed_into<M: Field<Substance>>(
@@ -995,14 +1013,7 @@ impl Lights {
         if !(b.radius > 0.0 && b.radius < 1.0e4) {
             return
         }
-        label("lights_gathered")
-        let g = light_grid(b)
-        let cols = g.n.x * g.n.y
-        dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
-        dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
-        dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
-        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), one: mut self.one), over: 1)
-        dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
+        self.reduce_field(field, b)
         copy(self.one.span(0, 1), out.span_mut(slot, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), out_patches.span_mut(slot * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }
@@ -1028,14 +1039,7 @@ impl Lights {
             return
         }
         self.states[s] = state
-        label("lights_gathered")
-        let g = light_grid(b)
-        let cols = g.n.x * g.n.y
-        dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
-        dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
-        dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
-        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), one: mut self.one), over: 1)
-        dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
+        self.reduce_field(field, b)
         copy(self.one.span(0, 1), self.lights.span_mut(s, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), self.patches.span_mut(s * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }
@@ -1054,7 +1058,7 @@ impl Lights {
                 }
                 self.states[j] = 0
             } else {
-                if self.all || self.decided[j] + 1 != self.frames {
+                if self.all || self.decided[j] + 1 != self.frames || self.keys[j] != self.was[j] {
                     again = again | (1 << j)
                 }
                 self.decided[j] = self.frames

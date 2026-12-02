@@ -35,6 +35,9 @@ pub trait Height: Copy {
     /// Whether any point of this heightfield emits light: false by default (seas, terrain).
     const MAY_EMIT: bool = false
 
+    /// Whether any point of this heightfield carries procedural surface bump relief.
+    const MAY_BUMP: bool = false
+
     /// Elevation, normal, and substance at world horizontal point `xz`.
     fn height_at(self, xz: vec2) -> HeightSample
 
@@ -91,16 +94,15 @@ impl<H: Height + GpuData + StateHash> StateHash for HeightField<H> {
         self.lo.state_hash(mut hs)
         self.hi.state_hash(mut hs)
         self.slope.state_hash(mut hs)
+        self.material.state_hash(mut hs)
     }
 }
 
 impl<H: Height + GpuData + StateHash> Surface for HeightField<H> {
     fn distance(self, p: vec3) -> f32 {
         let bd = box_distance(p, 0.5 * (self.lo + self.hi), 0.5 * (self.hi - self.lo))
-        if bd > 0.0 {
-            return bd
-        }
-        let above = (p.y - self.h.elevation(p.xz)) * self.inv_steep
+        let qxz = clamp(p.xz, self.lo.xz, self.hi.xz)
+        let above = (p.y - self.h.elevation(qxz)) * self.inv_steep
         max(above, bd)
     }
 
@@ -116,7 +118,7 @@ impl<H: Height + GpuData + StateHash> Surface for HeightField<H> {
         let bd = box_distance(p, 0.5 * (self.lo + self.hi), 0.5 * (self.hi - self.lo))
         if bd > 0.0 {
             if p.y > self.hi.y {
-                if d.y >= 0.02 {
+                if d.y >= 0.0 {
                     return most
                 }
                 if d.y < -1.0e-5 {
@@ -124,7 +126,7 @@ impl<H: Height + GpuData + StateHash> Surface for HeightField<H> {
                     return min(most, max(bd, t_top / over))
                 }
             }
-            return bd
+            return max(bd, (p.y - self.h.elevation(clamp(p.xz, self.lo.xz, self.hi.xz))) * self.inv_steep)
         }
         let vert = p.y - self.h.elevation(p.xz)
         if vert <= 0.0 {
@@ -132,11 +134,11 @@ impl<H: Height + GpuData + StateHash> Surface for HeightField<H> {
         }
         let iso = vert * self.inv_steep
         let denom = self.slope * length(d.xz) - d.y
-        if denom <= 1.0e-4 {
+        if denom <= 0.0 {
             let t_top = if d.y > 1.0e-5 { (self.hi.y - p.y) / d.y + 0.01 } else { most }
             return min(most, max(iso, t_top / over))
         }
-        min(most, max(iso, vert / (denom * over)))
+        min(most, max(iso, vert / max(denom * over, 1.0e-12)))
     }
 
     fn bound(self) -> Bound {
@@ -166,6 +168,6 @@ impl<H: Height + GpuData + StateHash> Field<Substance> for HeightField<H> {
     }
 
     fn field_facts(self) -> FieldFacts {
-        FieldFacts::asserted(1.0, H::HAS_TRANSMISSIVE, H::MAY_EMIT, true, true, true)
+        FieldFacts::asserted(1.0, H::HAS_TRANSMISSIVE, H::MAY_EMIT, true, true, true, may_bump: H::MAY_BUMP)
     }
 }

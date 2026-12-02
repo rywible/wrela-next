@@ -82,14 +82,21 @@ fn sample_catmull_rom(tex: Texture<Rgba16Float>, smp: Sampler, uv: vec2, tex_siz
     vec4(max(res.xyz, vec3(0.0)), max(c2.w, 0.0))
 }
 
-/// Brightness held gently in [0, 4) so one bright HDR firefly doesn't own a pixel's mean (Karis)
-/// without introducing strong Jensen darkening bias on linear-HDR lit surfaces (luma ~ 0..2).
+/// Brightness held gently in [0, 4) using YCoCg's own `Y` weight (`0.25*r + 0.5*g + 0.25*b`) so
+/// every point inside a YCoCg neighbourhood AABB stays strictly below 4.0 and `unsquashed` can
+/// never hit the `0.002` denominator floor on saturated blues or reds.
+fn squash_luma(c: vec3) -> f32 {
+    0.25 * c.x + 0.5 * c.y + 0.25 * c.z
+}
+
 fn squashed(c: vec3) -> vec3 {
-    c / (1.0 + 0.25 * luma(max(c, vec3(0.0))))
+    let p = max(c, vec3(0.0))
+    p / (1.0 + 0.25 * squash_luma(p))
 }
 
 fn unsquashed(c: vec3) -> vec3 {
-    min(max(c, vec3(0.0)) / max(1.0 - 0.25 * luma(max(c, vec3(0.0))), 0.002), vec3(60000.0))
+    let p = max(c, vec3(0.0))
+    min(p / max(1.0 - 0.25 * squash_luma(p), 0.002), vec3(60000.0))
 }
 
 fn ycocg(c: vec3) -> vec3 {
@@ -116,7 +123,7 @@ fn upscaled(
     full: View,
     low_v: View,
     last_v: View,
-    scale: f32,
+    scale: vec2,
     valid: u32,
     which: Texture<R32Uint>,
     moves: [vec4],
@@ -180,7 +187,7 @@ fn upscaled(
     // (Where a thing's matter is, where it was: its own motion since, `store::Store::motions`.)
     let p = if near_w > 0 && near_w - 1 < moves_n { Quat { v: moves[(near_w - 1) * 2] }.rotate(here) + moves[(near_w - 1) * 2 + 1].xyz } else { here }
     let was = last_v.pixel_of(p)
-    if was.x < 0.0 || was.y < 0.0 || was.x > last_v.size.x || was.y > last_v.size.y {
+    if !(was.x >= 0.0 && was.y >= 0.0 && was.x <= last_v.size.x && was.y <= last_v.size.y) {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
     }
     let motion = length(was - pixel.position.xy)
@@ -193,12 +200,14 @@ fn upscaled(
     // is preserved without ghosting moving edges.
     let mu = m1 * (1.0 / 9.0)
     let sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)))
+    let hy = ycocg(squashed(h.xyz))
+    let luma_div = abs(hy.x - mu.x)
     // Reactive mask for moving direct fields / grain swarms (`near_w == 0`), refractive glass,
-    // and intense HDR spell emitters, active only under motion or temporal divergence so static
-    // frames still converge cleanly to full Halton(2,3) supersampling.
+    // and intense HDR spell emitters, active under motion OR strong temporal divergence so animated
+    // spells/glass stay crisp even with a static camera while still frames converge cleanly.
     let moving_dyn = near_w == 0 && near_t > 0.0
     var reactive: f32 = 0.0
-    if motion > 0.125 {
+    if motion > 0.125 || luma_div > 0.12 {
         if moving_dyn {
             reactive = max(reactive, 0.72)
         }
@@ -212,7 +221,6 @@ fn upscaled(
     let gamma = mix(3.0, 1.15, clamp(max(motion * 2.0, reactive), 0.0, 1.0))
     let vlo = max(lo, mu - sigma * gamma)
     let vhi = min(hi, mu + sigma * gamma)
-    let hy = ycocg(squashed(h.xyz))
     let held = clamp(hy, vlo, vhi)
     let clip_dist = length(hy - held)
     if moving_dyn && clip_dist > 0.03 {
@@ -266,15 +274,6 @@ pub fn upscale() -> Upscale {
 }
 
 impl Upscale {
-    /// The screen's picture: the history written last.
-    pub fn shown(self) {
-        if self.into_a {
-            picture::screen::show(self.hist_b)
-        } else {
-            picture::screen::show(self.hist_a)
-        }
-    }
-
     /// The full picture (`full`, the screen's size, unjittered) from this frame's smaller one
     /// (`low`, drawn through `low_v`, its surfaces `place`) and the history, into `picture`.
     pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rgba32Float>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, full: View, low_v: View) {
@@ -287,7 +286,7 @@ impl Upscale {
             self.width = w
             self.height = h
         }
-        let scale = full.size.x / low_v.size.x
+        let scale = full.size / max(low_v.size, vec2(1.0))
         label("march_upscale")
         let valid: u32 = if self.valid { 1 } else { 0 }
         if self.into_a {

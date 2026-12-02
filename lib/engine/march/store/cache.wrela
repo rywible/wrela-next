@@ -1,0 +1,926 @@
+// Atlas brick index, ask-queue ranking and cut, eviction/slot allocation, and brick baking
+// compute kernels for the store.
+
+use march::baked::{
+    BARE_BIT, BRICK, GONE, HELD, INDEX_W, JOIN_RISE, LEVELS, NO_CELL, NO_SLOT, NearGrid, OUTSIDE,
+    Placing, STUFF_TEX, TEX, WAYS, brick_at, bucket_of, cell_what, joined_of, key_word, placing_of,
+    survey_cell,
+}
+use march::store::codec::boxes_meet
+use march::store::grids::{first_holder, holders_in}
+use march::survey::SAMPLES
+use matter::matter::Matter
+use matter::substance::Substance
+use picture::eye::View
+use std::field::Field
+use std::gpu::{
+    Atomics, DispatchArgs, GlobalId, R16Float, Rg32Uint, Rgba16Float, Rgba32Float, Slots,
+    Texels3d, Texture, Texture3d,
+}
+
+/// The bricks asked for that a frame holds (an index each is put in by its key: two that meet
+/// there, one waits a frame), and the bricks a frame takes and bakes at the most.
+pub(package) const ASKS: u32 = 32768
+pub const JOBS: u32 = 4096
+/// The store's finest voxel (m) where its space allows it: a pixel's footprint 30 cm off a
+/// 1280-wide eye, and less than a pixel's footprint 60 cm off one 2560 wide.
+pub(package) const FINE: f32 = 0.00025
+/// The frames a brick is kept after it was last seen; what a coarsest brick is marked used at
+/// (`PINNED`: kept while its kind is in the store); and the bit of a job's depth that says it is one.
+const KEEP: u32 = 30
+/// The store's first frame's number: far enough past 0 that a slot never used (its frame 0) is
+/// past `KEEP` from the first frame on.
+pub(package) const FIRST_FRAME: u32 = 1000
+/// The slots round the atlas a job tries for one free (`store_take`): a store near full has few.
+const TAKE_TRIES: u32 = 32
+/// The pinned slots a job passes at the most as it tries for one (`store_take`).
+const PINNED_PASSED: u32 = 480
+const PINNED: u32 = 0xFFFFFFF0
+pub(package) const PIN_BIT: u32 = 0x80000000
+/// The words of a pin (`Store::pins`), and the most bricks a kind's first bricks finer than its
+/// coarsest may be (`Store::first_level`).
+pub(package) const PIN_WORDS: u32 = 3
+pub(package) const FIRST_MOST: u32 = 512
+/// The level whose brick is a cell of a split cell's own grid (`march::survey::SUB` a cell's side):
+/// where a ray toward the sun starts to read a cell's bricks (`sun_bricks`).
+pub(package) const SUB_LEVEL: u32 = LEVELS - 3
+/// The words of a brick asked for (its key's first word and 1, its depth, a check of the two,
+/// and its rank, `rank_of`: the highest are taken first) and of a job (the same two, its slot,
+/// and the key that was in the slot: 0 for none).
+pub(package) const ASK_WORDS: u32 = 4
+pub(package) const JOB_WORDS: u32 = 5
+/// The ranks of a brick asked for (`rank_of`), and how many a level of lateness spans.
+pub(package) const RANKS: u32 = 64
+const RANK_STEPS: f32 = 16.0
+/// The share of the GPU's step one dispatch of a bake may be.
+pub(package) const RUN_SHARE: f32 = 0.25
+
+/// The kinds a store holds at once at the most, the words of a kind's part of the store's space,
+/// and what is said of a kind that has none.
+pub const KINDS: u32 = 32
+pub(package) const KIND_WORDS: u32 = 8
+pub(package) const NO_KIND: u32 = 0xFFFFFFFF
+pub(package) const PARTNER_LEVELS: u32 = 2
+/// The words of a run's description (`store_runs`) and maximum runs per bake.
+pub(package) const RUN_WORDS: u32 = 4
+pub(package) const RUNS: u32 = 16384
+
+/// A frame's counts: seen surfaces, lateness histogram, and ask/take/eviction counters.
+pub(package) const C_SEEN: u32 = 0
+pub(package) const C_LATE: u32 = 1
+pub(package) const C_ASKED: u32 = C_LATE + LEVELS + 1
+pub(package) const C_TAKEN: u32 = C_ASKED + 1
+pub(package) const C_REFUSED: u32 = C_ASKED + 2
+pub(package) const C_FULL: u32 = C_ASKED + 3
+pub(package) const C_OVER: u32 = C_ASKED + 4
+pub(package) const COUNTS: u32 = C_ASKED + 5
+
+/// The check word of a brick asked for: two keys written to one place at once leave words of
+/// both, which this tells from a key.
+fn checked(w: u32, z: u32) -> u32 {
+    w ^ z.wrapping_mul(2654435761)
+}
+
+/// What the index as it is kept holds for the brick of key `key` (its first word) and depth
+/// `z`: its slot, or `NO_SLOT`.
+pub(package) fn found_key(index: [u32], mask: u32, key: u32, z: u32) -> u32 {
+    let w = key + 1
+    let b = bucket_of(key, z, mask) * WAYS
+    var slot = NO_SLOT
+    var more = true
+    for j in 0..WAYS {
+        if more {
+            let e = (b + j) * 2
+            if index[e] == 0 {
+                more = false
+            } else if index[e] == w && (index[e + 1] >> 19) == z {
+                slot = index[e + 1] & 524287
+                more = false
+            }
+        }
+    }
+    slot
+}
+
+/// What the index holds for the brick of key `key` (either full or bare) and depth `z`: its
+/// slot, or `NO_SLOT`. Both keys hash to one bucket (`bucket_of`), so one bucket read checks both.
+pub(package) fn found_any_key(index: [u32], mask: u32, key: u32, z: u32) -> u32 {
+    let w = key + 1
+    let wb = (key | BARE_BIT) + 1
+    let b = bucket_of(key, z, mask) * WAYS
+    var slot = NO_SLOT
+    var more = true
+    for j in 0..WAYS {
+        if more {
+            let e = (b + j) * 2
+            let iw = index[e]
+            if iw == 0 {
+                more = false
+            } else if (iw == w || iw == wb) && (index[e + 1] >> 19) == z {
+                slot = index[e + 1] & 524287
+                more = false
+            }
+        }
+    }
+    slot
+}
+
+/// What the index holds for the brick of level `k` at `c` as an eye sees it.
+pub(package) fn found_in(index: [u32], mask: u32, k: u32, c: vec3u) -> u32 {
+    found_key(index, mask, key_word(k, c), c.z)
+}
+
+/// Asks for the brick of level `k` at `c`, of rank `rank` (`rank_of`).
+fn ask(asks: mut Atomics<u32>, k: u32, c: vec3u, rank: u32) {
+    ask_key(mut asks, key_word(k, c), c.z, rank)
+}
+
+/// The rank of a brick an eye's point would be read without by `late` levels coarser than its
+/// pixel asks (`RANKS`, a fraction of a level): the later, the higher. Of two points read a level
+/// coarse, the one whose pixel asks nearest the next level finer is about to be read two levels
+/// coarse as the eye comes nearer, and its brick is taken first.
+fn rank_of(late: f32) -> u32 {
+    1 + min(u32(max(late, 0.0) * RANK_STEPS), RANKS - 2)
+}
+
+/// Asks for a brick a ray toward the sun would read (key `key`, depth `z`), where no other ask
+/// holds its place in the list: an eye's asks come first, and a frame's rays toward the sun ask
+/// for more than the list holds.
+pub(package) fn ask_spare(asks: mut Atomics<u32>, key: u32, z: u32) {
+    let w = key + 1
+    let i = bucket_of(w, z, ASKS - 1) * ASK_WORDS
+    // `asks[i + 3]` holds `rank + 1` (0 = empty, 1 = rank 0 / spare, 2..RANKS = eye asks):
+    // raising 0 -> 1 atomically claims an empty bucket for a single writer.
+    if asks.max(i + 3, 1) >= 1 {
+        return
+    }
+    asks.store(i, w)
+    asks.store(i + 1, z)
+    asks.store(i + 2, checked(w, z))
+}
+
+/// Asks for the brick of key `key` and depth `z`, of rank `rank` (`rank_of`): where another ask
+/// holds its place in the list, the higher of the two (only the single caller that strictly raises
+/// `asks[i + 3]` writes the bucket's key).
+fn ask_key(asks: mut Atomics<u32>, key: u32, z: u32, rank: u32) {
+    let w = key + 1
+    let i = bucket_of(w, z, ASKS - 1) * ASK_WORDS
+    let tag = rank + 1
+    if asks.max(i + 3, tag) >= tag {
+        // (An ask as high, or higher, already claimed the place.)
+        return
+    }
+    asks.store(i, w)
+    asks.store(i + 1, z)
+    asks.store(i + 2, checked(w, z))
+}
+
+/// What a point `p` of a seen surface in a samples cell does, its pixel asking level `l` (a
+/// fraction of a level; the level asked, `want`, its floor): the finest brick there no finer than
+/// asked is marked used (a coarsest brick stays `PINNED`); where that is coarser than asked, each
+/// brick from a level finer than it to the one asked is asked for at once, ranked by how coarse
+/// the point is read without it (`rank_of`: a coarser before a finer, the later the sooner,
+/// `store_queue`); where it is the one asked and levels are blended, the next coarser is marked,
+/// or asked for. How many levels coarser than asked the brick is (`LEVELS` less `want` for none).
+fn seen_at(
+    p: vec3,
+    l: f32,
+    blend: u32,
+    origin: vec3,
+    fine: f32,
+    mask: u32,
+    frame: u32,
+    index: [u32],
+    used: mut Atomics<u32>,
+    asks: mut Atomics<u32>,
+) -> u32 {
+    let lc = clamp(l, 0.0, f32(LEVELS - 1))
+    let want = u32(floor(lc))
+    var first = LEVELS
+    var slot = NO_SLOT
+    for step in 0..LEVELS {
+        let k = want + step
+        if slot == NO_SLOT && k < LEVELS {
+            let s = found_in(index, mask, k, brick_at(p, origin, fine, k))
+            if s != NO_SLOT {
+                slot = s
+                first = k
+            }
+        }
+    }
+    if slot != NO_SLOT && used.load(slot) < frame {
+        let _ = used.max(slot, frame)
+    }
+    if first > want {
+        for step in 0..LEVELS {
+            let k = want + step
+            if k < first {
+                ask(mut asks, k, brick_at(p, origin, fine, k), rank_of(f32(k + 1) - lc))
+            }
+        }
+    } else if blend != 0 && want + 1 < LEVELS {
+        let c2 = brick_at(p, origin, fine, want + 1)
+        let s2 = found_in(index, mask, want + 1, c2)
+        if s2 == NO_SLOT {
+            ask(mut asks, want + 1, c2, 0)
+        } else if used.load(s2) < frame {
+            let _ = used.max(s2, frame)
+        }
+    }
+    first - want
+}
+
+/// Whether instance `pl`'s kind's tree says the store's point `q` is in a samples cell.
+fn in_samples(trees: [u32], cells: [u32], pl: Placing, q: vec3) -> bool {
+    let w = survey_cell(trees, cells, pl.kind, q)
+    w != OUTSIDE && cell_what(w) == SAMPLES
+}
+
+/// Every other pixel each way of a drawn frame seen (`Store::tend`): its surface (`place`: how
+/// far along its ray, 0 for none) through `v`, a pixel `pixel` m wide a metre off, `bias` levels
+/// added to what it asks; asked of each instance that holds it where its kind's tree says
+/// samples (`in_samples`: a plane or empty node has no bricks), and its lateness the most of
+/// theirs.
+@compute(8, 8)
+pub(package) fn store_seen(
+    v: View,
+    pixel: f32,
+    bias: f32,
+    blend: u32,
+    origin: vec3,
+    fine: f32,
+    mask: u32,
+    frame: u32,
+    grid: NearGrid,
+    near: [u32],
+    places: [u32],
+    trees: [u32],
+    cells: [u32],
+    place: Texture<Rgba32Float>,
+    index: [u32],
+    used: mut Atomics<u32>,
+    asks: mut Atomics<u32>,
+    counts: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let x = id.x * 2
+    let y = id.y * 2
+    if f32(x) >= v.size.x || f32(y) >= v.size.y {
+        return
+    }
+    let s = place.load(x, y)
+    if s.w <= 0.0 {
+        return
+    }
+    let l = log2(max(s.w * pixel, 1.0e-9) / fine) + bias
+    let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
+    let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+    let p = v.at + d * s.w
+    // (And a few voxels before the surface along the ray, where the ray's last steps read.)
+    let before = p - d * (3.0 * fine * f32(1 << want))
+    // A pixel's ray meets the surface where it passes within half the pixel's footprint of it
+    // (as the marcher's does): a brick beside the surface's own, across a face that is nearer
+    // than that, is where such a ray stops past an edge, and is asked for too (no hit lands in
+    // it, so nothing else would ask it).
+    let reach = 0.5 * s.w * pixel
+    let side = fine * f32(BRICK << want)
+    var late: u32 = 0
+    var held = false
+    let (ha, hb) = holders_in(grid, near, places, p)
+    for jh in 0..HELD {
+        let i = if jh == 0 { ha.x } else if jh == 1 { ha.y } else if jh == 2 { ha.z } else if jh == 3 { ha.w } else if jh == 4 { hb.x } else if jh == 5 { hb.y } else if jh == 6 { hb.z } else { hb.w }
+        if i != NO_CELL {
+            let pl = placing_of(places, i)
+            let q = pl.to_store(p)
+            if pl.holds(q) {
+                if in_samples(trees, cells, pl, q) {
+                    held = true
+                    late = max(late, seen_at(q, l, blend, origin, fine, mask, frame, index, mut used, mut asks))
+                    // (A part of a body is read by its partners `PARTNER_LEVELS` coarser.)
+                    if joined_of(places, i).1 > 0.0 {
+                        let _ = seen_at(q, l + f32(PARTNER_LEVELS), 0, origin, fine, mask, frame, index, mut used, mut asks)
+                    }
+                }
+                let qb = pl.to_store(before)
+                if in_samples(trees, cells, pl, qb) {
+                    let _ = seen_at(qb, l, blend, origin, fine, mask, frame, index, mut used, mut asks)
+                }
+                let u = (q - origin) / side
+                let w = u - floor(u)
+                let m = reach / side
+                for a in 0..3 {
+                    let e = if a == 0 { vec3(1.0, 0.0, 0.0) } else if a == 1 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }
+                    let wa = if a == 0 { w.x } else if a == 1 { w.y } else { w.z }
+                    let qn = if wa < m { q - e * reach } else { q + e * reach }
+                    if (wa < m || wa > 1.0 - m) && in_samples(trees, cells, pl, qn) {
+                        let _ = seen_at(qn, l, blend, origin, fine, mask, frame, index, mut used, mut asks)
+                    }
+                }
+            }
+        }
+    }
+    if held {
+        counts.add(i: C_SEEN, value: 1)
+        counts.add(i: C_LATE + late, value: 1)
+    }
+}
+
+/// The bricks along a ray beside an outline that are asked for (`store_outline`).
+const GRAZED: u32 = 8
+
+/// Each pixel of a drawn frame (`place`, through `v`, a pixel `pixel` m wide a metre off, `bias`
+/// levels added to what it asks) whose surface is beside a pixel that sees past it (to nothing,
+/// or to something farther): the field's outline is half a pixel wider than its surface, and
+/// where the samples' outline is narrower (a rounded edge, a brick not there) no surface of the
+/// pixel beside is seen, so nothing would ask for the brick its ray grazes. That ray is asked
+/// for from this surface's depth on, a brick at a time for `GRAZED` bricks (at a grazing angle
+/// a pixel spans many voxels of a face, and the edge is as far behind the surface seen), through
+/// the first instance that holds the ray, as a seen surface is (`seen_at`: what is there is
+/// marked used, and the bricks finer than it to the one asked, asked for).
+@compute(8, 8)
+pub(package) fn store_outline(
+    v: View,
+    pixel: f32,
+    bias: f32,
+    origin: vec3,
+    fine: f32,
+    mask: u32,
+    frame: u32,
+    grid: NearGrid,
+    near: [u32],
+    places: [u32],
+    trees: [u32],
+    cells: [u32],
+    place: Texture<Rgba32Float>,
+    index: [u32],
+    used: mut Atomics<u32>,
+    asks: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if f32(id.x) >= v.size.x || f32(id.y) >= v.size.y {
+        return
+    }
+    let s = place.load(id.x, id.y)
+    if s.w <= 0.0 {
+        return
+    }
+    let l = log2(max(s.w * pixel, 1.0e-9) / fine) + bias
+    let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
+    let side = fine * f32(BRICK << want)
+    for nb in 0..4 {
+        let nx = if nb == 0 { id.x + 1 } else if nb == 1 { max(id.x, 1) - 1 } else { id.x }
+        let ny = if nb == 2 { id.y + 1 } else if nb == 3 { max(id.y, 1) - 1 } else { id.y }
+        if f32(nx) < v.size.x && f32(ny) < v.size.y && (nx != id.x || ny != id.y) {
+            let o = place.load(nx, ny)
+            if o.w <= 0.0 || o.w > s.w * 1.05 {
+                let dn = v.ray(vec2(f32(nx) + 0.5, f32(ny) + 0.5))
+                // (The instance that holds the ray where it starts holds it for these bricks.)
+                let i = first_holder(grid, near, places, v.at + dn * s.w)
+                if i != NO_CELL {
+                    let pl = placing_of(places, i)
+                    for g in 0..GRAZED {
+                        let tn = s.w + f32(g) * side
+                        if o.w <= 0.0 || tn < o.w {
+                            let q = pl.to_store(v.at + dn * tn)
+                            if pl.holds(q) && in_samples(trees, cells, pl, q) {
+                                let _ = seen_at(q, l, 0, origin, fine, mask, frame, index, mut used, mut asks)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Each brick asked for counted under its rank (`id.x` its place among those asked for; `ranks`,
+/// `RANKS` of them), for `store_cut`.
+@compute(64)
+pub(package) fn store_ranked(asks: [u32], ranks: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= ASKS {
+        return
+    }
+    let i = id.x * ASK_WORDS
+    let w = asks[i]
+    let z = asks[i + 1]
+    if w == 0 || asks[i + 2] != checked(w, z) {
+        return
+    }
+    let tag = asks[i + 3]
+    let r = if tag > 0 { min(tag - 1, RANKS - 1) } else { 0 }
+    let _ = ranks.add(i: r, value: 1)
+}
+
+/// The rank a frame's jobs are cut at (into `ranks`' last word): the highest whose bricks asked
+/// for, with all those ranked above it, are more than the jobs left of `most` (those queued
+/// already, `state`'s second word: a kind's coarsest bricks); 0 where all are taken.
+@compute(64)
+pub(package) fn store_cut(most: u32, state: [u32], ranks: mut Atomics<u32>, id: GlobalId) {
+    if id.x != 0 {
+        return
+    }
+    let room = most - min(state[1], most)
+    var above: u32 = 0
+    var cut: u32 = 0
+    var found = false
+    for s in 0..RANKS {
+        let r = RANKS - 1 - s
+        if !found {
+            above += ranks.load(r)
+            if above > room {
+                cut = r
+                found = true
+            }
+        }
+    }
+    ranks.store(RANKS, cut)
+}
+
+/// Each brick asked for takes a job (`id.x` its place among those asked for), `most` a frame:
+/// its key into the job's first two words (its slot is `store_take`'s to say). The highest
+/// ranks first (`rank_of`), so what is most late is baked first: in turns, `turn` 0 takes
+/// those ranked above the frame's cut (`store_cut`: all of them are taken), 1 those at it, as
+/// many as are left, and leaves those below.
+@compute(64)
+pub(package) fn store_queue(most: u32, turn: u32, asks: mut Atomics<u32>, ranks: [u32], jobs: mut Atomics<u32>, state: mut Atomics<u32>, counts: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= ASKS {
+        return
+    }
+    let i = id.x * ASK_WORDS
+    let w = asks.load(i)
+    let z = asks.load(i + 1)
+    let chk = asks.load(i + 2)
+    let tag = asks.load(i + 3)
+    // Clear the ask bucket on the second pass so the CPU never has to upload a zero buffer.
+    if turn == 1 {
+        asks.store(i, 0)
+        asks.store(i + 3, 0)
+    }
+    if w == 0 || chk != checked(w, z) {
+        return
+    }
+    let r = if tag > 0 { min(tag - 1, RANKS - 1) } else { 0 }
+    let cut = ranks[RANKS]
+    if (turn == 0) != (r > cut) {
+        return
+    }
+    counts.add(i: C_ASKED, value: 1)
+    if r < cut {
+        let _ = counts.add(i: C_OVER, value: 1)
+        return
+    }
+    let j = state.add(i: 1, value: 1)
+    if j >= most {
+        let _ = counts.add(i: C_OVER, value: 1)
+        return
+    }
+    jobs.store(j * JOB_WORDS + 1, z)
+    jobs.store(j * JOB_WORDS, w)
+}
+
+/// Each job of the frame (`id.x`) listed under the kind whose part of the store's space holds
+/// its brick's middle (`boxes`, `kinds` of them): its place in the kind's list is the kind's
+/// count, and the count one more. A job no kind's part holds is no job (its first word 0).
+@compute(64)
+pub(package) fn store_sorted(most: u32, kinds: u32, boxes: [u32], origin: vec3, fine: f32, jobs: mut Atomics<u32>, listed: mut Atomics<u32>, lists: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= most {
+        return
+    }
+    let o = id.x * JOB_WORDS
+    let w = jobs.load(o)
+    if w == 0 {
+        return
+    }
+    let key = w - 1
+    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    // (A pinned job's depth carries `PIN_BIT` till it is taken: its place is the depth's own bits.)
+    let c = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs.load(o + 1) & 0x7FFFFFFF)) + vec3(0.5)) * side
+    var found = false
+    for k in 0..KINDS {
+        if !found && k < kinds {
+            let b = k * KIND_WORDS
+            let lo = vec3(bitcast_f32(boxes[b]), bitcast_f32(boxes[b + 1]), bitcast_f32(boxes[b + 2]))
+            let hi = vec3(bitcast_f32(boxes[b + 4]), bitcast_f32(boxes[b + 5]), bitcast_f32(boxes[b + 6]))
+            if c.x >= lo.x && c.y >= lo.y && c.z >= lo.z && c.x <= hi.x && c.y <= hi.y && c.z <= hi.z {
+                found = true
+                let n = listed.add(i: k, value: 1)
+                lists.store(k * JOBS + n, id.x)
+            }
+        }
+    }
+    if !found {
+        jobs.store(o, 0)
+    }
+}
+
+/// Each run of a frame's bake (`id.x`, `count` of them: `descs`, `RUN_WORDS` a run) as the
+/// groups it dispatches: its kind's jobs listed from its first, as many as it takes at the most,
+/// each `descs`' invocations.
+@compute(64)
+pub(package) fn store_runs(count: u32, descs: [u32], listed: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
+    if id.x >= count {
+        return
+    }
+    let o = id.x * RUN_WORDS
+    let have = listed[descs[o]]
+    let first = descs[o + 1]
+    let n = if have > first { min(have - first, descs[o + 2]) } else { 0 }
+    args[id] = DispatchArgs { x: (n * descs[o + 3] + 63) / 64, y: 1, z: 1 }
+}
+
+/// Each job takes the next slot round the atlas whose brick was not used for `KEEP` frames, of
+/// `TAKE_TRIES` tried (a `PINNED` slot, a kind's first brick, never is, and is passed untried, up to
+/// `PINNED_PASSED`); one that finds none is no
+/// job (its first word 0). A job whose depth has `PIN_BIT` (a coarsest brick asked when its kind
+/// was found) pins its slot, and the bit is taken off its depth. `state` holds the place round
+/// the atlas and the jobs queued this frame; `keys` each slot's key.
+@compute(64)
+pub(package) fn store_take(
+    frame: u32,
+    slots: u32,
+    most: u32,
+    used: mut Atomics<u32>,
+    parts: mut Atomics<u32>,
+    keys: mut Atomics<u32>,
+    jobs: mut Atomics<u32>,
+    state: mut Atomics<u32>,
+    counts: mut Atomics<u32>,
+    kinds: u32,
+    boxes: [u32],
+    origin: vec3,
+    fine: f32,
+    kind_of: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let j = id.x
+    if j >= most {
+        return
+    }
+    let o = j * JOB_WORDS
+    let w = jobs.load(o)
+    if w == 0 {
+        return
+    }
+    let zp = jobs.load(o + 1)
+    let z = zp & 0x7FFFFFFF
+    let want_used = if zp & PIN_BIT != 0 { PINNED } else { frame }
+    var slot = NO_SLOT
+    // (A pinned slot is not a try: a kind's first bricks lie in a run as long as its load, which
+    // a job passes, up to `PINNED_PASSED` of them.)
+    var tries: u32 = 0
+    for _t in 0..(TAKE_TRIES + PINNED_PASSED) {
+        if slot == NO_SLOT && tries < TAKE_TRIES {
+            let s = state.add(i: 0, value: 1) % slots
+            let u = used.load(s)
+            if u != PINNED {
+                tries += 1
+                if u + KEEP < frame {
+                    let (_, claimed) = used.compare_exchange_weak(s, u, want_used)
+                    if claimed {
+                        slot = s
+                    }
+                }
+            }
+        }
+    }
+    if slot == NO_SLOT {
+        jobs.store(o, 0)
+        let _ = counts.add(i: C_REFUSED, value: 1)
+        return
+    }
+    parts.store(slot, 0)
+    jobs.store(o + 1, z)
+    jobs.store(o + 2, slot)
+    jobs.store(o + 3, keys.load(slot * 2))
+    jobs.store(o + 4, keys.load(slot * 2 + 1))
+    keys.store(slot * 2, w)
+    keys.store(slot * 2 + 1, z)
+    // (Its kind: the one whose part of the store's space holds it, `kinds_slotted`'s to read.)
+    kind_of.store(slot, kind_holding(kinds, boxes, origin, fine, w - 1, z))
+    let _ = counts.add(i: C_TAKEN, value: 1)
+}
+
+/// Each job's slot's old brick leaves the index, as it is kept and as the marcher reads it.
+@compute(64)
+pub(package) fn store_drop(mask: u32, jobs: [u32], index: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, id: GlobalId) {
+    if id.x >= JOBS {
+        return
+    }
+    let o = id.x * JOB_WORDS
+    let old = jobs[o + 3]
+    if jobs[o] == 0 || old == 0 {
+        return
+    }
+    let z = jobs[o + 4]
+    let slot = jobs[o + 2]
+    let b = bucket_of(old - 1, z, mask) * WAYS
+    for j in 0..WAYS {
+        let e = b + j
+        if index.load(e * 2) == old && index.load(e * 2 + 1) == ((z << 19) | (slot & 524287)) {
+            index.store(e * 2, GONE)
+            seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(GONE, 0))
+        }
+    }
+}
+
+@compute(64)
+pub(package) fn store_forgot(lo: vec3, hi: vec3, origin: vec3, fine: f32, slots: u32, mask: u32, keys: mut Atomics<u32>, used: mut Atomics<u32>, index: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, id: GlobalId) {
+    let s = id.x
+    if s >= slots {
+        return
+    }
+    let w = keys.load(s * 2)
+    if w == 0 {
+        return
+    }
+    let key = w - 1
+    let z = keys.load(s * 2 + 1)
+    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    let blo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) * side
+    let bhi = blo + vec3(side)
+    if !boxes_meet(blo, bhi, lo, hi) {
+        return
+    }
+    let b = bucket_of(key, z, mask) * WAYS
+    for j in 0..WAYS {
+        let e = b + j
+        if index.load(e * 2) == w && index.load(e * 2 + 1) == ((z << 19) | (s & 524287)) {
+            index.store(e * 2, GONE)
+            seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(GONE, 0))
+        }
+    }
+    keys.store(s * 2, 0)
+    keys.store(s * 2 + 1, 0)
+    used.store(s, 0)
+}
+
+/// Each job's brick enters the index, as it is kept and as the marcher reads it: a full brick
+/// replaces any bare entry for the same brick in its bucket, else claims the first entry that is
+/// free or whose brick has gone, claimed against the other jobs of the frame. If the bucket is
+/// full, the job and its slot are released so nothing bakes into an unreachable slot.
+@compute(64)
+pub(package) fn store_put(mask: u32, jobs: mut Atomics<u32>, keys: mut Atomics<u32>, used: mut Atomics<u32>, index: mut Atomics<u32>, seen: mut Texels3d<Rg32Uint>, counts: mut Atomics<u32>, id: GlobalId) {
+    if id.x >= JOBS {
+        return
+    }
+    let o = id.x * JOB_WORDS
+    let w = jobs.load(o)
+    if w == 0 {
+        return
+    }
+    let z = jobs.load(o + 1)
+    let slot = jobs.load(o + 2)
+    let v = (z << 19) | (slot & 524287)
+    let b = bucket_of(w - 1, z, mask) * WAYS
+    var put = false
+    if (w - 1) & BARE_BIT == 0 {
+        let wb = ((w - 1) | BARE_BIT) + 1
+        for j in 0..WAYS {
+            if !put {
+                let e = b + j
+                let now = index.load(e * 2)
+                if now == wb {
+                    let old_v = index.load(e * 2 + 1)
+                    if (old_v >> 19) == z {
+                        let (_, did) = index.compare_exchange_weak(e * 2, wb, w)
+                        if did {
+                            index.store(e * 2 + 1, v)
+                            seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(w, v))
+                            let old_slot = old_v & 524287
+                            if old_slot != slot {
+                                keys.store(old_slot * 2, 0)
+                                keys.store(old_slot * 2 + 1, 0)
+                                used.store(old_slot, 0)
+                            }
+                            put = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for j in 0..WAYS {
+        let e = b + j
+        // (Free, or its brick gone: either is taken.)
+        var taken = false
+        for _t in 0..4 {
+            if !put && !taken {
+                let now = index.load(e * 2)
+                if now != 0 && now != GONE {
+                    taken = true
+                } else {
+                    let (_, did) = index.compare_exchange_weak(e * 2, now, w)
+                    if did {
+                        index.store(e * 2 + 1, v)
+                        seen.store_at(e % INDEX_W, (e / INDEX_W) % INDEX_W, e / (INDEX_W * INDEX_W), vec2u(w, v))
+                        put = true
+                    }
+                }
+            }
+        }
+    }
+    if !put {
+        keys.store(slot * 2, 0)
+        keys.store(slot * 2 + 1, 0)
+        used.store(slot, 0)
+        jobs.store(o, 0)
+        let _ = counts.add(i: C_FULL, value: 1)
+    }
+}
+
+/// A job's brick: its level, its place in bricks, and its slot's low corner in the atlas, in
+/// bricks.
+fn job_of(jobs: [u32], j: u32, ax: u32, ay: u32) -> (u32, vec3, vec3u) {
+    let o = j * JOB_WORDS
+    let key = jobs[o] - 1
+    let slot = jobs[o + 2]
+    (
+        (key >> 26) & 7,
+        vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs[o + 1])),
+        vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay)),
+    )
+}
+
+/// The distances of kind `kind`'s jobs' bricks (`lists`) from its `first` on: sample `id.x` of
+/// them (`TEX` cubed a brick), how far the kind's matter is from it (`Matter::far`), into the
+/// brick's slot.
+@compute(64)
+pub(package) fn store_far<M: Field<Substance>>(
+    m: Matter<M>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    kind: u32,
+    first: u32,
+    listed: [u32],
+    lists: [u32],
+    jobs: [u32],
+    out: mut Texels3d<R16Float>,
+    id: GlobalId,
+) {
+    let n = TEX * TEX * TEX
+    let r = first + id.x / n
+    if r >= listed[kind] {
+        return
+    }
+    let j = lists[kind * JOBS + r]
+    if jobs[j * JOB_WORDS] == 0 {
+        return
+    }
+    let (k, c, s) = job_of(jobs, j, ax, ay)
+    let t = id.x % n
+    let l = vec3u(t % TEX, (t / TEX) % TEX, t / (TEX * TEX))
+    let p = origin + (c * f32(BRICK) + vec3(l)) * (fine * f32(1 << k))
+    let at = s * TEX + l
+    out.store_at(at.x, at.y, at.z, clamp(m.far(p), -60000.0, 60000.0))
+}
+
+/// The substances of kind `kind`'s jobs' bricks from its `first` on: sample `id.x` of them
+/// (`STUFF_TEX` cubed a brick, one every other cell), what the kind's matter is made of there,
+/// into the brick's slot.
+@compute(64)
+pub(package) fn store_stuff<M: Field<Substance>>(
+    m: Matter<M>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    kind: u32,
+    first: u32,
+    listed: [u32],
+    lists: [u32],
+    jobs: [u32],
+    a: mut Texels3d<Rgba16Float>,
+    b: mut Texels3d<Rgba16Float>,
+    c: mut Texels3d<Rgba16Float>,
+    id: GlobalId,
+) {
+    let n = STUFF_TEX * STUFF_TEX * STUFF_TEX
+    let r = first + id.x / n
+    if r >= listed[kind] {
+        return
+    }
+    let j = lists[kind * JOBS + r]
+    if jobs[j * JOB_WORDS] == 0 || (jobs[j * JOB_WORDS] - 1) & BARE_BIT != 0 {
+        return
+    }
+    let (k, cc, s) = job_of(jobs, j, ax, ay)
+    let t = id.x % n
+    let l = vec3u(t % STUFF_TEX, (t / STUFF_TEX) % STUFF_TEX, t / (STUFF_TEX * STUFF_TEX))
+    let p = origin + (cc * f32(BRICK) + vec3(l) * 2.0) * (fine * f32(1 << k))
+    let sub = m.made_of(p)
+    let at = s * STUFF_TEX + l
+    a.store_at(at.x, at.y, at.z, vec4(sub.albedo, sub.roughness))
+    b.store_at(at.x, at.y, at.z, vec4(sub.given_off(), sub.metallic))
+    c.store_at(at.x, at.y, at.z, vec4(sub.ior, sub.transmission, sub.subsurface, sub.coat))
+}
+
+
+/// Which of a job's brick's eight parts (its halves along each axis: bit `x | y << 1 | z << 2`)
+/// hold surface, from its samples as baked: a part some sample of which is within a voxel of the
+/// surface; for a part of a body, of the surface or as far off it as its join can stand the
+/// joined surface (`JOIN_RISE` of its width, `kind_of` and `boxes`: its kind's). Into `parts` at
+/// the brick's slot.
+@compute(64)
+pub(package) fn store_parts(jobs: [u32], most: u32, ax: u32, ay: u32, atlas: Texture3d<R16Float>, fine: f32, kind_of: [u32], boxes: [u32], parts: mut Atomics<u32>, tight: mut Atomics<u32>, id: GlobalId) {
+    // (An invocation a part of a job: a GPU is fast across invocations.)
+    let j = id.x / 8
+    let part = id.x % 8
+    if j >= most {
+        return
+    }
+    let o = j * JOB_WORDS
+    if jobs[o] == 0 {
+        return
+    }
+    let slot = jobs[o + 2]
+    let voxel = fine * f32(1 << (((jobs[o] - 1) >> 26) & 7))
+    let kind = kind_of[slot]
+    let shell = if kind < KINDS { JOIN_RISE * bitcast_f32(boxes[kind * KIND_WORDS + 3]) } else { 0.0 }
+    let s = vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay)) * TEX
+    let half = BRICK / 2
+    let lo = s + vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
+    var near: f32 = 1.0e30
+    // (And the box of its samples within a voxel of the surface: every point of the surface in
+    // the part is within that of one of them, the nearest, at most half a cell's diagonal off.)
+    var a = vec3u(half)
+    var b = vec3u(0)
+    for t in 0..((half + 1) * (half + 1) * (half + 1)) {
+        let l = vec3u(t % (half + 1), (t / (half + 1)) % (half + 1), t / ((half + 1) * (half + 1)))
+        let r = atlas.load(lo.x + l.x, lo.y + l.y, lo.z + l.z)
+        let d = if r > 0.0 { max(r - shell, 0.0) } else { -r }
+        near = min(near, d)
+        if d <= voxel {
+            a = min(a, l)
+            b = max(b, l)
+        }
+    }
+    if near <= voxel {
+        let _ = parts.or(slot, 1 << part)
+        let off = lo - s
+        let ta = off + max(a, vec3u(1)) - vec3u(1)
+        let tb = off + min(b + vec3u(1), vec3u(half))
+        tight.store(slot * 8 + part, ta.x | (ta.y << 4) | (ta.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20))
+    }
+}
+
+/// The box of the surface in the parts `drawn` of the brick in slot `slot` (each part's own,
+/// `store_parts`), as shares of the brick's side: what is drawn and marched of it.
+pub(package) fn tight_box(tight: [u32], slot: u32, drawn: u32) -> (vec3, vec3) {
+    var a = vec3u(BRICK)
+    var b = vec3u(0)
+    for part in 0..8 {
+        if (drawn >> part) & 1 == 1 {
+            let w = tight[slot * 8 + part]
+            a = min(a, vec3u(w & 15, (w >> 4) & 15, (w >> 8) & 15))
+            b = max(b, vec3u((w >> 12) & 15, (w >> 16) & 15, (w >> 20) & 15))
+        }
+    }
+    (vec3(a) / f32(BRICK), vec3(b) / f32(BRICK))
+}
+
+
+/// The kind whose part of the store's space holds the middle of the brick of key `key` and depth
+/// `z` (`KINDS` for none).
+pub(package) fn kind_holding(kinds: u32, boxes: [u32], origin: vec3, fine: f32, key: u32, z: u32) -> u32 {
+    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    let c = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) + vec3(0.5)) * side
+    var at = KINDS
+    for k in 0..KINDS {
+        if at == KINDS && k < kinds {
+            let b = k * KIND_WORDS
+            let lo = vec3(bitcast_f32(boxes[b]), bitcast_f32(boxes[b + 1]), bitcast_f32(boxes[b + 2]))
+            let hi = vec3(bitcast_f32(boxes[b + 4]), bitcast_f32(boxes[b + 5]), bitcast_f32(boxes[b + 6]))
+            if c.x >= lo.x && c.y >= lo.y && c.z >= lo.z && c.x <= hi.x && c.y <= hi.y && c.z <= hi.z {
+                at = k
+            }
+        }
+    }
+    at
+}
+
+/// Whether slot `slot` holds a brick an eye may draw (a key, not kept for its distances alone,
+/// some part of it holding surface), and its key.
+pub(package) fn drawable(keys: [u32], parts: [u32], slot: u32) -> (bool, u32) {
+    let w = keys[slot * 2]
+    (w != 0 && (w - 1) & BARE_BIT == 0 && parts[slot] != 0, w - 1)
+}
+
+
+@test
+fn a_coarser_brick_and_a_later_point_are_taken_first() {
+    // A point read three levels coarse, its pixel asking level 2.3: its bricks of levels 4, 3
+    // and 2, each ranked by how coarse it is read without it, the coarser the higher.
+    let l = 2.3
+    let r4 = rank_of(5.0 - l)
+    let r3 = rank_of(4.0 - l)
+    let r2 = rank_of(3.0 - l)
+    assert(r4 > r3 && r3 > r2 && r2 > 0)
+    // Two points read a level coarse: the one whose pixel asks nearest the next level finer
+    // (2.05, about to be read two levels coarse) before the one that has just begun to ask (2.95).
+    assert(rank_of(3.0 - 2.05) > rank_of(3.0 - 2.95))
+    // A point read two levels coarse before either; none past the last rank.
+    assert(rank_of(1.01) > rank_of(0.99) && rank_of(100.0) == RANKS - 1)
+}
+

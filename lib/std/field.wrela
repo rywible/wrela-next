@@ -2605,12 +2605,12 @@ impl<A: Surface, B: Surface> Surface for SmoothUnion<A, B> {
         smin(self.a.distance(p), self.b.distance(p), self.k)
     }
 
-    /// `a` asked within `k` past `most`, then `b` only within `k` of it: `smin` is `a` exactly
-    /// where `b` is `k` or more above it, and below `a` by at most `k`, so this is `distance` bit
-    /// for bit wherever it is below `most`.
+    /// `a` asked within `k` past `most`, then `b` only within `k` past `min(a, most)`: `smin` is
+    /// `a` where `b >= a + k`, and for `a >= most`, `b >= most + k` guarantees `smin(a, b, k) >= most`.
     fn distance_within(self, p: vec3, most: f32) -> f32 {
-        let a = self.a.distance_within(p, most + max(self.k, 0.0))
-        smin(a, self.b.distance_within(p, a + max(self.k, 0.0)), self.k)
+        let k = max(self.k, 0.0)
+        let a = self.a.distance_within(p, most + k)
+        smin(a, self.b.distance_within(p, min(a, most) + k), self.k)
     }
 
     /// As `Union`'s: an operand none of whose parts is live isn't asked, and counts as `EMPTY`
@@ -3398,11 +3398,36 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
         }
     }
 
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.map.distance_out(
+            self.inner.safe_distance(self.map.local(p), self.map.distance_in(most), inv_steep),
+        )
+    }
+
     /// Its map and its surface placing nothing, where its map is a turn or a move.
     fn unplaced(self) -> Warp<S, M> {
         match self.map.placement() {
             Some(_) => Warp { inner: self.inner.unplaced(), map: self.map.unplaced() },
             None => self,
+        }
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        match self.inner.dirty_region() {
+            Some(bx) => {
+                let b = self.map.bound(Bound::boxed(bx.lo, bx.hi, 1.0))
+                Some(Box3 { lo: b.lo, hi: b.hi })
+            },
+            None => None,
+        }
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        match self.map.placement() {
+            Some(pl) if pl.at == vec3(0.0) && pl.turn == Quat::identity() => {
+                self.inner.edit_base_hash()
+            },
+            _ => None,
         }
     }
 
@@ -3987,8 +4012,14 @@ impl<S: Surface> Surface for Mirror<S> {
     }
 
     fn part_bound(self, i: u32) -> Bound {
-        let b = self.inner.part_bound(i)
-        b.and(b.through(vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0)))
+        let n = self.inner.parts()
+        let idx = if i < n { i } else { i - n }
+        let b = self.inner.part_bound(idx)
+        if i < n {
+            b
+        } else {
+            b.through(vec3(-1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0))
+        }
     }
 
     /// Its surface's own over the box mirrored into x >= 0, within its own
@@ -4123,6 +4154,22 @@ impl<S: Surface> Surface for Named<S> {
 
     fn interval_near(self, b: Box3) -> Interval {
         self.inner.interval_near(b)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
     }
 }
 
@@ -4927,6 +4974,22 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         self.inner.interval_near(b)
     }
 
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+
 }
 
 impl<S: Surface, C: Copy + GpuData> Field<C> for With<S, C> {
@@ -5021,6 +5084,22 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
 
     fn interval_near(self, b: Box3) -> Interval {
         self.inner.interval_near(b)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
     }
 
 }
@@ -5989,6 +6068,22 @@ impl<S: Surface> Surface for Of<S> {
         self.inner.interval_near(b)
     }
 
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+
 }
 
 impl<S: Surface> Surface for NotMatter<S> {
@@ -6074,6 +6169,22 @@ impl<S: Surface> Surface for NotMatter<S> {
 
     fn interval_near(self, b: Box3) -> Interval {
         self.inner.interval_near(b)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
     }
 
 }
@@ -6173,10 +6284,12 @@ impl<S: Physical, const N: u32> Physical for UnionAll<S, N> {
         var best = 1.0e30
         var rho = 0.0
         for i in 0..N {
-            let d = self.parts[i].distance(p)
-            if d < best {
-                best = d
-                rho = self.parts[i].density_near(p)
+            if self.parts[i].bound().below(p) < best {
+                let d = self.parts[i].distance(p)
+                if d < best {
+                    best = d
+                    rho = self.parts[i].density_near(p)
+                }
             }
         }
         rho
@@ -6194,10 +6307,12 @@ impl<S: Physical, const N: u32> Physical for SmoothUnionAll<S, N> {
         var best = 1.0e30
         var rho = 0.0
         for i in 0..N {
-            let d = self.parts[i].distance(p)
-            if d < best {
-                best = d
-                rho = self.parts[i].density_near(p)
+            if self.parts[i].bound().below(p) < best {
+                let d = self.parts[i].distance(p)
+                if d < best {
+                    best = d
+                    rho = self.parts[i].density_near(p)
+                }
             }
         }
         rho
@@ -6260,8 +6375,7 @@ impl<S: Physical> Physical for Mirror<S> {
     }
 
     fn density_near(self, p: vec3) -> f32 {
-        let q = mirrored(p)
-        if self.inner.distance(p) <= self.inner.distance(q) { self.inner.density_near(p) } else { self.inner.density_near(q) }
+        self.inner.density_near(mirrored(p))
     }
 }
 
@@ -6296,10 +6410,12 @@ impl<S: Physical, const N: u32> Physical for HeldAll<S, N> {
         var best = 1.0e30
         var rho = 0.0
         for i in 0..N {
-            let d = self.parts[i].distance(p)
-            if d < best {
-                best = d
-                rho = self.parts[i].density_near(p)
+            if self.parts[i].bound().below(p) < best {
+                let d = self.parts[i].distance(p)
+                if d < best {
+                    best = d
+                    rho = self.parts[i].density_near(p)
+                }
             }
         }
         rho

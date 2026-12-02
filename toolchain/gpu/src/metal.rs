@@ -29,7 +29,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 type Id<T> = Retained<ProtocolObject<T>>;
 
@@ -83,14 +83,26 @@ struct Shared {
 
 /// Persistent `MTLBinaryArchive` and the set of pipeline keys already stored in it.
 struct Archive {
-    raw: Id<dyn MTLBinaryArchive>,
+    /// Serializes `MTLBinaryArchive` reads (`new*PipelineState`) against writes
+    /// (`add*PipelineFunctions`, `serializeToURL`). Multiple threads read concurrently during
+    /// parallel pipeline compilation; only cache misses and drop take the write lock.
+    state: RwLock<ArchiveState>,
     path: PathBuf,
     keys_path: PathBuf,
-    keys: Mutex<HashSet<u64>>,
     dirty: AtomicBool,
 }
 
-// SAFETY: `MTLBinaryArchive` reads are thread-safe and mutations are serialized by `keys`.
+struct ArchiveState {
+    raw: Id<dyn MTLBinaryArchive>,
+    keys: HashSet<u64>,
+}
+
+/// Cap stored pipeline keys so the on-disk archive never grows unboundedly across edits.
+const MAX_ARCHIVE_KEYS: usize = 4096;
+
+static ARCHIVE_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: every access to `ArchiveState::raw` goes through `Archive::state` (`RwLock`).
 unsafe impl Send for Archive {}
 unsafe impl Sync for Archive {}
 
@@ -107,7 +119,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 fn open_archive(d: &ProtocolObject<dyn MTLDevice>, device_name: &str, os_ver: &str) -> Option<Archive> {
-    if std::env::var_os("WRELA_METAL_CACHE").is_some_and(|v| v == "off") {
+    if std::env::var_os("WRELA_METAL_CACHE").is_some_and(|v| {
+        v.to_str().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "off" | "0" | "false"))
+    }) {
         return None;
     }
     let dir = std::env::var_os("WRELA_METAL_CACHE")
@@ -121,29 +135,44 @@ fn open_archive(d: &ProtocolObject<dyn MTLDevice>, device_name: &str, os_ver: &s
     let path = dir.join(format!("v1_{h:016x}.mtla"));
     let keys_path = dir.join(format!("v1_{h:016x}.keys"));
     let mut keys = HashSet::new();
+    let mut dirty = false;
     let raw = if path.exists() {
-        let desc = MTLBinaryArchiveDescriptor::new();
-        let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy()));
-        desc.setUrl(Some(&url));
-        match d.newBinaryArchiveWithDescriptor_error(&desc) {
-            Ok(a) => {
-                if let Ok(bytes) = std::fs::read(&keys_path) {
-                    for chunk in bytes.chunks_exact(8) {
-                        keys.insert(u64::from_le_bytes(chunk.try_into().unwrap()));
-                    }
-                }
-                a
+        let mut loaded_keys = HashSet::new();
+        if let Ok(bytes) = std::fs::read(&keys_path) {
+            for chunk in bytes.chunks_exact(8) {
+                loaded_keys.insert(u64::from_le_bytes(chunk.try_into().unwrap()));
             }
-            Err(_) => {
-                let empty = MTLBinaryArchiveDescriptor::new();
-                d.newBinaryArchiveWithDescriptor_error(&empty).ok()?
+        }
+        if loaded_keys.len() > MAX_ARCHIVE_KEYS {
+            // Reset oversized archive so startup load and serialization stay bounded.
+            dirty = true;
+            let empty = MTLBinaryArchiveDescriptor::new();
+            d.newBinaryArchiveWithDescriptor_error(&empty).ok()?
+        } else {
+            let desc = MTLBinaryArchiveDescriptor::new();
+            let url = NSURL::fileURLWithPath(&ns(&path.to_string_lossy()));
+            desc.setUrl(Some(&url));
+            match d.newBinaryArchiveWithDescriptor_error(&desc) {
+                Ok(a) => {
+                    keys = loaded_keys;
+                    a
+                }
+                Err(_) => {
+                    let empty = MTLBinaryArchiveDescriptor::new();
+                    d.newBinaryArchiveWithDescriptor_error(&empty).ok()?
+                }
             }
         }
     } else {
         let empty = MTLBinaryArchiveDescriptor::new();
         d.newBinaryArchiveWithDescriptor_error(&empty).ok()?
     };
-    Some(Archive { raw, path, keys_path, keys: Mutex::new(keys), dirty: AtomicBool::new(false) })
+    Some(Archive {
+        state: RwLock::new(ArchiveState { raw, keys }),
+        path,
+        keys_path,
+        dirty: AtomicBool::new(dirty),
+    })
 }
 
 impl Drop for Shared {
@@ -152,20 +181,28 @@ impl Drop for Shared {
         if !archive.dirty.load(Ordering::Relaxed) {
             return;
         }
+        let Ok(st) = archive.state.write() else { return };
         autoreleasepool(|_| {
-            let keys = archive.keys.lock().unwrap();
             let pid = std::process::id();
-            let tmp = archive.path.with_extension(format!("mtla.tmp.{pid}"));
+            let seq = ARCHIVE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = archive.path.with_extension(format!("mtla.tmp.{pid}.{seq}"));
             let url = NSURL::fileURLWithPath(&ns(&tmp.to_string_lossy()));
-            if archive.raw.serializeToURL_error(&url).is_ok() {
-                let _ = std::fs::rename(&tmp, &archive.path);
-                let mut bytes = Vec::with_capacity(keys.len() * 8);
-                for &k in keys.iter() {
-                    bytes.extend_from_slice(&k.to_le_bytes());
-                }
-                let ktmp = archive.keys_path.with_extension(format!("keys.tmp.{pid}"));
-                if std::fs::write(&ktmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&ktmp, &archive.keys_path);
+            if st.raw.serializeToURL_error(&url).is_ok() {
+                if std::fs::rename(&tmp, &archive.path).is_ok() {
+                    let mut bytes = Vec::with_capacity(st.keys.len() * 8);
+                    for &k in st.keys.iter() {
+                        bytes.extend_from_slice(&k.to_le_bytes());
+                    }
+                    let ktmp = archive.keys_path.with_extension(format!("keys.tmp.{pid}.{seq}"));
+                    if std::fs::write(&ktmp, &bytes).is_ok() {
+                        if std::fs::rename(&ktmp, &archive.keys_path).is_err() {
+                            let _ = std::fs::remove_file(&ktmp);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(&ktmp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
                 }
             } else {
                 let _ = std::fs::remove_file(&tmp);
@@ -648,12 +685,14 @@ impl Device {
             }
             let bound = match &e.resource {
                 Resource::Buffer { buffer, offset, .. } => {
-                    let id = (&*buffer.raw as *const ProtocolObject<dyn MTLBuffer> as *const ())
-                        as usize;
-                    if matches!(ty, BindingType::Storage { read_only: false, .. }) {
-                        write_bufs.push(id);
+                    if !layout.0.entries[k].order_independent {
+                        let id = (&*buffer.raw as *const ProtocolObject<dyn MTLBuffer> as *const ())
+                            as usize;
+                        if matches!(ty, BindingType::Storage { read_only: false, .. }) {
+                            write_bufs.push(id);
+                        }
+                        read_bufs.push(id);
                     }
-                    read_bufs.push(id);
                     Bound::Buffer(buffer.raw.clone(), *offset)
                 }
                 Resource::View(v) => {
@@ -702,30 +741,43 @@ impl Device {
             let f = function(&desc.module.library, desc.entry)?;
             d.setComputeFunction(Some(&f));
             d.setLabel(Some(&ns(desc.label)));
-            if let Some(archive) = &self.0.archive {
-                let arr = NSArray::from_slice(&[archive.raw.as_ref()]);
-                d.setBinaryArchives(Some(&arr));
-            }
-            let raw = self
-                .0
-                .raw
-                .newComputePipelineStateWithDescriptor_options_reflection_error(
-                    &d,
-                    MTLPipelineOption::empty(),
-                    None,
-                )
-                .map_err(|e| Error(format!("new compute pipeline state: {}", error_text(&e))))?;
-            if let Some(archive) = &self.0.archive {
+            let raw = if let Some(archive) = &self.0.archive {
                 let mut h = fnv1a_bytes(desc.module.hash, b"|C|");
                 h = fnv1a_bytes(h, desc.entry.as_bytes());
-                let mut keys = archive.keys.lock().unwrap();
-                if !keys.contains(&h)
-                    && archive.raw.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok()
-                {
-                    keys.insert(h);
-                    archive.dirty.store(true, Ordering::Relaxed);
+                let hit = {
+                    let st = archive.state.read().unwrap_or_else(|e| e.into_inner());
+                    st.keys.contains(&h)
+                };
+                if !hit {
+                    let mut st = archive.state.write().unwrap_or_else(|e| e.into_inner());
+                    if !st.keys.contains(&h)
+                        && st.raw.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok()
+                    {
+                        st.keys.insert(h);
+                        archive.dirty.store(true, Ordering::Relaxed);
+                    }
                 }
-            }
+                let st = archive.state.read().unwrap_or_else(|e| e.into_inner());
+                let arr = NSArray::from_slice(&[st.raw.as_ref()]);
+                d.setBinaryArchives(Some(&arr));
+                self.0
+                    .raw
+                    .newComputePipelineStateWithDescriptor_options_reflection_error(
+                        &d,
+                        MTLPipelineOption::empty(),
+                        None,
+                    )
+                    .map_err(|e| Error(format!("new compute pipeline state: {}", error_text(&e))))?
+            } else {
+                self.0
+                    .raw
+                    .newComputePipelineStateWithDescriptor_options_reflection_error(
+                        &d,
+                        MTLPipelineOption::empty(),
+                        None,
+                    )
+                    .map_err(|e| Error(format!("new compute pipeline state: {}", error_text(&e))))?
+            };
             let [x, y, z] = desc.workgroup_size;
             // A kernel whose registers hold its threadgroups below its workgroup can't run one:
             // said here, not by each dispatch failing on the GPU.
@@ -792,16 +844,7 @@ impl Device {
                 }
                 None => None,
             };
-            if let Some(archive) = &self.0.archive {
-                let arr = NSArray::from_slice(&[archive.raw.as_ref()]);
-                d.setBinaryArchives(Some(&arr));
-            }
-            let raw = self
-                .0
-                .raw
-                .newRenderPipelineStateWithDescriptor_error(&d)
-                .map_err(|e| Error(format!("new render pipeline state: {}", error_text(&e))))?;
-            if let Some(archive) = &self.0.archive {
+            let raw = if let Some(archive) = &self.0.archive {
                 let mut h = fnv1a_bytes(desc.module.hash, b"|R|");
                 h = fnv1a_bytes(h, desc.vertex_entry.as_bytes());
                 h = fnv1a_bytes(h, b"|");
@@ -812,14 +855,32 @@ impl Device {
                 if let Some(dd) = &desc.depth {
                     h = fnv1a_bytes(h, &[dd.format as u8]);
                 }
-                let mut keys = archive.keys.lock().unwrap();
-                if !keys.contains(&h)
-                    && archive.raw.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok()
-                {
-                    keys.insert(h);
-                    archive.dirty.store(true, Ordering::Relaxed);
+                let hit = {
+                    let st = archive.state.read().unwrap_or_else(|e| e.into_inner());
+                    st.keys.contains(&h)
+                };
+                if !hit {
+                    let mut st = archive.state.write().unwrap_or_else(|e| e.into_inner());
+                    if !st.keys.contains(&h)
+                        && st.raw.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok()
+                    {
+                        st.keys.insert(h);
+                        archive.dirty.store(true, Ordering::Relaxed);
+                    }
                 }
-            }
+                let st = archive.state.read().unwrap_or_else(|e| e.into_inner());
+                let arr = NSArray::from_slice(&[st.raw.as_ref()]);
+                d.setBinaryArchives(Some(&arr));
+                self.0
+                    .raw
+                    .newRenderPipelineStateWithDescriptor_error(&d)
+                    .map_err(|e| Error(format!("new render pipeline state: {}", error_text(&e))))?
+            } else {
+                self.0
+                    .raw
+                    .newRenderPipelineStateWithDescriptor_error(&d)
+                    .map_err(|e| Error(format!("new render pipeline state: {}", error_text(&e))))?
+            };
             Ok(RenderPipeline {
                 raw,
                 depth_state,
@@ -1533,14 +1594,19 @@ impl BindGroup {
 // ---- recording ----------------------------------------------------------------------------------------
 
 /// A serial compute encoder kept open across consecutive compute dispatches,
-/// avoiding per-dispatch encoder open/close overhead on Apple GPUs while inserting exact RAW/WAW
-/// barriers only when a dispatch touches a resource written by an earlier dispatch in the encoder.
+/// avoiding per-dispatch encoder open/close overhead on Apple GPUs while inserting exact
+/// RAW/WAW/WAR barriers only when a dispatch has a real hazard with an earlier dispatch in the
+/// encoder.
 struct OpenCompute {
     encoder: Id<dyn MTLComputeCommandEncoder>,
     table_set: bool,
-    /// Resource identities written since the last barrier of their scope.
+    /// Resource identities written or read since the last barrier of their scope.
     dirty_w_bufs: Vec<usize>,
+    dirty_r_bufs: Vec<usize>,
     dirty_w_texs: Vec<usize>,
+    dirty_r_texs: Vec<usize>,
+    /// Bind group currently set on `encoder` (persists across consecutive `ComputePass`es).
+    cur_group: Option<Arc<Group>>,
     /// Its encoder samples the GPU's clock as it begins and ends (a timed pass): the passes
     /// recorded into it after the first are timed with it, as one run.
     timed: bool,
@@ -1761,7 +1827,10 @@ impl CommandEncoder {
                     encoder,
                     table_set: false,
                     dirty_w_bufs: Vec::new(),
+                    dirty_r_bufs: Vec::new(),
                     dirty_w_texs: Vec::new(),
+                    dirty_r_texs: Vec::new(),
+                    cur_group: None,
                     timed: true,
                 }),
                 // Kept open as the encoder's compute run: an untimed pass after it joins it, so a
@@ -1773,7 +1842,6 @@ impl CommandEncoder {
                 anchor,
                 keep: &mut self.keep,
                 table,
-                cur_group: None,
             };
         }
         let open = match self.compute.take() {
@@ -1790,7 +1858,10 @@ impl CommandEncoder {
                     encoder,
                     table_set: false,
                     dirty_w_bufs: Vec::new(),
+                    dirty_r_bufs: Vec::new(),
                     dirty_w_texs: Vec::new(),
+                    dirty_r_texs: Vec::new(),
+                    cur_group: None,
                     timed: false,
                 }
             }
@@ -1802,7 +1873,6 @@ impl CommandEncoder {
             anchor: None,
             keep: &mut self.keep,
             table,
-            cur_group: None,
         }
     }
 
@@ -1921,7 +1991,6 @@ pub struct ComputePass<'a> {
     anchor: Option<Id<dyn MTLComputePipelineState>>,
     keep: &'a mut Vec<Arc<Group>>,
     table: Arc<Table>,
-    cur_group: Option<Arc<Group>>,
 }
 
 impl ComputePass<'_> {
@@ -1952,9 +2021,9 @@ impl ComputePass<'_> {
     }
 
     pub fn set_bind_group(&mut self, group: &BindGroup, offsets: &[u32]) {
-        self.cur_group = Some(group.0.clone());
         let table_buf = self.table.buffer.clone();
         let open = self.open_mut();
+        open.cur_group = Some(group.0.clone());
         let e = &open.encoder;
         group.each(2, offsets, |b, extra, slot| unsafe {
             match b {
@@ -2000,21 +2069,26 @@ impl ComputePass<'_> {
         self.keep.push(g.clone());
     }
 
-    /// Inserts an intra-encoder barrier only when the upcoming dispatch has a real RAW or WAW
-    /// hazard with an earlier write in this serial compute encoder.
+    /// Inserts an intra-encoder barrier only when the upcoming dispatch has a real RAW, WAW, or
+    /// WAR hazard with an earlier dispatch in this serial compute encoder.
     fn barrier_if_hazard(&mut self, indirect_buf: Option<usize>) {
-        let cur = self.cur_group.clone();
         let open = self.open_mut();
         let mut need_buf = indirect_buf.is_some_and(|id| open.dirty_w_bufs.contains(&id));
         let mut need_tex = false;
-        if let Some(g) = &cur {
+        if let Some(g) = &open.cur_group {
+            // `read_bufs` / `read_texs` include every write binding as well, covering both RAW
+            // and WAW against `dirty_w_*`; `write_*` against `dirty_r_*` covers WAR.
             if !need_buf && !open.dirty_w_bufs.is_empty() {
-                need_buf = g.read_bufs.iter().any(|id| open.dirty_w_bufs.contains(id))
-                    || g.write_bufs.iter().any(|id| open.dirty_w_bufs.contains(id));
+                need_buf = g.read_bufs.iter().any(|id| open.dirty_w_bufs.contains(id));
+            }
+            if !need_buf && !open.dirty_r_bufs.is_empty() {
+                need_buf = g.write_bufs.iter().any(|id| open.dirty_r_bufs.contains(id));
             }
             if !open.dirty_w_texs.is_empty() {
-                need_tex = g.read_texs.iter().any(|id| open.dirty_w_texs.contains(id))
-                    || g.write_texs.iter().any(|id| open.dirty_w_texs.contains(id));
+                need_tex = g.read_texs.iter().any(|id| open.dirty_w_texs.contains(id));
+            }
+            if !need_tex && !open.dirty_r_texs.is_empty() {
+                need_tex = g.write_texs.iter().any(|id| open.dirty_r_texs.contains(id));
             }
         }
         if need_buf || need_tex {
@@ -2027,26 +2101,37 @@ impl ComputePass<'_> {
             open.encoder.memoryBarrierWithScope(scope);
             if need_buf {
                 open.dirty_w_bufs.clear();
+                open.dirty_r_bufs.clear();
             }
             if need_tex {
                 open.dirty_w_texs.clear();
+                open.dirty_r_texs.clear();
             }
         }
     }
 
-    /// Records the resources written by the dispatch just encoded.
+    /// Records the resources read and written by the dispatch just encoded.
     fn record_uses(&mut self) {
-        let cur = self.cur_group.clone();
         let open = self.open_mut();
-        if let Some(g) = &cur {
+        if let Some(g) = &open.cur_group {
             for &id in &g.write_bufs {
                 if !open.dirty_w_bufs.contains(&id) {
                     open.dirty_w_bufs.push(id);
                 }
             }
+            for &id in &g.read_bufs {
+                if !open.dirty_r_bufs.contains(&id) {
+                    open.dirty_r_bufs.push(id);
+                }
+            }
             for &id in &g.write_texs {
                 if !open.dirty_w_texs.contains(&id) {
                     open.dirty_w_texs.push(id);
+                }
+            }
+            for &id in &g.read_texs {
+                if !open.dirty_r_texs.contains(&id) {
+                    open.dirty_r_texs.push(id);
                 }
             }
         }

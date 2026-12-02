@@ -74,9 +74,10 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
 The frames are timed at the screen's size, 2560x1664 (`SHOWN`), the engine drawing 1280x832;
 the judges of samples, of flicker and of light draw 1280x832 at that size (`SCALE` 1).
 
---quick leaves the still scenes, the tour, the open world, the many, the bodies and the long view out and tests lib/engine alone. --only runs the steps named. --update
-writes what was measured as the marks of the steps that ran (after a change that is meant to
-move them: say why in the commit).
+--quick leaves the still scenes, the tour, the open world, the many, the bodies, the long view,
+the judge of light, and the upscale out and tests lib/engine alone. --only runs the steps named.
+--update writes what was measured as the marks of the steps that ran (after a change that is meant
+to move them: say why in the commit).
 
 A mark is held with a little room, because a run differs a little from the last: a time by
 `TIME_ROOM` of itself, a share of the pixels by `SHARE_ROOM` points, the facing by `TURN_ROOM`
@@ -97,6 +98,8 @@ import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOOLS = os.path.join(ROOT, "tools")
+sys.path.insert(0, TOOLS)
+from _scenes import build_scene as _build_scene, parse_spans, prefetch_builds as _prefetch_builds
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
 
@@ -199,32 +202,15 @@ class Results:
 
 
 def build(out, settings):
-    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out]
-    for k, v in settings.items():
-        cmd += ["--set", f"{k}={v}"]
-    p = run(cmd)
-    errs = [l for l in p.stdout.splitlines() if l.startswith("error")]
-    return p.returncode == 0 and not errs, (errs[0] if errs else p.stdout.strip().splitlines()[-1] if p.stdout.strip() else "")
+    ok, note, _, _ = _build_scene(out, settings)
+    return ok, note
 
 
 def prefetch_builds(items):
     """Yields `(item, out, ok, note)` while building the next item on a background CPU thread
     during the current item's GPU run (respecting one GPU job and one Rust build at a time)."""
-    if not items:
-        return
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        it = iter(items)
-        first = next(it)
-        cur_item, cur_out, cur_settings = first
-        fut = pool.submit(build, cur_out, cur_settings)
-        for nxt in it:
-            ok, note = fut.result()
-            nxt_item, nxt_out, nxt_settings = nxt
-            fut = pool.submit(build, nxt_out, nxt_settings)
-            yield cur_item, cur_out, ok, note
-            cur_item, cur_out = nxt_item, nxt_out
-        ok, note = fut.result()
-        yield cur_item, cur_out, ok, note
+    for item, out, ok, note, _, _ in _prefetch_builds(items):
+        yield item, out, ok, note
 
 
 def step_layers(res, opts):
@@ -435,7 +421,7 @@ def step_bodies(res, opts):
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
             continue
         p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(MANY_FRAMES), "--timestamps"])
-        spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
+        spans = parse_spans(p.stdout)
         timed = [spans[f] for f in range(MANY_TIMED[0], MANY_TIMED[1] + 1) if f in spans]
         if p.returncode != 0 or not timed:
             res.must(f"{what}: the run", "runs", "fails", False)
@@ -589,6 +575,9 @@ def step_tour(res, opts):
         return
     first = int(m.group(1)) + TOUR_STILL
     timed = [spans[f] for f in range(first + TOUR_TIMED[0], first + TOUR_TIMED[1] + 1) if f in spans]
+    if not timed:
+        res.must("tour: the timed walk", "timed", "none", False)
+        return
     res.hold("tour/span", "tour: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
     # The bake's share of each timed frame (its passes summed), its median: no more than its
     # budget (docs/plans/samples-engine.md, section 2).
@@ -671,6 +660,9 @@ def step_open(res, opts):
         else:
             run_now = 0
         last = (f, waiting)
+    if last is not None and last[1] > 0:
+        run_now += 1
+        run_most = max(run_most, run_now)
     res.hold("open/waits", "open: longest run of a thing waiting", run_most, room=LATE_ROOM, unit=" frames")
     words = max(int(g[7]) for g in said)
     res.hold("open/words", "open: the trees' words at the most", words, share=0.1)
@@ -726,7 +718,7 @@ def main():
     steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "open", "many", "bodies", "far", "light", "upscale"))]
     for s in steps:
         if s not in STEPS + NAMED:
-            print(f"gate: no step `{s}` (the steps: {', '.join(STEPS)})", file=sys.stderr)
+            print(f"gate: no step `{s}` (the steps: {', '.join(STEPS + NAMED)})", file=sys.stderr)
             return 2
     os.makedirs(SCRATCH, exist_ok=True)
     try:

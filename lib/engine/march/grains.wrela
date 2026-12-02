@@ -4,6 +4,7 @@
 // beside the store's boxes (`Grains::drawn`), what it is made of the swarm's at the grain.
 
 use march::baked::Baked
+use march::common::{BOX_CORNERS, NEAR, clip_of}
 use march::proof::{discard_proven, prove_grain_missed}
 use matter::substance::Substance
 use matter::swarm::{GrainSeed, Swarm}
@@ -16,9 +17,6 @@ use std::gpu::{
 
 /// The grains a swarm has at the most.
 pub const GRAINS_MOST: u32 = 65536
-
-/// The depth of a frame's nearest place, as the store's boxes write it (`store::NEAR`).
-const NEAR: f32 = 0.001
 
 /// A grain as it is: where it is and how wide (m), how it moves and how old it is (s, under 0
 /// while it waits to be thrown), how long it lasts, its own number in 0 to 1 (`h`, what the swarm
@@ -99,44 +97,52 @@ fn grains_stepped<SW: Swarm>(swarm: SW, world: Baked, dt: f32, n: u32, seed: u32
     next[id] = g
 }
 
-/// A box's 12 triangles, outward and counter-clockwise, as corners `k = x | (y << 1) | (z << 2)`.
-const CORNERS: [u32; 36] = [
-    0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 6,
-    7, 2, 7, 3,
-]
-
 /// What a grain's box hands its pixels: the grain.
 struct GrainVary: Copy {
     clip: ClipPosition,
     grain: Flat<u32>,
 }
 
-/// A point of the world in the eye's clip space (its depth reversed: `NEAR` over how far along
-/// the eye's way it is), as the store's boxes are drawn.
-fn clip_of(v: View, wp: vec3) -> ClipPosition {
-    let rel = wp - v.at
-    let x = dot(rel, v.right)
-    let y = dot(rel, v.up)
-    let z = dot(rel, v.forward)
-    let aspect = v.size.y / max(v.size.x, 1.0)
-    let jx = 2.0 * v.jitter.x / max(v.size.x, 1.0)
-    let jy = 2.0 * v.jitter.y / max(v.size.y, 1.0)
-    ClipPosition { position: vec4(x * v.focal * aspect - z * jx, y * v.focal + z * jy, NEAR, z) }
-}
-
-/// A vertex of grain `ii`'s box (36 a box): nothing where the grain is not in the air; with the
-/// eye in the box, every face at the near plane.
+/// A vertex of grain `ii`'s box (36 a box): nothing where the grain is not in the air; outside
+/// the box, back faces fold onto one degenerate corner so only front faces rasterize (honouring
+/// `WithDepthBehind`'s `depth(less)` contract and halving fragment overdraw); with the eye inside
+/// the box, every face sits at the near plane.
 @vertex
 fn grain_vs(grains: [GrainState], v: View, vi: VertexIndex, ii: InstanceIndex) -> GrainVary {
     let g = grains[ii.index]
-    let c = CORNERS[vi.index]
     let r = g.at.w
     let lo = g.at.xyz - vec3(r)
+    let hi = g.at.xyz + vec3(r)
+    if g.life.z <= 0.0 || g.way.w < 0.0 {
+        return GrainVary { clip: ClipPosition { position: vec4(0.0, 0.0, 0.0, 1.0) }, grain: Flat { value: ii.index } }
+    }
+    let pad = 2.0 * NEAR
+    let inside = v.at.x > lo.x - pad && v.at.x < hi.x + pad &&
+        v.at.y > lo.y - pad && v.at.y < hi.y + pad &&
+        v.at.z > lo.z - pad && v.at.z < hi.z + pad
+    if !inside {
+        let face = vi.index / 6
+        let front = if face == 0 {
+            v.at.z < lo.z
+        } else if face == 1 {
+            v.at.z > hi.z
+        } else if face == 2 {
+            v.at.x < lo.x
+        } else if face == 3 {
+            v.at.x > hi.x
+        } else if face == 4 {
+            v.at.y < lo.y
+        } else {
+            v.at.y > hi.y
+        }
+        if !front {
+            return GrainVary { clip: ClipPosition { position: vec4(0.0, 0.0, 0.0, 1.0) }, grain: Flat { value: ii.index } }
+        }
+    }
+    let c = BOX_CORNERS[vi.index]
     let wp = lo + vec3(f32(c & 1), f32((c >> 1) & 1), f32((c >> 2) & 1)) * (2.0 * r)
     var clip = clip_of(v, wp)
-    if g.life.z <= 0.0 || g.way.w < 0.0 {
-        clip.position = vec4(0.0, 0.0, 0.0, 1.0)
-    } else if length(v.at - g.at.xyz) < 1.733 * r + 2.0 * NEAR {
+    if inside {
         clip.position.z = clip.position.w
     }
     GrainVary { clip: clip, grain: Flat { value: ii.index } }
@@ -158,7 +164,9 @@ fn grain_fs<SW: Swarm>(vary: GrainVary, swarm: SW, grains: [GrainState], v: View
     }
     let t = max(-b - sqrt(h), 0.0)
     let p = v.at + d * t
-    let n = normalize(p - g.at.xyz)
+    let nv = p - g.at.xyz
+    let n2 = dot(nv, nv)
+    let n = if n2 > 1.0e-12 { nv * (1.0 / sqrt(n2)) } else { -d }
     let s: Substance = swarm.substance_at(g.at.xyz, g.way.xyz, g.way.w, g.life.y)
     WithDepthBehind {
         color: Targets5 {

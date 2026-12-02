@@ -485,13 +485,13 @@ pub fn hides_texture_handle(p: &Program, t: TyId, within: bool, depth: u32) -> b
     }
 }
 
-/// E0602: an entry point's parameter `name`, of type `t`, holds a texture's handle where it
+/// E0602: an entry point's parameter `name`, of type `t`, holds a resource handle where it
 /// can't be bound.
 pub fn hidden_handle(p: &Program, name: &str, t: TyId, span: Span) -> Diagnostic {
     Diagnostic::new(
         codes::E0602,
         span,
-        format!("`{name}` holds a texture's handle in a tuple, an array or an enum (`{}`), where the texture can't be bound beside it", p.display_ty(t)),
+        format!("`{name}` holds a texture or sampler handle in a tuple, an array or an enum (`{}`), where the resource can't be bound beside it", p.display_ty(t)),
     )
     .with_help("hold each handle in a struct's field, at any depth of structs: a parameter of its own for each")
 }

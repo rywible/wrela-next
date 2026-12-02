@@ -399,30 +399,13 @@ impl Baked {
         var held: u32 = 0
         let n = min(self.near_word(c), NEAR_MOST)
         // (A body listed, `JOINED_BIT`: each of its parts, where its box round them holds `p`. A
-        // walk of the cell's entries and those parts, a turn each, `NEAR_TURNS` at the most.)
-        var turns: u32 = 0
-        for j in 0..n {
-            let e = self.near_word(c + 2 + j)
-            // (A turn to open it, and one a part to test.)
-            turns += 1
-            if e & JOINED_BIT != 0 {
-                let first = e & (JOINED_BIT - 1)
-                let bl = self.place_texel(6, first)
-                let eb = box_beyond(bl.xyz, self.place_texel(7, first).xyz, p)
-                if eb > 0.0 {
-                    f = min(f, max(eb, self.place_texel(4, first).w))
-                } else {
-                    turns += u32(bl.w)
-                }
-            } else {
-                turns += 1
-            }
-        }
+        // single-pass walk of the cell's entries and those parts, a turn each, `NEAR_TURNS` at the
+        // most.)
         var j: u32 = 0
         var first: u32 = 0
         var m: u32 = 0
         var parts: u32 = 0
-        for _t in 0..min(turns, NEAR_TURNS) {
+        for _t in 0..NEAR_TURNS {
             if m < parts {
                 let i = first + m
                 m += 1
@@ -443,8 +426,16 @@ impl Baked {
                 parts = 1
                 if e & JOINED_BIT != 0 {
                     let bl = self.place_texel(6, first)
-                    parts = if box_beyond(bl.xyz, self.place_texel(7, first).xyz, p) > 0.0 { 0 } else { u32(bl.w) }
+                    let eb = box_beyond(bl.xyz, self.place_texel(7, first).xyz, p)
+                    if eb > 0.0 {
+                        f = min(f, max(eb, self.place_texel(4, first).w))
+                        parts = 0
+                    } else {
+                        parts = u32(bl.w)
+                    }
                 }
+            } else {
+                break
             }
         }
         (h, g)
@@ -463,8 +454,35 @@ impl Baked {
         if c == NO_CELL {
             return NO_CELL
         }
-        var f: f32 = 1.0e30
-        self.holders(c, p, mut f).0.x
+        let n = min(self.near_word(c), NEAR_MOST)
+        var j: u32 = 0
+        var first: u32 = 0
+        var m: u32 = 0
+        var parts: u32 = 0
+        for _t in 0..NEAR_TURNS {
+            if m < parts {
+                let i = first + m
+                m += 1
+                let lo = self.place_texel(4, i).xyz
+                let hi = self.place_texel(5, i).xyz
+                if box_beyond(lo, hi, p) <= 0.0 {
+                    return i
+                }
+            } else if j < n {
+                let e = self.near_word(c + 2 + j)
+                j += 1
+                first = e & (JOINED_BIT - 1)
+                m = 0
+                parts = 1
+                if e & JOINED_BIT != 0 {
+                    let bl = self.place_texel(6, first)
+                    parts = if box_beyond(bl.xyz, self.place_texel(7, first).xyz, p) > 0.0 { 0 } else { u32(bl.w) }
+                }
+            } else {
+                break
+            }
+        }
+        NO_CELL
     }
 
     /// Word `w` of the grid of near things.
@@ -489,7 +507,7 @@ impl Baked {
         }
         let c = vec3u(u)
         let n = vec3u(b.xyz)
-        let e = texel_of(u32(b.w) + c.x + (c.y + c.z * n.y) * n.x)
+        let e = texel_of(bitcast_u32(b.w) + c.x + (c.y + c.z * n.y) * n.x)
         let w = self.cells.load(x: e.x, y: e.y, z: e.z)
         if cell_what(w) != SPLIT {
             return w
@@ -667,24 +685,25 @@ impl Baked {
     }
 
     /// How far matter of instance `i` is from the world's `p`, as its kind's tree and bricks say
-    /// (1.0e30 where the instance's part does not hold `p`), and the cell word there.
-    fn instance_far(self, i: u32, p: vec3, want: u32, fr: f32) -> (f32, u32) {
+    /// (1.0e30 where the instance's part does not hold `p`), the cell word there, and `p` in the
+    /// store's space.
+    fn instance_far(self, i: u32, p: vec3, want: u32, fr: f32) -> (f32, u32, vec3) {
         let pl = self.placing(i)
         let q = pl.to_store(p)
         if !pl.holds(q) {
-            return (1.0e30, OUTSIDE)
+            return (1.0e30, OUTSIDE, q)
         }
         let w = self.cell(pl.kind, q)
         if w == OUTSIDE {
-            return (1.0e30, OUTSIDE)
+            return (1.0e30, OUTSIDE, q)
         }
         let what = cell_what(w)
         if what == SAMPLES {
-            return (self.samples_far(q, want, fr), w)
+            return (self.samples_far(q, want, fr), w, q)
         }
         let n = self.node(cell_node(w), 0)
         if what == PLANE {
-            return (dot(n.xyz, q) + n.w, w)
+            return (dot(n.xyz, q) + n.w, w, q)
         }
         if what == EMPTY {
             // No nearer than its least distance past its nearest face, nor than the plane under its
@@ -711,9 +730,9 @@ impl Baked {
                     near = max(near, self.brick_far(slot, self.within(q, k, c), v))
                 }
             }
-            return (max(near, MET_LESS * foot), w)
+            return (max(near, MET_LESS * foot), w, q)
         }
-        (n.w, w)
+        (n.w, w, q)
     }
 }
 
@@ -733,11 +752,11 @@ impl Baked {
             for j in 0..HELD {
                 let i = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else if j == 3 { h.w } else if j == 4 { g.x } else if j == 5 { g.y } else if j == 6 { g.z } else { g.w }
                 if i != NO_CELL {
-                    let (d, wi) = self.instance_far(i, p, want, fr)
+                    let (d, wi, qi) = self.instance_far(i, p, want, fr)
                     if wi != OUTSIDE && cell_what(wi) >= PLANE && abs(d) < best {
                         best = abs(d)
                         w = wi
-                        q = self.placing(i).to_store(p)
+                        q = qi
                     }
                     if wi != OUTSIDE && cell_what(wi) == SOLID {
                         solid = wi
@@ -771,6 +790,13 @@ impl Surface for Baked {
         // (No instance the cell does not list comes nearer it than its bound.)
         var f = bitcast_f32(self.near_word(c + 1))
         let (h, g) = self.holders(c, p, mut f)
+        if h.x == NO_CELL {
+            return f
+        }
+        if h.y == NO_CELL {
+            let (d, _, _) = self.instance_far(h.x, p, want, fr)
+            return min(f, d)
+        }
         // Each holder's in the order of their numbers: a body's parts, one after another, folded
         // by its join in its order (`matter::world::Joined`), the rest the least. (A part whose box
         // does not hold `p` is farther than its join's reach: it leaves the join as it is.)
@@ -785,20 +811,21 @@ impl Surface for Baked {
                     i = e
                 }
             }
-            if i != NO_CELL {
-                after = i + 1
-                let (d, _) = self.instance_far(i, p, want, fr)
-                let (b, k) = self.joined(i)
-                if k > 0.0 {
-                    if b != body {
-                        f = min(f, joined)
-                        joined = 1.0e30
-                        body = b
-                    }
-                    joined = smin(joined, d, k)
-                } else {
-                    f = min(f, d)
+            if i == NO_CELL {
+                break
+            }
+            after = i + 1
+            let (d, _, _) = self.instance_far(i, p, want, fr)
+            let (b, k) = self.joined(i)
+            if k > 0.0 {
+                if b != body {
+                    f = min(f, joined)
+                    joined = 1.0e30
+                    body = b
                 }
+                joined = smin(joined, d, k)
+            } else {
+                f = min(f, d)
             }
         }
         min(f, joined)
@@ -939,7 +966,7 @@ impl<M: Field<Substance>> Surface for Beside<M> {
 impl<M: Field<Substance>> Field<Substance> for Beside<M> {
     fn channels(self, p: vec3) -> Substance {
         let ds = self.stored.distance(p)
-        let mb = length(p - self.moving.held.xyz) - self.moving.held.w
+        let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
         if mb < ds && self.moving.far(p) < ds {
             self.moving.made_of(p)
         } else {
@@ -950,9 +977,9 @@ impl<M: Field<Substance>> Field<Substance> for Beside<M> {
 
 /// The words of a judged frame's counts (`baked_judged`): the pixels judged, those where both
 /// meet matter, holes and extras; the samples' hits by how far off the field's surface they
-/// stand (five bins and a sum in 256ths of a pixel), the field's own hits the same; the samples'
-/// facing by its angle from the field's (four bins and a sum in milliradians); and the colours
-/// by how far apart (four bins and a sum in 255ths).
+/// stand (five bins and a sum in 64ths of a pixel), the field's own hits the same; the samples'
+/// facing by its angle from the field's (four bins and a sum in 256ths of a radian); and the
+/// colours by how far apart (four bins and a sum in 255ths).
 const J_PIXELS: u32 = 0
 const J_BOTH: u32 = 1
 const J_HOLE: u32 = 2
@@ -1060,7 +1087,7 @@ fn baked_judged<M: Field<Substance>>(
     if f.w > 0.0 {
         let own = min(abs(m.far(pf)) / (v.pixel() * f.w), 8.0)
         counts.add(i: J_OWN + off_bin(own), value: 1)
-        counts.add(i: J_OWN + 5, value: u32(own * 256.0))
+        counts.add(i: J_OWN + 5, value: u32(own * 64.0))
     }
     let foot = v.pixel()
     if f.w > 0.0 && s.w <= 0.0 {
@@ -1098,11 +1125,11 @@ fn baked_judged<M: Field<Substance>>(
     counts.add(i: J_BOTH, value: 1)
     let off = min(abs(m.far(ps)) / (v.pixel() * s.w), 8.0)
     counts.add(i: J_OFF + off_bin(off), value: 1)
-    counts.add(i: J_OFF + 5, value: u32(off * 256.0))
+    counts.add(i: J_OFF + 5, value: u32(off * 64.0))
     let turn = acos(clamp(dot(s.xyz, f.xyz), -1.0, 1.0))
     let tb = if turn < 0.0349 { 0 } else if turn < 0.0873 { 1 } else if turn < 0.2618 { 2 } else { 3 }
     counts.add(i: J_TURN + tb, value: 1)
-    counts.add(i: J_TURN + 4, value: u32(turn * 1000.0))
+    counts.add(i: J_TURN + 4, value: u32(turn * 256.0))
     let a = encoded(sc.load(id.x, id.y).xyz)
     let b = encoded(fc.load(id.x, id.y).xyz)
     let e = abs(a - b) * 255.0
@@ -1196,8 +1223,8 @@ impl Judge {
                 print(f"baked judge: {c[J_PIXELS]} pixels: both meet matter at {c[J_BOTH]}, holes (the field's surface, the samples' none) {c[J_HOLE]}, extras {c[J_EXTRA]}")
                 print(f"baked judge: not a number (a colour, facing or place): the samples' {c[J_BAD]}, the field's {c[J_BAD + 1]}")
                 print(f"baked judge: at the holes, the samples' distance to the field's hit (px): under 0.5 {c[J_HOLE_AT]}, to 1 {c[J_HOLE_AT + 1]}, to 2 {c[J_HOLE_AT + 2]}, more {c[J_HOLE_AT + 3]}; on outlines, taken differently (neither a hole nor an extra) {c[J_OUTLINE]}")
-                print(f"baked judge: the samples' hits off the field's surface (px): mean {f64(c[J_OFF + 5]) / 256.0 / n}; under 0.25 {c[J_OFF]}, to 0.5 {c[J_OFF + 1]}, to 1 {c[J_OFF + 2]}, to 2 {c[J_OFF + 3]}, more {c[J_OFF + 4]}; the field's own hits: mean {f64(c[J_OWN + 5]) / 256.0 / nf}; under 0.25 {c[J_OWN]}, to 0.5 {c[J_OWN + 1]}, to 1 {c[J_OWN + 2]}, to 2 {c[J_OWN + 3]}, more {c[J_OWN + 4]}")
-                print(f"baked judge: the samples' facing off the field's (degrees): mean {f64(c[J_TURN + 4]) / 1000.0 * 57.29578 / n}; under 2 {c[J_TURN]}, to 5 {c[J_TURN + 1]}, to 15 {c[J_TURN + 2]}, more {c[J_TURN + 3]}")
+                print(f"baked judge: the samples' hits off the field's surface (px): mean {f64(c[J_OFF + 5]) / 64.0 / n}; under 0.25 {c[J_OFF]}, to 0.5 {c[J_OFF + 1]}, to 1 {c[J_OFF + 2]}, to 2 {c[J_OFF + 3]}, more {c[J_OFF + 4]}; the field's own hits: mean {f64(c[J_OWN + 5]) / 64.0 / nf}; under 0.25 {c[J_OWN]}, to 0.5 {c[J_OWN + 1]}, to 1 {c[J_OWN + 2]}, to 2 {c[J_OWN + 3]}, more {c[J_OWN + 4]}")
+                print(f"baked judge: the samples' facing off the field's (degrees): mean {f64(c[J_TURN + 4]) / 256.0 * 57.29578 / n}; under 2 {c[J_TURN]}, to 5 {c[J_TURN + 1]}, to 15 {c[J_TURN + 2]}, more {c[J_TURN + 3]}")
                 print(f"baked judge: the colours apart (255ths, as the screen shows them, the most of a channel): mean {f64(c[J_HUE + 4]) / n}; to 2 {c[J_HUE]}, to 8 {c[J_HUE + 1]}, to 32 {c[J_HUE + 2]}, more {c[J_HUE + 3]}")
                 print(f"baked judge: the sun's light apart (a share of its disc) over a quarter at {c[J_SUN]} pixels, mean {f64(c[J_SUN_SUM]) / 256.0 / n}")
                 self.reads = Vec::new()

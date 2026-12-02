@@ -70,6 +70,7 @@ fn a_kernel_writes_a_buffer_the_cpu_reads_back() {
         visibility: Stages::COMPUTE,
         ty: BindingType::Storage { read_only: false, dynamic: false, size: 0 },
         index_at: None,
+        order_independent: false,
     }];
     let sizes_buffer = p.sizes.as_ref().map(|s: &BufferSizes| {
         entries.push(LayoutEntry {
@@ -77,6 +78,7 @@ fn a_kernel_writes_a_buffer_the_cpu_reads_back() {
             visibility: Stages::COMPUTE,
             ty: BindingType::Uniform { dynamic: false, size: 16 },
             index_at: None,
+            order_independent: false,
         });
         let b = device.create_buffer(&BufferDesc { label: "sizes", size: 16, mappable: false });
         let mut words = [0u32; 4];
