@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""Remote Colab GPU devloop for non-perf feature, game, and correctness work.
+
+Usage:
+    tools/colab up [--gpu T4|L4|A100|G4|H100] [--high-mem] [--no-build]
+    tools/colab sync
+    tools/colab test [pkg ...]
+    tools/colab shot [--scene N] [--view V] [--set K=V ...] [--frame N] [--size WxH]
+                     [--local-build] [--validate] [--timestamps] [--serial] -o FILE.png
+    tools/colab judge [--only STEP,...] [--full] [--uncached-light]
+    tools/colab gpu [--local-build DIR] [--validate] <wrela-host arguments...>
+    tools/colab run [--no-sync] [--pull REMOTE:LOCAL ...] -- <command...>
+    tools/colab pull <remote_path> [local_path]
+    tools/colab status
+    tools/colab ssh [-- <command...>]
+    tools/colab down [--all]
+
+Global options (before the subcommand, or via environment):
+    --session NAME     Colab session name (default: per-worktree `wrela-<hash>`, or WRELA_COLAB_SESSION)
+    --gpu TYPE         Default GPU for `up` (default: T4, or WRELA_COLAB_GPU)
+
+How it stays fast and reliable:
+- Each worktree gets its own isolated session name (`wrela-<8-hex>`), so parallel agents/worktrees
+  never collide on the same VM.
+- Uses a dedicated SSH key (`~/.wrela/colab/id_ed25519`) and a single OpenSSH ControlMaster tunnel
+  over `colab ssh --proxy-mode`, avoiding Colab's single-SSH-session HTTP 429 limit and keeping
+  repeated sync/run/pull calls sub-second.
+- Bootstraps `/etc/vulkan/icd.d/nvidia_icd.json` pointing at `/usr/lib64-nvidia/libEGL_nvidia.so.0`
+  (headless NVIDIA Vulkan 1.4), installs Linux build/validation deps (`libasound2-dev`,
+  `libudev-dev`, `spirv-tools`, `vulkan-validationlayers`, `rsync`, `ffmpeg`) and the pinned Rust
+  toolchain from `toolchain/rust-toolchain.toml`.
+- Preserves remote `toolchain/target`, `~/.wrela`, and `~/.cache/wrela` across incremental `rsync`
+  syncs so `.wrela` edits need zero Rust rebuilds and shader/contract/pipeline caches stay warm.
+- `shot --local-build` cross-compiles `--target vulkan` on the local CPU (touching zero local GPU),
+  uploads only the small build directory, and renders on the Colab GPU for the fastest edit-to-PNG
+  turnaround on low-vCPU GPUs like T4.
+
+Remember: Colab GPUs (NVIDIA Vulkan) are for correctness, visual lookdev, shader validation, and
+non-perf iteration. M4 performance marks (`tools/gate.json`) and final gate sign-off still run on
+the M4. Always run `tools/colab down` when finished so idle VMs do not burn compute units.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+TOOLS = os.path.join(ROOT, "tools")
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".wrela", "colab")
+CTL_DIR = os.path.join(STATE_DIR, "ctl")
+SESS_DIR = os.path.join(STATE_DIR, "sessions")
+KEY_PATH = os.path.join(STATE_DIR, "id_ed25519")
+REMOTE_ROOT = "/content/wrela-next"
+BOOTSTRAP_STAMP = "/content/.wrela-bootstrapped-v1"
+DEFAULT_GPU = os.environ.get("WRELA_COLAB_GPU", "T4")
+
+RSYNC_EXCLUDES = [
+    ".git",
+    "toolchain/target",
+    ".forge",
+    "__pycache__",
+    "*.pyc",
+    ".DS_Store",
+]
+
+REMOTE_ENV_PREFIX = (
+    'export PATH="$HOME/.cargo/bin:$PATH"; '
+    'export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json; '
+    'export LD_LIBRARY_PATH="/usr/lib64-nvidia${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; '
+    "export WRELA_COLAB=1; "
+)
+
+BOOTSTRAP_SCRIPT = r"""
+set -euo pipefail
+echo "[colab-bootstrap] host: $(uname -m), CPUs: $(nproc), RAM: $(free -h | awk '/Mem:/{print $2}')"
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+
+# 1. Headless NVIDIA Vulkan ICD (libEGL_nvidia exposes Vulkan without X11/GLX).
+mkdir -p /etc/vulkan/icd.d
+ICD_LIB=""
+for cand in /usr/lib64-nvidia/libEGL_nvidia.so.0 /usr/lib64-nvidia/libGLX_nvidia.so.0; do
+  if [ -e "$cand" ]; then
+    ICD_LIB="$cand"
+    break
+  fi
+done
+if [ -z "$ICD_LIB" ]; then
+  echo "[colab-bootstrap] ERROR: no NVIDIA Vulkan ICD library found in /usr/lib64-nvidia" >&2
+  exit 1
+fi
+cat > /etc/vulkan/icd.d/nvidia_icd.json <<EOF
+{
+  "file_format_version": "1.0.1",
+  "ICD": {
+    "library_path": "$ICD_LIB",
+    "api_version": "1.4.312"
+  }
+}
+EOF
+
+# Verify hardware Vulkan 1.3+ enumerates before doing heavier work.
+VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json python3 - <<'PY'
+import ctypes, os
+vk = ctypes.CDLL("libvulkan.so.1")
+class App(ctypes.Structure):
+    _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p), ("pApplicationName", ctypes.c_char_p),
+                ("applicationVersion", ctypes.c_uint32), ("pEngineName", ctypes.c_char_p),
+                ("engineVersion", ctypes.c_uint32), ("apiVersion", ctypes.c_uint32)]
+class ICI(ctypes.Structure):
+    _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p), ("flags", ctypes.c_uint32),
+                ("pApplicationInfo", ctypes.POINTER(App)),
+                ("enabledLayerCount", ctypes.c_uint32), ("ppEnabledLayerNames", ctypes.c_void_p),
+                ("enabledExtensionCount", ctypes.c_uint32), ("ppEnabledExtensionNames", ctypes.c_void_p)]
+class Props(ctypes.Structure):
+    _fields_ = [("apiVersion", ctypes.c_uint32), ("driverVersion", ctypes.c_uint32),
+                ("vendorID", ctypes.c_uint32), ("deviceID", ctypes.c_uint32),
+                ("deviceType", ctypes.c_int), ("deviceName", ctypes.c_char * 256),
+                ("pipelineCacheUUID", ctypes.c_uint8 * 16), ("_rest", ctypes.c_byte * 1024)]
+app = App(0, None, b"wrela-probe", 1, b"wrela-probe", 1, (1 << 22) | (3 << 12))
+ici = ICI(1, None, 0, ctypes.pointer(app), 0, None, 0, None)
+inst = ctypes.c_void_p()
+assert vk.vkCreateInstance(ctypes.byref(ici), None, ctypes.byref(inst)) == 0, "vkCreateInstance failed"
+cnt = ctypes.c_uint32(0)
+assert vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(cnt), None) == 0 and cnt.value > 0, "no Vulkan GPU"
+devs = (ctypes.c_void_p * cnt.value)()
+vk.vkEnumeratePhysicalDevices(inst, ctypes.byref(cnt), devs)
+p = Props()
+vk.vkGetPhysicalDeviceProperties(devs[0], ctypes.byref(p))
+maj, minor, patch = (p.apiVersion >> 22) & 0x7f, (p.apiVersion >> 12) & 0x3ff, p.apiVersion & 0xfff
+print(f"[colab-bootstrap] Vulkan OK: {p.deviceName.decode()} (Vulkan {maj}.{minor}.{patch})")
+vk.vkDestroyInstance(inst, None)
+PY
+
+# 2. System build, shader-validation, sync, and media packages.
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq update
+apt-get -qq install -y --no-install-recommends \
+  libasound2-dev libudev-dev spirv-tools vulkan-validationlayers \
+  rsync pkg-config build-essential ffmpeg ca-certificates curl >/dev/null
+
+# 3. Rustup (pinned channel comes from toolchain/rust-toolchain.toml on first cargo/rustup invocation).
+if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+  curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+fi
+
+# 4. Shell environment profile for interactive ssh.
+cat > /etc/profile.d/wrela-colab.sh <<'EOF'
+export PATH="$HOME/.cargo/bin:$PATH"
+export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
+export LD_LIBRARY_PATH="/usr/lib64-nvidia${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export WRELA_COLAB=1
+EOF
+
+mkdir -p /content/wrela-next
+touch /content/.wrela-bootstrapped-v1
+echo "[colab-bootstrap] ready"
+"""
+
+
+def die(msg, code=1):
+    print(f"colab: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def info(msg):
+    print(f"colab: {msg}", file=sys.stderr, flush=True)
+
+
+def colab_bin():
+    b = shutil.which("colab")
+    if b:
+        return b
+    cand = os.path.expanduser("~/.local/bin/colab")
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return cand
+    die("`colab` CLI not found (install with `uv tool install google-colab-cli`)")
+
+
+def default_session():
+    env = os.environ.get("WRELA_COLAB_SESSION")
+    if env:
+        return env
+    digest = hashlib.sha256(ROOT.encode("utf-8")).hexdigest()[:8]
+    return f"wrela-{digest}"
+
+
+def ensure_local_state():
+    os.makedirs(CTL_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(SESS_DIR, mode=0o700, exist_ok=True)
+    if not os.path.isfile(KEY_PATH):
+        info(f"generating dedicated SSH key {KEY_PATH}")
+        r = subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "wrela-colab", "-f", KEY_PATH],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if r.returncode != 0:
+            die(f"ssh-keygen failed:\n{r.stdout}")
+        os.chmod(KEY_PATH, 0o600)
+
+
+def ctl_path(session):
+    # Keep Unix domain socket paths short (<104 bytes on macOS).
+    h = hashlib.sha256(session.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(CTL_DIR, f"s-{h}.sock")
+
+
+def meta_path(session):
+    return os.path.join(SESS_DIR, f"{session}.json")
+
+
+def save_meta(session, data):
+    os.makedirs(SESS_DIR, exist_ok=True)
+    with open(meta_path(session), "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+
+
+def load_meta(session):
+    try:
+        with open(meta_path(session)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def proxy_command(session):
+    return f"{shlex.quote(colab_bin())} ssh --proxy-mode -s {shlex.quote(session)} -i {shlex.quote(KEY_PATH)}"
+
+
+def ssh_base_args(session):
+    return [
+        "-i", KEY_PATH,
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", "ControlMaster=auto",
+        "-o", f"ControlPath={ctl_path(session)}",
+        "-o", "ControlPersist=600",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        "-o", f"ProxyCommand={proxy_command(session)}",
+    ]
+
+
+def close_control_socket(session):
+    sock = ctl_path(session)
+    if os.path.exists(sock):
+        subprocess.run(
+            ["ssh", "-S", sock, "-O", "exit", "root@colab"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            os.remove(sock)
+        except OSError:
+            pass
+
+
+def control_alive(session):
+    sock = ctl_path(session)
+    if not os.path.exists(sock):
+        return False
+    r = subprocess.run(
+        ["ssh", "-S", sock, "-O", "check", "root@colab"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if r.returncode != 0:
+        try:
+            os.remove(sock)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def ensure_tunnel(session, retries=4):
+    """Opens or verifies the multiplexed SSH master connection with retry-on-429 backoff."""
+    ensure_local_state()
+    if control_alive(session):
+        return
+    last_err = ""
+    for attempt in range(retries):
+        r = subprocess.run(
+            ["ssh"] + ssh_base_args(session) + ["root@colab", "true"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if r.returncode == 0:
+            return
+        last_err = (r.stderr or r.stdout).strip()
+        if "429" in last_err or "Already-active SSH" in last_err:
+            wait = 2 * (attempt + 1)
+            info(f"SSH slot busy (429), retrying in {wait}s...")
+            time.sleep(wait)
+            continue
+        if "not found" in last_err.lower() or "404" in last_err:
+            close_control_socket(session)
+            die(f"session `{session}` is not active; start it with `tools/colab up`")
+        if attempt + 1 < retries:
+            time.sleep(2)
+    die(f"could not establish SSH tunnel to `{session}`: {last_err}")
+
+
+def ssh_exec(session, script, *, interactive=False, capture=False, env_prefix=True):
+    ensure_tunnel(session)
+    cmd = ["ssh"] + ssh_base_args(session)
+    if interactive:
+        cmd.append("-t")
+    cmd.append("root@colab")
+    if script is not None:
+        full = (REMOTE_ENV_PREFIX + script) if env_prefix else script
+        cmd.append(f"bash -lc {shlex.quote(full)}")
+    if capture:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return subprocess.run(cmd)
+
+
+def rsync_cmd(session, extra_args):
+    ensure_tunnel(session)
+    ssh_e = " ".join(["ssh"] + [shlex.quote(a) for a in ssh_base_args(session)])
+    return ["rsync", "-az", "-e", ssh_e] + extra_args
+
+
+def list_active_sessions():
+    r = subprocess.run([colab_bin(), "sessions"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode != 0:
+        return []
+    return [m for m in re.findall(r"^\[([^\]]+)\]\s+", r.stdout, re.M) if m != "?"]
+
+
+def session_is_active(session):
+    return session in list_active_sessions()
+
+
+def sync_repo(session, quiet=False):
+    t0 = time.time()
+    args = ["--delete"]
+    for ex in RSYNC_EXCLUDES:
+        args += ["--exclude", ex]
+    args += [ROOT.rstrip("/") + "/", f"root@colab:{REMOTE_ROOT}/"]
+    r = subprocess.run(rsync_cmd(session, args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode != 0:
+        die(f"rsync failed:\n{r.stdout}")
+    if not quiet:
+        info(f"synced worktree -> {session}:{REMOTE_ROOT} ({time.time() - t0:.1f}s)")
+
+
+def pull_path(session, remote_path, local_path=None):
+    if not remote_path.startswith("/"):
+        remote_path = f"{REMOTE_ROOT}/{remote_path}"
+    if local_path is None:
+        local_path = os.path.basename(remote_path.rstrip("/")) or "."
+    parent = os.path.dirname(os.path.abspath(local_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    r = subprocess.run(
+        rsync_cmd(session, [f"root@colab:{remote_path}", local_path]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if r.returncode != 0:
+        die(f"pull {remote_path} -> {local_path} failed:\n{r.stdout}")
+    info(f"pulled {remote_path} -> {local_path}")
+
+
+# ---- subcommands ---------------------------------------------------------------------------------
+
+
+def cmd_up(session, argv, default_gpu):
+    gpu = default_gpu
+    high_mem = False
+    do_build = True
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--gpu" and i + 1 < len(argv):
+            gpu = argv[i + 1].upper()
+            i += 2
+        elif a == "--high-mem":
+            high_mem = True
+            i += 1
+        elif a == "--no-build":
+            do_build = False
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            die(f"up: unknown argument `{a}`", 2)
+
+    ensure_local_state()
+    if session_is_active(session):
+        info(f"reusing active session `{session}`")
+    else:
+        close_control_socket(session)
+        cmd = [colab_bin(), "new", "-s", session, "--gpu", gpu]
+        if high_mem:
+            cmd.append("--high-mem")
+        info(f"creating session `{session}` (--gpu {gpu}" + (" --high-mem" if high_mem else "") + ")...")
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            die(f"`colab new` failed for `--gpu {gpu}` (try `--gpu T4` or retry if Colab returned 503)")
+
+    # Check if already bootstrapped on this VM.
+    chk = ssh_exec(session, f"test -f {shlex.quote(BOOTSTRAP_STAMP)}", capture=True, env_prefix=False)
+    if chk.returncode != 0:
+        info("bootstrapping Vulkan ICD, Linux build deps, and rustup...")
+        r = ssh_exec(session, BOOTSTRAP_SCRIPT, env_prefix=False)
+        if r.returncode != 0:
+            die("remote bootstrap failed")
+    else:
+        info("remote VM already bootstrapped")
+
+    sync_repo(session)
+
+    # Ensure pinned Rust toolchain from toolchain/rust-toolchain.toml is installed.
+    info("ensuring pinned Rust toolchain from toolchain/rust-toolchain.toml...")
+    r = ssh_exec(session, f"cd {REMOTE_ROOT}/toolchain && rustup show active-toolchain")
+    if r.returncode != 0:
+        die("rustup toolchain setup failed")
+
+    if do_build:
+        info("building wrela and wrela-host (release) on Colab...")
+        build_script = (
+            f"set -euo pipefail; cd {REMOTE_ROOT}/toolchain; "
+            "cargo build --release -p wrela -p wrela-host; "
+            "touch target/release/.built-wrela target/release/.built-wrela-host"
+        )
+        r = ssh_exec(session, build_script)
+        if r.returncode != 0:
+            die("remote cargo build failed")
+
+    save_meta(session, {
+        "session": session,
+        "gpu": gpu,
+        "high_mem": high_mem,
+        "root": ROOT,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+    info(f"session `{session}` is warm and ready (stop with `tools/colab down` when done)")
+    return 0
+
+
+def cmd_sync(session, argv):
+    if argv:
+        die("sync takes no arguments", 2)
+    sync_repo(session)
+    return 0
+
+
+def cmd_run(session, argv):
+    do_sync = True
+    pulls = []
+    cmd_args = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            cmd_args = argv[i + 1:]
+            break
+        elif a == "--no-sync":
+            do_sync = False
+            i += 1
+        elif a == "--pull" and i + 1 < len(argv):
+            spec = argv[i + 1]
+            if ":" in spec:
+                rem, loc = spec.split(":", 1)
+            else:
+                rem, loc = spec, None
+            pulls.append((rem, loc))
+            i += 2
+        else:
+            cmd_args = argv[i:]
+            break
+    if not cmd_args:
+        die("run: pass a command, e.g. `tools/colab run -- tools/wrela test lib/engine`", 2)
+    if do_sync:
+        sync_repo(session)
+    joined = " ".join(shlex.quote(a) for a in cmd_args)
+    r = ssh_exec(session, f"cd {REMOTE_ROOT} && {joined}")
+    for rem, loc in pulls:
+        pull_path(session, rem, loc)
+    return r.returncode
+
+
+def cmd_test(session, argv):
+    do_sync = True
+    pkgs = []
+    for a in argv:
+        if a == "--no-sync":
+            do_sync = False
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            pkgs.append(a)
+    if not pkgs:
+        pkgs = ["lib/engine", "lib/kit", "game/world"]
+    if do_sync:
+        sync_repo(session)
+    pkg_cmds = " && ".join(f"tools/wrela test {shlex.quote(p)}" for p in pkgs)
+    script = f"set -euo pipefail; cd {REMOTE_ROOT}; python3 tools/layers && tools/built wrela >/dev/null && {pkg_cmds}"
+    return ssh_exec(session, script).returncode
+
+
+def cmd_shot(session, argv):
+    scene = None
+    view = None
+    sets = {}
+    frame = 90
+    size = "1280x832"
+    out_png = None
+    local_build = False
+    validate = False
+    timestamps = False
+    serial = False
+    timeout = "300"
+    extra = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            extra = argv[i + 1:]
+            break
+        elif a == "--scene" and i + 1 < len(argv):
+            scene = argv[i + 1]
+            i += 2
+        elif a == "--view" and i + 1 < len(argv):
+            view = argv[i + 1]
+            i += 2
+        elif a == "--set" and i + 1 < len(argv):
+            kv = argv[i + 1]
+            if "=" not in kv:
+                die(f"shot: --set expects KEY=VALUE, got `{kv}`", 2)
+            k, v = kv.split("=", 1)
+            sets[k] = v
+            i += 2
+        elif a == "--frame" and i + 1 < len(argv):
+            frame = int(argv[i + 1])
+            i += 2
+        elif a == "--size" and i + 1 < len(argv):
+            size = argv[i + 1]
+            i += 2
+        elif a in ("-o", "--out") and i + 1 < len(argv):
+            out_png = argv[i + 1]
+            i += 2
+        elif a == "--timeout" and i + 1 < len(argv):
+            timeout = argv[i + 1]
+            i += 2
+        elif a == "--local-build":
+            local_build = True
+            i += 1
+        elif a == "--validate":
+            validate = True
+            i += 1
+        elif a == "--timestamps":
+            timestamps = True
+            i += 1
+        elif a == "--serial":
+            serial = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            die(f"shot: unknown argument `{a}`", 2)
+
+    if out_png is None:
+        die("shot: requires `-o FILE.png`", 2)
+    if scene is not None:
+        sets["SCENE"] = str(scene)
+    if view is not None:
+        sets["VIEW"] = str(view)
+
+    key_bits = "_".join(f"{k}_{v}" for k, v in sorted(sets.items())) or "default"
+    tag = hashlib.sha256(key_bits.encode()).hexdigest()[:8]
+    remote_build = f"/tmp/wrela_colab_build_{tag}"
+    remote_png = f"/tmp/wrela_colab_shot_{tag}.png"
+
+    t0 = time.time()
+    if local_build:
+        # Cross-build `--target vulkan` on local CPU (zero local GPU), upload only the build dir.
+        local_dir = os.path.join(STATE_DIR, "builds", tag)
+        os.makedirs(local_dir, exist_ok=True)
+        bcmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"),
+                "--target", "vulkan", "-o", local_dir]
+        for k, v in sorted(sets.items()):
+            bcmd += ["--set", f"{k}={v}"]
+        info(f"local cross-build (--target vulkan): {' '.join(f'{k}={v}' for k, v in sorted(sets.items())) or 'default'}")
+        r = subprocess.run(bcmd)
+        if r.returncode != 0:
+            return r.returncode
+        t_up = time.time()
+        up = subprocess.run(
+            rsync_cmd(session, ["--delete", local_dir.rstrip("/") + "/", f"root@colab:{remote_build}/"]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if up.returncode != 0:
+            die(f"upload build dir failed:\n{up.stdout}")
+        info(f"uploaded vulkan build -> {remote_build} ({time.time() - t_up:.1f}s)")
+    else:
+        sync_repo(session)
+        set_flags = " ".join(f"--set {shlex.quote(f'{k}={v}')}" for k, v in sorted(sets.items()))
+        bscript = (
+            f"set -euo pipefail; cd {REMOTE_ROOT}; "
+            f"tools/wrela build game/scenes -o {shlex.quote(remote_build)} {set_flags}"
+        )
+        info(f"remote build: {set_flags or 'default'}")
+        r = ssh_exec(session, bscript)
+        if r.returncode != 0:
+            return r.returncode
+
+    val_env = "WRELA_VULKAN_VALIDATION=1 " if validate else ""
+    shader_step = f"tools/shaders {shlex.quote(remote_build)} && " if validate else ""
+    host_flags = [
+        "--size", size,
+        "--frames", str(frame + 1),
+        "--png", remote_png,
+    ]
+    if timestamps:
+        host_flags.append("--timestamps")
+    if serial:
+        host_flags.append("--serial")
+    host_flags.extend(extra)
+    host_args = " ".join(shlex.quote(a) for a in host_flags)
+    rscript = (
+        f"set -euo pipefail; cd {REMOTE_ROOT}; rm -f {shlex.quote(remote_png)}; "
+        f"{shader_step}{val_env}tools/gpu --timeout {shlex.quote(timeout)} {shlex.quote(remote_build)} {host_args}"
+    )
+    info(f"rendering frame {frame} at {size} on Colab GPU...")
+    r = ssh_exec(session, rscript)
+    if r.returncode != 0:
+        return r.returncode
+    pull_path(session, remote_png, out_png)
+    info(f"shot done in {time.time() - t0:.1f}s -> {out_png}")
+    return 0
+
+
+def cmd_gpu(session, argv):
+    local_build = None
+    validate = False
+    no_sync = False
+    rest = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--local-build" and i + 1 < len(argv):
+            local_build = argv[i + 1]
+            i += 2
+        elif a == "--validate":
+            validate = True
+            i += 1
+        elif a == "--no-sync":
+            no_sync = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            rest = argv[i:]
+            break
+    if not rest:
+        die("gpu: pass wrela-host arguments (e.g. `tools/colab gpu --local-build /tmp/b --size 640x416 --frames 2`)", 2)
+    if local_build is not None:
+        if not os.path.isdir(local_build):
+            die(f"gpu: --local-build `{local_build}` is not a directory", 2)
+        remote_build = "/tmp/wrela_colab_local_build"
+        up = subprocess.run(
+            rsync_cmd(session, ["--delete", local_build.rstrip("/") + "/", f"root@colab:{remote_build}/"]),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if up.returncode != 0:
+            die(f"upload build dir failed:\n{up.stdout}")
+        rest = [remote_build] + rest
+    elif not no_sync:
+        sync_repo(session)
+    val_env = "WRELA_VULKAN_VALIDATION=1 " if validate else ""
+    joined = " ".join(shlex.quote(a) for a in rest)
+    return ssh_exec(session, f"cd {REMOTE_ROOT} && {val_env}tools/gpu {joined}").returncode
+
+
+def cmd_judge(session, argv):
+    # Correctness-focused gate subset by default (steps with accuracy/logic marks, no M4 span marks).
+    only = "layers,tests,audit,kinds,light"
+    extra = []
+    do_sync = True
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--only" and i + 1 < len(argv):
+            only = argv[i + 1]
+            i += 2
+        elif a == "--no-sync":
+            do_sync = False
+            i += 1
+        elif a in ("--full", "--uncached-light", "--quick"):
+            extra.append(a)
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            die(f"judge: unknown argument `{a}`", 2)
+    if do_sync:
+        sync_repo(session)
+    info(f"running tools/gate --only {only} on Colab GPU (NOTE: any timing rows are NVIDIA Vulkan, not M4 Metal)")
+    flags = " ".join(shlex.quote(x) for x in (["--only", only] + extra))
+    return ssh_exec(session, f"cd {REMOTE_ROOT} && tools/gate {flags}").returncode
+
+
+def cmd_pull(session, argv):
+    if len(argv) not in (1, 2):
+        die("pull: usage `tools/colab pull <remote_path> [local_path]`", 2)
+    pull_path(session, argv[0], argv[1] if len(argv) == 2 else None)
+    return 0
+
+
+def cmd_status(session, argv):
+    if argv:
+        die("status takes no arguments", 2)
+    meta = load_meta(session)
+    active = session_is_active(session)
+    print(f"worktree: {ROOT}")
+    print(f"session:  {session} ({'ACTIVE' if active else 'stopped'})")
+    if meta:
+        print(f"config:   gpu={meta.get('gpu')} high_mem={meta.get('high_mem')} updated={meta.get('updated_at')}")
+    print(f"tunnel:   {'multiplexed (warm)' if control_alive(session) else 'closed'}")
+    if active:
+        r = ssh_exec(
+            session,
+            "nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total,utilization.gpu --format=csv,noheader; "
+            f"test -x {REMOTE_ROOT}/toolchain/target/release/wrela-host && echo 'binaries: wrela-host built' || echo 'binaries: not built'",
+            capture=True,
+        )
+        if r.returncode == 0:
+            for line in r.stdout.strip().splitlines():
+                print(f"remote:   {line}")
+    usage = subprocess.run([colab_bin(), "usage"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if usage.returncode == 0:
+        for line in usage.stdout.strip().splitlines():
+            print(f"account:  {line}")
+    return 0
+
+
+def cmd_ssh(session, argv):
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if argv:
+        joined = " ".join(shlex.quote(a) for a in argv)
+        return ssh_exec(session, f"cd {REMOTE_ROOT} && {joined}").returncode
+    return ssh_exec(session, f"cd {REMOTE_ROOT} && exec bash -l", interactive=True).returncode
+
+
+def cmd_down(session, argv):
+    stop_all = False
+    for a in argv:
+        if a == "--all":
+            stop_all = True
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            die(f"down: unknown argument `{a}`", 2)
+    close_control_socket(session)
+    if stop_all:
+        active = list_active_sessions()
+        if not active:
+            info("no active sessions to stop")
+        for name in active:
+            close_control_socket(name)
+            r = subprocess.run([colab_bin(), "stop", "-s", name])
+            if r.returncode == 0:
+                info(f"stopped session `{name}`")
+            try:
+                os.remove(meta_path(name))
+            except OSError:
+                pass
+        return 0
+    else:
+        if session_is_active(session):
+            r = subprocess.run([colab_bin(), "stop", "-s", session])
+            if r.returncode != 0:
+                return r.returncode
+            info(f"stopped session `{session}`")
+        else:
+            info(f"session `{session}` is already stopped")
+    try:
+        os.remove(meta_path(session))
+    except OSError:
+        pass
+    return 0
+
+
+def main(argv):
+    session = default_session()
+    default_gpu = DEFAULT_GPU
+    while argv and argv[0] in ("--session", "-s", "--gpu"):
+        flag = argv.pop(0)
+        if not argv:
+            die(f"{flag} takes a value", 2)
+        val = argv.pop(0)
+        if flag in ("--session", "-s"):
+            session = val
+        else:
+            default_gpu = val.upper()
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    sub = argv.pop(0)
+    if sub == "up":
+        return cmd_up(session, argv, default_gpu)
+    if sub == "sync":
+        return cmd_sync(session, argv)
+    if sub == "run":
+        return cmd_run(session, argv)
+    if sub == "test":
+        return cmd_test(session, argv)
+    if sub == "shot":
+        return cmd_shot(session, argv)
+    if sub == "gpu":
+        return cmd_gpu(session, argv)
+    if sub == "judge":
+        return cmd_judge(session, argv)
+    if sub == "pull":
+        return cmd_pull(session, argv)
+    if sub == "status":
+        return cmd_status(session, argv)
+    if sub == "ssh":
+        return cmd_ssh(session, argv)
+    if sub == "down":
+        return cmd_down(session, argv)
+    die(f"unknown subcommand `{sub}` (run `tools/colab --help`)", 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

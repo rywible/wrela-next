@@ -65,6 +65,10 @@ struct Shared {
     /// New buffers' zeros, in pieces of at most `FILL_PIECE` bytes (`create_buffer`): submitted
     /// before the next submission, in submissions of their own (`submit_fills`).
     fills: Mutex<Vec<(Arc<RawBuffer>, u64, u64)>>,
+    /// New uncompressed images' clears, batched to at most `FILL_PIECE` bytes a submission
+    /// (`create_texture`): submitted before the next submission, in submissions of their own
+    /// (`submit_clears`), so large 3D sample atlases don't hold a work submission past the line.
+    clears: Mutex<Vec<(Arc<RawImage>, u64)>>,
     /// Command pools and buffers of submissions not yet seen done, with what they hold alive.
     in_flight: Mutex<Vec<(SubmissionIndex, vk::CommandPool, Vec<Keep>)>>,
     /// Errors: the validation layer's messages, a lost device.
@@ -239,6 +243,7 @@ impl Drop for Owner {
         }
         drop(std::mem::take(&mut *lock(&s.pending)));
         drop(std::mem::take(&mut *lock(&s.fills)));
+        drop(std::mem::take(&mut *lock(&s.clears)));
         let flights = std::mem::take(&mut *lock(&s.in_flight));
         for (_, pool, keep) in flights {
             if pool != vk::CommandPool::null() {
@@ -685,6 +690,7 @@ impl Device {
                 submitted: AtomicU64::new(0),
                 pending: Mutex::new(Vec::new()),
                 fills: Mutex::new(Vec::new()),
+                clears: Mutex::new(Vec::new()),
                 in_flight: Mutex::new(Vec::new()),
                 errors,
                 descriptor_pools: Mutex::new(Vec::new()),
@@ -907,7 +913,7 @@ impl Device {
         let cube =
             desc.dimension == TextureDimension::D2 && layers % 6 == 0 && desc.width == desc.height;
         // SAFETY: an image and its memory, made and bound here.
-        let raw = unsafe {
+        let (raw, image_bytes) = unsafe {
             let d = self.raw();
             let image = d
                 .create_image(
@@ -942,39 +948,46 @@ impl Device {
             let memory = self.allocate(req, ty, true);
             d.bind_image_memory(image, memory.memory, memory.offset)
                 .expect("Vulkan bound no memory");
-            Arc::new(RawImage {
-                device: self.shared(),
-                image,
-                memory,
-                format: desc.format,
-                aspect: if depth {
-                    vk::ImageAspectFlags::DEPTH
-                } else {
-                    vk::ImageAspectFlags::COLOR
-                },
-                swapchain: false,
-                usage,
-                home: if desc.usage.storage {
-                    vk::ImageLayout::GENERAL
-                } else if depth {
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                } else {
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                },
-                levels,
-                layers: array,
-            })
+            (
+                Arc::new(RawImage {
+                    device: self.shared(),
+                    image,
+                    memory,
+                    format: desc.format,
+                    aspect: if depth {
+                        vk::ImageAspectFlags::DEPTH
+                    } else {
+                        vk::ImageAspectFlags::COLOR
+                    },
+                    swapchain: false,
+                    usage,
+                    home: if desc.usage.storage {
+                        vk::ImageLayout::GENERAL
+                    } else if depth {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    },
+                    levels,
+                    layers: array,
+                }),
+                req.size,
+            )
         };
-        // A compressed format is zeroed by copies, from zeros enough for its first level.
-        let zeros = desc.format.is_compressed().then(|| {
+        // A compressed format is zeroed by copies, from zeros enough for its first level; every
+        // other image is cleared in bounded submissions of its own (`submit_clears`) before any
+        // staged write or work submission touches it.
+        if desc.format.is_compressed() {
             let bytes = desc.format.bytes_of(extent.width, extent.height)
                 * u64::from(extent.depth)
                 * u64::from(array);
             let zeros = vec![0u8; bytes as usize];
             let (staging, at) = self.staging(&zeros, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT));
-            (staging, at, extent)
-        });
-        lock(&self.0.pending).push(Pending::Clear { dst: raw.clone(), zeros });
+            lock(&self.0.pending)
+                .push(Pending::Clear { dst: raw.clone(), zeros: Some((staging, at, extent)) });
+        } else {
+            lock(&self.0.clears).push((raw.clone(), image_bytes));
+        }
         Texture {
             raw,
             format: desc.format,
@@ -1447,10 +1460,11 @@ impl Device {
         buffers: Vec<CommandBuffer>,
         frame: Option<(vk::Semaphore, vk::Semaphore)>,
     ) -> SubmissionIndex {
-        // New buffers' zeros first, in submissions of their own: a frame that makes large
-        // buffers pays for their zeroing outside its work's submissions (the Radeon's cold
-        // frames held the GPU past twice the line with their fills inside one).
+        // New buffers' zeros and new uncompressed images' clears first, in submissions of their
+        // own: a frame that makes large buffers or 3D sample atlases pays for their zeroing
+        // outside its work's submissions.
         self.submit_fills();
+        self.submit_clears();
         let pending = std::mem::take(&mut *lock(&self.0.pending));
         let index = self.0.submitted.fetch_add(1, Ordering::AcqRel) + 1;
         let done = self.completed();
@@ -1498,6 +1512,56 @@ impl Device {
                 // keeps it.
                 unsafe { enc.d().cmd_fill_buffer(enc.raw, dst.buffer, *at, size, 0) };
                 keep.push(Keep::Buffer(dst.clone()));
+                bytes += len;
+                k += 1;
+            }
+            let cb = enc.finish();
+            let timed: Vec<u64> = cb.clock.into_iter().collect();
+            keep.extend(cb.keep);
+            self.queue_submission(index, vec![cb.raw], vec![cb.pool], keep, timed, None);
+        }
+    }
+
+    /// The new uncompressed images' clears (`clears`), in submissions of at most `FILL_PIECE`
+    /// bytes each (an image larger than `FILL_PIECE` runs alone). They stage nothing, so the belt
+    /// is not turned for them, and every image ends in its `home` layout before any staged write
+    /// or work submission touches it.
+    fn submit_clears(&self) {
+        let clears = std::mem::take(&mut *lock(&self.0.clears));
+        let mut k = 0;
+        while k < clears.len() {
+            let index = self.0.submitted.fetch_add(1, Ordering::AcqRel) + 1;
+            let enc = CommandEncoder::new(self.clone());
+            let mut keep: Vec<Keep> = Vec::new();
+            let mut bytes = 0;
+            while k < clears.len() && (bytes == 0 || bytes + clears[k].1 <= FILL_PIECE) {
+                let (dst, len) = &clears[k];
+                let range = dst.all();
+                let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                // SAFETY: clearing a live image in a recording command buffer that keeps it.
+                unsafe {
+                    let d = enc.d();
+                    transition(d, enc.raw, dst.image, range, vk::ImageLayout::UNDEFINED, to);
+                    if dst.aspect == vk::ImageAspectFlags::DEPTH {
+                        d.cmd_clear_depth_stencil_image(
+                            enc.raw,
+                            dst.image,
+                            to,
+                            &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 },
+                            &[range],
+                        );
+                    } else {
+                        d.cmd_clear_color_image(
+                            enc.raw,
+                            dst.image,
+                            to,
+                            &vk::ClearColorValue { uint32: [0; 4] },
+                            &[range],
+                        );
+                    }
+                    transition(d, enc.raw, dst.image, range, to, dst.home);
+                }
+                keep.push(Keep::Image(dst.clone()));
                 bytes += len;
                 k += 1;
             }

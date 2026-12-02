@@ -80,6 +80,24 @@ one path. Do not add a second method to draw, or a setting that selects one.
    `toolchain/target` and waits for other cargo commands.
 4. **Work on the M4.** It is the one machine of this project. It uses Metal. All measurements
    and all targets are the M4's. We also have a vulkan backend. It will be tuned eventually, but for now you can ignore it so that we can go fast.
+   - **Offloading non-perf devloops to Colab (`tools/colab`):** When the M4 GPU is busy or the work
+     is not performance tuning (building on top of the engine in `game/` or `lib/kit/`, correctness
+     checks, lookdev stills/clips, or SPIR-V/Vulkan validation), run a fast Vulkan devloop on a
+     persistent Colab GPU VM instead of queueing on the M4:
+     - `tools/colab up [--gpu T4|L4|A100] [--high-mem]` — starts one isolated session per worktree,
+       sets up headless NVIDIA Vulkan, syncs the tree, and builds `wrela` + `wrela-host` (pass
+       `--high-mem` or `--gpu L4` for more vCPUs and faster remote builds).
+     - `tools/colab test [pkg ...]` — syncs local edits and runs `tools/layers` + `wrela test`.
+     - `tools/colab shot --scene N --view V --frame F --size WxH -o out.png [--local-build] [--validate]`
+       — builds, renders on the Colab GPU, and pulls `out.png` back locally (`--local-build`
+       cross-compiles `--target vulkan` on the local CPU for quick edit-to-picture turnaround
+       without touching the M4 GPU).
+     - `tools/colab judge [--only layers,tests,audit,kinds,still,light,upscale]` and
+       `tools/colab run -- <cmd...>` — run correctness checks or arbitrary tools (`tools/lookdev`,
+       `cargo test`, etc.) on the warm VM; pull files back with `tools/colab pull <remote> [local]`.
+     - Always run `tools/colab down` when done (check `tools/colab status`) so idle VMs do not burn
+       compute units. M4 timing marks (`tools/gate.json`) and final `tools/gate` sign-off for
+       engine rendering changes still run on the M4.
 5. **Pass `tools/gate` before you call a change to how the engine draws done.** It holds these
    to `tools/gate.json`: the layers, the tests, the hole audit of the marcher, the judge of
    samples against the field, and the tour (its span, its late detail and the store's memory).
