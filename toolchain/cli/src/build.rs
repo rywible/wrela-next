@@ -89,6 +89,11 @@ pub fn run(args: &[String]) -> ExitCode {
     if failed {
         return ExitCode::from(1);
     }
+    if let Some(budget_path) = &args.budget
+        && let Err(code) = check_budget(budget_path, &output.files)
+    {
+        return code;
+    }
     let owned_names: HashSet<&str> = owned.iter().map(String::as_str).collect();
     if let Some((name, _)) =
         output.files.iter().find(|(f, _)| !owned_names.contains(f.as_str()) && out.join(f).exists())
@@ -101,9 +106,14 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let list: String = output.files.iter().map(|(f, _)| format!("{f}\n")).collect();
-    let written = output.write_to(&out).and_then(|()| std::fs::write(out.join(LIST), list));
+    let written = output.write_to_diff(&out).and_then(|changed| {
+        std::fs::write(out.join(LIST), list)?;
+        let delta = serde_json::json!({ "changed": changed });
+        let _ = std::fs::write(out.join(".wrela-delta.json"), delta.to_string());
+        Ok(changed)
+    });
     match written {
-        Ok(()) => {
+        Ok(changed) => {
             if !args.json {
                 let c = output.consts;
                 let consts = if c.computed + c.cached == 0 {
@@ -111,7 +121,12 @@ pub fn run(args: &[String]) -> ExitCode {
                 } else {
                     format!("; constants: {} computed, {} from the cache", c.computed, c.cached)
                 };
-                eprintln!("built {} ({} files{consts})", out.display(), output.files.len());
+                eprintln!(
+                    "built {} ({} files, {} changed{consts})",
+                    out.display(),
+                    output.files.len(),
+                    changed.len()
+                );
                 eprintln!("  took: {}", output.times.line());
             }
             ExitCode::SUCCESS
@@ -121,6 +136,84 @@ pub fn run(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Checks compiled pipelines in `manifest.json` against an optional static cost budget file.
+fn check_budget(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), ExitCode> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        eprintln!("error: can't read budget `{}`: {e}", path.display());
+        ExitCode::from(2)
+    })?;
+    let budget: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        eprintln!("error: invalid budget JSON `{}`: {e}", path.display());
+        ExitCode::from(2)
+    })?;
+    let Some((_, manifest_bytes)) = files.iter().find(|(n, _)| n == "manifest.json") else {
+        return Ok(());
+    };
+    let manifest_str = std::str::from_utf8(manifest_bytes).map_err(|_| ExitCode::from(2))?;
+    let manifest = wrela_abi::manifest::Manifest::parse(manifest_str).map_err(|e| {
+        eprintln!("error: manifest parse failed during budget check: {e}");
+        ExitCode::from(2)
+    })?;
+    let default_lim = budget.get("default").and_then(|v| v.as_object());
+    let per_pipe = budget.get("pipelines").and_then(|v| v.as_object());
+
+    let mut violations: Vec<String> = Vec::new();
+    for p in &manifest.pipelines {
+        let pipe_lim = per_pipe.and_then(|m| m.get(&p.name)).and_then(|v| v.as_object());
+        let lim = |field: &str| -> Option<u64> {
+            pipe_lim
+                .and_then(|m| m.get(field))
+                .and_then(|v| v.as_u64())
+                .or_else(|| default_lim.and_then(|m| m.get(field)).and_then(|v| v.as_u64()))
+        };
+        if let Some(max_kept) = lim("kept")
+            && u64::from(p.kept) > max_kept
+        {
+            violations.push(format!("{}: kept {} B > budget {} B", p.name, p.kept, max_kept));
+        }
+        if let Some(max_work) = lim("work") {
+            let w = p.work.iter().flatten().copied().max().unwrap_or(0);
+            if w > max_work {
+                violations.push(format!("{}: work {} > budget {}", p.name, w, max_work));
+            }
+        }
+        if let Some(sc) = p.static_cost {
+            let checks: [(&str, u32); 11] = [
+                ("alu_f32", sc.alu_f32),
+                ("alu_f16", sc.alu_f16),
+                ("sfu", sc.sfu),
+                ("alu_int", sc.alu_int),
+                ("buf_loads", sc.buf_loads),
+                ("buf_stores", sc.buf_stores),
+                ("tex2d", sc.tex2d),
+                ("tex3d", sc.tex3d),
+                ("atomics", sc.atomics),
+                ("peak_live_scalars", sc.peak_live_scalars),
+                ("non_uniform_branches", sc.non_uniform_branches),
+            ];
+            for (name, actual) in checks {
+                if let Some(max_val) = lim(name)
+                    && u64::from(actual) > max_val
+                {
+                    violations.push(format!("{}: {name} {actual} > budget {max_val}", p.name));
+                }
+            }
+        }
+    }
+    if !violations.is_empty() {
+        eprintln!(
+            "error: {} static cost budget violation(s) against {}:",
+            violations.len(),
+            path.display()
+        );
+        for v in &violations {
+            eprintln!("  - {v}");
+        }
+        return Err(ExitCode::from(1));
+    }
+    Ok(())
 }
 
 /// `--report consts`' table: each computed constant, its value's bytes, the fuel computing it

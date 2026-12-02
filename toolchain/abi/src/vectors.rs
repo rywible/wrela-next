@@ -551,6 +551,7 @@ pub fn check_manifest() -> Manifest {
         kept: 0,
         work: vec![Some(64); 2],
         unbounded: Vec::new(),
+        static_cost: None,
     };
     let render = target_bound(false, false);
     m.pipelines.push(shape("draw", render.clone()));
@@ -1322,6 +1323,7 @@ pub(crate) fn sample_manifest() -> Manifest {
         kept: 0,
         work: vec![Some(24)],
         unbounded: Vec::new(),
+        static_cost: None,
     });
     m.pipelines.push(Pipeline {
         name: "cover+shade".into(),
@@ -1338,6 +1340,7 @@ pub(crate) fn sample_manifest() -> Manifest {
         kept: 0,
         work: vec![Some(12), None],
         unbounded: vec![None, Some("main.wrela:3:5".into())],
+        static_cost: None,
     });
     m
 }

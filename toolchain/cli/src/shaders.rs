@@ -17,6 +17,8 @@ use wrela_shader::offline::{self, Tool};
 pub fn run(args: &[String]) -> ExitCode {
     let mut dir = None;
     let mut jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut only: Vec<String> = Vec::new();
+    let mut delta_file: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -27,28 +29,81 @@ pub fn run(args: &[String]) -> ExitCode {
                     return crate::usage();
                 }
             },
+            "--only" => match it.next() {
+                Some(names) => only.extend(names.split(',').filter(|s| !s.is_empty()).map(String::from)),
+                None => {
+                    eprintln!("error: `--only` takes one or more shader filenames");
+                    return crate::usage();
+                }
+            },
+            "--delta" => match it.next() {
+                Some(p) => delta_file = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("error: `--delta` takes a JSON file path listing changed filenames");
+                    return crate::usage();
+                }
+            },
             _ if a.starts_with('-') || dir.is_some() => return crate::unknown(a),
             _ => dir = Some(PathBuf::from(a)),
         }
     }
     let Some(dir) = dir else { return crate::usage() };
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            eprintln!("error: {}: {e}", dir.display());
-            return ExitCode::from(2);
+    let filter_active = !only.is_empty() || delta_file.is_some();
+    if let Some(df) = &delta_file {
+        let text = match std::fs::read_to_string(df) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {}: {e}", df.display());
+                return ExitCode::from(2);
+            }
+        };
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(arr) = v.get("changed").and_then(|c| c.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        only.push(s.to_string());
+                    }
+                }
+            } else if let Some(arr) = v.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        only.push(s.to_string());
+                    }
+                }
+            }
         }
+    }
+    let mut shaders: Vec<(String, Tool)> = if filter_active {
+        only.sort();
+        only.dedup();
+        only.into_iter()
+            .filter_map(|name| {
+                let tool = Tool::for_file(&name)?;
+                Some((name, tool))
+            })
+            .collect()
+    } else {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                eprintln!("error: {}: {e}", dir.display());
+                return ExitCode::from(2);
+            }
+        };
+        entries
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().into_string().ok()?;
+                let tool = Tool::for_file(&name)?;
+                Some((name, tool))
+            })
+            .collect()
     };
-    // The build's shaders (its own files, not its directories'), by name.
-    let mut shaders: Vec<(String, Tool)> = entries
-        .filter_map(|e| {
-            let name = e.ok()?.file_name().into_string().ok()?;
-            let tool = Tool::for_file(&name)?;
-            Some((name, tool))
-        })
-        .collect();
     shaders.sort_by(|a, b| a.0.cmp(&b.0));
     if shaders.is_empty() {
+        if filter_active {
+            println!("shaders: 0 dirty shaders to check");
+            return ExitCode::SUCCESS;
+        }
         eprintln!("error: {} has no shaders", dir.display());
         return ExitCode::from(2);
     }

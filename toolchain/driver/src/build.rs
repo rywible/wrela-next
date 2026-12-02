@@ -266,6 +266,7 @@ fn emit_in(
                     .iter()
                     .map(|s| s.map(|s| sources.file(s.file).location(s.start)))
                     .collect(),
+                static_cost: p.static_cost,
             };
             (i, Ok(pipeline))
         })

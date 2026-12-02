@@ -177,8 +177,15 @@ impl Output {
     /// Writes the build's files into `dir`, and makes the directories they need. A symbolic
     /// link at `dir` or on any file's path refuses the whole write before anything is written.
     pub fn write_to(&self, dir: &Path) -> std::io::Result<()> {
+        self.write_to_diff(dir).map(|_| ())
+    }
+
+    /// Writes build files into `dir`, skipping files whose on-disk bytes already match, and
+    /// returns the relative paths of files that were created or modified.
+    pub fn write_to_diff(&self, dir: &Path) -> std::io::Result<Vec<String>> {
         ensure_no_symlinks(dir, self.files.iter().map(|(path, _)| path.as_str()))?;
         std::fs::create_dir_all(dir)?;
+        let mut changed = Vec::new();
         for (path, bytes) in &self.files {
             let p = dir.join(path);
             if let Some(parent) = p.parent() {
@@ -188,8 +195,9 @@ impl Output {
                 continue;
             }
             std::fs::write(p, bytes)?;
+            changed.push(path.clone());
         }
-        Ok(())
+        Ok(changed)
     }
 }
 

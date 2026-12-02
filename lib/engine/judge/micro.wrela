@@ -1,0 +1,467 @@
+// Deterministic 256-ray CPU micro-judge (`engine::judge::micro`): catches broken fields, bad
+// materials, NaNs, wrong gradients, step spikes, and survey holes in WASM with zero GPU use.
+// Every ray origin and direction is derived from a fixed golden-ratio Fibonacci sequence so counts
+// are bit-exact across machines.
+
+use march::survey::{EMPTY, Survey, survey_of}
+use matter::matter::{Matter, matter}
+use matter::substance::{Substance, lambert}
+use std::field::{Bound, Field, Surface, cuboid, sphere}
+use std::io::print
+use std::math::PI
+
+/// Default ray count for one field micro-judge pass.
+pub const MICRO_RAYS: u32 = 256
+
+/// Maximum sphere-tracing steps per ray before giving up.
+const MAX_STEPS: u32 = 128
+
+/// Deterministic summary of a 256-ray CPU micro-judge run.
+pub struct MicroReport: Copy {
+    pub rays: u32,
+    pub hits: u32,
+    pub holes: u32,
+    pub nans: u32,
+    pub bad_normals: u32,
+    pub bad_substances: u32,
+    pub bad_energy: u32,
+    pub mean_steps: f32,
+    pub max_residual: f32,
+    pub max_normal_err: f32,
+}
+
+fn is_finite_f32(x: f32) -> bool {
+    x >= -1.0e30 && x <= 1.0e30
+}
+
+fn is_finite_vec3(v: vec3) -> bool {
+    is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z)
+}
+
+/// Checks physical PBR channel ranges for one `Substance` sample.
+pub fn substance_in_range(c: Substance) -> bool {
+    let unit = |x: f32| x >= 0.0 && x <= 1.0
+    let unit3 = |v: vec3| unit(v.x) && unit(v.y) && unit(v.z)
+    unit3(c.albedo) &&
+        unit(c.roughness) &&
+        c.emits.x >= 0.0 &&
+        c.emits.y >= 0.0 &&
+        c.emits.z >= 0.0 &&
+        is_finite_vec3(c.emits) &&
+        unit(c.metallic) &&
+        c.ior >= 1.0 &&
+        c.ior <= 3.0 &&
+        unit(c.transmission) &&
+        unit(c.subsurface) &&
+        unit(c.coat) &&
+        unit(c.micro) &&
+        c.bump > -1.0e6 &&
+        c.bump < 1.0e6 &&
+        c.kelvin >= 0.0 &&
+        c.kelvin < 1.0e6 &&
+        unit(c.emissivity)
+}
+
+/// Generates the `i`-th deterministic Fibonacci-sphere unit direction of `n`.
+fn fib_dir(i: u32, n: u32) -> vec3 {
+    let fi = f32(i) + 0.5
+    let y = 1.0 - 2.0 * fi / f32(n)
+    let r = sqrt(max(1.0 - y * y, 0.0))
+    let theta = fi * (2.0 * PI * 0.61803399)
+    vec3(cos(theta) * r, y, sin(theta) * r)
+}
+
+/// Generates the `i`-th deterministic ray `(origin, dir)` aimed into bounding sphere `(centre, radius)`.
+fn micro_ray(i: u32, n: u32, centre: vec3, radius: f32) -> (vec3, vec3) {
+    let out = fib_dir(i, n)
+    let origin = centre + out * (radius * 2.2)
+    let fi = f32(i) + 0.5
+    let u = vec3(
+        fract(fi * 0.75487767) * 2.0 - 1.0,
+        fract(fi * 0.56984029) * 2.0 - 1.0,
+        fract(fi * 0.43015971) * 2.0 - 1.0,
+    )
+    let target = centre + u * (radius * 0.45)
+    (origin, normalize(target - origin))
+}
+
+/// Central-difference normal of `f.distance` at `p`.
+fn fd_normal<F: Field<Substance>>(f: F, p: vec3, eps: f32) -> vec3 {
+    let dx = f.distance(p + vec3(eps, 0.0, 0.0)) - f.distance(p - vec3(eps, 0.0, 0.0))
+    let dy = f.distance(p + vec3(0.0, eps, 0.0)) - f.distance(p - vec3(0.0, eps, 0.0))
+    let dz = f.distance(p + vec3(0.0, 0.0, eps)) - f.distance(p - vec3(0.0, 0.0, eps))
+    let g = vec3(dx, dy, dz)
+    let l = length(g)
+    if l > 1.0e-12 && is_finite_f32(l) {
+        g * (1.0 / l)
+    } else {
+        vec3(0.0)
+    }
+}
+
+/// Ray-AABB intersection interval `(t_enter, t_exit)` for ray `(o, d)` against `[lo, hi]`.
+fn ray_box(o: vec3, d: vec3, lo: vec3, hi: vec3) -> (f32, f32) {
+    let inv = vec3(
+        if abs(d.x) > 1.0e-8 { 1.0 / d.x } else { 1.0e8 },
+        if abs(d.y) > 1.0e-8 { 1.0 / d.y } else { 1.0e8 },
+        if abs(d.z) > 1.0e-8 { 1.0 / d.z } else { 1.0e8 },
+    )
+    let t0 = (lo - o) * inv
+    let t1 = (hi - o) * inv
+    let tmin = min(t0, t1)
+    let tmax = max(t0, t1)
+    (max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z))
+}
+
+/// Casts `rays` deterministic golden-ratio rays through `f` on the CPU (zero GPU use), verifying
+/// NaN-freedom, Lipschitz bound soundness, surface residual, analytic vs finite-difference normal
+/// agreement, physical `Substance` channel ranges, and BRDF energy finiteness.
+pub fn micro_judge<F: Field<Substance>>(
+    f: F,
+    tol: f32 = 1.0e-4,
+    rays: u32 = MICRO_RAYS,
+) -> MicroReport {
+    let b = f.bound()
+    let centre = b.centre
+    let radius = max(b.radius, 0.05)
+    let t_max = radius * 4.5
+    let lip_raw = f.lipschitz(max(0.25 * radius, 0.25))
+    let lip = if lip_raw > 0.0 && lip_raw < 1.0e6 { max(lip_raw, 1.0) } else { 1.0 }
+
+    var hits: u32 = 0
+    var holes: u32 = 0
+    var nans: u32 = 0
+    var bad_normals: u32 = 0
+    var bad_substances: u32 = 0
+    var bad_energy: u32 = 0
+    var total_steps: u32 = 0
+    var max_residual: f32 = 0.0
+    var max_normal_err: f32 = 0.0
+
+    for i in 0..rays {
+        let (o, dir) = micro_ray(i, rays, centre, radius)
+        var t: f32 = 0.0
+        var prev_t: f32 = 0.0
+        var prev_d: f32 = 1.0e9
+        var hit = false
+        var ray_nan = false
+
+        for _step in 0..MAX_STEPS {
+            total_steps += 1
+            let p = o + dir * t
+            let d = f.distance(p)
+            if !is_finite_f32(d) {
+                nans += 1
+                ray_nan = true
+                break
+            }
+            if d < 0.0 && prev_d > 0.0 && t > prev_t {
+                // Over-stepped into interior: refine sign crossing by bisection.
+                var a = prev_t
+                var b_t = t
+                for _bi in 0..10 {
+                    let m = 0.5 * (a + b_t)
+                    let dm = f.distance(o + dir * m)
+                    if dm > 0.0 {
+                        a = m
+                    } else {
+                        b_t = m
+                    }
+                }
+                t = 0.5 * (a + b_t)
+                hit = true
+                break
+            }
+            if abs(d) <= tol {
+                hit = true
+                break
+            }
+            let step_len = max(d / lip, tol * 0.5)
+            // Detect a thin surface skipped by an over-optimistic Lipschitz step: probe midpoint.
+            if step_len > tol * 4.0 {
+                let d_mid = f.distance(o + dir * (t + 0.5 * step_len))
+                if !is_finite_f32(d_mid) {
+                    nans += 1
+                    ray_nan = true
+                    break
+                }
+                if d_mid < -tol * 2.0 {
+                    holes += 1
+                }
+            }
+            prev_t = t
+            prev_d = d
+            t += step_len
+            if t > t_max {
+                break
+            }
+        }
+
+        if ray_nan || !hit {
+            continue
+        }
+        hits += 1
+        let p_hit = o + dir * t
+        let (d_hit, g_hit) = f.sample(p_hit)
+        if !is_finite_f32(d_hit) || !is_finite_vec3(g_hit) {
+            nans += 1
+            continue
+        }
+        let res = abs(d_hit)
+        max_residual = max(max_residual, res)
+        if res > tol * 10.0 + 1.0e-3 {
+            holes += 1
+        }
+        let gl = length(g_hit)
+        let n_fd = fd_normal(f, p_hit, max(tol * 0.5, 1.0e-4))
+        var n_use = n_fd
+        if gl <= 1.0e-8 || !is_finite_f32(gl) || length(n_fd) <= 0.5 {
+            bad_normals += 1
+        } else {
+            let n_ana = g_hit * (1.0 / gl)
+            let agree = dot(n_ana, n_fd)
+            let err = max(1.0 - agree, 0.0)
+            max_normal_err = max(max_normal_err, err)
+            if agree < 0.96 {
+                bad_normals += 1
+            }
+            n_use = n_ana
+        }
+        let sub = f.channels(p_hit)
+        if !substance_in_range(sub) {
+            bad_substances += 1
+        } else if length(n_use) > 0.5 {
+            let to = -dir
+            let n_face = if dot(n_use, to) >= 0.0 { n_use } else { -n_use }
+            let brdf = sub.scatters(n_face, n_face, to)
+            if !is_finite_vec3(brdf) || brdf.x < 0.0 || brdf.y < 0.0 || brdf.z < 0.0 {
+                bad_energy += 1
+            }
+        }
+    }
+
+    MicroReport {
+        rays,
+        hits,
+        holes,
+        nans,
+        bad_normals,
+        bad_substances,
+        bad_energy,
+        mean_steps: f32(total_steps) / f32(max(rays, 1)),
+        max_residual,
+        max_normal_err,
+    }
+}
+
+/// Runs `micro_judge` on `m.field` and additionally verifies that no `EMPTY` node in `survey`
+/// swallows a ray that intersects solid matter (`holes`).
+pub fn micro_judge_survey<M: Field<Substance>>(
+    m: Matter<M>,
+    survey: Survey,
+    tol: f32 = 1.0e-4,
+    rays: u32 = MICRO_RAYS,
+) -> MicroReport {
+    var rep = micro_judge(m.field, tol: tol, rays: rays)
+    let b = m.field.bound()
+    let radius = max(b.radius, 0.05)
+    for i in 0..rays {
+        let (o, dir) = micro_ray(i, rays, b.centre, radius)
+        for j in 0..u32(survey.nodes.len()) {
+            let nd = survey.nodes[j]
+            if nd.what != EMPTY {
+                continue
+            }
+            let (t0, t1) = ray_box(o, dir, nd.lo, nd.hi)
+            if t1 <= max(t0, 0.0) {
+                continue
+            }
+            let tm = 0.5 * (max(t0, 0.0) + t1)
+            if m.field.distance(o + dir * tm) < -tol {
+                rep = MicroReport { holes: rep.holes + 1, ..rep }
+                break
+            }
+        }
+    }
+    rep
+}
+
+/// Asserts that a `MicroReport` has zero holes, zero NaNs, zero bad normals, zero bad substances,
+/// zero bad energy outputs, and stays within `max_steps` mean march steps per ray.
+pub fn assert_micro_ok(r: MicroReport, label: str, max_steps: f32 = 96.0) {
+    print(
+        f"micro({label}): {r.hits}/{r.rays} hits, holes={r.holes}, nans={r.nans}, bad_normals={r.bad_normals}, bad_substances={r.bad_substances}, bad_energy={r.bad_energy}, mean_steps={r.mean_steps}, max_res={r.max_residual}",
+    )
+    assert(r.hits > 0, f"micro({label}): zero ray hits out of {r.rays} rays")
+    assert(r.holes == 0, f"micro({label}): {r.holes} holes detected")
+    assert(r.nans == 0, f"micro({label}): {r.nans} NaN/Inf values detected")
+    assert(r.bad_normals == 0, f"micro({label}): {r.bad_normals} bad normals (max err {r.max_normal_err})")
+    assert(r.bad_substances == 0, f"micro({label}): {r.bad_substances} out-of-range substance samples")
+    assert(r.bad_energy == 0, f"micro({label}): {r.bad_energy} invalid BRDF energy samples")
+    assert(
+        r.mean_steps <= max_steps,
+        f"micro({label}): mean_steps {r.mean_steps} exceeded budget {max_steps}",
+    )
+}
+
+// ---- Phase 3 regression tests: clean fields pass, all injected fault classes fail on CPU ----
+
+@test
+fn micro_judge_clean_field_passes() {
+    let matte = lambert(vec3(0.65, 0.48, 0.32))
+    let f = sphere(0.45)
+        .smooth_union(cuboid(vec3(0.28, 0.32, 0.25)).translate(vec3(0.35, 0.05, 0.0)), k: 0.08)
+        .with(matte)
+    let r = micro_judge(f)
+    assert_micro_ok(r, "clean smooth_union")
+}
+
+/// Faulty field with an injected non-finite (+Inf) distance in one octant.
+struct NanField: Copy + GpuData {}
+
+impl Surface for NanField {
+    fn distance(self, p: vec3) -> f32 {
+        if p.x > 0.0 {
+            1.0 / 0.0
+        } else {
+            length(p) - 0.5
+        }
+    }
+    fn bound(self) -> Bound {
+        Bound::round(vec3(0.0), radius: 0.6, slope: 1.0)
+    }
+}
+
+impl Field<Substance> for NanField {
+    fn channels(self, _p: vec3) -> Substance {
+        lambert(vec3(0.5))
+    }
+}
+
+@test
+fn micro_judge_catches_injected_nonfinite_distance() {
+    let r = micro_judge(NanField {})
+    assert(r.nans > 0, f"expected micro_judge to catch injected non-finite distance, got nans={r.nans}")
+}
+
+/// Faulty field with out-of-range albedo (> 1.0) and negative roughness.
+struct BadMaterialField: Copy + GpuData {}
+
+impl Surface for BadMaterialField {
+    fn distance(self, p: vec3) -> f32 {
+        length(p) - 0.5
+    }
+    fn bound(self) -> Bound {
+        Bound::round(vec3(0.0), radius: 0.6, slope: 1.0)
+    }
+}
+
+impl Field<Substance> for BadMaterialField {
+    fn channels(self, _p: vec3) -> Substance {
+        Substance { albedo: vec3(1.8, 0.2, 0.2), roughness: -0.2, ..lambert(vec3(0.5)) }
+    }
+}
+
+@test
+fn micro_judge_catches_injected_bad_substance_range() {
+    let r = micro_judge(BadMaterialField {})
+    assert(
+        r.bad_substances > 0,
+        f"expected micro_judge to catch bad substance range, got bad_substances={r.bad_substances}",
+    )
+}
+
+/// Faulty field whose analytic `sample` gradient is inverted (wrong SDF normal).
+struct BadNormalField: Copy + GpuData {}
+
+impl Surface for BadNormalField {
+    fn distance(self, p: vec3) -> f32 {
+        length(p) - 0.5
+    }
+    fn sample(self, p: vec3) -> (f32, vec3) {
+        (length(p) - 0.5, -normalize(p))
+    }
+    fn lipschitz(self, _scope: f32) -> f32 {
+        1.0
+    }
+    fn bound(self) -> Bound {
+        Bound::round(vec3(0.0), radius: 0.6, slope: 1.0)
+    }
+}
+
+impl Field<Substance> for BadNormalField {
+    fn channels(self, _p: vec3) -> Substance {
+        lambert(vec3(0.5))
+    }
+}
+
+@test
+fn micro_judge_catches_injected_bad_normal() {
+    let r = micro_judge(BadNormalField {})
+    assert(
+        r.bad_normals > 0,
+        f"expected micro_judge to catch wrong analytic normal, got bad_normals={r.bad_normals}",
+    )
+}
+
+/// Faulty field claiming Lipschitz 1.0 when its true gradient is 4.0 (causes over-stepping/holes).
+struct BadLipField: Copy + GpuData {}
+
+impl Surface for BadLipField {
+    fn distance(self, p: vec3) -> f32 {
+        // Thin hollow shell scaled by 4.0 so a step of `d / 1.0` jumps straight into negative interior.
+        4.0 * (abs(length(p) - 0.45) - 0.04)
+    }
+    fn lipschitz(self, _scope: f32) -> f32 {
+        1.0
+    }
+    fn bound(self) -> Bound {
+        Bound::round(vec3(0.0), radius: 0.6, slope: 1.0)
+    }
+}
+
+impl Field<Substance> for BadLipField {
+    fn channels(self, _p: vec3) -> Substance {
+        lambert(vec3(0.5))
+    }
+}
+
+@test
+fn micro_judge_catches_injected_bad_lipschitz_hole() {
+    let r = micro_judge(BadLipField {})
+    assert(
+        r.holes > 0,
+        f"expected micro_judge to catch over-stepped hole on bad Lipschitz field, got holes={r.holes}",
+    )
+}
+
+@test
+fn micro_judge_survey_passes_clean_and_catches_injected_hole() {
+    let f = sphere(0.45).with(lambert(vec3(0.6)))
+    let m = matter(f)
+    let clean = survey_of(
+        m,
+        vec3(-0.64, -0.64, -0.64),
+        0.32,
+        vec3u(4, 4, 4),
+        tol: 0.0001,
+        reach: 0.0,
+        ways: march::survey::PLAIN,
+    )
+    let r_clean = micro_judge_survey(m, clean)
+    assert_micro_ok(r_clean, "clean sphere survey")
+
+    // Inject a corrupt EMPTY node covering the solid centre of the sphere.
+    var corrupt = take clean
+    for j in 0..u32(corrupt.nodes.len()) {
+        if corrupt.nodes[j].lo.x <= 0.0 && corrupt.nodes[j].hi.x >= 0.0 {
+            let nd = corrupt.nodes[j]
+            corrupt.nodes[j] = march::survey::Node { what: EMPTY, ..nd }
+        }
+    }
+    let r_bad = micro_judge_survey(m, corrupt)
+    assert(
+        r_bad.holes > 0,
+        f"expected micro_judge_survey to catch injected EMPTY hole, got holes={r_bad.holes}",
+    )
+}

@@ -289,6 +289,8 @@ pub(crate) struct PackageArgs {
     /// `--target metal|vulkan`, which only `build` takes: the machine its shaders are for
     /// (`wrela_driver::BuildFor::target`); the machine it runs on if not given.
     pub target: Option<wrela_abi::Target>,
+    /// `--budget <file.json>`, which only `build` takes: static per-pipeline cost limits.
+    pub budget: Option<PathBuf>,
 }
 
 /// Reads the arguments of `check`, or of `build` (`takes_out`), and checks that the package is
@@ -305,6 +307,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
     let mut exact = false;
     let mut tally = false;
     let mut target = None;
+    let mut budget = None;
     let mut lift = Vec::new();
     let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
@@ -324,6 +327,13 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
                 Some(t) => target = Some(t),
                 None => {
                     eprintln!("error: `--target` takes `metal` or `vulkan`");
+                    return Err(ExitCode::from(2));
+                }
+            },
+            "--budget" if takes_out => match it.next() {
+                Some(p) => budget = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("error: `--budget` takes a JSON budget file path");
                     return Err(ExitCode::from(2));
                 }
             },
@@ -401,6 +411,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
         exact,
         tally,
         target,
+        budget,
     })
 }
 

@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wrela_abi::manifest::{
     BindingKind, BindingStage, BufferSizes, Cull, DepthBias, DepthState, Pipeline, ResourceBinding,
-    Stage, UniformBlock, UniformSpace,
+    Stage, StaticCost, UniformBlock, UniformSpace,
 };
 use wrela_abi::stream::TextureFormat;
 use wrela_diag::{FileId, SourceMap, Span};
@@ -26,7 +26,7 @@ use wrela_lower::{
     PreEmittedShader, UniformOut,
 };
 
-const MAGIC: &[u8; 8] = b"wrelap\x00\x02";
+const MAGIC: &[u8; 8] = b"wrelap\x00\x03";
 const MAGIC_WORK: &[u8; 8] = b"wrelaw\x00\x01";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEY_BYTES: usize = 64;
@@ -229,6 +229,7 @@ impl PipelineCache for DiskPipelineCache {
             kept: 0,
             work: Vec::new(),
             unbounded: Vec::new(),
+            static_cost: out.static_cost,
         };
         let written =
             match wrela_shader::emit_shader(&out.module, &mut pipeline, self.target, self.checks) {
@@ -261,6 +262,7 @@ impl PipelineCache for DiskPipelineCache {
             hoisted: out.hoisted.clone(),
             hoisted_types: (!out.hoisted.is_empty()).then(|| out.module.types.clone()),
             uncounted_most,
+            static_cost: out.static_cost,
             shader: pre.clone(),
         };
         if let Some(bytes) = encode(key, &cached) {
@@ -482,6 +484,19 @@ fn encode(key: &str, c: &CachedPipeline) -> Option<Vec<u8>> {
         }
     });
     put_opt(&mut out, c.uncounted_most.as_ref(), |o, &x| put_u64(o, x));
+    put_opt(&mut out, c.static_cost.as_ref(), |o, sc| {
+        put_u32(o, sc.alu_f32);
+        put_u32(o, sc.alu_f16);
+        put_u32(o, sc.sfu);
+        put_u32(o, sc.alu_int);
+        put_u32(o, sc.buf_loads);
+        put_u32(o, sc.buf_stores);
+        put_u32(o, sc.tex2d);
+        put_u32(o, sc.tex3d);
+        put_u32(o, sc.atomics);
+        put_u32(o, sc.peak_live_scalars);
+        put_u32(o, sc.non_uniform_branches);
+    });
     put_slice(&mut out, &c.shader.entry_points, |o, s| put_str(o, s));
     put_slice(&mut out, &c.shader.requires, |o, s| put_str(o, s));
     put_u32(&mut out, c.shader.kept);
@@ -572,6 +587,21 @@ fn decode(key: &str, bytes: &[u8]) -> Option<CachedPipeline> {
         ir::Types::from_defs(defs)
     })?;
     let uncounted_most = r.opt(|r| r.u64())?;
+    let static_cost = r.opt(|r| {
+        Some(StaticCost {
+            alu_f32: r.u32()?,
+            alu_f16: r.u32()?,
+            sfu: r.u32()?,
+            alu_int: r.u32()?,
+            buf_loads: r.u32()?,
+            buf_stores: r.u32()?,
+            tex2d: r.u32()?,
+            tex3d: r.u32()?,
+            atomics: r.u32()?,
+            peak_live_scalars: r.u32()?,
+            non_uniform_branches: r.u32()?,
+        })
+    })?;
     let entry_points = r.vec(|r| r.str())?;
     let requires = r.vec(|r| r.str())?;
     let kept = r.u32()?;
@@ -593,6 +623,7 @@ fn decode(key: &str, bytes: &[u8]) -> Option<CachedPipeline> {
         hoisted,
         hoisted_types,
         uncounted_most,
+        static_cost,
         shader: PreEmittedShader { bytes: shader_bytes, entry_points, requires, kept, sizes },
     })
 }
@@ -1380,6 +1411,19 @@ mod tests {
             hoisted: vec![ir::hoist::Hoisted { field: 3, ty: arr_ty, recipe, count: Some((0, 4)) }],
             hoisted_types: Some(types),
             uncounted_most: Some(50000),
+            static_cost: Some(StaticCost {
+                alu_f32: 42,
+                alu_f16: 4,
+                sfu: 7,
+                alu_int: 12,
+                buf_loads: 3,
+                buf_stores: 1,
+                tex2d: 2,
+                tex3d: 5,
+                atomics: 1,
+                peak_live_scalars: 28,
+                non_uniform_branches: 3,
+            }),
             shader: PreEmittedShader {
                 bytes: b"metal shader bytes".to_vec(),
                 entry_points: vec!["vs_e".into(), "fs_e".into()],

@@ -103,6 +103,7 @@ pub struct CachedPipeline {
     pub hoisted: Vec<ir::hoist::Hoisted>,
     pub hoisted_types: Option<ir::Types>,
     pub uncounted_most: Option<u64>,
+    pub static_cost: Option<wrela_abi::manifest::StaticCost>,
     pub shader: PreEmittedShader,
 }
 
@@ -201,6 +202,8 @@ pub struct PipelineOut {
     /// The values its same work moved onto the CPU (`ir::hoist`, §18.13): its uniform block's
     /// last fields, which the CPU computes where it records each command.
     pub hoisted: Vec<ir::hoist::Hoisted>,
+    /// Static machine-independent IR cost vector of the flattened pipeline (before instrumentation).
+    pub static_cost: Option<wrela_abi::manifest::StaticCost>,
     /// Already-emitted shader and manifest metadata when served from or populated into the
     /// persistent pipeline cache.
     pub pre_emitted: Option<PreEmittedShader>,
@@ -2767,6 +2770,7 @@ pub(crate) struct PipelineState {
     pub heavy: Vec<ir::rates::HeavyCall>,
     pub diags: Vec<Diagnostic>,
     pub uncounted: Vec<(Span, String, u64)>,
+    pub static_cost: Option<wrela_abi::manifest::StaticCost>,
     pub cache_key: Option<String>,
     pub cache_key_coded: Option<String>,
 }
@@ -2811,6 +2815,7 @@ pub(crate) fn from_cached(
         standin: None,
         stands_in: false,
         hoisted: cached.hoisted,
+        static_cost: cached.static_cost,
         pre_emitted: Some(cached.shader),
     };
     (out, uncounted)
@@ -2877,6 +2882,7 @@ pub(crate) fn prepare_pipeline(
         heavy: Vec::new(),
         diags: Vec::new(),
         uncounted: Vec::new(),
+        static_cost: None,
         cache_key: None,
         cache_key_coded: None,
     })
@@ -3025,6 +3031,25 @@ pub(crate) fn pipeline_stage5_finish(
             };
             st.copies = ir::opt::read_only_copies(&st.mb.m, ir::opt::MOST_COPIED_BYTES);
             st.costly = ir::rates::costly_loops(&st.mb.m, &st.quiet, &st.heavy);
+            st.static_cost = Some(ir::work::static_cost(&st.mb.m));
+            for nan in ir::ranges::find_definite_nans(&st.mb.m) {
+                let at = nan
+                    .at
+                    .or_else(|| st.sites.first().copied())
+                    .unwrap_or_else(|| Span { file: wrela_diag::FileId(0), start: 0, end: 0 });
+                let d = Diagnostic::new(
+                    codes::E0715,
+                    at,
+                    format!(
+                        "`{}` definitely produces NaN or divides by zero: {}",
+                        st.name, nan.detail
+                    ),
+                )
+                .with_help(
+                    "guard the operand with `max`, `clamp`, or a branch before the operation",
+                );
+                st.diags.push(d);
+            }
         }
         if std::env::var("WRELA_DUMP_IR").as_deref() == Ok("gpu") {
             eprintln!("// {}\n{}", st.label, ir::print::print(&st.mb.m));
@@ -3075,6 +3100,7 @@ pub(crate) fn pipeline_stage5_finish(
         standin: None,
         stands_in: false,
         hoisted: st.hoisted,
+        static_cost: st.static_cost,
         pre_emitted: None,
     };
     if st.emit {
