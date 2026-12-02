@@ -471,13 +471,19 @@ def ensure_session_ready(session, candidates, *, do_build=True, use_bin_cache=Tr
         cdir = os.path.join(BIN_CACHE_DIR, tc_hash)
         cached_wrela = os.path.join(cdir, "wrela")
         cached_host = os.path.join(cdir, "wrela-host")
-        if use_bin_cache and os.path.isfile(cached_wrela) and os.path.isfile(cached_host):
+        cached_sim = os.path.join(cdir, "wrela-sim")
+        if (
+            use_bin_cache
+            and os.path.isfile(cached_wrela)
+            and os.path.isfile(cached_host)
+            and os.path.isfile(cached_sim)
+        ):
             t0 = time.time()
             ssh_exec(session, f"mkdir -p {REMOTE_ROOT}/toolchain/target/release", capture=True)
             up = subprocess.run(
                 rsync_cmd(
                     session,
-                    [cached_wrela, cached_host, f"root@colab:{REMOTE_ROOT}/toolchain/target/release/"],
+                    [cached_wrela, cached_host, cached_sim, f"root@colab:{REMOTE_ROOT}/toolchain/target/release/"],
                 ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -487,8 +493,9 @@ def ensure_session_ready(session, candidates, *, do_build=True, use_bin_cache=Tr
                 die(f"uploading cached binaries failed:\n{up.stdout}")
             ssh_exec(
                 session,
-                f"chmod +x {REMOTE_ROOT}/toolchain/target/release/wrela {REMOTE_ROOT}/toolchain/target/release/wrela-host && "
-                f"touch {REMOTE_ROOT}/toolchain/target/release/.built-wrela {REMOTE_ROOT}/toolchain/target/release/.built-wrela-host",
+                f"chmod +x {REMOTE_ROOT}/toolchain/target/release/wrela {REMOTE_ROOT}/toolchain/target/release/wrela-host {REMOTE_ROOT}/toolchain/target/release/wrela-sim && "
+                f"touch {REMOTE_ROOT}/toolchain/target/release/.built-wrela {REMOTE_ROOT}/toolchain/target/release/.built-wrela-host {REMOTE_ROOT}/toolchain/target/release/.built-wrela-sim && "
+                f"printf '%s\\n' {shlex.quote(tc_hash)} > {REMOTE_ROOT}/.wrela-toolchain-hash",
                 capture=True,
             )
             info(f"restored cached Linux binaries ({tc_hash}) in {time.time() - t0:.1f}s")
@@ -497,11 +504,12 @@ def ensure_session_ready(session, candidates, *, do_build=True, use_bin_cache=Tr
             r = ssh_exec(session, f"cd {REMOTE_ROOT}/toolchain && rustup show active-toolchain")
             if r.returncode != 0:
                 die("rustup toolchain setup failed")
-            info("building wrela and wrela-host (release) on Colab...")
+            info("building wrela, wrela-host, and wrela-sim (release) on Colab...")
             build_script = (
                 f"set -euo pipefail; cd {REMOTE_ROOT}/toolchain; "
-                "cargo build --release -p wrela -p wrela-host; "
-                "touch target/release/.built-wrela target/release/.built-wrela-host"
+                "cargo build --release -p wrela -p wrela-host -p wrela-sim; "
+                "touch target/release/.built-wrela target/release/.built-wrela-host target/release/.built-wrela-sim; "
+                f"printf '%s\\n' {shlex.quote(tc_hash)} > {REMOTE_ROOT}/.wrela-toolchain-hash"
             )
             r = ssh_exec(session, build_script)
             if r.returncode != 0:
@@ -515,6 +523,7 @@ def ensure_session_ready(session, candidates, *, do_build=True, use_bin_cache=Tr
                         [
                             f"root@colab:{REMOTE_ROOT}/toolchain/target/release/wrela",
                             f"root@colab:{REMOTE_ROOT}/toolchain/target/release/wrela-host",
+                            f"root@colab:{REMOTE_ROOT}/toolchain/target/release/wrela-sim",
                             cdir + "/",
                         ],
                     ),
@@ -555,6 +564,119 @@ def broker_alive(broker_url):
         return r.get("ok") is True
     except Exception:
         return False
+
+
+def worktree_id(root=None):
+    """Stable short ID isolating each local worktree on a shared Colab broker."""
+    override = os.environ.get("WRELA_WT_ID")
+    if override:
+        return override
+    base = os.path.realpath(root or ROOT)
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:10]
+
+
+def collect_source_hashes(root=None):
+    """Collects `{rel_path: sha256}` for worktree source & tool files (excludes toolchain/target & git)."""
+    base = root or ROOT
+    files = {}
+    for top in ("game", "lib", "tools"):
+        tdir = os.path.join(base, top)
+        if not os.path.isdir(tdir):
+            continue
+        for dp, dns, fns in os.walk(tdir):
+            dns[:] = sorted(d for d in dns if d not in (".git", "__pycache__", ".forge", "target"))
+            for fn in sorted(fns):
+                if fn.endswith(".pyc") or fn == ".DS_Store":
+                    continue
+                full = os.path.join(dp, fn)
+                if not os.path.isfile(full):
+                    continue
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                with open(full, "rb") as f:
+                    files[rel] = hashlib.sha256(f.read()).hexdigest()
+    for root_fn in ("wrela.toml", "AGENTS.md"):
+        full = os.path.join(base, root_fn)
+        if os.path.isfile(full):
+            with open(full, "rb") as f:
+                files[root_fn] = hashlib.sha256(f.read()).hexdigest()
+    return files
+
+
+def sync_source_to_broker(broker_url, wt_id=None, root=None):
+    """Content-addressed source-delta sync for one isolated worktree onto the shared broker.
+
+    Caches the last synced `{rel: sha}` per `(broker_pid, wt_id)` so unchanged runs send 0 bytes
+    and skip extra HTTP round-trips.
+    """
+    ensure_local_state()
+    base = root or ROOT
+    wt_id = wt_id or worktree_id(base)
+    broker_gen = ""
+    if os.path.isfile(BROKER_STATE):
+        try:
+            bs = json.load(open(BROKER_STATE))
+            broker_gen = f"{bs.get('pid', 0)}_{bs.get('started_at', '')}"
+        except Exception:
+            broker_gen = ""
+    files = collect_source_hashes(base)
+    cache_path = os.path.join(STATE_DIR, f"src-sync-{wt_id}.json")
+    prev = {}
+    if os.path.isfile(cache_path):
+        try:
+            prev = json.load(open(cache_path))
+        except Exception:
+            prev = {}
+    # Fast path: when broker generation and all source hashes match local cache, skip `/health`
+    # (`nvidia-smi`) and `/sync-worktree` completely (saves ~550 ms per warm `tools/colab dev`!).
+    if broker_gen and prev.get("gen") == broker_gen and prev.get("files") == files:
+        return wt_id, len(files), 0, 0
+
+    health = http_json(f"{broker_url.rstrip('/')}/health", timeout=3.0)
+    if not broker_gen:
+        broker_gen = f"{health.get('pid', 0)}_{len(health.get('workers', []))}"
+    # Warn if local `toolchain/` Rust code differs from the shared broker binaries.
+    local_tc = toolchain_hash()
+    workers = health.get("workers") or []
+    broker_tc = workers[0].get("toolchain_hash", "") if workers else ""
+    if broker_tc and local_tc != broker_tc:
+        info(
+            f"note: local toolchain/ hash ({local_tc}) differs from shared broker ({broker_tc}); "
+            "use an isolated direct session (`tools/colab up` / `tools/colab run`) to test experimental Rust compiler edits"
+        )
+
+    prev_files = prev.get("files", {}) if prev.get("gen") == broker_gen else {}
+    changed_rels = [r for r, h in files.items() if prev_files.get(r) != h]
+    sent_bytes = 0
+    uploaded = 0
+    if changed_rels or prev.get("gen") != broker_gen:
+        check_hashes = sorted({files[r] for r in (changed_rels if prev.get("gen") == broker_gen else files.keys())})
+        missing = http_json(
+            f"{broker_url.rstrip('/')}/has-blobs", {"hashes": check_hashes}, timeout=30.0
+        ).get("missing", [])
+        if missing:
+            by_hash = {h: r for r, h in files.items()}
+            batch = {}
+            batch_bytes = 0
+            for h in missing:
+                raw = open(os.path.join(base, by_hash[h]), "rb").read()
+                sent_bytes += len(raw)
+                uploaded += 1
+                batch[h] = base64.b64encode(raw).decode("ascii")
+                batch_bytes += len(raw)
+                if batch_bytes >= 4 * 1024 * 1024:
+                    http_json(f"{broker_url.rstrip('/')}/put-blobs", {"blobs": batch}, timeout=120.0)
+                    batch = {}
+                    batch_bytes = 0
+            if batch:
+                http_json(f"{broker_url.rstrip('/')}/put-blobs", {"blobs": batch}, timeout=120.0)
+    http_json(
+        f"{broker_url.rstrip('/')}/sync-worktree",
+        {"wt_id": wt_id, "files": files},
+        timeout=60.0,
+    )
+    with open(cache_path, "w") as f:
+        json.dump({"gen": broker_gen, "files": files}, f)
+    return wt_id, len(files), uploaded, sent_bytes
 
 
 def sync_build_to_broker(broker_url, local_dir, tag):
@@ -759,11 +881,11 @@ def run_broker_daemon(gpu_spec, num_workers, listen_port, idle_mins, session_pre
                     missing = sorted({h for r in res_list for h in r.get("missing", [])})
                     self._send_json(200, {"missing": missing})
                     return
-                if self.path in ("/put-blobs", "/materialize"):
+                if self.path in ("/put-blobs", "/materialize", "/sync-worktree"):
                     res_list = broadcast_all(self.path, req, timeout=180.0)
                     self._send_json(200, res_list[0])
                     return
-                if self.path in ("/gpu", "/cmd", "/serve-proxy"):
+                if self.path in ("/gpu", "/cmd", "/serve-proxy", "/dev", "/test", "/cost", "/cpu-run"):
                     w = pick_worker()
                     try:
                         t_to = float(req.get("timeout", 300.0)) + 60.0
@@ -902,12 +1024,15 @@ def cmd_run(session, argv):
     return r.returncode
 
 
-def cmd_test(session, argv):
+def cmd_test(session, argv, broker_url):
     do_sync = True
+    run_layers = True
     pkgs = []
     for a in argv:
         if a == "--no-sync":
             do_sync = False
+        elif a == "--no-layers":
+            run_layers = False
         elif a in ("-h", "--help"):
             print(__doc__.strip())
             return 0
@@ -915,11 +1040,145 @@ def cmd_test(session, argv):
             pkgs.append(a)
     if not pkgs:
         pkgs = ["lib/engine", "lib/kit", "game/world"]
+    # Prefer the shared L4 broker when active so multiple worktrees run isolated tests in parallel
+    # across the L4's 12 vCPUs without colliding on `/content/wrela-next` or booting extra VMs.
+    if broker_alive(broker_url):
+        t0 = time.monotonic()
+        wt_id = worktree_id()
+        if do_sync:
+            wt_id, _, n_up, n_bytes = sync_source_to_broker(broker_url, wt_id=wt_id)
+            if n_up:
+                info(f"synced {n_up} source delta file(s) ({n_bytes / 1024:.1f} KiB) -> wt {wt_id}")
+        resp = http_json(
+            f"{broker_url.rstrip('/')}/test",
+            {"wt_id": wt_id, "pkgs": pkgs, "layers": run_layers, "timeout": 300.0},
+            timeout=360.0,
+        )
+        if resp.get("stdout"):
+            sys.stdout.write(resp["stdout"])
+        rc = int(resp.get("returncode", 1))
+        info(
+            f"test[broker wt={wt_id}] rc={rc} in {(time.monotonic() - t0) * 1000:.0f}ms "
+            f"(remote={resp.get('elapsed_ms', 0):.0f}ms, queue={resp.get('queue_ms', 0):.0f}ms)"
+        )
+        return rc
     if do_sync:
         sync_repo(session)
     pkg_cmds = " && ".join(f"tools/wrela test {shlex.quote(p)}" for p in pkgs)
-    script = f"set -euo pipefail; cd {REMOTE_ROOT}; python3 tools/layers && tools/built wrela >/dev/null && {pkg_cmds}"
+    layers_part = "python3 tools/layers && " if run_layers else ""
+    script = f"set -euo pipefail; cd {REMOTE_ROOT}; {layers_part}tools/built wrela >/dev/null && {pkg_cmds}"
     return ssh_exec(session, script).returncode
+
+
+def cmd_cost(session, argv, broker_url):
+    """Runs `tools/cost` (`wrela-sim`) on the shared Colab broker (zero local binary required)."""
+    if not argv or argv[0] in ("-h", "--help"):
+        print("usage: tools/colab cost <--diff OLD NEW | --sim BUILD_DIR ... | --calibrate ...>")
+        return 0
+    if broker_alive(broker_url):
+        wt_id, _, _, _ = sync_source_to_broker(broker_url)
+        resp = http_json(
+            f"{broker_url.rstrip('/')}/cost",
+            {"wt_id": wt_id, "args": argv, "timeout": 120.0},
+            timeout=180.0,
+        )
+        if resp.get("stdout"):
+            sys.stdout.write(resp["stdout"])
+        return int(resp.get("returncode", 1))
+    sync_repo(session)
+    joined = " ".join(shlex.quote(a) for a in argv)
+    return ssh_exec(session, f"cd {REMOTE_ROOT} && ./tools/cost {joined}").returncode
+
+
+def cmd_dev(argv, broker_url):
+    """Zero-local-compute Tier 1 inner loop: source-delta sync -> remote L4 `wrela daemon build`
+    -> remote warm `wrela-host --serve` 1-frame hot-swap -> optional remote `wrela-sim`."""
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="tools/colab dev", description="Zero-local-compute Colab Tier 1 inner loop")
+    ap.add_argument("--pkg", default="game/scenes")
+    ap.add_argument("--scene", type=int, default=21)
+    ap.add_argument("--view", type=int, default=0)
+    ap.add_argument("--size", default="640x360")
+    ap.add_argument("--frames", type=int, default=1)
+    ap.add_argument("--settle", action="store_true")
+    ap.add_argument("-o", "--out", default=None)
+    ap.add_argument("--timestamps", action="store_true")
+    ap.add_argument("--serial", action="store_true")
+    ap.add_argument("--tally", action="store_true")
+    ap.add_argument("--sim", action="store_true")
+    ap.add_argument("--reset", action="store_true")
+    ap.add_argument("--budget", default=None)
+    ap.add_argument("--test", action="store_true")
+    ap.add_argument("--no-sync", action="store_true")
+    args = ap.parse_args(argv)
+
+    if not broker_alive(broker_url):
+        die(f"broker is not running at {broker_url}; start it with `tools/colab broker start`")
+
+    t_total0 = time.monotonic()
+    wt_id = worktree_id()
+    t_sync_ms = 0.0
+    n_up = 0
+    if not args.no_sync:
+        t0 = time.monotonic()
+        wt_id, _, n_up, _ = sync_source_to_broker(broker_url, wt_id=wt_id)
+        t_sync_ms = (time.monotonic() - t0) * 1000.0
+
+    w, h = (int(x) for x in args.size.split("x"))
+    payload = {
+        "wt_id": wt_id,
+        "pkg": args.pkg,
+        "scene": args.scene,
+        "view": args.view,
+        "size": [w, h],
+        "frames": args.frames,
+        "settle": args.settle,
+        "timestamps": args.timestamps,
+        "serial": args.serial,
+        "tally": args.tally,
+        "sim": args.sim,
+        "reset": args.reset,
+        "budget": args.budget,
+        "test": args.test,
+        "png_base64": bool(args.out),
+        "timeout": 240.0,
+    }
+    t0 = time.monotonic()
+    resp = http_json(f"{broker_url.rstrip('/')}/dev", payload, timeout=300.0)
+    t_rpc_ms = (time.monotonic() - t0) * 1000.0
+    t_total_ms = (time.monotonic() - t_total0) * 1000.0
+
+    if not resp.get("ok"):
+        stage = resp.get("stage", "dev")
+        sys.stderr.write(f"colab dev [{stage} error]:\n{resp.get('error', resp)}\n")
+        return 1
+
+    if args.out and resp.get("png_base64"):
+        parent = os.path.dirname(os.path.abspath(args.out))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(args.out, "wb") as f:
+            f.write(base64.b64decode(resp["png_base64"]))
+
+    mode = "hot-swap" if resp.get("hot_swapped") else "cold/restart"
+    print(
+        f"dev[Colab wt={wt_id}] scene={args.scene} view={args.view} ({mode}, "
+        f"{resp.get('compiled_pipelines', 0)} compiled, frame={resp.get('frame_index')}): "
+        f"total={t_total_ms:.1f} ms (sync={t_sync_ms:.1f} ms/{n_up}f, "
+        f"build={resp.get('build_ms', 0):.1f} ms, swap={resp.get('swap_ms', 0):.1f} ms, "
+        f"run={resp.get('run_ms', 0):.1f} ms, rpc={t_rpc_ms:.1f} ms)"
+    )
+    if args.test:
+        print(f"  tests={resp.get('test_ms', 0):.1f} ms")
+    if resp.get("timings") and isinstance(resp["timings"], dict):
+        for sp in resp["timings"].get("spans", []):
+            print(f"  frame {sp['frame']:>4}  span {sp['span_ms']:.3f} ms")
+    for line in resp.get("logs", []):
+        print(f"  wrela: {line}")
+    if resp.get("sim") and resp["sim"].get("output"):
+        sys.stdout.write(resp["sim"]["output"])
+    return 0
 
 
 def cmd_shot(session, argv, broker_url):
@@ -992,7 +1251,7 @@ def cmd_shot(session, argv, broker_url):
         sets["VIEW"] = str(view)
 
     key_bits = "_".join(f"{k}_{v}" for k, v in sorted(sets.items())) or "default"
-    tag = hashlib.sha256(key_bits.encode()).hexdigest()[:8]
+    tag = f"{worktree_id()}_{hashlib.sha256(key_bits.encode()).hexdigest()[:8]}"
     t0 = time.time()
 
     if local_build:
@@ -1125,7 +1384,7 @@ def cmd_gpu(session, argv, broker_url):
         if not os.path.isdir(local_build):
             die(f"gpu: --local-build `{local_build}` is not a directory", 2)
         if broker_alive(broker_url):
-            tag = "local_" + hashlib.sha256(os.path.abspath(local_build).encode()).hexdigest()[:8]
+            tag = f"{worktree_id()}_local_{hashlib.sha256(os.path.abspath(local_build).encode()).hexdigest()[:8]}"
             sync_build_to_broker(broker_url, local_build, tag)
             resp = http_json(
                 f"{broker_url.rstrip('/')}/gpu",
@@ -1457,7 +1716,9 @@ def main(argv):
     if sub == "run":
         return cmd_run(session, argv)
     if sub == "test":
-        return cmd_test(session, argv)
+        return cmd_test(session, argv, broker_url)
+    if sub == "cost":
+        return cmd_cost(session, argv, broker_url)
     if sub == "shot":
         return cmd_shot(session, argv, broker_url)
     if sub == "gpu":
@@ -1469,8 +1730,7 @@ def main(argv):
     if sub == "swarm-test":
         return cmd_swarm_test(argv, broker_url)
     if sub == "dev":
-        env = dict(os.environ, WRELA_COLAB_BROKER=broker_url)
-        return subprocess.run([os.path.join(TOOLS, "dev"), "--remote"] + argv, env=env).returncode
+        return cmd_dev(argv, broker_url)
     if sub == "pull":
         return cmd_pull(session, argv)
     if sub == "status":

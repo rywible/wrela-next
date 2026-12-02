@@ -70,7 +70,10 @@ struct Shared {
     /// (`submit_clears`), so large 3D sample atlases don't hold a work submission past the line.
     clears: Mutex<Vec<(Arc<RawImage>, u64)>>,
     /// Command pools and buffers of submissions not yet seen done, with what they hold alive.
-    in_flight: Mutex<Vec<(SubmissionIndex, vk::CommandPool, Vec<Keep>)>>,
+    in_flight: Mutex<Vec<(SubmissionIndex, vk::CommandPool, vk::CommandBuffer, Vec<Keep>)>>,
+    /// Recycled `(CommandPool, CommandBuffer)` pairs from completed submissions (reset & reused
+    /// instead of calling `vkCreateCommandPool`/`vkDestroyCommandPool` on every encoder).
+    free_pools: Mutex<Vec<(vk::CommandPool, vk::CommandBuffer)>>,
     /// Errors: the validation layer's messages, a lost device.
     errors: Arc<Mutex<Vec<String>>>,
     /// Pipelines and layouts made for each bind group layout, freed with the device.
@@ -248,12 +251,18 @@ impl Drop for Owner {
         drop(std::mem::take(&mut *lock(&s.fills)));
         drop(std::mem::take(&mut *lock(&s.clears)));
         let flights = std::mem::take(&mut *lock(&s.in_flight));
-        for (_, pool, keep) in flights {
+        for (_, pool, _, keep) in flights {
             if pool != vk::CommandPool::null() {
                 // SAFETY: the device is idle.
                 unsafe { s.raw.destroy_command_pool(pool, None) };
             }
             drop(keep);
+        }
+        for (pool, _) in std::mem::take(&mut *lock(&s.free_pools)) {
+            if pool != vk::CommandPool::null() {
+                // SAFETY: the device is idle.
+                unsafe { s.raw.destroy_command_pool(pool, None) };
+            }
         }
         drop(std::mem::take(&mut *lock(&s.belt)));
     }
@@ -707,6 +716,7 @@ impl Device {
                 fills: Mutex::new(Vec::new()),
                 clears: Mutex::new(Vec::new()),
                 in_flight: Mutex::new(Vec::new()),
+                free_pools: Mutex::new(Vec::new()),
                 errors,
                 descriptor_pools: Mutex::new(Vec::new()),
                 pipeline_cache,
@@ -1175,6 +1185,7 @@ impl Device {
             let mut writes: Vec<(u32, vk::DescriptorType, bool, usize)> = Vec::new();
             let mut held = Vec::new();
             let (mut read, mut written) = (Vec::new(), Vec::new());
+            let mut writes_mappable = false;
             // What it binds by its handle, read or (where a shader may write it) written.
             let mut uses = |handle: u64, writes: bool| {
                 if writes { written.push(handle) } else { read.push(handle) }
@@ -1222,13 +1233,14 @@ impl Device {
                         }]);
                         writes.push((k_set, ty, true, buffers.len() - 1));
                         held.push(Held::Buffer(buffer.raw.clone()));
-                        uses(
-                            vk::Handle::as_raw(buffer.raw.buffer),
-                            matches!(
-                                l.entries[k].ty,
-                                BindingType::Storage { read_only: false, .. }
-                            ),
+                        let is_rw = matches!(
+                            l.entries[k].ty,
+                            BindingType::Storage { read_only: false, .. }
                         );
+                        if is_rw && !buffer.raw.mapped.is_null() {
+                            writes_mappable = true;
+                        }
+                        uses(vk::Handle::as_raw(buffer.raw.buffer), is_rw);
                     }
                     Resource::View(v) => {
                         images.push([vk::DescriptorImageInfo {
@@ -1275,6 +1287,7 @@ impl Device {
                 _held: held,
                 reads: read,
                 writes: written,
+                writes_mappable,
                 block,
             }))
         }
@@ -1576,11 +1589,14 @@ impl Device {
         let mut k = 0;
         while k < fills.len() {
             let index = self.0.submitted.fetch_add(1, Ordering::AcqRel) + 1;
-            let enc = CommandEncoder::new(self.clone());
+            let mut enc = CommandEncoder::new(self.clone());
             let mut keep: Vec<Keep> = Vec::new();
             let mut bytes = 0;
             while k < fills.len() && (bytes == 0 || bytes + fills[k].2 <= FILL_PIECE) {
                 let (dst, at, len) = &fills[k];
+                if !dst.mapped.is_null() {
+                    enc.wrote_mappable = true;
+                }
                 let size = if (at + len) % 4 == 0 { *len } else { vk::WHOLE_SIZE };
                 // SAFETY: a fill of a live buffer's range, in a recording command buffer that
                 // keeps it.
@@ -1715,31 +1731,40 @@ impl Device {
             }
         }
         let mut f = lock(&self.0.in_flight);
-        // Its pools, the last holding what it keeps (none: an entry of its own, never one of a
-        // submission before it).
-        let mut entries: Vec<_> = pools.into_iter().map(|p| (index, p, Vec::new())).collect();
+        // Its pools and command buffers, the last holding what it keeps (none: an entry of its
+        // own, never one of a submission before it).
+        let mut entries: Vec<_> = pools
+            .into_iter()
+            .zip(cbs.into_iter())
+            .map(|(p, cb)| (index, p, cb, Vec::new()))
+            .collect();
         match entries.last_mut() {
-            Some(last) => last.2 = keep,
-            None => entries.push((index, vk::CommandPool::null(), keep)),
+            Some(last) => last.3 = keep,
+            None => entries.push((index, vk::CommandPool::null(), vk::CommandBuffer::null(), keep)),
         }
         f.extend(entries);
         drop(f);
         self.reclaim();
     }
 
-    /// Frees what submissions now done held.
+    /// Frees what submissions now done held and recycles their command pools for reuse.
     fn reclaim(&self) {
         let done = self.completed();
-        let freed: Vec<(SubmissionIndex, vk::CommandPool, Vec<Keep>)> = {
+        let freed: Vec<(SubmissionIndex, vk::CommandPool, vk::CommandBuffer, Vec<Keep>)> = {
             let mut f = lock(&self.0.in_flight);
-            let (gone, kept): (Vec<_>, Vec<_>) = f.drain(..).partition(|(i, _, _)| *i <= done);
+            let (gone, kept): (Vec<_>, Vec<_>) = f.drain(..).partition(|(i, _, _, _)| *i <= done);
             *f = kept;
             gone
         };
-        for (_, pool, _keep) in freed {
+        let mut recycle = lock(&self.0.free_pools);
+        for (_, pool, cb, _keep) in freed {
             if pool != vk::CommandPool::null() {
-                // SAFETY: its submission is done.
-                unsafe { self.raw().destroy_command_pool(pool, None) };
+                if cb != vk::CommandBuffer::null() && recycle.len() < 64 {
+                    recycle.push((pool, cb));
+                } else {
+                    // SAFETY: its submission is done.
+                    unsafe { self.raw().destroy_command_pool(pool, None) };
+                }
             }
         }
     }
@@ -1897,7 +1922,12 @@ impl Drop for Shared {
         // submission is freed, then the device and the instance.
         unsafe {
             let _ = self.raw.device_wait_idle();
-            for (_, pool, _) in lock(&self.in_flight).drain(..) {
+            for (_, pool, _, _) in lock(&self.in_flight).drain(..) {
+                if pool != vk::CommandPool::null() {
+                    self.raw.destroy_command_pool(pool, None);
+                }
+            }
+            for (pool, _) in lock(&self.free_pools).drain(..) {
                 if pool != vk::CommandPool::null() {
                     self.raw.destroy_command_pool(pool, None);
                 }
@@ -2587,6 +2617,8 @@ struct Group {
     /// they may write: what a command that sets it uses, for the encoder's hazards.
     reads: Vec<u64>,
     writes: Vec<u64>,
+    /// True if any writable storage buffer in this group is host-mapped.
+    writes_mappable: bool,
     /// Its block: the index in the device's table of each view and sampler the table holds.
     block: Vec<u8>,
 }
@@ -2613,8 +2645,10 @@ pub struct CommandEncoder {
     clock: Option<u64>,
     /// What its commands use (groups, pipelines, resources), alive until its submission is done.
     keep: Vec<Keep>,
-    /// What its commands since the last full barrier used.
+    /// What its commands since the last GPU barrier used.
     hazards: Hazards,
+    /// True if any command in this encoder wrote to a host-mapped buffer (needs `HOST_READ` flush).
+    wrote_mappable: bool,
 }
 
 /// The resources commands since the last full barrier wrote, and read, by handle: whether the
@@ -2720,7 +2754,47 @@ fn clock_slot(seq: u64, end: bool) -> u32 {
     2 * (seq % CLOCK_KEPT as u64) as u32 + u32::from(end)
 }
 
-/// Everything before, done and visible to everything after: the full barrier between commands.
+/// Scoped GPU-only memory barrier between GPU work (compute, graphics, indirect, transfer)
+/// without stalling HOST stages or flushing device caches to PCIe.
+fn gpu_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::ALL_GRAPHICS
+                | vk::PipelineStageFlags2::COPY
+                | vk::PipelineStageFlags2::CLEAR,
+        )
+        .src_access_mask(
+            vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::DRAW_INDIRECT
+                | vk::PipelineStageFlags2::ALL_GRAPHICS
+                | vk::PipelineStageFlags2::COPY
+                | vk::PipelineStageFlags2::CLEAR,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::INDIRECT_COMMAND_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_READ
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )];
+    // SAFETY: a barrier in a recording command buffer.
+    unsafe {
+        d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier))
+    };
+}
+
+/// Everything before, done and visible to everything after: full barrier for query resolves.
 fn full_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
     let barrier = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -2735,33 +2809,42 @@ fn full_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
 
 impl CommandEncoder {
     fn new(device: Device) -> CommandEncoder {
-        // SAFETY: a pool of one command buffer, begun for one submission.
+        // SAFETY: recycle a completed pool+command buffer, or allocate a fresh one.
         unsafe {
             let d = device.raw();
-            let pool = d
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(device.0.queue_family)
-                        .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                    None,
-                )
-                .expect("Vulkan made no command pool");
-            let raw = d
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .expect("Vulkan allocated no command buffer")[0];
+            let recycled = lock(&device.0.free_pools).pop();
+            let (pool, raw) = if let Some((pool, raw)) = recycled {
+                d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                    .expect("Vulkan reset command pool failed");
+                (pool, raw)
+            } else {
+                let pool = d
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(device.0.queue_family)
+                            .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                        None,
+                    )
+                    .expect("Vulkan made no command pool");
+                let raw = d
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                    .expect("Vulkan allocated no command buffer")[0];
+                (pool, raw)
+            };
             d.begin_command_buffer(
                 raw,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .expect("Vulkan began no command buffer");
-            // What the submissions before did, this one sees.
-            full_barrier(d, raw);
+            // Make previous submissions' GPU writes visible to this command buffer without
+            // flushing unrelated HOST stages.
+            gpu_barrier(d, raw);
             // Its slot in the clock's pool, reset, and its start once everything before is done.
             let clock = device.0.clock.map(|(queries, _)| {
                 let seq = device.0.clock_next.fetch_add(1, Ordering::AcqRel);
@@ -2777,6 +2860,7 @@ impl CommandEncoder {
                 clock,
                 keep: Vec::new(),
                 hazards: Hazards::default(),
+                wrote_mappable: false,
             }
         }
     }
@@ -2790,12 +2874,12 @@ impl CommandEncoder {
         self.keep.push(Keep::Held(h));
     }
 
-    /// Before a command that reads `reads` and writes `writes`: a barrier, if it reads or
-    /// writes what a command since the last one wrote, or writes what one read; then notes
+    /// Before a command that reads `reads` and writes `writes`: a scoped GPU barrier if it reads
+    /// or writes what a command since the last one wrote, or writes what one read; then notes
     /// its own.
     fn hazard(&mut self, reads: &[u64], writes: &[u64]) {
         if self.hazards.note(reads, writes) {
-            full_barrier(self.d(), self.raw);
+            gpu_barrier(self.d(), self.raw);
         }
     }
 
@@ -2822,6 +2906,9 @@ impl CommandEncoder {
             let d = &self.device.0.raw;
             match w {
                 Pending::Buffer { staging, at, dst, offset, len } => {
+                    if !dst.mapped.is_null() {
+                        self.wrote_mappable = true;
+                    }
                     let region =
                         [vk::BufferCopy { src_offset: *at, dst_offset: *offset, size: *len }];
                     d.cmd_copy_buffer(cb, staging.buffer, dst.buffer, &region);
@@ -2933,6 +3020,9 @@ impl CommandEncoder {
             return;
         }
         let region = [vk::BufferCopy { src_offset, dst_offset, size }];
+        if !dst.raw.mapped.is_null() {
+            self.wrote_mappable = true;
+        }
         self.hazard(&[vk::Handle::as_raw(src.raw.buffer)], &[vk::Handle::as_raw(dst.raw.buffer)]);
         // SAFETY: a copy between live buffers the encoder keeps.
         unsafe { self.d().cmd_copy_buffer(self.raw, src.raw.buffer, dst.raw.buffer, &region) };
@@ -3011,6 +3101,9 @@ impl CommandEncoder {
             return;
         }
         let region = [Self::buffer_image(&dst, &src, extent)];
+        if !dst.buffer.raw.mapped.is_null() {
+            self.wrote_mappable = true;
+        }
         self.hazard(
             &[vk::Handle::as_raw(src.texture.raw.image)],
             &[vk::Handle::as_raw(dst.buffer.raw.buffer)],
@@ -3107,6 +3200,9 @@ impl CommandEncoder {
         dst: &Buffer,
         offset: u64,
     ) {
+        if !dst.raw.mapped.is_null() {
+            self.wrote_mappable = true;
+        }
         self.barrier_all();
         // SAFETY: results of written queries, into a live buffer. Without `WAIT`: the barrier
         // before has every timestamp recorded before it written, and one never written leaves
@@ -3260,21 +3356,23 @@ impl CommandEncoder {
             let slot = clock_slot(seq, true);
             stamp(self.d(), self.raw, vk::PipelineStageFlags2::ALL_COMMANDS, queries, slot);
         }
-        // What it wrote, the host sees once its submission is done (a mappable buffer read in
-        // place, `Buffer::read`): waiting for the submission alone makes no write visible to
-        // the host.
-        let to_host = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-        // SAFETY: a barrier in a recording command buffer.
-        unsafe {
-            self.d().cmd_pipeline_barrier2(
-                self.raw,
-                &vk::DependencyInfo::default().memory_barriers(&to_host),
-            )
-        };
+        // Only flush GPU writes to HOST when this command buffer actually wrote to a host-mapped
+        // buffer (readback staging, resolved query buffer, or mappable storage), avoiding a
+        // full-chip L2 flush on every ordinary GPU-only submission.
+        if self.wrote_mappable {
+            let to_host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            // SAFETY: a barrier in a recording command buffer.
+            unsafe {
+                self.d().cmd_pipeline_barrier2(
+                    self.raw,
+                    &vk::DependencyInfo::default().memory_barriers(&to_host),
+                )
+            };
+        }
         // SAFETY: the recording ends.
         unsafe { self.d().end_command_buffer(self.raw).expect("Vulkan ended no command buffer") };
         let keep = std::mem::take(&mut self.keep);
@@ -3317,6 +3415,9 @@ impl ComputePass<'_> {
     pub fn set_bind_group(&mut self, group: &BindGroup, offsets: &[u32]) {
         let layout = self.layout.unwrap_or(group.0.layout.pipeline);
         bind_group(self.encoder, vk::PipelineBindPoint::COMPUTE, layout, &group.0, offsets);
+        if group.0.writes_mappable {
+            self.encoder.wrote_mappable = true;
+        }
         self.encoder.keep.push(Keep::Group(group.0.clone()));
         self.bound = Some(group.0.clone());
     }
@@ -3380,6 +3481,9 @@ impl RenderPass<'_> {
     pub fn set_bind_group(&mut self, group: &BindGroup, offsets: &[u32]) {
         let layout = self.layout.unwrap_or(group.0.layout.pipeline);
         bind_group(self.encoder, vk::PipelineBindPoint::GRAPHICS, layout, &group.0, offsets);
+        if group.0.writes_mappable {
+            self.encoder.wrote_mappable = true;
+        }
         self.encoder.keep.push(Keep::Group(group.0.clone()));
     }
 

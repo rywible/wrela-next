@@ -192,8 +192,8 @@ fn cmd_predict(args: &[String]) -> ExitCode {
         println!("{}", serde_json::to_string_pretty(&preds).unwrap_or_default());
     } else {
         println!(
-            "{:<26} {:>9} {:>8} {:>9} {:<12} {:>6}",
-            "machine", "pred_ms", "fps", "delta", "bottleneck", "spills"
+            "{:<26} {:>9} {:>9} {:>8} {:>9} {:<12} {:>6}",
+            "machine", "pred_ms", "ovlp_ms", "fps", "delta", "bottleneck", "spills"
         );
         for p in &preds {
             let delta = match base.get(&p.machine) {
@@ -201,9 +201,10 @@ fn cmd_predict(args: &[String]) -> ExitCode {
                 _ => "-".into(),
             };
             println!(
-                "{:<26} {:>9.2} {:>8.1} {:>9} {:<12} {:>6}",
+                "{:<26} {:>9.2} {:>9.2} {:>8.1} {:>9} {:<12} {:>6}",
                 p.display_name,
                 p.predicted_ms,
+                p.overlap_ms,
                 p.predicted_fps,
                 delta,
                 p.top_bottleneck,

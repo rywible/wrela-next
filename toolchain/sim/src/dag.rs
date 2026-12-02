@@ -46,6 +46,15 @@ pub struct PassTally {
     pub tex_ops: u64,
     #[serde(default)]
     pub atomic_ops: u64,
+    /// Real hardware-independent 64-byte cache lines touched across all warps (`--tally`).
+    #[serde(default)]
+    pub lines_64: u64,
+    /// Real hardware-independent 128-byte cache lines touched across all warps (`--tally`).
+    #[serde(default)]
+    pub lines_128: u64,
+    /// Real hardware-independent texture spatial cache-line footprint across all warps (`--tally`).
+    #[serde(default)]
+    pub tex_lines: u64,
     #[serde(default)]
     pub transient_render: bool,
     /// Optional real 1% warp trace events captured on GPU.
@@ -89,6 +98,10 @@ pub struct FramePrediction {
     pub display_name: String,
     pub predicted_ms: f64,
     pub predicted_fps: f64,
+    /// Sequential pass sum (matches `--serial` active GPU execution time).
+    pub serial_ms: f64,
+    /// Barrier-DAG critical-path prediction allowing independent under-occupied passes to overlap.
+    pub overlap_ms: f64,
     pub top_bottleneck: String,
     pub tile_spills: usize,
     pub passes: Vec<PassPrediction>,
@@ -172,9 +185,67 @@ pub fn simulate_frame(
             ((eff_work * (w_mem / w_sum)) / 8.0 * 16.0) as u64
         };
 
-        // Level 4 cache simulation (real 1% trace if provided, else deterministic spatial trace).
+        // Level 4 cache simulation:
+        // 1. Real sampled address trace (`tally.trace`), OR
+        // 2. Real per-warp subgroup coalescing telemetry (`lines_64`, `lines_128`, `tex_lines`)
+        //    from `--tally` (directly sensitive to AoS vs SoA and 3D brick-atlas thrashing!), OR
+        // 3. Deterministic spatial trace fallback for legacy logs without coalescing counters.
         let cache_rep = if !tally.trace.is_empty() {
             cache::simulate_trace(machine, &tally.trace, tally.trace_sample_scale)
+        } else if tally.lines_64 > 0 || tally.lines_128 > 0 || tally.tex_lines > 0 {
+            let line_bytes = f64::from(machine.l1_line_bytes.max(32));
+            let mem_lines = if machine.l1_line_bytes <= 64 {
+                if tally.lines_64 > 0 { tally.lines_64 } else { tally.lines_128 }
+            } else if tally.lines_128 > 0 {
+                tally.lines_128
+            } else {
+                tally.lines_64
+            };
+            let mem_l2_bytes = (mem_lines as f64) * line_bytes;
+            let tex_l2_bytes = (tally.tex_lines as f64) * line_bytes.max(64.0);
+            let total_l2_bytes = mem_l2_bytes + tex_l2_bytes;
+
+            // Real coalescing amplification: AoS (stride 64B) touches 4x as many cache lines as
+            // SoA (stride 16B) for the exact same `mem_bytes`, raising both L2 bytes and L1 misses.
+            let ideal_mem_lines = ((dyn_mem_bytes as f64) / line_bytes).max(1.0);
+            let mem_coalesce = if mem_lines > 0 {
+                ((mem_lines as f64) / ideal_mem_lines).clamp(0.25, 16.0)
+            } else {
+                1.0
+            };
+            let tex_thrash = if tally.tex_ops > 0 && tally.tex_lines > 0 {
+                ((tally.tex_lines as f64) / (tally.tex_ops as f64)).clamp(0.03, 1.0)
+            } else {
+                0.25
+            };
+            let l1_miss_rate = (0.15 * mem_coalesce.min(4.0) + 0.45 * tex_thrash).clamp(0.04, 0.96);
+            let l1_hit_rate = 1.0 - l1_miss_rate;
+
+            // Warm L2/SLC residency: `total_l2_bytes` is already warp-coalesced cache-line traffic,
+            // so ~20% represents the distinct spatial working set across the pass; worse coalescing
+            // inflates unique cache lines touched and increases L2 eviction pressure!
+            let l2_cap_bytes = (machine.l2_mb * 1024.0 * 1024.0).max(262_144.0);
+            let est_working_set = (total_l2_bytes * 0.20 * mem_coalesce.sqrt()).max(65_536.0);
+            let l2_hit_rate = (l2_cap_bytes / (l2_cap_bytes + est_working_set)).clamp(0.05, 0.96);
+            let dram_bytes = total_l2_bytes * (1.0 - l2_hit_rate);
+            let total_acc = (dyn_mem_bytes / 16) + (dyn_tex_ops as u64);
+            let l1_hits = ((total_acc as f64) * l1_hit_rate) as u64;
+            let l2_attempts = total_acc.saturating_sub(l1_hits);
+            let l2_hits = ((l2_attempts as f64) * l2_hit_rate) as u64;
+            cache::CacheReport {
+                total_accesses: total_acc,
+                l1_hits,
+                l2_hits,
+                dram_misses: l2_attempts.saturating_sub(l2_hits),
+                l1_hit_rate,
+                l2_hit_rate,
+                tex3d_accesses: dyn_tex3d as u64,
+                tex3d_l1_hits: ((dyn_tex3d) * (1.0 - tex_thrash)) as u64,
+                brick_thrash_rate: tex_thrash,
+                l2_bytes: total_l2_bytes,
+                dram_bytes,
+                coalescing_factor: mem_coalesce.max(1.0),
+            }
         } else {
             let (syn, scale) = cache::synthesize_pass_trace(
                 tally.invocations,
@@ -288,7 +359,46 @@ pub fn simulate_frame(
         .into_iter()
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map_or_else(|| "NONE".into(), |(k, _)| k.to_string());
-    let predicted_ms = total_us / 1000.0;
+    let serial_ms = total_us / 1000.0;
+
+    // Level 4 Barrier-DAG async overlap model:
+    // Adjacent passes with complementary resource bottlenecks (e.g., ALU vs DRAM, or independent
+    // small passes that do not saturate all CUs/SMs) can overlap on async compute/graphics queues,
+    // bounded below by the aggregate hardware-unit saturation floor across the whole frame.
+    let mut sum_alu = 0.0f64;
+    let mut sum_tex = 0.0f64;
+    let mut sum_dram = 0.0f64;
+    let mut sum_l2 = 0.0f64;
+    let mut sum_launch = 0.0f64;
+    let mut dag_us = 0.0f64;
+    let mut prev_bn = "";
+    let mut prev_name = "";
+    let mut prev_body = 0.0f64;
+    for p in &pass_preds {
+        sum_alu += p.unit_us.alu;
+        sum_tex += p.unit_us.tex;
+        sum_dram += p.unit_us.dram;
+        sum_l2 += p.unit_us.l2;
+        sum_launch += p.unit_us.launch;
+        let body = (p.predicted_us - p.unit_us.launch).max(0.0);
+        // Same-pipeline sequential dispatches (or identical bottlenecks) serialize; complementary
+        // passes (e.g. ALU-bound next to DRAM/TEX-bound, or small independent dispatches) overlap
+        // up to 35% of the shorter pass's body time.
+        let can_overlap = !prev_name.is_empty()
+            && prev_name != p.pipeline
+            && prev_bn != p.bottleneck
+            && prev_bn != "LAUNCH"
+            && p.bottleneck != "LAUNCH";
+        let hidden = if can_overlap { 0.35 * body.min(prev_body) } else { 0.0 };
+        dag_us += (p.predicted_us - hidden).max(p.unit_us.launch);
+        prev_bn = p.bottleneck.as_str();
+        prev_name = p.pipeline.as_str();
+        prev_body = body;
+    }
+    let hw_floor_us = sum_alu.max(sum_tex).max(sum_dram).max(sum_l2) + 0.5 * sum_launch;
+    let overlap_ms = dag_us.max(hw_floor_us).min(total_us) / 1000.0;
+
+    let predicted_ms = serial_ms;
     let predicted_fps = if predicted_ms > 0.001 { 1000.0 / predicted_ms } else { 0.0 };
 
     FramePrediction {
@@ -296,6 +406,8 @@ pub fn simulate_frame(
         display_name: machine.display_name.clone(),
         predicted_ms,
         predicted_fps,
+        serial_ms,
+        overlap_ms,
         top_bottleneck,
         tile_spills,
         passes: pass_preds,

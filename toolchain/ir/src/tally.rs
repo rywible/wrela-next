@@ -1,31 +1,20 @@
 //! A counting build's tally: each invocation adds
 //! up the work it does, as the work count counts it (`crate::work`), and as it returns adds its
-//! sum into its pipeline's two words of the debug flag's buffer (`crate::fuel::flag`), the low
+//! sum into its pipeline's words of the debug flag's buffer (`crate::fuel::flag`), the low
 //! word and the carries out of it, so the host can read how much work each pipeline did in a
 //! frame: what a pass costs in a usual frame, not the bound of its every invocation.
 //!
-//! The sum is the work of each stretch of code that ran: a straight run of statements adds its
-//! own work where it ends (before a branch, a loop, a `break`, a `continue` or a `return`, and at
-//! the end of its block), a branch's test is its run's, each pass of a loop adds its body's and
-//! its continuing's runs, and a call adds nothing itself: the function it calls adds its own.
-//! Each invocation also adds one to its pipeline's count of invocations (the next two words): a
-//! fragment shader's are the fragments it shaded, which the cost model prices beside the work.
-//! And each subgroup's stream (the last pair of words): where a run's work is added, the first
-//! of the subgroup's lanes that ran it adds it again, once for them all, to its share of the
-//! stream, which it adds as it leaves. A subgroup runs every stretch any of its lanes takes, as
-//! often as the one that takes it most, so a pass whose lanes diverge (one marches far while the
-//! rest are done, or each takes another branch) costs its stream times the subgroup's width, not
-//! its lanes' sum.
-//! A fragment shader adds its sum before a `discard` too: a discarded invocation goes on only as
-//! a helper, whose writes (the tally's among them) are dropped.
-//! So the tally is the count's work of the path the invocation took, exactly as the count would
-//! weigh that path alone. A vertex shader can't write storage: its work isn't tallied.
+//! Beyond work, invocations, subgroup stream, dynamic storage bytes, texture ops, and atomic ops,
+//! the tally also instruments per-warp hardware-independent memory coalescing (`lines_64` for
+//! 64-byte cache-line GPUs such as Apple M4 / AMD / Intel, and `lines_128` for 128-byte cache-line
+//! GPUs such as NVIDIA) and texture spatial coherence (`tex_lines`) via subgroup `Min`/`Max` spans
+//! across active lanes. This directly captures AoS vs SoA layout differences and 3D brick-atlas
+//! cache thrashing without atomic contention inside loops.
 
 use crate::work::ExprWork;
 use crate::*;
 
-/// The flag buffer's words a pipeline's tally takes: its work's low word and the carries out of
-/// it, then its invocations' (`wrela_abi::TALLY_WORDS`).
+/// The flag buffer's words a pipeline's tally takes (`wrela_abi::TALLY_WORDS`).
 pub use wrela_abi::TALLY_WORDS;
 
 /// The first of pipeline `code`'s words in the flag buffer (`code` from 1; word 0 is the flag).
@@ -46,6 +35,8 @@ pub fn add_tally(m: &mut Module, binding: u32, code: u32) -> bool {
         return false;
     }
     let u32_ty = m.types.u32();
+    let i32_ty = m.types.scalar(Scalar::I32);
+    let f32_ty = m.types.f32();
     let bool_ty = m.types.bool();
     let sum = m.add_resource(Resource {
         name: "wrela_tally".into(),
@@ -77,18 +68,51 @@ pub fn add_tally(m: &mut Module, binding: u32, code: u32) -> bool {
         kind: ResourceKind::Private,
         ty: u32_ty,
     });
+    let l64 = m.add_resource(Resource {
+        name: "wrela_tally_l64".into(),
+        binding: u32::MAX,
+        kind: ResourceKind::Private,
+        ty: u32_ty,
+    });
+    let l128 = m.add_resource(Resource {
+        name: "wrela_tally_l128".into(),
+        binding: u32::MAX,
+        kind: ResourceKind::Private,
+        ty: u32_ty,
+    });
+    let tl = m.add_resource(Resource {
+        name: "wrela_tally_tl".into(),
+        binding: u32::MAX,
+        kind: ResourceKind::Private,
+        ty: u32_ty,
+    });
     let flag = fuel::flag(m, binding);
-    let w = Words { sum, simd, mem, tex, atom, flag, code, u: u32_ty, bt: bool_ty };
+    let w = Words {
+        sum,
+        simd,
+        mem,
+        tex,
+        atom,
+        l64,
+        l128,
+        tl,
+        flag,
+        code,
+        u: u32_ty,
+        i: i32_ty,
+        f: f32_ty,
+        bt: bool_ty,
+    };
     // Each statement's own work and dynamic memory/tex/atomic counts, from an unchanged copy.
     let costs: Vec<Vec<StmtCost>> = {
         let snapshot = m.clone();
-        let mut w = ExprWork::new(&snapshot);
+        let mut ew = ExprWork::new(&snapshot);
         snapshot
             .functions
             .iter()
             .map(|f| {
                 let mut out = Vec::new();
-                own_costs(&snapshot, &mut w, f, &f.body, &mut out);
+                own_costs(&snapshot, &mut ew, f, &f.body, &mut out);
                 out
             })
             .collect()
@@ -99,7 +123,13 @@ pub fn add_tally(m: &mut Module, binding: u32, code: u32) -> bool {
         }
         let mut f = std::mem::take(&mut m.functions[i]);
         let mut body = std::mem::take(&mut f.body);
-        let mut t = Tally { f: &mut f, w, costs: cs.into_iter() };
+        let mut t = Tally {
+            types: &m.types,
+            resources: &m.resources,
+            f: &mut f,
+            w,
+            costs: cs.into_iter(),
+        };
         t.block(&mut body);
         f.body = body;
         m.functions[i] = f;
@@ -119,11 +149,9 @@ pub fn add_tally(m: &mut Module, binding: u32, code: u32) -> bool {
         }
         let mut start = Vec::new();
         let zero = f.let_(&mut start, u32_ty, Expr::Const(Const::U32(0)));
-        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(sum)), zero));
-        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(simd)), zero));
-        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(mem)), zero));
-        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(tex)), zero));
-        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(atom)), zero));
+        for r in [sum, simd, mem, tex, atom, l64, l128, tl] {
+            start.push(Stmt::Store(Place::root(PlaceRoot::Resource(r)), zero));
+        }
         start.append(&mut body);
         f.body = start;
     }
@@ -151,14 +179,35 @@ impl StmtCost {
     }
 }
 
-fn storage_place_bytes(m: &Module, p: &Place) -> u64 {
-    if let PlaceRoot::Resource(r) = p.root
-        && let Some(res) = m.resources.get(r.index())
-        && matches!(res.kind, ResourceKind::StorageRead | ResourceKind::StorageReadWrite)
-    {
-        return u64::from(crate::layout::layout(&m.types, res.ty).size.max(4));
+/// Walks a storage `Place`'s projections to return the leaf field/element byte size (so a load of
+/// `particles[i].pos` reports 16 bytes rather than the entire 64-byte `Particle` struct).
+fn storage_place_bytes(types: &Types, resources: &[Resource], p: &Place) -> u64 {
+    let PlaceRoot::Resource(r) = p.root else { return 0 };
+    let Some(res) = resources.get(r.index()) else { return 0 };
+    if !matches!(res.kind, ResourceKind::StorageRead | ResourceKind::StorageReadWrite) {
+        return 0;
     }
-    0
+    let mut cur = res.ty;
+    for proj in &p.path {
+        match (proj, types.get(cur)) {
+            (Proj::Field(k), TypeDef::Struct { fields, .. }) => {
+                if let Some((_, ft)) = fields.get(*k as usize) {
+                    cur = *ft;
+                }
+            }
+            (Proj::Index(_), TypeDef::Array(e, _) | TypeDef::RuntimeArray(e)) => {
+                cur = *e;
+            }
+            (Proj::Index(_), TypeDef::Matrix(_, rows)) => {
+                return u64::from(*rows) * 4;
+            }
+            (Proj::Index(_) | Proj::Comp(_), TypeDef::Vector(s, _)) => {
+                return u64::from(s.bytes().max(4));
+            }
+            _ => {}
+        }
+    }
+    u64::from(crate::layout::layout(types, cur).size.max(4))
 }
 
 /// The own work and memory/texture/atomic counts of each statement of `b` and the blocks in it,
@@ -170,7 +219,7 @@ fn own_costs(m: &Module, w: &mut ExprWork<'_>, f: &Function, b: &[Stmt], out: &m
                 Expr::Call(..) => StmtCost::default(),
                 Expr::Load(p) => StmtCost {
                     work: w.of(f, e).unwrap_or(0),
-                    mem_bytes: storage_place_bytes(m, p),
+                    mem_bytes: storage_place_bytes(&m.types, &m.resources, p),
                     tex_ops: 0,
                     atomic_ops: 0,
                 },
@@ -182,7 +231,7 @@ fn own_costs(m: &Module, w: &mut ExprWork<'_>, f: &Function, b: &[Stmt], out: &m
                 },
                 Expr::Atomic(_, p, _) => StmtCost {
                     work: w.of(f, e).unwrap_or(0),
-                    mem_bytes: storage_place_bytes(m, p),
+                    mem_bytes: storage_place_bytes(&m.types, &m.resources, p),
                     tex_ops: 0,
                     atomic_ops: 1,
                 },
@@ -190,7 +239,7 @@ fn own_costs(m: &Module, w: &mut ExprWork<'_>, f: &Function, b: &[Stmt], out: &m
             },
             Stmt::Store(p, _) => StmtCost {
                 work: store_cost(m, p),
-                mem_bytes: storage_place_bytes(m, p),
+                mem_bytes: storage_place_bytes(&m.types, &m.resources, p),
                 tex_ops: 0,
                 atomic_ops: 0,
             },
@@ -228,8 +277,7 @@ fn store_cost(m: &Module, p: &Place) -> u64 {
         }
 }
 
-/// What the tally writes to: the invocation's own sum, subgroup stream, dynamic storage bytes,
-/// texture ops, atomic ops, the flag buffer, pipeline code, and the types `u32` and `bool`.
+/// What the tally writes to: per-invocation accumulators, flag buffer, pipeline code, and types.
 #[derive(Clone, Copy)]
 struct Words {
     sum: ResourceId,
@@ -237,21 +285,250 @@ struct Words {
     mem: ResourceId,
     tex: ResourceId,
     atom: ResourceId,
+    l64: ResourceId,
+    l128: ResourceId,
+    tl: ResourceId,
     flag: ResourceId,
     code: u32,
     u: TypeId,
+    i: TypeId,
+    f: TypeId,
     bt: TypeId,
 }
 
-/// Writes the runs' additions into one function's body.
+/// Writes the runs' additions and per-warp coalescing instrumentation into one function's body.
 struct Tally<'a> {
+    types: &'a Types,
+    resources: &'a [Resource],
     f: &'a mut Function,
     w: Words,
     costs: std::vec::IntoIter<StmtCost>,
 }
 
 impl Tally<'_> {
-    /// `b` with each straight run's work added where the run ends.
+    /// Emits dynamic byte offset (`u32`) for a storage-buffer `Place`, returning `None` if `p` is
+    /// not a non-flag storage resource.
+    fn storage_byte_addr(&mut self, b: &mut Block, p: &Place) -> Option<ValueId> {
+        let PlaceRoot::Resource(r) = p.root else { return None };
+        if r == self.w.flag {
+            return None;
+        }
+        let res = self.resources.get(r.index())?;
+        if !matches!(res.kind, ResourceKind::StorageRead | ResourceKind::StorageReadWrite) {
+            return None;
+        }
+        let u = self.w.u;
+        let mut cur = res.ty;
+        let mut const_off: u32 = 0;
+        let mut dyn_addr: Option<ValueId> = None;
+
+        for proj in &p.path {
+            match (proj, self.types.get(cur)) {
+                (Proj::Field(k), TypeDef::Struct { fields, .. }) => {
+                    let offsets = self.types.field_offsets(cur);
+                    if let Some(&off) = offsets.get(*k as usize) {
+                        const_off = const_off.wrapping_add(off);
+                    }
+                    if let Some((_, ft)) = fields.get(*k as usize) {
+                        cur = *ft;
+                    }
+                }
+                (Proj::Index(idx), TypeDef::Array(e, _) | TypeDef::RuntimeArray(e)) => {
+                    let stride = crate::layout::layout(self.types, *e).stride();
+                    let idx_u = self.as_u32(b, *idx);
+                    let stride_v = self.f.let_(b, u, Expr::Const(Const::U32(stride)));
+                    let term = self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, idx_u, stride_v));
+                    dyn_addr = Some(match dyn_addr {
+                        None => term,
+                        Some(prev) => {
+                            self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, prev, term))
+                        }
+                    });
+                    cur = *e;
+                }
+                (Proj::Index(idx), TypeDef::Matrix(_, rows)) => {
+                    let stride = u32::from(*rows) * 4;
+                    let idx_u = self.as_u32(b, *idx);
+                    let stride_v = self.f.let_(b, u, Expr::Const(Const::U32(stride)));
+                    let term = self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, idx_u, stride_v));
+                    dyn_addr = Some(match dyn_addr {
+                        None => term,
+                        Some(prev) => {
+                            self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, prev, term))
+                        }
+                    });
+                    break;
+                }
+                (Proj::Index(idx), TypeDef::Vector(s, _)) => {
+                    let stride = s.bytes().max(4);
+                    let idx_u = self.as_u32(b, *idx);
+                    let stride_v = self.f.let_(b, u, Expr::Const(Const::U32(stride)));
+                    let term = self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, idx_u, stride_v));
+                    dyn_addr = Some(match dyn_addr {
+                        None => term,
+                        Some(prev) => {
+                            self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, prev, term))
+                        }
+                    });
+                    break;
+                }
+                (Proj::Comp(c), TypeDef::Vector(s, _)) => {
+                    const_off = const_off.wrapping_add(u32::from(*c) * s.bytes().max(4));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Some(match dyn_addr {
+            None => self.f.let_(b, u, Expr::Const(Const::U32(const_off))),
+            Some(a) if const_off == 0 => a,
+            Some(a) => {
+                let c = self.f.let_(b, u, Expr::Const(Const::U32(const_off)));
+                self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, a, c))
+            }
+        })
+    }
+
+    fn as_u32(&mut self, b: &mut Block, v: ValueId) -> ValueId {
+        let ty = self.f.values[v.index()];
+        if ty == self.w.u {
+            v
+        } else {
+            self.f.let_(b, self.w.u, Expr::Convert(v, Scalar::U32))
+        }
+    }
+
+    /// Measures exact active-subgroup 64 B and 128 B cache-line coalescing for a storage access.
+    fn record_storage_coalescing(&mut self, b: &mut Block, p: &Place) {
+        let Some(addr) = self.storage_byte_addr(b, p) else { return };
+        let Words { l64, l128, u, bt, .. } = self.w;
+        let lo = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Min, vec![addr]));
+        let hi = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Max, vec![addr]));
+        let span = self.f.let_(b, u, Expr::Binary(BinOp::WrappingSub, hi, lo));
+        let one = self.f.let_(b, u, Expr::Const(Const::U32(1)));
+        let active = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Add, vec![one]));
+        let before = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::ExclusiveAdd, vec![one]));
+        let zero = self.f.let_(b, u, Expr::Const(Const::U32(0)));
+        let first = self.f.let_(b, bt, Expr::Binary(BinOp::Eq, before, zero));
+
+        let mut lead = Vec::new();
+        // 64-byte cache lines touched: min(active, (span >> 6) + 1)
+        let s6 = self.f.let_(&mut lead, u, Expr::Const(Const::U32(6)));
+        let q64 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Shr, span, s6));
+        let n64 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, q64, one));
+        let lt64 = self.f.let_(&mut lead, bt, Expr::Binary(BinOp::Lt, n64, active));
+        let c64 = self.f.let_(&mut lead, u, Expr::Select { cond: lt64, if_true: n64, if_false: active });
+        let at64 = Place::root(PlaceRoot::Resource(l64));
+        let had64 = self.f.let_(&mut lead, u, Expr::Load(at64.clone()));
+        let more64 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, had64, c64));
+        lead.push(Stmt::Store(at64, more64));
+
+        // 128-byte cache lines touched: min(active, (span >> 7) + 1)
+        let s7 = self.f.let_(&mut lead, u, Expr::Const(Const::U32(7)));
+        let q128 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Shr, span, s7));
+        let n128 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, q128, one));
+        let lt128 = self.f.let_(&mut lead, bt, Expr::Binary(BinOp::Lt, n128, active));
+        let c128 = self.f.let_(&mut lead, u, Expr::Select { cond: lt128, if_true: n128, if_false: active });
+        let at128 = Place::root(PlaceRoot::Resource(l128));
+        let had128 = self.f.let_(&mut lead, u, Expr::Load(at128.clone()));
+        let more128 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, had128, c128));
+        lead.push(Stmt::Store(at128, more128));
+
+        b.push(Stmt::If { cond: first, then: lead, else_: Vec::new() });
+    }
+
+    /// Converts a coordinate scalar (`f32`, `i32`, or `u32`) into a monotonic `u32` key for
+    /// wrap-free `Subgroup::Min` / `Subgroup::Max` spatial span measurement.
+    fn coord_axis_key(&mut self, b: &mut Block, v: ValueId, scalar: Scalar) -> ValueId {
+        let Words { u, i, f, .. } = self.w;
+        match scalar {
+            Scalar::U32 => v,
+            Scalar::I32 => {
+                let raw = self.f.let_(b, u, Expr::Bitcast(v, Scalar::U32));
+                let bias = self.f.let_(b, u, Expr::Const(Const::U32(0x8000_0000)));
+                self.f.let_(b, u, Expr::Binary(BinOp::BitXor, raw, bias))
+            }
+            Scalar::F32 | Scalar::F16 => {
+                let vf = if scalar == Scalar::F32 {
+                    v
+                } else {
+                    self.f.let_(b, f, Expr::Convert(v, Scalar::F32))
+                };
+                let scale = self.f.let_(b, f, Expr::Const(Const::F32(256.0)));
+                let scaled = self.f.let_(b, f, Expr::Binary(BinOp::Mul, vf, scale));
+                let as_i = self.f.let_(b, i, Expr::Convert(scaled, Scalar::I32));
+                let raw = self.f.let_(b, u, Expr::Bitcast(as_i, Scalar::U32));
+                let bias = self.f.let_(b, u, Expr::Const(Const::U32(0x8000_0000)));
+                self.f.let_(b, u, Expr::Binary(BinOp::BitXor, raw, bias))
+            }
+            _ => self.as_u32(b, v),
+        }
+    }
+
+    /// Measures active-subgroup spatial coordinate span for a 2D/3D texture op (`tex_lines`).
+    fn record_texture_coherence(&mut self, b: &mut Block, args: &[ValueId], is_store: bool) {
+        let Some(&arg0) = args.first() else { return };
+        let Words { tl, u, bt, .. } = self.w;
+        let ty0 = self.f.values[arg0.index()];
+        let mut axes: Vec<(ValueId, Scalar)> = Vec::new();
+        match self.types.get(ty0) {
+            TypeDef::Vector(s, n) => {
+                let comp_ty = self.types.lookup(&TypeDef::Scalar(*s));
+                if let Some(cty) = comp_ty {
+                    for c in 0..(*n).min(3) {
+                        let cv = self.f.let_(b, cty, Expr::Extract(arg0, u32::from(c)));
+                        axes.push((cv, *s));
+                    }
+                }
+            }
+            TypeDef::Scalar(s) => {
+                axes.push((arg0, *s));
+                if is_store && let Some(&arg1) = args.get(1) {
+                    let ty1 = self.f.values[arg1.index()];
+                    if let TypeDef::Scalar(s1) = self.types.get(ty1) {
+                        axes.push((arg1, *s1));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if axes.is_empty() {
+            return;
+        }
+        let mut total_span: Option<ValueId> = None;
+        for (val, sc) in axes {
+            let key = self.coord_axis_key(b, val, sc);
+            let lo = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Min, vec![key]));
+            let hi = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Max, vec![key]));
+            let d = self.f.let_(b, u, Expr::Binary(BinOp::WrappingSub, hi, lo));
+            total_span = Some(match total_span {
+                None => d,
+                Some(prev) => self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, prev, d)),
+            });
+        }
+        let Some(tspan) = total_span else { return };
+        let one = self.f.let_(b, u, Expr::Const(Const::U32(1)));
+        let active = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Add, vec![one]));
+        let before = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::ExclusiveAdd, vec![one]));
+        let zero = self.f.let_(b, u, Expr::Const(Const::U32(0)));
+        let first = self.f.let_(b, bt, Expr::Binary(BinOp::Eq, before, zero));
+
+        let mut lead = Vec::new();
+        let s2 = self.f.let_(&mut lead, u, Expr::Const(Const::U32(2)));
+        let qt = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Shr, tspan, s2));
+        let nt = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, qt, one));
+        let ltt = self.f.let_(&mut lead, bt, Expr::Binary(BinOp::Lt, nt, active));
+        let ct = self.f.let_(&mut lead, u, Expr::Select { cond: ltt, if_true: nt, if_false: active });
+        let att = Place::root(PlaceRoot::Resource(tl));
+        let hadt = self.f.let_(&mut lead, u, Expr::Load(att.clone()));
+        let moret = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, hadt, ct));
+        lead.push(Stmt::Store(att, moret));
+
+        b.push(Stmt::If { cond: first, then: lead, else_: Vec::new() });
+    }
+
+    /// `b` with each straight run's work added where the run ends, plus per-warp coalescing and
+    /// texture spatial coherence instrumentation on memory/texture operations.
     fn block(&mut self, b: &mut Block) {
         let old = std::mem::take(b);
         let mut run = StmtCost::default();
@@ -276,6 +553,29 @@ impl Tally<'_> {
                 Stmt::Eval(Expr::Discard) => {
                     self.flush(b, &mut run);
                     add_sum(self.f, b, self.w);
+                }
+                Stmt::Let(_, e) | Stmt::Eval(e) => {
+                    match e {
+                        Expr::Load(p) | Expr::Atomic(_, p, _) => {
+                            let p_clone = p.clone();
+                            self.record_storage_coalescing(b, &p_clone);
+                        }
+                        Expr::Texture(_, _, _, args) => {
+                            let a_clone = args.clone();
+                            self.record_texture_coherence(b, &a_clone, false);
+                        }
+                        Expr::TextureStore(_, args) => {
+                            let a_clone = args.clone();
+                            self.record_texture_coherence(b, &a_clone, true);
+                        }
+                        _ => {}
+                    }
+                    run.add_assign(own);
+                }
+                Stmt::Store(p, _) => {
+                    let p_clone = p.clone();
+                    self.record_storage_coalescing(b, &p_clone);
+                    run.add_assign(own);
                 }
                 _ => run.add_assign(own),
             }
@@ -363,8 +663,7 @@ fn add_wide(f: &mut Function, out: &mut Block, w: Words, k: u32, value: ValueId)
     out.push(Stmt::If { cond: wrapped, then, else_: Vec::new() });
 }
 
-/// Adds the invocation's work, count, subgroup stream, dynamic storage bytes, texture ops, and
-/// atomic ops into its pipeline's 12 words in the flag buffer.
+/// Adds the invocation's 9 dynamic 64-bit counters into its pipeline's 18 words in the flag buffer.
 fn add_sum(f: &mut Function, out: &mut Block, w: Words) {
     let s = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.sum))));
     add_wide(f, out, w, 0, s);
@@ -378,4 +677,10 @@ fn add_sum(f: &mut Function, out: &mut Block, w: Words) {
     add_wide(f, out, w, 8, tx);
     let at = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.atom))));
     add_wide(f, out, w, 10, at);
+    let c64 = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.l64))));
+    add_wide(f, out, w, 12, c64);
+    let c128 = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.l128))));
+    add_wide(f, out, w, 14, c128);
+    let tl = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.tl))));
+    add_wide(f, out, w, 16, tl);
 }

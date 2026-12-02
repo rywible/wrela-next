@@ -3743,9 +3743,12 @@ impl Gpu {
                     let mem_bytes = (word(lo + 7) << 32) | word(lo + 6);
                     let tex_ops = (word(lo + 9) << 32) | word(lo + 8);
                     let atomic_ops = (word(lo + 11) << 32) | word(lo + 10);
+                    let lines_64 = (word(lo + 13) << 32) | word(lo + 12);
+                    let lines_128 = (word(lo + 15) << 32) | word(lo + 14);
+                    let tex_lines = (word(lo + 17) << 32) | word(lo + 16);
                     if work > 0 || invocations > 0 {
                         eprintln!(
-                            "tally frame {frame} {} {work} {invocations} {stream} {mem_bytes} {tex_ops} {atomic_ops}",
+                            "tally frame {frame} {} {work} {invocations} {stream} {mem_bytes} {tex_ops} {atomic_ops} {lines_64} {lines_128} {tex_lines}",
                             p.name
                         );
                     }

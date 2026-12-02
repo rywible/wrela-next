@@ -87,7 +87,8 @@ mod tests {
         let machines = machine::load_machines(&machines_dir).expect("load 9 machines");
         assert!(machines.len() >= 9, "expected 9 profiles, got {}", machines.len());
 
-        let pipes = sample_pipelines();
+        let mut pipes = sample_pipelines();
+        pipes[0].kept = 0; // clean streaming kernel with no register spills
         let tallies = vec![
             dag::PassTally {
                 pipeline: "walk_direct".into(),
@@ -97,6 +98,9 @@ mod tests {
                 mem_bytes: 180_000_000,
                 tex_ops: 12_000_000,
                 atomic_ops: 0,
+                lines_64: 0,
+                lines_128: 0,
+                tex_lines: 0,
                 transient_render: false,
                 trace: Vec::new(),
                 trace_sample_scale: 64.0,
@@ -109,6 +113,9 @@ mod tests {
                 mem_bytes: 32_000_000,
                 tex_ops: 6_000_000,
                 atomic_ops: 0,
+                lines_64: 0,
+                lines_128: 0,
+                tex_lines: 0,
                 transient_render: true,
                 trace: Vec::new(),
                 trace_sample_scale: 64.0,
@@ -180,7 +187,8 @@ mod tests {
         assert!(rep.l1_hit_rate > 0.80, "expected high 3D Morton L1 hit rate, got {}", rep.l1_hit_rate);
 
         // Synthetic 4-GPU ground truth scaled by a known constant 1.35x -> LOO error should be ~0%.
-        let pipes = sample_pipelines();
+        let mut pipes = sample_pipelines();
+        pipes[0].kept = 0; // clean streaming kernel with no register spills
         let true_cal = dag::GlobalCalibration {
             alu_scale: 1.35,
             sfu_scale: 1.35,
@@ -201,6 +209,9 @@ mod tests {
                     mem_bytes: 40_000_000 * mult,
                     tex_ops: 3_000_000 * mult,
                     atomic_ops: 0,
+                    lines_64: 0,
+                    lines_128: 0,
+                    tex_lines: 0,
                     transient_render: false,
                     trace: Vec::new(),
                     trace_sample_scale: 64.0,
@@ -221,5 +232,67 @@ mod tests {
             loo.overall_held_out_median_err_pct
         );
         assert_eq!(loo.direction_match_pct, 100.0);
+    }
+
+    #[test]
+    fn aos_vs_soa_coalescing_detected_with_identical_mem_bytes() {
+        let machines_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/machines");
+        let machines = machine::load_machines(&machines_dir).unwrap();
+        let m4 = machines.iter().find(|m| m.name == "m4_air").unwrap();
+        let l4 = machines.iter().find(|m| m.name == "nvidia_l4").unwrap();
+        let mut pipes = sample_pipelines();
+        pipes[0].kept = 0; // clean streaming kernel with no register spills
+
+        // Identical work, invocations, stream, and mem_bytes (64 MiB = 4M threads * 16 B),
+        // differing ONLY in hardware cache lines touched per warp:
+        //   SoA (16 B stride): 32 lanes -> 8 x 64B lines, 4 x 128B lines
+        //   AoS (64 B stride): 32 lanes -> 32 x 64B lines, 16 x 128B lines (4x coalescing penalty!)
+        let soa = vec![dag::PassTally {
+            pipeline: "walk_direct".into(),
+            work: 64_000_000,
+            invocations: 4_194_304,
+            stream: 2_000_000,
+            mem_bytes: 67_108_864,
+            tex_ops: 0,
+            atomic_ops: 0,
+            lines_64: 1_048_576,  // 64 MiB / 64 B = 1.0x ideal
+            lines_128: 524_288,   // 64 MiB / 128 B = 1.0x ideal
+            tex_lines: 0,
+            transient_render: false,
+            trace: Vec::new(),
+            trace_sample_scale: 64.0,
+        }];
+        let aos = vec![dag::PassTally {
+            lines_64: 4_194_304, // 4.0x more 64B lines!
+            lines_128: 2_097_152, // 4.0x more 128B lines!
+            ..soa[0].clone()
+        }];
+
+        let p_m4_soa = dag::simulate_frame(m4, &pipes, &soa, None, dag::GlobalCalibration::default());
+        let p_m4_aos = dag::simulate_frame(m4, &pipes, &aos, None, dag::GlobalCalibration::default());
+        let p_l4_soa = dag::simulate_frame(l4, &pipes, &soa, None, dag::GlobalCalibration::default());
+        let p_l4_aos = dag::simulate_frame(l4, &pipes, &aos, None, dag::GlobalCalibration::default());
+
+        assert!(
+            p_m4_aos.passes[0].unit_us.l2 >= p_m4_soa.passes[0].unit_us.l2 * 3.9,
+            "M4 L2 traffic must scale 4x for AoS vs SoA"
+        );
+        assert!(
+            p_l4_aos.passes[0].unit_us.l2 >= p_l4_soa.passes[0].unit_us.l2 * 3.9,
+            "L4 L2 traffic must scale 4x for AoS vs SoA"
+        );
+        assert!(
+            p_m4_aos.predicted_ms > p_m4_soa.predicted_ms * 2.5,
+            "M4 must penalize AoS ({:.3} ms) vs SoA ({:.3} ms) with identical mem_bytes",
+            p_m4_aos.predicted_ms,
+            p_m4_soa.predicted_ms
+        );
+        assert!(
+            p_l4_aos.predicted_ms > p_l4_soa.predicted_ms * 2.5,
+            "L4 must penalize AoS ({:.3} ms) vs SoA ({:.3} ms) with identical mem_bytes",
+            p_l4_aos.predicted_ms,
+            p_l4_soa.predicted_ms
+        );
+        assert!(p_m4_aos.overlap_ms <= p_m4_aos.serial_ms + 1e-9);
     }
 }
