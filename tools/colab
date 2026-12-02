@@ -70,7 +70,7 @@ REMOTE_WORKER_PORT = 7741
 BOOTSTRAP_STAMP = "/content/.wrela-bootstrapped-v1"
 DEFAULT_GPU_SPEC = os.environ.get("WRELA_COLAB_GPU", "L4,T4:high-mem,T4")
 DEFAULT_BROKER_URL = os.environ.get("WRELA_COLAB_BROKER", "http://127.0.0.1:7740")
-ASSIGN_TIMEOUT_S = 75
+ASSIGN_TIMEOUT_S = 120
 
 RSYNC_EXCLUDES = [
     ".git",
@@ -425,7 +425,7 @@ def provision_with_fallback(session, candidates):
             cmd.append("--high-mem")
         label = f"{gpu}" + (" --high-mem" if high_mem else "")
         info(f"allocating `{session}` ({label}, timeout {ASSIGN_TIMEOUT_S}s)...")
-        proc = subprocess.Popen(cmd, start_new_session=True)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True)
         try:
             rc = proc.wait(timeout=ASSIGN_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -615,46 +615,46 @@ def start_remote_worker(session, local_port, remote_port=REMOTE_WORKER_PORT):
     if up.returncode != 0:
         die(f"upload colab_worker.py failed:\n{up.stdout}")
 
+    pidf = f"/tmp/wrela-worker-{remote_port}.pid"
     start_script = (
         f"chmod +x {REMOTE_WORKER_SCRIPT}; "
-        f"pkill -f 'wrela-worker.py {remote_port}' >/dev/null 2>&1 || true; "
+        f"if [ -f {pidf} ]; then kill $(cat {pidf}) >/dev/null 2>&1 || true; rm -f {pidf}; fi; "
         f"nohup python3 {REMOTE_WORKER_SCRIPT} {remote_port} >/tmp/wrela-worker.log 2>&1 </dev/null & "
-        "sleep 0.5"
+        f"echo $! > {pidf}; sleep 0.5"
     )
     r = ssh_exec(session, start_script, capture=True)
     if r.returncode != 0:
         die(f"failed to start remote worker:\n{r.stdout}")
 
-    # Open port forward through the existing ControlMaster socket (zero extra Colab SSH sessions!).
-    fwd = subprocess.Popen(
+    # Open port forward directly on the existing ControlMaster socket (zero extra SSH processes!).
+    ensure_tunnel(session)
+    r_fwd = subprocess.run(
         [
             "ssh",
-            "-N",
-            "-L",
-            f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
             "-S",
             ctl_path(session),
-            "-o",
-            "ExitOnForwardFailure=yes",
+            "-O",
+            "forward",
+            "-L",
+            f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
             "root@colab",
         ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
     )
+    if r_fwd.returncode != 0:
+        die(f"SSH port forward failed: {r_fwd.stdout.strip()}")
     # Wait up to 8s for forwarded worker health check.
     deadline = time.time() + 8.0
     while time.time() < deadline:
-        if fwd.poll() is not None:
-            err = fwd.stderr.read() if fwd.stderr else ""
-            die(f"SSH port forward failed: {err}")
         try:
             h = http_json(f"http://127.0.0.1:{local_port}/health", timeout=1.5)
             if h.get("ok"):
-                return fwd, h
+                return None, h
         except Exception:
             time.sleep(0.25)
-    fwd.terminate()
     die(f"remote worker on `{session}` did not become healthy on port {local_port}")
 
 
@@ -797,10 +797,11 @@ def run_broker_daemon(gpu_spec, num_workers, listen_port, idle_mins, session_pre
 
     def cleanup():
         for w in workers:
-            try:
-                w["fwd"].terminate()
-            except Exception:
-                pass
+            if w.get("fwd") is not None:
+                try:
+                    w["fwd"].terminate()
+                except Exception:
+                    pass
             close_control_socket(w["session"])
             subprocess.run([colab_bin(), "stop", "-s", w["session"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -1255,7 +1256,13 @@ def cmd_broker(session, argv, gpu_spec, broker_url):
             str(idle_mins),
             "--foreground",
         ]
-        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         logf.close()
         info(f"starting broker daemon (pid {proc.pid}, log {BROKER_LOG})...")
         deadline = time.time() + 900.0

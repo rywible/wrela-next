@@ -203,23 +203,51 @@ def main():
     log_offset = os.path.getsize(log_path) if (not args.remote and os.path.isfile(log_path)) else 0
 
     if args.remote:
-        # Delta-upload build to Colab broker, then invoke /serve-proxy on remote warm host!
-        file_hashes = {}
-        for fn in sorted(os.listdir(build_dir)):
-            fp = os.path.join(build_dir, fn)
-            if os.path.isfile(fp) and not fn.startswith("."):
-                with open(fp, "rb") as f:
-                    file_hashes[fn] = hashlib.sha256(f.read()).hexdigest()
-        missing = http_json(f"{BROKER_URL}/has-blobs", {"hashes": list(file_hashes.values())})["missing"]
-        if missing:
-            by_hash = {h: fn for fn, h in file_hashes.items()}
-            blobs = {}
-            for h in missing:
-                with open(os.path.join(build_dir, by_hash[h]), "rb") as f:
-                    blobs[h] = base64.b64encode(f.read()).decode("ascii")
-            http_json(f"{BROKER_URL}/put-blobs", {"blobs": blobs})
+        # Delta-upload ONLY changed files to Colab broker (skipping full re-hash & /has-blobs
+        # when the local daemon reports `changed` files and we have already synced this tag).
         tag = f"dev_{scene_key}"
-        http_json(f"{BROKER_URL}/materialize", {"tag": tag, "files": file_hashes})
+        sync_cache_path = os.path.join(build_dir, ".colab-synced.json")
+        cached_hashes = {}
+        if os.path.isfile(sync_cache_path):
+            try:
+                cached_hashes = json.load(open(sync_cache_path))
+            except Exception:
+                cached_hashes = {}
+        need_full = not cached_hashes or args.reset
+        if need_full:
+            file_hashes = {}
+            for fn in sorted(os.listdir(build_dir)):
+                fp = os.path.join(build_dir, fn)
+                if os.path.isfile(fp) and not fn.startswith("."):
+                    with open(fp, "rb") as f:
+                        file_hashes[fn] = hashlib.sha256(f.read()).hexdigest()
+            missing = http_json(f"{BROKER_URL}/has-blobs", {"hashes": list(file_hashes.values())})["missing"]
+            if missing:
+                by_hash = {h: fn for fn, h in file_hashes.items()}
+                blobs = {}
+                for h in missing:
+                    with open(os.path.join(build_dir, by_hash[h]), "rb") as f:
+                        blobs[h] = base64.b64encode(f.read()).decode("ascii")
+                http_json(f"{BROKER_URL}/put-blobs", {"blobs": blobs})
+            http_json(f"{BROKER_URL}/materialize", {"tag": tag, "files": file_hashes})
+            with open(sync_cache_path, "w") as sf:
+                json.dump(file_hashes, sf)
+        elif changed:
+            file_hashes = dict(cached_hashes)
+            blobs = {}
+            for fn in changed:
+                fp = os.path.join(build_dir, fn)
+                if os.path.isfile(fp) and not fn.startswith("."):
+                    raw = open(fp, "rb").read()
+                    h = hashlib.sha256(raw).hexdigest()
+                    if file_hashes.get(fn) != h:
+                        file_hashes[fn] = h
+                        blobs[h] = base64.b64encode(raw).decode("ascii")
+            if blobs:
+                http_json(f"{BROKER_URL}/put-blobs", {"blobs": blobs})
+                http_json(f"{BROKER_URL}/materialize", {"tag": tag, "files": file_hashes})
+                with open(sync_cache_path, "w") as sf:
+                    json.dump(file_hashes, sf)
         rpc_req.pop("build_dir", None)
         rpc_req["tag"] = tag
         gresp = http_json(f"{BROKER_URL}/serve-proxy", rpc_req)

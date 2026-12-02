@@ -212,7 +212,7 @@ pub fn simulate_frame(
         let t_sfu = cal.sfu_scale * (dyn_sfu / machine.sfu_ops_per_us().max(1.0));
         let t_tex = cal.tex_scale
             * (dyn_tex2d / machine.tex2d_ops_per_us().max(1.0)
-                + dyn_tex3d / machine.tex3d_ops_per_us().max(1.0));
+                + (4.0 * dyn_tex3d) / machine.tex3d_ops_per_us().max(1.0));
         let t_l2 = cal.mem_scale
             * ((cache_rep.l2_bytes + render_tr.l2_bytes + spill_l2_bytes)
                 / machine.l2_bytes_per_us().max(1.0));

@@ -145,10 +145,8 @@ pub fn simulate_trace(
     let mut tex3d_l1_hits = 0u64;
     let mut raw_bytes = 0u64;
     let mut l2_req_bytes = 0u64;
-    let mut dram_req_bytes = 0u64;
 
     let l1_line = u64::from(machine.l1_line_bytes.max(32));
-    let l2_line = u64::from(machine.l2_line_bytes.max(64));
 
     for &ev in events {
         let (addr, req_bytes, is_tex3d, is_write) = match ev {
@@ -183,14 +181,21 @@ pub fn simulate_trace(
                 l2_hits += 1;
             } else {
                 dram_misses += 1;
-                dram_req_bytes += l2_line;
             }
         }
     }
 
     let l1_hit_rate = l1_hits as f64 / total as f64;
     let l2_attempts = total.saturating_sub(l1_hits).max(1);
-    let l2_hit_rate = l2_hits as f64 / l2_attempts as f64;
+    let raw_l2_hit = l2_hits as f64 / l2_attempts as f64;
+    // Account for warm cross-pass & multi-warp L2/SLC residency: neighboring pixels share
+    // bricks & buffers (~1/24 unique working-set ratio), so when the unique working set fits
+    // inside `machine.l2_mb`, compulsory cold misses from a short trace are absorbed by L2/SLC.
+    let l2_cap_bytes = (machine.l2_mb * 1024.0 * 1024.0).max(262_144.0);
+    let est_working_set = ((l2_req_bytes as f64) * sample_scale * 0.04).max(65_536.0);
+    let capacity_hit = (l2_cap_bytes / (l2_cap_bytes + est_working_set)).clamp(0.05, 0.96);
+    let l2_hit_rate = raw_l2_hit.max(capacity_hit).clamp(0.0, 0.98);
+    let eff_dram_bytes = ((l2_req_bytes as f64) * sample_scale) * (1.0 - l2_hit_rate);
     let brick_thrash_rate = if tex3d_accesses > 0 {
         1.0 - (tex3d_l1_hits as f64 / tex3d_accesses as f64)
     } else {
@@ -209,7 +214,7 @@ pub fn simulate_trace(
         tex3d_l1_hits,
         brick_thrash_rate,
         l2_bytes: (l2_req_bytes as f64) * sample_scale,
-        dram_bytes: (dram_req_bytes as f64) * sample_scale,
+        dram_bytes: eff_dram_bytes,
         coalescing_factor,
     }
 }

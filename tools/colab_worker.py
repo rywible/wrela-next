@@ -37,11 +37,17 @@ def ensure_serve_running(validate=False):
         if SERVE_PROC is not None and SERVE_PROC.poll() is None:
             return True
         env = gpu_env(validate=validate)
-        cmd = [
-            os.path.join(REMOTE_ROOT, "tools/gpu"),
-            "--serve",
-            SERVE_ADDR,
-        ]
+        host_bin = os.path.join(REMOTE_ROOT, "toolchain/target/release/wrela-host")
+        if os.path.isfile(host_bin):
+            # GPU_LOCK serializes `/serve-proxy` vs `/gpu` on this worker; launching wrela-host
+            # directly avoids holding `tools/gpu`'s process-lifetime flock while idle.
+            cmd = [host_bin, "--serve", SERVE_ADDR]
+        else:
+            cmd = [
+                os.path.join(REMOTE_ROOT, "tools/gpu"),
+                "--serve",
+                SERVE_ADDR,
+            ]
         SERVE_PROC = subprocess.Popen(
             cmd,
             cwd=REMOTE_ROOT,

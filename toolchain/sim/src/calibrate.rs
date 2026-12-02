@@ -81,7 +81,22 @@ pub fn fit_calibration(
         }
         let med = median(errs.clone());
         let mean = errs.iter().sum::<f64>() / errs.len() as f64;
-        0.7 * med + 0.3 * mean
+        // Mild log-space regularization keeps unit scales physically grounded on small folds.
+        let reg = [
+            cal.alu_scale,
+            cal.sfu_scale,
+            cal.tex_scale,
+            cal.mem_scale,
+            cal.latency_scale,
+            cal.launch_scale,
+        ]
+        .iter()
+        .map(|&s| {
+            let l = s.max(1e-3).ln();
+            l * l
+        })
+        .sum::<f64>();
+        0.65 * med + 0.35 * mean + 0.15 * reg
     };
 
     // First find overall uniform scale factor across all axes cleanly.
@@ -95,12 +110,12 @@ pub fn fit_calibration(
                     let mut cand = best;
                     let mult = (1.0 + dir * step * 0.4).clamp(0.15, 6.0);
                     match axis {
-                        0 => cand.alu_scale = (cand.alu_scale * mult).clamp(0.1, 10.0),
-                        1 => cand.sfu_scale = (cand.sfu_scale * mult).clamp(0.1, 10.0),
-                        2 => cand.tex_scale = (cand.tex_scale * mult).clamp(0.1, 10.0),
-                        3 => cand.mem_scale = (cand.mem_scale * mult).clamp(0.1, 10.0),
-                        4 => cand.latency_scale = (cand.latency_scale * mult).clamp(0.1, 10.0),
-                        _ => cand.launch_scale = (cand.launch_scale * mult).clamp(0.1, 10.0),
+                        0 => cand.alu_scale = (cand.alu_scale * mult).clamp(0.05, 25.0),
+                        1 => cand.sfu_scale = (cand.sfu_scale * mult).clamp(0.05, 25.0),
+                        2 => cand.tex_scale = (cand.tex_scale * mult).clamp(0.05, 25.0),
+                        3 => cand.mem_scale = (cand.mem_scale * mult).clamp(0.05, 25.0),
+                        4 => cand.latency_scale = (cand.latency_scale * mult).clamp(0.05, 25.0),
+                        _ => cand.launch_scale = (cand.launch_scale * mult).clamp(0.05, 25.0),
                     }
                     let s = score(cand);
                     if s + 1e-6 < best_s {
