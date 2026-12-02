@@ -329,15 +329,14 @@ def main(load_packed):
                     phys = physics_of(ends0, ends1, k, h_true=h_true_all.reshape(w * B, 2))
                 if a.ground > 0:
                     h_pred = foot_heights(ends1).reshape(w, B, 2)
+                    # Pure C^1-smooth quadratic height anchor (zero |dh| kink at 0 -> zero oscillation).
                     if fed_back < 0.05:
                         dh = h_pred - h_true_all
-                        ground = (dh ** 2 + 0.04 * dh.abs()).sum(-1).mean()
+                        ground = (dh ** 2).sum(-1).mean()
                     else:
                         dh0 = h_pred[0] - h_true_all[0]
                         dh1 = h_pred[1:].min(-1).values - h_true_all[1:].min(-1).values
-                        g0 = (dh0 ** 2 + 0.04 * dh0.abs()).sum(-1).mean()
-                        g1 = (dh1 ** 2 + 0.04 * dh1.abs()).mean()
-                        ground = (g0 + (w - 1) * g1) / w
+                        ground = ((dh0 ** 2).sum(-1).mean() + (w - 1) * (dh1 ** 2).mean()) / w
             if a.fk_weight > 0:
                 # Supervise root-relative heading-frame 3D keypoints on t=0 (covers every frame
                 # uniformly in a single batched FK pass — 16x faster than running FK per step).
@@ -416,20 +415,26 @@ def main(load_packed):
         ra, rb = body.part_ra[idx], body.part_rb[idx]
         low0 = torch.stack([a0[..., 1] - ra, b0[..., 1] - rb], -1)
         low1 = torch.stack([a1[..., 1] - ra, b1[..., 1] - rb], -1)
-        pen = torch.relu(-low1).sum(-1).mean(-1) * 1000.0 / 2.0
+        # Symmetric smooth quadratic contact band: zero gradient in [0, 10 mm], matching quadratic
+        # restoring force below 0 mm (penetration) and above 10 mm during stance (anti-float).
+        pen = (torch.relu(-low1) / 0.015).pow(2).sum(-1).mean(-1)
         d = torch.stack([(a1 - a0)[..., [0, 2]].norm(dim=-1), (b1 - b0)[..., [0, 2]].norm(dim=-1)], -1)
         if h_true is not None:
             # Ground-truth stance indicator: active whenever capture has >=1 foot within 2.5 cm.
             stance = (h_true.min(-1).values < 0.025).float()  # [N]
+            h_pred_all = foot_heights(ends1)  # [N, 2]
+            # Symmetric anti-float restoring force matching `pen` scale (zero bias to float!).
+            flt = stance * (torch.relu(h_pred_all.min(-1).values - 0.010) / 0.015).pow(2)
             # Pick the predicted lowest foot (left or right) detached so floating cannot turn off slide!
-            h_pred = foot_heights(ends1).detach()  # [N, 2]
+            h_pred = h_pred_all.detach()
             is_left = (h_pred[:, 0] <= h_pred[:, 1])[:, None]  # [N, 1]
             part_mask = torch.where(is_left, side_left[None, :], ~side_left[None, :]).float()[..., None]  # [N, F, 1]
             near = (stance[:, None, None] * part_mask).expand_as(d)
         else:
+            flt = 0.0
             near = ((low0 < 0.02) & (low1 < 0.02)).float()
         slide = (near * d).sum((-1, -2)) / near.sum((-1, -2)).clamp(min=1.0) * rate / k * 1000.0 / a.slide_target
-        return (pen + slide).mean()
+        return (pen + flt + slide).mean()
 
     def evaluate(data, n=512, seconds=4.0, k=1):
         """Rollouts from test windows with z drawn, all goals shown, for `seconds`: the mean error
