@@ -1495,6 +1495,10 @@ pub struct MarchSight {
     /// Which instance of a store each pixel's surface is (its number and 1; 0 for none: drawn
     /// another way): what its finish is worked out by (`store::Store::finished`).
     pub which: Texture<R32Uint>,
+    /// Smooth-min blended world-space displacement (`prev_wp - wp`, `w = 1` on joined seams) for
+    /// temporal upscaling of moving `Joined` bodies.
+    pub motion: Texture<Rgba16Float>,
+    has_motion: bool,
     stuff_given: bool,
     /// How many times smaller than the screen it draws (1: the screen's size), whether its rays
     /// move through their pixels at the screen's size too (`jittered`), and the upscale that makes
@@ -1573,6 +1577,8 @@ pub fn march_sight() -> MarchSight {
         stuff_c: texture(width: 1, height: 1),
         shade_n: texture(width: 1, height: 1),
         which: texture(width: 1, height: 1),
+        motion: texture(width: 1, height: 1),
+        has_motion: false,
         stuff_given: false,
         probe: buffer(64),
         stages: 7,
@@ -1655,6 +1661,7 @@ impl MarchSight {
         self.stuff_c = texture(width: width, height: height)
         self.shade_n = texture(width: width, height: height)
         self.which = texture(width: width, height: height)
+        self.motion = texture(width: width, height: height)
         self.state_a = texture(width: width, height: height)
         self.state_b = texture(width: width, height: height)
         self.sun_a = texture(width: width, height: height)
@@ -1733,6 +1740,12 @@ impl MarchSight {
     /// screen-space bump derivatives on scenes with zero bump relief.
     pub fn set_bump(mut self, has: bool) {
         self.bumped = has
+    }
+
+    /// Tells the marcher whether `self.motion` holds smooth-min blended motion vectors for `Joined`
+    /// bodies so the temporal upscale uses blended velocities on seam pixels.
+    pub fn set_motion(mut self, has: bool) {
+        self.has_motion = has
     }
 
 
@@ -2182,11 +2195,11 @@ impl MarchSight {
         }
         if self.scale > 1 {
             if do_refract {
-                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
             } else if do_reflect {
-                self.up.made(self.reflect.out, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+                self.up.made(self.reflect.out, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
             } else {
-                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
             }
             if self.up.into_a {
                 self.post.apply(look, self.up.hist_b)

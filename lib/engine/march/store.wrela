@@ -56,9 +56,10 @@ use march::baked::{
 }
 use march::lights::{Light, LightPatch, Lights, MOVED_MOST, PATCHES_PER_LIGHT, lights, no_light, no_patch}
 use march::store::boxes::{
-    JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP, box_draws, box_fs, box_listed, box_vs,
-    instances_seen, joined_fs, joined_partnered, joined_vs, kinds_paired, kinds_slotted,
-    kinds_summed, partnered_runs, plane_fs, plane_listed, plane_vs, planes_paired,
+    BOX_BUCKETS, JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP, box_bucket_scan, box_draws, box_fs,
+    box_listed, box_scatter, box_sorted_vs, box_vs, instances_seen, joined_fs, joined_partnered,
+    joined_vs, kinds_paired, kinds_slotted, kinds_summed, partnered_runs, plane_fs, plane_listed,
+    plane_vs, planes_paired, resolve_fs, resolve_joined_fs,
 }
 use march::store::cache::{
     ASKS, ASK_WORDS, COUNTS, C_ASKED, C_FULL, C_LATE, C_OVER, C_REFUSED, C_SEEN, C_TAKEN, FINE,
@@ -94,10 +95,10 @@ use std::derive::Box3
 use std::field::{Bound, Field, Material, Physical, Placement, Surface}
 use std::gpu::{
     Address, AppendBuffer, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter,
-    GpuBuffer, Pass4, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, Texture,
-    Texture3d, append_buffer, begin_pass, begin_pass4, begin_pass5_with_depth, buffer, copy,
-    copy_texture, depth_texture, dispatch, draw, kernel_work, label, limits, read, sampler,
-    texture, texture3d, write,
+    GpuBuffer, GpuSpan, Pass4, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler,
+    Texture, Texture3d, append_buffer, begin_pass, begin_pass2_with_depth, begin_pass4,
+    begin_pass5, buffer, copy, copy_texture, depth_texture, dispatch, draw, kernel_work, label,
+    limits, read, sampler, texture, texture3d, write,
 }
 use std::hash::{Hasher, StateHash, canonical_bits}
 use std::io::{Pending, load, print}
@@ -401,10 +402,14 @@ pub struct Store {
     fin_args: GpuBuffer<DrawArgs>,
     fin_tile_cap: u32,
     fin_size: vec2,
-    /// The bricks a frame's boxes are drawn of (`box_listed`: those of the level asked, and the
-    /// coarser ones that stand in where it is late) and their draws' arguments; the plane nodes
-    /// the same (`plane_listed`).
+    /// The bricks a frame's boxes are drawn of (`box_listed`: those of the level asked, bucketed
+    /// into 8 front-to-back depth slices into `sorted_listed`, and the coarser ones that stand in
+    /// where it is late) and their draws' arguments; the plane nodes the same (`plane_listed`).
     listed: AppendBuffer<vec2u>,
+    bucket_counts: GpuBuffer<u32>,
+    bucket_offsets: GpuBuffer<u32>,
+    scatter_args: GpuBuffer<DispatchArgs>,
+    sorted_listed: GpuBuffer<u32>,
     box_args: GpuBuffer<DrawArgs>,
     late_listed: AppendBuffer<vec2u>,
     /// The bricks of parts of bodies drawn again joined (`box_listed`), each one's partners
@@ -415,7 +420,8 @@ pub struct Store {
     /// Whether any instance is a part of a body (`instances_sent`): else no brick is joined.
     joined_any: bool,
     partner_args: GpuBuffer<DispatchArgs>,
-    drawn_first: Texture<Rgba32Float>,
+    /// Second half of the 8 B/px VisBuffer (`which` + `vis_slot`, plus `depth`).
+    vis_slot: Texture<R32Uint>,
     late_args: GpuBuffer<DrawArgs>,
     planes_listed: AppendBuffer<vec2u>,
     plane_args: GpuBuffer<DrawArgs>,
@@ -642,6 +648,10 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         fin_tile_cap: 1,
         fin_size: vec2(1.0),
         listed: append_buffer(slots),
+        bucket_counts: buffer(BOX_BUCKETS),
+        bucket_offsets: buffer(BOX_BUCKETS),
+        scatter_args: buffer(1),
+        sorted_listed: buffer(slots * 2),
         box_args: buffer(1),
         late_listed: append_buffer(slots),
         joined_listed: append_buffer(slots),
@@ -649,7 +659,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         joined_args: buffer(1),
         joined_any: false,
         partner_args: buffer(1),
-        drawn_first: texture(width: 1, height: 1),
+        vis_slot: texture(width: 1, height: 1),
         late_args: buffer(1),
         planes_listed: append_buffer(PLANES_LISTED_CAP),
         plane_args: buffer(1),
@@ -2561,12 +2571,27 @@ impl Store {
     /// (`box_fs`), a pixel a plane node's covers the plane's where it is in the box (`plane_fs`),
     /// the nearest of them. The pixels left with none are the marcher's to march
     /// (`MarchSight::over`). `bias` as `seen`'s.
-    pub fn boxed(mut self, v: View, bias: f32, place: mut Texture<Rgba32Float>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, which: mut Texture<R32Uint>) {
+    pub fn boxed(
+        mut self,
+        v: View,
+        bias: f32,
+        place: mut Texture<Rgba32Float>,
+        stuff_a: mut Texture<Rgba16Float>,
+        stuff_b: mut Texture<Rgba16Float>,
+        stuff_c: mut Texture<Rgba16Float>,
+        which: mut Texture<R32Uint>,
+        moves: GpuSpan<vec4>,
+        moves_n: u32,
+        motion: mut Texture<Rgba16Float>,
+    ) {
         self.fin_bias = bias
         let w = u32(v.size.x)
         let h = u32(v.size.y)
         if self.depth.width() != w || self.depth.height() != h {
             self.depth = depth_texture(width: w, height: h)
+        }
+        if self.vis_slot.width() != w || self.vis_slot.height() != h {
+            self.vis_slot = texture(width: w, height: h)
         }
         let eyes = self.in_each(v.at, false)
         write(mut self.eyes, 0, eyes)
@@ -2588,13 +2613,15 @@ impl Store {
         self.listed.clear()
         self.late_listed.clear()
         self.joined_listed.clear()
+        write(mut self.bucket_counts, 0, [0; BOX_BUCKETS])
         // All kinds' pairs of instances in view and their bricks, in one indirect dispatch.
         dispatch(kinds_paired.bind(kinds: self.laid, counts: self.kind_counts.items(), kind_seen: self.kind_seen.items(), ends: mut self.pair_ends, args: mut self.pair_args), groups: 1)
         dispatch(
-            box_listed.bind(ends: self.pair_ends.items(), cap: self.cap, keys: self.keys.items(), parts: self.parts.items(), index: self.kept.items(), mask: self.buckets - 1, kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), firsts: self.kind_firsts.items(), counts: self.kind_counts.items(), slotted: self.slotted.items(), places: self.places.items(), v: v, origin: self.origin, fine: self.fine, bias: bias, list: mut self.listed, late: mut self.late_listed, joined: mut self.joined_listed),
+            box_listed.bind(ends: self.pair_ends.items(), cap: self.cap, list_cap: self.slots, keys: self.keys.items(), parts: self.parts.items(), tight: self.tight.items(), index: self.kept.items(), mask: self.buckets - 1, kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), firsts: self.kind_firsts.items(), counts: self.kind_counts.items(), slotted: self.slotted.items(), places: self.places.items(), v: v, origin: self.origin, fine: self.fine, bias: bias, bucket_counts: mut self.bucket_counts, list: mut self.listed, late: mut self.late_listed, joined: mut self.joined_listed),
             groups: self.pair_args.at(0),
         )
-        dispatch(box_draws.bind(count: self.listed.count(), cap: self.slots, args: mut self.box_args), groups: 1)
+        dispatch(box_bucket_scan.bind(count: self.listed.count(), cap: self.slots, bucket_counts: self.bucket_counts.items(), bucket_offsets: mut self.bucket_offsets, scatter_args: mut self.scatter_args, draw_args: mut self.box_args), groups: 1)
+        dispatch(box_scatter.bind(count: self.listed.count(), cap: self.slots, list: self.listed.items(), bucket_offsets: mut self.bucket_offsets, sorted: mut self.sorted_listed), groups: self.scatter_args.at(0))
         dispatch(box_draws.bind(count: self.late_listed.count(), cap: self.slots, args: mut self.late_args), groups: 1)
         dispatch(box_draws.bind(count: self.joined_listed.count(), cap: self.slots, args: mut self.joined_args), groups: 1)
         // The joined bricks' partners (where a body is), in runs each a share of the GPU's step
@@ -2615,13 +2642,14 @@ impl Store {
         self.planes_listed.clear()
         if np > 0 {
             dispatch(planes_paired.bind(kinds: self.laid, planes: self.plane_ranges.items(), kind_seen: self.kind_seen.items(), ends: mut self.plane_ends, args: mut self.plane_pairs), groups: 1)
-            dispatch(plane_listed.bind(ends: self.plane_ends.items(), cap: self.cap, ranges: self.plane_ranges.items(), planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(0))
+            dispatch(plane_listed.bind(ends: self.plane_ends.items(), cap: self.cap, ranges: self.plane_ranges.items(), planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(0))
         }
         dispatch(box_draws.bind(count: self.planes_listed.count(), cap: PLANES_LISTED_CAP, args: mut self.plane_args), groups: 1)
         label("store_boxes")
-        let pass = begin_pass5_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut which, mut self.depth, clear: vec4(0.0), keep: false, clear_depth: 0.0)
-        // (The planes first, then the bricks asked, then those that stand in where it is late:
-        // what is drawn first hides what is behind it from the rest.)
+        // Primary visibility into an 8 B/px VisBuffer (`which` + `vis_slot`) plus reversed-Z depth:
+        // planes first, then 16-bucket front-to-back sorted bricks, late bricks, and joined seams
+        // in one TBDR render pass so depth and VisBuffer stay resident in on-chip tile memory.
+        let pass = begin_pass2_with_depth(mut which, mut self.vis_slot, mut self.depth, clear: vec4(0.0), keep: false, clear_depth: 0.0)
         draw(
             pass,
             plane_vs.bind(list: self.planes_listed.items(), nodes: self.nodes.items(), places: self.places.items(), eyes: self.eyes.items(), v: v),
@@ -2630,16 +2658,10 @@ impl Store {
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
         )
-        var patterned_mask: u32 = 0
-        for k in 0..min(u32(self.finish_work.len()), KINDS) {
-            if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
-                patterned_mask = patterned_mask | (1 << k)
-            }
-        }
         draw(
             pass,
-            box_vs.bind(list: self.listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
+            box_sorted_vs.bind(sorted: self.sorted_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), atlas: self.atlas, smp: self.smp),
             indirect: self.box_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -2647,33 +2669,53 @@ impl Store {
         draw(
             pass,
             box_vs.bind(list: self.late_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), atlas: self.atlas, smp: self.smp),
             indirect: self.late_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
         )
+        if self.joined_any {
+            draw(
+                pass,
+                joined_vs.bind(list: self.joined_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), partners_of: self.joined_partners.items(), v: v, origin: self.origin, fine: self.fine),
+                joined_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), keys: self.keys.items(), partners_of: self.joined_partners.items(), atlas: self.atlas, smp: self.smp),
+                indirect: self.joined_args.at(0),
+                cull: Cull::None,
+                depth: Depth { compare: Compare::GreaterEqual, write: true },
+            )
+        }
         pass.end()
-        if !self.joined_any {
-            return
+        var patterned_mask: u32 = 0
+        for k in 0..min(u32(self.finish_work.len()), KINDS) {
+            if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
+                patterned_mask = patterned_mask | (1 << k)
+            }
         }
-        label("store_joined")
-        if self.drawn_first.width() != w || self.drawn_first.height() != h {
-            self.drawn_first = texture(width: w, height: h)
+        label("store_resolve")
+        if self.joined_any {
+            let rp = begin_pass5(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut motion, keep: false)
+            draw(
+                rp,
+                cover,
+                resolve_joined_fs.bind(v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, which_tex: which, vis_slot: self.vis_slot, depth: self.depth, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), joined_listed: self.joined_listed.items(), partners_of: self.joined_partners.items(), moves: moves, moves_n: moves_n, atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
+                vertices: 3,
+            )
+            rp.end()
+        } else {
+            let rp = begin_pass4(mut place, mut stuff_a, mut stuff_b, mut stuff_c, keep: false)
+            draw(
+                rp,
+                cover,
+                resolve_fs.bind(v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, which_tex: which, vis_slot: self.vis_slot, depth: self.depth, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
+                vertices: 3,
+            )
+            rp.end()
         }
-        copy_texture(from: place.level(0), to: self.drawn_first.level_mut(0))
-        let again = begin_pass5_with_depth(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut which, mut self.depth, clear: vec4(0.0), keep: true, clear_depth: 0.0)
-        // The bricks of bodies whose partners may join their surfaces, again, joined: a join only
-        // adds matter (`std::field::smin`), so a body's joined surface is nowhere behind its parts'
-        // own, drawn above, and a box behind what is drawn is passed by before its pixels march.
-        draw(
-            again,
-            joined_vs.bind(list: self.joined_listed.items(), keys: self.keys.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), partners_of: self.joined_partners.items(), v: v, origin: self.origin, fine: self.fine),
-            joined_fs.bind(drawn: self.drawn_first, v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), tight: self.tight.items(), keys: self.keys.items(), partners_of: self.joined_partners.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
-            indirect: self.joined_args.at(0),
-            cull: Cull::None,
-            depth: Depth { compare: Compare::Greater, write: true },
-        )
-        again.end()
+    }
+
+    /// Whether any currently placed instance belongs to a `Joined` body (drives blended motion).
+    pub fn has_joined(self) -> bool {
+        self.joined_any
     }
 
     /// Whether any currently shown kind in the store may transmit light (glass, water, crystal).

@@ -128,6 +128,8 @@ fn upscaled(
     which: Texture<R32Uint>,
     moves: [vec4],
     moves_n: u32,
+    motion: Texture<Rgba16Float>,
+    has_motion: u32,
 ) -> vec4 {
     let lw = i32(low_v.size.x)
     let lh = i32(low_v.size.y)
@@ -184,8 +186,16 @@ fn upscaled(
     // Where the output pixel's surface (the nearest dilated sample's) was: its pixel through `last_v`.
     let ray = full.ray(pixel.position.xy)
     let here = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
-    // (Where a thing's matter is, where it was: its own motion since, `store::Store::motions`.)
-    let p = if near_w > 0 && near_w - 1 < moves_n { Quat { v: moves[(near_w - 1) * 2] }.rotate(here) + moves[(near_w - 1) * 2 + 1].xyz } else { here }
+    // (Where a thing's matter is, where it was: smooth-min blended displacement on joined body
+    // seams when `motion.w > 0.5`, else the instance's rigid motion `store::Store::motions`.)
+    let mot = if has_motion != 0 && near_w > 0 { motion.load(best_k.x, best_k.y) } else { vec4(0.0) }
+    let p = if mot.w > 0.5 {
+        here + mot.xyz
+    } else if near_w > 0 && near_w - 1 < moves_n {
+        Quat { v: moves[(near_w - 1) * 2] }.rotate(here) + moves[(near_w - 1) * 2 + 1].xyz
+    } else {
+        here
+    }
     let was = last_v.pixel_of(p)
     if !(was.x >= 0.0 && was.y >= 0.0 && was.x <= last_v.size.x && was.y <= last_v.size.y) {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
@@ -276,7 +286,7 @@ pub fn upscale() -> Upscale {
 impl Upscale {
     /// The full picture (`full`, the screen's size, unjittered) from this frame's smaller one
     /// (`low`, drawn through `low_v`, its surfaces `place`) and the history, into `picture`.
-    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rgba32Float>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, full: View, low_v: View) {
+    pub fn made(mut self, low: Texture<Rgba16Float>, place: Texture<Rgba32Float>, which: Texture<R32Uint>, moves: GpuSpan<vec4>, moves_n: u32, motion: Texture<Rgba16Float>, has_motion: bool, full: View, low_v: View) {
         let w = u32(full.size.x)
         let h = u32(full.size.y)
         if self.width != w || self.height != h {
@@ -289,13 +299,14 @@ impl Upscale {
         let scale = full.size / max(low_v.size, vec2(1.0))
         label("march_upscale")
         let valid: u32 = if self.valid { 1 } else { 0 }
+        let hm: u32 = if has_motion { 1 } else { 0 }
         if self.into_a {
             let pass = begin_pass(mut self.hist_a, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n), vertices: 3)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm), vertices: 3)
             pass.end()
         } else {
             let pass = begin_pass(mut self.hist_b, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n), vertices: 3)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm), vertices: 3)
             pass.end()
         }
         self.into_a = !self.into_a
