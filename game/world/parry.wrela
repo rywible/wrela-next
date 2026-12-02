@@ -136,8 +136,11 @@ impl Surface for Bolt {
     }
 
     /// Round the middle of the hands: half the way between them, the most a joint strays (both
-    /// its ways at once), and the channel.
+    /// its ways at once), and the channel. Empty when the bolt is not struck (`distance >= 1 m`).
     fn bound(self) -> Bound {
+        if self.joints[0].w <= 0.0 {
+            return Bound::round(vec3(0.0, -100.0, 0.0), 0.0, 1.0)
+        }
         Bound::round(0.5 * (BOLT_FROM + BOLT_TO), 0.5 * length(BOLT_TO - BOLT_FROM) + 1.5 * WANDER + BOLT_RADIUS, 1.0)
     }
 
@@ -522,6 +525,9 @@ impl Surface for GlassBranch {
     /// Round the veil: the glass is nowhere else. Past it the distance is the veil's, which
     /// grows along its longest reach as its least reach is to that (0.42 to 0.95): 0.44 a metre.
     fn bound(self) -> Bound {
+        if self.heat.w <= 0.0 {
+            return Bound::round(vec3(0.0, -100.0, 0.0), 0.0, 1.0)
+        }
         let r = self.sand_reach.xyz
         Bound::round(self.sand_at.xyz, max(r.x, max(r.y, r.z)) + 0.05, 0.4)
     }
@@ -702,16 +708,18 @@ impl ParryLoop {
             self.landings = break_landings()
             self.broken = true
         }
+        let bolt_on = t >= BOLT_THROWN && t < PARRY_HIT + BOLT_AFTER
+        let branch_on = t >= PARRY_HIT && t < PARRY_BREAK
         Parry {
             bolt: bolt(
-                time: t,
-                struck: if t >= BOLT_THROWN && t < PARRY_HIT + BOLT_AFTER { 1.0 } else { 0.0 },
-                reach: leader(t),
+                time: if bolt_on { t } else { 0.0 },
+                struck: if bolt_on { 1.0 } else { 0.0 },
+                reach: if bolt_on { leader(t) } else { 0.0 },
             ),
             sand: sand_veil(t),
             branch: glass_branch(
-                age: t - PARRY_HIT,
-                whole: if t >= PARRY_HIT && t < PARRY_BREAK { 1.0 } else { 0.0 },
+                age: if branch_on { t - PARRY_HIT } else { 0.0 },
+                whole: if branch_on { 1.0 } else { 0.0 },
             ),
             pieces: branch_pieces(t - PARRY_BREAK, self.landings),
         }

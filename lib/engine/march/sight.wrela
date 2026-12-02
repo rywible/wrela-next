@@ -86,10 +86,11 @@ pub struct Sight {
     /// went and where they left.
     moving_hash: u64,
     last_moving_bounds: Vec<vec3>,
+    last_moving_keys: Vec<u32>,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new() }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new(), last_moving_keys: Vec::new() }
 }
 
 impl Sight {
@@ -142,7 +143,8 @@ impl Sight {
         } else {
             self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place)
         }
-        self.march.lights.cast(stored)
+        let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
+        self.march.lights.cast(stored_shadow)
         self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, eye.at)
         self.march.moves_n = self.store.motions(mut self.march.moves)
         self.truth.lent = Some(self.march.probes.field())
@@ -226,22 +228,34 @@ impl Sight {
             self.moving_hash = mhash
             // Invalidate lights covering both where moving blockers were and where they are now.
             var pi: u32 = 0
-            while pi + 1 < self.last_moving_bounds.len() {
-                self.march.lights.moved(self.last_moving_bounds[pi], self.last_moving_bounds[pi + 1])
-                pi += 2
+            while pi < self.last_moving_keys.len() {
+                self.march.lights.moved_key(self.last_moving_bounds[pi * 2], self.last_moving_bounds[pi * 2 + 1], self.last_moving_keys[pi])
+                pi += 1
             }
             var next_bounds: Vec<vec3> = Vec::new()
+            var next_keys: Vec<u32> = Vec::new()
+            var mi: u32 = 0
             for mt in moving_things {
                 let b = mt.bound
                 if b.radius > 0.0 && b.radius < 1.0e4 {
-                    self.march.lights.moved(b.lo, b.hi)
+                    let key = 1000000 + mi
+                    self.march.lights.moved_key(b.lo, b.hi, key)
                     next_bounds.push(b.lo)
                     next_bounds.push(b.hi)
+                    next_keys.push(key)
                 }
+                mi += 1
             }
             self.last_moving_bounds = take next_bounds
+            self.last_moving_keys = take next_keys
         }
-        self.march.lights.cast(both)
+        let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
+        if self.last_moving_keys.len() == 0 {
+            self.march.lights.cast(stored_shadow)
+        } else {
+            let both_shadow = Beside { stored: stored_shadow, moving: matter(moving.field()) }
+            self.march.lights.cast(both_shadow)
+        }
         self.march.probes.sent(both, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, eye.at)
         self.march.moves_n = self.store.motions(mut self.march.moves)
         self.march.set_transmissive(self.store.has_transmissive())
