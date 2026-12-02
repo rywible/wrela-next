@@ -471,6 +471,8 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-12-01 | `amp-dodge-h1` (T4): phase 5 step 15 physics-filtered athletic combat human AMP dodge (193.6 MB refs_human_athletic_combat.bin: 2200 followed athletic+martial+dodge+karate+pushes clips, 2048 worlds on T4, activation-ms 30, read-last, rate 2.0, range 10.0), done | 1.52 |
 | 2026-12-01 | `human10` (T4): human10 physics-filtered pure athletic human runtime solver v2 (s3c-filter 136 followed clips, 6.5 Hz Butterworth, 7000 steps with 45% full closed-loop fed_back=1.0, speed/turn stratification, 3D FK, anti-cheat contact slide 250 mm/s, heading goal, jerk smoothness), failed | 1.63 |
 | 2026-12-01 | `amp-walk-h1` (L4): phase 5 step 14 physics-filtered pure athletic human AMP walk/run/sprint up to 3.0 m/s (41.9 MB refs_human_athletic_loco.bin, zero zombie/comedy clips, 4096 worlds, activation-ms 30, read-last, rate 2.0, range 10.0), done | 3.12 |
+| 2026-12-01 | `p5b-cast-h1` (L4): phase 5b real-mass human spell casting with exact Newtonian recoil on L4 (4096 worlds, refs_human_athletic_combat.bin, spells.json, activation-ms 30, read-last, rate 2.0, range 10.0), done | 2.73 |
+| 2026-12-01 | `amp-dodge-h2` (T4): phase 5 step 15 athletic human AMP dodge v2 with dense perpendicular flight-line clearance + hit penalty (warm-started from 96% combat style.pt, 2048 worlds on T4), done | 1.30 |
 
 #### A new machine
 

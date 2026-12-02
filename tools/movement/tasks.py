@@ -405,14 +405,14 @@ class Dodge:
         self.hit |= self.active & (clear < 0.0)
         away = (sim.xpos[:, 1] - self.home)[:, [0, 2]].norm(dim=-1)
         near = torch.exp(-0.5 * away * away)
-        # Dense reward for getting trunk/head out of the spell's flight line (+0.75) while staying
-        # near home (+0.25); big +6 bonus on clean dodge and -5 penalty on getting hit.
-        evade = (lclear.clamp(-0.2, 0.35) + 0.2) / 0.55
-        r = torch.where(self.active, 0.25 * near + 0.75 * evade, 0.5 * near + 0.5)
-        r = torch.where(self.active & self.hit, torch.full_like(r, -5.0), r)
+        # Smooth non-saturating clearance gradient across ALL body capsules (head, trunk, arms, legs)
+        # so the policy immediately steps/ducks completely out of the spell's flight line.
+        evade = torch.sigmoid(lclear * 8.0)
+        r = torch.where(self.active, 0.20 * near + 0.80 * evade, 0.5 * near + 0.5)
+        r = torch.where(self.active & self.hit, torch.full_like(r, -6.0), r)
         # It has passed (three ticks after the one it was thrown to reach), or it hit.
         passed = self.active & ~self.hit & (self.left < -int(0.1 * sim.rate))
-        r = r + torch.where(passed, torch.full_like(r, 6.0), torch.zeros_like(r))
+        r = r + torch.where(passed, torch.full_like(r, 8.0), torch.zeros_like(r))
         ends = passed | (self.active & self.hit)
         if (ends & self.counted).any():
             self.outcomes.append((~self.hit[ends & self.counted]).float().cpu())
