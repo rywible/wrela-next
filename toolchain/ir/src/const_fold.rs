@@ -153,11 +153,18 @@ impl Folder<'_> {
                     out.push(Stmt::Store(p, v));
                 }
                 Stmt::If { cond, then, else_ } => {
-                    let mut on_else = st.clone();
-                    let then = self.block(f, then, st, taken);
-                    let else_ = self.block(f, else_, &mut on_else, taken);
-                    st.join(&on_else);
-                    out.push(Stmt::If { cond, then, else_ });
+                    if let Some(&K::S(Const::Bool(c))) = self.known.get(&cond) {
+                        self.changed = true;
+                        let live = if c { then } else { else_ };
+                        let kept = self.block(f, live, st, taken);
+                        out.extend(kept);
+                    } else {
+                        let mut on_else = st.clone();
+                        let then = self.block(f, then, st, taken);
+                        let else_ = self.block(f, else_, &mut on_else, taken);
+                        st.join(&on_else);
+                        out.push(Stmt::If { cond, then, else_ });
+                    }
                 }
                 Stmt::At(span) => {
                     self.here = Some(span);
@@ -1205,5 +1212,38 @@ mod tests {
         assert!(folds(1.5, 2.0, true));
         assert!(!folds(1.0e-20, 1.0e-20, true));
         assert!(folds(1.0e-20, 1.0e-20, false));
+    }
+
+    /// A constant-guarded branch (such as a compile-time LOD voxel-floor check skipping a
+    /// sub-voxel noise octave) deletes the dead branch completely during constant folding.
+    #[test]
+    fn constant_branch_deletes_dead_octave_code() {
+        let mut m = Module::default();
+        let f32t = m.types.f32();
+        let boolt = m.types.bool();
+        let mut f = Function::new("lod_octave", Vec::new(), Some(f32t));
+        let acc = f.new_local("acc", f32t);
+        let mut body = Vec::new();
+        let zero = f.let_(&mut body, f32t, Expr::Const(Const::F32(0.0)));
+        body.push(Stmt::Store(Place::local(acc), zero));
+        let voxel_floor = f.let_(&mut body, f32t, Expr::Const(Const::F32(0.5)));
+        let half_wave = f.let_(&mut body, f32t, Expr::Const(Const::F32(0.1)));
+        let cond = f.let_(&mut body, boolt, Expr::Binary(BinOp::Ge, half_wave, voxel_floor));
+        let mut then = Vec::new();
+        let dead_arg = f.let_(&mut then, f32t, Expr::Const(Const::F32(3.0)));
+        let dead_sin = f.let_(&mut then, f32t, Expr::Builtin(Builtin::Sin, vec![dead_arg]));
+        then.push(Stmt::Store(Place::local(acc), dead_sin));
+        body.push(Stmt::If { cond, then, else_: Vec::new() });
+        let out = f.let_(&mut body, f32t, Expr::Load(Place::local(acc)));
+        body.push(Stmt::Return(Some(out)));
+        f.body = body;
+        fold_constants(&mut m, &mut f);
+        let mut has_if = false;
+        let mut has_sin = false;
+        visit::walk(&f.body, &mut |s| {
+            has_if |= matches!(s, Stmt::If { .. });
+            has_sin |= matches!(s, Stmt::Let(_, Expr::Builtin(Builtin::Sin, _)));
+        });
+        assert!(!has_if && !has_sin, "dead branch and its sin() call should be folded away");
     }
 }

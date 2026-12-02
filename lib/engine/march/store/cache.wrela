@@ -13,7 +13,8 @@ use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, is_analytic}
 use matter::matter::Matter
 use matter::substance::Substance
 use picture::eye::View
-use std::field::Field
+use std::derive::Box3
+use std::field::{Field, Live, cuboid, round_cone}
 use std::gpu::{
     Atomics, DispatchArgs, GlobalId, R16Float, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Slots,
     Texels3d, Texture, Texture3d,
@@ -534,17 +535,21 @@ pub(package) fn store_queue(most: u32, turn: u32, asks: mut Atomics<u32>, ranks:
 /// its brick's middle (`boxes`, `kinds` of them): its place in the kind's list is the kind's
 /// count, and the count one more. A job no kind's part holds is no job (its first word 0).
 @compute(64)
-pub(package) fn store_sorted(most: u32, kinds: u32, boxes: [u32], origin: vec3, fine: f32, jobs: mut Atomics<u32>, listed: mut Atomics<u32>, lists: mut Atomics<u32>, id: GlobalId) {
+pub(package) fn store_sorted(most: u32, kinds: u32, boxes: [u32], origin: vec3, fine: f32, jobs: mut Atomics<u32>, listed: mut Atomics<u32>, lists: mut Atomics<u32>, oct_mask: mut Atomics<u32>, thin_mask: mut Atomics<u32>, id: GlobalId) {
     if id.x >= most {
         return
     }
+    oct_mask.store(id.x, 0)
+    thin_mask.store(id.x, 0)
     let o = id.x * JOB_WORDS
     let w = jobs.load(o)
     if w == 0 {
         return
     }
     let key = w - 1
-    let side = fine * f32(BRICK << ((key >> 26) & 7))
+    let lv = (key >> 26) & 7
+    let tier = if lv <= 1 { 0 } else if lv <= 4 { 1 } else { 2 }
+    let side = fine * f32(BRICK << lv)
     // (A pinned job's depth carries `PIN_BIT` till it is taken: its place is the depth's own bits.)
     let c = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs.load(o + 1) & 0x7FFFFFFF)) + vec3(0.5)) * side
     var found = false
@@ -555,8 +560,12 @@ pub(package) fn store_sorted(most: u32, kinds: u32, boxes: [u32], origin: vec3, 
             let hi = vec3(bitcast_f32(boxes[b + 4]), bitcast_f32(boxes[b + 5]), bitcast_f32(boxes[b + 6]))
             if c.x >= lo.x && c.y >= lo.y && c.z >= lo.z && c.x <= hi.x && c.y <= hi.y && c.z <= hi.z {
                 found = true
-                let n = listed.add(i: k, value: 1)
-                lists.store(k * JOBS + n, id.x)
+                let tb = k * 4 + tier
+                let nt = listed.add(i: tb, value: 1)
+                lists.store(tb * JOBS + nt, id.x)
+                let sb = k * 4 + 3
+                let ns = listed.add(i: sb, value: 1)
+                lists.store(sb * JOBS + ns, id.x)
             }
         }
     }
@@ -1038,11 +1047,135 @@ fn job_of(jobs: [u32], j: u32, ax: u32, ay: u32) -> (u32, vec3, vec3u) {
     )
 }
 
-/// The distances of kind `kind`'s jobs' bricks (`lists`) from its `first` on: sample `id.x` of
-/// them (`TEX` cubed a brick), how far the kind's matter is from it (`Matter::far`), into the
-/// brick's slot.
+/// Computes the brick-level interval-pruned active-part bitmask (`m.field.live(brick_box)`) once
+/// per brick for multi-part kinds (`m.field.parts() > 1`) in its own 1-thread-per-brick kernel,
+/// keeping interval arithmetic out of `store_prep_*` and `store_far_*` so their register footprint
+/// stays minimal and GPU occupancy stays high.
 @compute(64)
-pub(package) fn store_far<M: Field<Substance>>(
+pub(package) fn store_live<M: Field<Substance>>(
+    m: Matter<M>,
+    origin: vec3,
+    fine: f32,
+    kind: u32,
+    first: u32,
+    listed: [u32],
+    lists: [u32],
+    jobs: [u32],
+    out_live: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let bucket = kind * 4 + 3
+    let r = first + id.x
+    if r >= listed[bucket] {
+        return
+    }
+    let j = lists[bucket * JOBS + r]
+    let o = j * JOB_WORDS
+    if jobs[o] == 0 {
+        return
+    }
+    let key = jobs[o] - 1
+    let k = (key >> 26) & 7
+    let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs[o + 1]))
+    let side = fine * f32(BRICK << k)
+    let brick_lo = origin + c * side
+    let lv = m.field.live(Box3 { lo: brick_lo, hi: brick_lo + vec3(side) })
+    let lo = j * 4
+    out_live.store(lo, lv.words.x)
+    out_live.store(lo + 1, lv.words.y)
+    out_live.store(lo + 2, lv.words.z)
+    out_live.store(lo + 3, lv.words.w)
+}
+
+/// Evaluates the 8 octant centers of each brick in `tier` (`8` threads/brick) to classify
+/// provably surface-free (air or interior) octants using the exact 1-Lipschitz bound on
+/// `d / steep`. Inactive octants store their center value in `oct_f` so `store_far_*` fills
+/// them in 3 FLOPs with a strictly conservative distance bound instead of evaluating the SDF.
+fn store_prep_tier<M: Field<Substance>>(
+    m: Matter<M>,
+    origin: vec3,
+    fine: f32,
+    kind: u32,
+    first: u32,
+    boxes: [u32],
+    listed: [u32],
+    lists: [u32],
+    jobs: [u32],
+    job_live: [u32],
+    oct_f: mut Atomics<u32>,
+    oct_mask: mut Atomics<u32>,
+    tier: u32,
+    min_scale: f32,
+    id: GlobalId,
+) {
+    let bucket = kind * 4 + tier
+    let r = first + id.x / 8
+    if r >= listed[bucket] {
+        return
+    }
+    let j = lists[bucket * JOBS + r]
+    let o = j * JOB_WORDS
+    if jobs[o] == 0 {
+        return
+    }
+    let oct = id.x % 8
+    let key = jobs[o] - 1
+    let k = (key >> 26) & 7
+    let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs[o + 1]))
+    let voxel = fine * f32(1 << k)
+    let side = voxel * f32(BRICK)
+    let brick_lo = origin + c * side
+    let c_oct = brick_lo + (vec3(f32(oct & 1), f32((oct >> 1) & 1), f32((oct >> 2) & 1)) * 4.0 + vec3(2.0)) * voxel
+    let f_oct = if m.field.parts() > 1 {
+        let lo = j * 4
+        let live = Live { words: vec4u(job_live[lo], job_live[lo + 1], job_live[lo + 2], job_live[lo + 3]) }
+        m.far_live_at(c_oct, live, min_scale)
+    } else {
+        m.far_at(c_oct, min_scale)
+    }
+    oct_f.store(j * 8 + oct, bitcast_u32(f_oct))
+    let shell = JOIN_RISE * bitcast_f32(boxes[kind * KIND_WORDS + 3])
+    // Octant half-diagonal `sqrt(12) * voxel = 3.464102 * voxel` plus `1.04 * voxel` guarantees
+    // every surface cell and its ±1 finite-difference stencil lie inside active octants.
+    let limit = 4.504102 * voxel + shell + 0.001
+    if abs(f_oct) <= limit {
+        let _ = oct_mask.or(j, 1 << oct)
+    }
+}
+
+@compute(64)
+pub(package) fn store_prep_fine<M: Field<Substance>>(
+    m: Matter<M>, origin: vec3, fine: f32, kind: u32, first: u32, boxes: [u32],
+    listed: [u32], lists: [u32], jobs: [u32], job_live: [u32],
+    oct_f: mut Atomics<u32>, oct_mask: mut Atomics<u32>, id: GlobalId,
+) {
+    store_prep_tier(m, origin, fine, kind, first, boxes, listed, lists, jobs, job_live, mut oct_f, mut oct_mask, 0, 0.0, id)
+}
+
+@compute(64)
+pub(package) fn store_prep_mid<M: Field<Substance>>(
+    m: Matter<M>, origin: vec3, fine: f32, kind: u32, first: u32, boxes: [u32],
+    listed: [u32], lists: [u32], jobs: [u32], job_live: [u32],
+    oct_f: mut Atomics<u32>, oct_mask: mut Atomics<u32>, id: GlobalId,
+) {
+    store_prep_tier(m, origin, fine, kind, first, boxes, listed, lists, jobs, job_live, mut oct_f, mut oct_mask, 1, 0.001, id)
+}
+
+@compute(64)
+pub(package) fn store_prep_coarse<M: Field<Substance>>(
+    m: Matter<M>, origin: vec3, fine: f32, kind: u32, first: u32, boxes: [u32],
+    listed: [u32], lists: [u32], jobs: [u32], job_live: [u32],
+    oct_f: mut Atomics<u32>, oct_mask: mut Atomics<u32>, id: GlobalId,
+) {
+    store_prep_tier(m, origin, fine, kind, first, boxes, listed, lists, jobs, job_live, mut oct_f, mut oct_mask, 2, 0.008, id)
+}
+
+/// 1-thread-per-voxel (`729` threads/brick) distance bake specialized by compile-time `tier` and
+/// `min_scale` (`0.0` fine `k <= 1`, `0.001` mid `k == 2..4`, `0.008` coarse `k >= 5`). Uses a
+/// `512 + 217` octant-coherent thread mapping so each octant's 64 strictly-interior voxels form
+/// two divergence-free warps; provably empty/solid octants skip SDF evaluation completely and write
+/// the strictly conservative 1-Lipschitz bound `f_oct - sign(f_oct) * length(p - c_oct)`.
+fn store_far_tier<M: Field<Substance>>(
     m: Matter<M>,
     origin: vec3,
     fine: f32,
@@ -1053,24 +1186,164 @@ pub(package) fn store_far<M: Field<Substance>>(
     listed: [u32],
     lists: [u32],
     jobs: [u32],
+    job_live: [u32],
+    oct_f: [u32],
+    oct_mask: [u32],
     out: mut Texels3d<R16Float>,
+    tier: u32,
+    min_scale: f32,
     id: GlobalId,
 ) {
+    let bucket = kind * 4 + tier
     let n = TEX * TEX * TEX
     let r = first + id.x / n
-    if r >= listed[kind] {
+    if r >= listed[bucket] {
         return
     }
-    let j = lists[kind * JOBS + r]
-    if jobs[j * JOB_WORDS] == 0 {
+    let j = lists[bucket * JOBS + r]
+    let o = j * JOB_WORDS
+    if jobs[o] == 0 {
         return
     }
-    let (k, c, s) = job_of(jobs, j, ax, ay)
+    let key = jobs[o] - 1
+    let slot = jobs[o + 2]
+    let k = (key >> 26) & 7
+    let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs[o + 1]))
+    let s = vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay))
+    let voxel = fine * f32(1 << k)
+    let side = voxel * f32(BRICK)
+    let brick_lo = origin + c * side
+    let mask = oct_mask[j]
     let t = id.x % n
-    let l = vec3u(t % TEX, (t / TEX) % TEX, t / (TEX * TEX))
-    let p = origin + (c * f32(BRICK) + vec3(l)) * (fine * f32(1 << k))
+    var l = vec3u(0)
+    var active = false
+    var oct_pick: u32 = 0
+    if t < 512 {
+        let oct = t >> 6
+        let u = t & 63
+        l = vec3u(
+            (u & 3) + (oct & 1) * 5,
+            ((u >> 2) & 3) + ((oct >> 1) & 1) * 5,
+            (u >> 4) + ((oct >> 2) & 1) * 5,
+        )
+        active = ((mask >> oct) & 1) != 0
+        oct_pick = oct
+    } else {
+        let u = t - 512
+        if u < 81 {
+            l = vec3u(4, u % 9, u / 9)
+        } else if u < 153 {
+            let w = u - 81
+            let lx0 = w % 8
+            l = vec3u(if lx0 >= 4 { lx0 + 1 } else { lx0 }, 4, w / 8)
+        } else {
+            let w = u - 153
+            let lx0 = w % 8
+            let ly0 = w / 8
+            l = vec3u(if lx0 >= 4 { lx0 + 1 } else { lx0 }, if ly0 >= 4 { ly0 + 1 } else { ly0 }, 4)
+        }
+        let xm: u32 = if l.x < 4 { 0x55 } else if l.x > 4 { 0xAA } else { 0xFF }
+        let ym: u32 = if l.y < 4 { 0x33 } else if l.y > 4 { 0xCC } else { 0xFF }
+        let zm: u32 = if l.z < 4 { 0x0F } else if l.z > 4 { 0xF0 } else { 0xFF }
+        active = (mask & xm & ym & zm) != 0
+        oct_pick = (if l.x >= 4 { 1 } else { 0 }) | (if l.y >= 4 { 2 } else { 0 }) | (if l.z >= 4 { 4 } else { 0 })
+    }
+    let p = brick_lo + vec3(l) * voxel
     let at = s * TEX + l
-    out.store_at(at.x, at.y, at.z, clamp(m.far(p), -60000.0, 60000.0))
+    var d: f32 = 0.0
+    if active {
+        d = if m.field.parts() > 1 {
+            let lo = j * 4
+            let live = Live { words: vec4u(job_live[lo], job_live[lo + 1], job_live[lo + 2], job_live[lo + 3]) }
+            m.far_live_at(p, live, min_scale)
+        } else {
+            m.far_at(p, min_scale)
+        }
+    } else {
+        let f_oct = bitcast_f32(oct_f[j * 8 + oct_pick])
+        let c_oct = brick_lo + (vec3(f32(oct_pick & 1), f32((oct_pick >> 1) & 1), f32((oct_pick >> 2) & 1)) * 4.0 + vec3(2.0)) * voxel
+        let dist = length(p - c_oct)
+        d = if f_oct >= 0.0 { f_oct - dist } else { f_oct + dist }
+    }
+    out.store_at(at.x, at.y, at.z, clamp(d, -60000.0, 60000.0))
+}
+
+@compute(64)
+pub(package) fn store_far_fine<M: Field<Substance>>(
+    m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
+    listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    out: mut Texels3d<R16Float>, id: GlobalId,
+) {
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 0, 0.0, id)
+}
+
+@compute(64)
+pub(package) fn store_far_mid<M: Field<Substance>>(
+    m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
+    listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    out: mut Texels3d<R16Float>, id: GlobalId,
+) {
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 1, 0.001, id)
+}
+
+@compute(64)
+pub(package) fn store_far_coarse<M: Field<Substance>>(
+    m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
+    listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    out: mut Texels3d<R16Float>, id: GlobalId,
+) {
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 2, 0.008, id)
+}
+
+/// Post-`store_parts` coarse thin-feature pass (`k >= 5`, 8 threads/brick): exits immediately
+/// unless `store_parts` marked `thin_mask` (i.e. `!any` yet the octant's sampled min/max lies
+/// within `±1.5 * voxel` of 0, so a sub-voxel thin feature could straddle 0 between corners).
+@compute(64)
+pub(package) fn store_thin<M: Field<Substance>>(
+    m: Matter<M>,
+    origin: vec3,
+    fine: f32,
+    kind: u32,
+    first: u32,
+    listed: [u32],
+    lists: [u32],
+    jobs: [u32],
+    thin_mask: [u32],
+    parts: mut Atomics<u32>,
+    tight: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let bucket = kind * 4 + 2
+    let r = first + id.x / 8
+    if r >= listed[bucket] {
+        return
+    }
+    let j = lists[bucket * JOBS + r]
+    let o = j * JOB_WORDS
+    if jobs[o] == 0 {
+        return
+    }
+    let part = id.x % 8
+    if ((thin_mask[j] >> part) & 1) == 0 {
+        return
+    }
+    let slot = jobs[o + 2]
+    let key = jobs[o] - 1
+    let k = (key >> 26) & 7
+    let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(jobs[o + 1]))
+    let side = fine * f32(BRICK << k)
+    let brick_lo = origin + c * side
+    let half_s = 0.5 * side
+    let oct_lo = brick_lo + vec3(f32(part & 1), f32((part >> 1) & 1), f32((part >> 2) & 1)) * half_s
+    let iv = m.field.interval_near(Box3 { lo: oct_lo, hi: oct_lo + vec3(half_s) })
+    if iv.lo <= 0.0 && iv.hi >= 0.0 {
+        let bits = (1 << part) | (7 << (8 + part * 3))
+        let _ = parts.or(slot, bits)
+        let half = BRICK / 2
+        let off = vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
+        let tb = off + vec3u(half)
+        tight.store(slot * 8 + part, off.x | (off.y << 4) | (off.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20))
+    }
 }
 
 /// The substances of kind `kind`'s jobs' bricks from its `first` on: sample `id.x` of them
@@ -1098,12 +1371,13 @@ pub(package) fn store_stuff<M: Field<Substance>>(
     c: mut Texels3d<Rgba16Float>,
     id: GlobalId,
 ) {
+    let bucket = kind * 4 + 3
     let n = STUFF_TEX * STUFF_TEX * STUFF_TEX
     let r = first + id.x / n
-    if r >= listed[kind] {
+    if r >= listed[bucket] {
         return
     }
-    let j = lists[kind * JOBS + r]
+    let j = lists[bucket * JOBS + r]
     let o = j * JOB_WORDS
     if jobs[o] == 0 {
         return
@@ -1146,6 +1420,7 @@ pub(package) fn store_stuff<M: Field<Substance>>(
 @compute(64)
 pub(package) fn store_parts(
     jobs: [u32],
+    oct_mask: [u32],
     most: u32,
     ax: u32,
     ay: u32,
@@ -1160,6 +1435,7 @@ pub(package) fn store_parts(
     nodes: [u32],
     parts: mut Atomics<u32>,
     tight: mut Atomics<u32>,
+    thin_mask: mut Atomics<u32>,
     id: GlobalId,
 ) {
     let j = id.x / 8
@@ -1169,6 +1445,9 @@ pub(package) fn store_parts(
     }
     let o = j * JOB_WORDS
     if jobs[o] == 0 {
+        return
+    }
+    if ((oct_mask[j] >> part) & 1) == 0 {
         return
     }
     let key = jobs[o] - 1
@@ -1187,6 +1466,8 @@ pub(package) fn store_parts(
     var a = vec3u(half)
     var b = vec3u(0)
     var oct_min: f32 = 1.0e30
+    var oct_lo_d: f32 = 1.0e30
+    var oct_hi_d: f32 = -1.0e30
     var any = false
     let can_stop = k <= 4 && shell <= 0.0 && kind < KINDS && (kind_flags[kind] & (KIND_UNIFORM | KIND_PATTERNED)) != 0
     var bad_grad = !can_stop
@@ -1206,7 +1487,12 @@ pub(package) fn store_parts(
         let r7 = atlas.load(base.x + 1, base.y + 1, base.z + 1)
         let cmin = min(min(min(r0, r1), min(r2, r3)), min(min(r4, r5), min(r6, r7)))
         let cmax = max(max(max(r0, r1), max(r2, r3)), max(max(r4, r5), max(r6, r7)))
-        if cmin <= limit && cmax >= -1.0e-5 {
+        let near_hit = cmin <= limit && cmax >= -1.0e-5
+        // Only air-side coarse cells (`cmax >= 0.0`) can harbor a thin feature missed by corners;
+        // never flag solid-interior (`cmax < -1e-5`) octants whose negative corners would cause
+        // `box_fs` to hit the coarse brick's bounding box wall.
+        let thin_cand = k >= 5 && !near_hit && cmax >= 0.0 && cmin <= limit + 0.25 * voxel
+        if near_hit || thin_cand {
             var keep = true
             if kind < KINDS {
                 let pc = brick_lo + (vec3(off + c) + vec3(0.5)) * voxel
@@ -1226,25 +1512,29 @@ pub(package) fn store_parts(
                 }
             }
             if keep {
-                any = true
-                a = min(a, c)
-                b = max(b, c + vec3u(1))
-                oct_min = min(oct_min, max(cmin - shell, 0.0))
-                if !bad_grad {
-                    let gx = ((r1 - r0) + (r3 - r2) + (r5 - r4) + (r7 - r6)) * inv_v
-                    let gy = ((r2 - r0) + (r3 - r1) + (r6 - r4) + (r7 - r5)) * inv_v
-                    let gz = ((r4 - r0) + (r5 - r1) + (r6 - r2) + (r7 - r3)) * inv_v
-                    let gl2 = gx * gx + gy * gy + gz * gz
-                    if gl2 < 0.88 || gl2 > 1.12 {
-                        bad_grad = true
-                    } else {
-                        let lc = clamp(off + c, vec3u(1), vec3u(BRICK - 1))
-                        let sc = s + lc
-                        let rc = atlas.load(sc.x, sc.y, sc.z)
-                        let ex = 0.5 * abs(atlas.load(sc.x - 1, sc.y, sc.z) - 2.0 * rc + atlas.load(sc.x + 1, sc.y, sc.z))
-                        let ey = 0.5 * abs(atlas.load(sc.x, sc.y - 1, sc.z) - 2.0 * rc + atlas.load(sc.x, sc.y + 1, sc.z))
-                        let ez = 0.5 * abs(atlas.load(sc.x, sc.y, sc.z - 1) - 2.0 * rc + atlas.load(sc.x, sc.y, sc.z + 1))
-                        e_max = max(e_max, max(ex, max(ey, ez)))
+                oct_lo_d = min(oct_lo_d, cmin)
+                oct_hi_d = max(oct_hi_d, cmax)
+                if near_hit {
+                    any = true
+                    a = min(a, c)
+                    b = max(b, c + vec3u(1))
+                    oct_min = min(oct_min, max(cmin - shell, 0.0))
+                    if !bad_grad {
+                        let gx = ((r1 - r0) + (r3 - r2) + (r5 - r4) + (r7 - r6)) * inv_v
+                        let gy = ((r2 - r0) + (r3 - r1) + (r6 - r4) + (r7 - r5)) * inv_v
+                        let gz = ((r4 - r0) + (r5 - r1) + (r6 - r2) + (r7 - r3)) * inv_v
+                        let gl2 = gx * gx + gy * gy + gz * gz
+                        if gl2 < 0.88 || gl2 > 1.12 {
+                            bad_grad = true
+                        } else {
+                            let lc = clamp(off + c, vec3u(1), vec3u(BRICK - 1))
+                            let sc = s + lc
+                            let rc = atlas.load(sc.x, sc.y, sc.z)
+                            let ex = 0.5 * abs(atlas.load(sc.x - 1, sc.y, sc.z) - 2.0 * rc + atlas.load(sc.x + 1, sc.y, sc.z))
+                            let ey = 0.5 * abs(atlas.load(sc.x, sc.y - 1, sc.z) - 2.0 * rc + atlas.load(sc.x, sc.y + 1, sc.z))
+                            let ez = 0.5 * abs(atlas.load(sc.x, sc.y, sc.z - 1) - 2.0 * rc + atlas.load(sc.x, sc.y, sc.z + 1))
+                            e_max = max(e_max, max(ex, max(ey, ez)))
+                        }
                     }
                 }
             }
@@ -1270,6 +1560,9 @@ pub(package) fn store_parts(
         let tb = off + b
         let q_min = min(u32(floor(clamp(oct_min / max(voxel, 1.0e-9), 0.0, 1.0) * 255.0)), 255)
         tight.store(slot * 8 + part, ta.x | (ta.y << 4) | (ta.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20) | (q_min << 24))
+    } else if k >= 5 && oct_lo_d <= limit + 0.25 * voxel && oct_hi_d >= 0.0 {
+        // Rare air-side sub-voxel thin-feature candidate near 0: let `store_thin` verify via interval.
+        let _ = thin_mask.or(j, 1 << part)
     }
 }
 
@@ -1330,5 +1623,28 @@ fn a_coarser_brick_and_a_later_point_are_taken_first() {
     assert(rank_of(3.0 - 2.05) > rank_of(3.0 - 2.95))
     // A point read two levels coarse before either; none past the last rank.
     assert(rank_of(1.01) > rank_of(0.99) && rank_of(100.0) == RANKS - 1)
+}
+
+@test
+fn coarse_lod_interval_flags_thin_feature_inside_thick_kind() {
+    // A 2 mm radius rod sticking out of a 4 m block: at coarse LOD (1 m octant), every coarse
+    // octant corner lies > 0.3 m from the thin rod, yet `interval_near(oct)` proves the surface
+    // crosses the octant (`lo <= 0 && hi >= 0`), preventing thin-part holes before refinement.
+    let block = cuboid(vec3(2.0, 2.0, 2.0))
+    let rod = round_cone(vec3(2.0, 0.5, 0.5), vec3(2.8, 0.5, 0.5), 0.002, 0.002)
+    let thing = block.union(rod)
+    let oct = Box3 { lo: vec3(2.1, 0.0, 0.0), hi: vec3(3.1, 1.0, 1.0) }
+    var corner_min: f32 = 1.0e30
+    for c in 0..8 {
+        let p = vec3(
+            if (c & 1) == 0 { oct.lo.x } else { oct.hi.x },
+            if (c & 2) == 0 { oct.lo.y } else { oct.hi.y },
+            if (c & 4) == 0 { oct.lo.z } else { oct.hi.z },
+        )
+        corner_min = min(corner_min, thing.distance(p))
+    }
+    assert(corner_min > 0.05, f"expected all coarse octant corners outside, got {corner_min}")
+    let iv = thing.interval_near(oct)
+    assert(iv.lo <= 0.0 && iv.hi >= 0.0, f"expected interval to straddle zero, got [{iv.lo}, {iv.hi}]")
 }
 

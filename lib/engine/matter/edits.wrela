@@ -394,18 +394,29 @@ impl WorldEdits {
                 d = if k > 1.0e-5 { smin(d, dop, k) } else { min(d, dop) }
             }
             if w > 0.001 {
-                let s_op = op.substance()
+                let y = op.meta.y
+                let z = op.meta.z
+                let mw = op.meta.w
+                let albedo = vec3(unpack_u8(y, 0), unpack_u8(y, 8), unpack_u8(y, 16))
+                let roughness = clamp(unpack_u8(y, 24), 0.02, 1.0)
+                let em_s = unpack_u8(z, 24)
+                let em_peak = em_s * em_s * 32.0
+                let emits = vec3(unpack_u8(z, 0), unpack_u8(z, 8), unpack_u8(z, 16)) * em_peak
+                let metallic = unpack_u8(mw, 0)
+                let coat = unpack_u8(mw, 8)
+                let ior = 1.0 + unpack_u8(mw, 16) * 2.0
+                let micro = unpack_u8(mw, 24)
                 let keep = 1.0 - w
                 sub = Substance {
-                    albedo: mix(sub.albedo, s_op.albedo, w),
-                    roughness: mix(sub.roughness, s_op.roughness, w),
-                    emits: mix(sub.emits, s_op.emits, w),
-                    metallic: mix(sub.metallic, s_op.metallic, w),
-                    ior: mix(sub.ior, s_op.ior, w),
+                    albedo: mix(sub.albedo, albedo, w),
+                    roughness: mix(sub.roughness, roughness, w),
+                    emits: mix(sub.emits, emits, w),
+                    metallic: mix(sub.metallic, metallic, w),
+                    ior: mix(sub.ior, ior, w),
                     transmission: sub.transmission * keep,
                     subsurface: sub.subsurface * keep,
-                    coat: mix(sub.coat, s_op.coat, w),
-                    micro: mix(sub.micro, s_op.micro, w),
+                    coat: mix(sub.coat, coat, w),
+                    micro: mix(sub.micro, micro, w),
                     bump: sub.bump * keep,
                     kelvin: sub.kelvin * keep,
                     emissivity: sub.emissivity * keep,
@@ -439,6 +450,14 @@ impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         let d0 = self.base.masked(p, live, first)
+        if self.edits.count == 0 {
+            return d0
+        }
+        self.edits.apply_distance(p, d0)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        let d0 = self.base.masked_at(p, live, first, voxel_floor)
         if self.edits.count == 0 {
             return d0
         }
@@ -580,6 +599,15 @@ impl<M: Field<Substance> + StateHash + Physical> Physical for Edited<M> {
 impl<M: Field<Substance> + StateHash> Field<Substance> for Edited<M> {
     fn channels(self, p: vec3) -> Substance {
         let sub0 = self.base.channels(p)
+        if self.edits.count == 0 {
+            return sub0
+        }
+        let d0 = self.base.distance(p)
+        self.edits.apply_channels(p, d0, sub0)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> Substance {
+        let sub0 = self.base.channels_filtered(p, width)
         if self.edits.count == 0 {
             return sub0
         }
