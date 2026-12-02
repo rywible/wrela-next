@@ -98,8 +98,8 @@ def stop_local_services():
 def main():
     ap = argparse.ArgumentParser(description="Sub-second Tier 1 inner loop")
     ap.add_argument("--pkg", default="game/scenes")
-    ap.add_argument("--scene", type=int, default=13)
-    ap.add_argument("--view", type=int, default=1)
+    ap.add_argument("--scene", type=int, default=21)
+    ap.add_argument("--view", type=int, default=0)
     ap.add_argument("--size", default="640x360")
     ap.add_argument("--frames", type=int, default=1)
     ap.add_argument("--settle", action="store_true", help="Run until store settles (up to 120 frames)")
@@ -107,6 +107,8 @@ def main():
     ap.add_argument("--timestamps", action="store_true")
     ap.add_argument("--serial", action="store_true")
     ap.add_argument("--tally", action="store_true")
+    ap.add_argument("--sim", action="store_true", help="Run 9-machine wrela-sim FPS prediction after frame")
+    ap.add_argument("--baseline", default=None, help="Baseline predictions JSON for --sim delta")
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--budget", default=None)
     ap.add_argument("--test", action="store_true", help="Run cached unit tests before GPU")
@@ -197,6 +199,9 @@ def main():
         "png_base64": bool(args.out and args.remote),
     }
 
+    log_path = os.path.expanduser("~/.wrela/dev-host.log")
+    log_offset = os.path.getsize(log_path) if (not args.remote and os.path.isfile(log_path)) else 0
+
     if args.remote:
         # Delta-upload build to Colab broker, then invoke /serve-proxy on remote warm host!
         file_hashes = {}
@@ -223,6 +228,7 @@ def main():
                 f.write(base64.b64decode(gresp["png_base64"]))
     else:
         ensure_local_host()
+        log_offset = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
         gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
 
     t_gpu_ms = (time.monotonic() - t0) * 1000.0
@@ -247,6 +253,32 @@ def main():
             print(f"  frame {sp['frame']:>4}  span {sp['span_ms']:.3f} ms")
     for line in gresp.get("logs", []):
         print(f"  wrela: {line}")
+
+    if args.sim or args.tally:
+        cost_tool = os.path.join(ROOT, "tools/cost")
+        scmd = [cost_tool, "--sim", build_dir]
+        tally_tmp = None
+        if args.tally and not args.remote and os.path.isfile(log_path):
+            with open(log_path, "rb") as lf:
+                lf.seek(log_offset)
+                chunk = lf.read().decode("utf-8", errors="replace")
+            if "tally frame " in chunk:
+                import tempfile
+                tf = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
+                tf.write(chunk)
+                tf.close()
+                tally_tmp = tf.name
+                scmd += ["--tally-log", tally_tmp]
+        if args.baseline:
+            scmd += ["--baseline", args.baseline]
+        try:
+            subprocess.run(scmd, cwd=ROOT)
+        finally:
+            if tally_tmp:
+                try:
+                    os.remove(tally_tmp)
+                except OSError:
+                    pass
     return 0
 
 

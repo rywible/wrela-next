@@ -78,41 +78,44 @@ one path. Do not add a second method to draw, or a setting that selects one.
    - Keep display sync on. Open a window only after the user says yes to that run.
 3. **Run one Rust build at a time.** The machine has 16 GB. Each cargo command uses
    `toolchain/target` and waits for other cargo commands.
-4. **Work on the M4.** It is the one machine of this project. It uses Metal. All measurements
-   and all targets are the M4's. We also have a vulkan backend. It will be tuned eventually, but for now you can ignore it so that we can go fast.
-   - **Offloading non-perf devloops to Colab (`tools/colab`):** When the M4 GPU is busy or the work
-     is not performance tuning (building on top of the engine in `game/` or `lib/kit/`, correctness
-     checks, lookdev stills/clips, or SPIR-V/Vulkan validation), run a fast Vulkan devloop on a
-     persistent Colab GPU VM instead of queueing on the M4:
-     - `tools/colab up [--gpu T4|L4|A100] [--high-mem]` — starts one isolated session per worktree,
-       sets up headless NVIDIA Vulkan, syncs the tree, and builds `wrela` + `wrela-host` (pass
-       `--high-mem` or `--gpu L4` for more vCPUs and faster remote builds).
-     - `tools/colab test [pkg ...]` — syncs local edits and runs `tools/layers` + `wrela test`.
-     - `tools/colab shot --scene N --view V --frame F --size WxH -o out.png [--local-build] [--validate]`
-       — builds, renders on the Colab GPU, and pulls `out.png` back locally (`--local-build`
-       cross-compiles `--target vulkan` on the local CPU for quick edit-to-picture turnaround
-       without touching the M4 GPU).
-     - `tools/colab judge [--only layers,tests,audit,kinds,still,light,upscale]` and
-       `tools/colab run -- <cmd...>` — run correctness checks or arbitrary tools (`tools/lookdev`,
-       `cargo test`, etc.) on the warm VM; pull files back with `tools/colab pull <remote> [local]`.
-     - Always run `tools/colab down` when done (check `tools/colab status`) so idle VMs do not burn
-       compute units. M4 timing marks (`tools/gate.json`) and final `tools/gate` sign-off for
-       engine rendering changes still run on the M4.
-5. **Pass `tools/gate` before you call a change to how the engine draws done.** It holds these
-   to `tools/gate.json`: the layers, the tests, the hole audit of the marcher, the judge of
-   samples against the field, and the tour (its span, its late detail and the store's memory).
-   - You can commit and push work in progress before the gate passes. Do not merge it to `main`.
-   - Use `tools/gate --fast` (~60 s: layers, engine unit tests, cached `lights` reference check,
-     settled `samples` judge, and `SCENE 11` 256-creature Retina span) or `--only` / `--quick`
-     while you iterate.
-   - Run default `tools/gate` (reusing hash-matched cached light references in `~/.wrela/light-ref/`)
-     before calling a change done. Add `--full` for a change to the marcher's hole/outline
-     correctness or to the passes of the eye, and `--uncached-light` to force fresh reference
-     path-tracing.
-   - A mark changes only with `--update`, in the commit of the change that moves it. Say why in
-     the message.
-   - Put the results of the gate in the message of the commit that completes the change.
-   - A phase of a plan is done only when the work is in its target.
+4. **Use Colab L4 as the primary daily GPU machine (`tools/colab` + `tools/dev` + `tools/cost`).**
+   Colab L4 (with automatic `L4 -> T4:high-mem -> T4` fallback) runs daily inner loops, lookdev
+   stills/clips, Vulkan validation, and concurrent agent swarms without queueing on the local M4:
+   - **Swarm broker (`tools/colab broker`):** Start one shared broker (`tools/colab broker start`
+     `--gpu L4,T4:high-mem,T4 --workers 1`) so 10–50 concurrent agents can share one Colab GPU
+     over a single SSH tunnel with content-addressed delta blob uploads and zero HTTP 429 collisions.
+     Linux `wrela` and `wrela-host` binaries are cached locally in `~/.wrela/colab/bin-cache/<sha>/`.
+   - **Sub-second inner loop (`tools/dev` / `tools/colab dev`):** Runs incremental `wrela daemon build`,
+     dirty-only shader validation, and 1-frame hot-swap on the warm `wrela-host --serve` server
+     (defaulting to the all-features canary `SCENE 21` with persistent store snapshots). Pass
+     `--remote` (or use `tools/colab dev`) to route to the Colab L4 broker, `--sim` / `--tally` to
+     predict multi-machine FPS, and `--stop` when finished locally.
+   - **Machine-independent cost & FPS simulation (`tools/cost`):** Run `tools/cost --diff` for
+     zero-GPU bit-exact static cost diffs, `tools/cost --sim <build-dir> [--tally-log <log>]` to
+     predict FPS, hardware bottlenecks, and TBDR tile spills across all 9 machine profiles
+     (`tools/machines/`), and `tools/cost --calibrate` for multi-GPU leave-one-out calibration.
+   - **Session commands:** `tools/colab up`, `tools/colab test`, `tools/colab shot`, `tools/colab judge`,
+     `tools/colab run -- <cmd...>`, `tools/colab pull`, `tools/colab swarm-test --clients N`.
+   - **Always shut down Colab when done:** Run `tools/colab broker stop` and `tools/colab down`
+     (verify with `tools/colab status`) so idle VMs do not burn compute units.
+   - **Keep the M4 as the calibration and sign-off machine:** Metal backend changes, macOS window
+     checks, `tools/cost --calibrate` ground-truth runs, M4 timing marks (`tools/gate.json`), and
+     final pre-merge `tools/gate` sign-off run on the M4.
+5. **Pass the tiered checks before calling a change done.**
+   - **Tier 0 (build & test, zero GPU, `< 0.5 s`):** `tools/layers`, `wrela test` (including the
+     256-ray CPU micro-judge `lib/engine/judge/micro.wrela`), `E0715` NaN/Inf interval checks, and
+     `tools/cost --diff` / `--budget`.
+   - **Tier 1 (sub-second warm loop, `< 1 s`):** `tools/colab dev` (or `tools/dev` on M4) on
+     `SCENE 21` (`CANARY`) + `tools/cost --sim` across all 9 machine profiles.
+   - **Tier 2 (`tools/gate` on M4 for engine rendering sign-off):** Holds the layers, tests, hole
+     audit, samples judge, light judge, and tour to `tools/gate.json`.
+     - You can commit and push work in progress before the gate passes. Do not merge it to `main`.
+     - Use `tools/gate --fast` (~60 s) or `--only` / `--quick` while iterating; run default
+       `tools/gate` before calling an engine rendering change done (`--full` for marcher/eye
+       changes, `--uncached-light` for fresh reference path-tracing).
+     - A mark changes only with `--update`, in the commit of the change that moves it. Say why in
+       the message. Put the results of the gate in the message of the commit that completes the change.
+     - A phase of a plan is done only when the work is in its target.
 6. **Commit and push freely to `origin` (`github.com/rywible/wrela-next`). Do not open pull
    requests.** A commit message is one sentence that says what is now true, with no period at
    the end.
