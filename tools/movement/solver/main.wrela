@@ -36,8 +36,9 @@ use clips::clips::{load, pose_bytes, read_all, write_all}
 use engine::body::body::Pose
 use engine::body::joint::Kind
 use engine::body::motion::{
-    GOAL, Reach, Wish, alive, alive_state, between, goal, heading, looking, on_floor, reaching,
-    solved, state, step, wrapped, yaw,
+    GOAL, Reach, Wish, alive, alive_state, apply_impulse, between, conform_ground, foot_lock,
+    goal, heading, looking, on_floor, reaching, recoil_state, solved, state, step, step_recoil,
+    wrapped, yaw,
 }
 use engine::learned::net
 use std::collections::Vec
@@ -451,13 +452,15 @@ fn time_ticks<const S: u32, const D: u32, const P: u32>(def: Def<S, D, P>, net_n
     0
 }
 
-const SHOWCASE_TESTS: [Text; 6] = [
+const SHOWCASE_TESTS: [Text; 8] = [
     "idle_breath",
     "athletic_walk",
     "athletic_sprint",
     "banked_cut",
     "burst_stop",
     "combat_strafe",
+    "cast_recoil_run",
+    "slope_stride",
 ]
 
 fn showcase_asked(test: u32, t: f32) -> vec3 {
@@ -478,7 +481,13 @@ fn showcase_asked(test: u32, t: f32) -> vec3 {
         let spd = if t < 0.8 { 0.0 } else if t < 3.4 { 2.40 } else { 0.0 }
         return vec3(spd, 0.0, 0.0)
     }
-    vec3(0.0, 0.85, 0.0)
+    if test == 5 {
+        return vec3(0.0, 0.85, 0.0)
+    }
+    if test == 6 {
+        return vec3(1.80, 0.0, 0.0)
+    }
+    vec3(1.35, 0.0, 0.0)
 }
 
 fn showcase<const S: u32, const D: u32, const P: u32>(
@@ -504,8 +513,11 @@ fn showcase<const S: u32, const D: u32, const P: u32>(
     let h0 = heading(rest, clip[1].root.q)
     let ticks = u32(6.0 * rate)
     let dt = 1.0 / rate
+    let lock = foot_lock::<S, D, P>(def.body, def.parts)
+    let palm = vec3(0.0, 0.5 * def.body.segments[def.hand_right].tip.y, 0.0)
+    let gentle_hill = |_x: f32, z: f32| 0.30 * sin(0.45 * z)
     var failed = 0
-    for k in 0..6 {
+    for k in 0..8 {
         var poses: Vec<Pose<D>> = Vec::new()
         var sim_poses: Vec<Pose<D>> = Vec::new()
         var vel: Vec<u8> = Vec::new()
@@ -514,6 +526,13 @@ fn showcase<const S: u32, const D: u32, const P: u32>(
         sim_poses.push(clip[0])
         sim_poses.push(clip[1])
         var life = alive_state()
+        var recoil = recoil_state()
+        var cast_reach = Reach {
+            segment: def.hand_right,
+            point: palm,
+            at: vec3(0.0),
+            tick: u32(2.2 * rate),
+        }
         for t in 1..ticks {
             let now = sim_poses[t]
             let a = showcase_asked(k, f32(t) / rate)
@@ -523,31 +542,82 @@ fn showcase<const S: u32, const D: u32, const P: u32>(
             let own = yaw(-h).rotate(world)
             let turn = h0 + later.z - h
             let wish = Wish { goal: [own.x, own.z, sin(turn), cos(turn)], speed: true, heading: true }
-            let sim_next = on_floor(
+            var sim_next = on_floor(
                 def.body,
                 def.parts,
                 solved(def.body, it, sim_poses[t - 1], now, rate, 1, wish, seed, t),
                 0.0,
             )
+            let tick = t + 1
+            if k == 6 {
+                // Cast reach at t = 1.4..2.2 s, followed by exact sand_bolt (-18.7 N*s) recoil at 2.2 s
+                // and heavy stone_shard (-29.1 N*s) recoil at 4.0 s while striding at 1.8 m/s.
+                if tick == u32(1.4 * rate) {
+                    let ahead = yaw(h).rotate(vec3(-0.22, 0.0, 0.50 + 1.80 * 0.8))
+                    cast_reach.at = vec3(sim_next.root.t.x + ahead.x, 1.25, sim_next.root.t.z + ahead.z)
+                }
+                if tick >= u32(1.4 * rate) && tick <= cast_reach.tick {
+                    sim_next = looking(def.body, sim_next, def.head, cast_reach.at, 0.16)
+                    sim_next = reaching(def.body, sim_next, cast_reach, tick)
+                }
+                if tick == cast_reach.tick {
+                    let fwd = yaw(h).rotate(vec3(0.0, 0.0, 1.0))
+                    let lever = yaw(h).rotate(vec3(-0.28, 0.25, 0.45))
+                    apply_impulse(
+                        st: mut recoil,
+                        body_heading: h,
+                        impulse_world: -18.71 * fwd,
+                        lever_world: lever,
+                        mass_kg: 72.72,
+                    )
+                }
+                if tick == u32(4.0 * rate) {
+                    let fwd = yaw(h).rotate(vec3(0.0, 0.0, 1.0))
+                    let lever = yaw(h).rotate(vec3(-0.28, 0.25, 0.45))
+                    apply_impulse(
+                        st: mut recoil,
+                        body_heading: h,
+                        impulse_world: -29.14 * fwd,
+                        lever_world: lever,
+                        mass_kg: 72.72,
+                    )
+                }
+            }
             let spd_now = length(vec2(sim_next.root.t.x - now.root.t.x, sim_next.root.t.z - now.root.t.z)) / dt
             let yaw_now = wrapped(heading(rest, sim_next.root.q) - h) / dt
-            let next = on_floor(
+            var next = alive(
                 def.body,
-                def.parts,
-                alive(
-                    def.body,
-                    sim_next,
-                    wish,
-                    head_seg: def.head,
-                    chest_seg: def.upper_chest,
-                    speed: spd_now,
-                    yaw_rate: yaw_now,
-                    time_s: f32(t + 1) / rate,
-                    dt: dt,
-                    st: mut life,
-                ),
-                0.0,
+                sim_next,
+                wish,
+                head_seg: def.head,
+                chest_seg: def.upper_chest,
+                speed: spd_now,
+                yaw_rate: yaw_now,
+                time_s: f32(t + 1) / rate,
+                dt: dt,
+                st: mut life,
             )
+            if k == 6 {
+                next = step_recoil(
+                    def.body,
+                    next,
+                    chest_seg: def.upper_chest,
+                    head_seg: def.head,
+                    dt: dt,
+                    st: mut recoil,
+                )
+            }
+            if k == 7 {
+                next = conform_ground(
+                    def.body,
+                    next,
+                    lock,
+                    chest_seg: def.upper_chest,
+                    ground_y: gentle_hill,
+                )
+            } else {
+                next = on_floor(def.body, def.parts, next, 0.0)
+            }
             sim_poses.push(sim_next)
             poses.push(next)
         }
@@ -563,7 +633,7 @@ fn showcase<const S: u32, const D: u32, const P: u32>(
             failed += 1
         }
     }
-    print(f"solver: 6 athletic showcase tests, {failed} failed")
+    print(f"solver: 8 athletic showcase tests, {failed} failed")
     if failed > 0 { 1 } else { 0 }
 }
 
