@@ -72,6 +72,7 @@ use rules::gaits::walk
 use rules::rig::rig
 use std::collections::Vec
 use std::field::{Field, Placement, Sphere, Surface, Translate, With, cuboid, sphere}
+use rules::locomotion::human_run
 use std::io::print
 use std::quat::Quat
 use std::transform::translate
@@ -85,7 +86,7 @@ use world::chair::chair
 use world::citadel::{citadel, marble_column}
 use world::creature::{Creature, creature, creature_body, limbs, limbs_placed, wand, wand_placed}
 use world::grimoire::grimoire
-use world::human::{human_body, human_gait, reach_pose, squat_pose, stride_pose, turnaround_pose}
+use world::human::{human_body, reach_pose, squat_pose, stride_pose, turnaround_pose}
 use world::parry::{bolt, glass_branch}
 use world::shelf::shelf
 use world::skeleton::on_rig
@@ -792,14 +793,14 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let s_sky = studio_sky(vec3(0.62, 0.64, 0.46))
         let s_look = photo(EXPOSURE * 0.96)
         if VIEW == 13 {
-            // 16-frame biomechanical run contact sheet: frames 0..7 = 8 phases from right side
-            // profile, frames 8..15 = same 8 phases from front 3/4 (4.6 m/s athletic run).
+            // 16-frame ACCAD mocap + pure-IK run contact sheet: frames 0..7 = 8 phases from right
+            // side profile, frames 8..15 = same 8 phases from front 3/4 (3.8 m/s athletic run).
             let fi = (p.frames + 15) % 16
             let ph_idx = fi % 8
-            let st = mind_athletic_run(4.6)
-            let gf0 = human_gait(0.0, st, treadmill: true)
+            let st = mind_athletic_run(3.8)
+            let gf0 = human_run(0.0, st, treadmill: true)
             let sim_t = (f32(ph_idx) / 8.0) * gf0.slip.stride_period
-            let gf = human_gait(sim_t, st, treadmill: true)
+            let gf = human_run(sim_t, st, treadmill: true)
             let tile_z = -((gf.travel_z * 2.0 - floor(gf.travel_z * 2.0)) * 0.5)
             let floor = one(studio_floor().translate(vec3(0.0, 0.0, tile_z)))
             let world = floor.and(human_body(gf.pose, Quat::identity(), vec3(0.0)))
@@ -811,11 +812,11 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             p.sight.draw_fields(world, s_sky, s_look, eye, width, height)
             drawn = true
         } else if VIEW == 14 {
-            // 60 fps continuous athletic run loop (4.6 m/s) with floor tiles locked to exact
-            // travel_z (zero visual foot slip!) and smooth camera orbit from side -> 3/4 -> rear.
-            let st = mind_athletic_run(4.6)
+            // 60 fps continuous ACCAD mocap + pure-IK run loop (3.8 m/s) with floor tiles locked to
+            // exact travel_z (zero visual foot slip!) and smooth camera orbit side -> 3/4 -> rear.
+            let st = mind_athletic_run(3.8)
             let sim_t = f32(p.frames - 1) / 60.0
-            let gf = human_gait(sim_t, st, treadmill: true)
+            let gf = human_run(sim_t, st, treadmill: true)
             let tile_z = -((gf.travel_z * 2.0 - floor(gf.travel_z * 2.0)) * 0.5)
             let floor = one(studio_floor().translate(vec3(0.0, 0.0, tile_z)))
             let world = floor.and(human_body(gf.pose, Quat::identity(), vec3(0.0)))
@@ -831,25 +832,25 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             drawn = true
         } else if VIEW == 15 {
             // 4-state psychology & fatigue comparison (16 frames: 4 states x 4 key stride phases):
-            // 0 = Confident Sprint (5.8 m/s), 1 = Guarded Rush (4.2 m/s),
-            // 2 = Exhausted Run (3.8 m/s),    3 = Relaxed Jog (3.2 m/s).
+            // 0 = Confident Sprint (5.2 m/s), 1 = Guarded Rush (4.0 m/s),
+            // 2 = Exhausted Run (3.2 m/s),    3 = Relaxed Jog (2.8 m/s).
             let fi = (p.frames + 15) % 16
             let st_idx = fi / 4
             let ph_idx = fi % 4
             let st = if st_idx == 0 {
-                mind_confident_sprint(5.8)
+                mind_confident_sprint(5.2)
             } else if st_idx == 1 {
-                mind_guarded_rush(4.2)
+                mind_guarded_rush(4.0)
             } else if st_idx == 2 {
-                mind_exhausted_run(3.8)
+                mind_exhausted_run(3.2)
             } else {
-                mind_relaxed_jog(3.2)
+                mind_relaxed_jog(2.8)
             }
-            let gf0 = human_gait(0.0, st, treadmill: true)
-            // Sample touch-down (0.02), mid-stance (0.16), toe-off (0.34), flight apex (0.44).
-            let phs = [0.02, 0.16, 0.34, 0.44]
+            let gf0 = human_run(0.0, st, treadmill: true)
+            // Sample touch-down (0.01), mid-stance (0.12), toe-off (0.24), flight apex (0.37).
+            let phs = [0.01, 0.12, 0.24, 0.37]
             let sim_t = phs[ph_idx] * gf0.slip.stride_period
-            let gf = human_gait(sim_t, st, treadmill: true)
+            let gf = human_run(sim_t, st, treadmill: true)
             let tile_z = -((gf.travel_z * 2.0 - floor(gf.travel_z * 2.0)) * 0.5)
             let floor = one(studio_floor().translate(vec3(0.0, 0.0, tile_z)))
             let world = floor.and(human_body(gf.pose, Quat::identity(), vec3(0.0)))
@@ -857,14 +858,41 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             p.sight.draw_fields(world, s_sky, s_look, eye, width, height)
             drawn = true
         } else if VIEW == 16 {
-            // Behind-the-shoulder MMO gameplay camera (60 fps athletic run).
-            let st = mind_athletic_run(4.6)
+            // Behind-the-shoulder MMO gameplay camera (60 fps ACCAD mocap + pure-IK run).
+            let st = mind_athletic_run(3.8)
             let sim_t = f32(p.frames - 1) / 60.0
-            let gf = human_gait(sim_t, st, treadmill: true)
+            let gf = human_run(sim_t, st, treadmill: true)
             let tile_z = -((gf.travel_z * 2.0 - floor(gf.travel_z * 2.0)) * 0.5)
             let floor = one(studio_floor().translate(vec3(0.0, 0.0, tile_z)))
             let world = floor.and(human_body(gf.pose, Quat::identity(), vec3(0.0)))
             let eye = Eye { at: vec3(-0.72, 1.46, -2.25), toward: vec3(0.08, 1.08, 2.20), wide: 0.68 }
+            p.sight.draw_fields(world, s_sky, s_look, eye, width, height)
+            drawn = true
+        } else if VIEW == 17 {
+            // 8-frame glute & hip articulation closeup sheet (rear-3/4 + side across 4 poses:
+            // standing, mid-run high knee, run push-off, and 106 deg deep squat).
+            let fi = (p.frames + 7) % 8
+            let p_idx = fi % 4
+            let st = mind_athletic_run(3.8)
+            let gf0 = human_run(0.0, st, treadmill: true)
+            let pose = if p_idx == 0 {
+                turnaround_pose()
+            } else if p_idx == 1 {
+                human_run(0.22 * gf0.slip.stride_period, st, treadmill: true).pose
+            } else if p_idx == 2 {
+                human_run(0.72 * gf0.slip.stride_period, st, treadmill: true).pose
+            } else {
+                squat_pose()
+            }
+            let world = one(studio_floor()).and(human_body(pose, Quat::identity(), vec3(0.0)))
+            let y_tgt = if p_idx == 3 { 0.62 } else { 0.86 }
+            let eye = if fi < 4 {
+                // Rear-3/4 close-up on glutes & hamstrings
+                Eye { at: vec3(-1.35, y_tgt + 0.06, -1.55), toward: vec3(0.0, y_tgt, -0.04), wide: 0.50 }
+            } else {
+                // Side close-up on hip/glute silhouette
+                Eye { at: vec3(-1.95, y_tgt + 0.04, -0.08), toward: vec3(0.0, y_tgt, -0.02), wide: 0.50 }
+            }
             p.sight.draw_fields(world, s_sky, s_look, eye, width, height)
             drawn = true
         } else if VIEW == 12 {

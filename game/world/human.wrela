@@ -13,18 +13,14 @@ use engine::matter::substance::Substance
 use engine::matter::verify::verify_field_soundness
 use engine::matter::world::{Joined, joined}
 use kit::materials::FLESH
-use kit::motion::biomech::{
-    BodyMass, MindBody, SegMass, body_mass, massless, mind_athletic_run, mind_confident_sprint,
-    mind_exhausted_run, mind_guarded_rush, mind_relaxed_jog,
-}
+use kit::motion::biomech::{BodyMass, SegMass, body_mass, massless}
 use kit::motion::body::{Body, Pose, Segment, body}
-use kit::motion::gait::{BipedSpec, GaitAudit, GaitFrame, audit_biped_gait, biped_step}
-use kit::motion::joint::{Frame, Joint, Kind, NONE}
+use kit::motion::gait::BipedSpec
+use kit::motion::joint::{Frame, Joint, Kind, NONE, turn_of_vector, vector_of_turn}
 use kit::shapes::made::{Dressed, dressed}
 use kit::shapes::sculpt::{LayeredSculpt, Sculpt, layered, sculpt}
 use kit::substances::clay::{Clay, clay}
 use std::field::{Of, Placement}
-use std::io::print
 use std::math::PI
 use std::quat::Quat
 
@@ -36,7 +32,7 @@ pub const JOIN: f32 = 0.020
 /// Number of articulated segments in the skeleton, pose DOFs, and sculpted anatomical body parts.
 pub const SEGMENTS: u32 = 55
 pub const FREEDOM: u32 = 112
-pub const PARTS: u32 = 17
+pub const PARTS: u32 = 19
 pub const PART_CAP: u32 = 20
 pub const DETAIL_CAP: u32 = 18
 
@@ -347,14 +343,6 @@ fn sculpt_pelvis() -> ClayLayer {
             bow: vec3(0.003, 0.0, -0.004),
             k: 0.026,
         )
-        // Classical athletic gluteus maximus (compact laterally, full posteriorly z_back≈-0.146).
-        .add_mass_pair(
-            vec3(0.062, 0.892, -0.074),
-            vec3(0.072, 0.096, 0.072),
-            v: vec3(-0.06, 0.99, -0.08),
-            taper: -0.10,
-            k: 0.024,
-        )
         // Crisp diagonal iliac-crest / inguinal ridge sculpting the classical V-shape lower abs.
         .add_stroke_pair(
             vec3(0.122, 0.978, 0.044),
@@ -367,30 +355,47 @@ fn sculpt_pelvis() -> ClayLayer {
             bow: vec3(0.0, -0.002, 0.009),
             k: 0.024,
         )
-        // Natural gluteal cleft.
+        // Upper sacral/gluteal cleft contour anchoring the twin flexing glute muscle bridges.
         .carve_stroke(
-            vec3(0.0, 0.810, -0.140),
-            vec3(0.0, 0.948, -0.130),
-            r_a: 0.011,
-            r_m: 0.013,
-            r_b: 0.010,
+            vec3(0.0, 0.850, -0.128),
+            vec3(0.0, 0.952, -0.128),
+            r_a: 0.010,
+            r_m: 0.012,
+            r_b: 0.009,
             t_peak: 0.45,
             aspect: vec2(1.0, 1.25),
             k: 0.016,
-        )
-        // Soft natural subgluteal curve wrapping gently upward toward outer hip.
-        .carve_stroke_pair(
-            vec3(0.032, 0.798, -0.118),
-            vec3(0.104, 0.818, -0.110),
-            r_a: 0.005,
-            r_m: 0.006,
-            r_b: 0.004,
-            k: 0.020,
         )
     let detail = sculpt::<DETAIL_CAP>()
         // Delicate sacral dimples at lower back above the gluteal cleft.
         .carve_mass_pair(vec3(0.042, 0.968, -0.136), vec3(0.009, 0.011, 0.009), k: 0.014)
     layered(base, detail)
+}
+
+/// 17: Left gluteus maximus dual-bone flexing muscle bridge (`GLUTE_L`, mirrored for `GLUTE_R`):
+/// rides a hip-pivoted half-angle slerp frame between `PELVIS` and `THIGH_LEFT` so the buttocks
+/// stretch organically forward during high-knee flexion & deep squats and contract/round firmly
+/// during sprint push-off (zero rigid action-figure butt shelf!).
+fn sculpt_glute_left() -> ClayLayer {
+    let base = sculpt::<PART_CAP>()
+        // Classical athletic gluteus maximus (compact medially so twin cheeks form a natural cleft).
+        .add_mass(
+            vec3(0.066, 0.892, -0.074),
+            vec3(0.066, 0.094, 0.071),
+            v: vec3(-0.06, 0.99, -0.08),
+            taper: -0.10,
+            k: 0.0,
+        )
+        // Soft subgluteal contour tucked cleanly under the gluteus maximus fold.
+        .carve_stroke(
+            vec3(0.030, 0.794, -0.118),
+            vec3(0.106, 0.816, -0.110),
+            r_a: 0.005,
+            r_m: 0.006,
+            r_b: 0.004,
+            k: 0.020,
+        )
+    layered(base, sculpt::<DETAIL_CAP>())
 }
 
 /// 1: Waist / abdomen: natural forward lumbar lordosis (z_back≈-0.104, z_front≈+0.132), sweeping
@@ -1658,7 +1663,8 @@ fn sculpt_foot_left() -> ClayLayer {
     layered(base, detail)
 }
 
-/// Which skeletal segment drives each of the 17 anatomical body parts.
+/// Which primary skeletal segment drives each of the 19 anatomical body parts (parts 17 & 18
+/// are dual-bone glute muscle bridges spanning `PELVIS` <-> `THIGH_LEFT`/`THIGH_RIGHT`).
 pub const PART_BONE: [u32; PARTS] = [
     PELVIS,
     LUMBAR_HIGH,
@@ -1677,12 +1683,14 @@ pub const PART_BONE: [u32; PARTS] = [
     SHANK_RIGHT,
     FOOT_LEFT,
     FOOT_RIGHT,
+    THIGH_LEFT,
+    THIGH_RIGHT,
 ]
 
 /// One sculpted clay anatomical segment, dressed in warm studio clay and weighted as soft tissue.
 pub type HumanClay = Of<Dressed<LayeredSculpt<PART_CAP, DETAIL_CAP>, Clay>>
 
-/// The complete 17-part articulated living-clay human as a `World` (`Joined`).
+/// The complete 19-part articulated living-clay human as a `World` (`Joined`).
 pub type HumanBody = Joined<HumanClay, PARTS>
 
 fn dress_part(s: ClayLayer, seed: f32) -> HumanClay {
@@ -1707,8 +1715,10 @@ const CLAY_SHANK_L: HumanClay = dress_part(sculpt_shank_left(), 13.0)
 const CLAY_SHANK_R: HumanClay = dress_part(sculpt_shank_left().mirrored_x(), 14.0)
 const CLAY_FOOT_L: HumanClay = dress_part(sculpt_foot_left(), 15.0)
 const CLAY_FOOT_R: HumanClay = dress_part(sculpt_foot_left().mirrored_x(), 16.0)
+const CLAY_GLUTE_L: HumanClay = dress_part(sculpt_glute_left(), 17.0)
+const CLAY_GLUTE_R: HumanClay = dress_part(sculpt_glute_left().mirrored_x(), 18.0)
 
-/// All 17 anatomical clay parts built once at compile time (left limbs mirrored to right).
+/// All 19 anatomical clay parts built once at compile time (left limbs & glute mirrored to right).
 pub fn human_parts() -> [HumanClay; PARTS] {
     [
         CLAY_PELVIS,
@@ -1728,21 +1738,58 @@ pub fn human_parts() -> [HumanClay; PARTS] {
         CLAY_SHANK_R,
         CLAY_FOOT_L,
         CLAY_FOOT_R,
+        CLAY_GLUTE_L,
+        CLAY_GLUTE_R,
     ]
 }
 
 const REST_PARTS: [HumanClay; PARTS] = human_parts()
 
-/// Rigid delta placement moving rest-space part `i` onto bone `PART_BONE[i]` in `pose`, then
-/// turned by `turn` and moved by `at`.
+/// Dual-bone hip-pivoted bridge frame for a flexing gluteus maximus (`GLUTE_L` / `GLUTE_R`):
+/// blends `weight` of the thigh's relative rotation around the hip socket plus subtle anatomical
+/// stretch on forward flexion and contraction lift on backward extension.
+fn glute_bridge_delta(
+    pelvis_delta: Frame,
+    thigh_delta: Frame,
+    hip_rest: vec3,
+    hip_flex: f32,
+) -> Frame {
+    let q_rel = pelvis_delta.q.inverse().mul(thigh_delta.q)
+    // Smaller rotation share on forward flexion (30%) so posterior glute tissue stretches forward
+    // and upward along the flexing femur instead of swinging below the hip in deep squats; higher
+    // share (46%) on backward extension so the glute contracts and lifts cleanly on push-off!
+    let rot_w = if hip_flex >= 0.0 { 0.30 } else { 0.46 }
+    let q_half = turn_of_vector(vector_of_turn(q_rel) * rot_w)
+    let q_g = pelvis_delta.q.mul(q_half)
+    let hip_w = pelvis_delta.apply(hip_rest)
+    let flex_n = clamp(hip_flex / 1.5, 0.0, 1.30)
+    let ext_pos = max(-hip_flex, 0.0)
+    let shift_local = vec3(
+        0.0,
+        0.024 * flex_n + 0.008 * ext_pos,
+        0.028 * flex_n - 0.004 * ext_pos,
+    )
+    let t_g = hip_w - q_g.rotate(hip_rest) + pelvis_delta.q.rotate(shift_local)
+    Frame { q: q_g, t: t_g }
+}
+
+/// Rigid delta placement moving rest-space part `i` onto bone `PART_BONE[i]` in `pose` (with
+/// dual-bone hip-pivoted glute bridges for parts 17 & 18), then turned by `turn` and moved by `at`.
 pub fn human_placements(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> [Placement; PARTS] {
     let places = HUMAN_RIG.places(pose)
+    let dp = places[PELVIS].then(REST_FRAMES[PELVIS].inverse())
     var out = [Placement::identity(); PARTS]
-    for i in 0..PARTS {
+    for i in 0..17 {
         let b = PART_BONE[i]
         let delta = places[b].then(REST_FRAMES[b].inverse())
         out[i] = Placement { turn: turn.mul(delta.q), at: turn.rotate(delta.t) + at }
     }
+    let dt_l = places[THIGH_LEFT].then(REST_FRAMES[THIGH_LEFT].inverse())
+    let dt_r = places[THIGH_RIGHT].then(REST_FRAMES[THIGH_RIGHT].inverse())
+    let dg_l = glute_bridge_delta(dp, dt_l, HIP, HUMAN_RIG.numbers(pose, THIGH_LEFT).x)
+    let dg_r = glute_bridge_delta(dp, dt_r, vec3(-HIP.x, HIP.y, HIP.z), HUMAN_RIG.numbers(pose, THIGH_RIGHT).x)
+    out[17] = Placement { turn: turn.mul(dg_l.q), at: turn.rotate(dg_l.t) + at }
+    out[18] = Placement { turn: turn.mul(dg_r.q), at: turn.rotate(dg_r.t) + at }
     out
 }
 
@@ -1925,53 +1972,9 @@ pub fn human_biped_spec() -> BipedSpec {
     }
 }
 
-const HUMAN_RIG: Body<SEGMENTS> = human_rig()
-const HUMAN_MASS: BodyMass<SEGMENTS> = human_mass()
-const HUMAN_BIPED: BipedSpec = human_biped_spec()
-
-/// Evaluates the biomechanical pure-IK human locomotion solver at time `t` (s) under physical &
-/// psychological state `state` (`treadmill: true` keeps pelvis centered at `z = 0` for studio review).
-pub fn human_gait(t: f32, state: MindBody, treadmill: bool = false) -> GaitFrame<FREEDOM> {
-    biped_step(HUMAN_RIG, HUMAN_MASS, HUMAN_BIPED, t, state, treadmill: treadmill)
-}
-
-@test
-fn human_biomechanical_run_passes_gait_judge() {
-    let rig = human_rig()
-    let bm = human_mass()
-    let spec = human_biped_spec()
-    let run = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_athletic_run(4.6), samples: 60)
-    let sprint = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_confident_sprint(5.8), samples: 60)
-    let guarded = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_guarded_rush(4.2), samples: 60)
-    let tired = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_exhausted_run(3.8), samples: 60)
-    let walk = audit_biped_gait::<SEGMENTS, FREEDOM>(rig, bm, spec, mind_relaxed_jog(1.4), samples: 60)
-    // Print quantitative biomechanical scorecard for every run state.
-    print(f"RUN 4.6m/s: slip={run.max_foot_slip_mm}mm pen={run.max_floor_penetration_mm}mm flight={run.flight_ratio} bounce={run.pelvis_excursion_mm}mm swKnee={run.peak_swing_knee_deg}deg stKnee={run.min_stance_knee_deg}deg headYaw={run.head_yaw_jitter_deg}deg momRes={run.yaw_momentum_residual} rng={run.worst_range_rad}")
-    print(f"SPRINT 5.8: slip={sprint.max_foot_slip_mm}mm pen={sprint.max_floor_penetration_mm}mm flight={sprint.flight_ratio} bounce={sprint.pelvis_excursion_mm}mm swKnee={sprint.peak_swing_knee_deg}deg stKnee={sprint.min_stance_knee_deg}deg headYaw={sprint.head_yaw_jitter_deg}deg momRes={sprint.yaw_momentum_residual}")
-    print(f"GUARD 4.2 : slip={guarded.max_foot_slip_mm}mm pen={guarded.max_floor_penetration_mm}mm flight={guarded.flight_ratio} bounce={guarded.pelvis_excursion_mm}mm swKnee={guarded.peak_swing_knee_deg}deg stKnee={guarded.min_stance_knee_deg}deg headYaw={guarded.head_yaw_jitter_deg}deg momRes={guarded.yaw_momentum_residual}")
-    print(f"TIRED 3.8 : slip={tired.max_foot_slip_mm}mm pen={tired.max_floor_penetration_mm}mm flight={tired.flight_ratio} bounce={tired.pelvis_excursion_mm}mm swKnee={tired.peak_swing_knee_deg}deg stKnee={tired.min_stance_knee_deg}deg headYaw={tired.head_yaw_jitter_deg}deg momRes={tired.yaw_momentum_residual}")
-    print(f"WALK 1.4  : slip={walk.max_foot_slip_mm}mm pen={walk.max_floor_penetration_mm}mm flight={walk.flight_ratio} bounce={walk.pelvis_excursion_mm}mm swKnee={walk.peak_swing_knee_deg}deg stKnee={walk.min_stance_knee_deg}deg headYaw={walk.head_yaw_jitter_deg}deg momRes={walk.yaw_momentum_residual}")
-    // Hard biomechanical invariants:
-    assert(run.worst_range_rad < 1.0e-5, f"joint range violated: {run.worst_range_rad}")
-    assert(sprint.worst_range_rad < 1.0e-5, f"sprint range violated: {sprint.worst_range_rad}")
-    assert(guarded.worst_range_rad < 1.0e-5, f"guarded range violated: {guarded.worst_range_rad}")
-    assert(tired.worst_range_rad < 1.0e-5, f"tired range violated: {tired.worst_range_rad}")
-    assert(walk.worst_range_rad < 1.0e-5, f"walk range violated: {walk.worst_range_rad}")
-    // Hard foot lock during stance (< 5 mm slip) and zero floor sink (< 3 mm):
-    assert(run.max_foot_slip_mm < 5.0, f"run foot slip {run.max_foot_slip_mm} mm")
-    assert(run.max_floor_penetration_mm < 3.0, f"run floor penetration {run.max_floor_penetration_mm} mm")
-    // True aerial flight phase when running vs zero flight when walking:
-    assert(run.flight_ratio > 0.15, f"run flight ratio too low: {run.flight_ratio}")
-    assert(walk.flight_ratio == 0.0, f"walk should not fly: {walk.flight_ratio}")
-    // Energy-minimizing swing knee recovery (> 95 deg) & tendon anti-hyperextension (>= 8 deg):
-    assert(run.peak_swing_knee_deg > 95.0, f"swing knee recovery too stiff: {run.peak_swing_knee_deg} deg")
-    assert(run.min_stance_knee_deg >= 8.0, f"stance knee locked/hyperextended: {run.min_stance_knee_deg} deg")
-    // Vestibulo-ocular gaze stability (< 4 deg head yaw jitter while sprinting):
-    assert(run.head_yaw_jitter_deg < 4.0, f"head yaw jitter too high: {run.head_yaw_jitter_deg} deg")
-    // Fatigue physically reduces flight phase & swing knee height compared to fresh sprint:
-    assert(tired.flight_ratio < sprint.flight_ratio, "fatigued runner should have less aerial flight than fresh sprint")
-    assert(tired.peak_swing_knee_deg < sprint.peak_swing_knee_deg, "fatigued runner should have lower swing knee lift")
-}
+pub const HUMAN_RIG: Body<SEGMENTS> = human_rig()
+pub const HUMAN_MASS: BodyMass<SEGMENTS> = human_mass()
+pub const HUMAN_BIPED: BipedSpec = human_biped_spec()
 
 @test
 @fuel(2 ** 40)
@@ -1999,4 +2002,11 @@ fn human_thigh_is_sound() {
 fn human_foot_is_sound() {
     let parts = human_parts()
     verify_field_soundness(parts[15], "human_foot_left")
+}
+
+@test
+@fuel(2 ** 40)
+fn human_glute_is_sound() {
+    let parts = human_parts()
+    verify_field_soundness(parts[17], "human_glute_left")
 }

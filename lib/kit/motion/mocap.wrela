@@ -1,0 +1,177 @@
+// Compact, compile-time harmonic motion cycles in a `Body`'s own joint-angle space.
+//
+// Motion captures are fitted offline into 5-harmonic Fourier series (`RigCycle<N>`) and written as
+// Wrela constants; no capture files ship or are read at runtime. Each channel is periodic on
+// `phase in [0, 1)`, so looping is C-infinity continuous with zero boundary pop, and every sampled
+// pose is projected strictly onto the body's joint limits (`Joint::clamped`).
+
+use motion::body::{Body, Pose, Segment, body}
+use motion::joint::{Frame, Joint, Kind, NONE, turn_of_vector, vector_of_turn}
+use std::math::TAU
+use std::quat::Quat
+
+/// A 5-harmonic periodic Fourier wave on `phase in [0, 1)`:
+/// `dc + sum_{k=1..5} (c[k-1] * cos(2*pi*k*phase) + s[k-1] * sin(2*pi*k*phase))`.
+pub struct Wave5: Copy {
+    pub dc: f32,
+    pub c: [f32; 5],
+    pub s: [f32; 5],
+}
+
+/// A constant (zero-oscillation) 5-harmonic wave.
+pub fn wave5_const(dc: f32) -> Wave5 {
+    Wave5 { dc, c: [0.0; 5], s: [0.0; 5] }
+}
+
+/// Evaluates `w` at normalized cycle `phase` (`0.0..1.0`, periodic with period 1).
+pub fn eval_wave5(w: Wave5, phase: f32) -> f32 {
+    let a1 = TAU * phase
+    let a2 = 2.0 * a1
+    let a3 = 3.0 * a1
+    let a4 = 4.0 * a1
+    let a5 = 5.0 * a1
+    w.dc +
+        w.c[0] * cos(a1) + w.s[0] * sin(a1) +
+        w.c[1] * cos(a2) + w.s[1] * sin(a2) +
+        w.c[2] * cos(a3) + w.s[2] * sin(a3) +
+        w.c[3] * cos(a4) + w.s[3] * sin(a4) +
+        w.c[4] * cos(a5) + w.s[4] * sin(a5)
+}
+
+/// Evaluates `w` with its oscillatory component scaled by `osc_scale` around `w.dc`.
+pub fn eval_wave5_scaled(w: Wave5, phase: f32, osc_scale: f32) -> f32 {
+    let v = eval_wave5(w, phase)
+    w.dc + (v - w.dc) * osc_scale
+}
+
+/// A fitted periodic locomotion cycle in a `Body`'s native DOF coordinates:
+/// - `period`: natural full-stride duration (s, left touchdown to next left touchdown).
+/// - `speed`: steady forward travel speed (m/s) along `+z`.
+/// - `duty`: single-foot stance fraction of a full stride (`< 0.5` for running with flight phase).
+/// - `left_td_phase`: normalized phase of left foot touchdown (typically `0.0`).
+/// - `root_t`: pelvis `[x_sway, y_height, z_surge]` in meters (about steady travel `z`).
+/// - `root_r`: pelvis orientation rotation vector `[rx, ry, rz]` (rad) in the `+z` forward frame.
+/// - `dof_idx` / `dof_wave`: the `N` active body DOFs driven by the fitted cycle.
+pub struct RigCycle<const N: u32>: Copy {
+    pub period: f32,
+    pub speed: f32,
+    pub duty: f32,
+    pub left_td_phase: f32,
+    pub root_t: [Wave5; 3],
+    pub root_r: [Wave5; 3],
+    pub dof_idx: [u32; N],
+    pub dof_wave: [Wave5; N],
+}
+
+/// Projects every joint of `pose` onto its strict anatomical range (`Joint::clamped`).
+pub fn clamp_pose_joints<const S: u32, const D: u32>(body: Body<S>, pose: Pose<D>) -> Pose<D> {
+    var out = pose
+    for s in 1..S {
+        let q = body.numbers(out, s)
+        let qc = body.segments[s].joint.clamped(q)
+        body.set_numbers(mut out, s, qc)
+    }
+    out
+}
+
+/// Evaluates `cycle` on `body` at normalized stride `phase` and forward displacement `travel_z` (m).
+/// All active DOFs are evaluated from their 5-harmonic Fourier waves, unselected DOFs remain at
+/// rest (`0.0`), and all joints are clamped to `body`'s joint limits.
+pub fn sample_rig_cycle<const S: u32, const D: u32, const N: u32>(
+    body: Body<S>,
+    cycle: RigCycle<N>,
+    phase: f32,
+    travel_z: f32,
+) -> Pose<D> {
+    var pose: Pose<D> = body.rest()
+    let rx = eval_wave5(cycle.root_t[0], phase)
+    let ry = eval_wave5(cycle.root_t[1], phase)
+    let rz = eval_wave5(cycle.root_t[2], phase) + travel_z
+    let rr = vec3(
+        eval_wave5(cycle.root_r[0], phase),
+        eval_wave5(cycle.root_r[1], phase),
+        eval_wave5(cycle.root_r[2], phase),
+    )
+    pose.root = Frame { q: turn_of_vector(rr), t: vec3(rx, ry, rz) }
+    for i in 0..N {
+        let idx = cycle.dof_idx[i]
+        if idx < D {
+            pose.q[idx] = eval_wave5(cycle.dof_wave[i], phase)
+        }
+    }
+    clamp_pose_joints(body, pose)
+}
+
+/// Blends two poses `a` and `b` by `w in [0, 1]` using shortest-arc quaternion slerp on the root
+/// and linear interpolation + joint-limit clamping on all internal DOFs.
+pub fn blend_poses<const S: u32, const D: u32>(
+    body: Body<S>,
+    a: Pose<D>,
+    b: Pose<D>,
+    w: f32,
+) -> Pose<D> {
+    let t = clamp(w, 0.0, 1.0)
+    var out = a
+    let q_rel = a.root.q.inverse().mul(b.root.q)
+    out.root = Frame {
+        q: a.root.q.mul(turn_of_vector(vector_of_turn(q_rel) * t)),
+        t: mix(a.root.t, b.root.t, t),
+    }
+    for i in 0..D {
+        out.q[i] = mix(a.q[i], b.q[i], t)
+    }
+    clamp_pose_joints(body, out)
+}
+
+@test
+fn mocap_rig_cycle_is_periodic_and_within_limits() {
+    let segs: [Segment; 2] = [
+        Segment {
+            joint: Joint {
+                kind: Kind::Fixed,
+                parent: NONE,
+                at: Frame { q: Quat::identity(), t: vec3(0.0, 0.9, 0.0) },
+                lo: vec3(0.0),
+                hi: vec3(0.0),
+                strength: vec3(0.0),
+            },
+            tip: vec3(0.0, 0.1, 0.0),
+        },
+        Segment {
+            joint: Joint {
+                kind: Kind::Hinge,
+                parent: 0,
+                at: Frame { q: Quat::identity(), t: vec3(0.0, 0.0, 0.0) },
+                lo: vec3(-0.5, 0.0, 0.0),
+                hi: vec3(1.2, 0.0, 0.0),
+                strength: vec3(100.0, 0.0, 0.0),
+            },
+            tip: vec3(0.0, -0.4, 0.0),
+        },
+    ]
+    let b = body(segs)
+    let cyc = RigCycle {
+        period: 0.75,
+        speed: 3.6,
+        duty: 0.36,
+        left_td_phase: 0.0,
+        root_t: [
+            Wave5 { dc: 0.0, c: [0.02, 0.0, 0.0, 0.0, 0.0], s: [0.0; 5] },
+            Wave5 { dc: 0.89, c: [0.0, -0.05, 0.0, 0.0, 0.0], s: [0.0; 5] },
+            wave5_const(0.0),
+        ],
+        root_r: [wave5_const(0.1), wave5_const(0.0), wave5_const(0.0)],
+        dof_idx: [0],
+        // Intentionally exceeds hi=1.2 slightly at peak to verify strict clamping.
+        dof_wave: [Wave5 { dc: 0.5, c: [0.9, 0.1, 0.0, 0.0, 0.0], s: [0.0; 5] }],
+    }
+    let p0: Pose<1> = sample_rig_cycle(b, cyc, phase: 0.0, travel_z: 0.0)
+    let p1: Pose<1> = sample_rig_cycle(b, cyc, phase: 1.0, travel_z: 0.0)
+    assert(length(p0.root.t - p1.root.t) < 1.0e-5, "root translation must be strictly periodic")
+    assert(abs(p0.q[0] - p1.q[0]) < 1.0e-5, "joint DOF must be strictly periodic")
+    for k in 0..32 {
+        let ph = f32(k) / 32.0
+        let pk: Pose<1> = sample_rig_cycle(b, cyc, phase: ph, travel_z: 0.0)
+        assert(b.segments[1].joint.range(b.numbers(pk, 1)) <= 1.0e-5, "sampled pose exceeded joint range")
+    }
+}
