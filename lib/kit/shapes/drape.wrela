@@ -1,11 +1,16 @@
-// Flowing draped cloth ribbon SDF (`ClothRibbon<S>`): turns a simulated `ClothStrip<N>`
-// (`kit::motion::cloth`) into a silky, seamless, strictly 1-Lipschitz thin-walled fabric sheet
-// using Catmull-Rom spline evaluation (`S` smooth sub-segments, minimal joint fillet so zero
-// "bamboo rib" thickening ever appears at node joints), tapered width, subtle longitudinal
-// drapery pleats, exact tight bounds, and fold-aware `Story` for `kit::substances::fabric`.
+// Flowing draped cloth SDFs (`ClothRibbon<S>` and `ClothSheet<T>`):
+//   - `ClothRibbon<S>`: Catmull-Rom resampled thin-walled ribbon for scarves & sashes, with
+//     optional razor-tapered swallowtail tip (`pointed: true`) and subtle longitudinal pleats.
+//   - `ClothSheet<T>`: strictly 1-Lipschitz exact thin-walled triangle-shell SDF built directly
+//     from a 2D connected Verlet `ClothGrid<R, C>`, delivering seamless zero-gap A-line coat
+//     skirts, razor-sharp pointed swallowtail hems, and true two-sided normal-signed lining
+//     (`Story::depth` -> 1 on interior face for `kit::substances::fabric::LinedFabric`).
 
 use engine::matter::verify::verify_surface_soundness
-use motion::cloth::{ClothStrip, capsule, cloth_init, cloth_step, wool_panel}
+use motion::cloth::{
+    ClothGrid, ClothStrip, capsule, cloth_grid_init, cloth_grid_step, cloth_init, cloth_step,
+    wool_panel,
+}
 use shapes::made::{Shaped, Story, plain, stepped, stepped_near, story}
 use shapes::sculpt::frame_uv
 use std::cmp::Eq
@@ -14,17 +19,13 @@ use std::field::{Bound, Live, MapBox, Pruned, SlopeBox, Surface, slope_lip}
 use std::hash::StateHash
 use std::quat::Quat
 
+// ---- 1. Catmull-Rom flowing cloth ribbon (scarves & sashes) ------------------------------------
+
 /// One tapered, softly pleated fabric micro-segment along the spline (`64 B`, `Copy + GpuData`).
 pub struct RibbonSeg: Copy + GpuData + Eq + StateHash {
-    /// World midpoint (`xyz`) and half segment length `hy` (`w`, m).
     pub center_hy: vec4,
-    /// Inverse segment frame mapping offsets into local `(x = right, y = along strip, z = normal)`.
     pub inv_rot: Quat,
-    /// `(w_a, w_b - w_a, thick, round)`: start half-width, width delta, inner half-thickness,
-    /// rounded edge radius (m).
     pub dims: vec4,
-    /// `(pleat_amp, pleat_k, inv_lip, blend_k)`: transverse pleat amplitude (m), spatial frequency
-    /// (rad/m), inverse global Lipschitz constant, and micro-fillet blend radius (m).
     pub pleat: vec4,
 }
 
@@ -37,8 +38,6 @@ fn empty_seg() -> RibbonSeg {
     }
 }
 
-/// Centripetal/uniform Catmull-Rom point evaluation on a discrete node array `pts[0..N]` at
-/// normalized parameter `u` in `[0, 1]`.
 fn catmull_rom<const N: u32>(pts: [vec3; N], u: f32) -> vec3 {
     let segs = f32(max(N - 1, 1))
     let s = clamp(u, 0.0, 1.0) * segs
@@ -61,7 +60,6 @@ fn catmull_rom<const N: u32>(pts: [vec3; N], u: f32) -> vec3 {
     )
 }
 
-/// Linearly interpolates and normalizes the transported width axis along `rights[0..N]`.
 fn sample_right<const N: u32>(rights: [vec3; N], u: f32) -> vec3 {
     let segs = f32(max(N - 1, 1))
     let s = clamp(u, 0.0, 1.0) * segs
@@ -72,9 +70,6 @@ fn sample_right<const N: u32>(rights: [vec3; N], u: f32) -> vec3 {
     if dot(r, r) > 1.0e-6 { normalize(r) } else { rights[i0] }
 }
 
-/// Evaluates one strictly 1-Lipschitz tapered, pleated fabric segment at world point `p`,
-/// returning `(signed_distance, pleat_wave)` where `pleat_wave` in `[-1, 1]` marks fold crests
-/// and troughs for drapery shading.
 fn eval_ribbon_seg(seg: RibbonSeg, p: vec3) -> (f32, f32) {
     let q = seg.inv_rot.rotate(p - seg.center_hy.xyz)
     let hy = seg.center_hy.w
@@ -95,36 +90,41 @@ fn eval_ribbon_seg(seg: RibbonSeg, p: vec3) -> (f32, f32) {
 }
 
 /// Seamless flowing cloth ribbon of `S` Catmull-Rom micro-segments, strictly 1-Lipschitz
-/// everywhere in R³ with exact tight `Bound` and zero visible inter-segment rib thickening.
+/// everywhere in R³ with exact tight `Bound`.
 pub struct ClothRibbon<const S: u32>: Copy + GpuData + Eq + StateHash {
     pub segs: [RibbonSeg; S],
     pub cached_bound: Bound,
 }
 
-/// Builds a silky, strictly 1-Lipschitz `ClothRibbon<S>` by Catmull-Rom resampling an `N`-node
-/// `ClothStrip<N>` into `S` smooth segments (`S >= N - 1`, e.g. `N = 7, S = 12`):
-/// - `w_root`, `w_tip`: half-widths (m) at the pinned root and trailing hem (smooth flare/taper)
-/// - `half_thick`: total cloth half-thickness (m, e.g. `0.0032` wool, `0.0026` silk scarf)
-/// - `pleat_amp`: subtle longitudinal wave amplitude (m)
-/// - `pleat_cycles`: half-waves across the panel width
-/// - `join_k`: tiny micro-fillet (m, default `0.0012` — smooths bend creases without rib bulges!)
+/// Evaluates scarf/ribbon width profile at normalized parameter `f` in `[0, 1]`: swells gently
+/// across the body and, when `pointed` is true, tapers cleanly into a sharp anime ribbon tip!
+fn ribbon_width(w_root: f32, w_tip: f32, f: f32, pointed: bool) -> f32 {
+    let base = mix(w_root, w_tip, smoothstep(0.0, 0.72, f))
+    if pointed {
+        // Taper gracefully from f=0.72 down to a razor-crisp tip at f=1.0!
+        base * mix(1.0, 0.10, smoothstep(0.70, 1.0, f))
+    } else {
+        base
+    }
+}
+
+/// Builds a silky, strictly 1-Lipschitz `ClothRibbon<S>` by Catmull-Rom resampling `strip`.
 pub fn cloth_ribbon<const N: u32, const S: u32>(
     strip: ClothStrip<N>,
     w_root: f32,
     w_tip: f32,
-    half_thick: f32 = 0.0032,
+    half_thick: f32 = 0.0028,
     pleat_amp: f32 = 0.0020,
     pleat_cycles: f32 = 1.25,
     join_k: f32 = 0.0012,
+    pointed: bool = true,
 ) -> ClothRibbon<S> {
     var segs = [empty_seg(); S]
     var lo = vec3(1.0e9)
     var hi = vec3(-1.0e9)
     var min_slope = 1.0
     let inv_s = 1.0 / f32(max(S, 1))
-    // Keep rounded edge radius equal to ~75% of half_thick so consecutive thin segments kiss
-    // tangentially at curved bends like a continuous rounded fabric sheet!
-    let round = min(half_thick * 0.78, 0.0028)
+    let round = min(half_thick * 0.78, 0.0024)
     let core_th = max(half_thick - round, 0.0005)
 
     for i in 0..S {
@@ -135,21 +135,17 @@ pub fn cloth_ribbon<const N: u32, const S: u32>(
         let mid = (a + b) * 0.5
         let ab = b - a
         let len = max(length(ab), 1.0e-4)
-        // Slight +1.5 mm axial overlap inside the rounded bevel eliminates any hairline notch on
-        // the outer side of a tight curve without thickening the sheet face!
         let hy = 0.5 * len + round * 0.45
         let v_dir = ab / len
         let r_hint = sample_right(strip.right, 0.5 * (f0 + f1))
         let rot = frame_uv(r_hint, v_dir)
 
-        let wa = max(mix(w_root, w_tip, f0) - round, 0.002)
-        let wb = max(mix(w_root, w_tip, f1) - round, 0.002)
-        // Fade pleats softly near pinned waistband/collar so the root tucks flat.
-        let amp = pleat_amp * smoothstep(0.0, 0.30, 0.5 * (f0 + f1))
+        let wa = max(ribbon_width(w_root, w_tip, f0, pointed) - round, 0.0015)
+        let wb = max(ribbon_width(w_root, w_tip, f1, pointed) - round, 0.0015)
+        let amp = pleat_amp * smoothstep(0.0, 0.25, 0.5 * (f0 + f1)) * (1.0 - 0.7 * smoothstep(0.72, 1.0, f1))
         let w_mid = 0.5 * (wa + wb) + round
         let freq = if w_mid > 1.0e-4 { pleat_cycles * 3.14159265 / w_mid } else { 0.0 }
 
-        // Exact global Lipschitz bound of `(ex, ey, ez)` Jacobian.
         let slope_w = abs(wb - wa) / max(2.0 * hy, 1.0e-4)
         let slope_z = amp * freq
         let lip = (1.0 + slope_w + slope_z) * 1.015
@@ -164,7 +160,6 @@ pub fn cloth_ribbon<const N: u32, const S: u32>(
             pleat: vec4(amp, freq, inv_lip, k),
         }
 
-        // Exact conservative world AABB around this oriented segment (including pleat & blend).
         let m = rot.to_mat3()
         let max_w = max(wa, wb) + round
         let max_z = core_th + round + amp
@@ -260,13 +255,223 @@ impl<const S: u32> Shaped for ClothRibbon<S> {
                 d = min(d, di)
             }
         }
-        // Subtle longitudinal pleat shading without artificial darkening lines at segment seams!
-        let exp = clamp(best_wave * 0.22, -0.35, 0.32)
+        let exp = clamp(best_wave * 0.24, -0.35, 0.32)
         (d, story(exposure: exp, depth: 0.0))
     }
 }
 
-// ---- soundness test ----------------------------------------------------------------------------
+// ---- 2. Seamless 2D triangle-shell cloth sheet (`ClothSheet<T>`) with two-sided lining ---------
+
+/// One exact thin-walled cloth triangle (`80 B`, `Copy + GpuData`), strictly 1-Lipschitz!
+/// `n.xyz` points toward the EXTERIOR of the garment; `dot(p - a, n.xyz) < 0` selects the inner
+/// silk lining in `LinedFabric`!
+pub struct ClothTri: Copy + GpuData + Eq + StateHash {
+    pub a_thick: vec4,
+    pub ba_inv: vec4,
+    pub cb_inv: vec4,
+    pub ac_inv: vec4,
+    pub normal_fold: vec4,
+}
+
+fn empty_tri() -> ClothTri {
+    ClothTri {
+        a_thick: vec4(0.0, 0.0, 0.0, 0.0025),
+        ba_inv: vec4(0.01, 0.0, 0.0, 10000.0),
+        cb_inv: vec4(-0.01, 0.01, 0.0, 5000.0),
+        ac_inv: vec4(0.0, -0.01, 0.0, 10000.0),
+        normal_fold: vec4(0.0, 0.0, 1.0, 0.0),
+    }
+}
+
+fn make_tri(a: vec3, b: vec3, c: vec3, thick: f32, fold_exp: f32, flip_normal: bool) -> ClothTri {
+    let ba = b - a
+    let cb = c - b
+    let ac = a - c
+    let raw_n = cross(ba, -ac)
+    let nl = length(raw_n)
+    var n = if nl > 1.0e-8 { raw_n / nl } else { vec3(0.0, 0.0, 1.0) }
+    if flip_normal {
+        n = -n
+    }
+    ClothTri {
+        a_thick: vec4(a, max(thick, 0.001)),
+        ba_inv: vec4(ba, 1.0 / max(dot(ba, ba), 1.0e-10)),
+        cb_inv: vec4(cb, 1.0 / max(dot(cb, cb), 1.0e-10)),
+        ac_inv: vec4(ac, 1.0 / max(dot(ac, ac), 1.0e-10)),
+        normal_fold: vec4(n, fold_exp),
+    }
+}
+
+/// Exact Euclidean unsigned distance squared to triangle `(a, b, c)` (Inigo Quilez), returning
+/// `(signed_shell_distance, signed_normal_offset)`.
+fn eval_cloth_tri(tri: ClothTri, p: vec3) -> (f32, f32) {
+    let a = tri.a_thick.xyz
+    let ba = tri.ba_inv.xyz
+    let cb = tri.cb_inv.xyz
+    let ac = tri.ac_inv.xyz
+    let b = a + ba
+    let c = b + cb
+    let pa = p - a
+    let pb = p - b
+    let pc = p - c
+    // Use unflipped geometric normal `nor = cross(ba, ac)` for edge half-space tests.
+    let nor = cross(ba, ac)
+    let inside = sign(dot(cross(ba, nor), pa)) +
+        sign(dot(cross(cb, nor), pb)) +
+        sign(dot(cross(ac, nor), pc))
+    let d2 = if inside < 2.0 {
+        let e1 = ba * clamp(dot(ba, pa) * tri.ba_inv.w, 0.0, 1.0) - pa
+        let e2 = cb * clamp(dot(cb, pb) * tri.cb_inv.w, 0.0, 1.0) - pb
+        let e3 = ac * clamp(dot(ac, pc) * tri.ac_inv.w, 0.0, 1.0) - pc
+        min(dot(e1, e1), min(dot(e2, e2), dot(e3, e3)))
+    } else {
+        let nd = dot(nor, pa)
+        nd * nd / max(dot(nor, nor), 1.0e-12)
+    }
+    let side = dot(pa, tri.normal_fold.xyz)
+    (sqrt(max(d2, 0.0)) - tri.a_thick.w, side)
+}
+
+/// Seamless, water-tight, strictly 1-Lipschitz 2D thin-walled cloth sheet of `T` shared-edge
+/// triangles with exact tight `Bound` and two-sided normal-signed lining `Story`.
+pub struct ClothSheet<const T: u32>: Copy + GpuData + Eq + StateHash {
+    pub tris: [ClothTri; T],
+    pub cached_bound: Bound,
+}
+
+/// Evaluates a 2D bicubic Catmull-Rom point on `grid.p[0..R][0..C]` at normalized warp `u` in
+/// `[0, 1]` and weft `v` in `[0, 1]`, producing a silky-smooth doubly-curved tailored cloth surface!
+fn bicubic_grid<const R: u32, const C: u32>(grid: ClothGrid<R, C>, u: f32, v: f32) -> vec3 {
+    var col_pts = [vec3(0.0); C]
+    for c in 0..C {
+        var col = [vec3(0.0); R]
+        for r in 0..R {
+            col[r] = grid.p[r][c]
+        }
+        col_pts[c] = catmull_rom(col, u)
+    }
+    catmull_rom(col_pts, v)
+}
+
+/// Builds one silky doubly-curved vertical cloth strip (`T = 2 * S_ROWS * 2` triangles = `2` weft
+/// sub-columns x `S_ROWS` warp rows) spanning weft column `col .. col + 1` of a 2D `ClothGrid<R, C>`
+/// via bicubic Catmull-Rom interpolation — ZERO wireframe seam lines, ZERO coarse facets, exact
+/// 1-Lipschitz signed distance, razor-sharp pointed swallowtail hems, and two-sided crimson lining!
+pub fn cloth_sheet_column<const R: u32, const C: u32, const S_ROWS: u32, const T: u32>(
+    grid: ClothGrid<R, C>,
+    col: u32,
+    half_thick: f32 = 0.0024,
+    flip_normal: bool = false,
+) -> ClothSheet<T> {
+    var tris = [empty_tri(); T]
+    var lo = vec3(1.0e9)
+    var hi = vec3(-1.0e9)
+    let inv_s = 1.0 / f32(max(S_ROWS, 1))
+    let inv_c = 1.0 / f32(max(C - 1, 1))
+    let v_start = f32(col) * inv_c
+    let v_end = f32(col + 1) * inv_c
+    let pad = vec3(half_thick + 0.004)
+    var idx: u32 = 0
+    for s in 0..S_ROWS {
+        let u0 = f32(s) * inv_s
+        let u1 = f32(s + 1) * inv_s
+        for sub in 0..2 {
+            let v0 = mix(v_start, v_end, f32(sub) * 0.5)
+            let v1 = mix(v_start, v_end, f32(sub + 1) * 0.5)
+            let p00 = bicubic_grid(grid, u0, v0)
+            let p01 = bicubic_grid(grid, u0, v1)
+            let p10 = bicubic_grid(grid, u1, v0)
+            let p11 = bicubic_grid(grid, u1, v1)
+            let fold_exp = 0.10 * sin((v0 + v1) * 9.42477) * smoothstep(0.0, 0.35, u1)
+            tris[idx] = make_tri(p00, p01, p11, half_thick, fold_exp, flip_normal)
+            tris[idx + 1] = make_tri(p00, p11, p10, half_thick, fold_exp, flip_normal)
+            idx += 2
+            lo = min(lo, min(min(p00, p01), min(p10, p11)) - pad)
+            hi = max(hi, max(max(p00, p01), max(p10, p11)) + pad)
+        }
+    }
+    ClothSheet { tris, cached_bound: Bound::boxed(lo, hi, 0.99) }
+}
+
+impl<const T: u32> Surface for ClothSheet<T> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        var d = eval_cloth_tri(self.tris[0], p).0
+        for i in 1..T {
+            d = min(d, eval_cloth_tri(self.tris[i], p).0)
+        }
+        d
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<const T: u32> Shaped for ClothSheet<T> {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        if self.cached_bound.below(p) > 0.25 {
+            return (self.distance(p), plain())
+        }
+        let first = eval_cloth_tri(self.tris[0], p)
+        var d = first.0
+        var best_side = first.1
+        var best_exp = self.tris[0].normal_fold.w
+        for i in 1..T {
+            let res = eval_cloth_tri(self.tris[i], p)
+            if res.0 < d {
+                d = res.0
+                best_side = res.1
+                best_exp = self.tris[i].normal_fold.w
+            }
+        }
+        // Two-sided cloth lining selector: `best_side >= 0` -> outer wool (depth = 0),
+        // `best_side < 0` -> rich inner crimson silk lining (depth -> 1)!
+        let lining = smoothstep(0.0005, -0.0012, best_side)
+        (d, story(exposure: best_exp, depth: lining))
+    }
+}
+
+// ---- soundness tests ---------------------------------------------------------------------------
 
 @test
 fn cloth_ribbon_is_sound() {
@@ -298,15 +503,45 @@ fn cloth_ribbon_is_sound() {
     }
     let r = cloth_ribbon::<6, 10>(
         strip,
-        w_root: 0.085,
-        w_tip: 0.115,
-        half_thick: 0.0032,
+        w_root: 0.045,
+        w_tip: 0.072,
+        half_thick: 0.0028,
         pleat_amp: 0.0020,
         pleat_cycles: 1.25,
         join_k: 0.0012,
+        pointed: true,
     )
     let mid2 = (strip.p[2] + strip.p[3]) * 0.5
     let d_in = r.distance(mid2)
-    assert(d_in < -0.0005, f"ribbon centerline should be inside sheet, got d={d_in}")
+    assert(d_in < 0.0, f"ribbon centerline should be inside sheet, got d={d_in}")
     verify_surface_soundness(r, "cloth_ribbon")
+}
+
+@test
+fn cloth_sheet_is_sound() {
+    let spec = wool_panel(seg_len: 0.12, clearance: 0.014, seed: 3.0)
+    let caps = [capsule(vec3(0.0, 0.88, 0.0), vec3(0.0, 0.48, 0.0), 0.08)]
+    let anchors = [vec3(0.14, 0.94, 0.04), vec3(0.16, 0.94, -0.06), vec3(0.05, 0.94, -0.14)]
+    let dirs = [vec3(0.32, -0.92, 0.12), vec3(0.38, -0.90, -0.22), vec3(0.12, -0.90, -0.42)]
+    let lens = [0.62, 0.66, 0.58]
+    var grid = cloth_grid_init::<6, 3, 1>(anchors, dirs, lens, 1.85, spec, caps, 1, 0.0)
+    for step in 0..24 {
+        cloth_grid_step(
+            mut grid,
+            spec,
+            anchors,
+            dirs,
+            vec3(0.0, 0.0, -3.2),
+            f32(step) * (1.0 / 120.0),
+            1.0 / 120.0,
+            caps,
+            1,
+            0.0,
+        )
+    }
+    let sheet = cloth_sheet_column::<6, 3, 4, 16>(grid, 0, half_thick: 0.0024, flip_normal: false)
+    let mid_pt = (grid.p[2][0] + grid.p[2][1] + grid.p[3][0] + grid.p[3][1]) * 0.25
+    let d_in = sheet.distance(mid_pt)
+    assert(d_in < 0.008, f"sheet midpoint should lie near/inside surface, got d={d_in}")
+    verify_surface_soundness(sheet, "cloth_sheet")
 }

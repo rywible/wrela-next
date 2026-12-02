@@ -3,7 +3,7 @@
 // coats, charcoal twill trousers, linen wraps, and smoother silk-blend scarves via `sheen`.
 
 use engine::matter::substance::Substance
-use shapes::made::{Finish, Story}
+use shapes::made::{Finish, Story, story as make_story}
 use std::cmp::Eq
 use std::field::value_noise
 use std::hash::StateHash
@@ -103,6 +103,51 @@ impl Finish for Fabric {
             coat: 0.0,
             micro: 0.0,
             bump,
+            kelvin: 0.0,
+            emissivity: 0.0,
+        }
+    }
+}
+
+/// Two-sided lined woven garment finish: shades the exterior face (`story.depth == 0`) with `outer`
+/// (e.g. heavy matte obsidian-charcoal wool) and the interior lining (`story.depth -> 1`) with
+/// `inner` (e.g. deep oxblood-crimson satin-silk), blended cleanly across the hem bevel.
+pub struct LinedFabric: Copy + GpuData + Eq + StateHash {
+    pub outer: Fabric,
+    pub inner: Fabric,
+}
+
+/// Constructs a two-sided lined cloth finish (`LinedFabric`).
+pub fn lined_fabric(outer: Fabric, inner: Fabric) -> LinedFabric {
+    LinedFabric { outer, inner }
+}
+
+impl Finish for LinedFabric {
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    fn may_micro(self) -> bool {
+        false
+    }
+
+    fn at(self, p: vec3, story: Story) -> Substance {
+        let lin = clamp(story.depth, 0.0, 1.0)
+        // Pass zero seam depth to each cloth layer so lining selection never darkens the silk.
+        let clean = make_story(exposure: story.exposure, depth: 0.0)
+        let a = self.outer.at(p, clean)
+        let b = self.inner.at(p, clean)
+        Substance {
+            albedo: mix(a.albedo, b.albedo, lin),
+            roughness: mix(a.roughness, b.roughness, lin),
+            emits: vec3(0.0),
+            metallic: 0.0,
+            ior: 1.54,
+            transmission: 0.0,
+            subsurface: mix(a.subsurface, b.subsurface, lin),
+            coat: 0.0,
+            micro: 0.0,
+            bump: mix(a.bump, b.bump, lin),
             kelvin: 0.0,
             emissivity: 0.0,
         }

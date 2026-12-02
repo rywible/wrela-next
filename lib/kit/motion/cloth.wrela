@@ -369,6 +369,291 @@ pub fn cloth_max_penetration<const N: u32, const M: u32>(
     worst
 }
 
+// ---- 2D connected cloth grid (warp, weft, shear, bend & body-capsule collision) ----------------
+
+/// Live state of a 2D connected cloth sheet (`R` warp rows from waist to hem x `C` weft columns
+/// around the garment), stored in row-major order `p[r][c]`.
+pub struct ClothGrid<const R: u32, const C: u32>: Copy {
+    pub p: [[vec3; C]; R],
+    pub prev: [[vec3; C]; R],
+    /// Per-column warp segment rest length (m): varying across columns tailors exact angled /
+    /// swallowtail hems directly in physics!
+    pub warp_len: [f32; C],
+    /// Base weft rest distance between column `c` and `c + 1` at the pinned waist row `r = 0`.
+    pub weft_base: [f32; C],
+    /// Hem flare factor (`>= 1.0`): horizontal weft rest width scales linearly from `1.0` at
+    /// `r = 0` to `weft_flare` at `r = R - 1` (true tailored A-line coat pattern!).
+    pub weft_flare: f32,
+}
+
+/// Initializes a 2D connected cloth grid hanging from `anchors[0..C]` along `dirs[0..C]`, with
+/// per-column total lengths `col_lens[0..C]` and A-line hem flare `weft_flare`, projected clear
+/// of the body capsules and floor.
+pub fn cloth_grid_init<const R: u32, const C: u32, const M: u32>(
+    anchors: [vec3; C],
+    dirs: [vec3; C],
+    col_lens: [f32; C],
+    weft_flare: f32,
+    spec: ClothSpec,
+    caps: [BodyCapsule; M],
+    cap_count: u32,
+    floor_y: f32,
+) -> ClothGrid<R, C> {
+    var p = [[vec3(0.0); C]; R]
+    var warp_len = [0.1; C]
+    var weft_base = [0.08; C]
+    let inv_r = 1.0 / f32(max(R - 1, 1))
+    for c in 0..C {
+        warp_len[c] = col_lens[c] * inv_r
+        if c + 1 < C {
+            weft_base[c] = max(length(anchors[c + 1] - anchors[c]), 0.015)
+        }
+        let d = normalize(dirs[c])
+        p[0][c] = anchors[c]
+        for r in 1..R {
+            let raw = anchors[c] + d * (warp_len[c] * f32(r))
+            p[r][c] = project_outside_body(raw, caps, cap_count, floor_y, spec.clearance)
+        }
+    }
+    ClothGrid { p, prev: p, warp_len, weft_base, weft_flare }
+}
+
+/// Advances a 2D connected cloth grid by one substep `dt` (s) with gravity, true 2D surface-normal
+/// aerodynamic slipstream drag & flutter, warp + flared-weft + diagonal-shear + 2-hop bending
+/// constraints, and exact node + edge-midpoint body-capsule and floor collision projection.
+pub fn cloth_grid_step<const R: u32, const C: u32, const M: u32>(
+    grid: mut ClothGrid<R, C>,
+    spec: ClothSpec,
+    anchors: [vec3; C],
+    dirs: [vec3; C],
+    base_wind: vec3,
+    t: f32,
+    dt: f32,
+    caps: [BodyCapsule; M],
+    cap_count: u32,
+    floor_y: f32,
+) {
+    let inv_dt = 1.0 / max(dt, 1.0e-5)
+    let dt2 = dt * dt
+    let gravity = vec3(0.0, -9.81, 0.0)
+    let inv_r = 1.0 / f32(max(R - 1, 1))
+
+    // Pin top waist row cleanly.
+    for c in 0..C {
+        grid.prev[0][c] = grid.p[0][c]
+        grid.p[0][c] = anchors[c]
+    }
+
+    // 1. Damped Verlet + true 2D surface-normal aerodynamic lift/drag on all free nodes.
+    for r in 1..R {
+        let frac = f32(r) * inv_r
+        for c in 0..C {
+            let cur = grid.p[r][c]
+            let vel = (cur - grid.prev[r][c]) * inv_dt
+            let vl = length(vel)
+            let v_safe = if vl > 14.0 { vel * (14.0 / vl) } else { vel }
+
+            let t_warp = cur - grid.p[r - 1][c]
+            let t_weft = if c == 0 {
+                grid.p[r][1] - cur
+            } else if c + 1 == C {
+                cur - grid.p[r][c - 1]
+            } else {
+                grid.p[r][c + 1] - grid.p[r][c - 1]
+            }
+            let n_raw = cross(t_warp, t_weft)
+            let nl = length(n_raw)
+            let normal = if nl > 1.0e-6 { n_raw / nl } else { vec3(0.0, 0.0, -1.0) }
+
+            let wind = base_wind + cloth_gust(cur, t, base_wind, spec.flutter, spec.seed + f32(c) * 0.7, frac)
+            let v_rel = wind - v_safe
+            let vn = dot(v_rel, normal)
+            let v_tan = v_rel - normal * vn
+            let a_aero = normal * (spec.drag_normal * vn * abs(vn)) + v_tan * spec.drag_tangent
+            let a_tot = gravity + a_aero
+            let am = length(a_tot)
+            let a_safe = if am > 120.0 { a_tot * (120.0 / am) } else { a_tot }
+
+            grid.prev[r][c] = cur
+            grid.p[r][c] = cur + v_safe * (spec.damping * dt) + a_safe * dt2
+        }
+    }
+
+    // 2. Iterative 2D cloth constraint solver (6 Gauss-Seidel passes).
+    for iter in 0..6 {
+        for c in 0..C {
+            grid.p[0][c] = anchors[c]
+            if R > 1 && spec.root_stiff > 0.0 {
+                let target1 = anchors[c] + normalize(dirs[c]) * grid.warp_len[c]
+                let w = spec.root_stiff * (if iter == 0 { 0.42 } else { 0.16 })
+                grid.p[1][c] = mix(grid.p[1][c], target1, w)
+            }
+        }
+
+        // Vertical warp inextensibility.
+        for c in 0..C {
+            let rest = grid.warp_len[c]
+            for r in 0..(R - 1) {
+                let a = grid.p[r][c]
+                let b = grid.p[r + 1][c]
+                let diff = b - a
+                let d = length(diff)
+                if d > 1.0e-6 {
+                    let corr = diff * ((d - rest) / d)
+                    if r == 0 {
+                        grid.p[r + 1][c] = b - corr
+                    } else {
+                        grid.p[r][c] = a + corr * 0.48
+                        grid.p[r + 1][c] = b - corr * 0.52
+                    }
+                }
+            }
+        }
+
+        // Horizontal flared weft constraints (exact tailored A-line silhouette!).
+        for r in 1..R {
+            let flare = mix(1.0, grid.weft_flare, f32(r) * inv_r)
+            for c in 0..(C - 1) {
+                let rest = grid.weft_base[c] * flare
+                let a = grid.p[r][c]
+                let b = grid.p[r][c + 1]
+                let diff = b - a
+                let d = length(diff)
+                if d > 1.0e-6 {
+                    let corr = diff * ((d - rest) / d) * 0.72
+                    grid.p[r][c] = a + corr * 0.5
+                    grid.p[r][c + 1] = b - corr * 0.5
+                }
+            }
+        }
+
+        // Diagonal shear resistance (woven fabric stability!).
+        for r in 0..(R - 1) {
+            let flare_mid = mix(1.0, grid.weft_flare, (f32(r) + 0.5) * inv_r)
+            for c in 0..(C - 1) {
+                let h_len = 0.5 * (grid.warp_len[c] + grid.warp_len[c + 1])
+                let w_len = grid.weft_base[c] * flare_mid
+                let rest_diag = sqrt(h_len * h_len + w_len * w_len)
+                // Diagonal 1: (r, c) <-> (r+1, c+1)
+                let a1 = grid.p[r][c]
+                let b1 = grid.p[r + 1][c + 1]
+                let d1v = b1 - a1
+                let d1 = length(d1v)
+                if d1 > 1.0e-6 {
+                    let corr = d1v * ((d1 - rest_diag) / d1) * 0.28
+                    if r == 0 {
+                        grid.p[r + 1][c + 1] = b1 - corr
+                    } else {
+                        grid.p[r][c] = a1 + corr * 0.5
+                        grid.p[r + 1][c + 1] = b1 - corr * 0.5
+                    }
+                }
+                // Diagonal 2: (r, c+1) <-> (r+1, c)
+                let a2 = grid.p[r][c + 1]
+                let b2 = grid.p[r + 1][c]
+                let d2v = b2 - a2
+                let d2 = length(d2v)
+                if d2 > 1.0e-6 {
+                    let corr = d2v * ((d2 - rest_diag) / d2) * 0.28
+                    if r == 0 {
+                        grid.p[r + 1][c] = b2 - corr
+                    } else {
+                        grid.p[r][c + 1] = a2 + corr * 0.5
+                        grid.p[r + 1][c] = b2 - corr * 0.5
+                    }
+                }
+            }
+        }
+
+        // 2-hop warp bending stiffness (heavy wool drape authority).
+        if spec.bend > 0.01 && R >= 3 {
+            let bend_w = 0.22 * spec.bend
+            for c in 0..C {
+                let min_b = grid.warp_len[c] * 2.0 * mix(0.78, 0.96, spec.bend)
+                for r in 0..(R - 2) {
+                    let a = grid.p[r][c]
+                    let b = grid.p[r + 2][c]
+                    let diff = b - a
+                    let d = length(diff)
+                    if d > 1.0e-6 && d < min_b {
+                        let corr = diff * ((min_b - d) / d) * bend_w
+                        if r == 0 {
+                            grid.p[r + 2][c] = b + corr
+                        } else {
+                            grid.p[r][c] = a - corr * 0.45
+                            grid.p[r + 2][c] = b + corr * 0.55
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact node + warp/weft edge-midpoint body-capsule and floor projection.
+        for r in 1..R {
+            for c in 0..C {
+                grid.p[r][c] = project_outside_body(grid.p[r][c], caps, cap_count, floor_y, spec.clearance)
+            }
+        }
+        for r in 0..(R - 1) {
+            for c in 0..C {
+                let mid = (grid.p[r][c] + grid.p[r + 1][c]) * 0.5
+                let pushed = project_outside_body(mid, caps, cap_count, floor_y, spec.clearance * 0.92)
+                let delta = pushed - mid
+                if dot(delta, delta) > 1.0e-10 {
+                    if r == 0 {
+                        grid.p[r + 1][c] = grid.p[r + 1][c] + delta * 1.35
+                    } else {
+                        grid.p[r][c] = grid.p[r][c] + delta * 0.6
+                        grid.p[r + 1][c] = grid.p[r + 1][c] + delta * 0.6
+                    }
+                }
+            }
+        }
+        for r in 1..R {
+            for c in 0..(C - 1) {
+                let mid = (grid.p[r][c] + grid.p[r][c + 1]) * 0.5
+                let pushed = project_outside_body(mid, caps, cap_count, floor_y, spec.clearance * 0.92)
+                let delta = pushed - mid
+                if dot(delta, delta) > 1.0e-10 {
+                    grid.p[r][c] = grid.p[r][c] + delta * 0.65
+                    grid.p[r][c + 1] = grid.p[r][c + 1] + delta * 0.65
+                }
+            }
+        }
+    }
+
+    // Final hard collision pass guaranteeing strictly clear nodes.
+    for r in 1..R {
+        for c in 0..C {
+            grid.p[r][c] = project_outside_body(grid.p[r][c], caps, cap_count, floor_y, spec.clearance)
+        }
+    }
+}
+
+/// Deepest penetration (m, `<= 0` means strictly clear) of all free nodes of a `ClothGrid<R, C>`
+/// against `caps` and `floor_y`.
+pub fn cloth_grid_max_penetration<const R: u32, const C: u32, const M: u32>(
+    grid: ClothGrid<R, C>,
+    caps: [BodyCapsule; M],
+    cap_count: u32,
+    floor_y: f32,
+) -> f32 {
+    var worst = -10.0
+    for r in 1..R {
+        for c in 0..C {
+            let q = grid.p[r][c]
+            worst = max(worst, floor_y - q.y)
+            for j in 0..M {
+                if j >= cap_count {
+                    break
+                }
+                worst = max(worst, -capsule_distance(q, caps[j]))
+            }
+        }
+    }
+    worst
+}
+
 // ---- unit tests --------------------------------------------------------------------------------
 
 @test
