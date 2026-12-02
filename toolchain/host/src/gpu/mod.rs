@@ -1831,7 +1831,21 @@ impl Builder {
             },
         };
         let bytes = source.len();
-        eprintln!("{}  shader {bytes} B  built in {ms:.1} ms", line(&p.shader, &p.name, &report));
+        let vk_extra = if let Kind::Compute(cp) = kind {
+            let stats = self.device.compute_executable_stats(cp);
+            if stats.is_empty() {
+                String::new()
+            } else {
+                let joined: Vec<String> = stats.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!("  vk_stats[{}]", joined.join(", "))
+            }
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "{}  shader {bytes} B  built in {ms:.1} ms{vk_extra}",
+            line(&p.shader, &p.name, &report)
+        );
     }
 }
 
@@ -3726,8 +3740,14 @@ impl Gpu {
                     let work = (word(lo + 1) << 32) | word(lo);
                     let invocations = (word(lo + 3) << 32) | word(lo + 2);
                     let stream = (word(lo + 5) << 32) | word(lo + 4);
+                    let mem_bytes = (word(lo + 7) << 32) | word(lo + 6);
+                    let tex_ops = (word(lo + 9) << 32) | word(lo + 8);
+                    let atomic_ops = (word(lo + 11) << 32) | word(lo + 10);
                     if work > 0 || invocations > 0 {
-                        eprintln!("tally frame {frame} {} {work} {invocations} {stream}", p.name);
+                        eprintln!(
+                            "tally frame {frame} {} {work} {invocations} {stream} {mem_bytes} {tex_ops} {atomic_ops}",
+                            p.name
+                        );
                     }
                 }
                 // Each indirect draw's vertices (an indexed draw's indices) and instances.

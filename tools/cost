@@ -1,294 +1,177 @@
 #!/usr/bin/env python3
-"""What a frame's passes cost by the compiler's counts, beside what they take. Usage:
+"""Multi-machine performance analysis & 4-level simulation tool (`tools/cost`).
 
-    tools/cost <build> --tally <counting build> [--size WxH] [--frame N] [--timeout S]
-               [--json FILE]
-    tools/cost --fit A.json B.json ... [--machine m4|radeon]
+Usage:
+    tools/cost --diff <old-manifest.json> <new-manifest.json> [--json]
+    tools/cost --sim <build-dir> [--tally-log <stderr.log>] [--machines tools/machines]
+               [--cal <cal.json>] [--baseline <prev.json>] [--json]
+    tools/cost --calibrate --manifest <manifest.json> --dataset <dataset.json>
+               [--machines tools/machines] [--write-cal <cal.json>] [--json]
+"""
 
-The model: a pass costs what it did in the frame,
-counted, times this machine's time for each kind of thing done:
-
-  - compute work: the work its dispatches' invocations did (a counting build, `wrela build
-    --tally`, has each invocation add up the work it does as the compiler counts it), and their
-    subgroups' streams: what each subgroup ran, each stretch once for its lanes, as many times
-    as any of them ran it (where lanes diverge, one marching far while the rest are done or each
-    taking another branch, that's what the pass costs, not its lanes' sum);
-  - fragment work, stream and fragments: the same of its draws' fragment shaders, and how many
-    invocations they had (a fragment's own cost: the raster, the targets' writes);
-  - vertices: how many its draws drew (an indexed draw's indices), times their instances: a
-    direct draw's from its command, an indirect draw's read back from its arguments;
-  - commands: each dispatch and draw's own cost, however little it does.
-
-So a pass's model is `units . (those seven counts)`, and
-a frame's is its passes' sum. The units are this machine's, in tools/cost.json, fitted (`--fit`)
-by least squares, none negative, to the passes of the scenes given (each a `--json` of a run):
-fitted on some scenes, the model is held to the others. A pipeline that runs in several passes
-has its counts shared among them as its commands' bounds times invocations are (a draw's, as its
-vertices are).
-
-The measure: the build (not counting: a counting build is slower) run with `--timestamps
---serial` (each pass and dispatch alone, timed by its own stamps), frame N after its warm-up,
-each label's commands summed; and the frame's span, the gate's for this machine
-(tools/gate.json), which is what the model is held to: within 20%.
-
-Runs through tools/gpu (the guard, the lock, the timeout)."""
-
+import argparse
 import json
 import os
-import platform
 import re
 import subprocess
 import sys
-from itertools import combinations
+import tempfile
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-GPU = os.path.join(ROOT, "tools", "gpu")
-UNITS = os.path.join(ROOT, "tools", "cost.json")
-GATE = os.path.join(ROOT, "tools", "gate.json")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WRELA_SIM = os.path.join(ROOT, "toolchain/target/release/wrela-sim")
+DEFAULT_MACHINES = os.path.join(ROOT, "tools/machines")
+DEFAULT_CAL = os.path.join(ROOT, "tools/machines/calibration/global_cal.json")
 
-FEATURES = ["compute_work", "compute_stream", "fragment_work", "fragment_stream", "fragments",
-            "vertices", "commands"]
-
-TALLY = re.compile(r"^tally frame (\d+) (\S+) (\d+) (\d+) (\d+)$")
-DRAWN = re.compile(r"^drawn frame (\d+) (\S+) (\S+) (\d+) (\d+)$")
-STEP = re.compile(r"^step frame (\d+) (dispatch|draw) (\S+) \| (\S+) \| (.*)$")
-TIMED = re.compile(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us$")
+TALLY_RE = re.compile(
+    r"^tally frame (\d+) (\S+) (\d+) (\d+) (\d+)(?: (\d+) (\d+) (\d+))?$"
+)
 
 
-def machine():
-    return "m4" if platform.system() == "Darwin" else "radeon"
+def ensure_sim():
+    if os.path.isfile(WRELA_SIM):
+        return WRELA_SIM
+    r = subprocess.run(
+        ["cargo", "build", "--release", "--bin", "wrela-sim"],
+        cwd=os.path.join(ROOT, "toolchain"),
+    )
+    if r.returncode != 0:
+        sys.exit(r.returncode)
+    return WRELA_SIM
 
 
-def run(build, size, frames, timeout, extra):
-    cmd = [GPU, "--timeout", str(timeout), build, "--size", size, "--frames", str(frames)] + extra
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if p.returncode != 0:
-        sys.stderr.write(p.stdout[-2000:])
-        sys.exit(1)
-    return p.stdout.splitlines()
+def parse_tally_log(path, frame=None):
+    """Parses `tally frame F NAME WORK INVOC STREAM [MEM_BYTES TEX_OPS ATOMIC_OPS]` lines."""
+    by_frame = {}
+    with open(path) as f:
+        for raw in f:
+            m = TALLY_RE.match(raw.strip())
+            if not m:
+                continue
+            fr = int(m.group(1))
+            entry = {
+                "pipeline": m.group(2),
+                "work": int(m.group(3)),
+                "invocations": int(m.group(4)),
+                "stream": int(m.group(5)),
+                "mem_bytes": int(m.group(6) or 0),
+                "tex_ops": int(m.group(7) or 0),
+                "atomic_ops": int(m.group(8) or 0),
+                "transient_render": False,
+            }
+            by_frame.setdefault(fr, []).append(entry)
+    if not by_frame:
+        return []
+    target_f = frame if (frame is not None and frame in by_frame) else max(by_frame.keys())
+    return by_frame[target_f]
 
 
-def counts(lines, frame):
-    """Each label's counts in `frame` of a counting run."""
-    did = {}  # pipeline -> (work, invocations)
-    kind = {}  # pipeline -> dispatch or draw
-    weight = {}  # pipeline -> {label: weight}
-    verts = {}  # label -> vertices drawn
-    cmds = {}  # label -> commands
-    order = []
-    drawn = {}  # (label, pipeline) -> vertices of its indirect draws
-    for line in lines:
-        m = TALLY.match(line)
-        if m and int(m.group(1)) == frame:
-            w, n, st = did.get(m.group(2), (0, 0, 0))
-            did[m.group(2)] = (w + int(m.group(3)), n + int(m.group(4)), st + int(m.group(5)))
+def synthesize_tallies_from_manifest(manifest_path, width=1280, height=720):
+    """If no dynamic `--tally` log was supplied, builds a Level 1+3 proxy pass list from manifest."""
+    m = json.load(open(manifest_path))
+    pixels = width * height
+    out = []
+    for p in m.get("pipelines", []):
+        if p.get("conditional"):
             continue
-        m = DRAWN.match(line)
-        if m and int(m.group(1)) == frame:
-            v = int(m.group(4)) * int(m.group(5))
-            key = (m.group(2), m.group(3))
-            drawn[key] = drawn.get(key, 0) + v
-            verts[m.group(2)] = verts.get(m.group(2), 0) + v
-            continue
-        m = STEP.match(line)
-        if m and int(m.group(1)) == frame:
-            k, label, name, rest = m.group(2), m.group(3), m.group(4), m.group(5)
-            if label not in order:
-                order.append(label)
-            kind[name] = k
-            cmds[label] = cmds.get(label, 0) + 1
-            wgt = 1
-            if k == "dispatch":
-                inv = re.search(r"invocations (\d+)", rest)
-                bound = re.search(r"bound (\d+)", rest)
-                if inv and bound:
-                    wgt = max(int(inv.group(1)) * int(bound.group(1)), 1)
-            else:
-                d = re.search(r"vertices (\d+) x (\d+)", rest)
-                if d:
-                    v = int(d.group(1)) * int(d.group(2))
-                    verts[label] = verts.get(label, 0) + v
-                    wgt = max(v, 1)
-            weight.setdefault(name, {})
-            weight[name][label] = weight[name].get(label, 0) + wgt
-    # An indirect draw's weight is its vertices, read back.
-    for (label, name), v in drawn.items():
-        if name in weight and label in weight[name]:
-            weight[name][label] += v
-    rows = {label: dict.fromkeys(FEATURES, 0.0) for label in order}
-    for label in order:
-        rows[label]["vertices"] = float(verts.get(label, 0))
-        rows[label]["commands"] = float(cmds.get(label, 0))
-    for name, (work, n, stream) in did.items():
-        labels = weight.get(name)
-        if not labels:
-            continue
-        total = sum(labels.values())
-        for label, wgt in labels.items():
-            share = wgt / total
-            if kind.get(name) == "dispatch":
-                rows[label]["compute_work"] += work * share
-                rows[label]["compute_stream"] += stream * share
-            else:
-                rows[label]["fragment_work"] += work * share
-                rows[label]["fragment_stream"] += stream * share
-                rows[label]["fragments"] += n * share
-    return order, rows
-
-
-def measured(lines, frame):
-    out = {}
-    for line in lines:
-        m = TIMED.match(line)
-        if m and int(m.group(1)) == frame:
-            out[m.group(2)] = out.get(m.group(2), 0.0) + float(m.group(3)) / 1000.0
+        sc = p.get("static_cost") or {}
+        work_est = max(
+            int(sc.get("alu_f32", 0))
+            + int(sc.get("alu_int", 0))
+            + 4 * int(sc.get("sfu", 0))
+            + 8 * (int(sc.get("buf_loads", 0)) + int(sc.get("buf_stores", 0)))
+            + 16 * (int(sc.get("tex2d", 0)) + int(sc.get("tex3d", 0))),
+            16,
+        )
+        invoc = pixels // 4
+        out.append(
+            {
+                "pipeline": p["name"],
+                "work": work_est * invoc,
+                "invocations": invoc,
+                "stream": (work_est * invoc) // 32,
+                "mem_bytes": (int(sc.get("buf_loads", 0)) + int(sc.get("buf_stores", 0))) * 16 * invoc,
+                "tex_ops": (int(sc.get("tex2d", 0)) + int(sc.get("tex3d", 0))) * invoc,
+                "atomic_ops": int(sc.get("atomics", 0)) * invoc,
+                "transient_render": False,
+            }
+        )
     return out
 
 
-def solve(a, b):
-    """Least squares `a x = b` by the normal equations (a few unknowns); None if singular."""
-    n = len(a[0])
-    m = [[sum(r[i] * r[j] for r in a) for j in range(n)] + [sum(r[i] * y for r, y in zip(a, b))]
-         for i in range(n)]
-    for c in range(n):
-        p = max(range(c, n), key=lambda r: abs(m[r][c]))
-        if abs(m[p][c]) < 1e-30:
-            return None
-        m[c], m[p] = m[p], m[c]
-        for r in range(n):
-            if r != c:
-                f = m[r][c] / m[c][c]
-                m[r] = [x - f * y for x, y in zip(m[r], m[c])]
-    return [m[i][n] / m[i][i] for i in range(n)]
+def resolve_manifest(p):
+    return os.path.join(p, "manifest.json") if os.path.isdir(p) else p
 
 
-def fit(rows):
-    """Units, none negative, that fit each pass's time best (least squares, each pass's error
-    relative to its time and a floor of 50 us, so a long pass and a short one count alike):
-    every subset of the features solved, the best that has no negative unit kept."""
-    scale = [max(max(r[0][f] for r in rows), 1e-30) for f in FEATURES]
-    best = None
-    for k in range(1, len(FEATURES) + 1):
-        for keep in combinations(range(len(FEATURES)), k):
-            a, b = [], []
-            for x, t in rows:
-                w = 1.0 / max(t, 0.05)
-                a.append([x[FEATURES[i]] / scale[i] * w for i in keep])
-                b.append(t * w)
-            u = solve(a, b)
-            if u is None or any(v < 0 for v in u):
-                continue
-            err = sum((sum(ai * ui for ai, ui in zip(r, u)) - y) ** 2 for r, y in zip(a, b))
-            if best is None or err < best[0]:
-                full = [0.0] * len(FEATURES)
-                for i, v in zip(keep, u):
-                    full[i] = v / scale[i]
-                best = (err, full)
-    return dict(zip(FEATURES, best[1]))
+def main():
+    ap = argparse.ArgumentParser(description="wrela-sim multi-machine cost & calibration tool")
+    ap.add_argument("--diff", nargs=2, metavar=("OLD", "NEW"), help="Diff two build dirs or manifest.json files")
+    ap.add_argument("--sim", metavar="BUILD_DIR", help="Predict multi-machine FPS for a build dir")
+    ap.add_argument("--tally-log", help="Stderr log containing `tally frame ...` lines")
+    ap.add_argument("--tallies-json", help="Pre-parsed JSON array of PassTally entries")
+    ap.add_argument("--frame", type=int, default=None, help="Frame index to read from --tally-log")
+    ap.add_argument("--machines", default=DEFAULT_MACHINES, help="Directory of machine profile JSONs")
+    ap.add_argument("--cal", default=None, help="Global calibration JSON path")
+    ap.add_argument("--baseline", default=None, help="Previous predictions JSON to compute deltas")
+    ap.add_argument("--calibrate", action="store_true", help="Run 4-GPU leave-one-out calibration")
+    ap.add_argument("--manifest", default=None, help="Manifest JSON or build dir for --calibrate")
+    ap.add_argument("--dataset", default=None, help="Ground-truth dataset JSON for --calibrate")
+    ap.add_argument("--write-cal", default=None, help="Save fitted calibration JSON")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
 
+    sim = ensure_sim()
 
-def price(units, x):
-    return sum(units.get(f, 0.0) * x[f] for f in FEATURES)
+    if args.diff:
+        cmd = [sim, "diff", resolve_manifest(args.diff[0]), resolve_manifest(args.diff[1])]
+        if args.json:
+            cmd.append("--json")
+        return subprocess.run(cmd).returncode
 
+    if args.calibrate:
+        if not args.manifest or not args.dataset:
+            ap.error("--calibrate requires --manifest and --dataset")
+        cmd = [sim, "calibrate", "--manifest", resolve_manifest(args.manifest), "--dataset", args.dataset, "--machines", args.machines]
+        if args.write_cal:
+            cmd += ["--write-cal", args.write_cal]
+        if args.json:
+            cmd.append("--json")
+        return subprocess.run(cmd).returncode
 
-def gate_span(scene):
-    try:
-        with open(GATE) as f:
-            return json.load(f)[machine()]["frames"].get(str(scene))
-    except (OSError, KeyError, ValueError):
-        return None
-
-
-def main(argv):
-    if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
-        return 0 if argv else 2
-    if argv[0] == "--fit":
-        files = [a for a in argv[1:] if not a.startswith("--")]
-        rows = []
-        for path in files:
-            with open(path) as f:
-                d = json.load(f)
-            rows += [(r["counts"], r["measured_ms"]) for r in d["rows"] if r["measured_ms"] > 0]
-        units = fit(rows)
-        try:
-            with open(UNITS) as f:
-                table = json.load(f)
-        except OSError:
-            table = {}
-        table[machine()] = {"units_ms": units, "fitted_on": [os.path.basename(p) for p in files]}
-        with open(UNITS, "w") as f:
-            json.dump(table, f, indent=1)
-            f.write("\n")
-        print(f"cost: {machine()}'s units, fitted on {len(rows)} passes:")
-        for k, v in units.items():
-            print(f"  {k:<14} {v:.4g} ms each")
-        return 0
-    build, size, frame, timeout, js, tally, scene = argv[0], "1920x1080", 40, 600, None, None, None
-    i = 1
-    while i < len(argv):
-        a = argv[i]
-        if a in ("--size", "--frame", "--timeout", "--json", "--tally", "--scene") and i + 1 < len(argv):
-            v = argv[i + 1]
-            if a == "--tally":
-                tally = v
-            elif a == "--size":
-                size = v
-            elif a == "--frame":
-                frame = int(v)
-            elif a == "--timeout":
-                timeout = int(v)
-            elif a == "--scene":
-                scene = v
+    if args.sim:
+        manifest_path = resolve_manifest(args.sim)
+        tmp_t = None
+        if args.tallies_json:
+            tallies_path = args.tallies_json
+        else:
+            if args.tally_log:
+                tallies = parse_tally_log(args.tally_log, frame=args.frame)
             else:
-                js = v
-            i += 2
-            continue
-        print(f"cost: unknown option {a}", file=sys.stderr)
-        return 2
-    if tally is None:
-        print("cost: a counting build (`--tally`) is needed", file=sys.stderr)
-        return 2
-    if scene is None:
+                tallies = synthesize_tallies_from_manifest(manifest_path)
+            tf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+            json.dump(tallies, tf)
+            tf.close()
+            tmp_t = tf.name
+            tallies_path = tmp_t
         try:
-            with open(os.path.join(build, "manifest.json")) as f:
-                scene = json.load(f).get("set", {}).get("SCENE")
-        except (OSError, ValueError):
-            scene = None
-    order, rows = counts(run(tally, size, frame + 1, timeout, ["--steps"]), frame)
-    times = measured(run(build, size, frame + 1, timeout, ["--timestamps", "--serial"]), frame)
-    for label in times:
-        if label not in rows:
-            order.append(label)
-            rows[label] = dict.fromkeys(FEATURES, 0.0)
-    try:
-        with open(UNITS) as f:
-            units = json.load(f)[machine()]["units_ms"]
-    except (OSError, KeyError, ValueError):
-        units = None
-    out = []
-    tot_m = tot_t = 0.0
-    print(f"cost of frame {frame} at {size} ({build}), {machine()}: the model against the serial run")
-    print(f"  {'pass':<22} {'model ms':>10} {'measured':>10} {'model/measured':>15}")
-    for label in order:
-        me = times.get(label, 0.0)
-        mo = price(units, rows[label]) if units else 0.0
-        tot_m += mo
-        tot_t += me
-        ratio = f"{mo / me:.2f}x" if me > 0 and mo > 0 else "-"
-        print(f"  {label:<22} {mo:>10.3f} {me:>10.3f} {ratio:>15}")
-        out.append({"label": label, "counts": rows[label], "model_ms": mo, "measured_ms": me})
-    span = gate_span(scene) if scene is not None else None
-    print(f"  {'frame':<22} {tot_m:>10.3f} {tot_t:>10.3f} {(tot_m / tot_t if tot_t else 0):>14.2f}x")
-    if span:
-        print(f"  the gate's span of SCENE {scene}: {span:.2f} ms; the model's frame is "
-              f"{100.0 * (tot_m / span - 1.0):+.1f}% of it")
-    if js:
-        with open(js, "w") as f:
-            json.dump({"frame": frame, "size": size, "scene": scene, "rows": out,
-                       "model_ms": tot_m, "measured_ms": tot_t, "span_ms": span}, f, indent=1)
-    return 0
+            cmd = [sim, "predict", "--manifest", manifest_path, "--tallies", tallies_path, "--machines", args.machines]
+            cal = args.cal or (DEFAULT_CAL if os.path.isfile(DEFAULT_CAL) else None)
+            if cal:
+                cmd += ["--cal", cal]
+            if args.baseline:
+                cmd += ["--baseline", args.baseline]
+            if args.json:
+                cmd.append("--json")
+            return subprocess.run(cmd).returncode
+        finally:
+            if tmp_t:
+                try:
+                    os.remove(tmp_t)
+                except OSError:
+                    pass
+
+    ap.print_help()
+    return 2
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())

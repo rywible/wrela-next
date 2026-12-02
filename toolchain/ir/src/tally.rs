@@ -59,10 +59,28 @@ pub fn add_tally(m: &mut Module, binding: u32, code: u32) -> bool {
         kind: ResourceKind::Private,
         ty: u32_ty,
     });
+    let mem = m.add_resource(Resource {
+        name: "wrela_tally_mem".into(),
+        binding: u32::MAX,
+        kind: ResourceKind::Private,
+        ty: u32_ty,
+    });
+    let tex = m.add_resource(Resource {
+        name: "wrela_tally_tex".into(),
+        binding: u32::MAX,
+        kind: ResourceKind::Private,
+        ty: u32_ty,
+    });
+    let atom = m.add_resource(Resource {
+        name: "wrela_tally_atom".into(),
+        binding: u32::MAX,
+        kind: ResourceKind::Private,
+        ty: u32_ty,
+    });
     let flag = fuel::flag(m, binding);
-    let w = Words { sum, simd, flag, code, u: u32_ty, bt: bool_ty };
-    // Each statement's own work, from an unchanged copy of the module.
-    let costs: Vec<Vec<u64>> = {
+    let w = Words { sum, simd, mem, tex, atom, flag, code, u: u32_ty, bt: bool_ty };
+    // Each statement's own work and dynamic memory/tex/atomic counts, from an unchanged copy.
+    let costs: Vec<Vec<StmtCost>> = {
         let snapshot = m.clone();
         let mut w = ExprWork::new(&snapshot);
         snapshot
@@ -103,25 +121,81 @@ pub fn add_tally(m: &mut Module, binding: u32, code: u32) -> bool {
         let zero = f.let_(&mut start, u32_ty, Expr::Const(Const::U32(0)));
         start.push(Stmt::Store(Place::root(PlaceRoot::Resource(sum)), zero));
         start.push(Stmt::Store(Place::root(PlaceRoot::Resource(simd)), zero));
+        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(mem)), zero));
+        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(tex)), zero));
+        start.push(Stmt::Store(Place::root(PlaceRoot::Resource(atom)), zero));
         start.append(&mut body);
         f.body = start;
     }
     true
 }
 
-/// The own work of each statement of `b` and the blocks in it, in the order [`Tally::block`]
-/// walks them: a `let` or an evaluation its expression's (a call none: the function adds its
-/// own), a store its write's, a branch its test's, anything else none.
-fn own_costs(m: &Module, w: &mut ExprWork<'_>, f: &Function, b: &[Stmt], out: &mut Vec<u64>) {
+#[derive(Clone, Copy, Default)]
+struct StmtCost {
+    work: u64,
+    mem_bytes: u64,
+    tex_ops: u64,
+    atomic_ops: u64,
+}
+
+impl StmtCost {
+    fn add_assign(&mut self, o: StmtCost) {
+        self.work = self.work.saturating_add(o.work);
+        self.mem_bytes = self.mem_bytes.saturating_add(o.mem_bytes);
+        self.tex_ops = self.tex_ops.saturating_add(o.tex_ops);
+        self.atomic_ops = self.atomic_ops.saturating_add(o.atomic_ops);
+    }
+
+    fn is_zero(self) -> bool {
+        self.work == 0 && self.mem_bytes == 0 && self.tex_ops == 0 && self.atomic_ops == 0
+    }
+}
+
+fn storage_place_bytes(m: &Module, p: &Place) -> u64 {
+    if let PlaceRoot::Resource(r) = p.root
+        && let Some(res) = m.resources.get(r.index())
+        && matches!(res.kind, ResourceKind::StorageRead | ResourceKind::StorageReadWrite)
+    {
+        return u64::from(crate::layout::layout(&m.types, res.ty).size.max(4));
+    }
+    0
+}
+
+/// The own work and memory/texture/atomic counts of each statement of `b` and the blocks in it,
+/// in the order [`Tally::block`] walks them.
+fn own_costs(m: &Module, w: &mut ExprWork<'_>, f: &Function, b: &[Stmt], out: &mut Vec<StmtCost>) {
     for s in b {
         let c = match s {
             Stmt::Let(_, e) | Stmt::Eval(e) => match e {
-                Expr::Call(..) => 0,
-                _ => w.of(f, e).unwrap_or(0),
+                Expr::Call(..) => StmtCost::default(),
+                Expr::Load(p) => StmtCost {
+                    work: w.of(f, e).unwrap_or(0),
+                    mem_bytes: storage_place_bytes(m, p),
+                    tex_ops: 0,
+                    atomic_ops: 0,
+                },
+                Expr::Texture(..) | Expr::TextureStore(..) => StmtCost {
+                    work: w.of(f, e).unwrap_or(0),
+                    mem_bytes: 0,
+                    tex_ops: 1,
+                    atomic_ops: 0,
+                },
+                Expr::Atomic(_, p, _) => StmtCost {
+                    work: w.of(f, e).unwrap_or(0),
+                    mem_bytes: storage_place_bytes(m, p),
+                    tex_ops: 0,
+                    atomic_ops: 1,
+                },
+                _ => StmtCost { work: w.of(f, e).unwrap_or(0), ..StmtCost::default() },
             },
-            Stmt::Store(p, _) => store_cost(m, p),
-            Stmt::If { .. } => work::OP,
-            _ => 0,
+            Stmt::Store(p, _) => StmtCost {
+                work: store_cost(m, p),
+                mem_bytes: storage_place_bytes(m, p),
+                tex_ops: 0,
+                atomic_ops: 0,
+            },
+            Stmt::If { .. } => StmtCost { work: work::OP, ..StmtCost::default() },
+            _ => StmtCost::default(),
         };
         out.push(c);
         match s {
@@ -154,12 +228,15 @@ fn store_cost(m: &Module, p: &Place) -> u64 {
         }
 }
 
-/// What the tally writes to: the invocation's own sum, its share of its subgroup's stream, the
-/// flag's buffer and the pipeline's code, and the types `u32` and `bool`.
+/// What the tally writes to: the invocation's own sum, subgroup stream, dynamic storage bytes,
+/// texture ops, atomic ops, the flag buffer, pipeline code, and the types `u32` and `bool`.
 #[derive(Clone, Copy)]
 struct Words {
     sum: ResourceId,
     simd: ResourceId,
+    mem: ResourceId,
+    tex: ResourceId,
+    atom: ResourceId,
     flag: ResourceId,
     code: u32,
     u: TypeId,
@@ -170,19 +247,19 @@ struct Words {
 struct Tally<'a> {
     f: &'a mut Function,
     w: Words,
-    costs: std::vec::IntoIter<u64>,
+    costs: std::vec::IntoIter<StmtCost>,
 }
 
 impl Tally<'_> {
     /// `b` with each straight run's work added where the run ends.
     fn block(&mut self, b: &mut Block) {
         let old = std::mem::take(b);
-        let mut run = 0u64;
+        let mut run = StmtCost::default();
         for mut s in old {
-            let own = self.costs.next().unwrap_or(0);
+            let own = self.costs.next().unwrap_or_default();
             match &mut s {
                 Stmt::If { then, else_, .. } => {
-                    run = run.saturating_add(own);
+                    run.add_assign(own);
                     self.flush(b, &mut run);
                     self.block(then);
                     self.block(else_);
@@ -200,37 +277,55 @@ impl Tally<'_> {
                     self.flush(b, &mut run);
                     add_sum(self.f, b, self.w);
                 }
-                _ => run = run.saturating_add(own),
+                _ => run.add_assign(own),
             }
             b.push(s);
         }
         self.flush(b, &mut run);
     }
 
-    /// `sum += run` at the end of `b`, and the run begun again; and `stream += run` in the first
-    /// of the subgroup's lanes that ran it.
-    fn flush(&mut self, b: &mut Block, run: &mut u64) {
-        if *run == 0 {
+    fn add_private(&mut self, b: &mut Block, res: ResourceId, delta: u64) {
+        if delta == 0 {
             return;
         }
-        let Words { sum, simd, u, bt, .. } = self.w;
-        let at = Place::root(PlaceRoot::Resource(sum));
+        let u = self.w.u;
+        let at = Place::root(PlaceRoot::Resource(res));
         let was = self.f.let_(b, u, Expr::Load(at.clone()));
-        let add =
-            self.f.let_(b, u, Expr::Const(Const::U32((*run).min(u64::from(u32::MAX)) as u32)));
+        let add = self.f.let_(b, u, Expr::Const(Const::U32(delta.min(u64::from(u32::MAX)) as u32)));
         let now = self.f.let_(b, u, Expr::Binary(BinOp::Add, was, add));
         b.push(Stmt::Store(at, now));
-        let one = self.f.let_(b, u, Expr::Const(Const::U32(1)));
-        let before = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::ExclusiveAdd, vec![one]));
-        let zero = self.f.let_(b, u, Expr::Const(Const::U32(0)));
-        let first = self.f.let_(b, bt, Expr::Binary(BinOp::Eq, before, zero));
-        let mut lead = Vec::new();
-        let at = Place::root(PlaceRoot::Resource(simd));
-        let had = self.f.let_(&mut lead, u, Expr::Load(at.clone()));
-        let more = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Add, had, add));
-        lead.push(Stmt::Store(at, more));
-        b.push(Stmt::If { cond: first, then: lead, else_: Vec::new() });
-        *run = 0;
+    }
+
+    /// `sum += run.work` (and `mem`, `tex`, `atom`), and `stream += run.work` in the first
+    /// active lane of each subgroup.
+    fn flush(&mut self, b: &mut Block, run: &mut StmtCost) {
+        if run.is_zero() {
+            return;
+        }
+        let Words { sum, simd, mem, tex, atom, u, bt, .. } = self.w;
+        if run.work > 0 {
+            let at = Place::root(PlaceRoot::Resource(sum));
+            let was = self.f.let_(b, u, Expr::Load(at.clone()));
+            let add = self
+                .f
+                .let_(b, u, Expr::Const(Const::U32(run.work.min(u64::from(u32::MAX)) as u32)));
+            let now = self.f.let_(b, u, Expr::Binary(BinOp::Add, was, add));
+            b.push(Stmt::Store(at, now));
+            let one = self.f.let_(b, u, Expr::Const(Const::U32(1)));
+            let before = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::ExclusiveAdd, vec![one]));
+            let zero = self.f.let_(b, u, Expr::Const(Const::U32(0)));
+            let first = self.f.let_(b, bt, Expr::Binary(BinOp::Eq, before, zero));
+            let mut lead = Vec::new();
+            let at = Place::root(PlaceRoot::Resource(simd));
+            let had = self.f.let_(&mut lead, u, Expr::Load(at.clone()));
+            let more = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Add, had, add));
+            lead.push(Stmt::Store(at, more));
+            b.push(Stmt::If { cond: first, then: lead, else_: Vec::new() });
+        }
+        self.add_private(b, mem, run.mem_bytes);
+        self.add_private(b, tex, run.tex_ops);
+        self.add_private(b, atom, run.atomic_ops);
+        *run = StmtCost::default();
     }
 }
 
@@ -268,8 +363,8 @@ fn add_wide(f: &mut Function, out: &mut Block, w: Words, k: u32, value: ValueId)
     out.push(Stmt::If { cond: wrapped, then, else_: Vec::new() });
 }
 
-/// The invocation's sum, one invocation and its share of its subgroup's stream into its
-/// pipeline's words (each a low word and its carry).
+/// Adds the invocation's work, count, subgroup stream, dynamic storage bytes, texture ops, and
+/// atomic ops into its pipeline's 12 words in the flag buffer.
 fn add_sum(f: &mut Function, out: &mut Block, w: Words) {
     let s = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.sum))));
     add_wide(f, out, w, 0, s);
@@ -277,4 +372,10 @@ fn add_sum(f: &mut Function, out: &mut Block, w: Words) {
     add_wide(f, out, w, 2, one);
     let g = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.simd))));
     add_wide(f, out, w, 4, g);
+    let mb = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.mem))));
+    add_wide(f, out, w, 6, mb);
+    let tx = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.tex))));
+    add_wide(f, out, w, 8, tx);
+    let at = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.atom))));
+    add_wide(f, out, w, 10, at);
 }

@@ -1,0 +1,303 @@
+//! Level 3 + Level 4 Barrier-DAG critical-path simulator combining roofline units, wave
+//! quantization, Level 2 occupancy, Level 4 cache & latency hiding, and TBDR/IMR traffic.
+
+use crate::cache::{self, TraceEvent};
+use crate::machine::MachineProfile;
+use crate::scheduler;
+use crate::tbdr;
+use crate::vendor::{self, ObservedVendorStats};
+use serde::{Deserialize, Serialize};
+use wrela_abi::manifest::{Pipeline, Stage, StaticCost};
+
+/// Global physical calibration multipliers fit on 3 GPUs and cross-validated on the 4th.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct GlobalCalibration {
+    pub alu_scale: f64,
+    pub sfu_scale: f64,
+    pub tex_scale: f64,
+    pub mem_scale: f64,
+    pub latency_scale: f64,
+    pub launch_scale: f64,
+}
+
+impl Default for GlobalCalibration {
+    fn default() -> Self {
+        Self {
+            alu_scale: 1.0,
+            sfu_scale: 1.0,
+            tex_scale: 1.0,
+            mem_scale: 1.0,
+            latency_scale: 1.0,
+            launch_scale: 1.0,
+        }
+    }
+}
+
+/// Dynamic hardware-independent measurements for one pass in a frame (`--tally` output).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PassTally {
+    pub pipeline: String,
+    pub work: u64,
+    pub invocations: u64,
+    pub stream: u64,
+    #[serde(default)]
+    pub mem_bytes: u64,
+    #[serde(default)]
+    pub tex_ops: u64,
+    #[serde(default)]
+    pub atomic_ops: u64,
+    #[serde(default)]
+    pub transient_render: bool,
+    /// Optional real 1% warp trace events captured on GPU.
+    #[serde(default)]
+    pub trace: Vec<TraceEvent>,
+    #[serde(default = "default_sample_scale")]
+    pub trace_sample_scale: f64,
+}
+
+fn default_sample_scale() -> f64 {
+    64.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PassPrediction {
+    pub pipeline: String,
+    pub predicted_us: f64,
+    pub bottleneck: String,
+    pub occupancy: f64,
+    pub l1_hit_rate: f64,
+    pub l2_hit_rate: f64,
+    pub tile_spill: bool,
+    pub unit_us: UnitBreakdown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct UnitBreakdown {
+    pub launch: f64,
+    pub alu: f64,
+    pub sfu: f64,
+    pub tex: f64,
+    pub l2: f64,
+    pub dram: f64,
+    pub rop: f64,
+    pub latency: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FramePrediction {
+    pub machine: String,
+    pub display_name: String,
+    pub predicted_ms: f64,
+    pub predicted_fps: f64,
+    pub top_bottleneck: String,
+    pub tile_spills: usize,
+    pub passes: Vec<PassPrediction>,
+}
+
+/// Simulates one full frame across all tallied passes on `machine`.
+pub fn simulate_frame(
+    machine: &MachineProfile,
+    pipelines: &[Pipeline],
+    tallies: &[PassTally],
+    observed_vendor: Option<&std::collections::HashMap<String, ObservedVendorStats>>,
+    cal: GlobalCalibration,
+) -> FramePrediction {
+    let mut pass_preds = Vec::with_capacity(tallies.len());
+    let mut total_us = 0.0;
+    let mut tile_spills = 0usize;
+    let mut bottleneck_weights: std::collections::BTreeMap<&'static str, f64> =
+        std::collections::BTreeMap::new();
+
+    for tally in tallies {
+        let pipe = pipelines.iter().find(|p| p.name == tally.pipeline);
+        let sc = pipe.and_then(|p| p.static_cost).unwrap_or(StaticCost {
+            alu_f32: 64,
+            alu_f16: 0,
+            sfu: 8,
+            alu_int: 16,
+            buf_loads: 4,
+            buf_stores: 1,
+            tex2d: 1,
+            tex3d: 0,
+            atomics: 0,
+            peak_live_scalars: 32,
+            non_uniform_branches: 2,
+        });
+        let kept = pipe.map_or(0, |p| p.kept);
+        let obs = observed_vendor.and_then(|m| m.get(&tally.pipeline));
+        let vstats = vendor::estimate_vendor_stats(machine, sc, kept, obs);
+
+        // Effective wave count & subgroup divergence amplification (`stream` vs `work`).
+        let wave_w = f64::from(machine.wave_width.max(1));
+        let waves = (tally.invocations as f64 / wave_w).ceil().max(1.0);
+        // Subgroup stream captures branch/loop divergence across lanes!
+        let lane_work = tally.work.max(1) as f64;
+        let stream_work = if tally.stream > 0 {
+            (tally.stream as f64) * wave_w
+        } else {
+            lane_work
+        };
+        let eff_work = stream_work.max(lane_work);
+        let div_ratio = (eff_work / lane_work).clamp(1.0, 16.0);
+
+        // Split dynamic `eff_work` into ALU / SFU / TEX proportions using Level 1 `StaticCost`.
+        let w_alu_f32 = f64::from(sc.alu_f32 + sc.alu_int);
+        let w_alu_f16 = f64::from(sc.alu_f16);
+        let w_sfu = f64::from(sc.sfu) * 4.0;
+        let w_tex = f64::from(sc.tex2d + sc.tex3d) * 16.0;
+        let w_mem = f64::from(sc.buf_loads + sc.buf_stores + sc.atomics) * 8.0;
+        let w_sum = (w_alu_f32 + w_alu_f16 + w_sfu + w_tex + w_mem).max(1.0);
+
+        let dyn_f32 = eff_work * (w_alu_f32 / w_sum);
+        let dyn_f16 = eff_work * (w_alu_f16 / w_sum);
+        let dyn_sfu = (eff_work * (w_sfu / w_sum)) / 4.0;
+
+        // Dynamic texture & memory counts (from extended `--tally` when present, else static ratio).
+        let dyn_tex_ops = if tally.tex_ops > 0 {
+            tally.tex_ops as f64 * div_ratio.sqrt()
+        } else {
+            (eff_work * (w_tex / w_sum)) / 16.0
+        };
+        let tex3d_frac = if sc.tex2d + sc.tex3d > 0 {
+            f64::from(sc.tex3d) / f64::from(sc.tex2d + sc.tex3d)
+        } else {
+            0.0
+        };
+        let dyn_tex3d = dyn_tex_ops * tex3d_frac;
+        let dyn_tex2d = dyn_tex_ops * (1.0 - tex3d_frac);
+
+        let dyn_mem_bytes = if tally.mem_bytes > 0 {
+            tally.mem_bytes
+        } else {
+            ((eff_work * (w_mem / w_sum)) / 8.0 * 16.0) as u64
+        };
+
+        // Level 4 cache simulation (real 1% trace if provided, else deterministic spatial trace).
+        let cache_rep = if !tally.trace.is_empty() {
+            cache::simulate_trace(machine, &tally.trace, tally.trace_sample_scale)
+        } else {
+            let (syn, scale) = cache::synthesize_pass_trace(
+                tally.invocations,
+                dyn_mem_bytes,
+                dyn_tex_ops as u64,
+                sc.tex2d,
+                sc.tex3d,
+                div_ratio,
+            );
+            cache::simulate_trace(machine, &syn, scale)
+        };
+
+        // Level 4 TBDR vs IMR render-target traffic.
+        let render_tr = match pipe.map(|p| &p.stage) {
+            Some(Stage::Render { targets, .. }) => {
+                tbdr::simulate_render_traffic(machine, targets, tally.invocations, tally.transient_render)
+            }
+            _ => tbdr::RenderTraffic::default(),
+        };
+        if render_tr.tile_spill {
+            tile_spills += 1;
+        }
+
+        // Scratch spill traffic into L1/L2/DRAM if `scratch_spill_bytes > 0`.
+        let spill_l2_bytes = if vstats.scratch_spill_bytes > 64 {
+            (tally.invocations as f64) * f64::from(vstats.scratch_spill_bytes - 64) * 0.5
+        } else {
+            0.0
+        };
+
+        // Level 3 parallel hardware unit times (us).
+        let t_alu = cal.alu_scale
+            * (dyn_f32 / machine.alu_f32_ops_per_us().max(1.0)
+                + dyn_f16 / machine.alu_f16_ops_per_us().max(1.0));
+        let t_sfu = cal.sfu_scale * (dyn_sfu / machine.sfu_ops_per_us().max(1.0));
+        let t_tex = cal.tex_scale
+            * (dyn_tex2d / machine.tex2d_ops_per_us().max(1.0)
+                + dyn_tex3d / machine.tex3d_ops_per_us().max(1.0));
+        let t_l2 = cal.mem_scale
+            * ((cache_rep.l2_bytes + render_tr.l2_bytes + spill_l2_bytes)
+                / machine.l2_bytes_per_us().max(1.0));
+        let t_dram = cal.mem_scale
+            * ((cache_rep.dram_bytes + render_tr.dram_bytes + spill_l2_bytes * 0.25)
+                / machine.dram_bytes_per_us().max(1.0));
+        let t_rop = if render_tr.attachment_bytes_per_pixel > 0 {
+            (tally.invocations as f64) / machine.rop_pixels_per_us().max(1.0)
+        } else {
+            0.0
+        };
+
+        // Level 4 warp-scheduler latency hiding.
+        let lat_rep = scheduler::simulate_latency(machine, &vstats, &cache_rep, sc, waves, eff_work);
+        let t_latency = cal.latency_scale * lat_rep.stall_us;
+
+        // Wave quantization tail penalty: partial final wave across CUs.
+        let active_total = f64::from(machine.compute_units * vstats.active_waves_per_cu).max(1.0);
+        let wave_quant = (waves / active_total).ceil() / (waves / active_total).max(0.25);
+        let wave_quant = wave_quant.clamp(1.0, 2.0);
+        // Occupancy factor: low occupancy reduces ability to saturate dual-issue pipelines.
+        let occ_factor = 1.0 + 0.35 * (1.0 - vstats.occupancy);
+
+        let t_launch = cal.launch_scale * (machine.launch_overhead_us + machine.barrier_overhead_us);
+
+        let candidates: [(&'static str, f64); 7] = [
+            ("ALU", t_alu),
+            ("SFU", t_sfu),
+            (if tex3d_frac >= 0.4 { "3D_TEX" } else { "2D_TEX" }, t_tex),
+            ("L2_CACHE", t_l2),
+            (if render_tr.tile_spill { "TILE_SPILL" } else { "DRAM" }, t_dram),
+            ("ROP", t_rop),
+            (if vstats.occupancy < 0.35 { "OCCUPANCY" } else { "LATENCY" }, t_latency),
+        ];
+        let (mut top_name, mut top_us) = ("LAUNCH", 0.0f64);
+        for (name, val) in candidates {
+            if val > top_us {
+                top_us = val;
+                top_name = name;
+            }
+        }
+        let body_us = top_us * occ_factor * wave_quant;
+        let pass_us = (t_launch + body_us) * machine.calibration_scale;
+        if t_launch > body_us {
+            top_name = "LAUNCH";
+        }
+
+        *bottleneck_weights.entry(top_name).or_insert(0.0) += pass_us;
+        total_us += pass_us;
+
+        pass_preds.push(PassPrediction {
+            pipeline: tally.pipeline.clone(),
+            predicted_us: pass_us,
+            bottleneck: top_name.into(),
+            occupancy: vstats.occupancy,
+            l1_hit_rate: cache_rep.l1_hit_rate,
+            l2_hit_rate: cache_rep.l2_hit_rate,
+            tile_spill: render_tr.tile_spill,
+            unit_us: UnitBreakdown {
+                launch: t_launch,
+                alu: t_alu,
+                sfu: t_sfu,
+                tex: t_tex,
+                l2: t_l2,
+                dram: t_dram,
+                rop: t_rop,
+                latency: t_latency,
+            },
+        });
+    }
+
+    let top_bottleneck = bottleneck_weights
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or_else(|| "NONE".into(), |(k, _)| k.to_string());
+    let predicted_ms = total_us / 1000.0;
+    let predicted_fps = if predicted_ms > 0.001 { 1000.0 / predicted_ms } else { 0.0 };
+
+    FramePrediction {
+        machine: machine.name.clone(),
+        display_name: machine.display_name.clone(),
+        predicted_ms,
+        predicted_fps,
+        top_bottleneck,
+        tile_spills,
+        passes: pass_preds,
+    }
+}

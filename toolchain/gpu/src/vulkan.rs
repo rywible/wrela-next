@@ -79,6 +79,9 @@ struct Shared {
     pipeline_cache: vk::PipelineCache,
     pipeline_cache_path: Option<std::path::PathBuf>,
     pipeline_cache_initial_len: usize,
+    /// `VK_KHR_pipeline_executable_properties` device loader when supported by the GPU driver
+    /// (NVIDIA/AMD/Intel on Linux/Windows) for Level 2 vendor register & spill statistics.
+    exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
     /// The table of views and samplers.
     table: Table,
     /// Host-visible buffers staged writes are copied into, reused once their submission is done.
@@ -551,15 +554,22 @@ impl Device {
             let present_wait = swapchain
                 && device_has(ash::khr::present_id::NAME)
                 && device_has(ash::khr::present_wait::NAME);
+            let has_exec_props = device_has(ash::khr::pipeline_executable_properties::NAME);
             let mut device_extensions: Vec<*const i8> =
                 if swapchain { vec![ash::khr::swapchain::NAME.as_ptr()] } else { Vec::new() };
             if present_wait {
                 device_extensions.push(ash::khr::present_id::NAME.as_ptr());
                 device_extensions.push(ash::khr::present_wait::NAME.as_ptr());
             }
+            if has_exec_props {
+                device_extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
             let mut on_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
             let mut on_wait =
                 vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+            let mut on_exec_props =
+                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+                    .pipeline_executable_info(true);
             let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&device_extensions)
@@ -570,9 +580,14 @@ impl Device {
             if present_wait {
                 info = info.push_next(&mut on_id).push_next(&mut on_wait);
             }
+            if has_exec_props {
+                info = info.push_next(&mut on_exec_props);
+            }
             let raw = instance
                 .create_device(physical, &info, None)
                 .map_err(|e| Error(format!("Vulkan made no device: {e}")))?;
+            let exec_props = has_exec_props
+                .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &raw));
             let queue = raw.get_device_queue(queue_family, 0);
             let mut timeline_type = vk::SemaphoreTypeCreateInfo::default()
                 .semaphore_type(vk::SemaphoreType::TIMELINE)
@@ -697,6 +712,7 @@ impl Device {
                 pipeline_cache,
                 pipeline_cache_path,
                 pipeline_cache_initial_len,
+                exec_props,
                 table,
                 belt: Mutex::new(Belt::default()),
                 heap: Mutex::new(Heap::default()),
@@ -1296,8 +1312,17 @@ impl Device {
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(desc.module.raw.raw)
             .name(&name);
-        let info =
-            vk::ComputePipelineCreateInfo::default().stage(stage).layout(desc.layout.0.pipeline);
+        let flags = if self.0.exec_props.is_some()
+            && std::env::var_os("WRELA_PIPELINE_STATS").is_some()
+        {
+            vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+        } else {
+            vk::PipelineCreateFlags::empty()
+        };
+        let info = vk::ComputePipelineCreateInfo::default()
+            .flags(flags)
+            .stage(stage)
+            .layout(desc.layout.0.pipeline);
         // SAFETY: a pipeline from a live module and layout.
         let raw = unsafe {
             self.raw().create_compute_pipelines(self.0.pipeline_cache, &[info], None).map_err(
@@ -1308,6 +1333,55 @@ impl Device {
             raw: Arc::new(RawPipeline { device: self.shared(), raw }),
             layout: desc.layout.0.clone(),
         })
+    }
+
+    /// Queries vendor compiler statistics (registers, local scratch spills, binary size, etc.)
+    /// via `VK_KHR_pipeline_executable_properties` when supported by the Vulkan driver.
+    pub fn compute_executable_stats(
+        &self,
+        pipeline: &ComputePipeline,
+    ) -> Vec<(String, String)> {
+        let Some(ext) = &self.0.exec_props else {
+            return Vec::new();
+        };
+        let pipe_info = vk::PipelineInfoKHR::default().pipeline(pipeline.raw.raw);
+        // SAFETY: `pipeline.raw.raw` is a live Vulkan pipeline created on this device.
+        let execs = match unsafe { ext.get_pipeline_executable_properties(&pipe_info) } {
+            Ok(e) => e,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for (idx, _ex) in execs.iter().enumerate() {
+            let ex_info = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline.raw.raw)
+                .executable_index(idx as u32);
+            let Ok(stats) = (unsafe { ext.get_pipeline_executable_statistics(&ex_info) }) else {
+                continue;
+            };
+            for st in stats {
+                let name = cstr(&st.name);
+                // SAFETY: `st.format` tags the active field of `st.value`.
+                let val = unsafe {
+                    match st.format {
+                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => {
+                            format!("{}", st.value.b32 != 0)
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::INT64 => {
+                            format!("{}", st.value.i64)
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => {
+                            format!("{}", st.value.u64)
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => {
+                            format!("{:.3}", st.value.f64)
+                        }
+                        _ => continue,
+                    }
+                };
+                out.push((name, val));
+            }
+        }
+        out
     }
 
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDesc<'_>) -> Result<RenderPipeline> {

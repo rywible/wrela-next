@@ -802,6 +802,11 @@ impl Device {
         })
     }
 
+    /// Metal uses `kernel_report` instead of Vulkan's `VK_KHR_pipeline_executable_properties`.
+    pub fn compute_executable_stats(&self, _pipeline: &ComputePipeline) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDesc<'_>) -> Result<RenderPipeline> {
         autoreleasepool(|_| {
             let vertex = function(&desc.module.library, desc.vertex_entry)?;
