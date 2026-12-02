@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Remote Colab GPU devloop for non-perf feature, game, and correctness work.
+"""Colab-first GPU devloop and multi-agent swarm broker.
 
 Usage:
-    tools/colab up [--gpu T4|L4|A100|G4|H100] [--high-mem] [--no-build]
+    tools/colab up [--gpu L4|T4|A100|G4|H100] [--high-mem] [--no-build] [--no-bin-cache]
     tools/colab sync
     tools/colab test [pkg ...]
     tools/colab shot [--scene N] [--view V] [--set K=V ...] [--frame N] [--size WxH]
@@ -15,50 +15,62 @@ Usage:
     tools/colab ssh [-- <command...>]
     tools/colab down [--all]
 
+    tools/colab broker start [--gpu L4,T4] [--workers N] [--port 7740] [--idle-mins 30] [--foreground]
+    tools/colab broker status
+    tools/colab broker stop
+    tools/colab swarm-test [--clients 10] [--build DIR] [--size 320x208] [--frames 2]
+
 Global options (before the subcommand, or via environment):
     --session NAME     Colab session name (default: per-worktree `wrela-<hash>`, or WRELA_COLAB_SESSION)
-    --gpu TYPE         Default GPU for `up` (default: T4, or WRELA_COLAB_GPU)
+    --gpu SPEC         GPU or comma-separated fallback list (default: L4,T4:high-mem,T4 or WRELA_COLAB_GPU)
+    --broker URL       Local swarm broker URL (default: http://127.0.0.1:7740 or WRELA_COLAB_BROKER)
 
-How it stays fast and reliable:
-- Each worktree gets its own isolated session name (`wrela-<8-hex>`), so parallel agents/worktrees
-  never collide on the same VM.
-- Uses a dedicated SSH key (`~/.wrela/colab/id_ed25519`) and a single OpenSSH ControlMaster tunnel
-  over `colab ssh --proxy-mode`, avoiding Colab's single-SSH-session HTTP 429 limit and keeping
-  repeated sync/run/pull calls sub-second.
-- Bootstraps `/etc/vulkan/icd.d/nvidia_icd.json` pointing at `/usr/lib64-nvidia/libEGL_nvidia.so.0`
-  (headless NVIDIA Vulkan 1.4), installs Linux build/validation deps (`libasound2-dev`,
-  `libudev-dev`, `spirv-tools`, `vulkan-validationlayers`, `rsync`, `ffmpeg`) and the pinned Rust
-  toolchain from `toolchain/rust-toolchain.toml`.
-- Preserves remote `toolchain/target`, `~/.wrela`, and `~/.cache/wrela` across incremental `rsync`
-  syncs so `.wrela` edits need zero Rust rebuilds and shader/contract/pipeline caches stay warm.
-- `shot --local-build` cross-compiles `--target vulkan` on the local CPU (touching zero local GPU),
-  uploads only the small build directory, and renders on the Colab GPU for the fastest edit-to-PNG
-  turnaround on low-vCPU GPUs like T4.
-
-Remember: Colab GPUs (NVIDIA Vulkan) are for correctness, visual lookdev, shader validation, and
-non-perf iteration. M4 performance marks (`tools/gate.json`) and final gate sign-off still run on
-the M4. Always run `tools/colab down` when finished so idle VMs do not burn compute units.
+How it stays fast, cheap, and swarm-safe:
+- Primary machine is Colab L4 (24 GiB VRAM, 12 vCPU, 53 GiB RAM) with automatic fallback to
+  T4:high-mem and T4 if Colab's L4 pool returns HTTP 503.
+- Caches prebuilt Linux `wrela` and `wrela-host` binaries locally in `~/.wrela/colab/bin-cache/`
+  keyed by the SHA-256 of `toolchain/`, so fresh Colab VMs boot warm in ~15-20s instead of
+  recompiling Rust.
+- `tools/colab broker` holds one OpenSSH ControlMaster + port forward per Colab VM and serves
+  content-addressed delta builds + queued isolated GPU runs to 10-50 concurrent local agents with
+  zero HTTP 429 SSH collisions and automatic idle VM shutdown.
 """
 
+import base64
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
+import socket
+import statistics
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 TOOLS = os.path.join(ROOT, "tools")
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".wrela", "colab")
 CTL_DIR = os.path.join(STATE_DIR, "ctl")
 SESS_DIR = os.path.join(STATE_DIR, "sessions")
+BIN_CACHE_DIR = os.path.join(STATE_DIR, "bin-cache")
+BROKER_STATE = os.path.join(STATE_DIR, "broker.json")
+BROKER_LOG = os.path.join(STATE_DIR, "broker.log")
 KEY_PATH = os.path.join(STATE_DIR, "id_ed25519")
 REMOTE_ROOT = "/content/wrela-next"
+REMOTE_WORKER_SCRIPT = "/content/wrela-worker.py"
+REMOTE_WORKER_PORT = 7741
 BOOTSTRAP_STAMP = "/content/.wrela-bootstrapped-v1"
-DEFAULT_GPU = os.environ.get("WRELA_COLAB_GPU", "T4")
+DEFAULT_GPU_SPEC = os.environ.get("WRELA_COLAB_GPU", "L4,T4:high-mem,T4")
+DEFAULT_BROKER_URL = os.environ.get("WRELA_COLAB_BROKER", "http://127.0.0.1:7740")
+ASSIGN_TIMEOUT_S = 75
 
 RSYNC_EXCLUDES = [
     ".git",
@@ -81,7 +93,6 @@ set -euo pipefail
 echo "[colab-bootstrap] host: $(uname -m), CPUs: $(nproc), RAM: $(free -h | awk '/Mem:/{print $2}')"
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 
-# 1. Headless NVIDIA Vulkan ICD (libEGL_nvidia exposes Vulkan without X11/GLX).
 mkdir -p /etc/vulkan/icd.d
 ICD_LIB=""
 for cand in /usr/lib64-nvidia/libEGL_nvidia.so.0 /usr/lib64-nvidia/libGLX_nvidia.so.0; do
@@ -104,9 +115,8 @@ cat > /etc/vulkan/icd.d/nvidia_icd.json <<EOF
 }
 EOF
 
-# Verify hardware Vulkan 1.3+ enumerates before doing heavier work.
 VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json python3 - <<'PY'
-import ctypes, os
+import ctypes
 vk = ctypes.CDLL("libvulkan.so.1")
 class App(ctypes.Structure):
     _fields_ = [("sType", ctypes.c_int), ("pNext", ctypes.c_void_p), ("pApplicationName", ctypes.c_char_p),
@@ -137,19 +147,16 @@ print(f"[colab-bootstrap] Vulkan OK: {p.deviceName.decode()} (Vulkan {maj}.{mino
 vk.vkDestroyInstance(inst, None)
 PY
 
-# 2. System build, shader-validation, sync, and media packages.
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq install -y --no-install-recommends \
   libasound2-dev libudev-dev spirv-tools vulkan-validationlayers \
   rsync pkg-config build-essential ffmpeg ca-certificates curl >/dev/null
 
-# 3. Rustup (pinned channel comes from toolchain/rust-toolchain.toml on first cargo/rustup invocation).
 if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
 fi
 
-# 4. Shell environment profile for interactive ssh.
 cat > /etc/profile.d/wrela-colab.sh <<'EOF'
 export PATH="$HOME/.cargo/bin:$PATH"
 export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
@@ -190,9 +197,46 @@ def default_session():
     return f"wrela-{digest}"
 
 
+def parse_gpu_candidates(spec, high_mem_flag=False):
+    """Parses e.g. `L4,T4:high-mem,T4` into `[(gpu, high_mem), ...]`."""
+    out = []
+    for part in spec.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if ":" in p:
+            g, mod = p.split(":", 1)
+            out.append((g.strip().upper(), mod.strip().lower() in ("high-mem", "highmem", "hm")))
+        else:
+            out.append((p.upper(), high_mem_flag))
+    return out or [("L4", False), ("T4", True), ("T4", False)]
+
+
+def toolchain_hash():
+    """Content SHA-256 of Rust toolchain sources + Cargo manifests (excluding target/ and tests/)."""
+    h = hashlib.sha256()
+    tc = os.path.join(ROOT, "toolchain")
+    skip = {os.path.join(tc, "target"), os.path.join(tc, "tests"), os.path.join(tc, "fixtures")}
+    paths = []
+    for dp, dns, fns in os.walk(tc):
+        dns[:] = sorted(d for d in dns if os.path.join(dp, d) not in skip)
+        for fn in sorted(fns):
+            if fn.endswith(".rs") or fn in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
+                full = os.path.join(dp, fn)
+                paths.append((os.path.relpath(full, tc), full))
+    for rel, full in sorted(paths):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        with open(full, "rb") as f:
+            h.update(f.read())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
 def ensure_local_state():
     os.makedirs(CTL_DIR, mode=0o700, exist_ok=True)
     os.makedirs(SESS_DIR, mode=0o700, exist_ok=True)
+    os.makedirs(BIN_CACHE_DIR, mode=0o700, exist_ok=True)
     if not os.path.isfile(KEY_PATH):
         info(f"generating dedicated SSH key {KEY_PATH}")
         r = subprocess.run(
@@ -207,7 +251,6 @@ def ensure_local_state():
 
 
 def ctl_path(session):
-    # Keep Unix domain socket paths short (<104 bytes on macOS).
     h = hashlib.sha256(session.encode("utf-8")).hexdigest()[:12]
     return os.path.join(CTL_DIR, f"s-{h}.sock")
 
@@ -283,7 +326,6 @@ def control_alive(session):
 
 
 def ensure_tunnel(session, retries=4):
-    """Opens or verifies the multiplexed SSH master connection with retry-on-429 backoff."""
     ensure_local_state()
     if control_alive(session):
         return
@@ -374,45 +416,45 @@ def pull_path(session, remote_path, local_path=None):
     info(f"pulled {remote_path} -> {local_path}")
 
 
-# ---- subcommands ---------------------------------------------------------------------------------
-
-
-def cmd_up(session, argv, default_gpu):
-    gpu = default_gpu
-    high_mem = False
-    do_build = True
-    i = 0
-    while i < len(argv):
-        a = argv[i]
-        if a == "--gpu" and i + 1 < len(argv):
-            gpu = argv[i + 1].upper()
-            i += 2
-        elif a == "--high-mem":
-            high_mem = True
-            i += 1
-        elif a == "--no-build":
-            do_build = False
-            i += 1
-        elif a in ("-h", "--help"):
-            print(__doc__.strip())
-            return 0
-        else:
-            die(f"up: unknown argument `{a}`", 2)
-
-    ensure_local_state()
-    if session_is_active(session):
-        info(f"reusing active session `{session}`")
-    else:
-        close_control_socket(session)
+def provision_with_fallback(session, candidates):
+    """Creates a Colab session trying each `(gpu, high_mem)` candidate with bounded timeout."""
+    close_control_socket(session)
+    for gpu, high_mem in candidates:
         cmd = [colab_bin(), "new", "-s", session, "--gpu", gpu]
         if high_mem:
             cmd.append("--high-mem")
-        info(f"creating session `{session}` (--gpu {gpu}" + (" --high-mem" if high_mem else "") + ")...")
-        r = subprocess.run(cmd)
-        if r.returncode != 0:
-            die(f"`colab new` failed for `--gpu {gpu}` (try `--gpu T4` or retry if Colab returned 503)")
+        label = f"{gpu}" + (" --high-mem" if high_mem else "")
+        info(f"allocating `{session}` ({label}, timeout {ASSIGN_TIMEOUT_S}s)...")
+        proc = subprocess.Popen(cmd, start_new_session=True)
+        try:
+            rc = proc.wait(timeout=ASSIGN_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            info(f"`{label}` assignment timed out after {ASSIGN_TIMEOUT_S}s; trying next fallback...")
+            if session_is_active(session):
+                subprocess.run([colab_bin(), "stop", "-s", session], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            continue
+        if rc == 0:
+            return gpu, high_mem
+        info(f"`{label}` unavailable (exit {rc}); trying next fallback...")
+    die(f"could not allocate any Colab GPU from {candidates}")
 
-    # Check if already bootstrapped on this VM.
+
+def ensure_session_ready(session, candidates, *, do_build=True, use_bin_cache=True):
+    ensure_local_state()
+    chosen_gpu, chosen_hm = candidates[0]
+    if session_is_active(session):
+        info(f"reusing active session `{session}`")
+        meta = load_meta(session)
+        chosen_gpu = meta.get("gpu", chosen_gpu)
+        chosen_hm = meta.get("high_mem", chosen_hm)
+    else:
+        chosen_gpu, chosen_hm = provision_with_fallback(session, candidates)
+
     chk = ssh_exec(session, f"test -f {shlex.quote(BOOTSTRAP_STAMP)}", capture=True, env_prefix=False)
     if chk.returncode != 0:
         info("bootstrapping Vulkan ICD, Linux build deps, and rustup...")
@@ -424,31 +466,399 @@ def cmd_up(session, argv, default_gpu):
 
     sync_repo(session)
 
-    # Ensure pinned Rust toolchain from toolchain/rust-toolchain.toml is installed.
-    info("ensuring pinned Rust toolchain from toolchain/rust-toolchain.toml...")
-    r = ssh_exec(session, f"cd {REMOTE_ROOT}/toolchain && rustup show active-toolchain")
-    if r.returncode != 0:
-        die("rustup toolchain setup failed")
-
     if do_build:
-        info("building wrela and wrela-host (release) on Colab...")
-        build_script = (
-            f"set -euo pipefail; cd {REMOTE_ROOT}/toolchain; "
-            "cargo build --release -p wrela -p wrela-host; "
-            "touch target/release/.built-wrela target/release/.built-wrela-host"
-        )
-        r = ssh_exec(session, build_script)
-        if r.returncode != 0:
-            die("remote cargo build failed")
+        tc_hash = toolchain_hash()
+        cdir = os.path.join(BIN_CACHE_DIR, tc_hash)
+        cached_wrela = os.path.join(cdir, "wrela")
+        cached_host = os.path.join(cdir, "wrela-host")
+        if use_bin_cache and os.path.isfile(cached_wrela) and os.path.isfile(cached_host):
+            t0 = time.time()
+            ssh_exec(session, f"mkdir -p {REMOTE_ROOT}/toolchain/target/release", capture=True)
+            up = subprocess.run(
+                rsync_cmd(
+                    session,
+                    [cached_wrela, cached_host, f"root@colab:{REMOTE_ROOT}/toolchain/target/release/"],
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if up.returncode != 0:
+                die(f"uploading cached binaries failed:\n{up.stdout}")
+            ssh_exec(
+                session,
+                f"chmod +x {REMOTE_ROOT}/toolchain/target/release/wrela {REMOTE_ROOT}/toolchain/target/release/wrela-host && "
+                f"touch {REMOTE_ROOT}/toolchain/target/release/.built-wrela {REMOTE_ROOT}/toolchain/target/release/.built-wrela-host",
+                capture=True,
+            )
+            info(f"restored cached Linux binaries ({tc_hash}) in {time.time() - t0:.1f}s")
+        else:
+            info("ensuring pinned Rust toolchain from toolchain/rust-toolchain.toml...")
+            r = ssh_exec(session, f"cd {REMOTE_ROOT}/toolchain && rustup show active-toolchain")
+            if r.returncode != 0:
+                die("rustup toolchain setup failed")
+            info("building wrela and wrela-host (release) on Colab...")
+            build_script = (
+                f"set -euo pipefail; cd {REMOTE_ROOT}/toolchain; "
+                "cargo build --release -p wrela -p wrela-host; "
+                "touch target/release/.built-wrela target/release/.built-wrela-host"
+            )
+            r = ssh_exec(session, build_script)
+            if r.returncode != 0:
+                die("remote cargo build failed")
+            if use_bin_cache:
+                t0 = time.time()
+                os.makedirs(cdir, exist_ok=True)
+                dl = subprocess.run(
+                    rsync_cmd(
+                        session,
+                        [
+                            f"root@colab:{REMOTE_ROOT}/toolchain/target/release/wrela",
+                            f"root@colab:{REMOTE_ROOT}/toolchain/target/release/wrela-host",
+                            cdir + "/",
+                        ],
+                    ),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                if dl.returncode == 0:
+                    info(f"cached Linux binaries -> {cdir} ({time.time() - t0:.1f}s)")
 
-    save_meta(session, {
-        "session": session,
-        "gpu": gpu,
-        "high_mem": high_mem,
-        "root": ROOT,
-        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    })
-    info(f"session `{session}` is warm and ready (stop with `tools/colab down` when done)")
+    save_meta(
+        session,
+        {
+            "session": session,
+            "gpu": chosen_gpu,
+            "high_mem": chosen_hm,
+            "root": ROOT,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    )
+    return chosen_gpu, chosen_hm
+
+
+# ---- HTTP client helpers (for swarm broker) ------------------------------------------------------
+
+
+def http_json(url, payload=None, timeout=300.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def broker_alive(broker_url):
+    try:
+        r = http_json(f"{broker_url.rstrip('/')}/health", timeout=2.0)
+        return r.get("ok") is True
+    except Exception:
+        return False
+
+
+def sync_build_to_broker(broker_url, local_dir, tag):
+    """Content-addressed delta upload of `local_dir` to broker (transfers only missing blobs)."""
+    files = {}
+    by_hash = {}
+    for dp, _, fns in os.walk(local_dir):
+        for fn in sorted(fns):
+            full = os.path.join(dp, fn)
+            rel = os.path.relpath(full, local_dir)
+            with open(full, "rb") as f:
+                data = f.read()
+            sha = hashlib.sha256(data).hexdigest()
+            files[rel] = sha
+            by_hash[sha] = data
+    has = http_json(f"{broker_url.rstrip('/')}/has-blobs", {"hashes": list(by_hash.keys())}, timeout=30.0)
+    missing = has.get("missing", [])
+    sent_bytes = 0
+    if missing:
+        # Upload in ~4 MiB batches so huge shaders never blow HTTP payload limits.
+        batch = {}
+        batch_bytes = 0
+        for h in missing:
+            raw = by_hash[h]
+            sent_bytes += len(raw)
+            batch[h] = base64.b64encode(raw).decode("ascii")
+            batch_bytes += len(raw)
+            if batch_bytes >= 4 * 1024 * 1024:
+                http_json(f"{broker_url.rstrip('/')}/put-blobs", {"blobs": batch}, timeout=120.0)
+                batch = {}
+                batch_bytes = 0
+        if batch:
+            http_json(f"{broker_url.rstrip('/')}/put-blobs", {"blobs": batch}, timeout=120.0)
+    http_json(f"{broker_url.rstrip('/')}/materialize", {"tag": tag, "files": files}, timeout=30.0)
+    return len(files), len(missing), sent_bytes
+
+
+# ---- local swarm broker daemon -------------------------------------------------------------------
+
+
+def free_local_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def start_remote_worker(session, local_port, remote_port=REMOTE_WORKER_PORT):
+    """Uploads tools/colab_worker.py, starts it on the VM, and opens one SSH -L port forward."""
+    worker_src = os.path.join(TOOLS, "colab_worker.py")
+    if not os.path.isfile(worker_src):
+        die(f"missing {worker_src}")
+    up = subprocess.run(
+        rsync_cmd(session, [worker_src, f"root@colab:{REMOTE_WORKER_SCRIPT}"]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if up.returncode != 0:
+        die(f"upload colab_worker.py failed:\n{up.stdout}")
+
+    start_script = (
+        f"chmod +x {REMOTE_WORKER_SCRIPT}; "
+        f"pkill -f 'wrela-worker.py {remote_port}' >/dev/null 2>&1 || true; "
+        f"nohup python3 {REMOTE_WORKER_SCRIPT} {remote_port} >/tmp/wrela-worker.log 2>&1 </dev/null & "
+        "sleep 0.5"
+    )
+    r = ssh_exec(session, start_script, capture=True)
+    if r.returncode != 0:
+        die(f"failed to start remote worker:\n{r.stdout}")
+
+    # Open port forward through the existing ControlMaster socket (zero extra Colab SSH sessions!).
+    fwd = subprocess.Popen(
+        [
+            "ssh",
+            "-N",
+            "-L",
+            f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+            "-S",
+            ctl_path(session),
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "root@colab",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    # Wait up to 8s for forwarded worker health check.
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        if fwd.poll() is not None:
+            err = fwd.stderr.read() if fwd.stderr else ""
+            die(f"SSH port forward failed: {err}")
+        try:
+            h = http_json(f"http://127.0.0.1:{local_port}/health", timeout=1.5)
+            if h.get("ok"):
+                return fwd, h
+        except Exception:
+            time.sleep(0.25)
+    fwd.terminate()
+    die(f"remote worker on `{session}` did not become healthy on port {local_port}")
+
+
+def run_broker_daemon(gpu_spec, num_workers, listen_port, idle_mins, session_prefix):
+    candidates = parse_gpu_candidates(gpu_spec)
+    workers = []  # [{"session", "local_port", "fwd", "gpu", "in_flight"}]
+    pool_lock = threading.Lock()
+    last_activity = [time.time()]
+    stop_event = threading.Event()
+
+    for idx in range(num_workers):
+        sess = f"{session_prefix}-{idx}" if num_workers > 1 else session_prefix
+        gpu, hm = ensure_session_ready(sess, candidates, do_build=True, use_bin_cache=True)
+        lport = free_local_port()
+        fwd, health = start_remote_worker(sess, lport)
+        workers.append(
+            {
+                "session": sess,
+                "local_port": lport,
+                "fwd": fwd,
+                "gpu": health.get("gpu", gpu),
+                "high_mem": hm,
+                "in_flight": 0,
+            }
+        )
+        info(f"broker worker {idx}: session={sess} port={lport} gpu={health.get('gpu', gpu)}")
+
+    def pick_worker():
+        with pool_lock:
+            w = min(workers, key=lambda x: x["in_flight"])
+            w["in_flight"] += 1
+            return w
+
+    def release_worker(w):
+        with pool_lock:
+            w["in_flight"] = max(0, w["in_flight"] - 1)
+
+    def broadcast_all(path, payload, timeout=120.0):
+        # Blobs & materializations go to every worker in the pool so any worker can serve /gpu.
+        results = []
+        for w in workers:
+            results.append(http_json(f"http://127.0.0.1:{w['local_port']}{path}", payload, timeout=timeout))
+        return results
+
+    class BrokerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _read_json(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def _send_json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                w_stats = []
+                for w in workers:
+                    try:
+                        h = http_json(f"http://127.0.0.1:{w['local_port']}/health", timeout=2.0)
+                    except Exception as e:
+                        h = {"ok": False, "error": str(e)}
+                    w_stats.append({"session": w["session"], "in_flight": w["in_flight"], **h})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "pid": os.getpid(),
+                        "port": listen_port,
+                        "idle_s": round(time.time() - last_activity[0], 1),
+                        "idle_limit_s": idle_mins * 60,
+                        "workers": w_stats,
+                    },
+                )
+                return
+            self._send_json(404, {"error": f"unknown path {self.path}"})
+
+        def do_POST(self):
+            last_activity[0] = time.time()
+            if self.path == "/shutdown":
+                self._send_json(200, {"ok": True, "stopping": True})
+                stop_event.set()
+                return
+            try:
+                req = self._read_json()
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+                return
+
+            try:
+                if self.path == "/has-blobs":
+                    res_list = broadcast_all("/has-blobs", req, timeout=30.0)
+                    missing = sorted({h for r in res_list for h in r.get("missing", [])})
+                    self._send_json(200, {"missing": missing})
+                    return
+                if self.path in ("/put-blobs", "/materialize"):
+                    res_list = broadcast_all(self.path, req, timeout=180.0)
+                    self._send_json(200, res_list[0])
+                    return
+                if self.path in ("/gpu", "/cmd", "/serve-proxy"):
+                    w = pick_worker()
+                    try:
+                        t_to = float(req.get("timeout", 300.0)) + 60.0
+                        resp = http_json(
+                            f"http://127.0.0.1:{w['local_port']}{self.path}", req, timeout=t_to
+                        )
+                        resp["worker_session"] = w["session"]
+                        self._send_json(200, resp)
+                    finally:
+                        release_worker(w)
+                    return
+            except Exception as e:
+                self._send_json(502, {"error": str(e)})
+                return
+            self._send_json(404, {"error": f"unknown path {self.path}"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", listen_port), BrokerHandler)
+    with open(BROKER_STATE, "w") as f:
+        json.dump(
+            {
+                "pid": os.getpid(),
+                "port": listen_port,
+                "url": f"http://127.0.0.1:{listen_port}",
+                "sessions": [w["session"] for w in workers],
+                "idle_mins": idle_mins,
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            f,
+            indent=2,
+        )
+
+    def cleanup():
+        for w in workers:
+            try:
+                w["fwd"].terminate()
+            except Exception:
+                pass
+            close_control_socket(w["session"])
+            subprocess.run([colab_bin(), "stop", "-s", w["session"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            os.remove(BROKER_STATE)
+        except OSError:
+            pass
+
+    def watchdog():
+        while not stop_event.is_set():
+            if idle_mins > 0 and (time.time() - last_activity[0]) >= idle_mins * 60:
+                info(f"broker idle for {idle_mins}m; shutting down pooled VMs...")
+                stop_event.set()
+                break
+            stop_event.wait(5.0)
+        srv.shutdown()
+
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+    threading.Thread(target=watchdog, daemon=True).start()
+    info(f"broker listening on http://127.0.0.1:{listen_port} ({len(workers)} worker(s), idle auto-stop {idle_mins}m)")
+    try:
+        srv.serve_forever()
+    finally:
+        cleanup()
+        info("broker stopped and all pooled Colab VMs terminated")
+    return 0
+
+
+# ---- subcommands ---------------------------------------------------------------------------------
+
+
+def cmd_up(session, argv, gpu_spec):
+    high_mem = False
+    do_build = True
+    use_bin_cache = True
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--gpu" and i + 1 < len(argv):
+            gpu_spec = argv[i + 1]
+            i += 2
+        elif a == "--high-mem":
+            high_mem = True
+            i += 1
+        elif a == "--no-build":
+            do_build = False
+            i += 1
+        elif a == "--no-bin-cache":
+            use_bin_cache = False
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            die(f"up: unknown argument `{a}`", 2)
+    candidates = parse_gpu_candidates(gpu_spec, high_mem_flag=high_mem)
+    gpu, hm = ensure_session_ready(session, candidates, do_build=do_build, use_bin_cache=use_bin_cache)
+    info(f"session `{session}` ({gpu}" + (" high-mem" if hm else "") + ") is warm and ready (stop with `tools/colab down`)")
     return 0
 
 
@@ -474,10 +884,7 @@ def cmd_run(session, argv):
             i += 1
         elif a == "--pull" and i + 1 < len(argv):
             spec = argv[i + 1]
-            if ":" in spec:
-                rem, loc = spec.split(":", 1)
-            else:
-                rem, loc = spec, None
+            rem, loc = spec.split(":", 1) if ":" in spec else (spec, None)
             pulls.append((rem, loc))
             i += 2
         else:
@@ -514,7 +921,7 @@ def cmd_test(session, argv):
     return ssh_exec(session, script).returncode
 
 
-def cmd_shot(session, argv):
+def cmd_shot(session, argv, broker_url):
     scene = None
     view = None
     sets = {}
@@ -585,12 +992,9 @@ def cmd_shot(session, argv):
 
     key_bits = "_".join(f"{k}_{v}" for k, v in sorted(sets.items())) or "default"
     tag = hashlib.sha256(key_bits.encode()).hexdigest()[:8]
-    remote_build = f"/tmp/wrela_colab_build_{tag}"
-    remote_png = f"/tmp/wrela_colab_shot_{tag}.png"
-
     t0 = time.time()
+
     if local_build:
-        # Cross-build `--target vulkan` on local CPU (zero local GPU), upload only the build dir.
         local_dir = os.path.join(STATE_DIR, "builds", tag)
         os.makedirs(local_dir, exist_ok=True)
         bcmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"),
@@ -601,6 +1005,50 @@ def cmd_shot(session, argv):
         r = subprocess.run(bcmd)
         if r.returncode != 0:
             return r.returncode
+
+        host_flags = ["--size", size, "--frames", str(frame + 1)]
+        if timestamps:
+            host_flags.append("--timestamps")
+        if serial:
+            host_flags.append("--serial")
+        host_flags.extend(extra)
+
+        if broker_alive(broker_url):
+            t_up = time.time()
+            n_files, n_miss, n_bytes = sync_build_to_broker(broker_url, local_dir, tag)
+            info(f"broker delta sync: {n_miss}/{n_files} blobs ({n_bytes / 1024:.1f} KiB) in {time.time() - t_up:.2f}s")
+            resp = http_json(
+                f"{broker_url.rstrip('/')}/gpu",
+                {
+                    "tag": tag,
+                    "args": host_flags,
+                    "validate": validate,
+                    "shaders": validate,
+                    "timeout": float(timeout),
+                    "want_png": True,
+                },
+                timeout=float(timeout) + 90.0,
+            )
+            if resp.get("stdout"):
+                sys.stdout.write(resp["stdout"])
+            if resp.get("returncode", 1) != 0:
+                return int(resp.get("returncode", 1))
+            b64 = resp.get("png_b64")
+            if not b64:
+                die("broker returned no PNG")
+            parent = os.path.dirname(os.path.abspath(out_png))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(out_png, "wb") as f:
+                f.write(base64.b64decode(b64))
+            info(
+                f"shot done via broker ({resp.get('worker_session')}) in {time.time() - t0:.2f}s "
+                f"(gpu={resp.get('elapsed_ms')}ms, queue={resp.get('queue_ms')}ms) -> {out_png}"
+            )
+            return 0
+
+        remote_build = f"/tmp/wrela_colab_build_{tag}"
+        remote_png = f"/tmp/wrela_colab_shot_{tag}.png"
         t_up = time.time()
         up = subprocess.run(
             rsync_cmd(session, ["--delete", local_dir.rstrip("/") + "/", f"root@colab:{remote_build}/"]),
@@ -612,6 +1060,8 @@ def cmd_shot(session, argv):
             die(f"upload build dir failed:\n{up.stdout}")
         info(f"uploaded vulkan build -> {remote_build} ({time.time() - t_up:.1f}s)")
     else:
+        remote_build = f"/tmp/wrela_colab_build_{tag}"
+        remote_png = f"/tmp/wrela_colab_shot_{tag}.png"
         sync_repo(session)
         set_flags = " ".join(f"--set {shlex.quote(f'{k}={v}')}" for k, v in sorted(sets.items()))
         bscript = (
@@ -625,11 +1075,7 @@ def cmd_shot(session, argv):
 
     val_env = "WRELA_VULKAN_VALIDATION=1 " if validate else ""
     shader_step = f"tools/shaders {shlex.quote(remote_build)} && " if validate else ""
-    host_flags = [
-        "--size", size,
-        "--frames", str(frame + 1),
-        "--png", remote_png,
-    ]
+    host_flags = ["--size", size, "--frames", str(frame + 1), "--png", remote_png]
     if timestamps:
         host_flags.append("--timestamps")
     if serial:
@@ -649,7 +1095,7 @@ def cmd_shot(session, argv):
     return 0
 
 
-def cmd_gpu(session, argv):
+def cmd_gpu(session, argv, broker_url):
     local_build = None
     validate = False
     no_sync = False
@@ -677,6 +1123,17 @@ def cmd_gpu(session, argv):
     if local_build is not None:
         if not os.path.isdir(local_build):
             die(f"gpu: --local-build `{local_build}` is not a directory", 2)
+        if broker_alive(broker_url):
+            tag = "local_" + hashlib.sha256(os.path.abspath(local_build).encode()).hexdigest()[:8]
+            sync_build_to_broker(broker_url, local_build, tag)
+            resp = http_json(
+                f"{broker_url.rstrip('/')}/gpu",
+                {"tag": tag, "args": rest, "validate": validate, "shaders": validate, "timeout": 300.0},
+                timeout=360.0,
+            )
+            if resp.get("stdout"):
+                sys.stdout.write(resp["stdout"])
+            return int(resp.get("returncode", 1))
         remote_build = "/tmp/wrela_colab_local_build"
         up = subprocess.run(
             rsync_cmd(session, ["--delete", local_build.rstrip("/") + "/", f"root@colab:{remote_build}/"]),
@@ -695,7 +1152,6 @@ def cmd_gpu(session, argv):
 
 
 def cmd_judge(session, argv):
-    # Correctness-focused gate subset by default (steps with accuracy/logic marks, no M4 span marks).
     only = "layers,tests,audit,kinds,light"
     extra = []
     do_sync = True
@@ -723,6 +1179,164 @@ def cmd_judge(session, argv):
     return ssh_exec(session, f"cd {REMOTE_ROOT} && tools/gate {flags}").returncode
 
 
+def cmd_broker(session, argv, gpu_spec, broker_url):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    action = argv.pop(0)
+    if action == "status":
+        if not broker_alive(broker_url):
+            print(f"broker: stopped ({broker_url})")
+            return 1
+        h = http_json(f"{broker_url.rstrip('/')}/health", timeout=3.0)
+        print(json.dumps(h, indent=2))
+        return 0
+    if action == "stop":
+        if broker_alive(broker_url):
+            try:
+                http_json(f"{broker_url.rstrip('/')}/shutdown", {}, timeout=10.0)
+                info("broker shutdown requested")
+            except Exception:
+                pass
+            for _ in range(30):
+                if not broker_alive(broker_url):
+                    break
+                time.sleep(0.5)
+            info("broker stopped")
+            return 0
+        info("broker is already stopped")
+        return 0
+    if action == "start":
+        workers = 1
+        port = 7740
+        idle_mins = 30
+        foreground = False
+        i = 0
+        while i < len(argv):
+            a = argv[i]
+            if a == "--gpu" and i + 1 < len(argv):
+                gpu_spec = argv[i + 1]
+                i += 2
+            elif a == "--workers" and i + 1 < len(argv):
+                workers = int(argv[i + 1])
+                i += 2
+            elif a == "--port" and i + 1 < len(argv):
+                port = int(argv[i + 1])
+                i += 2
+            elif a == "--idle-mins" and i + 1 < len(argv):
+                idle_mins = int(argv[i + 1])
+                i += 2
+            elif a == "--foreground":
+                foreground = True
+                i += 1
+            else:
+                die(f"broker start: unknown argument `{a}`", 2)
+        if broker_alive(f"http://127.0.0.1:{port}"):
+            info(f"broker already running on http://127.0.0.1:{port}")
+            return 0
+        if foreground:
+            return run_broker_daemon(gpu_spec, workers, port, idle_mins, f"{session}-pool")
+        ensure_local_state()
+        logf = open(BROKER_LOG, "ab")
+        cmd = [
+            sys.executable,
+            os.path.abspath(__file__),
+            "--session",
+            session,
+            "--gpu",
+            gpu_spec,
+            "broker",
+            "start",
+            "--workers",
+            str(workers),
+            "--port",
+            str(port),
+            "--idle-mins",
+            str(idle_mins),
+            "--foreground",
+        ]
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        logf.close()
+        info(f"starting broker daemon (pid {proc.pid}, log {BROKER_LOG})...")
+        deadline = time.time() + 900.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                with open(BROKER_LOG) as lf:
+                    sys.stderr.write(lf.read()[-2000:])
+                die(f"broker daemon exited early (code {proc.returncode})")
+            if broker_alive(f"http://127.0.0.1:{port}"):
+                h = http_json(f"http://127.0.0.1:{port}/health", timeout=3.0)
+                info(f"broker ready on http://127.0.0.1:{port} ({len(h.get('workers', []))} worker(s))")
+                return 0
+            time.sleep(2.0)
+        die("timed out waiting for broker daemon")
+    die(f"broker: unknown action `{action}` (use start|status|stop)", 2)
+
+
+def cmd_swarm_test(argv, broker_url):
+    clients = 10
+    build_dir = None
+    size = "320x208"
+    frames = 2
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--clients" and i + 1 < len(argv):
+            clients = int(argv[i + 1])
+            i += 2
+        elif a == "--build" and i + 1 < len(argv):
+            build_dir = argv[i + 1]
+            i += 2
+        elif a == "--size" and i + 1 < len(argv):
+            size = argv[i + 1]
+            i += 2
+        elif a == "--frames" and i + 1 < len(argv):
+            frames = int(argv[i + 1])
+            i += 2
+        else:
+            die(f"swarm-test: unknown argument `{a}`", 2)
+    if not broker_alive(broker_url):
+        die(f"broker is not running at {broker_url}; start it with `tools/colab broker start`")
+    if build_dir is None:
+        build_dir = os.path.join(STATE_DIR, "builds", "swarm_smoke")
+        os.makedirs(build_dir, exist_ok=True)
+        r = subprocess.run(
+            [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"),
+             "--target", "vulkan", "-o", build_dir, "--set", "SCENE=13", "--set", "VIEW=1", "--set", "SCALE=1"]
+        )
+        if r.returncode != 0:
+            return r.returncode
+    tag = "swarm_" + hashlib.sha256(os.path.abspath(build_dir).encode()).hexdigest()[:8]
+    n_files, n_miss, n_bytes = sync_build_to_broker(broker_url, build_dir, tag)
+    info(f"synced swarm build: {n_miss}/{n_files} new blobs ({n_bytes / 1024:.1f} KiB)")
+
+    def one(cid):
+        t0 = time.monotonic()
+        resp = http_json(
+            f"{broker_url.rstrip('/')}/gpu",
+            {"tag": tag, "args": ["--size", size, "--frames", str(frames)], "timeout": 120.0},
+            timeout=180.0,
+        )
+        wall_ms = (time.monotonic() - t0) * 1000.0
+        return cid, resp.get("returncode", 1), wall_ms, resp.get("elapsed_ms", 0.0), resp.get("queue_ms", 0.0)
+
+    t_all = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
+        results = list(pool.map(one, range(clients)))
+    dt_all = time.monotonic() - t_all
+    ok = [r for r in results if r[1] == 0]
+    walls = sorted(r[2] for r in results)
+    queues = sorted(r[4] for r in results)
+    p50 = statistics.median(walls)
+    p95 = walls[min(len(walls) - 1, int(0.95 * len(walls)))]
+    q95 = queues[min(len(queues) - 1, int(0.95 * len(queues)))]
+    print(
+        f"swarm-test: {len(ok)}/{clients} ok in {dt_all:.2f}s | "
+        f"wall p50={p50:.0f}ms p95={p95:.0f}ms max={walls[-1]:.0f}ms | queue p95={q95:.0f}ms"
+    )
+    return 0 if len(ok) == clients else 1
+
+
 def cmd_pull(session, argv):
     if len(argv) not in (1, 2):
         die("pull: usage `tools/colab pull <remote_path> [local_path]`", 2)
@@ -730,13 +1344,17 @@ def cmd_pull(session, argv):
     return 0
 
 
-def cmd_status(session, argv):
+def cmd_status(session, argv, broker_url):
     if argv:
         die("status takes no arguments", 2)
     meta = load_meta(session)
     active = session_is_active(session)
     print(f"worktree: {ROOT}")
     print(f"session:  {session} ({'ACTIVE' if active else 'stopped'})")
+    print(f"broker:   {'RUNNING at ' + broker_url if broker_alive(broker_url) else 'stopped'}")
+    tc_hash = toolchain_hash()
+    cached = os.path.isfile(os.path.join(BIN_CACHE_DIR, tc_hash, "wrela-host"))
+    print(f"bincache: {tc_hash} ({'warm' if cached else 'cold'})")
     if meta:
         print(f"config:   gpu={meta.get('gpu')} high_mem={meta.get('high_mem')} updated={meta.get('updated_at')}")
     print(f"tunnel:   {'multiplexed (warm)' if control_alive(session) else 'closed'}")
@@ -808,22 +1426,25 @@ def cmd_down(session, argv):
 
 def main(argv):
     session = default_session()
-    default_gpu = DEFAULT_GPU
-    while argv and argv[0] in ("--session", "-s", "--gpu"):
+    gpu_spec = DEFAULT_GPU_SPEC
+    broker_url = DEFAULT_BROKER_URL
+    while argv and argv[0] in ("--session", "-s", "--gpu", "--broker"):
         flag = argv.pop(0)
         if not argv:
             die(f"{flag} takes a value", 2)
         val = argv.pop(0)
         if flag in ("--session", "-s"):
             session = val
+        elif flag == "--gpu":
+            gpu_spec = val
         else:
-            default_gpu = val.upper()
+            broker_url = val
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
     sub = argv.pop(0)
     if sub == "up":
-        return cmd_up(session, argv, default_gpu)
+        return cmd_up(session, argv, gpu_spec)
     if sub == "sync":
         return cmd_sync(session, argv)
     if sub == "run":
@@ -831,15 +1452,19 @@ def main(argv):
     if sub == "test":
         return cmd_test(session, argv)
     if sub == "shot":
-        return cmd_shot(session, argv)
+        return cmd_shot(session, argv, broker_url)
     if sub == "gpu":
-        return cmd_gpu(session, argv)
+        return cmd_gpu(session, argv, broker_url)
     if sub == "judge":
         return cmd_judge(session, argv)
+    if sub == "broker":
+        return cmd_broker(session, argv, gpu_spec, broker_url)
+    if sub == "swarm-test":
+        return cmd_swarm_test(argv, broker_url)
     if sub == "pull":
         return cmd_pull(session, argv)
     if sub == "status":
-        return cmd_status(session, argv)
+        return cmd_status(session, argv, broker_url)
     if sub == "ssh":
         return cmd_ssh(session, argv)
     if sub == "down":
