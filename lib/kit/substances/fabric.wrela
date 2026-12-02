@@ -3,7 +3,7 @@
 // coats, charcoal twill trousers, linen wraps, and smoother silk-blend scarves via `sheen`.
 
 use engine::matter::substance::Substance
-use shapes::made::{Finish, Story, story as make_story}
+use shapes::made::{KEPT_DEPTH, Finish, Story, story as make_story}
 use std::cmp::Eq
 use std::field::value_noise
 use std::hash::StateHash
@@ -70,36 +70,47 @@ impl Finish for Fabric {
         let exposed = max(story.exposure, 0.0)
         let recess = max(-story.exposure, 0.0)
         let seam = clamp(story.depth * 140.0, 0.0, 1.0)
+        let satin = smoothstep(0.45, 0.90, self.sheen)
 
         // Blend primary dye with weft/heather yarn tint across the weave & slub.
         let weft_mix = clamp(0.32 + 0.38 * weave + 0.16 * slub, 0.0, 1.0)
-        var albedo = mix(self.albedo, self.accent, weft_mix * 0.52)
+        var albedo = mix(self.albedo, self.accent, weft_mix * 0.56)
         albedo = albedo * (0.92 + 0.07 * vat + 0.05 * fuzz)
-        // Subtle grazing wool nap lift on raised folds and warm wear on rubbed hems/edges.
-        let edge_nap = clamp(exposed * (0.35 + 0.45 * self.wear), 0.0, 0.65)
-        albedo = mix(albedo, albedo * vec3(1.18, 1.17, 1.15) + vec3(0.008), edge_nap)
-        // Natural darkening inside deep drapery folds and stitched seam grooves.
-        albedo = albedo * (1.0 - 0.34 * recess) * (1.0 - 0.38 * seam)
+        // Tactile nap & silk luster lift on taut drapery fold crests and crisp tailored hems,
+        // contrasting sharply against deep velvety shadow troughs inside knife pleats & diaper folds!
+        let crest_lift = clamp(exposed * (0.48 + 0.42 * self.wear + 0.32 * satin), 0.0, 0.85)
+        let wool_hi = albedo * vec3(1.36, 1.35, 1.34) + vec3(0.011)
+        let silk_hi = mix(self.accent, albedo * vec3(1.52, 1.24, 1.20) + vec3(0.025, 0.004, 0.004), 0.55)
+        albedo = mix(albedo, mix(wool_hi, silk_hi, satin), crest_lift)
+        // Deep rich velvet shadow darkening inside pinched fold troughs and stitched seams.
+        let trough_dark = clamp(recess * (0.56 + 0.16 * satin), 0.0, 0.76)
+        albedo = albedo * (1.0 - trough_dark) * (1.0 - 0.38 * seam)
 
-        // Tactile woven relief (m): yarn crossings + subtle fiber slub, recessed at stitched seams.
-        let bump = 0.000105 * weave + 0.000045 * slub + 0.000025 * fuzz - 0.00012 * seam
+        // Tactile woven relief (m): fine twill yarn crossings on wool, sleeker luster on silk.
+        let weave_scale = mix(1.0, 0.42, satin)
+        let bump = (0.000125 * weave + 0.000048 * slub + 0.000024 * fuzz) * weave_scale -
+            0.00012 * seam
 
-        // Matte wool sits ~0.86-0.95 roughness; tighter silk-twill (`sheen -> 1`) drops to ~0.58-0.72
-        // so raking light glides smoothly across billowing coat panels and scarves.
-        let base_rough = mix(0.90, 0.62, self.sheen)
+        // Matte heavy wool broadcloth (`0.80–0.94`) vs authentic woven satin-silk (`0.40–0.56` on
+        // taut crests, deepening to `0.68` in pinched shadow valleys — never shiny plastic!).
+        let base_rough = mix(0.89, 0.48, satin)
         let rough = clamp(
-            base_rough - 0.07 * exposed - 0.04 * weave + 0.08 * recess + 0.06 * fuzz,
-            0.50,
-            0.97,
+            base_rough -
+                (0.08 + 0.06 * satin) * exposed -
+                0.04 * weave * weave_scale +
+                (0.08 + 0.16 * satin) * recess +
+                0.05 * fuzz * weave_scale,
+            0.36,
+            0.96,
         )
         Substance {
             albedo: clamp(albedo, vec3(0.0), vec3(0.88)),
             roughness: rough,
             emits: vec3(0.0),
             metallic: 0.0,
-            ior: 1.54,
+            ior: mix(1.52, 1.58, satin),
             transmission: 0.0,
-            subsurface: mix(0.03, 0.07, self.sheen),
+            subsurface: mix(0.03, 0.09, self.sheen),
             coat: 0.0,
             micro: 0.0,
             bump,
@@ -132,7 +143,7 @@ impl Finish for LinedFabric {
     }
 
     fn at(self, p: vec3, story: Story) -> Substance {
-        let lin = clamp(story.depth, 0.0, 1.0)
+        let lin = clamp(story.depth / KEPT_DEPTH, 0.0, 1.0)
         // Pass zero seam depth to each cloth layer so lining selection never darkens the silk.
         let clean = make_story(exposure: story.exposure, depth: 0.0)
         let a = self.outer.at(p, clean)
@@ -142,7 +153,7 @@ impl Finish for LinedFabric {
             roughness: mix(a.roughness, b.roughness, lin),
             emits: vec3(0.0),
             metallic: 0.0,
-            ior: 1.54,
+            ior: mix(a.ior, b.ior, lin),
             transmission: 0.0,
             subsurface: mix(a.subsurface, b.subsurface, lin),
             coat: 0.0,

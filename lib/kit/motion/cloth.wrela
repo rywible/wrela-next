@@ -40,33 +40,34 @@ pub struct ClothSpec: Copy {
     pub seed: f32,
 }
 
-/// Heavy tailored wool coat panel parameters: authoritative weight, clean bend, subtle flutter.
-pub fn wool_panel(seg_len: f32, clearance: f32 = 0.012, seed: f32 = 0.0) -> ClothSpec {
+/// Heavy tailored wool coat panel parameters: physically weighted gravity drape that settles
+/// naturally onto the hips and legs, bending cleanly over moving thighs without rigid ballooning.
+pub fn wool_panel(seg_len: f32, clearance: f32 = 0.008, seed: f32 = 0.0) -> ClothSpec {
     ClothSpec {
         seg_len,
-        damping: 0.968,
-        drag_normal: 0.62,
-        drag_tangent: 1.85,
-        bend: 0.62,
-        root_stiff: 0.52,
+        damping: 0.946,
+        drag_normal: 0.30,
+        drag_tangent: 0.85,
+        bend: 0.24,
+        root_stiff: 0.16,
         clearance,
-        flutter: 0.055,
+        flutter: 0.032,
         seed,
     }
 }
 
-/// Light woven silk-linen scarf parameters: supple low-bend drape with sweeping S-curves and
-/// lively trailing-edge flutter in the slipstream.
-pub fn scarf_cloth(seg_len: f32, clearance: f32 = 0.010, seed: f32 = 0.0) -> ClothSpec {
+/// Weighted woven silk scarf parameters: drapes physically down over the upper back under gravity
+/// and ripples in alive traveling S-waves through the sprint slipstream.
+pub fn scarf_cloth(seg_len: f32, clearance: f32 = 0.006, seed: f32 = 0.0) -> ClothSpec {
     ClothSpec {
         seg_len,
-        damping: 0.978,
-        drag_normal: 1.28,
-        drag_tangent: 2.15,
-        bend: 0.14,
-        root_stiff: 0.24,
+        damping: 0.958,
+        drag_normal: 0.40,
+        drag_tangent: 1.00,
+        bend: 0.08,
+        root_stiff: 0.10,
         clearance,
-        flutter: 0.18,
+        flutter: 0.26,
         seed,
     }
 }
@@ -309,9 +310,16 @@ pub fn cloth_step<const N: u32, const M: u32>(
             }
         }
 
-        // Exact node + segment-midpoint body-capsule and ground collision projection.
+        // Exact node + segment-midpoint body-capsule and ground collision projection with Coulomb
+        // contact friction so silk ribbons drape over shoulders & back instead of sliding off.
         for i in 1..N {
-            strip.p[i] = project_outside_body(strip.p[i], caps, cap_count, floor_y, spec.clearance)
+            let before = strip.p[i]
+            let after = project_outside_body(before, caps, cap_count, floor_y, spec.clearance)
+            strip.p[i] = after
+            let push = after - before
+            if dot(push, push) > 1.0e-10 {
+                strip.prev[i] = mix(strip.prev[i], after, 0.35)
+            }
         }
         // Push segment midpoints clear too so chords never slice through a curved thigh or hip.
         for i in 0..(N - 1) {
@@ -588,10 +596,17 @@ pub fn cloth_grid_step<const R: u32, const C: u32, const M: u32>(
             }
         }
 
-        // Exact node + warp/weft edge-midpoint body-capsule and floor projection.
+        // Exact node + warp/weft edge-midpoint body-capsule and floor projection with Coulomb
+        // contact friction so wool physically rests against and drapes over moving legs.
         for r in 1..R {
             for c in 0..C {
-                grid.p[r][c] = project_outside_body(grid.p[r][c], caps, cap_count, floor_y, spec.clearance)
+                let before = grid.p[r][c]
+                let after = project_outside_body(before, caps, cap_count, floor_y, spec.clearance)
+                grid.p[r][c] = after
+                let push = after - before
+                if dot(push, push) > 1.0e-10 {
+                    grid.prev[r][c] = mix(grid.prev[r][c], after, 0.35)
+                }
             }
         }
         for r in 0..(R - 1) {

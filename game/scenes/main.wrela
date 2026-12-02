@@ -273,6 +273,9 @@ pub struct Program {
     /// Settle-triggered span timing state (`SPAN_RUN > 0`).
     span_began: u32,
     span_done: bool,
+    /// Persistent stateful cloth simulation for continuous 60 fps clothed locomotion (`SCENE 21`).
+    caster_cloth: CasterCloth,
+    caster_cloth_ready: bool,
 }
 
 pub fn init() -> Program {
@@ -290,6 +293,8 @@ pub fn init() -> Program {
         batch_min: JUDGE_MIN,
         span_began: 0xFFFFFFFF,
         span_done: false,
+        caster_cloth: caster_cloth_init(turnaround_pose(), Quat::identity(), vec3(0.0)),
+        caster_cloth_ready: false,
     }
 }
 
@@ -793,15 +798,15 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // Living-clay anatomical human male studio turnaround, close-ups, 4-pose actuation stress
         // sheet (`VIEW 12`), and 60 fps 360° turntable (`VIEW 11`), marched directly from the pure
         // SDF field (`Sight::draw_fields`).
-        let s_sky = studio_sky(vec3(0.62, 0.64, 0.46))
-        let s_look = photo(EXPOSURE * 0.96)
+        let s_sky = studio_sky(vec3(0.68, 0.56, 0.48))
+        let s_look = photo(EXPOSURE * 1.04)
         if VIEW == 18 {
             // 8-frame Clothed Caster Turnaround & Detail Sheet (0..3 full turnaround, 4 mask/hood/
             // collar portrait, 5 back yoke/scarf/swallowtail close-up, 6 open coat/obi/hakama/cuffs
             // close-up, 7 dynamic stride billow).
             let mode = (p.frames + 7) % 8
             let pose = if mode == 7 { stride_pose() } else { turnaround_pose() }
-            let wind = if mode == 7 { vec3(0.22, 0.0, -4.4) } else { vec3(0.18, 0.0, -0.75) }
+            let wind = if mode == 7 { vec3(0.14, 0.0, -3.4) } else { vec3(0.08, 0.0, -0.18) }
             let cloth = caster_cloth_settled(pose, Quat::identity(), vec3(0.0), wind: wind, t: 1.4)
             let world = one(studio_floor()).and(clothed_caster(pose, Quat::identity(), vec3(0.0), cloth))
             let eye = if mode == 0 {
@@ -828,8 +833,8 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             p.sight.draw_fields(world, s_sky, s_look, eye, width, height)
             drawn = true
         } else if VIEW == 19 || VIEW == 20 || VIEW == 21 {
-            // Live 2D Verlet physics-draped clothed caster sprinting at 4.2 m/s (ACCAD raw-BVH
-            // mocap + pure-IK ground-lock), marched analytically (`draw_fields`) for crisp HD!
+            // Persistent continuous 60 fps 2D Verlet physics-draped clothed caster sprinting at
+            // 4.2 m/s (ACCAD raw-BVH mocap + pure-IK ground-lock), marched analytically (`draw_fields`)!
             let st = mind_athletic_run(4.2)
             let gf0 = human_run(0.0, st, treadmill: true)
             let fi = (p.frames + 15) % 16
@@ -839,16 +844,43 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 f32(p.frames - 1) / 60.0
             }
             let gf = human_run(sim_t, st, treadmill: true)
-            let steps: u32 = 44
-            let dt = 1.0 / 105.0
-            let t_start = sim_t - f32(steps) * dt
-            let p_init = human_run(t_start, st, treadmill: true).pose
-            var cloth = caster_cloth_init(p_init, Quat::identity(), vec3(0.0))
-            let wind = vec3(0.16, 0.0, -4.4)
-            for s in 0..steps {
-                let ts = t_start + f32(s + 1) * dt
-                let ps = human_run(ts, st, treadmill: true).pose
-                caster_cloth_step(mut cloth, ps, Quat::identity(), vec3(0.0), wind, ts, dt)
+            let wind = vec3(0.10, 0.0, -3.4)
+            let cloth = if VIEW == 19 {
+                let steps: u32 = 48
+                let dt = 1.0 / 120.0
+                let t_start = sim_t - f32(steps) * dt
+                let p_init = human_run(t_start, st, treadmill: true).pose
+                var c = caster_cloth_init(p_init, Quat::identity(), vec3(0.0))
+                for s in 0..steps {
+                    let ts = t_start + f32(s + 1) * dt
+                    let ps = human_run(ts, st, treadmill: true).pose
+                    caster_cloth_step(mut c, ps, Quat::identity(), vec3(0.0), wind, ts, dt)
+                }
+                c
+            } else {
+                if !p.caster_cloth_ready {
+                    let warm: u32 = 60
+                    let dt = 1.0 / 120.0
+                    let t_start = sim_t - f32(warm) * dt
+                    let p_init = human_run(t_start, st, treadmill: true).pose
+                    p.caster_cloth = caster_cloth_init(p_init, Quat::identity(), vec3(0.0))
+                    for s in 0..warm {
+                        let ts = t_start + f32(s + 1) * dt
+                        let ps = human_run(ts, st, treadmill: true).pose
+                        caster_cloth_step(mut p.caster_cloth, ps, Quat::identity(), vec3(0.0), wind, ts, dt)
+                    }
+                    p.caster_cloth_ready = true
+                } else {
+                    let prev_t = f32(p.frames - 2) / 60.0
+                    let substeps: u32 = 3
+                    let sub_dt = (1.0 / 60.0) / f32(substeps)
+                    for s in 0..substeps {
+                        let ts = prev_t + f32(s + 1) * sub_dt
+                        let ps = human_run(ts, st, treadmill: true).pose
+                        caster_cloth_step(mut p.caster_cloth, ps, Quat::identity(), vec3(0.0), wind, ts, sub_dt)
+                    }
+                }
+                p.caster_cloth
             }
             let tile_z = -((gf.travel_z * 2.0 - floor(gf.travel_z * 2.0)) * 0.5)
             let floor = one(studio_floor().translate(vec3(0.0, 0.0, tile_z)))

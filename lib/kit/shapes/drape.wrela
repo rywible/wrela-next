@@ -11,7 +11,7 @@ use motion::cloth::{
     ClothGrid, ClothStrip, capsule, cloth_grid_init, cloth_grid_step, cloth_init, cloth_step,
     wool_panel,
 }
-use shapes::made::{Shaped, Story, plain, stepped, stepped_near, story}
+use shapes::made::{KEPT_DEPTH, Shaped, Story, plain, stepped, stepped_near, story}
 use shapes::sculpt::frame_uv
 use std::cmp::Eq
 use std::derive::{Box3, Interval}
@@ -108,28 +108,31 @@ fn ribbon_width(w_root: f32, w_tip: f32, f: f32, pointed: bool) -> f32 {
     }
 }
 
-/// Builds a silky, strictly 1-Lipschitz `ClothRibbon<S>` by Catmull-Rom resampling `strip`.
+/// Builds a silky, strictly 1-Lipschitz `ClothRibbon<S>` by Catmull-Rom resampling `strip`, with
+/// optional natural silk twist (`twist_rad`) and longitudinal silk crease relief.
 pub fn cloth_ribbon<const N: u32, const S: u32>(
     strip: ClothStrip<N>,
     w_root: f32,
     w_tip: f32,
-    half_thick: f32 = 0.0028,
-    pleat_amp: f32 = 0.0020,
-    pleat_cycles: f32 = 1.25,
+    half_thick: f32 = 0.0024,
+    pleat_amp: f32 = 0.0026,
+    pleat_cycles: f32 = 1.5,
     join_k: f32 = 0.0012,
     pointed: bool = true,
+    twist_rad: f32 = 0.0,
 ) -> ClothRibbon<S> {
     var segs = [empty_seg(); S]
     var lo = vec3(1.0e9)
     var hi = vec3(-1.0e9)
     var min_slope = 1.0
     let inv_s = 1.0 / f32(max(S, 1))
-    let round = min(half_thick * 0.78, 0.0024)
+    let round = min(half_thick * 0.78, 0.0020)
     let core_th = max(half_thick - round, 0.0005)
 
     for i in 0..S {
         let f0 = f32(i) * inv_s
         let f1 = f32(i + 1) * inv_s
+        let fm = 0.5 * (f0 + f1)
         let a = catmull_rom(strip.p, f0)
         let b = catmull_rom(strip.p, f1)
         let mid = (a + b) * 0.5
@@ -137,12 +140,17 @@ pub fn cloth_ribbon<const N: u32, const S: u32>(
         let len = max(length(ab), 1.0e-4)
         let hy = 0.5 * len + round * 0.45
         let v_dir = ab / len
-        let r_hint = sample_right(strip.right, 0.5 * (f0 + f1))
+        let base_r = sample_right(strip.right, fm)
+        let r_hint = if abs(twist_rad) > 1.0e-4 {
+            Quat::axis_angle(v_dir, twist_rad * smoothstep(0.05, 0.95, fm)).rotate(base_r)
+        } else {
+            base_r
+        }
         let rot = frame_uv(r_hint, v_dir)
 
         let wa = max(ribbon_width(w_root, w_tip, f0, pointed) - round, 0.0015)
         let wb = max(ribbon_width(w_root, w_tip, f1, pointed) - round, 0.0015)
-        let amp = pleat_amp * smoothstep(0.0, 0.25, 0.5 * (f0 + f1)) * (1.0 - 0.7 * smoothstep(0.72, 1.0, f1))
+        let amp = pleat_amp * smoothstep(0.0, 0.20, fm) * (1.0 - 0.65 * smoothstep(0.74, 1.0, f1))
         let w_mid = 0.5 * (wa + wb) + round
         let freq = if w_mid > 1.0e-4 { pleat_cycles * 3.14159265 / w_mid } else { 0.0 }
 
@@ -255,7 +263,7 @@ impl<const S: u32> Shaped for ClothRibbon<S> {
                 d = min(d, di)
             }
         }
-        let exp = clamp(best_wave * 0.24, -0.35, 0.32)
+        let exp = clamp(best_wave * 0.56, -0.62, 0.56)
         (d, story(exposure: exp, depth: 0.0))
     }
 }
@@ -353,20 +361,59 @@ fn bicubic_grid<const R: u32, const C: u32>(grid: ClothGrid<R, C>, u: f32, v: f3
     catmull_rom(col_pts, v)
 }
 
-/// Builds one silky doubly-curved vertical cloth strip (`T = 2 * S_ROWS * 2` triangles = `2` weft
-/// sub-columns x `S_ROWS` warp rows) spanning weft column `col .. col + 1` of a 2D `ClothGrid<R, C>`
-/// via bicubic Catmull-Rom interpolation — ZERO wireframe seam lines, ZERO coarse facets, exact
-/// 1-Lipschitz signed distance, razor-sharp pointed swallowtail hems, and two-sided crimson lining!
+/// Evaluates a doubly-curved bicubic Catmull-Rom point on `grid` with optional real 3D Burne
+/// Hogarth gravity pipe-fold undulations displaced along the local outward surface normal!
+/// Evaluated identically at shared `(u, v)` boundaries so adjacent columns remain 100% watertight.
+fn bicubic_pipe_point<const R: u32, const C: u32>(
+    grid: ClothGrid<R, C>,
+    u: f32,
+    v: f32,
+    pipe_amp: f32,
+    pipe_freq: f32,
+    pipe_phase: f32,
+    flip_normal: bool,
+) -> vec3 {
+    let p = bicubic_grid(grid, u, v)
+    if abs(pipe_amp) < 1.0e-5 {
+        return p
+    }
+    let eps = 0.015
+    let du = bicubic_grid(grid, min(u + eps, 1.0), v) - bicubic_grid(grid, max(u - eps, 0.0), v)
+    let dv = bicubic_grid(grid, u, min(v + eps, 1.0)) - bicubic_grid(grid, u, max(v - eps, 0.0))
+    let raw_n = cross(dv, du)
+    let nl = length(raw_n)
+    var n = if nl > 1.0e-7 { raw_n / nl } else { vec3(0.0, 0.0, 1.0) }
+    if flip_normal {
+        n = -n
+    }
+    // Pipe flutes grow smoothly from the cinched waist (u = 0) down to the flared hem (u = 1),
+    // vanishing gently right at the free front/back borders so tailored hems stay razor-crisp!
+    let env_u = smoothstep(0.0, 0.26, u)
+    let env_v = smoothstep(0.0, 0.10, v) * smoothstep(1.0, 0.90, v)
+    let wave = sin(v * pipe_freq + pipe_phase)
+    p + n * (pipe_amp * env_u * env_v * wave)
+}
+
+/// Builds one silky doubly-curved vertical cloth strip (`T = 2 * S_ROWS * SUB_COLS` triangles)
+/// spanning weft column `col .. col + 1` of a 2D `ClothGrid<R, C>` via bicubic Catmull-Rom
+/// interpolation with optional real 3D gravity pipe-fold flutes (`pipe_amp`, `pipe_freq`) —
+/// watertight across columns, strictly 1-Lipschitz, razor-sharp swallowtail hems, and two-sided
+/// crimson silk lining (`KEPT_DEPTH`-compatible for both `draw_fields` and `draw_beside`)!
 pub fn cloth_sheet_column<const R: u32, const C: u32, const S_ROWS: u32, const T: u32>(
     grid: ClothGrid<R, C>,
     col: u32,
-    half_thick: f32 = 0.0024,
+    half_thick: f32 = 0.0022,
     flip_normal: bool = false,
+    pipe_amp: f32 = 0.012,
+    pipe_freq: f32 = 15.707963,
+    pipe_phase: f32 = 0.0,
 ) -> ClothSheet<T> {
     var tris = [empty_tri(); T]
     var lo = vec3(1.0e9)
     var hi = vec3(-1.0e9)
+    let sub_cols = max(T / max(2 * S_ROWS, 1), 1)
     let inv_s = 1.0 / f32(max(S_ROWS, 1))
+    let inv_sub = 1.0 / f32(sub_cols)
     let inv_c = 1.0 / f32(max(C - 1, 1))
     let v_start = f32(col) * inv_c
     let v_end = f32(col + 1) * inv_c
@@ -375,14 +422,20 @@ pub fn cloth_sheet_column<const R: u32, const C: u32, const S_ROWS: u32, const T
     for s in 0..S_ROWS {
         let u0 = f32(s) * inv_s
         let u1 = f32(s + 1) * inv_s
-        for sub in 0..2 {
-            let v0 = mix(v_start, v_end, f32(sub) * 0.5)
-            let v1 = mix(v_start, v_end, f32(sub + 1) * 0.5)
-            let p00 = bicubic_grid(grid, u0, v0)
-            let p01 = bicubic_grid(grid, u0, v1)
-            let p10 = bicubic_grid(grid, u1, v0)
-            let p11 = bicubic_grid(grid, u1, v1)
-            let fold_exp = 0.10 * sin((v0 + v1) * 9.42477) * smoothstep(0.0, 0.35, u1)
+        for sub in 0..sub_cols {
+            if idx + 1 >= T {
+                break
+            }
+            let v0 = mix(v_start, v_end, f32(sub) * inv_sub)
+            let v1 = mix(v_start, v_end, f32(sub + 1) * inv_sub)
+            let p00 = bicubic_pipe_point(grid, u0, v0, pipe_amp, pipe_freq, pipe_phase, flip_normal)
+            let p01 = bicubic_pipe_point(grid, u0, v1, pipe_amp, pipe_freq, pipe_phase, flip_normal)
+            let p10 = bicubic_pipe_point(grid, u1, v0, pipe_amp, pipe_freq, pipe_phase, flip_normal)
+            let p11 = bicubic_pipe_point(grid, u1, v1, pipe_amp, pipe_freq, pipe_phase, flip_normal)
+            let vm = 0.5 * (v0 + v1)
+            let um = 0.5 * (u0 + u1)
+            let env_v = smoothstep(0.0, 0.10, vm) * smoothstep(1.0, 0.90, vm)
+            let fold_exp = 0.46 * sin(vm * pipe_freq + pipe_phase) * smoothstep(0.0, 0.24, um) * env_v
             tris[idx] = make_tri(p00, p01, p11, half_thick, fold_exp, flip_normal)
             tris[idx + 1] = make_tri(p00, p11, p10, half_thick, fold_exp, flip_normal)
             idx += 2
@@ -465,9 +518,392 @@ impl<const T: u32> Shaped for ClothSheet<T> {
             }
         }
         // Two-sided cloth lining selector: `best_side >= 0` -> outer wool (depth = 0),
-        // `best_side < 0` -> rich inner crimson silk lining (depth -> 1)!
+        // `best_side < 0` -> rich inner crimson silk lining (depth -> KEPT_DEPTH)!
         let lining = smoothstep(0.0005, -0.0012, best_side)
-        (d, story(exposure: best_exp, depth: lining))
+        (d, story(exposure: best_exp, depth: lining * KEPT_DEPTH))
+    }
+}
+
+// ---- 3. Smooth C¹ live-Verlet flowing coat skirt (`ClothSkirt`) — ZERO polygonal facets! -------
+
+/// Smoothstep-cubic `s(t) = t^2(3 - 2t)` for facet-free C¹ interpolation.
+fn s_cubic(t: f32) -> f32 {
+    let x = clamp(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Smooth 1-Lipschitz polynomial `smax(a, b, k)`.
+fn smax_cloth(a: f32, b: f32, k: f32) -> f32 {
+    if k > 1.0e-6 {
+        let h = max(k - abs(a - b), 0.0)
+        max(a, b) + h * h * (0.25 / k)
+    } else {
+        max(a, b)
+    }
+}
+
+/// 100% facet-free C¹ smooth thin-walled cloth half-skirt SDF (`Copy + GpuData + Eq + StateHash`)
+/// fitted directly to a live 2D Verlet `ClothGrid<6, 5>` in the **pelvis-locked frame** with a
+/// curved 3D trailing spine `(spine_x[6], spine_z[6])` pinned strictly to `(0, 0)` at the waist!
+/// Zero waist tilt/detachment, zero flat facets at any zoom, real Burne Hogarth gravity pipe folds,
+/// razor-sharp swallowtail hems, exact two-sided wool/silk lining, and strictly 1-Lipschitz!
+pub struct ClothSkirt: Copy + GpuData + Eq + StateHash {
+    /// Waistline origin (`xyz`) and max vertical skirt drop `h_ref` (`w`).
+    pub origin_h: vec4,
+    /// Inverse pelvis-locked frame (`x = right`, `y = pelvis_up`, `z = front` — NEVER tilts!).
+    pub inv_rot: Quat,
+    /// `(side, r_damp, r_cap, half_thick)`
+    pub side_damp: vec4,
+    /// `(c_lo, inv_cspan, bevel_r, r_mean)`
+    pub c_range: vec4,
+    /// `(pipe_amp, pipe_freq, pipe_phase, fold_contrast)`
+    pub pipe_p: vec4,
+    /// `(y_top, drop_mean, 0, 0)`
+    pub y_p: vec4,
+    /// Exact inverse Lipschitz bounds: `(inv_l_wall, inv_l_v, inv_l_front, inv_l_back)`.
+    pub inv_lip: vec4,
+    /// Live 3D curved spine lateral offset `[6 rows]` (`spine_x[0] == 0.0` at waist obi!).
+    pub spine_x: [f32; 6],
+    /// Live 3D curved spine fore-aft offset `[6 rows]` (`spine_z[0] == 0.0` at waist obi!).
+    pub spine_z: [f32; 6],
+    /// Live Verlet polar radii `[6 rows x 5 cols]` around `(spine_x[r], spine_z[r])`.
+    pub radii: [f32; 30],
+    /// Live Verlet hem drop lengths `[5 cols]` (positive m below `origin`).
+    pub drops: [f32; 5],
+    /// Live front cut angles `[6 rows]` (rad).
+    pub ang_front: [f32; 6],
+    /// Live back vent angles `[6 rows]` (rad).
+    pub ang_back: [f32; 6],
+    /// Exact tight world-space `Bound`.
+    pub cached_bound: Bound,
+}
+
+/// Fits a strictly 1-Lipschitz, 100% facet-free, pelvis-locked curved-spine `ClothSkirt` directly
+/// to a live 2D Verlet `ClothGrid<6, 5>` (`side = +1.0` left half-skirt, `-1.0` right half-skirt).
+pub fn cloth_skirt(
+    grid: ClothGrid<6, 5>,
+    waist_origin: vec3,
+    right_hint: vec3,
+    up_hint: vec3,
+    side: f32,
+    half_thick: f32 = 0.0024,
+    bevel_r: f32 = 0.0014,
+    pipe_amp: f32 = 0.009,
+    pipe_freq: f32 = 15.707963,
+    pipe_phase: f32 = 0.2,
+    fold_contrast: f32 = 0.58,
+) -> ClothSkirt {
+    let rot = frame_uv(right_hint, up_hint)
+    let inv_rot = rot.inverse()
+
+    // Compute pelvis-locked local coordinates and smooth 3D trailing spine curve pinned at (0, 0)
+    // at Row 0 (the waist obi!) so the waistband NEVER tilts or detaches during full sprint!
+    var spine_x = [0.0; 6]
+    var spine_z = [0.0; 6]
+    var avg_x0 = 0.0
+    var avg_z0 = 0.0
+    for c in 0..5 {
+        let q0 = inv_rot.rotate(grid.p[0][c] - waist_origin)
+        avg_x0 += q0.x * 0.2
+        avg_z0 += q0.z * 0.2
+    }
+    for r in 1..6 {
+        var ax = 0.0
+        var az = 0.0
+        for c in 0..5 {
+            let qr = inv_rot.rotate(grid.p[r][c] - waist_origin)
+            ax += qr.x * 0.2
+            az += qr.z * 0.2
+        }
+        // Track 72% of horizontal billow drift so the curved spine stays centered inside the arc!
+        spine_x[r] = (ax - avg_x0) * 0.65
+        spine_z[r] = (az - avg_z0) * 0.78
+    }
+
+    var radii = [0.14; 30]
+    var drops = [0.64; 5]
+    var ang_front = [0.45; 6]
+    var ang_back = [3.05; 6]
+
+    var r_min = 1.0e6
+    var r_max = 0.0
+    var r_sum = 0.0
+    var y_top = -1.0e6
+    var h_ref = 0.15
+    var drop_min = 1.0e6
+    var drop_max = 0.0
+    var drop_sum = 0.0
+    var min_af = 3.14
+    var max_ab = 0.0
+    var lo = vec3(1.0e9)
+    var hi = vec3(-1.0e9)
+
+    for r in 0..6 {
+        for c in 0..5 {
+            let wp = grid.p[r][c]
+            lo = min(lo, wp)
+            hi = max(hi, wp)
+            let q = inv_rot.rotate(wp - waist_origin)
+            let qx = (q.x - spine_x[r]) * side
+            let qz = q.z - spine_z[r]
+            let rad = max(length(vec2(qx, qz)), 0.04)
+            radii[r * 5 + c] = rad
+            r_min = min(r_min, rad)
+            r_max = max(r_max, rad)
+            r_sum += rad
+            if r == 0 {
+                y_top = max(y_top, q.y)
+            }
+            if r == 5 {
+                let dr = max(-q.y, 0.08)
+                drops[c] = dr
+                h_ref = max(h_ref, dr)
+                drop_min = min(drop_min, dr)
+                drop_max = max(drop_max, dr)
+                drop_sum += dr
+            }
+            if c == 0 {
+                let raw_f = atan2(qx, qz)
+                let af = clamp(raw_f, 0.12, 1.48)
+                ang_front[r] = af
+                min_af = min(min_af, af)
+            }
+            if c == 4 {
+                let raw_b = atan2(qx, qz)
+                let wb = if raw_b < 0.0 { raw_b + 6.2831853 } else { raw_b }
+                let ab = clamp(wb, 1.65, 3.08)
+                ang_back[r] = ab
+                max_ab = max(max_ab, ab)
+            }
+        }
+    }
+
+    let r_mean = r_sum / 30.0
+    let drop_mean = drop_sum * 0.2
+    y_top = y_top + 0.004
+    let c_lo = 0.5 * (1.0 - cos(min_af))
+    let c_hi = 0.5 * (1.0 - cos(max_ab))
+    let inv_cspan = 1.0 / max(c_hi - c_lo, 0.20)
+
+    let r_surf_min = max(r_min - abs(pipe_amp), 0.025)
+    let r_damp = clamp(0.65 * r_surf_min, 0.015, 0.65 * r_min)
+    let inv_damp = 1.0 / r_damp
+    let r_cap = r_max + abs(pipe_amp) + max(half_thick, 0.001) + 0.030
+
+    var max_dr_u = 0.0
+    var max_dr_v = 0.0
+    for r in 0..6 {
+        for c in 0..5 {
+            let v0 = radii[r * 5 + c]
+            if r + 1 < 6 {
+                max_dr_u = max(max_dr_u, abs(radii[(r + 1) * 5 + c] - v0))
+            }
+            if c + 1 < 5 {
+                max_dr_v = max(max_dr_v, abs(radii[r * 5 + (c + 1)] - v0))
+            }
+        }
+    }
+    var max_dd_v = 0.0
+    for c in 0..4 {
+        max_dd_v = max(max_dd_v, abs(drops[c + 1] - drops[c]))
+    }
+    var max_daf = 0.0
+    var max_dab = 0.0
+    var max_ds_u = 0.0
+    for r in 0..5 {
+        max_daf = max(max_daf, abs(ang_front[r + 1] - ang_front[r]))
+        max_dab = max(max_dab, abs(ang_back[r + 1] - ang_back[r]))
+        let dx = spine_x[r + 1] - spine_x[r]
+        let dz = spine_z[r + 1] - spine_z[r]
+        max_ds_u = max(max_ds_u, sqrt(dx * dx + dz * dz))
+    }
+
+    // Exact global Lipschitz bounds accounting for curved 3D spine `(spine_x, spine_z)`:
+    let ds_dy = (1.5 * 5.0 * max_ds_u) / max(h_ref, 0.05)
+    let delta_r_max = max(abs(r_max - r_mean), abs(r_mean - r_min)) + abs(pipe_amp)
+    let gr = 1.0 + inv_damp * delta_r_max
+    let dr_dv_max = 1.5 * 4.0 * max_dr_v + abs(pipe_amp) * (abs(pipe_freq) + 15.0)
+    let gth = inv_damp * dr_dv_max * (0.5 * inv_cspan)
+    let dr_du_max = 1.5 * 5.0 * max_dr_u + abs(pipe_amp) * 6.5
+    let gy = dr_du_max / max(h_ref, 0.05) + (gr + gth) * ds_dy
+    let l_wall = sqrt(gr * gr + gth * gth + gy * gy) * 1.03
+
+    let drop_dev = max(abs(drop_max - drop_mean), abs(drop_mean - drop_min))
+    let gv_r = inv_damp * drop_dev
+    let gv_th = inv_damp * (1.5 * 4.0 * max_dd_v) * (0.5 * inv_cspan)
+    let gv_y = 1.0 + (gv_r + gv_th) * ds_dy
+    let l_v = sqrt(gv_y * gv_y + gv_r * gv_r + gv_th * gv_th) * 1.03
+
+    let df_y = r_cap * 5.0 * max_daf / max(h_ref, 0.05) + ds_dy
+    let db_y = r_cap * 5.0 * max_dab / max(h_ref, 0.05) + ds_dy
+    let l_front = sqrt(1.0 + df_y * df_y) * 1.03
+    let l_back = sqrt(1.0 + db_y * db_y) * 1.03
+
+    let inv_lw = 1.0 / max(l_wall, 1.0)
+    let inv_lv = 1.0 / max(l_v, 1.0)
+    let inv_lf = 1.0 / max(l_front, 1.0)
+    let inv_lb = 1.0 / max(l_back, 1.0)
+    let min_slope = min(min(inv_lw, inv_lv), min(inv_lf, inv_lb)) * 0.68
+
+    let ht = max(half_thick, 0.0008)
+    let br = min(max(bevel_r, 0.0), ht * inv_lw * 1.6)
+    let pad = vec3(ht + abs(pipe_amp) + 0.045)
+
+    ClothSkirt {
+        origin_h: vec4(waist_origin, h_ref),
+        inv_rot,
+        side_damp: vec4(side, r_damp, r_cap, ht),
+        c_range: vec4(c_lo, inv_cspan, br, r_mean),
+        pipe_p: vec4(pipe_amp, pipe_freq, pipe_phase, fold_contrast),
+        y_p: vec4(y_top, drop_mean, 0.0, 0.0),
+        inv_lip: vec4(inv_lw, inv_lv, inv_lf, inv_lb),
+        spine_x,
+        spine_z,
+        radii,
+        drops,
+        ang_front,
+        ang_back,
+        cached_bound: Bound::boxed(lo - pad, hi + pad, min_slope),
+    }
+}
+
+fn sample_row6(arr: [f32; 6], u: f32) -> f32 {
+    let s = clamp(u, 0.0, 1.0) * 5.0
+    let i0 = min(u32(floor(s)), 4)
+    let t = s - f32(i0)
+    mix(arr[i0], arr[i0 + 1], t)
+}
+
+fn sample_row6_smooth(arr: [f32; 6], u: f32) -> f32 {
+    let s = clamp(u, 0.0, 1.0) * 5.0
+    let i0 = min(u32(floor(s)), 4)
+    let t = s_cubic(s - f32(i0))
+    mix(arr[i0], arr[i0 + 1], t)
+}
+
+fn sample_col5_smooth(arr: [f32; 5], v: f32) -> f32 {
+    let s = clamp(v, 0.0, 1.0) * 4.0
+    let i0 = min(u32(floor(s)), 3)
+    let t = s_cubic(s - f32(i0))
+    mix(arr[i0], arr[i0 + 1], t)
+}
+
+fn sample_grid6x5_smooth(arr: [f32; 30], u: f32, v: f32) -> f32 {
+    let su = clamp(u, 0.0, 1.0) * 5.0
+    let r0 = min(u32(floor(su)), 4)
+    let tu = s_cubic(su - f32(r0))
+    let sv = clamp(v, 0.0, 1.0) * 4.0
+    let c0 = min(u32(floor(sv)), 3)
+    let tv = s_cubic(sv - f32(c0))
+    let a = mix(arr[r0 * 5 + c0], arr[r0 * 5 + (c0 + 1)], tv)
+    let b = mix(arr[(r0 + 1) * 5 + c0], arr[(r0 + 1) * 5 + (c0 + 1)], tv)
+    mix(a, b, tu)
+}
+
+fn eval_cloth_skirt(sk: ClothSkirt, p: vec3) -> (f32, Story) {
+    let q = sk.inv_rot.rotate(p - sk.origin_h.xyz)
+    let u_row = clamp(-q.y / sk.origin_h.w, 0.0, 1.0)
+    let cx = sample_row6_smooth(sk.spine_x, u_row)
+    let cz = sample_row6_smooth(sk.spine_z, u_row)
+    let qx = (q.x - cx) * sk.side_damp.x
+    let qz = q.z - cz
+    let r = length(vec2(qx, qz))
+    let inv_r = 1.0 / max(r, 1.0e-6)
+    let wr = clamp(r / sk.side_damp.y, 0.0, 1.0)
+
+    // Zero-branch-cut smooth cosine parameter in [0, 1] from front (+z) to back (-z)!
+    let c_param = 0.5 * (1.0 - qz * inv_r)
+    let v_col = clamp((c_param - sk.c_range.x) * sk.c_range.y, 0.0, 1.0)
+
+    let r_live = sample_grid6x5_smooth(sk.radii, u_row, v_col)
+    let env_u = smoothstep(0.12, 0.42, u_row)
+    let env_v = smoothstep(0.0, 0.10, v_col) * smoothstep(1.0, 0.90, v_col)
+    let wave = sin(v_col * sk.pipe_p.y + sk.pipe_p.z)
+    let dr_pipe = sk.pipe_p.x * env_u * env_v * wave
+
+    let r_surf = sk.c_range.w + wr * (r_live - sk.c_range.w + dr_pipe)
+    let radial_signed = r - r_surf
+    let d_wall = (abs(radial_signed) - sk.side_damp.w) * sk.inv_lip.x
+
+    let drop_live = sample_col5_smooth(sk.drops, v_col)
+    let y_bot = -(sk.y_p.y + wr * (drop_live - sk.y_p.y))
+    let d_v = max(y_bot - q.y, q.y - sk.y_p.x) * sk.inv_lip.y
+
+    let cap_s = min(1.0, sk.side_damp.z * inv_r)
+    let qx_c = qx * cap_s
+    let qz_c = qz * cap_s
+    let hf = sample_row6(sk.ang_front, u_row)
+    let hb = sample_row6(sk.ang_back, u_row)
+    let d_front = (qz_c * sin(hf) - qx_c * cos(hf)) * sk.inv_lip.z
+    let d_back = (-qz_c * sin(hb) + qx_c * cos(hb)) * sk.inv_lip.w
+
+    let br = sk.c_range.z
+    let d_12 = smax_cloth(d_wall, d_v, br)
+    let d_34 = smax_cloth(d_front, d_back, br)
+    let d = smax_cloth(d_12, d_34, br)
+
+    let lining = smoothstep(0.0005, -0.0010, radial_signed)
+    let near_edge = smoothstep(0.012, 0.0, max(-d_v, -d_34))
+    let exp = clamp(wave * env_u * env_v * sk.pipe_p.w + 0.14 * near_edge, -0.82, 0.66)
+    (d, story(exposure: exp, depth: lining * KEPT_DEPTH))
+}
+
+impl Surface for ClothSkirt {
+    @budget(work: 1536)
+    fn distance(self, p: vec3) -> f32 {
+        eval_cloth_skirt(self, p).0
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl Shaped for ClothSkirt {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        if self.cached_bound.below(p) > 0.25 {
+            return (self.distance(p), plain())
+        }
+        eval_cloth_skirt(self, p)
     }
 }
 
@@ -544,4 +980,42 @@ fn cloth_sheet_is_sound() {
     let d_in = sheet.distance(mid_pt)
     assert(d_in < 0.008, f"sheet midpoint should lie near/inside surface, got d={d_in}")
     verify_surface_soundness(sheet, "cloth_sheet")
+}
+
+@test
+fn cloth_skirt_is_sound() {
+    let spec = wool_panel(seg_len: 0.125, clearance: 0.015, seed: 3.0)
+    let caps = [capsule(vec3(0.0, 0.88, 0.0), vec3(0.0, 0.48, 0.0), 0.08)]
+    let anchors = [
+        vec3(0.09, 0.94, 0.10),
+        vec3(0.15, 0.94, 0.05),
+        vec3(0.16, 0.94, -0.02),
+        vec3(0.10, 0.94, -0.11),
+        vec3(0.01, 0.94, -0.13),
+    ]
+    let dirs = [
+        vec3(0.28, -0.94, 0.10),
+        vec3(0.38, -0.92, 0.04),
+        vec3(0.34, -0.92, -0.10),
+        vec3(0.12, -0.94, -0.30),
+        vec3(0.00, -0.95, -0.32),
+    ]
+    let lens = [0.64, 0.73, 0.61, 0.68, 0.75]
+    var grid = cloth_grid_init::<6, 5, 1>(anchors, dirs, lens, 1.72, spec, caps, 1, 0.0)
+    for step in 0..24 {
+        cloth_grid_step(
+            mut grid,
+            spec,
+            anchors,
+            dirs,
+            vec3(0.0, 0.0, -2.8),
+            f32(step) * (1.0 / 120.0),
+            1.0 / 120.0,
+            caps,
+            1,
+            0.0,
+        )
+    }
+    let sk = cloth_skirt(grid, vec3(0.0, 0.94, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 1.0)
+    verify_surface_soundness(sk, "cloth_skirt")
 }
