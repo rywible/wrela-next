@@ -13,7 +13,10 @@ use march::proof::{
 use march::store::cache::{
     KINDS, PARTNER_LEVELS, SUB_LEVEL, drawable, found_in,
 }
-use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES}
+use march::survey::{
+    CAPSULE, CREASE, EMPTY, NODE_TEXELS, PLANE, SAMPLES, SPHERE, analytic_distance,
+    analytic_intersect, analytic_node, analytic_normal, analytic_what, is_analytic, oct_unpack_f32,
+}
 use picture::eye::View
 use std::field::smin_and_weight
 use std::gpu::{
@@ -495,9 +498,12 @@ pub(package) fn joined_partnered(
                             }
                         } else if cw != OUTSIDE {
                             let nd = cell_node(cw)
-                            if cell_what(cw) == PLANE {
-                                let pn = vec3(node_word(nodes, nd, 0), node_word(nodes, nd, 1), node_word(nodes, nd, 2))
-                                e = dot(pn, q) + node_word(nodes, nd, 3)
+                            let what = cell_what(cw)
+                            if is_analytic(what) {
+                                let bw = nd * NODE_TEXELS * 4
+                                let p0 = vec4(bitcast_f32(nodes[bw]), bitcast_f32(nodes[bw + 1]), bitcast_f32(nodes[bw + 2]), bitcast_f32(nodes[bw + 3]))
+                                let aux = vec2(bitcast_f32(nodes[bw + 19]), bitcast_f32(nodes[bw + 23]))
+                                e = analytic_distance(what, p0, aux, q)
                             } else {
                                 e = node_word(nodes, nd, 3)
                             }
@@ -1146,9 +1152,36 @@ pub(package) fn node_word(nodes: [u32], node: u32, k: u32) -> f32 {
 // in view, with the bricks' boxes (the same depth); a pixel the box covers meets the plane where
 // its ray does, kept where that is in the box.
 
-/// Each plane node of kind `kind` (`planes` from `first`, `n` of them: a node's number and its
-/// kind's, two words) in each instance of the kind in view (`of_kind`, from `instances_seen`),
-/// whose box may be in view, listed: its number and its instance.
+/// Tightens a `SPHERE` or `CAPSULE` node's rasterization AABB inside its survey cell `[blo, bhi]`
+/// padded by the pixel-cone radius `pad` so thin staves cover their cone-traced silhouette.
+fn analytic_tight_box(what: u32, nodes: [u32], b: u32, blo: vec3, bhi: vec3, pad: f32) -> (vec3, vec3) {
+    if what == SPHERE {
+        let c = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let r = bitcast_f32(nodes[b + 3]) + pad + 1.0e-4
+        let tlo = min(max(blo - vec3(pad), c - vec3(r)), bhi + vec3(pad))
+        let thi = max(min(bhi + vec3(pad), c + vec3(r)), tlo)
+        return (tlo, thi)
+    }
+    if what == CAPSULE {
+        let a = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let r = bitcast_f32(nodes[b + 3]) + pad + 1.0e-4
+        let dir = oct_unpack_f32(bitcast_f32(nodes[b + 19]))
+        let len = bitcast_f32(nodes[b + 23])
+        let eb = a + dir * len
+        let tlo = min(max(blo - vec3(pad), min(a, eb) - vec3(r)), bhi + vec3(pad))
+        let thi = max(min(bhi + vec3(pad), max(a, eb) + vec3(r)), tlo)
+        return (tlo, thi)
+    }
+    if what == CREASE {
+        return (blo - vec3(pad), bhi + vec3(pad))
+    }
+    (blo, bhi)
+}
+
+/// Each analytic node (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`) of kind `kind` (`planes` from
+/// `first`, `n` of them: packed `(what << 27) | node` and its kind, two words) in each instance
+/// of the kind in view (`of_kind`, from `instances_seen`), whose box may be in view, listed: its
+/// packed tag+node and its instance.
 @compute(64)
 pub(package) fn plane_listed(ends: [u32], cap: u32, ranges: [u32], planes: [u32], nodes: [u32], kind_seen: [u32], of_kind: [u32], places: [u32], eyes: [u32], v: View, list: mut Append<vec2u>, id: GlobalId) {
     let global_pair = id.x + id.y * PAIR_ROW * 64
@@ -1163,98 +1196,108 @@ pub(package) fn plane_listed(ends: [u32], cap: u32, ranges: [u32], planes: [u32]
     }
     let i = of_kind[kind * cap + pair / n]
     let pl = placing_of(places, i)
-    let node = planes[(first + pair % n) * 2]
+    let packed = planes[(first + pair % n) * 2]
+    let what = analytic_what(packed)
+    let node = analytic_node(packed)
     let b = node * NODE_TEXELS * 4
-    let pn = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
-    let pc = bitcast_f32(nodes[b + 3])
-    let eye = vec3(bitcast_f32(eyes[i * 8]), bitcast_f32(eyes[i * 8 + 1]), bitcast_f32(eyes[i * 8 + 2]))
-    // Back-face cull plane nodes: a ray with `t > 0` and `dot(n, d) < 0` can only meet the plane
-    // when the eye starts on its positive side (`dot(n, eye) + c > 0`).
-    if dot(pn, eye) + pc <= 0.0 {
-        return
+    if what == PLANE {
+        let pn = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let pc = bitcast_f32(nodes[b + 3])
+        let eye = vec3(bitcast_f32(eyes[i * 8]), bitcast_f32(eyes[i * 8 + 1]), bitcast_f32(eyes[i * 8 + 2]))
+        // Back-face cull plane nodes: a ray with `t > 0` and `dot(n, d) < 0` can only meet the plane
+        // when the eye starts on its positive side (`dot(n, eye) + c > 0`).
+        if dot(pn, eye) + pc <= 0.0 {
+            return
+        }
     }
     let lo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
     let hi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
-    if in_view(v, pl.to_world(0.5 * (lo + hi)), 0.5 * length(hi - lo)) {
-        let _ = list.push(vec2u(node, i))
+    let eye = vec3(bitcast_f32(eyes[i * 8]), bitcast_f32(eyes[i * 8 + 1]), bitcast_f32(eyes[i * 8 + 2]))
+    let pad = 0.5 * v.pixel() * (length(0.5 * (lo + hi) - eye) + 0.5 * length(hi - lo))
+    let (tlo, thi) = analytic_tight_box(what, nodes, b, lo, hi, pad)
+    if in_view(v, pl.to_world(0.5 * (tlo + thi)), 0.5 * length(thi - tlo)) {
+        let _ = list.push(vec2u(packed, i))
     }
 }
 
-/// What a plane node's box hands its pixels: where on the box the pixel's ray enters (`sp`, the
-/// store's point), and the node and its instance.
+/// What an analytic node's box hands its pixels: where on the box the pixel's ray enters (`sp`,
+/// the store's point), and the packed `(what << 27) | node` and its instance.
 struct PlaneVary: Copy {
     clip: ClipPosition,
     sp: vec3,
     node: Flat<vec2u>,
 }
 
-/// A vertex of listed plane node `ii`'s box in its instance: emits a tight 2-triangle flat quad
-/// (6 vertices; degenerate for `vi >= 6`) when the plane is axis-aligned, eliminating side-face
-/// overdraw and `within` discards, and falls back to the 18-vertex front-3-face AABB for angled
-/// planes.
+/// A vertex of listed analytic node `ii`'s box in its instance: emits a tight 2-triangle flat
+/// quad (6 vertices; degenerate for `vi >= 6`) when `what == PLANE` and axis-aligned, and falls
+/// back to the 18-vertex front-3-face AABB (tightened for `SPHERE`/`CAPSULE`) otherwise.
 @vertex
 pub(package) fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32], v: View, vi: VertexIndex, ii: InstanceIndex) -> PlaneVary {
-    let node = list[ii.index].x
+    let packed = list[ii.index].x
     let which = list[ii.index].y
+    let what = analytic_what(packed)
+    let node = analytic_node(packed)
     let b = node * NODE_TEXELS * 4
-    let pn = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
-    let ax = abs(pn.x) > 0.999
-    let ay = abs(pn.y) > 0.999
-    let az = abs(pn.z) > 0.999
-    if ax || ay || az {
-        if vi.index >= 6 {
-            return PlaneVary {
-                clip: ClipPosition { position: vec4(0.0, 0.0, 0.0, 1.0) },
-                sp: vec3(0.0),
-                node: Flat { value: vec2u(node, which) },
+    if what == PLANE {
+        let pn = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let ax = abs(pn.x) > 0.999
+        let ay = abs(pn.y) > 0.999
+        let az = abs(pn.z) > 0.999
+        if ax || ay || az {
+            if vi.index >= 6 {
+                return PlaneVary {
+                    clip: ClipPosition { position: vec4(0.0, 0.0, 0.0, 1.0) },
+                    sp: vec3(0.0),
+                    node: Flat { value: vec2u(packed, which) },
+                }
             }
+            let pl = placing_of(places, which)
+            let pc = bitcast_f32(nodes[b + 3])
+            let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
+            let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
+            let room = max(0.001 * length(bhi - blo), 0.002)
+            let qlo = blo - vec3(room)
+            let qhi = bhi + vec3(room)
+            let u = if vi.index == 1 || vi.index == 3 || vi.index == 4 { 1.0 } else { 0.0 }
+            let w = if vi.index == 2 || vi.index == 4 || vi.index == 5 { 1.0 } else { 0.0 }
+            let sp = (if ax {
+                vec3(clamp(-pc / pn.x, blo.x, bhi.x), mix(qlo.y, qhi.y, u), mix(qlo.z, qhi.z, w))
+            } else if ay {
+                vec3(mix(qlo.x, qhi.x, u), clamp(-pc / pn.y, blo.y, bhi.y), mix(qlo.z, qhi.z, w))
+            } else {
+                vec3(mix(qlo.x, qhi.x, u), mix(qlo.y, qhi.y, w), clamp(-pc / pn.z, blo.z, bhi.z))
+            }) + pn * 1.0e-4
+            return PlaneVary { clip: clip_of(v, pl.to_world(sp)), sp: sp, node: Flat { value: vec2u(packed, which) } }
         }
-        let pl = placing_of(places, which)
-        let pc = bitcast_f32(nodes[b + 3])
-        let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
-        let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
-        let room = 0.001 * length(bhi - blo)
-        let qlo = blo - vec3(room)
-        let qhi = bhi + vec3(room)
-        let u = if vi.index == 1 || vi.index == 3 || vi.index == 4 { 1.0 } else { 0.0 }
-        let w = if vi.index == 2 || vi.index == 4 || vi.index == 5 { 1.0 } else { 0.0 }
-        let sp = (if ax {
-            vec3(clamp(-pc / pn.x, blo.x, bhi.x), mix(qlo.y, qhi.y, u), mix(qlo.z, qhi.z, w))
-        } else if ay {
-            vec3(mix(qlo.x, qhi.x, u), clamp(-pc / pn.y, blo.y, bhi.y), mix(qlo.z, qhi.z, w))
-        } else {
-            vec3(mix(qlo.x, qhi.x, u), mix(qlo.y, qhi.y, w), clamp(-pc / pn.z, blo.z, bhi.z))
-        }) + pn * 1.0e-4
-        return PlaneVary { clip: clip_of(v, pl.to_world(sp)), sp: sp, node: Flat { value: vec2u(node, which) } }
     }
     let pl = placing_of(places, which)
     let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
     let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
     let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
-    let (clip, sp) = aabb_front_vertex(blo, bhi, eye, pl.turn, pl.at, v, vi.index)
-    PlaneVary { clip: clip, sp: sp, node: Flat { value: vec2u(node, which) } }
+    let pad = 0.5 * v.pixel() * (length(0.5 * (blo + bhi) - eye) + 0.5 * length(bhi - blo))
+    let (tlo, thi) = analytic_tight_box(what, nodes, b, blo, bhi, pad)
+    let (clip, sp) = aabb_front_vertex(tlo, thi, eye, pl.turn, pl.at, v, vi.index)
+    PlaneVary { clip: clip, sp: sp, node: Flat { value: vec2u(packed, which) } }
 }
 
-/// A pixel of a plane node's box: where its ray meets the node's plane from the front, kept if
-/// that is in the box (to a thousandth of its size); writes `(which + 1, VIS_PLANE_BIT | node)`
+/// A pixel of an analytic node's box (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`): closed-form front
+/// surface intersection clipped to the node's box; writes `(which + 1, VIS_PLANE_BIT | packed)`
 /// into the 8 B/px VisBuffer plus reversed-Z depth.
 @fragment
-pub(package) fn plane_fs(vary: PlaneVary, nodes: [u32], eyes: [u32]) -> WithDepthBehind<Targets2<u32, u32>> {
-    let node = vary.node.value.x
+pub(package) fn plane_fs(vary: PlaneVary, nodes: [u32], eyes: [u32], v: View) -> WithDepthBehind<Targets2<u32, u32>> {
+    let packed = vary.node.value.x
     let which = vary.node.value.y
+    let what = analytic_what(packed)
+    let node = analytic_node(packed)
     let b = node * NODE_TEXELS * 4
-    let n = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
-    let c = bitcast_f32(nodes[b + 3])
+    let p0 = vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
     let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
     let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
+    let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
     let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
     let srel = vary.sp - eye
     let d = srel / max(length(srel), 1.0e-9)
-    let dn = dot(n, d)
-    let t = -(dot(n, eye) + c) / min(dn, -1.0e-9)
-    let q = eye + d * t
-    let room = 0.001 * length(bhi - blo)
-    let within = dn < 0.0 && t > 0.0 && q.x >= blo.x - room && q.y >= blo.y - room && q.z >= blo.z - room && q.x <= bhi.x + room && q.y <= bhi.y + room && q.z <= bhi.z + room
+    let (within, t) = analytic_intersect(what, p0, aux, blo, bhi, eye, d, v.pixel())
     match prove_plane_elsewhere(within) {
         Some(proof) => discard_proven(proof),
         None => {},
@@ -1263,7 +1306,7 @@ pub(package) fn plane_fs(vary: PlaneVary, nodes: [u32], eyes: [u32]) -> WithDept
     WithDepthBehind {
         color: Targets2 {
             first: which + 1,
-            second: VIS_PLANE_BIT | node,
+            second: VIS_PLANE_BIT | packed,
         },
         depth: NEAR / max(t * dot(d, fwd), NEAR),
     }
@@ -1409,9 +1452,17 @@ pub(package) fn resolve_place_fs(
     let t = (NEAR / max(z_depth, 1.0e-30)) / max(dot(way, v.forward), 1.0e-6)
     let pl = placing_of(places, inst)
     if (vis & VIS_PLANE_BIT) != 0 {
-        let node = vis & 0x3FFFFFFF
+        let packed = vis & 0x3FFFFFFF
+        let what = analytic_what(packed)
+        let node = analytic_node(packed)
         let b = node * NODE_TEXELS * 4
-        let n = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let p0 = vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
+        let n = if what == PLANE {
+            p0.xyz
+        } else {
+            let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
+            analytic_normal(what, p0, aux, pl.to_store(v.at + way * t), pl.way_to_store(way))
+        }
         return vec4(pl.turn.rotate(n), t)
     }
     let slot = vis & 524287
@@ -1478,9 +1529,17 @@ pub(package) fn resolve_fs(
     let pl = placing_of(places, inst)
     let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
     if (vis & VIS_PLANE_BIT) != 0 {
-        let node = vis & 0x3FFFFFFF
+        let packed = vis & 0x3FFFFFFF
+        let what = analytic_what(packed)
+        let node = analytic_node(packed)
         let b = node * NODE_TEXELS * 4
-        let n = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let p0 = vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
+        let n = if what == PLANE {
+            p0.xyz
+        } else {
+            let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
+            analytic_normal(what, p0, aux, pl.to_store(v.at + way * t), pl.way_to_store(way))
+        }
         if skip_stuff {
             return Targets4 {
                 first: vec4(pl.turn.rotate(n), t),
@@ -1568,9 +1627,17 @@ pub(package) fn resolve_joined_fs(
     let pl = placing_of(places, inst)
     let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
     if (vis & VIS_PLANE_BIT) != 0 {
-        let node = vis & 0x3FFFFFFF
+        let packed = vis & 0x3FFFFFFF
+        let what = analytic_what(packed)
+        let node = analytic_node(packed)
         let b = node * NODE_TEXELS * 4
-        let n = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let p0 = vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
+        let n = if what == PLANE {
+            p0.xyz
+        } else {
+            let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
+            analytic_normal(what, p0, aux, pl.to_store(wp), pl.way_to_store(way))
+        }
         if skip_stuff {
             return Targets5 {
                 first: vec4(pl.turn.rotate(n), t),

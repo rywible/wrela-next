@@ -82,7 +82,10 @@ use march::store::grids::{
     near_put, near_tex_put, nodes_put, places_put, put_run, sun_emptied, sun_put, trees_put,
 }
 use march::store::shadows::{SUN_FRESH, sun_through}
-use march::survey::{EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SPLIT, SUB, Survey, Ways, survey_of, word}
+use march::survey::{
+    EMPTY, NODE_TEXELS, PLANE, PLANE_MOST, SAMPLES, SPLIT, SUB, Survey, Ways, analytic_node,
+    analytic_what, is_analytic, pack_analytic, survey_of, word,
+}
 use matter::extent::extent
 use matter::mass::{Inertial, MOMENT_WORDS, SLAB, check_material, grid, inertial_of, inertial_of_at, mass_added, mass_cells}
 use matter::matter::matter
@@ -1447,7 +1450,8 @@ impl Store {
         }
         var planes: Vec<u32> = Vec::new()
         for j in 0..(u32(self.plane_list.len()) / 2) {
-            planes.push(node_moved(mut moved, mut nodes, self.tree_nodes, self.plane_list[j * 2]))
+            let pw = self.plane_list[j * 2]
+            planes.push(pack_analytic(analytic_what(pw), node_moved(mut moved, mut nodes, self.tree_nodes, analytic_node(pw))))
             planes.push(self.plane_list[j * 2 + 1])
         }
         let was = u32(self.tree_cells.len()) + u32(self.tree_nodes.len())
@@ -1560,7 +1564,7 @@ impl Store {
                 if at == NO_KIND {
                     at = u32(kept.len())
                 }
-                if !self.node_meets(pn, rlo + vec3(1.0e-4), rhi - vec3(1.0e-4)) {
+                if !self.node_meets(analytic_node(pn), rlo + vec3(1.0e-4), rhi - vec3(1.0e-4)) {
                     kept.push(pn)
                     kept.push(pk)
                 }
@@ -1577,7 +1581,8 @@ impl Store {
             list.push(kept[j])
         }
         for j in 0..u32(planes.len()) {
-            list.push(node_base + planes[j])
+            let pw = planes[j]
+            list.push(pack_analytic(analytic_what(pw), node_base + analytic_node(pw)))
             list.push(k)
         }
         for j in at..u32(kept.len()) {
@@ -1646,8 +1651,8 @@ impl Store {
             for w in 0..(NODE_TEXELS * 4) {
                 self.tree_nodes.push(bitcast_u32(ws[w]))
             }
-            if t.nodes[j].what == PLANE {
-                planes.push(j)
+            if is_analytic(t.nodes[j].what) {
+                planes.push(pack_analytic(t.nodes[j].what, j))
             }
         }
     }
@@ -1691,7 +1696,8 @@ impl Store {
         }
         at += nn * NODE_TEXELS * 4
         for j in 0..np {
-            self.plane_list.push(node_base + words[at + j])
+            let pw = words[at + j]
+            self.plane_list.push(pack_analytic(analytic_what(pw), node_base + analytic_node(pw)))
             self.plane_list.push(k)
         }
         at += np
@@ -2871,7 +2877,7 @@ impl Store {
         draw(
             pass,
             plane_vs.bind(list: self.planes_listed.items(), nodes: self.nodes.items(), places: self.places.items(), eyes: self.eyes.items(), v: v),
-            plane_fs.bind(nodes: self.nodes.items(), eyes: self.eyes.items()),
+            plane_fs.bind(nodes: self.nodes.items(), eyes: self.eyes.items(), v: v),
             indirect: self.plane_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },

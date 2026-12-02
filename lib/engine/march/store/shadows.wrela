@@ -9,7 +9,9 @@ use march::march::{OVER, across, hidden}
 use march::store::boxes::{brick_read, node_word}
 use march::store::cache::{SUB_LEVEL, ask_spare, found_any_key}
 use march::store::grids::{SUN_MOST, SUN_WIDE_MOST, SUN_WORDS, SunGrid}
-use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, SPLIT, SUB}
+use march::survey::{
+    EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, SPLIT, SUB, analytic_distance, is_analytic,
+}
 use picture::eye::View
 use std::gpu::{Atomics, FragCoord, R16Float, Rgba32Float, Sampler, Texture, Texture3d}
 
@@ -370,7 +372,7 @@ pub(package) fn sun_through(
                             cross = max(exit + 0.05 * fp, near)
                         } else {
                             close = true
-                            empty_d = d
+                            empty_d = near
                             empty_exit = exit
                         }
                     }
@@ -389,6 +391,12 @@ pub(package) fn sun_through(
                     } else {
                         f = pd
                     }
+                } else if is_analytic(what) {
+                    let node = cell_node(cw)
+                    let bw = node * NODE_TEXELS * 4
+                    let p0 = vec4(bitcast_f32(nodes[bw]), bitcast_f32(nodes[bw + 1]), bitcast_f32(nodes[bw + 2]), bitcast_f32(nodes[bw + 3]))
+                    let aux = vec2(bitcast_f32(nodes[bw + 19]), bitcast_f32(nodes[bw + 23]))
+                    f = analytic_distance(what, p0, aux, q)
                 }
                 if close {
                     let fs = sun_bricks(q, mwide == 0.0, need, fp, wide_t, origin, fine, mask, frame, ax, ay, dims, kept, mut used, mut asks, atlas, smp, mut last_brick)
@@ -396,7 +404,7 @@ pub(package) fn sun_through(
                         f = fs
                     } else if what == EMPTY {
                         clear = empty_d
-                        cross = max(empty_exit + 0.05 * fp, empty_d)
+                        cross = min(empty_exit + 0.05 * fp, max(empty_d, 0.5 * fp))
                     } else {
                         f = fine * f32(1 << k)
                     }

@@ -178,9 +178,12 @@ impl<M: Field<Substance>> Asked<M> {
     }
 
     /// Which way matter faces at `p` on its surface as a footprint `across` m wide sees it
-    /// (`Matter::facing_over`'s tetrahedron).
+    /// (`Matter::facing_over`'s tetrahedron). Exact Euclidean SDFs (`steep == 1`, no sub-pixel
+    /// displacement noise) use a tight differential (`<= 0.25 mm`) so sharp creases and sub-pixel
+    /// thin staves never blur across their medial axis.
     fn facing_over(self, p: vec3, came: vec3, across: f32) -> vec3 {
-        let h = 0.5 * max(across, 1.0e-5)
+        let h_raw = 0.5 * max(across, 1.0e-5)
+        let h = if self.m.steep <= 1.001 { min(h_raw, 0.00025) } else { h_raw }
         var g = vec3(0.0)
         for k in 0..4 {
             let e = tetra_corner(k)
@@ -513,6 +516,69 @@ fn tile_quad(tiles: [u32], inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -
     ClipPosition { position: vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0) }
 }
 
+/// Refines a sphere-traced surface hit `t` onto the exact zero-crossing `d(o + d*t) = 0` using
+/// guarded secant acceleration (converging in 1-2 steps even on grazing 6-degree planes), or onto
+/// the closest-approach minimum along the ray on a grazing pixel-cone miss.
+fn polish_hit<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3, t0: f32, fp: f32) -> (f32, f32) {
+    var t = t0
+    var dc = w.far(o + d * t)
+    for _ in 0..4 {
+        if abs(dc) <= 1.0e-4 * fp || abs(dc) > 0.6 * fp {
+            break
+        }
+        let step = dc
+        let t_try = t + step
+        if t_try <= 1.0e-6 {
+            break
+        }
+        let d_try = w.far(o + d * t_try)
+        let drop = dc - d_try
+        if dc > 0.0 && d_try > 0.0 && drop > 0.04 * step && drop < 0.9 * step {
+            let jump = min(dc * step / drop, 3.0 * fp)
+            let t_sec = t + jump
+            let d_mid = w.far(o + d * (t + 0.5 * jump))
+            let d_sec = w.far(o + d * t_sec)
+            if d_mid >= 0.0 && d_sec >= -0.02 * fp && abs(d_sec) < abs(d_try) && abs(d_sec) < abs(dc) {
+                t = t_sec
+                dc = d_sec
+                continue
+            }
+        }
+        if abs(d_try) < abs(dc) {
+            t = t_try
+            dc = d_try
+        } else {
+            let t_half = t + 0.5 * step
+            let d_half = w.far(o + d * t_half)
+            if abs(d_half) < abs(dc) {
+                t = t_half
+                dc = d_half
+            } else {
+                break
+            }
+        }
+    }
+    if dc > 0.02 * fp && dc < 0.6 * fp {
+        var step = 0.5 * dc
+        for _ in 0..3 {
+            let dp = w.far(o + d * (t + step))
+            let dm = w.far(o + d * max(t - step, 1.0e-6))
+            let ap = abs(dp)
+            let am = abs(dm)
+            let ac = abs(dc)
+            if ap < ac && ap <= am {
+                t += step
+                dc = dp
+            } else if am < ac {
+                t = max(t - step, 1.0e-6)
+                dc = dm
+            }
+            step *= 0.5
+        }
+    }
+    (t, dc)
+}
+
 /// Where each pixel's ray met matter (`Picture::place`): the way the matter faces there and how
 /// far along the ray (`w`; 0 where it met none). A ray still marching after its last round has
 /// no more steps: it is a hit where it stands.
@@ -530,8 +596,10 @@ fn surfaced<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Te
         return vec4(0.0)
     }
     let d = v.ray(pixel.position.xy)
-    let t = max(s.x, 1.0e-6)
-    vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t), t)
+    let t0 = max(s.x, 1.0e-6)
+    let fp = footprint(v) * t0
+    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
+    vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t)
 }
 
 /// As `surfaced` when marching moving fields beside stored samples (`beside_met`): writes `which = 0`
@@ -549,8 +617,10 @@ fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, 
         return Targets2 { first: vec4(0.0), second: 0 }
     }
     let d = v.ray(pixel.position.xy)
-    let t = max(s.x, 1.0e-6)
-    Targets2 { first: vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t), t), second: 0 }
+    let t0 = max(s.x, 1.0e-6)
+    let fp = footprint(v) * t0
+    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
+    Targets2 { first: vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t), second: 0 }
 }
 
 /// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's

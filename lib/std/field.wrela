@@ -389,6 +389,98 @@ pub trait Surface: Copy + GpuData {
     fn edit_base_hash(self) -> Option<u64> {
         None
     }
+
+    /// Structural analytic surface candidate over `over` within tolerance `tol` (m), proved by
+    /// `march::survey`: `ANALYTIC_SPHERE`, `ANALYTIC_CAPSULE`, `ANALYTIC_CREASE`, or `ANALYTIC_NONE`.
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        no_analytic()
+    }
+}
+
+/// Structural analytic surface tags returned by `Surface::analytic_in`.
+pub const ANALYTIC_NONE: u32 = 0
+pub const ANALYTIC_CREASE: u32 = 1
+pub const ANALYTIC_SPHERE: u32 = 2
+pub const ANALYTIC_CAPSULE: u32 = 3
+
+/// Structural analytic surface candidate over a box:
+/// - `ANALYTIC_SPHERE`: centre `a`, radius `r`.
+/// - `ANALYTIC_CAPSULE`: segment endpoints `a`..`b`, radius `r` (`r_top == r_bottom`).
+/// - `ANALYTIC_CREASE`: unit normals `a`, `b`, offsets `c1`, `c2` (`dot(n, p) + c`), sign `r`
+///   (`+1.0` for convex `max` / cuboid edge, `-1.0` for concave `min`).
+pub struct AnalyticHint: Copy {
+    pub kind: u32,
+    pub a: vec3,
+    pub b: vec3,
+    pub r: f32,
+    pub c1: f32,
+    pub c2: f32,
+}
+
+pub fn no_analytic() -> AnalyticHint {
+    AnalyticHint { kind: ANALYTIC_NONE, a: vec3(0.0), b: vec3(0.0), r: 0.0, c1: 0.0, c2: 0.0 }
+}
+
+/// If `s` is proven to be a single unit-gradient plane over `over` within `tol`, returns
+/// `Some(vec4(n, c))` with `d(p) = dot(n, p) + c`.
+fn plane_in_box<S: Surface>(s: S, over: Box3, tol: f32) -> Option<vec4> {
+    let a = s.slope_affine(over, ALL_LIVE)
+    if !a.valid() {
+        return None
+    }
+    let half = max(0.5 * (over.hi - over.lo), vec3(1.0e-9))
+    let g = a.l / half
+    let gl = length(g)
+    if !(gl > 0.95 && gl < 1.05) || a.e / gl > tol {
+        return None
+    }
+    let mid = 0.5 * (over.lo + over.hi)
+    Some(vec4(g / gl, (a.c - dot(g, mid)) / gl))
+}
+
+/// If a plane `(n, c)` sits flush against one face of a convex `ANALYTIC_CREASE` (`n_face == -n`
+/// and `c_face == -c`), the exterior union `min(plane, convex_crease)` is exact with the concave
+/// crease formed by `(n, c)` and the other face of the convex crease (e.g. a wall resting flush on
+/// a floor).
+fn flush_concave_crease(p: vec4, h: AnalyticHint, tol: f32) -> AnalyticHint {
+    if h.kind != ANALYTIC_CREASE || h.r <= 0.0 {
+        return no_analytic()
+    }
+    if dot(p.xyz, h.a) < -0.999 && abs(p.w + h.c1) <= max(tol, 1.0e-5) && abs(dot(p.xyz, h.b)) <= 0.999 {
+        return AnalyticHint { kind: ANALYTIC_CREASE, a: p.xyz, b: h.b, r: -1.0, c1: p.w, c2: h.c2 }
+    }
+    if dot(p.xyz, h.b) < -0.999 && abs(p.w + h.c2) <= max(tol, 1.0e-5) && abs(dot(p.xyz, h.a)) <= 0.999 {
+        return AnalyticHint { kind: ANALYTIC_CREASE, a: p.xyz, b: h.a, r: -1.0, c1: p.w, c2: h.c1 }
+    }
+    no_analytic()
+}
+
+/// Builds a two-plane `ANALYTIC_CREASE` hint (`op = +1.0` convex, `-1.0` concave) if both `a` and
+/// `b` are non-parallel planes over `over` within `tol`, or for a union (`op < 0.0`) when a plane
+/// sits flush against one face of a convex crease.
+fn crease_of_pair<A: Surface, B: Surface>(a: A, b: B, over: Box3, tol: f32, op: f32) -> AnalyticHint {
+    let pa = plane_in_box(a, over, tol)
+    let pb = plane_in_box(b, over, tol)
+    match (pa, pb) {
+        (Some(p1), Some(p2)) => {
+            if abs(dot(p1.xyz, p2.xyz)) > 0.999 {
+                return no_analytic()
+            }
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: p1.xyz, b: p2.xyz, r: op, c1: p1.w, c2: p2.w }
+        },
+        (Some(p1), None) => {
+            if op < 0.0 {
+                return flush_concave_crease(p1, b.analytic_in(over, tol), tol)
+            }
+        },
+        (None, Some(p2)) => {
+            if op < 0.0 {
+                return flush_concave_crease(p2, a.analytic_in(over, tol), tol)
+            }
+        },
+        (None, None) => {},
+    }
+    no_analytic()
 }
 
 /// A smooth map that moves a surface's points and has an exact inverse (`Deformed`): a ripple,
@@ -1799,6 +1891,10 @@ impl Surface for Sphere {
         1.0
     }
 
+    fn analytic_in(self, _over: Box3, _tol: f32) -> AnalyticHint {
+        AnalyticHint { kind: ANALYTIC_SPHERE, a: vec3(0.0), b: vec3(0.0), r: self.radius, c1: 0.0, c2: 0.0 }
+    }
+
 }
 
 /// A surface whose distance is a texture's data (language.md §20.3): a 3D texture of distances,
@@ -2140,6 +2236,18 @@ impl Surface for RoundCone {
         1.0
     }
 
+    fn analytic_in(self, _over: Box3, _tol: f32) -> AnalyticHint {
+        let rr = self.r1 - self.r2
+        if self.l <= abs(rr) {
+            let c = if rr >= 0.0 { self.a } else { self.b }
+            return AnalyticHint { kind: ANALYTIC_SPHERE, a: c, b: vec3(0.0), r: max(self.r1, self.r2), c1: 0.0, c2: 0.0 }
+        }
+        if abs(rr) <= 1.0e-6 {
+            return AnalyticHint { kind: ANALYTIC_CAPSULE, a: self.a, b: self.b, r: 0.5 * (self.r1 + self.r2), c1: 0.0, c2: 0.0 }
+        }
+        no_analytic()
+    }
+
 }
 
 /// A box centred at the origin, with half-extents `half`. Exact.
@@ -2174,6 +2282,31 @@ impl Surface for Cuboid {
     /// Exact.
     fn lipschitz(self, near: f32) -> f32 {
         1.0
+    }
+
+    /// Any edge box where one axis is strictly inactive (`q_hi < 0` and strictly below the other
+    /// two axes' minimum) and the other two axes have definite sign is an exact orthogonal convex
+    /// two-plane crease.
+    fn analytic_in(self, over: Box3, _tol: f32) -> AnalyticHint {
+        let qlo = vec3(
+            (if over.lo.x <= 0.0 && over.hi.x >= 0.0 { 0.0 } else { min(abs(over.lo.x), abs(over.hi.x)) }) - self.half.x,
+            (if over.lo.y <= 0.0 && over.hi.y >= 0.0 { 0.0 } else { min(abs(over.lo.y), abs(over.hi.y)) }) - self.half.y,
+            (if over.lo.z <= 0.0 && over.hi.z >= 0.0 { 0.0 } else { min(abs(over.lo.z), abs(over.hi.z)) }) - self.half.z,
+        )
+        let qhi = max(abs(over.lo), abs(over.hi)) - self.half
+        let sx = if over.lo.x >= 0.0 { 1.0 } else if over.hi.x <= 0.0 { -1.0 } else { 0.0 }
+        let sy = if over.lo.y >= 0.0 { 1.0 } else if over.hi.y <= 0.0 { -1.0 } else { 0.0 }
+        let sz = if over.lo.z >= 0.0 { 1.0 } else if over.hi.z <= 0.0 { -1.0 } else { 0.0 }
+        if qhi.z < 0.0 && qhi.z < max(qlo.x, qlo.y) && sx != 0.0 && sy != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(sx, 0.0, 0.0), b: vec3(0.0, sy, 0.0), r: 1.0, c1: -self.half.x, c2: -self.half.y }
+        }
+        if qhi.y < 0.0 && qhi.y < max(qlo.x, qlo.z) && sx != 0.0 && sz != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(sx, 0.0, 0.0), b: vec3(0.0, 0.0, sz), r: 1.0, c1: -self.half.x, c2: -self.half.z }
+        }
+        if qhi.x < 0.0 && qhi.x < max(qlo.y, qlo.z) && sy != 0.0 && sz != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(0.0, sy, 0.0), b: vec3(0.0, 0.0, sz), r: 1.0, c1: -self.half.y, c2: -self.half.z }
+        }
+        no_analytic()
     }
 
 }
@@ -2563,6 +2696,18 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.hi <= ib.lo {
+            return self.a.analytic_in(over, tol)
+        }
+        if ib.hi <= ia.lo {
+            return self.b.analytic_in(over, tol)
+        }
+        crease_of_pair(self.a, self.b, over, tol, -1.0)
+    }
+
 }
 
 /// Two surfaces joined by a rounded seam: `a.smooth_union(b, k)`.
@@ -2728,6 +2873,10 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
             v = smin_range(v, self.parts[i].interval_near(b), 0.0)
         }
         both(own_near(self, b, x), v)
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        array_analytic(self.parts, over, tol)
     }
 
     /// The nearest part's distance; with no parts, nowhere near (`EMPTY`).
@@ -3127,6 +3276,40 @@ impl<S: Surface, const N: u32> Surface for SmoothUnionAll<S, N> {
     }
 }
 
+/// Finds an analytic surface candidate over `over` for a union of `N` parts: forwards to the
+/// unique winning part, or emits a concave crease when exactly two planar parts can win.
+fn array_analytic<S: Surface, const N: u32>(parts: [S; N], over: Box3, tol: f32) -> AnalyticHint {
+    if N == 0 {
+        return no_analytic()
+    }
+    var ranges = [Interval { lo: EMPTY, hi: EMPTY }; N]
+    var low_hi = EMPTY
+    for i in 0..N {
+        ranges[i] = parts[i].interval_near(over)
+        low_hi = min(low_hi, ranges[i].hi)
+    }
+    var count: u32 = 0
+    var w0: u32 = 0
+    var w1: u32 = 0
+    for i in 0..N {
+        if ranges[i].lo < low_hi || (count == 0 && ranges[i].lo <= low_hi) {
+            if count == 0 {
+                w0 = i
+            } else if count == 1 {
+                w1 = i
+            }
+            count += 1
+        }
+    }
+    if count == 1 {
+        return parts[w0].analytic_in(over, tol)
+    }
+    if count == 2 {
+        return crease_of_pair(parts[w0], parts[w1], over, tol, -1.0)
+    }
+    no_analytic()
+}
+
 /// The distance of a union of no parts: farther than anything a scene holds.
 pub const EMPTY: f32 = 1.0e30
 
@@ -3219,6 +3402,18 @@ impl<A: Surface, B: Surface> Surface for Intersect<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.lo >= ib.hi {
+            return self.a.analytic_in(over, tol)
+        }
+        if ib.lo >= ia.hi {
+            return self.b.analytic_in(over, tol)
+        }
+        crease_of_pair(self.a, self.b, over, tol, 1.0)
+    }
+
 }
 
 /// How a warp takes a point into its surface's own space (`translate`, `rotate`, `scale`), and
@@ -3272,6 +3467,11 @@ pub trait PointMap: Copy + GpuData {
     /// `distance_out` is not the distance itself states it.
     fn slope_out(self, sb: SlopeBox) -> SlopeBox {
         sb
+    }
+
+    /// Maps an analytic surface hint from the inner surface's local space back to this space.
+    fn analytic_out(self, _h: AnalyticHint) -> AnalyticHint {
+        no_analytic()
     }
 }
 
@@ -3431,6 +3631,10 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
         }
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.map.analytic_out(self.inner.analytic_in(self.map.box_in(over), self.map.length_in(tol)))
+    }
+
 }
 
 /// A surface moved by `by`: `s.translate(by)`.
@@ -3483,6 +3687,18 @@ impl PointMap for Shift {
 
     fn through(self, to: MapBox) -> MapBox {
         to.moved(self.by, self.local(to.at))
+    }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: h.a + self.by, ..h }
+        } else if h.kind == ANALYTIC_CAPSULE {
+            AnalyticHint { a: h.a + self.by, b: h.b + self.by, ..h }
+        } else if h.kind == ANALYTIC_CREASE {
+            AnalyticHint { c1: h.c1 - dot(h.a, self.by), c2: h.c2 - dot(h.b, self.by), ..h }
+        } else {
+            h
+        }
     }
 }
 
@@ -3552,6 +3768,18 @@ impl PointMap for Turn {
             self.local(to.at),
         )
     }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        let m = self.to_local
+        let fwd = |v: vec3| vec3(dot(m[0], v), dot(m[1], v), dot(m[2], v))
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: fwd(h.a), ..h }
+        } else if h.kind == ANALYTIC_CAPSULE || h.kind == ANALYTIC_CREASE {
+            AnalyticHint { a: fwd(h.a), b: fwd(h.b), ..h }
+        } else {
+            h
+        }
+    }
 }
 
 /// Scaled by `by` about the origin.
@@ -3597,6 +3825,20 @@ impl PointMap for Size {
 
     fn slope_out(self, sb: SlopeBox) -> SlopeBox {
         slope_scale(sb, abs(self.by))
+    }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        let s = abs(self.by)
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: h.a * self.by, r: h.r * s, ..h }
+        } else if h.kind == ANALYTIC_CAPSULE {
+            AnalyticHint { a: h.a * self.by, b: h.b * self.by, r: h.r * s, ..h }
+        } else if h.kind == ANALYTIC_CREASE {
+            let sg = if self.by >= 0.0 { 1.0 } else { -1.0 }
+            AnalyticHint { a: h.a * sg, b: h.b * sg, c1: h.c1 * s, c2: h.c2 * s, ..h }
+        } else {
+            h
+        }
     }
 }
 
@@ -4037,6 +4279,23 @@ impl<S: Surface> Surface for Mirror<S> {
         self.inner.distance(mirrored(p))
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        if over.lo.x >= 0.0 {
+            return self.inner.analytic_in(over, tol)
+        }
+        if over.hi.x <= 0.0 {
+            let m = Box3 { lo: vec3(-over.hi.x, over.lo.y, over.lo.z), hi: vec3(-over.lo.x, over.hi.y, over.hi.z) }
+            let h = self.inner.analytic_in(m, tol)
+            if h.kind == ANALYTIC_SPHERE {
+                return AnalyticHint { a: vec3(-h.a.x, h.a.y, h.a.z), ..h }
+            }
+            if h.kind == ANALYTIC_CAPSULE || h.kind == ANALYTIC_CREASE {
+                return AnalyticHint { a: vec3(-h.a.x, h.a.y, h.a.z), b: vec3(-h.b.x, h.b.y, h.b.z), ..h }
+            }
+        }
+        no_analytic()
+    }
+
     fn distance_within(self, p: vec3, most: f32) -> f32 {
         self.inner.distance_within(mirrored(p), most)
     }
@@ -4146,6 +4405,10 @@ impl<S: Surface> Surface for Named<S> {
 
     fn part_name(self, i: u32) -> PartName {
         PartName { name: self.name, group: "", frame: "", mirrored: false }
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
     }
 
     fn lipschitz(self, near: f32) -> f32 {
@@ -4911,6 +5174,10 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         With { inner: self.inner.unplaced(), value: self.value }
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -5027,6 +5294,10 @@ pub struct WithAt<S, F>: Copy + GpuData + Eq + StateHash {
 }
 
 impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
 
     fn slope_box<G: Copy + fn(vec3) -> vec3>(
         self,
@@ -5596,6 +5867,10 @@ impl<S: Surface> Surface for Held<S> {
     fn edit_base_hash(self) -> Option<u64> {
         self.inner.edit_base_hash()
     }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
 }
 
 impl<C, S: Field<C>> Field<C> for Held<S> {
@@ -5787,6 +6062,10 @@ impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
 
     fn bound(self) -> Bound {
         self.held
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        array_analytic(self.parts, over, tol)
     }
 
     fn filtered(self, p: vec3, footprint: f32) -> f32 {
@@ -6009,6 +6288,10 @@ impl<S: Surface> Surface for Of<S> {
         Of { inner: self.inner.unplaced(), material: self.material }
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -6110,6 +6393,10 @@ impl<S: Surface> Surface for NotMatter<S> {
 
     fn unplaced(self) -> NotMatter<S> {
         NotMatter { inner: self.inner.unplaced() }
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
     }
 
 
