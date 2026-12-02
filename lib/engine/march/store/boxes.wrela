@@ -735,6 +735,7 @@ pub(package) fn box_fs(
     let half_px = 0.5 * px
     var t = t_in
     var hit = false
+    var f_hit: f32 = 0.0
     for _i in 0..BOX_STEPS {
         if t > t_out {
             break
@@ -742,6 +743,7 @@ pub(package) fn box_fs(
         let f = atlas.sample_level(smp, clamp(uv0 + uv1 * t, uv_lo, uv_hi))
         if f < half_px * t {
             hit = true
+            f_hit = f
             break
         }
         t += f
@@ -749,6 +751,24 @@ pub(package) fn box_fs(
     match prove_samples_empty(hit) {
         Some(proof) => discard_proven(proof),
         None => {},
+    }
+    // On joined organic limbs, match `joined_fs`'s 1-step hit polish onto `d = 0` so unjoined
+    // and blended brick depths never depth-fight along grazing curved silhouettes.
+    if joined_of(places, which).1 > 0.0 && f_hit > 1.0e-5 && t < t_out {
+        let t1 = min(t + f_hit, t_out)
+        let f1 = atlas.sample_level(smp, clamp(uv0 + uv1 * t1, uv_lo, uv_hi))
+        let drop = f_hit - f1
+        if f1 > 0.0 && drop > 0.04 * (t1 - t) && drop < 0.9 * (t1 - t) {
+            let ts = min(t + min(f_hit * (t1 - t) / drop, 3.0 * px * t), t_out)
+            let fs = atlas.sample_level(smp, clamp(uv0 + uv1 * ts, uv_lo, uv_hi))
+            if abs(fs) < abs(f1) && abs(fs) < abs(f_hit) {
+                t = ts
+            } else if abs(f1) < abs(f_hit) {
+                t = t1
+            }
+        } else if abs(f1) < abs(f_hit) {
+            t = t1
+        }
     }
     let p = eye + d * t
     let po = which * PLACE_WORDS
@@ -905,6 +925,7 @@ pub(package) fn joined_fs(
     var t_end = t_out
     var t = t_in
     var hit = false
+    var f_hit: f32 = 0.0
     for _i in 0..BOX_STEPS {
         if t > t_end {
             break
@@ -916,6 +937,7 @@ pub(package) fn joined_fs(
         let f = folded(which, own, ids, e, join)
         if f < half_px * t {
             hit = true
+            f_hit = f
             break
         }
         t += f
@@ -923,6 +945,31 @@ pub(package) fn joined_fs(
     match prove_samples_empty(hit) {
         Some(proof) => discard_proven(proof),
         None => {},
+    }
+    // 1-step guarded hit polish onto `d = 0` inside the joined seam brick for accurate grazing normals.
+    if f_hit > 1.0e-5 && t < t_end {
+        let t1 = min(t + f_hit, t_end)
+        let q1p = clamp(q0 + q1 * t1, vec3(0.0), vec3(f32(BRICK)))
+        let own1 = atlas.sample_level(smp, (s0 + q1p) * inv_dims)
+        let most1 = own1 + join
+        let e1 = vec4(ra.near(t1, most1, inv_dims, atlas, smp), rb.near(t1, most1, inv_dims, atlas, smp), rc.near(t1, most1, inv_dims, atlas, smp), rd.near(t1, most1, inv_dims, atlas, smp))
+        let f1 = folded(which, own1, ids, e1, join)
+        let drop = f_hit - f1
+        if f1 > 0.0 && drop > 0.04 * (t1 - t) && drop < 0.9 * (t1 - t) {
+            let ts = min(t + min(f_hit * (t1 - t) / drop, 3.0 * v.pixel() * t), t_end)
+            let qsp = clamp(q0 + q1 * ts, vec3(0.0), vec3(f32(BRICK)))
+            let owns = atlas.sample_level(smp, (s0 + qsp) * inv_dims)
+            let mosts = owns + join
+            let es = vec4(ra.near(ts, mosts, inv_dims, atlas, smp), rb.near(ts, mosts, inv_dims, atlas, smp), rc.near(ts, mosts, inv_dims, atlas, smp), rd.near(ts, mosts, inv_dims, atlas, smp))
+            let fs = folded(which, owns, ids, es, join)
+            if abs(fs) < abs(f1) && abs(fs) < abs(f_hit) {
+                t = ts
+            } else if abs(f1) < abs(f_hit) {
+                t = t1
+            }
+        } else if abs(f1) < abs(f_hit) {
+            t = t1
+        }
     }
     let p = eye + d * t
     let tw = survey_cell(trees, cells, pl.kind, p)

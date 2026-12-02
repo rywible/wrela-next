@@ -431,12 +431,26 @@ impl WorldEdits {
 pub struct Edited<M>: Copy + GpuData + Eq + StateHash {
     pub base: M,
     pub edits: WorldEdits,
+    pub cached_bound: Bound,
 }
 
 /// Composes pure field `base` with `edits` into one `Field<Substance>` that every engine pass
 /// (meshing, SDF clipmap, shadows, GI, swarms, reference) evaluates seamlessly.
 pub fn edited<M: Field<Substance> + StateHash>(base: M, edits: WorldEdits) -> Edited<M> {
-    Edited { base, edits }
+    var b = base.bound()
+    let n = min(edits.count, MAX_WORLD_EDITS)
+    for i in 0..MAX_WORLD_EDITS {
+        if i >= n {
+            break
+        }
+        match edits.ops[i].add_bound() {
+            Some(ab) => {
+                b = b.and(ab)
+            },
+            None => {},
+        }
+    }
+    Edited { base, edits, cached_bound: b }
 }
 
 impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
@@ -476,20 +490,7 @@ impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
     }
 
     fn bound(self) -> Bound {
-        var b = self.base.bound()
-        let n = min(self.edits.count, MAX_WORLD_EDITS)
-        for i in 0..MAX_WORLD_EDITS {
-            if i >= n {
-                break
-            }
-            match self.edits.ops[i].add_bound() {
-                Some(ab) => {
-                    b = b.and(ab)
-                },
-                None => {},
-            }
-        }
-        b
+        self.cached_bound
     }
 
     fn lipschitz(self, near: f32) -> f32 {

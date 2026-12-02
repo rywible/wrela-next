@@ -11,7 +11,7 @@ use march::common::{gbuffer_substance, ign}
 use march::probes::{ProbeField, probed_specular, probes_read}
 use march::skylight::sky_specular
 use matter::substance::{
-    Substance, apply_tilt, fresnel_schlick, micro_grad, pack_tilt,
+    Substance, apply_tilt, fresnel_schlick, lambert, micro_grad, pack_tilt,
 }
 use picture::eye::View
 use picture::screen::cover
@@ -111,9 +111,13 @@ fn reflect_trace<W: Field<Substance>>(
     if at.w <= 0.0 {
         return vec4(0.0)
     }
-    let from_given = given && (!two || which.load(x, y) != 0)
-    // Early-out before ray/position/G-buffer unpack when a stored surface is rough/matte or glass.
-    if from_given {
+    // Transmissive pixels (`hdr.w > 0.5`) are shaded by `refract_glass`: skip SSR before unpacking
+    // G-buffer or evaluating dynamic fields (saves 100% of ocean/glass pixels).
+    if hdr.load(x, y).w > 0.5 {
+        return vec4(0.0)
+    }
+    // Early-out before ray/position/G-buffer unpack when the G-buffer surface is rough/matte or glass.
+    if given {
         let rough_g = stuff_a.load(x, y).w
         let vc_g = stuff_c.load(x, y)
         let eff_r = if vc_g.w > 0.05 { min(rough_g, 0.12) } else { rough_g }
@@ -125,10 +129,10 @@ fn reflect_trace<W: Field<Substance>>(
     let n = at.xyz
     let p = v.at + d * at.w
     let to = -d
-    let s = if from_given {
+    let s = if given {
         gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
     } else {
-        w.channels(p)
+        w.nearer_channels(p, 1.0, lambert(vec3(0.0))).1
     }
     let eff_rough = if s.coat > 0.05 { min(s.roughness, 0.12) } else { s.roughness }
     let has_spec = (s.spec_weight() > 1.0e-4 && eff_rough < 0.42) || s.coat > 0.08
@@ -136,8 +140,8 @@ fn reflect_trace<W: Field<Substance>>(
         return vec4(0.0)
     }
 
-    let tilt = if from_given {
-        shade_n.load(x, y).yz
+    let tilt = if given {
+        if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { shade_n.load(x, y).yz }
     } else if s.micro > 0.01 {
         pack_tilt(n, micro_grad(p, s.micro, v.pixel() * at.w))
     } else {
@@ -242,6 +246,9 @@ fn reflect_apply<W: Field<Substance>>(
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
     let base = hdr_in.load(x, y)
+    if base.w > 0.5 {
+        return base
+    }
     let uv = pixel.position.xy / max(v.size, vec2(1.0))
     // 1-fetch bilinear pre-check: if all 4 half-res neighbors have zero reflection confidence,
     // skip the 2x2 bilateral loop, G-buffer unpack, and probe/sky lookups entirely.
@@ -291,17 +298,16 @@ fn reflect_apply<W: Field<Substance>>(
     let p = v.at + d * at.w
     let to = -d
     let n = at.xyz
-    let from_given = given && (!two || which.load(x, y) != 0)
-    let s = if from_given {
+    let s = if given {
         gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
     } else {
-        w.channels(p)
+        w.nearer_channels(p, 1.0, lambert(vec3(0.0))).1
     }
     if s.transmission > 0.5 {
         return base
     }
-    let tilt = if from_given {
-        shade_n.load(x, y).yz
+    let tilt = if given {
+        if two && which.load(x, y) == 0xFFFFFFFF { vec2(0.0) } else { shade_n.load(x, y).yz }
     } else if s.micro > 0.01 {
         pack_tilt(n, micro_grad(p, s.micro, v.pixel() * at.w))
     } else {
@@ -310,18 +316,24 @@ fn reflect_apply<W: Field<Substance>>(
     let ns = apply_tilt(n, tilt, to)
     let ndv = max(dot(ns, to), 1.0e-4)
     let refl = ns * (2.0 * dot(ns, to)) - to
-    let (old_glossy, old_sharp) = probed_specular(
-        probes_read(probes, p, ns),
-        refl,
-        sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness),
-        if s.coat > 1.0e-4 { sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04) } else { vec3(0.0) },
-    )
     let r = clamp(s.roughness, 0.04, 1.0)
-    let base_w = s.ambient_spec_weight(ndv)
-    let coat_w = if s.coat > 1.0e-4 { fresnel_schlick(vec3(0.04), ndv).x * clamp(s.coat, 0.0, 1.0) } else { 0.0 }
-    let under = (1.0 - coat_w) * (1.0 - coat_w)
     let base_alpha = r_avg.w * clamp(1.0 - (r - 0.08) / 0.34, 0.0, 1.0)
     let coat_alpha = r_avg.w
+    let need_base = base_alpha > 0.005 && s.spec_weight() > 1.0e-5
+    let need_coat = s.coat > 1.0e-4 && coat_alpha > 0.005
+    if !need_base && !need_coat {
+        return base
+    }
+    let sky_gl = if need_base { sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness) } else { vec3(0.0) }
+    let sky_sh = if need_coat {
+        if need_base && s.roughness <= 0.08 { sky_gl } else { sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04) }
+    } else {
+        vec3(0.0)
+    }
+    let (old_glossy, old_sharp) = probed_specular(probes_read(probes, p, ns), refl, sky_gl, sky_sh)
+    let base_w = if need_base { s.ambient_spec_weight(ndv) } else { vec3(0.0) }
+    let coat_w = if need_coat { fresnel_schlick(vec3(0.04), ndv).x * clamp(s.coat, 0.0, 1.0) } else { 0.0 }
+    let under = (1.0 - coat_w) * (1.0 - coat_w)
     let delta_base = (r_avg.xyz - old_glossy * ao_eff) * (base_w * under * base_alpha)
     let delta_coat = (r_avg.xyz - old_sharp * ao_eff) * (coat_w * coat_alpha)
     let col = max(base.xyz + delta_base + delta_coat, vec3(0.0))

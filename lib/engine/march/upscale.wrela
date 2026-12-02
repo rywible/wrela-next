@@ -47,7 +47,8 @@ fn halton(i: u32, base: u32) -> f32 {
 /// Karis's fit of a Blackman-Harris window of radius about 1.5 output pixels: a sample `d` output
 /// pixels from an output pixel's middle (`exp(-2.29 * r²) = exp2(-3.30377 * r²)`).
 fn weight_of(d: vec2) -> f32 {
-    exp2(-3.30377 * dot(d, d))
+    let r2 = dot(d, d)
+    if r2 > 5.0 { 0.0 } else { exp2(-3.30377 * r2) }
 }
 
 /// Jimenez / Filmic SMAA 5-tap Catmull-Rom history fetch: keeps moving edges sharp instead of
@@ -130,6 +131,7 @@ fn upscaled(
     moves_n: u32,
     motion: Texture<Rgba16Float>,
     has_motion: u32,
+    same_cam: u32,
 ) -> vec4 {
     let lw = i32(low_v.size.x)
     let lh = i32(low_v.size.y)
@@ -146,6 +148,7 @@ fn upscaled(
     var lo = vec3(1.0e6)
     var hi = vec3(-1.0e6)
     var best_t: f32 = 1.0e30
+    var center_t: f32 = 0.0
     var best_k = vec2u(u32(nk_i.x), u32(nk_i.y))
     var max_trans: f32 = 0.0
     var max_luma: f32 = 0.0
@@ -169,6 +172,9 @@ fn upscaled(
             hi = max(hi, y)
             if dx == 0 || dy == 0 {
                 let td = place.load(u32(k.x), u32(k.y)).w
+                if dx == 0 && dy == 0 {
+                    center_t = td
+                }
                 if td > 0.0 && td < best_t {
                     best_t = td
                     best_k = vec2u(u32(k.x), u32(k.y))
@@ -177,31 +183,46 @@ fn upscaled(
         }
     }
     let now = sum / max(weight, 1.0e-6)
-    let center_t = place.load(u32(nk_i.x), u32(nk_i.y)).w
     let near_t = if best_t < 1.0e29 { best_t } else { center_t }
     let near_w = which.load(best_k.x, best_k.y)
     if valid == 0 {
         return vec4(unsquashed(now), min(weight, HISTORY_MOST))
     }
     // Where the output pixel's surface (the nearest dilated sample's) was: its pixel through `last_v`.
-    let ray = full.ray(pixel.position.xy)
-    let here = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
-    // (Where a thing's matter is, where it was: smooth-min blended displacement on joined body
-    // seams when `motion.w > 0.5`, else the instance's rigid motion `store::Store::motions`.)
-    let mot = if has_motion != 0 && near_w > 0 { motion.load(best_k.x, best_k.y) } else { vec4(0.0) }
-    let p = if mot.w > 0.5 {
-        here + mot.xyz
-    } else if near_w > 0 && near_w - 1 < moves_n {
-        Quat { v: moves[(near_w - 1) * 2] }.rotate(here) + moves[(near_w - 1) * 2 + 1].xyz
-    } else {
-        here
+    let is_store = near_w > 0 && near_w != 0xFFFFFFFF
+    let mot = if has_motion != 0 && is_store { motion.load(best_k.x, best_k.y) } else { vec4(0.0) }
+    var was = pixel.position.xy
+    var static_pixel = false
+    if same_cam != 0 && mot.w <= 0.5 {
+        if !is_store || near_w - 1 >= moves_n {
+            static_pixel = true
+        } else {
+            let mq = moves[(near_w - 1) * 2]
+            let mt = moves[(near_w - 1) * 2 + 1].xyz
+            if mq.x == 0.0 && mq.y == 0.0 && mq.z == 0.0 && mt.x == 0.0 && mt.y == 0.0 && mt.z == 0.0 {
+                static_pixel = true
+            }
+        }
     }
-    let was = last_v.pixel_of(p)
-    if !(was.x >= 0.0 && was.y >= 0.0 && was.x <= last_v.size.x && was.y <= last_v.size.y) {
-        return vec4(unsquashed(now), min(weight, HISTORY_MOST))
+    if !static_pixel {
+        let ray = full.ray(pixel.position.xy)
+        let here = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
+        let p = if mot.w > 0.5 {
+            here + mot.xyz
+        } else if is_store && near_w - 1 < moves_n {
+            Quat { v: moves[(near_w - 1) * 2] }.rotate(here) + moves[(near_w - 1) * 2 + 1].xyz
+        } else {
+            here
+        }
+        was = last_v.pixel_of(p)
+        if !(was.x >= 0.0 && was.y >= 0.0 && was.x <= last_v.size.x && was.y <= last_v.size.y) {
+            return vec4(unsquashed(now), min(weight, HISTORY_MOST))
+        }
     }
-    let motion = length(was - pixel.position.xy)
-    let h = if motion > 0.125 {
+    let motion = if static_pixel { 0.0 } else { length(was - pixel.position.xy) }
+    let h = if static_pixel {
+        history.load(u32(pixel.position.x), u32(pixel.position.y))
+    } else if motion > 0.125 {
         sample_catmull_rom(history, smp, was / last_v.size, last_v.size)
     } else {
         history.sample_level(smp, was / last_v.size, 0.0)
@@ -215,7 +236,7 @@ fn upscaled(
     // Reactive mask for moving direct fields / grain swarms (`near_w == 0`), refractive glass,
     // and intense HDR spell emitters, active under motion OR strong temporal divergence so animated
     // spells/glass stay crisp even with a static camera while still frames converge cleanly.
-    let moving_dyn = near_w == 0 && near_t > 0.0
+    let moving_dyn = !is_store && near_t > 0.0
     var reactive: f32 = 0.0
     if motion > 0.125 || luma_div > 0.12 {
         if moving_dyn {
@@ -300,13 +321,14 @@ impl Upscale {
         label("march_upscale")
         let valid: u32 = if self.valid { 1 } else { 0 }
         let hm: u32 = if has_motion { 1 } else { 0 }
+        let sc: u32 = if self.valid && self.last_v.at == full.at && self.last_v.forward == full.forward && self.last_v.right == full.right && self.last_v.up == full.up && self.last_v.focal == full.focal && self.last_v.size == full.size { 1 } else { 0 }
         if self.into_a {
             let pass = begin_pass(mut self.hist_a, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm), vertices: 3)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc), vertices: 3)
             pass.end()
         } else {
             let pass = begin_pass(mut self.hist_b, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm), vertices: 3)
+            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc), vertices: 3)
             pass.end()
         }
         self.into_a = !self.into_a

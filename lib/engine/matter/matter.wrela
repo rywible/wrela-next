@@ -90,6 +90,13 @@ impl<M: Field<Substance>> Matter<M> {
         max(v, out)
     }
 
+    /// Safe step from `p` along unit ray `d` using pruned part bitmask `live`.
+    pub fn ray_far_live(self, p: vec3, d: vec3, over: f32, live: std::field::Live) -> f32 {
+        let v = self.field.ray_step_live(p, d, 1.0e30, 1.0 / self.steep, over, live, 0)
+        let out = self.slope * (length(p - self.held.xyz) - self.held.w)
+        max(v, out)
+    }
+
     /// Whether `p` is inside matter: its distance asked within 0 (`Surface::distance_within`:
     /// below 0 it is the distance to the bit, else at least 0), so the same code as `far` asks.
     pub fn inside(self, p: vec3) -> bool {
@@ -160,16 +167,27 @@ impl<M: Field<Substance>> Matter<M> {
         self.field.channels(p)
     }
 
+    /// What matter is made of at `p`, filtered over anisotropic footprint `width` (m) without
+    /// redundant distance queries (`finish_fs` already knows the winning kind and surface point).
+    pub fn made_of_filtered(self, p: vec3, width: vec3) -> Substance {
+        self.field.channels_filtered(p, width)
+    }
+
     /// What matter is made of at a surface hit `p` (within `SCOPE` of the surface), culling
     /// distant parts of a world union by their kept bounds without compiling a fallback path.
     pub fn made_of_surface(self, p: vec3) -> Substance {
         self.field.nearer_channels(p, SCOPE, lambert(vec3(0.0))).1
     }
 
-    /// Box-filtered surface substance over anisotropic footprint `width` (m), delegating to
-    /// `Field::channels_filtered` (analytic fields use `std::derive::filtered`; `Baked` reads
-    /// pre-filtered bricks without capturing GPU resources in a closure).
+    /// Box-filtered surface substance over anisotropic footprint `width` (m), culling distant
+    /// union children via `nearer_channels_filtered` (analytic fields use `std::derive::filtered`;
+    /// `Baked` reads pre-filtered bricks without capturing GPU resources in a closure).
     pub fn made_of_surface_filtered(self, p: vec3, width: vec3) -> Substance {
-        self.field.channels_filtered(p, width)
+        self.field.nearer_channels_filtered(p, width, SCOPE, lambert(vec3(0.0))).1
+    }
+
+    /// As `made_of_surface_filtered`, skipping union children pruned out of `live`.
+    pub fn made_of_surface_filtered_live(self, p: vec3, width: vec3, live: std::field::Live) -> Substance {
+        self.field.nearer_channels_filtered_live(p, width, SCOPE, lambert(vec3(0.0)), live, 0).1
     }
 }

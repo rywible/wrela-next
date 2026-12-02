@@ -23,15 +23,7 @@ fn soft_threshold(c: vec3, threshold: f32, knee: f32) -> vec3 {
     c * max(contrib, 0.0)
 }
 
-/// Karis partial-block average + luminance weight (Jimenez 2014) so single-pixel HDR spikes
-/// cannot blink into blocky bloom halos while preserving smooth energy.
-fn karis_avg(a: vec3, b: vec3, c: vec3, d: vec3) -> (vec3, f32) {
-    let m = (a + b + c + d) * 0.25
-    let w = 1.0 / (1.0 + luma(m))
-    (m, w)
-}
-
-/// First 13-tap downsample with soft HDR threshold and Karis firefly suppression.
+/// First 5-tap bilinear downsample with soft HDR threshold and Karis firefly suppression.
 @fragment
 fn bloom_prefilter(
     pixel: FragCoord,
@@ -45,27 +37,19 @@ fn bloom_prefilter(
     let uv = pixel.position.xy * inv_dst
     let dx = inv_src.x
     let dy = inv_src.y
-    let a = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-2.0 * dx, 2.0 * dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let b = soft_threshold(min(max(src.sample_level(smp, uv + vec2(0.0, 2.0 * dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let c = soft_threshold(min(max(src.sample_level(smp, uv + vec2(2.0 * dx, 2.0 * dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let d = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-2.0 * dx, 0.0), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
     let e = soft_threshold(min(max(src.sample_level(smp, uv, 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let f = soft_threshold(min(max(src.sample_level(smp, uv + vec2(2.0 * dx, 0.0), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let g = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-2.0 * dx, -2.0 * dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let h = soft_threshold(min(max(src.sample_level(smp, uv + vec2(0.0, -2.0 * dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let i = soft_threshold(min(max(src.sample_level(smp, uv + vec2(2.0 * dx, -2.0 * dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
     let j = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
     let k = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
     let l = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
     let m = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
 
-    let (m0, w0) = karis_avg(a, b, d, e)
-    let (m1, w1) = karis_avg(b, c, e, f)
-    let (m2, w2) = karis_avg(d, e, g, h)
-    let (m3, w3) = karis_avg(e, f, h, i)
-    let (m4, w4) = karis_avg(j, k, l, m)
-    let w_sum = w4 * 0.5 + (w0 + w1 + w2 + w3) * 0.125
-    let out = (m4 * (w4 * 0.5) + (m0 * w0 + m1 * w1 + m2 * w2 + m3 * w3) * 0.125) / max(w_sum, 1.0e-5)
+    let w0 = 1.0 / (1.0 + luma(e))
+    let w1 = 1.0 / (1.0 + luma(j))
+    let w2 = 1.0 / (1.0 + luma(k))
+    let w3 = 1.0 / (1.0 + luma(l))
+    let w4 = 1.0 / (1.0 + luma(m))
+    let w_sum = w0 * 0.5 + (w1 + w2 + w3 + w4) * 0.125
+    let out = (e * (w0 * 0.5) + (j * w1 + k * w2 + l * w3 + m * w4) * 0.125) / max(w_sum, 1.0e-5)
     vec4(max(out, vec3(0.0)), 1.0)
 }
 

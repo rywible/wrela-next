@@ -232,8 +232,12 @@ pub struct Store {
     last_sun: Texture<Rgba32Float>,
     last_place: Texture<Rgba32Float>,
     last_view: View,
+    last_same_view: bool,
     last_kept: bool,
     last_frame: u32,
+    last_sun_stride: u32,
+    last_sun_ox: u32,
+    last_sun_oy: u32,
     /// Frames remaining to refresh still pixels' sun rays after a bake, drop or tree change.
     sun_stale: u32,
     /// The frame an instance last moved (`place`).
@@ -480,6 +484,12 @@ pub struct Store {
     /// Consecutive readback frames with all kinds loaded, zero asked/taken bricks, zero late
     /// coarse pixels, and fresh sun shadows.
     settled_frames: u32,
+    /// Last readback counts (`C_ASKED`, `C_OVER`) used to pace per-frame bake runs tightly without
+    /// starving loading or camera cuts (`frame_most`).
+    last_asked: u32,
+    last_over: u32,
+    frame_most: u32,
+    tend_ready_frame: u32,
 }
 
 /// A store whose atlas is `ax` by `ay` by `az` bricks (at most 524,288 in all).
@@ -592,8 +602,12 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         last_sun: texture(width: 1, height: 1),
         last_place: texture(width: 1, height: 1),
         last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        last_same_view: false,
         last_kept: false,
         last_frame: 0,
+        last_sun_stride: 1,
+        last_sun_ox: 0,
+        last_sun_oy: 0,
         sun_stale: SUN_FRESH,
         moved_at: 0,
         lit_boxes: Vec::new(),
@@ -763,6 +777,10 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         reads: Vec::new(),
         read_frames: Vec::new(),
         settled_frames: 0,
+        last_asked: JOBS,
+        last_over: 1,
+        frame_most: JOBS,
+        tend_ready_frame: FIRST_FRAME + 12,
     }
 }
 
@@ -2253,7 +2271,8 @@ impl Store {
     /// Lists the runs of kind `k`'s kernel `kernel` (reading bucket `bucket` of `0..BUCKETS`) this
     /// frame: `per` jobs a run, each job `samples` invocations.
     fn sized(mut self, k: u32, kernel: u32, bucket: u32, per: u32, samples: u32) {
-        let runs = (self.most + per - 1) / per
+        let cap = max(self.frame_most, 1)
+        let runs = (cap + per - 1) / per
         let o = k * KERNELS + kernel
         let b = k * BUCKETS + bucket
         self.run_first[o] = u32(self.descs.len()) / RUN_WORDS
@@ -2262,7 +2281,7 @@ impl Store {
         for r in 0..runs {
             self.descs.push(b)
             self.descs.push(r * per)
-            self.descs.push(per)
+            self.descs.push(min(per, cap - r * per))
             self.descs.push(samples)
         }
     }
@@ -2624,11 +2643,23 @@ impl Store {
         if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
             return
         }
+        // Group animated limbs of a joined body under one body key so a 18-limb creature projects
+        // as 1 compact body AABB into light shadow cubes instead of 18 overlapping limb boxes.
+        let body = self.words[i * PLACE_WORDS + 11]
+        let key = if body != 0 { 0x40000000 | body } else { i }
         let n = u32(self.lit_boxes.len()) / 2
+        for m in 0..n {
+            if self.lit_keys[m] == key {
+                let a = m * 2
+                self.lit_boxes[a] = min(self.lit_boxes[a], lo)
+                self.lit_boxes[a + 1] = max(self.lit_boxes[a + 1], hi)
+                return
+            }
+        }
         if n < MOVED_MOST {
             self.lit_boxes.push(lo)
             self.lit_boxes.push(hi)
-            self.lit_keys.push(i)
+            self.lit_keys.push(key)
         } else {
             let a = (n - 1) * 2
             self.lit_boxes[a] = min(self.lit_boxes[a], lo)
@@ -2749,6 +2780,11 @@ impl Store {
         }
     }
 
+    /// The conservative world-space AABB enclosing all placed instances in the store.
+    pub fn box_bounds(self) -> (vec3, vec3) {
+        self.boxed_all()
+    }
+
     /// The sphere that holds every instance's box in the world.
     fn held(self) -> vec4 {
         let (lo, hi) = self.boxed_all()
@@ -2856,7 +2892,7 @@ impl Store {
             groups: self.pair_args.at(0),
         )
         dispatch(box_bucket_scan.bind(count: self.listed.count(), cap: self.slots, bucket_counts: self.bucket_counts.items(), bucket_offsets: mut self.bucket_offsets, scatter_args: mut self.scatter_args, draw_args: mut self.box_args), groups: 1)
-        dispatch(box_scatter.bind(count: self.listed.count(), cap: self.slots, list: self.listed.items(), bucket_offsets: mut self.bucket_offsets, sorted: mut self.sorted_listed), groups: self.scatter_args.at(0))
+        dispatch(box_scatter.bind(count: self.listed.count(), cap: self.slots, list: self.listed.items(), bucket_offsets: mut self.bucket_offsets, sorted: mut self.sorted_listed), groups: self.scatter_args.at(0), most: max((self.slots + 63) / 64, 1))
         dispatch(box_draws.bind(count: self.late_listed.count(), cap: self.slots, args: mut self.late_args), groups: 1)
         dispatch(box_draws.bind(count: self.joined_listed.count(), cap: self.slots, args: mut self.joined_args), groups: 1)
         // The joined bricks' partners (where a body is), in runs each a share of the GPU's step
@@ -2871,13 +2907,20 @@ impl Store {
             }
             dispatch(partnered_runs.bind(count: self.joined_listed.count(), cap: self.slots, run: run, runs: runs, args: mut self.partner_args), over: runs)
             for r in 0..runs {
-                dispatch(joined_partnered.bind(from: r * run, cap: self.slots, count: self.joined_listed.count(), joined: self.joined_listed.items(), keys: self.keys.items(), index: self.kept.items(), mask: self.buckets - 1, places: self.places.items(), joins: self.joins.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, partners: mut self.joined_partners), groups: self.partner_args.at(r))
+                dispatch(joined_partnered.bind(from: r * run, cap: self.slots, count: self.joined_listed.count(), joined: self.joined_listed.items(), keys: self.keys.items(), index: self.kept.items(), mask: self.buckets - 1, places: self.places.items(), joins: self.joins.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, partners: mut self.joined_partners), groups: self.partner_args.at(r), most: max((run + 63) / 64, 1))
             }
         }
         self.planes_listed.clear()
         if np > 0 {
+            var plane_pairs_most: u32 = 0
+            for i in 0..self.count {
+                let k = self.words[i * PLACE_WORDS + 7]
+                if k * 2 + 1 < u32(self.plane_spans.len()) {
+                    plane_pairs_most += self.plane_spans[k * 2 + 1]
+                }
+            }
             dispatch(planes_paired.bind(kinds: self.laid, planes: self.plane_ranges.items(), kind_seen: self.kind_seen.items(), ends: mut self.plane_ends, args: mut self.plane_pairs), groups: 1)
-            dispatch(plane_listed.bind(ends: self.plane_ends.items(), cap: self.cap, ranges: self.plane_ranges.items(), planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(0))
+            dispatch(plane_listed.bind(ends: self.plane_ends.items(), cap: self.cap, ranges: self.plane_ranges.items(), planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(0), most: max((plane_pairs_most + 63) / 64, 1))
         }
         dispatch(box_draws.bind(count: self.planes_listed.count(), cap: PLANES_LISTED_CAP, args: mut self.plane_args), groups: 1)
         label("store_boxes")
@@ -3063,14 +3106,13 @@ impl Store {
 
     /// A frame's rays toward the sun (`way`, its disc `tan` wide), taken from the frame's surfaces
     /// (`place`, through `v`) through each kind's tree and the store's bricks (`sun_through`),
-    /// into `states` (the marcher's `sun_b`: `MarchSight::sun_given`; the few whose steps ran out
-    /// are the marcher's to carry on). `bias` as `seen`'s.
-    pub fn sun_begun(mut self, v: View, way: vec3, tan: f32, bias: f32, place: Texture<Rgba32Float>, states: mut Texture<Rgba32Float>) {
+    /// into `states` (sampled at `stride` with Bayer offset `(ox, oy)`). `bias` as `seen`'s.
+    pub fn sun_begun(mut self, v: View, way: vec3, tan: f32, bias: f32, place: Texture<Rgba32Float>, states: mut Texture<Rgba32Float>, stride: u32, ox: u32, oy: u32) {
         if !self.begun {
             return
         }
         label("store_sun")
-        let reuse = self.last_kept && self.last_way == way && self.last_sun.width() == u32(v.size.x) && self.last_sun.height() == u32(v.size.y)
+        let reuse = self.last_kept && self.last_way == way && self.last_sun.width() == states.width() && self.last_sun.height() == states.height() && self.last_place.width() == u32(v.size.x) && self.last_place.height() == u32(v.size.y)
         let same_view = self.last_view.at == v.at && self.last_view.forward == v.forward && self.last_view.right == v.right && self.last_view.up == v.up && self.last_view.focal == v.focal
         let fresh = if !same_view || self.sun_stale > 0 { 1 } else { 0 }
         if reuse && self.sun_stale > 0 {
@@ -3085,11 +3127,12 @@ impl Store {
             self.clear_made(way)
         }
         let same_pixel = same_view && self.last_view.jitter == v.jitter
+        self.last_same_view = same_view
         let pass = begin_pass(mut states, keep: false)
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, last_frame: self.last_frame, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
             vertices: 3,
         )
         pass.end()
@@ -3098,16 +3141,21 @@ impl Store {
     /// The frame's rays toward the sun as the marcher left them (`sun`) and its surfaces (`place`,
     /// through `v`), kept for the next frame's (`sun_through`: where its surface was seen and
     /// nothing has moved, its answer stands).
-    pub fn sun_kept(mut self, v: View, way: vec3, sun: Texture<Rgba32Float>, place: Texture<Rgba32Float>) {
+    pub fn sun_kept(mut self, v: View, way: vec3, sun: Texture<Rgba32Float>, place: Texture<Rgba32Float>, stride: u32, ox: u32, oy: u32) {
         if self.last_sun.width() != sun.width() || self.last_sun.height() != sun.height() {
             self.last_sun = texture(width: sun.width(), height: sun.height())
-            self.last_place = texture(width: sun.width(), height: sun.height())
+        }
+        if self.last_place.width() != place.width() || self.last_place.height() != place.height() {
+            self.last_place = texture(width: place.width(), height: place.height())
         }
         copy_texture(from: sun.level(0), to: self.last_sun.level_mut(0))
         copy_texture(from: place.level(0), to: self.last_place.level_mut(0))
         self.last_view = v
         self.last_kept = true
         self.last_frame = self.frame
+        self.last_sun_stride = stride
+        self.last_sun_ox = ox
+        self.last_sun_oy = oy
         self.last_way = way
     }
 
@@ -3125,6 +3173,10 @@ impl Store {
             self.trees_sent = false
         }
         self.forgot()
+        let had_pins = self.pins_sent * PIN_WORDS < u32(self.pins.len())
+        if self.last_same_view && self.last_over == 0 && self.last_asked > 0 && self.last_asked < 600 && !had_pins && self.loaded() && self.moved_at + 1 >= self.frame && self.frame >= self.tend_ready_frame && self.frame % 3 != 0 {
+            return
+        }
         self.pinned(self.most / 2)
         label("store_seen")
         // (In bands of rows, each a share of the GPU's step at the most: every point the bound,
@@ -3132,7 +3184,7 @@ impl Store {
         let sw = kernel_work(store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, index: self.kept.items(), parts: self.parts.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts))
         let half_x = (u32(v.size.x) + 1) / 2
         let half_y = (u32(v.size.y) + 1) / 2
-        let seen_rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 2.0 / ((f32(sw) + 200.0) * f32(half_x))), 1)
+        let seen_rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 3.6 / ((f32(sw) + 200.0) * f32(half_x))), 1)
         var seen_row: u32 = 0
         while seen_row < half_y {
             dispatch(
@@ -3147,7 +3199,7 @@ impl Store {
         let ow = kernel_work(store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, index: self.kept.items(), parts: self.parts.items(), used: mut self.used, asks: mut self.asks))
         let across = u32(v.size.x)
         let down = u32(v.size.y)
-        let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 2.0 / ((f32(ow) + 200.0) * f32(across))) / 8, 1) * 8
+        let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 3.6 / ((f32(ow) + 200.0) * f32(across))) / 8, 1) * 8
         var row: u32 = 0
         while row < down {
             dispatch(
@@ -3157,11 +3209,17 @@ impl Store {
             )
             row += rows
         }
+        let take_most = if had_pins || self.last_over > 0 || !self.last_same_view || self.frame < self.tend_ready_frame || !self.loaded() {
+            self.most
+        } else {
+            clamp(self.last_asked * 2 + 64, 64, self.most)
+        }
+        self.frame_most = take_most
         label("store_take")
         dispatch(store_ranked.bind(asks: self.asks.items(), ranks: mut self.ranks), over: ASKS)
-        dispatch(store_cut.bind(most: self.most, state: self.state.items(), ranks: mut self.ranks), over: 1)
-        dispatch(store_queue.bind(most: self.most, turn: 0, asks: mut self.asks, ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
-        dispatch(store_queue.bind(most: self.most, turn: 1, asks: mut self.asks, ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_cut.bind(most: take_most, state: self.state.items(), ranks: mut self.ranks), over: 1)
+        dispatch(store_queue.bind(most: take_most, turn: 0, asks: mut self.asks, ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_queue.bind(most: take_most, turn: 1, asks: mut self.asks, ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
         self.baked(world)
         self.reads.push(read(self.counts.items()))
         self.read_frames.push(frame)
@@ -3176,6 +3234,7 @@ impl Store {
         self.frame += 1
         self.forgot()
         self.pinned(self.most)
+        self.frame_most = self.most
         self.baked(world)
     }
 
@@ -3190,6 +3249,8 @@ impl Store {
             self.ensure_stuff_ready()
             self.sun_stale = SUN_FRESH
             self.slotted_dirty = true
+            self.last_over = 1
+            self.tend_ready_frame = self.frame + 12
             label("store_forgot")
             for j in 0..(u32(self.forgets.len()) / 2) {
                 dispatch(store_forgot.bind(lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], origin: self.origin, fine: self.fine, slots: self.slots, mask: self.buckets - 1, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: self.slots)
@@ -3238,9 +3299,10 @@ impl Store {
         self.flush_trees()
         self.ensure_stuff_ready()
         let mask = self.buckets - 1
+        let take_most = max(self.frame_most, 1)
         // The jobs listed by (kind, LOD tier), and each kind's kernels' runs sized by its own field's work.
         write(mut self.job_count, 0, [0; KINDS * BUCKETS])
-        dispatch(store_sorted.bind(most: self.most, kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, jobs: mut self.jobs, listed: mut self.job_count, lists: mut self.lists, oct_mask: mut self.oct_mask, thin_mask: mut self.thin_mask), over: self.most)
+        dispatch(store_sorted.bind(most: take_most, kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, jobs: mut self.jobs, listed: mut self.job_count, lists: mut self.lists, oct_mask: mut self.oct_mask, thin_mask: mut self.thin_mask), over: take_most)
         self.descs = Vec::new()
         self.doing = SIZING
         world.each(0, mut self)
@@ -3252,9 +3314,9 @@ impl Store {
             write(mut self.run_descs, 0, self.descs)
             dispatch(store_runs.bind(count: runs, descs: self.run_descs.items(), listed: self.job_count.items(), args: mut self.run_args), over: runs)
         }
-        dispatch(store_take.bind(frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: self.most, used: mut self.used, parts: mut self.parts, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts, kinds: self.laid, boxes: self.boxes.items(), kind_flags: self.kind_flags.items(), origin: self.origin, fine: self.fine, kind_of: mut self.kind_of, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: self.most)
-        dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: JOBS)
-        dispatch(store_put.bind(mask: mask, jobs: mut self.jobs, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index, counts: mut self.counts, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: JOBS)
+        dispatch(store_take.bind(frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, used: mut self.used, parts: mut self.parts, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts, kinds: self.laid, boxes: self.boxes.items(), kind_flags: self.kind_flags.items(), origin: self.origin, fine: self.fine, kind_of: mut self.kind_of, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: take_most)
+        dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: take_most)
+        dispatch(store_put.bind(mask: mask, jobs: mut self.jobs, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index, counts: mut self.counts, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: take_most)
         label("store_bake")
         self.doing = K_LIVE
         world.each(0, mut self)
@@ -3270,7 +3332,7 @@ impl Store {
         world.each(0, mut self)
         self.doing = K_FAR_COARSE
         world.each(0, mut self)
-        dispatch(store_parts.bind(jobs: self.jobs.items(), oct_mask: self.oct_mask.items(), most: self.most, ax: self.ax, ay: self.ay, atlas: self.atlas, origin: self.origin, fine: self.fine, kind_of: self.kind_of.items(), kind_flags: self.kind_flags.items(), boxes: self.boxes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), parts: mut self.parts, tight: mut self.tight, thin_mask: mut self.thin_mask), over: self.most * 8)
+        dispatch(store_parts.bind(jobs: self.jobs.items(), oct_mask: self.oct_mask.items(), most: take_most, ax: self.ax, ay: self.ay, atlas: self.atlas, origin: self.origin, fine: self.fine, kind_of: self.kind_of.items(), kind_flags: self.kind_flags.items(), boxes: self.boxes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), parts: mut self.parts, tight: mut self.tight, thin_mask: mut self.thin_mask), over: take_most * 8)
         self.doing = K_THIN
         world.each(0, mut self)
         self.slotted_dirty = true
@@ -3287,6 +3349,9 @@ impl Store {
     /// Resets the settled streak (e.g., when switching to a new camera view or pose in a batch).
     pub fn reset_settled(mut self) {
         self.settled_frames = 0
+        self.last_asked = self.most
+        self.last_over = 1
+        self.tend_ready_frame = self.frame + 12
     }
 
     /// The first sum of a kind's weight under way let go (`said`).
@@ -3346,6 +3411,8 @@ impl Store {
         while self.reads.len() > 0 {
             match self.reads[0].poll() {
                 Some(Ok(c)) => {
+                    self.last_asked = c[C_ASKED]
+                    self.last_over = c[C_OVER]
                     if c[C_TAKEN] > 0 {
                         self.sun_stale = SUN_FRESH
                     }
@@ -3443,18 +3510,29 @@ impl Things for Store {
             } else {
                 self.run_count[k * KERNELS + K_LIVE] = 0
             }
-            let pw0 = kernel_work(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask))
+            let pw0 = kernel_work(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: 0, first: 0, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask))
             let pw1 = kernel_work(store_prep_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask))
             let pw2 = kernel_work(store_prep_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask))
-            self.sized(k, K_PREP_FINE, 0, clamp(u32(step / ((f32(pw0) + 200.0) * 8.0)), 1, JOBS), 8)
-            self.sized(k, K_PREP_MID, 1, clamp(u32(step / ((f32(pw1) + 200.0) * 8.0)), 1, JOBS), 8)
-            self.sized(k, K_PREP_COARSE, 2, clamp(u32(step / ((f32(pw2) + 200.0) * 8.0)), 1, JOBS), 8)
-            let fw0 = kernel_work(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas))
+            let fw0 = kernel_work(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, bucket: 0, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas))
             let fw1 = kernel_work(store_far_mid.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas))
             let fw2 = kernel_work(store_far_coarse.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas))
-            self.sized(k, K_FAR_FINE, 0, clamp(u32(step / ((f32(fw0) + 200.0) * f32(n))), 1, JOBS), n)
-            self.sized(k, K_FAR_MID, 1, clamp(u32(step / ((f32(fw1) + 200.0) * f32(n))), 1, JOBS), n)
-            self.sized(k, K_FAR_COARSE, 2, clamp(u32(step / ((f32(fw2) + 200.0) * f32(n))), 1, JOBS), n)
+            if fw0 == fw1 && fw1 == fw2 && pw0 == pw1 && pw1 == pw2 {
+                // No LOD octave stripping on this kind: collapse all 3 LOD tiers into bucket 3 (all)
+                // to skip 4 always-redundant indirect dispatches per simple kind every frame.
+                self.sized(k, K_PREP_FINE, 3, clamp(u32(step / ((f32(pw0) + 200.0) * 8.0)), 1, JOBS), 8)
+                self.run_count[k * KERNELS + K_PREP_MID] = 0
+                self.run_count[k * KERNELS + K_PREP_COARSE] = 0
+                self.sized(k, K_FAR_FINE, 3, clamp(u32(step / ((f32(fw0) + 200.0) * f32(n))), 1, JOBS), n)
+                self.run_count[k * KERNELS + K_FAR_MID] = 0
+                self.run_count[k * KERNELS + K_FAR_COARSE] = 0
+            } else {
+                self.sized(k, K_PREP_FINE, 0, clamp(u32(step / ((f32(pw0) + 200.0) * 8.0)), 1, JOBS), 8)
+                self.sized(k, K_PREP_MID, 1, clamp(u32(step / ((f32(pw1) + 200.0) * 8.0)), 1, JOBS), 8)
+                self.sized(k, K_PREP_COARSE, 2, clamp(u32(step / ((f32(pw2) + 200.0) * 8.0)), 1, JOBS), 8)
+                self.sized(k, K_FAR_FINE, 0, clamp(u32(step / ((f32(fw0) + 200.0) * f32(n))), 1, JOBS), n)
+                self.sized(k, K_FAR_MID, 1, clamp(u32(step / ((f32(fw1) + 200.0) * f32(n))), 1, JOBS), n)
+                self.sized(k, K_FAR_COARSE, 2, clamp(u32(step / ((f32(fw2) + 200.0) * f32(n))), 1, JOBS), n)
+            }
             if m.field.parts() > 1 {
                 let tw = kernel_work(store_thin.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), thin_mask: self.thin_mask.items(), parts: mut self.parts, tight: mut self.tight))
                 self.sized(k, K_THIN, 2, clamp(u32(step / ((f32(tw) + 200.0) * 8.0)), 1, JOBS), 8)
@@ -3473,26 +3551,29 @@ impl Things for Store {
         let o = k * KERNELS + self.doing
         let at = self.run_first[o]
         let per = self.run_per[o]
+        let cap = max(self.frame_most, 1)
         for r in 0..self.run_count[o] {
             let first = r * per
+            let run_jobs = min(per, cap - first)
+            let fine_bucket = if self.run_count[k * KERNELS + K_PREP_MID] == 0 { 3 } else { 0 }
             if self.doing == K_LIVE {
-                dispatch(store_live.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), out_live: mut self.job_live), groups: self.run_args.at(at + r))
+                dispatch(store_live.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), out_live: mut self.job_live), groups: self.run_args.at(at + r), most: max((run_jobs + 63) / 64, 1))
             } else if self.doing == K_PREP_FINE {
-                dispatch(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r))
+                dispatch(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: fine_bucket, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else if self.doing == K_PREP_MID {
-                dispatch(store_prep_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r))
+                dispatch(store_prep_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else if self.doing == K_PREP_COARSE {
-                dispatch(store_prep_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r))
+                dispatch(store_prep_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else if self.doing == K_FAR_FINE {
-                dispatch(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas), groups: self.run_args.at(at + r))
+                dispatch(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, bucket: fine_bucket, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
             } else if self.doing == K_FAR_MID {
-                dispatch(store_far_mid.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas), groups: self.run_args.at(at + r))
+                dispatch(store_far_mid.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
             } else if self.doing == K_FAR_COARSE {
-                dispatch(store_far_coarse.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas), groups: self.run_args.at(at + r))
+                dispatch(store_far_coarse.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
             } else if self.doing == K_THIN {
-                dispatch(store_thin.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), thin_mask: self.thin_mask.items(), parts: mut self.parts, tight: mut self.tight), groups: self.run_args.at(at + r))
+                dispatch(store_thin.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), thin_mask: self.thin_mask.items(), parts: mut self.parts, tight: mut self.tight), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else {
-                dispatch(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r))
+                dispatch(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_TEX * STUFF_TEX * STUFF_TEX + 63) / 64, 1))
             }
         }
     }

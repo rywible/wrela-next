@@ -24,7 +24,7 @@
 // Diffuse Global Illumination with Ray-Traced Irradiance Fields", JCGT 8(2), 2019.)
 
 use march::common::tetra_corner
-use march::lights::{LIGHTS_MOST, Light, LightPatch, light_irradiance, light_seen}
+use march::lights::{LIGHTS_MOST, Light, LightPatch, light_irradiance_of, light_seen}
 use march::skylight::sky_irradiance
 use matter::sky::Sun
 use matter::substance::Substance
@@ -139,6 +139,10 @@ fn grid_read(f: ProbeGrid, p: vec3, n: vec3) -> (vec4, vec4, vec4, vec4, f32) {
         return (vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0.0)
     }
     let q = (p + n * (0.25 * f.step)) / f.step - vec3(0.5)
+    let hi_b = f.low + vec3(f32(PX), f32(PY), f32(PZ))
+    if q.x < f.low.x - 1.0 || q.y < f.low.y - 1.0 || q.z < f.low.z - 1.0 || q.x > hi_b.x || q.y > hi_b.y || q.z > hi_b.z {
+        return (vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0.0)
+    }
     let c = floor(q)
     let t = q - c
     var sky = vec4(0.0)
@@ -146,7 +150,8 @@ fn grid_read(f: ProbeGrid, p: vec3, n: vec3) -> (vec4, vec4, vec4, vec4, f32) {
     var green = vec4(0.0)
     var blue = vec4(0.0)
     var all = 0.0
-    for k in 0..8 {
+    var k: u32 = 0
+    while k < 8 {
         let o = vec3(f32(k & 1), f32((k >> 1) & 1), f32(k >> 2))
         let cell = c + o
         let inside = cell - f.low
@@ -167,6 +172,7 @@ fn grid_read(f: ProbeGrid, p: vec3, n: vec3) -> (vec4, vec4, vec4, vec4, f32) {
                 }
             }
         }
+        k += 1
     }
     if all < 1.0e-4 {
         return (vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), 0.0)
@@ -196,6 +202,21 @@ pub fn probed_specular(read: (vec4, vec4, vec4, vec4, f32), refl: vec3, glossy: 
         mix(glossy, glossy * seen_r + world_r, trust),
         mix(sharp, sharp * seen_r + world_r, trust),
     )
+}
+
+/// Pre-evaluates diffuse world irradiance (`world_irr * trust`), diffuse sky visibility factor
+/// (`mix(1, seen_n, trust)`), glossy world radiance (`world_r * trust`), and glossy sky visibility
+/// factor (`mix(1, seen_r, trust)`) for half-res GI caching.
+pub fn probed_eval(read: (vec4, vec4, vec4, vec4, f32), n: vec3, refl: vec3) -> (vec3, f32, vec3, f32) {
+    let (a, r, g, b, trust) = read
+    if trust <= 0.0 {
+        return (vec3(0.0), 1.0, vec3(0.0), 1.0)
+    }
+    let seen_n = clamp(cosined(a, n) / PI, 0.0, 1.0)
+    let seen_r = clamp(along(a, refl), 0.0, 1.0)
+    let world_n = world_irradiance(r, g, b, n)
+    let world_r = max(vec3(along(r, refl), along(g, refl), along(b, refl)), vec3(0.0))
+    (world_n * trust, mix(1.0, seen_n, trust), world_r * trust, mix(1.0, seen_r, trust))
 }
 
 /// The light all round a surface facing `n`, its reflection `refl` (unit), as the probes round it
@@ -332,7 +353,7 @@ pub fn probe_rays<S: Field<Substance>>(stored: S, diff: Texture<Rgba16Float>, sm
                     if j < count_lights {
                         let l = lights[j]
                         if luminance(l.power) > 0.0 {
-                            let irrad = light_irradiance(patches, j, q, n)
+                            let irrad = light_irradiance_of(l, patches, j, q, n)
                             if irrad.x + irrad.y + irrad.z > 0.0 {
                                 e += irrad * light_seen(l, j, q + n * (0.002 * length(q - l.at)), n, light_depth)
                             }

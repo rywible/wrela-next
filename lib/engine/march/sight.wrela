@@ -129,22 +129,13 @@ impl Sight {
         self.march.only(1)
         self.march.draw(one(stored), sky, look, eye, width, height)
         self.march.over(false)
-        self.march.only(2)
         let star = sky.sun()
-        // Run `sun_begun` right after `boxed` while `place` is hot in M4's SLC, before `finished`
-        // runs its temporal-reuse copies; keep `sun_kept` after `finished` since both read the
-        // previous frame's `last_place`.
-        self.store.sun_begun(v, star.way, tan(star.size), self.bias, self.march.drawn.place, mut self.march.sun_b)
-        self.march.sun_given()
-        self.march.sun_span(1.0e9, true)
-        self.march.draw(one(stored), sky, look, eye, width, height)
-        self.march.sun_span(1.0e9, false)
+        // Full-res store sun right after `boxed` while `place` is hot in M4's SLC (`SUN_STEPS = 200`
+        // + temporal reuse), with a single compacted carry pass for the rare rays past 200 steps.
+        self.store.sun_begun(v, star.way, tan(star.size), self.bias, self.march.drawn.place, mut self.march.sun_b, stride: 1, ox: 0, oy: 0)
+        self.march.sun_carry_store(one(stored), v, star)
         self.store.finished(world, v, self.march.drawn.place, self.march.which, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.shade_n)
-        if self.march.sun_last_a {
-            self.store.sun_kept(v, star.way, self.march.sun_a, self.march.drawn.place)
-        } else {
-            self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place)
-        }
+        self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place, stride: 1, ox: 0, oy: 0)
         let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
         self.march.lights.cast(stored_shadow)
         if self.store.take_reshape_boost() {
@@ -197,27 +188,25 @@ impl Sight {
         self.grains.drawn(swarm, v, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, mut self.store.depth)
         self.march.beside(true)
         self.march.given(true)
+        let (occ_lo, occ_hi) = self.store.box_bounds()
+        self.march.set_occ_box(occ_lo, occ_hi)
         self.march.only(1)
-        self.march.draw(moving, sky, look, eye, width, height)
+        self.march.draw_beside_eye(moving, sky, look, eye, width, height)
         self.march.beside(false)
         // The frame's lights: each moving thing that gives off light.
         self.march.lights.begun()
         self.store.lights_placed(mut self.march.lights)
         moving.each(0, mut self.march.lights)
-        self.march.only(2)
         let star = sky.sun()
-        self.store.sun_begun(v, star.way, tan(star.size), self.bias, self.march.drawn.place, mut self.march.sun_b)
-        self.march.sun_given()
-        self.march.sun_span(1.0e9, true)
-        self.march.draw(one(stored), sky, look, eye, width, height)
-        self.march.sun_span(1.0e9, false)
-        if self.march.sun_last_a {
-            self.store.sun_kept(v, star.way, self.march.sun_a, self.march.drawn.place)
-        } else {
-            self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place)
-        }
-        self.march.sun_aside(true)
-        self.march.sun_within(true)
+        // Half-res Bayer-jittered store + moving sun -> compact 2.1 MiB `sun_half_vis` buffer
+        // sampled with 4-tap depth+normal joint-bilateral filtering directly inside `lit`.
+        let t_tan = tan(star.size)
+        let ox: u32 = 0
+        let oy: u32 = 0
+        self.store.sun_begun(v, star.way, t_tan, self.bias, self.march.drawn.place, mut self.march.sun_half_b, stride: 2, ox: ox, oy: oy)
+        self.march.sun_half_both(one(stored), moving, v, star, ox: ox, oy: oy)
+        self.store.sun_kept(v, star.way, self.march.sun_half_b, self.march.drawn.place, stride: 2, ox: ox, oy: oy)
+        self.march.sun_set_two(true)
         let both = Beside { stored, moving: matter(moving.field()) }
         var moving_things: Vec<Thing> = Vec::new()
         moving.things(mut moving_things)
@@ -232,12 +221,6 @@ impl Sight {
         let mhash = mh.finish() | 1
         if mhash != self.moving_hash {
             self.moving_hash = mhash
-            // Invalidate lights covering both where moving blockers were and where they are now.
-            var pi: u32 = 0
-            while pi < self.last_moving_keys.len() {
-                self.march.lights.moved_key(self.last_moving_bounds[pi * 2], self.last_moving_bounds[pi * 2 + 1], self.last_moving_keys[pi])
-                pi += 1
-            }
             var next_bounds: Vec<vec3> = Vec::new()
             var next_keys: Vec<u32> = Vec::new()
             var mi: u32 = 0
@@ -245,12 +228,49 @@ impl Sight {
                 let b = mt.bound
                 if b.radius > 0.0 && b.radius < 1.0e4 {
                     let key = 1000000 + mi
-                    self.march.lights.moved_key(b.lo, b.hi, key)
+                    var prev_idx: u32 = 0xFFFFFFFF
+                    var pi: u32 = 0
+                    while pi < self.last_moving_keys.len() {
+                        if self.last_moving_keys[pi] == key {
+                            prev_idx = pi
+                        }
+                        pi += 1
+                    }
+                    // Large static-bound heightfields (e.g. ocean swells whose world AABB never
+                    // moves) are refreshed by the background cube sweep; avoid forcing every light
+                    // in the world to re-cast its entire lower hemisphere every frame.
+                    let same_big_box = b.radius > 15.0 && prev_idx != 0xFFFFFFFF &&
+                        length(self.last_moving_bounds[prev_idx * 2] - b.lo) < 0.01 &&
+                        length(self.last_moving_bounds[prev_idx * 2 + 1] - b.hi) < 0.01
+                    if !same_big_box {
+                        if prev_idx != 0xFFFFFFFF {
+                            let u_lo = min(self.last_moving_bounds[prev_idx * 2], b.lo)
+                            let u_hi = max(self.last_moving_bounds[prev_idx * 2 + 1], b.hi)
+                            self.march.lights.moved_key(u_lo, u_hi, key)
+                        } else {
+                            self.march.lights.moved_key(b.lo, b.hi, key)
+                        }
+                    }
                     next_bounds.push(b.lo)
                     next_bounds.push(b.hi)
                     next_keys.push(key)
                 }
                 mi += 1
+            }
+            // Invalidate lights where a previously-present moving occluder disappeared.
+            var pi: u32 = 0
+            while pi < self.last_moving_keys.len() {
+                let old_k = self.last_moving_keys[pi]
+                var still_there = false
+                for nk in next_keys {
+                    if nk == old_k {
+                        still_there = true
+                    }
+                }
+                if !still_there {
+                    self.march.lights.moved_key(self.last_moving_bounds[pi * 2], self.last_moving_bounds[pi * 2 + 1], old_k)
+                }
+                pi += 1
             }
             self.last_moving_bounds = take next_bounds
             self.last_moving_keys = take next_keys
@@ -265,10 +285,9 @@ impl Sight {
         self.march.probes.sent(both, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, eye.at)
         self.march.set_transmissive(self.store.has_transmissive())
         self.march.set_bump(self.store.has_bump())
-        self.march.only(6)
-        self.march.draw_in_shadowed(moving, stored, medium, sky, look, eye, width, height)
-        self.march.sun_within(false)
-        self.march.sun_aside(false)
+        self.march.only(4)
+        self.march.draw_beside_lit(moving, stored, medium, sky, look, eye, width, height)
+        self.march.sun_set_two(false)
         self.march.only(7)
         self.store.tend(still, v, self.bias, self.march.drawn.place, self.drawn)
         self.store.said()

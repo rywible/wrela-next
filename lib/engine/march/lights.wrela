@@ -22,8 +22,8 @@ use matter::thermal::luminance
 use matter::world::Things
 use std::collections::Vec
 use std::derive::Box3
-use std::field::{Bound, Field, Physical, Surface}
-use std::gpu::{Append, AppendBuffer, Atomics, DispatchArgs, GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, append_buffer, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
+use std::field::{Bound, Field, Live, Physical, Surface}
+use std::gpu::{Append, AppendBuffer, Atomics, DispatchArgs, GlobalId, GpuBuffer, LocalId, R32Float, SharedAtomics, Slots, Texels3d, Texture3d, append_buffer, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
@@ -87,11 +87,16 @@ pub struct LightGrid: Copy + GpuData {
 
 /// The grid round the box of a thing whose bound is `b`: cubes, `LIGHT_CELLS` along its longest
 /// side.
-pub fn light_grid(b: Bound) -> LightGrid {
+pub fn light_grid_of(b: Bound, cells: u32) -> LightGrid {
+    let n = clamp(cells, 4, LIGHT_CELLS)
     let r = vec3(b.radius)
     let lo = b.centre - r
-    let cell = max(2.0 * b.radius / f32(LIGHT_CELLS), 1.0e-6)
-    LightGrid { lo, cell, n: vec3u(LIGHT_CELLS), spare: 0 }
+    let cell = max(2.0 * b.radius / f32(n), 1.0e-6)
+    LightGrid { lo, cell, n: vec3u(n), spare: 0 }
+}
+
+pub fn light_grid(b: Bound) -> LightGrid {
+    light_grid_of(b, LIGHT_CELLS)
 }
 
 /// Dominant cardinal face bin (0..5: +x, -x, +y, -y, +z, -z) of outward unit normal `n`.
@@ -351,6 +356,7 @@ pub fn light_summed(
     row_flux: [vec4],
     row_pos: [vec4],
     row_sq: [vec4],
+    row_norm: [vec4],
     tag: f32,
     one: mut Slots<Light>,
     id: GlobalId,
@@ -359,15 +365,23 @@ pub fn light_summed(
     var all_flux = vec4(0.0)
     var all_pos = vec3(0.0)
     var all_sq = 0.0
-    for r in 0..LIGHT_CELLS {
-        if r < n_rows {
-            for f in 0..PATCHES_PER_LIGHT {
+    var all_norm = vec3(0.0)
+    var f_min: f32 = 1.0e30
+    var f_max: f32 = 0.0
+    for f in 0..PATCHES_PER_LIGHT {
+        var fw: f32 = 0.0
+        for r in 0..LIGHT_CELLS {
+            if r < n_rows {
                 let ri = r * PATCHES_PER_LIGHT + f
                 all_flux += row_flux[ri]
                 all_pos += row_pos[ri].xyz
                 all_sq += row_sq[ri].w
+                all_norm += row_norm[ri].xyz
+                fw += row_flux[ri].w
             }
         }
+        f_min = min(f_min, fw)
+        f_max = max(f_max, fw)
     }
     if !(all_flux.w > 0.0) {
         one[id] = no_light()
@@ -375,11 +389,60 @@ pub fn light_summed(
     }
     let mid = all_pos / all_flux.w
     let spread = sqrt(max(all_sq / all_flux.w - dot(mid, mid), 0.0))
+    // Encode whether emission is genuinely spherical/isotropic (balanced flux on all 6 faces AND
+    // near-zero net normal) in the sign of `spare` so elongated flames/arcs keep exact 6-patch shading.
+    let is_iso = length(all_norm) < 0.15 * all_flux.w && f_min >= 0.80 * f_max && f_max > 0.0
+    let enc_tag = tag + 1.0
     one[id] = Light {
         at: g.lo + mid,
         radius: max(spread, 0.5 * g.cell),
         power: all_flux.xyz * 0.25,
-        spare: tag,
+        spare: if is_iso { -enc_tag } else { enc_tag },
+    }
+}
+
+/// Accumulates one clipped polygon edge from `v_prev` to `q` into `(has_first, v_first, v_prev, sum)`
+/// using pure SSA registers (zero local arrays, zero stack spill in `lit`).
+fn quad_ff_emit(
+    n: vec3,
+    q: vec3,
+    has_first: mut bool,
+    v_first: mut vec3,
+    v_prev: mut vec3,
+    sum: mut f32,
+) {
+    let vn = q / max(length(q), 1.0e-9)
+    if !has_first {
+        v_first = vn
+        v_prev = vn
+        has_first = true
+    } else {
+        let cr = cross(vn, v_prev)
+        let cl = length(cr)
+        if cl > 1.0e-7 {
+            sum += acos(clamp(dot(vn, v_prev), -1.0, 1.0)) * dot(cr / cl, n)
+        }
+        v_prev = vn
+    }
+}
+
+fn quad_ff_edge(
+    n: vec3,
+    p0: vec3,
+    h0: f32,
+    p1: vec3,
+    h1: f32,
+    has_first: mut bool,
+    v_first: mut vec3,
+    v_prev: mut vec3,
+    sum: mut f32,
+) {
+    if h0 >= 0.0 {
+        quad_ff_emit(n, p0, mut has_first, mut v_first, mut v_prev, mut sum)
+    }
+    if (h0 >= 0.0) != (h1 >= 0.0) {
+        let t = h0 / (h0 - h1)
+        quad_ff_emit(n, mix(p0, p1, t), mut has_first, mut v_first, mut v_prev, mut sum)
     }
 }
 
@@ -387,50 +450,33 @@ pub fn light_summed(
 /// `[a0, a1, a2, a3]` (relative to receiver `p`, counter-clockwise looking against its outward
 /// normal) clipped to the upper hemisphere of `n` (Lambert 1760; Baum, Rushmeier and Winget 1989).
 fn quad_form_factor(n: vec3, a0: vec3, a1: vec3, a2: vec3, a3: vec3) -> f32 {
-    let a = [a0, a1, a2, a3]
-    let h = [dot(n, a0), dot(n, a1), dot(n, a2), dot(n, a3)]
-    if h[0] <= 0.0 && h[1] <= 0.0 && h[2] <= 0.0 && h[3] <= 0.0 {
+    let h0 = dot(n, a0)
+    let h1 = dot(n, a1)
+    let h2 = dot(n, a2)
+    let h3 = dot(n, a3)
+    if h0 <= 0.0 && h1 <= 0.0 && h2 <= 0.0 && h3 <= 0.0 {
         return 0.0
     }
-    var poly = [vec3(0.0); 5]
-    var nv: u32 = 0
-    if h[0] >= 0.0 && h[1] >= 0.0 && h[2] >= 0.0 && h[3] >= 0.0 {
-        poly[0] = a0
-        poly[1] = a1
-        poly[2] = a2
-        poly[3] = a3
-        nv = 4
-    } else {
-        for i in 0..4 {
-            let ni = (i + 1) & 3
-            let hi = h[i]
-            let hn = h[ni]
-            if hi >= 0.0 && nv < 5 {
-                poly[nv] = a[i]
-                nv += 1
-            }
-            if (hi >= 0.0) != (hn >= 0.0) && nv < 5 {
-                let t = hi / (hi - hn)
-                poly[nv] = mix(a[i], a[ni], t)
-                nv += 1
-            }
-        }
-    }
-    if nv < 3 {
-        return 0.0
-    }
+    var has_first = false
+    var v_first = vec3(0.0)
+    var v_prev = vec3(0.0)
     var sum = 0.0
-    let v_first = poly[0] / max(length(poly[0]), 1.0e-9)
-    var v_prev = v_first
-    for k in 0..5 {
-        if k < nv {
-            let v1 = if k + 1 < nv { poly[k + 1] / max(length(poly[k + 1]), 1.0e-9) } else { v_first }
-            let cr = cross(v1, v_prev)
-            let cl = length(cr)
-            if cl > 1.0e-7 {
-                sum += acos(clamp(dot(v1, v_prev), -1.0, 1.0)) * dot(cr / cl, n)
-            }
-            v_prev = v1
+    if h0 >= 0.0 && h1 >= 0.0 && h2 >= 0.0 && h3 >= 0.0 {
+        quad_ff_emit(n, a0, mut has_first, mut v_first, mut v_prev, mut sum)
+        quad_ff_emit(n, a1, mut has_first, mut v_first, mut v_prev, mut sum)
+        quad_ff_emit(n, a2, mut has_first, mut v_first, mut v_prev, mut sum)
+        quad_ff_emit(n, a3, mut has_first, mut v_first, mut v_prev, mut sum)
+    } else {
+        quad_ff_edge(n, a0, h0, a1, h1, mut has_first, mut v_first, mut v_prev, mut sum)
+        quad_ff_edge(n, a1, h1, a2, h2, mut has_first, mut v_first, mut v_prev, mut sum)
+        quad_ff_edge(n, a2, h2, a3, h3, mut has_first, mut v_first, mut v_prev, mut sum)
+        quad_ff_edge(n, a3, h3, a0, h0, mut has_first, mut v_first, mut v_prev, mut sum)
+    }
+    if has_first {
+        let cr = cross(v_first, v_prev)
+        let cl = length(cr)
+        if cl > 1.0e-7 {
+            sum += acos(clamp(dot(v_first, v_prev), -1.0, 1.0)) * dot(cr / cl, n)
         }
     }
     max(0.5 * sum, 0.0)
@@ -500,6 +546,24 @@ pub fn patch_irradiance(pt: LightPatch, p: vec3, n: vec3) -> (vec3, vec3) {
     (pt.flux.xyz * (cos_r * emit_c / (d2 + pt.e2.w)), w)
 }
 
+/// Total irradiance light `j` lays on a diffuse receiver at `p` facing `n`: uses exact sphere
+/// far-field form factor for isotropic emitters (`l.spare < 0`) beyond `3.5 * radius` (0 patch loads),
+/// else sums all six oriented patches.
+pub fn light_irradiance_of(l: Light, patches: [LightPatch], j: u32, p: vec3, n: vec3) -> vec3 {
+    let d_vec = l.at - p
+    let d2 = dot(d_vec, d_vec)
+    let near_r = 3.5 * max(l.radius, 0.15)
+    if l.spare < 0.0 && d2 > near_r * near_r {
+        let nd = dot(d_vec, n)
+        if nd <= 0.0 {
+            return vec3(0.0)
+        }
+        let dist = sqrt(max(d2, 1.0e-12))
+        return l.power * ((nd / dist) / (d2 + l.radius * l.radius))
+    }
+    light_irradiance(patches, j, p, n)
+}
+
 /// Total irradiance light `j` lays on a diffuse receiver at `p` facing `n` across its six patches.
 pub fn light_irradiance(patches: [LightPatch], j: u32, p: vec3, n: vec3) -> vec3 {
     var sum = vec3(0.0)
@@ -531,7 +595,7 @@ const HAIR: f32 = 0.002
 
 /// The boxes of the world a frame says its still things moved in or out of (`Lights::moved`) at
 /// the most: past it, the last is the box round it and every one after.
-pub const MOVED_MOST: u32 = 64
+pub const MOVED_MOST: u32 = 128
 
 /// A slot that holds no light this frame (`Lights::keys`), and the bit of a key that says its
 /// light is a moving world's thing's (`Lights::gathered`), not the store's (`Lights::put`).
@@ -561,7 +625,7 @@ fn cube_texel(w: vec3) -> (u32, vec2) {
 
 /// Physical reach (m) of light `l`: beyond `sqrt(power / 1e-5)` its irradiance is under `1e-5`
 /// (culled in `lights_scattered`), so shadow cubes and invalidation never need to reach further.
-fn light_reach(l: Light) -> f32 {
+pub fn light_reach(l: Light) -> f32 {
     let pw = l.power.x + l.power.y + l.power.z
     min(DEPTH_REACH, max(sqrt(pw * 1.0e5), 2.0 * l.radius + 1.0))
 }
@@ -719,10 +783,11 @@ pub fn light_again(lights: [Light], count: u32, again: u32, frame: u32, moved: [
             let was = vec4(bitcast_f32(cast_at[j * 4]), bitcast_f32(cast_at[j * 4 + 1]), bitcast_f32(cast_at[j * 4 + 2]), bitcast_f32(cast_at[j * 4 + 3]))
             let shift = length(was.xyz - l.at)
             let smooth_limit = max(0.5 * l.radius, 0.18)
-            let full = (again >> j) & 1 != 0 || was.w <= 0.0 || reach > was.w + HAIR || !(shift <= smooth_limit)
+            let full = (again >> j) & 1 != 0 || was.w <= 0.0 || reach > was.w * 1.15 + 0.5 || !(shift <= smooth_limit)
             let smooth_move = !full && shift > HAIR
-            from = if full || smooth_move { vec4(l.at, reach) } else { was }
-            let lkey = l.spare
+            let keep_reach = if full { min(DEPTH_REACH, reach * 1.15 + 0.25) } else { max(was.w, reach) }
+            from = if full || smooth_move { vec4(l.at, keep_reach) } else { was }
+            let lkey = abs(l.spare) - 1.0
             if full {
                 for t in 0..TILES_PER_FACE {
                     let _ = cast_tiles.push((j << 10) | (face << 6) | t)
@@ -900,6 +965,36 @@ pub fn light_seen_fast(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) ->
     if met >= short { 1.0 } else { 0.0 }
 }
 
+/// Single-pass 4-tap shadow-cube visibility and optical thickness (m) for subsurface materials:
+/// computes both `light_seen` and `light_thickness` from the same 4 depth-cube loads.
+pub fn light_seen_thick(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>) -> (f32, f32) {
+    let from = p - l.at
+    let far = length(from)
+    let dir = from / max(far, 1.0e-9)
+    let (face, uv) = cube_texel(dir)
+    let texel = 2.0 * far / f32(FACE)
+    let lean = max(dot(n, -dir), 0.1)
+    let short = far - texel * min(1.5 + 2.0 * sqrt(max(1.0 - lean * lean, 0.0)) / lean, 12.0)
+    let q = uv * f32(FACE) - vec2(0.5)
+    let c = floor(q)
+    let f = q - c
+    var seen = 0.0
+    var thick = 0.0
+    for k in 0..4 {
+        let dx = k & 1
+        let dy = k >> 1
+        let tx = u32(clamp(c.x + f32(dx), 0.0, f32(FACE - 1)))
+        let ty = u32(clamp(c.y + f32(dy), 0.0, f32(FACE - 1)))
+        let met = depth.load(face * FACE + tx, ty, j)
+        let share = (if dx == 1 { f.x } else { 1.0 - f.x }) * (if dy == 1 { f.y } else { 1.0 - f.y })
+        if met >= short {
+            seen += share
+        }
+        thick += max(far - met, 0.0) * share
+    }
+    (seen, thick)
+}
+
 /// Physical thickness (m) of matter between light `l` (`j` of `depth`) and point `p`: bilinear
 /// distance past the light's first surface hit along the ray from `l.at` to `p` (0 where lit).
 pub fn light_thickness(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) -> f32 {
@@ -961,13 +1056,21 @@ pub fn lights_scattered(
     lights: [Light],
     patches: [LightPatch],
     count: u32,
+    tile_mask: u32,
     depth: Texture3d<R32Float>,
 ) -> vec3 {
     var e = vec3(0.0)
     let n_lights = min(count, LIGHTS_MOST)
+    var m = tile_mask & ((1 << n_lights) - 1)
+    if m == 0 {
+        return e
+    }
     let has_spec = s.spec_weight() > 1.0e-4 || s.coat > 1.0e-4
     let refl = n * (2.0 * dot(n, to)) - to
-    for j in 0..n_lights {
+    let smooth_trans = s.transmission > 0.80 && s.roughness < 0.15
+    while m != 0 {
+        let j = m.trailing_zeros()
+        m = m & (m - 1)
         let l = lights[j]
         let pw = l.power.x + l.power.y + l.power.z
         if pw > 0.0 {
@@ -978,14 +1081,52 @@ pub fn lights_scattered(
             let nd = dot(d_vec, n)
             if pw > 1.0e-5 * eff_d2 {
                 let dist = sqrt(max(d2, 1.0e-12))
-                if nd + l.radius > 0.0 {
+                let near_r = 3.5 * max(l.radius, 0.15)
+                let far_iso = l.spare < 0.0 && dist > near_r
+                // Smooth transmissive surfaces (water/glass) have negligible diffuse albedo
+                // `(1 - trans) * albedo`: skip lights outside their specular reflection cone
+                // unless their diffuse or subsurface contribution is non-negligible.
+                let spec_ok = !smooth_trans || dot(refl, d_vec) >= 0.60 * dist - l.radius || pw * (1.0 - s.transmission) > 0.06 * eff_d2
+                let need_sss = s.subsurface > 1.0e-4
+                if far_iso {
+                    let cos_r = nd / dist
+                    if spec_ok && cos_r > 0.0 && pw * cos_r > 1.0e-5 * eff_d2 {
+                        let dim_fill = pw * cos_r < 0.01 * eff_d2
+                        let vis = if dim_fill {
+                            light_seen_fast(l, j, p + n * (0.002 * dist), depth)
+                        } else {
+                            light_seen(l, j, p + n * (0.002 * dist), n, depth)
+                        }
+                        if vis > 0.0 {
+                            let l_dir = d_vec / dist
+                            let irrad = l.power * (cos_r / (d2 + r2))
+                            let do_spec = has_spec
+                            if do_spec {
+                                // Karis (2013) sphere representative point for far-field isotropic emitters.
+                                let c_to_r = refl * dot(d_vec, refl) - d_vec
+                                let cr_l = max(length(c_to_r), 1.0e-5)
+                                let mrp_v = d_vec + c_to_r * min(l.radius / cr_l, 1.0)
+                                let w_mrp = mrp_v / max(length(mrp_v), 1.0e-5)
+                                let mrp_blend = clamp((dot(n, w_mrp) - 0.05) * (1.0 / 0.15), 0.0, 1.0)
+                                let w_use = normalize(mix(l_dir, w_mrp, mrp_blend))
+                                let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(cos_r, 0.05), 0.0, 1.25)
+                                let ang_r = clamp(l.radius / max(2.0 * dist, 1.0e-3), 0.0, 0.5)
+                                let spec_col = s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
+                                e += (s.scatters_diff(n, l_dir, to) * irrad + spec_col) * vis
+                            } else {
+                                e += s.scatters_diff(n, l_dir, to) * (irrad * vis)
+                            }
+                        }
+                    }
+                } else if spec_ok && nd + l.radius > 0.0 {
                     let vis = light_seen(l, j, p + n * (0.002 * dist), n, depth)
                     if vis > 0.0 {
                         let base = j * PATCHES_PER_LIGHT
                         var irrad_sum = vec3(0.0)
                         var w_sum = vec3(0.0)
                         var spec_sum = vec3(0.0)
-                        for f in 0..PATCHES_PER_LIGHT {
+                        var f: u32 = 0
+                        while f < PATCHES_PER_LIGHT {
                             let pt = patches[base + f]
                             let pf = pt.flux
                             if pf.x + pf.y + pf.z > 0.0 {
@@ -1004,6 +1145,7 @@ pub fn lights_scattered(
                                     }
                                 }
                             }
+                            f += 1
                         }
                         if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
                             let wl = length(w_sum)
@@ -1016,7 +1158,7 @@ pub fn lights_scattered(
                         }
                     }
                 }
-                if s.subsurface > 1.0e-4 {
+                if need_sss {
                     let thick = light_thickness(l, j, p, depth)
                     let light_rad = l.power / eff_d2
                     e += s.subsurface_direct(n, d_vec / dist, to, light_rad, thick)
@@ -1162,7 +1304,8 @@ impl Lights {
         if s == NO_KEY {
             return
         }
-        let tagged = Light { at: l.at, radius: l.radius, power: l.power, spare: f32(key) }
+        let enc_key = f32(key) + 1.0
+        let tagged = Light { at: l.at, radius: l.radius, power: l.power, spare: if l.spare < 0.0 { -enc_key } else { enc_key } }
         write(mut self.lights, s, [tagged])
         write(mut self.patches, s * PATCHES_PER_LIGHT, p)
         self.states[s] = 0
@@ -1181,6 +1324,16 @@ impl Lights {
         }
         let tag = if key == NO_KEY { -1.0 } else { f32(key) }
         let n = u32(self.moved.len()) / 2
+        if tag >= 0.0 {
+            for m in 0..n {
+                let a = m * 2
+                if abs(self.moved[a].w - tag) < 0.5 {
+                    self.moved[a] = vec4(min(self.moved[a].xyz, lo), tag)
+                    self.moved[a + 1] = vec4(max(self.moved[a + 1].xyz, hi), 0.0)
+                    return
+                }
+            }
+        }
         if n < MOVED_MOST {
             self.moved.push(vec4(lo, tag))
             self.moved.push(vec4(hi, 0.0))
@@ -1197,15 +1350,15 @@ impl Lights {
         self.all = true
     }
 
-    /// Runs the 5-stage light reduction for `field` (over bound `b`) into `self.one`/`self.one_patches`.
-    fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound, tag: f32) {
+    /// Runs the 5-stage light reduction for `field` (over bound `b`, at `cells` resolution) into `self.one`/`self.one_patches`.
+    fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound, tag: f32, cells: u32) {
         label("lights_gathered")
-        let g = light_grid(b)
+        let g = light_grid_of(b, cells)
         let cols = g.n.x * g.n.y
         dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
         dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
         dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
-        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), tag: tag, one: mut self.one), over: 1)
+        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), tag: tag, one: mut self.one), over: 1)
         dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
     }
 
@@ -1222,7 +1375,7 @@ impl Lights {
         if !(b.radius > 0.0 && b.radius < 1.0e4) {
             return
         }
-        self.reduce_field(field, b, -1.0)
+        self.reduce_field(field, b, -1.0, LIGHT_CELLS)
         copy(self.one.span(0, 1), out.span_mut(slot, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), out_patches.span_mut(slot * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }
@@ -1248,7 +1401,8 @@ impl Lights {
             return
         }
         self.states[s] = state
-        self.reduce_field(field, b, f32(1000000 + i))
+        let cells = if b.radius < 0.5 { LIGHT_CELLS } else { 16 }
+        self.reduce_field(field, b, f32(1000000 + i), cells)
         copy(self.one.span(0, 1), self.lights.span_mut(s, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), self.patches.span_mut(s * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }

@@ -95,6 +95,11 @@ pub trait Surface: Copy + GpuData {
         self.safe_distance(p, most, inv_steep)
     }
 
+    /// Directional safe step using pruned part bitmask `live`, skipping inactive union children.
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, _live: Live, _first: u32) -> f32 {
+        self.ray_step(p, d, most, inv_steep, over)
+    }
+
     /// Its distance at `p` as something `footprint` wide sees it (a pixel's or a cell's span):
     /// detail finer than the footprint fades to its mean instead of aliasing. A displacement
     /// filters its noise (`Noise::filtered`), and every combinator passes the footprint on, so
@@ -297,6 +302,43 @@ pub trait Surface: Copy + GpuData {
             return ALL_LIVE
         }
         self.pruned(over, |q: vec3| q, 1.0, ALL_LIVE, 0).live
+    }
+
+    /// The parts whose kept bounds can come within `eps + t * pen_tan` of any ray in the truncated
+    /// cone `(o, d, r0, geom_tan)` for `t in [t_min, t_max]`. Lightweight O(parts) bound culling for
+    /// screen-tile frustum and shadow-beam workgroups.
+    fn live_cone(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+    ) -> Live {
+        self.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, ALL_LIVE, 0)
+    }
+
+    /// Internal recursive bound-cone pruner for `live_cone`.
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        if !self.bound().cone_overlaps(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps) {
+            return live.without(first, self.parts())
+        }
+        live
     }
 
     /// Its distance at `p`, asking only the parts `live` names: what `distance` gives, bit for
@@ -1495,6 +1537,46 @@ impl Bound {
     /// The least the surface's distance can be at `p`.
     pub fn below(self, p: vec3) -> f32 {
         self.slope * (length(p - self.centre) - self.radius)
+    }
+
+    /// Whether any point inside this bound can come within field-distance `eps + t * pen_tan` of
+    /// any point in the truncated cone `{ o + d*t + u : t in [t_min, t_max], |u| <= r0 + t*geom_tan }`.
+    pub fn cone_overlaps(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+    ) -> bool {
+        if self.radius >= 1.0e30 {
+            return true
+        }
+        let inv_slope = 1.0 / max(self.slope, 1.0e-4)
+        let eff_tan = geom_tan + pen_tan * inv_slope
+        let eff_eps = eps * inv_slope
+        let t_proj = dot(self.centre - o, d)
+        let tc = clamp(t_proj, t_min, t_max)
+        let q = o + d * tc
+        let dist = length(self.centre - q)
+        let r_reach = self.radius + eff_eps
+        let r_box = length(r0)
+        let cone_r = r_box + min(t_max, tc + r_reach) * eff_tan
+        if dist > r_reach + cone_r {
+            return false
+        }
+        // Axis-aligned slab check clamped to the sphere's ray-parameter range `[t_a, t_b]` catches
+        // flat bounds (e.g. heightfields) even when `t_max` is huge (e.g. `FAR = 10,000 m`), using
+        // per-axis origin half-extents `r0` so thin horizontal tiles never bleed vertically.
+        let t_a = clamp(t_proj - r_reach - r_box, t_min, t_max)
+        let t_b = clamp(t_proj + r_reach + r_box, t_min, t_max)
+        let v_lo = min(o + (d - vec3(eff_tan)) * t_a, o + (d - vec3(eff_tan)) * t_b) - r0 - vec3(eff_eps)
+        let v_hi = max(o + (d + vec3(eff_tan)) * t_a, o + (d + vec3(eff_tan)) * t_b) + r0 + vec3(eff_eps)
+        v_lo.x <= self.hi.x && v_lo.y <= self.hi.y && v_lo.z <= self.hi.z &&
+            v_hi.x >= self.lo.x && v_hi.y >= self.lo.y && v_hi.z >= self.lo.z
     }
 
     /// A bound holding both, with the smaller slope.
@@ -2749,25 +2831,50 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
 
     fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
         let n = self.a.parts()
-        let la = live.any(first, n)
-        let lb = live.any(first + n, self.b.parts())
-        if la && lb {
-            let a = self.a.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
-            let b = self.b.safe_masked_at(p, live, first + n, min(most, a), inv_steep, scope, voxel_floor)
-            min(a, b)
-        } else if la {
-            self.a.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
-        } else if lb {
-            self.b.safe_masked_at(p, live, first + n, most, inv_steep, scope, voxel_floor)
-        } else {
-            EMPTY
+        var d = EMPTY
+        if live.any(first, n) {
+            d = self.a.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
         }
+        if live.any(first + n, self.b.parts()) {
+            d = min(d, self.b.safe_masked_at(p, live, first + n, min(most, d), inv_steep, scope, voxel_floor))
+        }
+        d
     }
 
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
         let a = self.a.ray_step(p, d, most, inv_steep, over)
         let b = self.b.ray_step(p, d, min(most, a), inv_steep, over)
         min(a, b)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        let n = self.a.parts()
+        var best = EMPTY
+        if live.any(first, n) {
+            best = self.a.ray_step_live(p, d, most, inv_steep, over, live, first)
+        }
+        if live.any(first + n, self.b.parts()) {
+            best = min(best, self.b.ray_step_live(p, d, min(most, best), inv_steep, over, live, first + n))
+        }
+        best
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        let n = self.a.parts()
+        let la = self.a.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+        self.b.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, la, first + n)
     }
 
     /// An operand none of whose parts is live isn't asked: it counts as `EMPTY`, and `min` of
@@ -2881,6 +2988,25 @@ impl<A: Surface, B: Surface> Surface for SmoothUnion<A, B> {
 
     fn distance(self, p: vec3) -> f32 {
         smin(self.a.distance(p), self.b.distance(p), self.k)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        let pad = eps + 1.25 * max(self.k, 0.0)
+        let n = self.a.parts()
+        let la = self.a.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, pad, live, first)
+        self.b.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, pad, la, first + n)
     }
 
     /// `a` asked within `k` past `most`, then `b` only within `k` past `min(a, most)`: `smin` is
@@ -3077,6 +3203,54 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
             best = min(best, self.parts[i].ray_step(p, d, min(most, best), inv_steep, over))
         }
         best
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        var best = EMPTY
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(live, first, N)
+            for _ in 0..N {
+                if bits == 0 {
+                    break
+                }
+                let i = bits.trailing_zeros()
+                best = min(best, self.parts[i].ray_step_live(p, d, min(most, best), inv_steep, over, live, first + i))
+                bits = bits & (bits - 1)
+            }
+            return best
+        }
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                best = min(best, self.parts[i].ray_step_live(p, d, min(most, best), inv_steep, over, live, f))
+            }
+            f += n
+        }
+        best
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        var out = live
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            out = self.parts[i].cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, out, f)
+            f += n
+        }
+        out
     }
 
     /// The same `min`s, over the parts with a live part (`array_masked`).
@@ -3305,6 +3479,30 @@ impl<S: Surface, const N: u32> Surface for SmoothUnionAll<S, N> {
     fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
         let k = self.k
         array_masked_at(self.parts, p, live, first, voxel_floor, |x: f32, y: f32| smin(x, y, k))
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        let pad = eps + 1.25 * max(self.k, 0.0)
+        var out = live
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            out = self.parts[i].cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, pad, out, f)
+            f += n
+        }
+        out
     }
 
     /// The fold's own rules, over the box: a part at least `k` above everything folded before
@@ -4617,6 +4815,26 @@ impl<S: Surface> Surface for Named<S> {
         self.inner.ray_step(p, d, most, inv_steep, over)
     }
 
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
     fn dirty_region(self) -> Option<Box3> {
         self.inner.dirty_region()
     }
@@ -5273,6 +5491,30 @@ pub trait Field<C>: Surface {
         }
     }
 
+    /// Updates `(best_d, best_c)` if `self` is strictly nearer at `p` than `best_d`, evaluating
+    /// `channels_filtered` only on the winning part (`Held`/`Union`/`UnionAll` cull distant bounds).
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        let d = self.distance_within(p, best_d)
+        if d < best_d {
+            (d, self.channels_filtered(p, width))
+        } else {
+            (best_d, best_c)
+        }
+    }
+
+    /// As `nearer_channels_filtered`, skipping union children pruned out of `live`.
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        _live: Live,
+        _first: u32,
+    ) -> (f32, C) {
+        self.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
     /// Box-filtered surface channels at `p` over footprint `width` (m), folding sub-pixel bump
     /// slope variance into GGX roughness (`std::derive::filtered`). Resource-backed baked fields
     /// override this to read their pre-filtered brick atlas directly.
@@ -5503,6 +5745,26 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         self.inner.ray_step(p, d, most, inv_steep, over)
     }
 
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
     fn dirty_region(self) -> Option<Box3> {
         self.inner.dirty_region()
     }
@@ -5631,6 +5893,26 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
         self.inner.ray_step(p, d, most, inv_steep, over)
     }
 
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
     fn dirty_region(self) -> Option<Box3> {
         self.inner.dirty_region()
     }
@@ -5711,6 +5993,36 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
     fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
         let (da, ca) = self.a.nearer_channels(p, best_d, take best_c)
         self.b.nearer_channels(p, da, take ca)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        let (da, ca) = self.a.nearer_channels_filtered(p, width, best_d, take best_c)
+        self.b.nearer_channels_filtered(p, width, da, take ca)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        let na = self.a.parts()
+        var d = best_d
+        var c = take best_c
+        if live.any(first, na) {
+            let (da, ca) = self.a.nearer_channels_filtered_live(p, width, d, take c, live, first)
+            d = da
+            c = take ca
+        }
+        if live.any(first + na, self.b.parts()) {
+            let (db, cb) = self.b.nearer_channels_filtered_live(p, width, d, take c, live, first + na)
+            d = db
+            c = take cb
+        }
+        (d, c)
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -5910,6 +6222,41 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for UnionAll<S, N> {
         (d, c)
     }
 
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels_filtered(p, width, d, take c)
+            d = di
+            c = take ci
+        }
+        (d, c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        var d = best_d
+        var c = take best_c
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                let (di, ci) = self.parts[i].nearer_channels_filtered_live(p, width, d, take c, live, f)
+                d = di
+                c = take ci
+            }
+            f += n
+        }
+        (d, c)
+    }
+
     fn field_facts(self) -> FieldFacts {
         if N == 0 {
             return FieldFacts::unknown()
@@ -6093,6 +6440,22 @@ impl<C, S: Field<C>> Field<C> for Named<S> {
         self.inner.nearer_channels(p, best_d, take best_c)
     }
 
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
+    }
+
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
     }
@@ -6158,6 +6521,33 @@ impl<S: Surface> Surface for Held<S> {
             return below
         }
         max(self.inner.ray_step(p, d, most, self.inv_steep, over), below)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.ray_step_live(p, d, most, self.inv_steep, over, live, first), below)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        if !self.held.cone_overlaps(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps) {
+            return live.without(first, self.inner.parts())
+        }
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
     }
 
     fn bound(self) -> Bound {
@@ -6251,6 +6641,28 @@ impl<C, S: Field<C>> Field<C> for Held<S> {
             return (best_d, best_c)
         }
         self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        if !live.any(first, self.parts()) || self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
     }
 
     fn channels_filtered(self, p: vec3, width: vec3) -> C {
@@ -6396,6 +6808,61 @@ impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
             best = min(best, self.parts[i].ray_step(p, d, min(most, best), self.inv_steep, over))
         }
         max(best, below)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(live, first, N)
+            for _ in 0..N {
+                if bits == 0 {
+                    break
+                }
+                let i = bits.trailing_zeros()
+                best = min(best, self.parts[i].ray_step_live(p, d, min(most, best), self.inv_steep, over, live, first + i))
+                bits = bits & (bits - 1)
+            }
+            return max(best, below)
+        }
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                best = min(best, self.parts[i].ray_step_live(p, d, min(most, best), self.inv_steep, over, live, f))
+            }
+            f += n
+        }
+        max(best, below)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        if !self.held.cone_overlaps(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps) {
+            return live.without(first, self.parts())
+        }
+        var out = live
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            out = self.parts[i].cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, out, f)
+            f += n
+        }
+        out
     }
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
@@ -6581,6 +7048,47 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for HeldAll<S, N> {
             let (di, ci) = self.parts[i].nearer_channels(p, d, take c)
             d = di
             c = take ci
+        }
+        (d, c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels_filtered(p, width, d, take c)
+            d = di
+            c = take ci
+        }
+        (d, c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        if !live.any(first, self.parts()) || self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        var d = best_d
+        var c = take best_c
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                let (di, ci) = self.parts[i].nearer_channels_filtered_live(p, width, d, take c, live, f)
+                d = di
+                c = take ci
+            }
+            f += n
         }
         (d, c)
     }
@@ -6793,6 +7301,26 @@ impl<S: Surface> Surface for Of<S> {
         self.inner.ray_step(p, d, most, inv_steep, over)
     }
 
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
     fn dirty_region(self) -> Option<Box3> {
         self.inner.dirty_region()
     }
@@ -6908,6 +7436,26 @@ impl<S: Surface> Surface for NotMatter<S> {
         self.inner.ray_step(p, d, most, inv_steep, over)
     }
 
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
     fn dirty_region(self) -> Option<Box3> {
         self.inner.dirty_region()
     }
@@ -6939,6 +7487,22 @@ impl<C, S: Field<C>> Field<C> for Of<S> {
         self.inner.nearer_channels(p, best_d, take best_c)
     }
 
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
+    }
+
     fn field_facts(self) -> FieldFacts {
         self.inner.field_facts()
     }
@@ -6963,6 +7527,22 @@ impl<C, S: Field<C>> Field<C> for NotMatter<S> {
 
     fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
         self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
     }
 
     fn field_facts(self) -> FieldFacts {
