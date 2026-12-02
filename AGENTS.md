@@ -79,13 +79,18 @@ one path. Do not add a second method to draw, or a setting that selects one.
 3. **Run one Rust build at a time.** The machine has 16 GB. Each cargo command uses
    `toolchain/target` and waits for other cargo commands.
 4. **Work on the M4.** It is the one machine of this project. It uses Metal. All measurements
-   and all targets are the M4's.
+   and all targets are the M4's. We also have a vulkan backend. It will be tuned eventually, but for now you can ignore it so that we can go fast.
 5. **Pass `tools/gate` before you call a change to how the engine draws done.** It holds these
    to `tools/gate.json`: the layers, the tests, the hole audit of the marcher, the judge of
    samples against the field, and the tour (its span, its late detail and the store's memory).
    - You can commit and push work in progress before the gate passes. Do not merge it to `main`.
-   - Use `--only` or `--quick` while you work. Use the full gate before you call the work done.
-     Add `--full` for a change to the marcher or to the passes of the eye.
+   - Use `tools/gate --fast` (~60 s: layers, engine unit tests, cached `lights` reference check,
+     settled `samples` judge, and `SCENE 11` 256-creature Retina span) or `--only` / `--quick`
+     while you iterate.
+   - Run default `tools/gate` (reusing hash-matched cached light references in `~/.wrela/light-ref/`)
+     before calling a change done. Add `--full` for a change to the marcher's hole/outline
+     correctness or to the passes of the eye, and `--uncached-light` to force fresh reference
+     path-tracing.
    - A mark changes only with `--update`, in the commit of the change that moves it. Say why in
      the message.
    - Put the results of the gate in the message of the commit that completes the change.
