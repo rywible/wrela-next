@@ -1,0 +1,75 @@
+// Unfired sculptor's clay: warm matte grey-terracotta modelling clay with subtle mineral grain,
+// delicate hand-worked mottling, fine surface tooth, and slightly darker, duller recesses where
+// tools carved hollows or anatomical forms meet (`Story::depth`, `Story::exposure`).
+
+use engine::matter::substance::Substance
+use shapes::made::{Finish, Story}
+use std::cmp::Eq
+use std::field::value_noise
+use std::hash::StateHash
+
+/// A sculptor's clay finish: its linear base albedo, inverse mineral grain scale (1/m), and a seed.
+pub struct Clay: Copy + GpuData + Eq + StateHash {
+    pub albedo: vec3,
+    pub inv_grain: f32,
+    pub seed: f32,
+}
+
+/// Warm matte grey-terracotta studio modelling clay (`Clay`), calibrated to classical studio
+/// terracotta-taupe modelling clay under directional key lighting.
+pub fn clay(
+    albedo: vec3 = vec3(0.265, 0.220, 0.184),
+    grain: f32 = 0.0016,
+    seed: f32 = 0.0,
+) -> Clay {
+    Clay { albedo, inv_grain: 1.0 / max(grain, 1.0e-5), seed }
+}
+
+impl Finish for Clay {
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    fn may_micro(self) -> bool {
+        false
+    }
+
+    fn at(self, p: vec3, story: Story) -> Substance {
+        let s = vec3(self.seed * 3.1, self.seed * 1.9, self.seed * 2.7)
+        let q = p * self.inv_grain + s
+        // Broad wedged-clay tone variation + hand-worked sculptural rake strokes + mineral grog.
+        let mottle = value_noise(p * 18.0 + s * 0.5)
+        let stroke = value_noise(vec3(p.x * 95.0, p.y * 42.0, p.z * 95.0) + s)
+        let fine = value_noise(q)
+        let exposed = max(story.exposure, 0.0)
+        let recess = max(-story.exposure, 0.0)
+        let carved = clamp(story.depth * 110.0, 0.0, 1.0)
+        var albedo = self.albedo * (0.94 + 0.075 * mottle + 0.035 * stroke + 0.025 * fine)
+        // Subtle warm burnish on proud ridges, delicate natural patina in tight recessed crevices
+        // (restrained so shadows come from true geometry and light, never painted outline rings!).
+        albedo = mix(albedo, albedo * vec3(1.06, 1.04, 1.02), 0.25 * exposed)
+        albedo = albedo * mix(vec3(1.0), vec3(0.88, 0.85, 0.82), recess * 0.65)
+        albedo = albedo * mix(vec3(1.0), vec3(0.86, 0.83, 0.80), carved * 0.55)
+        // Tactile unfired studio clay tooth (m): subtle thumb/loop-tool planes + fine clay grog.
+        let bump = 0.00012 * mottle + 0.000095 * stroke + 0.000055 * fine - 0.00005 * carved
+        let rough = clamp(
+            0.70 - 0.08 * exposed + 0.10 * recess + 0.08 * carved + 0.05 * stroke,
+            0.58,
+            0.92,
+        )
+        Substance {
+            albedo: clamp(albedo, vec3(0.0), vec3(0.85)),
+            roughness: rough,
+            emits: vec3(0.0),
+            metallic: 0.0,
+            ior: 1.52,
+            transmission: 0.0,
+            subsurface: 0.02,
+            coat: 0.0,
+            micro: 0.0,
+            bump,
+            kelvin: 0.0,
+            emissivity: 0.0,
+        }
+    }
+}

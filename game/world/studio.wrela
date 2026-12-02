@@ -1,0 +1,159 @@
+// A sculptor's studio floor and neutral dome sky for anatomical lookdev: a clean matte
+// warm-grey tiled floor at y = 0 (0.5 m square tiles with subtle bevel seams so foot placement,
+// scale and contact shadows read clearly) under soft directional studio key lighting and a light
+// neutral backdrop.
+
+use engine::matter::sky::{Sky, Sun}
+use engine::matter::substance::Substance
+use engine::matter::verify::verify_field_soundness
+use kit::materials::LIMESTONE
+use kit::shapes::made::{Dressed, Finish, Shaped, Story, dressed, plain, stepped, stepped_near}
+use std::cmp::Eq
+use std::derive::{Box3, Interval}
+use std::field::{
+    Bound, Field, FieldFacts, Live, MapBox, Of, Physical, Pruned, SlopeBox, Surface, cuboid,
+    slope_lip, value_noise,
+}
+use std::hash::StateHash
+
+/// Soft directional studio dome: warm-neutral overhead key light from upper front-left (softened
+/// angular radius for gentle studio penumbras) over a clean light neutral-grey studio backdrop.
+pub struct StudioSky: Copy + GpuData + StateHash {
+    pub key: vec3,
+    pub spare: f32,
+}
+
+/// Studio sky with its directional key light toward `key` (any length).
+pub fn studio_sky(key: vec3 = vec3(0.62, 0.64, 0.45)) -> StudioSky {
+    StudioSky { key: normalize(key), spare: 0.0 }
+}
+
+impl Sky for StudioSky {
+    fn light(self, way: vec3) -> vec3 {
+        // Museum sculptor's studio cyclorama: mid-light warm-neutral grey backdrop with restrained
+        // cool fill and subtle rear-side bounce so directional key light carves deep chiaroscuro
+        // anatomical relief across every muscle plane.
+        let up = clamp(way.y * 0.5 + 0.5, 0.0, 1.0)
+        let base = mix(vec3(0.18, 0.178, 0.174), vec3(0.32, 0.316, 0.308), vec3(up))
+        let fill = max(dot(way, normalize(vec3(-0.78, 0.30, 0.38))), 0.0)
+        let rim = max(dot(way, normalize(vec3(-0.38, 0.44, -0.82))), 0.0)
+        base + vec3(0.065, 0.070, 0.078) * fill + vec3(0.135, 0.130, 0.124) * rim
+    }
+
+    fn sun(self) -> Sun {
+        // Raking directional sculptor's key light (~3.1° softbox radius) for crisp anatomical planes.
+        Sun { way: self.key, size: 0.055, light: vec3(3.85, 3.68, 3.44), spare: 0.0 }
+    }
+}
+
+/// Matte neutral-grey studio cyclorama floor finish (subtle 0.5 m hairline scale lines).
+pub struct StudioPlaster: Copy + GpuData + Eq + StateHash {
+    pub grid: f32,
+}
+
+impl Finish for StudioPlaster {
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    fn may_micro(self) -> bool {
+        false
+    }
+
+    fn at(self, p: vec3, _story: Story) -> Substance {
+        let g = abs(fract(p.xz / self.grid + vec2(0.5)) - vec2(0.5)) * self.grid
+        let seam = 1.0 - smoothstep(0.0018, 0.0055, min(g.x, g.y))
+        let n = value_noise(p * 6.0)
+        // Soft mid-grey seamless studio floor (matches cyclorama tone without bouncing white glare
+        // up into the leg shadows).
+        var albedo = vec3(0.34, 0.335, 0.325) * (0.985 + 0.025 * n)
+        albedo = mix(albedo, vec3(0.27, 0.265, 0.258), seam * 0.45)
+        Substance {
+            albedo,
+            roughness: mix(0.88, 0.94, seam),
+            emits: vec3(0.0),
+            metallic: 0.0,
+            ior: 1.5,
+            transmission: 0.0,
+            subsurface: 0.0,
+            coat: 0.0,
+            micro: 0.0,
+            bump: -0.00012 * seam,
+            kelvin: 0.0,
+            emissivity: 0.0,
+        }
+    }
+}
+
+/// Studio floor plinth top at y = 0, extending 6 m each way.
+pub struct StudioPlinth: Copy + GpuData + Eq + StateHash {
+    pub half: vec3,
+}
+
+impl Surface for StudioPlinth {
+    @budget(work: 128)
+    fn distance(self, p: vec3) -> f32 {
+        cuboid(self.half).distance(p - vec3(0.0, -self.half.y, 0.0))
+    }
+
+    fn distance_within(self, p: vec3, _most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::boxed(
+            vec3(-self.half.x, -2.0 * self.half.y, -self.half.z),
+            vec3(self.half.x, 0.0, self.half.z),
+            1.0,
+        )
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl Shaped for StudioPlinth {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        (self.distance(p), plain())
+    }
+}
+
+pub type StudioFloor = Of<Dressed<StudioPlinth, StudioPlaster>>
+
+/// The sculptor's studio floor: top face at y = 0, 12 m square, 0.5 m subtle reference grid.
+pub fn studio_floor() -> StudioFloor {
+    dressed(StudioPlinth { half: vec3(6.0, 0.15, 6.0) }, StudioPlaster { grid: 0.5 }).of(LIMESTONE)
+}
+
+@test
+fn studio_floor_contracts_are_sound() {
+    verify_field_soundness(studio_floor(), "studio_floor")
+}

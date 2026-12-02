@@ -1,0 +1,670 @@
+// Organic field sculpting: forms built the way a figurative sculptor works clay — additive
+// masses, curved fusiform strokes with elliptical cross-sections, planar slabs, and smooth
+// subtractive hollows and furrows, each with its own blend width (`k`, m).
+//
+// Every primitive (`Mass`, `Stroke`, `Slab`) is strictly 1-Lipschitz everywhere in R³:
+//   - `Mass`: anisotropic ellipsoid with an optional axial taper, normalised by its exact global
+//     gradient bound `1 + r_min |taper| / ry`.
+//   - `Stroke`: curved fusiform stroke from `a` to `b` with elliptical cross-section aspect
+//     `(ax, az) >= 1`, C¹ quadratic-quartic bow `16 t²(1-t)²`, and asymmetric C¹ cubic-Hermite
+//     radius bulge peaking at `t_peak`, normalised by `1 + (|c'|_max + |r'|_max) / len`.
+//   - `Slab`: oriented rounded box (exact signed distance, gradient norm 1).
+//
+// Because polynomial smooth union (`smin`) and smooth subtraction (`smax(d, -f, k)`) are convex
+// combinations of their inputs' gradients, any `Sculpt<N>` built from these forms has a global
+// Lipschitz bound of 1 everywhere, exact tight bounds, and compact GPU layout (`80 B` per form).
+// `Shaped::shaped` also records sculptural recess (`Story::depth`, `Story::exposure`) wherever
+// carved hollows or muscle-group creases meet, so finishes like `kit::substances::clay` shade
+// anatomical concavities naturally from the geometry itself.
+
+use engine::matter::verify::verify_surface_soundness
+use shapes::made::{Shaped, Story, plain, stepped, stepped_near, story}
+use std::cmp::Eq
+use std::derive::{Box3, Interval}
+use std::field::{Bound, Live, MapBox, Pruned, SlopeBox, Surface, slope_lip}
+use std::hash::StateHash
+use std::quat::Quat
+
+/// Form kernel tags (packed in `kind_op & 3`).
+const KIND_MASS: u32 = 0
+const KIND_STROKE: u32 = 1
+const KIND_SLAB: u32 = 2
+
+/// Sculptural operation tags (stored as sign: +1.0 Add, -1.0 Carve).
+const OP_ADD: u32 = 0
+const OP_CARVE: u32 = 1
+
+/// Builds an orthonormal frame `Quat` whose local `y` axis is `v_dir` (unit) and whose local `x`
+/// axis lies as near `u_hint` as orthogonality allows.
+pub fn frame_uv(u_hint: vec3, v_dir: vec3) -> Quat {
+    let v = normalize(v_dir)
+    let proj = u_hint - v * dot(u_hint, v)
+    let u = if dot(proj, proj) > 1.0e-10 {
+        normalize(proj)
+    } else {
+        let fallback = if abs(v.x) < 0.8 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }
+        normalize(fallback - v * dot(fallback, v))
+    }
+    let w = cross(u, v)
+    Quat::from_mat3(mat3(u, v, w))
+}
+
+/// One sculptural clay form (80 bytes, `Copy + GpuData`): an oriented tapered mass, a curved
+/// fusiform elliptical stroke, or an oriented rounded slab, applied with its own operation
+/// (`Add` or `Carve`) and smooth blend radius `k` (m).
+pub struct Form: Copy + GpuData + Eq + StateHash {
+    /// Local origin (`xyz`) and primary scalar (`w`: taper for Mass, length for Stroke, round for Slab).
+    pub origin_aux: vec4,
+    /// Inverse orientation mapping world/part-space offsets into local `(x=u, y=v, z=w)` frame.
+    pub inv_rot: Quat,
+    /// Shape parameters 0:
+    /// - Mass:   `(1/ax, 1/ay, 1/az, r_min)`
+    /// - Stroke: `(1/ax, 1/az, r_a, r_b - r_a)`
+    /// - Slab:   `(hx, hy, hz, 0)`
+    pub p0: vec4,
+    /// Shape parameters 1:
+    /// - Mass:   `(1/ry, r_min * tp, 0, ry)`
+    /// - Stroke: `(bulge, t_peak, bow_x, bow_z)`
+    /// - Slab:   `(0, 0, 0, 0)`
+    pub p1: vec4,
+    /// `(k, inv_lip, q_inv_k)` where `q_inv_k = 0.25 / k` (or 0 when sharp), plus `op_sign`
+    /// (`+1.0` Add, `-1.0` Carve) and `kind` (`0=Mass, 1=Stroke, 2=Slab`).
+    pub blend: vec4,
+    pub kind: u32,
+}
+
+/// An empty placeholder form used to fill unused slots in `Sculpt<N>`.
+pub fn empty_form() -> Form {
+    Form {
+        origin_aux: vec4(0.0),
+        inv_rot: Quat::identity(),
+        p0: vec4(1.0, 1.0, 1.0, 0.01),
+        p1: vec4(0.0, 0.5, 0.0, 0.0),
+        blend: vec4(0.0, 1.0, 0.0, 1.0),
+        kind: 0,
+    }
+}
+
+/// Constructs a tapered anisotropic ellipsoid `Form` (`KIND_MASS`), strictly 1-Lipschitz.
+fn make_mass(
+    center: vec3,
+    radii: vec3,
+    rot: Quat,
+    taper: f32,
+    k: f32,
+    op: u32,
+) -> Form {
+    let rx = max(radii.x, 1.0e-4)
+    let ry = max(radii.y, 1.0e-4)
+    let rz = max(radii.z, 1.0e-4)
+    let r_min = min(rx, min(ry, rz))
+    let ax = rx / r_min
+    let ay = ry / r_min
+    let az = rz / r_min
+    let tp = clamp(taper, -0.55, 0.55)
+    let lip = 1.0 + r_min * abs(tp) / ry
+    let kk = max(k, 0.0)
+    let q_inv_k = if kk > 1.0e-5 { 0.25 / kk } else { 0.0 }
+    let sign = if op == OP_CARVE { -1.0 } else { 1.0 }
+    Form {
+        origin_aux: vec4(center, tp),
+        inv_rot: rot.inverse(),
+        p0: vec4(1.0 / ax, 1.0 / ay, 1.0 / az, r_min),
+        p1: vec4(1.0 / ry, r_min * tp, 0.0, ry),
+        blend: vec4(kk, 1.0 / (lip * 1.005), q_inv_k, sign),
+        kind: KIND_MASS,
+    }
+}
+
+/// Constructs a curved fusiform elliptical `Form` (`KIND_STROKE`) from `a` to `b`, strictly
+/// 1-Lipschitz everywhere in R³. `bow` is the midpoint curve displacement in the part's own space
+/// (projected perpendicular to `b - a`), so curvature direction never depends on frame handedness.
+fn make_stroke(
+    a: vec3,
+    b: vec3,
+    r_a: f32,
+    r_m: f32,
+    r_b: f32,
+    t_peak: f32,
+    aspect: vec2,
+    u_hint: vec3,
+    bow: vec3,
+    k: f32,
+    op: u32,
+) -> Form {
+    let ab = b - a
+    let len = max(length(ab), 1.0e-4)
+    let v = if length(ab) > 1.0e-6 { ab / len } else { vec3(0.0, 1.0, 0.0) }
+    let rot = frame_uv(u_hint, v)
+    let m = rot.to_mat3()
+    let bow_local = vec2(dot(bow, m[0]), dot(bow, m[2]))
+    let ax = max(aspect.x, 1.0)
+    let az = max(aspect.y, 1.0)
+    let ra = max(r_a, 5.0e-4)
+    let rb = max(r_b, 5.0e-4)
+    let tp = clamp(t_peak, 0.15, 0.85)
+    let r_lin_mid = ra + (rb - ra) * tp
+    let bulge = max(r_m, 5.0e-4) - r_lin_mid
+    let t_edge = min(tp, 1.0 - tp)
+    let dr_dt = abs(rb - ra) + 1.5 * abs(bulge) / t_edge
+    // Max derivative of `16 t² (1 - t)²` on [0, 1] is 16 / (3 sqrt(3)) ≈ 3.0792.
+    let dc_dt = 3.08 * length(bow_local)
+    let lip = 1.0 + (dr_dt + dc_dt) / len
+    let kk = max(k, 0.0)
+    let q_inv_k = if kk > 1.0e-5 { 0.25 / kk } else { 0.0 }
+    let sign = if op == OP_CARVE { -1.0 } else { 1.0 }
+    Form {
+        origin_aux: vec4(a, len),
+        inv_rot: rot.inverse(),
+        p0: vec4(1.0 / ax, 1.0 / az, ra, rb - ra),
+        p1: vec4(bulge, tp, bow_local.x, bow_local.y),
+        blend: vec4(kk, 1.0 / (lip * 1.005), q_inv_k, sign),
+        kind: KIND_STROKE,
+    }
+}
+
+/// Constructs an oriented rounded slab `Form` (`KIND_SLAB`), exact 1-Lipschitz.
+fn make_slab(center: vec3, half: vec3, round: f32, rot: Quat, k: f32, op: u32) -> Form {
+    let h = max(half, vec3(1.0e-4))
+    let r = max(round, 0.0)
+    let kk = max(k, 0.0)
+    let q_inv_k = if kk > 1.0e-5 { 0.25 / kk } else { 0.0 }
+    let sign = if op == OP_CARVE { -1.0 } else { 1.0 }
+    Form {
+        origin_aux: vec4(center, r),
+        inv_rot: rot.inverse(),
+        p0: vec4(h, 0.0),
+        p1: vec4(0.0),
+        blend: vec4(kk, 1.0, q_inv_k, sign),
+        kind: KIND_SLAB,
+    }
+}
+
+/// Evaluates the strictly 1-Lipschitz signed distance of a single `Form` at `p`.
+fn eval_form(f: Form, p: vec3) -> f32 {
+    let q = f.inv_rot.rotate(p - f.origin_aux.xyz)
+    if f.kind == KIND_MASS {
+        let h = clamp(q.y * f.p1.x, -1.0, 1.0)
+        let e = vec3(q.x * f.p0.x, q.y * f.p0.y, q.z * f.p0.z)
+        let d_raw = sqrt(dot(e, e) + 1.0e-12) - (f.p0.w + f.p1.y * h)
+        return d_raw * f.blend.y
+    }
+    if f.kind == KIND_STROKE {
+        let len = f.origin_aux.w
+        let t = clamp(q.y / len, 0.0, 1.0)
+        let u = t * (1.0 - t)
+        let bb = 16.0 * u * u
+        let dx = q.x - f.p1.z * bb
+        let dy = q.y - t * len
+        let dz = q.z - f.p1.w * bb
+        let tp = f.p1.y
+        let s = if t < tp { t / tp } else { (1.0 - t) / ((1.0 - t) + (t - tp)) }
+        let bell = s * s * (3.0 - 2.0 * s)
+        let r = f.p0.z + f.p0.w * t + f.p1.x * bell
+        let e = vec3(dx * f.p0.x, dy, dz * f.p0.y)
+        let d_raw = sqrt(dot(e, e) + 1.0e-12) - r
+        return d_raw * f.blend.y
+    }
+    // KIND_SLAB: exact rounded box distance.
+    let w = abs(q) - f.p0.xyz
+    length(max(w, vec3(0.0))) + min(max(w.x, max(w.y, w.z)), 0.0) - f.origin_aux.w
+}
+
+/// Conservative local AABB of a single additive `Form`.
+fn form_box_extents(f: Form) -> (vec3, vec3) {
+    var h_local = vec3(0.01)
+    var c_local = vec3(0.0)
+    if f.kind == KIND_MASS {
+        let r_max_scale = 1.0 + abs(f.origin_aux.w)
+        let r_min = f.p0.w
+        let rx = r_min / max(f.p0.x, 1.0e-4)
+        let ry = r_min / max(f.p0.y, 1.0e-4)
+        let rz = r_min / max(f.p0.z, 1.0e-4)
+        h_local = vec3(rx, ry, rz) * r_max_scale
+    } else if f.kind == KIND_STROKE {
+        let len = f.origin_aux.w
+        let ra = f.p0.z
+        let rb = ra + f.p0.w
+        let r_peak = max(max(ra, rb), max(ra, rb) + max(f.p1.x, 0.0))
+        let rx = r_peak / max(f.p0.x, 1.0e-4) + abs(f.p1.z)
+        let rz = r_peak / max(f.p0.y, 1.0e-4) + abs(f.p1.w)
+        c_local = vec3(0.0, 0.5 * len, 0.0)
+        h_local = vec3(rx, 0.5 * len + r_peak, rz)
+    } else {
+        h_local = f.p0.xyz + vec3(f.origin_aux.w)
+    }
+    let rot = f.inv_rot.inverse()
+    let m = rot.to_mat3()
+    let c_world = f.origin_aux.xyz + rot.rotate(c_local)
+    let h_world = abs(m[0]) * h_local.x + abs(m[1]) * h_local.y + abs(m[2]) * h_local.z
+    (c_world - h_world, c_world + h_world)
+}
+
+/// Mirrors a unit quaternion across the x = 0 plane (swapping left and right hand sides while
+/// preserving right-handedness by flipping both `x` of `u` and `x` of `v`/`w` appropriately).
+fn mirror_x_quat(q: Quat) -> Quat {
+    let m = q.to_mat3()
+    let u = vec3(-m[0].x, m[0].y, m[0].z)
+    let v = vec3(-m[1].x, m[1].y, m[1].z)
+    let uu = -u
+    let ww = cross(uu, v)
+    Quat::from_mat3(mat3(uu, v, ww))
+}
+
+/// Lower bound on the outward growth slope of `eval_form(f, p)` outside `f`'s AABB.
+fn form_min_slope(f: Form) -> f32 {
+    if f.kind == KIND_MASS {
+        return f.blend.y * min(f.p0.x, min(f.p0.y, f.p0.z))
+    }
+    if f.kind == KIND_STROKE {
+        return f.blend.y * min(f.p0.x, f.p0.y)
+    }
+    1.0
+}
+
+/// A sculpted clay shape built from up to `N` `Form`s, evaluated sequentially with per-form
+/// smooth addition, carving, or trimming. Strictly 1-Lipschitz everywhere in R³.
+pub struct Sculpt<const N: u32>: Copy + GpuData + Eq + StateHash {
+    pub forms: [Form; N],
+    pub cached_bound: Bound,
+    pub lo: vec3,
+    pub count: u32,
+    pub hi: vec3,
+    pub min_slope: f32,
+}
+
+/// An empty sculpted clay block with capacity `N`.
+pub fn sculpt<const N: u32>() -> Sculpt<N> {
+    Sculpt {
+        forms: [empty_form(); N],
+        cached_bound: Bound::boxed(vec3(-0.01), vec3(0.01), 1.0),
+        lo: vec3(1.0e9),
+        count: 0,
+        hi: vec3(-1.0e9),
+        min_slope: 1.0,
+    }
+}
+
+impl<const N: u32> Sculpt<N> {
+    /// Pushes `f` into the sculpt, expanding its conservative bounding box for additive forms.
+    pub fn push(self, f: Form) -> Sculpt<N> {
+        assert(self.count < N, f"shapes::sculpt: exceeded capacity {N}")
+        var out = self
+        out.forms[out.count] = f
+        out.count += 1
+        if f.blend.w > 0.0 {
+            let (flo, fhi) = form_box_extents(f)
+            // Polynomial `smin(a, b, k)` can bulge outward by at most `0.25 * k`.
+            let pad = vec3(0.30 * f.blend.x + 0.002)
+            out.lo = min(out.lo, flo - pad)
+            out.hi = max(out.hi, fhi + pad)
+            out.min_slope = min(out.min_slope, form_min_slope(f) * 0.98)
+            out.cached_bound = Bound::boxed(out.lo, out.hi, out.min_slope)
+        }
+        out
+    }
+
+    /// Adds an oriented tapered organic mass (`radii` in local `(u, v, w)`), blended by `k` (m).
+    pub fn add_mass(
+        self,
+        center: vec3,
+        radii: vec3,
+        u: vec3 = vec3(1.0, 0.0, 0.0),
+        v: vec3 = vec3(0.0, 1.0, 0.0),
+        taper: f32 = 0.0,
+        k: f32 = 0.014,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u, v)
+        self.push(make_mass(center, radii, rot, taper, k, OP_ADD))
+    }
+
+    /// Adds a bilaterally mirrored pair (`+x` and `-x`) of oriented tapered organic masses.
+    pub fn add_mass_pair(
+        self,
+        center: vec3,
+        radii: vec3,
+        u: vec3 = vec3(1.0, 0.0, 0.0),
+        v: vec3 = vec3(0.0, 1.0, 0.0),
+        taper: f32 = 0.0,
+        k: f32 = 0.014,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u, v)
+        let m_center = vec3(-center.x, center.y, center.z)
+        let m_rot = mirror_x_quat(rot)
+        self
+            .push(make_mass(center, radii, rot, taper, k, OP_ADD))
+            .push(make_mass(m_center, radii, m_rot, taper, k, OP_ADD))
+    }
+
+    /// Smoothly carves an oriented tapered hollow out of the clay (`k` blend width, m).
+    pub fn carve_mass(
+        self,
+        center: vec3,
+        radii: vec3,
+        u: vec3 = vec3(1.0, 0.0, 0.0),
+        v: vec3 = vec3(0.0, 1.0, 0.0),
+        taper: f32 = 0.0,
+        k: f32 = 0.008,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u, v)
+        self.push(make_mass(center, radii, rot, taper, k, OP_CARVE))
+    }
+
+    /// Smoothly carves a bilaterally mirrored pair (`+x` and `-x`) of hollows.
+    pub fn carve_mass_pair(
+        self,
+        center: vec3,
+        radii: vec3,
+        u: vec3 = vec3(1.0, 0.0, 0.0),
+        v: vec3 = vec3(0.0, 1.0, 0.0),
+        taper: f32 = 0.0,
+        k: f32 = 0.008,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u, v)
+        let m_center = vec3(-center.x, center.y, center.z)
+        let m_rot = mirror_x_quat(rot)
+        self
+            .push(make_mass(center, radii, rot, taper, k, OP_CARVE))
+            .push(make_mass(m_center, radii, m_rot, taper, k, OP_CARVE))
+    }
+
+    /// Adds a curved fusiform elliptical muscle or limb stroke from `a` to `b`.
+    /// `r_a`, `r_m`, `r_b` are the base radii at start, belly peak `t_peak`, and end;
+    /// `aspect` scales `(width_u, depth_w)` with each component `>= 1.0`; `bow` is the midpoint
+    /// curve displacement vector in the part's own space (e.g. `vec3(0, 0, 0.015)` bows forward).
+    pub fn add_stroke(
+        self,
+        a: vec3,
+        b: vec3,
+        r_a: f32,
+        r_m: f32,
+        r_b: f32,
+        t_peak: f32 = 0.45,
+        aspect: vec2 = vec2(1.0, 1.0),
+        u_hint: vec3 = vec3(1.0, 0.0, 0.0),
+        bow: vec3 = vec3(0.0),
+        k: f32 = 0.014,
+    ) -> Sculpt<N> {
+        self.push(make_stroke(a, b, r_a, r_m, r_b, t_peak, aspect, u_hint, bow, k, OP_ADD))
+    }
+
+    /// Adds a bilaterally mirrored pair (`+x` and `-x`) of curved fusiform strokes.
+    pub fn add_stroke_pair(
+        self,
+        a: vec3,
+        b: vec3,
+        r_a: f32,
+        r_m: f32,
+        r_b: f32,
+        t_peak: f32 = 0.45,
+        aspect: vec2 = vec2(1.0, 1.0),
+        u_hint: vec3 = vec3(1.0, 0.0, 0.0),
+        bow: vec3 = vec3(0.0),
+        k: f32 = 0.014,
+    ) -> Sculpt<N> {
+        let ma = vec3(-a.x, a.y, a.z)
+        let mb = vec3(-b.x, b.y, b.z)
+        let mu = vec3(-u_hint.x, u_hint.y, u_hint.z)
+        let mbow = vec3(-bow.x, bow.y, bow.z)
+        self
+            .push(make_stroke(a, b, r_a, r_m, r_b, t_peak, aspect, u_hint, bow, k, OP_ADD))
+            .push(make_stroke(ma, mb, r_a, r_m, r_b, t_peak, aspect, mu, mbow, k, OP_ADD))
+    }
+
+    /// Smoothly carves an anatomical furrow or groove along a curved stroke from `a` to `b`.
+    pub fn carve_stroke(
+        self,
+        a: vec3,
+        b: vec3,
+        r_a: f32,
+        r_m: f32,
+        r_b: f32,
+        t_peak: f32 = 0.5,
+        aspect: vec2 = vec2(1.0, 1.0),
+        u_hint: vec3 = vec3(1.0, 0.0, 0.0),
+        bow: vec3 = vec3(0.0),
+        k: f32 = 0.006,
+    ) -> Sculpt<N> {
+        self.push(make_stroke(a, b, r_a, r_m, r_b, t_peak, aspect, u_hint, bow, k, OP_CARVE))
+    }
+
+    /// Smoothly carves a bilaterally mirrored pair (`+x` and `-x`) of furrows.
+    pub fn carve_stroke_pair(
+        self,
+        a: vec3,
+        b: vec3,
+        r_a: f32,
+        r_m: f32,
+        r_b: f32,
+        t_peak: f32 = 0.5,
+        aspect: vec2 = vec2(1.0, 1.0),
+        u_hint: vec3 = vec3(1.0, 0.0, 0.0),
+        bow: vec3 = vec3(0.0),
+        k: f32 = 0.006,
+    ) -> Sculpt<N> {
+        let ma = vec3(-a.x, a.y, a.z)
+        let mb = vec3(-b.x, b.y, b.z)
+        let mu = vec3(-u_hint.x, u_hint.y, u_hint.z)
+        let mbow = vec3(-bow.x, bow.y, bow.z)
+        self
+            .push(make_stroke(a, b, r_a, r_m, r_b, t_peak, aspect, u_hint, bow, k, OP_CARVE))
+            .push(make_stroke(ma, mb, r_a, r_m, r_b, t_peak, aspect, mu, mbow, k, OP_CARVE))
+    }
+
+    /// Adds an oriented rounded slab (flat anatomical planes, bone bridges, palm/sole pads).
+    pub fn add_slab(
+        self,
+        center: vec3,
+        half: vec3,
+        round: f32 = 0.008,
+        u: vec3 = vec3(1.0, 0.0, 0.0),
+        v: vec3 = vec3(0.0, 1.0, 0.0),
+        k: f32 = 0.010,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u, v)
+        self.push(make_slab(center, half, round, rot, k, OP_ADD))
+    }
+
+    /// Smoothly carves a rounded slab out of the clay (e.g. flattening a sole or planar facet).
+    pub fn carve_slab(
+        self,
+        center: vec3,
+        half: vec3,
+        round: f32 = 0.006,
+        u: vec3 = vec3(1.0, 0.0, 0.0),
+        v: vec3 = vec3(0.0, 1.0, 0.0),
+        k: f32 = 0.006,
+    ) -> Sculpt<N> {
+        let rot = frame_uv(u, v)
+        self.push(make_slab(center, half, round, rot, k, OP_CARVE))
+    }
+
+    /// Mirrors an entire completed sculpt across `x = 0` (to turn a sculpted left limb into its
+    /// exact right-side counterpart without duplicating authoring code).
+    pub fn mirrored_x(self) -> Sculpt<N> {
+        var out = sculpt::<N>()
+        for i in 0..self.count {
+            let f = self.forms[i]
+            let m_origin = vec3(-f.origin_aux.x, f.origin_aux.y, f.origin_aux.z)
+            let m_rot = mirror_x_quat(f.inv_rot.inverse())
+            var nf = f
+            nf.origin_aux = vec4(m_origin, f.origin_aux.w)
+            nf.inv_rot = m_rot.inverse()
+            if f.kind == KIND_STROKE {
+                nf.p1 = vec4(f.p1.x, f.p1.y, -f.p1.z, f.p1.w)
+            }
+            out = out.push(nf)
+        }
+        out
+    }
+
+    /// Evaluates the sculpted clay distance and sculptural `Story` (carved recess depth and crease
+    /// exposure) at `p`, branchlessly combining additive (`+1`) and subtractive (`-1`) forms.
+    fn eval(self, p: vec3) -> (f32, Story) {
+        if self.count == 0 {
+            return (1.0e9, plain())
+        }
+        if self.cached_bound.below(p) > 0.25 {
+            return (self.distance(p), plain())
+        }
+        var d = eval_form(self.forms[0], p)
+        var recess = 0.0
+        var crease = 0.0
+        for i in 1..N {
+            if i >= self.count {
+                break
+            }
+            let f = self.forms[i]
+            let df = eval_form(f, p)
+            let k = f.blend.x
+            let q_inv_k = f.blend.z
+            let sgn = f.blend.w
+            let sd = sgn * d
+            let h = max(k - abs(sd - df), 0.0)
+            // Branchless crease (when adding, sgn = +1) & carved recess (when carving, sgn = -1).
+            // Concentrate crease darkening tightly (`nh^4`) on crisp narrow junctions only so
+            // broad anatomical muscles never show dark outline rings around individual forms.
+            let nh = h * 4.0 * q_inv_k
+            let nh2 = nh * nh
+            let nh4 = nh2 * nh2
+            let tight = min(nh4 * (q_inv_k * 0.028), nh4)
+            crease = max(crease, tight * sgn)
+            let neg_minus_d = -df - d
+            let t_cut = clamp(neg_minus_d * 60.0 + 0.35, 0.0, 1.0)
+            let cut = t_cut * t_cut * (3.0 - 2.0 * t_cut)
+            recess = max(recess, -(cut * clamp(max(neg_minus_d, 0.0), 0.0, 0.010) * sgn))
+            d = sgn * (min(sd, df) - h * h * q_inv_k)
+        }
+        let exp = -clamp(crease * 0.42 + recess * 52.0, 0.0, 0.85)
+        (d, story(exposure: exp, depth: recess))
+    }
+}
+
+impl<const N: u32> Surface for Sculpt<N> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        if self.count == 0 {
+            return 1.0e9
+        }
+        var d = eval_form(self.forms[0], p)
+        for i in 1..N {
+            if i >= self.count {
+                break
+            }
+            let f = self.forms[i]
+            let df = eval_form(f, p)
+            let sgn = f.blend.w
+            let sd = sgn * d
+            let h = max(f.blend.x - abs(sd - df), 0.0)
+            d = sgn * (min(sd, df) - h * h * f.blend.z)
+        }
+        d
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<const N: u32> Shaped for Sculpt<N> {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        self.eval(p)
+    }
+}
+
+// ---- tests --------------------------------------------------------------------------------------
+
+fn sample_sculpt() -> Sculpt<8> {
+    sculpt::<8>()
+        .add_mass(vec3(0.0, 0.0, 0.0), vec3(0.11, 0.14, 0.085), taper: 0.18, k: 0.0)
+        .add_stroke(
+            vec3(0.0, -0.10, 0.02),
+            vec3(0.0, 0.12, 0.01),
+            r_a: 0.028,
+            r_m: 0.052,
+            r_b: 0.022,
+            t_peak: 0.35,
+            aspect: vec2(1.35, 1.0),
+            bow: vec3(0.0, 0.0, 0.018),
+            k: 0.014,
+        )
+        .carve_mass(vec3(0.035, 0.04, 0.075), vec3(0.022, 0.016, 0.018), k: 0.008)
+        .carve_stroke(
+            vec3(0.0, -0.10, -0.078),
+            vec3(0.0, 0.10, -0.078),
+            r_a: 0.008,
+            r_m: 0.012,
+            r_b: 0.008,
+            k: 0.006,
+        )
+        .add_slab(vec3(0.0, -0.14, 0.0), vec3(0.06, 0.015, 0.05), round: 0.006, k: 0.008)
+}
+
+@test
+fn a_sculpt_is_sound_and_mirrors_cleanly() {
+    let s = sample_sculpt()
+    assert(s.distance(vec3(0.0, 0.0, 0.0)) < -0.04, "centre is inside the sculpted clay")
+    assert(s.distance(vec3(0.035, 0.04, 0.085)) > 0.0, "carved hollow indents the front face")
+    let (_, st) = s.shaped(vec3(0.035, 0.04, 0.072))
+    assert(st.depth > 0.0, "carved hollow records sculptural depth")
+    // Verify bilateral mirroring of an asymmetric limb.
+    let left = sculpt::<4>().add_stroke(
+        vec3(0.08, 0.0, 0.0),
+        vec3(0.11, 0.35, 0.02),
+        r_a: 0.04,
+        r_m: 0.065,
+        r_b: 0.03,
+        t_peak: 0.32,
+        aspect: vec2(1.25, 1.0),
+        bow: vec3(0.015, 0.0, 0.01),
+        k: 0.0,
+    )
+    let right = left.mirrored_x()
+    for i in 0..8 {
+        let f = f32(i)
+        let p = vec3(0.04 + 0.02 * sin(f), 0.05 * f, 0.02 * cos(f))
+        let dl = left.distance(p)
+        let dr = right.distance(vec3(-p.x, p.y, p.z))
+        assert(abs(dl - dr) < 1.0e-4, f"mirror mismatch at {p}: left={dl} right={dr}")
+    }
+    verify_surface_soundness(s, "sculpt_sample")
+}

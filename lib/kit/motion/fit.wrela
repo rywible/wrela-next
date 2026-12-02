@@ -1,0 +1,487 @@
+// Fitting a pose of a body to where its segments should be (docs/plans/bodies-and-movement.md,
+// phase 1 step 11 and phase 2 step 2): the numbers of its joints and its root that put each aimed
+// segment nearest its aim, in the range of each joint. It is how movement written for another
+// skeleton (a capture, an old rig) becomes poses of our bodies: each joint can only make the turns
+// its kind allows, so what a hinge can't do is carried by the joints around it, as near the aims
+// as they can come.
+//
+// A damped Gauss-Newton search (Levenberg and Marquardt) over the root's place and turn and every
+// number, from a start (the last frame's pose, for a clip), and its end put into each joint's
+// range (`Joint::clamped`). Each residual is weighed: an aim's
+// place (m) by `place`, its turn (rad) by `turned`; a joint out of its range by `RANGE` times how
+// far out (its range field); and each number's change from the start by `still` (per rad, the
+// caller's), so a number that no aim fixes (an upper arm's twist while the elbow is straight)
+// stays where it was rather than wander from frame to frame.
+
+use motion::body::{Body, Pose}
+use motion::joint::{Frame, turn_of_vector, vector_of_turn}
+use std::quat::Quat
+use std::collections::Vec
+
+/// Where a point of segment `segment` should be and how the segment should be turned: its point
+/// `point` (in its own frame) at `at` (the body's space), weighed by `place` (per m) along each
+/// axis of the body's space as `axes` says (1 each for a point; (0, 1, 0) for a height alone, as
+/// a sole held on a floor), and its turn `turn`, weighed by `turned` (per rad; 0 where only the
+/// point is aimed).
+pub struct Aim: Copy {
+    pub segment: u32,
+    pub point: vec3,
+    pub at: vec3,
+    pub place: f32,
+    pub turn: Quat,
+    pub turned: f32,
+    pub axes: vec3,
+    /// Whether the aim holds its point above `at`'s height only (a floor), not at it.
+    pub floor: bool,
+}
+
+/// An aim at a whole frame: the segment's origin at `f.t`, turned as `f.q`.
+pub fn aim_frame(segment: u32, f: Frame, place: f32, turned: f32) -> Aim {
+    Aim {
+        segment,
+        point: vec3(0.0),
+        at: f.t,
+        place,
+        turn: f.q,
+        turned,
+        axes: vec3(1.0),
+        floor: false,
+    }
+}
+
+/// An aim at one point of a segment.
+pub fn aim_point(segment: u32, point: vec3, at: vec3, place: f32) -> Aim {
+    Aim {
+        segment,
+        point,
+        at,
+        place,
+        turn: Quat::identity(),
+        turned: 0.0,
+        axes: vec3(1.0),
+        floor: false,
+    }
+}
+
+/// An aim at the height alone of one point of a segment (a sole on a floor at `height`), its place
+/// along the ground free.
+pub fn aim_height(segment: u32, point: vec3, height: f32, place: f32) -> Aim {
+    Aim {
+        segment,
+        point,
+        at: vec3(0.0, height, 0.0),
+        place,
+        turn: Quat::identity(),
+        turned: 0.0,
+        axes: vec3(0.0, 1.0, 0.0),
+        floor: false,
+    }
+}
+
+/// An aim that holds one point of a segment above a floor at `height` (weighed by `place` per m
+/// below it), and lets it rise: a body's sole, which the ground holds up and never down.
+pub fn aim_floor(segment: u32, point: vec3, height: f32, place: f32) -> Aim {
+    Aim {
+        segment,
+        point,
+        at: vec3(0.0, height, 0.0),
+        place,
+        turn: Quat::identity(),
+        turned: 0.0,
+        axes: vec3(0.0, 1.0, 0.0),
+        floor: true,
+    }
+}
+
+/// How much a joint out of its range weighs, per radian out, while the fit searches; it ends by
+/// putting each joint's numbers into its range (`Joint::clamped`). A stiffer weight (100) made
+/// the search, four steps a frame, miss its aims by ten times as much.
+const RANGE: f32 = 10.0
+
+/// How much a number's change from the start weighs by default, per radian.
+pub const STILL: f32 = 0.001
+
+/// How far each number is moved to see what it changes.
+const NUDGE: f32 = 0.0005
+
+/// No residual row (a segment whose joint has no numbers).
+const NO_ROW: u32 = 0xffffffff
+
+/// What a fit came to: the pose, its residual's length at the start and at the end, and the
+/// worst aim's distance (m) and turn (rad) from where it should be.
+pub struct Fitted<const D: u32>: Copy {
+    pub pose: Pose<D>,
+    pub before: f32,
+    pub after: f32,
+    pub worst_place: f32,
+    pub worst_turn: f32,
+}
+
+/// `pose` with its root moved by `x[0..3]` and turned by the rotation vector `x[3..6]`, and its
+/// numbers moved by `x[6..]`.
+fn moved<const D: u32>(pose: Pose<D>, x: Vec<f64>) -> Pose<D> {
+    var p = pose
+    p.root.t = p.root.t + vec3(f32(x[0]), f32(x[1]), f32(x[2]))
+    // Unit length kept: a turn made of many small turns drifts from it.
+    p.root.q = Quat {
+        v: normalize(turn_of_vector(vec3(f32(x[3]), f32(x[4]), f32(x[5]))).mul(p.root.q).v),
+    }
+    for k in 0..D {
+        p.q[k] = p.q[k] + f32(x[6 + k])
+    }
+    p
+}
+
+/// An aim's residual rows for its segment at `f`: its place's 3 and, where its turn is aimed,
+/// its turn's 3.
+fn aim_rows(a: Aim, f: Frame, out: mut Vec<f64>) {
+    var dp = (f.apply(a.point) - a.at) * a.place * a.axes
+    if a.floor {
+        dp.y = min(dp.y, 0.0)
+    }
+    out.push(f64(dp.x))
+    out.push(f64(dp.y))
+    out.push(f64(dp.z))
+    if a.turned > 0.0 {
+        let dq = vector_of_turn(a.turn.inverse().mul(f.q)) * a.turned
+        out.push(f64(dq.x))
+        out.push(f64(dq.y))
+        out.push(f64(dq.z))
+    }
+}
+
+/// Each residual of `pose`: each aim's place and turn, each joint's range, each number's change
+/// from `start`.
+fn residuals<const S: u32, const D: u32>(
+    body: Body<S>,
+    aims: [Aim],
+    pose: Pose<D>,
+    start: Pose<D>,
+    still: f32,
+    out: mut Vec<f64>,
+) {
+    out.clear()
+    let at = body.places(pose)
+    for a in aims {
+        aim_rows(a, at[a.segment], mut out)
+    }
+    for s in 1..S {
+        let j = body.segments[s].joint
+        if j.freedom() > 0 {
+            out.push(f64(RANGE * max(j.range(body.numbers(pose, s)), 0.0)))
+        }
+    }
+    for k in 0..D {
+        out.push(f64(still * (pose.q[k] - start.q[k])))
+    }
+}
+
+fn norm(r: Vec<f64>) -> f64 {
+    var s = 0.0
+    for v in r {
+        s += v * v
+    }
+    sqrt(s)
+}
+
+/// Solves `a x = b` for symmetric positive definite `a` (n × n, by rows) by Cholesky; `false`
+/// when `a` isn't.
+fn solve(a: mut Vec<f64>, b: mut Vec<f64>, n: u32) -> bool {
+    for j in 0..n {
+        var d = a[j * n + j]
+        for k in 0..j {
+            d -= a[j * n + k] * a[j * n + k]
+        }
+        if d <= 0.0 {
+            return false
+        }
+        let l = sqrt(d)
+        a[j * n + j] = l
+        for i in j + 1..n {
+            var s = a[i * n + j]
+            for k in 0..j {
+                s -= a[i * n + k] * a[j * n + k]
+            }
+            a[i * n + j] = s / l
+        }
+    }
+    for i in 0..n {
+        var s = b[i]
+        for k in 0..i {
+            s -= a[i * n + k] * b[k]
+        }
+        b[i] = s / a[i * n + i]
+    }
+    var i = n
+    while i > 0 {
+        i -= 1
+        var s = b[i]
+        for k in i + 1..n {
+            s -= a[k * n + i] * b[k]
+        }
+        b[i] = s / a[i * n + i]
+    }
+    true
+}
+
+/// The pose of `body` nearest `aims`, from `start`, in at most `steps` steps, each number's
+/// change from `start` weighed by `still` per radian. Only the root and the numbers of segments
+/// with an aimed segment at or below them are searched: any other number moves no aim, so its
+/// best value is its start (a finger, when no aim is on a hand's fingers).
+pub fn fit<const S: u32, const D: u32>(
+    body: Body<S>,
+    aims: [Aim],
+    start: Pose<D>,
+    steps: u32,
+    still: f32 = STILL,
+) -> Fitted<D> {
+    // The searched numbers: the root's 6, then each number of a segment that some aim's segment
+    // hangs from (or is), as indices into the whole step `x` (6 + D long).
+    var active: Vec<u32> = Vec::with_capacity(6 + D)
+    for k in 0..6 {
+        active.push(k)
+    }
+    for s in 1..S {
+        var aimed = false
+        for a in aims {
+            if body.above(s, a.segment) {
+                aimed = true
+            }
+        }
+        if aimed {
+            let first = body.first[s]
+            for k in 0..body.freedom_of(s) {
+                active.push(6 + first + k)
+            }
+        }
+    }
+    let n = active.len()
+    let full = 6 + D
+    var pose = start
+    var r: Vec<f64> = Vec::new()
+    residuals(body, aims, pose, start, still, mut r)
+    let before = norm(r)
+    var cost = before
+    var mu = 1.0e-3
+    var rp: Vec<f64> = Vec::new()
+    var x: Vec<f64> = Vec::filled(full, 0.0)
+    var jac: Vec<f64> = Vec::new()
+    // Where each aim's rows start, each segment's range row (or none), and each number's segment.
+    var aim_at: Vec<u32> = Vec::with_capacity(aims.len())
+    var row = 0
+    for a in aims {
+        aim_at.push(row)
+        row += if a.turned > 0.0 { 6 } else { 3 }
+    }
+    let ranges_at = row
+    var range_at = [NO_ROW; S]
+    for s in 1..S {
+        if body.segments[s].joint.freedom() > 0 {
+            range_at[s] = row
+            row += 1
+        }
+    }
+    let still_at = row
+    var segment_of: Vec<u32> = Vec::filled(D, 0)
+    for s in 1..S {
+        for k in 0..body.freedom_of(s) {
+            segment_of[body.first[s] + k] = s
+        }
+    }
+    var rows: Vec<f64> = Vec::new()
+    for _ in 0..steps {
+        let m = r.len()
+        // The Jacobian, a column a searched number: what nudging each one does. A number moves
+        // the segments at and below its own as one rigid turn of that segment's frame (the root's
+        // six, every segment), so its column is that turn applied to the aims on them, its own
+        // joint's range, and its own change: the whole body placed again for each number cost
+        // its joints' count times as much.
+        jac.clear()
+        let at = body.places(pose)
+        for k in 0..n {
+            let col = jac.len()
+            for i in 0..m {
+                jac.push(0.0)
+            }
+            let idx = active[k]
+            var moved_by = Frame::identity()
+            var top = 0
+            if idx < 6 {
+                for i in 0..full {
+                    x[i] = 0.0
+                }
+                x[idx] = f64(NUDGE)
+                moved_by = moved(pose, x).root.then(pose.root.inverse())
+            } else {
+                let d = idx - 6
+                top = segment_of[d]
+                let j = body.segments[top].joint
+                var q = body.numbers(pose, top)
+                let i = d - body.first[top]
+                if i == 0 {
+                    q.x += NUDGE
+                } else if i == 1 {
+                    q.y += NUDGE
+                } else {
+                    q.z += NUDGE
+                }
+                moved_by = at[j.parent].then(j.placed(q)).then(at[top].inverse())
+                if range_at[top] != NO_ROW {
+                    let rr = f64(RANGE * max(j.range(q), 0.0))
+                    jac[col + range_at[top]] = (rr - r[range_at[top]]) / f64(NUDGE)
+                }
+                jac[col + still_at + d] = f64(still)
+            }
+            for ai in 0..aims.len() {
+                let a = aims[ai]
+                if idx >= 6 && !body.above(top, a.segment) {
+                    continue
+                }
+                rows.clear()
+                aim_rows(a, moved_by.then(at[a.segment]), mut rows)
+                let o = aim_at[ai]
+                for i in 0..rows.len() {
+                    jac[col + o + i] = (rows[i] - r[o + i]) / f64(NUDGE)
+                }
+            }
+        }
+        // The normal equations: (Jᵀ J + mu diag) dx = -Jᵀ r. The aims' rows are summed whole;
+        // a joint's range row has its own numbers alone in it, a number's change row that number
+        // alone, so theirs are added where they are (summing every row was most of a step).
+        var a: Vec<f64> = Vec::filled(n * n, 0.0)
+        var g: Vec<f64> = Vec::filled(n, 0.0)
+        for p in 0..n {
+            for q in 0..p + 1 {
+                var s = 0.0
+                for i in 0..ranges_at {
+                    s += jac[p * m + i] * jac[q * m + i]
+                }
+                a[p * n + q] = s
+                a[q * n + p] = s
+            }
+            var s = 0.0
+            for i in 0..ranges_at {
+                s += jac[p * m + i] * r[i]
+            }
+            g[p] = -s
+        }
+        for p in 0..n {
+            if active[p] < 6 {
+                continue
+            }
+            let d = active[p] - 6
+            let sp = segment_of[d]
+            let st = jac[p * m + still_at + d]
+            a[p * n + p] += st * st
+            g[p] -= st * r[still_at + d]
+            let rr = range_at[sp]
+            if rr == NO_ROW {
+                continue
+            }
+            g[p] -= jac[p * m + rr] * r[rr]
+            for q in 0..n {
+                if active[q] >= 6 && segment_of[active[q] - 6] == sp {
+                    a[p * n + q] += jac[p * m + rr] * jac[q * m + rr]
+                }
+            }
+        }
+        var improved = false
+        for _ in 0..8 {
+            var aa = a.clone()
+            var dx = g.clone()
+            for p in 0..n {
+                aa[p * n + p] = a[p * n + p] * (1.0 + mu) + 1.0e-9
+            }
+            if solve(mut aa, mut dx, n) {
+                for i in 0..full {
+                    x[i] = 0.0
+                }
+                for k in 0..n {
+                    x[active[k]] = dx[k]
+                }
+                let trial = moved(pose, x)
+                residuals(body, aims, trial, start, still, mut rp)
+                let c = norm(rp)
+                if c < cost {
+                    pose = trial
+                    cost = c
+                    r = rp.clone()
+                    mu = max(mu * 0.3, 1.0e-7)
+                    improved = true
+                    break
+                }
+            }
+            mu *= 10.0
+        }
+        if !improved || cost < 1.0e-7 {
+            break
+        }
+    }
+    // Each joint's numbers into its range.
+    for s in 1..S {
+        let j = body.segments[s].joint
+        body.set_numbers(mut pose, s, j.clamped(body.numbers(pose, s)))
+    }
+    let at = body.places(pose)
+    var wp = 0.0
+    var wt = 0.0
+    for a in aims {
+        let f = at[a.segment]
+        if a.place > 0.0 {
+            var d = (f.apply(a.point) - a.at) * a.axes
+            if a.floor {
+                d.y = min(d.y, 0.0)
+            }
+            wp = max(wp, length(d))
+        }
+        if a.turned > 0.0 {
+            wt = max(wt, length(vector_of_turn(a.turn.inverse().mul(f.q))))
+        }
+    }
+    Fitted { pose, before: f32(before), after: f32(cost), worst_place: wp, worst_turn: wt }
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+use motion::body::{Segment, body}
+use motion::joint::{Joint, Kind, NONE}
+
+@test
+fn a_fit_finds_the_pose_that_made_its_aims() {
+    let j = |kind: Kind, parent: u32, t: vec3| Joint {
+        kind,
+        parent,
+        at: Frame { q: Quat::identity(), t },
+        lo: vec3(-2.0),
+        hi: vec3(2.0),
+        strength: vec3(50.0),
+    }
+    let b = body(
+        [
+            Segment { joint: j(Kind::Fixed, NONE, vec3(0.0, 1.0, 0.0)), tip: vec3(0.0, 0.3, 0.0) },
+            Segment { joint: j(Kind::Ball, 0, vec3(0.0, 0.3, 0.0)), tip: vec3(0.0, 0.3, 0.0) },
+            Segment { joint: j(Kind::Hinge, 1, vec3(0.0, 0.3, 0.0)), tip: vec3(0.0, 0.25, 0.0) },
+            Segment {
+                joint: j(Kind::Universal, 2, vec3(0.0, 0.25, 0.0)),
+                tip: vec3(0.0, 0.1, 0.0),
+            },
+        ],
+    )
+    var truth: Pose<6> = b.rest()
+    truth.root.t = vec3(0.1, 0.9, -0.2)
+    truth.root.q = Quat::axis_angle(vec3(0.0, 1.0, 0.0), 0.4)
+    for k in 0..6 {
+        truth.q[k] = 0.5 * sin(f32(k) * 1.9 + 0.3)
+    }
+    let at = b.places(truth)
+    var aims: Vec<Aim> = Vec::new()
+    for s in 0..4 {
+        aims.push(aim_frame(s, at[s], 1.0, 0.3))
+    }
+    let start: Pose<6> = b.rest()
+    let f = fit(b, aims, start, 60)
+    assert(
+        f.worst_place < 1.0e-3 && f.worst_turn < 2.0e-3,
+        f"place {f.worst_place} turn {f.worst_turn} ({f.before} to {f.after})",
+    )
+}
