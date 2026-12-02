@@ -144,7 +144,8 @@ class Clips:
     """The clips' frames and the stretches of frames the discriminator reads, as they are and
     damaged."""
 
-    def __init__(self, head, refs, kin, device, gen, q=None, x=None, active=None, allow=None):
+    def __init__(self, head, refs, kin, device, gen, q=None, x=None, active=None, allow=None,
+                 balance_speed=False):
         self.q = torch.tensor(refs, device=device) if q is None else q
         self.starts = torch.tensor(head["starts"], device=device, dtype=torch.long)
         self.lengths = torch.tensor(head["lengths"], device=device, dtype=torch.long)
@@ -168,6 +169,23 @@ class Clips:
         frames = [torch.arange(int(self.starts[c]), int(self.starts[c] + self.lengths[c]) - need, device=device)
                   for c in self.train if int(self.lengths[c]) > need]
         self.train_frames = torch.cat(frames)
+        # Optional speed-regime stratification so short athletic run/sprint clips get equal
+        # discriminator representation alongside long walking/standing clips.
+        self.buckets = None
+        if balance_speed and self.train_frames.numel() > 0:
+            dx = (self.q[self.train_frames + 1, 0] - self.q[self.train_frames, 0]) * self.rate
+            dz = (self.q[self.train_frames + 1, 2] - self.q[self.train_frames, 2]) * self.rate
+            spd = torch.sqrt(dx * dx + dz * dz)
+            edges = [(0.0, 0.35), (0.35, 1.55), (1.55, 2.40), (2.40, 1e9)]
+            b = []
+            for lo, hi in edges:
+                m = (spd >= lo) & (spd < hi)
+                if int(m.sum()) >= 32:
+                    b.append(self.train_frames[m])
+            if len(b) >= 2:
+                self.buckets = b
+                counts = [int(x.numel()) for x in b]
+                print(f"amp: speed-balanced discriminator buckets: {counts}", flush=True)
         # The root's usual height: what a fall is measured against.
         self.root_height = float(self.q[self.train_frames, 1].median())
 
@@ -176,6 +194,16 @@ class Clips:
         return features(self.q[i], self.x[i], self.rate)
 
     def sample(self, n):
+        if self.buckets is not None:
+            nb = len(self.buckets)
+            per = n // nb
+            parts = []
+            for bi, bk in enumerate(self.buckets):
+                cnt = per + (1 if bi < (n % nb) else 0)
+                if cnt > 0:
+                    idx = torch.randint(0, bk.shape[0], (cnt,), device=self.dev, generator=self.gen)
+                    parts.append(bk[idx])
+            return torch.cat(parts, 0)
         i = torch.randint(0, self.train_frames.shape[0], (n,), device=self.dev, generator=self.gen)
         return self.train_frames[i]
 
@@ -538,6 +566,8 @@ def main():
     p.add_argument("--range-weight", type=float, default=10.0, help="ball-joint anatomical cone penalty")
     p.add_argument("--spells", default="", help="spells.json exported from game/rules/spells.wrela (phase 5b)")
     p.add_argument("--init", default="", help="warm-start policy/discriminator from an earlier style.pt or ckpt")
+    p.add_argument("--fresh-disc", action="store_true", help="when using --init, keep discriminator fresh on the new refs")
+    p.add_argument("--balance-speed", action="store_true", help="stratify reference sampling across stand/walk/run/sprint speed regimes")
     p.add_argument("--terrain", default="flat", choices=["flat", "slopes", "steps", "rough"],
                    help="terrain geometry for phase 6 non-flat humanoid locomotion")
     p.add_argument("--offline", action="store_true", help="the discriminator alone against damaged capture")
@@ -637,10 +667,11 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
     sim.rate_weight = a.rate_weight
     sim.range_weight = a.range_weight
     kin = Kin(mjm, a.batch, active=sim.active)
-    clips = Clips(head, refs, kin, dev, gen, q=sim.ref_q, x=sim.ref_x, active=sim.active, allow=allow)
+    clips = Clips(head, refs, kin, dev, gen, q=sim.ref_q, x=sim.ref_x, active=sim.active, allow=allow,
+                  balance_speed=a.balance_speed)
     # Start episodes from the style prior's clips so worlds begin in the same motion distribution.
     sim.train = torch.tensor(clips.train, device=dev, dtype=torch.long)
-    sim.weights = sim.lengths[sim.train].float()
+    sim.weights = sim.lengths[sim.train].float().sqrt() if a.balance_speed else sim.lengths[sim.train].float()
     fall_height = a.fall * clips.root_height
     print(f"sim: {a.worlds} worlds, {len(clips.train)} style clips ({len(head['names'])} total), "
           f"root height {clips.root_height:.3f} m, set up in {time.time() - t0:.0f} s", flush=True)
@@ -680,10 +711,11 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
         torch.set_rng_state(state["torch_rng"])
     elif a.init:
         ck = torch.load(a.init, map_location=dev, weights_only=False)
-        if "disc" in ck:
+        if "disc" in ck and not a.fresh_disc:
             disc.load(ck["disc"], dev)
         if load_agent_compat(agent, norm, ck, n_obs, n_act, a.read_last, dev):
-            print(f"amp: initialized policy + disc from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
+            tag = "policy only (fresh disc)" if a.fresh_disc else "policy + disc"
+            print(f"amp: initialized {tag} from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
         else:
             print(f"amp: initialized disc from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
     obs_buf = torch.zeros(H, N, n_obs, device=dev)
