@@ -567,6 +567,8 @@ def main():
     p.add_argument("--spells", default="", help="spells.json exported from game/rules/spells.wrela (phase 5b)")
     p.add_argument("--init", default="", help="warm-start policy/discriminator from an earlier style.pt or ckpt")
     p.add_argument("--fresh-disc", action="store_true", help="when using --init, keep discriminator fresh on the new refs")
+    p.add_argument("--fresh-policy", action="store_true", help="when using --init, load discriminator only and train policy fresh")
+    p.add_argument("--reset-std", type=float, default=0.0, help="if non-zero with --init, reset policy log_std to this value")
     p.add_argument("--balance-speed", action="store_true", help="stratify reference sampling across stand/walk/run/sprint speed regimes")
     p.add_argument("--terrain", default="flat", choices=["flat", "slopes", "steps", "rough"],
                    help="terrain geometry for phase 6 non-flat humanoid locomotion")
@@ -713,11 +715,14 @@ def train(a, run, dev, gen, head, refs, mjm, sim_xml=None, hfield=None):
         ck = torch.load(a.init, map_location=dev, weights_only=False)
         if "disc" in ck and not a.fresh_disc:
             disc.load(ck["disc"], dev)
-        if load_agent_compat(agent, norm, ck, n_obs, n_act, a.read_last, dev):
+        if not a.fresh_policy and load_agent_compat(agent, norm, ck, n_obs, n_act, a.read_last, dev):
+            if a.reset_std != 0.0:
+                with torch.no_grad():
+                    agent.log_std.fill_(a.reset_std)
             tag = "policy only (fresh disc)" if a.fresh_disc else "policy + disc"
-            print(f"amp: initialized {tag} from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
+            print(f"amp: initialized {tag} from {a.init} (obs {ck.get('n_obs')} -> {n_obs}, log_std={float(agent.log_std.mean()):.2f})", flush=True)
         else:
-            print(f"amp: initialized disc from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
+            print(f"amp: initialized disc only from {a.init} (obs {ck.get('n_obs')} -> {n_obs})", flush=True)
     obs_buf = torch.zeros(H, N, n_obs, device=dev)
     act_buf = torch.zeros(H, N, n_act, device=dev)
     logp_buf = torch.zeros(H, N, device=dev)

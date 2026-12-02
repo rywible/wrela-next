@@ -386,16 +386,17 @@ class Dodge:
                           (self.left.float() / sim.rate)[:, None] * act, act, away], -1)
 
     def line_clearance(self):
-        """Perpendicular distance from the body's trunk/head capsules to the incoming spell's
-        flight line (gives dense gradient to step/lean out of the line of fire immediately)."""
+        """Perpendicular distance from EVERY body capsule (`self.caps`) to the incoming spell's
+        flight line (gives dense gradient to pull trunk, head, AND limbs out of the line of fire)."""
         sim = self.sim
-        pts = sim.xipos[:, self.aims]
+        c = sim.geom_xpos[:, self.caps]
+        radius = self.cap_size[:, 0]
         v = self.velocity
         v_hat = v / v.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-        rel = pts - self.spell[:, None]
+        rel = c - self.spell[:, None]
         proj = (rel * v_hat[:, None]).sum(-1, keepdim=True)
-        perp = (rel - proj * v_hat[:, None]).norm(dim=-1)
-        return perp.min(-1).values - (SPELL_RADIUS + 0.16)
+        perp = (rel - proj * v_hat[:, None]).norm(dim=-1) - radius[None, :]
+        return perp.min(-1).values - SPELL_RADIUS
 
     def reward(self, hist_q, rate):
         sim = self.sim
