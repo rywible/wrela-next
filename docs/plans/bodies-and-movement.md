@@ -475,6 +475,12 @@ than the balance fell (1.59 written, 1.12 fallen for the tests of 0.5).
 | 2026-12-01 | `amp-dodge-h2` (T4): phase 5 step 15 athletic human AMP dodge v2 with dense perpendicular flight-line clearance + hit penalty (warm-started from 96% combat style.pt, 2048 worlds on T4), done | 1.30 |
 | 2026-12-01 | `p5b-parry-h1` (T4): phase 5b real-mass human spell parrying with exact Newtonian impact (warm-started from 96% combat discriminator style.pt, refs_human_athletic_combat.bin, spells.json, 2048 worlds on T4), done | 1.63 |
 | 2026-12-01 | `human11` (L4): human11 anti-float ULTRA-PURE athletic human runtime solver v3 on L4 (97 pure Neutral+Rushed+ACCAD s3c clips, zero arms-out styles, GT-stance-gated slide 300 mm/s + 600x quad+L1 ground + goal 40 + 3D FK 12 + jerk 0.20 + speed/turn stratification, 7000 steps), stopped | 2.19 |
+| 2026-12-01 | `amp-dodge-h3` (T4): phase 5 step 15 athletic human AMP dodge v3 with all-capsule sigmoid flight-line clearance + --fresh-policy from 96.2% combat disc + style 0.35 (2048 worlds on T4), done | 1.40 |
+| 2026-12-01 | `amp-walk-h2` (L4): phase 5 step 14 ULTRA-PURE athletic human AMP walk/run/sprint v2 on L4 (97 pure Neutral+Rushed+ACCAD s3c clips, zero arms-out styles, 4-regime --balance-speed, --fresh-disc, --reset-std -1.7, style 0.55, fastest 3.0 m/s, 4096 worlds, 1000 steps), done | 2.67 |
+| 2026-12-01 | `human12` (L4): human12 symmetric zero-kink anti-float ULTRA-PURE athletic human runtime solver v4 on L4 (97 pure Neutral+Rushed+ACCAD s3c clips, symmetric quadratic [0,10mm] contact band + GT-stance slide 300 mm/s + smooth ground 180 + goal 40 + 3D FK 12 + jerk 0.20 + lr 3e-4 + cosine-lr, 7000 steps), stopped | 2.47 |
+| 2026-12-01 | `p5b-duel-h1` (T4): phase 5b real-mass human two-caster spell duel on T4 (exact Newtonian recoil + parry impact, warm-started from p5b-cast-h1 + p5b-parry-h1, 1024 paired worlds = 2048 bodies, 1000 steps), stopped | 1.56 |
+| 2026-12-01 | `p6-human-slopes` (L4): phase 6 non-flat human locomotion on +-10 deg slopes on L4 (warm-started from Olympic amp-walk-h2 style.pt, 97 pure Neutral+Rushed+ACCAD clips, 4-regime --balance-speed, 4096 worlds, 800 steps, fastest 2.5 m/s), stopped | 0.37 |
+| 2026-12-01 | `p6-human-steps` (T4): phase 6 non-flat human locomotion on procedural stairs/steps on T4 (warm-started from Olympic amp-walk-h2 style.pt, 97 pure Neutral+Rushed+ACCAD clips, 4-regime --balance-speed, 2048 worlds, 800 steps, fastest 2.0 m/s), stopped | 0.32 |
 
 #### A new machine
 
