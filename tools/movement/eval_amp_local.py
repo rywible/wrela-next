@@ -74,9 +74,12 @@ class LocalCpuSim:
         self.xipos = torch.zeros(n_worlds, self.nb, 3, dtype=torch.float32)
         self.xfrc = torch.zeros(n_worlds, self.nb, 6, dtype=torch.float32)
         self.geom_xpos = torch.zeros(n_worlds, self.mjm.ngeom, 3, dtype=torch.float32)
-        self.geom_zaxis = torch.zeros(n_worlds, self.mjm.ngeom, 3, dtype=torch.float32)
+        self._geom_zaxis = torch.zeros(n_worlds, self.mjm.ngeom, 3, dtype=torch.float32)
         self.last_act = torch.zeros(n_worlds, self.mjm.nu, dtype=torch.float32)
         self.applied = torch.zeros(n_worlds, self.mjm.nu, dtype=torch.float32)
+
+    def geom_zaxis(self, caps):
+        return self._geom_zaxis[:, caps]
 
     def _sync_from_mj(self):
         for i, d in enumerate(self.datas):
@@ -86,7 +89,7 @@ class LocalCpuSim:
             self.xquat[i] = torch.from_numpy(d.xquat.astype(np.float32))
             self.xipos[i] = torch.from_numpy(d.xipos.astype(np.float32))
             self.geom_xpos[i] = torch.from_numpy(d.geom_xpos.astype(np.float32))
-            self.geom_zaxis[i] = torch.from_numpy(d.geom_xmat.reshape(-1, 3, 3)[:, :, 2].astype(np.float32))
+            self._geom_zaxis[i] = torch.from_numpy(d.geom_xmat.reshape(-1, 3, 3)[:, :, 2].astype(np.float32))
 
     def set_states(self, q0, q1=None):
         """Initialize worlds at qpos `q0` (N, nq), with optional velocity from `q1`."""
