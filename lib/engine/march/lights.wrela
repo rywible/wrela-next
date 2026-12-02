@@ -728,13 +728,24 @@ pub fn light_again(lights: [Light], count: u32, again: u32, frame: u32, moved: [
                     let _ = cast_tiles.push((j << 10) | (face << 6) | t)
                 }
             } else {
-                // Smoothly translating light: refresh 2 4x4 tiles (32 rays) per frame.
-                let sweep_idx = (frame + j * 13) % 192
-                let sweep_face = sweep_idx / 32
-                let sweep_pair = sweep_idx % 32
-                let sweep_lo = if sweep_pair < 16 { 0x3 << (sweep_pair * 2) } else { 0 }
-                let sweep_hi = if sweep_pair >= 16 { 0x3 << ((sweep_pair - 16) * 2) } else { 0 }
-                var mask = if smooth_move && face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
+                // Background shadow-cube sweep: refresh 4 4x4 tiles (64 rays, ~0.008 ms) per frame
+                // for static lights (96 frames/full cube, picking up finer baked bricks and cuts)
+                // and 2 tiles/frame for smoothly translating lights so shatter stays <= 0.25 ms.
+                let sweep_mod: u32 = if smooth_move { 192 } else { 96 }
+                let sweep_idx = (frame + j * 13) % sweep_mod
+                let sweep_face = if smooth_move { sweep_idx / 32 } else { sweep_idx / 16 }
+                let sweep_slot = if smooth_move { sweep_idx % 32 } else { sweep_idx % 16 }
+                let sweep_lo = if smooth_move {
+                    if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
+                } else {
+                    if sweep_slot < 8 { 0xF << (sweep_slot * 4) } else { 0 }
+                }
+                let sweep_hi = if smooth_move {
+                    if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
+                } else {
+                    if sweep_slot >= 8 { 0xF << ((sweep_slot - 8) * 4) } else { 0 }
+                }
+                var mask = if face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
                 // Static lights get instant projected-cone updates for every moved occluder;
                 // smoothly translating emitters already sweep their cube and only project
                 // overlapping occluders immediately.

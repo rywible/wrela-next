@@ -1,8 +1,9 @@
 // Rasterized brick boxes, plane nodes, and joined-body passes for the store's primary eye hits.
 
 use march::baked::{
-    BRICK, JOIN_RISE, LEVELS, NO_CELL, NO_SLOT, OUTSIDE, PLACE_WORDS, STUFF_TEX, TEX, box_of,
-    box_turned, brick_at, cell_node, cell_what, is_real, joined_of, placing_of, survey_cell,
+    BRICK, JOIN_RISE, KIND_UNIFORM, LEVELS, NO_CELL, NO_QBC, NO_SLOT, OUTSIDE, PLACE_WORDS,
+    STUFF_TEX, TEX, box_of, box_turned, brick_at, cell_node, cell_what, curv_want, is_real,
+    joined_of, node_plane_of, oct_curv_err, placing_of, survey_cell,
 }
 use march::common::{NEAR, clip_of, safe_inv, tetra_corner}
 use march::proof::{
@@ -10,15 +11,15 @@ use march::proof::{
     prove_surveyed_empty, prove_unjoined,
 }
 use march::store::cache::{
-    KINDS, PARTNER_LEVELS, drawable, found_in,
+    KINDS, PARTNER_LEVELS, SUB_LEVEL, drawable, found_in,
 }
 use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES}
 use picture::eye::View
 use std::field::smin_and_weight
 use std::gpu::{
     Append, Atomics, ClipPosition, DepthTexture, DispatchArgs, DrawArgs, Flat, FragCoord, GlobalId,
-    InstanceIndex, R16Float, R32Uint, Rgba16Float, Sampler, Slots, Targets2, Targets4, Targets5,
-    Texture, Texture3d, VertexIndex, WithDepthBehind,
+    InstanceIndex, R16Float, R32Uint, Rgba8, Rgba16Float, Sampler, Slots, Targets2, Targets4,
+    Targets5, Texture, Texture3d, VertexIndex, WithDepthBehind,
 }
 use std::quat::Quat
 
@@ -29,11 +30,16 @@ pub(package) const PARTNER_WORDS: u32 = 12
 /// Maximum number of plane-node box instances listed per frame (`planes_listed`).
 pub(package) const PLANES_LISTED_CAP: u32 = 65536
 /// Number of front-to-back depth buckets for primary brick boxes (`box_listed` -> `box_scatter`).
-pub(package) const BOX_BUCKETS: u32 = 16
+pub(package) const BOX_BUCKETS: u32 = 32
 /// VisBuffer tag bits in `vis_slot` (top 2 bits: 0 = regular brick slot, bit 30 = plane node,
 /// bit 31 = joined brick listed index).
 pub(package) const VIS_PLANE_BIT: u32 = 0x40000000
 pub(package) const VIS_JOINED_BIT: u32 = 0x80000000
+/// Per-brick fast-path flags packed into `BoxVary::brick.y` (above the 3-bit level `k`).
+const FLAG_SIMPLE_SAMPLES: u32 = 8
+const FLAG_NO_CHILD: u32 = 16
+/// Bit 31 of `entry.y` in `listed`/`sorted`/`late`: `stands_here` never needs a finer-child lookup.
+const LIST_NO_CHILD_BIT: u32 = 0x80000000
 
 /// What a brick's box hands its pixels: where on the box the pixel's ray enters (`sp`, the
 /// store's point), the brick's low corner and side (m, the store's), the brick's slot, its
@@ -189,6 +195,9 @@ pub(package) fn box_listed(
     counts: [u32],
     slotted: [u32],
     places: [u32],
+    trees: [u32],
+    cells: [u32],
+    nodes: [u32],
     v: View,
     origin: vec3,
     fine: f32,
@@ -214,9 +223,11 @@ pub(package) fn box_listed(
     let key = keys[slot * 2] - 1
     let k = (key >> 26) & 7
     let c = vec3u((key >> 13) & 8191, key & 8191, keys[slot * 2 + 1])
-    let side = fine * f32(BRICK << k)
+    let voxel = fine * f32(1 << k)
+    let side = voxel * f32(BRICK)
     let lo = origin + vec3(c) * side
-    var drawn = parts[slot]
+    let raw_parts = parts[slot]
+    var drawn = raw_parts & 255
     if drawn == 0 {
         return
     }
@@ -228,51 +239,91 @@ pub(package) fn box_listed(
     let wcentre = pl.to_world(centre)
     let rel = wcentre - v.at
     let dist = length(rel)
+    let px = v.pixel()
     let near_dist = max(dist - r, 0.0)
-    let near_asked = log2(max(near_dist * v.pixel(), 1.0e-9) / fine) + bias
+    var near_asked = log2(max(near_dist * px, 1.0e-9) / fine) + bias
+    var asked = log2(max(dist * px, 1.0e-9) / fine) + bias
+    var np = vec4(0.0)
+    let tw = survey_cell(trees, cells, kind, centre)
+    if tw != OUTSIDE && cell_what(tw) == SAMPLES {
+        let cand = node_plane_of(nodes, cell_node(tw))
+        if cand.w > 0.5 && cand.z >= voxel * 0.99 {
+            np = cand
+            near_asked = curv_want(near_asked, near_dist * px, np, fine)
+            asked = curv_want(asked, dist * px, np, fine)
+        }
+    }
     // Every point inside the tight box has `t >= near_dist`, so `want >= floor(near_asked)`.
     // If `k < floor(near_asked)`, `stands_here` discards every pixel of this brick.
     if f32(k) < floor(near_asked) || !in_view(v, wcentre, r) {
         return
     }
-    let asked = log2(max(dist * v.pixel(), 1.0e-9) / fine) + bias
-    // Per-octant child culling: any octant whose own far side asks strictly finer than `k` and
-    // whose `k - 1` child brick is already resident is fully answered by the finer level.
-    let far = log2(max((dist + r) * v.pixel(), 1.0e-9) / fine) + bias
-    if k > 0 && near_asked < f32(k) {
-        let oct_r = 0.4331 * side
-        var open: u32 = 0
-        for part in 0..8 {
-            if (drawn >> part) & 1 == 1 {
-                let oc = lo + (vec3(f32(part & 1), f32((part >> 1) & 1), f32((part >> 2) & 1)) * 0.5 + vec3(0.25)) * side
-                let ofar = if far < f32(k) {
-                    far
-                } else {
-                    log2(max((length(pl.to_world(oc) - v.at) + oct_r) * v.pixel(), 1.0e-9) / fine) + bias
-                }
-                if ofar < f32(k) {
-                    let s = found_in(index, mask, k - 1, c * 2 + vec3u(part & 1, (part >> 1) & 1, (part >> 2) & 1))
-                    if !is_real(s) {
+    // Per-octant air-clearance + child culling: drop octants whose proven trilinear surface
+    // clearance exceeds the worst-case hit threshold `0.5 * (dist + oct_r) * pixel`, and drop
+    // octants whose own far side asks strictly finer than `k` with a resident `k - 1` child
+    // (planar `k <= 4` octants with sagitta error <= 0.20 px do not subdivide and stay in `sorted`).
+    let far_raw = log2(max((dist + r) * px, 1.0e-9) / fine) + bias
+    let far = curv_want(far_raw, (dist + r) * px, np, fine)
+    let oct_r = 0.4331 * side
+    let min_scale = voxel * (1.0 / 255.0)
+    let check_children = k > 0 && near_asked < f32(k)
+    var open: u32 = 0
+    var all_flat = k <= 4
+    for part in 0..8 {
+        if (drawn >> part) & 1 == 1 {
+            let oc = lo + (vec3(f32(part & 1), f32((part >> 1) & 1), f32((part >> 2) & 1)) * 0.5 + vec3(0.25)) * side
+            let oct_d = length(pl.to_world(oc) - v.at)
+            let odist = oct_d + oct_r
+            let q_min = (tight[slot * 8 + part] >> 24) & 255
+            if f32(q_min) * min_scale <= 0.5 * odist * px {
+                let oct_near = max(oct_d - oct_r, 0.0)
+                let e_oct = if k <= 4 { oct_curv_err(raw_parts, part) } else { 1.0e30 }
+                let is_planar = e_oct <= 0.00003
+                let max_skip = if is_planar { 3.0 } else { 2.0 }
+                let stop_px = if is_planar { 0.16 } else { 0.06 }
+                let is_flat = k <= 4 && f32(k) <= near_asked + max_skip && e_oct <= stop_px * oct_near * px
+                if check_children {
+                    let ofar = if far < f32(k) {
+                        far
+                    } else {
+                        curv_want(log2(max(odist * px, 1.0e-9) / fine) + bias, odist * px, np, fine)
+                    }
+                    if ofar < f32(k) {
+                        let s = found_in(index, mask, k - 1, c * 2 + vec3u(part & 1, (part >> 1) & 1, (part >> 2) & 1))
+                        if !is_real(s) {
+                            open = open | (1 << part)
+                            if !is_flat {
+                                all_flat = false
+                            }
+                        }
+                    } else {
                         open = open | (1 << part)
+                        if !is_flat {
+                            all_flat = false
+                        }
                     }
                 } else {
                     open = open | (1 << part)
+                    if !is_flat {
+                        all_flat = false
+                    }
                 }
             }
         }
-        drawn = open
     }
+    drawn = open
     if drawn == 0 {
         return
     }
-    if asked + 1.0 < f32(k) {
-        let _ = late.push(vec2u(slot | (drawn << 24), i))
+    let no_child_bit = if (all_flat || !check_children) && np.w <= 0.5 { LIST_NO_CHILD_BIT } else { 0 }
+    if asked + 1.0 < f32(k) && !all_flat {
+        let _ = late.push(vec2u(slot | (drawn << 24), i | no_child_bit))
     } else {
-        // 16 front-to-back logarithmic depth buckets (0.20 m to 64+ m, ~1.47x per bucket) packed
-        // into bits 19..22 so `box_scatter` submits near bricks first for Early-Z rejection.
+        // 32 front-to-back logarithmic depth buckets (0.15 m to 72+ m, ~1.21x per bucket) packed
+        // into bits 19..23 so `box_scatter` submits near bricks first for Early-Z rejection.
         let z_near = max(dot(rel, v.forward) - r, 0.0)
-        let bucket = u32(clamp(floor(log2(max(z_near, 0.2) * 5.0) * 1.8), 0.0, f32(BOX_BUCKETS - 1)))
-        if list.push(vec2u(slot | (bucket << 19) | (drawn << 24), i)) < list_cap {
+        let bucket = u32(clamp(floor(log2(max(z_near, 0.15) * 6.666667) * 3.6), 0.0, f32(BOX_BUCKETS - 1)))
+        if list.push(vec2u(slot | (bucket << 19) | (drawn << 24), i | no_child_bit)) < list_cap {
             let _ = bucket_counts.add(i: bucket, value: 1)
         }
     }
@@ -320,7 +371,7 @@ pub(package) fn box_scatter(
         return
     }
     let entry = list[id.x]
-    let bucket = (entry.x >> 19) & 15
+    let bucket = (entry.x >> 19) & 31
     let dst = bucket_offsets.add(i: bucket, value: 1)
     if dst < cap {
         sorted.store(dst * 2, entry.x)
@@ -552,24 +603,26 @@ fn unpack_tight_bounds(packed: u32) -> (vec3, vec3) {
 /// A vertex of listed brick `ii`'s box in its instance (18 a box: at most 3 front-facing faces,
 /// or 1 fullscreen triangle when the eye is inside the box).
 @vertex
-pub(package) fn box_vs(list: [vec2u], keys: [u32], tight: [u32], places: [u32], eyes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
+pub(package) fn box_vs(list: [vec2u], keys: [u32], parts: [u32], tight: [u32], places: [u32], eyes: [u32], trees: [u32], cells: [u32], nodes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
     let entry = list[ii.index]
-    box_corner_entry(entry.x, entry.y, keys, tight, places, eyes, v, origin, fine, vi.index)
+    box_corner_entry(entry.x, entry.y, keys, parts, tight, places, eyes, trees, cells, nodes, v, origin, fine, vi.index)
 }
 
 /// As `box_vs`, reading front-to-back bucket-sorted `[x, y]` pairs from `sorted` (`box_scatter`).
 @vertex
-pub(package) fn box_sorted_vs(sorted: [u32], keys: [u32], tight: [u32], places: [u32], eyes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
+pub(package) fn box_sorted_vs(sorted: [u32], keys: [u32], parts: [u32], tight: [u32], places: [u32], eyes: [u32], trees: [u32], cells: [u32], nodes: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
     let x = sorted[ii.index * 2]
     let y = sorted[ii.index * 2 + 1]
-    box_corner_entry(x, y, keys, tight, places, eyes, v, origin, fine, vi.index)
+    box_corner_entry(x, y, keys, parts, tight, places, eyes, trees, cells, nodes, v, origin, fine, vi.index)
 }
 
 /// Vertex `vi` of a listed brick's box (`box_vs` / `box_sorted_vs`), packing tight-box bounds into
-/// `brick.z` (24 bits) so `box_fs` performs zero `tight` buffer loads.
-fn box_corner_entry(ex: u32, ey: u32, keys: [u32], tight: [u32], places: [u32], eyes: [u32], v: View, origin: vec3, fine: f32, vi: u32) -> BoxVary {
+/// `brick.z` (24 bits) and per-brick fast-path flags into `brick.y` so `box_fs` skips redundant
+/// `tight`, `survey_cell`, and `stands_here` reads on interior `k <= SUB_LEVEL` bricks.
+fn box_corner_entry(ex: u32, ey: u32, keys: [u32], _parts: [u32], tight: [u32], places: [u32], eyes: [u32], trees: [u32], cells: [u32], nodes: [u32], v: View, origin: vec3, fine: f32, vi: u32) -> BoxVary {
     let slot = ex & 524287
-    let which = ey
+    let which = ey & 0x7FFFFFFF
+    let no_child = (ey & LIST_NO_CHILD_BIT) != 0
     let drawn = ex >> 24
     let pl = placing_of(places, which)
     let key = keys[slot * 2] - 1
@@ -579,16 +632,23 @@ fn box_corner_entry(ex: u32, ey: u32, keys: [u32], tight: [u32], places: [u32], 
     let (a, b, packed_tight) = pack_tight_bounds(tight, slot, drawn)
     let blo = lo + a * side
     let bhi = lo + b * side
-    let eye = vec3(bitcast_f32(eyes[which * 4]), bitcast_f32(eyes[which * 4 + 1]), bitcast_f32(eyes[which * 4 + 2]))
+    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
     let (clip, sp) = aabb_front_vertex(blo, bhi, eye, pl.turn, pl.at, v, vi)
-    BoxVary { clip: clip, sp: sp, lo_side: Flat { value: vec4(lo, side) }, brick: Flat { value: vec4u(slot, k, packed_tight, which) } }
+    var k_flags = k | (if no_child { FLAG_NO_CHILD } else { 0 })
+    if k <= SUB_LEVEL {
+        let tw = survey_cell(trees, cells, pl.kind, lo + vec3(0.5 * side))
+        if tw != OUTSIDE && cell_what(tw) == SAMPLES && (no_child || node_plane_of(nodes, cell_node(tw)).w <= 0.5) {
+            k_flags = k_flags | FLAG_SIMPLE_SAMPLES
+        }
+    }
+    BoxVary { clip: clip, sp: sp, lo_side: Flat { value: vec4(lo, side) }, brick: Flat { value: vec4u(slot, k_flags, packed_tight, which) } }
 }
 
 /// A vertex of joined brick `ii`'s box (`box_vs`), handing on its place in its list for its
 /// partners (`joined_fs`): its level (bits 0..2) and packed tight-box bounds (bits 3..26) in one
 /// word so `joined_fs` performs zero `tight` buffer loads.
 @vertex
-pub(package) fn joined_vs(list: [vec2u], keys: [u32], tight: [u32], places: [u32], eyes: [u32], partners_of: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
+pub(package) fn joined_vs(list: [vec2u], keys: [u32], parts: [u32], tight: [u32], places: [u32], eyes: [u32], trees: [u32], cells: [u32], nodes: [u32], partners_of: [u32], v: View, origin: vec3, fine: f32, vi: VertexIndex, ii: InstanceIndex) -> BoxVary {
     if partners_of[ii.index * PARTNER_WORDS] == NO_CELL {
         return BoxVary {
             clip: ClipPosition { position: vec4(0.0, 0.0, 0.0, 1.0) },
@@ -598,7 +658,7 @@ pub(package) fn joined_vs(list: [vec2u], keys: [u32], tight: [u32], places: [u32
         }
     }
     let entry = list[ii.index]
-    let b = box_corner_entry(entry.x, entry.y, keys, tight, places, eyes, v, origin, fine, vi.index)
+    let b = box_corner_entry(entry.x, entry.y, keys, parts, tight, places, eyes, trees, cells, nodes, v, origin, fine, vi.index)
     let w = b.brick.value
     BoxVary { clip: b.clip, sp: b.sp, lo_side: b.lo_side, brick: Flat { value: vec4u(w.x, (w.y & 7) | (w.z << 3), ii.index, w.w) } }
 }
@@ -632,10 +692,13 @@ pub(package) fn box_fs(
     let lo = vary.lo_side.value.xyz
     let side = vary.lo_side.value.w
     let slot = vary.brick.value.x
-    let k = vary.brick.value.y
+    let k_flags = vary.brick.value.y
+    let k = k_flags & 7
+    let simple_samples = (k_flags & FLAG_SIMPLE_SAMPLES) != 0
+    let no_child = (k_flags & FLAG_NO_CHILD) != 0
     let which = vary.brick.value.w
     let voxel = side / f32(BRICK)
-    let eye = vec3(bitcast_f32(eyes[which * 4]), bitcast_f32(eyes[which * 4 + 1]), bitcast_f32(eyes[which * 4 + 2]))
+    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
     let srel = vary.sp - eye
     let d = srel / max(length(srel), 1.0e-9)
     let (ha, hb) = unpack_tight_bounds(vary.brick.value.z)
@@ -643,36 +706,34 @@ pub(package) fn box_fs(
     let a = (lo + ha * side - eye) * inv
     let b = (lo + hb * side - eye) * inv
     let t_in = max(max(min(a.x, b.x), min(a.y, b.y)), max(min(a.z, b.z), 0.0))
-    // Pre-march LOD rejection: if even at the box entry `t_in`, the pixel asks strictly coarser
-    // than `k`, `stands_here` would discard any hit in this brick. Also clamp `t_out` to the
-    // farthest distance where `want <= k`.
+    // Pre-march LOD rejection: clamp `t_out` to the farthest distance where `want <= k`, which
+    // directly replaces `log2` LOD checks at both box entry and hit when `no_child` is set.
     let px = v.pixel()
-    let l_in = log2(max(t_in * px, 1.0e-9) / fine) + bias
-    let want_in = u32(clamp(floor(l_in), 0.0, f32(LEVELS - 1)))
-    match prove_another_answers(k >= want_in) {
+    var t_out = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z))
+    if k + 1 < LEVELS {
+        let t_lod_max = (fine * f32(1 << (k + 1))) / max(px * exp2(bias), 1.0e-9) * 0.999999
+        t_out = min(t_out, t_lod_max)
+    }
+    match prove_another_answers(t_in <= t_out) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    var t_out = min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z))
-    if k + 1 < LEVELS {
-        let t_lod_max = (fine * f32(1 << (k + 1))) / max(px * exp2(bias), 1.0e-9)
-        t_out = min(t_out, t_lod_max)
-    }
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
-    var inv_dims = vec3(1.0) / dims
-    var s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+    let inv_dims = vec3(1.0) / dims
+    let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
     let inv_voxel = 1.0 / voxel
-    var q0 = (eye - lo) * inv_voxel
-    var q1 = d * inv_voxel
-    var half_px = 0.5 * px
+    let uv0 = (s0 + (eye - lo) * inv_voxel) * inv_dims
+    let uv1 = (d * inv_voxel) * inv_dims
+    let uv_lo = s0 * inv_dims
+    let uv_hi = (s0 + vec3(f32(BRICK))) * inv_dims
+    let half_px = 0.5 * px
     var t = t_in
     var hit = false
     for _i in 0..BOX_STEPS {
         if t > t_out {
             break
         }
-        let q = clamp(q0 + q1 * t, vec3(0.0), vec3(f32(BRICK)))
-        let f = atlas.sample_level(smp, (s0 + q) * inv_dims)
+        let f = atlas.sample_level(smp, clamp(uv0 + uv1 * t, uv_lo, uv_hi))
         if f < half_px * t {
             hit = true
             break
@@ -685,26 +746,31 @@ pub(package) fn box_fs(
     }
     let p = eye + d * t
     let po = which * PLACE_WORDS
-    let kind = places[po + 7]
-    let tw = survey_cell(trees, cells, kind, p)
-    match prove_surveyed_empty(surveyed_empty(tw, nodes, half_px * t)) {
-        Some(proof) => discard_proven(proof),
-        None => {},
+    var tw = OUTSIDE
+    if !simple_samples {
+        let kind = places[po + 7]
+        tw = survey_cell(trees, cells, kind, p)
+        match prove_surveyed_empty(surveyed_empty(tw, nodes, half_px * t)) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
     }
-    let on = stands_here(k, t, p, v, origin, fine, bias, kept, mask, dims, ax, ay, atlas, smp)
+    var on: f32 = 0.0
+    if !no_child {
+        on = stands_here(k, t, p, tw, nodes, v, origin, fine, bias, kept, mask, dims, ax, ay, atlas, smp)
+    }
     match prove_another_answers(on >= 0.0) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
     let t = t + on
-    let turn = Quat { v: vec4(bitcast_f32(places[po]), bitcast_f32(places[po + 1]), bitcast_f32(places[po + 2]), bitcast_f32(places[po + 3])) }
-    let way = turn.rotate(d)
+    let fwd = vec3(bitcast_f32(eyes[which * 8 + 4]), bitcast_f32(eyes[which * 8 + 5]), bitcast_f32(eyes[which * 8 + 6]))
     WithDepthBehind {
         color: Targets2 {
             first: which + 1,
             second: slot,
         },
-        depth: NEAR / max(t * dot(way, v.forward), NEAR),
+        depth: NEAR / max(t * dot(d, fwd), NEAR),
     }
 }
 
@@ -714,7 +780,7 @@ fn brick_ray(vary: BoxVary, eyes: [u32]) -> (vec3, vec3, f32, f32) {
     let lo = vary.lo_side.value.xyz
     let side = vary.lo_side.value.w
     let which = vary.brick.value.w
-    let eye = vec3(bitcast_f32(eyes[which * 4]), bitcast_f32(eyes[which * 4 + 1]), bitcast_f32(eyes[which * 4 + 2]))
+    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
     let srel = vary.sp - eye
     let d = srel / max(length(srel), 1.0e-9)
     let (ha, hb) = unpack_tight_bounds(vary.brick.value.y >> 3)
@@ -731,8 +797,14 @@ fn brick_ray(vary: BoxVary, eyes: [u32]) -> (vec3, vec3, f32, f32) {
 
 /// Whether the hit of a brick of level `k` at the store's `p`, `t` along its pixel's ray, is
 /// drawn, and how much farther along the ray (m): under 0 where it is not.
-fn stands_here(k: u32, t: f32, p: vec3, v: View, origin: vec3, fine: f32, bias: f32, kept: [u32], mask: u32, dims: vec3, ax: u32, ay: u32, atlas: Texture3d<R16Float>, smp: Sampler) -> f32 {
-    let l = log2(max(t * v.pixel(), 1.0e-9) / fine) + bias
+fn stands_here(k: u32, t: f32, p: vec3, tw: u32, nodes: [u32], v: View, origin: vec3, fine: f32, bias: f32, kept: [u32], mask: u32, dims: vec3, ax: u32, ay: u32, atlas: Texture3d<R16Float>, smp: Sampler) -> f32 {
+    let t_pix = t * v.pixel()
+    let l_raw = log2(max(t_pix, 1.0e-9) / fine) + bias
+    let l = if tw != OUTSIDE && cell_what(tw) == SAMPLES {
+        curv_want(l_raw, t_pix, node_plane_of(nodes, cell_node(tw)), fine)
+    } else {
+        l_raw
+    }
     let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     if k < want {
         return -1.0
@@ -867,7 +939,7 @@ pub(package) fn joined_fs(
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    match prove_another_answers(stands_here(k, t, p, v, origin, fine, bias, kept, mask, dims, ax, ay, atlas, smp) >= 0.0) {
+    match prove_another_answers(stands_here(k, t, p, tw, nodes, v, origin, fine, bias, kept, mask, dims, ax, ay, atlas, smp) >= 0.0) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
@@ -1014,14 +1086,15 @@ fn folded(own: u32, d: f32, ids: vec4u, e: vec4, k: f32) -> f32 {
 /// them all in the brick. (Not nearer each other: the filter reads between samples to some
 /// 256ths of a cell, and two reads a twentieth of a cell apart differ by its steps, not the
 /// slope: a brick's side cut the surface into lines of wrong facings.)
-fn brick_slope(s0: vec3, q: vec3, dims: vec3, atlas: Texture3d<R16Float>, smp: Sampler) -> vec3 {
+fn brick_slope(s0: vec3, q: vec3, inv_dims: vec3, atlas: Texture3d<R16Float>, smp: Sampler) -> vec3 {
     let h = 0.25
     let m = clamp(q, vec3(h), vec3(f32(BRICK) - h))
+    let uv_m = (s0 + m) * inv_dims
+    let dh = inv_dims * h
     var g = vec3(0.0)
     for c in 0..4 {
         let e = tetra_corner(c)
-        let at = m + e * h
-        let fs = atlas.sample_level(smp, (s0 + at) / dims)
+        let fs = atlas.sample_level(smp, uv_m + e * dh)
         g = g + e * fs
     }
     g
@@ -1094,7 +1167,7 @@ pub(package) fn plane_listed(ends: [u32], cap: u32, ranges: [u32], planes: [u32]
     let b = node * NODE_TEXELS * 4
     let pn = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
     let pc = bitcast_f32(nodes[b + 3])
-    let eye = vec3(bitcast_f32(eyes[i * 4]), bitcast_f32(eyes[i * 4 + 1]), bitcast_f32(eyes[i * 4 + 2]))
+    let eye = vec3(bitcast_f32(eyes[i * 8]), bitcast_f32(eyes[i * 8 + 1]), bitcast_f32(eyes[i * 8 + 2]))
     // Back-face cull plane nodes: a ray with `t > 0` and `dot(n, d) < 0` can only meet the plane
     // when the eye starts on its positive side (`dot(n, eye) + c > 0`).
     if dot(pn, eye) + pc <= 0.0 {
@@ -1115,17 +1188,49 @@ struct PlaneVary: Copy {
     node: Flat<vec2u>,
 }
 
-/// A vertex of listed plane node `ii`'s box in its instance (18 a box: at most 3 front-facing
-/// faces, or 1 fullscreen triangle when the eye is inside).
+/// A vertex of listed plane node `ii`'s box in its instance: emits a tight 2-triangle flat quad
+/// (6 vertices; degenerate for `vi >= 6`) when the plane is axis-aligned, eliminating side-face
+/// overdraw and `within` discards, and falls back to the 18-vertex front-3-face AABB for angled
+/// planes.
 @vertex
 pub(package) fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32], v: View, vi: VertexIndex, ii: InstanceIndex) -> PlaneVary {
     let node = list[ii.index].x
     let which = list[ii.index].y
-    let pl = placing_of(places, which)
     let b = node * NODE_TEXELS * 4
+    let pn = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+    let ax = abs(pn.x) > 0.999
+    let ay = abs(pn.y) > 0.999
+    let az = abs(pn.z) > 0.999
+    if ax || ay || az {
+        if vi.index >= 6 {
+            return PlaneVary {
+                clip: ClipPosition { position: vec4(0.0, 0.0, 0.0, 1.0) },
+                sp: vec3(0.0),
+                node: Flat { value: vec2u(node, which) },
+            }
+        }
+        let pl = placing_of(places, which)
+        let pc = bitcast_f32(nodes[b + 3])
+        let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
+        let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
+        let room = 0.001 * length(bhi - blo)
+        let qlo = blo - vec3(room)
+        let qhi = bhi + vec3(room)
+        let u = if vi.index == 1 || vi.index == 3 || vi.index == 4 { 1.0 } else { 0.0 }
+        let w = if vi.index == 2 || vi.index == 4 || vi.index == 5 { 1.0 } else { 0.0 }
+        let sp = (if ax {
+            vec3(clamp(-pc / pn.x, blo.x, bhi.x), mix(qlo.y, qhi.y, u), mix(qlo.z, qhi.z, w))
+        } else if ay {
+            vec3(mix(qlo.x, qhi.x, u), clamp(-pc / pn.y, blo.y, bhi.y), mix(qlo.z, qhi.z, w))
+        } else {
+            vec3(mix(qlo.x, qhi.x, u), mix(qlo.y, qhi.y, w), clamp(-pc / pn.z, blo.z, bhi.z))
+        }) + pn * 1.0e-4
+        return PlaneVary { clip: clip_of(v, pl.to_world(sp)), sp: sp, node: Flat { value: vec2u(node, which) } }
+    }
+    let pl = placing_of(places, which)
     let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
     let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
-    let eye = vec3(bitcast_f32(eyes[which * 4]), bitcast_f32(eyes[which * 4 + 1]), bitcast_f32(eyes[which * 4 + 2]))
+    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
     let (clip, sp) = aabb_front_vertex(blo, bhi, eye, pl.turn, pl.at, v, vi.index)
     PlaneVary { clip: clip, sp: sp, node: Flat { value: vec2u(node, which) } }
 }
@@ -1134,7 +1239,7 @@ pub(package) fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32]
 /// that is in the box (to a thousandth of its size); writes `(which + 1, VIS_PLANE_BIT | node)`
 /// into the 8 B/px VisBuffer plus reversed-Z depth.
 @fragment
-pub(package) fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], eyes: [u32]) -> WithDepthBehind<Targets2<u32, u32>> {
+pub(package) fn plane_fs(vary: PlaneVary, nodes: [u32], eyes: [u32]) -> WithDepthBehind<Targets2<u32, u32>> {
     let node = vary.node.value.x
     let which = vary.node.value.y
     let b = node * NODE_TEXELS * 4
@@ -1142,7 +1247,7 @@ pub(package) fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], 
     let c = bitcast_f32(nodes[b + 3])
     let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
     let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
-    let eye = vec3(bitcast_f32(eyes[which * 4]), bitcast_f32(eyes[which * 4 + 1]), bitcast_f32(eyes[which * 4 + 2]))
+    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
     let srel = vary.sp - eye
     let d = srel / max(length(srel), 1.0e-9)
     let dn = dot(n, d)
@@ -1154,14 +1259,13 @@ pub(package) fn plane_fs(vary: PlaneVary, v: View, nodes: [u32], places: [u32], 
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    let turn = placing_of(places, which).turn
-    let way = turn.rotate(d)
+    let fwd = vec3(bitcast_f32(eyes[which * 8 + 4]), bitcast_f32(eyes[which * 8 + 5]), bitcast_f32(eyes[which * 8 + 6]))
     WithDepthBehind {
         color: Targets2 {
             first: which + 1,
             second: VIS_PLANE_BIT | node,
         },
-        depth: NEAR / max(t * dot(way, v.forward), NEAR),
+        depth: NEAR / max(t * dot(d, fwd), NEAR),
     }
 }
 
@@ -1207,15 +1311,25 @@ fn prev_pos_folded(own: u32, d: f32, wp: vec3, ids: vec4u, e: vec4, k: f32, move
     pos
 }
 
-/// Fetches a brick's baked substance triple unless the kind is patterned (resolved in `finish_fs`).
+/// Fetches a brick's decoupled substance triple: returns zeros for patterned kinds (resolved in
+/// `finish_fs`), reads `kind_uniform` directly for uniform kinds, and samples decoupled `qa`
+/// (`Rgba8` with `sqrt(albedo)` encoding) and optional `qb`/`qc` slots otherwise.
 fn fetch_stuff(
+    kind: u32,
     slot: u32,
     q: vec3,
     skip_stuff: bool,
-    ax: u32,
-    ay: u32,
-    az: u32,
-    qa: Texture3d<Rgba16Float>,
+    qa_ax: u32,
+    qa_ay: u32,
+    qa_az: u32,
+    qbc_ax: u32,
+    qbc_ay: u32,
+    qbc_az: u32,
+    qa_of: [u32],
+    qbc_of: [u32],
+    kind_flags: [u32],
+    kind_uniform: [vec4],
+    qa: Texture3d<Rgba8>,
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
@@ -1223,16 +1337,49 @@ fn fetch_stuff(
     if skip_stuff {
         return (vec4(0.0), vec4(0.0), vec4(0.0))
     }
-    let sd = vec3(f32(ax * STUFF_TEX), f32(ay * STUFF_TEX), f32(az * STUFF_TEX))
-    let st = (vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
-    (qa.sample_level(smp, st), qb.sample_level(smp, st), qc.sample_level(smp, st))
+    let uo = kind * 3
+    if kind < KINDS && (kind_flags[kind] & KIND_UNIFORM) != 0 {
+        return (kind_uniform[uo], kind_uniform[uo + 1], kind_uniform[uo + 2])
+    }
+    let qa_s = qa_of[slot]
+    let sa = if is_real(qa_s) {
+        let sd = vec3(f32(qa_ax * STUFF_TEX), f32(qa_ay * STUFF_TEX), f32(qa_az * STUFF_TEX))
+        let st = (vec3(f32(qa_s % qa_ax), f32((qa_s / qa_ax) % qa_ay), f32(qa_s / (qa_ax * qa_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
+        let raw = qa.sample_level(smp, st)
+        vec4(raw.xyz * raw.xyz, raw.w)
+    } else if kind < KINDS {
+        kind_uniform[uo]
+    } else {
+        vec4(0.0)
+    }
+    let qbc = qbc_of[slot]
+    let qb_s = qbc & 0xFFFF
+    let qc_s = qbc >> 16
+    let qbc_d = vec3(f32(qbc_ax * STUFF_TEX), f32(qbc_ay * STUFF_TEX), f32(qbc_az * STUFF_TEX))
+    let sb = if qb_s != NO_QBC {
+        let st = (vec3(f32(qb_s % qbc_ax), f32((qb_s / qbc_ax) % qbc_ay), f32(qb_s / (qbc_ax * qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+        qb.sample_level(smp, st)
+    } else if kind < KINDS {
+        kind_uniform[uo + 1]
+    } else {
+        vec4(0.0)
+    }
+    let sc = if qc_s != NO_QBC {
+        let st = (vec3(f32(qc_s % qbc_ax), f32((qc_s / qbc_ax) % qbc_ay), f32(qc_s / (qbc_ax * qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+        qc.sample_level(smp, st)
+    } else if kind < KINDS {
+        kind_uniform[uo + 2]
+    } else {
+        vec4(0.0)
+    }
+    (sa, sb, sc)
 }
 
-/// Single full-screen VisBuffer resolve pass for worlds without joined bodies: reconstructs world
-/// hit position from reversed-Z depth, computes `brick_slope` once per surviving pixel, and fetches
-/// baked `qa/qb/qc` only for non-patterned kinds.
+/// Single-target VisBuffer resolve pass when every shown kind's finish runs in `finish_fs` (no
+/// `Joined` bodies): writes only `place` (`16 B/px` instead of `40 B/px`) so `store_resolve` does
+/// not write zeroed `stuff_a/b/c` targets to DRAM that `finish_fs` immediately overwrites.
 @fragment
-pub(package) fn resolve_fs(
+pub(package) fn resolve_place_fs(
     pixel: FragCoord,
     v: View,
     origin: vec3,
@@ -1247,7 +1394,71 @@ pub(package) fn resolve_fs(
     places: [u32],
     nodes: [u32],
     atlas: Texture3d<R16Float>,
-    qa: Texture3d<Rgba16Float>,
+    smp: Sampler,
+) -> vec4 {
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let w = which_tex.load(x, y)
+    if w == 0 {
+        return vec4(0.0)
+    }
+    let inst = w - 1
+    let vis = vis_slot.load(x, y)
+    let z_depth = depth.load(x, y)
+    let way = v.ray(pixel.position.xy)
+    let t = (NEAR / max(z_depth, 1.0e-30)) / max(dot(way, v.forward), 1.0e-6)
+    let pl = placing_of(places, inst)
+    if (vis & VIS_PLANE_BIT) != 0 {
+        let node = vis & 0x3FFFFFFF
+        let b = node * NODE_TEXELS * 4
+        let n = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        return vec4(pl.turn.rotate(n), t)
+    }
+    let slot = vis & 524287
+    let key = keys[slot * 2] - 1
+    let k = (key >> 26) & 7
+    let voxel = fine * f32(1 << k)
+    let side = voxel * f32(BRICK)
+    let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(keys[slot * 2 + 1])) * side
+    let p = pl.to_store(v.at + way * t)
+    let q_hit = clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
+    let inv_dims = vec3(1.0 / f32(ax * TEX), 1.0 / f32(ay * TEX), 1.0 / f32(az * TEX))
+    let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+    let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
+    let n = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
+    vec4(n, t)
+}
+
+/// Single full-screen VisBuffer resolve pass for worlds without joined bodies: reconstructs world
+/// hit position from reversed-Z depth, computes `brick_slope` once per surviving pixel, and fetches
+/// decoupled baked substances only for non-patterned non-uniform kinds.
+@fragment
+pub(package) fn resolve_fs(
+    pixel: FragCoord,
+    v: View,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    qa_ax: u32,
+    qa_ay: u32,
+    qa_az: u32,
+    qbc_ax: u32,
+    qbc_ay: u32,
+    qbc_az: u32,
+    which_tex: Texture<R32Uint>,
+    vis_slot: Texture<R32Uint>,
+    depth: DepthTexture,
+    keys: [u32],
+    places: [u32],
+    nodes: [u32],
+    qa_of: [u32],
+    qbc_of: [u32],
+    kind_flags: [u32],
+    kind_uniform: [vec4],
+    atlas: Texture3d<R16Float>,
+    qa: Texture3d<Rgba8>,
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
@@ -1265,10 +1476,19 @@ pub(package) fn resolve_fs(
     let way = v.ray(pixel.position.xy)
     let t = (NEAR / max(z_depth, 1.0e-30)) / max(dot(way, v.forward), 1.0e-6)
     let pl = placing_of(places, inst)
+    let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
     if (vis & VIS_PLANE_BIT) != 0 {
         let node = vis & 0x3FFFFFFF
         let b = node * NODE_TEXELS * 4
         let n = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        if skip_stuff {
+            return Targets4 {
+                first: vec4(pl.turn.rotate(n), t),
+                second: vec4(0.0),
+                third: vec4(0.0),
+                fourth: vec4(0.0),
+            }
+        }
         let f = |k: u32| bitcast_f32(nodes[b + k])
         return Targets4 {
             first: vec4(pl.turn.rotate(n), t),
@@ -1285,12 +1505,11 @@ pub(package) fn resolve_fs(
     let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(keys[slot * 2 + 1])) * side
     let p = pl.to_store(v.at + way * t)
     let q_hit = clamp((p - lo) / voxel, vec3(0.0), vec3(f32(BRICK)))
-    let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
+    let inv_dims = vec3(1.0 / f32(ax * TEX), 1.0 / f32(ay * TEX), 1.0 / f32(az * TEX))
     let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
-    let g = brick_slope(s0, q_hit, dims, atlas, smp)
+    let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
     let n = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
-    let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
-    let (sa, sb, sc) = fetch_stuff(slot, q_hit, skip_stuff, ax, ay, az, qa, qb, qc, smp)
+    let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, skip_stuff, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, qa_of, qbc_of, kind_flags, kind_uniform, qa, qb, qc, smp)
     Targets4 { first: vec4(n, t), second: sa, third: sb, fourth: sc }
 }
 
@@ -1307,18 +1526,28 @@ pub(package) fn resolve_joined_fs(
     ax: u32,
     ay: u32,
     az: u32,
+    qa_ax: u32,
+    qa_ay: u32,
+    qa_az: u32,
+    qbc_ax: u32,
+    qbc_ay: u32,
+    qbc_az: u32,
     which_tex: Texture<R32Uint>,
     vis_slot: Texture<R32Uint>,
     depth: DepthTexture,
     keys: [u32],
     places: [u32],
     nodes: [u32],
+    qa_of: [u32],
+    qbc_of: [u32],
+    kind_flags: [u32],
+    kind_uniform: [vec4],
     joined_listed: [vec2u],
     partners_of: [u32],
     moves: [vec4],
     moves_n: u32,
     atlas: Texture3d<R16Float>,
-    qa: Texture3d<Rgba16Float>,
+    qa: Texture3d<Rgba8>,
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
@@ -1337,10 +1566,20 @@ pub(package) fn resolve_joined_fs(
     let t = (NEAR / max(z_depth, 1.0e-30)) / max(dot(way, v.forward), 1.0e-6)
     let wp = v.at + way * t
     let pl = placing_of(places, inst)
+    let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
     if (vis & VIS_PLANE_BIT) != 0 {
         let node = vis & 0x3FFFFFFF
         let b = node * NODE_TEXELS * 4
         let n = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        if skip_stuff {
+            return Targets5 {
+                first: vec4(pl.turn.rotate(n), t),
+                second: vec4(0.0),
+                third: vec4(0.0),
+                fourth: vec4(0.0),
+                fifth: vec4(0.0),
+            }
+        }
         let f = |k: u32| bitcast_f32(nodes[b + k])
         return Targets5 {
             first: vec4(pl.turn.rotate(n), t),
@@ -1363,10 +1602,9 @@ pub(package) fn resolve_joined_fs(
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
     let inv_dims = vec3(1.0) / dims
     let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
-    let g = brick_slope(s0, q_hit, dims, atlas, smp)
+    let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
     let n_own = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
-    let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
-    let (sa, sb, sc) = fetch_stuff(slot, q_hit, skip_stuff, ax, ay, az, qa, qb, qc, smp)
+    let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, skip_stuff, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, qa_of, qbc_of, kind_flags, kind_uniform, qa, qb, qc, smp)
     if !is_joined {
         return Targets5 { first: vec4(n_own, t), second: sa, third: sb, fourth: sc, fifth: vec4(0.0) }
     }

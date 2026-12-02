@@ -214,6 +214,31 @@ fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32, way
     Some(Node { what: PLANE, plane: vec4(n, (a.c - dot(g, mid)) / gl), finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
 }
 
+/// Curvature-bounded LOD metadata for a `SAMPLES` cell whose first-order affine enclosure is
+/// unit-gradient (`gl in (0.88, 1.12)`) and whose finish is patterned or uniform over `b`:
+/// `(e_box, cell_side, max_voxel, 1.0)`, where `e_box = a.e / gl` is the proven sagitta deviation
+/// across the cell of side `cell_side` and `max_voxel = cell_side / 8.0` keeps coarsened bricks
+/// strictly inside this cell. Returns `vec4(0.0)` when curvature coarsening is not proven safe.
+fn samples_curv<M: Field<Substance>>(m: Matter<M>, b: Box3, cell: f32, reach: f32, ways: Ways) -> vec4 {
+    if reach > 0.0 {
+        return vec4(0.0)
+    }
+    let a = m.field.slope_affine(b, ALL_LIVE)
+    if !a.valid() {
+        return vec4(0.0)
+    }
+    let half = max(0.5 * (b.hi - b.lo), vec3(1.0e-9))
+    let g = a.l / half
+    let gl = length(g)
+    if !(gl > 0.88 && gl < 1.12) {
+        return vec4(0.0)
+    }
+    if !ways.patterned && !m.field.uniform(b) {
+        return vec4(0.0)
+    }
+    vec4(max(a.e / gl, 1.0e-7), cell, cell * 0.125, 1.0)
+}
+
 /// The nodes of the grid of `n` cells from `lo`, `cell` m a cell (the boxes of cells `a` to `b`
 /// first), decided by proof (`decided`, planes within `tol` m), each split the longer way in
 /// halves while it is undecided and more than a cell; each cell's node into `cells` (its place
@@ -245,7 +270,7 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
         }
         let nd = match node {
             Some(d) => d,
-            None => Node { what: SAMPLES, plane: vec4(0.0), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
+            None => Node { what: SAMPLES, plane: samples_curv(m, bx, cell, reach, ways), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
         }
         if per_cell_air && nd.what == EMPTY && w.x * w.y * w.z > 1 {
             // An empty node's cells each their own, each with how near matter is to it: the

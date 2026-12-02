@@ -17,10 +17,9 @@ use std::quat::Quat
 /// `NODE_TEXELS * 4` words, the plane nodes' places, the cells' words and the split cells'.
 pub(package) const TREE_HEAD: u32 = 5
 
-/// The survey's version, in a kind's file's name: a file made by another survey is not read. (2:
-/// a file's tree is in its kind's part's own frame, its low corner at 0, `tree_moved`: it is read
-/// wherever the kind is laid out.)
-pub(package) const TREE_VERSION: u32 = 2
+/// The survey's version, in a kind's file's name: a file made by another survey is not read. (3:
+/// `SAMPLES` nodes carry affine curvature-bounded LOD metadata in texel 0.)
+pub(package) const TREE_VERSION: u32 = 3
 
 /// The words of a piece of a kind's file (a request holds 1 MiB at the most).
 pub(package) const TREE_CHUNK: u32 = 250000
@@ -124,16 +123,24 @@ pub(package) fn tree_moved(words: mut Vec<u32>, by: vec3) {
     let np = words[4]
     let cells_at = TREE_HEAD + nn * NODE_TEXELS * 4 + np
     var empty: Vec<bool> = Vec::filled(nn, value: false)
+    var is_plane: Vec<bool> = Vec::filled(nn, value: false)
     for c in 0..(nc + ns) {
         let w = words[cells_at + c]
-        if w >> 29 == EMPTY && (w & 0x1FFFFFFF) < nn {
-            empty[w & 0x1FFFFFFF] = true
+        let idx = w & 0x1FFFFFFF
+        if idx < nn {
+            if w >> 29 == EMPTY {
+                empty[idx] = true
+            } else if w >> 29 == PLANE {
+                is_plane[idx] = true
+            }
         }
     }
     for j in 0..nn {
         let o = TREE_HEAD + j * NODE_TEXELS * 4
-        let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
-        words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
+        if is_plane[j] {
+            let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
+            words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
+        }
         moved_at(mut words, o + 16, by)
         moved_at(mut words, o + 20, by)
         if empty[j] {

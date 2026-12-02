@@ -496,10 +496,11 @@ pub struct Probes {
     coarse: Cascade,
     frame: u32,
     on: bool,
+    boost_left: u32,
 }
 
 pub fn probes() -> Probes {
-    Probes { fine: cascade(FINE_STEP), coarse: cascade(COARSE_STEP), frame: 0, on: false }
+    Probes { fine: cascade(FINE_STEP), coarse: cascade(COARSE_STEP), frame: 0, on: false, boost_left: 0 }
 }
 
 /// The share of the GPU's step (`limits().step_work`: about 50 ms) one run of the probes' rays
@@ -507,6 +508,12 @@ pub fn probes() -> Probes {
 const RAYS_SHARE: f32 = 0.5
 
 impl Probes {
+    /// Accelerates probe refresh for 16 frames after a live CSG geometry edit (`Store::reshaped`)
+    /// so indirect lighting inside newly cut cavities updates immediately.
+    pub fn boost(mut self) {
+        self.boost_left = 16
+    }
+
     /// The probes as the light reads them (none before the first frame sent).
     pub fn field(self) -> ProbeField {
         let on = if self.on { 1 } else { 0 }
@@ -518,16 +525,24 @@ impl Probes {
     /// frame's lights (`lights`, `count`), and mixed in.
     pub fn sent<S: Field<Substance>>(mut self, stored: S, star: Sun, diff: Texture<Rgba16Float>, smp: Sampler, lights: GpuSpan<Light>, patches: GpuSpan<LightPatch>, light_depth: Texture3d<R32Float>, count: u32, eye: vec3) {
         label("probes")
-        let phase = self.frame % PROBE_SHARE
-        let turn = fract(f32(self.frame) * 0.0618034)
-        let all = self.field()
-        self.fine.sent(stored, star, diff, smp, lights, patches, light_depth, count, all, eye, phase, turn)
-        // (The coarse grid, whose light changes the slowest across it, every fourth frame: each of
-        // its probes renewed each `4 * PROBE_SHARE` frames.)
-        if self.frame % 4 == 0 || !self.on {
-            self.coarse.sent(stored, star, diff, smp, lights, patches, light_depth, count, all, eye, (self.frame / 4) % PROBE_SHARE, turn)
+        let sweeps: u32 = if self.boost_left > 0 {
+            self.boost_left -= 1
+            4
+        } else {
+            1
         }
-        self.frame += 1
-        self.on = true
+        for _ in 0..sweeps {
+            let phase = self.frame % PROBE_SHARE
+            let turn = fract(f32(self.frame) * 0.0618034)
+            let all = self.field()
+            self.fine.sent(stored, star, diff, smp, lights, patches, light_depth, count, all, eye, phase, turn)
+            // (The coarse grid, whose light changes the slowest across it, every fourth frame: each of
+            // its probes renewed each `4 * PROBE_SHARE` frames.)
+            if self.frame % 4 == 0 || !self.on {
+                self.coarse.sent(stored, star, diff, smp, lights, patches, light_depth, count, all, eye, (self.frame / 4) % PROBE_SHARE, turn)
+            }
+            self.frame += 1
+            self.on = true
+        }
     }
 }

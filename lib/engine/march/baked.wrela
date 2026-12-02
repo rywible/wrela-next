@@ -18,7 +18,7 @@ use std::math::is_finite
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, SamplerHandle, Texels, Texture, Texture3dHandle,
+    Atomics, GlobalId, GpuBuffer, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, SamplerHandle, Texels, Texture, Texture3dHandle,
     buffer, dispatch, kernel_work, label, limits, read, writable_texture, write,
 }
 use std::hash::{Hasher, StateHash}
@@ -41,6 +41,62 @@ pub const WAYS: u32 = 4
 pub const INDEX_W: u32 = 2048
 /// What a search of the index gives where no brick is. A brick gives its slot.
 pub const NO_SLOT: u32 = 0x7FFFFFFF
+/// Per-kind substance storage flags for decoupled substance atlases.
+pub const KIND_UNIFORM: u32 = 1
+pub const KIND_PATTERNED: u32 = 2
+pub const KIND_NEEDS_QB: u32 = 4
+pub const KIND_NEEDS_QC: u32 = 8
+/// Sentinel 16-bit slot index for `qb`/`qc` when a distance brick owns no `qb` or `qc` slot.
+pub const NO_QBC: u32 = 0xFFFF
+pub const NO_QBC_PAIR: u32 = 0xFFFFFFFF
+/// Patterned kinds only bake substance atlas slots at levels `k >= STUFF_FINE_SKIP` (secondary
+/// rays and probes read coarse levels; primary visibility evaluates `finish_fs` per-pixel).
+pub const STUFF_FINE_SKIP: u32 = 3
+
+/// Curvature-bounded LOD level for a `SAMPLES` node whose texel 0 holds `(e_box, cell_side,
+/// max_voxel, 1.0)`. Raises the requested level `l` up to the coarsest level whose proven
+/// trilinear sagitta error is <= 0.25 screen pixels (with a conservative normal-angle safety cap),
+/// never exceeding `max_voxel` so coarsened bricks stay strictly inside the cell.
+pub fn curv_want(l: f32, t_pix: f32, node_plane: vec4, fine: f32) -> f32 {
+    if node_plane.w <= 0.5 {
+        return l
+    }
+    let e_box = max(node_plane.x, 1.0e-7)
+    let s = node_plane.y
+    let v_sag = s * sqrt(0.25 * max(t_pix, 1.0e-9) / e_box)
+    let v_norm = 0.004 * s * s / e_box
+    let v_ok = min(min(v_sag, v_norm), node_plane.z)
+    let l_curv = floor(log2(max(v_ok / max(fine, 1.0e-9), 1.0)))
+    max(l, clamp(l_curv, 0.0, f32(LEVELS - 1)))
+}
+
+/// Texel 0 of survey node `node` from the flat `nodes` storage buffer.
+pub fn node_plane_of(nodes: [u32], node: u32) -> vec4 {
+    let b = node * NODE_TEXELS * 4
+    vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
+}
+
+/// Decodes the 3-bit per-octant discrete sagitta error tier packed into bits `8 + part * 3` of
+/// `parts[slot]` by `store_parts` (`1.0e30` when inactive, curved, non-unit-gradient, or `k > 4`).
+pub fn oct_curv_err(parts_word: u32, part: u32) -> f32 {
+    if ((parts_word >> part) & 1) == 0 {
+        return 1.0e30
+    }
+    let tier = (parts_word >> (8 + part * 3)) & 7
+    if tier == 0 {
+        0.00002
+    } else if tier == 1 {
+        0.00006
+    } else if tier == 2 {
+        0.00012
+    } else if tier == 3 {
+        0.00025
+    } else if tier == 4 {
+        0.00050
+    } else {
+        1.0e30
+    }
+}
 
 /// Whether a search found a brick (`s` its slot).
 pub fn is_real(s: u32) -> bool {
@@ -334,9 +390,11 @@ const RUN_SHARE: f32 = 0.25
 pub struct Baked: Copy + GpuData {
     pub index: Texture3dHandle<Rg32Uint>,
     pub atlas: Texture3dHandle<R16Float>,
-    pub qa: Texture3dHandle<Rgba16Float>,
+    pub qa: Texture3dHandle<Rgba8>,
     pub qb: Texture3dHandle<Rgba16Float>,
     pub qc: Texture3dHandle<Rgba16Float>,
+    pub stuff_map: Texture3dHandle<Rg32Uint>,
+    pub kind_stuff: Texture3dHandle<Rgba32Float>,
     pub places: Texture3dHandle<Rgba32Float>,
     pub near: Texture3dHandle<R32Uint>,
     pub grid: NearGrid,
@@ -348,6 +406,12 @@ pub struct Baked: Copy + GpuData {
     pub ax: u32,
     pub ay: u32,
     pub az: u32,
+    pub qa_ax: u32,
+    pub qa_ay: u32,
+    pub qa_az: u32,
+    pub qbc_ax: u32,
+    pub qbc_ay: u32,
+    pub qbc_az: u32,
     pub mask: u32,
     pub smp: SamplerHandle,
     pub eye: vec3,
@@ -589,14 +653,62 @@ impl Baked {
         self.atlas.sample_level(self.smp, (s0 + q) / dims)
     }
 
-    /// The substance at `q` (`within`) of the brick in slot `slot`, hardware-trilinear filtered
-    /// across its 5³ substance samples (one every other cell).
-    fn brick_stuff(self, slot: u32, q: vec3) -> Substance {
-        let sd = vec3(f32(self.ax * STUFF_TEX), f32(self.ay * STUFF_TEX), f32(self.az * STUFF_TEX))
-        let st = (vec3(f32(slot % self.ax), f32((slot / self.ax) % self.ay), f32(slot / (self.ax * self.ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
-        let va = self.qa.sample_level(self.smp, st)
-        let vb = self.qb.sample_level(self.smp, st)
-        let vc = self.qc.sample_level(self.smp, st)
+    /// Per-kind uniform substance fallback stored in `kind_stuff` (`y = kind`).
+    fn kind_uniform_stuff(self, kind: u32) -> Substance {
+        let va = self.kind_stuff.load(x: 0, y: kind, z: 0)
+        let vb = self.kind_stuff.load(x: 1, y: kind, z: 0)
+        let vc = self.kind_stuff.load(x: 2, y: kind, z: 0)
+        Substance {
+            albedo: va.xyz,
+            roughness: va.w,
+            emits: vb.xyz,
+            metallic: vb.w,
+            ior: vc.x,
+            transmission: vc.y,
+            subsurface: vc.z,
+            coat: vc.w,
+            micro: 0.0,
+            bump: 0.0,
+            kelvin: 0.0,
+            emissivity: 0.0,
+        }
+    }
+
+    /// Decoupled `(qa_slot, qb_slot | (qc_slot << 16))` pair for distance brick `slot`.
+    fn stuff_slot(self, slot: u32) -> vec2u {
+        let e = texel_of(slot)
+        self.stuff_map.load(x: e.x, y: e.y, z: e.z)
+    }
+
+    /// The substance at `q` (`within`) of the brick in slot `slot` of kind `kind`, hardware-
+    /// trilinear filtered across its decoupled 5³ substance slots (falling back to `kind_stuff`
+    /// where `qb`/`qc` are omitted for non-emissive/non-metallic/opaque uniform-IOR kinds).
+    fn brick_stuff(self, kind: u32, slot: u32, q: vec3) -> Substance {
+        let sm = self.stuff_slot(slot)
+        let qa_slot = sm.x
+        let va = if is_real(qa_slot) {
+            let sd = vec3(f32(self.qa_ax * STUFF_TEX), f32(self.qa_ay * STUFF_TEX), f32(self.qa_az * STUFF_TEX))
+            let st = (vec3(f32(qa_slot % self.qa_ax), f32((qa_slot / self.qa_ax) % self.qa_ay), f32(qa_slot / (self.qa_ax * self.qa_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / sd
+            let raw = self.qa.sample_level(self.smp, st)
+            vec4(raw.xyz * raw.xyz, raw.w)
+        } else {
+            self.kind_stuff.load(x: 0, y: kind, z: 0)
+        }
+        let qb_slot = sm.y & 0xFFFF
+        let qc_slot = sm.y >> 16
+        let qbc_d = vec3(f32(self.qbc_ax * STUFF_TEX), f32(self.qbc_ay * STUFF_TEX), f32(self.qbc_az * STUFF_TEX))
+        let vb = if qb_slot != NO_QBC {
+            let st = (vec3(f32(qb_slot % self.qbc_ax), f32((qb_slot / self.qbc_ax) % self.qbc_ay), f32(qb_slot / (self.qbc_ax * self.qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+            self.qb.sample_level(self.smp, st)
+        } else {
+            self.kind_stuff.load(x: 1, y: kind, z: 0)
+        }
+        let vc = if qc_slot != NO_QBC {
+            let st = (vec3(f32(qc_slot % self.qbc_ax), f32((qc_slot / self.qbc_ax) % self.qbc_ay), f32(qc_slot / (self.qbc_ax * self.qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
+            self.qc.sample_level(self.smp, st)
+        } else {
+            self.kind_stuff.load(x: 2, y: kind, z: 0)
+        }
         Substance {
             albedo: va.xyz,
             roughness: va.w,
@@ -669,18 +781,41 @@ impl Baked {
         a
     }
 
-    /// A samples node's substance at the store's `q`, as `samples_far` reads its distance.
-    fn samples_stuff(self, q: vec3, want: u32, fr: f32) -> Substance {
-        let (k, c, slot) = self.finest(q, want)
-        if k == LEVELS {
-            return lambertless()
+    /// A samples node's substance at the store's `q` for kind `kind`, reading `kind_stuff`
+    /// directly for uniform kinds or the finest brick at `>= want` that holds a decoupled `qa`
+    /// slot (stepping up to `>= STUFF_FINE_SKIP` on patterned kinds).
+    fn samples_stuff(self, kind: u32, q: vec3, want: u32, fr: f32) -> Substance {
+        let flags = u32(self.kind_stuff.load(x: 3, y: kind, z: 0).x)
+        if (flags & KIND_UNIFORM) != 0 {
+            return self.kind_uniform_stuff(kind)
         }
-        let a = self.brick_stuff(slot, self.within(q, k, c))
-        if k == want && fr > 0.0 && k + 1 < LEVELS {
-            let c2 = brick_at(q, self.origin, self.fine, k + 1)
-            let s2 = self.found(k + 1, c2)
-            if is_real(s2) {
-                return a.blend(self.brick_stuff(s2, self.within(q, k + 1, c2)), fr)
+        let start = if (flags & KIND_PATTERNED) != 0 { max(want, STUFF_FINE_SKIP) } else { want }
+        var at = LEVELS
+        var c = vec3u(0)
+        var slot = NO_SLOT
+        for step in 0..LEVELS {
+            let k = start + step
+            if k >= LEVELS {
+                break
+            }
+            let ck = brick_at(q, self.origin, self.fine, k)
+            let s = self.found(k, ck)
+            if is_real(s) && is_real(self.stuff_slot(s).x) {
+                at = k
+                c = ck
+                slot = s
+                break
+            }
+        }
+        if at == LEVELS {
+            return self.kind_uniform_stuff(kind)
+        }
+        let a = self.brick_stuff(kind, slot, self.within(q, at, c))
+        if at == want && fr > 0.0 && at + 1 < LEVELS {
+            let c2 = brick_at(q, self.origin, self.fine, at + 1)
+            let s2 = self.found(at + 1, c2)
+            if is_real(s2) && is_real(self.stuff_slot(s2).x) {
+                return a.blend(self.brick_stuff(kind, s2, self.within(q, at + 1, c2)), fr)
             }
         }
         a
@@ -701,6 +836,13 @@ impl Baked {
         }
         let what = cell_what(w)
         if what == SAMPLES {
+            let np = self.node(cell_node(w), 0)
+            if np.w > 0.5 {
+                let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
+                let wc = min(u32(floor(lc)), LEVELS - 1)
+                let fc = if wc + 1 < LEVELS { lc - f32(wc) } else { 0.0 }
+                return (self.samples_far(q, wc, fc), w, q)
+            }
             return (self.samples_far(q, want, fr), w, q)
         }
         let n = self.node(cell_node(w), 0)
@@ -742,11 +884,12 @@ impl Baked {
     /// Of the instances that hold `p`, the one whose tree says a surface is there (a plane or
     /// samples) and nearest: its cell's word and `p` in the store's space (`OUTSIDE` for none);
     /// and a solid node's word there, if any.
-    fn surface_at(self, p: vec3, want: u32, fr: f32) -> (u32, vec3, u32) {
+    fn surface_at(self, p: vec3, want: u32, fr: f32) -> (u32, vec3, u32, u32) {
         var best: f32 = 1.0e30
         var w = OUTSIDE
         var solid = OUTSIDE
         var q = p
+        var kind: u32 = 0
         let c = self.grid.at(p)
         if c != NO_CELL {
             var f: f32 = 1.0e30
@@ -759,6 +902,7 @@ impl Baked {
                         best = abs(d)
                         w = wi
                         q = qi
+                        kind = self.placing(i).kind
                     }
                     if wi != OUTSIDE && cell_what(wi) == SOLID {
                         solid = wi
@@ -766,7 +910,7 @@ impl Baked {
                 }
             }
         }
-        (w, q, solid)
+        (w, q, solid, kind)
     }
 
 
@@ -880,15 +1024,17 @@ impl Field<Substance> for Baked {
     /// node's.
     fn channels(self, p: vec3) -> Substance {
         let (want, fr) = self.level_at(p)
-        let (w0, q0, solid) = self.surface_at(p, want, fr)
+        let (w0, q0, solid, k0) = self.surface_at(p, want, fr)
         var w = w0
         var q = q0
+        var kind = k0
         if w == OUTSIDE {
             let g = self.gradient(p)
             if dot(g, g) > 1.0e-12 {
-                let (w2, q2, _) = self.surface_at(p - normalize(g) * self.distance(p), want, fr)
+                let (w2, q2, _, k2) = self.surface_at(p - normalize(g) * self.distance(p), want, fr)
                 w = w2
                 q = q2
+                kind = k2
             }
         }
         if w == OUTSIDE {
@@ -899,7 +1045,14 @@ impl Field<Substance> for Baked {
             return self.node_finish(cell_node(w))
         }
         if what == SAMPLES {
-            return self.samples_stuff(q, want, fr)
+            let np = self.node(cell_node(w), 0)
+            if np.w > 0.5 {
+                let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
+                let wc = min(u32(floor(lc)), LEVELS - 1)
+                let fc = if wc + 1 < LEVELS { lc - f32(wc) } else { 0.0 }
+                return self.samples_stuff(kind, q, wc, fc)
+            }
+            return self.samples_stuff(kind, q, want, fr)
         }
         lambertless()
     }
