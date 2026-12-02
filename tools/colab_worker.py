@@ -24,7 +24,55 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 REMOTE_ROOT = "/content/wrela-next"
 BLOB_DIR = "/tmp/wrela_blobs"
 BUILD_DIR = "/tmp/wrela_builds"
-SERVE_URL = os.environ.get("WRELA_HOST_SERVE_URL", "")
+SERVE_ADDR = os.environ.get("WRELA_SERVE_ADDR", "127.0.0.1:7755")
+SERVE_URL = os.environ.get("WRELA_HOST_SERVE_URL", f"http://{SERVE_ADDR}")
+SERVE_PROC = None
+SERVE_LOCK = threading.Lock()
+
+
+def ensure_serve_running(validate=False):
+    """Starts or restarts the supervised local `wrela-host --serve` process."""
+    global SERVE_PROC
+    with SERVE_LOCK:
+        if SERVE_PROC is not None and SERVE_PROC.poll() is None:
+            return True
+        env = gpu_env(validate=validate)
+        cmd = [
+            os.path.join(REMOTE_ROOT, "tools/gpu"),
+            "--serve",
+            SERVE_ADDR,
+        ]
+        SERVE_PROC = subprocess.Popen(
+            cmd,
+            cwd=REMOTE_ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    for _ in range(80):
+        try:
+            with urllib.request.urlopen(f"{SERVE_URL.rstrip('/')}/health", timeout=0.5) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.05)
+    return False
+
+
+def restart_serve_process():
+    global SERVE_PROC
+    with SERVE_LOCK:
+        if SERVE_PROC is not None:
+            try:
+                os.killpg(SERVE_PROC.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            try:
+                SERVE_PROC.wait(timeout=2)
+            except Exception:
+                pass
+            SERVE_PROC = None
 
 GPU_LOCK = threading.Lock()
 STATS_LOCK = threading.Lock()
@@ -318,26 +366,49 @@ class WorkerHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/serve-proxy":
-            # Forward directly to warm `wrela-host --serve` when running (Phase 4).
-            if not SERVE_URL:
-                self._send_json(503, {"error": "wrela-host --serve is not running on this worker"})
-                return
+            # Forward directly to supervised warm `wrela-host --serve` under GPU_LOCK.
+            tag = req.get("tag")
+            if tag and "build_dir" not in req:
+                req["build_dir"] = os.path.join(BUILD_DIR, tag)
+            timeout = float(req.get("timeout", 120.0))
+            t_q0 = time.monotonic()
+            with STATS_LOCK:
+                STATS["queued_gpu"] += 1
             try:
-                body = json.dumps(req).encode("utf-8")
-                u = urllib.request.Request(
-                    f"{SERVE_URL.rstrip('/')}/rpc",
-                    data=body,
-                    headers={"Content-Type": "application/json"},
-                )
-                with urllib.request.urlopen(u, timeout=float(req.get("timeout", 120.0))) as r:
-                    data = r.read()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                with GPU_LOCK:
+                    queue_ms = (time.monotonic() - t_q0) * 1000.0
+                    with STATS_LOCK:
+                        STATS["queued_gpu"] -= 1
+                        STATS["active_gpu"] += 1
+                    try:
+                        if not ensure_serve_running(validate=bool(req.get("validate", False))):
+                            raise RuntimeError("wrela-host --serve failed to start")
+                        body = json.dumps(req).encode("utf-8")
+                        u = urllib.request.Request(
+                            f"{SERVE_URL.rstrip('/')}/rpc",
+                            data=body,
+                            headers={"Content-Type": "application/json"},
+                        )
+                        with urllib.request.urlopen(u, timeout=timeout) as r:
+                            resp_obj = json.loads(r.read().decode("utf-8"))
+                        resp_obj["queue_ms"] = round(queue_ms, 1)
+                        with STATS_LOCK:
+                            if resp_obj.get("ok"):
+                                STATS["jobs_ok"] += 1
+                            else:
+                                STATS["jobs_err"] += 1
+                        self._send_json(200, resp_obj)
+                    except Exception as e:
+                        # Isolate fault: kill & respawn warm server so other swarm agents stay healthy.
+                        restart_serve_process()
+                        with STATS_LOCK:
+                            STATS["jobs_err"] += 1
+                        self._send_json(502, {"ok": False, "error": str(e), "queue_ms": round(queue_ms, 1)})
+                    finally:
+                        with STATS_LOCK:
+                            STATS["active_gpu"] -= 1
             except Exception as e:
-                self._send_json(502, {"error": str(e)})
+                self._send_json(500, {"ok": False, "error": str(e)})
             return
 
         if self.path == "/cmd":

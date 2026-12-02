@@ -1405,7 +1405,7 @@ impl Gpu {
     /// Takes the build `manifest` and `shaders` in place of the one whose work
     /// [`Gpu::finish_build`] finished: its pipelines, keeping each of the ones it has that are
     /// the same.
-    fn take_build(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
+    pub(crate) fn take_build(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
         self.manifest = manifest.clone();
         self.shaders = shaders.to_vec();
         self.take_pipelines(manifest, shaders)

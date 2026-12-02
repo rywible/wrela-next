@@ -96,6 +96,7 @@ use std::process::ExitCode;
 
 mod build;
 mod builtin_types;
+mod daemon;
 mod doc;
 mod edit;
 mod explain;
@@ -185,6 +186,7 @@ fn main() -> ExitCode {
             Err(status) => status,
         },
         "build" => build::run(rest),
+        "daemon" => daemon::run(rest),
         "fmt" => fmt::run(rest),
         "fix" => fix::run(rest),
         "migrate" => migrate::run(rest),

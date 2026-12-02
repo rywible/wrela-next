@@ -242,6 +242,48 @@ impl DiskTestCache {
     }
 }
 
+/// Computes a bit-exact digest over every CPU-callable function (excluding GPU entry points
+/// `@compute`/`@vertex`/`@fragment`), ADT, constant, embedded file, `std` source, and `options`.
+/// Lets `wrela daemon` reuse all computed constants directly from RAM (< 1 ms vs ~400 ms) on
+/// GPU shader edits while immediately invalidating on any CPU/constant/type change.
+pub(crate) fn const_set_digest(
+    checked: &Checked,
+    sources: &SourceMap,
+    data: &BuildData,
+    options: &str,
+    pending: &[ConstId],
+) -> [u8; 32] {
+    let p = &checked.program;
+    let mut h = Sha256::new();
+    h.update(b"wrelac_mem\x00\x02");
+    h.update(crate::pipeline_cache::std_sources_sha256(sources));
+    h.update(embeds_sha256(data));
+    feed_str(&mut h, options);
+    h.update((pending.len() as u32).to_le_bytes());
+    for &c in pending {
+        h.update(c.0.to_le_bytes());
+        let def = p.const_(c);
+        feed_str(&mut h, &def.name);
+        feed_span_text(&mut h, sources, def.span);
+    }
+    for def in &p.fns {
+        if def.attrs.entry.is_some() {
+            continue;
+        }
+        feed_str(&mut h, &def.name);
+        feed_span_text(&mut h, sources, def.span);
+    }
+    for def in &p.adts {
+        feed_str(&mut h, &def.name);
+        feed_span_text(&mut h, sources, def.span);
+    }
+    for def in &p.consts {
+        feed_str(&mut h, &def.name);
+        feed_span_text(&mut h, sources, def.span);
+    }
+    h.finalize().into()
+}
+
 fn collect_ty(
     p: &wrela_sema::program::Program,
     ty: TyId,

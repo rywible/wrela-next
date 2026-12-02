@@ -975,6 +975,20 @@ impl<'a> NanChecker<'a> {
                 }
                 _ => None,
             },
+            Expr::Binary(BinOp::Mul, a, b) => match (self.range_of(*a), self.range_of(*b)) {
+                (Some(a), Some(b)) if a.lo > 0.0 && b.lo > 0.0 => {
+                    let lo = a.lo * b.lo;
+                    let hi = if a.hi.is_finite() && b.hi.is_finite() { a.hi * b.hi } else { f64::INFINITY };
+                    Some(HalfRange { lo, hi })
+                }
+                _ => None,
+            },
+            Expr::Builtin(Builtin::Sqrt, xs) if xs.len() == 1 => {
+                self.range_of(xs[0]).filter(|h| h.lo >= 0.0).map(|h| HalfRange {
+                    lo: h.lo.sqrt(),
+                    hi: if h.hi.is_finite() { h.hi.sqrt() } else { f64::INFINITY },
+                })
+            }
             Expr::Builtin(Builtin::Min, xs) if xs.len() == 2 => {
                 match (self.range_of(xs[0]), self.range_of(xs[1])) {
                     (Some(a), Some(b)) => Some(HalfRange { lo: a.lo.min(b.lo), hi: a.hi.min(b.hi) }),
@@ -1104,6 +1118,35 @@ impl<'a> NanChecker<'a> {
         }
     }
 
+    /// Whether narrowing `cond` to `truth` is statically contradictory (making that path unreachable).
+    fn cond_impossible(&self, cond: ValueId, truth: bool) -> bool {
+        if let Some(&inner) = self.env.not_defs.get(&cond) {
+            return self.cond_impossible(inner, !truth);
+        }
+        if let Some(&(op, a, b)) = self.env.bool_defs.get(&cond) {
+            if (op == BinOp::And && truth) || (op == BinOp::Or && !truth) {
+                return self.cond_impossible(a, truth) || self.cond_impossible(b, truth);
+            }
+            return false;
+        }
+        let Some(&(op, a, b)) = self.env.cmp_defs.get(&cond) else {
+            return false;
+        };
+        let eff = if truth { op } else { negate_cmp(op) };
+        let (Some(fa), Some(fb)) = (self.range_of(a), self.range_of(b)) else {
+            return false;
+        };
+        match eff {
+            BinOp::Lt => fa.lo >= fb.hi,
+            BinOp::Le => fa.lo > fb.hi,
+            BinOp::Gt => fa.hi <= fb.lo,
+            BinOp::Ge => fa.hi < fb.lo,
+            BinOp::Eq => fa.hi < fb.lo || fb.hi < fa.lo,
+            BinOp::Ne => fa.lo == fa.hi && fb.lo == fb.hi && fa.lo == fb.lo,
+            _ => false,
+        }
+    }
+
     fn block(&mut self, body: &[Stmt]) {
         for s in body {
             match s {
@@ -1122,25 +1165,40 @@ impl<'a> NanChecker<'a> {
                     let saved_half = self.half.clone();
                     let saved_here = self.here;
 
-                    self.env.narrow_cond(&self.m.types, self.f, *cond, true);
-                    self.block(then);
-                    let then_exits = always_exits(then);
+                    let then_impossible = self.cond_impossible(*cond, true);
+                    let else_impossible = self.cond_impossible(*cond, false);
+
+                    if !then_impossible {
+                        self.env.narrow_cond(&self.m.types, self.f, *cond, true);
+                        self.block(then);
+                    }
+                    let then_exits = then_impossible || always_exits(then);
 
                     self.env = saved_env.clone();
                     self.half = saved_half.clone();
                     self.here = saved_here;
-                    self.env.narrow_cond(&self.m.types, self.f, *cond, false);
-                    self.block(else_);
-                    let else_exits = always_exits(else_);
+                    if !else_impossible {
+                        self.env.narrow_cond(&self.m.types, self.f, *cond, false);
+                        self.block(else_);
+                    }
+                    let else_exits = else_impossible || always_exits(else_);
 
                     self.env = saved_env;
                     self.half = saved_half;
                     self.here = saved_here;
                     self.env.havoc_written(self.m, then);
                     self.env.havoc_written(self.m, else_);
-                    if then_exits && !else_exits {
+                    if then_exits && else_exits {
+                        break;
+                    } else if then_exits {
+                        if self.cond_impossible(*cond, false) {
+                            break;
+                        }
                         self.env.narrow_cond(&self.m.types, self.f, *cond, false);
-                    } else if else_exits && !then_exits {
+                    } else if else_exits {
+                        if self.cond_impossible(*cond, true) {
+                            break;
+                        }
                         self.env.narrow_cond(&self.m.types, self.f, *cond, true);
                     }
                 }

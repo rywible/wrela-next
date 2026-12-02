@@ -53,6 +53,63 @@ pub fn feed_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// Feeds every field of a CPU [`Module`] (including exports, messages, state, writable globals,
+/// tasks, and thread entries) for bit-exact caching of `opt::inline_cpu`.
+pub fn feed_cpu_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
+    feed_module(m, feed);
+    let mut w = Sink(feed);
+    w.tag(2);
+    w.len(m.exports.len());
+    for (name, f) in &m.exports {
+        w.str(name);
+        w.u32(f.0);
+    }
+    let feed_opt_msg = |w: &mut Sink<'_, _>, msg: Option<(DataId, u32)>| match msg {
+        Some((d, len)) => {
+            w.tag(1);
+            w.u32(d.0);
+            w.u32(len);
+        }
+        None => w.tag(0),
+    };
+    feed_opt_msg(&mut w, m.depth_message);
+    feed_opt_msg(&mut w, m.stack_message);
+    feed_opt_msg(&mut w, m.nan_message);
+    feed_opt_msg(&mut w, m.command_message);
+    w.len(m.nan_where.len());
+    for &(d, len) in &m.nan_where {
+        w.u32(d.0);
+        w.u32(len);
+    }
+    w.len(m.nan_values.len());
+    for &(fi, vi, (d, len)) in &m.nan_values {
+        w.u32(fi);
+        w.u32(vi);
+        w.u32(d.0);
+        w.u32(len);
+    }
+    match m.state {
+        Some(d) => {
+            w.tag(1);
+            w.u32(d.0);
+        }
+        None => w.tag(0),
+    }
+    w.len(m.writable.len());
+    for d in &m.writable {
+        w.u32(d.0);
+    }
+    w.len(m.tasks.len());
+    for f in &m.tasks {
+        w.u32(f.0);
+    }
+    w.len(m.thread_entries.len());
+    for (name, f) in &m.thread_entries {
+        w.str(name);
+        w.u32(f.0);
+    }
+}
+
 struct Sink<'a, F>(&'a mut F);
 
 impl<F: FnMut(&[u8])> Sink<'_, F> {

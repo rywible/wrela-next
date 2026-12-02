@@ -143,6 +143,26 @@ pub fn compute(
         data.role,
         data.lift.is_some()
     );
+    // In-memory daemon memo: when no constant or function reachable from any constant changed,
+    // reuse all computed constant values directly from RAM (< 3 ms instead of ~400 ms).
+    type ConstMemoEntry = ([u8; 32], Vec<(ConstId, Arc<wrela_lower::Value>)>, ConstStats);
+    static MEM_CONSTS: std::sync::OnceLock<std::sync::Mutex<Vec<ConstMemoEntry>>> =
+        std::sync::OnceLock::new();
+    let pending_ids: Vec<ConstId> = pending.iter().map(|(c, _)| *c).collect();
+    let mem_key = (!pending_ids.is_empty() && !cache.is_empty()).then(|| {
+        crate::test_cache::const_set_digest(checked, sources, data, &options, &pending_ids)
+    });
+    if let Some(key) = mem_key {
+        let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(guard) = memo.lock()
+            && let Some((_, vals, cached_stats)) = guard.iter().find(|(k, _, _)| *k == key)
+        {
+            for (cid, v) in vals {
+                data.values.insert(*cid, Arc::clone(v));
+            }
+            return (Vec::new(), cached_stats.clone());
+        }
+    }
     while !pending.is_empty() && !cancelled() {
         // Each constant in a module of its own, which holds only what it reads: its key. Those
         // that need a constant still to compute wait for the next round.
@@ -291,6 +311,22 @@ pub fn compute(
     }
     for dir in cache {
         const_cache::clean(dir);
+    }
+    if diags.is_empty()
+        && !cancelled()
+        && let Some(key) = mem_key
+    {
+        let vals: Vec<(ConstId, Arc<wrela_lower::Value>)> = pending_ids
+            .iter()
+            .filter_map(|&cid| data.values.get(&cid).map(|v| (cid, Arc::clone(v))))
+            .collect();
+        let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(mut guard) = memo.lock() {
+            if guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push((key, vals, stats.clone()));
+        }
     }
     (diags, stats)
 }

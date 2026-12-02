@@ -589,11 +589,14 @@ fn lower_in(
     let t_inline_start = std::time::Instant::now();
     // Inlining finds no mistakes in the program, only makes its code faster, so a check (no
     // code emitted) skips it.
-    if emit
-        && !wrela_diag::has_errors(&cx.diags)
-        && let Err(e) = ir::opt::inline_cpu(&mut cpu.m)
-    {
-        cx.err(Diagnostic::internal(format!("inlining the CPU module: {e}")));
+    if emit && !wrela_diag::has_errors(&cx.diags) {
+        let res = match cache {
+            Some(c) => c.inline_cpu(&mut cpu.m),
+            None => ir::opt::inline_cpu(&mut cpu.m),
+        };
+        if let Err(e) = res {
+            cx.err(Diagnostic::internal(format!("inlining the CPU module: {e}")));
+        }
     }
     let t_inline = t_inline_start.elapsed();
     // For the compiler's own debugging: `WRELA_DUMP_IR=cpu` prints the CPU module (`gpu`, each

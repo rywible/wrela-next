@@ -153,6 +153,11 @@ pub trait PipelineCache: Sync {
     }
     /// Stores a computed `std::derive::work` / `strict_work` count under `key`.
     fn put_work(&self, _key: &str, _work: u32) {}
+    /// Inlines and optimizes the CPU IR module, optionally serving from an in-memory daemon cache
+    /// keyed by the module's bit-exact fingerprint.
+    fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<()> {
+        ir::opt::inline_cpu(module)
+    }
 }
 
 /// A lowered pipeline: its module and what the manifest says about it.

@@ -311,6 +311,29 @@ impl PipelineCache for DiskPipelineCache {
             write_atomic(&self.dir, key, "wwk", &bytes);
         }
     }
+
+    fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<()> {
+        static MEM: OnceLock<std::sync::Mutex<Vec<([u8; 32], ir::Module)>>> = OnceLock::new();
+        let mut h = Sha256::new();
+        h.update(self.exe_hash);
+        ir::fingerprint::feed_cpu_module(module, &mut |b| h.update(b));
+        let key: [u8; 32] = h.finalize().into();
+        let cache = MEM.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key)
+        {
+            *module = hit.clone();
+            return Ok(());
+        }
+        ir::opt::inline_cpu(module)?;
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push((key, module.clone()));
+        }
+        Ok(())
+    }
 }
 
 fn encode_work(key: &str, work: u32) -> Option<Vec<u8>> {
