@@ -372,23 +372,37 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
         body.segments[spec.clav_r].joint.clamped(vec3(cl_r0.x + sh_bounce - 3.0 * DEG * f, cl_r0.y, cl_r0.z)),
     )
 
-    // Natural arm energy modulation on top of raw-BVH 3D figure-8 arm & phase-lagged elbow motion:
+    // Natural tucked 3D figure-8 arm arc layered on raw-BVH pendulum & phase-lagged elbow motion:
+    // Eliminates wide backswing elbow flare, drives the forward hand smoothly up toward the
+    // sternum/upper-chest, and couples humeral internal rotation so forearms sweep straight back
+    // past the hip and diagonally inward across the torso.
     let ual0 = body.numbers(pose, spec.uarm_l)
     let uar0 = body.numbers(pose, spec.uarm_r)
-    let arm_amp = clamp(1.0 + 0.28 * (speed_ratio - 1.0) + 0.16 * u_urg - 0.32 * f, 0.68, 1.38)
+    let arm_amp = clamp(1.04 + 0.28 * (speed_ratio - 1.0) + 0.16 * u_urg - 0.32 * f, 0.70, 1.40)
     let arm_bias = (6.0 * max(-c, 0.0) - 6.0 * f + 3.0 * u_urg) * DEG
     let arm_diff = 0.5 * (ual0.x - uar0.x) * (arm_amp - 1.0)
-    let ual_x = ual0.x + arm_bias + arm_diff
-    let uar_x = uar0.x + arm_bias - arm_diff
+    let ual_raw = ual0.x + arm_bias + arm_diff
+    let uar_raw = uar0.x + arm_bias - arm_diff
+    // Smooth forward-drive lift so forward arm climbs cleanly to ~+21 deg while backswing stays free:
+    let fwd_l = clamp((ual_raw + 18.0 * DEG) / (36.0 * DEG), 0.0, 1.2)
+    let fwd_r = clamp((uar_raw + 18.0 * DEG) / (36.0 * DEG), 0.0, 1.2)
+    let ual_x = ual_raw + 7.5 * DEG * fwd_l * (1.0 - 0.45 * f)
+    let uar_x = uar_raw + 7.5 * DEG * fwd_r * (1.0 - 0.45 * f)
+    // Tucked oval elbow track close to waist/ribs (zero sideways chicken-wing flare on backswing!):
+    let ual_y = ual0.y * 0.46 - 3.5 * DEG + 2.5 * DEG * fwd_l
+    let uar_y = uar0.y * 0.46 + 3.5 * DEG - 2.5 * DEG * fwd_r
+    // Coupled humeral rotation: neutral-straight past the hip, gliding smoothly inward on chest drive:
+    let ual_z = ual0.z * 0.50 + 13.0 * DEG * fwd_l
+    let uar_z = uar0.z * 0.50 - 13.0 * DEG * fwd_r
     body.set_numbers(
         mut pose,
         spec.uarm_l,
-        body.segments[spec.uarm_l].joint.clamped(vec3(ual_x, ual0.y - 4.0 * DEG, ual0.z)),
+        body.segments[spec.uarm_l].joint.clamped(vec3(ual_x, ual_y, ual_z)),
     )
     body.set_numbers(
         mut pose,
         spec.uarm_r,
-        body.segments[spec.uarm_r].joint.clamped(vec3(uar_x, uar0.y + 4.0 * DEG, uar0.z)),
+        body.segments[spec.uarm_r].joint.clamped(vec3(uar_x, uar_y, uar_z)),
     )
 
     // Cycle-normalized angular velocities of shoulders & elbows for physical secondary dynamics:
@@ -397,30 +411,38 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
     let dfarm_l = (body.numbers(pose_fwd, spec.farm_l).x - body.numbers(pose_bwd, spec.farm_l).x) / (2.0 * dph)
     let dfarm_r = (body.numbers(pose_fwd, spec.farm_r).x - body.numbers(pose_bwd, spec.farm_r).x) / (2.0 * dph)
 
-    // Dynamic forearm pronation/supination roll (palm turns subtly inward past hip, thumb-up at chest):
-    let elb_delta = (7.0 - 18.0 * f + 12.0 * max(-c, 0.0) + 6.0 * u_urg) * DEG
+    // Fluid phase-lagged elbow breathing + organic forearm roll:
+    // Opens loosely (~62 deg) past the hip and folds smoothly (~114 deg) on forward chest drive so
+    // the forearm angles upward toward the collarbone instead of sitting flat horizontal; forearm
+    // holds natural thumb-up/chest-facing orientation on forward drive and rolls gently inward
+    // (light pronation) as the hand brushes past the hip!
+    let elb_base = (9.0 - 18.0 * f + 12.0 * max(-c, 0.0) + 6.0 * u_urg) * DEG
     let fal0 = body.numbers(pose, spec.farm_l)
     let far0 = body.numbers(pose, spec.farm_r)
-    let pron_l = clamp(-ual_x * 0.34 - duarm_l * 0.025 + 3.0 * DEG, -14.0 * DEG, 22.0 * DEG)
-    let pron_r = clamp(-uar_x * 0.34 - duarm_r * 0.025 + 3.0 * DEG, -14.0 * DEG, 22.0 * DEG)
+    let elb_l = fal0.x + elb_base + 10.0 * DEG * fwd_l * (1.0 - 0.5 * f)
+    let elb_r = far0.x + elb_base + 10.0 * DEG * fwd_r * (1.0 - 0.5 * f)
+    let pron_l = clamp(-ual_x * 0.24 - duarm_l * 0.032 - 3.0 * DEG, -10.0 * DEG, 15.0 * DEG)
+    let pron_r = clamp(-uar_x * 0.24 - duarm_r * 0.032 - 3.0 * DEG, -10.0 * DEG, 15.0 * DEG)
     body.set_numbers(
         mut pose,
         spec.farm_l,
-        body.segments[spec.farm_l].joint.clamped(vec3(fal0.x + elb_delta, pron_l, 0.0)),
+        body.segments[spec.farm_l].joint.clamped(vec3(elb_l, pron_l, 0.0)),
     )
     body.set_numbers(
         mut pose,
         spec.farm_r,
-        body.segments[spec.farm_r].joint.clamped(vec3(far0.x + elb_delta, -pron_r, 0.0)),
+        body.segments[spec.farm_r].joint.clamped(vec3(elb_r, -pron_r, 0.0)),
     )
 
-    // Passive inertial wrist follow-through (90 deg phase-lagged whip & relaxed drape so hands move
-    // with living weight instead of sitting frozen on the ends of the forearms!):
-    let loose = 1.0 + 0.35 * f - 0.18 * u_urg
-    let wh_l_flex = clamp((ual_x * 0.22 - dfarm_l * 0.045) * loose, -16.0 * DEG, 18.0 * DEG)
-    let wh_r_flex = clamp((uar_x * 0.22 - dfarm_r * 0.045) * loose, -16.0 * DEG, 18.0 * DEG)
-    let wh_l_rad = clamp((-dfarm_l * 0.065 - duarm_l * 0.032) * loose - 4.0 * DEG, -18.0 * DEG, 14.0 * DEG)
-    let wh_r_rad = clamp((-dfarm_r * 0.065 - duarm_r * 0.032) * loose - 4.0 * DEG, -18.0 * DEG, 14.0 * DEG)
+    // Passive inertial wrist spring-damper + subtle footstrike impact ripple:
+    // Softly cups inward on forward chest drive, trails open/down with 90 deg inertial lag during
+    // the downward whip past the hip, and absorbs each footstrike elastically!
+    let loose = 1.0 + 0.35 * f - 0.16 * u_urg
+    let wrist_impact = clamp(-ay_pel * 0.015, -5.0 * DEG, 5.0 * DEG)
+    let wh_l_flex = clamp((ual_x * 0.26 - dfarm_l * 0.050 + 4.0 * DEG) * loose, -16.0 * DEG, 20.0 * DEG)
+    let wh_r_flex = clamp((uar_x * 0.26 - dfarm_r * 0.050 + 4.0 * DEG) * loose, -16.0 * DEG, 20.0 * DEG)
+    let wh_l_rad = clamp((-dfarm_l * 0.072 - duarm_l * 0.036) * loose + wrist_impact - 3.0 * DEG, -18.0 * DEG, 15.0 * DEG)
+    let wh_r_rad = clamp((-dfarm_r * 0.072 - duarm_r * 0.036) * loose + wrist_impact - 3.0 * DEG, -18.0 * DEG, 15.0 * DEG)
     body.set_numbers(
         mut pose,
         spec.hand_l,
