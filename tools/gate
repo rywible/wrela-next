@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gate: what a change to the engine must hold before it is called done. Usage:
 
-    tools/gate [--quick] [--full] [--only layers,tests,audit,samples,kinds,still,tour,open,many,bodies,far,light,upscale,window] [--update]
+    tools/gate [--fast] [--quick] [--full] [--uncached-light] [--only layers,tests,audit,samples,kinds,still,tour,open,many,bodies,far,light,upscale,window] [--update]
 
 Runs each step on this machine and holds it to its marks in tools/gate.json. Every GPU run goes
 through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
@@ -74,8 +74,12 @@ through tools/gpu (the guard, the GPU's one lock, the timeout), one at a time.
 The frames are timed at the screen's size, 2560x1664 (`SHOWN`), the engine drawing 1280x832;
 the judges of samples, of flicker and of light draw 1280x832 at that size (`SCALE` 1).
 
+--fast runs the <=60 s M4 devloop: layers, engine unit tests, cached light check (lights),
+settled samples judge (SCENE 13 VIEW 1), and 256-creature Retina span (SCENE 11).
 --quick leaves the still scenes, the tour, the open world, the many, the bodies, the long view,
 the judge of light, and the upscale out and tests lib/engine alone. --only runs the steps named.
+--uncached-light forces step_light to re-trace the brute-force references instead of reusing
+hash-matched cached reference PNGs in ~/.wrela/light-ref/.
 --update writes what was measured as the marks of the steps that ran (after a change that is meant
 to move them: say why in the commit).
 
@@ -87,9 +91,11 @@ Exit status: 0 when every step holds; 1 when one does not; 2 for a usage error.
 """
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -102,6 +108,7 @@ sys.path.insert(0, TOOLS)
 from _scenes import build_scene as _build_scene, parse_spans, prefetch_builds as _prefetch_builds
 MARKS = os.path.join(TOOLS, "gate.json")
 SCRATCH = os.path.join(os.path.expanduser("~"), ".wrela", "gate")
+LIGHT_REF_CACHE = os.path.join(os.path.expanduser("~"), ".wrela", "light-ref")
 
 # (The steps a run takes only where named: `window` opens a window, which the owner says yes to
 # each time, AGENTS.md rule 2.)
@@ -219,15 +226,23 @@ def step_layers(res, opts):
              "" if p.returncode == 0 else p.stdout.strip().splitlines()[-1][:120])
 
 
-def step_tests(res, opts):
-    for pkg in (["lib/engine"] if opts["quick"] else ["lib/engine", "lib/kit", "game/world"]):
+def step_tests(res, opts, pkgs=None):
+    if pkgs is None:
+        pkgs = ["lib/engine"] if opts["quick"] else ["lib/engine", "lib/kit", "game/world"]
+    # Ensure `wrela` binary is built once before running package tests concurrently (no parallel cargo).
+    run([os.path.join(TOOLS, "built"), "wrela"])
+
+    def run_pkg(pkg):
         p = run([os.path.join(TOOLS, "wrela"), "test", os.path.join(ROOT, pkg)])
         m = re.findall(r"(\d+) passed, (\d+) failed", p.stdout)
         passed, failed = (int(m[-1][0]), int(m[-1][1])) if m else (0, 1)
         ok = p.returncode == 0 and failed == 0 and passed > 0
         bad = [l for l in p.stdout.splitlines() if l.startswith("FAILED") or l.startswith("error")]
-        res.must(f"tests {pkg}", "all pass", f"{passed} passed, {failed} failed", ok,
-                 "" if ok else (bad[0] if bad else "the tests didn't run")[:120])
+        return pkg, passed, failed, ok, "" if ok else (bad[0] if bad else "the tests didn't run")[:120]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(pkgs)) as pool:
+        for pkg, passed, failed, ok, note in pool.map(run_pkg, pkgs):
+            res.must(f"tests {pkg}", "all pass", f"{passed} passed, {failed} failed", ok, note)
 
 
 def step_audit(res, opts):
@@ -299,14 +314,38 @@ def judged(text):
     return out if len(out) == 6 else None
 
 
-def step_samples(res, opts):
+def judged_batches(text, kind):
+    """Parses multiple `baked judge:` blocks tagged by `batch: done <kind> <id>` in one run."""
+    blocks = {}
+    buf = []
+    pat = re.compile(rf"batch: done {kind} (\d+)")
+    for line in text.splitlines():
+        m = pat.search(line)
+        if m:
+            j = judged("\n".join(buf))
+            if j is not None:
+                blocks[int(m.group(1))] = j
+            buf = []
+        else:
+            buf.append(line)
+    return blocks
+
+
+def loaded_frames(text):
+    m = re.search(r"store: loaded in [\d.]+ ms and (\d+) frames", text)
+    return int(m.group(1)) if m else 0
+
+
+def run_samples_built(res, out, ok, note, timed_passes=True):
     say("the judge of samples against the field")
-    out = os.path.join(SCRATCH, "samples")
-    ok, note = build(out, {"SCENE": 13, "VIEW": 1, "JUDGE": "true", "SCALE": 1})
     if not ok:
         res.must("samples: the build", "builds", "fails", False, note[:120])
         return
-    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SIZE, "--frames", str(JUDGE_FRAMES)])
+    cmd = [os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SIZE,
+           "--frames", str(JUDGE_FRAMES + 40), "--until", "judge: done"]
+    if timed_passes:
+        cmd += ["--timestamps", "--serial"]
+    p = run(cmd)
     j = judged(p.stdout)
     if p.returncode != 0 or j is None:
         res.must("samples: the judge", "runs", "fails", False, "no judge's lines in the run")
@@ -316,18 +355,30 @@ def step_samples(res, opts):
     res.hold("samples/hits", "samples: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
     res.hold("samples/facing", "samples: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
     res.hold("samples/colours", "samples: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
-    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SIZE, "--frames", str(PASSES_FRAME + 2),
-             "--timestamps", "--serial"])
-    passes = {}
+    if not timed_passes:
+        return
+    ms = re.search(r"judge: settled at (\d+)", p.stdout)
+    first_f = (loaded_frames(p.stdout) + int(ms.group(1))) if ms else PASSES_FRAME
+    per_frame = {}
     for f, label, us in re.findall(r"^frame\s+(\d+)\s+(\S+)\s+([\d.]+) us", p.stdout, re.M):
-        if int(f) == PASSES_FRAME:
-            passes[label] = passes.get(label, 0.0) + float(us) / 1000.0
-    if not passes:
+        fi = int(f)
+        if first_f <= fi <= first_f + 2:
+            d = per_frame.setdefault(fi, {})
+            d[label] = d.get(label, 0.0) + float(us) / 1000.0
+    if not per_frame:
         res.must("samples: the passes", "timed", "none", False)
         return
-    res.hold("samples/passes", "samples: the passes alone, summed", round(sum(passes.values()), 2), share=TIME_ROOM, unit=" ms")
+    totals = [sum(d.values()) for d in per_frame.values()]
+    res.hold("samples/passes", "samples: the passes alone, summed", round(statistics.median(totals), 2), share=TIME_ROOM, unit=" ms")
     for label in ("store_boxes", "store_sun", "march_light"):
-        res.hold(f"samples/{label}", f"samples: {label}", round(passes.get(label, 0.0), 2), share=TIME_ROOM, room=0.1, unit=" ms")
+        vals = [d.get(label, 0.0) for d in per_frame.values()]
+        res.hold(f"samples/{label}", f"samples: {label}", round(statistics.median(vals), 2), share=TIME_ROOM, room=0.1, unit=" ms")
+
+
+def step_samples(res, opts):
+    out = os.path.join(SCRATCH, "samples")
+    ok, note = build(out, {"SCENE": 13, "VIEW": 1, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_AT": JUDGE_FRAMES, "SCALE": 1})
+    run_samples_built(res, out, ok, note)
 
 
 KIND = re.compile(r"store: kind (\d+), thing (\d+): its box")
@@ -363,66 +414,112 @@ def step_kinds(res, opts):
     res.must("kinds: each has its mass", "all", ", ".join(f"{weighs.get(k, 0.0):.4g} kg" for k in sorted(kinds)), heavy and len(kinds) > 0)
 
 
+def record_judge(res, prefix, what, j):
+    res.must(f"{what}: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
+    res.must(f"{what}: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
+    res.hold(f"{prefix}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
+    res.hold(f"{prefix}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
+    res.hold(f"{prefix}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
+
+
 def step_still(res, opts):
+    # Batch SCENE 13 views (0,1,2) and (6,7) into 2 warm-store builds instead of 5 separate builds,
+    # and settle-trigger every scene instead of blindly burning STILL_AT=800 frames.
     jobs = [
-        ((scene, view), os.path.join(SCRATCH, f"still_{scene}_{view}"),
-         {"SCENE": scene, "VIEW": view, "JUDGE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1})
-        for scene, view in STILL
+        (("single", 1, 0), os.path.join(SCRATCH, "still_1_0"),
+         {"SCENE": 1, "VIEW": 0, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1}),
+        (("single", 4, 0), os.path.join(SCRATCH, "still_4_0"),
+         {"SCENE": 4, "VIEW": 0, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1}),
+        (("single", 12, 0), os.path.join(SCRATCH, "still_12_0"),
+         {"SCENE": 12, "VIEW": 0, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_MIN": 96, "JUDGE_AT": STILL_AT, "SCALE": 1}),
+        (("single", 12, 1), os.path.join(SCRATCH, "still_12_1"),
+         {"SCENE": 12, "VIEW": 1, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_MIN": 96, "JUDGE_AT": STILL_AT, "SCALE": 1}),
+        (("batch", 13, [0, 1, 2]), os.path.join(SCRATCH, "still_13_012"),
+         {"SCENE": 13, "VIEW": 0, "JUDGE": "true", "BATCH": "true", "JUDGE_AT": 400, "SCALE": 1}),
+        (("batch", 13, [6, 7]), os.path.join(SCRATCH, "still_13_67"),
+         {"SCENE": 13, "VIEW": 6, "JUDGE": "true", "BATCH": "true", "JUDGE_AT": 240, "SCALE": 1}),
+        (("single", 14, 0), os.path.join(SCRATCH, "still_14_0"),
+         {"SCENE": 14, "VIEW": 0, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1}),
+        (("single", 19, 0), os.path.join(SCRATCH, "still_19_0"),
+         {"SCENE": 19, "VIEW": 0, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1}),
     ]
-    for (scene, view), out, ok, note in prefetch_builds(jobs):
-        say(f"the judge of SCENE {scene} VIEW {view}")
-        what = f"still {scene}/{view}"
-        if not ok:
-            res.must(f"{what}: the build", "builds", "fails", False, note[:120])
-            continue
-        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(STILL_AT + 40)])
-        j = judged(p.stdout)
-        if p.returncode != 0 or j is None:
-            res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
-            continue
-        res.must(f"{what}: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
-        res.must(f"{what}: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
-        res.hold(f"still/{scene}_{view}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
-        res.hold(f"still/{scene}_{view}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
-        res.hold(f"still/{scene}_{view}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
+    for item, out, ok, note in prefetch_builds(jobs):
+        mode = item[0]
+        if mode == "batch":
+            _, scene, views = item
+            say(f"the judge of SCENE {scene} VIEWs {','.join(str(v) for v in views)} (batched)")
+            if not ok:
+                for view in views:
+                    res.must(f"still {scene}/{view}: the build", "builds", "fails", False, note[:120])
+                continue
+            p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE,
+                     "--frames", str(len(views) * 450), "--until", "batch: all done"])
+            got = judged_batches(p.stdout, "view")
+            for view in views:
+                what = f"still {scene}/{view}"
+                j = got.get(view)
+                if p.returncode != 0 or j is None:
+                    res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
+                else:
+                    record_judge(res, f"still/{scene}_{view}", what, j)
+        else:
+            _, scene, view = item
+            say(f"the judge of SCENE {scene} VIEW {view}")
+            what = f"still {scene}/{view}"
+            if not ok:
+                res.must(f"{what}: the build", "builds", "fails", False, note[:120])
+                continue
+            p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE,
+                     "--frames", str(STILL_AT + 40), "--until", "judge: done"])
+            j = judged(p.stdout)
+            if p.returncode != 0 or j is None:
+                res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
+                continue
+            record_judge(res, f"still/{scene}_{view}", what, j)
 
 
 STORE = re.compile(r"store: frame (\d+): seen (\d+); levels late \(0 to \d+\):((?: \d+)+); asked (\d+), taken (\d+), refused (\d+)")
 
 
+def settled_spans(text, count=30):
+    spans = parse_spans(text)
+    m = re.search(r"span: begin (\d+)", text)
+    if not m:
+        return []
+    first = loaded_frames(text) + int(m.group(1))
+    return [spans[f] for f in range(first, first + count) if f in spans]
+
+
 def step_bodies(res, opts):
-    pose_jobs = [
-        (view, os.path.join(SCRATCH, f"body_{view}"),
-         {"SCENE": 18, "VIEW": view, "JUDGE": "true", "JUDGE_AT": BODY_AT, "SCALE": 1})
-        for view in range(BODY_POSES)
-    ]
-    for view, out, ok, note in prefetch_builds(pose_jobs):
-        say(f"the judge of the body, pose {view}")
-        what = f"bodies: pose {view}"
-        if not ok:
-            res.must(f"{what}: the build", "builds", "fails", False, note[:120])
-            continue
-        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "900", out, "--size", SIZE, "--frames", str(BODY_AT + 40)])
-        j = judged(p.stdout)
-        if p.returncode != 0 or j is None:
-            res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
-            continue
-        res.must(f"{what}: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
-        res.must(f"{what}: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
-        res.hold(f"bodies/{view}/hits", f"{what}: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
-        res.hold(f"bodies/{view}/facing", f"{what}: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
-        res.hold(f"bodies/{view}/colours", f"{what}: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
-    for scene, name in ((0, "one creature"), (11, "256 creatures")):
+    say("the judge of the body, poses 0..4 (batched)")
+    out_poses = os.path.join(SCRATCH, "body_batch")
+    ok, note = build(out_poses, {"SCENE": 18, "JUDGE": "true", "BATCH": "true", "JUDGE_AT": BODY_AT, "SCALE": 1})
+    if not ok:
+        for view in range(BODY_POSES):
+            res.must(f"bodies: pose {view}: the build", "builds", "fails", False, note[:120])
+    else:
+        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "900", out_poses, "--size", SIZE,
+                 "--frames", str(BODY_POSES * (BODY_AT + 40)), "--until", "batch: all done"])
+        got = judged_batches(p.stdout, "pose")
+        for view in range(BODY_POSES):
+            what = f"bodies: pose {view}"
+            j = got.get(view)
+            if p.returncode != 0 or j is None:
+                res.must(f"{what}: the judge", "runs", "fails", False, "no judge's lines in the run")
+            else:
+                record_judge(res, f"bodies/{view}", what, j)
+    span_scenes = ((11, "256 creatures"),) if opts["fast"] else ((0, "one creature"), (11, "256 creatures"))
+    for scene, name in span_scenes:
         say(f"the span of SCENE {scene}")
         what = f"bodies: {name}"
         out = os.path.join(SCRATCH, f"bodies_{scene}")
-        ok, note = build(out, {"SCENE": scene})
+        ok, note = build(out, {"SCENE": scene, "SPAN_RUN": 30})
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
             continue
-        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(MANY_FRAMES), "--timestamps"])
-        spans = parse_spans(p.stdout)
-        timed = [spans[f] for f in range(MANY_TIMED[0], MANY_TIMED[1] + 1) if f in spans]
+        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN,
+                 "--frames", str(MANY_FRAMES), "--timestamps", "--until", "span: done"])
+        timed = settled_spans(p.stdout, 30)
         if p.returncode != 0 or not timed:
             res.must(f"{what}: the run", "runs", "fails", False)
             continue
@@ -481,25 +578,104 @@ def step_far(res, opts):
 LIGHT_SAID = re.compile(r"light judge: [^:]*: (\d+) pixels: the engine against the reference over 8/255 apart ([\d.e-]+)%, mean ([\d.e-]+)/255; the reference's halves over 8/255 apart ([\d.e-]+)%")
 
 
+LIGHT_REF_INPUTS = [
+    "lib/engine/reference",
+    "lib/engine/matter",
+    "lib/engine/picture",
+    "lib/std",
+    "lib/kit",
+    "game/look",
+    "game/world",
+    "game/scenes/main.wrela",
+]
+
+
+def light_ref_source_hash():
+    """SHA-256 over all files the brute-force reference depends on (excludes `lib/engine/march`
+    and `lib/engine/judge`, so renderer/shader edits hit the cached reference PNGs)."""
+    h = hashlib.sha256()
+    paths = []
+    for rel in LIGHT_REF_INPUTS:
+        full = os.path.join(ROOT, rel)
+        if os.path.isfile(full):
+            paths.append((rel, full))
+        elif os.path.isdir(full):
+            for dp, dns, fns in os.walk(full):
+                dns.sort()
+                for fn in sorted(fns):
+                    if fn.endswith(".wrela"):
+                        p = os.path.join(dp, fn)
+                        paths.append((os.path.relpath(p, ROOT), p))
+    for rel, full in sorted(paths):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        with open(full, "rb") as f:
+            h.update(f.read())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def png_over8(eng_png, ref_png):
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(Image.open(eng_png).convert("RGB"), dtype=np.int16)
+    b = np.asarray(Image.open(ref_png).convert("RGB"), dtype=np.int16)
+    if a.shape != b.shape:
+        return None
+    d = np.abs(a - b).max(axis=2)
+    return float((d > 8).mean() * 100.0)
+
+
 def step_light(res, opts):
-    jobs = [
-        ((name, scene, view, light, looks, frames, size), os.path.join(SCRATCH, f"light_{name}"),
-         {"SCENE": scene, "VIEW": view, "LIGHT_JUDGE": "true", "LIGHT": light, "LIGHT_LOOKS": looks, "SCALE": 1})
-        for name, scene, view, light, looks, frames, size in LIGHTS
-    ]
-    for (name, scene, view, light, looks, frames, size), out, ok, note in prefetch_builds(jobs):
-        say(f"the judge of light: {name}")
+    os.makedirs(LIGHT_REF_CACHE, exist_ok=True)
+    src_hash = light_ref_source_hash()
+    selected = [l for l in LIGHTS if not opts["fast"] or l[0] in ("lights", "candle")]
+    jobs = []
+    for name, scene, view, light, looks, frames, size in selected:
+        key_hash = hashlib.sha256(f"{src_hash}:{name}:{scene}:{view}:{light}:{looks}:{size}".encode()).hexdigest()[:16]
+        ref_png = os.path.join(LIGHT_REF_CACHE, f"{name}_{key_hash}.png")
+        ref_meta = os.path.join(LIGHT_REF_CACHE, f"{name}_{key_hash}.json")
+        cached = (not opts["uncached_light"]) and os.path.isfile(ref_png) and os.path.isfile(ref_meta)
+        if cached:
+            settings = {"SCENE": scene, "VIEW": view, "LIGHT_FAST": "true", "LIGHT": light, "SCALE": 1}
+            out = os.path.join(SCRATCH, f"light_fast_{name}")
+        else:
+            settings = {"SCENE": scene, "VIEW": view, "LIGHT_JUDGE": "true", "LIGHT": light, "LIGHT_LOOKS": looks, "SCALE": 1}
+            out = os.path.join(SCRATCH, f"light_{name}")
+        jobs.append(((name, scene, view, light, looks, frames, size, cached, ref_png, ref_meta), out, settings))
+    for (name, scene, view, light, looks, frames, size, cached, ref_png, ref_meta), out, ok, note in prefetch_builds(jobs):
+        say(f"the judge of light: {name}" + (" (cached ref)" if cached else " (tracing ref)"))
         what = f"light: {name}"
         if not ok:
             res.must(f"{what}: the build", "builds", "fails", False, note[:120])
             continue
-        png = os.path.join(SCRATCH, f"light_{name}.png")
-        p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1800", out, "--size", size, "--frames", str(frames), "--until", "light judge:", "--png", png])
-        m = LIGHT_SAID.search(p.stdout)
-        if p.returncode != 0 or m is None:
-            res.must(f"{what}: the judge", "runs", "fails", False, "no judge's line in the run")
-            continue
-        res.hold(f"light/{name}", f"{what}: over 8/255 apart (the reference's own {float(m.group(4)):.2f}%)", round(float(m.group(2)), 2), room=SHARE_ROOM, unit="%")
+        if cached:
+            eng_png = os.path.join(SCRATCH, f"light_eng_{name}.png")
+            p = run([os.path.join(TOOLS, "gpu"), "--timeout", "600", out, "--size", size,
+                     "--frames", "300", "--until", "light fast: ready", "--png", eng_png])
+            if p.returncode != 0 or not os.path.isfile(eng_png):
+                res.must(f"{what}: the judge", "runs", "fails", False, "fast light capture failed")
+                continue
+            over8 = png_over8(eng_png, ref_png)
+            with open(ref_meta) as f:
+                floor = float(json.load(f)["floor"])
+            if over8 is None:
+                res.must(f"{what}: the judge", "runs", "fails", False, "cached reference size mismatch")
+                continue
+            res.hold(f"light/{name}", f"{what}: over 8/255 apart (cached ref {floor:.2f}%)", round(over8, 2), room=SHARE_ROOM, unit="%")
+        else:
+            png = os.path.join(SCRATCH, f"light_{name}.png")
+            p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1800", out, "--size", size, "--frames", str(frames), "--until", "light judge:", "--png", png])
+            m = LIGHT_SAID.search(p.stdout)
+            if p.returncode != 0 or m is None:
+                res.must(f"{what}: the judge", "runs", "fails", False, "no judge's line in the run")
+                continue
+            floor = float(m.group(4))
+            if os.path.isfile(png):
+                shutil.copyfile(png, ref_png)
+                with open(ref_meta, "w") as f:
+                    json.dump({"floor": floor}, f)
+            res.hold(f"light/{name}", f"{what}: over 8/255 apart (the reference's own {floor:.2f}%)", round(float(m.group(2)), 2), room=SHARE_ROOM, unit="%")
 
 
 UPSCALES = [("still", 1, ["--frames", "64", "--from", "500"]), ("running", 4, ["--frames", "32", "--from", "300", "--moving"]),
@@ -543,13 +719,13 @@ def step_window(res, opts):
 def step_many(res, opts):
     say("the many")
     out = os.path.join(SCRATCH, "many")
-    ok, note = build(out, {"SCENE": 17})
+    ok, note = build(out, {"SCENE": 17, "SPAN_RUN": 30})
     if not ok:
         res.must("many: the build", "builds", "fails", False, note[:120])
         return
-    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN, "--frames", str(MANY_FRAMES), "--timestamps"])
-    spans = {int(a): float(b) for a, b in re.findall(r"^frame\s+(\d+)\s+span ([\d.]+) ms", p.stdout, re.M)}
-    timed = [spans[f] for f in range(MANY_TIMED[0], MANY_TIMED[1] + 1) if f in spans]
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SHOWN,
+             "--frames", str(MANY_FRAMES), "--timestamps", "--until", "span: done"])
+    timed = settled_spans(p.stdout, 30)
     if p.returncode != 0 or not timed:
         res.must("many: the run", "runs", "fails", False)
         return
@@ -677,35 +853,131 @@ def step_open(res, opts):
         res.hold("open/span", "open: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
     say("the judge of the open world")
     out = os.path.join(SCRATCH, "open_judge")
-    ok, note = build(out, {"SCENE": 20, "VIEW": 1, "JUDGE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1})
+    ok, note = build(out, {"SCENE": 20, "VIEW": 1, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_AT": STILL_AT, "SCALE": 1})
     if not ok:
         res.must("open: the judge's build", "builds", "fails", False, note[:120])
         return
-    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE, "--frames", str(STILL_AT + 40)])
+    p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", out, "--size", SIZE,
+             "--frames", str(STILL_AT + 40), "--until", "judge: done"])
     j = judged(p.stdout)
     if p.returncode != 0 or j is None:
         res.must("open: the judge", "runs", "fails", False, "no judge's lines in the run")
         return
-    res.must("open: holes, extras", "0, 0", f"{j['holes']}, {j['extras']}", j["holes"] == 0 and j["extras"] == 0)
-    res.must("open: not a number (samples, field)", "0, 0", f"{j['bad'][0]}, {j['bad'][1]}", j["bad"] == (0, 0))
-    res.hold("open/hits", "open: hits over half a pixel off", round(j["hits"], 2), room=SHARE_ROOM, unit="%")
-    res.hold("open/facing", "open: facing off, mean", round(j["facing"], 2), room=TURN_ROOM, unit=" deg")
-    res.hold("open/colours", "open: colours over 8/255 apart", round(j["colours"], 2), room=SHARE_ROOM, unit="%")
+    record_judge(res, "open", "open", j)
+
+
+def run_fast_devloop(res, opts, times):
+    """<=60 s M4 devloop: overlaps CPU scene builds with tests and untimed GPU judge passes while
+    keeping the timed SCENE 11 GPU run completely isolated from background CPU builds."""
+    os.makedirs(LIGHT_REF_CACHE, exist_ok=True)
+    src_hash = light_ref_source_hash()
+    # Pick `lights` (SCENE 19 VIEW 2: dynamic emissive + probes + shadows) for the 60s devloop.
+    lname, lscene, lview, llight, llooks, lframes, lsize = LIGHTS[2]
+    lkey = hashlib.sha256(f"{src_hash}:{lname}:{lscene}:{lview}:{llight}:{llooks}:{lsize}".encode()).hexdigest()[:16]
+    lref_png = os.path.join(LIGHT_REF_CACHE, f"{lname}_{lkey}.png")
+    lref_meta = os.path.join(LIGHT_REF_CACHE, f"{lname}_{lkey}.json")
+    lcached = (not opts["uncached_light"]) and os.path.isfile(lref_png) and os.path.isfile(lref_meta)
+    lsettings = (
+        {"SCENE": lscene, "VIEW": lview, "LIGHT_FAST": "true", "LIGHT": llight, "SCALE": 1}
+        if lcached
+        else {"SCENE": lscene, "VIEW": lview, "LIGHT_JUDGE": "true", "LIGHT": llight, "LIGHT_LOOKS": llooks, "SCALE": 1}
+    )
+    lout = os.path.join(SCRATCH, f"light_fast_{lname}" if lcached else f"light_{lname}")
+
+    samples_out = os.path.join(SCRATCH, "samples")
+    samples_cfg = {"SCENE": 13, "VIEW": 1, "JUDGE": "true", "JUDGE_SETTLE": "true", "JUDGE_AT": JUDGE_FRAMES, "SCALE": 1}
+    s11_out = os.path.join(SCRATCH, "bodies_11")
+    s11_cfg = {"SCENE": 11, "SPAN_RUN": 30}
+
+    t0 = time.time()
+    step_layers(res, opts)
+    times["layers"] = time.time() - t0
+
+    # Ensure `wrela` CLI is built once. Use `max_workers=1` for scene builds because `wrela build`
+    # already parallelizes lowering across M4's P-cores; overlapping 1 build at a time with each
+    # untimed GPU step minimizes time-to-first-GPU-frame and avoids P-core thrashing.
+    run([os.path.join(TOOLS, "built"), "wrela"])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        t_tests = time.time()
+        f_light = pool.submit(build, lout, lsettings)
+        step_tests(res, opts, pkgs=["lib/engine"])
+        times["tests"] = time.time() - t_tests
+
+        t_light = time.time()
+        ok_l, note_l = f_light.result()
+        f_samples = pool.submit(build, samples_out, samples_cfg)
+        say(f"the judge of light: {lname}" + (" (cached ref)" if lcached else " (tracing ref)"))
+        what = f"light: {lname}"
+        if not ok_l:
+            res.must(f"{what}: the build", "builds", "fails", False, note_l[:120])
+        elif lcached:
+            eng_png = os.path.join(SCRATCH, f"light_eng_{lname}.png")
+            p = run([os.path.join(TOOLS, "gpu"), "--timeout", "600", lout, "--size", lsize,
+                     "--frames", "300", "--until", "light fast: ready", "--png", eng_png])
+            if p.returncode != 0 or not os.path.isfile(eng_png):
+                res.must(f"{what}: the judge", "runs", "fails", False, "fast light capture failed")
+            else:
+                over8 = png_over8(eng_png, lref_png)
+                with open(lref_meta) as f:
+                    floor = float(json.load(f)["floor"])
+                res.hold(f"light/{lname}", f"{what}: over 8/255 apart (cached ref {floor:.2f}%)", round(over8, 2), room=SHARE_ROOM, unit="%")
+        else:
+            png = os.path.join(SCRATCH, f"light_{lname}.png")
+            p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1800", lout, "--size", lsize,
+                     "--frames", str(lframes), "--until", "light judge:", "--png", png])
+            m = LIGHT_SAID.search(p.stdout)
+            if p.returncode != 0 or m is None:
+                res.must(f"{what}: the judge", "runs", "fails", False, "no judge's line in the run")
+            else:
+                floor = float(m.group(4))
+                if os.path.isfile(png):
+                    shutil.copyfile(png, lref_png)
+                    with open(lref_meta, "w") as f:
+                        json.dump({"floor": floor}, f)
+                res.hold(f"light/{lname}", f"{what}: over 8/255 apart (the reference's own {floor:.2f}%)", round(float(m.group(2)), 2), room=SHARE_ROOM, unit="%")
+        times["light"] = time.time() - t_light
+
+        t_samples = time.time()
+        ok_s, note_s = f_samples.result()
+        f_s11 = pool.submit(build, s11_out, s11_cfg)
+        run_samples_built(res, samples_out, ok_s, note_s, timed_passes=False)
+        times["samples"] = time.time() - t_samples
+
+        # Wait for SCENE 11 build to finish BEFORE timing SCENE 11 so its GPU run has zero CPU contention.
+        t_s11 = time.time()
+        ok_11, note_11 = f_s11.result()
+        say("the span of SCENE 11")
+        if not ok_11:
+            res.must("bodies: 256 creatures: the build", "builds", "fails", False, note_11[:120])
+        else:
+            p = run([os.path.join(TOOLS, "gpu"), "--timeout", "1200", s11_out, "--size", SHOWN,
+                     "--frames", str(MANY_FRAMES), "--timestamps", "--until", "span: done"])
+            timed = settled_spans(p.stdout, 30)
+            if p.returncode != 0 or not timed:
+                res.must("bodies: 256 creatures: the run", "runs", "fails", False)
+            else:
+                res.hold("bodies/11/span", "bodies: 256 creatures: the frame's span, median", round(statistics.median(timed), 2), share=TIME_ROOM, unit=" ms")
+                res.must("bodies: 256 creatures: holds a frame", "33.3 ms at the most", f"{statistics.median(timed):.2f} ms", statistics.median(timed) <= 33.3)
+        times["bodies"] = time.time() - t_s11
 
 
 def main():
     argv = sys.argv[1:]
-    opts = {"quick": False, "full": False, "update": False, "only": None}
+    opts = {"fast": False, "quick": False, "full": False, "uncached_light": False, "update": False, "only": None}
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("-h", "--help"):
             print(__doc__.strip())
             return 0
-        if a == "--quick":
+        if a == "--fast":
+            opts["fast"] = True
+        elif a == "--quick":
             opts["quick"] = True
         elif a == "--full":
             opts["full"] = True
+        elif a == "--uncached-light":
+            opts["uncached_light"] = True
         elif a == "--update":
             opts["update"] = True
         elif a == "--only" and i + 1 < len(argv):
@@ -715,7 +987,12 @@ def main():
             print(f"gate: unknown argument `{a}`", file=sys.stderr)
             return 2
         i += 1
-    steps = opts["only"] or [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "open", "many", "bodies", "far", "light", "upscale"))]
+    if opts["only"]:
+        steps = opts["only"]
+    elif opts["fast"]:
+        steps = ["layers", "tests", "samples", "bodies", "light"]
+    else:
+        steps = [s for s in STEPS if not (opts["quick"] and s in ("still", "tour", "open", "many", "bodies", "far", "light", "upscale"))]
     for s in steps:
         if s not in STEPS + NAMED:
             print(f"gate: no step `{s}` (the steps: {', '.join(STEPS + NAMED)})", file=sys.stderr)
@@ -730,11 +1007,14 @@ def main():
     times = {}
     todo = {"layers": step_layers, "tests": step_tests, "audit": step_audit, "samples": step_samples,
             "kinds": step_kinds, "still": step_still, "tour": step_tour, "open": step_open, "many": step_many, "bodies": step_bodies, "far": step_far, "light": step_light, "upscale": step_upscale, "window": step_window}
-    for s in STEPS + NAMED:
-        if s in steps:
-            t0 = time.time()
-            todo[s](res, opts)
-            times[s] = time.time() - t0
+    if opts["fast"] and not opts["only"]:
+        run_fast_devloop(res, opts, times)
+    else:
+        for s in STEPS + NAMED:
+            if s in steps:
+                t0 = time.time()
+                todo[s](res, opts)
+                times[s] = time.time() - t0
     print("gate:")
     for what, mark, now, ok, note in res.rows:
         print(f"  {'ok  ' if ok else 'FAIL'} {what:<42} {mark:>22} -> {now:<22} {note}")

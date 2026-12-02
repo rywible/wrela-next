@@ -35,6 +35,7 @@ use picture::look::Look
 use std::collections::Vec
 use std::field::Field
 use std::hash::{Hasher, StateHash, canonical_bits}
+use std::io::print
 
 /// The store's atlas in bricks (across, up and deep), the bricks a frame bakes at the most, and
 /// the levels added to what a pixel asks (0: a voxel a pixel to two). A voxel of a pixel holds
@@ -60,6 +61,11 @@ pub struct Sight {
     made: bool,
     drawn: u32,
     marked: bool,
+    /// Latched settle-triggered judge target frame (`0xFFFFFFFF` until settled), whether the last
+    /// judge report has been printed, and whether `light_capture` has emitted its ready marker.
+    judge_at: u32,
+    judge_printed: bool,
+    light_fast_done: bool,
     /// The judge of light (`light_judged`): the reference and its pictures (all its looks, and
     /// each half's), the judge, and whether it has judged.
     reference: Reference,
@@ -83,7 +89,7 @@ pub struct Sight {
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new() }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new() }
 }
 
 impl Sight {
@@ -288,8 +294,95 @@ impl Sight {
         if self.drawn == at {
             self.judge_now(world, sky, eye, v)
         }
-        self.judge.said_judged()
+        if self.judge.said_judged() {
+            self.judge_printed = true
+            print("judge: done")
+        }
         self.drawn += 1
+        true
+    }
+
+    /// As `judged`, but triggers automatically as soon as `self.drawn >= min_at` and the store has
+    /// settled (or at `max_at` at the latest), avoiding hundreds of idle warm-up frames. Prints
+    /// `judge: settled at <drawn>` on the last clean store frame before `truth` runs, and
+    /// `judge: done` once the report is printed.
+    pub fn judged_settled<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, min_at: u32, max_at: u32) -> bool {
+        if !self.found(world, eye, width, height) {
+            return false
+        }
+        let v = self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, self.bias, self.march.drawn.place, self.drawn)
+        self.store.said()
+        if self.judge_at == 0xFFFFFFFF && ((self.drawn >= min_at && self.store.settled()) || self.drawn >= max_at) {
+            // `sun_begun` decrements `sun_stale` to 0 at the end of the last refresh frame, so
+            // `drawn + 1 ..= drawn + 3` are three guaranteed `fresh == 0` steady-state frames for
+            // median `--serial` pass timings; then `truth` runs on `drawn + 4` (single-frame
+            // stateless field march) and `judge_now` compares the two on that frame.
+            self.judge_at = self.drawn + 4
+            print(f"judge: settled at {self.drawn + 1}")
+        }
+        let at = self.judge_at
+        if at != 0xFFFFFFFF && self.drawn == at {
+            self.truth.draw(world, sky, look, eye, width, height)
+            self.judge_now(world, sky, eye, v)
+        }
+        if self.judge.said_judged() {
+            self.judge_printed = true
+            print("judge: done")
+        }
+        self.drawn += 1
+        true
+    }
+
+    /// Whether the most recent `judged` / `judged_settled` call has printed its report.
+    pub fn judge_finished(self) -> bool {
+        self.judge_printed
+    }
+
+    /// Resets judge state and the store's settled streak so another view/pose can be judged in the
+    /// same process while keeping the warm brick store resident.
+    pub fn reset_judge(mut self) {
+        self.judge_at = 0xFFFFFFFF
+        self.judge_printed = false
+        self.marked = false
+        self.store.reset_settled()
+    }
+
+    /// Whether the store's bricks have settled for the current view.
+    pub fn store_settled(self) -> bool {
+        self.store.settled()
+    }
+
+    /// Fast engine-only lighting capture for comparing against a cached brute-force reference PNG:
+    /// draws until `self.drawn >= at` and the store has settled (capped at `at + 120`), then prints
+    /// `light fast: ready`.
+    pub fn light_capture<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32, at: u32, light: u32) -> bool {
+        if !self.found(world, eye, width, height) {
+            return false
+        }
+        self.march.unprobed(light == SIMPLE)
+        let v = self.from_store(world, sky, look, eye, width, height)
+        self.store.tend(world, v, self.bias, self.march.drawn.place, self.drawn)
+        self.store.said()
+        if !self.light_fast_done && self.drawn >= at && (self.store.settled() || self.drawn >= at + 120) {
+            self.light_fast_done = true
+            print("light fast: ready")
+        }
+        self.drawn += 1
+        true
+    }
+
+    /// As `light_capture`, for a still world beside a moving light/thing (e.g., candle flame).
+    pub fn light_capture_beside<W: World + Copy, M: World + Copy, S: Sky, L: Look>(mut self, still: W, moving: M, sky: S, look: L, eye: Eye, width: u32, height: u32, at: u32, light: u32) -> bool {
+        self.march.unprobed(light == SIMPLE)
+        let frame = self.drawn
+        if !self.draw_beside(still, moving, NoMedium {}, NoSwarm {}, sky, look, eye, width, height) {
+            return false
+        }
+        if !self.light_fast_done && frame >= at && (self.store.settled() || frame >= at + 120) {
+            self.light_fast_done = true
+            print("light fast: ready")
+        }
         true
     }
 
@@ -392,7 +485,7 @@ impl Sight {
             }
         }
         self.flicker.said()
-        self.judge.said_judged()
+        let _ = self.judge.said_judged()
         self.drawn += 1
         true
     }

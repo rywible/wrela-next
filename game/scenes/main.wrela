@@ -101,6 +101,21 @@ pub const VIEW: u32 = 0
 /// eye's bricks and the bricks the sun's rays ask for).
 pub const JUDGE: bool = false
 pub const JUDGE_AT: u32 = 283
+/// When true with `JUDGE`, fires the judge automatically once `JUDGE_MIN` frames are drawn and
+/// the store's bricks have settled (capped at `JUDGE_AT`), avoiding idle warm-up frames.
+pub const JUDGE_SETTLE: bool = false
+pub const JUDGE_MIN: u32 = 8
+/// Batched multi-view/pose judge mode (`SCENE 13` views 0..2 or 6..7; `SCENE 18` poses 0..4)
+/// running in one binary and one warm brick store.
+pub const BATCH: bool = false
+/// Fast engine-only capture for cached-reference light checks (skips brute-force reference).
+pub const LIGHT_FAST: bool = false
+/// Settle-triggered span timing: when > 0, waits for the store to settle (between frames
+/// `SPAN_MIN` and `SPAN_MAX`), prints `span: begin`, runs `SPAN_RUN` timed frames, and prints
+/// `span: done`.
+pub const SPAN_RUN: u32 = 0
+pub const SPAN_MIN: u32 = 50
+pub const SPAN_MAX: u32 = 90
 /// The judge of flicker (`Sight::flickered`): from the `FLICKER_FROM`-th frame drawn to the
 /// `FLICKER_TO`-th, each frame drawn from the field too and how much each picture changes from
 /// frame to frame counted. SCENE 1 `VIEW` 1 walks its eye toward the stack for it.
@@ -242,6 +257,12 @@ pub struct Program {
     edits: WorldEdits,
     /// The parry (SCENE 16) as it goes on: its break worked out once, when it breaks.
     parry: world::parry::ParryLoop,
+    /// Multi-view/pose batch state (`BATCH = true`).
+    batch_idx: u32,
+    batch_min: u32,
+    /// Settle-triggered span timing state (`SPAN_RUN > 0`).
+    span_began: u32,
+    span_done: bool,
 }
 
 pub fn init() -> Program {
@@ -255,6 +276,10 @@ pub fn init() -> Program {
         auditing: auditing(),
         edits: world_edits(),
         parry: world::parry::parry_loop(),
+        batch_idx: 0,
+        batch_min: JUDGE_MIN,
+        span_began: 0xFFFFFFFF,
+        span_done: false,
     }
 }
 
@@ -387,12 +412,18 @@ fn rest_body() -> Creature {
 }
 
 /// A frame of a world drawn from the store: drawn, or with `JUDGE` held to its field
-/// (`Sight::judged`).
+/// (`Sight::judged` / `Sight::judged_settled`).
 fn still<W: engine::matter::world::World, S: engine::matter::sky::Sky, L: engine::picture::look::Look>(p: mut Program, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32) -> bool {
     if JUDGE {
-        p.sight.judged(world, sky, look, eye, width, height, JUDGE_AT)
+        if JUDGE_SETTLE || BATCH {
+            p.sight.judged_settled(world, sky, look, eye, width, height, p.batch_min, p.batch_min + JUDGE_AT)
+        } else {
+            p.sight.judged(world, sky, look, eye, width, height, JUDGE_AT)
+        }
     } else if FLICKER {
         p.sight.flickered(world, sky, look, eye, width, height, FLICKER_FROM, FLICKER_TO)
+    } else if LIGHT_FAST {
+        p.sight.light_capture(world, sky, look, eye, width, height, LIGHT_AT, LIGHT)
     } else if LIGHT_JUDGE {
         p.sight.light_judged(world, sky, look, eye, width, height, LIGHT_AT, LIGHT_LOOKS, LIGHT_RAYS, LIGHT_BOUNCES, LIGHT)
     } else {
@@ -626,8 +657,10 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                     .and(one(wick().translate(foot)))
                     .and(one(seat))
                     .and(one(ledge))
-                let lit = one(flame(foot + vec3(0.0, WICK_TOP, 0.0), if LIGHT_JUDGE { 0.0 } else { t }))
-                if LIGHT_JUDGE {
+                let lit = one(flame(foot + vec3(0.0, WICK_TOP, 0.0), if LIGHT_JUDGE || LIGHT_FAST { 0.0 } else { t }))
+                if LIGHT_FAST {
+                    drawn = p.sight.light_capture_beside(world, lit, night(MOON), photo(EXPOSURE * NIGHT_EXPOSURE), GOLD_EYE, width, height, LIGHT_AT, LIGHT)
+                } else if LIGHT_JUDGE {
                     drawn = p.sight.light_judged_beside(world, lit, night(MOON), photo(EXPOSURE * NIGHT_EXPOSURE), GOLD_EYE, width, height, LIGHT_AT, LIGHT_LOOKS, LIGHT_RAYS, LIGHT_BOUNCES, LIGHT)
                 } else {
                     drawn = p.sight.draw_beside(world, lit, NoMedium {}, NoSwarm {}, night(MOON), photo(EXPOSURE * NIGHT_EXPOSURE), GOLD_EYE, width, height)
@@ -641,28 +674,43 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                     .and(one(ledge))
                 drawn = still(mut p, world, study_sky, study_look, GOLD_EYE, width, height)
             }
-        } else if VIEW == 6 {
+        } else if VIEW == 6 || VIEW == 7 {
+            let active_v = if BATCH && VIEW == 6 { 6 + min(p.batch_idx, 1) } else { VIEW }
+            let moving_t = if active_v == 7 { t } else { 0.0 }
             let second = table()
-                .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), SECOND_TURN))
-                .translate(TABLE_AT + SECOND_AT)
+                .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), SECOND_TURN + SECOND_SPIN * moving_t))
+                .translate(TABLE_AT + SECOND_AT + SECOND_SWAY * vec3(sin(SECOND_PACE * moving_t), 0.0, cos(SECOND_PACE * moving_t) - 1.0))
             let world = one(room).and(one(desk)).and(one(book)).and(one(second))
             drawn = still(mut p, world, study_sky, study_look, SECOND_EYE, width, height)
-        } else if VIEW == 7 {
-            let second = table()
-                .rotate(Quat::axis_angle(vec3(0.0, 1.0, 0.0), SECOND_TURN + SECOND_SPIN * t))
-                .translate(TABLE_AT + SECOND_AT + SECOND_SWAY * vec3(sin(SECOND_PACE * t), 0.0, cos(SECOND_PACE * t) - 1.0))
-            let world = one(room).and(one(desk)).and(one(book)).and(one(second))
-            drawn = still(mut p, world, study_sky, study_look, SECOND_EYE, width, height)
+            if BATCH && VIEW == 6 && p.sight.judge_finished() {
+                print(f"batch: done view {active_v}")
+                p.sight.reset_judge()
+                p.batch_idx += 1
+                p.batch_min = p.frames + 24
+                if p.batch_idx >= 2 {
+                    print("batch: all done")
+                }
+            }
         } else {
             let world = one(room).and(one(desk)).and(one(book))
-            let eye = if VIEW == 1 { CARVING_EYE } else if VIEW == 2 { BOOK_EYE } else if VIEW == 3 {
+            let active_v = if BATCH && VIEW == 0 { min(p.batch_idx, 2) } else { VIEW }
+            let eye = if active_v == 1 { CARVING_EYE } else if active_v == 2 { BOOK_EYE } else if active_v == 3 {
                 tour_eye(max(p.frames, TOUR_STILL) - TOUR_STILL)
-            } else if VIEW == 4 {
+            } else if active_v == 4 {
                 running_eye(ROOM_EYE, p.frames)
-            } else if VIEW == 5 {
+            } else if active_v == 5 {
                 turning_eye(ROOM_EYE, p.frames)
             } else { ROOM_EYE }
             drawn = still(mut p, world, study_sky, study_look, eye, width, height)
+            if BATCH && VIEW == 0 && p.sight.judge_finished() {
+                print(f"batch: done view {active_v}")
+                p.sight.reset_judge()
+                p.batch_idx += 1
+                p.batch_min = p.frames + 8
+                if p.batch_idx >= 3 {
+                    print("batch: all done")
+                }
+            }
         }
     } else if SCENE == 15 {
         // A slab and three blocks stand; a ball circles them.
@@ -700,8 +748,18 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         let world = one(floor).and(many(table(), tables)).and(many(chair(), chairs)).and(many(candlestick(), lights))
         drawn = still(mut p, world, sky, look, HALL_EYE, width, height)
     } else if SCENE == 18 {
-        let world = one(stage()).and(creature_body(posed(p, POSES[VIEW % 5]), Quat::identity(), AT))
-        drawn = still(mut p, world, sky, look, if VIEW == 5 { FAR_POSE_EYE } else if VIEW == 6 { FARTHEST_POSE_EYE } else { POSE_EYE }, width, height)
+        let active_v = if BATCH { min(p.batch_idx, 4) } else { VIEW }
+        let world = one(stage()).and(creature_body(posed(p, POSES[active_v % 5]), Quat::identity(), AT))
+        drawn = still(mut p, world, sky, look, if active_v == 5 { FAR_POSE_EYE } else if active_v == 6 { FARTHEST_POSE_EYE } else { POSE_EYE }, width, height)
+        if BATCH && p.sight.judge_finished() {
+            print(f"batch: done pose {active_v}")
+            p.sight.reset_judge()
+            p.batch_idx += 1
+            p.batch_min = p.frames + 8
+            if p.batch_idx >= 5 {
+                print("batch: all done")
+            }
+        }
     } else if SCENE == 19 {
         // (`VIEW` 1: the stage alone, near: the judge of light's.)
         if VIEW == 1 {
@@ -751,6 +809,14 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
     }
     if !drawn {
         p.frames -= 1
+    } else if SPAN_RUN > 0 && !p.span_done {
+        if p.span_began == 0xFFFFFFFF && ((p.frames >= SPAN_MIN && p.sight.store_settled()) || p.frames >= SPAN_MAX) {
+            p.span_began = p.frames
+            print(f"span: begin {p.frames}")
+        } else if p.span_began != 0xFFFFFFFF && p.frames >= p.span_began + SPAN_RUN {
+            p.span_done = true
+            print(f"span: done {p.frames}")
+        }
     }
     p.sight.show()
 }

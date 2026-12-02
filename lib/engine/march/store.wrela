@@ -421,6 +421,9 @@ pub struct Store {
     /// The counts read back not yet said, and the frame each is of.
     reads: Vec<Pending<u32>>,
     read_frames: Vec<u32>,
+    /// Consecutive readback frames with all kinds loaded, zero asked/taken bricks, zero late
+    /// coarse pixels, and fresh sun shadows.
+    settled_frames: u32,
 }
 
 /// A store whose atlas is `ax` by `ay` by `az` bricks (at most 524,288 in all).
@@ -650,6 +653,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         plane_args: buffer(1),
         reads: Vec::new(),
         read_frames: Vec::new(),
+        settled_frames: 0,
     }
 }
 
@@ -1344,6 +1348,7 @@ impl Store {
     /// bricks there asked for again, and the kind weighed and its light summed again. An edit's
     /// cost is its box's, not its thing's.
     fn reshaped<M: Field<Substance> + Physical>(mut self, k: u32, own: M, dirty: Box3) {
+        self.settled_frames = 0
         let began = now()
         let cell = self.cell()
         let a = self.part_lo[k]
@@ -2946,6 +2951,17 @@ impl Store {
         world.each(0, mut self)
     }
 
+    /// Whether the store has finished loading and had 6 consecutive frames with zero asked/taken
+    /// bricks and zero coarse late pixels (and fresh sun shadows when the scene is static).
+    pub fn settled(self) -> bool {
+        self.settled_frames >= 6 && (self.sun_stale == 0 || self.moved_at + 2 >= self.frame)
+    }
+
+    /// Resets the settled streak (e.g., when switching to a new camera view or pose in a batch).
+    pub fn reset_settled(mut self) {
+        self.settled_frames = 0
+    }
+
     /// The first sum of a kind's weight under way let go (`said`).
     fn mass_dropped(mut self) {
         let _ = self.mass_reads.remove(0)
@@ -3006,9 +3022,18 @@ impl Store {
                     if c[C_TAKEN] > 0 {
                         self.sun_stale = SUN_FRESH
                     }
+                    var late_coarse: u32 = 0
                     var late = String::new()
                     for k in 0..(LEVELS + 1) {
+                        if k >= 1 {
+                            late_coarse += c[C_LATE + k]
+                        }
                         late.push_str(f" {c[C_LATE + k]}")
+                    }
+                    if self.loaded() && c[C_ASKED] == 0 && c[C_TAKEN] == 0 && late_coarse == 0 {
+                        self.settled_frames += 1
+                    } else {
+                        self.settled_frames = 0
                     }
                     print(f"store: frame {self.read_frames[0]}: seen {c[C_SEEN]}; levels late (0 to {LEVELS}):{late}; asked {c[C_ASKED]}, taken {c[C_TAKEN]}, refused {c[C_REFUSED]}, full {c[C_FULL]}, over {c[C_OVER]}")
                     let _ = self.reads.remove(0)

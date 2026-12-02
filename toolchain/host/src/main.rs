@@ -255,8 +255,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     }
     args.dir = dir.ok_or_else(|| USAGE.to_string())?;
-    if args.until.is_some() && (args.png.is_none() || args.every.is_some() || args.log.is_some()) {
-        return Err(format!("--until needs --png, and takes no --every or --log\n\n{USAGE}"));
+    if args.until.is_some() && (args.every.is_some() || args.log.is_some()) {
+        return Err(format!("--until takes no --every or --log\n\n{USAGE}"));
     }
     if args.every.is_some() && args.png.is_none() {
         return Err(format!("--every needs --png\n\n{USAGE}"));
@@ -395,18 +395,29 @@ fn ticks_alone(args: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `--until`: frames until the program prints the text, that frame the PNG.
+/// Prints per-pass timings, frame spans, and idle gaps in the canonical format parsed by `tools/gate`.
+#[cfg(feature = "gpu")]
+fn print_timings(timings: &[wrela_host::GpuTiming]) {
+    for t in timings {
+        eprintln!("frame {:>4}  {:<24} {:>10.3} us", t.frame, t.label, t.nanos / 1000.0);
+    }
+    for (frame, ms) in wrela_host::frame_spans(timings) {
+        eprintln!("frame {frame:>4}  span {ms:.3} ms");
+    }
+    for (frame, idle, gaps) in wrela_host::frame_gaps(timings) {
+        let said: Vec<String> =
+            gaps.iter().map(|(g, a, b)| format!("{g:.3} ms after `{a}` before `{b}`")).collect();
+        eprintln!("frame {frame:>4}  idle {idle:.3} ms; longest: {}", said.join(", "));
+    }
+}
+
+/// `--until`: frames until the program prints the text; writes `--png` and `--timestamps` when asked.
 #[cfg(feature = "gpu")]
 fn still(args: &Args, until: &str) -> Result<(), Failure> {
-    use wrela_host::{Host, Options};
+    use wrela_host::Host;
     let script = read_script(args.input.as_ref())?;
-    let options = Options {
-        workers: args.workers,
-        relaxed_simd: args.relaxed,
-        report_pipelines: args.pipelines,
-        ..Options::default()
-    };
-    let mut host = Host::load_with(&args.dir, &options)?;
+    let mut host = Host::load_with(&args.dir, &options(args))?;
+    host.init()?;
     let (w, h) = args.size;
     let run = host.run_lockstep_until(args.frames(), args.fps, w, h, &script, until)?;
     drop(host); // release the GPU (and its lock) before writing files
@@ -419,6 +430,10 @@ fn still(args: &Args, until: &str) -> Result<(), Failure> {
     if let Some(path) = &args.png {
         run.write_png(path)?;
     }
+    if let Some(path) = &args.rgba {
+        std::fs::write(path, &run.frame).map_err(|e| wrela_host::Error::io(path, e))?;
+    }
+    print_timings(&run.timings);
     println!("{}", run.hash_hex());
     Ok(())
 }
@@ -473,17 +488,7 @@ fn frames(args: &Args) -> Result<(), Failure> {
     if let (Some(path), Some(log)) = (&args.log, &log) {
         write_log(path, log)?;
     }
-    for t in &run.timings {
-        eprintln!("frame {:>4}  {:<24} {:>10.3} us", t.frame, t.label, t.nanos / 1000.0);
-    }
-    for (frame, ms) in wrela_host::frame_spans(&run.timings) {
-        eprintln!("frame {frame:>4}  span {ms:.3} ms");
-    }
-    for (frame, idle, gaps) in wrela_host::frame_gaps(&run.timings) {
-        let said: Vec<String> =
-            gaps.iter().map(|(g, a, b)| format!("{g:.3} ms after `{a}` before `{b}`")).collect();
-        eprintln!("frame {frame:>4}  idle {idle:.3} ms; longest: {}", said.join(", "));
-    }
+    print_timings(&run.timings);
     if args.cpu {
         eprintln!(
             "load  {loaded_ms:.1} ms, of which pipelines {} built in {pipelines_ms:.1} ms",
