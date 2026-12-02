@@ -93,6 +93,7 @@ pub struct PreEmittedShader {
 pub struct CachedPipeline {
     pub uniform: Option<UniformOut>,
     pub bindings: Vec<ResourceBinding>,
+    pub debug_flag: Option<u32>,
     pub work: Vec<Option<u64>>,
     pub unbounded: Vec<Option<Span>>,
     pub weight: u64,
@@ -115,6 +116,10 @@ pub struct PipelineCacheKeyInput<'a> {
     pub target: wrela_abi::Target,
     pub exact: bool,
     pub hoist: bool,
+    pub tally: bool,
+    /// Present for pipelines whose emitted shader depends on the pipeline's 1-based code (fuel
+    /// debug flag or `--tally`).
+    pub code: Option<u32>,
 }
 
 /// Persistent cache of optimized GPU pipelines and their emitted shaders, provided by the driver.
@@ -2763,6 +2768,7 @@ pub(crate) struct PipelineState {
     pub diags: Vec<Diagnostic>,
     pub uncounted: Vec<(Span, String, u64)>,
     pub cache_key: Option<String>,
+    pub cache_key_coded: Option<String>,
 }
 
 /// Restores a pipeline from a persistent cache hit, bypassing all GPU optimization and shader
@@ -2792,7 +2798,7 @@ pub(crate) fn from_cached(
         bindings: cached.bindings,
         key: st.key,
         sites: st.sites,
-        debug_flag: None,
+        debug_flag: cached.debug_flag,
         targets: st.targets,
         instances,
         work: cached.work,
@@ -2812,7 +2818,7 @@ pub(crate) fn from_cached(
 
 /// Whether `st` is eligible to read from or populate the persistent pipeline cache.
 pub(crate) fn cache_eligible(st: &PipelineState) -> bool {
-    st.emit && !st.debug && !st.tally && !st.few && st.hoist
+    st.emit && !st.debug && !st.few
 }
 
 /// Prepares one pipeline on the frontend thread: lowers its entry points and reachable MIR to IR
@@ -2872,6 +2878,7 @@ pub(crate) fn prepare_pipeline(
         diags: Vec::new(),
         uncounted: Vec::new(),
         cache_key: None,
+        cache_key_coded: None,
     })
 }
 
@@ -3079,9 +3086,13 @@ pub(crate) fn pipeline_stage5_finish(
     if st.tally && st.emit {
         tally_in(st.target, &mut st.diags, &mut out, st.code);
     }
-    if let (Some(cache), Some(key)) = (cache, st.cache_key.as_deref())
+    let store_key = if out.debug_flag.is_some() || st.tally {
+        st.cache_key_coded.as_deref()
+    } else {
+        st.cache_key.as_deref()
+    };
+    if let (Some(cache), Some(key)) = (cache, store_key)
         && st.diags.is_empty()
-        && out.debug_flag.is_none()
     {
         let uncounted_most = st.uncounted.first().map(|x| x.2);
         match cache.emit_and_put(key, &out, uncounted_most) {

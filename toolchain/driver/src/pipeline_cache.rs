@@ -26,7 +26,7 @@ use wrela_lower::{
     PreEmittedShader, UniformOut,
 };
 
-const MAGIC: &[u8; 8] = b"wrelap\x00\x01";
+const MAGIC: &[u8; 8] = b"wrelap\x00\x02";
 const MAGIC_WORK: &[u8; 8] = b"wrelaw\x00\x01";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEY_BYTES: usize = 64;
@@ -81,7 +81,7 @@ fn cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn exe_sha256() -> Option<[u8; 32]> {
+pub(crate) fn exe_sha256() -> Option<[u8; 32]> {
     static HASH: OnceLock<Option<[u8; 32]>> = OnceLock::new();
     *HASH.get_or_init(|| {
         let exe = std::env::current_exe().ok()?;
@@ -90,7 +90,7 @@ fn exe_sha256() -> Option<[u8; 32]> {
     })
 }
 
-fn std_sources_sha256(sources: &SourceMap) -> [u8; 32] {
+pub(crate) fn std_sources_sha256(sources: &SourceMap) -> [u8; 32] {
     let mut h = Sha256::new();
     for (id, file) in sources.files() {
         if file.name.starts_with("<std::") {
@@ -126,7 +126,15 @@ impl PipelineCache for DiskPipelineCache {
             u8::from(self.checks.exact),
             u8::from(input.exact),
             u8::from(input.hoist),
+            u8::from(input.tally),
         ]);
+        match input.code {
+            Some(c) => {
+                h.update([1u8]);
+                h.update(c.to_le_bytes());
+            }
+            None => h.update([0u8]),
+        }
         match input.kind {
             PipelineKind::Compute { workgroup_size } => {
                 h.update([0u8]);
@@ -212,7 +220,7 @@ impl PipelineCache for DiskPipelineCache {
                 space: if u.storage { UniformSpace::Storage } else { UniformSpace::Uniform },
             }),
             bindings: out.bindings.clone(),
-            debug_flag: None,
+            debug_flag: out.debug_flag,
             requires: Vec::new(),
             conditional: false,
             strict: out.module.strict,
@@ -243,6 +251,7 @@ impl PipelineCache for DiskPipelineCache {
         let cached = CachedPipeline {
             uniform: out.uniform.clone(),
             bindings: out.bindings.clone(),
+            debug_flag: out.debug_flag,
             work: out.work.clone(),
             unbounded: out.unbounded.clone(),
             weight: out.weight,
@@ -418,6 +427,7 @@ fn encode(key: &str, c: &CachedPipeline) -> Option<Vec<u8>> {
         o.push(binding_stage_tag(b.stage));
         put_opt(o, b.format.as_ref(), |o, f| put_u32(o, *f as u32));
     });
+    put_opt(&mut out, c.debug_flag.as_ref(), |o, &x| put_u32(o, x));
     put_slice(&mut out, &c.work, |o, w| put_opt(o, w.as_ref(), |o, &x| put_u64(o, x)));
     put_slice(&mut out, &c.unbounded, |o, s| put_opt(o, s.as_ref(), |o, &sp| put_span(o, sp)));
     put_u64(&mut out, c.weight);
@@ -507,6 +517,7 @@ fn decode(key: &str, bytes: &[u8]) -> Option<CachedPipeline> {
             format: r.opt(|r| TextureFormat::from_u32(r.u32()?))?,
         })
     })?;
+    let debug_flag = r.opt(|r| r.u32())?;
     let work = r.vec(|r| r.opt(|r| r.u64()))?;
     let unbounded = r.vec(|r| r.opt(|r| r.span()))?;
     let weight = r.u64()?;
@@ -572,6 +583,7 @@ fn decode(key: &str, bytes: &[u8]) -> Option<CachedPipeline> {
     Some(CachedPipeline {
         uniform,
         bindings,
+        debug_flag,
         work,
         unbounded,
         weight,
@@ -1337,6 +1349,7 @@ mod tests {
                 stage: BindingStage::Both,
                 format: None,
             }],
+            debug_flag: None,
             work: vec![Some(1234), None],
             unbounded: vec![None, Some(Span { file: FileId(2), start: 10, end: 25 })],
             weight: 999,

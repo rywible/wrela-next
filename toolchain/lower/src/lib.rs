@@ -777,7 +777,29 @@ fn lower_pipelines_parallel(
     if let Some(c) = active_cache {
         let probed = par_map(states, threads, |(idx, mut st)| {
             if gpu::cache_eligible(&st) {
-                let input = gpu::PipelineCacheKeyInput {
+                let plain_key = if !st.tally {
+                    let input = gpu::PipelineCacheKeyInput {
+                        module: &st.mb.m,
+                        kind: &st.kind,
+                        uniform: &st.uniform,
+                        bindings: &st.bindings,
+                        target: st.target,
+                        exact: st.exact,
+                        hoist: st.hoist,
+                        tally: false,
+                        code: None,
+                    };
+                    c.key(&input)
+                } else {
+                    None
+                };
+                if let Some(ref key) = plain_key
+                    && let Some(cached) = c.get(key)
+                {
+                    let (out, uncounted) = gpu::from_cached(st, cached);
+                    return (idx, Ok((out, uncounted)));
+                }
+                let coded_input = gpu::PipelineCacheKeyInput {
                     module: &st.mb.m,
                     kind: &st.kind,
                     uniform: &st.uniform,
@@ -785,14 +807,18 @@ fn lower_pipelines_parallel(
                     target: st.target,
                     exact: st.exact,
                     hoist: st.hoist,
+                    tally: st.tally,
+                    code: Some(st.code),
                 };
-                if let Some(key) = c.key(&input) {
-                    if let Some(cached) = c.get(&key) {
-                        let (out, uncounted) = gpu::from_cached(st, cached);
-                        return (idx, Ok((out, uncounted)));
-                    }
-                    st.cache_key = Some(key);
+                let coded_key = c.key(&coded_input);
+                if let Some(ref key) = coded_key
+                    && let Some(cached) = c.get(key)
+                {
+                    let (out, uncounted) = gpu::from_cached(st, cached);
+                    return (idx, Ok((out, uncounted)));
                 }
+                st.cache_key = plain_key;
+                st.cache_key_coded = coded_key;
             }
             (idx, Err(st))
         });
