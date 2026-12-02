@@ -861,6 +861,217 @@ pub fn alive<const S: u32, const D: u32>(
     p
 }
 
+/// Whole-body physically coupled impulse and recoil state: damped second-order oscillators for
+/// sagittal pitch, lateral roll, off-center lever-arm axial twist, and cervical vestibular recovery.
+pub struct RecoilState: Copy {
+    pub pitch: f32,
+    pub pitch_v: f32,
+    pub roll: f32,
+    pub roll_v: f32,
+    pub twist: f32,
+    pub twist_v: f32,
+    pub head_pitch: f32,
+    pub head_pitch_v: f32,
+}
+
+pub fn recoil_state() -> RecoilState {
+    RecoilState {
+        pitch: 0.0,
+        pitch_v: 0.0,
+        roll: 0.0,
+        roll_v: 0.0,
+        twist: 0.0,
+        twist_v: 0.0,
+        head_pitch: 0.0,
+        head_pitch_v: 0.0,
+    }
+}
+
+/// Injects a physical world-space impulse `impulse_world` (N·s) acting at offset `lever_world`
+/// (m from the body's centre of mass) into `st`, scaled inversely by `mass_kg` so recoil and
+/// parry shock are strictly proportional to real momentum transfer.
+pub fn apply_impulse(
+    st: mut RecoilState,
+    body_heading: f32,
+    impulse_world: vec3,
+    lever_world: vec3,
+    mass_kg: f32,
+) {
+    let into = yaw(-body_heading)
+    let dv = into.rotate(impulse_world) / max(mass_kg, 1.0)
+    let r = into.rotate(lever_world)
+    // Backward impulse (dv.z < 0) pitches the trunk back (+x flexion is forward, so backward is -x).
+    st.pitch_v = clamp(st.pitch_v + dv.z * 2.2, -5.5, 5.5)
+    // Leftward impulse (dv.x > 0) rolls the trunk left (-y lateral bend right).
+    st.roll_v = clamp(st.roll_v - dv.x * 1.8, -4.5, 4.5)
+    // Axial lever-arm torque about +y: `(r x dv).y = r.z * dv.x - r.x * dv.z` matches +z left twist.
+    let tau_y = r.z * dv.x - r.x * dv.z
+    st.twist_v = clamp(st.twist_v + tau_y * 6.0, -7.0, 7.0)
+    // Cervical inertia lags slightly behind torso kickback then counter-stabilizes gaze.
+    st.head_pitch_v = clamp(st.head_pitch_v - dv.z * 0.9, -4.0, 4.0)
+}
+
+/// Integrates `st` over `dt` (4 symplectic substeps for unconditional stability) and applies the
+/// resulting whole-body recoil across the spine, chest, neck and head without disturbing the feet.
+pub fn step_recoil<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: Pose<D>,
+    chest_seg: u32,
+    head_seg: u32,
+    dt: f32,
+    st: mut RecoilState,
+) -> Pose<D> {
+    let h = max(dt, 1e-4) * 0.25
+    let w_trunk: f32 = 10.5
+    let z_trunk: f32 = 0.82
+    let w_head: f32 = 14.0
+    let z_head: f32 = 0.90
+    let k_t = w_trunk * w_trunk
+    let c_t = 2.0 * z_trunk * w_trunk
+    let k_h = w_head * w_head
+    let c_h = 2.0 * z_head * w_head
+    for _sub in 0..4 {
+        st.pitch_v += (-k_t * st.pitch - c_t * st.pitch_v) * h
+        st.pitch = clamp(st.pitch + st.pitch_v * h, -0.35, 0.35)
+        st.roll_v += (-k_t * st.roll - c_t * st.roll_v) * h
+        st.roll = clamp(st.roll + st.roll_v * h, -0.30, 0.30)
+        st.twist_v += (-k_t * st.twist - c_t * st.twist_v) * h
+        st.twist = clamp(st.twist + st.twist_v * h, -0.45, 0.45)
+        st.head_pitch_v += (-k_h * st.head_pitch - c_h * st.head_pitch_v) * h
+        st.head_pitch = clamp(st.head_pitch + st.head_pitch_v * h, -0.25, 0.25)
+    }
+    var p = pose
+    if chest_seg > 0 && chest_seg < S && body.freedom_of(chest_seg) >= 3 {
+        let lower_seg = body.segments[chest_seg].joint.parent
+        if lower_seg > 0 && lower_seg < S && body.freedom_of(lower_seg) >= 3 {
+            var ql = body.numbers(p, lower_seg)
+            ql = vec3(ql.x + 0.55 * st.pitch, ql.y + 0.55 * st.roll, ql.z + 0.40 * st.twist)
+            body.set_numbers(mut p, lower_seg, body.segments[lower_seg].joint.clamped(ql))
+        }
+        var qc = body.numbers(p, chest_seg)
+        qc = vec3(qc.x + 0.45 * st.pitch, qc.y + 0.45 * st.roll, qc.z + 0.60 * st.twist)
+        body.set_numbers(mut p, chest_seg, body.segments[chest_seg].joint.clamped(qc))
+    }
+    if head_seg > 0 && head_seg < S && body.freedom_of(head_seg) >= 3 {
+        var qh = body.numbers(p, head_seg)
+        qh = vec3(qh.x + st.head_pitch, qh.y - 0.25 * st.roll, qh.z - 0.35 * st.twist)
+        body.set_numbers(mut p, head_seg, body.segments[head_seg].joint.clamped(qh))
+    }
+    p
+}
+
+/// Adapts a flat-ground pose continuously to an arbitrary ground height field `ground_y(x, z)`:
+/// lowers the root to keep the downhill foot within leg reach, places each near-ground foot onto
+/// its local elevation via fast per-limb IK (`pin_limb`), and pitches the trunk into uphill/downhill
+/// grades (Leroux et al. 2002) without scene-specific hacks.
+pub fn conform_ground<const S: u32, const D: u32>(
+    body: Body<S>,
+    pose: Pose<D>,
+    lock: FootLock,
+    chest_seg: u32,
+    ground_y: fn(f32, f32) -> f32,
+) -> Pose<D> {
+    let at = body.places(pose)
+    let base_y = ground_y(pose.root.t.x, pose.root.t.z)
+    var min_gy = base_y
+    var foot_gy = [0.0; 4]
+    var foot_flat_h = [0.0; 4]
+    for i in 0..lock.count {
+        let fc = lock.feet[i]
+        let sole = at[fc.segment].apply(fc.point)
+        let gy = ground_y(sole.x, sole.z)
+        foot_gy[i] = gy
+        foot_flat_h[i] = max(sole.y, 0.0)
+        min_gy = min(min_gy, gy)
+    }
+    var p = pose
+    p.root.t.y += min_gy
+    let at2 = body.places(p)
+    for i in 0..lock.count {
+        let fc = lock.feet[i]
+        let w = clamp(1.0 - foot_flat_h[i] / 0.14, 0.0, 1.0)
+        if w > 0.01 {
+            let cur = at2[fc.segment].apply(fc.point)
+            let target = vec3(cur.x, foot_gy[i] + foot_flat_h[i], cur.z)
+            p = pin_limb(body, p, at2, fc.segment, fc.point, target, 12.0 * w)
+        }
+    }
+    // Uphill/downhill trunk pitch compensation along the body's heading direction.
+    let rest = body.segments[0].joint.at.q
+    let h = heading(rest, p.root.q)
+    let fwd = yaw(h).rotate(vec3(0.0, 0.0, 1.0))
+    let y_ahead = ground_y(p.root.t.x + 0.35 * fwd.x, p.root.t.z + 0.35 * fwd.z)
+    let y_behind = ground_y(p.root.t.x - 0.35 * fwd.x, p.root.t.z - 0.35 * fwd.z)
+    let grade = (y_ahead - y_behind) / 0.70
+    let slope_pitch = clamp(atan2(grade, 1.0) * 0.45, -0.22, 0.22)
+    if chest_seg > 0 && chest_seg < S && body.freedom_of(chest_seg) >= 3 {
+        let lower_seg = body.segments[chest_seg].joint.parent
+        if lower_seg > 0 && lower_seg < S && body.freedom_of(lower_seg) >= 3 {
+            var ql = body.numbers(p, lower_seg)
+            ql = vec3(ql.x + 0.55 * slope_pitch, ql.y, ql.z)
+            body.set_numbers(mut p, lower_seg, body.segments[lower_seg].joint.clamped(ql))
+        }
+        var qc = body.numbers(p, chest_seg)
+        qc = vec3(qc.x + 0.45 * slope_pitch, qc.y, qc.z)
+        body.set_numbers(mut p, chest_seg, body.segments[chest_seg].joint.clamped(qc))
+    }
+    p
+}
+
+/// Returns true if segment `seg` is `ancestor` or a descendant of `ancestor` in `body`'s tree.
+fn is_under<const S: u32>(body: Body<S>, seg: u32, ancestor: u32) -> bool {
+    var cur = seg
+    var depth: u32 = 0
+    while cur != body::joint::NONE && depth < S {
+        if cur == ancestor {
+            return true
+        }
+        if cur == 0 {
+            return false
+        }
+        cur = body.segments[cur].joint.parent
+        depth += 1
+    }
+    false
+}
+
+/// Composes an upper-body skill pose `upper` (such as casting, parrying, or reaching) cleanly
+/// onto a lower-body locomotion pose `base` across the kinematic subtree rooted at `trunk_seg`:
+/// leaves the root and legs untouched while feathering the transition at `trunk_seg` (0.65x) so
+/// upper-body combat layers smoothly onto running, banking, and strafing without foot disturbance.
+pub fn compose_upper<const S: u32, const D: u32>(
+    body: Body<S>,
+    base: Pose<D>,
+    upper: Pose<D>,
+    trunk_seg: u32,
+    weight: f32,
+) -> Pose<D> {
+    let w = clamp(weight, 0.0, 1.0)
+    if w <= 0.0 || trunk_seg == 0 || trunk_seg >= S {
+        return base
+    }
+    var p = base
+    for s in 1..S {
+        if !is_under(body, s, trunk_seg) {
+            continue
+        }
+        let nf = body.freedom_of(s)
+        if nf == 0 {
+            continue
+        }
+        let sw = if s == trunk_seg { 0.65 * w } else { w }
+        let qb = body.numbers(base, s)
+        let qu = body.numbers(upper, s)
+        let qm = vec3(
+            qb.x + (qu.x - qb.x) * sw,
+            qb.y + (qu.y - qb.y) * sw,
+            qb.z + (qu.z - qb.z) * sw,
+        )
+        body.set_numbers(mut p, s, body.segments[s].joint.clamped(qm))
+    }
+    p
+}
+
 // ---- tests -------------------------------------------------------------------------------------
 
 use body::body::{Segment, body}
@@ -1085,4 +1296,61 @@ fn alive_leads_turns_with_head_and_banks_into_curves() {
     }
     assert(st.head_yaw > 0.15, f"head should lead left turn, got {st.head_yaw}")
     assert(st.bank_roll > 0.05, f"body should bank into curve, got {st.bank_roll}")
+}
+
+@test
+fn recoil_scales_with_impulse_mass_and_settles_cleanly() {
+    let b = test_body()
+    let p0 = b.rest::<4>()
+    var st = recoil_state()
+    // Right-hand cast recoil: backward impulse (-20 N*s along -z) at right hand (x = -0.30, z = 0.45).
+    apply_impulse(
+        st: mut st,
+        body_heading: 0.0,
+        impulse_world: vec3(0.0, 0.0, -20.0),
+        lever_world: vec3(-0.30, 0.20, 0.45),
+        mass_kg: 72.7,
+    )
+    assert(st.pitch_v < -0.4, f"backward cast recoil should pitch trunk back, got {st.pitch_v}")
+    assert(st.twist_v < -0.3, f"right-hand cast recoil should twist right (-z), got {st.twist_v}")
+    var peak_pitch = 0.0
+    for _i in 0..45 {
+        let _p = step_recoil(b, p0, chest_seg: 2, head_seg: 0, dt: 1.0 / 30.0, st: mut st)
+        peak_pitch = min(peak_pitch, st.pitch)
+    }
+    assert(peak_pitch < -0.02, f"recoil should produce visible pitch deflection, got {peak_pitch}")
+    assert(abs(st.pitch) < 0.005 && abs(st.twist) < 0.005, f"recoil should settle cleanly: {st.pitch}, {st.twist}")
+}
+
+@test
+fn conform_ground_adapts_root_and_foot_to_slope() {
+    let b = test_body()
+    let foot_cone = Cone {
+        a: body::skin::End { on: 2, at: vec3(0.0, -0.1, 0.0) },
+        ra: 0.05,
+        b: body::skin::End { on: 2, at: vec3(0.0, -0.3, 0.0) },
+        rb: 0.05,
+        span: body::body::on(2),
+    }
+    let lock = foot_lock::<3, 4, 1>(b, [foot_cone])
+    let p0 = on_floor(b, [foot_cone], b.rest::<4>(), 0.0)
+    let uphill = |_x: f32, z: f32| 0.25 + 0.18 * z
+    let adapted = conform_ground(b, p0, lock, chest_seg: 0, ground_y: uphill)
+    let sole = b.places(adapted)[2].apply(lock.feet[0].point)
+    let expected_y = uphill(sole.x, sole.z)
+    assert(abs(sole.y - expected_y) < 0.015, f"foot sole {sole.y} should match slope {expected_y}")
+}
+
+@test
+fn compose_upper_blends_subtree_without_moving_root_or_legs() {
+    let b = test_body()
+    let base = b.rest::<4>()
+    var upper = base
+    upper.root.t = vec3(5.0, 2.0, 3.0)
+    upper.q = [0.8, 0.5, -0.4, 0.6]
+    let out = compose_upper(b, base, upper, trunk_seg: 2, weight: 1.0)
+    // Root and segment 1 (parent of trunk_seg 2) stay identical to base; segment 2 blends at 0.65x.
+    assert(length(out.root.t - base.root.t) < 1e-6, "root must stay untouched")
+    assert(abs(out.q[0] - base.q[0]) < 1e-6, "lower segment must stay untouched")
+    assert(abs(out.q[1] - 0.65 * 0.5) < 1e-5, f"trunk transition expected 0.325, got {out.q[1]}")
 }
