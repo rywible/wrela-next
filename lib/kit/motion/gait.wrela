@@ -87,6 +87,30 @@ fn sstep(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// C-infinity smooth rational saturation in `(-limit, +limit)` (never clips into a square wave!).
+fn soft_sat(x: f32, limit: f32) -> f32 {
+    if limit <= 1.0e-6 {
+        return 0.0
+    }
+    (limit * x) / (limit + abs(x))
+}
+
+/// Deterministic 1/f-weighted quasi-periodic micro-variability in `[-1, 1]` over time `t` (s).
+/// Uses incommensurate frequencies (Hausdorff 1995/2007 physiological gait variability) so
+/// consecutive strides and left/right limbs carry subtle organic timing and amplitude variations
+/// instead of repeating metronomically.
+fn bio_wave(t: f32, seed: f32) -> f32 {
+    0.46 * sin(t * 2.5761 + seed * 1.73) +
+        0.28 * sin(t * 4.5867 + seed * 3.11) +
+        0.16 * sin(t * 7.4770 + seed * 5.29) +
+        0.10 * sin(t * 12.1265 + seed * 7.87)
+}
+
+/// Wraps any normalized phase into `[0, 1)`.
+fn wrap01(x: f32) -> f32 {
+    x - floor(x)
+}
+
 /// Shortest-arc geodesic slerp from `a` to `b` by `t in [0, 1]`.
 fn quat_slerp(a: Quat, b: Quat, t: f32) -> Quat {
     let q_rel = a.inverse().mul(b)
@@ -286,13 +310,25 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
     sp.stride_freq = 1.0 / max(period, 1.0e-4)
     sp.duty = duty
 
-    // ---- 1. BASE MOCAP POSE + CYCLE VELOCITY / ACCELERATION FOR SECONDARY DYNAMICS ----
+    // ---- 1. BASE MOCAP POSE + NON-METRONOMIC ARM TIMING & BREATHING VARIABILITY ----
     var pose: Pose<D> = sample_rig_cycle(body, cycle, phase: phase, travel_z: world_z)
+    let rest_pose: Pose<D> = body.rest()
+    let rest_at = body.places(rest_pose)
+
+    // Independent smooth 1/f micro-timing drift on Left vs Right arms (±16 ms, never metronomic!):
+    let var_gain = 1.0 + 0.35 * f - 0.15 * u_urg
+    let ph_arm_l = wrap01(phase + 0.026 * bio_wave(t, 1.0) * var_gain)
+    let ph_arm_r = wrap01(phase + 0.026 * bio_wave(t, 2.7) * var_gain)
     let dph: f32 = 0.025
-    let ph_fwd = phase + dph - floor(phase + dph)
-    let ph_bwd = phase - dph - floor(phase - dph)
-    let pose_fwd: Pose<D> = sample_rig_cycle(body, cycle, phase: ph_fwd, travel_z: world_z)
-    let pose_bwd: Pose<D> = sample_rig_cycle(body, cycle, phase: ph_bwd, travel_z: world_z)
+    let pose_al: Pose<D> = sample_rig_cycle(body, cycle, phase: ph_arm_l, travel_z: world_z)
+    let pose_al_f: Pose<D> = sample_rig_cycle(body, cycle, phase: wrap01(ph_arm_l + dph), travel_z: world_z)
+    let pose_al_b: Pose<D> = sample_rig_cycle(body, cycle, phase: wrap01(ph_arm_l - dph), travel_z: world_z)
+    let pose_ar: Pose<D> = sample_rig_cycle(body, cycle, phase: ph_arm_r, travel_z: world_z)
+    let pose_ar_f: Pose<D> = sample_rig_cycle(body, cycle, phase: wrap01(ph_arm_r + dph), travel_z: world_z)
+    let pose_ar_b: Pose<D> = sample_rig_cycle(body, cycle, phase: wrap01(ph_arm_r - dph), travel_z: world_z)
+
+    // Locomotor-respiratory coupling (~2.5 strides per full breath, Bramble & Carrier 1983):
+    let breath = sin(6.2831853 * (t / max(period * 2.5, 0.5)) + 0.4)
 
     // ---- 2. LIVE MINDBODY BIOMECHANICAL & PSYCHOLOGICAL MODULATION ----
     // Vertical bounce scales with speed & composure and damps with fatigue; tired/guarded lowers CoM.
@@ -300,8 +336,10 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
     let y_amp = clamp((0.88 + 0.14 * speed_ratio) * (1.0 - 0.28 * f) * (1.0 + 0.06 * c), 0.55, 1.25)
     let pelvis_dy = -0.026 * f - 0.020 * max(-c, 0.0) + 0.008 * max(c, 0.0)
     pose.root.t.y = y_mean + (pose.root.t.y - y_mean) * y_amp + pelvis_dy
-    // Vertical pelvis acceleration (normalized per cycle) drives elastic shoulder/head impact response:
-    let ay_pel = (pose_fwd.root.t.y - 2.0 * (pose.root.t.y - pelvis_dy) + pose_bwd.root.t.y) / (dph * dph)
+    // Smooth footstrike vertical impact signal (zero square-wave clipping!):
+    let pose_yf: Pose<D> = sample_rig_cycle(body, cycle, phase: wrap01(phase + dph), travel_z: world_z)
+    let pose_yb: Pose<D> = sample_rig_cycle(body, cycle, phase: wrap01(phase - dph), travel_z: world_z)
+    let ay_pel = (pose_yf.root.t.y - 2.0 * (pose.root.t.y - pelvis_dy) + pose_yb.root.t.y) / (dph * dph)
 
     // Centripetal banking roll during turns + subtle speed/urgency forward lean:
     let bank_roll = atan2(v * state.turn_rate, GRAVITY) * 0.65
@@ -310,90 +348,113 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
         .mul(pose.root.q)
         .mul(Quat::axis_angle(vec3(1.0, 0.0, 0.0), pel_pitch_d))
 
-    // Expressive spine posture layered directly onto the raw-BVH spinal counter-twist & wave:
-    let trunk_pitch_d = (4.5 * (speed_ratio - 1.0) + 3.5 * u_urg + 7.5 * f - 3.5 * c + 4.5 * max(-c, 0.0)) * DEG
+    // Expressive spine posture + subtle respiratory chest rise & stride-to-stride torso roll life:
+    let trunk_pitch_d = (4.5 * (speed_ratio - 1.0) + 3.5 * u_urg + 7.5 * f - 3.5 * c + 4.5 * max(-c, 0.0) -
+        1.4 * breath) * DEG
+    let torso_roll_var = 1.2 * DEG * bio_wave(t, 20.1)
     let sp_segs: [u32; 4] = [spec.lumbar_low, spec.lumbar_high, spec.thorax_low, spec.thorax_high]
     let sp_wts: [f32; 4] = [0.16, 0.18, 0.34, 0.32]
-    // Subtle organic spinal counter-twist boost when sprinting urgently, damped when exhausted:
-    let twist_scale = clamp(1.05 + 0.20 * (speed_ratio - 1.0) + 0.12 * u_urg - 0.25 * f, 0.72, 1.35)
+    let twist_scale = clamp(
+        (1.05 + 0.20 * (speed_ratio - 1.0) + 0.12 * u_urg - 0.25 * f) * (1.0 + 0.07 * bio_wave(t, 22.3)),
+        0.70,
+        1.38,
+    )
     for i in 0..4 {
         let s = sp_segs[i]
         let q0 = body.numbers(pose, s)
-        let q1 = vec3(q0.x + trunk_pitch_d * sp_wts[i], q0.y, q0.z * twist_scale)
+        let q1 = vec3(
+            q0.x + trunk_pitch_d * sp_wts[i],
+            q0.y + torso_roll_var * sp_wts[i],
+            q0.z * twist_scale,
+        )
         body.set_numbers(mut pose, s, body.segments[s].joint.clamped(q1))
     }
 
-    // Vestibulo-ocular gaze cascade + subtle elastic head impact compliance:
+    // ---- EXACT WORLD-SPACE VESTIBULAR HEAD STABILIZATION (eliminates head/face pitch bounce!) ----
+    // Inner-ear vestibulo-ocular reflex holds the face silky-level on `state.gaze_dir` while
+    // pelvis & thorax bounce, roll, and counter-twist beneath the neck; splits counter-rotation
+    // organically 46% NECK / 54% HEAD with only subtle, unclipped respiratory & visual micro-life.
     let g_len = length(state.gaze_dir)
     let gaze = if g_len > 1.0e-5 { state.gaze_dir / g_len } else { vec3(0.0, 0.0, 1.0) }
     let g_yaw = clamp(atan2(gaze.x, max(gaze.z, 0.1)), -50.0 * DEG, 50.0 * DEG)
     let g_pitch = clamp(-asin(clamp(gaze.y, -0.7, 0.7)), -28.0 * DEG, 28.0 * DEG)
-    let horizon_fix = -0.62 * (pel_pitch_d + trunk_pitch_d)
-    let head_nod = clamp(-ay_pel * 0.008, -2.5 * DEG, 2.5 * DEG)
+    // Gentle thoracic share of deliberate lateral gaze turns:
     let th_q = body.numbers(pose, spec.thorax_high)
     body.set_numbers(
         mut pose,
         spec.thorax_high,
-        body.segments[spec.thorax_high].joint.clamped(vec3(th_q.x, th_q.y, th_q.z + g_yaw * 0.15)),
+        body.segments[spec.thorax_high].joint.clamped(vec3(th_q.x, th_q.y, th_q.z + g_yaw * 0.14)),
     )
-    let nk_q = body.numbers(pose, spec.neck)
-    body.set_numbers(
-        mut pose,
-        spec.neck,
-        body.segments[spec.neck].joint.clamped(vec3(
-            nk_q.x + horizon_fix * 0.48 + head_nod * 0.55 + g_pitch * 0.40,
-            nk_q.y,
-            nk_q.z + g_yaw * 0.38,
-        )),
-    )
-    let hd_q = body.numbers(pose, spec.head)
-    body.set_numbers(
-        mut pose,
-        spec.head,
-        body.segments[spec.head].joint.clamped(vec3(
-            hd_q.x + horizon_fix * 0.52 + head_nod * 0.45 + g_pitch * 0.60,
-            hd_q.y,
-            hd_q.z + g_yaw * 0.47,
-        )),
-    )
+    // Zero NECK & HEAD first so we measure the exact world head orientation carried by the thorax:
+    body.set_numbers(mut pose, spec.neck, vec3(0.0))
+    body.set_numbers(mut pose, spec.head, vec3(0.0))
+    let at_sp = body.places(pose)
+    let q_nk_zero = at_sp[spec.neck].q
+    let q_hd_zero = at_sp[spec.head].q
+    // Silky-smooth world target orientation: level face + subtle 0.7 deg cushioned stride settle
+    // + slow natural visual micro-drift (zero square-wave ay_pel bobblehead!):
+    let head_micro_pitch = (0.70 * sin(12.566371 * phase - 0.55) + 0.55 * bio_wave(t, 30.1) + 2.5 * f) * DEG
+    let head_micro_yaw = 1.10 * DEG * bio_wave(t, 31.7)
+    let head_micro_roll = 0.65 * DEG * bio_wave(t, 33.3)
+    let q_head_des = Quat::axis_angle(vec3(0.0, 1.0, 0.0), g_yaw + head_micro_yaw)
+        .mul(Quat::axis_angle(vec3(0.0, 0.0, 1.0), head_micro_roll))
+        .mul(Quat::axis_angle(vec3(1.0, 0.0, 0.0), g_pitch + head_micro_pitch))
+        .mul(rest_at[spec.head].q)
+    let q_err_w = q_head_des.mul(q_hd_zero.inverse())
+    let q_nk_tgt = quat_slerp(q_nk_zero, q_err_w.mul(q_nk_zero), 0.46)
+    orient_segment_world(body, mut pose, spec.neck, q_nk_tgt)
+    orient_segment_world(body, mut pose, spec.head, q_head_des)
 
-    // Elastic shoulder-girdle impact compliance (shoulders absorb footstrike & float into flight):
-    let sh_bounce = clamp(-ay_pel * 0.012, -3.5 * DEG, 3.0 * DEG)
-    let cl_l0 = body.numbers(pose, spec.clav_l)
-    let cl_r0 = body.numbers(pose, spec.clav_r)
+    // Elastic shoulder-girdle impact compliance + respiratory lift & independent L/R timing:
+    let sh_bounce = soft_sat(-ay_pel * 0.008, 2.8 * DEG)
+    let cl_l0 = body.numbers(pose_al, spec.clav_l)
+    let cl_r0 = body.numbers(pose_ar, spec.clav_r)
+    let sc_l0 = body.numbers(pose_al, spec.scap_l)
+    let sc_r0 = body.numbers(pose_ar, spec.scap_r)
     body.set_numbers(
         mut pose,
         spec.clav_l,
-        body.segments[spec.clav_l].joint.clamped(vec3(cl_l0.x + sh_bounce - 3.0 * DEG * f, cl_l0.y, cl_l0.z)),
+        body.segments[spec.clav_l].joint.clamped(vec3(
+            cl_l0.x + sh_bounce + (1.5 * breath + 1.2 * bio_wave(t, 3.3) - 3.0 * f) * DEG,
+            cl_l0.y,
+            cl_l0.z,
+        )),
     )
     body.set_numbers(
         mut pose,
         spec.clav_r,
-        body.segments[spec.clav_r].joint.clamped(vec3(cl_r0.x + sh_bounce - 3.0 * DEG * f, cl_r0.y, cl_r0.z)),
+        body.segments[spec.clav_r].joint.clamped(vec3(
+            cl_r0.x + sh_bounce + (1.5 * breath + 1.2 * bio_wave(t, 4.9) - 3.0 * f) * DEG,
+            cl_r0.y,
+            cl_r0.z,
+        )),
     )
+    body.set_numbers(mut pose, spec.scap_l, body.segments[spec.scap_l].joint.clamped(sc_l0))
+    body.set_numbers(mut pose, spec.scap_r, body.segments[spec.scap_r].joint.clamped(sc_r0))
 
-    // Natural tucked 3D figure-8 arm arc layered on raw-BVH pendulum & phase-lagged elbow motion:
-    // Eliminates wide backswing elbow flare, drives the forward hand smoothly up toward the
-    // sternum/upper-chest, and couples humeral internal rotation so forearms sweep straight back
-    // past the hip and diagonally inward across the torso.
-    let ual0 = body.numbers(pose, spec.uarm_l)
-    let uar0 = body.numbers(pose, spec.uarm_r)
-    let arm_amp = clamp(1.04 + 0.28 * (speed_ratio - 1.0) + 0.16 * u_urg - 0.32 * f, 0.70, 1.40)
+    // Natural tucked 3D figure-8 arm arc with independent Left/Right stride-to-stride micro-variations:
+    // Each arm reads its own micro-timed cycle phase (`pose_al` / `pose_ar`) and varies organically
+    // in swing depth (±11%), elbow track (±3.5 deg), elbow openness (±7 deg), and wrist looseness!
+    let ual0 = body.numbers(pose_al, spec.uarm_l)
+    let uar0 = body.numbers(pose_ar, spec.uarm_r)
+    let arm_amp_base = clamp(1.04 + 0.28 * (speed_ratio - 1.0) + 0.16 * u_urg - 0.32 * f, 0.70, 1.40)
+    let arm_amp_l = arm_amp_base * (1.0 + 0.11 * bio_wave(t, 4.1) * var_gain)
+    let arm_amp_r = arm_amp_base * (1.0 + 0.11 * bio_wave(t, 5.9) * var_gain)
     let arm_bias = (6.0 * max(-c, 0.0) - 6.0 * f + 3.0 * u_urg) * DEG
-    let arm_diff = 0.5 * (ual0.x - uar0.x) * (arm_amp - 1.0)
-    let ual_raw = ual0.x + arm_bias + arm_diff
-    let uar_raw = uar0.x + arm_bias - arm_diff
+    let arm_dc_approx = -16.8 * DEG
+    let ual_raw = arm_dc_approx + (ual0.x - arm_dc_approx) * arm_amp_l + arm_bias + 2.5 * DEG * bio_wave(t, 6.4)
+    let uar_raw = arm_dc_approx + (uar0.x - arm_dc_approx) * arm_amp_r + arm_bias + 2.5 * DEG * bio_wave(t, 8.2)
     // Smooth forward-drive lift so forward arm climbs cleanly to ~+21 deg while backswing stays free:
     let fwd_l = clamp((ual_raw + 18.0 * DEG) / (36.0 * DEG), 0.0, 1.2)
     let fwd_r = clamp((uar_raw + 18.0 * DEG) / (36.0 * DEG), 0.0, 1.2)
     let ual_x = ual_raw + 7.5 * DEG * fwd_l * (1.0 - 0.45 * f)
     let uar_x = uar_raw + 7.5 * DEG * fwd_r * (1.0 - 0.45 * f)
-    // Tucked oval elbow track close to waist/ribs (zero sideways chicken-wing flare on backswing!):
-    let ual_y = ual0.y * 0.46 - 3.5 * DEG + 2.5 * DEG * fwd_l
-    let uar_y = uar0.y * 0.46 + 3.5 * DEG - 2.5 * DEG * fwd_r
+    // Tucked oval elbow track close to waist/ribs + subtle stride-to-stride width variation:
+    let ual_y = ual0.y * 0.46 - 3.5 * DEG + 2.5 * DEG * fwd_l + 3.5 * DEG * bio_wave(t, 11.4)
+    let uar_y = uar0.y * 0.46 + 3.5 * DEG - 2.5 * DEG * fwd_r - 3.5 * DEG * bio_wave(t, 13.2)
     // Coupled humeral rotation: neutral-straight past the hip, gliding smoothly inward on chest drive:
-    let ual_z = ual0.z * 0.50 + 13.0 * DEG * fwd_l
-    let uar_z = uar0.z * 0.50 - 13.0 * DEG * fwd_r
+    let ual_z = ual0.z * 0.50 + 13.0 * DEG * fwd_l + 3.5 * DEG * bio_wave(t, 14.1)
+    let uar_z = uar0.z * 0.50 - 13.0 * DEG * fwd_r - 3.5 * DEG * bio_wave(t, 16.3)
     body.set_numbers(
         mut pose,
         spec.uarm_l,
@@ -406,23 +467,19 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
     )
 
     // Cycle-normalized angular velocities of shoulders & elbows for physical secondary dynamics:
-    let duarm_l = (body.numbers(pose_fwd, spec.uarm_l).x - body.numbers(pose_bwd, spec.uarm_l).x) / (2.0 * dph)
-    let duarm_r = (body.numbers(pose_fwd, spec.uarm_r).x - body.numbers(pose_bwd, spec.uarm_r).x) / (2.0 * dph)
-    let dfarm_l = (body.numbers(pose_fwd, spec.farm_l).x - body.numbers(pose_bwd, spec.farm_l).x) / (2.0 * dph)
-    let dfarm_r = (body.numbers(pose_fwd, spec.farm_r).x - body.numbers(pose_bwd, spec.farm_r).x) / (2.0 * dph)
+    let duarm_l = (body.numbers(pose_al_f, spec.uarm_l).x - body.numbers(pose_al_b, spec.uarm_l).x) / (2.0 * dph)
+    let duarm_r = (body.numbers(pose_ar_f, spec.uarm_r).x - body.numbers(pose_ar_b, spec.uarm_r).x) / (2.0 * dph)
+    let dfarm_l = (body.numbers(pose_al_f, spec.farm_l).x - body.numbers(pose_al_b, spec.farm_l).x) / (2.0 * dph)
+    let dfarm_r = (body.numbers(pose_ar_f, spec.farm_r).x - body.numbers(pose_ar_b, spec.farm_r).x) / (2.0 * dph)
 
-    // Fluid phase-lagged elbow breathing + organic forearm roll:
-    // Opens loosely (~62 deg) past the hip and folds smoothly (~114 deg) on forward chest drive so
-    // the forearm angles upward toward the collarbone instead of sitting flat horizontal; forearm
-    // holds natural thumb-up/chest-facing orientation on forward drive and rolls gently inward
-    // (light pronation) as the hand brushes past the hip!
+    // Fluid phase-lagged elbow breathing + independent L/R looseness variation + organic forearm roll:
     let elb_base = (9.0 - 18.0 * f + 12.0 * max(-c, 0.0) + 6.0 * u_urg) * DEG
-    let fal0 = body.numbers(pose, spec.farm_l)
-    let far0 = body.numbers(pose, spec.farm_r)
-    let elb_l = fal0.x + elb_base + 10.0 * DEG * fwd_l * (1.0 - 0.5 * f)
-    let elb_r = far0.x + elb_base + 10.0 * DEG * fwd_r * (1.0 - 0.5 * f)
-    let pron_l = clamp(-ual_x * 0.24 - duarm_l * 0.032 - 3.0 * DEG, -10.0 * DEG, 15.0 * DEG)
-    let pron_r = clamp(-uar_x * 0.24 - duarm_r * 0.032 - 3.0 * DEG, -10.0 * DEG, 15.0 * DEG)
+    let fal0 = body.numbers(pose_al, spec.farm_l)
+    let far0 = body.numbers(pose_ar, spec.farm_r)
+    let elb_l = fal0.x + elb_base + 10.0 * DEG * fwd_l * (1.0 - 0.5 * f) + 6.5 * DEG * bio_wave(t, 7.3)
+    let elb_r = far0.x + elb_base + 10.0 * DEG * fwd_r * (1.0 - 0.5 * f) + 6.5 * DEG * bio_wave(t, 9.1)
+    let pron_l = soft_sat(-ual_x * 0.24 - duarm_l * 0.032 - 3.0 * DEG + 5.0 * DEG * bio_wave(t, 18.1), 16.0 * DEG)
+    let pron_r = soft_sat(-uar_x * 0.24 - duarm_r * 0.032 - 3.0 * DEG + 5.0 * DEG * bio_wave(t, 19.7), 16.0 * DEG)
     body.set_numbers(
         mut pose,
         spec.farm_l,
@@ -434,15 +491,13 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
         body.segments[spec.farm_r].joint.clamped(vec3(elb_r, -pron_r, 0.0)),
     )
 
-    // Passive inertial wrist spring-damper + subtle footstrike impact ripple:
-    // Softly cups inward on forward chest drive, trails open/down with 90 deg inertial lag during
-    // the downward whip past the hip, and absorbs each footstrike elastically!
+    // Passive inertial wrist spring-damper + smooth footstrike ripple + independent hand micro-life:
     let loose = 1.0 + 0.35 * f - 0.16 * u_urg
-    let wrist_impact = clamp(-ay_pel * 0.015, -5.0 * DEG, 5.0 * DEG)
-    let wh_l_flex = clamp((ual_x * 0.26 - dfarm_l * 0.050 + 4.0 * DEG) * loose, -16.0 * DEG, 20.0 * DEG)
-    let wh_r_flex = clamp((uar_x * 0.26 - dfarm_r * 0.050 + 4.0 * DEG) * loose, -16.0 * DEG, 20.0 * DEG)
-    let wh_l_rad = clamp((-dfarm_l * 0.072 - duarm_l * 0.036) * loose + wrist_impact - 3.0 * DEG, -18.0 * DEG, 15.0 * DEG)
-    let wh_r_rad = clamp((-dfarm_r * 0.072 - duarm_r * 0.036) * loose + wrist_impact - 3.0 * DEG, -18.0 * DEG, 15.0 * DEG)
+    let wrist_impact = soft_sat(-ay_pel * 0.008, 4.0 * DEG)
+    let wh_l_flex = soft_sat((ual_x * 0.26 - dfarm_l * 0.050 + 4.0 * DEG + 5.5 * DEG * bio_wave(t, 15.6)) * loose, 19.0 * DEG)
+    let wh_r_flex = soft_sat((uar_x * 0.26 - dfarm_r * 0.050 + 4.0 * DEG + 5.5 * DEG * bio_wave(t, 17.8)) * loose, 19.0 * DEG)
+    let wh_l_rad = soft_sat((-dfarm_l * 0.072 - duarm_l * 0.036 + 4.5 * DEG * bio_wave(t, 21.2)) * loose + wrist_impact - 3.0 * DEG, 17.0 * DEG)
+    let wh_r_rad = soft_sat((-dfarm_r * 0.072 - duarm_r * 0.036 + 4.5 * DEG * bio_wave(t, 23.4)) * loose + wrist_impact - 3.0 * DEG, 17.0 * DEG)
     body.set_numbers(
         mut pose,
         spec.hand_l,
@@ -468,8 +523,6 @@ pub fn biped_step<const S: u32, const D: u32, const N: u32>(
 
     // ---- 3. PURE-IK STANCE GROUND-LOCK & SWING FLOOR-CLEARANCE PASS ----
     // Measure the cycle's own natural mid-stance ball-of-foot offset relative to pelvis:
-    let rest_pose: Pose<D> = body.rest()
-    let rest_at = body.places(rest_pose)
     let ball_l_rest = rest_at[spec.toes_l].t
     let ball_r_rest = rest_at[spec.toes_r].t
     let an_l_rest = rest_at[spec.foot_l].t
@@ -568,6 +621,10 @@ pub struct GaitAudit: Copy {
     pub min_stance_knee_deg: f32,
     /// Peak-to-peak head yaw jitter while running straight ahead (deg; vestibulo-ocular stability).
     pub head_yaw_jitter_deg: f32,
+    /// Peak-to-peak head pitch wobble while running straight ahead (deg; < 3.5 deg = zero bobble).
+    pub head_pitch_jitter_deg: f32,
+    /// Peak-to-peak head roll wobble while running straight ahead (deg; < 3.0 deg = level eyes).
+    pub head_roll_jitter_deg: f32,
     /// Ratio of net `|L_total| / |L_legs|` yaw angular momentum.
     pub yaw_momentum_residual: f32,
     /// Peak-to-peak spinal counter-twist across lumbar + thorax (deg; > 18 deg = organic torso coil).
@@ -578,6 +635,9 @@ pub struct GaitAudit: Copy {
     pub elbow_swing_deg: f32,
     /// Peak-to-peak secondary wrist whip excursion (deg; > 12 deg = living, non-frozen hands).
     pub wrist_whip_deg: f32,
+    /// Peak arm-angle variation across 3 consecutive strides at identical stride phase (deg;
+    /// > 3.0 deg proves genuine non-metronomic biological micro-variability!).
+    pub arm_stride_variation_deg: f32,
     /// Worst joint range violation across all segments & frames (rad; must be 0.0).
     pub worst_range_rad: f32,
 }
@@ -605,6 +665,10 @@ pub fn audit_biped_gait<const S: u32, const D: u32, const N: u32>(
     var min_st_knee = 1.0e9
     var hy_min = 1.0e9
     var hy_max = -1.0e9
+    var hp_min = 1.0e9
+    var hp_max = -1.0e9
+    var hr_min = 1.0e9
+    var hr_max = -1.0e9
     var sp_tw_min = 1.0e9
     var sp_tw_max = -1.0e9
     var ua_min = 1.0e9
@@ -664,10 +728,18 @@ pub fn audit_biped_gait<const S: u32, const D: u32, const N: u32>(
             min_st_knee = min(min_st_knee, kn_r)
         }
 
-        let head_fwd = at[spec.head].q.rotate(vec3(0.0, 0.0, 1.0))
+        let q_hd_delta = at[spec.head].q.mul(rest_at[spec.head].q.inverse())
+        let head_fwd = q_hd_delta.rotate(vec3(0.0, 0.0, 1.0))
+        let head_left = q_hd_delta.rotate(vec3(1.0, 0.0, 0.0))
         let hy = atan2(head_fwd.x, head_fwd.z) / DEG
+        let hp = -asin(clamp(head_fwd.y, -1.0, 1.0)) / DEG
+        let hr = asin(clamp(head_left.y, -1.0, 1.0)) / DEG
         hy_min = min(hy_min, hy)
         hy_max = max(hy_max, hy)
+        hp_min = min(hp_min, hp)
+        hp_max = max(hp_max, hp)
+        hr_min = min(hr_min, hr)
+        hr_max = max(hr_max, hr)
 
         // Upper-body fluidity metrics (spinal coil, shoulder swing, elbow breathing, wrist whip):
         let sp_tw = (body.numbers(gf.pose, spec.lumbar_low).z +
@@ -733,6 +805,24 @@ pub fn audit_biped_gait<const S: u32, const D: u32, const N: u32>(
         prev_com = com
     }
 
+    // Measure genuine non-metronomic stride-to-stride arm micro-variation across 3 consecutive strides:
+    var max_arm_var = 0.0
+    for k in 0..16 {
+        let t0 = (f32(k) / 16.0) * period
+        let g0: GaitFrame<D> = biped_step(body, bm, spec, cycle, t0, state, treadmill: true)
+        let g1: GaitFrame<D> = biped_step(body, bm, spec, cycle, t0 + period, state, treadmill: true)
+        let g2: GaitFrame<D> = biped_step(body, bm, spec, cycle, t0 + 2.0 * period, state, treadmill: true)
+        let u0 = body.numbers(g0.pose, spec.uarm_l).x
+        let u1 = body.numbers(g1.pose, spec.uarm_l).x
+        let u2 = body.numbers(g2.pose, spec.uarm_l).x
+        let e0 = body.numbers(g0.pose, spec.farm_l).x
+        let e1 = body.numbers(g1.pose, spec.farm_l).x
+        let e2 = body.numbers(g2.pose, spec.farm_l).x
+        let du = max(abs(u1 - u0), max(abs(u2 - u1), abs(u2 - u0))) / DEG
+        let de = max(abs(e1 - e0), max(abs(e2 - e1), abs(e2 - e0))) / DEG
+        max_arm_var = max(max_arm_var, max(du, de))
+    }
+
     GaitAudit {
         max_foot_slip_mm: max_slip * 1000.0,
         max_floor_penetration_mm: max_pen * 1000.0,
@@ -741,11 +831,14 @@ pub fn audit_biped_gait<const S: u32, const D: u32, const N: u32>(
         peak_swing_knee_deg: peak_knee,
         min_stance_knee_deg: min_st_knee,
         head_yaw_jitter_deg: hy_max - hy_min,
+        head_pitch_jitter_deg: hp_max - hp_min,
+        head_roll_jitter_deg: hr_max - hr_min,
         yaw_momentum_residual: if sum_l_legs > 1.0e-5 { sum_l_tot / sum_l_legs } else { 0.0 },
         spine_twist_deg: sp_tw_max - sp_tw_min,
         shoulder_swing_deg: ua_max - ua_min,
         elbow_swing_deg: el_max - el_min,
         wrist_whip_deg: wr_max - wr_min,
+        arm_stride_variation_deg: max_arm_var,
         worst_range_rad: worst_rng,
     }
 }
