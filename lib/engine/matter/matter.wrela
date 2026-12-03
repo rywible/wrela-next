@@ -74,6 +74,14 @@ impl<M: Field<Substance>> Matter<M> {
         max(v, out)
     }
 
+    /// Safe 1-Lipschitz distance at `p` using a proven cell-local inverse steepness `inv_steep`
+    /// (`1.0 / local_lip >= 1.0 / self.steep`), while still preserving `Held` subtrees' own bounds.
+    pub fn far_at_steep(self, p: vec3, voxel_floor: f32, inv_steep: f32) -> f32 {
+        let v = self.field.safe_masked_at(p, std::field::ALL_LIVE, 0, 1.0e30, inv_steep, self.scope, voxel_floor)
+        let out = self.slope * (length(p - self.held.xyz) - self.held.w)
+        max(v, out)
+    }
+
     /// Safe 1-Lipschitz distance at `p` using pruned mask `live` and LOD `voxel_floor` (m),
     /// preserving each `Held` subtree's local steepness bound.
     pub fn far_live_at(self, p: vec3, live: std::field::Live, voxel_floor: f32) -> f32 {
@@ -82,10 +90,25 @@ impl<M: Field<Substance>> Matter<M> {
         max(v, out)
     }
 
+    /// Safe 1-Lipschitz distance at `p` using pruned mask `live`, LOD `voxel_floor`, and a proven
+    /// cell-local inverse steepness `inv_steep`.
+    pub fn far_live_at_steep(self, p: vec3, live: std::field::Live, voxel_floor: f32, inv_steep: f32) -> f32 {
+        let v = self.field.safe_masked_at(p, live, 0, 1.0e30, inv_steep, self.scope, voxel_floor)
+        let out = self.slope * (length(p - self.held.xyz) - self.held.w)
+        max(v, out)
+    }
+
     /// Safe step from `p` along unit ray `d` (`Surface::ray_step`), never crossing a surface even
     /// under marcher over-relaxation `over` (>= 1.0).
     pub fn ray_far(self, p: vec3, d: vec3, over: f32) -> f32 {
         let v = self.field.ray_step(p, d, 1.0e30, 1.0 / self.steep, over)
+        let out = self.slope * (length(p - self.held.xyz) - self.held.w)
+        max(v, out)
+    }
+
+    /// Safe step from `p` along unit ray `d` using pruned part bitmask `live`.
+    pub fn ray_far_live(self, p: vec3, d: vec3, over: f32, live: std::field::Live) -> f32 {
+        let v = self.field.ray_step_live(p, d, 1.0e30, 1.0 / self.steep, over, live, 0)
         let out = self.slope * (length(p - self.held.xyz) - self.held.w)
         max(v, out)
     }
@@ -160,16 +183,27 @@ impl<M: Field<Substance>> Matter<M> {
         self.field.channels(p)
     }
 
+    /// What matter is made of at `p`, filtered over anisotropic footprint `width` (m) without
+    /// redundant distance queries (`finish_fs` already knows the winning kind and surface point).
+    pub fn made_of_filtered(self, p: vec3, width: vec3) -> Substance {
+        self.field.channels_filtered(p, width)
+    }
+
     /// What matter is made of at a surface hit `p` (within `SCOPE` of the surface), culling
     /// distant parts of a world union by their kept bounds without compiling a fallback path.
     pub fn made_of_surface(self, p: vec3) -> Substance {
         self.field.nearer_channels(p, SCOPE, lambert(vec3(0.0))).1
     }
 
-    /// Box-filtered surface substance over anisotropic footprint `width` (m), delegating to
-    /// `Field::channels_filtered` (analytic fields use `std::derive::filtered`; `Baked` reads
-    /// pre-filtered bricks without capturing GPU resources in a closure).
+    /// Box-filtered surface substance over anisotropic footprint `width` (m), culling distant
+    /// union children via `nearer_channels_filtered` (analytic fields use `std::derive::filtered`;
+    /// `Baked` reads pre-filtered bricks without capturing GPU resources in a closure).
     pub fn made_of_surface_filtered(self, p: vec3, width: vec3) -> Substance {
-        self.field.channels_filtered(p, width)
+        self.field.nearer_channels_filtered(p, width, SCOPE, lambert(vec3(0.0))).1
+    }
+
+    /// As `made_of_surface_filtered`, skipping union children pruned out of `live`.
+    pub fn made_of_surface_filtered_live(self, p: vec3, width: vec3, live: std::field::Live) -> Substance {
+        self.field.nearer_channels_filtered_live(p, width, SCOPE, lambert(vec3(0.0)), live, 0).1
     }
 }

@@ -149,6 +149,12 @@ pub const LIGHT_LOOKS: u32 = 8
 pub const LIGHT_RAYS: u32 = 4
 pub const LIGHT_BOUNCES: u32 = 3
 pub const LIGHT: u32 = 0
+/// Deterministic path-traced freeze-frame replay with physical thin-lens DoF (`Sight::replay_refine_beside`).
+pub const REPLAY: bool = false
+pub const REPLAY_LOOKS: u32 = 8
+pub const REPLAY_RAYS: u32 = 4
+pub const REPLAY_BOUNCES: u32 = 3
+pub const REPLAY_APERTURE: f32 = 0.018
 pub const FLICKER_FROM: u32 = 200
 pub const FLICKER_TO: u32 = 320
 /// The frames the tour's eye (SCENE 13, `VIEW` 3) stands at its first place before it walks,
@@ -791,6 +797,85 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 .with(Substance { kelvin: HOT_K, emissivity: 0.9, ..metal(vec3(0.3, 0.29, 0.28), roughness: 0.7) })
                 .of(IRON)
             drawn = still(mut p, one(stage()).and(one(hot)), night(MOON), photo(EXPOSURE * HOT_EXPOSURE), STAGE_EYE, width, height)
+        } else if VIEW == 3 {
+            // (Wet basalt puddle + iridescent thin-film ward on the stage: the Airy thin-film light judge.)
+            let puddle_slab = cuboid(vec3(2.4, 0.08, 2.2))
+                .translate(vec3(0.0, 0.04, 0.2))
+                .with(Substance {
+                    film_nm: 420.0,
+                    ..glazed(vec3(0.05, 0.055, 0.068), roughness: 0.08, coat: 0.90)
+                })
+                .of(BASALT)
+            let ward_disc = cuboid(vec3(1.1, 1.1, 0.05))
+                .translate(vec3(0.0, 1.25, -0.8))
+                .with(Substance {
+                    film_nm: 520.0,
+                    ..emissive(vec3(0.45, 0.28, 0.10), vec3(0.45, 0.20, 0.04), roughness: 0.14)
+                })
+                .not_matter()
+            drawn = still(mut p, one(stage()).and(one(puddle_slab)).and(one(ward_disc)), sky, look, STAGE_EYE, width, height)
+        } else if VIEW == 4 {
+            // (Thin 4 cm wall separating bright sunlit space from an enclosed dark room: 0 light leak judge.)
+            let dark_mat = matte(vec3(0.42, 0.40, 0.38))
+            let floor_w = cuboid(vec3(2.4, 0.15, 2.4)).translate(vec3(0.0, -0.15, -1.0))
+            let roof_w = cuboid(vec3(2.4, 0.15, 2.4)).translate(vec3(0.0, 2.35, -1.0))
+            let left_w = cuboid(vec3(0.15, 1.3, 2.4)).translate(vec3(-2.15, 1.1, -1.0))
+            let right_w = cuboid(vec3(0.15, 1.3, 2.4)).translate(vec3(2.15, 1.1, -1.0))
+            let back_w = cuboid(vec3(2.4, 1.3, 0.15)).translate(vec3(0.0, 1.1, -3.15))
+            // 4 cm thin partition wall facing the bright sun on +z and dark room on -z.
+            let thin_w = cuboid(vec3(2.4, 1.3, 0.02)).translate(vec3(0.0, 1.1, 0.0))
+            let shell_a = (floor_w.union(roof_w)).union(back_w).with(dark_mat).of(GRANITE)
+            let shell_b = (left_w.union(right_w)).union(thin_w).with(dark_mat).of(GRANITE)
+            let bright_sun = clear(normalize(vec3(0.10, 0.42, 0.90)))
+            let inside_eye = Eye { at: vec3(0.0, 1.05, -1.85), toward: vec3(0.0, 1.05, 0.0), wide: 0.72 }
+            drawn = still(mut p, one(shell_a).and(one(shell_b)), bright_sun, photo(EXPOSURE * 2.5), inside_eye, width, height)
+        } else if VIEW == 5 {
+            // (Glossy wet basalt floor reflecting an off-screen glowing orb behind the camera.)
+            let wet_floor = cuboid(vec3(5.0, 0.15, 5.0))
+                .translate(vec3(0.0, -0.15, 0.0))
+                .with(glazed(vec3(0.06, 0.065, 0.075), roughness: 0.18, coat: 0.0))
+                .of(BASALT)
+            let back_wall = cuboid(vec3(5.0, 2.0, 0.2))
+                .translate(vec3(0.0, 1.8, -3.2))
+                .with(matte(vec3(0.28, 0.27, 0.26)))
+                .of(GRANITE)
+            let offscreen_orb = sphere(0.95)
+                .translate(vec3(0.0, 1.75, 3.1))
+                .with(emissive(vec3(1.0, 0.74, 0.36), vec3(8.0, 3.5, 0.9), roughness: 0.3))
+                .not_matter()
+            let refl_eye = Eye { at: vec3(0.0, 0.95, 1.65), toward: vec3(0.0, 0.0, -1.2), wide: 0.72 }
+            drawn = still(mut p, one(wet_floor).and(one(back_wall)).and(one(offscreen_orb)), night(MOON), photo(EXPOSURE * 2.2), refl_eye, width, height)
+        } else if VIEW == 6 {
+            // (Stone alcove lit by 2-bounce indirect flash GI from a shielded emitter around the corner.)
+            let stone_m = matte(vec3(0.68, 0.66, 0.62))
+            let fl = cuboid(vec3(3.2, 0.15, 3.2)).translate(vec3(0.0, -0.15, 0.0))
+            let ce = cuboid(vec3(3.2, 0.15, 3.2)).translate(vec3(0.0, 2.65, 0.0))
+            let bw = cuboid(vec3(3.2, 1.4, 0.15)).translate(vec3(0.0, 1.25, -2.2))
+            let lw = cuboid(vec3(0.15, 1.4, 3.2)).translate(vec3(-2.4, 1.25, 0.0))
+            let rw = cuboid(vec3(0.15, 1.4, 3.2)).translate(vec3(2.4, 1.25, 0.0))
+            // Interior baffle blocking direct light from the flash orb on the right side.
+            let baffle = cuboid(vec3(0.12, 1.4, 0.95)).translate(vec3(0.45, 1.25, -1.25))
+            let alcove_a = (fl.union(ce)).union(bw).with(stone_m).of(LIMESTONE)
+            let alcove_b = (lw.union(rw)).union(baffle).with(stone_m).of(LIMESTONE)
+            let flash_orb = sphere(0.60)
+                .translate(vec3(1.45, 1.25, -1.25))
+                .with(emissive(vec3(0.82, 0.92, 1.0), vec3(14.0, 16.0, 22.0), roughness: 0.25))
+                .not_matter()
+            let alcove_eye = Eye { at: vec3(-1.15, 1.15, 2.15), toward: vec3(-0.95, 1.10, -2.1), wide: 0.72 }
+            drawn = still(mut p, (one(alcove_a).and(one(alcove_b))).and(one(flash_orb)), night(MOON), photo(EXPOSURE * 2.5), alcove_eye, width, height)
+        } else if VIEW == 7 {
+            // (Suspended clear glass lens projecting dispersed refractive caustics onto sand floor.)
+            let sand_slab = cuboid(vec3(4.0, 0.15, 4.0))
+                .translate(vec3(0.0, -0.15, 0.0))
+                .with(matte(vec3(0.68, 0.60, 0.46)))
+                .of(LIMESTONE)
+            let glass_lens = sphere(0.42)
+                .translate(vec3(0.0, 0.72, 0.0))
+                .with(glass(vec3(0.96, 0.98, 1.0), ior: 1.52, roughness: 0.02))
+                .of(QUARTZ)
+            let caustic_sun = clear(normalize(vec3(0.28, 0.92, 0.25)))
+            let caustic_eye = Eye { at: vec3(0.0, 1.55, 2.15), toward: vec3(0.0, 0.22, -0.15), wide: 0.65 }
+            drawn = still(mut p, one(sand_slab).and(one(glass_lens)), caustic_sun, photo(EXPOSURE), caustic_eye, width, height)
         } else {
             drawn = still(mut p, one(stage()).and(one(staves(STAVES_AT))), sky, look, FARTHEST_POSE_EYE, width, height)
         }
@@ -1125,22 +1210,45 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // The parry the game is built toward (`world::parry`), on the arena's court, from behind
         // the shoulder of the caster the lightning is thrown at: the bolt strikes, meets the
         // sand, leaves its branch of glass hanging and glowing, and the branch breaks and falls.
-        let now = p.parry.at(if LIGHT_JUDGE { 1.2 } else { t })
-        // (The branch's pieces are things of the store from the start, cut when the program is
-        // built, under the court till it breaks: its break moves them, and bakes nothing.)
-        let still = one(arena_courtyard()).and(one(arena_pillars())).and(one(arena_brazier_stands())).and(all(now.pieces))
-        let moving = one(now.bolt).and(one(now.branch))
+        let parry_t = if LIGHT_JUDGE || LIGHT_FAST || REPLAY {
+            if VIEW == 2 { 3.65 } else if VIEW == 1 { 1.6 } else { 1.2 }
+        } else {
+            t
+        }
+        let now = p.parry.at(parry_t)
+        // Broken shards stay in `still` (`Store`) with geometry-only `StateHash` so their
+        // conchoidal geometry bakes once while `finish_fs` evaluates live cooling temperatures
+        // (outer skin + 2,001 K cleaved cores) every frame; bolt, hanging molten branch,
+        // convective heat plume, and compression shockwave ride in `moving`.
+        let still = (one(arena_courtyard()).and(one(arena_pillars()))).and(one(arena_brazier_stands()).and(all(now.pieces)))
+        let moving = one(now.bolt)
+            .and(one(now.branch))
+            .and(one(now.plume))
+            .and(one(now.shockwave))
         let parry_sky = atmosphere(
             vec3(0.62, 0.14, -0.77),
             turbidity: 2.8,
             ground: vec3(0.04, 0.06, 0.09),
             intensity: 0.85,
         )
-        let parry_look = cinema(EXPOSURE * 0.90, bloom_strength: 0.09, bloom_threshold: 1.35)
-        if LIGHT_JUDGE {
-            drawn = p.sight.light_judged_beside(still, moving, parry_sky, parry_look, PARRY_EYE, width, height, LIGHT_AT, LIGHT_LOOKS, LIGHT_RAYS, LIGHT_BOUNCES, LIGHT)
+        let parry_eye = if (LIGHT_JUDGE || LIGHT_FAST || REPLAY) && VIEW == 1 {
+            Eye { at: vec3(-0.85, 1.32, 0.85), toward: vec3(0.40, 1.50, 0.12), wide: 0.46 }
+        } else if (LIGHT_JUDGE || LIGHT_FAST || REPLAY) && VIEW == 2 {
+            Eye { at: vec3(-0.85, 1.18, 0.95), toward: vec3(0.35, 1.36, 0.12), wide: 0.50 }
         } else {
-            drawn = p.sight.draw_beside(still, moving, now.sand, NoSwarm {}, parry_sky, parry_look, PARRY_EYE, width, height)
+            PARRY_EYE
+        }
+        if REPLAY {
+            let parry_look = cinema(EXPOSURE * 0.90, bloom_strength: 0.09, bloom_threshold: 1.35)
+            let focus_dist = length(parry_eye.toward - parry_eye.at)
+            drawn = p.sight.replay_refine_beside(still, moving, parry_sky, parry_look, parry_eye, width, height, REPLAY_LOOKS, REPLAY_RAYS, REPLAY_BOUNCES, REPLAY_APERTURE, focus_dist)
+        } else if LIGHT_FAST {
+            drawn = p.sight.light_capture_beside(still, moving, parry_sky, photo(EXPOSURE * 0.90), parry_eye, width, height, LIGHT_AT, LIGHT)
+        } else if LIGHT_JUDGE {
+            drawn = p.sight.light_judged_beside(still, moving, parry_sky, photo(EXPOSURE * 0.90), parry_eye, width, height, LIGHT_AT, LIGHT_LOOKS, LIGHT_RAYS, LIGHT_BOUNCES, LIGHT)
+        } else {
+            let parry_look = cinema(EXPOSURE * 0.90, bloom_strength: 0.09, bloom_threshold: 1.35)
+            drawn = p.sight.draw_beside(still, moving, now.sand, NoSwarm {}, parry_sky, parry_look, parry_eye, width, height)
         }
     } else if SCENE >= 2 {
         // The creature alone.
@@ -1646,7 +1754,8 @@ fn paced_check<M: Field<Substance>>(
                 rays: RAYS,
                 bounces,
                 light: light_kind,
-                spare: 0,
+                aperture: 0.0,
+                focus_dist: 1.0,
             }
             let traced = traced_said(m, sky, lk, middle, at)
             var ps = paced_begun()
@@ -1774,7 +1883,8 @@ fn rounds_of<M: Field<Substance>>(m: Matter<M>, eye: Eye, order: u32) -> vec2u {
                     rays: RAYS,
                     bounces: 0,
                     light: WHOLE,
-                    spare: 0,
+                    aperture: 0.0,
+                    focus_dist: 1.0,
                 }
                 var s = ps[i]
                 var sd = sds[i]
@@ -1806,7 +1916,8 @@ fn rounds_of<M: Field<Substance>>(m: Matter<M>, eye: Eye, order: u32) -> vec2u {
             rays: RAYS,
             bounces: 0,
             light: WHOLE,
-            spare: 0,
+            aperture: 0.0,
+            focus_dist: 1.0,
         }
         var s = paced_begun()
         var sd = said_begun()

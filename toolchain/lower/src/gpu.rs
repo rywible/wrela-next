@@ -123,6 +123,51 @@ pub struct PipelineCacheKeyInput<'a> {
     pub code: Option<u32>,
 }
 
+/// `TyId`-free snapshot of a [`PipelineKey`] for caching the CPU lowering phase across compiles.
+#[derive(Clone, Debug)]
+pub enum CachedPipelineKeyKind {
+    Compute {
+        kernel: FnId,
+        over: bool,
+        origin: bool,
+        consts: Vec<(usize, usize, ConstArg)>,
+    },
+    Render {
+        vertex: FnId,
+        fragment: FnId,
+        state: wrela_sema::thir::RenderState,
+        consts: Vec<(usize, usize, ConstArg)>,
+    },
+}
+
+/// One recorded pipeline's cached metadata from the CPU lowering phase.
+#[derive(Clone, Debug)]
+pub struct CachedPipelineSpec {
+    pub kind: CachedPipelineKeyKind,
+    pub substs: wrela_sema::OwnedTyTable,
+    pub split_at: usize,
+    pub sites: Vec<Span>,
+    pub targets: Vec<ir::RenderTarget>,
+}
+
+/// Fast RAM cache entry for the entire CPU lowering phase (`cpu_drain` + `inline_cpu` +
+/// `verify_cpu` + `recorded_pipelines_only`), bypassed completely on GPU-shader-only edits.
+#[derive(Clone, Debug)]
+pub struct CachedCpuPhase {
+    pub cpu: ir::Module,
+    pub diags: Vec<Diagnostic>,
+    pub pipelines: Vec<CachedPipelineSpec>,
+}
+
+/// Fast pre-lower RAM cache entry for one GPU pipeline, bypassing MIR -> IR lowering completely
+/// when no reachable definition, type, constant, or build flag changed.
+#[derive(Clone, Debug)]
+pub struct PreLowerHit {
+    pub out: PipelineOut,
+    pub diags: Vec<Diagnostic>,
+    pub uncounted: Vec<(Span, String, u64)>,
+}
+
 /// Persistent cache of optimized GPU pipelines and their emitted shaders, provided by the driver.
 pub trait PipelineCache: Sync {
     /// Returns the content-addressed key for `input`, or `None` if caching is disabled.
@@ -154,10 +199,68 @@ pub trait PipelineCache: Sync {
     /// Stores a computed `std::derive::work` / `strict_work` count under `key`.
     fn put_work(&self, _key: &str, _work: u32) {}
     /// Inlines and optimizes the CPU IR module, optionally serving from an in-memory daemon cache
-    /// keyed by the module's bit-exact fingerprint.
-    fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<()> {
-        ir::opt::inline_cpu(module)
+    /// keyed by the module's bit-exact fingerprint. Returns `Ok(true)` when restored from a
+    /// pre-verified RAM cache entry so the caller can skip redundant `ir::verify`.
+    fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<bool> {
+        ir::opt::inline_cpu(module)?;
+        Ok(false)
     }
+    /// Computes a RAM cache key for the post-hoist CPU IR module (given pre-hoist `cpu` and all
+    /// pipelines' hoisted recipes), returning `Some(key)` when caching is enabled.
+    fn hoist_cpu_key(&self, _cpu: &ir::Module, _pipelines: &[PipelineOut]) -> Option<[u8; 32]> {
+        None
+    }
+    /// Looks up a cached, already-verified post-hoist CPU IR module by `key`.
+    fn get_hoisted_cpu(&self, _key: &[u8; 32]) -> Option<ir::Module> {
+        None
+    }
+    /// Stores a verified post-hoist CPU IR module under `key`.
+    fn put_hoisted_cpu(&self, _key: [u8; 32], _cpu: &ir::Module) {}
+    /// Computes a per-compile digest of shared inputs for pre-lower semantic pipeline caching.
+    fn pre_lower_env(
+        &self,
+        _checked: &wrela_sema::Checked,
+        _data: &crate::BuildData,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+    /// Computes a transitive semantic key for one pipeline directly from `Checked` (before
+    /// MIR -> IR lowering).
+    #[allow(clippy::too_many_arguments)]
+    fn pre_lower_key(
+        &self,
+        _env: &[u8; 32],
+        _checked: &wrela_sema::Checked,
+        _data: &crate::BuildData,
+        _key: &PipelineKey,
+        _targets: &[ir::RenderTarget],
+        _hoist: bool,
+        _code: u32,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+    /// Looks up a cached pre-lower pipeline by semantic key.
+    fn get_pre_lower(&self, _key: &[u8; 32]) -> Option<PreLowerHit> {
+        None
+    }
+    /// Stores a finished pipeline in the pre-lower RAM cache.
+    fn put_pre_lower(&self, _key: [u8; 32], _hit: PreLowerHit) {}
+    /// Computes a CPU-only semantic key (hashing CPU-reachable bodies and only GPU entry
+    /// signatures) so shader-only edits bypass `cpu_drain` + `inline_cpu` + `verify_cpu`.
+    fn cpu_phase_key(
+        &self,
+        _checked: &wrela_sema::Checked,
+        _roots: &crate::Roots,
+        _data: &crate::BuildData,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+    /// Looks up a cached post-inline, verified CPU lowering phase by `key`.
+    fn get_cpu_phase(&self, _key: &[u8; 32]) -> Option<CachedCpuPhase> {
+        None
+    }
+    /// Stores a verified post-inline CPU lowering phase under `key`.
+    fn put_cpu_phase(&self, _key: [u8; 32], _phase: CachedCpuPhase) {}
 }
 
 /// A lowered pipeline: its module and what the manifest says about it.
@@ -657,7 +760,7 @@ impl Interface {
 }
 
 /// A pipeline's interface.
-fn interface(cx: &mut Cx, key: &PipelineKey) -> Interface {
+pub(crate) fn interface(cx: &mut Cx, key: &PipelineKey) -> Interface {
     match key {
         PipelineKey::Compute { kernel, substs, over, origin, .. } => Interface {
             over: *over,
@@ -3038,10 +3141,11 @@ pub(crate) fn pipeline_stage5_finish(
             st.costly = ir::rates::costly_loops(&st.mb.m, &st.quiet, &st.heavy);
             st.static_cost = Some(ir::work::static_cost(&st.mb.m));
             for nan in ir::ranges::find_definite_nans(&st.mb.m) {
-                let at = nan
-                    .at
-                    .or_else(|| st.sites.first().copied())
-                    .unwrap_or_else(|| Span { file: wrela_diag::FileId(0), start: 0, end: 0 });
+                let at = nan.at.or_else(|| st.sites.first().copied()).unwrap_or_else(|| Span {
+                    file: wrela_diag::FileId(0),
+                    start: 0,
+                    end: 0,
+                });
                 let d = Diagnostic::new(
                     codes::E0715,
                     at,
@@ -4441,7 +4545,11 @@ fn hoisted_block_for(
 /// Where CPU code records a command of any pipeline with hoisted values (a dispatch or a draw),
 /// computes the values its same work moved onto the CPU from the uniform block's values as the
 /// shader would, and appends them to the block in a single pass over the CPU module.
-pub(crate) fn record_hoisted_all(cx: &mut Cx, cpu: &mut ir::Module, pipelines: &[PipelineOut]) {
+pub(crate) fn record_hoisted_all(
+    cx: &mut Cx,
+    cpu: &mut ir::Module,
+    pipelines: &[PipelineOut],
+) -> Vec<usize> {
     let by_pipeline: std::collections::HashMap<u32, (&ir::Types, &[ir::hoist::Hoisted])> =
         pipelines
             .iter()
@@ -4450,10 +4558,25 @@ pub(crate) fn record_hoisted_all(cx: &mut Cx, cpu: &mut ir::Module, pipelines: &
             .map(|(i, p)| (i as u32, (&p.module.types, p.hoisted.as_slice())))
             .collect();
     if by_pipeline.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut failed: Vec<(u32, &'static str)> = Vec::new();
+    let mut touched: Vec<usize> = Vec::new();
     for i in 0..cpu.functions.len() {
+        let has_hoisted = ir::visit::any(&cpu.functions[i].body, &mut |s| {
+            matches!(
+                s,
+                ir::Stmt::Eval(ir::Expr::Host(
+                    ir::HostOp::Dispatch { pipeline: p, uniform: Some(_), .. }
+                    | ir::HostOp::Draw { pipeline: p, uniform: Some(_), .. },
+                    _,
+                )) if by_pipeline.contains_key(p)
+            )
+        });
+        if !has_hoisted {
+            continue;
+        }
+        touched.push(i);
         let mut f = std::mem::take(&mut cpu.functions[i]);
         let mut body = std::mem::take(&mut f.body);
         ir::visit::expand(&mut body, &mut |s, out| {
@@ -4561,6 +4684,7 @@ pub(crate) fn record_hoisted_all(cx: &mut Cx, cpu: &mut ir::Module, pipelines: &
     for (pipeline, why) in failed {
         cx.err(Diagnostic::internal(format!("pipeline {pipeline}'s hoisted values: {why}")));
     }
+    touched
 }
 
 /// `recipe` (a hoisted value's, in the GPU module's types `gpu`) as CPU code appended to `out`,

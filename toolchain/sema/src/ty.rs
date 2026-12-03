@@ -1,9 +1,9 @@
 //! Types, interned. A [`TyId`] is cheap to copy and compare; equal types have equal ids.
 
-use elsa::FrozenVec;
-use std::cell::RefCell;
+use elsa::sync::FrozenVec;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 
 macro_rules! id_type {
     ($($(#[$m:meta])* $name:ident;)*) => {$(
@@ -295,11 +295,9 @@ pub enum TyKind {
 /// (each is boxed), so the program's definitions can be shared read-only by everything after
 /// collection while types are still being made.
 pub struct Types {
-    kinds: FrozenVec<Box<TyKind>>,
-    map: RefCell<HashMap<TyKind, TyId>>,
-    /// Each type's size, the nodes of its tree with shared parts counted each time they appear
-    /// (saturating); and its flags, whether it mentions variables, parameters or projections.
-    facts: RefCell<Vec<(u32, u8)>>,
+    /// Each interned type alongside its `(size, flags)` facts: lock-free reads once interned.
+    kinds: FrozenVec<Box<(TyKind, (u32, u8))>>,
+    map: RwLock<HashMap<TyKind, TyId>>,
     pub bool: TyId,
     pub i32: TyId,
     pub u32: TyId,
@@ -323,8 +321,7 @@ impl Types {
     pub fn new() -> Types {
         let mut t = Types {
             kinds: FrozenVec::new(),
-            map: RefCell::new(HashMap::new()),
-            facts: RefCell::new(Vec::new()),
+            map: RwLock::new(HashMap::new()),
             bool: TyId(0),
             i32: TyId(0),
             u32: TyId(0),
@@ -360,7 +357,10 @@ impl Types {
             },
             k => k,
         };
-        let mut map = self.map.borrow_mut();
+        if let Some(&id) = self.map.read().unwrap_or_else(|p| p.into_inner()).get(&kind) {
+            return id;
+        }
+        let mut map = self.map.write().unwrap_or_else(|p| p.into_inner());
         let new = match map.entry(kind) {
             Entry::Occupied(e) => return *e.get(),
             Entry::Vacant(e) => e,
@@ -373,20 +373,23 @@ impl Types {
             TyKind::Projection { .. } => HAS_PARAMS | HAS_PROJECTIONS,
             _ => 0,
         };
-        let mut facts = self.facts.borrow_mut();
         children(new.key(), &mut |c| {
-            let (child_size, child_flags) = facts[c.index()];
+            let (child_size, child_flags) = self.entry(c).1;
             size = size.saturating_add(child_size);
             flags |= child_flags;
         });
-        facts.push((size, flags));
-        self.kinds.push(Box::new(new.key().clone()));
+        self.kinds.push(Box::new((new.key().clone(), (size, flags))));
         new.insert(id);
         id
     }
 
+    #[inline]
+    fn entry(&self, t: TyId) -> &(TyKind, (u32, u8)) {
+        self.kinds.get(t.index()).expect("valid TyId")
+    }
+
     pub fn kind(&self, t: TyId) -> &TyKind {
-        &self.kinds[t.index()]
+        &self.entry(t).0
     }
 
     /// Whether `t` is a run: a slice or `str`.
@@ -398,7 +401,7 @@ impl Types {
     /// what a walk over it that doesn't remember where it's been would visit. See
     /// [`MAX_TYPE_SIZE`].
     pub fn size(&self, t: TyId) -> u32 {
-        self.facts.borrow()[t.index()].0
+        self.entry(t).1.0
     }
 
     /// How many types there are.
@@ -462,17 +465,17 @@ impl Types {
 
     /// Whether a type mentions inference variables.
     pub fn has_vars(&self, t: TyId) -> bool {
-        self.facts.borrow()[t.index()].1 & HAS_VARS != 0
+        self.entry(t).1.1 & HAS_VARS != 0
     }
 
     /// Whether a type mentions generic parameters or projections.
     pub fn has_params(&self, t: TyId) -> bool {
-        self.facts.borrow()[t.index()].1 & HAS_PARAMS != 0
+        self.entry(t).1.1 & HAS_PARAMS != 0
     }
 
     /// Whether a type mentions projections.
     pub fn has_projections(&self, t: TyId) -> bool {
-        self.facts.borrow()[t.index()].1 & HAS_PROJECTIONS != 0
+        self.entry(t).1.1 & HAS_PROJECTIONS != 0
     }
 
     /// Whether any part of `t` satisfies `f`, a test of the part alone.

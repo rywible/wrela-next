@@ -1,0 +1,1978 @@
+#!/usr/bin/env python3
+"""wrela-next unified sub-second devloop (`tools/w`).
+
+One simple CLI for every daily agent task (no fast/full split):
+
+    tools/w check  [--scene N] [--view V] [--size WxH] [-o out.png] [--json]
+    tools/w shot   [SCENE] [VIEW] [-o out.png] [--size WxH] [--set K=V ...]
+    tools/w clip   [SCENE] [VIEW] [-o out.mp4] [--frames N] [--fps F] [--size WxH] [--set K=V ...]
+    tools/w diff   [SCENE] [VIEW] [--ref FILE] [--save-ref] [-o diff.png] [--size WxH] [--json]
+    tools/w sheet  [SCENE] [--views 0,1,2,3 | --frames 4 --step 8] [-o sheet.png] [--size WxH]
+    tools/w probe  [SCENE] [VIEW] [--at X,Y] [--box X,Y,W,H] [--size WxH] [--json]
+    tools/w perf   [SCENE] [VIEW] [--diff] [--save-baseline] [--size WxH] [--serial] [--json]
+    tools/w test   [pkg ...] [--filter STR] [--no-cache]
+    tools/w prune  [--dry-run] [--aggressive]
+    tools/w status
+    tools/w stop
+"""
+
+import argparse
+import concurrent.futures
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOLS = os.path.join(ROOT, "tools")
+TOOLCHAIN = os.path.join(ROOT, "toolchain")
+WRELA_HOME = os.path.expanduser("~/.wrela")
+
+
+def find_main_worktree():
+    """If ROOT is a linked git worktree, returns the main checkout root; else None (0.05 ms on main)."""
+    git_path = os.path.join(ROOT, ".git")
+    if not os.path.isfile(git_path):
+        return None
+    try:
+        line = open(git_path, "r", encoding="utf-8", errors="ignore").readline().strip()
+        if not line.startswith("gitdir:"):
+            return None
+        gitdir = line.split(":", 1)[1].strip()
+        if not os.path.isabs(gitdir):
+            gitdir = os.path.normpath(os.path.join(ROOT, gitdir))
+        parts = os.path.normpath(gitdir).split(os.sep)
+        # .../<main>/.git/worktrees/<name>
+        if len(parts) >= 3 and parts[-2] == "worktrees" and parts[-3] == ".git":
+            main_root = os.sep.join(parts[:-3]) or os.sep
+            if os.path.isdir(main_root) and os.path.realpath(main_root) != os.path.realpath(ROOT):
+                return main_root
+    except OSError:
+        pass
+    return None
+
+
+def toolchain_tree_matches(a_root, b_root):
+    """True when `toolchain/` and `lib/std/` are clean and identical between two git checkouts."""
+    try:
+        for r in (a_root, b_root):
+            st = subprocess.run(
+                ["git", "status", "--porcelain", "--", "toolchain", "lib/std"],
+                cwd=r,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if st.returncode != 0 or st.stdout.strip():
+                return False
+        ta = subprocess.run(
+            ["git", "rev-parse", "HEAD:toolchain", "HEAD:lib/std"],
+            cwd=a_root,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        tb = subprocess.run(
+            ["git", "rev-parse", "HEAD:toolchain", "HEAD:lib/std"],
+            cwd=b_root,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return ta.returncode == 0 and tb.returncode == 0 and ta.stdout == tb.stdout
+    except Exception:
+        return False
+
+
+def resolve_target_dir():
+    env_td = os.environ.get("CARGO_TARGET_DIR")
+    if env_td:
+        return env_td, False, None
+    main_root = find_main_worktree()
+    if main_root:
+        main_target = os.path.join(main_root, "toolchain", "target")
+        if (
+            os.path.isfile(os.path.join(main_target, "release", "wrela"))
+            and os.path.isfile(os.path.join(main_target, "release", "wrela-host"))
+            and toolchain_tree_matches(ROOT, main_root)
+        ):
+            return main_target, True, main_root
+    return os.path.join(TOOLCHAIN, "target"), False, None
+
+
+TARGET_DIR, SHARED_MAIN_TARGET, SHARED_MAIN_ROOT = resolve_target_dir()
+WRELA_BIN = os.path.join(TARGET_DIR, "release", "wrela")
+WRELA_HOST_BIN = os.path.join(TARGET_DIR, "release", "wrela-host")
+WRELA_SIM_BIN = os.path.join(TARGET_DIR, "release", "wrela-sim")
+
+SERVE_ADDR = os.environ.get("WRELA_DEV_ADDR", "127.0.0.1:7755")
+SERVE_URL = f"http://{SERVE_ADDR}"
+SERVE_PID_FILE = os.path.join(WRELA_HOME, "dev-host.pid")
+SERVE_LOG_FILE = os.path.join(WRELA_HOME, "dev-host.log")
+ACTIVITY_FILE = os.path.join(WRELA_HOME, "w-activity")
+PRUNE_STAMP_FILE = os.path.join(WRELA_HOME, ".pruned-at")
+SOAK_STATUS_FILE = os.path.join(WRELA_HOME, "soak-status.json")
+CARGO_LOCK_FILE = os.path.join(WRELA_HOME, "cargo.lock")
+BUILT_STAMP_FILE = os.path.join(TARGET_DIR, ".wrela-built.stamp")
+
+DEFAULT_BUDGET = os.path.join(TOOLS, "cost-budget.json")
+DEFAULT_MACHINES = os.path.join(TOOLS, "machines")
+DEFAULT_CAL = os.path.join(TOOLS, "machines", "calibration", "global_cal.json")
+DEFAULT_TEST_PKGS = ("lib/engine", "lib/kit", "game/world")
+TALLY_RE = re.compile(
+    r"^tally frame (\d+) (\S+) (\d+) (\d+) (\d+)(?: (\d+) (\d+) (\d+)(?: (\d+) (\d+) (\d+))?)?$"
+)
+
+
+def touch_activity():
+    """Marks interactive agent activity so background soak yields immediately, and triggers a
+    non-blocking background cache prune at most once every 30 minutes (0.02 ms stat check)."""
+    try:
+        os.makedirs(WRELA_HOME, exist_ok=True)
+        with open(ACTIVITY_FILE, "w") as f:
+            f.write(f"{time.time():.3f}\n")
+    except OSError:
+        pass
+    maybe_auto_prune()
+
+
+def maybe_auto_prune():
+    """Spawns a detached `tools/w prune --quiet` at most once every 30 min (zero wait)."""
+    if os.environ.get("WRELA_NO_AUTO_PRUNE") == "1":
+        return
+    try:
+        if os.path.isfile(PRUNE_STAMP_FILE):
+            if time.time() - os.path.getmtime(PRUNE_STAMP_FILE) < 1800:
+                return
+        os.makedirs(WRELA_HOME, exist_ok=True)
+        with open(PRUNE_STAMP_FILE, "w") as f:
+            f.write(f"{time.time():.3f}\n")
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "prune", "--quiet"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def newest_toolchain_mtime():
+    """Fast mtime scan of toolchain Rust sources and lib/std. When sharing the main checkout's
+    verified-identical target dir from a newly created linked worktree, scans the main checkout's
+    mtimes so fresh worktree checkout timestamps never trigger a spurious Cargo rebuild."""
+    scan_root = SHARED_MAIN_ROOT if SHARED_MAIN_TARGET and SHARED_MAIN_ROOT else ROOT
+    newest = 0.0
+    for base in (os.path.join(scan_root, "toolchain"), os.path.join(scan_root, "lib", "std")):
+        if not os.path.isdir(base):
+            continue
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if d not in ("target", "fixtures", "tests", ".git")]
+            for fn in fns:
+                if fn.endswith((".rs", ".toml", ".wrela")):
+                    try:
+                        m = os.path.getmtime(os.path.join(dp, fn))
+                        if m > newest:
+                            newest = m
+                    except OSError:
+                        pass
+    return newest
+
+
+def ensure_binaries(need_sim=False):
+    """Builds stale release binaries automatically under a single machine-wide cargo lock."""
+    bins = [WRELA_BIN, WRELA_HOST_BIN] + ([WRELA_SIM_BIN] if need_sim else [])
+    missing = [b for b in bins if not os.path.isfile(b)]
+    stale = False
+    if not missing:
+        stamp_m = os.path.getmtime(BUILT_STAMP_FILE) if os.path.isfile(BUILT_STAMP_FILE) else min(os.path.getmtime(b) for b in bins)
+        stale = newest_toolchain_mtime() > stamp_m
+    if not missing and not stale:
+        return
+    os.makedirs(WRELA_HOME, exist_ok=True)
+    with open(CARGO_LOCK_FILE, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if all(os.path.isfile(b) for b in bins):
+            stamp_m = os.path.getmtime(BUILT_STAMP_FILE) if os.path.isfile(BUILT_STAMP_FILE) else min(os.path.getmtime(b) for b in bins)
+            if newest_toolchain_mtime() <= stamp_m:
+                return
+        prev_host_m = os.path.getmtime(WRELA_HOST_BIN) if os.path.isfile(WRELA_HOST_BIN) else 0.0
+        print("w: rebuilding stale toolchain binaries...", file=sys.stderr, flush=True)
+        env = os.environ.copy()
+        env["CARGO_TARGET_DIR"] = TARGET_DIR
+        cmd = ["cargo", "build", "--release", "--quiet", "--bin", "wrela", "--bin", "wrela-host", "--bin", "wrela-sim"]
+        r = subprocess.run(cmd, cwd=TOOLCHAIN, env=env)
+        if r.returncode != 0:
+            sys.exit(r.returncode)
+        with open(BUILT_STAMP_FILE, "w") as sf:
+            sf.write(f"{time.time():.3f}\n")
+        new_host_m = os.path.getmtime(WRELA_HOST_BIN) if os.path.isfile(WRELA_HOST_BIN) else 0.0
+        if new_host_m != prev_host_m:
+            stop_gpu_host(quiet=True)
+
+
+def exe_stat_stamp(path):
+    try:
+        canon = os.path.realpath(path)
+        st = os.stat(canon)
+        return f"{canon}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
+    except OSError:
+        return ""
+
+
+def daemon_sock_path():
+    """Key daemon socket by binary identity so worktrees sharing `wrela` share 1 warm daemon,
+    while any worktree compiling a modified `toolchain/` gets its own isolated daemon."""
+    env_sock = os.environ.get("WRELA_DAEMON_SOCK")
+    if env_sock:
+        return env_sock
+    stamp = exe_stat_stamp(WRELA_BIN)
+    if not stamp:
+        return os.path.join(WRELA_HOME, "daemon.sock")
+    h = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:10]
+    return os.path.join(WRELA_HOME, f"daemon-{h}.sock")
+
+
+def daemon_rpc_raw(req, timeout=300.0, sock_path=None):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(sock_path or daemon_sock_path())
+        sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        chunks = []
+        while True:
+            b = sock.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+            if b.endswith(b"\n"):
+                break
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    finally:
+        sock.close()
+
+
+def ensure_daemon():
+    sock_path = daemon_sock_path()
+    want = exe_stat_stamp(WRELA_BIN)
+    try:
+        r = daemon_rpc_raw({"op": "ping"}, timeout=1.0, sock_path=sock_path)
+        if r.get("ok") and (not want or r.get("exe_stamp") == want):
+            return
+    except Exception:
+        pass
+    r = subprocess.run(
+        [WRELA_BIN, "daemon", "start", "--socket", sock_path, "--idle-mins", "60"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"failed to start wrela daemon: {r.stderr or r.stdout}")
+
+
+def daemon_rpc(req, timeout=300.0):
+    ensure_daemon()
+    return daemon_rpc_raw(req, timeout=timeout)
+
+
+def load_serve_token():
+    env_tok = os.environ.get("WRELA_SERVE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    port = SERVE_ADDR.rsplit(":", 1)[-1]
+    tok_path = os.path.join(WRELA_HOME, f"serve-token-{port}")
+    try:
+        return open(tok_path).read().strip()
+    except OSError:
+        return ""
+
+
+def http_json(url, payload=None, timeout=180.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    tok = load_serve_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers,
+        method="POST" if data is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def ensure_gpu_host():
+    try:
+        r = http_json(f"{SERVE_URL}/health", timeout=0.5)
+        if r.get("ok"):
+            return
+    except Exception:
+        pass
+    os.makedirs(WRELA_HOME, exist_ok=True)
+    env = os.environ.copy()
+    env.setdefault("WRELA_SERVE_SLOTS", "6")
+    env.setdefault("WRELA_SERVE_IDLE_SECS", "3600")
+    cmd = [os.path.join(TOOLS, "gpu"), "--host", WRELA_HOST_BIN, "--serve", SERVE_ADDR]
+    with open(SERVE_LOG_FILE, "wb") as lf:
+        p = subprocess.Popen(
+            cmd,
+            cwd=ROOT,
+            env=env,
+            stdout=lf,
+            stderr=lf,
+            start_new_session=True,
+        )
+    with open(SERVE_PID_FILE, "w") as f:
+        f.write(str(p.pid))
+    for _ in range(400):
+        try:
+            r = http_json(f"{SERVE_URL}/health", timeout=0.5)
+            if r.get("ok"):
+                return
+        except Exception:
+            time.sleep(0.05)
+    raise RuntimeError(f"warm wrela-host --serve did not start (see {SERVE_LOG_FILE})")
+
+
+def stop_gpu_host(quiet=False):
+    try:
+        http_json(f"{SERVE_URL}/shutdown", {}, timeout=1.5)
+    except Exception:
+        pass
+    if os.path.isfile(SERVE_PID_FILE):
+        try:
+            pid = int(open(SERVE_PID_FILE).read().strip())
+            os.killpg(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            os.remove(SERVE_PID_FILE)
+        except OSError:
+            pass
+    if not quiet:
+        print("w: stopped warm GPU server")
+
+
+def target_name():
+    return "metal" if sys.platform == "darwin" else "vulkan"
+
+
+def parse_size(s):
+    w, h = s.lower().split("x", 1)
+    return int(w), int(h)
+
+
+def parse_set_args(items):
+    out = []
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"--set expects KEY=VALUE, got `{item}`")
+        k, v = item.split("=", 1)
+        out.append([k.strip(), v.strip()])
+    return out
+
+
+def build_key_and_dir(scene, view, target, tally, extra_sets):
+    wt_id = os.environ.get("WRELA_WT_ID") or hashlib.sha256(os.path.realpath(ROOT).encode()).hexdigest()[:10]
+    extra_tag = ""
+    if extra_sets:
+        raw = ",".join(f"{k}={v}" for k, v in sorted(extra_sets))
+        extra_tag = "_" + hashlib.sha256(raw.encode()).hexdigest()[:8]
+    scene_key = f"{wt_id}_s{scene}_v{view}_{target}_{'tally' if tally else 'std'}{extra_tag}"
+    build_dir = os.path.join(WRELA_HOME, "dev-builds", scene_key)
+    return scene_key, build_dir
+
+
+def run_build(pkg, build_dir, target, scene, view, tally=False, extra_sets=None, budget=DEFAULT_BUDGET):
+    sets = [["SCENE", str(scene)], ["VIEW", str(view)]]
+    for k, v in extra_sets or []:
+        sets = [pair for pair in sets if pair[0] != k]
+        sets.append([k, v])
+    req = {
+        "op": "build",
+        "dir": os.path.realpath(os.path.join(ROOT, pkg)),
+        "out": os.path.abspath(build_dir),
+        "target": target,
+        "set": sets,
+        "tally": tally,
+        "budget": os.path.abspath(budget) if budget and os.path.isfile(budget) else None,
+    }
+    return daemon_rpc(req)
+
+
+def print_build_errors(bresp):
+    """Prints build errors cleanly without flooding agent context with unrelated warnings."""
+    raw = bresp.get("stderr") or bresp.get("error") or "build failed\n"
+    blocks = raw.split("\n\n")
+    err_blocks = [b for b in blocks if b.lstrip().startswith("error")]
+    if err_blocks:
+        sys.stderr.write("\n\n".join(err_blocks) + "\n")
+    else:
+        sys.stderr.write(raw[-4000:])
+
+
+def validate_dirty_shaders(build_dir, changed, target):
+    dirty = [f for f in changed if f.endswith(".spv") or f.endswith(".metal")]
+    if not dirty or len(dirty) > 16:
+        return True, 0.0, ""
+    t0 = time.monotonic()
+    if target == "vulkan":
+        spv_val = shutil.which("spirv-val")
+        if not spv_val:
+            return True, 0.0, ""
+        spvs = [os.path.join(build_dir, f) for f in dirty if f.endswith(".spv")]
+        if not spvs:
+            return True, 0.0, ""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(spvs))) as pool:
+            futs = [
+                pool.submit(
+                    subprocess.run,
+                    [spv_val, "--target-env", "vulkan1.3", p],
+                    capture_output=True,
+                    text=True,
+                )
+                for p in spvs
+            ]
+            for f, p in zip(futs, spvs):
+                r = f.result()
+                if r.returncode != 0:
+                    return False, (time.monotonic() - t0) * 1000.0, f"spirv-val {os.path.basename(p)}: {r.stderr or r.stdout}"
+        return True, (time.monotonic() - t0) * 1000.0, ""
+    if target == "metal" and sys.platform == "darwin":
+        r = subprocess.run(
+            [WRELA_BIN, "shaders", build_dir, "--only", ",".join(dirty)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        return r.returncode == 0, (time.monotonic() - t0) * 1000.0, r.stderr or r.stdout
+    return True, 0.0, ""
+
+
+def run_layers():
+    t0 = time.monotonic()
+    r = subprocess.run([sys.executable, os.path.join(TOOLS, "layers"), ROOT], capture_output=True, text=True)
+    return r.returncode == 0, (time.monotonic() - t0) * 1000.0, (r.stdout + r.stderr).strip()
+
+
+def run_wrela_tests(pkgs, filt=None, no_cache=False):
+    t0 = time.monotonic()
+    resp = daemon_rpc(
+        {
+            "op": "test_many",
+            "dirs": [os.path.realpath(os.path.join(ROOT, pkg)) for pkg in pkgs],
+            "filter": filt,
+            "no_cache": no_cache,
+        }
+    )
+    rows = resp.get("results") or []
+    results = list(zip(pkgs, rows))
+    return bool(resp.get("ok")), (time.monotonic() - t0) * 1000.0, results
+
+
+def parse_tally_frames(text):
+    by_frame = {}
+    for raw in text.splitlines():
+        m = TALLY_RE.match(raw.strip())
+        if not m:
+            continue
+        fr = int(m.group(1))
+        by_frame.setdefault(fr, []).append(
+            {
+                "pipeline": m.group(2),
+                "work": int(m.group(3)),
+                "invocations": int(m.group(4)),
+                "stream": int(m.group(5)),
+                "mem_bytes": int(m.group(6) or 0),
+                "tex_ops": int(m.group(7) or 0),
+                "atomic_ops": int(m.group(8) or 0),
+                "lines_64": int(m.group(9) or 0),
+                "lines_128": int(m.group(10) or 0),
+                "tex_lines": int(m.group(11) or 0),
+                "transient_render": False,
+            }
+        )
+    return by_frame
+
+
+def run_sim_from_tallies(build_dir, tallies, baseline=None):
+    """Runs wrela-sim in < 1 ms on a list of tally dicts and returns parsed JSON."""
+    if not tallies or not os.path.isfile(WRELA_SIM_BIN):
+        return None
+    manifest = os.path.join(build_dir, "manifest.json")
+    if not os.path.isfile(manifest):
+        return None
+    tf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    try:
+        json.dump(tallies, tf)
+        tf.close()
+        cmd = [
+            WRELA_SIM_BIN,
+            "predict",
+            "--manifest",
+            manifest,
+            "--tallies",
+            tf.name,
+            "--machines",
+            DEFAULT_MACHINES,
+            "--json",
+        ]
+        if os.path.isfile(DEFAULT_CAL):
+            cmd += ["--cal", DEFAULT_CAL]
+        if baseline and os.path.isfile(baseline):
+            cmd += ["--baseline", baseline]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            return None
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+    finally:
+        try:
+            os.remove(tf.name)
+        except OSError:
+            pass
+
+
+def run_sim_from_log(build_dir, log_chunk, baseline=None, tallies=None):
+    """Runs wrela-sim in < 1 ms: prefers direct race-free per-slot tallies from wrela-host --serve,
+    falling back to captured tally log lines only for older host binaries."""
+    if tallies:
+        res = run_sim_from_tallies(build_dir, tallies, baseline=baseline)
+        if res is not None:
+            return res
+    if not os.path.isfile(WRELA_SIM_BIN):
+        return None
+    by_frame = parse_tally_frames(log_chunk)
+    max_n = max((len(v) for v in by_frame.values()), default=0)
+    if max_n < 4 and os.path.isfile(SERVE_LOG_FILE):
+        try:
+            sz = os.path.getsize(SERVE_LOG_FILE)
+            with open(SERVE_LOG_FILE, "rb") as f:
+                f.seek(max(0, sz - 65536))
+                tail = f.read().decode("utf-8", errors="replace")
+            by_frame = parse_tally_frames(tail)
+            max_n = max((len(v) for v in by_frame.values()), default=0)
+        except OSError:
+            pass
+    if not by_frame:
+        return None
+    complete = [f for f, v in by_frame.items() if len(v) >= max(1, max_n // 2)]
+    return run_sim_from_tallies(build_dir, by_frame[max(complete)], baseline=baseline)
+
+
+def read_soak_alert():
+    if not os.path.isfile(SOAK_STATUS_FILE):
+        return None
+    try:
+        st = json.load(open(SOAK_STATUS_FILE))
+        if not st.get("ok", True):
+            return f"soak ALERT ({st.get('commit', '?')[:7]}): {st.get('summary', 'failed')}"
+    except Exception:
+        pass
+    return None
+
+
+def sim_rows(sim_data):
+    if isinstance(sim_data, list):
+        return sim_data
+    if isinstance(sim_data, dict):
+        return sim_data.get("predictions") or []
+    return []
+
+
+def fmt_sim_summary(sim_data):
+    preds = sim_rows(sim_data)
+    if not preds:
+        return ""
+    wanted = ("m4_air", "m4_pro", "amd_rdna2_handheld", "nvidia_rtx4060")
+    by_name = {p.get("machine", ""): p for p in preds}
+    parts = []
+    for k in wanted:
+        p = by_name.get(k)
+        if p:
+            ms = p.get("overlap_ms") or p.get("predicted_ms") or p.get("total_ms") or 0.0
+            fps = 1000.0 / ms if ms > 0 else 0.0
+            short = k.replace("amd_rdna2_", "").replace("nvidia_", "")
+            parts.append(f"{short}={ms:.1f}ms({fps:.0f}fps)")
+    return " ".join(parts)
+
+
+def cmd_check(args):
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries(need_sim=True)
+    target = target_name()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    scene_key, build_dir = build_key_and_dir(args.scene, args.view, target, True, extra_sets)
+
+    # 1. Run layers check in parallel with incremental daemon build (with NaN/bounds/cost-budget proofs).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_layers = pool.submit(run_layers)
+        t_b0 = time.monotonic()
+        bresp = run_build(
+            "game/scenes",
+            build_dir,
+            target,
+            args.scene,
+            args.view,
+            tally=True,
+            extra_sets=extra_sets,
+            budget=DEFAULT_BUDGET if os.path.isfile(DEFAULT_BUDGET) else None,
+        )
+        t_build = (time.monotonic() - t_b0) * 1000.0
+        layers_ok, t_layers, layers_out = fut_layers.result()
+
+    if not layers_ok:
+        print(f"FAIL layers ({t_layers:.0f} ms):\n{layers_out}", file=sys.stderr)
+        return 1
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return 1
+
+    # 2. Overlap dirty shader validation, parallel cached CPU tests, and warm GPU canary frame!
+    changed = bresp.get("changed", [])
+    ensure_gpu_host()
+    log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0
+    rpc_req = {
+        "build_dir": os.path.abspath(build_dir),
+        "scene_key": scene_key,
+        "frames": 1,
+        "size": [w, h],
+        "fps": 60.0,
+        "settle_if_cold": True,
+        "settle_max": 120,
+        "png_out": os.path.abspath(args.out) if args.out else None,
+        "png_base64": False,
+    }
+
+    def run_gpu():
+        tg0 = time.monotonic()
+        try:
+            resp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+            return True, (time.monotonic() - tg0) * 1000.0, resp, ""
+        except urllib.error.HTTPError as e:
+            return False, (time.monotonic() - tg0) * 1000.0, None, e.read().decode("utf-8", errors="replace")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        fut_sh = pool.submit(validate_dirty_shaders, build_dir, changed, target)
+        fut_tests = pool.submit(run_wrela_tests, DEFAULT_TEST_PKGS)
+        fut_gpu = pool.submit(run_gpu)
+        sh_ok, t_shaders, sh_err = fut_sh.result()
+        tests_ok, t_tests, test_res = fut_tests.result()
+        gpu_http_ok, t_gpu, gresp, gpu_http_err = fut_gpu.result()
+
+    if not sh_ok:
+        print(f"FAIL shaders ({t_shaders:.0f} ms):\n{sh_err}", file=sys.stderr)
+        return 1
+    if not tests_ok:
+        for pkg, r in test_res:
+            if not r.get("ok"):
+                sys.stderr.write(f"FAIL tests {pkg}:\n{r.get('stdout', '')}{r.get('stderr', '')}")
+        return 1
+    if not gpu_http_ok:
+        print(f"FAIL gpu: {gpu_http_err}", file=sys.stderr)
+        return 1
+    if not gresp.get("ok"):
+        print(f"FAIL gpu: {gresp.get('error')}", file=sys.stderr)
+        return 1
+
+    log_chunk = ""
+    if os.path.isfile(SERVE_LOG_FILE):
+        with open(SERVE_LOG_FILE, "rb") as lf:
+            lf.seek(log_offset)
+            log_chunk = lf.read().decode("utf-8", errors="replace")
+    sim_data = run_sim_from_log(build_dir, log_chunk, tallies=gresp.get("tallies"))
+    if sim_data and not extra_sets:
+        maybe_save_head_perf_baseline(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
+    t_total_ms = (time.monotonic() - t_total) * 1000.0
+    total_passed = sum(r.get("passed", 0) for _, r in test_res)
+    soak_alert = read_soak_alert()
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "total_ms": round(t_total_ms, 1),
+                    "layers_ms": round(t_layers, 1),
+                    "build_ms": round(t_build, 1),
+                    "shaders_ms": round(t_shaders, 1),
+                    "tests_ms": round(t_tests, 1),
+                    "tests_passed": total_passed,
+                    "gpu_ms": round(t_gpu, 1),
+                    "swap_ms": round(gresp.get("swap_ms", 0.0), 1),
+                    "run_ms": round(gresp.get("run_ms", 0.0), 1),
+                    "compiled_pipelines": gresp.get("compiled_pipelines", 0),
+                    "hot_swapped": gresp.get("hot_swapped", False),
+                    "png_out": gresp.get("png_out"),
+                    "sim": sim_data,
+                    "soak_alert": soak_alert,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    mode = "hot" if gresp.get("hot_swapped") else "cold"
+    sim_str = fmt_sim_summary(sim_data)
+    print(
+        f"PASS check ({t_total_ms:.0f} ms) | build {t_build:.0f}ms, tests {total_passed} ok ({t_tests:.0f}ms), "
+        f"gpu {mode}/{gresp.get('compiled_pipelines', 0)}p (swap {gresp.get('swap_ms', 0):.0f}ms, run {gresp.get('run_ms', 0):.0f}ms)"
+    )
+    if sim_str:
+        print(f"  sim: {sim_str}")
+    if gresp.get("png_out"):
+        print(f"  png: {gresp['png_out']}")
+    if soak_alert:
+        print(f"  WARN {soak_alert}")
+    return 0
+
+
+def cmd_shot(args):
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    target = target_name()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    # Reuse the canary tally slot when shooting default SCENE 21 VIEW 0 with no extra sets!
+    use_tally = args.scene == 21 and args.view == 0 and not extra_sets
+    scene_key, build_dir = build_key_and_dir(args.scene, args.view, target, use_tally, extra_sets)
+    out_png = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"shot_s{args.scene}_v{args.view}.png"))
+
+    t_b0 = time.monotonic()
+    bresp = run_build("game/scenes", build_dir, target, args.scene, args.view, tally=use_tally, extra_sets=extra_sets)
+    t_build = (time.monotonic() - t_b0) * 1000.0
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return 1
+
+    ensure_gpu_host()
+    rpc_req = {
+        "build_dir": os.path.abspath(build_dir),
+        "scene_key": scene_key,
+        "frames": max(1, args.frames),
+        "size": [w, h],
+        "fps": 60.0,
+        "settle_if_cold": True,
+        "settle_max": 120,
+        "reset": args.reset,
+        "png_out": out_png,
+        "png_base64": False,
+    }
+    try:
+        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+    except urllib.error.HTTPError as e:
+        print(f"FAIL shot: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        return 1
+    if not gresp.get("ok"):
+        print(f"FAIL shot: {gresp.get('error')}", file=sys.stderr)
+        return 1
+    if not extra_sets and args.frames == 1 and not args.reset:
+        maybe_save_head_ref_png(args.scene, args.view, w, h, out_png)
+
+    t_total_ms = (time.monotonic() - t_total) * 1000.0
+    print(
+        f"shot {out_png} ({t_total_ms:.0f} ms | scene={args.scene} view={args.view} {w}x{h} "
+        f"build={t_build:.0f}ms swap={gresp.get('swap_ms', 0):.0f}ms run={gresp.get('run_ms', 0):.0f}ms)"
+    )
+    return 0
+
+
+def cmd_clip(args):
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    target = target_name()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    use_tally = args.scene == 21 and args.view == 0 and not extra_sets
+    scene_key, build_dir = build_key_and_dir(args.scene, args.view, target, use_tally, extra_sets)
+    out_mp4 = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"clip_s{args.scene}_v{args.view}.mp4"))
+
+    t_b0 = time.monotonic()
+    bresp = run_build("game/scenes", build_dir, target, args.scene, args.view, tally=use_tally, extra_sets=extra_sets)
+    t_build = (time.monotonic() - t_b0) * 1000.0
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return 1
+
+    ensure_gpu_host()
+    rpc_req = {
+        "build_dir": os.path.abspath(build_dir),
+        "scene_key": scene_key,
+        "frames": max(1, args.frames),
+        "size": [w, h],
+        "fps": args.fps,
+        "clip_fps": args.fps,
+        "settle_if_cold": True,
+        "settle_max": 120,
+        "reset": args.reset,
+        "mp4_out": out_mp4,
+    }
+    try:
+        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req, timeout=300.0)
+    except urllib.error.HTTPError as e:
+        print(f"FAIL clip: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        return 1
+    if not gresp.get("ok"):
+        print(f"FAIL clip: {gresp.get('error')}", file=sys.stderr)
+        return 1
+
+    t_total_ms = (time.monotonic() - t_total) * 1000.0
+    print(
+        f"clip {out_mp4} ({t_total_ms:.0f} ms | scene={args.scene} view={args.view} {args.frames}f@{args.fps:g}fps {w}x{h} "
+        f"build={t_build:.0f}ms swap={gresp.get('swap_ms', 0):.0f}ms run={gresp.get('run_ms', 0):.0f}ms enc={gresp.get('encode_ms', 0):.0f}ms)"
+    )
+    return 0
+
+
+def cmd_perf(args):
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries(need_sim=True)
+    target = target_name()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    scene_key, build_dir = build_key_and_dir(args.scene, args.view, target, True, extra_sets)
+
+    t_b0 = time.monotonic()
+    bresp = run_build("game/scenes", build_dir, target, args.scene, args.view, tally=True, extra_sets=extra_sets)
+    t_build = (time.monotonic() - t_b0) * 1000.0
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return 1
+
+    ensure_gpu_host()
+    log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0
+    rpc_req = {
+        "build_dir": os.path.abspath(build_dir),
+        "scene_key": scene_key,
+        "frames": 1,
+        "size": [w, h],
+        "fps": 60.0,
+        "settle_if_cold": True,
+        "settle_max": 120,
+        "timestamps": args.timestamps or args.serial,
+        "serial": args.serial,
+    }
+    try:
+        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+    except urllib.error.HTTPError as e:
+        print(f"FAIL perf: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        return 1
+    if not gresp.get("ok"):
+        print(f"FAIL perf: {gresp.get('error')}", file=sys.stderr)
+        return 1
+
+    log_chunk = ""
+    if os.path.isfile(SERVE_LOG_FILE):
+        with open(SERVE_LOG_FILE, "rb") as lf:
+            lf.seek(log_offset)
+            log_chunk = lf.read().decode("utf-8", errors="replace")
+    sim_data = run_sim_from_log(
+        build_dir, log_chunk, baseline=args.baseline, tallies=gresp.get("tallies")
+    )
+    saved_bl = None
+    if args.save_baseline and sim_data:
+        saved_bl = save_perf_baseline_file(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
+    elif sim_data and not extra_sets:
+        maybe_save_head_perf_baseline(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
+
+    head_bl = None
+    if args.diff and not args.baseline:
+        head_bl = load_perf_baseline_file(args.scene, args.view, w, h)
+    t_total_ms = (time.monotonic() - t_total) * 1000.0
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "total_ms": round(t_total_ms, 1),
+                    "build_ms": round(t_build, 1),
+                    "gpu_run_ms": round(gresp.get("run_ms", 0.0), 2),
+                    "timings": gresp.get("timings"),
+                    "sim": sim_data,
+                    "baseline_diff": compute_perf_diff(sim_data, gresp.get("timings"), head_bl) if head_bl else None,
+                    "saved_baseline": saved_bl,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(
+        f"perf scene={args.scene} view={args.view} {w}x{h} ({t_total_ms:.0f} ms | "
+        f"build={t_build:.0f}ms swap={gresp.get('swap_ms', 0):.0f}ms run={gresp.get('run_ms', 0):.1f}ms)"
+    )
+    if saved_bl:
+        print(f"  saved baseline: {saved_bl}")
+    if gresp.get("timings") and isinstance(gresp["timings"], dict):
+        passes = gresp["timings"].get("passes") or []
+        by_lbl = {}
+        for p in passes:
+            by_lbl[p["label"]] = by_lbl.get(p["label"], 0.0) + p["us"] / 1000.0
+        bl_passes = (head_bl or {}).get("passes") or {}
+        top = sorted(by_lbl.items(), key=lambda x: x[1], reverse=True)[:6]
+        if top:
+            parts = []
+            for k, v in top:
+                if k in bl_passes:
+                    dv = v - bl_passes[k]
+                    parts.append(f"{k}={v:.2f}ms({dv:+.2f})")
+                else:
+                    parts.append(f"{k}={v:.2f}ms")
+            print("  top passes: " + ", ".join(parts))
+    preds = sim_rows(sim_data)
+    bl_sim = {r.get("machine", ""): r for r in sim_rows((head_bl or {}).get("sim"))}
+    if preds:
+        hdr_bl = f"  [vs HEAD {(head_bl or {}).get('commit', '?')[:7]}]" if head_bl else ""
+        print(f"  {'machine':<20} {'overlap':>8} {'serial':>8} {'fps':>6}  bottleneck{hdr_bl}")
+        for p in preds:
+            ov = p.get("overlap_ms") or p.get("predicted_ms") or p.get("total_ms") or 0.0
+            sr = p.get("serial_ms") or p.get("predicted_ms") or p.get("total_ms") or 0.0
+            fps = 1000.0 / ov if ov > 0 else 0.0
+            bn = p.get("top_bottleneck") or p.get("bottleneck") or ""
+            delta = ""
+            if "delta_ms" in p and p["delta_ms"] is not None:
+                delta = f" ({p['delta_ms']:+.2f}ms)"
+            elif p.get("machine") in bl_sim:
+                bp = bl_sim[p["machine"]]
+                bov = bp.get("overlap_ms") or bp.get("predicted_ms") or bp.get("total_ms") or 0.0
+                if bov > 0:
+                    dfps = fps - (1000.0 / bov)
+                    delta = f" ({ov - bov:+.2f}ms, {dfps:+.0f}fps)"
+            print(f"  {p.get('machine', '?'):<20} {ov:7.2f}ms {sr:7.2f}ms {fps:5.0f}  {bn}{delta}")
+    elif args.diff and not head_bl:
+        print("  note: no HEAD baseline saved yet (run `tools/w perf --save-baseline` on a clean commit)")
+    return 0
+
+
+REFS_DIR = os.path.join(WRELA_HOME, "refs")
+PERF_BASELINES_DIR = os.path.join(WRELA_HOME, "perf-baselines")
+
+
+def git_head_and_clean():
+    """Returns `(head_short12, is_clean_game_lib)` in ~5 ms."""
+    try:
+        r1 = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        head = r1.stdout.strip() if r1.returncode == 0 else "unknown"
+        r2 = subprocess.run(
+            ["git", "status", "--porcelain", "--", "game", "lib"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        clean = r2.returncode == 0 and not r2.stdout.strip()
+        return head, clean
+    except Exception:
+        return "unknown", False
+
+
+def _ref_png_path(head, scene, view, w, h):
+    return os.path.join(REFS_DIR, f"{head}_s{scene}_v{view}_{w}x{h}.png")
+
+
+def _perf_baseline_path(head, scene, view, w, h):
+    return os.path.join(PERF_BASELINES_DIR, f"{head}_s{scene}_v{view}_{w}x{h}.json")
+
+
+def maybe_save_head_ref_png(scene, view, w, h, src_png):
+    head, clean = git_head_and_clean()
+    if not clean or head == "unknown" or not os.path.isfile(src_png):
+        return
+    dst = _ref_png_path(head, scene, view, w, h)
+    if os.path.isfile(dst):
+        return
+    try:
+        os.makedirs(REFS_DIR, exist_ok=True)
+        tmp = dst + f".{os.getpid()}.tmp"
+        shutil.copy2(src_png, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        pass
+
+
+def _summarize_passes(timings):
+    if not timings or not isinstance(timings, dict):
+        return {}
+    by_lbl = {}
+    for p in timings.get("passes") or []:
+        lbl = p.get("label", "?")
+        by_lbl[lbl] = round(by_lbl.get(lbl, 0.0) + p.get("us", 0.0) / 1000.0, 4)
+    return by_lbl
+
+
+def save_perf_baseline_file(scene, view, w, h, sim_data, timings):
+    head, _ = git_head_and_clean()
+    os.makedirs(PERF_BASELINES_DIR, exist_ok=True)
+    dst = _perf_baseline_path(head, scene, view, w, h)
+    payload = {
+        "commit": head,
+        "scene": scene,
+        "view": view,
+        "size": [w, h],
+        "saved_at": time.time(),
+        "sim": sim_data,
+        "passes": _summarize_passes(timings),
+    }
+    tmp = dst + f".{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp, dst)
+    return dst
+
+
+def maybe_save_head_perf_baseline(scene, view, w, h, sim_data, timings):
+    head, clean = git_head_and_clean()
+    if not clean or head == "unknown":
+        return
+    dst = _perf_baseline_path(head, scene, view, w, h)
+    if os.path.isfile(dst) and not timings:
+        return
+    try:
+        save_perf_baseline_file(scene, view, w, h, sim_data, timings)
+    except OSError:
+        pass
+
+
+def load_perf_baseline_file(scene, view, w, h):
+    head, _ = git_head_and_clean()
+    exact = _perf_baseline_path(head, scene, view, w, h)
+    if os.path.isfile(exact):
+        try:
+            return json.load(open(exact))
+        except Exception:
+            pass
+    # Fall back to the most recent saved baseline for the same scene/view/size.
+    pattern = os.path.join(PERF_BASELINES_DIR, f"*_s{scene}_v{view}_{w}x{h}.json")
+    matches = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    for p in matches:
+        try:
+            return json.load(open(p))
+        except Exception:
+            continue
+    return None
+
+
+def compute_perf_diff(sim_data, timings, baseline):
+    if not baseline:
+        return None
+    bl_sim = {r.get("machine", ""): r for r in sim_rows(baseline.get("sim"))}
+    machines = {}
+    for p in sim_rows(sim_data):
+        m = p.get("machine", "")
+        ov = p.get("overlap_ms") or p.get("predicted_ms") or p.get("total_ms") or 0.0
+        if m in bl_sim:
+            bp = bl_sim[m]
+            bov = bp.get("overlap_ms") or bp.get("predicted_ms") or bp.get("total_ms") or 0.0
+            machines[m] = {
+                "before_ms": round(bov, 3),
+                "after_ms": round(ov, 3),
+                "delta_ms": round(ov - bov, 3),
+                "delta_fps": round((1000.0 / ov - 1000.0 / bov) if ov > 0 and bov > 0 else 0.0, 1),
+            }
+    cur_p = _summarize_passes(timings)
+    bl_p = baseline.get("passes") or {}
+    pass_deltas = {
+        k: round(cur_p[k] - bl_p[k], 3)
+        for k in cur_p
+        if k in bl_p
+    }
+    return {"baseline_commit": baseline.get("commit"), "machines": machines, "passes": pass_deltas}
+
+
+def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=False):
+    extra_sets = extra_sets or []
+    target = target_name()
+    use_tally = scene == 21 and view == 0 and not extra_sets
+    scene_key, build_dir = build_key_and_dir(scene, view, target, use_tally, extra_sets)
+    t_b0 = time.monotonic()
+    bresp = run_build("game/scenes", build_dir, target, scene, view, tally=use_tally, extra_sets=extra_sets)
+    t_build = (time.monotonic() - t_b0) * 1000.0
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return None, t_build
+    ensure_gpu_host()
+    rpc_req = {
+        "build_dir": os.path.abspath(build_dir),
+        "scene_key": scene_key,
+        "frames": max(1, frames),
+        "size": [w, h],
+        "fps": 60.0,
+        "settle_if_cold": True,
+        "settle_max": 120,
+        "reset": reset,
+        "png_out": os.path.abspath(out_png),
+        "png_base64": False,
+    }
+    try:
+        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+    except urllib.error.HTTPError as e:
+        print(f"FAIL render: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        return None, t_build
+    if not gresp.get("ok"):
+        print(f"FAIL render: {gresp.get('error')}", file=sys.stderr)
+        return None, t_build
+    return gresp, t_build
+
+
+def _frame_stats(arr_f32):
+    """Computes numeric image health metrics on an HxWx3 float32 RGB array in [0, 255]."""
+    import numpy as np
+
+    luma = 0.2126 * arr_f32[:, :, 0] + 0.7152 * arr_f32[:, :, 1] + 0.0722 * arr_f32[:, :, 2]
+    pcts = np.percentile(luma, [1, 5, 50, 95, 99])
+    mx = np.max(arr_f32, axis=2)
+    mn = np.min(arr_f32, axis=2)
+    # High-frequency energy (discrete 4-neighbor Laplacian RMS on luma)
+    lap = (
+        -4.0 * luma[1:-1, 1:-1]
+        + luma[:-2, 1:-1]
+        + luma[2:, 1:-1]
+        + luma[1:-1, :-2]
+        + luma[1:-1, 2:]
+    )
+    h, w = luma.shape
+    hh, hw = h // 2, w // 2
+    return {
+        "mean_rgb": [round(float(arr_f32[:, :, c].mean()), 2) for c in range(3)],
+        "mean_luma": round(float(luma.mean()), 2),
+        "luma_pct": {
+            "p01": round(float(pcts[0]), 2),
+            "p05": round(float(pcts[1]), 2),
+            "p50": round(float(pcts[2]), 2),
+            "p95": round(float(pcts[3]), 2),
+            "p99": round(float(pcts[4]), 2),
+        },
+        "black_pct": round(float((mx <= 1.0).mean() * 100.0), 2),
+        "clipped_pct": round(float((mn >= 254.0).mean() * 100.0), 2),
+        "edge_rms": round(float(np.sqrt(np.mean(lap * lap))), 2),
+        "quadrant_luma": {
+            "tl": round(float(luma[:hh, :hw].mean()), 1),
+            "tr": round(float(luma[:hh, hw:].mean()), 1),
+            "bl": round(float(luma[hh:, :hw].mean()), 1),
+            "br": round(float(luma[hh:, hw:].mean()), 1),
+        },
+    }
+
+
+def _draw_banner(img, label):
+    from PIL import ImageDraw
+
+    d = ImageDraw.Draw(img)
+    bw = min(img.width, max(120, len(label) * 7 + 14))
+    d.rectangle([0, 0, bw, 18], fill=(12, 14, 18))
+    d.text((6, 4), label, fill=(235, 240, 245))
+
+
+def cmd_diff(args):
+    """Sub-second before/after visual diff + numeric metrics + 3-panel heatmap PNG."""
+    import math
+    import numpy as np
+    from PIL import Image
+
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    cur_png = os.path.join(WRELA_HOME, f"diff_cur_s{args.scene}_v{args.view}_{os.getpid()}.png")
+    gresp, t_build = _render_still(args.scene, args.view, w, h, cur_png, extra_sets=extra_sets)
+    if gresp is None:
+        return 1
+
+    head, _ = git_head_and_clean()
+    ref_path = os.path.abspath(args.ref) if args.ref else _ref_png_path(head, args.scene, args.view, w, h)
+    if args.save_ref or (not args.ref and not os.path.isfile(ref_path)):
+        os.makedirs(os.path.dirname(ref_path), exist_ok=True)
+        shutil.copy2(cur_png, ref_path)
+        try:
+            os.remove(cur_png)
+        except OSError:
+            pass
+        dt = (time.monotonic() - t_total) * 1000.0
+        if args.json:
+            print(json.dumps({"ok": True, "saved_ref": ref_path, "total_ms": round(dt, 1)}, indent=2))
+        else:
+            print(f"diff: saved reference {ref_path} ({dt:.0f} ms) — edit code and re-run `tools/w diff`")
+        return 0
+
+    if not os.path.isfile(ref_path):
+        print(f"FAIL diff: reference not found: {ref_path}", file=sys.stderr)
+        return 1
+
+    im_ref = Image.open(ref_path).convert("RGB")
+    im_cur = Image.open(cur_png).convert("RGB")
+    if im_ref.size != im_cur.size:
+        im_ref = im_ref.resize(im_cur.size, Image.Resampling.BILINEAR)
+    a_ref = np.asarray(im_ref, dtype=np.float32)
+    a_cur = np.asarray(im_cur, dtype=np.float32)
+    adiff = np.abs(a_cur - a_ref)
+    mae = float(adiff.mean())
+    mse = float(np.mean(adiff * adiff))
+    rmse = math.sqrt(mse)
+    psnr = float("inf") if mse == 0.0 else 20.0 * math.log10(255.0 / rmse)
+    max_diff = float(adiff.max())
+    px_max = adiff.max(axis=2)
+    changed_mask = px_max > 2.0
+    changed_pct = float(changed_mask.mean() * 100.0)
+    bbox = None
+    if changed_mask.any():
+        ys, xs = np.where(changed_mask)
+        bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+
+    # Build 3-panel visual diff: [REF | CURRENT | gain x AMPLIFIED HEATMAP]
+    out_png = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"diff_s{args.scene}_v{args.view}.png"))
+    amp = np.clip(px_max * float(args.gain), 0.0, 255.0)
+    heat = np.zeros_like(a_cur, dtype=np.uint8)
+    heat[:, :, 0] = np.clip(amp * 1.35, 0, 255).astype(np.uint8)
+    heat[:, :, 1] = np.clip((amp - 85.0) * 1.5, 0, 255).astype(np.uint8)
+    heat[:, :, 2] = np.clip((amp - 170.0) * 3.0, 0, 255).astype(np.uint8)
+    im_heat = Image.fromarray(heat, mode="RGB")
+
+    p_ref = im_ref.copy()
+    p_cur = im_cur.copy()
+    _draw_banner(p_ref, f"REF ({os.path.basename(ref_path)[:22]})")
+    _draw_banner(p_cur, f"CURRENT s{args.scene} v{args.view}")
+    _draw_banner(im_heat, f"DIFF x{args.gain:g} (MAE {mae:.2f}, {changed_pct:.1f}%)")
+
+    gap = 4
+    canvas = Image.new("RGB", (im_cur.width * 3 + gap * 2, im_cur.height), (20, 22, 26))
+    canvas.paste(p_ref, (0, 0))
+    canvas.paste(p_cur, (im_cur.width + gap, 0))
+    canvas.paste(im_heat, (im_cur.width * 2 + gap * 2, 0))
+    canvas.save(out_png)
+    try:
+        os.remove(cur_png)
+    except OSError:
+        pass
+
+    stats = _frame_stats(a_cur)
+    dt = (time.monotonic() - t_total) * 1000.0
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "total_ms": round(dt, 1),
+                    "build_ms": round(t_build, 1),
+                    "ref": ref_path,
+                    "diff_png": out_png,
+                    "mae": round(mae, 3),
+                    "rmse": round(rmse, 3),
+                    "psnr_db": None if math.isinf(psnr) else round(psnr, 2),
+                    "max_diff": round(max_diff, 1),
+                    "changed_pct": round(changed_pct, 2),
+                    "changed_bbox": bbox,
+                    "stats": stats,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    psnr_s = "inf" if math.isinf(psnr) else f"{psnr:.2f}dB"
+    bb_s = f" bbox={bbox}" if bbox else ""
+    print(
+        f"diff {out_png} ({dt:.0f} ms | MAE={mae:.2f} RMSE={rmse:.2f} PSNR={psnr_s} "
+        f"max={max_diff:.0f} changed={changed_pct:.1f}%{bb_s})"
+    )
+    print(
+        f"  luma: p05={stats['luma_pct']['p05']:.0f} p50={stats['luma_pct']['p50']:.0f} "
+        f"p95={stats['luma_pct']['p95']:.0f} black={stats['black_pct']:.1f}% clip={stats['clipped_pct']:.1f}%"
+    )
+    return 0
+
+
+def cmd_sheet(args):
+    """One-shot multi-view or multi-time contact sheet PNG via the warm GPU server."""
+    import math
+    from PIL import Image
+
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    tiles = []
+
+    if args.frames is not None:
+        n_tiles = max(2, args.frames)
+        step = max(1, args.step)
+        out_png = os.path.abspath(
+            args.out or os.path.join(WRELA_HOME, f"sheet_s{args.scene}_v{args.view}_{n_tiles}f.png")
+        )
+        for k in range(n_tiles):
+            tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
+            fr = 1 if k == 0 else step
+            gresp, _ = _render_still(
+                args.scene,
+                args.view,
+                w,
+                h,
+                tmp,
+                extra_sets=extra_sets,
+                frames=fr,
+                reset=(k == 0 and args.reset),
+            )
+            if gresp is None:
+                return 1
+            im = Image.open(tmp).convert("RGB")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            fi = gresp.get("frame_index", k * step)
+            _draw_banner(im, f"s{args.scene} v{args.view} f={fi} (t={fi / 60.0:.2f}s)")
+            tiles.append(im)
+        mode_desc = f"{n_tiles}f step={step}"
+    else:
+        views = [int(v.strip()) for v in args.views.split(",") if v.strip()]
+        out_png = os.path.abspath(
+            args.out or os.path.join(WRELA_HOME, f"sheet_s{args.scene}_views.png")
+        )
+        for k, v in enumerate(views):
+            tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
+            gresp, _ = _render_still(args.scene, v, w, h, tmp, extra_sets=extra_sets)
+            if gresp is None:
+                return 1
+            im = Image.open(tmp).convert("RGB")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            _draw_banner(im, f"scene={args.scene} view={v}")
+            tiles.append(im)
+        mode_desc = f"views={','.join(str(v) for v in views)}"
+
+    cols = args.cols or (2 if len(tiles) <= 4 else 3)
+    rows = math.ceil(len(tiles) / cols)
+    gap = 4
+    canvas = Image.new("RGB", (cols * w + (cols - 1) * gap, rows * h + (rows - 1) * gap), (18, 20, 24))
+    for i, im in enumerate(tiles):
+        r, c = divmod(i, cols)
+        canvas.paste(im, (c * (w + gap), r * (h + gap)))
+    canvas.save(out_png)
+    dt = (time.monotonic() - t_total) * 1000.0
+    if args.json:
+        print(json.dumps({"ok": True, "sheet_png": out_png, "tiles": len(tiles), "total_ms": round(dt, 1)}, indent=2))
+    else:
+        print(f"sheet {out_png} ({dt:.0f} ms | scene={args.scene} {mode_desc} {w}x{h} {cols}x{rows})")
+    return 0
+
+
+def cmd_probe(args):
+    """Numeric frame, pixel, and crop diagnostics via the warm GPU server."""
+    import numpy as np
+    from PIL import Image
+
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    tmp = os.path.join(WRELA_HOME, f"probe_{os.getpid()}.png")
+    gresp, t_build = _render_still(args.scene, args.view, w, h, tmp, extra_sets=extra_sets)
+    if gresp is None:
+        return 1
+    arr = np.asarray(Image.open(tmp).convert("RGB"), dtype=np.float32)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+
+    stats = _frame_stats(arr)
+    pixel_info = None
+    if args.at:
+        px, py = [int(v.strip()) for v in args.at.split(",", 1)]
+        px = max(0, min(w - 1, px))
+        py = max(0, min(h - 1, py))
+        rgb = arr[py, px]
+        luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        patch = arr[max(0, py - 2) : min(h, py + 3), max(0, px - 2) : min(w, px + 3)]
+        pixel_info = {
+            "at": [px, py],
+            "rgb_u8": [int(round(rgb[0])), int(round(rgb[1])), int(round(rgb[2]))],
+            "rgb_01": [round(float(rgb[c] / 255.0), 4) for c in range(3)],
+            "luma": round(float(luma), 2),
+            "patch5x5_mean": [round(float(patch[:, :, c].mean()), 2) for c in range(3)],
+            "patch5x5_std": [round(float(patch[:, :, c].std()), 2) for c in range(3)],
+        }
+    box_info = None
+    if args.box:
+        bx, by, bw, bh = [int(v.strip()) for v in args.box.split(",", 3)]
+        x0, y0 = max(0, bx), max(0, by)
+        x1, y1 = min(w, bx + max(1, bw)), min(h, by + max(1, bh))
+        crop = arr[y0:y1, x0:x1]
+        cl = 0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]
+        box_info = {
+            "box": [x0, y0, x1 - x0, y1 - y0],
+            "mean_rgb": [round(float(crop[:, :, c].mean()), 2) for c in range(3)],
+            "std_rgb": [round(float(crop[:, :, c].std()), 2) for c in range(3)],
+            "mean_luma": round(float(cl.mean()), 2),
+            "min_luma": round(float(cl.min()), 2),
+            "max_luma": round(float(cl.max()), 2),
+        }
+
+    dt = (time.monotonic() - t_total) * 1000.0
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "total_ms": round(dt, 1),
+                    "build_ms": round(t_build, 1),
+                    "scene": args.scene,
+                    "view": args.view,
+                    "size": [w, h],
+                    "stats": stats,
+                    "pixel": pixel_info,
+                    "box": box_info,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    lp = stats["luma_pct"]
+    ql = stats["quadrant_luma"]
+    print(
+        f"probe scene={args.scene} view={args.view} {w}x{h} ({dt:.0f} ms) | "
+        f"luma p01={lp['p01']:.0f} p05={lp['p05']:.0f} p50={lp['p50']:.0f} p95={lp['p95']:.0f} p99={lp['p99']:.0f}"
+    )
+    print(
+        f"  mean_rgb={stats['mean_rgb']} black={stats['black_pct']:.1f}% clip={stats['clipped_pct']:.1f}% "
+        f"edge_rms={stats['edge_rms']:.1f} quads=[TL:{ql['tl']:.0f} TR:{ql['tr']:.0f} BL:{ql['bl']:.0f} BR:{ql['br']:.0f}]"
+    )
+    if pixel_info:
+        print(
+            f"  pixel ({pixel_info['at'][0]},{pixel_info['at'][1]}): rgb={pixel_info['rgb_u8']} "
+            f"luma={pixel_info['luma']:.1f} 5x5_std={pixel_info['patch5x5_std']}"
+        )
+    if box_info:
+        print(
+            f"  box {box_info['box']}: mean_rgb={box_info['mean_rgb']} std={box_info['std_rgb']} "
+            f"luma={box_info['mean_luma']:.1f} [{box_info['min_luma']:.0f}..{box_info['max_luma']:.0f}]"
+        )
+    return 0
+
+
+def cmd_test(args):
+    t0 = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    pkgs = args.pkgs or list(DEFAULT_TEST_PKGS)
+    layers_ok, t_layers, layers_out = run_layers()
+    if not layers_ok:
+        print(f"FAIL layers ({t_layers:.0f} ms):\n{layers_out}", file=sys.stderr)
+        return 1
+    ok, t_tests, results = run_wrela_tests(pkgs, filt=args.filter, no_cache=args.no_cache)
+    for pkg, r in results:
+        if not r.get("ok"):
+            sys.stderr.write(f"FAIL {pkg}:\n{r.get('stdout', '')}{r.get('stderr', '')}")
+    if not ok:
+        return 1
+    total_passed = sum(r.get("passed", 0) for _, r in results)
+    detail = ", ".join(f"{p}:{r.get('passed', 0)}" for p, r in results)
+    print(f"PASS test ({(time.monotonic() - t0) * 1000:.0f} ms) | layers ok, {total_passed} passed ({detail})")
+    return 0
+
+
+def _dir_bytes(path):
+    total = 0
+    if not os.path.exists(path):
+        return 0
+    if os.path.isfile(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+    for dp, _, fns in os.walk(path):
+        for fn in fns:
+            try:
+                total += os.path.getsize(os.path.join(dp, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _fmt_mb(n_bytes):
+    if n_bytes >= 1024 ** 3:
+        return f"{n_bytes / (1024 ** 3):.2f} GB"
+    return f"{n_bytes / (1024 ** 2):.1f} MB"
+
+
+def _prune_lru_files(directory, max_mb, max_age_days=7, min_protect_secs=900, exts=None, dry_run=False):
+    """Prunes files under `directory` (recursively) by age + LRU size cap down to 80%."""
+    if not os.path.isdir(directory):
+        return 0
+    now = time.time()
+    max_bytes = max_mb * 1024 * 1024
+    max_age = max_age_days * 86400
+    live = []
+    total = 0
+    freed = 0
+    for dp, _, fns in os.walk(directory):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            age = now - st.st_mtime
+            if fn.endswith(".tmp") and age > 3600:
+                if not dry_run:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                freed += st.st_size
+                continue
+            if exts is not None and not any(fn.endswith(e) for e in exts):
+                continue
+            if age > max_age and age > min_protect_secs:
+                if not dry_run:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                freed += st.st_size
+                continue
+            total += st.st_size
+            live.append((st.st_mtime, st.st_size, age, p))
+    if total > max_bytes:
+        target = int(max_bytes * 0.8)
+        live.sort(key=lambda x: x[0])
+        for _, sz, age, p in live:
+            if total <= target:
+                break
+            if age < min_protect_secs:
+                continue
+            if not dry_run:
+                try:
+                    os.remove(p)
+                except OSError:
+                    continue
+            total -= sz
+            freed += sz
+    return freed
+
+
+def _prune_lru_subdirs(directory, max_mb, keep_newest=4, min_protect_secs=900, dry_run=False):
+    """Prunes oldest immediate subdirectories under `directory` down to 80% of `max_mb`,
+    never touching directories modified within `min_protect_secs` (protects live worktrees)."""
+    if not os.path.isdir(directory):
+        return 0
+    now = time.time()
+    max_bytes = max_mb * 1024 * 1024
+    entries = []
+    total = 0
+    for name in os.listdir(directory):
+        p = os.path.join(directory, name)
+        if not os.path.isdir(p):
+            continue
+        try:
+            mt = os.path.getmtime(p)
+            for dp, _, fns in os.walk(p):
+                for fn in fns[:16]:
+                    try:
+                        mt = max(mt, os.path.getmtime(os.path.join(dp, fn)))
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+        sz = _dir_bytes(p)
+        total += sz
+        entries.append((mt, sz, now - mt, p))
+    entries.sort(key=lambda x: x[0])  # oldest first
+    freed = 0
+    target = int(max_bytes * 0.8)
+    # Keep at least `keep_newest` unless still over max_mb.
+    removable_limit = max(0, len(entries) - keep_newest)
+    for idx, (_, sz, age, p) in enumerate(entries):
+        over_cap = total > max_bytes and total > target
+        over_count = idx < removable_limit and total > target
+        if not over_cap and not over_count:
+            continue
+        if age < min_protect_secs:
+            continue
+        if not dry_run:
+            shutil.rmtree(p, ignore_errors=True)
+        total -= sz
+        freed += sz
+    return freed
+
+
+def _rotate_log(path, max_mb=10, keep_mb=2, dry_run=False):
+    try:
+        sz = os.path.getsize(path)
+    except OSError:
+        return 0
+    limit = max_mb * 1024 * 1024
+    keep = keep_mb * 1024 * 1024
+    if sz <= limit:
+        return 0
+    if not dry_run:
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(0, sz - keep))
+                tail = f.read()
+            with open(path, "wb") as f:
+                f.write(tail)
+        except OSError:
+            return 0
+    return sz - keep
+
+
+def cmd_prune(args):
+    """Automatically prunes stale caches, old build dirs, dead daemons, logs, and Cargo bloat."""
+    dry = args.dry_run
+    agg = args.aggressive
+    protect = 60 if agg else 900  # 15 min protection for concurrent worktrees
+    report = []
+
+    def rec(name, b):
+        if b > 0:
+            report.append((name, b))
+
+    # 1. Pipeline, test, and const caches (content-addressed, shared across worktrees)
+    rec("pipelines", _prune_lru_files(os.path.join(WRELA_HOME, "pipelines"), 512 if agg else 1500, 3 if agg else 7, protect, (".wpv", ".wwk"), dry))
+    rec("test-cache", _prune_lru_files(os.path.join(WRELA_HOME, "test-cache"), 128 if agg else 256, 3 if agg else 7, protect, (".wtc",), dry))
+    rec("consts", _prune_lru_files(os.path.join(WRELA_HOME, "consts"), 128 if agg else 256, 3 if agg else 7, protect, None, dry))
+    rec("refs", _prune_lru_files(REFS_DIR, 64 if agg else 256, 7 if agg else 14, protect, (".png",), dry))
+    rec("perf-baselines", _prune_lru_files(PERF_BASELINES_DIR, 16 if agg else 32, 14 if agg else 30, protect, (".json",), dry))
+
+    # 2. Per-worktree build dirs, gate outputs, host storage, old toolchains, legacy colab
+    rec("dev-builds", _prune_lru_subdirs(os.path.join(WRELA_HOME, "dev-builds"), 384 if agg else 1024, 4 if agg else 8, protect, dry))
+    rec("gate", _prune_lru_subdirs(os.path.join(WRELA_HOME, "gate"), 128 if agg else 512, 1 if agg else 2, protect, dry))
+    rec("host-storage", _prune_lru_subdirs(os.path.join(WRELA_HOME, "host-storage"), 128 if agg else 256, 4 if agg else 8, protect, dry))
+    rec("toolchains", _prune_lru_subdirs(os.path.join(WRELA_HOME, "toolchains"), 128 if agg else 300, 1 if agg else 2, protect, dry))
+
+    colab_dir = os.path.join(WRELA_HOME, "colab")
+    if os.path.isdir(colab_dir):
+        sz = _dir_bytes(colab_dir)
+        if not dry:
+            shutil.rmtree(colab_dir, ignore_errors=True)
+        rec("colab(legacy)", sz)
+
+    # 3. Dead daemon sockets/locks/logs (never touch live daemons)
+    now = time.time()
+    dead_bytes = 0
+    for sock_p in glob.glob(os.path.join(WRELA_HOME, "daemon*.sock")):
+        try:
+            age = now - os.path.getmtime(sock_p)
+        except OSError:
+            continue
+        if age < 600:
+            continue
+        alive = False
+        try:
+            r = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sock_p)
+            alive = bool(r.get("ok"))
+        except Exception:
+            alive = False
+        if not alive:
+            base = sock_p[:-5]
+            for ext in (".sock", ".log", ".lock"):
+                p = base + ext
+                if os.path.exists(p):
+                    try:
+                        dead_bytes += os.path.getsize(p)
+                    except OSError:
+                        pass
+                    if not dry:
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+    rec("dead-daemons", dead_bytes)
+
+    # 4. Log rotation (> 10 MB -> keep last 2 MB)
+    log_freed = 0
+    for lp in glob.glob(os.path.join(WRELA_HOME, "*.log")):
+        log_freed += _rotate_log(lp, max_mb=2 if agg else 10, keep_mb=1 if agg else 2, dry_run=dry)
+    rec("logs", log_freed)
+
+    # 5. Stale /tmp/wrela-* temp files older than 24h
+    tmp_freed = 0
+    for tp in glob.glob("/tmp/wrela-*"):
+        try:
+            if now - os.path.getmtime(tp) > 86400:
+                sz = _dir_bytes(tp)
+                if not dry:
+                    if os.path.isdir(tp):
+                        shutil.rmtree(tp, ignore_errors=True)
+                    else:
+                        os.remove(tp)
+                tmp_freed += sz
+        except OSError:
+            pass
+    rec("tmp", tmp_freed)
+
+    # 6. Cargo target bloat: old debug/ and stale incremental sessions (> 3 days) + old deps if > 16 GB
+    cargo_freed = 0
+    dbg_dir = os.path.join(TARGET_DIR, "debug")
+    if os.path.isdir(dbg_dir):
+        try:
+            if now - os.path.getmtime(dbg_dir) > (86400 if agg else 3 * 86400):
+                sz = _dir_bytes(dbg_dir)
+                if not dry:
+                    shutil.rmtree(dbg_dir, ignore_errors=True)
+                cargo_freed += sz
+        except OSError:
+            pass
+    inc_root = os.path.join(TARGET_DIR, "release", "incremental")
+    if os.path.isdir(inc_root):
+        for crate_dir in os.listdir(inc_root):
+            cp = os.path.join(inc_root, crate_dir)
+            if not os.path.isdir(cp):
+                continue
+            sessions = []
+            for sname in os.listdir(cp):
+                sp = os.path.join(cp, sname)
+                if os.path.isdir(sp):
+                    try:
+                        sessions.append((os.path.getmtime(sp), sp))
+                    except OSError:
+                        pass
+            sessions.sort(reverse=True)
+            # Always keep newest session; prune older ones past 3 days (or immediately on --aggressive)
+            for mt, sp in sessions[1:]:
+                if agg or (now - mt > 3 * 86400):
+                    sz = _dir_bytes(sp)
+                    if not dry:
+                        shutil.rmtree(sp, ignore_errors=True)
+                    cargo_freed += sz
+    if agg or _dir_bytes(TARGET_DIR) > 16 * 1024 ** 3:
+        deps_dir = os.path.join(TARGET_DIR, "release", "deps")
+        if os.path.isdir(deps_dir):
+            cutoff = 86400 if agg else 7 * 86400
+            for fn in os.listdir(deps_dir):
+                p = os.path.join(deps_dir, fn)
+                if not os.path.isfile(p):
+                    continue
+                try:
+                    st = os.stat(p)
+                    if now - st.st_mtime > cutoff:
+                        if not dry:
+                            os.remove(p)
+                        cargo_freed += st.st_size
+                except OSError:
+                    pass
+    rec("cargo-target", cargo_freed)
+
+    if not dry:
+        try:
+            os.makedirs(WRELA_HOME, exist_ok=True)
+            with open(PRUNE_STAMP_FILE, "w") as f:
+                f.write(f"{time.time():.3f}\n")
+        except OSError:
+            pass
+
+    if not args.quiet:
+        total_freed = sum(b for _, b in report)
+        tag = " (dry-run)" if dry else ""
+        if report:
+            detail = ", ".join(f"{k}={_fmt_mb(b)}" for k, b in report)
+            print(f"prune{tag}: freed {_fmt_mb(total_freed)} ({detail})")
+        else:
+            print(f"prune{tag}: already clean")
+        print(f"  disk: ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}")
+    return 0
+
+
+def cmd_status(_args):
+    sock_p = daemon_sock_path()
+    try:
+        d = daemon_rpc_raw({"op": "ping"}, timeout=0.5, sock_path=sock_p)
+        print(f"daemon: running pid={d.get('pid')} sock={os.path.basename(sock_p)} builds={d.get('cached_builds')} tests={d.get('cached_tests')} uptime={d.get('uptime_s', 0):.0f}s")
+    except Exception:
+        print(f"daemon: stopped ({os.path.basename(sock_p)})")
+    # Show any sibling worktree daemons running on other binaries
+    for sp in sorted(glob.glob(os.path.join(WRELA_HOME, "daemon*.sock"))):
+        if os.path.abspath(sp) == os.path.abspath(sock_p):
+            continue
+        try:
+            d2 = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sp)
+            if d2.get("ok"):
+                print(f"  other: pid={d2.get('pid')} sock={os.path.basename(sp)} builds={d2.get('cached_builds')} uptime={d2.get('uptime_s', 0):.0f}s")
+        except Exception:
+            pass
+    try:
+        h = http_json(f"{SERVE_URL}/health", timeout=0.5)
+        slots = ", ".join(f"{s['scene_key']}@f{s['frame_index']}" for s in h.get("slots", [])) or "empty"
+        pooled = h.get("pooled_pipelines")
+        pool_s = f" pooled={pooled}p" if pooled is not None else ""
+        print(f"gpu:    running adapter={h.get('adapter')} slots={len(h.get('slots', []))}/{h.get('max_slots')}{pool_s} [{slots}]")
+    except Exception:
+        print("gpu:    stopped")
+    if os.path.isfile(SOAK_STATUS_FILE):
+        try:
+            st = json.load(open(SOAK_STATUS_FILE))
+            print(f"soak:   {'PASS' if st.get('ok') else 'FAIL'} commit={st.get('commit', '?')[:7]} at={st.get('finished_at', '?')} ({st.get('summary', '')})")
+        except Exception:
+            print("soak:   unreadable status")
+    else:
+        print("soak:   no runs yet")
+    wt_note = " (shared main target)" if SHARED_MAIN_TARGET else ""
+    print(f"disk:   ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}{wt_note}")
+    return 0
+
+
+def cmd_stop(args):
+    stop_gpu_host()
+    socks = [daemon_sock_path()]
+    if getattr(args, "all", False):
+        socks = sorted(set(socks + glob.glob(os.path.join(WRELA_HOME, "daemon*.sock"))))
+    stopped_any = False
+    for sp in socks:
+        try:
+            daemon_rpc_raw({"op": "shutdown"}, timeout=1.0, sock_path=sp)
+            print(f"w: stopped compiler daemon ({os.path.basename(sp)})")
+            stopped_any = True
+        except Exception:
+            pass
+    if not stopped_any:
+        print("w: compiler daemon already stopped")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="tools/w", description="Sub-second wrela-next devloop")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_chk = sub.add_parser("check", help="The single sub-second commit check")
+    p_chk.add_argument("--scene", type=int, default=21)
+    p_chk.add_argument("--view", type=int, default=0)
+    p_chk.add_argument("--size", default="640x360")
+    p_chk.add_argument("--set", action="append", default=[])
+    p_chk.add_argument("-o", "--out", default=None)
+    p_chk.add_argument("--json", action="store_true")
+
+    p_shot = sub.add_parser("shot", help="Render a sub-second still PNG")
+    p_shot.add_argument("scene", nargs="?", type=int, default=21)
+    p_shot.add_argument("view", nargs="?", type=int, default=0)
+    p_shot.add_argument("-o", "--out", default=None)
+    p_shot.add_argument("--size", default="640x360")
+    p_shot.add_argument("--frames", type=int, default=1)
+    p_shot.add_argument("--set", action="append", default=[])
+    p_shot.add_argument("--reset", action="store_true")
+
+    p_clip = sub.add_parser("clip", help="Render a sub-second motion MP4")
+    p_clip.add_argument("scene", nargs="?", type=int, default=21)
+    p_clip.add_argument("view", nargs="?", type=int, default=0)
+    p_clip.add_argument("-o", "--out", default=None)
+    p_clip.add_argument("--frames", type=int, default=16)
+    p_clip.add_argument("--fps", type=float, default=16.0)
+    p_clip.add_argument("--size", default="640x360")
+    p_clip.add_argument("--set", action="append", default=[])
+    p_clip.add_argument("--reset", action="store_true")
+
+    p_diff = sub.add_parser("diff", help="Sub-second before/after visual diff + numeric metrics + heatmap PNG")
+    p_diff.add_argument("scene", nargs="?", type=int, default=21)
+    p_diff.add_argument("view", nargs="?", type=int, default=0)
+    p_diff.add_argument("--ref", default=None, help="Explicit reference PNG (defaults to auto-saved HEAD ref)")
+    p_diff.add_argument("--save-ref", action="store_true", help="Save current render as the HEAD reference")
+    p_diff.add_argument("-o", "--out", default=None)
+    p_diff.add_argument("--size", default="640x360")
+    p_diff.add_argument("--gain", type=float, default=8.0, help="Heatmap amplification factor")
+    p_diff.add_argument("--set", action="append", default=[])
+    p_diff.add_argument("--json", action="store_true")
+
+    p_sheet = sub.add_parser("sheet", help="One-shot multi-view or multi-time contact sheet PNG")
+    p_sheet.add_argument("scene", nargs="?", type=int, default=21)
+    p_sheet.add_argument("--views", default="0,1,2,3", help="Comma-separated view indices")
+    p_sheet.add_argument("--view", type=int, default=0, help="View index when using --frames")
+    p_sheet.add_argument("--frames", type=int, default=None, help="Render N time-spaced snapshots instead of views")
+    p_sheet.add_argument("--step", type=int, default=8, help="Frames between snapshots when using --frames")
+    p_sheet.add_argument("--cols", type=int, default=None)
+    p_sheet.add_argument("-o", "--out", default=None)
+    p_sheet.add_argument("--size", default="480x270")
+    p_sheet.add_argument("--set", action="append", default=[])
+    p_sheet.add_argument("--reset", action="store_true")
+    p_sheet.add_argument("--json", action="store_true")
+
+    p_probe = sub.add_parser("probe", help="Numeric frame, pixel, and crop diagnostics")
+    p_probe.add_argument("scene", nargs="?", type=int, default=21)
+    p_probe.add_argument("view", nargs="?", type=int, default=0)
+    p_probe.add_argument("--at", default=None, help="Inspect pixel X,Y and 5x5 neighborhood")
+    p_probe.add_argument("--box", default=None, help="Inspect crop region X,Y,W,H")
+    p_probe.add_argument("--size", default="640x360")
+    p_probe.add_argument("--set", action="append", default=[])
+    p_probe.add_argument("--json", action="store_true")
+
+    p_perf = sub.add_parser("perf", help="Measure GPU passes + 9-GPU wrela-sim FPS")
+    p_perf.add_argument("scene", nargs="?", type=int, default=21)
+    p_perf.add_argument("view", nargs="?", type=int, default=0)
+    p_perf.add_argument("--size", default="640x360")
+    p_perf.add_argument("--timestamps", action="store_true")
+    p_perf.add_argument("--serial", action="store_true")
+    p_perf.add_argument("--diff", action="store_true", help="Diff against auto-saved HEAD perf baseline")
+    p_perf.add_argument("--save-baseline", action="store_true", help="Save current run as HEAD perf baseline")
+    p_perf.add_argument("--baseline", default=None)
+    p_perf.add_argument("--set", action="append", default=[])
+    p_perf.add_argument("--json", action="store_true")
+
+    p_test = sub.add_parser("test", help="Run layers + cached CPU Wrela tests")
+    p_test.add_argument("pkgs", nargs="*")
+    p_test.add_argument("--filter", default=None)
+    p_test.add_argument("--no-cache", action="store_true")
+
+    p_prune = sub.add_parser("prune", help="Prune old caches, build dirs, dead daemons, logs, and Cargo bloat")
+    p_prune.add_argument("--dry-run", action="store_true")
+    p_prune.add_argument("--aggressive", action="store_true")
+    p_prune.add_argument("--quiet", action="store_true")
+
+    sub.add_parser("status", help="Show daemon, warm GPU server, soak, and disk status")
+    p_stop = sub.add_parser("stop", help="Stop warm daemon and GPU server")
+    p_stop.add_argument("--all", action="store_true", help="Stop daemons for all worktree binaries")
+
+    argv = sys.argv[1:]
+    if not argv or argv[0].startswith("-"):
+        if not argv or argv[0] not in ("-h", "--help"):
+            argv = ["check"] + argv
+    args = ap.parse_args(argv)
+    dispatch = {
+        "check": cmd_check,
+        "shot": cmd_shot,
+        "clip": cmd_clip,
+        "diff": cmd_diff,
+        "sheet": cmd_sheet,
+        "probe": cmd_probe,
+        "perf": cmd_perf,
+        "test": cmd_test,
+        "prune": cmd_prune,
+        "status": cmd_status,
+        "stop": cmd_stop,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

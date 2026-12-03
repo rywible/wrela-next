@@ -11,18 +11,49 @@
 
 use crate::*;
 
+fn verify_fn(m: &Module, i: usize, f: &Function) -> Result<()> {
+    let mut v = Verifier {
+        m,
+        f,
+        defined: vec![false; f.values.len()],
+        visible: vec![false; f.values.len()],
+        scopes: Vec::new(),
+        loops: 0,
+    };
+    v.block(&f.body).map_err(|e| Error::internal(format!("fn{i} `{}`: {}", f.name, e.message())))
+}
+
 pub fn verify(m: &Module) -> Result<()> {
-    for (i, f) in m.functions.iter().enumerate() {
-        let mut v = Verifier {
-            m,
-            f,
-            defined: vec![false; f.values.len()],
-            visible: vec![false; f.values.len()],
-            scopes: Vec::new(),
-            loops: 0,
-        };
-        v.block(&f.body)
-            .map_err(|e| Error::internal(format!("fn{i} `{}`: {}", f.name, e.message())))?;
+    let n = m.functions.len();
+    let threads = std::env::var("WRELA_BUILD_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |k| k.get()))
+        .max(1);
+    if threads <= 1 || n < 32 {
+        for (i, f) in m.functions.iter().enumerate() {
+            verify_fn(m, i, f)?;
+        }
+    } else {
+        let chunk = n.div_ceil(threads);
+        let errs: Vec<Option<Error>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for (c, slice) in m.functions.chunks(chunk).enumerate() {
+                let base = c * chunk;
+                handles.push(s.spawn(move || {
+                    for (j, f) in slice.iter().enumerate() {
+                        if let Err(e) = verify_fn(m, base + j, f) {
+                            return Some(e);
+                        }
+                    }
+                    None
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("ir::verify worker panicked")).collect()
+        });
+        for err in errs.into_iter().flatten() {
+            return Err(err);
+        }
     }
     for e in &m.entry_points {
         if e.function.index() >= m.functions.len() {

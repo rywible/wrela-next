@@ -5,7 +5,7 @@ use crate::defs::*;
 use crate::program::Program;
 use crate::resolve::{add_with_supertraits, param_bounds_closure};
 use crate::ty::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Matches `pattern` (which may mention `vars`) against `ty`, binding `vars` in `subst`.
 pub fn match_ty(p: &Program, pattern: TyId, ty: TyId, vars: &[ParamId], subst: &mut Subst) -> bool {
@@ -267,7 +267,9 @@ pub fn fits_fn_bound(p: &Program, ty: TyId, bound: TyId) -> bool {
             (ps, p.types.subst(def.ret, &subst), modes, true)
         }
         TyKind::Closure(c, env) => {
-            let Some((ps, r, modes)) = p.closure_sigs.borrow().get(c).cloned() else {
+            let Some((ps, r, modes)) =
+                p.closure_sigs.read().unwrap_or_else(|e| e.into_inner()).get(c).cloned()
+            else {
                 return true;
             };
             let generics = c.owner.map(|f| p.fn_all_generics(f)).unwrap_or_default();
@@ -317,32 +319,52 @@ pub(crate) struct ImplQueries {
     known: HashMap<(TyId, TraitId), Vec<Vec<TyId>>>,
 }
 
+#[derive(Default)]
+struct SolverTls {
+    goal_order: crate::program::GoalOrder,
+    solving: (HashSet<(TyId, TraitRef)>, u32),
+    impl_queries: ImplQueries,
+    active_fieldwise: HashSet<(TyId, TraitRef)>,
+    active_builtin: HashSet<(TyId, Lang)>,
+    active_drop: HashSet<TyId>,
+}
+
+thread_local! {
+    static SOLVER_TLS: std::cell::RefCell<SolverTls> = std::cell::RefCell::new(SolverTls::default());
+}
+
 /// [`impl_args`], going `fuel` levels deeper at most.
 fn impl_args_at(p: &Program, ty: TyId, t: TraitId, fuel: u32) -> Vec<Vec<TyId>> {
     let key = (ty, t);
-    let (at, outer_cut) = {
-        let q = &mut *p.impl_queries.borrow_mut();
+    let step = SOLVER_TLS.with(|tls| {
+        let q = &mut tls.borrow_mut().impl_queries;
         if let Some(known) = q.known.get(&key) {
-            return known.clone();
+            return Err(known.clone());
         }
         if let Some(at) = q.active.iter().position(|&k| k == key) {
             q.cut = q.cut.min(at);
-            return Vec::new();
+            return Err(Vec::new());
         }
         q.active.push(key);
-        (q.active.len() - 1, std::mem::replace(&mut q.cut, usize::MAX))
+        Ok((q.active.len() - 1, std::mem::replace(&mut q.cut, usize::MAX)))
+    });
+    let (at, outer_cut) = match step {
+        Ok(v) => v,
+        Err(cached) => return cached,
     };
     let out = impl_args_of(p, ty, t, fuel);
-    let q = &mut *p.impl_queries.borrow_mut();
-    q.active.pop();
-    // An answer that leans on an outer query in progress may change once that one's known.
-    if q.cut >= at {
-        q.known.insert(key, out.clone());
-    }
-    q.cut = q.cut.min(outer_cut);
-    if q.active.is_empty() {
-        q.known.clear();
-    }
+    SOLVER_TLS.with(|tls| {
+        let q = &mut tls.borrow_mut().impl_queries;
+        q.active.pop();
+        // An answer that leans on an outer query in progress may change once that one's known.
+        if q.cut >= at {
+            q.known.insert(key, out.clone());
+        }
+        q.cut = q.cut.min(outer_cut);
+        if q.active.is_empty() {
+            q.known.clear();
+        }
+    });
     out
 }
 
@@ -485,28 +507,35 @@ pub fn implements(p: &Program, ty: TyId, r: &TraitRef) -> bool {
     // A goal that an impl's bounds lead back to isn't met through that impl: alone,
     // `impl<T: Tr> Tr for T` implements `Tr` for nothing.
     let goal = (ty, r.clone());
-    {
-        let (goals, first) = &mut *p.solving.borrow_mut();
-        if goals.is_empty() {
+    let enter = SOLVER_TLS.with(|tls| {
+        let mut s = tls.borrow_mut();
+        if s.solving.0.is_empty() {
             let size =
                 r.args.iter().fold(p.types.size(ty), |n, &a| n.saturating_add(p.types.size(a)));
-            *first = size.min(MAX_TYPE_SIZE);
+            s.solving.1 = size.min(MAX_TYPE_SIZE);
         }
-        if goals.len() >= *first as usize + SOLVE_DEPTH_SLACK {
-            return false;
+        if s.solving.0.len() >= s.solving.1 as usize + SOLVE_DEPTH_SLACK {
+            return Some(false);
         }
-        if !goals.insert(goal.clone()) {
+        if !s.solving.0.insert(goal.clone()) {
             // Met again: through a derivation in progress, it's met (coinductively); through
             // impls' bounds alone, it isn't.
-            let (order, marks) = &*p.goal_order.borrow();
+            let (order, marks) = &s.goal_order;
             let at = order.iter().position(|g| *g == goal);
-            return at.is_some_and(|at| marks.iter().any(|&m| m > at));
+            return Some(at.is_some_and(|at| marks.iter().any(|&m| m > at)));
         }
+        s.goal_order.0.push(goal.clone());
+        None
+    });
+    if let Some(early) = enter {
+        return early;
     }
-    p.goal_order.borrow_mut().0.push(goal.clone());
     let found = find_impl(p, ty, r).is_some();
-    p.solving.borrow_mut().0.remove(&goal);
-    p.goal_order.borrow_mut().0.pop();
+    SOLVER_TLS.with(|tls| {
+        let mut s = tls.borrow_mut();
+        s.solving.0.remove(&goal);
+        s.goal_order.0.pop();
+    });
     found
 }
 
@@ -516,12 +545,21 @@ pub fn implements(p: &Program, ty: TyId, r: &TraitRef) -> bool {
 /// result to the rest). A type that holds itself has it if the rest of its fields do.
 pub fn implements_fieldwise(p: &Program, ty: TyId, r: &TraitRef) -> bool {
     let key = (ty, r.clone());
-    if let Some(&known) = p.fieldwise_impls.borrow().get(&key) {
+    if let Some(&known) = p.fieldwise_impls.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return known;
     }
-    p.fieldwise_impls.borrow_mut().insert(key.clone(), true);
-    let mark = p.goal_order.borrow().0.len();
-    p.goal_order.borrow_mut().1.push(mark);
+    let already_active = SOLVER_TLS.with(|tls| {
+        let mut s = tls.borrow_mut();
+        if !s.active_fieldwise.insert(key.clone()) {
+            return true;
+        }
+        let mark = s.goal_order.0.len();
+        s.goal_order.1.push(mark);
+        false
+    });
+    if already_active {
+        return true;
+    }
     let has = |t: TyId| implements(p, normalize(p, t, None), r);
     let ok = match p.types.kind(ty) {
         TyKind::Adt(a, args) => {
@@ -533,8 +571,15 @@ pub fn implements_fieldwise(p: &Program, ty: TyId, r: &TraitRef) -> bool {
         }
         _ => false,
     };
-    p.goal_order.borrow_mut().1.pop();
-    p.fieldwise_impls.borrow_mut().insert(key, ok);
+    let can_cache = SOLVER_TLS.with(|tls| {
+        let mut s = tls.borrow_mut();
+        s.goal_order.1.pop();
+        s.active_fieldwise.remove(&key);
+        s.active_fieldwise.is_empty() && s.solving.0.is_empty()
+    });
+    if can_cache {
+        p.fieldwise_impls.write().unwrap_or_else(|e| e.into_inner()).insert(key, ok);
+    }
     ok
 }
 
@@ -551,14 +596,25 @@ fn builds_self(p: &Program, t: TraitId) -> bool {
 
 /// Whether `ty` has the structural trait `lang` ([`Lang::is_structural`]).
 pub fn implements_builtin(p: &Program, ty: TyId, lang: Lang) -> bool {
-    if let Some(&known) = p.builtin_impls.borrow().get(&(ty, lang)) {
+    if let Some(&known) = p.builtin_impls.read().unwrap_or_else(|e| e.into_inner()).get(&(ty, lang))
+    {
         return known;
     }
     // Assumed while it's found: a type that holds itself (E0318, reported) doesn't send this
     // round its fields forever.
-    p.builtin_impls.borrow_mut().insert((ty, lang), true);
+    let already_active = SOLVER_TLS.with(|tls| !tls.borrow_mut().active_builtin.insert((ty, lang)));
+    if already_active {
+        return true;
+    }
     let r = implements_builtin_uncached(p, ty, lang);
-    p.builtin_impls.borrow_mut().insert((ty, lang), r);
+    let can_cache = SOLVER_TLS.with(|tls| {
+        let mut s = tls.borrow_mut();
+        s.active_builtin.remove(&(ty, lang));
+        s.active_builtin.is_empty() && s.solving.0.is_empty()
+    });
+    if can_cache {
+        p.builtin_impls.write().unwrap_or_else(|e| e.into_inner()).insert((ty, lang), r);
+    }
     r
 }
 
@@ -680,11 +736,14 @@ pub fn explicit_drop(p: &Program, a: AdtId) -> Option<ImplId> {
 /// destructor (`Vec`, `Box`), or a type that's not known yet (a generic parameter), which may.
 /// Lowering asks again of concrete types.
 pub fn may_need_drop(p: &Program, ty: TyId) -> bool {
-    if let Some(&known) = p.drop_cache.borrow().get(&ty) {
+    if let Some(&known) = p.drop_cache.read().unwrap_or_else(|e| e.into_inner()).get(&ty) {
         return known;
     }
     // Assumed false while it's found: a type that holds itself (E0318) doesn't loop.
-    p.drop_cache.borrow_mut().insert(ty, false);
+    let already_active = SOLVER_TLS.with(|tls| !tls.borrow_mut().active_drop.insert(ty));
+    if already_active {
+        return false;
+    }
     let r = match p.types.kind(ty) {
         TyKind::Tuple(ts) => ts.iter().any(|&t| may_need_drop(p, t)),
         TyKind::Array(e, n) => *n > 0 && may_need_drop(p, *e),
@@ -706,7 +765,14 @@ pub fn may_need_drop(p: &Program, ty: TyId) -> bool {
         }
         _ => false,
     };
-    p.drop_cache.borrow_mut().insert(ty, r);
+    let can_cache = SOLVER_TLS.with(|tls| {
+        let mut s = tls.borrow_mut();
+        s.active_drop.remove(&ty);
+        s.active_drop.is_empty()
+    });
+    if can_cache {
+        p.drop_cache.write().unwrap_or_else(|e| e.into_inner()).insert(ty, r);
+    }
     r
 }
 

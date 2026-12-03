@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -38,11 +40,28 @@ fn default_socket_path() -> PathBuf {
         return PathBuf::from(p);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut h = Sha256::new();
-    h.update(cwd.to_string_lossy().as_bytes());
-    let hex = format!("{:x}", h.finalize());
-    PathBuf::from(home).join(".wrela").join(format!("daemon-{}.sock", &hex[..10]))
+    PathBuf::from(home).join(".wrela").join("daemon.sock")
+}
+
+/// Fast `stat()` identity of the current `wrela` binary (sub-millisecond, avoiding a 42 MiB
+/// SHA-256 read on every client invocation).
+fn exe_stat_stamp() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let meta = std::fs::metadata(&canon).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Some(format!("{}|{}|{}|{}", canon.display(), meta.len(), mtime, ino))
 }
 
 fn parse_sock_and_idle(args: &[String]) -> (PathBuf, u64) {
@@ -77,8 +96,7 @@ fn rpc_call(sock: &Path, req: &serde_json::Value) -> std::io::Result<serde_json:
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
     reader.read_line(&mut resp)?;
-    serde_json::from_str(&resp)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    serde_json::from_str(&resp).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn ping_matches_exe(sock: &Path) -> bool {
@@ -87,6 +105,11 @@ fn ping_matches_exe(sock: &Path) -> bool {
     };
     if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
         return false;
+    }
+    if let Some(want_stamp) = exe_stat_stamp()
+        && let Some(got_stamp) = v.get("exe_stamp").and_then(|x| x.as_str())
+    {
+        return want_stamp == got_stamp;
     }
     let want = wrela_driver::exe_sha256_hex();
     let got = v.get("exe_hash").and_then(|x| x.as_str()).map(String::from);
@@ -158,9 +181,8 @@ fn ensure_running(sock: &Path, idle_mins: u64) -> Result<(), String> {
     let _ = std::fs::remove_file(sock);
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let log_path = sock.with_extension("log");
-    let log_file = std::fs::File::create(&log_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let log_file =
+        std::fs::File::create(&log_path).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
     let log_err = std::fs::OpenOptions::new()
         .append(true)
         .open(&log_path)
@@ -245,11 +267,8 @@ fn cmd_rpc_build(args: &[String]) -> ExitCode {
     }
     let dir = std::fs::canonicalize(&parsed.dir).unwrap_or(parsed.dir.clone());
     let out = parsed.out.unwrap_or_else(|| dir.join("build"));
-    let out = if out.is_absolute() {
-        out
-    } else {
-        std::env::current_dir().unwrap_or_default().join(out)
-    };
+    let out =
+        if out.is_absolute() { out } else { std::env::current_dir().unwrap_or_default().join(out) };
     let optimize = parsed.optimize.map(|l| match l {
         wrela_driver::optimize::Level::Size => "size",
         wrela_driver::optimize::Level::Speed => "speed",
@@ -292,10 +311,7 @@ fn cmd_rpc_build(args: &[String]) -> ExitCode {
         if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             let ms = resp.get("elapsed_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let files = resp.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
-            let changed = resp
-                .get("changed")
-                .and_then(|v| v.as_array())
-                .map_or(0, Vec::len);
+            let changed = resp.get("changed").and_then(|v| v.as_array()).map_or(0, Vec::len);
             let hit = resp.get("fast_hit").and_then(|v| v.as_bool()).unwrap_or(false);
             let tag = if hit { " [unchanged]" } else { "" };
             eprintln!(
@@ -327,13 +343,14 @@ fn cmd_rpc_check(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let dir = std::fs::canonicalize(&parsed.dir).unwrap_or(parsed.dir.clone());
-    let resp = match rpc_call(&sock, &serde_json::json!({"op": "check", "dir": dir.to_string_lossy()})) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("error: daemon RPC failed: {e}");
-            return ExitCode::from(2);
-        }
-    };
+    let resp =
+        match rpc_call(&sock, &serde_json::json!({"op": "check", "dir": dir.to_string_lossy()})) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: daemon RPC failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
     if parsed.json {
         println!("{resp}");
     } else if let Some(s) = resp.get("stderr").and_then(|v| v.as_str()) {
@@ -400,24 +417,61 @@ fn cmd_rpc_test(args: &[String]) -> ExitCode {
     }
 }
 
-/// Fast recursive stat fingerprint of all `.wrela` and `wrela.toml` files under the repo roots
-/// referenced by a package. When identical to the previous build of the same request key AND the
-/// output directory still holds `.wrela-build`, no files changed since the last build.
-fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
-    let mut roots = vec![pkg_dir.to_path_buf()];
-    // Walk up to find repo root (containing `lib/` and `game/`) so dependency edits always bust.
+/// Collects `pkg_dir`, its transitive `[dependencies]` path targets from `wrela.toml`, and any
+/// workspace `lib/std` directory so dependency edits always bust while unrelated sibling/downstream
+/// packages stay memoized.
+fn package_stat_roots(pkg_dir: &Path) -> Vec<PathBuf> {
+    let mut visited: Vec<PathBuf> = Vec::new();
+    let mut queue: Vec<PathBuf> =
+        vec![std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf())];
+    // Include workspace `lib/std` if we are inside a checkout so std edits always bust.
     let mut cur = pkg_dir;
     while let Some(p) = cur.parent() {
-        if p.join("lib").is_dir() && p.join("game").is_dir() {
-            roots.clear();
-            roots.push(p.join("lib"));
-            roots.push(p.join("game"));
+        let std_dir = p.join("lib").join("std");
+        if std_dir.is_dir() {
+            queue.push(std::fs::canonicalize(&std_dir).unwrap_or(std_dir));
             break;
         }
         cur = p;
     }
+    while let Some(d) = queue.pop() {
+        if visited.contains(&d) {
+            continue;
+        }
+        visited.push(d.clone());
+        let toml_path = d.join("wrela.toml");
+        if let Ok(text) = std::fs::read_to_string(&toml_path) {
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with('#') {
+                    continue;
+                }
+                if let Some(pos) = t.find("path") {
+                    let rest = &t[pos + 4..];
+                    if let Some(eq) = rest.find('=') {
+                        let after = rest[eq + 1..].trim();
+                        if let Some(stripped) = after.strip_prefix('"')
+                            && let Some(end) = stripped.find('"')
+                        {
+                            let rel = &stripped[..end];
+                            let dep = d.join(rel);
+                            if dep.is_dir() {
+                                queue.push(std::fs::canonicalize(&dep).unwrap_or(dep));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Fast recursive stat fingerprint of all `.wrela` and `wrela.toml` files under `pkg_dir` and its
+/// transitive package dependencies.
+fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
     let mut entries: Vec<(PathBuf, u64, u128)> = Vec::new();
-    let mut stack = roots;
+    let mut stack = package_stat_roots(pkg_dir);
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for ent in rd.flatten() {
@@ -463,6 +517,40 @@ struct CachedBuildRecord {
     times: String,
 }
 
+struct CachedTestRecord {
+    tree_hash: [u8; 32],
+    passed: usize,
+    failed: usize,
+    stdout: String,
+    stderr: String,
+    ok: bool,
+}
+
+struct CachedCheckRecord {
+    tree_hash: [u8; 32],
+    errors: usize,
+    stderr: String,
+    ok: bool,
+}
+
+struct DaemonMemo {
+    builds: HashMap<String, CachedBuildRecord>,
+    tests: HashMap<String, CachedTestRecord>,
+    checks: HashMap<String, CachedCheckRecord>,
+}
+
+struct DaemonState {
+    started: Instant,
+    exe_stamp: Option<String>,
+    requests: AtomicU64,
+    active_jobs: AtomicUsize,
+    cached_builds: AtomicUsize,
+    cached_tests: AtomicUsize,
+    last_activity_ms: AtomicU64,
+    shutdown: AtomicBool,
+    memo: Mutex<DaemonMemo>,
+}
+
 fn serve_internal(args: &[String]) -> ExitCode {
     let (sock, idle_mins) = parse_sock_and_idle(args);
     if let Some(parent) = sock.parent() {
@@ -478,26 +566,45 @@ fn serve_internal(args: &[String]) -> ExitCode {
     };
     let _ = listener.set_nonblocking(true);
 
-    let started = Instant::now();
-    let mut last_req = Instant::now();
-    let mut requests = 0u64;
-    let mut build_memo: HashMap<String, CachedBuildRecord> = HashMap::new();
-    let idle_limit = Duration::from_secs(idle_mins.max(1) * 60);
+    let state = Arc::new(DaemonState {
+        started: Instant::now(),
+        exe_stamp: exe_stat_stamp(),
+        requests: AtomicU64::new(0),
+        active_jobs: AtomicUsize::new(0),
+        cached_builds: AtomicUsize::new(0),
+        cached_tests: AtomicUsize::new(0),
+        last_activity_ms: AtomicU64::new(0),
+        shutdown: AtomicBool::new(false),
+        memo: Mutex::new(DaemonMemo {
+            builds: HashMap::new(),
+            tests: HashMap::new(),
+            checks: HashMap::new(),
+        }),
+    });
+    let idle_limit_ms = idle_mins.max(1) * 60 * 1000;
 
     loop {
+        if state.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                last_req = Instant::now();
-                requests += 1;
-                let shutdown = handle_conn(stream, started, requests, &mut build_memo);
-                if shutdown {
-                    break;
-                }
+                let now_ms = state.started.elapsed().as_millis() as u64;
+                state.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                state.requests.fetch_add(1, Ordering::Relaxed);
+                let st = Arc::clone(&state);
+                let _ = std::thread::Builder::new().name("wrela-rpc".into()).spawn(move || {
+                    handle_conn(stream, &st);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if last_req.elapsed() >= idle_limit {
+                let now_ms = state.started.elapsed().as_millis() as u64;
+                let last_ms = state.last_activity_ms.load(Ordering::Relaxed);
+                if state.active_jobs.load(Ordering::Acquire) == 0
+                    && now_ms.saturating_sub(last_ms) >= idle_limit_ms
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -511,70 +618,123 @@ fn serve_internal(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn handle_conn(
-    mut stream: UnixStream,
-    started: Instant,
-    requests: u64,
-    build_memo: &mut HashMap<String, CachedBuildRecord>,
-) -> bool {
+fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
     let Ok(cloned) = stream.try_clone() else {
-        return false;
+        return;
     };
     let mut reader = BufReader::new(cloned);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-        return false;
+        return;
     }
     let req: serde_json::Value = match serde_json::from_str(&line) {
         Ok(v) => v,
         Err(e) => {
-            let _ = writeln!(stream, "{}", serde_json::json!({"ok": false, "error": e.to_string()}));
-            return false;
+            let _ =
+                writeln!(stream, "{}", serde_json::json!({"ok": false, "error": e.to_string()}));
+            return;
         }
     };
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
-    let (resp, shutdown) = match op {
-        "ping" => (
-            serde_json::json!({
-                "ok": true,
-                "pid": std::process::id(),
-                "exe_hash": wrela_driver::exe_sha256_hex(),
-                "uptime_s": started.elapsed().as_secs_f64(),
-                "requests": requests,
-                "cached_builds": build_memo.len(),
-            }),
-            false,
-        ),
-        "shutdown" => (serde_json::json!({"ok": true}), true),
-        "check" => (handle_check(&req), false),
-        "test" => (handle_test(&req), false),
-        "build" => (handle_build(&req, build_memo), false),
-        _ => (serde_json::json!({"ok": false, "error": format!("unknown op `{op}`")}), false),
+    // Answer `ping` and `shutdown` immediately without waiting behind active worktree builds!
+    let resp = match op {
+        "ping" => serde_json::json!({
+            "ok": true,
+            "pid": std::process::id(),
+            "exe_stamp": state.exe_stamp,
+            "exe_hash": wrela_driver::exe_sha256_hex(),
+            "uptime_s": state.started.elapsed().as_secs_f64(),
+            "requests": state.requests.load(Ordering::Relaxed),
+            "active_jobs": state.active_jobs.load(Ordering::Relaxed),
+            "cached_builds": state.cached_builds.load(Ordering::Relaxed),
+            "cached_tests": state.cached_tests.load(Ordering::Relaxed),
+        }),
+        "shutdown" => {
+            state.shutdown.store(true, Ordering::Release);
+            serde_json::json!({"ok": true})
+        }
+        "check" | "test" | "test_many" | "build" => {
+            state.active_jobs.fetch_add(1, Ordering::AcqRel);
+            let mut memo = state.memo.lock().unwrap_or_else(|p| p.into_inner());
+            let r = match op {
+                "check" => handle_check(&req, &mut memo.checks),
+                "test" => handle_test(&req, &mut memo.tests),
+                "test_many" => handle_test_many(&req, &mut memo.tests),
+                "build" => handle_build(&req, &mut memo.builds),
+                _ => unreachable!(),
+            };
+            state.cached_builds.store(memo.builds.len(), Ordering::Relaxed);
+            state.cached_tests.store(memo.tests.len(), Ordering::Relaxed);
+            drop(memo);
+            let now_ms = state.started.elapsed().as_millis() as u64;
+            state.last_activity_ms.store(now_ms, Ordering::Relaxed);
+            state.active_jobs.fetch_sub(1, Ordering::AcqRel);
+            r
+        }
+        _ => serde_json::json!({"ok": false, "error": format!("unknown op `{op}`")}),
     };
     let _ = writeln!(stream, "{resp}");
     let _ = stream.flush();
-    shutdown
 }
 
-fn handle_check(req: &serde_json::Value) -> serde_json::Value {
+fn handle_check(
+    req: &serde_json::Value,
+    check_memo: &mut HashMap<String, CachedCheckRecord>,
+) -> serde_json::Value {
     let t0 = Instant::now();
     let dir = PathBuf::from(req.get("dir").and_then(|v| v.as_str()).unwrap_or(""));
+    let tree_hash = stat_tree_digest(&dir);
+    let key = dir.to_string_lossy().into_owned();
+    if let Some(prev) = check_memo.get(&key)
+        && prev.tree_hash == tree_hash
+    {
+        return serde_json::json!({
+            "ok": prev.ok,
+            "fast_hit": true,
+            "errors": prev.errors,
+            "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
+            "stderr": prev.stderr,
+        });
+    }
     let out = wrela_driver::check(&dir);
     let errs: Vec<_> = out.diagnostics.iter().filter(|d| d.is_error()).cloned().collect();
     let stderr = wrela_diag::render::render_all(&out.sources, &errs);
+    let ok = errs.is_empty();
+    let errors = errs.len();
+    check_memo.insert(key, CachedCheckRecord { tree_hash, errors, stderr: stderr.clone(), ok });
     serde_json::json!({
-        "ok": errs.is_empty(),
-        "errors": errs.len(),
+        "ok": ok,
+        "fast_hit": false,
+        "errors": errors,
         "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
         "stderr": stderr,
     })
 }
 
-fn handle_test(req: &serde_json::Value) -> serde_json::Value {
+fn handle_test(
+    req: &serde_json::Value,
+    test_memo: &mut HashMap<String, CachedTestRecord>,
+) -> serde_json::Value {
     let t0 = Instant::now();
     let dir = PathBuf::from(req.get("dir").and_then(|v| v.as_str()).unwrap_or(""));
     let filter = req.get("filter").and_then(|v| v.as_str());
     let no_cache = req.get("no_cache").and_then(|v| v.as_bool()).unwrap_or(false);
+    let tree_hash = stat_tree_digest(&dir);
+    let key = format!("{}|{:?}", dir.display(), filter);
+    if !no_cache
+        && let Some(prev) = test_memo.get(&key)
+        && prev.tree_hash == tree_hash
+    {
+        return serde_json::json!({
+            "ok": prev.ok,
+            "fast_hit": true,
+            "passed": prev.passed,
+            "failed": prev.failed,
+            "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
+            "stdout": prev.stdout,
+            "stderr": prev.stderr,
+        });
+    }
     let out = if no_cache {
         wrela_driver::test_uncached(&dir, filter)
     } else {
@@ -598,17 +758,183 @@ fn handle_test(req: &serde_json::Value) -> serde_json::Value {
     }
     let stderr = wrela_diag::render::render_all(&out.sources, &err_diags);
     let has_err = out.diagnostics.iter().any(|d| d.is_error());
+    let ok = !has_err && failed == 0;
     stdout.push_str(&format!(
         "{passed} passed, {failed} failed ({:.1} ms)\n",
         t0.elapsed().as_secs_f64() * 1e3
     ));
+    if ok && !no_cache {
+        test_memo.insert(
+            key,
+            CachedTestRecord {
+                tree_hash,
+                passed,
+                failed,
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+                ok,
+            },
+        );
+    }
     serde_json::json!({
-        "ok": !has_err && failed == 0,
+        "ok": ok,
+        "fast_hit": false,
         "passed": passed,
         "failed": failed,
         "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
         "stdout": stdout,
         "stderr": stderr,
+    })
+}
+
+fn handle_test_many(
+    req: &serde_json::Value,
+    test_memo: &mut HashMap<String, CachedTestRecord>,
+) -> serde_json::Value {
+    let t0 = Instant::now();
+    let dirs: Vec<PathBuf> = req
+        .get("dirs")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|s| s.as_str().map(PathBuf::from)).collect())
+        .unwrap_or_default();
+    let filter = req.get("filter").and_then(|v| v.as_str()).map(String::from);
+    let no_cache = req.get("no_cache").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut cached_results: Vec<Option<serde_json::Value>> = vec![None; dirs.len()];
+    let mut dirty: Vec<(usize, PathBuf, String, [u8; 32])> = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let tree_hash = stat_tree_digest(dir);
+        let key = format!("{}|{:?}", dir.display(), filter.as_deref());
+        if !no_cache
+            && let Some(prev) = test_memo.get(&key)
+            && prev.tree_hash == tree_hash
+        {
+            cached_results[i] = Some(serde_json::json!({
+                "dir": dir.to_string_lossy(),
+                "ok": prev.ok,
+                "fast_hit": true,
+                "passed": prev.passed,
+                "failed": prev.failed,
+                "stdout": prev.stdout,
+                "stderr": prev.stderr,
+            }));
+        } else {
+            dirty.push((i, dir.clone(), key, tree_hash));
+        }
+    }
+
+    let ran: Vec<(usize, String, [u8; 32], PathBuf, bool, usize, usize, String, String)> =
+        if dirty.len() <= 1 {
+            dirty
+                .into_iter()
+                .map(|(i, dir, key, th)| {
+                    let out = if no_cache {
+                        wrela_driver::test_uncached(&dir, filter.as_deref())
+                    } else {
+                        wrela_driver::test(&dir, filter.as_deref())
+                    };
+                    let mut stdout = String::new();
+                    let mut err_diags: Vec<_> =
+                        out.diagnostics.iter().filter(|d| d.is_error()).cloned().collect();
+                    let mut passed = 0usize;
+                    let mut failed = 0usize;
+                    for r in &out.results {
+                        if r.failure.is_none() {
+                            passed += 1;
+                            stdout.push_str(&format!("ok {}\n", r.name));
+                        } else {
+                            failed += 1;
+                            stdout.push_str(&format!("FAILED {}\n", r.name));
+                            if let Some(f) = &r.failure {
+                                err_diags.push(f.clone());
+                            }
+                        }
+                    }
+                    let stderr = wrela_diag::render::render_all(&out.sources, &err_diags);
+                    let ok = !out.diagnostics.iter().any(|d| d.is_error()) && failed == 0;
+                    (i, key, th, dir, ok, passed, failed, stdout, stderr)
+                })
+                .collect()
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = dirty
+                    .into_iter()
+                    .map(|(i, dir, key, th)| {
+                        let flt = filter.clone();
+                        s.spawn(move || {
+                            let out = if no_cache {
+                                wrela_driver::test_uncached(&dir, flt.as_deref())
+                            } else {
+                                wrela_driver::test(&dir, flt.as_deref())
+                            };
+                            let mut stdout = String::new();
+                            let mut err_diags: Vec<_> =
+                                out.diagnostics.iter().filter(|d| d.is_error()).cloned().collect();
+                            let mut passed = 0usize;
+                            let mut failed = 0usize;
+                            for r in &out.results {
+                                if r.failure.is_none() {
+                                    passed += 1;
+                                    stdout.push_str(&format!("ok {}\n", r.name));
+                                } else {
+                                    failed += 1;
+                                    stdout.push_str(&format!("FAILED {}\n", r.name));
+                                    if let Some(f) = &r.failure {
+                                        err_diags.push(f.clone());
+                                    }
+                                }
+                            }
+                            let stderr = wrela_diag::render::render_all(&out.sources, &err_diags);
+                            let ok = !out.diagnostics.iter().any(|d| d.is_error()) && failed == 0;
+                            (i, key, th, dir, ok, passed, failed, stdout, stderr)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("test worker panicked")).collect()
+            })
+        };
+
+    for (i, key, tree_hash, dir, ok, passed, failed, stdout, stderr) in ran {
+        if ok && !no_cache {
+            test_memo.insert(
+                key,
+                CachedTestRecord {
+                    tree_hash,
+                    passed,
+                    failed,
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                    ok,
+                },
+            );
+        }
+        cached_results[i] = Some(serde_json::json!({
+            "dir": dir.to_string_lossy(),
+            "ok": ok,
+            "fast_hit": false,
+            "passed": passed,
+            "failed": failed,
+            "stdout": stdout,
+            "stderr": stderr,
+        }));
+    }
+
+    let results: Vec<serde_json::Value> = cached_results.into_iter().flatten().collect();
+    let all_ok = results.iter().all(|r| r.get("ok").and_then(|v| v.as_bool()) == Some(true));
+    let total_passed: usize = results
+        .iter()
+        .map(|r| r.get("passed").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        .sum();
+    let total_failed: usize = results
+        .iter()
+        .map(|r| r.get("failed").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+        .sum();
+    serde_json::json!({
+        "ok": all_ok,
+        "passed": total_passed,
+        "failed": total_failed,
+        "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
+        "results": results,
     })
 }
 
@@ -640,10 +966,8 @@ fn handle_build(
     let target = req.get("target").and_then(|v| v.as_str()).and_then(wrela_abi::Target::parse);
     let debug = req.get("debug").and_then(|v| v.as_bool()).unwrap_or(false);
     let testing = req.get("testing").and_then(|v| v.as_bool()).unwrap_or(false);
-    let optimize = req
-        .get("optimize")
-        .and_then(|v| v.as_str())
-        .and_then(wrela_driver::optimize::Level::parse);
+    let optimize =
+        req.get("optimize").and_then(|v| v.as_str()).and_then(wrela_driver::optimize::Level::parse);
     let relaxed_simd = req.get("relaxed_simd").and_then(|v| v.as_bool()).unwrap_or(false);
     let exact = req.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
     let tally = req.get("tally").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -667,16 +991,28 @@ fn handle_build(
         .unwrap_or_default();
     let budget_path = req.get("budget").and_then(|v| v.as_str()).map(PathBuf::from);
 
+    let budget_stamp = budget_path
+        .as_ref()
+        .and_then(|p| {
+            std::fs::metadata(p).ok().map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!("{}|{}|{}", p.display(), m.len(), mt)
+            })
+        })
+        .unwrap_or_default();
     let exe_tag = wrela_driver::exe_sha256_hex().unwrap_or_default();
     let memo_key = format!(
-        "{exe_tag}|{}|{}|{:?}|{debug}|{testing}|{optimize:?}|{relaxed_simd}|{exact}|{tally}|{trusted_shaders}|{lift:?}|{set:?}",
+        "{exe_tag}|{}|{}|{:?}|{debug}|{testing}|{optimize:?}|{relaxed_simd}|{exact}|{tally}|{trusted_shaders}|{lift:?}|{set:?}|{budget_stamp}",
         dir.display(),
         out.display(),
         target.map(|t| t.name()),
     );
     let tree_hash = stat_tree_digest(&dir);
-    if budget_path.is_none()
-        && let Some(prev) = build_memo.get(&memo_key)
+    if let Some(prev) = build_memo.get(&memo_key)
         && prev.tree_hash == tree_hash
         && build_outputs_present(&out)
     {

@@ -9,11 +9,12 @@
 
 use matter::matter::Matter
 use matter::sky::{Sky, seen}
-use matter::substance::Substance
+use matter::substance::{GRIN_DN_DT, Substance, core_temp_at, ior_to_f0}
+use matter::thermal::glow
 use picture::eye::View
 use picture::look::{Look, Seen}
 use picture::screen::luma
-use reference::reference::{THICK, dice, jitter}
+use reference::reference::{THICK, dice, halton, jitter}
 use reference::traced::{
     Emitters, FACING_H, FAR, HALVINGS, LEAST, LEAST_DOUBLES, LEAST_FAR, LEAVE, MOST_BOUNCES,
     MOST_RAYS, MOST_STEPS, SIMPLE, WHOLE, cosine_way, die, emitter_pdf, no_emitters,
@@ -135,11 +136,19 @@ const RAY_BOUNCE: u32 = 15
 const RAY_LIGHT_MARCH: u32 = 16
 const RAY_LIGHT_SHADE: u32 = 17
 pub const DONE: u32 = 18
+const TRANS_INIT: u32 = 19
+const TRANS_MARCH: u32 = 20
+const TRANS_BG_MARCH: u32 = 21
+const TRANS_BG_SHADE: u32 = 22
+const SUN_CHECK: u32 = 23
 
 /// Which stage launched `FACING` (stored in `march.s.w`).
 const FACE_CENTRE: u32 = 0
 const FACE_LOOK: u32 = 1
 const FACE_RAY: u32 = 2
+const FACE_TRANS_EXIT: u32 = 3
+const FACE_TRANS_BG: u32 = 4
+const FACE_TRANS_GRIN: u32 = 5
 
 /// A pixel's reference begun.
 pub fn paced_begun() -> Paced {
@@ -173,12 +182,50 @@ pub struct PacedAt: Copy + GpuData {
     pub rays: u32,
     pub bounces: u32,
     pub light: u32,
-    pub spare: u32,
+    pub aperture: f32,
+    pub focus_dist: f32,
+}
+
+/// Shirley & Chiu (1997) low-distortion concentric mapping from `[0, 1]^2` onto the unit disk,
+/// used for physical thin-lens aperture sampling in progressive path-traced replays.
+pub fn concentric_disk(u1: f32, u2: f32) -> vec2 {
+    let sx = 2.0 * u1 - 1.0
+    let sy = 2.0 * u2 - 1.0
+    if sx == 0.0 && sy == 0.0 {
+        return vec2(0.0)
+    }
+    var r: f32 = 0.0
+    var theta: f32 = 0.0
+    if abs(sx) > abs(sy) {
+        r = sx
+        theta = (3.14159265 / 4.0) * (sy / sx)
+    } else {
+        r = sy
+        theta = (3.14159265 / 2.0) - (3.14159265 / 4.0) * (sx / sy)
+    }
+    vec2(r * cos(theta), r * sin(theta))
 }
 
 /// The way look `index` (counted over both halves, the halves by turns) of pixel (`x`, `y`) looks.
 fn look_way(view: View, at: PacedAt, index: u32) -> vec3 {
     view.moved(jitter(index % 2, index / 2)).ray(vec2(f32(at.x) + 0.5, f32(at.y) + 0.5))
+}
+
+/// Primary ray `(origin, dir)` for look `index`: exact pinhole when `at.aperture <= 0.0`, or a
+/// physical thin-lens ray focused at `at.focus_dist` along `view.forward` via `concentric_disk`.
+fn look_ray(view: View, at: PacedAt, index: u32) -> (vec3, vec3) {
+    let d_pin = look_way(view, at, index)
+    if at.aperture <= 0.0 {
+        return (view.at, d_pin)
+    }
+    let shift = if index % 2 == 0 { 0.0 } else { 0.5 }
+    let u1 = fract(halton(index / 2 + 1, 5) + shift)
+    let u2 = fract(halton(index / 2 + 1, 7) + shift)
+    let disk = concentric_disk(u1, u2) * at.aperture
+    let orig = view.at + view.right * disk.x + view.up * disk.y
+    let t_focus = max(at.focus_dist, 0.05) / max(dot(d_pin, view.forward), 1.0e-4)
+    let p_focus = view.at + d_pin * t_focus
+    (orig, normalize(p_focus - orig))
 }
 
 /// A look's colour (`c`) added to its half's sums: met, and where it met, `t` along its ray.
@@ -207,13 +254,13 @@ fn facing_begun(pt: vec3, came: vec3, ret: u32) -> March {
 /// Whether step `st` advances `s.march` by one step.
 fn is_marching(st: u32) -> bool {
     st == CENTRE || st == LOOK_MARCH || st == SUN || st == LIGHT_MARCH || st == RAY_MARCH ||
-        st == RAY_SUN || st == RAY_LIGHT_MARCH
+        st == RAY_SUN || st == RAY_LIGHT_MARCH || st == TRANS_BG_MARCH
 }
 
 /// Whether step `st` evaluates the surface substance (`Matter::made_of`).
 pub fn needs_substance(st: u32) -> bool {
     st == LOOK_SHADE || st == RAY || st == LIGHT_SHADE || st == RAY_SHADE || st == RAY_BOUNCE ||
-        st == RAY_LIGHT_SHADE
+        st == RAY_LIGHT_SHADE || st == TRANS_INIT || st == TRANS_BG_SHADE || st == SUN_CHECK
 }
 
 /// One distance-field step of a pixel's reference: at most ONE `m.far` evaluation and ZERO
@@ -251,6 +298,13 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
     } else if stage == FACING {
         need_far = true
         far_p = s.march.o.xyz + tetra_corner(s.march.s.x) * FACING_H
+    } else if stage == TRANS_MARCH {
+        let max_s = if s.st.w == 0 { 64 } else { 32 }
+        let max_t = if s.st.w == 0 { 2.0 } else { 2.5 }
+        if s.st.z < max_s && s.q.w < max_t {
+            need_far = true
+            far_p = s.q.xyz
+        }
     }
     let far_val = if need_far { m.far(far_p) } else { 0.0 }
 
@@ -336,7 +390,7 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
                 s.n = vec4(n, 0.0)
                 s.way = vec4(-s.march.d.xyz, 0.0)
                 s.st.x = LOOK_SHADE
-            } else {
+            } else if ret == FACE_RAY {
                 // `FACE_RAY`: compute MIS weight using the ray's launch origin (still in `s.p`/`s.q`).
                 let o_prev = if s.st.w == 1 { s.p.xyz + s.n.xyz * LEAVE } else { s.q.xyz + s.nq.xyz * LEAVE }
                 let p_l = emitter_pdf(o_prev, emitters, s.way.xyz)
@@ -344,6 +398,51 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
                 s.q = vec4(pt, 0.0)
                 s.nq = vec4(n, w_b)
                 s.st.x = RAY_SHADE
+            } else if ret == FACE_TRANS_GRIN {
+                // Thermal GRIN ray bending: hotter core has lower index (`dn/dT < 0`).
+                let depth = max(s.nq.w, 0.001)
+                let adv = min(depth, 0.006)
+                let dt_dd = (s.extra.y - s.extra.x) * (2.8 / 0.036) * exp(-2.8 * clamp(depth / 0.036, 0.0, 1.0))
+                let dn_grad = n * (-GRIN_DN_DT * dt_dd)
+                let cur_dir = s.way.xyz
+                let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / max(s.way.w, 1.001))
+                s.way = vec4(normalize(cur_dir + bend), s.way.w)
+                s.st.x = TRANS_MARCH
+            } else if ret == FACE_TRANS_EXIT {
+                let cur_dir = s.way.xyz
+                let ior = max(s.way.w, 1.001)
+                let n_exit = if dot(n, cur_dir) < 0.0 { -n } else { n }
+                let cos_e = clamp(-dot(cur_dir, -n_exit), 0.0, 1.0)
+                let k_out = 1.0 - ior * ior * (1.0 - cos_e * cos_e)
+                if k_out >= 0.0 {
+                    let r_out = normalize(cur_dir * ior - n_exit * (ior * cos_e - sqrt(k_out)))
+                    let p_exit = pt + n_exit * 0.004
+                    s.way = vec4(r_out, ior)
+                    s.march = march_begun(p_exit, r_out, 0.0, min(m.span(p_exit, r_out).y, FAR))
+                    s.st.x = TRANS_BG_MARCH
+                } else if s.st.w == 0 {
+                    // TIR: reflect inward and march to a second exit face.
+                    let r_ref = normalize(cur_dir - n_exit * (2.0 * dot(cur_dir, n_exit)))
+                    s.way = vec4(r_ref, ior)
+                    s.q = vec4(pt - n_exit * 0.004, s.q.w)
+                    s.st.w = 1
+                    s.st.z = 0
+                    s.st.x = TRANS_MARCH
+                } else {
+                    let thick = max(s.q.w, 0.004)
+                    let absorb = exp(-s.carried.xyz * thick)
+                    let emit_body = if s.extra.w < 0.0 { s.nq.xyz } else { s.extra.xyz * (1.0 - exp(-thick * 14.0)) }
+                    let bg_rad = seen(sky, cur_dir)
+                    s.e = vec4(s.e.xyz + emit_body + bg_rad * (absorb * s.carried.w), s.e.w)
+                    s.st.z = 0
+                    s.st.w = 0
+                    s.st.x = RAY
+                }
+            } else {
+                // `FACE_TRANS_BG`: shade background hit in `TRANS_BG_SHADE`.
+                s.march.o = vec4(pt, 0.0)
+                s.march.d = vec4(n, 0.0)
+                s.st.x = TRANS_BG_SHADE
             }
         }
     } else if stage == THICKNESS {
@@ -358,10 +457,10 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
         if s.st.y >= 2 * at.looks {
             s.st.x = DONE
         } else {
-            let d = look_way(view, at, s.st.y)
-            let span = m.span(view.at, d)
+            let (orig, d) = look_ray(view, at, s.st.y)
+            let span = m.span(orig, d)
             if span.y > max(span.x, 0.0) {
-                s.march = march_begun(view.at, d, max(span.x, 0.0), min(span.y, FAR))
+                s.march = march_begun(orig, d, max(span.x, 0.0), min(span.y, FAR))
                 s.st.x = LOOK_MARCH
             } else {
                 summed(mut sd, s.st.y, seen(sky, d), false, 0.0)
@@ -379,7 +478,7 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
             s.st.y += 1
             s.st.x = LOOK
         } else {
-            let p = view.at + d * t
+            let p = s.march.o.xyz + d * t
             s.e.w = t
             s.march = facing_begun(p, -d, FACE_LOOK)
             s.st.x = FACING
@@ -391,9 +490,53 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
         }
         if t < 0.0 {
             s.e = vec4(s.e.xyz + s.extra.xyz, s.e.w)
+            s.st.z = 0
+            s.st.x = if s.n.w > 0.5 { TRANS_INIT } else { RAY }
+        } else if m.field.field_facts().may_transmit {
+            s.q = vec4(s.march.o.xyz + s.march.d.xyz * t, 0.0)
+            s.st.x = SUN_CHECK
+        } else {
+            s.st.z = 0
+            s.st.x = if s.n.w > 0.5 { TRANS_INIT } else { RAY }
         }
-        s.st.z = 0
-        s.st.x = RAY
+    } else if stage == TRANS_MARCH {
+        if need_far && far_val < 0.0 {
+            let depth = -far_val
+            let has_core = s.extra.w < 0.0
+            let adv = if has_core { min(max(depth, 0.001), 0.006) } else { max(depth, 0.001) }
+            if has_core {
+                let t_loc = core_temp_at(s.extra.x, s.extra.y, depth, 0.036)
+                let emit_loc = glow(t_loc) * s.extra.z
+                let vol_trans = exp(-s.carried.xyz * s.q.w)
+                s.nq = vec4(s.nq.xyz + emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans), depth)
+            }
+            s.q = vec4(s.q.xyz + s.way.xyz * adv, s.q.w + adv)
+            s.st.z += 1
+            if has_core && depth > 0.0015 && s.st.w == 0 && (s.st.z & 1) == 0 {
+                s.march = facing_begun(s.q.xyz, s.n.xyz, FACE_TRANS_GRIN)
+                s.st.x = FACING
+            }
+        } else {
+            s.march = facing_begun(s.q.xyz, s.way.xyz, FACE_TRANS_EXIT)
+            s.st.x = FACING
+        }
+    } else if stage == TRANS_BG_MARCH {
+        let t = march_answer(s.march)
+        let r_out = s.way.xyz
+        if t < 0.0 {
+            let thick = max(s.q.w, 0.004)
+            let absorb = exp(-s.carried.xyz * thick)
+            let emit_body = if s.extra.w < 0.0 { s.nq.xyz } else { s.extra.xyz * (1.0 - exp(-thick * 14.0)) }
+            let bg_rad = seen(sky, r_out)
+            s.e = vec4(s.e.xyz + emit_body + bg_rad * (absorb * s.carried.w), s.e.w)
+            s.st.z = 0
+            s.st.w = 0
+            s.st.x = RAY
+        } else {
+            let p_bg = s.march.o.xyz + r_out * t
+            s.march = facing_begun(p_bg, -r_out, FACE_TRANS_BG)
+            s.st.x = FACING
+        }
     } else if stage == LIGHT_MARCH {
         let t = march_answer(s.march)
         if t < -1.5 {
@@ -472,9 +615,9 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
     let stage = s.st.x
     let sun = sky.sun()
     let need_sub = stage != RAY || (s.st.z < MOST_RAYS && s.st.z < at.rays)
-    let sub_p = if stage == LOOK_SHADE || stage == RAY {
+    let sub_p = if stage == LOOK_SHADE || stage == RAY || stage == TRANS_INIT {
         s.p.xyz
-    } else if stage == RAY_LIGHT_SHADE {
+    } else if stage == RAY_LIGHT_SHADE || stage == TRANS_BG_SHADE {
         s.march.o.xyz
     } else {
         s.q.xyz
@@ -485,7 +628,9 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
         let p = s.p.xyz
         let n = s.n.xyz
         let d = s.way.xyz
-        s.e = vec4(sub.given_off(), s.p.w)
+        let is_trans = sub.transmission > 0.01 && sub.ior > 1.0005
+        s.n = vec4(n, if is_trans { 1.0 } else { 0.0 })
+        s.e = vec4(if is_trans { vec3(0.0) } else { sub.given_off() }, s.p.w)
         let a = dice(at.x, at.y, s.st.y, at.salt)
         let w = sun_way(sun, die(a, 0), die(a, 1))
         let lean = dot(n, w)
@@ -496,6 +641,66 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
             s.st.x = SUN
         } else {
             s.st.z = 0
+            s.st.x = if is_trans { TRANS_INIT } else { RAY }
+        }
+    } else if stage == SUN_CHECK {
+        if sub.transmission > 0.85 && sub.ior < 1.04 {
+            s.e = vec4(s.e.xyz + s.extra.xyz, s.e.w)
+        }
+        s.st.z = 0
+        s.st.x = if s.n.w > 0.5 { TRANS_INIT } else { RAY }
+    } else if stage == TRANS_INIT {
+        let p = s.p.xyz
+        let n = s.n.xyz
+        let to = -look_ray(view, at, s.st.y).1
+        let ior = max(sub.ior, 1.001)
+        let f_in = sub.fresnel(vec3(ior_to_f0(ior)), max(dot(n, to), 0.0))
+        let f_avg = (f_in.x + f_in.y + f_in.z) * (1.0 / 3.0)
+        let inc = -to
+        let eta = 1.0 / ior
+        let cos_i = clamp(-dot(inc, n), 0.0, 1.0)
+        let k_in = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
+        let r_in = normalize(inc * eta + n * (eta * cos_i - sqrt(max(k_in, 0.0))))
+        let is_shimmer = ior < 1.04 && sub.emissivity <= 0.0
+        let sigma_a = if is_shimmer { vec3(0.0) } else { -log(clamp(sub.albedo, vec3(0.04), vec3(0.996))) * 3.0 }
+        let has_core = sub.core_kelvin > sub.kelvin + 1.0 && sub.emissivity > 0.0
+        s.q = vec4(p - n * 0.002, 0.0)
+        s.way = vec4(r_in, ior)
+        s.carried = vec4(sigma_a, (1.0 - f_avg) * clamp(sub.transmission, 0.0, 1.0))
+        s.extra = if has_core {
+            vec4(sub.kelvin, sub.core_kelvin, sub.emissivity, -1.0)
+        } else {
+            vec4(sub.given_off(), 1.0)
+        }
+        s.nq = vec4(0.0)
+        s.st.z = 0
+        s.st.w = 0
+        s.st.x = TRANS_MARCH
+    } else if stage == TRANS_BG_SHADE {
+        let n_bg = s.march.d.xyz
+        let r_out = s.way.xyz
+        let is_shimmer_ray = s.way.w < 1.04 && s.extra.w >= 0.0
+        if is_shimmer_ray && !(sub.transmission > 0.5 && sub.ior < 1.04) {
+            // Continuous low-IOR air/shimmer envelope (`f_avg = 0`, `sigma_a = 0`, `emit = 0`):
+            // hand the refracted background hit directly to full `LOOK_SHADE` so shadowed
+            // backgrounds, local lights, multi-bounce GI, and glass behind a heat plume match
+            // physical transport exactly.
+            s.p = vec4(s.march.o.xyz, s.e.w)
+            s.n = vec4(n_bg, 0.0)
+            s.way = vec4(r_out, 0.0)
+            s.st.z = 0
+            s.st.w = 0
+            s.st.x = LOOK_SHADE
+        } else {
+            let bg_rad = sub.given_off() +
+                sub.scatters(n_bg, sun.way, -r_out) * (sun.light * max(dot(n_bg, sun.way), 0.0)) +
+                sub.scatters(n_bg, n_bg, -r_out) * (sky.light(n_bg) * PI)
+            let thick = max(s.q.w, 0.004)
+            let absorb = exp(-s.carried.xyz * thick)
+            let emit_body = if s.extra.w < 0.0 { s.nq.xyz } else { s.extra.xyz * (1.0 - exp(-thick * 14.0)) }
+            s.e = vec4(s.e.xyz + emit_body + bg_rad * (absorb * s.carried.w), s.e.w)
+            s.st.z = 0
+            s.st.w = 0
             s.st.x = RAY
         }
     } else if stage == RAY {
@@ -506,7 +711,7 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
             let k = 2 + 64 * r
             let p = s.p.xyz
             let n = s.n.xyz
-            let to = -look_way(view, at, index)
+            let to = -look_ray(view, at, index).1
             let way = cosine_way(n, die(a, k), die(a, k + 1))
             let carried = sub.scatters(n, way, to) * (PI / f32(at.rays))
             let p_bsdf = max(dot(n, way), 0.0) / PI
@@ -768,6 +973,8 @@ pub fn paced_shaded<M: Field<Substance>, S: Sky>(
     rays: u32,
     bounces: u32,
     light: u32,
+    aperture: f32,
+    focus_dist: f32,
     first: u32,
     width: u32,
     undone: [u32],
@@ -788,7 +995,7 @@ pub fn paced_shaded<M: Field<Substance>, S: Sky>(
         return
     }
     let px = first + p
-    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, spare: 0 }
+    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, aperture, focus_dist }
     let s = paced_read(state, p)
     var sd = said_read(found, p)
     let next = paced_sub_step(m, sky, view, pa, s, mut sd, emitters)
@@ -813,6 +1020,8 @@ pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     rays: u32,
     bounces: u32,
     light: u32,
+    aperture: f32,
+    focus_dist: f32,
     first: u32,
     width: u32,
     undone: [u32],
@@ -830,7 +1039,7 @@ pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     }
     let p = undone[i]
     let px = first + p
-    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, spare: 0 }
+    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, aperture, focus_dist }
     var s = paced_read(state, p)
     var sd = said_read(found, p)
     // (A while loop: a counted loop that may leave early is written out whole, a step in each.)
@@ -844,4 +1053,24 @@ pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     if s.st.x != DONE {
         let _ = still.push(p)
     }
+}
+
+@test
+fn shirley_chiu_concentric_disk_covers_unit_disk_uniformly() {
+    let c = concentric_disk(0.5, 0.5)
+    assert(length(c) < 1.0e-6, f"center {c}")
+    var r2_sum = 0.0
+    var n: u32 = 0
+    for iy in 0..16 {
+        for ix in 0..16 {
+            let d = concentric_disk((f32(ix) + 0.5) / 16.0, (f32(iy) + 0.5) / 16.0)
+            let r2 = dot(d, d)
+            assert(r2 <= 1.0001, f"outside unit disk: {d} (r2={r2})")
+            r2_sum += r2
+            n += 1
+        }
+    }
+    // For uniform density on the unit disk, E[r^2] = 0.5.
+    let mean_r2 = r2_sum / f32(n)
+    assert(abs(mean_r2 - 0.5) < 0.02, f"non-uniform disk E[r^2]={mean_r2}")
 }

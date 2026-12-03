@@ -26,9 +26,18 @@
 
 use crate::*;
 use ash::vk;
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+thread_local! {
+    /// Per-thread Vulkan pipeline cache bound during parallel pipeline compilation
+    /// (`Device::with_compile_cache`), keyed by the owning `Shared` pointer so concurrent
+    /// worker threads compile without contending on one shared `VkPipelineCache`.
+    static LOCAL_PIPELINE_CACHE: Cell<(usize, vk::PipelineCache)> =
+        const { Cell::new((0, vk::PipelineCache::null())) };
+}
 
 // ---- the device ---------------------------------------------------------------------------------
 
@@ -80,8 +89,13 @@ struct Shared {
     descriptor_pools: Mutex<Vec<vk::DescriptorPool>>,
     /// Persistent Vulkan pipeline cache (`~/.cache/wrela/gpu/vk-*.bin`).
     pipeline_cache: vk::PipelineCache,
+    /// Synchronizes `vkMergePipelineCaches` and `vkGetPipelineCacheData` against direct
+    /// reads/writes on `pipeline_cache` (per-thread caches use `LOCAL_PIPELINE_CACHE`).
+    pipeline_cache_lock: RwLock<()>,
+    /// Latest disk-flushed cache bytes, used to seed per-thread caches during parallel builds.
+    pipeline_cache_seed: Mutex<Arc<Vec<u8>>>,
     pipeline_cache_path: Option<std::path::PathBuf>,
-    pipeline_cache_initial_len: usize,
+    pipeline_cache_saved_len: AtomicUsize,
     /// `VK_KHR_pipeline_executable_properties` device loader when supported by the GPU driver
     /// (NVIDIA/AMD/Intel on Linux/Windows) for Level 2 vendor register & spill statistics.
     exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
@@ -662,13 +676,14 @@ impl Device {
                 .as_ref()
                 .and_then(|p| std::fs::read(p).ok())
                 .unwrap_or_default();
-            let pipeline_cache_initial_len = initial_cache.len();
+            let pipeline_cache_saved_len = AtomicUsize::new(initial_cache.len());
             let pipeline_cache = raw
                 .create_pipeline_cache(
                     &vk::PipelineCacheCreateInfo::default().initial_data(&initial_cache),
                     None,
                 )
                 .unwrap_or(vk::PipelineCache::null());
+            let pipeline_cache_seed = Mutex::new(Arc::new(initial_cache));
             let storage_max = u64::from(l.max_storage_buffer_range).min(u64::from(u32::MAX)) & !3;
             let limits = Limits {
                 max_texture_dimension_2d: l.max_image_dimension2_d,
@@ -722,8 +737,10 @@ impl Device {
                 errors,
                 descriptor_pools: Mutex::new(Vec::new()),
                 pipeline_cache,
+                pipeline_cache_lock: RwLock::new(()),
+                pipeline_cache_seed,
                 pipeline_cache_path,
-                pipeline_cache_initial_len,
+                pipeline_cache_saved_len,
                 exec_props,
                 table,
                 belt: Mutex::new(Belt::default()),
@@ -913,19 +930,30 @@ impl Device {
         let levels = desc.levels.max(1);
         let format = vk_format(desc.format);
         let depth = desc.format == TextureFormat::Depth32Float;
-        let mut usage = vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST;
-        if desc.usage.storage {
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
-        if desc.usage.render {
-            usage |= if depth {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-            } else {
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-            };
-        }
+        let transient = desc.usage.transient;
+        let usage = if transient {
+            vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+                | if depth {
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                }
+        } else {
+            let mut u = vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST;
+            if desc.usage.storage {
+                u |= vk::ImageUsageFlags::STORAGE;
+            }
+            if desc.usage.render {
+                u |= if depth {
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                };
+            }
+            u
+        };
         let (ty, extent, array) = match desc.dimension {
             TextureDimension::D3 => (
                 vk::ImageType::TYPE_3D,
@@ -967,12 +995,29 @@ impl Device {
                 )
                 .expect("Vulkan made no image");
             let req = d.get_image_memory_requirements(image);
-            let ty = self
-                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            let ty = if transient {
+                self.memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::LAZILY_ALLOCATED
+                        | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .or_else(|| {
+                    self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+                })
+                .or_else(|| {
+                    self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
                 .or_else(|| {
                     self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
                 })
-                .expect("no memory type for an image");
+                .expect("no memory type for a transient image")
+            } else {
+                self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .or_else(|| {
+                        self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
+                    })
+                    .expect("no memory type for an image")
+            };
             let memory = self.allocate(req, ty, true);
             d.bind_image_memory(image, memory.memory, memory.offset)
                 .expect("Vulkan bound no memory");
@@ -988,8 +1033,11 @@ impl Device {
                         vk::ImageAspectFlags::COLOR
                     },
                     swapchain: false,
+                    transient,
                     usage,
-                    home: if desc.usage.storage {
+                    home: if transient {
+                        vk::ImageLayout::UNDEFINED
+                    } else if desc.usage.storage {
                         vk::ImageLayout::GENERAL
                     } else if depth {
                         vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -1003,18 +1051,21 @@ impl Device {
             )
         };
         // A compressed format is zeroed by copies, from zeros enough for its first level; every
-        // other image is cleared in bounded submissions of its own (`submit_clears`) before any
-        // staged write or work submission touches it.
-        if desc.format.is_compressed() {
-            let bytes = desc.format.bytes_of(extent.width, extent.height)
-                * u64::from(extent.depth)
-                * u64::from(array);
-            let zeros = vec![0u8; bytes as usize];
-            let (staging, at) = self.staging(&zeros, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT));
-            lock(&self.0.pending)
-                .push(Pending::Clear { dst: raw.clone(), zeros: (staging, at, extent) });
-        } else {
-            lock(&self.0.clears).push((raw.clone(), image_bytes));
+        // other non-transient image is cleared in bounded submissions (`submit_clears`) before any
+        // staged write or work submission touches it. Transient attachments have no TRANSFER_DST
+        // usage and are always cleared on render-pass load.
+        if !transient {
+            if desc.format.is_compressed() {
+                let bytes = desc.format.bytes_of(extent.width, extent.height)
+                    * u64::from(extent.depth)
+                    * u64::from(array);
+                let zeros = vec![0u8; bytes as usize];
+                let (staging, at) = self.staging(&zeros, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT));
+                lock(&self.0.pending)
+                    .push(Pending::Clear { dst: raw.clone(), zeros: (staging, at, extent) });
+            } else {
+                lock(&self.0.clears).push((raw.clone(), image_bytes));
+            }
         }
         Texture {
             raw,
@@ -1313,6 +1364,62 @@ impl Device {
         Ok(ShaderModule { raw: Arc::new(RawModule { device: self.shared(), raw }) })
     }
 
+    /// Runs `f` with a dedicated per-thread `VkPipelineCache` seeded from the latest disk
+    /// cache, merging compiled binaries back into the device's shared cache on exit so
+    /// multi-threaded pipeline builds do not serialize on the driver's shared cache lock.
+    pub fn with_compile_cache<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.0.pipeline_cache == vk::PipelineCache::null() {
+            return f();
+        }
+        let seed = Arc::clone(&*lock(&self.0.pipeline_cache_seed));
+        let local = unsafe {
+            self.raw()
+                .create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&seed),
+                    None,
+                )
+                .unwrap_or(vk::PipelineCache::null())
+        };
+        if local == vk::PipelineCache::null() {
+            return f();
+        }
+        let dev_ptr = Arc::as_ptr(&self.0.0) as usize;
+        struct Guard<'a> {
+            shared: &'a Shared,
+            prev: (usize, vk::PipelineCache),
+            local: vk::PipelineCache,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                LOCAL_PIPELINE_CACHE.with(|c| c.set(self.prev));
+                let _write = self.shared.pipeline_cache_lock.write().unwrap_or_else(|e| e.into_inner());
+                unsafe {
+                    let _ = self
+                        .shared
+                        .raw
+                        .merge_pipeline_caches(self.shared.pipeline_cache, &[self.local]);
+                    self.shared.raw.destroy_pipeline_cache(self.local, None);
+                }
+            }
+        }
+        let prev = LOCAL_PIPELINE_CACHE.with(|c| c.replace((dev_ptr, local)));
+        let _guard = Guard { shared: &self.0.0, prev, local };
+        f()
+    }
+
+    /// Flushes the Vulkan pipeline cache to disk immediately if it has grown since the last
+    /// flush, so long-lived hosts (`wrela-host --serve`) preserve compiled pipelines even across
+    /// abrupt restarts or `SIGKILL`.
+    pub fn flush_pipeline_cache(&self) {
+        self.0.0.flush_pipeline_cache();
+    }
+
+    fn active_local_cache(&self) -> Option<vk::PipelineCache> {
+        let dev_ptr = Arc::as_ptr(&self.0.0) as usize;
+        let (owner, cache) = LOCAL_PIPELINE_CACHE.with(|c| c.get());
+        (owner == dev_ptr && cache != vk::PipelineCache::null()).then_some(cache)
+    }
+
     pub fn create_compute_pipeline(
         &self,
         desc: &ComputePipelineDesc<'_>,
@@ -1334,10 +1441,19 @@ impl Device {
             .stage(stage)
             .layout(desc.layout.0.pipeline);
         // SAFETY: a pipeline from a live module and layout.
-        let raw = unsafe {
-            self.raw().create_compute_pipelines(self.0.pipeline_cache, &[info], None).map_err(
-                |(_, e)| Error(format!("{}: Vulkan made no compute pipeline: {e}", desc.label)),
-            )?[0]
+        let raw = if let Some(local) = self.active_local_cache() {
+            unsafe {
+                self.raw().create_compute_pipelines(local, &[info], None).map_err(|(_, e)| {
+                    Error(format!("{}: Vulkan made no compute pipeline: {e}", desc.label))
+                })?[0]
+            }
+        } else {
+            let _read = self.0.pipeline_cache_lock.read().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.raw().create_compute_pipelines(self.0.pipeline_cache, &[info], None).map_err(
+                    |(_, e)| Error(format!("{}: Vulkan made no compute pipeline: {e}", desc.label)),
+                )?[0]
+            }
         };
         Ok(ComputePipeline {
             raw: Arc::new(RawPipeline { device: self.shared(), raw }),
@@ -1464,10 +1580,19 @@ impl Device {
             .layout(desc.layout.0.pipeline)
             .push_next(&mut rendering);
         // SAFETY: a pipeline from a live module and layout, its state built above.
-        let raw = unsafe {
-            self.raw().create_graphics_pipelines(self.0.pipeline_cache, &[info], None).map_err(
-                |(_, e)| Error(format!("{}: Vulkan made no render pipeline: {e}", desc.label)),
-            )?[0]
+        let raw = if let Some(local) = self.active_local_cache() {
+            unsafe {
+                self.raw().create_graphics_pipelines(local, &[info], None).map_err(|(_, e)| {
+                    Error(format!("{}: Vulkan made no render pipeline: {e}", desc.label))
+                })?[0]
+            }
+        } else {
+            let _read = self.0.pipeline_cache_lock.read().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.raw().create_graphics_pipelines(self.0.pipeline_cache, &[info], None).map_err(
+                    |(_, e)| Error(format!("{}: Vulkan made no render pipeline: {e}", desc.label)),
+                )?[0]
+            }
         };
         Ok(RenderPipeline {
             raw: Arc::new(RawPipeline { device: self.shared(), raw }),
@@ -1910,6 +2035,26 @@ fn span(
     Some((clock_of[k].1, clock_of[k].2))
 }
 
+impl Shared {
+    fn flush_pipeline_cache(&self) {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        let Some(path) = &self.pipeline_cache_path else { return };
+        let _write = self.pipeline_cache_lock.write().unwrap_or_else(|e| e.into_inner());
+        let data = match unsafe { self.raw.get_pipeline_cache_data(self.pipeline_cache) } {
+            Ok(d) if !d.is_empty() => d,
+            _ => return,
+        };
+        let saved = self.pipeline_cache_saved_len.load(Ordering::Relaxed);
+        if data.len() > saved || !path.exists() {
+            save_pipeline_cache(path, &data);
+            self.pipeline_cache_saved_len.store(data.len(), Ordering::Relaxed);
+            *lock(&self.pipeline_cache_seed) = Arc::new(data);
+        }
+    }
+}
+
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: the device is idle before anything of it is destroyed; what's left of each
@@ -1939,13 +2084,7 @@ impl Drop for Shared {
                 }
             }
             if self.pipeline_cache != vk::PipelineCache::null() {
-                if let Some(path) = &self.pipeline_cache_path
-                    && let Ok(data) = self.raw.get_pipeline_cache_data(self.pipeline_cache)
-                    && !data.is_empty()
-                    && (data.len() > self.pipeline_cache_initial_len || !path.exists())
-                {
-                    save_pipeline_cache(path, &data);
-                }
+                self.flush_pipeline_cache();
                 self.raw.destroy_pipeline_cache(self.pipeline_cache, None);
             }
             self.raw.destroy_descriptor_pool(self.table.pool, None);
@@ -2196,6 +2335,8 @@ struct RawImage {
     /// A swapchain's image: not ours to free, and drawn whole each frame, so a pass takes it
     /// from `UNDEFINED`.
     swapchain: bool,
+    /// Render-pass-only transient attachment: never sampled or stored outside a render pass.
+    transient: bool,
     /// What it may be used as: a view of it is in the table's arrays it can be in.
     usage: vk::ImageUsageFlags,
 }
@@ -3247,7 +3388,11 @@ impl CommandEncoder {
         to: vk::ImageLayout,
         v: &Arc<RawView>,
     ) {
-        let from = if v.image.swapchain { vk::ImageLayout::UNDEFINED } else { v.image.home };
+        let from = if v.image.swapchain || v.image.transient {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            v.image.home
+        };
         transition(self.d(), self.raw, v.image.image, v.range, from, to);
         targets.push((v.clone(), to));
         self.hold(Held::View(v.clone()));
@@ -3268,10 +3413,15 @@ impl CommandEncoder {
             .colors
             .iter()
             .map(|c| {
+                let store_op = if c.store == StoreOp::DontCare || c.view.raw.image.transient {
+                    vk::AttachmentStoreOp::DONT_CARE
+                } else {
+                    vk::AttachmentStoreOp::STORE
+                };
                 let a = vk::RenderingAttachmentInfo::default()
                     .image_view(c.view.raw.view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .store_op(vk::AttachmentStoreOp::STORE);
+                    .store_op(store_op);
                 match c.load {
                     LoadOp::Load => a.load_op(vk::AttachmentLoadOp::LOAD),
                     LoadOp::Clear(v) => {
@@ -3283,10 +3433,15 @@ impl CommandEncoder {
             })
             .collect();
         let depth = desc.depth.as_ref().map(|d| {
+            let store_op = if d.store == StoreOp::DontCare || d.view.raw.image.transient {
+                vk::AttachmentStoreOp::DONT_CARE
+            } else {
+                vk::AttachmentStoreOp::STORE
+            };
             let a = vk::RenderingAttachmentInfo::default()
                 .image_view(d.view.raw.view)
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                .store_op(vk::AttachmentStoreOp::STORE);
+                .store_op(store_op);
             match d.load {
                 LoadOp::Load => a.load_op(vk::AttachmentLoadOp::LOAD),
                 LoadOp::Clear(v) => {
@@ -3574,14 +3729,16 @@ impl Drop for RenderPass<'_> {
         unsafe { self.encoder.d().cmd_end_rendering(self.encoder.raw) };
         self.encoder.end_pass(self.end.take());
         for (v, from) in std::mem::take(&mut self.targets) {
-            transition(
-                self.encoder.d(),
-                self.encoder.raw,
-                v.image.image,
-                v.range,
-                from,
-                v.image.home,
-            );
+            if v.image.home != vk::ImageLayout::UNDEFINED {
+                transition(
+                    self.encoder.d(),
+                    self.encoder.raw,
+                    v.image.image,
+                    v.range,
+                    from,
+                    v.image.home,
+                );
+            }
         }
         self.encoder.barrier_all();
     }
@@ -4064,6 +4221,7 @@ impl Surface {
                     layers: 1,
                     home: vk::ImageLayout::PRESENT_SRC_KHR,
                     swapchain: true,
+                    transient: false,
                     usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 });
                 let range = raw.part(0, 0, 1);

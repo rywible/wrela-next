@@ -75,6 +75,23 @@ const TIMESTAMP_QUERIES: u32 = 512;
 /// least a Metal counter sample buffer is held to).
 const TIMESTAMP_QUERIES_MOST: u32 = 4096;
 
+/// One pipeline's GPU tally counters read back for a completed frame (for `wrela-sim` and
+/// `wrela-host --serve` per-slot race-free telemetry).
+#[derive(Clone, Debug)]
+pub struct TallyRow {
+    pub pipeline: String,
+    pub work: u64,
+    pub invocations: u64,
+    pub stream: u64,
+    pub mem_bytes: u64,
+    pub tex_ops: u64,
+    pub atomic_ops: u64,
+    pub lines_64: u64,
+    pub lines_128: u64,
+    pub tex_lines: u64,
+    pub transient_render: bool,
+}
+
 /// One timed piece of GPU work, from timestamp queries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuTiming {
@@ -322,6 +339,49 @@ impl Texture {
 /// draws only depths), and a depth format (or none).
 type Targets = (Vec<TextureFormat>, Option<TextureFormat>);
 
+/// Shared GPU device and compiled pipeline cache across `wrela-host --serve` slots so concurrent
+/// worktrees and scene slots reuse already-compiled SPIR-V/MSL pipelines instead of recompiling
+/// all 114+ shaders on a new device.
+pub struct SharedGpuPool {
+    device: wrela_gpu::Device,
+    pipelines: std::sync::RwLock<HashMap<u64, Pipeline>>,
+}
+
+impl std::fmt::Debug for SharedGpuPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.pipelines.read().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("SharedGpuPool").field("cached_pipelines", &count).finish()
+    }
+}
+
+impl SharedGpuPool {
+    fn new(device: wrela_gpu::Device) -> Self {
+        Self { device, pipelines: std::sync::RwLock::new(HashMap::new()) }
+    }
+
+    fn get(&self, key: u64) -> Option<Pipeline> {
+        self.pipelines.read().ok()?.get(&key).cloned()
+    }
+
+    fn insert_slice(&self, keys: &[u64], pipelines: &[Pipeline]) {
+        if let Ok(mut guard) = self.pipelines.write() {
+            if guard.len() > 2048 {
+                guard.clear();
+            }
+            for (&k, p) in keys.iter().zip(pipelines) {
+                if !matches!(p.kind, Kind::Pending) {
+                    guard.insert(k, p.clone());
+                }
+            }
+        }
+    }
+
+    pub fn cached_pipelines(&self) -> usize {
+        self.pipelines.read().map(|g| g.len()).unwrap_or(0)
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Pipeline {
     name: Arc<str>,
     kind: Kind,
@@ -343,6 +403,7 @@ pub(crate) struct Pipeline {
     screen_depths: Vec<bool>,
 }
 
+#[derive(Clone)]
 enum Kind {
     Compute(wrela_gpu::ComputePipeline),
     Render {
@@ -695,6 +756,7 @@ enum Made {
         size: [u32; 3],
         format: TextureFormat,
         writable: bool,
+        transient: bool,
         kind: TextureKind,
         levels: u32,
     },
@@ -1015,6 +1077,10 @@ pub(crate) struct Gpu {
     /// given: how a lost device's handling is tested on a machine whose GPU can't be made to
     /// lose it safely.
     lose_at: Option<usize>,
+    /// Most recent complete frame's GPU tally rows (race-free per-slot snapshot for `--serve`).
+    last_tallies: Vec<TallyRow>,
+    /// Optional shared GPU device + compiled pipeline cache (used by `wrela-host --serve`).
+    shared_pool: Option<Arc<SharedGpuPool>>,
 }
 
 /// The flag a debug build's bounds checks set, and the buffer it's read back through, made
@@ -1144,6 +1210,16 @@ impl Gpu {
         timing: Timing,
         report: bool,
     ) -> Result<Gpu> {
+        Self::new_with_pool(manifest, shaders, timing, report, None)
+    }
+
+    pub(crate) fn new_with_pool(
+        manifest: &Manifest,
+        shaders: &[Vec<u8>],
+        timing: Timing,
+        report: bool,
+        shared_pool: Option<Arc<SharedGpuPool>>,
+    ) -> Result<Gpu> {
         let timestamps = timing != Timing::Off;
         // Shaders are handed over as the target's own (`passthrough`): a build for another
         // machine can't run here.
@@ -1173,7 +1249,10 @@ impl Gpu {
             .filter(|f| **f == "timestamp-query" || **f == "indirect-first-instance" || kept(f))
             .map(|f| f.to_string())
             .collect();
-        let device = open_device("wrela-host", Some(asked))?;
+        let device = match &shared_pool {
+            Some(pool) => pool.device.clone(),
+            None => open_device("wrela-host", Some(asked))?,
+        };
         // Indirect arguments include first_instance, including arguments written by a kernel.
         // Without this feature, a non-zero value can silently discard the draw.
         for need in
@@ -1273,7 +1352,9 @@ impl Gpu {
             labelled_order: Vec::new(),
             asked: Vec::new(),
             settling: Vec::new(),
-            empty_from: std::env::var("WRELA_EMPTY_WORK").ok().and_then(|v| v.trim().parse::<usize>().ok()),
+            empty_from: std::env::var("WRELA_EMPTY_WORK")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok()),
             reads_after: std::env::var("WRELA_READS_AFTER")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1293,6 +1374,8 @@ impl Gpu {
             offscreen_hdr: false,
             warmer: None,
             lose_at: std::env::var("WRELA_GPU_LOSE_AT").ok().and_then(|v| v.trim().parse().ok()),
+            last_tallies: Vec::new(),
+            shared_pool,
         };
         gpu.take_pipelines(manifest, shaders)?;
         gpu.warmer = Warmer::for_device(&gpu.device);
@@ -1348,7 +1431,7 @@ impl Gpu {
                 }
                 (Some(a), None) => Some(a),
                 (None, Some(b)) => Some(b),
-                (None, None) => None,
+                (None, None) => self.shared_pool.as_ref().and_then(|pool| pool.get(key)),
             };
             if have.is_none() {
                 if !self.report && p.conditional {
@@ -1377,6 +1460,9 @@ impl Gpu {
         self.bind_groups = vec![HashMap::new(); manifest.pipelines.len()];
         // Built for the screen as it is (a build taken while it's HDR draws it HDR).
         self.screen_variants()?;
+        if let Some(ref pool) = self.shared_pool {
+            pool.insert_slice(&self.pipeline_keys, &self.pipelines);
+        }
         self.check_errors()
     }
 
@@ -1437,17 +1523,24 @@ impl Gpu {
 
         let mut new_keys = Vec::with_capacity(manifest.pipelines.len());
         let mut missing: Vec<(&wrela_abi::manifest::Pipeline, &[u8])> = Vec::new();
+        let mut pooled: Vec<Option<Pipeline>> = Vec::with_capacity(manifest.pipelines.len());
         let mut need_built = Vec::with_capacity(manifest.pipelines.len());
         for (p, source) in manifest.pipelines.iter().zip(shaders) {
             let key = pipeline_key(p, source);
             new_keys.push(key);
             if existing_keys.contains(&key) {
                 need_built.push(false);
+                pooled.push(None);
+            } else if let Some(hit) = self.shared_pool.as_ref().and_then(|pool| pool.get(key)) {
+                need_built.push(false);
+                pooled.push(Some(hit));
             } else if !self.report && p.conditional {
                 need_built.push(false);
+                pooled.push(None);
             } else {
                 missing.push((p, source.as_slice()));
                 need_built.push(true);
+                pooled.push(None);
             }
         }
 
@@ -1462,9 +1555,13 @@ impl Gpu {
         self.spare.retain(|_, (_, prepared)| *prepared);
 
         let mut new_pipelines = Vec::with_capacity(manifest.pipelines.len());
-        for ((p, &key), &was_missing) in manifest.pipelines.iter().zip(&new_keys).zip(&need_built) {
+        for (((p, &key), &was_missing), pool_hit) in
+            manifest.pipelines.iter().zip(&new_keys).zip(&need_built).zip(pooled)
+        {
             if was_missing {
                 new_pipelines.push(built.next().expect("one built for each missing"));
+            } else if let Some(hit) = pool_hit {
+                new_pipelines.push(hit);
             } else {
                 let have = match (old.remove(&key), self.spare.remove(&key).map(|s| s.0)) {
                     (Some(a), Some(b)) => {
@@ -1492,6 +1589,9 @@ impl Gpu {
         self.pipelines = new_pipelines;
         self.bind_groups = vec![HashMap::new(); manifest.pipelines.len()];
         self.screen_variants()?;
+        if let Some(ref pool) = self.shared_pool {
+            pool.insert_slice(&self.pipeline_keys, &self.pipelines);
+        }
         self.check_errors()
     }
 
@@ -1581,6 +1681,22 @@ impl Gpu {
         self.built.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn last_tallies(&self) -> &[TallyRow] {
+        &self.last_tallies
+    }
+
+    /// Returns this executor's shared GPU pool (creating and seeding it from this device's
+    /// compiled pipelines on first call).
+    pub(crate) fn ensure_shared_pool(&mut self) -> Arc<SharedGpuPool> {
+        if let Some(ref pool) = self.shared_pool {
+            return Arc::clone(pool);
+        }
+        let pool = Arc::new(SharedGpuPool::new(self.device.clone()));
+        pool.insert_slice(&self.pipeline_keys, &self.pipelines);
+        self.shared_pool = Some(Arc::clone(&pool));
+        pool
+    }
+
     /// The wall time spent building the pipelines builds took, in milliseconds.
     pub(crate) fn pipelines_build_ms(&self) -> f64 {
         self.build_ms
@@ -1637,7 +1753,12 @@ impl Builder {
         // A report times each pipeline's build, so they're built one at a time.
         let threads = if self.report { 1 } else { cores.min(jobs.len()) };
         if threads <= 1 {
-            return jobs.iter().map(|(p, source)| self.build(p, source)).collect();
+            let out: Result<Vec<Pipeline>> =
+                jobs.iter().map(|(p, source)| self.build(p, source)).collect();
+            if !jobs.is_empty() {
+                self.device.flush_pipeline_cache();
+            }
+            return out;
         }
         let next = AtomicUsize::new(0);
         let mut results: Vec<Option<Result<Pipeline>>> = (0..jobs.len()).map(|_| None).collect();
@@ -1645,15 +1766,18 @@ impl Builder {
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((p, source)) = jobs.get(i) else { break };
-                        let r = self.build(p, source);
-                        crate::locked(&done)[i] = Some(r);
-                    }
+                    self.device.with_compile_cache(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((p, source)) = jobs.get(i) else { break };
+                            let r = self.build(p, source);
+                            crate::locked(&done)[i] = Some(r);
+                        }
+                    });
                 });
             }
         });
+        self.device.flush_pipeline_cache();
         results.into_iter().map(|r| r.expect("every job ran")).collect()
     }
 
@@ -1920,7 +2044,8 @@ impl Builder {
             if stats.is_empty() {
                 String::new()
             } else {
-                let joined: Vec<String> = stats.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let joined: Vec<String> =
+                    stats.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
                 format!("  vk_stats[{}]", joined.join(", "))
             }
         } else {
@@ -2692,21 +2817,34 @@ impl Gpu {
         size: [u32; 3],
         format: TextureFormat,
         writable: bool,
+        transient: bool,
         kind: TextureKind,
         levels: u32,
     ) {
-        self.made.insert(handle, Made::Texture { size, format, writable, kind, levels });
+        self.made.insert(handle, Made::Texture { size, format, writable, transient, kind, levels });
         let [width, height, depth] = size;
         let three = kind == TextureKind::D3;
         let features = self.device.features();
-        let usage = wrela_gpu::TextureUsage {
-            sampled: true,
-            copy_src: true,
-            render: !three && format.info().renderable.on(|f| features.has(f)),
-            copy_dst: !format.is_depth(),
-            // Only where kernels write it: a storage texture may give up the GPU's compression
-            // of what's drawn into it.
-            storage: writable,
+        let usage = if transient {
+            wrela_gpu::TextureUsage {
+                sampled: false,
+                copy_src: false,
+                render: true,
+                copy_dst: false,
+                storage: false,
+                transient: true,
+            }
+        } else {
+            wrela_gpu::TextureUsage {
+                sampled: true,
+                copy_src: true,
+                render: !three && format.info().renderable.on(|f| features.has(f)),
+                copy_dst: !format.is_depth(),
+                // Only where kernels write it: a storage texture may give up the GPU's compression
+                // of what's drawn into it.
+                storage: writable,
+                transient: false,
+            }
         };
         let texture = self.device.create_texture(&wrela_gpu::TextureDesc {
             label: &format!("texture {handle}"),
@@ -3296,7 +3434,7 @@ impl Gpu {
             if self.queued.passes_ms + ms > LIGHT_JOB * self.line_ms {
                 self.submit(false)?;
             }
-            self.record_piece(op, &pass, &formats, &name, open.draws, true, false)?;
+            self.record_piece(op, &pass, &formats, &name, open.draws, true, true, false)?;
             self.queued.passes_ms += ms;
             if light.is_some() {
                 self.job_light.push(Piece { label: name, draws: 0..draws, of: draws });
@@ -3334,7 +3472,7 @@ impl Gpu {
         }
         let last = parts.len() - 1;
         for (k, (items, range)) in parts.into_iter().zip(ranges).enumerate() {
-            self.record_piece(op, &pass, &formats, &name, items, k == 0, true)?;
+            self.record_piece(op, &pass, &formats, &name, items, k == 0, k == last, true)?;
             self.job_piece = Some(Piece { label: name.clone(), draws: range, of: draws });
             self.submit(on_screen && k == last)?;
             if k != last {
@@ -3356,6 +3494,7 @@ impl Gpu {
         label: &str,
         items: Vec<PassItem>,
         first: bool,
+        last: bool,
         alone: bool,
     ) -> Result<()> {
         for item in &items {
@@ -3414,13 +3553,19 @@ impl Gpu {
             .colors()
             .iter()
             .zip(&color_views)
-            .map(|(c, view)| {
+            .enumerate()
+            .map(|(k, (c, view))| {
                 let load = if c.keep || !first {
                     wrela_gpu::LoadOp::Load
                 } else {
                     wrela_gpu::LoadOp::Clear(c.clear.map(f64::from))
                 };
-                wrela_gpu::ColorAttachment { view, load }
+                let store = if last && ((pass.discard_colors >> k) & 1 != 0) {
+                    wrela_gpu::StoreOp::DontCare
+                } else {
+                    wrela_gpu::StoreOp::Store
+                };
+                wrela_gpu::ColorAttachment { view, load, store }
             })
             .collect();
         let depth_attachment = depth_view.as_ref().map(|view| {
@@ -3429,7 +3574,12 @@ impl Gpu {
             } else {
                 wrela_gpu::LoadOp::Clear(pass.clear_depth)
             };
-            wrela_gpu::DepthAttachment { view, load }
+            let store = if last && pass.discard_depth {
+                wrela_gpu::StoreOp::DontCare
+            } else {
+                wrela_gpu::StoreOp::Store
+            };
+            wrela_gpu::DepthAttachment { view, load, store }
         });
         // Counted here, and added once the pass, which borrows the executor, has ended.
         let mut counters = Counters::default();
@@ -3816,6 +3966,7 @@ impl Gpu {
                     ]))
                 };
                 let per = wrela_abi::TALLY_WORDS as usize;
+                let mut frame_rows: Vec<TallyRow> = Vec::new();
                 for (k, p) in self.pipelines.iter().enumerate() {
                     let lo = 1 + per * k;
                     if lo + per > f.tally as usize {
@@ -3835,7 +3986,23 @@ impl Gpu {
                             "tally frame {frame} {} {work} {invocations} {stream} {mem_bytes} {tex_ops} {atomic_ops} {lines_64} {lines_128} {tex_lines}",
                             p.name
                         );
+                        frame_rows.push(TallyRow {
+                            pipeline: p.name.to_string(),
+                            work,
+                            invocations,
+                            stream,
+                            mem_bytes,
+                            tex_ops,
+                            atomic_ops,
+                            lines_64,
+                            lines_128,
+                            tex_lines,
+                            transient_render: false,
+                        });
                     }
+                }
+                if frame_rows.len() >= 4 || self.last_tallies.is_empty() {
+                    self.last_tallies = frame_rows;
                 }
                 // Each indirect draw's vertices (an indexed draw's indices) and instances.
                 for (k, (pipeline, label, _)) in drawn.iter().enumerate() {
@@ -3959,8 +4126,8 @@ impl Gpu {
         for (h, m) in made {
             match m {
                 Made::Buffer { size } => fresh.create_buffer(h, size),
-                Made::Texture { size, format, writable, kind, levels } => {
-                    fresh.create_texture(h, size, format, writable, kind, levels)
+                Made::Texture { size, format, writable, transient, kind, levels } => {
+                    fresh.create_texture(h, size, format, writable, transient, kind, levels)
                 }
                 Made::Sampler { linear, repeat, compare, mip_linear, anisotropy } => {
                     fresh.create_sampler(h, linear, repeat, compare, mip_linear, anisotropy)
@@ -4072,6 +4239,7 @@ impl Executor for Gpu {
                 height,
                 format,
                 writable,
+                transient,
                 kind,
                 layers,
                 levels,
@@ -4080,6 +4248,7 @@ impl Executor for Gpu {
                 [*width, *height, *layers],
                 *format,
                 *writable,
+                *transient,
                 *kind,
                 *levels,
             ),

@@ -77,6 +77,7 @@ fn command(c: &Command) -> Value {
             height,
             format,
             writable,
+            transient: _,
             kind,
             layers,
             levels,
@@ -407,7 +408,7 @@ fn batches() -> Vec<Value> {
         ),
         batch(
             "a load that isn't 0 or 1",
-            &edit(Encoder::new().begin_pass(offscreen()).finish(), h + 8 + 4, 2),
+            &edit(Encoder::new().begin_pass(offscreen()).finish(), h + 8 + 4, 4),
         ),
         batch(
             "an unaligned copy",

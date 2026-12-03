@@ -490,7 +490,7 @@ fn derive_walk(
         let modes =
             c.params.iter().map(|l| crate::check::param_mode(w.locals[l.index()].kind)).collect();
         let id = ClosureRef { owner: Some(f), id: ClosureId(i as u32) };
-        p.closure_sigs.borrow_mut().insert(id, (sig, c.ret, modes));
+        p.closure_sigs.write().unwrap_or_else(|e| e.into_inner()).insert(id, (sig, c.ret, modes));
     }
     let out =
         Body { params: body.params.clone(), locals: w.locals, closures, value, hidden_ret: None };

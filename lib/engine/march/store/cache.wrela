@@ -2,7 +2,7 @@
 // compute kernels for the store.
 
 use march::baked::{
-    BARE_BIT, BRICK, GONE, HELD, INDEX_W, JOIN_RISE, KIND_NEEDS_QB, KIND_NEEDS_QC, KIND_PATTERNED,
+    BARE_BIT, BRICK, GONE, HELD, INDEX_W, JOIN_REACH, JOIN_RISE, KIND_NEEDS_QB, KIND_NEEDS_QC, KIND_PATTERNED,
     KIND_UNIFORM, LEVELS, NO_CELL, NO_QBC, NO_QBC_PAIR, NO_SLOT, NearGrid, OUTSIDE, Placing,
     STUFF_FINE_SKIP, STUFF_TEX, TEX, WAYS, brick_at, bucket_of, cell_node, cell_what, curv_want,
     is_real, joined_of, key_word, node_plane_of, oct_curv_err, placing_of, survey_cell, texel_of,
@@ -406,10 +406,12 @@ pub(package) fn store_outline(
     asks: mut Atomics<u32>,
     id: GlobalId,
 ) {
-    if f32(id.x) >= v.size.x || f32(id.y) >= v.size.y {
+    let px = id.x
+    let py = id.y
+    if f32(px) >= v.size.x || f32(py) >= v.size.y {
         return
     }
-    let s = place.load(id.x, id.y)
+    let s = place.load(px, py)
     if s.w <= 0.0 {
         return
     }
@@ -418,9 +420,9 @@ pub(package) fn store_outline(
     let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     let side = fine * f32(BRICK << want)
     for nb in 0..4 {
-        let nx = if nb == 0 { id.x + 1 } else if nb == 1 { max(id.x, 1) - 1 } else { id.x }
-        let ny = if nb == 2 { id.y + 1 } else if nb == 3 { max(id.y, 1) - 1 } else { id.y }
-        if f32(nx) < v.size.x && f32(ny) < v.size.y && (nx != id.x || ny != id.y) {
+        let nx = if nb == 0 { px + 1 } else if nb == 1 { max(px, 1) - 1 } else { px }
+        let ny = if nb == 2 { py + 1 } else if nb == 3 { max(py, 1) - 1 } else { py }
+        if f32(nx) < v.size.x && f32(ny) < v.size.y && (nx != px || ny != py) {
             let o = place.load(nx, ny)
             if o.w <= 0.0 || o.w > s.w * 1.05 {
                 let dn = v.ray(vec2(f32(nx) + 0.5, f32(ny) + 0.5))
@@ -1134,22 +1136,24 @@ fn store_prep_tier<M: Field<Substance>>(
         m.far_at(c_oct, min_scale)
     }
     oct_f.store(j * 8 + oct, bitcast_u32(f_oct))
-    let shell = JOIN_RISE * bitcast_f32(boxes[kind * KIND_WORDS + 3])
-    // Octant half-diagonal `sqrt(12) * voxel = 3.464102 * voxel` plus `1.04 * voxel` guarantees
-    // every surface cell and its ±1 finite-difference stencil lie inside active octants.
-    let limit = 4.504102 * voxel + shell + 0.001
-    if abs(f_oct) <= limit {
+    let shell = JOIN_REACH * bitcast_f32(boxes[kind * KIND_WORDS + 3])
+    // Octant half-diagonal `sqrt(12) * voxel = 3.464102 * voxel` plus full 3D cell diagonal
+    // `sqrt(3) * voxel = 1.732051 * voxel` guarantees every surface cell, trilinear corner,
+    // finite-difference gradient stencil, and smooth-min partner sample (`JOIN_REACH`) lies
+    // inside active octants.
+    let limit = 5.25 * voxel + shell + 0.002
+    if shell > 0.0 || abs(f_oct) <= limit {
         let _ = oct_mask.or(j, 1 << oct)
     }
 }
 
 @compute(64)
 pub(package) fn store_prep_fine<M: Field<Substance>>(
-    m: Matter<M>, origin: vec3, fine: f32, kind: u32, first: u32, boxes: [u32],
+    m: Matter<M>, origin: vec3, fine: f32, kind: u32, bucket: u32, first: u32, boxes: [u32],
     listed: [u32], lists: [u32], jobs: [u32], job_live: [u32],
     oct_f: mut Atomics<u32>, oct_mask: mut Atomics<u32>, id: GlobalId,
 ) {
-    store_prep_tier(m, origin, fine, kind, first, boxes, listed, lists, jobs, job_live, mut oct_f, mut oct_mask, 0, 0.0, id)
+    store_prep_tier(m, origin, fine, kind, first, boxes, listed, lists, jobs, job_live, mut oct_f, mut oct_mask, bucket, 0.0, id)
 }
 
 @compute(64)
@@ -1189,6 +1193,9 @@ fn store_far_tier<M: Field<Substance>>(
     job_live: [u32],
     oct_f: [u32],
     oct_mask: [u32],
+    trees: [u32],
+    cells: [u32],
+    nodes: [u32],
     out: mut Texels3d<R16Float>,
     tier: u32,
     min_scale: f32,
@@ -1252,12 +1259,48 @@ fn store_far_tier<M: Field<Substance>>(
     let at = s * TEX + l
     var d: f32 = 0.0
     if active {
+        var lip = m.steep
+        var pad: f32 = 0.0
+        if m.steep > 1.001 {
+            // Use one uniform conservative Lipschitz bound across the entire brick (max over its
+            // 8 corners' survey cells) so interior trilinear interpolation and `brick_slope` never
+            // see a discontinuous scale jump across survey-cell boundaries.
+            var max_cl: f32 = 1.0
+            var min_cp: f32 = 1.0e30
+            var ok = true
+            for ci in 0..8 {
+                let corner = brick_lo + vec3(f32(ci & 1), f32((ci >> 1) & 1), f32((ci >> 2) & 1)) * side
+                let cw = survey_cell(trees, cells, kind, corner)
+                if cw != OUTSIDE && cell_what(cw) == SAMPLES {
+                    let bw = cell_node(cw) * NODE_TEXELS * 4
+                    let cl = bitcast_f32(nodes[bw + 19])
+                    let cp = bitcast_f32(nodes[bw + 23])
+                    if cl >= 1.0 && cl < m.steep && cp > 0.0 {
+                        max_cl = max(max_cl, cl)
+                        min_cp = min(min_cp, cp)
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            }
+            if ok && max_cl < m.steep && min_cp < 1.0e29 {
+                lip = max_cl
+                pad = min_cp
+            }
+        }
+        let inv_steep = 1.0 / lip
         d = if m.field.parts() > 1 {
             let lo = j * 4
             let live = Live { words: vec4u(job_live[lo], job_live[lo + 1], job_live[lo + 2], job_live[lo + 3]) }
-            m.far_live_at(p, live, min_scale)
+            m.far_live_at_steep(p, live, min_scale, inv_steep)
         } else {
-            m.far_at(p, min_scale)
+            m.far_at_steep(p, min_scale, inv_steep)
+        }
+        if lip < m.steep && abs(d) > pad {
+            let ad = max(pad, abs(d) * (lip / m.steep))
+            d = if d >= 0.0 { ad } else { -ad }
         }
     } else {
         let f_oct = bitcast_f32(oct_f[j * 8 + oct_pick])
@@ -1270,29 +1313,32 @@ fn store_far_tier<M: Field<Substance>>(
 
 @compute(64)
 pub(package) fn store_far_fine<M: Field<Substance>>(
-    m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
+    m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, bucket: u32, first: u32,
     listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    trees: [u32], cells: [u32], nodes: [u32],
     out: mut Texels3d<R16Float>, id: GlobalId,
 ) {
-    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 0, 0.0, id)
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, trees, cells, nodes, mut out, bucket, 0.0, id)
 }
 
 @compute(64)
 pub(package) fn store_far_mid<M: Field<Substance>>(
     m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
     listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    trees: [u32], cells: [u32], nodes: [u32],
     out: mut Texels3d<R16Float>, id: GlobalId,
 ) {
-    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 1, 0.001, id)
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, trees, cells, nodes, mut out, 1, 0.001, id)
 }
 
 @compute(64)
 pub(package) fn store_far_coarse<M: Field<Substance>>(
     m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
     listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    trees: [u32], cells: [u32], nodes: [u32],
     out: mut Texels3d<R16Float>, id: GlobalId,
 ) {
-    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 2, 0.008, id)
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, trees, cells, nodes, mut out, 2, 0.008, id)
 }
 
 /// Post-`store_parts` coarse thin-feature pass (`k >= 5`, 8 threads/brick): exits immediately

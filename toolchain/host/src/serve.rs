@@ -38,12 +38,21 @@ struct ServerConfig {
     idle_limit: Duration,
 }
 
-struct WarmState {
-    host: Option<Host>,
-    adapter: String,
+struct WarmSlot {
+    host: Host,
     scene_key: String,
     timing: Timing,
     frame_index: u32,
+    settled: bool,
+    build_dir: PathBuf,
+    build_stamp: [u8; 32],
+}
+
+struct WarmState {
+    slots: Vec<WarmSlot>,
+    max_slots: usize,
+    shared_pool: Option<Arc<crate::gpu::SharedGpuPool>>,
+    adapter: String,
     hot_swaps: u64,
     restarts: u64,
     requests: u64,
@@ -55,18 +64,58 @@ impl WarmState {
         let adapter = crate::adapter_report()
             .map(|r| r.lines().next().unwrap_or("unknown").to_string())
             .unwrap_or_else(|_| "unknown".into());
+        let max_slots = std::env::var("WRELA_SERVE_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(6)
+            .min(8);
         Self {
-            host: None,
+            slots: Vec::with_capacity(max_slots),
+            max_slots,
+            shared_pool: None,
             adapter,
-            scene_key: String::new(),
-            timing: Timing::Off,
-            frame_index: 0,
             hot_swaps: 0,
             restarts: 0,
             requests: 0,
             started: Instant::now(),
         }
     }
+}
+
+/// Fast content-stat digest of a build directory (`manifest.json`, `game.wasm`, and shader files)
+/// so unchanged builds skip re-reading and hashing all shader files (< 1 ms vs ~100 ms).
+fn build_dir_stamp(dir: &Path) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name == "manifest.json"
+                || name == "game.wasm"
+                || name == "game.relaxed.wasm"
+                || name.ends_with(".spv")
+                || name.ends_with(".metal")
+            {
+                if let Ok(meta) = ent.metadata() {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    entries.push((name, meta.len(), mtime));
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Sha256::new();
+    for (name, len, mtime) in entries {
+        h.update(name.as_bytes());
+        h.update(len.to_le_bytes());
+        h.update(mtime.to_le_bytes());
+    }
+    h.finalize().into()
 }
 
 /// Runs the persistent warm GPU HTTP/JSON-RPC server on `addr` (e.g. `127.0.0.1:7755`).
@@ -175,11 +224,8 @@ fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         let _ = std::fs::remove_file(path);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut f =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
         f.write_all(content.as_bytes())?;
         f.write_all(b"\n")?;
         Ok(())
@@ -210,9 +256,17 @@ fn default_allowed_roots() -> Vec<PathBuf> {
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
-        let w = PathBuf::from(home).join(".wrela");
+        let w = PathBuf::from(&home).join(".wrela");
         let _ = std::fs::create_dir_all(&w);
         roots.push(std::fs::canonicalize(&w).unwrap_or(w));
+        let proj = PathBuf::from(&home).join("projects");
+        if proj.is_dir() {
+            roots.push(std::fs::canonicalize(&proj).unwrap_or(proj));
+        }
+        let wt = PathBuf::from(&home).join("worktrees");
+        if wt.is_dir() {
+            roots.push(std::fs::canonicalize(&wt).unwrap_or(wt));
+        }
     }
     let tmp = std::env::temp_dir();
     roots.push(std::fs::canonicalize(&tmp).unwrap_or(tmp));
@@ -381,15 +435,30 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
     }
 
     if method == "GET" && path == "/health" {
+        let slots_info: Vec<_> = state
+            .slots
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "scene_key": s.scene_key,
+                    "frame_index": s.frame_index,
+                    "settled": s.settled,
+                })
+            })
+            .collect();
+        let last = state.slots.last();
         write_json(
             stream,
             200,
             &serde_json::json!({
                 "ok": true,
                 "adapter": state.adapter,
-                "loaded": state.host.is_some(),
-                "scene_key": state.scene_key,
-                "frame_index": state.frame_index,
+                "loaded": !state.slots.is_empty(),
+                "pooled_pipelines": state.shared_pool.as_ref().map_or(0, |p| p.cached_pipelines()),
+                "scene_key": last.map(|s| s.scene_key.as_str()).unwrap_or(""),
+                "frame_index": last.map(|s| s.frame_index).unwrap_or(0),
+                "slots": slots_info,
+                "max_slots": state.max_slots,
                 "hot_swaps": state.hot_swaps,
                 "restarts": state.restarts,
                 "requests": state.requests,
@@ -543,6 +612,20 @@ fn handle_rpc(
         },
         None => None,
     };
+    let mp4_out = match req.get("mp4_out").and_then(|v| v.as_str()) {
+        Some(s) => match confine_path(Path::new(s), &cfg.allowed_roots) {
+            Ok(p) => Some(p),
+            Err(e) => return (400, serde_json::json!({"ok": false, "error": e})),
+        },
+        None => None,
+    };
+    let clip_fps = req.get("clip_fps").and_then(|v| v.as_f64()).unwrap_or(fps).clamp(1.0, 120.0);
+    let settle_if_cold = req.get("settle_if_cold").and_then(|v| v.as_bool()).unwrap_or(false);
+    let settle_max = req
+        .get("settle_max")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120)
+        .clamp(1, u64::from(MAX_FRAMES)) as u32;
     let storage_dir = match req.get("storage_dir").and_then(|v| v.as_str()) {
         Some(s) => match confine_path(Path::new(s), &cfg.allowed_roots) {
             Ok(p) => Some(p),
@@ -586,11 +669,8 @@ fn handle_rpc(
         return (400, serde_json::json!({"ok": false, "error": e}));
     }
 
-    let scene_key = req
-        .get("scene_key")
-        .and_then(|v| v.as_str())
-        .unwrap_or(build_dir_s)
-        .to_string();
+    let scene_key =
+        req.get("scene_key").and_then(|v| v.as_str()).unwrap_or(build_dir_s).to_string();
     let until = req.get("until").and_then(|v| v.as_str()).map(String::from);
     let reset = req.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
     let want_timestamps = req.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -607,6 +687,7 @@ fn handle_rpc(
         storage: storage_dir.or_else(|| Some(default_storage_dir(&scene_key))),
         quiet: true,
         defer_init: true,
+        shared_pool: state.shared_pool.clone(),
         ..Options::default()
     };
 
@@ -616,59 +697,109 @@ fn handle_rpc(
     let mut hot_swapped = false;
     let compiled_pipelines;
     let t_swap = Instant::now();
+    let cur_stamp = build_dir_stamp(&build_dir);
 
-    let can_try_hot =
-        !reset && state.host.is_some() && state.scene_key == scene_key && state.timing == timing;
-    if can_try_hot {
-        let host = state.host.as_mut().expect("host checked");
-        match host.swap_shaders_in_place(&build_dir) {
-            Ok(sw) if sw.hot_swapped => {
-                hot_swapped = true;
-                compiled_pipelines = sw.compiled_pipelines;
-                state.hot_swaps += 1;
-            }
-            Ok(_) => {
-                let before = host.pipelines_built();
-                if let Err(e) = host.restart_in(&build_dir, &opts).and_then(|()| host.init()) {
-                    state.host = None;
+    let existing_idx =
+        state.slots.iter().position(|s| s.scene_key == scene_key && s.timing == timing);
+
+    if let Some(idx) = existing_idx {
+        let mut slot = state.slots.remove(idx);
+        if !reset && slot.build_dir == build_dir && slot.build_stamp == cur_stamp {
+            hot_swapped = true;
+            compiled_pipelines = 0;
+            state.hot_swaps += 1;
+            state.slots.push(slot);
+        } else if !reset {
+            match slot.host.swap_shaders_in_place(&build_dir) {
+                Ok(sw) if sw.hot_swapped => {
+                    hot_swapped = true;
+                    compiled_pipelines = sw.compiled_pipelines;
+                    slot.build_dir = build_dir.clone();
+                    slot.build_stamp = cur_stamp;
+                    state.hot_swaps += 1;
+                    state.slots.push(slot);
+                }
+                Ok(_) => {
+                    let before = slot.host.pipelines_built();
+                    if let Err(e) =
+                        slot.host.restart_in(&build_dir, &opts).and_then(|()| slot.host.init())
+                    {
+                        return (
+                            500,
+                            serde_json::json!({"ok": false, "error": format!("restart failed: {e}")}),
+                        );
+                    }
+                    compiled_pipelines = slot.host.pipelines_built().saturating_sub(before);
+                    slot.frame_index = 0;
+                    slot.settled = false;
+                    slot.build_dir = build_dir.clone();
+                    slot.build_stamp = cur_stamp;
+                    state.restarts += 1;
+                    state.slots.push(slot);
+                }
+                Err(e) => {
+                    state.slots.push(slot);
                     return (
                         500,
-                        serde_json::json!({"ok": false, "error": format!("restart failed: {e}")}),
+                        serde_json::json!({"ok": false, "error": format!("shader swap failed: {e}")}),
                     );
                 }
-                compiled_pipelines = host.pipelines_built().saturating_sub(before);
-                state.frame_index = 0;
-                state.restarts += 1;
             }
-            Err(e) => {
+        } else {
+            let before = slot.host.pipelines_built();
+            if let Err(e) = slot.host.restart_in(&build_dir, &opts).and_then(|()| slot.host.init())
+            {
                 return (
                     500,
-                    serde_json::json!({"ok": false, "error": format!("shader swap failed: {e}")}),
+                    serde_json::json!({"ok": false, "error": format!("restart failed: {e}")}),
                 );
             }
+            compiled_pipelines = slot.host.pipelines_built().saturating_sub(before);
+            slot.frame_index = 0;
+            slot.settled = false;
+            slot.build_dir = build_dir.clone();
+            slot.build_stamp = cur_stamp;
+            state.restarts += 1;
+            state.slots.push(slot);
         }
-    } else if let Some(host) = state.host.as_mut() {
-        let before = host.pipelines_built();
-        if let Err(e) = host.restart_in(&build_dir, &opts).and_then(|()| host.init()) {
-            state.host = None;
-            return (500, serde_json::json!({"ok": false, "error": format!("restart failed: {e}")}));
+    } else if state.slots.len() >= state.max_slots {
+        // Evict LRU slot (index 0) and reuse its GPU device + compiled pipeline cache via restart_in.
+        let mut slot = state.slots.remove(0);
+        let before = slot.host.pipelines_built();
+        if let Err(e) = slot.host.restart_in(&build_dir, &opts).and_then(|()| slot.host.init()) {
+            return (
+                500,
+                serde_json::json!({"ok": false, "error": format!("restart failed: {e}")}),
+            );
         }
-        compiled_pipelines = host.pipelines_built().saturating_sub(before);
-        state.scene_key = scene_key.clone();
-        state.timing = timing;
-        state.frame_index = 0;
+        compiled_pipelines = slot.host.pipelines_built().saturating_sub(before);
+        slot.scene_key = scene_key.clone();
+        slot.timing = timing;
+        slot.frame_index = 0;
+        slot.settled = false;
+        slot.build_dir = build_dir.clone();
+        slot.build_stamp = cur_stamp;
         state.restarts += 1;
+        state.slots.push(slot);
     } else {
         match Host::load_with(&build_dir, &opts).and_then(|mut h| {
             h.init()?;
             Ok(h)
         }) {
             Ok(mut h) => {
+                if state.shared_pool.is_none() {
+                    state.shared_pool = Some(h.ensure_shared_pool());
+                }
                 compiled_pipelines = h.pipelines_built();
-                state.host = Some(h);
-                state.scene_key = scene_key.clone();
-                state.timing = timing;
-                state.frame_index = 0;
+                state.slots.push(WarmSlot {
+                    host: h,
+                    scene_key: scene_key.clone(),
+                    timing,
+                    frame_index: 0,
+                    settled: false,
+                    build_dir: build_dir.clone(),
+                    build_stamp: cur_stamp,
+                });
                 state.restarts += 1;
             }
             Err(e) => {
@@ -681,15 +812,128 @@ fn handle_rpc(
     }
     let swap_ms = t_swap.elapsed().as_secs_f64() * 1e3;
 
-    let host = state.host.as_mut().expect("host loaded");
-    let _ = host.take_logs();
+    let slot = state.slots.last_mut().expect("active slot");
+    let _ = slot.host.take_logs();
     let t_run = Instant::now();
     let mut logs: Vec<String> = Vec::new();
     let mut frames_executed = 0u32;
     let mut matched_until = false;
 
+    // Optional automatic one-time settle on cold load/restart before running the requested frames
+    // or starting MP4 capture.
+    if settle_if_cold && !slot.settled {
+        let mut quiet_streak = 0u32;
+        for _ in 0..settle_max {
+            if Instant::now() >= soft_deadline {
+                return (
+                    504,
+                    serde_json::json!({
+                        "ok": false,
+                        "hot_swapped": hot_swapped,
+                        "swap_ms": swap_ms,
+                        "frames_run": frames_executed,
+                        "error": format!("settle exceeded {timeout_s}s timeout"),
+                    }),
+                );
+            }
+            let t = frame_time(slot.frame_index, fps);
+            if let Err(e) = slot.host.frame(t, width, height) {
+                return (
+                    500,
+                    serde_json::json!({
+                        "ok": false,
+                        "hot_swapped": hot_swapped,
+                        "swap_ms": swap_ms,
+                        "error": format!("settle frame {} failed: {e}", slot.frame_index),
+                    }),
+                );
+            }
+            slot.frame_index += 1;
+            frames_executed += 1;
+            let step_logs = slot.host.take_logs();
+            let done_line = step_logs.iter().any(|l| l.contains("settled"));
+            let quiet_line = step_logs.iter().any(|l| l.contains("asked 0, taken 0"));
+            if quiet_line {
+                quiet_streak += 1;
+            } else if step_logs.iter().any(|l| l.contains("asked ")) {
+                quiet_streak = 0;
+            }
+            if done_line || (slot.frame_index >= 8 && quiet_streak >= 2) {
+                slot.settled = true;
+                break;
+            }
+        }
+        // Clear warmup timings so returned timestamps reflect only the requested frames.
+        if want_timestamps {
+            let _ = slot.host.take_timings();
+        }
+        slot.settled = true;
+    }
+
+    // Optional live raw-RGBA streaming to ffmpeg (zero PNG disk I/O, overlapped encoding).
+    let mut mp4_written: Option<String> = None;
+    let mut ffmpeg_pipe: Option<(
+        std::sync::mpsc::SyncSender<Vec<u8>>,
+        std::thread::JoinHandle<Result<(), String>>,
+        std::process::Child,
+    )> = None;
+    if let Some(ref mp4_path) = mp4_out {
+        if let Some(parent) = mp4_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut child = match std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{width}x{height}"),
+                "-r",
+                &format!("{clip_fps:.3}"),
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "22",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(mp4_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("spawn ffmpeg: {e}")}),
+                );
+            }
+        };
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let writer = std::thread::spawn(move || -> Result<(), String> {
+            while let Ok(frame_bytes) = rx.recv() {
+                stdin.write_all(&frame_bytes).map_err(|e| format!("ffmpeg stdin: {e}"))?;
+            }
+            let _ = stdin.flush();
+            Ok(())
+        });
+        ffmpeg_pipe = Some((tx, writer, child));
+    }
+
     for _ in 0..frames {
         if Instant::now() >= soft_deadline {
+            drop(ffmpeg_pipe);
             return (
                 504,
                 serde_json::json!({
@@ -701,34 +945,83 @@ fn handle_rpc(
                 }),
             );
         }
-        let t = frame_time(state.frame_index, fps);
-        if let Err(e) = host.frame(t, width, height) {
+        let t = frame_time(slot.frame_index, fps);
+        if let Err(e) = slot.host.frame(t, width, height) {
+            drop(ffmpeg_pipe);
             return (
                 500,
                 serde_json::json!({
                     "ok": false,
                     "hot_swapped": hot_swapped,
                     "swap_ms": swap_ms,
-                    "error": format!("frame {} failed: {e}", state.frame_index),
+                    "error": format!("frame {} failed: {e}", slot.frame_index),
                 }),
             );
         }
-        state.frame_index += 1;
+        slot.frame_index += 1;
         frames_executed += 1;
-        let step_logs = host.take_logs();
-        let hit_until = until
-            .as_deref()
-            .is_some_and(|needle| step_logs.iter().any(|l| l.contains(needle)));
+        if let Some((ref tx, _, _)) = ffmpeg_pipe {
+            match slot.host.read_screen() {
+                Ok(rgba) => {
+                    if tx.send(rgba).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    drop(ffmpeg_pipe);
+                    return (
+                        500,
+                        serde_json::json!({"ok": false, "error": format!("read_screen: {e}")}),
+                    );
+                }
+            }
+        }
+        let step_logs = slot.host.take_logs();
+        let hit_until =
+            until.as_deref().is_some_and(|needle| step_logs.iter().any(|l| l.contains(needle)));
+        if step_logs.iter().any(|l| l.contains("settled") || l.contains("asked 0, taken 0")) {
+            slot.settled = true;
+        }
         logs.extend(step_logs);
         if hit_until {
             matched_until = true;
             break;
         }
     }
+
+    let mut encode_ms = 0.0;
+    if let Some((tx, writer, child)) = ffmpeg_pipe {
+        let t_enc = Instant::now();
+        drop(tx);
+        let write_res = writer.join().unwrap_or_else(|_| Err("ffmpeg writer panicked".into()));
+        let out = child.wait_with_output();
+        encode_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+        if let Err(e) = write_res {
+            return (500, serde_json::json!({"ok": false, "error": e}));
+        }
+        match out {
+            Ok(o) if o.status.success() => {
+                mp4_written = mp4_out.map(|p| p.to_string_lossy().into_owned());
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                return (
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("ffmpeg failed: {err}")}),
+                );
+            }
+            Err(e) => {
+                return (
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("ffmpeg wait: {e}")}),
+                );
+            }
+        }
+    }
     let run_ms = t_run.elapsed().as_secs_f64() * 1e3;
 
     let timings_json = if want_timestamps {
-        match host.take_timings() {
+        match slot.host.take_timings() {
             Ok(ts) => {
                 let spans: Vec<_> = frame_spans(&ts)
                     .into_iter()
@@ -755,7 +1048,7 @@ fn handle_rpc(
     let mut png_b64_out: Option<String> = None;
     let mut png_written: Option<String> = None;
     if want_png_b64 || png_out.is_some() {
-        match host.read_screen() {
+        match slot.host.read_screen() {
             Ok(rgba) => {
                 if let Some(p) = &png_out {
                     if let Err(e) = crate::image::write_png(p, width, height, &rgba) {
@@ -787,6 +1080,26 @@ fn handle_rpc(
         }
     }
 
+    let tallies_json: Vec<serde_json::Value> = slot
+        .host
+        .last_tallies()
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "pipeline": t.pipeline,
+                "work": t.work,
+                "invocations": t.invocations,
+                "stream": t.stream,
+                "mem_bytes": t.mem_bytes,
+                "tex_ops": t.tex_ops,
+                "atomic_ops": t.atomic_ops,
+                "lines_64": t.lines_64,
+                "lines_128": t.lines_128,
+                "tex_lines": t.tex_lines,
+                "transient_render": t.transient_render,
+            })
+        })
+        .collect();
     (
         200,
         serde_json::json!({
@@ -795,14 +1108,18 @@ fn handle_rpc(
             "compiled_pipelines": compiled_pipelines,
             "swap_ms": swap_ms,
             "run_ms": run_ms,
+            "encode_ms": encode_ms,
             "total_ms": t_all.elapsed().as_secs_f64() * 1e3,
             "frames_run": frames_executed,
-            "frame_index": state.frame_index,
+            "frame_index": slot.frame_index,
+            "settled": slot.settled,
             "matched_until": matched_until,
             "logs": logs,
             "timings": timings_json,
+            "tallies": tallies_json,
             "png_out": png_written,
             "png_base64": png_b64_out,
+            "mp4_out": mp4_written,
         }),
     )
 }
@@ -905,7 +1222,10 @@ mod tests {
         assert!(validate_rpc_params(&serde_json::json!({"fps": -1.0})).is_err());
         assert!(validate_rpc_params(&serde_json::json!({"size": [0, 360]})).is_err());
         assert!(validate_rpc_params(&serde_json::json!({"size": [99999, 360]})).is_err());
-        assert!(validate_rpc_params(&serde_json::json!({"frames": 4, "fps": 60.0, "size": [640, 360]})).is_ok());
+        assert!(
+            validate_rpc_params(&serde_json::json!({"frames": 4, "fps": 60.0, "size": [640, 360]}))
+                .is_ok()
+        );
     }
 
     #[test]

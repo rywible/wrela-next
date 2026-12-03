@@ -119,6 +119,8 @@ struct Texture {
     format: TextureFormat,
     /// Kernels may write it.
     writable: bool,
+    /// Render-pass-only transient attachment (never sampled, copied, or preserved outside a pass).
+    transient: bool,
 }
 
 impl Texture {
@@ -438,6 +440,7 @@ impl Checker {
                 height,
                 format,
                 writable,
+                transient,
                 kind,
                 layers,
                 levels,
@@ -497,6 +500,7 @@ impl Checker {
                     levels: *levels,
                     format: *format,
                     writable: *writable,
+                    transient: *transient,
                 };
                 self.create(op, *handle, Resource::Texture(t))?;
             }
@@ -1228,6 +1232,12 @@ impl Checker {
                     let t = self.texture(op, b.handle)?;
                     let view = View::of_words(b.offset, b.size);
                     let write = kind.is_storage();
+                    if t.transient {
+                        return err(format!(
+                            "texture {} is transient (render-pass attachment only) and cannot be bound to a shader",
+                            b.handle
+                        ));
+                    }
                     if write && !t.writable {
                         return err(format!(
                             "texture {} is bound where a kernel writes it, but wasn't made writable",
@@ -1313,6 +1323,7 @@ mod tests {
             height,
             format,
             writable: false,
+            transient: false,
             kind: TextureKind::D2,
             layers: 1,
             levels: 1,
@@ -1661,6 +1672,7 @@ mod tests {
             height: 4,
             format: TextureFormat::Rgba8,
             writable: true,
+            transient: false,
             kind: TextureKind::D2,
             layers: 1,
             levels: 2,
@@ -1718,6 +1730,7 @@ mod tests {
             height: 4,
             format: TextureFormat::R32Float,
             writable: false,
+            transient: false,
             kind: TextureKind::D2,
             layers: 1,
             levels: 1,

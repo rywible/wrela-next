@@ -55,9 +55,9 @@ pub mod paced;
 #[cfg(feature = "gpu")]
 mod pipeline_report;
 mod program;
-mod shared;
 #[cfg(feature = "gpu")]
 pub mod serve;
+mod shared;
 #[cfg(feature = "gpu")]
 pub mod step;
 #[cfg(feature = "gpu")]
@@ -172,6 +172,10 @@ pub struct Options {
     /// `hdr=1` does in a browser: else, with no window, it stays SDR in sRGB, and so the
     /// program's goldens.
     pub screen_hdr: bool,
+    /// Optional shared GPU device + compiled pipeline cache (used across `wrela-host --serve`
+    /// slots so new worktrees reuse already-compiled SPIR-V/MSL pipelines).
+    #[cfg(feature = "gpu")]
+    pub shared_pool: Option<std::sync::Arc<gpu::SharedGpuPool>>,
 }
 
 impl Options {
@@ -473,8 +477,13 @@ pub struct Beside {
 /// A new device for `build`, as `options` say.
 #[cfg(feature = "gpu")]
 fn gpu_for(build: &Build, options: &Options) -> Result<Gpu> {
-    let mut gpu =
-        Gpu::new(&build.manifest, &build.shaders, options.timing, options.report_pipelines)?;
+    let mut gpu = Gpu::new_with_pool(
+        &build.manifest,
+        &build.shaders,
+        options.timing,
+        options.report_pipelines,
+        options.shared_pool.clone(),
+    )?;
     gpu.allow_offscreen_hdr(options.screen_hdr);
     Ok(gpu)
 }
@@ -1244,6 +1253,16 @@ impl Host {
     /// built, by the difference. Restarts that change GPU capabilities open a new device.
     pub fn pipelines_built(&mut self) -> usize {
         self.p().executor().pipelines_built()
+    }
+
+    /// Most recent complete frame's GPU tally rows (empty when not built with `--tally`).
+    pub fn last_tallies(&mut self) -> Vec<gpu::TallyRow> {
+        self.p().executor().last_tallies().to_vec()
+    }
+
+    /// Returns this host's shared GPU device + compiled pipeline pool (seeding it on first call).
+    pub fn ensure_shared_pool(&mut self) -> std::sync::Arc<gpu::SharedGpuPool> {
+        self.p().executor().ensure_shared_pool()
     }
 
     /// The screen after the last frame as linear floats, RGBA, rows top to bottom: an SDR

@@ -7,6 +7,34 @@
 
 use crate::*;
 
+/// Feeds module-level shared environment (mode flags, type table, and constant data table) for
+/// per-function IR caching.
+pub fn feed_module_env(m: &Module, feed: &mut impl FnMut(&[u8])) {
+    let mut w = Sink(feed);
+    w.tag(1);
+    w.bool(m.exact);
+    w.bool(m.strict);
+    w.bool(m.rounded_sqrt);
+    w.bool(m.subgroups);
+    let types: Vec<&TypeDef> = m.types.iter().map(|(_, d)| d).collect();
+    w.len(types.len());
+    for d in types {
+        feed_type_def(&mut w, d);
+    }
+    w.len(m.data.len());
+    for d in &m.data {
+        w.str(&d.name);
+        w.u32(d.ty.0);
+        feed_const_value(&mut w, &d.value);
+    }
+}
+
+/// Feeds a single [`Function`] into `feed` for per-function Merkle caching.
+pub fn feed_function_standalone(f: &Function, feed: &mut impl FnMut(&[u8])) {
+    let mut w = Sink(feed);
+    feed_function(&mut w, f);
+}
+
 pub fn feed_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
     let mut w = Sink(feed);
     w.tag(1); // format version

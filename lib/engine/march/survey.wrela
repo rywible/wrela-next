@@ -644,7 +644,7 @@ fn decided_analytic<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach:
 /// (`opaque`: a kind that may let light through keeps samples inside, for the light's path through
 /// it).
 fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32, ways: Ways) -> Option<Node> {
-    let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0 }
+    let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
     let x: Interval = m.field.interval_near(b)
     if x.lo > reach * m.steep {
         let d = min(x.lo, SCOPE) / m.steep
@@ -708,7 +708,7 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
     var todo_hi: Vec<vec3u> = Vec::new()
     todo_lo.push(vec3u(0))
     todo_hi.push(n)
-    let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0 }
+    let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
     while todo_lo.len() > 0 {
         let a = todo_lo.pop().unwrap()
         let b = todo_hi.pop().unwrap()
@@ -729,7 +729,18 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
         }
         let nd = match node {
             Some(d) => d,
-            None => Node { what: SAMPLES, plane: samples_curv(m, bx, cell, reach, ways), aux: vec2(0.0), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
+            None => {
+                let sz = bx.hi - bx.lo
+                let pad = 0.5 * min(sz.x, min(sz.y, sz.z))
+                let local_lip = if m.steep > 1.001 {
+                    let padded = Box3 { lo: bx.lo - vec3(pad), hi: bx.hi + vec3(pad) }
+                    let l = m.field.local_lipschitz(padded, pad)
+                    if l >= 1.0 && l < m.steep { l } else { m.steep }
+                } else {
+                    1.0
+                }
+                Node { what: SAMPLES, plane: samples_curv(m, bx, cell, reach, ways), aux: vec2(local_lip, pad), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 }
+            },
         }
         if per_cell_air && nd.what == EMPTY && w.x * w.y * w.z > 1 {
             // An empty node's cells each their own, each with how near matter is to it: the

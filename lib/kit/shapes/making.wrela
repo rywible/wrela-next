@@ -917,6 +917,22 @@ impl<A: Shaped, B: Shaped> Shaped for Joined<A, B> {
         } else { sb }
         (d, story)
     }
+
+    fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
+        let (da, sa) = self.a.shaped_within(p, most)
+        let lim = min(most, da) + 2.0 * self.gap
+        let (db, sb) = self.b.shaped_within(p, lim)
+        let d = seamed(da, db, self.gap, self.depth)
+        let near_seam = 0.5 * abs(da - db) < self.gap
+        let story = if near_seam {
+            Story { exposure: -1.0, depth: self.depth, piece: if da <= db {
+                sa.piece
+            } else { sb.piece } }
+        } else if da <= db {
+            sa
+        } else { sb }
+        (d, story)
+    }
 }
 
 // ---- folded -------------------------------------------------------------------------------------
@@ -1043,6 +1059,10 @@ impl<S: Shaped> Shaped for Folded<S> {
 
     fn shaped(self, p: vec3) -> (f32, Story) {
         self.part.shaped(self.fold(p))
+    }
+
+    fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
+        self.part.shaped_within(self.fold(p), most)
     }
 }
 
@@ -1191,6 +1211,10 @@ impl<S: Shaped> Shaped for Placed<S> {
     fn shaped(self, p: vec3) -> (f32, Story) {
         self.part.shaped(self.local(p))
     }
+
+    fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
+        self.part.shaped_within(self.local(p), most)
+    }
 }
 
 // ---- several ------------------------------------------------------------------------------------
@@ -1312,6 +1336,13 @@ impl<A: Shaped, B: Shaped> Shaped for Both<A, B> {
         let (db, sb) = self.b.shaped(p)
         if da <= db { (da, sa) } else { (db, sb) }
     }
+
+    fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
+        let (da, sa) = self.a.shaped_within(p, most)
+        let lim = min(most, da)
+        let (db, sb) = self.b.shaped_within(p, lim)
+        if da <= db { (da, sa) } else { (db, sb) }
+    }
 }
 
 // ---- grown --------------------------------------------------------------------------------------
@@ -1410,6 +1441,11 @@ impl<S: Shaped> Shaped for Grown<S> {
         let (d, s) = self.part.shaped(p)
         (d - self.by, s)
     }
+
+    fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
+        let (d, s) = self.part.shaped_within(p, most + self.by)
+        (d - self.by, s)
+    }
 }
 
 // ---- sheathed -----------------------------------------------------------------------------------
@@ -1501,6 +1537,16 @@ impl<S: Shaped, R: Surface + StateHash + Eq> Shaped for Sheathed<S, R> {
     fn shaped(self, p: vec3) -> (f32, Story) {
         let (d, s) = self.part.shaped(p)
         let r = self.region.distance(p)
+        let rim = clamp(1.0 + r / max(self.thick, 1.0e-5), 0.0, 1.0)
+        (self.sheet(d, r), Story { exposure: max(s.exposure, rim), ..s })
+    }
+
+    fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
+        let r = self.region.distance_within(p, most)
+        if r >= most {
+            return (r, plain())
+        }
+        let (d, s) = self.part.shaped_within(p, most + self.thick)
         let rim = clamp(1.0 + r / max(self.thick, 1.0e-5), 0.0, 1.0)
         (self.sheet(d, r), Story { exposure: max(s.exposure, rim), ..s })
     }

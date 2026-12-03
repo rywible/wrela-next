@@ -22,8 +22,8 @@ use wrela_abi::stream::TextureFormat;
 use wrela_diag::{FileId, SourceMap, Span};
 use wrela_ir as ir;
 use wrela_lower::{
-    CachedPipeline, PipelineCache, PipelineCacheKeyInput, PipelineKind, PipelineOut,
-    PreEmittedShader, UniformOut,
+    BuildData, CachedCpuPhase, CachedPipeline, PipelineCache, PipelineCacheKeyInput, PipelineKey,
+    PipelineKind, PipelineOut, PreEmittedShader, PreLowerHit, Roots, UniformOut,
 };
 
 const MAGIC: &[u8; 8] = b"wrelap\x00\x03";
@@ -37,22 +37,24 @@ const SWEPT: &str = ".swept";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent pipeline cache for one compilation.
-pub struct DiskPipelineCache {
+pub struct DiskPipelineCache<'a> {
+    sources: &'a SourceMap,
     dir: PathBuf,
     exe_hash: [u8; 32],
     std_hash: [u8; 32],
     target: wrela_abi::Target,
     checks: wrela_shader::Checks,
+    digest_index: OnceLock<crate::test_cache::ProgramDigestIndex>,
 }
 
-impl DiskPipelineCache {
+impl<'a> DiskPipelineCache<'a> {
     /// Opens the cache for this compile, or returns `None` when disabled (`WRELA_PIPELINE_CACHE=off`,
     /// `WRELA_DUMP_IR` set, no cache directory available, or current executable unreadable).
     pub fn open(
-        sources: &SourceMap,
+        sources: &'a SourceMap,
         target: wrela_abi::Target,
         checks: wrela_shader::Checks,
-    ) -> Option<DiskPipelineCache> {
+    ) -> Option<DiskPipelineCache<'a>> {
         if std::env::var_os("WRELA_DUMP_IR").is_some() {
             return None;
         }
@@ -60,7 +62,15 @@ impl DiskPipelineCache {
         let exe_hash = exe_sha256()?;
         let std_hash = std_sources_sha256(sources);
         clean_if_due(&dir);
-        Some(DiskPipelineCache { dir, exe_hash, std_hash, target, checks })
+        Some(DiskPipelineCache {
+            sources,
+            dir,
+            exe_hash,
+            std_hash,
+            target,
+            checks,
+            digest_index: OnceLock::new(),
+        })
     }
 }
 
@@ -115,7 +125,7 @@ pub(crate) fn std_sources_sha256(sources: &SourceMap) -> [u8; 32] {
     h.finalize().into()
 }
 
-impl PipelineCache for DiskPipelineCache {
+impl PipelineCache for DiskPipelineCache<'_> {
     fn key(&self, input: &PipelineCacheKeyInput<'_>) -> Option<String> {
         let mut h = Sha256::new();
         h.update(MAGIC);
@@ -187,14 +197,23 @@ impl PipelineCache for DiskPipelineCache {
     }
 
     fn get(&self, key: &str) -> Option<CachedPipeline> {
+        let ram = ram_pipeline_cache();
+        if let Ok(guard) = ram.read()
+            && let Some(hit) = guard.get(key)
+        {
+            return Some(hit.clone());
+        }
         let path = self.dir.join(format!("{key}.wpv"));
         crate::ensure_no_symlink_path(&self.dir, &path).ok()?;
         let bytes = std::fs::read(&path).ok()?;
         let entry = decode(key, &bytes)?;
-        let _ = std::fs::File::options()
-            .append(true)
-            .open(&path)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        touch_if_old(&path);
+        if let Ok(mut guard) = ram.write() {
+            if guard.len() >= 768 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), entry.clone());
+        }
         Some(entry)
     }
 
@@ -276,6 +295,12 @@ impl PipelineCache for DiskPipelineCache {
             static_cost: out.static_cost,
             shader: pre.clone(),
         };
+        if let Ok(mut guard) = ram_pipeline_cache().write() {
+            if guard.len() >= 768 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), cached.clone());
+        }
         if let Some(bytes) = encode(key, &cached) {
             write_atomic(&self.dir, key, "wpv", &bytes);
         }
@@ -306,24 +331,38 @@ impl PipelineCache for DiskPipelineCache {
     }
 
     fn get_work(&self, key: &str) -> Option<u32> {
+        let ram = ram_work_cache();
+        if let Ok(guard) = ram.read()
+            && let Some(&w) = guard.get(key)
+        {
+            return Some(w);
+        }
         let path = self.dir.join(format!("{key}.wwk"));
         crate::ensure_no_symlink_path(&self.dir, &path).ok()?;
         let bytes = std::fs::read(&path).ok()?;
         let work = decode_work(key, &bytes)?;
-        let _ = std::fs::File::options()
-            .append(true)
-            .open(&path)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        if let Ok(mut guard) = ram.write() {
+            if guard.len() >= 2048 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), work);
+        }
         Some(work)
     }
 
     fn put_work(&self, key: &str, work: u32) {
+        if let Ok(mut guard) = ram_work_cache().write() {
+            if guard.len() >= 2048 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), work);
+        }
         if let Some(bytes) = encode_work(key, work) {
             write_atomic(&self.dir, key, "wwk", &bytes);
         }
     }
 
-    fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<()> {
+    fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<bool> {
         static MEM: OnceLock<std::sync::Mutex<Vec<([u8; 32], ir::Module)>>> = OnceLock::new();
         let mut h = Sha256::new();
         h.update(self.exe_hash);
@@ -334,17 +373,176 @@ impl PipelineCache for DiskPipelineCache {
             && let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key)
         {
             *module = hit.clone();
-            return Ok(());
+            return Ok(true);
         }
         ir::opt::inline_cpu(module)?;
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 4 {
+        if ir::verify(module).is_ok()
+            && let Ok(mut guard) = cache.lock()
+        {
+            if guard.len() >= 8 {
                 guard.remove(0);
             }
             guard.push((key, module.clone()));
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
+
+    fn hoist_cpu_key(&self, cpu: &ir::Module, pipelines: &[PipelineOut]) -> Option<[u8; 32]> {
+        let mut h = Sha256::new();
+        h.update(b"wrelahoist\x00\x01");
+        h.update(self.exe_hash);
+        h.update(self.std_hash);
+        ir::fingerprint::feed_cpu_module(cpu, &mut |b| h.update(b));
+        h.update((pipelines.len() as u32).to_le_bytes());
+        let mut scratch = Vec::new();
+        for (i, p) in pipelines.iter().enumerate() {
+            if p.hoisted.is_empty() {
+                continue;
+            }
+            h.update((i as u32).to_le_bytes());
+            h.update((p.hoisted.len() as u32).to_le_bytes());
+            scratch.clear();
+            for ho in &p.hoisted {
+                put_u32(&mut scratch, ho.field);
+                put_u32(&mut scratch, ho.ty.0);
+                put_opt(&mut scratch, ho.count.as_ref(), |o, &(a, b)| {
+                    put_u32(o, a);
+                    put_u32(o, b);
+                });
+                put_recipe(&mut scratch, &ho.recipe)?;
+            }
+            let defs: Vec<&ir::TypeDef> = p.module.types.iter().map(|(_, d)| d).collect();
+            put_u32(&mut scratch, defs.len() as u32);
+            for d in defs {
+                put_type_def(&mut scratch, d);
+            }
+            h.update(&scratch);
+        }
+        Some(h.finalize().into())
+    }
+
+    fn get_hoisted_cpu(&self, key: &[u8; 32]) -> Option<ir::Module> {
+        let cache = ram_hoist_cpu_cache();
+        cache.lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, m)| m.clone())
+    }
+
+    fn put_hoisted_cpu(&self, key: [u8; 32], cpu: &ir::Module) {
+        if let Ok(mut guard) = ram_hoist_cpu_cache().lock() {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((key, cpu.clone()));
+        }
+    }
+
+    fn pre_lower_env(&self, checked: &wrela_sema::Checked, data: &BuildData) -> Option<[u8; 32]> {
+        let _ = self.digest_index.get_or_init(|| {
+            crate::test_cache::ProgramDigestIndex::build(checked, self.sources, data)
+        });
+        Some(crate::test_cache::pre_lower_env_digest(
+            checked,
+            self.sources,
+            data,
+            self.exe_hash,
+            self.std_hash,
+            self.target,
+            self.checks,
+        ))
+    }
+
+    fn pre_lower_key(
+        &self,
+        env: &[u8; 32],
+        checked: &wrela_sema::Checked,
+        data: &BuildData,
+        key: &PipelineKey,
+        targets: &[ir::RenderTarget],
+        hoist: bool,
+        code: u32,
+    ) -> Option<[u8; 32]> {
+        let idx = self.digest_index.get_or_init(|| {
+            crate::test_cache::ProgramDigestIndex::build(checked, self.sources, data)
+        });
+        Some(idx.pipeline_digest(env, checked, key, targets, hoist, code))
+    }
+
+    fn get_pre_lower(&self, key: &[u8; 32]) -> Option<PreLowerHit> {
+        ram_pre_lower_cache().read().ok()?.get(key).cloned()
+    }
+
+    fn put_pre_lower(&self, key: [u8; 32], hit: PreLowerHit) {
+        if let Ok(mut guard) = ram_pre_lower_cache().write() {
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(key, hit);
+        }
+    }
+
+    fn cpu_phase_key(
+        &self,
+        checked: &wrela_sema::Checked,
+        roots: &Roots,
+        data: &BuildData,
+    ) -> Option<[u8; 32]> {
+        let idx = self.digest_index.get_or_init(|| {
+            crate::test_cache::ProgramDigestIndex::build(checked, self.sources, data)
+        });
+        let env = crate::test_cache::pre_lower_env_digest(
+            checked,
+            self.sources,
+            data,
+            self.exe_hash,
+            self.std_hash,
+            self.target,
+            self.checks,
+        );
+        Some(idx.cpu_phase_digest(&env, checked, roots))
+    }
+
+    fn get_cpu_phase(&self, key: &[u8; 32]) -> Option<CachedCpuPhase> {
+        ram_cpu_phase_cache().lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, p)| p.clone())
+    }
+
+    fn put_cpu_phase(&self, key: [u8; 32], phase: CachedCpuPhase) {
+        if let Ok(mut guard) = ram_cpu_phase_cache().lock() {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((key, phase));
+        }
+    }
+}
+
+fn ram_cpu_phase_cache() -> &'static std::sync::Mutex<Vec<([u8; 32], CachedCpuPhase)>> {
+    static RAM: OnceLock<std::sync::Mutex<Vec<([u8; 32], CachedCpuPhase)>>> = OnceLock::new();
+    RAM.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn ram_pre_lower_cache()
+-> &'static std::sync::RwLock<std::collections::HashMap<[u8; 32], PreLowerHit>> {
+    static RAM: OnceLock<std::sync::RwLock<std::collections::HashMap<[u8; 32], PreLowerHit>>> =
+        OnceLock::new();
+    RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn ram_hoist_cpu_cache() -> &'static std::sync::Mutex<Vec<([u8; 32], ir::Module)>> {
+    static RAM: OnceLock<std::sync::Mutex<Vec<([u8; 32], ir::Module)>>> = OnceLock::new();
+    RAM.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn ram_pipeline_cache()
+-> &'static std::sync::RwLock<std::collections::HashMap<String, CachedPipeline>> {
+    static RAM: OnceLock<std::sync::RwLock<std::collections::HashMap<String, CachedPipeline>>> =
+        OnceLock::new();
+    RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn ram_work_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, u32>> {
+    static RAM: OnceLock<std::sync::RwLock<std::collections::HashMap<String, u32>>> =
+        OnceLock::new();
+    RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
 fn encode_work(key: &str, work: u32) -> Option<Vec<u8>> {
@@ -395,20 +593,70 @@ fn write_atomic(dir: &Path, key: &str, ext: &str, bytes: &[u8]) {
     }
 }
 
+const DEFAULT_MAX_MB: u64 = 1500;
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn touch_if_old(path: &Path) {
+    let hour = std::time::Duration::from_secs(3600);
+    let old = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= hour);
+    if old && let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
 fn clean_if_due(dir: &Path) {
     let marker = dir.join(SWEPT);
-    let day = std::time::Duration::from_secs(24 * 3600);
     let fresh = std::fs::metadata(&marker)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < day);
+        .is_some_and(|age| age < SWEEP_EVERY);
     if fresh {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let _ = std::fs::create_dir_all(dir);
     let _ = std::fs::write(&marker, b"");
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new().name("wrela-prune".into()).spawn(move || {
+        prune_dir(&dir);
+    });
+}
+
+fn prune_dir(dir: &Path) {
     let now = std::time::SystemTime::now();
+    // Remove stale sibling `<version>` directories older than 24h so upgrades don't leak disk.
+    if let Some(parent) = dir.parent()
+        && let Ok(siblings) = std::fs::read_dir(parent)
+    {
+        let day = std::time::Duration::from_secs(24 * 3600);
+        for sib in siblings.flatten() {
+            let p = sib.path();
+            if p == dir || !sib.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let age = sib
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .unwrap_or_default();
+            if age > day {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let max_bytes = std::env::var("WRELA_PIPELINE_CACHE_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_MB)
+        .saturating_mul(1024 * 1024);
+    let mut live: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
     for e in entries.flatten() {
         if !e.file_type().is_ok_and(|t| t.is_file()) {
             continue;
@@ -427,14 +675,29 @@ fn clean_if_due(dir: &Path) {
         } else {
             continue;
         };
-        let age = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .unwrap_or_default();
+        let Ok(meta) = e.metadata() else { continue };
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let age = now.duration_since(mtime).unwrap_or_default();
         if (!temporary && age > KEEP_FOR) || (temporary && age.as_secs() > 3600) {
             let _ = std::fs::remove_file(e.path());
+            continue;
+        }
+        if !temporary {
+            let len = meta.len();
+            total_bytes = total_bytes.saturating_add(len);
+            live.push((mtime, len, e.path()));
+        }
+    }
+    if max_bytes > 0 && total_bytes > max_bytes {
+        let target = max_bytes * 4 / 5;
+        live.sort_by_key(|(mtime, _, _)| *mtime);
+        for (_, len, path) in live {
+            if total_bytes <= target {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+            }
         }
     }
 }

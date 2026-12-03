@@ -22,7 +22,6 @@ pub mod optimize;
 pub mod package;
 pub mod pipeline_cache;
 pub use pipeline_cache::exe_sha256_hex;
-mod test_cache;
 pub mod primer;
 pub mod query;
 pub mod reach;
@@ -30,6 +29,7 @@ pub mod refactor;
 pub mod script;
 pub mod shipped;
 pub mod suite;
+mod test_cache;
 pub mod tool_tests;
 pub mod workspace;
 
@@ -978,9 +978,11 @@ fn run_tests_in(
             let mut misses = Vec::new();
             let mut miss_keys = std::collections::HashMap::new();
             if let Some(ref tc) = tcache {
+                let idx = test_cache::ProgramDigestIndex::build(&checked, &sources, &data);
+                let env = tc.env_digest(&checked, &sources, &data);
                 for &f in &plain {
                     let tfuel = p.func(f).attrs.fuel.map_or(fuel, |(v, _)| v);
-                    let key = tc.key(&checked, &sources, &data, f, tfuel);
+                    let key = tc.key_indexed(&idx, &env, &checked, f, tfuel);
                     if let Some(traced) = tc.get(&key) {
                         ran.push((f, None, traced));
                     } else {
@@ -2090,7 +2092,8 @@ fn std_parsed() -> &'static [StdParsed] {
 }
 
 /// Adds a file to `sources` and parses it as the module `path`. Its lexical and syntax
-/// diagnostics go to `diags`.
+/// diagnostics go to `diags`. Uses a process-local RAM cache keyed by `(FileId, Sha256(text))` so
+/// unchanged files in `wrela daemon` skip lexing and parsing with bit-exact AST & span identity.
 fn add_unit(
     sources: &mut SourceMap,
     diags: &mut Vec<Diagnostic>,
@@ -2099,13 +2102,43 @@ fn add_unit(
     path: Vec<String>,
     package: usize,
 ) -> SourceUnit {
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+
+    type CachedParse = (Arc<wrela_syntax::ast::File>, Vec<Diagnostic>, Vec<Span>);
+    static PARSE_CACHE: OnceLock<RwLock<HashMap<(u32, [u8; 32]), CachedParse>>> = OnceLock::new();
+
     let file = sources.add(name, text);
-    let parsed = wrela_syntax::parse(file, &sources.file(file).text);
-    let syntax_errors =
+    let src_text = sources.file(file).text.as_str();
+    let digest: [u8; 32] = Sha256::digest(src_text.as_bytes()).into();
+    let key = (file.0, digest);
+    let cache = PARSE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some((ast, cached_diags, syntax_errors)) = guard.get(&key)
+    {
+        diags.extend(cached_diags.iter().cloned());
+        return SourceUnit {
+            path,
+            ast: Arc::clone(ast),
+            package,
+            syntax_errors: syntax_errors.clone(),
+            text: src_text.into(),
+        };
+    }
+
+    let parsed = wrela_syntax::parse(file, src_text);
+    let syntax_errors: Vec<Span> =
         parsed.diagnostics.iter().filter(|d| d.is_error()).filter_map(Diagnostic::span).collect();
+    let ast = Arc::new(parsed.file);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 2048 {
+            guard.clear();
+        }
+        guard.insert(key, (Arc::clone(&ast), parsed.diagnostics.clone(), syntax_errors.clone()));
+    }
     diags.extend(parsed.diagnostics);
-    let text = sources.file(file).text.as_str().into();
-    SourceUnit { path, ast: Arc::new(parsed.file), package, syntax_errors, text }
+    SourceUnit { path, ast, package, syntax_errors, text: src_text.into() }
 }
 
 /// A regular file's text, an error for anything present that cannot be read as one, or `None`

@@ -121,20 +121,97 @@ pub(crate) fn emit_for_cpu(l: &Lowered, sources: &SourceMap, simd: bool) -> Buil
 type CodeLines = Vec<(u32, Option<wrela_diag::Span>)>;
 
 /// The program's module with `options`: its bytes, its trap locations in a section of their
-/// own; the locations; and its interface.
+/// own; the locations; and its interface. Caches the raw WASM emission + ABI in process RAM keyed
+/// by the CPU IR fingerprint and WASM options so shader-only edits skip WASM codegen (< 2 ms).
 fn module(
     l: &Lowered,
     sources: &SourceMap,
     options: wrela_wasm::Options,
 ) -> Result<(Vec<u8>, CodeLines, wrela_abi::manifest::WasmAbi), String> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone)]
+    struct CachedWasm {
+        raw_wasm: Vec<u8>,
+        final_wasm: Vec<u8>,
+        lines_files_hash: [u8; 32],
+        lines: CodeLines,
+        abi: wrela_abi::manifest::WasmAbi,
+    }
+
+    let lines_files_digest = |lines: &CodeLines| -> [u8; 32] {
+        let mut fids = std::collections::BTreeSet::new();
+        for &(_, sp) in lines {
+            if let Some(s) = sp {
+                fids.insert(s.file);
+            }
+        }
+        let mut fh = Sha256::new();
+        for fid in fids {
+            let f = sources.file(fid);
+            fh.update(fid.0.to_le_bytes());
+            fh.update((f.name.len() as u32).to_le_bytes());
+            fh.update(f.name.as_bytes());
+            fh.update((f.text.len() as u64).to_le_bytes());
+            fh.update(f.text.as_bytes());
+        }
+        fh.finalize().into()
+    };
+
+    static WASM_CACHE: OnceLock<Mutex<Vec<([u8; 32], CachedWasm)>>> = OnceLock::new();
+
+    let mut h = Sha256::new();
+    h.update(b"wrelawasm\x00\x02");
+    if let Some(eh) = crate::pipeline_cache::exe_sha256() {
+        h.update(eh);
+    }
+    h.update([u8::from(options.simd), u8::from(options.shared_memory), u8::from(options.relaxed)]);
+    h.update(options.max_pages.to_le_bytes());
+    wrela_ir::fingerprint::feed_cpu_module(&l.cpu, &mut |b| h.update(b));
+    let key: [u8; 32] = h.finalize().into();
+
+    let cache = WASM_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key)
+    {
+        if lines_files_digest(&hit.lines) == hit.lines_files_hash {
+            return Ok((hit.final_wasm.clone(), hit.lines.clone(), hit.abi.clone()));
+        }
+        let section = code_lines_section(&hit.lines, sources);
+        let wasm = wrela_wasm::with_custom_section(
+            hit.raw_wasm.clone(),
+            wrela_abi::lines::SECTION,
+            &section,
+        );
+        return Ok((wasm, hit.lines.clone(), hit.abi.clone()));
+    }
+
     let out = wrela_wasm::emit_with(&l.cpu, options)
         .map_err(|e| format!("the WASM back end failed: {e}"))?;
     let section = code_lines_section(&out.lines, sources);
-    let wasm = wrela_wasm::with_custom_section(out.wasm, wrela_abi::lines::SECTION, &section);
+    let wasm =
+        wrela_wasm::with_custom_section(out.wasm.clone(), wrela_abi::lines::SECTION, &section);
     let abi = wrela_wasm::interface(&wasm)
         .map_err(|e| format!("the WASM back end's module doesn't read: {e}"))?;
     if options.relaxed {
         wrela_wasm::check_relaxed_only_in(&wasm, wrela_abi::EXPORT_FRAME)?;
+    }
+    let lf_hash = lines_files_digest(&out.lines);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 12 {
+            guard.remove(0);
+        }
+        guard.push((
+            key,
+            CachedWasm {
+                raw_wasm: out.wasm,
+                final_wasm: wasm.clone(),
+                lines_files_hash: lf_hash,
+                lines: out.lines.clone(),
+                abi: abi.clone(),
+            },
+        ));
     }
     Ok((wasm, out.lines, abi))
 }

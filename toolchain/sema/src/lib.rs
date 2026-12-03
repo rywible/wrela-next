@@ -8,6 +8,7 @@ pub mod collect;
 pub mod defs;
 pub mod effects;
 pub mod fieldwise;
+pub(crate) mod fn_cache;
 pub mod gpu;
 mod graph;
 mod lints;
@@ -27,6 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use wrela_diag::Diagnostic;
 
 pub use collect::SourceUnit;
+pub use fn_cache::OwnedTyTable;
 pub use program::Program;
 
 /// The std library's sources: (module path, text). A compiler that runs from a checkout
@@ -295,13 +297,13 @@ fn check(
     }
     // What the trait solver decided about a job's value before it knew the job's locals.
     if !program.job_held.is_empty() {
-        program.builtin_impls.borrow_mut().clear();
-        program.fieldwise_impls.borrow_mut().clear();
+        program.builtin_impls.write().unwrap_or_else(|e| e.into_inner()).clear();
+        program.fieldwise_impls.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
     // A type's declared traits, each a job's value's among them.
     diags.extend(check::check_declared_types(&program));
     diags.extend(collect::check_job_fields(&program));
-    // From here on the definitions are read-only.
+    // From here on the definitions are read-only (`Program: Sync`), so bodies check in parallel.
     let p = &program;
     let memory_check = |f: ty::FnId| {
         memory_check_std || p.package_of(p.func(f).module).kind != defs::PackageKind::Std
@@ -317,19 +319,58 @@ fn check(
         }
         mir.insert(f, m);
     }
-    let mut hidden = Vec::new();
-    let mut assoc_consts = BTreeMap::new();
-    for i in 0..p.fns.len() {
+    let fn_count = p.fns.len();
+    let use_fn_cache = fn_cache::enabled();
+    let sig_env =
+        use_fn_cache.then(|| fn_cache::sig_env_hash(p, &const_tys, &consts, memory_check_std));
+    let threads = std::env::var("WRELA_BUILD_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |k| k.get()))
+        .max(1)
+        .min((fn_count / 16).max(1));
+
+    struct FnOut {
+        diags: Vec<Diagnostic>,
+        hidden: Option<ty::TyId>,
+        assoc_const: Option<thir::Expr>,
+        mir: Option<mir::Body>,
+        cache_store: Option<([u8; 32], fn_cache::CachedFnEntry)>,
+    }
+
+    let check_one = |i: usize| -> FnOut {
         let f = ty::FnId(i as u32);
-        let check::FnCheck { body, diags: d, incomplete } = check::check_fn(p, &const_tys, f);
+        let mc = memory_check(f);
+        let cache_key = sig_env.as_ref().and_then(|env| fn_cache::fn_body_key(env, p, f, mc));
+        if let Some(ref key) = cache_key
+            && let Some(hit) = fn_cache::get(key)
+        {
+            let (d, hidden_out, mir_out) = fn_cache::restore_entry(p, &hit);
+            return FnOut {
+                diags: d,
+                hidden: hidden_out,
+                assoc_const: None,
+                mir: mir_out,
+                cache_store: None,
+            };
+        }
+
+        if cache_key.is_some() {
+            fn_cache::begin_const_use_recording();
+        }
+        let check::FnCheck { body, diags: mut d, incomplete } = check::check_fn(p, &const_tys, f);
+        let used_consts =
+            if cache_key.is_some() { fn_cache::end_const_use_recording() } else { Vec::new() };
         let typed = !wrela_diag::has_errors(&d);
-        diags.extend(d);
+        let mut hidden_out = None;
+        let mut assoc_out = None;
+        let mut mir_out = None;
         if let Some(b) = body {
             if let Some(h) = b.hidden_ret {
-                hidden.push((f, h));
+                hidden_out = Some(h);
             }
             if p.func(f).attrs.assoc_const {
-                assoc_consts.insert(f, b.value.clone());
+                assoc_out = Some(b.value.clone());
             }
             // The memory checker needs a well-typed, whole body; it would only add noise
             // otherwise. A `@fieldwise` trait's walk has no memory IR of its own: each type that
@@ -337,16 +378,92 @@ fn check(
             let walk = matches!(p.func(f).owner, defs::FnOwner::Trait(t) if p.trait_(t).fieldwise)
                 && fieldwise::walks_fields(p, f);
             if typed && !incomplete && !walk {
-                let (m, d) = mir::build::build(p, &consts, f, &b);
-                diags.extend(d);
-                if memory_check(f) {
-                    diags.extend(borrowck::check(p, &m));
+                let (m, md) = mir::build::build(p, &consts, f, &b);
+                d.extend(md);
+                if mc {
+                    d.extend(borrowck::check(p, &m));
                 }
-                diags.extend(lints::lint_fn(p, f, &m));
-                mir.insert(f, m);
+                d.extend(lints::lint_fn(p, f, &m));
+                mir_out = Some(m);
             }
         }
+        let cache_store = if let Some(key) = cache_key
+            && !incomplete
+            && !wrela_diag::has_errors(&d)
+            && assoc_out.is_none()
+        {
+            fn_cache::capture_entry(p, f, &d, hidden_out, mir_out.as_ref(), used_consts)
+                .map(|entry| (key, entry))
+        } else {
+            None
+        };
+        FnOut { diags: d, hidden: hidden_out, assoc_const: assoc_out, mir: mir_out, cache_store }
+    };
+
+    let mut fn_outs: Vec<Option<FnOut>> = (0..fn_count).map(|_| None).collect();
+    if threads <= 1 || fn_count < 32 {
+        for (i, slot) in fn_outs.iter_mut().enumerate() {
+            *slot = Some(check_one(i));
+        }
+    } else {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let out_lock = Mutex::new(&mut fn_outs);
+        let chunk = 16usize;
+        std::thread::scope(|s| {
+            let mut workers = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let w = std::thread::Builder::new()
+                    .name("wrela-sema".into())
+                    .stack_size(64 << 20)
+                    .spawn_scoped(s, || {
+                        let mut local: Vec<(usize, FnOut)> = Vec::new();
+                        loop {
+                            let start = next.fetch_add(chunk, Ordering::Relaxed);
+                            if start >= fn_count {
+                                break;
+                            }
+                            let end = (start + chunk).min(fn_count);
+                            for i in start..end {
+                                local.push((i, check_one(i)));
+                            }
+                        }
+                        let mut guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        for (i, res) in local {
+                            guard[i] = Some(res);
+                        }
+                    })
+                    .expect("spawn sema worker");
+                workers.push(w);
+            }
+            for w in workers {
+                w.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            }
+        });
     }
+
+    let mut hidden = Vec::new();
+    let mut assoc_consts = BTreeMap::new();
+    let mut to_cache = Vec::new();
+    for (i, slot) in fn_outs.into_iter().enumerate() {
+        let f = ty::FnId(i as u32);
+        let res = slot.expect("every fn checked");
+        diags.extend(res.diags);
+        if let Some(h) = res.hidden {
+            hidden.push((f, h));
+        }
+        if let Some(a) = res.assoc_const {
+            assoc_consts.insert(f, a);
+        }
+        if let Some(m) = res.mir {
+            mir.insert(f, m);
+        }
+        if let Some(entry) = res.cache_store {
+            to_cache.push(entry);
+        }
+    }
+    fn_cache::put_batch(to_cache);
     diags.extend(check::opaque_cycles(p, &hidden));
     let (effect_diags, direct) = effects::check(p, &mir);
     diags.extend(effect_diags);

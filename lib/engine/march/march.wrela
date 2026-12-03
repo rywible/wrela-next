@@ -22,11 +22,13 @@
 use matter::matter::{Matter, SCOPE, matter}
 use matter::medium::{Medium, NoMedium}
 use matter::sky::{Sky, Sun}
-use matter::substance::{Substance, apply_tilt, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
-use march::common::{gbuffer_substance, ign, tetra_corner}
-use march::lights::{Light, LightPatch, Lights, light_seen_fast, lights, lights_scattered}
+use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
+use matter::thermal::glow
+use march::caustics::{Caustics, caustics}
+use march::common::{gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
+use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, light_seen_fast, lights, lights_scattered}
 use march::post::{Post, post}
-use march::probes::{ProbeField, Probes, probed_round, probes, probes_read}
+use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_read, rc_round}
 use march::reflect::{ReflectAo, reflect_ao}
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
@@ -37,11 +39,12 @@ use picture::look::Look
 use picture::picture::{Picture, picture}
 use picture::screen::cover
 use std::collections::Vec
-use std::field::{Bound, Field, Held, Sphere, Surface, With, held}
+use std::field::{ALL_LIVE, Bound, Field, Held, Live, Sphere, Surface, With, held}
 use std::gpu::{
-    AppendBuffer, Append, Atomics, ClipPosition, Cull, DrawArgs, FragCoord, GlobalId, GpuBuffer, GpuSpan, InstanceIndex, LocalId,
-    SharedAtomics, Slots, Targets2, Texels, VertexIndex, WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, begin_pass, begin_pass2, buffer,
+    AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
+    GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Targets2, Targets4, Texels, VertexIndex,
+    WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, begin_pass, begin_pass2, begin_pass4, buffer,
     dispatch, draw, features, label, limits, read, texture, writable_texture, write,
 }
 use std::hash::StateHash
@@ -132,7 +135,7 @@ pub fn bands(width: u32, height: u32, steps: u32, step: u32) -> u32 {
 }
 
 /// The most of the GPU's time one band's bound may be (ms).
-const BAND_MS: f64 = 8.0
+const BAND_MS: f64 = 20.0
 
 /// The world as the marcher asks it: its field (`Matter`: the world's things joined, each with
 /// its bound kept), within the sphere `held`. Everything a ray asks goes through it: how far
@@ -158,6 +161,21 @@ impl<M: Field<Substance>> Asked<M> {
     /// Safe step from `p` along unit ray `d` (`Matter::ray_far`).
     fn ray_far(self, p: vec3, d: vec3, over: f32) -> f32 {
         self.m.ray_far(p, d, over)
+    }
+
+    /// How far matter is from `p` (m) using pruned tile mask `live`.
+    fn far_live(self, p: vec3, live: Live) -> f32 {
+        self.m.far_live_at(p, live, 0.0)
+    }
+
+    /// Safe step from `p` along unit ray `d` using pruned tile mask `live`.
+    fn ray_far_live(self, p: vec3, d: vec3, over: f32, live: Live) -> f32 {
+        self.m.ray_far_live(p, d, over, live)
+    }
+
+    /// The world's distance within `SCOPE` using pruned tile mask `live`.
+    fn within_live(self, p: vec3, live: Live) -> f32 {
+        self.m.field.distance_live(p, live)
     }
 
     /// Where a ray from `o` along `d` (unit) enters and leaves the sphere that holds all matter.
@@ -188,6 +206,21 @@ impl<M: Field<Substance>> Asked<M> {
         for k in 0..4 {
             let e = tetra_corner(k)
             g += e * self.within(p + e * h)
+        }
+        if dot(g, g) > 1.0e-20 {
+            return normalize(g)
+        }
+        came
+    }
+
+    /// As `facing_over`, using pruned tile mask `live`.
+    fn facing_over_live(self, p: vec3, came: vec3, across: f32, live: Live) -> vec3 {
+        let h_raw = 0.5 * max(across, 1.0e-5)
+        let h = if self.m.steep <= 1.001 { min(h_raw, 0.00025) } else { h_raw }
+        var g = vec3(0.0)
+        for k in 0..4 {
+            let e = tetra_corner(k)
+            g += e * self.within_live(p + e * h, live)
         }
         if dot(g, g) > 1.0e-20 {
             return normalize(g)
@@ -261,6 +294,8 @@ fn marched<M: Field<Substance>>(
     tan: f32,
     cone: f32,
     use_ray: bool,
+    live: Live,
+    use_live: bool,
 ) -> vec4 {
     var t = s.x
     var taken = steps_of(s)
@@ -284,6 +319,12 @@ fn marched<M: Field<Substance>>(
             // (Past its end, an ask past what it met finds nothing.)
             let f = if t > end {
                 1.0e30
+            } else if use_live {
+                if use_ray {
+                    w.ray_far_live(o + d * t, d, if plain { 1.0 } else { w.over }, live)
+                } else {
+                    w.far_live(o + d * t, live)
+                }
             } else if use_ray {
                 w.ray_far(o + d * t, d, if plain { 1.0 } else { w.over })
             } else {
@@ -345,6 +386,286 @@ fn marched<M: Field<Substance>>(
     state(t, taken, what, plain, reach, least)
 }
 
+/// Reads the 128-bit pruned part mask for screen tile `tile` (`tx + ty * cw`).
+fn read_tile_live(tile_live: [u32], tile: u32) -> Live {
+    let o = tile * 4
+    Live { words: vec4u(tile_live[o], tile_live[o + 1], tile_live[o + 2], tile_live[o + 3]) }
+}
+
+/// Order-preserving IEEE-754 f32 -> u32 encoding for shared-memory atomic min/max across signed floats.
+fn f32_to_ord(v: f32) -> u32 {
+    let b = bitcast_u32(v)
+    if (b & 0x80000000) != 0 { b ^ 0xFFFFFFFF } else { b ^ 0x80000000 }
+}
+
+fn ord_to_f32(u: u32) -> f32 {
+    let b = if (u & 0x80000000) != 0 { u ^ 0x80000000 } else { u ^ 0xFFFFFFFF }
+    bitcast_f32(b)
+}
+
+/// Workgroup `8x8` screen-tile frustum bound pruning for `draw_beside` (`again == 3`): reduces the
+/// tile's max stored depth `tile_end` in shared memory and evaluates `live_cone` once per tile.
+@compute(8, 8)
+fn tile_eye_prune<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    cw: u32,
+    sh: mut SharedAtomics<1>,
+    tile_live: mut Atomics<u32>,
+    tile_end: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        sh.store(0, 0)
+    }
+    sh.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    var cap: f32 = 0.0
+    if x < width && y < height {
+        let met = place.load(x, y).w
+        cap = if met > 0.0 { met } else { FAR }
+    }
+    let sg_max = subgroup_max(cap)
+    if subgroup_exclusive_add(1) == 0 && sg_max > 0.0 {
+        let _ = sh.max(0, bitcast_u32(sg_max))
+    }
+    sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        let tid = wid.x + wid.y * cw
+        let tmax = min(bitcast_f32(sh.load(0)), FAR)
+        tile_end.store(tid, bitcast_u32(tmax))
+        let d = v.ray(vec2(f32(wid.x * TILE) + 0.5 * f32(TILE), f32(wid.y * TILE) + 0.5 * f32(TILE)))
+        let sp = w.span(v.at, d)
+        let t0 = max(sp.x, 0.0)
+        let t1 = min(min(sp.y, FAR), tmax)
+        var words = vec4u(0)
+        if t1 > t0 {
+            let fp = footprint(v)
+            let lv = w.m.field.live_cone(v.at, d, vec3(0.0), TILE_REACH * fp, 0.0, t0, t1, 0.5 * fp * t1)
+            words = lv.words
+        }
+        let o = tid * 4
+        tile_live.store(o, words.x)
+        tile_live.store(o + 1, words.y)
+        tile_live.store(o + 2, words.z)
+        tile_live.store(o + 3, words.w)
+    }
+}
+
+/// Workgroup `8x8` screen-tile shadow-beam bound pruning for `sun_within` (`again == 4`): bounds the
+/// tile's unoccluded surface origins in shared memory and evaluates `live_cone` once per tile.
+@compute(8, 8)
+fn tile_sun_prune<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    store_sun: Texture<Rgba32Float>,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    width: u32,
+    height: u32,
+    full_w: u32,
+    full_h: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    cw: u32,
+    sh: mut SharedAtomics<8>,
+    tile_live: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        sh.store(0, 0xFFFFFFFF)
+        sh.store(1, 0xFFFFFFFF)
+        sh.store(2, 0xFFFFFFFF)
+        sh.store(3, 0)
+        sh.store(4, 0)
+        sh.store(5, 0)
+        sh.store(6, 0)
+        sh.store(7, 0)
+    }
+    sh.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    var active = false
+    var o_lo = vec3(1.0e30)
+    var o_hi = vec3(-1.0e30)
+    var aw: f32 = 0.0
+    if x < width && y < height {
+        if what_of(store_sun.load(x, y)) == MISSED {
+            let px = min(x * stride + ox, full_w - 1)
+            let py = min(y * stride + oy, full_h - 1)
+            let at = place.load(px, py)
+            if at.w > 0.0 && dot(at.xyz, way) > 0.0 {
+                active = true
+                aw = at.w
+                let fp = footprint(v) * at.w
+                let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+                o_lo = o
+                o_hi = o
+            }
+        }
+    }
+    let any_sg = subgroup_any(active)
+    let lo_x = subgroup_min(o_lo.x)
+    let lo_y = subgroup_min(o_lo.y)
+    let lo_z = subgroup_min(o_lo.z)
+    let hi_x = subgroup_max(o_hi.x)
+    let hi_y = subgroup_max(o_hi.y)
+    let hi_z = subgroup_max(o_hi.z)
+    let max_w = subgroup_max(aw)
+    if any_sg && subgroup_exclusive_add(1) == 0 {
+        let _ = sh.min(0, f32_to_ord(lo_x))
+        let _ = sh.min(1, f32_to_ord(lo_y))
+        let _ = sh.min(2, f32_to_ord(lo_z))
+        let _ = sh.max(3, f32_to_ord(hi_x))
+        let _ = sh.max(4, f32_to_ord(hi_y))
+        let _ = sh.max(5, f32_to_ord(hi_z))
+        let _ = sh.max(6, bitcast_u32(max_w))
+        let _ = sh.or(7, 1)
+    }
+    sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        let tid = wid.x + wid.y * cw
+        var words = vec4u(0)
+        if sh.load(7) != 0 {
+            let p_lo = vec3(ord_to_f32(sh.load(0)), ord_to_f32(sh.load(1)), ord_to_f32(sh.load(2)))
+            let p_hi = vec3(ord_to_f32(sh.load(3)), ord_to_f32(sh.load(4)), ord_to_f32(sh.load(5)))
+            let p_mid = 0.5 * (p_lo + p_hi)
+            let p_half = 0.5 * (p_hi - p_lo) + vec3(0.01)
+            let p_rad = length(p_half)
+            let eps = 0.5 * footprint(v) * bitcast_f32(sh.load(6))
+            let t_far = min(max(w.span(p_mid, way).y + p_rad, 0.0), most)
+            let lv = w.m.field.live_cone(p_mid, way, p_half, 0.0, tan, 0.0, t_far, eps)
+            words = lv.words
+        }
+        let base = tid * 4
+        tile_live.store(base, words.x)
+        tile_live.store(base + 1, words.y)
+        tile_live.store(base + 2, words.z)
+        tile_live.store(base + 3, words.w)
+    }
+}
+
+/// Workgroup `8x8` screen-tile light culling (Forward+ bitmask over `LIGHTS_MOST <= 16` lights):
+/// computes each tile's 3D surface AABB in shared memory and emits a conservative per-tile active
+/// light bitmask so `lit` skips out-of-range lights in O(1).
+@compute(8, 8)
+fn tile_light_prune(
+    v: View,
+    place: Texture<Rgba32Float>,
+    lights: [Light],
+    lights_n: u32,
+    width: u32,
+    height: u32,
+    cw: u32,
+    sh: mut SharedAtomics<13>,
+    tile_lights: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        sh.store(0, 0xFFFFFFFF)
+        sh.store(1, 0xFFFFFFFF)
+        sh.store(2, 0xFFFFFFFF)
+        sh.store(3, 0)
+        sh.store(4, 0)
+        sh.store(5, 0)
+        sh.store(6, 0)
+        sh.store(7, 0xFFFFFFFF)
+        sh.store(8, 0xFFFFFFFF)
+        sh.store(9, 0xFFFFFFFF)
+        sh.store(10, 0)
+        sh.store(11, 0)
+        sh.store(12, 0)
+    }
+    sh.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    var active = false
+    var p = vec3(0.0)
+    var n = vec3(0.0)
+    if x < width && y < height {
+        let at = place.load(x, y)
+        if at.w > 0.0 {
+            active = true
+            p = v.at + v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5)) * at.w
+            n = at.xyz
+        }
+    }
+    let any_sg = subgroup_any(active)
+    let lo_x = subgroup_min(if active { p.x } else { 1.0e30 })
+    let lo_y = subgroup_min(if active { p.y } else { 1.0e30 })
+    let lo_z = subgroup_min(if active { p.z } else { 1.0e30 })
+    let hi_x = subgroup_max(if active { p.x } else { -1.0e30 })
+    let hi_y = subgroup_max(if active { p.y } else { -1.0e30 })
+    let hi_z = subgroup_max(if active { p.z } else { -1.0e30 })
+    let nlo_x = subgroup_min(if active { n.x } else { 1.0e30 })
+    let nlo_y = subgroup_min(if active { n.y } else { 1.0e30 })
+    let nlo_z = subgroup_min(if active { n.z } else { 1.0e30 })
+    let nhi_x = subgroup_max(if active { n.x } else { -1.0e30 })
+    let nhi_y = subgroup_max(if active { n.y } else { -1.0e30 })
+    let nhi_z = subgroup_max(if active { n.z } else { -1.0e30 })
+    if any_sg && subgroup_exclusive_add(1) == 0 {
+        let _ = sh.min(0, f32_to_ord(lo_x))
+        let _ = sh.min(1, f32_to_ord(lo_y))
+        let _ = sh.min(2, f32_to_ord(lo_z))
+        let _ = sh.max(3, f32_to_ord(hi_x))
+        let _ = sh.max(4, f32_to_ord(hi_y))
+        let _ = sh.max(5, f32_to_ord(hi_z))
+        let _ = sh.or(6, 1)
+        let _ = sh.min(7, f32_to_ord(nlo_x))
+        let _ = sh.min(8, f32_to_ord(nlo_y))
+        let _ = sh.min(9, f32_to_ord(nlo_z))
+        let _ = sh.max(10, f32_to_ord(nhi_x))
+        let _ = sh.max(11, f32_to_ord(nhi_y))
+        let _ = sh.max(12, f32_to_ord(nhi_z))
+    }
+    sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        var mask: u32 = 0
+        if sh.load(6) != 0 {
+            let p_lo = vec3(ord_to_f32(sh.load(0)), ord_to_f32(sh.load(1)), ord_to_f32(sh.load(2))) - vec3(0.08)
+            let p_hi = vec3(ord_to_f32(sh.load(3)), ord_to_f32(sh.load(4)), ord_to_f32(sh.load(5))) + vec3(0.08)
+            let n_lo = vec3(ord_to_f32(sh.load(7)), ord_to_f32(sh.load(8)), ord_to_f32(sh.load(9)))
+            let n_hi = vec3(ord_to_f32(sh.load(10)), ord_to_f32(sh.load(11)), ord_to_f32(sh.load(12)))
+            let n_cnt = min(lights_n, LIGHTS_MOST)
+            for j in 0..n_cnt {
+                let l = lights[j]
+                let pw = l.power.x + l.power.y + l.power.z
+                if pw > 0.0 {
+                    let cl = clamp(l.at, p_lo, p_hi)
+                    let dv = l.at - cl
+                    let eff_d2 = max(dot(dv, dv), l.radius * l.radius)
+                    if pw > 1.0e-5 * eff_d2 {
+                        mask = mask | (1 << j)
+                    }
+                }
+            }
+        }
+        tile_lights.store(wid.x + wid.y * cw, mask)
+    }
+}
+
+/// Indirect compute dispatch arguments for `slices` chunks of listed tiles (0 workgroups when empty).
+@compute(64)
+fn tile_dispatches(count: [u32], per: u32, slices: u32, args: mut Slots<DispatchArgs>, id: GlobalId) {
+    let k = id.x
+    if k >= slices {
+        return
+    }
+    let first = k * per
+    let n = if count[0] > first { min(count[0] - first, per) } else { 0 }
+    args[id] = DispatchArgs { x: n, y: 1, z: 1 }
+}
+
 /// A round of the eye's rays: each pixel's ray, afresh (`begun` 0) or from its state in `prev`,
 /// moved by up to `steps` steps.
 @fragment
@@ -358,23 +679,34 @@ fn eye_round<M: Field<Substance>>(
     again: u32,
     spheres: [vec4],
     n_spheres: u32,
+    tile_live: [u32],
+    cw: u32,
     begun: u32,
     steps: const u32,
+    use_live: const bool,
 ) -> vec4 {
+    let px = u32(pixel.position.x)
+    let py = u32(pixel.position.y)
+    let met = if again == 3 { last.load(px, py).w } else { 0.0 }
+    var live = ALL_LIVE
+    if use_live {
+        let tid = (px / TILE) + (py / TILE) * cw
+        live = read_tile_live(tile_live, tid)
+        if !live.any(0, w.m.field.parts()) {
+            return if met > 0.0 { state(met, 0, HIT, false, MET, 1.0) } else { state(FAR, 0, MISSED, false, FAR, 1.0) }
+        }
+    }
     let d = v.ray(pixel.position.xy)
-    // (Beside surfaces drawn already, `again` 3: `MarchSight::beside`. A ray is marched no farther
-    // than the surface drawn at its pixel, and where it meets nothing nearer, that stands.)
-    let met = if again == 3 { last.load(u32(pixel.position.x), u32(pixel.position.y)).w } else { 0.0 }
     let s = if begun == 0 {
         let b = eye_begun(w, v.at, d)
         if what_of(b) == MARCHING {
             // From where its tile's coarse ray proved the tile's cone clear (`coarse_round`).
-            var t0 = max(b.x, coarse.load(u32(pixel.position.x) / TILE, u32(pixel.position.y) / TILE).x)
+            var t0 = max(b.x, coarse.load(px / TILE, py / TILE).x)
             if again == 1 {
                 // The same ray as the last frame's, through a world whose unchanged things are
                 // the same: clear as far as it was then (its hit, or its end), less where it
                 // enters what changed (`spheres`: each changed thing's bound, then and now).
-                let was = last.load(u32(pixel.position.x), u32(pixel.position.y)).w
+                let was = last.load(px, py).w
                 var clear = if was > 0.0 { was } else { min(w.span(v.at, d).y, FAR) }
                 for k in 0..min(n_spheres, SPHERES_MOST) {
                     clear = min(clear, entered(v.at, d, spheres[k]))
@@ -386,7 +718,7 @@ fn eye_round<M: Field<Substance>>(
             b
         }
     } else {
-        prev.load(u32(pixel.position.x), u32(pixel.position.y))
+        prev.load(px, py)
     }
     if what_of(s) == MISSED && met > 0.0 {
         return state(met, 0, HIT, false, MET, 1.0)
@@ -395,11 +727,56 @@ fn eye_round<M: Field<Substance>>(
         return s
     }
     let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
-    let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0, use_ray: true)
+    let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
     if what_of(r) == MISSED && met > 0.0 {
         return state(met, 0, HIT, false, MET, 1.0)
     }
     r
+}
+
+/// Active-tile compute continuation for eye rays: touches only tiles still `MARCHING`, eliminating
+/// full-screen `keep: true` render-pass bandwidth and empty draws.
+@compute(8, 8)
+fn eye_tile_round<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    prev: Texture<Rgba32Float>,
+    last: Texture<Rgba32Float>,
+    again: u32,
+    tile_live: [u32],
+    tiles: [u32],
+    first_tile: u32,
+    width: u32,
+    height: u32,
+    cw: u32,
+    steps: const u32,
+    use_live: const bool,
+    out: mut Texels<Rgba32Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let t = tiles[first_tile + wid.x]
+    let tx = t & 65535
+    let ty = t >> 16
+    let px = tx * TILE + lid.x
+    let py = ty * TILE + lid.y
+    if px >= width || py >= height {
+        return
+    }
+    let s = prev.load(px, py)
+    if what_of(s) != MARCHING {
+        out.store_at(px, py, s)
+        return
+    }
+    let met = if again == 3 { last.load(px, py).w } else { 0.0 }
+    let live = if use_live { read_tile_live(tile_live, tx + ty * cw) } else { ALL_LIVE }
+    let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
+    let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
+    var r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    if what_of(r) == MISSED && met > 0.0 {
+        r = state(met, 0, HIT, false, MET, 1.0)
+    }
+    out.store_at(px, py, r)
 }
 
 /// The most changed things' spheres a frame's start from the last frame's depth takes (step 6):
@@ -441,22 +818,38 @@ fn coarse_round<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
+    tile_live: [u32],
+    tile_end: [u32],
+    cw: u32,
     begun: u32,
     steps: const u32,
+    use_live: const bool,
 ) -> vec4 {
+    let tx = u32(pixel.position.x)
+    let ty = u32(pixel.position.y)
+    var live = ALL_LIVE
+    var cap = FAR
+    if use_live {
+        let tid = tx + ty * cw
+        cap = bitcast_f32(tile_end[tid])
+        live = read_tile_live(tile_live, tid)
+        if !live.any(0, w.m.field.parts()) {
+            return state(cap, 0, MISSED, true, cap, 1.0)
+        }
+    }
     let d = v.ray(floor(pixel.position.xy) * f32(TILE) + vec2(0.5 * f32(TILE)))
     let s = if begun == 0 {
         let b = eye_begun(w, v.at, d)
         state(b.x, 0, what_of(b), true, b.z, 1.0)
     } else {
-        prev.load(u32(pixel.position.x), u32(pixel.position.y))
+        prev.load(tx, ty)
     }
     if what_of(s) != MARCHING {
         return s
     }
     let cone = TILE_REACH * footprint(v)
-    let end = min(w.span(v.at, d).y, FAR)
-    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, track: false, tan: 0.0, cone: cone, use_ray: false)
+    let end = min(min(w.span(v.at, d).y, FAR), cap)
+    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live)
 }
 
 /// The tiles of `TILE` x `TILE` pixels whose rays are still marching after a round (`state`),
@@ -473,6 +866,10 @@ fn tiles_listed(
     lid: LocalId,
     wid: WorkgroupId,
 ) {
+    if lid.x == 0 && lid.y == 0 {
+        any.store(0, 0)
+    }
+    any.barrier()
     let x = wid.x * TILE + lid.x
     let y = wid.y * TILE + lid.y
     var more = false
@@ -490,30 +887,40 @@ fn tiles_listed(
     }
 }
 
-/// The draws of the listed tiles (`count[0]` of them): `slices` draws, each `per` tiles as
-/// instances of a tile's quad (`tile_quad`), so no one draw holds the GPU long.
-@compute(64)
-fn tile_draws(count: [u32], per: u32, slices: u32, args: mut Slots<DrawArgs>, id: GlobalId) {
-    let k = id.x
-    if k >= slices {
-        return
+/// Lists `8x8` tiles with at least one moving-field hit (`beside_met`, not sky and not a surviving
+/// store hit `HIT && s.z == MET`) so `surfaced_beside` and `moving_finish` run ONLY on active
+/// moving tiles via `tile_quad` instead of full-screen `keep: true` passes.
+@compute(8, 8)
+fn moving_tiles_listed(
+    eye: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    any: mut SharedAtomics<1>,
+    tiles: mut Append<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        any.store(0, 0)
     }
-    let first = k * per
-    let n = if count[0] > first { min(count[0] - first, per) } else { 0 }
-    args[id] = DrawArgs { vertices: 6, instances: n, first_vertex: 0, first_instance: first }
-}
-
-/// The quad of listed tile `ii` (`tiles`, `x | y << 16`), as two triangles over its pixels.
-@vertex
-fn tile_quad(tiles: [u32], inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -> ClipPosition {
-    let t = tiles[ii.index]
-    let side = f32(TILE)
-    let tx = f32(t & 65535) * side
-    let ty = f32(t >> 16) * side
-    let cx = if vi.index == 1 || vi.index == 2 || vi.index == 4 { side } else { 0.0 }
-    let cy = if vi.index == 2 || vi.index == 4 || vi.index == 5 { side } else { 0.0 }
-    let uv = vec2(tx + cx, ty + cy) * inv_size
-    ClipPosition { position: vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0) }
+    any.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    var has_m = false
+    if x < width && y < height {
+        let s = eye.load(x, y)
+        let ws = what_of(s)
+        has_m = ws != MISSED && !(ws == HIT && s.z == MET)
+    }
+    let some = subgroup_any(has_m)
+    let first = subgroup_exclusive_add(1) == 0
+    if some && first {
+        let _ = any.or(0, 1)
+    }
+    any.barrier()
+    if lid.x == 0 && lid.y == 0 && any.load(0) != 0 {
+        let _ = tiles.push(wid.x | (wid.y << 16))
+    }
 }
 
 /// Refines a sphere-traced surface hit `t` onto the exact zero-crossing `d(o + d*t) = 0` using
@@ -605,8 +1012,10 @@ fn surfaced<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Te
 /// As `surfaced` when marching moving fields beside stored samples (`beside_met`): writes `which = 0`
 /// on moving hits so `lit` can skip calling `w.within(p)` on every surviving store pixel (`which != 0`).
 @fragment
-fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>) -> Targets2<vec4, u32> {
-    let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
+fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>, tile_live: [u32], cw: u32) -> Targets2<vec4, u32> {
+    let px = u32(pixel.position.x)
+    let py = u32(pixel.position.y)
+    let s = eye.load(px, py)
     if what_of(s) == HIT {
         match prove_met(s.z, MET) {
             Some(proof) => discard_proven(proof),
@@ -614,13 +1023,94 @@ fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, 
         }
     }
     if what_of(s) == MISSED {
+        match prove_met(MET, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
         return Targets2 { first: vec4(0.0), second: 0 }
     }
     let d = v.ray(pixel.position.xy)
     let t0 = max(s.x, 1.0e-6)
     let fp = footprint(v) * t0
     let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
-    Targets2 { first: vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t), second: 0 }
+    let live = read_tile_live(tile_live, (px / TILE) + (py / TILE) * cw)
+    Targets2 { first: vec4(w.facing_over_live(v.at + d * t, -d, 0.25 * fp, live), t), second: 0 }
+}
+
+/// Evaluates filtered surface materials for moving-field hits (`beside_met`) into the unified
+/// G-buffer `(stuff_a, stuff_b, stuff_c, shade_n)`, discarding stored, grain, and sky pixels so
+/// `lit`, `reflect_trace`, `reflect_apply`, and `refract_glass` never link or evaluate `w`'s
+/// channels on the full screen.
+@fragment
+fn moving_finish<M: Field<Substance>>(
+    pixel: FragCoord,
+    w: Asked<M>,
+    v: View,
+    eye: Texture<Rgba32Float>,
+    place: Texture<Rgba32Float>,
+    occ_lo: vec3,
+    occ_hi: vec3,
+    tile_live: [u32],
+    cw: u32,
+) -> Targets4<vec4, vec4, vec4, vec4> {
+    let px = u32(pixel.position.x)
+    let py = u32(pixel.position.y)
+    let es = eye.load(px, py)
+    if what_of(es) == HIT {
+        match prove_met(es.z, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+    }
+    if what_of(es) == MISSED {
+        match prove_met(MET, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+    }
+    let at = place.load(px, py)
+    let d = v.ray(pixel.position.xy)
+    let n = at.xyz
+    let p = v.at + d * at.w
+    let fp = footprint(v) * max(at.w, 0.0)
+    let nd = max(abs(dot(d, n)), 0.15)
+    let dp_x = (v.right - d * (dot(v.right, n) / nd)) * fp
+    let dp_y = (v.up - d * (dot(v.up, n) / nd)) * fp
+    let width = sqrt(dp_x * dp_x + dp_y * dp_y)
+    let live = read_tile_live(tile_live, (px / TILE) + (py / TILE) * cw)
+    var s = w.m.made_of_surface_filtered_live(p, width, live)
+    var m_tilt = vec2(0.0)
+    if s.micro > 0.01 {
+        m_tilt = pack_tilt(n, micro_grad(p, s.micro, fp))
+        let m_var = micro_rough_var(s.micro, fp)
+        if m_var > 1.0e-5 {
+            s.roughness = sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0))
+        }
+    }
+    var deep_bulk: f32 = 0.0
+    if s.transmission > 0.01 {
+        let emit_rad = s.given_off()
+        let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
+        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
+        let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
+        if !has_emit && min_sigma > 2.2 {
+            let ior = max(s.ior, 1.02)
+            let (r_in, _) = snell(d, n, 1.0 / ior)
+            let p_deep = p + r_in * (1.8 / min_sigma)
+            let dv_box = max(max(occ_lo - p_deep, p_deep - occ_hi), vec3(0.0))
+            if occ_lo.x > occ_hi.x || dot(dv_box, dv_box) > 0.35 * 0.35 {
+                if w.far_live(p_deep, live) < -0.20 {
+                    deep_bulk = 1.0
+                }
+            }
+        }
+    }
+    Targets4 {
+        first: vec4(s.albedo, s.roughness),
+        second: vec4(s.given_off(), s.metallic),
+        third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
+        fourth: vec4(s.bump, m_tilt.x, m_tilt.y, if deep_bulk > 0.5 { -1.0 } else { s.film_nm }),
+    }
 }
 
 /// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's
@@ -640,23 +1130,38 @@ fn sun_round<M: Field<Substance>>(
     again: u32,
     spheres: [vec4],
     n_spheres: u32,
+    tile_live: [u32],
+    cw: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
     begun: u32,
     way: vec3,
     tan: f32,
     most: f32,
     steps: const u32,
+    use_live: const bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
-    let at = place.load(x, y)
+    let px = min(x * stride + ox, u32(v.size.x) - 1)
+    let py = min(y * stride + oy, u32(v.size.y) - 1)
+    let at = place.load(px, py)
     if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
         return state(0.0, 0, UNASKED, false, 0.0, 1.0)
     }
-    if begun == 0 && again == 4 && what_of(last_sun.load(x, y)) != MISSED {
-        return state(0.0, 0, HIT, false, 0.0, -1.0)
+    if begun == 0 && again == 4 && what_of(if stride > 1 { last_sun.load(x, y) } else { last_sun.load(px, py) }) != MISSED {
+        return state(0.0, 0, UNASKED, false, 0.0, 1.0)
+    }
+    var live = ALL_LIVE
+    if use_live {
+        live = read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw)
+        if !live.any(0, w.m.field.parts()) {
+            return state(FAR + 1.0, 0, MISSED, false, FAR, 1.0)
+        }
     }
     let fp = footprint(v) * at.w
-    let o = v.at + v.ray(pixel.position.xy) * at.w + at.xyz * (fp * w.steep())
+    let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
     var end = min(min(w.span(o, way).y, FAR), most)
     var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
     // (Within the world's things alone, `again` 4: single pass over their bounds' boxes for both
@@ -669,7 +1174,9 @@ fn sun_round<M: Field<Substance>>(
             if abs(way.y) > 1.0e-8 { 1.0 / way.y } else if way.y >= 0.0 { 1.0e8 } else { -1.0e8 },
             if abs(way.z) > 1.0e-8 { 1.0 / way.z } else if way.z >= 0.0 { 1.0e8 } else { -1.0e8 },
         )
-        for k in 0..min(n_spheres / 2, SPHERES_MOST / 2) {
+        let n_b = min(n_spheres / 2, SPHERES_MOST / 2)
+        var k: u32 = 0
+        while k < n_b {
             let t0 = (spheres[2 * k].xyz - o) * inv_way
             let t1 = (spheres[2 * k + 1].xyz - o) * inv_way
             let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
@@ -678,6 +1185,7 @@ fn sun_round<M: Field<Substance>>(
                 first = min(first, t_in)
                 last = max(last, t_out)
             }
+            k += 1
         }
         end = min(end, last)
         if begun == 0 {
@@ -713,7 +1221,357 @@ fn sun_round<M: Field<Substance>>(
     if what_of(s) != MARCHING {
         return s
     }
-    marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true)
+    let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+        let sh = w.m.made_of_surface(o + way * r.x)
+        if sh.transmission > 0.85 && sh.ior < 1.04 {
+            return state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
+        }
+    }
+    r
+}
+
+/// Active-tile compute continuation and edge-only refinement for sun rays (`one(stored)` carry,
+/// half-res moving continuations, and full-res edge refinement when `begun == 0`): touches only
+/// tiles still `MARCHING`, with zero full-screen `keep: true` passes.
+@compute(8, 8)
+fn sun_tile_round<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    prev: Texture<Rgba32Float>,
+    store_sun: Texture<Rgba32Float>,
+    again: u32,
+    begun: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    live_shift: u32,
+    spheres: [vec4],
+    n_spheres: u32,
+    tile_live: [u32],
+    tiles: [u32],
+    first_tile: u32,
+    width: u32,
+    height: u32,
+    cw: u32,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    steps: const u32,
+    use_live: const bool,
+    out: mut Texels<Rgba32Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let t = tiles[first_tile + wid.x]
+    let tx = t & 65535
+    let ty = t >> 16
+    let x = tx * TILE + lid.x
+    let y = ty * TILE + lid.y
+    if x >= width || y >= height {
+        return
+    }
+    var s = prev.load(x, y)
+    if what_of(s) != MARCHING {
+        out.store_at(x, y, s)
+        return
+    }
+    let px = min(x * stride + ox, u32(v.size.x) - 1)
+    let py = min(y * stride + oy, u32(v.size.y) - 1)
+    let at = place.load(px, py)
+    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
+        out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
+        return
+    }
+    if begun == 0 && again == 4 && what_of(store_sun.load(x, y)) != MISSED {
+        out.store_at(x, y, state(0.0, 0, HIT, false, 0.0, -1.0))
+        return
+    }
+    var live = ALL_LIVE
+    if use_live {
+        let ltx = tx >> live_shift
+        let lty = ty >> live_shift
+        live = read_tile_live(tile_live, ltx + lty * cw)
+        if !live.any(0, w.m.field.parts()) {
+            out.store_at(x, y, state(FAR + 1.0, 0, MISSED, false, FAR, 1.0))
+            return
+        }
+    }
+    let fp = footprint(v) * at.w
+    let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+    var end = min(min(w.span(o, way).y, FAR), most)
+    if again == 4 {
+        var first = 2.0 * FAR
+        var last: f32 = 0.0
+        let inv_way = vec3(
+            if abs(way.x) > 1.0e-8 { 1.0 / way.x } else if way.x >= 0.0 { 1.0e8 } else { -1.0e8 },
+            if abs(way.y) > 1.0e-8 { 1.0 / way.y } else if way.y >= 0.0 { 1.0e8 } else { -1.0e8 },
+            if abs(way.z) > 1.0e-8 { 1.0 / way.z } else if way.z >= 0.0 { 1.0e8 } else { -1.0e8 },
+        )
+        let n_b = min(n_spheres / 2, SPHERES_MOST / 2)
+        var k: u32 = 0
+        while k < n_b {
+            let t0 = (spheres[2 * k].xyz - o) * inv_way
+            let t1 = (spheres[2 * k + 1].xyz - o) * inv_way
+            let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
+            let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
+            if t_in <= t_out {
+                first = min(first, t_in)
+                last = max(last, t_out)
+            }
+            k += 1
+        }
+        end = min(end, last)
+        if begun == 0 {
+            if first >= 2.0 * FAR || first >= end {
+                out.store_at(x, y, state(end + 1.0, 0, MISSED, false, end, 1.0))
+                return
+            }
+            s = state(first, 0, MARCHING, false, first, 1.0)
+        }
+    }
+    var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+        let sh = w.m.made_of_surface(o + way * r.x)
+        if sh.transmission > 0.85 && sh.ior < 1.04 {
+            r = state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
+        }
+    }
+    out.store_at(x, y, r)
+}
+
+/// Width of the 1D compacted sun-edge scratch strip (`pack_store`, `pack_mov`): 512 pixels/row
+/// = 16 full SIMD32 wavefronts with zero wasted `discard()` lanes.
+const PACK_W: u32 = 512
+
+/// Tile-coherent compaction of `MARCHING` pixels from `state` into a flat 1D buffer (`x | (y << 16)`):
+/// each `8x8` tile reserves a contiguous slice via one workgroup atomic add so every SIMD32 warp
+/// in `sun_through_packed` and `sun_moving_packed_fs` stays inside one tile with full cache coherence.
+@compute(8, 8)
+fn sun_edge_compact(
+    state: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    max_edges: u32,
+    sh: mut SharedAtomics<2>,
+    out_count: mut Atomics<u32>,
+    out_pixels: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        sh.store(0, 0)
+        sh.store(1, 0)
+    }
+    sh.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    let active = x < width && y < height && what_of(state.load(x, y)) == MARCHING
+    var local_slot: u32 = 0
+    if active {
+        local_slot = sh.add(0, 1)
+    }
+    sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        let n = sh.load(0)
+        if n > 0 {
+            sh.store(1, out_count.add(0, n))
+        }
+    }
+    sh.barrier()
+    if active {
+        let dst = sh.load(1) + local_slot
+        if dst < max_edges {
+            out_pixels.store(dst, x | (y << 16))
+        }
+    }
+}
+
+/// Builds indirect `DispatchArgs` slices (`chunk` pixels per slice) for `count[0]` compacted
+/// sun-edge pixels so every `sun_carry_cs` slice stays strictly under the 50 ms GPU guard.
+@compute(64)
+fn sun_pack_slices(
+    count: [u32],
+    max_edges: u32,
+    chunk: u32,
+    slices: u32,
+    scatter_args: mut Slots<DispatchArgs>,
+    id: GlobalId,
+) {
+    let s = id.x
+    if s >= slices {
+        return
+    }
+    let total = min(count[0], max_edges)
+    let first = s * chunk
+    let n = if total > first { min(total - first, chunk) } else { 0 }
+    scatter_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+}
+
+/// Scatters carried sun states from 1D slice `carry_out` back into `out_tex`.
+@compute(64)
+fn sun_carry_scatter_buf(
+    carry_pixels: [u32],
+    carry_count: [u32],
+    max_edges: u32,
+    first: u32,
+    chunk: u32,
+    carry_out: [vec4],
+    out_tex: mut Texels<Rgba32Float>,
+    id: GlobalId,
+) {
+    if id.x >= chunk {
+        return
+    }
+    let idx = first + id.x
+    if idx >= min(carry_count[0], max_edges) {
+        return
+    }
+    let packed = carry_pixels[idx]
+    let px = packed & 65535
+    let py = packed >> 16
+    out_tex.store_at(px, py, carry_out[id.x])
+}
+
+/// Indirect compute carry for any rare store shadow rays that exceeded `SUN_STEPS`: runs 0 groups
+/// (`~6 us`) when `carry_count[0] == 0` instead of paying render-pass startup overhead.
+@compute(64)
+fn sun_carry_cs<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    prev_tex: Texture<Rgba32Float>,
+    carry_pixels: [u32],
+    carry_count: [u32],
+    max_edges: u32,
+    first: u32,
+    chunk: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    steps: const u32,
+    carry_out: mut Slots<vec4>,
+    id: GlobalId,
+) {
+    if id.x >= chunk {
+        return
+    }
+    let idx = first + id.x
+    if idx >= min(carry_count[0], max_edges) {
+        return
+    }
+    let packed = carry_pixels[idx]
+    let px = packed & 65535
+    let py = packed >> 16
+    let s = prev_tex.load(px, py)
+    if what_of(s) != MARCHING {
+        carry_out[id] = s
+        return
+    }
+    let sx = min(px * stride + ox, u32(v.size.x) - 1)
+    let sy = min(py * stride + oy, u32(v.size.y) - 1)
+    let at = place.load(sx, sy)
+    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
+        carry_out[id] = state(0.0, 0, UNASKED, false, 0.0, 1.0)
+        return
+    }
+    let fp = footprint(v) * at.w
+    let o = v.at + v.ray(vec2(f32(sx) + 0.5, f32(sy) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+    let end = min(min(w.span(o, way).y, FAR), most)
+    carry_out[id] = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false)
+}
+
+/// Combines half-res Bayer-jittered store + moving sun shadows into one compact `Rgba16Float`
+/// texture (`sun_half_vis`: `(vis, depth, oct_n.x, oct_n.y)`, ~2.1 MiB, 100% L2-cache resident)
+/// for fast depth+normal joint-bilateral filtering directly inside `lit`.
+@compute(8, 8)
+fn sun_combine_half_cs(
+    half_store: Texture<Rgba32Float>,
+    half_mov: Texture<Rgba32Float>,
+    place: Texture<Rgba32Float>,
+    way: vec3,
+    hw: u32,
+    hh: u32,
+    full_w: u32,
+    full_h: u32,
+    ox: u32,
+    oy: u32,
+    out_vis: mut Texels<Rgba16Float>,
+    id: GlobalId,
+) {
+    if id.x >= hw || id.y >= hh {
+        return
+    }
+    let px = min(id.x * 2 + ox, full_w - 1)
+    let py = min(id.y * 2 + oy, full_h - 1)
+    let at = place.load(px, py)
+    if at.w <= 0.0 {
+        out_vis.store_at(id.x, id.y, vec4(0.0, 0.0, 0.0, 0.0))
+        return
+    }
+    let combined = min_sun(half_store.load(id.x, id.y), half_mov.load(id.x, id.y))
+    let vis = sun_seen(combined, at.xyz, way).vis()
+    let on = oct_pack_sn(at.xyz)
+    out_vis.store_at(id.x, id.y, vec4(vis, min(at.w, 60000.0), on.x, on.y))
+}
+
+/// Depth-and-normal-guided 4-tap joint-bilateral upsample of the Bayer-jittered half-res
+/// `sun_half_vis` buffer (`(vis, depth, oct_n.x, oct_n.y)`): 1 exact load on the sampled phase
+/// pixel and 4 L2-cached loads on the other 3 pixels, preserving razor-sharp silhouette edges.
+fn sample_sun_half_vis(
+    sun_vis: Texture<Rgba16Float>,
+    x: u32,
+    y: u32,
+    ox: u32,
+    oy: u32,
+    at_w: f32,
+    n: vec3,
+) -> f32 {
+    let hw = sun_vis.width()
+    let hh = sun_vis.height()
+    if (x & 1) == ox && (y & 1) == oy {
+        return sun_vis.load(min(x >> 1, hw - 1), min(y >> 1, hh - 1)).x
+    }
+    let fx = (f32(x) - f32(ox)) * 0.5
+    let fy = (f32(y) - f32(oy)) * 0.5
+    let x0 = i32(floor(fx))
+    let y0 = i32(floor(fy))
+    let tx = clamp(fx - f32(x0), 0.0, 1.0)
+    let ty = clamp(fy - f32(y0), 0.0, 1.0)
+    let inv_sig = 1.442695 / max(0.06 * at_w, 0.035)
+    var sum_v: f32 = 0.0
+    var sum_w: f32 = 0.0
+    var best_d: f32 = 1.0e30
+    var best_v: f32 = 1.0
+    var k: u32 = 0
+    while k < 4 {
+        let dx = i32(k & 1)
+        let dy = i32(k >> 1)
+        let bw = (if dx == 0 { 1.0 - tx } else { tx }) * (if dy == 0 { 1.0 - ty } else { ty })
+        if bw > 0.0 {
+            let sx = u32(clamp(x0 + dx, 0, i32(hw) - 1))
+            let sy = u32(clamp(y0 + dy, 0, i32(hh) - 1))
+            let tap = sun_vis.load(sx, sy)
+            if tap.y > 0.0 {
+                let diff = abs(tap.y - at_w)
+                if diff < best_d {
+                    best_d = diff
+                    best_v = tap.x
+                }
+                let nd = max(dot(n, oct_unpack_sn(tap.zw)), 0.0)
+                let nw = nd * nd * nd * nd
+                let w = bw * exp2(-diff * inv_sig) * nw
+                sum_v += tap.x * w
+                sum_w += w
+            }
+        }
+        k += 1
+    }
+    if sum_w > 1.0e-5 { sum_v / sum_w } else { best_v }
 }
 
 /// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none
@@ -842,13 +1700,23 @@ fn lit_surface<M: Field<Substance>>(
     given: bool,
     two: bool,
     has_bump: bool,
+    tile_live: [u32],
+    cw: u32,
+    use_live: bool,
 ) -> (Substance, f32, vec2) {
     let n = at.xyz
     if given && (!two || which.load(x, y) != 0) {
         let bm = shade_n.load(x, y)
         return (gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y), if has_bump { bm.x } else { 0.0 }, bm.yz)
     }
-    let f0 = w.within(p_raw)
+    var live = ALL_LIVE
+    if use_live {
+        live = read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw)
+        if given && !live.any(0, w.m.field.parts()) {
+            return (gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y), 0.0, vec2(0.0))
+        }
+    }
+    let f0 = if use_live { w.within_live(p_raw, live) } else { w.within(p_raw) }
     if given && f0 > 0.75 * fp {
         // Foreground grain (`which == 0`, far from `moving` field): read its G-buffer substance
         // without leaking the occluded store surface's `shade_n` bump/tilt.
@@ -859,18 +1727,20 @@ fn lit_surface<M: Field<Substance>>(
     let st = w.steep()
     if cos_in > 0.15 && abs(f0) < 0.75 * st * fp {
         let p1 = p_raw + d * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
-        let f1 = w.within(p1)
+        let f1 = if use_live { w.within_live(p1, live) } else { w.within(p1) }
         if abs(f1) < abs(f0) {
             pm = p1
             if abs(f1) > 0.05 * fp {
                 let p2 = pm + d * clamp(f1 / cos_in, -4.0 * fp, 4.0 * fp)
-                if abs(w.within(p2)) < abs(f1) {
+                let f2 = if use_live { w.within_live(p2, live) } else { w.within(p2) }
+                if abs(f2) < abs(f1) {
                     pm = p2
                 }
             }
         } else if st > 1.001 {
             let pc = p_raw + d * clamp(f0 / (st * cos_in), -4.0 * fp, 4.0 * fp)
-            if abs(w.within(pc)) < abs(f0) {
+            let fc = if use_live { w.within_live(pc, live) } else { w.within(pc) }
+            if abs(fc) < abs(f0) {
                 pm = pc
             }
         }
@@ -893,12 +1763,11 @@ fn lit_surface<M: Field<Substance>>(
 }
 
 @fragment
-fn lit<M: Field<Substance>, D: Medium>(
+fn lit<M: Field<Substance>>(
     pixel: FragCoord,
     w: Asked<M>,
-    medium: D,
-    med_sun: Texture<R32Float>,
-    ms: MedSun,
+    med_tex: Texture<Rgba16Float>,
+    med_depth: Texture<R32Float>,
     v: View,
     place: Texture<Rgba32Float>,
     sun: Texture<Rgba32Float>,
@@ -914,37 +1783,47 @@ fn lit<M: Field<Substance>, D: Medium>(
     shade_n: Texture<Rgba16Float>,
     which: Texture<R32Uint>,
     given: const bool,
-    also: Texture<Rgba32Float>,
+    sun_vis: Texture<Rgba16Float>,
+    sun_ox: u32,
+    sun_oy: u32,
     two: const bool,
     lights: [Light],
     light_patches: [LightPatch],
     lights_n: u32,
     light_depth: Texture3d<R32Float>,
-    around: [vec4],
-    probes: ProbeField,
+    rc: RadianceField,
     raw_ao: Texture<Rgba16Float>,
+    caustic_tex: Texture<Rgba16Float>,
+    has_caustics: u32,
+    tile_live: [u32],
+    tile_lights: [u32],
+    cw: u32,
     has_bump: const bool,
+    has_med: const bool,
+    use_live: const bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
     let d = v.ray(pixel.position.xy)
     let at = place.load(x, y)
-    let jitter = ign(pixel.position.xy)
     let p_raw = if at.w > 0.0 { v.at + d * at.w } else { vec3(0.0) }
     let fp = footprint(v) * max(at.w, 0.0)
     let fp_in = fp * max(v.across, 1.0)
     var h_bump = 0.0
     var m_tilt = vec2(0.0)
+    var deep_bulk = false
     var s = lambert(vec3(0.0))
     if has_bump {
         if at.w > 0.0 {
-            if given && !two {
-                let bm = shade_n.load(x, y)
+            if given {
+                let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { shade_n.load(x, y) }
                 s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+                s.film_nm = max(bm.w, 0.0)
                 h_bump = bm.x
                 m_tilt = bm.yz
+                deep_bulk = bm.w < -0.5
             } else {
-                let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, true)
+                let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, false, false, true, tile_live, cw, use_live)
                 s = s0
                 h_bump = hb
                 m_tilt = mt
@@ -956,8 +1835,9 @@ fn lit<M: Field<Substance>, D: Medium>(
         let dhy = dpdy(h_bump)
         if at.w <= 0.0 {
             var behind = sky_background(star, spec0, smp, d)
-            if D::ACTIVE {
-                behind = through_medium(medium, med_sun, ms, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, lights, lights_n, light_depth, jitter)
+            if has_med {
+                let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
+                behind = behind * m_tr + m_add
             }
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
@@ -980,17 +1860,20 @@ fn lit<M: Field<Substance>, D: Medium>(
     } else {
         if at.w <= 0.0 {
             var behind = sky_background(star, spec0, smp, d)
-            if D::ACTIVE {
-                behind = through_medium(medium, med_sun, ms, v.at, d, MEDIUM_FAR, behind, star, around[0].xyz, lights, lights_n, light_depth, jitter)
+            if has_med {
+                let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
+                behind = behind * m_tr + m_add
             }
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
-        if given && !two {
-            let bm = shade_n.load(x, y)
+        if given {
+            let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { shade_n.load(x, y) }
             s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+            s.film_nm = max(bm.w, 0.0)
             m_tilt = bm.yz
+            deep_bulk = bm.w < -0.5
         } else {
-            let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, false)
+            let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, false, false, false, tile_live, cw, use_live)
             s = s0
             m_tilt = mt
         }
@@ -998,30 +1881,63 @@ fn lit<M: Field<Substance>, D: Medium>(
     let n = at.xyz
     let p = p_raw
     let to = -d
+    var caustic_irr = vec3(0.0)
+    if has_caustics != 0 && s.transmission < 0.5 {
+        let c_uv = (pixel.position.xy + vec2(0.5)) / max(vec2(f32(caustic_tex.width() * 2), f32(caustic_tex.height() * 2)), vec2(1.0))
+        let c_tap = caustic_tex.sample_level(smp, c_uv, 0.0)
+        caustic_irr = max(c_tap.xyz, vec3(0.0))
+        let damp = clamp(c_tap.w, 0.0, 1.0)
+        if damp > 0.01 {
+            // Lekner & Dorf (1988) porous wet-surface darkening & capillary gloss near water borders.
+            s.albedo = pow(max(s.albedo, vec3(1.0e-4)), vec3(1.0 + 0.55 * damp))
+            s.roughness = mix(s.roughness, min(s.roughness, 0.14), damp * 0.75)
+            s.coat = max(s.coat, damp * 0.55)
+        }
+    }
     let ns = if dot(m_tilt, m_tilt) > 1.0e-8 { apply_tilt(n, m_tilt, to) } else { n }
-    // (And, `two`, the sun as another way's rays toward it saw it too: the less of the two.)
-    let sun_s = sun.load(x, y)
-    let vis = if two { sun_seen(min_sun(sun_s, also.load(x, y)), n, star.way) } else { sun_seen(sun_s, n, star.way) }
+    // (And, `two`, the Bayer-jittered half-res combined sun shadow upsampled via depth+normal
+    // joint-bilateral filter from the L2-resident `sun_half_vis` texture.)
+    let sun_vis_f = if two {
+        if dot(n, star.way) > 0.0 { sample_sun_half_vis(sun_vis, x, y, sun_ox, sun_oy, at.w, n) } else { 0.0 }
+    } else {
+        sun_seen(sun.load(x, y), n, star.way).vis()
+    }
     var e = if s.transmission > 0.01 { vec3(0.0) } else { s.given_off() }
-    let sun_w = max(dot(ns, star.way), 0.0) * vis.vis()
+    let sun_w = max(dot(ns, star.way), 0.0) * sun_vis_f
     if sun_w > 1.0e-5 {
         e += (s.scatters(ns, star.way, to) + s.crystal_glint(p, ns, star.way, to, fp)) * (star.light * sun_w)
     }
     if s.subsurface > 0.03 {
         // Approximate sun subsurface wrap and backlit glow (0.04 m nominal optical path when
         // shadowed from behind, 0.015 m across sunlit terminator).
-        let sun_thick = if vis.vis() > 0.5 { 0.015 } else { 0.06 }
-        e += s.subsurface_direct(ns, star.way, to, star.light * max(vis.vis(), 0.25), sun_thick)
+        let sun_thick = if sun_vis_f > 0.5 { 0.015 } else { 0.06 }
+        e += s.subsurface_direct(ns, star.way, to, star.light * max(sun_vis_f, 0.25), sun_thick)
     }
     // (And the frame's other lights, each pixel's brightest, as their rays saw them.)
     if lights_n > 0 {
-        e += lights_scattered(s, p, ns, to, lights, light_patches, lights_n, light_depth)
+        let lmask = if lights_n > 2 { tile_lights[(x >> 3) + (y >> 3) * cw] } else { 0xFFFFFFFF }
+        e += lights_scattered(s, p, ns, to, lights, light_patches, lights_n, lmask, light_depth)
     }
-    // (The light all round it: the sky's, prefiltered (`march::skylight`), as much as the world
-    // round the surface lets it through, and the world's own: the probes round it,
-    // `march::probes`.) Only fetch specular/clearcoat sky maps when the substance actually uses them.
+    // (The light all round it: the sky's, prefiltered (`march::skylight`), steered by SDF bent
+    // normals and modulated by the world-space sparse radiance cache + contact/macro AO.)
+    var ao = 1.0
+    var sky_n = ns
+    if rc.on != 0 {
+        let ao_uv = (pixel.position.xy + vec2(0.5)) / max(vec2(f32(raw_ao.width() * 2), f32(raw_ao.height() * 2)), vec2(1.0))
+        let a_tap = raw_ao.sample_level(smp, ao_uv, 0.0)
+        if a_tap.y > 0.0 && abs(a_tap.y - at.w) < 0.18 * max(at.w, 0.15) {
+            ao = a_tap.x
+        }
+        let a_near = raw_ao.load(min(x >> 1, raw_ao.width() - 1), min(y >> 1, raw_ao.height() - 1))
+        if a_near.y > 0.0 && abs(a_near.y - at.w) < 0.18 * max(at.w, 0.15) {
+            let bn = oct_unpack_sn(a_near.zw)
+            if dot(bn, n) > 0.1 {
+                sky_n = normalize(mix(ns, bn, 0.65))
+            }
+        }
+    }
     let refl = ns * (2.0 * dot(ns, to)) - to
-    let sky_irr = sky_irradiance(diff, smp, ns)
+    let sky_irr = sky_irradiance(diff, smp, sky_n)
     let sky_gl = if s.spec_weight() > 1.0e-5 {
         if s.roughness >= 0.78 && s.metallic < 0.01 {
             sky_irr * (1.0 / PI)
@@ -1031,47 +1947,58 @@ fn lit<M: Field<Substance>, D: Medium>(
     } else {
         vec3(0.0)
     }
-    let sky_sh = if s.coat > 1.0e-4 { sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04) } else { vec3(0.0) }
-    let (irr, glossy, sharp) = probed_round(probes_read(probes, p, ns), ns, refl, sky_irr, sky_gl, sky_sh)
-    var ao = 1.0
-    if probes.on != 0 {
-        let ao_uv = (pixel.position.xy + vec2(0.5)) / max(vec2(f32(raw_ao.width() * 2), f32(raw_ao.height() * 2)), vec2(1.0))
-        let a_tap = raw_ao.sample_level(smp, ao_uv, 0.0)
-        if a_tap.y > 0.0 && abs(a_tap.y - at.w) < 0.18 * max(at.w, 0.15) {
-            ao = a_tap.x
+    let sky_sh = if s.coat > 1.0e-4 {
+        if s.roughness <= 0.08 && s.spec_weight() > 1.0e-5 {
+            sky_gl
+        } else {
+            sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04)
         }
+    } else {
+        vec3(0.0)
     }
+    let (irr, glossy, sharp) = rc_round(rc_read(rc, p, n), sky_irr, sky_gl, sky_sh)
     e += s.ambient(ns, to, irr, glossy, sharp) * ao
+    if has_caustics != 0 && s.transmission < 0.5 && (caustic_irr.x + caustic_irr.y + caustic_irr.z) > 1.0e-5 {
+        let diff_keep = (1.0 - clamp(s.metallic, 0.0, 1.0)) * (1.0 - clamp(s.transmission, 0.0, 1.0))
+        e += caustic_irr * (s.albedo * (diff_keep / PI))
+    }
     // Subtle Rayleigh/Mie aerial perspective on distant geometry (> 14 m) when full lighting is active.
-    if probes.on != 0 && at.w > 14.0 {
+    if rc.on != 0 && at.w > 14.0 {
         let aerial_t = 1.0 - exp(-max(at.w - 14.0, 0.0) * 0.0020)
-        let hor = normalize(vec3(d.x, max(d.y, 0.05), d.z))
-        let aerial_sky = sky_specular(spec0, spec1, spec2, diff, smp, hor, 0.45)
+        let aerial_sky = sky_irr * (1.0 / PI)
         e = mix(e, aerial_sky, clamp(aerial_t, 0.0, 0.55))
     }
-    if D::ACTIVE && s.transmission <= 0.01 {
-        e = through_medium(medium, med_sun, ms, v.at, d, at.w, e, star, around[0].xyz, lights, lights_n, light_depth, jitter)
+    let needs_refract = s.transmission > 0.01 && !deep_bulk
+    if has_med && !needs_refract {
+        let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
+        e = e * m_tr + m_add
     }
-    vec4(min(max(e, vec3(0.0)), vec3(60000.0)), s.transmission)
+    vec4(min(max(e, vec3(0.0)), vec3(60000.0)), if needs_refract { s.transmission } else { 0.0 })
 }
 
-/// Fast 3-tap forward-difference outward normal for refraction exit/background hits.
-fn refract_normal_w<M: Field<Substance>>(w: Asked<M>, p: vec3, d0: f32, h: f32) -> vec3 {
-    let g = vec3(
-        w.within(p + vec3(h, 0.0, 0.0)) - d0,
-        w.within(p + vec3(0.0, h, 0.0)) - d0,
-        w.within(p + vec3(0.0, 0.0, h)) - d0,
-    )
+/// Fast 3-tap forward-difference outward normal for refraction exit/background hits (single loop
+/// call site keeps pipeline weight small and reuses `far_live` when tile-pruned).
+fn refract_normal_w<M: Field<Substance>>(w: Asked<M>, p: vec3, d0: f32, h: f32, live: Live, use_live: bool) -> vec3 {
+    var g = vec3(0.0)
+    var k: u32 = 0
+    while k < 3 {
+        let e = vec3(if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 })
+        let dv = if use_live { w.far_live(p + e * h, live) } else { w.within(p + e * h) }
+        g += e * (dv - d0)
+        k += 1
+    }
     let l2 = dot(g, g)
     if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
 }
 
 fn refract_normal_occ<O: Field<Substance>>(occ: O, p: vec3, d0: f32, h: f32) -> vec3 {
-    let g = vec3(
-        occ.distance(p + vec3(h, 0.0, 0.0)) - d0,
-        occ.distance(p + vec3(0.0, h, 0.0)) - d0,
-        occ.distance(p + vec3(0.0, 0.0, h)) - d0,
-    )
+    var g = vec3(0.0)
+    var k: u32 = 0
+    while k < 3 {
+        let e = vec3(if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 })
+        g += e * (occ.distance(p + e * h) - d0)
+        k += 1
+    }
     let l2 = dot(g, g)
     if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
 }
@@ -1109,19 +2036,68 @@ fn refract_sky(
     col
 }
 
-/// Dedicated real-time physical refraction pass (runs only when a scene has transmissive matter):
-/// opaque pixels copy `hdr_in` in one load; transmissive pixels trace Snell refraction through the
-/// glass SDF interior (`w` or `occ`), handle total internal reflection, apply Beer-Lambert optical
-/// absorption and 3-channel chromatic dispersion, and sample screen-space HDR or traced background
-/// geometry and dispersed sky.
+/// Lists `8x8` screen tiles containing at least one transmissive pixel (`hdr_in.w > 0.01`), so
+/// `refract_glass_tile` executes zero invocations on opaque sky/stone/character tiles.
+@compute(8, 8)
+fn refract_tiles_listed(
+    hdr_in: Texture<Rgba16Float>,
+    width: u32,
+    height: u32,
+    any: mut SharedAtomics<1>,
+    tiles: mut Append<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        any.store(0, 0)
+    }
+    any.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    var has_t = false
+    if x < width && y < height {
+        has_t = hdr_in.load(x, y).w > 0.01
+    }
+    let some = subgroup_any(has_t)
+    let first = subgroup_exclusive_add(1) == 0
+    if some && first {
+        let _ = any.or(0, 1)
+    }
+    any.barrier()
+    if lid.x == 0 && lid.y == 0 && any.load(0) != 0 {
+        let _ = tiles.push(wid.x | (wid.y << 16))
+    }
+}
+
+/// Builds a single indirect `DrawArgs` for `tile_quad` over all listed active tiles.
+@compute(1)
+fn refract_draw_args(count: [u32], args: mut Slots<DrawArgs>, id: GlobalId) {
+    args[id] = DrawArgs { vertices: 6, instances: count[0], first_vertex: 0, first_instance: 0 }
+}
+
+/// Screen-space quad covering listed `8x8` tile `tiles[ii.index]`.
+@vertex
+fn tile_quad(tiles: [u32], inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -> ClipPosition {
+    let t = tiles[ii.index]
+    let side = f32(TILE)
+    let tx = f32(t & 65535) * side
+    let ty = f32(t >> 16) * side
+    let cx = if vi.index == 1 || vi.index == 2 || vi.index == 4 { side } else { 0.0 }
+    let cy = if vi.index == 2 || vi.index == 4 || vi.index == 5 { side } else { 0.0 }
+    let uv = vec2(tx + cx, ty + cy) * inv_size
+    ClipPosition { position: vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0) }
+}
+
+/// Active-tile fragment refraction pass (drawn ONLY on `8x8` tiles listed by `refract_tiles_listed`):
+/// traces Snell refraction through the glass/water SDF interior (`w` or `occ`), handles TIR,
+/// applies Beer-Lambert absorption and 3-channel chromatic dispersion, and outputs final HDR.
 @fragment
-fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
+fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     pixel: FragCoord,
     w: Asked<M>,
     occ: O,
-    medium: D,
-    med_sun: Texture<R32Float>,
-    ms: MedSun,
+    med_tex: Texture<Rgba16Float>,
+    med_depth: Texture<R32Float>,
     v: View,
     hdr_in: Texture<Rgba16Float>,
     place: Texture<Rgba32Float>,
@@ -1137,11 +2113,11 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
     which: Texture<R32Uint>,
     given: const bool,
     two: const bool,
-    lights: [Light],
-    lights_n: u32,
-    light_depth: Texture3d<R32Float>,
-    around: [vec4],
-    probes: ProbeField,
+    store_trans: const bool,
+    tile_live: [u32],
+    cw: u32,
+    has_med: const bool,
+    use_live: const bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -1154,43 +2130,112 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
         return vec4(base.xyz, 0.0)
     }
     let d = v.ray(pixel.position.xy)
-    let n = at.xyz
+    var n = at.xyz
     let p = v.at + d * at.w
     let fp = footprint(v) * at.w
-    let from_store = given && (!two || which.load(x, y) != 0)
-    let s = if from_store {
+    let live = if use_live { read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw) } else { ALL_LIVE }
+    let w_id = if given && two { which.load(x, y) } else { 0 }
+    let from_store = given && (!two || (w_id != 0 && w_id != 0xFFFFFFFF))
+    let s = if given {
         gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
     } else {
-        w.made_of(p)
+        w.m.made_of_surface(p)
     }
     let trans = clamp(s.transmission, 0.0, 1.0)
-    let ior = max(s.ior, 1.02)
+    let ior = max(s.ior, 1.001)
+    if ior > 1.25 && ior < 1.38 && two {
+        let d_sol = occ.distance(p)
+        if d_sol > 0.0005 && d_sol < 0.09 {
+            let g_sol = refract_normal_occ(occ, p, d_sol, 0.015)
+            let mw = 1.0 - d_sol / 0.09
+            // Concave capillary meniscus tilting water normal upward/away from solid rock/shore.
+            n = normalize(n + g_sol * (0.45 * mw * mw))
+        }
+    }
     let to = -d
     let ndv = clamp(dot(n, to), 0.0, 1.0)
-    let f_in = fresnel_schlick(vec3(ior_to_f0(ior)), ndv).x
+    let f_in_rgb = s.fresnel(vec3(ior_to_f0(ior)), ndv)
+    let f_in = (f_in_rgb.x + f_in_rgb.y + f_in_rgb.z) * (1.0 / 3.0)
+    let emit_rad = s.given_off()
+    let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
+    let is_shimmer = ior < 1.04 && !has_emit
+    let sigma_a = if is_shimmer { vec3(0.0) } else { -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0 }
+    let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
+    // On glowing transmissive pixels (e.g. cooling molten glass branch / hot shards, ~1-2% of
+    // screen), read the exact surface/core thermal profile once so volumetric internal blackbody
+    // emission and thermal GRIN bending match the path-traced reference without extra G-buffers.
+    var surf_k: f32 = s.kelvin
+    var core_k: f32 = s.core_kelvin
+    var therm_e: f32 = s.emissivity
+    if has_emit && given && !(store_trans && from_store && two) {
+        let s_hot = w.m.made_of_surface(p)
+        surf_k = s_hot.kelvin
+        core_k = s_hot.core_kelvin
+        therm_e = s_hot.emissivity
+    }
+    let has_core = has_emit && core_k > surf_k + 1.0 && therm_e > 0.0
 
-    // 1. Snell refraction into the dielectric interior (at most 10 steps on the glass's own SDF).
+    // 1. Snell refraction into the dielectric interior (up to 14 steps for hot glowing glass,
+    // 6 steps for cold dielectrics / low-IOR refractive spell envelopes).
     let (r_in, _) = snell(d, n, 1.0 / ior)
+    // Fast 1-step deep absorbing bulk early-out (e.g. open deep ocean away from solid shore):
+    // uses `occ.distance(p_deep) > 0.35` so deep ocean tiles inside the arena bounding box also
+    // exit in 1 step while shallow shore water and thin glass still march fully.
+    if !has_emit && min_sigma > 2.2 && !(from_store && two) {
+        let probe_d = 1.8 / min_sigma
+        let p_deep = p + r_in * probe_d
+        if !two || occ.distance(p_deep) > 0.35 {
+            let dv_deep = if use_live { w.far_live(p_deep, live) } else { w.within(p_deep) }
+            if dv_deep < -0.20 {
+                var deep_col = base.xyz
+                if has_med {
+                    let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
+                    deep_col = deep_col * m_tr + m_add
+                }
+                return vec4(min(max(deep_col, vec3(0.0)), vec3(60000.0)), 0.0)
+            }
+        }
+    }
     let inv_steep = 1.0 / max(w.steep(), 1.0)
-    var p_cur = p - n * max(fp * 1.5, 0.003)
-    var thick: f32 = 0.0
+    let init_step = if has_core { max(fp * 1.2, 0.003) } else { max(fp * 2.0, 0.02) }
+    var p_cur = p + r_in * init_step
+    var thick: f32 = init_step
     var dv_exit: f32 = 0.0
+    var prev_dv: f32 = 0.0
     let nh = max(fp * 1.5, 0.0025)
     var cur_dir = r_in
     var n_exit = vec3(0.0, 1.0, 0.0)
     var r_out = r_in
     var exited = false
     var bounces: u32 = 0
-    // 1-2. Single flat interior march + physical internal-reflection bounce on TIR.
-    for _step in 0..14 {
-        let dv = if from_store && two { occ.distance(p_cur) } else { w.within(p_cur) * inv_steep }
+    var vol_rad = vec3(0.0)
+    var vol_trans = vec3(1.0)
+    let max_int_steps: u32 = if has_core { 10 } else if is_shimmer { 4 } else { 6 }
+    // 1-2. Single flat interior march + volumetric blackbody integration + thermal GRIN + TIR.
+    // Constant-bounded `for` loop + single normal site keep static pipeline weight far below 300k.
+    for is_step in 0..10 {
+        if is_step >= max_int_steps {
+            break
+        }
+        let dv = if store_trans && from_store && two {
+            occ.distance(p_cur)
+        } else if use_live {
+            w.far_live(p_cur, live)
+        } else {
+            w.within(p_cur) * inv_steep
+        }
         dv_exit = dv
-        if dv >= 0.0 {
-            n_exit = if from_store && two {
+        let do_grin = dv < 0.0 && has_core && (-dv) > 0.002 && (is_step & 1) == 1
+        var n_step = vec3(0.0, 1.0, 0.0)
+        if dv >= 0.0 || do_grin {
+            n_step = if store_trans && from_store && two {
                 refract_normal_occ(occ, p_cur, dv_exit, nh)
             } else {
-                refract_normal_w(w, p_cur, dv_exit, nh)
+                refract_normal_w(w, p_cur, dv_exit, nh, live, use_live)
             }
+        }
+        if dv >= 0.0 {
+            n_exit = n_step
             if dot(n_exit, cur_dir) < 0.0 {
                 n_exit = -n_exit
             }
@@ -1204,37 +2249,81 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
             bounces += 1
             cur_dir = ro
             p_cur = p_cur - n_exit * max(fp * 1.5, 0.004)
+            prev_dv = 0.0
         } else {
-            let adv = max(-dv, 0.005)
+            let depth = -dv
+            let adv = if has_core {
+                min(max(depth * 1.2, 0.005), 0.016)
+            } else if dv < prev_dv {
+                max(depth * 2.0, 0.06)
+            } else {
+                max(depth * 1.25, 0.015)
+            }
+            if has_core {
+                // Accumulate depth-dependent blackbody emission attenuated by Beer-Lambert absorption.
+                let t_loc = core_temp_at(surf_k, core_k, depth, 0.036)
+                let emit_loc = glow(t_loc) * therm_e
+                vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
+                vol_trans *= exp(-sigma_a * adv)
+                // Thermal GRIN ray bending along `grad(n(T))` every 2nd deep step.
+                if do_grin {
+                    let dt_dd = (core_k - surf_k) * (2.8 / 0.036) * exp(-2.8 * clamp(depth / 0.036, 0.0, 1.0))
+                    let dn_grad = n_step * (-GRIN_DN_DT * dt_dd)
+                    let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / ior)
+                    cur_dir = normalize(cur_dir + bend)
+                }
+            }
+            prev_dv = dv
             p_cur += cur_dir * adv
             thick += adv
-            if thick > 1.6 {
+            // Once Beer-Lambert transmittance drops below ~1.8% across RGB (deep water/dark glass)
+            // and emission is absent, deeper interior steps cannot affect the pixel.
+            if thick > 1.6 || (!has_emit && thick * min_sigma > 4.0) {
                 break
             }
         }
     }
     thick = max(thick, 0.006)
 
-    // 3. Trace refracted exit ray through both stored and moving scenes in <= 16 steps.
+    // 3. Trace refracted exit ray through both stored and moving scenes in <= 10 steps, skipping
+    // `occ.distance` completely whenever the exit ray misses `occ`'s bounding sphere.
     let o_bg = p_cur + n_exit * max(fp * 2.0, 0.006)
     var t_bg: f32 = 0.0
     var hit_bg = false
     var dv_bg: f32 = 0.0
     var hit_moving = false
     if exited {
-        for _step in 0..16 {
-            let q = o_bg + r_out * t_bg
-            let d_occ = if two { occ.distance(q) } else { 1.0e30 }
-            let d_mov = w.within(q) * inv_steep
-            let dv = if two { min(d_occ, d_mov) } else { d_mov }
-            dv_bg = dv
-            if dv < max(0.004, 0.004 * t_bg) {
-                hit_bg = true
-                hit_moving = !two || d_mov < d_occ
+        var occ_t_lo: f32 = 1.0e30
+        var occ_t_hi: f32 = -1.0
+        if two {
+            let ob = occ.bound()
+            let oc = o_bg - ob.centre
+            let b_o = dot(oc, r_out)
+            let h_o = b_o * b_o - (dot(oc, oc) - ob.radius * ob.radius)
+            if h_o >= 0.0 {
+                let sr = sqrt(h_o)
+                occ_t_lo = max(-b_o - sr, 0.0)
+                occ_t_hi = -b_o + sr
+            }
+        }
+        let max_ex: u32 = if is_shimmer { 5 } else { 6 }
+        for ex_step in 0..6 {
+            if ex_step >= max_ex {
                 break
             }
-            t_bg += max(dv, 0.015)
-            if t_bg > 35.0 {
+            let q = o_bg + r_out * t_bg
+            let in_occ = two && t_bg >= occ_t_lo && t_bg <= occ_t_hi
+            let d_occ = if in_occ { occ.distance(q) } else if two && t_bg < occ_t_lo { max(occ_t_lo - t_bg, 0.03) } else { 1.0e30 }
+            let d_mov = if two && is_shimmer { 1.0e30 } else if use_live { w.far_live(q, live) } else { w.within(q) * inv_steep }
+            let dv = if two { min(d_occ, d_mov) } else { d_mov }
+            dv_bg = dv
+            if dv < max(0.005, 0.005 * t_bg) {
+                hit_bg = true
+                hit_moving = !in_occ || d_mov < d_occ
+                break
+            }
+            t_bg += max(dv, 0.03)
+            if t_bg > 22.0 {
                 break
             }
         }
@@ -1260,60 +2349,62 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
             }
         }
         if !used_ss {
-            let s_bg = if two && !hit_moving { occ.channels(p_bg) } else { w.made_of(p_bg) }
+            let s_bg = if two && !hit_moving {
+                occ.channels(p_bg)
+            } else {
+                lambert(vec3(0.18, 0.22, 0.28))
+            }
             let bg_h = max(0.004, 0.004 * t_bg)
             let n_bg = if two && !hit_moving {
                 refract_normal_occ(occ, p_bg, dv_bg, bg_h)
             } else {
-                refract_normal_w(w, p_bg, dv_bg, bg_h)
+                refract_normal_w(w, p_bg, dv_bg, bg_h, live, use_live)
             }
             let to_bg = -r_out
             let ndl_bg = max(dot(n_bg, star.way), 0.0)
             var e_bg = s_bg.given_off()
             e_bg += s_bg.scatters(n_bg, star.way, to_bg) * star.light * (ndl_bg * 0.7)
             let refl_bg = n_bg * (2.0 * dot(n_bg, to_bg)) - to_bg
-            let (irr_bg, glossy_bg, sharp_bg) = probed_round(
-                probes_read(probes, p_bg, n_bg),
-                n_bg,
-                refl_bg,
-                sky_irradiance(diff, smp, n_bg),
-                sky_specular(spec0, spec1, spec2, diff, smp, refl_bg, s_bg.roughness),
-                sky_specular(spec0, spec1, spec2, diff, smp, refl_bg, 0.04),
-            )
-            e_bg += s_bg.ambient(n_bg, to_bg, irr_bg, glossy_bg, sharp_bg)
+            let irr_bg = sky_irradiance(diff, smp, n_bg)
+            let glossy_bg = sky_specular(spec0, spec1, spec2, diff, smp, refl_bg, s_bg.roughness)
+            e_bg += s_bg.ambient(n_bg, to_bg, irr_bg, glossy_bg, glossy_bg)
             bg_rad = e_bg
         }
-    } else {
+    } else if exited && !is_shimmer {
         // Chromatically dispersed sky refraction (3-channel IOR spread across RGB).
         let disp = 0.028
         let (r_r, ok_r) = snell(cur_dir, -n_exit, max(ior - disp, 1.01))
         let (r_b, ok_b) = snell(cur_dir, -n_exit, ior + disp)
-        let dir_r = if exited && ok_r { r_r } else { r_out }
-        let dir_b = if exited && ok_b { r_b } else { r_out }
+        let dir_r = if ok_r { r_r } else { r_out }
+        let dir_b = if ok_b { r_b } else { r_out }
         let sky_r = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_r, rough_bg).x
         let sky_g = refract_sky(spec0, spec1, spec2, diff, smp, star, r_out, rough_bg).y
         let sky_b = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_b, rough_bg).z
         bg_rad = vec3(sky_r, sky_g, sky_b)
+    } else if thick * min_sigma <= 4.0 {
+        // Unexited interior ray or low-IOR air/shockwave envelope: evaluate sky refraction once
+        // (grazing unexited air envelopes continue along `d` to avoid grazing silhouette seams).
+        let sky_dir = if is_shimmer && !exited { d } else { r_out }
+        bg_rad = refract_sky(spec0, spec1, spec2, diff, smp, star, sky_dir, rough_bg)
     }
 
     // 4. Physical Beer-Lambert optical absorption and Kirchhoff volumetric thermal emission
-    // (`1 - exp(-kappa * thick)`) through glass thickness `thick`: thick molten cores glow bright
-    // while thin grazing edges remain transparent and refractive.
-    let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
+    // through glass thickness `thick`: hot molten cores (`has_core`) integrate depth-dependent
+    // blackbody emission along the interior ray so the incandescent 2,001 K core shines through
+    // the cooler refractive outer glass shell.
     let absorb = exp(-sigma_a * thick)
-    let vol_emit = 1.0 - exp(-thick * 14.0)
-    let glass_body = base.xyz + s.given_off() * vol_emit
+    let emit_body = if has_core { vol_rad } else { emit_rad * (1.0 - exp(-thick * 14.0)) }
+    let glass_body = base.xyz + emit_body
     let transmit_w = absorb * ((1.0 - f_in) * trans)
     var total = glass_body + bg_rad * transmit_w
-    if D::ACTIVE {
-        let jitter = ign(pixel.position.xy)
+    if has_med {
+        let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
         if used_ss {
             // `bg_rad` from `hdr_in` already carries participating medium along eye -> `p_bg`;
             // apply foreground medium only to the glass reflection/emission to avoid double-fogging.
-            let body_fogged = through_medium(medium, med_sun, ms, v.at, d, at.w, glass_body, star, around[0].xyz, lights, lights_n, light_depth, jitter)
-            total = body_fogged + bg_rad * transmit_w
+            total = (glass_body * m_tr + m_add) + bg_rad * transmit_w
         } else {
-            total = through_medium(medium, med_sun, ms, v.at, d, at.w, total, star, around[0].xyz, lights, lights_n, light_depth, jitter)
+            total = total * m_tr + m_add
         }
     }
     vec4(min(max(total, vec3(0.0)), vec3(60000.0)), 1.0)
@@ -1334,9 +2425,9 @@ fn dual_hg(cos_theta: f32, g_in: f32) -> f32 {
 /// The steps an eye's ray takes through a medium (`through_medium`): one each `MEDIUM_STEP` m of
 /// its way in the medium's bound, `MEDIUM_STEPS_LEAST` to `MEDIUM_STEPS`; how far a ray that meets
 /// no surface is taken (m); and the steps and reach of a step's ray toward the sun through it.
-const MEDIUM_STEP: f32 = 1.5
-const MEDIUM_STEPS_LEAST: u32 = 6
-const MEDIUM_STEPS: u32 = 12
+const MEDIUM_STEP: f32 = 2.4
+const MEDIUM_STEPS_LEAST: u32 = 4
+const MEDIUM_STEPS: u32 = 6
 const MEDIUM_FAR: f32 = 80.0
 const MEDIUM_SUN_STEPS: u32 = 1
 const MEDIUM_SUN_REACH: f32 = 12.0
@@ -1363,25 +2454,26 @@ fn med_sun_seen(p: vec3, star_way: vec3, ms: MedSun, med_sun: Texture<R32Float>)
 /// through the medium and by the orthographic sun shadow map `med_sun`) and of the sky's
 /// (`ambient`, taken as alike from every way), and what it gives off. A step's light is integrated
 /// over the step as its extinction thins it (`(1 - e^(-σ s)) / σ`).
-fn through_medium<D: Medium>(medium: D, med_sun: Texture<R32Float>, ms: MedSun, o: vec3, d: vec3, far: f32, behind: vec3, star: Sun, ambient: vec3, lights: [Light], lights_n: u32, light_depth: Texture3d<R32Float>, jitter: f32) -> vec3 {
-    // (Within the medium's bound: where the ray enters its sphere to where it leaves, or `far`.)
+/// Integrates volumetric in-scattering and transmittance along eye ray `(o, d)` out to `far` m
+/// through `medium`, returning `(inscatter_rgb, transmittance)`.
+fn medium_integrate<D: Medium>(medium: D, med_sun: Texture<R32Float>, ms: MedSun, o: vec3, d: vec3, far: f32, star: Sun, ambient: vec3, lights: [Light], lights_n: u32, light_depth: Texture3d<R32Float>, jitter: f32) -> (vec3, f32) {
     let b = medium.bound()
     let oc = o - b.xyz
     let hb = dot(oc, d)
     let disc = hb * hb - (dot(oc, oc) - b.w * b.w)
     if !(disc > 0.0) {
-        return behind
+        return (vec3(0.0), 1.0)
     }
     let root = sqrt(disc)
     let t0 = max(-hb - root, 0.0)
     let t1 = min(-hb + root, far)
     if t1 <= t0 {
-        return behind
+        return (vec3(0.0), 1.0)
     }
     let n = clamp(u32(ceil((t1 - t0) / MEDIUM_STEP)), MEDIUM_STEPS_LEAST, MEDIUM_STEPS)
     let ds = (t1 - t0) / f32(n)
     let cosv = dot(d, star.way)
-    let nl = min(lights_n, 4)
+    let nl = min(lights_n, 2)
     var through: f32 = 1.0
     var added = vec3(0.0)
     for i in 0..n {
@@ -1399,8 +2491,6 @@ fn through_medium<D: Medium>(medium: D, med_sun: Texture<R32Float>, ms: MedSun, 
                 let hg = dual_hg(cosv, m.g)
                 sun_in = star.light * (hg * exp(-od) * sun_vis)
             }
-            // Local emitters (lightning bolts, glowing molten glass, flames) scatter through the
-            // participating medium with dual-lobe Mie phase and fast 1-tap shadow-cube visibility.
             var loc_in = vec3(0.0)
             for li in 0..nl {
                 let lt = lights[li]
@@ -1423,11 +2513,92 @@ fn through_medium<D: Medium>(medium: D, med_sun: Texture<R32Float>, ms: MedSun, 
             let thinned = exp(-m.density * ds)
             added += (scattered * (1.0 - thinned) + m.emits * ds) * through
             through *= thinned
+            if through < 0.02 {
+                break
+            }
         } else {
             added += m.emits * (ds * through)
         }
     }
-    behind * through + added
+    (added, through)
+}
+
+/// Half-resolution participating medium pass (`march_medium`, runs only when `D::ACTIVE`):
+/// integrates `(inscatter.rgb, transmittance)` and records the sampled ray depth for bilateral upsampling.
+@fragment
+fn med_pass_fs<D: Medium>(
+    pixel: FragCoord,
+    medium: D,
+    med_sun: Texture<R32Float>,
+    ms: MedSun,
+    v: View,
+    place: Texture<Rgba32Float>,
+    star: Sun,
+    lights: [Light],
+    lights_n: u32,
+    light_depth: Texture3d<R32Float>,
+    around: [vec4],
+    full_w: u32,
+    full_h: u32,
+) -> Targets2<vec4, f32> {
+    let hx = u32(pixel.position.x)
+    let hy = u32(pixel.position.y)
+    let fx = min(hx * 2, full_w - 1)
+    let fy = min(hy * 2, full_h - 1)
+    let at = place.load(fx, fy)
+    let far = if at.w > 0.0 { min(at.w, MEDIUM_FAR) } else { MEDIUM_FAR }
+    let d = v.ray(vec2(f32(fx) + 0.5, f32(fy) + 0.5))
+    let jitter = ign(pixel.position.xy)
+    let (added, through) = medium_integrate(medium, med_sun, ms, v.at, d, far, star, around[0].xyz, lights, lights_n, light_depth, jitter)
+    Targets2 { first: vec4(min(max(added, vec3(0.0)), vec3(60000.0)), clamp(through, 0.0, 1.0)), second: far }
+}
+
+/// 4-tap depth-aware bilateral upsample from the half-resolution participating medium buffer,
+/// preserving sharp foreground silhouettes while smoothing low-frequency volumetric scatter.
+fn sample_medium_bilateral(med_tex: Texture<Rgba16Float>, med_depth: Texture<R32Float>, x: u32, y: u32, far: f32) -> (vec3, f32) {
+    let mw = med_tex.width()
+    let mh = med_tex.height()
+    if (x & 1) == 0 && (y & 1) == 0 {
+        let tv = med_tex.load(min(x >> 1, mw - 1), min(y >> 1, mh - 1))
+        return (tv.xyz, clamp(tv.w, 0.0, 1.0))
+    }
+    let fx = f32(x) * 0.5
+    let fy = f32(y) * 0.5
+    let x0 = min(u32(floor(fx)), mw - 1)
+    let y0 = min(u32(floor(fy)), mh - 1)
+    let x1 = min(x0 + 1, mw - 1)
+    let y1 = min(y0 + 1, mh - 1)
+    let tx = clamp(fx - f32(x0), 0.0, 1.0)
+    let ty = clamp(fy - f32(y0), 0.0, 1.0)
+    let inv_sig = 1.442695 / max(0.08 * far, 0.15)
+    let is_sky = far >= MEDIUM_FAR * 0.98
+    var sum_v = vec4(0.0)
+    var sum_w: f32 = 0.0
+    var best_d: f32 = 1.0e30
+    var best_v = vec4(0.0, 0.0, 0.0, 1.0)
+    var k: u32 = 0
+    while k < 4 {
+        let bw = (if (k & 1) == 0 { 1.0 - tx } else { tx }) * (if (k & 2) == 0 { 1.0 - ty } else { ty })
+        if bw > 0.0 {
+            let sx = if (k & 1) == 0 { x0 } else { x1 }
+            let sy = if (k & 2) == 0 { y0 } else { y1 }
+            let td = med_depth.load(sx, sy)
+            let tv = med_tex.load(sx, sy)
+            let diff = abs(td - far)
+            if diff < best_d {
+                best_d = diff
+                best_v = tv
+            }
+            let sky_match = is_sky == (td >= MEDIUM_FAR * 0.98)
+            let dw = if sky_match { exp2(-diff * inv_sig) } else { 0.0 }
+            let w = bw * dw
+            sum_v += tv * w
+            sum_w += w
+        }
+        k += 1
+    }
+    let out = if sum_w > 1.0e-5 { sum_v / sum_w } else { best_v }
+    (out.xyz, clamp(out.w, 0.0, 1.0))
 }
 
 /// The sky's light about a point, taken as alike from every way: its mean over the up and four
@@ -1546,6 +2717,20 @@ fn made_probed<M: Field<Substance>>(w: Asked<M>, out: mut Slots<f32>, id: Global
     out[id] = w.m.made_of(vec3(f32(id.x))).albedo.x
 }
 
+trait LiveMode {
+    const ON: bool
+}
+
+struct NoLive {}
+impl LiveMode for NoLive {
+    const ON: bool = false
+}
+
+struct UseLive {}
+impl LiveMode for UseLive {
+    const ON: bool = true
+}
+
 /// The marcher as a way to see a world: what it drew (`drawn`), its rays' states between rounds,
 /// and what it said of them.
 pub struct MarchSight {
@@ -1567,7 +2752,14 @@ pub struct MarchSight {
     beside_met: bool,
     /// Another way's rays toward the sun (`sun_aside`), and whether the light takes the less of
     /// theirs and its own.
-    sun_also: Texture<Rgba32Float>,
+    pub sun_also: Texture<Rgba32Float>,
+    /// Coarse half-resolution sun shadow states and combined visibility (`hw x hh`, Bayer phase `sun_ox, sun_oy`).
+    pub sun_half_a: Texture<Rgba32Float>,
+    pub sun_half_b: Texture<Rgba32Float>,
+    pub sun_half_also: Texture<Rgba32Float>,
+    pub sun_half_vis: Texture<Rgba16Float>,
+    sun_ox: u32,
+    sun_oy: u32,
     two_suns: bool,
     sun_within: bool,
     /// What it drew, at its own size (the screen's over `scale`).
@@ -1587,6 +2779,8 @@ pub struct MarchSight {
     /// temporal upscaling of moving `Joined` bodies.
     pub motion: Texture<Rgba16Float>,
     has_motion: bool,
+    occ_lo: vec3,
+    occ_hi: vec3,
     stuff_given: bool,
     /// How many times smaller than the screen it draws (1: the screen's size), whether its rays
     /// move through their pixels at the screen's size too (`jittered`), and the upscale that makes
@@ -1619,9 +2813,22 @@ pub struct MarchSight {
     last_place: Texture<Rgba32Float>,
     last_sun: Texture<Rgba32Float>,
     last_sun_way: vec3,
-    /// The tiles still marching after a first round, and their draws' arguments (step 5).
-    tiles: AppendBuffer<u32>,
-    tile_args: GpuBuffer<DrawArgs>,
+    /// The tiles still marching after a first round, their compute dispatch arguments, and
+    /// active-tile draw arguments for `refract_glass`.
+    pub tiles: AppendBuffer<u32>,
+    tile_dispatch: GpuBuffer<DispatchArgs>,
+    pub refract_draw: GpuBuffer<DrawArgs>,
+    /// 1D compacted buffers for rare carried store sun rays (`sun_carry_cs`).
+    pub edge_pixels: GpuBuffer<u32>,
+    pub edge_count: GpuBuffer<u32>,
+    carry_out: GpuBuffer<vec4>,
+    pub pack_draw: GpuBuffer<DrawArgs>,
+    pack_scatter: GpuBuffer<DispatchArgs>,
+    /// Per-`8x8`-tile pruned child bitmasks (4 `u32` words/tile), max store depth, and active light bitmask.
+    tile_eye_live: GpuBuffer<u32>,
+    tile_eye_end: GpuBuffer<u32>,
+    tile_sun_live: GpuBuffer<u32>,
+    tile_lights: GpuBuffer<u32>,
     width: u32,
     height: u32,
     /// The counts of a counted frame (`count`), and their read.
@@ -1644,16 +2851,21 @@ pub struct MarchSight {
     /// its history by, and how many.
     pub moves: GpuBuffer<vec4>,
     pub moves_n: u32,
-    /// The frame's lights other than the sun (`march::lights`), and the probes of the light from
-    /// the world round each surface (`march::probes`), or another marcher's (`lent`).
+    /// The frame's lights other than the sun (`march::lights`), and the world-space sparse
+    /// surface radiance cache (`march::radiance_cache`), or another marcher's (`lent`).
     pub lights: Lights,
-    pub probes: Probes,
-    pub lent: Option<ProbeField>,
+    pub radiance: RadianceCache,
+    pub caustics: Caustics,
+    has_caustics: bool,
+    pub lent: Option<RadianceField>,
     unprobed: bool,
     /// The sky's light about a point, once a frame (`sky_meaned`).
     around: GpuBuffer<vec4>,
     /// Orthographic sun shadow depth map over an active medium's bound (`med_sun_cast`).
     med_sun: Texture<R32Float>,
+    /// Half-resolution participating medium buffer `(inscatter.rgb, transmittance)` and depth.
+    med_tex: Texture<Rgba16Float>,
+    med_depth: Texture<R32Float>,
 }
 
 /// A marcher, as yet with nothing drawn.
@@ -1667,6 +2879,8 @@ pub fn march_sight() -> MarchSight {
         which: texture(width: 1, height: 1),
         motion: texture(width: 1, height: 1),
         has_motion: false,
+        occ_lo: vec3(1.0),
+        occ_hi: vec3(-1.0),
         stuff_given: false,
         probe: buffer(64),
         stages: 7,
@@ -1676,7 +2890,13 @@ pub fn march_sight() -> MarchSight {
         sun_on: false,
         over_met: false,
         beside_met: false,
-        sun_also: texture(width: 1, height: 1),
+        sun_also: writable_texture(width: 1, height: 1),
+        sun_half_a: writable_texture(width: 1, height: 1),
+        sun_half_b: writable_texture(width: 1, height: 1),
+        sun_half_also: writable_texture(width: 1, height: 1),
+        sun_half_vis: writable_texture(width: 1, height: 1),
+        sun_ox: 0,
+        sun_oy: 0,
         two_suns: false,
         sun_within: false,
         scale: 1,
@@ -1688,10 +2908,10 @@ pub fn march_sight() -> MarchSight {
         post: post(),
         transmissive: false,
         bumped: false,
-        state_a: texture(width: 1, height: 1),
-        state_b: texture(width: 1, height: 1),
-        sun_a: texture(width: 1, height: 1),
-        sun_b: texture(width: 1, height: 1),
+        state_a: writable_texture(width: 1, height: 1),
+        state_b: writable_texture(width: 1, height: 1),
+        sun_a: writable_texture(width: 1, height: 1),
+        sun_b: writable_texture(width: 1, height: 1),
         coarse_a: texture(width: 1, height: 1),
         coarse_b: texture(width: 1, height: 1),
         last_view: view(Eye { at: vec3(0.0), toward: vec3(0.0, 0.0, -1.0), wide: 1.0 }, 1, 1),
@@ -1702,7 +2922,17 @@ pub fn march_sight() -> MarchSight {
         last_sun: texture(width: 1, height: 1),
         last_sun_way: vec3(0.0),
         tiles: append_buffer(1),
-        tile_args: buffer(1),
+        tile_dispatch: buffer(1),
+        refract_draw: buffer(1),
+        edge_pixels: buffer(1),
+        edge_count: buffer(1),
+        carry_out: buffer(1),
+        pack_draw: buffer(1),
+        pack_scatter: buffer(1),
+        tile_eye_live: buffer(4),
+        tile_eye_end: buffer(1),
+        tile_sun_live: buffer(4),
+        tile_lights: buffer(1),
         width: 0,
         height: 0,
         counts: buffer(COUNTS),
@@ -1718,11 +2948,15 @@ pub fn march_sight() -> MarchSight {
         moves: buffer(2),
         moves_n: 0,
         lights: lights(),
-        probes: probes(),
+        radiance: radiance_cache(),
+        caustics: caustics(),
+        has_caustics: false,
         lent: None,
         unprobed: false,
         around: buffer(1),
         med_sun: writable_texture(width: 1, height: 1),
+        med_tex: texture(width: 1, height: 1),
+        med_depth: texture(width: 1, height: 1),
     }
 }
 
@@ -1741,6 +2975,9 @@ impl MarchSight {
         if self.width == width && self.height == height {
             return
         }
+        let cw = (width + TILE - 1) / TILE
+        let ch = (height + TILE - 1) / TILE
+        let n_tiles = max(cw * ch, 1)
         self.drawn = picture(width, height)
         self.drawn.placed = true
         self.hdr = texture(width: width, height: height)
@@ -1750,12 +2987,26 @@ impl MarchSight {
         self.shade_n = texture(width: width, height: height)
         self.which = texture(width: width, height: height)
         self.motion = texture(width: width, height: height)
-        self.state_a = texture(width: width, height: height)
-        self.state_b = texture(width: width, height: height)
-        self.sun_a = texture(width: width, height: height)
-        self.sun_b = texture(width: width, height: height)
-        self.coarse_a = texture(width: (width + TILE - 1) / TILE, height: (height + TILE - 1) / TILE)
-        self.coarse_b = texture(width: (width + TILE - 1) / TILE, height: (height + TILE - 1) / TILE)
+        self.state_a = writable_texture(width: width, height: height)
+        self.state_b = writable_texture(width: width, height: height)
+        self.sun_a = writable_texture(width: width, height: height)
+        self.sun_b = writable_texture(width: width, height: height)
+        self.sun_also = writable_texture(width: width, height: height)
+        let hw = max((width + 1) / 2, 1)
+        let hh = max((height + 1) / 2, 1)
+        self.sun_half_a = writable_texture(width: hw, height: hh)
+        self.sun_half_b = writable_texture(width: hw, height: hh)
+        self.sun_half_also = writable_texture(width: hw, height: hh)
+        self.sun_half_vis = writable_texture(width: hw, height: hh)
+        let carry_h = clamp((width * height / 64 + PACK_W - 1) / PACK_W, 8, 32)
+        self.edge_pixels = buffer(PACK_W * carry_h)
+        self.carry_out = buffer(PACK_W * carry_h)
+        self.coarse_a = texture(width: cw, height: ch)
+        self.coarse_b = texture(width: cw, height: ch)
+        self.tile_eye_live = buffer(n_tiles * 4)
+        self.tile_eye_end = buffer(n_tiles)
+        self.tile_sun_live = buffer(n_tiles * 4)
+        self.tile_lights = buffer(n_tiles)
         self.last_place = texture(width: width, height: height)
         self.last_sun = texture(width: width, height: height)
         self.last_valid = false
@@ -1763,27 +3014,26 @@ impl MarchSight {
         self.height = height
     }
 
-    /// After the first round of the eye's rays (`eye`) or the sun's, into the first state: that
-    /// state copied into the second (the later rounds keep what they don't draw), the tiles still
-    /// marching listed, and their draws' arguments made (`slices` draws of `per` tiles).
-    fn listed_after(mut self, eye: bool, width: u32, height: u32, slices: u32, per: u32) {
+    /// Lists tiles still `MARCHING` in `src` (`eye` -> `state_a`, else `sun_a`/`sun_b`) and builds
+    /// `slices` indirect compute dispatch arguments (`per` tiles each) with zero texture copies.
+    fn listed_tiles(mut self, src_eye: bool, src_a: bool, width: u32, height: u32, slices: u32, per: u32) {
         let cw = (width + TILE - 1) / TILE
         let ch = (height + TILE - 1) / TILE
         if self.tiles.capacity() < cw * ch {
             self.tiles = append_buffer(cw * ch)
         }
-        if self.tile_args.len() < slices {
-            self.tile_args = buffer(slices)
+        if self.tile_dispatch.len() < slices {
+            self.tile_dispatch = buffer(slices)
         }
         self.tiles.clear()
-        if eye {
-            copy_texture(from: self.state_a.level(0), to: self.state_b.level_mut(0))
+        if src_eye {
             dispatch(tiles_listed.bind(state: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
-        } else {
-            copy_texture(from: self.sun_a.level(0), to: self.sun_b.level_mut(0))
+        } else if src_a {
             dispatch(tiles_listed.bind(state: self.sun_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+        } else {
+            dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
         }
-        dispatch(tile_draws.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_args), over: slices)
+        dispatch(tile_dispatches.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_dispatch), over: slices)
     }
 
     /// Draws `by` times smaller than the screen each way, its rays moved through their pixels a
@@ -1836,6 +3086,13 @@ impl MarchSight {
         self.has_motion = has
     }
 
+    /// Sets the stored world's conservative axis-aligned bounding box (`lo, hi`) so `moving_finish`
+    /// can classify optically opaque deep dielectric bulk without inlining `Baked::distance`.
+    pub fn set_occ_box(mut self, lo: vec3, hi: vec3) {
+        self.occ_lo = lo
+        self.occ_hi = hi
+    }
+
 
     /// Draws only some of a frame's stages from now on: 1 the eye's rays and where they met
     /// matter (`drawn.place`), 2 the sun's rays from those places, 4 the light and what
@@ -1884,13 +3141,13 @@ impl MarchSight {
         self.beside_met = met
     }
 
-    /// The probes the light reads: another marcher's where it lent them, else its own.
-    fn probed(self) -> ProbeField {
+    /// The radiance cache the light reads: another marcher's where it lent it, else its own.
+    fn probed(self) -> RadianceField {
         let f = match self.lent {
             Some(f) => f,
-            None => self.probes.field(),
+            None => self.radiance.field(),
         }
-        if self.unprobed { ProbeField { on: 0, ..f } } else { f }
+        if self.unprobed { RadianceField { on: 0, ..f } } else { f }
     }
 
     /// Says whether the light leaves out its probes (`on`): the sky's light as if nothing were in
@@ -1899,12 +3156,21 @@ impl MarchSight {
         self.unprobed = on
     }
 
+    pub fn is_unprobed(self) -> bool {
+        self.unprobed
+    }
+
+    /// Marks whether `self.caustics.out` holds active caustic irradiance and contact dampness for this frame.
+    pub fn set_caustics(mut self, on: bool) {
+        self.has_caustics = on
+    }
+
     /// Keeps the sun's rays as the draw before left them aside (another way's, the store's), and
     /// says whether the light takes the less of theirs and the next draw's (`on`).
     pub fn sun_aside(mut self, on: bool) {
         if on {
             if self.sun_also.width() != self.sun_a.width() || self.sun_also.height() != self.sun_a.height() {
-                self.sun_also = texture(width: self.sun_a.width(), height: self.sun_a.height())
+                self.sun_also = writable_texture(width: self.sun_a.width(), height: self.sun_a.height())
             }
             if self.sun_last_a {
                 copy_texture(from: self.sun_a.level(0), to: self.sun_also.level_mut(0))
@@ -1913,6 +3179,165 @@ impl MarchSight {
             }
         }
         self.two_suns = on
+    }
+
+    /// Marks whether lighting reads both `sun_b` (store) and `sun_also` (moving).
+    pub fn sun_set_two(mut self, on: bool) {
+        self.two_suns = on
+        self.sun_last_a = false
+    }
+
+    /// Dispatches one guard-safe sliced indirect `sun_carry_cs` + `sun_carry_scatter_buf` pass
+    /// over `self.edge_pixels` (`self.edge_count`) into `tex` (`stride`, `ox`, `oy`).
+    fn sun_carry_sliced<M: Field<Substance>>(
+        mut self,
+        w: Asked<M>,
+        v: View,
+        star: Sun,
+        t_tan: f32,
+        stride: u32,
+        ox: u32,
+        oy: u32,
+        half: bool,
+    ) {
+        let max_carry = self.carry_out.len()
+        let max_groups = max((max_carry + 63) / 64, 1)
+        let step = kernel_work(far_probed.bind(w: w, out: mut self.probe))
+        let steps = min(round_steps(step), 32)
+        let per_group = 64.0 * f64(steps) * (f64(max(step, 1)) * 1.2 + 24.0)
+        let safe_groups = u32(clamp(floor((BAND_MS / 50.0) * f64(limits().step_work) * 1000.0 / max(per_group, 1.0)), 1.0, f64(max_groups)))
+        let chunk = safe_groups * 64
+        let slices = max((max_carry + chunk - 1) / chunk, 1)
+        if self.pack_scatter.len() < slices {
+            self.pack_scatter = buffer(slices)
+        }
+        dispatch(
+            sun_pack_slices.bind(count: self.edge_count.items(), max_edges: max_carry, chunk: chunk, slices: slices, scatter_args: mut self.pack_scatter),
+            over: slices,
+        )
+        for s in 0..slices {
+            let first = s * chunk
+            if half {
+                if steps == 32 {
+                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_half_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 32, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
+                } else if steps == 16 {
+                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_half_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 16, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
+                } else {
+                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_half_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 8, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
+                }
+                dispatch(sun_carry_scatter_buf.bind(carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, carry_out: self.carry_out.items(), out_tex: mut self.sun_half_b), groups: self.pack_scatter.at(s), most: safe_groups)
+            } else {
+                if steps == 32 {
+                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 32, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
+                } else if steps == 16 {
+                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 16, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
+                } else {
+                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 8, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
+                }
+                dispatch(sun_carry_scatter_buf.bind(carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, carry_out: self.carry_out.items(), out_tex: mut self.sun_b), groups: self.pack_scatter.at(s), most: safe_groups)
+            }
+        }
+    }
+
+    /// Carries the few full-res store sun rays in `sun_b` that exceeded `sun_through`'s step cap
+    /// via guard-safe sliced compacted indirect compute passes + scatter back to `sun_b`.
+    pub fn sun_carry_store<W: World>(mut self, world: W, v: View, star: Sun) {
+        let width = self.width
+        let height = self.height
+        let cw = (width + TILE - 1) / TILE
+        let ch = (height + TILE - 1) / TILE
+        let max_carry = self.carry_out.len()
+        let m = matter(world.field())
+        let w = Asked { m: m, held: m.held, over: OVER }
+        let t_tan = tan(star.size)
+        label("march_sun")
+        write(mut self.edge_count, 0, [0])
+        dispatch(sun_edge_compact.bind(state: self.sun_b, width: width, height: height, max_edges: max_carry, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels), groups: (cw, ch, 1))
+        self.sun_carry_sliced(w, v, star, t_tan, stride: 1, ox: 0, oy: 0, half: false)
+        self.sun_last_a = false
+    }
+
+    /// Bayer-jittered half-res moving sun march + compact L2-resident `sun_half_vis` combination
+    /// (`(vis, depth, oct_n.xy)`), eliminating full-res edge compaction and refinement passes.
+    pub fn sun_half_both<W: World, M: World>(mut self, stored: W, moving: M, v: View, star: Sun, ox: u32, oy: u32) {
+        let full_w = self.width
+        let full_h = self.height
+        let hw = self.sun_half_b.width()
+        let hh = self.sun_half_b.height()
+        let hcw = (hw + TILE - 1) / TILE
+        let hch = (hh + TILE - 1) / TILE
+        let max_carry = self.carry_out.len()
+        let ms = matter(stored.field())
+        let ws = Asked { m: ms, held: ms.held, over: OVER }
+        let mm = matter(moving.field())
+        let wm = Asked { m: mm, held: mm.held, over: OVER }
+        let step = kernel_work(far_probed.bind(w: wm, out: mut self.probe))
+        let steps = round_steps(step)
+        let b = bands(hw, hh, steps, step)
+        let t_tan = tan(star.size)
+        self.sun_ox = ox
+        self.sun_oy = oy
+        label("march_sun")
+        // 1. Finish any rare half-res store rays that exceeded `SUN_STEPS`.
+        write(mut self.edge_count, 0, [0])
+        dispatch(sun_edge_compact.bind(state: self.sun_half_b, width: hw, height: hh, max_edges: max_carry, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels), groups: (hcw, hch, 1))
+        self.sun_carry_sliced(ws, v, star, t_tan, stride: 2, ox: ox, oy: oy, half: true)
+        // 2. Half-res moving-world sun march (reads `sun_half_b` directly to skip store shadows).
+        var now: Vec<Thing> = Vec::new()
+        moving.things(mut now)
+        var bs: Vec<vec4> = Vec::new()
+        let sun_within_ok = now.len() <= SPHERES_MOST / 2
+        if sun_within_ok {
+            for i in 0..now.len() {
+                bs.push(vec4(now[i].bound.lo, 0.0))
+                bs.push(vec4(now[i].bound.hi, 0.0))
+            }
+            if bs.len() > 0 {
+                write(mut self.spheres, 0, bs)
+            }
+        }
+        let sun_n = bs.len()
+        let sun_again: u32 = if sun_within_ok { 4 } else { 0 }
+        let use_live = sun_again == 4
+        if use_live {
+            dispatch(
+                tile_sun_prune.bind(w: wm, v: v, place: self.drawn.place, store_sun: self.sun_half_b, way: star.way, tan: t_tan, most: 1.0e9, width: hw, height: hh, full_w: full_w, full_h: full_h, stride: 2, ox: ox, oy: oy, cw: hcw, tile_live: mut self.tile_sun_live),
+                groups: (hcw, hch, 1),
+            )
+        }
+        let pass = begin_pass(mut self.sun_half_also, keep: false)
+        banded_sun(pass, wm, v, self.drawn.place, self.sun_half_a, self.last_place, self.sun_half_b, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), hcw, 2, ox, oy, 0, star.way, t_tan, 1.0e9, steps, use_live, b, hw, hh)
+        pass.end()
+        let sun_rounds = rounds(SUN_STEPS, steps)
+        let rem = if sun_rounds > 1 { sun_rounds - 1 } else { 0 }
+        let cont = min(rem + (rem % 2), 2)
+        if cont > 0 {
+            let slices = max(b, 1)
+            let per = (hcw * hch + slices - 1) / slices
+            if self.tiles.capacity() < hcw * hch {
+                self.tiles = append_buffer(hcw * hch)
+            }
+            if self.tile_dispatch.len() < slices {
+                self.tile_dispatch = buffer(slices)
+            }
+            self.tiles.clear()
+            dispatch(tiles_listed.bind(state: self.sun_half_also, width: hw, height: hh, tiles: mut self.tiles), groups: (hcw, hch, 1))
+            dispatch(tile_dispatches.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_dispatch), over: slices)
+            for r in 0..cont {
+                if r % 2 == 0 {
+                    dispatched_sun(wm, v, self.drawn.place, self.sun_half_also, self.sun_half_b, sun_again, 1, 2, ox, oy, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_half_a)
+                } else {
+                    dispatched_sun(wm, v, self.drawn.place, self.sun_half_a, self.sun_half_b, sun_again, 1, 2, ox, oy, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_half_also)
+                }
+            }
+        }
+        // 3. Combine static + moving half-res sun shadows into compact 2.1 MiB `sun_half_vis`
+        // for depth+normal joint-bilateral upsampling directly inside `lit`.
+        dispatch(
+            sun_combine_half_cs.bind(half_store: self.sun_half_b, half_mov: self.sun_half_also, place: self.drawn.place, way: star.way, hw: hw, hh: hh, full_w: full_w, full_h: full_h, ox: ox, oy: oy, out_vis: mut self.sun_half_vis),
+            over: (hw, hh),
+        )
+        self.sun_last_a = false
     }
 
     /// Says whether the next draws' rays toward the sun are marched within the world's things'
@@ -1967,6 +3392,51 @@ impl MarchSight {
     /// background geometry and materials to `refract_glass`.
     pub fn draw_in_shadowed<W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
         mut self,
+        world: W,
+        occ: O,
+        medium: D,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+    ) {
+        self.draw_in_shadowed_live(NoLive {}, world, occ, medium, sky, look, eye, width, height)
+    }
+
+    /// As `draw`, with compile-time tile-frustum live-child pruning enabled for moving worlds drawn
+    /// beside a store (`Sight::draw_beside` eye stage).
+    pub fn draw_beside_eye<W: World, S: Sky, L: Look>(
+        mut self,
+        world: W,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+    ) {
+        self.draw_in_shadowed_live(UseLive {}, world, NoOccluder {}, NoMedium {}, sky, look, eye, width, height)
+    }
+
+    /// As `draw_in_shadowed`, with compile-time tile-frustum live-child pruning enabled for moving
+    /// worlds drawn beside a store (`Sight::draw_beside` light + refraction stage).
+    pub fn draw_beside_lit<W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
+        mut self,
+        world: W,
+        occ: O,
+        medium: D,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+    ) {
+        self.draw_in_shadowed_live(UseLive {}, world, occ, medium, sky, look, eye, width, height)
+    }
+
+    fn draw_in_shadowed_live<LM: LiveMode, W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
+        mut self,
+        _lm: LM,
         world: W,
         occ: O,
         medium: D,
@@ -2036,18 +3506,29 @@ impl MarchSight {
         // The coarse round (step 4): a ray a tile, its cone proven clear as far as it goes.
         let cw = (width + TILE - 1) / TILE
         let ch = (height + TILE - 1) / TILE
-        if eye_stage && !self.over_met {
+        let marching = eye_stage && !self.over_met
+        let use_eye_live = LM::ON && self.beside_met
+        if LM::ON && marching && self.beside_met {
+            label("march_prune")
+            dispatch(
+                tile_eye_prune.bind(w: w, v: v, place: self.drawn.place, width: width, height: height, cw: cw, tile_live: mut self.tile_eye_live, tile_end: mut self.tile_eye_end),
+                groups: (cw, ch, 1),
+            )
+        }
+        if marching {
             label("march_coarse")
             let cb = bands(cw, ch, steps, step)
             var c_into_a = true
-            for r in 0..rounds(EYE_STEPS, steps) {
+            let coarse_steps = steps
+            let coarse_rounds = if self.beside_met && steps >= 64 { 1 } else { min(rounds(EYE_STEPS, steps), 2) }
+            for r in 0..coarse_rounds {
                 if c_into_a {
                     let pass = begin_pass(mut self.coarse_a, keep: false)
-                    banded_coarse(pass, w, v, self.coarse_b, r, steps, cb, cw, ch)
+                    banded_coarse(pass, w, v, self.coarse_b, self.tile_eye_live.items(), self.tile_eye_end.items(), cw, r, coarse_steps, use_eye_live, cb, cw, ch)
                     pass.end()
                 } else {
                     let pass = begin_pass(mut self.coarse_b, keep: false)
-                    banded_coarse(pass, w, v, self.coarse_a, r, steps, cb, cw, ch)
+                    banded_coarse(pass, w, v, self.coarse_a, self.tile_eye_live.items(), self.tile_eye_end.items(), cw, r, coarse_steps, use_eye_live, cb, cw, ch)
                     pass.end()
                 }
                 c_into_a = !c_into_a
@@ -2059,33 +3540,31 @@ impl MarchSight {
         }
         label("march_eye")
         let eye_rounds = rounds(EYE_STEPS, steps)
-        var into_a = true
-        // Step 5: the rounds after the first draw only the tiles still marching after it.
-        let slices = b
+        // Step 5: active-tile compute continuation over an even number of rounds (`state_a -> state_b -> state_a`),
+        // eliminating full-screen `keep: true` render-pass bandwidth and texture copies.
+        let slices = max(b, 1)
         let per = (cw * ch + slices - 1) / slices
-        // (Where the boxes drew every surface, `over`: what they drew is each pixel's place, and
-        // no ray of the eye's is marched.)
-        let marching = eye_stage && !self.over_met
         if marching {
             let pass = begin_pass(mut self.state_a, keep: false)
-            banded_eye(pass, w, v, self.state_b, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, 0, steps, b, width, height)
+            banded_eye(pass, w, v, self.state_b, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, self.tile_eye_live.items(), cw, 0, steps, use_eye_live, b, width, height)
             pass.end()
-            self.listed_after(eye: true, width: width, height: height, slices: slices, per: per)
-            for r in 1..eye_rounds {
-                if r % 2 == 1 {
-                    let pass = begin_pass(mut self.state_b, keep: true)
-                    listed_eye(pass, w, v, self.state_a, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, self.tiles.items(), self.tile_args, slices, r, steps)
-                    pass.end()
-                } else {
-                    let pass = begin_pass(mut self.state_a, keep: true)
-                    listed_eye(pass, w, v, self.state_b, self.coarse_a, self.drawn.place, again, self.spheres.items(), n_spheres, self.tiles.items(), self.tile_args, slices, r, steps)
-                    pass.end()
+            let rem = if eye_rounds > 1 { eye_rounds - 1 } else { 0 }
+            let cont_raw = rem + (rem % 2)
+            let cont = if self.beside_met { if steps >= 256 { 0 } else { min(cont_raw, 2) } } else { cont_raw }
+            if cont > 0 {
+                let cont_steps = if self.beside_met { min(steps, 16) } else { steps }
+                let cont_slices = max(bands(width, height, cont_steps, step), 1)
+                let cont_per = (cw * ch + cont_slices - 1) / cont_slices
+                self.listed_tiles(src_eye: true, src_a: true, width: width, height: height, slices: cont_slices, per: cont_per)
+                for r in 0..cont {
+                    if r % 2 == 0 {
+                        dispatched_eye(w, v, self.state_a, self.drawn.place, again, self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_b)
+                    } else {
+                        dispatched_eye(w, v, self.state_b, self.drawn.place, again, self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_a)
+                    }
                 }
             }
-            into_a = eye_rounds % 2 == 0
-        }
-        if marching {
-            self.eye_last_a = !into_a
+            self.eye_last_a = true
         }
         let eye_last_a = self.eye_last_a
         // (The surfaces and what follows them, by stage: `only`. Their lines stand as they stood.)
@@ -2094,19 +3573,31 @@ impl MarchSight {
         label("march_surface")
         let sb = bands_of(width, height, self.surface_work)
         if self.beside_met {
+            if self.tiles.capacity() < cw * ch {
+                self.tiles = append_buffer(cw * ch)
+            }
+            self.tiles.clear()
+            if eye_last_a {
+                dispatch(moving_tiles_listed.bind(eye: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            } else {
+                dispatch(moving_tiles_listed.bind(eye: self.state_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            }
+            dispatch(refract_draw_args.bind(count: self.tiles.count(), args: mut self.refract_draw), over: 1)
+            let inv_size = vec2(1.0 / f32(width), 1.0 / f32(height))
             let sp = begin_pass2(mut self.drawn.place, mut self.which, keep: true)
             if eye_last_a {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced_beside.bind(w: w, v: v, eye: self.state_a), vertices: 3)
-                }
+                draw(sp, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), surfaced_beside.bind(w: w, v: v, eye: self.state_a, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
             } else {
-                for k in 0..band_count(sb, height) {
-                    band(sp, k, sb, width, height)
-                    draw(sp, cover, surfaced_beside.bind(w: w, v: v, eye: self.state_b), vertices: 3)
-                }
+                draw(sp, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), surfaced_beside.bind(w: w, v: v, eye: self.state_b, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
             }
             sp.end()
+            let fp_pass = begin_pass4(mut self.stuff_a, mut self.stuff_b, mut self.stuff_c, mut self.shade_n, keep: true)
+            if eye_last_a {
+                draw(fp_pass, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), moving_finish.bind(w: w, v: v, eye: self.state_a, place: self.drawn.place, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
+            } else {
+                draw(fp_pass, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), moving_finish.bind(w: w, v: v, eye: self.state_b, place: self.drawn.place, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
+            }
+            fp_pass.end()
         } else {
             let sp = begin_pass(mut self.drawn.place, keep: false)
             if eye_last_a {
@@ -2147,70 +3638,59 @@ impl MarchSight {
         let sun_again: u32 = if self.sun_on { 3 } else if sun_within_ok { 4 } else if again == 1 && self.last_sun_way == star.way { 1 } else { 0 }
         self.last_sun_way = star.way
         let sun_rounds = rounds(SUN_STEPS, steps)
-        var sun_into_a = true
+        let use_sun_live = LM::ON && sun_again == 4 && self.two_suns
         if self.sun_on && !self.sun_last_a {
             // `sun_given()` wrote `self.sun_b`, marking only carried rays as `MARCHING` (0):
-            // skip the full-screen `banded_sun` pass and run only tiles with carried rays.
-            let cw = (width + TILE - 1) / TILE
-            let ch = (height + TILE - 1) / TILE
-            if self.tiles.capacity() < cw * ch {
-                self.tiles = append_buffer(cw * ch)
-            }
-            if self.tile_args.len() < slices {
-                self.tile_args = buffer(slices)
-            }
-            let carry_rounds = rounds(SUN_STEPS - 96, steps)
-            self.tiles.clear()
-            copy_texture(from: self.sun_b.level(0), to: self.sun_a.level_mut(0))
-            dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
-            dispatch(tile_draws.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_args), over: slices)
-            for r in 0..carry_rounds {
-                if r == 2 || r == 6 {
-                    // Sync ping-pong buffers and compact active tiles so finished tiles are skipped.
-                    self.tiles.clear()
-                    copy_texture(from: self.sun_b.level(0), to: self.sun_a.level_mut(0))
-                    dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
-                    dispatch(tile_draws.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_args), over: slices)
-                }
-                if r % 2 == 0 {
-                    let pass = begin_pass(mut self.sun_a, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r + 1, steps)
-                    pass.end()
-                } else {
-                    let pass = begin_pass(mut self.sun_b, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r + 1, steps)
-                    pass.end()
+            // run an even number of active-tile compute rounds (`sun_b -> sun_a -> sun_b`), with
+            // zero full-screen copies or render passes (0.001 ms when 0 tiles are carried).
+            let carry_rem = min(rounds(SUN_STEPS - 128, steps), 4)
+            let carry_even = carry_rem + (carry_rem % 2)
+            let carry_slices: u32 = 1
+            let carry_per = cw * ch
+            if carry_even > 0 {
+                self.listed_tiles(src_eye: false, src_a: false, width: width, height: height, slices: carry_slices, per: carry_per)
+                for r in 0..carry_even {
+                    if r % 2 == 0 {
+                        dispatched_sun(w, v, self.drawn.place, self.sun_b, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, carry_slices, carry_per, width, height, cw, star.way, tan, self.sun_to, steps, false, mut self.sun_a)
+                    } else {
+                        dispatched_sun(w, v, self.drawn.place, self.sun_a, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, carry_slices, carry_per, width, height, cw, star.way, tan, self.sun_to, steps, false, mut self.sun_b)
+                    }
                 }
             }
-            sun_into_a = carry_rounds % 2 == 0
+            self.sun_last_a = false
         } else {
+            if LM::ON && use_sun_live {
+                dispatch(
+                    tile_sun_prune.bind(w: w, v: v, place: self.drawn.place, store_sun: self.sun_also, way: star.way, tan: tan, most: self.sun_to, width: width, height: height, full_w: width, full_h: height, stride: 1, ox: 0, oy: 0, cw: cw, tile_live: mut self.tile_sun_live),
+                    groups: (cw, ch, 1),
+                )
+            }
             if self.sun_on && self.sun_last_a {
                 // (Carried on from the first of the sun's two states: into the second, where the
                 // first round reads it.)
                 copy_texture(from: self.sun_a.level(0), to: self.sun_b.level_mut(0))
             }
             let pass = begin_pass(mut self.sun_a, keep: false)
-            if sun_again == 4 && self.two_suns {
-                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.sun_also, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, 0, steps, b, width, height)
+            if use_sun_live {
+                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.sun_also, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), cw, 1, 0, 0, 0, star.way, tan, self.sun_to, steps, true, b, width, height)
             } else {
-                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, 0, steps, b, width, height)
+                banded_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), cw, 1, 0, 0, 0, star.way, tan, self.sun_to, steps, false, b, width, height)
             }
             pass.end()
-            self.listed_after(eye: false, width: width, height: height, slices: slices, per: per)
-            for r in 1..sun_rounds {
-                if r % 2 == 1 {
-                    let pass = begin_pass(mut self.sun_b, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_a, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps)
-                    pass.end()
-                } else {
-                    let pass = begin_pass(mut self.sun_a, keep: true)
-                    listed_sun(pass, w, v, self.drawn.place, self.sun_b, self.last_place, self.last_sun, sun_again, self.spheres.items(), sun_n, star.way, tan, self.sun_to, self.tiles.items(), self.tile_args, slices, r, steps)
-                    pass.end()
+            let rem = if sun_rounds > 1 { sun_rounds - 1 } else { 0 }
+            let cont = min(rem + (rem % 2), 6)
+            if cont > 0 {
+                self.listed_tiles(src_eye: false, src_a: true, width: width, height: height, slices: slices, per: per)
+                for r in 0..cont {
+                    if r % 2 == 0 {
+                        dispatched_sun(w, v, self.drawn.place, self.sun_a, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, star.way, tan, self.sun_to, steps, use_sun_live, mut self.sun_b)
+                    } else {
+                        dispatched_sun(w, v, self.drawn.place, self.sun_b, self.sun_also, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, star.way, tan, self.sun_to, steps, use_sun_live, mut self.sun_a)
+                    }
                 }
             }
-            sun_into_a = sun_rounds % 2 == 0
+            self.sun_last_a = true
         }
-        self.sun_last_a = !sun_into_a
         }
         let sun_last_a = self.sun_last_a
         if light_stage {
@@ -2226,13 +3706,8 @@ impl MarchSight {
         }
         // The light.
         label("march_light")
-        // (A medium's steps, each its sample and its ray's toward the sun, are a pixel's work too.
-        // Where another way already wrote each pixel's substance and there is no second field,
-        // `lit` never runs the field's `made_of` or `within`; otherwise it runs `made_of` plus up
-        // to three `within` evaluations to pull hits onto the zero level set.)
-        let lw = if self.stuff_given && !self.two_suns { 4 * 400 } else { 2 * self.light_work + 6 * self.step_work }
-        let mw = if D::ACTIVE { MEDIUM_STEPS * (MEDIUM_SUN_STEPS + 1) * std::derive::work(|p: vec3| medium.sample_at(p).density) } else { 0 }
-        let lb = bands_of(width, height, lw + mw)
+        let lw = if self.stuff_given { 4 * 400 } else { 2 * self.light_work + 6 * self.step_work }
+        let lb = bands_of(width, height, lw)
         borrow c = self.sky
         let ms = if D::ACTIVE { med_sun_frame(medium.bound(), star.way) } else { MedSun { bound: vec4(0.0, 0.0, 0.0, 1.0), axis_a: vec4(1.0, 0.0, 0.0, 0.5), axis_c: vec4(0.0, 0.0, 1.0, 0.0) } }
         if D::ACTIVE {
@@ -2241,27 +3716,49 @@ impl MarchSight {
                 self.med_sun = writable_texture(width: MED_SUN_SIZE, height: MED_SUN_SIZE)
             }
             dispatch(med_sun_cast.bind(occ: occ, ms: ms, sun_way: star.way, out: mut self.med_sun), over: (MED_SUN_SIZE, MED_SUN_SIZE))
+            let mw_w = (width + 1) / 2
+            let mw_h = (height + 1) / 2
+            if self.med_tex.width() != mw_w || self.med_tex.height() != mw_h {
+                self.med_tex = texture(width: mw_w, height: mw_h)
+                self.med_depth = texture(width: mw_w, height: mw_h)
+            }
+            let mw = MEDIUM_STEPS * (MEDIUM_SUN_STEPS + 1) * std::derive::work(|p: vec3| medium.sample_at(p).density)
+            let mb = bands_of(mw_w, mw_h, mw)
+            label("march_medium")
+            let mp = begin_pass2(mut self.med_tex, mut self.med_depth, keep: false)
+            for k in 0..band_count(mb, mw_h) {
+                band(mp, k, mb, mw_w, mw_h)
+                draw(mp, cover, med_pass_fs.bind(medium: medium, med_sun: self.med_sun, ms: ms, v: v, place: self.drawn.place, star: star, lights: self.lights.lights.items(), lights_n: self.lights.count, light_depth: self.lights.depth, around: self.around.items(), full_w: width, full_h: height), vertices: 3)
+            }
+            mp.end()
         }
         let pf = self.probed()
         let do_reflect = pf.on != 0
         if do_reflect {
-            self.reflect.trace_ao(v, self.drawn.place, width, height)
+            self.reflect.trace_ao(occ, v, self.drawn.place, width, height)
         }
         label("march_light")
+        if self.lights.count > 2 {
+            dispatch(
+                tile_light_prune.bind(v: v, place: self.drawn.place, lights: self.lights.lights.items(), lights_n: self.lights.count, width: width, height: height, cw: cw, tile_lights: mut self.tile_lights),
+                groups: (cw, ch, 1),
+            )
+        }
         let do_bump = if self.stuff_given && !self.two_suns {
             self.bumped
         } else {
             self.bumped || world.field().field_facts().may_bump
         }
+        let has_caustics_u: u32 = if self.has_caustics && pf.on != 0 { 1 } else { 0 }
         let lp = begin_pass(mut self.hdr, keep: false)
         if sun_last_a {
-            draw_lit_pass(lp, w, medium, self.med_sun, ms, v, self.drawn.place, self.sun_a, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, self.sun_also, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.around.items(), pf, self.reflect.raw_ao, self.stuff_given, self.two_suns, do_bump, lb, width, height)
+            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, pf, self.reflect.raw_ao, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
         } else {
-            draw_lit_pass(lp, w, medium, self.med_sun, ms, v, self.drawn.place, self.sun_b, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, self.sun_also, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, self.around.items(), pf, self.reflect.raw_ao, self.stuff_given, self.two_suns, do_bump, lb, width, height)
+            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, pf, self.reflect.raw_ao, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
         }
         lp.end()
         if do_reflect {
-            self.reflect.apply(world.field(), v, self.hdr, self.drawn.place, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, self.stuff_given, self.two_suns, c.spec0, c.spec1, c.spec2, c.diff, c.s, pf)
+            self.reflect.apply(world.field(), occ, v, self.hdr, self.drawn.place, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, star, self.lights.lights.items(), self.lights.count, self.stuff_given, self.two_suns, c.spec0, c.spec1, c.spec2, c.diff, c.s, pf)
         }
         let do_refract = if self.stuff_given && !self.two_suns {
             self.transmissive
@@ -2272,14 +3769,27 @@ impl MarchSight {
             if self.hdr_b.width() != width || self.hdr_b.height() != height {
                 self.hdr_b = texture(width: width, height: height)
             }
-            label("march_refract")
-            let rp = begin_pass(mut self.hdr_b, keep: false)
-            if do_reflect {
-                draw_refract_pass(rp, w, occ, medium, self.med_sun, ms, v, self.reflect.out, self.drawn.place, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.which, self.lights.lights.items(), self.lights.count, self.lights.depth, self.around.items(), pf, self.stuff_given, self.two_suns)
-            } else {
-                draw_refract_pass(rp, w, occ, medium, self.med_sun, ms, v, self.hdr, self.drawn.place, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.which, self.lights.lights.items(), self.lights.count, self.lights.depth, self.around.items(), pf, self.stuff_given, self.two_suns)
+            if self.tiles.capacity() < cw * ch {
+                self.tiles = append_buffer(cw * ch)
             }
-            rp.end()
+            label("march_refract")
+            self.tiles.clear()
+            let inv_size = vec2(1.0 / f32(width), 1.0 / f32(height))
+            if do_reflect {
+                copy_texture(from: self.reflect.out.level(0), to: self.hdr_b.level_mut(0))
+                dispatch(refract_tiles_listed.bind(hdr_in: self.reflect.out, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                dispatch(refract_draw_args.bind(count: self.tiles.count(), args: mut self.refract_draw), over: 1)
+                let rp = begin_pass(mut self.hdr_b, keep: true)
+                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.reflect.out, self.drawn.place, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
+                rp.end()
+            } else {
+                copy_texture(from: self.hdr.level(0), to: self.hdr_b.level_mut(0))
+                dispatch(refract_tiles_listed.bind(hdr_in: self.hdr, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                dispatch(refract_draw_args.bind(count: self.tiles.count(), args: mut self.refract_draw), over: 1)
+                let rp = begin_pass(mut self.hdr_b, keep: true)
+                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr, self.drawn.place, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
+                rp.end()
+            }
         }
         if self.scale > 1 {
             if do_refract {
@@ -2394,26 +3904,43 @@ fn banded_eye<M: Field<Substance>>(
     again: u32,
     spheres: GpuSpan<vec4>,
     n_spheres: u32,
+    tile_live: GpuSpan<u32>,
+    cw: u32,
     round: u32,
     steps: u32,
+    use_live: bool,
     b: u32,
     width: u32,
     height: u32,
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
-        if steps == 256 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256), vertices: 3)
+        if use_live {
+            if steps == 256 {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 256, use_live: true), vertices: 3)
+            } else if steps == 128 {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 128, use_live: true), vertices: 3)
+            } else if steps == 64 {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 64, use_live: true), vertices: 3)
+            } else if steps == 32 {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 32, use_live: true), vertices: 3)
+            } else if steps == 16 {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 16, use_live: true), vertices: 3)
+            } else {
+                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 8, use_live: true), vertices: 3)
+            }
+        } else if steps == 256 {
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 256, use_live: false), vertices: 3)
         } else if steps == 128 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128), vertices: 3)
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 128, use_live: false), vertices: 3)
         } else if steps == 64 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64), vertices: 3)
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 64, use_live: false), vertices: 3)
         } else if steps == 32 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32), vertices: 3)
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 32, use_live: false), vertices: 3)
         } else if steps == 16 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16), vertices: 3)
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 16, use_live: false), vertices: 3)
         } else {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8), vertices: 3)
+            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 8, use_live: false), vertices: 3)
         }
     }
 }
@@ -2424,26 +3951,44 @@ fn banded_coarse<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
+    tile_live: GpuSpan<u32>,
+    tile_end: GpuSpan<u32>,
+    cw: u32,
     round: u32,
     steps: u32,
+    use_live: bool,
     b: u32,
     width: u32,
     height: u32,
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
-        if steps == 256 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 256), vertices: 3)
+        if use_live {
+            if steps == 256 {
+                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 256, use_live: true), vertices: 3)
+            } else if steps == 128 {
+                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 128, use_live: true), vertices: 3)
+            } else if steps == 64 {
+                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 64, use_live: true), vertices: 3)
+            } else if steps == 32 {
+                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 32, use_live: true), vertices: 3)
+            } else if steps == 16 {
+                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 16, use_live: true), vertices: 3)
+            } else {
+                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 8, use_live: true), vertices: 3)
+            }
+        } else if steps == 256 {
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 256, use_live: false), vertices: 3)
         } else if steps == 128 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 128), vertices: 3)
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 128, use_live: false), vertices: 3)
         } else if steps == 64 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 64), vertices: 3)
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 64, use_live: false), vertices: 3)
         } else if steps == 32 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 32), vertices: 3)
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 32, use_live: false), vertices: 3)
         } else if steps == 16 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 16), vertices: 3)
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 16, use_live: false), vertices: 3)
         } else {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, begun: round, steps: 8), vertices: 3)
+            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 8, use_live: false), vertices: 3)
         }
     }
 }
@@ -2460,114 +4005,172 @@ fn banded_sun<M: Field<Substance>>(
     again: u32,
     spheres: GpuSpan<vec4>,
     n_spheres: u32,
+    tile_live: GpuSpan<u32>,
+    cw: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    round: u32,
     way: vec3,
     tan: f32,
     most: f32,
-    round: u32,
     steps: u32,
+    use_live: bool,
     b: u32,
     width: u32,
     height: u32,
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
-        if steps == 256 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256), vertices: 3)
+        if use_live {
+            if steps == 256 {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 256, use_live: true), vertices: 3)
+            } else if steps == 128 {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 128, use_live: true), vertices: 3)
+            } else if steps == 64 {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 64, use_live: true), vertices: 3)
+            } else if steps == 32 {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 32, use_live: true), vertices: 3)
+            } else if steps == 16 {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 16, use_live: true), vertices: 3)
+            } else {
+                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 8, use_live: true), vertices: 3)
+            }
+        } else if steps == 256 {
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 256, use_live: false), vertices: 3)
         } else if steps == 128 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128), vertices: 3)
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 128, use_live: false), vertices: 3)
         } else if steps == 64 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64), vertices: 3)
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 64, use_live: false), vertices: 3)
         } else if steps == 32 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32), vertices: 3)
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 32, use_live: false), vertices: 3)
         } else if steps == 16 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16), vertices: 3)
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 16, use_live: false), vertices: 3)
         } else {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8), vertices: 3)
+            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 8, use_live: false), vertices: 3)
         }
     }
 }
 
-/// A round of the eye's rays drawn over the listed tiles only (`tiles_listed`), in `slices` draws (`tile_draws`).
-fn listed_eye<M: Field<Substance>>(
-    pass: std::gpu::Pass<Rgba32Float>,
+/// Active-tile compute continuation for eye rays (`eye_tile_round`) over `slices` indirect dispatches.
+fn dispatched_eye<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     prev: Texture<Rgba32Float>,
-    coarse: Texture<Rgba32Float>,
     last: Texture<Rgba32Float>,
     again: u32,
-    spheres: GpuSpan<vec4>,
-    n_spheres: u32,
+    tile_live: GpuSpan<u32>,
     tiles: GpuSpan<u32>,
-    args: GpuBuffer<DrawArgs>,
+    args: GpuBuffer<DispatchArgs>,
     slices: u32,
-    round: u32,
+    per: u32,
+    width: u32,
+    height: u32,
+    cw: u32,
     steps: u32,
+    use_live: bool,
+    out: mut Texture<Rgba32Float>,
 ) {
-    let inv_size = vec2(1.0 / max(v.size.x, 1.0), 1.0 / max(v.size.y, 1.0))
     for k in 0..slices {
-        if steps == 256 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 256), indirect: args.at(k), cull: Cull::None)
+        let first_tile = k * per
+        if use_live {
+            if steps == 256 {
+                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 256, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 128 {
+                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 128, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 64 {
+                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 64, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 32 {
+                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 32, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 16 {
+                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 16, use_live: true, out: mut out), groups: args.at(k))
+            } else {
+                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 8, use_live: true, out: mut out), groups: args.at(k))
+            }
+        } else if steps == 256 {
+            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 256, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 128 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 128), indirect: args.at(k), cull: Cull::None)
+            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 128, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 64 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 64), indirect: args.at(k), cull: Cull::None)
+            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 64, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 32 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 32), indirect: args.at(k), cull: Cull::None)
+            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 32, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 16 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 16), indirect: args.at(k), cull: Cull::None)
+            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 16, use_live: false, out: mut out), groups: args.at(k))
         } else {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, steps: 8), indirect: args.at(k), cull: Cull::None)
+            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 8, use_live: false, out: mut out), groups: args.at(k))
         }
     }
 }
 
-/// A round of the sun's rays drawn over the listed tiles only (`tiles_listed`), in `slices` draws (`tile_draws`).
-fn listed_sun<M: Field<Substance>>(
-    pass: std::gpu::Pass<Rgba32Float>,
+/// Active-tile compute continuation for sun rays (`sun_tile_round`) over `slices` indirect dispatches.
+fn dispatched_sun<M: Field<Substance>>(
     w: Asked<M>,
     v: View,
     place: Texture<Rgba32Float>,
     prev: Texture<Rgba32Float>,
-    last_place: Texture<Rgba32Float>,
-    last_sun: Texture<Rgba32Float>,
+    store_sun: Texture<Rgba32Float>,
     again: u32,
+    begun: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    live_shift: u32,
     spheres: GpuSpan<vec4>,
     n_spheres: u32,
+    tile_live: GpuSpan<u32>,
+    tiles: GpuSpan<u32>,
+    args: GpuBuffer<DispatchArgs>,
+    slices: u32,
+    per: u32,
+    width: u32,
+    height: u32,
+    cw: u32,
     way: vec3,
     tan: f32,
     most: f32,
-    tiles: GpuSpan<u32>,
-    args: GpuBuffer<DrawArgs>,
-    slices: u32,
-    round: u32,
     steps: u32,
+    use_live: bool,
+    out: mut Texture<Rgba32Float>,
 ) {
-    let inv_size = vec2(1.0 / max(v.size.x, 1.0), 1.0 / max(v.size.y, 1.0))
     for k in 0..slices {
-        if steps == 256 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 256), indirect: args.at(k), cull: Cull::None)
+        let first_tile = k * per
+        if use_live {
+            if steps == 256 {
+                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 256, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 128 {
+                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 128, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 64 {
+                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 64, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 32 {
+                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 32, use_live: true, out: mut out), groups: args.at(k))
+            } else if steps == 16 {
+                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 16, use_live: true, out: mut out), groups: args.at(k))
+            } else {
+                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 8, use_live: true, out: mut out), groups: args.at(k))
+            }
+        } else if steps == 256 {
+            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 256, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 128 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 128), indirect: args.at(k), cull: Cull::None)
+            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 128, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 64 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 64), indirect: args.at(k), cull: Cull::None)
+            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 64, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 32 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 32), indirect: args.at(k), cull: Cull::None)
+            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 32, use_live: false, out: mut out), groups: args.at(k))
         } else if steps == 16 {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 16), indirect: args.at(k), cull: Cull::None)
+            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 16, use_live: false, out: mut out), groups: args.at(k))
         } else {
-            draw(pass, tile_quad.bind(tiles: tiles, inv_size: inv_size), sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, begun: round, way: way, tan: tan, most: most, steps: 8), indirect: args.at(k), cull: Cull::None)
+            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 8, use_live: false, out: mut out), groups: args.at(k))
         }
     }
 }
 
-/// Draws the banded lighting pass into `lp`, specializing `lit` on `(given, two, do_bump)`.
-fn draw_lit_pass<M: Field<Substance>, D: Medium>(
+/// Draws the banded lighting pass into `lp`, specializing `lit` on `(given, two, do_bump, has_med)`.
+fn draw_lit_pass<M: Field<Substance>>(
     lp: std::gpu::Pass<Rgba16Float>,
     w: Asked<M>,
-    medium: D,
-    med_sun: Texture<R32Float>,
-    ms: MedSun,
+    med_tex: Texture<Rgba16Float>,
+    med_depth: Texture<R32Float>,
     v: View,
     place: Texture<Rgba32Float>,
     sun: Texture<Rgba32Float>,
@@ -2582,51 +4185,76 @@ fn draw_lit_pass<M: Field<Substance>, D: Medium>(
     stuff_c: Texture<Rgba16Float>,
     shade_n: Texture<Rgba16Float>,
     which: Texture<R32Uint>,
-    also: Texture<Rgba32Float>,
+    sun_vis: Texture<Rgba16Float>,
+    sun_ox: u32,
+    sun_oy: u32,
     lights: GpuSpan<Light>,
     light_patches: GpuSpan<LightPatch>,
     lights_n: u32,
     light_depth: Texture3d<R32Float>,
-    around: GpuSpan<vec4>,
-    probes: ProbeField,
+    rc: RadianceField,
     raw_ao: Texture<Rgba16Float>,
+    caustic_tex: Texture<Rgba16Float>,
+    has_caustics: u32,
+    tile_live: GpuSpan<u32>,
+    tile_lights: GpuSpan<u32>,
+    cw: u32,
     given: bool,
     two: bool,
     do_bump: bool,
+    has_med: bool,
     lb: u32,
     width: u32,
     height: u32,
 ) {
     for k in 0..band_count(lb, height) {
         band(lp, k, lb, width, height)
-        if given {
-            if two {
-                if do_bump {
-                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: med_sun, ms: ms, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, also: also, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes, raw_ao: raw_ao, has_bump: true), vertices: 3)
+        if has_med {
+            if given {
+                if two {
+                    if do_bump {
+                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: true), vertices: 3)
+                    } else {
+                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: true), vertices: 3)
+                    }
+                } else if do_bump {
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
                 } else {
-                    draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: med_sun, ms: ms, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, also: also, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes, raw_ao: raw_ao, has_bump: false), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
                 }
             } else if do_bump {
-                draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: med_sun, ms: ms, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, also: also, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes, raw_ao: raw_ao, has_bump: true), vertices: 3)
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
             } else {
-                draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: med_sun, ms: ms, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, also: also, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes, raw_ao: raw_ao, has_bump: false), vertices: 3)
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
+            }
+        } else if given {
+            if two {
+                if do_bump {
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: true), vertices: 3)
+                } else {
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: true), vertices: 3)
+                }
+            } else if do_bump {
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
+            } else {
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
             }
         } else if do_bump {
-            draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: med_sun, ms: ms, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, also: also, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes, raw_ao: raw_ao, has_bump: true), vertices: 3)
+            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
         } else {
-            draw(lp, cover, lit.bind(w: w, medium: medium, med_sun: med_sun, ms: ms, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, also: also, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes, raw_ao: raw_ao, has_bump: false), vertices: 3)
+            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc: rc, raw_ao: raw_ao, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
         }
     }
 }
 
-/// Draws the transmissive refraction pass into `rp`, specializing `refract_glass` on `(given, two)`.
-fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
+/// Draws the active-tile transmissive refraction pass into `rp`, specializing `refract_glass` on
+/// `(given, two, has_med)` and touching ONLY tiles listed by `refract_tiles_listed`.
+fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
     rp: std::gpu::Pass<Rgba16Float>,
     w: Asked<M>,
     occ: O,
-    medium: D,
-    med_sun: Texture<R32Float>,
-    ms: MedSun,
+    med_tex: Texture<Rgba16Float>,
+    med_depth: Texture<R32Float>,
     v: View,
     hdr_in: Texture<Rgba16Float>,
     place: Texture<Rgba32Float>,
@@ -2640,21 +4268,41 @@ fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>, D: Medium>(
     stuff_b: Texture<Rgba16Float>,
     stuff_c: Texture<Rgba16Float>,
     which: Texture<R32Uint>,
-    lights: GpuSpan<Light>,
-    lights_n: u32,
-    light_depth: Texture3d<R32Float>,
-    around: GpuSpan<vec4>,
-    probes: ProbeField,
+    tile_live: GpuSpan<u32>,
+    tiles: GpuSpan<u32>,
+    inv_size: vec2,
+    args: GpuBuffer<DrawArgs>,
+    cw: u32,
     given: bool,
     two: bool,
+    store_trans: bool,
+    has_med: bool,
 ) {
-    if given {
-        if two {
-            draw(rp, cover, refract_glass.bind(w: w, occ: occ, medium: medium, med_sun: med_sun, ms: ms, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, lights: lights, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes), vertices: 3)
+    if has_med {
+        if given {
+            if two {
+                if store_trans {
+                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
+                } else {
+                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
+                }
+            } else {
+                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
+            }
         } else {
-            draw(rp, cover, refract_glass.bind(w: w, occ: occ, medium: medium, med_sun: med_sun, ms: ms, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: false, lights: lights, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes), vertices: 3)
+            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
+        }
+    } else if given {
+        if two {
+            if store_trans {
+                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
+            } else {
+                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
+            }
+        } else {
+            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
         }
     } else {
-        draw(rp, cover, refract_glass.bind(w: w, occ: occ, medium: medium, med_sun: med_sun, ms: ms, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: false, two: false, lights: lights, lights_n: lights_n, light_depth: light_depth, around: around, probes: probes), vertices: 3)
+        draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
     }
 }

@@ -270,8 +270,23 @@ impl Opcode {
 /// `CreateTexture`'s format word with this bit set: kernels write the texture's texels.
 pub const WRITABLE: u32 = 1 << 16;
 
+/// `CreateTexture`'s format word with this bit set: a render-pass-only transient attachment whose
+/// contents are never sampled, copied, or preserved outside a render pass (`MTLStorageMode::Memoryless`
+/// on Metal, `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT` + `LAZILY_ALLOCATED` fallback on Vulkan).
+pub const TRANSIENT: u32 = 1 << 17;
+
 /// `BeginPass`'s flags word: the pass may join the one before it ([`Pass::join`]).
 pub const PASS_JOIN: u32 = 1;
+
+/// `BeginPass`'s flags word: discard the depth target at pass end (`StoreOp::DontCare`).
+pub const PASS_DEPTH_DONT_CARE: u32 = 2;
+
+/// `BeginPass`'s flags word: bit `8 + k` discards colour target `k` (`0..8`) at pass end.
+pub const PASS_COLOR_DONT_CARE_SHIFT: u32 = 8;
+
+/// All recognized bits in `BeginPass`'s flags word.
+pub const PASS_FLAGS_MASK: u32 =
+    PASS_JOIN | PASS_DEPTH_DONT_CARE | (0xFF << PASS_COLOR_DONT_CARE_SHIFT);
 
 /// The most mip levels a texture has: a side of WebGPU's largest 2D texture, 8192 texels, halved
 /// 13 times.
@@ -819,6 +834,10 @@ pub struct Pass {
     pub depth_layer: u32,
     pub keep_depth: bool,
     pub clear_depth: f32,
+    /// Discard the depth target at pass end (`StoreOp::DontCare`).
+    pub discard_depth: bool,
+    /// Bitmask (`1 << k`) of colour targets discarded at pass end (`StoreOp::DontCare`).
+    pub discard_colors: u8,
 }
 
 impl Pass {
@@ -835,6 +854,8 @@ impl Pass {
             depth_layer: 0,
             keep_depth: false,
             clear_depth: 1.0,
+            discard_depth: false,
+            discard_colors: 0,
         }
     }
 
@@ -884,6 +905,8 @@ impl Pass {
     pub fn joins(&self, ended: &Pass) -> bool {
         self.join
             && !self.on_screen()
+            && !ended.discard_depth
+            && ended.discard_colors == 0
             && self.count == ended.count
             && self.colors().iter().zip(ended.colors()).all(|(a, b)| a.same_place(b) && a.keep)
             && self.depth == ended.depth
@@ -938,6 +961,8 @@ pub enum Command<'a> {
         format: TextureFormat,
         /// Kernels write its texels (a storage texture): a format [`TextureFormat::storable`].
         writable: bool,
+        /// Render-pass-only transient attachment (never sampled, copied, or preserved outside a pass).
+        transient: bool,
         kind: TextureKind,
         /// A 3D texture's depth in texels, an array's layers (6 for a cube), 1 for a 2D texture.
         layers: u32,
@@ -1521,7 +1546,8 @@ pub fn decode(batch: &[u8]) -> Result<Vec<Command<'_>>, StreamError> {
             Opcode::CreateTexture => {
                 exactly(7)?;
                 let writable = w(3) & WRITABLE != 0;
-                let Some(format) = TextureFormat::from_u32(w(3) & !WRITABLE) else {
+                let transient = w(3) & TRANSIENT != 0;
+                let Some(format) = TextureFormat::from_u32(w(3) & !(WRITABLE | TRANSIENT)) else {
                     return Err(bad("unknown texture format"));
                 };
                 let Some(kind) = TextureKind::from_u32(w(4)) else {
@@ -1536,6 +1562,9 @@ pub fn decode(batch: &[u8]) -> Result<Vec<Command<'_>>, StreamError> {
                 }
                 if writable && !format.storable() {
                     return Err(bad("kernels write only a format the format table says they can"));
+                }
+                if transient && (writable || kind != TextureKind::D2 || levels != 1 || format.is_compressed()) {
+                    return Err(bad("a transient texture is a single-level uncompressed 2D render attachment"));
                 }
                 match kind {
                     TextureKind::D2 if layers != 1 => {
@@ -1558,6 +1587,7 @@ pub fn decode(batch: &[u8]) -> Result<Vec<Command<'_>>, StreamError> {
                     height: w(2),
                     format,
                     writable,
+                    transient,
                     kind,
                     layers,
                     levels,
@@ -1620,8 +1650,8 @@ pub fn decode(batch: &[u8]) -> Result<Vec<Command<'_>>, StreamError> {
                 if words != 2 + 8 * n + 4 {
                     return Err(bad("the colour targets don't fill the payload"));
                 }
-                if w(1) & !PASS_JOIN != 0 {
-                    return Err(bad("pass flags use only join (1)"));
+                if w(1) & !PASS_FLAGS_MASK != 0 {
+                    return Err(bad("unknown pass flags"));
                 }
                 let mut colors = Vec::with_capacity(n);
                 for k in 0..n {
@@ -1646,6 +1676,8 @@ pub fn decode(batch: &[u8]) -> Result<Vec<Command<'_>>, StreamError> {
                 }
                 let mut pass = Pass::new(&colors);
                 pass.join = (w(1) & PASS_JOIN) != 0;
+                pass.discard_depth = (w(1) & PASS_DEPTH_DONT_CARE) != 0;
+                pass.discard_colors = ((w(1) >> PASS_COLOR_DONT_CARE_SHIFT) & 0xFF) as u8;
                 pass.depth = w(d);
                 pass.depth_layer = w(d + 1);
                 pass.keep_depth = w(d + 2) == 1;
@@ -2249,7 +2281,12 @@ impl Encoder {
     }
 
     pub fn begin_pass(&mut self, pass: Pass) -> &mut Self {
-        let mut words = vec![pass.count, if pass.join { PASS_JOIN } else { 0 }];
+        let mut flags = if pass.join { PASS_JOIN } else { 0 };
+        if pass.discard_depth {
+            flags |= PASS_DEPTH_DONT_CARE;
+        }
+        flags |= u32::from(pass.discard_colors) << PASS_COLOR_DONT_CARE_SHIFT;
+        let mut words = vec![pass.count, flags];
         for c in pass.colors() {
             words.extend([c.texture, c.level, c.layer, u32::from(c.keep)]);
             words.extend(c.clear.map(f32::to_bits));

@@ -145,8 +145,9 @@ pub fn compute(
         data.lift.is_some()
     );
     // In-memory daemon memo: when no constant or function reachable from any constant changed,
-    // reuse all computed constant values directly from RAM (< 3 ms instead of ~400 ms).
-    type ConstMemoEntry = ([u8; 32], Vec<(ConstId, Arc<wrela_lower::Value>)>, ConstStats);
+    // reuse all computed constant values (and any non-error warnings) directly from RAM (< 5 ms).
+    type ConstMemoEntry =
+        ([u8; 32], Vec<(ConstId, Arc<wrela_lower::Value>)>, ConstStats, Vec<Diagnostic>);
     static MEM_CONSTS: std::sync::OnceLock<std::sync::Mutex<Vec<ConstMemoEntry>>> =
         std::sync::OnceLock::new();
     let pending_ids: Vec<ConstId> = pending.iter().map(|(c, _)| *c).collect();
@@ -156,7 +157,8 @@ pub fn compute(
     if let Some(key) = mem_key {
         let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
         if let Ok(guard) = memo.lock()
-            && let Some((_, vals, cached_stats)) = guard.iter().find(|(k, _, _)| *k == key)
+            && let Some((_, vals, cached_stats, cached_diags)) =
+                guard.iter().find(|(k, _, _, _)| *k == key)
         {
             for (cid, v) in vals {
                 data.values.insert(*cid, Arc::clone(v));
@@ -167,7 +169,7 @@ pub fn compute(
                 .map(|r| ConstRun { cached: true, seconds: 0.0, ..r.clone() })
                 .collect();
             return (
-                Vec::new(),
+                cached_diags.clone(),
                 ConstStats {
                     computed: 0,
                     cached: vals.len() as u32,
@@ -327,7 +329,7 @@ pub fn compute(
     for dir in cache {
         const_cache::clean(dir);
     }
-    if diags.is_empty()
+    if !wrela_diag::has_errors(&diags)
         && !cancelled()
         && let Some(key) = mem_key
     {
@@ -337,10 +339,10 @@ pub fn compute(
             .collect();
         let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
         if let Ok(mut guard) = memo.lock() {
-            if guard.len() >= 4 {
+            if guard.len() >= 16 {
                 guard.remove(0);
             }
-            guard.push((key, vals, stats.clone()));
+            guard.push((key, vals, stats.clone(), diags.clone()));
         }
     }
     (diags, stats)

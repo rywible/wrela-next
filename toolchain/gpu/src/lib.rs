@@ -292,6 +292,10 @@ pub struct TextureUsage {
     pub render: bool,
     pub copy_src: bool,
     pub copy_dst: bool,
+    /// Render-pass-only transient attachment: never sampled, copied, or preserved across passes.
+    /// Lowers to `MTLStorageMode::Memoryless` on Metal and `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`
+    /// (with `LAZILY_ALLOCATED` fallback) on Vulkan.
+    pub transient: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -499,17 +503,26 @@ pub enum LoadOp<T> {
     Clear(T),
 }
 
-/// A colour target of a render pass: what it does with it as it begins (it always stores what
-/// the pass drew).
+/// What a pass does with a target as it ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoreOp {
+    #[default]
+    Store,
+    DontCare,
+}
+
+/// A colour target of a render pass: its load and store actions.
 pub struct ColorAttachment<'a> {
     pub view: &'a TextureView,
     pub load: LoadOp<[f64; 4]>,
+    pub store: StoreOp,
 }
 
-/// A depth target of a render pass: what it does with it as it begins (it always stores it).
+/// A depth target of a render pass: its load and store actions.
 pub struct DepthAttachment<'a> {
     pub view: &'a TextureView,
     pub load: LoadOp<f32>,
+    pub store: StoreOp,
 }
 
 /// Timestamps written as a pass begins and ends, at two indices of a query set.

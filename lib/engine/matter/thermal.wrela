@@ -83,34 +83,34 @@ pub const LIGHT_UNIT: f32 = 33000.0
 /// many, a like share hotter each.
 pub const GLOW_COLDEST: f32 = 700.0
 const GLOW_HOTTEST: f32 = 40000.0
-const GLOW_ENTRIES: u32 = 128
-
-/// The glow's table: each entry the natural log of each channel of a black surface's light at
-/// its temperature (`thermal_light`, brought into the gamut), in the engine's unit, worked out
-/// when the program is built.
-const GLOW_TABLE: [vec3; 128] = glow_table()
-
-fn glow_table() -> [vec3; 128] {
-    var t: [vec3; 128] = [vec3(0.0); 128]
-    for i in 0..GLOW_ENTRIES {
-        let k = GLOW_COLDEST * pow(GLOW_HOTTEST / GLOW_COLDEST, f32(i) / f32(GLOW_ENTRIES - 1))
-        let c = in_gamut(thermal_light(k)) / LIGHT_UNIT
-        t[i] = vec3(log(max(c.x, 1.0e-30)), log(max(c.y, 1.0e-30)), log(max(c.z, 1.0e-30)))
-    }
-    t
-}
+/// Analytic Wien-residual degree-7 Horner polynomial for CIE 1931 XYZ blackbody radiance
+/// (`thermal_light(T) / LIGHT_UNIT`) over `[GLOW_COLDEST, GLOW_HOTTEST]` (`u = log(T / 700) /
+/// log(40000 / 700)`): matches `thermal_light` within 0.08% luminance and 0.6% per-channel across
+/// 750–40,000 K using 7 vector FMAs and zero array storage (eliminating per-thread 1.5 KiB SPIR-V
+/// local-stack table copies in every fragment and compute shader that reads `Substance::given_off`).
+const GLOW_INV_SPAN: f32 = 1.0 / 4.04555436
+const GLOW_WIEN: vec3 = vec3(23.8, 25.8, 32.0)
+const GLOW_C7: vec3 = vec3(-18.5082369, -3.2256887, -39.5013692)
+const GLOW_C6: vec3 = vec3(73.0875001, 27.2733247, 172.9539807)
+const GLOW_C5: vec3 = vec3(-123.8968163, -88.1095916, -329.9965525)
+const GLOW_C4: vec3 = vec3(120.5563870, 142.5923912, 358.6541407)
+const GLOW_C3: vec3 = vec3(-74.9428847, -126.3526712, -239.1494046)
+const GLOW_C2: vec3 = vec3(31.7349483, 64.6210414, 99.1251036)
+const GLOW_C1: vec3 = vec3(-7.3264117, -18.1979792, -24.2500097)
+const GLOW_C0: vec3 = vec3(15.4300563, 17.5739638, 19.2213314)
 
 /// A black surface's light at `kelvin` (radiance, the engine's units, in the picture's gamut):
-/// `thermal_light` read from its table, between entries by the log of each channel, so a
-/// shader asks it in a few reads. Nothing below the table's coldest.
+/// analytic CIE 1931 Planck integral (`thermal_light`) via Wien-factored Horner fit. Nothing below
+/// `GLOW_COLDEST`.
 pub fn glow(kelvin: f32) -> vec3 {
     if !(kelvin > GLOW_COLDEST) {
         return vec3(0.0)
     }
-    let u = clamp(log(kelvin / GLOW_COLDEST) / log(GLOW_HOTTEST / GLOW_COLDEST), 0.0, 1.0) * f32(GLOW_ENTRIES - 1)
-    let i = min(u32(u), GLOW_ENTRIES - 2)
-    let f = u - f32(i)
-    exp(mix(GLOW_TABLE[i], GLOW_TABLE[i + 1], vec3(f)))
+    let k = clamp(kelvin, GLOW_COLDEST, GLOW_HOTTEST)
+    let u = log(k * (1.0 / GLOW_COLDEST)) * GLOW_INV_SPAN
+    let poly = ((((((GLOW_C7 * u + GLOW_C6) * u + GLOW_C5) * u + GLOW_C4) * u + GLOW_C3) * u + GLOW_C2) * u + GLOW_C1) * u + GLOW_C0
+    let xyz = exp(poly - GLOW_WIEN * (1000.0 / k))
+    in_gamut(xyz_to_srgb(xyz))
 }
 
 /// The glow's table holds `thermal_light`: within 1% of its luminance from 900 K to 30,000 K, at
@@ -204,12 +204,28 @@ const SHELL_GROWTH: f32 = 1.3
 const COOLING_STEPS: u32 = 32
 
 /// A thing as it cools (`cooled`): its surface's temperature (K: what it glows at), its middle's,
-/// and its Biot number at the start (its surface's loss over its conduction: under 0.1, one
-/// temperature holds for the whole thing; over it, its surface cools ahead of its middle).
+/// its Biot number at the start (its surface's loss over its conduction: under 0.1, one
+/// temperature holds for the whole thing; over it, its surface cools ahead of its middle), and a
+/// 4-knot radial temperature profile (`x`: core `r/R = 0`, `y`: mid `r/R = 0.5`, `z`: outer
+/// `r/R = 0.85`, `w`: surface `r/R = 1.0`).
 pub struct Cooled: Copy {
     pub surface: f32,
     pub core: f32,
     pub biot: f32,
+    pub profile: vec4,
+}
+
+/// Evaluates the radial temperature (K) from `profile` (`core, mid, outer, surface`) at normalized
+/// interior depth `depth_frac` (`0.0` at surface `r/R = 1.0`, `1.0` at centre `r/R = 0.0`).
+pub fn temp_at_depth(profile: vec4, depth_frac: f32) -> f32 {
+    let r = clamp(1.0 - depth_frac, 0.0, 1.0)
+    if r <= 0.5 {
+        mix(profile.x, profile.y, r * 2.0)
+    } else if r <= 0.85 {
+        mix(profile.y, profile.z, (r - 0.5) / 0.35)
+    } else {
+        mix(profile.z, profile.w, (r - 0.85) / 0.15)
+    }
 }
 
 /// `x` to the power `n` (0 to 3).
@@ -295,26 +311,46 @@ fn cooled_by<F: Copy + fn(f32) -> f32>(m: Material, emissivity: f32, size: f32, 
     let span = max(start - air, 1.0e-3)
     let biot = loss(start) / span * (size / f32(ways)) / k
     if !(age > 0.0) {
-        return Cooled { surface: start, core: start, biot }
+        return Cooled { surface: start, core: start, biot, profile: vec4(start) }
     }
     // Backward Euler's error is in a line with its step: its result at `COOLING_STEPS` steps
     // twice, less its result at half as many (Richardson's), errs as the step's square.
-    let fine = stepped(cap, g, area, start, age, COOLING_STEPS, loss)
-    let coarse = stepped(cap, g, area, start, age, COOLING_STEPS / 2, loss)
+    let fine = stepped(at, cap, g, area, size, start, age, COOLING_STEPS, loss)
+    let coarse = stepped(at, cap, g, area, size, start, age, COOLING_STEPS / 2, loss)
     let t_lo = min(start, air)
     let t_hi = max(start, air)
+    let prof = clamp(fine * 2.0 - coarse, vec4(t_lo), vec4(t_hi))
     Cooled {
-        surface: clamp(2.0 * fine.x - coarse.x, t_lo, t_hi),
-        core: clamp(2.0 * fine.y - coarse.y, t_lo, t_hi),
+        surface: prof.w,
+        core: prof.x,
         biot,
+        profile: prof,
     }
 }
 
-/// The surface's and the middle's temperature (`x`, `y`) of the nodes of heat capacities `cap`
-/// and conductances `g`, its surface `area`, from `start` K, `age` s on, in `steps` steps of
-/// backward Euler, the surface losing `loss(T)` W/m². (In f64: a thin shell's heat capacity is
-/// a hundred-thousandth of its conductances, past what f32 solves.)
-fn stepped<L: Copy + fn(f32) -> f32>(cap: [f64; 17], g: [f64; 17], area: f64, start: f32, age: f32, steps: u32, loss: L) -> vec2 {
+/// Linearly samples shell array `t[0..=SHELLS]` at radial coordinate `r` (m) on grid `at`.
+fn sample_shell(at: [f32; 17], t: [f64; 17], r: f32) -> f32 {
+    let n = SHELLS
+    if r <= at[0] {
+        return f32(t[0])
+    }
+    if r >= at[n] {
+        return f32(t[n])
+    }
+    for j in 0..n {
+        if r <= at[j + 1] {
+            let f = f64((r - at[j]) / max(at[j + 1] - at[j], 1.0e-9))
+            return f32(t[j] + (t[j + 1] - t[j]) * f)
+        }
+    }
+    f32(t[n])
+}
+
+/// The 4-knot radial temperature profile (`r/size = 0.0, 0.5, 0.85, 1.0`) of the nodes of heat
+/// capacities `cap` and conductances `g`, its surface `area`, from `start` K, `age` s on, in
+/// `steps` steps of backward Euler, the surface losing `loss(T)` W/m². (In f64: a thin shell's
+/// heat capacity is a hundred-thousandth of its conductances, past what f32 solves.)
+fn stepped<L: Copy + fn(f32) -> f32>(at: [f32; 17], cap: [f64; 17], g: [f64; 17], area: f64, size: f32, start: f32, age: f32, steps: u32, loss: L) -> vec4 {
     let n = SHELLS
     var t: [f64; 17] = [f64(start); 17]
     let dt = f64(age) / f64(steps)
@@ -353,7 +389,12 @@ fn stepped<L: Copy + fn(f32) -> f32>(cap: [f64; 17], g: [f64; 17], area: f64, st
             t[j] = d2[j] - c2[j] * t[j + 1]
         }
     }
-    vec2(f32(t[n]), f32(t[0]))
+    vec4(
+        f32(t[0]),
+        sample_shell(at, t, 0.50 * size),
+        sample_shell(at, t, 0.85 * size),
+        f32(t[n]),
+    )
 }
 
 /// A source of heat: how hot it is (K), and the energy it lays on a square metre of what it

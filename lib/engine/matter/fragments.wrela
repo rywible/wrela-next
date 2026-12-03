@@ -10,7 +10,7 @@
 use matter::substance::Substance
 use std::derive::{Box3, Interval}
 use std::field::{Bound, Field, FieldFacts, Fracture, Material, Physical, Surface}
-use std::hash::StateHash
+use std::hash::{Hasher, StateHash}
 
 /// The most pieces a thing is cut into.
 pub const FRAGMENTS_MOST: u32 = 16
@@ -27,29 +27,79 @@ pub fn fragment_size(m: Material, rate: f32) -> f32 {
     pow(sqrt(24.0) * f.toughness / (m.density * c * rate), 2.0 / 3.0)
 }
 
-/// A cell of a Voronoi cut: the points on the near side of each of its planes (`xyz` a plane's
-/// unit way out, `w` its offset: in the cell where `dot(p, xyz) < w`), `n` of them, round its
-/// seed.
+/// Conchoidal fracture wave amplitude (m) for a brittle material `m` breaking into pieces of
+/// `size` m: glassy low-toughness silica produces crisp curved shell ripples (~7–9 mm); tougher
+/// crystalline rock produces gentler undulations; non-brittle materials return 0.
+pub fn conchoidal_amp(m: Material, size: f32) -> f32 {
+    let f = m.fracture
+    if !f.brittle || !(f.toughness > 0.0) || !(size > 0.0) {
+        return 0.0
+    }
+    let glassy = clamp(1.2e6 / max(f.toughness, 2.5e5), 0.35, 1.35)
+    clamp(size * 0.018 * glassy, 0.0, 0.009)
+}
+
+/// Antisymmetric 3D conchoidal wave perturbation for a shared Voronoi bisector plane `(i, j)`.
+/// Because `pl_ji == -pl_ij`, `q = p - pl.xyz * dot(p, pl.xyz)` is bit-identical on both sides
+/// (`(-n)*dot(p,-n) == n*dot(p,n)`), while `ph_signed` carries `+phase` for `i < j` and `-phase`
+/// for `i > j`, guaranteeing `d_ij == -d_ji` identically with zero GPU-side uniform hash work.
+fn conchoidal_offset(p: vec3, pl_n: vec3, ph_signed: f32, amp: f32, freq: f32) -> f32 {
+    if !(amp > 0.0) {
+        return 0.0
+    }
+    let s_amp = if ph_signed >= 0.0 { amp } else { -amp }
+    let ph = abs(ph_signed)
+    let q = p - pl_n * dot(p, pl_n)
+    let u = dot(q, vec3(0.7071068, 0.4370160, -0.5558929))
+    let v = dot(q, vec3(-0.3549449, 0.7302967, 0.5836776))
+    let uf = u * freq
+    let vf = v * freq
+    let w = 0.65 * sin(uf + ph) * cos(vf * 0.75 - ph) +
+        0.35 * sin((uf + vf) * 1.0606602 + ph)
+    s_amp * w
+}
+
+/// A cell of a Voronoi cut: the points on the near side of each of its (optionally conchoidally
+/// curved) bisector faces (`xyz` a plane's unit way out, `w` its offset: in the cell where
+/// `dot(p, xyz) - w + conchoidal_offset(...) < 0`), `n` of them, round its seed.
 pub struct Cell: Copy + GpuData + Eq + StateHash {
     pub planes: [vec4; FRAGMENTS_MOST],
+    /// Signed canonical phase per bisector (`+phase` for `i < j`, `-phase` for `i > j`).
+    pub phases: [f32; FRAGMENTS_MOST],
     /// Its seed: the point the cell is round (a piece's middle, more or less).
     pub seed: vec3,
+    /// Conchoidal fracture wave amplitude (m, `0.0` = flat Voronoi planes).
+    pub amp: f32,
+    /// Conchoidal wave base spatial frequency (rad/m).
+    pub freq: f32,
     pub n: u32,
 }
 
 impl Cell {
-    /// How far `p` is outside the cell at the least (under 0 within it): its planes' greatest.
+    /// Analytical upper bound on the Lipschitz constant of this cell's curved fracture faces.
+    /// Because `q = p - n * dot(p, n)` is strictly perpendicular to `n`, `||n + grad_t||_2 = sqrt(1 + ||grad_t||_2^2)`.
+    pub fn lipschitz(self) -> f32 {
+        if !(self.amp > 0.0) {
+            return 1.0
+        }
+        let gt = 1.88 * self.amp * self.freq
+        sqrt(1.0 + gt * gt)
+    }
+
+    /// How far `p` is outside the cell at the least (under 0 within it): its faces' greatest.
     pub fn distance(self, p: vec3) -> f32 {
         var d = -1.0e30
         for j in 0..FRAGMENTS_MOST {
             if j < self.n {
-                d = max(d, dot(p, self.planes[j].xyz) - self.planes[j].w)
+                let pl = self.planes[j]
+                let off = conchoidal_offset(p, pl.xyz, self.phases[j], self.amp, self.freq)
+                d = max(d, dot(p, pl.xyz) - pl.w + off)
             }
         }
         d
     }
 
-    /// Its distance's range over the box `b`: each plane's, exact, the greatest of them.
+    /// Its distance's range over the box `b`: each plane's exact range widened by `±amp`.
     pub fn interval(self, b: Box3) -> Interval {
         let mid = 0.5 * (b.lo + b.hi)
         let half = 0.5 * (b.hi - b.lo)
@@ -59,7 +109,7 @@ impl Cell {
             if j < self.n {
                 let n = self.planes[j].xyz
                 let c = dot(mid, n) - self.planes[j].w
-                let r = dot(half, abs(n))
+                let r = dot(half, abs(n)) + self.amp
                 lo = max(lo, c - r)
                 hi = max(hi, c + r)
             }
@@ -68,11 +118,32 @@ impl Cell {
     }
 }
 
-/// A piece of a thing: its matter within one cell of its Voronoi cut. Where it was cut its
-/// faces show what the thing is made of there (its own finish, inside).
-pub struct Fragment<M>: Copy + GpuData + Eq + StateHash {
+/// A piece of a thing: its matter within one cell of its Voronoi cut. Newly cleaved faces
+/// (`self.base.distance(p) < 0`) expose raw 3D interior cross-sections or incandescent molten cores
+/// (`cleave_k` or `base`'s `core_kelvin`).
+pub struct Fragment<M>: Copy + GpuData + Eq {
     pub base: M,
     pub cell: Cell,
+    /// Temperature (K) exposed on freshly cleaved interior faces when hot (`0.0` uses `base`'s
+    /// `core_kelvin` if hotter than surface `kelvin`).
+    pub cleave_k: f32,
+}
+
+/// Geometry-only state hash so cooling `cleave_k` updates live in `finish_fs` without rebaking
+/// the shard's `Store` geometry bricks.
+impl<M: StateHash> StateHash for Fragment<M> {
+    fn state_hash(self, hs: mut Hasher) {
+        self.base.state_hash(mut hs)
+        self.cell.state_hash(mut hs)
+    }
+}
+
+impl<M: Field<Substance> + StateHash> Fragment<M> {
+    /// Signed interior depth (m) below the original unfractured skin (`0.0` on exterior skin,
+    /// positive on newly cleaved fracture faces).
+    pub fn cut_depth(self, p: vec3) -> f32 {
+        max(-self.base.distance(p), 0.0)
+    }
 }
 
 impl<M: Field<Substance> + StateHash> Surface for Fragment<M> {
@@ -85,9 +156,9 @@ impl<M: Field<Substance> + StateHash> Surface for Fragment<M> {
         self.base.bound()
     }
 
-    /// Its thing's, or a plane's (1), the greater: the greatest of them is no steeper.
+    /// Its thing's, or its cell's curved fracture faces', the greater.
     fn lipschitz(self, near: f32) -> f32 {
-        max(self.base.lipschitz(near), 1.0)
+        max(self.base.lipschitz(near), self.cell.lipschitz())
     }
 
     fn interval_near(self, b: Box3) -> Interval {
@@ -99,15 +170,32 @@ impl<M: Field<Substance> + StateHash> Surface for Fragment<M> {
 
 impl<M: Field<Substance> + StateHash> Field<Substance> for Fragment<M> {
     fn channels(self, p: vec3) -> Substance {
-        self.base.channels(p)
+        var s = self.base.channels(p)
+        let d_base = self.base.distance(p)
+        if d_base < -1.0e-4 {
+            let depth = -d_base
+            let cleave = smoothstep(0.0, 0.008, depth)
+            let hot_core = if self.cleave_k > 0.0 { self.cleave_k } else { s.core_kelvin }
+            if hot_core > s.kelvin + 1.0 && s.emissivity > 0.0 {
+                // Newly cleaved hot glass/stone exposes the molten core temperature and smooth
+                // glassy conchoidal fracture finish instead of the cooled/sintered exterior skin.
+                s.kelvin = mix(s.kelvin, hot_core, cleave)
+                s.roughness = mix(s.roughness, 0.05, cleave)
+                s.micro = s.micro * (1.0 - 0.85 * cleave)
+            } else if s.coat > 0.01 {
+                // Newly fractured solid sheds weathered/glazed exterior patina on the raw interior cut.
+                s.coat = s.coat * (1.0 - cleave)
+            }
+        }
+        s
     }
 
     /// Its thing's: what it is made of is its thing's; its distance no steeper than its thing's
-    /// or a plane's (its work is its thing's and its planes', not recorded).
+    /// or its cell's curved fracture faces.
     fn field_facts(self) -> FieldFacts {
         let f = self.base.field_facts()
         FieldFacts::asserted(
-            lip: max(f.lip, 1.0),
+            lip: max(f.lip, self.cell.lipschitz()),
             may_transmit: f.may_transmit,
             may_emit: f.may_emit,
             may_coat: f.may_coat,
@@ -146,7 +234,13 @@ fn hashed(i: u32) -> f32 {
 /// matter along its slope; each piece's cell the points nearer its seed than any other's. The
 /// pieces, and how many there are (the rest are none: a cell of no planes, past the box). A
 /// thing that cannot break (pieces of no size: its material is not brittle) is refused.
-pub fn fragments_of<M: Field<Substance> + StateHash>(base: M, size: f32, seed: u32) -> ([Fragment<M>; FRAGMENTS_MOST], u32) {
+pub fn fragments_of<M: Field<Substance> + StateHash>(
+    base: M,
+    size: f32,
+    seed: u32,
+    conchoidal: f32 = 0.0,
+    freq: f32 = 22.0,
+) -> ([Fragment<M>; FRAGMENTS_MOST], u32) {
     // (A thing that cannot break, no material of it brittle, has pieces of no size: it is not cut,
     // and the program does not build.)
     assert(size > 0.0, f"engine::matter::fragments: a thing cut into pieces of {size} m: a thing whose material is not brittle cannot break (`fragment_size` is 0), and is not cut")
@@ -185,19 +279,45 @@ pub fn fragments_of<M: Field<Substance> + StateHash>(base: M, size: f32, seed: u
             }
         }
     }
-    let none = Cell { planes: [vec4(0.0, 1.0, 0.0, -1.0e30); FRAGMENTS_MOST], n: 1, seed: vec3(0.0) }
-    var out = [Fragment { base, cell: none }; FRAGMENTS_MOST]
+    let amp = max(conchoidal, 0.0)
+    let wfreq = max(freq, 1.0)
+    let none = Cell {
+        planes: [vec4(0.0, 1.0, 0.0, -1.0e30); FRAGMENTS_MOST],
+        phases: [0.0; FRAGMENTS_MOST],
+        seed: vec3(0.0),
+        amp: 0.0,
+        freq: wfreq,
+        n: 1,
+    }
+    var out = [Fragment { base, cell: none, cleave_k: 0.0 }; FRAGMENTS_MOST]
     for i in 0..n {
         var planes = [vec4(0.0); FRAGMENTS_MOST]
+        var phases = [0.0; FRAGMENTS_MOST]
         var m: u32 = 0
         for j in 0..n {
             if j != i {
-                let w = normalize(seeds[j] - seeds[i])
-                planes[m] = vec4(w, dot(w, 0.5 * (seeds[i] + seeds[j])))
+                // Canonical unordered pair `(lo_idx, hi_idx)` guarantees `plane_ji == -plane_ij`
+                // and `phase_ji == -phase_ij` to the last IEEE-754 bit.
+                let lo_idx = min(i, j)
+                let hi_idx = max(i, j)
+                let w_canon = normalize(seeds[hi_idx] - seeds[lo_idx])
+                let mid = 0.5 * (seeds[lo_idx] + seeds[hi_idx])
+                let off_canon = dot(w_canon, mid)
+                let sign = if i < j { 1.0 } else { -1.0 }
+                let pair_key = seed.wrapping_mul(104729)
+                    .wrapping_add(lo_idx.wrapping_mul(73856093))
+                    .wrapping_add(hi_idx.wrapping_mul(19349663))
+                let phase = 0.01 + hashed(pair_key) * 6.27
+                planes[m] = vec4(w_canon * sign, off_canon * sign)
+                phases[m] = phase * sign
                 m += 1
             }
         }
-        out[i] = Fragment { base, cell: Cell { planes, n: m, seed: seeds[i] } }
+        out[i] = Fragment {
+            base,
+            cell: Cell { planes, phases, seed: seeds[i], amp, freq: wfreq, n: m },
+            cleave_k: 0.0,
+        }
     }
     (out, n)
 }
@@ -239,4 +359,75 @@ fn the_pieces_of_a_thing_are_all_of_it() {
         }
     }
     assert(inside > 50, "points in the rod")
+}
+
+/// Curved antisymmetric conchoidal shards partition matter with exact `held == 1`, sound
+/// intervals, and valid Lipschitz bounds, while exposing the molten core on newly cleaved faces.
+@test
+fn curved_conchoidal_shards_partition_exactly_with_valid_lipschitz() {
+    let hot_glass = Substance {
+        kelvin: 1575.0,
+        core_kelvin: 2001.0,
+        emissivity: 0.85,
+        roughness: 0.35,
+        ior: 1.46,
+        transmission: 0.94,
+        ..matter::substance::lambert(vec3(0.80, 0.93, 0.86))
+    }
+    let rod = std::field::round_cone(vec3(-1.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), r_top: 0.08, r_bottom: 0.08).with(hot_glass)
+    let glass_mat = Material {
+        name: "glass",
+        density: 2201.0,
+        fracture: Fracture { brittle: true, toughness: 0.7113e6, stiffness: 72.7e9 },
+        heat: std::field::Heat { changes: 1858.0, capacity: 788.0, conductivity: 1.30 },
+    }
+    let amp = conchoidal_amp(glass_mat, 0.4)
+    assert(amp > 0.005 && amp <= 0.009, f"conchoidal amp {amp}")
+    let (pieces, n) = fragments_of(rod, 0.4, 7, conchoidal: amp, freq: 22.0)
+    assert(n >= 4 && n <= FRAGMENTS_MOST, f"{n} conchoidal pieces")
+    var inside: u32 = 0
+    var max_slope = 0.0
+    let lip = pieces[0].lipschitz(0.0)
+    assert(lip > 1.0 && lip < 1.5, f"conchoidal lipschitz {lip}")
+    for i in 0..2000 {
+        let p = vec3(-1.1 + 2.2 * hashed(i * 3 + 101), -0.1 + 0.2 * hashed(i * 3 + 102), -0.1 + 0.2 * hashed(i * 3 + 103))
+        var held: u32 = 0
+        for k in 0..FRAGMENTS_MOST {
+            if k < n {
+                let d = pieces[k].distance(p)
+                if d < 0.0 {
+                    held += 1
+                }
+                if i < 200 {
+                    let dp = vec3(0.002, -0.0015, 0.0018)
+                    let d2 = pieces[k].distance(p + dp)
+                    max_slope = max(max_slope, abs(d2 - d) / length(dp))
+                }
+            }
+        }
+        if rod.distance(p) < -1.0e-4 {
+            inside += 1
+            assert(held == 1, f"conchoidal point {p} is in {held} pieces")
+        } else if rod.distance(p) > 1.0e-4 {
+            assert(held == 0, f"outside point {p} is in a conchoidal piece")
+        }
+    }
+    assert(inside > 50, "points inside curved conchoidal rod")
+    assert(max_slope <= lip + 1.0e-3, f"empirical slope {max_slope} exceeds lipschitz {lip}")
+    // Verify Cell::interval encloses samples on every piece.
+    for k in 0..n {
+        let c = pieces[k].cell
+        let bx = Box3 { lo: c.seed - vec3(0.12), hi: c.seed + vec3(0.12) }
+        let iv = c.interval(bx)
+        for j in 0..64 {
+            let pt = bx.lo + (bx.hi - bx.lo) * vec3(hashed(j * 3 + k * 97), hashed(j * 3 + 1 + k * 97), hashed(j * 3 + 2 + k * 97))
+            let dv = c.distance(pt)
+            assert(dv >= iv.lo - 1.0e-4 && dv <= iv.hi + 1.0e-4, f"interval [{iv.lo}, {iv.hi}] missed {dv}")
+        }
+    }
+    // Verify newly cleaved interior face exposes 2,001 K core while exterior skin stays ~1,575 K.
+    let sub_skin = pieces[0].channels(vec3(pieces[0].cell.seed.x, 0.08, 0.0))
+    let sub_core = pieces[0].channels(pieces[0].cell.seed)
+    assert(sub_skin.kelvin < 1600.0, f"exterior skin kelvin {sub_skin.kelvin}")
+    assert(sub_core.kelvin > 1990.0 && sub_core.roughness < 0.08, f"cleaved core {sub_core.kelvin} K, rough {sub_core.roughness}")
 }

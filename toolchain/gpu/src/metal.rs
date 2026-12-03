@@ -175,8 +175,8 @@ fn open_archive(d: &ProtocolObject<dyn MTLDevice>, device_name: &str, os_ver: &s
     })
 }
 
-impl Drop for Shared {
-    fn drop(&mut self) {
+impl Shared {
+    fn flush_archive(&self) {
         let Some(archive) = &self.archive else { return };
         if !archive.dirty.load(Ordering::Relaxed) {
             return;
@@ -197,6 +197,8 @@ impl Drop for Shared {
                     if std::fs::write(&ktmp, &bytes).is_ok() {
                         if std::fs::rename(&ktmp, &archive.keys_path).is_err() {
                             let _ = std::fs::remove_file(&ktmp);
+                        } else {
+                            archive.dirty.store(false, Ordering::Relaxed);
                         }
                     } else {
                         let _ = std::fs::remove_file(&ktmp);
@@ -208,6 +210,12 @@ impl Drop for Shared {
                 let _ = std::fs::remove_file(&tmp);
             }
         });
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.flush_archive();
     }
 }
 
@@ -513,17 +521,22 @@ impl Device {
             }
             d.setMipmapLevelCount(desc.levels.max(1) as NSUInteger);
         }
-        d.setStorageMode(MTLStorageMode::Private);
-        // No `PixelFormatView`: every view keeps its texture's format, and the flag would give up
-        // the GPU's lossless compression of what's drawn into it.
-        let mut usage = MTLTextureUsage::ShaderRead;
-        if desc.usage.storage {
-            usage |= MTLTextureUsage::ShaderWrite;
+        if desc.usage.transient {
+            d.setStorageMode(MTLStorageMode::Memoryless);
+            d.setUsage(MTLTextureUsage::RenderTarget);
+        } else {
+            d.setStorageMode(MTLStorageMode::Private);
+            // No `PixelFormatView`: every view keeps its texture's format, and the flag would give up
+            // the GPU's lossless compression of what's drawn into it.
+            let mut usage = MTLTextureUsage::ShaderRead;
+            if desc.usage.storage {
+                usage |= MTLTextureUsage::ShaderWrite;
+            }
+            if desc.usage.render {
+                usage |= MTLTextureUsage::RenderTarget;
+            }
+            d.setUsage(usage);
         }
-        if desc.usage.render {
-            usage |= MTLTextureUsage::RenderTarget;
-        }
-        d.setUsage(usage);
         let raw = self.0.raw.newTextureWithDescriptor(&d).expect("Metal made no texture");
         raw.setLabel(Some(&ns(desc.label)));
         let t = Texture {
@@ -536,7 +549,9 @@ impl Device {
             levels: desc.levels.max(1),
             dimension: desc.dimension,
         };
-        self.zero_texture(&t);
+        if !desc.usage.transient {
+            self.zero_texture(&t);
+        }
         t
     }
 
@@ -730,6 +745,17 @@ impl Device {
                 hash: fnv1a(source),
             })
         })
+    }
+
+    /// Runs `f` inside a parallel pipeline compilation worker (no-op on Metal; used by Vulkan
+    /// to avoid shared `VkPipelineCache` contention across worker threads).
+    pub fn with_compile_cache<R>(&self, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+
+    /// Flushes the on-disk binary archive if new pipelines were compiled.
+    pub fn flush_pipeline_cache(&self) {
+        self.0.flush_archive();
     }
 
     pub fn create_compute_pipeline(
@@ -1899,7 +1925,12 @@ impl CommandEncoder {
                         a.setClearColor(MTLClearColor { red: r, green: g, blue: b, alpha });
                     }
                 }
-                a.setStoreAction(MTLStoreAction::Store);
+                let memoryless = c.view.raw.storageMode() == MTLStorageMode::Memoryless;
+                a.setStoreAction(if memoryless || c.store == StoreOp::DontCare {
+                    MTLStoreAction::DontCare
+                } else {
+                    MTLStoreAction::Store
+                });
             }
             if let Some(depth) = &desc.depth {
                 let a = d.depthAttachment();
@@ -1911,7 +1942,12 @@ impl CommandEncoder {
                         a.setClearDepth(f64::from(z));
                     }
                 }
-                a.setStoreAction(MTLStoreAction::Store);
+                let memoryless = depth.view.raw.storageMode() == MTLStorageMode::Memoryless;
+                a.setStoreAction(if memoryless || depth.store == StoreOp::DontCare {
+                    MTLStoreAction::DontCare
+                } else {
+                    MTLStoreAction::Store
+                });
             }
             if let Some(t) = desc.timestamps {
                 let a = unsafe { d.sampleBufferAttachments().objectAtIndexedSubscript(0) };
