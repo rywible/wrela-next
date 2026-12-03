@@ -166,10 +166,10 @@ pub const HOST_FUNCTIONS: [HostFunction; 13] = [
 ];
 
 /// The debug flag buffer's words each pipeline's tally takes in a counting build (`wrela build
-/// --tally`, `wrela_ir::tally`): the work its invocations did this frame, the invocations, and
-/// its subgroups' streams (what each subgroup ran, each stretch once for its lanes), each as its
-/// low word and the carries out of it.
-pub const TALLY_WORDS: u32 = 6;
+/// --tally`, `wrela_ir::tally`): work, invocations, subgroup stream, dynamic storage buffer bytes,
+/// dynamic texture ops, dynamic atomic ops, 64-byte cache lines touched, 128-byte cache lines
+/// touched, and texture spatial cache lines touched (9 x 64-bit counters, each low word + carry).
+pub const TALLY_WORDS: u32 = 18;
 
 /// The export the host calls each frame.
 pub const EXPORT_FRAME: &str = "frame";

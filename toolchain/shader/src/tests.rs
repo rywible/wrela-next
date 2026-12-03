@@ -26,6 +26,7 @@ fn compute_pipeline(bindings: Vec<ResourceBinding>, uniform: Option<UniformBlock
         kept: 0,
         work: Vec::new(),
         unbounded: Vec::new(),
+        static_cost: None,
     }
 }
 
@@ -55,6 +56,7 @@ fn render_pipeline(bindings: Vec<ResourceBinding>) -> Pipeline {
         kept: 0,
         work: Vec::new(),
         unbounded: Vec::new(),
+        static_cost: None,
     }
 }
 

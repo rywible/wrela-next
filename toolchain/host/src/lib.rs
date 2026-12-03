@@ -57,6 +57,8 @@ mod pipeline_report;
 mod program;
 mod shared;
 #[cfg(feature = "gpu")]
+pub mod serve;
+#[cfg(feature = "gpu")]
 pub mod step;
 #[cfg(feature = "gpu")]
 pub mod voice;
@@ -112,6 +114,15 @@ pub enum Timing {
     /// each one's time is its own (on Apple GPUs passes overlap, and one pass's start to end
     /// holds others' work).
     Serial,
+}
+
+/// Outcome of an in-place shader hot-swap that keeps live VRAM buffers and settled stores intact.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy, Debug)]
+pub struct ShaderSwap {
+    pub hot_swapped: bool,
+    pub compiled_pipelines: usize,
+    pub swap_ms: f64,
 }
 
 /// How to run a program.
@@ -632,6 +643,58 @@ impl Host {
     /// are kept. For tests that each start fresh on one host (`wrela test`'s GPU frame tests).
     pub fn restart_with(&mut self, options: &Options) -> Result<()> {
         self.restart_in(self.dir.clone(), options)
+    }
+
+    /// Result of attempting an in-place shader hot-swap (`Host::swap_shaders_in_place`).
+    ///
+    /// Hot-swaps only when `game.wasm`, pipeline signatures/limits/work, and tally layout are
+    /// unchanged AND no `@strict` or conditional (e.g. one-shot bake) shader changed bytes;
+    /// otherwise returns `hot_swapped: false` so the caller restarts cleanly on the same GPU
+    /// device (still reusing all unchanged compiled pipelines).
+    pub fn swap_shaders_in_place(&mut self, dir: &Path) -> Result<ShaderSwap> {
+        let t0 = std::time::Instant::now();
+        let (manifest, wasm, shaders) = read_build(dir, true, self.options.relaxed_simd)?;
+        let new_wasm_hash = wrela_abi::ticks::wasm_hash(&wasm);
+        let compatible = new_wasm_hash == self.build.wasm_hash
+            && manifest.pipelines.len() == self.build.manifest.pipelines.len()
+            && manifest.tally_words == self.build.manifest.tally_words
+            && manifest.pipelines.iter().zip(&self.build.manifest.pipelines).enumerate().all(
+                |(i, (a, b))| {
+                    let shader_changed = shaders.get(i) != self.build.shaders.get(i);
+                    let safe_to_swap = !shader_changed || !a.strict;
+                    let work_ok = matches!(a.stage, wrela_abi::manifest::Stage::Render { .. })
+                        || a.work == b.work;
+                    safe_to_swap
+                        && a.stage == b.stage
+                        && a.uniform == b.uniform
+                        && a.bindings == b.bindings
+                        && a.debug_flag == b.debug_flag
+                        && a.requires == b.requires
+                        && a.sizes == b.sizes
+                        && a.standin == b.standin
+                        && a.conditional == b.conditional
+                        && work_ok
+                },
+            );
+        if !compatible {
+            return Ok(ShaderSwap {
+                hot_swapped: false,
+                compiled_pipelines: 0,
+                swap_ms: t0.elapsed().as_secs_f64() * 1e3,
+            });
+        }
+        let before = self.pipelines_built();
+        self.p().executor().swap_pipelines_in_place(&manifest, &shaders)?;
+        self.p().update_checker_work(&manifest);
+        let after = self.pipelines_built();
+        self.build.manifest = manifest;
+        self.build.shaders = shaders;
+        self.dir = dir.to_path_buf();
+        Ok(ShaderSwap {
+            hot_swapped: true,
+            compiled_pipelines: after.saturating_sub(before),
+            swap_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
     }
 
     /// Starts the build in `dir` afresh, keeping the device and unchanged pipelines. Nothing

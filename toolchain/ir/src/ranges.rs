@@ -559,6 +559,8 @@ impl FlowEnv {
     /// Updates local state for `Stmt::Store(p, v)`.
     pub fn record_store(&mut self, types: &Types, f: &Function, p: &Place, v: ValueId) {
         if let PlaceRoot::Local(l) = p.root {
+            // Any earlier SSA load from `l` no longer holds `l`'s current value.
+            self.load_of.retain(|_, loc| *loc != l);
             if p.path.is_empty() {
                 if let Some(r) = self.int_of(types, f, v) {
                     self.local_ints.insert(l, r);
@@ -576,6 +578,7 @@ impl FlowEnv {
         visit::walk(b, &mut |s| match s {
             Stmt::Store(Place { root: PlaceRoot::Local(l), .. }, _) => {
                 self.local_ints.remove(l);
+                self.load_of.retain(|_, loc| loc != l);
             }
             Stmt::Let(_, Expr::Call(g, args)) | Stmt::Eval(Expr::Call(g, args)) => {
                 if let Some(callee) = m.functions.get(g.index()) {
@@ -584,6 +587,7 @@ impl FlowEnv {
                             (a, p.mutable)
                         {
                             self.local_ints.remove(l);
+                            self.load_of.retain(|_, loc| loc != l);
                         }
                     }
                 }
@@ -890,6 +894,349 @@ fn negate_cmp(op: BinOp) -> BinOp {
     }
 }
 
+/// A statically proven invalid operation in GPU IR: definite NaN (negative `sqrt`/`inverse_sqrt`,
+/// negative `log`/`log2`, out-of-domain `asin`/`acos`, negative `pow` with non-integer exponent,
+/// `0.0 / 0.0`, float remainder by `0.0`, literal NaN) or integer division/remainder by zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefiniteNan {
+    pub function: String,
+    pub at: Option<wrela_diag::Span>,
+    pub detail: String,
+}
+
+/// Walks every function of a flattened GPU module with flow-sensitive interval analysis and
+/// reports operations that definitely produce NaN or perform integer division/remainder by zero.
+///
+/// Finite non-zero float division by zero (`±c / 0.0`) and `log(0.0)` produce IEEE `±inf`, not
+/// NaN, so they are not flagged.
+pub fn find_definite_nans(m: &Module) -> Vec<DefiniteNan> {
+    let mut out = Vec::new();
+    for f in &m.functions {
+        let mut checker = NanChecker {
+            m,
+            f,
+            env: FlowEnv::new(),
+            half: HashMap::new(),
+            here: None,
+            out: &mut out,
+        };
+        checker.block(&f.body);
+    }
+    out
+}
+
+/// Semi-bounded float interval `[lo, hi]` where `lo` may be `-inf` and `hi` may be `+inf`.
+#[derive(Clone, Copy, Debug)]
+struct HalfRange {
+    lo: f64,
+    hi: f64,
+}
+
+struct NanChecker<'a> {
+    m: &'a Module,
+    f: &'a Function,
+    env: FlowEnv,
+    half: HashMap<ValueId, HalfRange>,
+    here: Option<wrela_diag::Span>,
+    out: &'a mut Vec<DefiniteNan>,
+}
+
+impl<'a> NanChecker<'a> {
+    fn range_of(&self, v: ValueId) -> Option<HalfRange> {
+        if let Some((lo, hi)) = self.env.float_of(v) {
+            return Some(HalfRange { lo, hi });
+        }
+        if let Some(&h) = self.half.get(&v) {
+            return Some(h);
+        }
+        if self.env.is_nonneg_float(v) {
+            return Some(HalfRange { lo: 0.0, hi: f64::INFINITY });
+        }
+        None
+    }
+
+    fn record_half(&mut self, v: ValueId, e: &Expr) {
+        if let Some((lo, hi)) = self.env.float_of(v) {
+            self.half.insert(v, HalfRange { lo, hi });
+            return;
+        }
+        let r = match e {
+            Expr::Unary(UnOp::Neg, x) => self.range_of(*x).map(|h| HalfRange { lo: -h.hi, hi: -h.lo }),
+            Expr::Binary(BinOp::Add, a, b) => match (self.range_of(*a), self.range_of(*b)) {
+                (Some(a), Some(b)) => {
+                    let lo = if a.lo.is_finite() && b.lo.is_finite() { a.lo + b.lo } else { f64::NEG_INFINITY };
+                    let hi = if a.hi.is_finite() && b.hi.is_finite() { a.hi + b.hi } else { f64::INFINITY };
+                    Some(HalfRange { lo, hi })
+                }
+                _ => None,
+            },
+            Expr::Binary(BinOp::Sub, a, b) => match (self.range_of(*a), self.range_of(*b)) {
+                (Some(a), Some(b)) => {
+                    let lo = if a.lo.is_finite() && b.hi.is_finite() { a.lo - b.hi } else { f64::NEG_INFINITY };
+                    let hi = if a.hi.is_finite() && b.lo.is_finite() { a.hi - b.lo } else { f64::INFINITY };
+                    Some(HalfRange { lo, hi })
+                }
+                _ => None,
+            },
+            Expr::Binary(BinOp::Mul, a, b) => match (self.range_of(*a), self.range_of(*b)) {
+                (Some(a), Some(b)) if a.lo > 0.0 && b.lo > 0.0 => {
+                    let lo = a.lo * b.lo;
+                    let hi = if a.hi.is_finite() && b.hi.is_finite() { a.hi * b.hi } else { f64::INFINITY };
+                    Some(HalfRange { lo, hi })
+                }
+                _ => None,
+            },
+            Expr::Builtin(Builtin::Sqrt, xs) if xs.len() == 1 => {
+                self.range_of(xs[0]).filter(|h| h.lo >= 0.0).map(|h| HalfRange {
+                    lo: h.lo.sqrt(),
+                    hi: if h.hi.is_finite() { h.hi.sqrt() } else { f64::INFINITY },
+                })
+            }
+            Expr::Builtin(Builtin::Min, xs) if xs.len() == 2 => {
+                match (self.range_of(xs[0]), self.range_of(xs[1])) {
+                    (Some(a), Some(b)) => Some(HalfRange { lo: a.lo.min(b.lo), hi: a.hi.min(b.hi) }),
+                    (Some(a), None) => Some(HalfRange { lo: f64::NEG_INFINITY, hi: a.hi }),
+                    (None, Some(b)) => Some(HalfRange { lo: f64::NEG_INFINITY, hi: b.hi }),
+                    (None, None) => None,
+                }
+            }
+            Expr::Builtin(Builtin::Max, xs) if xs.len() == 2 => {
+                match (self.range_of(xs[0]), self.range_of(xs[1])) {
+                    (Some(a), Some(b)) => Some(HalfRange { lo: a.lo.max(b.lo), hi: a.hi.max(b.hi) }),
+                    (Some(a), None) => Some(HalfRange { lo: a.lo, hi: f64::INFINITY }),
+                    (None, Some(b)) => Some(HalfRange { lo: b.lo, hi: f64::INFINITY }),
+                    (None, None) => None,
+                }
+            }
+            Expr::Splat(x, _) | Expr::Extract(x, _) | Expr::Swizzle(x, _) => self.range_of(*x),
+            _ if self.env.is_nonneg_float(v) => Some(HalfRange { lo: 0.0, hi: f64::INFINITY }),
+            _ => None,
+        };
+        if let Some(h) = r {
+            self.half.insert(v, h);
+        }
+    }
+
+    fn report(&mut self, detail: String) {
+        self.out.push(DefiniteNan {
+            function: self.f.name.clone(),
+            at: self.here,
+            detail,
+        });
+    }
+
+    fn check_expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Const(Const::F32(x)) if x.is_nan() => {
+                self.report("constant f32 NaN".into());
+            }
+            Expr::Const(Const::F16(x)) if x.is_nan() => {
+                self.report("constant f16 NaN".into());
+            }
+            Expr::Const(Const::F64(x)) if x.is_nan() => {
+                self.report("constant f64 NaN".into());
+            }
+            Expr::Builtin(Builtin::Sqrt | Builtin::InverseSqrt, xs) if xs.len() == 1 => {
+                if let Some(r) = self.range_of(xs[0])
+                    && r.hi < 0.0
+                {
+                    self.report(format!(
+                        "`sqrt` of a strictly negative operand (upper bound {:.6})",
+                        r.hi
+                    ));
+                }
+            }
+            Expr::Builtin(Builtin::Log | Builtin::Log2, xs) if xs.len() == 1 => {
+                if let Some(r) = self.range_of(xs[0])
+                    && r.hi < 0.0
+                {
+                    self.report(format!(
+                        "`log` of a strictly negative operand (upper bound {:.6})",
+                        r.hi
+                    ));
+                }
+            }
+            Expr::Builtin(Builtin::Asin | Builtin::Acos, xs) if xs.len() == 1 => {
+                if let Some(r) = self.range_of(xs[0])
+                    && (r.lo > 1.0 || r.hi < -1.0)
+                {
+                    self.report(format!(
+                        "inverse trig operand outside [-1, 1] (proven [{:.6}, {:.6}])",
+                        r.lo, r.hi
+                    ));
+                }
+            }
+            Expr::Builtin(Builtin::Pow, xs) if xs.len() == 2 => {
+                if let (Some(base), Some(exp)) = (self.range_of(xs[0]), self.range_of(xs[1]))
+                    && base.hi < 0.0
+                    && (exp.lo - exp.hi).abs() < 1e-12
+                    && (exp.lo.fract()).abs() > 1e-9
+                {
+                    self.report(format!(
+                        "`pow` of a negative base (<= {:.6}) to non-integer exponent {:.6}",
+                        base.hi, exp.lo
+                    ));
+                }
+            }
+            Expr::Binary(BinOp::Div, a, b) => {
+                let ty = self.f.value_ty(*b);
+                let scalar = match self.m.types.get(ty) {
+                    TypeDef::Scalar(s) | TypeDef::Vector(s, _) => Some(*s),
+                    _ => None,
+                };
+                if let Some(s) = scalar {
+                    if s.is_float() {
+                        if let (Some(ra), Some(rb)) = (self.range_of(*a), self.range_of(*b))
+                            && ra.lo == 0.0
+                            && ra.hi == 0.0
+                            && rb.lo == 0.0
+                            && rb.hi == 0.0
+                        {
+                            self.report("float 0.0 / 0.0 produces NaN".into());
+                        }
+                    } else if s.is_int()
+                        && let Some(rb) = self.env.int_of(&self.m.types, self.f, *b)
+                        && rb.lo == 0
+                        && rb.hi == 0
+                    {
+                        self.report("integer division by zero".into());
+                    }
+                }
+            }
+            Expr::Binary(BinOp::Rem, _, b) => {
+                let ty = self.f.value_ty(*b);
+                let scalar = match self.m.types.get(ty) {
+                    TypeDef::Scalar(s) | TypeDef::Vector(s, _) => Some(*s),
+                    _ => None,
+                };
+                if let Some(s) = scalar {
+                    if s.is_float() {
+                        if let Some(rb) = self.range_of(*b)
+                            && rb.lo == 0.0
+                            && rb.hi == 0.0
+                        {
+                            self.report("float remainder by zero produces NaN".into());
+                        }
+                    } else if s.is_int()
+                        && let Some(rb) = self.env.int_of(&self.m.types, self.f, *b)
+                        && rb.lo == 0
+                        && rb.hi == 0
+                    {
+                        self.report("integer remainder by zero".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether narrowing `cond` to `truth` is statically contradictory (making that path unreachable).
+    fn cond_impossible(&self, cond: ValueId, truth: bool) -> bool {
+        if let Some(&inner) = self.env.not_defs.get(&cond) {
+            return self.cond_impossible(inner, !truth);
+        }
+        if let Some(&(op, a, b)) = self.env.bool_defs.get(&cond) {
+            if (op == BinOp::And && truth) || (op == BinOp::Or && !truth) {
+                return self.cond_impossible(a, truth) || self.cond_impossible(b, truth);
+            }
+            return false;
+        }
+        let Some(&(op, a, b)) = self.env.cmp_defs.get(&cond) else {
+            return false;
+        };
+        let eff = if truth { op } else { negate_cmp(op) };
+        let (Some(fa), Some(fb)) = (self.range_of(a), self.range_of(b)) else {
+            return false;
+        };
+        match eff {
+            BinOp::Lt => fa.lo >= fb.hi,
+            BinOp::Le => fa.lo > fb.hi,
+            BinOp::Gt => fa.hi <= fb.lo,
+            BinOp::Ge => fa.hi < fb.lo,
+            BinOp::Eq => fa.hi < fb.lo || fb.hi < fa.lo,
+            BinOp::Ne => fa.lo == fa.hi && fb.lo == fb.hi && fa.lo == fb.lo,
+            _ => false,
+        }
+    }
+
+    fn block(&mut self, body: &[Stmt]) {
+        for s in body {
+            match s {
+                Stmt::At(span) => self.here = Some(*span),
+                Stmt::Let(v, e) => {
+                    self.check_expr(e);
+                    self.env.record_let(&self.m.types, self.f, *v, e);
+                    self.record_half(*v, e);
+                }
+                Stmt::Eval(e) => self.check_expr(e),
+                Stmt::Store(p, v) => {
+                    self.env.record_store(&self.m.types, self.f, p, *v);
+                }
+                Stmt::If { cond, then, else_ } => {
+                    let saved_env = self.env.clone();
+                    let saved_half = self.half.clone();
+                    let saved_here = self.here;
+
+                    let then_impossible = self.cond_impossible(*cond, true);
+                    let else_impossible = self.cond_impossible(*cond, false);
+
+                    if !then_impossible {
+                        self.env.narrow_cond(&self.m.types, self.f, *cond, true);
+                        self.block(then);
+                    }
+                    let then_exits = then_impossible || always_exits(then);
+
+                    self.env = saved_env.clone();
+                    self.half = saved_half.clone();
+                    self.here = saved_here;
+                    if !else_impossible {
+                        self.env.narrow_cond(&self.m.types, self.f, *cond, false);
+                        self.block(else_);
+                    }
+                    let else_exits = else_impossible || always_exits(else_);
+
+                    self.env = saved_env;
+                    self.half = saved_half;
+                    self.here = saved_here;
+                    self.env.havoc_written(self.m, then);
+                    self.env.havoc_written(self.m, else_);
+                    if then_exits && else_exits {
+                        break;
+                    } else if then_exits {
+                        if self.cond_impossible(*cond, false) {
+                            break;
+                        }
+                        self.env.narrow_cond(&self.m.types, self.f, *cond, false);
+                    } else if else_exits {
+                        if self.cond_impossible(*cond, true) {
+                            break;
+                        }
+                        self.env.narrow_cond(&self.m.types, self.f, *cond, true);
+                    }
+                }
+                Stmt::Loop { body, continuing } => {
+                    self.env.havoc_written(self.m, body);
+                    self.env.havoc_written(self.m, continuing);
+                    let saved_env = self.env.clone();
+                    let saved_half = self.half.clone();
+                    self.block(body);
+                    // `continue` inside `body` jumps straight to `continuing`, bypassing any
+                    // post-dominator narrowings after `if c { continue }`, so analyze
+                    // `continuing` from the havoced loop-head environment.
+                    self.env = saved_env.clone();
+                    self.half = saved_half.clone();
+                    self.block(continuing);
+                    self.env = saved_env;
+                    self.half = saved_half;
+                    self.env.havoc_written(self.m, body);
+                    self.env.havoc_written(self.m, continuing);
+                }
+                Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Trap => break,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -979,5 +1326,68 @@ mod tests {
         // After `if id >= len { return }`, `oob` is false => `id < len`!
         env.narrow_cond(&m.types, &f, oob, false);
         assert!(env.in_storage_bounds(&m.types, &f, id, &PlaceRoot::Resource(buf)));
+    }
+
+    #[test]
+    fn find_definite_nans_catches_negative_sqrt_log_zero_div_zero_and_stale_load() {
+        let mut m = Module::default();
+        let f32_ty = m.types.f32();
+        let u32_ty = m.types.u32();
+        let bool_ty = m.types.bool();
+        let mut f = Function::new("bad", vec![Param::value("x", f32_ty)], None);
+        let mut body = Vec::new();
+        let x = f.let_(&mut body, f32_ty, Expr::Param(0));
+        let abs_x = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Abs, vec![x]));
+        let neg_abs = f.let_(&mut body, f32_ty, Expr::Unary(UnOp::Neg, abs_x));
+        let one = f.let_(&mut body, f32_ty, Expr::Const(Const::F32(1.0)));
+        let two = f.let_(&mut body, f32_ty, Expr::Const(Const::F32(2.0)));
+        let zero = f.let_(&mut body, f32_ty, Expr::Const(Const::F32(0.0)));
+        let strictly_neg = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Sub, neg_abs, one));
+        let _bad_sqrt = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Sqrt, vec![strictly_neg]));
+        let _bad_log = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Log, vec![strictly_neg]));
+        let _bad_div = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, zero, zero));
+        let _bad_rem = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Rem, x, zero));
+        // IEEE infinities (`2.0 / 0.0`, `1.0 / 0.0`, `log(0.0)`) are NOT NaN and must not be flagged.
+        let _inf1 = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, one, zero));
+        let _inf2 = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, two, zero));
+        let _neg_inf = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Log, vec![zero]));
+        // Guarded `sqrt(max(strictly_neg, 0.0))` must NOT be flagged.
+        let safe = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Max, vec![strictly_neg, zero]));
+        let _ok_sqrt = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Sqrt, vec![safe]));
+        f.body = body;
+        m.add_function(f);
+
+        let nans = find_definite_nans(&m);
+        assert_eq!(nans.len(), 4, "expected 4 definite NaNs, got {nans:?}");
+        assert!(nans[0].detail.contains("sqrt"));
+        assert!(nans[1].detail.contains("log"));
+        assert!(nans[2].detail.contains("0.0 / 0.0"));
+        assert!(nans[3].detail.contains("remainder by zero"));
+
+        // Verify stale `load_of` is invalidated by `record_store`: narrowing an old load must NOT
+        // overwrite the updated local's range.
+        let mut g = Function::new("stale", Vec::new(), None);
+        let loc = g.new_local("i", u32_ty);
+        let mut gbody = Vec::new();
+        let c0 = g.let_(&mut gbody, u32_ty, Expr::Const(Const::U32(0)));
+        let c5 = g.let_(&mut gbody, u32_ty, Expr::Const(Const::U32(5)));
+        let c10 = g.let_(&mut gbody, u32_ty, Expr::Const(Const::U32(10)));
+        gbody.push(Stmt::Store(Place::local(loc), c0));
+        let old = g.let_(&mut gbody, u32_ty, Expr::Load(Place::local(loc)));
+        gbody.push(Stmt::Store(Place::local(loc), c10));
+        let cmp = g.let_(&mut gbody, bool_ty, Expr::Binary(BinOp::Lt, old, c5));
+        let mut env = FlowEnv::new();
+        for s in &gbody {
+            match s {
+                Stmt::Let(v, e) => env.record_let(&m.types, &g, *v, e),
+                Stmt::Store(p, v) => env.record_store(&m.types, &g, p, *v),
+                _ => {}
+            }
+        }
+        env.narrow_cond(&m.types, &g, cmp, true);
+        let cur = g.let_(&mut gbody, u32_ty, Expr::Load(Place::local(loc)));
+        env.record_let(&m.types, &g, cur, &Expr::Load(Place::local(loc)));
+        let cur_r = env.int_of(&m.types, &g, cur);
+        assert_eq!(cur_r, Some(IntRange::point(10)));
     }
 }

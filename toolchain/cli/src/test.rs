@@ -27,13 +27,14 @@ pub fn run(args: &[String]) -> ExitCode {
     let bless = rest.iter().any(|a| *a == "--bless");
     let exact = rest.iter().any(|a| *a == "--exact");
     let standard_library = rest.iter().any(|a| *a == "--std");
+    let no_cache = rest.iter().any(|a| *a == "--no-cache");
     if (exact && (filter.is_empty() || bless)) || (standard_library && bless) {
         eprintln!("error: --exact needs a test name and cannot bless; --std cannot bless");
         return ExitCode::from(1);
     }
     let rest: Vec<String> = rest
         .into_iter()
-        .filter(|a| !matches!(a.as_str(), "--bless" | "--exact" | "--std"))
+        .filter(|a| !matches!(a.as_str(), "--bless" | "--exact" | "--std" | "--no-cache"))
         .cloned()
         .collect();
     let args = match crate::package_args(&rest, false) {
@@ -41,21 +42,20 @@ pub fn run(args: &[String]) -> ExitCode {
         Err(status) => return status,
     };
     let filter = filter.first().map(|f| f.as_str());
-    let out = if exact {
-        let name = filter.expect("--exact needs a name");
-        match wrela_driver::test_exact(&args.dir, name, standard_library) {
-            Ok(out) => out,
-            Err(count) => {
-                eprintln!("error: exact test `{name}` has {count} matches; expected one");
-                return ExitCode::from(1);
-            }
+    let out = match wrela_driver::test_with_options(
+        &args.dir,
+        filter,
+        standard_library,
+        bless,
+        exact,
+        no_cache,
+    ) {
+        Ok(out) => out,
+        Err(count) => {
+            let name = filter.unwrap_or("");
+            eprintln!("error: exact test `{name}` has {count} matches; expected one");
+            return ExitCode::from(1);
         }
-    } else if standard_library {
-        wrela_driver::test_std(&args.dir, filter)
-    } else if bless {
-        wrela_driver::test_blessing(&args.dir, filter)
-    } else {
-        wrela_driver::test(&args.dir, filter)
     };
     // A filter that chose nothing is an error, so a misspelt name can't look like a pass.
     if let Some(f) = filter

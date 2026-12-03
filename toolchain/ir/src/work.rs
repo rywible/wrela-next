@@ -1612,6 +1612,281 @@ pub fn weight(m: &Module, f: FuncId) -> u64 {
     go(m, f, &mut HashMap::new())
 }
 
+/// Computes the static machine-independent IR cost vector for a flattened GPU module (Level 1
+/// of `wrela-sim` and optional `--budget` build checks). Bit-exact across all machines.
+pub fn static_cost(m: &Module) -> wrela_abi::manifest::StaticCost {
+    use std::collections::HashSet;
+    let mut out = wrela_abi::manifest::StaticCost::default();
+    let mut peak_live: u32 = 0;
+
+    let scalar_count = |types: &Types, ty: TypeId| -> (Option<Scalar>, u32) {
+        match types.get(ty) {
+            TypeDef::Scalar(s) => (Some(*s), 1),
+            TypeDef::Vector(s, n) => (Some(*s), u32::from(*n)),
+            TypeDef::Matrix(c, r) => (Some(Scalar::F32), u32::from(*c) * u32::from(*r)),
+            _ => (None, 1),
+        }
+    };
+
+    let type_scalars = |types: &Types, ty: TypeId| -> u32 {
+        fn go(types: &Types, ty: TypeId, depth: u32) -> u32 {
+            if depth > 8 {
+                return 1;
+            }
+            match types.get(ty) {
+                TypeDef::Scalar(_) => 1,
+                TypeDef::Vector(_, n) => u32::from(*n),
+                TypeDef::Matrix(c, r) => u32::from(*c) * u32::from(*r),
+                TypeDef::Array(elem, len) => go(types, *elem, depth + 1).saturating_mul((*len).min(64)),
+                TypeDef::Struct { fields, .. } => {
+                    fields.iter().fold(0u32, |a, (_, ty)| a.saturating_add(go(types, *ty, depth + 1)))
+                }
+                _ => 1,
+            }
+        }
+        go(types, ty, 0)
+    };
+
+    let is_storage = |root: &PlaceRoot| -> bool {
+        matches!(
+            root,
+            PlaceRoot::Resource(r)
+                if matches!(
+                    m.resources.get(r.index()).map(|x| &x.kind),
+                    Some(ResourceKind::StorageRead | ResourceKind::StorageReadWrite)
+                )
+        )
+    };
+
+    let is_tex3d = |r: ResourceId| -> bool {
+        matches!(
+            m.resources.get(r.index()).map(|x| &x.kind),
+            Some(
+                ResourceKind::Texture { dim: TexDim::D3, .. }
+                    | ResourceKind::StorageTexture { dim: TexDim::D3, .. }
+            )
+        )
+    };
+
+    for f in &m.functions {
+        // Track invocation-varying values for `non_uniform_branches`.
+        let mut varying: HashSet<ValueId> = HashSet::new();
+        let mut varying_locals: HashSet<LocalId> = HashSet::new();
+        let entry_inputs: Option<&[BuiltinInput]> = m
+            .entry_points
+            .iter()
+            .find(|e| e.function.index() < m.functions.len() && std::ptr::eq(&m.functions[e.function.index()], f))
+            .map(|e| e.inputs.as_slice());
+
+        // Approximate peak live scalars: count scalar locals plus peak SSA values live across
+        // straight-line segments (last-use sweep over flat statement order).
+        let local_scalars: u32 = f
+            .locals
+            .iter()
+            .map(|l| type_scalars(&m.types, l.ty).min(32))
+            .fold(0u32, u32::saturating_add);
+
+        let mut flat_defs: Vec<(ValueId, u32)> = Vec::new();
+        let mut last_use: HashMap<ValueId, usize> = HashMap::new();
+        let mut idx = 0usize;
+        visit::walk(&f.body, &mut |s| {
+            let cur = idx;
+            idx += 1;
+            match s {
+                Stmt::Let(_, e) | Stmt::Eval(e) => e.for_each_value(&mut |u| {
+                    last_use.insert(u, cur);
+                }),
+                Stmt::Store(p, v) => {
+                    p.for_each_value(&mut |u| {
+                        last_use.insert(u, cur);
+                    });
+                    last_use.insert(*v, cur);
+                }
+                Stmt::If { cond, .. } => {
+                    last_use.insert(*cond, cur);
+                }
+                Stmt::Return(Some(v)) => {
+                    last_use.insert(*v, cur);
+                }
+                _ => {}
+            }
+            if let Stmt::Let(v, _) = s {
+                let (_, lanes) = scalar_count(&m.types, f.value_ty(*v));
+                flat_defs.push((*v, lanes));
+            }
+        });
+        // Sweep definitions & last-uses in statement order.
+        let mut events: Vec<(usize, i32)> = Vec::with_capacity(flat_defs.len() * 2);
+        let mut def_pos = HashMap::new();
+        let mut pos = 0usize;
+        visit::walk(&f.body, &mut |s| {
+            let cur = pos;
+            pos += 1;
+            if let Stmt::Let(v, _) = s {
+                def_pos.insert(*v, cur);
+            }
+        });
+        for (v, lanes) in &flat_defs {
+            if let Some(&start) = def_pos.get(v) {
+                let end = last_use.get(v).copied().unwrap_or(start);
+                if end > start {
+                    events.push((start, *lanes as i32));
+                    events.push((end, -(*lanes as i32)));
+                }
+            }
+        }
+        events.sort_by_key(|&(p, d)| (p, d));
+        let mut live: i32 = 0;
+        let mut max_ssa: u32 = 0;
+        for (_, d) in events {
+            live = (live + d).max(0);
+            max_ssa = max_ssa.max(live as u32);
+        }
+        peak_live = peak_live.max(local_scalars.saturating_add(max_ssa));
+
+        visit::walk(&f.body, &mut |s| {
+            let expr_varying = |e: &Expr, varying: &HashSet<ValueId>, varying_locals: &HashSet<LocalId>| -> bool {
+                let mut any = false;
+                e.for_each_value(&mut |u| {
+                    if varying.contains(&u) {
+                        any = true;
+                    }
+                });
+                if any {
+                    return true;
+                }
+                match e {
+                    Expr::EntryInput(i) => entry_inputs.and_then(|ins| ins.get(*i as usize)).is_none_or(|b| {
+                        !matches!(b, BuiltinInput::WorkgroupId | BuiltinInput::NumWorkgroups)
+                    }),
+                    Expr::Param(_) | Expr::Atomic(..) | Expr::Subgroup(..) => true,
+                    Expr::Load(p) => match p.root {
+                        PlaceRoot::Local(l) => varying_locals.contains(&l),
+                        _ => !p.path.is_empty(),
+                    },
+                    _ => false,
+                }
+            };
+
+            match s {
+                Stmt::Let(v, e) => {
+                    if expr_varying(e, &varying, &varying_locals) {
+                        varying.insert(*v);
+                    }
+                    let ty = f.value_ty(*v);
+                    let (sc, lanes) = scalar_count(&m.types, ty);
+                    match e {
+                        Expr::Load(p) if is_storage(&p.root) => {
+                            out.buf_loads = out.buf_loads.saturating_add(1);
+                        }
+                        Expr::Texture(op, r, _, _) if !op.is_query() => {
+                            if is_tex3d(*r) {
+                                out.tex3d = out.tex3d.saturating_add(1);
+                            } else {
+                                out.tex2d = out.tex2d.saturating_add(1);
+                            }
+                        }
+                        Expr::TextureStore(r, _) => {
+                            if is_tex3d(*r) {
+                                out.tex3d = out.tex3d.saturating_add(1);
+                            } else {
+                                out.tex2d = out.tex2d.saturating_add(1);
+                            }
+                        }
+                        Expr::Atomic(..) => {
+                            out.atomics = out.atomics.saturating_add(1);
+                        }
+                        Expr::Builtin(b, _) => match b {
+                            Builtin::Sqrt
+                            | Builtin::InverseSqrt
+                            | Builtin::Sin
+                            | Builtin::Cos
+                            | Builtin::Tan
+                            | Builtin::Asin
+                            | Builtin::Acos
+                            | Builtin::Atan
+                            | Builtin::Atan2
+                            | Builtin::Exp
+                            | Builtin::Exp2
+                            | Builtin::Log
+                            | Builtin::Log2
+                            | Builtin::Sinh
+                            | Builtin::Cosh
+                            | Builtin::Tanh
+                            | Builtin::Pow => {
+                                out.sfu = out.sfu.saturating_add(lanes);
+                            }
+                            _ => match sc {
+                                Some(Scalar::F16) => out.alu_f16 = out.alu_f16.saturating_add(lanes),
+                                Some(Scalar::F32 | Scalar::F64) => {
+                                    out.alu_f32 = out.alu_f32.saturating_add(lanes);
+                                }
+                                _ => out.alu_int = out.alu_int.saturating_add(lanes),
+                            },
+                        },
+                        Expr::Binary(op, _, _) => {
+                            if matches!(op, BinOp::Div | BinOp::Rem)
+                                && matches!(sc, Some(Scalar::F32 | Scalar::F16 | Scalar::F64))
+                            {
+                                out.sfu = out.sfu.saturating_add(lanes);
+                            } else {
+                                match sc {
+                                    Some(Scalar::F16) => {
+                                        out.alu_f16 = out.alu_f16.saturating_add(lanes);
+                                    }
+                                    Some(Scalar::F32 | Scalar::F64) => {
+                                        out.alu_f32 = out.alu_f32.saturating_add(lanes);
+                                    }
+                                    _ => out.alu_int = out.alu_int.saturating_add(lanes),
+                                }
+                            }
+                        }
+                        Expr::Unary(..) | Expr::Select { .. } | Expr::Convert(..) => match sc {
+                            Some(Scalar::F16) => out.alu_f16 = out.alu_f16.saturating_add(lanes),
+                            Some(Scalar::F32 | Scalar::F64) => {
+                                out.alu_f32 = out.alu_f32.saturating_add(lanes);
+                            }
+                            _ => out.alu_int = out.alu_int.saturating_add(lanes),
+                        },
+                        _ => {}
+                    }
+                }
+                Stmt::Eval(e) => match e {
+                    Expr::TextureStore(r, _) => {
+                        if is_tex3d(*r) {
+                            out.tex3d = out.tex3d.saturating_add(1);
+                        } else {
+                            out.tex2d = out.tex2d.saturating_add(1);
+                        }
+                    }
+                    Expr::Atomic(..) => {
+                        out.atomics = out.atomics.saturating_add(1);
+                    }
+                    _ => {}
+                },
+                Stmt::Store(p, val) => {
+                    if is_storage(&p.root) {
+                        out.buf_stores = out.buf_stores.saturating_add(1);
+                    }
+                    if let PlaceRoot::Local(l) = p.root
+                        && varying.contains(val)
+                    {
+                        varying_locals.insert(l);
+                    }
+                }
+                Stmt::If { cond, .. } => {
+                    if varying.contains(cond) {
+                        out.non_uniform_branches = out.non_uniform_branches.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    out.peak_live_scalars = peak_live;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
