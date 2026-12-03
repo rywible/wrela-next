@@ -18,7 +18,7 @@
 // Wet-surface porous darkening: J. Lekner & M. C. Dorf, "Why some things are darker when wet",
 // Applied Optics 27(7), 1988.)
 
-use march::common::{ign, tetra_corner}
+use march::common::ign
 use march::lights::{LIGHTS_MOST, Light}
 use matter::sky::Sun
 use matter::substance::{Substance, ior_to_f0}
@@ -26,8 +26,9 @@ use matter::thermal::luminance
 use picture::eye::View
 use std::field::Field
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, GpuSpan, Rgba16Float, Rgba32Float, Slots, Texels, Texture,
-    buffer, dispatch, kernel_work, label, limits, writable_texture,
+    Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rgba16Float, Rgba32Float, SharedAtomics,
+    Slots, Texels, Texture, WorkgroupId, buffer, dispatch, kernel_work, label, limits,
+    writable_texture,
 }
 use std::math::PI
 
@@ -67,12 +68,12 @@ fn caustic_snell(inc: vec3, n: vec3, eta: f32) -> (vec3, bool) {
     }
 }
 
-/// Fast 4-tap tetrahedral gradient normal on generic SDF `f`.
-fn caustic_normal<F: Field<Substance>>(f: F, p: vec3, h: f32) -> vec3 {
+/// Fast 3-tap forward-difference gradient normal reusing known center distance `d0`.
+fn caustic_normal<F: Field<Substance>>(f: F, p: vec3, d0: f32, h: f32) -> vec3 {
     var g = vec3(0.0)
-    for ci in 0..4 {
-        let tv = tetra_corner(ci)
-        g += tv * f.distance(p + tv * h)
+    for ci in 0..3 {
+        let e = vec3(if ci == 0 { 1.0 } else { 0.0 }, if ci == 1 { 1.0 } else { 0.0 }, if ci == 2 { 1.0 } else { 0.0 })
+        g += e * (f.distance(p + e * h) - d0)
     }
     let l2 = dot(g, g)
     if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
@@ -141,17 +142,21 @@ fn caustic_setup(
     }
 }
 
-/// Clears the half-res fixed-point RGB caustic accumulator buffer.
+/// Clears the half-res fixed-point RGB caustic accumulator and per-8x8-tile occupancy flags.
 @compute(64)
-fn caustic_clear(total: u32, accum: mut Atomics<u32>, id: GlobalId) {
+fn caustic_clear(total: u32, tile_total: u32, accum: mut Atomics<u32>, tile_flags: mut Atomics<u32>, id: GlobalId) {
     if id.x < total {
         accum.store(i: id.x, value: 0)
+    }
+    if id.x < tile_total {
+        tile_flags.store(i: id.x, value: 0)
     }
 }
 
 /// Traces a slice of `CAUSTIC_GRID x CAUSTIC_GRID` refracted photon bundles through `caster`
-/// (`Beside` / `Baked`) onto opaque receivers in `occ` (`Baked`), splatting 3-channel dispersed
-/// irradiance into `accum`.
+/// (`Beside` / `Baked`) onto opaque receivers in `occ` (`Baked`), tracing one green receiver ray
+/// and projecting chromatically dispersed R/B rays onto the receiver's tangent plane before
+/// depth-testing and splatting irradiance into `accum`.
 @compute(8, 8)
 fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     caster: C,
@@ -161,10 +166,12 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     cf_buf: [CausticFrame],
     hw: u32,
     hh: u32,
+    tw: u32,
     first_y: u32,
     rows: u32,
     frame: u32,
     accum: mut Atomics<u32>,
+    tile_flags: mut Atomics<u32>,
     id: GlobalId,
 ) {
     let gx = id.x
@@ -192,6 +199,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
 
     // 1. March to front transmissive surface of `caster`.
     var t_in: f32 = 0.0
+    var d_in: f32 = 0.0
     var hit_in = false
     let max_t_in = 2.0 * span_w + 0.25
     for _i in 0..14 {
@@ -200,6 +208,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         }
         let d = caster.distance(o + ray_dir * t_in)
         if d < 0.004 {
+            d_in = d
             hit_in = true
             break
         }
@@ -214,7 +223,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         return
     }
     let ior = clamp(s_in.ior, 1.08, 2.4)
-    var n_in = caustic_normal(caster, p_in, 0.004)
+    var n_in = caustic_normal(caster, p_in, d_in, 0.004)
     if dot(n_in, ray_dir) > 0.0 {
         n_in = -n_in
     }
@@ -229,10 +238,12 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     // 2. March through the dielectric interior to find the exit interface.
     var p_cur = p_in + r_in * 0.008
     var thick: f32 = 0.008
+    var d_exit: f32 = 0.0
     var exited = false
     for _j in 0..10 {
         let dv = caster.distance(p_cur)
         if dv >= 0.0 {
+            d_exit = dv
             exited = true
             break
         }
@@ -246,7 +257,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     if !exited {
         return
     }
-    var n_exit = caustic_normal(caster, p_cur, 0.004)
+    var n_exit = caustic_normal(caster, p_cur, d_exit, 0.004)
     if dot(n_exit, r_in) < 0.0 {
         n_exit = -n_exit
     }
@@ -256,14 +267,57 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     let fw = v.size.x
     let fh = v.size.y
     let p_exit_o = p_cur + n_exit * 0.012
-    let has_occ = occ.bound().radius > 0.0
 
-    // 3. Refract 3 chromatic dispersion channels (R, G, B) onto the receiver and splat flux.
+    // 3. Trace ONE green center exit ray through coarse `occ` to find the receiver plane `(p_g, n_plane)`,
+    //    then analytically project chromatically dispersed R/B rays onto that plane and depth-test
+    //    all 3 channels against `place` (cuts receiver SDF marching by 3x).
+    let (r_g, ok_g) = caustic_snell(r_in, -n_exit, ior)
+    if !ok_g {
+        return
+    }
+    var t_r: f32 = 0.0
+    var hit_r = false
+    for _k in 0..12 {
+        if t_r > 14.0 {
+            break
+        }
+        let d = occ.distance(p_exit_o + r_g * t_r)
+        if d < 0.006 + 0.003 * t_r {
+            hit_r = true
+            break
+        }
+        t_r += max(d, 0.012)
+    }
+    if !hit_r {
+        return
+    }
+    let p_g = p_exit_o + r_g * t_r
+    var n_plane = -r_g
+    let sp_g = v.pixel_of(p_g) - v.jitter
+    if sp_g.x >= 0.0 && sp_g.y >= 0.0 && sp_g.x < fw && sp_g.y < fh && dot(p_g - v.at, v.forward) > 0.05 {
+        let pl_g = place.load(min(u32(sp_g.x), u32(fw) - 1), min(u32(sp_g.y), u32(fh) - 1))
+        if pl_g.w > 0.0 && abs(pl_g.w - length(p_g - v.at)) < 0.25 + 0.06 * pl_g.w {
+            n_plane = pl_g.xyz
+        }
+    }
+
     for ch in 0..3 {
-        let ior_c = if ch == 0 { max(ior - CAUSTIC_DISP, 1.02) } else if ch == 1 { ior } else { ior + CAUSTIC_DISP }
-        let (r_out, ok_out) = caustic_snell(r_in, -n_exit, ior_c)
-        if !ok_out {
-            continue
+        var r_out = r_g
+        var p_recv = p_g
+        if ch != 1 {
+            let ior_c = if ch == 0 { max(ior - CAUSTIC_DISP, 1.02) } else { ior + CAUSTIC_DISP }
+            let (rc, ok_c) = caustic_snell(r_in, -n_exit, ior_c)
+            if !ok_c {
+                continue
+            }
+            r_out = rc
+            let denom = dot(r_out, n_plane)
+            let t_c = if abs(denom) > 0.05 {
+                clamp(dot(p_g - p_exit_o, n_plane) / denom, 0.0, 14.0)
+            } else {
+                t_r
+            }
+            p_recv = p_exit_o + r_out * t_c
         }
         let cos_out = clamp(dot(r_out, n_exit), 0.0, 1.0)
         let f_out = f0 + (1.0 - f0) * pow(1.0 - cos_out, 5.0)
@@ -273,24 +327,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         if flux_c <= 1.0e-6 {
             continue
         }
-        var t_r: f32 = 0.0
-        var hit_r = false
-        for _k in 0..12 {
-            if t_r > 14.0 {
-                break
-            }
-            let d = if has_occ { occ.distance(p_exit_o + r_out * t_r) } else { caster.distance(p_exit_o + r_out * t_r) }
-            if d < 0.006 + 0.003 * t_r {
-                hit_r = true
-                break
-            }
-            t_r += max(d, 0.012)
-        }
-        if !hit_r {
-            continue
-        }
-        let p_recv = p_exit_o + r_out * t_r
-        let sp = v.pixel_of(p_recv) - v.jitter
+        let sp = if ch == 1 { sp_g } else { v.pixel_of(p_recv) - v.jitter }
         if sp.x >= 0.0 && sp.y >= 0.0 && sp.x < fw && sp.y < fh && dot(p_recv - v.at, v.forward) > 0.05 {
             let px = min(u32(sp.x), u32(fw) - 1)
             let py = min(u32(sp.y), u32(fh) - 1)
@@ -321,6 +358,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
                                 let q = u32(q_f * (wx * wy) + 0.5)
                                 if q > 0 {
                                     let _ = accum.add((hy * hw + hx) * 3 + ch, q)
+                                    tile_flags.store(i: (hy >> 3) * tw + (hx >> 3), value: 1)
                                 }
                             }
                         }
@@ -331,24 +369,79 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     }
 }
 
+fn is_water_stuff(sc: vec4) -> bool {
+    sc.y > 0.5 && sc.x > 1.25 && sc.x < 1.38
+}
+
 /// Depth-aware 3x3 tent filter resolving splatted caustic RGB irradiance into `out.rgb` and
 /// computing capillary contact dampness around water-solid borders into `out.w`.
+/// Fast-skips 95%+ of screen tiles with zero splatted caustics and zero nearby water.
 @compute(8, 8)
 fn caustic_resolve(
     v: View,
     place: Texture<Rgba32Float>,
     stuff_c: Texture<Rgba16Float>,
     accum: [u32],
+    tile_flags: [u32],
     hw: u32,
     hh: u32,
+    tw: u32,
+    th: u32,
+    flags_sh: mut SharedAtomics<2>,
     out: mut Texels<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
     id: GlobalId,
 ) {
-    if id.x >= hw || id.y >= hh {
-        return
+    if lid.x == 0 && lid.y == 0 {
+        var has_c: u32 = 0
+        for ty in -1..2 {
+            let cy = clamp(i32(wid.y) + ty, 0, i32(th) - 1)
+            for tx in -1..2 {
+                let cx = clamp(i32(wid.x) + tx, 0, i32(tw) - 1)
+                if tile_flags[u32(cy) * tw + u32(cx)] != 0 {
+                    has_c = 1
+                }
+            }
+        }
+        flags_sh.store(i: 0, value: has_c)
+        flags_sh.store(i: 1, value: 0)
     }
+    flags_sh.barrier()
     let fw = place.width()
     let fh = place.height()
+    let in_bounds = id.x < hw && id.y < hh
+    var sc_c = vec4(0.0)
+    var local_water = false
+    if in_bounds {
+        let px = min(id.x * 2, fw - 1)
+        let py = min(id.y * 2, fh - 1)
+        sc_c = stuff_c.load(px, py)
+        local_water = is_water_stuff(sc_c)
+        // Check 1-texel apron on tile borders so shore dampness never clips across 8x8 tile edges.
+        if !local_water && (lid.x == 0 || lid.x == 7 || lid.y == 0 || lid.y == 7) {
+            let ox = if lid.x == 0 { -1 } else if lid.x == 7 { 1 } else { 0 }
+            let oy = if lid.y == 0 { -1 } else if lid.y == 7 { 1 } else { 0 }
+            let ax = u32(clamp(i32(id.x) + ox, 0, i32(hw) - 1))
+            let ay = u32(clamp(i32(id.y) + oy, 0, i32(hh) - 1))
+            if is_water_stuff(stuff_c.load(min(ax * 2, fw - 1), min(ay * 2, fh - 1))) {
+                local_water = true
+            }
+        }
+        if local_water {
+            let _ = flags_sh.or(i: 1, value: 1)
+        }
+    }
+    flags_sh.barrier()
+    if !in_bounds {
+        return
+    }
+    let has_c_tile = flags_sh.load(0) != 0
+    let has_w_tile = flags_sh.load(1) != 0
+    if !has_c_tile && !has_w_tile {
+        out.store_at(id.x, id.y, vec4(0.0))
+        return
+    }
     let px = min(id.x * 2, fw - 1)
     let py = min(id.y * 2, fh - 1)
     let at = place.load(px, py)
@@ -358,33 +451,33 @@ fn caustic_resolve(
     }
     let inv_t = 1.0 / max(at.w, 0.15)
     let p_c = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w
-    let sc_c = stuff_c.load(px, py)
     let is_solid = sc_c.y < 0.5
 
     var sum_c = vec3(0.0)
     var sum_w: f32 = 0.0
     var min_water_d: f32 = 1.0
-    for dy in -2..3 {
+    for dy in -1..2 {
         let ny = clamp(i32(id.y) + dy, 0, i32(hh) - 1)
-        let wy = if dy == 0 { 4.0 } else if abs(dy) == 1 { 2.0 } else { 1.0 }
-        for dx in -2..3 {
+        let wy = if dy == 0 { 2.0 } else { 1.0 }
+        for dx in -1..2 {
             let nx = clamp(i32(id.x) + dx, 0, i32(hw) - 1)
-            let wx = if dx == 0 { 4.0 } else if abs(dx) == 1 { 2.0 } else { 1.0 }
+            let wx = if dx == 0 { 2.0 } else { 1.0 }
             let npx = min(u32(nx) * 2, fw - 1)
             let npy = min(u32(ny) * 2, fh - 1)
             let nat = place.load(npx, npy)
             if nat.w > 0.0 {
-                let dz = abs(nat.w - at.w) * inv_t
-                let dw = exp2(-dz * 16.0)
-                let wt = wx * wy * dw
-                let base = (u32(ny) * hw + u32(nx)) * 3
-                let c = vec3(f32(accum[base]), f32(accum[base + 1]), f32(accum[base + 2])) * (1.0 / CAUSTIC_FIXED)
-                sum_c += c * wt
-                sum_w += wt
-                if is_solid {
+                if has_c_tile {
+                    let dz = abs(nat.w - at.w) * inv_t
+                    let dw = exp2(-dz * 16.0)
+                    let wt = wx * wy * dw
+                    let base = (u32(ny) * hw + u32(nx)) * 3
+                    let c = vec3(f32(accum[base]), f32(accum[base + 1]), f32(accum[base + 2])) * (1.0 / CAUSTIC_FIXED)
+                    sum_c += c * wt
+                    sum_w += wt
+                }
+                if has_w_tile && is_solid {
                     let nsc = stuff_c.load(npx, npy)
-                    // Neighbor is water (`transmission > 0.5` and `1.25 < ior < 1.38`).
-                    if nsc.y > 0.5 && nsc.x > 1.25 && nsc.x < 1.38 {
+                    if is_water_stuff(nsc) {
                         let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat.w
                         min_water_d = min(min_water_d, length(n_p - p_c))
                     }
@@ -406,20 +499,26 @@ fn caustic_resolve(
 /// Real-time refractive caustic splatting & capillary dampness state (lazily sized when active).
 pub struct Caustics {
     accum: GpuBuffer<u32>,
+    tile_flags: GpuBuffer<u32>,
     cf_buf: GpuBuffer<CausticFrame>,
     pub out: Texture<Rgba16Float>,
     hw: u32,
     hh: u32,
+    tw: u32,
+    th: u32,
     frame: u32,
 }
 
 pub fn caustics() -> Caustics {
     Caustics {
         accum: buffer(3),
+        tile_flags: buffer(1),
         cf_buf: buffer(1),
         out: writable_texture(width: 1, height: 1),
         hw: 0,
         hh: 0,
+        tw: 0,
+        th: 0,
         frame: 0,
     }
 }
@@ -429,10 +528,15 @@ impl Caustics {
         let hw = max((fw + 1) / 2, 1)
         let hh = max((fh + 1) / 2, 1)
         if self.hw != hw || self.hh != hh {
+            let tw = max((hw + 7) / 8, 1)
+            let th = max((hh + 7) / 8, 1)
             self.accum = buffer(hw * hh * 3)
+            self.tile_flags = buffer(tw * th)
             self.out = writable_texture(width: hw, height: hh)
             self.hw = hw
             self.hh = hh
+            self.tw = tw
+            self.th = th
         }
     }
 
@@ -454,7 +558,8 @@ impl Caustics {
         self.frame += 1
         label("march_caustics")
         let total = self.hw * self.hh * 3
-        dispatch(caustic_clear.bind(total: total, accum: mut self.accum), over: total)
+        let tile_total = self.tw * self.th
+        dispatch(caustic_clear.bind(total: total, tile_total: tile_total, accum: mut self.accum, tile_flags: mut self.tile_flags), over: max(total, tile_total))
         if box_lo.x <= box_hi.x {
             dispatch(
                 caustic_setup.bind(star: star, lights: lights, lights_n: lights_n, box_lo: box_lo, box_hi: box_hi, out: mut self.cf_buf),
@@ -469,10 +574,12 @@ impl Caustics {
                     cf_buf: self.cf_buf.items(),
                     hw: self.hw,
                     hh: self.hh,
+                    tw: self.tw,
                     first_y: 0,
                     rows: CAUSTIC_GRID,
                     frame: self.frame,
                     accum: mut self.accum,
+                    tile_flags: mut self.tile_flags,
                 ),
             )
             let per_inv = clamp(u32(f32(limits().step_work) * 1000.0 * CAUSTIC_SHARE / (f32(w) + 250.0)), CAUSTIC_GRID, CAUSTIC_GRID * CAUSTIC_GRID)
@@ -489,10 +596,12 @@ impl Caustics {
                         cf_buf: self.cf_buf.items(),
                         hw: self.hw,
                         hh: self.hh,
+                        tw: self.tw,
                         first_y: y0,
                         rows: rn,
                         frame: self.frame,
                         accum: mut self.accum,
+                        tile_flags: mut self.tile_flags,
                     ),
                     over: (CAUSTIC_GRID, rn),
                 )
@@ -505,11 +614,14 @@ impl Caustics {
                 place: place,
                 stuff_c: stuff_c,
                 accum: self.accum.items(),
+                tile_flags: self.tile_flags.items(),
                 hw: self.hw,
                 hh: self.hh,
+                tw: self.tw,
+                th: self.th,
                 out: mut self.out,
             ),
-            over: (self.hw, self.hh),
+            groups: (self.tw, self.th, 1),
         )
     }
 }

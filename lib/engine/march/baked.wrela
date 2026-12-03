@@ -606,17 +606,15 @@ impl Baked {
         let w = key_word(k, c) + 1
         let b = bucket_of(w - 1, c.z, self.mask) * WAYS
         var slot = NO_SLOT
-        var more = true
         for j in 0..WAYS {
-            if more {
-                let e = texel_of(b + j)
-                let v = t.load(x: e.x, y: e.y, z: e.z)
-                if v.x == 0 {
-                    more = false
-                } else if v.x == w && (v.y >> 19) == c.z {
-                    slot = v.y & 524287
-                    more = false
-                }
+            let e = texel_of(b + j)
+            let v = t.load(x: e.x, y: e.y, z: e.z)
+            if v.x == 0 {
+                break
+            }
+            if v.x == w && (v.y >> 19) == c.z {
+                slot = v.y & 524287
+                break
             }
         }
         slot
@@ -844,12 +842,14 @@ impl Baked {
         }
         let what = cell_what(w)
         if what == SAMPLES {
-            let np = self.node(cell_node(w), 0)
-            if np.w > 0.5 {
-                let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
-                let wc = min(u32(floor(lc)), LEVELS - 1)
-                let fc = if wc + 1 < LEVELS { lc - f32(wc) } else { 0.0 }
-                return (self.samples_far(q, wc, fc), w, q)
+            if want + 1 < LEVELS {
+                let np = self.node(cell_node(w), 0)
+                if np.w > 0.5 {
+                    let lc = clamp(curv_want(self.asked(p), length(p - self.eye) * self.pixel, np, self.fine), 0.0, f32(LEVELS - 1))
+                    let wc = min(u32(floor(lc)), LEVELS - 1)
+                    let fc = if wc + 1 < LEVELS { lc - f32(wc) } else { 0.0 }
+                    return (self.samples_far(q, wc, fc), w, q)
+                }
             }
             return (self.samples_far(q, want, fr), w, q)
         }
@@ -945,32 +945,38 @@ impl Surface for Baked {
         if c == NO_CELL {
             return max(self.grid.beyond(p), self.grid.slack)
         }
-        let (want, fr) = self.level_at(p)
         // (No instance the cell does not list comes nearer it than its bound.)
         var f = bitcast_f32(self.near_word(c + 1))
         let (h, g) = self.holders(c, p, mut f)
         if h.x == NO_CELL {
             return f
         }
-        // Each holder's in the order of their numbers: a body's parts, one after another, folded
-        // by its join in its order (`matter::world::Joined`), the rest the least. (A part whose box
-        // does not hold `p` is farther than its join's reach: it leaves the join as it is.)
+        let (want, fr) = self.level_at(p)
+        // Single-site `instance_far` loop (keeps SPIR-V/MSL code size and register pressure low so
+        // occupancy stays high) with fast single-holder exit (~95% of queries skip sort + `joined`).
+        let single = h.y == NO_CELL
         var after: u32 = 0
         var body = NO_CELL
         var joined: f32 = 1.0e30
         for _n in 0..HELD {
-            var i = NO_CELL
-            for j in 0..HELD {
-                let e = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else if j == 3 { h.w } else if j == 4 { g.x } else if j == 5 { g.y } else if j == 6 { g.z } else { g.w }
-                if e != NO_CELL && e >= after && (i == NO_CELL || e < i) {
-                    i = e
+            var i = h.x
+            if !single {
+                i = NO_CELL
+                for j in 0..HELD {
+                    let e = if j == 0 { h.x } else if j == 1 { h.y } else if j == 2 { h.z } else if j == 3 { h.w } else if j == 4 { g.x } else if j == 5 { g.y } else if j == 6 { g.z } else { g.w }
+                    if e != NO_CELL && e >= after && (i == NO_CELL || e < i) {
+                        i = e
+                    }
                 }
+                if i == NO_CELL {
+                    break
+                }
+                after = i + 1
             }
-            if i == NO_CELL {
-                break
-            }
-            after = i + 1
             let (d, _, _) = self.instance_far(i, p, want, fr)
+            if single {
+                return min(f, d)
+            }
             let (b, k) = self.joined(i)
             if k > 0.0 {
                 if b != body {

@@ -1,17 +1,17 @@
 // Deferred per-pixel patterned finish pass (`Store::finished`): 16x16 screen tile classification,
 // indirect tile draw setup, temporal finish reuse, and zero-level-set surface pull.
 
-use march::baked::{LEVELS, NO_SLOT, PLACE_WORDS, TEX, brick_at, placing_of}
+use march::baked::{BRICK, NO_SLOT, PLACE_WORDS, TEX, placing_of}
 use march::proof::{discard_proven, prove_another_kind}
-use march::store::boxes::{VIS_PLANE_BIT, brick_read}
-use march::store::cache::{KINDS, found_in}
+use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
+use march::store::cache::KINDS
 use matter::matter::Matter
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
 use std::field::Field
 use std::gpu::{
     Atomics, ClipPosition, DrawArgs, FragCoord, GlobalId, InstanceIndex, LocalId, R16Float,
-    R32Uint, Rg16Float, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots,
+    R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots,
     Targets4, Texture, Texture3d, VertexIndex, WorkgroupId,
 }
 
@@ -33,30 +33,18 @@ pub(package) const FINISH_WORK_MOST: u32 = 32768
 /// 8, are worked out afresh each frame, in turn: what the store bakes reaches every pixel.)
 /// The baked distance in `atlas` at store-space point `q` from level `k` up (first present
 /// brick), or `1.0e30` if none is in the store.
-fn store_dist_at(
+/// Samples baked distance directly inside brick `slot`'s `[lo, lo + BRICK * voxel]` bounds.
+fn slot_dist_at(
     q: vec3,
-    k: u32,
-    origin: vec3,
-    fine: f32,
-    mask: u32,
-    ax: u32,
-    ay: u32,
-    dims: vec3,
-    kept: [u32],
+    lo: vec3,
+    inv_voxel: f32,
+    s0: vec3,
+    inv_dims: vec3,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
 ) -> f32 {
-    for step in 0..LEVELS {
-        let lv = k + step
-        if lv < LEVELS {
-            let c = brick_at(q, origin, fine, lv)
-            let sl = found_in(kept, mask, lv, c)
-            if sl != NO_SLOT {
-                return brick_read(sl, q, c, lv, origin, fine, ax, ay, dims, atlas, smp)
-            }
-        }
-    }
-    1.0e30
+    let u = clamp((q - lo) * inv_voxel, vec3(0.0), vec3(f32(BRICK)))
+    atlas.sample_level(smp, (s0 + u) * inv_dims)
 }
 
 @fragment
@@ -79,17 +67,16 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     last_n: Texture<Rgba16Float>,
     origin: vec3,
     fine: f32,
-    bias: f32,
-    mask: u32,
     ax: u32,
     ay: u32,
     az: u32,
-    kept: [u32],
+    keys: [u32],
     atlas: Texture3d<R16Float>,
     smp: Sampler,
     vis_slot: Texture<Rg32Uint>,
-    strain: Texture<Rg16Float>,
+    strain: Texture<Rgba16Float>,
     has_strain: u32,
+    same_view: u32,
     fresh: u32,
 ) -> Targets4<vec4, vec4, vec4, vec4> {
     let x = u32(pixel.position.x)
@@ -102,28 +89,42 @@ pub(package) fn finish_fs<M: Field<Substance>>(
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    let st = if has_strain != 0 { strain.load(x, y) } else { vec2(0.0) }
-    let d = v.ray(pixel.position.xy)
-    let p = v.at + d * at.w
+    let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
     let fp = v.pixel() * at.w
     // (An instance that moved since the last frame's finishes: its point then is not its point now.)
     if reuse != 0 && st.y <= 0.0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % max(fresh, 1) != 0 {
-        let lp = lv.pixel_of(p) - lv.jitter
-        if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p - lv.at, lv.forward) > 0.0 {
-            let lx = u32(lp.x)
-            let ly = u32(lp.y)
-            let was = last_place.load(lx, ly)
-            let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
-            if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p) < FINISH_SAME * fp {
+        if same_view != 0 {
+            let was = last_place.load(x, y)
+            if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at.w) < FINISH_SAME * fp {
                 return Targets4 {
-                    first: last_a.load(lx, ly),
-                    second: last_b.load(lx, ly),
-                    third: last_c.load(lx, ly),
-                    fourth: last_n.load(lx, ly),
+                    first: last_a.load(x, y),
+                    second: last_b.load(x, y),
+                    third: last_c.load(x, y),
+                    fourth: last_n.load(x, y),
+                }
+            }
+        } else {
+            let d0 = v.ray(pixel.position.xy)
+            let p0 = v.at + d0 * at.w
+            let lp = lv.pixel_of(p0) - lv.jitter
+            if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p0 - lv.at, lv.forward) > 0.0 {
+                let lx = u32(lp.x)
+                let ly = u32(lp.y)
+                let was = last_place.load(lx, ly)
+                let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
+                if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p0) < FINISH_SAME * fp {
+                    return Targets4 {
+                        first: last_a.load(lx, ly),
+                        second: last_b.load(lx, ly),
+                        third: last_c.load(lx, ly),
+                        fourth: last_n.load(lx, ly),
+                    }
                 }
             }
         }
     }
+    let d = v.ray(pixel.position.xy)
+    let p = v.at + d * at.w
     // Pull a face hit from the half-pixel stop tolerance along the ray onto the baked zero level
     // set (reading `atlas`, never invoking the field's distance code) before asking its finish:
     // grazing surfaces otherwise shift across fine grain. Analytic planes are already exact on d=0.
@@ -131,21 +132,28 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     var pull_t: f32 = 0.0
     let cos_in = -dot(d, at.xyz)
     let vis = vis_slot.load(x, y).x
-    if cos_in > 0.15 && (vis & VIS_PLANE_BIT) == 0 {
-        let k = u32(clamp(floor(log2(max(fp, 1.0e-9) / fine) + bias), 0.0, f32(LEVELS - 1)))
-        let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
-        let f0 = store_dist_at(q, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+    if cos_in > 0.15 && (vis & (VIS_PLANE_BIT | VIS_JOINED_BIT)) == 0 {
+        let slot = vis & 524287
+        let key = keys[slot * 2] - 1
+        let k = (key >> 26) & 7
+        let voxel = fine * f32(1 << k)
+        let inv_voxel = 1.0 / voxel
+        let side = voxel * f32(BRICK)
+        let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(keys[slot * 2 + 1])) * side
+        let inv_dims = vec3(1.0 / f32(ax * TEX), 1.0 / f32(ay * TEX), 1.0 / f32(az * TEX))
+        let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
+        let f0 = slot_dist_at(q, lo, inv_voxel, s0, inv_dims, atlas, smp)
         if abs(f0) < 0.75 * fp {
             let d_loc = pl.way_to_store(d)
             let dt1 = clamp(f0 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
             let q1 = q + d_loc * dt1
-            let f1 = store_dist_at(q1, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+            let f1 = slot_dist_at(q1, lo, inv_voxel, s0, inv_dims, atlas, smp)
             if abs(f1) < abs(f0) {
                 q = q1
                 pull_t += dt1
                 let dt2 = clamp(f1 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
                 let q2 = q + d_loc * dt2
-                let f2 = store_dist_at(q2, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+                let f2 = slot_dist_at(q2, lo, inv_voxel, s0, inv_dims, atlas, smp)
                 if abs(f2) < abs(f1) {
                     q = q2
                     pull_t += dt2
@@ -153,7 +161,7 @@ pub(package) fn finish_fs<M: Field<Substance>>(
             } else {
                 let dtc = clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
                 let qc = q + d_loc * dtc
-                let fc = store_dist_at(qc, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
+                let fc = slot_dist_at(qc, lo, inv_voxel, s0, inv_dims, atlas, smp)
                 if abs(fc) < abs(f0) {
                     q = qc
                     pull_t += dtc
@@ -249,17 +257,9 @@ pub(package) fn finish_tiles(
     }
 }
 
-/// Number of indirect draw slices for cold (`reuse == 0`), high-res (`> 1.2 Mpx`), or moving
-/// heavy patterned finishes so no single render pass exceeds the 50 ms GPU guard.
+/// Number of indirect draw slices for cold (`reuse == 0`) or moving heavy patterned finishes
+/// so no single render pass exceeds the 50 ms GPU guard.
 pub(package) const FIN_SLICES: u32 = 16
-
-/// Copies joined-body seam fold relief from `strain.x` into `shade_n.x` for uniform joined bodies
-/// that skip `finish_fs` (preserving exact parity with `StrainedJoined` field truth).
-@fragment
-pub(package) fn strain_to_shade_n_fs(pixel: FragCoord, strain: Texture<Rg16Float>) -> vec4 {
-    let st = strain.load(u32(pixel.position.x), u32(pixel.position.y))
-    vec4(st.x, 0.0, 0.0, 0.0)
-}
 
 /// Builds one full indirect `DrawArgs` per kind (`0..KINDS`) plus `FIN_SLICES` sliced `DrawArgs`
 /// per kind (`KINDS..KINDS * (1 + FIN_SLICES)`) from `finish_tiles` counts.

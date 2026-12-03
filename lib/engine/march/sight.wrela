@@ -123,7 +123,7 @@ impl Sight {
         self.march.size(width, height)
         self.march.moves_n = self.store.motions(mut self.march.moves)
         self.march.set_motion(self.store.has_joined())
-        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, self.march.moves.items(), self.march.moves_n, mut self.march.motion)
+        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.shade_n, mut self.march.which, self.march.moves.items(), self.march.moves_n, mut self.march.motion)
         self.march.over(true)
         self.march.given(true)
         self.march.only(1)
@@ -141,12 +141,13 @@ impl Sight {
         if self.store.take_reshape_boost() {
             self.march.radiance.boost()
         }
-        self.march.radiance.update(stored, v, self.march.drawn.place, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, self.march.lights.any_switched)
+        self.march.radiance.update(stored_shadow, v, self.march.drawn.place, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, self.march.lights.any_switched)
         self.truth.lent = Some(self.march.radiance.field())
         let has_trans = self.store.has_transmissive()
         if has_trans && !self.march.is_unprobed() {
             let (t_lo, t_hi) = self.store.transmissive_bounds()
-            self.march.caustics.update(stored, stored, v, self.march.drawn.place, self.march.stuff_c, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
+            let stored_caustic = self.store.seen(eye.at, v.pixel(), self.bias + 2.0)
+            self.march.caustics.update(stored_caustic, stored_shadow, v, self.march.drawn.place, self.march.stuff_c, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
             self.march.set_caustics(true)
         } else {
             self.march.set_caustics(false)
@@ -154,7 +155,7 @@ impl Sight {
         self.march.set_transmissive(has_trans)
         self.march.set_bump(self.store.has_bump())
         self.march.only(4)
-        self.march.draw_in_shadowed(one(stored), stored, NoMedium {}, sky, look, eye, width, height)
+        self.march.draw_in_shadowed(one(stored), stored, stored_shadow, NoMedium {}, sky, look, eye, width, height)
         self.march.only(7)
         v
     }
@@ -190,7 +191,7 @@ impl Sight {
         self.march.size(width, height)
         self.march.moves_n = self.store.motions(mut self.march.moves)
         self.march.set_motion(self.store.has_joined())
-        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, self.march.moves.items(), self.march.moves_n, mut self.march.motion)
+        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.shade_n, mut self.march.which, self.march.moves.items(), self.march.moves_n, mut self.march.motion)
         self.store.finished(still, v, self.march.drawn.place, self.march.which, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.shade_n)
         self.grains.stepped(swarm, stored)
         self.grains.drawn(swarm, v, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, mut self.store.depth)
@@ -215,7 +216,6 @@ impl Sight {
         self.march.sun_half_both(one(stored), moving, v, star, ox: ox, oy: oy)
         self.store.sun_kept(v, star.way, self.march.sun_half_b, self.march.drawn.place, stride: 2, ox: ox, oy: oy)
         self.march.sun_set_two(true)
-        let both = Beside { stored, moving: matter(moving.field()) }
         var moving_things: Vec<Thing> = Vec::new()
         moving.things(mut moving_things)
         var mh = Hasher::new()
@@ -290,7 +290,7 @@ impl Sight {
             let both_shadow = Beside { stored: stored_shadow, moving: matter(moving.field()) }
             self.march.lights.cast(both_shadow)
         }
-        self.march.radiance.update(stored, v, self.march.drawn.place, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, self.march.lights.any_switched)
+        self.march.radiance.update(stored_shadow, v, self.march.drawn.place, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, self.march.lights.any_switched)
         let store_trans = self.store.has_transmissive()
         let mov_trans = moving.field().field_facts().may_transmit
         if (store_trans || mov_trans) && !self.march.is_unprobed() {
@@ -306,7 +306,16 @@ impl Sight {
                     }
                 }
             }
-            self.march.caustics.update(both, stored, v, self.march.drawn.place, self.march.stuff_c, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
+            if store_trans && mov_trans {
+                let stored_caustic = self.store.seen(eye.at, v.pixel(), self.bias + 2.0)
+                let both_caustic = Beside { stored: stored_caustic, moving: matter(moving.field()) }
+                self.march.caustics.update(both_caustic, stored_shadow, v, self.march.drawn.place, self.march.stuff_c, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
+            } else if store_trans {
+                let stored_caustic = self.store.seen(eye.at, v.pixel(), self.bias + 2.0)
+                self.march.caustics.update(stored_caustic, stored_shadow, v, self.march.drawn.place, self.march.stuff_c, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
+            } else {
+                self.march.caustics.update(moving.field(), stored_shadow, v, self.march.drawn.place, self.march.stuff_c, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
+            }
             self.march.set_caustics(true)
         } else {
             self.march.set_caustics(false)
@@ -314,7 +323,7 @@ impl Sight {
         self.march.set_transmissive(store_trans)
         self.march.set_bump(self.store.has_bump())
         self.march.only(4)
-        self.march.draw_beside_lit(moving, stored, medium, sky, look, eye, width, height)
+        self.march.draw_beside_lit(moving, stored, stored_shadow, medium, sky, look, eye, width, height)
         self.march.sun_set_two(false)
         self.march.only(7)
         self.store.tend(still, v, self.bias, self.march.drawn.place, self.drawn)
@@ -356,10 +365,11 @@ impl Sight {
         self.store.said()
         if self.drawn + 2 >= at && self.drawn <= at {
             let stored = self.store.seen(eye.at, v.pixel(), self.bias)
+            let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
             self.truth.lights.begun()
             self.store.lights_placed(mut self.truth.lights)
-            self.truth.lights.cast(self.store.seen(eye.at, v.pixel(), self.bias + 5.0))
-            self.truth.draw_in_shadowed(world, stored, NoMedium {}, sky, look, eye, width, height)
+            self.truth.lights.cast(stored_shadow)
+            self.truth.draw_in_shadowed(world, stored, stored_shadow, NoMedium {}, sky, look, eye, width, height)
         }
         if self.drawn == at {
             self.judge_now(world, sky, eye, v)
@@ -394,10 +404,11 @@ impl Sight {
         let at = self.judge_at
         if at != 0xFFFFFFFF && self.drawn == at {
             let stored = self.store.seen(eye.at, v.pixel(), self.bias)
+            let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
             self.truth.lights.begun()
             self.store.lights_placed(mut self.truth.lights)
-            self.truth.lights.cast(self.store.seen(eye.at, v.pixel(), self.bias + 5.0))
-            self.truth.draw_in_shadowed(world, stored, NoMedium {}, sky, look, eye, width, height)
+            self.truth.lights.cast(stored_shadow)
+            self.truth.draw_in_shadowed(world, stored, stored_shadow, NoMedium {}, sky, look, eye, width, height)
             self.judge_now(world, sky, eye, v)
         }
         if self.judge.said_judged() {
@@ -598,7 +609,8 @@ impl Sight {
         self.store.said()
         if self.drawn >= from && self.drawn <= to {
             let stored = self.store.seen(eye.at, v.pixel(), self.bias)
-            self.truth.draw_in_shadowed(world, stored, NoMedium {}, sky, look, eye, width, height)
+            let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
+            self.truth.draw_in_shadowed(world, stored, stored_shadow, NoMedium {}, sky, look, eye, width, height)
             self.flicker.counted(self.march.drawn.colour, self.truth.drawn.colour, self.march.drawn.place, self.truth.drawn.place)
             if self.drawn == to {
                 self.flicker.ended()

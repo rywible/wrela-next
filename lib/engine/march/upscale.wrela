@@ -12,10 +12,9 @@
 // Salvi, "An Excursion in Temporal Supersampling", GDC 2016).
 
 use picture::eye::View
-use picture::screen::cover
 use std::gpu::{
-    Address, Filter, FragCoord, GpuSpan, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass,
-    draw, label, sampler, texture,
+    Address, Filter, GlobalId, GpuSpan, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texels,
+    Texture, dispatch, label, sampler, writable_texture,
 }
 use std::quat::Quat
 
@@ -42,13 +41,6 @@ fn halton(i: u32, base: u32) -> f32 {
         }
     }
     r
-}
-
-/// Karis's fit of a Blackman-Harris window of radius about 1.5 output pixels: a sample `d` output
-/// pixels from an output pixel's middle (`exp(-2.29 * r²) = exp2(-3.30377 * r²)`).
-fn weight_of(d: vec2) -> f32 {
-    let r2 = dot(d, d)
-    if r2 > 5.0 { 0.0 } else { exp2(-3.30377 * r2) }
 }
 
 /// Jimenez / Filmic SMAA 5-tap Catmull-Rom history fetch: keeps moving edges sharp instead of
@@ -95,112 +87,41 @@ fn rgb(y: vec3) -> vec3 {
     vec3(t + y.y, y.x + y.z, t - y.y)
 }
 
-/// Each output pixel of the full picture (`full`: unjittered, the screen's size): this frame's
-/// samples (`low`, drawn through `low_v`, its rays moved by its jitter) near it, weighed; its
-/// history (`history`, its weight in `w`) moved to where its surface was through `last_v`
-/// (`place`: each sample's surface, `w` how far), held within the box the samples nearby span;
-/// the two blended by their weights. Writes the colour and the history's new weight.
-@fragment
-fn upscaled(
-    pixel: FragCoord,
-    low: Texture<Rgba16Float>,
-    place: Texture<Rgba32Float>,
+/// Finishes one display pixel `(dx, dy)` using shared 3x3 neighbourhood moments `(mu, sigma, lo, hi)`
+/// and dilated motion metadata, blending with reprojected history into `(rgb, weight)`.
+fn finish_pixel(
+    dx: u32,
+    dy: u32,
+    now_y: vec3,
+    weight: f32,
+    mu: vec3,
+    sigma: vec3,
+    lo: vec3,
+    hi: vec3,
+    max_trans: f32,
+    max_luma: f32,
+    near_t: f32,
+    near_w: u32,
+    is_store: bool,
+    mot: vec4,
+    static_pixel: bool,
+    valid: u32,
     history: Texture<Rgba16Float>,
     smp: Sampler,
     full: View,
-    low_v: View,
     last_v: View,
-    scale: vec2,
-    valid: u32,
-    which: Texture<R32Uint>,
     moves: [vec4],
     moves_n: u32,
-    motion: Texture<Rgba16Float>,
-    has_motion: u32,
-    same_cam: u32,
 ) -> vec4 {
-    let lw = i32(low_v.size.x)
-    let lh = i32(low_v.size.y)
-    // Where the output pixel's middle is among the samples (a sample `i`'s ray passes at
-    // `i + 0.5 + jitter`, in the small picture's pixels).
-    let at = pixel.position.xy / scale - low_v.jitter
-    let nk_i = vec2i(clamp(i32(round(at.x - 0.5)), 0, lw - 1), clamp(i32(round(at.y - 0.5)), 0, lh - 1))
-    // 3x3 neighbourhood around `nk_i`: exact Blackman-Harris weights + fused YCoCg min/max and
-    // variance moments + closest-depth velocity dilation (1-tap `place.load` when static).
-    var sum = vec3(0.0)
-    var weight = 0.0
-    var m1 = vec3(0.0)
-    var m2 = vec3(0.0)
-    var lo = vec3(1.0e6)
-    var hi = vec3(-1.0e6)
-    var best_t: f32 = 1.0e30
-    var center_t: f32 = 0.0
-    var best_k = vec2u(u32(nk_i.x), u32(nk_i.y))
-    var max_trans: f32 = 0.0
-    var max_luma: f32 = 0.0
-    let need_dilate = same_cam == 0 || moves_n > 0 || has_motion != 0
-    if !need_dilate {
-        center_t = place.load(u32(nk_i.x), u32(nk_i.y)).w
-    }
-    for dy in -1..2 {
-        let ky = clamp(nk_i.y + dy, 0, lh - 1)
-        let sy = (f32(ky) + 0.5 - at.y) * scale.y
-        for dx in -1..2 {
-            let kx = clamp(nk_i.x + dx, 0, lw - 1)
-            let sx = (f32(kx) + 0.5 - at.x) * scale.x
-            let wk = weight_of(vec2(sx, sy))
-            let raw = low.load(u32(kx), u32(ky))
-            let raw_c = max(raw.xyz, vec3(0.0))
-            max_trans = max(max_trans, raw.w)
-            let raw_l = squash_luma(raw_c)
-            max_luma = max(max_luma, raw_l)
-            let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
-            let cy = raw_l * inv_s
-            let y = vec3(cy, 0.5 * (raw_c.x - raw_c.z) * inv_s, raw_c.y * inv_s - cy)
-            sum += y * wk
-            weight += wk
-            m1 += y
-            m2 += y * y
-            lo = min(lo, y)
-            hi = max(hi, y)
-            if need_dilate && (dx == 0 || dy == 0) {
-                let td = place.load(u32(kx), u32(ky)).w
-                if dx == 0 && dy == 0 {
-                    center_t = td
-                }
-                if td > 0.0 && td < best_t {
-                    best_t = td
-                    best_k = vec2u(u32(kx), u32(ky))
-                }
-            }
-        }
-    }
-    let now_y = sum * (1.0 / max(weight, 1.0e-6))
-    let near_t = if best_t < 1.0e29 { best_t } else { center_t }
-    let near_w = which.load(best_k.x, best_k.y)
     if valid == 0 {
         let out_rgb = rgb(now_y)
         let inv_u = 1.0 / max(1.0 - 0.25 * now_y.x, 0.002)
         return vec4(min(max(out_rgb, vec3(0.0)) * inv_u, vec3(60000.0)), min(weight, HISTORY_MOST))
     }
-    // Where the output pixel's surface (the nearest dilated sample's) was: its pixel through `last_v`.
-    let is_store = near_w > 0 && near_w != 0xFFFFFFFF
-    let mot = if has_motion != 0 && is_store { motion.load(best_k.x, best_k.y) } else { vec4(0.0) }
-    var was = pixel.position.xy
-    var static_pixel = false
-    if same_cam != 0 && mot.w <= 0.5 {
-        if !is_store || near_w - 1 >= moves_n {
-            static_pixel = true
-        } else {
-            let mq = moves[(near_w - 1) * 2]
-            let mt = moves[(near_w - 1) * 2 + 1].xyz
-            if mq.x == 0.0 && mq.y == 0.0 && mq.z == 0.0 && mt.x == 0.0 && mt.y == 0.0 && mt.z == 0.0 {
-                static_pixel = true
-            }
-        }
-    }
+    let px_xy = vec2(f32(dx) + 0.5, f32(dy) + 0.5)
+    var was = px_xy
     if !static_pixel {
-        let ray = full.ray(pixel.position.xy)
+        let ray = full.ray(px_xy)
         let here = if near_t > 0.0 { full.at + ray * near_t } else { full.at + ray * 1.0e5 }
         let p = if mot.w > 0.5 {
             here + mot.xyz
@@ -216,30 +137,23 @@ fn upscaled(
             return vec4(min(max(out_rgb, vec3(0.0)) * inv_u, vec3(60000.0)), min(weight, HISTORY_MOST))
         }
     }
-    let motion = if static_pixel { 0.0 } else { length(was - pixel.position.xy) }
+    let motion_len = if static_pixel { 0.0 } else { length(was - px_xy) }
     let h = if static_pixel {
-        history.load(u32(pixel.position.x), u32(pixel.position.y))
-    } else if motion > 0.125 {
+        history.load(dx, dy)
+    } else if motion_len > 0.125 {
         sample_catmull_rom(history, smp, was / last_v.size, last_v.size)
     } else {
         history.sample_level(smp, was / last_v.size, 0.0)
     }
-    // Salvi variance clipping tightened on motion, relaxed when still so converged sub-pixel detail
-    // is preserved without ghosting moving edges.
-    let mu = m1 * (1.0 / 9.0)
-    let sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)))
     let hc = max(h.xyz, vec3(0.0))
     let hl = squash_luma(hc)
     let h_inv = 1.0 / (1.0 + 0.25 * hl)
     let hy_y = hl * h_inv
     let hy = vec3(hy_y, 0.5 * (hc.x - hc.z) * h_inv, hc.y * h_inv - hy_y)
     let luma_div = abs(hy.x - mu.x)
-    // Reactive mask for moving direct fields / grain swarms (`near_w == 0`), refractive glass,
-    // and intense HDR spell emitters, active under motion OR strong temporal divergence so animated
-    // spells/glass stay crisp even with a static camera while still frames converge cleanly.
     let moving_dyn = !is_store && near_t > 0.0
     var reactive: f32 = 0.0
-    if motion > 0.125 || luma_div > 0.12 {
+    if motion_len > 0.125 || luma_div > 0.12 {
         if moving_dyn {
             reactive = max(reactive, 0.72)
         }
@@ -250,7 +164,7 @@ fn upscaled(
             reactive = max(reactive, clamp((max_luma - 4.0) * 0.10, 0.0, 0.72))
         }
     }
-    let gamma = mix(3.0, 1.15, clamp(max(motion * 2.0, reactive), 0.0, 1.0))
+    let gamma = mix(3.0, 1.15, clamp(max(motion_len * 2.0, reactive), 0.0, 1.0))
     let vlo = max(lo, mu - sigma * gamma)
     let vhi = min(hi, mu + sigma * gamma)
     let held = clamp(hy, vlo, vhi)
@@ -258,7 +172,7 @@ fn upscaled(
     if moving_dyn && clip_dist > 0.03 {
         reactive = max(reactive, 0.72)
     }
-    var hw = if motion > 0.25 && clip_dist > 0.07 { min(h.w, 1.8) } else { h.w }
+    var hw = if motion_len > 0.25 && clip_dist > 0.07 { min(h.w, 1.8) } else { h.w }
     if reactive > 0.05 {
         hw = min(hw, mix(HISTORY_MOST, 1.5, reactive))
     }
@@ -267,6 +181,276 @@ fn upscaled(
     let out_rgb = max(rgb(out_y), vec3(0.0))
     let inv_u = 1.0 / max(1.0 - 0.25 * out_y.x, 0.002)
     vec4(min(out_rgb * inv_u, vec3(60000.0)), min(total, HISTORY_MOST))
+}
+
+/// Compute temporal upscaler: when `scale_2x` is true (`SCALE=2`), each thread owns one internal
+/// pixel `(ix, iy)` and writes its `2x2` display quad, sharing the 9 `low` loads, YCoCg moments,
+/// and 5-tap depth dilation across all 4 display pixels (4x less ALU and texture traffic).
+/// When `scale_2x` is false (`SCALE=1` or arbitrary scale), each thread writes one display pixel.
+@compute(8, 8)
+fn upscaled_cs(
+    fw: u32,
+    fh: u32,
+    low: Texture<Rgba16Float>,
+    place: Texture<Rgba32Float>,
+    history: Texture<Rgba16Float>,
+    smp: Sampler,
+    full: View,
+    low_v: View,
+    last_v: View,
+    scale: vec2,
+    valid: u32,
+    which: Texture<R32Uint>,
+    moves: [vec4],
+    moves_n: u32,
+    motion: Texture<Rgba16Float>,
+    has_motion: u32,
+    same_cam: u32,
+    scale_2x: const bool,
+    out: mut Texels<Rgba16Float>,
+    id: GlobalId,
+) {
+    let lw = i32(low_v.size.x)
+    let lh = i32(low_v.size.y)
+    let inv_scale = vec2(1.0) / scale
+    if scale_2x {
+        let bx = id.x * 2
+        let by = id.y * 2
+        if bx >= fw || by >= fh {
+            return
+        }
+        let ix = clamp(i32(id.x), 0, lw - 1)
+        let iy = clamp(i32(id.y), 0, lh - 1)
+        let kx0 = u32(clamp(ix - 1, 0, lw - 1))
+        let kx1 = u32(ix)
+        let kx2 = u32(clamp(ix + 1, 0, lw - 1))
+        let ky0 = u32(clamp(iy - 1, 0, lh - 1))
+        let ky1 = u32(iy)
+        let ky2 = u32(clamp(iy + 1, 0, lh - 1))
+
+        // Separable 1D Blackman-Harris weights for all 4 display sub-pixels in the 2x2 block.
+        let at_x0 = (f32(bx) + 0.5) * inv_scale.x - low_v.jitter.x
+        let at_x1 = (f32(bx + 1) + 0.5) * inv_scale.x - low_v.jitter.x
+        let at_y0 = (f32(by) + 0.5) * inv_scale.y - low_v.jitter.y
+        let at_y1 = (f32(by + 1) + 0.5) * inv_scale.y - low_v.jitter.y
+        let dx0_0 = (f32(kx0) + 0.5 - at_x0) * scale.x
+        let dx1_0 = (f32(kx1) + 0.5 - at_x0) * scale.x
+        let dx2_0 = (f32(kx2) + 0.5 - at_x0) * scale.x
+        let wx0_0 = exp2(-3.30377 * dx0_0 * dx0_0)
+        let wx1_0 = exp2(-3.30377 * dx1_0 * dx1_0)
+        let wx2_0 = exp2(-3.30377 * dx2_0 * dx2_0)
+        let dx0_1 = (f32(kx0) + 0.5 - at_x1) * scale.x
+        let dx1_1 = (f32(kx1) + 0.5 - at_x1) * scale.x
+        let dx2_1 = (f32(kx2) + 0.5 - at_x1) * scale.x
+        let wx0_1 = exp2(-3.30377 * dx0_1 * dx0_1)
+        let wx1_1 = exp2(-3.30377 * dx1_1 * dx1_1)
+        let wx2_1 = exp2(-3.30377 * dx2_1 * dx2_1)
+
+        // Shared 5-tap cross depth dilation for the 2x2 quad.
+        var best_t: f32 = 1.0e30
+        let center_t: f32 = place.load(kx1, ky1).w
+        var best_k = vec2u(kx1, ky1)
+        if same_cam == 0 || moves_n > 0 || has_motion != 0 {
+            if center_t > 0.0 {
+                best_t = center_t
+            }
+            let t_l = place.load(kx0, ky1).w
+            if t_l > 0.0 && t_l < best_t { best_t = t_l; best_k = vec2u(kx0, ky1) }
+            let t_r = place.load(kx2, ky1).w
+            if t_r > 0.0 && t_r < best_t { best_t = t_r; best_k = vec2u(kx2, ky1) }
+            let t_u = place.load(kx1, ky0).w
+            if t_u > 0.0 && t_u < best_t { best_t = t_u; best_k = vec2u(kx1, ky0) }
+            let t_d = place.load(kx1, ky2).w
+            if t_d > 0.0 && t_d < best_t { best_t = t_d; best_k = vec2u(kx1, ky2) }
+        }
+
+        // Single 3x3 load & YCoCg pass shared across all 4 output pixels.
+        var sum00 = vec3(0.0)
+        var sum10 = vec3(0.0)
+        var sum01 = vec3(0.0)
+        var sum11 = vec3(0.0)
+        var w00: f32 = 0.0
+        var w10: f32 = 0.0
+        var w01: f32 = 0.0
+        var w11: f32 = 0.0
+        var m1 = vec3(0.0)
+        var m2 = vec3(0.0)
+        var lo = vec3(1.0e6)
+        var hi = vec3(-1.0e6)
+        var max_trans: f32 = 0.0
+        var max_luma: f32 = 0.0
+        for ry in 0..3 {
+            let ky = if ry == 0 { ky0 } else if ry == 1 { ky1 } else { ky2 }
+            let dy_0 = (f32(ky) + 0.5 - at_y0) * scale.y
+            let dy_1 = (f32(ky) + 0.5 - at_y1) * scale.y
+            let wy0 = exp2(-3.30377 * dy_0 * dy_0)
+            let wy1 = exp2(-3.30377 * dy_1 * dy_1)
+            for rx in 0..3 {
+                let kx = if rx == 0 { kx0 } else if rx == 1 { kx1 } else { kx2 }
+                let wx0 = if rx == 0 { wx0_0 } else if rx == 1 { wx1_0 } else { wx2_0 }
+                let wx1 = if rx == 0 { wx0_1 } else if rx == 1 { wx1_1 } else { wx2_1 }
+                let raw = low.load(kx, ky)
+                let raw_c = max(raw.xyz, vec3(0.0))
+                max_trans = max(max_trans, raw.w)
+                let raw_l = squash_luma(raw_c)
+                max_luma = max(max_luma, raw_l)
+                let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
+                let cy = raw_l * inv_s
+                let y = vec3(cy, 0.5 * (raw_c.x - raw_c.z) * inv_s, raw_c.y * inv_s - cy)
+                let k00 = wx0 * wy0
+                let k10 = wx1 * wy0
+                let k01 = wx0 * wy1
+                let k11 = wx1 * wy1
+                sum00 += y * k00
+                sum10 += y * k10
+                sum01 += y * k01
+                sum11 += y * k11
+                w00 += k00
+                w10 += k10
+                w01 += k01
+                w11 += k11
+                m1 += y
+                m2 += y * y
+                lo = min(lo, y)
+                hi = max(hi, y)
+            }
+        }
+        let mu = m1 * (1.0 / 9.0)
+        let sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)))
+        let near_t = if best_t < 1.0e29 { best_t } else { center_t }
+        let near_w = which.load(best_k.x, best_k.y)
+        let is_store = near_w > 0 && near_w != 0xFFFFFFFF
+        let mot = if has_motion != 0 && is_store { motion.load(best_k.x, best_k.y) } else { vec4(0.0) }
+        var static_pixel = false
+        if same_cam != 0 && mot.w <= 0.5 {
+            if !is_store || near_w - 1 >= moves_n {
+                static_pixel = true
+            } else {
+                let mq = moves[(near_w - 1) * 2]
+                let mt = moves[(near_w - 1) * 2 + 1].xyz
+                if mq.x == 0.0 && mq.y == 0.0 && mq.z == 0.0 && mt.x == 0.0 && mt.y == 0.0 && mt.z == 0.0 {
+                    static_pixel = true
+                }
+            }
+        }
+        for sub in 0..4 {
+            let ox = sub & 1
+            let oy = sub >> 1
+            let sx = bx + ox
+            let sy = by + oy
+            if sx < fw && sy < fh {
+                let s_y = if sub == 0 {
+                    sum00
+                } else if sub == 1 {
+                    sum10
+                } else if sub == 2 {
+                    sum01
+                } else {
+                    sum11
+                }
+                let s_w = if sub == 0 {
+                    w00
+                } else if sub == 1 {
+                    w10
+                } else if sub == 2 {
+                    w01
+                } else {
+                    w11
+                }
+                let c = finish_pixel(sx, sy, s_y * (1.0 / max(s_w, 1.0e-6)), s_w, mu, sigma, lo, hi, max_trans, max_luma, near_t, near_w, is_store, mot, static_pixel, valid, history, smp, full, last_v, moves, moves_n)
+                out.store_at(sx, sy, c)
+            }
+        }
+        return
+    }
+    let dx = id.x
+    let dy = id.y
+    if dx >= fw || dy >= fh {
+        return
+    }
+    let at = vec2(f32(dx) + 0.5, f32(dy) + 0.5) * inv_scale - low_v.jitter
+    let nk_i = vec2i(clamp(i32(round(at.x - 0.5)), 0, lw - 1), clamp(i32(round(at.y - 0.5)), 0, lh - 1))
+    let kx0 = u32(clamp(nk_i.x - 1, 0, lw - 1))
+    let kx1 = u32(nk_i.x)
+    let kx2 = u32(clamp(nk_i.x + 1, 0, lw - 1))
+    let sx0 = (f32(kx0) + 0.5 - at.x) * scale.x
+    let sx1 = (f32(kx1) + 0.5 - at.x) * scale.x
+    let sx2 = (f32(kx2) + 0.5 - at.x) * scale.x
+    let wx0 = exp2(-3.30377 * sx0 * sx0)
+    let wx1 = exp2(-3.30377 * sx1 * sx1)
+    let wx2 = exp2(-3.30377 * sx2 * sx2)
+    let ky0 = u32(clamp(nk_i.y - 1, 0, lh - 1))
+    let ky1 = u32(nk_i.y)
+    let ky2 = u32(clamp(nk_i.y + 1, 0, lh - 1))
+
+    var best_t: f32 = 1.0e30
+    let center_t: f32 = place.load(kx1, ky1).w
+    var best_k = vec2u(kx1, ky1)
+    if same_cam == 0 || moves_n > 0 || has_motion != 0 {
+        if center_t > 0.0 {
+            best_t = center_t
+        }
+        let t_l = place.load(kx0, ky1).w
+        if t_l > 0.0 && t_l < best_t { best_t = t_l; best_k = vec2u(kx0, ky1) }
+        let t_r = place.load(kx2, ky1).w
+        if t_r > 0.0 && t_r < best_t { best_t = t_r; best_k = vec2u(kx2, ky1) }
+        let t_u = place.load(kx1, ky0).w
+        if t_u > 0.0 && t_u < best_t { best_t = t_u; best_k = vec2u(kx1, ky0) }
+        let t_d = place.load(kx1, ky2).w
+        if t_d > 0.0 && t_d < best_t { best_t = t_d; best_k = vec2u(kx1, ky2) }
+    }
+
+    var sum = vec3(0.0)
+    var weight = 0.0
+    var m1 = vec3(0.0)
+    var m2 = vec3(0.0)
+    var lo = vec3(1.0e6)
+    var hi = vec3(-1.0e6)
+    var max_trans: f32 = 0.0
+    var max_luma: f32 = 0.0
+    for ry in 0..3 {
+        let ky = if ry == 0 { ky0 } else if ry == 1 { ky1 } else { ky2 }
+        let sy = (f32(ky) + 0.5 - at.y) * scale.y
+        let wy = exp2(-3.30377 * sy * sy)
+        for rx in 0..3 {
+            let kx = if rx == 0 { kx0 } else if rx == 1 { kx1 } else { kx2 }
+            let wk = wy * (if rx == 0 { wx0 } else if rx == 1 { wx1 } else { wx2 })
+            let raw = low.load(kx, ky)
+            let raw_c = max(raw.xyz, vec3(0.0))
+            max_trans = max(max_trans, raw.w)
+            let raw_l = squash_luma(raw_c)
+            max_luma = max(max_luma, raw_l)
+            let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
+            let cy = raw_l * inv_s
+            let y = vec3(cy, 0.5 * (raw_c.x - raw_c.z) * inv_s, raw_c.y * inv_s - cy)
+            sum += y * wk
+            weight += wk
+            m1 += y
+            m2 += y * y
+            lo = min(lo, y)
+            hi = max(hi, y)
+        }
+    }
+    let mu = m1 * (1.0 / 9.0)
+    let sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)))
+    let near_t = if best_t < 1.0e29 { best_t } else { center_t }
+    let near_w = which.load(best_k.x, best_k.y)
+    let is_store = near_w > 0 && near_w != 0xFFFFFFFF
+    let mot = if has_motion != 0 && is_store { motion.load(best_k.x, best_k.y) } else { vec4(0.0) }
+    var static_pixel = false
+    if same_cam != 0 && mot.w <= 0.5 {
+        if !is_store || near_w - 1 >= moves_n {
+            static_pixel = true
+        } else {
+            let mq = moves[(near_w - 1) * 2]
+            let mt = moves[(near_w - 1) * 2 + 1].xyz
+            if mq.x == 0.0 && mq.y == 0.0 && mq.z == 0.0 && mt.x == 0.0 && mt.y == 0.0 && mt.z == 0.0 {
+                static_pixel = true
+            }
+        }
+    }
+    let c = finish_pixel(dx, dy, sum * (1.0 / max(weight, 1.0e-6)), weight, mu, sigma, lo, hi, max_trans, max_luma, near_t, near_w, is_store, mot, static_pixel, valid, history, smp, full, last_v, moves, moves_n)
+    out.store_at(dx, dy, c)
 }
 
 /// The upscale's history: the full picture by turns in one and the other (its weight in `w`),
@@ -285,8 +469,8 @@ pub struct Upscale {
 /// An upscale, with no history yet.
 pub fn upscale() -> Upscale {
     Upscale {
-        hist_a: texture(width: 1, height: 1),
-        hist_b: texture(width: 1, height: 1),
+        hist_a: writable_texture(width: 1, height: 1),
+        hist_b: writable_texture(width: 1, height: 1),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
         into_a: true,
         valid: false,
@@ -314,8 +498,8 @@ impl Upscale {
         let w = u32(full.size.x)
         let h = u32(full.size.y)
         if self.width != w || self.height != h {
-            self.hist_a = texture(width: w, height: h)
-            self.hist_b = texture(width: w, height: h)
+            self.hist_a = writable_texture(width: w, height: h)
+            self.hist_b = writable_texture(width: w, height: h)
             self.valid = false
             self.width = w
             self.height = h
@@ -325,14 +509,33 @@ impl Upscale {
         let valid: u32 = if self.valid { 1 } else { 0 }
         let hm: u32 = if has_motion { 1 } else { 0 }
         let sc: u32 = if self.valid && self.last_v.at == full.at && self.last_v.forward == full.forward && self.last_v.right == full.right && self.last_v.up == full.up && self.last_v.focal == full.focal && self.last_v.size == full.size { 1 } else { 0 }
-        if self.into_a {
-            let pass = begin_pass(mut self.hist_a, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc), vertices: 3)
-            pass.end()
+        let lw = u32(low_v.size.x)
+        let lh = u32(low_v.size.y)
+        let is_2x = w > lw && h > lh && w <= lw * 2 && h <= lh * 2
+        if is_2x {
+            let bw = (w + 1) / 2
+            let bh = (h + 1) / 2
+            if self.into_a {
+                dispatch(
+                    upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc, scale_2x: true, out: mut self.hist_a),
+                    over: (bw, bh),
+                )
+            } else {
+                dispatch(
+                    upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc, scale_2x: true, out: mut self.hist_b),
+                    over: (bw, bh),
+                )
+            }
+        } else if self.into_a {
+            dispatch(
+                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_b, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc, scale_2x: false, out: mut self.hist_a),
+                over: (w, h),
+            )
         } else {
-            let pass = begin_pass(mut self.hist_b, keep: false)
-            draw(pass, cover, upscaled.bind(low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc), vertices: 3)
-            pass.end()
+            dispatch(
+                upscaled_cs.bind(fw: w, fh: h, low: low, place: place, history: self.hist_a, smp: self.smp, full: full, low_v: low_v, last_v: self.last_v, scale: scale, valid: valid, which: which, moves: moves, moves_n: moves_n, motion: motion, has_motion: hm, same_cam: sc, scale_2x: false, out: mut self.hist_b),
+                over: (w, h),
+            )
         }
         self.into_a = !self.into_a
         self.valid = true

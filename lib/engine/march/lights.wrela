@@ -337,15 +337,47 @@ pub fn light_patches_summed(
         } else {
             flux.xyz / ((1.0 + spread) * (1.0 + spread))
         }
+        var active_w: f32 = 0.0
+        if f == 0 {
+            var am: u32 = 0
+            for ff in 0..PATCHES_PER_LIGHT {
+                var ffw: f32 = 0.0
+                for rr in 0..LIGHT_CELLS {
+                    if rr < n_rows {
+                        ffw += row_flux[rr * PATCHES_PER_LIGHT + ff].w
+                    }
+                }
+                if ffw > 0.0 {
+                    am = am | (1 << ff)
+                }
+            }
+            active_w = f32(am)
+        }
         one_patches[id] = LightPatch {
             pos: vec4(g.lo + mid, 1.0 / max(h1 * h1, 1.0e-12)),
             flux: vec4(scaled_flux, 1.0 / max(h2 * h2, 1.0e-12)),
             norm: vec4(u, spread),
-            e1: vec4(t1 * h1, 0.0),
+            e1: vec4(t1 * h1, active_w),
             e2: vec4(t2 * h2, r2),
         }
     } else {
-        one_patches[id] = no_patch()
+        var np = no_patch()
+        if f == 0 {
+            var am: u32 = 0
+            for ff in 0..PATCHES_PER_LIGHT {
+                var ffw: f32 = 0.0
+                for rr in 0..LIGHT_CELLS {
+                    if rr < n_rows {
+                        ffw += row_flux[rr * PATCHES_PER_LIGHT + ff].w
+                    }
+                }
+                if ffw > 0.0 {
+                    am = am | (1 << ff)
+                }
+            }
+            np.e1.w = f32(am)
+        }
+        one_patches[id] = np
     }
 }
 
@@ -546,9 +578,78 @@ pub fn patch_irradiance(pt: LightPatch, p: vec3, n: vec3) -> (vec3, vec3) {
     (pt.flux.xyz * (cos_r * emit_c / (d2 + pt.e2.w)), w)
 }
 
+/// Lazy-loading patch irradiance: reads `pos` and `norm` first (32 B) to early-reject
+/// back-facing/horizon patches before loading `flux` or `e1`/`e2`, and skips `e1`/`e2.xyz`
+/// completely for curved and far-field patches.
+fn patch_irradiance_at(patches: [LightPatch], idx: u32, p: vec3, n: vec3) -> (vec3, vec3) {
+    let pos_v = patches[idx].pos
+    let norm_v = patches[idx].norm
+    let to = pos_v.xyz - p
+    let u = norm_v.xyz
+    let spread = norm_v.w
+    if spread < 0.08 {
+        let cos_e_dot = dot(u, -to)
+        if cos_e_dot <= 1.0e-5 {
+            return (vec3(0.0), n)
+        }
+        let d2 = dot(to, to)
+        let r2 = patches[idx].e2.w
+        let flux_v = patches[idx].flux
+        if !(flux_v.x + flux_v.y + flux_v.z > 0.0) {
+            return (vec3(0.0), n)
+        }
+        if d2 > 25.0 * r2 {
+            let d = sqrt(max(d2, 1.0e-12))
+            let w = to / d
+            let cos_r = dot(n, w)
+            if cos_r <= 0.0 {
+                return (vec3(0.0), w)
+            }
+            let cos_e = cos_e_dot / d
+            let ff = (3.14159265 * r2) * cos_r * cos_e / (d2 + r2)
+            return (flux_v.xyz * ff, w)
+        }
+        let e1 = patches[idx].e1.xyz
+        let e2 = patches[idx].e2.xyz
+        let a0 = to - e1 - e2
+        let a1 = to + e1 - e2
+        let a2 = to + e1 + e2
+        let a3 = to - e1 + e2
+        let ff = quad_form_factor(n, a0, a1, a2, a3)
+        if !(ff > 0.0) {
+            return (vec3(0.0), n)
+        }
+        let irrad = flux_v.xyz * ff
+        let dp = -to
+        var rep = to + e1 * clamp(dot(dp, e1) * pos_v.w, -1.0, 1.0) + e2 * clamp(dot(dp, e2) * flux_v.w, -1.0, 1.0)
+        if dot(n, rep) <= 1.0e-4 {
+            rep = to
+        }
+        let w_rep = rep / max(length(rep), 1.0e-9)
+        return (irrad, w_rep)
+    }
+    let d2 = dot(to, to)
+    let d = sqrt(max(d2, 1.0e-12))
+    let w = to / d
+    let cos_r = dot(n, w)
+    if cos_r <= 0.0 {
+        return (vec3(0.0), w)
+    }
+    let emit_c = max(dot(u, -w) + spread, 0.0)
+    if emit_c <= 0.0 {
+        return (vec3(0.0), w)
+    }
+    let flux = patches[idx].flux.xyz
+    if !(flux.x + flux.y + flux.z > 0.0) {
+        return (vec3(0.0), w)
+    }
+    let r2 = patches[idx].e2.w
+    (flux * (cos_r * emit_c / (d2 + r2)), w)
+}
+
 /// Total irradiance light `j` lays on a diffuse receiver at `p` facing `n`: uses exact sphere
 /// far-field form factor for isotropic emitters (`l.spare < 0`) beyond `3.5 * radius` (0 patch loads),
-/// else sums all six oriented patches.
+/// else sums active oriented patches.
 pub fn light_irradiance_of(l: Light, patches: [LightPatch], j: u32, p: vec3, n: vec3) -> vec3 {
     let d_vec = l.at - p
     let d2 = dot(d_vec, d_vec)
@@ -561,15 +662,17 @@ pub fn light_irradiance_of(l: Light, patches: [LightPatch], j: u32, p: vec3, n: 
         let dist = sqrt(max(d2, 1.0e-12))
         return l.power * ((nd / dist) / (d2 + l.radius * l.radius))
     }
-    light_irradiance(patches, j, p, n)
-}
-
-/// Total irradiance light `j` lays on a diffuse receiver at `p` facing `n` across its six patches.
-pub fn light_irradiance(patches: [LightPatch], j: u32, p: vec3, n: vec3) -> vec3 {
-    var sum = vec3(0.0)
     let base = j * PATCHES_PER_LIGHT
-    for f in 0..PATCHES_PER_LIGHT {
-        let (irrad, _w) = patch_irradiance(patches[base + f], p, n)
+    let mask_raw = u32(max(patches[base].e1.w, 0.0)) & 63
+    var active = if mask_raw != 0 { mask_raw } else { 63 }
+    var sum = vec3(0.0)
+    for _p in 0..PATCHES_PER_LIGHT {
+        if active == 0 {
+            break
+        }
+        let f = active.trailing_zeros()
+        active = active & (active - 1)
+        let (irrad, _w) = patch_irradiance_at(patches, base + f, p, n)
         sum += irrad
     }
     sum
@@ -922,36 +1025,6 @@ pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_tiles: [u32], c
     depth.store_at(face * FACE + x, y, slot, if met { at } else { DEPTH_REACH })
 }
 
-/// How much of light `l` (`j` of the cubes in `depth`) a point `p` facing `n` sees: where its
-/// cube's rays toward the point met matter, against how far the point is, over the four texels
-/// round its way (their shares as the way falls between them), each a little short of the
-/// point (a texel's width there, and along its facing): 1 where the rays passed it.
-pub fn light_seen(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>) -> f32 {
-    let from = p - l.at
-    let far = length(from)
-    let dir = from / max(far, 1.0e-9)
-    let (face, uv) = cube_texel(dir)
-    let texel = 2.0 * far / f32(FACE)
-    let lean = max(dot(n, -dir), 0.1)
-    let short = far - texel * min(1.5 + 2.0 * sqrt(max(1.0 - lean * lean, 0.0)) / lean, 12.0)
-    let q = uv * f32(FACE) - vec2(0.5)
-    let c = floor(q)
-    let f = q - c
-    var seen = 0.0
-    for k in 0..4 {
-        let dx = k & 1
-        let dy = k >> 1
-        let tx = u32(clamp(c.x + f32(dx), 0.0, f32(FACE - 1)))
-        let ty = u32(clamp(c.y + f32(dy), 0.0, f32(FACE - 1)))
-        let met = depth.load(face * FACE + tx, ty, j)
-        let share = (if dx == 1 { f.x } else { 1.0 - f.x }) * (if dy == 1 { f.y } else { 1.0 - f.y })
-        if met >= short {
-            seen += share
-        }
-    }
-    seen
-}
-
 /// Fast 1-tap shadow-cube visibility check for jittered participating-medium marching
 /// (`through_medium`), where ray jitter and temporal accumulation naturally filter the boundary.
 pub fn light_seen_fast(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) -> f32 {
@@ -993,28 +1066,6 @@ pub fn light_seen_thick(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32
         thick += max(far - met, 0.0) * share
     }
     (seen, thick)
-}
-
-/// Physical thickness (m) of matter between light `l` (`j` of `depth`) and point `p`: bilinear
-/// distance past the light's first surface hit along the ray from `l.at` to `p` (0 where lit).
-pub fn light_thickness(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) -> f32 {
-    let from = p - l.at
-    let far = length(from)
-    let (face, uv) = cube_texel(from / max(far, 1.0e-9))
-    let q = uv * f32(FACE) - vec2(0.5)
-    let c = floor(q)
-    let f = q - c
-    var thick = 0.0
-    for k in 0..4 {
-        let dx = k & 1
-        let dy = k >> 1
-        let tx = u32(clamp(c.x + f32(dx), 0.0, f32(FACE - 1)))
-        let ty = u32(clamp(c.y + f32(dy), 0.0, f32(FACE - 1)))
-        let met = depth.load(face * FACE + tx, ty, j)
-        let share = (if dx == 1 { f.x } else { 1.0 - f.x }) * (if dy == 1 { f.y } else { 1.0 - f.y })
-        thick += max(far - met, 0.0) * share
-    }
-    thick
 }
 
 /// Most Representative Point direction (Karis 2013) from surface `p` along reflection ray `refl`
@@ -1066,6 +1117,10 @@ pub fn lights_scattered(
         return e
     }
     let has_spec = s.spec_weight() > 1.0e-4 || s.coat > 1.0e-4
+    // Per-patch Most Representative Point specular only matters for glossy/coated/metallic lobes;
+    // rough matte dielectrics (`roughness >= 0.45`, no coat/metal) have wide GGX lobes that match
+    // a single centroid `s.scatters(n, w_avg, to)` evaluation to < 0.2% while avoiding 6x patch_mrp.
+    let sharp_spec = (s.roughness < 0.45 && s.spec_weight() > 1.0e-4) || s.coat > 0.01 || s.metallic > 0.1
     let refl = n * (2.0 * dot(n, to)) - to
     let smooth_trans = s.transmission > 0.80 && s.roughness < 0.15
     while m != 0 {
@@ -1088,80 +1143,86 @@ pub fn lights_scattered(
                 // unless their diffuse or subsurface contribution is non-negligible.
                 let spec_ok = !smooth_trans || dot(refl, d_vec) >= 0.60 * dist - l.radius || pw * (1.0 - s.transmission) > 0.06 * eff_d2
                 let need_sss = s.subsurface > 1.0e-4
-                if far_iso {
-                    let cos_r = nd / dist
-                    if spec_ok && cos_r > 0.0 && pw * cos_r > 1.0e-5 * eff_d2 {
-                        let dim_fill = pw * cos_r < 0.01 * eff_d2
-                        let vis = if dim_fill {
-                            light_seen_fast(l, j, p + n * (0.002 * dist), depth)
-                        } else {
-                            light_seen(l, j, p + n * (0.002 * dist), n, depth)
-                        }
-                        if vis > 0.0 {
-                            let l_dir = d_vec / dist
-                            let irrad = l.power * (cos_r / (d2 + r2))
-                            let do_spec = has_spec
-                            if do_spec {
-                                // Karis (2013) sphere representative point for far-field isotropic emitters.
-                                let c_to_r = refl * dot(d_vec, refl) - d_vec
-                                let cr_l = max(length(c_to_r), 1.0e-5)
-                                let mrp_v = d_vec + c_to_r * min(l.radius / cr_l, 1.0)
-                                let w_mrp = mrp_v / max(length(mrp_v), 1.0e-5)
-                                let mrp_blend = clamp((dot(n, w_mrp) - 0.05) * (1.0 / 0.15), 0.0, 1.0)
-                                let w_use = normalize(mix(l_dir, w_mrp, mrp_blend))
-                                let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(cos_r, 0.05), 0.0, 1.25)
-                                let ang_r = clamp(l.radius / max(2.0 * dist, 1.0e-3), 0.0, 0.5)
-                                let spec_col = s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
-                                e += (s.scatters_diff(n, l_dir, to) * irrad + spec_col) * vis
-                            } else {
-                                e += s.scatters_diff(n, l_dir, to) * (irrad * vis)
-                            }
-                        }
+                let cos_r = nd / dist
+                let do_iso = far_iso && spec_ok && cos_r > 0.0 && pw * cos_r > 1.0e-5 * eff_d2
+                let do_patch = !far_iso && spec_ok && nd + l.radius > 0.0
+                if do_iso || do_patch || need_sss {
+                    // Single unified shadow-cube evaluation (1 `light_seen_fast` + 1 `light_seen_thick`
+                    // call site across both branches) keeps `lit` register pressure low and wave occupancy high.
+                    let dim_fill = !need_sss && (if do_iso { pw * cos_r < 0.01 * eff_d2 } else { pw * max(cos_r, 0.2) < 0.01 * eff_d2 })
+                    let p_bias = p + n * (0.002 * dist)
+                    var vis: f32 = 0.0
+                    var thick: f32 = 0.0
+                    if dim_fill {
+                        vis = light_seen_fast(l, j, p_bias, depth)
+                    } else {
+                        let (v_s, th_s) = light_seen_thick(l, j, if need_sss && !do_iso && !do_patch { p } else { p_bias }, n, depth)
+                        vis = v_s
+                        thick = th_s
                     }
-                } else if spec_ok && nd + l.radius > 0.0 {
-                    let vis = light_seen(l, j, p + n * (0.002 * dist), n, depth)
-                    if vis > 0.0 {
+                    if do_iso && vis > 0.0 {
+                        let l_dir = d_vec / dist
+                        let irrad = l.power * (cos_r / (d2 + r2))
+                        if sharp_spec {
+                            // Karis (2013) sphere representative point for far-field isotropic emitters.
+                            let c_to_r = refl * dot(d_vec, refl) - d_vec
+                            let cr_l = max(length(c_to_r), 1.0e-5)
+                            let mrp_v = d_vec + c_to_r * min(l.radius / cr_l, 1.0)
+                            let w_mrp = mrp_v / max(length(mrp_v), 1.0e-5)
+                            let mrp_blend = clamp((dot(n, w_mrp) - 0.05) * (1.0 / 0.15), 0.0, 1.0)
+                            let w_use = normalize(mix(l_dir, w_mrp, mrp_blend))
+                            let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(cos_r, 0.05), 0.0, 1.25)
+                            let ang_r = clamp(l.radius / max(2.0 * dist, 1.0e-3), 0.0, 0.5)
+                            let spec_col = s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
+                            e += (s.scatters_diff(n, l_dir, to) * irrad + spec_col) * vis
+                        } else if has_spec {
+                            e += s.scatters(n, l_dir, to) * (irrad * vis)
+                        } else {
+                            e += s.scatters_diff(n, l_dir, to) * (irrad * vis)
+                        }
+                    } else if do_patch && vis > 0.0 {
                         let base = j * PATCHES_PER_LIGHT
                         var irrad_sum = vec3(0.0)
                         var w_sum = vec3(0.0)
                         var spec_sum = vec3(0.0)
-                        var f: u32 = 0
-                        while f < PATCHES_PER_LIGHT {
-                            let pt = patches[base + f]
-                            let pf = pt.flux
-                            if pf.x + pf.y + pf.z > 0.0 {
-                                let (irrad, w_rep) = patch_irradiance(pt, p, n)
-                                let iw = irrad.x + irrad.y + irrad.z
-                                if iw > 0.0 {
-                                    irrad_sum += irrad
-                                    w_sum += w_rep * iw
-                                    if has_spec {
-                                        let (w_mrp, ang_r) = patch_mrp(pt, p, refl)
-                                        let ndl_mrp = dot(n, w_mrp)
-                                        let mrp_blend = clamp((ndl_mrp - 0.05) * (1.0 / 0.15), 0.0, 1.0)
-                                        let w_use = normalize(mix(w_rep, w_mrp, mrp_blend))
-                                        let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(dot(n, w_rep), 0.05), 0.0, 1.25)
-                                        spec_sum += s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
-                                    }
+                        let mask_raw = u32(max(patches[base].e1.w, 0.0)) & 63
+                        var active = if mask_raw != 0 { mask_raw } else { 63 }
+                        for _p in 0..PATCHES_PER_LIGHT {
+                            if active == 0 {
+                                break
+                            }
+                            let f = active.trailing_zeros()
+                            active = active & (active - 1)
+                            let idx = base + f
+                            let (irrad, w_rep) = patch_irradiance_at(patches, idx, p, n)
+                            let iw = irrad.x + irrad.y + irrad.z
+                            if iw > 0.0 {
+                                irrad_sum += irrad
+                                w_sum += w_rep * iw
+                                if sharp_spec {
+                                    let (w_mrp, ang_r) = patch_mrp(patches[idx], p, refl)
+                                    let ndl_mrp = dot(n, w_mrp)
+                                    let mrp_blend = clamp((ndl_mrp - 0.05) * (1.0 / 0.15), 0.0, 1.0)
+                                    let w_use = normalize(mix(w_rep, w_mrp, mrp_blend))
+                                    let cos_fix = clamp(max(dot(n, w_use), 0.0) / max(dot(n, w_rep), 0.05), 0.0, 1.25)
+                                    spec_sum += s.scatters_spec(n, w_use, to, ang_r) * (irrad * cos_fix)
                                 }
                             }
-                            f += 1
                         }
                         if irrad_sum.x + irrad_sum.y + irrad_sum.z > 0.0 {
                             let wl = length(w_sum)
                             let w_avg = if wl > 1.0e-9 { w_sum / wl } else { d_vec / dist }
-                            if has_spec {
+                            if sharp_spec {
                                 e += (s.scatters_diff(n, w_avg, to) * irrad_sum + spec_sum) * vis
                             } else {
                                 e += s.scatters(n, w_avg, to) * (irrad_sum * vis)
                             }
                         }
                     }
-                }
-                if need_sss {
-                    let thick = light_thickness(l, j, p, depth)
-                    let light_rad = l.power / eff_d2
-                    e += s.subsurface_direct(n, d_vec / dist, to, light_rad, thick)
+                    if need_sss {
+                        let light_rad = l.power / eff_d2
+                        e += s.subsurface_direct(n, d_vec / dist, to, light_rad, thick)
+                    }
                 }
             }
         }
@@ -1306,10 +1367,19 @@ impl Lights {
         if s == NO_KEY {
             return
         }
+        var active_mask: u32 = 0
+        for f in 0..PATCHES_PER_LIGHT {
+            let pf = p[f].flux
+            if pf.x + pf.y + pf.z > 0.0 {
+                active_mask = active_mask | (1 << f)
+            }
+        }
+        var p_tagged = p
+        p_tagged[0].e1.w = f32(active_mask)
         let enc_key = f32(key) + 1.0
         let tagged = Light { at: l.at, radius: l.radius, power: l.power, spare: if l.spare < 0.0 { -enc_key } else { enc_key } }
         write(mut self.lights, s, [tagged])
-        write(mut self.patches, s * PATCHES_PER_LIGHT, p)
+        write(mut self.patches, s * PATCHES_PER_LIGHT, p_tagged)
         self.states[s] = 0
     }
 

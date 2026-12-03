@@ -60,7 +60,7 @@ use march::store::boxes::{
     BOX_BUCKETS, JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP, box_bucket_scan, box_draws, box_fs,
     box_listed, box_scatter, box_sorted_vs, box_vs, instances_seen, joined_fs, joined_partnered,
     joined_vs, kinds_paired, kinds_slotted, kinds_summed, partnered_runs, plane_fs, plane_listed,
-    plane_vs, planes_paired, resolve_fs, resolve_joined_fs, resolve_place_fs,
+    plane_vs, planes_paired, resolve_cs, resolve_joined_cs, resolve_place_cs,
 }
 use march::store::cache::{
     ASKS, ASK_WORDS, COUNTS, C_ASKED, C_FULL, C_LATE, C_OVER, C_REFUSED, C_SEEN, C_TAKEN, FINE,
@@ -77,7 +77,7 @@ use march::store::codec::{
 }
 use march::store::finish::{
     FINISH_FRESH, FINISH_WORK_MOST, FIN_SLICES, FIN_TILE, fin_tile_vs, finish_args, finish_fs,
-    finish_tiles, strain_to_shade_n_fs,
+    finish_tiles,
 }
 use march::store::grids::{
     SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, cells_put, footprint, listed_dims, near_emptied,
@@ -101,10 +101,11 @@ use std::derive::Box3
 use std::field::{Bound, Field, Material, Physical, Placement, Surface}
 use std::gpu::{
     Address, AppendBuffer, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter,
-    GpuBuffer, GpuSpan, Pass4, R16Float, R32Uint, Rg16Float, Rg32Uint, Rgba8, Rgba16Float,
+    GpuBuffer, GpuSpan, Pass4, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float,
     Rgba32Float, Sampler, StoreOp, Texture, Texture3d, append_buffer, begin_pass,
-    begin_pass2_with_depth, begin_pass4, begin_pass6, buffer, copy, copy_texture, dispatch, draw,
-    kernel_work, label, limits, read, sampler, texture, texture3d, transient_depth_texture, write,
+    begin_pass2_with_depth, begin_pass4, buffer, copy, copy_texture, dispatch, draw,
+    kernel_work, label, limits, read, sampler, texture, texture3d, transient_depth_texture,
+    writable_texture, write,
 }
 use std::hash::{Hasher, StateHash, canonical_bits}
 use std::io::{Pending, load, print}
@@ -241,8 +242,11 @@ pub struct Store {
     last_sun_oy: u32,
     /// Frames remaining to refresh still pixels' sun rays after a bake, drop or tree change.
     sun_stale: u32,
-    /// The frame an instance last moved (`place`).
+    /// The frame an instance last moved (`place`), and the previous frame's moved world AABB
+    /// (unioned into `sun_through` so vacated shadows never stall).
     moved_at: u32,
+    prev_moved_lo: vec3,
+    prev_moved_hi: vec3,
     /// The boxes of the world instances moved in or out of since the lights last took them
     /// (`lit_moved`, pairs of corners, `MOVED_MOST` at the most: past it the last is the box round
     /// it and every one after), and whether an edit's bricks were dropped since (`edited`, at its
@@ -445,6 +449,7 @@ pub struct Store {
     reshaped_wait: Vec<u32>,
     reshaped_probe_boost: bool,
     fin_kept: bool,
+    fin_warm: bool,
     all_patterned: bool,
     fin_bias: f32,
     finish_work: Vec<u32>,
@@ -476,8 +481,8 @@ pub struct Store {
     partner_args: GpuBuffer<DispatchArgs>,
     /// Second half of the VisBuffer (`which` + `(vis, bitcast_u32(t))`, letting `depth` stay transient).
     vis_slot: Texture<Rg32Uint>,
-    /// Per-pixel strain `(fold_bump_m, subsurface_boost)` for joined body seams (1x1 unless `joined_any`).
-    strain: Texture<Rg16Float>,
+    /// Per-pixel strain `(fold_bump_m, subsurface_boost, 0, 0)` for joined body seams (1x1 unless `joined_any`).
+    strain: Texture<Rgba16Float>,
     late_args: GpuBuffer<DrawArgs>,
     planes_listed: AppendBuffer<vec2u>,
     plane_args: GpuBuffer<DrawArgs>,
@@ -613,6 +618,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         last_sun_oy: 0,
         sun_stale: SUN_FRESH,
         moved_at: 0,
+        prev_moved_lo: vec3(1.0e30),
+        prev_moved_hi: vec3(-1.0e30),
         lit_boxes: Vec::new(),
         lit_keys: Vec::new(),
         edited: false,
@@ -750,6 +757,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         reshaped_wait: Vec::new(),
         reshaped_probe_boost: false,
         fin_kept: false,
+        fin_warm: false,
         all_patterned: false,
         fin_bias: 0.0,
         fin_last_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
@@ -774,7 +782,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         joined_any: false,
         partner_args: buffer(1),
         vis_slot: texture(width: 1, height: 1),
-        strain: texture(width: 1, height: 1),
+        strain: writable_texture(width: 1, height: 1),
         late_args: buffer(1),
         planes_listed: append_buffer(PLANES_LISTED_CAP),
         plane_args: buffer(1),
@@ -1667,6 +1675,7 @@ impl Store {
         self.forgets.push(rhi)
         self.edited = true
         self.fin_kept = false
+        self.fin_warm = false
         self.reshaped_kinds.push(k)
         self.reshaped_wait.push(3)
         let ms = (now() - began) * 1000.0
@@ -2887,6 +2896,7 @@ impl Store {
         stuff_a: mut Texture<Rgba16Float>,
         stuff_b: mut Texture<Rgba16Float>,
         stuff_c: mut Texture<Rgba16Float>,
+        shade_n: mut Texture<Rgba16Float>,
         which: mut Texture<R32Uint>,
         moves: GpuSpan<vec4>,
         moves_n: u32,
@@ -3019,34 +3029,22 @@ impl Store {
         self.ensure_stuff_ready()
         if self.joined_any {
             if self.strain.width() != w || self.strain.height() != h {
-                self.strain = texture(width: w, height: h)
+                self.strain = writable_texture(width: w, height: h)
             }
-            let rp = begin_pass6(mut place, mut stuff_a, mut stuff_b, mut stuff_c, mut motion, mut self.strain, keep: false)
-            draw(
-                rp,
-                cover,
-                resolve_joined_fs.bind(v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), kind_flags: self.kind_flags.items(), kind_uniform: self.kind_uniform.items(), joined_listed: self.joined_listed.items(), partners_of: self.joined_partners.items(), moves: moves, moves_n: moves_n, atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
-                vertices: 3,
+            dispatch(
+                resolve_joined_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), kind_flags: self.kind_flags.items(), kind_uniform: self.kind_uniform.items(), joined_listed: self.joined_listed.items(), partners_of: self.joined_partners.items(), moves: moves, moves_n: moves_n, atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask, place_out: mut place, stuff_a_out: mut stuff_a, stuff_b_out: mut stuff_b, stuff_c_out: mut stuff_c, motion_out: mut motion, strain_out: mut self.strain, shade_n_out: mut shade_n),
+                over: (w, h),
             )
-            rp.end()
         } else if self.all_patterned {
-            let rp = begin_pass(mut place, clear: vec4(0.0), keep: false)
-            draw(
-                rp,
-                cover,
-                resolve_place_fs.bind(v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), atlas: self.atlas, smp: self.smp),
-                vertices: 3,
+            dispatch(
+                resolve_place_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), atlas: self.atlas, smp: self.smp, place_out: mut place),
+                over: (w, h),
             )
-            rp.end()
         } else {
-            let rp = begin_pass4(mut place, mut stuff_a, mut stuff_b, mut stuff_c, keep: false)
-            draw(
-                rp,
-                cover,
-                resolve_fs.bind(v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), kind_flags: self.kind_flags.items(), kind_uniform: self.kind_uniform.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask),
-                vertices: 3,
+            dispatch(
+                resolve_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), kind_flags: self.kind_flags.items(), kind_uniform: self.kind_uniform.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask, place_out: mut place, stuff_a_out: mut stuff_a, stuff_b_out: mut stuff_b, stuff_c_out: mut stuff_c, shade_n_out: mut shade_n),
+                over: (w, h),
             )
-            rp.end()
         }
     }
 
@@ -3112,16 +3110,6 @@ impl Store {
     /// and `which` are the frame's surfaces and their instances (through `v`); `stuff_a` to
     /// `stuff_c` what each is made of, written over.
     pub fn finished<W: World>(mut self, world: W, v: View, place: Texture<Rgba32Float>, which: Texture<R32Uint>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, shade_n: mut Texture<Rgba16Float>) {
-        if !self.all_patterned {
-            if self.joined_any {
-                let cl = begin_pass(mut shade_n, clear: vec4(0.0), keep: false)
-                draw(cl, cover, strain_to_shade_n_fs.bind(strain: self.strain), vertices: 3)
-                cl.end()
-            } else {
-                let cl = begin_pass(mut shade_n, clear: vec4(0.0), keep: false)
-                cl.end()
-            }
-        }
         var patterned: u32 = 0
         var heavy_patterned = false
         for k in 0..min(u32(self.finish_work.len()), KINDS) {
@@ -3134,6 +3122,7 @@ impl Store {
         }
         if patterned == 0 {
             self.fin_kept = false
+            self.fin_warm = false
             return
         }
         label("store_finish")
@@ -3163,29 +3152,56 @@ impl Store {
             self.fin_n = texture(width: w, height: h)
             self.fin_which = texture(width: w, height: h)
             self.fin_kept = false
+            self.fin_warm = false
         }
-        let reuse: u32 = if self.fin_kept && self.last_kept && self.last_place.width() == w && self.last_place.height() == h { 1 } else { 0 }
+        let reuse_ready = self.fin_kept && self.last_kept && self.last_place.width() == w && self.last_place.height() == h
+        let same_cam = self.fin_warm && self.last_kept && self.fin_last_view.at == v.at && self.fin_last_view.forward == v.forward && self.fin_last_view.right == v.right && self.fin_last_view.up == v.up && self.fin_last_view.focal == v.focal
+        // When the camera is static and sub-pixel Halton jitter jumps farther than `FINISH_SAME`
+        // (`0.5` display pixels, always true at `SCALE=2`), no pixel can match `last_place` within
+        // tolerance: skip the wasted reprojection loads and the 5 full-res history copies.
+        let jitter_shift = length(v.jitter - self.fin_last_view.jitter) * max(v.across, 1.0)
+        let jitter_unreusable = same_cam && jitter_shift >= 0.5
+        let reuse: u32 = if reuse_ready && !jitter_unreusable { 1 } else { 0 }
+        let same_view: u32 = if reuse != 0 && same_cam && self.fin_last_view.jitter == v.jitter { 1 } else { 0 }
         let fresh: u32 = if self.sun_stale > 0 { 8 } else { FINISH_FRESH }
         let inv_size = vec2(1.0) / max(self.fin_size, vec2(1.0))
-        let need_slice = reuse == 0 || w * h > 1200000 || (heavy_patterned && self.moved_at >= self.frame)
+        // Only slice when cold (`!self.fin_warm`), very high internal res, or a heavy patterned kind
+        // itself moved this frame (an unrelated moving uniform body never forces 16 render passes).
+        var heavy_moved = false
+        if heavy_patterned && self.moved_at >= self.frame {
+            for i in 0..min(self.count, u32(self.moved_now.len())) {
+                if self.moved_now[i] {
+                    let k = self.of_thing[i]
+                    if k < u32(self.finish_work.len()) && self.finish_work[k] > 4096 && self.finish_work[k] <= FINISH_WORK_MOST {
+                        heavy_moved = true
+                    }
+                }
+            }
+        }
+        let need_slice = !self.fin_warm || w * h > 1200000 || heavy_moved
         if need_slice {
             for s in 0..FIN_SLICES {
-                var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: s > 0 || !self.all_patterned), v: v, place: place, which: which, reuse: reuse, fresh: fresh, inv_size: inv_size, sliced: true, slice: s }
+                var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: s > 0 || !self.all_patterned), v: v, place: place, which: which, reuse: reuse, same_view: same_view, fresh: fresh, inv_size: inv_size, sliced: true, slice: s }
                 world.each(0, mut fp)
                 fp.pass.end()
             }
         } else {
-            var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: !self.all_patterned), v: v, place: place, which: which, reuse: reuse, fresh: fresh, inv_size: inv_size, sliced: false, slice: 0 }
+            var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: !self.all_patterned), v: v, place: place, which: which, reuse: reuse, same_view: same_view, fresh: fresh, inv_size: inv_size, sliced: false, slice: 0 }
             world.each(0, mut fp)
             fp.pass.end()
         }
-        copy_texture(from: stuff_a.level(0), to: self.fin_a.level_mut(0))
-        copy_texture(from: stuff_b.level(0), to: self.fin_b.level_mut(0))
-        copy_texture(from: stuff_c.level(0), to: self.fin_c.level_mut(0))
-        copy_texture(from: shade_n.level(0), to: self.fin_n.level_mut(0))
-        copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
+        if !jitter_unreusable {
+            copy_texture(from: stuff_a.level(0), to: self.fin_a.level_mut(0))
+            copy_texture(from: stuff_b.level(0), to: self.fin_b.level_mut(0))
+            copy_texture(from: stuff_c.level(0), to: self.fin_c.level_mut(0))
+            copy_texture(from: shade_n.level(0), to: self.fin_n.level_mut(0))
+            copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
+            self.fin_kept = true
+        } else {
+            self.fin_kept = false
+        }
+        self.fin_warm = true
         self.fin_last_view = v
-        self.fin_kept = true
     }
 
     /// A frame's rays toward the sun (`way`, its disc `tan` wide), taken from the frame's surfaces
@@ -3212,11 +3228,35 @@ impl Store {
         }
         let same_pixel = same_view && self.last_view.jitter == v.jitter
         self.last_same_view = same_view
+        var cur_lo = vec3(1.0e30)
+        var cur_hi = vec3(-1.0e30)
+        if self.moved_at > self.last_frame {
+            for i in 0..self.count {
+                let o = i * PLACE_WORDS
+                let part_moved = self.words[o + 23] > self.last_frame
+                let body_moved = self.words[o + 11] != 0 && self.words[o + 31] > self.last_frame
+                if body_moved {
+                    let blo = vec3(bitcast_f32(self.words[o + 24]), bitcast_f32(self.words[o + 25]), bitcast_f32(self.words[o + 26]))
+                    let bhi = vec3(bitcast_f32(self.words[o + 28]), bitcast_f32(self.words[o + 29]), bitcast_f32(self.words[o + 30]))
+                    cur_lo = min(cur_lo, blo)
+                    cur_hi = max(cur_hi, bhi)
+                } else if part_moved {
+                    let ilo = vec3(bitcast_f32(self.words[o + 16]), bitcast_f32(self.words[o + 17]), bitcast_f32(self.words[o + 18]))
+                    let ihi = vec3(bitcast_f32(self.words[o + 20]), bitcast_f32(self.words[o + 21]), bitcast_f32(self.words[o + 22]))
+                    cur_lo = min(cur_lo, ilo)
+                    cur_hi = max(cur_hi, ihi)
+                }
+            }
+        }
+        let moved_lo = min(cur_lo, self.prev_moved_lo)
+        let moved_hi = max(cur_hi, self.prev_moved_hi)
+        self.prev_moved_lo = cur_lo
+        self.prev_moved_hi = cur_hi
         let pass = begin_pass(mut states, keep: false)
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, moved_lo: moved_lo, moved_hi: moved_hi, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
             vertices: 3,
         )
         pass.end()
@@ -3258,8 +3298,13 @@ impl Store {
         }
         self.forgot()
         let had_pins = self.pins_sent * PIN_WORDS < u32(self.pins.len())
-        if self.last_same_view && self.last_over == 0 && self.last_asked > 0 && self.last_asked < 600 && !had_pins && self.loaded() && self.moved_at + 1 >= self.frame && self.frame >= self.tend_ready_frame && self.frame % 3 != 0 {
-            return
+        if self.last_same_view && self.last_over == 0 && !had_pins && self.loaded() && self.frame >= self.tend_ready_frame {
+            if self.settled_frames >= 6 && self.last_asked == 0 && self.moved_at + 1 < self.frame && self.frame % 8 != 0 {
+                return
+            }
+            if self.last_asked < 600 && (self.last_asked > 0 || self.settled_frames >= 6) && self.moved_at + 1 >= self.frame && self.frame % 3 != 0 {
+                return
+            }
         }
         self.pinned(self.most / 2)
         label("store_seen")
@@ -3538,6 +3583,7 @@ borrow struct FinishPass {
     place: borrow Texture<Rgba32Float>,
     which: borrow Texture<R32Uint>,
     reuse: u32,
+    same_view: u32,
     fresh: u32,
     inv_size: vec2,
     sliced: bool,
@@ -3560,7 +3606,7 @@ impl Things for FinishPass {
             draw(
                 self.pass,
                 vs,
-                finish_fs.bind(m: m, kind: k, v: self.v, place: self.place, which: self.which, places: self.store.places.items(), reuse: self.reuse, frame: self.store.frame, lv: self.store.fin_last_view, last_place: self.store.last_place, last_which: self.store.fin_which, last_a: self.store.fin_a, last_b: self.store.fin_b, last_c: self.store.fin_c, last_n: self.store.fin_n, origin: self.store.origin, fine: self.store.fine, bias: self.store.fin_bias, mask: self.store.buckets - 1, ax: self.store.ax, ay: self.store.ay, az: self.store.az, kept: self.store.kept.items(), atlas: self.store.atlas, smp: self.store.smp, vis_slot: self.store.vis_slot, strain: self.store.strain, has_strain: if self.store.joined_any { 1 } else { 0 }, fresh: self.fresh),
+                finish_fs.bind(m: m, kind: k, v: self.v, place: self.place, which: self.which, places: self.store.places.items(), reuse: self.reuse, frame: self.store.frame, lv: self.store.fin_last_view, last_place: self.store.last_place, last_which: self.store.fin_which, last_a: self.store.fin_a, last_b: self.store.fin_b, last_c: self.store.fin_c, last_n: self.store.fin_n, origin: self.store.origin, fine: self.store.fine, ax: self.store.ax, ay: self.store.ay, az: self.store.az, keys: self.store.keys.items(), atlas: self.store.atlas, smp: self.store.smp, vis_slot: self.store.vis_slot, strain: self.store.strain, has_strain: if self.store.joined_any { 1 } else { 0 }, same_view: self.same_view, fresh: self.fresh),
                 indirect: self.store.fin_args.at(arg_i),
             )
         }

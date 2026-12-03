@@ -21,9 +21,9 @@ use matter::world::joint_strain
 use picture::eye::View
 use std::field::smin_and_weight
 use std::gpu::{
-    Append, Atomics, ClipPosition, DispatchArgs, DrawArgs, Flat, FragCoord, GlobalId,
-    InstanceIndex, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Sampler, Slots, Targets2,
-    Targets4, Targets6, Texture, Texture3d, VertexIndex, WithDepthBehind,
+    Append, Atomics, ClipPosition, DispatchArgs, DrawArgs, Flat, GlobalId, InstanceIndex,
+    R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, Sampler, Slots, Targets2,
+    Texels, Texture, Texture3d, VertexIndex, WithDepthBehind,
 }
 use std::quat::Quat
 
@@ -900,7 +900,17 @@ pub(package) fn joined_fs(
     let which = vary.brick.value.w
     let listed = vary.brick.value.z
     let voxel = side / f32(BRICK)
-    let (eye, d, t_in, t_out) = brick_ray(vary, eyes)
+    let (eye, d, t_in, t_out_raw) = brick_ray(vary, eyes)
+    let px = v.pixel()
+    var t_end = t_out_raw
+    if k + 1 < LEVELS {
+        let t_lod_max = (fine * f32(1 << (k + 1))) / max(px * exp2(bias), 1.0e-9) * 0.999999
+        t_end = min(t_end, t_lod_max)
+    }
+    match prove_another_answers(t_in <= t_end) {
+        Some(proof) => discard_proven(proof),
+        None => {},
+    }
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
     var inv_dims = vec3(1.0) / dims
     var s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
@@ -921,25 +931,29 @@ pub(package) fn joined_fs(
     let rc = reach(ids.z, partners_of[po + 7], bitcast_f32(partners_of[po + 8]), e_w, d_w, places, keys, origin, fine, ax, ay)
     let rd = reach(ids.w, partners_of[po + 10], bitcast_f32(partners_of[po + 11]), e_w, d_w, places, keys, origin, fine, ax, ay)
     let inv_voxel = 1.0 / voxel
-    var q0 = (eye - lo) * inv_voxel
-    var q1 = d * inv_voxel
-    var half_px = 0.5 * v.pixel()
-    var t_end = t_out
+    let uv0 = (s0 + (eye - lo) * inv_voxel) * inv_dims
+    let uv1 = (d * inv_voxel) * inv_dims
+    let uv_lo = s0 * inv_dims
+    let uv_hi = (s0 + vec3(f32(BRICK))) * inv_dims
+    var half_px = 0.5 * px
     var t = t_in
     var hit = false
     var f_hit: f32 = 0.0
+    var own_hit: f32 = 0.0
+    var min_e_hit: f32 = 1.0e30
     for _i in 0..BOX_STEPS {
         if t > t_end {
             break
         }
-        let q = clamp(q0 + q1 * t, vec3(0.0), vec3(f32(BRICK)))
-        let own = atlas.sample_level(smp, (s0 + q) * inv_dims)
+        let own = atlas.sample_level(smp, clamp(uv0 + uv1 * t, uv_lo, uv_hi))
         let most = own + join
         let e = vec4(ra.near(t, most, inv_dims, atlas, smp), rb.near(t, most, inv_dims, atlas, smp), rc.near(t, most, inv_dims, atlas, smp), rd.near(t, most, inv_dims, atlas, smp))
         let f = folded(which, own, ids, e, join)
         if f < half_px * t {
             hit = true
             f_hit = f
+            own_hit = own
+            min_e_hit = min(min(e.x, e.y), min(e.z, e.w))
             break
         }
         t += f
@@ -951,26 +965,31 @@ pub(package) fn joined_fs(
     // 1-step guarded hit polish onto `d = 0` inside the joined seam brick for accurate grazing normals.
     if f_hit > 1.0e-5 && t < t_end {
         let t1 = min(t + f_hit, t_end)
-        let q1p = clamp(q0 + q1 * t1, vec3(0.0), vec3(f32(BRICK)))
-        let own1 = atlas.sample_level(smp, (s0 + q1p) * inv_dims)
+        let own1 = atlas.sample_level(smp, clamp(uv0 + uv1 * t1, uv_lo, uv_hi))
         let most1 = own1 + join
         let e1 = vec4(ra.near(t1, most1, inv_dims, atlas, smp), rb.near(t1, most1, inv_dims, atlas, smp), rc.near(t1, most1, inv_dims, atlas, smp), rd.near(t1, most1, inv_dims, atlas, smp))
         let f1 = folded(which, own1, ids, e1, join)
+        let min_e1 = min(min(e1.x, e1.y), min(e1.z, e1.w))
         let drop = f_hit - f1
         if f1 > 0.0 && drop > 0.04 * (t1 - t) && drop < 0.9 * (t1 - t) {
-            let ts = min(t + min(f_hit * (t1 - t) / drop, 3.0 * v.pixel() * t), t_end)
-            let qsp = clamp(q0 + q1 * ts, vec3(0.0), vec3(f32(BRICK)))
-            let owns = atlas.sample_level(smp, (s0 + qsp) * inv_dims)
+            let ts = min(t + min(f_hit * (t1 - t) / drop, 3.0 * px * t), t_end)
+            let owns = atlas.sample_level(smp, clamp(uv0 + uv1 * ts, uv_lo, uv_hi))
             let mosts = owns + join
             let es = vec4(ra.near(ts, mosts, inv_dims, atlas, smp), rb.near(ts, mosts, inv_dims, atlas, smp), rc.near(ts, mosts, inv_dims, atlas, smp), rd.near(ts, mosts, inv_dims, atlas, smp))
             let fs = folded(which, owns, ids, es, join)
             if abs(fs) < abs(f1) && abs(fs) < abs(f_hit) {
                 t = ts
+                own_hit = owns
+                min_e_hit = min(min(es.x, es.y), min(es.z, es.w))
             } else if abs(f1) < abs(f_hit) {
                 t = t1
+                own_hit = own1
+                min_e_hit = min_e1
             }
         } else if abs(f1) < abs(f_hit) {
             t = t1
+            own_hit = own1
+            min_e_hit = min_e1
         }
     }
     let p = eye + d * t
@@ -981,16 +1000,11 @@ pub(package) fn joined_fs(
     }
     // (Only pixels inside the active smooth-min blend zone where this part is nearest write
     // `VIS_JOINED_BIT`; unjoined regions were already drawn accurately by `box_fs`.)
-    let q_hit = clamp(q0 + q1 * t, vec3(0.0), vec3(f32(BRICK)))
-    let own = atlas.sample_level(smp, (s0 + q_hit) * inv_dims)
-    let most = own + join
-    let e = vec4(ra.near(t, most, inv_dims, atlas, smp), rb.near(t, most, inv_dims, atlas, smp), rc.near(t, most, inv_dims, atlas, smp), rd.near(t, most, inv_dims, atlas, smp))
-    let min_e = min(min(e.x, e.y), min(e.z, e.w))
-    match prove_unjoined(min_e >= most) {
+    match prove_unjoined(min_e_hit >= own_hit + join) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    match prove_another_answers(own <= min_e) {
+    match prove_another_answers(own_hit <= min_e_hit) {
         Some(proof) => discard_proven(proof),
         None => {},
     }
@@ -1081,37 +1095,6 @@ impl Reach {
         g = placing_of(places, self.id).way_to_world(g)
         if dot(g, g) > 1.0e-20 { normalize(g) } else { vec3(0.0) }
     }
-}
-
-/// A part of a body's joined facing (as `joined_slope`): its own (`facing`, its distance `d`)
-/// and its partners' four at the most (`ids`), their distances `e` and their facings (`g` and
-/// `g_last`, the fourth's; `Reach::slope`), blended as the fold blends them.
-fn facing_folded(own: u32, d: f32, facing: vec3, ids: vec4u, e: vec4, g3: mat3, g_last: vec3, k: f32) -> vec3 {
-    var acc: f32 = 1.0e30
-    var g = vec3(0.0)
-    var mine = false
-    for j in 0..4 {
-        let i = if j == 0 { ids.x } else if j == 1 { ids.y } else if j == 2 { ids.z } else { ids.w }
-        if i != NO_CELL {
-            if !mine && own < i {
-                let (a, w) = smin_and_weight(acc, d, k)
-                acc = a
-                g = mix(g, facing, vec3(w))
-                mine = true
-            }
-            let ej = if j == 0 { e.x } else if j == 1 { e.y } else if j == 2 { e.z } else { e.w }
-            let (a, w) = smin_and_weight(acc, ej, k)
-            acc = a
-            if w > 0.0 && ej < 1.0e29 {
-                g = mix(g, if j == 0 { g3[0] } else if j == 1 { g3[1] } else if j == 2 { g3[2] } else { g_last }, vec3(w))
-            }
-        }
-    }
-    if !mine {
-        let (_, w) = smin_and_weight(acc, d, k)
-        g = mix(g, facing, vec3(w))
-    }
-    if dot(g, g) > 1.0e-20 { normalize(g) } else { facing }
 }
 
 /// A part of a body's joined distance (`own`: the part, `d` its own distance) with its partners'
@@ -1400,37 +1383,6 @@ fn move_of(moves: [vec4], moves_n: u32, id: u32, wp: vec3) -> vec3 {
     }
 }
 
-/// Smooth-min blended previous-frame world position across a joined body part `own` and its up to
-/// four active partners `ids` using the exact `smin_and_weight` weights of `facing_folded`.
-fn prev_pos_folded(own: u32, d: f32, wp: vec3, ids: vec4u, e: vec4, k: f32, moves: [vec4], moves_n: u32) -> vec3 {
-    var acc: f32 = 1.0e30
-    var pos = wp
-    var mine = false
-    let p_own = move_of(moves, moves_n, own, wp)
-    for j in 0..4 {
-        let i = if j == 0 { ids.x } else if j == 1 { ids.y } else if j == 2 { ids.z } else { ids.w }
-        if i != NO_CELL {
-            if !mine && own < i {
-                let (a, w) = smin_and_weight(acc, d, k)
-                acc = a
-                pos = mix(pos, p_own, vec3(w))
-                mine = true
-            }
-            let ej = if j == 0 { e.x } else if j == 1 { e.y } else if j == 2 { e.z } else { e.w }
-            let (a, w) = smin_and_weight(acc, ej, k)
-            acc = a
-            if w > 0.0 && ej < 1.0e29 {
-                pos = mix(pos, move_of(moves, moves_n, i, wp), vec3(w))
-            }
-        }
-    }
-    if !mine {
-        let (_, w) = smin_and_weight(acc, d, k)
-        pos = mix(pos, p_own, vec3(w))
-    }
-    pos
-}
-
 /// Fetches a brick's decoupled substance triple: returns zeros for patterned kinds (resolved in
 /// `finish_fs`), reads `kind_uniform` directly for uniform kinds, and samples decoupled `qa`
 /// (`Rgba8` with `sqrt(albedo)` encoding) and optional `qb`/`qc` slots otherwise.
@@ -1495,12 +1447,12 @@ fn fetch_stuff(
     (sa, sb, sc)
 }
 
-/// Single-target VisBuffer resolve pass when every shown kind's finish runs in `finish_fs` (no
-/// `Joined` bodies): writes only `place` (`16 B/px` instead of `40 B/px`) so `store_resolve` does
-/// not write zeroed `stuff_a/b/c` targets to DRAM that `finish_fs` immediately overwrites.
-@fragment
-pub(package) fn resolve_place_fs(
-    pixel: FragCoord,
+/// Compute VisBuffer resolve pass when every shown kind's finish runs in `finish_fs` (no
+/// `Joined` bodies): writes only `place` (`16 B/px`), zero TBDR render-pass overhead.
+@compute(8, 8)
+pub(package) fn resolve_place_cs(
+    width: u32,
+    height: u32,
     v: View,
     origin: vec3,
     fine: f32,
@@ -1514,18 +1466,24 @@ pub(package) fn resolve_place_fs(
     nodes: [u32],
     atlas: Texture3d<R16Float>,
     smp: Sampler,
-) -> vec4 {
-    let x = u32(pixel.position.x)
-    let y = u32(pixel.position.y)
+    place_out: mut Texels<Rgba32Float>,
+    id: GlobalId,
+) {
+    let x = id.x
+    let y = id.y
+    if x >= width || y >= height {
+        return
+    }
     let w = which_tex.load(x, y)
     if w == 0 {
-        return vec4(0.0)
+        place_out.store_at(x, y, vec4(0.0))
+        return
     }
     let inst = w - 1
     let v2 = vis_slot.load(x, y)
     let vis = v2.x
     let t = bitcast_f32(v2.y)
-    let way = v.ray(pixel.position.xy)
+    let way = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let pl = placing_of(places, inst)
     if (vis & VIS_PLANE_BIT) != 0 {
         let packed = vis & 0x3FFFFFFF
@@ -1539,7 +1497,8 @@ pub(package) fn resolve_place_fs(
             let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
             analytic_normal(what, p0, aux, pl.to_store(v.at + way * t), pl.way_to_store(way))
         }
-        return vec4(pl.turn.rotate(n), t)
+        place_out.store_at(x, y, vec4(pl.turn.rotate(n), t))
+        return
     }
     let slot = vis & 524287
     let key = keys[slot * 2] - 1
@@ -1553,15 +1512,15 @@ pub(package) fn resolve_place_fs(
     let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
     let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
     let n = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
-    vec4(n, t)
+    place_out.store_at(x, y, vec4(n, t))
 }
 
-/// Single full-screen VisBuffer resolve pass for worlds without joined bodies: reconstructs world
-/// hit position from reversed-Z depth, computes `brick_slope` once per surviving pixel, and fetches
-/// decoupled baked substances only for non-patterned non-uniform kinds.
-@fragment
-pub(package) fn resolve_fs(
-    pixel: FragCoord,
+/// Compute VisBuffer resolve pass for worlds without joined bodies: eliminates TBDR tile spill
+/// (> 32 B/px MRT) and skips writing `stuff_a/b/c` and `shade_n` on sky and patterned pixels.
+@compute(8, 8)
+pub(package) fn resolve_cs(
+    width: u32,
+    height: u32,
     v: View,
     origin: vec3,
     fine: f32,
@@ -1589,18 +1548,28 @@ pub(package) fn resolve_fs(
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
     patterned: u32,
-) -> Targets4<vec4, vec4, vec4, vec4> {
-    let x = u32(pixel.position.x)
-    let y = u32(pixel.position.y)
+    place_out: mut Texels<Rgba32Float>,
+    stuff_a_out: mut Texels<Rgba16Float>,
+    stuff_b_out: mut Texels<Rgba16Float>,
+    stuff_c_out: mut Texels<Rgba16Float>,
+    shade_n_out: mut Texels<Rgba16Float>,
+    id: GlobalId,
+) {
+    let x = id.x
+    let y = id.y
+    if x >= width || y >= height {
+        return
+    }
     let w = which_tex.load(x, y)
     if w == 0 {
-        return Targets4 { first: vec4(0.0), second: vec4(0.0), third: vec4(0.0), fourth: vec4(0.0) }
+        place_out.store_at(x, y, vec4(0.0))
+        return
     }
     let inst = w - 1
     let v2 = vis_slot.load(x, y)
     let vis = v2.x
     let t = bitcast_f32(v2.y)
-    let way = v.ray(pixel.position.xy)
+    let way = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let pl = placing_of(places, inst)
     let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
     if (vis & VIS_PLANE_BIT) != 0 {
@@ -1615,21 +1584,15 @@ pub(package) fn resolve_fs(
             let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
             analytic_normal(what, p0, aux, pl.to_store(v.at + way * t), pl.way_to_store(way))
         }
-        if skip_stuff {
-            return Targets4 {
-                first: vec4(pl.turn.rotate(n), t),
-                second: vec4(0.0),
-                third: vec4(0.0),
-                fourth: vec4(0.0),
-            }
+        place_out.store_at(x, y, vec4(pl.turn.rotate(n), t))
+        if !skip_stuff {
+            let f = |k: u32| bitcast_f32(nodes[b + k])
+            stuff_a_out.store_at(x, y, vec4(f(4), f(5), f(6), f(7)))
+            stuff_b_out.store_at(x, y, vec4(f(8), f(9), f(10), f(11)))
+            stuff_c_out.store_at(x, y, vec4(f(12), f(13), f(14), f(15)))
+            shade_n_out.store_at(x, y, vec4(0.0))
         }
-        let f = |k: u32| bitcast_f32(nodes[b + k])
-        return Targets4 {
-            first: vec4(pl.turn.rotate(n), t),
-            second: vec4(f(4), f(5), f(6), f(7)),
-            third: vec4(f(8), f(9), f(10), f(11)),
-            fourth: vec4(f(12), f(13), f(14), f(15)),
-        }
+        return
     }
     let slot = vis & 524287
     let key = keys[slot * 2] - 1
@@ -1643,17 +1606,23 @@ pub(package) fn resolve_fs(
     let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
     let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
     let n = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
-    let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, skip_stuff, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, qa_of, qbc_of, kind_flags, kind_uniform, qa, qb, qc, smp)
-    Targets4 { first: vec4(n, t), second: sa, third: sb, fourth: sc }
+    place_out.store_at(x, y, vec4(n, t))
+    if !skip_stuff {
+        let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, false, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, qa_of, qbc_of, kind_flags, kind_uniform, qa, qb, qc, smp)
+        stuff_a_out.store_at(x, y, sa)
+        stuff_b_out.store_at(x, y, sb)
+        stuff_c_out.store_at(x, y, sc)
+        shade_n_out.store_at(x, y, vec4(0.0))
+    }
 }
 
-/// Single full-screen VisBuffer resolve pass for worlds containing `Joined` bodies: resolves
-/// planes, regular bricks, and joined seam pixels (`VIS_JOINED_BIT`), outputting smooth-min
-/// blended normals and world-space displacement motion vectors (`fifth: vec4(prev_wp - wp, 1.0)`)
-/// so moving joints stay sharp under temporal upscaling.
-@fragment
-pub(package) fn resolve_joined_fs(
-    pixel: FragCoord,
+/// Compute VisBuffer resolve pass for worlds containing `Joined` bodies: eliminates the 52 B/px
+/// TBDR tile spill, skips `stuff_a/b/c` and `shade_n` writes on sky/patterned pixels, and writes
+/// `shade_n` directly for non-patterned joined pixels (eliminating the separate `strain_to_shade_n_fs` pass).
+@compute(8, 8)
+pub(package) fn resolve_joined_cs(
+    width: u32,
+    height: u32,
     v: View,
     origin: vec3,
     fine: f32,
@@ -1685,18 +1654,30 @@ pub(package) fn resolve_joined_fs(
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
     patterned: u32,
-) -> Targets6<vec4, vec4, vec4, vec4, vec4, vec2> {
-    let x = u32(pixel.position.x)
-    let y = u32(pixel.position.y)
+    place_out: mut Texels<Rgba32Float>,
+    stuff_a_out: mut Texels<Rgba16Float>,
+    stuff_b_out: mut Texels<Rgba16Float>,
+    stuff_c_out: mut Texels<Rgba16Float>,
+    motion_out: mut Texels<Rgba16Float>,
+    strain_out: mut Texels<Rgba16Float>,
+    shade_n_out: mut Texels<Rgba16Float>,
+    id: GlobalId,
+) {
+    let x = id.x
+    let y = id.y
+    if x >= width || y >= height {
+        return
+    }
     let w = which_tex.load(x, y)
     if w == 0 {
-        return Targets6 { first: vec4(0.0), second: vec4(0.0), third: vec4(0.0), fourth: vec4(0.0), fifth: vec4(0.0), sixth: vec2(0.0) }
+        place_out.store_at(x, y, vec4(0.0))
+        return
     }
     let inst = w - 1
     let v2 = vis_slot.load(x, y)
     let vis = v2.x
     let t = bitcast_f32(v2.y)
-    let way = v.ray(pixel.position.xy)
+    let way = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let wp = v.at + way * t
     let pl = placing_of(places, inst)
     let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
@@ -1712,25 +1693,18 @@ pub(package) fn resolve_joined_fs(
             let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
             analytic_normal(what, p0, aux, pl.to_store(wp), pl.way_to_store(way))
         }
+        place_out.store_at(x, y, vec4(pl.turn.rotate(n), t))
+        motion_out.store_at(x, y, vec4(0.0))
         if skip_stuff {
-            return Targets6 {
-                first: vec4(pl.turn.rotate(n), t),
-                second: vec4(0.0),
-                third: vec4(0.0),
-                fourth: vec4(0.0),
-                fifth: vec4(0.0),
-                sixth: vec2(0.0),
-            }
+            strain_out.store_at(x, y, vec4(0.0))
+        } else {
+            let f = |k: u32| bitcast_f32(nodes[b + k])
+            stuff_a_out.store_at(x, y, vec4(f(4), f(5), f(6), f(7)))
+            stuff_b_out.store_at(x, y, vec4(f(8), f(9), f(10), f(11)))
+            stuff_c_out.store_at(x, y, vec4(f(12), f(13), f(14), f(15)))
+            shade_n_out.store_at(x, y, vec4(0.0))
         }
-        let f = |k: u32| bitcast_f32(nodes[b + k])
-        return Targets6 {
-            first: vec4(pl.turn.rotate(n), t),
-            second: vec4(f(4), f(5), f(6), f(7)),
-            third: vec4(f(8), f(9), f(10), f(11)),
-            fourth: vec4(f(12), f(13), f(14), f(15)),
-            fifth: vec4(0.0),
-            sixth: vec2(0.0),
-        }
+        return
     }
     let is_joined = (vis & VIS_JOINED_BIT) != 0
     let listed = vis & 0x3FFFFFFF
@@ -1747,32 +1721,72 @@ pub(package) fn resolve_joined_fs(
     let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
     let g = brick_slope(s0, q_hit, inv_dims, atlas, smp)
     let n_own = if dot(g, g) > 1.0e-20 { pl.turn.rotate(normalize(g)) } else { -way }
-    let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, skip_stuff, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, qa_of, qbc_of, kind_flags, kind_uniform, qa, qb, qc, smp)
     if !is_joined {
-        return Targets6 { first: vec4(n_own, t), second: sa, third: sb, fourth: sc, fifth: vec4(0.0), sixth: vec2(0.0) }
+        place_out.store_at(x, y, vec4(n_own, t))
+        motion_out.store_at(x, y, vec4(0.0))
+        if skip_stuff {
+            strain_out.store_at(x, y, vec4(0.0))
+        } else {
+            let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, false, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, qa_of, qbc_of, kind_flags, kind_uniform, qa, qb, qc, smp)
+            stuff_a_out.store_at(x, y, sa)
+            stuff_b_out.store_at(x, y, sb)
+            stuff_c_out.store_at(x, y, sc)
+            shade_n_out.store_at(x, y, vec4(0.0))
+        }
+        return
     }
     let (_, join) = joined_of(places, inst)
     let own = atlas.sample_level(smp, (s0 + q_hit) * inv_dims)
     let most = own + join
     let po = listed * PARTNER_WORDS
-    let ids = vec4u(partners_of[po], partners_of[po + 3], partners_of[po + 6], partners_of[po + 9])
-    let ra = reach(ids.x, partners_of[po + 1], bitcast_f32(partners_of[po + 2]), v.at, way, places, keys, origin, fine, ax, ay)
-    let rb = reach(ids.y, partners_of[po + 4], bitcast_f32(partners_of[po + 5]), v.at, way, places, keys, origin, fine, ax, ay)
-    let rc = reach(ids.z, partners_of[po + 7], bitcast_f32(partners_of[po + 8]), v.at, way, places, keys, origin, fine, ax, ay)
-    let rd = reach(ids.w, partners_of[po + 10], bitcast_f32(partners_of[po + 11]), v.at, way, places, keys, origin, fine, ax, ay)
-    let e = vec4(ra.near(t, most, inv_dims, atlas, smp), rb.near(t, most, inv_dims, atlas, smp), rc.near(t, most, inv_dims, atlas, smp), rd.near(t, most, inv_dims, atlas, smp))
-    let min_e = min(min(e.x, e.y), min(e.z, e.w))
+    // Single-loop partner fold: keeps `reach`, `near`, `slope`, and `move_of` at 1 call site each
+    // so `resolve_joined_cs` avoids 4x register bloat on the 98% non-joined pixels.
+    var acc: f32 = 1.0e30
+    var g_acc = vec3(0.0)
+    var pos_acc = wp
+    var mine = false
+    var min_e: f32 = 1.0e30
+    let p_own = move_of(moves, moves_n, inst, wp)
+    for j in 0..4 {
+        let pid = partners_of[po + j * 3]
+        if pid != NO_CELL {
+            if !mine && inst < pid {
+                let (a, w_own) = smin_and_weight(acc, own, join)
+                acc = a
+                g_acc = mix(g_acc, n_own, vec3(w_own))
+                pos_acc = mix(pos_acc, p_own, vec3(w_own))
+                mine = true
+            }
+            let rj = reach(pid, partners_of[po + j * 3 + 1], bitcast_f32(partners_of[po + j * 3 + 2]), v.at, way, places, keys, origin, fine, ax, ay)
+            let ej = rj.near(t, most, inv_dims, atlas, smp)
+            min_e = min(min_e, ej)
+            let (a, w_j) = smin_and_weight(acc, ej, join)
+            acc = a
+            if w_j > 0.0 && ej < 1.0e29 {
+                let gj = rj.slope(t, most, places, dims, atlas, smp)
+                g_acc = mix(g_acc, gj, vec3(w_j))
+                pos_acc = mix(pos_acc, move_of(moves, moves_n, pid, wp), vec3(w_j))
+            }
+        }
+    }
+    if !mine {
+        let (_, w_own) = smin_and_weight(acc, own, join)
+        g_acc = mix(g_acc, n_own, vec3(w_own))
+        pos_acc = mix(pos_acc, p_own, vec3(w_own))
+    }
     let (fold_bump, sub_boost) = joint_strain(own, min_e, join)
-    let g3 = mat3(ra.slope(t, most, places, dims, atlas, smp), rb.slope(t, most, places, dims, atlas, smp), rc.slope(t, most, places, dims, atlas, smp))
-    let n = facing_folded(inst, own, n_own, ids, e, g3, rd.slope(t, most, places, dims, atlas, smp), join)
-    let prev_wp = prev_pos_folded(inst, own, wp, ids, e, join, moves, moves_n)
-    Targets6 {
-        first: vec4(n, t),
-        second: sa,
-        third: sb,
-        fourth: vec4(sc.x, sc.y, clamp(sc.z + sub_boost, 0.0, 1.0), sc.w),
-        fifth: vec4(prev_wp - wp, 1.0),
-        sixth: vec2(fold_bump, sub_boost),
+    let n = if dot(g_acc, g_acc) > 1.0e-20 { normalize(g_acc) } else { n_own }
+    let prev_wp = pos_acc
+    place_out.store_at(x, y, vec4(n, t))
+    motion_out.store_at(x, y, vec4(prev_wp - wp, 1.0))
+    if skip_stuff {
+        strain_out.store_at(x, y, vec4(fold_bump, sub_boost, 0.0, 0.0))
+    } else {
+        let (sa, sb, sc) = fetch_stuff(pl.kind, slot, q_hit, false, qa_ax, qa_ay, qa_az, qbc_ax, qbc_ay, qbc_az, qa_of, qbc_of, kind_flags, kind_uniform, qa, qb, qc, smp)
+        stuff_a_out.store_at(x, y, sa)
+        stuff_b_out.store_at(x, y, sb)
+        stuff_c_out.store_at(x, y, vec4(sc.x, sc.y, clamp(sc.z + sub_boost, 0.0, 1.0), sc.w))
+        shade_n_out.store_at(x, y, vec4(fold_bump, 0.0, 0.0, 0.0))
     }
 }
 
