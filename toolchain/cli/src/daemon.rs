@@ -577,9 +577,158 @@ struct DaemonMemo {
     checks: HashMap<String, CachedCheckRecord>,
 }
 
+fn hex_encode_32(b: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in b {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn memo_file_path(sock: &Path) -> PathBuf {
+    sock.with_extension("memo.json")
+}
+
+fn load_disk_memo(path: &Path, expected_exe_stamp: Option<&str>) -> DaemonMemo {
+    let mut memo =
+        DaemonMemo { builds: HashMap::new(), tests: HashMap::new(), checks: HashMap::new() };
+    let Some(want_stamp) = expected_exe_stamp else { return memo };
+    let Ok(text) = std::fs::read_to_string(path) else { return memo };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return memo };
+    if v.get("exe_stamp").and_then(|x| x.as_str()) != Some(want_stamp) {
+        return memo;
+    }
+    if let Some(builds) = v.get("builds").and_then(|x| x.as_object()) {
+        for (k, rec) in builds.iter().take(MAX_MEMO_ENTRIES) {
+            if let Some(th) = rec.get("tree_hash").and_then(|x| x.as_str()).and_then(hex_decode_32)
+                && let Some(files) = rec.get("files").and_then(|x| x.as_u64())
+                && let Some(times) = rec.get("times").and_then(|x| x.as_str())
+            {
+                memo.builds.insert(
+                    k.clone(),
+                    CachedBuildRecord {
+                        tree_hash: th,
+                        files: files as usize,
+                        times: times.to_string(),
+                    },
+                );
+            }
+        }
+    }
+    if let Some(tests) = v.get("tests").and_then(|x| x.as_object()) {
+        for (k, rec) in tests.iter().take(MAX_MEMO_ENTRIES) {
+            if let Some(th) = rec.get("tree_hash").and_then(|x| x.as_str()).and_then(hex_decode_32)
+                && let Some(passed) = rec.get("passed").and_then(|x| x.as_u64())
+                && let Some(failed) = rec.get("failed").and_then(|x| x.as_u64())
+                && let Some(stdout) = rec.get("stdout").and_then(|x| x.as_str())
+                && let Some(stderr) = rec.get("stderr").and_then(|x| x.as_str())
+                && let Some(ok) = rec.get("ok").and_then(|x| x.as_bool())
+            {
+                memo.tests.insert(
+                    k.clone(),
+                    CachedTestRecord {
+                        tree_hash: th,
+                        passed: passed as usize,
+                        failed: failed as usize,
+                        stdout: stdout.to_string(),
+                        stderr: stderr.to_string(),
+                        ok,
+                    },
+                );
+            }
+        }
+    }
+    if let Some(checks) = v.get("checks").and_then(|x| x.as_object()) {
+        for (k, rec) in checks.iter().take(MAX_MEMO_ENTRIES) {
+            if let Some(th) = rec.get("tree_hash").and_then(|x| x.as_str()).and_then(hex_decode_32)
+                && let Some(errors) = rec.get("errors").and_then(|x| x.as_u64())
+                && let Some(stderr) = rec.get("stderr").and_then(|x| x.as_str())
+                && let Some(ok) = rec.get("ok").and_then(|x| x.as_bool())
+            {
+                memo.checks.insert(
+                    k.clone(),
+                    CachedCheckRecord {
+                        tree_hash: th,
+                        errors: errors as usize,
+                        stderr: stderr.to_string(),
+                        ok,
+                    },
+                );
+            }
+        }
+    }
+    memo
+}
+
+fn save_disk_memo(path: &Path, exe_stamp: Option<&str>, memo: &DaemonMemo) {
+    let Some(stamp) = exe_stamp else { return };
+    let mut builds = serde_json::Map::with_capacity(memo.builds.len());
+    for (k, r) in &memo.builds {
+        builds.insert(
+            k.clone(),
+            serde_json::json!({
+                "tree_hash": hex_encode_32(&r.tree_hash),
+                "files": r.files,
+                "times": r.times,
+            }),
+        );
+    }
+    let mut tests = serde_json::Map::with_capacity(memo.tests.len());
+    for (k, r) in &memo.tests {
+        tests.insert(
+            k.clone(),
+            serde_json::json!({
+                "tree_hash": hex_encode_32(&r.tree_hash),
+                "passed": r.passed,
+                "failed": r.failed,
+                "stdout": r.stdout,
+                "stderr": r.stderr,
+                "ok": r.ok,
+            }),
+        );
+    }
+    let mut checks = serde_json::Map::with_capacity(memo.checks.len());
+    for (k, r) in &memo.checks {
+        checks.insert(
+            k.clone(),
+            serde_json::json!({
+                "tree_hash": hex_encode_32(&r.tree_hash),
+                "errors": r.errors,
+                "stderr": r.stderr,
+                "ok": r.ok,
+            }),
+        );
+    }
+    let payload = serde_json::json!({
+        "exe_stamp": stamp,
+        "builds": builds,
+        "tests": tests,
+        "checks": checks,
+    });
+    let tmp = path.with_extension(format!("memo.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, payload.to_string()).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 struct DaemonState {
     started: Instant,
     exe_stamp: Option<String>,
+    memo_path: PathBuf,
     soft_rss_mb: u64,
     requests: AtomicU64,
     active_jobs: AtomicUsize,
@@ -610,12 +759,19 @@ fn maybe_trim_after_job(soft_rss_mb: u64, trimmed_level: &AtomicU8) {
     let rss = wrela_host::process_rss_mb().unwrap_or(0);
     let avail = wrela_host::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
     if rss > soft_rss_mb || avail < 2_560 {
-        wrela_driver::trim_ram_caches(false);
+        // Tier 1: drop disk-backed/redundant caches and LRU-trim sema_fn while keeping the
+        // active build's cpu_phase, pre_lower, consts, and wasm hot for fast shader edits.
+        wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::KeepHotEdit);
         trimmed_level.store(1, Ordering::Relaxed);
         let rss_after = wrela_host::process_rss_mb().unwrap_or(0);
-        if rss_after > soft_rss_mb.saturating_mul(3) / 2 || avail < 1_536 {
-            wrela_driver::trim_ram_caches(true);
+        if rss_after > soft_rss_mb.saturating_mul(3) / 2 || avail < 2_048 {
+            wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::DropHeavy);
             trimmed_level.store(2, Ordering::Relaxed);
+            let rss_after2 = wrela_host::process_rss_mb().unwrap_or(0);
+            if rss_after2 > soft_rss_mb.saturating_mul(2) || avail < 1_536 {
+                wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::All);
+                trimmed_level.store(3, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -649,22 +805,25 @@ fn serve_internal(args: &[String]) -> ExitCode {
         .unwrap_or(if low_ram { 90 } else { 300 })
         * 1000;
 
+    let exe_stamp = exe_stat_stamp();
+    let memo_path = memo_file_path(&sock);
+    let initial_memo = load_disk_memo(&memo_path, exe_stamp.as_deref());
+    let initial_builds = initial_memo.builds.len();
+    let initial_tests = initial_memo.tests.len();
+
     let state = Arc::new(DaemonState {
         started: Instant::now(),
-        exe_stamp: exe_stat_stamp(),
+        exe_stamp,
+        memo_path,
         soft_rss_mb,
         requests: AtomicU64::new(0),
         active_jobs: AtomicUsize::new(0),
-        cached_builds: AtomicUsize::new(0),
-        cached_tests: AtomicUsize::new(0),
+        cached_builds: AtomicUsize::new(initial_builds),
+        cached_tests: AtomicUsize::new(initial_tests),
         last_activity_ms: AtomicU64::new(0),
         trimmed_level: AtomicU8::new(0),
         shutdown: AtomicBool::new(false),
-        memo: Mutex::new(DaemonMemo {
-            builds: HashMap::new(),
-            tests: HashMap::new(),
-            checks: HashMap::new(),
-        }),
+        memo: Mutex::new(initial_memo),
     });
     let idle_limit_ms = idle_mins.max(1) * 60 * 1000;
     let mut last_mem_check = Instant::now();
@@ -698,16 +857,21 @@ fn serve_internal(args: &[String]) -> ExitCode {
                     last_mem_check = Instant::now();
                     let lvl = state.trimmed_level.load(Ordering::Relaxed);
                     let avail = wrela_host::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
-                    let want_aggressive =
-                        (idle_ms >= trim_idle_ms.saturating_mul(2) || avail < 2_048) && lvl < 2;
-                    let want_soft = !want_aggressive && idle_ms >= trim_idle_ms && lvl < 1;
-                    if (want_aggressive || want_soft)
+                    let want_all =
+                        (idle_ms >= trim_idle_ms.saturating_mul(2) || avail < 2_048) && lvl < 3;
+                    let want_drop_heavy = !want_all && idle_ms >= trim_idle_ms && lvl < 2;
+                    if (want_all || want_drop_heavy)
                         && let Ok(_guard) = state.memo.try_lock()
                     {
-                        wrela_driver::trim_ram_caches(want_aggressive);
+                        let target = if want_all {
+                            wrela_driver::TrimLevel::All
+                        } else {
+                            wrela_driver::TrimLevel::DropHeavy
+                        };
+                        wrela_driver::trim_ram_caches_level(target);
                         state
                             .trimmed_level
-                            .store(if want_aggressive { 2 } else { 1 }, Ordering::Relaxed);
+                            .store(if want_all { 3 } else { 2 }, Ordering::Relaxed);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -763,8 +927,12 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
         "trim" => {
             let aggressive = req.get("aggressive").and_then(|v| v.as_bool()).unwrap_or(true);
             let _memo = state.memo.lock().unwrap_or_else(|p| p.into_inner());
-            wrela_driver::trim_ram_caches(aggressive);
-            state.trimmed_level.store(if aggressive { 2 } else { 1 }, Ordering::Relaxed);
+            wrela_driver::trim_ram_caches_level(if aggressive {
+                wrela_driver::TrimLevel::All
+            } else {
+                wrela_driver::TrimLevel::DropHeavy
+            });
+            state.trimmed_level.store(if aggressive { 3 } else { 2 }, Ordering::Relaxed);
             drop(_memo);
             serde_json::json!({
                 "ok": true,
@@ -787,6 +955,24 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
                 "build" => handle_build(&req, &mut memo.builds),
                 _ => unreachable!(),
             };
+            let mutated = match op {
+                "test_many" => r
+                    .get("results")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| {
+                        arr.iter().any(|x| {
+                            x.get("ok").and_then(|b| b.as_bool()) == Some(true)
+                                && x.get("fast_hit").and_then(|b| b.as_bool()) != Some(true)
+                        })
+                    }),
+                _ => {
+                    r.get("ok").and_then(|b| b.as_bool()) == Some(true)
+                        && r.get("fast_hit").and_then(|b| b.as_bool()) != Some(true)
+                }
+            };
+            if mutated {
+                save_disk_memo(&state.memo_path, state.exe_stamp.as_deref(), &memo);
+            }
             state.cached_builds.store(memo.builds.len(), Ordering::Relaxed);
             state.cached_tests.store(memo.tests.len(), Ordering::Relaxed);
             state.trimmed_level.store(0, Ordering::Relaxed);

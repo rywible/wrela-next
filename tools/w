@@ -196,24 +196,35 @@ def maybe_auto_prune():
 
 
 def newest_toolchain_mtime():
-    """Fast mtime scan of toolchain Rust sources and lib/std. When sharing the main checkout's
-    verified-identical target dir from a newly created linked worktree, scans the main checkout's
-    mtimes so fresh worktree checkout timestamps never trigger a spurious Cargo rebuild."""
+    """Fast scandir mtime scan of toolchain Rust sources and lib/std. When sharing the main
+    checkout's verified-identical target dir from a newly created linked worktree, scans the main
+    checkout's mtimes so fresh worktree checkout timestamps never trigger a spurious Cargo rebuild."""
     scan_root = SHARED_MAIN_ROOT if SHARED_MAIN_TARGET and SHARED_MAIN_ROOT else ROOT
     newest = 0.0
-    for base in (os.path.join(scan_root, "toolchain"), os.path.join(scan_root, "lib", "std")):
-        if not os.path.isdir(base):
-            continue
-        for dp, dns, fns in os.walk(base):
-            dns[:] = [d for d in dns if d not in ("target", "fixtures", "tests", ".git")]
-            for fn in fns:
-                if fn.endswith((".rs", ".toml", ".wrela")):
-                    try:
-                        m = os.path.getmtime(os.path.join(dp, fn))
-                        if m > newest:
-                            newest = m
-                    except OSError:
-                        pass
+    skip = {"target", "fixtures", "tests", ".git"}
+    stack = [
+        p
+        for p in (os.path.join(scan_root, "toolchain"), os.path.join(scan_root, "lib", "std"))
+        if os.path.isdir(p)
+    ]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for ent in it:
+                    name = ent.name
+                    if ent.is_dir(follow_symlinks=False):
+                        if name not in skip:
+                            stack.append(ent.path)
+                    elif name.endswith((".rs", ".toml", ".wrela")):
+                        try:
+                            m = ent.stat(follow_symlinks=False).st_mtime
+                            if m > newest:
+                                newest = m
+                        except OSError:
+                            pass
+        except OSError:
+            pass
     return newest
 
 
@@ -410,6 +421,18 @@ def ensure_gpu_host():
         raise RuntimeError(f"warm wrela-host --serve did not start (see {SERVE_LOG_FILE})")
 
 
+def gpu_rpc(payload, timeout=180.0):
+    """Posts directly to the warm GPU server, lazily starting it only if unreachable (saves an
+    extra /health HTTP round-trip on every warm devloop command)."""
+    try:
+        return http_json(f"{SERVE_URL}/rpc", payload, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        ensure_gpu_host()
+        return http_json(f"{SERVE_URL}/rpc", payload, timeout=timeout)
+
+
 def stop_gpu_host(quiet=False):
     try:
         http_json(f"{SERVE_URL}/shutdown", {}, timeout=1.5)
@@ -525,10 +548,64 @@ def validate_dirty_shaders(build_dir, changed, target):
     return True, 0.0, ""
 
 
+def _layers_tree_digest():
+    """Fast stat digest of tools/layers plus every .wrela and wrela.toml under lib/ and game/."""
+    entries = []
+    layers_bin = os.path.join(TOOLS, "layers")
+    try:
+        st = os.stat(layers_bin)
+        entries.append(("tools/layers", st.st_size, st.st_mtime_ns))
+    except OSError:
+        pass
+    stack = [os.path.join(ROOT, top) for top in ("lib", "game") if os.path.isdir(os.path.join(ROOT, top))]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for ent in it:
+                    name = ent.name
+                    if ent.is_dir(follow_symlinks=False):
+                        if name not in ("target", "build", ".git"):
+                            stack.append(ent.path)
+                    elif name.endswith(".wrela") or name == "wrela.toml":
+                        try:
+                            st = ent.stat(follow_symlinks=False)
+                            entries.append((ent.path, st.st_size, st.st_mtime_ns))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    entries.sort()
+    h = hashlib.sha256()
+    for path, sz, mt in entries:
+        h.update(path.encode("utf-8", "replace"))
+        h.update(f"|{sz}|{mt}\n".encode("ascii"))
+    return h.hexdigest()
+
+
 def run_layers():
     t0 = time.monotonic()
+    wt_id = os.environ.get("WRELA_WT_ID") or hashlib.sha256(os.path.realpath(ROOT).encode()).hexdigest()[:10]
+    cache_path = os.path.join(WRELA_HOME, f"layers-cache-{wt_id}.json")
+    digest = _layers_tree_digest()
+    try:
+        cached = json.load(open(cache_path))
+        if cached.get("digest") == digest and cached.get("ok") is True:
+            return True, (time.monotonic() - t0) * 1000.0, "layers: ok"
+    except Exception:
+        pass
     r = subprocess.run([sys.executable, os.path.join(TOOLS, "layers"), ROOT], capture_output=True, text=True)
-    return r.returncode == 0, (time.monotonic() - t0) * 1000.0, (r.stdout + r.stderr).strip()
+    ok = r.returncode == 0
+    if ok:
+        try:
+            os.makedirs(WRELA_HOME, exist_ok=True)
+            tmp = f"{cache_path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump({"digest": digest, "ok": True}, f)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return ok, (time.monotonic() - t0) * 1000.0, (r.stdout + r.stderr).strip()
 
 
 def run_wrela_tests(pkgs, filt=None, no_cache=False):
@@ -709,7 +786,6 @@ def cmd_check(args):
 
     # 2. Overlap dirty shader validation, parallel cached CPU tests, and warm GPU canary frame!
     changed = bresp.get("changed", [])
-    ensure_gpu_host()
     log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0
     rpc_req = {
         "build_dir": os.path.abspath(build_dir),
@@ -726,7 +802,7 @@ def cmd_check(args):
     def run_gpu():
         tg0 = time.monotonic()
         try:
-            resp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+            resp = gpu_rpc(rpc_req)
             return True, (time.monotonic() - tg0) * 1000.0, resp, ""
         except urllib.error.HTTPError as e:
             return False, (time.monotonic() - tg0) * 1000.0, None, e.read().decode("utf-8", errors="replace")
@@ -1773,7 +1849,7 @@ def cmd_prune(args):
             alive = False
         if not alive:
             base = sock_p[:-5]
-            for ext in (".sock", ".log", ".lock"):
+            for ext in (".sock", ".log", ".lock", ".memo.json"):
                 p = base + ext
                 if os.path.exists(p):
                     try:

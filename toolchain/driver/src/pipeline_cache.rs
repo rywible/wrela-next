@@ -565,16 +565,10 @@ fn ram_work_cache() -> &'static std::sync::RwLock<std::collections::HashMap<Stri
     RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
-pub(crate) fn clear_ram_caches() {
+/// Clears disk-backed and redundant RAM caches while keeping the active build's `cpu_phase` and
+/// `pre_lower` caches hot for sub-second incremental shader edits.
+pub(crate) fn clear_redundant_ram_caches() {
     if let Ok(mut g) = ram_inline_cpu_cache().lock() {
-        g.clear();
-        g.shrink_to_fit();
-    }
-    if let Ok(mut g) = ram_cpu_phase_cache().lock() {
-        g.clear();
-        g.shrink_to_fit();
-    }
-    if let Ok(mut g) = ram_pre_lower_cache().write() {
         g.clear();
         g.shrink_to_fit();
     }
@@ -587,6 +581,18 @@ pub(crate) fn clear_ram_caches() {
         g.shrink_to_fit();
     }
     if let Ok(mut g) = ram_work_cache().write() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+}
+
+pub(crate) fn clear_ram_caches() {
+    clear_redundant_ram_caches();
+    if let Ok(mut g) = ram_cpu_phase_cache().lock() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+    if let Ok(mut g) = ram_pre_lower_cache().write() {
         g.clear();
         g.shrink_to_fit();
     }

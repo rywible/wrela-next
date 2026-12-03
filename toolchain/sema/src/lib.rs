@@ -37,6 +37,12 @@ pub fn clear_fn_cache() {
     fn_cache::clear();
 }
 
+/// Evicts the least-recently-used entries from the incremental function check cache down to
+/// `max_entries`.
+pub fn trim_fn_cache(max_entries: usize) {
+    fn_cache::trim_to(max_entries);
+}
+
 /// Number of entries currently stored in the process-local incremental function check cache.
 pub fn fn_cache_len() -> usize {
     fn_cache::len()

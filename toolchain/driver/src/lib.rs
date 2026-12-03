@@ -2131,23 +2131,53 @@ pub fn ram_cache_counts() -> RamCacheCounts {
     }
 }
 
-/// Reclaims process-local compiler RAM caches while leaving persistent disk caches intact.
-/// When `aggressive` is false, keeps lightweight AST (`parse`) and `sema_fn` caches warm and
-/// drops heavy IR/inline/pre-lower/pipeline/const/WASM caches. When `aggressive` is true, drops
-/// all in-RAM compiler caches so an idle daemon shrinks to minimal RSS.
-pub fn trim_ram_caches(aggressive: bool) {
+/// Priority tier for [`trim_ram_caches_level`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrimLevel {
+    /// Drops disk-backed / redundant caches (`inline_fn`, `pipeline`, `work`, `inline_cpu`,
+    /// `hoist_cpu`, `tests`) and trims `sema_fn` to its 2,048 hottest LRU entries while keeping
+    /// the active build's `cpu_phase`, `pre_lower`, `consts`, `wasm`, and `parse` hot for fast
+    /// incremental shader edits.
+    KeepHotEdit,
+    /// Also drops heavy per-build IR/const/WASM caches (`cpu_phase`, `pre_lower`, `consts`,
+    /// `wasm`) while keeping `parse` and top LRU `sema_fn` entries.
+    DropHeavy,
+    /// Drops all process-local compiler RAM caches so an idle daemon shrinks to minimal RSS.
+    All,
+}
+
+/// Reclaims process-local compiler RAM caches at the requested [`TrimLevel`] while leaving
+/// persistent disk caches intact.
+pub fn trim_ram_caches_level(level: TrimLevel) {
     wrela_ir::opt::clear_inline_cache();
-    pipeline_cache::clear_ram_caches();
-    build::clear_wasm_cache();
-    consts::clear_const_cache();
     test_cache::clear_ram_test_cache();
-    if aggressive {
-        wrela_sema::clear_fn_cache();
-        if let Ok(mut guard) = ram_parse_cache().write() {
-            guard.clear();
-            guard.shrink_to_fit();
+    match level {
+        TrimLevel::KeepHotEdit => {
+            pipeline_cache::clear_redundant_ram_caches();
+            wrela_sema::trim_fn_cache(2_048);
+        }
+        TrimLevel::DropHeavy => {
+            pipeline_cache::clear_ram_caches();
+            build::clear_wasm_cache();
+            consts::clear_const_cache();
+            wrela_sema::trim_fn_cache(2_048);
+        }
+        TrimLevel::All => {
+            pipeline_cache::clear_ram_caches();
+            build::clear_wasm_cache();
+            consts::clear_const_cache();
+            wrela_sema::clear_fn_cache();
+            if let Ok(mut guard) = ram_parse_cache().write() {
+                guard.clear();
+                guard.shrink_to_fit();
+            }
         }
     }
+}
+
+/// Reclaims process-local compiler RAM caches while leaving persistent disk caches intact.
+pub fn trim_ram_caches(aggressive: bool) {
+    trim_ram_caches_level(if aggressive { TrimLevel::All } else { TrimLevel::DropHeavy });
 }
 
 /// Adds a file to `sources` and parses it as the module `path`. Its lexical and syntax

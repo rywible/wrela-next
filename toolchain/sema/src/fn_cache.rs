@@ -14,8 +14,16 @@ use crate::ty::*;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use wrela_diag::{Diagnostic, Span};
+
+static LRU_TICK: AtomicU64 = AtomicU64::new(1);
+
+struct CachedFnSlot {
+    entry: Arc<CachedFnEntry>,
+    last_used: AtomicU64,
+}
 
 fn max_cache_entries() -> usize {
     if let Ok(v) = std::env::var("WRELA_SEMA_CACHE_MAX")
@@ -440,15 +448,40 @@ pub(crate) struct CachedFnEntry {
     used_consts: Vec<ConstId>,
 }
 
-fn sema_fn_cache() -> &'static RwLock<HashMap<[u8; 32], Arc<CachedFnEntry>>> {
-    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], Arc<CachedFnEntry>>>> = OnceLock::new();
+fn sema_fn_cache() -> &'static RwLock<HashMap<[u8; 32], CachedFnSlot>> {
+    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], CachedFnSlot>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn evict_lru_locked(guard: &mut HashMap<[u8; 32], CachedFnSlot>, target: usize) {
+    if guard.len() <= target {
+        return;
+    }
+    if target == 0 {
+        guard.clear();
+        guard.shrink_to_fit();
+        return;
+    }
+    let mut order: Vec<([u8; 32], u64)> =
+        guard.iter().map(|(&k, s)| (k, s.last_used.load(Ordering::Relaxed))).collect();
+    let drop_n = order.len() - target;
+    order.select_nth_unstable_by_key(drop_n, |&(_, t)| t);
+    for &(k, _) in &order[..drop_n] {
+        guard.remove(&k);
+    }
+    guard.shrink_to_fit();
 }
 
 pub(crate) fn clear() {
     if let Ok(mut guard) = sema_fn_cache().write() {
         guard.clear();
         guard.shrink_to_fit();
+    }
+}
+
+pub(crate) fn trim_to(max_entries: usize) {
+    if let Ok(mut guard) = sema_fn_cache().write() {
+        evict_lru_locked(&mut guard, max_entries);
     }
 }
 
@@ -564,7 +597,10 @@ pub(crate) fn restore_entry(
 }
 
 pub(crate) fn get(key: &[u8; 32]) -> Option<Arc<CachedFnEntry>> {
-    sema_fn_cache().read().ok()?.get(key).map(Arc::clone)
+    let guard = sema_fn_cache().read().ok()?;
+    let slot = guard.get(key)?;
+    slot.last_used.store(LRU_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+    Some(Arc::clone(&slot.entry))
 }
 
 pub(crate) fn put_batch(items: Vec<([u8; 32], CachedFnEntry)>) {
@@ -573,13 +609,17 @@ pub(crate) fn put_batch(items: Vec<([u8; 32], CachedFnEntry)>) {
     }
     let cap = max_cache_entries();
     if let Ok(mut guard) = sema_fn_cache().write() {
-        if guard.len() + items.len() >= cap {
-            guard.clear();
-            guard.shrink_to_fit();
+        if guard.len() + items.len() > cap {
+            let keep = cap.saturating_sub(items.len()).min(cap * 3 / 4);
+            evict_lru_locked(&mut guard, keep);
         }
+        let now = LRU_TICK.fetch_add(1, Ordering::Relaxed);
         for (k, v) in items {
-            if guard.len() < cap {
-                guard.insert(k, Arc::new(v));
+            if guard.len() < cap || guard.contains_key(&k) {
+                guard.insert(
+                    k,
+                    CachedFnSlot { entry: Arc::new(v), last_used: AtomicU64::new(now) },
+                );
             }
         }
     }
