@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -535,7 +537,18 @@ struct DaemonMemo {
     builds: HashMap<String, CachedBuildRecord>,
     tests: HashMap<String, CachedTestRecord>,
     checks: HashMap<String, CachedCheckRecord>,
+}
+
+struct DaemonState {
+    started: Instant,
     exe_stamp: Option<String>,
+    requests: AtomicU64,
+    active_jobs: AtomicUsize,
+    cached_builds: AtomicUsize,
+    cached_tests: AtomicUsize,
+    last_activity_ms: AtomicU64,
+    shutdown: AtomicBool,
+    memo: Mutex<DaemonMemo>,
 }
 
 fn serve_internal(args: &[String]) -> ExitCode {
@@ -553,31 +566,45 @@ fn serve_internal(args: &[String]) -> ExitCode {
     };
     let _ = listener.set_nonblocking(true);
 
-    let started = Instant::now();
-    let mut last_req = Instant::now();
-    let mut requests = 0u64;
-    let mut memo = DaemonMemo {
-        builds: HashMap::new(),
-        tests: HashMap::new(),
-        checks: HashMap::new(),
+    let state = Arc::new(DaemonState {
+        started: Instant::now(),
         exe_stamp: exe_stat_stamp(),
-    };
-    let idle_limit = Duration::from_secs(idle_mins.max(1) * 60);
+        requests: AtomicU64::new(0),
+        active_jobs: AtomicUsize::new(0),
+        cached_builds: AtomicUsize::new(0),
+        cached_tests: AtomicUsize::new(0),
+        last_activity_ms: AtomicU64::new(0),
+        shutdown: AtomicBool::new(false),
+        memo: Mutex::new(DaemonMemo {
+            builds: HashMap::new(),
+            tests: HashMap::new(),
+            checks: HashMap::new(),
+        }),
+    });
+    let idle_limit_ms = idle_mins.max(1) * 60 * 1000;
 
     loop {
+        if state.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                last_req = Instant::now();
-                requests += 1;
-                let shutdown = handle_conn(stream, started, requests, &mut memo);
-                if shutdown {
-                    break;
-                }
+                let now_ms = state.started.elapsed().as_millis() as u64;
+                state.last_activity_ms.store(now_ms, Ordering::Relaxed);
+                state.requests.fetch_add(1, Ordering::Relaxed);
+                let st = Arc::clone(&state);
+                let _ = std::thread::Builder::new().name("wrela-rpc".into()).spawn(move || {
+                    handle_conn(stream, &st);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if last_req.elapsed() >= idle_limit {
+                let now_ms = state.started.elapsed().as_millis() as u64;
+                let last_ms = state.last_activity_ms.load(Ordering::Relaxed);
+                if state.active_jobs.load(Ordering::Acquire) == 0
+                    && now_ms.saturating_sub(last_ms) >= idle_limit_ms
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -591,53 +618,63 @@ fn serve_internal(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn handle_conn(
-    mut stream: UnixStream,
-    started: Instant,
-    requests: u64,
-    memo: &mut DaemonMemo,
-) -> bool {
+fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
     let Ok(cloned) = stream.try_clone() else {
-        return false;
+        return;
     };
     let mut reader = BufReader::new(cloned);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-        return false;
+        return;
     }
     let req: serde_json::Value = match serde_json::from_str(&line) {
         Ok(v) => v,
         Err(e) => {
             let _ =
                 writeln!(stream, "{}", serde_json::json!({"ok": false, "error": e.to_string()}));
-            return false;
+            return;
         }
     };
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
-    let (resp, shutdown) = match op {
-        "ping" => (
-            serde_json::json!({
-                "ok": true,
-                "pid": std::process::id(),
-                "exe_stamp": memo.exe_stamp,
-                "exe_hash": wrela_driver::exe_sha256_hex(),
-                "uptime_s": started.elapsed().as_secs_f64(),
-                "requests": requests,
-                "cached_builds": memo.builds.len(),
-                "cached_tests": memo.tests.len(),
-            }),
-            false,
-        ),
-        "shutdown" => (serde_json::json!({"ok": true}), true),
-        "check" => (handle_check(&req, &mut memo.checks), false),
-        "test" => (handle_test(&req, &mut memo.tests), false),
-        "test_many" => (handle_test_many(&req, &mut memo.tests), false),
-        "build" => (handle_build(&req, &mut memo.builds), false),
-        _ => (serde_json::json!({"ok": false, "error": format!("unknown op `{op}`")}), false),
+    // Answer `ping` and `shutdown` immediately without waiting behind active worktree builds!
+    let resp = match op {
+        "ping" => serde_json::json!({
+            "ok": true,
+            "pid": std::process::id(),
+            "exe_stamp": state.exe_stamp,
+            "exe_hash": wrela_driver::exe_sha256_hex(),
+            "uptime_s": state.started.elapsed().as_secs_f64(),
+            "requests": state.requests.load(Ordering::Relaxed),
+            "active_jobs": state.active_jobs.load(Ordering::Relaxed),
+            "cached_builds": state.cached_builds.load(Ordering::Relaxed),
+            "cached_tests": state.cached_tests.load(Ordering::Relaxed),
+        }),
+        "shutdown" => {
+            state.shutdown.store(true, Ordering::Release);
+            serde_json::json!({"ok": true})
+        }
+        "check" | "test" | "test_many" | "build" => {
+            state.active_jobs.fetch_add(1, Ordering::AcqRel);
+            let mut memo = state.memo.lock().unwrap_or_else(|p| p.into_inner());
+            let r = match op {
+                "check" => handle_check(&req, &mut memo.checks),
+                "test" => handle_test(&req, &mut memo.tests),
+                "test_many" => handle_test_many(&req, &mut memo.tests),
+                "build" => handle_build(&req, &mut memo.builds),
+                _ => unreachable!(),
+            };
+            state.cached_builds.store(memo.builds.len(), Ordering::Relaxed);
+            state.cached_tests.store(memo.tests.len(), Ordering::Relaxed);
+            drop(memo);
+            let now_ms = state.started.elapsed().as_millis() as u64;
+            state.last_activity_ms.store(now_ms, Ordering::Relaxed);
+            state.active_jobs.fetch_sub(1, Ordering::AcqRel);
+            r
+        }
+        _ => serde_json::json!({"ok": false, "error": format!("unknown op `{op}`")}),
     };
     let _ = writeln!(stream, "{resp}");
     let _ = stream.flush();
-    shutdown
 }
 
 fn handle_check(

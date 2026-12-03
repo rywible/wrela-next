@@ -95,7 +95,7 @@ def toolchain_tree_matches(a_root, b_root):
 def resolve_target_dir():
     env_td = os.environ.get("CARGO_TARGET_DIR")
     if env_td:
-        return env_td, False
+        return env_td, False, None
     main_root = find_main_worktree()
     if main_root:
         main_target = os.path.join(main_root, "toolchain", "target")
@@ -104,11 +104,11 @@ def resolve_target_dir():
             and os.path.isfile(os.path.join(main_target, "release", "wrela-host"))
             and toolchain_tree_matches(ROOT, main_root)
         ):
-            return main_target, True
-    return os.path.join(TOOLCHAIN, "target"), False
+            return main_target, True, main_root
+    return os.path.join(TOOLCHAIN, "target"), False, None
 
 
-TARGET_DIR, SHARED_MAIN_TARGET = resolve_target_dir()
+TARGET_DIR, SHARED_MAIN_TARGET, SHARED_MAIN_ROOT = resolve_target_dir()
 WRELA_BIN = os.path.join(TARGET_DIR, "release", "wrela")
 WRELA_HOST_BIN = os.path.join(TARGET_DIR, "release", "wrela-host")
 WRELA_SIM_BIN = os.path.join(TARGET_DIR, "release", "wrela-sim")
@@ -167,9 +167,12 @@ def maybe_auto_prune():
 
 
 def newest_toolchain_mtime():
-    """Fast mtime scan of toolchain Rust sources and lib/std."""
+    """Fast mtime scan of toolchain Rust sources and lib/std. When sharing the main checkout's
+    verified-identical target dir from a newly created linked worktree, scans the main checkout's
+    mtimes so fresh worktree checkout timestamps never trigger a spurious Cargo rebuild."""
+    scan_root = SHARED_MAIN_ROOT if SHARED_MAIN_TARGET and SHARED_MAIN_ROOT else ROOT
     newest = 0.0
-    for base in (TOOLCHAIN, os.path.join(ROOT, "lib", "std")):
+    for base in (os.path.join(scan_root, "toolchain"), os.path.join(scan_root, "lib", "std")):
         if not os.path.isdir(base):
             continue
         for dp, dns, fns in os.walk(base):
