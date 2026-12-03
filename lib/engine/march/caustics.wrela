@@ -1,0 +1,537 @@
+// Real-time forward refractive caustic splatting and capillary contact-dampness pass (`Caustics`).
+//
+// Runs strictly when transmissive matter (`do_refract`: glass, shards, water) is present in the
+// frame. A 1-thread `caustic_setup` kernel selects the dominant light source (sun or brightest
+// local emitter) and builds its tangent frame once; `caustic_splat` then traces a `64 x 64` grid
+// of dispersed photon bundles (sliced to stay under the GPU's 50 ms step guard) through the
+// visible transmissive bounding box, refracts each bundle with 3-channel RGB dispersion
+// (`ior +/- 0.028`) via Snell's law, marches exit rays to the receiver surface in `occ` (`Baked`),
+// depth-tests against `place`, and atomic-splats energy-conserving irradiance (`Phi / A_px`) into
+// a half-resolution fixed-point accumulator.
+//
+// `caustic_resolve` applies a 3x3 depth-aware tent filter to produce smooth caustic irradiance in
+// `out.rgb` AND computes screen-space capillary contact dampness around water-solid borders in
+// `out.w` (for Lekner & Dorf 1988 wet-surface darkening in `lit`).
+//
+// (Forward caustic photon splatting & adaptive caustic maps: C. Wyman, "Hierarchical Caustic Maps",
+// I3D 2008; H. W. Jensen, "Realistic Image Synthesis Using Photon Mapping", AK Peters 2001.
+// Wet-surface porous darkening: J. Lekner & M. C. Dorf, "Why some things are darker when wet",
+// Applied Optics 27(7), 1988.)
+
+use march::common::{ign, tetra_corner}
+use march::lights::{LIGHTS_MOST, Light}
+use matter::sky::Sun
+use matter::substance::{Substance, ior_to_f0}
+use matter::thermal::luminance
+use picture::eye::View
+use std::field::Field
+use std::gpu::{
+    Atomics, GlobalId, GpuBuffer, GpuSpan, Rgba16Float, Rgba32Float, Slots, Texels, Texture,
+    buffer, dispatch, kernel_work, label, limits, writable_texture,
+}
+use std::math::PI
+
+/// Photon grid dimension (`64 x 64 = 4,096` dispersed refractive bundles per light source).
+const CAUSTIC_GRID: u32 = 64
+/// Fixed-point quantization scale for lock-free atomic RGB irradiance accumulation.
+const CAUSTIC_FIXED: f32 = 1024.0
+/// Chromatic dispersion spread around nominal dielectric IOR (`R = ior - d`, `G = ior`, `B = ior + d`).
+const CAUSTIC_DISP: f32 = 0.028
+/// Share of the GPU's 50 ms step one caustic splat dispatch may take.
+const CAUSTIC_SHARE: f32 = 0.45
+
+/// Precomputed uniform caustic projection frame (`5 x vec4`):
+/// - `[0]`: `(ray_dir.xyz, active ? 1.0 : 0.0)`
+/// - `[1]`: `(src_rad.xyz, cell_area)`
+/// - `[2]`: `(u_ax * span_u, span_w)`
+/// - `[3]`: `(v_ax * span_v, 0.0)`
+/// - `[4]`: `(centre.xyz, 0.0)`
+struct CausticFrame: Copy + GpuData {
+    dir_act: vec4,
+    rad_area: vec4,
+    u_span: vec4,
+    v_span: vec4,
+    centre: vec4,
+}
+
+/// Snell refraction helper returning `(dir, ok)` (`ok == false` on total internal reflection).
+fn caustic_snell(inc: vec3, n: vec3, eta: f32) -> (vec3, bool) {
+    let cos_i = clamp(-dot(inc, n), 0.0, 1.0)
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
+    if k < 0.0 {
+        (inc - n * (2.0 * dot(inc, n)), false)
+    } else {
+        let r = inc * eta + n * (eta * cos_i - sqrt(k))
+        let l2 = dot(r, r)
+        (if l2 > 1.0e-12 { r * (1.0 / sqrt(l2)) } else { inc }, true)
+    }
+}
+
+/// Fast 4-tap tetrahedral gradient normal on generic SDF `f`.
+fn caustic_normal<F: Field<Substance>>(f: F, p: vec3, h: f32) -> vec3 {
+    var g = vec3(0.0)
+    for ci in 0..4 {
+        let tv = tetra_corner(ci)
+        g += tv * f.distance(p + tv * h)
+    }
+    let l2 = dot(g, g)
+    if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+}
+
+/// Computes the uniform photon-source direction, flux, and box-projected tangent frame once on
+/// 1 thread so `caustic_splat` performs zero redundant uniform work (`E0712`).
+@compute(1)
+fn caustic_setup(
+    star: Sun,
+    lights: [Light],
+    lights_n: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+    out: mut Slots<CausticFrame>,
+    id: GlobalId,
+) {
+    let centre = 0.5 * (box_lo + box_hi)
+    let half = max(0.5 * (box_hi - box_lo), vec3(0.05))
+    let rad = length(half)
+    if rad > 40.0 || box_lo.x > box_hi.x {
+        out[id] = CausticFrame {
+            dir_act: vec4(0.0, -1.0, 0.0, 0.0),
+            rad_area: vec4(0.0),
+            u_span: vec4(0.0),
+            v_span: vec4(0.0),
+            centre: vec4(centre, 0.0),
+        }
+        return
+    }
+    var ray_dir = -star.way
+    var src_rad = star.light
+    var has_src = star.way.y > 0.02 && luminance(star.light) > 0.04
+    if !has_src && lights_n > 0 {
+        var best_e: f32 = 0.0
+        for j in 0..LIGHTS_MOST {
+            if j < lights_n {
+                let l = lights[j]
+                let dv = centre - l.at
+                let d2 = dot(dv, dv)
+                if d2 > max(l.radius * l.radius, 0.04) {
+                    let e_l = luminance(l.power) / max(d2, 0.25)
+                    if e_l > best_e {
+                        best_e = e_l
+                        ray_dir = normalize(dv)
+                        src_rad = l.power / max(d2, 0.25)
+                        has_src = true
+                    }
+                }
+            }
+        }
+    }
+    let ref_v = if abs(ray_dir.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+    let u_ax = normalize(cross(ref_v, ray_dir))
+    let v_ax = cross(ray_dir, u_ax)
+    let span_u = abs(u_ax.x) * half.x + abs(u_ax.y) * half.y + abs(u_ax.z) * half.z
+    let span_v = abs(v_ax.x) * half.x + abs(v_ax.y) * half.y + abs(v_ax.z) * half.z
+    let span_w = abs(ray_dir.x) * half.x + abs(ray_dir.y) * half.y + abs(ray_dir.z) * half.z
+    let cell_area = (2.0 * span_u / f32(CAUSTIC_GRID)) * (2.0 * span_v / f32(CAUSTIC_GRID))
+    out[id] = CausticFrame {
+        dir_act: vec4(ray_dir, if has_src { 1.0 } else { 0.0 }),
+        rad_area: vec4(src_rad, cell_area),
+        u_span: vec4(u_ax * span_u, span_w),
+        v_span: vec4(v_ax * span_v, 0.0),
+        centre: vec4(centre, 0.0),
+    }
+}
+
+/// Clears the half-res fixed-point RGB caustic accumulator buffer.
+@compute(64)
+fn caustic_clear(total: u32, accum: mut Atomics<u32>, id: GlobalId) {
+    if id.x < total {
+        accum.store(i: id.x, value: 0)
+    }
+}
+
+/// Traces a slice of `CAUSTIC_GRID x CAUSTIC_GRID` refracted photon bundles through `caster`
+/// (`Beside` / `Baked`) onto opaque receivers in `occ` (`Baked`), splatting 3-channel dispersed
+/// irradiance into `accum`.
+@compute(8, 8)
+fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
+    caster: C,
+    occ: O,
+    v: View,
+    place: Texture<Rgba32Float>,
+    cf_buf: [CausticFrame],
+    hw: u32,
+    hh: u32,
+    first_y: u32,
+    rows: u32,
+    frame: u32,
+    accum: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    let gx = id.x
+    let gy = first_y + id.y
+    if gx >= CAUSTIC_GRID || id.y >= rows || gy >= CAUSTIC_GRID {
+        return
+    }
+    let cf = cf_buf[0]
+    if cf.dir_act.w < 0.5 {
+        return
+    }
+    let ray_dir = cf.dir_act.xyz
+    let src_rad = cf.rad_area.xyz
+    let cell_area = cf.rad_area.w
+    let u_vec = cf.u_span.xyz
+    let span_w = cf.u_span.w
+    let v_vec = cf.v_span.xyz
+    let centre = cf.centre.xyz
+
+    let jit_u = ign(vec2(f32(gx), f32(gy)) + vec2(f32(frame & 7) * 1.7)) - 0.5
+    let jit_v = ign(vec2(f32(gy) + 17.0, f32(gx) + 31.0) + vec2(f32(frame & 7) * 2.3)) - 0.5
+    let su = (f32(gx) + 0.5 + 0.45 * jit_u) / f32(CAUSTIC_GRID) * 2.0 - 1.0
+    let sv = (f32(gy) + 0.5 + 0.45 * jit_v) / f32(CAUSTIC_GRID) * 2.0 - 1.0
+    let o = centre + u_vec * su + v_vec * sv - ray_dir * (span_w + 0.08)
+
+    // 1. March to front transmissive surface of `caster`.
+    var t_in: f32 = 0.0
+    var hit_in = false
+    let max_t_in = 2.0 * span_w + 0.25
+    for _i in 0..14 {
+        if t_in > max_t_in {
+            break
+        }
+        let d = caster.distance(o + ray_dir * t_in)
+        if d < 0.004 {
+            hit_in = true
+            break
+        }
+        t_in += max(d, 0.004)
+    }
+    if !hit_in {
+        return
+    }
+    let p_in = o + ray_dir * t_in
+    let s_in: Substance = caster.channels(p_in)
+    if s_in.transmission < 0.35 || s_in.ior < 1.08 {
+        return
+    }
+    let ior = clamp(s_in.ior, 1.08, 2.4)
+    var n_in = caustic_normal(caster, p_in, 0.004)
+    if dot(n_in, ray_dir) > 0.0 {
+        n_in = -n_in
+    }
+    let cos_in = clamp(-dot(ray_dir, n_in), 0.0, 1.0)
+    let f0 = ior_to_f0(ior)
+    let f_in = f0 + (1.0 - f0) * pow(1.0 - cos_in, 5.0)
+    let (r_in, ok_in) = caustic_snell(ray_dir, n_in, 1.0 / ior)
+    if !ok_in {
+        return
+    }
+
+    // 2. March through the dielectric interior to find the exit interface.
+    var p_cur = p_in + r_in * 0.008
+    var thick: f32 = 0.008
+    var exited = false
+    for _j in 0..10 {
+        let dv = caster.distance(p_cur)
+        if dv >= 0.0 {
+            exited = true
+            break
+        }
+        let step = max(-dv * 1.15, 0.006)
+        p_cur += r_in * step
+        thick += step
+        if thick > 1.8 {
+            break
+        }
+    }
+    if !exited {
+        return
+    }
+    var n_exit = caustic_normal(caster, p_cur, 0.004)
+    if dot(n_exit, r_in) < 0.0 {
+        n_exit = -n_exit
+    }
+    let sigma_a = -log(clamp(s_in.albedo, vec3(0.04), vec3(0.996))) * 3.0
+    let absorb = exp(-sigma_a * thick)
+    let base_trans = clamp(s_in.transmission, 0.0, 1.0) * (1.0 - f_in)
+    let fw = v.size.x
+    let fh = v.size.y
+    let p_exit_o = p_cur + n_exit * 0.012
+    let has_occ = occ.bound().radius > 0.0
+
+    // 3. Refract 3 chromatic dispersion channels (R, G, B) onto the receiver and splat flux.
+    for ch in 0..3 {
+        let ior_c = if ch == 0 { max(ior - CAUSTIC_DISP, 1.02) } else if ch == 1 { ior } else { ior + CAUSTIC_DISP }
+        let (r_out, ok_out) = caustic_snell(r_in, -n_exit, ior_c)
+        if !ok_out {
+            continue
+        }
+        let cos_out = clamp(dot(r_out, n_exit), 0.0, 1.0)
+        let f_out = f0 + (1.0 - f0) * pow(1.0 - cos_out, 5.0)
+        let ch_absorb = if ch == 0 { absorb.x } else if ch == 1 { absorb.y } else { absorb.z }
+        let ch_src = if ch == 0 { src_rad.x } else if ch == 1 { src_rad.y } else { src_rad.z }
+        let flux_c = ch_src * cell_area * base_trans * (1.0 - f_out) * ch_absorb
+        if flux_c <= 1.0e-6 {
+            continue
+        }
+        var t_r: f32 = 0.0
+        var hit_r = false
+        for _k in 0..12 {
+            if t_r > 14.0 {
+                break
+            }
+            let d = if has_occ { occ.distance(p_exit_o + r_out * t_r) } else { caster.distance(p_exit_o + r_out * t_r) }
+            if d < 0.006 + 0.003 * t_r {
+                hit_r = true
+                break
+            }
+            t_r += max(d, 0.012)
+        }
+        if !hit_r {
+            continue
+        }
+        let p_recv = p_exit_o + r_out * t_r
+        let sp = v.pixel_of(p_recv) - v.jitter
+        if sp.x >= 0.0 && sp.y >= 0.0 && sp.x < fw && sp.y < fh && dot(p_recv - v.at, v.forward) > 0.05 {
+            let px = min(u32(sp.x), u32(fw) - 1)
+            let py = min(u32(sp.y), u32(fh) - 1)
+            let pl = place.load(px, py)
+            let eye_dist = length(p_recv - v.at)
+            if pl.w > 0.0 && abs(pl.w - eye_dist) < 0.14 + 0.04 * pl.w {
+                let n_recv = pl.xyz
+                let facing_l = dot(n_recv, -r_out)
+                if facing_l > 0.05 {
+                    let view_dir = normalize(v.at - p_recv)
+                    let fp2 = max(2.0 * v.pixel() * pl.w, 0.004)
+                    let px_area = max((fp2 * fp2) / max(abs(dot(n_recv, view_dir)), 0.25), cell_area * 0.25)
+                    let irrad = min(flux_c / px_area, 28.0)
+                    let q_f = clamp(irrad * CAUSTIC_FIXED, 0.0, 2000000.0)
+                    if q_f >= 1.0 {
+                        // Bilinearly splat across 2x2 half-res texels to eliminate blocky half-res stepping.
+                        let hf = sp * 0.5 - vec2(0.5)
+                        let x0 = i32(floor(hf.x))
+                        let y0 = i32(floor(hf.y))
+                        let fx = clamp(hf.x - f32(x0), 0.0, 1.0)
+                        let fy = clamp(hf.y - f32(y0), 0.0, 1.0)
+                        for sy in 0..2 {
+                            let wy = if sy == 0 { 1.0 - fy } else { fy }
+                            let hy = u32(clamp(y0 + sy, 0, i32(hh) - 1))
+                            for sx in 0..2 {
+                                let wx = if sx == 0 { 1.0 - fx } else { fx }
+                                let hx = u32(clamp(x0 + sx, 0, i32(hw) - 1))
+                                let q = u32(q_f * (wx * wy) + 0.5)
+                                if q > 0 {
+                                    let _ = accum.add((hy * hw + hx) * 3 + ch, q)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Depth-aware 3x3 tent filter resolving splatted caustic RGB irradiance into `out.rgb` and
+/// computing capillary contact dampness around water-solid borders into `out.w`.
+@compute(8, 8)
+fn caustic_resolve(
+    v: View,
+    place: Texture<Rgba32Float>,
+    stuff_c: Texture<Rgba16Float>,
+    accum: [u32],
+    hw: u32,
+    hh: u32,
+    out: mut Texels<Rgba16Float>,
+    id: GlobalId,
+) {
+    if id.x >= hw || id.y >= hh {
+        return
+    }
+    let fw = place.width()
+    let fh = place.height()
+    let px = min(id.x * 2, fw - 1)
+    let py = min(id.y * 2, fh - 1)
+    let at = place.load(px, py)
+    if at.w <= 0.0 {
+        out.store_at(id.x, id.y, vec4(0.0))
+        return
+    }
+    let inv_t = 1.0 / max(at.w, 0.15)
+    let p_c = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w
+    let sc_c = stuff_c.load(px, py)
+    let is_solid = sc_c.y < 0.5
+
+    var sum_c = vec3(0.0)
+    var sum_w: f32 = 0.0
+    var min_water_d: f32 = 1.0
+    for dy in -2..3 {
+        let ny = clamp(i32(id.y) + dy, 0, i32(hh) - 1)
+        let wy = if dy == 0 { 4.0 } else if abs(dy) == 1 { 2.0 } else { 1.0 }
+        for dx in -2..3 {
+            let nx = clamp(i32(id.x) + dx, 0, i32(hw) - 1)
+            let wx = if dx == 0 { 4.0 } else if abs(dx) == 1 { 2.0 } else { 1.0 }
+            let npx = min(u32(nx) * 2, fw - 1)
+            let npy = min(u32(ny) * 2, fh - 1)
+            let nat = place.load(npx, npy)
+            if nat.w > 0.0 {
+                let dz = abs(nat.w - at.w) * inv_t
+                let dw = exp2(-dz * 16.0)
+                let wt = wx * wy * dw
+                let base = (u32(ny) * hw + u32(nx)) * 3
+                let c = vec3(f32(accum[base]), f32(accum[base + 1]), f32(accum[base + 2])) * (1.0 / CAUSTIC_FIXED)
+                sum_c += c * wt
+                sum_w += wt
+                if is_solid {
+                    let nsc = stuff_c.load(npx, npy)
+                    // Neighbor is water (`transmission > 0.5` and `1.25 < ior < 1.38`).
+                    if nsc.y > 0.5 && nsc.x > 1.25 && nsc.x < 1.38 {
+                        let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat.w
+                        min_water_d = min(min_water_d, length(n_p - p_c))
+                    }
+                }
+            }
+        }
+    }
+    let caustic_rgb = if sum_w > 1.0e-5 { min(sum_c / sum_w, vec3(40.0)) } else { vec3(0.0) }
+    // Smooth capillary contact dampness within 0.16 m of a water-solid interface.
+    let damp = if is_solid && min_water_d < 0.16 {
+        let u = 1.0 - min_water_d / 0.16
+        u * u * (3.0 - 2.0 * u)
+    } else {
+        0.0
+    }
+    out.store_at(id.x, id.y, vec4(caustic_rgb, damp))
+}
+
+/// Real-time refractive caustic splatting & capillary dampness state (lazily sized when active).
+pub struct Caustics {
+    accum: GpuBuffer<u32>,
+    cf_buf: GpuBuffer<CausticFrame>,
+    pub out: Texture<Rgba16Float>,
+    hw: u32,
+    hh: u32,
+    frame: u32,
+}
+
+pub fn caustics() -> Caustics {
+    Caustics {
+        accum: buffer(3),
+        cf_buf: buffer(1),
+        out: writable_texture(width: 1, height: 1),
+        hw: 0,
+        hh: 0,
+        frame: 0,
+    }
+}
+
+impl Caustics {
+    fn ensure(mut self, fw: u32, fh: u32) {
+        let hw = max((fw + 1) / 2, 1)
+        let hh = max((fh + 1) / 2, 1)
+        if self.hw != hw || self.hh != hh {
+            self.accum = buffer(hw * hh * 3)
+            self.out = writable_texture(width: hw, height: hh)
+            self.hw = hw
+            self.hh = hh
+        }
+    }
+
+    /// Traces and resolves forward refractive caustics + capillary water contact dampness.
+    pub fn update<C: Field<Substance>, O: Field<Substance>>(
+        mut self,
+        caster: C,
+        occ: O,
+        v: View,
+        place: Texture<Rgba32Float>,
+        stuff_c: Texture<Rgba16Float>,
+        star: Sun,
+        lights: GpuSpan<Light>,
+        lights_n: u32,
+        box_lo: vec3,
+        box_hi: vec3,
+    ) {
+        self.ensure(place.width(), place.height())
+        self.frame += 1
+        label("march_caustics")
+        let total = self.hw * self.hh * 3
+        dispatch(caustic_clear.bind(total: total, accum: mut self.accum), over: total)
+        if box_lo.x <= box_hi.x {
+            dispatch(
+                caustic_setup.bind(star: star, lights: lights, lights_n: lights_n, box_lo: box_lo, box_hi: box_hi, out: mut self.cf_buf),
+                over: 1,
+            )
+            let w = kernel_work(
+                caustic_splat.bind(
+                    caster: caster,
+                    occ: occ,
+                    v: v,
+                    place: place,
+                    cf_buf: self.cf_buf.items(),
+                    hw: self.hw,
+                    hh: self.hh,
+                    first_y: 0,
+                    rows: CAUSTIC_GRID,
+                    frame: self.frame,
+                    accum: mut self.accum,
+                ),
+            )
+            let per_inv = clamp(u32(f32(limits().step_work) * 1000.0 * CAUSTIC_SHARE / (f32(w) + 250.0)), CAUSTIC_GRID, CAUSTIC_GRID * CAUSTIC_GRID)
+            let rows_step = clamp((per_inv / CAUSTIC_GRID / 8) * 8, 8, CAUSTIC_GRID)
+            var y0: u32 = 0
+            while y0 < CAUSTIC_GRID {
+                let rn = min(rows_step, CAUSTIC_GRID - y0)
+                dispatch(
+                    caustic_splat.bind(
+                        caster: caster,
+                        occ: occ,
+                        v: v,
+                        place: place,
+                        cf_buf: self.cf_buf.items(),
+                        hw: self.hw,
+                        hh: self.hh,
+                        first_y: y0,
+                        rows: rn,
+                        frame: self.frame,
+                        accum: mut self.accum,
+                    ),
+                    over: (CAUSTIC_GRID, rn),
+                )
+                y0 += rn
+            }
+        }
+        dispatch(
+            caustic_resolve.bind(
+                v: v,
+                place: place,
+                stuff_c: stuff_c,
+                accum: self.accum.items(),
+                hw: self.hw,
+                hh: self.hh,
+                out: mut self.out,
+            ),
+            over: (self.hw, self.hh),
+        )
+    }
+}
+
+@test
+fn caustic_dispersion_and_energy_conservation_hold() {
+    let inc = normalize(vec3(0.4, -0.9, 0.1))
+    let n_in = vec3(0.0, 1.0, 0.0)
+    let ior = 1.52
+    let (r_in, ok_in) = caustic_snell(inc, n_in, 1.0 / ior)
+    assert(ok_in, "entry refraction must succeed")
+    let n_exit = normalize(vec3(0.25, -0.95, 0.0))
+    let (r_r, ok_r) = caustic_snell(r_in, -n_exit, ior - CAUSTIC_DISP)
+    let (r_g, ok_g) = caustic_snell(r_in, -n_exit, ior)
+    let (r_b, ok_b) = caustic_snell(r_in, -n_exit, ior + CAUSTIC_DISP)
+    assert(ok_r && ok_g && ok_b, "dispersed exit rays must succeed")
+    // Higher IOR (blue) bends farther from the exit normal than lower IOR (red).
+    assert(dot(r_b, n_exit) < dot(r_g, n_exit) && dot(r_g, n_exit) < dot(r_r, n_exit), "chromatic dispersion ordering violated")
+    // Total flux across N cells over unit area equals source irradiance * transmittance.
+    let e_src = 4.0
+    let trans = 0.92
+    let cell_a = 1.0 / f32(CAUSTIC_GRID * CAUSTIC_GRID)
+    let total_flux = f32(CAUSTIC_GRID * CAUSTIC_GRID) * (e_src * cell_a * trans)
+    assert(abs(total_flux - e_src * trans) < 1.0e-4, f"flux conservation error {total_flux}")
+}

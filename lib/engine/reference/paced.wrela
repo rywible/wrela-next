@@ -641,16 +641,30 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
     } else if stage == TRANS_BG_SHADE {
         let n_bg = s.march.d.xyz
         let r_out = s.way.xyz
-        let bg_rad = sub.given_off() +
-            sub.scatters(n_bg, sun.way, -r_out) * (sun.light * max(dot(n_bg, sun.way), 0.0)) +
-            sub.scatters(n_bg, n_bg, -r_out) * (sky.light(n_bg) * PI)
-        let thick = max(s.q.w, 0.004)
-        let absorb = exp(-s.carried.xyz * thick)
-        let emit_body = if s.extra.w < 0.0 { s.nq.xyz } else { s.extra.xyz * (1.0 - exp(-thick * 14.0)) }
-        s.e = vec4(s.e.xyz + emit_body + bg_rad * (absorb * s.carried.w), s.e.w)
-        s.st.z = 0
-        s.st.w = 0
-        s.st.x = RAY
+        let is_shimmer_ray = s.way.w < 1.04 && s.extra.w >= 0.0
+        if is_shimmer_ray && !(sub.transmission > 0.5 && sub.ior < 1.04) {
+            // Continuous low-IOR air/shimmer envelope (`f_avg = 0`, `sigma_a = 0`, `emit = 0`):
+            // hand the refracted background hit directly to full `LOOK_SHADE` so shadowed
+            // backgrounds, local lights, multi-bounce GI, and glass behind a heat plume match
+            // physical transport exactly.
+            s.p = vec4(s.march.o.xyz, s.e.w)
+            s.n = vec4(n_bg, 0.0)
+            s.way = vec4(r_out, 0.0)
+            s.st.z = 0
+            s.st.w = 0
+            s.st.x = LOOK_SHADE
+        } else {
+            let bg_rad = sub.given_off() +
+                sub.scatters(n_bg, sun.way, -r_out) * (sun.light * max(dot(n_bg, sun.way), 0.0)) +
+                sub.scatters(n_bg, n_bg, -r_out) * (sky.light(n_bg) * PI)
+            let thick = max(s.q.w, 0.004)
+            let absorb = exp(-s.carried.xyz * thick)
+            let emit_body = if s.extra.w < 0.0 { s.nq.xyz } else { s.extra.xyz * (1.0 - exp(-thick * 14.0)) }
+            s.e = vec4(s.e.xyz + emit_body + bg_rad * (absorb * s.carried.w), s.e.w)
+            s.st.z = 0
+            s.st.w = 0
+            s.st.x = RAY
+        }
     } else if stage == RAY {
         let r = s.st.z
         let index = s.st.y

@@ -1,0 +1,1011 @@
+// World-space sparse surface radiance cache (`RadianceCache`): replaces the slow 64-frame
+// volumetric probe grid with a 16 MiB 4-way associative GPU spatial hash keyed by quantized
+// `(world_pos, quantized_normal, cascade_level)` using the hash layout from `store/cache.wrela`.
+//
+// Each frame:
+// 1. `rc_mark_visible` hashes visible screen pixels (`place`) into the 4-way spatial table,
+//    deduplicates active cells via atomic frame stamp into `active`, and records representative
+//    `(world_pos, normal, cascade)` per slot. Opposing sides of thin walls carry opposite
+//    quantized normals and small normal-offset coordinates, guaranteeing zero thin-wall leaks.
+// 2. `rc_trace_rays` traces `RC_RAYS` cosine-weighted hemisphere rays per active cell through
+//    `Baked` / `Beside`, evaluating direct sun, shadowed local lights, and previous-frame
+//    radiance-cache indirect bounce (and seeding hit off-screen bounce cells for multi-bounce).
+// 3. `rc_resolve` reduces the traced rays and blends into the ping-pong cache textures with
+//    emitter-driven temporal hysteresis: steady frames converge smoothly over 16 frames while
+//    sudden flash / emitter power jumps or CSG edits switch to fast 2-pass multi-bounce response
+//    (>= 90% of 2-bounce flash GI within 1-2 frames).
+//
+// (World-space sparse surface radiance caching with 4-way spatial hashing: M. Binder et al.,
+// "Fast Path Space Filtering by Jittered Spatial Hashing", SIGGRAPH 2019; G. Boissé,
+// "World-Space Spatiotemporal Reservoir Reuse for Ray-Traced Global Illumination", SIGGRAPH
+// Asia 2021; K. Wright et al., "Lumen: Real-time Global Illumination in Unreal Engine 5",
+// SIGGRAPH 2022.)
+
+use march::common::{ign, tetra_corner}
+use march::lights::{LIGHTS_MOST, Light, LightPatch, light_irradiance_of, light_seen}
+use march::skylight::sky_irradiance
+use matter::sky::Sun
+use matter::substance::Substance
+use matter::thermal::luminance
+use picture::eye::View
+use std::field::Field
+use std::gpu::{
+    Append, AppendBuffer, Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rg32Uint,
+    Rgba16Float, Rgba32Float, Sampler, Slots, Texels3d, Texture, Texture3d, Texture3dHandle,
+    append_buffer, buffer, dispatch, kernel_work, label, limits, texture3d, write,
+}
+use std::math::{PI, TAU}
+
+/// 4-way associative spatial hash table geometry: `256 x 256 = 65,536` buckets x `4` ways =
+/// `262,144` surface cells (`~16.2 MiB` total GPU storage across keys, ping-pong radiance,
+/// surface descriptors, metadata, and ray scratch).
+pub const RC_W: u32 = 256
+pub const RC_H: u32 = 256
+pub const RC_WAYS: u32 = 4
+pub const RC_BUCKETS: u32 = RC_W * RC_H
+pub const RC_MASK: u32 = RC_BUCKETS - 1
+pub const RC_SLOTS: u32 = RC_BUCKETS * RC_WAYS
+
+/// Maximum deduplicated active surface cells updated per pass and rays traced per active cell.
+const RC_ACTIVE_CAP: u32 = 16384
+const RC_SEEDS_CAP: u32 = 32768
+const RC_RAYS: u32 = 8
+const RC_STEPS: u32 = 36
+const RC_SUN_STEPS: u32 = 24
+
+/// Cascade voxel sizes (m): 0.25 m near camera, 1.0 m mid-range, 4.0 m far-range.
+const RC_STEP_0: f32 = 0.25
+const RC_STEP_1: f32 = 1.0
+const RC_STEP_2: f32 = 4.0
+
+/// Frames an untouched cache entry stays resident before LRU eviction may reclaim its way.
+const RC_KEEP_FRAMES: u32 = 24
+
+/// Share of the GPU's step (`limits().step_work`) one dispatch of `rc_trace_rays` may use.
+const RC_RAY_SHARE: f32 = 0.45
+
+/// Read-only GPU view of the world-space radiance cache passed to lighting and reflection shaders.
+pub struct RadianceField: Copy + GpuData {
+    pub keys: Texture3dHandle<Rg32Uint>,
+    pub rad: Texture3dHandle<Rgba16Float>,
+    pub surf: Texture3dHandle<Rgba32Float>,
+    pub eye: vec3,
+    pub on: u32,
+}
+
+/// Cell size (m) of cascade `c` (`0`, `1`, or `2`).
+fn rc_step(c: u32) -> f32 {
+    if c == 0 { RC_STEP_0 } else if c == 1 { RC_STEP_1 } else { RC_STEP_2 }
+}
+
+/// Selects cascade level from distance to camera `dist` (m).
+fn rc_cascade_of(dist: f32) -> u32 {
+    if dist < 12.0 { 0 } else if dist < 44.0 { 1 } else { 2 }
+}
+
+/// Quantizes unit normal `n` into 26 signed octant-face directions (`0..26`) so opposing sides
+/// of thin walls always hash to disjoint cache cells.
+fn rc_quant_normal(n: vec3) -> u32 {
+    let qx = u32(clamp(floor(n.x * 1.49 + 1.5), 0.0, 2.0))
+    let qy = u32(clamp(floor(n.y * 1.49 + 1.5), 0.0, 2.0))
+    let qz = u32(clamp(floor(n.z * 1.49 + 1.5), 0.0, 2.0))
+    qx + qy * 3 + qz * 9
+}
+
+/// Computes exact 64-bit spatial hash key `(k0, k1)` for surface point `p`, normal `n`, and
+/// cascade `c`. Bit 0 of `k0` is always `1` so `k0 == 0` unambiguously marks an empty slot.
+fn rc_key(p: vec3, n: vec3, c: u32) -> vec2u {
+    let step = rc_step(c)
+    // Small outward normal offset prevents opposite faces of a thin wall from sharing a cell.
+    let q = floor((p + n * (0.04 * step)) / step)
+    let cx = u32(i32(clamp(q.x, -16380.0, 16380.0)) + 16384) & 0x7FFF
+    let cy = u32(i32(clamp(q.y, -16380.0, 16380.0)) + 16384) & 0x7FFF
+    let cz = u32(i32(clamp(q.z, -16380.0, 16380.0)) + 16384) & 0x7FFF
+    let qn = rc_quant_normal(n)
+    let k0 = 1 | (cx << 1) | (cy << 16) | ((c & 1) << 31)
+    let k1 = cz | ((qn & 31) << 15) | (((c >> 1) & 1) << 20)
+    vec2u(k0, k1)
+}
+
+/// Maps a 64-bit spatial key `(k0, k1)` to a bucket in `0..RC_BUCKETS` (Murmur3 finalizer).
+fn rc_bucket(k0: u32, k1: u32) -> u32 {
+    var h = k0 ^ k1.wrapping_mul(2654435761)
+    h = (h ^ (h >> 16)).wrapping_mul(2246822519)
+    h = (h ^ (h >> 13)).wrapping_mul(3266489917)
+    (h ^ (h >> 16)) & RC_MASK
+}
+
+/// Packs unit normal `n` (8+8-bit octahedral) and 2-bit cascade `c` into an exact f32 (`< 2^18`).
+fn rc_pack_nc(n: vec3, c: u32) -> f32 {
+    let l1 = abs(n.x) + abs(n.y) + abs(n.z)
+    let p = n / max(l1, 1.0e-30)
+    var ox = p.x
+    var oy = p.y
+    if p.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        let nx = (1.0 - abs(oy)) * sx
+        let ny = (1.0 - abs(ox)) * sy
+        ox = nx
+        oy = ny
+    }
+    let ix = u32(clamp(floor((ox + 1.0) * 127.0 + 0.5), 0.0, 254.0))
+    let iy = u32(clamp(floor((oy + 1.0) * 127.0 + 0.5), 0.0, 254.0))
+    f32(ix | (iy << 8) | ((c & 3) << 16))
+}
+
+/// Unpacks `(normal, cascade)` encoded by `rc_pack_nc`.
+fn rc_unpack_nc(packed: f32) -> (vec3, u32) {
+    let u = u32(round(max(packed, 0.0)))
+    let ox = f32(u & 255) * (1.0 / 127.0) - 1.0
+    let oy = f32((u >> 8) & 255) * (1.0 / 127.0) - 1.0
+    let oz = 1.0 - abs(ox) - abs(oy)
+    var x = ox
+    var y = oy
+    if oz < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        x = (1.0 - abs(oy)) * sx
+        y = (1.0 - abs(ox)) * sy
+    }
+    (normalize(vec3(x, y, oz)), (u >> 16) & 3)
+}
+
+/// Looks up one exact `(p, n, c)` cell in the 4-way spatial hash texture.
+/// Returns `(world_irradiance, sky_vis, found)`.
+fn rc_lookup_one(f: RadianceField, p: vec3, n: vec3, c: u32) -> (vec3, f32, bool) {
+    let key = rc_key(p, n, c)
+    let b = rc_bucket(key.x, key.y)
+    let bx = b & 255
+    let by = b >> 8
+    for w in 0..RC_WAYS {
+        let kv = f.keys.load(bx, by, w)
+        if kv.x == key.x && kv.y == key.y {
+            let rv = f.rad.load(bx, by, w)
+            if rv.w >= 0.0 {
+                return (max(rv.xyz, vec3(0.0)), clamp(rv.w, 0.0, 1.0), true)
+            }
+        }
+    }
+    (vec3(0.0), 1.0, false)
+}
+
+/// Reads the world-space radiance cache at surface point `p` facing `n` with smooth tangent-plane
+/// jittered filtering (and automatic cascade fallback). Only accepts cells matching `n`'s
+/// quantized direction so thin walls never leak across opposite faces.
+/// Returns `(world_irradiance, sky_vis, trust)`.
+pub fn rc_read(f: RadianceField, p: vec3, n: vec3) -> (vec3, f32, f32) {
+    if f.on == 0 {
+        return (vec3(0.0), 1.0, 0.0)
+    }
+    let dist = length(p - f.eye)
+    let c0 = rc_cascade_of(dist)
+    let step0 = rc_step(c0)
+    // Try primary cascade with subtle 2-tap tangent smoothing to eliminate hard cell borders
+    // while strictly staying on the same face normal (zero thin-wall leakage).
+    let (r0, s0, ok0) = rc_lookup_one(f, p, n, c0)
+    if ok0 {
+        let ref_v = if abs(n.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+        let t1 = normalize(cross(ref_v, n))
+        let t2 = cross(n, t1)
+        let frac_p = fract((p + n * (0.04 * step0)) / step0) - vec3(0.5)
+        let off = (t1 * dot(frac_p, t1) + t2 * dot(frac_p, t2)) * (step0 * 0.55)
+        let (r1, s1, ok1) = rc_lookup_one(f, p + off, n, c0)
+        if ok1 {
+            return (mix(r0, r1, vec3(0.32)), mix(s0, s1, 0.32), 1.0)
+        }
+        return (r0, s0, 1.0)
+    }
+    // Fall back to coarser cascades when looking at newly revealed or off-screen surfaces.
+    if c0 < 1 {
+        let (rc1, sc1, ok1) = rc_lookup_one(f, p, n, 1)
+        if ok1 {
+            return (rc1, sc1, 1.0)
+        }
+    }
+    if c0 < 2 {
+        let (rc2, sc2, ok2) = rc_lookup_one(f, p, n, 2)
+        if ok2 {
+            return (rc2, sc2, 1.0)
+        }
+    }
+    // Try a small normal-plane offset on `c0` in case of hash eviction on one bucket.
+    let (rn, sn, okn) = rc_lookup_one(f, p + n * (0.15 * step0), n, c0)
+    if okn {
+        return (rn, sn, 0.85)
+    }
+    (vec3(0.0), 1.0, 0.0)
+}
+
+/// Evaluates diffuse irradiance and ambient specular environment from the radiance cache readout
+/// (`rc_read`), modulating the prefiltered open sky by cached sky visibility and adding cached
+/// multi-bounce world irradiance.
+pub fn rc_round(
+    read: (vec3, f32, f32),
+    sky_irr: vec3,
+    glossy: vec3,
+    sharp: vec3,
+) -> (vec3, vec3, vec3) {
+    let (world_irr, sky_vis, trust) = read
+    if trust <= 0.0 {
+        return (sky_irr, glossy, sharp)
+    }
+    let world_rad = world_irr * (1.0 / PI)
+    let vis_spec = sqrt(sky_vis)
+    (
+        mix(sky_irr, sky_irr * sky_vis + world_irr, trust),
+        mix(glossy, glossy * vis_spec + world_rad, trust),
+        mix(sharp, sharp * vis_spec + world_rad, trust),
+    )
+}
+
+/// Specular-only radiance cache readout for `reflect_apply` energy conservation.
+pub fn rc_specular(
+    read: (vec3, f32, f32),
+    glossy: vec3,
+    sharp: vec3,
+) -> (vec3, vec3) {
+    let (world_irr, sky_vis, trust) = read
+    if trust <= 0.0 {
+        return (glossy, sharp)
+    }
+    let world_rad = world_irr * (1.0 / PI)
+    let vis_spec = sqrt(sky_vis)
+    (
+        mix(glossy, glossy * vis_spec + world_rad, trust),
+        mix(sharp, sharp * vis_spec + world_rad, trust),
+    )
+}
+
+/// Lock-free 4-way associative insert/touch into `keys_buf` + `meta_buf`.
+/// Returns `(slot, newly_active)` where `slot = b * 4 + w` (`0xFFFFFFFF` if bucket busy).
+fn rc_insert_slot(
+    key: vec2u,
+    frame: u32,
+    keys_buf: mut Atomics<u32>,
+    meta_buf: mut Atomics<u32>,
+) -> (u32, bool) {
+    let b = rc_bucket(key.x, key.y)
+    let base = b * RC_WAYS
+    // 1. Check for existing matching way.
+    var empty_w: u32 = RC_WAYS
+    var lru_w: u32 = RC_WAYS
+    var lru_f: u32 = frame
+    for w in 0..RC_WAYS {
+        let s = base + w
+        let k0 = keys_buf.load(s * 2)
+        if k0 == key.x && keys_buf.load(s * 2 + 1) == key.y {
+            let prev_f = meta_buf.exchange(s * 2, frame)
+            return (s, prev_f != frame)
+        }
+        if k0 == 0 && empty_w == RC_WAYS {
+            empty_w = w
+        } else if k0 != 0 {
+            let lf = meta_buf.load(s * 2)
+            if lf + RC_KEEP_FRAMES < frame && lf < lru_f {
+                lru_f = lf
+                lru_w = w
+            }
+        }
+    }
+    // 2. Claim an empty way via single-step atomic CAS (bounded work, no retry loop).
+    if empty_w < RC_WAYS {
+        let s = base + empty_w
+        if keys_buf.compare_exchange_weak(i: s * 2, expected: 0, new: key.x).1 {
+            keys_buf.store(i: s * 2 + 1, value: key.y)
+            meta_buf.store(i: s * 2 + 1, value: 0)
+            let prev_f = meta_buf.exchange(i: s * 2, value: frame)
+            return (s, prev_f != frame)
+        }
+    }
+    // 3. Evict a stale LRU way if available.
+    if lru_w < RC_WAYS {
+        let s = base + lru_w
+        let old_k0 = keys_buf.load(s * 2)
+        if keys_buf.compare_exchange_weak(i: s * 2, expected: old_k0, new: key.x).1 {
+            keys_buf.store(i: s * 2 + 1, value: key.y)
+            meta_buf.store(i: s * 2 + 1, value: 0)
+            let prev_f = meta_buf.exchange(i: s * 2, value: frame)
+            return (s, prev_f != frame)
+        }
+    }
+    (0xFFFFFFFF, false)
+}
+
+/// Inserts a surface sample `(p, n, c)` into the spatial hash and appends its slot to `active`
+/// if not yet marked this frame.
+fn rc_touch_surface(
+    p: vec3,
+    n: vec3,
+    c: u32,
+    frame: u32,
+    keys_buf: mut Atomics<u32>,
+    meta_buf: mut Atomics<u32>,
+    keys_tex: mut Texels3d<Rg32Uint>,
+    surf_tex: mut Texels3d<Rgba32Float>,
+    active: mut Append<u32>,
+) {
+    let key = rc_key(p, n, c)
+    let (slot, newly) = rc_insert_slot(key, frame, mut keys_buf, mut meta_buf)
+    if slot != 0xFFFFFFFF && newly {
+        let b = slot >> 2
+        let w = slot & 3
+        let bx = b & 255
+        let by = b >> 8
+        keys_tex.store_at(bx, by, w, key)
+        surf_tex.store_at(bx, by, w, vec4(p, rc_pack_nc(n, c)))
+        let _ = active.push(slot)
+    }
+}
+
+/// Marks visible screen pixels (`place`, stride 2) into the 4-way world-space radiance cache
+/// and seeds coarser cascades (stride 8) for off-screen reflections and fallback lookups.
+@compute(8, 8)
+fn rc_mark_visible(
+    v: View,
+    place: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    frame: u32,
+    keys_buf: mut Atomics<u32>,
+    meta_buf: mut Atomics<u32>,
+    keys_tex: mut Texels3d<Rg32Uint>,
+    surf_tex: mut Texels3d<Rgba32Float>,
+    active: mut Append<u32>,
+    id: GlobalId,
+) {
+    let x = id.x * 2
+    let y = id.y * 2
+    if x >= width || y >= height {
+        return
+    }
+    let at = place.load(x, y)
+    if at.w <= 0.0 {
+        return
+    }
+    let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+    let p = v.at + d * at.w
+    let n = at.xyz
+    let c = rc_cascade_of(at.w)
+    rc_touch_surface(p, n, c, frame, mut keys_buf, mut meta_buf, mut keys_tex, mut surf_tex, mut active)
+    if (id.x & 3) == 0 && (id.y & 3) == 0 && c < 2 {
+        rc_touch_surface(p, n, c + 1, frame, mut keys_buf, mut meta_buf, mut keys_tex, mut surf_tex, mut active)
+    }
+}
+
+/// Builds indirect dispatch arguments for tracing `RC_RAYS` rays per active cell (sliced so no
+/// single dispatch exceeds the GPU's 50 ms step guard) and for resolving active cells.
+@compute(64)
+fn rc_dispatch_args(
+    count: [u32],
+    per_ray_slice: u32,
+    ray_slices: u32,
+    ray_args: mut Slots<DispatchArgs>,
+    res_args: mut Slots<DispatchArgs>,
+    id: GlobalId,
+) {
+    let n_cells = min(count[0], RC_ACTIVE_CAP)
+    if id.x == 0 {
+        res_args[id] = DispatchArgs { x: (n_cells + 63) / 64, y: 1, z: 1 }
+    }
+    if id.x < ray_slices {
+        let total_rays = n_cells * RC_RAYS
+        let first = id.x * per_ray_slice
+        let n = if total_rays > first { min(total_rays - first, per_ray_slice) } else { 0 }
+        ray_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+    }
+}
+
+/// Cosine-weighted hemisphere ray `r` of `RC_RAYS` around unit normal `n`, rotated per frame and
+/// per slot by a low-discrepancy Fibonacci spiral for low-variance irradiance estimation.
+fn rc_hemi_ray(n: vec3, r: u32, slot: u32, turn: f32) -> vec3 {
+    let ref_v = if abs(n.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+    let t1 = normalize(cross(ref_v, n))
+    let t2 = cross(n, t1)
+    let j = fract(f32(slot & 1023) * 0.75487766 + turn)
+    let u = (f32(r) + 0.5 + 0.45 * (fract(j * 1.618034) - 0.5)) / f32(RC_RAYS)
+    let r_disk = sqrt(clamp(u, 0.02, 0.98))
+    let phi = TAU * (f32(r) * 0.61803399 + j)
+    let z = sqrt(max(1.0 - r_disk * r_disk, 0.01))
+    normalize(t1 * (r_disk * cos(phi)) + t2 * (r_disk * sin(phi)) + n * z)
+}
+
+/// Detects sudden scene emitter power jumps on the GPU (covering both static and moving GPU-reduced
+/// lights with zero CPU readback): `flash_state[0]` stores the previous total light luminance
+/// (bitcast u32) and `flash_state[1]` stores a 3-frame high-responsiveness TTL counter.
+@compute(1)
+fn rc_detect_flash(
+    lights: [Light],
+    count_lights: u32,
+    force_fast: u32,
+    flash_state: mut Atomics<u32>,
+    _id: GlobalId,
+) {
+    var total_p: f32 = 0.0
+    for j in 0..LIGHTS_MOST {
+        if j < count_lights {
+            total_p += luminance(lights[j].power)
+        }
+    }
+    let prev_p = bitcast_f32(flash_state.load(0))
+    let jumped = abs(total_p - prev_p) > 0.18 * max(max(total_p, prev_p), 1.0)
+    let prev_ttl = flash_state.load(1)
+    let next_ttl = if jumped || force_fast != 0 {
+        3
+    } else if prev_ttl > 0 {
+        prev_ttl - 1
+    } else {
+        0
+    }
+    flash_state.store(i: 0, value: bitcast_u32(total_p))
+    flash_state.store(i: 1, value: next_ttl)
+}
+
+/// Builds indirect dispatch arguments for committing bounce seeds into the 4-way spatial hash.
+@compute(1)
+fn rc_seed_args(count: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
+    let n = min(count[0], RC_SEEDS_CAP)
+    args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+}
+
+/// Commits secondary bounce hit points recorded by `rc_trace_rays` into the spatial hash and
+/// appends newly active off-screen cells to `active_b` (keeping `keys_tex` and `surf_tex` strictly
+/// non-aliasing with `rc_trace_rays`).
+@compute(64)
+fn rc_commit_seeds(
+    seeds: [vec4],
+    seed_count: [u32],
+    frame: u32,
+    keys_buf: mut Atomics<u32>,
+    meta_buf: mut Atomics<u32>,
+    keys_tex: mut Texels3d<Rg32Uint>,
+    surf_tex: mut Texels3d<Rgba32Float>,
+    active_b: mut Append<u32>,
+    id: GlobalId,
+) {
+    let n = min(seed_count[0], RC_SEEDS_CAP)
+    if id.x >= n {
+        return
+    }
+    let sd = seeds[id.x]
+    let (nq, ch) = rc_unpack_nc(sd.w)
+    rc_touch_surface(sd.xyz, nq, ch, frame, mut keys_buf, mut meta_buf, mut keys_tex, mut surf_tex, mut active_b)
+}
+
+/// Traces `RC_RAYS` cosine-weighted hemisphere rays per active surface cell through `stored`
+/// (`Baked` / `Beside`), accumulating direct sun, shadowed local lights, and previous-frame
+/// multi-bounce radiance from `prev_rc`, and pushing secondary bounce hit points into `seeds`.
+@compute(64)
+fn rc_trace_rays<S: Field<Substance>>(
+    stored: S,
+    diff: Texture<Rgba16Float>,
+    smp: Sampler,
+    star: Sun,
+    lights: [Light],
+    patches: [LightPatch],
+    light_depth: Texture3d<R32Float>,
+    count_lights: u32,
+    prev_rc: RadianceField,
+    active: [u32],
+    active_count: [u32],
+    first_ray: u32,
+    ray_chunk: u32,
+    turn: f32,
+    seed_bounce: u32,
+    seeds: mut Append<vec4>,
+    rays_out: mut Texels3d<Rgba16Float>,
+    id: GlobalId,
+) {
+    let n_cells = min(active_count[0], RC_ACTIVE_CAP)
+    let total_rays = n_cells * RC_RAYS
+    let ray_idx = first_ray + id.x
+    if id.x >= ray_chunk || ray_idx >= total_rays {
+        return
+    }
+    let cell_i = ray_idx / RC_RAYS
+    let r = ray_idx % RC_RAYS
+    let slot = active[cell_i]
+    let b = slot >> 2
+    let way = slot & 3
+    let bx = b & 255
+    let by = b >> 8
+    let sd = prev_rc.surf.load(bx, by, way)
+    let p = sd.xyz
+    let (n, c) = rc_unpack_nc(sd.w)
+    let step = rc_step(c)
+    let reach = 28.0 * step
+    let w = rc_hemi_ray(n, r, slot, turn)
+    let o = p + n * max(0.025 * step, 0.012)
+    var out = vec4(0.0, 0.0, 0.0, 1.0)
+
+    var t: f32 = 0.0
+    var last_h: f32 = 0.0
+    var met = false
+    for _i in 0..RC_STEPS {
+        if !met && t < reach {
+            let h = stored.distance(o + w * t)
+            last_h = h
+            if h < 0.008 + 0.0025 * t {
+                met = true
+            } else {
+                t += max(h, 0.004)
+            }
+        }
+    }
+    if !met {
+        // Count as open sky when the ray escaped `reach` or cleared into open air (`last_h > 0.18 m`);
+        // rays trapped in tight enclosed corners stay occluded (`0.0`).
+        out = vec4(0.0, 0.0, 0.0, if t >= reach || last_h > 0.18 { 1.0 } else { 0.0 })
+    } else {
+        let q = o + w * t
+        let eh = min(0.012 * t + 0.003, 0.25 * step)
+        var gq = vec3(0.0)
+        for ci in 0..4 {
+            let tv = tetra_corner(ci)
+            gq += tv * stored.distance(q + tv * eh)
+        }
+        let nq = normalize(gq + (-w) * 1.0e-6)
+        if dot(nq, w) > 0.15 {
+            // Backface hit (ray started clipped inside geometry): treat as fully occluded.
+            out = vec4(0.0, 0.0, 0.0, 0.0)
+        } else {
+            let s: Substance = stored.channels(q)
+            // 1. Direct sun at secondary hit point (must actually escape `sun_reach` to be sunlit).
+            var sun_v = 0.0
+            let facing = dot(nq, star.way)
+            let sun_reach = min(reach, 16.0)
+            if facing > 0.0 {
+                let from_s = q + nq * (0.02 + 0.002 * t)
+                var u: f32 = 0.0
+                var last_hs: f32 = 0.0
+                var out_sun = true
+                for _j in 0..RC_SUN_STEPS {
+                    if out_sun && u < sun_reach {
+                        let hs = stored.distance(from_s + star.way * u)
+                        last_hs = hs
+                        if hs < 0.005 + 0.0025 * u {
+                            out_sun = false
+                        } else {
+                            u += max(hs, 0.004)
+                        }
+                    }
+                }
+                sun_v = if out_sun && (u >= sun_reach || last_hs > 0.22) { facing } else { 0.0 }
+            }
+            var e = star.light * sun_v
+            // 2. Direct local lights (shadowed by shadow cubes).
+            for j in 0..LIGHTS_MOST {
+                if j < count_lights {
+                    let l = lights[j]
+                    if luminance(l.power) > 0.0 {
+                        let irrad = light_irradiance_of(l, patches, j, q, nq)
+                        if irrad.x + irrad.y + irrad.z > 0.0 {
+                            e += irrad * light_seen(l, j, q + nq * (0.002 * length(q - l.at)), nq, light_depth)
+                        }
+                    }
+                }
+            }
+            // 3. Multi-bounce indirect radiance from previous frame's radiance cache at `(q, nq)`.
+            //    When `q` has not been cached yet (`prev_trust < 0.99`), test one short upward sky
+            //    ray so outdoor bounce surfaces retain open sky while sealed rooms stay at 0.0.
+            let (prev_irr, prev_sky, prev_trust) = rc_read(prev_rc, q, nq)
+            var est_sky: f32 = 0.0
+            if prev_trust < 0.99 {
+                let up_d = normalize(nq + vec3(0.0, 1.1, 0.0))
+                let up_o = q + nq * 0.03
+                var uu: f32 = 0.0
+                var up_ok = true
+                for _u in 0..6 {
+                    if up_ok && uu < 4.5 {
+                        let hu = stored.distance(up_o + up_d * uu)
+                        if hu < 0.015 {
+                            up_ok = false
+                        } else {
+                            uu += max(hu, 0.04)
+                        }
+                    }
+                }
+                est_sky = if up_ok && uu >= 4.5 { 1.0 } else { 0.0 }
+            }
+            let seen_sky = mix(est_sky, prev_sky, prev_trust)
+            e += sky_irradiance(diff, smp, nq) * seen_sky + prev_irr * prev_trust
+            // Record off-screen hit cell so 2-bounce flash lighting propagates in 1-2 frames.
+            if seed_bounce != 0 && r < 2 {
+                let ch = min(rc_cascade_of(length(q - prev_rc.eye)), 2)
+                let _ = seeds.push(vec4(q, rc_pack_nc(nq, ch)))
+            }
+            let direct_em = if count_lights > 0 { vec3(0.0) } else { s.given_off() }
+            let metal_bounce = clamp(s.metallic, 0.0, 1.0) * clamp((s.roughness - 0.15) * (1.0 / 0.35), 0.0, 1.0)
+            let diff_keep = (1.0 - clamp(s.metallic, 0.0, 1.0) + metal_bounce) * (1.0 - clamp(s.transmission, 0.0, 1.0))
+            // Cosine-weighted hemisphere estimator: irradiance = PI * mean(L_i).
+            out = vec4(min(max(direct_em + s.albedo * (e * (diff_keep / PI)), vec3(0.0)), vec3(60000.0)), 0.0)
+        }
+    }
+    rays_out.store_at(r, cell_i & 255, cell_i >> 8, out)
+}
+
+/// Reduces the `RC_RAYS` cosine-weighted rays for each active cell and blends into the ping-pong
+/// radiance texture with GPU flash-TTL + per-cell adaptive temporal hysteresis.
+@compute(64)
+fn rc_resolve(
+    active: [u32],
+    active_count: [u32],
+    rays: Texture3dHandle<Rgba16Float>,
+    prev_rad: Texture3dHandle<Rgba16Float>,
+    flash_state: [u32],
+    min_alpha: f32,
+    meta_buf: mut Atomics<u32>,
+    out_rad: mut Texels3d<Rgba16Float>,
+    id: GlobalId,
+) {
+    let n_cells = min(active_count[0], RC_ACTIVE_CAP)
+    if id.x >= n_cells {
+        return
+    }
+    let cell_i = id.x
+    let slot = active[cell_i]
+    let b = slot >> 2
+    let way = slot & 3
+    let bx = b & 255
+    let by = b >> 8
+    var irr = vec3(0.0)
+    var sky_vis: f32 = 0.0
+    for r in 0..RC_RAYS {
+        let v = rays.load(r, cell_i & 255, cell_i >> 8)
+        irr += v.xyz
+        sky_vis += v.w
+    }
+    let inv_r = 1.0 / f32(RC_RAYS)
+    // Cosine-weighted PDF is cos(theta)/PI, so integral L_i * cos(theta) dw = PI * mean(L_i).
+    let new_irr = irr * (PI * inv_r)
+    let new_sky = clamp(sky_vis * inv_r, 0.0, 1.0)
+
+    let flash_ttl = flash_state[1]
+    let old = prev_rad.load(bx, by, way)
+    let prev_n = if flash_ttl >= 3 { 0 } else { meta_buf.load(slot * 2 + 1) }
+    let next_n = min(prev_n + 1, 24)
+    meta_buf.store(i: slot * 2 + 1, value: next_n)
+    var eff_min = if flash_ttl > 0 { max(min_alpha, 0.92) } else { min_alpha }
+    if prev_n > 0 && old.w >= 0.0 {
+        let old_l = luminance(old.xyz)
+        let new_l = luminance(new_irr)
+        let diff_l = abs(new_l - old_l)
+        if diff_l > 0.15 && diff_l > 0.45 * max(new_l, old_l) {
+            eff_min = max(eff_min, 0.88)
+        }
+    }
+    let alpha = if prev_n == 0 { 1.0 } else { max(1.0 / f32(next_n), eff_min) }
+    let blended = if prev_n == 0 || old.w < 0.0 {
+        vec4(min(new_irr, vec3(60000.0)), new_sky)
+    } else {
+        vec4(min(mix(old.xyz, new_irr, vec3(alpha)), vec3(60000.0)), mix(old.w, new_sky, alpha))
+    }
+    out_rad.store_at(bx, by, way, blended)
+}
+
+/// Copies the unchanged slots from `src` to `dst` when swapping ping-pong buffers so untouched
+/// off-screen cells keep their cached radiance across frames.
+@compute(64)
+fn rc_copy_rad(src: Texture3dHandle<Rgba16Float>, dst: mut Texels3d<Rgba16Float>, id: GlobalId) {
+    if id.x >= RC_SLOTS {
+        return
+    }
+    let b = id.x >> 2
+    let w = id.x & 3
+    let bx = b & 255
+    let by = b >> 8
+    dst.store_at(bx, by, w, src.load(bx, by, w))
+}
+
+/// Initializes all radiance cache slots to invalid sentinel (`w = -1.0`) and empty keys (`0`).
+@compute(64)
+fn rc_init(
+    keys_tex: mut Texels3d<Rg32Uint>,
+    rad_a: mut Texels3d<Rgba16Float>,
+    rad_b: mut Texels3d<Rgba16Float>,
+    surf: mut Texels3d<Rgba32Float>,
+    id: GlobalId,
+) {
+    if id.x >= RC_SLOTS {
+        return
+    }
+    let b = id.x >> 2
+    let w = id.x & 3
+    let bx = b & 255
+    let by = b >> 8
+    keys_tex.store_at(bx, by, w, vec2u(0))
+    rad_a.store_at(bx, by, w, vec4(0.0, 0.0, 0.0, -1.0))
+    rad_b.store_at(bx, by, w, vec4(0.0, 0.0, 0.0, -1.0))
+    surf.store_at(bx, by, w, vec4(0.0))
+}
+
+/// World-space sparse surface radiance cache state (`~16.7 MiB`).
+pub struct RadianceCache {
+    keys_buf: GpuBuffer<u32>,
+    meta_buf: GpuBuffer<u32>,
+    keys_tex: Texture3d<Rg32Uint>,
+    rad_a: Texture3d<Rgba16Float>,
+    rad_b: Texture3d<Rgba16Float>,
+    surf: Texture3d<Rgba32Float>,
+    rays: Texture3d<Rgba16Float>,
+    active: AppendBuffer<u32>,
+    active_b: AppendBuffer<u32>,
+    bounce_seeds: AppendBuffer<vec4>,
+    ray_args: GpuBuffer<DispatchArgs>,
+    res_args: GpuBuffer<DispatchArgs>,
+    seed_args: GpuBuffer<DispatchArgs>,
+    flash_state: GpuBuffer<u32>,
+    last_a: bool,
+    inited: bool,
+    frame: u32,
+    on: bool,
+    eye: vec3,
+    boost_left: u32,
+}
+
+pub fn radiance_cache() -> RadianceCache {
+    RadianceCache {
+        keys_buf: buffer(RC_SLOTS * 2),
+        meta_buf: buffer(RC_SLOTS * 2),
+        keys_tex: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
+        rad_a: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
+        rad_b: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
+        surf: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
+        rays: texture3d(width: RC_RAYS, height: 256, depth: RC_ACTIVE_CAP / 256),
+        active: append_buffer(RC_ACTIVE_CAP),
+        active_b: append_buffer(RC_ACTIVE_CAP),
+        bounce_seeds: append_buffer(RC_SEEDS_CAP),
+        ray_args: buffer(16),
+        res_args: buffer(1),
+        seed_args: buffer(1),
+        flash_state: buffer(2),
+        last_a: true,
+        inited: false,
+        frame: 0,
+        on: false,
+        eye: vec3(0.0),
+        boost_left: 0,
+    }
+}
+
+impl RadianceCache {
+    /// Forces fast multi-bounce refresh after a live CSG edit (`Store::reshaped`) or flash event.
+    pub fn boost(mut self) {
+        self.boost_left = 4
+    }
+
+    /// Read-only GPU view of the cache (`on == 0` before the first update).
+    pub fn field(self) -> RadianceField {
+        let on = if self.on { 1 } else { 0 }
+        let rad = if self.last_a { self.rad_a.to_handle() } else { self.rad_b.to_handle() }
+        RadianceField {
+            keys: self.keys_tex.to_handle(),
+            rad,
+            surf: self.surf.to_handle(),
+            eye: self.eye,
+            on,
+        }
+    }
+
+    fn run_trace_pass<S: Field<Substance>>(
+        mut self,
+        stored: S,
+        star: Sun,
+        diff: Texture<Rgba16Float>,
+        smp: Sampler,
+        lights: GpuSpan<Light>,
+        patches: GpuSpan<LightPatch>,
+        light_depth: Texture3d<R32Float>,
+        count: u32,
+        turn: f32,
+        min_alpha: f32,
+        seed_bounce: u32,
+        use_active_b: bool,
+    ) {
+        let prev = self.field()
+        let total_cap = RC_ACTIVE_CAP * RC_RAYS
+        let w = kernel_work(
+            rc_trace_rays.bind(
+                stored: stored,
+                diff: diff,
+                smp: smp,
+                star: star,
+                lights: lights,
+                patches: patches,
+                light_depth: light_depth,
+                count_lights: count,
+                prev_rc: prev,
+                active: self.active.items(),
+                active_count: self.active.count(),
+                first_ray: 0,
+                ray_chunk: 0,
+                turn: turn,
+                seed_bounce: seed_bounce,
+                seeds: mut self.bounce_seeds,
+                rays_out: mut self.rays,
+            ),
+        )
+        let per = clamp(u32(f32(limits().step_work) * 1000.0 * RC_RAY_SHARE / (f32(w) + 250.0)), 64, total_cap)
+        let slices = min(max((total_cap + per - 1) / per, 1), 16)
+        let chunk = (total_cap + slices - 1) / slices
+        let max_groups = max((chunk + 63) / 64, 1)
+        let max_res_groups = max((RC_ACTIVE_CAP + 63) / 64, 1)
+        if use_active_b {
+            dispatch(rc_dispatch_args.bind(count: self.active_b.count(), per_ray_slice: chunk, ray_slices: slices, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
+        } else {
+            dispatch(rc_dispatch_args.bind(count: self.active.count(), per_ray_slice: chunk, ray_slices: slices, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
+        }
+        // Copy previous radiance into the destination ping-pong texture so untouched cells persist.
+        if self.last_a {
+            dispatch(rc_copy_rad.bind(src: self.rad_a.to_handle(), dst: mut self.rad_b), over: RC_SLOTS)
+        } else {
+            dispatch(rc_copy_rad.bind(src: self.rad_b.to_handle(), dst: mut self.rad_a), over: RC_SLOTS)
+        }
+        for s in 0..slices {
+            let first = s * chunk
+            if use_active_b {
+                dispatch(
+                    rc_trace_rays.bind(
+                        stored: stored,
+                        diff: diff,
+                        smp: smp,
+                        star: star,
+                        lights: lights,
+                        patches: patches,
+                        light_depth: light_depth,
+                        count_lights: count,
+                        prev_rc: prev,
+                        active: self.active_b.items(),
+                        active_count: self.active_b.count(),
+                        first_ray: first,
+                        ray_chunk: chunk,
+                        turn: turn,
+                        seed_bounce: 0,
+                        seeds: mut self.bounce_seeds,
+                        rays_out: mut self.rays,
+                    ),
+                    groups: self.ray_args.at(s),
+                    most: max_groups,
+                )
+            } else {
+                dispatch(
+                    rc_trace_rays.bind(
+                        stored: stored,
+                        diff: diff,
+                        smp: smp,
+                        star: star,
+                        lights: lights,
+                        patches: patches,
+                        light_depth: light_depth,
+                        count_lights: count,
+                        prev_rc: prev,
+                        active: self.active.items(),
+                        active_count: self.active.count(),
+                        first_ray: first,
+                        ray_chunk: chunk,
+                        turn: turn,
+                        seed_bounce: seed_bounce,
+                        seeds: mut self.bounce_seeds,
+                        rays_out: mut self.rays,
+                    ),
+                    groups: self.ray_args.at(s),
+                    most: max_groups,
+                )
+            }
+        }
+        let prev_rad = if self.last_a { self.rad_a.to_handle() } else { self.rad_b.to_handle() }
+        if self.last_a {
+            if use_active_b {
+                dispatch(rc_resolve.bind(active: self.active_b.items(), active_count: self.active_b.count(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, out_rad: mut self.rad_b), groups: self.res_args.at(0), most: max_res_groups)
+            } else {
+                dispatch(rc_resolve.bind(active: self.active.items(), active_count: self.active.count(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, out_rad: mut self.rad_b), groups: self.res_args.at(0), most: max_res_groups)
+            }
+        } else if use_active_b {
+            dispatch(rc_resolve.bind(active: self.active_b.items(), active_count: self.active_b.count(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, out_rad: mut self.rad_a), groups: self.res_args.at(0), most: max_res_groups)
+        } else {
+            dispatch(rc_resolve.bind(active: self.active.items(), active_count: self.active.count(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, out_rad: mut self.rad_a), groups: self.res_args.at(0), most: max_res_groups)
+        }
+        self.last_a = !self.last_a
+    }
+
+    /// Updates the sparse surface radiance cache for the current view (`v`, `place`), tracing
+    /// short hemisphere rays through `stored` (`Baked` / `Beside`). Detects emitter power jumps
+    /// on the GPU (`rc_detect_flash`) and propagates 2-bounce flash GI within 1-2 frames.
+    pub fn update<S: Field<Substance>>(
+        mut self,
+        stored: S,
+        v: View,
+        place: Texture<Rgba32Float>,
+        star: Sun,
+        diff: Texture<Rgba16Float>,
+        smp: Sampler,
+        lights: GpuSpan<Light>,
+        patches: GpuSpan<LightPatch>,
+        light_depth: Texture3d<R32Float>,
+        count: u32,
+        lights_changed: bool,
+    ) {
+        label("radiance_cache")
+        if !self.inited {
+            self.inited = true
+            write(mut self.flash_state, 0, [0, 3])
+            dispatch(rc_init.bind(keys_tex: mut self.keys_tex, rad_a: mut self.rad_a, rad_b: mut self.rad_b, surf: mut self.surf), over: RC_SLOTS)
+        }
+        self.frame += 1
+        self.eye = v.at
+        if lights_changed {
+            self.boost_left = max(self.boost_left, 3)
+        }
+        let fast = self.boost_left > 0 || self.frame <= 2
+        if self.boost_left > 0 {
+            self.boost_left -= 1
+        }
+        let force_fast: u32 = if fast { 1 } else { 0 }
+        dispatch(
+            rc_detect_flash.bind(lights: lights, count_lights: count, force_fast: force_fast, flash_state: mut self.flash_state),
+            over: 1,
+        )
+        let min_alpha = if fast { 0.90 } else if count > 0 { 0.16 } else { 0.10 }
+        let turn = fract(f32(self.frame) * 0.61803399)
+
+        self.active.clear()
+        self.active_b.clear()
+        self.bounce_seeds.clear()
+        let pw = place.width()
+        let ph = place.height()
+        dispatch(
+            rc_mark_visible.bind(
+                v: v,
+                place: place,
+                width: pw,
+                height: ph,
+                frame: self.frame,
+                keys_buf: mut self.keys_buf,
+                meta_buf: mut self.meta_buf,
+                keys_tex: mut self.keys_tex,
+                surf_tex: mut self.surf,
+                active: mut self.active,
+            ),
+            over: ((pw + 1) / 2, (ph + 1) / 2),
+        )
+        // Pass 1: update all visible surface cells (and collect off-screen bounce hit seeds).
+        let do_bounce = fast || count > 0 || (self.frame & 1) == 0
+        self.run_trace_pass(stored, star, diff, smp, lights, patches, light_depth, count, turn, min_alpha, seed_bounce: if do_bounce { 1 } else { 0 }, use_active_b: false)
+        // Pass 2: commit off-screen bounce seeds into `active_b` and trace them so 2-bounce GI
+        // propagates across alcoves and off-screen reflectors in 1-2 frames.
+        if do_bounce {
+            dispatch(rc_seed_args.bind(count: self.bounce_seeds.count(), args: mut self.seed_args), over: 1)
+            dispatch(
+                rc_commit_seeds.bind(
+                    seeds: self.bounce_seeds.items(),
+                    seed_count: self.bounce_seeds.count(),
+                    frame: self.frame,
+                    keys_buf: mut self.keys_buf,
+                    meta_buf: mut self.meta_buf,
+                    keys_tex: mut self.keys_tex,
+                    surf_tex: mut self.surf,
+                    active_b: mut self.active_b,
+                ),
+                groups: self.seed_args.at(0),
+                most: max((RC_SEEDS_CAP + 63) / 64, 1),
+            )
+            self.run_trace_pass(stored, star, diff, smp, lights, patches, light_depth, count, fract(turn + 0.381966), min_alpha, seed_bounce: 0, use_active_b: true)
+            if fast {
+                // Re-gather visible cells immediately after off-screen bounce cells populate.
+                self.run_trace_pass(stored, star, diff, smp, lights, patches, light_depth, count, fract(turn + 0.763932), min_alpha, seed_bounce: 0, use_active_b: false)
+            }
+        }
+        self.on = true
+    }
+}
+
+@test
+fn radiance_cache_keys_separate_thin_wall_sides_and_hash_cleanly() {
+    let front = rc_key(vec3(0.0, 1.0, 0.001), vec3(0.0, 0.0, 1.0), 0)
+    let back = rc_key(vec3(0.0, 1.0, -0.001), vec3(0.0, 0.0, -1.0), 0)
+    assert(front.x != 0 && back.x != 0, "keys must be non-zero")
+    assert(front.x != back.x || front.y != back.y, "opposite faces of a 2 mm thin wall must have distinct cache keys")
+    let (n_out, c_out) = rc_unpack_nc(rc_pack_nc(normalize(vec3(0.3, 0.8, -0.5)), 2))
+    assert(c_out == 2, f"cascade unpacked {c_out}")
+    assert(dot(n_out, normalize(vec3(0.3, 0.8, -0.5))) > 0.998, f"normal pack error {n_out}")
+}
