@@ -33,7 +33,7 @@ pub use eval::{
 };
 pub use gpu::{
     CachedPipeline, PipelineCache, PipelineCacheKeyInput, PipelineKey, PipelineKind, PipelineOut,
-    PreEmittedShader, UniformOut,
+    PreEmittedShader, PreLowerHit, UniformOut,
 };
 pub use instance::{Callable, InstanceKey};
 pub use lift::{LiftTable, LiftedFile, LiftedLiteral, candidates};
@@ -290,7 +290,11 @@ pub(crate) fn nan_messages(cx: &mut Cx, mb: &mut ModuleBuilder) {
                     if let ir::Stmt::Let(v, e) = st
                         && matches!(e, ir::Expr::Binary(..) | ir::Expr::Builtin(..))
                     {
-                        found.push((fi as u32, v.0, format!("{NAN_MESSAGE} in `{want}` at v{}: {e:?}", v.0)));
+                        found.push((
+                            fi as u32,
+                            v.0,
+                            format!("{NAN_MESSAGE} in `{want}` at v{}: {e:?}", v.0),
+                        ));
                     }
                 });
             }
@@ -587,15 +591,17 @@ fn lower_in(
     cpu.m.command_message = Some(cx.text_data(&mut cpu, COMMAND_MESSAGE));
     let t_cpu_drain = t_lower_start.elapsed();
     let t_inline_start = std::time::Instant::now();
+    let mut cpu_verified_from_cache = false;
     // Inlining finds no mistakes in the program, only makes its code faster, so a check (no
     // code emitted) skips it.
     if emit && !wrela_diag::has_errors(&cx.diags) {
         let res = match cache {
             Some(c) => c.inline_cpu(&mut cpu.m),
-            None => ir::opt::inline_cpu(&mut cpu.m),
+            None => ir::opt::inline_cpu(&mut cpu.m).map(|()| false),
         };
-        if let Err(e) = res {
-            cx.err(Diagnostic::internal(format!("inlining the CPU module: {e}")));
+        match res {
+            Ok(from_cache) => cpu_verified_from_cache = from_cache,
+            Err(e) => cx.err(Diagnostic::internal(format!("inlining the CPU module: {e}"))),
         }
     }
     let t_inline = t_inline_start.elapsed();
@@ -606,7 +612,8 @@ fn lower_in(
         eprintln!("{}", ir::print::print(&cpu.m));
     }
     let t_verify_start = std::time::Instant::now();
-    if !wrela_diag::has_errors(&cx.diags)
+    if !cpu_verified_from_cache
+        && !wrela_diag::has_errors(&cx.diags)
         && let Err(e) = ir::verify(&cpu.m)
     {
         if dump.is_some_and(|d| d != "cpu") {
@@ -639,15 +646,41 @@ fn lower_in(
     // recorded; then std's math for it, as for the rest of the CPU code.
     if emit && !wrela_diag::has_errors(&cx.diags) && pipelines.iter().any(|p| !p.hoisted.is_empty())
     {
-        gpu::record_hoisted_all(&mut cx, &mut cpu.m, &pipelines);
-        // Inlining renumbered the module's functions, so the instances it knew are stale: std's
-        // math for this code is instantiated afresh, and the map put back for what reads it.
-        let known = std::mem::take(&mut cpu.instances);
-        rewrite_cpu_math(&mut cx, &mut cpu);
-        cx.drain(&mut cpu);
-        cpu.instances = known;
-        if let Err(e) = ir::verify(&cpu.m) {
-            cx.err(Diagnostic::internal(format!("the CPU module's IR is malformed: {e}")));
+        let hoist_key = cache.and_then(|c| c.hoist_cpu_key(&cpu.m, &pipelines));
+        if let (Some(c), Some(ref key)) = (cache, hoist_key)
+            && let Some(cached_cpu) = c.get_hoisted_cpu(key)
+        {
+            cpu.m = cached_cpu;
+        } else {
+            let mut touched = gpu::record_hoisted_all(&mut cx, &mut cpu.m, &pipelines);
+            // Inlining renumbered the module's functions, so the instances it knew are stale:
+            // std's math for this code is instantiated afresh, and the map put back for what
+            // reads it. Only the functions touched by hoisting (plus newly instantiated math
+            // helpers) need math rewriting and vector scalarization.
+            if !touched.is_empty() {
+                let known = std::mem::take(&mut cpu.instances);
+                let mut next_new = cpu.m.functions.len();
+                rewrite_cpu_math_in(&mut cx, &mut cpu, &touched);
+                loop {
+                    cx.drain(&mut cpu);
+                    if cpu.m.functions.len() == next_new {
+                        break;
+                    }
+                    let added: Vec<usize> = (next_new..cpu.m.functions.len()).collect();
+                    next_new = cpu.m.functions.len();
+                    rewrite_cpu_math_in(&mut cx, &mut cpu, &added);
+                    touched.extend(added);
+                }
+                ir::scalarize::scalarize_vectors_in(&mut cpu.m, &touched);
+                cpu.instances = known;
+            }
+            if let Err(e) = ir::verify(&cpu.m) {
+                cx.err(Diagnostic::internal(format!("the CPU module's IR is malformed: {e}")));
+            } else if let (Some(c), Some(key)) = (cache, hoist_key)
+                && !wrela_diag::has_errors(&cx.diags)
+            {
+                c.put_hoisted_cpu(key, &cpu.m);
+            }
         }
     }
     let t_hoist = t_hoist_start.elapsed();
@@ -757,27 +790,80 @@ fn lower_pipelines_parallel(
     let active_cache = cache.filter(|_| std::env::var_os("WRELA_DUMP_IR").is_none());
 
     let t0 = std::time::Instant::now();
-    let mut states: Vec<(usize, gpu::PipelineState)> = Vec::with_capacity(n);
-    let mut i = 0;
-    while i < cx.pipelines.len() {
-        let (key, iface) = cx.pipelines[i].clone();
-        let sites = cx.pipeline_sites[i].clone();
-        let targets = cx.pipeline_targets[i].clone();
-        cx.hoist = !standins.iter().any(|&(a, b)| a as usize == i || b as usize == i);
-        if let Some(st) = gpu::prepare_pipeline(cx, &key, iface, sites, targets, i as u32 + 1) {
-            states.push((i, st));
-        }
-        cx.hoist = false;
-        i += 1;
-    }
-    let t_prep = t0.elapsed();
-
     let mut done: Vec<Option<gpu::PipelineOut>> = vec![None; cx.pipelines.len()];
     let mut cache_hits = 0usize;
     let mut cache_misses = 0usize;
     let mut hit_uncounted: Vec<(usize, Vec<(Span, String, u64)>)> = Vec::new();
+    let mut pre_keys: Vec<Option<[u8; 32]>> = vec![None; n];
+
+    // Fast pre-lower RAM probe across all threads: unchanged pipelines skip `prepare_pipeline`
+    // (MIR -> GPU IR lowering) completely!
+    let pre_eligible = cx.emit && !cx.data.debug && !cx.data.few && cx.lift.is_none();
+    let mut need_prep: Vec<usize> = Vec::new();
+    if pre_eligible
+        && let Some(c) = active_cache
+        && let Some(env) = c.pre_lower_env(cx.checked, cx.data)
+    {
+        let checked = cx.checked;
+        let data = cx.data;
+        let probe_jobs: Vec<_> = (0..n)
+            .map(|i| {
+                let key = cx.pipelines[i].0.clone();
+                let targets = cx.pipeline_targets[i].clone();
+                let hoist = !standins.iter().any(|&(a, b)| a as usize == i || b as usize == i);
+                (i, key, targets, hoist)
+            })
+            .collect();
+        let pre_results = par_map(probe_jobs, threads, |(idx, key, targets, hoist)| {
+            let pk = c.pre_lower_key(&env, checked, data, &key, &targets, hoist, idx as u32 + 1);
+            let hit = pk.as_ref().and_then(|k| c.get_pre_lower(k));
+            (idx, pk, hit)
+        });
+        for (idx, pk, hit) in pre_results {
+            pre_keys[idx] = pk;
+            if let Some(mut h) = hit {
+                cache_hits += 1;
+                h.out.key = cx.pipelines[idx].0.clone();
+                h.out.sites = cx.pipeline_sites[idx].clone();
+                h.out.targets = cx.pipeline_targets[idx].clone();
+                h.out.instances.clear();
+                done[idx] = Some(h.out);
+                cx.diags.extend(h.diags);
+                if !h.uncounted.is_empty() {
+                    hit_uncounted.push((idx, h.uncounted));
+                }
+            } else {
+                need_prep.push(idx);
+            }
+        }
+    } else {
+        need_prep.extend(0..n);
+    }
+
+    // Only run `prepare_pipeline` on pre-lower misses, sharing `cx.works` so `std::derive::work`
+    // is never duplicated across pipelines.
+    let mut states: Vec<(usize, gpu::PipelineState)> = Vec::with_capacity(need_prep.len());
+    let mut prep_diags_by_idx: HashMap<usize, Vec<Diagnostic>> = HashMap::new();
+    for i in need_prep {
+        let (key, iface) = cx.pipelines[i].clone();
+        let sites = cx.pipeline_sites[i].clone();
+        let targets = cx.pipeline_targets[i].clone();
+        cx.hoist = !standins.iter().any(|&(a, b)| a as usize == i || b as usize == i);
+        let d_before = cx.diags.len();
+        if let Some(st) = gpu::prepare_pipeline(cx, &key, iface, sites, targets, i as u32 + 1) {
+            if cx.diags.len() > d_before {
+                prep_diags_by_idx.insert(i, cx.diags[d_before..].to_vec());
+            }
+            states.push((i, st));
+        }
+        cx.hoist = false;
+    }
+    let t_prep = t0.elapsed();
+
     let t_lookup_start = std::time::Instant::now();
-    if let Some(c) = active_cache {
+    if let Some(c) = active_cache
+        && !states.is_empty()
+    {
         let probed = par_map(states, threads, |(idx, mut st)| {
             if gpu::cache_eligible(&st) {
                 let plain_key = if !st.tally {
@@ -830,6 +916,19 @@ fn lower_pipelines_parallel(
             match res {
                 Ok((out, uncounted)) => {
                     cache_hits += 1;
+                    if let Some(pk) = pre_keys[idx] {
+                        let diags = prep_diags_by_idx.get(&idx).cloned().unwrap_or_default();
+                        if !wrela_diag::has_errors(&diags) {
+                            c.put_pre_lower(
+                                pk,
+                                gpu::PreLowerHit {
+                                    out: out.clone(),
+                                    diags,
+                                    uncounted: uncounted.clone(),
+                                },
+                            );
+                        }
+                    }
                     done[idx] = Some(out);
                     if !uncounted.is_empty() {
                         hit_uncounted.push((idx, uncounted));
@@ -920,6 +1019,36 @@ fn lower_pipelines_parallel(
         cx.uncounted.extend(uncounted);
     }
     for (idx, out, diags, uncounted) in finished {
+        if let Some(c) = active_cache
+            && let Some(pk) = pre_keys[idx]
+            && let Some(ref pout) = out
+            && !wrela_diag::has_errors(&diags)
+        {
+            let mut all_d = prep_diags_by_idx.get(&idx).cloned().unwrap_or_default();
+            all_d.extend(diags.iter().cloned());
+            if !wrela_diag::has_errors(&all_d) {
+                // Keep a compact clone for RAM cache (pre_emitted shader already holds the
+                // emitted bytes; keep module.types only when hoisted recipes reference them).
+                let mut compact = pout.clone();
+                if compact.pre_emitted.is_some() {
+                    let keep_types = if !compact.hoisted.is_empty() {
+                        compact.module.types.clone()
+                    } else {
+                        ir::Types::default()
+                    };
+                    let mut thin = ir::Module::default();
+                    thin.types = keep_types;
+                    thin.entry_points = compact.module.entry_points.clone();
+                    thin.strict = compact.module.strict;
+                    thin.exact = compact.module.exact;
+                    compact.module = thin;
+                }
+                c.put_pre_lower(
+                    pk,
+                    gpu::PreLowerHit { out: compact, diags: all_d, uncounted: uncounted.clone() },
+                );
+            }
+        }
         for d in diags {
             if d.code == wrela_diag::codes::E0710
                 && cx
@@ -2065,6 +2194,16 @@ fn rewrite_cpu_math(cx: &mut Cx, mb: &mut ModuleBuilder) {
     }
     // Vectors of other components than f32s compute a component at a time on the CPU.
     ir::scalarize::scalarize_vectors(&mut mb.m);
+}
+
+fn rewrite_cpu_math_in(cx: &mut Cx, mb: &mut ModuleBuilder, indices: &[usize]) {
+    for &i in indices {
+        let mut f = std::mem::take(&mut mb.m.functions[i]);
+        let mut body = std::mem::take(&mut f.body);
+        ir::visit::expand(&mut body, &mut |s, out| rewrite_math(cx, mb, &mut f, s, out));
+        f.body = body;
+        mb.m.functions[i] = f;
+    }
 }
 
 /// `s` into `out`; a transcendental builtin it computes becomes a call to std's (a call per

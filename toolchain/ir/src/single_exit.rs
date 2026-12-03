@@ -9,9 +9,15 @@
 use crate::*;
 use std::collections::HashMap;
 
-/// The transformed function, and its result local (when it returns a value). `None` when the
-/// function already has one exit: its last statement.
-pub(crate) fn single_exit(m: &mut Module, f: &Function) -> Option<(Function, Option<LocalId>)> {
+/// Read-only version of [`single_exit`] using pre-interned `bool_ty` and optional `ret_ptr_ty`
+/// (used when `f.ret_ref` is true). Enables lock-free parallel single-exit conversion in
+/// `inline_by_size`.
+pub(crate) fn single_exit_ro(
+    types: &Types,
+    bool_ty: TypeId,
+    ret_ptr_ty: Option<TypeId>,
+    f: &Function,
+) -> Option<(Function, Option<LocalId>)> {
     let tail = f.body.len().saturating_sub(1);
     let early = f.body.iter().enumerate().any(|(i, s)| match s {
         Stmt::Return(_) => i != tail,
@@ -20,13 +26,11 @@ pub(crate) fn single_exit(m: &mut Module, f: &Function) -> Option<(Function, Opt
     if !early {
         return None;
     }
-    let bool_ty = m.types.bool();
     let mut nf = f.clone_signature();
     let done = nf.new_local("done", bool_ty);
-    // A projection returns a pointer.
-    let ret_ty = f.ret.map(|t| if f.ret_ref { m.types.intern(TypeDef::Ptr(t)) } else { t });
+    let ret_ty = if f.ret_ref { ret_ptr_ty } else { f.ret };
     let ret = ret_ty.map(|t| nf.new_local("result", t));
-    let mut cx = Cx { types: &m.types, f: &mut nf, done, ret, bool_ty, loops: Vec::new() };
+    let mut cx = Cx { types, f: &mut nf, done, ret, bool_ty, loops: Vec::new() };
     let no = cx.f.new_value(bool_ty);
     let mut out =
         vec![Stmt::Let(no, Expr::Const(Const::Bool(false))), Stmt::Store(Place::local(done), no)];
@@ -41,6 +45,22 @@ pub(crate) fn single_exit(m: &mut Module, f: &Function) -> Option<(Function, Opt
     }
     nf.body = out;
     Some((nf, ret))
+}
+
+/// The transformed function, and its result local (when it returns a value). `None` when the
+/// function already has one exit: its last statement.
+pub(crate) fn single_exit(m: &mut Module, f: &Function) -> Option<(Function, Option<LocalId>)> {
+    let tail = f.body.len().saturating_sub(1);
+    let early = f.body.iter().enumerate().any(|(i, s)| match s {
+        Stmt::Return(_) => i != tail,
+        _ => returns(std::slice::from_ref(s)),
+    });
+    if !early {
+        return None;
+    }
+    let bool_ty = m.types.bool();
+    let ret_ptr_ty = if f.ret_ref { f.ret.map(|t| m.types.intern(TypeDef::Ptr(t))) } else { None };
+    single_exit_ro(&m.types, bool_ty, ret_ptr_ty, f)
 }
 
 /// Whether a block contains a `return`, at any depth.

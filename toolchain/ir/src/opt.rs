@@ -19,11 +19,13 @@
 //! noise's derived versions are called from every octave, every gradient component and every
 //! interval of a field.
 
-use crate::single_exit::single_exit;
+use crate::single_exit::{single_exit, single_exit_ro};
 use crate::*;
+use sha2::{Digest, Sha256};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::{OnceLock, RwLock};
 
 /// Flattens a GPU module (see the module docs).
 pub fn flatten_gpu(m: &mut Module) -> Result<()> {
@@ -1393,6 +1395,36 @@ fn exit_form(m: &mut Module, f: usize) -> Option<Function> {
     form
 }
 
+/// Read-only-module version of [`inline_into`] for parallel wave execution in [`inline_by_size`].
+fn inline_into_ro(
+    m: &Module,
+    orig: &Function,
+    exits: &[Option<Function>],
+    keep: &[bool],
+    in_loops: &[bool],
+    budget: Option<(usize, &[usize])>,
+) -> Result<Function> {
+    let mut func = orig.clone();
+    let body = std::mem::take(&mut func.body);
+    let rename = vec![None; func.values.len()];
+    let size = budget.map_or(0, |_| size_of(&body));
+    let mut cx = Inliner {
+        m,
+        exits,
+        f: &mut func,
+        rename,
+        keep,
+        in_loops,
+        loops: 0,
+        budget,
+        size,
+        at: None,
+    };
+    let body = cx.block(body);
+    func.body = body?;
+    Ok(func)
+}
+
 /// Inlines `f`'s calls to the functions `keep` doesn't hold for, whose bodies are flattened
 /// already: `exits` has each one's single-exit form (`None`: its body has one exit already).
 /// With a `budget`, a call is inlined only while the body stays that many statements or fewer.
@@ -1736,13 +1768,38 @@ pub fn inline_cpu(m: &mut Module) -> Result<()> {
     Ok(())
 }
 
+/// Cached post-inline/post-tidy result for one CPU function, keyed by its bottom-up Merkle hash
+/// over `(module_env, pre_inline_fn, recursive, counted, sites, root, inlinable_callee_merkles)`.
+#[derive(Clone)]
+struct CachedInlinedFn {
+    func: Function,
+    exit: Option<Function>,
+    size: usize,
+    keep: bool,
+    in_loops: bool,
+}
+
+fn inline_fn_cache() -> &'static RwLock<HashMap<[u8; 32], CachedInlinedFn>> {
+    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], CachedInlinedFn>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn build_threads(limit: usize) -> usize {
+    std::env::var("WRELA_BUILD_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |x| x.get()))
+        .max(1)
+        .min(limit.max(1))
+}
+
 /// Runs `op(&m, &mut func)` over every function in `m.functions` in parallel while preserving
 /// exact function order. `m.functions` is temporarily moved out so `op` can read `m.types` and
 /// `m.data` safely across threads without touching sibling functions.
 fn par_functions_mut(m: &mut Module, op: impl Fn(&Module, &mut Function) + Sync) {
     let mut funcs = std::mem::take(&mut m.functions);
     let n = funcs.len();
-    let threads = std::thread::available_parallelism().map_or(1, |x| x.get()).min(n.max(1));
+    let threads = build_threads(n);
     if threads <= 1 || n < 16 {
         for f in &mut funcs {
             op(m, f);
@@ -1764,10 +1821,33 @@ fn par_functions_mut(m: &mut Module, op: impl Fn(&Module, &mut Function) + Sync)
     m.functions = funcs;
 }
 
-/// [`inline_cpu`]'s inlining, callees first.
+/// [`inline_cpu`]'s inlining, callees first in parallel topological waves with a per-function
+/// bottom-up Merkle RAM cache (bit-exact with sequential postorder).
 fn inline_by_size(m: &mut Module) -> Result<()> {
     let n = m.functions.len();
-    let callees: Vec<Vec<FuncId>> = m.functions.iter().map(|f| visit::calls(&f.body)).collect();
+    if n == 0 {
+        return Ok(());
+    }
+    let threads = build_threads(n);
+    let use_cache =
+        std::env::var_os("WRELA_INLINE_CACHE").as_deref() != Some(std::ffi::OsStr::new("off"));
+
+    // 1. Collect direct callees per function (in parallel for large modules).
+    let callees: Vec<Vec<FuncId>> = if threads <= 1 || n < 32 {
+        m.functions.iter().map(|f| visit::calls(&f.body)).collect()
+    } else {
+        let funcs = &m.functions;
+        let chunk = n.div_ceil(threads);
+        let parts: Vec<Vec<Vec<FuncId>>> = std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for slice in funcs.chunks(chunk) {
+                hs.push(s.spawn(move || slice.iter().map(|f| visit::calls(&f.body)).collect()));
+            }
+            hs.into_iter().map(|h| h.join().expect("callees worker panicked")).collect()
+        });
+        parts.into_iter().flatten().collect()
+    };
+
     let mut sites = vec![0u32; n];
     for g in callees.iter().flatten() {
         sites[g.index()] += 1;
@@ -1777,26 +1857,204 @@ fn inline_by_size(m: &mut Module) -> Result<()> {
         root[f] = true;
     }
     let recursive = recursive(&callees);
+
+    // Pre-intern `bool` and any `Ptr(ret)` types needed by `single_exit_ro` so waves run read-only.
+    let bool_ty = m.types.bool();
+    let mut ret_ptr_tys: Vec<Option<TypeId>> = Vec::with_capacity(n);
+    for f in 0..n {
+        let ptr_ty = if m.functions[f].ret_ref && !recursive[f] && !m.functions[f].counted {
+            m.functions[f].ret.map(|t| m.types.intern(TypeDef::Ptr(t)))
+        } else {
+            None
+        };
+        ret_ptr_tys.push(ptr_ty);
+    }
+
+    // 2. Build topological waves over non-recursive callee edges (strictly acyclic DAG).
+    let mut unique_nonrec_callees: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for (f, cs) in callees.iter().enumerate() {
+        let mut deps: Vec<usize> =
+            cs.iter().map(|g| g.index()).filter(|&g| g != f && !recursive[g]).collect();
+        deps.sort_unstable();
+        deps.dedup();
+        unique_nonrec_callees.push(deps);
+    }
+    fn wave_depth(f: usize, deps: &[Vec<usize>], memo: &mut [u32]) -> u32 {
+        if memo[f] != u32::MAX {
+            return memo[f];
+        }
+        let mut d = 0u32;
+        for &g in &deps[f] {
+            d = d.max(wave_depth(g, deps, memo) + 1);
+        }
+        memo[f] = d;
+        d
+    }
+    let mut depth = vec![u32::MAX; n];
+    let mut max_depth = 0u32;
+    for f in 0..n {
+        max_depth = max_depth.max(wave_depth(f, &unique_nonrec_callees, &mut depth));
+    }
+    let mut waves: Vec<Vec<usize>> = vec![Vec::new(); max_depth as usize + 1];
+    for (f, &d) in depth.iter().enumerate() {
+        waves[d as usize].push(f);
+    }
+
+    // 3. Precompute module env hash and per-function pre-inlining hashes in parallel.
+    let env_hash: [u8; 32] = if use_cache {
+        let mut h = Sha256::new();
+        h.update(b"wrelainl\x00\x01");
+        crate::fingerprint::feed_module_env(m, &mut |b| h.update(b));
+        h.finalize().into()
+    } else {
+        [0u8; 32]
+    };
+    let pre_hashes: Vec<[u8; 32]> = if !use_cache {
+        Vec::new()
+    } else if threads <= 1 || n < 32 {
+        m.functions
+            .iter()
+            .map(|f| {
+                let mut h = Sha256::new();
+                crate::fingerprint::feed_function_standalone(f, &mut |b| h.update(b));
+                h.finalize().into()
+            })
+            .collect()
+    } else {
+        let funcs = &m.functions;
+        let chunk = n.div_ceil(threads);
+        let parts: Vec<Vec<[u8; 32]>> = std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for slice in funcs.chunks(chunk) {
+                hs.push(s.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|f| {
+                            let mut h = Sha256::new();
+                            crate::fingerprint::feed_function_standalone(f, &mut |b| h.update(b));
+                            h.finalize().into()
+                        })
+                        .collect()
+                }));
+            }
+            hs.into_iter().map(|h| h.join().expect("pre_hash worker panicked")).collect()
+        });
+        parts.into_iter().flatten().collect()
+    };
+
     let mut keep = vec![true; n];
     let mut in_loops = vec![false; n];
     let mut sizes = vec![0usize; n];
     let mut exits: Vec<Option<Function>> = vec![None; n];
-    for f in postorder(&callees) {
-        inline_into(m, f, &mut exits, &keep, &in_loops, Some((CPU_BUDGET, &sizes)))?;
-        // Tidied before it's measured, and before it's inlined anywhere.
-        let mut func = std::mem::take(&mut m.functions[f]);
-        tidy(m, &mut func);
-        m.functions[f] = func;
-        sizes[f] = size_of(&m.functions[f].body);
-        let once = sites[f] == 1 && !root[f];
-        if !recursive[f] && !m.functions[f].counted {
-            let spread = sizes[f] >= CPU_SPREAD_LEAST && sizes[f] * sites[f] as usize > CPU_SPREAD;
-            if (sizes[f] <= CPU_INLINE_SIZE && !spread) || once {
-                keep[f] = false;
-                exits[f] = exit_form(m, f);
-            } else if sizes[f] <= CPU_LOOP_INLINE_SIZE {
-                in_loops[f] = true;
-                exits[f] = exit_form(m, f);
+    let mut merkle: Vec<[u8; 32]> = vec![[0u8; 32]; n];
+
+    let cache = inline_fn_cache();
+
+    // 4. Process waves bottom-up; functions within a wave are 100% independent.
+    for wave in waves {
+        if wave.is_empty() {
+            continue;
+        }
+        let process_one = |f: usize| -> Result<(usize, [u8; 32], CachedInlinedFn, bool)> {
+            let key = if use_cache {
+                let mut h = Sha256::new();
+                h.update(env_hash);
+                h.update(pre_hashes[f]);
+                h.update([
+                    u8::from(recursive[f]),
+                    u8::from(m.functions[f].counted),
+                    u8::from(root[f]),
+                ]);
+                h.update(sites[f].to_le_bytes());
+                h.update((unique_nonrec_callees[f].len() as u32).to_le_bytes());
+                for &g in &unique_nonrec_callees[f] {
+                    h.update((g as u32).to_le_bytes());
+                    h.update([u8::from(keep[g]), u8::from(in_loops[g])]);
+                    if !keep[g] || in_loops[g] {
+                        h.update((sizes[g] as u64).to_le_bytes());
+                        h.update(merkle[g]);
+                    }
+                }
+                h.finalize().into()
+            } else {
+                [0u8; 32]
+            };
+
+            if use_cache
+                && let Ok(guard) = cache.read()
+                && let Some(hit) = guard.get(&key)
+            {
+                return Ok((f, key, hit.clone(), false));
+            }
+
+            let mut func = inline_into_ro(
+                m,
+                &m.functions[f],
+                &exits,
+                &keep,
+                &in_loops,
+                Some((CPU_BUDGET, &sizes)),
+            )?;
+            tidy(m, &mut func);
+            let sz = size_of(&func.body);
+            let once = sites[f] == 1 && !root[f];
+            let mut k = true;
+            let mut il = false;
+            let mut ex = None;
+            if !recursive[f] && !func.counted {
+                let spread = sz >= CPU_SPREAD_LEAST && sz * sites[f] as usize > CPU_SPREAD;
+                if (sz <= CPU_INLINE_SIZE && !spread) || once {
+                    k = false;
+                    ex = single_exit_ro(&m.types, bool_ty, ret_ptr_tys[f], &func).map(|(nf, _)| nf);
+                } else if sz <= CPU_LOOP_INLINE_SIZE {
+                    il = true;
+                    ex = single_exit_ro(&m.types, bool_ty, ret_ptr_tys[f], &func).map(|(nf, _)| nf);
+                }
+            }
+            Ok((f, key, CachedInlinedFn { func, exit: ex, size: sz, keep: k, in_loops: il }, true))
+        };
+
+        let wave_results: Vec<Result<(usize, [u8; 32], CachedInlinedFn, bool)>> =
+            if threads <= 1 || wave.len() < 8 {
+                wave.into_iter().map(process_one).collect()
+            } else {
+                let w_threads = threads.min(wave.len());
+                let chunk = wave.len().div_ceil(w_threads);
+                let parts: Vec<Vec<Result<(usize, [u8; 32], CachedInlinedFn, bool)>>> =
+                    std::thread::scope(|s| {
+                        let mut hs = Vec::new();
+                        for slice in wave.chunks(chunk) {
+                            let proc_ref = &process_one;
+                            hs.push(s.spawn(move || slice.iter().map(|&f| proc_ref(f)).collect()));
+                        }
+                        hs.into_iter()
+                            .map(|h| h.join().expect("inline_by_size worker panicked"))
+                            .collect()
+                    });
+                parts.into_iter().flatten().collect()
+            };
+
+        let mut to_store: Vec<([u8; 32], CachedInlinedFn)> = Vec::new();
+        for res in wave_results {
+            let (f, key, entry, is_miss) = res?;
+            m.functions[f] = entry.func.clone();
+            exits[f] = entry.exit.clone();
+            sizes[f] = entry.size;
+            keep[f] = entry.keep;
+            in_loops[f] = entry.in_loops;
+            merkle[f] = key;
+            if use_cache && is_miss {
+                to_store.push((key, entry));
+            }
+        }
+        if !to_store.is_empty()
+            && let Ok(mut guard) = cache.write()
+        {
+            if guard.len() + to_store.len() >= 32_768 {
+                guard.clear();
+            }
+            for (k, v) in to_store {
+                guard.insert(k, v);
             }
         }
     }
@@ -3502,26 +3760,6 @@ fn roots(m: &Module) -> Vec<usize> {
 
 /// An order of the functions in which each comes after those it calls, but where calls make a
 /// cycle (each function in a cycle comes after the callees outside it).
-fn postorder(callees: &[Vec<FuncId>]) -> Vec<usize> {
-    fn visit(f: usize, callees: &[Vec<FuncId>], state: &mut [u8], order: &mut Vec<usize>) {
-        if state[f] != 0 {
-            return;
-        }
-        state[f] = 1;
-        for g in &callees[f] {
-            visit(g.index(), callees, state, order);
-        }
-        state[f] = 2;
-        order.push(f);
-    }
-    let mut state = vec![0u8; callees.len()];
-    let mut order = Vec::with_capacity(callees.len());
-    for f in 0..callees.len() {
-        visit(f, callees, &mut state, &mut order);
-    }
-    order
-}
-
 /// Which functions are in a cycle of calls: Tarjan's strongly connected components.
 fn recursive(callees: &[Vec<FuncId>]) -> Vec<bool> {
     struct Tarjan<'a> {
@@ -5205,9 +5443,7 @@ fn narrow_f16_fn(m: &mut Module, f: &mut Function) -> usize {
                         }
                         Expr::Builtin(Builtin::Mix, args) if args.len() == 3 => {
                             const_in_01(args[2])
-                                || ranges
-                                    .of(args[2])
-                                    .is_some_and(|(lo, hi)| lo >= 0.0 && hi <= 1.0)
+                                || ranges.of(args[2]).is_some_and(|(lo, hi)| lo >= 0.0 && hi <= 1.0)
                         }
                         Expr::Builtin(Builtin::Mix, _) => false,
                         _ => true,

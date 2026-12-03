@@ -1073,6 +1073,26 @@ fn handle_rpc(
         }
     }
 
+    let tallies_json: Vec<serde_json::Value> = slot
+        .host
+        .last_tallies()
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "pipeline": t.pipeline,
+                "work": t.work,
+                "invocations": t.invocations,
+                "stream": t.stream,
+                "mem_bytes": t.mem_bytes,
+                "tex_ops": t.tex_ops,
+                "atomic_ops": t.atomic_ops,
+                "lines_64": t.lines_64,
+                "lines_128": t.lines_128,
+                "tex_lines": t.tex_lines,
+                "transient_render": t.transient_render,
+            })
+        })
+        .collect();
     (
         200,
         serde_json::json!({
@@ -1089,6 +1109,7 @@ fn handle_rpc(
             "matched_until": matched_until,
             "logs": logs,
             "timings": timings_json,
+            "tallies": tallies_json,
             "png_out": png_written,
             "png_base64": png_b64_out,
             "mp4_out": mp4_written,

@@ -9,19 +9,32 @@ use crate::*;
 /// module into scalar arithmetic on their components.
 pub fn scalarize_vectors(m: &mut Module) {
     for i in 0..m.functions.len() {
-        let mut f = std::mem::take(&mut m.functions[i]);
-        let mut body = std::mem::take(&mut f.body);
-        visit::expand(&mut body, &mut |s, out| match s {
-            Stmt::Let(v, e) => {
-                if !scalarize_let(m, &mut f, v, &e, out) {
-                    out.push(Stmt::Let(v, e));
-                }
-            }
-            s => out.push(s),
-        });
-        f.body = body;
-        m.functions[i] = f;
+        scalarize_function(m, i);
     }
+}
+
+/// Expands non-`f32` vector arithmetic only in the specified function indices of `m`.
+pub fn scalarize_vectors_in(m: &mut Module, indices: &[usize]) {
+    for &i in indices {
+        if i < m.functions.len() {
+            scalarize_function(m, i);
+        }
+    }
+}
+
+fn scalarize_function(m: &mut Module, i: usize) {
+    let mut f = std::mem::take(&mut m.functions[i]);
+    let mut body = std::mem::take(&mut f.body);
+    visit::expand(&mut body, &mut |s, out| match s {
+        Stmt::Let(v, e) => {
+            if !scalarize_let(m, &mut f, v, &e, out) {
+                out.push(Stmt::Let(v, e));
+            }
+        }
+        s => out.push(s),
+    });
+    f.body = body;
+    m.functions[i] = f;
 }
 
 /// A vector type whose components aren't `f32`s: its component and size.

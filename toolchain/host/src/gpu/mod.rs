@@ -75,6 +75,23 @@ const TIMESTAMP_QUERIES: u32 = 512;
 /// least a Metal counter sample buffer is held to).
 const TIMESTAMP_QUERIES_MOST: u32 = 4096;
 
+/// One pipeline's GPU tally counters read back for a completed frame (for `wrela-sim` and
+/// `wrela-host --serve` per-slot race-free telemetry).
+#[derive(Clone, Debug)]
+pub struct TallyRow {
+    pub pipeline: String,
+    pub work: u64,
+    pub invocations: u64,
+    pub stream: u64,
+    pub mem_bytes: u64,
+    pub tex_ops: u64,
+    pub atomic_ops: u64,
+    pub lines_64: u64,
+    pub lines_128: u64,
+    pub tex_lines: u64,
+    pub transient_render: bool,
+}
+
 /// One timed piece of GPU work, from timestamp queries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuTiming {
@@ -1016,6 +1033,8 @@ pub(crate) struct Gpu {
     /// given: how a lost device's handling is tested on a machine whose GPU can't be made to
     /// lose it safely.
     lose_at: Option<usize>,
+    /// Most recent complete frame's GPU tally rows (race-free per-slot snapshot for `--serve`).
+    last_tallies: Vec<TallyRow>,
 }
 
 /// The flag a debug build's bounds checks set, and the buffer it's read back through, made
@@ -1274,7 +1293,9 @@ impl Gpu {
             labelled_order: Vec::new(),
             asked: Vec::new(),
             settling: Vec::new(),
-            empty_from: std::env::var("WRELA_EMPTY_WORK").ok().and_then(|v| v.trim().parse::<usize>().ok()),
+            empty_from: std::env::var("WRELA_EMPTY_WORK")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok()),
             reads_after: std::env::var("WRELA_READS_AFTER")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1294,6 +1315,7 @@ impl Gpu {
             offscreen_hdr: false,
             warmer: None,
             lose_at: std::env::var("WRELA_GPU_LOSE_AT").ok().and_then(|v| v.trim().parse().ok()),
+            last_tallies: Vec::new(),
         };
         gpu.take_pipelines(manifest, shaders)?;
         gpu.warmer = Warmer::for_device(&gpu.device);
@@ -1580,6 +1602,10 @@ impl Gpu {
     /// How many pipelines it has built since it was opened.
     pub(crate) fn pipelines_built(&self) -> usize {
         self.built.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn last_tallies(&self) -> &[TallyRow] {
+        &self.last_tallies
     }
 
     /// The wall time spent building the pipelines builds took, in milliseconds.
@@ -1929,7 +1955,8 @@ impl Builder {
             if stats.is_empty() {
                 String::new()
             } else {
-                let joined: Vec<String> = stats.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let joined: Vec<String> =
+                    stats.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
                 format!("  vk_stats[{}]", joined.join(", "))
             }
         } else {
@@ -2705,8 +2732,7 @@ impl Gpu {
         kind: TextureKind,
         levels: u32,
     ) {
-        self.made
-            .insert(handle, Made::Texture { size, format, writable, transient, kind, levels });
+        self.made.insert(handle, Made::Texture { size, format, writable, transient, kind, levels });
         let [width, height, depth] = size;
         let three = kind == TextureKind::D3;
         let features = self.device.features();
@@ -3851,6 +3877,7 @@ impl Gpu {
                     ]))
                 };
                 let per = wrela_abi::TALLY_WORDS as usize;
+                let mut frame_rows: Vec<TallyRow> = Vec::new();
                 for (k, p) in self.pipelines.iter().enumerate() {
                     let lo = 1 + per * k;
                     if lo + per > f.tally as usize {
@@ -3870,7 +3897,23 @@ impl Gpu {
                             "tally frame {frame} {} {work} {invocations} {stream} {mem_bytes} {tex_ops} {atomic_ops} {lines_64} {lines_128} {tex_lines}",
                             p.name
                         );
+                        frame_rows.push(TallyRow {
+                            pipeline: p.name.to_string(),
+                            work,
+                            invocations,
+                            stream,
+                            mem_bytes,
+                            tex_ops,
+                            atomic_ops,
+                            lines_64,
+                            lines_128,
+                            tex_lines,
+                            transient_render: false,
+                        });
                     }
+                }
+                if frame_rows.len() >= 4 || self.last_tallies.is_empty() {
+                    self.last_tallies = frame_rows;
                 }
                 // Each indirect draw's vertices (an indexed draw's indices) and instances.
                 for (k, (pipeline, label, _)) in drawn.iter().enumerate() {

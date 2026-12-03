@@ -61,7 +61,7 @@ Run all sessions natively on the Linux build server (`pop-os`, linked in T3 Code
 | `tools/w clip [SCENE] [VIEW] -o out.mp4` | Streams a motion MP4 straight into `ffmpeg` (default 16 frames @ 16 fps, `640x360`). |
 | `tools/w perf [SCENE] [VIEW]` | Prints per-pass GPU timings and 9-GPU `wrela-sim` FPS predictions (`--serial` for isolated pass times, `--baseline` for diffs). |
 | `tools/w test [pkg ...]` | Runs `layers` and cached CPU Wrela tests with zero GPU use. |
-| `tools/w status` / `tools/w stop` | Inspects or stops the warm daemon and warm GPU server. |
+| `tools/w status` / `tools/w prune` / `tools/w stop` | Inspects daemon/GPU/disk health, prunes old caches manually (also runs automatically every 30 min & on soak), or stops warm servers. |
 
 There is no `fast` vs `full` split in the agent workflow:
 

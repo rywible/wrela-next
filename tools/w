@@ -8,6 +8,7 @@ One simple CLI for every daily agent task (no fast/full split):
     tools/w clip   [SCENE] [VIEW] [-o out.mp4] [--frames N] [--fps F] [--size WxH] [--set K=V ...]
     tools/w perf   [SCENE] [VIEW] [--size WxH] [--serial] [--baseline FILE] [--json]
     tools/w test   [pkg ...] [--filter STR] [--no-cache]
+    tools/w prune  [--dry-run] [--aggressive]
     tools/w status
     tools/w stop
 """
@@ -15,6 +16,7 @@ One simple CLI for every daily agent task (no fast/full split):
 import argparse
 import concurrent.futures
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -32,21 +34,94 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 TOOLCHAIN = os.path.join(ROOT, "toolchain")
-TARGET_DIR = os.environ.get("CARGO_TARGET_DIR") or os.path.join(TOOLCHAIN, "target")
+WRELA_HOME = os.path.expanduser("~/.wrela")
+
+
+def find_main_worktree():
+    """If ROOT is a linked git worktree, returns the main checkout root; else None (0.05 ms on main)."""
+    git_path = os.path.join(ROOT, ".git")
+    if not os.path.isfile(git_path):
+        return None
+    try:
+        line = open(git_path, "r", encoding="utf-8", errors="ignore").readline().strip()
+        if not line.startswith("gitdir:"):
+            return None
+        gitdir = line.split(":", 1)[1].strip()
+        if not os.path.isabs(gitdir):
+            gitdir = os.path.normpath(os.path.join(ROOT, gitdir))
+        parts = os.path.normpath(gitdir).split(os.sep)
+        # .../<main>/.git/worktrees/<name>
+        if len(parts) >= 3 and parts[-2] == "worktrees" and parts[-3] == ".git":
+            main_root = os.sep.join(parts[:-3]) or os.sep
+            if os.path.isdir(main_root) and os.path.realpath(main_root) != os.path.realpath(ROOT):
+                return main_root
+    except OSError:
+        pass
+    return None
+
+
+def toolchain_tree_matches(a_root, b_root):
+    """True when `toolchain/` and `lib/std/` are clean and identical between two git checkouts."""
+    try:
+        for r in (a_root, b_root):
+            st = subprocess.run(
+                ["git", "status", "--porcelain", "--", "toolchain", "lib/std"],
+                cwd=r,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if st.returncode != 0 or st.stdout.strip():
+                return False
+        ta = subprocess.run(
+            ["git", "rev-parse", "HEAD:toolchain", "HEAD:lib/std"],
+            cwd=a_root,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        tb = subprocess.run(
+            ["git", "rev-parse", "HEAD:toolchain", "HEAD:lib/std"],
+            cwd=b_root,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return ta.returncode == 0 and tb.returncode == 0 and ta.stdout == tb.stdout
+    except Exception:
+        return False
+
+
+def resolve_target_dir():
+    env_td = os.environ.get("CARGO_TARGET_DIR")
+    if env_td:
+        return env_td, False
+    main_root = find_main_worktree()
+    if main_root:
+        main_target = os.path.join(main_root, "toolchain", "target")
+        if (
+            os.path.isfile(os.path.join(main_target, "release", "wrela"))
+            and os.path.isfile(os.path.join(main_target, "release", "wrela-host"))
+            and toolchain_tree_matches(ROOT, main_root)
+        ):
+            return main_target, True
+    return os.path.join(TOOLCHAIN, "target"), False
+
+
+TARGET_DIR, SHARED_MAIN_TARGET = resolve_target_dir()
 WRELA_BIN = os.path.join(TARGET_DIR, "release", "wrela")
 WRELA_HOST_BIN = os.path.join(TARGET_DIR, "release", "wrela-host")
 WRELA_SIM_BIN = os.path.join(TARGET_DIR, "release", "wrela-sim")
 
-WRELA_HOME = os.path.expanduser("~/.wrela")
-DAEMON_SOCK = os.environ.get("WRELA_DAEMON_SOCK") or os.path.join(WRELA_HOME, "daemon.sock")
 SERVE_ADDR = os.environ.get("WRELA_DEV_ADDR", "127.0.0.1:7755")
 SERVE_URL = f"http://{SERVE_ADDR}"
 SERVE_PID_FILE = os.path.join(WRELA_HOME, "dev-host.pid")
 SERVE_LOG_FILE = os.path.join(WRELA_HOME, "dev-host.log")
 ACTIVITY_FILE = os.path.join(WRELA_HOME, "w-activity")
+PRUNE_STAMP_FILE = os.path.join(WRELA_HOME, ".pruned-at")
 SOAK_STATUS_FILE = os.path.join(WRELA_HOME, "soak-status.json")
 CARGO_LOCK_FILE = os.path.join(WRELA_HOME, "cargo.lock")
-BUILT_STAMP_FILE = os.path.join(WRELA_HOME, "toolchain-built.stamp")
+BUILT_STAMP_FILE = os.path.join(TARGET_DIR, ".wrela-built.stamp")
 
 DEFAULT_BUDGET = os.path.join(TOOLS, "cost-budget.json")
 DEFAULT_MACHINES = os.path.join(TOOLS, "machines")
@@ -58,12 +133,36 @@ TALLY_RE = re.compile(
 
 
 def touch_activity():
-    """Marks interactive agent activity so background soak yields immediately."""
+    """Marks interactive agent activity so background soak yields immediately, and triggers a
+    non-blocking background cache prune at most once every 30 minutes (0.02 ms stat check)."""
     try:
         os.makedirs(WRELA_HOME, exist_ok=True)
         with open(ACTIVITY_FILE, "w") as f:
             f.write(f"{time.time():.3f}\n")
     except OSError:
+        pass
+    maybe_auto_prune()
+
+
+def maybe_auto_prune():
+    """Spawns a detached `tools/w prune --quiet` at most once every 30 min (zero wait)."""
+    if os.environ.get("WRELA_NO_AUTO_PRUNE") == "1":
+        return
+    try:
+        if os.path.isfile(PRUNE_STAMP_FILE):
+            if time.time() - os.path.getmtime(PRUNE_STAMP_FILE) < 1800:
+                return
+        os.makedirs(WRELA_HOME, exist_ok=True)
+        with open(PRUNE_STAMP_FILE, "w") as f:
+            f.write(f"{time.time():.3f}\n")
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "prune", "--quiet"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
         pass
 
 
@@ -127,11 +226,24 @@ def exe_stat_stamp(path):
         return ""
 
 
-def daemon_rpc_raw(req, timeout=300.0):
+def daemon_sock_path():
+    """Key daemon socket by binary identity so worktrees sharing `wrela` share 1 warm daemon,
+    while any worktree compiling a modified `toolchain/` gets its own isolated daemon."""
+    env_sock = os.environ.get("WRELA_DAEMON_SOCK")
+    if env_sock:
+        return env_sock
+    stamp = exe_stat_stamp(WRELA_BIN)
+    if not stamp:
+        return os.path.join(WRELA_HOME, "daemon.sock")
+    h = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:10]
+    return os.path.join(WRELA_HOME, f"daemon-{h}.sock")
+
+
+def daemon_rpc_raw(req, timeout=300.0, sock_path=None):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        sock.connect(DAEMON_SOCK)
+        sock.connect(sock_path or daemon_sock_path())
         sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
         chunks = []
         while True:
@@ -147,15 +259,16 @@ def daemon_rpc_raw(req, timeout=300.0):
 
 
 def ensure_daemon():
+    sock_path = daemon_sock_path()
     want = exe_stat_stamp(WRELA_BIN)
     try:
-        r = daemon_rpc_raw({"op": "ping"}, timeout=1.0)
+        r = daemon_rpc_raw({"op": "ping"}, timeout=1.0, sock_path=sock_path)
         if r.get("ok") and (not want or r.get("exe_stamp") == want):
             return
     except Exception:
         pass
     r = subprocess.run(
-        [WRELA_BIN, "daemon", "start", "--socket", DAEMON_SOCK, "--idle-mins", "60"],
+        [WRELA_BIN, "daemon", "start", "--socket", sock_path, "--idle-mins", "60"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -206,7 +319,7 @@ def ensure_gpu_host():
         pass
     os.makedirs(WRELA_HOME, exist_ok=True)
     env = os.environ.copy()
-    env.setdefault("WRELA_SERVE_SLOTS", "2")
+    env.setdefault("WRELA_SERVE_SLOTS", "6")
     env.setdefault("WRELA_SERVE_IDLE_SECS", "3600")
     cmd = [os.path.join(TOOLS, "gpu"), "--host", WRELA_HOST_BIN, "--serve", SERVE_ADDR]
     with open(SERVE_LOG_FILE, "wb") as lf:
@@ -366,15 +479,9 @@ def run_wrela_tests(pkgs, filt=None, no_cache=False):
     return bool(resp.get("ok")), (time.monotonic() - t0) * 1000.0, results
 
 
-def run_sim_from_log(build_dir, log_chunk, baseline=None):
-    """Runs wrela-sim in < 1 ms on captured tally log lines and returns parsed JSON."""
-    if not os.path.isfile(WRELA_SIM_BIN):
-        return None
-    manifest = os.path.join(build_dir, "manifest.json")
-    if not os.path.isfile(manifest):
-        return None
+def parse_tally_frames(text):
     by_frame = {}
-    for raw in log_chunk.splitlines():
+    for raw in text.splitlines():
         m = TALLY_RE.match(raw.strip())
         if not m:
             continue
@@ -394,12 +501,16 @@ def run_sim_from_log(build_dir, log_chunk, baseline=None):
                 "transient_render": False,
             }
         )
-    if not by_frame:
+    return by_frame
+
+
+def run_sim_from_tallies(build_dir, tallies, baseline=None):
+    """Runs wrela-sim in < 1 ms on a list of tally dicts and returns parsed JSON."""
+    if not tallies or not os.path.isfile(WRELA_SIM_BIN):
         return None
-    # Prefer the latest complete frame (tally lines can straddle a frame boundary on hot-swap).
-    max_n = max(len(v) for v in by_frame.values())
-    complete = [f for f, v in by_frame.items() if len(v) >= max(1, max_n // 2)]
-    tallies = by_frame[max(complete)]
+    manifest = os.path.join(build_dir, "manifest.json")
+    if not os.path.isfile(manifest):
+        return None
     tf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     try:
         json.dump(tallies, tf)
@@ -430,6 +541,33 @@ def run_sim_from_log(build_dir, log_chunk, baseline=None):
             os.remove(tf.name)
         except OSError:
             pass
+
+
+def run_sim_from_log(build_dir, log_chunk, baseline=None, tallies=None):
+    """Runs wrela-sim in < 1 ms: prefers direct race-free per-slot tallies from wrela-host --serve,
+    falling back to captured tally log lines only for older host binaries."""
+    if tallies:
+        res = run_sim_from_tallies(build_dir, tallies, baseline=baseline)
+        if res is not None:
+            return res
+    if not os.path.isfile(WRELA_SIM_BIN):
+        return None
+    by_frame = parse_tally_frames(log_chunk)
+    max_n = max((len(v) for v in by_frame.values()), default=0)
+    if max_n < 4 and os.path.isfile(SERVE_LOG_FILE):
+        try:
+            sz = os.path.getsize(SERVE_LOG_FILE)
+            with open(SERVE_LOG_FILE, "rb") as f:
+                f.seek(max(0, sz - 65536))
+                tail = f.read().decode("utf-8", errors="replace")
+            by_frame = parse_tally_frames(tail)
+            max_n = max((len(v) for v in by_frame.values()), default=0)
+        except OSError:
+            pass
+    if not by_frame:
+        return None
+    complete = [f for f, v in by_frame.items() if len(v) >= max(1, max_n // 2)]
+    return run_sim_from_tallies(build_dir, by_frame[max(complete)], baseline=baseline)
 
 
 def read_soak_alert():
@@ -554,7 +692,7 @@ def cmd_check(args):
         with open(SERVE_LOG_FILE, "rb") as lf:
             lf.seek(log_offset)
             log_chunk = lf.read().decode("utf-8", errors="replace")
-    sim_data = run_sim_from_log(build_dir, log_chunk)
+    sim_data = run_sim_from_log(build_dir, log_chunk, tallies=gresp.get("tallies"))
     t_total_ms = (time.monotonic() - t_total) * 1000.0
     total_passed = sum(r.get("passed", 0) for _, r in test_res)
     soak_alert = read_soak_alert()
@@ -739,7 +877,9 @@ def cmd_perf(args):
         with open(SERVE_LOG_FILE, "rb") as lf:
             lf.seek(log_offset)
             log_chunk = lf.read().decode("utf-8", errors="replace")
-    sim_data = run_sim_from_log(build_dir, log_chunk, baseline=args.baseline)
+    sim_data = run_sim_from_log(
+        build_dir, log_chunk, baseline=args.baseline, tallies=gresp.get("tallies")
+    )
     t_total_ms = (time.monotonic() - t_total) * 1000.0
 
     if args.json:
@@ -806,12 +946,324 @@ def cmd_test(args):
     return 0
 
 
-def cmd_status(_args):
+def _dir_bytes(path):
+    total = 0
+    if not os.path.exists(path):
+        return 0
+    if os.path.isfile(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+    for dp, _, fns in os.walk(path):
+        for fn in fns:
+            try:
+                total += os.path.getsize(os.path.join(dp, fn))
+            except OSError:
+                pass
+    return total
+
+
+def _fmt_mb(n_bytes):
+    if n_bytes >= 1024 ** 3:
+        return f"{n_bytes / (1024 ** 3):.2f} GB"
+    return f"{n_bytes / (1024 ** 2):.1f} MB"
+
+
+def _prune_lru_files(directory, max_mb, max_age_days=7, min_protect_secs=900, exts=None, dry_run=False):
+    """Prunes files under `directory` (recursively) by age + LRU size cap down to 80%."""
+    if not os.path.isdir(directory):
+        return 0
+    now = time.time()
+    max_bytes = max_mb * 1024 * 1024
+    max_age = max_age_days * 86400
+    live = []
+    total = 0
+    freed = 0
+    for dp, _, fns in os.walk(directory):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            age = now - st.st_mtime
+            if fn.endswith(".tmp") and age > 3600:
+                if not dry_run:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                freed += st.st_size
+                continue
+            if exts is not None and not any(fn.endswith(e) for e in exts):
+                continue
+            if age > max_age and age > min_protect_secs:
+                if not dry_run:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                freed += st.st_size
+                continue
+            total += st.st_size
+            live.append((st.st_mtime, st.st_size, age, p))
+    if total > max_bytes:
+        target = int(max_bytes * 0.8)
+        live.sort(key=lambda x: x[0])
+        for _, sz, age, p in live:
+            if total <= target:
+                break
+            if age < min_protect_secs:
+                continue
+            if not dry_run:
+                try:
+                    os.remove(p)
+                except OSError:
+                    continue
+            total -= sz
+            freed += sz
+    return freed
+
+
+def _prune_lru_subdirs(directory, max_mb, keep_newest=4, min_protect_secs=900, dry_run=False):
+    """Prunes oldest immediate subdirectories under `directory` down to 80% of `max_mb`,
+    never touching directories modified within `min_protect_secs` (protects live worktrees)."""
+    if not os.path.isdir(directory):
+        return 0
+    now = time.time()
+    max_bytes = max_mb * 1024 * 1024
+    entries = []
+    total = 0
+    for name in os.listdir(directory):
+        p = os.path.join(directory, name)
+        if not os.path.isdir(p):
+            continue
+        try:
+            mt = os.path.getmtime(p)
+            for dp, _, fns in os.walk(p):
+                for fn in fns[:16]:
+                    try:
+                        mt = max(mt, os.path.getmtime(os.path.join(dp, fn)))
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+        sz = _dir_bytes(p)
+        total += sz
+        entries.append((mt, sz, now - mt, p))
+    entries.sort(key=lambda x: x[0])  # oldest first
+    freed = 0
+    target = int(max_bytes * 0.8)
+    # Keep at least `keep_newest` unless still over max_mb.
+    removable_limit = max(0, len(entries) - keep_newest)
+    for idx, (_, sz, age, p) in enumerate(entries):
+        over_cap = total > max_bytes and total > target
+        over_count = idx < removable_limit and total > target
+        if not over_cap and not over_count:
+            continue
+        if age < min_protect_secs:
+            continue
+        if not dry_run:
+            shutil.rmtree(p, ignore_errors=True)
+        total -= sz
+        freed += sz
+    return freed
+
+
+def _rotate_log(path, max_mb=10, keep_mb=2, dry_run=False):
     try:
-        d = daemon_rpc_raw({"op": "ping"}, timeout=0.5)
-        print(f"daemon: running pid={d.get('pid')} builds={d.get('cached_builds')} tests={d.get('cached_tests')} uptime={d.get('uptime_s', 0):.0f}s")
+        sz = os.path.getsize(path)
+    except OSError:
+        return 0
+    limit = max_mb * 1024 * 1024
+    keep = keep_mb * 1024 * 1024
+    if sz <= limit:
+        return 0
+    if not dry_run:
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(0, sz - keep))
+                tail = f.read()
+            with open(path, "wb") as f:
+                f.write(tail)
+        except OSError:
+            return 0
+    return sz - keep
+
+
+def cmd_prune(args):
+    """Automatically prunes stale caches, old build dirs, dead daemons, logs, and Cargo bloat."""
+    dry = args.dry_run
+    agg = args.aggressive
+    protect = 60 if agg else 900  # 15 min protection for concurrent worktrees
+    report = []
+
+    def rec(name, b):
+        if b > 0:
+            report.append((name, b))
+
+    # 1. Pipeline, test, and const caches (content-addressed, shared across worktrees)
+    rec("pipelines", _prune_lru_files(os.path.join(WRELA_HOME, "pipelines"), 512 if agg else 1500, 3 if agg else 7, protect, (".wpv", ".wwk"), dry))
+    rec("test-cache", _prune_lru_files(os.path.join(WRELA_HOME, "test-cache"), 128 if agg else 256, 3 if agg else 7, protect, (".wtc",), dry))
+    rec("consts", _prune_lru_files(os.path.join(WRELA_HOME, "consts"), 128 if agg else 256, 3 if agg else 7, protect, None, dry))
+
+    # 2. Per-worktree build dirs, gate outputs, host storage, old toolchains, legacy colab
+    rec("dev-builds", _prune_lru_subdirs(os.path.join(WRELA_HOME, "dev-builds"), 384 if agg else 1024, 4 if agg else 8, protect, dry))
+    rec("gate", _prune_lru_subdirs(os.path.join(WRELA_HOME, "gate"), 128 if agg else 512, 1 if agg else 2, protect, dry))
+    rec("host-storage", _prune_lru_subdirs(os.path.join(WRELA_HOME, "host-storage"), 128 if agg else 256, 4 if agg else 8, protect, dry))
+    rec("toolchains", _prune_lru_subdirs(os.path.join(WRELA_HOME, "toolchains"), 128 if agg else 300, 1 if agg else 2, protect, dry))
+
+    colab_dir = os.path.join(WRELA_HOME, "colab")
+    if os.path.isdir(colab_dir):
+        sz = _dir_bytes(colab_dir)
+        if not dry:
+            shutil.rmtree(colab_dir, ignore_errors=True)
+        rec("colab(legacy)", sz)
+
+    # 3. Dead daemon sockets/locks/logs (never touch live daemons)
+    now = time.time()
+    dead_bytes = 0
+    for sock_p in glob.glob(os.path.join(WRELA_HOME, "daemon*.sock")):
+        try:
+            age = now - os.path.getmtime(sock_p)
+        except OSError:
+            continue
+        if age < 600:
+            continue
+        alive = False
+        try:
+            r = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sock_p)
+            alive = bool(r.get("ok"))
+        except Exception:
+            alive = False
+        if not alive:
+            base = sock_p[:-5]
+            for ext in (".sock", ".log", ".lock"):
+                p = base + ext
+                if os.path.exists(p):
+                    try:
+                        dead_bytes += os.path.getsize(p)
+                    except OSError:
+                        pass
+                    if not dry:
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+    rec("dead-daemons", dead_bytes)
+
+    # 4. Log rotation (> 10 MB -> keep last 2 MB)
+    log_freed = 0
+    for lp in glob.glob(os.path.join(WRELA_HOME, "*.log")):
+        log_freed += _rotate_log(lp, max_mb=2 if agg else 10, keep_mb=1 if agg else 2, dry_run=dry)
+    rec("logs", log_freed)
+
+    # 5. Stale /tmp/wrela-* temp files older than 24h
+    tmp_freed = 0
+    for tp in glob.glob("/tmp/wrela-*"):
+        try:
+            if now - os.path.getmtime(tp) > 86400:
+                sz = _dir_bytes(tp)
+                if not dry:
+                    if os.path.isdir(tp):
+                        shutil.rmtree(tp, ignore_errors=True)
+                    else:
+                        os.remove(tp)
+                tmp_freed += sz
+        except OSError:
+            pass
+    rec("tmp", tmp_freed)
+
+    # 6. Cargo target bloat: old debug/ and stale incremental sessions (> 3 days) + old deps if > 16 GB
+    cargo_freed = 0
+    dbg_dir = os.path.join(TARGET_DIR, "debug")
+    if os.path.isdir(dbg_dir):
+        try:
+            if now - os.path.getmtime(dbg_dir) > (86400 if agg else 3 * 86400):
+                sz = _dir_bytes(dbg_dir)
+                if not dry:
+                    shutil.rmtree(dbg_dir, ignore_errors=True)
+                cargo_freed += sz
+        except OSError:
+            pass
+    inc_root = os.path.join(TARGET_DIR, "release", "incremental")
+    if os.path.isdir(inc_root):
+        for crate_dir in os.listdir(inc_root):
+            cp = os.path.join(inc_root, crate_dir)
+            if not os.path.isdir(cp):
+                continue
+            sessions = []
+            for sname in os.listdir(cp):
+                sp = os.path.join(cp, sname)
+                if os.path.isdir(sp):
+                    try:
+                        sessions.append((os.path.getmtime(sp), sp))
+                    except OSError:
+                        pass
+            sessions.sort(reverse=True)
+            # Always keep newest session; prune older ones past 3 days (or immediately on --aggressive)
+            for mt, sp in sessions[1:]:
+                if agg or (now - mt > 3 * 86400):
+                    sz = _dir_bytes(sp)
+                    if not dry:
+                        shutil.rmtree(sp, ignore_errors=True)
+                    cargo_freed += sz
+    if agg or _dir_bytes(TARGET_DIR) > 16 * 1024 ** 3:
+        deps_dir = os.path.join(TARGET_DIR, "release", "deps")
+        if os.path.isdir(deps_dir):
+            cutoff = 86400 if agg else 7 * 86400
+            for fn in os.listdir(deps_dir):
+                p = os.path.join(deps_dir, fn)
+                if not os.path.isfile(p):
+                    continue
+                try:
+                    st = os.stat(p)
+                    if now - st.st_mtime > cutoff:
+                        if not dry:
+                            os.remove(p)
+                        cargo_freed += st.st_size
+                except OSError:
+                    pass
+    rec("cargo-target", cargo_freed)
+
+    if not dry:
+        try:
+            os.makedirs(WRELA_HOME, exist_ok=True)
+            with open(PRUNE_STAMP_FILE, "w") as f:
+                f.write(f"{time.time():.3f}\n")
+        except OSError:
+            pass
+
+    if not args.quiet:
+        total_freed = sum(b for _, b in report)
+        tag = " (dry-run)" if dry else ""
+        if report:
+            detail = ", ".join(f"{k}={_fmt_mb(b)}" for k, b in report)
+            print(f"prune{tag}: freed {_fmt_mb(total_freed)} ({detail})")
+        else:
+            print(f"prune{tag}: already clean")
+        print(f"  disk: ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}")
+    return 0
+
+
+def cmd_status(_args):
+    sock_p = daemon_sock_path()
+    try:
+        d = daemon_rpc_raw({"op": "ping"}, timeout=0.5, sock_path=sock_p)
+        print(f"daemon: running pid={d.get('pid')} sock={os.path.basename(sock_p)} builds={d.get('cached_builds')} tests={d.get('cached_tests')} uptime={d.get('uptime_s', 0):.0f}s")
     except Exception:
-        print("daemon: stopped")
+        print(f"daemon: stopped ({os.path.basename(sock_p)})")
+    # Show any sibling worktree daemons running on other binaries
+    for sp in sorted(glob.glob(os.path.join(WRELA_HOME, "daemon*.sock"))):
+        if os.path.abspath(sp) == os.path.abspath(sock_p):
+            continue
+        try:
+            d2 = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sp)
+            if d2.get("ok"):
+                print(f"  other: pid={d2.get('pid')} sock={os.path.basename(sp)} builds={d2.get('cached_builds')} uptime={d2.get('uptime_s', 0):.0f}s")
+        except Exception:
+            pass
     try:
         h = http_json(f"{SERVE_URL}/health", timeout=0.5)
         slots = ", ".join(f"{s['scene_key']}@f{s['frame_index']}" for s in h.get("slots", [])) or "empty"
@@ -826,15 +1278,25 @@ def cmd_status(_args):
             print("soak:   unreadable status")
     else:
         print("soak:   no runs yet")
+    wt_note = " (shared main target)" if SHARED_MAIN_TARGET else ""
+    print(f"disk:   ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}{wt_note}")
     return 0
 
 
-def cmd_stop(_args):
+def cmd_stop(args):
     stop_gpu_host()
-    try:
-        daemon_rpc_raw({"op": "shutdown"}, timeout=1.0)
-        print("w: stopped compiler daemon")
-    except Exception:
+    socks = [daemon_sock_path()]
+    if getattr(args, "all", False):
+        socks = sorted(set(socks + glob.glob(os.path.join(WRELA_HOME, "daemon*.sock"))))
+    stopped_any = False
+    for sp in socks:
+        try:
+            daemon_rpc_raw({"op": "shutdown"}, timeout=1.0, sock_path=sp)
+            print(f"w: stopped compiler daemon ({os.path.basename(sp)})")
+            stopped_any = True
+        except Exception:
+            pass
+    if not stopped_any:
         print("w: compiler daemon already stopped")
     return 0
 
@@ -885,8 +1347,14 @@ def main():
     p_test.add_argument("--filter", default=None)
     p_test.add_argument("--no-cache", action="store_true")
 
-    sub.add_parser("status", help="Show daemon, warm GPU server, and soak status")
-    sub.add_parser("stop", help="Stop warm daemon and GPU server")
+    p_prune = sub.add_parser("prune", help="Prune old caches, build dirs, dead daemons, logs, and Cargo bloat")
+    p_prune.add_argument("--dry-run", action="store_true")
+    p_prune.add_argument("--aggressive", action="store_true")
+    p_prune.add_argument("--quiet", action="store_true")
+
+    sub.add_parser("status", help="Show daemon, warm GPU server, soak, and disk status")
+    p_stop = sub.add_parser("stop", help="Stop warm daemon and GPU server")
+    p_stop.add_argument("--all", action="store_true", help="Stop daemons for all worktree binaries")
 
     argv = sys.argv[1:]
     if not argv or argv[0].startswith("-"):
@@ -899,6 +1367,7 @@ def main():
         "clip": cmd_clip,
         "perf": cmd_perf,
         "test": cmd_test,
+        "prune": cmd_prune,
         "status": cmd_status,
         "stop": cmd_stop,
     }

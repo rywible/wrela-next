@@ -55,9 +55,9 @@ pub mod paced;
 #[cfg(feature = "gpu")]
 mod pipeline_report;
 mod program;
-mod shared;
 #[cfg(feature = "gpu")]
 pub mod serve;
+mod shared;
 #[cfg(feature = "gpu")]
 pub mod step;
 #[cfg(feature = "gpu")]
@@ -1244,6 +1244,11 @@ impl Host {
     /// built, by the difference. Restarts that change GPU capabilities open a new device.
     pub fn pipelines_built(&mut self) -> usize {
         self.p().executor().pipelines_built()
+    }
+
+    /// Most recent complete frame's GPU tally rows (empty when not built with `--tally`).
+    pub fn last_tallies(&mut self) -> Vec<gpu::TallyRow> {
+        self.p().executor().last_tallies().to_vec()
     }
 
     /// The screen after the last frame as linear floats, RGBA, rows top to bottom: an SDR
