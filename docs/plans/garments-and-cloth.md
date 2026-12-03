@@ -43,7 +43,7 @@ Six structural faults cause the current outfit to look like rigid rubber pipes a
 
 ## 3. Targets
 
-All frame-time targets hold on the M4 at `2560 x 1664` display size (`1280 x 832` drawn size, `SCALE = 2`), measured with `tools/colab dev --tally --sim` and verified by `tools/colab run -- ./tools/gate`.
+All frame-time targets hold on the M4 at `2560 x 1664` display size (`1280 x 832` drawn size, `SCALE = 2`), measured with `tools/w perf` (`wrela-sim` 9-GPU predictions) and verified by `tools/w check` (and background `tools/soak` sweeps).
 
 ### Correctness and physical fit
 
@@ -71,9 +71,9 @@ All frame-time targets hold on the M4 at `2560 x 1664` display size (`1280 x 832
 
 ## 4. Rules for all phases
 
-Obey `AGENTS.md` and `docs/colab.md` in every phase.
+Obey `AGENTS.md` in every phase.
 
-1. Run all builds, tests, simulations, renders, and gates on Colab with `tools/colab`. Do not run local `cargo`, `wrela`, `wrela-sim`, or local GPU builds.
+1. Run all daily builds, tests, renders, diffs, probes, and performance checks with `tools/w` (`tools/w check`, `tools/w test`, `tools/w shot`, `tools/w sheet`, `tools/w clip`, `tools/w diff`, `tools/w probe`, `tools/w perf`). Leave the warm compiler daemon and GPU server running between turns.
 2. Keep the three layers. `game/` declares outfits from patterns, landmarks, and palettes. `lib/kit/` holds tailoring shapes, cloth simulation, fabric finishes, and garment judges. `lib/engine/` holds `Store`, `Joined`, and cloth proxy drawing.
 3. Build each check before the code that must pass it.
 4. Keep one draw path. Remove `Sight::draw_fields` from clothed gameplay and turnaround views once `Store` and `Sight::draw_beside` draw the clothed human.
@@ -81,7 +81,7 @@ Obey `AGENTS.md` and `docs/colab.md` in every phase.
 6. Keep all content as fields. Do not add mesh files, texture files, or vertex asset paths.
 7. Inspect still PNGs and motion strips on every visual phase before you call the phase done.
 8. Cite every outside formula or paper in `docs/citations.md` in the same change.
-9. Put before and after numbers from the same Colab run in every commit message.
+9. Put before and after numbers from the same machine and run in every commit message.
 
 ## 5. Order of the phases
 
@@ -118,10 +118,10 @@ Purpose: measure the current outfit's faults in numbers, fix `Store` and `Joined
 
 ### Done when
 
-- `garb_judge` runs under `tools/colab test` and reports baseline numbers for the old outfit.
-- `SCENE 21` (canary) and all existing scenes show zero regression in `tools/colab judge` and `tools/colab dev --tally --sim`.
+- `garb_judge` runs under `tools/w test` and reports baseline numbers for the old outfit.
+- `SCENE 21` (canary) and all existing scenes show zero regression in `tools/w check` and `tools/w perf --diff`.
 - `SCENE 22` includes the real `human_body` inside one `LinkedJoined` body (`<= 22` parts, `<= 4` overlapping boxes per point) and renders through `Sight::draw_beside`.
-- `tools/colab run -- ./tools/gate` passes.
+- `tools/w check` passes.
 
 ## 7. Phase 2: body-relative tailoring kit and intrinsic fabric
 
@@ -150,7 +150,7 @@ Purpose: replace rigid cylindrical tubes and world-space weave noise with anatom
 - `garb_judge` passes zero pokethrough (`<= 0.2 mm`), anchor standoff, and joint continuity across all 6 stress poses with `human_body` enabled.
 - Mid-torso coat shelf, shoulder/elbow ball plugs, and corrugated pipe sleeves are gone in turnaround and stride PNGs.
 - Behind-the-shoulder renders show clear luminance separation across hood, shoulders, torso, waist, and legs, with zero weave swimming in motion.
-- `tools/colab test` and `tools/colab run -- ./tools/gate` pass.
+- `tools/w test` and `tools/w check` pass.
 
 ## 8. Phase 3: SDF-colliding woven cloth and smooth draped patches
 
@@ -179,9 +179,9 @@ Purpose: replace polar skirts, triangle soups, and manual capsules with real wov
 
 - `garb_judge` passes cloth stretch (`< 2.0%`), zero SDF penetration (`0.0 mm`), and drape liveliness (rest vertical sag and dynamic sprint wave propagation) across a 2-second sprint + sudden stop + cast test.
 - Proxy vs. direct-field reference passes the image judge within target.
-- `tools/colab dev --scene 22 --tally --sim` predicts `<= 16.6 ms` (60 fps) on M4 for the hero caster and `<= 0.25 ms` per active cloth proxy.
-- Turnaround PNGs and 60 fps behind-the-shoulder + orbit strips show supple billowing fabric with zero chopstick rods, zero lampshade bells, and zero weave swimming.
-- `tools/colab run -- ./tools/gate` passes.
+- `tools/w perf 22 21` predicts `<= 16.6 ms` (60 fps) on M4 for the hero caster and `<= 0.25 ms` per active cloth proxy.
+- Turnaround PNGs and 60 fps behind-the-shoulder + orbit clips (`tools/w sheet`, `tools/w clip`) show supple billowing fabric with zero chopstick rods, zero lampshade bells, and zero weave swimming.
+- `tools/w check` passes.
 
 ## 9. Phase 4: modular wardrobe slots and three distinct outfits
 
@@ -204,7 +204,7 @@ Purpose: prove that agents can author many distinct, high-craft MMO outfits rapi
 - Each of the three outfits is 250 lines or fewer and compiles cleanly through `Sight::draw_beside`.
 - All three pass every check in `garb_judge` across all 6 poses and sprint simulation.
 - At least one outfit exposes bare skin and articulated hands from `human_body` with zero clipping at sleeve/collar hems.
-- `tools/colab judge` and `tools/colab run -- ./tools/gate` pass with zero regressions on all existing scenes.
+- `tools/w check` passes with zero regressions on all existing scenes.
 
 ## 10. Risks
 
@@ -212,9 +212,8 @@ Purpose: prove that agents can author many distinct, high-craft MMO outfits rapi
 | --- | --- | --- |
 | Mirrored `Kind` instances (`scale_x = -1`) invert triangle/gradient handedness in `Store` passes | Wrong normals or culling on right limbs | Verify with `World::field()` parity test first; if mirror sign complicates `Store` shaders, `KINDS = 128` still fits 22 unique parts per hero without mirroring |
 | `ClothProxy` `32 x 40 x 32` grid aliases very thin (`2 mm`) cloth walls | Holes or thickened hems at close-up zoom | Store exact signed distance to the zero-thickness midsurface in the grid, then apply `abs(d) - half_thick` and exact `Pattern2D` edge trim analytically per ray step |
-| Per-frame XPBD cloth + SDF collision costs too much CPU time for 16 casters | Frame time exceeds 33.3 ms in arenas | Use LOD substep rates by camera distance (full rate near eye, coarse/rigid fallback far from eye); measure with `wrela-sim` and Colab timing |
-| `finish_fs` work exceeds `FINISH_WORK_MOST` on composite multi-material segments | Segments fall back to coarse brick colors | Keep `Fabric` and `garment_layer` branchless and compact; measure with `tools/colab cost --diff` |
-| Colab L4 pool returns HTTP 412 when other sessions are active | Broker falls back to T4 | Stop unused sessions when possible; use `--tally --sim` for hardware-independent 9-GPU (including M4) predictions |
+| Per-frame XPBD cloth + SDF collision costs too much CPU time for 16 casters | Frame time exceeds 33.3 ms in arenas | Use LOD substep rates by camera distance (full rate near eye, coarse/rigid fallback far from eye); measure with `tools/w perf` |
+| `finish_fs` work exceeds `FINISH_WORK_MOST` on composite multi-material segments | Segments fall back to coarse brick colors | Keep `Fabric` and `garment_layer` branchless and compact; measure with `tools/w perf --diff` |
 
 ## 11. Work that is not in this plan
 
