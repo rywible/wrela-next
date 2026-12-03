@@ -208,6 +208,23 @@ pub struct MemoryLimits {
     pub shared: bool,
 }
 
+/// Static machine-independent IR cost vector for one compiled pipeline (Phase 3 budgets and
+/// Phase 5 Level 1 performance modeling). All counts are bit-exact across machines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct StaticCost {
+    pub alu_f32: u32,
+    pub alu_f16: u32,
+    pub sfu: u32,
+    pub alu_int: u32,
+    pub buf_loads: u32,
+    pub buf_stores: u32,
+    pub tex2d: u32,
+    pub tex3d: u32,
+    pub atomics: u32,
+    pub peak_live_scalars: u32,
+    pub non_uniform_branches: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Pipeline {
     /// For diagnostics: the entry points' names.
@@ -253,6 +270,9 @@ pub struct Pipeline {
     /// (`file:line:column`), where the compiler knows.
     #[serde(skip_serializing_if = "none_given")]
     pub unbounded: Vec<Option<String>>,
+    /// Static IR cost vector of the flattened pipeline (omitted on hand-written manifests).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_cost: Option<StaticCost>,
 }
 
 impl Pipeline {
@@ -281,6 +301,7 @@ impl Pipeline {
             kept: 0,
             work,
             unbounded: Vec::new(),
+            static_cost: None,
         }
     }
 }
@@ -1455,6 +1476,30 @@ mod read {
             Value::String(s) => Ok(Some(s.clone())),
             v => fail(format!("{up} must be a string or null, not {}", show(v))),
         })?;
+        let static_cost = match o.get("static_cost") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let sp = format!("{place}.static_cost");
+                let so = object(v, &sp)?;
+                let u = |k: &str| match so.get(k) {
+                    None => Ok(0),
+                    Some(x) => as_u32(x, &format!("{sp}.{k}")),
+                };
+                Some(StaticCost {
+                    alu_f32: u("alu_f32")?,
+                    alu_f16: u("alu_f16")?,
+                    sfu: u("sfu")?,
+                    alu_int: u("alu_int")?,
+                    buf_loads: u("buf_loads")?,
+                    buf_stores: u("buf_stores")?,
+                    tex2d: u("tex2d")?,
+                    tex3d: u("tex3d")?,
+                    atomics: u("atomics")?,
+                    peak_live_scalars: u("peak_live_scalars")?,
+                    non_uniform_branches: u("non_uniform_branches")?,
+                })
+            }
+        };
         Ok(Pipeline {
             name,
             shader,
@@ -1470,6 +1515,7 @@ mod read {
             kept,
             work,
             unbounded,
+            static_cost,
         })
     }
 

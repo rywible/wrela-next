@@ -178,9 +178,12 @@ impl<M: Field<Substance>> Asked<M> {
     }
 
     /// Which way matter faces at `p` on its surface as a footprint `across` m wide sees it
-    /// (`Matter::facing_over`'s tetrahedron).
+    /// (`Matter::facing_over`'s tetrahedron). Exact Euclidean SDFs (`steep == 1`, no sub-pixel
+    /// displacement noise) use a tight differential (`<= 0.25 mm`) so sharp creases and sub-pixel
+    /// thin staves never blur across their medial axis.
     fn facing_over(self, p: vec3, came: vec3, across: f32) -> vec3 {
-        let h = 0.5 * max(across, 1.0e-5)
+        let h_raw = 0.5 * max(across, 1.0e-5)
+        let h = if self.m.steep <= 1.001 { min(h_raw, 0.00025) } else { h_raw }
         var g = vec3(0.0)
         for k in 0..4 {
             let e = tetra_corner(k)
@@ -513,6 +516,69 @@ fn tile_quad(tiles: [u32], inv_size: vec2, vi: VertexIndex, ii: InstanceIndex) -
     ClipPosition { position: vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0) }
 }
 
+/// Refines a sphere-traced surface hit `t` onto the exact zero-crossing `d(o + d*t) = 0` using
+/// guarded secant acceleration (converging in 1-2 steps even on grazing 6-degree planes), or onto
+/// the closest-approach minimum along the ray on a grazing pixel-cone miss.
+fn polish_hit<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3, t0: f32, fp: f32) -> (f32, f32) {
+    var t = t0
+    var dc = w.far(o + d * t)
+    for _ in 0..4 {
+        if abs(dc) <= 1.0e-4 * fp || abs(dc) > 0.6 * fp {
+            break
+        }
+        let step = dc
+        let t_try = t + step
+        if t_try <= 1.0e-6 {
+            break
+        }
+        let d_try = w.far(o + d * t_try)
+        let drop = dc - d_try
+        if dc > 0.0 && d_try > 0.0 && drop > 0.04 * step && drop < 0.9 * step {
+            let jump = min(dc * step / drop, 3.0 * fp)
+            let t_sec = t + jump
+            let d_mid = w.far(o + d * (t + 0.5 * jump))
+            let d_sec = w.far(o + d * t_sec)
+            if d_mid >= 0.0 && d_sec >= -0.02 * fp && abs(d_sec) < abs(d_try) && abs(d_sec) < abs(dc) {
+                t = t_sec
+                dc = d_sec
+                continue
+            }
+        }
+        if abs(d_try) < abs(dc) {
+            t = t_try
+            dc = d_try
+        } else {
+            let t_half = t + 0.5 * step
+            let d_half = w.far(o + d * t_half)
+            if abs(d_half) < abs(dc) {
+                t = t_half
+                dc = d_half
+            } else {
+                break
+            }
+        }
+    }
+    if dc > 0.02 * fp && dc < 0.6 * fp {
+        var step = 0.5 * dc
+        for _ in 0..3 {
+            let dp = w.far(o + d * (t + step))
+            let dm = w.far(o + d * max(t - step, 1.0e-6))
+            let ap = abs(dp)
+            let am = abs(dm)
+            let ac = abs(dc)
+            if ap < ac && ap <= am {
+                t += step
+                dc = dp
+            } else if am < ac {
+                t = max(t - step, 1.0e-6)
+                dc = dm
+            }
+            step *= 0.5
+        }
+    }
+    (t, dc)
+}
+
 /// Where each pixel's ray met matter (`Picture::place`): the way the matter faces there and how
 /// far along the ray (`w`; 0 where it met none). A ray still marching after its last round has
 /// no more steps: it is a hit where it stands.
@@ -530,8 +596,10 @@ fn surfaced<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Te
         return vec4(0.0)
     }
     let d = v.ray(pixel.position.xy)
-    let t = max(s.x, 1.0e-6)
-    vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t), t)
+    let t0 = max(s.x, 1.0e-6)
+    let fp = footprint(v) * t0
+    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
+    vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t)
 }
 
 /// As `surfaced` when marching moving fields beside stored samples (`beside_met`): writes `which = 0`
@@ -549,8 +617,10 @@ fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, 
         return Targets2 { first: vec4(0.0), second: 0 }
     }
     let d = v.ray(pixel.position.xy)
-    let t = max(s.x, 1.0e-6)
-    Targets2 { first: vec4(w.facing_over(v.at + d * t, -d, 0.25 * footprint(v) * t), t), second: 0 }
+    let t0 = max(s.x, 1.0e-6)
+    let fp = footprint(v) * t0
+    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
+    Targets2 { first: vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t), second: 0 }
 }
 
 /// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's
@@ -757,6 +827,7 @@ fn med_sun_cast<O: Surface>(occ: O, ms: MedSun, sun_way: vec3, out: mut Texels<R
 /// the field directly otherwise.
 fn lit_surface<M: Field<Substance>>(
     w: Asked<M>,
+    v: View,
     d: vec3,
     at: vec4,
     p_raw: vec3,
@@ -804,7 +875,11 @@ fn lit_surface<M: Field<Substance>>(
             }
         }
     }
-    var s = w.made_of(pm)
+    let nd = max(abs(dot(d, n)), 0.15)
+    let dp_x = (v.right - d * (dot(v.right, n) / nd)) * fp
+    let dp_y = (v.up - d * (dot(v.up, n) / nd)) * fp
+    let width = sqrt(dp_x * dp_x + dp_y * dp_y)
+    var s = w.m.made_of_surface_filtered(pm, width)
     let h_bump = if has_bump { s.bump } else { 0.0 }
     var m_tilt = vec2(0.0)
     if s.micro > 0.01 {
@@ -863,10 +938,17 @@ fn lit<M: Field<Substance>, D: Medium>(
     var s = lambert(vec3(0.0))
     if has_bump {
         if at.w > 0.0 {
-            let (s0, hb, mt) = lit_surface(w, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, true)
-            s = s0
-            h_bump = hb
-            m_tilt = mt
+            if given && !two {
+                let bm = shade_n.load(x, y)
+                s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+                h_bump = bm.x
+                m_tilt = bm.yz
+            } else {
+                let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, true)
+                s = s0
+                h_bump = hb
+                m_tilt = mt
+            }
         }
         let dpx = dpdx(p_raw)
         let dpy = dpdy(p_raw)
@@ -903,9 +985,15 @@ fn lit<M: Field<Substance>, D: Medium>(
             }
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
-        let (s0, _, mt) = lit_surface(w, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, false)
-        s = s0
-        m_tilt = mt
+        if given && !two {
+            let bm = shade_n.load(x, y)
+            s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+            m_tilt = bm.yz
+        } else {
+            let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, given, two, false)
+            s = s0
+            m_tilt = mt
+        }
     }
     let n = at.xyz
     let p = p_raw
@@ -917,7 +1005,7 @@ fn lit<M: Field<Substance>, D: Medium>(
     var e = if s.transmission > 0.01 { vec3(0.0) } else { s.given_off() }
     let sun_w = max(dot(ns, star.way), 0.0) * vis.vis()
     if sun_w > 1.0e-5 {
-        e += s.scatters(ns, star.way, to) * (star.light * sun_w)
+        e += (s.scatters(ns, star.way, to) + s.crystal_glint(p, ns, star.way, to, fp)) * (star.light * sun_w)
     }
     if s.subsurface > 0.03 {
         // Approximate sun subsurface wrap and backlit glow (0.04 m nominal optical path when
@@ -1495,6 +1583,10 @@ pub struct MarchSight {
     /// Which instance of a store each pixel's surface is (its number and 1; 0 for none: drawn
     /// another way): what its finish is worked out by (`store::Store::finished`).
     pub which: Texture<R32Uint>,
+    /// Smooth-min blended world-space displacement (`prev_wp - wp`, `w = 1` on joined seams) for
+    /// temporal upscaling of moving `Joined` bodies.
+    pub motion: Texture<Rgba16Float>,
+    has_motion: bool,
     stuff_given: bool,
     /// How many times smaller than the screen it draws (1: the screen's size), whether its rays
     /// move through their pixels at the screen's size too (`jittered`), and the upscale that makes
@@ -1573,6 +1665,8 @@ pub fn march_sight() -> MarchSight {
         stuff_c: texture(width: 1, height: 1),
         shade_n: texture(width: 1, height: 1),
         which: texture(width: 1, height: 1),
+        motion: texture(width: 1, height: 1),
+        has_motion: false,
         stuff_given: false,
         probe: buffer(64),
         stages: 7,
@@ -1655,6 +1749,7 @@ impl MarchSight {
         self.stuff_c = texture(width: width, height: height)
         self.shade_n = texture(width: width, height: height)
         self.which = texture(width: width, height: height)
+        self.motion = texture(width: width, height: height)
         self.state_a = texture(width: width, height: height)
         self.state_b = texture(width: width, height: height)
         self.sun_a = texture(width: width, height: height)
@@ -1733,6 +1828,12 @@ impl MarchSight {
     /// screen-space bump derivatives on scenes with zero bump relief.
     pub fn set_bump(mut self, has: bool) {
         self.bumped = has
+    }
+
+    /// Tells the marcher whether `self.motion` holds smooth-min blended motion vectors for `Joined`
+    /// bodies so the temporal upscale uses blended velocities on seam pixels.
+    pub fn set_motion(mut self, has: bool) {
+        self.has_motion = has
     }
 
 
@@ -2182,11 +2283,11 @@ impl MarchSight {
         }
         if self.scale > 1 {
             if do_refract {
-                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
             } else if do_reflect {
-                self.up.made(self.reflect.out, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+                self.up.made(self.reflect.out, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
             } else {
-                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
             }
             if self.up.into_a {
                 self.post.apply(look, self.up.hist_b)

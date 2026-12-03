@@ -3,7 +3,10 @@
 
 use march::baked::{PLACE_WORDS, box_turned}
 use march::store::cache::NO_KIND
-use march::survey::{EMPTY, NODE_TEXELS, Node, PLANE, SOLID, SPLIT, SUB, Survey}
+use march::survey::{
+    CAPSULE, CREASE, EMPTY, NODE_TEXELS, Node, PLANE, SAMPLES, SOLID, SPHERE, SPLIT, SUB, Survey,
+    is_analytic, oct_unpack_f32, pack_analytic,
+}
 use matter::mass::{Inertial, inertial_of}
 use matter::substance::Substance
 use std::collections::Vec
@@ -13,14 +16,15 @@ use std::quat::Quat
 
 
 /// The words of a kind's tree's file's head (`tree_words`): its words in all, its nodes, its
-/// cells, its split cells' own grids' cells and its plane nodes; then each node's
-/// `NODE_TEXELS * 4` words, the plane nodes' places, the cells' words and the split cells'.
+/// cells, its split cells' own grids' cells and its analytic nodes; then each node's
+/// `NODE_TEXELS * 4` words, the analytic nodes' packed `(what << 27) | idx` entries, the cells'
+/// words and the split cells'.
 pub(package) const TREE_HEAD: u32 = 5
 
-/// The survey's version, in a kind's file's name: a file made by another survey is not read. (2:
-/// a file's tree is in its kind's part's own frame, its low corner at 0, `tree_moved`: it is read
-/// wherever the kind is laid out.)
-pub(package) const TREE_VERSION: u32 = 2
+/// The survey's version, in a kind's file's name: a file made by another survey is not read. (5:
+/// analytic `CREASE`, `SPHERE`, and `CAPSULE` survey nodes with `aux` in texels 4.w/5.w and flush
+/// concave union creases.)
+pub(package) const TREE_VERSION: u32 = 5
 
 /// The words of a piece of a kind's file (a request holds 1 MiB at the most).
 pub(package) const TREE_CHUNK: u32 = 250000
@@ -86,8 +90,8 @@ pub(package) fn tree_words(t: Survey) -> Vec<u32> {
     var w: Vec<u32> = Vec::new()
     var planes: Vec<u32> = Vec::new()
     for j in 0..u32(t.nodes.len()) {
-        if t.nodes[j].what == PLANE {
-            planes.push(j)
+        if is_analytic(t.nodes[j].what) {
+            planes.push(pack_analytic(t.nodes[j].what, j))
         }
     }
     w.push(0)
@@ -123,20 +127,32 @@ pub(package) fn tree_moved(words: mut Vec<u32>, by: vec3) {
     let ns = words[3]
     let np = words[4]
     let cells_at = TREE_HEAD + nn * NODE_TEXELS * 4 + np
-    var empty: Vec<bool> = Vec::filled(nn, value: false)
+    var node_what: Vec<u32> = Vec::filled(nn, value: SAMPLES)
     for c in 0..(nc + ns) {
         let w = words[cells_at + c]
-        if w >> 29 == EMPTY && (w & 0x1FFFFFFF) < nn {
-            empty[w & 0x1FFFFFFF] = true
+        let tag = w >> 29
+        let idx = w & 0x1FFFFFFF
+        if tag != SPLIT && idx < nn {
+            node_what[idx] = tag
         }
     }
     for j in 0..nn {
         let o = TREE_HEAD + j * NODE_TEXELS * 4
-        let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
-        words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
+        let tag = node_what[j]
+        if tag == PLANE {
+            let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
+            words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
+        } else if tag == CREASE {
+            let n1 = oct_unpack_f32(bitcast_f32(words[o]))
+            let n2 = oct_unpack_f32(bitcast_f32(words[o + 1]))
+            words[o + 2] = bitcast_u32(bitcast_f32(words[o + 2]) - dot(n1, by))
+            words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n2, by))
+        } else if tag == SPHERE || tag == CAPSULE {
+            moved_at(mut words, o, by)
+        }
         moved_at(mut words, o + 16, by)
         moved_at(mut words, o + 20, by)
-        if empty[j] {
+        if tag == EMPTY {
             let low = vec3(bitcast_f32(words[o + 12]), bitcast_f32(words[o + 13]), bitcast_f32(words[o + 14]))
             words[o + 15] = bitcast_u32(bitcast_f32(words[o + 15]) - dot(low, by))
             moved_at(mut words, o + 4, by)
@@ -163,8 +179,8 @@ pub(package) fn node_words(nd: Node) -> [f32; 24] {
         if e { nd.outer_lo.x } else { f.albedo.x }, if e { nd.outer_lo.y } else { f.albedo.y }, if e { nd.outer_lo.z } else { f.albedo.z }, if e { nd.outer } else { f.roughness },
         if e { nd.outer_hi.x } else { fe.x }, if e { nd.outer_hi.y } else { fe.y }, if e { nd.outer_hi.z } else { fe.z }, if e { nd.middle } else { f.metallic },
         if e { nd.low.x } else { f.ior }, if e { nd.low.y } else { f.transmission }, if e { nd.low.z } else { f.subsurface }, if e { nd.low.w } else { f.coat },
-        nd.lo.x, nd.lo.y, nd.lo.z, 0.0,
-        nd.hi.x, nd.hi.y, nd.hi.z, 0.0,
+        nd.lo.x, nd.lo.y, nd.lo.z, nd.aux.x,
+        nd.hi.x, nd.hi.y, nd.hi.z, nd.aux.y,
     ]
 }
 

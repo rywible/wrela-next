@@ -1719,25 +1719,49 @@ const CPU_SPREAD_LEAST: usize = 32;
 /// trace no longer shows the calls that were inlined. The functions nothing reaches any more
 /// are removed.
 pub fn inline_cpu(m: &mut Module) -> Result<()> {
-    for i in 0..m.functions.len() {
-        let mut func = std::mem::take(&mut m.functions[i]);
-        fold_constant_branches(m, &mut func);
-        m.functions[i] = func;
-    }
+    par_functions_mut(m, |m_ref, func| {
+        fold_constant_branches(m_ref, func);
+    });
     inline_by_size(m)?;
     // Inlined, a predicate whose body folded to a constant is that constant in its caller: the
     // branch on it folds now, and with it what only that branch reached (a pipeline among it).
     // A fold can make another branch's condition known through a local it settled, in the same
     // function: each function folds until nothing does. Each fold removes a branch, so it ends.
-    for i in 0..m.functions.len() {
-        let mut func = std::mem::take(&mut m.functions[i]);
-        while fold_constant_branches(m, &mut func) {
-            tidy(m, &mut func);
+    par_functions_mut(m, |m_ref, func| {
+        while fold_constant_branches(m_ref, func) {
+            tidy(m_ref, func);
         }
-        m.functions[i] = func;
-    }
+    });
     remove_unreached(m);
     Ok(())
+}
+
+/// Runs `op(&m, &mut func)` over every function in `m.functions` in parallel while preserving
+/// exact function order. `m.functions` is temporarily moved out so `op` can read `m.types` and
+/// `m.data` safely across threads without touching sibling functions.
+fn par_functions_mut(m: &mut Module, op: impl Fn(&Module, &mut Function) + Sync) {
+    let mut funcs = std::mem::take(&mut m.functions);
+    let n = funcs.len();
+    let threads = std::thread::available_parallelism().map_or(1, |x| x.get()).min(n.max(1));
+    if threads <= 1 || n < 16 {
+        for f in &mut funcs {
+            op(m, f);
+        }
+    } else {
+        let m_ref: &Module = m;
+        let chunk = n.div_ceil(threads);
+        std::thread::scope(|s| {
+            for slice in funcs.chunks_mut(chunk) {
+                let op_ref = &op;
+                s.spawn(move || {
+                    for f in slice {
+                        op_ref(m_ref, f);
+                    }
+                });
+            }
+        });
+    }
+    m.functions = funcs;
 }
 
 /// [`inline_cpu`]'s inlining, callees first.

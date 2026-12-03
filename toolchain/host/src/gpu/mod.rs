@@ -1405,10 +1405,94 @@ impl Gpu {
     /// Takes the build `manifest` and `shaders` in place of the one whose work
     /// [`Gpu::finish_build`] finished: its pipelines, keeping each of the ones it has that are
     /// the same.
-    fn take_build(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
+    pub(crate) fn take_build(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
         self.manifest = manifest.clone();
         self.shaders = shaders.to_vec();
         self.take_pipelines(manifest, shaders)
+    }
+
+    /// Atomically swaps only changed pipelines on a live device while preserving VRAM resources.
+    /// Flushes and waits for in-flight GPU work before touching pipelines, compiles all missing
+    /// pipelines BEFORE mutating `self`, and leaves `self` completely intact if compilation fails.
+    pub(crate) fn swap_pipelines_in_place(
+        &mut self,
+        manifest: &Manifest,
+        shaders: &[Vec<u8>],
+    ) -> Result<()> {
+        self.pass = None;
+        self.label = None;
+        self.flush()?;
+        self.collect()?;
+        wait(&self.device);
+
+        let builder = self.builder();
+        let existing_keys: std::collections::HashSet<u64> = self
+            .pipeline_keys
+            .iter()
+            .zip(&self.pipelines)
+            .filter(|(_, p)| !matches!(p.kind, Kind::Pending))
+            .map(|(&k, _)| k)
+            .chain(self.spare.keys().copied())
+            .collect();
+
+        let mut new_keys = Vec::with_capacity(manifest.pipelines.len());
+        let mut missing: Vec<(&wrela_abi::manifest::Pipeline, &[u8])> = Vec::new();
+        let mut need_built = Vec::with_capacity(manifest.pipelines.len());
+        for (p, source) in manifest.pipelines.iter().zip(shaders) {
+            let key = pipeline_key(p, source);
+            new_keys.push(key);
+            if existing_keys.contains(&key) {
+                need_built.push(false);
+            } else if !self.report && p.conditional {
+                need_built.push(false);
+            } else {
+                missing.push((p, source.as_slice()));
+                need_built.push(true);
+            }
+        }
+
+        let began = std::time::Instant::now();
+        // Compile all missing pipelines BEFORE mutating any state on `self`.
+        let mut built = builder.build_many(&missing)?.into_iter();
+        self.build_ms += began.elapsed().as_secs_f64() * 1000.0;
+
+        let old_keys = std::mem::take(&mut self.pipeline_keys);
+        let mut old: HashMap<u64, Pipeline> =
+            old_keys.into_iter().zip(std::mem::take(&mut self.pipelines)).collect();
+        self.spare.retain(|_, (_, prepared)| *prepared);
+
+        let mut new_pipelines = Vec::with_capacity(manifest.pipelines.len());
+        for ((p, &key), &was_missing) in manifest.pipelines.iter().zip(&new_keys).zip(&need_built) {
+            if was_missing {
+                new_pipelines.push(built.next().expect("one built for each missing"));
+            } else {
+                let have = match (old.remove(&key), self.spare.remove(&key).map(|s| s.0)) {
+                    (Some(a), Some(b)) => {
+                        if matches!(a.kind, Kind::Pending) && !matches!(b.kind, Kind::Pending) {
+                            Some(b)
+                        } else {
+                            Some(a)
+                        }
+                    }
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                new_pipelines.push(have.unwrap_or_else(|| builder.stub(p)));
+            }
+        }
+        for (key, pipeline) in old {
+            if !matches!(pipeline.kind, Kind::Pending) {
+                self.spare.entry(key).or_insert((pipeline, false));
+            }
+        }
+        self.manifest = manifest.clone();
+        self.shaders = shaders.to_vec();
+        self.pipeline_keys = new_keys;
+        self.pipelines = new_pipelines;
+        self.bind_groups = vec![HashMap::new(); manifest.pipelines.len()];
+        self.screen_variants()?;
+        self.check_errors()
     }
 
     /// Finishes the retiring build's commands before releasing the resources they used.
@@ -1831,7 +1915,21 @@ impl Builder {
             },
         };
         let bytes = source.len();
-        eprintln!("{}  shader {bytes} B  built in {ms:.1} ms", line(&p.shader, &p.name, &report));
+        let vk_extra = if let Kind::Compute(cp) = kind {
+            let stats = self.device.compute_executable_stats(cp);
+            if stats.is_empty() {
+                String::new()
+            } else {
+                let joined: Vec<String> = stats.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!("  vk_stats[{}]", joined.join(", "))
+            }
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "{}  shader {bytes} B  built in {ms:.1} ms{vk_extra}",
+            line(&p.shader, &p.name, &report)
+        );
     }
 }
 
@@ -3726,8 +3824,17 @@ impl Gpu {
                     let work = (word(lo + 1) << 32) | word(lo);
                     let invocations = (word(lo + 3) << 32) | word(lo + 2);
                     let stream = (word(lo + 5) << 32) | word(lo + 4);
+                    let mem_bytes = (word(lo + 7) << 32) | word(lo + 6);
+                    let tex_ops = (word(lo + 9) << 32) | word(lo + 8);
+                    let atomic_ops = (word(lo + 11) << 32) | word(lo + 10);
+                    let lines_64 = (word(lo + 13) << 32) | word(lo + 12);
+                    let lines_128 = (word(lo + 15) << 32) | word(lo + 14);
+                    let tex_lines = (word(lo + 17) << 32) | word(lo + 16);
                     if work > 0 || invocations > 0 {
-                        eprintln!("tally frame {frame} {} {work} {invocations} {stream}", p.name);
+                        eprintln!(
+                            "tally frame {frame} {} {work} {invocations} {stream} {mem_bytes} {tex_ops} {atomic_ops} {lines_64} {lines_128} {tex_lines}",
+                            p.name
+                        );
                     }
                 }
                 // Each indirect draw's vertices (an indexed draw's indices) and instances.

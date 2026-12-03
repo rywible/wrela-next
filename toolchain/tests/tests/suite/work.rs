@@ -478,7 +478,7 @@ fn a_counting_build_tallies_every_pipeline_into_the_flags_buffer() {
     assert!(!counted.has_errors(), "{:?}", counted.diagnostics);
     let m = wrela_tests::built_manifest(&counted);
     assert_eq!(m.tally_words, 1 + wrela_abi::TALLY_WORDS * m.pipelines.len() as u32);
-    assert_eq!(wrela_abi::TALLY_WORDS, 6);
+    assert_eq!(wrela_abi::TALLY_WORDS, 18);
     assert!(m.pipelines.iter().all(|p| p.debug_flag.is_some()), "{:?}", m.pipelines);
     let plain = wrela_driver::build_for(&dir, &how(false));
     let m = wrela_tests::built_manifest(&plain);

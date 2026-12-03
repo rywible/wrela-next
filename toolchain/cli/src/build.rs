@@ -13,22 +13,13 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::ExitCode;
 
-pub fn run(args: &[String]) -> ExitCode {
-    let args = match crate::package_args(args, true) {
-        Ok(a) => a,
-        Err(status) => return status,
-    };
+pub(crate) fn compile_package(
+    args: &crate::PackageArgs,
+) -> Result<wrela_driver::Output, String> {
     let dir = &args.dir;
-    let out = args.out.unwrap_or_else(|| dir.join("build"));
     let mut output = if !args.lift.is_empty() {
         let kind = wrela_driver::BuildKind { debug: args.debug, testing: args.testing };
-        match wrela_driver::build_lifted(dir, &args.lift, kind, &args.set) {
-            Ok(o) => o,
-            Err(why) => {
-                eprintln!("error: {why}");
-                return ExitCode::from(2);
-            }
-        }
+        wrela_driver::build_lifted(dir, &args.lift, kind, &args.set)?
     } else if args.trusted_shaders || args.exact || args.tally || args.target.is_some() {
         let how = wrela_driver::BuildFor {
             kind: wrela_driver::BuildKind { debug: args.debug, testing: args.testing },
@@ -51,6 +42,78 @@ pub fn run(args: &[String]) -> ExitCode {
     } else {
         wrela_driver::build(dir)
     };
+    let has_err = wrela_diag::has_errors(&output.diagnostics);
+    if let Some(level) = args.optimize
+        && !has_err
+    {
+        optimized(&mut output.files, level)?;
+    }
+    Ok(output)
+}
+
+/// Validates budget (before modifying `out`), checks symlinks and ownership, removes stale build
+/// outputs, writes changed files, and records `.wrela-build` and `.wrela-delta.json`.
+pub(crate) fn write_build_dir(
+    out: &Path,
+    output: &wrela_driver::Output,
+    failed: bool,
+    budget: Option<&Path>,
+) -> Result<Vec<String>, (u8, String)> {
+    // Check cost budget BEFORE mutating or clearing the output directory so a budget failure
+    // never leaves `out` half-deleted.
+    if !failed
+        && let Some(budget_path) = budget
+    {
+        check_budget_msg(budget_path, &output.files)?;
+    }
+    if let Err(e) = symlinks_in_way(out, &output.files) {
+        return Err((2, format!("error: {e}\n")));
+    }
+    let owned = owned(out).map_err(|e| (2, format!("error: can't read `{}`: {e}\n", out.display())))?;
+    if let Err(e) = remove_stale(out, &owned, &output.files) {
+        return Err((2, format!("error: can't clear `{}`: {e}\n", out.display())));
+    }
+    if failed {
+        return Err((1, String::new()));
+    }
+    let owned_names: HashSet<&str> = owned.iter().map(String::as_str).collect();
+    if let Some((name, _)) =
+        output.files.iter().find(|(f, _)| !owned_names.contains(f.as_str()) && out.join(f).exists())
+    {
+        return Err((
+            2,
+            format!(
+                "error: `{}` is in the way: an earlier `wrela build` didn't write it, so it isn't replaced\n  = help: move it, or build into another directory with `-o`\n",
+                out.join(name).display()
+            ),
+        ));
+    }
+    let list: String = output.files.iter().map(|(f, _)| format!("{f}\n")).collect();
+    let changed = output
+        .write_to_diff(out)
+        .and_then(|changed| {
+            std::fs::write(out.join(LIST), list)?;
+            let delta = serde_json::json!({ "changed": changed });
+            let _ = std::fs::write(out.join(".wrela-delta.json"), delta.to_string());
+            Ok(changed)
+        })
+        .map_err(|e| (2, format!("error: can't write `{}`: {e}\n", out.display())))?;
+    Ok(changed)
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    let args = match crate::package_args(args, true) {
+        Ok(a) => a,
+        Err(status) => return status,
+    };
+    let out = args.out.clone().unwrap_or_else(|| args.dir.join("build"));
+    let output = match compile_package(&args) {
+        Ok(o) => o,
+        Err(why) => {
+            eprintln!("error: {why}");
+            return ExitCode::from(2);
+        }
+    };
     let failed = crate::report(&output, args.json);
     if args.report_data
         && let Some(data) = &output.data
@@ -61,49 +124,8 @@ pub fn run(args: &[String]) -> ExitCode {
         let runs = &output.consts.runs;
         print!("{}", if args.json { consts_json(runs) } else { consts_table(runs) });
     }
-    if let Some(level) = args.optimize
-        && !failed
-        && let Err(e) = optimized(&mut output.files, level)
-    {
-        eprintln!("error: {e}");
-        return ExitCode::from(2);
-    }
-    // Before anything in `out` is removed or written.
-    if let Err(e) = symlinks_in_way(&out, &output.files) {
-        eprintln!("error: {e}");
-        return ExitCode::from(2);
-    }
-    let owned = match owned(&out) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error: can't read `{}`: {e}", out.display());
-            return ExitCode::from(2);
-        }
-    };
-    // The files an earlier build wrote and this one doesn't (all of them, if it failed) would
-    // be served with this build's: they go.
-    if let Err(e) = remove_stale(&out, &owned, &output.files) {
-        eprintln!("error: can't clear `{}`: {e}", out.display());
-        return ExitCode::from(2);
-    }
-    if failed {
-        return ExitCode::from(1);
-    }
-    let owned_names: HashSet<&str> = owned.iter().map(String::as_str).collect();
-    if let Some((name, _)) =
-        output.files.iter().find(|(f, _)| !owned_names.contains(f.as_str()) && out.join(f).exists())
-    {
-        eprintln!(
-            "error: `{}` is in the way: an earlier `wrela build` didn't write it, so it isn't replaced",
-            out.join(name).display()
-        );
-        eprintln!("  = help: move it, or build into another directory with `-o`");
-        return ExitCode::from(2);
-    }
-    let list: String = output.files.iter().map(|(f, _)| format!("{f}\n")).collect();
-    let written = output.write_to(&out).and_then(|()| std::fs::write(out.join(LIST), list));
-    match written {
-        Ok(()) => {
+    match write_build_dir(&out, &output, failed, args.budget.as_deref()) {
+        Ok(changed) => {
             if !args.json {
                 let c = output.consts;
                 let consts = if c.computed + c.cached == 0 {
@@ -111,16 +133,193 @@ pub fn run(args: &[String]) -> ExitCode {
                 } else {
                     format!("; constants: {} computed, {} from the cache", c.computed, c.cached)
                 };
-                eprintln!("built {} ({} files{consts})", out.display(), output.files.len());
+                eprintln!(
+                    "built {} ({} files, {} changed{consts})",
+                    out.display(),
+                    output.files.len(),
+                    changed.len()
+                );
                 eprintln!("  took: {}", output.times.line());
             }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("error: can't write `{}`: {e}", out.display());
-            ExitCode::from(2)
+        Err((code, msg)) => {
+            if !msg.is_empty() {
+                eprint!("{msg}");
+            }
+            ExitCode::from(code)
         }
     }
+}
+
+const KNOWN_BUDGET_FIELDS: &[&str] = &[
+    "kept",
+    "work",
+    "alu_f32",
+    "alu_f16",
+    "sfu",
+    "alu_int",
+    "buf_loads",
+    "buf_stores",
+    "tex2d",
+    "tex3d",
+    "atomics",
+    "peak_live_scalars",
+    "non_uniform_branches",
+];
+
+fn validate_budget_rule(
+    path: &Path,
+    scope: &str,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), (u8, String)> {
+    for (k, v) in obj {
+        if !KNOWN_BUDGET_FIELDS.contains(&k.as_str()) {
+            return Err((
+                2,
+                format!(
+                    "error: unknown budget key `{k}` in `{scope}` of `{}`\n",
+                    path.display()
+                ),
+            ));
+        }
+        if v.as_u64().is_none() {
+            return Err((
+                2,
+                format!(
+                    "error: budget key `{k}` in `{scope}` of `{}` must be a non-negative integer\n",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks compiled pipelines in `manifest.json` against an optional static cost budget file.
+pub(crate) fn check_budget_msg(
+    path: &Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), (u8, String)> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| (2, format!("error: can't read budget `{}`: {e}\n", path.display())))?;
+    let budget: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| (2, format!("error: invalid budget JSON `{}`: {e}\n", path.display())))?;
+    let Some(root) = budget.as_object() else {
+        return Err((2, format!("error: budget `{}` must be a JSON object\n", path.display())));
+    };
+    for k in root.keys() {
+        if !matches!(k.as_str(), "default" | "pipelines" | "note" | "comment") {
+            return Err((
+                2,
+                format!("error: unknown top-level key `{k}` in budget `{}`\n", path.display()),
+            ));
+        }
+    }
+    let default_lim = match root.get("default") {
+        None => None,
+        Some(v) => {
+            let obj = v.as_object().ok_or_else(|| {
+                (2, format!("error: `default` in budget `{}` must be an object\n", path.display()))
+            })?;
+            validate_budget_rule(path, "default", obj)?;
+            Some(obj)
+        }
+    };
+    let per_pipe = match root.get("pipelines") {
+        None => None,
+        Some(v) => {
+            let obj = v.as_object().ok_or_else(|| {
+                (
+                    2,
+                    format!(
+                        "error: `pipelines` in budget `{}` must be an object\n",
+                        path.display()
+                    ),
+                )
+            })?;
+            for (pname, pv) in obj {
+                let pobj = pv.as_object().ok_or_else(|| {
+                    (
+                        2,
+                        format!(
+                            "error: `pipelines.{pname}` in budget `{}` must be an object\n",
+                            path.display()
+                        ),
+                    )
+                })?;
+                validate_budget_rule(path, &format!("pipelines.{pname}"), pobj)?;
+            }
+            Some(obj)
+        }
+    };
+    let Some((_, manifest_bytes)) = files.iter().find(|(n, _)| n == "manifest.json") else {
+        return Err((2, "error: budget check requires `manifest.json` in build output\n".into()));
+    };
+    let manifest_str = std::str::from_utf8(manifest_bytes)
+        .map_err(|e| (2, format!("error: manifest UTF-8 error: {e}\n")))?;
+    let manifest = wrela_abi::manifest::Manifest::parse(manifest_str)
+        .map_err(|e| (2, format!("error: manifest parse failed during budget check: {e}\n")))?;
+
+    let mut violations: Vec<String> = Vec::new();
+    for p in &manifest.pipelines {
+        let pipe_lim = per_pipe.and_then(|m| m.get(&p.name)).and_then(|v| v.as_object());
+        let lim = |field: &str| -> Option<u64> {
+            pipe_lim
+                .and_then(|m| m.get(field))
+                .and_then(|v| v.as_u64())
+                .or_else(|| default_lim.and_then(|m| m.get(field)).and_then(|v| v.as_u64()))
+        };
+        if let Some(max_kept) = lim("kept")
+            && u64::from(p.kept) > max_kept
+        {
+            violations.push(format!("{}: kept {} B > budget {} B", p.name, p.kept, max_kept));
+        }
+        if let Some(max_work) = lim("work") {
+            if p.work.iter().any(Option::is_none) {
+                violations.push(format!("{}: unbounded work > budget {max_work}", p.name));
+            } else {
+                let w = p.work.iter().flatten().copied().max().unwrap_or(0);
+                if w > max_work {
+                    violations.push(format!("{}: work {} > budget {}", p.name, w, max_work));
+                }
+            }
+        }
+        if let Some(sc) = p.static_cost {
+            let checks: [(&str, u32); 11] = [
+                ("alu_f32", sc.alu_f32),
+                ("alu_f16", sc.alu_f16),
+                ("sfu", sc.sfu),
+                ("alu_int", sc.alu_int),
+                ("buf_loads", sc.buf_loads),
+                ("buf_stores", sc.buf_stores),
+                ("tex2d", sc.tex2d),
+                ("tex3d", sc.tex3d),
+                ("atomics", sc.atomics),
+                ("peak_live_scalars", sc.peak_live_scalars),
+                ("non_uniform_branches", sc.non_uniform_branches),
+            ];
+            for (name, actual) in checks {
+                if let Some(max_val) = lim(name)
+                    && u64::from(actual) > max_val
+                {
+                    violations.push(format!("{}: {name} {actual} > budget {max_val}", p.name));
+                }
+            }
+        }
+    }
+    if !violations.is_empty() {
+        let mut msg = format!(
+            "error: {} static cost budget violation(s) against {}:\n",
+            violations.len(),
+            path.display()
+        );
+        for v in &violations {
+            msg.push_str(&format!("  - {v}\n"));
+        }
+        return Err((1, msg));
+    }
+    Ok(())
 }
 
 /// `--report consts`' table: each computed constant, its value's bytes, the fuel computing it

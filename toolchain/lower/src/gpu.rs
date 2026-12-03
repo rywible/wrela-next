@@ -93,6 +93,7 @@ pub struct PreEmittedShader {
 pub struct CachedPipeline {
     pub uniform: Option<UniformOut>,
     pub bindings: Vec<ResourceBinding>,
+    pub debug_flag: Option<u32>,
     pub work: Vec<Option<u64>>,
     pub unbounded: Vec<Option<Span>>,
     pub weight: u64,
@@ -102,6 +103,7 @@ pub struct CachedPipeline {
     pub hoisted: Vec<ir::hoist::Hoisted>,
     pub hoisted_types: Option<ir::Types>,
     pub uncounted_most: Option<u64>,
+    pub static_cost: Option<wrela_abi::manifest::StaticCost>,
     pub shader: PreEmittedShader,
 }
 
@@ -115,6 +117,10 @@ pub struct PipelineCacheKeyInput<'a> {
     pub target: wrela_abi::Target,
     pub exact: bool,
     pub hoist: bool,
+    pub tally: bool,
+    /// Present for pipelines whose emitted shader depends on the pipeline's 1-based code (fuel
+    /// debug flag or `--tally`).
+    pub code: Option<u32>,
 }
 
 /// Persistent cache of optimized GPU pipelines and their emitted shaders, provided by the driver.
@@ -147,6 +153,11 @@ pub trait PipelineCache: Sync {
     }
     /// Stores a computed `std::derive::work` / `strict_work` count under `key`.
     fn put_work(&self, _key: &str, _work: u32) {}
+    /// Inlines and optimizes the CPU IR module, optionally serving from an in-memory daemon cache
+    /// keyed by the module's bit-exact fingerprint.
+    fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<()> {
+        ir::opt::inline_cpu(module)
+    }
 }
 
 /// A lowered pipeline: its module and what the manifest says about it.
@@ -196,6 +207,8 @@ pub struct PipelineOut {
     /// The values its same work moved onto the CPU (`ir::hoist`, §18.13): its uniform block's
     /// last fields, which the CPU computes where it records each command.
     pub hoisted: Vec<ir::hoist::Hoisted>,
+    /// Static machine-independent IR cost vector of the flattened pipeline (before instrumentation).
+    pub static_cost: Option<wrela_abi::manifest::StaticCost>,
     /// Already-emitted shader and manifest metadata when served from or populated into the
     /// persistent pipeline cache.
     pub pre_emitted: Option<PreEmittedShader>,
@@ -2762,7 +2775,9 @@ pub(crate) struct PipelineState {
     pub heavy: Vec<ir::rates::HeavyCall>,
     pub diags: Vec<Diagnostic>,
     pub uncounted: Vec<(Span, String, u64)>,
+    pub static_cost: Option<wrela_abi::manifest::StaticCost>,
     pub cache_key: Option<String>,
+    pub cache_key_coded: Option<String>,
 }
 
 /// Restores a pipeline from a persistent cache hit, bypassing all GPU optimization and shader
@@ -2792,7 +2807,7 @@ pub(crate) fn from_cached(
         bindings: cached.bindings,
         key: st.key,
         sites: st.sites,
-        debug_flag: None,
+        debug_flag: cached.debug_flag,
         targets: st.targets,
         instances,
         work: cached.work,
@@ -2805,6 +2820,7 @@ pub(crate) fn from_cached(
         standin: None,
         stands_in: false,
         hoisted: cached.hoisted,
+        static_cost: cached.static_cost,
         pre_emitted: Some(cached.shader),
     };
     (out, uncounted)
@@ -2812,7 +2828,7 @@ pub(crate) fn from_cached(
 
 /// Whether `st` is eligible to read from or populate the persistent pipeline cache.
 pub(crate) fn cache_eligible(st: &PipelineState) -> bool {
-    st.emit && !st.debug && !st.tally && !st.few && st.hoist
+    st.emit && !st.debug && !st.few
 }
 
 /// Prepares one pipeline on the frontend thread: lowers its entry points and reachable MIR to IR
@@ -2871,7 +2887,9 @@ pub(crate) fn prepare_pipeline(
         heavy: Vec::new(),
         diags: Vec::new(),
         uncounted: Vec::new(),
+        static_cost: None,
         cache_key: None,
+        cache_key_coded: None,
     })
 }
 
@@ -3018,6 +3036,25 @@ pub(crate) fn pipeline_stage5_finish(
             };
             st.copies = ir::opt::read_only_copies(&st.mb.m, ir::opt::MOST_COPIED_BYTES);
             st.costly = ir::rates::costly_loops(&st.mb.m, &st.quiet, &st.heavy);
+            st.static_cost = Some(ir::work::static_cost(&st.mb.m));
+            for nan in ir::ranges::find_definite_nans(&st.mb.m) {
+                let at = nan
+                    .at
+                    .or_else(|| st.sites.first().copied())
+                    .unwrap_or_else(|| Span { file: wrela_diag::FileId(0), start: 0, end: 0 });
+                let d = Diagnostic::new(
+                    codes::E0715,
+                    at,
+                    format!(
+                        "`{}` definitely produces NaN or divides by zero: {}",
+                        st.name, nan.detail
+                    ),
+                )
+                .with_help(
+                    "guard the operand with `max`, `clamp`, or a branch before the operation",
+                );
+                st.diags.push(d);
+            }
         }
         if std::env::var("WRELA_DUMP_IR").as_deref() == Ok("gpu") {
             eprintln!("// {}\n{}", st.label, ir::print::print(&st.mb.m));
@@ -3068,6 +3105,7 @@ pub(crate) fn pipeline_stage5_finish(
         standin: None,
         stands_in: false,
         hoisted: st.hoisted,
+        static_cost: st.static_cost,
         pre_emitted: None,
     };
     if st.emit {
@@ -3079,9 +3117,13 @@ pub(crate) fn pipeline_stage5_finish(
     if st.tally && st.emit {
         tally_in(st.target, &mut st.diags, &mut out, st.code);
     }
-    if let (Some(cache), Some(key)) = (cache, st.cache_key.as_deref())
+    let store_key = if out.debug_flag.is_some() || st.tally {
+        st.cache_key_coded.as_deref()
+    } else {
+        st.cache_key.as_deref()
+    };
+    if let (Some(cache), Some(key)) = (cache, store_key)
         && st.diags.is_empty()
-        && out.debug_flag.is_none()
     {
         let uncounted_most = st.uncounted.first().map(|x| x.2);
         match cache.emit_and_put(key, &out, uncounted_most) {

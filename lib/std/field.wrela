@@ -75,6 +75,18 @@ pub trait Surface: Copy + GpuData {
         clamp(self.distance_within(p, lim), -1.0, 1.0) * inv_steep
     }
 
+    /// Safe 1-Lipschitz distance using pruned mask `live`, valid Lipschitz clamp `scope`, and
+    /// compile-time LOD `voxel_floor`, preserving each `Held`/`HeldAll` subtree's local `inv_steep`.
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        let lim = min(scope, most / max(inv_steep, 1.0e-30))
+        let d = if voxel_floor <= 0.0 {
+            self.distance_within(p, lim)
+        } else {
+            self.masked_at(p, live, first, voxel_floor)
+        }
+        clamp(d, -scope, scope) * inv_steep
+    }
+
     /// Safe step length from `p` along unit ray direction `d`, up to `most`: at most the true
     /// distance to any surface intersection along `d` (negative inside matter), accounting for
     /// marcher over-relaxation `over` (>= 1.0). Defaults to `safe_distance`; directional surfaces
@@ -281,6 +293,9 @@ pub trait Surface: Copy + GpuData {
     /// is, `distance_live` gives the distance as `distance` does, bit for bit. Every other part
     /// is live. Found from the ranges of each union's operands over the box, derived.
     fn live(self, over: Box3) -> Live {
+        if self.parts() <= 1 {
+            return ALL_LIVE
+        }
         self.pruned(over, |q: vec3| q, 1.0, ALL_LIVE, 0).live
     }
 
@@ -292,10 +307,27 @@ pub trait Surface: Copy + GpuData {
         self.masked(p, live, 0)
     }
 
+    /// Its distance at `p` omitting procedural noise octaves whose half-wavelength is strictly
+    /// finer than `voxel_floor` (m, compile-time constant per LOD tier), with all parts live.
+    fn distance_at(self, p: vec3, voxel_floor: f32) -> f32 {
+        self.masked_at(p, ALL_LIVE, 0, voxel_floor)
+    }
+
+    /// Its distance at `p` using pruned mask `live` while omitting procedural noise octaves whose
+    /// half-wavelength is strictly finer than `voxel_floor` (m, compile-time constant per LOD tier).
+    fn distance_live_at(self, p: vec3, live: Live, voxel_floor: f32) -> f32 {
+        self.masked_at(p, live, 0, voxel_floor)
+    }
+
     /// `distance_live` of a surface whose first part is numbered `first` in the whole
     /// surface's numbering: what the combinators implement. The default asks all of it.
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.distance(p)
+    }
+
+    /// Scale-aware `masked` omitting noise octaves finer than `voxel_floor` (m).
+    fn masked_at(self, p: vec3, live: Live, first: u32, _voxel_floor: f32) -> f32 {
+        self.masked(p, live, first)
     }
 
     /// `live`'s work, for a surface whose first part is numbered `first`, asked at `at(q)` for
@@ -389,6 +421,98 @@ pub trait Surface: Copy + GpuData {
     fn edit_base_hash(self) -> Option<u64> {
         None
     }
+
+    /// Structural analytic surface candidate over `over` within tolerance `tol` (m), proved by
+    /// `march::survey`: `ANALYTIC_SPHERE`, `ANALYTIC_CAPSULE`, `ANALYTIC_CREASE`, or `ANALYTIC_NONE`.
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        no_analytic()
+    }
+}
+
+/// Structural analytic surface tags returned by `Surface::analytic_in`.
+pub const ANALYTIC_NONE: u32 = 0
+pub const ANALYTIC_CREASE: u32 = 1
+pub const ANALYTIC_SPHERE: u32 = 2
+pub const ANALYTIC_CAPSULE: u32 = 3
+
+/// Structural analytic surface candidate over a box:
+/// - `ANALYTIC_SPHERE`: centre `a`, radius `r`.
+/// - `ANALYTIC_CAPSULE`: segment endpoints `a`..`b`, radius `r` (`r_top == r_bottom`).
+/// - `ANALYTIC_CREASE`: unit normals `a`, `b`, offsets `c1`, `c2` (`dot(n, p) + c`), sign `r`
+///   (`+1.0` for convex `max` / cuboid edge, `-1.0` for concave `min`).
+pub struct AnalyticHint: Copy {
+    pub kind: u32,
+    pub a: vec3,
+    pub b: vec3,
+    pub r: f32,
+    pub c1: f32,
+    pub c2: f32,
+}
+
+pub fn no_analytic() -> AnalyticHint {
+    AnalyticHint { kind: ANALYTIC_NONE, a: vec3(0.0), b: vec3(0.0), r: 0.0, c1: 0.0, c2: 0.0 }
+}
+
+/// If `s` is proven to be a single unit-gradient plane over `over` within `tol`, returns
+/// `Some(vec4(n, c))` with `d(p) = dot(n, p) + c`.
+fn plane_in_box<S: Surface>(s: S, over: Box3, tol: f32) -> Option<vec4> {
+    let a = s.slope_affine(over, ALL_LIVE)
+    if !a.valid() {
+        return None
+    }
+    let half = max(0.5 * (over.hi - over.lo), vec3(1.0e-9))
+    let g = a.l / half
+    let gl = length(g)
+    if !(gl > 0.95 && gl < 1.05) || a.e / gl > tol {
+        return None
+    }
+    let mid = 0.5 * (over.lo + over.hi)
+    Some(vec4(g / gl, (a.c - dot(g, mid)) / gl))
+}
+
+/// If a plane `(n, c)` sits flush against one face of a convex `ANALYTIC_CREASE` (`n_face == -n`
+/// and `c_face == -c`), the exterior union `min(plane, convex_crease)` is exact with the concave
+/// crease formed by `(n, c)` and the other face of the convex crease (e.g. a wall resting flush on
+/// a floor).
+fn flush_concave_crease(p: vec4, h: AnalyticHint, tol: f32) -> AnalyticHint {
+    if h.kind != ANALYTIC_CREASE || h.r <= 0.0 {
+        return no_analytic()
+    }
+    if dot(p.xyz, h.a) < -0.999 && abs(p.w + h.c1) <= max(tol, 1.0e-5) && abs(dot(p.xyz, h.b)) <= 0.999 {
+        return AnalyticHint { kind: ANALYTIC_CREASE, a: p.xyz, b: h.b, r: -1.0, c1: p.w, c2: h.c2 }
+    }
+    if dot(p.xyz, h.b) < -0.999 && abs(p.w + h.c2) <= max(tol, 1.0e-5) && abs(dot(p.xyz, h.a)) <= 0.999 {
+        return AnalyticHint { kind: ANALYTIC_CREASE, a: p.xyz, b: h.a, r: -1.0, c1: p.w, c2: h.c1 }
+    }
+    no_analytic()
+}
+
+/// Builds a two-plane `ANALYTIC_CREASE` hint (`op = +1.0` convex, `-1.0` concave) if both `a` and
+/// `b` are non-parallel planes over `over` within `tol`, or for a union (`op < 0.0`) when a plane
+/// sits flush against one face of a convex crease.
+fn crease_of_pair<A: Surface, B: Surface>(a: A, b: B, over: Box3, tol: f32, op: f32) -> AnalyticHint {
+    let pa = plane_in_box(a, over, tol)
+    let pb = plane_in_box(b, over, tol)
+    match (pa, pb) {
+        (Some(p1), Some(p2)) => {
+            if abs(dot(p1.xyz, p2.xyz)) > 0.999 {
+                return no_analytic()
+            }
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: p1.xyz, b: p2.xyz, r: op, c1: p1.w, c2: p2.w }
+        },
+        (Some(p1), None) => {
+            if op < 0.0 {
+                return flush_concave_crease(p1, b.analytic_in(over, tol), tol)
+            }
+        },
+        (None, Some(p2)) => {
+            if op < 0.0 {
+                return flush_concave_crease(p2, a.analytic_in(over, tol), tol)
+            }
+        },
+        (None, None) => {},
+    }
+    no_analytic()
 }
 
 /// A smooth map that moves a surface's points and has an exact inverse (`Deformed`): a ripple,
@@ -473,6 +597,10 @@ impl<S: Surface + StateHash, D: Deform> Surface for Deformed<S, D> {
 impl<C, S: Field<C> + StateHash, D: Deform> Field<C> for Deformed<S, D> {
     fn channels(self, p: vec3) -> C {
         self.inner.channels(self.by.inverse(p))
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(self.by.inverse(p), width)
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -1733,6 +1861,12 @@ pub trait Noise: Copy + GpuData {
     /// The noise's value at `p`.
     fn value(self, p: vec3) -> f32
 
+    /// Its value at `p` skipping octaves whose half-wavelength is strictly finer than
+    /// `voxel_floor` (m, compile-time constant per LOD tier so `const_fold` strips dead octaves).
+    fn value_at_scale(self, p: vec3, _voxel_floor: f32) -> f32 {
+        self.value(p)
+    }
+
     /// Every value it takes.
     fn range(self) -> Interval
 
@@ -1797,6 +1931,10 @@ impl Surface for Sphere {
     /// Exact: its gradient is a unit vector.
     fn lipschitz(self, near: f32) -> f32 {
         1.0
+    }
+
+    fn analytic_in(self, _over: Box3, _tol: f32) -> AnalyticHint {
+        AnalyticHint { kind: ANALYTIC_SPHERE, a: vec3(0.0), b: vec3(0.0), r: self.radius, c1: 0.0, c2: 0.0 }
     }
 
 }
@@ -2140,6 +2278,18 @@ impl Surface for RoundCone {
         1.0
     }
 
+    fn analytic_in(self, _over: Box3, _tol: f32) -> AnalyticHint {
+        let rr = self.r1 - self.r2
+        if self.l <= abs(rr) {
+            let c = if rr >= 0.0 { self.a } else { self.b }
+            return AnalyticHint { kind: ANALYTIC_SPHERE, a: c, b: vec3(0.0), r: max(self.r1, self.r2), c1: 0.0, c2: 0.0 }
+        }
+        if abs(rr) <= 1.0e-6 {
+            return AnalyticHint { kind: ANALYTIC_CAPSULE, a: self.a, b: self.b, r: 0.5 * (self.r1 + self.r2), c1: 0.0, c2: 0.0 }
+        }
+        no_analytic()
+    }
+
 }
 
 /// A box centred at the origin, with half-extents `half`. Exact.
@@ -2174,6 +2324,31 @@ impl Surface for Cuboid {
     /// Exact.
     fn lipschitz(self, near: f32) -> f32 {
         1.0
+    }
+
+    /// Any edge box where one axis is strictly inactive (`q_hi < 0` and strictly below the other
+    /// two axes' minimum) and the other two axes have definite sign is an exact orthogonal convex
+    /// two-plane crease.
+    fn analytic_in(self, over: Box3, _tol: f32) -> AnalyticHint {
+        let qlo = vec3(
+            (if over.lo.x <= 0.0 && over.hi.x >= 0.0 { 0.0 } else { min(abs(over.lo.x), abs(over.hi.x)) }) - self.half.x,
+            (if over.lo.y <= 0.0 && over.hi.y >= 0.0 { 0.0 } else { min(abs(over.lo.y), abs(over.hi.y)) }) - self.half.y,
+            (if over.lo.z <= 0.0 && over.hi.z >= 0.0 { 0.0 } else { min(abs(over.lo.z), abs(over.hi.z)) }) - self.half.z,
+        )
+        let qhi = max(abs(over.lo), abs(over.hi)) - self.half
+        let sx = if over.lo.x >= 0.0 { 1.0 } else if over.hi.x <= 0.0 { -1.0 } else { 0.0 }
+        let sy = if over.lo.y >= 0.0 { 1.0 } else if over.hi.y <= 0.0 { -1.0 } else { 0.0 }
+        let sz = if over.lo.z >= 0.0 { 1.0 } else if over.hi.z <= 0.0 { -1.0 } else { 0.0 }
+        if qhi.z < 0.0 && qhi.z < max(qlo.x, qlo.y) && sx != 0.0 && sy != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(sx, 0.0, 0.0), b: vec3(0.0, sy, 0.0), r: 1.0, c1: -self.half.x, c2: -self.half.y }
+        }
+        if qhi.y < 0.0 && qhi.y < max(qlo.x, qlo.z) && sx != 0.0 && sz != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(sx, 0.0, 0.0), b: vec3(0.0, 0.0, sz), r: 1.0, c1: -self.half.x, c2: -self.half.z }
+        }
+        if qhi.x < 0.0 && qhi.x < max(qlo.y, qlo.z) && sy != 0.0 && sz != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(0.0, sy, 0.0), b: vec3(0.0, 0.0, sz), r: 1.0, c1: -self.half.y, c2: -self.half.z }
+        }
+        no_analytic()
     }
 
 }
@@ -2348,6 +2523,31 @@ pub fn pair_masked<A: Surface, B: Surface, J: Copy + fn(f32, f32) -> f32>(
     }
 }
 
+pub fn pair_masked_at<A: Surface, B: Surface, J: Copy + fn(f32, f32) -> f32>(
+    a: A,
+    b: B,
+    p: vec3,
+    live: Live,
+    first: u32,
+    voxel_floor: f32,
+    join: J,
+) -> f32 {
+    let n = a.parts()
+    let la = live.any(first, n)
+    let lb = live.any(first + n, b.parts())
+    let da = if la { a.masked_at(p, live, first, voxel_floor) } else { 0.0 }
+    let db = if lb { b.masked_at(p, live, first + n, voxel_floor) } else { 0.0 }
+    if la && lb {
+        join(da, db)
+    } else if la {
+        da
+    } else if lb {
+        db
+    } else {
+        EMPTY
+    }
+}
+
 /// `pruned` of `a` and `b` joined by `smin` of width `k` (`min` for 0): each operand's, then
 /// `joined`'s.
 pub fn pair_pruned<A: Surface, B: Surface, F: Copy + fn(vec3) -> vec3>(
@@ -2452,6 +2652,51 @@ fn array_masked<S: Surface, const N: u32, J: Copy + fn(f32, f32) -> f32>(
     if has { d } else { EMPTY }
 }
 
+fn array_masked_at<S: Surface, const N: u32, J: Copy + fn(f32, f32) -> f32>(
+    parts: [S; N],
+    p: vec3,
+    live: Live,
+    first: u32,
+    voxel_floor: f32,
+    join: J,
+) -> f32 {
+    var has = false
+    var d = 0.0
+    if leaves_in_a_word(parts, first) {
+        var bits = leaf_bits(live, first, N)
+        for _ in 0..N {
+            if bits == 0 {
+                break
+            }
+            let i = bits.trailing_zeros()
+            let v = parts[i].masked_at(p, live, first + i, voxel_floor)
+            if has {
+                d = join(d, v)
+            } else {
+                d = v
+                has = true
+            }
+            bits = bits & (bits - 1)
+        }
+        return if has { d } else { EMPTY }
+    }
+    var f = first
+    for i in 0..N {
+        let n = parts[i].parts()
+        if live.any(f, n) {
+            let v = parts[i].masked_at(p, live, f, voxel_floor)
+            if has {
+                d = join(d, v)
+            } else {
+                d = v
+                has = true
+            }
+        }
+        f += n
+    }
+    if has { d } else { EMPTY }
+}
+
 /// Two surfaces joined: `a.union(b)`.
 pub struct Union<A, B>: Copy + GpuData + Eq + StateHash {
     pub a: A,
@@ -2502,6 +2747,23 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
         min(a, b)
     }
 
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        let n = self.a.parts()
+        let la = live.any(first, n)
+        let lb = live.any(first + n, self.b.parts())
+        if la && lb {
+            let a = self.a.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+            let b = self.b.safe_masked_at(p, live, first + n, min(most, a), inv_steep, scope, voxel_floor)
+            min(a, b)
+        } else if la {
+            self.a.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+        } else if lb {
+            self.b.safe_masked_at(p, live, first + n, most, inv_steep, scope, voxel_floor)
+        } else {
+            EMPTY
+        }
+    }
+
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
         let a = self.a.ray_step(p, d, most, inv_steep, over)
         let b = self.b.ray_step(p, d, min(most, a), inv_steep, over)
@@ -2512,6 +2774,10 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
     /// the other and `EMPTY` is the other.
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         pair_masked(self.a, self.b, p, live, first, |x: f32, y: f32| min(x, y))
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        pair_masked_at(self.a, self.b, p, live, first, voxel_floor, |x: f32, y: f32| min(x, y))
     }
 
     /// An operand never below the other over the box changes nothing there.
@@ -2561,6 +2827,18 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
     /// The smaller distance's: where it's within `near`, so is the part's.
     fn lipschitz(self, near: f32) -> f32 {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.hi <= ib.lo {
+            return self.a.analytic_in(over, tol)
+        }
+        if ib.hi <= ia.lo {
+            return self.b.analytic_in(over, tol)
+        }
+        crease_of_pair(self.a, self.b, over, tol, -1.0)
     }
 
 }
@@ -2618,6 +2896,11 @@ impl<A: Surface, B: Surface> Surface for SmoothUnion<A, B> {
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         let k = self.k
         pair_masked(self.a, self.b, p, live, first, |x: f32, y: f32| smin(x, y, k))
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        let k = self.k
+        pair_masked_at(self.a, self.b, p, live, first, voxel_floor, |x: f32, y: f32| smin(x, y, k))
     }
 
     /// An operand at least `k` above the other everywhere in the box changes nothing there:
@@ -2730,6 +3013,10 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
         both(own_near(self, b, x), v)
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        array_analytic(self.parts, over, tol)
+    }
+
     /// The nearest part's distance; with no parts, nowhere near (`EMPTY`).
     fn distance(self, p: vec3) -> f32 {
         if N == 0 {
@@ -2759,6 +3046,31 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
         best
     }
 
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        var best = EMPTY
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(live, first, N)
+            for _ in 0..N {
+                if bits == 0 {
+                    break
+                }
+                let i = bits.trailing_zeros()
+                best = min(best, self.parts[i].safe_masked_at(p, live, first + i, min(most, best), inv_steep, scope, voxel_floor))
+                bits = bits & (bits - 1)
+            }
+            return best
+        }
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                best = min(best, self.parts[i].safe_masked_at(p, live, f, min(most, best), inv_steep, scope, voxel_floor))
+            }
+            f += n
+        }
+        best
+    }
+
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
         var best = EMPTY
         for i in 0..N {
@@ -2770,6 +3082,10 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
     /// The same `min`s, over the parts with a live part (`array_masked`).
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         array_masked(self.parts, p, live, first, |x: f32, y: f32| min(x, y))
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        array_masked_at(self.parts, p, live, first, voxel_floor, |x: f32, y: f32| min(x, y))
     }
 
     /// A part that is nowhere in the box below the part whose range tops out lowest changes
@@ -2986,6 +3302,11 @@ impl<S: Surface, const N: u32> Surface for SmoothUnionAll<S, N> {
         array_masked(self.parts, p, live, first, |x: f32, y: f32| smin(x, y, k))
     }
 
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        let k = self.k
+        array_masked_at(self.parts, p, live, first, voxel_floor, |x: f32, y: f32| smin(x, y, k))
+    }
+
     /// The fold's own rules, over the box: a part at least `k` above everything folded before
     /// it changes nothing (`smin` gives what was folded), and a part at least `k` below
     /// everything folded before it starts the fold afresh (`smin` gives the part), so every
@@ -3127,6 +3448,40 @@ impl<S: Surface, const N: u32> Surface for SmoothUnionAll<S, N> {
     }
 }
 
+/// Finds an analytic surface candidate over `over` for a union of `N` parts: forwards to the
+/// unique winning part, or emits a concave crease when exactly two planar parts can win.
+fn array_analytic<S: Surface, const N: u32>(parts: [S; N], over: Box3, tol: f32) -> AnalyticHint {
+    if N == 0 {
+        return no_analytic()
+    }
+    var ranges = [Interval { lo: EMPTY, hi: EMPTY }; N]
+    var low_hi = EMPTY
+    for i in 0..N {
+        ranges[i] = parts[i].interval_near(over)
+        low_hi = min(low_hi, ranges[i].hi)
+    }
+    var count: u32 = 0
+    var w0: u32 = 0
+    var w1: u32 = 0
+    for i in 0..N {
+        if ranges[i].lo < low_hi || (count == 0 && ranges[i].lo <= low_hi) {
+            if count == 0 {
+                w0 = i
+            } else if count == 1 {
+                w1 = i
+            }
+            count += 1
+        }
+    }
+    if count == 1 {
+        return parts[w0].analytic_in(over, tol)
+    }
+    if count == 2 {
+        return crease_of_pair(parts[w0], parts[w1], over, tol, -1.0)
+    }
+    no_analytic()
+}
+
 /// The distance of a union of no parts: farther than anything a scene holds.
 pub const EMPTY: f32 = 1.0e30
 
@@ -3219,6 +3574,18 @@ impl<A: Surface, B: Surface> Surface for Intersect<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.lo >= ib.hi {
+            return self.a.analytic_in(over, tol)
+        }
+        if ib.lo >= ia.hi {
+            return self.b.analytic_in(over, tol)
+        }
+        crease_of_pair(self.a, self.b, over, tol, 1.0)
+    }
+
 }
 
 /// How a warp takes a point into its surface's own space (`translate`, `rotate`, `scale`), and
@@ -3273,6 +3640,11 @@ pub trait PointMap: Copy + GpuData {
     fn slope_out(self, sb: SlopeBox) -> SlopeBox {
         sb
     }
+
+    /// Maps an analytic surface hint from the inner surface's local space back to this space.
+    fn analytic_out(self, _h: AnalyticHint) -> AnalyticHint {
+        no_analytic()
+    }
 }
 
 /// A surface whose points are moved before it's asked about them: `s.translate(by)`,
@@ -3326,6 +3698,10 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.map.distance_out(self.inner.masked(self.map.local(p), live, first))
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.map.distance_out(self.inner.masked_at(self.map.local(p), live, first, self.map.length_in(voxel_floor)))
     }
 
     /// The inner surface's, asked where the map takes each point; its range in this space
@@ -3404,6 +3780,12 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
         )
     }
 
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.map.distance_out(
+            self.inner.safe_masked_at(self.map.local(p), live, first, self.map.distance_in(most), inv_steep, self.map.length_in(scope), self.map.length_in(voxel_floor)),
+        )
+    }
+
     /// Its map and its surface placing nothing, where its map is a turn or a move.
     fn unplaced(self) -> Warp<S, M> {
         match self.map.placement() {
@@ -3429,6 +3811,10 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
             },
             _ => None,
         }
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.map.analytic_out(self.inner.analytic_in(self.map.box_in(over), self.map.length_in(tol)))
     }
 
 }
@@ -3483,6 +3869,18 @@ impl PointMap for Shift {
 
     fn through(self, to: MapBox) -> MapBox {
         to.moved(self.by, self.local(to.at))
+    }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: h.a + self.by, ..h }
+        } else if h.kind == ANALYTIC_CAPSULE {
+            AnalyticHint { a: h.a + self.by, b: h.b + self.by, ..h }
+        } else if h.kind == ANALYTIC_CREASE {
+            AnalyticHint { c1: h.c1 - dot(h.a, self.by), c2: h.c2 - dot(h.b, self.by), ..h }
+        } else {
+            h
+        }
     }
 }
 
@@ -3552,6 +3950,18 @@ impl PointMap for Turn {
             self.local(to.at),
         )
     }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        let m = self.to_local
+        let fwd = |v: vec3| vec3(dot(m[0], v), dot(m[1], v), dot(m[2], v))
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: fwd(h.a), ..h }
+        } else if h.kind == ANALYTIC_CAPSULE || h.kind == ANALYTIC_CREASE {
+            AnalyticHint { a: fwd(h.a), b: fwd(h.b), ..h }
+        } else {
+            h
+        }
+    }
 }
 
 /// Scaled by `by` about the origin.
@@ -3598,6 +4008,20 @@ impl PointMap for Size {
     fn slope_out(self, sb: SlopeBox) -> SlopeBox {
         slope_scale(sb, abs(self.by))
     }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        let s = abs(self.by)
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: h.a * self.by, r: h.r * s, ..h }
+        } else if h.kind == ANALYTIC_CAPSULE {
+            AnalyticHint { a: h.a * self.by, b: h.b * self.by, r: h.r * s, ..h }
+        } else if h.kind == ANALYTIC_CREASE {
+            let sg = if self.by >= 0.0 { 1.0 } else { -1.0 }
+            AnalyticHint { a: h.a * sg, b: h.b * sg, c1: h.c1 * s, c2: h.c2 * s, ..h }
+        } else {
+            h
+        }
+    }
 }
 
 /// A surface with noise added to its distance: `s.displace(noise, amp)`.
@@ -3638,6 +4062,10 @@ impl<S: Surface, N: Noise> Surface for Displace<S, N> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.inner.masked(p, live, first) + self.amp * self.noise.value(p)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor) + self.amp * self.noise.value_at_scale(p, voxel_floor)
     }
 
     /// Its surface's enclosure plus its displacement's: the compiler's form of `amp` times the
@@ -4037,6 +4465,23 @@ impl<S: Surface> Surface for Mirror<S> {
         self.inner.distance(mirrored(p))
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        if over.lo.x >= 0.0 {
+            return self.inner.analytic_in(over, tol)
+        }
+        if over.hi.x <= 0.0 {
+            let m = Box3 { lo: vec3(-over.hi.x, over.lo.y, over.lo.z), hi: vec3(-over.lo.x, over.hi.y, over.hi.z) }
+            let h = self.inner.analytic_in(m, tol)
+            if h.kind == ANALYTIC_SPHERE {
+                return AnalyticHint { a: vec3(-h.a.x, h.a.y, h.a.z), ..h }
+            }
+            if h.kind == ANALYTIC_CAPSULE || h.kind == ANALYTIC_CREASE {
+                return AnalyticHint { a: vec3(-h.a.x, h.a.y, h.a.z), b: vec3(-h.b.x, h.b.y, h.b.z), ..h }
+            }
+        }
+        no_analytic()
+    }
+
     fn distance_within(self, p: vec3, most: f32) -> f32 {
         self.inner.distance_within(mirrored(p), most)
     }
@@ -4148,6 +4593,10 @@ impl<S: Surface> Surface for Named<S> {
         PartName { name: self.name, group: "", frame: "", mirrored: false }
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
     fn lipschitz(self, near: f32) -> f32 {
         self.inner.lipschitz(near)
     }
@@ -4158,6 +4607,10 @@ impl<S: Surface> Surface for Named<S> {
 
     fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
         self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
     }
 
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
@@ -4213,15 +4666,29 @@ pub fn value_noise(p: vec3) -> f32 {
     // `saturate` changes no value (the fade maps [0, 1] onto itself), but it tells an interval
     // the fade stays in [0, 1] even across a cell boundary, where `f` alone can't.
     let u = saturate(f * f * f * (f * (f * 6.0 - 15.0) + 10.0))
-    let (jx, jy, jz) = (ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1))
-    let a = lattice(ix, iy, iz)
-    let b = lattice(jx, iy, iz)
-    let c = lattice(ix, jy, iz)
-    let d = lattice(jx, jy, iz)
-    let e = lattice(ix, iy, jz)
-    let f1 = lattice(jx, iy, jz)
-    let g = lattice(ix, jy, jz)
-    let h = lattice(jx, jy, jz)
+    let ux = u32(ix)
+    let uy = u32(iy)
+    let uz = u32(iz)
+    let vx = u32(ix.wrapping_add(1))
+    let vy = u32(iy.wrapping_add(1))
+    let vz = u32(iz.wrapping_add(1))
+    // Share the z- and y-layer PCG hashes across the 8 cell corners (14 hashes instead of 24,
+    // bit-exact with `lattice`).
+    let hz0 = hash_u32(uz)
+    let hz1 = hash_u32(vz)
+    let hy00 = hash_u32(uy.wrapping_add(hz0))
+    let hy10 = hash_u32(vy.wrapping_add(hz0))
+    let hy01 = hash_u32(uy.wrapping_add(hz1))
+    let hy11 = hash_u32(vy.wrapping_add(hz1))
+    let s = 2.0 / 4294967295.0
+    let a = f32(hash_u32(ux.wrapping_add(hy00))) * s - 1.0
+    let b = f32(hash_u32(vx.wrapping_add(hy00))) * s - 1.0
+    let c = f32(hash_u32(ux.wrapping_add(hy10))) * s - 1.0
+    let d = f32(hash_u32(vx.wrapping_add(hy10))) * s - 1.0
+    let e = f32(hash_u32(ux.wrapping_add(hy01))) * s - 1.0
+    let f1 = f32(hash_u32(vx.wrapping_add(hy01))) * s - 1.0
+    let g = f32(hash_u32(ux.wrapping_add(hy11))) * s - 1.0
+    let h = f32(hash_u32(vx.wrapping_add(hy11))) * s - 1.0
     mix(mix(mix(a, b, u.x), mix(c, d, u.x), u.y), mix(mix(e, f1, u.x), mix(g, h, u.x), u.y), u.z)
 }
 
@@ -4376,6 +4843,21 @@ impl Noise for Fbm {
         s
     }
 
+    fn value_at_scale(self, p: vec3, voxel_floor: f32) -> f32 {
+        let q = p + self.offset
+        var s = 0.0
+        var a = 1.0
+        var fr = self.freq
+        for o in 0..min(self.octaves, FBM_OCTAVES) {
+            if voxel_floor <= 0.0 || 0.5 >= abs(fr) * voxel_floor {
+                s += a * value_noise(q * fr + f32(o) * 17.0)
+            }
+            a *= 0.5
+            fr *= 2.0
+        }
+        s
+    }
+
     /// The sum of the octaves' amplitudes, each way: 2 − 2^(1 − octaves).
     /// Closed form, rather than a loop over the octaves: every invocation that bounds a
     /// displaced surface computes it, alike (§18.13), and a loop's passes have no bound here.
@@ -4446,6 +4928,10 @@ impl<S: Surface> Surface for ToBound<S> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         clamp(self.inner.masked(p, live, first), -self.near, self.near) * self.scale
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        clamp(self.inner.masked_at(p, live, first, voxel_floor), -self.near, self.near) * self.scale
     }
 
     /// Its surface's enclosure held within ±`near` (a `min` and a `max` with constants,
@@ -4522,6 +5008,10 @@ impl<C, S: Field<C>> Field<C> for ToBound<S> {
         self.inner.channels(p)
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (d, c) = self.inner.distance_and_channels(p)
         (clamp(d, -self.near, self.near) * self.scale, c)
@@ -4538,6 +5028,8 @@ impl<C, S: Field<C>> Field<C> for ToBound<S> {
             f.may_micro,
             f.channels_proven,
             f.may_bump,
+            may_metal: f.may_metal,
+            may_ior_vary: f.may_ior_vary,
         )
     }
 }
@@ -4665,6 +5157,8 @@ pub struct FieldFacts: Copy {
     pub may_subsurface: bool,
     pub may_micro: bool,
     pub may_bump: bool,
+    pub may_metal: bool,
+    pub may_ior_vary: bool,
     /// True only when build-time zero-sample affine verification proved every channel finite and
     /// within physical PBR ranges across the surface, allowing runtime NaN/range guards to erase.
     pub channels_proven: bool,
@@ -4687,6 +5181,8 @@ impl FieldFacts {
             may_subsurface: true,
             may_micro: true,
             may_bump: true,
+            may_metal: true,
+            may_ior_vary: true,
             channels_proven: false,
             distance_work: 0,
             channels_work: 0,
@@ -4710,6 +5206,8 @@ impl FieldFacts {
         may_bump: bool = false,
         distance_work: u32 = 0,
         channels_work: u32 = 0,
+        may_metal: bool = true,
+        may_ior_vary: bool = true,
     ) -> FieldFacts {
         FieldFacts {
             lip,
@@ -4719,6 +5217,8 @@ impl FieldFacts {
             may_subsurface,
             may_micro,
             may_bump,
+            may_metal,
+            may_ior_vary,
             channels_proven,
             distance_work,
             channels_work,
@@ -4736,6 +5236,8 @@ impl FieldFacts {
             may_subsurface: self.may_subsurface || other.may_subsurface,
             may_micro: self.may_micro || other.may_micro,
             may_bump: self.may_bump || other.may_bump,
+            may_metal: self.may_metal || other.may_metal,
+            may_ior_vary: self.may_ior_vary || other.may_ior_vary,
             channels_proven: self.channels_proven && other.channels_proven,
             distance_work: plus_work(self.distance_work, other.distance_work),
             channels_work: plus_work(self.channels_work, other.channels_work),
@@ -4769,6 +5271,13 @@ pub trait Field<C>: Surface {
         } else {
             (best_d, best_c)
         }
+    }
+
+    /// Box-filtered surface channels at `p` over footprint `width` (m), folding sub-pixel bump
+    /// slope variance into GGX roughness (`std::derive::filtered`). Resource-backed baked fields
+    /// override this to read their pre-filtered brick atlas directly.
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        filtered(|pt: vec3| self.channels(pt), p, width)
     }
 
     /// Build-time proven static facts about this field (Lipschitz bound, transmission, emission,
@@ -4899,6 +5408,10 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         With { inner: self.inner.unplaced(), value: self.value }
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -4925,6 +5438,10 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
     }
 
     fn pruned<F: Copy + fn(vec3) -> vec3>(
@@ -4978,6 +5495,10 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         self.inner.safe_distance(p, most, inv_steep)
     }
 
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+    }
+
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
         self.inner.ray_step(p, d, most, inv_steep, over)
     }
@@ -5002,6 +5523,10 @@ impl<S: Surface, C: Copy + GpuData> Field<C> for With<S, C> {
         self.value
     }
 
+    fn channels_filtered(self, _p: vec3, _width: vec3) -> C {
+        self.value
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         (self.inner.distance(p), self.value)
     }
@@ -5015,6 +5540,10 @@ pub struct WithAt<S, F>: Copy + GpuData + Eq + StateHash {
 }
 
 impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
 
     fn slope_box<G: Copy + fn(vec3) -> vec3>(
         self,
@@ -5037,6 +5566,10 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
     }
 
     fn pruned<G: Copy + fn(vec3) -> vec3>(
@@ -5088,6 +5621,10 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
 
     fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
         self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
     }
 
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
@@ -5154,6 +5691,16 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
         self.distance_and_channels(p).1
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        if da <= db {
+            self.a.channels_filtered(p, width)
+        } else {
+            self.b.channels_filtered(p, width)
+        }
+    }
+
     /// The nearer part's channels; a tie takes `a`'s.
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (da, ca) = self.a.distance_and_channels(p)
@@ -5188,6 +5735,19 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothUnion<A, B> {
         self.distance_and_channels(p).1
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        let w = smin_weight(da, db, self.k)
+        if w <= 1.0e-4 {
+            self.a.channels_filtered(p, width)
+        } else if w >= 1.0 - 1.0e-4 {
+            self.b.channels_filtered(p, width)
+        } else {
+            self.a.channels_filtered(p, width).blend(self.b.channels_filtered(p, width), w)
+        }
+    }
+
     /// The parts' channels blended by `smin_weight`.
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (da, ca) = self.a.distance_and_channels(p)
@@ -5204,6 +5764,16 @@ impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothUnion<A, B> {
 impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Intersect<A, B> {
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        if da >= db {
+            self.a.channels_filtered(p, width)
+        } else {
+            self.b.channels_filtered(p, width)
+        }
     }
 
     /// The farther part's channels; a tie takes `a`'s.
@@ -5227,6 +5797,10 @@ impl<C, S: Field<C>, M: PointMap> Field<C> for Warp<S, M> {
         self.inner.channels(self.map.local(p))
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(self.map.local(p), width)
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (d, c) = self.inner.distance_and_channels(self.map.local(p))
         (self.map.distance_out(d), c)
@@ -5247,6 +5821,10 @@ impl<C, S: Field<C>, N: Noise> Field<C> for Displace<S, N> {
         self.inner.channels(p)
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (d, c) = self.inner.distance_and_channels(p)
         (d + self.amp * self.noise.value(p), c)
@@ -5263,6 +5841,8 @@ impl<C, S: Field<C>, N: Noise> Field<C> for Displace<S, N> {
             f.may_micro,
             f.channels_proven,
             f.may_bump,
+            may_metal: f.may_metal,
+            may_ior_vary: f.may_ior_vary,
         )
     }
 }
@@ -5289,6 +5869,19 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for UnionAll<S, N> {
 
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        var best: u32 = 0
+        var d = self.parts[0].distance(p)
+        for i in 1..N {
+            let di = self.parts[i].distance(p)
+            if di < d {
+                d = di
+                best = i
+            }
+        }
+        self.parts[best].channels_filtered(p, width)
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
@@ -5353,6 +5946,21 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for SmoothUnionAll<S, N> {
         self.distance_and_channels(p).1
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        var d = self.parts[0].distance(p)
+        var c = self.parts[0].channels_filtered(p, width)
+        for i in 1..N {
+            let di = self.parts[i].distance(p)
+            let (dn, w) = smin_and_weight(d, di, self.k)
+            if w > 1.0e-4 {
+                let ci = self.parts[i].channels_filtered(p, width)
+                c = if w >= 1.0 - 1.0e-4 { take ci } else { c.blend(ci, w) }
+            }
+            d = dn
+        }
+        c
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (d0, c0) = self.parts[0].distance_and_channels(p)
         var d = d0
@@ -5389,6 +5997,10 @@ impl<C, A: Field<C>, B: Surface> Field<C> for SmoothSubtract<A, B> {
         self.a.channels(p)
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.a.channels_filtered(p, width)
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         let (da, ca) = self.a.distance_and_channels(p)
         (smax(da, -self.b.distance(p), self.k), ca)
@@ -5405,6 +6017,8 @@ impl<C, A: Field<C>, B: Surface> Field<C> for SmoothSubtract<A, B> {
             f.may_micro,
             f.channels_proven,
             f.may_bump,
+            may_metal: f.may_metal,
+            may_ior_vary: f.may_ior_vary,
         )
     }
 }
@@ -5413,6 +6027,19 @@ impl<C, A: Field<C>, B: Surface> Field<C> for SmoothSubtract<A, B> {
 impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothIntersect<A, B> {
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        let w = smin_weight(-da, -db, self.k)
+        if w <= 1.0e-4 {
+            self.a.channels_filtered(p, width)
+        } else if w >= 1.0 - 1.0e-4 {
+            self.b.channels_filtered(p, width)
+        } else {
+            self.a.channels_filtered(p, width).blend(self.b.channels_filtered(p, width), w)
+        }
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
@@ -5432,6 +6059,10 @@ impl<C, S: Field<C>> Field<C> for Mirror<S> {
         self.inner.channels(mirrored(p))
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(mirrored(p), width)
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         self.inner.distance_and_channels(mirrored(p))
     }
@@ -5448,6 +6079,10 @@ impl<C, S: Field<C>> Field<C> for Named<S> {
 
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
@@ -5509,6 +6144,14 @@ impl<S: Surface> Surface for Held<S> {
         max(self.inner.safe_distance(p, most, self.inv_steep), below)
     }
 
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, _inv_steep: f32, _scope: f32, voxel_floor: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.safe_masked_at(p, live, first, most, self.inv_steep, 1.0, voxel_floor), below)
+    }
+
     fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
         let below = self.held.below(p)
         if below >= most || below >= 1.0 {
@@ -5565,6 +6208,10 @@ impl<S: Surface> Surface for Held<S> {
         self.inner.masked(p, live, first)
     }
 
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
+    }
+
     fn pruned<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, stretch: f32, live: Live, first: u32) -> Pruned {
         self.inner.pruned(over, at, stretch, live, first)
     }
@@ -5579,6 +6226,10 @@ impl<S: Surface> Surface for Held<S> {
 
     fn edit_base_hash(self) -> Option<u64> {
         self.inner.edit_base_hash()
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
     }
 }
 
@@ -5600,6 +6251,10 @@ impl<C, S: Field<C>> Field<C> for Held<S> {
             return (best_d, best_c)
         }
         self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -5702,6 +6357,35 @@ impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
         max(best, below)
     }
 
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, _inv_steep: f32, _scope: f32, voxel_floor: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(live, first, N)
+            for _ in 0..N {
+                if bits == 0 {
+                    break
+                }
+                let i = bits.trailing_zeros()
+                best = min(best, self.parts[i].safe_masked_at(p, live, first + i, min(most, best), self.inv_steep, 1.0, voxel_floor))
+                bits = bits & (bits - 1)
+            }
+            return max(best, below)
+        }
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                best = min(best, self.parts[i].safe_masked_at(p, live, f, min(most, best), self.inv_steep, 1.0, voxel_floor))
+            }
+            f += n
+        }
+        max(best, below)
+    }
+
     fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
         let below = self.held.below(p)
         if below >= most || below >= 1.0 {
@@ -5716,6 +6400,10 @@ impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         array_masked(self.parts, p, live, first, |x: f32, y: f32| min(x, y))
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        array_masked_at(self.parts, p, live, first, voxel_floor, |x: f32, y: f32| min(x, y))
     }
 
     fn pruned<F: Copy + fn(vec3) -> vec3>(
@@ -5771,6 +6459,10 @@ impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
 
     fn bound(self) -> Bound {
         self.held
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        array_analytic(self.parts, over, tol)
     }
 
     fn filtered(self, p: vec3, footprint: f32) -> f32 {
@@ -5850,6 +6542,19 @@ impl<C: Blend, S: Field<C>, const N: u32> Field<C> for HeldAll<S, N> {
 
     fn channels(self, p: vec3) -> C {
         self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        var best: u32 = 0
+        var d = self.parts[0].distance(p)
+        for i in 1..N {
+            let di = self.parts[i].distance(p)
+            if di < d {
+                d = di
+                best = i
+            }
+        }
+        self.parts[best].channels_filtered(p, width)
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
@@ -5993,6 +6698,10 @@ impl<S: Surface> Surface for Of<S> {
         Of { inner: self.inner.unplaced(), material: self.material }
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -6019,6 +6728,10 @@ impl<S: Surface> Surface for Of<S> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
     }
 
     fn pruned<F: Copy + fn(vec3) -> vec3>(
@@ -6070,6 +6783,10 @@ impl<S: Surface> Surface for Of<S> {
 
     fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
         self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
     }
 
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
@@ -6096,6 +6813,10 @@ impl<S: Surface> Surface for NotMatter<S> {
         NotMatter { inner: self.inner.unplaced() }
     }
 
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -6122,6 +6843,10 @@ impl<S: Surface> Surface for NotMatter<S> {
 
     fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
         self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
     }
 
     fn pruned<F: Copy + fn(vec3) -> vec3>(
@@ -6175,6 +6900,10 @@ impl<S: Surface> Surface for NotMatter<S> {
         self.inner.safe_distance(p, most, inv_steep)
     }
 
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+    }
+
     fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
         self.inner.ray_step(p, d, most, inv_steep, over)
     }
@@ -6198,6 +6927,10 @@ impl<C, S: Field<C>> Field<C> for Of<S> {
         self.inner.channels(p)
     }
 
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
     fn distance_and_channels(self, p: vec3) -> (f32, C) {
         self.inner.distance_and_channels(p)
     }
@@ -6218,6 +6951,10 @@ impl<C, S: Field<C>> Field<C> for NotMatter<S> {
 
     fn channels(self, p: vec3) -> C {
         self.inner.channels(p)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
     }
 
     fn distance_and_channels(self, p: vec3) -> (f32, C) {

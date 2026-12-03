@@ -394,18 +394,29 @@ impl WorldEdits {
                 d = if k > 1.0e-5 { smin(d, dop, k) } else { min(d, dop) }
             }
             if w > 0.001 {
-                let s_op = op.substance()
+                let y = op.meta.y
+                let z = op.meta.z
+                let mw = op.meta.w
+                let albedo = vec3(unpack_u8(y, 0), unpack_u8(y, 8), unpack_u8(y, 16))
+                let roughness = clamp(unpack_u8(y, 24), 0.02, 1.0)
+                let em_s = unpack_u8(z, 24)
+                let em_peak = em_s * em_s * 32.0
+                let emits = vec3(unpack_u8(z, 0), unpack_u8(z, 8), unpack_u8(z, 16)) * em_peak
+                let metallic = unpack_u8(mw, 0)
+                let coat = unpack_u8(mw, 8)
+                let ior = 1.0 + unpack_u8(mw, 16) * 2.0
+                let micro = unpack_u8(mw, 24)
                 let keep = 1.0 - w
                 sub = Substance {
-                    albedo: mix(sub.albedo, s_op.albedo, w),
-                    roughness: mix(sub.roughness, s_op.roughness, w),
-                    emits: mix(sub.emits, s_op.emits, w),
-                    metallic: mix(sub.metallic, s_op.metallic, w),
-                    ior: mix(sub.ior, s_op.ior, w),
+                    albedo: mix(sub.albedo, albedo, w),
+                    roughness: mix(sub.roughness, roughness, w),
+                    emits: mix(sub.emits, emits, w),
+                    metallic: mix(sub.metallic, metallic, w),
+                    ior: mix(sub.ior, ior, w),
                     transmission: sub.transmission * keep,
                     subsurface: sub.subsurface * keep,
-                    coat: mix(sub.coat, s_op.coat, w),
-                    micro: mix(sub.micro, s_op.micro, w),
+                    coat: mix(sub.coat, coat, w),
+                    micro: mix(sub.micro, micro, w),
                     bump: sub.bump * keep,
                     kelvin: sub.kelvin * keep,
                     emissivity: sub.emissivity * keep,
@@ -420,12 +431,29 @@ impl WorldEdits {
 pub struct Edited<M>: Copy + GpuData + Eq + StateHash {
     pub base: M,
     pub edits: WorldEdits,
+    pub cached_bound: Bound,
+    pub cached_lip_pad: f32,
 }
 
 /// Composes pure field `base` with `edits` into one `Field<Substance>` that every engine pass
 /// (meshing, SDF clipmap, shadows, GI, swarms, reference) evaluates seamlessly.
 pub fn edited<M: Field<Substance> + StateHash>(base: M, edits: WorldEdits) -> Edited<M> {
-    Edited { base, edits }
+    var b = base.bound()
+    var pad = 0.0
+    let n = min(edits.count, MAX_WORLD_EDITS)
+    for i in 0..MAX_WORLD_EDITS {
+        if i >= n {
+            break
+        }
+        match edits.ops[i].add_bound() {
+            Some(ab) => {
+                b = b.and(ab)
+            },
+            None => {},
+        }
+        pad += 1.25 * max(edits.ops[i].smooth_k(), 0.0)
+    }
+    Edited { base, edits, cached_bound: b, cached_lip_pad: pad }
 }
 
 impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
@@ -445,6 +473,14 @@ impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
         self.edits.apply_distance(p, d0)
     }
 
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        let d0 = self.base.masked_at(p, live, first, voxel_floor)
+        if self.edits.count == 0 {
+            return d0
+        }
+        self.edits.apply_distance(p, d0)
+    }
+
     fn distance_within(self, p: vec3, most: f32) -> f32 {
         if self.edits.count == 0 {
             return self.base.distance_within(p, most)
@@ -457,33 +493,12 @@ impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
     }
 
     fn bound(self) -> Bound {
-        var b = self.base.bound()
-        let n = min(self.edits.count, MAX_WORLD_EDITS)
-        for i in 0..MAX_WORLD_EDITS {
-            if i >= n {
-                break
-            }
-            match self.edits.ops[i].add_bound() {
-                Some(ab) => {
-                    b = b.and(ab)
-                },
-                None => {},
-            }
-        }
-        b
+        self.cached_bound
     }
 
     fn lipschitz(self, near: f32) -> f32 {
         // Every primitive edit is 1-Lipschitz; smooth CSG ops widen scope by at most 1.25 * k.
-        var pad = 0.0
-        let n = min(self.edits.count, MAX_WORLD_EDITS)
-        for i in 0..MAX_WORLD_EDITS {
-            if i >= n {
-                break
-            }
-            pad += 1.25 * max(self.edits.ops[i].smooth_k(), 0.0)
-        }
-        max(self.base.lipschitz(near + pad), 1.0)
+        max(self.base.lipschitz(near + self.cached_lip_pad), 1.0)
     }
 
     fn pruned<F: Copy + fn(vec3) -> vec3>(
@@ -580,6 +595,15 @@ impl<M: Field<Substance> + StateHash + Physical> Physical for Edited<M> {
 impl<M: Field<Substance> + StateHash> Field<Substance> for Edited<M> {
     fn channels(self, p: vec3) -> Substance {
         let sub0 = self.base.channels(p)
+        if self.edits.count == 0 {
+            return sub0
+        }
+        let d0 = self.base.distance(p)
+        self.edits.apply_channels(p, d0, sub0)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> Substance {
+        let sub0 = self.base.channels_filtered(p, width)
         if self.edits.count == 0 {
             return sub0
         }

@@ -23,7 +23,7 @@ use matter::world::Things
 use std::collections::Vec
 use std::derive::Box3
 use std::field::{Bound, Field, Physical, Surface}
-use std::gpu::{Append, AppendBuffer, DispatchArgs, GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, append_buffer, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
+use std::gpu::{Append, AppendBuffer, Atomics, DispatchArgs, GlobalId, GpuBuffer, R32Float, Slots, Texels3d, Texture3d, append_buffer, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
@@ -47,7 +47,7 @@ pub struct Light: Copy + GpuData + Plain {
 
 /// No light: it lays nothing.
 pub fn no_light() -> Light {
-    Light { at: vec3(0.0), radius: 1.0, power: vec3(0.0), spare: 0.0 }
+    Light { at: vec3(0.0), radius: 1.0, power: vec3(0.0), spare: -1.0 }
 }
 
 /// One of a light's six oriented surface patches (80 bytes, 5 `vec4`s):
@@ -351,6 +351,7 @@ pub fn light_summed(
     row_flux: [vec4],
     row_pos: [vec4],
     row_sq: [vec4],
+    tag: f32,
     one: mut Slots<Light>,
     id: GlobalId,
 ) {
@@ -378,7 +379,7 @@ pub fn light_summed(
         at: g.lo + mid,
         radius: max(spread, 0.5 * g.cell),
         power: all_flux.xyz * 0.25,
-        spare: 0.0,
+        spare: tag,
     }
 }
 
@@ -513,7 +514,13 @@ pub fn light_irradiance(patches: [LightPatch], j: u32, p: vec3, n: vec3) -> vec3
 /// A light's cube of rays (`light_depths`): its six faces' rays each way, the steps a ray takes
 /// at the most, and how far it goes at the most (m).
 pub const FACE: u32 = 32
-const DEPTH_STEPS: u32 = 28
+const CUBE_TILE: u32 = 4
+const TILES_SIDE: u32 = FACE / CUBE_TILE
+const TILES_PER_FACE: u32 = TILES_SIDE * TILES_SIDE
+const TILES_PER_LIGHT: u32 = 6 * TILES_PER_FACE
+const CAST_TILES_MAX: u32 = LIGHTS_MOST * TILES_PER_LIGHT
+const TILES_PER_GROUP: u32 = 64 / (CUBE_TILE * CUBE_TILE)
+const DEPTH_STEPS: u32 = 16
 const DEPTH_REACH: f32 = 80.0
 
 /// How far (m, and a hundredth of the way come) a light's ray is from matter when it is clear of
@@ -530,11 +537,6 @@ pub const MOVED_MOST: u32 = 64
 /// light is a moving world's thing's (`Lights::gathered`), not the store's (`Lights::put`).
 const NO_KEY: u32 = 0xFFFFFFFF
 const GATHERED: u32 = 0x80000000
-
-/// How far the box `lo` to `hi` is from `p` (0 within it).
-fn box_off(p: vec3, lo: vec3, hi: vec3) -> f32 {
-    length(max(max(lo - p, p - hi), vec3(0.0)))
-}
 
 /// The way through texel (`u`, `v`, 0 to 1 across) of a cube's face `face` (+x, -x, +y, -y, +z,
 /// -z), unit.
@@ -564,90 +566,289 @@ fn light_reach(l: Light) -> f32 {
     min(DEPTH_REACH, max(sqrt(pw * 1.0e5), 2.0 * l.radius + 1.0))
 }
 
-/// Whether light `id.x`'s cube (of `count` in `lights`) is cast again this frame: appends active
-/// light slot indices to `cast_slots`, and records where each was cast from into `now_at`.
+/// Conservative 1D projection `[lo, hi]` onto `z = 1` of a circle at `(x, z)` with radius `r`.
+/// Returns `(2, -2)` when the circle lies strictly behind `z = 0`.
+fn project_axis_range(x: f32, z: f32, r: f32) -> vec2 {
+    if z + r <= 0.0 {
+        return vec2(2.0, -2.0)
+    }
+    if z <= r + 1.0e-5 {
+        return vec2(-1.0, 1.0)
+    }
+    let d2 = x * x + z * z
+    let r2 = r * r
+    if d2 <= r2 {
+        return vec2(-1.0, 1.0)
+    }
+    let t = sqrt(d2 - r2)
+    let dl = z * t + x * r
+    let dr = z * t - x * r
+    let lo = if dl <= 1.0e-6 { -1.0 } else { (x * t - z * r) / dl }
+    let hi = if dr <= 1.0e-6 { 1.0 } else { (x * t + z * r) / dr }
+    vec2(lo, hi)
+}
+
+/// 64-bit bitmask `(lo, hi)` of `TILES_SIDE x TILES_SIDE` (8x8 = 64) 4x4 shadow-cube tiles on
+/// `face` overlapped by sphere `(rel, r)` relative to the light center, padded by 1.5 texels.
+fn tile_rect_mask(tx0: u32, tx1: u32, ty0: u32, ty1: u32) -> vec2u {
+    var row_bits: u32 = 0
+    for tx in 0..TILES_SIDE {
+        if tx >= tx0 && tx <= tx1 {
+            row_bits = row_bits | (1 << tx)
+        }
+    }
+    var lo: u32 = 0
+    var hi: u32 = 0
+    for ty in 0..4 {
+        if ty >= ty0 && ty <= ty1 {
+            lo = lo | (row_bits << (ty * 8))
+        }
+    }
+    for ty in 4..8 {
+        if ty >= ty0 && ty <= ty1 {
+            hi = hi | (row_bits << ((ty - 4) * 8))
+        }
+    }
+    vec2u(lo, hi)
+}
+
+fn face_tile_mask(rel: vec3, r: f32, face: u32) -> vec2u {
+    let zn = if face == 0 { rel.x } else if face == 1 { -rel.x } else if face == 2 { rel.y } else if face == 3 { -rel.y } else if face == 4 { rel.z } else { -rel.z }
+    if zn + r <= 0.0 {
+        return vec2u(0)
+    }
+    let xa = if face == 0 { -rel.z } else if face == 1 { rel.z } else if face == 5 { -rel.x } else { rel.x }
+    let yb = if face == 2 { rel.z } else if face == 3 { -rel.z } else { -rel.y }
+    let pad = 1.2 / f32(FACE)
+    let r_pyr = r * 1.4142136 + max(zn, 0.0) * pad
+    if zn - xa < -r_pyr || zn + xa < -r_pyr || zn - yb < -r_pyr || zn + yb < -r_pyr {
+        return vec2u(0)
+    }
+    let ar = project_axis_range(xa, zn, r)
+    let br = project_axis_range(yb, zn, r)
+    let a0 = ar.x - pad
+    let a1 = ar.y + pad
+    let b0 = br.x - pad
+    let b1 = br.y + pad
+    if a1 < -1.0 || a0 > 1.0 || b1 < -1.0 || b0 > 1.0 {
+        return vec2u(0)
+    }
+    let tx0 = u32(clamp(floor((a0 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    let tx1 = u32(clamp(floor((a1 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    let ty0 = u32(clamp(floor((b0 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    let ty1 = u32(clamp(floor((b1 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    tile_rect_mask(tx0, tx1, ty0, ty1)
+}
+
+/// 64-bit bitmask `(lo, hi)` of `8x8` 4x4 shadow-cube tiles on `face` overlapped by AABB
+/// `[blo, bhi]` relative to the light center, padded by 1.5 texels.
+fn face_box_tile_mask(blo: vec3, bhi: vec3, face: u32) -> vec2u {
+    let pad = 1.2 / f32(FACE)
+    let k_pyr = 1.0 + pad
+    var z_max: f32 = -1.0e30
+    var z_min: f32 = 1.0e30
+    var p_rx: f32 = -1.0e30
+    var p_lx: f32 = -1.0e30
+    var p_ry: f32 = -1.0e30
+    var p_ly: f32 = -1.0e30
+    var a_lo: f32 = 1.0e30
+    var a_hi: f32 = -1.0e30
+    var b_lo: f32 = 1.0e30
+    var b_hi: f32 = -1.0e30
+    for c in 0..8 {
+        let p = vec3(
+            if (c & 1) == 0 { blo.x } else { bhi.x },
+            if (c & 2) == 0 { blo.y } else { bhi.y },
+            if (c & 4) == 0 { blo.z } else { bhi.z },
+        )
+        let zn = if face == 0 { p.x } else if face == 1 { -p.x } else if face == 2 { p.y } else if face == 3 { -p.y } else if face == 4 { p.z } else { -p.z }
+        let xa = if face == 0 { -p.z } else if face == 1 { p.z } else if face == 5 { -p.x } else { p.x }
+        let yb = if face == 2 { p.z } else if face == 3 { -p.z } else { -p.y }
+        z_max = max(z_max, zn)
+        z_min = min(z_min, zn)
+        p_rx = max(p_rx, zn * k_pyr - xa)
+        p_lx = max(p_lx, zn * k_pyr + xa)
+        p_ry = max(p_ry, zn * k_pyr - yb)
+        p_ly = max(p_ly, zn * k_pyr + yb)
+        if zn > 1.0e-4 {
+            let inv_z = 1.0 / zn
+            let a = xa * inv_z
+            let b = yb * inv_z
+            a_lo = min(a_lo, a)
+            a_hi = max(a_hi, a)
+            b_lo = min(b_lo, b)
+            b_hi = max(b_hi, b)
+        }
+    }
+    if z_max <= 1.0e-4 || p_rx < 0.0 || p_lx < 0.0 || p_ry < 0.0 || p_ly < 0.0 {
+        return vec2u(0)
+    }
+    if z_min <= 1.0e-4 {
+        let c = 0.5 * (blo + bhi)
+        let r = 0.5 * length(bhi - blo) + 0.02
+        return face_tile_mask(c, r, face)
+    }
+    let a0 = a_lo - pad
+    let a1 = a_hi + pad
+    let b0 = b_lo - pad
+    let b1 = b_hi + pad
+    if a1 < -1.0 || a0 > 1.0 || b1 < -1.0 || b0 > 1.0 {
+        return vec2u(0)
+    }
+    let tx0 = u32(clamp(floor((a0 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    let tx1 = u32(clamp(floor((a1 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    let ty0 = u32(clamp(floor((b0 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    let ty1 = u32(clamp(floor((b1 * 0.5 + 0.5) * f32(TILES_SIDE)), 0.0, f32(TILES_SIDE - 1)))
+    tile_rect_mask(tx0, tx1, ty0, ty1)
+}
+
+/// Decides which 4x4 shadow-cube tiles of `(light, face)` (`id.x = j * 6 + face`) need tracing
+/// this frame: 1 thread per `(light, face)` pair so all 6 faces of all 16 lights run in parallel.
 @compute(64)
-pub fn light_again(lights: [Light], count: u32, again: u32, baked: [u32], moved: [vec4], moved_n: u32, cast_at: [vec4], now_at: mut Slots<vec4>, cast_slots: mut Append<u32>, id: GlobalId) {
-    if id.x >= LIGHTS_MOST {
+pub fn light_again(lights: [Light], count: u32, again: u32, frame: u32, moved: [vec4], moved_n: u32, cast_at: [u32], now_at: mut Atomics<u32>, cast_tiles: mut Append<u32>, id: GlobalId) {
+    if id.x >= LIGHTS_MOST * 6 {
         return
     }
-    let j = id.x
-    var again_now = false
+    let j = id.x / 6
+    let face = id.x % 6
     var from = vec4(0.0)
     if j < count {
         let l = lights[j]
         if luminance(l.power) > 0.0 {
             let reach = light_reach(l)
-            let was = cast_at[j]
-            // Recast if explicitly invalidated, uncast (`was.w <= 0`), moved > HAIR, or its
-            // reach grew beyond what the cached shadow cube traced.
-            again_now = (again >> j) & 1 != 0 || was.w <= 0.0 || reach > was.w + HAIR || !(length(was.xyz - l.at) <= HAIR) || baked[0] > 0
-            for m in 0..MOVED_MOST {
-                if !again_now && m < moved_n && box_off(l.at, moved[m * 2].xyz, moved[m * 2 + 1].xyz) < reach {
-                    again_now = true
+            let was = vec4(bitcast_f32(cast_at[j * 4]), bitcast_f32(cast_at[j * 4 + 1]), bitcast_f32(cast_at[j * 4 + 2]), bitcast_f32(cast_at[j * 4 + 3]))
+            let shift = length(was.xyz - l.at)
+            let smooth_limit = max(0.5 * l.radius, 0.18)
+            let full = (again >> j) & 1 != 0 || was.w <= 0.0 || reach > was.w + HAIR || !(shift <= smooth_limit)
+            let smooth_move = !full && shift > HAIR
+            from = if full || smooth_move { vec4(l.at, reach) } else { was }
+            let lkey = l.spare
+            if full {
+                for t in 0..TILES_PER_FACE {
+                    let _ = cast_tiles.push((j << 10) | (face << 6) | t)
+                }
+            } else {
+                // Background shadow-cube sweep: refresh 4 4x4 tiles (64 rays, ~0.008 ms) per frame
+                // for static lights (96 frames/full cube, picking up finer baked bricks and cuts)
+                // and 2 tiles/frame for smoothly translating lights so shatter stays <= 0.25 ms.
+                let sweep_mod: u32 = if smooth_move { 192 } else { 96 }
+                let sweep_idx = (frame + j * 13) % sweep_mod
+                let sweep_face = if smooth_move { sweep_idx / 32 } else { sweep_idx / 16 }
+                let sweep_slot = if smooth_move { sweep_idx % 32 } else { sweep_idx % 16 }
+                let sweep_lo = if smooth_move {
+                    if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
+                } else {
+                    if sweep_slot < 8 { 0xF << (sweep_slot * 4) } else { 0 }
+                }
+                let sweep_hi = if smooth_move {
+                    if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
+                } else {
+                    if sweep_slot >= 8 { 0xF << ((sweep_slot - 8) * 4) } else { 0 }
+                }
+                var mask = if face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
+                // Static lights get instant projected-cone updates for every moved occluder;
+                // smoothly translating emitters already sweep their cube and only project
+                // overlapping occluders immediately.
+                if moved_n > 0 && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
+                    for m in 0..MOVED_MOST {
+                        if m < moved_n && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
+                            let mkey = moved[m * 2].w
+                            if mkey < 0.0 || lkey < 0.0 || abs(mkey - lkey) > 0.5 {
+                                let blo = moved[m * 2].xyz - l.at
+                                let bhi = moved[m * 2 + 1].xyz - l.at
+                                let near_p = max(max(blo, -bhi), vec3(0.0))
+                                let dist = length(near_p)
+                                let ext = 0.5 * length(bhi - blo)
+                                if dist < reach && (!smooth_move || dist <= 0.05) {
+                                    if blo.x <= 0.0 && bhi.x >= 0.0 && blo.y <= 0.0 && bhi.y >= 0.0 && blo.z <= 0.0 && bhi.z >= 0.0 {
+                                        mask = vec2u(0xFFFFFFFF, 0xFFFFFFFF)
+                                    } else {
+                                        let bm = face_box_tile_mask(blo, bhi, face)
+                                        mask = vec2u(mask.x | bm.x, mask.y | bm.y)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if mask.x != 0 {
+                    for t in 0..32 {
+                        if (mask.x >> t) & 1 != 0 {
+                            let _ = cast_tiles.push((j << 10) | (face << 6) | t)
+                        }
+                    }
+                }
+                if mask.y != 0 {
+                    for t in 0..32 {
+                        if (mask.y >> t) & 1 != 0 {
+                            let _ = cast_tiles.push((j << 10) | (face << 6) | (32 + t))
+                        }
+                    }
                 }
             }
-            from = if again_now { vec4(l.at, reach) } else { was }
         }
     }
-    now_at[id] = from
-    if again_now {
-        let _ = cast_slots.push(j)
+    if face == 0 {
+        now_at.store(j * 4, bitcast_u32(from.x))
+        now_at.store(j * 4 + 1, bitcast_u32(from.y))
+        now_at.store(j * 4 + 2, bitcast_u32(from.z))
+        now_at.store(j * 4 + 3, bitcast_u32(from.w))
     }
 }
 
-/// Batched run `id.x` (`runs` runs of `per` rays across all `cast_count[0]` active lights): its
-/// indirect group count.
+/// Batched run `id.x` (`runs` runs of `per_tiles` 4x4 tiles across `cast_count[0]` dirty tiles):
+/// 4 tiles per 64-thread workgroup.
 @compute(64)
-pub fn light_runs(cast_count: [u32], runs: u32, per: u32, args: mut Slots<DispatchArgs>, id: GlobalId) {
+pub fn light_runs(cast_count: [u32], runs: u32, per_tiles: u32, args: mut Slots<DispatchArgs>, id: GlobalId) {
     if id.x >= runs {
         return
     }
-    let first = id.x * per
-    let total = cast_count[0] * (6 * FACE * FACE)
-    let n = if first < total { min(per, total - first) } else { 0 }
-    args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+    let first = id.x * per_tiles
+    let total = cast_count[0]
+    let n = if first < total { min(per_tiles, total - first) } else { 0 }
+    args[id] = DispatchArgs { x: (n + TILES_PER_GROUP - 1) / TILES_PER_GROUP, y: 1, z: 1 }
 }
 
-/// Rays `first` to `first + count` across all active lights in `cast_slots` (`cast_count[0]` of
-/// them), each from its light's middle out along its way through `stored` (the store's samples
-/// alone, or joined with moving fields) to the matter it meets.
+/// Traces 4x4 shadow-cube tiles `first_tile` to `first_tile + count_tiles` in `cast_tiles`
+/// (`cast_count[0]` dirty tiles total), 4 tiles (16 rays each) per 64-thread workgroup.
 @compute(64)
-pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_slots: [u32], cast_count: [u32], first: u32, count: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
-    if id.x >= count {
+pub fn light_depths<S: Surface>(stored: S, lights: [Light], cast_tiles: [u32], cast_count: [u32], first_tile: u32, count_tiles: u32, depth: mut Texels3d<R32Float>, id: GlobalId) {
+    let local_tile = id.x / 16
+    if local_tile >= count_tiles {
         return
     }
-    let idx = first + id.x
-    let rays = 6 * FACE * FACE
-    if idx >= cast_count[0] * rays {
+    let tile_idx = first_tile + local_tile
+    if tile_idx >= cast_count[0] {
         return
     }
-    let slot = cast_slots[idx / rays]
-    let r = idx % rays
-    let face = r / (FACE * FACE)
-    let t = r % (FACE * FACE)
-    let x = t % FACE
-    let y = t / FACE
+    let entry = cast_tiles[tile_idx]
+    let slot = entry >> 10
+    let face = (entry >> 6) & 7
+    let ty = (entry >> 3) & 7
+    let tx = entry & 7
+    let lane = id.x & 15
+    let x = tx * CUBE_TILE + (lane & 3)
+    let y = ty * CUBE_TILE + (lane >> 2)
     let l = lights[slot]
     if !(luminance(l.power) > 0.0) {
         return
     }
     let reach = light_reach(l)
-    let leave_step = max(CLEAR, 0.1 * l.radius)
+    let leave_step = max(CLEAR, 0.4 * l.radius)
     let w = cube_way(face, (f32(x) + 0.5) / f32(FACE), (f32(y) + 0.5) / f32(FACE))
-    var at = 0.0
+    var at = 0.5 * l.radius
     var met = false
     var leaving = true
     var step: u32 = 0
     while step < DEPTH_STEPS && !met && at < reach {
         step += 1
-        let h = stored.ray_step(l.at + w * at, w, reach - at, 1.0, 1.0)
+        let h = stored.ray_step(l.at + w * at, w, reach - at, inv_steep: 1.0, _over: 1.0)
         if leaving {
             if h > CLEAR + 0.01 * at {
                 leaving = false
             }
             at += max(abs(h), leave_step)
-        } else if h < 0.003 * at + HAIR {
+        } else if h < 0.012 * at + 0.002 {
             met = true
         } else {
             at += h
@@ -878,9 +1079,9 @@ pub struct Lights {
     states: Vec<u64>,
     decided: Vec<u32>,
     frames: u32,
-    cast_at: GpuBuffer<vec4>,
-    now_at: GpuBuffer<vec4>,
-    cast_slots: AppendBuffer<u32>,
+    cast_at: GpuBuffer<u32>,
+    now_at: GpuBuffer<u32>,
+    cast_tiles: AppendBuffer<u32>,
     args: GpuBuffer<DispatchArgs>,
     moved: Vec<vec4>,
     moved_buf: GpuBuffer<vec4>,
@@ -923,9 +1124,9 @@ pub fn lights() -> Lights {
         states,
         decided,
         frames: 1,
-        cast_at: buffer(LIGHTS_MOST),
-        now_at: buffer(LIGHTS_MOST),
-        cast_slots: append_buffer(LIGHTS_MOST),
+        cast_at: buffer(LIGHTS_MOST * 4),
+        now_at: buffer(LIGHTS_MOST * 4),
+        cast_tiles: append_buffer(CAST_TILES_MAX),
         args: buffer(LIGHTS_MOST),
         moved: Vec::new(),
         moved_buf: buffer(MOVED_MOST * 2),
@@ -956,11 +1157,13 @@ impl Lights {
 
     /// Light `l` and its six patches `p` of the store's instance `i` put in the list.
     pub fn put(mut self, i: u32, l: Light, p: [LightPatch; PATCHES_PER_LIGHT]) {
-        let s = self.slot_for(i & (GATHERED - 1))
+        let key = i & (GATHERED - 1)
+        let s = self.slot_for(key)
         if s == NO_KEY {
             return
         }
-        write(mut self.lights, s, [l])
+        let tagged = Light { at: l.at, radius: l.radius, power: l.power, spare: f32(key) }
+        write(mut self.lights, s, [tagged])
         write(mut self.patches, s * PATCHES_PER_LIGHT, p)
         self.states[s] = 0
     }
@@ -968,16 +1171,22 @@ impl Lights {
     /// The box `lo` to `hi` of the world, which a still thing moved in or out of since the last
     /// frame: a cube whose rays reach it is cast again (`light_again`).
     pub fn moved(mut self, lo: vec3, hi: vec3) {
+        self.moved_key(lo, hi, NO_KEY)
+    }
+
+    /// As `moved`, tagged with the moved instance's key so a moving emitter skips its own box.
+    pub fn moved_key(mut self, lo: vec3, hi: vec3, key: u32) {
         if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
             return
         }
+        let tag = if key == NO_KEY { -1.0 } else { f32(key) }
         let n = u32(self.moved.len()) / 2
         if n < MOVED_MOST {
-            self.moved.push(vec4(lo, 0.0))
+            self.moved.push(vec4(lo, tag))
             self.moved.push(vec4(hi, 0.0))
         } else {
             let a = (n - 1) * 2
-            self.moved[a] = vec4(min(self.moved[a].xyz, lo), 0.0)
+            self.moved[a] = vec4(min(self.moved[a].xyz, lo), -1.0)
             self.moved[a + 1] = vec4(max(self.moved[a + 1].xyz, hi), 0.0)
         }
     }
@@ -989,14 +1198,14 @@ impl Lights {
     }
 
     /// Runs the 5-stage light reduction for `field` (over bound `b`) into `self.one`/`self.one_patches`.
-    fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound) {
+    fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound, tag: f32) {
         label("lights_gathered")
         let g = light_grid(b)
         let cols = g.n.x * g.n.y
         dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
         dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
         dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
-        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), one: mut self.one), over: 1)
+        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), tag: tag, one: mut self.one), over: 1)
         dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
     }
 
@@ -1013,7 +1222,7 @@ impl Lights {
         if !(b.radius > 0.0 && b.radius < 1.0e4) {
             return
         }
-        self.reduce_field(field, b)
+        self.reduce_field(field, b, -1.0)
         copy(self.one.span(0, 1), out.span_mut(slot, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), out_patches.span_mut(slot * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }
@@ -1039,7 +1248,7 @@ impl Lights {
             return
         }
         self.states[s] = state
-        self.reduce_field(field, b)
+        self.reduce_field(field, b, f32(1000000 + i))
         copy(self.one.span(0, 1), self.lights.span_mut(s, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), self.patches.span_mut(s * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }
@@ -1069,11 +1278,11 @@ impl Lights {
             return
         }
         label("lights_cast")
-        let rays = 6 * FACE * FACE
-        let max_total = self.count * rays
-        let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), cast_slots: self.cast_slots.items(), cast_count: self.cast_slots.count(), first: 0, count: 0, depth: mut self.depth))
-        let per = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)) / 64 * 64, 64, max_total)
-        let runs = (max_total + per - 1) / per
+        let max_tiles = self.count * TILES_PER_LIGHT
+        let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), cast_count: self.cast_tiles.count(), first_tile: 0, count_tiles: 0, depth: mut self.depth))
+        let per_rays = clamp(u32(f32(limits().step_work) * 1000.0 * CAST_SHARE / (f32(w) + 200.0)) / 64 * 64, 64, max_tiles * 16)
+        let per_tiles = max((per_rays / 16 + TILES_PER_GROUP - 1) / TILES_PER_GROUP * TILES_PER_GROUP, TILES_PER_GROUP)
+        let runs = (max_tiles + per_tiles - 1) / per_tiles
         if self.args.len() < runs {
             self.args = buffer(runs)
         }
@@ -1081,14 +1290,14 @@ impl Lights {
         if moved_n > 0 {
             write(mut self.moved_buf, 0, self.moved)
         }
-        self.cast_slots.clear()
-        dispatch(light_again.bind(lights: self.lights.items(), count: self.count, again: again, baked: self.baked.items(), moved: self.moved_buf.items(), moved_n: moved_n, cast_at: self.cast_at.items(), now_at: mut self.now_at, cast_slots: mut self.cast_slots), over: LIGHTS_MOST)
-        copy(self.now_at.span(0, LIGHTS_MOST), self.cast_at.span_mut(0, LIGHTS_MOST))
-        dispatch(light_runs.bind(cast_count: self.cast_slots.count(), runs: runs, per: per, args: mut self.args), over: runs)
+        self.cast_tiles.clear()
+        dispatch(light_again.bind(lights: self.lights.items(), count: self.count, again: again, frame: self.frames, moved: self.moved_buf.items(), moved_n: moved_n, cast_at: self.cast_at.items(), now_at: mut self.now_at, cast_tiles: mut self.cast_tiles), over: LIGHTS_MOST * 6)
+        copy(self.now_at.span(0, LIGHTS_MOST * 4), self.cast_at.span_mut(0, LIGHTS_MOST * 4))
+        dispatch(light_runs.bind(cast_count: self.cast_tiles.count(), runs: runs, per_tiles: per_tiles, args: mut self.args), over: runs)
         for r in 0..runs {
-            let first = r * per
-            let cnt = min(per, max_total - first)
-            dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), cast_slots: self.cast_slots.items(), cast_count: self.cast_slots.count(), first: first, count: cnt, depth: mut self.depth), groups: self.args.at(r), most: (cnt + 63) / 64)
+            let first_tile = r * per_tiles
+            let cnt_tiles = min(per_tiles, max_tiles - first_tile)
+            dispatch(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), cast_count: self.cast_tiles.count(), first_tile: first_tile, count_tiles: cnt_tiles, depth: mut self.depth), groups: self.args.at(r), most: (cnt_tiles + TILES_PER_GROUP - 1) / TILES_PER_GROUP)
         }
     }
 }
@@ -1164,4 +1373,52 @@ fn flat_quad_patch_matches_analytical_irradiance() {
     // Receiver behind the patch plane gets zero light.
     let (back, _wb) = patch_irradiance(pt, vec3(0.0, 0.0, -0.5), vec3(0.0, 0.0, 1.0))
     assert(back.x == 0.0, f"backface must get 0, got {back.x}")
+}
+
+@test
+fn projected_cone_covers_every_ray_through_moved_sphere() {
+    // Test multiple moved sphere positions (centered, grazing cube edges/corners, close) and verify
+    // every shadow-cube ray whose line intersects the sphere is covered by `face_tile_mask`.
+    let cases = [
+        vec4(4.0, 0.5, -1.2, 0.35),
+        vec4(-3.0, 2.8, 2.9, 0.45),
+        vec4(0.2, -5.0, 0.1, 0.25),
+        vec4(1.1, 1.1, 1.1, 0.60),
+    ]
+    var total_marked: u32 = 0
+    for c in cases {
+        let rel = c.xyz
+        let r = c.w
+        var masks = [vec2u(0); 6]
+        for f in 0..6 {
+            masks[f] = face_tile_mask(rel, r, f)
+            for t in 0..32 {
+                if (masks[f].x >> t) & 1 != 0 {
+                    total_marked += 1
+                }
+                if (masks[f].y >> t) & 1 != 0 {
+                    total_marked += 1
+                }
+            }
+        }
+        // Every texel ray intersecting the sphere must be marked.
+        for f in 0..6 {
+            for y in 0..FACE {
+                for x in 0..FACE {
+                    let w = cube_way(f, (f32(x) + 0.5) / f32(FACE), (f32(y) + 0.5) / f32(FACE))
+                    let proj = dot(rel, w)
+                    if proj > 0.0 {
+                        let d2 = dot(rel, rel) - proj * proj
+                        if d2 <= r * r {
+                            let tile = (y / CUBE_TILE) * TILES_SIDE + (x / CUBE_TILE)
+                            let bit = if tile < 32 { (masks[f].x >> tile) & 1 } else { (masks[f].y >> (tile - 32)) & 1 }
+                            assert(bit != 0, f"missed face {f} tile ({x / CUBE_TILE},{y / CUBE_TILE}) for sphere ({rel.x},{rel.y},{rel.z}) r={r}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Partial projection must mark far fewer tiles than all 4 * 384 = 1536 tiles.
+    assert(total_marked < 256, f"cone projection too loose: marked {total_marked} of 1536 tiles")
 }

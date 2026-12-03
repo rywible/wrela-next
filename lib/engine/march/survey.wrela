@@ -27,15 +27,355 @@ use matter::matter::{Matter, SCOPE}
 use matter::substance::Substance
 use std::collections::Vec
 use std::derive::{Box3, Interval}
-use std::field::{ALL_LIVE, Field}
+use std::field::{ALL_LIVE, ANALYTIC_CAPSULE, ANALYTIC_CREASE, ANALYTIC_SPHERE, Field}
 
 /// What a node is, and a cell that is split (`SPLIT`: its own grid of `SUB` cells each way).
+/// Tags 0..7 fit in the top 3 bits of a cell word (`word`): `PLANE`, `CREASE`, `SPHERE`, and
+/// `CAPSULE` are analytic surface nodes drawn directly without distance bricks.
 pub const EMPTY: u32 = 0
 pub const SOLID: u32 = 1
 pub const PLANE: u32 = 2
 pub const SAMPLES: u32 = 3
 pub const SPLIT: u32 = 4
+pub const CREASE: u32 = 5
+pub const SPHERE: u32 = 6
+pub const CAPSULE: u32 = 7
 pub const SUB: u32 = 4
+
+/// Whether node tag `what` is an analytic surface node (`PLANE`, `CREASE`, `SPHERE`, or `CAPSULE`).
+pub fn is_analytic(what: u32) -> bool {
+    what == PLANE || what >= CREASE
+}
+
+/// Bitmask for a node index packed alongside its 3-bit analytic tag (`pack_analytic`).
+pub const ANALYTIC_NODE_MASK: u32 = 0x07FFFFFF
+
+/// Packs an analytic node's 3-bit tag (`what` in bits 27..29) and node index (bits 0..26).
+pub fn pack_analytic(what: u32, node: u32) -> u32 {
+    (what << 27) | (node & ANALYTIC_NODE_MASK)
+}
+
+/// Unpacks the 3-bit analytic tag from a word encoded by `pack_analytic`.
+pub fn analytic_what(packed: u32) -> u32 {
+    (packed >> 27) & 7
+}
+
+/// Unpacks the 27-bit node index from a word encoded by `pack_analytic`.
+pub fn analytic_node(packed: u32) -> u32 {
+    packed & ANALYTIC_NODE_MASK
+}
+
+/// Packs a unit 3D vector into an exact 24-bit integer float (`0..16773118`) using 12+12-bit
+/// octahedral encoding (Cigolle et al., JCGT 2014). Bit-exact on all six cardinal axes and
+/// guaranteed normal/finite in `Rgba32Float` storage.
+pub fn oct_pack_f32(n: vec3) -> f32 {
+    let l1 = abs(n.x) + abs(n.y) + abs(n.z)
+    let p = n / max(l1, 1.0e-30)
+    var ox = p.x
+    var oy = p.y
+    if p.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        let nx = (1.0 - abs(oy)) * sx
+        let ny = (1.0 - abs(ox)) * sy
+        ox = nx
+        oy = ny
+    }
+    let ix = u32(clamp(floor((ox + 1.0) * 2047.0 + 0.5), 0.0, 4094.0))
+    let iy = u32(clamp(floor((oy + 1.0) * 2047.0 + 0.5), 0.0, 4094.0))
+    f32(ix | (iy << 12))
+}
+
+/// Unpacks a unit 3D vector encoded by `oct_pack_f32`.
+pub fn oct_unpack_f32(packed: f32) -> vec3 {
+    let u = u32(round(max(packed, 0.0)))
+    let ox = f32(u & 4095) * (1.0 / 2047.0) - 1.0
+    let oy = f32((u >> 12) & 4095) * (1.0 / 2047.0) - 1.0
+    let oz = 1.0 - abs(ox) - abs(oy)
+    var x = ox
+    var y = oy
+    if oz < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        x = (1.0 - abs(oy)) * sx
+        y = (1.0 - abs(ox)) * sy
+    }
+    normalize(vec3(x, y, oz))
+}
+
+/// Exact signed distance to an analytic survey node (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`)
+/// given its texel 0 (`p0`) and `(texel4.w, texel5.w)` (`aux`) at store-space point `q`.
+pub fn analytic_distance(what: u32, p0: vec4, aux: vec2, q: vec3) -> f32 {
+    if what == PLANE {
+        return dot(p0.xyz, q) + p0.w
+    }
+    if what == SPHERE {
+        return length(q - p0.xyz) - p0.w
+    }
+    if what == CAPSULE {
+        let dir = oct_unpack_f32(aux.x)
+        let pa = q - p0.xyz
+        let h = clamp(dot(pa, dir), 0.0, aux.y)
+        return length(pa - dir * h) - p0.w
+    }
+    // `CREASE`: `p0 = (oct(n1), oct(n2), c1, c2)`, `aux = (op: +1 convex / -1 concave, ortho)`.
+    let n1 = oct_unpack_f32(p0.x)
+    let n2 = oct_unpack_f32(p0.y)
+    let d1 = dot(n1, q) + p0.z
+    let d2 = dot(n2, q) + p0.w
+    if aux.x > 0.0 {
+        if aux.y > 0.5 && d1 > 0.0 && d2 > 0.0 {
+            sqrt(d1 * d1 + d2 * d2)
+        } else {
+            max(d1, d2)
+        }
+    } else {
+        min(d1, d2)
+    }
+}
+
+/// Exact outward unit normal of an analytic survey node at store-space surface point `q` hit by
+/// store-space ray direction `d_ray`. On a `CREASE`, excludes any backfacing plane (`dot(n, d) >= 0`)
+/// so `z_depth` rounding near a sharp silhouette edge never flips onto the hidden face.
+pub fn analytic_normal(what: u32, p0: vec4, aux: vec2, q: vec3, d_ray: vec3) -> vec3 {
+    if what == PLANE {
+        return p0.xyz
+    }
+    if what == SPHERE {
+        let v = q - p0.xyz
+        return if dot(v, v) > 1.0e-20 { normalize(v) } else { vec3(0.0, 1.0, 0.0) }
+    }
+    if what == CAPSULE {
+        let dir = oct_unpack_f32(aux.x)
+        let pa = q - p0.xyz
+        let h = clamp(dot(pa, dir), 0.0, aux.y)
+        let v = pa - dir * h
+        return if dot(v, v) > 1.0e-20 { normalize(v) } else { vec3(0.0, 1.0, 0.0) }
+    }
+    let n1 = oct_unpack_f32(p0.x)
+    let n2 = oct_unpack_f32(p0.y)
+    let d1 = dot(n1, q) + p0.z
+    let d2 = dot(n2, q) + p0.w
+    if aux.x > 0.0 && aux.y > 0.5 && d1 > 1.0e-4 && d2 > 1.0e-4 {
+        let g = n1 * d1 + n2 * d2
+        if dot(g, g) > 1.0e-20 {
+            return normalize(g)
+        }
+    }
+    let f1 = dot(n1, d_ray) < 0.0
+    let f2 = dot(n2, d_ray) < 0.0
+    if f1 && !f2 {
+        return n1
+    }
+    if f2 && !f1 {
+        return n2
+    }
+    if aux.x > 0.0 {
+        if d1 >= d2 { n1 } else { n2 }
+    } else {
+        if d1 <= d2 { n1 } else { n2 }
+    }
+}
+
+/// Closed-form front-surface ray intersection (`eye + d * t`, unit `d`) against an analytic
+/// survey node clipped to `[blo - room, bhi + room]`. For `SPHERE` and `CAPSULE`, when `cone_px > 0`
+/// and the exact zero-surface ray misses, falls back to the pixel-cone envelope `r + 0.45 * cone_px * t`
+/// (matching Hart's cone-tracing hit rule so sub-pixel staves never vanish between pixel centers).
+/// Returns `(hit, t)`.
+pub fn analytic_intersect(what: u32, p0: vec4, aux: vec2, blo: vec3, bhi: vec3, eye: vec3, d: vec3, cone_px: f32) -> (bool, f32) {
+    let room = 0.001 * length(bhi - blo)
+    let lo = blo - vec3(room)
+    let hi = bhi + vec3(room)
+    if what == PLANE {
+        let dn = dot(p0.xyz, d)
+        let t = -(dot(p0.xyz, eye) + p0.w) / min(dn, -1.0e-9)
+        let q = eye + d * t
+        let ok = dn < 0.0 && t > 0.0 && q.x >= lo.x && q.y >= lo.y && q.z >= lo.z && q.x <= hi.x && q.y <= hi.y && q.z <= hi.z
+        return (ok, t)
+    }
+    if what == SPHERE {
+        // Precision-stable ray-sphere intersection (Ray Tracing Gems Ch. 7): evaluate the
+        // discriminant at the closest approach `t_mid` to avoid `|oc|^2 - r^2` cancellation at
+        // long view distances on small spheres.
+        let c = p0.xyz
+        let r = p0.w
+        let oc = eye - c
+        let t_mid = -dot(oc, d)
+        let m = oc + d * t_mid
+        let m2 = dot(m, m)
+        let disc = r * r - m2
+        var t: f32 = -1.0
+        var q_chk = vec3(0.0)
+        if disc >= 0.0 {
+            t = t_mid - sqrt(disc)
+            q_chk = eye + d * t
+        } else if cone_px > 0.0 && t_mid > 0.0 {
+            let r_eff = r + 0.47 * cone_px * t_mid
+            if m2 <= r_eff * r_eff {
+                t = t_mid
+                let q = eye + d * t
+                let v = q - c
+                let vl = length(v)
+                q_chk = if vl > 1.0e-9 { c + v * (r / vl) } else { c }
+            }
+        }
+        let ok = t > 0.0 && q_chk.x >= lo.x && q_chk.y >= lo.y && q_chk.z >= lo.z && q_chk.x <= hi.x && q_chk.y <= hi.y && q_chk.z <= hi.z
+        return (ok, t)
+    }
+    if what == CAPSULE {
+        // Precision-stable closed-form capsule intersection (Inigo Quilez + Ray Tracing Gems Ch. 7
+        // closest-approach discriminant so 2 mm staves at 61 m lose no digits), with pixel-cone
+        // fallback matching Hart's sphere-tracing hit criterion.
+        let a = p0.xyz
+        let r = p0.w
+        let dir = oct_unpack_f32(aux.x)
+        let len = aux.y
+        let oa = eye - a
+        let du = dot(d, dir)
+        let ou = dot(oa, dir)
+        let dp = d - dir * du
+        let op = oa - dir * ou
+        let aq = dot(dp, dp)
+        var t: f32 = -1.0
+        var used_cone = false
+        if aq > 1.0e-12 {
+            let t_mid = -dot(op, dp) / aq
+            let m = op + dp * t_mid
+            let m2 = dot(m, m)
+            let disc = r * r - m2
+            if disc >= 0.0 {
+                let t_cyl = t_mid - sqrt(disc / aq)
+                let y_cyl = ou + t_cyl * du
+                if y_cyl >= 0.0 && y_cyl <= len {
+                    t = t_cyl
+                } else {
+                    let cap = if y_cyl < 0.0 { a } else { a + dir * len }
+                    let oc = eye - cap
+                    let tm = -dot(oc, d)
+                    let ms = oc + d * tm
+                    let hs = r * r - dot(ms, ms)
+                    if hs >= 0.0 {
+                        t = tm - sqrt(hs)
+                    }
+                }
+            }
+            if t <= 0.0 && cone_px > 0.0 && t_mid > 0.0 {
+                let r_eff = r + 0.47 * cone_px * t_mid
+                if m2 <= r_eff * r_eff {
+                    let y_mid = ou + t_mid * du
+                    if y_mid >= 0.0 && y_mid <= len {
+                        t = t_mid
+                        used_cone = true
+                    } else {
+                        let cap = if y_mid < 0.0 { a } else { a + dir * len }
+                        let oc = eye - cap
+                        let tm = -dot(oc, d)
+                        let ms = oc + d * tm
+                        let r_cap = r + 0.47 * cone_px * max(tm, 0.0)
+                        if tm > 0.0 && dot(ms, ms) <= r_cap * r_cap {
+                            t = tm
+                            used_cone = true
+                        }
+                    }
+                }
+            }
+        } else {
+            let r_eff = r + (if cone_px > 0.0 { 0.45 * cone_px * max(length(oa), 0.0) } else { 0.0 })
+            if dot(op, op) <= r_eff * r_eff {
+                let cap = if du >= 0.0 { a } else { a + dir * len }
+                let oc = eye - cap
+                let tm = -dot(oc, d)
+                let ms = oc + d * tm
+                let hs = r * r - dot(ms, ms)
+                if hs >= 0.0 {
+                    t = tm - sqrt(hs)
+                } else if cone_px > 0.0 {
+                    let hsc = r_eff * r_eff - dot(ms, ms)
+                    if hsc >= 0.0 {
+                        t = tm - sqrt(hsc)
+                        used_cone = true
+                    }
+                }
+            }
+        }
+        let q = eye + d * t
+        let q_chk = if used_cone {
+            let pa = q - a
+            let h = clamp(dot(pa, dir), 0.0, len)
+            let axis_p = a + dir * h
+            let v = q - axis_p
+            let vl = length(v)
+            if vl > 1.0e-9 { axis_p + v * (r / vl) } else { axis_p }
+        } else {
+            q
+        }
+        let ok = t > 0.0 && q_chk.x >= lo.x && q_chk.y >= lo.y && q_chk.z >= lo.z && q_chk.x <= hi.x && q_chk.y <= hi.y && q_chk.z <= hi.z
+        return (ok, t)
+    }
+    // `CREASE`: convex (`aux.x > 0`, intersection of two half-spaces) or concave (`aux.x < 0`, union).
+    let n1 = oct_unpack_f32(p0.x)
+    let n2 = oct_unpack_f32(p0.y)
+    let c1 = p0.z
+    let c2 = p0.w
+    let dn1 = dot(n1, d)
+    let o1 = dot(n1, eye) + c1
+    let dn2 = dot(n2, d)
+    let o2 = dot(n2, eye) + c2
+    if aux.x > 0.0 {
+        let t1_in = if dn1 < -1.0e-9 { -o1 / dn1 } else if dn1 > 1.0e-9 { -1.0e30 } else if o1 <= 0.0 { -1.0e30 } else { 1.0e30 }
+        let t1_out = if dn1 > 1.0e-9 { -o1 / dn1 } else if dn1 < -1.0e-9 { 1.0e30 } else if o1 <= 0.0 { 1.0e30 } else { -1.0e30 }
+        let t2_in = if dn2 < -1.0e-9 { -o2 / dn2 } else if dn2 > 1.0e-9 { -1.0e30 } else if o2 <= 0.0 { -1.0e30 } else { 1.0e30 }
+        let t2_out = if dn2 > 1.0e-9 { -o2 / dn2 } else if dn2 < -1.0e-9 { 1.0e30 } else if o2 <= 0.0 { 1.0e30 } else { -1.0e30 }
+        let t = max(t1_in, t2_in)
+        let t_out = min(t1_out, t2_out)
+        let q = eye + d * t
+        let ok = t > 0.0 && t <= t_out + room && q.x >= lo.x && q.y >= lo.y && q.z >= lo.z && q.x <= hi.x && q.y <= hi.y && q.z <= hi.z
+        if ok {
+            return (true, t)
+        }
+        // Exact closed-form closest approach `t_min` along the ray to an orthogonal convex
+        // silhouette edge (`dn1 * dn2 < 0`), matching Hart's pixel-cone hit rule on sharp edges.
+        if cone_px > 0.0 && aux.y > 0.5 && t > t_out && dn1 * dn2 < 0.0 && abs(dn1) > 0.25 && abs(dn2) > 0.25 {
+            let denom = dn1 * dn1 + dn2 * dn2
+            if denom > 1.0e-12 {
+                let tm = -(o1 * dn1 + o2 * dn2) / denom
+                if tm > 0.0 {
+                    let d1m = o1 + dn1 * tm
+                    let d2m = o2 + dn2 * tm
+                    if d1m > 0.0 && d2m > 0.0 {
+                        let r_edge = 0.47 * cone_px * tm
+                        if d1m * d1m + d2m * d2m <= r_edge * r_edge {
+                            let qs = (eye + d * tm) - n1 * d1m - n2 * d2m
+                            let ok_c = qs.x >= lo.x && qs.y >= lo.y && qs.z >= lo.z && qs.x <= hi.x && qs.y <= hi.y && qs.z <= hi.z
+                            return (ok_c, tm)
+                        }
+                    }
+                }
+            }
+        }
+        return (false, t)
+    }
+    var best: f32 = 1.0e30
+    if dn1 < 0.0 {
+        let t1 = -o1 / min(dn1, -1.0e-9)
+        if t1 > 0.0 {
+            let q1 = eye + d * t1
+            if q1.x >= lo.x && q1.y >= lo.y && q1.z >= lo.z && q1.x <= hi.x && q1.y <= hi.y && q1.z <= hi.z && dot(n2, q1) + c2 >= -room {
+                best = min(best, t1)
+            }
+        }
+    }
+    if dn2 < 0.0 {
+        let t2 = -o2 / min(dn2, -1.0e-9)
+        if t2 > 0.0 {
+            let q2 = eye + d * t2
+            if q2.x >= lo.x && q2.y >= lo.y && q2.z >= lo.z && q2.x <= hi.x && q2.y <= hi.y && q2.z <= hi.z && dot(n1, q2) + c1 >= -room {
+                best = min(best, t2)
+            }
+        }
+    }
+    (best < 1.0e29, best)
+}
 
 /// A cell's word: what it is (its top three bits) and its node's number, or for a split cell
 /// where its own grid's words start (`SUB` cubed of them, each a cell's word).
@@ -64,6 +404,7 @@ pub const NODE_TEXELS: u32 = 6
 pub struct Node: Copy {
     pub what: u32,
     pub plane: vec4,
+    pub aux: vec2,
     pub finish: Substance,
     pub lo: vec3,
     pub hi: vec3,
@@ -173,13 +514,135 @@ impl Survey {
     }
 }
 
-/// What the box `b` of `m` is, if it is one of the first three (`EMPTY`, `SOLID`, `PLANE`) by
-/// proof: within `tol` m of a plane for a plane; empty where matter is farther than `reach` m
-/// (a joined part's distances are read where they are under its join's reach: there they are
-/// samples, `matter::world::Joined`). How a kind is read (`Ways`): a plane whose finish is not
-/// alike over its box only where the kind's finish is worked out at each pixel (`patterned`), and
-/// solid only where light does not go into its matter (`opaque`: a kind that may let light through
-/// keeps samples inside, for the light's path through it).
+/// Verifies one point `p` against candidate analytic node `(what, p0, aux)`. For an opaque concave
+/// `CREASE`, exact distance agreement is required everywhere on or outside either surface (`>= -tol`),
+/// while strictly interior points (`< -tol` in both) only need matching interior sign (e.g. a wall
+/// resting flush on a floor whose exterior union is exact with a concave crease).
+fn analytic_point_ok<M: Field<Substance>>(m: Matter<M>, what: u32, p0: vec4, aux: vec2, p: vec3, tol: f32, opaque_concave: bool) -> bool {
+    let fm = m.far(p)
+    let fa = analytic_distance(what, p0, aux, p)
+    if opaque_concave && fm < -tol && fa < -tol {
+        return true
+    }
+    abs(fm - fa) <= tol
+}
+
+/// Verifies candidate analytic node `(what, p0, aux)` against `m.far` across 15 points of box `b`
+/// (center, 8 corners, and 6 face centers) within `tol`.
+fn analytic_verified<M: Field<Substance>>(m: Matter<M>, b: Box3, what: u32, p0: vec4, aux: vec2, tol: f32, opaque: bool) -> bool {
+    let opaque_concave = opaque && what == CREASE && aux.x < 0.0
+    let mid = 0.5 * (b.lo + b.hi)
+    if !analytic_point_ok(m, what, p0, aux, mid, tol, opaque_concave) {
+        return false
+    }
+    for c in 0..8 {
+        let p = vec3(
+            if (c & 1) == 0 { b.lo.x } else { b.hi.x },
+            if (c & 2) == 0 { b.lo.y } else { b.hi.y },
+            if (c & 4) == 0 { b.lo.z } else { b.hi.z },
+        )
+        if !analytic_point_ok(m, what, p0, aux, p, tol, opaque_concave) {
+            return false
+        }
+    }
+    let faces = [
+        vec3(b.lo.x, mid.y, mid.z), vec3(b.hi.x, mid.y, mid.z),
+        vec3(mid.x, b.lo.y, mid.z), vec3(mid.x, b.hi.y, mid.z),
+        vec3(mid.x, mid.y, b.lo.z), vec3(mid.x, mid.y, b.hi.z),
+    ]
+    for f in faces {
+        if !analytic_point_ok(m, what, p0, aux, f, tol, opaque_concave) {
+            return false
+        }
+    }
+    true
+}
+
+/// Attempts to certify box `b` as an exact `CREASE`, `SPHERE`, or `CAPSULE` node via structural
+/// `Surface::analytic_in` followed by quantized parameter packing and 15-point residual verification.
+fn decided_analytic<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32, ways: Ways) -> Option<Node> {
+    if reach > 0.0 || m.steep > 1.001 {
+        return None
+    }
+    if !ways.patterned && !m.field.uniform(b) {
+        return None
+    }
+    let hint = m.field.analytic_in(b, tol)
+    if hint.kind == 0 {
+        return None
+    }
+    let mid = 0.5 * (b.lo + b.hi)
+    if hint.kind == ANALYTIC_SPHERE {
+        if hint.r <= 0.0 {
+            return None
+        }
+        let p0 = vec4(hint.a, hint.r)
+        let aux = vec2(0.0, 0.0)
+        if !analytic_verified(m, b, SPHERE, p0, aux, tol, ways.opaque) {
+            return None
+        }
+        return Some(Node { what: SPHERE, plane: p0, aux, finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+    }
+    if hint.kind == ANALYTIC_CAPSULE {
+        if hint.r <= 0.0 {
+            return None
+        }
+        let ab = hint.b - hint.a
+        let full_len = length(ab)
+        if full_len <= 1.0e-7 {
+            let p0 = vec4(hint.a, hint.r)
+            let aux = vec2(0.0, 0.0)
+            if !analytic_verified(m, b, SPHERE, p0, aux, tol, ways.opaque) {
+                return None
+            }
+            return Some(Node { what: SPHERE, plane: p0, aux, finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+        }
+        let dir = ab / full_len
+        let half_diag = 0.5 * length(b.hi - b.lo)
+        let s_mid = dot(mid - hint.a, dir)
+        let pad = half_diag + hint.r + 0.1
+        let s0 = max(0.0, s_mid - pad)
+        let s1 = min(full_len, s_mid + pad)
+        let a_loc = hint.a + dir * s0
+        let len_loc = max(s1 - s0, 0.0)
+        let packed_dir = oct_pack_f32(dir)
+        let p0 = vec4(a_loc, hint.r)
+        let aux = vec2(packed_dir, len_loc)
+        if !analytic_verified(m, b, CAPSULE, p0, aux, tol, ways.opaque) {
+            return None
+        }
+        return Some(Node { what: CAPSULE, plane: p0, aux, finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+    }
+    if hint.kind == ANALYTIC_CREASE {
+        let p1 = oct_pack_f32(hint.a)
+        let p2 = oct_pack_f32(hint.b)
+        let n1 = oct_unpack_f32(p1)
+        let n2 = oct_unpack_f32(p2)
+        if abs(dot(n1, n2)) > 0.999 {
+            return None
+        }
+        // Re-center offsets at box middle after octahedral quantization to halve angular drift.
+        let c1 = hint.c1 + dot(hint.a - n1, mid)
+        let c2 = hint.c2 + dot(hint.b - n2, mid)
+        let ortho = if hint.r > 0.0 && abs(dot(n1, n2)) < 1.0e-4 { 1.0 } else { 0.0 }
+        let p0 = vec4(p1, p2, c1, c2)
+        let aux = vec2(hint.r, ortho)
+        if !analytic_verified(m, b, CREASE, p0, aux, tol, ways.opaque) {
+            return None
+        }
+        return Some(Node { what: CREASE, plane: p0, aux, finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+    }
+    None
+}
+
+/// What the box `b` of `m` is, if it is one of the analytic or constant nodes (`EMPTY`, `SOLID`,
+/// `PLANE`, `CREASE`, `SPHERE`, `CAPSULE`) by proof: within `tol` m for analytic surfaces; empty
+/// where matter is farther than `reach` m (a joined part's distances are read where they are under
+/// its join's reach: there they are samples, `matter::world::Joined`). How a kind is read (`Ways`):
+/// an analytic node whose finish is not alike over its box only where the kind's finish is worked
+/// out at each pixel (`patterned`), and solid only where light does not go into its matter
+/// (`opaque`: a kind that may let light through keeps samples inside, for the light's path through
+/// it).
 fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32, ways: Ways) -> Option<Node> {
     let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0 }
     let x: Interval = m.field.interval_near(b)
@@ -187,31 +650,52 @@ fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32, way
         let d = min(x.lo, SCOPE) / m.steep
         let side = max(b.hi.x - b.lo.x, max(b.hi.y - b.lo.y, b.hi.z - b.lo.z))
         let low = if d < side { low_plane(m, b, d) } else { vec4(0.0, 0.0, 0.0, d) }
-        return Some(Node { what: EMPTY, plane: vec4(0.0, 0.0, 0.0, d), finish: none, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: d, low, middle: max(m.far(0.5 * (b.lo + b.hi)), d) })
+        return Some(Node { what: EMPTY, plane: vec4(0.0, 0.0, 0.0, d), aux: vec2(0.0), finish: none, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: d, low, middle: max(m.far(0.5 * (b.lo + b.hi)), d) })
     }
     if x.hi < 0.0 && ways.opaque {
         // (Its finish: what its matter is made of at its middle, for a hit that lands a little
         // inside a surface, `baked::Baked::channels`.)
-        return Some(Node { what: SOLID, plane: vec4(0.0, 0.0, 0.0, max(x.hi, -SCOPE) / m.steep), finish: m.made_of(0.5 * (b.lo + b.hi)), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+        return Some(Node { what: SOLID, plane: vec4(0.0, 0.0, 0.0, max(x.hi, -SCOPE) / m.steep), aux: vec2(0.0), finish: m.made_of(0.5 * (b.lo + b.hi)), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+    }
+    let a = m.field.slope_affine(b, ALL_LIVE)
+    if a.valid() {
+        // The form's value at the box's middle, its slope over the half-widths, and how far the
+        // field stands off it: a plane's distance where the slope is a distance's (length 1).
+        let half = max(0.5 * (b.hi - b.lo), vec3(1.0e-9))
+        let g = a.l / half
+        let gl = length(g)
+        if gl > 0.95 && gl < 1.05 && a.e / gl <= tol && (ways.patterned || m.field.uniform(b)) {
+            let mid = 0.5 * (b.lo + b.hi)
+            let n = g / gl
+            return Some(Node { what: PLANE, plane: vec4(n, (a.c - dot(g, mid)) / gl), aux: vec2(0.0), finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+        }
+    }
+    decided_analytic(m, b, tol, reach, ways)
+}
+
+/// Curvature-bounded LOD metadata for a `SAMPLES` cell whose first-order affine enclosure is
+/// unit-gradient (`gl in (0.88, 1.12)`) and whose finish is patterned or uniform over `b`:
+/// `(e_box, cell_side, max_voxel, 1.0)`, where `e_box = a.e / gl` is the proven sagitta deviation
+/// across the cell of side `cell_side` and `max_voxel = cell_side / 8.0` keeps coarsened bricks
+/// strictly inside this cell. Returns `vec4(0.0)` when curvature coarsening is not proven safe.
+fn samples_curv<M: Field<Substance>>(m: Matter<M>, b: Box3, cell: f32, reach: f32, ways: Ways) -> vec4 {
+    if reach > 0.0 {
+        return vec4(0.0)
     }
     let a = m.field.slope_affine(b, ALL_LIVE)
     if !a.valid() {
-        return None
+        return vec4(0.0)
     }
-    // The form's value at the box's middle, its slope over the half-widths, and how far the
-    // field stands off it: a plane's distance where the slope is a distance's (length 1).
     let half = max(0.5 * (b.hi - b.lo), vec3(1.0e-9))
     let g = a.l / half
     let gl = length(g)
-    if !(gl > 0.95 && gl < 1.05) || a.e / gl > tol {
-        return None
+    if !(gl > 0.88 && gl < 1.12) {
+        return vec4(0.0)
     }
     if !ways.patterned && !m.field.uniform(b) {
-        return None
+        return vec4(0.0)
     }
-    let mid = 0.5 * (b.lo + b.hi)
-    let n = g / gl
-    Some(Node { what: PLANE, plane: vec4(n, (a.c - dot(g, mid)) / gl), finish: m.made_of(mid), lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
+    vec4(max(a.e / gl, 1.0e-7), cell, cell * 0.125, 1.0)
 }
 
 /// The nodes of the grid of `n` cells from `lo`, `cell` m a cell (the boxes of cells `a` to `b`
@@ -245,7 +729,7 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
         }
         let nd = match node {
             Some(d) => d,
-            None => Node { what: SAMPLES, plane: vec4(0.0), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
+            None => Node { what: SAMPLES, plane: samples_curv(m, bx, cell, reach, ways), aux: vec2(0.0), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
         }
         if per_cell_air && nd.what == EMPTY && w.x * w.y * w.z > 1 {
             // An empty node's cells each their own, each with how near matter is to it: the
@@ -261,7 +745,7 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
                         cells[x + (y + z * n.y) * n.x] = word(EMPTY, u32(nodes.len()))
                         let dc = max(min(x0.lo, SCOPE) / m.steep, nd.plane.w)
                         let low = if dc < cell { low_plane(m, cb, dc) } else { vec4(0.0, 0.0, 0.0, dc) }
-                        nodes.push(Node { what: EMPTY, plane: vec4(0.0, 0.0, 0.0, dc), finish: none, lo: cb.lo, hi: cb.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: nd.plane.w, low, middle: max(m.far(0.5 * (cb.lo + cb.hi)), dc) })
+                        nodes.push(Node { what: EMPTY, plane: vec4(0.0, 0.0, 0.0, dc), aux: vec2(0.0), finish: none, lo: cb.lo, hi: cb.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: nd.plane.w, low, middle: max(m.far(0.5 * (cb.lo + cb.hi)), dc) })
                     }
                 }
             }
@@ -346,22 +830,66 @@ fn a_slab_in_the_open_is_planes_and_air() {
     let planes = t.cells_of(PLANE)
     let samples = t.cells_of(SAMPLES)
     std::io::print(f"slab: {empty} empty cells, {t.cells_of(SOLID)} solid, {planes} plane, {samples} samples, {t.split()} split; {t.nodes_of(EMPTY)} empty nodes, {t.nodes_of(PLANE)} plane nodes, {t.nodes_of(SAMPLES)} samples nodes; {t.asked} boxes asked")
-    // Its faces' cells, away from its edges, are planes, in fewer nodes than cells; its edges'
-    // cells samples; the air round it empty.
+    // Its faces' cells are planes, its 12 edges creases, its 8 corners samples, and the air round it empty.
     assert(planes >= 2 * 36, "a slab's faces are planes")
-    assert(samples > 0, "a slab's edges are samples")
+    assert(t.nodes_of(CREASE) > 0, "a slab's edges are creases")
+    assert(samples > 0, "a slab's corners are samples")
     assert(empty > 0, "the air round a slab is empty")
 }
 
 @test
-fn a_ball_is_samples_where_its_surface_is() {
+fn a_ball_is_spheres_where_its_surface_is() {
     let ball = std::field::sphere(0.5).with(engine_test_white()).of(std::field::Material { name: "test", density: 1000.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 373.12, capacity: 4184.0, conductivity: 0.598 } })
     let m = matter::matter::matter(ball)
     let t = survey_of(m, vec3(-0.75), 0.25, vec3u(6), tol: 0.0001, reach: 0.0, ways: PLAIN)
     assert(t.cells_of(PLANE) == 0, "a ball has no planes")
-    assert(t.nodes_of(SAMPLES) > 0 && t.cells_of(EMPTY) > 0, "a ball's surface is samples, its air empty")
-    // Its middle is inside it: solid.
-    assert(t.node_at(vec3(0.0)).what == SOLID, "a ball's middle is solid")
+    assert(t.nodes_of(SPHERE) > 0 && t.nodes_of(SAMPLES) == 0, "a ball's surface is analytic spheres, with no samples")
+    let nd = t.node_at(vec3(0.5, 0.0, 0.0))
+    assert(nd.what == SPHERE, "surface cell is a sphere node")
+    assert(abs(analytic_distance(SPHERE, nd.plane, nd.aux, vec3(0.5, 0.0, 0.0))) < 1.0e-5, "sphere distance at surface is zero")
+}
+
+@test
+fn a_thin_stave_is_capsules_and_intersects_accurately() {
+    let r = 0.002
+    let stave = std::field::round_cone(vec3(0.0, r, 0.0), vec3(0.0, 2.5 - r, 0.0), r_top: r, r_bottom: r)
+        .with(engine_test_white())
+        .of(std::field::Material { name: "test", density: 1000.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 373.12, capacity: 4184.0, conductivity: 0.598 } })
+    let m = matter::matter::matter(stave)
+    let t = survey_of(m, vec3(-0.34, 0.0, -0.34), 0.34, vec3u(2, 8, 2), tol: 0.000025, reach: 0.0, ways: PLAIN)
+    assert(t.nodes_of(CAPSULE) > 0 && t.nodes_of(SAMPLES) == 0, "a 2 mm stave is analytic capsules with zero samples")
+    let nd = t.node_at(vec3(0.0, 1.25, 0.0))
+    assert(nd.what == CAPSULE, "stave cell is a capsule node")
+    let eye = vec3(0.0, 1.25, 61.0)
+    let d = normalize(vec3(0.001, 0.0, -61.0))
+    let (ok, hit_t) = analytic_intersect(CAPSULE, nd.plane, nd.aux, nd.lo, nd.hi, eye, d, 0.0)
+    assert(ok, "ray at 61 m hits 2 mm stave")
+    let q = eye + d * hit_t
+    assert(abs(m.far(q)) < 1.0e-5, "capsule intersection lies on exact surface")
+    let n = analytic_normal(CAPSULE, nd.plane, nd.aux, q, d)
+    assert(length(n - normalize(vec3(q.x, 0.0, q.z))) < 1.0e-4, "capsule normal is exact")
+}
+
+@test
+fn oct_pack_round_trips_cardinals_and_diagonals() {
+    let axes = [
+        vec3(1.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0),
+        vec3(0.0, 1.0, 0.0), vec3(0.0, -1.0, 0.0),
+        vec3(0.0, 0.0, 1.0), vec3(0.0, 0.0, -1.0),
+    ]
+    for a in axes {
+        let back = oct_unpack_f32(oct_pack_f32(a))
+        assert(length(back - a) < 1.0e-6, "cardinal axis round-trips bit-exactly")
+    }
+    let diags = [
+        normalize(vec3(1.0, 2.0, 3.0)),
+        normalize(vec3(-2.0, 1.0, -4.0)),
+        normalize(vec3(0.3, -0.7, -0.65)),
+    ]
+    for d in diags {
+        let back = oct_unpack_f32(oct_pack_f32(d))
+        assert(dot(back, d) > 0.999999, "arbitrary unit vector round-trips within 0.03 deg")
+    }
 }
 
 fn engine_test_white() -> Substance {

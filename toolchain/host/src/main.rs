@@ -715,6 +715,18 @@ fn main() -> ExitCode {
     if argv == ["--adapter"] {
         return adapter();
     }
+    #[cfg(feature = "gpu")]
+    if let [flag, addr] = argv.as_slice()
+        && flag == "--serve"
+    {
+        return match wrela_host::serve::serve(addr) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if argv == ["--version"] {
         let revision = option_env!("WRELA_REVISION").unwrap_or("development build");
         println!("wrela-host {} ({revision})", env!("CARGO_PKG_VERSION"));

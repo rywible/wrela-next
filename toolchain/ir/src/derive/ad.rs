@@ -232,7 +232,64 @@ pub(super) fn filtered_value(
         let comps = (0..n).map(|c| if c == k { wk } else { zero }).collect();
         g.let_(body, x_ty, Expr::Construct(x_ty, comps))
     })?;
-    let value = if returns { g.let_(&mut body, ret_ty, Expr::Extract(r, 0)) } else { r };
+    let mut value = if returns { g.let_(&mut body, ret_ty, Expr::Extract(r, 0)) } else { r };
+    // When filtering a material struct carrying both `roughness: f32` and `bump: f32` (e.g.
+    // `Substance`), fold bump height-gradient slope variance across the pixel footprint into
+    // GGX roughness (Toksvig 2005; Kaplanyan & Hill 2016): `r_eff = sqrt(r^2 + var)`.
+    // Zero-width footprints (`width == 0`) and zero-bump finishes keep `roughness` bit-exact.
+    if returns
+        && let TypeDef::Struct { fields, .. } = m.types.get(ret_ty).clone()
+        && let Some(r_idx) = fields.iter().position(|(name, ty)| name == "roughness" && *ty == f32)
+        && let Some(b_idx) = fields.iter().position(|(name, ty)| name == "bump" && *ty == f32)
+    {
+        let zero = g.let_(&mut body, f32, Expr::Const(Const::F32(0.0)));
+        let eps_act = g.let_(&mut body, f32, Expr::Const(Const::F32(1.0e-6)));
+        let eps_div = g.let_(&mut body, f32, Expr::Const(Const::F32(1.0e-4)));
+        let mut s2 = zero;
+        let mut w2 = zero;
+        for k in 0..n {
+            let dk = g.let_(&mut body, ret_ty, Expr::Extract(r, 1 + k as u32));
+            let db = g.let_(&mut body, f32, Expr::Extract(dk, b_idx as u32));
+            let wk = if n == 1 { width } else { g.let_(&mut body, f32, Expr::Extract(width, k as u32)) };
+            let awk = g.let_(&mut body, f32, Expr::Builtin(Builtin::Abs, vec![wk]));
+            let safe_w = g.let_(&mut body, f32, Expr::Builtin(Builtin::Max, vec![awk, eps_div]));
+            let act = g.let_(&mut body, f32, Expr::Builtin(Builtin::Step, vec![eps_act, awk]));
+            let raw_slope = g.let_(&mut body, f32, Expr::Binary(BinOp::Div, db, safe_w));
+            let slope = g.let_(&mut body, f32, Expr::Binary(BinOp::Mul, raw_slope, act));
+            let sl2 = g.let_(&mut body, f32, Expr::Binary(BinOp::Mul, slope, slope));
+            s2 = g.let_(&mut body, f32, Expr::Binary(BinOp::Add, s2, sl2));
+            let wk2 = g.let_(&mut body, f32, Expr::Binary(BinOp::Mul, wk, wk));
+            w2 = g.let_(&mut body, f32, Expr::Binary(BinOp::Add, w2, wk2));
+        }
+        let w_len = g.let_(&mut body, f32, Expr::Builtin(Builtin::Sqrt, vec![w2]));
+        let ramp_lo = g.let_(&mut body, f32, Expr::Const(Const::F32(0.0005)));
+        let ramp_hi = g.let_(&mut body, f32, Expr::Const(Const::F32(0.005)));
+        let ramp = g.let_(&mut body, f32, Expr::Builtin(Builtin::Smoothstep, vec![ramp_lo, ramp_hi, w_len]));
+        let half = g.let_(&mut body, f32, Expr::Const(Const::F32(0.5)));
+        let var_max = g.let_(&mut body, f32, Expr::Const(Const::F32(0.25)));
+        let half_s2 = g.let_(&mut body, f32, Expr::Binary(BinOp::Mul, half, s2));
+        let raw_var = g.let_(&mut body, f32, Expr::Binary(BinOp::Mul, half_s2, ramp));
+        let var = g.let_(&mut body, f32, Expr::Builtin(Builtin::Clamp, vec![raw_var, zero, var_max]));
+        let r0 = g.let_(&mut body, f32, Expr::Extract(value, r_idx as u32));
+        let r0_sq = g.let_(&mut body, f32, Expr::Binary(BinOp::Mul, r0, r0));
+        let r_sum = g.let_(&mut body, f32, Expr::Binary(BinOp::Add, r0_sq, var));
+        let r_min_sq = g.let_(&mut body, f32, Expr::Const(Const::F32(0.0016)));
+        let one = g.let_(&mut body, f32, Expr::Const(Const::F32(1.0)));
+        let r_clamped = g.let_(&mut body, f32, Expr::Builtin(Builtin::Clamp, vec![r_sum, r_min_sq, one]));
+        let r_filt = g.let_(&mut body, f32, Expr::Builtin(Builtin::Sqrt, vec![r_clamped]));
+        let var_eps = g.let_(&mut body, f32, Expr::Const(Const::F32(1.0e-8)));
+        let has_var = g.let_(&mut body, f32, Expr::Builtin(Builtin::Step, vec![var_eps, var]));
+        let r_out = g.let_(&mut body, f32, Expr::Builtin(Builtin::Mix, vec![r0, r_filt, has_var]));
+        let mut out_fields = Vec::with_capacity(fields.len());
+        for (idx, (_, fty)) in fields.iter().enumerate() {
+            if idx == r_idx {
+                out_fields.push(r_out);
+            } else {
+                out_fields.push(g.let_(&mut body, *fty, Expr::Extract(value, idx as u32)));
+            }
+        }
+        value = g.let_(&mut body, ret_ty, Expr::Construct(ret_ty, out_fields));
+    }
     body.push(Stmt::Return(Some(value)));
     g.body = body;
     Ok(m.add_function(g))

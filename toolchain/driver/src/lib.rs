@@ -21,6 +21,8 @@ pub mod manifest;
 pub mod optimize;
 pub mod package;
 pub mod pipeline_cache;
+pub use pipeline_cache::exe_sha256_hex;
+mod test_cache;
 pub mod primer;
 pub mod query;
 pub mod reach;
@@ -176,16 +178,27 @@ impl Output {
     /// Writes the build's files into `dir`, and makes the directories they need. A symbolic
     /// link at `dir` or on any file's path refuses the whole write before anything is written.
     pub fn write_to(&self, dir: &Path) -> std::io::Result<()> {
+        self.write_to_diff(dir).map(|_| ())
+    }
+
+    /// Writes build files into `dir`, skipping files whose on-disk bytes already match, and
+    /// returns the relative paths of files that were created or modified.
+    pub fn write_to_diff(&self, dir: &Path) -> std::io::Result<Vec<String>> {
         ensure_no_symlinks(dir, self.files.iter().map(|(path, _)| path.as_str()))?;
         std::fs::create_dir_all(dir)?;
+        let mut changed = Vec::new();
         for (path, bytes) in &self.files {
             let p = dir.join(path);
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            if std::fs::read(&p).ok().as_deref() == Some(bytes.as_slice()) {
+                continue;
+            }
             std::fs::write(p, bytes)?;
+            changed.push(path.clone());
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -507,6 +520,7 @@ pub fn test_in(root: &Path, filter: Option<&str>, scope: &Scope) -> Result<TestO
             consts::TEST_FUEL,
             false,
             false,
+            false,
             scope,
         );
         match ran {
@@ -519,6 +533,7 @@ pub fn test_in(root: &Path, filter: Option<&str>, scope: &Scope) -> Result<TestO
 
 /// Why a test run stopped before it ran its tests: an exact filter matched this many, or the
 /// scope cancelled it.
+#[derive(Debug)]
 enum Stopped {
     Matched(usize),
     Cancelled,
@@ -844,6 +859,39 @@ pub fn test_exact(root: &Path, name: &str, standard_library: bool) -> Result<Tes
     on_compiler_thread(|| run_tests(root, Some(name), kind, consts::TEST_FUEL, false, true))
 }
 
+pub fn test_uncached(root: &Path, filter: Option<&str>) -> TestOutput {
+    test_with_options(root, filter, false, false, false, true).unwrap()
+}
+
+/// Runs tests with full control over standard-library mode, golden blessing, exact-match
+/// selection, and bypassing the disk test cache (`no_cache`).
+pub fn test_with_options(
+    root: &Path,
+    filter: Option<&str>,
+    standard_library: bool,
+    bless: bool,
+    exact: bool,
+    no_cache: bool,
+) -> Result<TestOutput, usize> {
+    let kind = if standard_library { PackageKind::Std } else { PackageKind::Program };
+    on_compiler_thread(|| {
+        run_tests_in(
+            root,
+            filter,
+            kind,
+            consts::TEST_FUEL,
+            bless,
+            exact,
+            no_cache,
+            &Scope::default(),
+        )
+        .map_err(|s| match s {
+            Stopped::Matched(n) => n,
+            Stopped::Cancelled => unreachable!("an unscoped run isn't cancelled"),
+        })
+    })
+}
+
 fn run_tests(
     root: &Path,
     filter: Option<&str>,
@@ -852,9 +900,11 @@ fn run_tests(
     bless: bool,
     exact: bool,
 ) -> Result<TestOutput, usize> {
-    run_tests_in(root, filter, kind, fuel, bless, exact, &Scope::default()).map_err(|s| match s {
-        Stopped::Matched(n) => n,
-        Stopped::Cancelled => unreachable!("an unscoped run isn't cancelled"),
+    run_tests_in(root, filter, kind, fuel, bless, exact, false, &Scope::default()).map_err(|s| {
+        match s {
+            Stopped::Matched(n) => n,
+            Stopped::Cancelled => unreachable!("an unscoped run isn't cancelled"),
+        }
     })
 }
 
@@ -865,6 +915,7 @@ fn run_tests_in(
     fuel: u64,
     bless: bool,
     exact: bool,
+    no_cache: bool,
     scope: &Scope,
 ) -> Result<TestOutput, Stopped> {
     let stop = || scope.stop().map_err(|_| Stopped::Cancelled);
@@ -919,9 +970,41 @@ fn run_tests_in(
             rest.iter().partition(|&&f| p.func(f).attrs.test_run.is_some());
         let mut ran = Vec::new();
         if !plain.is_empty() {
-            let (r, d) = consts::run_tests(&checked, &sources, &data, &plain, fuel);
-            ran.extend(r);
-            diagnostics.extend(d);
+            let tcache = if bless || no_cache {
+                None
+            } else {
+                test_cache::DiskTestCache::open(&sources, &data)
+            };
+            let mut misses = Vec::new();
+            let mut miss_keys = std::collections::HashMap::new();
+            if let Some(ref tc) = tcache {
+                for &f in &plain {
+                    let tfuel = p.func(f).attrs.fuel.map_or(fuel, |(v, _)| v);
+                    let key = tc.key(&checked, &sources, &data, f, tfuel);
+                    if let Some(traced) = tc.get(&key) {
+                        ran.push((f, None, traced));
+                    } else {
+                        misses.push(f);
+                        miss_keys.insert(f, key);
+                    }
+                }
+            } else {
+                misses = plain.clone();
+            }
+            if !misses.is_empty() {
+                let (r, d) = consts::run_tests(&checked, &sources, &data, &misses, fuel);
+                if let Some(ref tc) = tcache {
+                    for (f, failure, traced) in &r {
+                        if failure.is_none()
+                            && let Some(key) = miss_keys.get(f)
+                        {
+                            tc.put(key, traced);
+                        }
+                    }
+                }
+                ran.extend(r);
+                diagnostics.extend(d);
+            }
         }
         stop()?;
         if !framed.is_empty() && !has_errors(&diagnostics) {
@@ -1147,10 +1230,9 @@ fn compile_loaded_in(
                 wrela_shader::Checks::CHECKED
             };
             let checks = wrela_shader::Checks { exact: mode.exact, ..checks };
-            let pipe_cache =
-                (mode.emit && role == wrela_sema::defs::Role::Client && !mode.debug && !mode.tally)
-                    .then(|| pipeline_cache::DiskPipelineCache::open(&sources, mode.target, checks))
-                    .flatten();
+            let pipe_cache = (mode.emit && role == wrela_sema::defs::Role::Client && !mode.debug)
+                .then(|| pipeline_cache::DiskPipelineCache::open(&sources, mode.target, checks))
+                .flatten();
             // The pipeline-count query lowers as a build does, inlining and all, so it lists the
             // pipelines a build makes (a constant branch's are gone): only the back ends are
             // skipped.
@@ -1169,8 +1251,9 @@ fn compile_loaded_in(
                 // A build works out which pipelines are reached only under a condition: the
                 // manifest's tiers (§18.9).
                 pipelines = summarize(&checked, &sources, &lowered, mode.conditions || mode.emit);
-                if let Some(&(_, frame)) =
-                    lowered.cpu.exports.iter().find(|(n, _)| n == wrela_abi::EXPORT_FRAME)
+                if !mode.emit
+                    && let Some(&(_, frame)) =
+                        lowered.cpu.exports.iter().find(|(n, _)| n == wrela_abi::EXPORT_FRAME)
                 {
                     schedule = wrela_ir::schedule::schedule(&lowered.cpu, frame)
                         .into_iter()
@@ -1309,7 +1392,8 @@ fn prepare(
     if has_errors(diagnostics) {
         return consts::ConstStats::default();
     }
-    let (d, stats) = consts::compute(checked, sources, data, cache, scope.cancel.as_ref());
+    let (d, stats) =
+        consts::compute(checked, sources, data, cache, &scope.set, scope.cancel.as_ref());
     diagnostics.extend(d);
     stats
 }

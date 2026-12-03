@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Sub-second Tier 1 inner loop (`tools/dev`): edit -> daemon build -> dirty shader check ->
+warm `wrela-host --serve` 1-frame settled run -> optional PNG + multi-machine FPS diff.
+
+Usage:
+    tools/dev [--scene N] [--view V] [--size WxH] [--frames N] [--settle] [-o out.png]
+              [--timestamps] [--serial] [--tally] [--budget FILE] [--stop]
+              [--remote]   # route GPU execution to Colab L4 via `tools/colab broker`
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WRELA = os.path.join(ROOT, "toolchain/target/release/wrela")
+WRELA_HOST = os.path.join(ROOT, "toolchain/target/release/wrela-host")
+GPU_TOOL = os.path.join(ROOT, "tools/gpu")
+SERVE_ADDR = os.environ.get("WRELA_DEV_ADDR", "127.0.0.1:7755")
+SERVE_URL = f"http://{SERVE_ADDR}"
+PID_FILE = os.path.expanduser("~/.wrela/dev-host.pid")
+BROKER_URL = os.environ.get("WRELA_COLAB_BROKER", "http://127.0.0.1:7740")
+
+
+def load_serve_token():
+    env_tok = os.environ.get("WRELA_SERVE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    port = SERVE_ADDR.rsplit(":", 1)[-1]
+    tok_path = os.path.expanduser(f"~/.wrela/serve-token-{port}")
+    if os.path.isfile(tok_path):
+        try:
+            return open(tok_path).read().strip()
+        except OSError:
+            pass
+    return ""
+
+
+def http_json(url, payload=None, timeout=180.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    tok = load_serve_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers,
+        method="POST" if data is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def ensure_local_host():
+    try:
+        r = http_json(f"{SERVE_URL}/health", timeout=0.5)
+        if r.get("ok"):
+            return
+    except Exception:
+        pass
+    os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+    log_path = os.path.expanduser("~/.wrela/dev-host.log")
+    cmd = [GPU_TOOL]
+    if os.path.isfile(WRELA_HOST):
+        cmd += ["--host", WRELA_HOST]
+    cmd += ["--serve", SERVE_ADDR]
+    with open(log_path, "wb") as lf:
+        p = subprocess.Popen(
+            cmd,
+            cwd=ROOT,
+            stdout=lf,
+            stderr=lf,
+            start_new_session=True,
+        )
+    with open(PID_FILE, "w") as f:
+        f.write(str(p.pid))
+    for _ in range(600):
+        try:
+            r = http_json(f"{SERVE_URL}/health", timeout=0.5)
+            if r.get("ok"):
+                return
+        except Exception:
+            time.sleep(0.05)
+    raise RuntimeError(f"warm wrela-host --serve did not start (see {log_path})")
+
+
+def stop_local_services():
+    try:
+        http_json(f"{SERVE_URL}/shutdown", {}, timeout=2.0)
+    except Exception:
+        pass
+    if os.path.isfile(PID_FILE):
+        try:
+            pid = int(open(PID_FILE).read().strip())
+            os.killpg(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            os.remove(PID_FILE)
+        except OSError:
+            pass
+    if os.path.isfile(WRELA):
+        subprocess.run([WRELA, "daemon", "stop"], cwd=ROOT, capture_output=True)
+    print("dev: stopped local wrela daemon and warm wrela-host --serve")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Sub-second Tier 1 inner loop")
+    ap.add_argument("--pkg", default="game/scenes")
+    ap.add_argument("--scene", type=int, default=21)
+    ap.add_argument("--view", type=int, default=0)
+    ap.add_argument("--size", default="640x360")
+    ap.add_argument("--frames", type=int, default=1)
+    ap.add_argument("--settle", action="store_true", help="Run until store settles (up to 120 frames)")
+    ap.add_argument("-o", "--out", default=None, help="Save PNG of last frame")
+    ap.add_argument("--timestamps", action="store_true")
+    ap.add_argument("--serial", action="store_true")
+    ap.add_argument("--tally", action="store_true")
+    ap.add_argument("--sim", action="store_true", help="Run 9-machine wrela-sim FPS prediction after frame")
+    ap.add_argument("--baseline", default=None, help="Baseline predictions JSON for --sim delta")
+    ap.add_argument("--reset", action="store_true")
+    ap.add_argument("--budget", default=None)
+    ap.add_argument("--test", action="store_true", help="Run cached unit tests before GPU")
+    ap.add_argument("--remote", action="store_true", help="Run GPU frame on Colab L4 via broker")
+    ap.add_argument("--stop", action="store_true", help="Stop local daemon and warm GPU host")
+    args = ap.parse_args()
+
+    if args.stop:
+        stop_local_services()
+        return 0
+
+    if args.remote:
+        # Delegate to zero-local-compute `tools/colab dev` (runs build + warm GPU + sim on L4 broker
+        # with worktree-isolated `wt_id` tags so multiple worktrees never collide).
+        colab_tool = os.path.join(ROOT, "tools/colab")
+        passthrough = [a for a in sys.argv[1:] if a != "--remote"]
+        return subprocess.run([colab_tool, "dev"] + passthrough, cwd=ROOT).returncode
+
+    wrela = WRELA if os.path.isfile(WRELA) else os.path.join(ROOT, "tools/wrela")
+    target = "metal" if sys.platform == "darwin" else "vulkan"
+    w, h = (int(x) for x in args.size.split("x"))
+    wt_id = os.environ.get("WRELA_WT_ID") or hashlib.sha256(os.path.realpath(ROOT).encode()).hexdigest()[:10]
+    scene_key = f"{wt_id}_s{args.scene}_v{args.view}_{target}_{'tally' if args.tally else 'std'}"
+    build_dir = os.path.expanduser(f"~/.wrela/dev-builds/{scene_key}")
+
+    t_total0 = time.monotonic()
+
+    # 1. Optional cached unit tests.
+    t_test_ms = 0.0
+    if args.test:
+        t0 = time.monotonic()
+        r = subprocess.run([wrela, "daemon", "test", "lib/engine"], cwd=ROOT, text=True, capture_output=True)
+        t_test_ms = (time.monotonic() - t0) * 1000.0
+        if r.returncode != 0:
+            sys.stderr.write(r.stdout + r.stderr)
+            return r.returncode
+
+    # 2. Incremental daemon build.
+    t0 = time.monotonic()
+    bcmd = [
+        wrela,
+        "daemon",
+        "build",
+        args.pkg,
+        "-o",
+        build_dir,
+        "--target",
+        target,
+        "--set",
+        f"SCENE={args.scene}",
+        "--set",
+        f"VIEW={args.view}",
+        "--json",
+    ]
+    if args.tally:
+        bcmd.append("--tally")
+    if args.budget:
+        bcmd += ["--budget", args.budget]
+    br = subprocess.run(bcmd, cwd=ROOT, text=True, capture_output=True)
+    t_build_ms = (time.monotonic() - t0) * 1000.0
+    if br.returncode != 0:
+        sys.stderr.write(br.stderr or br.stdout)
+        return br.returncode
+    binfo = json.loads(br.stdout)
+    changed = binfo.get("changed", [])
+
+    # 3. Dirty-only offline shader validation (incremental dirty sets of 1..16 shaders).
+    t0 = time.monotonic()
+    dirty_shaders = [f for f in changed if f.endswith(".metal") or f.endswith(".spv")]
+    t_shader_ms = 0.0
+    if 0 < len(dirty_shaders) <= 16 and (target == "metal" and sys.platform == "darwin"):
+        sr = subprocess.run(
+            [wrela, "shaders", build_dir, "--only", ",".join(dirty_shaders)],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+        )
+        t_shader_ms = (time.monotonic() - t0) * 1000.0
+        if sr.returncode != 0:
+            sys.stderr.write(sr.stdout + sr.stderr)
+            return sr.returncode
+
+    # 4. Warm GPU execution (local host; `--remote` already delegated to `tools/colab dev` above).
+    t0 = time.monotonic()
+    rpc_req = {
+        "build_dir": build_dir,
+        "scene_key": scene_key,
+        "frames": 120 if args.settle else args.frames,
+        "size": [w, h],
+        "fps": 60.0,
+        "until": "settled" if args.settle else None,
+        "timestamps": args.timestamps,
+        "serial": args.serial,
+        "reset": args.reset,
+        "png_out": os.path.abspath(args.out) if args.out else None,
+        "png_base64": False,
+    }
+
+    log_path = os.path.expanduser("~/.wrela/dev-host.log")
+    ensure_local_host()
+    log_offset = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
+    gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+
+    t_gpu_ms = (time.monotonic() - t0) * 1000.0
+    t_total_ms = (time.monotonic() - t_total0) * 1000.0
+
+    if not gresp.get("ok"):
+        print(f"dev: GPU error: {gresp.get('error')}", file=sys.stderr)
+        return 1
+
+    mode = "hot-swap" if gresp.get("hot_swapped") else "cold/restart"
+    print(
+        f"dev[local] scene={args.scene} view={args.view} ({mode}, {gresp.get('compiled_pipelines', 0)} compiled, "
+        f"frame={gresp.get('frame_index')}): "
+        f"total={t_total_ms:.1f} ms (build={t_build_ms:.1f} ms, shaders={t_shader_ms:.1f} ms, "
+        f"swap={gresp.get('swap_ms', 0):.1f} ms, run={gresp.get('run_ms', 0):.1f} ms, rpc={t_gpu_ms:.1f} ms)"
+    )
+    if args.test:
+        print(f"  tests={t_test_ms:.1f} ms")
+    if gresp.get("timings") and isinstance(gresp["timings"], dict):
+        for sp in gresp["timings"].get("spans", []):
+            print(f"  frame {sp['frame']:>4}  span {sp['span_ms']:.3f} ms")
+    for line in gresp.get("logs", []):
+        print(f"  wrela: {line}")
+
+    if args.sim or args.tally:
+        cost_tool = os.path.join(ROOT, "tools/cost")
+        scmd = [cost_tool, "--sim", build_dir]
+        tally_tmp = None
+        if args.tally and os.path.isfile(log_path):
+            with open(log_path, "rb") as lf:
+                lf.seek(log_offset)
+                chunk = lf.read().decode("utf-8", errors="replace")
+            if "tally frame " in chunk:
+                import tempfile
+                tf = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
+                tf.write(chunk)
+                tf.close()
+                tally_tmp = tf.name
+                scmd += ["--tally-log", tally_tmp]
+        if args.baseline:
+            scmd += ["--baseline", args.baseline]
+        try:
+            subprocess.run(scmd, cwd=ROOT)
+        finally:
+            if tally_tmp:
+                try:
+                    os.remove(tally_tmp)
+                except OSError:
+                    pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

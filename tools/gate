@@ -179,6 +179,9 @@ def say(msg):
     print(f"gate: {msg}", file=sys.stderr, flush=True)
 
 
+IS_METAL = sys.platform == "darwin" and not os.environ.get("WRELA_COLAB")
+
+
 class Results:
     def __init__(self, marks, update):
         self.marks = marks
@@ -193,12 +196,20 @@ class Results:
 
     def hold(self, key, what, now, room=0.0, share=None, unit=""):
         """`now` held to the mark at `key`: no more than it and its room (`share` of itself and
-        `room` flat). With no mark yet, or --update, what was measured is the mark."""
-        self.new[key] = now
-        mark = self.marks.get(key)
+        `room` flat). With no mark yet, or --update, what was measured is the mark.
+
+        On non-Metal (e.g. Colab Linux NVIDIA Vulkan), timing marks (`ms`) are tracked separately
+        under `vulkan/<key>` so M4 Metal timing marks in `tools/gate.json` are never compared
+        against or overwritten by a different GPU backend.
+        """
+        eff_key = f"vulkan/{key}" if (not IS_METAL and unit.strip() == "ms") else key
+        self.new[eff_key] = now
+        mark = self.marks.get(eff_key)
         if mark is None or self.update:
-            self.row(what, "none" if mark is None else f"{mark:g}{unit}", f"{now:g}{unit}", True,
-                     "marked" if self.update or mark is None else "")
+            note = "marked" if (self.update or mark is None) else ""
+            if not IS_METAL and unit.strip() == "ms" and mark is None:
+                note = "vulkan mark"
+            self.row(what, "none" if mark is None else f"{mark:g}{unit}", f"{now:g}{unit}", True, note)
             return
         most = mark * (1.0 + (share or 0.0)) + room
         self.row(what, f"{mark:g}{unit}", f"{now:g}{unit}", now <= most + 1.0e-9,
@@ -1019,8 +1030,13 @@ def main():
     for what, mark, now, ok, note in res.rows:
         print(f"  {'ok  ' if ok else 'FAIL'} {what:<42} {mark:>22} -> {now:<22} {note}")
     print("gate: times: " + ", ".join(f"{k} {v:.0f} s" for k, v in times.items()))
-    # Marks are set where there were none, and where --update asks.
-    fresh = {k: v for k, v in res.new.items() if opts["update"] or k not in marks}
+    # Marks are set where there were none (on Metal) and where --update asks (on non-Metal, never
+    # dirty tools/gate.json implicitly without --update).
+    fresh = {
+        k: v
+        for k, v in res.new.items()
+        if opts["update"] or (IS_METAL and k not in marks)
+    }
     if fresh:
         marks.update(fresh)
         with open(MARKS, "w") as f:

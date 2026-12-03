@@ -30,6 +30,7 @@ pub struct Matter<M>: Copy + GpuData {
     pub field: M,
     pub steep: f32,
     pub slope: f32,
+    pub scope: f32,
     pub held: vec4,
 }
 
@@ -42,8 +43,12 @@ pub fn matter<M: Field<Substance>>(field: M) -> Matter<M> {
             "engine::matter: a field that states no steepness can't be asked how far it is: build it from std::field's parts, which state theirs",
         )
     }
+    let s = max(steep, 1.0)
+    // Where the same Lipschitz bound holds out to 10 m, brick prep and baking can skip provably
+    // air/solid octants beyond `SCOPE / steep` without clamping distant values prematurely.
+    let scope = if field.lipschitz(10.0) <= s * 1.001 { 10.0 } else { SCOPE }
     let b: Bound = field.bound()
-    Matter { field, steep: max(steep, 1.0), slope: b.slope, held: vec4(b.centre, b.radius) }
+    Matter { field, steep: s, slope: b.slope, scope, held: vec4(b.centre, b.radius) }
 }
 
 /// How far the facing's fallback looks to either side (m), where the field's own gradient
@@ -57,6 +62,22 @@ impl<M: Field<Substance>> Matter<M> {
     pub fn far(self, p: vec3) -> f32 {
         let v = self.field.safe_distance(p, 1.0e30, 1.0 / self.steep)
         // Outside the sphere that holds it, the field says how far it is at the least.
+        let out = self.slope * (length(p - self.held.xyz) - self.held.w)
+        max(v, out)
+    }
+
+    /// Safe 1-Lipschitz distance at `p` omitting noise octaves finer than `voxel_floor` (m),
+    /// preserving each `Held` subtree's local steepness bound.
+    pub fn far_at(self, p: vec3, voxel_floor: f32) -> f32 {
+        let v = self.field.safe_masked_at(p, std::field::ALL_LIVE, 0, 1.0e30, 1.0 / self.steep, self.scope, voxel_floor)
+        let out = self.slope * (length(p - self.held.xyz) - self.held.w)
+        max(v, out)
+    }
+
+    /// Safe 1-Lipschitz distance at `p` using pruned mask `live` and LOD `voxel_floor` (m),
+    /// preserving each `Held` subtree's local steepness bound.
+    pub fn far_live_at(self, p: vec3, live: std::field::Live, voxel_floor: f32) -> f32 {
+        let v = self.field.safe_masked_at(p, live, 0, 1.0e30, 1.0 / self.steep, self.scope, voxel_floor)
         let out = self.slope * (length(p - self.held.xyz) - self.held.w)
         max(v, out)
     }
@@ -143,5 +164,12 @@ impl<M: Field<Substance>> Matter<M> {
     /// distant parts of a world union by their kept bounds without compiling a fallback path.
     pub fn made_of_surface(self, p: vec3) -> Substance {
         self.field.nearer_channels(p, SCOPE, lambert(vec3(0.0))).1
+    }
+
+    /// Box-filtered surface substance over anisotropic footprint `width` (m), delegating to
+    /// `Field::channels_filtered` (analytic fields use `std::derive::filtered`; `Baked` reads
+    /// pre-filtered bricks without capturing GPU resources in a closure).
+    pub fn made_of_surface_filtered(self, p: vec3, width: vec3) -> Substance {
+        self.field.channels_filtered(p, width)
     }
 }

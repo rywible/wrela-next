@@ -65,8 +65,15 @@ struct Shared {
     /// New buffers' zeros, in pieces of at most `FILL_PIECE` bytes (`create_buffer`): submitted
     /// before the next submission, in submissions of their own (`submit_fills`).
     fills: Mutex<Vec<(Arc<RawBuffer>, u64, u64)>>,
+    /// New uncompressed images' clears, batched to at most `FILL_PIECE` bytes a submission
+    /// (`create_texture`): submitted before the next submission, in submissions of their own
+    /// (`submit_clears`), so large 3D sample atlases don't hold a work submission past the line.
+    clears: Mutex<Vec<(Arc<RawImage>, u64)>>,
     /// Command pools and buffers of submissions not yet seen done, with what they hold alive.
-    in_flight: Mutex<Vec<(SubmissionIndex, vk::CommandPool, Vec<Keep>)>>,
+    in_flight: Mutex<Vec<(SubmissionIndex, vk::CommandPool, vk::CommandBuffer, Vec<Keep>)>>,
+    /// Recycled `(CommandPool, CommandBuffer)` pairs from completed submissions (reset & reused
+    /// instead of calling `vkCreateCommandPool`/`vkDestroyCommandPool` on every encoder).
+    free_pools: Mutex<Vec<(vk::CommandPool, vk::CommandBuffer)>>,
     /// Errors: the validation layer's messages, a lost device.
     errors: Arc<Mutex<Vec<String>>>,
     /// Pipelines and layouts made for each bind group layout, freed with the device.
@@ -75,6 +82,9 @@ struct Shared {
     pipeline_cache: vk::PipelineCache,
     pipeline_cache_path: Option<std::path::PathBuf>,
     pipeline_cache_initial_len: usize,
+    /// `VK_KHR_pipeline_executable_properties` device loader when supported by the GPU driver
+    /// (NVIDIA/AMD/Intel on Linux/Windows) for Level 2 vendor register & spill statistics.
+    exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
     /// The table of views and samplers.
     table: Table,
     /// Host-visible buffers staged writes are copied into, reused once their submission is done.
@@ -171,6 +181,10 @@ enum Keep {
 /// at the slowest GPU's fill rate, so no submission of them comes near the line.
 const FILL_PIECE: u64 = 64 << 20;
 
+/// Cap on recycled command pools kept on the free list (`CLOCK_KEPT / 4`, ample for bursts of
+/// concurrent staged + render submissions without unbounded pool growth).
+const MAX_FREE_POOLS: usize = 64;
+
 enum Pending {
     /// Bytes from a staging buffer (at `at`) into a buffer.
     Buffer { staging: Arc<RawBuffer>, at: u64, dst: Arc<RawBuffer>, offset: u64, len: u64 },
@@ -186,11 +200,11 @@ enum Pending {
         origin: [u32; 3],
         extent: [u32; 3],
     },
-    /// An image zeroed (every level and layer), and put in its home layout: cleared, or, where
-    /// its format is compressed (which Vulkan clears not, VUID-vkCmdClearColorImage-image-00007),
-    /// each level copied from `zeros`, a staging buffer's zeroed bytes at `at` as many as its
-    /// first level holds (`extent`, its width, height and depth).
-    Clear { dst: Arc<RawImage>, zeros: Option<(Arc<RawBuffer>, u64, vk::Extent3D)> },
+    /// A compressed image zeroed (every level and layer), and put in its home layout: Vulkan
+    /// cannot clear compressed images (`VUID-vkCmdClearColorImage-image-00007`), so each level is
+    /// copied from `zeros`, a staging buffer's zeroed bytes at `at` as many as its first level
+    /// holds (`extent`, its width, height and depth).
+    Clear { dst: Arc<RawImage>, zeros: (Arc<RawBuffer>, u64, vk::Extent3D) },
 }
 
 impl Pending {
@@ -205,9 +219,7 @@ impl Pending {
             Pending::Texture { staging, dst, .. } => {
                 (Some(staging.buffer.as_raw()), dst.image.as_raw())
             }
-            Pending::Clear { dst, zeros } => {
-                (zeros.as_ref().map(|z| z.0.buffer.as_raw()), dst.image.as_raw())
-            }
+            Pending::Clear { dst, zeros } => (Some(zeros.0.buffer.as_raw()), dst.image.as_raw()),
         }
     }
 }
@@ -239,13 +251,20 @@ impl Drop for Owner {
         }
         drop(std::mem::take(&mut *lock(&s.pending)));
         drop(std::mem::take(&mut *lock(&s.fills)));
+        drop(std::mem::take(&mut *lock(&s.clears)));
         let flights = std::mem::take(&mut *lock(&s.in_flight));
-        for (_, pool, keep) in flights {
+        for (_, pool, _, keep) in flights {
             if pool != vk::CommandPool::null() {
                 // SAFETY: the device is idle.
                 unsafe { s.raw.destroy_command_pool(pool, None) };
             }
             drop(keep);
+        }
+        for (pool, _) in std::mem::take(&mut *lock(&s.free_pools)) {
+            if pool != vk::CommandPool::null() {
+                // SAFETY: the device is idle.
+                unsafe { s.raw.destroy_command_pool(pool, None) };
+            }
         }
         drop(std::mem::take(&mut *lock(&s.belt)));
     }
@@ -546,15 +565,22 @@ impl Device {
             let present_wait = swapchain
                 && device_has(ash::khr::present_id::NAME)
                 && device_has(ash::khr::present_wait::NAME);
+            let has_exec_props = device_has(ash::khr::pipeline_executable_properties::NAME);
             let mut device_extensions: Vec<*const i8> =
                 if swapchain { vec![ash::khr::swapchain::NAME.as_ptr()] } else { Vec::new() };
             if present_wait {
                 device_extensions.push(ash::khr::present_id::NAME.as_ptr());
                 device_extensions.push(ash::khr::present_wait::NAME.as_ptr());
             }
+            if has_exec_props {
+                device_extensions.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+            }
             let mut on_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
             let mut on_wait =
                 vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+            let mut on_exec_props =
+                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+                    .pipeline_executable_info(true);
             let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&device_extensions)
@@ -565,9 +591,14 @@ impl Device {
             if present_wait {
                 info = info.push_next(&mut on_id).push_next(&mut on_wait);
             }
+            if has_exec_props {
+                info = info.push_next(&mut on_exec_props);
+            }
             let raw = instance
                 .create_device(physical, &info, None)
                 .map_err(|e| Error(format!("Vulkan made no device: {e}")))?;
+            let exec_props = has_exec_props
+                .then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &raw));
             let queue = raw.get_device_queue(queue_family, 0);
             let mut timeline_type = vk::SemaphoreTypeCreateInfo::default()
                 .semaphore_type(vk::SemaphoreType::TIMELINE)
@@ -685,12 +716,15 @@ impl Device {
                 submitted: AtomicU64::new(0),
                 pending: Mutex::new(Vec::new()),
                 fills: Mutex::new(Vec::new()),
+                clears: Mutex::new(Vec::new()),
                 in_flight: Mutex::new(Vec::new()),
+                free_pools: Mutex::new(Vec::new()),
                 errors,
                 descriptor_pools: Mutex::new(Vec::new()),
                 pipeline_cache,
                 pipeline_cache_path,
                 pipeline_cache_initial_len,
+                exec_props,
                 table,
                 belt: Mutex::new(Belt::default()),
                 heap: Mutex::new(Heap::default()),
@@ -907,7 +941,7 @@ impl Device {
         let cube =
             desc.dimension == TextureDimension::D2 && layers % 6 == 0 && desc.width == desc.height;
         // SAFETY: an image and its memory, made and bound here.
-        let raw = unsafe {
+        let (raw, image_bytes) = unsafe {
             let d = self.raw();
             let image = d
                 .create_image(
@@ -942,39 +976,46 @@ impl Device {
             let memory = self.allocate(req, ty, true);
             d.bind_image_memory(image, memory.memory, memory.offset)
                 .expect("Vulkan bound no memory");
-            Arc::new(RawImage {
-                device: self.shared(),
-                image,
-                memory,
-                format: desc.format,
-                aspect: if depth {
-                    vk::ImageAspectFlags::DEPTH
-                } else {
-                    vk::ImageAspectFlags::COLOR
-                },
-                swapchain: false,
-                usage,
-                home: if desc.usage.storage {
-                    vk::ImageLayout::GENERAL
-                } else if depth {
-                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                } else {
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                },
-                levels,
-                layers: array,
-            })
+            (
+                Arc::new(RawImage {
+                    device: self.shared(),
+                    image,
+                    memory,
+                    format: desc.format,
+                    aspect: if depth {
+                        vk::ImageAspectFlags::DEPTH
+                    } else {
+                        vk::ImageAspectFlags::COLOR
+                    },
+                    swapchain: false,
+                    usage,
+                    home: if desc.usage.storage {
+                        vk::ImageLayout::GENERAL
+                    } else if depth {
+                        vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    },
+                    levels,
+                    layers: array,
+                }),
+                req.size,
+            )
         };
-        // A compressed format is zeroed by copies, from zeros enough for its first level.
-        let zeros = desc.format.is_compressed().then(|| {
+        // A compressed format is zeroed by copies, from zeros enough for its first level; every
+        // other image is cleared in bounded submissions of its own (`submit_clears`) before any
+        // staged write or work submission touches it.
+        if desc.format.is_compressed() {
             let bytes = desc.format.bytes_of(extent.width, extent.height)
                 * u64::from(extent.depth)
                 * u64::from(array);
             let zeros = vec![0u8; bytes as usize];
             let (staging, at) = self.staging(&zeros, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT));
-            (staging, at, extent)
-        });
-        lock(&self.0.pending).push(Pending::Clear { dst: raw.clone(), zeros });
+            lock(&self.0.pending)
+                .push(Pending::Clear { dst: raw.clone(), zeros: (staging, at, extent) });
+        } else {
+            lock(&self.0.clears).push((raw.clone(), image_bytes));
+        }
         Texture {
             raw,
             format: desc.format,
@@ -1193,13 +1234,11 @@ impl Device {
                         }]);
                         writes.push((k_set, ty, true, buffers.len() - 1));
                         held.push(Held::Buffer(buffer.raw.clone()));
-                        uses(
-                            vk::Handle::as_raw(buffer.raw.buffer),
-                            matches!(
-                                l.entries[k].ty,
-                                BindingType::Storage { read_only: false, .. }
-                            ),
+                        let is_rw = matches!(
+                            l.entries[k].ty,
+                            BindingType::Storage { read_only: false, .. }
                         );
+                        uses(vk::Handle::as_raw(buffer.raw.buffer), is_rw);
                     }
                     Resource::View(v) => {
                         images.push([vk::DescriptorImageInfo {
@@ -1283,8 +1322,17 @@ impl Device {
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(desc.module.raw.raw)
             .name(&name);
-        let info =
-            vk::ComputePipelineCreateInfo::default().stage(stage).layout(desc.layout.0.pipeline);
+        let flags = if self.0.exec_props.is_some()
+            && std::env::var_os("WRELA_PIPELINE_STATS").is_some()
+        {
+            vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+        } else {
+            vk::PipelineCreateFlags::empty()
+        };
+        let info = vk::ComputePipelineCreateInfo::default()
+            .flags(flags)
+            .stage(stage)
+            .layout(desc.layout.0.pipeline);
         // SAFETY: a pipeline from a live module and layout.
         let raw = unsafe {
             self.raw().create_compute_pipelines(self.0.pipeline_cache, &[info], None).map_err(
@@ -1295,6 +1343,55 @@ impl Device {
             raw: Arc::new(RawPipeline { device: self.shared(), raw }),
             layout: desc.layout.0.clone(),
         })
+    }
+
+    /// Queries vendor compiler statistics (registers, local scratch spills, binary size, etc.)
+    /// via `VK_KHR_pipeline_executable_properties` when supported by the Vulkan driver.
+    pub fn compute_executable_stats(
+        &self,
+        pipeline: &ComputePipeline,
+    ) -> Vec<(String, String)> {
+        let Some(ext) = &self.0.exec_props else {
+            return Vec::new();
+        };
+        let pipe_info = vk::PipelineInfoKHR::default().pipeline(pipeline.raw.raw);
+        // SAFETY: `pipeline.raw.raw` is a live Vulkan pipeline created on this device.
+        let execs = match unsafe { ext.get_pipeline_executable_properties(&pipe_info) } {
+            Ok(e) => e,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for (idx, _ex) in execs.iter().enumerate() {
+            let ex_info = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline.raw.raw)
+                .executable_index(idx as u32);
+            let Ok(stats) = (unsafe { ext.get_pipeline_executable_statistics(&ex_info) }) else {
+                continue;
+            };
+            for st in stats {
+                let name = cstr(&st.name);
+                // SAFETY: `st.format` tags the active field of `st.value`.
+                let val = unsafe {
+                    match st.format {
+                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => {
+                            format!("{}", st.value.b32 != 0)
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::INT64 => {
+                            format!("{}", st.value.i64)
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => {
+                            format!("{}", st.value.u64)
+                        }
+                        vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => {
+                            format!("{:.3}", st.value.f64)
+                        }
+                        _ => continue,
+                    }
+                };
+                out.push((name, val));
+            }
+        }
+        out
     }
 
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDesc<'_>) -> Result<RenderPipeline> {
@@ -1447,10 +1544,11 @@ impl Device {
         buffers: Vec<CommandBuffer>,
         frame: Option<(vk::Semaphore, vk::Semaphore)>,
     ) -> SubmissionIndex {
-        // New buffers' zeros first, in submissions of their own: a frame that makes large
-        // buffers pays for their zeroing outside its work's submissions (the Radeon's cold
-        // frames held the GPU past twice the line with their fills inside one).
+        // New buffers' zeros and new uncompressed images' clears first, in submissions of their
+        // own: a frame that makes large buffers or 3D sample atlases pays for their zeroing
+        // outside its work's submissions.
         self.submit_fills();
+        self.submit_clears();
         let pending = std::mem::take(&mut *lock(&self.0.pending));
         let index = self.0.submitted.fetch_add(1, Ordering::AcqRel) + 1;
         let done = self.completed();
@@ -1498,6 +1596,56 @@ impl Device {
                 // keeps it.
                 unsafe { enc.d().cmd_fill_buffer(enc.raw, dst.buffer, *at, size, 0) };
                 keep.push(Keep::Buffer(dst.clone()));
+                bytes += len;
+                k += 1;
+            }
+            let cb = enc.finish();
+            let timed: Vec<u64> = cb.clock.into_iter().collect();
+            keep.extend(cb.keep);
+            self.queue_submission(index, vec![cb.raw], vec![cb.pool], keep, timed, None);
+        }
+    }
+
+    /// The new uncompressed images' clears (`clears`), in submissions of at most `FILL_PIECE`
+    /// bytes each (an image larger than `FILL_PIECE` runs alone). They stage nothing, so the belt
+    /// is not turned for them, and every image ends in its `home` layout before any staged write
+    /// or work submission touches it.
+    fn submit_clears(&self) {
+        let clears = std::mem::take(&mut *lock(&self.0.clears));
+        let mut k = 0;
+        while k < clears.len() {
+            let index = self.0.submitted.fetch_add(1, Ordering::AcqRel) + 1;
+            let enc = CommandEncoder::new(self.clone());
+            let mut keep: Vec<Keep> = Vec::new();
+            let mut bytes = 0;
+            while k < clears.len() && (bytes == 0 || bytes + clears[k].1 <= FILL_PIECE) {
+                let (dst, len) = &clears[k];
+                let range = dst.all();
+                let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                // SAFETY: clearing a live image in a recording command buffer that keeps it.
+                unsafe {
+                    let d = enc.d();
+                    transition(d, enc.raw, dst.image, range, vk::ImageLayout::UNDEFINED, to);
+                    if dst.aspect == vk::ImageAspectFlags::DEPTH {
+                        d.cmd_clear_depth_stencil_image(
+                            enc.raw,
+                            dst.image,
+                            to,
+                            &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 },
+                            &[range],
+                        );
+                    } else {
+                        d.cmd_clear_color_image(
+                            enc.raw,
+                            dst.image,
+                            to,
+                            &vk::ClearColorValue { uint32: [0; 4] },
+                            &[range],
+                        );
+                    }
+                    transition(d, enc.raw, dst.image, range, to, dst.home);
+                }
+                keep.push(Keep::Image(dst.clone()));
                 bytes += len;
                 k += 1;
             }
@@ -1577,31 +1725,40 @@ impl Device {
             }
         }
         let mut f = lock(&self.0.in_flight);
-        // Its pools, the last holding what it keeps (none: an entry of its own, never one of a
-        // submission before it).
-        let mut entries: Vec<_> = pools.into_iter().map(|p| (index, p, Vec::new())).collect();
+        // Its pools and command buffers, the last holding what it keeps (none: an entry of its
+        // own, never one of a submission before it).
+        let mut entries: Vec<_> = pools
+            .into_iter()
+            .zip(cbs.into_iter())
+            .map(|(p, cb)| (index, p, cb, Vec::new()))
+            .collect();
         match entries.last_mut() {
-            Some(last) => last.2 = keep,
-            None => entries.push((index, vk::CommandPool::null(), keep)),
+            Some(last) => last.3 = keep,
+            None => entries.push((index, vk::CommandPool::null(), vk::CommandBuffer::null(), keep)),
         }
         f.extend(entries);
         drop(f);
         self.reclaim();
     }
 
-    /// Frees what submissions now done held.
+    /// Frees what submissions now done held and recycles their command pools for reuse.
     fn reclaim(&self) {
         let done = self.completed();
-        let freed: Vec<(SubmissionIndex, vk::CommandPool, Vec<Keep>)> = {
+        let freed: Vec<(SubmissionIndex, vk::CommandPool, vk::CommandBuffer, Vec<Keep>)> = {
             let mut f = lock(&self.0.in_flight);
-            let (gone, kept): (Vec<_>, Vec<_>) = f.drain(..).partition(|(i, _, _)| *i <= done);
+            let (gone, kept): (Vec<_>, Vec<_>) = f.drain(..).partition(|(i, _, _, _)| *i <= done);
             *f = kept;
             gone
         };
-        for (_, pool, _keep) in freed {
+        let mut recycle = lock(&self.0.free_pools);
+        for (_, pool, cb, _keep) in freed {
             if pool != vk::CommandPool::null() {
-                // SAFETY: its submission is done.
-                unsafe { self.raw().destroy_command_pool(pool, None) };
+                if cb != vk::CommandBuffer::null() && recycle.len() < MAX_FREE_POOLS {
+                    recycle.push((pool, cb));
+                } else {
+                    // SAFETY: its submission is done.
+                    unsafe { self.raw().destroy_command_pool(pool, None) };
+                }
             }
         }
     }
@@ -1759,7 +1916,12 @@ impl Drop for Shared {
         // submission is freed, then the device and the instance.
         unsafe {
             let _ = self.raw.device_wait_idle();
-            for (_, pool, _) in lock(&self.in_flight).drain(..) {
+            for (_, pool, _, _) in lock(&self.in_flight).drain(..) {
+                if pool != vk::CommandPool::null() {
+                    self.raw.destroy_command_pool(pool, None);
+                }
+            }
+            for (pool, _) in lock(&self.free_pools).drain(..) {
                 if pool != vk::CommandPool::null() {
                     self.raw.destroy_command_pool(pool, None);
                 }
@@ -2475,8 +2637,10 @@ pub struct CommandEncoder {
     clock: Option<u64>,
     /// What its commands use (groups, pipelines, resources), alive until its submission is done.
     keep: Vec<Keep>,
-    /// What its commands since the last full barrier used.
+    /// What its commands since the last GPU barrier used.
     hazards: Hazards,
+    /// True if any command in this encoder wrote to a host-mapped buffer (needs `HOST_READ` flush).
+    wrote_mappable: bool,
 }
 
 /// The resources commands since the last full barrier wrote, and read, by handle: whether the
@@ -2582,7 +2746,48 @@ fn clock_slot(seq: u64, end: bool) -> u32 {
     2 * (seq % CLOCK_KEPT as u64) as u32 + u32::from(end)
 }
 
-/// Everything before, done and visible to everything after: the full barrier between commands.
+/// Scoped GPU-only memory barrier between GPU work (compute, graphics, indirect, transfer)
+/// without stalling HOST stages or flushing device caches to PCIe.
+fn gpu_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::ALL_GRAPHICS
+                | vk::PipelineStageFlags2::ALL_TRANSFER,
+        )
+        .src_access_mask(
+            vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::DRAW_INDIRECT
+                | vk::PipelineStageFlags2::ALL_GRAPHICS
+                | vk::PipelineStageFlags2::ALL_TRANSFER,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::UNIFORM_READ
+                | vk::AccessFlags2::INDEX_READ
+                | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
+                | vk::AccessFlags2::INDIRECT_COMMAND_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_READ
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )];
+    // SAFETY: a barrier in a recording command buffer.
+    unsafe {
+        d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier))
+    };
+}
+
+/// Everything before, done and visible to everything after: full barrier for query resolves.
 fn full_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
     let barrier = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -2597,33 +2802,42 @@ fn full_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
 
 impl CommandEncoder {
     fn new(device: Device) -> CommandEncoder {
-        // SAFETY: a pool of one command buffer, begun for one submission.
+        // SAFETY: recycle a completed pool+command buffer, or allocate a fresh one.
         unsafe {
             let d = device.raw();
-            let pool = d
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(device.0.queue_family)
-                        .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                    None,
-                )
-                .expect("Vulkan made no command pool");
-            let raw = d
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .expect("Vulkan allocated no command buffer")[0];
+            let recycled = lock(&device.0.free_pools).pop();
+            let (pool, raw) = if let Some((pool, raw)) = recycled {
+                d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                    .expect("Vulkan reset command pool failed");
+                (pool, raw)
+            } else {
+                let pool = d
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(device.0.queue_family)
+                            .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                        None,
+                    )
+                    .expect("Vulkan made no command pool");
+                let raw = d
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                    .expect("Vulkan allocated no command buffer")[0];
+                (pool, raw)
+            };
             d.begin_command_buffer(
                 raw,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .expect("Vulkan began no command buffer");
-            // What the submissions before did, this one sees.
-            full_barrier(d, raw);
+            // Make previous submissions' GPU writes visible to this command buffer without
+            // flushing unrelated HOST stages.
+            gpu_barrier(d, raw);
             // Its slot in the clock's pool, reset, and its start once everything before is done.
             let clock = device.0.clock.map(|(queries, _)| {
                 let seq = device.0.clock_next.fetch_add(1, Ordering::AcqRel);
@@ -2639,6 +2853,7 @@ impl CommandEncoder {
                 clock,
                 keep: Vec::new(),
                 hazards: Hazards::default(),
+                wrote_mappable: false,
             }
         }
     }
@@ -2652,12 +2867,12 @@ impl CommandEncoder {
         self.keep.push(Keep::Held(h));
     }
 
-    /// Before a command that reads `reads` and writes `writes`: a barrier, if it reads or
-    /// writes what a command since the last one wrote, or writes what one read; then notes
+    /// Before a command that reads `reads` and writes `writes`: a scoped GPU barrier if it reads
+    /// or writes what a command since the last one wrote, or writes what one read; then notes
     /// its own.
     fn hazard(&mut self, reads: &[u64], writes: &[u64]) {
         if self.hazards.note(reads, writes) {
-            full_barrier(self.d(), self.raw);
+            gpu_barrier(self.d(), self.raw);
         }
     }
 
@@ -2672,8 +2887,8 @@ impl CommandEncoder {
     /// ordering the staged writes need: their staging buffers are written by the host before
     /// the submission and only read here; their layout moves are their own image barriers; and
     /// whatever comes after them, in this submission or a later one, is recorded by another
-    /// encoder, whose command buffer begins with a full barrier ([`CommandEncoder::new`]), as
-    /// this one's does for what came before.
+    /// encoder, whose command buffer begins with a scoped GPU barrier ([`CommandEncoder::new`]),
+    /// as this one's does for what came before.
     fn record_pending(&mut self, w: &Pending, keep: &mut Vec<Keep>) {
         let (read, written) = w.uses();
         self.hazard(read.as_slice(), &[written]);
@@ -2684,6 +2899,9 @@ impl CommandEncoder {
             let d = &self.device.0.raw;
             match w {
                 Pending::Buffer { staging, at, dst, offset, len } => {
+                    if !dst.mapped.is_null() {
+                        self.wrote_mappable = true;
+                    }
                     let region =
                         [vk::BufferCopy { src_offset: *at, dst_offset: *offset, size: *len }];
                     d.cmd_copy_buffer(cb, staging.buffer, dst.buffer, &region);
@@ -2730,52 +2948,34 @@ impl CommandEncoder {
                     keep.push(Keep::Buffer(staging.clone()));
                     keep.push(Keep::Image(dst.clone()));
                 }
-                Pending::Clear { dst, zeros } => {
+                Pending::Clear { dst, zeros: (staging, at, extent) } => {
                     keep.push(Keep::Image(dst.clone()));
-                    // From nothing to a copy's target, zeroed, then home.
+                    // From nothing to a copy's target, zeroed from staging, then home.
                     let range = dst.all();
                     let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
                     transition(d, cb, dst.image, range, vk::ImageLayout::UNDEFINED, to);
-                    if let Some((staging, at, extent)) = zeros {
-                        // Each level whole, every layer, from the same zeros (tightly packed).
-                        let regions: Vec<vk::BufferImageCopy> = (0..dst.levels)
-                            .map(|level| vk::BufferImageCopy {
-                                buffer_offset: *at,
-                                buffer_row_length: 0,
-                                buffer_image_height: 0,
-                                image_subresource: vk::ImageSubresourceLayers {
-                                    aspect_mask: dst.aspect,
-                                    mip_level: level,
-                                    base_array_layer: 0,
-                                    layer_count: dst.layers,
-                                },
-                                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                                image_extent: vk::Extent3D {
-                                    width: (extent.width >> level).max(1),
-                                    height: (extent.height >> level).max(1),
-                                    depth: (extent.depth >> level).max(1),
-                                },
-                            })
-                            .collect();
-                        d.cmd_copy_buffer_to_image(cb, staging.buffer, dst.image, to, &regions);
-                        keep.push(Keep::Buffer(staging.clone()));
-                    } else if dst.aspect == vk::ImageAspectFlags::DEPTH {
-                        d.cmd_clear_depth_stencil_image(
-                            cb,
-                            dst.image,
-                            to,
-                            &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 },
-                            &[range],
-                        );
-                    } else {
-                        d.cmd_clear_color_image(
-                            cb,
-                            dst.image,
-                            to,
-                            &vk::ClearColorValue { uint32: [0; 4] },
-                            &[range],
-                        );
-                    }
+                    // Each level whole, every layer, from the same zeros (tightly packed).
+                    let regions: Vec<vk::BufferImageCopy> = (0..dst.levels)
+                        .map(|level| vk::BufferImageCopy {
+                            buffer_offset: *at,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: dst.aspect,
+                                mip_level: level,
+                                base_array_layer: 0,
+                                layer_count: dst.layers,
+                            },
+                            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                            image_extent: vk::Extent3D {
+                                width: (extent.width >> level).max(1),
+                                height: (extent.height >> level).max(1),
+                                depth: (extent.depth >> level).max(1),
+                            },
+                        })
+                        .collect();
+                    d.cmd_copy_buffer_to_image(cb, staging.buffer, dst.image, to, &regions);
+                    keep.push(Keep::Buffer(staging.clone()));
                     transition(d, cb, dst.image, range, to, dst.home);
                 }
             }
@@ -2795,6 +2995,9 @@ impl CommandEncoder {
             return;
         }
         let region = [vk::BufferCopy { src_offset, dst_offset, size }];
+        if !dst.raw.mapped.is_null() {
+            self.wrote_mappable = true;
+        }
         self.hazard(&[vk::Handle::as_raw(src.raw.buffer)], &[vk::Handle::as_raw(dst.raw.buffer)]);
         // SAFETY: a copy between live buffers the encoder keeps.
         unsafe { self.d().cmd_copy_buffer(self.raw, src.raw.buffer, dst.raw.buffer, &region) };
@@ -2873,6 +3076,9 @@ impl CommandEncoder {
             return;
         }
         let region = [Self::buffer_image(&dst, &src, extent)];
+        if !dst.buffer.raw.mapped.is_null() {
+            self.wrote_mappable = true;
+        }
         self.hazard(
             &[vk::Handle::as_raw(src.texture.raw.image)],
             &[vk::Handle::as_raw(dst.buffer.raw.buffer)],
@@ -2969,6 +3175,9 @@ impl CommandEncoder {
         dst: &Buffer,
         offset: u64,
     ) {
+        if !dst.raw.mapped.is_null() {
+            self.wrote_mappable = true;
+        }
         self.barrier_all();
         // SAFETY: results of written queries, into a live buffer. Without `WAIT`: the barrier
         // before has every timestamp recorded before it written, and one never written leaves
@@ -3122,21 +3331,23 @@ impl CommandEncoder {
             let slot = clock_slot(seq, true);
             stamp(self.d(), self.raw, vk::PipelineStageFlags2::ALL_COMMANDS, queries, slot);
         }
-        // What it wrote, the host sees once its submission is done (a mappable buffer read in
-        // place, `Buffer::read`): waiting for the submission alone makes no write visible to
-        // the host.
-        let to_host = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-        // SAFETY: a barrier in a recording command buffer.
-        unsafe {
-            self.d().cmd_pipeline_barrier2(
-                self.raw,
-                &vk::DependencyInfo::default().memory_barriers(&to_host),
-            )
-        };
+        // Only flush GPU writes to HOST when this command buffer actually wrote to a host-mapped
+        // buffer (readback staging, resolved query buffer, or mappable storage), avoiding a
+        // full-chip L2 flush on every ordinary GPU-only submission.
+        if self.wrote_mappable {
+            let to_host = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            // SAFETY: a barrier in a recording command buffer.
+            unsafe {
+                self.d().cmd_pipeline_barrier2(
+                    self.raw,
+                    &vk::DependencyInfo::default().memory_barriers(&to_host),
+                )
+            };
+        }
         // SAFETY: the recording ends.
         unsafe { self.d().end_command_buffer(self.raw).expect("Vulkan ended no command buffer") };
         let keep = std::mem::take(&mut self.keep);

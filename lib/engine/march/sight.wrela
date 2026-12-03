@@ -44,7 +44,7 @@ use std::io::print
 /// boxes 6.3 ms where 8.9, and 5.7 where 11.7 for a thousand instances, whose far bricks covered
 /// a few pixels each.
 const ATLAS = vec3u(64, 64, 96)
-const PACE: u32 = 3072
+const PACE: u32 = 4096
 const BIAS: f32 = 0.0
 
 /// The sight: the marcher, a second one that draws the field a judge holds the samples to, the
@@ -86,10 +86,11 @@ pub struct Sight {
     /// went and where they left.
     moving_hash: u64,
     last_moving_bounds: Vec<vec3>,
+    last_moving_keys: Vec<u32>,
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new() }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new(), last_moving_keys: Vec::new() }
 }
 
 impl Sight {
@@ -120,7 +121,9 @@ impl Sight {
         self.march.lights.begun()
         self.store.lights_placed(mut self.march.lights)
         self.march.size(width, height)
-        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which)
+        self.march.moves_n = self.store.motions(mut self.march.moves)
+        self.march.set_motion(self.store.has_joined())
+        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, self.march.moves.items(), self.march.moves_n, mut self.march.motion)
         self.march.over(true)
         self.march.given(true)
         self.march.only(1)
@@ -142,9 +145,12 @@ impl Sight {
         } else {
             self.store.sun_kept(v, star.way, self.march.sun_b, self.march.drawn.place)
         }
-        self.march.lights.cast(stored)
+        let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
+        self.march.lights.cast(stored_shadow)
+        if self.store.take_reshape_boost() {
+            self.march.probes.boost()
+        }
         self.march.probes.sent(stored, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, eye.at)
-        self.march.moves_n = self.store.motions(mut self.march.moves)
         self.truth.lent = Some(self.march.probes.field())
         self.march.set_transmissive(self.store.has_transmissive())
         self.march.set_bump(self.store.has_bump())
@@ -183,7 +189,9 @@ impl Sight {
         let v = self.march.view_for(eye, width, height)
         let stored = self.store.seen(eye.at, v.pixel(), self.bias)
         self.march.size(width, height)
-        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which)
+        self.march.moves_n = self.store.motions(mut self.march.moves)
+        self.march.set_motion(self.store.has_joined())
+        self.store.boxed(v, self.bias, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, self.march.moves.items(), self.march.moves_n, mut self.march.motion)
         self.store.finished(still, v, self.march.drawn.place, self.march.which, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.shade_n)
         self.grains.stepped(swarm, stored)
         self.grains.drawn(swarm, v, mut self.march.drawn.place, mut self.march.stuff_a, mut self.march.stuff_b, mut self.march.stuff_c, mut self.march.which, mut self.store.depth)
@@ -226,24 +234,35 @@ impl Sight {
             self.moving_hash = mhash
             // Invalidate lights covering both where moving blockers were and where they are now.
             var pi: u32 = 0
-            while pi + 1 < self.last_moving_bounds.len() {
-                self.march.lights.moved(self.last_moving_bounds[pi], self.last_moving_bounds[pi + 1])
-                pi += 2
+            while pi < self.last_moving_keys.len() {
+                self.march.lights.moved_key(self.last_moving_bounds[pi * 2], self.last_moving_bounds[pi * 2 + 1], self.last_moving_keys[pi])
+                pi += 1
             }
             var next_bounds: Vec<vec3> = Vec::new()
+            var next_keys: Vec<u32> = Vec::new()
+            var mi: u32 = 0
             for mt in moving_things {
                 let b = mt.bound
                 if b.radius > 0.0 && b.radius < 1.0e4 {
-                    self.march.lights.moved(b.lo, b.hi)
+                    let key = 1000000 + mi
+                    self.march.lights.moved_key(b.lo, b.hi, key)
                     next_bounds.push(b.lo)
                     next_bounds.push(b.hi)
+                    next_keys.push(key)
                 }
+                mi += 1
             }
             self.last_moving_bounds = take next_bounds
+            self.last_moving_keys = take next_keys
         }
-        self.march.lights.cast(both)
+        let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
+        if self.last_moving_keys.len() == 0 {
+            self.march.lights.cast(stored_shadow)
+        } else {
+            let both_shadow = Beside { stored: stored_shadow, moving: matter(moving.field()) }
+            self.march.lights.cast(both_shadow)
+        }
         self.march.probes.sent(both, sky.sun(), self.march.sky.diff, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, eye.at)
-        self.march.moves_n = self.store.motions(mut self.march.moves)
         self.march.set_transmissive(self.store.has_transmissive())
         self.march.set_bump(self.store.has_bump())
         self.march.only(6)

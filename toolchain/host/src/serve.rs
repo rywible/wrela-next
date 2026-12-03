@@ -1,0 +1,954 @@
+//! `wrela-host --serve <addr>`: persistent warm GPU HTTP/JSON-RPC server.
+//!
+//! Keeps one GPU device, compiled pipelines, and live program VRAM buffers across requests.
+//! When a build edit changes only unconditional, non-`@strict` shaders (leaving `game.wasm` and
+//! pipeline interfaces unchanged), `Host::swap_shaders_in_place` compiles only the dirty
+//! pipelines and renders the next settled frame with zero bake frames. When `game.wasm`, a
+//! `@strict`/conditional shader, or scene selection changes, `Host::restart_in` still reuses all
+//! unchanged compiled pipelines on the same device and persists program `std::storage` files via
+//! `Options::storage` (`storage_dir`).
+//!
+//! Security and safety invariants:
+//! - Requires `Authorization: Bearer <token>` on every endpoint (token generated from
+//!   `/dev/urandom` or `WRELA_SERVE_TOKEN`, written `0600` to `~/.wrela/serve-token-<port>`).
+//! - Requires `Content-Type: application/json` on `POST /rpc` and caps `Content-Length` at 64 MiB.
+//! - Confines `build_dir`, `png_out`, and `storage_dir` within allowed roots.
+//! - Enforces the 8 KiB shader `kept` guard (`tools/gpu` parity) before loading or swapping any
+//!   build, a per-request wall-clock watchdog, and automatic idle shutdown.
+
+use crate::{Host, Options, Timing, frame_spans, frame_time};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FRAMES: u32 = 10_000;
+const MAX_DIM: u32 = 8_192;
+const KEPT_LIMIT: u32 = 8_192;
+const DEFAULT_IDLE_SECS: u64 = 15 * 60;
+const DEFAULT_REQ_TIMEOUT_SECS: u64 = 120;
+const MAX_REQ_TIMEOUT_SECS: u64 = 600;
+
+struct ServerConfig {
+    token: String,
+    allowed_roots: Vec<PathBuf>,
+    idle_limit: Duration,
+}
+
+struct WarmState {
+    host: Option<Host>,
+    adapter: String,
+    scene_key: String,
+    timing: Timing,
+    frame_index: u32,
+    hot_swaps: u64,
+    restarts: u64,
+    requests: u64,
+    started: Instant,
+}
+
+impl WarmState {
+    fn new() -> Self {
+        let adapter = crate::adapter_report()
+            .map(|r| r.lines().next().unwrap_or("unknown").to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        Self {
+            host: None,
+            adapter,
+            scene_key: String::new(),
+            timing: Timing::Off,
+            frame_index: 0,
+            hot_swaps: 0,
+            restarts: 0,
+            requests: 0,
+            started: Instant::now(),
+        }
+    }
+}
+
+/// Runs the persistent warm GPU HTTP/JSON-RPC server on `addr` (e.g. `127.0.0.1:7755`).
+pub fn serve(addr: &str) -> crate::Result<()> {
+    let listener = TcpListener::bind(addr)
+        .map_err(|e| crate::Error::Gpu(format!("wrela-host --serve bind {addr}: {e}")))?;
+    let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let token = load_or_create_token(local_port)?;
+    let allowed_roots = default_allowed_roots();
+    let idle_secs = std::env::var("WRELA_SERVE_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_IDLE_SECS);
+    let cfg = ServerConfig { token, allowed_roots, idle_limit: Duration::from_secs(idle_secs) };
+    let _ = listener.set_nonblocking(true);
+    eprintln!("wrela-host --serve listening on http://{addr} (idle exit {idle_secs}s)");
+
+    let mut state = WarmState::new();
+    let mut last_activity = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+                last_activity = Instant::now();
+                let shutdown = handle_http(&mut stream, &mut state, &cfg);
+                if shutdown {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if last_activity.elapsed() >= cfg.idle_limit {
+                    eprintln!("wrela-host --serve idle timeout reached; exiting cleanly");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_or_create_token(port: u16) -> crate::Result<String> {
+    let token = if let Ok(env_tok) = std::env::var("WRELA_SERVE_TOKEN")
+        && !env_tok.trim().is_empty()
+    {
+        env_tok.trim().to_string()
+    } else {
+        generate_token()?
+    };
+    let tok_path = token_file_path(port);
+    if let Some(parent) = tok_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    write_secret_file(&tok_path, &token)
+        .map_err(|e| crate::Error::Gpu(format!("write token {}: {e}", tok_path.display())))?;
+    eprintln!("wrela-host --serve auth token written to {}", tok_path.display());
+    Ok(token)
+}
+
+fn token_file_path(port: u16) -> PathBuf {
+    if let Ok(p) = std::env::var("WRELA_SERVE_TOKEN_FILE")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".wrela").join(format!("serve-token-{port}"))
+}
+
+fn generate_token() -> crate::Result<String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| crate::Error::Gpu(format!("open /dev/urandom: {e}")))?;
+        f.read_exact(&mut bytes)
+            .map_err(|e| crate::Error::Gpu(format!("read /dev/urandom: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        h.update(nanos.to_le_bytes());
+        bytes.copy_from_slice(&h.finalize());
+    }
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(path);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+        f.write_all(b"\n")?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{content}\n"))
+    }
+}
+
+fn default_allowed_roots() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("WRELA_SERVE_ROOTS")
+        && !raw.trim().is_empty()
+    {
+        return raw
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let p = PathBuf::from(s);
+                std::fs::canonicalize(&p).unwrap_or(p)
+            })
+            .collect();
+    }
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(std::fs::canonicalize(&cwd).unwrap_or(cwd));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let w = PathBuf::from(home).join(".wrela");
+        let _ = std::fs::create_dir_all(&w);
+        roots.push(std::fs::canonicalize(&w).unwrap_or(w));
+    }
+    let tmp = std::env::temp_dir();
+    roots.push(std::fs::canonicalize(&tmp).unwrap_or(tmp));
+    #[cfg(unix)]
+    {
+        let slash_tmp = PathBuf::from("/tmp");
+        let canon = std::fs::canonicalize(&slash_tmp).unwrap_or(slash_tmp);
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_auth(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let Some(hdr) = auth_header else { return false };
+    let Some(tok) = hdr.strip_prefix("Bearer ").or_else(|| hdr.strip_prefix("bearer ")) else {
+        return false;
+    };
+    constant_time_eq(tok.trim(), expected_token)
+}
+
+/// Resolves `path` without following a `..` escape and verifies it lies inside `allowed_roots`.
+fn confine_path(path: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!("path `{}` must not contain `..`", path.display()));
+        }
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    // Canonicalize the deepest existing ancestor so symlinks cannot escape allowed roots even
+    // when the target file/dir does not exist yet.
+    let mut existing = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(format!("path `{}` has no existing ancestor", path.display()));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(format!("path `{}` has no existing parent", path.display()));
+        };
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = std::fs::canonicalize(&existing)
+        .map_err(|e| format!("canonicalize `{}`: {e}", existing.display()))?;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    if allowed_roots.iter().any(|r| resolved.starts_with(r)) {
+        Ok(resolved)
+    } else {
+        Err(format!("path `{}` is outside allowed server roots", path.display()))
+    }
+}
+
+/// Enforces the 8 KiB shader `kept` guard (`tools/gpu` parity) before loading or swapping a build.
+fn check_kept_guard(build_dir: &Path) -> Result<(), String> {
+    let manifest_path = build_dir.join("manifest.json");
+    let text = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let manifest = wrela_abi::manifest::Manifest::parse(&text)
+        .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
+    let over: Vec<String> = manifest
+        .pipelines
+        .iter()
+        .filter(|p| p.kept > KEPT_LIMIT)
+        .map(|p| format!("{} ({} B)", p.name, p.kept))
+        .collect();
+    if !over.is_empty() {
+        return Err(format!(
+            "refused: shader kept bytes exceed {} B limit: {}",
+            KEPT_LIMIT,
+            over.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig) -> bool {
+    let mut reader = match stream.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return false,
+    };
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).is_err() || req_line.trim().is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        write_json(stream, 400, &serde_json::json!({"ok": false, "error": "bad request"}));
+        return false;
+    }
+    let (method, path) = (parts[0], parts[1]);
+    let mut content_len: usize = 0;
+    let mut auth_header: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut header_count = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).is_err() || h == "\r\n" || h == "\n" || h.is_empty() {
+            break;
+        }
+        header_count += 1;
+        if header_count > 128 {
+            write_json(stream, 400, &serde_json::json!({"ok": false, "error": "too many headers"}));
+            return false;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                match v.parse::<usize>() {
+                    Ok(n) => content_len = n,
+                    Err(_) => {
+                        write_json(
+                            stream,
+                            400,
+                            &serde_json::json!({"ok": false, "error": "invalid content-length"}),
+                        );
+                        return false;
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = Some(v.to_string());
+            }
+        }
+    }
+    if !check_auth(auth_header.as_deref(), &cfg.token) {
+        write_json(stream, 401, &serde_json::json!({"ok": false, "error": "unauthorized"}));
+        return false;
+    }
+    if content_len > MAX_BODY_BYTES {
+        write_json(
+            stream,
+            413,
+            &serde_json::json!({"ok": false, "error": format!("body exceeds {} bytes", MAX_BODY_BYTES)}),
+        );
+        return false;
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        write_json(stream, 400, &serde_json::json!({"ok": false, "error": "truncated body"}));
+        return false;
+    }
+
+    if method == "GET" && path == "/health" {
+        write_json(
+            stream,
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "adapter": state.adapter,
+                "loaded": state.host.is_some(),
+                "scene_key": state.scene_key,
+                "frame_index": state.frame_index,
+                "hot_swaps": state.hot_swaps,
+                "restarts": state.restarts,
+                "requests": state.requests,
+                "uptime_s": state.started.elapsed().as_secs_f64(),
+            }),
+        );
+        return false;
+    }
+
+    if method == "POST" && path == "/shutdown" {
+        write_json(stream, 200, &serde_json::json!({"ok": true}));
+        return true;
+    }
+
+    if method == "POST" && path == "/rpc" {
+        let is_json = content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+        if !is_json {
+            write_json(
+                stream,
+                415,
+                &serde_json::json!({"ok": false, "error": "Content-Type must be application/json"}),
+            );
+            return false;
+        }
+        state.requests += 1;
+        let req: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json(
+                    stream,
+                    400,
+                    &serde_json::json!({"ok": false, "error": format!("invalid json: {e}")}),
+                );
+                return false;
+            }
+        };
+        let (code, resp) = handle_rpc(&req, state, cfg);
+        write_json(stream, code, &resp);
+        return false;
+    }
+
+    write_json(stream, 404, &serde_json::json!({"ok": false, "error": "not found"}));
+    false
+}
+
+fn write_json(stream: &mut TcpStream, status: u16, value: &serde_json::Value) {
+    let payload = value.to_string();
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        504 => "Gateway Timeout",
+        _ => "Internal Server Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.flush();
+}
+
+struct WatchdogGuard {
+    done: Arc<AtomicBool>,
+}
+
+impl WatchdogGuard {
+    fn start(hard_limit: Duration) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let _ = std::thread::Builder::new().name("serve-watchdog".into()).spawn(move || {
+            let start = Instant::now();
+            while !flag.load(Ordering::Acquire) {
+                if start.elapsed() >= hard_limit {
+                    eprintln!(
+                        "wrela-host --serve: GPU request exceeded hard watchdog ({:.0}s); exiting",
+                        hard_limit.as_secs_f64()
+                    );
+                    std::process::exit(124);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        Self { done }
+    }
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+fn validate_rpc_params(req: &serde_json::Value) -> Result<(u32, f64, (u32, u32), u64), String> {
+    let frames_raw = req.get("frames").and_then(|v| v.as_u64()).unwrap_or(1);
+    if frames_raw == 0 || frames_raw > u64::from(MAX_FRAMES) {
+        return Err(format!("frames must be in 1..={MAX_FRAMES}, got {frames_raw}"));
+    }
+    let fps = req.get("fps").and_then(|v| v.as_f64()).unwrap_or(60.0);
+    if !fps.is_finite() || !(0.1..=1000.0).contains(&fps) {
+        return Err(format!("fps must be finite and in 0.1..=1000.0, got {fps}"));
+    }
+    let (width, height) = match req.get("size") {
+        None => (640u32, 360u32),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| "size must be [width, height]".to_string())?;
+            let w = arr.first().and_then(|x| x.as_u64()).ok_or("size[0] must be u32")?;
+            let h = arr.get(1).and_then(|x| x.as_u64()).ok_or("size[1] must be u32")?;
+            if w == 0 || h == 0 || w > u64::from(MAX_DIM) || h > u64::from(MAX_DIM) {
+                return Err(format!("size must be in 1..={MAX_DIM} x 1..={MAX_DIM}, got {w}x{h}"));
+            }
+            (w as u32, h as u32)
+        }
+    };
+    let timeout_s = req
+        .get("timeout_s")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_REQ_TIMEOUT_SECS)
+        .clamp(1, MAX_REQ_TIMEOUT_SECS);
+    Ok((frames_raw as u32, fps, (width, height), timeout_s))
+}
+
+fn handle_rpc(
+    req: &serde_json::Value,
+    state: &mut WarmState,
+    cfg: &ServerConfig,
+) -> (u16, serde_json::Value) {
+    let t_all = Instant::now();
+    let Some(build_dir_s) = req.get("build_dir").and_then(|v| v.as_str()) else {
+        return (400, serde_json::json!({"ok": false, "error": "missing build_dir"}));
+    };
+    let build_dir = match confine_path(Path::new(build_dir_s), &cfg.allowed_roots) {
+        Ok(p) => p,
+        Err(e) => return (400, serde_json::json!({"ok": false, "error": e})),
+    };
+    let (frames, fps, (width, height), timeout_s) = match validate_rpc_params(req) {
+        Ok(v) => v,
+        Err(e) => return (400, serde_json::json!({"ok": false, "error": e})),
+    };
+
+    let png_out = match req.get("png_out").and_then(|v| v.as_str()) {
+        Some(s) => match confine_path(Path::new(s), &cfg.allowed_roots) {
+            Ok(p) => Some(p),
+            Err(e) => return (400, serde_json::json!({"ok": false, "error": e})),
+        },
+        None => None,
+    };
+    let storage_dir = match req.get("storage_dir").and_then(|v| v.as_str()) {
+        Some(s) => match confine_path(Path::new(s), &cfg.allowed_roots) {
+            Ok(p) => Some(p),
+            Err(e) => return (400, serde_json::json!({"ok": false, "error": e})),
+        },
+        None => None,
+    };
+
+    // Optional inline delta files (`{ "filename": "<base64>" }`) written into build_dir.
+    if let Some(deltas) = req.get("delta_files").and_then(|v| v.as_object()) {
+        let _ = std::fs::create_dir_all(&build_dir);
+        for (name, val) in deltas {
+            if !wrela_abi::manifest::plain_file_name(name) {
+                return (
+                    400,
+                    serde_json::json!({"ok": false, "error": format!("unsafe delta file `{name}`")}),
+                );
+            }
+            if let Some(b64) = val.as_str() {
+                match b64_decode(b64) {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(build_dir.join(name), bytes) {
+                            return (
+                                500,
+                                serde_json::json!({"ok": false, "error": format!("write {name}: {e}")}),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        return (
+                            400,
+                            serde_json::json!({"ok": false, "error": format!("base64 {name}: {e}")}),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(e) = check_kept_guard(&build_dir) {
+        return (400, serde_json::json!({"ok": false, "error": e}));
+    }
+
+    let scene_key = req
+        .get("scene_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or(build_dir_s)
+        .to_string();
+    let until = req.get("until").and_then(|v| v.as_str()).map(String::from);
+    let reset = req.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let want_timestamps = req.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false);
+    let serial = req.get("serial").and_then(|v| v.as_bool()).unwrap_or(false);
+    let want_png_b64 = req.get("png_base64").and_then(|v| v.as_bool()).unwrap_or(false);
+    let timing = if want_timestamps {
+        if serial { Timing::Serial } else { Timing::Span }
+    } else {
+        Timing::Off
+    };
+
+    let opts = Options {
+        timing,
+        storage: storage_dir.or_else(|| Some(default_storage_dir(&scene_key))),
+        quiet: true,
+        defer_init: true,
+        ..Options::default()
+    };
+
+    let soft_deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let _watchdog = WatchdogGuard::start(Duration::from_secs(timeout_s + 15));
+
+    let mut hot_swapped = false;
+    let compiled_pipelines;
+    let t_swap = Instant::now();
+
+    let can_try_hot =
+        !reset && state.host.is_some() && state.scene_key == scene_key && state.timing == timing;
+    if can_try_hot {
+        let host = state.host.as_mut().expect("host checked");
+        match host.swap_shaders_in_place(&build_dir) {
+            Ok(sw) if sw.hot_swapped => {
+                hot_swapped = true;
+                compiled_pipelines = sw.compiled_pipelines;
+                state.hot_swaps += 1;
+            }
+            Ok(_) => {
+                let before = host.pipelines_built();
+                if let Err(e) = host.restart_in(&build_dir, &opts).and_then(|()| host.init()) {
+                    state.host = None;
+                    return (
+                        500,
+                        serde_json::json!({"ok": false, "error": format!("restart failed: {e}")}),
+                    );
+                }
+                compiled_pipelines = host.pipelines_built().saturating_sub(before);
+                state.frame_index = 0;
+                state.restarts += 1;
+            }
+            Err(e) => {
+                return (
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("shader swap failed: {e}")}),
+                );
+            }
+        }
+    } else if let Some(host) = state.host.as_mut() {
+        let before = host.pipelines_built();
+        if let Err(e) = host.restart_in(&build_dir, &opts).and_then(|()| host.init()) {
+            state.host = None;
+            return (500, serde_json::json!({"ok": false, "error": format!("restart failed: {e}")}));
+        }
+        compiled_pipelines = host.pipelines_built().saturating_sub(before);
+        state.scene_key = scene_key.clone();
+        state.timing = timing;
+        state.frame_index = 0;
+        state.restarts += 1;
+    } else {
+        match Host::load_with(&build_dir, &opts).and_then(|mut h| {
+            h.init()?;
+            Ok(h)
+        }) {
+            Ok(mut h) => {
+                compiled_pipelines = h.pipelines_built();
+                state.host = Some(h);
+                state.scene_key = scene_key.clone();
+                state.timing = timing;
+                state.frame_index = 0;
+                state.restarts += 1;
+            }
+            Err(e) => {
+                return (
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("load failed: {e}")}),
+                );
+            }
+        }
+    }
+    let swap_ms = t_swap.elapsed().as_secs_f64() * 1e3;
+
+    let host = state.host.as_mut().expect("host loaded");
+    let _ = host.take_logs();
+    let t_run = Instant::now();
+    let mut logs: Vec<String> = Vec::new();
+    let mut frames_executed = 0u32;
+    let mut matched_until = false;
+
+    for _ in 0..frames {
+        if Instant::now() >= soft_deadline {
+            return (
+                504,
+                serde_json::json!({
+                    "ok": false,
+                    "hot_swapped": hot_swapped,
+                    "swap_ms": swap_ms,
+                    "frames_run": frames_executed,
+                    "error": format!("request exceeded {timeout_s}s timeout"),
+                }),
+            );
+        }
+        let t = frame_time(state.frame_index, fps);
+        if let Err(e) = host.frame(t, width, height) {
+            return (
+                500,
+                serde_json::json!({
+                    "ok": false,
+                    "hot_swapped": hot_swapped,
+                    "swap_ms": swap_ms,
+                    "error": format!("frame {} failed: {e}", state.frame_index),
+                }),
+            );
+        }
+        state.frame_index += 1;
+        frames_executed += 1;
+        let step_logs = host.take_logs();
+        let hit_until = until
+            .as_deref()
+            .is_some_and(|needle| step_logs.iter().any(|l| l.contains(needle)));
+        logs.extend(step_logs);
+        if hit_until {
+            matched_until = true;
+            break;
+        }
+    }
+    let run_ms = t_run.elapsed().as_secs_f64() * 1e3;
+
+    let timings_json = if want_timestamps {
+        match host.take_timings() {
+            Ok(ts) => {
+                let spans: Vec<_> = frame_spans(&ts)
+                    .into_iter()
+                    .map(|(f, ms)| serde_json::json!({"frame": f, "span_ms": ms}))
+                    .collect();
+                let passes: Vec<_> = ts
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "frame": t.frame,
+                            "label": t.label,
+                            "us": t.nanos / 1000.0,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"spans": spans, "passes": passes})
+            }
+            Err(_) => serde_json::Value::Null,
+        }
+    } else {
+        serde_json::Value::Null
+    };
+
+    let mut png_b64_out: Option<String> = None;
+    let mut png_written: Option<String> = None;
+    if want_png_b64 || png_out.is_some() {
+        match host.read_screen() {
+            Ok(rgba) => {
+                if let Some(p) = &png_out {
+                    if let Err(e) = crate::image::write_png(p, width, height, &rgba) {
+                        return (
+                            500,
+                            serde_json::json!({"ok": false, "error": format!("write_png: {e}")}),
+                        );
+                    }
+                    png_written = Some(p.to_string_lossy().into_owned());
+                }
+                if want_png_b64 {
+                    match encode_png_bytes(width, height, &rgba) {
+                        Ok(bytes) => png_b64_out = Some(b64_encode(&bytes)),
+                        Err(e) => {
+                            return (
+                                500,
+                                serde_json::json!({"ok": false, "error": format!("encode_png: {e}")}),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return (
+                    500,
+                    serde_json::json!({"ok": false, "error": format!("read_screen: {e}")}),
+                );
+            }
+        }
+    }
+
+    (
+        200,
+        serde_json::json!({
+            "ok": true,
+            "hot_swapped": hot_swapped,
+            "compiled_pipelines": compiled_pipelines,
+            "swap_ms": swap_ms,
+            "run_ms": run_ms,
+            "total_ms": t_all.elapsed().as_secs_f64() * 1e3,
+            "frames_run": frames_executed,
+            "frame_index": state.frame_index,
+            "matched_until": matched_until,
+            "logs": logs,
+            "timings": timings_json,
+            "png_out": png_written,
+            "png_base64": png_b64_out,
+        }),
+    )
+}
+
+fn default_storage_dir(scene_key: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let mut h = Sha256::new();
+    h.update(scene_key.as_bytes());
+    let hex = format!("{:x}", h.finalize());
+    let dir = PathBuf::from(home).join(".wrela").join("host-storage").join(&hex[..16]);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn encode_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut encoder = png::Encoder::new(&mut buf, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    drop(writer);
+    Ok(buf)
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, &'static str> {
+    let val = |c: u8| -> Result<u32, &'static str> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 byte"),
+        }
+    };
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        let c = if pad1 { 0 } else { val(chunk[2])? };
+        let d = if pad2 { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad1 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad2 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip() {
+        for sample in [&b""[..], b"a", b"ab", b"abc", b"wrela warm host 12345"] {
+            let enc = b64_encode(sample);
+            let dec = b64_decode(&enc).expect("decode");
+            assert_eq!(dec, sample);
+        }
+    }
+
+    #[test]
+    fn auth_and_param_validation_reject_bad_inputs() {
+        assert!(check_auth(Some("Bearer secret123"), "secret123"));
+        assert!(!check_auth(Some("Bearer wrong"), "secret123"));
+        assert!(!check_auth(None, "secret123"));
+
+        assert!(validate_rpc_params(&serde_json::json!({"frames": 0})).is_err());
+        assert!(validate_rpc_params(&serde_json::json!({"frames": 99999})).is_err());
+        assert!(validate_rpc_params(&serde_json::json!({"fps": -1.0})).is_err());
+        assert!(validate_rpc_params(&serde_json::json!({"size": [0, 360]})).is_err());
+        assert!(validate_rpc_params(&serde_json::json!({"size": [99999, 360]})).is_err());
+        assert!(validate_rpc_params(&serde_json::json!({"frames": 4, "fps": 60.0, "size": [640, 360]})).is_ok());
+    }
+
+    #[test]
+    fn path_confinement_blocks_traversal_and_outside_roots() {
+        let root = std::env::temp_dir().join(format!("wrela-serve-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let canon = std::fs::canonicalize(&root).unwrap();
+        let allowed = vec![canon.clone()];
+
+        assert!(confine_path(&canon.join("ok/sub"), &allowed).is_ok());
+        assert!(confine_path(&canon.join("../etc/passwd"), &allowed).is_err());
+        assert!(confine_path(Path::new("/etc/passwd"), &allowed).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kept_guard_rejects_oversized_shader() {
+        let dir = std::env::temp_dir().join(format!("wrela-serve-kept-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut m = wrela_abi::manifest::Manifest::new("game.wasm");
+        m.pipelines.push(wrela_abi::manifest::Pipeline {
+            name: "huge".into(),
+            shader: "p.spv".into(),
+            stage: wrela_abi::manifest::Stage::Compute {
+                entry: "main".into(),
+                workgroup_size: [64, 1, 1],
+            },
+            uniform: None,
+            bindings: Vec::new(),
+            debug_flag: None,
+            requires: Vec::new(),
+            conditional: false,
+            strict: false,
+            standin: None,
+            sizes: None,
+            kept: 9000,
+            work: Vec::new(),
+            unbounded: Vec::new(),
+            static_cost: None,
+        });
+        std::fs::write(dir.join("manifest.json"), m.to_json()).unwrap();
+        let err = check_kept_guard(&dir).expect_err("must reject > 8192 kept");
+        assert!(err.contains("9000"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

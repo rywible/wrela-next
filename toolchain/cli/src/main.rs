@@ -96,6 +96,7 @@ use std::process::ExitCode;
 
 mod build;
 mod builtin_types;
+mod daemon;
 mod doc;
 mod edit;
 mod explain;
@@ -166,6 +167,8 @@ fn version_line() -> String {
 }
 
 fn main() -> ExitCode {
+    // Capture the running binary's SHA-256 eagerly before anything can replace it on disk.
+    let _ = wrela_driver::exe_sha256_hex();
     // A driven build's process (`wrela tool --drive <parent>`), which the tool host starts.
     let mut args = std::env::args().skip(1);
     if let (Some(tool), Some(drive), Some(parent), None) =
@@ -185,6 +188,7 @@ fn main() -> ExitCode {
             Err(status) => status,
         },
         "build" => build::run(rest),
+        "daemon" => daemon::run(rest),
         "fmt" => fmt::run(rest),
         "fix" => fix::run(rest),
         "migrate" => migrate::run(rest),
@@ -289,6 +293,8 @@ pub(crate) struct PackageArgs {
     /// `--target metal|vulkan`, which only `build` takes: the machine its shaders are for
     /// (`wrela_driver::BuildFor::target`); the machine it runs on if not given.
     pub target: Option<wrela_abi::Target>,
+    /// `--budget <file.json>`, which only `build` takes: static per-pipeline cost limits.
+    pub budget: Option<PathBuf>,
 }
 
 /// Reads the arguments of `check`, or of `build` (`takes_out`), and checks that the package is
@@ -305,6 +311,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
     let mut exact = false;
     let mut tally = false;
     let mut target = None;
+    let mut budget = None;
     let mut lift = Vec::new();
     let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
@@ -324,6 +331,13 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
                 Some(t) => target = Some(t),
                 None => {
                     eprintln!("error: `--target` takes `metal` or `vulkan`");
+                    return Err(ExitCode::from(2));
+                }
+            },
+            "--budget" if takes_out => match it.next() {
+                Some(p) => budget = Some(PathBuf::from(p)),
+                None => {
+                    eprintln!("error: `--budget` takes a JSON budget file path");
                     return Err(ExitCode::from(2));
                 }
             },
@@ -401,6 +415,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
         exact,
         tally,
         target,
+        budget,
     })
 }
 

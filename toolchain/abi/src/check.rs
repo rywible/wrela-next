@@ -228,6 +228,19 @@ impl Checker {
         self.pipelines.get(pipeline as usize).map_or(u32::MAX, |p| p.work)
     }
 
+    /// Updates cached per-pipeline work estimates after an in-place shader hot-swap whose
+    /// bindings, stage, and resource shapes are unchanged.
+    pub fn update_work(&mut self, manifest: &Manifest) {
+        for (shape, p) in self.pipelines.iter_mut().zip(&manifest.pipelines) {
+            shape.work = p
+                .work
+                .first()
+                .copied()
+                .flatten()
+                .map_or(u32::MAX, |w| u32::try_from(w).unwrap_or(u32::MAX));
+        }
+    }
+
     pub fn with_limits(manifest: &Manifest, limits: crate::Limits) -> Checker {
         let pipelines = manifest
             .pipelines

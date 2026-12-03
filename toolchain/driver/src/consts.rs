@@ -115,6 +115,7 @@ pub fn compute(
     sources: &SourceMap,
     data: &mut BuildData,
     cache: &[std::path::PathBuf],
+    set: &[(String, String)],
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> (Vec<Diagnostic>, ConstStats) {
     let mut diags = Vec::new();
@@ -143,6 +144,40 @@ pub fn compute(
         data.role,
         data.lift.is_some()
     );
+    // In-memory daemon memo: when no constant or function reachable from any constant changed,
+    // reuse all computed constant values directly from RAM (< 3 ms instead of ~400 ms).
+    type ConstMemoEntry = ([u8; 32], Vec<(ConstId, Arc<wrela_lower::Value>)>, ConstStats);
+    static MEM_CONSTS: std::sync::OnceLock<std::sync::Mutex<Vec<ConstMemoEntry>>> =
+        std::sync::OnceLock::new();
+    let pending_ids: Vec<ConstId> = pending.iter().map(|(c, _)| *c).collect();
+    let mem_key = (!pending_ids.is_empty() && !cache.is_empty()).then(|| {
+        crate::test_cache::const_set_digest(checked, sources, data, &options, set, &pending_ids)
+    });
+    if let Some(key) = mem_key {
+        let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(guard) = memo.lock()
+            && let Some((_, vals, cached_stats)) = guard.iter().find(|(k, _, _)| *k == key)
+        {
+            for (cid, v) in vals {
+                data.values.insert(*cid, Arc::clone(v));
+            }
+            let runs = cached_stats
+                .runs
+                .iter()
+                .map(|r| ConstRun { cached: true, seconds: 0.0, ..r.clone() })
+                .collect();
+            return (
+                Vec::new(),
+                ConstStats {
+                    computed: 0,
+                    cached: vals.len() as u32,
+                    helped: 0,
+                    traced: Vec::new(),
+                    runs,
+                },
+            );
+        }
+    }
     while !pending.is_empty() && !cancelled() {
         // Each constant in a module of its own, which holds only what it reads: its key. Those
         // that need a constant still to compute wait for the next round.
@@ -291,6 +326,22 @@ pub fn compute(
     }
     for dir in cache {
         const_cache::clean(dir);
+    }
+    if diags.is_empty()
+        && !cancelled()
+        && let Some(key) = mem_key
+    {
+        let vals: Vec<(ConstId, Arc<wrela_lower::Value>)> = pending_ids
+            .iter()
+            .filter_map(|&cid| data.values.get(&cid).map(|v| (cid, Arc::clone(v))))
+            .collect();
+        let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if let Ok(mut guard) = memo.lock() {
+            if guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push((key, vals, stats.clone()));
+        }
     }
     (diags, stats)
 }
