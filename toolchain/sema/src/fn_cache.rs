@@ -282,7 +282,7 @@ fn restore_ty(types: &Types, idx: u32, table: &[OwnedTy], memo: &mut [Option<TyI
     id
 }
 
-fn remap_callee(c: &mut mir::Callee, f: &mut impl FnMut(&mut TyId)) {
+fn remap_callee(c: &mut mir::Callee, f: &mut impl FnMut(&mut TyId)) -> bool {
     match c {
         mir::Callee::Fn { args, .. }
         | mir::Callee::JobStart { args, .. }
@@ -290,6 +290,7 @@ fn remap_callee(c: &mut mir::Callee, f: &mut impl FnMut(&mut TyId)) {
             for a in args {
                 f(a);
             }
+            true
         }
         mir::Callee::TraitMethod { self_ty, trait_args, method_args, .. } => {
             f(self_ty);
@@ -299,11 +300,12 @@ fn remap_callee(c: &mut mir::Callee, f: &mut impl FnMut(&mut TyId)) {
             for a in method_args {
                 f(a);
             }
+            true
         }
-        mir::Callee::Builtin(_)
-        | mir::Callee::Local(_)
-        | mir::Callee::Value(_)
-        | mir::Callee::Clone => {}
+        mir::Callee::Builtin(_) | mir::Callee::Local(_) | mir::Callee::Clone => true,
+        // `Callee::Value` carries a `thir::Expr` with nested `TyId`s; MIR lowering replaces it
+        // with `Callee::Local`, so bail out of caching if it ever appears here.
+        mir::Callee::Value(_) => false,
     }
 }
 
@@ -322,7 +324,7 @@ fn remap_operand(op: &mut mir::Operand, f: &mut impl FnMut(&mut TyId)) {
     f(&mut op.ty);
 }
 
-fn remap_rvalue(rv: &mut mir::Rvalue, f: &mut impl FnMut(&mut TyId)) {
+fn remap_rvalue(rv: &mut mir::Rvalue, f: &mut impl FnMut(&mut TyId)) -> bool {
     match rv {
         mir::Rvalue::Use(o)
         | mir::Rvalue::Unary(_, o)
@@ -346,7 +348,9 @@ fn remap_rvalue(rv: &mut mir::Rvalue, f: &mut impl FnMut(&mut TyId)) {
             }
         }
         mir::Rvalue::Call(c) => {
-            remap_callee(&mut c.callee, f);
+            if !remap_callee(&mut c.callee, f) {
+                return false;
+            }
             for a in &mut c.args {
                 if let mir::Arg::Take(o) = a {
                     remap_operand(o, f);
@@ -399,9 +403,10 @@ fn remap_rvalue(rv: &mut mir::Rvalue, f: &mut impl FnMut(&mut TyId)) {
         | mir::Rvalue::Embed(_)
         | mir::Rvalue::ConstParam(_) => {}
     }
+    true
 }
 
-fn remap_mir_body(body: &mut mir::Body, f: &mut impl FnMut(&mut TyId)) {
+fn remap_mir_body(body: &mut mir::Body, f: &mut impl FnMut(&mut TyId)) -> bool {
     for l in &mut body.locals {
         f(&mut l.ty);
     }
@@ -412,7 +417,9 @@ fn remap_mir_body(body: &mut mir::Body, f: &mut impl FnMut(&mut TyId)) {
         f(h);
     }
     for (callee, _, ty, _) in &mut body.discarded {
-        remap_callee(callee, f);
+        if !remap_callee(callee, f) {
+            return false;
+        }
         f(ty);
     }
     for fbody in &mut body.fns {
@@ -420,7 +427,9 @@ fn remap_mir_body(body: &mut mir::Body, f: &mut impl FnMut(&mut TyId)) {
             for stmt in &mut blk.stmts {
                 match &mut stmt.kind {
                     mir::StatementKind::Assign(_, rv) | mir::StatementKind::Eval(rv) => {
-                        remap_rvalue(rv, f);
+                        if !remap_rvalue(rv, f) {
+                            return false;
+                        }
                     }
                     mir::StatementKind::Bind { .. }
                     | mir::StatementKind::Check(_)
@@ -436,6 +445,7 @@ fn remap_mir_body(body: &mut mir::Body, f: &mut impl FnMut(&mut TyId)) {
             }
         }
     }
+    true
 }
 
 #[derive(Clone)]
@@ -513,7 +523,7 @@ pub(crate) fn capture_entry(
     let mir_remapped = match mir_body {
         Some(body) => {
             let mut b = body.clone();
-            remap_mir_body(&mut b, &mut |t| {
+            let remapped = remap_mir_body(&mut b, &mut |t| {
                 if !ok {
                     return;
                 }
@@ -522,7 +532,7 @@ pub(crate) fn capture_entry(
                     None => ok = false,
                 }
             });
-            if !ok {
+            if !ok || !remapped {
                 return None;
             }
             Some(b)
@@ -626,18 +636,29 @@ pub(crate) fn put_batch(items: Vec<([u8; 32], CachedFnEntry)>) {
 }
 
 /// Computes a per-compile digest of all non-body declarations (packages, modules, import scopes,
-/// generic params, ADTs, traits, impls, aliases, trait sets, constants, units, job-held types,
-/// and all function signatures/attributes — excluding regular function bodies).
+/// generic params, ADTs, traits, impls, aliases, trait sets, constants, `--set` overrides, units,
+/// job-held types, and all function signatures/attributes — excluding regular function bodies).
 pub(crate) fn sig_env_hash(
     p: &Program,
     const_tys: &HashMap<ConstId, TyId>,
     consts: &BTreeMap<ConstId, (TyId, thir::Expr)>,
     memory_check_std: bool,
+    sets: &[(String, String)],
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"wrelasema\x00\x01");
+    h.update(b"wrelasema\x00\x02");
     h.update([u8::from(memory_check_std)]);
+    h.update(p.main.map_or(u32::MAX, |m| m.0).to_le_bytes());
+    h.update(p.main_file.map_or(u32::MAX, |f| f.0).to_le_bytes());
+    h.update((sets.len() as u32).to_le_bytes());
+    for (k, v) in sets {
+        feed_str(&mut h, k);
+        feed_str(&mut h, v);
+    }
     h.update((p.syntax_errors.len() as u32).to_le_bytes());
+    for &sp in &p.syntax_errors {
+        feed_span(&mut h, sp);
+    }
 
     h.update((p.packages.len() as u32).to_le_bytes());
     for pkg in &p.packages {
@@ -743,6 +764,11 @@ pub(crate) fn sig_env_hash(
                 }
             }
         }
+        h.update((adt.fn_fields.len() as u32).to_le_bytes());
+        for (fname, pid) in &adt.fn_fields {
+            feed_str(&mut h, fname);
+            h.update(pid.0.to_le_bytes());
+        }
         if let Some(pf) = p.packed.get(&AdtId(ai as u32)) {
             h.update([1u8]);
             h.update((pf.len() as u32).to_le_bytes());
@@ -783,6 +809,15 @@ pub(crate) fn sig_env_hash(
         for m in &tr.methods {
             h.update(m.0.to_le_bytes());
         }
+        feed_str(&mut h, &format!("{:?}", tr.lang));
+        match &tr.diagnostic {
+            Some(s) => {
+                h.update([1u8]);
+                feed_str(&mut h, s);
+            }
+            None => h.update([0u8]),
+        }
+        h.update(tr.field_param.map_or(u32::MAX, |fp| fp.0).to_le_bytes());
     }
 
     h.update((p.impls.len() as u32).to_le_bytes());
@@ -817,6 +852,10 @@ pub(crate) fn sig_env_hash(
         feed_str(&mut h, &a.name);
         h.update(a.module.0.to_le_bytes());
         h.update([u8::from(a.public)]);
+        h.update((a.generics.len() as u32).to_le_bytes());
+        for g in &a.generics {
+            h.update(g.0.to_le_bytes());
+        }
         feed_ty(&mut h, &p.types, a.ty);
         h.update(a.defined_by.map_or(u32::MAX, |f| f.0).to_le_bytes());
     }
@@ -825,6 +864,11 @@ pub(crate) fn sig_env_hash(
     for ts in &p.trait_sets {
         feed_str(&mut h, &ts.name);
         h.update(ts.module.0.to_le_bytes());
+        h.update([u8::from(ts.public)]);
+        h.update((ts.generics.len() as u32).to_le_bytes());
+        for g in &ts.generics {
+            h.update(g.0.to_le_bytes());
+        }
         h.update((ts.traits.len() as u32).to_le_bytes());
         for tr in &ts.traits {
             feed_trait_ref(&mut h, &p.types, tr);
@@ -837,6 +881,13 @@ pub(crate) fn sig_env_hash(
         feed_str(&mut h, &c.name);
         h.update(c.module.0.to_le_bytes());
         h.update([u8::from(c.public), u8::from(c.default)]);
+        match c.fuel {
+            Some(fl) => {
+                h.update([1u8]);
+                h.update(fl.to_le_bytes());
+            }
+            None => h.update([0u8]),
+        }
         if let Some(&ty) = const_tys.get(&cid) {
             h.update([1u8]);
             feed_ty(&mut h, &p.types, ty);
@@ -846,6 +897,9 @@ pub(crate) fn sig_env_hash(
         if let Some(txt) = p.text(c.span) {
             feed_str(&mut h, txt);
         }
+        // Hash the post-`--set` initializer AST as well, since `set::apply` replaces `c.value`
+        // while keeping `c.span` pointing at the original un-overridden source text.
+        feed_str(&mut h, &format!("{:?}", c.value));
         if let Some((cty, _)) = consts.get(&cid) {
             h.update([1u8]);
             feed_ty(&mut h, &p.types, *cty);
@@ -883,7 +937,32 @@ pub(crate) fn sig_env_hash(
             u8::from(fdef.attrs.testing.is_some()),
             u8::from(fdef.attrs.assoc_const),
             u8::from(fdef.attrs.job.is_some()),
+            u8::from(fdef.attrs.thread_entry.is_some()),
+            u8::from(fdef.attrs.test_gpu),
+            u8::from(fdef.attrs.test_both),
         ]);
+        h.update(fdef.attrs.standin.map_or(u32::MAX, |(g, _)| g.0).to_le_bytes());
+        match fdef.attrs.fuel {
+            Some((fl, _)) => {
+                h.update([1u8]);
+                h.update(fl.to_le_bytes());
+            }
+            None => h.update([0u8]),
+        }
+        match fdef.attrs.budget {
+            Some((w, wt, _)) => {
+                h.update([1u8, u8::from(w.is_some()), u8::from(wt.is_some())]);
+                h.update(w.unwrap_or(0).to_le_bytes());
+                h.update(wt.unwrap_or(0).to_le_bytes());
+            }
+            None => h.update([0u8]),
+        }
+        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_run));
+        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_input.as_ref().map(|(i, _)| i)));
+        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_tool));
+        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_golden));
+        feed_str(&mut h, &format!("{:?}", fdef.attrs.test_hold));
+        feed_str(&mut h, &format!("{:?}", fdef.attrs.effects));
         h.update((fdef.generics.len() as u32).to_le_bytes());
         for g in &fdef.generics {
             h.update(g.0.to_le_bytes());
@@ -1115,5 +1194,117 @@ fn feed_ty(h: &mut Sha256, types: &Types, ty: TyId) {
         }
         TyKind::Never => h.update([19u8]),
         TyKind::Error => h.update([20u8]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wrela_diag::FileId;
+
+    #[test]
+    fn sig_env_hash_tracks_sets_syntax_errors_and_attrs() {
+        let mut p = Program::default();
+        let const_tys = HashMap::new();
+        let consts = BTreeMap::new();
+
+        let h0 = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        let h_set_a =
+            sig_env_hash(&p, &const_tys, &consts, true, &[("SCENE".into(), "21".into())]);
+        let h_set_b =
+            sig_env_hash(&p, &const_tys, &consts, true, &[("SCENE".into(), "15".into())]);
+        assert_ne!(h0, h_set_a, "--set must change sig_env_hash");
+        assert_ne!(h_set_a, h_set_b, "different --set values must produce distinct hashes");
+
+        // Moving a syntax error to another span with the same count must bust.
+        p.syntax_errors.push(Span::new(FileId(1), 0, 5));
+        let h_err_a = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        p.syntax_errors[0] = Span::new(FileId(2), 10, 15);
+        let h_err_b = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        assert_ne!(h_err_a, h_err_b, "moving a syntax error span must change sig_env_hash");
+        p.syntax_errors.clear();
+
+        // Editing trait @diagnostic must bust.
+        let self_param = p.new_param(ParamDef::new("Self".into(), Span::new(FileId(0), 0, 0)));
+        p.traits.push(TraitDef {
+            name: "T".into(),
+            module: ModuleId(0),
+            generics: Vec::new(),
+            self_param,
+            supertraits: Vec::new(),
+            assoc_types: Vec::new(),
+            methods: Vec::new(),
+            public: true,
+            package_only: false,
+            span: Span::new(FileId(0), 0, 0),
+            lang: None,
+            fieldwise: false,
+            diagnostic: Some("msg a".into()),
+            field_param: None,
+        });
+        let h_tr_a = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        p.traits[0].diagnostic = Some("msg b".into());
+        let h_tr_b = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        assert_ne!(h_tr_a, h_tr_b, "trait @diagnostic edits must change sig_env_hash");
+
+        // Editing @standin target or @thread_entry must bust.
+        p.fns.push(FnDef {
+            name: "f".into(),
+            module: ModuleId(0),
+            owner: FnOwner::Free,
+            generics: Vec::new(),
+            params: Vec::new(),
+            ret: p.types.unit,
+            ret_mode: RetMode::Owned,
+            opaque: None,
+            attrs: FnAttrs::default(),
+            body: None,
+            public: true,
+            package_only: false,
+            span: Span::new(FileId(0), 0, 0),
+            name_span: Span::new(FileId(0), 0, 0),
+            sig_span: Span::new(FileId(0), 0, 0),
+            lang: None,
+            derived: None,
+        });
+        let h_fn_0 = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        p.fns[0].attrs.standin = Some((FnId(1), Span::new(FileId(0), 0, 0)));
+        let h_fn_s1 = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        p.fns[0].attrs.standin = Some((FnId(2), Span::new(FileId(0), 0, 0)));
+        let h_fn_s2 = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        assert_ne!(h_fn_0, h_fn_s1);
+        assert_ne!(h_fn_s1, h_fn_s2, "changing @standin target must change sig_env_hash");
+        p.fns[0].attrs.thread_entry = Some(Span::new(FileId(0), 0, 0));
+        let h_fn_te = sig_env_hash(&p, &const_tys, &consts, true, &[]);
+        assert_ne!(h_fn_s2, h_fn_te, "adding @thread_entry must change sig_env_hash");
+    }
+
+    #[test]
+    fn evict_lru_keeps_most_recently_used_entries() {
+        let empty = || CachedFnEntry {
+            tys: Vec::new(),
+            diags: Vec::new(),
+            hidden: None,
+            mir: None,
+            closure_sigs: Vec::new(),
+            used_consts: Vec::new(),
+        };
+        let mut map = HashMap::new();
+        for i in 0..5u8 {
+            let mut k = [0u8; 32];
+            k[0] = i;
+            map.insert(k, CachedFnSlot { entry: Arc::new(empty()), last_used: AtomicU64::new(i as u64) });
+        }
+        // Touch key 0 so it becomes newest (tick 100).
+        let mut k0 = [0u8; 32];
+        k0[0] = 0;
+        map.get(&k0).unwrap().last_used.store(100, Ordering::Relaxed);
+
+        evict_lru_locked(&mut map, 2);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&k0), "recently touched entry must be kept");
+        let mut k4 = [0u8; 32];
+        k4[0] = 4;
+        assert!(map.contains_key(&k4), "second-newest entry must be kept");
     }
 }

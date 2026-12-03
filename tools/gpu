@@ -165,10 +165,14 @@ def main(argv):
         command = [os.path.join(TOOLS, "wrela-host")] + argv
     else:
         command = [host] + argv
-    lock = gpulock.take(" ".join(command))
+    is_serve = "--serve" in argv
+    # `--serve` is a long-lived server that acquires `~/.wrela/gpu.lock` per RPC request instead
+    # of holding the machine-wide GPU lock while idle.
+    lock = None if is_serve else gpulock.take(" ".join(command))
     busy = busy_through_samples()
     if busy is not None and busy > BUSY:
-        lock.close()
+        if lock is not None:
+            lock.close()
         print(f"gpu: REFUSED: the GPU is {busy}% busy with no GPU job of ours running: work a killed "
               "host left on it (a dispatch can't be stopped) or another program's. Its times "
               "would be wrong and its load adds to the work; restart the machine to clear a "
@@ -195,7 +199,7 @@ def main(argv):
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, lambda n, _f: (kill(), sys.exit(128 + n)))
     began = time.monotonic()
-    wait_timeout = None if "--serve" in argv else timeout
+    wait_timeout = None if is_serve else timeout
     try:
         status = child.wait(timeout=wait_timeout)
     except subprocess.TimeoutExpired:
@@ -211,7 +215,8 @@ def main(argv):
                   file=sys.stderr)
         return 124
     finally:
-        lock.close()
+        if lock is not None:
+            lock.close()
     return status if status >= 0 else 128 - status
 
 

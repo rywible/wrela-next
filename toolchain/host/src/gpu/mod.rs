@@ -370,7 +370,12 @@ impl SharedGpuPool {
             .filter(|&n| n >= 64)
             .unwrap_or(512);
         if let Ok(mut guard) = self.pipelines.write() {
-            if guard.len() + keys.len() > cap {
+            let new_keys = keys
+                .iter()
+                .zip(pipelines)
+                .filter(|&(k, p)| !matches!(p.kind, Kind::Pending) && !guard.contains_key(k))
+                .count();
+            if guard.len() + new_keys > cap {
                 guard.clear();
             }
             for (&k, p) in keys.iter().zip(pipelines) {

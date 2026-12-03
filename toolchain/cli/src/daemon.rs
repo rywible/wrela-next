@@ -44,25 +44,75 @@ fn default_socket_path() -> PathBuf {
     PathBuf::from(home).join(".wrela").join("daemon.sock")
 }
 
+#[cfg(unix)]
+fn meta_ino(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn meta_ino(_meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+fn meta_mtime_ns(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
 /// Fast `stat()` identity of the current `wrela` binary (sub-millisecond, avoiding a 42 MiB
 /// SHA-256 read on every client invocation).
 fn exe_stat_stamp() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let canon = std::fs::canonicalize(&exe).unwrap_or(exe);
     let meta = std::fs::metadata(&canon).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    #[cfg(unix)]
-    let ino = {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino()
+    Some(format!("{}|{}|{}|{}", canon.display(), meta.len(), meta_mtime_ns(&meta), meta_ino(&meta)))
+}
+
+/// Fast `stat()` digest of the checkout's `lib/std` tree (or empty string outside a checkout).
+/// Because `STD_SOURCES` and `std_parsed()` are process-lifetime caches loaded once at daemon
+/// startup, clients verify this stamp against the running daemon and auto-restart it whenever
+/// `lib/std` changes.
+fn std_tree_stamp() -> String {
+    let Some(std_dir) = wrela_diag::checkout().map(|r| r.join("lib").join("std")) else {
+        return String::new();
     };
-    #[cfg(not(unix))]
-    let ino = 0u64;
-    Some(format!("{}|{}|{}|{}", canon.display(), meta.len(), mtime, ino))
+    if !std_dir.is_dir() {
+        return String::new();
+    }
+    let mut entries: Vec<(PathBuf, u64, u128, u64)> = Vec::new();
+    let mut stack = vec![std::fs::canonicalize(&std_dir).unwrap_or(std_dir)];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_dir() {
+                if p.file_name().and_then(|x| x.to_str()).is_some_and(|n| !n.starts_with('.')) {
+                    stack.push(p);
+                }
+            } else if (ft.is_file() || ft.is_symlink())
+                && p.extension().and_then(|x| x.to_str()) == Some("wrela")
+                && let Ok(meta) = std::fs::metadata(&p)
+                && meta.is_file()
+            {
+                entries.push((p, meta.len(), meta_mtime_ns(&meta), meta_ino(&meta)));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Sha256::new();
+    for (p, len, mtime, ino) in entries {
+        let s = p.to_string_lossy();
+        h.update((s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+        h.update(len.to_le_bytes());
+        h.update(mtime.to_le_bytes());
+        h.update(ino.to_le_bytes());
+    }
+    hex_encode_32(&h.finalize().into())
 }
 
 fn parse_sock_and_idle(args: &[String]) -> (PathBuf, u64) {
@@ -105,6 +155,10 @@ fn ping_matches_exe(sock: &Path) -> bool {
         return false;
     };
     if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return false;
+    }
+    let want_std = std_tree_stamp();
+    if v.get("std_stamp").and_then(|x| x.as_str()) != Some(want_std.as_str()) {
         return false;
     }
     if let Some(want_stamp) = exe_stat_stamp()
@@ -453,6 +507,37 @@ fn cmd_rpc_test(args: &[String]) -> ExitCode {
     }
 }
 
+/// Extracts quoted `path = "..."` or `path = '...'` dependency targets from a `wrela.toml` line,
+/// requiring `path` to be a standalone key token (never matching e.g. `my_path`).
+fn extract_toml_path_dep(line: &str) -> Option<&str> {
+    let line = line.split('#').next()?.trim();
+    let bytes = line.as_bytes();
+    let mut idx = 0;
+    while let Some(rel) = line[idx..].find("path") {
+        let pos = idx + rel;
+        let before_ok = pos == 0
+            || matches!(bytes[pos - 1], b' ' | b'\t' | b'{' | b',');
+        let after_pos = pos + 4;
+        let after_ok = after_pos < bytes.len()
+            && matches!(bytes[after_pos], b' ' | b'\t' | b'=');
+        if before_ok && after_ok {
+            let rest = line[after_pos..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val = after_eq.trim_start();
+                for quote in ['"', '\''] {
+                    if let Some(stripped) = val.strip_prefix(quote)
+                        && let Some(end) = stripped.find(quote)
+                    {
+                        return Some(&stripped[..end]);
+                    }
+                }
+            }
+        }
+        idx = after_pos;
+    }
+    None
+}
+
 /// Collects `pkg_dir`, its transitive `[dependencies]` path targets from `wrela.toml`, and any
 /// workspace `lib/std` directory so dependency edits always bust while unrelated sibling/downstream
 /// packages stay memoized.
@@ -478,23 +563,10 @@ fn package_stat_roots(pkg_dir: &Path) -> Vec<PathBuf> {
         let toml_path = d.join("wrela.toml");
         if let Ok(text) = std::fs::read_to_string(&toml_path) {
             for line in text.lines() {
-                let t = line.trim();
-                if t.starts_with('#') {
-                    continue;
-                }
-                if let Some(pos) = t.find("path") {
-                    let rest = &t[pos + 4..];
-                    if let Some(eq) = rest.find('=') {
-                        let after = rest[eq + 1..].trim();
-                        if let Some(stripped) = after.strip_prefix('"')
-                            && let Some(end) = stripped.find('"')
-                        {
-                            let rel = &stripped[..end];
-                            let dep = d.join(rel);
-                            if dep.is_dir() {
-                                queue.push(std::fs::canonicalize(&dep).unwrap_or(dep));
-                            }
-                        }
+                if let Some(rel) = extract_toml_path_dep(line) {
+                    let dep = d.join(rel);
+                    if dep.is_dir() {
+                        queue.push(std::fs::canonicalize(&dep).unwrap_or(dep));
                     }
                 }
             }
@@ -503,10 +575,10 @@ fn package_stat_roots(pkg_dir: &Path) -> Vec<PathBuf> {
     visited
 }
 
-/// Fast recursive stat fingerprint of all `.wrela` and `wrela.toml` files under `pkg_dir` and its
-/// transitive package dependencies.
+/// Fast recursive stat fingerprint of all source and embedded/test asset files under `pkg_dir`
+/// and its transitive package dependencies (excluding hidden and output directories).
 fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
-    let mut entries: Vec<(PathBuf, u64, u128)> = Vec::new();
+    let mut entries: Vec<(PathBuf, u64, u128, u64)> = Vec::new();
     let mut stack = package_stat_roots(pkg_dir);
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -518,39 +590,43 @@ fn stat_tree_digest(pkg_dir: &Path) -> [u8; 32] {
                     && !n.starts_with('.')
                     && n != "build"
                     && n != "target"
+                    && n != "results"
+                    && n != "node_modules"
                 {
                     stack.push(p);
                 }
-            } else if ft.is_file() {
-                let keep = p
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|ext| ext == "wrela" || ext == "toml");
-                if keep && let Ok(meta) = ent.metadata() {
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_nanos());
-                    entries.push((p, meta.len(), mtime));
+            } else if ft.is_file() || ft.is_symlink() {
+                if p.file_name().and_then(|x| x.to_str()).is_some_and(|n| n.starts_with('.')) {
+                    continue;
+                }
+                if let Ok(meta) = std::fs::metadata(&p)
+                    && meta.is_file()
+                {
+                    entries.push((p, meta.len(), meta_mtime_ns(&meta), meta_ino(&meta)));
                 }
             }
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
-    for (p, len, mtime) in entries {
-        h.update(p.to_string_lossy().as_bytes());
+    h.update(b"wrelatree\x00\x02");
+    for (p, len, mtime, ino) in entries {
+        let s = p.to_string_lossy();
+        h.update((s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
         h.update(len.to_le_bytes());
         h.update(mtime.to_le_bytes());
+        h.update(ino.to_le_bytes());
     }
     h.finalize().into()
 }
 
 struct CachedBuildRecord {
     tree_hash: [u8; 32],
+    out_stamp: [u8; 32],
     files: usize,
     times: String,
+    stderr: String,
 }
 
 struct CachedTestRecord {
@@ -603,27 +679,39 @@ fn memo_file_path(sock: &Path) -> PathBuf {
     sock.with_extension("memo.json")
 }
 
-fn load_disk_memo(path: &Path, expected_exe_stamp: Option<&str>) -> DaemonMemo {
+fn load_disk_memo(
+    path: &Path,
+    expected_exe_stamp: Option<&str>,
+    expected_std_stamp: &str,
+) -> DaemonMemo {
     let mut memo =
         DaemonMemo { builds: HashMap::new(), tests: HashMap::new(), checks: HashMap::new() };
     let Some(want_stamp) = expected_exe_stamp else { return memo };
     let Ok(text) = std::fs::read_to_string(path) else { return memo };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return memo };
-    if v.get("exe_stamp").and_then(|x| x.as_str()) != Some(want_stamp) {
+    if v.get("version").and_then(|x| x.as_u64()) != Some(2)
+        || v.get("exe_stamp").and_then(|x| x.as_str()) != Some(want_stamp)
+        || v.get("std_stamp").and_then(|x| x.as_str()) != Some(expected_std_stamp)
+    {
         return memo;
     }
     if let Some(builds) = v.get("builds").and_then(|x| x.as_object()) {
         for (k, rec) in builds.iter().take(MAX_MEMO_ENTRIES) {
             if let Some(th) = rec.get("tree_hash").and_then(|x| x.as_str()).and_then(hex_decode_32)
+                && let Some(os) =
+                    rec.get("out_stamp").and_then(|x| x.as_str()).and_then(hex_decode_32)
                 && let Some(files) = rec.get("files").and_then(|x| x.as_u64())
                 && let Some(times) = rec.get("times").and_then(|x| x.as_str())
             {
+                let stderr = rec.get("stderr").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 memo.builds.insert(
                     k.clone(),
                     CachedBuildRecord {
                         tree_hash: th,
+                        out_stamp: os,
                         files: files as usize,
                         times: times.to_string(),
+                        stderr,
                     },
                 );
             }
@@ -674,7 +762,12 @@ fn load_disk_memo(path: &Path, expected_exe_stamp: Option<&str>) -> DaemonMemo {
     memo
 }
 
-fn save_disk_memo(path: &Path, exe_stamp: Option<&str>, memo: &DaemonMemo) {
+fn save_disk_memo(
+    path: &Path,
+    exe_stamp: Option<&str>,
+    std_stamp: &str,
+    memo: &DaemonMemo,
+) {
     let Some(stamp) = exe_stamp else { return };
     let mut builds = serde_json::Map::with_capacity(memo.builds.len());
     for (k, r) in &memo.builds {
@@ -682,8 +775,10 @@ fn save_disk_memo(path: &Path, exe_stamp: Option<&str>, memo: &DaemonMemo) {
             k.clone(),
             serde_json::json!({
                 "tree_hash": hex_encode_32(&r.tree_hash),
+                "out_stamp": hex_encode_32(&r.out_stamp),
                 "files": r.files,
                 "times": r.times,
+                "stderr": r.stderr,
             }),
         );
     }
@@ -714,12 +809,14 @@ fn save_disk_memo(path: &Path, exe_stamp: Option<&str>, memo: &DaemonMemo) {
         );
     }
     let payload = serde_json::json!({
+        "version": 2,
         "exe_stamp": stamp,
+        "std_stamp": std_stamp,
         "builds": builds,
         "tests": tests,
         "checks": checks,
     });
-    let tmp = path.with_extension(format!("memo.{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
     if std::fs::write(&tmp, payload.to_string()).is_ok() && std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -728,6 +825,7 @@ fn save_disk_memo(path: &Path, exe_stamp: Option<&str>, memo: &DaemonMemo) {
 struct DaemonState {
     started: Instant,
     exe_stamp: Option<String>,
+    std_stamp: String,
     memo_path: PathBuf,
     soft_rss_mb: u64,
     requests: AtomicU64,
@@ -789,6 +887,7 @@ fn serve_internal(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let my_sock_ino = std::fs::symlink_metadata(&sock).ok().map(|m| meta_ino(&m));
     let _ = listener.set_nonblocking(true);
 
     let low_ram = wrela_host::low_ram_machine();
@@ -806,14 +905,16 @@ fn serve_internal(args: &[String]) -> ExitCode {
         * 1000;
 
     let exe_stamp = exe_stat_stamp();
+    let std_stamp = std_tree_stamp();
     let memo_path = memo_file_path(&sock);
-    let initial_memo = load_disk_memo(&memo_path, exe_stamp.as_deref());
+    let initial_memo = load_disk_memo(&memo_path, exe_stamp.as_deref(), &std_stamp);
     let initial_builds = initial_memo.builds.len();
     let initial_tests = initial_memo.tests.len();
 
     let state = Arc::new(DaemonState {
         started: Instant::now(),
         exe_stamp,
+        std_stamp,
         memo_path,
         soft_rss_mb,
         requests: AtomicU64::new(0),
@@ -881,7 +982,11 @@ fn serve_internal(args: &[String]) -> ExitCode {
             }
         }
     }
-    let _ = std::fs::remove_file(&sock);
+    if my_sock_ino.is_none()
+        || std::fs::symlink_metadata(&sock).ok().map(|m| meta_ino(&m)) == my_sock_ino
+    {
+        let _ = std::fs::remove_file(&sock);
+    }
     ExitCode::SUCCESS
 }
 
@@ -912,6 +1017,7 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
                 "ok": true,
                 "pid": std::process::id(),
                 "exe_stamp": state.exe_stamp,
+                "std_stamp": state.std_stamp,
                 "exe_hash": wrela_driver::exe_sha256_hex(),
                 "uptime_s": state.started.elapsed().as_secs_f64(),
                 "requests": state.requests.load(Ordering::Relaxed),
@@ -971,7 +1077,12 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
                 }
             };
             if mutated {
-                save_disk_memo(&state.memo_path, state.exe_stamp.as_deref(), &memo);
+                save_disk_memo(
+                    &state.memo_path,
+                    state.exe_stamp.as_deref(),
+                    &state.std_stamp,
+                    &memo,
+                );
             }
             state.cached_builds.store(memo.builds.len(), Ordering::Relaxed);
             state.cached_tests.store(memo.tests.len(), Ordering::Relaxed);
@@ -1262,22 +1373,38 @@ fn handle_test_many(
     })
 }
 
-fn build_outputs_present(out: &Path) -> bool {
-    let Ok(list) = std::fs::read_to_string(out.join(".wrela-build")) else {
-        return false;
-    };
-    let mut count = 0usize;
-    for line in list.lines() {
-        let name = line.trim();
-        if name.is_empty() {
-            continue;
-        }
-        if !out.join(name).is_file() {
-            return false;
-        }
-        count += 1;
+/// Verifies every output listed in `.wrela-build` plus `manifest.json` exists and returns a fast
+/// stat digest covering `.wrela-build` and all listed files. Detects both missing outputs and
+/// another build (e.g. different `--set` or flags) overwriting the same `-o out` directory.
+fn build_outputs_stamp(out: &Path) -> Option<[u8; 32]> {
+    let list_path = out.join(".wrela-build");
+    let list_meta = std::fs::metadata(&list_path).ok()?;
+    let list = std::fs::read_to_string(&list_path).ok()?;
+    let mut names: Vec<&str> =
+        list.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    if names.is_empty() || !out.join("manifest.json").is_file() {
+        return None;
     }
-    count > 0 && out.join("manifest.json").is_file()
+    names.sort_unstable();
+    names.dedup();
+    let mut h = Sha256::new();
+    h.update(b"wrelaout\x00\x01");
+    h.update(list_meta.len().to_le_bytes());
+    h.update(meta_mtime_ns(&list_meta).to_le_bytes());
+    h.update(meta_ino(&list_meta).to_le_bytes());
+    for name in names {
+        let p = out.join(name);
+        let meta = std::fs::metadata(&p).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        h.update((name.len() as u32).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update(meta.len().to_le_bytes());
+        h.update(meta_mtime_ns(&meta).to_le_bytes());
+        h.update(meta_ino(&meta).to_le_bytes());
+    }
+    Some(h.finalize().into())
 }
 
 fn handle_build(
@@ -1338,10 +1465,8 @@ fn handle_build(
     let tree_hash = stat_tree_digest(&dir);
     if let Some(prev) = build_memo.get(&memo_key)
         && prev.tree_hash == tree_hash
-        && build_outputs_present(&out)
+        && build_outputs_stamp(&out) == Some(prev.out_stamp)
     {
-        let delta = serde_json::json!({ "changed": Vec::<String>::new() });
-        let _ = std::fs::write(out.join(".wrela-delta.json"), delta.to_string());
         return serde_json::json!({
             "ok": true,
             "fast_hit": true,
@@ -1349,7 +1474,7 @@ fn handle_build(
             "changed": Vec::<String>::new(),
             "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
             "times": prev.times,
-            "stderr": "",
+            "stderr": prev.stderr,
         });
     }
 
@@ -1387,13 +1512,21 @@ fn handle_build(
     match crate::build::write_build_dir(&out, &output, failed, budget_path.as_deref()) {
         Ok(changed) => {
             let times = output.times.line();
-            if build_memo.len() >= MAX_MEMO_ENTRIES {
-                build_memo.clear();
+            if let Some(out_stamp) = build_outputs_stamp(&out) {
+                if build_memo.len() >= MAX_MEMO_ENTRIES {
+                    build_memo.clear();
+                }
+                build_memo.insert(
+                    memo_key,
+                    CachedBuildRecord {
+                        tree_hash,
+                        out_stamp,
+                        files: output.files.len(),
+                        times: times.clone(),
+                        stderr: stderr.clone(),
+                    },
+                );
             }
-            build_memo.insert(
-                memo_key,
-                CachedBuildRecord { tree_hash, files: output.files.len(), times: times.clone() },
-            );
             serde_json::json!({
                 "ok": true,
                 "fast_hit": false,
@@ -1413,5 +1546,92 @@ fn handle_build(
                 "stderr": stderr,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_toml_path_dep_parses_strict_keys_only() {
+        assert_eq!(extract_toml_path_dep(r#"engine = { path = "../../lib/engine" }"#), Some("../../lib/engine"));
+        assert_eq!(extract_toml_path_dep(r#"kit = { path = '../kit' } # comment"#), Some("../kit"));
+        assert_eq!(extract_toml_path_dep(r#"path = "./local""#), Some("./local"));
+        assert_eq!(extract_toml_path_dep(r#"# path = "./commented""#), None);
+        assert_eq!(extract_toml_path_dep(r#"my_path = "./not-a-dep""#), None);
+    }
+
+    #[test]
+    fn stat_tree_digest_tracks_embedded_assets_and_skips_output_dirs() {
+        let dir = std::env::temp_dir().join(format!("wrela-daemon-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("main.wrela"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("data/asset.bin"), b"v1").unwrap();
+
+        let h1 = stat_tree_digest(&dir);
+        // Output directories must not affect the source digest.
+        std::fs::write(dir.join("build/game.wasm"), b"ignored").unwrap();
+        assert_eq!(h1, stat_tree_digest(&dir), "build/ must be ignored");
+
+        // Editing an embedded non-.wrela asset must bust the digest.
+        std::fs::write(dir.join("data/asset.bin"), b"v2-longer").unwrap();
+        let h2 = stat_tree_digest(&dir);
+        assert_ne!(h1, h2, "embedded asset edits must change stat_tree_digest");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_outputs_stamp_detects_overwrite_and_disk_memo_checks_std_stamp() {
+        let dir = std::env::temp_dir().join(format!("wrela-daemon-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".wrela-build"), "manifest.json\ngame.wasm\n").unwrap();
+        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+        std::fs::write(dir.join("game.wasm"), b"scene-21").unwrap();
+
+        let s1 = build_outputs_stamp(&dir).expect("stamp s1");
+        // Overwriting game.wasm (as another --set build into the same -o dir would) must change stamp.
+        std::fs::write(dir.join("game.wasm"), b"scene-15-different").unwrap();
+        let s2 = build_outputs_stamp(&dir).expect("stamp s2");
+        assert_ne!(s1, s2, "overwriting build output must change build_outputs_stamp");
+
+        // Deleting an output listed in .wrela-build must return None.
+        std::fs::remove_file(dir.join("game.wasm")).unwrap();
+        assert!(build_outputs_stamp(&dir).is_none());
+
+        // Disk memo roundtrip checks both exe_stamp and std_stamp.
+        let memo_path = dir.join("daemon.memo.json");
+        let mut memo = DaemonMemo {
+            builds: HashMap::new(),
+            tests: HashMap::new(),
+            checks: HashMap::new(),
+        };
+        memo.builds.insert(
+            "k1".into(),
+            CachedBuildRecord {
+                tree_hash: [1u8; 32],
+                out_stamp: s1,
+                files: 2,
+                times: "1ms".into(),
+                stderr: "warning: sample\n".into(),
+            },
+        );
+        save_disk_memo(&memo_path, Some("exe-1"), "std-1", &memo);
+        let loaded = load_disk_memo(&memo_path, Some("exe-1"), "std-1");
+        assert_eq!(loaded.builds.len(), 1);
+        assert_eq!(loaded.builds["k1"].stderr, "warning: sample\n");
+        assert_eq!(loaded.builds["k1"].out_stamp, s1);
+
+        let mismatched_std = load_disk_memo(&memo_path, Some("exe-1"), "std-2");
+        assert!(
+            mismatched_std.builds.is_empty(),
+            "disk memo must reject entries from an older lib/std stamp"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

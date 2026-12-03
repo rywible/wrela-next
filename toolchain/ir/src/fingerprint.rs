@@ -7,15 +7,29 @@
 
 use crate::*;
 
-/// Feeds module-level shared environment (mode flags, type table, and constant data table) for
-/// per-function IR caching.
+/// Feeds module-level shared environment (mode flags, NaN-check mode, mutable state/data flags,
+/// type table, and constant data table) for per-function IR caching.
 pub fn feed_module_env(m: &Module, feed: &mut impl FnMut(&[u8])) {
     let mut w = Sink(feed);
-    w.tag(1);
+    w.tag(2);
     w.bool(m.exact);
     w.bool(m.strict);
     w.bool(m.rounded_sqrt);
     w.bool(m.subgroups);
+    w.bool(m.nan_message.is_some());
+    match m.state {
+        Some(d) => {
+            w.tag(1);
+            w.u32(d.0);
+        }
+        None => w.tag(0),
+    }
+    let mut writable: Vec<u32> = m.writable.iter().map(|d| d.0).collect();
+    writable.sort_unstable();
+    w.len(writable.len());
+    for d in writable {
+        w.u32(d);
+    }
     let types: Vec<&TypeDef> = m.types.iter().map(|(_, d)| d).collect();
     w.len(types.len());
     for d in types {

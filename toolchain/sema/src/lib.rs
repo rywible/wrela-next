@@ -339,7 +339,7 @@ fn check(
     let fn_count = p.fns.len();
     let use_fn_cache = fn_cache::enabled();
     let sig_env =
-        use_fn_cache.then(|| fn_cache::sig_env_hash(p, &const_tys, &consts, memory_check_std));
+        use_fn_cache.then(|| fn_cache::sig_env_hash(p, &const_tys, &consts, memory_check_std, sets));
     let threads = std::env::var("WRELA_BUILD_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())

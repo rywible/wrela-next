@@ -168,7 +168,7 @@ impl WarmState {
 /// so unchanged builds skip re-reading and hashing all shader files (< 1 ms vs ~100 ms).
 fn build_dir_stamp(dir: &Path) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    let mut entries: Vec<(String, u64, u128, u64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
@@ -184,17 +184,26 @@ fn build_dir_stamp(dir: &Path) -> [u8; 32] {
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_nanos());
-                    entries.push((name, meta.len(), mtime));
+                    #[cfg(unix)]
+                    let ino = {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.ino()
+                    };
+                    #[cfg(not(unix))]
+                    let ino = 0u64;
+                    entries.push((name, meta.len(), mtime, ino));
                 }
             }
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
-    for (name, len, mtime) in entries {
+    for (name, len, mtime, ino) in entries {
+        h.update((name.len() as u32).to_le_bytes());
         h.update(name.as_bytes());
         h.update(len.to_le_bytes());
         h.update(mtime.to_le_bytes());
+        h.update(ino.to_le_bytes());
     }
     h.finalize().into()
 }
@@ -702,6 +711,51 @@ fn validate_rpc_params(req: &serde_json::Value) -> Result<(u32, f64, (u32, u32),
     Ok((frames_raw as u32, fps, (width, height), timeout_s))
 }
 
+/// Acquires the machine-wide GPU lock (`WRELA_GPU_LOCK` or `~/.wrela/gpu.lock`, matching
+/// `tools/gpulock.py` and `tool::drive::gpu_lock`) for the duration of a single GPU RPC request
+/// so an idle warm server never blocks `tools/gpu`, `tools/gate`, or `wrela tool` GPU tests.
+fn acquire_gpu_lock(what: &str, due: Instant) -> Result<Option<std::fs::File>, String> {
+    if std::env::var_os("WRELA_GPU_LOCK_HELD").is_some() {
+        return Ok(None);
+    }
+    let path = match std::env::var_os("WRELA_GPU_LOCK") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => {
+            let home = std::env::var_os("HOME").ok_or("gpu lock: no HOME")?;
+            PathBuf::from(home).join(".wrela").join("gpu.lock")
+        }
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("gpu lock dir: {e}"))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .map_err(|e| format!("gpu lock `{}`: {e}", path.display()))?;
+    use std::io::Seek;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("gpu lock: {e}")),
+        }
+        if Instant::now() >= due {
+            let mut holder = String::new();
+            let _ = file.seek(std::io::SeekFrom::Start(0));
+            let _ = file.read_to_string(&mut holder);
+            let holder = holder.trim();
+            let holder = if holder.is_empty() { "another job" } else { holder };
+            return Err(format!("timed out waiting for GPU lock (held by {holder})"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "pid {}: wrela-host --serve {what}", std::process::id());
+    Ok(Some(file))
+}
+
 fn handle_rpc(
     req: &serde_json::Value,
     state: &mut WarmState,
@@ -807,6 +861,10 @@ fn handle_rpc(
     };
 
     let soft_deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let _gpu_lock = match acquire_gpu_lock(&scene_key, soft_deadline) {
+        Ok(l) => l,
+        Err(e) => return (504, serde_json::json!({"ok": false, "error": e})),
+    };
     let _watchdog = WatchdogGuard::start(Duration::from_secs(timeout_s + 15));
 
     let mut hot_swapped = false;
@@ -1048,9 +1106,26 @@ fn handle_rpc(
         ffmpeg_pipe = Some((tx, writer, child));
     }
 
+    let abort_ffmpeg = |pipe: Option<(
+        std::sync::mpsc::SyncSender<Vec<u8>>,
+        std::thread::JoinHandle<Result<(), String>>,
+        std::process::Child,
+    )>,
+                        mp4_path: Option<&Path>| {
+        if let Some((tx, writer, mut child)) = pipe {
+            drop(tx);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            if let Some(p) = mp4_path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    };
+
     for _ in 0..frames {
         if Instant::now() >= soft_deadline {
-            drop(ffmpeg_pipe);
+            abort_ffmpeg(ffmpeg_pipe, mp4_out.as_deref());
             return (
                 504,
                 serde_json::json!({
@@ -1064,7 +1139,7 @@ fn handle_rpc(
         }
         let t = frame_time(slot.frame_index, fps);
         if let Err(e) = slot.host.frame(t, width, height) {
-            drop(ffmpeg_pipe);
+            abort_ffmpeg(ffmpeg_pipe, mp4_out.as_deref());
             return (
                 500,
                 serde_json::json!({
@@ -1085,7 +1160,7 @@ fn handle_rpc(
                     }
                 }
                 Err(e) => {
-                    drop(ffmpeg_pipe);
+                    abort_ffmpeg(ffmpeg_pipe, mp4_out.as_deref());
                     return (
                         500,
                         serde_json::json!({"ok": false, "error": format!("read_screen: {e}")}),

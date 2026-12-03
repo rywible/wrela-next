@@ -5819,4 +5819,54 @@ mod narrow_f16_tests {
         m.add_function(f);
         assert_eq!(narrow_f16(&mut m), 0, "unbounded HDR square/scale/sub must stay f32");
     }
+
+    #[test]
+    fn inline_cache_separates_nan_checked_from_unchecked_builds() {
+        let make_mod = |nan_checked: bool| {
+            let mut m = Module::default();
+            let f32t = m.types.f32();
+            if nan_checked {
+                let d = m.add_data(Data {
+                    name: "nan".into(),
+                    ty: f32t,
+                    value: ConstValue::Scalar(Const::F32(0.0)),
+                });
+                m.nan_message = Some((d, 4));
+            }
+            let mut f = Function::new(
+                "main",
+                vec![Param { name: "x".into(), ty: f32t, by_ref: false, mutable: false }],
+                Some(f32t),
+            );
+            let px = f.new_value(f32t);
+            let dead_div = f.new_value(f32t);
+            let one = f.new_value(f32t);
+            f.body = vec![
+                Stmt::Let(px, Expr::Param(0)),
+                Stmt::Let(dead_div, Expr::Binary(BinOp::Div, px, px)),
+                Stmt::Let(one, Expr::Const(Const::F32(1.0))),
+                Stmt::Return(Some(one)),
+            ];
+            let id = m.add_function(f);
+            m.exports.push(("main".into(), id));
+            m
+        };
+        let has_div = |m: &Module| {
+            m.functions[0]
+                .body
+                .iter()
+                .any(|s| matches!(s, Stmt::Let(_, Expr::Binary(BinOp::Div, ..))))
+        };
+
+        let mut unchecked = make_mod(false);
+        inline_cpu(&mut unchecked).expect("inline unchecked");
+        assert!(!has_div(&unchecked), "dead float div should be dropped without nan_message");
+
+        let mut checked = make_mod(true);
+        inline_cpu(&mut checked).expect("inline checked");
+        assert!(
+            has_div(&checked),
+            "dead float div must be preserved with nan_message even after unchecked build cached it"
+        );
+    }
 }

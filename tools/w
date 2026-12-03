@@ -246,6 +246,8 @@ def ensure_binaries(need_sim=False):
             if newest_toolchain_mtime() <= stamp_m:
                 return
         prev_host_m = os.path.getmtime(WRELA_HOST_BIN) if os.path.isfile(WRELA_HOST_BIN) else 0.0
+        prev_wrela_m = os.path.getmtime(WRELA_BIN) if os.path.isfile(WRELA_BIN) else 0.0
+        prev_daemon_sock = daemon_sock_path() if prev_wrela_m else None
         print("w: rebuilding stale toolchain binaries...", file=sys.stderr, flush=True)
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = TARGET_DIR
@@ -260,6 +262,12 @@ def ensure_binaries(need_sim=False):
         new_host_m = os.path.getmtime(WRELA_HOST_BIN) if os.path.isfile(WRELA_HOST_BIN) else 0.0
         if new_host_m != prev_host_m:
             stop_gpu_host(quiet=True)
+        new_wrela_m = os.path.getmtime(WRELA_BIN) if os.path.isfile(WRELA_BIN) else 0.0
+        if prev_daemon_sock and new_wrela_m != prev_wrela_m:
+            try:
+                daemon_rpc_raw({"op": "shutdown"}, timeout=1.0, sock_path=prev_daemon_sock)
+            except Exception:
+                pass
 
 
 def exe_stat_stamp(path):
@@ -303,12 +311,56 @@ def daemon_rpc_raw(req, timeout=300.0, sock_path=None):
         sock.close()
 
 
+def std_tree_stamp():
+    """Matches `wrela daemon`'s `std_tree_stamp()` so `ensure_daemon()` restarts the daemon
+    automatically whenever `lib/std/*.wrela` changes."""
+    scan_root = SHARED_MAIN_ROOT if SHARED_MAIN_TARGET and SHARED_MAIN_ROOT else ROOT
+    std_dir = os.path.realpath(os.path.join(scan_root, "lib", "std"))
+    if not os.path.isdir(std_dir):
+        return ""
+    entries = []
+    stack = [std_dir]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for ent in it:
+                    name = ent.name
+                    if ent.is_dir(follow_symlinks=False):
+                        if not name.startswith("."):
+                            stack.append(ent.path)
+                    elif name.endswith(".wrela"):
+                        try:
+                            st = os.stat(ent.path)
+                            if os.path.isfile(ent.path):
+                                entries.append((ent.path, st.st_size, st.st_mtime_ns, st.st_ino))
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    entries.sort(key=lambda x: x[0].split(os.sep))
+    h = hashlib.sha256()
+    for p, sz, mt, ino in entries:
+        pb = p.encode("utf-8", "surrogateescape")
+        h.update(len(pb).to_bytes(4, "little"))
+        h.update(pb)
+        h.update(sz.to_bytes(8, "little"))
+        h.update(mt.to_bytes(16, "little"))
+        h.update(ino.to_bytes(8, "little"))
+    return h.hexdigest()
+
+
 def ensure_daemon():
     sock_path = daemon_sock_path()
     want = exe_stat_stamp(WRELA_BIN)
+    want_std = std_tree_stamp()
     try:
         r = daemon_rpc_raw({"op": "ping"}, timeout=1.0, sock_path=sock_path)
-        if r.get("ok") and (not want or r.get("exe_stamp") == want):
+        if (
+            r.get("ok")
+            and (not want or r.get("exe_stamp") == want)
+            and r.get("std_stamp") == want_std
+        ):
             return
     except Exception:
         pass
@@ -554,7 +606,7 @@ def _layers_tree_digest():
     layers_bin = os.path.join(TOOLS, "layers")
     try:
         st = os.stat(layers_bin)
-        entries.append(("tools/layers", st.st_size, st.st_mtime_ns))
+        entries.append(("tools/layers", st.st_size, st.st_mtime_ns, st.st_ino))
     except OSError:
         pass
     stack = [os.path.join(ROOT, top) for top in ("lib", "game") if os.path.isdir(os.path.join(ROOT, top))]
@@ -570,16 +622,16 @@ def _layers_tree_digest():
                     elif name.endswith(".wrela") or name == "wrela.toml":
                         try:
                             st = ent.stat(follow_symlinks=False)
-                            entries.append((ent.path, st.st_size, st.st_mtime_ns))
+                            entries.append((ent.path, st.st_size, st.st_mtime_ns, st.st_ino))
                         except OSError:
                             pass
         except OSError:
             pass
     entries.sort()
     h = hashlib.sha256()
-    for path, sz, mt in entries:
+    for path, sz, mt, ino in entries:
         h.update(path.encode("utf-8", "replace"))
-        h.update(f"|{sz}|{mt}\n".encode("ascii"))
+        h.update(f"|{sz}|{mt}|{ino}\n".encode("ascii"))
     return h.hexdigest()
 
 
@@ -787,6 +839,9 @@ def cmd_check(args):
     # 2. Overlap dirty shader validation, parallel cached CPU tests, and warm GPU canary frame!
     changed = bresp.get("changed", [])
     log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0
+    png_out = os.path.abspath(args.out) if args.out else None
+    if png_out:
+        os.makedirs(os.path.dirname(png_out), exist_ok=True)
     rpc_req = {
         "build_dir": os.path.abspath(build_dir),
         "scene_key": scene_key,
@@ -795,7 +850,7 @@ def cmd_check(args):
         "fps": 60.0,
         "settle_if_cold": True,
         "settle_max": 120,
-        "png_out": os.path.abspath(args.out) if args.out else None,
+        "png_out": png_out,
         "png_base64": False,
     }
 
@@ -901,7 +956,7 @@ def cmd_shot(args):
         print_build_errors(bresp)
         return 1
 
-    ensure_gpu_host()
+    os.makedirs(os.path.dirname(out_png), exist_ok=True)
     rpc_req = {
         "build_dir": os.path.abspath(build_dir),
         "scene_key": scene_key,
@@ -915,7 +970,7 @@ def cmd_shot(args):
         "png_base64": False,
     }
     try:
-        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+        gresp = gpu_rpc(rpc_req)
     except urllib.error.HTTPError as e:
         print(f"FAIL shot: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
         return 1
@@ -951,7 +1006,7 @@ def cmd_clip(args):
         print_build_errors(bresp)
         return 1
 
-    ensure_gpu_host()
+    os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
     rpc_req = {
         "build_dir": os.path.abspath(build_dir),
         "scene_key": scene_key,
@@ -965,7 +1020,7 @@ def cmd_clip(args):
         "mp4_out": out_mp4,
     }
     try:
-        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req, timeout=300.0)
+        gresp = gpu_rpc(rpc_req, timeout=300.0)
     except urllib.error.HTTPError as e:
         print(f"FAIL clip: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
         return 1
@@ -997,7 +1052,6 @@ def cmd_perf(args):
         print_build_errors(bresp)
         return 1
 
-    ensure_gpu_host()
     log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0
     rpc_req = {
         "build_dir": os.path.abspath(build_dir),
@@ -1011,7 +1065,7 @@ def cmd_perf(args):
         "serial": args.serial,
     }
     try:
-        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+        gresp = gpu_rpc(rpc_req)
     except urllib.error.HTTPError as e:
         print(f"FAIL perf: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
         return 1
@@ -1255,7 +1309,7 @@ def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=F
     if not bresp.get("ok"):
         print_build_errors(bresp)
         return None, t_build
-    ensure_gpu_host()
+    os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
     rpc_req = {
         "build_dir": os.path.abspath(build_dir),
         "scene_key": scene_key,
@@ -1269,7 +1323,7 @@ def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=F
         "png_base64": False,
     }
     try:
-        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+        gresp = gpu_rpc(rpc_req)
     except urllib.error.HTTPError as e:
         print(f"FAIL render: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
         return None, t_build
@@ -1331,8 +1385,12 @@ def _draw_banner(img, label):
 def cmd_diff(args):
     """Sub-second before/after visual diff + numeric metrics + 3-panel heatmap PNG."""
     import math
-    import numpy as np
-    from PIL import Image
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError as e:
+        print(f"FAIL diff: missing Python dependency ({e}); install pillow and numpy", file=sys.stderr)
+        return 1
 
     t_total = time.monotonic()
     touch_activity()
@@ -1340,75 +1398,74 @@ def cmd_diff(args):
     w, h = parse_size(args.size)
     extra_sets = parse_set_args(args.set)
     cur_png = os.path.join(WRELA_HOME, f"diff_cur_s{args.scene}_v{args.view}_{os.getpid()}.png")
-    gresp, t_build = _render_still(args.scene, args.view, w, h, cur_png, extra_sets=extra_sets)
-    if gresp is None:
-        return 1
+    try:
+        gresp, t_build = _render_still(args.scene, args.view, w, h, cur_png, extra_sets=extra_sets)
+        if gresp is None:
+            return 1
 
-    head, _ = git_head_and_clean()
-    ref_path = os.path.abspath(args.ref) if args.ref else _ref_png_path(head, args.scene, args.view, w, h)
-    if args.save_ref or (not args.ref and not os.path.isfile(ref_path)):
-        os.makedirs(os.path.dirname(ref_path), exist_ok=True)
-        shutil.copy2(cur_png, ref_path)
+        head, _ = git_head_and_clean()
+        ref_path = os.path.abspath(args.ref) if args.ref else _ref_png_path(head, args.scene, args.view, w, h)
+        if args.save_ref or (not args.ref and not os.path.isfile(ref_path)):
+            os.makedirs(os.path.dirname(ref_path), exist_ok=True)
+            shutil.copy2(cur_png, ref_path)
+            dt = (time.monotonic() - t_total) * 1000.0
+            if args.json:
+                print(json.dumps({"ok": True, "saved_ref": ref_path, "total_ms": round(dt, 1)}, indent=2))
+            else:
+                print(f"diff: saved reference {ref_path} ({dt:.0f} ms) — edit code and re-run `tools/w diff`")
+            return 0
+
+        if not os.path.isfile(ref_path):
+            print(f"FAIL diff: reference not found: {ref_path}", file=sys.stderr)
+            return 1
+
+        im_ref = Image.open(ref_path).convert("RGB")
+        im_cur = Image.open(cur_png).convert("RGB")
+        if im_ref.size != im_cur.size:
+            im_ref = im_ref.resize(im_cur.size, Image.Resampling.BILINEAR)
+        a_ref = np.asarray(im_ref, dtype=np.float32)
+        a_cur = np.asarray(im_cur, dtype=np.float32)
+        adiff = np.abs(a_cur - a_ref)
+        mae = float(adiff.mean())
+        mse = float(np.mean(adiff * adiff))
+        rmse = math.sqrt(mse)
+        psnr = float("inf") if mse == 0.0 else 20.0 * math.log10(255.0 / rmse)
+        max_diff = float(adiff.max())
+        px_max = adiff.max(axis=2)
+        changed_mask = px_max > 2.0
+        changed_pct = float(changed_mask.mean() * 100.0)
+        bbox = None
+        if changed_mask.any():
+            ys, xs = np.where(changed_mask)
+            bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+
+        # Build 3-panel visual diff: [REF | CURRENT | gain x AMPLIFIED HEATMAP]
+        out_png = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"diff_s{args.scene}_v{args.view}.png"))
+        os.makedirs(os.path.dirname(out_png), exist_ok=True)
+        amp = np.clip(px_max * float(args.gain), 0.0, 255.0)
+        heat = np.zeros_like(a_cur, dtype=np.uint8)
+        heat[:, :, 0] = np.clip(amp * 1.35, 0, 255).astype(np.uint8)
+        heat[:, :, 1] = np.clip((amp - 85.0) * 1.5, 0, 255).astype(np.uint8)
+        heat[:, :, 2] = np.clip((amp - 170.0) * 3.0, 0, 255).astype(np.uint8)
+        im_heat = Image.fromarray(heat, mode="RGB")
+
+        p_ref = im_ref.copy()
+        p_cur = im_cur.copy()
+        _draw_banner(p_ref, f"REF ({os.path.basename(ref_path)[:22]})")
+        _draw_banner(p_cur, f"CURRENT s{args.scene} v{args.view}")
+        _draw_banner(im_heat, f"DIFF x{args.gain:g} (MAE {mae:.2f}, {changed_pct:.1f}%)")
+
+        gap = 4
+        canvas = Image.new("RGB", (im_cur.width * 3 + gap * 2, im_cur.height), (20, 22, 26))
+        canvas.paste(p_ref, (0, 0))
+        canvas.paste(p_cur, (im_cur.width + gap, 0))
+        canvas.paste(im_heat, (im_cur.width * 2 + gap * 2, 0))
+        canvas.save(out_png)
+    finally:
         try:
             os.remove(cur_png)
         except OSError:
             pass
-        dt = (time.monotonic() - t_total) * 1000.0
-        if args.json:
-            print(json.dumps({"ok": True, "saved_ref": ref_path, "total_ms": round(dt, 1)}, indent=2))
-        else:
-            print(f"diff: saved reference {ref_path} ({dt:.0f} ms) — edit code and re-run `tools/w diff`")
-        return 0
-
-    if not os.path.isfile(ref_path):
-        print(f"FAIL diff: reference not found: {ref_path}", file=sys.stderr)
-        return 1
-
-    im_ref = Image.open(ref_path).convert("RGB")
-    im_cur = Image.open(cur_png).convert("RGB")
-    if im_ref.size != im_cur.size:
-        im_ref = im_ref.resize(im_cur.size, Image.Resampling.BILINEAR)
-    a_ref = np.asarray(im_ref, dtype=np.float32)
-    a_cur = np.asarray(im_cur, dtype=np.float32)
-    adiff = np.abs(a_cur - a_ref)
-    mae = float(adiff.mean())
-    mse = float(np.mean(adiff * adiff))
-    rmse = math.sqrt(mse)
-    psnr = float("inf") if mse == 0.0 else 20.0 * math.log10(255.0 / rmse)
-    max_diff = float(adiff.max())
-    px_max = adiff.max(axis=2)
-    changed_mask = px_max > 2.0
-    changed_pct = float(changed_mask.mean() * 100.0)
-    bbox = None
-    if changed_mask.any():
-        ys, xs = np.where(changed_mask)
-        bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
-
-    # Build 3-panel visual diff: [REF | CURRENT | gain x AMPLIFIED HEATMAP]
-    out_png = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"diff_s{args.scene}_v{args.view}.png"))
-    amp = np.clip(px_max * float(args.gain), 0.0, 255.0)
-    heat = np.zeros_like(a_cur, dtype=np.uint8)
-    heat[:, :, 0] = np.clip(amp * 1.35, 0, 255).astype(np.uint8)
-    heat[:, :, 1] = np.clip((amp - 85.0) * 1.5, 0, 255).astype(np.uint8)
-    heat[:, :, 2] = np.clip((amp - 170.0) * 3.0, 0, 255).astype(np.uint8)
-    im_heat = Image.fromarray(heat, mode="RGB")
-
-    p_ref = im_ref.copy()
-    p_cur = im_cur.copy()
-    _draw_banner(p_ref, f"REF ({os.path.basename(ref_path)[:22]})")
-    _draw_banner(p_cur, f"CURRENT s{args.scene} v{args.view}")
-    _draw_banner(im_heat, f"DIFF x{args.gain:g} (MAE {mae:.2f}, {changed_pct:.1f}%)")
-
-    gap = 4
-    canvas = Image.new("RGB", (im_cur.width * 3 + gap * 2, im_cur.height), (20, 22, 26))
-    canvas.paste(p_ref, (0, 0))
-    canvas.paste(p_cur, (im_cur.width + gap, 0))
-    canvas.paste(im_heat, (im_cur.width * 2 + gap * 2, 0))
-    canvas.save(out_png)
-    try:
-        os.remove(cur_png)
-    except OSError:
-        pass
 
     stats = _frame_stats(a_cur)
     dt = (time.monotonic() - t_total) * 1000.0
@@ -1450,7 +1507,11 @@ def cmd_diff(args):
 def cmd_sheet(args):
     """One-shot multi-view or multi-time contact sheet PNG via the warm GPU server."""
     import math
-    from PIL import Image
+    try:
+        from PIL import Image
+    except ImportError as e:
+        print(f"FAIL sheet: missing Python dependency ({e}); install pillow", file=sys.stderr)
+        return 1
 
     t_total = time.monotonic()
     touch_activity()
@@ -1468,42 +1529,49 @@ def cmd_sheet(args):
         for k in range(n_tiles):
             tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
             fr = 1 if k == 0 else step
-            gresp, _ = _render_still(
-                args.scene,
-                args.view,
-                w,
-                h,
-                tmp,
-                extra_sets=extra_sets,
-                frames=fr,
-                reset=(k == 0 and args.reset),
-            )
-            if gresp is None:
-                return 1
-            im = Image.open(tmp).convert("RGB")
             try:
-                os.remove(tmp)
-            except OSError:
-                pass
+                gresp, _ = _render_still(
+                    args.scene,
+                    args.view,
+                    w,
+                    h,
+                    tmp,
+                    extra_sets=extra_sets,
+                    frames=fr,
+                    reset=(k == 0 and args.reset),
+                )
+                if gresp is None:
+                    return 1
+                im = Image.open(tmp).convert("RGB")
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
             fi = gresp.get("frame_index", k * step)
             _draw_banner(im, f"s{args.scene} v{args.view} f={fi} (t={fi / 60.0:.2f}s)")
             tiles.append(im)
         mode_desc = f"{n_tiles}f step={step}"
     else:
         views = [int(v.strip()) for v in args.views.split(",") if v.strip()]
+        if not views:
+            print("FAIL sheet: --views must specify at least one view index", file=sys.stderr)
+            return 1
         out_png = os.path.abspath(
             args.out or os.path.join(WRELA_HOME, f"sheet_s{args.scene}_views.png")
         )
         for k, v in enumerate(views):
             tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
-            gresp, _ = _render_still(args.scene, v, w, h, tmp, extra_sets=extra_sets)
-            if gresp is None:
-                return 1
-            im = Image.open(tmp).convert("RGB")
             try:
-                os.remove(tmp)
-            except OSError:
-                pass
+                gresp, _ = _render_still(args.scene, v, w, h, tmp, extra_sets=extra_sets)
+                if gresp is None:
+                    return 1
+                im = Image.open(tmp).convert("RGB")
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
             _draw_banner(im, f"scene={args.scene} view={v}")
             tiles.append(im)
         mode_desc = f"views={','.join(str(v) for v in views)}"
@@ -1515,6 +1583,7 @@ def cmd_sheet(args):
     for i, im in enumerate(tiles):
         r, c = divmod(i, cols)
         canvas.paste(im, (c * (w + gap), r * (h + gap)))
+    os.makedirs(os.path.dirname(out_png), exist_ok=True)
     canvas.save(out_png)
     dt = (time.monotonic() - t_total) * 1000.0
     if args.json:
@@ -1526,8 +1595,12 @@ def cmd_sheet(args):
 
 def cmd_probe(args):
     """Numeric frame, pixel, and crop diagnostics via the warm GPU server."""
-    import numpy as np
-    from PIL import Image
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError as e:
+        print(f"FAIL probe: missing Python dependency ({e}); install pillow and numpy", file=sys.stderr)
+        return 1
 
     t_total = time.monotonic()
     touch_activity()
@@ -1535,14 +1608,16 @@ def cmd_probe(args):
     w, h = parse_size(args.size)
     extra_sets = parse_set_args(args.set)
     tmp = os.path.join(WRELA_HOME, f"probe_{os.getpid()}.png")
-    gresp, t_build = _render_still(args.scene, args.view, w, h, tmp, extra_sets=extra_sets)
-    if gresp is None:
-        return 1
-    arr = np.asarray(Image.open(tmp).convert("RGB"), dtype=np.float32)
     try:
-        os.remove(tmp)
-    except OSError:
-        pass
+        gresp, t_build = _render_still(args.scene, args.view, w, h, tmp, extra_sets=extra_sets)
+        if gresp is None:
+            return 1
+        arr = np.asarray(Image.open(tmp).convert("RGB"), dtype=np.float32)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
     stats = _frame_stats(arr)
     pixel_info = None
@@ -1566,6 +1641,9 @@ def cmd_probe(args):
         bx, by, bw, bh = [int(v.strip()) for v in args.box.split(",", 3)]
         x0, y0 = max(0, bx), max(0, by)
         x1, y1 = min(w, bx + max(1, bw)), min(h, by + max(1, bh))
+        if x0 >= x1 or y0 >= y1:
+            print(f"FAIL probe: --box {args.box} lies outside {w}x{h} frame", file=sys.stderr)
+            return 1
         crop = arr[y0:y1, x0:x1]
         cl = 0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]
         box_info = {
@@ -2040,6 +2118,8 @@ def cmd_stop(args):
 
 
 def main():
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     ap = argparse.ArgumentParser(prog="tools/w", description="Sub-second wrela-next devloop")
     sub = ap.add_subparsers(dest="cmd")
 
