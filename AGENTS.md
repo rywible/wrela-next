@@ -53,7 +53,7 @@ The engine draws each frame from samples of the fields (`docs/plans/samples-engi
 ## Rules
 
 1. **Cite each outside source in `docs/citations.md`.** Say what it is, its rights, and how and why we use it. Correct wrong lines in the same change.
-2. **Run all builds, tests, simulations, renders and gates on Colab with `tools/colab`.** Read `docs/colab.md` before you start. Edit files locally only; do not run local `cargo`, local `wrela`, local `wrela-sim` or local GPU builds. Stop Colab sessions when work ends.
+2. **Run all builds, tests, simulations, renders and gates on Colab with `tools/colab`.** Read `docs/colab.md` before you start. Edit files locally only; do not run local `cargo`, local `wrela`, local `wrela-sim` or local GPU builds. Leave the shared broker running between prompts (it stops automatically after 90 min idle); stop isolated direct sessions (`tools/colab down`) when work ends.
 3. **Pass the checks before you call work done.**
    - Run fast tests and layers on the broker first: `tools/colab test` and `tools/colab cost --diff`.
    - Run the warm Colab loop while you iterate: `tools/colab dev` (with `--tally --sim` for 9-GPU performance simulation).

@@ -15,7 +15,7 @@ Usage:
     tools/colab ssh [-- <command...>]
     tools/colab down [--all]
 
-    tools/colab broker start [--gpu L4,T4] [--workers N] [--port 7740] [--idle-mins 30] [--foreground]
+    tools/colab broker start [--gpu L4,T4] [--workers N] [--port 7740] [--idle-mins 90] [--foreground]
     tools/colab broker status
     tools/colab broker stop
     tools/colab swarm-test [--clients 10] [--build DIR] [--size 320x208] [--frames 2]
@@ -24,6 +24,8 @@ Global options (before the subcommand, or via environment):
     --session NAME     Colab session name (default: per-worktree `wrela-<hash>`, or WRELA_COLAB_SESSION)
     --gpu SPEC         GPU or comma-separated fallback list (default: L4,T4:high-mem,T4 or WRELA_COLAB_GPU)
     --broker URL       Local swarm broker URL (default: http://127.0.0.1:7740 or WRELA_COLAB_BROKER)
+    WRELA_COLAB_IDLE_MINS   Auto-stop broker after idle minutes (default: 90)
+    WRELA_COLAB_AUTO_START  Set to 0 to disable lazy broker auto-start (default: 1)
 
 How it stays fast, cheap, and swarm-safe:
 - Primary machine is Colab L4 (24 GiB VRAM, 12 vCPU, 53 GiB RAM) with automatic fallback to
@@ -55,6 +57,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -76,6 +79,8 @@ REMOTE_WORKER_PORT = 7741
 BOOTSTRAP_STAMP = "/content/.wrela-bootstrapped-v1"
 DEFAULT_GPU_SPEC = os.environ.get("WRELA_COLAB_GPU", "L4,T4:high-mem,T4")
 DEFAULT_BROKER_URL = os.environ.get("WRELA_COLAB_BROKER", "http://127.0.0.1:7740")
+DEFAULT_BROKER_IDLE_MINS = max(1, int(os.environ.get("WRELA_COLAB_IDLE_MINS", "90")))
+AUTO_START_BROKER = os.environ.get("WRELA_COLAB_AUTO_START", "1") not in ("0", "false", "False", "no")
 ASSIGN_TIMEOUT_S = 120
 
 RSYNC_EXCLUDES = [
@@ -614,6 +619,76 @@ def broker_alive(broker_url):
         return False
 
 
+def broker_has_healthy_worker(broker_url):
+    """True when the broker is reachable and has at least one healthy Colab worker."""
+    try:
+        r = http_json(f"{broker_url.rstrip('/')}/health", timeout=3.0)
+        if r.get("ok") is not True:
+            return False
+        workers = r.get("workers") or []
+        return any(w.get("ok") is True for w in workers)
+    except Exception:
+        return False
+
+
+def _local_broker_port(broker_url):
+    """Returns the port if `broker_url` points to a local loopback broker, else `None`."""
+    try:
+        u = urllib.parse.urlparse(broker_url)
+    except Exception:
+        return None
+    if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost"):
+        return None
+    return u.port or 7740
+
+
+def ensure_broker_running(session, gpu_spec, broker_url, *, required=True):
+    """Ensures a healthy local swarm broker is running, lazily auto-starting one (or restarting
+    it if Colab evicted its runtime) under `BROKER_LOCK_FILE` so concurrent agents share one L4."""
+    if broker_has_healthy_worker(broker_url):
+        return True
+    if not AUTO_START_BROKER:
+        if required:
+            die(
+                f"broker is not running at {broker_url} (WRELA_COLAB_AUTO_START=0); "
+                "start it with `tools/colab broker start`"
+            )
+        return False
+    port = _local_broker_port(broker_url)
+    if port is None:
+        if required:
+            die(f"remote broker at {broker_url} is not reachable or has no healthy workers")
+        return False
+    # If the broker daemon is still up locally but Colab evicted all its workers, shut it down
+    # cleanly before starting a fresh runtime.
+    if broker_alive(broker_url):
+        info("broker has no healthy workers (Colab runtime likely evicted); restarting broker...")
+        try:
+            http_json(f"{broker_url.rstrip('/')}/shutdown", {}, timeout=10.0)
+        except Exception:
+            pass
+        for _ in range(30):
+            if not broker_alive(broker_url):
+                break
+            time.sleep(0.5)
+    info(
+        f"auto-starting shared Colab broker on http://127.0.0.1:{port} "
+        f"(gpu={gpu_spec}, idle-mins={DEFAULT_BROKER_IDLE_MINS})..."
+    )
+    broker_session = "wrela-broker" if not os.environ.get("WRELA_COLAB_SESSION") else session
+    rc = cmd_broker(
+        broker_session,
+        ["start", "--gpu", gpu_spec, "--port", str(port), "--idle-mins", str(DEFAULT_BROKER_IDLE_MINS)],
+        gpu_spec,
+        broker_url,
+    )
+    if rc != 0 or not broker_has_healthy_worker(broker_url):
+        if required:
+            die(f"failed to auto-start broker at {broker_url}")
+        return False
+    return True
+
+
 def worktree_id(root=None):
     """Stable short ID isolating each local worktree on a shared Colab broker."""
     override = os.environ.get("WRELA_WT_ID")
@@ -1141,7 +1216,7 @@ def cmd_run(session, argv):
     return r.returncode
 
 
-def cmd_test(session, argv, broker_url):
+def cmd_test(session, argv, broker_url, gpu_spec=DEFAULT_GPU_SPEC):
     do_sync = True
     run_layers = True
     pkgs = []
@@ -1157,9 +1232,13 @@ def cmd_test(session, argv, broker_url):
             pkgs.append(a)
     if not pkgs:
         pkgs = ["lib/engine", "lib/kit", "game/world"]
-    # Prefer the shared L4 broker when active so multiple worktrees run isolated tests in parallel
-    # across the L4's 12 vCPUs without colliding on `/content/wrela-next` or booting extra VMs.
-    if broker_alive(broker_url):
+    # Prefer the shared L4 broker (auto-starting it lazily unless an isolated direct session is
+    # already active or auto-start is disabled) so multiple worktrees run isolated tests in
+    # parallel across the L4's 12 vCPUs without colliding on `/content/wrela-next`.
+    use_broker = broker_has_healthy_worker(broker_url)
+    if not use_broker and not session_is_active(session):
+        use_broker = ensure_broker_running(session, gpu_spec, broker_url, required=False)
+    if use_broker:
         t0 = time.monotonic()
         wt_id = worktree_id()
         if do_sync:
@@ -1215,12 +1294,15 @@ def upload_local_arg_to_broker(broker_url, local_path, wt_id):
     return local_path
 
 
-def cmd_cost(session, argv, broker_url):
+def cmd_cost(session, argv, broker_url, gpu_spec=DEFAULT_GPU_SPEC):
     """Runs `tools/cost` (`wrela-sim`) on the shared Colab broker (zero local binary required)."""
     if not argv or argv[0] in ("-h", "--help"):
         print("usage: tools/colab cost <--diff OLD NEW | --sim BUILD_DIR ... | --calibrate ...>")
         return 0
-    if broker_alive(broker_url):
+    use_broker = broker_has_healthy_worker(broker_url)
+    if not use_broker and not session_is_active(session):
+        use_broker = ensure_broker_running(session, gpu_spec, broker_url, required=False)
+    if use_broker:
         wt_id, _, _, _ = sync_source_to_broker(broker_url)
         remote_args = []
         for a in argv:
@@ -1241,7 +1323,7 @@ def cmd_cost(session, argv, broker_url):
     return ssh_exec(session, f"cd {REMOTE_ROOT} && ./tools/cost {joined}").returncode
 
 
-def cmd_dev(argv, broker_url):
+def cmd_dev(argv, broker_url, session=None, gpu_spec=DEFAULT_GPU_SPEC):
     """Zero-local-compute Tier 1 inner loop: source-delta sync -> remote L4 `wrela daemon build`
     -> remote warm `wrela-host --serve` 1-frame hot-swap -> optional remote `wrela-sim`."""
     import argparse
@@ -1265,8 +1347,7 @@ def cmd_dev(argv, broker_url):
     ap.add_argument("--no-sync", action="store_true")
     args = ap.parse_args(argv)
 
-    if not broker_alive(broker_url):
-        die(f"broker is not running at {broker_url}; start it with `tools/colab broker start`")
+    ensure_broker_running(session or default_session(), gpu_spec, broker_url, required=True)
 
     t_total0 = time.monotonic()
     wt_id = worktree_id()
@@ -1626,7 +1707,7 @@ def cmd_broker(session, argv, gpu_spec, broker_url):
     if action == "start":
         workers = 1
         port = 7740
-        idle_mins = 30
+        idle_mins = DEFAULT_BROKER_IDLE_MINS
         foreground = False
         i = 0
         while i < len(argv):
@@ -1705,7 +1786,7 @@ def cmd_broker(session, argv, gpu_spec, broker_url):
     die(f"broker: unknown action `{action}` (use start|status|stop)", 2)
 
 
-def cmd_swarm_test(argv, broker_url):
+def cmd_swarm_test(argv, broker_url, session=None, gpu_spec=DEFAULT_GPU_SPEC):
     clients = 10
     build_dir = None
     size = "320x208"
@@ -1727,8 +1808,7 @@ def cmd_swarm_test(argv, broker_url):
             i += 2
         else:
             die(f"swarm-test: unknown argument `{a}`", 2)
-    if not broker_alive(broker_url):
-        die(f"broker is not running at {broker_url}; start it with `tools/colab broker start`")
+    ensure_broker_running(session or default_session(), gpu_spec, broker_url, required=True)
     if build_dir is None:
         build_dir = os.path.join(STATE_DIR, "builds", "swarm_smoke")
         os.makedirs(build_dir, exist_ok=True)
@@ -1882,9 +1962,9 @@ def main(argv):
     if sub == "run":
         return cmd_run(session, argv)
     if sub == "test":
-        return cmd_test(session, argv, broker_url)
+        return cmd_test(session, argv, broker_url, gpu_spec)
     if sub == "cost":
-        return cmd_cost(session, argv, broker_url)
+        return cmd_cost(session, argv, broker_url, gpu_spec)
     if sub == "shot":
         return cmd_shot(session, argv, broker_url)
     if sub == "gpu":
@@ -1894,9 +1974,9 @@ def main(argv):
     if sub == "broker":
         return cmd_broker(session, argv, gpu_spec, broker_url)
     if sub == "swarm-test":
-        return cmd_swarm_test(argv, broker_url)
+        return cmd_swarm_test(argv, broker_url, session, gpu_spec)
     if sub == "dev":
-        return cmd_dev(argv, broker_url)
+        return cmd_dev(argv, broker_url, session, gpu_spec)
     if sub == "pull":
         return cmd_pull(session, argv)
     if sub == "status":

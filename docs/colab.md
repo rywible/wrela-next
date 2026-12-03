@@ -19,12 +19,12 @@ Use the shared broker for daily work and when multiple agents run at the same ti
 
 | Action | Command |
 | --- | --- |
-| Start the broker | `tools/colab broker start --gpu L4,T4:high-mem,T4 --workers 1` |
+| Start the broker manually | `tools/colab broker start --gpu L4,T4:high-mem,T4 --workers 1` |
 | Check broker status | `tools/colab broker status` |
 | Test multiple clients | `tools/colab swarm-test --clients 10` |
 | Stop the broker | `tools/colab broker stop` |
 
-The broker stops idle Colab VMs after `--idle-mins` minutes (default: 30).
+`tools/colab dev`, `tools/colab test`, `tools/colab cost` and `tools/colab swarm-test` start the shared broker automatically if it is not running (or restart it if Colab evicted its VM). Set `WRELA_COLAB_AUTO_START=0` to disable auto-start. The broker stops idle Colab VMs automatically after `--idle-mins` minutes (default: 90, or `WRELA_COLAB_IDLE_MINS`).
 
 ## Fast inner loop
 
@@ -79,8 +79,6 @@ Pass `--validate` to `tools/colab shot` or `tools/colab gpu` to enable Vulkan va
 
 ## Shutdown
 
-Idle Colab VMs use compute units. Always stop them when work ends.
-
-1. Stop the broker: `tools/colab broker stop`
-2. Stop the session: `tools/colab down` (or `tools/colab down --all` for all sessions)
-3. Check that no session is active: `tools/colab status`
+- **Shared broker:** Leave the shared broker warm between prompts during a work session so every agent keeps 1-second turnaround. It stops its Colab VM automatically after 90 minutes idle (`WRELA_COLAB_IDLE_MINS`). To stop it immediately when you finish for the day, run `tools/colab broker stop`.
+- **Direct sessions:** Stop isolated direct sessions (`tools/colab up`) when their work ends with `tools/colab down` (or `tools/colab down --all` for all sessions).
+- **Check active sessions:** Run `tools/colab status`.
