@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Flattens a GPU module (see the module docs).
 pub fn flatten_gpu(m: &mut Module) -> Result<()> {
@@ -1779,9 +1779,51 @@ struct CachedInlinedFn {
     in_loops: bool,
 }
 
-fn inline_fn_cache() -> &'static RwLock<HashMap<[u8; 32], CachedInlinedFn>> {
-    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], CachedInlinedFn>>> = OnceLock::new();
+fn inline_fn_cache() -> &'static RwLock<HashMap<[u8; 32], Arc<CachedInlinedFn>>> {
+    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], Arc<CachedInlinedFn>>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn max_inline_cache_entries() -> usize {
+    if let Ok(v) = std::env::var("WRELA_INLINE_CACHE_MAX")
+        && let Ok(n) = v.parse::<usize>()
+    {
+        return n;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                {
+                    if kb / 1024 <= 16_384 {
+                        return 2_048;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    6_144
+}
+
+/// Skip caching very large post-inline functions (e.g. mega-dispatchers) so a handful of huge
+/// functions cannot pin hundreds of MiB in the per-function inline cache.
+const MAX_CACHED_INLINE_FN_SIZE: usize = 2_048;
+
+/// Clears the process-local per-function CPU inline cache to reclaim RAM when idle or under
+/// memory pressure.
+pub fn clear_inline_cache() {
+    if let Ok(mut guard) = inline_fn_cache().write() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
+/// Number of entries currently held in the process-local CPU inline cache.
+pub fn inline_cache_len() -> usize {
+    inline_fn_cache().read().map(|g| g.len()).unwrap_or(0)
 }
 
 fn build_threads(limit: usize) -> usize {
@@ -1984,7 +2026,7 @@ fn inline_by_size(m: &mut Module) -> Result<()> {
                 && let Ok(guard) = cache.read()
                 && let Some(hit) = guard.get(&key)
             {
-                return Ok((f, key, hit.clone(), false));
+                return Ok((f, key, (**hit).clone(), false));
             }
 
             let mut func = inline_into_ro(
@@ -2043,18 +2085,32 @@ fn inline_by_size(m: &mut Module) -> Result<()> {
             keep[f] = entry.keep;
             in_loops[f] = entry.in_loops;
             merkle[f] = key;
-            if use_cache && is_miss {
-                to_store.push((key, entry));
+            if use_cache && is_miss && entry.size <= MAX_CACHED_INLINE_FN_SIZE {
+                let mut stored = entry;
+                stored.func.values.shrink_to_fit();
+                stored.func.locals.shrink_to_fit();
+                stored.func.body.shrink_to_fit();
+                if let Some(ref mut ex) = stored.exit {
+                    ex.values.shrink_to_fit();
+                    ex.locals.shrink_to_fit();
+                    ex.body.shrink_to_fit();
+                }
+                to_store.push((key, stored));
             }
         }
+        let max_entries = max_inline_cache_entries();
         if !to_store.is_empty()
+            && max_entries > 0
             && let Ok(mut guard) = cache.write()
         {
-            if guard.len() + to_store.len() >= 32_768 {
+            if guard.len() + to_store.len() >= max_entries {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             for (k, v) in to_store {
-                guard.insert(k, v);
+                if guard.len() < max_entries {
+                    guard.insert(k, Arc::new(v));
+                }
             }
         }
     }
@@ -5762,5 +5818,55 @@ mod narrow_f16_tests {
         ];
         m.add_function(f);
         assert_eq!(narrow_f16(&mut m), 0, "unbounded HDR square/scale/sub must stay f32");
+    }
+
+    #[test]
+    fn inline_cache_separates_nan_checked_from_unchecked_builds() {
+        let make_mod = |nan_checked: bool| {
+            let mut m = Module::default();
+            let f32t = m.types.f32();
+            if nan_checked {
+                let d = m.add_data(Data {
+                    name: "nan".into(),
+                    ty: f32t,
+                    value: ConstValue::Scalar(Const::F32(0.0)),
+                });
+                m.nan_message = Some((d, 4));
+            }
+            let mut f = Function::new(
+                "main",
+                vec![Param { name: "x".into(), ty: f32t, by_ref: false, mutable: false }],
+                Some(f32t),
+            );
+            let px = f.new_value(f32t);
+            let dead_div = f.new_value(f32t);
+            let one = f.new_value(f32t);
+            f.body = vec![
+                Stmt::Let(px, Expr::Param(0)),
+                Stmt::Let(dead_div, Expr::Binary(BinOp::Div, px, px)),
+                Stmt::Let(one, Expr::Const(Const::F32(1.0))),
+                Stmt::Return(Some(one)),
+            ];
+            let id = m.add_function(f);
+            m.exports.push(("main".into(), id));
+            m
+        };
+        let has_div = |m: &Module| {
+            m.functions[0]
+                .body
+                .iter()
+                .any(|s| matches!(s, Stmt::Let(_, Expr::Binary(BinOp::Div, ..))))
+        };
+
+        let mut unchecked = make_mod(false);
+        inline_cpu(&mut unchecked).expect("inline unchecked");
+        assert!(!has_div(&unchecked), "dead float div should be dropped without nan_message");
+
+        let mut checked = make_mod(true);
+        inline_cpu(&mut checked).expect("inline checked");
+        assert!(
+            has_div(&checked),
+            "dead float div must be preserved with nan_message even after unchecked build cached it"
+        );
     }
 }

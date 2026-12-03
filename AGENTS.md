@@ -64,13 +64,13 @@ Run all sessions natively on the Linux build server (`pop-os`, linked in T3 Code
 | `tools/w probe [SCENE] [VIEW] [--at X,Y] [--box X,Y,W,H]` | Numeric frame/pixel/crop diagnostics (luma percentiles, black/clipped %, quadrant brightness, edge RMS, 5×5 std). |
 | `tools/w perf [SCENE] [VIEW] [--diff] [--serial]` | Prints per-pass GPU timings and 9-GPU `wrela-sim` FPS predictions (`--diff` compares against auto-saved `HEAD` baseline). |
 | `tools/w test [pkg ...]` | Runs `layers` and cached CPU Wrela tests with zero GPU use. |
-| `tools/w status` / `tools/w prune` / `tools/w stop` | Inspects daemon/GPU/disk health, prunes old caches manually (also runs automatically every 30 min & on soak), or stops warm servers. |
+| `tools/w status` / `tools/w trim` / `tools/w prune` / `tools/w stop` | Inspects daemon/GPU/RAM/disk health, trims live daemon/GPU RAM caches on demand, prunes old disk caches (also runs automatically every 30 min & on soak), or stops warm servers. |
 
 There is no `fast` vs `full` split in the agent workflow:
 
 - **Before committing:** Pass `tools/w check` (and `cargo test --release -p <crate>` if you edited Rust under `toolchain/`).
 - **Heavy multi-thousand-frame regression sweeps** (`tools/soak` running `tools/gate`) run automatically in the background on `pop-os` when idle. If `tools/w check` prints a `WARN soak ALERT`, fix the regression and add coverage to the canary or CPU tests so `tools/w check` catches it directly.
-- **Leave the warm daemons running** between turns (both idle-exit automatically after 60 minutes).
+- **Leave the warm daemons running** between turns (they auto-trim idle RAM caches and idle-exit automatically after 20–25 min on ≤16 GiB laptops or 60 min on larger hosts).
 
 ## Rules
 

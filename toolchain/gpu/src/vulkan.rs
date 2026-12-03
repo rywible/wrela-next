@@ -672,9 +672,20 @@ impl Device {
             let table = Table::new(&raw, table_len)
                 .map_err(|e| Error(format!("Vulkan made no table: {e}")))?;
             let pipeline_cache_path = pipeline_cache_path(&props);
+            let max_cache_bytes = max_pipeline_cache_bytes();
             let initial_cache = pipeline_cache_path
                 .as_ref()
-                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|p| {
+                    let meta = std::fs::metadata(p).ok()?;
+                    if meta.len() as usize > max_cache_bytes {
+                        // A Vulkan pipeline cache grows append-only across shader edits; reset
+                        // oversized blobs before loading so driver deserialization does not
+                        // allocate gigabytes across parallel build threads.
+                        let _ = std::fs::remove_file(p);
+                        return None;
+                    }
+                    std::fs::read(p).ok()
+                })
                 .unwrap_or_default();
             let pipeline_cache_saved_len = AtomicUsize::new(initial_cache.len());
             let pipeline_cache = raw
@@ -683,7 +694,12 @@ impl Device {
                     None,
                 )
                 .unwrap_or(vk::PipelineCache::null());
-            let pipeline_cache_seed = Mutex::new(Arc::new(initial_cache));
+            let seed_bytes = if initial_cache.len() <= MAX_THREAD_PIPELINE_SEED_BYTES {
+                initial_cache
+            } else {
+                Vec::new()
+            };
+            let pipeline_cache_seed = Mutex::new(Arc::new(seed_bytes));
             let storage_max = u64::from(l.max_storage_buffer_range).min(u64::from(u32::MAX)) & !3;
             let limits = Limits {
                 max_texture_dimension_2d: l.max_image_dimension2_d,
@@ -1372,10 +1388,11 @@ impl Device {
             return f();
         }
         let seed = Arc::clone(&*lock(&self.0.pipeline_cache_seed));
+        let initial: &[u8] = if seed.len() <= MAX_THREAD_PIPELINE_SEED_BYTES { &seed } else { &[] };
         let local = unsafe {
             self.raw()
                 .create_pipeline_cache(
-                    &vk::PipelineCacheCreateInfo::default().initial_data(&seed),
+                    &vk::PipelineCacheCreateInfo::default().initial_data(initial),
                     None,
                 )
                 .unwrap_or(vk::PipelineCache::null())
@@ -2035,6 +2052,20 @@ fn span(
     Some((clock_of[k].1, clock_of[k].2))
 }
 
+/// Default maximum on-disk Vulkan pipeline cache size (24 MiB: ~6 full builds on RADV).
+/// Larger caches are rotated so `vkCreatePipelineCache` never multiplies hundreds of MiB across
+/// parallel shader compile threads.
+const DEFAULT_MAX_PIPELINE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_THREAD_PIPELINE_SEED_BYTES: usize = 16 * 1024 * 1024;
+
+fn max_pipeline_cache_bytes() -> usize {
+    std::env::var("WRELA_VK_CACHE_MAX_MB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|mb| mb.clamp(4, 256) * 1024 * 1024)
+        .unwrap_or(DEFAULT_MAX_PIPELINE_CACHE_BYTES)
+}
+
 impl Shared {
     fn flush_pipeline_cache(&self) {
         if self.pipeline_cache == vk::PipelineCache::null() {
@@ -2046,11 +2077,23 @@ impl Shared {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
+        let max_bytes = max_pipeline_cache_bytes();
+        if data.len() > max_bytes {
+            // Rotate oversized cache on disk so the next host restart starts fresh.
+            let _ = std::fs::remove_file(path);
+            self.pipeline_cache_saved_len.store(0, Ordering::Relaxed);
+            *lock(&self.pipeline_cache_seed) = Arc::new(Vec::new());
+            return;
+        }
         let saved = self.pipeline_cache_saved_len.load(Ordering::Relaxed);
         if data.len() > saved || !path.exists() {
             save_pipeline_cache(path, &data);
             self.pipeline_cache_saved_len.store(data.len(), Ordering::Relaxed);
-            *lock(&self.pipeline_cache_seed) = Arc::new(data);
+            if data.len() <= MAX_THREAD_PIPELINE_SEED_BYTES {
+                *lock(&self.pipeline_cache_seed) = Arc::new(data);
+            } else {
+                *lock(&self.pipeline_cache_seed) = Arc::new(Vec::new());
+            }
         }
     }
 }

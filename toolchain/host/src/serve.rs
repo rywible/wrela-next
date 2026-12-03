@@ -46,15 +46,19 @@ struct WarmSlot {
     settled: bool,
     build_dir: PathBuf,
     build_stamp: [u8; 32],
+    last_used: Instant,
 }
 
 struct WarmState {
     slots: Vec<WarmSlot>,
     max_slots: usize,
+    slot_idle_limit: Duration,
+    soft_rss_mb: u64,
     shared_pool: Option<Arc<crate::gpu::SharedGpuPool>>,
     adapter: String,
     hot_swaps: u64,
     restarts: u64,
+    evictions: u64,
     requests: u64,
     started: Instant,
 }
@@ -64,22 +68,99 @@ impl WarmState {
         let adapter = crate::adapter_report()
             .map(|r| r.lines().next().unwrap_or("unknown").to_string())
             .unwrap_or_else(|_| "unknown".into());
+        let total_mb = crate::system_memory_mb().map(|(t, _)| t).unwrap_or(32_768);
+        let default_slots = if total_mb <= 16_384 {
+            2
+        } else if total_mb <= 32_768 {
+            4
+        } else {
+            6
+        };
         let max_slots = std::env::var("WRELA_SERVE_SLOTS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(6)
+            .unwrap_or(default_slots)
             .min(8);
+        let default_slot_idle = if total_mb <= 16_384 { 180u64 } else { 600u64 };
+        let slot_idle_secs = std::env::var("WRELA_SERVE_SLOT_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n >= 15)
+            .unwrap_or(default_slot_idle);
+        let default_soft_rss = if total_mb <= 16_384 { 768u64 } else { 2048u64 };
+        let soft_rss_mb = std::env::var("WRELA_SERVE_MAX_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n >= 256)
+            .unwrap_or(default_soft_rss);
         Self {
             slots: Vec::with_capacity(max_slots),
             max_slots,
+            slot_idle_limit: Duration::from_secs(slot_idle_secs),
+            soft_rss_mb,
             shared_pool: None,
             adapter,
             hot_swaps: 0,
             restarts: 0,
+            evictions: 0,
             requests: 0,
             started: Instant::now(),
         }
+    }
+
+    /// Reclaims idle or memory-pressured `WarmSlot`s while keeping `shared_pool` (compiled
+    /// Vulkan/Metal pipelines) warm so reloading a slot compiles zero shaders.
+    fn evict_idle_and_pressured(&mut self) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        // 1. Drop any non-MRU slots idle longer than `slot_idle_limit`.
+        while self.slots.len() > 1 && self.slots[0].last_used.elapsed() >= self.slot_idle_limit {
+            self.slots.remove(0);
+            evicted += 1;
+        }
+        // 2. Under memory pressure (host RSS over budget or low system MemAvailable), drop
+        //    non-MRU slots immediately.
+        let rss = crate::process_rss_mb().unwrap_or(0);
+        let avail = crate::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
+        if self.slots.len() > 1 && (rss > self.soft_rss_mb || avail < 2_560) {
+            while self.slots.len() > 1 {
+                self.slots.remove(0);
+                evicted += 1;
+            }
+        }
+        // 3. Even the last slot releases its WASM memory + VRAM when completely idle for 2x
+        //    `slot_idle_limit`, or when system MemAvailable is critically low (< 1.5 GiB) and
+        //    idle >= 30s. Compiled pipelines remain warm in `shared_pool`.
+        if self.slots.len() == 1 {
+            let idle = self.slots[0].last_used.elapsed();
+            if idle >= self.slot_idle_limit.saturating_mul(2)
+                || (avail < 1_536 && idle >= Duration::from_secs(30))
+            {
+                self.slots.clear();
+                evicted += 1;
+            }
+        }
+        self.evictions += evicted as u64;
+        evicted
+    }
+
+    fn trim_slots(&mut self, drop_all: bool) -> usize {
+        let before = self.slots.len();
+        if drop_all {
+            self.slots.clear();
+        } else if self.slots.len() > 1 {
+            let keep = self.slots.pop();
+            self.slots.clear();
+            if let Some(s) = keep {
+                self.slots.push(s);
+            }
+        }
+        let evicted = before.saturating_sub(self.slots.len());
+        self.evictions += evicted as u64;
+        evicted
     }
 }
 
@@ -87,7 +168,7 @@ impl WarmState {
 /// so unchanged builds skip re-reading and hashing all shader files (< 1 ms vs ~100 ms).
 fn build_dir_stamp(dir: &Path) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let mut entries: Vec<(String, u64, u128)> = Vec::new();
+    let mut entries: Vec<(String, u64, u128, u64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
@@ -103,17 +184,26 @@ fn build_dir_stamp(dir: &Path) -> [u8; 32] {
                         .ok()
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map_or(0, |d| d.as_nanos());
-                    entries.push((name, meta.len(), mtime));
+                    #[cfg(unix)]
+                    let ino = {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.ino()
+                    };
+                    #[cfg(not(unix))]
+                    let ino = 0u64;
+                    entries.push((name, meta.len(), mtime, ino));
                 }
             }
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = Sha256::new();
-    for (name, len, mtime) in entries {
+    for (name, len, mtime, ino) in entries {
+        h.update((name.len() as u32).to_le_bytes());
         h.update(name.as_bytes());
         h.update(len.to_le_bytes());
         h.update(mtime.to_le_bytes());
+        h.update(ino.to_le_bytes());
     }
     h.finalize().into()
 }
@@ -125,17 +215,19 @@ pub fn serve(addr: &str) -> crate::Result<()> {
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let token = load_or_create_token(local_port)?;
     let allowed_roots = default_allowed_roots();
+    let default_idle = if crate::low_ram_machine() { 20 * 60 } else { DEFAULT_IDLE_SECS };
     let idle_secs = std::env::var("WRELA_SERVE_IDLE_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_IDLE_SECS);
+        .unwrap_or(default_idle);
     let cfg = ServerConfig { token, allowed_roots, idle_limit: Duration::from_secs(idle_secs) };
     let _ = listener.set_nonblocking(true);
     eprintln!("wrela-host --serve listening on http://{addr} (idle exit {idle_secs}s)");
 
     let mut state = WarmState::new();
     let mut last_activity = Instant::now();
+    let mut last_evict_check = Instant::now();
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -147,11 +239,16 @@ pub fn serve(addr: &str) -> crate::Result<()> {
                 if shutdown {
                     break;
                 }
+                state.evict_idle_and_pressured();
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if last_activity.elapsed() >= cfg.idle_limit {
                     eprintln!("wrela-host --serve idle timeout reached; exiting cleanly");
                     break;
+                }
+                if last_evict_check.elapsed() >= Duration::from_secs(5) {
+                    last_evict_check = Instant::now();
+                    state.evict_idle_and_pressured();
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -447,6 +544,9 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
             })
             .collect();
         let last = state.slots.last();
+        let rss_mb = crate::process_rss_mb();
+        let (mem_total_mb, mem_avail_mb) =
+            crate::system_memory_mb().map_or((None, None), |(t, a)| (Some(t), Some(a)));
         write_json(
             stream,
             200,
@@ -461,8 +561,32 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
                 "max_slots": state.max_slots,
                 "hot_swaps": state.hot_swaps,
                 "restarts": state.restarts,
+                "evictions": state.evictions,
                 "requests": state.requests,
+                "rss_mb": rss_mb,
+                "mem_avail_mb": mem_avail_mb,
+                "mem_total_mb": mem_total_mb,
                 "uptime_s": state.started.elapsed().as_secs_f64(),
+            }),
+        );
+        return false;
+    }
+
+    if method == "POST" && path == "/trim" {
+        let drop_all = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("all").and_then(|b| b.as_bool()))
+            .unwrap_or(true);
+        let evicted = state.trim_slots(drop_all);
+        write_json(
+            stream,
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "evicted": evicted,
+                "slots_remaining": state.slots.len(),
+                "pooled_pipelines": state.shared_pool.as_ref().map_or(0, |p| p.cached_pipelines()),
+                "rss_mb": crate::process_rss_mb(),
             }),
         );
         return false;
@@ -587,6 +711,51 @@ fn validate_rpc_params(req: &serde_json::Value) -> Result<(u32, f64, (u32, u32),
     Ok((frames_raw as u32, fps, (width, height), timeout_s))
 }
 
+/// Acquires the machine-wide GPU lock (`WRELA_GPU_LOCK` or `~/.wrela/gpu.lock`, matching
+/// `tools/gpulock.py` and `tool::drive::gpu_lock`) for the duration of a single GPU RPC request
+/// so an idle warm server never blocks `tools/gpu`, `tools/gate`, or `wrela tool` GPU tests.
+fn acquire_gpu_lock(what: &str, due: Instant) -> Result<Option<std::fs::File>, String> {
+    if std::env::var_os("WRELA_GPU_LOCK_HELD").is_some() {
+        return Ok(None);
+    }
+    let path = match std::env::var_os("WRELA_GPU_LOCK") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => {
+            let home = std::env::var_os("HOME").ok_or("gpu lock: no HOME")?;
+            PathBuf::from(home).join(".wrela").join("gpu.lock")
+        }
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("gpu lock dir: {e}"))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .map_err(|e| format!("gpu lock `{}`: {e}", path.display()))?;
+    use std::io::Seek;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("gpu lock: {e}")),
+        }
+        if Instant::now() >= due {
+            let mut holder = String::new();
+            let _ = file.seek(std::io::SeekFrom::Start(0));
+            let _ = file.read_to_string(&mut holder);
+            let holder = holder.trim();
+            let holder = if holder.is_empty() { "another job" } else { holder };
+            return Err(format!("timed out waiting for GPU lock (held by {holder})"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "pid {}: wrela-host --serve {what}", std::process::id());
+    Ok(Some(file))
+}
+
 fn handle_rpc(
     req: &serde_json::Value,
     state: &mut WarmState,
@@ -692,6 +861,10 @@ fn handle_rpc(
     };
 
     let soft_deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let _gpu_lock = match acquire_gpu_lock(&scene_key, soft_deadline) {
+        Ok(l) => l,
+        Err(e) => return (504, serde_json::json!({"ok": false, "error": e})),
+    };
     let _watchdog = WatchdogGuard::start(Duration::from_secs(timeout_s + 15));
 
     let mut hot_swapped = false;
@@ -799,6 +972,7 @@ fn handle_rpc(
                     settled: false,
                     build_dir: build_dir.clone(),
                     build_stamp: cur_stamp,
+                    last_used: Instant::now(),
                 });
                 state.restarts += 1;
             }
@@ -813,6 +987,7 @@ fn handle_rpc(
     let swap_ms = t_swap.elapsed().as_secs_f64() * 1e3;
 
     let slot = state.slots.last_mut().expect("active slot");
+    slot.last_used = Instant::now();
     let _ = slot.host.take_logs();
     let t_run = Instant::now();
     let mut logs: Vec<String> = Vec::new();
@@ -931,9 +1106,26 @@ fn handle_rpc(
         ffmpeg_pipe = Some((tx, writer, child));
     }
 
+    let abort_ffmpeg = |pipe: Option<(
+        std::sync::mpsc::SyncSender<Vec<u8>>,
+        std::thread::JoinHandle<Result<(), String>>,
+        std::process::Child,
+    )>,
+                        mp4_path: Option<&Path>| {
+        if let Some((tx, writer, mut child)) = pipe {
+            drop(tx);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            if let Some(p) = mp4_path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    };
+
     for _ in 0..frames {
         if Instant::now() >= soft_deadline {
-            drop(ffmpeg_pipe);
+            abort_ffmpeg(ffmpeg_pipe, mp4_out.as_deref());
             return (
                 504,
                 serde_json::json!({
@@ -947,7 +1139,7 @@ fn handle_rpc(
         }
         let t = frame_time(slot.frame_index, fps);
         if let Err(e) = slot.host.frame(t, width, height) {
-            drop(ffmpeg_pipe);
+            abort_ffmpeg(ffmpeg_pipe, mp4_out.as_deref());
             return (
                 500,
                 serde_json::json!({
@@ -968,7 +1160,7 @@ fn handle_rpc(
                     }
                 }
                 Err(e) => {
-                    drop(ffmpeg_pipe);
+                    abort_ffmpeg(ffmpeg_pipe, mp4_out.as_deref());
                     return (
                         500,
                         serde_json::json!({"ok": false, "error": format!("read_screen: {e}")}),

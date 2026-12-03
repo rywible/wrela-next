@@ -146,16 +146,12 @@ pub fn compute(
     );
     // In-memory daemon memo: when no constant or function reachable from any constant changed,
     // reuse all computed constant values (and any non-error warnings) directly from RAM (< 5 ms).
-    type ConstMemoEntry =
-        ([u8; 32], Vec<(ConstId, Arc<wrela_lower::Value>)>, ConstStats, Vec<Diagnostic>);
-    static MEM_CONSTS: std::sync::OnceLock<std::sync::Mutex<Vec<ConstMemoEntry>>> =
-        std::sync::OnceLock::new();
     let pending_ids: Vec<ConstId> = pending.iter().map(|(c, _)| *c).collect();
     let mem_key = (!pending_ids.is_empty() && !cache.is_empty()).then(|| {
         crate::test_cache::const_set_digest(checked, sources, data, &options, set, &pending_ids)
     });
     if let Some(key) = mem_key {
-        let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let memo = ram_const_cache();
         if let Ok(guard) = memo.lock()
             && let Some((_, vals, cached_stats, cached_diags)) =
                 guard.iter().find(|(k, _, _, _)| *k == key)
@@ -337,15 +333,36 @@ pub fn compute(
             .iter()
             .filter_map(|&cid| data.values.get(&cid).map(|v| (cid, Arc::clone(v))))
             .collect();
-        let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let memo = ram_const_cache();
+        let cap = if wrela_host::low_ram_machine() { 2 } else { 4 };
         if let Ok(mut guard) = memo.lock() {
-            if guard.len() >= 16 {
+            while guard.len() >= cap {
                 guard.remove(0);
             }
             guard.push((key, vals, stats.clone(), diags.clone()));
         }
     }
     (diags, stats)
+}
+
+type ConstMemoEntry =
+    ([u8; 32], Vec<(ConstId, Arc<wrela_lower::Value>)>, ConstStats, Vec<Diagnostic>);
+
+fn ram_const_cache() -> &'static std::sync::Mutex<Vec<ConstMemoEntry>> {
+    static MEM_CONSTS: std::sync::OnceLock<std::sync::Mutex<Vec<ConstMemoEntry>>> =
+        std::sync::OnceLock::new();
+    MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+pub(crate) fn clear_const_cache() {
+    if let Ok(mut guard) = ram_const_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
+pub(crate) fn const_cache_len() -> usize {
+    ram_const_cache().lock().map(|g| g.len()).unwrap_or(0)
 }
 
 /// How a value of type `t` is laid out and read back, as text: each type's fields and, for an
@@ -636,9 +653,17 @@ thread_local! {
     static HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many threads compute a constant: this one and helpers, one a core.
+/// How many threads compute a constant: respects `WRELA_BUILD_THREADS`, or physical-core cap on
+/// low-RAM machines so parallel builds/tests do not oversubscribe memory.
 fn const_threads() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+    if let Ok(v) = std::env::var("WRELA_BUILD_THREADS")
+        && let Ok(n) = v.parse::<u32>()
+        && n >= 1
+    {
+        return n;
+    }
+    let avail = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    if wrela_host::low_ram_machine() { (avail / 2).clamp(2, 6) } else { avail }
 }
 
 /// Computes constant `c` with `compiled` (its module, built with shared memory), on this thread
@@ -781,11 +806,11 @@ pub fn run_tests(
     (results, diags)
 }
 
-/// `run` of each of `items`, on as many threads as the machine has cores: the results in the
-/// items' order. Each test runs in an instance of its own, so one doesn't wait on another.
+/// `run` of each of `items`, respecting `WRELA_BUILD_THREADS` (and low-RAM concurrency cap):
+/// the results in the items' order. Each test runs in an instance of its own, so one doesn't
+/// wait on another.
 pub(crate) fn each_at_once<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    each_on(cores, items, run)
+    each_on(const_threads() as usize, items, run)
 }
 
 /// [`each_at_once`], on `threads` threads at most.

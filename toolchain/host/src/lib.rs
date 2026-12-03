@@ -202,11 +202,64 @@ impl Options {
     }
 }
 
-/// The threads a program's parallel jobs run on by default: one per core, at most
+/// Reads Linux `/proc/meminfo` and returns `(MemTotal_MiB, MemAvailable_MiB)` when available.
+pub fn system_memory_mb() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total_kb = None;
+        let mut avail_kb = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+            if total_kb.is_some() && avail_kb.is_some() {
+                break;
+            }
+        }
+        Some((total_kb? / 1024, avail_kb? / 1024))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// True on Linux machines with <= 16 GiB visible RAM (e.g. integrated-GPU laptops).
+pub fn low_ram_machine() -> bool {
+    system_memory_mb().is_some_and(|(total_mb, _)| total_mb <= 16_384)
+}
+
+/// Current process resident set size (MiB) from `/proc/self/statm` on Linux.
+pub fn process_rss_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let rss_pages = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        Some(rss_pages.saturating_mul(4096) / (1024 * 1024))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The threads a program's parallel jobs run on by default: one per core (capped on low-RAM
+/// machines so worker stacks and allocator arenas leave room for concurrent sessions), at most
 /// `wrela_abi::memory::MAX_WORKERS + 1`.
 pub fn default_workers() -> u32 {
+    let max = wrela_abi::memory::MAX_WORKERS + 1;
+    if let Ok(v) = std::env::var("WRELA_HOST_WORKERS")
+        && let Ok(n) = v.parse::<u32>()
+        && n >= 1
+    {
+        return n.min(max);
+    }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-    cores.min(wrela_abi::memory::MAX_WORKERS + 1)
+    let capped = if low_ram_machine() { (cores / 2).clamp(2, 6) } else { cores };
+    capped.min(max)
 }
 
 fn workers(n: u32) -> u32 {

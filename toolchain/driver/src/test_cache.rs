@@ -20,9 +20,9 @@ use wrela_ir as ir;
 use wrela_lower::{BuildData, PipelineKey, Roots, Value};
 use wrela_sema::Checked;
 use wrela_sema::defs::{AdtKind, Entry, FnOwner};
-use wrela_sema::mir::{self, Callee, FnUse, LocalKind, Rvalue};
-use wrela_sema::thir::ConstArg;
-use wrela_sema::ty::{AdtId, ConstId, FnId, ImplId, TraitId, TyId, TyKind};
+use wrela_sema::mir::{self, Callee, FnUse, LocalKind, Rvalue, Shader};
+use wrela_sema::thir::{ConstArg, ConstSrc};
+use wrela_sema::ty::{AdtId, ConstId, FnId, ImplId, TraitId, TyId, TyKind, Types};
 
 const MAGIC: &[u8; 8] = b"wrelat\x00\x02";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -338,9 +338,11 @@ impl DiskTestCache {
         let bytes = std::fs::read(&path).ok()?;
         let traced = decode(key, &bytes)?;
         touch_if_old(&path);
+        let cap = if wrela_host::low_ram_machine() { 256 } else { 512 };
         if let Ok(mut guard) = ram.write() {
-            if guard.len() >= 1024 {
+            if guard.len() >= cap {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), traced.clone());
         }
@@ -348,9 +350,11 @@ impl DiskTestCache {
     }
 
     pub(crate) fn put(&self, key: &str, traced: &wrela_host::Traced) {
+        let cap = if wrela_host::low_ram_machine() { 256 } else { 512 };
         if let Ok(mut guard) = ram_test_cache().write() {
-            if guard.len() >= 1024 {
+            if guard.len() >= cap {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), traced.clone());
         }
@@ -366,6 +370,17 @@ fn ram_test_cache()
         std::sync::RwLock<std::collections::HashMap<String, wrela_host::Traced>>,
     > = std::sync::OnceLock::new();
     RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn clear_ram_test_cache() {
+    if let Ok(mut guard) = ram_test_cache().write() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
+pub(crate) fn ram_test_cache_len() -> usize {
+    ram_test_cache().read().map(|g| g.len()).unwrap_or(0)
 }
 
 /// Computes a transitive semantic digest for all computed constants in `pending` (all reachable
@@ -431,6 +446,9 @@ pub(crate) fn const_set_digest(
             }
             collect_ty(p, def.ret, &mut seen_tys, &mut adts, &mut fns, &mut queue);
             if let Some(body) = checked.mir.get(&f) {
+                if let Some(hret) = body.hidden_ret {
+                    collect_ty(p, hret, &mut seen_tys, &mut adts, &mut fns, &mut queue);
+                }
                 for l in &body.locals {
                     collect_ty(p, l.ty, &mut seen_tys, &mut adts, &mut fns, &mut queue);
                     if let LocalKind::Const(c) = l.kind
@@ -617,9 +635,9 @@ impl ProgramDigestIndex {
             for param in &def.params {
                 feed_str(&mut hs, &param.name);
                 hs.update([param.mode as u8, u8::from(param.is_self), u8::from(param.is_const)]);
-                feed_str(&mut hs, &p.display_ty(param.ty));
+                feed_ty_full(&mut hs, &p.types, param.ty);
             }
-            feed_str(&mut hs, &p.display_ty(def.ret));
+            feed_ty_full(&mut hs, &p.types, def.ret);
             match def.attrs.entry {
                 Some((Entry::Compute(wg), _)) => {
                     hs.update([1u8]);
@@ -634,8 +652,24 @@ impl ProgramDigestIndex {
             hs.update([
                 u8::from(def.attrs.strict.is_some()),
                 u8::from(def.attrs.gpu.is_some()),
-                u8::from(def.attrs.standin.is_some()),
+                u8::from(def.attrs.deterministic.is_some()),
+                u8::from(def.attrs.testing.is_some()),
+                u8::from(def.attrs.audio.is_some()),
+                u8::from(def.attrs.thread_entry.is_some()),
+                u8::from(def.attrs.job.is_some()),
+                u8::from(def.attrs.assoc_const),
+                u8::from(def.attrs.test.is_some()),
+                u8::from(def.attrs.test_gpu),
+                u8::from(def.attrs.test_both),
             ]);
+            hs.update(def.attrs.standin.map_or(u32::MAX, |(g, _)| g.0).to_le_bytes());
+            feed_str(&mut hs, &format!("{:?}", def.attrs.role.map(|(r, _)| r)));
+            feed_str(&mut hs, &format!("{:?}", def.attrs.effects));
+            feed_str(&mut hs, &format!("{:?}", def.attrs.test_run));
+            feed_str(&mut hs, &format!("{:?}", def.attrs.test_input.as_ref().map(|(i, _)| i)));
+            feed_str(&mut hs, &format!("{:?}", def.attrs.test_tool));
+            feed_str(&mut hs, &format!("{:?}", def.attrs.test_golden));
+            feed_str(&mut hs, &format!("{:?}", def.attrs.test_hold));
             let sig_digest: [u8; 32] = hs.finalize().into();
 
             let mut h = Sha256::new();
@@ -707,6 +741,16 @@ impl ProgramDigestIndex {
             }
             collect_ty_shallow(p, def.ret, &mut seen_tys, &mut d_adts, &mut d_fns, &mut scratch_tr);
             if let Some(body) = checked.mir.get(&f) {
+                if let Some(hret) = body.hidden_ret {
+                    collect_ty_shallow(
+                        p,
+                        hret,
+                        &mut seen_tys,
+                        &mut d_adts,
+                        &mut d_fns,
+                        &mut scratch_tr,
+                    );
+                }
                 for l in &body.locals {
                     collect_ty_shallow(
                         p,
@@ -765,6 +809,43 @@ impl ProgramDigestIndex {
                                     &mut seen_tys,
                                     &mut d_adts,
                                     &mut d_fns,
+                                    &mut scratch_tr,
+                                );
+                            }
+                        }
+                        Rvalue::BorrowStruct { adt, args, .. } => {
+                            d_adts.insert(*adt);
+                            for &a in args {
+                                collect_ty_shallow(
+                                    p,
+                                    a,
+                                    &mut seen_tys,
+                                    &mut d_adts,
+                                    &mut d_fns,
+                                    &mut scratch_tr,
+                                );
+                            }
+                        }
+                        Rvalue::Dispatch(d) => {
+                            collect_shader_shallow(
+                                p,
+                                &d.kernel,
+                                &mut seen_tys,
+                                &mut d_adts,
+                                &mut d_fns,
+                                &mut d_traits,
+                                &mut scratch_tr,
+                            );
+                        }
+                        Rvalue::Draw(d) => {
+                            for sh in [&d.vertex, &d.fragment] {
+                                collect_shader_shallow(
+                                    p,
+                                    sh,
+                                    &mut seen_tys,
+                                    &mut d_adts,
+                                    &mut d_fns,
+                                    &mut d_traits,
                                     &mut scratch_tr,
                                 );
                             }
@@ -923,7 +1004,7 @@ impl ProgramDigestIndex {
             h.update((def.assoc_types.len() as u32).to_le_bytes());
             for (name, &ty) in &def.assoc_types {
                 feed_str(&mut h, name);
-                feed_str(&mut h, &p.display_ty(ty));
+                feed_ty_full(&mut h, &p.types, ty);
             }
             impl_hash.push(h.finalize().into());
         }
@@ -936,6 +1017,9 @@ impl ProgramDigestIndex {
             feed_str(&mut h, &def.name);
             feed_span_loc(&mut h, def.span);
             feed_span_text(&mut h, sources, def.span);
+            // Include the post-`--set` initializer AST since `set::apply` mutates `def.value`
+            // while keeping `def.span` pointing at the original source text.
+            feed_str(&mut h, &format!("{:?}", def.value));
             if let Some(val) = data.values.get(&c) {
                 h.update([1u8]);
                 feed_value(&mut h, val);
@@ -1543,7 +1627,7 @@ impl ProgramDigestIndex {
                 feed_str(&mut h, &p.func(*kernel).name);
                 h.update((substs.len() as u32).to_le_bytes());
                 for &s in substs {
-                    feed_str(&mut h, &p.display_ty(s));
+                    feed_ty_full(&mut h, &p.types, s);
                 }
                 feed_const_args(&mut h, kconsts);
             }
@@ -1552,12 +1636,12 @@ impl ProgramDigestIndex {
                 feed_str(&mut h, &p.func(vertex.0).name);
                 h.update((vertex.1.len() as u32).to_le_bytes());
                 for &s in &vertex.1 {
-                    feed_str(&mut h, &p.display_ty(s));
+                    feed_ty_full(&mut h, &p.types, s);
                 }
                 feed_str(&mut h, &p.func(fragment.0).name);
                 h.update((fragment.1.len() as u32).to_le_bytes());
                 for &s in &fragment.1 {
-                    feed_str(&mut h, &p.display_ty(s));
+                    feed_ty_full(&mut h, &p.types, s);
                 }
                 h.update([
                     state.cull as u8,
@@ -1724,6 +1808,9 @@ pub(crate) fn pre_lower_env_digest(
     for a in &p.aliases {
         feed_str(&mut h, &a.name);
         feed_span_text(&mut h, sources, a.span);
+        // Hash resolved `a.ty` so `--set ALIAS=Type` overrides bust even though `a.span` still
+        // points at the original un-overridden source text.
+        feed_ty_full(&mut h, &p.types, a.ty);
     }
     h.update((p.trait_sets.len() as u32).to_le_bytes());
     for ts in &p.trait_sets {
@@ -1743,9 +1830,9 @@ pub(crate) fn pre_lower_env_digest(
             }
         }
     }
-    // Literal constants are folded before MIR and don't appear in `data.values`; hash their names
-    // and source text (without byte offsets so unrelated edits elsewhere in a file don't bust all
-    // pipelines).
+    // Literal constants are folded before MIR and don't appear in `data.values`; hash their names,
+    // source text (without byte offsets so unrelated edits elsewhere in a file don't bust all
+    // pipelines), and post-`--set` initializer AST so `--set K=V` always busts.
     h.update((p.consts.len() as u32).to_le_bytes());
     for def in &p.consts {
         feed_str(&mut h, &def.name);
@@ -1756,8 +1843,160 @@ pub(crate) fn pre_lower_env_digest(
             h.update([0u8]);
         }
         feed_span_text(&mut h, sources, def.span);
+        feed_str(&mut h, &format!("{:?}", def.value));
     }
     h.finalize().into()
+}
+
+fn collect_shader_shallow(
+    p: &wrela_sema::program::Program,
+    sh: &Shader,
+    seen_tys: &mut BTreeSet<TyId>,
+    d_adts: &mut BTreeSet<AdtId>,
+    d_fns: &mut BTreeSet<FnId>,
+    d_traits: &mut BTreeSet<TraitId>,
+    scratch_tr: &mut Vec<TraitId>,
+) {
+    if let Shader::Named(_, args, consts) = sh {
+        for &a in args {
+            collect_ty_shallow(p, a, seen_tys, d_adts, d_fns, scratch_tr);
+        }
+        for (_, src) in consts {
+            match src {
+                ConstSrc::Value(_) => {}
+                ConstSrc::Inherent { func, args } => {
+                    d_fns.insert(*func);
+                    for &a in args {
+                        collect_ty_shallow(p, a, seen_tys, d_adts, d_fns, scratch_tr);
+                    }
+                }
+                ConstSrc::Trait { method, self_ty, trait_args } => {
+                    d_fns.insert(*method);
+                    if let FnOwner::Trait(tr) = p.func(*method).owner {
+                        d_traits.insert(tr);
+                    }
+                    collect_ty_shallow(p, *self_ty, seen_tys, d_adts, d_fns, scratch_tr);
+                    for &a in trait_args {
+                        collect_ty_shallow(p, a, seen_tys, d_adts, d_fns, scratch_tr);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn feed_ty_full(h: &mut Sha256, types: &Types, ty: TyId) {
+    match types.kind(ty) {
+        TyKind::Bool => h.update([0u8]),
+        TyKind::Int(i) => h.update([1u8, *i as u8]),
+        TyKind::Float(f) => h.update([2u8, *f as u8]),
+        TyKind::Vec(e, n) => h.update([3u8, *e as u8, *n]),
+        TyKind::Mat(c, r) => h.update([4u8, *c, *r]),
+        TyKind::Tuple(ts) => {
+            let ts = ts.clone();
+            h.update([5u8]);
+            h.update((ts.len() as u32).to_le_bytes());
+            for t in ts {
+                feed_ty_full(h, types, t);
+            }
+        }
+        TyKind::Array(el, n) => {
+            let (el, n) = (*el, *n);
+            h.update([6u8]);
+            h.update(n.to_le_bytes());
+            feed_ty_full(h, types, el);
+        }
+        TyKind::ArrayN(el, len) => {
+            let (el, len) = (*el, *len);
+            h.update([7u8]);
+            feed_ty_full(h, types, el);
+            feed_ty_full(h, types, len);
+        }
+        TyKind::ConstU32(n) => {
+            h.update([8u8]);
+            h.update(n.to_le_bytes());
+        }
+        TyKind::Slice(el) => {
+            let el = *el;
+            h.update([9u8]);
+            feed_ty_full(h, types, el);
+        }
+        TyKind::Str => h.update([10u8]),
+        TyKind::Adt(adt, args) => {
+            let adt = *adt;
+            let args = args.clone();
+            h.update([11u8]);
+            h.update(adt.0.to_le_bytes());
+            h.update((args.len() as u32).to_le_bytes());
+            for a in args {
+                feed_ty_full(h, types, a);
+            }
+        }
+        TyKind::Param(p) => {
+            h.update([12u8]);
+            h.update(p.0.to_le_bytes());
+        }
+        TyKind::Projection { self_ty, trait_, trait_args, name } => {
+            let (self_ty, trait_, name) = (*self_ty, *trait_, name.clone());
+            let trait_args = trait_args.clone();
+            h.update([13u8]);
+            h.update(trait_.0.to_le_bytes());
+            feed_str(h, &name);
+            feed_ty_full(h, types, self_ty);
+            h.update((trait_args.len() as u32).to_le_bytes());
+            for a in trait_args {
+                feed_ty_full(h, types, a);
+            }
+        }
+        TyKind::Opaque(f, args) => {
+            let f = *f;
+            let args = args.clone();
+            h.update([14u8]);
+            h.update(f.0.to_le_bytes());
+            h.update((args.len() as u32).to_le_bytes());
+            for a in args {
+                feed_ty_full(h, types, a);
+            }
+        }
+        TyKind::FnPtr(ps, r, flags) => {
+            let ps = ps.clone();
+            let (r, flags) = (*r, *flags);
+            h.update([15u8]);
+            feed_str(h, &format!("{flags:?}"));
+            h.update((ps.len() as u32).to_le_bytes());
+            for pt in ps {
+                feed_ty_full(h, types, pt);
+            }
+            feed_ty_full(h, types, r);
+        }
+        TyKind::Closure(c, substs) => {
+            let c = *c;
+            let substs = substs.clone();
+            h.update([16u8]);
+            h.update(c.owner.map_or(u32::MAX, |f| f.0).to_le_bytes());
+            h.update(c.id.0.to_le_bytes());
+            h.update((substs.len() as u32).to_le_bytes());
+            for s in substs {
+                feed_ty_full(h, types, s);
+            }
+        }
+        TyKind::FnDef(f, substs) => {
+            let f = *f;
+            let substs = substs.clone();
+            h.update([17u8]);
+            h.update(f.0.to_le_bytes());
+            h.update((substs.len() as u32).to_le_bytes());
+            for s in substs {
+                feed_ty_full(h, types, s);
+            }
+        }
+        TyKind::Var(v) => {
+            h.update([18u8]);
+            h.update(v.0.to_le_bytes());
+        }
+        TyKind::Never => h.update([19u8]),
+        TyKind::Error => h.update([20u8]),
+    }
 }
 
 fn feed_span_loc(h: &mut Sha256, span: Span) {
@@ -2191,5 +2430,63 @@ fn prune_test_dir(dir: &Path) {
                 total_bytes = total_bytes.saturating_sub(len);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_lower_env_digest_busts_on_set_const_and_type_alias_overrides() {
+        let dir = std::env::temp_dir().join(format!("wrela-testcache-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.wrela"),
+            "pub const TIER: u32 = 1\n\
+             pub struct A { pub x: f32 }\n\
+             pub struct B { pub x: f32, pub y: f32 }\n\
+             pub type LOOK = A\n\
+             pub fn frame(t: f32, w: u32, h: u32) {}\n",
+        )
+        .unwrap();
+
+        let digest_with = |sets: &[(&str, &str)]| {
+            let set_vec: Vec<(String, String)> =
+                sets.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+            let (sources, mut diags, loaded) = crate::load_with(&dir, &crate::Overlay::new());
+            let loaded = loaded.expect("loaded");
+            let checked = wrela_sema::check_packages_set(
+                loaded.units,
+                &loaded.packages,
+                &set_vec,
+                &mut diags,
+            );
+            assert!(
+                !wrela_diag::has_errors(&diags),
+                "unexpected errors: {}",
+                wrela_diag::render::render_all(&sources, &diags)
+            );
+            let data = BuildData::default();
+            pre_lower_env_digest(
+                &checked,
+                &sources,
+                &data,
+                [0u8; 32],
+                [0u8; 32],
+                wrela_abi::Target::Vulkan,
+                wrela_shader::Checks { bounds: true, loops: true, int_div: true, exact: false },
+            )
+        };
+
+        let d_default = digest_with(&[]);
+        let d_tier_2 = digest_with(&[("TIER", "2")]);
+        let d_look_b = digest_with(&[("LOOK", "B")]);
+        assert_ne!(d_default, d_tier_2, "--set const override must bust pre_lower_env_digest");
+        assert_ne!(d_default, d_look_b, "--set type alias override must bust pre_lower_env_digest");
+        assert_ne!(d_tier_2, d_look_b);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

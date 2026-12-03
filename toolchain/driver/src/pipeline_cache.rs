@@ -208,9 +208,11 @@ impl PipelineCache for DiskPipelineCache<'_> {
         let bytes = std::fs::read(&path).ok()?;
         let entry = decode(key, &bytes)?;
         touch_if_old(&path);
+        let cap = if wrela_host::low_ram_machine() { 160 } else { 384 };
         if let Ok(mut guard) = ram.write() {
-            if guard.len() >= 768 {
+            if guard.len() >= cap {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), entry.clone());
         }
@@ -295,9 +297,11 @@ impl PipelineCache for DiskPipelineCache<'_> {
             static_cost: out.static_cost,
             shader: pre.clone(),
         };
+        let cap = if wrela_host::low_ram_machine() { 160 } else { 384 };
         if let Ok(mut guard) = ram_pipeline_cache().write() {
-            if guard.len() >= 768 {
+            if guard.len() >= cap {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), cached.clone());
         }
@@ -342,8 +346,9 @@ impl PipelineCache for DiskPipelineCache<'_> {
         let bytes = std::fs::read(&path).ok()?;
         let work = decode_work(key, &bytes)?;
         if let Ok(mut guard) = ram.write() {
-            if guard.len() >= 2048 {
+            if guard.len() >= 1024 {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), work);
         }
@@ -352,8 +357,9 @@ impl PipelineCache for DiskPipelineCache<'_> {
 
     fn put_work(&self, key: &str, work: u32) {
         if let Ok(mut guard) = ram_work_cache().write() {
-            if guard.len() >= 2048 {
+            if guard.len() >= 1024 {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), work);
         }
@@ -363,23 +369,28 @@ impl PipelineCache for DiskPipelineCache<'_> {
     }
 
     fn inline_cpu(&self, module: &mut ir::Module) -> ir::Result<bool> {
-        static MEM: OnceLock<std::sync::Mutex<Vec<([u8; 32], ir::Module)>>> = OnceLock::new();
-        let mut h = Sha256::new();
-        h.update(self.exe_hash);
-        ir::fingerprint::feed_cpu_module(module, &mut |b| h.update(b));
-        let key: [u8; 32] = h.finalize().into();
-        let cache = MEM.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-        if let Ok(guard) = cache.lock()
-            && let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key)
-        {
-            *module = hit.clone();
-            return Ok(true);
-        }
+        let cap = if wrela_host::low_ram_machine() { 0 } else { 2 };
+        let key = if cap > 0 {
+            let mut h = Sha256::new();
+            h.update(self.exe_hash);
+            ir::fingerprint::feed_cpu_module(module, &mut |b| h.update(b));
+            let key: [u8; 32] = h.finalize().into();
+            if let Ok(guard) = ram_inline_cpu_cache().lock()
+                && let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key)
+            {
+                *module = hit.clone();
+                return Ok(true);
+            }
+            Some(key)
+        } else {
+            None
+        };
         ir::opt::inline_cpu(module)?;
-        if ir::verify(module).is_ok()
-            && let Ok(mut guard) = cache.lock()
+        if let Some(key) = key
+            && ir::verify(module).is_ok()
+            && let Ok(mut guard) = ram_inline_cpu_cache().lock()
         {
-            if guard.len() >= 8 {
+            while guard.len() >= cap {
                 guard.remove(0);
             }
             guard.push((key, module.clone()));
@@ -428,8 +439,9 @@ impl PipelineCache for DiskPipelineCache<'_> {
     }
 
     fn put_hoisted_cpu(&self, key: [u8; 32], cpu: &ir::Module) {
+        let cap = if wrela_host::low_ram_machine() { 1 } else { 2 };
         if let Ok(mut guard) = ram_hoist_cpu_cache().lock() {
-            if guard.len() >= 8 {
+            while guard.len() >= cap {
                 guard.remove(0);
             }
             guard.push((key, cpu.clone()));
@@ -472,9 +484,11 @@ impl PipelineCache for DiskPipelineCache<'_> {
     }
 
     fn put_pre_lower(&self, key: [u8; 32], hit: PreLowerHit) {
+        let cap = if wrela_host::low_ram_machine() { 192 } else { 384 };
         if let Ok(mut guard) = ram_pre_lower_cache().write() {
-            if guard.len() >= 512 {
+            if guard.len() >= cap {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key, hit);
         }
@@ -506,13 +520,19 @@ impl PipelineCache for DiskPipelineCache<'_> {
     }
 
     fn put_cpu_phase(&self, key: [u8; 32], phase: CachedCpuPhase) {
+        let cap = if wrela_host::low_ram_machine() { 1 } else { 3 };
         if let Ok(mut guard) = ram_cpu_phase_cache().lock() {
-            if guard.len() >= 8 {
+            while guard.len() >= cap {
                 guard.remove(0);
             }
             guard.push((key, phase));
         }
     }
+}
+
+fn ram_inline_cpu_cache() -> &'static std::sync::Mutex<Vec<([u8; 32], ir::Module)>> {
+    static RAM: OnceLock<std::sync::Mutex<Vec<([u8; 32], ir::Module)>>> = OnceLock::new();
+    RAM.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 fn ram_cpu_phase_cache() -> &'static std::sync::Mutex<Vec<([u8; 32], CachedCpuPhase)>> {
@@ -543,6 +563,48 @@ fn ram_work_cache() -> &'static std::sync::RwLock<std::collections::HashMap<Stri
     static RAM: OnceLock<std::sync::RwLock<std::collections::HashMap<String, u32>>> =
         OnceLock::new();
     RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Clears disk-backed and redundant RAM caches while keeping the active build's `cpu_phase` and
+/// `pre_lower` caches hot for sub-second incremental shader edits.
+pub(crate) fn clear_redundant_ram_caches() {
+    if let Ok(mut g) = ram_inline_cpu_cache().lock() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+    if let Ok(mut g) = ram_hoist_cpu_cache().lock() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+    if let Ok(mut g) = ram_pipeline_cache().write() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+    if let Ok(mut g) = ram_work_cache().write() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+}
+
+pub(crate) fn clear_ram_caches() {
+    clear_redundant_ram_caches();
+    if let Ok(mut g) = ram_cpu_phase_cache().lock() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+    if let Ok(mut g) = ram_pre_lower_cache().write() {
+        g.clear();
+        g.shrink_to_fit();
+    }
+}
+
+pub(crate) fn ram_cache_counts() -> (usize, usize, usize) {
+    let cpu = ram_cpu_phase_cache().lock().map(|g| g.len()).unwrap_or(0)
+        + ram_inline_cpu_cache().lock().map(|g| g.len()).unwrap_or(0)
+        + ram_hoist_cpu_cache().lock().map(|g| g.len()).unwrap_or(0);
+    let pre = ram_pre_lower_cache().read().map(|g| g.len()).unwrap_or(0);
+    let pipe = ram_pipeline_cache().read().map(|g| g.len()).unwrap_or(0);
+    (cpu, pre, pipe)
 }
 
 fn encode_work(key: &str, work: u32) -> Option<Vec<u8>> {

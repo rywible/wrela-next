@@ -884,7 +884,6 @@ fn lower_pipelines_parallel(
         .max(1);
     let active_cache = cache.filter(|_| std::env::var_os("WRELA_DUMP_IR").is_none());
 
-    let t0 = std::time::Instant::now();
     let mut done: Vec<Option<gpu::PipelineOut>> = vec![None; cx.pipelines.len()];
     let mut cache_hits = 0usize;
     let mut cache_misses = 0usize;
@@ -935,34 +934,74 @@ fn lower_pipelines_parallel(
         need_prep.extend(0..n);
     }
 
-    // Only run `prepare_pipeline` on pre-lower misses, sharing `cx.works` so `std::derive::work`
-    // is never duplicated across pipelines.
-    let mut states: Vec<(usize, gpu::PipelineState)> = Vec::with_capacity(need_prep.len());
-    let mut prep_diags_by_idx: HashMap<usize, Vec<Diagnostic>> = HashMap::new();
-    for i in need_prep {
-        let (key, iface) = cx.pipelines[i].clone();
-        let sites = cx.pipeline_sites[i].clone();
-        let targets = cx.pipeline_targets[i].clone();
-        cx.hoist = !standins.iter().any(|&(a, b)| a as usize == i || b as usize == i);
-        let d_before = cx.diags.len();
-        if let Some(st) = gpu::prepare_pipeline(cx, &key, iface, sites, targets, i as u32 + 1) {
-            if cx.diags.len() > d_before {
-                prep_diags_by_idx.insert(i, cx.diags[d_before..].to_vec());
-            }
-            states.push((i, st));
-        }
-        cx.hoist = false;
-    }
-    let t_prep = t0.elapsed();
+    let div_by_std = divides_by_std(cx);
+    // Stream misses in bounded batches so a full pipeline cache miss never holds all 114+
+    // lowered GPU `ir::Module`s in RAM simultaneously (slashes peak HWM ~3x on low-RAM laptops
+    // while keeping all worker threads saturated).
+    let batch_size = std::env::var("WRELA_PIPELINE_BATCH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| (threads * 3).clamp(12, 24));
 
-    let t_lookup_start = std::time::Instant::now();
-    if let Some(c) = active_cache
-        && !states.is_empty()
-    {
-        let probed = par_map(states, threads, |(idx, mut st)| {
-            if gpu::cache_eligible(&st) {
-                let plain_key = if !st.tally {
-                    let input = gpu::PipelineCacheKeyInput {
+    let mut t_prep = std::time::Duration::ZERO;
+    let mut t_lookup = std::time::Duration::ZERO;
+    let mut t_s1 = std::time::Duration::ZERO;
+    let mut t_ms = std::time::Duration::ZERO;
+    let mut t_s3 = std::time::Duration::ZERO;
+    let mut t_sd = std::time::Duration::ZERO;
+    let mut t_s5 = std::time::Duration::ZERO;
+    let mut all_finished_meta: Vec<(usize, Vec<Diagnostic>, Vec<(Span, String, u64)>)> = Vec::new();
+
+    for chunk in need_prep.chunks(batch_size) {
+        let tb0 = std::time::Instant::now();
+        let mut states: Vec<(usize, gpu::PipelineState)> = Vec::with_capacity(chunk.len());
+        let mut prep_diags_by_idx: HashMap<usize, Vec<Diagnostic>> = HashMap::new();
+        for &i in chunk {
+            let (key, iface) = cx.pipelines[i].clone();
+            let sites = cx.pipeline_sites[i].clone();
+            let targets = cx.pipeline_targets[i].clone();
+            cx.hoist = !standins.iter().any(|&(a, b)| a as usize == i || b as usize == i);
+            let d_before = cx.diags.len();
+            if let Some(st) = gpu::prepare_pipeline(cx, &key, iface, sites, targets, i as u32 + 1) {
+                if cx.diags.len() > d_before {
+                    prep_diags_by_idx.insert(i, cx.diags[d_before..].to_vec());
+                }
+                states.push((i, st));
+            }
+            cx.hoist = false;
+        }
+        t_prep += tb0.elapsed();
+
+        let t_lookup_start = std::time::Instant::now();
+        if let Some(c) = active_cache
+            && !states.is_empty()
+        {
+            let probed = par_map(states, threads, |(idx, mut st)| {
+                if gpu::cache_eligible(&st) {
+                    let plain_key = if !st.tally {
+                        let input = gpu::PipelineCacheKeyInput {
+                            module: &st.mb.m,
+                            kind: &st.kind,
+                            uniform: &st.uniform,
+                            bindings: &st.bindings,
+                            target: st.target,
+                            exact: st.exact,
+                            hoist: st.hoist,
+                            tally: false,
+                            code: None,
+                        };
+                        c.key(&input)
+                    } else {
+                        None
+                    };
+                    if let Some(ref key) = plain_key
+                        && let Some(cached) = c.get(key)
+                    {
+                        let (out, uncounted) = gpu::from_cached(st, cached);
+                        return (idx, Ok((out, uncounted)));
+                    }
+                    let coded_input = gpu::PipelineCacheKeyInput {
                         module: &st.mb.m,
                         kind: &st.kind,
                         uniform: &st.uniform,
@@ -970,133 +1009,156 @@ fn lower_pipelines_parallel(
                         target: st.target,
                         exact: st.exact,
                         hoist: st.hoist,
-                        tally: false,
-                        code: None,
+                        tally: st.tally,
+                        code: Some(st.code),
                     };
-                    c.key(&input)
-                } else {
-                    None
-                };
-                if let Some(ref key) = plain_key
-                    && let Some(cached) = c.get(key)
-                {
-                    let (out, uncounted) = gpu::from_cached(st, cached);
-                    return (idx, Ok((out, uncounted)));
+                    let coded_key = c.key(&coded_input);
+                    if let Some(ref key) = coded_key
+                        && let Some(cached) = c.get(key)
+                    {
+                        let (out, uncounted) = gpu::from_cached(st, cached);
+                        return (idx, Ok((out, uncounted)));
+                    }
+                    st.cache_key = plain_key;
+                    st.cache_key_coded = coded_key;
                 }
-                let coded_input = gpu::PipelineCacheKeyInput {
-                    module: &st.mb.m,
-                    kind: &st.kind,
-                    uniform: &st.uniform,
-                    bindings: &st.bindings,
-                    target: st.target,
-                    exact: st.exact,
-                    hoist: st.hoist,
-                    tally: st.tally,
-                    code: Some(st.code),
-                };
-                let coded_key = c.key(&coded_input);
-                if let Some(ref key) = coded_key
-                    && let Some(cached) = c.get(key)
-                {
-                    let (out, uncounted) = gpu::from_cached(st, cached);
-                    return (idx, Ok((out, uncounted)));
-                }
-                st.cache_key = plain_key;
-                st.cache_key_coded = coded_key;
-            }
-            (idx, Err(st))
-        });
-        let mut misses = Vec::new();
-        for (idx, res) in probed {
-            match res {
-                Ok((out, uncounted)) => {
-                    cache_hits += 1;
-                    if let Some(pk) = pre_keys[idx] {
-                        let diags = prep_diags_by_idx.get(&idx).cloned().unwrap_or_default();
-                        if !wrela_diag::has_errors(&diags) {
-                            c.put_pre_lower(
-                                pk,
-                                gpu::PreLowerHit {
-                                    out: out.clone(),
-                                    diags,
-                                    uncounted: uncounted.clone(),
-                                },
-                            );
+                (idx, Err(st))
+            });
+            let mut misses = Vec::new();
+            for (idx, res) in probed {
+                match res {
+                    Ok((out, uncounted)) => {
+                        cache_hits += 1;
+                        if let Some(pk) = pre_keys[idx] {
+                            let diags = prep_diags_by_idx.get(&idx).cloned().unwrap_or_default();
+                            if !wrela_diag::has_errors(&diags) {
+                                c.put_pre_lower(
+                                    pk,
+                                    gpu::PreLowerHit {
+                                        out: out.clone(),
+                                        diags,
+                                        uncounted: uncounted.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        done[idx] = Some(out);
+                        if !uncounted.is_empty() {
+                            hit_uncounted.push((idx, uncounted));
                         }
                     }
-                    done[idx] = Some(out);
-                    if !uncounted.is_empty() {
-                        hit_uncounted.push((idx, uncounted));
+                    Err(st) => {
+                        cache_misses += 1;
+                        misses.push((idx, st));
                     }
                 }
-                Err(st) => {
-                    cache_misses += 1;
-                    misses.push((idx, st));
+            }
+            states = misses;
+        }
+        t_lookup += t_lookup_start.elapsed();
+
+        if states.is_empty() {
+            continue;
+        }
+
+        // Schedule largest pipelines first (LPT) so stragglers start at t=0; final results are
+        // placed back at their original index `idx` so output order is completely unchanged.
+        states.sort_by(|a, b| {
+            let sz = |st: &gpu::PipelineState| -> usize {
+                st.mb.m.functions.iter().map(|f| f.values.len() + f.body.len()).sum()
+            };
+            sz(&b.1).cmp(&sz(&a.1)).then(a.0.cmp(&b.0))
+        });
+
+        let t1 = std::time::Instant::now();
+        let mut states = par_map(states, threads, |(idx, mut st)| {
+            gpu::pipeline_stage1(&mut st);
+            (idx, st)
+        });
+        t_s1 += t1.elapsed();
+
+        let t2 = std::time::Instant::now();
+        let mut any_strict = false;
+        for (_, st) in &mut states {
+            if st.emit && st.mb.m.strict && st.checked.is_ok() {
+                any_strict = true;
+                make_strict(cx, &mut st.mb);
+            }
+        }
+        t_ms += t2.elapsed();
+
+        let t3 = std::time::Instant::now();
+        if any_strict {
+            states = par_map(states, threads, |(idx, mut st)| {
+                gpu::pipeline_stage3_strict(&mut st, div_by_std);
+                (idx, st)
+            });
+        }
+        t_s3 += t3.elapsed();
+
+        let t4 = std::time::Instant::now();
+        if any_strict && div_by_std {
+            for (_, st) in &mut states {
+                if st.emit && st.mb.m.strict && st.checked.is_ok() {
+                    strict_divisions(cx, &mut st.mb);
                 }
             }
         }
-        states = misses;
-    }
-    let t_lookup = t_lookup_start.elapsed();
+        t_sd += t4.elapsed();
 
-    // Schedule largest pipelines first (LPT) so stragglers start at t=0; final results are
-    // placed back at their original index `idx` so output order is completely unchanged.
-    states.sort_by(|a, b| {
-        let sz = |st: &gpu::PipelineState| -> usize {
-            st.mb.m.functions.iter().map(|f| f.values.len() + f.body.len()).sum()
-        };
-        sz(&b.1).cmp(&sz(&a.1)).then(a.0.cmp(&b.0))
-    });
-
-    let t1 = std::time::Instant::now();
-    let mut states = par_map(states, threads, |(idx, mut st)| {
-        gpu::pipeline_stage1(&mut st);
-        (idx, st)
-    });
-    let t_s1 = t1.elapsed();
-
-    let t2 = std::time::Instant::now();
-    let mut any_strict = false;
-    for (_, st) in &mut states {
-        if st.emit && st.mb.m.strict && st.checked.is_ok() {
-            any_strict = true;
-            make_strict(cx, &mut st.mb);
-        }
-    }
-    let t_ms = t2.elapsed();
-
-    let div_by_std = divides_by_std(cx);
-    let t3 = std::time::Instant::now();
-    if any_strict {
-        states = par_map(states, threads, |(idx, mut st)| {
-            gpu::pipeline_stage3_strict(&mut st, div_by_std);
-            (idx, st)
+        let t5 = std::time::Instant::now();
+        let finished = par_map(states, threads, |(idx, st)| {
+            let (out, diags, uncounted) = gpu::pipeline_stage5_finish(st, div_by_std, active_cache);
+            (idx, out, diags, uncounted)
         });
-    }
-    let t_s3 = t3.elapsed();
+        t_s5 += t5.elapsed();
 
-    let t4 = std::time::Instant::now();
-    if any_strict && div_by_std {
-        for (_, st) in &mut states {
-            if st.emit && st.mb.m.strict && st.checked.is_ok() {
-                strict_divisions(cx, &mut st.mb);
+        for (idx, mut out, diags, uncounted) in finished {
+            if let Some(ref mut pout) = out
+                && pout.pre_emitted.is_some()
+            {
+                // Drop full GPU IR functions immediately once the shader is pre-emitted, keeping
+                // `module.types` only when hoisted recipes reference them.
+                let keep_types = if !pout.hoisted.is_empty() {
+                    std::mem::take(&mut pout.module.types)
+                } else {
+                    ir::Types::default()
+                };
+                let mut thin = ir::Module::default();
+                thin.types = keep_types;
+                thin.entry_points = std::mem::take(&mut pout.module.entry_points);
+                thin.strict = pout.module.strict;
+                thin.exact = pout.module.exact;
+                pout.module = thin;
             }
+            if let Some(c) = active_cache
+                && let Some(pk) = pre_keys[idx]
+                && let Some(ref pout) = out
+                && !wrela_diag::has_errors(&diags)
+            {
+                let mut all_d = prep_diags_by_idx.get(&idx).cloned().unwrap_or_default();
+                all_d.extend(diags.iter().cloned());
+                if !wrela_diag::has_errors(&all_d) {
+                    c.put_pre_lower(
+                        pk,
+                        gpu::PreLowerHit {
+                            out: pout.clone(),
+                            diags: all_d,
+                            uncounted: uncounted.clone(),
+                        },
+                    );
+                }
+            }
+            all_finished_meta.push((idx, diags, uncounted));
+            done[idx] = out;
         }
     }
-    let t_sd = t4.elapsed();
 
-    let t5 = std::time::Instant::now();
-    let mut finished = par_map(states, threads, |(idx, st)| {
-        let (out, diags, uncounted) = gpu::pipeline_stage5_finish(st, div_by_std, active_cache);
-        (idx, out, diags, uncounted)
-    });
-    finished.sort_by_key(|(idx, _, _, _)| *idx);
-    let t_s5 = t5.elapsed();
-
+    all_finished_meta.sort_by_key(|(idx, _, _)| *idx);
     if time_pipelines {
         eprintln!(
             "pipelines ({} total, {} hits, {} misses, {} threads): prep {:.0} ms, lookup {:.0} ms, s1 {:.0} ms, make_strict {:.0} ms, s3 {:.0} ms, strict_div {:.0} ms, s5 {:.0} ms",
-            cache_hits + finished.len(),
+            cache_hits + all_finished_meta.len(),
             cache_hits,
             cache_misses,
             threads,
@@ -1113,37 +1175,7 @@ fn lower_pipelines_parallel(
     for (_, uncounted) in hit_uncounted {
         cx.uncounted.extend(uncounted);
     }
-    for (idx, out, diags, uncounted) in finished {
-        if let Some(c) = active_cache
-            && let Some(pk) = pre_keys[idx]
-            && let Some(ref pout) = out
-            && !wrela_diag::has_errors(&diags)
-        {
-            let mut all_d = prep_diags_by_idx.get(&idx).cloned().unwrap_or_default();
-            all_d.extend(diags.iter().cloned());
-            if !wrela_diag::has_errors(&all_d) {
-                // Keep a compact clone for RAM cache (pre_emitted shader already holds the
-                // emitted bytes; keep module.types only when hoisted recipes reference them).
-                let mut compact = pout.clone();
-                if compact.pre_emitted.is_some() {
-                    let keep_types = if !compact.hoisted.is_empty() {
-                        compact.module.types.clone()
-                    } else {
-                        ir::Types::default()
-                    };
-                    let mut thin = ir::Module::default();
-                    thin.types = keep_types;
-                    thin.entry_points = compact.module.entry_points.clone();
-                    thin.strict = compact.module.strict;
-                    thin.exact = compact.module.exact;
-                    compact.module = thin;
-                }
-                c.put_pre_lower(
-                    pk,
-                    gpu::PreLowerHit { out: compact, diags: all_d, uncounted: uncounted.clone() },
-                );
-            }
-        }
+    for (_, diags, uncounted) in all_finished_meta {
         for d in diags {
             if d.code == wrela_diag::codes::E0710
                 && cx
@@ -1156,7 +1188,6 @@ fn lower_pipelines_parallel(
             cx.diags.push(d);
         }
         cx.uncounted.extend(uncounted);
-        done[idx] = out;
     }
     done.into_iter().flatten().collect()
 }

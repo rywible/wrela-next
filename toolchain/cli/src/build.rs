@@ -52,7 +52,7 @@ pub(crate) fn compile_package(
 }
 
 /// Validates budget (before modifying `out`), checks symlinks and ownership, removes stale build
-/// outputs, writes changed files, and records `.wrela-build` and `.wrela-delta.json`.
+/// outputs, writes changed files, and records `.wrela-build`.
 pub(crate) fn write_build_dir(
     out: &Path,
     output: &wrela_driver::Output,
@@ -93,8 +93,6 @@ pub(crate) fn write_build_dir(
         .write_to_diff(out)
         .and_then(|changed| {
             std::fs::write(out.join(LIST), list)?;
-            let delta = serde_json::json!({ "changed": changed });
-            let _ = std::fs::write(out.join(".wrela-delta.json"), delta.to_string());
             Ok(changed)
         })
         .map_err(|e| (2, format!("error: can't write `{}`: {e}\n", out.display())))?;

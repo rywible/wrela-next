@@ -31,6 +31,23 @@ pub use collect::SourceUnit;
 pub use fn_cache::OwnedTyTable;
 pub use program::Program;
 
+/// Clears the process-local incremental function check cache (used by `wrela daemon` when
+/// trimming RAM on idle or memory pressure).
+pub fn clear_fn_cache() {
+    fn_cache::clear();
+}
+
+/// Evicts the least-recently-used entries from the incremental function check cache down to
+/// `max_entries`.
+pub fn trim_fn_cache(max_entries: usize) {
+    fn_cache::trim_to(max_entries);
+}
+
+/// Number of entries currently stored in the process-local incremental function check cache.
+pub fn fn_cache_len() -> usize {
+    fn_cache::len()
+}
+
 /// The std library's sources: (module path, text). A compiler that runs from a checkout
 /// ([`wrela_diag::checkout`]) reads each from the checkout's `lib/std` when it starts, so an edit
 /// to std needs no build of the compiler; any other has the text it was built with
@@ -322,7 +339,7 @@ fn check(
     let fn_count = p.fns.len();
     let use_fn_cache = fn_cache::enabled();
     let sig_env =
-        use_fn_cache.then(|| fn_cache::sig_env_hash(p, &const_tys, &consts, memory_check_std));
+        use_fn_cache.then(|| fn_cache::sig_env_hash(p, &const_tys, &consts, memory_check_std, sets));
     let threads = std::env::var("WRELA_BUILD_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
