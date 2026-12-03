@@ -87,6 +87,7 @@ pub(super) fn draw_presented(
         let colors = [wrela_gpu::ColorAttachment {
             view: dst,
             load: wrela_gpu::LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+            store: wrela_gpu::StoreOp::Store,
         }];
         let mut rp = encoder.begin_render_pass(&wrela_gpu::RenderPassDesc {
             label: "present",

@@ -513,17 +513,22 @@ impl Device {
             }
             d.setMipmapLevelCount(desc.levels.max(1) as NSUInteger);
         }
-        d.setStorageMode(MTLStorageMode::Private);
-        // No `PixelFormatView`: every view keeps its texture's format, and the flag would give up
-        // the GPU's lossless compression of what's drawn into it.
-        let mut usage = MTLTextureUsage::ShaderRead;
-        if desc.usage.storage {
-            usage |= MTLTextureUsage::ShaderWrite;
+        if desc.usage.transient {
+            d.setStorageMode(MTLStorageMode::Memoryless);
+            d.setUsage(MTLTextureUsage::RenderTarget);
+        } else {
+            d.setStorageMode(MTLStorageMode::Private);
+            // No `PixelFormatView`: every view keeps its texture's format, and the flag would give up
+            // the GPU's lossless compression of what's drawn into it.
+            let mut usage = MTLTextureUsage::ShaderRead;
+            if desc.usage.storage {
+                usage |= MTLTextureUsage::ShaderWrite;
+            }
+            if desc.usage.render {
+                usage |= MTLTextureUsage::RenderTarget;
+            }
+            d.setUsage(usage);
         }
-        if desc.usage.render {
-            usage |= MTLTextureUsage::RenderTarget;
-        }
-        d.setUsage(usage);
         let raw = self.0.raw.newTextureWithDescriptor(&d).expect("Metal made no texture");
         raw.setLabel(Some(&ns(desc.label)));
         let t = Texture {
@@ -536,7 +541,9 @@ impl Device {
             levels: desc.levels.max(1),
             dimension: desc.dimension,
         };
-        self.zero_texture(&t);
+        if !desc.usage.transient {
+            self.zero_texture(&t);
+        }
         t
     }
 
@@ -1899,7 +1906,12 @@ impl CommandEncoder {
                         a.setClearColor(MTLClearColor { red: r, green: g, blue: b, alpha });
                     }
                 }
-                a.setStoreAction(MTLStoreAction::Store);
+                let memoryless = c.view.raw.storageMode() == MTLStorageMode::Memoryless;
+                a.setStoreAction(if memoryless || c.store == StoreOp::DontCare {
+                    MTLStoreAction::DontCare
+                } else {
+                    MTLStoreAction::Store
+                });
             }
             if let Some(depth) = &desc.depth {
                 let a = d.depthAttachment();
@@ -1911,7 +1923,12 @@ impl CommandEncoder {
                         a.setClearDepth(f64::from(z));
                     }
                 }
-                a.setStoreAction(MTLStoreAction::Store);
+                let memoryless = depth.view.raw.storageMode() == MTLStorageMode::Memoryless;
+                a.setStoreAction(if memoryless || depth.store == StoreOp::DontCare {
+                    MTLStoreAction::DontCare
+                } else {
+                    MTLStoreAction::Store
+                });
             }
             if let Some(t) = desc.timestamps {
                 let a = unsafe { d.sampleBufferAttachments().objectAtIndexedSubscript(0) };

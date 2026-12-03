@@ -1193,6 +1193,9 @@ fn store_far_tier<M: Field<Substance>>(
     job_live: [u32],
     oct_f: [u32],
     oct_mask: [u32],
+    trees: [u32],
+    cells: [u32],
+    nodes: [u32],
     out: mut Texels3d<R16Float>,
     tier: u32,
     min_scale: f32,
@@ -1256,12 +1259,31 @@ fn store_far_tier<M: Field<Substance>>(
     let at = s * TEX + l
     var d: f32 = 0.0
     if active {
+        var lip = m.steep
+        var pad: f32 = 0.0
+        if m.steep > 1.001 {
+            let cw = survey_cell(trees, cells, kind, p)
+            if cw != OUTSIDE && cell_what(cw) == SAMPLES {
+                let bw = cell_node(cw) * NODE_TEXELS * 4
+                let cl = bitcast_f32(nodes[bw + 19])
+                let cp = bitcast_f32(nodes[bw + 23])
+                if cl >= 1.0 && cl < m.steep && cp > 0.0 {
+                    lip = cl
+                    pad = cp
+                }
+            }
+        }
+        let inv_steep = 1.0 / lip
         d = if m.field.parts() > 1 {
             let lo = j * 4
             let live = Live { words: vec4u(job_live[lo], job_live[lo + 1], job_live[lo + 2], job_live[lo + 3]) }
-            m.far_live_at(p, live, min_scale)
+            m.far_live_at_steep(p, live, min_scale, inv_steep)
         } else {
-            m.far_at(p, min_scale)
+            m.far_at_steep(p, min_scale, inv_steep)
+        }
+        if lip < m.steep && abs(d) > pad {
+            let ad = max(pad, abs(d) * (lip / m.steep))
+            d = if d >= 0.0 { ad } else { -ad }
         }
     } else {
         let f_oct = bitcast_f32(oct_f[j * 8 + oct_pick])
@@ -1276,27 +1298,30 @@ fn store_far_tier<M: Field<Substance>>(
 pub(package) fn store_far_fine<M: Field<Substance>>(
     m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, bucket: u32, first: u32,
     listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    trees: [u32], cells: [u32], nodes: [u32],
     out: mut Texels3d<R16Float>, id: GlobalId,
 ) {
-    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, bucket, 0.0, id)
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, trees, cells, nodes, mut out, bucket, 0.0, id)
 }
 
 @compute(64)
 pub(package) fn store_far_mid<M: Field<Substance>>(
     m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
     listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    trees: [u32], cells: [u32], nodes: [u32],
     out: mut Texels3d<R16Float>, id: GlobalId,
 ) {
-    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 1, 0.001, id)
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, trees, cells, nodes, mut out, 1, 0.001, id)
 }
 
 @compute(64)
 pub(package) fn store_far_coarse<M: Field<Substance>>(
     m: Matter<M>, origin: vec3, fine: f32, ax: u32, ay: u32, kind: u32, first: u32,
     listed: [u32], lists: [u32], jobs: [u32], job_live: [u32], oct_f: [u32], oct_mask: [u32],
+    trees: [u32], cells: [u32], nodes: [u32],
     out: mut Texels3d<R16Float>, id: GlobalId,
 ) {
-    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, mut out, 2, 0.008, id)
+    store_far_tier(m, origin, fine, ax, ay, kind, first, listed, lists, jobs, job_live, oct_f, oct_mask, trees, cells, nodes, mut out, 2, 0.008, id)
 }
 
 /// Post-`store_parts` coarse thin-feature pass (`k >= 5`, 8 threads/brick): exits immediately

@@ -181,6 +181,9 @@ pub struct Reference {
     pub salt: u32,
     /// Its light: `WHOLE` or `SIMPLE` (`traced`).
     pub light: u32,
+    /// Optional physical thin-lens aperture radius (m; `0.0` = exact pinhole) and focus plane distance (m).
+    pub aperture: f32,
+    pub focus_dist: f32,
     /// What each pixel of the screen says (`Said`, as words), once its run is done.
     said: GpuBuffer<u32>,
     /// The run under way: each pixel's state and what it has found, as words where the pixel is;
@@ -222,6 +225,8 @@ pub fn reference(
     bounces: u32,
     salt: u32 = 0,
     light: u32 = WHOLE,
+    aperture: f32 = 0.0,
+    focus_dist: f32 = 1.0,
 ) -> Reference {
     if looks % 2 != 0 || looks == 0 {
         panic("engine::reference: a half's looks must be an even number, over 0")
@@ -232,6 +237,8 @@ pub fn reference(
         bounces,
         salt,
         light,
+        aperture,
+        focus_dist,
         said: buffer(1),
         state: buffer(1),
         found: buffer(1),
@@ -474,6 +481,8 @@ impl Reference {
                         rays: self.rays,
                         bounces: self.bounces,
                         light: self.light,
+                        aperture: self.aperture,
+                        focus_dist: self.focus_dist,
                         first: self.run,
                         width: width,
                         undone: self.undone0.items(),
@@ -498,6 +507,8 @@ impl Reference {
                         rays: self.rays,
                         bounces: self.bounces,
                         light: self.light,
+                        aperture: self.aperture,
+                        focus_dist: self.focus_dist,
                         first: self.run,
                         width: width,
                         undone: self.undone0.items(),
@@ -523,6 +534,8 @@ impl Reference {
                         rays: self.rays,
                         bounces: self.bounces,
                         light: self.light,
+                        aperture: self.aperture,
+                        focus_dist: self.focus_dist,
                         first: self.run,
                         width: width,
                         undone: self.undone1.items(),
@@ -547,6 +560,8 @@ impl Reference {
                         rays: self.rays,
                         bounces: self.bounces,
                         light: self.light,
+                        aperture: self.aperture,
+                        focus_dist: self.focus_dist,
                         first: self.run,
                         width: width,
                         undone: self.undone1.items(),
@@ -589,8 +604,8 @@ impl Reference {
     /// `RUN_SHARE` of the GPU's step, whole groups of 64, `CHUNK_LEAST` to a run's.
     fn chunk_of<M: Field<Substance>, S: Sky, L: Look>(mut self, m: Matter<M>, sky: S, look: L, middle: View, em: Emitters, width: u32) -> u32 {
         if self.chunk == 0 {
-            let wm = kernel_work(paced.bind(m: m, sky: sky, look: look, view: middle, emitters: em, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found, still: mut self.undone1))
-            let ws = kernel_work(paced_shaded.bind(m: m, sky: sky, view: middle, emitters: em, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found))
+            let wm = kernel_work(paced.bind(m: m, sky: sky, look: look, view: middle, emitters: em, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, aperture: self.aperture, focus_dist: self.focus_dist, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found, still: mut self.undone1))
+            let ws = kernel_work(paced_shaded.bind(m: m, sky: sky, view: middle, emitters: em, salt: self.salt, looks: self.looks, rays: self.rays, bounces: self.bounces, light: self.light, aperture: self.aperture, focus_dist: self.focus_dist, first: 0, width: width, undone: self.undone0.items(), count: self.undone0.count(), k: 0, chunk: CHUNK_LEAST, state: mut self.state, found: mut self.found))
             let w = max(wm, ws)
             let n = u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / (f32(w) + 200.0))
             self.chunk = clamp(n / 64 * 64, CHUNK_LEAST, REGION)

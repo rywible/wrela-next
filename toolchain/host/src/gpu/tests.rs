@@ -237,6 +237,7 @@ fn a_small_pass_after_cpu_work_is_judged_by_its_own_time() {
         [HEAVY_SIDE, HEAVY_SIDE, 1],
         TextureFormat::Rgba16Float,
         false,
+        false,
         TextureKind::D2,
         1,
     );
@@ -319,6 +320,7 @@ fn how_much_a_pass_slows_after_idle() {
         [HEAVY_SIDE, HEAVY_SIDE, 1],
         TextureFormat::Rgba16Float,
         false,
+        false,
         TextureKind::D2,
         1,
     );
@@ -382,6 +384,7 @@ fn a_pass_after_cpu_work_runs_at_its_warm_time_when_kept_clocked() {
         2,
         [HEAVY_SIDE, HEAVY_SIDE, 1],
         TextureFormat::Rgba16Float,
+        false,
         false,
         TextureKind::D2,
         1,
@@ -676,7 +679,7 @@ fn a_pass_of_many_heavy_draws_is_cut_into_jobs_under_the_line() {
     let mut gpu = Gpu::new(&manifest, &shaders, Timing::Off, false).unwrap();
     assert!(gpu.device.has_clock(), "this GPU doesn't time its submissions");
     let side = HEAVY_SIDE;
-    gpu.create_texture(2, [side, side, 1], TextureFormat::Rgba16Float, false, TextureKind::D2, 1);
+    gpu.create_texture(2, [side, side, 1], TextureFormat::Rgba16Float, false, false, TextureKind::D2, 1);
     // Each draw about half a millisecond on this GPU: as many triangles over the target as
     // that takes, from the time of one (warmed, under a label of its own).
     for _ in 0..3 {
@@ -1008,7 +1011,7 @@ fn a_timed_ask_times_only_work_recorded_after_it_in_the_same_call() {
 fn an_indexed_draw_past_the_last_instance_fails_its_command() {
     use crate::program::Executor;
     let mut gpu = Gpu::new(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
-    gpu.create_texture(2, [4, 4, 1], TextureFormat::Rgba8, false, TextureKind::D2, 1);
+    gpu.create_texture(2, [4, 4, 1], TextureFormat::Rgba8, false, false, TextureKind::D2, 1);
     gpu.execute(&Command::BeginPass(Pass::one(2, false, [0.0; 4]))).unwrap();
     let draw = |instances: u32, first_instance: u32, index_count: u32, first_index: u32| {
         Command::DrawIndexed {
@@ -1095,7 +1098,7 @@ fn texture_uploads_preserve_rows_rectangles_and_order() {
         TextureFormat::R32Uint,
     ] {
         let texel = format.bytes_per_texel() as usize;
-        gpu.create_texture(1, [5, 4, 1], format, false, TextureKind::D2, 1);
+        gpu.create_texture(1, [5, 4, 1], format, false, false, TextureKind::D2, 1);
         let original: Vec<u8> = (0..5 * 4 * texel).map(|i| (i % 251) as u8).collect();
         gpu.write_buffer(2, 0, &[1, 2, 3, 4]).unwrap();
         gpu.write_texture(1, 0, 0, [0, 0], [5, 4], &original).unwrap();
@@ -1127,7 +1130,7 @@ fn texture_uploads_preserve_rows_rectangles_and_order() {
     // Padding makes a narrow upload larger than the ring's starting capacity. Growing
     // it must first submit the buffer write already staged there.
     let height = stream::UPLOAD_START / wrela_gpu::COPY_BYTES_PER_ROW_ALIGNMENT + 1;
-    gpu.create_texture(1, [1, height, 1], TextureFormat::Rgba8, false, TextureKind::D2, 1);
+    gpu.create_texture(1, [1, height, 1], TextureFormat::Rgba8, false, false, TextureKind::D2, 1);
     let original: Vec<u8> = (0..height * 4).map(|i| (i % 251) as u8).collect();
     gpu.write_buffer(2, 0, &[9, 10, 11, 12]).unwrap();
     gpu.write_texture(1, 0, 0, [0, 0], [1, height], &original).unwrap();

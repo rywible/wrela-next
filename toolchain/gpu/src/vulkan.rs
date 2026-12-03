@@ -913,19 +913,30 @@ impl Device {
         let levels = desc.levels.max(1);
         let format = vk_format(desc.format);
         let depth = desc.format == TextureFormat::Depth32Float;
-        let mut usage = vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST;
-        if desc.usage.storage {
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
-        if desc.usage.render {
-            usage |= if depth {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-            } else {
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-            };
-        }
+        let transient = desc.usage.transient;
+        let usage = if transient {
+            vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
+                | if depth {
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                }
+        } else {
+            let mut u = vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST;
+            if desc.usage.storage {
+                u |= vk::ImageUsageFlags::STORAGE;
+            }
+            if desc.usage.render {
+                u |= if depth {
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                } else {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                };
+            }
+            u
+        };
         let (ty, extent, array) = match desc.dimension {
             TextureDimension::D3 => (
                 vk::ImageType::TYPE_3D,
@@ -967,12 +978,29 @@ impl Device {
                 )
                 .expect("Vulkan made no image");
             let req = d.get_image_memory_requirements(image);
-            let ty = self
-                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            let ty = if transient {
+                self.memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::LAZILY_ALLOCATED
+                        | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .or_else(|| {
+                    self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+                })
+                .or_else(|| {
+                    self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
                 .or_else(|| {
                     self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
                 })
-                .expect("no memory type for an image");
+                .expect("no memory type for a transient image")
+            } else {
+                self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .or_else(|| {
+                        self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
+                    })
+                    .expect("no memory type for an image")
+            };
             let memory = self.allocate(req, ty, true);
             d.bind_image_memory(image, memory.memory, memory.offset)
                 .expect("Vulkan bound no memory");
@@ -988,8 +1016,11 @@ impl Device {
                         vk::ImageAspectFlags::COLOR
                     },
                     swapchain: false,
+                    transient,
                     usage,
-                    home: if desc.usage.storage {
+                    home: if transient {
+                        vk::ImageLayout::UNDEFINED
+                    } else if desc.usage.storage {
                         vk::ImageLayout::GENERAL
                     } else if depth {
                         vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -1003,18 +1034,21 @@ impl Device {
             )
         };
         // A compressed format is zeroed by copies, from zeros enough for its first level; every
-        // other image is cleared in bounded submissions of its own (`submit_clears`) before any
-        // staged write or work submission touches it.
-        if desc.format.is_compressed() {
-            let bytes = desc.format.bytes_of(extent.width, extent.height)
-                * u64::from(extent.depth)
-                * u64::from(array);
-            let zeros = vec![0u8; bytes as usize];
-            let (staging, at) = self.staging(&zeros, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT));
-            lock(&self.0.pending)
-                .push(Pending::Clear { dst: raw.clone(), zeros: (staging, at, extent) });
-        } else {
-            lock(&self.0.clears).push((raw.clone(), image_bytes));
+        // other non-transient image is cleared in bounded submissions (`submit_clears`) before any
+        // staged write or work submission touches it. Transient attachments have no TRANSFER_DST
+        // usage and are always cleared on render-pass load.
+        if !transient {
+            if desc.format.is_compressed() {
+                let bytes = desc.format.bytes_of(extent.width, extent.height)
+                    * u64::from(extent.depth)
+                    * u64::from(array);
+                let zeros = vec![0u8; bytes as usize];
+                let (staging, at) = self.staging(&zeros, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT));
+                lock(&self.0.pending)
+                    .push(Pending::Clear { dst: raw.clone(), zeros: (staging, at, extent) });
+            } else {
+                lock(&self.0.clears).push((raw.clone(), image_bytes));
+            }
         }
         Texture {
             raw,
@@ -2196,6 +2230,8 @@ struct RawImage {
     /// A swapchain's image: not ours to free, and drawn whole each frame, so a pass takes it
     /// from `UNDEFINED`.
     swapchain: bool,
+    /// Render-pass-only transient attachment: never sampled or stored outside a render pass.
+    transient: bool,
     /// What it may be used as: a view of it is in the table's arrays it can be in.
     usage: vk::ImageUsageFlags,
 }
@@ -3247,7 +3283,11 @@ impl CommandEncoder {
         to: vk::ImageLayout,
         v: &Arc<RawView>,
     ) {
-        let from = if v.image.swapchain { vk::ImageLayout::UNDEFINED } else { v.image.home };
+        let from = if v.image.swapchain || v.image.transient {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            v.image.home
+        };
         transition(self.d(), self.raw, v.image.image, v.range, from, to);
         targets.push((v.clone(), to));
         self.hold(Held::View(v.clone()));
@@ -3268,10 +3308,15 @@ impl CommandEncoder {
             .colors
             .iter()
             .map(|c| {
+                let store_op = if c.store == StoreOp::DontCare || c.view.raw.image.transient {
+                    vk::AttachmentStoreOp::DONT_CARE
+                } else {
+                    vk::AttachmentStoreOp::STORE
+                };
                 let a = vk::RenderingAttachmentInfo::default()
                     .image_view(c.view.raw.view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .store_op(vk::AttachmentStoreOp::STORE);
+                    .store_op(store_op);
                 match c.load {
                     LoadOp::Load => a.load_op(vk::AttachmentLoadOp::LOAD),
                     LoadOp::Clear(v) => {
@@ -3283,10 +3328,15 @@ impl CommandEncoder {
             })
             .collect();
         let depth = desc.depth.as_ref().map(|d| {
+            let store_op = if d.store == StoreOp::DontCare || d.view.raw.image.transient {
+                vk::AttachmentStoreOp::DONT_CARE
+            } else {
+                vk::AttachmentStoreOp::STORE
+            };
             let a = vk::RenderingAttachmentInfo::default()
                 .image_view(d.view.raw.view)
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
-                .store_op(vk::AttachmentStoreOp::STORE);
+                .store_op(store_op);
             match d.load {
                 LoadOp::Load => a.load_op(vk::AttachmentLoadOp::LOAD),
                 LoadOp::Clear(v) => {
@@ -3574,14 +3624,16 @@ impl Drop for RenderPass<'_> {
         unsafe { self.encoder.d().cmd_end_rendering(self.encoder.raw) };
         self.encoder.end_pass(self.end.take());
         for (v, from) in std::mem::take(&mut self.targets) {
-            transition(
-                self.encoder.d(),
-                self.encoder.raw,
-                v.image.image,
-                v.range,
-                from,
-                v.image.home,
-            );
+            if v.image.home != vk::ImageLayout::UNDEFINED {
+                transition(
+                    self.encoder.d(),
+                    self.encoder.raw,
+                    v.image.image,
+                    v.range,
+                    from,
+                    v.image.home,
+                );
+            }
         }
         self.encoder.barrier_all();
     }
@@ -4064,6 +4116,7 @@ impl Surface {
                     layers: 1,
                     home: vk::ImageLayout::PRESENT_SRC_KHR,
                     swapchain: true,
+                    transient: false,
                     usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 });
                 let range = raw.part(0, 0, 1);

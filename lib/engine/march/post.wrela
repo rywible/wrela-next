@@ -113,14 +113,22 @@ fn bloom_up(
     vec4(cur + up, 1.0)
 }
 
-/// Final display-resolution tone-mapping pass: adds linear optical bloom (when `strength > 0`)
-/// and evaluates `Look::tone` into linear display colour.
+/// Extreme-HDR incandescent threshold for Fraunhofer 6-blade hexagonal aperture diffraction spikes
+/// (only triggers on > 1,500 K molten cores and lightning arcs, zero effect on normal sunlit stone).
+fn starburst_excess(c: vec3) -> vec3 {
+    max(c - vec3(12.0), vec3(0.0))
+}
+
+/// Final display-resolution tone-mapping pass: adds linear optical bloom (when `strength > 0`),
+/// subtle 6-blade hexagonal Fraunhofer diffraction starbursts with spectral dispersion around
+/// extreme HDR incandescent sources, and evaluates `Look::tone` into linear display colour.
 @fragment
 fn post_tone<L: Look>(
     pixel: FragCoord,
     look: L,
     hdr: Texture<Rgba16Float>,
     bloom: Texture<Rgba16Float>,
+    star_src: Texture<Rgba16Float>,
     smp: Sampler,
     inv_size: vec2,
     strength: f32,
@@ -132,6 +140,31 @@ fn post_tone<L: Look>(
         let uv = pixel.position.xy * inv_size
         let b = max(bloom.sample_level(smp, uv, 0.0).xyz, vec3(0.0))
         light += b * strength
+        // 6-blade hexagonal Fraunhofer aperture diffraction (3 axes x 3 radii, wavelength-dispersed
+        // R/G/B spacing proportional to 650/550/450 nm) from extreme HDR incandescent sources only.
+        let aspect = inv_size.y / max(inv_size.x, 1.0e-6)
+        let a0 = vec2(1.0, 0.0)
+        let a1 = vec2(0.5, 0.8660254 * aspect)
+        let a2 = vec2(-0.5, 0.8660254 * aspect)
+        var star = vec3(0.0)
+        for ax in 0..3 {
+            let dir = if ax == 0 { a0 } else if ax == 1 { a1 } else { a2 }
+            for k in 1..4 {
+                let rad = if k == 1 { 0.0085 } else if k == 2 { 0.019 } else { 0.036 }
+                let att = if k == 1 { 0.022 } else if k == 2 { 0.011 } else { 0.0045 }
+                let dr = dir * (rad * 1.08)
+                let dg = dir * rad
+                let db = dir * (rad * 0.90)
+                let sp_r = starburst_excess(star_src.sample_level(smp, uv + dr, 0.0).xyz).x +
+                    starburst_excess(star_src.sample_level(smp, uv - dr, 0.0).xyz).x
+                let sp_g = starburst_excess(star_src.sample_level(smp, uv + dg, 0.0).xyz).y +
+                    starburst_excess(star_src.sample_level(smp, uv - dg, 0.0).xyz).y
+                let sp_b = starburst_excess(star_src.sample_level(smp, uv + db, 0.0).xyz).z +
+                    starburst_excess(star_src.sample_level(smp, uv - db, 0.0).xyz).z
+                star += vec3(sp_r, sp_g, sp_b) * att
+            }
+        }
+        light += star * strength
     }
     vec4(look.tone(Seen { light }), 1.0)
 }
@@ -277,7 +310,7 @@ impl Post {
         let inv = vec2(1.0 / f32(dst.width()), 1.0 / f32(dst.height()))
         let strength = if active { b.strength } else { 0.0 }
         let pass = begin_pass(mut dst, keep: false)
-        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength), vertices: 3)
+        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, star_src: self.d1, smp: self.smp, inv_size: inv, strength: strength), vertices: 3)
         pass.end()
     }
 
@@ -299,7 +332,7 @@ impl Post {
         let inv = vec2(1.0 / f32(w), 1.0 / f32(h))
         let strength = if active { b.strength } else { 0.0 }
         let pass = begin_pass(mut self.out, keep: false)
-        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength), vertices: 3)
+        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, star_src: self.d1, smp: self.smp, inv_size: inv, strength: strength), vertices: 3)
         pass.end()
     }
 

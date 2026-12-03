@@ -97,6 +97,21 @@ const NUMBERS: &[(&str, u32, &str)] = &[
         crate::stream::WRITABLE,
         "A texture's format code with this bit set: kernels write its texels.",
     ),
+    (
+        "TEXTURE_TRANSIENT",
+        crate::stream::TRANSIENT,
+        "A texture's format code with this bit set: render-pass-only transient attachment.",
+    ),
+    (
+        "PASS_DEPTH_DONT_CARE",
+        crate::stream::PASS_DEPTH_DONT_CARE,
+        "BeginPass flags bit: discard depth attachment at pass end.",
+    ),
+    (
+        "PASS_COLOR_DONT_CARE_SHIFT",
+        crate::stream::PASS_COLOR_DONT_CARE_SHIFT,
+        "BeginPass flags shift: bit `shift + k` discards colour target `k` at pass end.",
+    ),
     ("KIND_2D", crate::stream::TextureKind::D2 as u32, "A 2D texture's kind."),
     ("KIND_3D", crate::stream::TextureKind::D3 as u32, "A 3D texture's kind."),
     ("KIND_ARRAY", crate::stream::TextureKind::Array as u32, "A 2D array's kind."),

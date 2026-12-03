@@ -6,10 +6,232 @@
 // (a field each, placed apart: their kinds are the engine's to find); `Joined<M, N>` is `N` parts,
 // each placed by its own bone's pose, joined smoothly as flesh is.
 
-use matter::substance::Substance
+use matter::substance::{Substance, lambert}
 use std::collections::Vec
-use std::field::{Bound, Field, Held, HeldAll, Physical, Placement, Rotate, SmoothUnionAll, Surface, Translate, Union, UnionAll, held, held_all}
+use std::derive::{Box3, Interval}
+use std::field::{
+    Bound, Field, FieldFacts, Held, HeldAll, Live, MapBox, Material, PartName, Physical,
+    Placement, Pruned, Rotate, SlopeBox, SmoothUnionAll, Surface, Translate, Union, UnionAll, held,
+    held_all, smin_and_weight, sphere,
+}
 use std::hash::{StateHash, state_hash}
+use std::quat::Quat
+
+/// Strain-driven organic fold relief and stretched-skin subsurface boost along a `Joined` body
+/// seam: returns `(fold_bump_m, subsurface_boost)` from the primary part distance `d_own`, nearest
+/// partner distance `d_partner`, and smooth-min blend radius `k`. Smoothly C^1-zero outside the
+/// blend zone (`|d_own - d_partner| >= k`).
+pub fn joint_strain(d_own: f32, d_partner: f32, k: f32) -> (f32, f32) {
+    if k <= 1.0e-5 {
+        return (0.0, 0.0)
+    }
+    let s = (d_own - d_partner) / k
+    let overlap = clamp(1.0 - abs(s), 0.0, 1.0)
+    let u = overlap * overlap * (3.0 - 2.0 * overlap)
+    let fold_bump = 0.0012 * u * cos(3.0 * 3.14159265 * s)
+    let sub_boost = 0.14 * u
+    (fold_bump, sub_boost)
+}
+
+/// A `SmoothUnionAll` body whose surface channels carry the exact same `joint_strain` compression
+/// fold relief and stretched-skin subsurface boost evaluated in `resolve_joined_fs` on the store
+/// path, preserving zero-error parity between live store rendering and field truth/reference.
+pub struct StrainedJoined<M, const N: u32>: Copy + GpuData + StateHash {
+    pub inner: SmoothUnionAll<M, N>,
+}
+
+impl<M: Surface, const N: u32> Surface for StrainedJoined<M, N> {
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound()
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+}
+
+impl<M: Field<Substance>, const N: u32> Field<Substance> for StrainedJoined<M, N> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> Substance {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> Substance {
+        let d0 = self.inner.parts[0].distance(p)
+        var c = self.inner.parts[0].channels_filtered(p, width)
+        var d = d0
+        var d_min = d0
+        var d_sec = 1.0e30
+        for i in 1..N {
+            let di = self.inner.parts[i].distance(p)
+            if di < d_min {
+                d_sec = d_min
+                d_min = di
+            } else if di < d_sec {
+                d_sec = di
+            }
+            let (dn, w) = smin_and_weight(d, di, self.inner.k)
+            if w > 1.0e-4 {
+                let ci = self.inner.parts[i].channels_filtered(p, width)
+                c = if w >= 1.0 - 1.0e-4 { take ci } else { c.blend(ci, w) }
+            }
+            d = dn
+        }
+        let (fold_bump, sub_boost) = joint_strain(d_min, d_sec, self.inner.k)
+        Substance {
+            bump: c.bump + fold_bump,
+            subsurface: clamp(c.subsurface + sub_boost, 0.0, 1.0),
+            ..c
+        }
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, Substance) {
+        let (d0, c0) = self.inner.parts[0].distance_and_channels(p)
+        var d = d0
+        var c = take c0
+        var d_min = d0
+        var d_sec = 1.0e30
+        for i in 1..N {
+            let (di, ci) = self.inner.parts[i].distance_and_channels(p)
+            if di < d_min {
+                d_sec = d_min
+                d_min = di
+            } else if di < d_sec {
+                d_sec = di
+            }
+            let (dn, w) = smin_and_weight(d, di, self.inner.k)
+            c = c.blend(ci, w)
+            d = dn
+        }
+        let (fold_bump, sub_boost) = joint_strain(d_min, d_sec, self.inner.k)
+        (
+            d,
+            Substance {
+                bump: c.bump + fold_bump,
+                subsurface: clamp(c.subsurface + sub_boost, 0.0, 1.0),
+                ..c
+            },
+        )
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        let f = self.inner.field_facts()
+        let active = self.inner.k > 1.0e-5 && N > 1
+        FieldFacts::asserted(
+            lip: f.lip,
+            may_transmit: f.may_transmit,
+            may_emit: f.may_emit,
+            may_coat: f.may_coat,
+            may_subsurface: f.may_subsurface || active,
+            may_micro: f.may_micro,
+            channels_proven: f.channels_proven,
+            may_bump: f.may_bump || active,
+            distance_work: f.distance_work,
+            channels_work: f.channels_work,
+            may_metal: f.may_metal,
+            may_ior_vary: f.may_ior_vary,
+        )
+    }
+}
+
+impl<M: Physical, const N: u32> Physical for StrainedJoined<M, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
 
 /// A statically composed world that can also be folded into one uniform `Field<Substance>` for
 /// the brute-force path-traced reference and hole audit.
@@ -147,15 +369,15 @@ impl<M: Field<Substance> + StateHash + Physical, const N: u32> Joined<M, N> {
 }
 
 impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for Joined<M, N> {
-    type Field = SmoothUnionAll<Translate<Rotate<M>>, N>
+    type Field = StrainedJoined<Translate<Rotate<M>>, N>
 
-    /// The parts placed and joined.
-    fn field(self) -> SmoothUnionAll<Translate<Rotate<M>>, N> {
+    /// The parts placed and joined with strain-driven seam folds and subsurface stretch.
+    fn field(self) -> StrainedJoined<Translate<Rotate<M>>, N> {
         var parts = [self.thing(0); N]
         for i in 0..N {
             parts[i] = self.thing(i)
         }
-        SmoothUnionAll { parts, k: self.k }
+        StrainedJoined { inner: SmoothUnionAll { parts, k: self.k } }
     }
 
     fn count(self) -> u32 {
@@ -202,10 +424,10 @@ impl<M: Field<Substance> + StateHash + Physical, const N: u32, const B: u32> Joi
 }
 
 impl<M: Field<Substance> + StateHash + Physical, const N: u32, const B: u32> World for JoinedMany<M, N, B> {
-    type Field = UnionAll<SmoothUnionAll<Translate<Rotate<M>>, N>, B>
+    type Field = UnionAll<StrainedJoined<Translate<Rotate<M>>, N>, B>
 
     /// The bodies, each its parts joined (a reference's field: it holds the parts `N B` times).
-    fn field(self) -> UnionAll<SmoothUnionAll<Translate<Rotate<M>>, N>, B> {
+    fn field(self) -> UnionAll<StrainedJoined<Translate<Rotate<M>>, N>, B> {
         var all = [self.one_of(0).field(); B]
         for b in 0..B {
             all[b] = self.one_of(b).field()
@@ -339,4 +561,28 @@ impl<A: World, B: World> World for And<A, B> {
         self.a.each(first, mut to)
         self.b.each(first + self.a.count(), mut to)
     }
+}
+
+@test
+fn joint_strain_fold_matches_between_helper_and_joined_field() {
+    let limb = sphere(0.12).with(lambert(vec3(0.5, 0.3, 0.25)))
+    let t0 = limb.rotate(Quat::identity()).translate(vec3(-0.09, 0.0, 0.0))
+    let t1 = limb.rotate(Quat::identity()).translate(vec3(0.09, 0.0, 0.0))
+    let k = 0.08
+    let f = StrainedJoined { inner: SmoothUnionAll { parts: [t0, t1], k } }
+
+    // Exact seam centre: d_own == d_partner => max overlap, fold_bump == +0.0012, sub_boost == +0.14.
+    let q_mid = vec3(0.0, 0.10, 0.0)
+    let d0 = t0.distance(q_mid)
+    let d1 = t1.distance(q_mid)
+    let (eb, es) = joint_strain(min(d0, d1), max(d0, d1), k)
+    let s_mid = f.channels(q_mid)
+    assert(abs(s_mid.bump - eb) < 1.0e-6, f"mid bump {s_mid.bump} != {eb}")
+    assert(abs(s_mid.subsurface - es) < 1.0e-6, f"mid sss {s_mid.subsurface} != {es}")
+    assert(eb > 0.001 && es > 0.13, f"expected active seam fold ({eb}, {es})")
+
+    // Outside blend radius: strictly zero fold and zero subsurface boost.
+    let q_far = vec3(-0.21, 0.0, 0.0)
+    let s_far = f.channels(q_far)
+    assert(abs(s_far.bump) < 1.0e-6 && abs(s_far.subsurface) < 1.0e-6, f"far strain leaked: ({s_far.bump}, {s_far.subsurface})")
 }

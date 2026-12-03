@@ -14,7 +14,7 @@ use matter::thermal::glow
 use picture::eye::View
 use picture::look::{Look, Seen}
 use picture::screen::luma
-use reference::reference::{THICK, dice, jitter}
+use reference::reference::{THICK, dice, halton, jitter}
 use reference::traced::{
     Emitters, FACING_H, FAR, HALVINGS, LEAST, LEAST_DOUBLES, LEAST_FAR, LEAVE, MOST_BOUNCES,
     MOST_RAYS, MOST_STEPS, SIMPLE, WHOLE, cosine_way, die, emitter_pdf, no_emitters,
@@ -182,12 +182,50 @@ pub struct PacedAt: Copy + GpuData {
     pub rays: u32,
     pub bounces: u32,
     pub light: u32,
-    pub spare: u32,
+    pub aperture: f32,
+    pub focus_dist: f32,
+}
+
+/// Shirley & Chiu (1997) low-distortion concentric mapping from `[0, 1]^2` onto the unit disk,
+/// used for physical thin-lens aperture sampling in progressive path-traced replays.
+pub fn concentric_disk(u1: f32, u2: f32) -> vec2 {
+    let sx = 2.0 * u1 - 1.0
+    let sy = 2.0 * u2 - 1.0
+    if sx == 0.0 && sy == 0.0 {
+        return vec2(0.0)
+    }
+    var r: f32 = 0.0
+    var theta: f32 = 0.0
+    if abs(sx) > abs(sy) {
+        r = sx
+        theta = (3.14159265 / 4.0) * (sy / sx)
+    } else {
+        r = sy
+        theta = (3.14159265 / 2.0) - (3.14159265 / 4.0) * (sx / sy)
+    }
+    vec2(r * cos(theta), r * sin(theta))
 }
 
 /// The way look `index` (counted over both halves, the halves by turns) of pixel (`x`, `y`) looks.
 fn look_way(view: View, at: PacedAt, index: u32) -> vec3 {
     view.moved(jitter(index % 2, index / 2)).ray(vec2(f32(at.x) + 0.5, f32(at.y) + 0.5))
+}
+
+/// Primary ray `(origin, dir)` for look `index`: exact pinhole when `at.aperture <= 0.0`, or a
+/// physical thin-lens ray focused at `at.focus_dist` along `view.forward` via `concentric_disk`.
+fn look_ray(view: View, at: PacedAt, index: u32) -> (vec3, vec3) {
+    let d_pin = look_way(view, at, index)
+    if at.aperture <= 0.0 {
+        return (view.at, d_pin)
+    }
+    let shift = if index % 2 == 0 { 0.0 } else { 0.5 }
+    let u1 = fract(halton(index / 2 + 1, 5) + shift)
+    let u2 = fract(halton(index / 2 + 1, 7) + shift)
+    let disk = concentric_disk(u1, u2) * at.aperture
+    let orig = view.at + view.right * disk.x + view.up * disk.y
+    let t_focus = max(at.focus_dist, 0.05) / max(dot(d_pin, view.forward), 1.0e-4)
+    let p_focus = view.at + d_pin * t_focus
+    (orig, normalize(p_focus - orig))
 }
 
 /// A look's colour (`c`) added to its half's sums: met, and where it met, `t` along its ray.
@@ -419,10 +457,10 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
         if s.st.y >= 2 * at.looks {
             s.st.x = DONE
         } else {
-            let d = look_way(view, at, s.st.y)
-            let span = m.span(view.at, d)
+            let (orig, d) = look_ray(view, at, s.st.y)
+            let span = m.span(orig, d)
             if span.y > max(span.x, 0.0) {
-                s.march = march_begun(view.at, d, max(span.x, 0.0), min(span.y, FAR))
+                s.march = march_begun(orig, d, max(span.x, 0.0), min(span.y, FAR))
                 s.st.x = LOOK_MARCH
             } else {
                 summed(mut sd, s.st.y, seen(sky, d), false, 0.0)
@@ -440,7 +478,7 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
             s.st.y += 1
             s.st.x = LOOK
         } else {
-            let p = view.at + d * t
+            let p = s.march.o.xyz + d * t
             s.e.w = t
             s.march = facing_begun(p, -d, FACE_LOOK)
             s.st.x = FACING
@@ -614,7 +652,7 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
     } else if stage == TRANS_INIT {
         let p = s.p.xyz
         let n = s.n.xyz
-        let to = -look_way(view, at, s.st.y)
+        let to = -look_ray(view, at, s.st.y).1
         let ior = max(sub.ior, 1.001)
         let f_in = sub.fresnel(vec3(ior_to_f0(ior)), max(dot(n, to), 0.0))
         let f_avg = (f_in.x + f_in.y + f_in.z) * (1.0 / 3.0)
@@ -673,7 +711,7 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
             let k = 2 + 64 * r
             let p = s.p.xyz
             let n = s.n.xyz
-            let to = -look_way(view, at, index)
+            let to = -look_ray(view, at, index).1
             let way = cosine_way(n, die(a, k), die(a, k + 1))
             let carried = sub.scatters(n, way, to) * (PI / f32(at.rays))
             let p_bsdf = max(dot(n, way), 0.0) / PI
@@ -935,6 +973,8 @@ pub fn paced_shaded<M: Field<Substance>, S: Sky>(
     rays: u32,
     bounces: u32,
     light: u32,
+    aperture: f32,
+    focus_dist: f32,
     first: u32,
     width: u32,
     undone: [u32],
@@ -955,7 +995,7 @@ pub fn paced_shaded<M: Field<Substance>, S: Sky>(
         return
     }
     let px = first + p
-    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, spare: 0 }
+    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, aperture, focus_dist }
     let s = paced_read(state, p)
     var sd = said_read(found, p)
     let next = paced_sub_step(m, sky, view, pa, s, mut sd, emitters)
@@ -980,6 +1020,8 @@ pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     rays: u32,
     bounces: u32,
     light: u32,
+    aperture: f32,
+    focus_dist: f32,
     first: u32,
     width: u32,
     undone: [u32],
@@ -997,7 +1039,7 @@ pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     }
     let p = undone[i]
     let px = first + p
-    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, spare: 0 }
+    let pa = PacedAt { x: px % width, y: px / width, salt, looks, rays, bounces, light, aperture, focus_dist }
     var s = paced_read(state, p)
     var sd = said_read(found, p)
     // (A while loop: a counted loop that may leave early is written out whole, a step in each.)
@@ -1011,4 +1053,24 @@ pub fn paced<M: Field<Substance>, S: Sky, L: Look>(
     if s.st.x != DONE {
         let _ = still.push(p)
     }
+}
+
+@test
+fn shirley_chiu_concentric_disk_covers_unit_disk_uniformly() {
+    let c = concentric_disk(0.5, 0.5)
+    assert(length(c) < 1.0e-6, f"center {c}")
+    var r2_sum = 0.0
+    var n: u32 = 0
+    for iy in 0..16 {
+        for ix in 0..16 {
+            let d = concentric_disk((f32(ix) + 0.5) / 16.0, (f32(iy) + 0.5) / 16.0)
+            let r2 = dot(d, d)
+            assert(r2 <= 1.0001, f"outside unit disk: {d} (r2={r2})")
+            r2_sum += r2
+            n += 1
+        }
+    }
+    // For uniform density on the unit disk, E[r^2] = 0.5.
+    let mean_r2 = r2_sum / f32(n)
+    assert(abs(mean_r2 - 0.5) < 0.02, f"non-uniform disk E[r^2]={mean_r2}")
 }

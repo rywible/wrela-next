@@ -18,7 +18,7 @@ use judge::flicker::{Flicker, flicker}
 use judge::light::{LightJudge, light_judge}
 use picture::picture::{Picture, picture}
 use reference::reference::{Reference, Truth, reference, truth}
-use reference::traced::SIMPLE
+use reference::traced::{SIMPLE, WHOLE}
 use march::baked::{Beside, Judge, judge}
 use march::grains::{Grains, grains}
 use march::march::{MarchSight, march_sight}
@@ -530,6 +530,52 @@ impl Sight {
             }
         }
         self.light_judge.said(if light == SIMPLE { "the sun and the open sky" } else { "all the light" })
+        true
+    }
+
+    /// Deterministic path-traced freeze-frame / slow-motion replay refinement on a live `draw_beside`
+    /// frame: renders the real-time picture immediately while accumulating unbiased path-traced
+    /// radiance with optional physical thin-lens DoF (`aperture > 0`, `focus_dist`) through the
+    /// exact `still` + `moving` field truth (`paced`). Prints `"replay: done"` once converged.
+    pub fn replay_refine_beside<W: World + Copy, M: World + Copy, S: Sky, L: Look>(
+        mut self,
+        still: W,
+        moving: M,
+        sky: S,
+        look: L,
+        eye: Eye,
+        width: u32,
+        height: u32,
+        looks: u32,
+        rays: u32,
+        bounces: u32,
+        aperture: f32,
+        focus_dist: f32,
+    ) -> bool {
+        if !self.light_made {
+            self.reference = reference(
+                looks: looks,
+                rays: rays,
+                bounces: bounces,
+                light: WHOLE,
+                aperture: aperture,
+                focus_dist: focus_dist,
+            )
+            self.light_made = true
+        }
+        if self.drawn == 0 {
+            if !self.draw_beside(still, moving, NoMedium {}, NoSwarm {}, sky, look, eye, width, height) {
+                return false
+            }
+        }
+        if !self.light_done {
+            self.reference.work(And { a: still, b: moving }, sky, look, eye, width, height)
+            if self.reference.done() {
+                self.reference.picture(0, look, mut self.ref_whole, mut self.ref_scratch)
+                self.light_done = true
+                print("replay: done")
+            }
+        }
         true
     }
 

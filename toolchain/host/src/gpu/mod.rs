@@ -695,6 +695,7 @@ enum Made {
         size: [u32; 3],
         format: TextureFormat,
         writable: bool,
+        transient: bool,
         kind: TextureKind,
         levels: u32,
     },
@@ -2692,21 +2693,35 @@ impl Gpu {
         size: [u32; 3],
         format: TextureFormat,
         writable: bool,
+        transient: bool,
         kind: TextureKind,
         levels: u32,
     ) {
-        self.made.insert(handle, Made::Texture { size, format, writable, kind, levels });
+        self.made
+            .insert(handle, Made::Texture { size, format, writable, transient, kind, levels });
         let [width, height, depth] = size;
         let three = kind == TextureKind::D3;
         let features = self.device.features();
-        let usage = wrela_gpu::TextureUsage {
-            sampled: true,
-            copy_src: true,
-            render: !three && format.info().renderable.on(|f| features.has(f)),
-            copy_dst: !format.is_depth(),
-            // Only where kernels write it: a storage texture may give up the GPU's compression
-            // of what's drawn into it.
-            storage: writable,
+        let usage = if transient {
+            wrela_gpu::TextureUsage {
+                sampled: false,
+                copy_src: false,
+                render: true,
+                copy_dst: false,
+                storage: false,
+                transient: true,
+            }
+        } else {
+            wrela_gpu::TextureUsage {
+                sampled: true,
+                copy_src: true,
+                render: !three && format.info().renderable.on(|f| features.has(f)),
+                copy_dst: !format.is_depth(),
+                // Only where kernels write it: a storage texture may give up the GPU's compression
+                // of what's drawn into it.
+                storage: writable,
+                transient: false,
+            }
         };
         let texture = self.device.create_texture(&wrela_gpu::TextureDesc {
             label: &format!("texture {handle}"),
@@ -3296,7 +3311,7 @@ impl Gpu {
             if self.queued.passes_ms + ms > LIGHT_JOB * self.line_ms {
                 self.submit(false)?;
             }
-            self.record_piece(op, &pass, &formats, &name, open.draws, true, false)?;
+            self.record_piece(op, &pass, &formats, &name, open.draws, true, true, false)?;
             self.queued.passes_ms += ms;
             if light.is_some() {
                 self.job_light.push(Piece { label: name, draws: 0..draws, of: draws });
@@ -3334,7 +3349,7 @@ impl Gpu {
         }
         let last = parts.len() - 1;
         for (k, (items, range)) in parts.into_iter().zip(ranges).enumerate() {
-            self.record_piece(op, &pass, &formats, &name, items, k == 0, true)?;
+            self.record_piece(op, &pass, &formats, &name, items, k == 0, k == last, true)?;
             self.job_piece = Some(Piece { label: name.clone(), draws: range, of: draws });
             self.submit(on_screen && k == last)?;
             if k != last {
@@ -3356,6 +3371,7 @@ impl Gpu {
         label: &str,
         items: Vec<PassItem>,
         first: bool,
+        last: bool,
         alone: bool,
     ) -> Result<()> {
         for item in &items {
@@ -3414,13 +3430,19 @@ impl Gpu {
             .colors()
             .iter()
             .zip(&color_views)
-            .map(|(c, view)| {
+            .enumerate()
+            .map(|(k, (c, view))| {
                 let load = if c.keep || !first {
                     wrela_gpu::LoadOp::Load
                 } else {
                     wrela_gpu::LoadOp::Clear(c.clear.map(f64::from))
                 };
-                wrela_gpu::ColorAttachment { view, load }
+                let store = if last && ((pass.discard_colors >> k) & 1 != 0) {
+                    wrela_gpu::StoreOp::DontCare
+                } else {
+                    wrela_gpu::StoreOp::Store
+                };
+                wrela_gpu::ColorAttachment { view, load, store }
             })
             .collect();
         let depth_attachment = depth_view.as_ref().map(|view| {
@@ -3429,7 +3451,12 @@ impl Gpu {
             } else {
                 wrela_gpu::LoadOp::Clear(pass.clear_depth)
             };
-            wrela_gpu::DepthAttachment { view, load }
+            let store = if last && pass.discard_depth {
+                wrela_gpu::StoreOp::DontCare
+            } else {
+                wrela_gpu::StoreOp::Store
+            };
+            wrela_gpu::DepthAttachment { view, load, store }
         });
         // Counted here, and added once the pass, which borrows the executor, has ended.
         let mut counters = Counters::default();
@@ -3959,8 +3986,8 @@ impl Gpu {
         for (h, m) in made {
             match m {
                 Made::Buffer { size } => fresh.create_buffer(h, size),
-                Made::Texture { size, format, writable, kind, levels } => {
-                    fresh.create_texture(h, size, format, writable, kind, levels)
+                Made::Texture { size, format, writable, transient, kind, levels } => {
+                    fresh.create_texture(h, size, format, writable, transient, kind, levels)
                 }
                 Made::Sampler { linear, repeat, compare, mip_linear, anisotropy } => {
                     fresh.create_sampler(h, linear, repeat, compare, mip_linear, anisotropy)
@@ -4072,6 +4099,7 @@ impl Executor for Gpu {
                 height,
                 format,
                 writable,
+                transient,
                 kind,
                 layers,
                 levels,
@@ -4080,6 +4108,7 @@ impl Executor for Gpu {
                 [*width, *height, *layers],
                 *format,
                 *writable,
+                *transient,
                 *kind,
                 *levels,
             ),

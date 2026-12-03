@@ -15,8 +15,8 @@ use std::abi::{
     FORMAT_BC4_R_UNORM, FORMAT_BC4_R_UNORM_BYTES, FORMAT_BC5_RG_UNORM, FORMAT_BC5_RG_UNORM_BYTES,
     FORMAT_BC7_RGBA_UNORM, FORMAT_BC7_RGBA_UNORM_BYTES, FORMAT_ETC2_RGB8UNORM,
     FORMAT_ETC2_RGB8UNORM_BYTES, FORMAT_ASTC_4X4_UNORM, FORMAT_ASTC_4X4_UNORM_BYTES, KIND_2D,
-    KIND_3D, KIND_ARRAY, KIND_CUBE, MAX_LAYERS, MAX_TEXTURE_3D, TEXTURE_WRITABLE,
-    FORMAT_DEPTH32FLOAT_BYTES,
+    KIND_3D, KIND_ARRAY, KIND_CUBE, MAX_LAYERS, MAX_TEXTURE_3D, PASS_COLOR_DONT_CARE_SHIFT,
+    PASS_DEPTH_DONT_CARE, TEXTURE_TRANSIENT, TEXTURE_WRITABLE, FORMAT_DEPTH32FLOAT_BYTES,
 }
 use std::io::{IoError, Pending, next_request}
 use std::mem::{Drop, gpu_count, own_gpu_count, set_gpu_count, size_of}
@@ -1350,6 +1350,19 @@ fn layered_of<F: Format>(
     TextureArray { handle, width, height, layers, levels }
 }
 
+/// What a render pass does with an attachment when the pass ends.
+pub enum StoreOp: Copy {
+    Store,
+    DontCare,
+}
+
+/// A new transient render-pass-only colour texture: never sampled, copied, or preserved outside a
+/// render pass (`MTLStorageMode::Memoryless` on Metal, `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`
+/// with lazily-allocated fallback on Vulkan).
+pub fn transient_texture<F: Target>(width: u32, height: u32) -> Texture<F> {
+    texture_of(width, height, levels: 1, flags: TEXTURE_TRANSIENT)
+}
+
 /// A new depth texture, zeroed.
 pub fn depth_texture(width: u32, height: u32) -> DepthTexture {
     check_texture_size(width, height, 1)
@@ -1357,6 +1370,24 @@ pub fn depth_texture(width: u32, height: u32) -> DepthTexture {
         width,
         height,
         format: FORMAT_DEPTH32FLOAT,
+        kind: KIND_2D,
+        layers: 1,
+        levels: 1,
+        bytes: FORMAT_DEPTH32FLOAT_BYTES,
+        block: 1,
+    )
+    DepthTexture { handle, width, height }
+}
+
+/// A new transient render-pass-only depth texture: never sampled, copied, or preserved outside a
+/// render pass (`MTLStorageMode::Memoryless` on Metal, `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`
+/// with lazily-allocated fallback on Vulkan).
+pub fn transient_depth_texture(width: u32, height: u32) -> DepthTexture {
+    check_texture_size(width, height, 1)
+    let handle = create_texture_of(
+        width,
+        height,
+        format: FORMAT_DEPTH32FLOAT | TEXTURE_TRANSIENT,
         kind: KIND_2D,
         layers: 1,
         levels: 1,
@@ -2686,11 +2717,13 @@ pub fn begin_pass_with_depth<F: Target>(
     keep_depth: bool = false,
     join: bool = false,
     level: u32 = 0,
+    store_depth: StoreOp = StoreOp::Store,
 ) -> DepthPass<F> {
     if level >= target.levels {
         panic("begin_pass_with_depth: the target has no such level")
     }
-    begin1(target.handle, level, 0, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin1(target.handle, level, 0, clear, keep, depth.handle, clear_depth, keep_depth, flags)
     DepthPass { target: mut target, depth: mut depth }
 }
 
@@ -2813,8 +2846,10 @@ pub fn begin_pass2_with_depth<A: Target, B: Target>(
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
     join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
 ) -> DepthPass2<A, B> {
-    begin2(first.handle, second.handle, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin2(first.handle, second.handle, clear, keep, depth.handle, clear_depth, keep_depth, flags)
     DepthPass2 { first: mut first, second: mut second, depth: mut depth }
 }
 
@@ -2841,9 +2876,11 @@ pub fn begin_pass3_with_depth<A: Target, B: Target, C: Target>(
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
     join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
 ) -> DepthPass3<A, B, C> {
     let (a, b, c) = (first.handle, second.handle, third.handle)
-    begin3(a, b, c, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin3(a, b, c, clear, keep, depth.handle, clear_depth, keep_depth, flags)
     DepthPass3 { first: mut first, second: mut second, third: mut third, depth: mut depth }
 }
 
@@ -2872,9 +2909,11 @@ pub fn begin_pass4_with_depth<A: Target, B: Target, C: Target, D: Target>(
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
     join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
 ) -> DepthPass4<A, B, C, D> {
     let (a, b, c, d) = (first.handle, second.handle, third.handle, fourth.handle)
-    begin4(a, b, c, d, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin4(a, b, c, d, clear, keep, depth.handle, clear_depth, keep_depth, flags)
     DepthPass4 {
         first: mut first,
         second: mut second,
@@ -2924,6 +2963,7 @@ pub fn begin_pass5_with_depth<A: Target, B: Target, C: Target, D: Target, E: Tar
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
     join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
 ) -> DepthPass5<A, B, C, D, E> {
     let (t0, t1, t2, t3, t4) = (
         first.handle,
@@ -2932,7 +2972,8 @@ pub fn begin_pass5_with_depth<A: Target, B: Target, C: Target, D: Target, E: Tar
         fourth.handle,
         fifth.handle,
     )
-    begin5(t0, t1, t2, t3, t4, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin5(t0, t1, t2, t3, t4, clear, keep, depth.handle, clear_depth, keep_depth, flags)
     DepthPass5 {
         first: mut first,
         second: mut second,
@@ -3188,11 +3229,11 @@ fn begin1(
     depth: u32 = NO_TARGET,
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
-    join: bool = false,
+    flags: u32 = 0,
 ) {
     begin_pass1_command(
         count: 1,
-        join: u32(join),
+        join: flags,
         t0: t,
         level0: level,
         layer0: layer,
@@ -3218,13 +3259,13 @@ fn begin2(
     depth: u32 = NO_TARGET,
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
-    join: bool = false,
+    flags: u32 = 0,
 ) {
     let k = u32(keep)
     let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
     begin_pass2_command(
         count: 2,
-        join: u32(join),
+        join: flags,
         t0: t0,
         level0: 0,
         layer0: 0,
@@ -3258,13 +3299,13 @@ fn begin3(
     depth: u32 = NO_TARGET,
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
-    join: bool = false,
+    flags: u32 = 0,
 ) {
     let k = u32(keep)
     let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
     begin_pass3_command(
         count: 3,
-        join: u32(join),
+        join: flags,
         t0: t0,
         level0: 0,
         layer0: 0,
@@ -3307,13 +3348,13 @@ fn begin4(
     depth: u32 = NO_TARGET,
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
-    join: bool = false,
+    flags: u32 = 0,
 ) {
     let k = u32(keep)
     let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
     begin_pass4_command(
         count: 4,
-        join: u32(join),
+        join: flags,
         t0: t0,
         level0: 0,
         layer0: 0,
@@ -3365,13 +3406,13 @@ fn begin5(
     depth: u32 = NO_TARGET,
     clear_depth: f32 = 1.0,
     keep_depth: bool = false,
-    join: bool = false,
+    flags: u32 = 0,
 ) {
     let k = u32(keep)
     let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
     begin_pass5_command(
         count: 5,
-        join: u32(join),
+        join: flags,
         t0: t0,
         level0: 0,
         layer0: 0,

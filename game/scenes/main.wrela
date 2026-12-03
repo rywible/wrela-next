@@ -139,6 +139,12 @@ pub const LIGHT_LOOKS: u32 = 8
 pub const LIGHT_RAYS: u32 = 4
 pub const LIGHT_BOUNCES: u32 = 3
 pub const LIGHT: u32 = 0
+/// Deterministic path-traced freeze-frame replay with physical thin-lens DoF (`Sight::replay_refine_beside`).
+pub const REPLAY: bool = false
+pub const REPLAY_LOOKS: u32 = 8
+pub const REPLAY_RAYS: u32 = 4
+pub const REPLAY_BOUNCES: u32 = 3
+pub const REPLAY_APERTURE: f32 = 0.018
 pub const FLICKER_FROM: u32 = 200
 pub const FLICKER_TO: u32 = 320
 /// The frames the tour's eye (SCENE 13, `VIEW` 3) stands at its first place before it walks,
@@ -920,7 +926,7 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // The parry the game is built toward (`world::parry`), on the arena's court, from behind
         // the shoulder of the caster the lightning is thrown at: the bolt strikes, meets the
         // sand, leaves its branch of glass hanging and glowing, and the branch breaks and falls.
-        let parry_t = if LIGHT_JUDGE || LIGHT_FAST {
+        let parry_t = if LIGHT_JUDGE || LIGHT_FAST || REPLAY {
             if VIEW == 2 { 3.65 } else if VIEW == 1 { 1.6 } else { 1.2 }
         } else {
             t
@@ -941,14 +947,18 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             ground: vec3(0.04, 0.06, 0.09),
             intensity: 0.85,
         )
-        let parry_eye = if (LIGHT_JUDGE || LIGHT_FAST) && VIEW == 1 {
+        let parry_eye = if (LIGHT_JUDGE || LIGHT_FAST || REPLAY) && VIEW == 1 {
             Eye { at: vec3(-0.85, 1.32, 0.85), toward: vec3(0.40, 1.50, 0.12), wide: 0.46 }
-        } else if (LIGHT_JUDGE || LIGHT_FAST) && VIEW == 2 {
+        } else if (LIGHT_JUDGE || LIGHT_FAST || REPLAY) && VIEW == 2 {
             Eye { at: vec3(-0.85, 1.18, 0.95), toward: vec3(0.35, 1.36, 0.12), wide: 0.50 }
         } else {
             PARRY_EYE
         }
-        if LIGHT_FAST {
+        if REPLAY {
+            let parry_look = cinema(EXPOSURE * 0.90, bloom_strength: 0.09, bloom_threshold: 1.35)
+            let focus_dist = length(parry_eye.toward - parry_eye.at)
+            drawn = p.sight.replay_refine_beside(still, moving, parry_sky, parry_look, parry_eye, width, height, REPLAY_LOOKS, REPLAY_RAYS, REPLAY_BOUNCES, REPLAY_APERTURE, focus_dist)
+        } else if LIGHT_FAST {
             drawn = p.sight.light_capture_beside(still, moving, parry_sky, photo(EXPOSURE * 0.90), parry_eye, width, height, LIGHT_AT, LIGHT)
         } else if LIGHT_JUDGE {
             drawn = p.sight.light_judged_beside(still, moving, parry_sky, photo(EXPOSURE * 0.90), parry_eye, width, height, LIGHT_AT, LIGHT_LOOKS, LIGHT_RAYS, LIGHT_BOUNCES, LIGHT)
@@ -1460,7 +1470,8 @@ fn paced_check<M: Field<Substance>>(
                 rays: RAYS,
                 bounces,
                 light: light_kind,
-                spare: 0,
+                aperture: 0.0,
+                focus_dist: 1.0,
             }
             let traced = traced_said(m, sky, lk, middle, at)
             var ps = paced_begun()
@@ -1588,7 +1599,8 @@ fn rounds_of<M: Field<Substance>>(m: Matter<M>, eye: Eye, order: u32) -> vec2u {
                     rays: RAYS,
                     bounces: 0,
                     light: WHOLE,
-                    spare: 0,
+                    aperture: 0.0,
+                    focus_dist: 1.0,
                 }
                 var s = ps[i]
                 var sd = sds[i]
@@ -1620,7 +1632,8 @@ fn rounds_of<M: Field<Substance>>(m: Matter<M>, eye: Eye, order: u32) -> vec2u {
             rays: RAYS,
             bounces: 0,
             light: WHOLE,
-            spare: 0,
+            aperture: 0.0,
+            focus_dist: 1.0,
         }
         var s = paced_begun()
         var sd = said_begun()

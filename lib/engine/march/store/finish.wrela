@@ -11,8 +11,8 @@ use picture::eye::View
 use std::field::Field
 use std::gpu::{
     Atomics, ClipPosition, DrawArgs, FragCoord, GlobalId, InstanceIndex, LocalId, R16Float,
-    R32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots, Targets4, Texture, Texture3d,
-    VertexIndex, WorkgroupId,
+    R32Uint, Rg16Float, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots, Targets4, Texture,
+    Texture3d, VertexIndex, WorkgroupId,
 }
 
 /// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
@@ -87,6 +87,8 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     kept: [u32],
     atlas: Texture3d<R16Float>,
     smp: Sampler,
+    strain: Texture<Rg16Float>,
+    has_strain: u32,
 ) -> Targets4<vec4, vec4, vec4, vec4> {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -98,11 +100,12 @@ pub(package) fn finish_fs<M: Field<Substance>>(
         Some(proof) => discard_proven(proof),
         None => {},
     }
+    let st = if has_strain != 0 { strain.load(x, y) } else { vec2(0.0) }
     let d = v.ray(pixel.position.xy)
     let p = v.at + d * at.w
     let fp = v.pixel() * at.w
     // (An instance that moved since the last frame's finishes: its point then is not its point now.)
-    if reuse != 0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % FINISH_FRESH != 0 {
+    if reuse != 0 && st.y <= 0.0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % FINISH_FRESH != 0 {
         let lp = lv.pixel_of(p)
         if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p - lv.at, lv.forward) > 0.0 {
             let lx = u32(lp.x)
@@ -165,8 +168,8 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     Targets4 {
         first: vec4(s.albedo, r_filt),
         second: vec4(s.given_off(), s.metallic),
-        third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
-        fourth: vec4(s.bump, m_tilt.x, m_tilt.y, s.film_nm),
+        third: vec4(s.ior, s.transmission, clamp(s.subsurface + st.y, 0.0, 1.0), s.coat),
+        fourth: vec4(s.bump + st.x, m_tilt.x, m_tilt.y, s.film_nm),
     }
 }
 

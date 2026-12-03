@@ -26,7 +26,7 @@
 use matter::matter::{Matter, SCOPE}
 use matter::substance::Substance
 use std::collections::Vec
-use std::derive::{Box3, Interval}
+use std::derive::{Box3, Interval, lipschitz}
 use std::field::{ALL_LIVE, ANALYTIC_CAPSULE, ANALYTIC_CREASE, ANALYTIC_SPHERE, Field}
 
 /// What a node is, and a cell that is split (`SPLIT`: its own grid of `SUB` cells each way).
@@ -729,7 +729,18 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
         }
         let nd = match node {
             Some(d) => d,
-            None => Node { what: SAMPLES, plane: samples_curv(m, bx, cell, reach, ways), aux: vec2(0.0), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
+            None => {
+                let sz = bx.hi - bx.lo
+                let pad = 0.5 * min(sz.x, min(sz.y, sz.z))
+                let local_lip = if m.steep > 1.001 {
+                    let padded = Box3 { lo: bx.lo - vec3(pad), hi: bx.hi + vec3(pad) }
+                    let l = lipschitz(|q: vec3| m.field.distance(q), padded)
+                    if l >= 1.0 && l < m.steep { l } else { m.steep }
+                } else {
+                    1.0
+                }
+                Node { what: SAMPLES, plane: samples_curv(m, bx, cell, reach, ways), aux: vec2(local_lip, pad), finish: none, lo: bx.lo, hi: bx.hi, outer_lo: bx.lo, outer_hi: bx.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 }
+            },
         }
         if per_cell_air && nd.what == EMPTY && w.x * w.y * w.z > 1 {
             // An empty node's cells each their own, each with how near matter is to it: the
