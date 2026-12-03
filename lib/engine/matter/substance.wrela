@@ -16,7 +16,7 @@ use std::hash::StateHash
 use matter::thermal::glow
 use std::math::PI
 
-/// What matter is made of here (64 bytes, std430-aligned, zero padding).
+/// What matter is made of here (std430-aligned).
 pub struct Substance: Copy + GpuData + Blend + Eq + StateHash {
     /// Diffuse / base reflectance (linear, 0..1; for metals, specular F0 tint; for transmissive
     /// matter like glass or water, spectral tint).
@@ -50,6 +50,13 @@ pub struct Substance: Copy + GpuData + Blend + Eq + StateHash {
     /// temperature that it gives off (`engine::matter::thermal::thermal_light`). Soot near 1,
     /// fused silica's sand near 0.9, a stroke's thin channel of air far under 0.001.
     pub emissivity: f32,
+    /// Thin-film optical thickness (nm, `0.0` disabled): drives spectral Airy interference
+    /// reflectance (Belcour & Barla 2017) on duel wards, wet basalt puddles, tempered bronze,
+    /// and cooling high-Biot glass.
+    pub film_nm: f32,
+    /// Interior core temperature (K, `0.0` uniform at `kelvin`): drives volumetric internal
+    /// blackbody emission and thermal GRIN ray bending inside cooling molten glass.
+    pub core_kelvin: f32,
 }
 
 impl Substance {
@@ -217,6 +224,8 @@ pub fn lambert(albedo: vec3) -> Substance {
         bump: 0.0,
         kelvin: 0.0,
         emissivity: 0.0,
+        film_nm: 0.0,
+        core_kelvin: 0.0,
     }
 }
 
@@ -255,6 +264,59 @@ pub fn ior_to_f0(ior: f32) -> f32 {
     let r = (ior - 1.0) / max(ior + 1.0, 1.0)
     r * r
 }
+
+/// Spectral Airy thin-film reflectance (Airy 1833; Belcour & Barla, SIGGRAPH 2017) for a dielectric
+/// interference layer of thickness `film_nm` (nm, IOR 1.38) over a substrate `(f0, ior, metallic)`
+/// at view/half cosine `cos_i`. Strictly bounded in `[0, 1]`, decoheres smoothly for thick films,
+/// and reduces identically to `fresnel_schlick(f0, cos_i)` when `film_nm <= 0`.
+pub fn fresnel_airy(f0: vec3, ior: f32, metallic: f32, film_nm: f32, cos_i: f32) -> vec3 {
+    let base = fresnel_schlick(f0, cos_i)
+    if !(film_nm > 1.0e-3) {
+        return base
+    }
+    let ci = clamp(cos_i, 0.0, 1.0)
+    let n1 = 1.38
+    let sin2_t1 = (1.0 - ci * ci) / (n1 * n1)
+    let cos_t1 = sqrt(max(1.0 - sin2_t1, 0.0))
+    let r01 = fresnel_schlick(vec3(ior_to_f0(n1)), ci).x
+    let n2 = max(ior, 1.01)
+    let r12_d_base = ((n2 - n1) / (n2 + n1)) * ((n2 - n1) / (n2 + n1))
+    let met = clamp(metallic, 0.0, 1.0)
+    let f12 = mix(vec3(r12_d_base), clamp(f0, vec3(0.02), vec3(0.999)), vec3(met))
+    let r12 = clamp(fresnel_schlick(f12, cos_t1), vec3(0.0), vec3(1.0))
+    let opd = 2.0 * n1 * max(film_nm, 0.0) * cos_t1
+    // Spectral coherence envelope (Gaussian CIE passband decoherence past ~1800 nm OPD).
+    let coh = exp(-0.5 * (opd * 0.00085) * (opd * 0.00085))
+    let sgn = if met > 0.5 || n2 >= n1 { 1.0 } else { -1.0 }
+    let two_sqrt = vec3(2.0 * sgn) * sqrt(max(vec3(r01) * r12, vec3(0.0))) * coh
+    let tau = 6.2831853
+    let c_rgb = vec3(
+        cos(tau * opd / 612.0),
+        cos(tau * opd / 549.0),
+        cos(tau * opd / 464.0),
+    )
+    let cross_t = two_sqrt * c_rgb
+    let num = max(vec3(r01) + r12 + cross_t, vec3(0.0))
+    let den = max(vec3(1.0) + vec3(r01) * r12 + cross_t, vec3(1.0e-4))
+    let airy = clamp(num / den, vec3(0.0), vec3(1.0))
+    let w_film = clamp(film_nm * 0.05, 0.0, 1.0)
+    mix(base, airy, vec3(w_film))
+}
+
+/// High-Biot radial thermal boundary-layer temperature (K) at signed interior depth `depth_m` (m)
+/// inside a cooling molten body of nominal radius `radius_m` (m), surface temperature `surface_k`,
+/// and core temperature `core_k`.
+pub fn core_temp_at(surface_k: f32, core_k: f32, depth_m: f32, radius_m: f32) -> f32 {
+    if !(core_k > surface_k + 1.0) {
+        return surface_k
+    }
+    let u = clamp(max(depth_m, 0.0) / max(radius_m, 1.0e-4), 0.0, 1.0)
+    mix(surface_k, core_k, 1.0 - exp(-2.8 * u))
+}
+
+/// Thermal thermo-optic coefficient `dn/dT` (K⁻¹) for molten silicate glass and heated air plumes:
+/// hotter regions have lower optical index, bending rays along `grad(n(T))`.
+pub const GRIN_DN_DT: f32 = -1.2e-4
 
 /// Analytic 2-term split-sum environment BRDF approximation (Lazarov 2013 / Karis 2013):
 /// returns `vec2(scale, bias)` such that `env_spec = prefiltered * (f0 * scale + bias)`.
@@ -299,9 +361,22 @@ impl Substance {
         mix(vec3(f0_d), self.albedo, clamp(self.metallic, 0.0, 1.0))
     }
 
-    /// Whether physical Fresnel / specular reflection is active (`0.0` for `ior == 1.0 && metallic == 0.0`).
+    /// Whether physical Fresnel / specular reflection is active (`0.0` for `ior == 1.0 && metallic == 0.0 && film_nm == 0.0`).
     pub fn spec_weight(self) -> f32 {
-        max(clamp(self.metallic, 0.0, 1.0), clamp((self.ior - 1.0) * 20.0, 0.0, 1.0))
+        max(
+            max(clamp(self.metallic, 0.0, 1.0), clamp((self.ior - 1.0) * 20.0, 0.0, 1.0)),
+            clamp(self.film_nm * 0.05, 0.0, 1.0),
+        )
+    }
+
+    /// Surface Fresnel reflectance at cosine `u`, upgrading smoothly to spectral Airy thin-film
+    /// interference (`fresnel_airy`) whenever `self.film_nm > 0`.
+    pub fn fresnel(self, f0: vec3, u: f32) -> vec3 {
+        if self.film_nm > 1.0e-3 {
+            fresnel_airy(f0, self.ior, self.metallic, self.film_nm, u)
+        } else {
+            fresnel_schlick(f0, u)
+        }
     }
 
     /// Physical surface BRDF: how much of the light arriving from `from` scatters toward `to`
@@ -324,7 +399,7 @@ impl Substance {
         let a = r * r
         let a2 = a * a
         let f0 = self.f0()
-        let f = fresnel_schlick(f0, vdh) * sw
+        let f = self.fresnel(f0, vdh) * sw
         // Reciprocal multi-scatter GGX compensation (Kulla-Conty 2017): active on conductors and
         // high-IOR dielectrics (negligible < 0.001 on ordinary low-F0 dielectrics).
         var spec = f * (ggx_d(ndh, a2) * ggx_v(max(ndl, 1.0e-4), ndv, a2))
@@ -434,7 +509,7 @@ impl Substance {
         let hl2 = dot(h_raw, h_raw)
         let h = if hl2 > 1.0e-10 { h_raw * (1.0 / sqrt(hl2)) } else { n }
         let vdh = max(dot(to, h), 0.0)
-        let f = fresnel_schlick(self.f0(), vdh) * sw
+        let f = self.fresnel(self.f0(), vdh) * sw
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
         var diff = self.albedo * (kd * ONE_OVER_PI)
         if self.coat > 1.0e-4 {
@@ -473,7 +548,7 @@ impl Substance {
         let a2 = a * a
         let a2_p = clamp(a2 + ea2, a2, 1.0)
         let f0 = self.f0()
-        let f = fresnel_schlick(f0, vdh) * sw
+        let f = self.fresnel(f0, vdh) * sw
         var spec = f * (ggx_d(ndh, a2_p) * ggx_v(max(ndl, 1.0e-4), ndv, a2))
         if self.metallic > 0.01 || self.ior > 1.8 {
             spec += ggx_ms_direct(f0, a, ndv, max(ndl, 1.0e-4)) * sw
@@ -503,7 +578,12 @@ impl Substance {
         let r = clamp(self.roughness, 0.04, 1.0)
         let f0 = self.f0()
         let e = env_brdf_approx(r, ndv)
-        var spec_env = (f0 * e.x + vec3(e.y)) * sw
+        let f_use = if self.film_nm > 1.0e-3 {
+            fresnel_airy(f0, self.ior, self.metallic, self.film_nm, ndv)
+        } else {
+            f0
+        }
+        var spec_env = (f_use * e.x + vec3(e.y)) * sw
         if self.metallic > 0.01 || self.ior > 1.8 {
             spec_env += ggx_ms_env(f0, r * r, ndv) * sw
         }
@@ -525,7 +605,11 @@ impl Substance {
         }
         let r = clamp(self.roughness, 0.04, 1.0)
         let f0 = self.f0()
-        let f = fresnel_schlick_rough(f0, ndv, r) * sw
+        let f = if self.film_nm > 1.0e-3 {
+            fresnel_airy(f0, self.ior, self.metallic, self.film_nm, ndv) * sw
+        } else {
+            fresnel_schlick_rough(f0, ndv, r) * sw
+        }
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
         let spec_env = self.ambient_spec_weight(ndv)
         var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * spec_env
@@ -577,8 +661,8 @@ fn away(t: f32, p: f32) -> vec3 {
 
 /// Substances at the corners and middle of every channel's range (`verify::channels_hold`): what
 /// the shading proofs below hold every substance in range to.
-fn corner_substances() -> [Substance; 12] {
-    let s = |albedo: f32, roughness: f32, metallic: f32, ior: f32, transmission: f32, coat: f32| Substance {
+fn corner_substances() -> [Substance; 14] {
+    let s = |albedo: f32, roughness: f32, metallic: f32, ior: f32, transmission: f32, coat: f32, film_nm: f32| Substance {
         albedo: vec3(albedo),
         roughness,
         emits: vec3(0.0),
@@ -591,20 +675,24 @@ fn corner_substances() -> [Substance; 12] {
         bump: 0.0,
         kelvin: 0.0,
         emissivity: 0.0,
+        film_nm,
+        core_kelvin: 0.0,
     }
     [
-        s(1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
-        s(1.0, 0.0, 1.0, 1.5, 0.0, 0.0),
-        s(1.0, 1.0, 1.0, 1.5, 0.0, 0.0),
-        s(1.0, 0.04, 0.0, 3.0, 0.0, 0.0),
-        s(1.0, 1.0, 0.0, 3.0, 0.0, 0.0),
-        s(0.5, 0.5, 0.5, 1.5, 0.5, 0.5),
-        s(1.0, 0.0, 0.0, 1.5, 0.0, 1.0),
-        s(1.0, 0.3, 1.0, 1.0, 0.0, 1.0),
-        s(0.0, 0.0, 0.0, 1.5, 1.0, 0.0),
-        s(1.0, 0.2, 0.0, 1.33, 1.0, 1.0),
-        s(1.0, 1.0, 0.0, 1.0, 0.0, 0.0),
-        s(1.0, 0.04, 1.0, 3.0, 1.0, 1.0),
+        s(1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+        s(1.0, 0.0, 1.0, 1.5, 0.0, 0.0, 0.0),
+        s(1.0, 1.0, 1.0, 1.5, 0.0, 0.0, 0.0),
+        s(1.0, 0.04, 0.0, 3.0, 0.0, 0.0, 0.0),
+        s(1.0, 1.0, 0.0, 3.0, 0.0, 0.0, 0.0),
+        s(0.5, 0.5, 0.5, 1.5, 0.5, 0.5, 0.0),
+        s(1.0, 0.0, 0.0, 1.5, 0.0, 1.0, 0.0),
+        s(1.0, 0.3, 1.0, 1.0, 0.0, 1.0, 0.0),
+        s(0.0, 0.0, 0.0, 1.5, 1.0, 0.0, 0.0),
+        s(1.0, 0.2, 0.0, 1.33, 1.0, 1.0, 0.0),
+        s(1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+        s(1.0, 0.04, 1.0, 3.0, 1.0, 1.0, 0.0),
+        s(0.8, 0.12, 0.0, 1.5, 0.0, 0.5, 340.0),
+        s(0.9, 0.20, 1.0, 1.5, 0.0, 0.0, 520.0),
     ]
 }
 
@@ -618,7 +706,7 @@ fn reflectance_is_finite_and_never_negative() {
     let subs = corner_substances()
     var proven: u32 = 0
     var sampled: u32 = 0
-    for si in 0..12 {
+    for si in 0..14 {
         let sub = subs[si]
         let f = |a: vec4| sub.scatters(n, away(a.x, a.y), away(a.z, a.w))
         // Boxes of (polar from, azimuth from, polar to, azimuth to), each split 2 x 4 x 2 x 4.
@@ -712,7 +800,7 @@ fn no_substance_reflects_more_than_falls_on_it() {
     let n = vec3(0.0, 0.0, 1.0)
     let subs = corner_substances()
     var worst = 0.0
-    for si in 0..12 {
+    for si in 0..14 {
         let sub = subs[si]
         for ai in 0..8 {
             let from = away((f32(ai) + 0.5) * (1.5707964 / 8.0), 0.0)
@@ -789,4 +877,19 @@ fn filtered_substance_folds_bump_slope_variance_into_roughness() {
     assert(zero.roughness == raw.roughness && zero.bump == raw.bump, "zero footprint keeps roughness bit-exact")
     let wide = filtered(f, pt, vec3(0.006, 0.006, 0.0))
     assert(wide.roughness > 0.205 && wide.roughness < 0.6, f"toksvig widened roughness {wide.roughness}")
+}
+
+@test
+fn airy_thin_film_is_spectral_bounded_and_continuous() {
+    let f0 = vec3(0.04)
+    // Zero thickness matches Schlick bit-for-bit.
+    assert(fresnel_airy(f0, 1.5, 0.0, 0.0, 0.7) == fresnel_schlick(f0, 0.7))
+    // Non-zero thin film produces distinct RGB spectral shift (iridescence) bounded in [0, 1].
+    let irid = fresnel_airy(f0, 1.5, 0.0, 360.0, 0.85)
+    assert(irid.x >= 0.0 && irid.y >= 0.0 && irid.z >= 0.0 && irid.x <= 1.0 && irid.y <= 1.0 && irid.z <= 1.0)
+    let spread = max(max(abs(irid.x - irid.y), abs(irid.y - irid.z)), abs(irid.x - irid.z))
+    assert(spread > 0.005, f"thin film 360nm should shift RGB channels, got {irid}")
+    // Grazing incidence approaches 1.0 without exceeding it.
+    let graze = fresnel_airy(vec3(0.85, 0.65, 0.3), 1.5, 1.0, 420.0, 0.01)
+    assert(graze.x > 0.9 && graze.x <= 1.0 && graze.y <= 1.0 && graze.z <= 1.0, f"grazing {graze}")
 }

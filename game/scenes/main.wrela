@@ -772,6 +772,23 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
                 .with(Substance { kelvin: HOT_K, emissivity: 0.9, ..metal(vec3(0.3, 0.29, 0.28), roughness: 0.7) })
                 .of(IRON)
             drawn = still(mut p, one(stage()).and(one(hot)), night(MOON), photo(EXPOSURE * HOT_EXPOSURE), STAGE_EYE, width, height)
+        } else if VIEW == 3 {
+            // (Wet basalt puddle + iridescent thin-film ward on the stage: the Airy thin-film light judge.)
+            let puddle_slab = cuboid(vec3(2.4, 0.08, 2.2))
+                .translate(vec3(0.0, 0.04, 0.2))
+                .with(Substance {
+                    film_nm: 420.0,
+                    ..glazed(vec3(0.05, 0.055, 0.068), roughness: 0.08, coat: 0.90)
+                })
+                .of(BASALT)
+            let ward_disc = cuboid(vec3(1.1, 1.1, 0.05))
+                .translate(vec3(0.0, 1.25, -0.8))
+                .with(Substance {
+                    film_nm: 520.0,
+                    ..emissive(vec3(0.45, 0.28, 0.10), vec3(0.45, 0.20, 0.04), roughness: 0.14)
+                })
+                .not_matter()
+            drawn = still(mut p, one(stage()).and(one(puddle_slab)).and(one(ward_disc)), sky, look, STAGE_EYE, width, height)
         } else {
             drawn = still(mut p, one(stage()).and(one(staves(STAVES_AT))), sky, look, FARTHEST_POSE_EYE, width, height)
         }
@@ -784,11 +801,21 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // The parry the game is built toward (`world::parry`), on the arena's court, from behind
         // the shoulder of the caster the lightning is thrown at: the bolt strikes, meets the
         // sand, leaves its branch of glass hanging and glowing, and the branch breaks and falls.
-        let now = p.parry.at(if LIGHT_JUDGE { 1.2 } else { t })
-        // (The branch's pieces are things of the store from the start, cut when the program is
-        // built, under the court till it breaks: its break moves them, and bakes nothing.)
+        let parry_t = if LIGHT_JUDGE || LIGHT_FAST {
+            if VIEW == 2 { 3.65 } else if VIEW == 1 { 1.6 } else { 1.2 }
+        } else {
+            t
+        }
+        let now = p.parry.at(parry_t)
+        // Broken shards stay in `still` (`Store`) with geometry-only `StateHash` so their
+        // conchoidal geometry bakes once while `finish_fs` evaluates live cooling temperatures
+        // (outer skin + 2,001 K cleaved cores) every frame; bolt, hanging molten branch,
+        // convective heat plume, and compression shockwave ride in `moving`.
         let still = one(arena_courtyard()).and(one(arena_pillars())).and(one(arena_brazier_stands())).and(all(now.pieces))
-        let moving = one(now.bolt).and(one(now.branch))
+        let moving = one(now.bolt)
+            .and(one(now.branch))
+            .and(one(now.plume))
+            .and(one(now.shockwave))
         let parry_sky = atmosphere(
             vec3(0.62, 0.14, -0.77),
             turbidity: 2.8,
@@ -796,7 +823,9 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             intensity: 0.85,
         )
         let parry_look = cinema(EXPOSURE * 0.90, bloom_strength: 0.09, bloom_threshold: 1.35)
-        if LIGHT_JUDGE {
+        if LIGHT_FAST {
+            drawn = p.sight.light_capture_beside(still, moving, parry_sky, parry_look, PARRY_EYE, width, height, LIGHT_AT, LIGHT)
+        } else if LIGHT_JUDGE {
             drawn = p.sight.light_judged_beside(still, moving, parry_sky, parry_look, PARRY_EYE, width, height, LIGHT_AT, LIGHT_LOOKS, LIGHT_RAYS, LIGHT_BOUNCES, LIGHT)
         } else {
             drawn = p.sight.draw_beside(still, moving, now.sand, NoSwarm {}, parry_sky, parry_look, PARRY_EYE, width, height)

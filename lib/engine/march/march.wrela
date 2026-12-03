@@ -22,7 +22,8 @@
 use matter::matter::{Matter, SCOPE, matter}
 use matter::medium::{Medium, NoMedium}
 use matter::sky::{Sky, Sun}
-use matter::substance::{Substance, apply_tilt, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
+use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
+use matter::thermal::glow
 use march::common::{gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, light_seen_fast, lights, lights_scattered}
 use march::post::{Post, post}
@@ -1107,7 +1108,7 @@ fn moving_finish<M: Field<Substance>>(
         first: vec4(s.albedo, s.roughness),
         second: vec4(s.given_off(), s.metallic),
         third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
-        fourth: vec4(s.bump, m_tilt.x, m_tilt.y, deep_bulk),
+        fourth: vec4(s.bump, m_tilt.x, m_tilt.y, if deep_bulk > 0.5 { -1.0 } else { s.film_nm }),
     }
 }
 
@@ -1219,7 +1220,14 @@ fn sun_round<M: Field<Substance>>(
     if what_of(s) != MARCHING {
         return s
     }
-    marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    if what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+        let sh = w.m.made_of_surface(o + way * r.x)
+        if sh.transmission > 0.85 && sh.ior < 1.04 {
+            return state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
+        }
+    }
+    r
 }
 
 /// Active-tile compute continuation and edge-only refinement for sun rays (`one(stored)` carry,
@@ -1322,7 +1330,13 @@ fn sun_tile_round<M: Field<Substance>>(
             s = state(first, 0, MARCHING, false, first, 1.0)
         }
     }
-    let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    if what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+        let sh = w.m.made_of_surface(o + way * r.x)
+        if sh.transmission > 0.85 && sh.ior < 1.04 {
+            r = state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
+        }
+    }
     out.store_at(x, y, r)
 }
 
@@ -1801,9 +1815,10 @@ fn lit<M: Field<Substance>>(
             if given {
                 let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { shade_n.load(x, y) }
                 s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+                s.film_nm = max(bm.w, 0.0)
                 h_bump = bm.x
                 m_tilt = bm.yz
-                deep_bulk = bm.w > 0.5
+                deep_bulk = bm.w < -0.5
             } else {
                 let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, false, false, true, tile_live, cw, use_live)
                 s = s0
@@ -1851,8 +1866,9 @@ fn lit<M: Field<Substance>>(
         if given {
             let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { shade_n.load(x, y) }
             s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+            s.film_nm = max(bm.w, 0.0)
             m_tilt = bm.yz
-            deep_bulk = bm.w > 0.5
+            deep_bulk = bm.w < -0.5
         } else {
             let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, false, false, false, tile_live, cw, use_live)
             s = s0
@@ -2098,16 +2114,32 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         w.m.made_of_surface(p)
     }
     let trans = clamp(s.transmission, 0.0, 1.0)
-    let ior = max(s.ior, 1.02)
+    let ior = max(s.ior, 1.001)
     let to = -d
     let ndv = clamp(dot(n, to), 0.0, 1.0)
-    let f_in = fresnel_schlick(vec3(ior_to_f0(ior)), ndv).x
+    let f_in_rgb = s.fresnel(vec3(ior_to_f0(ior)), ndv)
+    let f_in = (f_in_rgb.x + f_in_rgb.y + f_in_rgb.z) * (1.0 / 3.0)
     let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
     let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
     let emit_rad = s.given_off()
     let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
+    let is_shimmer = ior < 1.04 && !has_emit
+    // On glowing transmissive pixels (e.g. cooling molten glass branch / hot shards, ~1-2% of
+    // screen), read the exact surface/core thermal profile once so volumetric internal blackbody
+    // emission and thermal GRIN bending match the path-traced reference without extra G-buffers.
+    var surf_k: f32 = s.kelvin
+    var core_k: f32 = s.core_kelvin
+    var therm_e: f32 = s.emissivity
+    if has_emit && given && !(store_trans && from_store && two) {
+        let s_hot = w.m.made_of_surface(p)
+        surf_k = s_hot.kelvin
+        core_k = s_hot.core_kelvin
+        therm_e = s_hot.emissivity
+    }
+    let has_core = has_emit && core_k > surf_k + 1.0 && therm_e > 0.0
 
-    // 1. Snell refraction into the dielectric interior (at most 14 steps on the glass's own SDF).
+    // 1. Snell refraction into the dielectric interior (up to 14 steps for hot glowing glass,
+    // 6 steps for cold dielectrics / low-IOR refractive spell envelopes).
     let (r_in, _) = snell(d, n, 1.0 / ior)
     // Fast 1-step deep absorbing bulk early-out (e.g. open deep ocean away from solid shore):
     // uses `occ.distance(p_deep) > 0.35` so deep ocean tiles inside the arena bounding box also
@@ -2128,7 +2160,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         }
     }
     let inv_steep = 1.0 / max(w.steep(), 1.0)
-    let init_step = max(fp * 2.0, 0.02)
+    let init_step = if has_core { max(fp * 1.2, 0.003) } else { max(fp * 2.0, 0.02) }
     var p_cur = p + r_in * init_step
     var thick: f32 = init_step
     var dv_exit: f32 = 0.0
@@ -2139,9 +2171,12 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     var r_out = r_in
     var exited = false
     var bounces: u32 = 0
-    // 1-2. Single flat interior march + physical internal-reflection bounce on TIR.
+    var vol_rad = vec3(0.0)
+    var vol_trans = vec3(1.0)
+    let max_int_steps: u32 = if has_core { 14 } else if is_shimmer { 4 } else { 6 }
+    // 1-2. Single flat interior march + volumetric blackbody integration + thermal GRIN + TIR.
     var is_step: u32 = 0
-    while is_step < 6 {
+    while is_step < max_int_steps {
         is_step += 1
         let dv = if store_trans && from_store && two {
             occ.distance(p_cur)
@@ -2172,9 +2207,33 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             p_cur = p_cur - n_exit * max(fp * 1.5, 0.004)
             prev_dv = 0.0
         } else {
-            // When moving strictly deeper into bulk water/dielectric (`dv < prev_dv`), take a
-            // larger interior stride so opaque deep bodies terminate in 3-4 steps instead of 10.
-            let adv = if dv < prev_dv { max(-dv * 2.0, 0.06) } else { max(-dv * 1.25, 0.015) }
+            let depth = -dv
+            let adv = if has_core {
+                min(max(depth * 1.1, 0.004), 0.012)
+            } else if dv < prev_dv {
+                max(depth * 2.0, 0.06)
+            } else {
+                max(depth * 1.25, 0.015)
+            }
+            if has_core {
+                // Accumulate depth-dependent blackbody emission attenuated by Beer-Lambert absorption.
+                let t_loc = core_temp_at(surf_k, core_k, depth, 0.036)
+                let emit_loc = glow(t_loc) * therm_e
+                vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
+                vol_trans *= exp(-sigma_a * adv)
+                // Thermal GRIN ray bending along `grad(n(T))` every 2nd deep step.
+                if depth > 0.002 && (is_step & 1) == 0 {
+                    let g_out = if store_trans && from_store && two {
+                        refract_normal_occ(occ, p_cur, dv, nh)
+                    } else {
+                        refract_normal_w(w, p_cur, dv, nh, live, use_live)
+                    }
+                    let dt_dd = (core_k - surf_k) * (2.8 / 0.036) * exp(-2.8 * clamp(depth / 0.036, 0.0, 1.0))
+                    let dn_grad = g_out * (-GRIN_DN_DT * dt_dd)
+                    let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / ior)
+                    cur_dir = normalize(cur_dir + bend)
+                }
+            }
             prev_dv = dv
             p_cur += cur_dir * adv
             thick += adv
@@ -2209,12 +2268,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             }
         }
         var ex_step: u32 = 0
-        while ex_step < 6 {
+        let max_ex: u32 = if is_shimmer { 5 } else { 6 }
+        while ex_step < max_ex {
             ex_step += 1
             let q = o_bg + r_out * t_bg
             let in_occ = two && t_bg >= occ_t_lo && t_bg <= occ_t_hi
             let d_occ = if in_occ { occ.distance(q) } else if two && t_bg < occ_t_lo { max(occ_t_lo - t_bg, 0.03) } else { 1.0e30 }
-            let d_mov = if use_live { w.far_live(q, live) } else { w.within(q) * inv_steep }
+            let d_mov = if two && is_shimmer { 1.0e30 } else if use_live { w.far_live(q, live) } else { w.within(q) * inv_steep }
             let dv = if two { min(d_occ, d_mov) } else { d_mov }
             dv_bg = dv
             if dv < max(0.005, 0.005 * t_bg) {
@@ -2249,7 +2309,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             }
         }
         if !used_ss {
-            let s_bg = if two && !hit_moving { occ.channels(p_bg) } else { lambert(vec3(0.18, 0.22, 0.28)) }
+            let s_bg = if two && !hit_moving {
+                occ.channels(p_bg)
+            } else if is_shimmer {
+                w.m.made_of_surface(p_bg)
+            } else {
+                lambert(vec3(0.18, 0.22, 0.28))
+            }
             let bg_h = max(0.004, 0.004 * t_bg)
             let n_bg = if two && !hit_moving {
                 refract_normal_occ(occ, p_bg, dv_bg, bg_h)
@@ -2266,7 +2332,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             e_bg += s_bg.ambient(n_bg, to_bg, irr_bg, glossy_bg, glossy_bg)
             bg_rad = e_bg
         }
-    } else if exited {
+    } else if exited && !is_shimmer {
         // Chromatically dispersed sky refraction (3-channel IOR spread across RGB).
         let disp = 0.028
         let (r_r, ok_r) = snell(cur_dir, -n_exit, max(ior - disp, 1.01))
@@ -2278,16 +2344,17 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         let sky_b = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_b, rough_bg).z
         bg_rad = vec3(sky_r, sky_g, sky_b)
     } else if thick * min_sigma <= 4.0 {
-        // Unexited interior ray: no exit-face dispersion exists, so evaluate sky refraction once.
+        // Unexited interior ray or low-IOR air/shockwave envelope: evaluate sky refraction once.
         bg_rad = refract_sky(spec0, spec1, spec2, diff, smp, star, r_out, rough_bg)
     }
 
     // 4. Physical Beer-Lambert optical absorption and Kirchhoff volumetric thermal emission
-    // (`1 - exp(-kappa * thick)`) through glass thickness `thick`: thick molten cores glow bright
-    // while thin grazing edges remain transparent and refractive.
+    // through glass thickness `thick`: hot molten cores (`has_core`) integrate depth-dependent
+    // blackbody emission along the interior ray so the incandescent 2,001 K core shines through
+    // the cooler refractive outer glass shell.
     let absorb = exp(-sigma_a * thick)
-    let vol_emit = 1.0 - exp(-thick * 14.0)
-    let glass_body = base.xyz + emit_rad * vol_emit
+    let emit_body = if has_core { vol_rad } else { emit_rad * (1.0 - exp(-thick * 14.0)) }
+    let glass_body = base.xyz + emit_body
     let transmit_w = absorb * ((1.0 - f_in) * trans)
     var total = glass_body + bg_rad * transmit_w
     if has_med {
@@ -3400,7 +3467,7 @@ impl MarchSight {
             let cb = bands(cw, ch, steps, step)
             var c_into_a = true
             let coarse_steps = steps
-            let coarse_rounds = min(rounds(EYE_STEPS, steps), 2)
+            let coarse_rounds = if self.beside_met && steps >= 64 { 1 } else { min(rounds(EYE_STEPS, steps), 2) }
             for r in 0..coarse_rounds {
                 if c_into_a {
                     let pass = begin_pass(mut self.coarse_a, keep: false)
@@ -3430,14 +3497,17 @@ impl MarchSight {
             pass.end()
             let rem = if eye_rounds > 1 { eye_rounds - 1 } else { 0 }
             let cont_raw = rem + (rem % 2)
-            let cont = if self.beside_met { min(cont_raw, 4) } else { cont_raw }
+            let cont = if self.beside_met { if steps >= 256 { 0 } else { min(cont_raw, 2) } } else { cont_raw }
             if cont > 0 {
-                self.listed_tiles(src_eye: true, src_a: true, width: width, height: height, slices: slices, per: per)
+                let cont_steps = if self.beside_met { min(steps, 16) } else { steps }
+                let cont_slices = max(bands(width, height, cont_steps, step), 1)
+                let cont_per = (cw * ch + cont_slices - 1) / cont_slices
+                self.listed_tiles(src_eye: true, src_a: true, width: width, height: height, slices: cont_slices, per: cont_per)
                 for r in 0..cont {
                     if r % 2 == 0 {
-                        dispatched_eye(w, v, self.state_a, self.drawn.place, again, self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, steps, use_eye_live, mut self.state_b)
+                        dispatched_eye(w, v, self.state_a, self.drawn.place, again, self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_b)
                     } else {
-                        dispatched_eye(w, v, self.state_b, self.drawn.place, again, self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, width, height, cw, steps, use_eye_live, mut self.state_a)
+                        dispatched_eye(w, v, self.state_b, self.drawn.place, again, self.tile_eye_live.items(), self.tiles.items(), self.tile_dispatch, cont_slices, cont_per, width, height, cw, cont_steps, use_eye_live, mut self.state_a)
                     }
                 }
             }

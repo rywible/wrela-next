@@ -11,7 +11,7 @@
 // at one, and the contract says how fast each can change.
 
 use kit::materials::{SAND, SILICA_GLASS}
-use engine::matter::fragments::{FRAGMENTS_MOST, Fragment, fragment_size, fragments_of}
+use engine::matter::fragments::{FRAGMENTS_MOST, Fragment, conchoidal_amp, fragment_size, fragments_of}
 use engine::matter::thermal::{Heating, LIGHT_UNIT, changed_depth, chromaticity, cooled, luminance, planckian_locus, thermal_light}
 use arena::arena_courtyard
 use engine::matter::substance::Substance
@@ -26,7 +26,7 @@ use std::field::{
     Bound, Field, FieldFacts, Rotate, RoundCone, Scale, Surface, Translate, Union, With, hash_u32,
     round_cone, smax, smin, value_noise,
 }
-use std::hash::{StateHash, state_hash}
+use std::hash::{Hasher, StateHash, state_hash}
 use std::quat::Quat
 
 /// Where the lightning leaves the hand that throws it, and the hand it is thrown at.
@@ -349,16 +349,34 @@ fn stretch(p: vec3, a: vec4, b: vec4) -> f32 {
 /// The glass a bolt left where it met the veil: the bolt's path as it was at that moment (its
 /// joints, each with the glass's radius there: it beads), two spurs where the stroke forked into
 /// the sand, all of it kept to the veil; and what it emits now, as hot as it still is.
-pub struct GlassBranch: Copy + GpuData + Eq + StateHash {
+pub struct GlassBranch: Copy + GpuData + Eq {
     pub joints: [vec4; 7],
     /// The spurs: each from a joint (`xyz`, `w` its radius there) to its tip (`xyz`, `w` its
     /// radius there).
     pub spurs: [vec4; 4],
-    /// Its temperature (`x`, K), and how much of it is there (`w`: 1 whole, 0 none).
+    /// Its surface temperature (`x`, K), core temperature (`y`, K), Biot number (`z`), and how
+    /// much of it is there (`w`: 1 whole, 0 none).
     pub heat: vec4,
     /// The sand's region at the moment the bolt met it: its middle (`xyz`), and its reach.
     pub sand_at: vec4,
     pub sand_reach: vec4,
+}
+
+/// Geometry-only state hash: `heat.xyz` (cooling temperatures / Biot number) only affect
+/// `channels`, never `distance`, so cooling shards in `Store` keep their baked geometry bricks
+/// while `finish_fs` evaluates live cooling temperatures every frame.
+impl StateHash for GlassBranch {
+    fn state_hash(self, hs: mut Hasher) {
+        for k in 0..7 {
+            self.joints[k].state_hash(mut hs)
+        }
+        for s in 0..4 {
+            self.spurs[s].state_hash(mut hs)
+        }
+        self.heat.w.state_hash(mut hs)
+        self.sand_at.state_hash(mut hs)
+        self.sand_reach.state_hash(mut hs)
+    }
 }
 
 /// The energy a stroke lays in each metre of its channel (J/m: Krider and others measured 2.3 × 10⁵
@@ -471,11 +489,22 @@ fn the_glass_glows_as_a_body_of_its_temperature() {
 /// the sand, kept to the sand's region at that moment, `age` s after it (`whole` of it
 /// there: 1, or 0 once it has broken).
 pub fn glass_branch(age: f32, whole: f32) -> GlassBranch {
-    glass_branch_at(if whole > 0.0 { fused_kelvin(age) } else { 0.0 }, whole)
+    if whole > 0.0 {
+        let c = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS, 2, FUSED_K, AIR_K, age)
+        glass_branch_thermal(c.surface, c.core, c.biot, whole)
+    } else {
+        glass_branch_thermal(0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// The branch as `glass_branch`, its glass at `kelvin` at its surface.
 pub fn glass_branch_at(kelvin: f32, whole: f32) -> GlassBranch {
+    glass_branch_thermal(kelvin, max(kelvin, FUSED_K), 6.0, whole)
+}
+
+/// The branch with explicit surface temperature `surface_k`, interior core temperature `core_k`,
+/// and Biot number `biot` packed into `heat: vec4(surface_k, core_k, biot, whole)`.
+pub fn glass_branch_thermal(surface_k: f32, core_k: f32, biot: f32, whole: f32) -> GlassBranch {
     let w = clamp(whole, 0.0, 1.0)
     var joints = [vec4(VEIL_AT, 0.0); 7]
     for k in 0..JOINTS {
@@ -497,7 +526,7 @@ pub fn glass_branch_at(kelvin: f32, whole: f32) -> GlassBranch {
         joints,
         spurs,
         // (Gone, no glass glows: a path of no width gives no light.)
-        heat: vec4(if w > 0.0 { kelvin } else { 0.0 }, 0.0, 0.0, w),
+        heat: vec4(if w > 0.0 { surface_k } else { 0.0 }, if w > 0.0 { core_k } else { 0.0 }, if w > 0.0 { biot } else { 0.0 }, w),
         sand_at: vec4(sand.centre, 0.0),
         sand_reach: vec4(sand.reach, 0.0),
     }
@@ -516,10 +545,13 @@ impl Surface for GlassBranch {
         for s in 0..2 {
             d = smin(d, stretch(p, self.spurs[2 * s], self.spurs[2 * s + 1]), 0.02)
         }
+        // Sintered fulgurite quartz nodules where the fused glass meets the outer SandVeil rim.
+        let veil_d = ellipsoid_below(p, self.sand_at.xyz, self.sand_reach.xyz)
+        let crust = smoothstep(-0.18, -0.01, veil_d)
+        let nodules = 0.0032 * sin(p.x * 42.0 + p.z * 34.0) * sin(p.y * 46.0 - p.x * 30.0) * crust
         // Only where the sand was. (None of it, before the stroke fuses it and once it breaks: a
         // path of no width is no matter, kept a metre off so no ray takes it for a surface.)
-        smax(d, ellipsoid_below(p, self.sand_at.xyz, self.sand_reach.xyz), 0.03) +
-            (1.0 - self.heat.w)
+        smax(d + nodules, veil_d, 0.03) + (1.0 - self.heat.w)
     }
 
     /// Round the veil: the glass is nowhere else. Past it the distance is the veil's, which
@@ -532,10 +564,9 @@ impl Surface for GlassBranch {
         Bound::round(self.sand_at.xyz, max(r.x, max(r.y, r.z)) + 0.05, 0.4)
     }
 
-    /// A tapering bead is as steep as sqrt(1 + (0.022 / 0.9)²) over its segment (the joints are
-    /// 0.93 m apart at least), a spur's 0.04 over 0.24 m: 1.02; the smooth joins mix them.
+    /// Tapered beads (<= 1.03) plus sintered fulgurite nodule gradient (<= 0.50).
     fn lipschitz(self, _near: f32) -> f32 {
-        1.03
+        1.58
     }
 }
 
@@ -551,10 +582,29 @@ impl Physical for GlassBranch {
 }
 
 impl Field<Substance> for GlassBranch {
-    /// Fulgurite: fused silica, greenish where the sand held iron, rough from the grains it took
-    /// up, and glowing as hot as it still is.
-    fn channels(self, _p: vec3) -> Substance {
-        Substance { kelvin: self.heat.x, emissivity: FUSED_EMISSIVITY, ..glass(vec3(0.80, 0.93, 0.86), roughness: 0.12, ior: 1.46) }
+    /// Fulgurite: smooth clear greenish fused silica at the core grading into rough sintered
+    /// quartz sand crust near the SandVeil boundary, carrying the cooled surface temperature
+    /// (`heat.x`), molten interior core temperature (`heat.y`) for volumetric blackbody glow and
+    /// thermal GRIN lensing, and subtle grazing high-Biot stress thin-film tint.
+    fn channels(self, p: vec3) -> Substance {
+        let veil_d = ellipsoid_below(p, self.sand_at.xyz, self.sand_reach.xyz)
+        let crust = smoothstep(-0.18, -0.01, veil_d)
+        let grain = 0.5 + 0.5 * sin(p.x * 92.0 + p.z * 78.0) * cos(p.y * 85.0 - p.z * 64.0)
+        let sand_mix = crust * (0.55 + 0.45 * grain)
+        let tint = mix(vec3(0.80, 0.93, 0.86), vec3(0.76, 0.65, 0.48), sand_mix * 0.72)
+        let rough = mix(0.07, 0.58, sand_mix)
+        let trans = mix(0.94, 0.38, sand_mix)
+        let stress_film = 380.0 * clamp(self.heat.z / 14.0, 0.0, 0.45) * (1.0 - sand_mix)
+        Substance {
+            roughness: rough,
+            transmission: trans,
+            micro: 0.42 * sand_mix,
+            kelvin: self.heat.x,
+            core_kelvin: self.heat.y,
+            emissivity: FUSED_EMISSIVITY,
+            film_nm: stress_film,
+            ..glass(tint, roughness: rough, ior: 1.46)
+        }
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -581,13 +631,20 @@ pub type BranchShard = Fragment<GlassBranch>
 pub type BranchPiece = Translate<Rotate<Translate<BranchShard>>>
 
 /// The branch's pieces, cut when the program is built: the branch as it is at the break, cut
-/// into pieces of its glass's size as it breaks (`BREAK_RATE`), and how many.
-pub const BRANCH_PIECES: ([BranchShard; FRAGMENTS_MOST], u32) = fragments_of(glass_branch(age: PARRY_BREAK - PARRY_HIT, whole: 1.0), fragment_size(SILICA_GLASS, BREAK_RATE), 1)
+/// into pieces of its glass's size as it breaks (`BREAK_RATE`) with curved conchoidal fracture
+/// surfaces scaled by silica glass fracture toughness, and how many.
+pub const BRANCH_PIECES: ([BranchShard; FRAGMENTS_MOST], u32) = fragments_of(
+    glass_branch(age: PARRY_BREAK - PARRY_HIT, whole: 1.0),
+    fragment_size(SILICA_GLASS, BREAK_RATE),
+    2,
+    conchoidal: conchoidal_amp(SILICA_GLASS, fragment_size(SILICA_GLASS, BREAK_RATE)),
+    freq: 22.0,
+)
 
 /// How many pieces the branch breaks into (`BRANCH_PIECES`'s count, which
 /// `the_branch_breaks_into_its_pieces` holds this to): the world holds that many things for them.
 /// (An array's length is a literal's: no call is worked out for it.)
-pub const PIECES: u32 = 5
+pub const PIECES: u32 = 4
 
 /// How long each piece falls before it lies on the court (s; below 0 for none): worked out once,
 /// at the moment the branch breaks (`Parry::at`), and kept.
@@ -605,25 +662,38 @@ fn out_way(k: u32) -> vec3 {
     vec3(unit(k * 613 + 17) - 0.5, 0.3 * unit(k * 641 + 23), unit(k * 673 + 31) - 0.5)
 }
 
-/// The pieces of the branch `since` s after it broke (below 0: not broken, and they are under
-/// the ground): each where it was in the branch, falling as things fall, thrown a little outward
-/// and tumbling about its seed, until it lies on the ground at its landing (`break_landings`).
+/// The pieces of the branch `since` s after it broke (below 0: not broken, and they are inactive
+/// with zero-radius bounds): each where it was in the branch, falling as things fall, thrown a
+/// little outward and tumbling about its seed, cooling dynamically over time (exterior skin from
+/// the break temperature, newly cleaved conchoidal fracture faces from the 2,001 K molten core)
+/// until it lies on the ground at its landing (`break_landings`).
 pub fn branch_pieces(since: f32, landings: [f32; PIECES]) -> [BranchPiece; PIECES] {
     let (pieces, _) = BRANCH_PIECES
-    var out = [pieces[0].translate(vec3(0.0)).rotate(Quat::identity()).translate(vec3(0.0)); PIECES]
+    let dt = max(since, 0.0)
+    let c_skin = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS, 2, FUSED_K, AIR_K, (PARRY_BREAK - PARRY_HIT) + dt)
+    let c_cleave = cooled(SILICA_GLASS, FUSED_EMISSIVITY, BRANCH_RADIUS * 0.45, 2, c_skin.core, AIR_K, dt)
+    var dormant = pieces[0]
+    dormant.base.heat = vec4(0.0)
+    dormant.cleave_k = 0.0
+    var out = [dormant.translate(vec3(0.0)).rotate(Quat::identity()).translate(vec3(0.0)); PIECES]
     for k in 0..PIECES {
         let seed = pieces[k].cell.seed
-        // (Under the court till it breaks: each its kind from the start, nothing made then.)
-        out[k] = pieces[k].translate(-seed).rotate(Quat::identity()).translate(seed + vec3(0.0, -8.0, 0.0))
+        var shard = pieces[k]
         let down = landings[k]
         if since >= 0.0 && down >= 0.0 {
+            shard.base.heat = vec4(c_skin.surface, c_skin.core, c_skin.biot, 1.0)
+            shard.cleave_k = c_cleave.surface
             // It lies where it lands on the court: the first moment of its fall it is within a
             // rod's half thickness of the ground.
             let t_fall = min(since, down)
             let at = fallen(seed, out_way(k), t_fall)
             let spin = t_fall * (5.0 + 4.0 * unit(k * 701 + 37))
             let axis = normalize(vec3(unit(k * 733 + 41) - 0.5, 0.2, unit(k * 769 + 43) - 0.5))
-            out[k] = pieces[k].translate(-seed).rotate(Quat::axis_angle(axis, spin)).translate(at)
+            out[k] = shard.translate(-seed).rotate(Quat::axis_angle(axis, spin)).translate(at)
+        } else {
+            shard.base.heat = vec4(0.0, 0.0, 0.0, 1.0)
+            shard.cleave_k = 0.0
+            out[k] = shard.translate(-seed).rotate(Quat::identity()).translate(seed + vec3(0.0, -8.0, 0.0))
         }
     }
     out
@@ -676,17 +746,181 @@ fn landing(from: vec3, out_way: vec3) -> f32 {
 }
 
 // =================================================================================================
+// Refractive spell envelopes: convective heat plume and parry compression shockwave
+// =================================================================================================
+
+/// Buoyant hot-air plume rising above the cooling molten glass branch: a low-IOR (`1.001..1.007`)
+/// transmissive direct field routed through `refract_glass` so silhouettes behind the branch
+/// shimmer physically without UI cues or dark shadows.
+pub struct HeatPlume: Copy + GpuData + Eq + StateHash {
+    pub centre: vec3,
+    pub time: f32,
+    pub strength: f32,
+    pub pad0: f32,
+    pub pad1: f32,
+    pub pad2: f32,
+}
+
+pub fn heat_plume(time: f32, strength: f32) -> HeatPlume {
+    HeatPlume {
+        centre: VEIL_AT,
+        time,
+        strength: clamp(strength, 0.0, 1.0),
+        pad0: 0.0,
+        pad1: 0.0,
+        pad2: 0.0,
+    }
+}
+
+impl Surface for HeatPlume {
+    @budget(work: 256)
+    fn distance(self, p: vec3) -> f32 {
+        let a = self.centre + vec3(0.0, 0.24, 0.0)
+        let b = self.centre + vec3(0.0, 1.16, 0.0)
+        let pa = p - a
+        let ba = b - a
+        let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-6), 0.0, 1.0)
+        let rad = mix(0.24, 0.13, h)
+        let ripple = 0.018 * sin(p.y * 5.6 - self.time * 4.4) * cos(p.x * 4.3 + p.z * 3.8)
+        let d = length(pa - ba * h) - (rad + ripple)
+        if self.strength <= 0.0 {
+            return 1.0
+        }
+        d
+    }
+
+    fn bound(self) -> Bound {
+        if self.strength <= 0.0 {
+            return Bound::round(vec3(0.0, -100.0, 0.0), 0.0, 1.0)
+        }
+        Bound::round(self.centre + vec3(0.0, 0.70, 0.0), 0.78, 0.4)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.32
+    }
+}
+
+impl Physical for HeatPlume {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        0.0
+    }
+}
+
+impl Field<Substance> for HeatPlume {
+    fn channels(self, p: vec3) -> Substance {
+        let h = clamp((p.y - (self.centre.y + 0.34)) / 1.14, 0.0, 1.0)
+        let n_air = 1.0 + 0.0065 * self.strength * (1.0 - 0.55 * h)
+        Substance {
+            albedo: vec3(0.996),
+            roughness: 0.02,
+            transmission: 0.99,
+            ior: max(n_air, 1.001),
+            ..glass(vec3(0.996), roughness: 0.02, ior: max(n_air, 1.001))
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        HEAT_PLUME_FACTS
+    }
+}
+
+const HEAT_PLUME_FACTS: FieldFacts = prove_field_facts(heat_plume(time: 0.0, strength: 1.0))
+
+/// Expanding acoustic/pressure compression wave radiating from the lightning-sand impact
+/// (`PARRY_HIT..PARRY_HIT+0.32`): low-IOR (`1.002..1.015`) clear air shell routed through
+/// `refract_glass`.
+pub struct ParryShockwave: Copy + GpuData + Eq + StateHash {
+    pub centre: vec3,
+    pub radius: f32,
+    pub strength: f32,
+    pub pad0: f32,
+    pub pad1: f32,
+    pub pad2: f32,
+}
+
+const SHOCK_DURATION: f32 = 0.32
+
+pub fn parry_shockwave(age: f32) -> ParryShockwave {
+    if age <= 0.0 || age >= SHOCK_DURATION {
+        return ParryShockwave { centre: VEIL_AT, radius: 0.0, strength: 0.0, pad0: 0.0, pad1: 0.0, pad2: 0.0 }
+    }
+    let u = clamp(age / SHOCK_DURATION, 0.0, 1.0)
+    let r = mix(0.22, 2.25, u)
+    let s = (1.0 - u) * sqrt(1.0 - u)
+    ParryShockwave { centre: VEIL_AT, radius: r, strength: s, pad0: 0.0, pad1: 0.0, pad2: 0.0 }
+}
+
+impl Surface for ParryShockwave {
+    @budget(work: 128)
+    fn distance(self, p: vec3) -> f32 {
+        if self.strength <= 0.0 {
+            return 1.0
+        }
+        let shell = abs(length(p - self.centre) - self.radius) - 0.038
+        max(shell, 0.08 - p.y)
+    }
+
+    fn bound(self) -> Bound {
+        if self.strength <= 0.0 {
+            return Bound::round(vec3(0.0, -100.0, 0.0), 0.0, 1.0)
+        }
+        Bound::round(self.centre, self.radius + 0.08, 0.5)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Physical for ParryShockwave {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        0.0
+    }
+}
+
+impl Field<Substance> for ParryShockwave {
+    fn channels(self, _p: vec3) -> Substance {
+        let n_wave = 1.0 + 0.014 * clamp(self.strength, 0.0, 1.0)
+        Substance {
+            albedo: vec3(0.996),
+            roughness: 0.02,
+            transmission: 0.99,
+            ior: max(n_wave, 1.001),
+            ..glass(vec3(0.996), roughness: 0.02, ior: max(n_wave, 1.001))
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        PARRY_SHOCKWAVE_FACTS
+    }
+}
+
+const PARRY_SHOCKWAVE_FACTS: FieldFacts = prove_field_facts(parry_shockwave(age: 0.08))
+
+// =================================================================================================
 // The parry, a moment of it
 // =================================================================================================
 
 /// What is there `time` s into a parry's loop: the sand from the moment it is thrown, the bolt
 /// from the moment it is thrown until a little after its leader meets the sand, the branch from
-/// that meeting until it breaks (cooling), and the pieces after.
+/// that meeting until it breaks (cooling), the pieces after (cooling in flight), and the optical
+/// air envelopes (convective heat plume and impact compression shockwave).
 pub struct Parry: Copy {
     pub bolt: Bolt,
     pub sand: SandVeil,
     pub branch: GlassBranch,
     pub pieces: [BranchPiece; PIECES],
+    pub plume: HeatPlume,
+    pub shockwave: ParryShockwave,
 }
 
 /// A parry as it goes on: what its break leaves (`break_landings`, once it has broken: worked
@@ -710,6 +944,13 @@ impl ParryLoop {
         }
         let bolt_on = t >= BOLT_THROWN && t < PARRY_HIT + BOLT_AFTER
         let branch_on = t >= PARRY_HIT && t < PARRY_BREAK
+        let plume_s = if branch_on {
+            smoothstep(0.0, 0.15, t - PARRY_HIT) * (1.0 - 0.25 * clamp((t - PARRY_HIT) / (PARRY_BREAK - PARRY_HIT), 0.0, 1.0))
+        } else if t >= PARRY_BREAK && t < PARRY_BREAK + 0.5 {
+            0.75 * (1.0 - clamp((t - PARRY_BREAK) / 0.5, 0.0, 1.0))
+        } else {
+            0.0
+        }
         Parry {
             bolt: bolt(
                 time: if bolt_on { t } else { 0.0 },
@@ -722,6 +963,8 @@ impl ParryLoop {
                 whole: if branch_on { 1.0 } else { 0.0 },
             ),
             pieces: branch_pieces(t - PARRY_BREAK, self.landings),
+            plume: heat_plume(time: t, strength: plume_s),
+            shockwave: parry_shockwave(age: t - PARRY_HIT),
         }
     }
 }
@@ -770,6 +1013,8 @@ fn the_bolt_meets_the_sand_when_the_contact_says_and_never_before() {
 fn parry_field_contracts_are_sound() {
     verify_field_soundness(bolt(time: 0.5, struck: 1.0), "bolt")
     verify_field_soundness(glass_branch(age: 0.3, whole: 1.0), "glass_branch")
+    verify_field_soundness(heat_plume(time: 0.5, strength: 1.0), "heat_plume")
+    verify_field_soundness(parry_shockwave(age: 0.08), "parry_shockwave")
     // The sand's region, which the contact asks: at every moment of its flight.
     let thrown = verify_moving_soundness(|t: f32| SandHull { veil: sand_veil(t) }, from: SAND_THROWN, to: 2.5, label: "sand_hull")
     assert(thrown.rate < 1.0e12, "the sand's rate has no bound")

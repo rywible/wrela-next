@@ -94,6 +94,8 @@ fn unpack_sub_words(y: u32, z: u32, w: u32) -> Substance {
         bump: 0.0,
         kelvin: 0.0,
         emissivity: 0.0,
+        film_nm: 0.0,
+        core_kelvin: 0.0,
     }
 }
 
@@ -420,6 +422,8 @@ impl WorldEdits {
                     bump: sub.bump * keep,
                     kelvin: sub.kelvin * keep,
                     emissivity: sub.emissivity * keep,
+                    film_nm: sub.film_nm * keep,
+                    core_kelvin: sub.core_kelvin * keep,
                 }
             }
         }
@@ -597,6 +601,14 @@ impl<M: Field<Substance> + StateHash + Physical> Physical for Edited<M> {
     }
 }
 
+impl<M: Field<Substance> + StateHash> Edited<M> {
+    /// Signed interior depth (m) below the original unedited skin (`0.0` on exterior skin,
+    /// positive on newly carved CSG cut faces exposing 3D interior grain/strata).
+    pub fn cut_depth(self, p: vec3) -> f32 {
+        max(-self.base.distance(p), 0.0)
+    }
+}
+
 impl<M: Field<Substance> + StateHash> Field<Substance> for Edited<M> {
     fn channels(self, p: vec3) -> Substance {
         let sub0 = self.base.channels(p)
@@ -604,7 +616,12 @@ impl<M: Field<Substance> + StateHash> Field<Substance> for Edited<M> {
             return sub0
         }
         let d0 = self.base.distance(p)
-        self.edits.apply_channels(p, d0, sub0)
+        var out = self.edits.apply_channels(p, d0, sub0)
+        // Shed weathered exterior clearcoat on freshly carved cross-sections (`d0 < 0`).
+        if d0 < -1.0e-4 && out.coat > 0.01 {
+            out.coat *= 1.0 - smoothstep(0.0, 0.008, -d0)
+        }
+        out
     }
 
     fn channels_filtered(self, p: vec3, width: vec3) -> Substance {
@@ -613,7 +630,11 @@ impl<M: Field<Substance> + StateHash> Field<Substance> for Edited<M> {
             return sub0
         }
         let d0 = self.base.distance(p)
-        self.edits.apply_channels(p, d0, sub0)
+        var out = self.edits.apply_channels(p, d0, sub0)
+        if d0 < -1.0e-4 && out.coat > 0.01 {
+            out.coat *= 1.0 - smoothstep(0.0, 0.008, -d0)
+        }
+        out
     }
 
     fn field_facts(self) -> FieldFacts {
@@ -629,6 +650,118 @@ impl<M: Field<Substance> + StateHash> Field<Substance> for Edited<M> {
             may_coat: true,
             may_subsurface: f.may_subsurface,
             may_micro: true,
+            channels_proven: false,
+            may_bump: f.may_bump,
+        )
+    }
+}
+
+/// Parametric actively melting/slumping direct field for `draw_beside`: inside `heat_radius`
+/// around `heat_center`, `melt` (`0..1`) smoothly slumps matter downward along `-Y` and heats the
+/// melt front to `heat_kelvin`. Once melting finishes and solidifies, call `commit_edit()` to
+/// commit the solidified cavity into `WorldEdits` / `Store` and remove the dynamic field.
+pub struct MeltingField<M>: Copy + GpuData + Eq + StateHash {
+    pub base: M,
+    pub heat_center: vec3,
+    pub heat_radius: f32,
+    pub melt: f32,
+    pub heat_kelvin: f32,
+    pub emissivity: f32,
+}
+
+pub fn melting_field<M: Field<Substance> + StateHash>(
+    base: M,
+    heat_center: vec3,
+    heat_radius: f32,
+    melt: f32,
+    heat_kelvin: f32 = 1650.0,
+    emissivity: f32 = 0.85,
+) -> MeltingField<M> {
+    MeltingField {
+        base,
+        heat_center,
+        heat_radius: max(heat_radius, 0.05),
+        melt: clamp(melt, 0.0, 1.0),
+        heat_kelvin,
+        emissivity,
+    }
+}
+
+impl<M: Field<Substance> + StateHash> MeltingField<M> {
+    /// Local Gaussian-like melt weight in `[0, 1]` around `heat_center`.
+    fn melt_weight(self, p: vec3) -> f32 {
+        let r = length(p - self.heat_center) / self.heat_radius
+        let s = clamp(1.0 - r * r, 0.0, 1.0)
+        self.melt * s * s
+    }
+
+    /// Commits the solidified melted recess as a compact `EditOp` for `WorldEdits` / `Store`
+    /// once the melt stops changing.
+    pub fn commit_edit(self) -> EditOp {
+        let carve_r = self.heat_radius * (0.25 + 0.55 * self.melt)
+        edit_sphere_sub(
+            self.heat_center + vec3(0.0, 0.15 * self.heat_radius * self.melt, 0.0),
+            radius: carve_r,
+            k: 0.12 * self.heat_radius,
+            interior: None,
+        )
+    }
+}
+
+impl<M: Field<Substance> + StateHash> Surface for MeltingField<M> {
+    fn distance(self, p: vec3) -> f32 {
+        let w = self.melt_weight(p)
+        let slump = w * 0.35 * self.heat_radius
+        // Slump downward (`sample p + (0, slump, 0)`) and recede slightly inward at the hottest core.
+        let d_slump = self.base.distance(p + vec3(0.0, slump, 0.0)) + w * 0.14 * self.heat_radius
+        d_slump
+    }
+
+    fn bound(self) -> Bound {
+        let b = self.base.bound()
+        let extra = 0.36 * self.heat_radius * self.melt
+        Bound::round(b.centre, b.radius + extra, b.slope)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        // Max gradient of `(1 - r^2)^2` is `16/(3*sqrt(3)) / (2*R) < 1.54 / R`, so `|grad(slump)| <= 0.55 * melt`
+        // and `|grad(recede)| <= 0.22 * melt`.
+        self.base.lipschitz(near) * (1.0 + 0.56 * self.melt) + 0.24 * self.melt
+    }
+}
+
+impl<M: Field<Substance> + StateHash + Physical> Physical for MeltingField<M> {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        self.base.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.base.density_near(p)
+    }
+}
+
+impl<M: Field<Substance> + StateHash> Field<Substance> for MeltingField<M> {
+    fn channels(self, p: vec3) -> Substance {
+        let w = self.melt_weight(p)
+        var s = self.base.channels(p + vec3(0.0, w * 0.35 * self.heat_radius, 0.0))
+        if w > 1.0e-3 {
+            s.roughness = mix(s.roughness, 0.08, clamp(w * 1.4, 0.0, 1.0))
+            s.coat = max(s.coat, clamp(w * 1.2, 0.0, 0.9))
+            s.kelvin = max(s.kelvin, mix(290.0, self.heat_kelvin, w))
+            s.emissivity = max(s.emissivity, self.emissivity * clamp(w * 1.5, 0.0, 1.0))
+        }
+        s
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        let f = self.base.field_facts()
+        FieldFacts::asserted(
+            lip: max(f.lip, 1.0) * (1.0 + 0.56 * self.melt) + 0.24 * self.melt,
+            may_transmit: f.may_transmit,
+            may_emit: true,
+            may_coat: true,
+            may_subsurface: f.may_subsurface,
+            may_micro: f.may_micro,
             channels_proven: false,
             may_bump: f.may_bump,
         )
@@ -709,4 +842,24 @@ fn csg_sphere_blast_tracks_dirty_region_and_interior_substance() {
     }
     let crater_wall = blasted.channels(vec3(0.0, 0.0, 0.1))
     assert(crater_wall.albedo.x < 0.2, "scorched interior substance applied inside crater")
+}
+
+@test
+fn melting_field_slumps_soundly_and_commits_edit() {
+    let block = cuboid(vec3(0.4, 0.8, 0.4)).with(lambert(vec3(0.6, 0.55, 0.5)))
+    let mf = melting_field(block, vec3(0.0, 0.7, 0.0), 0.35, 0.8, heat_kelvin: 1700.0)
+    // Slumping pulls top downward so original top point (0, 0.8, 0) moves outside (d > 0).
+    assert(mf.distance(vec3(0.0, 0.8, 0.0)) > 0.04, "top slumps downward")
+    // Hot melt zone becomes glossy and incandescent.
+    let hot = mf.channels(vec3(0.0, 0.68, 0.0))
+    assert(hot.kelvin > 1200.0 && hot.roughness < 0.25, f"melt zone hot={hot.kelvin} rough={hot.roughness}")
+    // Lipschitz bound holds empirically around the melt zone.
+    let lip = mf.lipschitz(0.0)
+    let p0 = vec3(0.05, 0.65, 0.03)
+    let dp = vec3(0.002, 0.003, -0.001)
+    let slope = abs(mf.distance(p0 + dp) - mf.distance(p0)) / length(dp)
+    assert(slope <= lip + 1.0e-3, f"melt slope {slope} > lip {lip}")
+    // Solidified commit returns a valid subtractive EditOp.
+    let op = mf.commit_edit()
+    assert(op.kind() == EDIT_SPHERE && op.mode() == MODE_SUBTRACT, "commit_edit yields sphere sub")
 }

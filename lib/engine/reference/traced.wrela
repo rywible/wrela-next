@@ -19,7 +19,8 @@
 
 use matter::matter::Matter
 use matter::sky::{Sky, Sun, seen}
-use matter::substance::{Substance, fresnel_schlick, ior_to_f0}
+use matter::substance::{GRIN_DN_DT, Substance, core_temp_at, fresnel_schlick, ior_to_f0}
+use matter::thermal::glow
 use picture::eye::View
 use picture::look::{Look, Seen}
 use picture::screen::luma
@@ -249,6 +250,12 @@ pub fn sunlit<M: Field<Substance>, S: Sky>(
         lost += 1.0
     }
     if t >= 0.0 {
+        if m.field.field_facts().may_transmit {
+            let sh = m.made_of(o + w * t)
+            if sh.transmission > 0.85 && sh.ior < 1.04 {
+                return sun.light * lean
+            }
+        }
         return vec3(0.0)
     }
     sun.light * lean
@@ -281,7 +288,7 @@ pub fn lit<M: Field<Substance>, S: Sky>(
     lost: mut f32,
     emitters: Emitters = no_emitters(),
 ) -> vec3 {
-    let is_trans = s.transmission > 0.01 && s.ior > 1.001
+    let is_trans = s.transmission > 0.01 && s.ior > 1.0005
     var e = if is_trans { vec3(0.0) } else { s.given_off() }
     let sun = sky.sun()
     let sun_w = sun_way(sun, die(at, 0), die(at, 1))
@@ -303,31 +310,51 @@ pub fn lit<M: Field<Substance>, S: Sky>(
     } else if s.subsurface > 0.03 {
         e += s.subsurface_direct(n, sun.way, to, sun.light * 0.25, 0.06)
     }
-    if s.transmission > 0.01 && s.ior > 1.001 {
-        let ior = max(s.ior, 1.02)
-        let f_in = fresnel_schlick(vec3(ior_to_f0(ior)), max(dot(n, to), 0.0)).x
+    if is_trans {
+        let ior = max(s.ior, 1.001)
+        let f_in = s.fresnel(vec3(ior_to_f0(ior)), max(dot(n, to), 0.0))
         let inc = -to
         let eta = 1.0 / ior
         let cos_i = clamp(-dot(inc, n), 0.0, 1.0)
         let k_in = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
         let r_in = normalize(inc * eta + n * (eta * cos_i - sqrt(max(k_in, 0.0))))
+        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
+        let has_core = s.core_kelvin > s.kelvin + 1.0 && s.emissivity > 0.0
         var p_cur = p - n * 0.002
+        var cur_dir = r_in
         var thick: f32 = 0.0
+        var vol_rad = vec3(0.0)
+        var vol_trans = vec3(1.0)
         for _step in 0..64 {
             let dv = m.far(p_cur)
             if dv >= 0.0 {
                 break
             }
-            let adv = max(-dv, 0.001)
-            p_cur += r_in * adv
+            let depth = -dv
+            let adv = if has_core { min(max(depth, 0.001), 0.006) } else { max(depth, 0.001) }
+            if has_core {
+                let t_loc = core_temp_at(s.kelvin, s.core_kelvin, depth, 0.036)
+                let emit_loc = s.emits + glow(t_loc) * s.emissivity
+                vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
+                vol_trans *= exp(-sigma_a * adv)
+                // Thermal GRIN ray bending: hotter core has lower optical index (`dn/dT < 0`),
+                // so `grad(n) = (dn/dT) * (dT/d(depth)) * (-grad(dv))` bends rays toward cooler glass.
+                if depth > 0.0015 {
+                    let g_out = facing_far(m, p_cur, n)
+                    let dt_dd = (s.core_kelvin - s.kelvin) * (2.8 / 0.036) * exp(-2.8 * clamp(depth / 0.036, 0.0, 1.0))
+                    let dn_grad = g_out * (-GRIN_DN_DT * dt_dd)
+                    let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / ior)
+                    cur_dir = normalize(cur_dir + bend)
+                }
+            }
+            p_cur += cur_dir * adv
             thick += adv
             if thick > 2.0 {
                 break
             }
         }
         thick = max(thick, 0.004)
-        var cur_dir = r_in
-        var r_out = r_in
+        var r_out = cur_dir
         var exited = false
         for _bounce in 0..2 {
             var n_exit = facing_far(m, p_cur, cur_dir)
@@ -350,7 +377,14 @@ pub fn lit<M: Field<Substance>, S: Sky>(
                 if dv2 >= 0.0 {
                     break
                 }
-                let adv2 = max(-dv2, 0.001)
+                let depth2 = -dv2
+                let adv2 = if has_core { min(max(depth2, 0.001), 0.006) } else { max(depth2, 0.001) }
+                if has_core {
+                    let t_loc2 = core_temp_at(s.kelvin, s.core_kelvin, depth2, 0.036)
+                    let emit_loc2 = s.emits + glow(t_loc2) * s.emissivity
+                    vol_rad += emit_loc2 * ((1.0 - exp(-adv2 * 14.0)) * vol_trans)
+                    vol_trans *= exp(-sigma_a * adv2)
+                }
                 p_cur += cur_dir * adv2
                 thick += adv2
                 if thick > 2.5 {
@@ -373,10 +407,9 @@ pub fn lit<M: Field<Substance>, S: Sky>(
                 bg_rad = s_bg.given_off() + s_bg.scatters(n_bg, sun.way, -r_out) * (sun.light * max(dot(n_bg, sun.way), 0.0)) + s_bg.scatters(n_bg, n_bg, -r_out) * (sky.light(n_bg) * PI)
             }
         }
-        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
         let absorb = exp(-sigma_a * thick)
-        let vol_emit = 1.0 - exp(-thick * 14.0)
-        e += s.given_off() * vol_emit + bg_rad * (absorb * ((1.0 - f_in) * clamp(s.transmission, 0.0, 1.0)))
+        let emit_body = if has_core { vol_rad } else { s.given_off() * (1.0 - exp(-thick * 14.0)) }
+        e += emit_body + bg_rad * (absorb * ((vec3(1.0) - f_in) * clamp(s.transmission, 0.0, 1.0)))
     }
     var r: u32 = 0
     while r < MOST_RAYS && r < rays {
