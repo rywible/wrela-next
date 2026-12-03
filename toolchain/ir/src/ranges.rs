@@ -559,6 +559,8 @@ impl FlowEnv {
     /// Updates local state for `Stmt::Store(p, v)`.
     pub fn record_store(&mut self, types: &Types, f: &Function, p: &Place, v: ValueId) {
         if let PlaceRoot::Local(l) = p.root {
+            // Any earlier SSA load from `l` no longer holds `l`'s current value.
+            self.load_of.retain(|_, loc| *loc != l);
             if p.path.is_empty() {
                 if let Some(r) = self.int_of(types, f, v) {
                     self.local_ints.insert(l, r);
@@ -576,6 +578,7 @@ impl FlowEnv {
         visit::walk(b, &mut |s| match s {
             Stmt::Store(Place { root: PlaceRoot::Local(l), .. }, _) => {
                 self.local_ints.remove(l);
+                self.load_of.retain(|_, loc| loc != l);
             }
             Stmt::Let(_, Expr::Call(g, args)) | Stmt::Eval(Expr::Call(g, args)) => {
                 if let Some(callee) = m.functions.get(g.index()) {
@@ -584,6 +587,7 @@ impl FlowEnv {
                             (a, p.mutable)
                         {
                             self.local_ints.remove(l);
+                            self.load_of.retain(|_, loc| loc != l);
                         }
                     }
                 }
@@ -891,8 +895,8 @@ fn negate_cmp(op: BinOp) -> BinOp {
 }
 
 /// A statically proven invalid operation in GPU IR: definite NaN (negative `sqrt`/`inverse_sqrt`,
-/// non-positive `log`/`log2`, out-of-domain `asin`/`acos`, negative `pow` with non-integer
-/// exponent, literal NaN) or definite division/remainder by zero.
+/// negative `log`/`log2`, out-of-domain `asin`/`acos`, negative `pow` with non-integer exponent,
+/// `0.0 / 0.0`, float remainder by `0.0`, literal NaN) or integer division/remainder by zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefiniteNan {
     pub function: String,
@@ -901,11 +905,10 @@ pub struct DefiniteNan {
 }
 
 /// Walks every function of a flattened GPU module with flow-sensitive interval analysis and
-/// reports operations that definitely produce NaN or divide by zero.
+/// reports operations that definitely produce NaN or perform integer division/remainder by zero.
 ///
-/// Intentional IEEE infinities (`1.0 / 0.0` and `-1.0 / 0.0`) are allowed because `std::derive`
-/// and `std::math` construct `±inf` that way; `0.0 / 0.0`, `x / 0.0` for non-±1 `x`, and integer
-/// division/remainder by 0 are flagged.
+/// Finite non-zero float division by zero (`±c / 0.0`) and `log(0.0)` produce IEEE `±inf`, not
+/// NaN, so they are not flagged.
 pub fn find_definite_nans(m: &Module) -> Vec<DefiniteNan> {
     let mut out = Vec::new();
     for f in &m.functions {
@@ -1045,10 +1048,10 @@ impl<'a> NanChecker<'a> {
             }
             Expr::Builtin(Builtin::Log | Builtin::Log2, xs) if xs.len() == 1 => {
                 if let Some(r) = self.range_of(xs[0])
-                    && r.hi <= 0.0
+                    && r.hi < 0.0
                 {
                     self.report(format!(
-                        "`log` of a non-positive operand (upper bound {:.6})",
+                        "`log` of a strictly negative operand (upper bound {:.6})",
                         r.hi
                     ));
                 }
@@ -1083,16 +1086,13 @@ impl<'a> NanChecker<'a> {
                 };
                 if let Some(s) = scalar {
                     if s.is_float() {
-                        if let Some(rb) = self.range_of(*b)
+                        if let (Some(ra), Some(rb)) = (self.range_of(*a), self.range_of(*b))
+                            && ra.lo == 0.0
+                            && ra.hi == 0.0
                             && rb.lo == 0.0
                             && rb.hi == 0.0
                         {
-                            let intentional_inf = self.range_of(*a).is_some_and(|ra| {
-                                (ra.lo == 1.0 && ra.hi == 1.0) || (ra.lo == -1.0 && ra.hi == -1.0)
-                            });
-                            if !intentional_inf {
-                                self.report("float division by zero".into());
-                            }
+                            self.report("float 0.0 / 0.0 produces NaN".into());
                         }
                     } else if s.is_int()
                         && let Some(rb) = self.env.int_of(&self.m.types, self.f, *b)
@@ -1105,13 +1105,25 @@ impl<'a> NanChecker<'a> {
             }
             Expr::Binary(BinOp::Rem, _, b) => {
                 let ty = self.f.value_ty(*b);
-                if let Some(s) = self.m.types.as_scalar(ty)
-                    && s.is_int()
-                    && let Some(rb) = self.env.int_of(&self.m.types, self.f, *b)
-                    && rb.lo == 0
-                    && rb.hi == 0
-                {
-                    self.report("integer remainder by zero".into());
+                let scalar = match self.m.types.get(ty) {
+                    TypeDef::Scalar(s) | TypeDef::Vector(s, _) => Some(*s),
+                    _ => None,
+                };
+                if let Some(s) = scalar {
+                    if s.is_float() {
+                        if let Some(rb) = self.range_of(*b)
+                            && rb.lo == 0.0
+                            && rb.hi == 0.0
+                        {
+                            self.report("float remainder by zero produces NaN".into());
+                        }
+                    } else if s.is_int()
+                        && let Some(rb) = self.env.int_of(&self.m.types, self.f, *b)
+                        && rb.lo == 0
+                        && rb.hi == 0
+                    {
+                        self.report("integer remainder by zero".into());
+                    }
                 }
             }
             _ => {}
@@ -1208,6 +1220,11 @@ impl<'a> NanChecker<'a> {
                     let saved_env = self.env.clone();
                     let saved_half = self.half.clone();
                     self.block(body);
+                    // `continue` inside `body` jumps straight to `continuing`, bypassing any
+                    // post-dominator narrowings after `if c { continue }`, so analyze
+                    // `continuing` from the havoced loop-head environment.
+                    self.env = saved_env.clone();
+                    self.half = saved_half.clone();
                     self.block(continuing);
                     self.env = saved_env;
                     self.half = saved_half;
@@ -1312,22 +1329,28 @@ mod tests {
     }
 
     #[test]
-    fn find_definite_nans_catches_negative_sqrt_nonpos_log_and_div_zero() {
+    fn find_definite_nans_catches_negative_sqrt_log_zero_div_zero_and_stale_load() {
         let mut m = Module::default();
         let f32_ty = m.types.f32();
+        let u32_ty = m.types.u32();
+        let bool_ty = m.types.bool();
         let mut f = Function::new("bad", vec![Param::value("x", f32_ty)], None);
         let mut body = Vec::new();
         let x = f.let_(&mut body, f32_ty, Expr::Param(0));
         let abs_x = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Abs, vec![x]));
         let neg_abs = f.let_(&mut body, f32_ty, Expr::Unary(UnOp::Neg, abs_x));
         let one = f.let_(&mut body, f32_ty, Expr::Const(Const::F32(1.0)));
+        let two = f.let_(&mut body, f32_ty, Expr::Const(Const::F32(2.0)));
         let zero = f.let_(&mut body, f32_ty, Expr::Const(Const::F32(0.0)));
         let strictly_neg = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Sub, neg_abs, one));
         let _bad_sqrt = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Sqrt, vec![strictly_neg]));
-        let _bad_log = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Log, vec![neg_abs]));
-        let _bad_div = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, x, zero));
-        // Intentional infinity `1.0 / 0.0` must NOT be flagged.
-        let _inf = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, one, zero));
+        let _bad_log = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Log, vec![strictly_neg]));
+        let _bad_div = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, zero, zero));
+        let _bad_rem = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Rem, x, zero));
+        // IEEE infinities (`2.0 / 0.0`, `1.0 / 0.0`, `log(0.0)`) are NOT NaN and must not be flagged.
+        let _inf1 = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, one, zero));
+        let _inf2 = f.let_(&mut body, f32_ty, Expr::Binary(BinOp::Div, two, zero));
+        let _neg_inf = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Log, vec![zero]));
         // Guarded `sqrt(max(strictly_neg, 0.0))` must NOT be flagged.
         let safe = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Max, vec![strictly_neg, zero]));
         let _ok_sqrt = f.let_(&mut body, f32_ty, Expr::Builtin(Builtin::Sqrt, vec![safe]));
@@ -1335,9 +1358,36 @@ mod tests {
         m.add_function(f);
 
         let nans = find_definite_nans(&m);
-        assert_eq!(nans.len(), 3, "expected 3 definite NaNs, got {nans:?}");
+        assert_eq!(nans.len(), 4, "expected 4 definite NaNs, got {nans:?}");
         assert!(nans[0].detail.contains("sqrt"));
         assert!(nans[1].detail.contains("log"));
-        assert!(nans[2].detail.contains("division by zero"));
+        assert!(nans[2].detail.contains("0.0 / 0.0"));
+        assert!(nans[3].detail.contains("remainder by zero"));
+
+        // Verify stale `load_of` is invalidated by `record_store`: narrowing an old load must NOT
+        // overwrite the updated local's range.
+        let mut g = Function::new("stale", Vec::new(), None);
+        let loc = g.new_local("i", u32_ty);
+        let mut gbody = Vec::new();
+        let c0 = g.let_(&mut gbody, u32_ty, Expr::Const(Const::U32(0)));
+        let c5 = g.let_(&mut gbody, u32_ty, Expr::Const(Const::U32(5)));
+        let c10 = g.let_(&mut gbody, u32_ty, Expr::Const(Const::U32(10)));
+        gbody.push(Stmt::Store(Place::local(loc), c0));
+        let old = g.let_(&mut gbody, u32_ty, Expr::Load(Place::local(loc)));
+        gbody.push(Stmt::Store(Place::local(loc), c10));
+        let cmp = g.let_(&mut gbody, bool_ty, Expr::Binary(BinOp::Lt, old, c5));
+        let mut env = FlowEnv::new();
+        for s in &gbody {
+            match s {
+                Stmt::Let(v, e) => env.record_let(&m.types, &g, *v, e),
+                Stmt::Store(p, v) => env.record_store(&m.types, &g, p, *v),
+                _ => {}
+            }
+        }
+        env.narrow_cond(&m.types, &g, cmp, true);
+        let cur = g.let_(&mut gbody, u32_ty, Expr::Load(Place::local(loc)));
+        env.record_let(&m.types, &g, cur, &Expr::Load(Place::local(loc)));
+        let cur_r = env.int_of(&m.types, &g, cur);
+        assert_eq!(cur_r, Some(IntRange::point(10)));
     }
 }

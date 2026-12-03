@@ -31,7 +31,7 @@ pub struct MicroReport: Copy {
 }
 
 fn is_finite_f32(x: f32) -> bool {
-    x >= -1.0e30 && x <= 1.0e30
+    x == x && x >= -3.4028234e38 && x <= 3.4028234e38
 }
 
 fn is_finite_vec3(v: vec3) -> bool {
@@ -125,8 +125,8 @@ pub fn micro_judge<F: Field<Substance>>(
     let centre = b.centre
     let radius = max(b.radius, 0.05)
     let t_max = radius * 4.5
-    let lip_raw = f.lipschitz(max(0.25 * radius, 0.25))
-    let lip = if lip_raw > 0.0 && lip_raw < 1.0e6 { max(lip_raw, 1.0) } else { 1.0 }
+    let near_scope = max(0.25 * radius, 0.25)
+    let lip_raw = f.lipschitz(near_scope)
 
     var hits: u32 = 0
     var holes: u32 = 0
@@ -137,6 +137,12 @@ pub fn micro_judge<F: Field<Substance>>(
     var total_steps: u32 = 0
     var max_residual: f32 = 0.0
     var max_normal_err: f32 = 0.0
+
+    let lip_valid = is_finite_f32(lip_raw) && lip_raw > 0.0 && lip_raw < 1.0e6
+    if !lip_valid {
+        holes += 1
+    }
+    let lip = if lip_valid { max(lip_raw, 1.0) } else { 1.0 }
 
     for i in 0..rays {
         let (o, dir) = micro_ray(i, rays, centre, radius)
@@ -156,7 +162,11 @@ pub fn micro_judge<F: Field<Substance>>(
                 break
             }
             if d < 0.0 && prev_d > 0.0 && t > prev_t {
-                // Over-stepped into interior: refine sign crossing by bisection.
+                // Stepping `d / lip` crossed strictly into the solid interior: Lipschitz violation.
+                if d < -tol * 4.0 {
+                    holes += 1
+                }
+                // Refine sign crossing by bisection so surface checks still run at the true surface.
                 var a = prev_t
                 var b_t = t
                 for _bi in 0..10 {
@@ -176,7 +186,7 @@ pub fn micro_judge<F: Field<Substance>>(
                 hit = true
                 break
             }
-            let step_len = max(d / lip, tol * 0.5)
+            let step_len = min(max(d / lip, tol * 0.5), near_scope)
             // Detect a thin surface skipped by an over-optimistic Lipschitz step: probe midpoint.
             if step_len > tol * 4.0 {
                 let d_mid = f.distance(o + dir * (t + 0.5 * step_len))
@@ -209,17 +219,35 @@ pub fn micro_judge<F: Field<Substance>>(
         }
         let res = abs(d_hit)
         max_residual = max(max_residual, res)
-        if res > tol * 10.0 + 1.0e-3 {
+        if res > tol * 4.0 + 1.0e-4 {
             holes += 1
         }
         let gl = length(g_hit)
-        let n_fd = fd_normal(f, p_hit, max(tol * 0.5, 1.0e-4))
+        if gl > lip * 1.05 {
+            holes += 1
+        }
+        let fd_eps = 1.0e-4
+        let n_fd = fd_normal(f, p_hit, fd_eps)
         var n_use = n_fd
         if gl <= 1.0e-8 || !is_finite_f32(gl) || length(n_fd) <= 0.5 {
             bad_normals += 1
         } else {
             let n_ana = g_hit * (1.0 / gl)
-            let agree = dot(n_ana, n_fd)
+            var agree = dot(n_ana, n_fd)
+            // At a sharp CSG crease or fine carving, `1e-4` central differences can straddle two
+            // faces; re-probe with a tighter stencil and slightly back along the incoming ray.
+            if agree < 0.96 {
+                let n_tight = fd_normal(f, p_hit, 2.0e-5)
+                if length(n_tight) > 0.5 {
+                    agree = max(agree, dot(n_ana, n_tight))
+                }
+            }
+            if agree < 0.96 {
+                let n_back = fd_normal(f, p_hit - dir * (2.0 * fd_eps), fd_eps)
+                if length(n_back) > 0.5 {
+                    agree = max(agree, dot(n_ana, n_back))
+                }
+            }
             let err = max(1.0 - agree, 0.0)
             max_normal_err = max(max_normal_err, err)
             if agree < 0.96 {
@@ -234,7 +262,8 @@ pub fn micro_judge<F: Field<Substance>>(
             let to = -dir
             let n_face = if dot(n_use, to) >= 0.0 { n_use } else { -n_use }
             let brdf = sub.scatters(n_face, n_face, to)
-            if !is_finite_vec3(brdf) || brdf.x < 0.0 || brdf.y < 0.0 || brdf.z < 0.0 {
+            let over_diffuse = sub.roughness >= 0.5 && sub.metallic <= 0.1 && (brdf.x > 2.0 || brdf.y > 2.0 || brdf.z > 2.0)
+            if !is_finite_vec3(brdf) || brdf.x < 0.0 || brdf.y < 0.0 || brdf.z < 0.0 || over_diffuse {
                 bad_energy += 1
             }
         }

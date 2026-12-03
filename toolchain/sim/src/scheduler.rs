@@ -44,7 +44,7 @@ pub fn simulate_latency(
     let alu_per_mem = (alu_static / mem_and_tex_static).clamp(1.0, 128.0);
 
     // Pointer-chase amplification: shaders with non-uniform branches + many buffer/3D-tex loads
-    // serialize dependent hops (`store_boxes` tree walk, hash table probes).
+    // serialize dependent hops (dependent tree/graph walks, hash table probes).
     let chase_factor = 1.0
         + 0.15 * (f64::from(sc.non_uniform_branches) / 8.0).min(2.0)
         + 0.25 * cache.brick_thrash_rate;

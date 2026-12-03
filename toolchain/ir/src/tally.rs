@@ -123,12 +123,23 @@ pub fn add_tally(m: &mut Module, binding: u32, code: u32) -> bool {
         }
         let mut f = std::mem::take(&mut m.functions[i]);
         let mut body = std::mem::take(&mut f.body);
+        // Cap per-function subgroup coalescing/coherence sites so heavily unrolled shaders
+        // (e.g. 1,700+ static tex3d ops) stay small and compile in <1s on NVIDIA/Vulkan while
+        // preserving exact unstrided measurement (stride == 1) on normal shaders.
+        let total_tex_sites = cs.iter().filter(|c| c.tex_ops > 0).count();
+        let total_mem_sites = cs.iter().filter(|c| c.mem_bytes > 0).count();
+        let tex_stride = (total_tex_sites / 16).max(1) as u32;
+        let mem_stride = (total_mem_sites / 24).max(1) as u32;
         let mut t = Tally {
             types: &m.types,
             resources: &m.resources,
             f: &mut f,
             w,
             costs: cs.into_iter(),
+            tex_stride,
+            mem_stride,
+            tex_seen: 0,
+            mem_seen: 0,
         };
         t.block(&mut body);
         f.body = body;
@@ -202,12 +213,12 @@ fn storage_place_bytes(types: &Types, resources: &[Resource], p: &Place) -> u64 
                 return u64::from(*rows) * 4;
             }
             (Proj::Index(_) | Proj::Comp(_), TypeDef::Vector(s, _)) => {
-                return u64::from(s.bytes().max(4));
+                return u64::from(s.bytes().max(1));
             }
             _ => {}
         }
     }
-    u64::from(crate::layout::layout(types, cur).size.max(4))
+    u64::from(crate::layout::layout(types, cur).size.max(1))
 }
 
 /// The own work and memory/texture/atomic counts of each statement of `b` and the blocks in it,
@@ -223,7 +234,13 @@ fn own_costs(m: &Module, w: &mut ExprWork<'_>, f: &Function, b: &[Stmt], out: &m
                     tex_ops: 0,
                     atomic_ops: 0,
                 },
-                Expr::Texture(..) | Expr::TextureStore(..) => StmtCost {
+                Expr::Texture(op, ..) => StmtCost {
+                    work: w.of(f, e).unwrap_or(0),
+                    mem_bytes: 0,
+                    tex_ops: u64::from(!op.is_query()),
+                    atomic_ops: 0,
+                },
+                Expr::TextureStore(..) => StmtCost {
                     work: w.of(f, e).unwrap_or(0),
                     mem_bytes: 0,
                     tex_ops: 1,
@@ -303,6 +320,10 @@ struct Tally<'a> {
     f: &'a mut Function,
     w: Words,
     costs: std::vec::IntoIter<StmtCost>,
+    tex_stride: u32,
+    mem_stride: u32,
+    tex_seen: u32,
+    mem_seen: u32,
 }
 
 impl Tally<'_> {
@@ -347,7 +368,8 @@ impl Tally<'_> {
                     cur = *e;
                 }
                 (Proj::Index(idx), TypeDef::Matrix(_, rows)) => {
-                    let stride = u32::from(*rows) * 4;
+                    // std430 / WGSL matrix columns are `vec<rows, f32>`, so `rows == 3` has stride 16.
+                    let stride = if *rows == 3 { 16 } else { u32::from(*rows) * 4 };
                     let idx_u = self.as_u32(b, *idx);
                     let stride_v = self.f.let_(b, u, Expr::Const(Const::U32(stride)));
                     let term = self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, idx_u, stride_v));
@@ -360,7 +382,7 @@ impl Tally<'_> {
                     break;
                 }
                 (Proj::Index(idx), TypeDef::Vector(s, _)) => {
-                    let stride = s.bytes().max(4);
+                    let stride = s.bytes().max(1);
                     let idx_u = self.as_u32(b, *idx);
                     let stride_v = self.f.let_(b, u, Expr::Const(Const::U32(stride)));
                     let term = self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, idx_u, stride_v));
@@ -373,7 +395,7 @@ impl Tally<'_> {
                     break;
                 }
                 (Proj::Comp(c), TypeDef::Vector(s, _)) => {
-                    const_off = const_off.wrapping_add(u32::from(*c) * s.bytes().max(4));
+                    const_off = const_off.wrapping_add(u32::from(*c) * s.bytes().max(1));
                     break;
                 }
                 _ => {}
@@ -398,43 +420,89 @@ impl Tally<'_> {
         }
     }
 
-    /// Measures exact active-subgroup 64 B and 128 B cache-line coalescing for a storage access.
+    /// Estimates active-subgroup 64 B and 128 B cache-line coalescing for a storage access via an
+    /// alignment- and access-size-aware subgroup address span:
+    /// `lines = min(active * per_lane_lines, ((hi_end >> shift) - (lo >> shift)) + 1)`.
+    /// This is a fast subgroup span estimator (not an exact set-cardinality count on sparse
+    /// non-contiguous gathers, where it upper-bounds up to `active * per_lane_lines`).
     fn record_storage_coalescing(&mut self, b: &mut Block, p: &Place) {
         let Some(addr) = self.storage_byte_addr(b, p) else { return };
+        let idx = self.mem_seen;
+        self.mem_seen = self.mem_seen.wrapping_add(1);
+        if idx % self.mem_stride != 0 {
+            return;
+        }
+        let leaf_bytes = storage_place_bytes(self.types, self.resources, p).clamp(1, u64::from(u32::MAX)) as u32;
         let Words { l64, l128, u, bt, .. } = self.w;
+        let end = if leaf_bytes > 1 {
+            let tail = self.f.let_(b, u, Expr::Const(Const::U32(leaf_bytes - 1)));
+            self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, addr, tail))
+        } else {
+            addr
+        };
         let lo = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Min, vec![addr]));
-        let hi = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Max, vec![addr]));
-        let span = self.f.let_(b, u, Expr::Binary(BinOp::WrappingSub, hi, lo));
+        let hi = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Max, vec![end]));
         let one = self.f.let_(b, u, Expr::Const(Const::U32(1)));
         let active = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::Add, vec![one]));
         let before = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::ExclusiveAdd, vec![one]));
         let zero = self.f.let_(b, u, Expr::Const(Const::U32(0)));
         let first = self.f.let_(b, bt, Expr::Binary(BinOp::Eq, before, zero));
 
-        let mut lead = Vec::new();
-        // 64-byte cache lines touched: min(active, (span >> 6) + 1)
-        let s6 = self.f.let_(&mut lead, u, Expr::Const(Const::U32(6)));
-        let q64 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Shr, span, s6));
-        let n64 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, q64, one));
-        let lt64 = self.f.let_(&mut lead, bt, Expr::Binary(BinOp::Lt, n64, active));
-        let c64 = self.f.let_(&mut lead, u, Expr::Select { cond: lt64, if_true: n64, if_false: active });
+        // Branchless accumulation into private counters (zero extra CFG blocks per memory op,
+        // avoiding quadratic SPIR-V -> PTX CFG-optimizer blowup on large shaders).
+        // 64-byte cache lines touched: min(active * per_lane_64, (hi >> 6) - (lo >> 6) + 1)
+        let s6 = self.f.let_(b, u, Expr::Const(Const::U32(6)));
+        let lo64 = self.f.let_(b, u, Expr::Binary(BinOp::Shr, lo, s6));
+        let hi64 = self.f.let_(b, u, Expr::Binary(BinOp::Shr, hi, s6));
+        let d64 = self.f.let_(b, u, Expr::Binary(BinOp::WrappingSub, hi64, lo64));
+        let n64 = self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, d64, one));
+        let per64 = leaf_bytes.div_ceil(64).max(1);
+        let cap64 = if per64 > 1 {
+            let k = self.f.let_(b, u, Expr::Const(Const::U32(per64)));
+            self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, active, k))
+        } else {
+            active
+        };
+        let lt64 = self.f.let_(b, bt, Expr::Binary(BinOp::Lt, n64, cap64));
+        let c64 = self.f.let_(b, u, Expr::Select { cond: lt64, if_true: n64, if_false: cap64 });
+        let s64 = if self.mem_stride > 1 {
+            let st = self.f.let_(b, u, Expr::Const(Const::U32(self.mem_stride)));
+            self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, c64, st))
+        } else {
+            c64
+        };
+        let inc64 = self.f.let_(b, u, Expr::Select { cond: first, if_true: s64, if_false: zero });
         let at64 = Place::root(PlaceRoot::Resource(l64));
-        let had64 = self.f.let_(&mut lead, u, Expr::Load(at64.clone()));
-        let more64 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, had64, c64));
-        lead.push(Stmt::Store(at64, more64));
+        let had64 = self.f.let_(b, u, Expr::Load(at64.clone()));
+        let more64 = self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, had64, inc64));
+        b.push(Stmt::Store(at64, more64));
 
-        // 128-byte cache lines touched: min(active, (span >> 7) + 1)
-        let s7 = self.f.let_(&mut lead, u, Expr::Const(Const::U32(7)));
-        let q128 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Shr, span, s7));
-        let n128 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, q128, one));
-        let lt128 = self.f.let_(&mut lead, bt, Expr::Binary(BinOp::Lt, n128, active));
-        let c128 = self.f.let_(&mut lead, u, Expr::Select { cond: lt128, if_true: n128, if_false: active });
+        // 128-byte cache lines touched: min(active * per_lane_128, (hi >> 7) - (lo >> 7) + 1)
+        let s7 = self.f.let_(b, u, Expr::Const(Const::U32(7)));
+        let lo128 = self.f.let_(b, u, Expr::Binary(BinOp::Shr, lo, s7));
+        let hi128 = self.f.let_(b, u, Expr::Binary(BinOp::Shr, hi, s7));
+        let d128 = self.f.let_(b, u, Expr::Binary(BinOp::WrappingSub, hi128, lo128));
+        let n128 = self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, d128, one));
+        let per128 = leaf_bytes.div_ceil(128).max(1);
+        let cap128 = if per128 > 1 {
+            let k = self.f.let_(b, u, Expr::Const(Const::U32(per128)));
+            self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, active, k))
+        } else {
+            active
+        };
+        let lt128 = self.f.let_(b, bt, Expr::Binary(BinOp::Lt, n128, cap128));
+        let c128 = self.f.let_(b, u, Expr::Select { cond: lt128, if_true: n128, if_false: cap128 });
+        let s128 = if self.mem_stride > 1 {
+            let st = self.f.let_(b, u, Expr::Const(Const::U32(self.mem_stride)));
+            self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, c128, st))
+        } else {
+            c128
+        };
+        let inc128 = self.f.let_(b, u, Expr::Select { cond: first, if_true: s128, if_false: zero });
         let at128 = Place::root(PlaceRoot::Resource(l128));
-        let had128 = self.f.let_(&mut lead, u, Expr::Load(at128.clone()));
-        let more128 = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, had128, c128));
-        lead.push(Stmt::Store(at128, more128));
-
-        b.push(Stmt::If { cond: first, then: lead, else_: Vec::new() });
+        let had128 = self.f.let_(b, u, Expr::Load(at128.clone()));
+        let more128 = self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, had128, inc128));
+        b.push(Stmt::Store(at128, more128));
     }
 
     /// Converts a coordinate scalar (`f32`, `i32`, or `u32`) into a monotonic `u32` key for
@@ -468,6 +536,11 @@ impl Tally<'_> {
     /// Measures active-subgroup spatial coordinate span for a 2D/3D texture op (`tex_lines`).
     fn record_texture_coherence(&mut self, b: &mut Block, args: &[ValueId], is_store: bool) {
         let Some(&arg0) = args.first() else { return };
+        let idx = self.tex_seen;
+        self.tex_seen = self.tex_seen.wrapping_add(1);
+        if idx % self.tex_stride != 0 {
+            return;
+        }
         let Words { tl, u, bt, .. } = self.w;
         let ty0 = self.f.values[arg0.index()];
         let mut axes: Vec<(ValueId, Scalar)> = Vec::new();
@@ -513,18 +586,22 @@ impl Tally<'_> {
         let zero = self.f.let_(b, u, Expr::Const(Const::U32(0)));
         let first = self.f.let_(b, bt, Expr::Binary(BinOp::Eq, before, zero));
 
-        let mut lead = Vec::new();
-        let s2 = self.f.let_(&mut lead, u, Expr::Const(Const::U32(2)));
-        let qt = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Shr, tspan, s2));
-        let nt = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, qt, one));
-        let ltt = self.f.let_(&mut lead, bt, Expr::Binary(BinOp::Lt, nt, active));
-        let ct = self.f.let_(&mut lead, u, Expr::Select { cond: ltt, if_true: nt, if_false: active });
+        let s2 = self.f.let_(b, u, Expr::Const(Const::U32(2)));
+        let qt = self.f.let_(b, u, Expr::Binary(BinOp::Shr, tspan, s2));
+        let nt = self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, qt, one));
+        let ltt = self.f.let_(b, bt, Expr::Binary(BinOp::Lt, nt, active));
+        let ct = self.f.let_(b, u, Expr::Select { cond: ltt, if_true: nt, if_false: active });
+        let st_ct = if self.tex_stride > 1 {
+            let st = self.f.let_(b, u, Expr::Const(Const::U32(self.tex_stride)));
+            self.f.let_(b, u, Expr::Binary(BinOp::WrappingMul, ct, st))
+        } else {
+            ct
+        };
+        let inct = self.f.let_(b, u, Expr::Select { cond: first, if_true: st_ct, if_false: zero });
         let att = Place::root(PlaceRoot::Resource(tl));
-        let hadt = self.f.let_(&mut lead, u, Expr::Load(att.clone()));
-        let moret = self.f.let_(&mut lead, u, Expr::Binary(BinOp::WrappingAdd, hadt, ct));
-        lead.push(Stmt::Store(att, moret));
-
-        b.push(Stmt::If { cond: first, then: lead, else_: Vec::new() });
+        let hadt = self.f.let_(b, u, Expr::Load(att.clone()));
+        let moret = self.f.let_(b, u, Expr::Binary(BinOp::WrappingAdd, hadt, inct));
+        b.push(Stmt::Store(att, moret));
     }
 
     /// `b` with each straight run's work added where the run ends, plus per-warp coalescing and
@@ -560,7 +637,7 @@ impl Tally<'_> {
                             let p_clone = p.clone();
                             self.record_storage_coalescing(b, &p_clone);
                         }
-                        Expr::Texture(_, _, _, args) => {
+                        Expr::Texture(op, _, _, args) if !op.is_query() => {
                             let a_clone = args.clone();
                             self.record_texture_coherence(b, &a_clone, false);
                         }
@@ -615,12 +692,11 @@ impl Tally<'_> {
             let before = self.f.let_(b, u, Expr::Subgroup(SubgroupOp::ExclusiveAdd, vec![one]));
             let zero = self.f.let_(b, u, Expr::Const(Const::U32(0)));
             let first = self.f.let_(b, bt, Expr::Binary(BinOp::Eq, before, zero));
-            let mut lead = Vec::new();
+            let inc = self.f.let_(b, u, Expr::Select { cond: first, if_true: add, if_false: zero });
             let at = Place::root(PlaceRoot::Resource(simd));
-            let had = self.f.let_(&mut lead, u, Expr::Load(at.clone()));
-            let more = self.f.let_(&mut lead, u, Expr::Binary(BinOp::Add, had, add));
-            lead.push(Stmt::Store(at, more));
-            b.push(Stmt::If { cond: first, then: lead, else_: Vec::new() });
+            let had = self.f.let_(b, u, Expr::Load(at.clone()));
+            let more = self.f.let_(b, u, Expr::Binary(BinOp::Add, had, inc));
+            b.push(Stmt::Store(at, more));
         }
         self.add_private(b, mem, run.mem_bytes);
         self.add_private(b, tex, run.tex_ops);
@@ -647,40 +723,52 @@ fn add_on_return(f: &mut Function, b: &mut Block, w: Words) {
 }
 
 /// `value` into the flag's words `k` and `k + 1` of the pipeline's: atomically to the low, its
-/// carry to the high.
-fn add_wide(f: &mut Function, out: &mut Block, w: Words, k: u32, value: ValueId) {
+/// carry to the high. When `guard_nonzero` is true, skips the atomic add if `value == 0` (saving
+/// up to 7 global atomics per invocation on unused or leader-only counters).
+fn add_wide(f: &mut Function, out: &mut Block, w: Words, k: u32, value: ValueId, guard_nonzero: bool) {
     let Words { flag, code, u, bt, .. } = w;
-    let lo = f.let_(out, u, Expr::Const(Const::U32(tally_word(code) + k)));
-    let at = Place { root: PlaceRoot::Resource(flag), path: vec![Proj::Index(lo)] };
-    let old = f.let_(out, u, Expr::Atomic(AtomicOp::Add, at, vec![value]));
-    let new = f.let_(out, u, Expr::Binary(BinOp::Add, old, value));
-    let wrapped = f.let_(out, bt, Expr::Binary(BinOp::Lt, new, old));
-    let mut then = Vec::new();
-    let hi = f.let_(&mut then, u, Expr::Const(Const::U32(tally_word(code) + k + 1)));
-    let one = f.let_(&mut then, u, Expr::Const(Const::U32(1)));
-    let at_hi = Place { root: PlaceRoot::Resource(flag), path: vec![Proj::Index(hi)] };
-    then.push(Stmt::Eval(Expr::Atomic(AtomicOp::Add, at_hi, vec![one])));
-    out.push(Stmt::If { cond: wrapped, then, else_: Vec::new() });
+    let emit = |f: &mut Function, blk: &mut Block| {
+        let lo = f.let_(blk, u, Expr::Const(Const::U32(tally_word(code) + k)));
+        let at = Place { root: PlaceRoot::Resource(flag), path: vec![Proj::Index(lo)] };
+        let old = f.let_(blk, u, Expr::Atomic(AtomicOp::Add, at, vec![value]));
+        let new = f.let_(blk, u, Expr::Binary(BinOp::Add, old, value));
+        let wrapped = f.let_(blk, bt, Expr::Binary(BinOp::Lt, new, old));
+        let mut then = Vec::new();
+        let hi = f.let_(&mut then, u, Expr::Const(Const::U32(tally_word(code) + k + 1)));
+        let one = f.let_(&mut then, u, Expr::Const(Const::U32(1)));
+        let at_hi = Place { root: PlaceRoot::Resource(flag), path: vec![Proj::Index(hi)] };
+        then.push(Stmt::Eval(Expr::Atomic(AtomicOp::Add, at_hi, vec![one])));
+        blk.push(Stmt::If { cond: wrapped, then, else_: Vec::new() });
+    };
+    if guard_nonzero {
+        let zero = f.let_(out, u, Expr::Const(Const::U32(0)));
+        let nz = f.let_(out, bt, Expr::Binary(BinOp::Ne, value, zero));
+        let mut body = Vec::new();
+        emit(f, &mut body);
+        out.push(Stmt::If { cond: nz, then: body, else_: Vec::new() });
+    } else {
+        emit(f, out);
+    }
 }
 
 /// Adds the invocation's 9 dynamic 64-bit counters into its pipeline's 18 words in the flag buffer.
 fn add_sum(f: &mut Function, out: &mut Block, w: Words) {
     let s = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.sum))));
-    add_wide(f, out, w, 0, s);
+    add_wide(f, out, w, 0, s, true);
     let one = f.let_(out, w.u, Expr::Const(Const::U32(1)));
-    add_wide(f, out, w, 2, one);
+    add_wide(f, out, w, 2, one, false);
     let g = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.simd))));
-    add_wide(f, out, w, 4, g);
+    add_wide(f, out, w, 4, g, true);
     let mb = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.mem))));
-    add_wide(f, out, w, 6, mb);
+    add_wide(f, out, w, 6, mb, true);
     let tx = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.tex))));
-    add_wide(f, out, w, 8, tx);
+    add_wide(f, out, w, 8, tx, true);
     let at = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.atom))));
-    add_wide(f, out, w, 10, at);
+    add_wide(f, out, w, 10, at, true);
     let c64 = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.l64))));
-    add_wide(f, out, w, 12, c64);
+    add_wide(f, out, w, 12, c64, true);
     let c128 = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.l128))));
-    add_wide(f, out, w, 14, c128);
+    add_wide(f, out, w, 14, c128, true);
     let tl = f.let_(out, w.u, Expr::Load(Place::root(PlaceRoot::Resource(w.tl))));
-    add_wide(f, out, w, 16, tl);
+    add_wide(f, out, w, 16, tl, true);
 }

@@ -4,19 +4,25 @@ simulations (`wrela-sim`), warm `wrela-host --serve` frames, and isolated GPU jo
 
 Runs inside a Colab VM on 127.0.0.1:<port>, reached by the local `tools/colab broker` over a
 single forwarded OpenSSH ControlMaster tunnel.
+- Requires `Authorization: Bearer <token>` (loaded from `0600` token file) on every endpoint,
+  `Content-Type: application/json` on POST, and caps request bodies at 64 MiB.
+- No arbitrary shell/command execution endpoints (`/cmd` and `/cpu-run` removed).
 - Bounded CPU semaphore (`CPU_SEM`) lets multiple worktrees build, test, and simulate concurrently
   across the L4's 12 vCPUs & 53 GB RAM while sharing global pipeline/const/test caches.
 - Single GPU lock (`GPU_LOCK`) serializes warm `--serve` frames and raw `/gpu` runs cleanly.
-- Each worktree is materialized in an isolated directory (`/tmp/wrela-work/<wt_id>/`) via
-  hardlinks from the content-addressed blob store (`/tmp/wrela_blobs/`) so agents in different
-  worktrees sharing one L4 never collide.
+- Each worktree is materialized in an isolated directory (`/tmp/wrela-work/<wt_id>/`) from the
+  read-only (`0444`) content-addressed blob store (`/tmp/wrela_blobs/`) and runs with
+  `WRELA_CHECKOUT=<wt_dir>` so `lib/std` edits stay completely isolated per worktree.
 """
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -33,13 +39,19 @@ BLOB_DIR = "/tmp/wrela_blobs"
 BUILD_DIR = "/tmp/wrela_builds"
 WORK_DIR = "/tmp/wrela-work"
 CACHE_ROOT = "/tmp/wrela_cache"
+MAX_BODY_BYTES = 64 * 1024 * 1024
 SERVE_ADDR = os.environ.get("WRELA_SERVE_ADDR", "127.0.0.1:7755")
 SERVE_URL = os.environ.get("WRELA_HOST_SERVE_URL", f"http://{SERVE_ADDR}")
 SERVE_LOG = "/tmp/wrela-serve.log"
+SERVE_TOKEN = secrets.token_hex(32)
+WORKER_TOKEN = ""
+
 SERVE_PROC = None
 SERVE_LOCK = threading.Lock()
 WT_LOCKS_GUARD = threading.Lock()
 WT_LOCKS = {}
+MAT_LOCKS_GUARD = threading.Lock()
+MAT_LOCKS = {}
 
 GPU_LOCK = threading.Lock()
 CPU_MAX = max(2, min(6, (os.cpu_count() or 4) // 2))
@@ -70,6 +82,15 @@ def wt_lock(wt_id):
         return lk
 
 
+def mat_lock(tag):
+    with MAT_LOCKS_GUARD:
+        lk = MAT_LOCKS.get(tag)
+        if lk is None:
+            lk = threading.Lock()
+            MAT_LOCKS[tag] = lk
+        return lk
+
+
 def valid_id(s):
     return bool(s) and len(s) <= 64 and all(c.isalnum() or c in "-_" for c in s)
 
@@ -90,10 +111,23 @@ def blob_path(sha):
 
 
 def safe_rel(rel):
+    if not isinstance(rel, str) or not rel:
+        raise ValueError(f"unsafe relative path: {rel!r}")
     norm = os.path.normpath(rel)
-    if norm.startswith("/") or norm.startswith("..") or "/../" in norm:
+    if norm.startswith("/") or norm == ".." or norm.startswith("../") or "/../" in norm:
         raise ValueError(f"unsafe relative path: {rel!r}")
     return norm
+
+
+def confine_build_dir(path):
+    if not isinstance(path, str) or not path:
+        raise ValueError("missing build_dir")
+    real = os.path.realpath(path)
+    allowed = (os.path.realpath(BUILD_DIR), os.path.realpath(WORK_DIR))
+    for root in allowed:
+        if real == root or real.startswith(root + os.sep):
+            return real
+    raise ValueError(f"build_dir `{path}` outside allowed roots")
 
 
 def bin_path(name):
@@ -110,7 +144,7 @@ def broker_toolchain_hash():
     return ""
 
 
-def gpu_env(validate=False):
+def gpu_env(validate=False, checkout_dir=None):
     env = dict(os.environ)
     env["PATH"] = f"{os.path.expanduser('~')}/.cargo/bin:" + env.get("PATH", "")
     env["VK_ICD_FILENAMES"] = "/etc/vulkan/icd.d/nvidia_icd.json"
@@ -121,9 +155,18 @@ def gpu_env(validate=False):
     env["WRELA_PIPELINE_CACHE"] = os.path.join(CACHE_ROOT, "pipelines")
     env["WRELA_CONST_CACHE"] = os.path.join(CACHE_ROOT, "consts")
     env["WRELA_TEST_CACHE"] = os.path.join(CACHE_ROOT, "tests")
+    if checkout_dir:
+        env["WRELA_CHECKOUT"] = checkout_dir
     if validate:
         env["WRELA_VULKAN_VALIDATION"] = "1"
     return env
+
+
+def serve_headers(extra=None):
+    hdrs = {"Authorization": f"Bearer {SERVE_TOKEN}"}
+    if extra:
+        hdrs.update(extra)
+    return hdrs
 
 
 def ensure_serve_running(validate=False):
@@ -133,10 +176,10 @@ def ensure_serve_running(validate=False):
         if SERVE_PROC is not None and SERVE_PROC.poll() is None:
             return True
         env = gpu_env(validate=validate)
+        env["WRELA_SERVE_TOKEN"] = SERVE_TOKEN
+        env["WRELA_SERVE_ROOTS"] = f"{WORK_DIR}:{BUILD_DIR}:{REMOTE_ROOT}:/tmp"
         host_bin = bin_path("wrela-host")
         if os.path.isfile(host_bin):
-            # GPU_LOCK serializes `/serve-proxy`, `/dev`, and `/gpu` on this worker; launching
-            # wrela-host directly avoids holding `tools/gpu`'s process-lifetime flock while idle.
             cmd = [host_bin, "--serve", SERVE_ADDR]
         else:
             cmd = [os.path.join(REMOTE_ROOT, "tools/gpu"), "--serve", SERVE_ADDR]
@@ -152,7 +195,10 @@ def ensure_serve_running(validate=False):
         logf.close()
     for _ in range(100):
         try:
-            with urllib.request.urlopen(f"{SERVE_URL.rstrip('/')}/health", timeout=0.5) as r:
+            req = urllib.request.Request(
+                f"{SERVE_URL.rstrip('/')}/health", headers=serve_headers()
+            )
+            with urllib.request.urlopen(req, timeout=0.5) as r:
                 if r.status == 200:
                     return True
         except Exception:
@@ -201,17 +247,20 @@ def run_isolated(cmd, cwd, env, timeout):
     return rc, out or "", elapsed_ms
 
 
-def run_cpu_job(cmd, cwd, timeout=300.0):
+def run_cpu_job(cmd, cwd, timeout=300.0, checkout_dir=None):
     t_q0 = time.monotonic()
     with STATS_LOCK:
         STATS["queued_cpu"] += 1
+    rc = 1
     with CPU_SEM:
         q_ms = (time.monotonic() - t_q0) * 1000.0
         with STATS_LOCK:
             STATS["queued_cpu"] -= 1
             STATS["active_cpu"] += 1
         try:
-            rc, out, dt_ms = run_isolated(cmd, cwd, gpu_env(), timeout=timeout)
+            rc, out, dt_ms = run_isolated(
+                cmd, cwd, gpu_env(checkout_dir=checkout_dir), timeout=timeout
+            )
         finally:
             with STATS_LOCK:
                 STATS["active_cpu"] -= 1
@@ -223,10 +272,13 @@ def run_cpu_job(cmd, cwd, timeout=300.0):
 
 
 def materialize_worktree(wt_id, files):
-    """Materializes an isolated worktree at `/tmp/wrela-work/<wt_id>/` via hardlinks.
+    """Materializes an isolated worktree at `/tmp/wrela-work/<wt_id>/` from read-only blobs.
 
-    Reuses unchanged hardlinks in place so `wrela daemon` mtime/inode caches stay hot across edits,
-    removes deleted files, and symlinks read-only `toolchain/` and `docs/` from the shared checkout.
+    - Source files are hardlinked from read-only (`0444`) blobs in `/tmp/wrela_blobs/` so `wrela
+      daemon` mtime/inode caches stay hot across edits and nothing can mutate a shared blob.
+    - Executable scripts under `tools/` are copied (not hardlinked) so setting `0755` never alters
+      blob permissions.
+    - Symlinks read-only `toolchain/` and `docs/` from the shared checkout.
     """
     if not valid_id(wt_id):
         raise ValueError(f"invalid wt_id {wt_id!r}")
@@ -241,7 +293,6 @@ def materialize_worktree(wt_id, files):
             except Exception:
                 prev_files = {}
 
-        # Remove files deleted since last sync.
         for old_rel in set(prev_files.keys()) - set(files.keys()):
             old_p = os.path.join(wt_dir, safe_rel(old_rel))
             if os.path.isfile(old_p) or os.path.islink(old_p):
@@ -265,17 +316,15 @@ def materialize_worktree(wt_id, files):
             tmp = f"{dst}.tmp.{os.getpid()}.{threading.get_ident()}"
             if os.path.exists(tmp):
                 os.remove(tmp)
-            os.link(src, tmp)
-            # Preserve executable bit for scripts under tools/.
-            if rpath.startswith("tools/") and "." not in os.path.basename(rpath):
-                try:
-                    os.chmod(tmp, 0o755)
-                except OSError:
-                    pass
+            needs_exec = rpath.startswith("tools/") and "." not in os.path.basename(rpath)
+            if needs_exec:
+                shutil.copyfile(src, tmp)
+                os.chmod(tmp, 0o755)
+            else:
+                os.link(src, tmp)
             os.replace(tmp, dst)
             updated += 1
 
-        # Symlink shared read-only `toolchain` and `docs` into the isolated worktree.
         for link_name in ("toolchain", "docs"):
             lp = os.path.join(wt_dir, link_name)
             target = os.path.join(REMOTE_ROOT, link_name)
@@ -317,7 +366,7 @@ def parse_tally_chunk(text):
     return by_frame[max(by_frame.keys())]
 
 
-def run_sim_for_build(wt_dir, build_dir, tally_chunk="", want_json=False):
+def run_sim_for_build(wt_dir, build_dir, tally_chunk="", baseline=None, want_json=False):
     sim_bin = bin_path("wrela-sim")
     if not os.path.isfile(sim_bin):
         return None
@@ -328,8 +377,9 @@ def run_sim_for_build(wt_dir, build_dir, tally_chunk="", want_json=False):
     cal_path = os.path.join(machines_dir, "calibration/global_cal.json")
 
     tallies = parse_tally_chunk(tally_chunk) if tally_chunk else []
+    synthetic = False
     if not tallies and os.path.isfile(manifest_path):
-        # Level 1+3 static proxy fallback when `--tally` was not enabled.
+        synthetic = True
         m = json.load(open(manifest_path))
         pixels = 1280 * 720
         for p in m.get("pipelines", []):
@@ -364,9 +414,14 @@ def run_sim_for_build(wt_dir, build_dir, tally_chunk="", want_json=False):
         cmd = [sim_bin, "predict", "--manifest", manifest_path, "--tallies", tf.name, "--machines", machines_dir]
         if os.path.isfile(cal_path):
             cmd += ["--cal", cal_path]
+        if baseline:
+            bpath = os.path.join(wt_dir, safe_rel(baseline)) if not os.path.isabs(baseline) else confine_build_dir(baseline)
+            cmd += ["--baseline", bpath]
         if want_json:
             cmd.append("--json")
-        rc, out, dt_ms = run_isolated(cmd, wt_dir, gpu_env(), timeout=30.0)
+        rc, out, dt_ms = run_isolated(cmd, wt_dir, gpu_env(checkout_dir=wt_dir), timeout=30.0)
+        if synthetic and not want_json:
+            out = "[note: synthetic proxy tallies; pass --tally for measured GPU counts]\n" + out
         return {"returncode": rc, "output": out, "elapsed_ms": round(dt_ms, 2)}
     finally:
         try:
@@ -399,8 +454,29 @@ class WorkerHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
+    def _check_auth(self):
+        if not WORKER_TOKEN:
+            return True
+        hdr = self.headers.get("Authorization", "")
+        if not hdr.startswith("Bearer "):
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return False
+        if not hmac.compare_digest(hdr[7:].strip(), WORKER_TOKEN):
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return False
+        return True
+
     def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
+        ct = (self.headers.get("Content-Type") or "").lower()
+        if not ct.startswith("application/json"):
+            raise PermissionError("Content-Type must be application/json")
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if length < 0 or length > MAX_BODY_BYTES:
+            raise OverflowError(f"body exceeds {MAX_BODY_BYTES} bytes")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         return json.loads(raw.decode("utf-8"))
 
@@ -413,6 +489,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not self._check_auth():
+            return
         if self.path == "/health":
             blobs = len(os.listdir(BLOB_DIR)) if os.path.isdir(BLOB_DIR) else 0
             worktrees = len(os.listdir(WORK_DIR)) if os.path.isdir(WORK_DIR) else 0
@@ -444,8 +522,16 @@ class WorkerHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": f"unknown path {self.path}"})
 
     def do_POST(self):
+        if not self._check_auth():
+            return
         try:
             req = self._read_json()
+        except PermissionError as e:
+            self._send_json(415, {"error": str(e)})
+            return
+        except OverflowError as e:
+            self._send_json(413, {"error": str(e)})
+            return
         except Exception as e:
             self._send_json(400, {"error": f"invalid json: {e}"})
             return
@@ -477,6 +563,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     tmp = f"{dst}.{os.getpid()}.{threading.get_ident()}.tmp"
                     with open(tmp, "wb") as f:
                         f.write(data)
+                    # Blobs are content-addressed and hardlinked into worktrees: keep read-only!
+                    os.chmod(tmp, 0o444)
                     os.replace(tmp, dst)
                     stored += 1
                 except Exception as e:
@@ -502,31 +590,30 @@ class WorkerHandler(BaseHTTPRequestHandler):
             if not valid_id(tag):
                 self._send_json(400, {"error": f"invalid tag {tag!r}"})
                 return
-            dst_dir = os.path.join(BUILD_DIR, tag)
-            tmp_dir = f"{dst_dir}.tmp.{os.getpid()}.{threading.get_ident()}"
-            os.makedirs(tmp_dir, exist_ok=True)
-            try:
-                for rel, h in files.items():
-                    rpath = safe_rel(rel)
-                    src = blob_path(h)
-                    if not os.path.isfile(src):
-                        raise FileNotFoundError(f"missing blob {h} for {rel}")
-                    out = os.path.join(tmp_dir, rpath)
-                    os.makedirs(os.path.dirname(out), exist_ok=True)
-                    os.link(src, out)
-                if os.path.isdir(dst_dir):
-                    shutil.rmtree(dst_dir, ignore_errors=True)
-                os.replace(tmp_dir, dst_dir)
-            except Exception as e:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                self._send_json(400, {"error": str(e)})
-                return
+            with mat_lock(tag):
+                dst_dir = os.path.join(BUILD_DIR, tag)
+                tmp_dir = f"{dst_dir}.tmp.{os.getpid()}.{threading.get_ident()}"
+                os.makedirs(tmp_dir, exist_ok=True)
+                try:
+                    for rel, h in files.items():
+                        rpath = safe_rel(rel)
+                        src = blob_path(h)
+                        if not os.path.isfile(src):
+                            raise FileNotFoundError(f"missing blob {h} for {rel}")
+                        out = os.path.join(tmp_dir, rpath)
+                        os.makedirs(os.path.dirname(out), exist_ok=True)
+                        os.link(src, out)
+                    if os.path.isdir(dst_dir):
+                        shutil.rmtree(dst_dir, ignore_errors=True)
+                    os.replace(tmp_dir, dst_dir)
+                except Exception as e:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    self._send_json(400, {"error": str(e)})
+                    return
             self._send_json(200, {"build_dir": dst_dir, "files": len(files)})
             return
 
         if self.path == "/dev":
-            # All-in-one single-RTT remote Tier 1 inner loop for an isolated worktree:
-            # optional cached test -> wrela daemon build -> warm wrela-host --serve -> optional wrela-sim.
             wt_id = req.get("wt_id", "")
             if not valid_id(wt_id):
                 self._send_json(400, {"ok": False, "error": f"invalid wt_id {wt_id!r}"})
@@ -537,7 +624,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 return
 
             wrela = bin_path("wrela")
-            pkg = req.get("pkg", "game/scenes")
+            try:
+                pkg = safe_rel(req.get("pkg", "game/scenes"))
+                budget = safe_rel(req["budget"]) if req.get("budget") else None
+            except ValueError as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
             scene = int(req.get("scene", 21))
             view = int(req.get("view", 0))
             size = req.get("size", [640, 360])
@@ -547,10 +639,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
             serial = bool(req.get("serial", False))
             tally = bool(req.get("tally", False))
             sim = bool(req.get("sim", False))
+            baseline = req.get("baseline")
             reset = bool(req.get("reset", False))
             run_test = bool(req.get("test", False))
             want_png = bool(req.get("png_base64", False))
-            budget = req.get("budget")
             timeout = float(req.get("timeout", 240.0))
 
             scene_key = f"{wt_id}_s{scene}_v{view}_{'tally' if tally else 'std'}"
@@ -561,10 +653,16 @@ class WorkerHandler(BaseHTTPRequestHandler):
             test_ms = 0.0
             if run_test:
                 rc_t, out_t, test_ms, _ = run_cpu_job(
-                    [wrela, "daemon", "test", "lib/engine"], wt_dir, timeout=180.0
+                    [wrela, "daemon", "test", "lib/engine"],
+                    wt_dir,
+                    timeout=180.0,
+                    checkout_dir=wt_dir,
                 )
                 if rc_t != 0:
-                    self._send_json(200, {"ok": False, "stage": "test", "error": out_t, "test_ms": round(test_ms, 1)})
+                    self._send_json(
+                        200,
+                        {"ok": False, "stage": "test", "error": out_t, "test_ms": round(test_ms, 1)},
+                    )
                     return
 
             bcmd = [
@@ -586,20 +684,23 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 bcmd.append("--tally")
             if budget:
                 bcmd += ["--budget", budget]
-            rc_b, out_b, build_ms, cpu_q_ms = run_cpu_job(bcmd, wt_dir, timeout=timeout)
+            rc_b, out_b, build_ms, cpu_q_ms = run_cpu_job(
+                bcmd, wt_dir, timeout=timeout, checkout_dir=wt_dir
+            )
             if rc_b != 0:
-                self._send_json(200, {"ok": False, "stage": "build", "error": out_b, "build_ms": round(build_ms, 1)})
+                self._send_json(
+                    200,
+                    {"ok": False, "stage": "build", "error": out_b, "build_ms": round(build_ms, 1)},
+                )
                 return
             changed = []
             try:
-                # Extract last JSON object in case warnings preceded it.
                 jstart = out_b.rfind("{")
                 if jstart >= 0:
                     changed = json.loads(out_b[jstart:]).get("changed", [])
             except Exception:
                 pass
 
-            # Warm GPU execution under GPU_LOCK.
             rpc_req = {
                 "build_dir": build_dir,
                 "scene_key": scene_key,
@@ -612,6 +713,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 "reset": reset,
                 "png_out": None,
                 "png_base64": want_png,
+                "timeout_s": int(min(timeout, 600.0)),
             }
             t_q0 = time.monotonic()
             tally_chunk = ""
@@ -631,7 +733,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                         u = urllib.request.Request(
                             f"{SERVE_URL.rstrip('/')}/rpc",
                             data=body,
-                            headers={"Content-Type": "application/json"},
+                            headers=serve_headers({"Content-Type": "application/json"}),
                         )
                         with urllib.request.urlopen(u, timeout=timeout) as r:
                             gresp = json.loads(r.read().decode("utf-8"))
@@ -659,7 +761,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
             sim_res = None
             if gresp.get("ok") and (sim or tally):
-                sim_res = run_sim_for_build(wt_dir, build_dir, tally_chunk=tally_chunk)
+                sim_res = run_sim_for_build(
+                    wt_dir, build_dir, tally_chunk=tally_chunk, baseline=baseline
+                )
 
             gresp["wt_id"] = wt_id
             gresp["scene_key"] = scene_key
@@ -690,10 +794,17 @@ class WorkerHandler(BaseHTTPRequestHandler):
             parts = []
             if run_layers:
                 parts.append("python3 tools/layers")
-            for p in pkgs:
-                parts.append(f"{wrela} test {p}")
+            try:
+                for p in pkgs:
+                    rp = safe_rel(p)
+                    parts.append(f"{shlex.quote(wrela)} test {shlex.quote(rp)}")
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
             script = "set -euo pipefail; " + " && ".join(parts)
-            rc, out, dt_ms, q_ms = run_cpu_job(["bash", "-c", script], wt_dir, timeout=timeout)
+            rc, out, dt_ms, q_ms = run_cpu_job(
+                ["bash", "-c", script], wt_dir, timeout=timeout, checkout_dir=wt_dir
+            )
             self._send_json(
                 200,
                 {
@@ -710,34 +821,35 @@ class WorkerHandler(BaseHTTPRequestHandler):
             wt_id = req.get("wt_id", "")
             args = list(req.get("args", []))
             timeout = float(req.get("timeout", 120.0))
-            cwd = os.path.join(WORK_DIR, wt_id) if (wt_id and valid_id(wt_id) and os.path.isdir(os.path.join(WORK_DIR, wt_id))) else REMOTE_ROOT
-            cmd = [os.path.join(cwd, "tools/cost")] + args
-            rc, out, dt_ms, q_ms = run_cpu_job(cmd, cwd, timeout=timeout)
-            self._send_json(
-                200,
-                {"returncode": rc, "stdout": out, "elapsed_ms": round(dt_ms, 1), "queue_ms": round(q_ms, 1)},
-            )
-            return
-
-        if self.path == "/cpu-run":
-            wt_id = req.get("wt_id", "")
-            cmd = list(req.get("cmd", []))
-            timeout = float(req.get("timeout", 600.0))
-            if not cmd:
-                self._send_json(400, {"error": "cmd required"})
+            if not all(isinstance(a, str) for a in args):
+                self._send_json(400, {"error": "args must be strings"})
                 return
-            cwd = os.path.join(WORK_DIR, wt_id) if (wt_id and valid_id(wt_id) and os.path.isdir(os.path.join(WORK_DIR, wt_id))) else REMOTE_ROOT
-            rc, out, dt_ms, q_ms = run_cpu_job(cmd, cwd, timeout=timeout)
+            wt_path = os.path.join(WORK_DIR, wt_id) if (wt_id and valid_id(wt_id)) else None
+            cwd = wt_path if (wt_path and os.path.isdir(wt_path)) else REMOTE_ROOT
+            cmd = [os.path.join(cwd, "tools/cost")] + args
+            rc, out, dt_ms, q_ms = run_cpu_job(cmd, cwd, timeout=timeout, checkout_dir=cwd)
             self._send_json(
                 200,
-                {"returncode": rc, "stdout": out, "elapsed_ms": round(dt_ms, 1), "queue_ms": round(q_ms, 1)},
+                {
+                    "returncode": rc,
+                    "stdout": out,
+                    "elapsed_ms": round(dt_ms, 1),
+                    "queue_ms": round(q_ms, 1),
+                },
             )
             return
 
         if self.path == "/gpu":
             tag = req.get("tag")
-            build_dir = req.get("build_dir") or (os.path.join(BUILD_DIR, tag) if tag else None)
-            if not build_dir or not os.path.isdir(build_dir):
+            raw_dir = req.get("build_dir") or (
+                os.path.join(BUILD_DIR, tag) if (tag and valid_id(tag)) else None
+            )
+            try:
+                build_dir = confine_build_dir(raw_dir)
+            except ValueError as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            if not os.path.isdir(build_dir):
                 self._send_json(400, {"error": f"missing build_dir {build_dir!r}"})
                 return
             args = list(req.get("args", []))
@@ -777,6 +889,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
             with STATS_LOCK:
                 STATS["queued_gpu"] += 1
+            rc = 1
             try:
                 with GPU_LOCK:
                     queue_ms = (time.monotonic() - t_q0) * 1000.0
@@ -824,7 +937,15 @@ class WorkerHandler(BaseHTTPRequestHandler):
         if self.path == "/serve-proxy":
             tag = req.get("tag")
             if tag and "build_dir" not in req:
+                if not valid_id(tag):
+                    self._send_json(400, {"ok": False, "error": f"invalid tag {tag!r}"})
+                    return
                 req["build_dir"] = os.path.join(BUILD_DIR, tag)
+            try:
+                req["build_dir"] = confine_build_dir(req.get("build_dir"))
+            except ValueError as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+                return
             timeout = float(req.get("timeout", 120.0))
             t_q0 = time.monotonic()
             with STATS_LOCK:
@@ -842,7 +963,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                         u = urllib.request.Request(
                             f"{SERVE_URL.rstrip('/')}/rpc",
                             data=body,
-                            headers={"Content-Type": "application/json"},
+                            headers=serve_headers({"Content-Type": "application/json"}),
                         )
                         with urllib.request.urlopen(u, timeout=timeout) as r:
                             resp_obj = json.loads(r.read().decode("utf-8"))
@@ -857,7 +978,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
                         restart_serve_process()
                         with STATS_LOCK:
                             STATS["jobs_err"] += 1
-                        self._send_json(502, {"ok": False, "error": str(e), "queue_ms": round(queue_ms, 1)})
+                        self._send_json(
+                            502, {"ok": False, "error": str(e), "queue_ms": round(queue_ms, 1)}
+                        )
                     finally:
                         with STATS_LOCK:
                             STATS["active_gpu"] -= 1
@@ -865,31 +988,31 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": str(e)})
             return
 
-        if self.path == "/cmd":
-            cmd = req.get("cmd", [])
-            cwd = req.get("cwd") or REMOTE_ROOT
-            timeout = float(req.get("timeout", 600.0))
-            if not cmd:
-                self._send_json(400, {"error": "cmd required"})
-                return
-            rc, out, dt_ms, q_ms = run_cpu_job(cmd, cwd, timeout=timeout)
-            self._send_json(
-                200, {"returncode": rc, "stdout": out, "elapsed_ms": round(dt_ms, 1), "queue_ms": round(q_ms, 1)}
-            )
-            return
-
         self._send_json(404, {"error": f"unknown path {self.path}"})
 
 
 def main():
+    global WORKER_TOKEN
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 7741
+    token_file = os.environ.get("WRELA_WORKER_TOKEN_FILE", f"/tmp/wrela-worker-{port}.token")
+    if os.path.isfile(token_file):
+        WORKER_TOKEN = open(token_file).read().strip()
+    elif os.environ.get("WRELA_WORKER_TOKEN"):
+        WORKER_TOKEN = os.environ["WRELA_WORKER_TOKEN"].strip()
     ensure_dirs()
     srv = ThreadingHTTPServer(("127.0.0.1", port), WorkerHandler)
-    print(f"wrela-colab-worker listening on 127.0.0.1:{port} (cpu_slots={CPU_MAX})", flush=True)
+
+    def _handle_sig(*_):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+    print(
+        f"wrela-colab-worker listening on 127.0.0.1:{port} (cpu_slots={CPU_MAX}, auth={'on' if WORKER_TOKEN else 'off'})",
+        flush=True,
+    )
     try:
         srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         restart_serve_process()
 

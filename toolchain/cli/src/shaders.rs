@@ -57,20 +57,27 @@ pub fn run(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(arr) = v.get("changed").and_then(|c| c.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        only.push(s.to_string());
-                    }
-                }
-            } else if let Some(arr) = v.as_array() {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        only.push(s.to_string());
-                    }
-                }
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: invalid JSON in `{}`: {e}", df.display());
+                return ExitCode::from(2);
             }
+        };
+        let arr = v.get("changed").and_then(|c| c.as_array()).or_else(|| v.as_array());
+        let Some(arr) = arr else {
+            eprintln!(
+                "error: `{}` must be a JSON array of filenames or an object with a `changed` array",
+                df.display()
+            );
+            return ExitCode::from(2);
+        };
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                eprintln!("error: `{}` contains a non-string entry in changed list", df.display());
+                return ExitCode::from(2);
+            };
+            only.push(s.to_string());
         }
     }
     let mut shaders: Vec<(String, Tool)> = if filter_active {

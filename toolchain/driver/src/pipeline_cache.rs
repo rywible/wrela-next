@@ -90,6 +90,17 @@ pub(crate) fn exe_sha256() -> Option<[u8; 32]> {
     })
 }
 
+/// Returns the running compiler binary's SHA-256 hex digest (computed once and cached on first
+/// call; call early at process startup before the binary on disk can be replaced).
+pub fn exe_sha256_hex() -> Option<String> {
+    let bytes = exe_sha256()?;
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Some(out)
+}
+
 pub(crate) fn std_sources_sha256(sources: &SourceMap) -> [u8; 32] {
     let mut h = Sha256::new();
     for (id, file) in sources.files() {
@@ -379,7 +390,7 @@ fn write_atomic(dir: &Path, key: &str, ext: &str, bytes: &[u8]) {
     {
         return;
     }
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &dst).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }

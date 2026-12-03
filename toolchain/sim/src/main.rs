@@ -13,7 +13,7 @@ use wrela_sim::machine;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  wrela-sim diff <old-manifest.json> <new-manifest.json> [--json]\n  wrela-sim predict --manifest <manifest.json> --tallies <tallies.json> --machines <dir> [--cal <cal.json>] [--baseline <prev.json>] [--json]\n  wrela-sim calibrate --manifest <manifest.json> --dataset <dataset.json> --machines <dir> [--write-cal <cal.json>] [--json]"
+        "usage:\n  wrela-sim diff <old-manifest.json> <new-manifest.json> [--json]\n  wrela-sim predict --manifest <manifest.json> --tallies <tallies.json> --machines <dir> [--cal <cal.json>] [--baseline <prev.json>] [--vendor-stats <stats.json>] [--json]\n  wrela-sim calibrate --manifest <manifest.json> --dataset <dataset.json> --machines <dir> [--write-cal <cal.json>] [--check-targets] [--json]"
     );
     ExitCode::from(2)
 }
@@ -129,6 +129,7 @@ fn cmd_predict(args: &[String]) -> ExitCode {
     let mut machines_p = None;
     let mut cal_p = None;
     let mut base_p = None;
+    let mut vendor_p = None;
     let mut json = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -138,6 +139,7 @@ fn cmd_predict(args: &[String]) -> ExitCode {
             "--machines" => machines_p = it.next().map(PathBuf::from),
             "--cal" => cal_p = it.next().map(PathBuf::from),
             "--baseline" => base_p = it.next().map(PathBuf::from),
+            "--vendor-stats" => vendor_p = it.next().map(PathBuf::from),
             "--json" => json = true,
             _ => return usage(),
         }
@@ -169,22 +171,51 @@ fn cmd_predict(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let cal: GlobalCalibration = cal_p
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let base: HashMap<String, f64> = base_p
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Vec<dag::FramePrediction>>(&s).ok())
-        .map(|v| v.into_iter().map(|p| (p.machine, p.predicted_ms)).collect())
-        .unwrap_or_default();
+    let cal: GlobalCalibration = match &cal_p {
+        None => GlobalCalibration::default(),
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: calibration `{}`: {e}", p.display());
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let base: HashMap<String, f64> = match &base_p {
+        None => HashMap::new(),
+        Some(p) => match std::fs::read_to_string(p)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Vec<dag::FramePrediction>>(&s).map_err(|e| e.to_string()))
+        {
+            Ok(v) => v.into_iter().map(|p| (p.machine, p.predicted_ms)).collect(),
+            Err(e) => {
+                eprintln!("error: baseline `{}`: {e}", p.display());
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let observed_vendor: Option<HashMap<String, wrela_sim::vendor::ObservedVendorStats>> =
+        match &vendor_p {
+            None => None,
+            Some(p) => match std::fs::read_to_string(p)
+                .map_err(|e| e.to_string())
+                .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+            {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("error: vendor-stats `{}`: {e}", p.display());
+                    return ExitCode::from(2);
+                }
+            },
+        };
 
     let t0 = std::time::Instant::now();
     let preds: Vec<dag::FramePrediction> = machines
         .iter()
-        .map(|m| dag::simulate_frame(m, &manifest.pipelines, &tallies, None, cal))
+        .map(|m| dag::simulate_frame(m, &manifest.pipelines, &tallies, observed_vendor.as_ref(), cal))
         .collect();
     let sim_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -211,7 +242,11 @@ fn cmd_predict(args: &[String]) -> ExitCode {
                 p.tile_spills
             );
         }
-        eprintln!("wrela-sim: replayed {} profiles in {:.2} ms", preds.len(), sim_ms);
+        eprintln!(
+            "wrela-sim (advisory): replayed {} profiles in {:.2} ms",
+            preds.len(),
+            sim_ms
+        );
     }
     ExitCode::SUCCESS
 }
@@ -221,6 +256,7 @@ fn cmd_calibrate(args: &[String]) -> ExitCode {
     let mut dataset_p = None;
     let mut machines_p = None;
     let mut write_cal = None;
+    let mut check_targets = false;
     let mut json = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -229,6 +265,7 @@ fn cmd_calibrate(args: &[String]) -> ExitCode {
             "--dataset" => dataset_p = it.next().map(PathBuf::from),
             "--machines" => machines_p = it.next().map(PathBuf::from),
             "--write-cal" => write_cal = it.next().map(PathBuf::from),
+            "--check-targets" => check_targets = true,
             "--json" => json = true,
             _ => return usage(),
         }
@@ -260,20 +297,38 @@ fn cmd_calibrate(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let n_gpus: std::collections::BTreeSet<&str> =
+        dataset.iter().map(|s| s.machine.as_str()).collect();
     let report = calibrate::leave_one_out(&machines, &manifest.pipelines, &dataset);
-    if let Some(out_p) = &write_cal
-        && let Ok(text) = serde_json::to_string_pretty(&report.global_calibration)
-    {
-        if let Some(parent) = out_p.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    if let Some(out_p) = &write_cal {
+        let text = match serde_json::to_string_pretty(&report.global_calibration) {
+            Ok(t) => format!("{t}\n"),
+            Err(e) => {
+                eprintln!("error: serialize calibration: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if let Some(parent) = out_p.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("error: mkdir `{}`: {e}", parent.display());
+            return ExitCode::from(2);
         }
-        let _ = std::fs::write(out_p, text);
+        // Atomic temp-file + rename so hardlinked blobs are never mutated in place.
+        let tmp = out_p.with_extension(format!("json.{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, out_p)) {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("error: write `{}`: {e}", out_p.display());
+            return ExitCode::from(2);
+        }
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     } else {
         println!(
-            "wrela-sim 4-GPU leave-one-out calibration:\n  calibrated median error: {:.2}% (target <= 6%)\n  held-out unseen GPU median error: {:.2}% (target <= 12%)\n  direction match: {:.1}% (target >= 95%)",
+            "wrela-sim {}-GPU leave-one-out calibration (advisory):\n  calibrated median error: {:.2}% (target <= 6%)\n  held-out unseen GPU median error: {:.2}% (target <= 12%)\n  direction match: {:.1}% (target >= 95%)",
+            n_gpus.len(),
             report.overall_calibrated_median_err_pct,
             report.overall_held_out_median_err_pct,
             report.direction_match_pct
@@ -284,6 +339,13 @@ fn cmd_calibrate(args: &[String]) -> ExitCode {
                 f.held_out_machine, f.train_median_err_pct, f.held_out_median_err_pct
             );
         }
+    }
+    if check_targets
+        && (report.overall_calibrated_median_err_pct > 6.0
+            || report.overall_held_out_median_err_pct > 12.0
+            || report.direction_match_pct < 95.0)
+    {
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }

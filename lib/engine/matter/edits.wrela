@@ -431,12 +431,29 @@ impl WorldEdits {
 pub struct Edited<M>: Copy + GpuData + Eq + StateHash {
     pub base: M,
     pub edits: WorldEdits,
+    pub cached_bound: Bound,
+    pub cached_lip_pad: f32,
 }
 
 /// Composes pure field `base` with `edits` into one `Field<Substance>` that every engine pass
 /// (meshing, SDF clipmap, shadows, GI, swarms, reference) evaluates seamlessly.
 pub fn edited<M: Field<Substance> + StateHash>(base: M, edits: WorldEdits) -> Edited<M> {
-    Edited { base, edits }
+    var b = base.bound()
+    var pad = 0.0
+    let n = min(edits.count, MAX_WORLD_EDITS)
+    for i in 0..MAX_WORLD_EDITS {
+        if i >= n {
+            break
+        }
+        match edits.ops[i].add_bound() {
+            Some(ab) => {
+                b = b.and(ab)
+            },
+            None => {},
+        }
+        pad += 1.25 * max(edits.ops[i].smooth_k(), 0.0)
+    }
+    Edited { base, edits, cached_bound: b, cached_lip_pad: pad }
 }
 
 impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
@@ -476,33 +493,12 @@ impl<M: Field<Substance> + StateHash> Surface for Edited<M> {
     }
 
     fn bound(self) -> Bound {
-        var b = self.base.bound()
-        let n = min(self.edits.count, MAX_WORLD_EDITS)
-        for i in 0..MAX_WORLD_EDITS {
-            if i >= n {
-                break
-            }
-            match self.edits.ops[i].add_bound() {
-                Some(ab) => {
-                    b = b.and(ab)
-                },
-                None => {},
-            }
-        }
-        b
+        self.cached_bound
     }
 
     fn lipschitz(self, near: f32) -> f32 {
         // Every primitive edit is 1-Lipschitz; smooth CSG ops widen scope by at most 1.25 * k.
-        var pad = 0.0
-        let n = min(self.edits.count, MAX_WORLD_EDITS)
-        for i in 0..MAX_WORLD_EDITS {
-            if i >= n {
-                break
-            }
-            pad += 1.25 * max(self.edits.ops[i].smooth_k(), 0.0)
-        }
-        max(self.base.lipschitz(near + pad), 1.0)
+        max(self.base.lipschitz(near + self.cached_lip_pad), 1.0)
     }
 
     fn pruned<F: Copy + fn(vec3) -> vec3>(

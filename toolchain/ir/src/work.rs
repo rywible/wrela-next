@@ -1779,7 +1779,7 @@ pub fn static_cost(m: &Module) -> wrela_abi::manifest::StaticCost {
                         Expr::Load(p) if is_storage(&p.root) => {
                             out.buf_loads = out.buf_loads.saturating_add(1);
                         }
-                        Expr::Texture(_, r, _, _) => {
+                        Expr::Texture(op, r, _, _) if !op.is_query() => {
                             if is_tex3d(*r) {
                                 out.tex3d = out.tex3d.saturating_add(1);
                             } else {

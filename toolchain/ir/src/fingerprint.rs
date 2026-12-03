@@ -53,14 +53,45 @@ pub fn feed_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
     }
 }
 
-/// Feeds every field of a CPU [`Module`] (including exports, messages, state, writable globals,
-/// tasks, and thread entries) for bit-exact caching of `opt::inline_cpu`.
+/// Feeds every field of a CPU [`Module`] (exhaustively destructured so any future field added to
+/// `Module` cannot be silently skipped) for bit-exact caching of `opt::inline_cpu`.
 pub fn feed_cpu_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
     feed_module(m, feed);
+    let Module {
+        types: _,
+        functions: _,
+        resources: _,
+        entry_points: _,
+        exports,
+        data: _,
+        depth_message,
+        stack_message,
+        nan_message,
+        nan_where,
+        nan_values,
+        command_message,
+        state,
+        writable,
+        tasks,
+        thread_entries,
+        exact: _,
+        strict: _,
+        rounded_sqrt: _,
+        audio,
+        tick,
+        input,
+        payload,
+        reload,
+        clock,
+        trace,
+        tool,
+        subgroups: _,
+        unfolded,
+    } = m;
     let mut w = Sink(feed);
-    w.tag(2);
-    w.len(m.exports.len());
-    for (name, f) in &m.exports {
+    w.tag(3);
+    w.len(exports.len());
+    for (name, f) in exports {
         w.str(name);
         w.u32(f.0);
     }
@@ -72,41 +103,60 @@ pub fn feed_cpu_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
         }
         None => w.tag(0),
     };
-    feed_opt_msg(&mut w, m.depth_message);
-    feed_opt_msg(&mut w, m.stack_message);
-    feed_opt_msg(&mut w, m.nan_message);
-    feed_opt_msg(&mut w, m.command_message);
-    w.len(m.nan_where.len());
-    for &(d, len) in &m.nan_where {
+    feed_opt_msg(&mut w, *depth_message);
+    feed_opt_msg(&mut w, *stack_message);
+    feed_opt_msg(&mut w, *nan_message);
+    feed_opt_msg(&mut w, *command_message);
+    w.len(nan_where.len());
+    for &(d, len) in nan_where {
         w.u32(d.0);
         w.u32(len);
     }
-    w.len(m.nan_values.len());
-    for &(fi, vi, (d, len)) in &m.nan_values {
+    w.len(nan_values.len());
+    for &(fi, vi, (d, len)) in nan_values {
         w.u32(fi);
         w.u32(vi);
         w.u32(d.0);
         w.u32(len);
     }
-    match m.state {
+    match state {
         Some(d) => {
             w.tag(1);
             w.u32(d.0);
         }
         None => w.tag(0),
     }
-    w.len(m.writable.len());
-    for d in &m.writable {
+    w.len(writable.len());
+    for d in writable {
         w.u32(d.0);
     }
-    w.len(m.tasks.len());
-    for f in &m.tasks {
+    w.len(tasks.len());
+    for f in tasks {
         w.u32(f.0);
     }
-    w.len(m.thread_entries.len());
-    for (name, f) in &m.thread_entries {
+    w.len(thread_entries.len());
+    for (name, f) in thread_entries {
         w.str(name);
         w.u32(f.0);
+    }
+    w.bool(*audio);
+    w.bool(*tick);
+    w.bool(*input);
+    w.bool(*payload);
+    w.bool(*reload);
+    w.bool(*clock);
+    w.bool(*trace);
+    w.bool(*tool);
+    w.len(unfolded.len());
+    for u in unfolded {
+        w.str(&u.function);
+        match u.at {
+            Some(span) => {
+                w.tag(1);
+                w.span(span);
+            }
+            None => w.tag(0),
+        }
     }
 }
 

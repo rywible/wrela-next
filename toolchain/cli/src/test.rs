@@ -42,23 +42,20 @@ pub fn run(args: &[String]) -> ExitCode {
         Err(status) => return status,
     };
     let filter = filter.first().map(|f| f.as_str());
-    let out = if exact {
-        let name = filter.expect("--exact needs a name");
-        match wrela_driver::test_exact(&args.dir, name, standard_library) {
-            Ok(out) => out,
-            Err(count) => {
-                eprintln!("error: exact test `{name}` has {count} matches; expected one");
-                return ExitCode::from(1);
-            }
+    let out = match wrela_driver::test_with_options(
+        &args.dir,
+        filter,
+        standard_library,
+        bless,
+        exact,
+        no_cache,
+    ) {
+        Ok(out) => out,
+        Err(count) => {
+            let name = filter.unwrap_or("");
+            eprintln!("error: exact test `{name}` has {count} matches; expected one");
+            return ExitCode::from(1);
         }
-    } else if standard_library {
-        wrela_driver::test_std(&args.dir, filter)
-    } else if bless {
-        wrela_driver::test_blessing(&args.dir, filter)
-    } else if no_cache {
-        wrela_driver::test_uncached(&args.dir, filter)
-    } else {
-        wrela_driver::test(&args.dir, filter)
     };
     // A filter that chose nothing is an error, so a misspelt name can't look like a pass.
     if let Some(f) = filter

@@ -278,14 +278,14 @@ pub fn synthesize_pass_trace(
         events.push(TraceEvent::Tex2d { id: 0, x, y, mip: 0 });
     }
     for i in 0..tex3d_count {
-        let brick = ((i / 16) as u32).wrapping_mul(if divergent_ratio > 1.5 { 13 } else { 1 }) & 0xfff;
-        let local = (i % 16) as u32;
+        let brick = ((i / 64) as u32).wrapping_mul(if divergent_ratio > 1.5 { 13 } else { 1 }) & 0xfff;
+        let local = (i % 64) as u32;
         let bx = (brick % 16) * 8;
         let by = ((brick / 16) % 16) * 8;
         let bz = ((brick / 256) % 16) * 8;
         let x = bx + (local & 3);
         let y = by + ((local >> 2) & 3);
-        let z = bz + (local & 1);
+        let z = bz + ((local >> 4) & 3);
         events.push(TraceEvent::Tex3d { id: 1, x, y, z, mip: (i % 3) as u8 });
     }
 

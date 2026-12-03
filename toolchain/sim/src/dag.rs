@@ -7,7 +7,69 @@ use crate::scheduler;
 use crate::tbdr;
 use crate::vendor::{self, ObservedVendorStats};
 use serde::{Deserialize, Serialize};
-use wrela_abi::manifest::{Pipeline, Stage, StaticCost};
+use wrela_abi::manifest::{BindingKind, Pipeline, Stage, StaticCost};
+
+#[derive(Clone, Copy, Default)]
+struct PassAccess {
+    reads_buf: bool,
+    writes_buf: bool,
+    reads_tex2d: bool,
+    writes_tex2d: bool,
+    reads_tex3d: bool,
+    writes_tex3d: bool,
+}
+
+impl PassAccess {
+    fn of(p: Option<&Pipeline>) -> Self {
+        let Some(p) = p else {
+            return Self {
+                reads_buf: true,
+                writes_buf: true,
+                reads_tex2d: false,
+                writes_tex2d: false,
+                reads_tex3d: false,
+                writes_tex3d: false,
+            };
+        };
+        let mut a = Self::default();
+        if matches!(p.stage, Stage::Render { .. }) {
+            a.writes_tex2d = true;
+        }
+        for b in &p.bindings {
+            match b.kind {
+                BindingKind::Read => a.reads_buf = true,
+                BindingKind::ReadWrite => {
+                    a.reads_buf = true;
+                    a.writes_buf = true;
+                }
+                BindingKind::Texture
+                | BindingKind::DepthTexture
+                | BindingKind::TextureArray
+                | BindingKind::TextureCube
+                | BindingKind::DepthTextureArray => a.reads_tex2d = true,
+                BindingKind::StorageTexture | BindingKind::StorageTextureArray => {
+                    a.writes_tex2d = true;
+                }
+                BindingKind::Texture3d => a.reads_tex3d = true,
+                BindingKind::StorageTexture3d => a.writes_tex3d = true,
+                BindingKind::Sampler
+                | BindingKind::ComparisonSampler
+                | BindingKind::NonFilteringSampler => {}
+            }
+        }
+        a
+    }
+
+    fn hazards_with(self, next: Self) -> bool {
+        let buf = (self.writes_buf && (next.reads_buf || next.writes_buf))
+            || (self.reads_buf && next.writes_buf);
+        let t2 = (self.writes_tex2d && (next.reads_tex2d || next.writes_tex2d))
+            || (self.reads_tex2d && next.writes_tex2d);
+        let t3 = (self.writes_tex3d && (next.reads_tex3d || next.writes_tex3d))
+            || (self.reads_tex3d && next.writes_tex3d);
+        buf || t2 || t3
+    }
+}
 
 /// Global physical calibration multipliers fit on 3 GPUs and cross-validated on the 4th.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -116,13 +178,31 @@ pub fn simulate_frame(
     cal: GlobalCalibration,
 ) -> FramePrediction {
     let mut pass_preds = Vec::with_capacity(tallies.len());
+    let mut pass_accesses = Vec::with_capacity(tallies.len());
     let mut total_us = 0.0;
     let mut tile_spills = 0usize;
     let mut bottleneck_weights: std::collections::BTreeMap<&'static str, f64> =
         std::collections::BTreeMap::new();
 
+    // Index pipelines by `(name, occurrence_idx)` so repeated pipeline names match 1-to-1
+    // (consistent with `wrela-sim diff`), falling back to occurrence 0 when a pipeline runs
+    // multiple times in one frame.
+    let mut pipe_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut pipe_by: std::collections::HashMap<(&str, usize), &Pipeline> =
+        std::collections::HashMap::new();
+    for p in pipelines {
+        let idx = *pipe_counts.entry(p.name.as_str()).and_modify(|c| *c += 1).or_insert(0);
+        pipe_by.insert((p.name.as_str(), idx), p);
+    }
+    let mut tally_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+
     for tally in tallies {
-        let pipe = pipelines.iter().find(|p| p.name == tally.pipeline);
+        let occ = *tally_counts.entry(tally.pipeline.as_str()).and_modify(|c| *c += 1).or_insert(0);
+        let pipe = pipe_by
+            .get(&(tally.pipeline.as_str(), occ))
+            .or_else(|| pipe_by.get(&(tally.pipeline.as_str(), 0)))
+            .copied();
+        pass_accesses.push(PassAccess::of(pipe));
         let sc = pipe.and_then(|p| p.static_cost).unwrap_or(StaticCost {
             alu_f32: 64,
             alu_f16: 0,
@@ -166,8 +246,9 @@ pub fn simulate_frame(
         let dyn_sfu = (eff_work * (w_sfu / w_sum)) / 4.0;
 
         // Dynamic texture & memory counts (from extended `--tally` when present, else static ratio).
+        // Real `--tally` already measures dynamic per-invocation texture ops; do not inflate again.
         let dyn_tex_ops = if tally.tex_ops > 0 {
-            tally.tex_ops as f64 * div_ratio.sqrt()
+            tally.tex_ops as f64
         } else {
             (eff_work * (w_tex / w_sum)) / 16.0
         };
@@ -258,37 +339,47 @@ pub fn simulate_frame(
             cache::simulate_trace(machine, &syn, scale)
         };
 
-        // Level 4 TBDR vs IMR render-target traffic.
+        // Level 4 TBDR vs IMR render-target traffic. Multi-attachment render passes are treated
+        // as transient unless explicitly overridden, exercising TBDR on-chip tile memory.
         let render_tr = match pipe.map(|p| &p.stage) {
-            Some(Stage::Render { targets, .. }) => {
-                tbdr::simulate_render_traffic(machine, targets, tally.invocations, tally.transient_render)
-            }
+            Some(Stage::Render { targets, .. }) => tbdr::simulate_render_traffic(
+                machine,
+                targets,
+                tally.invocations,
+                tally.transient_render || targets.len() > 1,
+            ),
             _ => tbdr::RenderTraffic::default(),
         };
         if render_tr.tile_spill {
             tile_spills += 1;
         }
 
-        // Scratch spill traffic into L1/L2/DRAM if `scratch_spill_bytes > 0`.
-        let spill_l2_bytes = if vstats.scratch_spill_bytes > 64 {
-            (tally.invocations as f64) * f64::from(vstats.scratch_spill_bytes - 64) * 0.5
+        // Scratch spill traffic into L1/L2/DRAM if `scratch_spill_bytes > 64`:
+        // Thread-local stack/spills hit L1 private cache first; only L1 misses reach L2 and only
+        // L2 misses reach DRAM. `scratch_spill_bytes` is the static reservation across all paths,
+        // so only a fraction is live on a typical invocation.
+        let spill_l1_bytes = if vstats.scratch_spill_bytes > 64 {
+            (tally.invocations as f64) * f64::from(vstats.scratch_spill_bytes - 64) * 0.10
         } else {
             0.0
         };
+        let spill_l2_bytes = spill_l1_bytes * (1.0 - cache_rep.l1_hit_rate);
+        let spill_dram_bytes = spill_l2_bytes * (1.0 - cache_rep.l2_hit_rate);
 
         // Level 3 parallel hardware unit times (us).
+        // `machine.tex3d_ops_per_us()` already models the 3D trilinear throughput ratio.
         let t_alu = cal.alu_scale
             * (dyn_f32 / machine.alu_f32_ops_per_us().max(1.0)
                 + dyn_f16 / machine.alu_f16_ops_per_us().max(1.0));
         let t_sfu = cal.sfu_scale * (dyn_sfu / machine.sfu_ops_per_us().max(1.0));
         let t_tex = cal.tex_scale
             * (dyn_tex2d / machine.tex2d_ops_per_us().max(1.0)
-                + (4.0 * dyn_tex3d) / machine.tex3d_ops_per_us().max(1.0));
+                + dyn_tex3d / machine.tex3d_ops_per_us().max(1.0));
         let t_l2 = cal.mem_scale
             * ((cache_rep.l2_bytes + render_tr.l2_bytes + spill_l2_bytes)
                 / machine.l2_bytes_per_us().max(1.0));
         let t_dram = cal.mem_scale
-            * ((cache_rep.dram_bytes + render_tr.dram_bytes + spill_l2_bytes * 0.25)
+            * ((cache_rep.dram_bytes + render_tr.dram_bytes + spill_dram_bytes)
                 / machine.dram_bytes_per_us().max(1.0));
         let t_rop = if render_tr.attachment_bytes_per_pixel > 0 {
             (tally.invocations as f64) / machine.rop_pixels_per_us().max(1.0)
@@ -300,23 +391,32 @@ pub fn simulate_frame(
         let lat_rep = scheduler::simulate_latency(machine, &vstats, &cache_rep, sc, waves, eff_work);
         let t_latency = cal.latency_scale * lat_rep.stall_us;
 
-        // Wave quantization tail penalty: partial final wave across CUs.
-        let active_total = f64::from(machine.compute_units * vstats.active_waves_per_cu).max(1.0);
-        let wave_quant = (waves / active_total).ceil() / (waves / active_total).max(0.25);
-        let wave_quant = wave_quant.clamp(1.0, 2.0);
+        // Wave quantization & CU under-fill penalty applies to chip-wide throughput units
+        // (when fewer waves are dispatched than CUs exist, only `min(waves, cus)` CUs execute;
+        // partial final batches add tail quantization). Per-CU stall latency (`t_latency`) is
+        // already single-CU and must not be scaled by whole-chip CU count.
+        let cus = f64::from(machine.compute_units.max(1));
+        let active_total = (cus * f64::from(vstats.active_waves_per_cu)).max(1.0);
+        let wave_quant = if waves < cus {
+            cus / waves.max(1.0)
+        } else {
+            let batches = (waves / active_total).ceil();
+            (batches / (waves / active_total).max(1.0)).clamp(1.0, 2.0)
+        };
         // Occupancy factor: low occupancy reduces ability to saturate dual-issue pipelines.
         let occ_factor = 1.0 + 0.35 * (1.0 - vstats.occupancy);
 
         let t_launch = cal.launch_scale * (machine.launch_overhead_us + machine.barrier_overhead_us);
 
+        let throughput_scale = occ_factor * wave_quant;
         let candidates: [(&'static str, f64); 7] = [
-            ("ALU", t_alu),
-            ("SFU", t_sfu),
-            (if tex3d_frac >= 0.4 { "3D_TEX" } else { "2D_TEX" }, t_tex),
-            ("L2_CACHE", t_l2),
-            (if render_tr.tile_spill { "TILE_SPILL" } else { "DRAM" }, t_dram),
-            ("ROP", t_rop),
-            (if vstats.occupancy < 0.35 { "OCCUPANCY" } else { "LATENCY" }, t_latency),
+            ("ALU", t_alu * throughput_scale),
+            ("SFU", t_sfu * throughput_scale),
+            (if tex3d_frac >= 0.4 { "3D_TEX" } else { "2D_TEX" }, t_tex * throughput_scale),
+            ("L2_CACHE", t_l2 * throughput_scale),
+            (if render_tr.tile_spill { "TILE_SPILL" } else { "DRAM" }, t_dram * throughput_scale),
+            ("ROP", t_rop * throughput_scale),
+            (if vstats.occupancy < 0.35 { "OCCUPANCY" } else { "LATENCY" }, t_latency * occ_factor),
         ];
         let (mut top_name, mut top_us) = ("LAUNCH", 0.0f64);
         for (name, val) in candidates {
@@ -325,7 +425,7 @@ pub fn simulate_frame(
                 top_name = name;
             }
         }
-        let body_us = top_us * occ_factor * wave_quant;
+        let body_us = top_us;
         let pass_us = (t_launch + body_us) * machine.calibration_scale;
         if t_launch > body_us {
             top_name = "LAUNCH";
@@ -362,9 +462,9 @@ pub fn simulate_frame(
     let serial_ms = total_us / 1000.0;
 
     // Level 4 Barrier-DAG async overlap model:
-    // Adjacent passes with complementary resource bottlenecks (e.g., ALU vs DRAM, or independent
-    // small passes that do not saturate all CUs/SMs) can overlap on async compute/graphics queues,
-    // bounded below by the aggregate hardware-unit saturation floor across the whole frame.
+    // Adjacent passes with no read/write binding hazard (RAW/WAW/WAR on storage buffers, 2D/3D
+    // textures, or render targets) and complementary resource bottlenecks can overlap on async
+    // compute/graphics queues, bounded below by the aggregate hardware-unit saturation floor.
     let mut sum_alu = 0.0f64;
     let mut sum_tex = 0.0f64;
     let mut sum_dram = 0.0f64;
@@ -374,17 +474,17 @@ pub fn simulate_frame(
     let mut prev_bn = "";
     let mut prev_name = "";
     let mut prev_body = 0.0f64;
-    for p in &pass_preds {
+    let mut prev_acc: Option<PassAccess> = None;
+    for (p, &acc) in pass_preds.iter().zip(&pass_accesses) {
         sum_alu += p.unit_us.alu;
         sum_tex += p.unit_us.tex;
         sum_dram += p.unit_us.dram;
         sum_l2 += p.unit_us.l2;
         sum_launch += p.unit_us.launch;
         let body = (p.predicted_us - p.unit_us.launch).max(0.0);
-        // Same-pipeline sequential dispatches (or identical bottlenecks) serialize; complementary
-        // passes (e.g. ALU-bound next to DRAM/TEX-bound, or small independent dispatches) overlap
-        // up to 35% of the shorter pass's body time.
-        let can_overlap = !prev_name.is_empty()
+        let has_hazard = prev_acc.is_none_or(|pa| pa.hazards_with(acc));
+        let can_overlap = !has_hazard
+            && !prev_name.is_empty()
             && prev_name != p.pipeline
             && prev_bn != p.bottleneck
             && prev_bn != "LAUNCH"
@@ -394,6 +494,7 @@ pub fn simulate_frame(
         prev_bn = p.bottleneck.as_str();
         prev_name = p.pipeline.as_str();
         prev_body = body;
+        prev_acc = Some(acc);
     }
     let hw_floor_us = sum_alu.max(sum_tex).max(sum_dram).max(sum_l2) + 0.5 * sum_launch;
     let overlap_ms = dag_us.max(hw_floor_us).min(total_us) / 1000.0;

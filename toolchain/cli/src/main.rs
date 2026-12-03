@@ -167,6 +167,8 @@ fn version_line() -> String {
 }
 
 fn main() -> ExitCode {
+    // Capture the running binary's SHA-256 eagerly before anything can replace it on disk.
+    let _ = wrela_driver::exe_sha256_hex();
     // A driven build's process (`wrela tool --drive <parent>`), which the tool host starts.
     let mut args = std::env::args().skip(1);
     if let (Some(tool), Some(drive), Some(parent), None) =

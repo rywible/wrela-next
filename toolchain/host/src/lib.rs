@@ -646,6 +646,11 @@ impl Host {
     }
 
     /// Result of attempting an in-place shader hot-swap (`Host::swap_shaders_in_place`).
+    ///
+    /// Hot-swaps only when `game.wasm`, pipeline signatures/limits/work, and tally layout are
+    /// unchanged AND no `@strict` or conditional (e.g. one-shot bake) shader changed bytes;
+    /// otherwise returns `hot_swapped: false` so the caller restarts cleanly on the same GPU
+    /// device (still reusing all unchanged compiled pipelines).
     pub fn swap_shaders_in_place(&mut self, dir: &Path) -> Result<ShaderSwap> {
         let t0 = std::time::Instant::now();
         let (manifest, wasm, shaders) = read_build(dir, true, self.options.relaxed_simd)?;
@@ -653,13 +658,24 @@ impl Host {
         let compatible = new_wasm_hash == self.build.wasm_hash
             && manifest.pipelines.len() == self.build.manifest.pipelines.len()
             && manifest.tally_words == self.build.manifest.tally_words
-            && manifest.pipelines.iter().zip(&self.build.manifest.pipelines).all(|(a, b)| {
-                a.stage == b.stage
-                    && a.uniform == b.uniform
-                    && a.bindings == b.bindings
-                    && a.debug_flag == b.debug_flag
-                    && a.requires == b.requires
-            });
+            && manifest.pipelines.iter().zip(&self.build.manifest.pipelines).enumerate().all(
+                |(i, (a, b))| {
+                    let shader_changed = shaders.get(i) != self.build.shaders.get(i);
+                    let safe_to_swap = !shader_changed || !a.strict;
+                    let work_ok = matches!(a.stage, wrela_abi::manifest::Stage::Render { .. })
+                        || a.work == b.work;
+                    safe_to_swap
+                        && a.stage == b.stage
+                        && a.uniform == b.uniform
+                        && a.bindings == b.bindings
+                        && a.debug_flag == b.debug_flag
+                        && a.requires == b.requires
+                        && a.sizes == b.sizes
+                        && a.standin == b.standin
+                        && a.conditional == b.conditional
+                        && work_ok
+                },
+            );
         if !compatible {
             return Ok(ShaderSwap {
                 hot_swapped: false,
@@ -668,7 +684,8 @@ impl Host {
             });
         }
         let before = self.pipelines_built();
-        self.p().executor().take_build(&manifest, &shaders)?;
+        self.p().executor().swap_pipelines_in_place(&manifest, &shaders)?;
+        self.p().update_checker_work(&manifest);
         let after = self.pipelines_built();
         self.build.manifest = manifest;
         self.build.shaders = shaders;

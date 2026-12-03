@@ -1,8 +1,8 @@
-//! 4-GPU leave-one-out calibration and cross-validation solver.
+//! N-GPU leave-one-out calibration and cross-validation solver.
 //!
-//! Fits global simulator constants on 3 real GPUs and predicts the held-out 4th GPU across
-//! all 4 rotations (`M4`, `T4`, `L4`, `A100`), verifying calibrated median error <= 6% and
-//! held-out unseen GPU error <= 12%.
+//! Fits the global simulator constants on N-1 measured GPUs and predicts the held-out GPU across
+//! all rotations (e.g. `m4_air`, `nvidia_t4`, `nvidia_l4`), reporting calibrated median error,
+//! held-out unseen GPU error, and direction match.
 
 use crate::dag::{GlobalCalibration, PassTally, simulate_frame};
 use crate::machine::MachineProfile;

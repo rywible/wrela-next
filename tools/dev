@@ -30,12 +30,30 @@ PID_FILE = os.path.expanduser("~/.wrela/dev-host.pid")
 BROKER_URL = os.environ.get("WRELA_COLAB_BROKER", "http://127.0.0.1:7740")
 
 
+def load_serve_token():
+    env_tok = os.environ.get("WRELA_SERVE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    port = SERVE_ADDR.rsplit(":", 1)[-1]
+    tok_path = os.path.expanduser(f"~/.wrela/serve-token-{port}")
+    if os.path.isfile(tok_path):
+        try:
+            return open(tok_path).read().strip()
+        except OSError:
+            pass
+    return ""
+
+
 def http_json(url, payload=None, timeout=180.0):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    tok = load_serve_token()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json"} if data is not None else {},
+        headers=headers,
         method="POST" if data is not None else "GET",
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -191,7 +209,7 @@ def main():
             sys.stderr.write(sr.stdout + sr.stderr)
             return sr.returncode
 
-    # 4. Warm GPU execution (local M4 or Colab L4 broker).
+    # 4. Warm GPU execution (local host; `--remote` already delegated to `tools/colab dev` above).
     t0 = time.monotonic()
     rpc_req = {
         "build_dir": build_dir,
@@ -203,69 +221,14 @@ def main():
         "timestamps": args.timestamps,
         "serial": args.serial,
         "reset": args.reset,
-        "png_out": os.path.abspath(args.out) if (args.out and not args.remote) else None,
-        "png_base64": bool(args.out and args.remote),
+        "png_out": os.path.abspath(args.out) if args.out else None,
+        "png_base64": False,
     }
 
     log_path = os.path.expanduser("~/.wrela/dev-host.log")
-    log_offset = os.path.getsize(log_path) if (not args.remote and os.path.isfile(log_path)) else 0
-
-    if args.remote:
-        # Delta-upload ONLY changed files to Colab broker (skipping full re-hash & /has-blobs
-        # when the local daemon reports `changed` files and we have already synced this tag).
-        tag = f"dev_{scene_key}"
-        sync_cache_path = os.path.join(build_dir, ".colab-synced.json")
-        cached_hashes = {}
-        if os.path.isfile(sync_cache_path):
-            try:
-                cached_hashes = json.load(open(sync_cache_path))
-            except Exception:
-                cached_hashes = {}
-        need_full = not cached_hashes or args.reset
-        if need_full:
-            file_hashes = {}
-            for fn in sorted(os.listdir(build_dir)):
-                fp = os.path.join(build_dir, fn)
-                if os.path.isfile(fp) and not fn.startswith("."):
-                    with open(fp, "rb") as f:
-                        file_hashes[fn] = hashlib.sha256(f.read()).hexdigest()
-            missing = http_json(f"{BROKER_URL}/has-blobs", {"hashes": list(file_hashes.values())})["missing"]
-            if missing:
-                by_hash = {h: fn for fn, h in file_hashes.items()}
-                blobs = {}
-                for h in missing:
-                    with open(os.path.join(build_dir, by_hash[h]), "rb") as f:
-                        blobs[h] = base64.b64encode(f.read()).decode("ascii")
-                http_json(f"{BROKER_URL}/put-blobs", {"blobs": blobs})
-            http_json(f"{BROKER_URL}/materialize", {"tag": tag, "files": file_hashes})
-            with open(sync_cache_path, "w") as sf:
-                json.dump(file_hashes, sf)
-        elif changed:
-            file_hashes = dict(cached_hashes)
-            blobs = {}
-            for fn in changed:
-                fp = os.path.join(build_dir, fn)
-                if os.path.isfile(fp) and not fn.startswith("."):
-                    raw = open(fp, "rb").read()
-                    h = hashlib.sha256(raw).hexdigest()
-                    if file_hashes.get(fn) != h:
-                        file_hashes[fn] = h
-                        blobs[h] = base64.b64encode(raw).decode("ascii")
-            if blobs:
-                http_json(f"{BROKER_URL}/put-blobs", {"blobs": blobs})
-                http_json(f"{BROKER_URL}/materialize", {"tag": tag, "files": file_hashes})
-                with open(sync_cache_path, "w") as sf:
-                    json.dump(file_hashes, sf)
-        rpc_req.pop("build_dir", None)
-        rpc_req["tag"] = tag
-        gresp = http_json(f"{BROKER_URL}/serve-proxy", rpc_req)
-        if args.out and gresp.get("png_base64"):
-            with open(args.out, "wb") as f:
-                f.write(base64.b64decode(gresp["png_base64"]))
-    else:
-        ensure_local_host()
-        log_offset = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
-        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+    ensure_local_host()
+    log_offset = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
+    gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
 
     t_gpu_ms = (time.monotonic() - t0) * 1000.0
     t_total_ms = (time.monotonic() - t_total0) * 1000.0
@@ -275,9 +238,8 @@ def main():
         return 1
 
     mode = "hot-swap" if gresp.get("hot_swapped") else "cold/restart"
-    where = "Colab" if args.remote else "M4"
     print(
-        f"dev[{where}] scene={args.scene} view={args.view} ({mode}, {gresp.get('compiled_pipelines', 0)} compiled, "
+        f"dev[local] scene={args.scene} view={args.view} ({mode}, {gresp.get('compiled_pipelines', 0)} compiled, "
         f"frame={gresp.get('frame_index')}): "
         f"total={t_total_ms:.1f} ms (build={t_build_ms:.1f} ms, shaders={t_shader_ms:.1f} ms, "
         f"swap={gresp.get('swap_ms', 0):.1f} ms, run={gresp.get('run_ms', 0):.1f} ms, rpc={t_gpu_ms:.1f} ms)"
@@ -294,7 +256,7 @@ def main():
         cost_tool = os.path.join(ROOT, "tools/cost")
         scmd = [cost_tool, "--sim", build_dir]
         tally_tmp = None
-        if args.tally and not args.remote and os.path.isfile(log_path):
+        if args.tally and os.path.isfile(log_path):
             with open(log_path, "rb") as lf:
                 lf.seek(log_offset)
                 chunk = lf.read().decode("utf-8", errors="replace")

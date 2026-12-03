@@ -115,6 +115,7 @@ pub fn compute(
     sources: &SourceMap,
     data: &mut BuildData,
     cache: &[std::path::PathBuf],
+    set: &[(String, String)],
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> (Vec<Diagnostic>, ConstStats) {
     let mut diags = Vec::new();
@@ -150,7 +151,7 @@ pub fn compute(
         std::sync::OnceLock::new();
     let pending_ids: Vec<ConstId> = pending.iter().map(|(c, _)| *c).collect();
     let mem_key = (!pending_ids.is_empty() && !cache.is_empty()).then(|| {
-        crate::test_cache::const_set_digest(checked, sources, data, &options, &pending_ids)
+        crate::test_cache::const_set_digest(checked, sources, data, &options, set, &pending_ids)
     });
     if let Some(key) = mem_key {
         let memo = MEM_CONSTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
@@ -160,7 +161,21 @@ pub fn compute(
             for (cid, v) in vals {
                 data.values.insert(*cid, Arc::clone(v));
             }
-            return (Vec::new(), cached_stats.clone());
+            let runs = cached_stats
+                .runs
+                .iter()
+                .map(|r| ConstRun { cached: true, seconds: 0.0, ..r.clone() })
+                .collect();
+            return (
+                Vec::new(),
+                ConstStats {
+                    computed: 0,
+                    cached: vals.len() as u32,
+                    helped: 0,
+                    traced: Vec::new(),
+                    runs,
+                },
+            );
         }
     }
     while !pending.is_empty() && !cancelled() {

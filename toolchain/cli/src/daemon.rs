@@ -81,9 +81,76 @@ fn rpc_call(sock: &Path, req: &serde_json::Value) -> std::io::Result<serde_json:
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+fn ping_matches_exe(sock: &Path) -> bool {
+    let Ok(v) = rpc_call(sock, &serde_json::json!({"op": "ping"})) else {
+        return false;
+    };
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        return false;
+    }
+    let want = wrela_driver::exe_sha256_hex();
+    let got = v.get("exe_hash").and_then(|x| x.as_str()).map(String::from);
+    want.is_none() || want == got
+}
+
+struct StartLock(PathBuf);
+
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_start_lock(sock: &Path) -> Option<StartLock> {
+    let lock = sock.with_extension("lock");
+    if let Some(parent) = lock.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Some(StartLock(lock));
+            }
+            Err(_) => {
+                // Remove stale lock older than 15 s (e.g. crashed starter).
+                if let Ok(m) = std::fs::metadata(&lock)
+                    && m.modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(15))
+                {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
 fn ensure_running(sock: &Path, idle_mins: u64) -> Result<(), String> {
-    if rpc_call(sock, &serde_json::json!({"op": "ping"})).is_ok() {
+    if ping_matches_exe(sock) {
         return Ok(());
+    }
+    let _guard = acquire_start_lock(sock);
+    // Re-check under the startup lock in case a sibling client just spawned it.
+    if ping_matches_exe(sock) {
+        return Ok(());
+    }
+    // If a stale daemon from an older binary is still running, shut it down cleanly first.
+    if rpc_call(sock, &serde_json::json!({"op": "ping"})).is_ok() {
+        let _ = rpc_call(sock, &serde_json::json!({"op": "shutdown"}));
+        for _ in 0..40 {
+            if !sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
     if let Some(parent) = sock.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -116,7 +183,7 @@ fn ensure_running(sock: &Path, idle_mins: u64) -> Result<(), String> {
 
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(25));
-        if rpc_call(sock, &serde_json::json!({"op": "ping"})).is_ok() {
+        if ping_matches_exe(sock) {
             return Ok(());
         }
     }
@@ -183,14 +250,21 @@ fn cmd_rpc_build(args: &[String]) -> ExitCode {
     } else {
         std::env::current_dir().unwrap_or_default().join(out)
     };
+    let optimize = parsed.optimize.map(|l| match l {
+        wrela_driver::optimize::Level::Size => "size",
+        wrela_driver::optimize::Level::Speed => "speed",
+    });
     let req = serde_json::json!({
         "op": "build",
         "dir": dir.to_string_lossy(),
         "out": out.to_string_lossy(),
-        "target": parsed.target.unwrap_or(wrela_abi::Target::HERE).name(),
+        "target": parsed.target.map(|t| t.name()),
         "set": parsed.set,
         "debug": parsed.debug,
         "testing": parsed.testing,
+        "optimize": optimize,
+        "lift": parsed.lift,
+        "relaxed_simd": parsed.relaxed_simd,
         "exact": parsed.exact,
         "tally": parsed.tally,
         "trusted_shaders": parsed.trusted_shaders,
@@ -414,6 +488,7 @@ fn serve_internal(args: &[String]) -> ExitCode {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                 last_req = Instant::now();
                 requests += 1;
                 let shutdown = handle_conn(stream, started, requests, &mut build_memo);
@@ -442,9 +517,10 @@ fn handle_conn(
     requests: u64,
     build_memo: &mut HashMap<String, CachedBuildRecord>,
 ) -> bool {
-    let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| {
-        panic!("clone unix stream")
-    }));
+    let Ok(cloned) = stream.try_clone() else {
+        return false;
+    };
+    let mut reader = BufReader::new(cloned);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
         return false;
@@ -462,6 +538,7 @@ fn handle_conn(
             serde_json::json!({
                 "ok": true,
                 "pid": std::process::id(),
+                "exe_hash": wrela_driver::exe_sha256_hex(),
                 "uptime_s": started.elapsed().as_secs_f64(),
                 "requests": requests,
                 "cached_builds": build_memo.len(),
@@ -535,6 +612,24 @@ fn handle_test(req: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+fn build_outputs_present(out: &Path) -> bool {
+    let Ok(list) = std::fs::read_to_string(out.join(".wrela-build")) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for line in list.lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !out.join(name).is_file() {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0 && out.join("manifest.json").is_file()
+}
+
 fn handle_build(
     req: &serde_json::Value,
     build_memo: &mut HashMap<String, CachedBuildRecord>,
@@ -542,16 +637,22 @@ fn handle_build(
     let t0 = Instant::now();
     let dir = PathBuf::from(req.get("dir").and_then(|v| v.as_str()).unwrap_or(""));
     let out = PathBuf::from(req.get("out").and_then(|v| v.as_str()).unwrap_or(""));
-    let target = req
-        .get("target")
-        .and_then(|v| v.as_str())
-        .and_then(wrela_abi::Target::parse)
-        .unwrap_or(wrela_abi::Target::HERE);
+    let target = req.get("target").and_then(|v| v.as_str()).and_then(wrela_abi::Target::parse);
     let debug = req.get("debug").and_then(|v| v.as_bool()).unwrap_or(false);
     let testing = req.get("testing").and_then(|v| v.as_bool()).unwrap_or(false);
+    let optimize = req
+        .get("optimize")
+        .and_then(|v| v.as_str())
+        .and_then(wrela_driver::optimize::Level::parse);
+    let relaxed_simd = req.get("relaxed_simd").and_then(|v| v.as_bool()).unwrap_or(false);
     let exact = req.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
     let tally = req.get("tally").and_then(|v| v.as_bool()).unwrap_or(false);
     let trusted_shaders = req.get("trusted_shaders").and_then(|v| v.as_bool()).unwrap_or(false);
+    let lift: Vec<String> = req
+        .get("lift")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        .unwrap_or_default();
     let set: Vec<(String, String)> = req
         .get("set")
         .and_then(|v| v.as_array())
@@ -566,18 +667,18 @@ fn handle_build(
         .unwrap_or_default();
     let budget_path = req.get("budget").and_then(|v| v.as_str()).map(PathBuf::from);
 
+    let exe_tag = wrela_driver::exe_sha256_hex().unwrap_or_default();
     let memo_key = format!(
-        "{}|{}|{}|{debug}|{testing}|{exact}|{tally}|{trusted_shaders}|{set:?}",
+        "{exe_tag}|{}|{}|{:?}|{debug}|{testing}|{optimize:?}|{relaxed_simd}|{exact}|{tally}|{trusted_shaders}|{lift:?}|{set:?}",
         dir.display(),
         out.display(),
-        target.name()
+        target.map(|t| t.name()),
     );
     let tree_hash = stat_tree_digest(&dir);
     if budget_path.is_none()
         && let Some(prev) = build_memo.get(&memo_key)
         && prev.tree_hash == tree_hash
-        && out.join(".wrela-build").is_file()
-        && out.join("manifest.json").is_file()
+        && build_outputs_present(&out)
     {
         let delta = serde_json::json!({ "changed": Vec::<String>::new() });
         let _ = std::fs::write(out.join(".wrela-delta.json"), delta.to_string());
@@ -592,132 +693,62 @@ fn handle_build(
         });
     }
 
-    let how = wrela_driver::BuildFor {
-        kind: wrela_driver::BuildKind { debug, testing },
+    let parsed = crate::PackageArgs {
+        dir: dir.clone(),
+        out: Some(out.clone()),
+        json: false,
+        debug,
+        testing,
+        optimize,
+        report_data: false,
+        report_consts: false,
+        lift,
         set,
-        target,
+        relaxed_simd,
         trusted_shaders,
         exact,
         tally,
+        target,
+        budget: budget_path.clone(),
     };
-    let output = wrela_driver::build_for(&dir, &how);
-    let errs: Vec<_> = output.diagnostics.iter().filter(|d| d.is_error()).cloned().collect();
-    let stderr = wrela_diag::render::render_all(&output.sources, &errs);
-    let has_err = !errs.is_empty();
-    if has_err {
-        return serde_json::json!({
-            "ok": false,
-            "exit_code": 1,
-            "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
-            "stderr": stderr,
-        });
-    }
-    if let Some(bp) = &budget_path
-        && let Err(msg) = check_budget_msg(bp, &output.files)
-    {
-        return serde_json::json!({
-            "ok": false,
-            "exit_code": 1,
-            "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
-            "stderr": msg,
-        });
-    }
-    let list: String = output.files.iter().map(|(f, _)| format!("{f}\n")).collect();
-    let changed = match output.write_to_diff(&out) {
-        Ok(c) => c,
-        Err(e) => {
+    let output = match crate::build::compile_package(&parsed) {
+        Ok(o) => o,
+        Err(why) => {
             return serde_json::json!({
                 "ok": false,
                 "exit_code": 2,
                 "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
-                "stderr": format!("error: can't write {}: {e}\n", out.display()),
+                "stderr": format!("error: {why}\n"),
             });
         }
     };
-    let _ = std::fs::write(out.join(".wrela-build"), list);
-    let delta = serde_json::json!({ "changed": &changed });
-    let _ = std::fs::write(out.join(".wrela-delta.json"), delta.to_string());
-    let times = output.times.line();
-    build_memo.insert(
-        memo_key,
-        CachedBuildRecord { tree_hash, files: output.files.len(), times: times.clone() },
-    );
-    serde_json::json!({
-        "ok": true,
-        "fast_hit": false,
-        "files": output.files.len(),
-        "changed": changed,
-        "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
-        "times": times,
-        "stderr": stderr,
-    })
-}
-
-fn check_budget_msg(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("error: can't read budget `{}`: {e}\n", path.display()))?;
-    let budget: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("error: invalid budget JSON `{}`: {e}\n", path.display()))?;
-    let Some((_, manifest_bytes)) = files.iter().find(|(n, _)| n == "manifest.json") else {
-        return Ok(());
-    };
-    let manifest_str = std::str::from_utf8(manifest_bytes).map_err(|e| e.to_string())?;
-    let manifest = wrela_abi::manifest::Manifest::parse(manifest_str)
-        .map_err(|e| format!("error: manifest parse failed: {e}\n"))?;
-    let default_lim = budget.get("default").and_then(|v| v.as_object());
-    let per_pipe = budget.get("pipelines").and_then(|v| v.as_object());
-    let mut violations = Vec::new();
-    for p in &manifest.pipelines {
-        let pipe_lim = per_pipe.and_then(|m| m.get(&p.name)).and_then(|v| v.as_object());
-        let lim = |field: &str| -> Option<u64> {
-            pipe_lim
-                .and_then(|m| m.get(field))
-                .and_then(|v| v.as_u64())
-                .or_else(|| default_lim.and_then(|m| m.get(field)).and_then(|v| v.as_u64()))
-        };
-        if let Some(max_kept) = lim("kept")
-            && u64::from(p.kept) > max_kept
-        {
-            violations.push(format!("{}: kept {} B > budget {} B", p.name, p.kept, max_kept));
+    let failed = wrela_diag::has_errors(&output.diagnostics);
+    let mut stderr = wrela_diag::render::render_all(&output.sources, &output.diagnostics);
+    match crate::build::write_build_dir(&out, &output, failed, budget_path.as_deref()) {
+        Ok(changed) => {
+            let times = output.times.line();
+            build_memo.insert(
+                memo_key,
+                CachedBuildRecord { tree_hash, files: output.files.len(), times: times.clone() },
+            );
+            serde_json::json!({
+                "ok": true,
+                "fast_hit": false,
+                "files": output.files.len(),
+                "changed": changed,
+                "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
+                "times": times,
+                "stderr": stderr,
+            })
         }
-        if let Some(max_work) = lim("work") {
-            let w = p.work.iter().flatten().copied().max().unwrap_or(0);
-            if w > max_work {
-                violations.push(format!("{}: work {} > budget {}", p.name, w, max_work));
-            }
-        }
-        if let Some(sc) = p.static_cost {
-            for (name, actual) in [
-                ("alu_f32", sc.alu_f32),
-                ("alu_f16", sc.alu_f16),
-                ("sfu", sc.sfu),
-                ("alu_int", sc.alu_int),
-                ("buf_loads", sc.buf_loads),
-                ("buf_stores", sc.buf_stores),
-                ("tex2d", sc.tex2d),
-                ("tex3d", sc.tex3d),
-                ("atomics", sc.atomics),
-                ("peak_live_scalars", sc.peak_live_scalars),
-                ("non_uniform_branches", sc.non_uniform_branches),
-            ] {
-                if let Some(max_val) = lim(name)
-                    && u64::from(actual) > max_val
-                {
-                    violations.push(format!("{}: {name} {actual} > budget {max_val}", p.name));
-                }
-            }
+        Err((code, msg)) => {
+            stderr.push_str(&msg);
+            serde_json::json!({
+                "ok": false,
+                "exit_code": code,
+                "elapsed_ms": t0.elapsed().as_secs_f64() * 1e3,
+                "stderr": stderr,
+            })
         }
     }
-    if !violations.is_empty() {
-        let mut msg = format!(
-            "error: {} static cost budget violation(s) against {}:\n",
-            violations.len(),
-            path.display()
-        );
-        for v in violations {
-            msg.push_str(&format!("  - {v}\n"));
-        }
-        return Err(msg);
-    }
-    Ok(())
 }

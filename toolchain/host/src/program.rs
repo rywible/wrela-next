@@ -2265,6 +2265,14 @@ impl<E: Executor> Program<E> {
     pub(crate) fn executor(&mut self) -> &mut E {
         &mut self.store.data_mut().executor
     }
+
+    #[cfg_attr(
+        not(any(feature = "gpu", test)),
+        expect(dead_code, reason = "only `Host` updates checker work on shader hot-swap")
+    )]
+    pub(crate) fn update_checker_work(&mut self, manifest: &Manifest) {
+        self.store.data_mut().checker.update_work(manifest);
+    }
 }
 
 pub(crate) fn valid_fps(fps: f64) -> Result<()> {

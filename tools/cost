@@ -28,7 +28,24 @@ TALLY_RE = re.compile(
 
 
 def ensure_sim():
-    if os.path.isfile(WRELA_SIM):
+    sim_src = os.path.join(ROOT, "toolchain/sim/src")
+    stale = False
+    if os.path.isfile(WRELA_SIM) and os.path.isdir(sim_src):
+        bin_mtime = os.path.getmtime(WRELA_SIM)
+        for dp, _, fns in os.walk(sim_src):
+            for fn in fns:
+                if fn.endswith(".rs") and os.path.getmtime(os.path.join(dp, fn)) > bin_mtime:
+                    stale = True
+                    break
+            if stale:
+                break
+        if not stale:
+            return WRELA_SIM
+    if os.path.isfile(WRELA_SIM) and stale and not os.environ.get("WRELA_COLAB"):
+        print(
+            "cost: WARNING: wrela-sim binary is older than toolchain/sim/src; rebuild on Colab",
+            file=sys.stderr,
+        )
         return WRELA_SIM
     r = subprocess.run(
         ["cargo", "build", "--release", "--bin", "wrela-sim"],
@@ -40,7 +57,7 @@ def ensure_sim():
 
 
 def parse_tally_log(path, frame=None):
-    """Parses `tally frame F NAME WORK INVOC STREAM [MEM_BYTES TEX_OPS ATOMIC_OPS]` lines."""
+    """Parses `tally frame F NAME WORK INVOC STREAM [MEM_BYTES TEX_OPS ATOMIC_OPS [L64 L128 TL]]` lines."""
     by_frame = {}
     with open(path) as f:
         for raw in f:
@@ -63,9 +80,18 @@ def parse_tally_log(path, frame=None):
             }
             by_frame.setdefault(fr, []).append(entry)
     if not by_frame:
-        return []
-    target_f = frame if (frame is not None and frame in by_frame) else max(by_frame.keys())
-    return by_frame[target_f]
+        print(f"cost: error: no `tally frame ...` lines found in {path}", file=sys.stderr)
+        sys.exit(2)
+    if frame is not None:
+        if frame not in by_frame:
+            avail = ", ".join(str(k) for k in sorted(by_frame.keys())[:10])
+            print(
+                f"cost: error: frame {frame} not found in {path} (available: {avail})",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        return by_frame[frame]
+    return by_frame[max(by_frame.keys())]
 
 
 def synthesize_tallies_from_manifest(manifest_path, width=1280, height=720):
@@ -115,7 +141,9 @@ def main():
     ap.add_argument("--machines", default=DEFAULT_MACHINES, help="Directory of machine profile JSONs")
     ap.add_argument("--cal", default=None, help="Global calibration JSON path")
     ap.add_argument("--baseline", default=None, help="Previous predictions JSON to compute deltas")
-    ap.add_argument("--calibrate", action="store_true", help="Run 4-GPU leave-one-out calibration")
+    ap.add_argument("--vendor-stats", default=None, help="Observed vendor pipeline stats JSON")
+    ap.add_argument("--calibrate", action="store_true", help="Run leave-one-out calibration")
+    ap.add_argument("--check-targets", action="store_true", help="Exit 1 if calibration targets miss")
     ap.add_argument("--manifest", default=None, help="Manifest JSON or build dir for --calibrate")
     ap.add_argument("--dataset", default=None, help="Ground-truth dataset JSON for --calibrate")
     ap.add_argument("--write-cal", default=None, help="Save fitted calibration JSON")
@@ -136,6 +164,8 @@ def main():
         cmd = [sim, "calibrate", "--manifest", resolve_manifest(args.manifest), "--dataset", args.dataset, "--machines", args.machines]
         if args.write_cal:
             cmd += ["--write-cal", args.write_cal]
+        if args.check_targets:
+            cmd.append("--check-targets")
         if args.json:
             cmd.append("--json")
         return subprocess.run(cmd).returncode
@@ -149,6 +179,10 @@ def main():
             if args.tally_log:
                 tallies = parse_tally_log(args.tally_log, frame=args.frame)
             else:
+                print(
+                    "cost: WARNING: using synthetic proxy tallies (pass --tally-log for real GPU counts)",
+                    file=sys.stderr,
+                )
                 tallies = synthesize_tallies_from_manifest(manifest_path)
             tf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
             json.dump(tallies, tf)
@@ -162,6 +196,8 @@ def main():
                 cmd += ["--cal", cal]
             if args.baseline:
                 cmd += ["--baseline", args.baseline]
+            if args.vendor_stats:
+                cmd += ["--vendor-stats", args.vendor_stats]
             if args.json:
                 cmd.append("--json")
             return subprocess.run(cmd).returncode

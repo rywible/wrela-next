@@ -610,8 +610,15 @@ fn records_commands() {}
                         // nor runs a shader's debug checks; its own debug checks remain in WASM.
                         // Nor does it read buffers' sizes, which a shader is given, or what a
                         // GPU's invocation keeps (the GPU's build is optimized more).
-                        let gpu_only =
-                            ["entry", "vertex_entry", "fragment_entry", "debug_flag", "sizes", "kept"];
+                        let gpu_only = [
+                            "entry",
+                            "vertex_entry",
+                            "fragment_entry",
+                            "debug_flag",
+                            "sizes",
+                            "kept",
+                            "static_cost",
+                        ];
                         for key in gpu_only {
                             pipeline.remove(key);
                         }

@@ -181,6 +181,10 @@ enum Keep {
 /// at the slowest GPU's fill rate, so no submission of them comes near the line.
 const FILL_PIECE: u64 = 64 << 20;
 
+/// Cap on recycled command pools kept on the free list (`CLOCK_KEPT / 4`, ample for bursts of
+/// concurrent staged + render submissions without unbounded pool growth).
+const MAX_FREE_POOLS: usize = 64;
+
 enum Pending {
     /// Bytes from a staging buffer (at `at`) into a buffer.
     Buffer { staging: Arc<RawBuffer>, at: u64, dst: Arc<RawBuffer>, offset: u64, len: u64 },
@@ -196,11 +200,11 @@ enum Pending {
         origin: [u32; 3],
         extent: [u32; 3],
     },
-    /// An image zeroed (every level and layer), and put in its home layout: cleared, or, where
-    /// its format is compressed (which Vulkan clears not, VUID-vkCmdClearColorImage-image-00007),
-    /// each level copied from `zeros`, a staging buffer's zeroed bytes at `at` as many as its
-    /// first level holds (`extent`, its width, height and depth).
-    Clear { dst: Arc<RawImage>, zeros: Option<(Arc<RawBuffer>, u64, vk::Extent3D)> },
+    /// A compressed image zeroed (every level and layer), and put in its home layout: Vulkan
+    /// cannot clear compressed images (`VUID-vkCmdClearColorImage-image-00007`), so each level is
+    /// copied from `zeros`, a staging buffer's zeroed bytes at `at` as many as its first level
+    /// holds (`extent`, its width, height and depth).
+    Clear { dst: Arc<RawImage>, zeros: (Arc<RawBuffer>, u64, vk::Extent3D) },
 }
 
 impl Pending {
@@ -215,9 +219,7 @@ impl Pending {
             Pending::Texture { staging, dst, .. } => {
                 (Some(staging.buffer.as_raw()), dst.image.as_raw())
             }
-            Pending::Clear { dst, zeros } => {
-                (zeros.as_ref().map(|z| z.0.buffer.as_raw()), dst.image.as_raw())
-            }
+            Pending::Clear { dst, zeros } => (Some(zeros.0.buffer.as_raw()), dst.image.as_raw()),
         }
     }
 }
@@ -1010,7 +1012,7 @@ impl Device {
             let zeros = vec![0u8; bytes as usize];
             let (staging, at) = self.staging(&zeros, u64::from(COPY_BYTES_PER_ROW_ALIGNMENT));
             lock(&self.0.pending)
-                .push(Pending::Clear { dst: raw.clone(), zeros: Some((staging, at, extent)) });
+                .push(Pending::Clear { dst: raw.clone(), zeros: (staging, at, extent) });
         } else {
             lock(&self.0.clears).push((raw.clone(), image_bytes));
         }
@@ -1185,7 +1187,6 @@ impl Device {
             let mut writes: Vec<(u32, vk::DescriptorType, bool, usize)> = Vec::new();
             let mut held = Vec::new();
             let (mut read, mut written) = (Vec::new(), Vec::new());
-            let mut writes_mappable = false;
             // What it binds by its handle, read or (where a shader may write it) written.
             let mut uses = |handle: u64, writes: bool| {
                 if writes { written.push(handle) } else { read.push(handle) }
@@ -1237,9 +1238,6 @@ impl Device {
                             l.entries[k].ty,
                             BindingType::Storage { read_only: false, .. }
                         );
-                        if is_rw && !buffer.raw.mapped.is_null() {
-                            writes_mappable = true;
-                        }
                         uses(vk::Handle::as_raw(buffer.raw.buffer), is_rw);
                     }
                     Resource::View(v) => {
@@ -1287,7 +1285,6 @@ impl Device {
                 _held: held,
                 reads: read,
                 writes: written,
-                writes_mappable,
                 block,
             }))
         }
@@ -1589,14 +1586,11 @@ impl Device {
         let mut k = 0;
         while k < fills.len() {
             let index = self.0.submitted.fetch_add(1, Ordering::AcqRel) + 1;
-            let mut enc = CommandEncoder::new(self.clone());
+            let enc = CommandEncoder::new(self.clone());
             let mut keep: Vec<Keep> = Vec::new();
             let mut bytes = 0;
             while k < fills.len() && (bytes == 0 || bytes + fills[k].2 <= FILL_PIECE) {
                 let (dst, at, len) = &fills[k];
-                if !dst.mapped.is_null() {
-                    enc.wrote_mappable = true;
-                }
                 let size = if (at + len) % 4 == 0 { *len } else { vk::WHOLE_SIZE };
                 // SAFETY: a fill of a live buffer's range, in a recording command buffer that
                 // keeps it.
@@ -1759,7 +1753,7 @@ impl Device {
         let mut recycle = lock(&self.0.free_pools);
         for (_, pool, cb, _keep) in freed {
             if pool != vk::CommandPool::null() {
-                if cb != vk::CommandBuffer::null() && recycle.len() < 64 {
+                if cb != vk::CommandBuffer::null() && recycle.len() < MAX_FREE_POOLS {
                     recycle.push((pool, cb));
                 } else {
                     // SAFETY: its submission is done.
@@ -2617,8 +2611,6 @@ struct Group {
     /// they may write: what a command that sets it uses, for the encoder's hazards.
     reads: Vec<u64>,
     writes: Vec<u64>,
-    /// True if any writable storage buffer in this group is host-mapped.
-    writes_mappable: bool,
     /// Its block: the index in the device's table of each view and sampler the table holds.
     block: Vec<u8>,
 }
@@ -2761,8 +2753,7 @@ fn gpu_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
         .src_stage_mask(
             vk::PipelineStageFlags2::COMPUTE_SHADER
                 | vk::PipelineStageFlags2::ALL_GRAPHICS
-                | vk::PipelineStageFlags2::COPY
-                | vk::PipelineStageFlags2::CLEAR,
+                | vk::PipelineStageFlags2::ALL_TRANSFER,
         )
         .src_access_mask(
             vk::AccessFlags2::SHADER_WRITE
@@ -2774,12 +2765,14 @@ fn gpu_barrier(d: &ash::Device, cb: vk::CommandBuffer) {
             vk::PipelineStageFlags2::COMPUTE_SHADER
                 | vk::PipelineStageFlags2::DRAW_INDIRECT
                 | vk::PipelineStageFlags2::ALL_GRAPHICS
-                | vk::PipelineStageFlags2::COPY
-                | vk::PipelineStageFlags2::CLEAR,
+                | vk::PipelineStageFlags2::ALL_TRANSFER,
         )
         .dst_access_mask(
             vk::AccessFlags2::SHADER_READ
                 | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::UNIFORM_READ
+                | vk::AccessFlags2::INDEX_READ
+                | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ
                 | vk::AccessFlags2::INDIRECT_COMMAND_READ
                 | vk::AccessFlags2::COLOR_ATTACHMENT_READ
                 | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
@@ -2894,8 +2887,8 @@ impl CommandEncoder {
     /// ordering the staged writes need: their staging buffers are written by the host before
     /// the submission and only read here; their layout moves are their own image barriers; and
     /// whatever comes after them, in this submission or a later one, is recorded by another
-    /// encoder, whose command buffer begins with a full barrier ([`CommandEncoder::new`]), as
-    /// this one's does for what came before.
+    /// encoder, whose command buffer begins with a scoped GPU barrier ([`CommandEncoder::new`]),
+    /// as this one's does for what came before.
     fn record_pending(&mut self, w: &Pending, keep: &mut Vec<Keep>) {
         let (read, written) = w.uses();
         self.hazard(read.as_slice(), &[written]);
@@ -2955,52 +2948,34 @@ impl CommandEncoder {
                     keep.push(Keep::Buffer(staging.clone()));
                     keep.push(Keep::Image(dst.clone()));
                 }
-                Pending::Clear { dst, zeros } => {
+                Pending::Clear { dst, zeros: (staging, at, extent) } => {
                     keep.push(Keep::Image(dst.clone()));
-                    // From nothing to a copy's target, zeroed, then home.
+                    // From nothing to a copy's target, zeroed from staging, then home.
                     let range = dst.all();
                     let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
                     transition(d, cb, dst.image, range, vk::ImageLayout::UNDEFINED, to);
-                    if let Some((staging, at, extent)) = zeros {
-                        // Each level whole, every layer, from the same zeros (tightly packed).
-                        let regions: Vec<vk::BufferImageCopy> = (0..dst.levels)
-                            .map(|level| vk::BufferImageCopy {
-                                buffer_offset: *at,
-                                buffer_row_length: 0,
-                                buffer_image_height: 0,
-                                image_subresource: vk::ImageSubresourceLayers {
-                                    aspect_mask: dst.aspect,
-                                    mip_level: level,
-                                    base_array_layer: 0,
-                                    layer_count: dst.layers,
-                                },
-                                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                                image_extent: vk::Extent3D {
-                                    width: (extent.width >> level).max(1),
-                                    height: (extent.height >> level).max(1),
-                                    depth: (extent.depth >> level).max(1),
-                                },
-                            })
-                            .collect();
-                        d.cmd_copy_buffer_to_image(cb, staging.buffer, dst.image, to, &regions);
-                        keep.push(Keep::Buffer(staging.clone()));
-                    } else if dst.aspect == vk::ImageAspectFlags::DEPTH {
-                        d.cmd_clear_depth_stencil_image(
-                            cb,
-                            dst.image,
-                            to,
-                            &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 },
-                            &[range],
-                        );
-                    } else {
-                        d.cmd_clear_color_image(
-                            cb,
-                            dst.image,
-                            to,
-                            &vk::ClearColorValue { uint32: [0; 4] },
-                            &[range],
-                        );
-                    }
+                    // Each level whole, every layer, from the same zeros (tightly packed).
+                    let regions: Vec<vk::BufferImageCopy> = (0..dst.levels)
+                        .map(|level| vk::BufferImageCopy {
+                            buffer_offset: *at,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: dst.aspect,
+                                mip_level: level,
+                                base_array_layer: 0,
+                                layer_count: dst.layers,
+                            },
+                            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                            image_extent: vk::Extent3D {
+                                width: (extent.width >> level).max(1),
+                                height: (extent.height >> level).max(1),
+                                depth: (extent.depth >> level).max(1),
+                            },
+                        })
+                        .collect();
+                    d.cmd_copy_buffer_to_image(cb, staging.buffer, dst.image, to, &regions);
+                    keep.push(Keep::Buffer(staging.clone()));
                     transition(d, cb, dst.image, range, to, dst.home);
                 }
             }
@@ -3415,9 +3390,6 @@ impl ComputePass<'_> {
     pub fn set_bind_group(&mut self, group: &BindGroup, offsets: &[u32]) {
         let layout = self.layout.unwrap_or(group.0.layout.pipeline);
         bind_group(self.encoder, vk::PipelineBindPoint::COMPUTE, layout, &group.0, offsets);
-        if group.0.writes_mappable {
-            self.encoder.wrote_mappable = true;
-        }
         self.encoder.keep.push(Keep::Group(group.0.clone()));
         self.bound = Some(group.0.clone());
     }
@@ -3481,9 +3453,6 @@ impl RenderPass<'_> {
     pub fn set_bind_group(&mut self, group: &BindGroup, offsets: &[u32]) {
         let layout = self.layout.unwrap_or(group.0.layout.pipeline);
         bind_group(self.encoder, vk::PipelineBindPoint::GRAPHICS, layout, &group.0, offsets);
-        if group.0.writes_mappable {
-            self.encoder.wrote_mappable = true;
-        }
         self.encoder.keep.push(Keep::Group(group.0.clone()));
     }
 

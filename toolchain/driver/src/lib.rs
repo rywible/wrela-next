@@ -21,6 +21,7 @@ pub mod manifest;
 pub mod optimize;
 pub mod package;
 pub mod pipeline_cache;
+pub use pipeline_cache::exe_sha256_hex;
 mod test_cache;
 pub mod primer;
 pub mod query;
@@ -859,18 +860,35 @@ pub fn test_exact(root: &Path, name: &str, standard_library: bool) -> Result<Tes
 }
 
 pub fn test_uncached(root: &Path, filter: Option<&str>) -> TestOutput {
+    test_with_options(root, filter, false, false, false, true).unwrap()
+}
+
+/// Runs tests with full control over standard-library mode, golden blessing, exact-match
+/// selection, and bypassing the disk test cache (`no_cache`).
+pub fn test_with_options(
+    root: &Path,
+    filter: Option<&str>,
+    standard_library: bool,
+    bless: bool,
+    exact: bool,
+    no_cache: bool,
+) -> Result<TestOutput, usize> {
+    let kind = if standard_library { PackageKind::Std } else { PackageKind::Program };
     on_compiler_thread(|| {
         run_tests_in(
             root,
             filter,
-            PackageKind::Program,
+            kind,
             consts::TEST_FUEL,
-            false,
-            false,
-            true,
+            bless,
+            exact,
+            no_cache,
             &Scope::default(),
         )
-        .unwrap()
+        .map_err(|s| match s {
+            Stopped::Matched(n) => n,
+            Stopped::Cancelled => unreachable!("an unscoped run isn't cancelled"),
+        })
     })
 }
 
@@ -958,7 +976,7 @@ fn run_tests_in(
                 test_cache::DiskTestCache::open(&sources, &data)
             };
             let mut misses = Vec::new();
-            let mut miss_keys = Vec::new();
+            let mut miss_keys = std::collections::HashMap::new();
             if let Some(ref tc) = tcache {
                 for &f in &plain {
                     let tfuel = p.func(f).attrs.fuel.map_or(fuel, |(v, _)| v);
@@ -967,7 +985,7 @@ fn run_tests_in(
                         ran.push((f, None, traced));
                     } else {
                         misses.push(f);
-                        miss_keys.push(key);
+                        miss_keys.insert(f, key);
                     }
                 }
             } else {
@@ -976,11 +994,12 @@ fn run_tests_in(
             if !misses.is_empty() {
                 let (r, d) = consts::run_tests(&checked, &sources, &data, &misses, fuel);
                 if let Some(ref tc) = tcache {
-                    for ((f, failure, traced), key) in r.iter().zip(miss_keys.iter()) {
-                        if failure.is_none() {
+                    for (f, failure, traced) in &r {
+                        if failure.is_none()
+                            && let Some(key) = miss_keys.get(f)
+                        {
                             tc.put(key, traced);
                         }
-                        let _ = f;
                     }
                 }
                 ran.extend(r);
@@ -1373,7 +1392,8 @@ fn prepare(
     if has_errors(diagnostics) {
         return consts::ConstStats::default();
     }
-    let (d, stats) = consts::compute(checked, sources, data, cache, scope.cancel.as_ref());
+    let (d, stats) =
+        consts::compute(checked, sources, data, cache, &scope.set, scope.cancel.as_ref());
     diagnostics.extend(d);
     stats
 }
