@@ -80,11 +80,11 @@ pub(package) fn instances_seen(count: u32, cap: u32, places: [u32], v: View, kin
 /// The groups of each kind's pairs of its plane nodes and its instances in view
 /// (`plane_listed`; `id.x` a kind): `PAIR_ROW` groups a row.
 /// Binary search the prefix sums `ends[0..KINDS]` for the smallest kind `k` with `pair < ends[k]`
-/// (`KINDS = 32`, so 5 iterations always converge), returning `(k, pair - start_of_k)`.
+/// (`KINDS = 128`, so 7 iterations always converge), returning `(k, pair - start_of_k)`.
 fn kind_for_pair(ends: [u32], pair: u32) -> (u32, u32) {
     var lo: u32 = 0
     var hi: u32 = KINDS - 1
-    for _ in 0..5 {
+    for _ in 0..7 {
         let mid = (lo + hi) >> 1
         if pair < ends[mid] {
             hi = mid
@@ -94,6 +94,15 @@ fn kind_for_pair(ends: [u32], pair: u32) -> (u32, u32) {
     }
     let start = if lo == 0 { 0 } else { ends[lo - 1] }
     (lo, pair - start)
+}
+
+/// Tests whether kind `k` (`0..KINDS`, `KINDS = 128`) is set in 128-bit `mask`.
+fn kind_bit_set(mask: vec4u, k: u32) -> bool {
+    if k >= KINDS {
+        return false
+    }
+    let w = if k < 32 { mask.x } else if k < 64 { mask.y } else if k < 96 { mask.z } else { mask.w }
+    (w & (1 << (k & 31))) != 0
 }
 
 /// Prefix-sums every kind's `(instance, plane)` pairs into `ends` and sizes one indirect dispatch.
@@ -1588,7 +1597,7 @@ pub(package) fn resolve_fs(
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
-    patterned: u32,
+    patterned: vec4u,
 ) -> Targets4<vec4, vec4, vec4, vec4> {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -1602,7 +1611,7 @@ pub(package) fn resolve_fs(
     let t = bitcast_f32(v2.y)
     let way = v.ray(pixel.position.xy)
     let pl = placing_of(places, inst)
-    let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
+    let skip_stuff = kind_bit_set(patterned, pl.kind)
     if (vis & VIS_PLANE_BIT) != 0 {
         let packed = vis & 0x3FFFFFFF
         let what = analytic_what(packed)
@@ -1684,7 +1693,7 @@ pub(package) fn resolve_joined_fs(
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
     smp: Sampler,
-    patterned: u32,
+    patterned: vec4u,
 ) -> Targets6<vec4, vec4, vec4, vec4, vec4, vec2> {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -1699,7 +1708,7 @@ pub(package) fn resolve_joined_fs(
     let way = v.ray(pixel.position.xy)
     let wp = v.at + way * t
     let pl = placing_of(places, inst)
-    let skip_stuff = pl.kind < KINDS && (patterned & (1 << pl.kind)) != 0
+    let skip_stuff = kind_bit_set(patterned, pl.kind)
     if (vis & VIS_PLANE_BIT) != 0 {
         let packed = vis & 0x3FFFFFFF
         let what = analytic_what(packed)

@@ -11,7 +11,7 @@
 
 use engine::matter::substance::Substance
 use engine::matter::verify::verify_field_soundness
-use engine::matter::world::{Joined, joined}
+use engine::matter::world::{LinkedJoined, joined_linked}
 use kit::materials::FLESH
 use kit::motion::biomech::{BodyMass, SegMass, body_mass, massless}
 use kit::motion::body::{Body, Pose, Segment, body}
@@ -1690,8 +1690,111 @@ pub const PART_BONE: [u32; PARTS] = [
 /// One sculpted clay anatomical segment, dressed in warm studio clay and weighted as soft tissue.
 pub type HumanClay = Of<Dressed<LayeredSculpt<PART_CAP, DETAIL_CAP>, Clay>>
 
-/// The complete 19-part articulated living-clay human as a `World` (`Joined`).
-pub type HumanBody = Joined<HumanClay, PARTS>
+/// Anatomical rest landmarks of the 1.741 m male `HUMAN_RIG` (m; +y up, +z forward, +x anatomical left).
+/// Shared across `game/world/` outfits so no garment hard-codes raw 3D skeleton coordinates.
+pub struct HumanLandmarks: Copy {
+    pub stature: f32,
+    pub pelvis_center: vec3,
+    pub l5_s1: vec3,
+    pub l2_l3: vec3,
+    pub t12_l1: vec3,
+    pub t6_t7: vec3,
+    pub c7_t1: vec3,
+    pub c0_c1: vec3,
+    pub vertex: vec3,
+    pub sternum_top: vec3,
+    pub acromion_l: vec3,
+    pub shoulder_l: vec3,
+    pub scapula_inf_l: vec3,
+    pub elbow_l: vec3,
+    pub wrist_l: vec3,
+    pub knuckle_l: vec3,
+    pub hip_l: vec3,
+    pub knee_l: vec3,
+    pub ankle_l: vec3,
+    pub toe_joint_l: vec3,
+    pub toe_tip_l: vec3,
+    pub finger_bases: [vec3; 5],
+    pub finger_lengths: [vec3; 5],
+}
+
+/// Returns the rest-space anatomical landmark table for `HUMAN_RIG`.
+pub fn human_landmarks() -> HumanLandmarks {
+    HumanLandmarks {
+        stature: STATURE,
+        pelvis_center: vec3(0.0, HIP.y, 0.0),
+        l5_s1: L5_S1,
+        l2_l3: L2_L3,
+        t12_l1: T12_L1,
+        t6_t7: T6_T7,
+        c7_t1: C7_T1,
+        c0_c1: C0_C1,
+        vertex: VERTEX,
+        sternum_top: STERNOCLAVICULAR,
+        acromion_l: ACROMIOCLAVICULAR,
+        shoulder_l: SHOULDER,
+        scapula_inf_l: INFERIOR_ANGLE,
+        elbow_l: arm_point(ELBOW_HANG),
+        wrist_l: arm_point(WRIST_HANG),
+        knuckle_l: arm_point(KNUCKLE_HANG),
+        hip_l: HIP,
+        knee_l: KNEE,
+        ankle_l: ANKLE,
+        toe_joint_l: TOE_JOINT,
+        toe_tip_l: TOE_TIP,
+        finger_bases: FINGER_BASES,
+        finger_lengths: FINGER_LENGTHS,
+    }
+}
+
+/// Topological neighbor bitmasks for the 19 anatomical segments of `human_body`: only true
+/// skeletal neighbors blend smoothly across joints, so hands never melt into hips or thighs.
+pub const HUMAN_NEIGHBORS: [u32; PARTS] = [
+    // 0: PELVIS -> ABDOMEN(1), THIGH_L(11), THIGH_R(12), GLUTE_L(17), GLUTE_R(18)
+    (1 << 1) | (1 << 11) | (1 << 12) | (1 << 17) | (1 << 18),
+    // 1: ABDOMEN -> PELVIS(0), THORAX(2)
+    (1 << 0) | (1 << 2),
+    // 2: THORAX -> ABDOMEN(1), NECK(3), UPPER_ARM_L(5), UPPER_ARM_R(6)
+    (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6),
+    // 3: NECK -> THORAX(2), HEAD(4)
+    (1 << 2) | (1 << 4),
+    // 4: HEAD -> NECK(3)
+    1 << 3,
+    // 5: UPPER_ARM_L -> THORAX(2), FOREARM_L(7)
+    (1 << 2) | (1 << 7),
+    // 6: UPPER_ARM_R -> THORAX(2), FOREARM_R(8)
+    (1 << 2) | (1 << 8),
+    // 7: FOREARM_L -> UPPER_ARM_L(5), HAND_L(9)
+    (1 << 5) | (1 << 9),
+    // 8: FOREARM_R -> UPPER_ARM_R(6), HAND_R(10)
+    (1 << 6) | (1 << 10),
+    // 9: HAND_L -> FOREARM_L(7)
+    1 << 7,
+    // 10: HAND_R -> FOREARM_R(8)
+    1 << 8,
+    // 11: THIGH_L -> PELVIS(0), SHANK_L(13), GLUTE_L(17)
+    (1 << 0) | (1 << 13) | (1 << 17),
+    // 12: THIGH_R -> PELVIS(0), SHANK_R(14), GLUTE_R(18)
+    (1 << 0) | (1 << 14) | (1 << 18),
+    // 13: SHANK_L -> THIGH_L(11), FOOT_L(15)
+    (1 << 11) | (1 << 15),
+    // 14: SHANK_R -> THIGH_R(12), FOOT_R(16)
+    (1 << 12) | (1 << 16),
+    // 15: FOOT_L -> SHANK_L(13)
+    1 << 13,
+    // 16: FOOT_R -> SHANK_R(14)
+    1 << 14,
+    // 17: GLUTE_L -> PELVIS(0), THIGH_L(11)
+    (1 << 0) | (1 << 11),
+    // 18: GLUTE_R -> PELVIS(0), THIGH_R(12)
+    (1 << 0) | (1 << 12),
+]
+
+/// Default per-part smooth join widths for the bare anatomical body (m).
+pub const HUMAN_JOINS: [f32; PARTS] = [JOIN; PARTS]
+
+/// The complete 19-part articulated living-clay human as a topologically linked `World`.
+pub type HumanBody = LinkedJoined<HumanClay, PARTS>
 
 fn dress_part(s: ClayLayer, seed: f32) -> HumanClay {
     dressed(s, clay(seed: seed)).of(FLESH)
@@ -1745,6 +1848,32 @@ pub fn human_parts() -> [HumanClay; PARTS] {
 
 const REST_PARTS: [HumanClay; PARTS] = human_parts()
 
+/// Smooth primary anatomical `Sculpt` base hulls for all 19 segments (without micro-carvings),
+/// used by body-relative tailoring (`kit::shapes::garment`) and unified clothed bodies.
+pub fn human_base_parts() -> [Sculpt<PART_CAP>; PARTS] {
+    [
+        CLAY_PELVIS.inner.shape.base,
+        CLAY_ABDOMEN.inner.shape.base,
+        CLAY_THORAX.inner.shape.base,
+        CLAY_NECK.inner.shape.base,
+        CLAY_HEAD.inner.shape.base,
+        CLAY_UPPER_ARM_L.inner.shape.base,
+        CLAY_UPPER_ARM_R.inner.shape.base,
+        CLAY_FOREARM_L.inner.shape.base,
+        CLAY_FOREARM_R.inner.shape.base,
+        CLAY_HAND_L.inner.shape.base,
+        CLAY_HAND_R.inner.shape.base,
+        CLAY_THIGH_L.inner.shape.base,
+        CLAY_THIGH_R.inner.shape.base,
+        CLAY_SHANK_L.inner.shape.base,
+        CLAY_SHANK_R.inner.shape.base,
+        CLAY_FOOT_L.inner.shape.base,
+        CLAY_FOOT_R.inner.shape.base,
+        CLAY_GLUTE_L.inner.shape.base,
+        CLAY_GLUTE_R.inner.shape.base,
+    ]
+}
+
 /// Dual-bone hip-pivoted bridge frame for a flexing gluteus maximus (`GLUTE_L` / `GLUTE_R`):
 /// blends `weight` of the thigh's relative rotation around the hip socket plus subtle anatomical
 /// stretch on forward flexion and contraction lift on backward extension.
@@ -1795,7 +1924,7 @@ pub fn human_placements(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> [Placement
 
 /// The articulated living-clay human in `pose`, turned by `turn` and standing at `at`.
 pub fn human_body(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> HumanBody {
-    joined(REST_PARTS, human_placements(pose, turn, at), JOIN)
+    joined_linked(REST_PARTS, human_placements(pose, turn, at), HUMAN_JOINS, HUMAN_NEIGHBORS)
 }
 
 // ---- studio poses for lookdev & actuation verification -----------------------------------------
@@ -1891,6 +2020,36 @@ pub fn reach_pose() -> Pose<FREEDOM> {
     // Right arm held cleanly out in athletic guard (clear of waist!).
     rig.set_numbers(mut p, UPPER_ARM_RIGHT, vec3(18.0 * DEG, -24.0 * DEG, 16.0 * DEG))
     rig.set_numbers(mut p, FOREARM_RIGHT, vec3(74.0 * DEG, 18.0 * DEG, 0.0))
+    p
+}
+
+/// Asymmetric two-handed spell-casting stance (verifies cross-chest shoulder adduction,
+/// forearm pronation, wrist extension, spine counter-twist, and braced duel stance).
+pub fn cast_pose() -> Pose<FREEDOM> {
+    let rig = human_rig()
+    var p: Pose<FREEDOM> = rig.rest()
+    p.root.t = vec3(0.0, HIP.y - 0.085, 0.0)
+    p.root.q = Quat::axis_angle(vec3(0.0, 1.0, 0.0), -18.0 * DEG)
+    // Forward focus + thoracic twist opening the right casting arm toward target.
+    rig.set_numbers(mut p, LUMBAR_LOW, vec3(8.0 * DEG, 0.0, 6.0 * DEG))
+    rig.set_numbers(mut p, THORAX_LOW, vec3(6.0 * DEG, -4.0 * DEG, 14.0 * DEG))
+    rig.set_numbers(mut p, THORAX_HIGH, vec3(4.0 * DEG, -4.0 * DEG, 12.0 * DEG))
+    rig.set_numbers(mut p, NECK, vec3(-10.0 * DEG, 4.0 * DEG, -12.0 * DEG))
+    // Grounded wide duelist stance.
+    rig.set_numbers(mut p, THIGH_LEFT, vec3(34.0 * DEG, 12.0 * DEG, -8.0 * DEG))
+    rig.set_numbers(mut p, SHANK_LEFT, vec3(38.0 * DEG, 0.0, 0.0))
+    rig.set_numbers(mut p, FOOT_LEFT, vec3(6.0 * DEG, -6.0 * DEG, 0.0))
+    rig.set_numbers(mut p, THIGH_RIGHT, vec3(-16.0 * DEG, -10.0 * DEG, 10.0 * DEG))
+    rig.set_numbers(mut p, SHANK_RIGHT, vec3(28.0 * DEG, 0.0, 0.0))
+    rig.set_numbers(mut p, FOOT_RIGHT, vec3(-10.0 * DEG, 8.0 * DEG, 0.0))
+    // Right arm thrust forward casting a sentence; left arm drawn back priming a parry.
+    rig.set_numbers(mut p, CLAVICLE_RIGHT, vec3(10.0 * DEG, 0.0, 12.0 * DEG))
+    rig.set_numbers(mut p, UPPER_ARM_RIGHT, vec3(82.0 * DEG, -12.0 * DEG, -14.0 * DEG))
+    rig.set_numbers(mut p, FOREARM_RIGHT, vec3(22.0 * DEG, 26.0 * DEG, 0.0))
+    rig.set_numbers(mut p, HAND_RIGHT, vec3(-24.0 * DEG, 0.0, 0.0))
+    rig.set_numbers(mut p, CLAVICLE_LEFT, vec3(6.0 * DEG, 0.0, -8.0 * DEG))
+    rig.set_numbers(mut p, UPPER_ARM_LEFT, vec3(38.0 * DEG, 16.0 * DEG, -18.0 * DEG))
+    rig.set_numbers(mut p, FOREARM_LEFT, vec3(98.0 * DEG, -24.0 * DEG, 0.0))
     p
 }
 

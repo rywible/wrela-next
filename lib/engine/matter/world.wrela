@@ -12,7 +12,7 @@ use std::derive::{Box3, Interval}
 use std::field::{
     Bound, Field, FieldFacts, Held, HeldAll, Live, MapBox, Material, PartName, Physical,
     Placement, Pruned, Rotate, SlopeBox, SmoothUnionAll, Surface, Translate, Union, UnionAll, held,
-    held_all, smin_and_weight, sphere,
+    held_all, smin, smin_and_weight, sphere,
 }
 use std::hash::{StateHash, state_hash}
 use std::quat::Quat
@@ -262,6 +262,21 @@ pub trait World {
 /// one after another: its field is theirs folded in that order (`Joined`).
 pub trait Things {
     fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32)
+
+    /// Like `thing`, with an explicit 32-bit topological neighbor bitmask (`neighbors`, bits
+    /// relative to `body` so bit `j` means part `body + j` joins smoothly with part `i`).
+    /// Defaults to delegating to `thing`.
+    fn thing_linked<M: Field<Substance> + StateHash + Physical>(
+        mut self,
+        i: u32,
+        field: M,
+        body: u32,
+        join: f32,
+        neighbors: u32,
+    ) {
+        let _ = neighbors
+        self.thing(i, field, body, join)
+    }
 }
 
 /// A thing of the world as one frame saw it: its field's state (`StateHash`) and its bound.
@@ -393,6 +408,460 @@ impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for Joined<
     fn each<T: Things>(self, first: u32, to: mut T) {
         for i in 0..N {
             to.thing(first + i, self.thing(i), first, self.k)
+        }
+    }
+}
+
+/// Topological smooth-joined body field (`LinkedJoined::field`): each part `i` smooth-min blends
+/// ONLY with its topological neighbors `j` (`(neighbors[i] >> j) & 1 != 0`) at width `ks[i]`,
+/// taking the exact hard minimum across disconnected parts so unrelated limbs never melt together.
+/// Matches `Store`'s topological partner filtering and `joint_strain` seam relief for exact parity.
+pub struct LinkedStrainedJoined<M, const N: u32>: Copy + GpuData + StateHash {
+    pub parts: [M; N],
+    pub ks: [f32; N],
+    pub neighbors: [u32; N],
+}
+
+impl<M: Surface, const N: u32> LinkedStrainedJoined<M, N> {
+    fn max_k(self) -> f32 {
+        var mk: f32 = 0.0
+        for i in 0..N {
+            mk = max(mk, self.ks[i])
+        }
+        mk
+    }
+}
+
+impl<M: Surface, const N: u32> Surface for LinkedStrainedJoined<M, N> {
+    fn part_bound(self, i: u32) -> Bound {
+        var first: u32 = 0
+        for j in 0..N {
+            let n = self.parts[j].parts()
+            if i < first + n {
+                return self.parts[j].part_bound(i - first).lowered(1.25 * max(self.ks[j], 0.0))
+            }
+            first += n
+        }
+        self.bound()
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        if N == 0 {
+            return Interval { lo: 1.0e30, hi: 1.0e30 }
+        }
+        var lo: f32 = 1.0e30
+        var hi: f32 = 1.0e30
+        for i in 0..N {
+            let iv = self.parts[i].interval_near(b)
+            let drop = 0.25 * max(self.ks[i], 0.0)
+            lo = min(lo, iv.lo - drop)
+            hi = min(hi, iv.hi)
+        }
+        Interval { lo, hi }
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        if N == 0 {
+            return 1.0e30
+        }
+        var ds = [1.0e30; N]
+        for i in 0..N {
+            ds[i] = self.parts[i].distance(p)
+        }
+        var best: f32 = 1.0e30
+        for i in 0..N {
+            let ki = self.ks[i]
+            let nb = self.neighbors[i] & (0xFFFFFFFF ^ (1 << i))
+            if ki <= 1.0e-5 || nb == 0 {
+                best = min(best, ds[i])
+            } else {
+                var acc: f32 = 1.0e30
+                for j in 0..N {
+                    if j == i || (j < 32 && ((nb >> j) & 1) != 0) {
+                        acc = smin(acc, ds[j], ki)
+                    }
+                }
+                best = min(best, acc)
+            }
+        }
+        best
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let mk = self.max_k()
+        let b = self.bound().below(p)
+        if b - 0.25 * mk >= most {
+            return b - 0.25 * mk
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        if N == 0 {
+            return Bound::round(vec3(0.0), radius: 0.0, slope: 1.0)
+        }
+        var b = self.parts[0].bound()
+        for i in 1..N {
+            b = b.and(self.parts[i].bound())
+        }
+        b.lowered(0.25 * self.max_k())
+    }
+
+    fn parts(self) -> u32 {
+        var total: u32 = 0
+        for i in 0..N {
+            total += self.parts[i].parts()
+        }
+        total
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        if N == 0 {
+            return (1.0e30, 0)
+        }
+        var best_d: f32 = 1.0e30
+        var best_p: u32 = 0
+        var first: u32 = 0
+        for i in 0..N {
+            let (di, pi) = self.parts[i].part_at(p)
+            if di < best_d {
+                best_d = di
+                best_p = first + pi
+            }
+            first += self.parts[i].parts()
+        }
+        (best_d, best_p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        var first: u32 = 0
+        for j in 0..N {
+            let n = self.parts[j].parts()
+            if i < first + n {
+                return self.parts[j].part_distance(p, i - first)
+            }
+            first += n
+        }
+        1.0e30
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        var first: u32 = 0
+        for j in 0..N {
+            let n = self.parts[j].parts()
+            if i < first + n {
+                return self.parts[j].part_name(i - first)
+            }
+            first += n
+        }
+        PartName { name: "", group: "", frame: "", mirrored: false }
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        var lip: f32 = 1.0
+        for i in 0..N {
+            lip = max(lip, self.parts[i].lipschitz(near))
+        }
+        lip
+    }
+}
+
+impl<M: Field<Substance>, const N: u32> Field<Substance> for LinkedStrainedJoined<M, N> {
+    fn uniform(self, over: Box3) -> bool {
+        if N == 0 {
+            return true
+        }
+        for i in 0..N {
+            if !self.parts[i].uniform(over) {
+                return false
+            }
+        }
+        N == 1
+    }
+
+    fn channels(self, p: vec3) -> Substance {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> Substance {
+        if N == 0 {
+            return lambert(vec3(0.0))
+        }
+        var ds = [1.0e30; N]
+        for i in 0..N {
+            ds[i] = self.parts[i].distance(p)
+        }
+        var best_d: f32 = 1.0e30
+        var win: u32 = 0
+        for i in 0..N {
+            let ki = self.ks[i]
+            let nb = self.neighbors[i] & (0xFFFFFFFF ^ (1 << i))
+            var fi = ds[i]
+            if ki > 1.0e-5 && nb != 0 {
+                var acc: f32 = 1.0e30
+                for j in 0..N {
+                    if j == i || (j < 32 && ((nb >> j) & 1) != 0) {
+                        acc = smin(acc, ds[j], ki)
+                    }
+                }
+                fi = acc
+            }
+            if fi < best_d {
+                best_d = fi
+                win = i
+            }
+        }
+        let kw = self.ks[win]
+        let nb = self.neighbors[win] & (0xFFFFFFFF ^ (1 << win))
+        if kw <= 1.0e-5 || nb == 0 {
+            return self.parts[win].channels_filtered(p, width)
+        }
+        var acc: f32 = 1.0e30
+        var c = lambert(vec3(0.0))
+        var has_c = false
+        var d_min: f32 = 1.0e30
+        var d_sec: f32 = 1.0e30
+        for j in 0..N {
+            if j == win || (j < 32 && ((nb >> j) & 1) != 0) {
+                let dj = ds[j]
+                if dj < d_min {
+                    d_sec = d_min
+                    d_min = dj
+                } else if dj < d_sec {
+                    d_sec = dj
+                }
+                if !has_c {
+                    acc = dj
+                    c = self.parts[j].channels_filtered(p, width)
+                    has_c = true
+                } else {
+                    let (dn, w) = smin_and_weight(acc, dj, kw)
+                    if w > 1.0e-4 {
+                        let cj = self.parts[j].channels_filtered(p, width)
+                        c = if w >= 1.0 - 1.0e-4 { take cj } else { c.blend(cj, w) }
+                    }
+                    acc = dn
+                }
+            }
+        }
+        let (fold_bump, sub_boost) = joint_strain(d_min, d_sec, kw)
+        Substance {
+            bump: c.bump + fold_bump,
+            subsurface: clamp(c.subsurface + sub_boost, 0.0, 1.0),
+            ..c
+        }
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, Substance) {
+        if N == 0 {
+            return (1.0e30, lambert(vec3(0.0)))
+        }
+        var ds = [1.0e30; N]
+        for i in 0..N {
+            ds[i] = self.parts[i].distance(p)
+        }
+        var best_d: f32 = 1.0e30
+        var win: u32 = 0
+        for i in 0..N {
+            let ki = self.ks[i]
+            let nb = self.neighbors[i] & (0xFFFFFFFF ^ (1 << i))
+            var fi = ds[i]
+            if ki > 1.0e-5 && nb != 0 {
+                var acc: f32 = 1.0e30
+                for j in 0..N {
+                    if j == i || (j < 32 && ((nb >> j) & 1) != 0) {
+                        acc = smin(acc, ds[j], ki)
+                    }
+                }
+                fi = acc
+            }
+            if fi < best_d {
+                best_d = fi
+                win = i
+            }
+        }
+        let kw = self.ks[win]
+        let nb = self.neighbors[win] & (0xFFFFFFFF ^ (1 << win))
+        if kw <= 1.0e-5 || nb == 0 {
+            return (best_d, self.parts[win].channels(p))
+        }
+        var acc: f32 = 1.0e30
+        var c = lambert(vec3(0.0))
+        var has_c = false
+        var d_min: f32 = 1.0e30
+        var d_sec: f32 = 1.0e30
+        for j in 0..N {
+            if j == win || (j < 32 && ((nb >> j) & 1) != 0) {
+                let dj = ds[j]
+                if dj < d_min {
+                    d_sec = d_min
+                    d_min = dj
+                } else if dj < d_sec {
+                    d_sec = dj
+                }
+                if !has_c {
+                    acc = dj
+                    c = self.parts[j].channels(p)
+                    has_c = true
+                } else {
+                    let (dn, w) = smin_and_weight(acc, dj, kw)
+                    if w > 1.0e-4 {
+                        let cj = self.parts[j].channels(p)
+                        c = if w >= 1.0 - 1.0e-4 { take cj } else { c.blend(cj, w) }
+                    }
+                    acc = dn
+                }
+            }
+        }
+        let (fold_bump, sub_boost) = joint_strain(d_min, d_sec, kw)
+        (
+            best_d,
+            Substance {
+                bump: c.bump + fold_bump,
+                subsurface: clamp(c.subsurface + sub_boost, 0.0, 1.0),
+                ..c
+            },
+        )
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        if N == 0 {
+            return FieldFacts::asserted(
+                lip: 1.0,
+                may_transmit: false,
+                may_emit: false,
+                may_coat: false,
+                may_subsurface: false,
+                may_micro: false,
+                channels_proven: true,
+                may_bump: false,
+                distance_work: 1,
+                channels_work: 1,
+                may_metal: false,
+                may_ior_vary: false,
+            )
+        }
+        var lip: f32 = 1.0
+        var may_transmit = false
+        var may_emit = false
+        var may_coat = false
+        var may_subsurface = false
+        var may_micro = false
+        var channels_proven = true
+        var may_bump = false
+        var distance_work: u32 = 0
+        var channels_work: u32 = 0
+        var may_metal = false
+        var may_ior_vary = false
+        var active = false
+        for i in 0..N {
+            let f = self.parts[i].field_facts()
+            lip = max(lip, f.lip)
+            may_transmit = may_transmit || f.may_transmit
+            may_emit = may_emit || f.may_emit
+            may_coat = may_coat || f.may_coat
+            may_subsurface = may_subsurface || f.may_subsurface
+            may_micro = may_micro || f.may_micro
+            channels_proven = channels_proven && f.channels_proven
+            may_bump = may_bump || f.may_bump
+            distance_work += f.distance_work
+            channels_work = max(channels_work, f.channels_work)
+            may_metal = may_metal || f.may_metal
+            may_ior_vary = may_ior_vary || f.may_ior_vary
+            if self.ks[i] > 1.0e-5 && (self.neighbors[i] & (0xFFFFFFFF ^ (1 << i))) != 0 {
+                active = true
+            }
+        }
+        FieldFacts::asserted(
+            lip: lip,
+            may_transmit: may_transmit,
+            may_emit: may_emit,
+            may_coat: may_coat,
+            may_subsurface: may_subsurface || active,
+            may_micro: may_micro,
+            channels_proven: channels_proven,
+            may_bump: may_bump || active,
+            distance_work: distance_work,
+            channels_work: channels_work * 2,
+            may_metal: may_metal,
+            may_ior_vary: may_ior_vary,
+        )
+    }
+}
+
+impl<M: Physical, const N: u32> Physical for LinkedStrainedJoined<M, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        for i in 0..N {
+            self.parts[i].materials(mut out)
+        }
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        var best: f32 = 0.0
+        for i in 0..N {
+            best = max(best, self.parts[i].density_near(p))
+        }
+        best
+    }
+}
+
+/// A topologically linked articulated body (`N <= 32` parts): each part `i` carries its own
+/// join width `ks[i]` (m; `0.0` for rigid separate parts) and a 32-bit neighbor bitmask
+/// `neighbors[i]` naming which parts of this body blend smoothly across anatomical joints.
+/// Non-neighbor parts never melt together even when touching (e.g. hand resting on hip).
+pub struct LinkedJoined<M, const N: u32>: Copy {
+    pub parts: [M; N],
+    pub at: [Placement; N],
+    pub ks: [f32; N],
+    pub neighbors: [u32; N],
+}
+
+/// Constructs a topologically linked body (`LinkedJoined`).
+pub fn joined_linked<M: Field<Substance> + StateHash + Physical, const N: u32>(
+    parts: [M; N],
+    at: [Placement; N],
+    ks: [f32; N],
+    neighbors: [u32; N],
+) -> LinkedJoined<M, N> {
+    LinkedJoined { parts, at, ks, neighbors }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32> LinkedJoined<M, N> {
+    /// This linked body and the things of `other`.
+    pub fn and<B>(self, other: take B) -> And<LinkedJoined<M, N>, B> {
+        And { a: self, b: other }
+    }
+
+    /// Part `i`: its field where its placement puts it.
+    pub fn thing(self, i: u32) -> Translate<Rotate<M>> {
+        self.parts[i].rotate(self.at[i].turn).translate(self.at[i].at)
+    }
+}
+
+impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for LinkedJoined<M, N> {
+    type Field = LinkedStrainedJoined<Translate<Rotate<M>>, N>
+
+    fn field(self) -> LinkedStrainedJoined<Translate<Rotate<M>>, N> {
+        var parts = [self.thing(0); N]
+        for i in 0..N {
+            parts[i] = self.thing(i)
+        }
+        LinkedStrainedJoined { parts, ks: self.ks, neighbors: self.neighbors }
+    }
+
+    fn count(self) -> u32 {
+        N
+    }
+
+    fn things(self, out: mut Vec<Thing>) {
+        for i in 0..N {
+            out.push(thing(self.thing(i)))
+        }
+    }
+
+    fn each<T: Things>(self, first: u32, to: mut T) {
+        for i in 0..N {
+            to.thing_linked(first + i, self.thing(i), first, self.ks[i], self.neighbors[i])
         }
     }
 }
@@ -585,4 +1054,31 @@ fn joint_strain_fold_matches_between_helper_and_joined_field() {
     let q_far = vec3(-0.21, 0.0, 0.0)
     let s_far = f.channels(q_far)
     assert(abs(s_far.bump) < 1.0e-6 && abs(s_far.subsurface) < 1.0e-6, f"far strain leaked: ({s_far.bump}, {s_far.subsurface})")
+}
+
+@test
+fn linked_joined_blends_neighbors_and_never_melts_unrelated_limbs() {
+    let ball = sphere(0.10).with(lambert(vec3(0.5, 0.3, 0.25)))
+    let a = ball.rotate(Quat::identity()).translate(vec3(-0.08, 0.0, 0.0))
+    let b = ball.rotate(Quat::identity()).translate(vec3(0.08, 0.0, 0.0))
+    // Part 0 and 1 linked -> smooth union with k = 0.06 lowers distance below hard min at midpoint.
+    let linked = LinkedStrainedJoined {
+        parts: [a, b],
+        ks: [0.06, 0.06],
+        neighbors: [2, 1],
+    }
+    // Part 0 and 1 unlinked -> crisp hard union, zero smin lowering and zero seam strain!
+    let unlinked = LinkedStrainedJoined {
+        parts: [a, b],
+        ks: [0.06, 0.06],
+        neighbors: [0, 0],
+    }
+    let mid = vec3(0.0, 0.09, 0.0)
+    let d_hard = min(a.distance(mid), b.distance(mid))
+    let d_link = linked.distance(mid)
+    let d_unlk = unlinked.distance(mid)
+    assert(d_link < d_hard - 0.01, f"linked neighbors did not smooth-blend: {d_link} vs {d_hard}")
+    assert(abs(d_unlk - d_hard) < 1.0e-6, f"unlinked limbs melted together: {d_unlk} vs {d_hard}")
+    let s_unlk = unlinked.channels(mid)
+    assert(abs(s_unlk.bump) < 1.0e-6 && abs(s_unlk.subsurface) < 1.0e-6, "unlinked limbs leaked joint strain")
 }

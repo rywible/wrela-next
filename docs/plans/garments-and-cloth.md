@@ -98,7 +98,9 @@ Reasons for this order:
 - Phase 2 comes before Phase 3 because simulated flowing cloth must collide against the real body and the real fitted inner layers.
 - Phase 3 replaces all flowing cloth before Phase 4 so every modular outfit shares one clean cloth system.
 
-## 6. Phase 1: garment judge, unified body, and store limits
+## 6. Phase 1: garment judge, unified body, and store limits — Done (2026-12-03)
+
+Decision on Step 5: kept `Placement` rigid-only and relied on `KINDS = 128` (19 unique parts per clothed hero `<= 22` target; fits 5+ distinct clothed characters plus environment props without mirrored-handedness risk in `Store` shaders).
 
 Purpose: measure the current outfit's faults in numbers, fix `Store` and `Joined` limits, and draw one unified clothed human (with `human_body` enabled) through `Sight::draw_beside`.
 

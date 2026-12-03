@@ -1,0 +1,547 @@
+// Automated pure-field garment judge (`kit::shapes::garment_judge`): measures pokethrough,
+// anchored standoff, joint axial profile continuity, woven cloth stretch & body-SDF penetration,
+// cloth rest/sprint liveliness, behind-the-shoulder zone luminance separation, intrinsic weave
+// motion stability, and world box-overlap / kind budget without relying on subjective eyeball
+// checks (AGENTS.md, "Build the check with the system").
+
+use engine::matter::substance::Substance
+use engine::matter::world::{Thing, World}
+use std::collections::Vec
+use std::field::{Field, Surface}
+use std::math::{PI, TAU}
+
+/// One anatomical probe zone around segment `a..b` for measuring pokethrough and standoff.
+/// Rays march inward from `r_max` toward the segment centerline across axial fraction `[s_lo, s_hi]`
+/// and azimuths excluding an optional front/open wedge of half-angle `open_half_angle` (rad)
+/// centered on unit direction `open_dir`.
+pub struct ProbeZone: Copy {
+    pub a: vec3,
+    pub b: vec3,
+    pub r_max: f32,
+    pub s_lo: f32,
+    pub s_hi: f32,
+    pub expected_ease: f32,
+    pub open_dir: vec3,
+    pub open_half_angle: f32,
+}
+
+/// Constructs a closed cylindrical probe zone around segment `a..b`.
+pub fn probe_zone(
+    a: vec3,
+    b: vec3,
+    r_max: f32 = 0.36,
+    s_lo: f32 = 0.10,
+    s_hi: f32 = 0.90,
+    expected_ease: f32 = 0.012,
+    open_dir: vec3 = vec3(0.0, 0.0, 1.0),
+    open_half_angle: f32 = 0.0,
+) -> ProbeZone {
+    ProbeZone { a, b, r_max, s_lo, s_hi, expected_ease, open_dir, open_half_angle }
+}
+
+/// Fit report for one zone or aggregated across zones.
+pub struct FitReport: Copy {
+    /// Worst body/inner-layer protrusion past the outer garment (m; `0` = zero pokethrough).
+    pub max_poke_m: f32,
+    /// Number of rays where body poked outside the outer garment.
+    pub poke_hits: u32,
+    /// Number of covered rays that hit both body and outer garment.
+    pub total_hits: u32,
+    /// Number of covered body rays where the outer garment was completely absent.
+    pub missing_hits: u32,
+    /// Minimum signed standoff gap `r_garment - r_body` (m).
+    pub min_gap_m: f32,
+    /// Mean standoff gap across covered rays (m).
+    pub mean_gap_m: f32,
+    /// 95th-percentile standoff gap across covered rays (m).
+    pub p95_gap_m: f32,
+    /// Maximum standoff gap across covered rays (m).
+    pub max_gap_m: f32,
+}
+
+/// Joint axial profile continuity report across one articulated joint.
+pub struct JointStepReport: Copy {
+    /// Maximum radial step between adjacent axial stations across the joint (m).
+    pub max_step_m: f32,
+    /// Mean radial step across stations (m).
+    pub mean_step_m: f32,
+    /// Number of valid adjacent station pairs evaluated.
+    pub pairs: u32,
+}
+
+/// Behind-the-shoulder zone luminance and specular contrast report.
+pub struct ZoneLuma: Copy {
+    /// Mean linear luminance (BT.709) across rays hitting the zone.
+    pub mean_luma: f32,
+    /// Peak linear luminance across rays hitting the zone.
+    pub max_luma: f32,
+    /// Peak specular contribution across rays hitting the zone.
+    pub spec_peak: f32,
+    /// Number of rays that hit the field inside the zone.
+    pub hits: u32,
+}
+
+/// World store-budget audit: total things, unique `StateHash`es, and worst overlapping AABBs.
+pub struct BudgetReport: Copy {
+    pub thing_count: u32,
+    pub unique_states: u32,
+    pub max_box_overlaps: u32,
+}
+
+/// Builds an orthonormal basis `(u, v)` perpendicular to unit axis `axis`.
+fn ortho_basis(axis: vec3) -> (vec3, vec3) {
+    let ref_v = if abs(axis.z) < 0.85 { vec3(0.0, 0.0, 1.0) } else { vec3(1.0, 0.0, 0.0) }
+    let u = normalize(cross(ref_v, axis))
+    let v = cross(axis, u)
+    (u, v)
+}
+
+/// Marches inward from `origin + dir * r_max` toward `origin` to find the outermost surface radius
+/// `r in (0, r_max]` of `surface`. Returns `(true, r)` on hit, `(false, 0.0)` if missed.
+pub fn outermost_radius<S: Surface>(surface: S, origin: vec3, dir: vec3, r_max: f32) -> (bool, f32) {
+    let lip = max(surface.lipschitz(1.0e30), 1.0)
+    let inv_lip = 1.0 / lip
+    var r = r_max
+    for _step in 0..96 {
+        let p = origin + dir * r
+        let d = surface.distance(p)
+        if d <= 0.00015 {
+            // Refine with 6 binary/secant steps back outward to locate the exact zero crossing.
+            var hi = min(r + 0.002, r_max)
+            var lo = max(r - 0.002, 0.0)
+            if surface.distance(origin + dir * hi) > 0.0 && surface.distance(origin + dir * lo) <= 0.0 {
+                for _b in 0..8 {
+                    let mid = 0.5 * (lo + hi)
+                    if surface.distance(origin + dir * mid) <= 0.0 {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                return (true, 0.5 * (lo + hi))
+            }
+            return (true, max(r, 0.0))
+        }
+        let step = max(d * inv_lip * 0.92, 0.0005)
+        r -= step
+        if r <= 0.002 {
+            return (false, 0.0)
+        }
+    }
+    (false, 0.0)
+}
+
+/// Sphere-traces a ray from `ro` along unit `rd` up to `t_max`, returning `(hit, t, hit_point)`.
+pub fn trace_field<S: Surface>(surface: S, ro: vec3, rd: vec3, t_max: f32) -> (bool, f32, vec3) {
+    let lip = max(surface.lipschitz(1.0e30), 1.0)
+    let inv_lip = 1.0 / lip
+    var t: f32 = 0.0
+    for _step in 0..128 {
+        let p = ro + rd * t
+        let d = surface.distance(p)
+        if d <= 0.0002 {
+            return (true, t, p)
+        }
+        t += max(d * inv_lip * 0.90, 0.0005)
+        if t >= t_max {
+            return (false, t_max, ro + rd * t_max)
+        }
+    }
+    (false, t_max, ro + rd * t_max)
+}
+
+/// Central-difference unit normal of `surface` at `p`.
+fn field_normal<S: Surface>(surface: S, p: vec3) -> vec3 {
+    let e: f32 = 0.0006
+    let gx = surface.distance(p + vec3(e, 0.0, 0.0)) - surface.distance(p - vec3(e, 0.0, 0.0))
+    let gy = surface.distance(p + vec3(0.0, e, 0.0)) - surface.distance(p - vec3(0.0, e, 0.0))
+    let gz = surface.distance(p + vec3(0.0, 0.0, e)) - surface.distance(p - vec3(0.0, 0.0, e))
+    let g = vec3(gx, gy, gz)
+    let l2 = dot(g, g)
+    if l2 > 1.0e-12 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
+}
+
+/// Sorts `vals` ascending (insertion sort; tiny diagnostic sample arrays) and returns the `q` quantile.
+fn quantile(vals: Vec<f32>, q: f32) -> f32 {
+    let n = u32(vals.len())
+    if n == 0 {
+        return 0.0
+    }
+    var arr = vals.clone()
+    for i in 1..n {
+        let key = arr[i]
+        var j = i
+        while j > 0 && arr[j - 1] > key {
+            arr[j] = arr[j - 1]
+            j -= 1
+        }
+        arr[j] = key
+    }
+    let idx = min(u32(floor(clamp(q, 0.0, 1.0) * f32(n - 1) + 0.5)), n - 1)
+    arr[idx]
+}
+
+/// Measures body/inner-layer pokethrough and outer garment standoff across `zone`.
+pub fn audit_zone_fit<B: Surface, G: Surface>(
+    body: B,
+    garment: G,
+    zone: ProbeZone,
+    axial_steps: u32 = 5,
+    radial_steps: u32 = 16,
+) -> FitReport {
+    let seg = zone.b - zone.a
+    let seg_len = length(seg)
+    if seg_len < 1.0e-5 {
+        return FitReport {
+            max_poke_m: 0.0,
+            poke_hits: 0,
+            total_hits: 0,
+            missing_hits: 0,
+            min_gap_m: 0.0,
+            mean_gap_m: 0.0,
+            p95_gap_m: 0.0,
+            max_gap_m: 0.0,
+        }
+    }
+    let axis = seg / seg_len
+    let (u, v) = ortho_basis(axis)
+    let open_n = normalize(zone.open_dir - axis * dot(zone.open_dir, axis))
+    let cos_open = cos(zone.open_half_angle)
+
+    var max_poke: f32 = 0.0
+    var poke_hits: u32 = 0
+    var total_hits: u32 = 0
+    var missing_hits: u32 = 0
+    var min_gap: f32 = 1.0e30
+    var max_gap: f32 = -1.0e30
+    var sum_gap: f32 = 0.0
+    var gaps: Vec<f32> = Vec::new()
+
+    for ai in 0..axial_steps {
+        let frac = if axial_steps > 1 { f32(ai) / f32(axial_steps - 1) } else { 0.5 }
+        let s = mix(zone.s_lo, zone.s_hi, frac)
+        let origin = mix(zone.a, zone.b, s)
+        for ri in 0..radial_steps {
+            let ang = (f32(ri) + 0.5) * (TAU / f32(radial_steps))
+            let dir = u * cos(ang) + v * sin(ang)
+            if zone.open_half_angle > 1.0e-4 && dot(dir, open_n) > cos_open {
+                continue
+            }
+            let (hb, rb) = outermost_radius(body, origin, dir, zone.r_max)
+            if !hb {
+                continue
+            }
+            let (hg, rg) = outermost_radius(garment, origin, dir, zone.r_max + 0.10)
+            if !hg {
+                missing_hits += 1
+                max_poke = max(max_poke, rb)
+                poke_hits += 1
+                continue
+            }
+            let gap = rg - rb
+            total_hits += 1
+            sum_gap += gap
+            min_gap = min(min_gap, gap)
+            max_gap = max(max_gap, gap)
+            gaps.push(gap)
+            if gap < 0.0 {
+                poke_hits += 1
+                max_poke = max(max_poke, -gap)
+            }
+        }
+    }
+    if total_hits == 0 {
+        min_gap = 0.0
+        max_gap = 0.0
+    }
+    FitReport {
+        max_poke_m: max_poke,
+        poke_hits,
+        total_hits,
+        missing_hits,
+        min_gap_m: min_gap,
+        mean_gap_m: if total_hits > 0 { sum_gap / f32(total_hits) } else { 0.0 },
+        p95_gap_m: quantile(gaps, 0.95),
+        max_gap_m: max_gap,
+    }
+}
+
+/// Aggregates two `FitReport`s into a combined worst-case summary.
+pub fn merge_fit(a: FitReport, b: FitReport) -> FitReport {
+    let total = a.total_hits + b.total_hits
+    let mean = if total > 0 {
+        (a.mean_gap_m * f32(a.total_hits) + b.mean_gap_m * f32(b.total_hits)) / f32(total)
+    } else {
+        0.0
+    }
+    FitReport {
+        max_poke_m: max(a.max_poke_m, b.max_poke_m),
+        poke_hits: a.poke_hits + b.poke_hits,
+        total_hits: total,
+        missing_hits: a.missing_hits + b.missing_hits,
+        min_gap_m: if a.total_hits > 0 && b.total_hits > 0 {
+            min(a.min_gap_m, b.min_gap_m)
+        } else if a.total_hits > 0 {
+            a.min_gap_m
+        } else {
+            b.min_gap_m
+        },
+        mean_gap_m: mean,
+        p95_gap_m: max(a.p95_gap_m, b.p95_gap_m),
+        max_gap_m: max(a.max_gap_m, b.max_gap_m),
+    }
+}
+
+/// Measures axial radial profile step discontinuity across a joint where parent segment `a0..joint`
+/// meets child segment `joint..b1` within `±span` m of `joint`.
+pub fn audit_joint_continuity<G: Surface>(
+    garment: G,
+    a0: vec3,
+    joint: vec3,
+    b1: vec3,
+    span: f32 = 0.045,
+    r_max: f32 = 0.34,
+    steps: u32 = 11,
+    radial_steps: u32 = 12,
+    open_dir: vec3 = vec3(0.0, 0.0, 1.0),
+    open_half_angle: f32 = 0.0,
+) -> JointStepReport {
+    let dir0 = normalize(joint - a0)
+    let dir1 = normalize(b1 - joint)
+    let avg_axis = normalize(dir0 + dir1)
+    let (u, v) = ortho_basis(avg_axis)
+    let open_n = normalize(open_dir - avg_axis * dot(open_dir, avg_axis))
+    let cos_open = cos(open_half_angle)
+    let n_steps = max(steps, 3)
+
+    var max_step: f32 = 0.0
+    var sum_step: f32 = 0.0
+    var pairs: u32 = 0
+
+    for ri in 0..radial_steps {
+        let ang = (f32(ri) + 0.5) * (TAU / f32(radial_steps))
+        let rdir = u * cos(ang) + v * sin(ang)
+        if open_half_angle > 1.0e-4 && dot(rdir, open_n) > cos_open {
+            continue
+        }
+        var prev_ok = false
+        var prev_r: f32 = 0.0
+        for si in 0..n_steps {
+            let s = mix(-span, span, f32(si) / f32(n_steps - 1))
+            let orig = if s < 0.0 { joint + dir0 * s } else { joint + dir1 * s }
+            let ax = if s < 0.0 { dir0 } else { dir1 }
+            // Project radial probe direction orthogonal to the local segment axis.
+            let proj = rdir - ax * dot(rdir, ax)
+            let pl = length(proj)
+            let d_loc = if pl > 1.0e-4 { proj / pl } else { rdir }
+            let (ok, rad) = outermost_radius(garment, orig, d_loc, r_max)
+            if ok && prev_ok {
+                let step = abs(rad - prev_r)
+                max_step = max(max_step, step)
+                sum_step += step
+                pairs += 1
+            }
+            prev_ok = ok
+            prev_r = rad
+        }
+    }
+    JointStepReport {
+        max_step_m: max_step,
+        mean_step_m: if pairs > 0 { sum_step / f32(pairs) } else { 0.0 },
+        pairs,
+    }
+}
+
+/// Computes maximum relative stretch error (percentage, e.g. `1.5` = 1.5%) across simulated cloth
+/// structural edges `(edges_a[i], edges_b[i])` against `rest_lens[i]`.
+pub fn audit_cloth_stretch_pct(edges_a: Vec<vec3>, edges_b: Vec<vec3>, rest_lens: Vec<f32>) -> f32 {
+    let n = min(u32(edges_a.len()), min(u32(edges_b.len()), u32(rest_lens.len())))
+    var worst: f32 = 0.0
+    for i in 0..n {
+        let rl = rest_lens[i]
+        if rl > 1.0e-5 {
+            let cur = length(edges_b[i] - edges_a[i])
+            let err = abs(cur - rl) / rl * 100.0
+            worst = max(worst, err)
+        }
+    }
+    worst
+}
+
+/// Evaluates maximum penetration depth (m; `0.0` = strictly clear) of simulated cloth nodes and
+/// edge midpoints `points` into posed body/inner-layer SDF `surface`.
+pub fn audit_cloth_sdf_penetration<S: Surface>(points: Vec<vec3>, surface: S) -> f32 {
+    var worst: f32 = 0.0
+    for i in 0..u32(points.len()) {
+        let d = surface.distance(points[i])
+        if d < 0.0 {
+            worst = max(worst, -d)
+        }
+    }
+    worst
+}
+
+/// Angle (degrees) of cloth tangent `tip - root` away from straight vertical `-y`.
+pub fn tip_angle_from_vertical_deg(root: vec3, tip: vec3) -> f32 {
+    let v = tip - root
+    let l = length(v)
+    if l < 1.0e-5 {
+        return 0.0
+    }
+    let c = clamp(dot(v / l, vec3(0.0, -1.0, 0.0)), -1.0, 1.0)
+    acos(c) * (180.0 / PI)
+}
+
+/// BT.709 linear luminance of an RGB radiance or albedo triple.
+pub fn linear_luma(c: vec3) -> f32 {
+    0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+}
+
+/// Evaluates lit linear luminance across a 3D target window `[target_lo, target_hi]` seen from `eye`
+/// using the engine's exact physical `Substance::scatters` BRDF under studio key + sky ambient.
+pub fn audit_zone_luma<F: Field<Substance>>(
+    field: F,
+    eye: vec3,
+    target_lo: vec3,
+    target_hi: vec3,
+    sun_dir: vec3,
+    sun_light: vec3,
+    sky_fill: vec3,
+    samples_u: u32 = 5,
+    samples_v: u32 = 4,
+) -> ZoneLuma {
+    let sun = normalize(sun_dir)
+    var sum_luma: f32 = 0.0
+    var max_luma: f32 = 0.0
+    var spec_peak: f32 = 0.0
+    var hits: u32 = 0
+    for iu in 0..samples_u {
+        let fu = if samples_u > 1 { f32(iu) / f32(samples_u - 1) } else { 0.5 }
+        for iv in 0..samples_v {
+            let fv = if samples_v > 1 { f32(iv) / f32(samples_v - 1) } else { 0.5 }
+            let tgt = vec3(
+                mix(target_lo.x, target_hi.x, fu),
+                mix(target_lo.y, target_hi.y, fv),
+                mix(target_lo.z, target_hi.z, 0.5),
+            )
+            let d = normalize(tgt - eye)
+            let t_max = length(tgt - eye) + 0.85
+            let (ok, _t, p) = trace_field(field, eye, d, t_max)
+            if ok {
+                let n = field_normal(field, p)
+                let s = field.channels(p)
+                let to = -d
+                let ndl = max(dot(n, sun), 0.0)
+                let diff = s.scatters_diff(n, sun, to) * sun_light * ndl
+                let spec = s.scatters_spec(n, sun, to, 0.02) * sun_light * ndl
+                let amb = s.albedo * sky_fill * (0.5 + 0.5 * clamp(n.y, -1.0, 1.0))
+                let rad = diff + spec + amb
+                let y = linear_luma(rad)
+                let sp = linear_luma(spec)
+                sum_luma += y
+                max_luma = max(max_luma, y)
+                spec_peak = max(spec_peak, sp)
+                hits += 1
+            }
+        }
+    }
+    ZoneLuma {
+        mean_luma: if hits > 0 { sum_luma / f32(hits) } else { 0.0 },
+        max_luma,
+        spec_peak,
+        hits,
+    }
+}
+
+/// Measures fabric finish drift (RGB albedo + roughness + scaled bump delta) between two poses
+/// of the same material point: zero when textile weave evaluates in intrinsic `(u, v)` space.
+pub fn audit_weave_drift<F: Field<Substance>>(field_a: F, p_a: vec3, field_b: F, p_b: vec3) -> f32 {
+    let sa = field_a.channels(p_a)
+    let sb = field_b.channels(p_b)
+    let da = length(sa.albedo - sb.albedo)
+    let dr = abs(sa.roughness - sb.roughness)
+    let db = abs(sa.bump - sb.bump) * 2000.0
+    da + dr + db
+}
+
+/// Audits a `World`'s store budget: total things, unique `StateHash`es, and peak overlapping AABBs
+/// sampled across the world's bounding box.
+pub fn audit_world_budget<W: World>(world: W, grid_steps: u32 = 16) -> BudgetReport {
+    var ts: Vec<Thing> = Vec::new()
+    world.things(mut ts)
+    let n = u32(ts.len())
+    var uniq: Vec<u64> = Vec::new()
+    var lo = vec3(1.0e30)
+    var hi = vec3(-1.0e30)
+    for i in 0..n {
+        let st = ts[i].state
+        var seen = false
+        for u in 0..u32(uniq.len()) {
+            if uniq[u] == st {
+                seen = true
+            }
+        }
+        if !seen {
+            uniq.push(st)
+        }
+        let b = ts[i].bound
+        if b.radius < 1.0e4 {
+            lo = min(lo, b.lo)
+            hi = max(hi, b.hi)
+        }
+    }
+    var max_ov: u32 = 0
+    if lo.x < hi.x && lo.y < hi.y && lo.z < hi.z {
+        let gs = max(grid_steps, 4)
+        for ix in 0..gs {
+            let fx = (f32(ix) + 0.5) / f32(gs)
+            for iy in 0..gs {
+                let fy = (f32(iy) + 0.5) / f32(gs)
+                for iz in 0..gs {
+                    let fz = (f32(iz) + 0.5) / f32(gs)
+                    let p = vec3(mix(lo.x, hi.x, fx), mix(lo.y, hi.y, fy), mix(lo.z, hi.z, fz))
+                    var ov: u32 = 0
+                    for i in 0..n {
+                        let b = ts[i].bound
+                        if b.radius < 1.0e4 &&
+                            p.x >= b.lo.x && p.x <= b.hi.x &&
+                            p.y >= b.lo.y && p.y <= b.hi.y &&
+                            p.z >= b.lo.z && p.z <= b.hi.z {
+                            ov += 1
+                        }
+                    }
+                    max_ov = max(max_ov, ov)
+                }
+            }
+        }
+    }
+    BudgetReport {
+        thing_count: n,
+        unique_states: u32(uniq.len()),
+        max_box_overlaps: max_ov,
+    }
+}
+
+@test
+fn garment_judge_detects_clean_fit_and_pokethrough() {
+    let body = std::field::round_cone(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.40, 0.0), 0.08, 0.08)
+    let good = std::field::round_cone(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.40, 0.0), 0.092, 0.092)
+    let tight = std::field::round_cone(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.40, 0.0), 0.072, 0.072)
+    let z = probe_zone(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.40, 0.0), r_max: 0.25, expected_ease: 0.012)
+    let ok = audit_zone_fit(body, good, z, axial_steps: 4, radial_steps: 8)
+    assert(ok.max_poke_m <= 0.0002, f"clean fit poked: {ok.max_poke_m}")
+    assert(abs(ok.mean_gap_m - 0.012) < 0.001, f"clean fit gap {ok.mean_gap_m} != 0.012")
+    let bad = audit_zone_fit(body, tight, z, axial_steps: 4, radial_steps: 8)
+    assert(bad.max_poke_m > 0.006, f"expected pokethrough > 6 mm, got {bad.max_poke_m}")
+}
+
+@test
+fn garment_judge_detects_joint_step_discontinuity() {
+    let smooth_limb = std::field::round_cone(vec3(0.0, -0.20, 0.0), vec3(0.0, 0.20, 0.0), 0.10, 0.10)
+    let stepped = std::field::cuboid(vec3(0.10, 0.10, 0.10)).translate(vec3(0.0, -0.10, 0.0))
+        .union(std::field::cuboid(vec3(0.135, 0.10, 0.135)).translate(vec3(0.0, 0.10, 0.0)))
+    let r_ok = audit_joint_continuity(smooth_limb, vec3(0.0, -0.20, 0.0), vec3(0.0), vec3(0.0, 0.20, 0.0))
+    let r_bad = audit_joint_continuity(stepped, vec3(0.0, -0.20, 0.0), vec3(0.0), vec3(0.0, 0.20, 0.0))
+    assert(r_ok.max_step_m < 0.001, f"smooth cylinder step {r_ok.max_step_m}")
+    assert(r_bad.max_step_m > 0.015, f"expected step > 15 mm, got {r_bad.max_step_m}")
+}

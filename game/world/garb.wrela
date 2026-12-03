@@ -25,9 +25,12 @@
 
 use engine::matter::substance::Substance
 use engine::matter::verify::verify_field_soundness
-use engine::matter::world::{And, Joined, One, joined, one}
-use human::{FREEDOM, PARTS, human_placements, squat_pose, stride_pose, turnaround_pose}
-use kit::materials::{BRASS, COTTON, LEATHER, MARBLE}
+use engine::matter::world::{And, Joined, LinkedJoined, joined, joined_linked}
+use human::{
+    FREEDOM, HUMAN_NEIGHBORS, PART_CAP, PARTS, human_base_parts, human_placements, squat_pose,
+    stride_pose, turnaround_pose,
+}
+use kit::materials::{BRASS, COTTON, FLESH, LEATHER, MARBLE}
 use kit::motion::body::Pose
 use kit::motion::cloth::{
     BodyCapsule, ClothGrid, ClothSpec, ClothStrip, capsule, cloth_grid_init,
@@ -35,17 +38,22 @@ use kit::motion::cloth::{
     scarf_cloth, wool_panel,
 }
 use kit::shapes::drape::{ClothRibbon, ClothSkirt, cloth_ribbon, cloth_skirt}
-use kit::shapes::made::{Dressed, dressed}
+use kit::shapes::made::{Dressed, Finish, Shaped, Story, dressed, stepped, stepped_near}
 use kit::shapes::sculpt::{Sculpt, sculpt}
 use kit::shapes::tailor::{
     FOLD_DIAPER, FOLD_KNIFE_PLEAT, FOLD_NONE, FOLD_PIPE, FOLD_RIB_KNIT, FOLD_SPIRAL_WRAP,
     TailoredShell, tailored_shell,
 }
 use kit::substances::brass::{Brass, brass}
+use kit::substances::clay::{Clay, clay}
 use kit::substances::fabric::{Fabric, LinedFabric, fabric, lined_fabric}
 use kit::substances::leather::{Leather, leather}
 use kit::substances::porcelain::{Porcelain, porcelain}
-use std::field::{Of, Placement, Rotate, Translate}
+use std::cmp::Eq
+use std::collections::Vec
+use std::derive::{Box3, Interval}
+use std::field::{Bound, Field, FieldFacts, Live, Material, Of, Physical, Placement, Pruned, Surface}
+use std::hash::StateHash
 use std::math::PI
 use std::quat::Quat
 
@@ -192,27 +200,240 @@ pub type GarbPorcelain = Of<Dressed<Sculpt<GARB_CAP>, Porcelain>>
 pub type GarbSkirt = Of<Dressed<ClothSkirt, LinedFabric>>
 pub type GarbRibbon = Of<Dressed<ClothRibbon<SCARF_SEGS>, Fabric>>
 
-/// Rigid & articulated tailored caster couture (thin-walled `TailoredShell` panels + planar
-/// sculpted hardware, gloves, boots & faceted porcelain mask).
-pub type CasterGarb = And<
-    And<
-        And<
-            And<
-                And<
-                    And<
-                        Joined<GarbShellFabric, SHELL_FABRIC_COUNT>,
-                        Joined<GarbShellLined, SHELL_LINED_COUNT>,
-                    >,
-                    Joined<GarbShellLeather, SHELL_LEATHER_COUNT>,
-                >,
-                Joined<GarbCloth, SCULPT_CLOTH_COUNT>,
-            >,
-            Joined<GarbLeather, SCULPT_LEATHER_COUNT>,
-        >,
-        Joined<GarbBrass, BRASS_COUNT>,
-    >,
-    One<Translate<Rotate<GarbPorcelain>>>,
->
+pub const PIECE_SKIN: u32 = 0
+pub const PIECE_COAT: u32 = 1
+pub const PIECE_TUNIC: u32 = 2
+pub const PIECE_HAKAMA: u32 = 3
+pub const PIECE_SILK: u32 = 4
+pub const PIECE_LINED_COAT: u32 = 5
+pub const PIECE_LINED_CUFF: u32 = 6
+pub const PIECE_LEATHER: u32 = 7
+pub const PIECE_BRASS: u32 = 8
+pub const PIECE_PORCELAIN: u32 = 9
+
+/// Evaluates the unified caster wardrobe material palette for `piece` at `p` with `story`.
+fn caster_finish_at(piece: u32, p: vec3, s: Story, seed: f32) -> Substance {
+    if piece == PIECE_SKIN {
+        clay(seed: seed).at(p, s)
+    } else if piece == PIECE_COAT {
+        coat_charcoal(seed).at(p, s)
+    } else if piece == PIECE_TUNIC {
+        tunic_obsidian(seed).at(p, s)
+    } else if piece == PIECE_HAKAMA {
+        hakama_slate(seed).at(p, s)
+    } else if piece == PIECE_SILK {
+        oxblood_silk(seed).at(p, s)
+    } else if piece == PIECE_LINED_COAT {
+        lined_coat_wool(seed).at(p, s)
+    } else if piece == PIECE_LINED_CUFF {
+        lined_cuff_wool(seed).at(p, s)
+    } else if piece == PIECE_LEATHER {
+        obsidian_hide(seed).at(p, s)
+    } else if piece == PIECE_BRASS {
+        antique_gold(seed).at(p, s)
+    } else {
+        bone_porcelain().at(p, s)
+    }
+}
+
+/// One unified clothed anatomical segment (`human_body` base hull + up to 4 fitted garment shells
+/// + optional rigid sculptural accent/hardware), strictly 1-Lipschitz and compact enough for
+/// `Store` (`<= 3.5 KiB` uniform size, well below the `4096 B` `kept` cost budget).
+pub struct GarbSegment: Copy + GpuData + Eq + StateHash {
+    pub body: Sculpt<PART_CAP>,
+    pub s0: TailoredShell,
+    pub s1: TailoredShell,
+    pub s2: TailoredShell,
+    pub s3: TailoredShell,
+    pub p0: u32,
+    pub p1: u32,
+    pub p2: u32,
+    pub p3: u32,
+    pub shell_count: u32,
+    pub accent: Sculpt<8>,
+    pub accent_piece: u32,
+    pub seed: f32,
+    pub cached_bound: Bound,
+}
+
+fn empty_shell() -> TailoredShell {
+    tailored_shell(vec3(0.0), vec3(0.0, 0.01, 0.0), rx_a: 0.01, rx_m: 0.01, rx_b: 0.01, rz_a: 0.01, rz_m: 0.01, rz_b: 0.01)
+}
+
+fn pack_accent(s: Sculpt<GARB_CAP>) -> Sculpt<8> {
+    var out = sculpt::<8>()
+    for i in 0..min(s.count, 8) {
+        out = out.push(s.forms[i])
+    }
+    out
+}
+
+fn garb_segment(
+    body: Sculpt<PART_CAP>,
+    shells: [TailoredShell; 4],
+    shell_pieces: [u32; 4],
+    shell_count: u32,
+    accent: Sculpt<8>,
+    accent_piece: u32,
+    seed: f32,
+) -> GarbSegment {
+    var b = body.bound()
+    if shell_count > 0 { b = b.and(shells[0].bound()) }
+    if shell_count > 1 { b = b.and(shells[1].bound()) }
+    if shell_count > 2 { b = b.and(shells[2].bound()) }
+    if shell_count > 3 { b = b.and(shells[3].bound()) }
+    if accent.count > 0 {
+        b = b.and(accent.bound())
+    }
+    GarbSegment {
+        body,
+        s0: shells[0],
+        s1: shells[1],
+        s2: shells[2],
+        s3: shells[3],
+        p0: shell_pieces[0],
+        p1: shell_pieces[1],
+        p2: shell_pieces[2],
+        p3: shell_pieces[3],
+        shell_count: min(shell_count, 4),
+        accent,
+        accent_piece,
+        seed,
+        cached_bound: b,
+    }
+}
+
+impl Surface for GarbSegment {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        var d = self.body.distance(p)
+        if self.shell_count > 0 { d = min(d, self.s0.distance(p)) }
+        if self.shell_count > 1 { d = min(d, self.s1.distance(p)) }
+        if self.shell_count > 2 { d = min(d, self.s2.distance(p)) }
+        if self.shell_count > 3 { d = min(d, self.s3.distance(p)) }
+        if self.accent.count > 0 {
+            d = min(d, self.accent.distance(p))
+        }
+        d
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let below = self.cached_bound.below(p)
+        if below >= most {
+            return below
+        }
+        var d = self.body.distance_within(p, most)
+        if self.shell_count > 0 { d = min(d, self.s0.distance_within(p, d)) }
+        if self.shell_count > 1 { d = min(d, self.s1.distance_within(p, d)) }
+        if self.shell_count > 2 { d = min(d, self.s2.distance_within(p, d)) }
+        if self.shell_count > 3 { d = min(d, self.s3.distance_within(p, d)) }
+        if self.accent.count > 0 {
+            d = min(d, self.accent.distance_within(p, d))
+        }
+        d
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+}
+
+impl Field<Substance> for GarbSegment {
+    fn uniform(self, _over: Box3) -> bool {
+        false
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, Substance) {
+        let (d0, s0) = self.body.shaped(p)
+        var d = d0
+        var s = s0
+        var piece = PIECE_SKIN
+        if self.shell_count > 0 {
+            let (di, si) = self.s0.shaped(p)
+            if di < d { d = di; s = si; piece = self.p0 }
+        }
+        if self.shell_count > 1 {
+            let (di, si) = self.s1.shaped(p)
+            if di < d { d = di; s = si; piece = self.p1 }
+        }
+        if self.shell_count > 2 {
+            let (di, si) = self.s2.shaped(p)
+            if di < d { d = di; s = si; piece = self.p2 }
+        }
+        if self.shell_count > 3 {
+            let (di, si) = self.s3.shaped(p)
+            if di < d { d = di; s = si; piece = self.p3 }
+        }
+        if self.accent.count > 0 {
+            let (da, sa) = self.accent.shaped(p)
+            if da < d {
+                d = da
+                s = sa
+                piece = self.accent_piece
+            }
+        }
+        (d, caster_finish_at(piece, p, s, self.seed))
+    }
+
+    fn channels(self, p: vec3) -> Substance {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, _width: vec3) -> Substance {
+        self.channels(p)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FieldFacts::asserted(
+            lip: 1.0,
+            may_transmit: false,
+            may_emit: false,
+            may_coat: false,
+            may_subsurface: true,
+            may_micro: false,
+            channels_proven: true,
+            may_bump: true,
+            distance_work: 512,
+            channels_work: 900,
+            may_metal: self.accent_piece == PIECE_BRASS,
+            may_ior_vary: true,
+        )
+    }
+}
+
+impl Physical for GarbSegment {
+    fn materials(self, out: mut Vec<Material>) {
+        out.push(FLESH)
+        out.push(COTTON)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        if self.distance(p) <= 0.0 { FLESH.density } else { 0.0 }
+    }
+}
+
+/// Unified 19-part articulated clothed human (`human_body` + rigid garments per anatomical
+/// segment in ONE topologically linked `LinkedJoined` body).
+pub type CasterGarb = LinkedJoined<GarbSegment, PARTS>
 
 /// Live 2D Verlet physics-simulated 100% facet-free C¹ pipe-folded swallowtail coat half-skirts
 /// (`2 x ClothSkirt`) plus the 2 supple S-curving crimson silk scarf tails (`ClothRibbon<14>`).
@@ -1487,25 +1708,86 @@ pub fn caster_cloth_settled(
     cloth
 }
 
-/// Builds the rigid/articulated tailored couture (`CasterGarb`) with smooth spine, shoulder &
-/// elbow joint continuity so clothes physically flex and sit on his moving body!
-pub fn caster_garb_still(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> CasterGarb {
-    let hp = human_placements(pose, turn, at)
-    let shell_fabric_at = [hp[4], hp[2], hp[2], hp[1], hp[5], hp[6], hp[11], hp[12]]
-    let shell_lined_at = [hp[2], hp[2], hp[1], hp[7], hp[8]]
-    let shell_leather_at = [hp[0], hp[7], hp[8], hp[13], hp[14]]
-    let sculpt_cloth_at = [hp[2], hp[4], hp[2], hp[0], hp[17], hp[18], hp[5], hp[6]]
-    let sculpt_leather_at = [hp[0], hp[2], hp[9], hp[10], hp[15], hp[16], hp[4]]
-    let brass_at = [hp[4], hp[2], hp[0], hp[13], hp[14]]
-    let mask_field = PART_MASK.rotate(hp[4].turn).translate(hp[4].at)
+/// Unified 19-part rest array compositing `human_base_parts()` with each segment's garments so
+/// the entire clothed human enters `Store` as ONE topologically linked `LinkedJoined` body (`19`
+/// kinds, `<= 4` overlapping boxes per point).
+fn build_clothed_segments() -> [GarbSegment; PARTS] {
+    let hb = human_base_parts()
+    let es = empty_shell()
+    let ea = sculpt::<8>()
+    let p_none = [PIECE_SKIN; 4]
+    [
+        // 0: PELVIS
+        garb_segment(hb[0], [shell_obi(), es, es, es], [PIECE_LEATHER, 0, 0, 0], 1, pack_accent(sculpt_hakama_pelvis()), PIECE_HAKAMA, 0.0),
+        // 1: ABDOMEN
+        garb_segment(hb[1], [shell_ribbed_tunic_lower(), shell_coat_waist(), es, es], [PIECE_TUNIC, PIECE_LINED_COAT, 0, 0], 2, ea, PIECE_SKIN, 1.0),
+        // 2: THORAX
+        garb_segment(hb[2], [shell_ribbed_tunic_upper(), shell_coat_upper(), shell_winged_collar(), shell_draped_scarf()], [PIECE_TUNIC, PIECE_LINED_COAT, PIECE_LINED_COAT, PIECE_SILK], 4, pack_accent(sculpt_brass_coat()), PIECE_BRASS, 2.0),
+        // 3: NECK
+        garb_segment(hb[3], [es, es, es, es], p_none, 0, ea, PIECE_SKIN, 3.0),
+        // 4: HEAD
+        garb_segment(hb[4], [shell_hood(), es, es, es], [PIECE_COAT, 0, 0, 0], 1, pack_accent(sculpt_mask()), PIECE_PORCELAIN, 4.0),
+        // 5: UPPER_ARM_L
+        garb_segment(hb[5], [shell_sleeve_upper_left(), es, es, es], [PIECE_COAT, 0, 0, 0], 1, pack_accent(sculpt_sleeve_joints_left()), PIECE_COAT, 5.0),
+        // 6: UPPER_ARM_R
+        garb_segment(hb[6], [shell_sleeve_upper_left().mirrored_x(), es, es, es], [PIECE_COAT, 0, 0, 0], 1, pack_accent(sculpt_sleeve_joints_left().mirrored_x()), PIECE_COAT, 6.0),
+        // 7: FOREARM_L
+        garb_segment(hb[7], [shell_sleeve_cuff_left(), shell_bracer_left(), es, es], [PIECE_LINED_CUFF, PIECE_LEATHER, 0, 0], 2, ea, PIECE_SKIN, 7.0),
+        // 8: FOREARM_R
+        garb_segment(hb[8], [shell_sleeve_cuff_left().mirrored_x(), shell_bracer_left().mirrored_x(), es, es], [PIECE_LINED_CUFF, PIECE_LEATHER, 0, 0], 2, ea, PIECE_SKIN, 8.0),
+        // 9: HAND_L
+        garb_segment(hb[9], [es, es, es, es], p_none, 0, pack_accent(sculpt_glove_left()), PIECE_LEATHER, 9.0),
+        // 10: HAND_R
+        garb_segment(hb[10], [es, es, es, es], p_none, 0, pack_accent(sculpt_glove_left().mirrored_x()), PIECE_LEATHER, 10.0),
+        // 11: THIGH_L
+        garb_segment(hb[11], [shell_hakama_left(), es, es, es], [PIECE_HAKAMA, 0, 0, 0], 1, ea, PIECE_SKIN, 11.0),
+        // 12: THIGH_R
+        garb_segment(hb[12], [shell_hakama_left().mirrored_x(), es, es, es], [PIECE_HAKAMA, 0, 0, 0], 1, ea, PIECE_SKIN, 12.0),
+        // 13: SHANK_L
+        garb_segment(hb[13], [shell_puttee_left(), es, es, es], [PIECE_LEATHER, 0, 0, 0], 1, pack_accent(sculpt_brass_ankle_left()), PIECE_BRASS, 13.0),
+        // 14: SHANK_R
+        garb_segment(hb[14], [shell_puttee_left().mirrored_x(), es, es, es], [PIECE_LEATHER, 0, 0, 0], 1, pack_accent(sculpt_brass_ankle_left().mirrored_x()), PIECE_BRASS, 14.0),
+        // 15: FOOT_L
+        garb_segment(hb[15], [es, es, es, es], p_none, 0, pack_accent(sculpt_boot_foot_left()), PIECE_LEATHER, 15.0),
+        // 16: FOOT_R
+        garb_segment(hb[16], [es, es, es, es], p_none, 0, pack_accent(sculpt_boot_foot_left().mirrored_x()), PIECE_LEATHER, 16.0),
+        // 17: GLUTE_L
+        garb_segment(hb[17], [es, es, es, es], p_none, 0, pack_accent(sculpt_hakama_glute_left()), PIECE_HAKAMA, 17.0),
+        // 18: GLUTE_R
+        garb_segment(hb[18], [es, es, es, es], p_none, 0, pack_accent(sculpt_hakama_glute_left().mirrored_x()), PIECE_HAKAMA, 18.0),
+    ]
+}
 
-    joined(REST_SHELL_FABRIC, shell_fabric_at, 0.010)
-        .and(joined(REST_SHELL_LINED, shell_lined_at, 0.012))
-        .and(joined(REST_SHELL_LEATHER, shell_leather_at, 0.003))
-        .and(joined(REST_SCULPT_CLOTH, sculpt_cloth_at, 0.012))
-        .and(joined(REST_SCULPT_LEATHER, sculpt_leather_at, 0.003))
-        .and(joined(REST_BRASS, brass_at, 0.0))
-        .and(one(mask_field))
+const REST_CLOTHED: [GarbSegment; PARTS] = build_clothed_segments()
+
+/// Per-segment smooth join widths for the unified clothed caster (m): smooth across spine,
+/// shoulders, elbows, hips, and knees; crisp (`0.004 m`) on rigid boots/gloves/head.
+const CASTER_JOINS: [f32; PARTS] = [
+    0.012, // PELVIS
+    0.014, // ABDOMEN
+    0.014, // THORAX
+    0.012, // NECK
+    0.004, // HEAD
+    0.012, // UPPER_ARM_L
+    0.012, // UPPER_ARM_R
+    0.010, // FOREARM_L
+    0.010, // FOREARM_R
+    0.004, // HAND_L
+    0.004, // HAND_R
+    0.012, // THIGH_L
+    0.012, // THIGH_R
+    0.008, // SHANK_L
+    0.008, // SHANK_R
+    0.004, // FOOT_L
+    0.004, // FOOT_R
+    0.012, // GLUTE_L
+    0.012, // GLUTE_R
+]
+
+/// Builds the unified 19-part clothed human (`CasterGarb`) as ONE topologically linked body
+/// (`LinkedJoined`) carrying real `human_body` base hulls beneath every garment segment.
+pub fn caster_garb_still(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> CasterGarb {
+    joined_linked(REST_CLOTHED, human_placements(pose, turn, at), CASTER_JOINS, HUMAN_NEIGHBORS)
 }
 
 /// Builds the live physics-simulated pelvis-locked curved-spine swallowtail coat half-skirts

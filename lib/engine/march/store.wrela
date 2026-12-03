@@ -137,6 +137,20 @@ const MEASURING: u32 = 10
 const PLACING: u32 = 11
 const SIZING: u32 = 12
 
+/// Sets bit `k` (`0..128`) in a 128-bit `vec4u` kind bitmask.
+fn set_kind_bit(m: vec4u, k: u32) -> vec4u {
+    let bit = 1 << (k & 31)
+    if k < 32 {
+        vec4u(m.x | bit, m.y, m.z, m.w)
+    } else if k < 64 {
+        vec4u(m.x, m.y | bit, m.z, m.w)
+    } else if k < 96 {
+        vec4u(m.x, m.y, m.z | bit, m.w)
+    } else {
+        vec4u(m.x, m.y, m.z, m.w | bit)
+    }
+}
+
 /// The store: its atlases, its index (kept, and as the marcher reads it), and a frame's lists.
 pub struct Store {
     /// The atlas in bricks, its slots, and the index's buckets.
@@ -320,6 +334,7 @@ pub struct Store {
     /// `LOAD_SHARE`), and whether it moved since the last frame; the eye it is seen from and the
     /// eye's pixel (m a metre off); and how many things the last pass handed on.
     body_of: Vec<u32>,
+    thing_neighbors: Vec<u32>,
     shares: Vec<f32>,
     wanted: Vec<bool>,
     moved_now: Vec<bool>,
@@ -662,6 +677,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         mass_files: Vec::new(),
         placed_at: Vec::new(),
         body_of: Vec::new(),
+        thing_neighbors: Vec::new(),
         shares: Vec::new(),
         wanted: Vec::new(),
         moved_now: Vec::new(),
@@ -980,15 +996,17 @@ impl Store {
     /// frame (`matter::extent`), and, for a part of a body joined `join` m wide, the reach of its
     /// join round it (`JOIN_REACH`). A new kind takes a freed kind's index, or the next; where the
     /// store holds `KINDS`, it waits till one is freed.
-    fn measured<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
+    fn measured<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32, neighbors: u32) {
         while u32(self.body_of.len()) <= i {
             self.body_of.push(u32(self.body_of.len()))
+            self.thing_neighbors.push(0xFFFFFFFF)
             self.shares.push(0.0)
             self.wanted.push(false)
             self.moved_now.push(false)
         }
         self.handed = max(self.handed, i + 1)
         self.body_of[i] = body
+        self.thing_neighbors[i] = neighbors
         let share = self.share_of(field.bound())
         self.shares[body] = if body == i { share } else { max(self.shares[body], share) }
         if share < LOAD_SHARE && !self.wanted[body] {
@@ -1253,6 +1271,7 @@ impl Store {
                 self.lit_moved(j)
             }
             self.of_thing.truncate(n)
+            self.thing_neighbors.truncate(n)
             self.placed_at.truncate(n)
             self.last_placed.truncate(n)
             self.thing_states.truncate(n)
@@ -2355,7 +2374,7 @@ impl Store {
         var listed: Vec<u32> = Vec::new()
         for i in 0..self.count {
             let o = i * PLACE_WORDS
-            if self.words[o + 7] != NO_KIND && (bitcast_f32(self.words[o + 15]) <= 0.0 || self.words[o + 11] == i) {
+            if self.words[o + 7] != NO_KIND && self.words[o + 11] == i {
                 listed.push(i)
             }
         }
@@ -2405,29 +2424,33 @@ impl Store {
         i = 0
         while i < self.count {
             let o = i * PLACE_WORDS
-            if bitcast_f32(self.words[o + 15]) > 0.0 && self.words[o + 11] == i {
-                var lo = vec3(1.0e30)
-                var hi = vec3(-1.0e30)
-                var moved: u32 = 0
+            if self.words[o + 11] == i {
                 var j = i
                 while j < self.count && self.words[j * PLACE_WORDS + 11] == i && j - i < JOINED_MOST {
-                    let q = j * PLACE_WORDS
-                    lo = min(lo, vec3(bitcast_f32(self.words[q + 24]), bitcast_f32(self.words[q + 25]), bitcast_f32(self.words[q + 26])))
-                    hi = max(hi, vec3(bitcast_f32(self.words[q + 28]), bitcast_f32(self.words[q + 29]), bitcast_f32(self.words[q + 30])))
-                    moved = max(moved, self.words[q + 23])
                     j += 1
                 }
                 if j < self.count && self.words[j * PLACE_WORDS + 11] == i {
                     panic("engine::march::store: a body has more than `JOINED_MOST` parts")
                 }
-                self.words[o + 24] = bitcast_u32(lo.x)
-                self.words[o + 25] = bitcast_u32(lo.y)
-                self.words[o + 26] = bitcast_u32(lo.z)
-                self.words[o + 27] = j - i
-                self.words[o + 28] = bitcast_u32(hi.x)
-                self.words[o + 29] = bitcast_u32(hi.y)
-                self.words[o + 30] = bitcast_u32(hi.z)
-                self.words[o + 31] = moved
+                if j - i > 1 || bitcast_f32(self.words[o + 15]) > 0.0 {
+                    var lo = vec3(1.0e30)
+                    var hi = vec3(-1.0e30)
+                    var moved: u32 = 0
+                    for m in i..j {
+                        let q = m * PLACE_WORDS
+                        lo = min(lo, vec3(bitcast_f32(self.words[q + 24]), bitcast_f32(self.words[q + 25]), bitcast_f32(self.words[q + 26])))
+                        hi = max(hi, vec3(bitcast_f32(self.words[q + 28]), bitcast_f32(self.words[q + 29]), bitcast_f32(self.words[q + 30])))
+                        moved = max(moved, self.words[q + 23])
+                    }
+                    self.words[o + 24] = bitcast_u32(lo.x)
+                    self.words[o + 25] = bitcast_u32(lo.y)
+                    self.words[o + 26] = bitcast_u32(lo.z)
+                    self.words[o + 27] = j - i
+                    self.words[o + 28] = bitcast_u32(hi.x)
+                    self.words[o + 29] = bitcast_u32(hi.y)
+                    self.words[o + 30] = bitcast_u32(hi.z)
+                    self.words[o + 31] = moved
+                }
                 i = j
             } else {
                 i += 1
@@ -2453,12 +2476,15 @@ impl Store {
             if bitcast_f32(self.words[o + 15]) > 0.0 {
                 self.joined_any = true
                 let body = self.words[o + 11]
+                let nb_i = if i < u32(self.thing_neighbors.len()) { self.thing_neighbors[i] } else { 0xFFFFFFFF }
                 let (alo, ahi) = self.world_box(i)
                 var n: u32 = 0
                 var j = body
                 while j < self.count && self.words[j * PLACE_WORDS + 11] == body {
+                    let local_j = j - body
+                    let linked = local_j < 32 && ((nb_i >> local_j) & 1) != 0
                     let (blo, bhi) = self.world_box(j)
-                    if j != i && n + 1 < JOIN_WORDS && alo.x <= bhi.x && blo.x <= ahi.x && alo.y <= bhi.y && blo.y <= ahi.y && alo.z <= bhi.z && blo.z <= ahi.z {
+                    if j != i && linked && bitcast_f32(self.words[j * PLACE_WORDS + 15]) > 0.0 && n + 1 < JOIN_WORDS && alo.x <= bhi.x && blo.x <= ahi.x && alo.y <= bhi.y && blo.y <= ahi.y && alo.z <= bhi.z && blo.z <= ahi.z {
                         jw[at + 1 + n] = j
                         n += 1
                     }
@@ -3001,14 +3027,14 @@ impl Store {
             )
         }
         pass.end()
-        var patterned_mask: u32 = 0
+        var patterned_mask = vec4u(0)
         var shown_any = false
         var all_pat = true
         for k in 0..min(u32(self.finish_work.len()), KINDS) {
             if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 {
                 shown_any = true
                 if self.finish_work[k] <= FINISH_WORK_MOST {
-                    patterned_mask = patterned_mask | (1 << k)
+                    patterned_mask = set_kind_bit(patterned_mask, k)
                 } else {
                     all_pat = false
                 }
@@ -3122,17 +3148,17 @@ impl Store {
                 cl.end()
             }
         }
-        var patterned: u32 = 0
+        var patterned = vec4u(0)
         var heavy_patterned = false
         for k in 0..min(u32(self.finish_work.len()), KINDS) {
             if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
-                patterned = patterned | (1 << k)
+                patterned = set_kind_bit(patterned, k)
                 if self.finish_work[k] > 4096 {
                     heavy_patterned = true
                 }
             }
         }
-        if patterned == 0 {
+        if patterned.x == 0 && patterned.y == 0 && patterned.z == 0 && patterned.w == 0 {
             self.fin_kept = false
             return
         }
@@ -3573,8 +3599,12 @@ impl Things for FinishPass {
 /// (`Surface::unplaced`) moved to its kind's part of the store's space.
 impl Things for Store {
     fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
+        self.thing_linked(i, field, body, join, 0xFFFFFFFF)
+    }
+
+    fn thing_linked<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32, neighbors: u32) {
         if self.doing == MEASURING {
-            self.measured(i, field, body, join)
+            self.measured(i, field, body, join, neighbors)
             return
         }
         if self.doing == PLACING {

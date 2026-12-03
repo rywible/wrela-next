@@ -196,21 +196,24 @@ pub(package) fn finish_tiles(
     places: [u32],
     width: u32,
     height: u32,
-    patterned: u32,
+    patterned: vec4u,
     cap: u32,
-    mask_sh: mut SharedAtomics<1>,
+    mask_sh: mut SharedAtomics<4>,
     counts: mut Atomics<u32>,
     tiles: mut Atomics<u32>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    if lid.x == 0 && lid.y == 0 {
-        mask_sh.store(i: 0, value: 0)
+    if lid.y == 0 && lid.x < 4 {
+        mask_sh.store(i: lid.x, value: 0)
     }
     mask_sh.barrier()
     let bx = wid.x * FIN_TILE + lid.x * 2
     let by = wid.y * FIN_TILE + lid.y * 2
-    var m: u32 = 0
+    var m0: u32 = 0
+    var m1: u32 = 0
+    var m2: u32 = 0
+    var m3: u32 = 0
     for dy in 0..2 {
         let y = by + dy
         if y < height {
@@ -221,29 +224,52 @@ pub(package) fn finish_tiles(
                     if w > 0 {
                         let k = places[(w - 1) * PLACE_WORDS + 7]
                         if k < KINDS {
-                            m = m | (1 << k)
+                            let bit = 1 << (k & 31)
+                            if k < 32 {
+                                m0 = m0 | bit
+                            } else if k < 64 {
+                                m1 = m1 | bit
+                            } else if k < 96 {
+                                m2 = m2 | bit
+                            } else {
+                                m3 = m3 | bit
+                            }
                         }
                     }
                 }
             }
         }
     }
-    let hit = m & patterned
-    if hit != 0 {
-        let _ = mask_sh.or(i: 0, value: hit)
+    let h0 = m0 & patterned.x
+    if h0 != 0 {
+        let _ = mask_sh.or(i: 0, value: h0)
+    }
+    let h1 = m1 & patterned.y
+    if h1 != 0 {
+        let _ = mask_sh.or(i: 1, value: h1)
+    }
+    let h2 = m2 & patterned.z
+    if h2 != 0 {
+        let _ = mask_sh.or(i: 2, value: h2)
+    }
+    let h3 = m3 & patterned.w
+    if h3 != 0 {
+        let _ = mask_sh.or(i: 3, value: h3)
     }
     mask_sh.barrier()
-    if lid.x == 0 && lid.y == 0 {
-        var bits = mask_sh.load(0)
+    if lid.y == 0 && lid.x < 4 {
+        let base_k = lid.x * 32
+        var bits = mask_sh.load(lid.x)
         let packed = wid.x | (wid.y << 16)
-        for _i in 0..KINDS {
-            if bits != 0 {
-                let k = bits.trailing_zeros()
-                bits = bits & (bits - 1)
-                let slot = counts.add(i: k, value: 1)
-                if slot < cap {
-                    tiles.store(i: k * cap + slot, value: packed)
-                }
+        for _i in 0..32 {
+            if bits == 0 {
+                break
+            }
+            let k = base_k + bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            let slot = counts.add(i: k, value: 1)
+            if slot < cap {
+                tiles.store(i: k * cap + slot, value: packed)
             }
         }
     }
@@ -263,7 +289,7 @@ pub(package) fn strain_to_shade_n_fs(pixel: FragCoord, strain: Texture<Rg16Float
 
 /// Builds one full indirect `DrawArgs` per kind (`0..KINDS`) plus `FIN_SLICES` sliced `DrawArgs`
 /// per kind (`KINDS..KINDS * (1 + FIN_SLICES)`) from `finish_tiles` counts.
-@compute(32)
+@compute(64)
 pub(package) fn finish_args(counts: [u32], cap: u32, args: mut Slots<DrawArgs>, id: GlobalId) {
     if id.x < KINDS {
         args[id] = DrawArgs {
