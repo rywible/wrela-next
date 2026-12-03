@@ -9,14 +9,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub fn run(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage:\n  wrela daemon start [--socket PATH] [--idle-mins N]\n  wrela daemon status [--socket PATH]\n  wrela daemon stop [--socket PATH]\n  wrela daemon build <package-dir> [-o <dir>] [--target metal|vulkan] [--set K=V]... [--tally] [--exact] [--debug] [--trusted-shaders] [--budget FILE] [--json]\n  wrela daemon check <package-dir> [--json]\n  wrela daemon test <package-dir> [filter] [--no-cache] [--json]"
+            "usage:\n  wrela daemon start [--socket PATH] [--idle-mins N]\n  wrela daemon status [--socket PATH]\n  wrela daemon trim [--socket PATH] [--soft]\n  wrela daemon stop [--socket PATH]\n  wrela daemon build <package-dir> [-o <dir>] [--target metal|vulkan] [--set K=V]... [--tally] [--exact] [--debug] [--trusted-shaders] [--budget FILE] [--json]\n  wrela daemon check <package-dir> [--json]\n  wrela daemon test <package-dir> [filter] [--no-cache] [--json]"
         );
         return ExitCode::from(2);
     };
@@ -25,6 +25,7 @@ pub fn run(args: &[String]) -> ExitCode {
         "--serve-internal" => serve_internal(rest),
         "start" => cmd_start(rest),
         "status" => cmd_status(rest),
+        "trim" => cmd_trim(rest),
         "stop" => cmd_stop(rest),
         "build" => cmd_rpc_build(rest),
         "check" => cmd_rpc_check(rest),
@@ -188,20 +189,40 @@ fn ensure_running(sock: &Path, idle_mins: u64) -> Result<(), String> {
         .open(&log_path)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-    Command::new(exe)
-        .args([
-            "daemon",
-            "--serve-internal",
-            "--socket",
-            &sock.to_string_lossy(),
-            "--idle-mins",
-            &idle_mins.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(log_file)
-        .stderr(log_err)
-        .spawn()
-        .map_err(|e| format!("failed to spawn wrela daemon: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "daemon",
+        "--serve-internal",
+        "--socket",
+        &sock.to_string_lossy(),
+        "--idle-mins",
+        &idle_mins.to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(log_file)
+    .stderr(log_err);
+    // Promptly return freed OS pages from mimalloc so long-lived daemons do not retain multi-GiB
+    // arenas or push concurrent agent sessions into swap on low-RAM laptops.
+    for (k, v) in [
+        ("MIMALLOC_PURGE_DELAY", "0"),
+        ("MIMALLOC_PURGE_DECOMMITS", "1"),
+        ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
+        ("MIMALLOC_ALLOW_LARGE_OS_PAGES", "0"),
+        ("MIMALLOC_ABANDONED_PAGE_PURGE", "1"),
+    ] {
+        if std::env::var_os(k).is_none() {
+            cmd.env(k, v);
+        }
+    }
+    if std::env::var_os("WRELA_BUILD_THREADS").is_none() && wrela_host::low_ram_machine() {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let threads = (cores / 2).clamp(2, 6);
+        cmd.env("WRELA_BUILD_THREADS", threads.to_string());
+        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            cmd.env("RAYON_NUM_THREADS", threads.to_string());
+        }
+    }
+    cmd.spawn().map_err(|e| format!("failed to spawn wrela daemon: {e}"))?;
 
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(25));
@@ -229,6 +250,21 @@ fn cmd_start(args: &[String]) -> ExitCode {
 fn cmd_status(args: &[String]) -> ExitCode {
     let (sock, _) = parse_sock_and_idle(args);
     match rpc_call(&sock, &serde_json::json!({"op": "ping"})) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(_) => {
+            println!("stopped ({})", sock.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_trim(args: &[String]) -> ExitCode {
+    let (sock, _) = parse_sock_and_idle(args);
+    let soft = args.iter().any(|a| a == "--soft");
+    match rpc_call(&sock, &serde_json::json!({"op": "trim", "aggressive": !soft})) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             ExitCode::SUCCESS
@@ -533,6 +569,8 @@ struct CachedCheckRecord {
     ok: bool,
 }
 
+const MAX_MEMO_ENTRIES: usize = 64;
+
 struct DaemonMemo {
     builds: HashMap<String, CachedBuildRecord>,
     tests: HashMap<String, CachedTestRecord>,
@@ -542,13 +580,44 @@ struct DaemonMemo {
 struct DaemonState {
     started: Instant,
     exe_stamp: Option<String>,
+    soft_rss_mb: u64,
     requests: AtomicU64,
     active_jobs: AtomicUsize,
     cached_builds: AtomicUsize,
     cached_tests: AtomicUsize,
     last_activity_ms: AtomicU64,
+    trimmed_level: AtomicU8,
     shutdown: AtomicBool,
     memo: Mutex<DaemonMemo>,
+}
+
+fn cache_counts_json() -> serde_json::Value {
+    let c = wrela_driver::ram_cache_counts();
+    serde_json::json!({
+        "parse": c.parse,
+        "sema_fn": c.sema_fn,
+        "inline_fn": c.inline_fn,
+        "cpu_ir": c.cpu_ir,
+        "pre_lower": c.pre_lower,
+        "pipeline": c.pipeline,
+        "wasm": c.wasm,
+        "consts": c.consts,
+        "tests": c.tests,
+    })
+}
+
+fn maybe_trim_after_job(soft_rss_mb: u64, trimmed_level: &AtomicU8) {
+    let rss = wrela_host::process_rss_mb().unwrap_or(0);
+    let avail = wrela_host::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
+    if rss > soft_rss_mb || avail < 2_560 {
+        wrela_driver::trim_ram_caches(false);
+        trimmed_level.store(1, Ordering::Relaxed);
+        let rss_after = wrela_host::process_rss_mb().unwrap_or(0);
+        if rss_after > soft_rss_mb.saturating_mul(3) / 2 || avail < 1_536 {
+            wrela_driver::trim_ram_caches(true);
+            trimmed_level.store(2, Ordering::Relaxed);
+        }
+    }
 }
 
 fn serve_internal(args: &[String]) -> ExitCode {
@@ -566,14 +635,30 @@ fn serve_internal(args: &[String]) -> ExitCode {
     };
     let _ = listener.set_nonblocking(true);
 
+    let low_ram = wrela_host::low_ram_machine();
+    let default_soft_rss = if low_ram { 768u64 } else { 2_048u64 };
+    let soft_rss_mb = std::env::var("WRELA_DAEMON_MAX_MB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n >= 256)
+        .unwrap_or(default_soft_rss);
+    let trim_idle_ms = std::env::var("WRELA_DAEMON_TRIM_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n >= 15)
+        .unwrap_or(if low_ram { 90 } else { 300 })
+        * 1000;
+
     let state = Arc::new(DaemonState {
         started: Instant::now(),
         exe_stamp: exe_stat_stamp(),
+        soft_rss_mb,
         requests: AtomicU64::new(0),
         active_jobs: AtomicUsize::new(0),
         cached_builds: AtomicUsize::new(0),
         cached_tests: AtomicUsize::new(0),
         last_activity_ms: AtomicU64::new(0),
+        trimmed_level: AtomicU8::new(0),
         shutdown: AtomicBool::new(false),
         memo: Mutex::new(DaemonMemo {
             builds: HashMap::new(),
@@ -582,6 +667,7 @@ fn serve_internal(args: &[String]) -> ExitCode {
         }),
     });
     let idle_limit_ms = idle_mins.max(1) * 60 * 1000;
+    let mut last_mem_check = Instant::now();
 
     loop {
         if state.shutdown.load(Ordering::Acquire) {
@@ -602,10 +688,27 @@ fn serve_internal(args: &[String]) -> ExitCode {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let now_ms = state.started.elapsed().as_millis() as u64;
                 let last_ms = state.last_activity_ms.load(Ordering::Relaxed);
-                if state.active_jobs.load(Ordering::Acquire) == 0
-                    && now_ms.saturating_sub(last_ms) >= idle_limit_ms
-                {
+                let idle_ms = now_ms.saturating_sub(last_ms);
+                if state.active_jobs.load(Ordering::Acquire) == 0 && idle_ms >= idle_limit_ms {
                     break;
+                }
+                if state.active_jobs.load(Ordering::Acquire) == 0
+                    && last_mem_check.elapsed() >= Duration::from_secs(5)
+                {
+                    last_mem_check = Instant::now();
+                    let lvl = state.trimmed_level.load(Ordering::Relaxed);
+                    let avail = wrela_host::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
+                    let want_aggressive =
+                        (idle_ms >= trim_idle_ms.saturating_mul(2) || avail < 2_048) && lvl < 2;
+                    let want_soft = !want_aggressive && idle_ms >= trim_idle_ms && lvl < 1;
+                    if (want_aggressive || want_soft)
+                        && let Ok(_guard) = state.memo.try_lock()
+                    {
+                        wrela_driver::trim_ram_caches(want_aggressive);
+                        state
+                            .trimmed_level
+                            .store(if want_aggressive { 2 } else { 1 }, Ordering::Relaxed);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -638,17 +741,38 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
     // Answer `ping` and `shutdown` immediately without waiting behind active worktree builds!
     let resp = match op {
-        "ping" => serde_json::json!({
-            "ok": true,
-            "pid": std::process::id(),
-            "exe_stamp": state.exe_stamp,
-            "exe_hash": wrela_driver::exe_sha256_hex(),
-            "uptime_s": state.started.elapsed().as_secs_f64(),
-            "requests": state.requests.load(Ordering::Relaxed),
-            "active_jobs": state.active_jobs.load(Ordering::Relaxed),
-            "cached_builds": state.cached_builds.load(Ordering::Relaxed),
-            "cached_tests": state.cached_tests.load(Ordering::Relaxed),
-        }),
+        "ping" => {
+            let (mem_total_mb, mem_avail_mb) =
+                wrela_host::system_memory_mb().map_or((None, None), |(t, a)| (Some(t), Some(a)));
+            serde_json::json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "exe_stamp": state.exe_stamp,
+                "exe_hash": wrela_driver::exe_sha256_hex(),
+                "uptime_s": state.started.elapsed().as_secs_f64(),
+                "requests": state.requests.load(Ordering::Relaxed),
+                "active_jobs": state.active_jobs.load(Ordering::Relaxed),
+                "cached_builds": state.cached_builds.load(Ordering::Relaxed),
+                "cached_tests": state.cached_tests.load(Ordering::Relaxed),
+                "rss_mb": wrela_host::process_rss_mb(),
+                "mem_avail_mb": mem_avail_mb,
+                "mem_total_mb": mem_total_mb,
+                "cache_counts": cache_counts_json(),
+            })
+        }
+        "trim" => {
+            let aggressive = req.get("aggressive").and_then(|v| v.as_bool()).unwrap_or(true);
+            let _memo = state.memo.lock().unwrap_or_else(|p| p.into_inner());
+            wrela_driver::trim_ram_caches(aggressive);
+            state.trimmed_level.store(if aggressive { 2 } else { 1 }, Ordering::Relaxed);
+            drop(_memo);
+            serde_json::json!({
+                "ok": true,
+                "aggressive": aggressive,
+                "rss_mb": wrela_host::process_rss_mb(),
+                "cache_counts": cache_counts_json(),
+            })
+        }
         "shutdown" => {
             state.shutdown.store(true, Ordering::Release);
             serde_json::json!({"ok": true})
@@ -665,6 +789,8 @@ fn handle_conn(mut stream: UnixStream, state: &DaemonState) {
             };
             state.cached_builds.store(memo.builds.len(), Ordering::Relaxed);
             state.cached_tests.store(memo.tests.len(), Ordering::Relaxed);
+            state.trimmed_level.store(0, Ordering::Relaxed);
+            maybe_trim_after_job(state.soft_rss_mb, &state.trimmed_level);
             drop(memo);
             let now_ms = state.started.elapsed().as_millis() as u64;
             state.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -701,6 +827,9 @@ fn handle_check(
     let stderr = wrela_diag::render::render_all(&out.sources, &errs);
     let ok = errs.is_empty();
     let errors = errs.len();
+    if check_memo.len() >= MAX_MEMO_ENTRIES {
+        check_memo.clear();
+    }
     check_memo.insert(key, CachedCheckRecord { tree_hash, errors, stderr: stderr.clone(), ok });
     serde_json::json!({
         "ok": ok,
@@ -764,6 +893,9 @@ fn handle_test(
         t0.elapsed().as_secs_f64() * 1e3
     ));
     if ok && !no_cache {
+        if test_memo.len() >= MAX_MEMO_ENTRIES {
+            test_memo.clear();
+        }
         test_memo.insert(
             key,
             CachedTestRecord {
@@ -823,8 +955,11 @@ fn handle_test_many(
         }
     }
 
+    // On low-RAM machines (<= 16 GiB), run dirty packages sequentially so each package uses all
+    // build threads at 1x peak memory instead of spawning N packages x M threads concurrently.
+    let run_sequential = dirty.len() <= 1 || wrela_host::low_ram_machine();
     let ran: Vec<(usize, String, [u8; 32], PathBuf, bool, usize, usize, String, String)> =
-        if dirty.len() <= 1 {
+        if run_sequential {
             dirty
                 .into_iter()
                 .map(|(i, dir, key, th)| {
@@ -896,6 +1031,9 @@ fn handle_test_many(
 
     for (i, key, tree_hash, dir, ok, passed, failed, stdout, stderr) in ran {
         if ok && !no_cache {
+            if test_memo.len() >= MAX_MEMO_ENTRIES {
+                test_memo.clear();
+            }
             test_memo.insert(
                 key,
                 CachedTestRecord {
@@ -1063,6 +1201,9 @@ fn handle_build(
     match crate::build::write_build_dir(&out, &output, failed, budget_path.as_deref()) {
         Ok(changed) => {
             let times = output.times.line();
+            if build_memo.len() >= MAX_MEMO_ENTRIES {
+                build_memo.clear();
+            }
             build_memo.insert(
                 memo_key,
                 CachedBuildRecord { tree_hash, files: output.files.len(), times: times.clone() },

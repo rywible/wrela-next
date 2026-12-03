@@ -31,6 +31,17 @@ def head_commit():
     return r.stdout.strip() if r.returncode == 0 else "unknown"
 
 
+def mem_available_mb():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return None
+
+
 def is_agent_active(idle_secs):
     if not os.path.isfile(ACTIVITY_FILE):
         return False
@@ -68,13 +79,29 @@ def main():
     if not args.force and is_agent_active(args.idle_secs):
         return 0
 
+    avail_mb = mem_available_mb()
+    if not args.force and avail_mb is not None and avail_mb < 3584:
+        print(f"soak: skipped (MemAvailable {avail_mb} MB < 3584 MB headroom)")
+        return 0
+
     cmd = [os.path.join(TOOLS, "gate")]
     if args.only:
         cmd += ["--only", args.only]
     env = os.environ.copy()
+    cargo_bin = os.path.expanduser("~/.cargo/bin")
+    if os.path.isdir(cargo_bin) and cargo_bin not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = cargo_bin + os.pathsep + env.get("PATH", "")
     # Keep soak completely out of the interactive compiler daemon so agents never queue behind it.
     env["WRELA_NO_DAEMON"] = "1"
     env.setdefault("WRELA_BUILD_THREADS", "4")
+    env.setdefault("RAYON_NUM_THREADS", "4")
+    env.setdefault("WRELA_HOST_WORKERS", "4")
+    env.setdefault("MALLOC_ARENA_MAX", "2")
+    env.setdefault("MALLOC_MMAP_THRESHOLD_", "131072")
+    env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
+    env.setdefault("MIMALLOC_PURGE_DELAY", "0")
+    env.setdefault("MIMALLOC_PURGE_DECOMMITS", "1")
+    env.setdefault("MIMALLOC_ARENA_EAGER_COMMIT", "0")
     started_at = time.time()
     t0 = time.monotonic()
     with open(SOAK_LOG_FILE, "w") as lf:

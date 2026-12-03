@@ -14,10 +14,33 @@ use crate::ty::*;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use wrela_diag::{Diagnostic, Span};
 
-const MAX_CACHE_ENTRIES: usize = 32_768;
+fn max_cache_entries() -> usize {
+    if let Ok(v) = std::env::var("WRELA_SEMA_CACHE_MAX")
+        && let Ok(n) = v.parse::<usize>()
+        && n >= 256
+    {
+        return n;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+                {
+                    if kb / 1024 <= 16_384 {
+                        return 4_096;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    8_192
+}
 
 thread_local! {
     static USED_CONST_LOG: RefCell<Option<Vec<ConstId>>> = const { RefCell::new(None) };
@@ -417,9 +440,20 @@ pub(crate) struct CachedFnEntry {
     used_consts: Vec<ConstId>,
 }
 
-fn sema_fn_cache() -> &'static RwLock<HashMap<[u8; 32], CachedFnEntry>> {
-    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], CachedFnEntry>>> = OnceLock::new();
+fn sema_fn_cache() -> &'static RwLock<HashMap<[u8; 32], Arc<CachedFnEntry>>> {
+    static CACHE: OnceLock<RwLock<HashMap<[u8; 32], Arc<CachedFnEntry>>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn clear() {
+    if let Ok(mut guard) = sema_fn_cache().write() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
+pub(crate) fn len() -> usize {
+    sema_fn_cache().read().map(|g| g.len()).unwrap_or(0)
 }
 
 pub(crate) fn enabled() -> bool {
@@ -482,9 +516,15 @@ pub(crate) fn capture_entry(
         }
     }
 
+    tys.shrink_to_fit();
+    let mut diags_vec = diags.to_vec();
+    diags_vec.shrink_to_fit();
+    closure_sigs.shrink_to_fit();
+    let mut used_consts = used_consts;
+    used_consts.shrink_to_fit();
     Some(CachedFnEntry {
         tys,
-        diags: diags.to_vec(),
+        diags: diags_vec,
         hidden: hidden_idx,
         mir: mir_remapped,
         closure_sigs,
@@ -523,20 +563,24 @@ pub(crate) fn restore_entry(
     (entry.diags.clone(), hidden, mir)
 }
 
-pub(crate) fn get(key: &[u8; 32]) -> Option<CachedFnEntry> {
-    sema_fn_cache().read().ok()?.get(key).cloned()
+pub(crate) fn get(key: &[u8; 32]) -> Option<Arc<CachedFnEntry>> {
+    sema_fn_cache().read().ok()?.get(key).map(Arc::clone)
 }
 
 pub(crate) fn put_batch(items: Vec<([u8; 32], CachedFnEntry)>) {
     if items.is_empty() {
         return;
     }
+    let cap = max_cache_entries();
     if let Ok(mut guard) = sema_fn_cache().write() {
-        if guard.len() + items.len() >= MAX_CACHE_ENTRIES {
+        if guard.len() + items.len() >= cap {
             guard.clear();
+            guard.shrink_to_fit();
         }
         for (k, v) in items {
-            guard.insert(k, v);
+            if guard.len() < cap {
+                guard.insert(k, Arc::new(v));
+            }
         }
     }
 }

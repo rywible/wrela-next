@@ -2091,6 +2091,65 @@ fn std_parsed() -> &'static [StdParsed] {
     })
 }
 
+type CachedParse = (Arc<wrela_syntax::ast::File>, Vec<Diagnostic>, Vec<Span>);
+
+fn ram_parse_cache()
+-> &'static std::sync::RwLock<std::collections::HashMap<(u32, [u8; 32]), CachedParse>> {
+    static PARSE_CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<(u32, [u8; 32]), CachedParse>>,
+    > = std::sync::OnceLock::new();
+    PARSE_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Snapshot of in-RAM compiler cache sizes (used by `wrela daemon` for diagnostics and memory
+/// trimming).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RamCacheCounts {
+    pub parse: usize,
+    pub sema_fn: usize,
+    pub inline_fn: usize,
+    pub cpu_ir: usize,
+    pub pre_lower: usize,
+    pub pipeline: usize,
+    pub wasm: usize,
+    pub consts: usize,
+    pub tests: usize,
+}
+
+pub fn ram_cache_counts() -> RamCacheCounts {
+    let (cpu_ir, pre_lower, pipeline) = pipeline_cache::ram_cache_counts();
+    RamCacheCounts {
+        parse: ram_parse_cache().read().map(|g| g.len()).unwrap_or(0),
+        sema_fn: wrela_sema::fn_cache_len(),
+        inline_fn: wrela_ir::opt::inline_cache_len(),
+        cpu_ir,
+        pre_lower,
+        pipeline,
+        wasm: build::wasm_cache_len(),
+        consts: consts::const_cache_len(),
+        tests: test_cache::ram_test_cache_len(),
+    }
+}
+
+/// Reclaims process-local compiler RAM caches while leaving persistent disk caches intact.
+/// When `aggressive` is false, keeps lightweight AST (`parse`) and `sema_fn` caches warm and
+/// drops heavy IR/inline/pre-lower/pipeline/const/WASM caches. When `aggressive` is true, drops
+/// all in-RAM compiler caches so an idle daemon shrinks to minimal RSS.
+pub fn trim_ram_caches(aggressive: bool) {
+    wrela_ir::opt::clear_inline_cache();
+    pipeline_cache::clear_ram_caches();
+    build::clear_wasm_cache();
+    consts::clear_const_cache();
+    test_cache::clear_ram_test_cache();
+    if aggressive {
+        wrela_sema::clear_fn_cache();
+        if let Ok(mut guard) = ram_parse_cache().write() {
+            guard.clear();
+            guard.shrink_to_fit();
+        }
+    }
+}
+
 /// Adds a file to `sources` and parses it as the module `path`. Its lexical and syntax
 /// diagnostics go to `diags`. Uses a process-local RAM cache keyed by `(FileId, Sha256(text))` so
 /// unchanged files in `wrela daemon` skip lexing and parsing with bit-exact AST & span identity.
@@ -2103,17 +2162,12 @@ fn add_unit(
     package: usize,
 ) -> SourceUnit {
     use sha2::{Digest, Sha256};
-    use std::collections::HashMap;
-    use std::sync::{OnceLock, RwLock};
-
-    type CachedParse = (Arc<wrela_syntax::ast::File>, Vec<Diagnostic>, Vec<Span>);
-    static PARSE_CACHE: OnceLock<RwLock<HashMap<(u32, [u8; 32]), CachedParse>>> = OnceLock::new();
 
     let file = sources.add(name, text);
     let src_text = sources.file(file).text.as_str();
     let digest: [u8; 32] = Sha256::digest(src_text.as_bytes()).into();
     let key = (file.0, digest);
-    let cache = PARSE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let cache = ram_parse_cache();
     if let Ok(guard) = cache.read()
         && let Some((ast, cached_diags, syntax_errors)) = guard.get(&key)
     {
@@ -2131,9 +2185,11 @@ fn add_unit(
     let syntax_errors: Vec<Span> =
         parsed.diagnostics.iter().filter(|d| d.is_error()).filter_map(Diagnostic::span).collect();
     let ast = Arc::new(parsed.file);
+    let cap = if wrela_host::low_ram_machine() { 256 } else { 512 };
     if let Ok(mut guard) = cache.write() {
-        if guard.len() >= 2048 {
+        if guard.len() >= cap {
             guard.clear();
+            guard.shrink_to_fit();
         }
         guard.insert(key, (Arc::clone(&ast), parsed.diagnostics.clone(), syntax_errors.clone()));
     }

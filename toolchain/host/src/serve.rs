@@ -46,15 +46,19 @@ struct WarmSlot {
     settled: bool,
     build_dir: PathBuf,
     build_stamp: [u8; 32],
+    last_used: Instant,
 }
 
 struct WarmState {
     slots: Vec<WarmSlot>,
     max_slots: usize,
+    slot_idle_limit: Duration,
+    soft_rss_mb: u64,
     shared_pool: Option<Arc<crate::gpu::SharedGpuPool>>,
     adapter: String,
     hot_swaps: u64,
     restarts: u64,
+    evictions: u64,
     requests: u64,
     started: Instant,
 }
@@ -64,22 +68,99 @@ impl WarmState {
         let adapter = crate::adapter_report()
             .map(|r| r.lines().next().unwrap_or("unknown").to_string())
             .unwrap_or_else(|_| "unknown".into());
+        let total_mb = crate::system_memory_mb().map(|(t, _)| t).unwrap_or(32_768);
+        let default_slots = if total_mb <= 16_384 {
+            2
+        } else if total_mb <= 32_768 {
+            4
+        } else {
+            6
+        };
         let max_slots = std::env::var("WRELA_SERVE_SLOTS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(6)
+            .unwrap_or(default_slots)
             .min(8);
+        let default_slot_idle = if total_mb <= 16_384 { 180u64 } else { 600u64 };
+        let slot_idle_secs = std::env::var("WRELA_SERVE_SLOT_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n >= 15)
+            .unwrap_or(default_slot_idle);
+        let default_soft_rss = if total_mb <= 16_384 { 768u64 } else { 2048u64 };
+        let soft_rss_mb = std::env::var("WRELA_SERVE_MAX_MB")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n >= 256)
+            .unwrap_or(default_soft_rss);
         Self {
             slots: Vec::with_capacity(max_slots),
             max_slots,
+            slot_idle_limit: Duration::from_secs(slot_idle_secs),
+            soft_rss_mb,
             shared_pool: None,
             adapter,
             hot_swaps: 0,
             restarts: 0,
+            evictions: 0,
             requests: 0,
             started: Instant::now(),
         }
+    }
+
+    /// Reclaims idle or memory-pressured `WarmSlot`s while keeping `shared_pool` (compiled
+    /// Vulkan/Metal pipelines) warm so reloading a slot compiles zero shaders.
+    fn evict_idle_and_pressured(&mut self) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let mut evicted = 0usize;
+        // 1. Drop any non-MRU slots idle longer than `slot_idle_limit`.
+        while self.slots.len() > 1 && self.slots[0].last_used.elapsed() >= self.slot_idle_limit {
+            self.slots.remove(0);
+            evicted += 1;
+        }
+        // 2. Under memory pressure (host RSS over budget or low system MemAvailable), drop
+        //    non-MRU slots immediately.
+        let rss = crate::process_rss_mb().unwrap_or(0);
+        let avail = crate::system_memory_mb().map(|(_, a)| a).unwrap_or(u64::MAX);
+        if self.slots.len() > 1 && (rss > self.soft_rss_mb || avail < 2_560) {
+            while self.slots.len() > 1 {
+                self.slots.remove(0);
+                evicted += 1;
+            }
+        }
+        // 3. Even the last slot releases its WASM memory + VRAM when completely idle for 2x
+        //    `slot_idle_limit`, or when system MemAvailable is critically low (< 1.5 GiB) and
+        //    idle >= 30s. Compiled pipelines remain warm in `shared_pool`.
+        if self.slots.len() == 1 {
+            let idle = self.slots[0].last_used.elapsed();
+            if idle >= self.slot_idle_limit.saturating_mul(2)
+                || (avail < 1_536 && idle >= Duration::from_secs(30))
+            {
+                self.slots.clear();
+                evicted += 1;
+            }
+        }
+        self.evictions += evicted as u64;
+        evicted
+    }
+
+    fn trim_slots(&mut self, drop_all: bool) -> usize {
+        let before = self.slots.len();
+        if drop_all {
+            self.slots.clear();
+        } else if self.slots.len() > 1 {
+            let keep = self.slots.pop();
+            self.slots.clear();
+            if let Some(s) = keep {
+                self.slots.push(s);
+            }
+        }
+        let evicted = before.saturating_sub(self.slots.len());
+        self.evictions += evicted as u64;
+        evicted
     }
 }
 
@@ -125,17 +206,19 @@ pub fn serve(addr: &str) -> crate::Result<()> {
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let token = load_or_create_token(local_port)?;
     let allowed_roots = default_allowed_roots();
+    let default_idle = if crate::low_ram_machine() { 20 * 60 } else { DEFAULT_IDLE_SECS };
     let idle_secs = std::env::var("WRELA_SERVE_IDLE_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_IDLE_SECS);
+        .unwrap_or(default_idle);
     let cfg = ServerConfig { token, allowed_roots, idle_limit: Duration::from_secs(idle_secs) };
     let _ = listener.set_nonblocking(true);
     eprintln!("wrela-host --serve listening on http://{addr} (idle exit {idle_secs}s)");
 
     let mut state = WarmState::new();
     let mut last_activity = Instant::now();
+    let mut last_evict_check = Instant::now();
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -147,11 +230,16 @@ pub fn serve(addr: &str) -> crate::Result<()> {
                 if shutdown {
                     break;
                 }
+                state.evict_idle_and_pressured();
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if last_activity.elapsed() >= cfg.idle_limit {
                     eprintln!("wrela-host --serve idle timeout reached; exiting cleanly");
                     break;
+                }
+                if last_evict_check.elapsed() >= Duration::from_secs(5) {
+                    last_evict_check = Instant::now();
+                    state.evict_idle_and_pressured();
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -447,6 +535,9 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
             })
             .collect();
         let last = state.slots.last();
+        let rss_mb = crate::process_rss_mb();
+        let (mem_total_mb, mem_avail_mb) =
+            crate::system_memory_mb().map_or((None, None), |(t, a)| (Some(t), Some(a)));
         write_json(
             stream,
             200,
@@ -461,8 +552,32 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
                 "max_slots": state.max_slots,
                 "hot_swaps": state.hot_swaps,
                 "restarts": state.restarts,
+                "evictions": state.evictions,
                 "requests": state.requests,
+                "rss_mb": rss_mb,
+                "mem_avail_mb": mem_avail_mb,
+                "mem_total_mb": mem_total_mb,
                 "uptime_s": state.started.elapsed().as_secs_f64(),
+            }),
+        );
+        return false;
+    }
+
+    if method == "POST" && path == "/trim" {
+        let drop_all = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("all").and_then(|b| b.as_bool()))
+            .unwrap_or(true);
+        let evicted = state.trim_slots(drop_all);
+        write_json(
+            stream,
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "evicted": evicted,
+                "slots_remaining": state.slots.len(),
+                "pooled_pipelines": state.shared_pool.as_ref().map_or(0, |p| p.cached_pipelines()),
+                "rss_mb": crate::process_rss_mb(),
             }),
         );
         return false;
@@ -799,6 +914,7 @@ fn handle_rpc(
                     settled: false,
                     build_dir: build_dir.clone(),
                     build_stamp: cur_stamp,
+                    last_used: Instant::now(),
                 });
                 state.restarts += 1;
             }
@@ -813,6 +929,7 @@ fn handle_rpc(
     let swap_ms = t_swap.elapsed().as_secs_f64() * 1e3;
 
     let slot = state.slots.last_mut().expect("active slot");
+    slot.last_used = Instant::now();
     let _ = slot.host.take_logs();
     let t_run = Instant::now();
     let mut logs: Vec<String> = Vec::new();

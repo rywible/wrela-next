@@ -338,9 +338,11 @@ impl DiskTestCache {
         let bytes = std::fs::read(&path).ok()?;
         let traced = decode(key, &bytes)?;
         touch_if_old(&path);
+        let cap = if wrela_host::low_ram_machine() { 256 } else { 512 };
         if let Ok(mut guard) = ram.write() {
-            if guard.len() >= 1024 {
+            if guard.len() >= cap {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), traced.clone());
         }
@@ -348,9 +350,11 @@ impl DiskTestCache {
     }
 
     pub(crate) fn put(&self, key: &str, traced: &wrela_host::Traced) {
+        let cap = if wrela_host::low_ram_machine() { 256 } else { 512 };
         if let Ok(mut guard) = ram_test_cache().write() {
-            if guard.len() >= 1024 {
+            if guard.len() >= cap {
                 guard.clear();
+                guard.shrink_to_fit();
             }
             guard.insert(key.to_string(), traced.clone());
         }
@@ -366,6 +370,17 @@ fn ram_test_cache()
         std::sync::RwLock<std::collections::HashMap<String, wrela_host::Traced>>,
     > = std::sync::OnceLock::new();
     RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn clear_ram_test_cache() {
+    if let Ok(mut guard) = ram_test_cache().write() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
+pub(crate) fn ram_test_cache_len() -> usize {
+    ram_test_cache().read().map(|g| g.len()).unwrap_or(0)
 }
 
 /// Computes a transitive semantic digest for all computed constants in `pending` (all reachable

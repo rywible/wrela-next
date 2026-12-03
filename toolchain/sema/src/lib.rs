@@ -31,6 +31,17 @@ pub use collect::SourceUnit;
 pub use fn_cache::OwnedTyTable;
 pub use program::Program;
 
+/// Clears the process-local incremental function check cache (used by `wrela daemon` when
+/// trimming RAM on idle or memory pressure).
+pub fn clear_fn_cache() {
+    fn_cache::clear();
+}
+
+/// Number of entries currently stored in the process-local incremental function check cache.
+pub fn fn_cache_len() -> usize {
+    fn_cache::len()
+}
+
 /// The std library's sources: (module path, text). A compiler that runs from a checkout
 /// ([`wrela_diag::checkout`]) reads each from the checkout's `lib/std` when it starts, so an edit
 /// to std needs no build of the compiler; any other has the text it was built with

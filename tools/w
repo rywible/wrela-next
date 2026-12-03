@@ -12,6 +12,7 @@ One simple CLI for every daily agent task (no fast/full split):
     tools/w perf   [SCENE] [VIEW] [--diff] [--save-baseline] [--size WxH] [--serial] [--json]
     tools/w test   [pkg ...] [--filter STR] [--no-cache]
     tools/w prune  [--dry-run] [--aggressive]
+    tools/w trim   [--soft]
     tools/w status
     tools/w stop
 """
@@ -119,12 +120,37 @@ WRELA_SIM_BIN = os.path.join(TARGET_DIR, "release", "wrela-sim")
 SERVE_ADDR = os.environ.get("WRELA_DEV_ADDR", "127.0.0.1:7755")
 SERVE_URL = f"http://{SERVE_ADDR}"
 SERVE_PID_FILE = os.path.join(WRELA_HOME, "dev-host.pid")
+SERVE_LOCK_FILE = os.path.join(WRELA_HOME, "dev-host.lock")
 SERVE_LOG_FILE = os.path.join(WRELA_HOME, "dev-host.log")
 ACTIVITY_FILE = os.path.join(WRELA_HOME, "w-activity")
 PRUNE_STAMP_FILE = os.path.join(WRELA_HOME, ".pruned-at")
 SOAK_STATUS_FILE = os.path.join(WRELA_HOME, "soak-status.json")
 CARGO_LOCK_FILE = os.path.join(WRELA_HOME, "cargo.lock")
 BUILT_STAMP_FILE = os.path.join(TARGET_DIR, ".wrela-built.stamp")
+
+
+def system_memory_mb():
+    """Returns (total_mb, avail_mb, swap_used_mb, swap_total_mb) on Linux, or Nones elsewhere."""
+    try:
+        vals = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                        vals[k] = int(v.split()[0]) // 1024
+        if "MemTotal" in vals and "MemAvailable" in vals:
+            sw_tot = vals.get("SwapTotal", 0)
+            sw_used = max(0, sw_tot - vals.get("SwapFree", 0))
+            return vals["MemTotal"], vals["MemAvailable"], sw_used, sw_tot
+    except OSError:
+        pass
+    return None, None, None, None
+
+
+def low_ram_machine():
+    total_mb, _, _, _ = system_memory_mb()
+    return total_mb is not None and total_mb <= 16384
 
 DEFAULT_BUDGET = os.path.join(TOOLS, "cost-budget.json")
 DEFAULT_MACHINES = os.path.join(TOOLS, "machines")
@@ -212,6 +238,8 @@ def ensure_binaries(need_sim=False):
         print("w: rebuilding stale toolchain binaries...", file=sys.stderr, flush=True)
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = TARGET_DIR
+        if low_ram_machine():
+            env.setdefault("CARGO_BUILD_JOBS", "4")
         cmd = ["cargo", "build", "--release", "--quiet", "--bin", "wrela", "--bin", "wrela-host", "--bin", "wrela-sim"]
         r = subprocess.run(cmd, cwd=TOOLCHAIN, env=env)
         if r.returncode != 0:
@@ -273,11 +301,25 @@ def ensure_daemon():
             return
     except Exception:
         pass
+    idle_mins = "25" if low_ram_machine() else "60"
+    env = os.environ.copy()
+    env.setdefault("MIMALLOC_PURGE_DELAY", "0")
+    env.setdefault("MIMALLOC_PURGE_DECOMMITS", "1")
+    env.setdefault("MIMALLOC_ARENA_EAGER_COMMIT", "0")
+    env.setdefault("MIMALLOC_ALLOW_LARGE_OS_PAGES", "0")
+    env.setdefault("MIMALLOC_ABANDONED_PAGE_PURGE", "1")
+    if low_ram_machine():
+        cores = os.cpu_count() or 4
+        threads = str(max(2, min(6, cores // 2)))
+        env.setdefault("WRELA_BUILD_THREADS", threads)
+        env.setdefault("RAYON_NUM_THREADS", threads)
     r = subprocess.run(
-        [WRELA_BIN, "daemon", "start", "--socket", sock_path, "--idle-mins", "60"],
+        [WRELA_BIN, "daemon", "start", "--socket", sock_path, "--idle-mins", idle_mins],
         cwd=ROOT,
+        env=env,
         capture_output=True,
         text=True,
+        start_new_session=True,
     )
     if r.returncode != 0:
         raise RuntimeError(f"failed to start wrela daemon: {r.stderr or r.stdout}")
@@ -324,29 +366,48 @@ def ensure_gpu_host():
     except Exception:
         pass
     os.makedirs(WRELA_HOME, exist_ok=True)
-    env = os.environ.copy()
-    env.setdefault("WRELA_SERVE_SLOTS", "6")
-    env.setdefault("WRELA_SERVE_IDLE_SECS", "3600")
-    cmd = [os.path.join(TOOLS, "gpu"), "--host", WRELA_HOST_BIN, "--serve", SERVE_ADDR]
-    with open(SERVE_LOG_FILE, "wb") as lf:
-        p = subprocess.Popen(
-            cmd,
-            cwd=ROOT,
-            env=env,
-            stdout=lf,
-            stderr=lf,
-            start_new_session=True,
-        )
-    with open(SERVE_PID_FILE, "w") as f:
-        f.write(str(p.pid))
-    for _ in range(400):
+    with open(SERVE_LOCK_FILE, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
         try:
             r = http_json(f"{SERVE_URL}/health", timeout=0.5)
             if r.get("ok"):
                 return
         except Exception:
-            time.sleep(0.05)
-    raise RuntimeError(f"warm wrela-host --serve did not start (see {SERVE_LOG_FILE})")
+            pass
+        env = os.environ.copy()
+        low_ram = low_ram_machine()
+        # Prevent glibc malloc arena explosion during parallel Vulkan shader compiles (Mesa RADV).
+        env.setdefault("MALLOC_ARENA_MAX", "2")
+        env.setdefault("MALLOC_MMAP_THRESHOLD_", "131072")
+        env.setdefault("MALLOC_TRIM_THRESHOLD_", "131072")
+        env.setdefault("MALLOC_TOP_PAD_", "131072")
+        env.setdefault("WRELA_SERVE_SLOTS", "2" if low_ram else "6")
+        env.setdefault("WRELA_SERVE_IDLE_SECS", "1200" if low_ram else "3600")
+        env.setdefault("WRELA_SERVE_SLOT_IDLE_SECS", "180" if low_ram else "600")
+        if low_ram:
+            env.setdefault("WRELA_BUILD_THREADS", "4")
+            env.setdefault("RAYON_NUM_THREADS", "4")
+            env.setdefault("WRELA_HOST_WORKERS", "4")
+        cmd = [os.path.join(TOOLS, "gpu"), "--host", WRELA_HOST_BIN, "--serve", SERVE_ADDR]
+        with open(SERVE_LOG_FILE, "wb") as lf_out:
+            p = subprocess.Popen(
+                cmd,
+                cwd=ROOT,
+                env=env,
+                stdout=lf_out,
+                stderr=lf_out,
+                start_new_session=True,
+            )
+        with open(SERVE_PID_FILE, "w") as f:
+            f.write(str(p.pid))
+        for _ in range(400):
+            try:
+                r = http_json(f"{SERVE_URL}/health", timeout=0.5)
+                if r.get("ok"):
+                    return
+            except Exception:
+                time.sleep(0.05)
+        raise RuntimeError(f"warm wrela-host --serve did not start (see {SERVE_LOG_FILE})")
 
 
 def stop_gpu_host(quiet=False):
@@ -1667,6 +1728,19 @@ def cmd_prune(args):
     rec("consts", _prune_lru_files(os.path.join(WRELA_HOME, "consts"), 128 if agg else 256, 3 if agg else 7, protect, None, dry))
     rec("refs", _prune_lru_files(REFS_DIR, 64 if agg else 256, 7 if agg else 14, protect, (".png",), dry))
     rec("perf-baselines", _prune_lru_files(PERF_BASELINES_DIR, 16 if agg else 32, 14 if agg else 30, protect, (".json",), dry))
+    rec("wasm-code-cache", _prune_lru_files(os.path.expanduser("~/.cache/wrela/code"), 128 if agg else 256, 3 if agg else 7, protect, (".cwasm",), dry))
+    vk_limit = (12 if agg else 24) * 1024 * 1024
+    vk_freed = 0
+    for vp in glob.glob(os.path.expanduser("~/.cache/wrela/gpu/vk-*.bin")):
+        try:
+            sz = os.path.getsize(vp)
+            if sz > vk_limit:
+                if not dry:
+                    os.remove(vp)
+                vk_freed += sz
+        except OSError:
+            pass
+    rec("vk-pipeline-cache", vk_freed)
 
     # 2. Per-worktree build dirs, gate outputs, host storage, old toolchains, legacy colab
     rec("dev-builds", _prune_lru_subdirs(os.path.join(WRELA_HOME, "dev-builds"), 384 if agg else 1024, 4 if agg else 8, protect, dry))
@@ -1811,7 +1885,8 @@ def cmd_status(_args):
     sock_p = daemon_sock_path()
     try:
         d = daemon_rpc_raw({"op": "ping"}, timeout=0.5, sock_path=sock_p)
-        print(f"daemon: running pid={d.get('pid')} sock={os.path.basename(sock_p)} builds={d.get('cached_builds')} tests={d.get('cached_tests')} uptime={d.get('uptime_s', 0):.0f}s")
+        rss_s = f" rss={d['rss_mb']}MB" if d.get("rss_mb") is not None else ""
+        print(f"daemon: running pid={d.get('pid')} sock={os.path.basename(sock_p)} builds={d.get('cached_builds')} tests={d.get('cached_tests')}{rss_s} uptime={d.get('uptime_s', 0):.0f}s")
     except Exception:
         print(f"daemon: stopped ({os.path.basename(sock_p)})")
     # Show any sibling worktree daemons running on other binaries
@@ -1821,7 +1896,8 @@ def cmd_status(_args):
         try:
             d2 = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sp)
             if d2.get("ok"):
-                print(f"  other: pid={d2.get('pid')} sock={os.path.basename(sp)} builds={d2.get('cached_builds')} uptime={d2.get('uptime_s', 0):.0f}s")
+                rss2 = f" rss={d2['rss_mb']}MB" if d2.get("rss_mb") is not None else ""
+                print(f"  other: pid={d2.get('pid')} sock={os.path.basename(sp)} builds={d2.get('cached_builds')}{rss2} uptime={d2.get('uptime_s', 0):.0f}s")
         except Exception:
             pass
     try:
@@ -1829,9 +1905,13 @@ def cmd_status(_args):
         slots = ", ".join(f"{s['scene_key']}@f{s['frame_index']}" for s in h.get("slots", [])) or "empty"
         pooled = h.get("pooled_pipelines")
         pool_s = f" pooled={pooled}p" if pooled is not None else ""
-        print(f"gpu:    running adapter={h.get('adapter')} slots={len(h.get('slots', []))}/{h.get('max_slots')}{pool_s} [{slots}]")
+        rss_s = f" rss={h['rss_mb']}MB" if h.get("rss_mb") is not None else ""
+        print(f"gpu:    running adapter={h.get('adapter')} slots={len(h.get('slots', []))}/{h.get('max_slots')}{pool_s}{rss_s} [{slots}]")
     except Exception:
         print("gpu:    stopped")
+    tot_mb, avail_mb, sw_used_mb, sw_tot_mb = system_memory_mb()
+    if tot_mb is not None:
+        print(f"mem:    avail={avail_mb}MB/{tot_mb}MB  swap_used={sw_used_mb}MB/{sw_tot_mb}MB")
     if os.path.isfile(SOAK_STATUS_FILE):
         try:
             st = json.load(open(SOAK_STATUS_FILE))
@@ -1842,6 +1922,26 @@ def cmd_status(_args):
         print("soak:   no runs yet")
     wt_note = " (shared main target)" if SHARED_MAIN_TARGET else ""
     print(f"disk:   ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}{wt_note}")
+    return 0
+
+
+def cmd_trim(args):
+    """Asks live compiler daemon(s) and warm GPU server to drop RAM caches/idle slots immediately."""
+    aggressive = not args.soft
+    socks = sorted(set([daemon_sock_path()] + glob.glob(os.path.join(WRELA_HOME, "daemon*.sock"))))
+    for sp in socks:
+        try:
+            r = daemon_rpc_raw({"op": "trim", "aggressive": aggressive}, timeout=2.0, sock_path=sp)
+            if r.get("ok"):
+                print(f"trim: daemon ({os.path.basename(sp)}) rss={r.get('rss_mb')}MB")
+        except Exception:
+            pass
+    try:
+        r = http_json(f"{SERVE_URL}/trim", {"all": aggressive}, timeout=2.0)
+        if r.get("ok"):
+            print(f"trim: gpu evicted={r.get('evicted')} slots_remaining={r.get('slots_remaining')} pooled={r.get('pooled_pipelines')}p rss={r.get('rss_mb')}MB")
+    except Exception:
+        pass
     return 0
 
 
@@ -1949,6 +2049,9 @@ def main():
     p_prune.add_argument("--aggressive", action="store_true")
     p_prune.add_argument("--quiet", action="store_true")
 
+    p_trim = sub.add_parser("trim", help="Drop live daemon RAM caches and idle GPU slots without stopping servers")
+    p_trim.add_argument("--soft", action="store_true", help="Keep AST/sema caches and the active GPU slot warm")
+
     sub.add_parser("status", help="Show daemon, warm GPU server, soak, and disk status")
     p_stop = sub.add_parser("stop", help="Stop warm daemon and GPU server")
     p_stop.add_argument("--all", action="store_true", help="Stop daemons for all worktree binaries")
@@ -1968,6 +2071,7 @@ def main():
         "perf": cmd_perf,
         "test": cmd_test,
         "prune": cmd_prune,
+        "trim": cmd_trim,
         "status": cmd_status,
         "stop": cmd_stop,
     }

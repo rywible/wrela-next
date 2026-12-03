@@ -364,8 +364,13 @@ impl SharedGpuPool {
     }
 
     fn insert_slice(&self, keys: &[u64], pipelines: &[Pipeline]) {
+        let cap = std::env::var("WRELA_GPU_POOL_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 64)
+            .unwrap_or(512);
         if let Ok(mut guard) = self.pipelines.write() {
-            if guard.len() > 2048 {
+            if guard.len() + keys.len() > cap {
                 guard.clear();
             }
             for (&k, p) in keys.iter().zip(pipelines) {
@@ -378,6 +383,16 @@ impl SharedGpuPool {
 
     pub fn cached_pipelines(&self) -> usize {
         self.pipelines.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn clear_unused(&self, keep: &HashSet<u64>) -> usize {
+        if let Ok(mut guard) = self.pipelines.write() {
+            let before = guard.len();
+            guard.retain(|k, _| keep.contains(k));
+            before.saturating_sub(guard.len())
+        } else {
+            0
+        }
     }
 }
 
@@ -1749,7 +1764,14 @@ impl Builder {
         &self,
         jobs: &[(&wrela_abi::manifest::Pipeline, &[u8])],
     ) -> Result<Vec<Pipeline>> {
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let cores = std::env::var("WRELA_BUILD_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(|| {
+                let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+                if crate::low_ram_machine() { avail.min(6) } else { avail }
+            });
         // A report times each pipeline's build, so they're built one at a time.
         let threads = if self.report { 1 } else { cores.min(jobs.len()) };
         if threads <= 1 {
