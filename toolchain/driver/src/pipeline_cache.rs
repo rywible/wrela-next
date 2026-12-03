@@ -187,14 +187,22 @@ impl PipelineCache for DiskPipelineCache {
     }
 
     fn get(&self, key: &str) -> Option<CachedPipeline> {
+        let ram = ram_pipeline_cache();
+        if let Ok(guard) = ram.read()
+            && let Some(hit) = guard.get(key)
+        {
+            return Some(hit.clone());
+        }
         let path = self.dir.join(format!("{key}.wpv"));
         crate::ensure_no_symlink_path(&self.dir, &path).ok()?;
         let bytes = std::fs::read(&path).ok()?;
         let entry = decode(key, &bytes)?;
-        let _ = std::fs::File::options()
-            .append(true)
-            .open(&path)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        if let Ok(mut guard) = ram.write() {
+            if guard.len() >= 768 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), entry.clone());
+        }
         Some(entry)
     }
 
@@ -276,6 +284,12 @@ impl PipelineCache for DiskPipelineCache {
             static_cost: out.static_cost,
             shader: pre.clone(),
         };
+        if let Ok(mut guard) = ram_pipeline_cache().write() {
+            if guard.len() >= 768 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), cached.clone());
+        }
         if let Some(bytes) = encode(key, &cached) {
             write_atomic(&self.dir, key, "wpv", &bytes);
         }
@@ -306,18 +320,32 @@ impl PipelineCache for DiskPipelineCache {
     }
 
     fn get_work(&self, key: &str) -> Option<u32> {
+        let ram = ram_work_cache();
+        if let Ok(guard) = ram.read()
+            && let Some(&w) = guard.get(key)
+        {
+            return Some(w);
+        }
         let path = self.dir.join(format!("{key}.wwk"));
         crate::ensure_no_symlink_path(&self.dir, &path).ok()?;
         let bytes = std::fs::read(&path).ok()?;
         let work = decode_work(key, &bytes)?;
-        let _ = std::fs::File::options()
-            .append(true)
-            .open(&path)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        if let Ok(mut guard) = ram.write() {
+            if guard.len() >= 2048 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), work);
+        }
         Some(work)
     }
 
     fn put_work(&self, key: &str, work: u32) {
+        if let Ok(mut guard) = ram_work_cache().write() {
+            if guard.len() >= 2048 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), work);
+        }
         if let Some(bytes) = encode_work(key, work) {
             write_atomic(&self.dir, key, "wwk", &bytes);
         }
@@ -338,13 +366,26 @@ impl PipelineCache for DiskPipelineCache {
         }
         ir::opt::inline_cpu(module)?;
         if let Ok(mut guard) = cache.lock() {
-            if guard.len() >= 4 {
+            if guard.len() >= 8 {
                 guard.remove(0);
             }
             guard.push((key, module.clone()));
         }
         Ok(())
     }
+}
+
+fn ram_pipeline_cache()
+-> &'static std::sync::RwLock<std::collections::HashMap<String, CachedPipeline>> {
+    static RAM: OnceLock<std::sync::RwLock<std::collections::HashMap<String, CachedPipeline>>> =
+        OnceLock::new();
+    RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn ram_work_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, u32>> {
+    static RAM: OnceLock<std::sync::RwLock<std::collections::HashMap<String, u32>>> =
+        OnceLock::new();
+    RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
 fn encode_work(key: &str, work: u32) -> Option<Vec<u8>> {

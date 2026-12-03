@@ -17,8 +17,13 @@ _FRAME_NUM_RE = re.compile(r"-(\d+)\.png$")
 
 def build_scene(out_dir, settings):
     """Build `game/scenes` into `out_dir` with compile-time `settings`.
+    Uses the warm `wrela daemon build` when available for shared RAM caches.
     Returns `(ok, note, elapsed_s, full_output)`."""
-    cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out_dir]
+    wrela_bin = os.path.join(ROOT, "toolchain", "target", "release", "wrela")
+    if os.path.isfile(wrela_bin) and not os.environ.get("WRELA_NO_DAEMON"):
+        cmd = [wrela_bin, "daemon", "build", os.path.join(ROOT, "game", "scenes"), "-o", out_dir]
+    else:
+        cmd = [os.path.join(TOOLS, "wrela"), "build", os.path.join(ROOT, "game", "scenes"), "-o", out_dir]
     for k, v in settings.items():
         cmd += ["--set", f"{k}={v}"]
     t0 = time.time()

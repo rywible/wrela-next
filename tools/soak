@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Quiet background soak runner (`tools/soak`) for heavy multi-thousand-frame regression sweeps.
+
+Not part of the agent commit CLI (`tools/w check`). Intended for a systemd user timer or cron job
+on the Pop!_OS build server:
+  - Skips if HEAD was already soaked (unless `--force`).
+  - Yields immediately if an agent ran `tools/w` within `--idle-secs` (default 120 s).
+  - Runs `tools/gate` (excluding `window`) and writes `~/.wrela/soak-status.json` so any rare
+    regression caught outside the sub-second canary surfaces on the next `tools/w check`.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOLS = os.path.join(ROOT, "tools")
+WRELA_HOME = os.path.expanduser("~/.wrela")
+ACTIVITY_FILE = os.path.join(WRELA_HOME, "w-activity")
+SOAK_STATUS_FILE = os.path.join(WRELA_HOME, "soak-status.json")
+SOAK_LOG_FILE = os.path.join(WRELA_HOME, "soak.log")
+
+
+def head_commit():
+    r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else "unknown"
+
+
+def is_agent_active(idle_secs):
+    if not os.path.isfile(ACTIVITY_FILE):
+        return False
+    try:
+        age = time.time() - os.path.getmtime(ACTIVITY_FILE)
+        return age < idle_secs
+    except OSError:
+        return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Background soak runner for wrela-next")
+    ap.add_argument("--idle-secs", type=int, default=120, help="Require no tools/w activity for N seconds")
+    ap.add_argument("--only", default=None, help="Optional subset of gate steps")
+    ap.add_argument("--force", action="store_true", help="Run even if HEAD was already soaked")
+    args = ap.parse_args()
+
+    os.makedirs(WRELA_HOME, exist_ok=True)
+    commit = head_commit()
+    if not args.force and os.path.isfile(SOAK_STATUS_FILE):
+        try:
+            prev = json.load(open(SOAK_STATUS_FILE))
+            if prev.get("commit") == commit and prev.get("ok"):
+                return 0
+        except Exception:
+            pass
+
+    if not args.force and is_agent_active(args.idle_secs):
+        return 0
+
+    # Stop warm GPU server briefly only if gate needs exclusive GPU lock; gate uses tools/gpu.
+    cmd = [os.path.join(TOOLS, "gate")]
+    if args.only:
+        cmd += ["--only", args.only]
+    t0 = time.monotonic()
+    r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    dt = time.monotonic() - t0
+    with open(SOAK_LOG_FILE, "w") as lf:
+        lf.write(r.stdout)
+
+    lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    fails = [l for l in lines if l.startswith("FAIL ") or "over " in l]
+    summary = "all passed" if r.returncode == 0 else (fails[0][:140] if fails else f"exit {r.returncode}")
+    status = {
+        "ok": r.returncode == 0,
+        "commit": commit,
+        "elapsed_s": round(dt, 1),
+        "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "summary": summary,
+        "log": SOAK_LOG_FILE,
+    }
+    tmp = SOAK_STATUS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(status, f, indent=2)
+    os.replace(tmp, SOAK_STATUS_FILE)
+    print(f"soak: {'PASS' if status['ok'] else 'FAIL'} {commit[:7]} in {dt:.1f}s ({summary})")
+    return r.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

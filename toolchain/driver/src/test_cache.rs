@@ -117,7 +117,13 @@ impl DiskTestCache {
                                 collect_ty(p, ty, &mut seen_tys, &mut adts, &mut fns, &mut queue);
                                 enqueue_fn(method, &mut fns, &mut queue);
                                 if let FnOwner::Trait(tr) = p.func(method).owner {
-                                    enqueue_trait(tr, &mut traits, &mut impls, &mut fns, &mut queue);
+                                    enqueue_trait(
+                                        tr,
+                                        &mut traits,
+                                        &mut impls,
+                                        &mut fns,
+                                        &mut queue,
+                                    );
                                 }
                             }
                             other => enqueue_fn(other.func(), &mut fns, &mut queue),
@@ -258,30 +264,51 @@ impl DiskTestCache {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<wrela_host::Traced> {
+        let ram = ram_test_cache();
+        if let Ok(guard) = ram.read()
+            && let Some(hit) = guard.get(key)
+        {
+            return Some(hit.clone());
+        }
         let path = self.dir.join(format!("{key}.wtc"));
         crate::ensure_no_symlink_path(&self.dir, &path).ok()?;
         let bytes = std::fs::read(&path).ok()?;
         let traced = decode(key, &bytes)?;
-        let _ = std::fs::File::options()
-            .append(true)
-            .open(&path)
-            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        if let Ok(mut guard) = ram.write() {
+            if guard.len() >= 1024 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), traced.clone());
+        }
         Some(traced)
     }
 
     pub(crate) fn put(&self, key: &str, traced: &wrela_host::Traced) {
+        if let Ok(mut guard) = ram_test_cache().write() {
+            if guard.len() >= 1024 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), traced.clone());
+        }
         if let Some(bytes) = encode(key, traced) {
             write_atomic(&self.dir, key, &bytes);
         }
     }
 }
 
-/// Computes a digest over all non-GPU-entry source text (capturing every `use`, type alias, impl
-/// header, struct, enum, constant, and CPU function while skipping only `@compute`/`@vertex`/
-/// `@fragment` bodies), `--set` overrides, embedded files, `std` sources, `exe` digest, and
-/// `options`. Lets `wrela daemon` reuse all computed constants from RAM (< 1 ms) across GPU shader
-/// edits while immediately invalidating on any CPU, constant, alias, import, impl, or `--set`
-/// change.
+fn ram_test_cache()
+-> &'static std::sync::RwLock<std::collections::HashMap<String, wrela_host::Traced>> {
+    static RAM: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, wrela_host::Traced>>,
+    > = std::sync::OnceLock::new();
+    RAM.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Computes a transitive semantic digest for all computed constants in `pending` (all reachable
+/// functions, ADTs, traits, impls, aliases, trait sets, file imports, constant definitions,
+/// `--set` overrides, embedded files, `std` sources, `exe` digest, and `options`). Lets
+/// `wrela daemon` reuse all computed constants from RAM (< 5 ms) across GPU shader, helper,
+/// comment, and scene edits that do not touch any constant's transitive closure.
 pub(crate) fn const_set_digest(
     checked: &Checked,
     sources: &SourceMap,
@@ -291,8 +318,110 @@ pub(crate) fn const_set_digest(
     pending: &[ConstId],
 ) -> [u8; 32] {
     let p = &checked.program;
+    let mut fns: BTreeSet<FnId> = BTreeSet::new();
+    let mut consts: BTreeSet<ConstId> = BTreeSet::new();
+    let mut adts: BTreeSet<AdtId> = BTreeSet::new();
+    let mut expanded_adts: BTreeSet<AdtId> = BTreeSet::new();
+    let mut traits: BTreeSet<TraitId> = BTreeSet::new();
+    let mut impls: BTreeSet<ImplId> = BTreeSet::new();
+    let mut seen_tys: BTreeSet<TyId> = BTreeSet::new();
+    let mut queue: VecDeque<FnId> = VecDeque::new();
+
+    let enqueue_fn = |f: FnId, fns: &mut BTreeSet<FnId>, q: &mut VecDeque<FnId>| {
+        if fns.insert(f) {
+            q.push_back(f);
+        }
+    };
+    let enqueue_trait = |tr: TraitId,
+                         traits: &mut BTreeSet<TraitId>,
+                         impls: &mut BTreeSet<ImplId>,
+                         fns: &mut BTreeSet<FnId>,
+                         q: &mut VecDeque<FnId>| {
+        if traits.insert(tr)
+            && let Some(tr_impls) = p.impls_of_trait.get(&tr)
+        {
+            for &imp in tr_impls {
+                impls.insert(imp);
+                for &m in &p.impls[imp.index()].methods {
+                    if fns.insert(m) {
+                        q.push_back(m);
+                    }
+                }
+            }
+        }
+    };
+
+    for &c in pending {
+        consts.insert(c);
+        enqueue_fn(p.const_(c).eval, &mut fns, &mut queue);
+    }
+
+    loop {
+        while let Some(f) = queue.pop_front() {
+            let def = p.func(f);
+            if let FnOwner::Impl(imp) = def.owner {
+                impls.insert(imp);
+            }
+            for param in &def.params {
+                collect_ty(p, param.ty, &mut seen_tys, &mut adts, &mut fns, &mut queue);
+            }
+            collect_ty(p, def.ret, &mut seen_tys, &mut adts, &mut fns, &mut queue);
+            if let Some(body) = checked.mir.get(&f) {
+                for l in &body.locals {
+                    collect_ty(p, l.ty, &mut seen_tys, &mut adts, &mut fns, &mut queue);
+                    if let LocalKind::Const(c) = l.kind
+                        && consts.insert(c)
+                    {
+                        enqueue_fn(p.const_(c).eval, &mut fns, &mut queue);
+                    }
+                }
+                for (stmt, rv) in mir::rvalues(body) {
+                    mir::fn_uses(p, stmt, rv, |u, _| match u {
+                        FnUse::Trait(method, ty) => {
+                            collect_ty(p, ty, &mut seen_tys, &mut adts, &mut fns, &mut queue);
+                            enqueue_fn(method, &mut fns, &mut queue);
+                            if let FnOwner::Trait(tr) = p.func(method).owner {
+                                enqueue_trait(tr, &mut traits, &mut impls, &mut fns, &mut queue);
+                            }
+                        }
+                        other => enqueue_fn(other.func(), &mut fns, &mut queue),
+                    });
+                    if let Rvalue::Const(c) = rv
+                        && consts.insert(*c)
+                    {
+                        enqueue_fn(p.const_(*c).eval, &mut fns, &mut queue);
+                    }
+                    if let Rvalue::Adt { adt, args, .. } = rv {
+                        adts.insert(*adt);
+                        for &a in args {
+                            collect_ty(p, a, &mut seen_tys, &mut adts, &mut fns, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+        let new_adts: Vec<AdtId> =
+            adts.iter().copied().filter(|a| expanded_adts.insert(*a)).collect();
+        if new_adts.is_empty() {
+            break;
+        }
+        for adt in new_adts {
+            if let Some(inherent) = p.inherent_impls.get(&adt) {
+                for &imp in inherent {
+                    impls.insert(imp);
+                    for &m in &p.impls[imp.index()].methods {
+                        enqueue_fn(m, &mut fns, &mut queue);
+                    }
+                }
+            }
+        }
+        if queue.is_empty() {
+            break;
+        }
+    }
+
     let mut h = Sha256::new();
-    h.update(b"wrelac_mem\x00\x03");
+    h.update(b"wrelac_mem\x00\x04");
     if let Some(eh) = crate::pipeline_cache::exe_sha256() {
         h.update(eh);
     }
@@ -300,49 +429,75 @@ pub(crate) fn const_set_digest(
     h.update(embeds_sha256(data));
     feed_str(&mut h, options);
     // Include `--set K=V` overrides in canonical order so `--set SCENE=...` always invalidates.
-    let mut sorted_set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut sorted_set: Vec<(&str, &str)> =
+        set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     sorted_set.sort();
     h.update((sorted_set.len() as u32).to_le_bytes());
     for (k, v) in sorted_set {
         feed_str(&mut h, k);
         feed_str(&mut h, v);
     }
-    // Collect GPU entry point spans per file so only pure GPU shader bodies are masked out.
-    let mut gpu_spans: std::collections::HashMap<wrela_diag::FileId, Vec<(usize, usize)>> =
-        std::collections::HashMap::new();
-    for def in &p.fns {
-        if def.attrs.entry.is_some() {
-            gpu_spans
-                .entry(def.span.file)
-                .or_default()
-                .push((def.span.start as usize, def.span.end as usize));
+    h.update((fns.len() as u32).to_le_bytes());
+    for f in fns {
+        let def = p.func(f);
+        feed_str(&mut h, &def.name);
+        h.update([u8::from(def.attrs.strict.is_some())]);
+        if let Some((fl, _)) = def.attrs.fuel {
+            h.update([1u8]);
+            h.update(fl.to_le_bytes());
+        } else {
+            h.update([0u8]);
         }
+        feed_span_text(&mut h, sources, def.span);
+    }
+    h.update((adts.len() as u32).to_le_bytes());
+    for adt in adts {
+        let def = p.adt(adt);
+        feed_str(&mut h, &def.name);
+        feed_span_text(&mut h, sources, def.span);
+    }
+    h.update((impls.len() as u32).to_le_bytes());
+    for imp in impls {
+        let def = &p.impls[imp.index()];
+        feed_span_text(&mut h, sources, def.span);
+        h.update((def.assoc_types.len() as u32).to_le_bytes());
+        for (name, &ty) in &def.assoc_types {
+            feed_str(&mut h, name);
+            feed_str(&mut h, &p.display_ty(ty));
+        }
+    }
+    h.update((p.aliases.len() as u32).to_le_bytes());
+    for a in &p.aliases {
+        feed_str(&mut h, &a.name);
+        feed_span_text(&mut h, sources, a.span);
+    }
+    h.update((p.trait_sets.len() as u32).to_le_bytes());
+    for ts in &p.trait_sets {
+        feed_str(&mut h, &ts.name);
+        feed_span_text(&mut h, sources, ts.span);
     }
     for (fid, file) in sources.files() {
         if file.name.starts_with("<std::") {
             continue;
         }
-        feed_str(&mut h, &file.name);
-        let bytes = file.text.as_bytes();
-        if let Some(spans) = gpu_spans.get_mut(&fid) {
-            spans.sort_unstable();
-            let mut pos = 0usize;
-            for &(s, e) in spans.iter() {
-                let s = s.min(bytes.len());
-                let e = e.clamp(s, bytes.len());
-                if s > pos {
-                    h.update(&bytes[pos..s]);
-                }
-                h.update(b"\x00<gpu-entry>\x00");
-                pos = pos.max(e);
+        h.update(fid.0.to_le_bytes());
+        for line in file.text.lines() {
+            let t = line.trim_start();
+            if t.starts_with("use ") || t.starts_with("pub use ") {
+                feed_str(&mut h, t);
             }
-            if pos < bytes.len() {
-                h.update(&bytes[pos..]);
-            }
-        } else {
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(bytes);
         }
+    }
+    h.update((p.consts.len() as u32).to_le_bytes());
+    for def in &p.consts {
+        feed_str(&mut h, &def.name);
+        if let Some(fl) = def.fuel {
+            h.update([1u8]);
+            h.update(fl.to_le_bytes());
+        } else {
+            h.update([0u8]);
+        }
+        feed_span_text(&mut h, sources, def.span);
     }
     h.update((pending.len() as u32).to_le_bytes());
     for &c in pending {

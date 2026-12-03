@@ -50,14 +50,28 @@ The engine draws each frame from samples of the fields (`docs/plans/samples-engi
 - If a result fails, find the cause and use another method. Do not stop or revert to leave a fault open.
 - A difficult target is still the target. Say how far the work is from it. Then continue.
 
+## Devloop (`tools/w`)
+
+Run all sessions natively on the Linux build server (`pop-os`, linked in T3 Code) so the laptop stays free. Every daily command lives under **`tools/w`** and uses the shared warm compiler daemon (`wrela daemon`) and warm GPU server (`wrela-host --serve`).
+
+| Command | What it does |
+| --- | --- |
+| `tools/w check` | **The single commit check.** Runs `layers`, incremental build with NaN/bounds/`kept`/cost-budget proofs, dirty shader validation, cached Wrela unit tests, 1 settled GPU canary frame (`SCENE 21`), and 9-GPU `wrela-sim` FPS prediction. |
+| `tools/w shot [SCENE] [VIEW] -o out.png` | Renders a settled still PNG via the warm GPU server. |
+| `tools/w clip [SCENE] [VIEW] -o out.mp4` | Streams a motion MP4 straight into `ffmpeg` (default 16 frames @ 16 fps, `640x360`). |
+| `tools/w perf [SCENE] [VIEW]` | Prints per-pass GPU timings and 9-GPU `wrela-sim` FPS predictions (`--serial` for isolated pass times, `--baseline` for diffs). |
+| `tools/w test [pkg ...]` | Runs `layers` and cached CPU Wrela tests with zero GPU use. |
+| `tools/w status` / `tools/w stop` | Inspects or stops the warm daemon and warm GPU server. |
+
+There is no `fast` vs `full` split in the agent workflow:
+
+- **Before committing:** Pass `tools/w check` (and `cargo test --release -p <crate>` if you edited Rust under `toolchain/`).
+- **Heavy multi-thousand-frame regression sweeps** (`tools/soak` running `tools/gate`) run automatically in the background on `pop-os` when idle. If `tools/w check` prints a `WARN soak ALERT`, fix the regression and add coverage to the canary or CPU tests so `tools/w check` catches it directly.
+- **Leave the warm daemons running** between turns (both idle-exit automatically after 60 minutes).
+
 ## Rules
 
 1. **Cite each outside source in `docs/citations.md`.** Say what it is, its rights, and how and why we use it. Correct wrong lines in the same change.
-2. **Run all builds, tests, simulations, renders and gates on Colab with `tools/colab`.** Read `docs/colab.md` before you start. Edit files locally only; do not run local `cargo`, local `wrela`, local `wrela-sim` or local GPU builds. Leave the shared broker running between prompts (it stops automatically after 90 min idle); stop isolated direct sessions (`tools/colab down`) when work ends.
-3. **Pass the checks before you call work done.**
-   - Run fast tests and layers on the broker first: `tools/colab test` and `tools/colab cost --diff`.
-   - Run the warm Colab loop while you iterate: `tools/colab dev` (with `--tally --sim` for 9-GPU performance simulation).
-   - Run `tools/colab judge` and `tools/colab run -- ./tools/gate` before you finish an engine rendering change.
-   - You can commit and push work in progress before the gate passes. Do not merge it to `main`.
-   - Change a mark in `tools/gate.json` only with `--update` in the commit that moves it. Say why and put the gate results in the commit message.
+2. **Pass `tools/w check` before you call work done.** Do not run long full-gate sweeps interactively from agent sessions unless explicitly asked.
+3. **Change a mark in `tools/gate.json` only with `--update` in the commit that moves it.** Say why and put before/after numbers in the commit message.
 4. **Commit and push to `origin` (`github.com/rywible/wrela-next`).** Do not open pull requests. Write a one-sentence commit title that states what is now true, with no period at the end.
