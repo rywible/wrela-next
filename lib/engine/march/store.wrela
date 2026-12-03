@@ -76,7 +76,8 @@ use march::store::codec::{
     node_words, placed_words, tree_moved, tree_path, tree_words,
 }
 use march::store::finish::{
-    FINISH_WORK_MOST, FIN_TILE, fin_tile_vs, finish_args, finish_fs, finish_tiles,
+    FINISH_FRESH, FINISH_WORK_MOST, FIN_SLICES, FIN_TILE, fin_tile_vs, finish_args, finish_fs,
+    finish_tiles, strain_to_shade_n_fs,
 }
 use march::store::grids::{
     SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, cells_put, footprint, listed_dims, near_emptied,
@@ -757,7 +758,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         kind_bumps: Vec::new(),
         fin_counts: buffer(KINDS),
         fin_tiles: buffer(KINDS),
-        fin_args: buffer(KINDS),
+        fin_args: buffer(KINDS * (1 + FIN_SLICES)),
         fin_tile_cap: 1,
         fin_size: vec2(1.0),
         listed: append_buffer(slots),
@@ -2004,8 +2005,10 @@ impl Store {
         let own_facts = own.field_facts()
         self.kind_transmits[k] = own_facts.may_transmit
         self.kind_bumps[k] = own_facts.may_bump
-        // (A kind whose finish is alike everywhere in its box: its samples are its finish.)
-        let is_uniform = own.uniform(Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
+        // (A kind whose finish is alike everywhere in its box, with no per-pixel micro-relief or
+        // thin-film thickness: its samples are its finish.)
+        let mid_sub = own.channels(0.5 * (self.kind_lo[k] + self.kind_hi[k]))
+        let is_uniform = own.uniform(Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] }) && mid_sub.micro <= 0.01 && mid_sub.film_nm <= 1.0e-3
         self.finish_work[k] = if is_uniform { FINISH_WORK_MOST + 1 } else { std::derive::work(|p: vec3| own.channels(p).albedo.x) }
         let is_patterned = !is_uniform && self.finish_work[k] <= FINISH_WORK_MOST
         self.record_kind_stuff(k, own, is_uniform, is_patterned)
@@ -2024,6 +2027,37 @@ impl Store {
         var words = self.tree_files[k].clone()
         tree_moved(mut words, a)
         let samples = self.tree_kept(k, words)
+        if self.kind_transmits[k] {
+            let nn = words[1]
+            let nc = words[2]
+            let ns = words[3]
+            let np = words[4]
+            let cells_at = TREE_HEAD + nn * NODE_TEXELS * 4 + np
+            var any_trans = false
+            for c in 0..(nc + ns) {
+                if !any_trans {
+                    let cw = words[cells_at + c]
+                    let tag = cw >> 29
+                    let idx = cw & 0x1FFFFFFF
+                    if tag != EMPTY && tag != SPLIT && idx < nn {
+                        let o = TREE_HEAD + idx * NODE_TEXELS * 4
+                        if bitcast_f32(words[o + 13]) > 0.01 {
+                            any_trans = true
+                        } else {
+                            let nlo = vec3(bitcast_f32(words[o + 16]), bitcast_f32(words[o + 17]), bitcast_f32(words[o + 18]))
+                            let nhi = vec3(bitcast_f32(words[o + 20]), bitcast_f32(words[o + 21]), bitcast_f32(words[o + 22]))
+                            let nmid = 0.5 * (nlo + nhi)
+                            if m.made_of(nmid).transmission > 0.01 || m.made_of(nlo).transmission > 0.01 || m.made_of(nhi).transmission > 0.01 {
+                                any_trans = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !any_trans {
+                self.kind_transmits[k] = false
+            }
+        }
         self.tree_files[k] = Vec::new()
         // Its materials, each held to the ranges of real matter.
         var mats: Vec<Material> = Vec::new()
@@ -2943,7 +2977,7 @@ impl Store {
         draw(
             pass,
             plane_vs.bind(list: self.planes_listed.items(), nodes: self.nodes.items(), places: self.places.items(), eyes: self.eyes.items(), v: v),
-            plane_fs.bind(nodes: self.nodes.items(), eyes: self.eyes.items(), v: v),
+            plane_fs.bind(v: v),
             indirect: self.plane_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -3079,13 +3113,23 @@ impl Store {
     /// `stuff_c` what each is made of, written over.
     pub fn finished<W: World>(mut self, world: W, v: View, place: Texture<Rgba32Float>, which: Texture<R32Uint>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, shade_n: mut Texture<Rgba16Float>) {
         if !self.all_patterned {
-            let cl = begin_pass(mut shade_n, clear: vec4(0.0), keep: false)
-            cl.end()
+            if self.joined_any {
+                let cl = begin_pass(mut shade_n, clear: vec4(0.0), keep: false)
+                draw(cl, cover, strain_to_shade_n_fs.bind(strain: self.strain), vertices: 3)
+                cl.end()
+            } else {
+                let cl = begin_pass(mut shade_n, clear: vec4(0.0), keep: false)
+                cl.end()
+            }
         }
         var patterned: u32 = 0
+        var heavy_patterned = false
         for k in 0..min(u32(self.finish_work.len()), KINDS) {
             if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
                 patterned = patterned | (1 << k)
+                if self.finish_work[k] > 4096 {
+                    heavy_patterned = true
+                }
             }
         }
         if patterned == 0 {
@@ -3110,7 +3154,7 @@ impl Store {
         )
         dispatch(
             finish_args.bind(counts: self.fin_counts.items(), cap: self.fin_tile_cap, args: mut self.fin_args),
-            groups: 1,
+            over: KINDS * (1 + FIN_SLICES),
         )
         if self.fin_a.width() != w || self.fin_a.height() != h {
             self.fin_a = texture(width: w, height: h)
@@ -3121,10 +3165,20 @@ impl Store {
             self.fin_kept = false
         }
         let reuse: u32 = if self.fin_kept && self.last_kept && self.last_place.width() == w && self.last_place.height() == h { 1 } else { 0 }
+        let fresh: u32 = if self.sun_stale > 0 { 8 } else { FINISH_FRESH }
         let inv_size = vec2(1.0) / max(self.fin_size, vec2(1.0))
-        var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: !self.all_patterned), v: v, place: place, which: which, reuse: reuse, inv_size: inv_size }
-        world.each(0, mut fp)
-        fp.pass.end()
+        let need_slice = reuse == 0 || w * h > 1200000 || (heavy_patterned && self.moved_at >= self.frame)
+        if need_slice {
+            for s in 0..FIN_SLICES {
+                var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: s > 0 || !self.all_patterned), v: v, place: place, which: which, reuse: reuse, fresh: fresh, inv_size: inv_size, sliced: true, slice: s }
+                world.each(0, mut fp)
+                fp.pass.end()
+            }
+        } else {
+            var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: !self.all_patterned), v: v, place: place, which: which, reuse: reuse, fresh: fresh, inv_size: inv_size, sliced: false, slice: 0 }
+            world.each(0, mut fp)
+            fp.pass.end()
+        }
         copy_texture(from: stuff_a.level(0), to: self.fin_a.level_mut(0))
         copy_texture(from: stuff_b.level(0), to: self.fin_b.level_mut(0))
         copy_texture(from: stuff_c.level(0), to: self.fin_c.level_mut(0))
@@ -3484,7 +3538,10 @@ borrow struct FinishPass {
     place: borrow Texture<Rgba32Float>,
     which: borrow Texture<R32Uint>,
     reuse: u32,
+    fresh: u32,
     inv_size: vec2,
+    sliced: bool,
+    slice: u32,
 }
 
 impl Things for FinishPass {
@@ -3497,13 +3554,14 @@ impl Things for FinishPass {
             return
         }
         if self.store.kind_shown[k] > 0 && k < u32(self.store.finish_work.len()) && self.store.finish_work[k] <= FINISH_WORK_MOST {
+            let arg_i = if self.sliced { KINDS + k * FIN_SLICES + self.slice } else { k }
             let m = matter(field.unplaced().translate(self.store.shifts[k]))
             let vs = fin_tile_vs.bind(tiles: self.store.fin_tiles.items(), base: k * self.store.fin_tile_cap, inv_size: self.inv_size)
             draw(
                 self.pass,
                 vs,
-                finish_fs.bind(m: m, kind: k, v: self.v, place: self.place, which: self.which, places: self.store.places.items(), reuse: self.reuse, frame: self.store.frame, lv: self.store.fin_last_view, last_place: self.store.last_place, last_which: self.store.fin_which, last_a: self.store.fin_a, last_b: self.store.fin_b, last_c: self.store.fin_c, last_n: self.store.fin_n, origin: self.store.origin, fine: self.store.fine, bias: self.store.fin_bias, mask: self.store.buckets - 1, ax: self.store.ax, ay: self.store.ay, az: self.store.az, kept: self.store.kept.items(), atlas: self.store.atlas, smp: self.store.smp, strain: self.store.strain, has_strain: if self.store.joined_any { 1 } else { 0 }),
-                indirect: self.store.fin_args.at(k),
+                finish_fs.bind(m: m, kind: k, v: self.v, place: self.place, which: self.which, places: self.store.places.items(), reuse: self.reuse, frame: self.store.frame, lv: self.store.fin_last_view, last_place: self.store.last_place, last_which: self.store.fin_which, last_a: self.store.fin_a, last_b: self.store.fin_b, last_c: self.store.fin_c, last_n: self.store.fin_n, origin: self.store.origin, fine: self.store.fine, bias: self.store.fin_bias, mask: self.store.buckets - 1, ax: self.store.ax, ay: self.store.ay, az: self.store.az, kept: self.store.kept.items(), atlas: self.store.atlas, smp: self.store.smp, vis_slot: self.store.vis_slot, strain: self.store.strain, has_strain: if self.store.joined_any { 1 } else { 0 }, fresh: self.fresh),
+                indirect: self.store.fin_args.at(arg_i),
             )
         }
     }

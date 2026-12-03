@@ -247,7 +247,7 @@ pub fn simulate_frame(
 
         // Dynamic texture & memory counts (from extended `--tally` when present, else static ratio).
         // Real `--tally` already measures dynamic per-invocation texture ops; do not inflate again.
-        let dyn_tex_ops = if tally.tex_ops > 0 {
+        let dyn_tex_ops = if tally.tex_ops > 0 || tally.stream > 0 {
             tally.tex_ops as f64
         } else {
             (eff_work * (w_tex / w_sum)) / 16.0
@@ -260,7 +260,7 @@ pub fn simulate_frame(
         let dyn_tex3d = dyn_tex_ops * tex3d_frac;
         let dyn_tex2d = dyn_tex_ops * (1.0 - tex3d_frac);
 
-        let dyn_mem_bytes = if tally.mem_bytes > 0 {
+        let dyn_mem_bytes = if tally.mem_bytes > 0 || tally.stream > 0 {
             tally.mem_bytes
         } else {
             ((eff_work * (w_mem / w_sum)) / 8.0 * 16.0) as u64

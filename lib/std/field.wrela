@@ -137,6 +137,13 @@ pub trait Surface: Copy + GpuData {
         1.0 / 0.0
     }
 
+    /// Sound local Lipschitz upper bound over box `over` within `near` of the surface: defaults to
+    /// `lipschitz(near)`, while unions and transforms structurally prune inactive children over
+    /// `over` without flattening the entire field graph.
+    fn local_lipschitz(self, _over: Box3, near: f32) -> f32 {
+        self.lipschitz(near)
+    }
+
     /// A range holding its distance over `b`: the derived interval, narrowed by the distance
     /// at `b`'s centre and the bound. The derived interval says how far from the surface `b` can
     /// be, which is the scope the bound needs; along the segment from the centre to any point of
@@ -2936,6 +2943,18 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
         max(self.a.lipschitz(near), self.b.lipschitz(near))
     }
 
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.hi <= ib.lo {
+            return self.a.local_lipschitz(over, near)
+        }
+        if ib.hi <= ia.lo {
+            return self.b.local_lipschitz(over, near)
+        }
+        max(self.a.local_lipschitz(over, near), self.b.local_lipschitz(over, near))
+    }
+
     fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
         let ia = self.a.interval_near(over)
         let ib = self.b.interval_near(over)
@@ -3080,6 +3099,20 @@ impl<A: Surface, B: Surface> Surface for SmoothUnion<A, B> {
     fn lipschitz(self, near: f32) -> f32 {
         let scope = near + 1.25 * max(self.k, 0.0)
         max(self.a.lipschitz(scope), self.b.lipschitz(scope))
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        let k = max(self.k, 0.0)
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.hi + k <= ib.lo {
+            return self.a.local_lipschitz(over, near)
+        }
+        if ib.hi + k <= ia.lo {
+            return self.b.local_lipschitz(over, near)
+        }
+        let scope = near + 1.25 * k
+        max(self.a.local_lipschitz(over, scope), self.b.local_lipschitz(over, scope))
     }
 
 }
@@ -3385,6 +3418,22 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
         var l = 0.0
         for i in 0..N {
             l = max(l, self.parts[i].lipschitz(near))
+        }
+        l
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        var min_hi = EMPTY
+        var ranges = [Interval { lo: EMPTY, hi: EMPTY }; N]
+        for i in 0..N {
+            ranges[i] = self.parts[i].interval_near(over)
+            min_hi = min(min_hi, ranges[i].hi)
+        }
+        var l = 1.0
+        for i in 0..N {
+            if ranges[i].lo <= min_hi {
+                l = max(l, self.parts[i].local_lipschitz(over, near))
+            }
         }
         l
     }
@@ -3964,6 +4013,10 @@ impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
         self.inner.lipschitz(self.map.length_in(near))
     }
 
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(self.map.box_in(over), self.map.length_in(near))
+    }
+
     /// Its map's placement and its surface's under it, where its map is a turn or a move.
     fn placement(self) -> Placement {
         match self.map.placement() {
@@ -4509,6 +4562,20 @@ impl<A: Surface, B: Surface> Surface for SmoothSubtract<A, B> {
         max(self.a.lipschitz(scope), self.b.lipschitz(scope))
     }
 
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        let k = max(self.k, 0.0)
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.lo + ib.lo >= k {
+            return self.a.local_lipschitz(over, near)
+        }
+        if ia.hi + ib.hi <= -k {
+            return self.b.local_lipschitz(over, near)
+        }
+        let scope = near + 1.25 * k
+        max(self.a.local_lipschitz(over, scope), self.b.local_lipschitz(over, scope))
+    }
+
 }
 
 /// What two surfaces hold in common, rounded: `a.smooth_intersect(b, k)`.
@@ -4603,6 +4670,20 @@ impl<A: Surface, B: Surface> Surface for SmoothIntersect<A, B> {
     fn lipschitz(self, near: f32) -> f32 {
         let scope = near + 1.25 * max(self.k, 0.0)
         max(self.a.lipschitz(scope), self.b.lipschitz(scope))
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        let k = max(self.k, 0.0)
+        let ia = self.a.interval_near(over)
+        let ib = self.b.interval_near(over)
+        if ia.lo >= ib.hi + k {
+            return self.a.local_lipschitz(over, near)
+        }
+        if ib.lo >= ia.hi + k {
+            return self.b.local_lipschitz(over, near)
+        }
+        let scope = near + 1.25 * k
+        max(self.a.local_lipschitz(over, scope), self.b.local_lipschitz(over, scope))
     }
 
 }
@@ -4797,6 +4878,10 @@ impl<S: Surface> Surface for Named<S> {
 
     fn lipschitz(self, near: f32) -> f32 {
         self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
     }
 
     fn interval_near(self, b: Box3) -> Interval {
@@ -5729,6 +5814,10 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         self.inner.lipschitz(near)
     }
 
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
     fn interval_near(self, b: Box3) -> Interval {
         self.inner.interval_near(b)
     }
@@ -5875,6 +5964,10 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
 
     fn lipschitz(self, near: f32) -> f32 {
         self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
     }
 
     fn interval_near(self, b: Box3) -> Interval {
@@ -6566,6 +6659,10 @@ impl<S: Surface> Surface for Held<S> {
         self.inner.lipschitz(near)
     }
 
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
     fn interval_near(self, b: Box3) -> Interval {
         self.inner.interval_near(b)
     }
@@ -6989,6 +7086,22 @@ impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
         }
         l
     }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        var min_hi = EMPTY
+        var ranges = [Interval { lo: EMPTY, hi: EMPTY }; N]
+        for i in 0..N {
+            ranges[i] = self.parts[i].interval_near(over)
+            min_hi = min(min_hi, ranges[i].hi)
+        }
+        var l = 1.0
+        for i in 0..N {
+            if ranges[i].lo <= min_hi {
+                l = max(l, self.parts[i].local_lipschitz(over, near))
+            }
+        }
+        l
+    }
 }
 
 impl<C: Blend, S: Field<C>, const N: u32> Field<C> for HeldAll<S, N> {
@@ -7285,6 +7398,10 @@ impl<S: Surface> Surface for Of<S> {
         self.inner.lipschitz(near)
     }
 
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
     fn interval_near(self, b: Box3) -> Interval {
         self.inner.interval_near(b)
     }
@@ -7418,6 +7535,10 @@ impl<S: Surface> Surface for NotMatter<S> {
 
     fn lipschitz(self, near: f32) -> f32 {
         self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
     }
 
     fn interval_near(self, b: Box3) -> Interval {

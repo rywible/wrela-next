@@ -1222,7 +1222,7 @@ fn sun_round<M: Field<Substance>>(
         return s
     }
     let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
-    if what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+    if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
         let sh = w.m.made_of_surface(o + way * r.x)
         if sh.transmission > 0.85 && sh.ior < 1.04 {
             return state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
@@ -1332,7 +1332,7 @@ fn sun_tile_round<M: Field<Substance>>(
         }
     }
     var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
-    if what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+    if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
         let sh = w.m.made_of_surface(o + way * r.x)
         if sh.transmission > 0.85 && sh.ior < 1.04 {
             r = state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
@@ -2210,11 +2210,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     var bounces: u32 = 0
     var vol_rad = vec3(0.0)
     var vol_trans = vec3(1.0)
-    let max_int_steps: u32 = if has_core { 14 } else if is_shimmer { 4 } else { 6 }
+    let max_int_steps: u32 = if has_core { 10 } else if is_shimmer { 4 } else { 6 }
     // 1-2. Single flat interior march + volumetric blackbody integration + thermal GRIN + TIR.
-    var is_step: u32 = 0
-    while is_step < max_int_steps {
-        is_step += 1
+    // Constant-bounded `for` loop + single normal site keep static pipeline weight far below 300k.
+    for is_step in 0..10 {
+        if is_step >= max_int_steps {
+            break
+        }
         let dv = if store_trans && from_store && two {
             occ.distance(p_cur)
         } else if use_live {
@@ -2223,12 +2225,17 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             w.within(p_cur) * inv_steep
         }
         dv_exit = dv
-        if dv >= 0.0 {
-            n_exit = if store_trans && from_store && two {
+        let do_grin = dv < 0.0 && has_core && (-dv) > 0.002 && (is_step & 1) == 1
+        var n_step = vec3(0.0, 1.0, 0.0)
+        if dv >= 0.0 || do_grin {
+            n_step = if store_trans && from_store && two {
                 refract_normal_occ(occ, p_cur, dv_exit, nh)
             } else {
                 refract_normal_w(w, p_cur, dv_exit, nh, live, use_live)
             }
+        }
+        if dv >= 0.0 {
+            n_exit = n_step
             if dot(n_exit, cur_dir) < 0.0 {
                 n_exit = -n_exit
             }
@@ -2246,7 +2253,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         } else {
             let depth = -dv
             let adv = if has_core {
-                min(max(depth * 1.1, 0.004), 0.012)
+                min(max(depth * 1.2, 0.005), 0.016)
             } else if dv < prev_dv {
                 max(depth * 2.0, 0.06)
             } else {
@@ -2259,14 +2266,9 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
                 vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
                 vol_trans *= exp(-sigma_a * adv)
                 // Thermal GRIN ray bending along `grad(n(T))` every 2nd deep step.
-                if depth > 0.002 && (is_step & 1) == 0 {
-                    let g_out = if store_trans && from_store && two {
-                        refract_normal_occ(occ, p_cur, dv, nh)
-                    } else {
-                        refract_normal_w(w, p_cur, dv, nh, live, use_live)
-                    }
+                if do_grin {
                     let dt_dd = (core_k - surf_k) * (2.8 / 0.036) * exp(-2.8 * clamp(depth / 0.036, 0.0, 1.0))
-                    let dn_grad = g_out * (-GRIN_DN_DT * dt_dd)
+                    let dn_grad = n_step * (-GRIN_DN_DT * dt_dd)
                     let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / ior)
                     cur_dir = normalize(cur_dir + bend)
                 }
@@ -2304,10 +2306,11 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
                 occ_t_hi = -b_o + sr
             }
         }
-        var ex_step: u32 = 0
         let max_ex: u32 = if is_shimmer { 5 } else { 6 }
-        while ex_step < max_ex {
-            ex_step += 1
+        for ex_step in 0..6 {
+            if ex_step >= max_ex {
+                break
+            }
             let q = o_bg + r_out * t_bg
             let in_occ = two && t_bg >= occ_t_lo && t_bg <= occ_t_hi
             let d_occ = if in_occ { occ.distance(q) } else if two && t_bg < occ_t_lo { max(occ_t_lo - t_bg, 0.03) } else { 1.0e30 }
@@ -2348,8 +2351,6 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         if !used_ss {
             let s_bg = if two && !hit_moving {
                 occ.channels(p_bg)
-            } else if is_shimmer {
-                w.m.made_of_surface(p_bg)
             } else {
                 lambert(vec3(0.18, 0.22, 0.28))
             }

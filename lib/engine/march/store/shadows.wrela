@@ -231,22 +231,40 @@ fn sun_through_pixel(
             let cos_v = max(abs(dot(rd, at.xyz)), 0.15)
             if was.w > 0.0 && dot(was.xyz, at.xyz) > 0.95 && abs(dn) < 2.0 * foot && length(diff - at.xyz * dn) < 2.0 * foot / cos_v {
                 let ls = last_sun.load(lsx, lsy)
-                if moved == 0 {
-                    return ls
+                // When jitter or camera moved, never freeze shadow-boundary pixels at the previous
+                // frame's sub-pixel position so `SCALE=2` temporally supersamples crisp shadow edges.
+                var on_edge = false
+                if same_view == 0 {
+                    if ls.w > 0.005 && ls.w < 0.995 {
+                        on_edge = true
+                    } else if lsx > 0 && lsy > 0 && lsx + 1 < lsw && lsy + 1 < lsh {
+                        let w0 = last_sun.load(lsx - 1, lsy).w
+                        let w1 = last_sun.load(lsx + 1, lsy).w
+                        let w2 = last_sun.load(lsx, lsy - 1).w
+                        let w3 = last_sun.load(lsx, lsy + 1).w
+                        if abs(ls.w - w0) > 0.02 || abs(ls.w - w1) > 0.02 || abs(ls.w - w2) > 0.02 || abs(ls.w - w3) > 0.02 {
+                            on_edge = true
+                        }
+                    }
                 }
-                let m_in = moved_earliest(sun, shadows, wide, places, o, inv_way, last_frame)
-                if m_in > 1.0e29 {
-                    return ls
-                }
-                let lwhat = u32(ls.y) & 3
-                // Static occluder strictly closer than every moved instance still blocks the sun.
-                if m_in >= 0.0 && lwhat == 1 && ls.x + 0.02 < m_in {
-                    return ls
-                }
-                // Unoccluded ray on the previous frame: no static instance blocked or narrowed the
-                // sun disc, so only moved instances need to be marched this frame.
-                if m_in >= 0.0 && lwhat == 2 && ls.w >= 0.99 {
-                    only_moved = true
+                if !on_edge {
+                    if moved == 0 {
+                        return ls
+                    }
+                    let m_in = moved_earliest(sun, shadows, wide, places, o, inv_way, last_frame)
+                    if m_in > 1.0e29 {
+                        return ls
+                    }
+                    let lwhat = u32(ls.y) & 3
+                    // Static occluder strictly closer than every moved instance still blocks the sun.
+                    if m_in >= 0.0 && lwhat == 1 && ls.x + 0.02 < m_in {
+                        return ls
+                    }
+                    // Unoccluded ray on the previous frame: no static instance blocked or narrowed the
+                    // sun disc, so only moved instances need to be marched this frame.
+                    if m_in >= 0.0 && lwhat == 2 && ls.w >= 0.99 {
+                        only_moved = true
+                    }
                 }
             }
         }

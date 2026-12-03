@@ -3,7 +3,7 @@
 
 use march::baked::{LEVELS, NO_SLOT, PLACE_WORDS, TEX, brick_at, placing_of}
 use march::proof::{discard_proven, prove_another_kind}
-use march::store::boxes::brick_read
+use march::store::boxes::{VIS_PLANE_BIT, brick_read}
 use march::store::cache::{KINDS, found_in}
 use matter::matter::Matter
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
@@ -11,8 +11,8 @@ use picture::eye::View
 use std::field::Field
 use std::gpu::{
     Atomics, ClipPosition, DrawArgs, FragCoord, GlobalId, InstanceIndex, LocalId, R16Float,
-    R32Uint, Rg16Float, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots, Targets4, Texture,
-    Texture3d, VertexIndex, WorkgroupId,
+    R32Uint, Rg16Float, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots,
+    Targets4, Texture, Texture3d, VertexIndex, WorkgroupId,
 }
 
 /// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
@@ -87,8 +87,10 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     kept: [u32],
     atlas: Texture3d<R16Float>,
     smp: Sampler,
+    vis_slot: Texture<Rg32Uint>,
     strain: Texture<Rg16Float>,
     has_strain: u32,
+    fresh: u32,
 ) -> Targets4<vec4, vec4, vec4, vec4> {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -105,13 +107,14 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     let p = v.at + d * at.w
     let fp = v.pixel() * at.w
     // (An instance that moved since the last frame's finishes: its point then is not its point now.)
-    if reuse != 0 && st.y <= 0.0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % FINISH_FRESH != 0 {
-        let lp = lv.pixel_of(p)
+    if reuse != 0 && st.y <= 0.0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % max(fresh, 1) != 0 {
+        let lp = lv.pixel_of(p) - lv.jitter
         if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p - lv.at, lv.forward) > 0.0 {
             let lx = u32(lp.x)
             let ly = u32(lp.y)
             let was = last_place.load(lx, ly)
-            if last_which.load(lx, ly) == w && was.w > 0.0 && length(lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w - p) < FINISH_SAME * fp {
+            let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
+            if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p) < FINISH_SAME * fp {
                 return Targets4 {
                     first: last_a.load(lx, ly),
                     second: last_b.load(lx, ly),
@@ -123,29 +126,37 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     }
     // Pull a face hit from the half-pixel stop tolerance along the ray onto the baked zero level
     // set (reading `atlas`, never invoking the field's distance code) before asking its finish:
-    // grazing surfaces otherwise shift across fine grain.
+    // grazing surfaces otherwise shift across fine grain. Analytic planes are already exact on d=0.
     var q = pl.to_store(p)
+    var pull_t: f32 = 0.0
     let cos_in = -dot(d, at.xyz)
-    if cos_in > 0.15 {
+    let vis = vis_slot.load(x, y).x
+    if cos_in > 0.15 && (vis & VIS_PLANE_BIT) == 0 {
         let k = u32(clamp(floor(log2(max(fp, 1.0e-9) / fine) + bias), 0.0, f32(LEVELS - 1)))
         let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
         let f0 = store_dist_at(q, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
         if abs(f0) < 0.75 * fp {
             let d_loc = pl.way_to_store(d)
-            let q1 = q + d_loc * clamp(f0 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+            let dt1 = clamp(f0 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+            let q1 = q + d_loc * dt1
             let f1 = store_dist_at(q1, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
             if abs(f1) < abs(f0) {
                 q = q1
-                let q2 = q + d_loc * clamp(f1 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+                pull_t += dt1
+                let dt2 = clamp(f1 * m.steep / cos_in, -4.0 * fp, 4.0 * fp)
+                let q2 = q + d_loc * dt2
                 let f2 = store_dist_at(q2, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
                 if abs(f2) < abs(f1) {
                     q = q2
+                    pull_t += dt2
                 }
             } else {
-                let qc = q + d_loc * clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
+                let dtc = clamp(f0 / cos_in, -4.0 * fp, 4.0 * fp)
+                let qc = q + d_loc * dtc
                 let fc = store_dist_at(qc, k, origin, fine, mask, ax, ay, dims, kept, atlas, smp)
                 if abs(fc) < abs(f0) {
                     q = qc
+                    pull_t += dtc
                 }
             }
         }
@@ -158,7 +169,8 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     let dp_y = pl.way_to_store((v.up - d * (dot(v.up, n_world) / nd)) * fp)
     let width = sqrt(dp_x * dp_x + dp_y * dp_y)
     let s = m.made_of_filtered(q, width)
-    let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, pl.turn.rotate(micro_grad(q, s.micro, fp))) } else { vec2(0.0) }
+    let p_surf = p + d * pull_t
+    let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, micro_grad(p_surf, s.micro, fp)) } else { vec2(0.0) }
     let r_filt = if s.micro > 0.01 {
         let m_var = micro_rough_var(s.micro, fp)
         if m_var > 1.0e-5 { sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0)) } else { s.roughness }
@@ -237,7 +249,20 @@ pub(package) fn finish_tiles(
     }
 }
 
-/// Builds one indirect `DrawArgs` per kind from `finish_tiles` counts.
+/// Number of indirect draw slices for cold (`reuse == 0`), high-res (`> 1.2 Mpx`), or moving
+/// heavy patterned finishes so no single render pass exceeds the 50 ms GPU guard.
+pub(package) const FIN_SLICES: u32 = 16
+
+/// Copies joined-body seam fold relief from `strain.x` into `shade_n.x` for uniform joined bodies
+/// that skip `finish_fs` (preserving exact parity with `StrainedJoined` field truth).
+@fragment
+pub(package) fn strain_to_shade_n_fs(pixel: FragCoord, strain: Texture<Rg16Float>) -> vec4 {
+    let st = strain.load(u32(pixel.position.x), u32(pixel.position.y))
+    vec4(st.x, 0.0, 0.0, 0.0)
+}
+
+/// Builds one full indirect `DrawArgs` per kind (`0..KINDS`) plus `FIN_SLICES` sliced `DrawArgs`
+/// per kind (`KINDS..KINDS * (1 + FIN_SLICES)`) from `finish_tiles` counts.
 @compute(32)
 pub(package) fn finish_args(counts: [u32], cap: u32, args: mut Slots<DrawArgs>, id: GlobalId) {
     if id.x < KINDS {
@@ -246,6 +271,20 @@ pub(package) fn finish_args(counts: [u32], cap: u32, args: mut Slots<DrawArgs>, 
             instances: min(counts[id.x], cap),
             first_vertex: 0,
             first_instance: 0,
+        }
+    } else if id.x < KINDS * (1 + FIN_SLICES) {
+        let rel = id.x - KINDS
+        let k = rel / FIN_SLICES
+        let s = rel % FIN_SLICES
+        let n = min(counts[k], cap)
+        let per = (n + FIN_SLICES - 1) / FIN_SLICES
+        let first = min(s * per, n)
+        let cnt = min(per, n - first)
+        args[id] = DrawArgs {
+            vertices: 6,
+            instances: cnt,
+            first_vertex: 0,
+            first_instance: first,
         }
     }
 }
@@ -269,5 +308,5 @@ const FINISH_SAME: f32 = 0.5
 
 /// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
 /// this many (`finish_fs`).
-const FINISH_FRESH: u32 = 8
+pub(package) const FINISH_FRESH: u32 = 32
 

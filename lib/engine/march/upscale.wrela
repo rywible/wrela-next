@@ -12,7 +12,7 @@
 // Salvi, "An Excursion in Temporal Supersampling", GDC 2016).
 
 use picture::eye::View
-use picture::screen::{cover, luma}
+use picture::screen::cover
 use std::gpu::{
     Address, Filter, FragCoord, GpuSpan, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, begin_pass,
     draw, label, sampler, texture,
@@ -90,20 +90,6 @@ fn squash_luma(c: vec3) -> f32 {
     0.25 * c.x + 0.5 * c.y + 0.25 * c.z
 }
 
-fn squashed(c: vec3) -> vec3 {
-    let p = max(c, vec3(0.0))
-    p / (1.0 + 0.25 * squash_luma(p))
-}
-
-fn unsquashed(c: vec3) -> vec3 {
-    let p = max(c, vec3(0.0))
-    min(p / max(1.0 - 0.25 * squash_luma(p), 0.002), vec3(60000.0))
-}
-
-fn ycocg(c: vec3) -> vec3 {
-    vec3(0.25 * c.x + 0.5 * c.y + 0.25 * c.z, 0.5 * c.x - 0.5 * c.z, -0.25 * c.x + 0.5 * c.y - 0.25 * c.z)
-}
-
 fn rgb(y: vec3) -> vec3 {
     let t = y.x - y.z
     vec3(t + y.y, y.x + y.z, t - y.y)
@@ -139,8 +125,8 @@ fn upscaled(
     // `i + 0.5 + jitter`, in the small picture's pixels).
     let at = pixel.position.xy / scale - low_v.jitter
     let nk_i = vec2i(clamp(i32(round(at.x - 0.5)), 0, lw - 1), clamp(i32(round(at.y - 0.5)), 0, lh - 1))
-    // 3x3 neighbourhood around the nearest low-res sample: Blackman-Harris weights + YCoCg
-    // min/max and variance moments + 5-tap cross closest-depth velocity dilation.
+    // 3x3 neighbourhood around `nk_i`: exact Blackman-Harris weights + fused YCoCg min/max and
+    // variance moments + closest-depth velocity dilation (1-tap `place.load` when static).
     var sum = vec3(0.0)
     var weight = 0.0
     var m1 = vec3(0.0)
@@ -152,41 +138,50 @@ fn upscaled(
     var best_k = vec2u(u32(nk_i.x), u32(nk_i.y))
     var max_trans: f32 = 0.0
     var max_luma: f32 = 0.0
+    let need_dilate = same_cam == 0 || moves_n > 0 || has_motion != 0
+    if !need_dilate {
+        center_t = place.load(u32(nk_i.x), u32(nk_i.y)).w
+    }
     for dy in -1..2 {
+        let ky = clamp(nk_i.y + dy, 0, lh - 1)
+        let sy = (f32(ky) + 0.5 - at.y) * scale.y
         for dx in -1..2 {
-            let k = vec2i(clamp(nk_i.x + dx, 0, lw - 1), clamp(nk_i.y + dy, 0, lh - 1))
-            let s = vec2(f32(k.x) + 0.5, f32(k.y) + 0.5)
-            let d = (s - at) * scale
-            let raw = low.load(u32(k.x), u32(k.y))
+            let kx = clamp(nk_i.x + dx, 0, lw - 1)
+            let sx = (f32(kx) + 0.5 - at.x) * scale.x
+            let wk = weight_of(vec2(sx, sy))
+            let raw = low.load(u32(kx), u32(ky))
             let raw_c = max(raw.xyz, vec3(0.0))
             max_trans = max(max_trans, raw.w)
-            max_luma = max(max_luma, luma(raw_c))
-            let col = squashed(raw_c)
-            let wk = weight_of(d)
-            sum += col * wk
+            let raw_l = squash_luma(raw_c)
+            max_luma = max(max_luma, raw_l)
+            let inv_s = 1.0 / (1.0 + 0.25 * raw_l)
+            let cy = raw_l * inv_s
+            let y = vec3(cy, 0.5 * (raw_c.x - raw_c.z) * inv_s, raw_c.y * inv_s - cy)
+            sum += y * wk
             weight += wk
-            let y = ycocg(col)
             m1 += y
             m2 += y * y
             lo = min(lo, y)
             hi = max(hi, y)
-            if dx == 0 || dy == 0 {
-                let td = place.load(u32(k.x), u32(k.y)).w
+            if need_dilate && (dx == 0 || dy == 0) {
+                let td = place.load(u32(kx), u32(ky)).w
                 if dx == 0 && dy == 0 {
                     center_t = td
                 }
                 if td > 0.0 && td < best_t {
                     best_t = td
-                    best_k = vec2u(u32(k.x), u32(k.y))
+                    best_k = vec2u(u32(kx), u32(ky))
                 }
             }
         }
     }
-    let now = sum / max(weight, 1.0e-6)
+    let now_y = sum * (1.0 / max(weight, 1.0e-6))
     let near_t = if best_t < 1.0e29 { best_t } else { center_t }
     let near_w = which.load(best_k.x, best_k.y)
     if valid == 0 {
-        return vec4(unsquashed(now), min(weight, HISTORY_MOST))
+        let out_rgb = rgb(now_y)
+        let inv_u = 1.0 / max(1.0 - 0.25 * now_y.x, 0.002)
+        return vec4(min(max(out_rgb, vec3(0.0)) * inv_u, vec3(60000.0)), min(weight, HISTORY_MOST))
     }
     // Where the output pixel's surface (the nearest dilated sample's) was: its pixel through `last_v`.
     let is_store = near_w > 0 && near_w != 0xFFFFFFFF
@@ -216,7 +211,9 @@ fn upscaled(
         }
         was = last_v.pixel_of(p)
         if !(was.x >= 0.0 && was.y >= 0.0 && was.x <= last_v.size.x && was.y <= last_v.size.y) {
-            return vec4(unsquashed(now), min(weight, HISTORY_MOST))
+            let out_rgb = rgb(now_y)
+            let inv_u = 1.0 / max(1.0 - 0.25 * now_y.x, 0.002)
+            return vec4(min(max(out_rgb, vec3(0.0)) * inv_u, vec3(60000.0)), min(weight, HISTORY_MOST))
         }
     }
     let motion = if static_pixel { 0.0 } else { length(was - pixel.position.xy) }
@@ -231,7 +228,11 @@ fn upscaled(
     // is preserved without ghosting moving edges.
     let mu = m1 * (1.0 / 9.0)
     let sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(0.0)))
-    let hy = ycocg(squashed(h.xyz))
+    let hc = max(h.xyz, vec3(0.0))
+    let hl = squash_luma(hc)
+    let h_inv = 1.0 / (1.0 + 0.25 * hl)
+    let hy_y = hl * h_inv
+    let hy = vec3(hy_y, 0.5 * (hc.x - hc.z) * h_inv, hc.y * h_inv - hy_y)
     let luma_div = abs(hy.x - mu.x)
     // Reactive mask for moving direct fields / grain swarms (`near_w == 0`), refractive glass,
     // and intense HDR spell emitters, active under motion OR strong temporal divergence so animated
@@ -262,8 +263,10 @@ fn upscaled(
         hw = min(hw, mix(HISTORY_MOST, 1.5, reactive))
     }
     let total = hw + weight
-    let out = (rgb(held) * hw + now * weight) / max(total, 1.0e-6)
-    vec4(unsquashed(out), min(total, HISTORY_MOST))
+    let out_y = (held * hw + now_y * weight) * (1.0 / max(total, 1.0e-6))
+    let out_rgb = max(rgb(out_y), vec3(0.0))
+    let inv_u = 1.0 / max(1.0 - 0.25 * out_y.x, 0.002)
+    vec4(min(out_rgb * inv_u, vec3(60000.0)), min(total, HISTORY_MOST))
 }
 
 /// The upscale's history: the full picture by turns in one and the other (its weight in `w`),

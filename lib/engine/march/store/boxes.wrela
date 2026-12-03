@@ -670,9 +670,8 @@ pub(package) fn joined_vs(list: [vec2u], keys: [u32], parts: [u32], tight: [u32]
     BoxVary { clip: b.clip, sp: b.sp, lo_side: b.lo_side, brick: Flat { value: vec4u(w.x, (w.y & 7) | (w.z << 3), ii.index, w.w) } }
 }
 
-/// The steps a pixel's ray takes through one brick at the most, and Keinert safe over-relaxation.
+/// The steps a pixel's ray takes through one brick at the most.
 const BOX_STEPS: u32 = 24
-const BOX_OVER: f32 = 1.45
 
 /// A pixel of a brick's box in its instance: distance-only sphere tracing through the brick's
 /// samples alone, writing `(which + 1, (slot, bitcast_u32(t)))` into the VisBuffer so depth stays
@@ -737,32 +736,19 @@ pub(package) fn box_fs(
     let uv_hi = (s0 + vec3(f32(BRICK))) * inv_dims
     let half_px = 0.5 * px
     var t = t_in
-    var reach = t_in
-    var over_on = true
     var hit = false
     var f_hit: f32 = 0.0
     for _i in 0..BOX_STEPS {
         if t > t_out {
-            if over_on && reach <= t_out {
-                t = reach
-                over_on = false
-                continue
-            }
             break
         }
         let f = atlas.sample_level(smp, clamp(uv0 + uv1 * t, uv_lo, uv_hi))
-        if t > reach && t - max(f, 0.0) > reach {
-            t = reach
-            over_on = false
-            continue
-        }
         if f < half_px * t {
             hit = true
             f_hit = f
             break
         }
-        reach = t + f
-        t += if over_on { BOX_OVER * f } else { f }
+        t += f
     }
     match prove_samples_empty(hit) {
         Some(proof) => discard_proven(proof),
@@ -1284,11 +1270,17 @@ pub(package) fn plane_listed(ends: [u32], cap: u32, ranges: [u32], planes: [u32]
 }
 
 /// What an analytic node's box hands its pixels: where on the box the pixel's ray enters (`sp`,
-/// the store's point), and the packed `(what << 27) | node` and its instance.
+/// the store's point), packed `(what << 27) | node` and instance, plus flat node/eye geometry so
+/// `plane_fs` performs zero storage buffer loads per fragment.
 struct PlaneVary: Copy {
     clip: ClipPosition,
     sp: vec3,
     node: Flat<vec2u>,
+    p0: Flat<vec4>,
+    blo_ax: Flat<vec4>,
+    bhi_ay: Flat<vec4>,
+    eye: Flat<vec4>,
+    fwd: Flat<vec4>,
 }
 
 /// A vertex of listed analytic node `ii`'s box in its instance: emits a tight 2-triangle flat
@@ -1301,8 +1293,14 @@ pub(package) fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32]
     let what = analytic_what(packed)
     let node = analytic_node(packed)
     let b = node * NODE_TEXELS * 4
+    let p0 = vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
+    let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
+    let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
+    let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
+    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
+    let fwd = vec3(bitcast_f32(eyes[which * 8 + 4]), bitcast_f32(eyes[which * 8 + 5]), bitcast_f32(eyes[which * 8 + 6]))
     if what == PLANE {
-        let pn = vec3(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]))
+        let pn = p0.xyz
         let ax = abs(pn.x) > 0.999
         let ay = abs(pn.y) > 0.999
         let az = abs(pn.z) > 0.999
@@ -1312,12 +1310,15 @@ pub(package) fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32]
                     clip: ClipPosition { position: vec4(0.0, 0.0, 0.0, 1.0) },
                     sp: vec3(0.0),
                     node: Flat { value: vec2u(packed, which) },
+                    p0: Flat { value: p0 },
+                    blo_ax: Flat { value: vec4(blo, aux.x) },
+                    bhi_ay: Flat { value: vec4(bhi, aux.y) },
+                    eye: Flat { value: vec4(eye, 0.0) },
+                    fwd: Flat { value: vec4(fwd, 0.0) },
                 }
             }
             let pl = placing_of(places, which)
-            let pc = bitcast_f32(nodes[b + 3])
-            let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
-            let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
+            let pc = p0.w
             let room = max(0.001 * length(bhi - blo), 0.002)
             let qlo = blo - vec3(room)
             let qhi = bhi + vec3(room)
@@ -1330,34 +1331,47 @@ pub(package) fn plane_vs(list: [vec2u], nodes: [u32], places: [u32], eyes: [u32]
             } else {
                 vec3(mix(qlo.x, qhi.x, u), mix(qlo.y, qhi.y, w), clamp(-pc / pn.z, blo.z, bhi.z))
             }) + pn * 1.0e-4
-            return PlaneVary { clip: clip_of(v, pl.to_world(sp)), sp: sp, node: Flat { value: vec2u(packed, which) } }
+            return PlaneVary {
+                clip: clip_of(v, pl.to_world(sp)),
+                sp: sp,
+                node: Flat { value: vec2u(packed, which) },
+                p0: Flat { value: p0 },
+                blo_ax: Flat { value: vec4(blo, aux.x) },
+                bhi_ay: Flat { value: vec4(bhi, aux.y) },
+                eye: Flat { value: vec4(eye, 0.0) },
+                fwd: Flat { value: vec4(fwd, 0.0) },
+            }
         }
     }
     let pl = placing_of(places, which)
-    let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
-    let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
-    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
     let pad = 0.5 * v.pixel() * (length(0.5 * (blo + bhi) - eye) + 0.5 * length(bhi - blo))
     let (tlo, thi) = analytic_tight_box(what, nodes, b, blo, bhi, pad)
     let (clip, sp) = aabb_front_vertex(tlo, thi, eye, pl.turn, pl.at, v, vi.index)
-    PlaneVary { clip: clip, sp: sp, node: Flat { value: vec2u(packed, which) } }
+    PlaneVary {
+        clip: clip,
+        sp: sp,
+        node: Flat { value: vec2u(packed, which) },
+        p0: Flat { value: p0 },
+        blo_ax: Flat { value: vec4(blo, aux.x) },
+        bhi_ay: Flat { value: vec4(bhi, aux.y) },
+        eye: Flat { value: vec4(eye, 0.0) },
+        fwd: Flat { value: vec4(fwd, 0.0) },
+    }
 }
 
 /// A pixel of an analytic node's box (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`): closed-form front
 /// surface intersection clipped to the node's box; writes `(which + 1, (VIS_PLANE_BIT | packed, bitcast_u32(t)))`
-/// into the VisBuffer so depth stays strictly tile-local (`Transient` + `StoreOp::DontCare`).
+/// into the VisBuffer with zero storage buffer loads so depth stays strictly tile-local.
 @fragment
-pub(package) fn plane_fs(vary: PlaneVary, nodes: [u32], eyes: [u32], v: View) -> WithDepthBehind<Targets2<u32, vec2u>> {
+pub(package) fn plane_fs(vary: PlaneVary, v: View) -> WithDepthBehind<Targets2<u32, vec2u>> {
     let packed = vary.node.value.x
     let which = vary.node.value.y
     let what = analytic_what(packed)
-    let node = analytic_node(packed)
-    let b = node * NODE_TEXELS * 4
-    let p0 = vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
-    let blo = vec3(bitcast_f32(nodes[b + 16]), bitcast_f32(nodes[b + 17]), bitcast_f32(nodes[b + 18]))
-    let bhi = vec3(bitcast_f32(nodes[b + 20]), bitcast_f32(nodes[b + 21]), bitcast_f32(nodes[b + 22]))
-    let aux = vec2(bitcast_f32(nodes[b + 19]), bitcast_f32(nodes[b + 23]))
-    let eye = vec3(bitcast_f32(eyes[which * 8]), bitcast_f32(eyes[which * 8 + 1]), bitcast_f32(eyes[which * 8 + 2]))
+    let p0 = vary.p0.value
+    let blo = vary.blo_ax.value.xyz
+    let bhi = vary.bhi_ay.value.xyz
+    let aux = vec2(vary.blo_ax.value.w, vary.bhi_ay.value.w)
+    let eye = vary.eye.value.xyz
     let srel = vary.sp - eye
     let d = srel / max(length(srel), 1.0e-9)
     let (within, t) = analytic_intersect(what, p0, aux, blo, bhi, eye, d, v.pixel())
@@ -1365,7 +1379,7 @@ pub(package) fn plane_fs(vary: PlaneVary, nodes: [u32], eyes: [u32], v: View) ->
         Some(proof) => discard_proven(proof),
         None => {},
     }
-    let fwd = vec3(bitcast_f32(eyes[which * 8 + 4]), bitcast_f32(eyes[which * 8 + 5]), bitcast_f32(eyes[which * 8 + 6]))
+    let fwd = vary.fwd.value.xyz
     WithDepthBehind {
         color: Targets2 {
             first: which + 1,
