@@ -8,6 +8,7 @@ pub mod collect;
 pub mod defs;
 pub mod effects;
 pub mod fieldwise;
+pub(crate) mod fn_cache;
 pub mod gpu;
 mod graph;
 mod lints;
@@ -27,6 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use wrela_diag::Diagnostic;
 
 pub use collect::SourceUnit;
+pub use fn_cache::OwnedTyTable;
 pub use program::Program;
 
 /// The std library's sources: (module path, text). A compiler that runs from a checkout
@@ -318,6 +320,9 @@ fn check(
         mir.insert(f, m);
     }
     let fn_count = p.fns.len();
+    let use_fn_cache = fn_cache::enabled();
+    let sig_env =
+        use_fn_cache.then(|| fn_cache::sig_env_hash(p, &const_tys, &consts, memory_check_std));
     let threads = std::env::var("WRELA_BUILD_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -330,11 +335,32 @@ fn check(
         hidden: Option<ty::TyId>,
         assoc_const: Option<thir::Expr>,
         mir: Option<mir::Body>,
+        cache_store: Option<([u8; 32], fn_cache::CachedFnEntry)>,
     }
 
     let check_one = |i: usize| -> FnOut {
         let f = ty::FnId(i as u32);
+        let mc = memory_check(f);
+        let cache_key = sig_env.as_ref().and_then(|env| fn_cache::fn_body_key(env, p, f, mc));
+        if let Some(ref key) = cache_key
+            && let Some(hit) = fn_cache::get(key)
+        {
+            let (d, hidden_out, mir_out) = fn_cache::restore_entry(p, &hit);
+            return FnOut {
+                diags: d,
+                hidden: hidden_out,
+                assoc_const: None,
+                mir: mir_out,
+                cache_store: None,
+            };
+        }
+
+        if cache_key.is_some() {
+            fn_cache::begin_const_use_recording();
+        }
         let check::FnCheck { body, diags: mut d, incomplete } = check::check_fn(p, &const_tys, f);
+        let used_consts =
+            if cache_key.is_some() { fn_cache::end_const_use_recording() } else { Vec::new() };
         let typed = !wrela_diag::has_errors(&d);
         let mut hidden_out = None;
         let mut assoc_out = None;
@@ -354,14 +380,24 @@ fn check(
             if typed && !incomplete && !walk {
                 let (m, md) = mir::build::build(p, &consts, f, &b);
                 d.extend(md);
-                if memory_check(f) {
+                if mc {
                     d.extend(borrowck::check(p, &m));
                 }
                 d.extend(lints::lint_fn(p, f, &m));
                 mir_out = Some(m);
             }
         }
-        FnOut { diags: d, hidden: hidden_out, assoc_const: assoc_out, mir: mir_out }
+        let cache_store = if let Some(key) = cache_key
+            && !incomplete
+            && !wrela_diag::has_errors(&d)
+            && assoc_out.is_none()
+        {
+            fn_cache::capture_entry(p, f, &d, hidden_out, mir_out.as_ref(), used_consts)
+                .map(|entry| (key, entry))
+        } else {
+            None
+        };
+        FnOut { diags: d, hidden: hidden_out, assoc_const: assoc_out, mir: mir_out, cache_store }
     };
 
     let mut fn_outs: Vec<Option<FnOut>> = (0..fn_count).map(|_| None).collect();
@@ -409,6 +445,7 @@ fn check(
 
     let mut hidden = Vec::new();
     let mut assoc_consts = BTreeMap::new();
+    let mut to_cache = Vec::new();
     for (i, slot) in fn_outs.into_iter().enumerate() {
         let f = ty::FnId(i as u32);
         let res = slot.expect("every fn checked");
@@ -422,7 +459,11 @@ fn check(
         if let Some(m) = res.mir {
             mir.insert(f, m);
         }
+        if let Some(entry) = res.cache_store {
+            to_cache.push(entry);
+        }
     }
+    fn_cache::put_batch(to_cache);
     diags.extend(check::opaque_cycles(p, &hidden));
     let (effect_diags, direct) = effects::check(p, &mir);
     diags.extend(effect_diags);

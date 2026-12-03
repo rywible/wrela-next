@@ -22,8 +22,8 @@ use wrela_abi::stream::TextureFormat;
 use wrela_diag::{FileId, SourceMap, Span};
 use wrela_ir as ir;
 use wrela_lower::{
-    BuildData, CachedPipeline, PipelineCache, PipelineCacheKeyInput, PipelineKey, PipelineKind,
-    PipelineOut, PreEmittedShader, PreLowerHit, UniformOut,
+    BuildData, CachedCpuPhase, CachedPipeline, PipelineCache, PipelineCacheKeyInput, PipelineKey,
+    PipelineKind, PipelineOut, PreEmittedShader, PreLowerHit, Roots, UniformOut,
 };
 
 const MAGIC: &[u8; 8] = b"wrelap\x00\x03";
@@ -479,6 +479,45 @@ impl PipelineCache for DiskPipelineCache<'_> {
             guard.insert(key, hit);
         }
     }
+
+    fn cpu_phase_key(
+        &self,
+        checked: &wrela_sema::Checked,
+        roots: &Roots,
+        data: &BuildData,
+    ) -> Option<[u8; 32]> {
+        let idx = self.digest_index.get_or_init(|| {
+            crate::test_cache::ProgramDigestIndex::build(checked, self.sources, data)
+        });
+        let env = crate::test_cache::pre_lower_env_digest(
+            checked,
+            self.sources,
+            data,
+            self.exe_hash,
+            self.std_hash,
+            self.target,
+            self.checks,
+        );
+        Some(idx.cpu_phase_digest(&env, checked, roots))
+    }
+
+    fn get_cpu_phase(&self, key: &[u8; 32]) -> Option<CachedCpuPhase> {
+        ram_cpu_phase_cache().lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, p)| p.clone())
+    }
+
+    fn put_cpu_phase(&self, key: [u8; 32], phase: CachedCpuPhase) {
+        if let Ok(mut guard) = ram_cpu_phase_cache().lock() {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((key, phase));
+        }
+    }
+}
+
+fn ram_cpu_phase_cache() -> &'static std::sync::Mutex<Vec<([u8; 32], CachedCpuPhase)>> {
+    static RAM: OnceLock<std::sync::Mutex<Vec<([u8; 32], CachedCpuPhase)>>> = OnceLock::new();
+    RAM.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 fn ram_pre_lower_cache()

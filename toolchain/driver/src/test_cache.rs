@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wrela_diag::{SourceMap, Span};
 use wrela_ir as ir;
-use wrela_lower::{BuildData, PipelineKey, Value};
+use wrela_lower::{BuildData, PipelineKey, Roots, Value};
 use wrela_sema::Checked;
 use wrela_sema::defs::{AdtKind, Entry, FnOwner};
 use wrela_sema::mir::{self, Callee, FnUse, LocalKind, Rvalue};
@@ -51,6 +51,68 @@ impl DiskTestCache {
         Some(DiskTestCache { dir, exe_hash, std_hash, embeds_hash })
     }
 
+    pub(crate) fn env_digest(
+        &self,
+        checked: &Checked,
+        sources: &SourceMap,
+        data: &BuildData,
+    ) -> [u8; 32] {
+        let p = &checked.program;
+        let mut h = Sha256::new();
+        h.update(MAGIC);
+        h.update(self.exe_hash);
+        h.update(self.std_hash);
+        h.update(self.embeds_hash);
+        h.update([
+            u8::from(data.no_simd),
+            u8::from(data.relaxed_simd),
+            u8::from(data.debug),
+            u8::from(data.testing),
+            u8::from(data.lift.is_some()),
+        ]);
+        feed_str(&mut h, data.role.name());
+        h.update((p.aliases.len() as u32).to_le_bytes());
+        for a in &p.aliases {
+            feed_str(&mut h, &a.name);
+            feed_span_text(&mut h, sources, a.span);
+        }
+        h.update((p.trait_sets.len() as u32).to_le_bytes());
+        for ts in &p.trait_sets {
+            feed_str(&mut h, &ts.name);
+            feed_span_text(&mut h, sources, ts.span);
+        }
+        for (fid, file) in sources.files() {
+            if file.name.starts_with("<std::") {
+                continue;
+            }
+            h.update(fid.0.to_le_bytes());
+            for line in file.text.lines() {
+                let t = line.trim_start();
+                if t.starts_with("use ") || t.starts_with("pub use ") {
+                    feed_str(&mut h, t);
+                }
+            }
+        }
+        h.update((p.consts.len() as u32).to_le_bytes());
+        for def in &p.consts {
+            feed_str(&mut h, &def.name);
+            feed_span_text(&mut h, sources, def.span);
+        }
+        h.finalize().into()
+    }
+
+    pub(crate) fn key_indexed(
+        &self,
+        idx: &ProgramDigestIndex,
+        env: &[u8; 32],
+        checked: &Checked,
+        test_fn: FnId,
+        fuel: u64,
+    ) -> String {
+        idx.test_digest(env, checked, test_fn, fuel)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn key(
         &self,
         checked: &Checked,
@@ -517,6 +579,7 @@ pub(crate) fn const_set_digest(
 /// of rescanning MIR and formatting types per pipeline.
 pub(crate) struct ProgramDigestIndex {
     fn_hash: Vec<[u8; 32]>,
+    fn_sig_hash: Vec<[u8; 32]>,
     fn_fns: Vec<Vec<FnId>>,
     fn_adts: Vec<Vec<AdtId>>,
     fn_traits: Vec<Vec<TraitId>>,
@@ -548,28 +611,38 @@ impl ProgramDigestIndex {
         let build_fn_entry = |fi: usize| {
             let f = FnId(fi as u32);
             let def = p.func(f);
-            let mut h = Sha256::new();
-            feed_str(&mut h, &def.name);
-            h.update((def.params.len() as u32).to_le_bytes());
+            let mut hs = Sha256::new();
+            feed_str(&mut hs, &def.name);
+            hs.update((def.params.len() as u32).to_le_bytes());
             for param in &def.params {
-                feed_str(&mut h, &param.name);
-                feed_str(&mut h, &p.display_ty(param.ty));
+                feed_str(&mut hs, &param.name);
+                hs.update([param.mode as u8, u8::from(param.is_self), u8::from(param.is_const)]);
+                feed_str(&mut hs, &p.display_ty(param.ty));
             }
-            feed_str(&mut h, &p.display_ty(def.ret));
+            feed_str(&mut hs, &p.display_ty(def.ret));
             match def.attrs.entry {
-                Some((Entry::Compute(wg), sp)) => {
-                    h.update([1u8]);
+                Some((Entry::Compute(wg), _)) => {
+                    hs.update([1u8]);
                     for x in wg {
-                        h.update(x.to_le_bytes());
+                        hs.update(x.to_le_bytes());
                     }
-                    feed_span_loc(&mut h, sp);
                 }
-                Some((Entry::Vertex, sp)) => {
-                    h.update([2u8]);
-                    feed_span_loc(&mut h, sp);
-                }
-                Some((Entry::Fragment, sp)) => {
-                    h.update([3u8]);
+                Some((Entry::Vertex, _)) => hs.update([2u8]),
+                Some((Entry::Fragment, _)) => hs.update([3u8]),
+                None => hs.update([0u8]),
+            }
+            hs.update([
+                u8::from(def.attrs.strict.is_some()),
+                u8::from(def.attrs.gpu.is_some()),
+                u8::from(def.attrs.standin.is_some()),
+            ]);
+            let sig_digest: [u8; 32] = hs.finalize().into();
+
+            let mut h = Sha256::new();
+            h.update(sig_digest);
+            match def.attrs.entry {
+                Some((_, sp)) => {
+                    h.update([1u8]);
                     feed_span_loc(&mut h, sp);
                 }
                 None => h.update([0u8]),
@@ -734,6 +807,7 @@ impl ProgramDigestIndex {
             }
             (
                 digest,
+                sig_digest,
                 d_fns.into_iter().collect::<Vec<_>>(),
                 d_adts.into_iter().collect::<Vec<_>>(),
                 d_traits.into_iter().collect::<Vec<_>>(),
@@ -759,13 +833,15 @@ impl ProgramDigestIndex {
         };
 
         let mut fn_hash = Vec::with_capacity(n_fns);
+        let mut fn_sig_hash = Vec::with_capacity(n_fns);
         let mut fn_fns = Vec::with_capacity(n_fns);
         let mut fn_adts = Vec::with_capacity(n_fns);
         let mut fn_traits = Vec::with_capacity(n_fns);
         let mut fn_consts = Vec::with_capacity(n_fns);
         let mut fn_impl = Vec::with_capacity(n_fns);
-        for (h, df, da, dt, dc, oi) in fn_rows {
+        for (h, sh, df, da, dt, dc, oi) in fn_rows {
             fn_hash.push(h);
+            fn_sig_hash.push(sh);
             fn_fns.push(df);
             fn_adts.push(da);
             fn_traits.push(dt);
@@ -871,6 +947,7 @@ impl ProgramDigestIndex {
 
         ProgramDigestIndex {
             fn_hash,
+            fn_sig_hash,
             fn_fns,
             fn_adts,
             fn_traits,
@@ -884,6 +961,356 @@ impl ProgramDigestIndex {
             impl_hash,
             const_hash,
         }
+    }
+
+    /// Computes a CPU-only semantic digest over everything reachable from CPU roots (`exports`,
+    /// `also`, `tests`, `tool_tests`), hashing ONLY signatures (not bodies!) of GPU entry points
+    /// (`@compute`/`@vertex`/`@fragment`). Lets shader-only edits bypass `cpu_drain`,
+    /// `inline_cpu`, and `verify_cpu` completely.
+    pub(crate) fn cpu_phase_digest(
+        &self,
+        env: &[u8; 32],
+        checked: &Checked,
+        roots: &Roots,
+    ) -> [u8; 32] {
+        let p = &checked.program;
+        let mut seen_fn = vec![false; self.fn_hash.len()];
+        let mut seen_gpu_sig = vec![false; self.fn_hash.len()];
+        let mut seen_adt = vec![false; self.adt_hash.len()];
+        let mut seen_impl = vec![false; self.impl_hash.len()];
+        let mut seen_const = vec![false; self.const_hash.len()];
+        let mut seen_trait = vec![false; p.traits.len()];
+
+        let mut fn_list: Vec<usize> = Vec::with_capacity(512);
+        let mut gpu_sig_list: Vec<usize> = Vec::with_capacity(128);
+        let mut adt_list: Vec<usize> = Vec::with_capacity(128);
+        let mut impl_list: Vec<usize> = Vec::with_capacity(128);
+        let mut const_list: Vec<usize> = Vec::with_capacity(64);
+
+        let mut fn_q: Vec<usize> = Vec::with_capacity(512);
+        let mut adt_q: Vec<usize> = Vec::with_capacity(128);
+        let mut trait_q: Vec<TraitId> = Vec::with_capacity(32);
+
+        let push_fn = |f: FnId,
+                       seen_fn: &mut [bool],
+                       seen_gpu_sig: &mut [bool],
+                       fn_list: &mut Vec<usize>,
+                       gpu_sig_list: &mut Vec<usize>,
+                       fn_q: &mut Vec<usize>| {
+            let fi = f.index();
+            if p.func(f).attrs.entry.is_some() {
+                if !seen_gpu_sig[fi] {
+                    seen_gpu_sig[fi] = true;
+                    gpu_sig_list.push(fi);
+                }
+            } else if !seen_fn[fi] {
+                seen_fn[fi] = true;
+                fn_list.push(fi);
+                fn_q.push(fi);
+            }
+        };
+
+        for &f in
+            roots.exports.iter().chain(&roots.also).chain(&roots.tests).chain(&roots.tool_tests)
+        {
+            push_fn(f, &mut seen_fn, &mut seen_gpu_sig, &mut fn_list, &mut gpu_sig_list, &mut fn_q);
+        }
+
+        while !fn_q.is_empty() || !adt_q.is_empty() || !trait_q.is_empty() {
+            while let Some(fi) = fn_q.pop() {
+                if let Some(imp) = self.fn_impl[fi] {
+                    let ii = imp.index();
+                    if !seen_impl[ii] {
+                        seen_impl[ii] = true;
+                        impl_list.push(ii);
+                    }
+                }
+                for &f2 in &self.fn_fns[fi] {
+                    push_fn(
+                        f2,
+                        &mut seen_fn,
+                        &mut seen_gpu_sig,
+                        &mut fn_list,
+                        &mut gpu_sig_list,
+                        &mut fn_q,
+                    );
+                }
+                for &a in &self.fn_adts[fi] {
+                    let ai = a.index();
+                    if !seen_adt[ai] {
+                        seen_adt[ai] = true;
+                        adt_list.push(ai);
+                        adt_q.push(ai);
+                    }
+                }
+                for &tr in &self.fn_traits[fi] {
+                    let ti = tr.index();
+                    if ti < seen_trait.len() && !seen_trait[ti] {
+                        seen_trait[ti] = true;
+                        trait_q.push(tr);
+                    }
+                }
+                for &c in &self.fn_consts[fi] {
+                    let ci = c.index();
+                    if !seen_const[ci] {
+                        seen_const[ci] = true;
+                        const_list.push(ci);
+                    }
+                }
+            }
+            while let Some(ai) = adt_q.pop() {
+                for &f2 in &self.adt_fns[ai] {
+                    push_fn(
+                        f2,
+                        &mut seen_fn,
+                        &mut seen_gpu_sig,
+                        &mut fn_list,
+                        &mut gpu_sig_list,
+                        &mut fn_q,
+                    );
+                }
+                for &a2 in &self.adt_adts[ai] {
+                    let j = a2.index();
+                    if !seen_adt[j] {
+                        seen_adt[j] = true;
+                        adt_list.push(j);
+                        adt_q.push(j);
+                    }
+                }
+                for &tr in &self.adt_traits[ai] {
+                    let ti = tr.index();
+                    if ti < seen_trait.len() && !seen_trait[ti] {
+                        seen_trait[ti] = true;
+                        trait_q.push(tr);
+                    }
+                }
+                for &imp in &self.adt_impls[ai] {
+                    let ii = imp.index();
+                    if !seen_impl[ii] {
+                        seen_impl[ii] = true;
+                        impl_list.push(ii);
+                    }
+                }
+            }
+            while let Some(tr) = trait_q.pop() {
+                if let Some(tr_impls) = p.impls_of_trait.get(&tr) {
+                    for &imp in tr_impls {
+                        let ii = imp.index();
+                        if !seen_impl[ii] {
+                            seen_impl[ii] = true;
+                            impl_list.push(ii);
+                        }
+                        for &m in &p.impls[ii].methods {
+                            push_fn(
+                                m,
+                                &mut seen_fn,
+                                &mut seen_gpu_sig,
+                                &mut fn_list,
+                                &mut gpu_sig_list,
+                                &mut fn_q,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        fn_list.sort_unstable();
+        gpu_sig_list.sort_unstable();
+        adt_list.sort_unstable();
+        impl_list.sort_unstable();
+        const_list.sort_unstable();
+
+        let mut h = Sha256::new();
+        h.update(b"wrelacpu_phase\x00\x01");
+        h.update(env);
+        for (tag, list) in [
+            (0u8, &roots.exports),
+            (1u8, &roots.also),
+            (2u8, &roots.tests),
+            (3u8, &roots.tool_tests),
+        ] {
+            h.update([tag]);
+            h.update((list.len() as u32).to_le_bytes());
+            for &f in list {
+                h.update(f.0.to_le_bytes());
+            }
+        }
+        h.update((fn_list.len() as u32).to_le_bytes());
+        for fi in fn_list {
+            h.update((fi as u32).to_le_bytes());
+            h.update(self.fn_hash[fi]);
+        }
+        h.update((gpu_sig_list.len() as u32).to_le_bytes());
+        for fi in gpu_sig_list {
+            h.update((fi as u32).to_le_bytes());
+            h.update(self.fn_sig_hash[fi]);
+        }
+        h.update((adt_list.len() as u32).to_le_bytes());
+        for ai in adt_list {
+            h.update(self.adt_hash[ai]);
+        }
+        h.update((impl_list.len() as u32).to_le_bytes());
+        for ii in impl_list {
+            h.update(self.impl_hash[ii]);
+        }
+        h.update((const_list.len() as u32).to_le_bytes());
+        for ci in const_list {
+            h.update(self.const_hash[ci]);
+        }
+        h.finalize().into()
+    }
+
+    /// Computes a fast indexed test cache key for `test_fn` (~0.04 ms per test vs ~5 ms unindexed).
+    pub(crate) fn test_digest(
+        &self,
+        test_env: &[u8; 32],
+        checked: &Checked,
+        test_fn: FnId,
+        fuel: u64,
+    ) -> String {
+        let p = &checked.program;
+        let mut seen_fn = vec![false; self.fn_hash.len()];
+        let mut seen_adt = vec![false; self.adt_hash.len()];
+        let mut seen_impl = vec![false; self.impl_hash.len()];
+        let mut seen_const = vec![false; self.const_hash.len()];
+        let mut seen_trait = vec![false; p.traits.len()];
+
+        let mut fn_list: Vec<usize> = Vec::with_capacity(64);
+        let mut adt_list: Vec<usize> = Vec::with_capacity(32);
+        let mut impl_list: Vec<usize> = Vec::with_capacity(32);
+        let mut const_list: Vec<usize> = Vec::with_capacity(16);
+
+        let mut fn_q: Vec<usize> = vec![test_fn.index()];
+        seen_fn[test_fn.index()] = true;
+        fn_list.push(test_fn.index());
+        let mut adt_q: Vec<usize> = Vec::with_capacity(32);
+        let mut trait_q: Vec<TraitId> = Vec::with_capacity(16);
+
+        while !fn_q.is_empty() || !adt_q.is_empty() || !trait_q.is_empty() {
+            while let Some(fi) = fn_q.pop() {
+                if let Some(imp) = self.fn_impl[fi] {
+                    let ii = imp.index();
+                    if !seen_impl[ii] {
+                        seen_impl[ii] = true;
+                        impl_list.push(ii);
+                    }
+                }
+                for &f2 in &self.fn_fns[fi] {
+                    let j = f2.index();
+                    if !seen_fn[j] {
+                        seen_fn[j] = true;
+                        fn_list.push(j);
+                        fn_q.push(j);
+                    }
+                }
+                for &a in &self.fn_adts[fi] {
+                    let ai = a.index();
+                    if !seen_adt[ai] {
+                        seen_adt[ai] = true;
+                        adt_list.push(ai);
+                        adt_q.push(ai);
+                    }
+                }
+                for &tr in &self.fn_traits[fi] {
+                    let ti = tr.index();
+                    if ti < seen_trait.len() && !seen_trait[ti] {
+                        seen_trait[ti] = true;
+                        trait_q.push(tr);
+                    }
+                }
+                for &c in &self.fn_consts[fi] {
+                    let ci = c.index();
+                    if !seen_const[ci] {
+                        seen_const[ci] = true;
+                        const_list.push(ci);
+                    }
+                }
+            }
+            while let Some(ai) = adt_q.pop() {
+                for &f2 in &self.adt_fns[ai] {
+                    let j = f2.index();
+                    if !seen_fn[j] {
+                        seen_fn[j] = true;
+                        fn_list.push(j);
+                        fn_q.push(j);
+                    }
+                }
+                for &a2 in &self.adt_adts[ai] {
+                    let j = a2.index();
+                    if !seen_adt[j] {
+                        seen_adt[j] = true;
+                        adt_list.push(j);
+                        adt_q.push(j);
+                    }
+                }
+                for &tr in &self.adt_traits[ai] {
+                    let ti = tr.index();
+                    if ti < seen_trait.len() && !seen_trait[ti] {
+                        seen_trait[ti] = true;
+                        trait_q.push(tr);
+                    }
+                }
+                for &imp in &self.adt_impls[ai] {
+                    let ii = imp.index();
+                    if !seen_impl[ii] {
+                        seen_impl[ii] = true;
+                        impl_list.push(ii);
+                    }
+                }
+            }
+            while let Some(tr) = trait_q.pop() {
+                if let Some(tr_impls) = p.impls_of_trait.get(&tr) {
+                    for &imp in tr_impls {
+                        let ii = imp.index();
+                        if !seen_impl[ii] {
+                            seen_impl[ii] = true;
+                            impl_list.push(ii);
+                        }
+                        for &m in &p.impls[ii].methods {
+                            let j = m.index();
+                            if !seen_fn[j] {
+                                seen_fn[j] = true;
+                                fn_list.push(j);
+                                fn_q.push(j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn_list.sort_unstable();
+        adt_list.sort_unstable();
+        impl_list.sort_unstable();
+        const_list.sort_unstable();
+
+        let mut h = Sha256::new();
+        h.update(b"wrelat_idx\x00\x01");
+        h.update(test_env);
+        h.update(fuel.to_le_bytes());
+        feed_str(&mut h, &p.func(test_fn).name);
+        h.update((fn_list.len() as u32).to_le_bytes());
+        for fi in fn_list {
+            h.update(self.fn_hash[fi]);
+        }
+        h.update((adt_list.len() as u32).to_le_bytes());
+        for ai in adt_list {
+            h.update(self.adt_hash[ai]);
+        }
+        h.update((impl_list.len() as u32).to_le_bytes());
+        for ii in impl_list {
+            h.update(self.impl_hash[ii]);
+        }
+        h.update((const_list.len() as u32).to_le_bytes());
+        for ci in const_list {
+            h.update(self.const_hash[ci]);
+        }
+        let mut out = String::with_capacity(KEY_BYTES);
+        for b in h.finalize() {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
     }
 
     /// Computes a transitive semantic digest for one GPU pipeline using pure integer BFS over

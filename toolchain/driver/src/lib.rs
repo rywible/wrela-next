@@ -978,9 +978,11 @@ fn run_tests_in(
             let mut misses = Vec::new();
             let mut miss_keys = std::collections::HashMap::new();
             if let Some(ref tc) = tcache {
+                let idx = test_cache::ProgramDigestIndex::build(&checked, &sources, &data);
+                let env = tc.env_digest(&checked, &sources, &data);
                 for &f in &plain {
                     let tfuel = p.func(f).attrs.fuel.map_or(fuel, |(v, _)| v);
-                    let key = tc.key(&checked, &sources, &data, f, tfuel);
+                    let key = tc.key_indexed(&idx, &env, &checked, f, tfuel);
                     if let Some(traced) = tc.get(&key) {
                         ran.push((f, None, traced));
                     } else {

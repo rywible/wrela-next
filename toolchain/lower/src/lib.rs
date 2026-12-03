@@ -32,8 +32,9 @@ pub use eval::{
     TestModule, Value, Values, is_computed, lower_consts, lower_tests, read_value,
 };
 pub use gpu::{
-    CachedPipeline, PipelineCache, PipelineCacheKeyInput, PipelineKey, PipelineKind, PipelineOut,
-    PreEmittedShader, PreLowerHit, UniformOut,
+    CachedCpuPhase, CachedPipeline, CachedPipelineKeyKind, CachedPipelineSpec, PipelineCache,
+    PipelineCacheKeyInput, PipelineKey, PipelineKind, PipelineOut, PreEmittedShader, PreLowerHit,
+    UniformOut,
 };
 pub use instance::{Callable, InstanceKey};
 pub use lift::{LiftTable, LiftedFile, LiftedLiteral, candidates};
@@ -483,150 +484,244 @@ fn lower_in(
     cx.pipeline_cache = cache.filter(|_| std::env::var_os("WRELA_DUMP_IR").is_none());
     cx.lift = data.lift.as_ref().filter(|t| !t.literals.is_empty());
     let mut cpu = ModuleBuilder::default();
-    cx.make_table(&mut cpu);
-    let role = data.role;
-    let mut has_entry = false;
-    // What else the host runs (`mark_relaxable` keeps it strict).
-    let mut also = Vec::new();
-    for &f in &roots.also {
-        // A job's body is lowered as its `resume` (§16.3).
-        let key = if checked.program.func(f).attrs.job.is_some() {
-            InstanceKey::JobResume { func: f, substs: Vec::new() }
-        } else {
-            InstanceKey::plain(f, Vec::new())
-        };
-        also.push(cx.instance(&mut cpu, key, None));
-    }
-    // The program's state (§15): what `init` returns (a server's `serve_init`), which the
-    // other exports take first. A tool has none: `tool` runs the whole tool (§15.5).
-    let state = state_type(checked, data.role);
-    if let Some((init, s)) = state {
-        let span = checked.program.func(init).sig_span;
-        if let Some(t) = cx.lower_ty(&mut cpu, s, span) {
-            let value = eval::zero(&cpu.m.types, t);
-            cpu.m.state = Some(cpu.m.add_data(ir::Data { name: "state".into(), ty: t, value }));
-        }
-    }
-    // A tool build for tool tests has their entries alone (§13.2).
-    let exports: &[FnId] = if roots.tool_tests.is_empty() { &roots.exports } else { &[] };
-    tool_test_entries(&mut cx, &mut cpu, &roots.tool_tests);
-    for &f in exports {
-        // A `@testing` export is a test build's only (§9).
-        if checked.program.func(f).attrs.testing.is_some() && !data.testing {
-            continue;
-        }
-        // A server build exports `serve_init` and `serve` alone, a tool build `tool`; a client
-        // build every other export (§15.3).
-        let def = checked.program.func(f);
-        let name = &def.name;
-        if export_role(name) != role {
-            continue;
-        }
-        if let Some((only, _)) = def.attrs.role
-            && only != data.role
-        {
-            cx.err(
-                Diagnostic::new(
-                    wrela_diag::codes::E0708,
-                    def.name_span,
-                    format!(
-                        "`{name}` runs only in a {} build, and this is the {} build's code",
-                        only.name(),
-                        data.role.name()
-                    ),
-                )
-                .with_note("each build's exports are entry points for that role (§15.3)")
-                .with_help(format!(
-                    "remove the export from this build, or mark it for the {} build",
-                    data.role.name()
-                )),
-            );
-        }
-        if !checked.program.fn_all_generics(f).is_empty() {
-            // Reported; it has no types to be lowered with.
-            cx.check_export(f, state.map(|s| s.1));
-            continue;
-        }
-        let key = InstanceKey::plain(f, Vec::new());
-        let id = cx.instance(&mut cpu, key, None);
-        has_entry |= name == entry_export(role);
-        if cx.check_export(f, state.map(|s| s.1)) {
-            let id = enum_wrapper(&cx, &mut cpu, f, id);
-            let id = match (cpu.m.state, state) {
-                (Some(d), Some((init, _))) if f == init => state_wrapper(&mut cpu, id, d, true),
-                (Some(d), Some((_, s))) if def.params.first().is_some_and(|p| p.ty == s) => {
-                    state_wrapper(&mut cpu, id, d, false)
-                }
-                _ => id,
-            };
-            cpu.m.exports.push((name.clone(), id));
-        }
-    }
-    for (i, &f) in roots.tests.iter().enumerate() {
-        let id = cx.instance(&mut cpu, InstanceKey::plain(f, Vec::new()), None);
-        let id = match (cpu.m.state, checked.program.func(f).params.is_empty()) {
-            (Some(d), false) => state_wrapper(&mut cpu, id, d, false),
-            _ => id,
-        };
-        cpu.m.exports.push((format!("test.{i}"), id));
-    }
-    if !has_entry && role == wrela_sema::defs::Role::Client {
-        cx.no_frame();
-    }
     let time_lower = std::env::var("WRELA_TIME").as_deref() == Ok("pipelines");
     let t_lower_start = std::time::Instant::now();
-    cx.drain(&mut cpu);
-    rewrite_cpu_math(&mut cx, &mut cpu);
-    cx.drain(&mut cpu);
-    check_deterministic(&mut cx, &cpu);
-    if data.relaxed_simd {
-        mark_relaxable(&cx, &mut cpu, role, also);
-    }
-    thread_entries(&mut cx, &mut cpu);
-    mark_counted(&mut cx, &mut cpu);
-    if data.debug {
-        // Checked where floats are computed, by the back end.
-        nan_messages(&mut cx, &mut cpu);
-    }
-    cpu.m.command_message = Some(cx.text_data(&mut cpu, COMMAND_MESSAGE));
-    let t_cpu_drain = t_lower_start.elapsed();
-    let t_inline_start = std::time::Instant::now();
-    let mut cpu_verified_from_cache = false;
-    // Inlining finds no mistakes in the program, only makes its code faster, so a check (no
-    // code emitted) skips it.
-    if emit && !wrela_diag::has_errors(&cx.diags) {
-        let res = match cache {
-            Some(c) => c.inline_cpu(&mut cpu.m),
-            None => ir::opt::inline_cpu(&mut cpu.m).map(|()| false),
-        };
-        match res {
-            Ok(from_cache) => cpu_verified_from_cache = from_cache,
-            Err(e) => cx.err(Diagnostic::internal(format!("inlining the CPU module: {e}"))),
-        }
-    }
-    let t_inline = t_inline_start.elapsed();
-    // For the compiler's own debugging: `WRELA_DUMP_IR=cpu` prints the CPU module (`gpu`, each
-    // pipeline's: `gpu::verify`); set to anything else, it's printed when it's malformed.
-    let dump = std::env::var("WRELA_DUMP_IR").ok();
-    if dump.as_deref() == Some("cpu") {
-        eprintln!("{}", ir::print::print(&cpu.m));
-    }
-    let t_verify_start = std::time::Instant::now();
-    if !cpu_verified_from_cache
-        && !wrela_diag::has_errors(&cx.diags)
-        && let Err(e) = ir::verify(&cpu.m)
+    let cpu_phase_key = (emit && !data.debug && data.lift.is_none())
+        .then(|| cx.pipeline_cache.and_then(|c| c.cpu_phase_key(checked, roots, data)))
+        .flatten();
+    let t_cpu_drain;
+    let mut t_inline = std::time::Duration::ZERO;
+    let mut t_verify_cpu = std::time::Duration::ZERO;
+    if let (Some(c), Some(ref key)) = (cx.pipeline_cache, cpu_phase_key)
+        && let Some(phase) = c.get_cpu_phase(key)
     {
-        if dump.is_some_and(|d| d != "cpu") {
+        cpu.m = phase.cpu;
+        cx.diags.extend(phase.diags);
+        for spec in phase.pipelines {
+            let mut tys = spec.substs.restore(&checked.program.types);
+            let pkey = match spec.kind {
+                CachedPipelineKeyKind::Compute { kernel, over, origin, consts } => {
+                    PipelineKey::Compute { kernel, substs: tys, over, origin, consts }
+                }
+                CachedPipelineKeyKind::Render { vertex, fragment, state, consts } => {
+                    let frag_substs = tys.split_off(spec.split_at);
+                    PipelineKey::Render {
+                        vertex: (vertex, tys),
+                        fragment: (fragment, frag_substs),
+                        state,
+                        consts,
+                    }
+                }
+            };
+            let iface = std::sync::Arc::new(gpu::interface(&mut cx, &pkey));
+            cx.pipelines.push((pkey, iface));
+            cx.pipeline_sites.push(spec.sites);
+            cx.pipeline_targets.push(spec.targets);
+        }
+        t_cpu_drain = t_lower_start.elapsed();
+    } else {
+        cx.make_table(&mut cpu);
+        let role = data.role;
+        let mut has_entry = false;
+        // What else the host runs (`mark_relaxable` keeps it strict).
+        let mut also = Vec::new();
+        for &f in &roots.also {
+            // A job's body is lowered as its `resume` (§16.3).
+            let key = if checked.program.func(f).attrs.job.is_some() {
+                InstanceKey::JobResume { func: f, substs: Vec::new() }
+            } else {
+                InstanceKey::plain(f, Vec::new())
+            };
+            also.push(cx.instance(&mut cpu, key, None));
+        }
+        // The program's state (§15): what `init` returns (a server's `serve_init`), which the
+        // other exports take first. A tool has none: `tool` runs the whole tool (§15.5).
+        let state = state_type(checked, data.role);
+        if let Some((init, s)) = state {
+            let span = checked.program.func(init).sig_span;
+            if let Some(t) = cx.lower_ty(&mut cpu, s, span) {
+                let value = eval::zero(&cpu.m.types, t);
+                cpu.m.state = Some(cpu.m.add_data(ir::Data { name: "state".into(), ty: t, value }));
+            }
+        }
+        // A tool build for tool tests has their entries alone (§13.2).
+        let exports: &[FnId] = if roots.tool_tests.is_empty() { &roots.exports } else { &[] };
+        tool_test_entries(&mut cx, &mut cpu, &roots.tool_tests);
+        for &f in exports {
+            // A `@testing` export is a test build's only (§9).
+            if checked.program.func(f).attrs.testing.is_some() && !data.testing {
+                continue;
+            }
+            // A server build exports `serve_init` and `serve` alone, a tool build `tool`; a client
+            // build every other export (§15.3).
+            let def = checked.program.func(f);
+            let name = &def.name;
+            if export_role(name) != role {
+                continue;
+            }
+            if let Some((only, _)) = def.attrs.role
+                && only != data.role
+            {
+                cx.err(
+                    Diagnostic::new(
+                        wrela_diag::codes::E0708,
+                        def.name_span,
+                        format!(
+                            "`{name}` runs only in a {} build, and this is the {} build's code",
+                            only.name(),
+                            data.role.name()
+                        ),
+                    )
+                    .with_note("each build's exports are entry points for that role (§15.3)")
+                    .with_help(format!(
+                        "remove the export from this build, or mark it for the {} build",
+                        data.role.name()
+                    )),
+                );
+            }
+            if !checked.program.fn_all_generics(f).is_empty() {
+                // Reported; it has no types to be lowered with.
+                cx.check_export(f, state.map(|s| s.1));
+                continue;
+            }
+            let key = InstanceKey::plain(f, Vec::new());
+            let id = cx.instance(&mut cpu, key, None);
+            has_entry |= name == entry_export(role);
+            if cx.check_export(f, state.map(|s| s.1)) {
+                let id = enum_wrapper(&cx, &mut cpu, f, id);
+                let id = match (cpu.m.state, state) {
+                    (Some(d), Some((init, _))) if f == init => state_wrapper(&mut cpu, id, d, true),
+                    (Some(d), Some((_, s))) if def.params.first().is_some_and(|p| p.ty == s) => {
+                        state_wrapper(&mut cpu, id, d, false)
+                    }
+                    _ => id,
+                };
+                cpu.m.exports.push((name.clone(), id));
+            }
+        }
+        for (i, &f) in roots.tests.iter().enumerate() {
+            let id = cx.instance(&mut cpu, InstanceKey::plain(f, Vec::new()), None);
+            let id = match (cpu.m.state, checked.program.func(f).params.is_empty()) {
+                (Some(d), false) => state_wrapper(&mut cpu, id, d, false),
+                _ => id,
+            };
+            cpu.m.exports.push((format!("test.{i}"), id));
+        }
+        if !has_entry && role == wrela_sema::defs::Role::Client {
+            cx.no_frame();
+        }
+        cx.drain(&mut cpu);
+        rewrite_cpu_math(&mut cx, &mut cpu);
+        cx.drain(&mut cpu);
+        check_deterministic(&mut cx, &cpu);
+        if data.relaxed_simd {
+            mark_relaxable(&cx, &mut cpu, role, also);
+        }
+        thread_entries(&mut cx, &mut cpu);
+        mark_counted(&mut cx, &mut cpu);
+        if data.debug {
+            // Checked where floats are computed, by the back end.
+            nan_messages(&mut cx, &mut cpu);
+        }
+        cpu.m.command_message = Some(cx.text_data(&mut cpu, COMMAND_MESSAGE));
+        t_cpu_drain = t_lower_start.elapsed();
+        let t_inline_start = std::time::Instant::now();
+        let mut cpu_verified_from_cache = false;
+        // Inlining finds no mistakes in the program, only makes its code faster, so a check (no
+        // code emitted) skips it.
+        if emit && !wrela_diag::has_errors(&cx.diags) {
+            let res = match cache {
+                Some(c) => c.inline_cpu(&mut cpu.m),
+                None => ir::opt::inline_cpu(&mut cpu.m).map(|()| false),
+            };
+            match res {
+                Ok(from_cache) => cpu_verified_from_cache = from_cache,
+                Err(e) => cx.err(Diagnostic::internal(format!("inlining the CPU module: {e}"))),
+            }
+        }
+        t_inline = t_inline_start.elapsed();
+        // For the compiler's own debugging: `WRELA_DUMP_IR=cpu` prints the CPU module (`gpu`, each
+        // pipeline's: `gpu::verify`); set to anything else, it's printed when it's malformed.
+        let dump = std::env::var("WRELA_DUMP_IR").ok();
+        if dump.as_deref() == Some("cpu") {
             eprintln!("{}", ir::print::print(&cpu.m));
         }
-        cx.err(Diagnostic::internal(format!("the CPU module's IR is malformed: {e}")));
+        let t_verify_start = std::time::Instant::now();
+        if !cpu_verified_from_cache
+            && !wrela_diag::has_errors(&cx.diags)
+            && let Err(e) = ir::verify(&cpu.m)
+        {
+            if dump.is_some_and(|d| d != "cpu") {
+                eprintln!("{}", ir::print::print(&cpu.m));
+            }
+            cx.err(Diagnostic::internal(format!("the CPU module's IR is malformed: {e}")));
+        }
+        // A pipeline no command left in the CPU code records isn't built: behind a constant branch
+        // (`if test_build()`), it's out of the build with the code that recorded it.
+        if emit && !wrela_diag::has_errors(&cx.diags) {
+            recorded_pipelines_only(&mut cx, &mut cpu.m);
+        }
+        t_verify_cpu = t_verify_start.elapsed();
+        if let (Some(c), Some(key)) = (cx.pipeline_cache, cpu_phase_key)
+            && !wrela_diag::has_errors(&cx.diags)
+        {
+            let mut specs = Vec::with_capacity(cx.pipelines.len());
+            let mut all_ok = true;
+            for (idx, (pkey, _)) in cx.pipelines.iter().enumerate() {
+                let (kind, raw_tys, split_at) = match pkey {
+                    PipelineKey::Compute { kernel, substs, over, origin, consts } => (
+                        CachedPipelineKeyKind::Compute {
+                            kernel: *kernel,
+                            over: *over,
+                            origin: *origin,
+                            consts: consts.clone(),
+                        },
+                        substs.clone(),
+                        0,
+                    ),
+                    PipelineKey::Render { vertex, fragment, state, consts } => {
+                        let mut all_tys = vertex.1.clone();
+                        let split_at = all_tys.len();
+                        all_tys.extend_from_slice(&fragment.1);
+                        (
+                            CachedPipelineKeyKind::Render {
+                                vertex: vertex.0,
+                                fragment: fragment.0,
+                                state: *state,
+                                consts: consts.clone(),
+                            },
+                            all_tys,
+                            split_at,
+                        )
+                    }
+                };
+                if let Some(substs) =
+                    wrela_sema::OwnedTyTable::capture(&checked.program.types, &raw_tys)
+                {
+                    specs.push(CachedPipelineSpec {
+                        kind,
+                        substs,
+                        split_at,
+                        sites: cx.pipeline_sites[idx].clone(),
+                        targets: cx.pipeline_targets[idx].clone(),
+                    });
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                c.put_cpu_phase(
+                    key,
+                    CachedCpuPhase {
+                        cpu: cpu.m.clone(),
+                        diags: cx.diags.clone(),
+                        pipelines: specs,
+                    },
+                );
+            }
+        }
     }
-    // A pipeline no command left in the CPU code records isn't built: behind a constant branch
-    // (`if test_build()`), it's out of the build with the code that recorded it.
-    if emit && !wrela_diag::has_errors(&cx.diags) {
-        recorded_pipelines_only(&mut cx, &mut cpu.m);
-    }
-    let t_verify_cpu = t_verify_start.elapsed();
     // Pipelines: those CPU code records and their stand-ins, then the standalone GPU checks.
     let t_pipes_start = std::time::Instant::now();
     let standins = gpu::add_standins(&mut cx);

@@ -59,7 +59,10 @@ Run all sessions natively on the Linux build server (`pop-os`, linked in T3 Code
 | `tools/w check` | **The single commit check.** Runs `layers`, incremental build with NaN/bounds/`kept`/cost-budget proofs, dirty shader validation, cached Wrela unit tests, 1 settled GPU canary frame (`SCENE 21`), and 9-GPU `wrela-sim` FPS prediction. |
 | `tools/w shot [SCENE] [VIEW] -o out.png` | Renders a settled still PNG via the warm GPU server. |
 | `tools/w clip [SCENE] [VIEW] -o out.mp4` | Streams a motion MP4 straight into `ffmpeg` (default 16 frames @ 16 fps, `640x360`). |
-| `tools/w perf [SCENE] [VIEW]` | Prints per-pass GPU timings and 9-GPU `wrela-sim` FPS predictions (`--serial` for isolated pass times, `--baseline` for diffs). |
+| `tools/w diff [SCENE] [VIEW] [-o diff.png]` | Sub-second before/after visual diff against auto-saved `HEAD` ref (or `--ref`): PSNR, MAE, % changed, bbox, and 3-panel amplified heatmap PNG. |
+| `tools/w sheet [SCENE] [--views 0,1,2,3 \| --frames 4]` | One-shot labeled multi-view or multi-time contact sheet PNG via the warm GPU server. |
+| `tools/w probe [SCENE] [VIEW] [--at X,Y] [--box X,Y,W,H]` | Numeric frame/pixel/crop diagnostics (luma percentiles, black/clipped %, quadrant brightness, edge RMS, 5×5 std). |
+| `tools/w perf [SCENE] [VIEW] [--diff] [--serial]` | Prints per-pass GPU timings and 9-GPU `wrela-sim` FPS predictions (`--diff` compares against auto-saved `HEAD` baseline). |
 | `tools/w test [pkg ...]` | Runs `layers` and cached CPU Wrela tests with zero GPU use. |
 | `tools/w status` / `tools/w prune` / `tools/w stop` | Inspects daemon/GPU/disk health, prunes old caches manually (also runs automatically every 30 min & on soak), or stops warm servers. |
 

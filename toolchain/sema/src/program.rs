@@ -218,6 +218,7 @@ impl Program {
 
     /// Notes that code names constant `c` (W0008).
     pub(crate) fn note_const_use(&self, c: ConstId) {
+        crate::fn_cache::record_const_use(c);
         if !self.used_consts.read().unwrap_or_else(|p| p.into_inner()).contains(&c) {
             self.used_consts.write().unwrap_or_else(|p| p.into_inner()).insert(c);
         }

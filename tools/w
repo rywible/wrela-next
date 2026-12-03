@@ -6,7 +6,10 @@ One simple CLI for every daily agent task (no fast/full split):
     tools/w check  [--scene N] [--view V] [--size WxH] [-o out.png] [--json]
     tools/w shot   [SCENE] [VIEW] [-o out.png] [--size WxH] [--set K=V ...]
     tools/w clip   [SCENE] [VIEW] [-o out.mp4] [--frames N] [--fps F] [--size WxH] [--set K=V ...]
-    tools/w perf   [SCENE] [VIEW] [--size WxH] [--serial] [--baseline FILE] [--json]
+    tools/w diff   [SCENE] [VIEW] [--ref FILE] [--save-ref] [-o diff.png] [--size WxH] [--json]
+    tools/w sheet  [SCENE] [--views 0,1,2,3 | --frames 4 --step 8] [-o sheet.png] [--size WxH]
+    tools/w probe  [SCENE] [VIEW] [--at X,Y] [--box X,Y,W,H] [--size WxH] [--json]
+    tools/w perf   [SCENE] [VIEW] [--diff] [--save-baseline] [--size WxH] [--serial] [--json]
     tools/w test   [pkg ...] [--filter STR] [--no-cache]
     tools/w prune  [--dry-run] [--aggressive]
     tools/w status
@@ -696,6 +699,8 @@ def cmd_check(args):
             lf.seek(log_offset)
             log_chunk = lf.read().decode("utf-8", errors="replace")
     sim_data = run_sim_from_log(build_dir, log_chunk, tallies=gresp.get("tallies"))
+    if sim_data and not extra_sets:
+        maybe_save_head_perf_baseline(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
     t_total_ms = (time.monotonic() - t_total) * 1000.0
     total_passed = sum(r.get("passed", 0) for _, r in test_res)
     soak_alert = read_soak_alert()
@@ -780,6 +785,8 @@ def cmd_shot(args):
     if not gresp.get("ok"):
         print(f"FAIL shot: {gresp.get('error')}", file=sys.stderr)
         return 1
+    if not extra_sets and args.frames == 1 and not args.reset:
+        maybe_save_head_ref_png(args.scene, args.view, w, h, out_png)
 
     t_total_ms = (time.monotonic() - t_total) * 1000.0
     print(
@@ -883,6 +890,15 @@ def cmd_perf(args):
     sim_data = run_sim_from_log(
         build_dir, log_chunk, baseline=args.baseline, tallies=gresp.get("tallies")
     )
+    saved_bl = None
+    if args.save_baseline and sim_data:
+        saved_bl = save_perf_baseline_file(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
+    elif sim_data and not extra_sets:
+        maybe_save_head_perf_baseline(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
+
+    head_bl = None
+    if args.diff and not args.baseline:
+        head_bl = load_perf_baseline_file(args.scene, args.view, w, h)
     t_total_ms = (time.monotonic() - t_total) * 1000.0
 
     if args.json:
@@ -895,6 +911,8 @@ def cmd_perf(args):
                     "gpu_run_ms": round(gresp.get("run_ms", 0.0), 2),
                     "timings": gresp.get("timings"),
                     "sim": sim_data,
+                    "baseline_diff": compute_perf_diff(sim_data, gresp.get("timings"), head_bl) if head_bl else None,
+                    "saved_baseline": saved_bl,
                 },
                 indent=2,
             )
@@ -905,17 +923,29 @@ def cmd_perf(args):
         f"perf scene={args.scene} view={args.view} {w}x{h} ({t_total_ms:.0f} ms | "
         f"build={t_build:.0f}ms swap={gresp.get('swap_ms', 0):.0f}ms run={gresp.get('run_ms', 0):.1f}ms)"
     )
+    if saved_bl:
+        print(f"  saved baseline: {saved_bl}")
     if gresp.get("timings") and isinstance(gresp["timings"], dict):
         passes = gresp["timings"].get("passes") or []
         by_lbl = {}
         for p in passes:
             by_lbl[p["label"]] = by_lbl.get(p["label"], 0.0) + p["us"] / 1000.0
+        bl_passes = (head_bl or {}).get("passes") or {}
         top = sorted(by_lbl.items(), key=lambda x: x[1], reverse=True)[:6]
         if top:
-            print("  top passes: " + ", ".join(f"{k}={v:.2f}ms" for k, v in top))
+            parts = []
+            for k, v in top:
+                if k in bl_passes:
+                    dv = v - bl_passes[k]
+                    parts.append(f"{k}={v:.2f}ms({dv:+.2f})")
+                else:
+                    parts.append(f"{k}={v:.2f}ms")
+            print("  top passes: " + ", ".join(parts))
     preds = sim_rows(sim_data)
+    bl_sim = {r.get("machine", ""): r for r in sim_rows((head_bl or {}).get("sim"))}
     if preds:
-        print(f"  {'machine':<20} {'overlap':>8} {'serial':>8} {'fps':>6}  bottleneck")
+        hdr_bl = f"  [vs HEAD {(head_bl or {}).get('commit', '?')[:7]}]" if head_bl else ""
+        print(f"  {'machine':<20} {'overlap':>8} {'serial':>8} {'fps':>6}  bottleneck{hdr_bl}")
         for p in preds:
             ov = p.get("overlap_ms") or p.get("predicted_ms") or p.get("total_ms") or 0.0
             sr = p.get("serial_ms") or p.get("predicted_ms") or p.get("total_ms") or 0.0
@@ -924,7 +954,532 @@ def cmd_perf(args):
             delta = ""
             if "delta_ms" in p and p["delta_ms"] is not None:
                 delta = f" ({p['delta_ms']:+.2f}ms)"
+            elif p.get("machine") in bl_sim:
+                bp = bl_sim[p["machine"]]
+                bov = bp.get("overlap_ms") or bp.get("predicted_ms") or bp.get("total_ms") or 0.0
+                if bov > 0:
+                    dfps = fps - (1000.0 / bov)
+                    delta = f" ({ov - bov:+.2f}ms, {dfps:+.0f}fps)"
             print(f"  {p.get('machine', '?'):<20} {ov:7.2f}ms {sr:7.2f}ms {fps:5.0f}  {bn}{delta}")
+    elif args.diff and not head_bl:
+        print("  note: no HEAD baseline saved yet (run `tools/w perf --save-baseline` on a clean commit)")
+    return 0
+
+
+REFS_DIR = os.path.join(WRELA_HOME, "refs")
+PERF_BASELINES_DIR = os.path.join(WRELA_HOME, "perf-baselines")
+
+
+def git_head_and_clean():
+    """Returns `(head_short12, is_clean_game_lib)` in ~5 ms."""
+    try:
+        r1 = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        head = r1.stdout.strip() if r1.returncode == 0 else "unknown"
+        r2 = subprocess.run(
+            ["git", "status", "--porcelain", "--", "game", "lib"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        clean = r2.returncode == 0 and not r2.stdout.strip()
+        return head, clean
+    except Exception:
+        return "unknown", False
+
+
+def _ref_png_path(head, scene, view, w, h):
+    return os.path.join(REFS_DIR, f"{head}_s{scene}_v{view}_{w}x{h}.png")
+
+
+def _perf_baseline_path(head, scene, view, w, h):
+    return os.path.join(PERF_BASELINES_DIR, f"{head}_s{scene}_v{view}_{w}x{h}.json")
+
+
+def maybe_save_head_ref_png(scene, view, w, h, src_png):
+    head, clean = git_head_and_clean()
+    if not clean or head == "unknown" or not os.path.isfile(src_png):
+        return
+    dst = _ref_png_path(head, scene, view, w, h)
+    if os.path.isfile(dst):
+        return
+    try:
+        os.makedirs(REFS_DIR, exist_ok=True)
+        tmp = dst + f".{os.getpid()}.tmp"
+        shutil.copy2(src_png, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        pass
+
+
+def _summarize_passes(timings):
+    if not timings or not isinstance(timings, dict):
+        return {}
+    by_lbl = {}
+    for p in timings.get("passes") or []:
+        lbl = p.get("label", "?")
+        by_lbl[lbl] = round(by_lbl.get(lbl, 0.0) + p.get("us", 0.0) / 1000.0, 4)
+    return by_lbl
+
+
+def save_perf_baseline_file(scene, view, w, h, sim_data, timings):
+    head, _ = git_head_and_clean()
+    os.makedirs(PERF_BASELINES_DIR, exist_ok=True)
+    dst = _perf_baseline_path(head, scene, view, w, h)
+    payload = {
+        "commit": head,
+        "scene": scene,
+        "view": view,
+        "size": [w, h],
+        "saved_at": time.time(),
+        "sim": sim_data,
+        "passes": _summarize_passes(timings),
+    }
+    tmp = dst + f".{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp, dst)
+    return dst
+
+
+def maybe_save_head_perf_baseline(scene, view, w, h, sim_data, timings):
+    head, clean = git_head_and_clean()
+    if not clean or head == "unknown":
+        return
+    dst = _perf_baseline_path(head, scene, view, w, h)
+    if os.path.isfile(dst) and not timings:
+        return
+    try:
+        save_perf_baseline_file(scene, view, w, h, sim_data, timings)
+    except OSError:
+        pass
+
+
+def load_perf_baseline_file(scene, view, w, h):
+    head, _ = git_head_and_clean()
+    exact = _perf_baseline_path(head, scene, view, w, h)
+    if os.path.isfile(exact):
+        try:
+            return json.load(open(exact))
+        except Exception:
+            pass
+    # Fall back to the most recent saved baseline for the same scene/view/size.
+    pattern = os.path.join(PERF_BASELINES_DIR, f"*_s{scene}_v{view}_{w}x{h}.json")
+    matches = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    for p in matches:
+        try:
+            return json.load(open(p))
+        except Exception:
+            continue
+    return None
+
+
+def compute_perf_diff(sim_data, timings, baseline):
+    if not baseline:
+        return None
+    bl_sim = {r.get("machine", ""): r for r in sim_rows(baseline.get("sim"))}
+    machines = {}
+    for p in sim_rows(sim_data):
+        m = p.get("machine", "")
+        ov = p.get("overlap_ms") or p.get("predicted_ms") or p.get("total_ms") or 0.0
+        if m in bl_sim:
+            bp = bl_sim[m]
+            bov = bp.get("overlap_ms") or bp.get("predicted_ms") or bp.get("total_ms") or 0.0
+            machines[m] = {
+                "before_ms": round(bov, 3),
+                "after_ms": round(ov, 3),
+                "delta_ms": round(ov - bov, 3),
+                "delta_fps": round((1000.0 / ov - 1000.0 / bov) if ov > 0 and bov > 0 else 0.0, 1),
+            }
+    cur_p = _summarize_passes(timings)
+    bl_p = baseline.get("passes") or {}
+    pass_deltas = {
+        k: round(cur_p[k] - bl_p[k], 3)
+        for k in cur_p
+        if k in bl_p
+    }
+    return {"baseline_commit": baseline.get("commit"), "machines": machines, "passes": pass_deltas}
+
+
+def _render_still(scene, view, w, h, out_png, extra_sets=None, frames=1, reset=False):
+    extra_sets = extra_sets or []
+    target = target_name()
+    use_tally = scene == 21 and view == 0 and not extra_sets
+    scene_key, build_dir = build_key_and_dir(scene, view, target, use_tally, extra_sets)
+    t_b0 = time.monotonic()
+    bresp = run_build("game/scenes", build_dir, target, scene, view, tally=use_tally, extra_sets=extra_sets)
+    t_build = (time.monotonic() - t_b0) * 1000.0
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return None, t_build
+    ensure_gpu_host()
+    rpc_req = {
+        "build_dir": os.path.abspath(build_dir),
+        "scene_key": scene_key,
+        "frames": max(1, frames),
+        "size": [w, h],
+        "fps": 60.0,
+        "settle_if_cold": True,
+        "settle_max": 120,
+        "reset": reset,
+        "png_out": os.path.abspath(out_png),
+        "png_base64": False,
+    }
+    try:
+        gresp = http_json(f"{SERVE_URL}/rpc", rpc_req)
+    except urllib.error.HTTPError as e:
+        print(f"FAIL render: {e.read().decode('utf-8', errors='replace')}", file=sys.stderr)
+        return None, t_build
+    if not gresp.get("ok"):
+        print(f"FAIL render: {gresp.get('error')}", file=sys.stderr)
+        return None, t_build
+    return gresp, t_build
+
+
+def _frame_stats(arr_f32):
+    """Computes numeric image health metrics on an HxWx3 float32 RGB array in [0, 255]."""
+    import numpy as np
+
+    luma = 0.2126 * arr_f32[:, :, 0] + 0.7152 * arr_f32[:, :, 1] + 0.0722 * arr_f32[:, :, 2]
+    pcts = np.percentile(luma, [1, 5, 50, 95, 99])
+    mx = np.max(arr_f32, axis=2)
+    mn = np.min(arr_f32, axis=2)
+    # High-frequency energy (discrete 4-neighbor Laplacian RMS on luma)
+    lap = (
+        -4.0 * luma[1:-1, 1:-1]
+        + luma[:-2, 1:-1]
+        + luma[2:, 1:-1]
+        + luma[1:-1, :-2]
+        + luma[1:-1, 2:]
+    )
+    h, w = luma.shape
+    hh, hw = h // 2, w // 2
+    return {
+        "mean_rgb": [round(float(arr_f32[:, :, c].mean()), 2) for c in range(3)],
+        "mean_luma": round(float(luma.mean()), 2),
+        "luma_pct": {
+            "p01": round(float(pcts[0]), 2),
+            "p05": round(float(pcts[1]), 2),
+            "p50": round(float(pcts[2]), 2),
+            "p95": round(float(pcts[3]), 2),
+            "p99": round(float(pcts[4]), 2),
+        },
+        "black_pct": round(float((mx <= 1.0).mean() * 100.0), 2),
+        "clipped_pct": round(float((mn >= 254.0).mean() * 100.0), 2),
+        "edge_rms": round(float(np.sqrt(np.mean(lap * lap))), 2),
+        "quadrant_luma": {
+            "tl": round(float(luma[:hh, :hw].mean()), 1),
+            "tr": round(float(luma[:hh, hw:].mean()), 1),
+            "bl": round(float(luma[hh:, :hw].mean()), 1),
+            "br": round(float(luma[hh:, hw:].mean()), 1),
+        },
+    }
+
+
+def _draw_banner(img, label):
+    from PIL import ImageDraw
+
+    d = ImageDraw.Draw(img)
+    bw = min(img.width, max(120, len(label) * 7 + 14))
+    d.rectangle([0, 0, bw, 18], fill=(12, 14, 18))
+    d.text((6, 4), label, fill=(235, 240, 245))
+
+
+def cmd_diff(args):
+    """Sub-second before/after visual diff + numeric metrics + 3-panel heatmap PNG."""
+    import math
+    import numpy as np
+    from PIL import Image
+
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    cur_png = os.path.join(WRELA_HOME, f"diff_cur_s{args.scene}_v{args.view}_{os.getpid()}.png")
+    gresp, t_build = _render_still(args.scene, args.view, w, h, cur_png, extra_sets=extra_sets)
+    if gresp is None:
+        return 1
+
+    head, _ = git_head_and_clean()
+    ref_path = os.path.abspath(args.ref) if args.ref else _ref_png_path(head, args.scene, args.view, w, h)
+    if args.save_ref or (not args.ref and not os.path.isfile(ref_path)):
+        os.makedirs(os.path.dirname(ref_path), exist_ok=True)
+        shutil.copy2(cur_png, ref_path)
+        try:
+            os.remove(cur_png)
+        except OSError:
+            pass
+        dt = (time.monotonic() - t_total) * 1000.0
+        if args.json:
+            print(json.dumps({"ok": True, "saved_ref": ref_path, "total_ms": round(dt, 1)}, indent=2))
+        else:
+            print(f"diff: saved reference {ref_path} ({dt:.0f} ms) — edit code and re-run `tools/w diff`")
+        return 0
+
+    if not os.path.isfile(ref_path):
+        print(f"FAIL diff: reference not found: {ref_path}", file=sys.stderr)
+        return 1
+
+    im_ref = Image.open(ref_path).convert("RGB")
+    im_cur = Image.open(cur_png).convert("RGB")
+    if im_ref.size != im_cur.size:
+        im_ref = im_ref.resize(im_cur.size, Image.Resampling.BILINEAR)
+    a_ref = np.asarray(im_ref, dtype=np.float32)
+    a_cur = np.asarray(im_cur, dtype=np.float32)
+    adiff = np.abs(a_cur - a_ref)
+    mae = float(adiff.mean())
+    mse = float(np.mean(adiff * adiff))
+    rmse = math.sqrt(mse)
+    psnr = float("inf") if mse == 0.0 else 20.0 * math.log10(255.0 / rmse)
+    max_diff = float(adiff.max())
+    px_max = adiff.max(axis=2)
+    changed_mask = px_max > 2.0
+    changed_pct = float(changed_mask.mean() * 100.0)
+    bbox = None
+    if changed_mask.any():
+        ys, xs = np.where(changed_mask)
+        bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+
+    # Build 3-panel visual diff: [REF | CURRENT | gain x AMPLIFIED HEATMAP]
+    out_png = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"diff_s{args.scene}_v{args.view}.png"))
+    amp = np.clip(px_max * float(args.gain), 0.0, 255.0)
+    heat = np.zeros_like(a_cur, dtype=np.uint8)
+    heat[:, :, 0] = np.clip(amp * 1.35, 0, 255).astype(np.uint8)
+    heat[:, :, 1] = np.clip((amp - 85.0) * 1.5, 0, 255).astype(np.uint8)
+    heat[:, :, 2] = np.clip((amp - 170.0) * 3.0, 0, 255).astype(np.uint8)
+    im_heat = Image.fromarray(heat, mode="RGB")
+
+    p_ref = im_ref.copy()
+    p_cur = im_cur.copy()
+    _draw_banner(p_ref, f"REF ({os.path.basename(ref_path)[:22]})")
+    _draw_banner(p_cur, f"CURRENT s{args.scene} v{args.view}")
+    _draw_banner(im_heat, f"DIFF x{args.gain:g} (MAE {mae:.2f}, {changed_pct:.1f}%)")
+
+    gap = 4
+    canvas = Image.new("RGB", (im_cur.width * 3 + gap * 2, im_cur.height), (20, 22, 26))
+    canvas.paste(p_ref, (0, 0))
+    canvas.paste(p_cur, (im_cur.width + gap, 0))
+    canvas.paste(im_heat, (im_cur.width * 2 + gap * 2, 0))
+    canvas.save(out_png)
+    try:
+        os.remove(cur_png)
+    except OSError:
+        pass
+
+    stats = _frame_stats(a_cur)
+    dt = (time.monotonic() - t_total) * 1000.0
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "total_ms": round(dt, 1),
+                    "build_ms": round(t_build, 1),
+                    "ref": ref_path,
+                    "diff_png": out_png,
+                    "mae": round(mae, 3),
+                    "rmse": round(rmse, 3),
+                    "psnr_db": None if math.isinf(psnr) else round(psnr, 2),
+                    "max_diff": round(max_diff, 1),
+                    "changed_pct": round(changed_pct, 2),
+                    "changed_bbox": bbox,
+                    "stats": stats,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    psnr_s = "inf" if math.isinf(psnr) else f"{psnr:.2f}dB"
+    bb_s = f" bbox={bbox}" if bbox else ""
+    print(
+        f"diff {out_png} ({dt:.0f} ms | MAE={mae:.2f} RMSE={rmse:.2f} PSNR={psnr_s} "
+        f"max={max_diff:.0f} changed={changed_pct:.1f}%{bb_s})"
+    )
+    print(
+        f"  luma: p05={stats['luma_pct']['p05']:.0f} p50={stats['luma_pct']['p50']:.0f} "
+        f"p95={stats['luma_pct']['p95']:.0f} black={stats['black_pct']:.1f}% clip={stats['clipped_pct']:.1f}%"
+    )
+    return 0
+
+
+def cmd_sheet(args):
+    """One-shot multi-view or multi-time contact sheet PNG via the warm GPU server."""
+    import math
+    from PIL import Image
+
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    tiles = []
+
+    if args.frames is not None:
+        n_tiles = max(2, args.frames)
+        step = max(1, args.step)
+        out_png = os.path.abspath(
+            args.out or os.path.join(WRELA_HOME, f"sheet_s{args.scene}_v{args.view}_{n_tiles}f.png")
+        )
+        for k in range(n_tiles):
+            tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
+            fr = 1 if k == 0 else step
+            gresp, _ = _render_still(
+                args.scene,
+                args.view,
+                w,
+                h,
+                tmp,
+                extra_sets=extra_sets,
+                frames=fr,
+                reset=(k == 0 and args.reset),
+            )
+            if gresp is None:
+                return 1
+            im = Image.open(tmp).convert("RGB")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            fi = gresp.get("frame_index", k * step)
+            _draw_banner(im, f"s{args.scene} v{args.view} f={fi} (t={fi / 60.0:.2f}s)")
+            tiles.append(im)
+        mode_desc = f"{n_tiles}f step={step}"
+    else:
+        views = [int(v.strip()) for v in args.views.split(",") if v.strip()]
+        out_png = os.path.abspath(
+            args.out or os.path.join(WRELA_HOME, f"sheet_s{args.scene}_views.png")
+        )
+        for k, v in enumerate(views):
+            tmp = os.path.join(WRELA_HOME, f"sheet_tile_{os.getpid()}_{k}.png")
+            gresp, _ = _render_still(args.scene, v, w, h, tmp, extra_sets=extra_sets)
+            if gresp is None:
+                return 1
+            im = Image.open(tmp).convert("RGB")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            _draw_banner(im, f"scene={args.scene} view={v}")
+            tiles.append(im)
+        mode_desc = f"views={','.join(str(v) for v in views)}"
+
+    cols = args.cols or (2 if len(tiles) <= 4 else 3)
+    rows = math.ceil(len(tiles) / cols)
+    gap = 4
+    canvas = Image.new("RGB", (cols * w + (cols - 1) * gap, rows * h + (rows - 1) * gap), (18, 20, 24))
+    for i, im in enumerate(tiles):
+        r, c = divmod(i, cols)
+        canvas.paste(im, (c * (w + gap), r * (h + gap)))
+    canvas.save(out_png)
+    dt = (time.monotonic() - t_total) * 1000.0
+    if args.json:
+        print(json.dumps({"ok": True, "sheet_png": out_png, "tiles": len(tiles), "total_ms": round(dt, 1)}, indent=2))
+    else:
+        print(f"sheet {out_png} ({dt:.0f} ms | scene={args.scene} {mode_desc} {w}x{h} {cols}x{rows})")
+    return 0
+
+
+def cmd_probe(args):
+    """Numeric frame, pixel, and crop diagnostics via the warm GPU server."""
+    import numpy as np
+    from PIL import Image
+
+    t_total = time.monotonic()
+    touch_activity()
+    ensure_binaries()
+    w, h = parse_size(args.size)
+    extra_sets = parse_set_args(args.set)
+    tmp = os.path.join(WRELA_HOME, f"probe_{os.getpid()}.png")
+    gresp, t_build = _render_still(args.scene, args.view, w, h, tmp, extra_sets=extra_sets)
+    if gresp is None:
+        return 1
+    arr = np.asarray(Image.open(tmp).convert("RGB"), dtype=np.float32)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+
+    stats = _frame_stats(arr)
+    pixel_info = None
+    if args.at:
+        px, py = [int(v.strip()) for v in args.at.split(",", 1)]
+        px = max(0, min(w - 1, px))
+        py = max(0, min(h - 1, py))
+        rgb = arr[py, px]
+        luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        patch = arr[max(0, py - 2) : min(h, py + 3), max(0, px - 2) : min(w, px + 3)]
+        pixel_info = {
+            "at": [px, py],
+            "rgb_u8": [int(round(rgb[0])), int(round(rgb[1])), int(round(rgb[2]))],
+            "rgb_01": [round(float(rgb[c] / 255.0), 4) for c in range(3)],
+            "luma": round(float(luma), 2),
+            "patch5x5_mean": [round(float(patch[:, :, c].mean()), 2) for c in range(3)],
+            "patch5x5_std": [round(float(patch[:, :, c].std()), 2) for c in range(3)],
+        }
+    box_info = None
+    if args.box:
+        bx, by, bw, bh = [int(v.strip()) for v in args.box.split(",", 3)]
+        x0, y0 = max(0, bx), max(0, by)
+        x1, y1 = min(w, bx + max(1, bw)), min(h, by + max(1, bh))
+        crop = arr[y0:y1, x0:x1]
+        cl = 0.2126 * crop[:, :, 0] + 0.7152 * crop[:, :, 1] + 0.0722 * crop[:, :, 2]
+        box_info = {
+            "box": [x0, y0, x1 - x0, y1 - y0],
+            "mean_rgb": [round(float(crop[:, :, c].mean()), 2) for c in range(3)],
+            "std_rgb": [round(float(crop[:, :, c].std()), 2) for c in range(3)],
+            "mean_luma": round(float(cl.mean()), 2),
+            "min_luma": round(float(cl.min()), 2),
+            "max_luma": round(float(cl.max()), 2),
+        }
+
+    dt = (time.monotonic() - t_total) * 1000.0
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "total_ms": round(dt, 1),
+                    "build_ms": round(t_build, 1),
+                    "scene": args.scene,
+                    "view": args.view,
+                    "size": [w, h],
+                    "stats": stats,
+                    "pixel": pixel_info,
+                    "box": box_info,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    lp = stats["luma_pct"]
+    ql = stats["quadrant_luma"]
+    print(
+        f"probe scene={args.scene} view={args.view} {w}x{h} ({dt:.0f} ms) | "
+        f"luma p01={lp['p01']:.0f} p05={lp['p05']:.0f} p50={lp['p50']:.0f} p95={lp['p95']:.0f} p99={lp['p99']:.0f}"
+    )
+    print(
+        f"  mean_rgb={stats['mean_rgb']} black={stats['black_pct']:.1f}% clip={stats['clipped_pct']:.1f}% "
+        f"edge_rms={stats['edge_rms']:.1f} quads=[TL:{ql['tl']:.0f} TR:{ql['tr']:.0f} BL:{ql['bl']:.0f} BR:{ql['br']:.0f}]"
+    )
+    if pixel_info:
+        print(
+            f"  pixel ({pixel_info['at'][0]},{pixel_info['at'][1]}): rgb={pixel_info['rgb_u8']} "
+            f"luma={pixel_info['luma']:.1f} 5x5_std={pixel_info['patch5x5_std']}"
+        )
+    if box_info:
+        print(
+            f"  box {box_info['box']}: mean_rgb={box_info['mean_rgb']} std={box_info['std_rgb']} "
+            f"luma={box_info['mean_luma']:.1f} [{box_info['min_luma']:.0f}..{box_info['max_luma']:.0f}]"
+        )
     return 0
 
 
@@ -1110,6 +1665,8 @@ def cmd_prune(args):
     rec("pipelines", _prune_lru_files(os.path.join(WRELA_HOME, "pipelines"), 512 if agg else 1500, 3 if agg else 7, protect, (".wpv", ".wwk"), dry))
     rec("test-cache", _prune_lru_files(os.path.join(WRELA_HOME, "test-cache"), 128 if agg else 256, 3 if agg else 7, protect, (".wtc",), dry))
     rec("consts", _prune_lru_files(os.path.join(WRELA_HOME, "consts"), 128 if agg else 256, 3 if agg else 7, protect, None, dry))
+    rec("refs", _prune_lru_files(REFS_DIR, 64 if agg else 256, 7 if agg else 14, protect, (".png",), dry))
+    rec("perf-baselines", _prune_lru_files(PERF_BASELINES_DIR, 16 if agg else 32, 14 if agg else 30, protect, (".json",), dry))
 
     # 2. Per-worktree build dirs, gate outputs, host storage, old toolchains, legacy colab
     rec("dev-builds", _prune_lru_subdirs(os.path.join(WRELA_HOME, "dev-builds"), 384 if agg else 1024, 4 if agg else 8, protect, dry))
@@ -1270,7 +1827,9 @@ def cmd_status(_args):
     try:
         h = http_json(f"{SERVE_URL}/health", timeout=0.5)
         slots = ", ".join(f"{s['scene_key']}@f{s['frame_index']}" for s in h.get("slots", [])) or "empty"
-        print(f"gpu:    running adapter={h.get('adapter')} slots={len(h.get('slots', []))}/{h.get('max_slots')} [{slots}]")
+        pooled = h.get("pooled_pipelines")
+        pool_s = f" pooled={pooled}p" if pooled is not None else ""
+        print(f"gpu:    running adapter={h.get('adapter')} slots={len(h.get('slots', []))}/{h.get('max_slots')}{pool_s} [{slots}]")
     except Exception:
         print("gpu:    stopped")
     if os.path.isfile(SOAK_STATUS_FILE):
@@ -1335,12 +1894,47 @@ def main():
     p_clip.add_argument("--set", action="append", default=[])
     p_clip.add_argument("--reset", action="store_true")
 
+    p_diff = sub.add_parser("diff", help="Sub-second before/after visual diff + numeric metrics + heatmap PNG")
+    p_diff.add_argument("scene", nargs="?", type=int, default=21)
+    p_diff.add_argument("view", nargs="?", type=int, default=0)
+    p_diff.add_argument("--ref", default=None, help="Explicit reference PNG (defaults to auto-saved HEAD ref)")
+    p_diff.add_argument("--save-ref", action="store_true", help="Save current render as the HEAD reference")
+    p_diff.add_argument("-o", "--out", default=None)
+    p_diff.add_argument("--size", default="640x360")
+    p_diff.add_argument("--gain", type=float, default=8.0, help="Heatmap amplification factor")
+    p_diff.add_argument("--set", action="append", default=[])
+    p_diff.add_argument("--json", action="store_true")
+
+    p_sheet = sub.add_parser("sheet", help="One-shot multi-view or multi-time contact sheet PNG")
+    p_sheet.add_argument("scene", nargs="?", type=int, default=21)
+    p_sheet.add_argument("--views", default="0,1,2,3", help="Comma-separated view indices")
+    p_sheet.add_argument("--view", type=int, default=0, help="View index when using --frames")
+    p_sheet.add_argument("--frames", type=int, default=None, help="Render N time-spaced snapshots instead of views")
+    p_sheet.add_argument("--step", type=int, default=8, help="Frames between snapshots when using --frames")
+    p_sheet.add_argument("--cols", type=int, default=None)
+    p_sheet.add_argument("-o", "--out", default=None)
+    p_sheet.add_argument("--size", default="480x270")
+    p_sheet.add_argument("--set", action="append", default=[])
+    p_sheet.add_argument("--reset", action="store_true")
+    p_sheet.add_argument("--json", action="store_true")
+
+    p_probe = sub.add_parser("probe", help="Numeric frame, pixel, and crop diagnostics")
+    p_probe.add_argument("scene", nargs="?", type=int, default=21)
+    p_probe.add_argument("view", nargs="?", type=int, default=0)
+    p_probe.add_argument("--at", default=None, help="Inspect pixel X,Y and 5x5 neighborhood")
+    p_probe.add_argument("--box", default=None, help="Inspect crop region X,Y,W,H")
+    p_probe.add_argument("--size", default="640x360")
+    p_probe.add_argument("--set", action="append", default=[])
+    p_probe.add_argument("--json", action="store_true")
+
     p_perf = sub.add_parser("perf", help="Measure GPU passes + 9-GPU wrela-sim FPS")
     p_perf.add_argument("scene", nargs="?", type=int, default=21)
     p_perf.add_argument("view", nargs="?", type=int, default=0)
     p_perf.add_argument("--size", default="640x360")
     p_perf.add_argument("--timestamps", action="store_true")
     p_perf.add_argument("--serial", action="store_true")
+    p_perf.add_argument("--diff", action="store_true", help="Diff against auto-saved HEAD perf baseline")
+    p_perf.add_argument("--save-baseline", action="store_true", help="Save current run as HEAD perf baseline")
     p_perf.add_argument("--baseline", default=None)
     p_perf.add_argument("--set", action="append", default=[])
     p_perf.add_argument("--json", action="store_true")
@@ -1368,6 +1962,9 @@ def main():
         "check": cmd_check,
         "shot": cmd_shot,
         "clip": cmd_clip,
+        "diff": cmd_diff,
+        "sheet": cmd_sheet,
+        "probe": cmd_probe,
         "perf": cmd_perf,
         "test": cmd_test,
         "prune": cmd_prune,

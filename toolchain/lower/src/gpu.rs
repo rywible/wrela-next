@@ -123,6 +123,42 @@ pub struct PipelineCacheKeyInput<'a> {
     pub code: Option<u32>,
 }
 
+/// `TyId`-free snapshot of a [`PipelineKey`] for caching the CPU lowering phase across compiles.
+#[derive(Clone, Debug)]
+pub enum CachedPipelineKeyKind {
+    Compute {
+        kernel: FnId,
+        over: bool,
+        origin: bool,
+        consts: Vec<(usize, usize, ConstArg)>,
+    },
+    Render {
+        vertex: FnId,
+        fragment: FnId,
+        state: wrela_sema::thir::RenderState,
+        consts: Vec<(usize, usize, ConstArg)>,
+    },
+}
+
+/// One recorded pipeline's cached metadata from the CPU lowering phase.
+#[derive(Clone, Debug)]
+pub struct CachedPipelineSpec {
+    pub kind: CachedPipelineKeyKind,
+    pub substs: wrela_sema::OwnedTyTable,
+    pub split_at: usize,
+    pub sites: Vec<Span>,
+    pub targets: Vec<ir::RenderTarget>,
+}
+
+/// Fast RAM cache entry for the entire CPU lowering phase (`cpu_drain` + `inline_cpu` +
+/// `verify_cpu` + `recorded_pipelines_only`), bypassed completely on GPU-shader-only edits.
+#[derive(Clone, Debug)]
+pub struct CachedCpuPhase {
+    pub cpu: ir::Module,
+    pub diags: Vec<Diagnostic>,
+    pub pipelines: Vec<CachedPipelineSpec>,
+}
+
 /// Fast pre-lower RAM cache entry for one GPU pipeline, bypassing MIR -> IR lowering completely
 /// when no reachable definition, type, constant, or build flag changed.
 #[derive(Clone, Debug)]
@@ -209,6 +245,22 @@ pub trait PipelineCache: Sync {
     }
     /// Stores a finished pipeline in the pre-lower RAM cache.
     fn put_pre_lower(&self, _key: [u8; 32], _hit: PreLowerHit) {}
+    /// Computes a CPU-only semantic key (hashing CPU-reachable bodies and only GPU entry
+    /// signatures) so shader-only edits bypass `cpu_drain` + `inline_cpu` + `verify_cpu`.
+    fn cpu_phase_key(
+        &self,
+        _checked: &wrela_sema::Checked,
+        _roots: &crate::Roots,
+        _data: &crate::BuildData,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+    /// Looks up a cached post-inline, verified CPU lowering phase by `key`.
+    fn get_cpu_phase(&self, _key: &[u8; 32]) -> Option<CachedCpuPhase> {
+        None
+    }
+    /// Stores a verified post-inline CPU lowering phase under `key`.
+    fn put_cpu_phase(&self, _key: [u8; 32], _phase: CachedCpuPhase) {}
 }
 
 /// A lowered pipeline: its module and what the manifest says about it.
@@ -708,7 +760,7 @@ impl Interface {
 }
 
 /// A pipeline's interface.
-fn interface(cx: &mut Cx, key: &PipelineKey) -> Interface {
+pub(crate) fn interface(cx: &mut Cx, key: &PipelineKey) -> Interface {
     match key {
         PipelineKey::Compute { kernel, substs, over, origin, .. } => Interface {
             over: *over,

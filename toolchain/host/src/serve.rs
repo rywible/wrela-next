@@ -51,6 +51,7 @@ struct WarmSlot {
 struct WarmState {
     slots: Vec<WarmSlot>,
     max_slots: usize,
+    shared_pool: Option<Arc<crate::gpu::SharedGpuPool>>,
     adapter: String,
     hot_swaps: u64,
     restarts: u64,
@@ -67,11 +68,12 @@ impl WarmState {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(2)
+            .unwrap_or(6)
             .min(8);
         Self {
             slots: Vec::with_capacity(max_slots),
             max_slots,
+            shared_pool: None,
             adapter,
             hot_swaps: 0,
             restarts: 0,
@@ -452,6 +454,7 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
                 "ok": true,
                 "adapter": state.adapter,
                 "loaded": !state.slots.is_empty(),
+                "pooled_pipelines": state.shared_pool.as_ref().map_or(0, |p| p.cached_pipelines()),
                 "scene_key": last.map(|s| s.scene_key.as_str()).unwrap_or(""),
                 "frame_index": last.map(|s| s.frame_index).unwrap_or(0),
                 "slots": slots_info,
@@ -684,6 +687,7 @@ fn handle_rpc(
         storage: storage_dir.or_else(|| Some(default_storage_dir(&scene_key))),
         quiet: true,
         defer_init: true,
+        shared_pool: state.shared_pool.clone(),
         ..Options::default()
     };
 
@@ -783,6 +787,9 @@ fn handle_rpc(
             Ok(h)
         }) {
             Ok(mut h) => {
+                if state.shared_pool.is_none() {
+                    state.shared_pool = Some(h.ensure_shared_pool());
+                }
                 compiled_pipelines = h.pipelines_built();
                 state.slots.push(WarmSlot {
                     host: h,
