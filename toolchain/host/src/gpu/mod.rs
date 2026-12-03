@@ -1638,7 +1638,12 @@ impl Builder {
         // A report times each pipeline's build, so they're built one at a time.
         let threads = if self.report { 1 } else { cores.min(jobs.len()) };
         if threads <= 1 {
-            return jobs.iter().map(|(p, source)| self.build(p, source)).collect();
+            let out: Result<Vec<Pipeline>> =
+                jobs.iter().map(|(p, source)| self.build(p, source)).collect();
+            if !jobs.is_empty() {
+                self.device.flush_pipeline_cache();
+            }
+            return out;
         }
         let next = AtomicUsize::new(0);
         let mut results: Vec<Option<Result<Pipeline>>> = (0..jobs.len()).map(|_| None).collect();
@@ -1646,15 +1651,18 @@ impl Builder {
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 scope.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((p, source)) = jobs.get(i) else { break };
-                        let r = self.build(p, source);
-                        crate::locked(&done)[i] = Some(r);
-                    }
+                    self.device.with_compile_cache(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((p, source)) = jobs.get(i) else { break };
+                            let r = self.build(p, source);
+                            crate::locked(&done)[i] = Some(r);
+                        }
+                    });
                 });
             }
         });
+        self.device.flush_pipeline_cache();
         results.into_iter().map(|r| r.expect("every job ran")).collect()
     }
 

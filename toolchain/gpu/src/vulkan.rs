@@ -26,9 +26,18 @@
 
 use crate::*;
 use ash::vk;
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+thread_local! {
+    /// Per-thread Vulkan pipeline cache bound during parallel pipeline compilation
+    /// (`Device::with_compile_cache`), keyed by the owning `Shared` pointer so concurrent
+    /// worker threads compile without contending on one shared `VkPipelineCache`.
+    static LOCAL_PIPELINE_CACHE: Cell<(usize, vk::PipelineCache)> =
+        const { Cell::new((0, vk::PipelineCache::null())) };
+}
 
 // ---- the device ---------------------------------------------------------------------------------
 
@@ -80,8 +89,13 @@ struct Shared {
     descriptor_pools: Mutex<Vec<vk::DescriptorPool>>,
     /// Persistent Vulkan pipeline cache (`~/.cache/wrela/gpu/vk-*.bin`).
     pipeline_cache: vk::PipelineCache,
+    /// Synchronizes `vkMergePipelineCaches` and `vkGetPipelineCacheData` against direct
+    /// reads/writes on `pipeline_cache` (per-thread caches use `LOCAL_PIPELINE_CACHE`).
+    pipeline_cache_lock: RwLock<()>,
+    /// Latest disk-flushed cache bytes, used to seed per-thread caches during parallel builds.
+    pipeline_cache_seed: Mutex<Arc<Vec<u8>>>,
     pipeline_cache_path: Option<std::path::PathBuf>,
-    pipeline_cache_initial_len: usize,
+    pipeline_cache_saved_len: AtomicUsize,
     /// `VK_KHR_pipeline_executable_properties` device loader when supported by the GPU driver
     /// (NVIDIA/AMD/Intel on Linux/Windows) for Level 2 vendor register & spill statistics.
     exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
@@ -662,13 +676,14 @@ impl Device {
                 .as_ref()
                 .and_then(|p| std::fs::read(p).ok())
                 .unwrap_or_default();
-            let pipeline_cache_initial_len = initial_cache.len();
+            let pipeline_cache_saved_len = AtomicUsize::new(initial_cache.len());
             let pipeline_cache = raw
                 .create_pipeline_cache(
                     &vk::PipelineCacheCreateInfo::default().initial_data(&initial_cache),
                     None,
                 )
                 .unwrap_or(vk::PipelineCache::null());
+            let pipeline_cache_seed = Mutex::new(Arc::new(initial_cache));
             let storage_max = u64::from(l.max_storage_buffer_range).min(u64::from(u32::MAX)) & !3;
             let limits = Limits {
                 max_texture_dimension_2d: l.max_image_dimension2_d,
@@ -722,8 +737,10 @@ impl Device {
                 errors,
                 descriptor_pools: Mutex::new(Vec::new()),
                 pipeline_cache,
+                pipeline_cache_lock: RwLock::new(()),
+                pipeline_cache_seed,
                 pipeline_cache_path,
-                pipeline_cache_initial_len,
+                pipeline_cache_saved_len,
                 exec_props,
                 table,
                 belt: Mutex::new(Belt::default()),
@@ -1347,6 +1364,62 @@ impl Device {
         Ok(ShaderModule { raw: Arc::new(RawModule { device: self.shared(), raw }) })
     }
 
+    /// Runs `f` with a dedicated per-thread `VkPipelineCache` seeded from the latest disk
+    /// cache, merging compiled binaries back into the device's shared cache on exit so
+    /// multi-threaded pipeline builds do not serialize on the driver's shared cache lock.
+    pub fn with_compile_cache<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.0.pipeline_cache == vk::PipelineCache::null() {
+            return f();
+        }
+        let seed = Arc::clone(&*lock(&self.0.pipeline_cache_seed));
+        let local = unsafe {
+            self.raw()
+                .create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&seed),
+                    None,
+                )
+                .unwrap_or(vk::PipelineCache::null())
+        };
+        if local == vk::PipelineCache::null() {
+            return f();
+        }
+        let dev_ptr = Arc::as_ptr(&self.0.0) as usize;
+        struct Guard<'a> {
+            shared: &'a Shared,
+            prev: (usize, vk::PipelineCache),
+            local: vk::PipelineCache,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                LOCAL_PIPELINE_CACHE.with(|c| c.set(self.prev));
+                let _write = self.shared.pipeline_cache_lock.write().unwrap_or_else(|e| e.into_inner());
+                unsafe {
+                    let _ = self
+                        .shared
+                        .raw
+                        .merge_pipeline_caches(self.shared.pipeline_cache, &[self.local]);
+                    self.shared.raw.destroy_pipeline_cache(self.local, None);
+                }
+            }
+        }
+        let prev = LOCAL_PIPELINE_CACHE.with(|c| c.replace((dev_ptr, local)));
+        let _guard = Guard { shared: &self.0.0, prev, local };
+        f()
+    }
+
+    /// Flushes the Vulkan pipeline cache to disk immediately if it has grown since the last
+    /// flush, so long-lived hosts (`wrela-host --serve`) preserve compiled pipelines even across
+    /// abrupt restarts or `SIGKILL`.
+    pub fn flush_pipeline_cache(&self) {
+        self.0.0.flush_pipeline_cache();
+    }
+
+    fn active_local_cache(&self) -> Option<vk::PipelineCache> {
+        let dev_ptr = Arc::as_ptr(&self.0.0) as usize;
+        let (owner, cache) = LOCAL_PIPELINE_CACHE.with(|c| c.get());
+        (owner == dev_ptr && cache != vk::PipelineCache::null()).then_some(cache)
+    }
+
     pub fn create_compute_pipeline(
         &self,
         desc: &ComputePipelineDesc<'_>,
@@ -1368,10 +1441,19 @@ impl Device {
             .stage(stage)
             .layout(desc.layout.0.pipeline);
         // SAFETY: a pipeline from a live module and layout.
-        let raw = unsafe {
-            self.raw().create_compute_pipelines(self.0.pipeline_cache, &[info], None).map_err(
-                |(_, e)| Error(format!("{}: Vulkan made no compute pipeline: {e}", desc.label)),
-            )?[0]
+        let raw = if let Some(local) = self.active_local_cache() {
+            unsafe {
+                self.raw().create_compute_pipelines(local, &[info], None).map_err(|(_, e)| {
+                    Error(format!("{}: Vulkan made no compute pipeline: {e}", desc.label))
+                })?[0]
+            }
+        } else {
+            let _read = self.0.pipeline_cache_lock.read().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.raw().create_compute_pipelines(self.0.pipeline_cache, &[info], None).map_err(
+                    |(_, e)| Error(format!("{}: Vulkan made no compute pipeline: {e}", desc.label)),
+                )?[0]
+            }
         };
         Ok(ComputePipeline {
             raw: Arc::new(RawPipeline { device: self.shared(), raw }),
@@ -1498,10 +1580,19 @@ impl Device {
             .layout(desc.layout.0.pipeline)
             .push_next(&mut rendering);
         // SAFETY: a pipeline from a live module and layout, its state built above.
-        let raw = unsafe {
-            self.raw().create_graphics_pipelines(self.0.pipeline_cache, &[info], None).map_err(
-                |(_, e)| Error(format!("{}: Vulkan made no render pipeline: {e}", desc.label)),
-            )?[0]
+        let raw = if let Some(local) = self.active_local_cache() {
+            unsafe {
+                self.raw().create_graphics_pipelines(local, &[info], None).map_err(|(_, e)| {
+                    Error(format!("{}: Vulkan made no render pipeline: {e}", desc.label))
+                })?[0]
+            }
+        } else {
+            let _read = self.0.pipeline_cache_lock.read().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.raw().create_graphics_pipelines(self.0.pipeline_cache, &[info], None).map_err(
+                    |(_, e)| Error(format!("{}: Vulkan made no render pipeline: {e}", desc.label)),
+                )?[0]
+            }
         };
         Ok(RenderPipeline {
             raw: Arc::new(RawPipeline { device: self.shared(), raw }),
@@ -1944,6 +2035,26 @@ fn span(
     Some((clock_of[k].1, clock_of[k].2))
 }
 
+impl Shared {
+    fn flush_pipeline_cache(&self) {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        let Some(path) = &self.pipeline_cache_path else { return };
+        let _write = self.pipeline_cache_lock.write().unwrap_or_else(|e| e.into_inner());
+        let data = match unsafe { self.raw.get_pipeline_cache_data(self.pipeline_cache) } {
+            Ok(d) if !d.is_empty() => d,
+            _ => return,
+        };
+        let saved = self.pipeline_cache_saved_len.load(Ordering::Relaxed);
+        if data.len() > saved || !path.exists() {
+            save_pipeline_cache(path, &data);
+            self.pipeline_cache_saved_len.store(data.len(), Ordering::Relaxed);
+            *lock(&self.pipeline_cache_seed) = Arc::new(data);
+        }
+    }
+}
+
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: the device is idle before anything of it is destroyed; what's left of each
@@ -1973,13 +2084,7 @@ impl Drop for Shared {
                 }
             }
             if self.pipeline_cache != vk::PipelineCache::null() {
-                if let Some(path) = &self.pipeline_cache_path
-                    && let Ok(data) = self.raw.get_pipeline_cache_data(self.pipeline_cache)
-                    && !data.is_empty()
-                    && (data.len() > self.pipeline_cache_initial_len || !path.exists())
-                {
-                    save_pipeline_cache(path, &data);
-                }
+                self.flush_pipeline_cache();
                 self.raw.destroy_pipeline_cache(self.pipeline_cache, None);
             }
             self.raw.destroy_descriptor_pool(self.table.pool, None);

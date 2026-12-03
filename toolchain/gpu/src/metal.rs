@@ -175,8 +175,8 @@ fn open_archive(d: &ProtocolObject<dyn MTLDevice>, device_name: &str, os_ver: &s
     })
 }
 
-impl Drop for Shared {
-    fn drop(&mut self) {
+impl Shared {
+    fn flush_archive(&self) {
         let Some(archive) = &self.archive else { return };
         if !archive.dirty.load(Ordering::Relaxed) {
             return;
@@ -197,6 +197,8 @@ impl Drop for Shared {
                     if std::fs::write(&ktmp, &bytes).is_ok() {
                         if std::fs::rename(&ktmp, &archive.keys_path).is_err() {
                             let _ = std::fs::remove_file(&ktmp);
+                        } else {
+                            archive.dirty.store(false, Ordering::Relaxed);
                         }
                     } else {
                         let _ = std::fs::remove_file(&ktmp);
@@ -208,6 +210,12 @@ impl Drop for Shared {
                 let _ = std::fs::remove_file(&tmp);
             }
         });
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.flush_archive();
     }
 }
 
@@ -737,6 +745,17 @@ impl Device {
                 hash: fnv1a(source),
             })
         })
+    }
+
+    /// Runs `f` inside a parallel pipeline compilation worker (no-op on Metal; used by Vulkan
+    /// to avoid shared `VkPipelineCache` contention across worker threads).
+    pub fn with_compile_cache<R>(&self, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+
+    /// Flushes the on-disk binary archive if new pipelines were compiled.
+    pub fn flush_pipeline_cache(&self) {
+        self.0.flush_archive();
     }
 
     pub fn create_compute_pipeline(

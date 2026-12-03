@@ -16,6 +16,7 @@ single forwarded OpenSSH ControlMaster tunnel.
 """
 
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -746,11 +747,47 @@ class WorkerHandler(BaseHTTPRequestHandler):
                                 STATS["jobs_ok"] += 1
                             else:
                                 STATS["jobs_err"] += 1
+                    except urllib.error.HTTPError as e:
+                        raw_err = ""
+                        try:
+                            raw_err = e.read().decode("utf-8", errors="replace")
+                        except Exception:
+                            pass
+                        err_obj = {}
+                        try:
+                            err_obj = json.loads(raw_err) if raw_err else {}
+                        except Exception:
+                            err_obj = {}
+                        err_msg = err_obj.get("error") or raw_err.strip() or str(e)
+                        if e.code == 504 or "lost" in err_msg.lower():
+                            restart_serve_process()
+                        with STATS_LOCK:
+                            STATS["jobs_err"] += 1
+                        self._send_json(
+                            200,
+                            {
+                                "ok": False,
+                                "stage": "gpu",
+                                "error": err_msg,
+                                "build_ms": round(build_ms, 1),
+                                "swap_ms": err_obj.get("swap_ms", 0.0),
+                                "hot_swapped": err_obj.get("hot_swapped", False),
+                            },
+                        )
+                        return
                     except Exception as e:
                         restart_serve_process()
                         with STATS_LOCK:
                             STATS["jobs_err"] += 1
-                        self._send_json(502, {"ok": False, "stage": "gpu", "error": str(e)})
+                        self._send_json(
+                            200,
+                            {
+                                "ok": False,
+                                "stage": "gpu",
+                                "error": f"wrela-host --serve error: {e}",
+                                "build_ms": round(build_ms, 1),
+                            },
+                        )
                         return
                     finally:
                         with STATS_LOCK:
@@ -778,6 +815,190 @@ class WorkerHandler(BaseHTTPRequestHandler):
             self._send_json(200, gresp)
             return
 
+        if self.path == "/shot":
+            wt_id = req.get("wt_id", "")
+            if not valid_id(wt_id):
+                self._send_json(400, {"ok": False, "error": f"invalid wt_id {wt_id!r}"})
+                return
+            wt_dir = os.path.join(WORK_DIR, wt_id)
+            if not os.path.isdir(wt_dir):
+                self._send_json(400, {"ok": False, "error": f"worktree {wt_id!r} not synced"})
+                return
+            sets = req.get("sets") or {}
+            if not isinstance(sets, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in sets.items()
+            ):
+                self._send_json(400, {"ok": False, "error": "sets must be a string map"})
+                return
+            size = req.get("size", [1280, 832])
+            frame = max(0, int(req.get("frame", 90)))
+            validate = bool(req.get("validate", False))
+            timestamps = bool(req.get("timestamps", False))
+            serial = bool(req.get("serial", False))
+            extra = list(req.get("extra", []))
+            if not all(isinstance(a, str) for a in extra):
+                self._send_json(400, {"ok": False, "error": "extra must be strings"})
+                return
+            timeout = float(req.get("timeout", 300.0))
+
+            key_bits = "_".join(f"{k}_{v}" for k, v in sorted(sets.items())) or "default"
+            scene_key = f"{wt_id}_shot_{hashlib.sha256(key_bits.encode()).hexdigest()[:10]}"
+            build_dir = os.path.join(wt_dir, ".dev-builds", scene_key)
+            os.makedirs(build_dir, exist_ok=True)
+
+            wrela = bin_path("wrela")
+            bcmd = [wrela, "daemon", "build", "game/scenes", "-o", build_dir, "--target", "vulkan", "--json"]
+            for k, v in sorted(sets.items()):
+                bcmd += ["--set", f"{k}={v}"]
+            rc_b, out_b, build_ms, cpu_q_ms = run_cpu_job(
+                bcmd, wt_dir, timeout=timeout, checkout_dir=wt_dir
+            )
+            if rc_b != 0:
+                self._send_json(
+                    200,
+                    {"ok": False, "stage": "build", "error": out_b, "build_ms": round(build_ms, 1)},
+                )
+                return
+
+            # Fast path: no validation/custom CLI flags -> run on the warm `wrela-host --serve`
+            # keeping the live Vulkan device and compiled pipelines warm.
+            if not validate and not extra:
+                rpc_req = {
+                    "build_dir": build_dir,
+                    "scene_key": scene_key,
+                    "frames": frame + 1,
+                    "size": size,
+                    "fps": 60.0,
+                    "until": None,
+                    "timestamps": timestamps,
+                    "serial": serial,
+                    "reset": True,
+                    "png_out": None,
+                    "png_base64": True,
+                    "timeout_s": int(min(timeout, 600.0)),
+                }
+                t_q0 = time.monotonic()
+                with STATS_LOCK:
+                    STATS["queued_gpu"] += 1
+                with GPU_LOCK:
+                    gpu_q_ms = (time.monotonic() - t_q0) * 1000.0
+                    with STATS_LOCK:
+                        STATS["queued_gpu"] -= 1
+                        STATS["active_gpu"] += 1
+                    try:
+                        if not ensure_serve_running(validate=False):
+                            raise RuntimeError("wrela-host --serve failed to start")
+                        body = json.dumps(rpc_req).encode("utf-8")
+                        u = urllib.request.Request(
+                            f"{SERVE_URL.rstrip('/')}/rpc",
+                            data=body,
+                            headers=serve_headers({"Content-Type": "application/json"}),
+                        )
+                        with urllib.request.urlopen(u, timeout=timeout) as r:
+                            gresp = json.loads(r.read().decode("utf-8"))
+                        with STATS_LOCK:
+                            STATS["jobs_ok" if gresp.get("ok") else "jobs_err"] += 1
+                        gresp["build_ms"] = round(build_ms, 1)
+                        gresp["cpu_queue_ms"] = round(cpu_q_ms, 1)
+                        gresp["gpu_queue_ms"] = round(gpu_q_ms, 1)
+                        gresp["mode"] = "serve"
+                        self._send_json(200, gresp)
+                        return
+                    except urllib.error.HTTPError as e:
+                        raw_err = e.read().decode("utf-8", errors="replace")
+                        try:
+                            err_obj = json.loads(raw_err)
+                        except Exception:
+                            err_obj = {}
+                        err_msg = err_obj.get("error") or raw_err.strip() or str(e)
+                        if e.code == 504 or "lost" in err_msg.lower():
+                            restart_serve_process()
+                        with STATS_LOCK:
+                            STATS["jobs_err"] += 1
+                        self._send_json(
+                            200,
+                            {"ok": False, "stage": "gpu", "error": err_msg, "build_ms": round(build_ms, 1)},
+                        )
+                        return
+                    except Exception as e:
+                        restart_serve_process()
+                        with STATS_LOCK:
+                            STATS["jobs_err"] += 1
+                        self._send_json(
+                            200,
+                            {"ok": False, "stage": "gpu", "error": f"wrela-host --serve error: {e}", "build_ms": round(build_ms, 1)},
+                        )
+                        return
+                    finally:
+                        with STATS_LOCK:
+                            STATS["active_gpu"] -= 1
+
+            # Validation / custom-flag path: run tools/shaders + tools/gpu under GPU_LOCK.
+            stdout_parts = []
+            if validate:
+                rc_s, out_s, dt_s, _ = run_cpu_job(
+                    [os.path.join(wt_dir, "tools/shaders"), build_dir],
+                    wt_dir,
+                    timeout=120.0,
+                    checkout_dir=wt_dir,
+                )
+                stdout_parts.append(out_s)
+                if rc_s != 0:
+                    self._send_json(
+                        200,
+                        {"ok": False, "stage": "shaders", "error": "".join(stdout_parts), "build_ms": round(build_ms, 1)},
+                    )
+                    return
+
+            png_path = os.path.join(
+                BUILD_DIR, f"shot_{os.getpid()}_{threading.get_ident()}_{time.monotonic_ns()}.png"
+            )
+            host_flags = ["--size", f"{size[0]}x{size[1]}", "--frames", str(frame + 1), "--png", png_path]
+            if timestamps:
+                host_flags.append("--timestamps")
+            if serial:
+                host_flags.append("--serial")
+            host_flags.extend(extra)
+            env = gpu_env(validate=validate, checkout_dir=wt_dir)
+            t_q0 = time.monotonic()
+            with STATS_LOCK:
+                STATS["queued_gpu"] += 1
+            rc = 1
+            with GPU_LOCK:
+                gpu_q_ms = (time.monotonic() - t_q0) * 1000.0
+                with STATS_LOCK:
+                    STATS["queued_gpu"] -= 1
+                    STATS["active_gpu"] += 1
+                try:
+                    cmd = [os.path.join(wt_dir, "tools/gpu"), "--timeout", str(int(timeout)), build_dir] + host_flags
+                    rc, out, dt_ms = run_isolated(cmd, wt_dir, env, timeout=timeout + 30.0)
+                finally:
+                    with STATS_LOCK:
+                        STATS["active_gpu"] -= 1
+                        STATS["jobs_ok" if rc == 0 else "jobs_err"] += 1
+            stdout_parts.append(out)
+            resp = {
+                "ok": rc == 0,
+                "returncode": rc,
+                "stdout": "".join(stdout_parts),
+                "build_ms": round(build_ms, 1),
+                "run_ms": round(dt_ms, 1),
+                "gpu_queue_ms": round(gpu_q_ms, 1),
+                "mode": "gpu",
+            }
+            if rc != 0:
+                resp["stage"] = "gpu"
+                resp["error"] = "".join(stdout_parts)
+            if os.path.isfile(png_path):
+                with open(png_path, "rb") as f:
+                    resp["png_base64"] = base64.b64encode(f.read()).decode("ascii")
+                try:
+                    os.remove(png_path)
+                except OSError:
+                    pass
+            self._send_json(200, resp)
+            return
+
         if self.path == "/test":
             wt_id = req.get("wt_id", "")
             pkgs = req.get("pkgs") or ["lib/engine", "lib/kit", "game/world"]
@@ -791,25 +1012,62 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": f"worktree {wt_id!r} not synced"})
                 return
             wrela = bin_path("wrela")
-            parts = []
-            if run_layers:
-                parts.append("python3 tools/layers")
             try:
-                for p in pkgs:
-                    rp = safe_rel(p)
-                    parts.append(f"{shlex.quote(wrela)} test {shlex.quote(rp)}")
+                safe_pkgs = [safe_rel(p) for p in pkgs]
             except ValueError as e:
                 self._send_json(400, {"error": str(e)})
                 return
-            script = "set -euo pipefail; " + " && ".join(parts)
-            rc, out, dt_ms, q_ms = run_cpu_job(
-                ["bash", "-c", script], wt_dir, timeout=timeout, checkout_dir=wt_dir
-            )
+
+            jobs = []
+            if run_layers:
+                jobs.append(("layers", ["python3", "tools/layers"]))
+            # Single-package requests use `wrela daemon test` to keep the compiler daemon's
+            # in-memory inline/const caches warm; multi-package requests fan out across the
+            # L4's vCPUs in parallel while sharing on-disk test/const/pipeline caches.
+            use_daemon = len(safe_pkgs) == 1
+            for rp in safe_pkgs:
+                cmd = [wrela, "daemon", "test", rp] if use_daemon else [wrela, "test", rp]
+                jobs.append((rp, cmd))
+
+            t_all0 = time.monotonic()
+            env = gpu_env(checkout_dir=wt_dir)
+
+            def _run_one(item):
+                label, cmd = item
+                rc_i, out_i, dt_i = run_isolated(cmd, wt_dir, env, timeout=timeout)
+                return label, rc_i, out_i, dt_i
+
+            t_q0 = time.monotonic()
+            with STATS_LOCK:
+                STATS["queued_cpu"] += 1
+            rc = 0
+            out_parts = []
+            with CPU_SEM:
+                q_ms = (time.monotonic() - t_q0) * 1000.0
+                with STATS_LOCK:
+                    STATS["queued_cpu"] -= 1
+                    STATS["active_cpu"] += 1
+                try:
+                    if len(jobs) == 1:
+                        results = [_run_one(jobs[0])]
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                            results = list(pool.map(_run_one, jobs))
+                    for label, rc_i, out_i, _ in results:
+                        if out_i:
+                            out_parts.append(out_i if out_i.endswith("\n") else out_i + "\n")
+                        if rc_i != 0 and rc == 0:
+                            rc = rc_i
+                finally:
+                    with STATS_LOCK:
+                        STATS["active_cpu"] -= 1
+                        STATS["jobs_ok" if rc == 0 else "jobs_err"] += 1
+            dt_ms = (time.monotonic() - t_all0) * 1000.0
             self._send_json(
                 200,
                 {
                     "returncode": rc,
-                    "stdout": out,
+                    "stdout": "".join(out_parts),
                     "elapsed_ms": round(dt_ms, 1),
                     "queue_ms": round(q_ms, 1),
                     "wt_id": wt_id,

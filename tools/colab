@@ -5,9 +5,9 @@ Usage:
     tools/colab up [--gpu L4|T4|A100|G4|H100] [--high-mem] [--no-build] [--no-bin-cache]
     tools/colab sync
     tools/colab test [pkg ...]
-    tools/colab shot [--scene N] [--view V] [--set K=V ...] [--frame N] [--size WxH]
-                     [--local-build] [--validate] [--timestamps] [--serial] -o FILE.png
-    tools/colab judge [--only STEP,...] [--full] [--uncached-light]
+    tools/colab shot [--scene N] [--view V] [--set K=V ...] [--frame N | --frames N] [--size WxH]
+                     [--local-build] [--validate] [--timestamps] [--serial] [-o] FILE.png
+    tools/colab judge [--only STEP,...] [--light-case NAME,...] [--fast] [--full] [--uncached-light]
     tools/colab gpu [--local-build DIR] [--validate] <wrela-host arguments...>
     tools/colab run [--no-sync] [--pull REMOTE:LOCAL ...] -- <command...>
     tools/colab pull <remote_path> [local_path]
@@ -93,7 +93,7 @@ RSYNC_EXCLUDES = [
 ]
 
 REMOTE_ENV_PREFIX = (
-    'export PATH="$HOME/.cargo/bin:$PATH"; '
+    f'export PATH="{REMOTE_ROOT}/toolchain/target/release:$HOME/.cargo/bin:$PATH"; '
     'export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json; '
     'export LD_LIBRARY_PATH="/usr/lib64-nvidia${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; '
     "export WRELA_COLAB=1; "
@@ -600,6 +600,18 @@ def write_secret_file(path, content):
     os.replace(tmp, path)
 
 
+class BrokerHTTPError(RuntimeError):
+    """HTTP error returned by the local broker or remote worker, preserving JSON details.
+    Deliberately NOT a subclass of `URLError` so transport retry logic never mistakes a
+    remote application/GPU error for a dropped SSH tunnel."""
+
+    def __init__(self, code, message, body=None):
+        super().__init__(f"HTTP {code}: {message}")
+        self.code = code
+        self.message = message
+        self.body = body if isinstance(body, dict) else {"error": message}
+
+
 def http_json(url, payload=None, timeout=300.0, token=None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -607,8 +619,26 @@ def http_json(url, payload=None, timeout=300.0, token=None):
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = ""
+        try:
+            raw = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        body = None
+        msg = raw.strip() or e.reason or str(e)
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    body = parsed
+                    msg = str(parsed.get("error") or msg)
+            except Exception:
+                pass
+        raise BrokerHTTPError(e.code, msg, body=body) from None
 
 
 def broker_alive(broker_url):
@@ -967,6 +997,9 @@ def run_broker_daemon(gpu_spec, num_workers, listen_port, idle_mins, session_pre
         url = f"http://127.0.0.1:{w['local_port']}{path}"
         try:
             return http_json(url, payload, timeout=timeout, token=w["token"])
+        except BrokerHTTPError:
+            # Remote worker responded cleanly over HTTP; do NOT tear down the SSH tunnel or retry.
+            raise
         except (urllib.error.URLError, ConnectionError, OSError):
             # Auto-reestablish ControlMaster + `-O forward` if the SSH tunnel dropped.
             close_control_socket(w["session"])
@@ -1066,7 +1099,7 @@ def run_broker_daemon(gpu_spec, num_workers, listen_port, idle_mins, session_pre
                     res_list = broadcast_all(self.path, req, timeout=180.0)
                     self._send_json(200, res_list[0])
                     return
-                if self.path in ("/gpu", "/serve-proxy", "/dev", "/test", "/cost"):
+                if self.path in ("/gpu", "/serve-proxy", "/dev", "/shot", "/test", "/cost"):
                     w = pick_worker()
                     try:
                         t_to = float(req.get("timeout", 300.0)) + 60.0
@@ -1076,6 +1109,9 @@ def run_broker_daemon(gpu_spec, num_workers, listen_port, idle_mins, session_pre
                     finally:
                         release_worker(w)
                     return
+            except BrokerHTTPError as e:
+                self._send_json(e.code, e.body)
+                return
             except Exception as e:
                 self._send_json(502, {"error": str(e)})
                 return
@@ -1383,7 +1419,15 @@ def cmd_dev(argv, broker_url, session=None, gpu_spec=DEFAULT_GPU_SPEC):
         "timeout": 240.0,
     }
     t0 = time.monotonic()
-    resp = http_json(f"{broker_url.rstrip('/')}/dev", payload, timeout=300.0)
+    try:
+        resp = http_json(f"{broker_url.rstrip('/')}/dev", payload, timeout=300.0)
+    except BrokerHTTPError as e:
+        stage = e.body.get("stage", "rpc") if isinstance(e.body, dict) else "rpc"
+        sys.stderr.write(f"colab dev [{stage} error]:\n{e.message}\n")
+        return 1
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        sys.stderr.write(f"colab dev [rpc error]:\n{e}\n")
+        return 1
     t_rpc_ms = (time.monotonic() - t0) * 1000.0
     t_total_ms = (time.monotonic() - t_total0) * 1000.0
 
@@ -1419,7 +1463,7 @@ def cmd_dev(argv, broker_url, session=None, gpu_spec=DEFAULT_GPU_SPEC):
     return 0
 
 
-def cmd_shot(session, argv, broker_url):
+def cmd_shot(session, argv, broker_url, gpu_spec=DEFAULT_GPU_SPEC, explicit_session=False):
     scene = None
     view = None
     sets = {}
@@ -1454,6 +1498,9 @@ def cmd_shot(session, argv, broker_url):
         elif a == "--frame" and i + 1 < len(argv):
             frame = int(argv[i + 1])
             i += 2
+        elif a == "--frames" and i + 1 < len(argv):
+            frame = max(0, int(argv[i + 1]) - 1)
+            i += 2
         elif a == "--size" and i + 1 < len(argv):
             size = argv[i + 1]
             i += 2
@@ -1478,6 +1525,9 @@ def cmd_shot(session, argv, broker_url):
         elif a in ("-h", "--help"):
             print(__doc__.strip())
             return 0
+        elif not a.startswith("-") and out_png is None:
+            out_png = a
+            i += 1
         else:
             die(f"shot: unknown argument `{a}`", 2)
 
@@ -1491,6 +1541,64 @@ def cmd_shot(session, argv, broker_url):
     key_bits = "_".join(f"{k}_{v}" for k, v in sorted(sets.items())) or "default"
     tag = f"{worktree_id()}_{hashlib.sha256(key_bits.encode()).hexdigest()[:8]}"
     t0 = time.time()
+
+    if not local_build and not explicit_session:
+        use_broker = broker_has_healthy_worker(broker_url)
+        if not use_broker and not session_is_active(session):
+            use_broker = ensure_broker_running(session, gpu_spec, broker_url, required=False)
+        if use_broker:
+            wt_id, _, n_up, n_bytes = sync_source_to_broker(broker_url)
+            if n_up:
+                info(f"synced {n_up} source delta file(s) ({n_bytes / 1024:.1f} KiB) -> wt {wt_id}")
+            w, h = (int(x) for x in size.split("x"))
+            try:
+                resp = http_json(
+                    f"{broker_url.rstrip('/')}/shot",
+                    {
+                        "wt_id": wt_id,
+                        "sets": sets,
+                        "frame": frame,
+                        "size": [w, h],
+                        "validate": validate,
+                        "timestamps": timestamps,
+                        "serial": serial,
+                        "extra": extra,
+                        "timeout": float(timeout),
+                    },
+                    timeout=float(timeout) + 90.0,
+                )
+            except BrokerHTTPError as e:
+                sys.stderr.write(f"colab shot [rpc error]:\n{e.message}\n")
+                return 1
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                sys.stderr.write(f"colab shot [rpc error]:\n{e}\n")
+                return 1
+            if resp.get("stdout"):
+                sys.stdout.write(resp["stdout"])
+            if not resp.get("ok"):
+                stage = resp.get("stage", "shot")
+                if resp.get("error") and resp.get("error") != resp.get("stdout"):
+                    sys.stderr.write(f"colab shot [{stage} error]:\n{resp.get('error')}\n")
+                return int(resp.get("returncode", 1)) or 1
+            b64 = resp.get("png_base64") or resp.get("png_b64")
+            if not b64:
+                die("broker returned no PNG")
+            parent = os.path.dirname(os.path.abspath(out_png))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(out_png, "wb") as f:
+                f.write(base64.b64decode(b64))
+            if resp.get("timings") and isinstance(resp["timings"], dict):
+                for sp in resp["timings"].get("spans", []):
+                    print(f"  frame {sp['frame']:>4}  span {sp['span_ms']:.3f} ms")
+            for line in resp.get("logs", []):
+                print(f"  wrela: {line}")
+            info(
+                f"shot[broker wt={wt_id}, {resp.get('mode', 'serve')}] done in {time.time() - t0:.2f}s "
+                f"(build={resp.get('build_ms', 0):.0f}ms, swap={resp.get('swap_ms', 0):.0f}ms, "
+                f"run={resp.get('run_ms', 0):.0f}ms, queue={resp.get('gpu_queue_ms', 0):.0f}ms) -> {out_png}"
+            )
+            return 0
 
     if local_build:
         local_dir = os.path.join(STATE_DIR, "builds", tag)
@@ -1659,10 +1767,13 @@ def cmd_judge(session, argv):
         if a == "--only" and i + 1 < len(argv):
             only = argv[i + 1]
             i += 2
+        elif a in ("--light-case", "--cases") and i + 1 < len(argv):
+            extra += ["--light-case", argv[i + 1]]
+            i += 2
         elif a == "--no-sync":
             do_sync = False
             i += 1
-        elif a in ("--full", "--uncached-light", "--quick"):
+        elif a in ("--full", "--uncached-light", "--quick", "--fast"):
             extra.append(a)
             i += 1
         elif a in ("-h", "--help"):
@@ -1938,6 +2049,7 @@ def cmd_down(session, argv):
 
 def main(argv):
     session = default_session()
+    explicit_session = bool(os.environ.get("WRELA_COLAB_SESSION"))
     gpu_spec = DEFAULT_GPU_SPEC
     broker_url = DEFAULT_BROKER_URL
     while argv and argv[0] in ("--session", "-s", "--gpu", "--broker"):
@@ -1947,6 +2059,7 @@ def main(argv):
         val = argv.pop(0)
         if flag in ("--session", "-s"):
             session = val
+            explicit_session = True
         elif flag == "--gpu":
             gpu_spec = val
         else:
@@ -1966,7 +2079,7 @@ def main(argv):
     if sub == "cost":
         return cmd_cost(session, argv, broker_url, gpu_spec)
     if sub == "shot":
-        return cmd_shot(session, argv, broker_url)
+        return cmd_shot(session, argv, broker_url, gpu_spec, explicit_session=explicit_session)
     if sub == "gpu":
         return cmd_gpu(session, argv, broker_url)
     if sub == "judge":
