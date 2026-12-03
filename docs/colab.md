@@ -66,10 +66,11 @@ Use a direct session for `toolchain/` Rust builds, full judges, shots or custom 
 | Start or wake a session | `tools/colab up` |
 | Sync local files to Colab | `tools/colab sync` |
 | Run Rust builds or tests on Colab | `tools/colab run -- cargo test --release -p wrela-sim` |
-| Render a shot to a local PNG | `tools/colab shot --scene 21 --view 0 -o shot.png` |
+| Render a shot to a local PNG (via broker) | `tools/colab shot --scene 21 --view 0 -o shot.png` |
 | Run a raw `wrela-host` command | `tools/colab gpu <wrela-host args...>` |
 | Run default judge steps | `tools/colab judge` |
 | Run selected judge steps | `tools/colab judge --only layers,tests,audit,kinds,light` |
+| Run specific light judge cases | `tools/colab judge --only light --light-case lights,candle` |
 | Run the full gate on Colab | `tools/colab run -- ./tools/gate` |
 | Run a command and pull outputs | `tools/colab run --pull remote.png:local.png -- <cmd...>` |
 | Copy a file from Colab | `tools/colab pull <remote_path> [local_path]` |
