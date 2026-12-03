@@ -2119,11 +2119,11 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     let ndv = clamp(dot(n, to), 0.0, 1.0)
     let f_in_rgb = s.fresnel(vec3(ior_to_f0(ior)), ndv)
     let f_in = (f_in_rgb.x + f_in_rgb.y + f_in_rgb.z) * (1.0 / 3.0)
-    let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
-    let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
     let emit_rad = s.given_off()
     let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
     let is_shimmer = ior < 1.04 && !has_emit
+    let sigma_a = if is_shimmer { vec3(0.0) } else { -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0 }
+    let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
     // On glowing transmissive pixels (e.g. cooling molten glass branch / hot shards, ~1-2% of
     // screen), read the exact surface/core thermal profile once so volumetric internal blackbody
     // emission and thermal GRIN bending match the path-traced reference without extra G-buffers.
@@ -2344,8 +2344,10 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         let sky_b = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_b, rough_bg).z
         bg_rad = vec3(sky_r, sky_g, sky_b)
     } else if thick * min_sigma <= 4.0 {
-        // Unexited interior ray or low-IOR air/shockwave envelope: evaluate sky refraction once.
-        bg_rad = refract_sky(spec0, spec1, spec2, diff, smp, star, r_out, rough_bg)
+        // Unexited interior ray or low-IOR air/shockwave envelope: evaluate sky refraction once
+        // (grazing unexited air envelopes continue along `d` to avoid grazing silhouette seams).
+        let sky_dir = if is_shimmer && !exited { d } else { r_out }
+        bg_rad = refract_sky(spec0, spec1, spec2, diff, smp, star, sky_dir, rough_bg)
     }
 
     // 4. Physical Beer-Lambert optical absorption and Kirchhoff volumetric thermal emission

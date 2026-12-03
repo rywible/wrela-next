@@ -40,25 +40,23 @@ pub fn conchoidal_amp(m: Material, size: f32) -> f32 {
 }
 
 /// Antisymmetric 3D conchoidal wave perturbation for a shared Voronoi bisector plane `(i, j)`.
-/// `plane_n` is cell `i`'s outward unit normal; `wave` holds `(phase, sign, freq_scale, 0.0)`
-/// keyed by canonical unordered pair `(min(i, j), max(i, j))` with `sign = +1` for `i < j` and
-/// `-1` for `i > j`. Because `cn = plane_n * sign` is bit-identical on both sides, `d_ij == -d_ji`
-/// identically to the bit, guaranteeing exact `held == 1` partitioning with zero gaps or overlaps.
-fn conchoidal_offset(p: vec3, plane_n: vec3, wave: vec4, amp: f32, freq: f32) -> f32 {
-    if !(amp > 0.0) || !(wave.y != 0.0) {
+/// Because `pl_ji == -pl_ij`, `q = p - pl.xyz * dot(p, pl.xyz)` is bit-identical on both sides
+/// (`(-n)*dot(p,-n) == n*dot(p,n)`), while `ph_signed` carries `+phase` for `i < j` and `-phase`
+/// for `i > j`, guaranteeing `d_ij == -d_ji` identically with zero GPU-side uniform hash work.
+fn conchoidal_offset(p: vec3, pl_n: vec3, ph_signed: f32, amp: f32, freq: f32) -> f32 {
+    if !(amp > 0.0) {
         return 0.0
     }
-    let sign = wave.y
-    let cn = plane_n * sign
-    let q = p - cn * dot(p, cn)
+    let s_amp = if ph_signed >= 0.0 { amp } else { -amp }
+    let ph = abs(ph_signed)
+    let q = p - pl_n * dot(p, pl_n)
     let u = dot(q, vec3(0.7071068, 0.4370160, -0.5558929))
     let v = dot(q, vec3(-0.3549449, 0.7302967, 0.5836776))
-    let ph = wave.x
-    let f1 = freq * wave.z
-    let f2 = f1 * 1.5
-    let w = 0.65 * sin(u * f1 + ph) * cos(v * (f1 * 0.75) - ph * 0.5) +
-        0.35 * sin((u * 0.7071068 + v * 0.7071068) * f2 + ph * 1.7)
-    sign * amp * w
+    let uf = u * freq
+    let vf = v * freq
+    let w = 0.65 * sin(uf + ph) * cos(vf * 0.75 - ph) +
+        0.35 * sin((uf + vf) * 1.0606602 + ph)
+    s_amp * w
 }
 
 /// A cell of a Voronoi cut: the points on the near side of each of its (optionally conchoidally
@@ -66,7 +64,8 @@ fn conchoidal_offset(p: vec3, plane_n: vec3, wave: vec4, amp: f32, freq: f32) ->
 /// `dot(p, xyz) - w + conchoidal_offset(...) < 0`), `n` of them, round its seed.
 pub struct Cell: Copy + GpuData + Eq + StateHash {
     pub planes: [vec4; FRAGMENTS_MOST],
-    pub waves: [vec4; FRAGMENTS_MOST],
+    /// Signed canonical phase per bisector (`+phase` for `i < j`, `-phase` for `i > j`).
+    pub phases: [f32; FRAGMENTS_MOST],
     /// Its seed: the point the cell is round (a piece's middle, more or less).
     pub seed: vec3,
     /// Conchoidal fracture wave amplitude (m, `0.0` = flat Voronoi planes).
@@ -78,13 +77,13 @@ pub struct Cell: Copy + GpuData + Eq + StateHash {
 
 impl Cell {
     /// Analytical upper bound on the Lipschitz constant of this cell's curved fracture faces.
+    /// Because `q = p - n * dot(p, n)` is strictly perpendicular to `n`, `||n + grad_t||_2 = sqrt(1 + ||grad_t||_2^2)`.
     pub fn lipschitz(self) -> f32 {
         if !(self.amp > 0.0) {
             return 1.0
         }
-        // `tu` and `tv` are orthogonal to `plane_n`, and `wave.z <= 1.15`; `1.65 * amp * freq`
-        // strictly bounds `|grad(conchoidal_offset)|`, so `1.0 + 1.65 * amp * freq` is sound.
-        1.0 + 1.65 * self.amp * self.freq
+        let gt = 1.88 * self.amp * self.freq
+        sqrt(1.0 + gt * gt)
     }
 
     /// How far `p` is outside the cell at the least (under 0 within it): its faces' greatest.
@@ -93,7 +92,7 @@ impl Cell {
         for j in 0..FRAGMENTS_MOST {
             if j < self.n {
                 let pl = self.planes[j]
-                let off = conchoidal_offset(p, pl.xyz, self.waves[j], self.amp, self.freq)
+                let off = conchoidal_offset(p, pl.xyz, self.phases[j], self.amp, self.freq)
                 d = max(d, dot(p, pl.xyz) - pl.w + off)
             }
         }
@@ -284,7 +283,7 @@ pub fn fragments_of<M: Field<Substance> + StateHash>(
     let wfreq = max(freq, 1.0)
     let none = Cell {
         planes: [vec4(0.0, 1.0, 0.0, -1.0e30); FRAGMENTS_MOST],
-        waves: [vec4(0.0); FRAGMENTS_MOST],
+        phases: [0.0; FRAGMENTS_MOST],
         seed: vec3(0.0),
         amp: 0.0,
         freq: wfreq,
@@ -293,12 +292,12 @@ pub fn fragments_of<M: Field<Substance> + StateHash>(
     var out = [Fragment { base, cell: none, cleave_k: 0.0 }; FRAGMENTS_MOST]
     for i in 0..n {
         var planes = [vec4(0.0); FRAGMENTS_MOST]
-        var waves = [vec4(0.0); FRAGMENTS_MOST]
+        var phases = [0.0; FRAGMENTS_MOST]
         var m: u32 = 0
         for j in 0..n {
             if j != i {
                 // Canonical unordered pair `(lo_idx, hi_idx)` guarantees `plane_ji == -plane_ij`
-                // and `wave_ji == -wave_ij` to the last IEEE-754 bit.
+                // and `phase_ji == -phase_ij` to the last IEEE-754 bit.
                 let lo_idx = min(i, j)
                 let hi_idx = max(i, j)
                 let w_canon = normalize(seeds[hi_idx] - seeds[lo_idx])
@@ -308,16 +307,15 @@ pub fn fragments_of<M: Field<Substance> + StateHash>(
                 let pair_key = seed.wrapping_mul(104729)
                     .wrapping_add(lo_idx.wrapping_mul(73856093))
                     .wrapping_add(hi_idx.wrapping_mul(19349663))
-                let phase = hashed(pair_key) * 6.2831853
-                let fscale = 0.85 + 0.30 * hashed(pair_key.wrapping_add(17))
+                let phase = 0.01 + hashed(pair_key) * 6.27
                 planes[m] = vec4(w_canon * sign, off_canon * sign)
-                waves[m] = vec4(phase, sign, fscale, 0.0)
+                phases[m] = phase * sign
                 m += 1
             }
         }
         out[i] = Fragment {
             base,
-            cell: Cell { planes, waves, seed: seeds[i], amp, freq: wfreq, n: m },
+            cell: Cell { planes, phases, seed: seeds[i], amp, freq: wfreq, n: m },
             cleave_k: 0.0,
         }
     }
