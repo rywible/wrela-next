@@ -58,6 +58,9 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_tape_v2(),
         validate_simd4_bit_exact(),
         validate_taylor2_enclosure(),
+        validate_pgo_isa_synthesis(),
+        validate_bvh_skip_soundness(),
+        validate_cell_egraph_resaturation(),
     ]
 }
 
@@ -722,6 +725,201 @@ pub fn run_differential_fuzz(count: usize) -> (usize, Option<String>) {
     }
 
     (failures, first_ce)
+}
+
+fn validate_pgo_isa_synthesis() -> PassValidationResult {
+    use crate::tape::isa_mine::SuperOpKind;
+    let mut max_err = 0.0f64;
+    let cases = 2000;
+    for i in 0..cases {
+        let a = ((i as f32) * 0.0371).sin() * 3.0;
+        let b = ((i as f32) * 0.0517).cos() * 3.0;
+        let t = ((i as f32) * 0.0193).sin() * 2.0;
+        let c = 0.15 + 0.0005 * (i % 100) as f32;
+        let checks = [
+            (SuperOpKind::AddC.eval_scalar(a, b, t, c), a + c),
+            (SuperOpKind::MulC.eval_scalar(a, b, t, c), a * c),
+            (SuperOpKind::Fms.eval_scalar(a, b, t, c), a * b - t),
+            (SuperOpKind::BoxAx.eval_scalar(a, b, t, c), a.abs() - c),
+            (SuperOpKind::SqAdd.eval_scalar(a, b, t, c), a * a + b * b),
+            (SuperOpKind::Len2.eval_scalar(a, b, t, c), (a * a + b * b).sqrt()),
+            (SuperOpKind::SatFma.eval_scalar(a, b, t, c), (a * b + t).clamp(0.0, 1.0)),
+        ];
+        for (got, want) in checks {
+            let err = (f64::from(got) - f64::from(want)).abs();
+            max_err = max_err.max(err);
+            if err > 1e-5 {
+                return PassValidationResult {
+                    pass_name: "tape::isa_mine::pgo_superops".into(),
+                    cases_checked: i + 1,
+                    max_abs_err: err,
+                    passed: false,
+                    failure_detail: Some(format!("superop mismatch got={got} want={want}")),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::isa_mine::pgo_superops".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_bvh_skip_soundness() -> PassValidationResult {
+    use crate::tape::bvh::{
+        BvhLeaf, SoundAabb, build_sah_bvh, emit_aabb_lower_bound_insts, eval_bvh_tape_v3,
+        pack_skip_if_gt,
+    };
+    use crate::tape::isa_mine::{OP_ADD_C, OP_BOX_AX};
+    let parts: [([f32; 3], [f32; 3]); 8] = [
+        ([-3.0, 0.0, -3.0], [0.5, 0.6, 0.5]),
+        ([3.0, 0.0, -3.0], [0.6, 0.4, 0.5]),
+        ([-3.0, 0.0, 3.0], [0.4, 0.7, 0.4]),
+        ([3.0, 0.0, 3.0], [0.5, 0.5, 0.6]),
+        ([-1.0, 2.0, 0.0], [0.4, 0.4, 0.4]),
+        ([1.0, 2.0, 0.0], [0.5, 0.3, 0.5]),
+        ([0.0, -1.5, -2.0], [0.7, 0.3, 0.4]),
+        ([0.0, -1.5, 2.0], [0.4, 0.3, 0.7]),
+    ];
+    let pack1c = |code: u32, dst: u32, a: u32, imm: f32| -> (u32, u32) {
+        (code | ((dst & 0x1FF) << 7) | ((a & 0xFF) << 16), imm.to_bits())
+    };
+    let pack2 = |code: u32, dst: u32, a: u32, b: u32| -> (u32, u32) {
+        (code | ((dst & 0x1FF) << 7) | ((a & 0xFF) << 16) | ((b & 0xFF) << 24), 0)
+    };
+    let emit_box = |out: &mut Vec<(u32, u32)>, c: [f32; 3], h: [f32; 3], dst_d: u32| {
+        out.push(pack1c(OP_ADD_C, 10, 0, -c[0]));
+        out.push(pack1c(OP_BOX_AX, 10, 10, h[0]));
+        out.push(pack1c(OP_ADD_C, 11, 1, -c[1]));
+        out.push(pack1c(OP_BOX_AX, 11, 11, h[1]));
+        out.push(pack1c(OP_ADD_C, 12, 2, -c[2]));
+        out.push(pack1c(OP_BOX_AX, 12, 12, h[2]));
+        out.push(pack2(9, 13, 10, 3));
+        out.push(pack2(9, 14, 11, 3));
+        out.push(pack2(9, 15, 12, 3));
+        out.push((33 | (16 << 7) | (13 << 16), 0));
+        out.push(pack2(9, 17, 10, 11));
+        out.push(pack2(9, 17, 17, 12));
+        out.push(pack2(8, 17, 17, 3));
+        out.push(pack2(4, dst_d, 16, 17));
+    };
+    let mut leaves: Vec<BvhLeaf> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, &(c, h))| BvhLeaf {
+            node: i as u32,
+            aabb: SoundAabb::full(
+                [c[0] - h[0], c[1] - h[1], c[2] - h[2]],
+                [c[0] + h[0], c[1] + h[1], c[2] + h[2]],
+            )
+            .unwrap(),
+            blend_k: 0.0,
+        })
+        .collect();
+    let _tree = build_sah_bvh(&mut leaves, true);
+    let mut bvh = vec![
+        (0u32 | (0 << 7), 0),
+        (1u32 | (1 << 7), 0),
+        (2u32 | (2 << 7), 0),
+        (3u32 | (3 << 7), 0.0f32.to_bits()),
+    ];
+    let mut lin = bvh.clone();
+    lin.push((3u32 | (4 << 7), 1.0e30f32.to_bits()));
+    for (idx, l) in leaves.iter().enumerate() {
+        let (c, h) = parts[l.node as usize];
+        emit_box(&mut lin, c, h, 18);
+        lin.push(pack2(8, 4, 4, 18));
+        if idx == 0 {
+            emit_box(&mut bvh, c, h, 4);
+        } else {
+            emit_aabb_lower_bound_insts(&mut bvh, l.aabb, 0, 1, 2, 5, 6);
+            let spc = bvh.len();
+            bvh.push((0, 0));
+            emit_box(&mut bvh, c, h, 18);
+            bvh.push(pack2(8, 4, 4, 18));
+            bvh[spc] = pack_skip_if_gt((bvh.len() - spc - 1) as u32, 6, 4, 0.0);
+        }
+    }
+    let mut max_err = 0.0f64;
+    let cases = 4096;
+    for i in 0..cases {
+        let p = [
+            ((i % 16) as f32 - 7.5) * 0.7,
+            (((i / 16) % 16) as f32 - 7.5) * 0.4,
+            ((i / 256) as f32 - 7.5) * 0.7,
+        ];
+        let (dl, _) = eval_bvh_tape_v3(&lin, 4, p);
+        let (db, _) = eval_bvh_tape_v3(&bvh, 4, p);
+        let err = (f64::from(dl) - f64::from(db)).abs();
+        max_err = max_err.max(err);
+        if err > 1e-6 {
+            return PassValidationResult {
+                pass_name: "tape::bvh::skip_if_gt".into(),
+                cases_checked: i + 1,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("BVH mismatch at {p:?}: lin={dl} bvh={db}")),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::bvh::skip_if_gt".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_cell_egraph_resaturation() -> PassValidationResult {
+    use crate::tape::cell_opt::resaturate_cell_ssa;
+    use crate::tape::v3::{SubtapeTable, compile_ssa_v3, eval_tape_v3};
+    use crate::tape::{CellBox3, OpCode, SsaOp, TapeSsa};
+
+    let ssa = TapeSsa {
+        ops: vec![
+            SsaOp { op: OpCode::InputX, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::Abs, args: vec![0], imm_bits: 0 },
+            SsaOp { op: OpCode::Sin, args: vec![0], imm_bits: 0 },
+            SsaOp { op: OpCode::Add, args: vec![1, 2], imm_bits: 0 },
+        ],
+        outputs: vec![3],
+        const_pool: Vec::new(),
+    };
+    let cell = CellBox3 { lo: [0.3, -0.5, -0.5], hi: [0.6, 0.5, 0.5], voxel_size: 0.02 };
+    let (opt, _) = resaturate_cell_ssa(&ssa, cell);
+    let base_t = compile_ssa_v3(&ssa).unwrap();
+    let opt_t = compile_ssa_v3(&opt).unwrap();
+    let sub = SubtapeTable::new();
+    let mut max_err = 0.0f64;
+    let cases = 512;
+    for i in 0..cases {
+        let u = (i as f32 + 0.5) / (cases as f32);
+        let p = [cell.lo[0] + u * (cell.hi[0] - cell.lo[0]), 0.0, 0.0];
+        let a = eval_tape_v3(&base_t, &sub, p, [0.0; 3], 0.0)[0];
+        let b = eval_tape_v3(&opt_t, &sub, p, [0.0; 3], 0.0)[0];
+        let err = (f64::from(a) - f64::from(b)).abs();
+        max_err = max_err.max(err);
+        if err > 5e-5 {
+            return PassValidationResult {
+                pass_name: "tape::cell_opt::resaturate".into(),
+                cases_checked: i + 1,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("cell resat err {err} at {p:?}: {a} vs {b}")),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::cell_opt::resaturate".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
 }
 
 /// Runs both translation validation and `fuzz_count` differential fuzzing programs.

@@ -24,6 +24,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 pub mod algebras;
+pub mod bvh;
+pub mod cell_opt;
+pub mod isa_mine;
 pub mod v3;
 
 /// Tape ISA v2 8-bit opcodes packed into 64-bit (`vec2u`) instructions:
