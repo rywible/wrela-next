@@ -80,7 +80,11 @@ All targets hold on desktop Chrome, Safari, and Firefox, on the headless native 
 | Immutable Engine | The fixed compiled WGSL and WASM runtime that owns transport, spatial indexing, VRAM/WASM memory management, lighting/upscaling passes, IO/UI, and the Tape v3 VM. |
 | Tape World | All game content and physical rules expressed as content-addressed Tapes: geometry, materials, parametric bodies, spells, destruction, sky/media, force fields, material reactions, and procedural audio. |
 | Reaction Tape | A pure, deterministic state-transition Tape `(matter_a, matter_b, energy) -> (d_temp, d_phase, new_matter, force)` defining physical and magical matter interactions for a season. |
-| Tape v3 | The 64-bit accumulator-hybrid, warp-binned, subroutine-capable bytecode ISA executed by universal `O(1)` GPU and CPU interpreters. |
+| Tape v3 | The 64-bit accumulator-hybrid, warp-binned, subroutine-capable World-State ISA executed by universal `O(1)` GPU and CPU interpreters. |
+| Symmetry Opcode | A domain-native Tape v3 coordinate instruction (`FOLD_SYMM`, `MOD_CELL`, `MOD_POLAR`) that folds or tiles space in one op and emits a cell ID for unique per-instance wear or variation. |
+| Scale Slice | A physical feature-size threshold (`SKIP_IF_SCALE_LT(lambda)`) inside a Tape so coarse queries (GI, collision, distant silhouettes) skip fine detail automatically from the same bytecode. |
+| World Merkle DAG | An immutable content-addressed graph of SHA-256 Tape nodes linking base terrain to timestamped destruction and spell splices for minimal delta sync and local GPU Echoes (`docs/lore.md` §2). |
+| Ward Mask | A VM-enforced capability guard (`MASK_OUTSIDE_WARD`) preventing any spell or reaction Tape from mutating matter inside a living caster's true-name ward (`docs/lore.md` §2). |
 | Accumulator Hybrid | A Tape register architecture where three hardware-pinned registers (`acc`, `tos`, `nos`) satisfy most operands without dynamic register-array indexing. |
 | Subtape | A content-addressed, SHA-256-deduplicated bytecode subroutine invoked via `CALL_SUBTAPE` from multiple Kind or Cell Tapes. |
 | Multi-Algebra VM | A fixed set of universal interpreters that execute one unchanged Tape v3 buffer under different value domains (scalar, adjoint, ray-jet, interval, affine, SIMD packet, dual, filtered). |
@@ -246,10 +250,12 @@ Goal: make the universal `O(1)` Tape VM reach `85% to 95%` of native specialized
 3. **Add 1-pass `var<workgroup>` Warp Binning for Lockstep Execution (`lib/engine/march/store/finish.wrela`, `boxes.wrela`).**
    - Sort active pixels/rays inside each `8x8` or `16x16` tile by `(tape_id, cell_tape_id)` using a 1-pass `var<workgroup>` histogram and prefix sum.
    - Execute binned warps in lockstep so every lane shares the same `pc` and `opcode`, making `switch(op)` a uniform scalar branch and `tapes[pc]` a single uniform L1/constant broadcast.
-4. **Add 4-Wide Packet Execution, Software Pipelining, and `CALL_SUBTAPE` Sharing (`toolchain/ir/src/tape/`, `lib/engine/march/store/tape.wrela`).**
+4. **Add 4-Wide Packet Execution, Software Pipelining, `CALL_SUBTAPE`, Symmetry Opcodes, and Scale Slicing (`toolchain/ir/src/tape/`, `lib/engine/march/store/tape.wrela`).**
    - Add a 4-wide `vec4f` packet loop for brick baking (`store_stuff`) and 2×2 screen quads, amortizing instruction fetch and decode by `4x`.
    - Prefetch `next_word = tapes[pc + 1]` while executing `cur_word` to hide memory latency behind ALU.
    - Add `CALL_SUBTAPE(sub_off, sub_len, arg_base)` (non-recursive, max call depth `2` so static work bounds stay trivial) backed by a SHA-256 content-addressed subroutine table so shared noise, grain, wear, and primitive blocks fit inside `<= 64 KiB` of GPU L1/L2 cache.
+   - Add domain-native **Symmetry and Repetition Opcodes** (`FOLD_SYMM` for reflection planes, `MOD_CELL` for bounded lattice repetition with `cell_id` output, `MOD_POLAR` for radial repetition with `sector_id` output) with exact analytical Lipschitz and interval rules, shrinking repeated architecture and crystals by `10x to 100x` while preserving unique per-cell wear.
+   - Add **Semantic Scale Slicing (`SKIP_IF_SCALE_LT(lambda, jump_off)`)** so coarse queries (horizon silhouettes, collision hulls, coarse GI, shadow rays) skip instructions finer than their footprint `sigma` inside the exact same Tape, retiring the separate manual `coarse` vs `fine` distance tape pair in `KIND_TAPE_VECS`.
 
 ### Done when
 
@@ -277,7 +283,7 @@ Goal: eliminate redundant derived Tape bytecode buffers and unlock GPU-side surv
    - **Algebra 6 — Forward Time/Pose Dual (`(f, df/dt)`):** propagate a 1-lane tangent seed from tagged parameter inputs to compute exact analytical surface velocities on animated or morphing Tapes.
    - **Algebra 7 — Automatic Scale-Space Filtered (`(val, width)`):** propagate local footprint width directly through discontinuous opcodes (`STEP`, `FRACT`, `SMOOTHSTEP`, `NOISE3_FAST`, `FBM3_LOD`), removing the separate pre-derived `tape_filtered_sized` bytecode stream.
 2. **Retire duplicate Tape streams (`lib/engine/march/store/tape.wrela`).**
-   - Collapse separate filtered-substance and finite-difference evaluation paths onto the single canonical Kind/Cell Tape header.
+   - Collapse separate fine/coarse distance tapes, filtered-substance tapes, and finite-difference evaluation paths onto the single scale-sliced canonical Kind/Cell Tape header so visual surfaces, shadows, GI proxies, and collision hulls stay mathematically identical at every scale.
 
 ### Done when
 
@@ -351,16 +357,18 @@ Goal: turn Tapes into mutable, self-optimizing GPU data structures supporting in
 
 ### Check first
 
-1. Add a stress test applying 1,000 consecutive dynamic CSG craters, fractures, and spell burns to a live Kind, asserting `0` holes, `<= 0.3 ms` GPU splice latency per edit, bounded VRAM growth, and exact normals on every carved edge.
+1. Add a stress test applying 1,000 consecutive dynamic CSG craters, fractures, and spell burns to a live Kind, asserting `0` holes, `<= 0.3 ms` GPU splice latency per edit, bounded VRAM growth, exact normals on every carved edge, and valid `parent_hash` Merkle DAG traversal for local GPU Echoes.
 2. Add a GPU backprop LOD benchmark measuring silhouette error (`<= 1.0` pixel) and op-count compression ratio (`>= 10x`) when fitting distant LOD Tapes from hero Kinds.
 
 ### Work
 
-1. **Implement GPU-Resident Tape Splicing and Copy-on-Write Cell Headers (`lib/engine/march/store/splice.wrela`).**
+1. **Implement GPU-Resident Tape Splicing and the World Merkle DAG (`lib/engine/march/store/splice.wrela`).**
    - Allocate a ring-buffered GPU dynamic Tape heap inside the existing `tapes` storage buffer (`O(1)` bindings).
+   - Tag every spliced Cell Tape node with its immutable `parent_hash` and simulation tick timestamp, forming a content-addressed **World Merkle DAG** over all persistent destruction and spell edits.
    - When a destruction event, carve, or spell contact occurs in a bounding sphere/box:
      - Use Algebra 4 (GPU Interval Tape interpreter) to find only the intersecting survey cells.
      - Append a compact 6-to-12-op spliced Cell Tape (`CALL_SUBTAPE(old_cell)` + `smax(old, -crater)` or `smin + thermal_phase_blend`) directly in a compute shader and atomically swap the cell's Tape pointer.
+   - Support local GPU **Temporal Echoes (`docs/lore.md` §2)** by evaluating an earlier `parent_hash` Tape pointer inside a bounded query sphere with zero extra scene copies.
    - Maintain infinite geometric zoom resolution and exact analytical normals (via Algebra 2) on every fractured or melted edge with zero CPU roundtrip.
 2. **Implement Differentiable GPU Tape Compression and Dynamic-to-Static Freezing (`lib/engine/march/store/fit_tape.wrela`).**
    - Use Algebra 2 (in-place reverse-mode backprop on `consts[0..K]`) inside a compute pass running 32 to 64 steps of Adam/L-BFGS to fit compact 20-to-32-op distant LOD Tapes to expensive 1,000+ op hero Kinds.
@@ -383,7 +391,7 @@ Goal: make Wrela's core game design (`docs/lore.md` — live spoken spell langua
 
 1. Add a latency and safety benchmark compiling 1,000 randomly composed spell sentences and duel parry combinations inside WASM, asserting p99 compile time `<= 200 us`, `100%` pass rate on static work/Lipschitz/NaN safety certification, and `<= 1,200 B` compressed payload size.
 2. Add a security/information-leakage test confirming that server-compiled spell and reaction Tapes contain zero secret vocabulary seed bytes or un-folded rule tables.
-3. Add a zero-patch content streaming test confirming that a client running an unchanged engine binary loads a newly authored biome Kind, spell, and Reaction Tape from the server with `0` new WebGPU pipelines.
+3. Add a zero-patch content streaming and invariant test confirming that a client running an unchanged engine binary loads a newly authored biome Kind, spell, Reaction Tape, and Merkle-diff edit stream from the server with `0` new WebGPU pipelines, `0` energy/mass conservation violations, and `0` mutations inside any active caster's `MASK_OUTSIDE_WARD` volume.
 
 ### Work
 
@@ -391,13 +399,15 @@ Goal: make Wrela's core game design (`docs/lore.md` — live spoken spell langua
    - Factor a `no_std`-compatible subset (`<= 60 KiB` Brotli WASM) of Structured SSA -> fuel-bounded E-Graph (`MAX_ENODES = 512`, `MAX_ITERS = 3`) -> Tape v3 compiler -> Interval/Lipschitz/StaticCost certifier.
    - Compile composed runtime spell ASTs (including live duel parries that combine two spell fields into a third physical interaction, such as lightning through sand producing glowing glass fulgurite) into certified Tape v3 bytecode in `<= 200 us`.
    - Reject or automatically clamp any expression exceeding the static work budget or Lipschitz cap before uploading to the GPU `tapes` buffer.
-2. **Implement Seasonal Material-Reaction Tapes (`lib/engine/matter/edits.wrela`, `game/rules/`).**
+2. **Implement Seasonal Material-Reaction Tapes with ISA-Enforced Conservation and Ward Masks (`lib/engine/matter/edits.wrela`, `game/rules/`).**
    - Express physical and magical matter interactions as pure deterministic state-transition Tapes `(matter_a, matter_b, energy, temp, charge) -> (d_temp, d_phase, new_matter, impulse)` (for example lightning + sand -> molten glass -> cooling fulgurite shards).
+   - Enforce physical invariants directly in the Reaction Tape ISA: restrict energy and mass mutation strictly to conserving opcodes (`TRANSFER(src, dst, delta)` and `CONVERT_PHASE(energy_in -> thermal + kinetic + light)`) and enforce a VM-level **`MASK_OUTSIDE_WARD`** capability guard so no spell or reaction Tape can ever mutate matter inside a living caster's true-name ward (`docs/lore.md` §2).
    - Execute Reaction Tapes identically on server WASM, client prediction WASM, and GPU thermal/contact passes so every three-month season can introduce new elemental chemistry without changing the Immutable Engine binary.
-3. **Implement Zero-Knowledge Server-to-Client World, Spell, and Reaction Tape Streaming (`lib/std/net.wrela`, `game/rules/`).**
+3. **Implement Zero-Knowledge Server-to-Client World, Spell, and Merkle-Diff Tape Streaming (`lib/std/net.wrela`, `game/rules/`).**
    - On the authoritative server, bind the secret season vocabulary seed and material resonance constants as compile-time constants into the spell or reaction IR, then run constant folding + partial evaluation + Tape v3 emission.
    - Stream the resulting SHA-256-addressed, self-contained physical Tape (`300 B to 1,200 B`, single MTU packet) over WebRTC/WebSocket to nearby clients.
-   - Clients verify the Tape's static work budget and `pair_id` header in `<= 10 us`, upload it directly into the live `O(1)` GPU `tapes` buffer, and render full-physics caustics, refraction, melting, and fracture with zero WebGPU pipeline creation and zero exposure of the secret season seed.
+   - Synchronize reconnecting or traveling clients against the **World Merkle DAG** by transferring only missing SHA-256 Tape edit nodes (kilobytes to sync days of world battles and Cataclysm scars).
+   - Clients verify the Tape's static work budget, conservation/ward mask validity, and `pair_id` header in `<= 10 us`, upload it directly into the live `O(1)` GPU `tapes` buffer, and render full-physics caustics, refraction, melting, and fracture with zero WebGPU pipeline creation and zero exposure of the secret season seed.
 
 ### Done when
 
