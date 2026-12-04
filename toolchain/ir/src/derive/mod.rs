@@ -12,9 +12,12 @@ pub mod ad;
 mod affine;
 mod exits;
 pub mod interval;
+pub mod jet;
 mod lipschitz;
 pub mod literal;
+pub mod rev_ad;
 pub mod tape;
+pub mod taylor2;
 
 pub use interval::Report;
 pub use literal::literal_gradient;

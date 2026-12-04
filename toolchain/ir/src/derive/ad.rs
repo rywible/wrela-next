@@ -1757,9 +1757,96 @@ impl Ad<'_> {
     }
 }
 
+/// 2nd-order analytic discontinuity filter width combining first-order footprint width `w_lin`
+/// with the quadratic curvature bound from [`super::taylor2::Taylor2`] across a footprint of
+/// half-width `footprint_r`.
+///
+/// Near curved ridges, valleys, or grazing surfaces where the first-order gradient vanishes
+/// (`w_lin -> 0`) while the second-order Hessian is nonzero, linear box-filtering underestimates
+/// the signal excursion across the pixel footprint and aliases. Adding the Taylor-2 quadratic
+/// excursion `0.5 * hessian_bound * r^2` in quadrature keeps exact zero-width behavior when
+/// `footprint_r == 0` and widens smoothly on curved transitions without supersampling.
+pub fn curvature_adjusted_width(w_lin: f64, model: &super::taylor2::Taylor2, footprint_r: f64) -> f64 {
+    let r = footprint_r.abs();
+    if r == 0.0 {
+        return w_lin.abs();
+    }
+    // Spectral/Frobenius bound on the quadratic variation `|u^T H u| + e` over `[-1, 1]^3`.
+    let q_excursion = model.h_diag[0].abs()
+        + model.h_diag[1].abs()
+        + model.h_diag[2].abs()
+        + model.h_off[0].abs()
+        + model.h_off[1].abs()
+        + model.h_off[2].abs()
+        + model.e.max(0.0);
+    let w_curv = q_excursion * r.min(1.0);
+    (w_lin * w_lin + w_curv * w_curv).sqrt().max(NARROWEST)
+}
+
+/// 2nd-order curvature-aware box-filtered `step(edge, x)`.
+pub fn filtered_step_taylor2(x: f64, edge: f64, w_lin: f64, model: &super::taylor2::Taylor2, footprint_r: f64) -> f64 {
+    let w = curvature_adjusted_width(w_lin, model, footprint_r);
+    (((x - edge) / w) + 0.5).clamp(0.0, 1.0)
+}
+
+/// 2nd-order curvature-aware box-filtered `fract(x)`.
+pub fn filtered_fract_taylor2(x: f64, w_lin: f64, model: &super::taylor2::Taylor2, footprint_r: f64) -> f64 {
+    let w = curvature_adjusted_width(w_lin, model, footprint_r);
+    let f = x - x.floor();
+    let h = 0.5 * w;
+    if w < 1.0 {
+        let below = (h - f).max(0.0);
+        let past = (h - (1.0 - f)).max(0.0);
+        f + (below - past) / w
+    } else {
+        let int_fract = |u: f64| {
+            let fl = u.floor();
+            let fr = u - fl;
+            0.5 * (fl + fr * fr)
+        };
+        (int_fract(f + h) - int_fract(f - h)) / w
+    }
+}
+
+/// 2nd-order curvature-aware box-filtered `smoothstep(e0, e1, x)`.
+pub fn filtered_smoothstep_taylor2(
+    e0: f64,
+    e1: f64,
+    x: f64,
+    w_lin: f64,
+    model: &super::taylor2::Taylor2,
+    footprint_r: f64,
+) -> f64 {
+    let w = curvature_adjusted_width(w_lin, model, footprint_r);
+    let span = (e1 - e0).abs().max(NARROWEST);
+    let eff_span = (span * span + w * w).sqrt();
+    let mid = 0.5 * (e0 + e1);
+    let t = ((x - (mid - 0.5 * eff_span)) / eff_span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curvature_aware_filter_attenuates_ridge_aliasing_where_first_order_vanishes() {
+        // Quadratic ridge `f(x) = 8 * x^2` on `[-0.25, 0.25]`: at `x = 0`, linear gradient is 0,
+        // so 1st-order `w_lin = 0` would leave `step(0.05, f(x))` unfiltered.
+        let model = super::super::taylor2::Taylor2::axis(0, -0.25, 0.25)
+            .sqr(Target::Gpu)
+            .scale(8.0, Target::Gpu);
+        let w = curvature_adjusted_width(0.0, &model, 0.25);
+        assert!(w > 0.05, "2nd-order curvature must widen filter at ridge crest: w={w}");
+        let s = filtered_step_taylor2(0.0, 0.05, 0.0, &model, 0.25);
+        assert!(s > 0.0 && s < 0.5, "filtered step must smoothly straddle ridge: s={s}");
+        // Zero footprint preserves exact point evaluation.
+        assert_eq!(curvature_adjusted_width(0.0, &model, 0.0), 0.0);
+        let fr = filtered_fract_taylor2(0.0, 0.0, &model, 0.25);
+        assert!(fr > 0.0 && fr < 1.0, "filtered fract should smooth across jump: fr={fr}");
+        let ss = filtered_smoothstep_taylor2(0.0, 0.1, 0.05, 0.0, &model, 0.25);
+        assert!((ss - 0.5).abs() < 1e-6);
+    }
 
     #[test]
     fn f64_vector_normalization_has_a_valid_derivative() {
