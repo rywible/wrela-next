@@ -324,11 +324,12 @@ pub struct LayerSpec: Copy + GpuData + Eq + StateHash {
     pub pat: Pattern2D,
     /// Material piece ID for `Story::piece`.
     pub piece: u32,
-    /// Minimum clearance above raw body hull (encoded as mm * 1000? stored in `min_clear`).
+    /// Minimum clearance above raw body hull (m).
     pub min_clear: f32,
-    /// Padding for 16-byte alignment.
-    pub _pad0: f32,
-    pub _pad1: f32,
+    /// Sculpted radial knife-pleat / vertical drapery flute count (`0` disabled).
+    pub pleat_count: f32,
+    /// Sculpted radial knife-pleat relief depth (m, `0` disabled).
+    pub pleat_depth: f32,
 }
 
 /// Builds a strictly 1-Lipschitz body-relative `LayerSpec` around bone segment `a -> b`.
@@ -358,6 +359,8 @@ pub fn layer_spec(
     rim_thick: f32 = 0.004,
     rim_piece: u32 = 0,
     min_clear: f32 = 0.003,
+    pleat_count: f32 = 0.0,
+    pleat_depth: f32 = 0.0,
 ) -> LayerSpec {
     let ab = b - a
     let len = max(length(ab), 1.0e-4)
@@ -391,8 +394,17 @@ pub fn layer_spec(
         0.0
     }
 
-    let g_xz = g_flare_xz + g_wrap_xz
-    let g_y = g_ease_y + g_cinch_y + g_wrap_y
+    let pc = max(pleat_count, 0.0)
+    let pd = max(pleat_depth, 0.0)
+    let g_pleat_xz = if pc > 0.5 && pd > 1.0e-5 {
+        pd * (0.5 / rd + 0.52 * pc / max(rd * 2.2, 0.060))
+    } else {
+        0.0
+    }
+    let g_pleat_y = if pc > 0.5 && pd > 1.0e-5 { pd * (5.2 / len) } else { 0.0 }
+
+    let g_xz = g_flare_xz + g_wrap_xz + g_pleat_xz
+    let g_y = g_ease_y + g_cinch_y + g_wrap_y + g_pleat_y
     let l_wall = (1.0 + sqrt(g_xz * g_xz + g_y * g_y)) * 1.02
     let inv_l_wall = 1.0 / max(l_wall, 1.0)
     let rp = if rim_piece == 0 { piece } else { rim_piece }
@@ -408,8 +420,8 @@ pub fn layer_spec(
         pat,
         piece,
         min_clear: max(min_clear, 0.001),
-        _pad0: 0.0,
-        _pad1: 0.0,
+        pleat_count: pc,
+        pleat_depth: pd,
     }
 }
 
@@ -432,6 +444,55 @@ impl LayerSpec {
         }
     }
 
+    /// Conservative world/part-space `Bound` enclosing this layer over bridged body bound `br_b`.
+    /// Clamps upward-vertical axial bounds (`v_lo..v_hi`) and narrow-radius layers (`r_cap`, e.g.
+    /// high standing collars) so a collar never bloats the lower-thorax or ribcage AABB.
+    pub fn tight_bound(self, br_b: Bound) -> Bound {
+        let (lp, hp) = self.bound_pads()
+        var lo = br_b.lo - lp
+        var hi = br_b.hi + hp
+        let ax = self.inv_rot.inverse().rotate(vec3(0.0, 1.0, 0.0))
+        if ax.y > 0.85 {
+            let a = self.a_len.xyz
+            let vlo = a.y + self.pat.v_limits.x - abs(self.pat.v_limits.z) - self.shell_p.y - 0.004
+            let vhi = a.y + self.pat.v_limits.y + abs(self.pat.v_limits.w) + self.shell_p.y + 0.004
+            lo.y = max(lo.y, vlo)
+            hi.y = min(hi.y, vhi)
+            let r_lim = self.pat.inv_lip.w + lp.x + 0.004
+            lo.x = max(lo.x, a.x - r_lim)
+            hi.x = min(hi.x, a.x + r_lim)
+            lo.z = max(lo.z, a.z - r_lim)
+            hi.z = min(hi.z, a.z + r_lim)
+        }
+        let lo_c = min(lo, hi)
+        let hi_c = max(lo, hi)
+        Bound::boxed(lo_c, hi_c, max(br_b.slope * self.rim_p.w * 0.96, 0.05))
+    }
+
+    /// Conservative `(lo_pad, hi_pad)` expansion beyond the underlying hull (m).
+    /// Pleats vanish at bone endpoints, and high-only / low-only layers (`v_lo > 0.02` or
+    /// `v_hi < len - 0.02` on upward-pointing vertical bones) do not pad the opposite end of `Y`.
+    pub fn bound_pads(self) -> (vec3, vec3) {
+        let base = self.max_expansion()
+        let ax = self.inv_rot.inverse().rotate(vec3(0.0, 1.0, 0.0))
+        let end_ease = max(self.ease_bez.x, self.ease_bez.z) +
+            abs(self.shell_p.z) +
+            abs(self.shell_p.w) +
+            self.cinch_p.w +
+            self.wrap_p.y +
+            self.rim_p.y +
+            0.002
+        if abs(ax.y) > 0.85 {
+            let y_pad = min(base, end_ease)
+            let vlo_eff = self.pat.v_limits.x - abs(self.pat.v_limits.z) - self.shell_p.y
+            let vhi_eff = self.pat.v_limits.y + abs(self.pat.v_limits.w) + self.shell_p.y
+            let y_lo = if ax.y > 0.85 && vlo_eff > 0.02 { 0.0 } else { y_pad }
+            let y_hi = if ax.y > 0.85 && vhi_eff < self.a_len.w - 0.02 { 0.0 } else { y_pad }
+            return (vec3(base, y_lo, base), vec3(base, y_hi, base))
+        }
+        (vec3(base), vec3(base))
+    }
+
     /// Conservative maximum radial outward expansion beyond the underlying hull (m).
     /// Note: hollow walls place their outer face at `ease_eff` (`(ease_eff - ht) + ht`), so
     /// `half_thick` does not expand past `ease_max`.
@@ -443,6 +504,7 @@ impl LayerSpec {
             abs(self.shell_p.w) +
             self.cinch_p.w +
             self.wrap_p.y +
+            self.pleat_depth +
             self.rim_p.y +
             0.002
     }
@@ -456,13 +518,13 @@ impl LayerSpec {
             self.shell_p.z * cos_d +
             self.shell_p.w * cos2_d
 
-        // Optional cinch + asymmetric gathered blousing (compact cubic Hermite).
+        // Optional cinch + asymmetric gathered blousing (compact parabolic band).
         if self.cinch_p.z > 1.0e-5 {
             let vlo = self.cinch_p.x
             let vhi = self.cinch_p.y
             let u0 = clamp((v_m - vlo + 0.018) * 27.777778, 0.0, 1.0)
             let u1 = clamp((vhi - v_m + 0.018) * 27.777778, 0.0, 1.0)
-            let in_band = u0 * u0 * (3.0 - 2.0 * u0) * u1 * u1 * (3.0 - 2.0 * u1)
+            let in_band = u0 * u1
             let t_top = clamp((v_m - vhi) * 19.84127, 0.0, 1.0)
             let bt = t_top * (1.0 - t_top)
             let t_bot = clamp((vlo - v_m) * 27.777778, 0.0, 1.0)
@@ -470,13 +532,17 @@ impl LayerSpec {
             ease += -self.cinch_p.z * in_band + self.cinch_p.w * 16.0 * (bt * bt + 0.55 * bb * bb)
         }
 
-        // Optional wrapped bands (asymmetric flat step ledges, zero sine waves).
+        // Optional wrapped bands or sculpted vertical knife-pleats (mutually exclusive per layer).
         if self.wrap_p.y > 1.0e-5 {
             let phase = v_m / self.wrap_p.x + self.wrap_p.z * atan2(q.x, q.z) * (1.0 / TAU)
             let f = phase - floor(phase)
             let r = self.wrap_p.w
             let ledge = if f < 1.0 - r { f / (1.0 - r) } else { (1.0 - f) / r }
             ease += damp * self.wrap_p.y * ledge
+        } else if self.pleat_count > 0.5 && self.pleat_depth > 1.0e-5 {
+            let p_env = max((vn - 0.11) * (0.89 - vn) * 6.57, 0.0)
+            let p_wave = 0.5 + 0.5 * cos(atan2(q.x, q.z) * self.pleat_count)
+            ease += damp * damp * p_env * self.pleat_depth * p_wave
         }
 
         let ease_eff = max(ease, self.min_clear)
@@ -536,6 +602,14 @@ impl LayerSpec {
             let (ledge, crease) = step_ledge(phase, self.wrap_p.w)
             ease += damp * self.wrap_p.y * ledge
             exp_ao += 0.16 * (ledge - 0.5) - 0.36 * crease
+        } else if self.pleat_count > 0.5 && self.pleat_depth > 1.0e-5 {
+            let rd = self.pat.inv_lip.z
+            let rho = sqrt(q.x * q.x + q.z * q.z)
+            let damp = rho / sqrt(rho * rho + rd * rd)
+            let p_env = max((vn - 0.11) * (0.89 - vn) * 6.57, 0.0)
+            let p_wave = 0.5 + 0.5 * cos(atan2(q.x, q.z) * self.pleat_count)
+            ease += damp * damp * p_env * self.pleat_depth * p_wave
+            exp_ao += p_env * (0.44 * (p_wave - 0.5) - 0.50 * smoothstep(0.36, 0.06, p_wave))
         }
 
         let ease_eff = max(ease, self.min_clear)
@@ -960,40 +1034,38 @@ pub fn tailored_segment<const B: u32, const A: u32>(
     let lc = min(layer_count, 4)
     var b = body.bound()
     var max_slack: f32 = 0.0
-    var max_exp: f32 = 0.0
-    var min_inv_l: f32 = 1.0
     if lc > 0 {
         max_slack = max(max_slack, l0.ease_bez.w)
-        max_exp = max(max_exp, l0.max_expansion())
-        min_inv_l = min(min_inv_l, l0.rim_p.w)
     }
     if lc > 1 {
         max_slack = max(max_slack, l1.ease_bez.w)
-        max_exp = max(max_exp, l1.max_expansion())
-        min_inv_l = min(min_inv_l, l1.rim_p.w)
     }
     if lc > 2 {
         max_slack = max(max_slack, l2.ease_bez.w)
-        max_exp = max(max_exp, l2.max_expansion())
-        min_inv_l = min(min_inv_l, l2.rim_p.w)
     }
     if lc > 3 {
         max_slack = max(max_slack, l3.ease_bez.w)
-        max_exp = max(max_exp, l3.max_expansion())
-        min_inv_l = min(min_inv_l, l3.rim_p.w)
     }
     if lc > 0 {
         let br_b = if max_slack > 1.0e-5 && body.count > 1 { body.bridged(max_slack).bound() } else { body.bound() }
-        let pad = vec3(max_exp)
-        var lo = br_b.lo - pad
-        var hi = br_b.hi + pad
+        var lb = l0.tight_bound(br_b)
+        if lc > 1 {
+            lb = lb.and(l1.tight_bound(br_b))
+        }
+        if lc > 2 {
+            lb = lb.and(l2.tight_bound(br_b))
+        }
+        if lc > 3 {
+            lb = lb.and(l3.tight_bound(br_b))
+        }
+        var lo = lb.lo
+        var hi = lb.hi
         if midline_clip > 0.0 {
             lo.x = max(lo.x, midline_clip)
         } else if midline_clip < 0.0 {
             hi.x = min(hi.x, midline_clip)
         }
-        let lb = Bound::boxed(lo, hi, max(br_b.slope * min_inv_l * 0.96, 0.05))
-        b = b.and(lb)
+        b = b.and(Bound::boxed(lo, hi, lb.slope))
     }
     if accent.count > 0 {
         let ab = accent.bound()

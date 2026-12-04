@@ -1,5 +1,7 @@
 // Woven textile finish: intrinsic `(u, v)` warp-and-weft yarn structure (zero world-space weave
-// swim in motion), organic fiber slub, hem stitching/piping from `Story::edge`, natural fold
+// swim in motion), macro couture weave motifs (diagonal herringbone twill, woven jacquard damask
+// brocade, puffed diamond matelasse quilting, plush deep-pile velvet), raised piping cord and
+// metallic-thread geometric hem/lapel embroidery from `Story::edge`, natural fold-valley velvet
 // darkening (`Story::exposure`), pressed seam/lining shading (`Story::depth`), and physical
 // grazing microfiber sheen (Estevez & Kulla, SIGGRAPH 2017 Charlie BRDF).
 
@@ -12,15 +14,26 @@ use std::field::{FieldFacts, Material, value_noise}
 use std::hash::StateHash
 use std::math::TAU
 
+/// Macro textile weave / surface craft motifs.
+pub const WEAVE_TWILL: u32 = 0
+pub const WEAVE_BROCADE: u32 = 1
+pub const WEAVE_QUILT: u32 = 2
+pub const WEAVE_VELVET: u32 = 3
+
 /// A woven cloth finish: primary dye albedo (linear), secondary heather/weft yarn tint, inverse
 /// thread pitch (`1/m`), weave sheen (`0` heavy matte wool to `1` smooth satin-silk), edge/crease
-/// wear (`0..1`), optional trim/stitch accent tint, and a noise seed.
+/// wear (`0..1`), optional border embroidery tint (`trim`), border width (`trim_w`, m), metallic
+/// thread weight (`trim_metal`, `0..1`), macro weave `motif`, and noise `seed`.
 pub struct Fabric: Copy + GpuData + Eq + StateHash {
     pub albedo: vec3,
     pub accent: vec3,
     pub inv_weave: f32,
     pub sheen: f32,
     pub wear: f32,
+    pub trim: vec3,
+    pub trim_w: f32,
+    pub trim_metal: f32,
+    pub motif: u32,
     pub seed: f32,
 }
 
@@ -32,6 +45,10 @@ pub fn fabric(
     weave: f32 = 0.0014,
     sheen: f32 = 0.26,
     wear: f32 = 0.35,
+    trim: vec3 = vec3(0.82, 0.62, 0.24),
+    trim_w: f32 = 0.0,
+    trim_metal: f32 = 0.0,
+    motif: u32 = WEAVE_TWILL,
     seed: f32 = 0.0,
 ) -> Fabric {
     Fabric {
@@ -40,6 +57,10 @@ pub fn fabric(
         inv_weave: 1.0 / max(weave, 1.0e-5),
         sheen: clamp(sheen, 0.0, 1.0),
         wear: clamp(wear, 0.0, 1.0),
+        trim,
+        trim_w: max(trim_w, 0.0),
+        trim_metal: clamp(trim_metal, 0.0, 1.0),
+        motif,
         seed,
     }
 }
@@ -58,14 +79,15 @@ impl Finish for Fabric {
     fn at(self, p: vec3, story: Story) -> Substance {
         let s = vec3(self.seed * 2.7, self.seed * 1.3, self.seed * 3.9)
         let has_uv = dot(story.uv, story.uv) > 1.0e-10
-        // Evaluate weave, slub, fuzz, and dye mottling in intrinsic `(u, v)` cloth coordinates
-        // whenever parameterized (zero world-space swimming on moving cloth), falling back to
-        // part-local 3D coordinates for unparameterized shapes.
-        let sample_p = if has_uv { vec3(story.uv.x, story.uv.y, self.seed * 0.37) } else { p }
-        let drift = value_noise(sample_p * 18.0 + s) * 0.32
+        // Evaluate weave, macro motif, embroidery, slub, and dye mottling in intrinsic `(u, v)`
+        // cloth coordinates whenever parameterized (zero world-space swimming on moving cloth).
+        let uv = if has_uv { story.uv } else { vec2(p.x + p.z * 0.7, p.y) }
+        let sample_p = if has_uv { vec3(uv.x, uv.y, self.seed * 0.37) } else { p }
+        let drift = value_noise(sample_p * 16.0 + s) * 0.26
+
+        // 1. Fine yarn warp/weft structure.
         let weave = if has_uv {
-            let q = (story.uv * self.inv_weave + vec2(drift)) * TAU
-            // True 2/2 twill woven structure aligned with garment warp (`v`) and weft (`u`).
+            let q = (uv * self.inv_weave + vec2(drift)) * TAU
             let warp = sin(q.x + q.y * 0.5)
             let weft = cos(q.y - q.x * 0.5)
             0.55 * warp * weft + 0.25 * sin(q.x) + 0.20 * cos(q.y)
@@ -76,66 +98,153 @@ impl Finish for Fabric {
             let warp_xz = sin(q.x + q.z * 0.5) * cos(q.z - q.x * 0.5)
             (warp_xy + warp_zy + warp_xz) * (1.0 / 3.0)
         }
-        // Yarn slub (slightly thicker spun fibers) and broad dye-vat mottling.
-        let slub = value_noise(vec3(sample_p.x * 95.0, sample_p.y * 32.0, sample_p.z * 95.0) + s * 1.4)
-        let fuzz = value_noise(sample_p * 340.0 + s * 2.1)
-        let vat = value_noise(sample_p * 9.0 + s * 0.6)
+
+        // 2. Macro couture surface relief that reads crisply at 1.5-3.5 m gameplay distance.
+        var motif_h: f32 = 0.0
+        var motif_luster: f32 = 0.0
+        var motif_ao: f32 = 0.0
+        if self.motif == WEAVE_TWILL {
+            // Tailored 14 mm diagonal herringbone chevron twill.
+            let col = floor(uv.x / 0.018)
+            let dir = if (i32(col) & 1) == 0 { 1.0 } else { -1.0 }
+            let rib = sin((uv.x * dir + uv.y * 1.15) * (TAU / 0.011))
+            let rib_fine = sin((uv.x * dir + uv.y * 1.15) * (TAU / 0.0042))
+            motif_h = 0.00034 * rib + 0.00014 * rib_fine
+            motif_luster = 0.14 * (0.5 + 0.5 * rib)
+        } else if self.motif == WEAVE_BROCADE {
+            // Aristocratic woven jacquard damask lattice: satin-woven diamond lozenge + medallion.
+            let g = vec2(uv.x, uv.y) / 0.036
+            let d1 = abs(fract(g.x + g.y) - 0.5) * 2.0
+            let d2 = abs(fract(g.x - g.y) - 0.5) * 2.0
+            let lattice = smoothstep(0.14, 0.04, min(d1, d2))
+            let cx = fract(g.x + g.y) - 0.5
+            let cy = fract(g.x - g.y) - 0.5
+            let r_med = sqrt(cx * cx + cy * cy)
+            let medallion = smoothstep(0.24, 0.14, r_med) * smoothstep(0.05, 0.12, r_med)
+            let broc = clamp(max(lattice, medallion * 0.90), 0.0, 1.0)
+            motif_h = 0.00046 * broc
+            motif_luster = 0.72 * broc
+        } else if self.motif == WEAVE_QUILT {
+            // Puffed diamond matelasse quilting: rounded linen pillows + deeply stitched channels.
+            let qg = vec2(uv.x, uv.y) / 0.032
+            let u_d = abs(fract(qg.x + qg.y) - 0.5) * 2.0
+            let v_d = abs(fract(qg.x - qg.y) - 0.5) * 2.0
+            let seam_d = min(u_d, v_d)
+            let pillow = sqrt(clamp(u_d * v_d, 0.0, 1.0))
+            let stitch_trough = smoothstep(0.14, 0.02, seam_d)
+            motif_h = 0.00105 * pillow - 0.00055 * stitch_trough
+            motif_ao = 0.34 * stitch_trough
+            motif_luster = 0.18 * pillow
+        } else {
+            // WEAVE_VELVET: brushed nap direction mottling with rich light-absorbing pile depth.
+            let nap = value_noise(vec3(sample_p.x * 24.0, sample_p.y * 14.0, sample_p.z * 24.0) + s * 1.1)
+            motif_h = 0.00022 * nap
+            motif_luster = 0.22 * smoothstep(-0.2, 0.65, nap)
+        }
+
+        // Yarn slub and broad artisan dye-vat mottling.
+        let slub = value_noise(vec3(sample_p.x * 85.0, sample_p.y * 28.0, sample_p.z * 85.0) + s * 1.4)
+        let fuzz = value_noise(sample_p * 280.0 + s * 2.1)
+        let vat = value_noise(sample_p * 7.5 + s * 0.6)
 
         let exposed = max(story.exposure, 0.0)
         let recess = max(-story.exposure, 0.0)
         let seam = clamp(story.depth * 140.0, 0.0, 1.0)
-        let satin = smoothstep(0.45, 0.90, self.sheen)
-        // Subtle tailored hem top-stitching 5 mm inward from pattern cut borders (`story.edge`).
-        let hem_band = if story.edge > 1.0e-4 {
-            let d_st = abs(story.edge - 0.0055)
-            let dash = smoothstep(0.15, 0.55, sin((story.uv.x + story.uv.y) * 900.0))
-            (1.0 - smoothstep(0.0005, 0.0014, d_st)) * (0.45 + 0.55 * dash)
-        } else {
-            0.0
+        let satin = smoothstep(0.42, 0.88, self.sheen)
+        let is_velvet = if self.motif == WEAVE_VELVET { 1.0 } else { 0.0 }
+
+        // 3. Tailored hem/lapel craft along `story.edge` (piping cord + woven geometric embroidery).
+        var trim_mask: f32 = 0.0
+        var trim_bump: f32 = 0.0
+        var trim_groove: f32 = 0.0
+        var hem_stitch: f32 = 0.0
+        if story.edge > 1.0e-4 {
+            let e = story.edge
+            if self.trim_w > 1.0e-4 && e < self.trim_w + 0.004 {
+                // Raised rolled piping cord at the cut edge (`0..3.6 mm`) + shadow welt beside it.
+                let pipe = 1.0 - smoothstep(0.0018, 0.0038, e)
+                let groove = smoothstep(0.0028, 0.0044, e) * (1.0 - smoothstep(0.0044, 0.0064, e))
+                // Woven geometric diamond/key embroidery frieze (`5.5 mm .. trim_w - 3.5 mm`).
+                let band_lo = 0.0055
+                let band_hi = max(self.trim_w - 0.0035, band_lo + 0.004)
+                let in_frieze = smoothstep(band_lo - 0.0008, band_lo + 0.0008, e) *
+                    (1.0 - smoothstep(band_hi - 0.0008, band_hi + 0.0008, e))
+                let band_t = clamp((e - band_lo) / max(band_hi - band_lo, 0.004), 0.0, 1.0)
+                let along = (uv.x + uv.y) / 0.015
+                let tri = abs(fract(along) - 0.5) * 2.0
+                let diamond = smoothstep(0.28, 0.08, abs(band_t - 0.5) * 2.0 - (1.0 - tri) * 0.78)
+                let rails = max(
+                    1.0 - smoothstep(0.06, 0.17, band_t),
+                    smoothstep(0.83, 0.94, band_t),
+                )
+                let key_pat = clamp(max(rails, diamond * 0.95), 0.0, 1.0)
+                // Fine inner runner line closing the embroidered border.
+                let runner = 1.0 - smoothstep(0.0007, 0.0017, abs(e - self.trim_w))
+                trim_mask = clamp(max(max(pipe * 0.92, in_frieze * key_pat), runner * 0.85), 0.0, 1.0)
+                trim_bump = 0.00095 * pipe + 0.00062 * (in_frieze * key_pat) + 0.00035 * runner - 0.00065 * groove
+                trim_groove = groove
+            } else {
+                // Clean tailored double-needle top-stitching (`5.5 mm` inward) on plain hems.
+                let d_st = abs(e - 0.0055)
+                let dash = smoothstep(0.10, 0.50, sin((uv.x + uv.y) * 520.0))
+                hem_stitch = (1.0 - smoothstep(0.0008, 0.0020, d_st)) * (0.45 + 0.55 * dash)
+            }
         }
 
-        // Blend primary dye with weft/heather yarn tint across the weave & slub.
-        let weft_mix = clamp(0.32 + 0.38 * weave + 0.16 * slub, 0.0, 1.0)
-        var albedo = mix(self.albedo, self.accent, weft_mix * 0.58)
-        albedo = albedo * (0.93 + 0.07 * vat + 0.05 * fuzz)
-        // Tactile nap & silk luster lift on taut drapery fold crests and crisp tailored hems.
-        let crest_lift = clamp(exposed * (0.42 + 0.38 * self.wear + 0.30 * satin), 0.0, 0.80)
-        let wool_hi = albedo * vec3(1.32, 1.31, 1.30) + vec3(0.014)
-        let silk_hi = mix(self.accent, albedo * vec3(1.48, 1.24, 1.20) + vec3(0.025, 0.005, 0.005), 0.55)
+        // 4. Dye albedo + woven motif contrast + fold crest/trough depth.
+        let weft_mix = clamp(0.30 + 0.36 * weave + 0.16 * slub + 0.34 * motif_luster, 0.0, 1.0)
+        var albedo = mix(self.albedo, self.accent, weft_mix * 0.62)
+        albedo = albedo * (0.92 + 0.08 * vat + 0.04 * fuzz)
+        // Tactile nap & silk luster lift on taut drapery fold crests and brocade motifs.
+        let crest_lift = clamp(exposed * (0.48 + 0.38 * self.wear + 0.34 * satin) + 0.28 * motif_luster, 0.0, 0.85)
+        let wool_hi = albedo * vec3(1.38, 1.36, 1.34) + vec3(0.012)
+        let silk_hi = mix(self.accent, albedo * vec3(1.55, 1.32, 1.24) + vec3(0.022, 0.010, 0.006), 0.52)
         albedo = mix(albedo, mix(wool_hi, silk_hi, satin), crest_lift)
-        // Subtle stitched hem accent.
-        albedo = mix(albedo, self.accent * 1.28 + vec3(0.012), hem_band * 0.42)
-        // Natural occlusion darkening inside pinched fold troughs and stitched seams (preserving
-        // dark-dye readability: < 0.02 only inside deep crevices).
-        let trough_dark = clamp(recess * (0.48 + 0.14 * satin), 0.0, 0.68)
-        albedo = albedo * (1.0 - trough_dark) * (1.0 - 0.32 * seam)
+        // Subtle stitched hem welt on untrimmed edges.
+        albedo = mix(albedo, self.accent * 1.30 + vec3(0.012), hem_stitch * 0.48)
+        // Deep velvet fold-valley occlusion and quilted/piped seam darkening.
+        let trough_dark = clamp(recess * (0.58 + 0.16 * satin + 0.12 * is_velvet) + motif_ao + 0.38 * trim_groove, 0.0, 0.78)
+        albedo = albedo * (1.0 - trough_dark) * (1.0 - 0.36 * seam)
 
-        // Tactile woven relief (m): fine twill yarn crossings on wool, sleeker luster on silk.
-        let weave_scale = mix(1.0, 0.42, satin)
-        let bump = (0.000135 * weave + 0.000048 * slub + 0.000024 * fuzz) * weave_scale -
-            0.00011 * seam + 0.00008 * hem_band
+        // Blend embroidered border (gold/bronze/silk thread) over the textile ground.
+        let thread_glint = 0.86 + 0.18 * sin((uv.x - uv.y) * 950.0)
+        let trim_col = self.trim * thread_glint * (1.0 - 0.25 * recess)
+        albedo = mix(albedo, trim_col, trim_mask)
 
-        // Matte heavy wool broadcloth (`0.78–0.92`) vs woven satin-silk (`0.42–0.56`).
-        let base_rough = mix(0.86, 0.46, satin)
-        let rough = clamp(
+        // 5. Tactile micro + macro surface height relief (m).
+        let weave_scale = mix(1.0, 0.45, satin)
+        let bump = (0.00020 * weave + 0.00007 * slub + 0.00003 * fuzz) * weave_scale +
+            motif_h -
+            0.00018 * seam +
+            0.00018 * hem_stitch +
+            trim_bump
+
+        // 6. Roughness & metallic breakup: matte broadcloth/velvet vs lustrous brocade/silk vs gleaming metallic embroidery!
+        let base_rough = mix(mix(0.84, 0.90, is_velvet), 0.38, satin)
+        let cloth_rough = clamp(
             base_rough -
-                (0.07 + 0.06 * satin) * exposed -
+                (0.09 + 0.07 * satin) * exposed -
+                0.18 * motif_luster -
                 0.04 * weave * weave_scale +
-                (0.07 + 0.14 * satin) * recess +
+                (0.08 + 0.14 * satin) * recess +
                 0.05 * fuzz * weave_scale,
-            0.40,
-            0.95,
+            0.30,
+            0.94,
         )
-        // `ior` in [1.535..1.58] and `subsurface` in [0.055..0.135] activate the physical Charlie
-        // grazing microfiber sheen lobe in `Substance::scatters` and `Substance::ambient`.
+        let trim_rough = mix(0.36, 0.24, self.trim_metal)
+        let rough = mix(cloth_rough, trim_rough, trim_mask)
+        let metallic = trim_mask * self.trim_metal
+
+        // `ior` in [1.535..1.58] and `subsurface` in [0.06..0.14] drive the Charlie grazing sheen
+        // lobe in `Substance::scatters` and `Substance::ambient` (suppressed automatically on metallic trim).
         Substance {
-            albedo: clamp(albedo, vec3(0.0), vec3(0.88)),
+            albedo: clamp(albedo, vec3(0.0), vec3(0.92)),
             roughness: rough,
             emits: vec3(0.0),
-            metallic: 0.0,
-            ior: mix(1.54, 1.58, satin),
+            metallic,
+            ior: mix(1.545, 1.58, satin),
             transmission: 0.0,
-            subsurface: mix(0.055, 0.135, self.sheen),
+            subsurface: mix(0.065, 0.140, max(self.sheen, is_velvet * 0.75)) * (1.0 - metallic),
             coat: 0.0,
             micro: 0.0,
             bump,
@@ -148,8 +257,8 @@ impl Finish for Fabric {
 }
 
 /// Two-sided lined woven garment finish: shades the exterior face (`story.depth == 0`) with `outer`
-/// (e.g. heavy matte obsidian-charcoal wool) and the interior lining (`story.depth -> 1`) with
-/// `inner` (e.g. deep oxblood-crimson satin-silk), blended cleanly across the hem bevel.
+/// (e.g. heavy obsidian broadcloth with antique-gold hem embroidery) and the interior lining
+/// (`story.depth -> 1`) with `inner` (e.g. deep blood-garnet satin-silk), blended cleanly across the hem bevel.
 pub struct LinedFabric: Copy + GpuData + Eq + StateHash {
     pub outer: Fabric,
     pub inner: Fabric,
@@ -179,7 +288,7 @@ impl Finish for LinedFabric {
             albedo: mix(a.albedo, b.albedo, lin),
             roughness: mix(a.roughness, b.roughness, lin),
             emits: vec3(0.0),
-            metallic: 0.0,
+            metallic: mix(a.metallic, b.metallic, lin),
             ior: mix(a.ior, b.ior, lin),
             transmission: 0.0,
             subsurface: mix(a.subsurface, b.subsurface, lin),
@@ -213,6 +322,7 @@ impl SheetMatter for Fabric {
             may_micro: false,
             channels_proven: false,
             may_bump: true,
+            may_metal: true,
         )
     }
 }
@@ -236,6 +346,7 @@ impl SheetMatter for LinedFabric {
             may_micro: false,
             channels_proven: false,
             may_bump: true,
+            may_metal: true,
         )
     }
 }
@@ -248,17 +359,16 @@ fn fabric_uv_locks_weave_and_edge_adds_hem_stitching() {
         weave: 0.0014,
         sheen: 0.32,
         wear: 0.22,
-        seed: 3.0,
+        trim_w: 0.016,
+        trim_metal: 0.85,
+        seed: 2.0,
     )
-    let st = story_uv(exposure: 0.0, depth: 0.0, uv: vec2(0.142, 0.273), edge: 0.05)
-    let s0 = f.at(vec3(0.02, 1.25, -0.10), st)
-    let s1 = f.at(vec3(2.45, 0.42, 1.80), st)
-    assert(length(s0.albedo - s1.albedo) < 1.0e-6, f"intrinsic uv weave drifted: {s0.albedo} vs {s1.albedo}")
-    assert(abs(s0.bump - s1.bump) < 1.0e-6, f"intrinsic uv bump drifted: {s0.bump} vs {s1.bump}")
-    assert(s0.fiber_sheen_weight() > 0.1, f"fabric must activate Charlie fiber sheen: {s0.fiber_sheen_weight()}")
-
-    // Top-stitching band near hem (`edge ~ 4 mm`) subtly modulates bump/albedo vs interior.
-    let st_hem = story_uv(exposure: 0.0, depth: 0.0, uv: vec2(0.142, 0.273), edge: 0.0042)
-    let s_hem = f.at(vec3(0.02, 1.25, -0.10), st_hem)
-    assert(s_hem.albedo != s0.albedo || s_hem.bump != s0.bump, "hem top-stitching should register near cut edge")
+    let st_mid = story_uv(exposure: 0.1, depth: 0.0, uv: vec2(0.12, 0.24), edge: 0.08)
+    let st_hem = story_uv(exposure: 0.1, depth: 0.0, uv: vec2(0.12, 0.24), edge: 0.0020)
+    let a = f.at(vec3(0.0, 0.0, 0.0), st_mid)
+    let b = f.at(vec3(1.5, -0.8, 2.2), st_mid)
+    let h = f.at(vec3(0.0, 0.0, 0.0), st_hem)
+    assert(length(a.albedo - b.albedo) < 1.0e-6, "UV-locked fabric must not swim with world position")
+    assert(h.metallic > 0.5 && length(h.albedo - a.albedo) > 0.1, "trimmed cut edge adds metallic piping/embroidery")
+    assert(a.fiber_sheen_weight() > 0.3, "woven fabric activates Charlie grazing sheen")
 }
