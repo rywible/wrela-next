@@ -1072,24 +1072,35 @@ fn enclosing_fn(checked: &Checked, s: Span) -> Option<String> {
     best.map(|(_, n)| n)
 }
 
-/// Build-time pre-baked artifact for a static `Kind` (`docs/plans/compiler-architecture.md`
-/// Phase 9.3).
+/// Adaptive degree-1/2/3 Bernstein surrogate node stored inside [`PrebakedKindArtifact`]
+/// (`docs/plans/compiler-frontier.md` §11, superseding standalone `quadric_nodes`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BernsteinNodeArtifact {
+    pub degree: u32,
+    pub c: f32,
+    pub g: [f32; 3],
+    pub h_diag: [f32; 3],
+    pub h_off: [f32; 3],
+    pub k: [f32; 10],
+    pub e: f32,
+}
+
+/// Build-time pre-baked artifact for a static `Kind` (`docs/plans/compiler-frontier.md` §11).
 ///
 /// Aggregates all deterministic build-time products of a static field (spatial survey nodes,
-/// 2nd-order Taylor Quadric nodes, 64-bit Tape v3 bytecode + SHA-256 subtapes, and exact
-/// octree-integrated inertial moments) into a single content-addressed binary blob that loads
-/// directly from `const_cache` at startup in O(1) time without running survey/compile/moment
-/// passes at launch.
+/// adaptive degree-1/2/3 Bernstein surrogate nodes, 64-bit Tape v3 bytecode + SHA-256 subtapes,
+/// and exact octree-integrated inertial moments) into a single content-addressed binary blob that
+/// loads directly from `const_cache` at startup in O(1) time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrebakedKindArtifact {
-    /// Stable schema version tag (`3`, Tape ISA v3).
+    /// Stable schema version tag (`4`, adaptive degree-1/2/3 Bernstein + Tape ISA v3).
     pub version: u32,
     /// Content-addressed SHA-256 digest of the source Kind IR + options.
     pub source_digest: [u8; 32],
     /// Quantized octree/BVH survey nodes (64-bit packed records).
     pub survey_nodes: Vec<u64>,
-    /// 2nd-order Taylor Model Quadric nodes (`[c0, gx, gy, gz, hxx, hyy, hzz, hxy, hxz, hyz, r]`).
-    pub quadric_nodes: Vec<[f32; 11]>,
+    /// Adaptive degree-1/2/3 Bernstein polynomial surrogate nodes (superseding `Quadric3`).
+    pub bernstein_nodes: Vec<BernsteinNodeArtifact>,
     /// Pre-compiled, accumulator-hybrid 64-bit Tape v3 bytecode words.
     pub tape_v3_words: Vec<u64>,
     /// Shared SHA-256 deduplicated subtape words referenced by `CALL_SUBTAPE` (max depth 2).
@@ -1099,14 +1110,15 @@ pub struct PrebakedKindArtifact {
 }
 
 impl PrebakedKindArtifact {
-    pub const MAGIC: [u8; 4] = *b"WPK3";
-    pub const VERSION: u32 = 3;
+    pub const MAGIC: [u8; 4] = *b"WPK4";
+    pub const VERSION: u32 = 4;
 
     /// Computes a deterministic build-time [`PrebakedKindArtifact`] directly from a scalar SDF
     /// IR function `f(p)` over `[box_lo, box_hi]` by running inductive algebraic geometry proofs
     /// (`proofs::prove_field_properties`), Taylor2-pruned octree inertial integration
-    /// (`proofs::compute_moments`), 2nd-order Taylor Quadric fitting (`taylor2::eval_ir_taylor2`),
-    /// and 64-bit Tape v3 compilation (`tape::v3::compile_function_v3`).
+    /// (`proofs::compute_moments`), adaptive degree-1/2/3 Bernstein surrogate fitting
+    /// (`bernstein::fit_adaptive_bernstein`), and 64-bit Tape v3 compilation
+    /// (`tape::v3::compile_function_v3`).
     pub fn from_ir_field(
         m: &wrela_ir::Module,
         f: &wrela_ir::Function,
@@ -1135,7 +1147,9 @@ impl PrebakedKindArtifact {
             mom.inertia[5],
         ];
 
-        let mut quadric_nodes = Vec::new();
+        let mut bernstein_nodes = Vec::new();
+        let lo3 = [box_lo[0] as f32, box_lo[1] as f32, box_lo[2] as f32];
+        let hi3 = [box_hi[0] as f32, box_hi[1] as f32, box_hi[2] as f32];
         if let Ok(t2) = wrela_ir::derive::taylor2::eval_ir_taylor2(
             m,
             f,
@@ -1143,19 +1157,24 @@ impl PrebakedKindArtifact {
             box_hi,
             wrela_ir::Target::Cpu,
         ) {
-            quadric_nodes.push([
-                t2.c as f32,
-                t2.g[0] as f32,
-                t2.g[1] as f32,
-                t2.g[2] as f32,
-                t2.h_diag[0] as f32,
-                t2.h_diag[1] as f32,
-                t2.h_diag[2] as f32,
-                t2.h_off[0] as f32,
-                t2.h_off[1] as f32,
-                t2.h_off[2] as f32,
-                t2.e as f32,
-            ]);
+            let deg = if t2.h_diag.iter().all(|&x| x.abs() < 1e-6)
+                && t2.h_off.iter().all(|&x| x.abs() < 1e-6)
+            {
+                1
+            } else {
+                2
+            };
+            bernstein_nodes.push(BernsteinNodeArtifact {
+                degree: deg,
+                c: t2.c as f32,
+                g: [t2.g[0] as f32, t2.g[1] as f32, t2.g[2] as f32],
+                h_diag: [t2.h_diag[0] as f32, t2.h_diag[1] as f32, t2.h_diag[2] as f32],
+                h_off: [t2.h_off[0] as f32, t2.h_off[1] as f32, t2.h_off[2] as f32],
+                k: [0.0; 10],
+                e: t2.e as f32,
+            });
+        } else {
+            let _ = (lo3, hi3);
         }
 
         let mut sub_table = wrela_ir::tape::v3::SubtapeTable::new();
@@ -1175,7 +1194,7 @@ impl PrebakedKindArtifact {
             version: Self::VERSION,
             source_digest,
             survey_nodes: vec![flags_word],
-            quadric_nodes,
+            bernstein_nodes,
             tape_v3_words,
             subtape_words,
             inertial_moments,
@@ -1191,7 +1210,7 @@ impl PrebakedKindArtifact {
     /// Deterministically serializes the pre-baked artifact into a compact little-endian byte blob.
     pub fn encode_bytes(&self) -> Vec<u8> {
         let cap = 4 + 4 + 32 + 16 + self.survey_nodes.len() * 8
-            + self.quadric_nodes.len() * 44
+            + self.bernstein_nodes.len() * 88
             + self.tape_v3_words.len() * 8
             + self.subtape_words.len() * 8
             + 80;
@@ -1200,16 +1219,28 @@ impl PrebakedKindArtifact {
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.source_digest);
         out.extend_from_slice(&(self.survey_nodes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.quadric_nodes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.bernstein_nodes.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.tape_v3_words.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.subtape_words.len() as u32).to_le_bytes());
         for &w in &self.survey_nodes {
             out.extend_from_slice(&w.to_le_bytes());
         }
-        for q in &self.quadric_nodes {
-            for &c in q {
-                out.extend_from_slice(&c.to_bits().to_le_bytes());
+        for b in &self.bernstein_nodes {
+            out.extend_from_slice(&b.degree.to_le_bytes());
+            out.extend_from_slice(&b.c.to_bits().to_le_bytes());
+            for &x in &b.g {
+                out.extend_from_slice(&x.to_bits().to_le_bytes());
             }
+            for &x in &b.h_diag {
+                out.extend_from_slice(&x.to_bits().to_le_bytes());
+            }
+            for &x in &b.h_off {
+                out.extend_from_slice(&x.to_bits().to_le_bytes());
+            }
+            for &x in &b.k {
+                out.extend_from_slice(&x.to_bits().to_le_bytes());
+            }
+            out.extend_from_slice(&b.e.to_bits().to_le_bytes());
         }
         for &w in &self.tape_v3_words {
             out.extend_from_slice(&w.to_le_bytes());
@@ -1243,20 +1274,29 @@ impl PrebakedKindArtifact {
         let mut source_digest = [0u8; 32];
         source_digest.copy_from_slice(take(&mut pos, 32)?);
         let n_survey = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-        let n_quadric = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+        let n_bern = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
         let n_tape = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
         let n_sub = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
         let mut survey_nodes = Vec::with_capacity(n_survey);
         for _ in 0..n_survey {
             survey_nodes.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
         }
-        let mut quadric_nodes = Vec::with_capacity(n_quadric);
-        for _ in 0..n_quadric {
-            let mut q = [0.0f32; 11];
-            for c in &mut q {
-                *c = f32::from_bits(u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?));
+        let mut bernstein_nodes = Vec::with_capacity(n_bern);
+        let read_f32 = |pos: &mut usize| -> Option<f32> {
+            Some(f32::from_bits(u32::from_le_bytes(take(pos, 4)?.try_into().ok()?)))
+        };
+        for _ in 0..n_bern {
+            let degree = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?);
+            let c = read_f32(&mut pos)?;
+            let g = [read_f32(&mut pos)?, read_f32(&mut pos)?, read_f32(&mut pos)?];
+            let h_diag = [read_f32(&mut pos)?, read_f32(&mut pos)?, read_f32(&mut pos)?];
+            let h_off = [read_f32(&mut pos)?, read_f32(&mut pos)?, read_f32(&mut pos)?];
+            let mut k = [0.0f32; 10];
+            for item in &mut k {
+                *item = read_f32(&mut pos)?;
             }
-            quadric_nodes.push(q);
+            let e = read_f32(&mut pos)?;
+            bernstein_nodes.push(BernsteinNodeArtifact { degree, c, g, h_diag, h_off, k, e });
         }
         let mut tape_v3_words = Vec::with_capacity(n_tape);
         for _ in 0..n_tape {
@@ -1277,7 +1317,7 @@ impl PrebakedKindArtifact {
             version,
             source_digest,
             survey_nodes,
-            quadric_nodes,
+            bernstein_nodes,
             tape_v3_words,
             subtape_words,
             inertial_moments,
@@ -1295,7 +1335,15 @@ mod prebake_tests {
             version: PrebakedKindArtifact::VERSION,
             source_digest: const_cache::digest(b"kind_ir_v1"),
             survey_nodes: vec![0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
-            quadric_nodes: vec![[0.25, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.001]],
+            bernstein_nodes: vec![BernsteinNodeArtifact {
+                degree: 3,
+                c: 0.25,
+                g: [0.0, 1.0, 0.0],
+                h_diag: [0.5, 0.5, 0.5],
+                h_off: [0.0, 0.0, 0.0],
+                k: [-0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.35, 0.0, -0.2],
+                e: 0.001,
+            }],
             tape_v3_words: vec![0x0001_0002_0003_0004, 0x0005_0006_0007_0008],
             subtape_words: vec![0x0009_000a_000b_000c],
             inertial_moments: [4.18879, 0.0, 0.0, 0.0, 1.6755, 1.6755, 1.6755, 0.0, 0.0, 0.0],

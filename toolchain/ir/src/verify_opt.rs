@@ -61,6 +61,7 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_pgo_isa_synthesis(),
         validate_bvh_skip_soundness(),
         validate_cell_egraph_resaturation(),
+        validate_bernstein_bezier_clip(),
     ]
 }
 
@@ -915,6 +916,58 @@ fn validate_cell_egraph_resaturation() -> PassValidationResult {
     }
     PassValidationResult {
         pass_name: "tape::cell_opt::resaturate".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_bernstein_bezier_clip() -> PassValidationResult {
+    use crate::derive::bernstein::fit_adaptive_bernstein;
+    let lo = [-0.4f32, -0.4, -0.4];
+    let hi = [0.4f32, 0.4, 0.4];
+    let fold_f = |p: [f32; 3]| p[1] - 0.8 * p[0] * p[0] * p[0] + 0.35 * p[0] * p[2] * p[2];
+    let Some(s) = fit_adaptive_bernstein(fold_f, lo, hi, 1e-4) else {
+        return PassValidationResult {
+            pass_name: "derive::bernstein::bezier_clip".into(),
+            cases_checked: 0,
+            max_abs_err: f64::INFINITY,
+            passed: false,
+            failure_detail: Some("cubic fold failed to fit degree-3 Bernstein surrogate".into()),
+        };
+    };
+    let mut max_err = 0.0f64;
+    let cases = 2048;
+    for i in 0..cases {
+        let u = ((i % 32) as f32 + 0.5) / 32.0 * 0.6 - 0.3;
+        let v = ((i / 32) as f32 + 0.5) / 64.0 * 0.6 - 0.3;
+        let ro = [u, 1.0, v];
+        let rd = [0.0, -1.0, 0.0];
+        let Some((t_hit, _)) = s.ray_intersect(lo, hi, ro, rd, 0.0, 3.0) else {
+            return PassValidationResult {
+                pass_name: "derive::bernstein::bezier_clip".into(),
+                cases_checked: i + 1,
+                max_abs_err: f64::INFINITY,
+                passed: false,
+                failure_detail: Some(format!("missed root at ({u}, {v})")),
+            };
+        };
+        let hp = [ro[0] + rd[0] * t_hit, ro[1] + rd[1] * t_hit, ro[2] + rd[2] * t_hit];
+        let err = f64::from(fold_f(hp).abs());
+        max_err = max_err.max(err);
+        if err > 5e-4 {
+            return PassValidationResult {
+                pass_name: "derive::bernstein::bezier_clip".into(),
+                cases_checked: i + 1,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("residual {err} at ({u}, {v})")),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "derive::bernstein::bezier_clip".into(),
         cases_checked: cases,
         max_abs_err: max_err,
         passed: true,

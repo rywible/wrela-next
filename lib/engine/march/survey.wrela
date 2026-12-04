@@ -26,12 +26,13 @@
 use matter::matter::{Matter, SCOPE}
 use matter::substance::Substance
 use std::collections::Vec
-use std::derive::{Box3, Interval, Quadric3, Simd4Vec3, simd4}
+use std::derive::{Bernstein3, Box3, Interval, Simd4Vec3, bezier_clip_root3, simd4}
 use std::field::{ALL_LIVE, ANALYTIC_CAPSULE, ANALYTIC_CREASE, ANALYTIC_SPHERE, Field}
 
 /// What a node is, and a cell that is split (`SPLIT`: its own grid of `SUB` cells each way).
 /// Tags 0..15 fit in the top 4 bits of a cell word (`word`): `PLANE`, `CREASE`, `SPHERE`,
-/// `CAPSULE`, and `QUADRIC` are analytic surface nodes drawn directly without distance bricks.
+/// `CAPSULE`, and adaptive `BERNSTEIN_1/2/3` are analytic surface nodes drawn directly without
+/// distance bricks (superseding standalone `QUADRIC`).
 pub const EMPTY: u32 = 0
 pub const SOLID: u32 = 1
 pub const PLANE: u32 = 2
@@ -40,12 +41,19 @@ pub const SPLIT: u32 = 4
 pub const CREASE: u32 = 5
 pub const SPHERE: u32 = 6
 pub const CAPSULE: u32 = 7
-pub const QUADRIC: u32 = 8
+pub const BERNSTEIN_1: u32 = 8
+pub const BERNSTEIN_2: u32 = 9
+pub const BERNSTEIN_3: u32 = 10
 pub const SUB: u32 = 4
 
-/// Whether node tag `what` is an analytic surface node (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`, `QUADRIC`).
+/// Whether node tag `what` is an adaptive Bernstein polynomial surrogate (`BERNSTEIN_1/2/3`).
+pub fn is_bernstein(what: u32) -> bool {
+    what >= BERNSTEIN_1 && what <= BERNSTEIN_3
+}
+
+/// Whether node tag `what` is an analytic surface node (`PLANE`, `CREASE`, `SPHERE`, `CAPSULE`, `BERNSTEIN_1/2/3`).
 pub fn is_analytic(what: u32) -> bool {
-    what == PLANE || (what >= CREASE && what <= QUADRIC)
+    what == PLANE || (what >= CREASE && what <= BERNSTEIN_3)
 }
 
 /// Bitmask for a node index packed alongside its 4-bit analytic tag (`pack_analytic`).
@@ -380,7 +388,7 @@ pub fn analytic_intersect(what: u32, p0: vec4, aux: vec2, blo: vec3, bhi: vec3, 
     (best < 1.0e29, best)
 }
 
-/// Packs two signed `QUADRIC` Hessian coefficients `(a, b)` normalized by `inv_scale` into one
+/// Packs two signed Bernstein polynomial coefficients `(a, b)` normalized by `inv_scale` into one
 /// `f32` (`snorm16x2` bit pattern, 16-bit precision per component).
 pub fn pack_q16x2(a: f32, b: f32, inv_scale: f32) -> f32 {
     let ia = u32(i32(clamp(round(a * inv_scale * 32767.0), -32767.0, 32767.0))) & 0xFFFF
@@ -398,9 +406,8 @@ pub fn unpack_q16x2(packed: f32, scale: f32) -> vec2 {
     vec2(f32(s_lo), f32(s_hi)) * (scale / 32767.0)
 }
 
-/// Unpacks the 6 Hessian coefficients `(h_diag, h_off)` of a single-node `QUADRIC` from
-/// `(aux.x, aux.y, h_yz_pack)` using box `[blo, bhi]`'s scale `length(bhi - blo)`.
-pub fn quadric_unpack(aux: vec2, h_yz_pack: f32, blo: vec3, bhi: vec3) -> (vec3, vec3) {
+/// Unpacks the 6 Hessian coefficients `(h_diag, h_off)` of a `BERNSTEIN_2`/`BERNSTEIN_3` node.
+pub fn bernstein_unpack_h(aux: vec2, h_yz_pack: f32, blo: vec3, bhi: vec3) -> (vec3, vec3) {
     let scale = max(length(bhi - blo), 1.0e-6)
     let p0 = unpack_q16x2(aux.x, scale)
     let p1 = unpack_q16x2(aux.y, scale)
@@ -408,44 +415,127 @@ pub fn quadric_unpack(aux: vec2, h_yz_pack: f32, blo: vec3, bhi: vec3) -> (vec3,
     (vec3(p0.x, p0.y, p1.x), vec3(p1.y, p2.x, p2.y))
 }
 
-/// Unpacks and evaluates a single-node `QUADRIC` directly from packed `(aux, h_yz_pack)` without
-/// keeping 6 extra Hessian scalars live simultaneously (reduces register pressure in `Baked`).
-pub fn quadric_distance_packed(p0: vec4, aux: vec2, h_yz_pack: f32, blo: vec3, bhi: vec3, q: vec3) -> f32 {
-    let mid = 0.5 * (blo + bhi)
-    let half = max(0.5 * (bhi - blo), vec3(1.0e-9))
-    let u = (q - mid) / half
+/// Unpacks the 10 cubic coefficients `(k_axis, k_mix0, k_mix1)` of a `BERNSTEIN_3` node from
+/// `cubic_a = (k01, k23, k45, k67)` and `cubic_b = k89`.
+pub fn bernstein_unpack_k(cubic_a: vec4, cubic_b: f32, blo: vec3, bhi: vec3) -> (vec3, vec4, vec3) {
     let scale = max(length(bhi - blo), 1.0e-6)
-    let h01 = unpack_q16x2(aux.x, scale)
-    let h23 = unpack_q16x2(aux.y, scale)
-    let h45 = unpack_q16x2(h_yz_pack, scale)
-    p0.x + dot(p0.yzw, u) + h01.x * u.x * u.x + h01.y * u.y * u.y + h23.x * u.z * u.z + h23.y * u.x * u.y + h45.x * u.x * u.z + h45.y * u.y * u.z
+    let c0 = unpack_q16x2(cubic_a.x, scale)
+    let c1 = unpack_q16x2(cubic_a.y, scale)
+    let c2 = unpack_q16x2(cubic_a.z, scale)
+    let c3 = unpack_q16x2(cubic_a.w, scale)
+    let c4 = unpack_q16x2(cubic_b, scale)
+    (vec3(c0.x, c0.y, c1.x), vec4(c1.y, c2.x, c2.y, c3.x), vec3(c3.y, c4.x, c4.y))
 }
 
-/// Evaluates a 2nd-order Taylor `QUADRIC` node `(p0 = (c, g.xyz), h_diag, h_off)` over box
-/// `[blo, bhi]` at store-space point `q` (100% translation-invariant in normalized `[-1, 1]^3`).
-pub fn quadric_distance(p0: vec4, h_diag: vec3, h_off: vec3, blo: vec3, bhi: vec3, q: vec3) -> f32 {
+/// Evaluates an adaptive `BERNSTEIN_1/2/3` surrogate at normalized `u ∈ [-1, 1]³`.
+fn bernstein_eval_u(
+    what: u32,
+    p0: vec4,
+    h_diag: vec3,
+    h_off: vec3,
+    k_axis: vec3,
+    k_mix0: vec4,
+    k_mix1: vec3,
+    u: vec3,
+) -> f32 {
+    var v = p0.x + dot(p0.yzw, u)
+    if what >= BERNSTEIN_2 {
+        let u2 = u * u
+        v += dot(h_diag, u2) + h_off.x * u.x * u.y + h_off.y * u.x * u.z + h_off.z * u.y * u.z
+        if what == BERNSTEIN_3 {
+            v += dot(k_axis, u2 * u) +
+                k_mix0.x * u2.x * u.y +
+                k_mix0.y * u2.x * u.z +
+                k_mix0.z * u.x * u2.y +
+                k_mix0.w * u2.y * u.z +
+                k_mix1.x * u.x * u2.z +
+                k_mix1.y * u.y * u2.z +
+                k_mix1.z * u.x * u.y * u.z
+        }
+    }
+    v
+}
+
+/// Evaluates an adaptive `BERNSTEIN_1/2/3` node directly from packed storage words over `[blo, bhi]`.
+pub fn bernstein_distance_packed(
+    what: u32,
+    p0: vec4,
+    aux: vec2,
+    h_yz_pack: f32,
+    cubic_a: vec4,
+    cubic_b: f32,
+    blo: vec3,
+    bhi: vec3,
+    q: vec3,
+) -> f32 {
     let mid = 0.5 * (blo + bhi)
     let half = max(0.5 * (bhi - blo), vec3(1.0e-9))
     let u = (q - mid) / half
-    p0.x + dot(p0.yzw, u) + dot(h_diag, u * u) + h_off.x * u.x * u.y + h_off.y * u.x * u.z + h_off.z * u.y * u.z
+    if what == BERNSTEIN_1 {
+        return p0.x + dot(p0.yzw, u)
+    }
+    let (h_diag, h_off) = bernstein_unpack_h(aux, h_yz_pack, blo, bhi)
+    let (k_axis, k_mix0, k_mix1) = if what == BERNSTEIN_3 {
+        bernstein_unpack_k(cubic_a, cubic_b, blo, bhi)
+    } else {
+        (vec3(0.0), vec4(0.0), vec3(0.0))
+    }
+    bernstein_eval_u(what, p0, h_diag, h_off, k_axis, k_mix0, k_mix1, u)
 }
 
-/// Exact analytical unit normal of a `QUADRIC` node at store-space surface point `q`.
-pub fn quadric_normal(p0: vec4, h_diag: vec3, h_off: vec3, blo: vec3, bhi: vec3, q: vec3) -> vec3 {
+/// Exact `C^∞` analytical unit normal of an adaptive `BERNSTEIN_1/2/3` node at store-space point `q`.
+pub fn bernstein_normal_packed(
+    what: u32,
+    p0: vec4,
+    aux: vec2,
+    h_yz_pack: f32,
+    cubic_a: vec4,
+    cubic_b: f32,
+    blo: vec3,
+    bhi: vec3,
+    q: vec3,
+) -> vec3 {
     let mid = 0.5 * (blo + bhi)
     let half = max(0.5 * (bhi - blo), vec3(1.0e-9))
     let u = (q - mid) / half
-    let gu = vec3(
-        p0.y + 2.0 * h_diag.x * u.x + h_off.x * u.y + h_off.y * u.z,
-        p0.z + 2.0 * h_diag.y * u.y + h_off.x * u.x + h_off.z * u.z,
-        p0.w + 2.0 * h_diag.z * u.z + h_off.y * u.x + h_off.z * u.y,
-    )
+    var gu = p0.yzw
+    if what >= BERNSTEIN_2 {
+        let (h_diag, h_off) = bernstein_unpack_h(aux, h_yz_pack, blo, bhi)
+        gu = gu + vec3(
+            2.0 * h_diag.x * u.x + h_off.x * u.y + h_off.y * u.z,
+            2.0 * h_diag.y * u.y + h_off.x * u.x + h_off.z * u.z,
+            2.0 * h_diag.z * u.z + h_off.y * u.x + h_off.z * u.y,
+        )
+        if what == BERNSTEIN_3 {
+            let (k_axis, k_mix0, k_mix1) = bernstein_unpack_k(cubic_a, cubic_b, blo, bhi)
+            let u2 = u * u
+            gu = gu + vec3(
+                3.0 * k_axis.x * u2.x + 2.0 * k_mix0.x * u.x * u.y + 2.0 * k_mix0.y * u.x * u.z + k_mix0.z * u2.y + k_mix1.x * u2.z + k_mix1.z * u.y * u.z,
+                3.0 * k_axis.y * u2.y + k_mix0.x * u2.x + 2.0 * k_mix0.z * u.x * u.y + 2.0 * k_mix0.w * u.y * u.z + k_mix1.y * u2.z + k_mix1.z * u.x * u.z,
+                3.0 * k_axis.z * u2.z + k_mix0.y * u2.x + k_mix0.w * u2.y + 2.0 * k_mix1.x * u.x * u.z + 2.0 * k_mix1.y * u.y * u.z + k_mix1.z * u.x * u.y,
+            )
+        }
+    }
     let gw = gu / half
     if dot(gw, gw) > 1.0e-20 { normalize(gw) } else { vec3(0.0, 1.0, 0.0) }
 }
 
-/// Closed-form analytical ray-quadric intersection clipped to `[blo - room, bhi + room]`.
-pub fn quadric_intersect(p0: vec4, h_diag: vec3, h_off: vec3, blo: vec3, bhi: vec3, eye: vec3, d: vec3) -> (bool, f32) {
+/// Analytical ray-Bernstein intersection clipped to `[blo - room, bhi + room]`:
+/// - `BERNSTEIN_1`: 1-step exact linear root.
+/// - `BERNSTEIN_2`: closed-form stable front-facing quadratic root.
+/// - `BERNSTEIN_3`: exact 1D cubic Bernstein restriction + Nishita (1990) Bézier clipping + Halley!
+pub fn bernstein_intersect(
+    what: u32,
+    p0: vec4,
+    aux: vec2,
+    h_yz_pack: f32,
+    cubic_a: vec4,
+    cubic_b: f32,
+    blo: vec3,
+    bhi: vec3,
+    eye: vec3,
+    d: vec3,
+) -> (bool, f32) {
     let room = 0.001 * length(bhi - blo)
     let lo = blo - vec3(room)
     let hi = bhi + vec3(room)
@@ -461,16 +551,15 @@ pub fn quadric_intersect(p0: vec4, h_diag: vec3, h_off: vec3, blo: vec3, bhi: ve
     if t_in > t_out {
         return (false, 0.0)
     }
-    let dt = t_out - t_in
+    let dt = max(t_out - t_in, 1.0e-9)
     let mid = 0.5 * (blo + bhi)
     let half = max(0.5 * (bhi - blo), vec3(1.0e-9))
     let inv_h = vec3(1.0) / half
     let u0 = (eye + d * t_in - mid) * inv_h
     let du = d * inv_h
-    let qa = dot(h_diag, du * du) + h_off.x * du.x * du.y + h_off.y * du.x * du.z + h_off.z * du.y * du.z
-    let qb = dot(p0.yzw, du) + 2.0 * dot(h_diag, u0 * du) + h_off.x * (u0.x * du.y + u0.y * du.x) + h_off.y * (u0.x * du.z + u0.z * du.x) + h_off.z * (u0.y * du.z + u0.z * du.y)
-    let qc = p0.x + dot(p0.yzw, u0) + dot(h_diag, u0 * u0) + h_off.x * u0.x * u0.y + h_off.y * u0.x * u0.z + h_off.z * u0.y * u0.z
-    if abs(qa) < 1.0e-7 {
+    if what == BERNSTEIN_1 {
+        let qb = dot(p0.yzw, du)
+        let qc = p0.x + dot(p0.yzw, u0)
         if qb < -1.0e-7 {
             let s = -qc / qb
             if s >= -room && s <= dt + room {
@@ -479,21 +568,56 @@ pub fn quadric_intersect(p0: vec4, h_diag: vec3, h_off: vec3, blo: vec3, bhi: ve
         }
         return (false, 0.0)
     }
-    let disc = qb * qb - 4.0 * qa * qc
-    if disc < 0.0 {
+    let (h_diag, h_off) = bernstein_unpack_h(aux, h_yz_pack, blo, bhi)
+    if what == BERNSTEIN_2 {
+        let qa = dot(h_diag, du * du) + h_off.x * du.x * du.y + h_off.y * du.x * du.z + h_off.z * du.y * du.z
+        let qb = dot(p0.yzw, du) + 2.0 * dot(h_diag, u0 * du) + h_off.x * (u0.x * du.y + u0.y * du.x) + h_off.y * (u0.x * du.z + u0.z * du.x) + h_off.z * (u0.y * du.z + u0.z * du.y)
+        let qc = p0.x + dot(p0.yzw, u0) + dot(h_diag, u0 * u0) + h_off.x * u0.x * u0.y + h_off.y * u0.x * u0.z + h_off.z * u0.y * u0.z
+        if abs(qa) < 1.0e-7 {
+            if qb < -1.0e-7 {
+                let s = -qc / qb
+                if s >= -room && s <= dt + room {
+                    return (true, t_in + max(s, 0.0))
+                }
+            }
+            return (false, 0.0)
+        }
+        let disc = qb * qb - 4.0 * qa * qc
+        if disc < 0.0 {
+            return (false, 0.0)
+        }
+        let sd = sqrt(disc)
+        let inv2a = 0.5 / qa
+        let r0 = (-qb - sd) * inv2a
+        let r1 = (-qb + sd) * inv2a
+        let s_lo = min(r0, r1)
+        let s_hi = max(r0, r1)
+        if s_lo >= -room && s_lo <= dt + room && (2.0 * qa * max(s_lo, 0.0) + qb) <= 1.0e-5 {
+            return (true, t_in + max(s_lo, 0.0))
+        }
+        if s_hi >= -room && s_hi <= dt + room && (2.0 * qa * max(s_hi, 0.0) + qb) <= 1.0e-5 {
+            return (true, t_in + max(s_hi, 0.0))
+        }
         return (false, 0.0)
     }
-    let sd = sqrt(disc)
-    let inv2a = 0.5 / qa
-    let r0 = (-qb - sd) * inv2a
-    let r1 = (-qb + sd) * inv2a
-    let s_lo = min(r0, r1)
-    let s_hi = max(r0, r1)
-    if s_lo >= -room && s_lo <= dt + room && (2.0 * qa * max(s_lo, 0.0) + qb) <= 1.0e-5 {
-        return (true, t_in + max(s_lo, 0.0))
+    // `BERNSTEIN_3`: restrict 3D cubic surrogate onto ray segment `[t_in, t_out]` (`s ∈ [0, 1]`)
+    // and solve first front-facing root via 1D Bézier clipping + Halley refinement!
+    let (k_axis, k_mix0, k_mix1) = bernstein_unpack_k(cubic_a, cubic_b, blo, bhi)
+    let du_seg = du * dt
+    let f0 = bernstein_eval_u(BERNSTEIN_3, p0, h_diag, h_off, k_axis, k_mix0, k_mix1, u0)
+    let f13 = bernstein_eval_u(BERNSTEIN_3, p0, h_diag, h_off, k_axis, k_mix0, k_mix1, u0 + du_seg * (1.0 / 3.0))
+    let f23 = bernstein_eval_u(BERNSTEIN_3, p0, h_diag, h_off, k_axis, k_mix0, k_mix1, u0 + du_seg * (2.0 / 3.0))
+    let f1 = bernstein_eval_u(BERNSTEIN_3, p0, h_diag, h_off, k_axis, k_mix0, k_mix1, u0 + du_seg)
+    let a1 = -5.5 * f0 + 9.0 * f13 - 4.5 * f23 + f1
+    let a2 = 9.0 * f0 - 22.5 * f13 + 18.0 * f23 - 4.5 * f1
+    let a3 = -4.5 * f0 + 13.5 * f13 - 13.5 * f23 + 4.5 * f1
+    let (hit, s) = bezier_clip_root3(vec4(f0, a1, a2, a3))
+    if !hit {
+        return (false, 0.0)
     }
-    if s_hi >= -room && s_hi <= dt + room && (2.0 * qa * max(s_hi, 0.0) + qb) <= 1.0e-5 {
-        return (true, t_in + max(s_hi, 0.0))
+    let df = (3.0 * a3 * s + 2.0 * a2) * s + a1
+    if df <= 1.0e-5 {
+        return (true, t_in + s * dt)
     }
     (false, 0.0)
 }
@@ -703,10 +827,10 @@ fn analytic_verified<M: Field<Substance>>(m: Matter<M>, b: Box3, what: u32, p0: 
     true
 }
 
-/// Fits and certifies a 2nd-order Taylor Quadric surface `Quadric3` over box `b` for smooth curved
-/// cells (evaluating box corners via `simd4`) when the residual across box corners and faces stays
-/// within `tol`. Enables direct analytical quadric ray hits on curved geometry without bricks.
-pub fn fit_quadric3<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Option<Quadric3> {
+/// Fits and certifies the lowest-degree adaptive Bernstein surrogate (`d ∈ {1, 2, 3}`) over box
+/// `b` via exact closed-form 27-point stencil + `simd4` corner & octant-interior verification
+/// (superseding standalone `fit_quadric3`).
+pub fn fit_bernstein3<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Option<Bernstein3> {
     let mid = 0.5 * (b.lo + b.hi)
     let half = max(0.5 * (b.hi - b.lo), vec3(1.0e-9))
     let c0 = m.far(mid)
@@ -716,31 +840,17 @@ pub fn fit_quadric3<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Opt
     let fy_p = m.far(mid + vec3(0.0, half.y, 0.0))
     let fz_m = m.far(mid - vec3(0.0, 0.0, half.z))
     let fz_p = m.far(mid + vec3(0.0, 0.0, half.z))
-    let g = vec3(0.5 * (fx_p - fx_m), 0.5 * (fy_p - fy_m), 0.5 * (fz_p - fz_m))
+    let odd_x1 = 0.5 * (fx_p - fx_m)
+    let odd_y1 = 0.5 * (fy_p - fy_m)
+    let odd_z1 = 0.5 * (fz_p - fz_m)
+    let g1 = vec3(odd_x1, odd_y1, odd_z1)
     let h_diag = vec3(
         0.5 * (fx_p + fx_m) - c0,
         0.5 * (fy_p + fy_m) - c0,
         0.5 * (fz_p + fz_m) - c0,
     )
-    // Cross-derivative Hessian terms from 2D diagonal face points.
-    let fxy_pp = m.far(mid + vec3(half.x, half.y, 0.0))
-    let fxy_pm = m.far(mid + vec3(half.x, -half.y, 0.0))
-    let fxy_mp = m.far(mid + vec3(-half.x, half.y, 0.0))
-    let fxy_mm = m.far(mid + vec3(-half.x, -half.y, 0.0))
-    let h_xy = 0.25 * (fxy_pp - fxy_pm - fxy_mp + fxy_mm)
-    let fxz_pp = m.far(mid + vec3(half.x, 0.0, half.z))
-    let fxz_pm = m.far(mid + vec3(half.x, 0.0, -half.z))
-    let fxz_mp = m.far(mid + vec3(-half.x, 0.0, half.z))
-    let fxz_mm = m.far(mid + vec3(-half.x, 0.0, -half.z))
-    let h_xz = 0.25 * (fxz_pp - fxz_pm - fxz_mp + fxz_mm)
-    let fyz_pp = m.far(mid + vec3(0.0, half.y, half.z))
-    let fyz_pm = m.far(mid + vec3(0.0, half.y, -half.z))
-    let fyz_mp = m.far(mid + vec3(0.0, -half.y, half.z))
-    let fyz_mm = m.far(mid + vec3(0.0, -half.y, -half.z))
-    let h_yz = 0.25 * (fyz_pp - fyz_pm - fyz_mp + fyz_mm)
 
-    // Verify against all 8 corners in 2 `simd4` packets to bound remainder `e`.
-    let q0 = Quadric3 { c: c0, g, h_diag, h_off: vec3(h_xy, h_xz, h_yz), e: 0.0 }
+    // Evaluate 8 corners + 8 octant-interior points once via 4 `simd4` packets!
     let c_lo = simd4(
         |p: vec3| m.far(p),
         Simd4Vec3 {
@@ -757,20 +867,6 @@ pub fn fit_quadric3<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Opt
             z: vec4(b.hi.z),
         },
     )
-    var err: f32 = 0.0
-    err = max(err, abs(c_lo.x - q0.eval(vec3(-1.0, -1.0, -1.0))))
-    err = max(err, abs(c_lo.y - q0.eval(vec3(1.0, -1.0, -1.0))))
-    err = max(err, abs(c_lo.z - q0.eval(vec3(-1.0, 1.0, -1.0))))
-    err = max(err, abs(c_lo.w - q0.eval(vec3(1.0, 1.0, -1.0))))
-    err = max(err, abs(c_hi.x - q0.eval(vec3(-1.0, -1.0, 1.0))))
-    err = max(err, abs(c_hi.y - q0.eval(vec3(1.0, -1.0, 1.0))))
-    err = max(err, abs(c_hi.z - q0.eval(vec3(-1.0, 1.0, 1.0))))
-    err = max(err, abs(c_hi.w - q0.eval(vec3(1.0, 1.0, 1.0))))
-    if err > tol {
-        return None
-    }
-    // Verify 8 octant-interior midpoints (`(±0.5, ±0.5, ±0.5)`) via two 4-wide `simd4` packets
-    // so non-smooth creases/corners inside the cell cannot sneak past the 8-corner check.
     let qlo = mid - 0.5 * half
     let qhi = mid + 0.5 * half
     let m_lo = simd4(
@@ -789,18 +885,128 @@ pub fn fit_quadric3<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Opt
             z: vec4(qhi.z),
         },
     )
-    err = max(err, abs(m_lo.x - q0.eval(vec3(-0.5, -0.5, -0.5))))
-    err = max(err, abs(m_lo.y - q0.eval(vec3(0.5, -0.5, -0.5))))
-    err = max(err, abs(m_lo.z - q0.eval(vec3(-0.5, 0.5, -0.5))))
-    err = max(err, abs(m_lo.w - q0.eval(vec3(0.5, 0.5, -0.5))))
-    err = max(err, abs(m_hi.x - q0.eval(vec3(-0.5, -0.5, 0.5))))
-    err = max(err, abs(m_hi.y - q0.eval(vec3(0.5, -0.5, 0.5))))
-    err = max(err, abs(m_hi.z - q0.eval(vec3(-0.5, 0.5, 0.5))))
-    err = max(err, abs(m_hi.w - q0.eval(vec3(0.5, 0.5, 0.5))))
-    if err > tol {
+
+    // 1. Try Degree 1 (`BERNSTEIN_1`: 4 coeffs, 16 B).
+    let b1 = Bernstein3 { degree: 1, c: c0, g: g1, h_diag: vec3(0.0), h_off: vec3(0.0), k_axis: vec3(0.0), k_mix0: vec4(0.0), k_mix1: vec3(0.0), e: 0.0 }
+    var err1: f32 = max(abs(h_diag.x), max(abs(h_diag.y), abs(h_diag.z)))
+    if err1 <= tol {
+        err1 = max(err1, abs(c_lo.x - b1.eval(vec3(-1.0, -1.0, -1.0))))
+        err1 = max(err1, abs(c_lo.y - b1.eval(vec3(1.0, -1.0, -1.0))))
+        err1 = max(err1, abs(c_lo.z - b1.eval(vec3(-1.0, 1.0, -1.0))))
+        err1 = max(err1, abs(c_lo.w - b1.eval(vec3(1.0, 1.0, -1.0))))
+        err1 = max(err1, abs(c_hi.x - b1.eval(vec3(-1.0, -1.0, 1.0))))
+        err1 = max(err1, abs(c_hi.y - b1.eval(vec3(1.0, -1.0, 1.0))))
+        err1 = max(err1, abs(c_hi.z - b1.eval(vec3(-1.0, 1.0, 1.0))))
+        err1 = max(err1, abs(c_hi.w - b1.eval(vec3(1.0, 1.0, 1.0))))
+        err1 = max(err1, abs(m_lo.x - b1.eval(vec3(-0.5, -0.5, -0.5))))
+        err1 = max(err1, abs(m_lo.y - b1.eval(vec3(0.5, -0.5, -0.5))))
+        err1 = max(err1, abs(m_lo.z - b1.eval(vec3(-0.5, 0.5, -0.5))))
+        err1 = max(err1, abs(m_lo.w - b1.eval(vec3(0.5, 0.5, -0.5))))
+        err1 = max(err1, abs(m_hi.x - b1.eval(vec3(-0.5, -0.5, 0.5))))
+        err1 = max(err1, abs(m_hi.y - b1.eval(vec3(0.5, -0.5, 0.5))))
+        err1 = max(err1, abs(m_hi.z - b1.eval(vec3(-0.5, 0.5, 0.5))))
+        err1 = max(err1, abs(m_hi.w - b1.eval(vec3(0.5, 0.5, 0.5))))
+        if err1 <= tol {
+            return Some(Bernstein3 { e: err1, ..b1 })
+        }
+    }
+
+    // Face diagonals yield exact quadratic `h_off` AND mixed cubic terms simultaneously!
+    let xy_pp = m.far(mid + vec3(half.x, half.y, 0.0)) - (c0 + odd_x1 + odd_y1 + h_diag.x + h_diag.y)
+    let xy_pm = m.far(mid + vec3(half.x, -half.y, 0.0)) - (c0 + odd_x1 - odd_y1 + h_diag.x + h_diag.y)
+    let xy_mp = m.far(mid + vec3(-half.x, half.y, 0.0)) - (c0 - odd_x1 + odd_y1 + h_diag.x + h_diag.y)
+    let xy_mm = m.far(mid + vec3(-half.x, -half.y, 0.0)) - (c0 - odd_x1 - odd_y1 + h_diag.x + h_diag.y)
+    let h_xy = 0.25 * (xy_pp - xy_pm - xy_mp + xy_mm)
+
+    let xz_pp = m.far(mid + vec3(half.x, 0.0, half.z)) - (c0 + odd_x1 + odd_z1 + h_diag.x + h_diag.z)
+    let xz_pm = m.far(mid + vec3(half.x, 0.0, -half.z)) - (c0 + odd_x1 - odd_z1 + h_diag.x + h_diag.z)
+    let xz_mp = m.far(mid + vec3(-half.x, 0.0, half.z)) - (c0 - odd_x1 + odd_z1 + h_diag.x + h_diag.z)
+    let xz_mm = m.far(mid + vec3(-half.x, 0.0, -half.z)) - (c0 - odd_x1 - odd_z1 + h_diag.x + h_diag.z)
+    let h_xz = 0.25 * (xz_pp - xz_pm - xz_mp + xz_mm)
+
+    let yz_pp = m.far(mid + vec3(0.0, half.y, half.z)) - (c0 + odd_y1 + odd_z1 + h_diag.y + h_diag.z)
+    let yz_pm = m.far(mid + vec3(0.0, half.y, -half.z)) - (c0 + odd_y1 - odd_z1 + h_diag.y + h_diag.z)
+    let yz_mp = m.far(mid + vec3(0.0, -half.y, half.z)) - (c0 - odd_y1 + odd_z1 + h_diag.y + h_diag.z)
+    let yz_mm = m.far(mid + vec3(0.0, -half.y, -half.z)) - (c0 - odd_y1 - odd_z1 + h_diag.y + h_diag.z)
+    let h_yz = 0.25 * (yz_pp - yz_pm - yz_mp + yz_mm)
+    let h_off = vec3(h_xy, h_xz, h_yz)
+
+    // 2. Try Degree 2 (`BERNSTEIN_2`: 10 coeffs, 40 B, zero companion node).
+    let b2 = Bernstein3 { degree: 2, c: c0, g: g1, h_diag, h_off, k_axis: vec3(0.0), k_mix0: vec4(0.0), k_mix1: vec3(0.0), e: 0.0 }
+    var err2: f32 = 0.0
+    err2 = max(err2, abs(c_lo.x - b2.eval(vec3(-1.0, -1.0, -1.0))))
+    err2 = max(err2, abs(c_lo.y - b2.eval(vec3(1.0, -1.0, -1.0))))
+    err2 = max(err2, abs(c_lo.z - b2.eval(vec3(-1.0, 1.0, -1.0))))
+    err2 = max(err2, abs(c_lo.w - b2.eval(vec3(1.0, 1.0, -1.0))))
+    err2 = max(err2, abs(c_hi.x - b2.eval(vec3(-1.0, -1.0, 1.0))))
+    err2 = max(err2, abs(c_hi.y - b2.eval(vec3(1.0, -1.0, 1.0))))
+    err2 = max(err2, abs(c_hi.z - b2.eval(vec3(-1.0, 1.0, 1.0))))
+    err2 = max(err2, abs(c_hi.w - b2.eval(vec3(1.0, 1.0, 1.0))))
+    if err2 <= tol {
+        err2 = max(err2, abs(m_lo.x - b2.eval(vec3(-0.5, -0.5, -0.5))))
+        err2 = max(err2, abs(m_lo.y - b2.eval(vec3(0.5, -0.5, -0.5))))
+        err2 = max(err2, abs(m_lo.z - b2.eval(vec3(-0.5, 0.5, -0.5))))
+        err2 = max(err2, abs(m_lo.w - b2.eval(vec3(0.5, 0.5, -0.5))))
+        err2 = max(err2, abs(m_hi.x - b2.eval(vec3(-0.5, -0.5, 0.5))))
+        err2 = max(err2, abs(m_hi.y - b2.eval(vec3(0.5, -0.5, 0.5))))
+        err2 = max(err2, abs(m_hi.z - b2.eval(vec3(-0.5, 0.5, 0.5))))
+        err2 = max(err2, abs(m_hi.w - b2.eval(vec3(0.5, 0.5, 0.5))))
+        if err2 <= tol {
+            return Some(Bernstein3 { e: err2, ..b2 })
+        }
+    }
+
+    // 3. Try Degree 3 (`BERNSTEIN_3`: 20 coeffs capturing inflections, `smin` fillets, robe folds).
+    let xhp = m.far(mid + vec3(0.5 * half.x, 0.0, 0.0))
+    let xhm = m.far(mid - vec3(0.5 * half.x, 0.0, 0.0))
+    let yhp = m.far(mid + vec3(0.0, 0.5 * half.y, 0.0))
+    let yhm = m.far(mid - vec3(0.0, 0.5 * half.y, 0.0))
+    let zhp = m.far(mid + vec3(0.0, 0.0, 0.5 * half.z))
+    let zhm = m.far(mid - vec3(0.0, 0.0, 0.5 * half.z))
+    let k_xxx = (odd_x1 - (xhp - xhm)) / 0.75
+    let k_yyy = (odd_y1 - (yhp - yhm)) / 0.75
+    let k_zzz = (odd_z1 - (zhp - zhm)) / 0.75
+    let g3 = vec3(odd_x1 - k_xxx, odd_y1 - k_yyy, odd_z1 - k_zzz)
+    let k_xxy = 0.25 * (xy_pp - xy_pm + xy_mp - xy_mm)
+    let k_xyy = 0.25 * (xy_pp + xy_pm - xy_mp - xy_mm)
+    let k_xxz = 0.25 * (xz_pp - xz_pm + xz_mp - xz_mm)
+    let k_xzz = 0.25 * (xz_pp + xz_pm - xz_mp - xz_mm)
+    let k_yyz = 0.25 * (yz_pp - yz_pm + yz_mp - yz_mm)
+    let k_yzz = 0.25 * (yz_pp + yz_pm - yz_mp - yz_mm)
+    let k_xyz = 0.125 * (c_hi.w - c_lo.w - c_hi.y + c_lo.y - c_hi.z + c_lo.z + c_hi.x - c_lo.x)
+
+    let b3 = Bernstein3 {
+        degree: 3,
+        c: c0,
+        g: g3,
+        h_diag,
+        h_off,
+        k_axis: vec3(k_xxx, k_yyy, k_zzz),
+        k_mix0: vec4(k_xxy, k_xxz, k_xyy, k_yyz),
+        k_mix1: vec3(k_xzz, k_yzz, k_xyz),
+        e: 0.0,
+    }
+    var err3: f32 = 0.0
+    err3 = max(err3, abs(c_lo.x - b3.eval(vec3(-1.0, -1.0, -1.0))))
+    err3 = max(err3, abs(c_lo.y - b3.eval(vec3(1.0, -1.0, -1.0))))
+    err3 = max(err3, abs(c_lo.z - b3.eval(vec3(-1.0, 1.0, -1.0))))
+    err3 = max(err3, abs(c_lo.w - b3.eval(vec3(1.0, 1.0, -1.0))))
+    err3 = max(err3, abs(c_hi.x - b3.eval(vec3(-1.0, -1.0, 1.0))))
+    err3 = max(err3, abs(c_hi.y - b3.eval(vec3(1.0, -1.0, 1.0))))
+    err3 = max(err3, abs(c_hi.z - b3.eval(vec3(-1.0, 1.0, 1.0))))
+    err3 = max(err3, abs(c_hi.w - b3.eval(vec3(1.0, 1.0, 1.0))))
+    err3 = max(err3, abs(m_lo.x - b3.eval(vec3(-0.5, -0.5, -0.5))))
+    err3 = max(err3, abs(m_lo.y - b3.eval(vec3(0.5, -0.5, -0.5))))
+    err3 = max(err3, abs(m_lo.z - b3.eval(vec3(-0.5, 0.5, -0.5))))
+    err3 = max(err3, abs(m_lo.w - b3.eval(vec3(0.5, 0.5, -0.5))))
+    err3 = max(err3, abs(m_hi.x - b3.eval(vec3(-0.5, -0.5, 0.5))))
+    err3 = max(err3, abs(m_hi.y - b3.eval(vec3(0.5, -0.5, 0.5))))
+    err3 = max(err3, abs(m_hi.z - b3.eval(vec3(-0.5, 0.5, 0.5))))
+    err3 = max(err3, abs(m_hi.w - b3.eval(vec3(0.5, 0.5, 0.5))))
+    if err3 > tol {
         return None
     }
-    Some(Quadric3 { c: c0, g, h_diag, h_off: vec3(h_xy, h_xz, h_yz), e: err })
+    Some(Bernstein3 { e: err3, ..b3 })
 }
 
 /// Attempts to certify box `b` as an exact `CREASE`, `SPHERE`, or `CAPSULE` node via structural
@@ -918,9 +1124,15 @@ fn decided<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32, way
     decided_analytic(m, b, tol, reach, ways)
 }
 
-/// Attempts to certify a leaf cell `b` (which failed `EMPTY`/`SOLID`/`PLANE`/`CREASE`/`SPHERE`/
-/// `CAPSULE`) as an analytical 2nd-order `QUADRIC` surface node via `fit_quadric3`.
-fn decided_quadric<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: f32, ways: Ways) -> Option<Node> {
+/// Attempts to certify a leaf cell `b` as an adaptive `BERNSTEIN_1/2/3` surface node via
+/// `fit_bernstein3` (superseding standalone `decided_quadric`). Returns `(node, optional_cubic_payload)`.
+fn decided_bernstein<M: Field<Substance>>(
+    m: Matter<M>,
+    b: Box3,
+    tol: f32,
+    reach: f32,
+    ways: Ways,
+) -> Option<(Node, Option<Node>)> {
     if !ways.opaque || reach > 0.0 || m.steep > 1.001 || (!ways.patterned && !m.field.uniform(b)) {
         return None
     }
@@ -931,25 +1143,61 @@ fn decided_quadric<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32, reach: 
     if abs(c_mid) > rad + tol {
         return None
     }
-    match fit_quadric3(m, b, tol) {
-        Some(q) => {
-            let gl = length(q.g / half)
+    match fit_bernstein3(m, b, tol) {
+        Some(bs) => {
+            let gl = length(bs.g / half)
             let scale = max(length(b.hi - b.lo), 1.0e-6)
-            let h_max = max(
-                max(abs(q.h_diag.x), max(abs(q.h_diag.y), abs(q.h_diag.z))),
-                max(abs(q.h_off.x), max(abs(q.h_off.y), abs(q.h_off.z))),
-            )
-            if gl > 0.85 && gl < 1.15 && h_max <= scale * 0.99 {
-                let inv_scale = 1.0 / scale
-                let aux = vec2(pack_q16x2(q.h_diag.x, q.h_diag.y, inv_scale), pack_q16x2(q.h_diag.z, q.h_off.x, inv_scale))
-                var fin = m.made_of(mid)
-                // `QUADRIC` is strictly opaque (`transmission == 0.0`), so word 13 carries `h_off.yz`
-                // and every `QUADRIC` fits in ONE standard 24-word node (zero companion payload node).
-                fin.transmission = pack_q16x2(q.h_off.y, q.h_off.z, inv_scale)
-                Some(Node { what: QUADRIC, plane: vec4(q.c, q.g.x, q.g.y, q.g.z), aux, finish: fin, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 })
-            } else {
-                None
+            if !(gl > 0.85 && gl < 1.15) {
+                return None
             }
+            if bs.degree == 1 {
+                let fin = m.made_of(mid)
+                return Some((
+                    Node { what: BERNSTEIN_1, plane: vec4(bs.c, bs.g.x, bs.g.y, bs.g.z), aux: vec2(0.0), finish: fin, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
+                    None,
+                ))
+            }
+            let h_max = max(
+                max(abs(bs.h_diag.x), max(abs(bs.h_diag.y), abs(bs.h_diag.z))),
+                max(abs(bs.h_off.x), max(abs(bs.h_off.y), abs(bs.h_off.z))),
+            )
+            if h_max > scale * 0.99 {
+                return None
+            }
+            let inv_scale = 1.0 / scale
+            let aux = vec2(pack_q16x2(bs.h_diag.x, bs.h_diag.y, inv_scale), pack_q16x2(bs.h_diag.z, bs.h_off.x, inv_scale))
+            var fin = m.made_of(mid)
+            fin.transmission = pack_q16x2(bs.h_off.y, bs.h_off.z, inv_scale)
+            if bs.degree == 2 {
+                return Some((
+                    Node { what: BERNSTEIN_2, plane: vec4(bs.c, bs.g.x, bs.g.y, bs.g.z), aux, finish: fin, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
+                    None,
+                ))
+            }
+            // Degree 3: check cubic bounds and pack 10 cubic coefficients into 5 contiguous `snorm16x2`
+            // words inside companion payload node `nodes[k + 1]` (zero new bindings/pipelines!).
+            let k_max = max(
+                max(abs(bs.k_axis.x), max(abs(bs.k_axis.y), abs(bs.k_axis.z))),
+                max(
+                    max(abs(bs.k_mix0.x), max(abs(bs.k_mix0.y), max(abs(bs.k_mix0.z), abs(bs.k_mix0.w)))),
+                    max(abs(bs.k_mix1.x), max(abs(bs.k_mix1.y), abs(bs.k_mix1.z))),
+                ),
+            )
+            if k_max > scale * 0.99 {
+                return None
+            }
+            let cubic_plane = vec4(
+                pack_q16x2(bs.k_axis.x, bs.k_axis.y, inv_scale),
+                pack_q16x2(bs.k_axis.z, bs.k_mix0.x, inv_scale),
+                pack_q16x2(bs.k_mix0.y, bs.k_mix0.z, inv_scale),
+                pack_q16x2(bs.k_mix0.w, bs.k_mix1.x, inv_scale),
+            )
+            var payload_fin = Substance { albedo: vec3(pack_q16x2(bs.k_mix1.y, bs.k_mix1.z, inv_scale), 0.0, 0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
+            let payload = Node { what: SAMPLES, plane: cubic_plane, aux: vec2(0.0), finish: payload_fin, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 }
+            Some((
+                Node { what: BERNSTEIN_3, plane: vec4(bs.c, bs.g.x, bs.g.y, bs.g.z), aux, finish: fin, lo: b.lo, hi: b.hi, outer_lo: b.lo, outer_hi: b.hi, outer: 0.0, low: vec4(0.0), middle: 0.0 },
+                Some(payload),
+            ))
         }
         None => None,
     }
@@ -1009,10 +1257,14 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
             todo_hi.push(b)
             continue
         }
+        var cubic_payload: Option<Node> = None
         let nd = match node {
             Some(d) => d,
-            None => match decided_quadric(m, bx, tol, reach, ways) {
-                Some(qd) => qd,
+            None => match decided_bernstein(m, bx, tol, reach, ways) {
+                Some((bn, cp)) => {
+                    cubic_payload = cp
+                    bn
+                }
                 None => {
                     let sz = bx.hi - bx.lo
                     let pad = 0.5 * min(sz.x, min(sz.y, sz.z))
@@ -1049,6 +1301,10 @@ fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u,
         }
         let k = u32(nodes.len())
         nodes.push(nd)
+        match cubic_payload {
+            Some(cp) => nodes.push(cp),
+            None => {},
+        }
         for z in a.z..b.z {
             for y in a.y..b.y {
                 for x in a.x..b.x {
@@ -1198,17 +1454,18 @@ fn engine_test_white() -> Substance {
 }
 
 @test
-fn fit_quadric3_certifies_curved_surface_and_intersects_analytically() {
+fn fit_bernstein3_certifies_curved_and_filleted_surfaces_analytically() {
     let ball = std::field::sphere(1.0)
         .with(engine_test_white())
         .of(std::field::Material { name: "test", density: 1000.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 373.12, capacity: 4184.0, conductivity: 0.598 } })
     let m = matter::matter::matter(ball)
     let cell = Box3 { lo: vec3(0.9, -0.1, -0.1), hi: vec3(1.1, 0.1, 0.1) }
-    let q = fit_quadric3(m, cell, 0.002).expect("curved sphere cell fits 2nd-order quadric")
+    let q = fit_bernstein3(m, cell, 0.002).expect("curved sphere cell fits adaptive Bernstein surrogate")
+    assert(q.degree >= 2 && q.degree <= 3, f"expected degree 2 or 3, got {q.degree}")
     let (hit, t) = q.intersect_ray(vec3(2.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), cell.lo, cell.hi)
-    assert(hit && abs(t - 1.0) < 0.002, f"quadric hit accuracy: hit={hit} t={t}")
+    assert(hit && abs(t - 1.0) < 0.002, f"bernstein hit accuracy: hit={hit} t={t}")
     let n = q.normal(vec3(1.0, 0.0, 0.0), cell.lo, cell.hi)
-    assert(length(n - vec3(1.0, 0.0, 0.0)) < 0.005, "quadric surface normal matches sphere")
+    assert(length(n - vec3(1.0, 0.0, 0.0)) < 0.005, "bernstein surface normal matches sphere")
 }
 
 

@@ -10,6 +10,7 @@
 pub mod abstract_interp;
 pub mod ad;
 mod affine;
+pub mod bernstein;
 pub mod delta;
 mod exits;
 pub mod interval;
