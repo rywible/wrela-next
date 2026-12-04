@@ -63,11 +63,14 @@ pub fn extension(target: wrela_abi::Target) -> &'static str {
 /// operation was safely narrowed to `f16` (the caller keeps the unnarrowed `f32` module as the
 /// WebGPU core fallback).
 pub fn narrow_f16_module(m: &ir::Module, checks: Checks) -> Option<ir::Module> {
-    if checks.exact || m.strict || !ir::opt::can_narrow_f16(m) {
+    if checks.exact || m.strict {
         return None;
     }
     let mut narrowed = m.clone();
-    let count = ir::opt::narrow_f16(&mut narrowed);
+    let count = ir::precision_opt::narrow_f16_whole_kernel(
+        &mut narrowed,
+        ir::precision_opt::OutputContract::DisplayColor,
+    );
     if count > 0 { Some(narrowed) } else { None }
 }
 

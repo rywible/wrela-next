@@ -42,6 +42,27 @@ struct Args {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "--check") {
+        let dir = args.iter().find(|a| !a.starts_with('-')).map(std::path::PathBuf::from);
+        let Some(dir) = dir else {
+            eprintln!("usage: wrela precision --check <package-dir>");
+            return ExitCode::from(2);
+        };
+        let out = wrela_driver::check_pipelines(&dir);
+        if out.has_errors() {
+            crate::report(&out, false);
+            return ExitCode::from(1);
+        }
+        println!("mixed-precision soundness check ({} pipelines):", out.pipelines.len());
+        let mut all_safe = true;
+        for p in &out.pipelines {
+            for r in &p.precision_reports {
+                println!("  {}", r.format_line());
+                all_safe &= r.within_budget;
+            }
+        }
+        return if all_safe { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     let Some(a) = parse(args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);

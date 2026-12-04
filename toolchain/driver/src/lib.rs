@@ -109,7 +109,7 @@ impl Times {
 }
 
 /// One pipeline: an instantiation of its entry points, and why it exists.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PipelineSummary {
     /// `compute` or `render`.
     pub kind: &'static str,
@@ -148,6 +148,8 @@ pub struct PipelineSummary {
     pub few: Vec<Vec<FewCall>>,
     /// Per-entry-point 7-rate static cost breakdown (`wrela profile --rates`).
     pub rate_audits: Vec<wrela_ir::rates_opt::RateAudit>,
+    /// Per-entry-point whole-kernel sound mixed-precision reports (`wrela precision --check`).
+    pub precision_reports: Vec<wrela_ir::precision_opt::PrecisionReport>,
 }
 
 /// A function an entry point calls with few numbers that vary between invocations (§18.13).
@@ -1607,6 +1609,25 @@ fn summarize(
                 {
                     wrela_ir::codec::decode_gpu_module(&pre.ir_bytes)
                         .map(|m| wrela_ir::rates_opt::audit_module(&m))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+                precision_reports: if !out.module.functions.is_empty() {
+                    wrela_ir::precision_opt::analyze_module_precision(
+                        &out.module,
+                        wrela_ir::precision_opt::OutputContract::DisplayColor,
+                    )
+                } else if let Some(pre) = &out.pre_emitted
+                    && !pre.ir_bytes.is_empty()
+                {
+                    wrela_ir::codec::decode_gpu_module(&pre.ir_bytes)
+                        .map(|m| {
+                            wrela_ir::precision_opt::analyze_module_precision(
+                                &m,
+                                wrela_ir::precision_opt::OutputContract::DisplayColor,
+                            )
+                        })
                         .unwrap_or_default()
                 } else {
                     Vec::new()
