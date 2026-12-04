@@ -253,7 +253,7 @@ fn buffer_helper(
         ir::Expr::Host(ir::HostOp::CreateBuffer { elem_size: 4 }, vec![count]),
     );
     make.push(ir::Stmt::Store(field(0), made));
-    body.push(ir::Stmt::If { cond: none, then: make, else_: Vec::new() });
+    body.push(ir::Stmt::If { cond: none, then: make, else_: Vec::new(), results: Vec::new() });
     let generation = f.let_(&mut body, u, ir::Expr::Load(field(1)));
     let uploaded = f.let_(&mut body, u, ir::Expr::Load(field(2)));
     let behind = f.let_(&mut body, b, ir::Expr::Binary(ir::BinOp::Ne, generation, uploaded));
@@ -266,7 +266,7 @@ fn buffer_helper(
         vec![h, at, run],
     )));
     write.push(ir::Stmt::Store(field(2), generation));
-    body.push(ir::Stmt::If { cond: behind, then: write, else_: Vec::new() });
+    body.push(ir::Stmt::If { cond: behind, then: write, else_: Vec::new(), results: Vec::new() });
     let out = f.let_(&mut body, u, ir::Expr::Load(field(0)));
     body.push(ir::Stmt::Return(Some(out)));
     f.body = body;
@@ -302,7 +302,7 @@ fn set_export(mb: &mut ModuleBuilder, table: ir::DataId, state: ir::DataId, n: u
     let one = f.let_(&mut set, u, ir::Expr::Const(ir::Const::U32(1)));
     let next = f.let_(&mut set, u, ir::Expr::Binary(ir::BinOp::WrappingAdd, g, one));
     set.push(ir::Stmt::Store(counter, next));
-    body.push(ir::Stmt::If { cond: inside, then: set, else_: Vec::new() });
+    body.push(ir::Stmt::If { cond: inside, then: set, else_: Vec::new(), results: Vec::new() });
     body.push(ir::Stmt::Return(None));
     f.body = body;
     mb.m.add_function(f)

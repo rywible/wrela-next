@@ -320,11 +320,44 @@ impl Stmt {
             Stmt::Store(..)
             | Stmt::If { .. }
             | Stmt::Loop { .. }
-            | Stmt::Break
-            | Stmt::Continue
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
             | Stmt::Return(_)
             | Stmt::Trap
             | Stmt::At(_) => None,
+        }
+    }
+
+    /// Every value the statement itself defines in the enclosing scope (for `Let`, `If::results`,
+    /// `Loop::results`). Does not include `Loop::iter_args` body parameters, which are scoped to
+    /// the loop body.
+    pub fn for_each_result_def(&self, f: &mut impl FnMut(ValueId)) {
+        match self {
+            Stmt::Let(v, _) => f(*v),
+            Stmt::If { results, .. } | Stmt::Loop { results, .. } => {
+                for &r in results {
+                    f(r);
+                }
+            }
+            Stmt::Eval(_)
+            | Stmt::Store(..)
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Return(_)
+            | Stmt::Trap
+            | Stmt::At(_) => {}
+        }
+    }
+
+    /// Every value the statement itself defines, including `Loop::iter_args` parameters.
+    pub fn for_each_def(&self, f: &mut impl FnMut(ValueId)) {
+        self.for_each_result_def(f);
+        if let Stmt::Loop { iter_args, .. } = self {
+            for &(_, param) in iter_args {
+                f(param);
+            }
         }
     }
 
@@ -337,13 +370,18 @@ impl Stmt {
                 f(*v);
             }
             Stmt::If { cond, .. } => f(*cond),
+            Stmt::Loop { iter_args, .. } => {
+                for &(init, _) in iter_args {
+                    f(init);
+                }
+            }
+            Stmt::Yield(vs) | Stmt::Break(vs) | Stmt::Continue(vs) => {
+                for &v in vs {
+                    f(v);
+                }
+            }
             Stmt::Return(Some(v)) => f(*v),
-            Stmt::Loop { .. }
-            | Stmt::Break
-            | Stmt::Continue
-            | Stmt::Return(None)
-            | Stmt::Trap
-            | Stmt::At(_) => {}
+            Stmt::Return(None) | Stmt::Trap | Stmt::At(_) => {}
         }
     }
 
@@ -355,13 +393,18 @@ impl Stmt {
                 f(v);
             }
             Stmt::If { cond, .. } => f(cond),
+            Stmt::Loop { iter_args, .. } => {
+                for (init, _) in iter_args {
+                    f(init);
+                }
+            }
+            Stmt::Yield(vs) | Stmt::Break(vs) | Stmt::Continue(vs) => {
+                for v in vs {
+                    f(v);
+                }
+            }
             Stmt::Return(Some(v)) => f(v),
-            Stmt::Loop { .. }
-            | Stmt::Break
-            | Stmt::Continue
-            | Stmt::Return(None)
-            | Stmt::Trap
-            | Stmt::At(_) => {}
+            Stmt::Return(None) | Stmt::Trap | Stmt::At(_) => {}
         }
     }
 
@@ -372,8 +415,9 @@ impl Stmt {
             Stmt::Store(p, _) => f(p),
             Stmt::If { .. }
             | Stmt::Loop { .. }
-            | Stmt::Break
-            | Stmt::Continue
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
             | Stmt::Return(_)
             | Stmt::Trap
             | Stmt::At(_) => {}
@@ -386,8 +430,9 @@ impl Stmt {
             Stmt::Store(p, _) => f(p),
             Stmt::If { .. }
             | Stmt::Loop { .. }
-            | Stmt::Break
-            | Stmt::Continue
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
             | Stmt::Return(_)
             | Stmt::Trap
             | Stmt::At(_) => {}
@@ -399,12 +444,13 @@ impl Stmt {
     pub fn blocks(&self) -> impl DoubleEndedIterator<Item = &Block> {
         let (a, b) = match self {
             Stmt::If { then, else_, .. } => (Some(then), Some(else_)),
-            Stmt::Loop { body, continuing } => (Some(body), Some(continuing)),
+            Stmt::Loop { body, continuing, .. } => (Some(body), Some(continuing)),
             Stmt::Let(..)
             | Stmt::Eval(_)
             | Stmt::Store(..)
-            | Stmt::Break
-            | Stmt::Continue
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
             | Stmt::Return(_)
             | Stmt::Trap
             | Stmt::At(_) => (None, None),
@@ -415,12 +461,13 @@ impl Stmt {
     pub fn blocks_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Block> {
         let (a, b) = match self {
             Stmt::If { then, else_, .. } => (Some(then), Some(else_)),
-            Stmt::Loop { body, continuing } => (Some(body), Some(continuing)),
+            Stmt::Loop { body, continuing, .. } => (Some(body), Some(continuing)),
             Stmt::Let(..)
             | Stmt::Eval(_)
             | Stmt::Store(..)
-            | Stmt::Break
-            | Stmt::Continue
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
             | Stmt::Return(_)
             | Stmt::Trap
             | Stmt::At(_) => (None, None),
@@ -554,7 +601,7 @@ mod tests {
         let call = |f| Stmt::Eval(Expr::Call(FuncId(f), Vec::new()));
         m.functions[0].body = vec![call(1), call(2), call(2)];
         m.functions[1].body = vec![call(3)];
-        m.functions[2].body = vec![Stmt::Loop { body: vec![call(3)], continuing: vec![call(1)] }];
+        m.functions[2].body = vec![Stmt::loop_void(vec![call(3)], vec![call(1)])];
         m.functions[3].body = vec![call(0)];
         assert_eq!(reachable(&m, FuncId(0), &[]), [FuncId(0), FuncId(2), FuncId(1), FuncId(3)]);
         assert_eq!(

@@ -111,6 +111,12 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         forward(m, &mut f);
         narrow_loads(m, &mut f);
         dce(&mut f);
+        // Promote remaining whole-access scalar/vector/small-struct control-flow locals into
+        // Structured SSA (`If::results`, `Loop::iter_args`, `Loop::results`) and clean up.
+        if crate::ssa::promote_to_ssa(m, &mut f) {
+            cse(&mut f);
+            dce(&mut f);
+        }
         // Last: the calls left are the ones a browser's compiler writes out at each place.
         crate::merge_calls::merge_calls(m, &mut f);
         m.functions[i] = f;
@@ -165,10 +171,12 @@ fn if_convert(m: &Module, f: &mut Function) {
     });
     // The innermost first: a converted `if` makes the one around it straight too.
     visit::expand(&mut body, &mut |s, b| match s {
-        Stmt::If { cond, then, else_ } => match as_selects(m, f, cond, &then, &else_, &known) {
-            Some(straight) => b.extend(straight),
-            None => b.push(Stmt::If { cond, then, else_ }),
-        },
+        Stmt::If { cond, then, else_, results } if results.is_empty() => {
+            match as_selects(m, f, cond, &then, &else_, &known) {
+                Some(straight) => b.extend(straight),
+                None => b.push(Stmt::If { cond, then, else_, results }),
+            }
+        }
         s => b.push(s),
     });
     f.body = body;
@@ -605,17 +613,17 @@ fn cse_block(b: &mut Block, rename: &mut [Option<ValueId>], seen: &mut HashMap<C
                     b.push(s);
                 }
             },
-            Stmt::If { cond, mut then, mut else_ } => {
+            Stmt::If { cond, mut then, mut else_, results } => {
                 cse_block(&mut then, rename, seen);
                 cse_block(&mut else_, rename, seen);
-                b.push(Stmt::If { cond, then, else_ });
+                b.push(Stmt::If { cond, then, else_, results });
             }
-            Stmt::Loop { mut body, mut continuing } => {
+            Stmt::Loop { iter_args, mut body, mut continuing, results } => {
                 cse_block(&mut body, rename, seen);
                 // `continuing` sees the body's top-level values, which the body's own merging
                 // already renamed: what it adds isn't known here, so it starts from the outside.
                 cse_block(&mut continuing, rename, seen);
-                b.push(Stmt::Loop { body, continuing });
+                b.push(Stmt::Loop { iter_args, body, continuing, results });
             }
             other => b.push(other),
         }
@@ -748,7 +756,7 @@ fn store_block(
                     rename.resize(f.values.len(), None);
                 }
             }
-            Stmt::If { cond, mut then, mut else_ } => {
+            Stmt::If { cond, mut then, mut else_, results } => {
                 let mut in_then = known.clone();
                 store_block(m, f, &mut then, excluded, &mut in_then, rename);
                 let mut in_else = known.clone();
@@ -759,9 +767,9 @@ fn store_block(
                 for l in written {
                     known.remove(&l);
                 }
-                b.push(Stmt::If { cond, then, else_ });
+                b.push(Stmt::If { cond, then, else_, results });
             }
-            Stmt::Loop { mut body, mut continuing } => {
+            Stmt::Loop { iter_args, mut body, mut continuing, results } => {
                 // What the loop writes is what an earlier pass left, not what's known here.
                 let mut written = HashSet::new();
                 stored_locals(&body, &mut written);
@@ -773,7 +781,7 @@ fn store_block(
                 store_block(m, f, &mut body, excluded, &mut inside, rename);
                 let mut cont = known.clone();
                 store_block(m, f, &mut continuing, excluded, &mut cont, rename);
-                b.push(Stmt::Loop { body, continuing });
+                b.push(Stmt::Loop { iter_args, body, continuing, results });
             }
             s => b.push(s),
         }
@@ -843,12 +851,19 @@ fn promote_block(
                     rename.resize(f.values.len(), None);
                 }
             }
-            Stmt::If { cond, mut then, mut else_ } => {
+            Stmt::If { cond, mut then, mut else_, results } => {
                 promote_block(m, f, &mut then, stored, rename, visible);
                 promote_block(m, f, &mut else_, stored, rename, visible);
-                b.push(Stmt::If { cond, then, else_ });
+                for &r in &results {
+                    visible.insert(r);
+                    added.push(r);
+                }
+                b.push(Stmt::If { cond, then, else_, results });
             }
-            Stmt::Loop { mut body, mut continuing } => {
+            Stmt::Loop { iter_args, mut body, mut continuing, results } => {
+                for &(_, param) in &iter_args {
+                    visible.insert(param);
+                }
                 promote_block(m, f, &mut body, stored, rename, visible);
                 // `continuing` sees what the body defines at its top level (WGSL's rule).
                 let body_values: Vec<ValueId> = body
@@ -860,7 +875,14 @@ fn promote_block(
                 for v in &body_values {
                     visible.remove(v);
                 }
-                b.push(Stmt::Loop { body, continuing });
+                for &(_, param) in &iter_args {
+                    visible.remove(&param);
+                }
+                for &r in &results {
+                    visible.insert(r);
+                    added.push(r);
+                }
+                b.push(Stmt::Loop { iter_args, body, continuing, results });
             }
             other => {
                 if let Stmt::Let(v, _) = &other {
@@ -1537,17 +1559,17 @@ impl Inliner<'_> {
                     self.at = Some(span);
                     out.push(s);
                 }
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, results } => {
                     let then = self.block(then)?;
                     let else_ = self.block(else_)?;
-                    out.push(Stmt::If { cond, then, else_ });
+                    out.push(Stmt::If { cond, then, else_, results });
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { iter_args, body, continuing, results } => {
                     self.loops += 1;
                     let body = self.block(body);
                     let continuing = self.block(continuing);
                     self.loops -= 1;
-                    out.push(Stmt::Loop { body: body?, continuing: continuing? });
+                    out.push(Stmt::Loop { iter_args, body: body?, continuing: continuing?, results });
                 }
                 other => out.push(other),
             }
@@ -1625,21 +1647,57 @@ impl Copier<'_> {
                 }
                 Stmt::Eval(e) => out.push(Stmt::Eval(self.expr(e)?)),
                 Stmt::Store(p, x) => out.push(Stmt::Store(self.place(p)?, self.val(*x)?)),
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, results } => {
                     let cond = self.val(*cond)?;
                     let then = self.block(then)?;
                     let else_ = self.block(else_)?;
-                    out.push(Stmt::If { cond, then, else_ });
+                    let mut new_results = Vec::with_capacity(results.len());
+                    for &r in results {
+                        let nr = self.caller.new_value(self.callee.value_ty(r));
+                        self.values[r.index()] = Some(nr);
+                        new_results.push(nr);
+                    }
+                    out.push(Stmt::If { cond, then, else_, results: new_results });
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { iter_args, body, continuing, results } => {
+                    let mut new_iter_args = Vec::with_capacity(iter_args.len());
+                    for &(init, param) in iter_args {
+                        let ni = self.val(init)?;
+                        let np = self.caller.new_value(self.callee.value_ty(param));
+                        self.values[param.index()] = Some(np);
+                        new_iter_args.push((ni, np));
+                    }
                     let body = self.block(body)?;
                     let continuing = self.block(continuing)?;
-                    out.push(Stmt::Loop { body, continuing });
+                    let mut new_results = Vec::with_capacity(results.len());
+                    for &r in results {
+                        let nr = self.caller.new_value(self.callee.value_ty(r));
+                        self.values[r.index()] = Some(nr);
+                        new_results.push(nr);
+                    }
+                    out.push(Stmt::Loop {
+                        iter_args: new_iter_args,
+                        body,
+                        continuing,
+                        results: new_results,
+                    });
+                }
+                Stmt::Yield(vs) => {
+                    let nvs = vs.iter().map(|&x| self.val(x)).collect::<Result<Vec<_>>>()?;
+                    out.push(Stmt::Yield(nvs));
+                }
+                Stmt::Break(vs) => {
+                    let nvs = vs.iter().map(|&x| self.val(x)).collect::<Result<Vec<_>>>()?;
+                    out.push(Stmt::Break(nvs));
+                }
+                Stmt::Continue(vs) => {
+                    let nvs = vs.iter().map(|&x| self.val(x)).collect::<Result<Vec<_>>>()?;
+                    out.push(Stmt::Continue(nvs));
                 }
                 // Single exit: the one `return` is the body's last statement.
                 Stmt::Return(Some(x)) => self.result = Some(self.val(*x)?),
                 Stmt::Return(None) => {}
-                Stmt::Break | Stmt::Continue | Stmt::Trap | Stmt::At(_) => out.push(s.clone()),
+                Stmt::Trap | Stmt::At(_) => out.push(s.clone()),
             }
         }
         Ok(out)
@@ -2467,7 +2525,7 @@ fn scalarize_unit_enums(m: &Module, f: &mut Function) {
                     }
                     b.push(Stmt::Store(Place::local(l), val));
                 }
-                Stmt::If { cond, mut then, mut else_ } => {
+                Stmt::If { cond, mut then, mut else_, results } => {
                     rewrite(
                         f,
                         &mut then,
@@ -2488,9 +2546,9 @@ fn scalarize_unit_enums(m: &Module, f: &mut Function) {
                         u32_ty,
                         rename,
                     );
-                    b.push(Stmt::If { cond, then, else_ });
+                    b.push(Stmt::If { cond, then, else_, results });
                 }
-                Stmt::Loop { mut body, mut continuing } => {
+                Stmt::Loop { iter_args, mut body, mut continuing, results } => {
                     rewrite(
                         f,
                         &mut body,
@@ -2511,7 +2569,7 @@ fn scalarize_unit_enums(m: &Module, f: &mut Function) {
                         u32_ty,
                         rename,
                     );
-                    b.push(Stmt::Loop { body, continuing });
+                    b.push(Stmt::Loop { iter_args, body, continuing, results });
                 }
                 other => b.push(other),
             }
@@ -2934,7 +2992,7 @@ fn sink_block(m: &Module, f: &Function, b: &mut Block) {
         if later.any(|k| k != j) {
             continue;
         }
-        let Stmt::If { cond, then, else_ } = &b[j] else { continue };
+        let Stmt::If { cond, then, else_, .. } = &b[j] else { continue };
         if *cond == v {
             continue;
         }
@@ -3268,22 +3326,24 @@ impl Fold<'_> {
                     }
                     out.push(Stmt::Store(p, v));
                 }
-                Stmt::If { cond, then, else_ } => match self.values.get(&cond).copied() {
-                    Some(c) => {
-                        self.changed = true;
-                        let taken_branch = if c { then } else { else_ };
-                        out.extend(self.block(taken_branch, locals, taken))
+                Stmt::If { cond, then, else_, results } => {
+                    match self.values.get(&cond).copied().filter(|_| results.is_empty()) {
+                        Some(c) => {
+                            self.changed = true;
+                            let taken_branch = if c { then } else { else_ };
+                            out.extend(self.block(taken_branch, locals, taken))
+                        }
+                        None => {
+                            // A local is known after the `if` where both branches leave it the same.
+                            let mut on_else = locals.clone();
+                            let then = self.block(then, locals, taken);
+                            let else_ = self.block(else_, &mut on_else, taken);
+                            locals.retain(|l, c| on_else.get(l) == Some(c));
+                            out.push(Stmt::If { cond, then, else_, results });
+                        }
                     }
-                    None => {
-                        // A local is known after the `if` where both branches leave it the same.
-                        let mut on_else = locals.clone();
-                        let then = self.block(then, locals, taken);
-                        let else_ = self.block(else_, &mut on_else, taken);
-                        locals.retain(|l, c| on_else.get(l) == Some(c));
-                        out.push(Stmt::If { cond, then, else_ });
-                    }
-                },
-                Stmt::Loop { body, continuing } => {
+                }
+                Stmt::Loop { iter_args, body, continuing, results } => {
                     // A local the loop stores to holds what the pass before left, in it and
                     // after it: unknown.
                     let mut stored = Vec::new();
@@ -3309,14 +3369,14 @@ impl Fold<'_> {
                     stored.iter().for_each(|l| {
                         locals.remove(l);
                     });
-                    out.push(Stmt::Loop { body, continuing });
+                    out.push(Stmt::Loop { iter_args, body, continuing, results });
                 }
                 s => out.push(s),
             }
             // What follows a branch that always leaves the block never runs.
             if matches!(
                 out.last(),
-                Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Trap)
+                Some(Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap)
             ) {
                 break;
             }
@@ -3366,7 +3426,7 @@ impl RangeSimp<'_> {
                 s.for_each_value_mut(&mut |x| *x = resolve(&self.rename, *x));
             }
             match s {
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, results } => {
                     let then_exits = crate::ranges::always_exits(&then);
                     let else_exits = crate::ranges::always_exits(&else_);
                     let mut then_env = env.clone();
@@ -3383,9 +3443,9 @@ impl RangeSimp<'_> {
                         env.havoc_written(self.m, &then);
                         env.havoc_written(self.m, &else_);
                     }
-                    out.push(Stmt::If { cond, then, else_ });
+                    out.push(Stmt::If { cond, then, else_, results });
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { iter_args, body, continuing, results } => {
                     let ind = env.detect_loop_induction(&self.m.types, self.f, &body, &continuing);
                     env.havoc_written(self.m, &body);
                     env.havoc_written(self.m, &continuing);
@@ -3396,7 +3456,7 @@ impl RangeSimp<'_> {
                     let body = self.block(body, &mut loop_env);
                     let mut cont_env = env.clone();
                     let continuing = self.block(continuing, &mut cont_env);
-                    out.push(Stmt::Loop { body, continuing });
+                    out.push(Stmt::Loop { iter_args, body, continuing, results });
                 }
                 Stmt::Let(v, e) => {
                     if let Some(target) = self.redundant_guard(env, &e)
@@ -3715,7 +3775,7 @@ impl Reuse<'_> {
                     self.known.insert(p.clone(), (v, own));
                     b.push(Stmt::Let(v, Expr::Load(p)));
                 }
-                Stmt::If { cond, mut then, mut else_ } => {
+                Stmt::If { cond, mut then, mut else_, results } => {
                     let mark = self.known.checkpoint();
                     self.block(&mut then);
                     let a_diff = self.known.rollback(mark);
@@ -3742,9 +3802,9 @@ impl Reuse<'_> {
                     for p in to_remove {
                         self.known.remove(&p);
                     }
-                    b.push(Stmt::If { cond, then, else_ });
+                    b.push(Stmt::If { cond, then, else_, results });
                 }
-                Stmt::Loop { mut body, mut continuing } => {
+                Stmt::Loop { iter_args, mut body, mut continuing, results } => {
                     // What's known at the top of every iteration: what the loop never changes.
                     self.forget_all(&body);
                     self.forget_all(&continuing);
@@ -3753,7 +3813,7 @@ impl Reuse<'_> {
                     self.known.rollback_discard(mark);
                     self.block(&mut continuing);
                     self.known.rollback_discard(mark);
-                    b.push(Stmt::Loop { body, continuing });
+                    b.push(Stmt::Loop { iter_args, body, continuing, results });
                 }
                 Stmt::Store(p, x) => {
                     // What's stored in a local's own storage is what a load of it reads next.
@@ -4314,7 +4374,7 @@ mod tests {
         let now = f.let_(&mut inner, u32t, Expr::Load(Place::local(i)));
         let n = f.let_(&mut inner, u32t, Expr::Const(Const::U32(2)));
         let done = f.let_(&mut inner, boolt, Expr::Binary(BinOp::Ge, now, n));
-        inner.push(Stmt::If { cond: done, then: vec![Stmt::Break], else_: Vec::new() });
+        inner.push(Stmt::If { cond: done, then: vec![Stmt::Break(Vec::new())], else_: Vec::new(), results: Vec::new() });
         // After the test, `i < 2` holds: a test of it there is settled.
         let after = f.let_(&mut inner, boolt, Expr::Binary(BinOp::Lt, now, n));
         inner.push(Stmt::Eval(Expr::Unary(UnOp::Not, after)));
@@ -4323,7 +4383,7 @@ mod tests {
         let one = f.let_(&mut continuing, u32t, Expr::Const(Const::U32(1)));
         let next = f.let_(&mut continuing, u32t, Expr::Binary(BinOp::Add, was, one));
         continuing.push(Stmt::Store(Place::local(i), next));
-        body.push(Stmt::Loop { body: inner, continuing });
+        body.push(Stmt::Loop { body: inner, continuing, iter_args: Vec::new(), results: Vec::new() });
         body.push(Stmt::Return(None));
         f.body = body;
         range_simplify(&m, &mut f);
@@ -4388,7 +4448,7 @@ mod tests {
             Stmt::Let(loop_value, Expr::Load(at(live, index))),
             Stmt::Store(Place::local(held), loop_value),
             Stmt::Eval(Expr::Call(FuncId(0), vec![Arg::Place(Place::local(held))])),
-            Stmt::Break,
+            Stmt::Break(Vec::new()),
         ];
         let retained = vec![
             Stmt::Let(x, Expr::Const(Const::F32(2.0))),
@@ -4397,8 +4457,8 @@ mod tests {
             Stmt::Let(cond, Expr::Binary(BinOp::Lt, index, one)),
             Stmt::Let(stored_index, Expr::Binary(BinOp::WrappingAdd, index, one)),
             Stmt::Store(at(live, stored_index), x),
-            Stmt::If { cond, then: branch_live, else_: Vec::new() },
-            Stmt::Loop { body: loop_live, continuing: Vec::new() },
+            Stmt::If { cond, then: branch_live, else_: Vec::new(), results: Vec::new() },
+            Stmt::Loop { body: loop_live, continuing: Vec::new(), iter_args: Vec::new(), results: Vec::new() },
             Stmt::Let(called, Expr::Call(FuncId(0), vec![Arg::Value(x)])),
             Stmt::Store(Place::root(PlaceRoot::Resource(ResourceId(0))), x),
             Stmt::Let(result, Expr::Load(at(live, index))),
@@ -4450,8 +4510,9 @@ mod tests {
             Stmt::Store(Place::local(flag), no),
             Stmt::Store(Place::local(fixed), no),
             Stmt::Loop {
+                iter_args: Vec::new(),
                 body: vec![
-                    Stmt::If { cond: c, then: vec![Stmt::Continue], else_: Vec::new() },
+                    Stmt::If { cond: c, then: vec![Stmt::Continue(Vec::new())], else_: Vec::new(), results: Vec::new() },
                     Stmt::Let(yes, Expr::Const(Const::Bool(true))),
                     Stmt::Store(Place::local(flag), yes),
                 ],
@@ -4459,6 +4520,7 @@ mod tests {
                     Stmt::Let(late, Expr::Load(Place::local(flag))),
                     Stmt::Let(same, Expr::Load(Place::local(fixed))),
                 ],
+                results: Vec::new(),
             },
             Stmt::Return(None),
         ];
@@ -4509,8 +4571,8 @@ mod tests {
             Stmt::Let(x, Expr::Param(0)),
             Stmt::Let(y, Expr::Param(1)),
             Stmt::Let(c, Expr::Binary(BinOp::Gt, x, y)),
-            Stmt::If { cond: c, then, else_ },
-            Stmt::If { cond: c, then: guard, else_: vec![] },
+            Stmt::If { cond: c, then, else_, results: Vec::new() },
+            Stmt::If { cond: c, then: guard, else_: vec![], results: Vec::new() },
             Stmt::Let(out, Expr::Load(Place::local(w))),
             Stmt::Return(Some(out)),
         ];
@@ -4575,15 +4637,13 @@ mod tests {
                 Stmt::Let(nothing, Expr::Const(Const::F32(0.0))),
                 Stmt::Store(Place::local(v), nothing),
                 Stmt::Let(c, Expr::Binary(BinOp::Gt, i, zero)),
-                Stmt::If {
-                    cond: c,
+                Stmt::If { cond: c,
                     then: vec![
                         Stmt::Let(prev, index),
                         Stmt::Let(read, Expr::Load(Place::local(a).with(Proj::Index(prev)))),
                         Stmt::Store(Place::local(v), read),
                     ],
-                    else_: Vec::new(),
-                },
+                    else_: Vec::new(), results: Vec::new() },
                 Stmt::Let(out, Expr::Load(Place::local(v))),
                 Stmt::Return(Some(out)),
             ];
@@ -4707,16 +4767,14 @@ mod tests {
         let (after, outer) = (main.new_value(table), main.new_value(f32t));
         main.body = vec![
             Stmt::Let(c, Expr::Param(0)),
-            Stmt::If {
-                cond: c,
+            Stmt::If { cond: c,
                 then: vec![
                     Stmt::Let(d, Expr::Load(whole.clone())),
                     Stmt::Store(Place::local(l), d),
                     Stmt::Let(inside, Expr::Load(Place::local(l))),
                     Stmt::Let(inner, Expr::Call(pick, vec![Arg::Value(inside)])),
                 ],
-                else_: Vec::new(),
-            },
+                else_: Vec::new(), results: Vec::new() },
             Stmt::Let(after, Expr::Load(Place::local(l))),
             Stmt::Let(outer, Expr::Call(pick, vec![Arg::Value(after)])),
             Stmt::Return(Some(outer)),
@@ -4764,14 +4822,12 @@ mod tests {
             Stmt::Eval(Expr::Call(g, Vec::new())),
             Stmt::Let(vs[3], Expr::Load(at_p)), // a call came between
             Stmt::Let(vs[4], Expr::Load(Place::local(l))), // stored: l's address isn't taken
-            Stmt::Loop {
-                body: vec![
+            Stmt::Loop { body: vec![
                     Stmt::Let(vs[5], Expr::Load(Place::local(l))), // the loop stores l
                     Stmt::Store(Place::local(l), vs[5]),
-                    Stmt::Break,
+                    Stmt::Break(Vec::new()),
                 ],
-                continuing: Vec::new(),
-            },
+                continuing: Vec::new(), iter_args: Vec::new(), results: Vec::new() },
             Stmt::Return(Some(vs[4])),
         ];
         reuse_loads(&m, &mut f);
@@ -4896,8 +4952,7 @@ mod tests {
         f.body = vec![
             Stmt::Let(x, Expr::Zero(v3)),
             Stmt::Let(c, Expr::Const(Const::Bool(true))),
-            Stmt::If {
-                cond: c,
+            Stmt::If { cond: c,
                 then: vec![
                     Stmt::Let(t1, Expr::Construct(pair, vec![x, c])),
                     Stmt::Store(Place::local(l), t1),
@@ -4905,8 +4960,7 @@ mod tests {
                 else_: vec![
                     Stmt::Let(t2, Expr::Construct(pair, vec![x, c])),
                     Stmt::Store(Place::local(l), t2),
-                ],
-            },
+                ], results: Vec::new() },
             Stmt::Let(back, Expr::Load(Place::local(l))),
             Stmt::Let(q, Expr::Extract(back, 0)),
             Stmt::Let(img, Expr::Extract(back, 1)),
@@ -4990,15 +5044,13 @@ mod tests {
             Stmt::Let(c, Expr::Binary(BinOp::Lt, a, b)),
             Stmt::Let(built, Expr::Construct(v2, vec![a, b])),
             Stmt::Let(both, Expr::Binary(BinOp::Add, a, b)),
-            Stmt::If {
-                cond: c,
+            Stmt::If { cond: c,
                 then: vec![Stmt::Store(Place::local(l), both)],
                 else_: vec![
                     Stmt::Let(first, Expr::Extract(built, 0)),
                     Stmt::Store(Place::local(l), first),
                     Stmt::Store(Place::local(l), both),
-                ],
-            },
+                ], results: Vec::new() },
             Stmt::Let(out, Expr::Load(Place::local(l))),
             Stmt::Return(Some(out)),
         ];
@@ -5059,11 +5111,11 @@ mod tests {
             prev = v;
         }
         f.body = prefix.clone();
-        f.body.push(Stmt::If { cond, then: dead, else_: Vec::new() });
+        f.body.push(Stmt::If { cond, then: dead, else_: Vec::new(), results: Vec::new() });
         f.body.push(Stmt::Return(Some(x)));
         drop_dead_values(&m, &mut f);
         let mut expected = prefix;
-        expected.push(Stmt::If { cond, then: Vec::new(), else_: Vec::new() });
+        expected.push(Stmt::If { cond, then: Vec::new(), else_: Vec::new(), results: Vec::new() });
         expected.push(Stmt::Return(Some(x)));
         assert_eq!(f.body, expected);
     }
@@ -5116,14 +5168,12 @@ mod tests {
         main.body = vec![
             Stmt::Let(one, Expr::Const(Const::F32(1.0))),
             Stmt::Let(a, Expr::Call(g, vec![Arg::Value(one)])),
-            Stmt::Loop {
-                body: vec![
+            Stmt::Loop { body: vec![
                     Stmt::Let(two, Expr::Const(Const::F32(2.0))),
                     Stmt::Let(b, Expr::Call(g, vec![Arg::Value(two)])),
-                    Stmt::Break,
+                    Stmt::Break(Vec::new()),
                 ],
-                continuing: Vec::new(),
-            },
+                continuing: Vec::new(), iter_args: Vec::new(), results: Vec::new() },
             Stmt::Return(Some(a)),
         ];
         let main = m.add_function(main);
@@ -5175,14 +5225,12 @@ mod tests {
         let (one, two, b) = (main.new_value(f32t), main.new_value(f32t), main.new_value(f32t));
         main.body = vec![
             Stmt::Let(one, Expr::Const(Const::F32(1.0))),
-            Stmt::Loop {
-                body: vec![
+            Stmt::Loop { body: vec![
                     Stmt::Let(two, Expr::Const(Const::F32(2.0))),
                     Stmt::Let(b, Expr::Call(g, vec![Arg::Value(two)])),
-                    Stmt::Break,
+                    Stmt::Break(Vec::new()),
                 ],
-                continuing: Vec::new(),
-            },
+                continuing: Vec::new(), iter_args: Vec::new(), results: Vec::new() },
             Stmt::Return(Some(one)),
         ];
         let main = m.add_function(main);

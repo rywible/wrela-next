@@ -229,7 +229,7 @@ impl Fa<'_, '_> {
                 let t = self.values[v.index()].max(cf);
                 self.store(p, t, st);
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, .. } => {
                 let inner = cf.max(self.values[cond.index()]);
                 let mut a = st.clone();
                 let (ba, cfa) = self.block(then, inner, &mut a);
@@ -249,14 +249,14 @@ impl Fa<'_, '_> {
                 // Branches that only fall through meet again.
                 return (beh, if beh == NEXT { cf } else { cfa.max(cfb) });
             }
-            Stmt::Loop { body, continuing } => return self.lp(body, continuing, cf, st),
-            Stmt::Break => {
+            Stmt::Loop { body, continuing, .. } => return self.lp(body, continuing, cf, st),
+            Stmt::Break(_) => {
                 if let Some(l) = self.loops.last_mut() {
                     join(&mut l.breaks, st);
                 }
                 return (BREAK, cf);
             }
-            Stmt::Continue => {
+            Stmt::Continue(_) => {
                 if let Some(l) = self.loops.last_mut() {
                     join(&mut l.continues, st);
                     l.continue_cf = l.continue_cf.max(cf);
@@ -269,6 +269,7 @@ impl Fa<'_, '_> {
                 join(&mut self.ret_state, st);
                 return (RETURN, cf);
             }
+            Stmt::Yield(_) => {}
             // On the GPU, a trap is a point valid code never reaches (the WGSL back end writes
             // nothing for it), so it changes no control flow.
             Stmt::Trap => {}

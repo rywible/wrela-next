@@ -856,6 +856,119 @@ impl FlowEnv {
         }
     }
 
+    /// Sets a known integer range on an SSA value (e.g. a loop `iter_arg` induction parameter).
+    pub fn set_val_int(&mut self, v: ValueId, r: IntRange) {
+        self.ints.insert(v, r);
+    }
+
+    /// Detects canonical ascending Structured SSA loop induction variables (`iter_args` of the
+    /// form `(init, param)` with `if !(param < bound) { break }` and back-edge `Yield` setting
+    /// `param + 1`). Returns `(iter_idx, param, top_range, optional_lt_storage_root)`.
+    pub fn detect_ssa_loop_induction(
+        &self,
+        types: &Types,
+        f: &Function,
+        iter_args: &[(ValueId, ValueId)],
+        body: &[Stmt],
+        continuing: &[Stmt],
+    ) -> Option<(usize, ValueId, IntRange, Option<PlaceRoot>)> {
+        if iter_args.is_empty() {
+            return None;
+        }
+        // Only match when back-edge increment happens unconditionally via `Yield` (no mid-body
+        // `Continue` modifying the counter differently).
+        fn has_direct_cont(b: &[Stmt]) -> bool {
+            for s in b {
+                match s {
+                    Stmt::Continue(_) => return true,
+                    Stmt::If { then, else_, .. } => {
+                        if has_direct_cont(then) || has_direct_cont(else_) {
+                            return true;
+                        }
+                    }
+                    Stmt::Loop { .. } => {}
+                    _ => {}
+                }
+            }
+            false
+        }
+        let yield_blk = if continuing.is_empty() {
+            if has_direct_cont(body) {
+                return None;
+            }
+            body
+        } else {
+            continuing
+        };
+        let Some(Stmt::Yield(yvals)) = yield_blk.last() else {
+            return None;
+        };
+        // Collect simple `Let(v, Add(a, b))` and constant `1` definitions in `yield_blk` + `self.ints`.
+        let mut consts = self.ints.clone();
+        let mut adds: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+        for s in yield_blk {
+            if let Stmt::Let(v, e) = s {
+                match e {
+                    Expr::Const(c) => {
+                        if let Some(n) = int_const_val(c) {
+                            consts.insert(*v, IntRange::point(n));
+                        }
+                    }
+                    Expr::Binary(BinOp::Add, a, b) => {
+                        adds.insert(*v, (*a, *b));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let is_one = |v: ValueId| consts.get(&v).is_some_and(|r| r.lo == 1 && r.hi == 1);
+
+        for (idx, &(init, param)) in iter_args.iter().enumerate() {
+            let Some(&next) = yvals.get(idx) else { continue };
+            let Some(&(a, b)) = adds.get(&next) else { continue };
+            let is_inc_one = (a == param && is_one(b)) || (b == param && is_one(a));
+            if !is_inc_one {
+                continue;
+            }
+            let Some(scalar) = types.as_scalar(f.value_ty(param)) else { continue };
+            if !matches!(scalar, Scalar::U32 | Scalar::I32) {
+                continue;
+            }
+            let Some(lim) = IntRange::of_scalar(scalar) else { continue };
+            let Some(init_r) = self.int_of(types, f, init) else { continue };
+            if init_r.lo < 0 {
+                continue;
+            }
+            let mut env = self.clone();
+            env.ints.insert(param, IntRange { lo: init_r.lo, hi: lim.hi });
+            for s in body {
+                match s {
+                    Stmt::At(_) => {}
+                    Stmt::Let(v, e) => env.record_let(types, f, *v, e),
+                    Stmt::If { cond, then, else_, .. }
+                        if matches!(then.last(), Some(Stmt::Break(_))) && else_.is_empty() =>
+                    {
+                        env.narrow_cond(types, f, *cond, false);
+                        if let Some(&r) = env.ints.get(&param)
+                            && r.lo >= init_r.lo
+                            && r.hi < lim.hi
+                        {
+                            let lt_root = env
+                                .lt_len
+                                .iter()
+                                .find_map(|(val, root)| (*val == param).then(|| root.clone()));
+                            let top = IntRange { lo: init_r.lo, hi: (r.hi + 1).max(init_r.hi) };
+                            return Some((idx, param, top, lt_root));
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        None
+    }
+
     /// Detects canonical ascending `for`-loop induction variables (`local = c0; loop { if !(local < bound) { break } ... continuing { local = local + 1 } }`)
     /// and returns `local`'s range at the top of the body, where the exit test reads it:
     /// `IntRange { lo: init.lo, hi: bound_hi }` (or `init.hi`, if more), which holds the value
@@ -898,8 +1011,8 @@ impl FlowEnv {
         for s in body {
             match s {
                 Stmt::Let(v, e) => env.record_let(types, f, *v, e),
-                Stmt::If { cond, then, else_ }
-                    if matches!(then.last(), Some(Stmt::Break)) && else_.is_empty() =>
+                Stmt::If { cond, then, else_, .. }
+                    if matches!(then.last(), Some(Stmt::Break(_))) && else_.is_empty() =>
                 {
                     // Guard exits when `cond` is true, so the rest of `body` runs when `!cond`.
                     env.narrow_cond(types, f, *cond, false);
@@ -930,7 +1043,7 @@ impl FlowEnv {
 pub fn always_exits(b: &[Stmt]) -> bool {
     for s in b {
         match s {
-            Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Trap => return true,
+            Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap => return true,
             Stmt::If { then, else_, .. } if always_exits(then) && always_exits(else_) => {
                 return true;
             }
@@ -1294,7 +1407,7 @@ impl<'a> NanChecker<'a> {
                 Stmt::Store(p, v) => {
                     self.env.record_store(&self.m.types, self.f, p, *v);
                 }
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, .. } => {
                     let saved_env = self.env.clone();
                     let saved_half = self.half.clone();
                     let saved_here = self.here;
@@ -1336,7 +1449,7 @@ impl<'a> NanChecker<'a> {
                         self.env.narrow_cond(&self.m.types, self.f, *cond, true);
                     }
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     self.env.havoc_written(self.m, body);
                     self.env.havoc_written(self.m, continuing);
                     let saved_env = self.env.clone();
@@ -1353,7 +1466,7 @@ impl<'a> NanChecker<'a> {
                     self.env.havoc_written(self.m, body);
                     self.env.havoc_written(self.m, continuing);
                 }
-                Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Trap => break,
+                Stmt::Yield(_) | Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap => break,
             }
         }
     }

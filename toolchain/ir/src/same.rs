@@ -88,23 +88,66 @@ impl Analysis<'_> {
                         self.vary(l);
                     }
                 }
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, results } => {
                     let inner = varying || !self.same.contains(cond);
                     self.block(then, inner);
                     self.block(else_, inner);
+                    if !inner && !results.is_empty() {
+                        let ty = match then.last() {
+                            Some(Stmt::Yield(vs)) => Some(vs.as_slice()),
+                            _ => None,
+                        };
+                        let ey = match else_.last() {
+                            Some(Stmt::Yield(vs)) => Some(vs.as_slice()),
+                            _ => None,
+                        };
+                        for (k, &r) in results.iter().enumerate() {
+                            let ok_t = ty.and_then(|v| v.get(k)).is_none_or(|v| self.same.contains(v));
+                            let ok_e = ey.and_then(|v| v.get(k)).is_none_or(|v| self.same.contains(v));
+                            if ok_t && ok_e {
+                                self.same.insert(r);
+                            }
+                        }
+                    }
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { iter_args, body, continuing, results } => {
                     // The loop's passes differ between invocations if a varying condition can
                     // leave it (or skip to its next pass).
                     // The conditions are defined in the loop, so it's walked first to know them.
+                    if !varying {
+                        for &(init, param) in iter_args {
+                            if self.same.contains(&init) {
+                                self.same.insert(param);
+                            }
+                        }
+                    }
                     self.block(body, varying);
                     self.block(continuing, varying);
                     if !varying && self.leaves_varying(body) {
+                        for &(_, param) in iter_args {
+                            self.same.remove(&param);
+                        }
                         self.block(body, true);
                         self.block(continuing, true);
+                    } else if !varying && !results.is_empty() {
+                        let mut br_same = vec![true; results.len()];
+                        visit::walk(body, &mut |st| {
+                            if let Stmt::Break(vs) = st {
+                                for (k, v) in vs.iter().enumerate() {
+                                    if k < br_same.len() && !self.same.contains(v) {
+                                        br_same[k] = false;
+                                    }
+                                }
+                            }
+                        });
+                        for (&r, ok) in results.iter().zip(br_same) {
+                            if ok {
+                                self.same.insert(r);
+                            }
+                        }
                     }
                 }
-                Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Trap | Stmt::At(_) => {}
+                Stmt::Yield(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Trap | Stmt::At(_) => {}
             }
         }
     }
@@ -114,10 +157,10 @@ impl Analysis<'_> {
     fn leaves_varying(&self, b: &[Stmt]) -> bool {
         fn leaves(b: &[Stmt]) -> bool {
             b.iter().any(|s| match s {
-                Stmt::Break | Stmt::Continue | Stmt::Return(_) => true,
+                Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) => true,
                 Stmt::If { then, else_, .. } => leaves(then) || leaves(else_),
                 // An inner loop's `break` and `continue` are its own; a `return` leaves this one.
-                Stmt::Loop { body, continuing } => returns(body) || returns(continuing),
+                Stmt::Loop { body, continuing, .. } => returns(body) || returns(continuing),
                 _ => false,
             })
         }
@@ -127,14 +170,14 @@ impl Analysis<'_> {
             hit
         }
         b.iter().any(|s| match s {
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, .. } => {
                 if self.same.contains(cond) {
                     self.leaves_varying(then) || self.leaves_varying(else_)
                 } else {
                     leaves(then) || leaves(else_)
                 }
             }
-            Stmt::Loop { body, continuing } => returns(body) || returns(continuing),
+            Stmt::Loop { body, continuing, .. } => returns(body) || returns(continuing),
             _ => false,
         })
     }
@@ -328,8 +371,9 @@ impl Sites<'_> {
                 Stmt::If { .. }
                 | Stmt::Loop { .. }
                 | Stmt::Return(None)
-                | Stmt::Break
-                | Stmt::Continue
+                | Stmt::Yield(_)
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
                 | Stmt::Trap => {}
             }
         });
@@ -521,7 +565,7 @@ pub(crate) fn times_computed(
                         self.block(then, frames);
                         self.block(else_, frames);
                     }
-                    Stmt::Loop { body, continuing } => {
+                    Stmt::Loop { body, continuing, .. } => {
                         let p = self.passes.get(&(body.as_ptr() as usize)).copied().unwrap_or(1);
                         let outer = frames.last().map_or(1, |f| f.k);
                         let mut stored = HashSet::new();
@@ -1044,22 +1088,22 @@ fn local_stores(f: &Function) -> (Vec<LocalStore>, HashSet<LocalId>) {
         fn leaves(b: &[Stmt], nested: bool) -> bool {
             b.iter().any(|s| match s {
                 Stmt::Return(_) => true,
-                Stmt::Break | Stmt::Continue => !nested,
+                Stmt::Break(_) | Stmt::Continue(_) => !nested,
                 Stmt::If { then, else_, .. } => leaves(then, nested) || leaves(else_, nested),
-                Stmt::Loop { body, continuing } => leaves(body, true) || leaves(continuing, true),
+                Stmt::Loop { body, continuing, .. } => leaves(body, true) || leaves(continuing, true),
                 _ => false,
             })
         }
         for s in b {
             match s {
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, .. } => {
                     if leaves(then, nested) || leaves(else_, nested) {
                         out.push(*cond);
                     }
                     exits(then, out, nested);
                     exits(else_, out, nested);
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     exits(body, out, true);
                     exits(continuing, out, true);
                 }
@@ -1108,13 +1152,13 @@ fn local_stores(f: &Function) -> (Vec<LocalStore>, HashSet<LocalId>) {
         }
         for s in b {
             match s {
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, .. } => {
                     on.push(*cond);
                     walk(then, on, w);
                     walk(else_, on, w);
                     on.pop();
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     let n = on.len();
                     exits(body, on, false);
                     exits(continuing, on, false);

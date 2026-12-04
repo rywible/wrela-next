@@ -973,13 +973,13 @@ impl<'a> Ivx<'a> {
         let one = self.emit(&mut body, u32t, Expr::Const(Const::U32(1)));
         let next = self.emit(&mut body, u32t, Expr::Binary(BinOp::Add, i, one));
         let past = self.cmp(&mut body, BinOp::Gt, next, last);
-        body.push(Stmt::If { cond: past, then: vec![Stmt::Break], else_: Vec::new() });
+        body.push(Stmt::if_void(past, vec![Stmt::Break(Vec::new())], Vec::new()));
         body.push(Stmt::Store(Place::local(k), next));
         let e = element(self, &mut body, next)?;
         let acc = self.load_pair(&mut body, (lo, hi), ty);
         let joined = self.hull(&mut body, ty, acc, e)?;
         Self::store_pair(&mut body, (lo, hi), joined);
-        out.push(Stmt::Loop { body, continuing: Vec::new() });
+        out.push(Stmt::loop_void(body, Vec::new()));
         Ok(self.load_pair(out, (lo, hi), ty))
     }
 
@@ -1187,7 +1187,7 @@ impl<'a> Ivx<'a> {
         let i = self.emit(&mut body, u32t, Expr::Load(Place::local(case)));
         let cases = self.emit(&mut body, u32t, Expr::Const(Const::U32(3u32.pow(n))));
         let done = self.cmp(&mut body, BinOp::Eq, i, cases);
-        body.push(Stmt::If { cond: done, then: vec![Stmt::Break], else_: Vec::new() });
+        body.push(Stmt::if_void(done, vec![Stmt::Break(Vec::new())], Vec::new()));
         // This case's floor: per component, the case's digit in base 3 says which integer: the
         // low one (0), the next (1) or the one after (2). Where the component isn't split, digit 0
         // is its whole range and the others don't hold; where it crosses one integer, digit 2
@@ -1257,15 +1257,15 @@ impl<'a> Ivx<'a> {
             let j = self.merge(&mut later_stores, t, (no, yes), g, acc)?;
             Self::store_pair(&mut later_stores, (l, h), j);
         }
-        each.push(Stmt::If { cond: is_first, then: first_stores, else_: later_stores });
+        each.push(Stmt::if_void(is_first, first_stores, later_stores));
         each.push(Stmt::Store(Place::local(first), no));
-        body.push(Stmt::If { cond: holds, then: each, else_: Vec::new() });
+        body.push(Stmt::if_void(holds, each, Vec::new()));
         let mut continuing = Vec::new();
         let i2 = self.emit(&mut continuing, u32t, Expr::Load(Place::local(case)));
         let one2 = self.emit(&mut continuing, u32t, Expr::Const(Const::U32(1)));
         let i3 = self.emit(&mut continuing, u32t, Expr::Binary(BinOp::Add, i2, one2));
         continuing.push(Stmt::Store(Place::local(case), i3));
-        out.push(Stmt::Loop { body, continuing });
+        out.push(Stmt::loop_void(body, continuing));
         match old_floor {
             Some(o) => self.iv.insert(v, o),
             None => self.iv.remove(&v),
@@ -1334,7 +1334,7 @@ impl<'a> Ivx<'a> {
                 }
                 Ok(())
             }
-            Stmt::If { cond, then, else_ } if self.act.value(*cond) => {
+            Stmt::If { cond, then, else_, .. } if self.act.value(*cond) => {
                 // Either side may run: run both, one after the other, from the same state, and
                 // join what they wrote.
                 let c = self.range(*cond);
@@ -1542,7 +1542,7 @@ impl<'a> Ivx<'a> {
         let i = self.emit(b, u32t, Expr::Load(Place::local(k)));
         let n = self.emit(b, u32t, Expr::Const(Const::U32(27)));
         let done = self.cmp(b, BinOp::Ge, i, n);
-        b.push(Stmt::If { cond: done, then: vec![Stmt::Break], else_: Vec::new() });
+        b.push(Stmt::if_void(done, vec![Stmt::Break(Vec::new())], Vec::new()));
         let three = self.emit(b, u32t, Expr::Const(Const::U32(3)));
         let one_u = self.emit(b, u32t, Expr::Const(Const::U32(1)));
         let zero_u = self.emit(b, u32t, Expr::Const(Const::U32(0)));
@@ -1573,7 +1573,7 @@ impl<'a> Ivx<'a> {
         b.push(Stmt::Store(Place::local(acc_hi), nh));
         let next = self.emit(b, u32t, Expr::Binary(BinOp::Add, i, one_u));
         b.push(Stmt::Store(Place::local(k), next));
-        out.push(Stmt::Loop { body, continuing: Vec::new() });
+        out.push(Stmt::loop_void(body, Vec::new()));
         let mut l = self.emit(out, f32t, Expr::Load(Place::local(acc_lo)));
         let mut h = self.emit(out, f32t, Expr::Load(Place::local(acc_hi)));
         let slack = 1.0 / 65536.0;
@@ -3398,7 +3398,7 @@ mod tests {
             let mut then = Vec::new();
             let read = f.let_(&mut then, ty, Expr::Load(Place::local(local)));
             then.push(Stmt::Return(Some(read)));
-            body.push(Stmt::If { cond: positive, then, else_: Vec::new() });
+            body.push(Stmt::if_void(positive, then, Vec::new()));
             x
         });
     }

@@ -44,7 +44,7 @@ pub(crate) fn flag_exits(
     let mut changed = false;
     // Loops inside first: each takes its own `break` and `continue`.
     visit::expand(&mut body, &mut |mut s, out| {
-        if let Stmt::Loop { body, continuing } = &mut s
+        if let Stmt::Loop { body, continuing, .. } = &mut s
             && let Some((done, new_body)) = flag_loop(&mut g, body, continuing, bool_ty, active)
         {
             let f = g.let_(out, bool_ty, Expr::Const(Const::Bool(false)));
@@ -101,7 +101,7 @@ fn flag_loop(
     }
     let d = g.let_(&mut new, bool_ty, Expr::Load(Place::local(done)));
     let go = g.let_(&mut new, bool_ty, Expr::Unary(UnOp::Not, d));
-    new.push(Stmt::If { cond: go, then: rest, else_: Vec::new() });
+    new.push(Stmt::if_void(go, rest, Vec::new()));
     Some((done, new))
 }
 
@@ -110,7 +110,7 @@ fn flag_loop(
 fn computes_only(s: &Stmt) -> bool {
     match s {
         Stmt::Let(_, Expr::Call(..)) => false,
-        Stmt::Let(..) | Stmt::At(_) | Stmt::Break => true,
+        Stmt::Let(..) | Stmt::At(_) | Stmt::Break(_) => true,
         Stmt::If { then, else_, .. } => {
             then.iter().all(computes_only) && else_.iter().all(computes_only)
         }
@@ -121,7 +121,7 @@ fn computes_only(s: &Stmt) -> bool {
 /// Whether `b` has a `break` of the loop around it (one in a loop inside it is that loop's).
 fn breaks(b: &[Stmt]) -> bool {
     b.iter().any(|s| match s {
-        Stmt::Break => true,
+        Stmt::Break(_) => true,
         Stmt::If { then, else_, .. } => breaks(then) || breaks(else_),
         _ => false,
     })
@@ -131,8 +131,8 @@ fn breaks(b: &[Stmt]) -> bool {
 /// input (`under`: an enclosing one is).
 fn has_active_exit(b: &[Stmt], under: bool, active: &dyn Fn(ValueId) -> bool) -> bool {
     b.iter().any(|s| match s {
-        Stmt::Break | Stmt::Continue => under,
-        Stmt::If { cond, then, else_ } => {
+        Stmt::Break(_) | Stmt::Continue(_) => under,
+        Stmt::If { cond, then, else_, .. } => {
             let u = under || active(*cond);
             has_active_exit(then, u, active) || has_active_exit(else_, u, active)
         }
@@ -158,17 +158,17 @@ fn flag(
     let mut rest = block.into_iter();
     while let Some(s) = rest.next() {
         match s {
-            Stmt::Break | Stmt::Continue if under => {
-                let flag = if matches!(s, Stmt::Break) { done } else { skip };
+            Stmt::Break(_) | Stmt::Continue(_) if under => {
+                let flag = if matches!(s, Stmt::Break(_)) { done } else { skip };
                 let t = g.let_(&mut out, bool_ty, Expr::Const(Const::Bool(true)));
                 out.push(Stmt::Store(Place::local(flag), t));
                 sets = true;
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, results } => {
                 let u = under || active(cond);
                 let (then, a) = flag(g, then, u, done, skip, bool_ty, active);
                 let (else_, b) = flag(g, else_, u, done, skip, bool_ty, active);
-                out.push(Stmt::If { cond, then, else_ });
+                out.push(Stmt::If { cond, then, else_, results });
                 sets |= a || b;
             }
             other => out.push(other),
@@ -184,7 +184,7 @@ fn flag(
             let k = g.let_(&mut out, bool_ty, Expr::Load(Place::local(skip)));
             let either = g.let_(&mut out, bool_ty, Expr::Binary(BinOp::Or, d, k));
             let go = g.let_(&mut out, bool_ty, Expr::Unary(UnOp::Not, either));
-            out.push(Stmt::If { cond: go, then: inner, else_: Vec::new() });
+            out.push(Stmt::if_void(go, inner, Vec::new()));
             break;
         }
     }

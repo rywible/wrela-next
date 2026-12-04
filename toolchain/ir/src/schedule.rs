@@ -112,7 +112,7 @@ impl<'a> Walk<'a> {
                     self.block(f, then, params, true, lp);
                     self.block(f, else_, params, true, lp);
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     self.block(f, body, params, cond, true);
                     self.block(f, continuing, params, cond, true);
                 }

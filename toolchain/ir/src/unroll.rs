@@ -70,16 +70,18 @@ fn block(
     let mut out: Block = Vec::with_capacity(b.len());
     for s in b {
         match s {
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, results } => {
                 let then = block(f, then, consts, command);
                 let else_ = block(f, else_, consts, command);
-                out.push(Stmt::If { cond, then, else_ });
+                out.push(Stmt::If { cond, then, else_, results });
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { iter_args, body, continuing, results } => {
                 let on_command = command.contains(&(body.as_ptr() as usize));
                 let body = block(f, body, consts, command);
                 let continuing = block(f, continuing, consts, command);
-                let planned = plan(&out, &body, &continuing, consts)
+                let planned = (iter_args.is_empty() && results.is_empty())
+                    .then(|| plan(&out, &body, &continuing, consts))
+                    .flatten()
                     .filter(|&(_, _, leaves)| !(leaves && on_command));
                 match planned {
                     Some((passes, check, leaves)) => {
@@ -116,7 +118,7 @@ fn block(
                             out.extend(copies);
                         }
                     }
-                    None => out.push(Stmt::Loop { body, continuing }),
+                    None => out.push(Stmt::Loop { iter_args, body, continuing, results }),
                 }
             }
             other => out.push(other),
@@ -172,7 +174,7 @@ fn plan(
 /// Whether code leaves the loop it's in by its own `break`, `continue` (not an inner loop's).
 fn exits(b: &[Stmt]) -> bool {
     b.iter().any(|s| match s {
-        Stmt::Break | Stmt::Continue => true,
+        Stmt::Break(_) | Stmt::Continue(_) => true,
         Stmt::If { then, else_, .. } => exits(then) || exits(else_),
         _ => false,
     })
@@ -181,11 +183,12 @@ fn exits(b: &[Stmt]) -> bool {
 /// `s` with each `break` of the loop it's in (not an inner loop's) a store of `yes` to `left`.
 fn breaks_set(s: Stmt, left: LocalId, yes: ValueId) -> Stmt {
     match s {
-        Stmt::Break => Stmt::Store(Place::local(left), yes),
-        Stmt::If { cond, then, else_ } => Stmt::If {
+        Stmt::Break(_) => Stmt::Store(Place::local(left), yes),
+        Stmt::If { cond, then, else_, results } => Stmt::If {
             cond,
             then: then.into_iter().map(|s| breaks_set(s, left, yes)).collect(),
             else_: else_.into_iter().map(|s| breaks_set(s, left, yes)).collect(),
+            results,
         },
         other => other,
     }
@@ -201,10 +204,11 @@ fn nest(f: &mut Function, b: Vec<Stmt>, left: LocalId, bool_ty: TypeId) -> Vec<S
     while let Some(s) = rest.next() {
         let sets = sets_local(&s, left);
         let s = match s {
-            Stmt::If { cond, then, else_ } if sets => Stmt::If {
+            Stmt::If { cond, then, else_, results } if sets => Stmt::If {
                 cond,
                 then: nest(f, then, left, bool_ty),
                 else_: nest(f, else_, left, bool_ty),
+                results,
             },
             s => s,
         };
@@ -218,7 +222,7 @@ fn nest(f: &mut Function, b: Vec<Stmt>, left: LocalId, bool_ty: TypeId) -> Vec<S
             out.push(Stmt::Let(read, Expr::Load(Place::local(left))));
             out.push(Stmt::Let(clear, Expr::Unary(UnOp::Not, read)));
             let then = nest(f, tail, left, bool_ty);
-            out.push(Stmt::If { cond: clear, then, else_: Vec::new() });
+            out.push(Stmt::if_void(clear, then, Vec::new()));
             return out;
         }
     }
@@ -239,7 +243,7 @@ fn sets_local(s: &Stmt, left: LocalId) -> bool {
 /// Whether code goes on to the next pass of the loop it's in by its own `continue`.
 fn continues(b: &[Stmt]) -> bool {
     b.iter().any(|s| match s {
-        Stmt::Continue => true,
+        Stmt::Continue(_) => true,
         Stmt::If { then, else_, .. } => continues(then) || continues(else_),
         _ => false,
     })
@@ -251,8 +255,18 @@ fn copy(f: &mut Function, s: &Stmt, names: &mut HashMap<ValueId, ValueId>) -> St
     // Copy control flow's children once. Cloning the whole statement before copying each
     // child again would copy every nested block once for each block around it.
     let mut out = match s {
-        Stmt::If { cond, .. } => Stmt::If { cond: *cond, then: Vec::new(), else_: Vec::new() },
-        Stmt::Loop { .. } => Stmt::Loop { body: Vec::new(), continuing: Vec::new() },
+        Stmt::If { cond, results, .. } => Stmt::If {
+            cond: *cond,
+            then: Vec::new(),
+            else_: Vec::new(),
+            results: results.clone(),
+        },
+        Stmt::Loop { iter_args, results, .. } => Stmt::Loop {
+            iter_args: iter_args.clone(),
+            body: Vec::new(),
+            continuing: Vec::new(),
+            results: results.clone(),
+        },
         other => other.clone(),
     };
     out.for_each_value_mut(&mut |x| {
@@ -266,13 +280,39 @@ fn copy(f: &mut Function, s: &Stmt, names: &mut HashMap<ValueId, ValueId>) -> St
             names.insert(*v, n);
             *v = n;
         }
-        (Stmt::If { then, else_, .. }, Stmt::If { then: out_then, else_: out_else, .. }) => {
+        (
+            Stmt::If { then, else_, .. },
+            Stmt::If { then: out_then, else_: out_else, results: out_res, .. },
+        ) => {
             *out_then = then.iter().map(|s| copy(f, s, names)).collect();
             *out_else = else_.iter().map(|s| copy(f, s, names)).collect();
+            for r in out_res {
+                let n = f.new_value(f.value_ty(*r));
+                names.insert(*r, n);
+                *r = n;
+            }
         }
-        (Stmt::Loop { body, continuing }, Stmt::Loop { body: out_body, continuing: out_cont }) => {
+        (
+            Stmt::Loop { body, continuing, .. },
+            Stmt::Loop {
+                iter_args: out_ia,
+                body: out_body,
+                continuing: out_cont,
+                results: out_res,
+            },
+        ) => {
+            for (_, param) in out_ia {
+                let n = f.new_value(f.value_ty(*param));
+                names.insert(*param, n);
+                *param = n;
+            }
             *out_body = body.iter().map(|s| copy(f, s, names)).collect();
             *out_cont = continuing.iter().map(|s| copy(f, s, names)).collect();
+            for r in out_res {
+                let n = f.new_value(f.value_ty(*r));
+                names.insert(*r, n);
+                *r = n;
+            }
         }
         _ => {}
     }
@@ -306,7 +346,7 @@ mod tests {
                 *then = then.iter().map(|s| old_copy(f, s, names, cloned)).collect();
                 *else_ = else_.iter().map(|s| old_copy(f, s, names, cloned)).collect();
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { body, continuing, .. } => {
                 *body = body.iter().map(|s| old_copy(f, s, names, cloned)).collect();
                 *continuing = continuing.iter().map(|s| old_copy(f, s, names, cloned)).collect();
             }
@@ -329,11 +369,11 @@ mod tests {
             Stmt::Let(c, Expr::Load(Place::local(i))),
             Stmt::Let(limit, Expr::Const(Const::U32(5))),
             Stmt::Let(t, Expr::Binary(BinOp::Ge, c, limit)),
-            Stmt::If { cond: t, then: vec![Stmt::Break], else_: vec![] },
+            Stmt::If { cond: t, then: vec![Stmt::Break(Vec::new())], else_: vec![], results: Vec::new() },
             Stmt::Let(a, Expr::Load(Place::local(acc))),
             Stmt::Let(seven, Expr::Const(Const::U32(7))),
             Stmt::Let(hit, Expr::Binary(BinOp::Eq, a, seven)),
-            Stmt::If { cond: hit, then: vec![leave], else_: vec![] },
+            Stmt::If { cond: hit, then: vec![leave], else_: vec![], results: Vec::new() },
             Stmt::Store(Place::local(acc), c),
         ];
         let continuing = vec![
@@ -345,7 +385,7 @@ mod tests {
         f.body = vec![
             Stmt::Let(start, Expr::Const(Const::U32(0))),
             Stmt::Store(Place::local(i), start),
-            Stmt::Loop { body, continuing },
+            Stmt::Loop { body, continuing, iter_args: Vec::new(), results: Vec::new() },
         ];
         f
     }
@@ -354,7 +394,7 @@ mod tests {
     /// missing one) took 2.6x its written-out form when it stayed a loop.
     #[test]
     fn a_counted_loop_that_leaves_early_is_written_out_as_nested_ifs() {
-        let mut f = leaves_early(Stmt::Break);
+        let mut f = leaves_early(Stmt::Break(Vec::new()));
         unroll(&Module::default(), &mut f);
         // No loop is left: each copy's early `break` sets a flag, and what follows it runs
         // under `if !flag`, nested: four `if`s deep (the last copy's rest is empty).
@@ -390,17 +430,18 @@ mod tests {
             Stmt::Let(c, Expr::Load(Place::local(i))),
             Stmt::Let(limit, Expr::Const(Const::U32(5))),
             Stmt::Let(t, Expr::Binary(BinOp::Ge, c, limit)),
-            Stmt::If { cond: t, then: vec![Stmt::Break], else_: vec![] },
+            Stmt::If { cond: t, then: vec![Stmt::Break(Vec::new())], else_: vec![], results: Vec::new() },
             Stmt::Let(a, Expr::Load(Place::local(acc))),
             Stmt::Let(seven, Expr::Const(Const::U32(7))),
             Stmt::Let(hit, Expr::Binary(BinOp::Eq, a, seven)),
             Stmt::If {
                 cond: hit,
                 then: vec![
-                    Stmt::If { cond: hit, then: vec![Stmt::Break], else_: vec![] },
+                    Stmt::If { cond: hit, then: vec![Stmt::Break(Vec::new())], else_: vec![], results: Vec::new() },
                     Stmt::Store(Place::local(acc), c),
                 ],
                 else_: vec![],
+                results: Vec::new(),
             },
         ];
         let continuing = vec![
@@ -412,7 +453,7 @@ mod tests {
         f.body = vec![
             Stmt::Let(start, Expr::Const(Const::U32(0))),
             Stmt::Store(Place::local(i), start),
-            Stmt::Loop { body, continuing },
+            Stmt::Loop { body, continuing, iter_args: Vec::new(), results: Vec::new() },
         ];
         unroll(&Module::default(), &mut f);
         let mut loops = 0;
@@ -431,7 +472,7 @@ mod tests {
             for s in b {
                 match s {
                     Stmt::Store(p, _) if p.root_local() == Some(acc) => out.push(guarded),
-                    Stmt::If { cond, then, else_ } => {
+                    Stmt::If { cond, then, else_, .. } => {
                         let g = guarded || clear.contains(cond);
                         out.extend(stores(then, acc, clear, g));
                         out.extend(stores(else_, acc, clear, g));
@@ -448,7 +489,7 @@ mod tests {
 
     #[test]
     fn a_counted_loop_with_a_continue_of_its_own_stays_a_loop() {
-        let mut f = leaves_early(Stmt::Continue);
+        let mut f = leaves_early(Stmt::Continue(Vec::new()));
         let before = f.body.clone();
         unroll(&Module::default(), &mut f);
         assert_eq!(f.body, before);
@@ -468,15 +509,18 @@ mod tests {
                 cond,
                 then: vec![Stmt::Let(next, Expr::Binary(BinOp::Add, value, value)), nested],
                 else_: vec![Stmt::Store(Place::local(local), value)],
+                results: Vec::new(),
             };
         }
         let source = Stmt::Loop {
+            iter_args: Vec::new(),
             body: vec![
                 Stmt::Let(cond, Expr::Const(Const::Bool(true))),
                 Stmt::Let(value, Expr::Const(Const::U32(3))),
                 nested,
             ],
             continuing: vec![Stmt::Store(Place::local(local), value)],
+            results: Vec::new(),
         };
         let mut expected_f = f.clone();
         let (mut names, mut expected_names) = (HashMap::new(), HashMap::new());

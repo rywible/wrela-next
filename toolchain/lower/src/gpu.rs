@@ -2168,7 +2168,7 @@ pub(crate) fn intrinsic(
             fl.push_block();
             fl.panic_text("sub: the range is past the end of the span");
             let then = fl.pop_block();
-            fl.emit(ir::Stmt::If { cond: past, then, else_: Vec::new() });
+            fl.emit(ir::Stmt::If { cond: past, then, else_: Vec::new(), results: Vec::new() });
             let at = fl.value(u, ir::Expr::Extract(v, 1));
             let from = fl.value(u, ir::Expr::Binary(ir::BinOp::Add, at, start));
             let t = fl.ty(ty?, c.span)?;
@@ -2493,6 +2493,7 @@ fn shared_op(fl: &mut Fl, l: Lang, c: &mir::Call, ty: Option<TyId>) -> Option<ir
                 cond: room,
                 then: vec![ir::Stmt::Store(slot, v)],
                 else_: Vec::new(),
+                results: Vec::new(),
             });
             Some(old)
         }
@@ -4182,7 +4183,7 @@ pub(crate) fn bind_entry_params(fl: &mut Fl, func: FnId, entry: Entry) {
             });
         }
         if let Some(cond) = past {
-            fl.emit(ir::Stmt::If { cond, then: vec![ir::Stmt::Return(None)], else_: Vec::new() });
+            fl.emit(ir::Stmt::If { cond, then: vec![ir::Stmt::Return(None)], else_: Vec::new(), results: Vec::new() });
         }
     }
 }

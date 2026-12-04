@@ -63,7 +63,7 @@ pub fn counted(
             Stmt::Let(v, e) if pure(e) => {
                 defs.insert(*v, (e, i));
             }
-            Stmt::If { cond, then, else_ } if leaves(then) && only_at(else_) => {
+            Stmt::If { cond, then, else_, .. } if leaves(then) && only_at(else_) => {
                 check = Some((i, *cond));
                 break;
             }
@@ -188,7 +188,7 @@ fn leaves(b: &[Stmt]) -> bool {
     for s in b {
         match s {
             Stmt::At(_) => {}
-            Stmt::Break => breaks += 1,
+            Stmt::Break(_) => breaks += 1,
             _ => return false,
         }
     }
@@ -224,7 +224,7 @@ mod tests {
             Stmt::Let(v(1), Expr::Load(Place::local(l))),
             Stmt::Let(v(2), Expr::Const(limit)),
             Stmt::Let(v(3), Expr::Binary(BinOp::Ge, v(1), v(2))),
-            Stmt::If { cond: v(3), then: vec![Stmt::Break], else_: vec![] },
+            Stmt::If { cond: v(3), then: vec![Stmt::Break(Vec::new())], else_: vec![], results: Vec::new() },
         ];
         let continuing = vec![
             Stmt::Let(v(5), Expr::Load(Place::local(l))),
@@ -235,13 +235,13 @@ mod tests {
         let block = vec![
             Stmt::Let(v(0), Expr::Const(start)),
             Stmt::Store(Place::local(l), v(0)),
-            Stmt::Loop { body, continuing },
+            Stmt::Loop { body, continuing, iter_args: Vec::new(), results: Vec::new() },
         ];
         (consts, block)
     }
 
     fn of(consts: &HashMap<ValueId, Const>, b: &Block) -> Option<Counted> {
-        let Stmt::Loop { body, continuing } = &b[2] else { unreachable!() };
+        let Stmt::Loop { body, continuing, .. } = &b[2] else { unreachable!() };
         counted(consts, &b[..2], body, continuing)
     }
 

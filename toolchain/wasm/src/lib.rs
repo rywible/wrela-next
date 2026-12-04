@@ -1104,7 +1104,7 @@ mod tests {
         let mut lp = vec![
             Stmt::Let(i, Expr::Load(Place::local(ctr))),
             Stmt::Let(done, Expr::Binary(BinOp::Ge, i, nv)),
-            Stmt::If { cond: done, then: vec![Stmt::Break], else_: Vec::new() },
+            Stmt::If { cond: done, then: vec![Stmt::Break(Vec::new())], else_: Vec::new(), results: Vec::new() },
         ];
         lp.extend(body(&mut f, i));
         f.body = vec![
@@ -1112,6 +1112,7 @@ mod tests {
             Stmt::Let(zero, Expr::Const(Const::U32(0))),
             Stmt::Store(Place::local(ctr), zero),
             Stmt::Loop {
+                iter_args: Vec::new(),
                 body: lp,
                 continuing: vec![
                     Stmt::Let(a, Expr::Load(Place::local(ctr))),
@@ -1119,6 +1120,7 @@ mod tests {
                     Stmt::Let(next, Expr::Binary(BinOp::Add, a, one)),
                     Stmt::Store(Place::local(ctr), next),
                 ],
+                results: Vec::new(),
             },
             Stmt::Return(None),
         ];
@@ -1237,8 +1239,13 @@ mod tests {
         let last = chain(&mut f, &mut body, x);
         let mut inner = Vec::new();
         chain(&mut f, &mut inner, last);
-        inner.push(Stmt::Break);
-        body.push(Stmt::Loop { body: inner, continuing: Vec::new() });
+        inner.push(Stmt::Break(Vec::new()));
+        body.push(Stmt::Loop {
+            iter_args: Vec::new(),
+            body: inner,
+            continuing: Vec::new(),
+            results: Vec::new(),
+        });
         body.push(Stmt::Return(Some(last)));
         f.body = body;
         let id = m.add_function(f);
@@ -1394,10 +1401,16 @@ mod tests {
                 Stmt::Store(Place::local(ctr), zero),
                 Stmt::Store(Place::local(sum), mark),
                 Stmt::Loop {
+                    iter_args: Vec::new(),
                     body: vec![
                         Stmt::Let(i, Expr::Load(Place::local(ctr))),
                         Stmt::Let(done, Expr::Binary(BinOp::Ge, i, n)),
-                        Stmt::If { cond: done, then: vec![Stmt::Break], else_: Vec::new() },
+                        Stmt::If {
+                            cond: done,
+                            then: vec![Stmt::Break(Vec::new())],
+                            else_: Vec::new(),
+                            results: Vec::new(),
+                        },
                         Stmt::Let(
                             x,
                             Expr::Load(Place::root(PlaceRoot::Param(0)).with(Proj::Index(i))),
@@ -1412,6 +1425,7 @@ mod tests {
                         Stmt::Let(next, Expr::Binary(BinOp::Add, a, one)),
                         Stmt::Store(Place::local(ctr), next),
                     ],
+                    results: Vec::new(),
                 },
                 Stmt::Let(out, Expr::Load(Place::local(sum))),
                 Stmt::Return(Some(out)),
@@ -1453,5 +1467,54 @@ mod tests {
             !ops.iter().any(|o| o.starts_with("MemoryCopy") || o.starts_with("MemoryFill")),
             "{ops:?}"
         );
+    }
+
+    #[test]
+    fn structured_ssa_if_and_loop_parallel_swap_emits_valid_wasm() {
+        use wrela_ir::{BinOp, Const, Expr, Param, Stmt};
+        let mut m = wrela_ir::Module::default();
+        let u = m.types.u32();
+        let b = m.types.bool();
+        let mut f = wrela_ir::Function::new("fib", vec![Param::value("n", u)], Some(u));
+        let mut body = Vec::new();
+        let pn = f.let_(&mut body, u, Expr::Param(0));
+        let z = f.let_(&mut body, u, Expr::Const(Const::U32(0)));
+        let one = f.let_(&mut body, u, Expr::Const(Const::U32(1)));
+        let is_pos = f.let_(&mut body, b, Expr::Binary(BinOp::Gt, pn, z));
+        let init_b = f.new_value(u);
+        body.push(Stmt::If {
+            cond: is_pos,
+            then: vec![Stmt::Yield(vec![one])],
+            else_: vec![Stmt::Yield(vec![z])],
+            results: vec![init_b],
+        });
+        let ia_i = f.new_value(u);
+        let ia_a = f.new_value(u);
+        let ia_b = f.new_value(u);
+        let res_a = f.new_value(u);
+        let mut lbody = Vec::new();
+        let done = f.let_(&mut lbody, b, Expr::Binary(BinOp::Ge, ia_i, pn));
+        lbody.push(Stmt::If {
+            cond: done,
+            then: vec![Stmt::Break(vec![ia_a])],
+            else_: Vec::new(),
+            results: Vec::new(),
+        });
+        let next_i = f.let_(&mut lbody, u, Expr::Binary(BinOp::Add, ia_i, one));
+        let next_b = f.let_(&mut lbody, u, Expr::Binary(BinOp::Add, ia_a, ia_b));
+        lbody.push(Stmt::Yield(vec![next_i, ia_b, next_b]));
+        body.push(Stmt::Loop {
+            iter_args: vec![(z, ia_i), (z, ia_a), (init_b, ia_b)],
+            body: lbody,
+            continuing: Vec::new(),
+            results: vec![res_a],
+        });
+        body.push(Stmt::Return(Some(res_a)));
+        f.body = body;
+        let id = m.add_function(f);
+        m.exports.push(("fib".into(), id));
+        wrela_ir::verify(&m).expect("valid Structured SSA IR");
+        let out = emit(&m).expect("emits Structured SSA WASM");
+        wasmparser::Validator::new().validate_all(&out.wasm).expect("valid Structured SSA WASM");
     }
 }

@@ -205,7 +205,7 @@ impl G<'_, '_> {
         self.blocks.push(Vec::new());
         body(self);
         let then = self.blocks.pop().unwrap_or_default();
-        self.emit(ir::Stmt::If { cond, then, else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond, then, else_: Vec::new(), results: Vec::new() });
     }
 
     /// `if cond { a } else { b }`.
@@ -216,7 +216,7 @@ impl G<'_, '_> {
         self.blocks.push(Vec::new());
         b(self);
         let else_ = self.blocks.pop().unwrap_or_default();
-        self.emit(ir::Stmt::If { cond, then, else_ });
+        self.emit(ir::Stmt::If { cond, then, else_, results: Vec::new() });
     }
 
     /// `for i in 0..n { body(i) }`.
@@ -230,7 +230,7 @@ impl G<'_, '_> {
         let iv = self.load(&ir::Place::local(i), u);
         let end = self.u32c(n);
         let done = self.value(b, ir::Expr::Binary(ir::BinOp::Ge, iv, end));
-        self.emit(ir::Stmt::If { cond: done, then: vec![ir::Stmt::Break], else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond: done, then: vec![ir::Stmt::Break(Vec::new())], else_: Vec::new(), results: Vec::new() });
         body(self, iv);
         let lb = self.blocks.pop().unwrap_or_default();
         self.blocks.push(Vec::new());
@@ -239,7 +239,7 @@ impl G<'_, '_> {
         let next = self.value(u, ir::Expr::Binary(ir::BinOp::Add, iv, one));
         self.emit(ir::Stmt::Store(ir::Place::local(i), next));
         let cb = self.blocks.pop().unwrap_or_default();
-        self.emit(ir::Stmt::Loop { body: lb, continuing: cb });
+        self.emit(ir::Stmt::Loop { iter_args: Vec::new(), body: lb, continuing: cb, results: Vec::new() });
     }
 
     /// Calls instance `key` with `args` (places for by-reference parameters): its result.

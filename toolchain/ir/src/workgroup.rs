@@ -168,7 +168,7 @@ impl Walk<'_, '_> {
                 }
                 return a_next || b_next;
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { body, continuing, .. } => {
                 // A continue reaches the continuing block; a break skips it and everything
                 // after the break. Keep each exit separately until the loop head stops growing.
                 self.loops.push(LoopExits::default());
@@ -203,10 +203,11 @@ impl Walk<'_, '_> {
                 join(&mut self.ret, st);
                 return false;
             }
+            Stmt::Yield(_) => {}
             Stmt::At(span) => self.at = Some(*span),
-            Stmt::Break | Stmt::Continue => {
+            Stmt::Break(_) | Stmt::Continue(_) => {
                 if let Some(exits) = self.loops.last_mut() {
-                    let into = if matches!(s, Stmt::Break) {
+                    let into = if matches!(s, Stmt::Break(_)) {
                         &mut exits.breaks
                     } else {
                         &mut exits.continues
@@ -258,15 +259,16 @@ mod tests {
             body.extend([
                 Stmt::If {
                     cond,
-                    then: vec![if continue_ { Stmt::Continue } else { Stmt::Break }],
+                    then: vec![if continue_ { Stmt::Continue(Vec::new()) } else { Stmt::Break(Vec::new()) }],
                     else_: Vec::new(),
+                    results: Vec::new(),
                 },
                 Stmt::Eval(Expr::Barrier),
             ]);
             f.body = vec![
                 Stmt::Let(zero, Expr::Const(Const::U32(0))),
                 Stmt::Let(cond, Expr::Const(Const::Bool(true))),
-                Stmt::Loop { body, continuing: Vec::new() },
+                Stmt::Loop { body, continuing: Vec::new(), iter_args: Vec::new(), results: Vec::new() },
             ];
             if !continue_ {
                 f.body.push(Stmt::Let(read, Expr::Load(at)));

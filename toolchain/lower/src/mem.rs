@@ -131,7 +131,7 @@ impl Fl<'_, '_> {
         self.push_block();
         self.panic_text(s);
         let then = self.pop_block();
-        self.emit(ir::Stmt::If { cond, then, else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond, then, else_: Vec::new(), results: Vec::new() });
     }
 
     /// Panics with `s` if the `u32` `i` isn't below `len`.
@@ -626,7 +626,7 @@ impl Fl<'_, '_> {
                         let v = self.value(et, ir::Expr::Variant(et, k as u32, None));
                         self.emit(ir::Stmt::Store(ir::Place::local(out), v));
                         let then = self.pop_block();
-                        self.emit(ir::Stmt::If { cond, then, else_: Vec::new() });
+                        self.emit(ir::Stmt::If { cond, then, else_: Vec::new(), results: Vec::new() });
                     }
                     Some(self.load(ir::Place::local(out), et))
                 }
@@ -726,7 +726,7 @@ impl Fl<'_, '_> {
             None => self.panic_call(msg),
         }
         let then = self.pop_block();
-        self.emit(ir::Stmt::If { cond: not, then, else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond: not, then, else_: Vec::new(), results: Vec::new() });
     }
 
     /// The operands of a failed `assert` that can be shown: each with its type, its source, and

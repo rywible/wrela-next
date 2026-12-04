@@ -442,12 +442,12 @@ impl Walk<'_, '_> {
                         self.store_local(l, &path, &t);
                     }
                 }
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, .. } => {
                     let c = ctx.clone().joined(&self.val(*cond).flat());
                     self.block(then, &c);
                     self.block(else_, &c);
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     // Every pass, and what follows, may depend on any condition in the loop.
                     let mut c = ctx.clone();
                     visit::walk(body, &mut |s| {
@@ -469,7 +469,7 @@ impl Walk<'_, '_> {
                         self.changed = true;
                     }
                 }
-                Stmt::Break | Stmt::Continue | Stmt::Trap | Stmt::At(_) => {}
+                Stmt::Yield(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap | Stmt::At(_) => {}
             }
         }
     }

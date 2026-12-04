@@ -917,19 +917,51 @@ fn feed_block<F: FnMut(&[u8])>(w: &mut Sink<'_, F>, b: &[Stmt]) {
                 feed_place(w, p);
                 w.u32(v.0);
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, results } => {
                 w.tag(3);
                 w.u32(cond.0);
+                w.len(results.len());
+                for r in results {
+                    w.u32(r.0);
+                }
                 feed_block(w, then);
                 feed_block(w, else_);
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { iter_args, body, continuing, results } => {
                 w.tag(4);
+                w.len(iter_args.len());
+                for (init, param) in iter_args {
+                    w.u32(init.0);
+                    w.u32(param.0);
+                }
+                w.len(results.len());
+                for r in results {
+                    w.u32(r.0);
+                }
                 feed_block(w, body);
                 feed_block(w, continuing);
             }
-            Stmt::Break => w.tag(5),
-            Stmt::Continue => w.tag(6),
+            Stmt::Break(vs) => {
+                w.tag(5);
+                w.len(vs.len());
+                for v in vs {
+                    w.u32(v.0);
+                }
+            }
+            Stmt::Continue(vs) => {
+                w.tag(6);
+                w.len(vs.len());
+                for v in vs {
+                    w.u32(v.0);
+                }
+            }
+            Stmt::Yield(vs) => {
+                w.tag(10);
+                w.len(vs.len());
+                for v in vs {
+                    w.u32(v.0);
+                }
+            }
             Stmt::Return(v) => {
                 w.tag(7);
                 match v {

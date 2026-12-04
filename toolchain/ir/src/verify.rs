@@ -18,7 +18,8 @@ fn verify_fn(m: &Module, i: usize, f: &Function) -> Result<()> {
         defined: vec![false; f.values.len()],
         visible: vec![false; f.values.len()],
         scopes: Vec::new(),
-        loops: 0,
+        loops: Vec::new(),
+        yields: Vec::new(),
     };
     v.block(&f.body).map_err(|e| Error::internal(format!("fn{i} `{}`: {}", f.name, e.message())))
 }
@@ -71,7 +72,7 @@ pub fn endless_loop(m: &Module) -> Option<&str> {
     /// `return` or trap anywhere.
     fn leaves(b: &[Stmt], nested: bool) -> bool {
         b.iter().any(|s| match s {
-            Stmt::Break => !nested,
+            Stmt::Break(_) => !nested,
             Stmt::Return(_) | Stmt::Trap => true,
             Stmt::If { then, else_, .. } => leaves(then, nested) || leaves(else_, nested),
             Stmt::Loop { body, .. } => leaves(body, true),
@@ -87,6 +88,13 @@ pub fn endless_loop(m: &Module) -> Option<&str> {
     })
 }
 
+#[derive(Clone, Debug)]
+struct LoopFrame {
+    iter_tys: Vec<TypeId>,
+    result_tys: Vec<TypeId>,
+    has_continuing: bool,
+}
+
 struct Verifier<'a> {
     m: &'a Module,
     f: &'a Function,
@@ -95,7 +103,10 @@ struct Verifier<'a> {
     visible: Vec<bool>,
     /// The values each open block defined, to put out of scope when it closes.
     scopes: Vec<Vec<ValueId>>,
-    loops: u32,
+    /// Active enclosing loops (innermost last). Empty inside a loop's `continuing` block.
+    loops: Vec<LoopFrame>,
+    /// Active enclosing yield targets (`If` results or `Loop` back-edge `iter_args`).
+    yields: Vec<Vec<TypeId>>,
 }
 
 fn bug(message: impl Into<String>) -> Error {
@@ -730,29 +741,173 @@ impl Verifier<'_> {
                     self.visible(*v)?;
                     self.expect("a stored value", t, self.ty(*v))?;
                 }
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, results } => {
                     self.visible(*cond)?;
                     if !self.is_bool(self.ty(*cond)) {
                         return Err(bug("an `if` whose condition isn't a `bool`"));
                     }
+                    let mut res_tys = Vec::with_capacity(results.len());
+                    for &r in results {
+                        self.exists(r)?;
+                        if self.defined[r.index()] {
+                            return Err(bug(format!("v{} is defined twice", r.0)));
+                        }
+                        res_tys.push(self.ty(r));
+                    }
+                    self.yields.push(res_tys);
                     self.block(then)?;
                     self.block(else_)?;
+                    self.yields.pop();
+                    if !results.is_empty() {
+                        for (side_name, side) in [("then", then), ("else", else_)] {
+                            if !block_terminates_or_yields(side) {
+                                return Err(bug(format!(
+                                    "`if` {side_name} branch falls through without yielding {} result(s)",
+                                    results.len()
+                                )));
+                            }
+                        }
+                    }
+                    for &r in results {
+                        self.defined[r.index()] = true;
+                        self.visible[r.index()] = true;
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.push(r);
+                        }
+                    }
                 }
-                Stmt::Loop { body, continuing } => {
-                    self.loops += 1;
-                    self.block(body)?;
-                    self.loops -= 1;
-                    // `continuing` sees the body's values in WGSL only if they're defined at
-                    // the body's top level; keep it simple: it gets its own scope.
-                    let saved = self.loops;
-                    self.loops = 0;
-                    self.block(continuing)?;
+                Stmt::Loop { iter_args, body, continuing, results } => {
+                    let mut iter_tys = Vec::with_capacity(iter_args.len());
+                    for &(init, param) in iter_args {
+                        self.visible(init)?;
+                        self.exists(param)?;
+                        if self.defined[param.index()] {
+                            return Err(bug(format!("v{} is defined twice", param.0)));
+                        }
+                        let it = self.ty(init);
+                        let pt = self.ty(param);
+                        self.expect(&format!("loop iter_arg v{}", param.0), pt, it)?;
+                        iter_tys.push(pt);
+                    }
+                    let mut res_tys = Vec::with_capacity(results.len());
+                    for &r in results {
+                        self.exists(r)?;
+                        if self.defined[r.index()] {
+                            return Err(bug(format!("v{} is defined twice", r.0)));
+                        }
+                        res_tys.push(self.ty(r));
+                    }
+                    // Bring `iter_args` params into scope for `body` and `continuing`.
+                    for &(_, param) in iter_args {
+                        self.defined[param.index()] = true;
+                        self.visible[param.index()] = true;
+                    }
+                    let has_continuing = !continuing.is_empty();
+                    self.loops.push(LoopFrame {
+                        iter_tys: iter_tys.clone(),
+                        result_tys: res_tys,
+                        has_continuing,
+                    });
+                    if !has_continuing {
+                        self.yields.push(iter_tys.clone());
+                    }
+                    let body_res = self.block(body);
+                    if !has_continuing {
+                        self.yields.pop();
+                    }
+                    self.loops.pop();
+                    body_res?;
+                    if !has_continuing && !iter_args.is_empty() && !block_terminates_or_yields(body) {
+                        return Err(bug(format!(
+                            "`loop` body falls through without yielding {} iter_arg(s)",
+                            iter_args.len()
+                        )));
+                    }
+                    // `continuing` cannot break, continue, or return (WGSL's rule), but may yield
+                    // next-iteration values for `iter_args`.
+                    let saved = std::mem::take(&mut self.loops);
+                    if has_continuing {
+                        self.yields.push(iter_tys);
+                    }
+                    let cont_res = self.block(continuing);
+                    if has_continuing {
+                        self.yields.pop();
+                    }
                     self.loops = saved;
+                    for &(_, param) in iter_args {
+                        self.visible[param.index()] = false;
+                    }
+                    cont_res?;
+                    if has_continuing && !iter_args.is_empty() && !block_terminates_or_yields(continuing) {
+                        return Err(bug(format!(
+                            "`loop` continuing block falls through without yielding {} iter_arg(s)",
+                            iter_args.len()
+                        )));
+                    }
+                    for &r in results {
+                        self.defined[r.index()] = true;
+                        self.visible[r.index()] = true;
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.push(r);
+                        }
+                    }
                 }
-                Stmt::Break | Stmt::Continue if self.loops == 0 => {
-                    return Err(bug("break or continue outside a loop"));
+                Stmt::Yield(vs) => {
+                    let want = self
+                        .yields
+                        .last()
+                        .ok_or_else(|| bug("`yield` outside a structured SSA region"))?
+                        .clone();
+                    if vs.len() != want.len() {
+                        return Err(bug(format!(
+                            "`yield` gives {} value(s), expected {}",
+                            vs.len(),
+                            want.len()
+                        )));
+                    }
+                    for (k, (&v, &w)) in vs.iter().zip(&want).enumerate() {
+                        self.visible(v)?;
+                        self.expect(&format!("yielded value {k}"), w, self.ty(v))?;
+                    }
                 }
-                Stmt::Break | Stmt::Continue | Stmt::Trap | Stmt::At(_) => {}
+                Stmt::Break(vs) => {
+                    let frame = self
+                        .loops
+                        .last()
+                        .ok_or_else(|| bug("break outside a loop"))?
+                        .clone();
+                    if vs.len() != frame.result_tys.len() {
+                        return Err(bug(format!(
+                            "`break` gives {} value(s), expected {}",
+                            vs.len(),
+                            frame.result_tys.len()
+                        )));
+                    }
+                    for (k, (&v, &w)) in vs.iter().zip(&frame.result_tys).enumerate() {
+                        self.visible(v)?;
+                        self.expect(&format!("break value {k}"), w, self.ty(v))?;
+                    }
+                }
+                Stmt::Continue(vs) => {
+                    let frame = self
+                        .loops
+                        .last()
+                        .ok_or_else(|| bug("continue outside a loop"))?
+                        .clone();
+                    let want: &[TypeId] = if frame.has_continuing { &[] } else { &frame.iter_tys };
+                    if vs.len() != want.len() {
+                        return Err(bug(format!(
+                            "`continue` gives {} value(s), expected {}",
+                            vs.len(),
+                            want.len()
+                        )));
+                    }
+                    for (k, (&v, &w)) in vs.iter().zip(want).enumerate() {
+                        self.visible(v)?;
+                        self.expect(&format!("continue value {k}"), w, self.ty(v))?;
+                    }
+                }
+                Stmt::Trap | Stmt::At(_) => {}
                 Stmt::Return(v) => match (v, self.f.ret) {
                     (Some(v), Some(r)) => {
                         self.visible(*v)?;
@@ -778,6 +933,27 @@ impl Verifier<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether every control-flow path through `b` terminates (`Return`/`Break`/`Continue`/`Trap`) or
+/// ends with `Stmt::Yield`.
+fn block_terminates_or_yields(b: &[Stmt]) -> bool {
+    for s in b {
+        match s {
+            Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap | Stmt::Yield(_) => {
+                return true;
+            }
+            Stmt::If { then, else_, results, .. }
+                if results.is_empty()
+                    && block_terminates_or_yields(then)
+                    && block_terminates_or_yields(else_) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -840,6 +1016,76 @@ mod tests {
                 Ok(()) => assert!(ok, "{op:?} of {args:?} passed"),
                 Err(e) => assert!(!ok && e.message().contains(&format!("{op:?} of")), "{e}"),
             }
+        }
+    }
+
+    #[test]
+    fn structured_ssa_regions_enforce_arity_types_and_dominance() {
+        let mut m = Module::default();
+        let u = m.types.u32();
+        let f32t = m.types.f32();
+        let b = m.types.bool();
+
+        // 1. If with result missing Yield on else fallthrough must fail.
+        {
+            let mut m1 = m.clone();
+            let mut f = Function::new("bad_if", vec![Param::value("c", b)], Some(u));
+            let c = f.new_value(b);
+            let k = f.new_value(u);
+            let r = f.new_value(u);
+            f.body = vec![
+                Stmt::Let(c, Expr::Param(0)),
+                Stmt::Let(k, Expr::Const(Const::U32(1))),
+                Stmt::If {
+                    cond: c,
+                    then: vec![Stmt::Yield(vec![k])],
+                    else_: Vec::new(),
+                    results: vec![r],
+                },
+                Stmt::Return(Some(r)),
+            ];
+            m1.add_function(f);
+            assert!(verify(&m1).is_err(), "missing else Yield must be rejected");
+        }
+
+        // 2. Loop iter_args type mismatch must fail.
+        {
+            let mut m2 = m.clone();
+            let mut f = Function::new("bad_loop_ty", Vec::new(), None);
+            let init = f.new_value(u);
+            let param = f.new_value(f32t);
+            f.body = vec![
+                Stmt::Let(init, Expr::Const(Const::U32(0))),
+                Stmt::Loop {
+                    iter_args: vec![(init, param)],
+                    body: vec![Stmt::Break(Vec::new())],
+                    continuing: Vec::new(),
+                    results: Vec::new(),
+                },
+                Stmt::Return(None),
+            ];
+            m2.add_function(f);
+            assert!(verify(&m2).is_err(), "iter_arg type mismatch must be rejected");
+        }
+
+        // 3. Using an If-branch-local value after the If must fail dominance.
+        {
+            let mut m3 = m.clone();
+            let mut f = Function::new("bad_dom", vec![Param::value("c", b)], Some(u));
+            let c = f.new_value(b);
+            let inner = f.new_value(u);
+            f.body = vec![
+                Stmt::Let(c, Expr::Param(0)),
+                Stmt::If {
+                    cond: c,
+                    then: vec![Stmt::Let(inner, Expr::Const(Const::U32(7)))],
+                    else_: Vec::new(),
+                    results: Vec::new(),
+                },
+                Stmt::Return(Some(inner)),
+            ];
+            m3.add_function(f);
+            assert!(verify(&m3).is_err(), "non-dominating branch value must be rejected");
         }
     }
 }

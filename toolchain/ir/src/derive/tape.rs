@@ -918,7 +918,7 @@ impl Tp<'_> {
         let first = first.ok_or_else(|| Error::internal("no components"))?;
         copies.push(Stmt::Store(Place::local(row), first));
         let apart = apart.ok_or_else(|| Error::internal("no components"))?;
-        out.push(Stmt::If { cond: apart, then: copies, else_: Vec::new() });
+        out.push(Stmt::if_void(apart, copies, Vec::new()));
         Ok(self.val(out, f, Expr::Load(Place::local(row))))
     }
 
@@ -975,7 +975,7 @@ impl Tp<'_> {
                 }
                 Ok(())
             }
-            Stmt::If { cond, then, else_ } if self.act.value(*cond) => {
+            Stmt::If { cond, then, else_, .. } if self.act.value(*cond) => {
                 self.active_if(*cond, then, else_, out)
             }
             Stmt::Return(Some(v)) if self.returns => {
@@ -1024,8 +1024,8 @@ impl Tp<'_> {
         fn check(m: &Module, b: &Block, depth: u32, written: &mut Vec<LocalId>) -> Result<()> {
             for s in b {
                 match s {
-                    Stmt::Break | Stmt::Continue if depth > 0 => {}
-                    Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Trap => {
+                    Stmt::Break(_) | Stmt::Continue(_) if depth > 0 => {}
+                    Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap => {
                         return Err(cant(
                             "a tape can't hold a branch on what depends on the point that leaves early",
                         ));

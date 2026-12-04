@@ -800,6 +800,10 @@ struct FunctionWriter<'a, 'm> {
     position_arg: Option<String>,
     fresh: u32,
     consts: HashMap<ir::ValueId, ir::Const>,
+    /// Active SSA yield destination variable names (`If::results` or `Loop` back-edge `iter_args`).
+    yield_targets: Vec<Vec<String>>,
+    /// Active SSA loop targets: `(iter_arg var names, result var names, has_continuing)`.
+    loop_targets: Vec<(Vec<String>, Vec<String>, bool)>,
 }
 
 impl<'a, 'm> FunctionWriter<'a, 'm> {
@@ -844,6 +848,8 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             position_arg: None,
             fresh: 0,
             consts: ir::counted::constants(f),
+            yield_targets: Vec::new(),
+            loop_targets: Vec::new(),
         })
     }
 
@@ -1112,9 +1118,17 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     let _ = writeln!(out, "{place} = {value};");
                 }
             }
-            ir::Stmt::If { cond, then, else_ } => {
+            ir::Stmt::If { cond, then, else_, results } => {
                 let c = self.arg(*cond)?;
                 let saved = self.flow.clone();
+                let mut res_vars = Vec::with_capacity(results.len());
+                for &r in results {
+                    let rname = self.fresh("r");
+                    let ty = self.w.ty(self.f.value_ty(r))?;
+                    let _ = writeln!(out, "var {rname}: {ty};");
+                    res_vars.push(rname);
+                }
+                self.yield_targets.push(res_vars.clone());
                 let _ = writeln!(out, "if ({c}) {{");
                 self.flow.narrow_cond(&self.w.m.types, self.f, *cond, true);
                 self.block(then, out)?;
@@ -1129,6 +1143,10 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 }
                 let after_else = self.flow.clone();
                 out.push_str("}\n");
+                self.yield_targets.pop();
+                for (&r, rname) in results.iter().zip(res_vars) {
+                    self.vals[r.index()] = Some(atom(rname));
+                }
                 let then_exits = wrela_ir::ranges::always_exits(then);
                 let else_exits = wrela_ir::ranges::always_exits(else_);
                 if then_exits && !else_exits {
@@ -1141,14 +1159,51 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     self.flow.havoc_written(self.w.m, else_);
                 }
             }
-            ir::Stmt::Loop { body, continuing } => {
-                let ind = self.flow.detect_loop_induction(&self.w.m.types, self.f, body, continuing);
+            ir::Stmt::Loop { iter_args, body, continuing, results } => {
+                let mut iter_vars = Vec::with_capacity(iter_args.len());
+                for &(init, param) in iter_args {
+                    let iname = self.fresh("ia");
+                    let ty = self.w.ty(self.f.value_ty(param))?;
+                    let init_txt = self.arg(init)?;
+                    let _ = writeln!(out, "var {iname}: {ty} = {init_txt};");
+                    self.vals[param.index()] = Some(atom(iname.clone()));
+                    iter_vars.push(iname);
+                }
+                let mut res_vars = Vec::with_capacity(results.len());
+                for &r in results {
+                    let rname = self.fresh("lr");
+                    let ty = self.w.ty(self.f.value_ty(r))?;
+                    let _ = writeln!(out, "var {rname}: {ty};");
+                    res_vars.push(rname);
+                }
+                let has_cont = !continuing.is_empty();
+                self.loop_targets.push((iter_vars.clone(), res_vars.clone(), has_cont));
+                let ind = if iter_args.is_empty() && results.is_empty() {
+                    self.flow.detect_loop_induction(&self.w.m.types, self.f, body, continuing)
+                } else {
+                    None
+                };
+                let ssa_ind = self.flow.detect_ssa_loop_induction(
+                    &self.w.m.types,
+                    self.f,
+                    iter_args,
+                    body,
+                    continuing,
+                );
                 let canonical = self.try_canonical_for(body, continuing, ind.as_ref());
+                let canonical_ssa = if canonical.is_none() && !has_cont && results.is_empty() {
+                    self.try_canonical_ssa_for(iter_args, body, ssa_ind.as_ref())
+                } else {
+                    None
+                };
                 self.flow.havoc_written(self.w.m, body);
                 self.flow.havoc_written(self.w.m, continuing);
                 let saved = self.flow.clone();
                 if let Some((loc, range, _)) = &ind {
                     self.flow.set_local_int(*loc, *range);
+                }
+                if let Some((_, param, range, _)) = &ssa_ind {
+                    self.flow.set_val_int(*param, *range);
                 }
                 if let Some((loc, bound_lit, step_lit, guard_idx)) = canonical {
                     let lname = self.locals[loc.index()].clone();
@@ -1186,6 +1241,55 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     }
                     self.block(&body[guard_idx + 1..], out)?;
                     out.push_str("}\n");
+                } else if let Some((iter_idx, bound_lit, step_lit, guard_idx)) = canonical_ssa {
+                    let iname = iter_vars[iter_idx].clone();
+                    let _ = writeln!(out, "for (; {iname} < {bound_lit}; {iname} += {step_lit}) {{");
+                    for s in &body[..guard_idx] {
+                        if let ir::Stmt::Let(v, e) = s {
+                            self.flow.record_let(&self.w.m.types, self.f, *v, e);
+                            let t = self.f.value_ty(*v);
+                            let text = self.value(*v, e, out)?;
+                            if self.uses[v.index()] > 0 {
+                                if analysis::pure(e)
+                                    && !(self.w.checks.exact
+                                        && is_exact_float_op(e, &self.w.m.types, t))
+                                    && (self.uses[v.index()] <= 1 || written_at_each_use(e))
+                                    && nesting(&text.text) <= MOST_NESTING
+                                {
+                                    self.vals[v.index()] = Some(text);
+                                } else {
+                                    let name = format!("v{}", v.0);
+                                    let ty = self.w.ty(t)?;
+                                    if self.w.minify {
+                                        let _ = writeln!(out, "let {name}={};", text.text);
+                                    } else {
+                                        let _ = writeln!(out, "let {name}: {ty} = {};", text.text);
+                                    }
+                                    self.vals[v.index()] = Some(atom(name));
+                                }
+                            }
+                        }
+                    }
+                    if let ir::Stmt::If { cond, .. } = &body[guard_idx] {
+                        self.flow.narrow_cond(&self.w.m.types, self.f, *cond, false);
+                    }
+                    // Emit body excluding the final `Yield` (and parallel-copy non-induction `iter_args`).
+                    let body_end = body.len().saturating_sub(1);
+                    self.block(&body[guard_idx + 1..body_end], out)?;
+                    if let Some(ir::Stmt::Yield(vs)) = body.last()
+                        && iter_vars.len() > 1
+                    {
+                        let mut rem_dsts = Vec::with_capacity(iter_vars.len() - 1);
+                        let mut rem_srcs = Vec::with_capacity(iter_vars.len() - 1);
+                        for (k, (dst, &src)) in iter_vars.iter().zip(vs).enumerate() {
+                            if k != iter_idx {
+                                rem_dsts.push(dst.clone());
+                                rem_srcs.push(src);
+                            }
+                        }
+                        self.emit_parallel_copy(&rem_dsts, &rem_srcs, out)?;
+                    }
+                    out.push_str("}\n");
                 } else {
                     let bound = (self.w.checks.loops && !self.w.proofs.ends(body))
                         .then(|| self.fresh("lb"));
@@ -1199,24 +1303,93 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                             "if (all({b} == vec2<u32>(0u))) {{ break; }}\n{b} = {b} - vec2<u32>(select(0u, 1u, {b}.y == 0u), 1u);"
                         );
                     }
+                    if !has_cont {
+                        self.yield_targets.push(iter_vars.clone());
+                    }
                     self.block(body, out)?;
-                    if !continuing.is_empty() {
+                    if !has_cont {
+                        self.yield_targets.pop();
+                    }
+                    if has_cont {
                         out.push_str("continuing {\n");
+                        self.yield_targets.push(iter_vars);
                         self.block(continuing, out)?;
+                        self.yield_targets.pop();
                         out.push_str("}\n");
                     }
                     out.push_str("}\n");
                 }
+                self.loop_targets.pop();
+                for (&r, rname) in results.iter().zip(res_vars) {
+                    self.vals[r.index()] = Some(atom(rname));
+                }
                 self.flow = saved;
             }
-            ir::Stmt::Break => out.push_str("break;\n"),
-            ir::Stmt::Continue => out.push_str("continue;\n"),
+            ir::Stmt::Yield(vs) => {
+                if !vs.is_empty()
+                    && let Some(dsts) = self.yield_targets.last().cloned()
+                {
+                    self.emit_parallel_copy(&dsts, vs, out)?;
+                }
+            }
+            ir::Stmt::Break(vs) => {
+                if !vs.is_empty()
+                    && let Some((_, res_vars, _)) = self.loop_targets.last().cloned()
+                {
+                    self.emit_parallel_copy(&res_vars, vs, out)?;
+                }
+                out.push_str("break;\n");
+            }
+            ir::Stmt::Continue(vs) => {
+                if !vs.is_empty()
+                    && let Some((iter_vars, _, has_cont)) = self.loop_targets.last().cloned()
+                    && !has_cont
+                {
+                    self.emit_parallel_copy(&iter_vars, vs, out)?;
+                }
+                out.push_str("continue;\n");
+            }
             ir::Stmt::Return(v) => match v {
                 Some(v) => self.return_value(*v, out)?,
                 None => out.push_str("return;\n"),
             },
             ir::Stmt::At(_) => {}
             ir::Stmt::Trap => self.return_zero(out)?,
+        }
+        Ok(())
+    }
+
+    fn emit_parallel_copy(
+        &mut self,
+        dsts: &[String],
+        srcs: &[ir::ValueId],
+        out: &mut String,
+    ) -> R<()> {
+        if dsts.len() <= 1 {
+            if let (Some(dst), Some(&src)) = (dsts.first(), srcs.first()) {
+                let s = self.arg(src)?;
+                if s != *dst {
+                    let _ = writeln!(out, "{dst} = {s};");
+                }
+            }
+            return Ok(());
+        }
+        // Snapshot all RHS expressions into temporaries before assigning so simultaneous swaps
+        // (e.g. `(a, b) -> (b, a)`) preserve exact SSA semantics.
+        let mut tmps = Vec::with_capacity(srcs.len());
+        for &src in srcs {
+            let tname = self.fresh("pc");
+            let s = self.arg(src)?;
+            if self.w.minify {
+                let _ = writeln!(out, "let {tname}={s};");
+            } else {
+                let ty = self.w.ty(self.f.value_ty(src))?;
+                let _ = writeln!(out, "let {tname}: {ty} = {s};");
+            }
+            tmps.push(tname);
+        }
+        for (dst, tmp) in dsts.iter().zip(tmps) {
+            let _ = writeln!(out, "{dst} = {tmp};");
         }
         Ok(())
     }
@@ -1323,6 +1496,74 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
 
     // ---- places ----
 
+    /// Detects canonical counted ascending loops over Structured SSA `iter_args`
+    /// (`for (; ia < N; ia += 1u)`), preserving translator-provable bounded loop headers after
+    /// `ssa::promote_to_ssa`.
+    fn try_canonical_ssa_for(
+        &self,
+        iter_args: &[(ir::ValueId, ir::ValueId)],
+        body: &[ir::Stmt],
+        ssa_ind: Option<&(usize, ir::ValueId, wrela_ir::ranges::IntRange, Option<ir::PlaceRoot>)>,
+    ) -> Option<(usize, String, &'static str, usize)> {
+        let &(iter_idx, param, range, _) = ssa_ind?;
+        if iter_idx >= iter_args.len() || !matches!(body.last(), Some(ir::Stmt::Yield(_))) {
+            return None;
+        }
+        let scalar = self.w.m.types.as_scalar(self.f.value_ty(param))?;
+        if !matches!(scalar, ir::Scalar::U32 | ir::Scalar::I32) {
+            return None;
+        }
+        let mut cmp_defs: HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, ir::ValueId)> =
+            HashMap::new();
+        let mut not_defs: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
+        for (idx, s) in body.iter().enumerate() {
+            match s {
+                ir::Stmt::At(_) => {}
+                ir::Stmt::Let(v, e) => match e {
+                    ir::Expr::Binary(op, a, b) if op.is_comparison() => {
+                        cmp_defs.insert(*v, (*op, *a, *b));
+                    }
+                    ir::Expr::Unary(ir::UnOp::Not, x) => {
+                        not_defs.insert(*v, *x);
+                    }
+                    _ if e.only_computes() => {}
+                    _ => return None,
+                },
+                ir::Stmt::If { cond, then, else_, results }
+                    if results.is_empty()
+                        && then.len() == 1
+                        && matches!(then[0], ir::Stmt::Break(_))
+                        && else_.is_empty() =>
+                {
+                    let is_lt_guard = |c: ir::ValueId, negated: bool| -> Option<i128> {
+                        let &(op, a, b) = cmp_defs.get(&c)?;
+                        let expected_op = if negated { ir::BinOp::Lt } else { ir::BinOp::Ge };
+                        if op == expected_op && a == param {
+                            let rb = self.flow.int_of(&self.w.m.types, self.f, b)?;
+                            if rb.lo == rb.hi && rb.hi == range.hi {
+                                return Some(rb.hi);
+                            }
+                        }
+                        None
+                    };
+                    let bound = not_defs
+                        .get(cond)
+                        .and_then(|&inner| is_lt_guard(inner, true))
+                        .or_else(|| is_lt_guard(*cond, false))?;
+                    let bound_lit = match scalar {
+                        ir::Scalar::U32 => format!("{}u", u32::try_from(bound).ok()?),
+                        ir::Scalar::I32 => format!("{}i", i32::try_from(bound).ok()?),
+                        _ => return None,
+                    };
+                    let step_lit = if scalar == ir::Scalar::U32 { "1u" } else { "1i" };
+                    return Some((iter_idx, bound_lit, step_lit, idx));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// Detects canonical counted ascending loops (`for (; l < N; l += 1u)`) with a constant upper
     /// bound proven by [`FlowEnv`], allowing WGSL translators (Tint/Naga) to omit infinite-loop
     /// instrumentation overhead.
@@ -1381,9 +1622,10 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                         _ => return None,
                     }
                 }
-                ir::Stmt::If { cond, then, else_ }
-                    if then.len() == 1
-                        && matches!(then[0], ir::Stmt::Break)
+                ir::Stmt::If { cond, then, else_, results }
+                    if results.is_empty()
+                        && then.len() == 1
+                        && matches!(then[0], ir::Stmt::Break(_))
                         && else_.is_empty() =>
                 {
                     // Check that `cond` is `!(loc < N)` or `loc >= N` for constant `N == range.hi`.

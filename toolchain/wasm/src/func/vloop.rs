@@ -81,11 +81,11 @@ pub(super) fn plan<'a>(fe: &Fe, body: &'a [ir::Stmt], continuing: &[ir::Stmt]) -
         return None;
     }
     let ir::Stmt::Let(t, ir::Expr::Binary(ir::BinOp::Ge, i2, bound)) = test else { return None };
-    let ir::Stmt::If { cond, then, else_ } = exit else { return None };
-    if i2 != index || cond != t || !skip_at(else_).is_empty() {
+    let ir::Stmt::If { cond, then, else_, results } = exit else { return None };
+    if !results.is_empty() || i2 != index || cond != t || !skip_at(else_).is_empty() {
         return None;
     }
-    if !matches!(skip_at(then).as_slice(), [ir::Stmt::Break]) {
+    if !matches!(skip_at(then).as_slice(), [ir::Stmt::Break(_)]) {
         return None;
     }
     // The continuing block: counter = counter + 1.

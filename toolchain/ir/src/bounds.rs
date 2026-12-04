@@ -53,8 +53,9 @@ pub fn add_checks_stats(
             continue;
         }
         let mut f = std::mem::take(&mut m.functions[i]);
+        let facts = crate::facts::ValueFactMap::analyze(m, &f, &[]);
         let body = std::mem::take(&mut f.body);
-        let mut cx = Checks { m, f: &mut f, flag, code, u32_ty, emitted: 0, erased: 0 };
+        let mut cx = Checks { m, f: &mut f, facts: &facts, flag, code, u32_ty, emitted: 0, erased: 0 };
         let mut env = FlowEnv::new();
         let new_body = cx.block(body, &mut env);
         emitted += cx.emitted;
@@ -92,6 +93,7 @@ fn vertex_reach(m: &Module) -> HashSet<FuncId> {
 struct Checks<'a> {
     m: &'a mut Module,
     f: &'a mut Function,
+    facts: &'a crate::facts::ValueFactMap,
     flag: ResourceId,
     code: u32,
     u32_ty: TypeId,
@@ -118,7 +120,7 @@ impl Checks<'_> {
     /// `s`, after a check of each index it takes that isn't statically proven in bounds.
     fn stmt(&mut self, s: Stmt, out: &mut Block, env: &mut FlowEnv) {
         match s {
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, results } => {
                 let then_exits = always_exits(&then);
                 let else_exits = always_exits(&else_);
                 let mut then_env = env.clone();
@@ -135,20 +137,28 @@ impl Checks<'_> {
                     env.havoc_written(self.m, &then);
                     env.havoc_written(self.m, &else_);
                 }
-                out.push(Stmt::If { cond, then, else_ });
+                out.push(Stmt::If { cond, then, else_, results });
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { iter_args, body, continuing, results } => {
                 let ind = env.detect_loop_induction(&self.m.types, self.f, &body, &continuing);
+                let ssa_ind =
+                    env.detect_ssa_loop_induction(&self.m.types, self.f, &iter_args, &body, &continuing);
                 env.havoc_written(self.m, &body);
                 env.havoc_written(self.m, &continuing);
                 let mut loop_env = env.clone();
                 if let Some((local, range, _)) = ind {
                     loop_env.local_ints.insert(local, range);
                 }
+                if let Some((_, param, range, lt_root)) = ssa_ind {
+                    loop_env.set_val_int(param, range);
+                    if let Some(root) = lt_root {
+                        loop_env.lt_len.insert((param, root));
+                    }
+                }
                 let body = self.block(body, &mut loop_env);
                 let mut cont_env = env.clone();
                 let continuing = self.block(continuing, &mut cont_env);
-                out.push(Stmt::Loop { body, continuing });
+                out.push(Stmt::Loop { iter_args, body, continuing, results });
             }
             s => {
                 let mut checks = Vec::new();
@@ -160,7 +170,14 @@ impl Checks<'_> {
                 }
                 for (i, len) in checks {
                     let proven = match &len {
-                        Len::Const(n) => env.in_const_bounds(&self.m.types, self.f, i, *n),
+                        Len::Const(n) => {
+                            env.in_const_bounds(&self.m.types, self.f, i, *n)
+                                || self
+                                    .facts
+                                    .get(i)
+                                    .int_range
+                                    .is_some_and(|r| r.lo >= 0 && r.hi < i128::from(*n))
+                        }
                         Len::Of(root) => env.in_storage_bounds(&self.m.types, self.f, i, root),
                     };
                     if proven {
@@ -234,7 +251,7 @@ impl Checks<'_> {
         let code = self.f.let_(&mut then, u, Expr::Const(Const::U32(self.code)));
         let at = Place { root: PlaceRoot::Resource(self.flag), path: vec![Proj::Index(zero)] };
         then.push(Stmt::Eval(Expr::Atomic(AtomicOp::Max, at, vec![code])));
-        out.push(Stmt::If { cond: bad, then, else_: Vec::new() });
+        out.push(Stmt::if_void(bad, then, Vec::new()));
     }
 }
 
@@ -263,7 +280,7 @@ mod tests {
         let len =
             f.let_(&mut body, u32_ty, Expr::ArrayLength(Place::root(PlaceRoot::Resource(buf))));
         let oob = f.let_(&mut body, bool_ty, Expr::Binary(BinOp::Ge, id, len));
-        body.push(Stmt::If { cond: oob, then: vec![Stmt::Return(None)], else_: Vec::new() });
+        body.push(Stmt::If { cond: oob, then: vec![Stmt::Return(None)], else_: Vec::new(), results: Vec::new() });
         let zero = f.let_(&mut body, u32_ty, Expr::Const(Const::U32(0)));
         let buf_at = Place { root: PlaceRoot::Resource(buf), path: vec![Proj::Index(id)] };
         body.push(Stmt::Store(buf_at, zero));
@@ -273,7 +290,7 @@ mod tests {
         let iv = f.let_(&mut lbody, u32_ty, Expr::Load(Place::local(idx)));
         let eight = f.let_(&mut lbody, u32_ty, Expr::Const(Const::U32(8)));
         let done = f.let_(&mut lbody, bool_ty, Expr::Binary(BinOp::Ge, iv, eight));
-        lbody.push(Stmt::If { cond: done, then: vec![Stmt::Break], else_: Vec::new() });
+        lbody.push(Stmt::If { cond: done, then: vec![Stmt::Break(Vec::new())], else_: Vec::new(), results: Vec::new() });
         let arr_at = Place { root: PlaceRoot::Local(arr), path: vec![Proj::Index(iv)] };
         lbody.push(Stmt::Store(arr_at, zero));
         let mut cont = Vec::new();
@@ -281,7 +298,7 @@ mod tests {
         let one = f.let_(&mut cont, u32_ty, Expr::Const(Const::U32(1)));
         let next = f.let_(&mut cont, u32_ty, Expr::Binary(BinOp::Add, iv2, one));
         cont.push(Stmt::Store(Place::local(idx), next));
-        body.push(Stmt::Loop { body: lbody, continuing: cont });
+        body.push(Stmt::Loop { body: lbody, continuing: cont, iter_args: Vec::new(), results: Vec::new() });
         f.body = body;
         let fid = m.add_function(f);
         m.entry_points.push(EntryPoint {

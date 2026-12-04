@@ -269,7 +269,7 @@ fn own_costs(m: &Module, w: &mut ExprWork<'_>, f: &Function, b: &[Stmt], out: &m
                 own_costs(m, w, f, then, out);
                 own_costs(m, w, f, else_, out);
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { body, continuing, .. } => {
                 own_costs(m, w, f, body, out);
                 own_costs(m, w, f, continuing, out);
             }
@@ -618,12 +618,12 @@ impl Tally<'_> {
                     self.block(then);
                     self.block(else_);
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     self.flush(b, &mut run);
                     self.block(body);
                     self.block(continuing);
                 }
-                Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Trap => {
+                Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Trap => {
                     self.flush(b, &mut run);
                 }
                 // The invocation's sum and count, before it's a helper whose writes are dropped.
@@ -738,14 +738,14 @@ fn add_wide(f: &mut Function, out: &mut Block, w: Words, k: u32, value: ValueId,
         let one = f.let_(&mut then, u, Expr::Const(Const::U32(1)));
         let at_hi = Place { root: PlaceRoot::Resource(flag), path: vec![Proj::Index(hi)] };
         then.push(Stmt::Eval(Expr::Atomic(AtomicOp::Add, at_hi, vec![one])));
-        blk.push(Stmt::If { cond: wrapped, then, else_: Vec::new() });
+        blk.push(Stmt::if_void(wrapped, then, Vec::new()));
     };
     if guard_nonzero {
         let zero = f.let_(out, u, Expr::Const(Const::U32(0)));
         let nz = f.let_(out, bt, Expr::Binary(BinOp::Ne, value, zero));
         let mut body = Vec::new();
         emit(f, &mut body);
-        out.push(Stmt::If { cond: nz, then: body, else_: Vec::new() });
+        out.push(Stmt::if_void(nz, body, Vec::new()));
     } else {
         emit(f, out);
     }

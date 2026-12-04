@@ -177,8 +177,16 @@ fn block(m: &Module, f: &Function, b: &Block, depth: usize, s: &mut String) {
             Stmt::Store(p, v) => {
                 let _ = writeln!(s, "{pad}{} = v{}", place(p), v.0);
             }
-            Stmt::If { cond, then, else_ } => {
-                let _ = writeln!(s, "{pad}if v{} {{", cond.0);
+            Stmt::If { cond, then, else_, results } => {
+                if results.is_empty() {
+                    let _ = writeln!(s, "{pad}if v{} {{", cond.0);
+                } else {
+                    let rs: Vec<String> = results
+                        .iter()
+                        .map(|v| format!("v{}: {}", v.0, m.types.display(f.value_ty(*v))))
+                        .collect();
+                    let _ = writeln!(s, "{pad}({}) = if v{} {{", rs.join(", "), cond.0);
+                }
                 block(m, f, then, depth + 1, s);
                 if !else_.is_empty() {
                     let _ = writeln!(s, "{pad}}} else {{");
@@ -189,8 +197,32 @@ fn block(m: &Module, f: &Function, b: &Block, depth: usize, s: &mut String) {
             Stmt::At(span) => {
                 let _ = writeln!(s, "{pad}at {}:{}..{}", span.file.0, span.start, span.end);
             }
-            Stmt::Loop { body, continuing } => {
-                let _ = writeln!(s, "{pad}loop {{");
+            Stmt::Loop { iter_args, body, continuing, results } => {
+                let res_prefix = if results.is_empty() {
+                    String::new()
+                } else {
+                    let rs: Vec<String> = results
+                        .iter()
+                        .map(|v| format!("v{}: {}", v.0, m.types.display(f.value_ty(*v))))
+                        .collect();
+                    format!("({}) = ", rs.join(", "))
+                };
+                if iter_args.is_empty() {
+                    let _ = writeln!(s, "{pad}{res_prefix}loop {{");
+                } else {
+                    let ias: Vec<String> = iter_args
+                        .iter()
+                        .map(|(init, param)| {
+                            format!(
+                                "v{}: {} = v{}",
+                                param.0,
+                                m.types.display(f.value_ty(*param)),
+                                init.0
+                            )
+                        })
+                        .collect();
+                    let _ = writeln!(s, "{pad}{res_prefix}loop ({}) {{", ias.join(", "));
+                }
                 block(m, f, body, depth + 1, s);
                 if !continuing.is_empty() {
                     let _ = writeln!(s, "{pad}}} continuing {{");
@@ -198,11 +230,26 @@ fn block(m: &Module, f: &Function, b: &Block, depth: usize, s: &mut String) {
                 }
                 let _ = writeln!(s, "{pad}}}");
             }
-            Stmt::Break => {
-                let _ = writeln!(s, "{pad}break");
+            Stmt::Yield(vs) => {
+                if vs.is_empty() {
+                    let _ = writeln!(s, "{pad}yield");
+                } else {
+                    let _ = writeln!(s, "{pad}yield {}", vals(vs));
+                }
             }
-            Stmt::Continue => {
-                let _ = writeln!(s, "{pad}continue");
+            Stmt::Break(vs) => {
+                if vs.is_empty() {
+                    let _ = writeln!(s, "{pad}break");
+                } else {
+                    let _ = writeln!(s, "{pad}break {}", vals(vs));
+                }
+            }
+            Stmt::Continue(vs) => {
+                if vs.is_empty() {
+                    let _ = writeln!(s, "{pad}continue");
+                } else {
+                    let _ = writeln!(s, "{pad}continue {}", vals(vs));
+                }
             }
             Stmt::Return(v) => {
                 let _ = writeln!(

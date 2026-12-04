@@ -330,7 +330,7 @@ impl Walk<'_> {
                     self.scan(then, &mut here.clone());
                     self.scan(else_, &mut here.clone());
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     let at = body
                         .iter()
                         .find_map(|s| match s {
@@ -403,7 +403,7 @@ impl Walk<'_> {
                     let e = self.block(else_, &mut here.clone());
                     t.zip(e).map(|(t, e)| t.max(e))
                 }
-                Stmt::Loop { body, continuing } => self.a_loop(body, continuing, here),
+                Stmt::Loop { body, continuing, .. } => self.a_loop(body, continuing, here),
                 _ => Some(0),
             };
             total = total.zip(w).map(|(a, b)| a.saturating_add(b));
@@ -471,9 +471,9 @@ impl Walk<'_> {
             }
             false
         };
-        let leaves = |b: &Block| b.iter().any(|s| matches!(s, Stmt::Break | Stmt::Return(_)));
+        let leaves = |b: &Block| b.iter().any(|s| matches!(s, Stmt::Break(_) | Stmt::Return(_)));
         body.iter().any(|s| match s {
-            Stmt::If { cond, then, else_ } => (leaves(then) || leaves(else_)) && decides(*cond),
+            Stmt::If { cond, then, else_, .. } => (leaves(then) || leaves(else_)) && decides(*cond),
             _ => false,
         })
     }

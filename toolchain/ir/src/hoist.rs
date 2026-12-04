@@ -224,7 +224,7 @@ fn counters(f: &Function) -> HashMap<ValueId, (LocalId, u32, u32)> {
             for inner in s.blocks() {
                 blocks.push(inner);
             }
-            let Stmt::Loop { body, continuing } = s else { continue };
+            let Stmt::Loop { body, continuing, .. } = s else { continue };
             let Some(c) = crate::counted::counted(&consts, &b[..i], body, continuing) else {
                 continue;
             };

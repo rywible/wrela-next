@@ -217,6 +217,10 @@ struct Fe<'m> {
     /// The aggregate zeros (`Expr::Zero`) that are only ever stored: each store zeros its place
     /// itself, rather than copy the zero from a slot of its own (`var a = [0.0; 64]`).
     stored_zeros: HashSet<ir::ValueId>,
+    /// Active SSA yield destination `ValueId`s (`If::results` or `Loop` back-edge `iter_args`).
+    yield_targets: Vec<Vec<ir::ValueId>>,
+    /// Active SSA loop targets: `(iter_arg param ValueIds, result ValueIds, has_continuing)`.
+    loop_targets: Vec<(Vec<ir::ValueId>, Vec<ir::ValueId>, bool)>,
 }
 
 /// Whether an expression makes a new aggregate in memory (and so needs a frame slot).
@@ -300,6 +304,8 @@ pub(crate) fn emit_function(
         compares: compares(m, f),
         less: HashMap::new(),
         stored_zeros: stored_zeros(m, f, simd),
+        yield_targets: Vec::new(),
+        loop_targets: Vec::new(),
     };
     fe.fp = fe.new_local(ValType::I32);
     fe.saved_sp = fe.new_local(ValType::I32);
@@ -450,7 +456,7 @@ fn stored_zeros(m: &ir::Module, f: &ir::Function, simd: bool) -> HashSet<ir::Val
 fn leaves(b: &ir::Block) -> bool {
     matches!(
         b.iter().rev().find(|s| !matches!(s, ir::Stmt::At(_))),
-        Some(ir::Stmt::Break | ir::Stmt::Continue | ir::Stmt::Return(_) | ir::Stmt::Trap)
+        Some(ir::Stmt::Break(_) | ir::Stmt::Continue(_) | ir::Stmt::Return(_) | ir::Stmt::Trap)
     )
 }
 
@@ -1150,6 +1156,66 @@ impl<'m> Fe<'m> {
         Ok(a)
     }
 
+    /// Allocates a dedicated WASM local (and frame slot if in-memory aggregate) for a Structured
+    /// SSA region-defined value (`If::results`, `Loop::iter_args`, `Loop::results`).
+    fn alloc_ssa_region_val(&mut self, v: ir::ValueId) {
+        let ty = self.vty(v);
+        let vt = repr(&self.m.types, ty, self.at.simd);
+        let loc = self.new_local(vt);
+        self.values[v.index()] = loc;
+        if in_memory(&self.m.types, ty, self.at.simd) {
+            let off = self.slot(ty);
+            self.value_slots[v.index()] = Some(off);
+            self.ins.extend([I::LocalGet(self.fp), I::I32Const(off as i32), I::I32Add, I::LocalSet(loc)]);
+        }
+    }
+
+    /// Emits a simultaneous parallel copy from `srcs` into Structured SSA target `dsts`.
+    /// Scalars and `v128` values use the WASM operand stack directly (zero extra locals);
+    /// in-memory aggregates stage through temporary frame slots when multiple values are copied.
+    fn emit_ssa_parallel_copy(&mut self, dsts: &[ir::ValueId], srcs: &[ir::ValueId]) {
+        let mut scalar_dsts = Vec::new();
+        let mut mem_copies = Vec::new();
+        for (&dst, &src) in dsts.iter().zip(srcs) {
+            let ty = self.vty(dst);
+            if in_memory(&self.m.types, ty, self.at.simd) {
+                mem_copies.push((dst, src, ty));
+            } else {
+                self.ins.push(I::LocalGet(self.v(src)));
+                scalar_dsts.push(self.v(dst));
+            }
+        }
+        for dst_loc in scalar_dsts.into_iter().rev() {
+            self.ins.push(I::LocalSet(dst_loc));
+        }
+        if mem_copies.len() == 1 {
+            let (dst, src, ty) = mem_copies[0];
+            if dst != src {
+                self.ins.extend([I::LocalGet(self.v(dst)), I::LocalGet(self.v(src))]);
+                self.copy(ty);
+            }
+        } else if !mem_copies.is_empty() {
+            let mut tmps = Vec::with_capacity(mem_copies.len());
+            for &(dst, src, ty) in &mem_copies {
+                let off = self.slot(ty);
+                let tmp = self.new_local(ValType::I32);
+                self.ins.extend([
+                    I::LocalGet(self.fp),
+                    I::I32Const(off as i32),
+                    I::I32Add,
+                    I::LocalTee(tmp),
+                    I::LocalGet(self.v(src)),
+                ]);
+                self.copy(ty);
+                tmps.push((dst, tmp, ty));
+            }
+            for (dst, tmp, ty) in tmps {
+                self.ins.extend([I::LocalGet(self.v(dst)), I::LocalGet(tmp)]);
+                self.copy(ty);
+            }
+        }
+    }
+
     // ---- statements ------------------------------------------------------------------------
 
     fn block(&mut self, b: &ir::Block) -> R<()> {
@@ -1158,7 +1224,7 @@ impl<'m> Fe<'m> {
             self.stmt(s)?;
             // Past an `if` one of whose branches always leaves and the other is empty, the
             // condition is what takes the empty one.
-            if let ir::Stmt::If { cond, then, else_ } = s {
+            if let ir::Stmt::If { cond, then, else_, .. } = s {
                 let gone = match (leaves(then), leaves(else_)) {
                     (true, false) if else_.is_empty() => Some(false),
                     (false, true) if then.is_empty() => Some(true),
@@ -1263,7 +1329,11 @@ impl<'m> Fe<'m> {
             ir::Stmt::Let(v, e) => self.expr(*v, e),
             ir::Stmt::Eval(e) => self.eval(e),
             ir::Stmt::Store(p, v) => self.store_place(p, *v),
-            ir::Stmt::If { cond, then, else_ } => {
+            ir::Stmt::If { cond, then, else_, results } => {
+                for &r in results {
+                    self.alloc_ssa_region_val(r);
+                }
+                self.yield_targets.push(results.clone());
                 self.ins.extend([I::LocalGet(self.v(*cond)), I::If(BlockType::Empty)]);
                 self.labels.push(Label::Plain);
                 let learned = self.learn(*cond, true);
@@ -1277,40 +1347,88 @@ impl<'m> Fe<'m> {
                 }
                 self.labels.pop();
                 self.ins.push(I::End);
+                self.yield_targets.pop();
                 Ok(())
             }
-            ir::Stmt::Loop { body, continuing } => {
+            ir::Stmt::Loop { iter_args, body, continuing, results } => {
                 // Four iterations at a time first, where they can be (`vloop`); not in a debug
                 // build, whose NaN checks panic at an iteration.
-                if self.at.simd
+                if iter_args.is_empty()
+                    && results.is_empty()
+                    && self.at.simd
                     && self.m.nan_message.is_none()
                     && let Some(plan) = vloop::plan(self, body, continuing)
                 {
                     vloop::emit(self, &plan)?;
                 }
+                let mut iter_params = Vec::with_capacity(iter_args.len());
+                let mut iter_inits = Vec::with_capacity(iter_args.len());
+                for &(init, param) in iter_args {
+                    self.alloc_ssa_region_val(param);
+                    iter_params.push(param);
+                    iter_inits.push(init);
+                }
+                if !iter_params.is_empty() {
+                    self.emit_ssa_parallel_copy(&iter_params, &iter_inits);
+                }
+                for &r in results {
+                    self.alloc_ssa_region_val(r);
+                }
+                let has_cont = !continuing.is_empty();
+                self.loop_targets.push((iter_params.clone(), results.clone(), has_cont));
                 self.ins.push(I::Block(BlockType::Empty));
                 self.labels.push(Label::LoopExit);
                 self.ins.push(I::Loop(BlockType::Empty));
                 self.labels.push(Label::LoopTop);
                 self.ins.push(I::Block(BlockType::Empty));
                 self.labels.push(Label::LoopContinue);
+                if !has_cont {
+                    self.yield_targets.push(iter_params.clone());
+                }
                 self.block(body)?;
+                if !has_cont {
+                    self.yield_targets.pop();
+                }
                 self.labels.pop();
                 self.ins.push(I::End);
-                self.block(continuing)?;
+                if has_cont {
+                    self.yield_targets.push(iter_params);
+                    self.block(continuing)?;
+                    self.yield_targets.pop();
+                }
                 self.ins.push(I::Br(0));
                 self.labels.pop();
                 self.ins.push(I::End);
                 self.labels.pop();
                 self.ins.push(I::End);
+                self.loop_targets.pop();
                 Ok(())
             }
-            ir::Stmt::Break => {
+            ir::Stmt::Yield(vs) => {
+                if !vs.is_empty()
+                    && let Some(dsts) = self.yield_targets.last().cloned()
+                {
+                    self.emit_ssa_parallel_copy(&dsts, vs);
+                }
+                Ok(())
+            }
+            ir::Stmt::Break(vs) => {
+                if !vs.is_empty()
+                    && let Some((_, res_ids, _)) = self.loop_targets.last().cloned()
+                {
+                    self.emit_ssa_parallel_copy(&res_ids, vs);
+                }
                 let d = self.depth_of(Label::LoopExit)?;
                 self.ins.push(I::Br(d));
                 Ok(())
             }
-            ir::Stmt::Continue => {
+            ir::Stmt::Continue(vs) => {
+                if !vs.is_empty()
+                    && let Some((iter_ids, _, has_cont)) = self.loop_targets.last().cloned()
+                    && !has_cont
+                {
+                    self.emit_ssa_parallel_copy(&iter_ids, vs);
+                }
                 let d = self.depth_of(Label::LoopContinue)?;
                 self.ins.push(I::Br(d));
                 Ok(())
@@ -2109,19 +2227,23 @@ mod tests {
                 then: vec![
                     Stmt::Let(V(5), Expr::Const(Const::F32(3.0))),
                     Stmt::Loop {
+                        iter_args: Vec::new(),
                         body: vec![
                             add(1, 7, 5),
                             Stmt::If {
                                 cond: V(9),
                                 then: vec![add(0, 1, 10)],
                                 else_: vec![add(6, 1, 5)],
+                                results: Vec::new(),
                             },
-                            Stmt::Break,
+                            Stmt::Break(Vec::new()),
                         ],
                         continuing: vec![add(2, 7, 5)],
+                        results: Vec::new(),
                     },
                 ],
                 else_: vec![add(4, 7, 7)],
+                results: Vec::new(),
             },
             Stmt::Return(Some(V(7))),
         ];
@@ -2129,7 +2251,7 @@ mod tests {
         ir::verify(&m).expect("valid IR");
         let f = &m.functions[0];
         let Stmt::If { then, else_, .. } = &f.body[4] else { unreachable!() };
-        let Stmt::Loop { body, continuing } = &then[1] else { unreachable!() };
+        let Stmt::Loop { body, continuing, .. } = &then[1] else { unreachable!() };
         let Stmt::If { then: inner_then, else_: inner_else, .. } = &body[1] else { unreachable!() };
         let expected: HashMap<_, _> = [
             (&f.body[3], vec![V(3)]),

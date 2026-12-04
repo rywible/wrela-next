@@ -194,12 +194,12 @@ impl Walk<'_, '_> {
                         self.set_local(l, d);
                     }
                 }
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, .. } => {
                     let c = ctx.or(self.val(*cond));
                     self.block(then, c);
                     self.block(else_, c);
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     // Every pass, and what follows, may depend on any condition in the loop.
                     let mut c = ctx;
                     visit::walk(body, &mut |s| {
@@ -219,7 +219,7 @@ impl Walk<'_, '_> {
                         self.changed = true;
                     }
                 }
-                Stmt::Break | Stmt::Continue | Stmt::Trap | Stmt::At(_) => {}
+                Stmt::Yield(_) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Trap | Stmt::At(_) => {}
             }
         }
     }
@@ -248,7 +248,7 @@ mod tests {
             Stmt::Let(b, Expr::Param(1)),
             Stmt::Let(one, Expr::Const(Const::F32(1.0))),
             Stmt::Let(c, Expr::Binary(BinOp::Lt, b, one)),
-            Stmt::If { cond: c, then: vec![Stmt::Return(Some(a))], else_: vec![] },
+            Stmt::If { cond: c, then: vec![Stmt::Return(Some(a))], else_: vec![], results: Vec::new() },
             Stmt::Let(r, Expr::Binary(BinOp::Add, a, one)),
             Stmt::Return(Some(r)),
         ];

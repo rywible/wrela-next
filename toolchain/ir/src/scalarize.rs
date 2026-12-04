@@ -75,7 +75,7 @@ fn scalarize_block(
                 env.record_store(&m.types, f, &p, v);
                 out.push(Stmt::Store(p, v));
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, results } => {
                 let mut then_env = env.clone();
                 then_env.narrow_cond(&m.types, f, cond, true);
                 let mut then_out = Vec::with_capacity(then.len());
@@ -96,9 +96,9 @@ fn scalarize_block(
                     env.havoc_written(m, &then_out);
                     env.havoc_written(m, &else_out);
                 }
-                out.push(Stmt::If { cond, then: then_out, else_: else_out });
+                out.push(Stmt::If { cond, then: then_out, else_: else_out, results });
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { iter_args, body, continuing, results } => {
                 let ind = env.detect_loop_induction(&m.types, f, &body, &continuing);
                 env.havoc_written(m, &body);
                 env.havoc_written(m, &continuing);
@@ -110,7 +110,7 @@ fn scalarize_block(
                 scalarize_block(m, f, body, &mut body_env, &mut body_out, keep_safe_i32x4);
                 let mut cont_out = Vec::with_capacity(continuing.len());
                 scalarize_block(m, f, continuing, &mut body_env, &mut cont_out, keep_safe_i32x4);
-                out.push(Stmt::Loop { body: body_out, continuing: cont_out });
+                out.push(Stmt::Loop { iter_args, body: body_out, continuing: cont_out, results });
             }
             other => out.push(other),
         }

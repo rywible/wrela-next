@@ -4,7 +4,7 @@
 
 use crate::*;
 
-const MAGIC: &[u8; 4] = b"WIR1";
+const MAGIC: &[u8; 4] = b"WIR2";
 
 pub fn encode_gpu_module(m: &Module) -> Vec<u8> {
     let mut o = Vec::with_capacity(4096);
@@ -506,19 +506,51 @@ fn put_block(o: &mut Vec<u8>, b: &[Stmt]) {
                 put_place(o, p);
                 put_u32(o, v.0);
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, results } => {
                 o.push(3);
                 put_u32(o, cond.0);
+                put_u32(o, results.len() as u32);
+                for r in results {
+                    put_u32(o, r.0);
+                }
                 put_block(o, then);
                 put_block(o, else_);
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { iter_args, body, continuing, results } => {
                 o.push(4);
+                put_u32(o, iter_args.len() as u32);
+                for (init, param) in iter_args {
+                    put_u32(o, init.0);
+                    put_u32(o, param.0);
+                }
+                put_u32(o, results.len() as u32);
+                for r in results {
+                    put_u32(o, r.0);
+                }
                 put_block(o, body);
                 put_block(o, continuing);
             }
-            Stmt::Break => o.push(5),
-            Stmt::Continue => o.push(6),
+            Stmt::Break(vs) => {
+                o.push(5);
+                put_u32(o, vs.len() as u32);
+                for v in vs {
+                    put_u32(o, v.0);
+                }
+            }
+            Stmt::Continue(vs) => {
+                o.push(6);
+                put_u32(o, vs.len() as u32);
+                for v in vs {
+                    put_u32(o, v.0);
+                }
+            }
+            Stmt::Yield(vs) => {
+                o.push(9);
+                put_u32(o, vs.len() as u32);
+                for v in vs {
+                    put_u32(o, v.0);
+                }
+            }
             Stmt::Return(v) => {
                 o.push(7);
                 match v {
@@ -1209,16 +1241,59 @@ impl<'a> Reader<'a> {
                 0 => Stmt::Let(ValueId(self.u32()?), self.expr()?),
                 1 => Stmt::Eval(self.expr()?),
                 2 => Stmt::Store(self.place()?, ValueId(self.u32()?)),
-                3 => Stmt::If {
-                    cond: ValueId(self.u32()?),
-                    then: self.block()?,
-                    else_: self.block()?,
-                },
-                4 => Stmt::Loop { body: self.block()?, continuing: self.block()? },
-                5 => Stmt::Break,
-                6 => Stmt::Continue,
+                3 => {
+                    let cond = ValueId(self.u32()?);
+                    let rn = self.u32()? as usize;
+                    let mut results = Vec::with_capacity(rn);
+                    for _ in 0..rn {
+                        results.push(ValueId(self.u32()?));
+                    }
+                    Stmt::If { cond, then: self.block()?, else_: self.block()?, results }
+                }
+                4 => {
+                    let in_n = self.u32()? as usize;
+                    let mut iter_args = Vec::with_capacity(in_n);
+                    for _ in 0..in_n {
+                        iter_args.push((ValueId(self.u32()?), ValueId(self.u32()?)));
+                    }
+                    let rn = self.u32()? as usize;
+                    let mut results = Vec::with_capacity(rn);
+                    for _ in 0..rn {
+                        results.push(ValueId(self.u32()?));
+                    }
+                    Stmt::Loop {
+                        iter_args,
+                        body: self.block()?,
+                        continuing: self.block()?,
+                        results,
+                    }
+                }
+                5 => {
+                    let n = self.u32()? as usize;
+                    let mut vs = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vs.push(ValueId(self.u32()?));
+                    }
+                    Stmt::Break(vs)
+                }
+                6 => {
+                    let n = self.u32()? as usize;
+                    let mut vs = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vs.push(ValueId(self.u32()?));
+                    }
+                    Stmt::Continue(vs)
+                }
                 7 => Stmt::Return(if self.u8()? != 0 { Some(ValueId(self.u32()?)) } else { None }),
                 8 => Stmt::Trap,
+                9 => {
+                    let n = self.u32()? as usize;
+                    let mut vs = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        vs.push(ValueId(self.u32()?));
+                    }
+                    Stmt::Yield(vs)
+                }
                 _ => return None,
             });
         }

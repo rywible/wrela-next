@@ -195,7 +195,7 @@ impl Cx<'_> {
             } else {
                 let d = self.f.new_value(self.bool_ty);
                 out.push(Stmt::Let(d, Expr::Load(Place::local(self.done))));
-                out.push(Stmt::If { cond: d, then: Vec::new(), else_: part });
+                out.push(Stmt::if_void(d, Vec::new(), part));
             }
         }
         out
@@ -232,21 +232,21 @@ impl Cx<'_> {
                         out.push(Stmt::Store(Place::local(*l), yes));
                     }
                     if !self.loops.is_empty() {
-                        out.push(Stmt::Break);
+                        out.push(Stmt::Break(Vec::new()));
                     }
                     // What follows a return is dead.
                     return out;
                 }
-                Stmt::If { cond, then, else_ } if returns(std::slice::from_ref(s)) => {
+                Stmt::If { cond, then, else_, results } if returns(std::slice::from_ref(s)) => {
                     let then = self.block(then);
                     let else_ = self.block(else_);
-                    out.push(Stmt::If { cond: *cond, then, else_ });
+                    out.push(Stmt::If { cond: *cond, then, else_, results: results.clone() });
                     // In a loop, a `return` in it has already left the loop.
                     let flag = self.loops.is_empty().then_some(self.done);
                     self.rest(&b[i + 1..], flag, &mut out);
                     return out;
                 }
-                Stmt::Loop { body, continuing } if returns(body) => {
+                Stmt::Loop { iter_args, body, continuing, results } if returns(body) => {
                     let left = self.f.new_local("left", self.bool_ty);
                     let no = self.f.new_value(self.bool_ty);
                     out.push(Stmt::Let(no, Expr::Const(Const::Bool(false))));
@@ -254,7 +254,12 @@ impl Cx<'_> {
                     self.loops.push(left);
                     let body = self.block(body);
                     self.loops.pop();
-                    out.push(Stmt::Loop { body, continuing: continuing.clone() });
+                    out.push(Stmt::Loop {
+                        iter_args: iter_args.clone(),
+                        body,
+                        continuing: continuing.clone(),
+                        results: results.clone(),
+                    });
                     self.rest(&b[i + 1..], Some(left), &mut out);
                     return out;
                 }
@@ -273,7 +278,7 @@ impl Cx<'_> {
             if let Some(l) = flag {
                 let d = self.f.new_value(self.bool_ty);
                 out.push(Stmt::Let(d, Expr::Load(Place::local(l))));
-                out.push(Stmt::If { cond: d, then: vec![Stmt::Break], else_: Vec::new() });
+                out.push(Stmt::if_void(d, vec![Stmt::Break(Vec::new())], Vec::new()));
             }
             out.extend(self.block(rest));
             return;
@@ -284,6 +289,6 @@ impl Cx<'_> {
         let d = self.f.new_value(self.bool_ty);
         out.push(Stmt::Let(d, Expr::Load(Place::local(flag.unwrap_or(self.done)))));
         let rest = self.chain(rest);
-        out.push(Stmt::If { cond: d, then: Vec::new(), else_: rest });
+        out.push(Stmt::if_void(d, Vec::new(), rest));
     }
 }

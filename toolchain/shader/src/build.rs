@@ -409,7 +409,7 @@ impl Body<'_> {
         self.blocks.push(Vec::new());
         else_(self);
         let else_ = self.blocks.pop().unwrap_or_default();
-        self.push(ir::Stmt::If { cond, then, else_ });
+        self.push(ir::Stmt::if_void(cond, then, else_));
     }
 
     /// `loop { body }`, left by `ret` or a break (`break_`).
@@ -417,11 +417,11 @@ impl Body<'_> {
         self.blocks.push(Vec::new());
         body(self);
         let body = self.blocks.pop().unwrap_or_default();
-        self.push(ir::Stmt::Loop { body, continuing: Vec::new() });
+        self.push(ir::Stmt::loop_void(body, Vec::new()));
     }
 
     pub fn break_(&mut self) {
-        self.push(ir::Stmt::Break);
+        self.push(ir::Stmt::Break(Vec::new()));
     }
 
     /// A point valid code never reaches (the end of a loop left only by `return`).

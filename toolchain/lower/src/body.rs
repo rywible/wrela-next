@@ -243,7 +243,7 @@ fn lower_job(cx: &mut Cx, mb: &mut ModuleBuilder, func: FnId, key: &InstanceKey,
     // Resumed after its end: a trap.
     let done = fl.u32c(crate::job::DONE);
     let over = fl.value(b, ir::Expr::Binary(ir::BinOp::Eq, at, done));
-    fl.emit(ir::Stmt::If { cond: over, then: vec![ir::Stmt::Trap], else_: Vec::new() });
+    fl.emit(ir::Stmt::If { cond: over, then: vec![ir::Stmt::Trap], else_: Vec::new(), results: Vec::new() });
     let next = fl.new_local("next", u);
     fl.emit(ir::Stmt::Store(ir::Place::local(next), at));
     // The blocks the entry reaches, through each `yield`'s resume too.
@@ -269,11 +269,11 @@ fn lower_job(cx: &mut Cx, mb: &mut ModuleBuilder, func: FnId, key: &InstanceKey,
         fl.push_block();
         fl.job_block(blk, &jb);
         let case = fl.pop_block();
-        fl.emit(ir::Stmt::If { cond: here, then: case, else_: Vec::new() });
+        fl.emit(ir::Stmt::If { cond: here, then: case, else_: Vec::new(), results: Vec::new() });
     }
     fl.emit(ir::Stmt::Trap);
     let body = fl.pop_block();
-    fl.emit(ir::Stmt::Loop { body, continuing: Vec::new() });
+    fl.emit(ir::Stmt::Loop { iter_args: Vec::new(), body, continuing: Vec::new(), results: Vec::new() });
     fl.emit(ir::Stmt::Trap);
     fl.finish();
 }
@@ -379,7 +379,7 @@ impl<'c, 'a> Fl<'c, 'a> {
         }
         let ends = matches!(
             s,
-            ir::Stmt::Break | ir::Stmt::Continue | ir::Stmt::Return(_) | ir::Stmt::Trap
+            ir::Stmt::Break(_) | ir::Stmt::Continue(_) | ir::Stmt::Return(_) | ir::Stmt::Trap
         );
         if let ir::Stmt::Let(v, _) = s {
             self.defined.insert(v, b.id);
@@ -722,7 +722,7 @@ impl<'c, 'a> Fl<'c, 'a> {
                     self.push_block();
                     self.region(*else_, Some(*merge));
                     let eb = self.pop_block();
-                    self.emit(ir::Stmt::If { cond: c, then: tb, else_: eb });
+                    self.emit(ir::Stmt::If { cond: c, then: tb, else_: eb, results: Vec::new() });
                     if self.preds[merge.index()] == 0 {
                         return;
                     }
@@ -735,7 +735,7 @@ impl<'c, 'a> Fl<'c, 'a> {
                     self.push_block();
                     self.region(*continuing, None);
                     let cb = self.pop_block();
-                    self.emit(ir::Stmt::Loop { body: lb, continuing: cb });
+                    self.emit(ir::Stmt::Loop { iter_args: Vec::new(), body: lb, continuing: cb, results: Vec::new() });
                     if self.preds[merge.index()] == 0 {
                         return;
                     }
@@ -743,11 +743,11 @@ impl<'c, 'a> Fl<'c, 'a> {
                 }
                 TerminatorKind::LoopBack(_) => return,
                 TerminatorKind::Break(_) => {
-                    self.emit(ir::Stmt::Break);
+                    self.emit(ir::Stmt::Break(Vec::new()));
                     return;
                 }
                 TerminatorKind::Continue(_) => {
-                    self.emit(ir::Stmt::Continue);
+                    self.emit(ir::Stmt::Continue(Vec::new()));
                     return;
                 }
                 // A `match` on a constant: the arm it takes, alone.
@@ -782,7 +782,7 @@ impl<'c, 'a> Fl<'c, 'a> {
                         }
                         let m = self.load(ir::Place::local(flag), bool_ty);
                         let not_m = self.value(bool_ty, ir::Expr::Unary(ir::UnOp::Not, m));
-                        self.emit(ir::Stmt::If { cond: not_m, then: body, else_: Vec::new() });
+                        self.emit(ir::Stmt::If { cond: not_m, then: body, else_: Vec::new(), results: Vec::new() });
                     }
                     if self.preds[merge.index()] == 0 {
                         return;
@@ -908,7 +908,7 @@ impl<'c, 'a> Fl<'c, 'a> {
                 self.push_block();
                 self.job_goto(*else_, jb);
                 let eb = self.pop_block();
-                self.emit(ir::Stmt::If { cond: c, then: tb, else_: eb });
+                self.emit(ir::Stmt::If { cond: c, then: tb, else_: eb, results: Vec::new() });
                 return;
             }
             TerminatorKind::Loop { body, .. } => Some(*body),
@@ -955,7 +955,7 @@ impl<'c, 'a> Fl<'c, 'a> {
     fn job_goto(&mut self, t: BlockId, jb: &JobBlocks) {
         let c = self.u32c(t.0);
         self.emit(ir::Stmt::Store(ir::Place::local(jb.next), c));
-        self.emit(ir::Stmt::Continue);
+        self.emit(ir::Stmt::Continue(Vec::new()));
     }
 
     /// A job's `resume` returns: `at` stored in the job, and `Step`'s variant `variant`
@@ -1449,6 +1449,7 @@ impl<'c, 'a> Fl<'c, 'a> {
                         cond: past,
                         then: vec![ir::Stmt::Trap],
                         else_: Vec::new(),
+                        results: Vec::new(),
                     });
                 }
             }
@@ -2286,7 +2287,7 @@ impl<'c, 'a> Fl<'c, 'a> {
         // No bits left: done.
         let ev = self.load(ir::Place::local(e), u);
         let none = self.value(bool_ty, ir::Expr::Binary(ir::BinOp::Eq, ev, zero));
-        self.emit(ir::Stmt::If { cond: none, then: vec![ir::Stmt::Break], else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond: none, then: vec![ir::Stmt::Break(Vec::new())], else_: Vec::new(), results: Vec::new() });
         // The lowest bit set: acc *= b.
         let low = self.value(u, ir::Expr::Binary(ir::BinOp::BitAnd, ev, bit));
         let set = self.value(bool_ty, ir::Expr::Binary(ir::BinOp::Ne, low, zero));
@@ -2296,17 +2297,17 @@ impl<'c, 'a> Fl<'c, 'a> {
         let prod = self.value(ty, ir::Expr::Binary(ir::BinOp::Mul, av, bv));
         self.emit(ir::Stmt::Store(ir::Place::local(acc), prod));
         let then = self.pop_block();
-        self.emit(ir::Stmt::If { cond: set, then, else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond: set, then, else_: Vec::new(), results: Vec::new() });
         // The next bit; b *= b only if there is one.
         let rest = self.value(u, ir::Expr::Binary(ir::BinOp::Shr, ev, bit));
         self.emit(ir::Stmt::Store(ir::Place::local(e), rest));
         let last = self.value(bool_ty, ir::Expr::Binary(ir::BinOp::Eq, rest, zero));
-        self.emit(ir::Stmt::If { cond: last, then: vec![ir::Stmt::Break], else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond: last, then: vec![ir::Stmt::Break(Vec::new())], else_: Vec::new(), results: Vec::new() });
         let bv = self.load(ir::Place::local(b), ty);
         let square = self.value(ty, ir::Expr::Binary(ir::BinOp::Mul, bv, bv));
         self.emit(ir::Stmt::Store(ir::Place::local(b), square));
         let body = self.pop_block();
-        self.emit(ir::Stmt::Loop { body, continuing: Vec::new() });
+        self.emit(ir::Stmt::Loop { iter_args: Vec::new(), body, continuing: Vec::new(), results: Vec::new() });
         Some(self.load(ir::Place::local(acc), ty))
     }
 
@@ -2432,7 +2433,7 @@ impl<'c, 'a> Fl<'c, 'a> {
         let iv = self.load(ir::Place::local(i), u);
         let lt = self.value(bool_ty, ir::Expr::Binary(ir::BinOp::Lt, iv, n));
         let notlt = self.value(bool_ty, ir::Expr::Unary(ir::UnOp::Not, lt));
-        self.emit(ir::Stmt::If { cond: notlt, then: vec![ir::Stmt::Break], else_: Vec::new() });
+        self.emit(ir::Stmt::If { cond: notlt, then: vec![ir::Stmt::Break(Vec::new())], else_: Vec::new(), results: Vec::new() });
         body(self, iv);
         let body_b = self.pop_block();
         self.push_block();
@@ -2441,7 +2442,7 @@ impl<'c, 'a> Fl<'c, 'a> {
         let next = self.value(u, ir::Expr::Binary(ir::BinOp::Add, v, one));
         self.emit(ir::Stmt::Store(ir::Place::local(i), next));
         let continuing = self.pop_block();
-        self.emit(ir::Stmt::Loop { body: body_b, continuing });
+        self.emit(ir::Stmt::Loop { iter_args: Vec::new(), body: body_b, continuing, results: Vec::new() });
     }
 
     /// `xs.len()`: an array's length is its type's; a run's is in the run (CPU) or the

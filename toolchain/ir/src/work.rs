@@ -832,7 +832,7 @@ impl<'a> Counter<'a> {
                     _ => {}
                 }
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, .. } => {
                 fr.work = fr.work.saturating_add(OP);
                 match fr.vals.get(cond) {
                     Some(Const::Bool(true)) => return self.block(fr, st, then),
@@ -840,14 +840,14 @@ impl<'a> Counter<'a> {
                     _ => return self.both(fr, st, *cond, then, else_),
                 }
             }
-            Stmt::Loop { body, continuing } => return self.lp(fr, st, body, continuing),
-            Stmt::Break => {
+            Stmt::Loop { body, continuing, .. } => return self.lp(fr, st, body, continuing),
+            Stmt::Break(_) => {
                 if let Some(x) = fr.exits.last_mut() {
                     join_into(&mut x.breaks, st);
                 }
                 return Flow::Break;
             }
-            Stmt::Continue => {
+            Stmt::Continue(_) => {
                 if let Some(x) = fr.exits.last_mut() {
                     join_into(&mut x.continues, st);
                 }
@@ -861,6 +861,7 @@ impl<'a> Counter<'a> {
                 });
                 return Flow::Return;
             }
+            Stmt::Yield(_) => {}
             Stmt::Trap => return Flow::Return,
         }
         Flow::Normal
@@ -1923,13 +1924,16 @@ mod tests {
             Stmt::If {
                 cond: hit,
                 then: vec![Stmt::Loop {
+                    iter_args: Vec::new(),
                     body: vec![
                         Stmt::Let(d, Expr::Load(Place::local(done))),
-                        Stmt::If { cond: d, then: vec![Stmt::Break], else_: vec![] },
+                        Stmt::If { cond: d, then: vec![Stmt::Break(Vec::new())], else_: vec![], results: Vec::new() },
                     ],
                     continuing: vec![],
+                    results: Vec::new(),
                 }],
                 else_: vec![],
+                results: Vec::new(),
             },
             Stmt::Return(None),
         ];
@@ -1958,19 +1962,19 @@ mod tests {
         let c = f.let_(&mut body, u, Expr::Load(Place::local(i)));
         let four = f.let_(&mut body, u, Expr::Const(Const::U32(4)));
         let t = f.let_(&mut body, b, Expr::Binary(BinOp::Ge, c, four));
-        body.push(Stmt::If { cond: t, then: vec![Stmt::Break], else_: vec![] });
+        body.push(Stmt::If { cond: t, then: vec![Stmt::Break(Vec::new())], else_: vec![], results: Vec::new() });
         let mut heavy = Vec::new();
         for _ in 0..50 {
             f.let_(&mut heavy, f32_ty, Expr::Builtin(Builtin::Sqrt, vec![two]));
         }
         heavy.push(Stmt::Return(None));
-        body.push(Stmt::If { cond: hit, then: heavy, else_: vec![] });
+        body.push(Stmt::If { cond: hit, then: heavy, else_: vec![], results: Vec::new() });
         let mut continuing = Vec::new();
         let r = f.let_(&mut continuing, u, Expr::Load(Place::local(i)));
         let one = f.let_(&mut continuing, u, Expr::Const(Const::U32(1)));
         let n = f.let_(&mut continuing, u, Expr::Binary(BinOp::Add, r, one));
         continuing.push(Stmt::Store(Place::local(i), n));
-        head.push(Stmt::Loop { body, continuing });
+        head.push(Stmt::Loop { body, continuing, iter_args: Vec::new(), results: Vec::new() });
         head.push(Stmt::Return(None));
         f.body = head;
         let k = m.add_function(f);
@@ -2019,7 +2023,7 @@ mod tests {
         for _ in 0..50 {
             f.let_(&mut heavy, f32_ty, Expr::Builtin(Builtin::Sqrt, vec![two]));
         }
-        body.push(Stmt::If { cond: over, then: heavy, else_: vec![] });
+        body.push(Stmt::If { cond: over, then: heavy, else_: vec![], results: Vec::new() });
         body.push(Stmt::Return(None));
         f.body = body;
         let f = m.add_function(f);

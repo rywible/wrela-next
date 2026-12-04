@@ -7,6 +7,7 @@
 //! input being derived for. Inactive code is copied as is, so a field's data (radii, offsets,
 //! counts) costs nothing extra; only the arithmetic on the input's path is transformed.
 
+pub mod abstract_interp;
 pub mod ad;
 mod affine;
 mod exits;
@@ -827,7 +828,7 @@ fn walk(
                     a.heap_store.get_or_insert_with(|| at.into_iter().collect());
                 }
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, .. } => {
                 if mode == Mode::Interval && a.value(*cond) {
                     let mut inside = vec![0u32; f.locals.len()];
                     visit::count_local_mentions(then, &mut inside);
@@ -839,7 +840,7 @@ fn walk(
                     walk(cx, else_, a, ctrl, at, callee);
                 }
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { body, continuing, .. } => {
                 walk(cx, body, a, ctrl, at, callee);
                 walk(cx, continuing, a, ctrl, at, callee);
                 if mode == Mode::Interval
@@ -856,7 +857,11 @@ fn walk(
                 at = Some(*span);
                 here = Some(*span);
             }
-            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Trap => {}
+            Stmt::Return(None)
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Trap => {}
         }
     }
 }
@@ -865,7 +870,7 @@ fn walk(
 /// takes its own `break` and `continue`.
 fn leaves_loop(b: &[Stmt]) -> bool {
     b.iter().any(|s| match s {
-        Stmt::Break | Stmt::Continue | Stmt::Return(_) => true,
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) => true,
         Stmt::If { then, else_, .. } => leaves_loop(then) || leaves_loop(else_),
         _ => false,
     })
@@ -883,7 +888,7 @@ fn loop_exit(
     for s in b {
         match s {
             Stmt::At(span) => at = Some(*span),
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, .. } => {
                 if a.value(*cond) && (leaves_loop(then) || leaves_loop(else_)) {
                     return Some(at);
                 }
@@ -1177,7 +1182,12 @@ impl Track {
             | Stmt::If { .. }
             | Stmt::Loop { .. } => self.loads.clear(),
             Stmt::At(span) => self.at = Some(*span),
-            Stmt::Let(..) | Stmt::Break | Stmt::Continue | Stmt::Return(_) | Stmt::Trap => {}
+            Stmt::Let(..)
+            | Stmt::Yield(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Return(_)
+            | Stmt::Trap => {}
         }
     }
 
@@ -1223,12 +1233,18 @@ pub(super) fn pass_through(
     block: &mut impl FnMut(&Block) -> Result<Block>,
 ) -> Result<()> {
     out.push(match s {
-        Stmt::If { cond, then, else_ } => {
-            Stmt::If { cond: *cond, then: block(then)?, else_: block(else_)? }
-        }
-        Stmt::Loop { body, continuing } => {
-            Stmt::Loop { body: block(body)?, continuing: block(continuing)? }
-        }
+        Stmt::If { cond, then, else_, results } => Stmt::If {
+            cond: *cond,
+            then: block(then)?,
+            else_: block(else_)?,
+            results: results.clone(),
+        },
+        Stmt::Loop { iter_args, body, continuing, results } => Stmt::Loop {
+            iter_args: iter_args.clone(),
+            body: block(body)?,
+            continuing: block(continuing)?,
+            results: results.clone(),
+        },
         other => other.clone(),
     });
     Ok(())

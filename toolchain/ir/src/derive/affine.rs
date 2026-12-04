@@ -2801,7 +2801,7 @@ impl Af<'_> {
             Stmt::Store(p, _) if self.reaches_active(&p.root) => Err(Error::not_derivable(
                 "a store through a pointer that may reach what depends on the input",
             )),
-            Stmt::If { cond, then, else_ } if self.act.value(*cond) => {
+            Stmt::If { cond, then, else_, .. } if self.act.value(*cond) => {
                 let sure = self.sure_of(out, *cond);
                 let mut roots = Vec::new();
                 self.written(then, &mut roots);
@@ -4006,7 +4006,7 @@ mod tests {
         let z = f.let_(&mut body, f32, Expr::Const(Const::F32(0.0)));
         let c = f.let_(&mut body, bool_ty, Expr::Binary(BinOp::Gt, y, z));
         let then = vec![Stmt::Eval(Expr::Call(g, vec![Arg::Place(Place::local(r))]))];
-        body.push(Stmt::If { cond: c, then, else_: Vec::new() });
+        body.push(Stmt::If { cond: c, then, else_: Vec::new(), results: Vec::new() });
         let v = f.let_(&mut body, f32, Expr::Load(Place::local(r)));
         body.push(Stmt::Return(Some(v)));
         f.body = body;
@@ -4023,7 +4023,7 @@ mod tests {
         let one = h.let_(&mut then, f32, Expr::Const(Const::F32(1.0)));
         let w = h.let_(&mut then, f32, Expr::Binary(BinOp::Add, v, one));
         then.push(Stmt::Store(Place::root(PlaceRoot::Param(0)), w));
-        body.push(Stmt::If { cond: c, then, else_: Vec::new() });
+        body.push(Stmt::If { cond: c, then, else_: Vec::new(), results: Vec::new() });
         body.push(Stmt::Return(None));
         h.body = body;
         let hid = m.add_function(h);
@@ -4077,7 +4077,7 @@ mod tests {
         let q = f.let_(&mut body, f32, Expr::Param(0));
         let z = f.let_(&mut body, f32, Expr::Const(Const::F32(0.0)));
         let c = f.let_(&mut body, bool_ty, Expr::Binary(BinOp::Lt, q, z));
-        body.push(Stmt::If { cond: c, then: vec![Stmt::Return(Some(q))], else_: Vec::new() });
+        body.push(Stmt::If { cond: c, then: vec![Stmt::Return(Some(q))], else_: Vec::new(), results: Vec::new() });
         let sq = f.let_(&mut body, f32, Expr::Binary(BinOp::Mul, q, q));
         body.push(Stmt::Store(Place::local(t), sq));
         let v = f.let_(&mut body, f32, Expr::Load(Place::local(t)));

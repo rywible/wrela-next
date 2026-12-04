@@ -1189,7 +1189,7 @@ impl Lip<'_> {
             Stmt::Store(p, _) if self.reaches_active(&p.root) => Err(Error::not_derivable(
                 "a store through a pointer that may reach what depends on the input",
             )),
-            Stmt::If { cond, then, else_ } if self.act.value(*cond) => {
+            Stmt::If { cond, then, else_, .. } if self.act.value(*cond) => {
                 let sure = self.sure_of(out, *cond);
                 let meets = self.meeting.contains(cond);
                 let mut roots = Vec::new();

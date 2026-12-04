@@ -152,8 +152,10 @@ impl Folder<'_> {
                     self.store(&p, v, st, taken);
                     out.push(Stmt::Store(p, v));
                 }
-                Stmt::If { cond, then, else_ } => {
-                    if let Some(&K::S(Const::Bool(c))) = self.known.get(&cond) {
+                Stmt::If { cond, then, else_, results } => {
+                    if results.is_empty()
+                        && let Some(&K::S(Const::Bool(c))) = self.known.get(&cond)
+                    {
                         self.changed = true;
                         let live = if c { then } else { else_ };
                         let kept = self.block(f, live, st, taken);
@@ -163,20 +165,23 @@ impl Folder<'_> {
                         let then = self.block(f, then, st, taken);
                         let else_ = self.block(f, else_, &mut on_else, taken);
                         st.join(&on_else);
-                        out.push(Stmt::If { cond, then, else_ });
+                        out.push(Stmt::If { cond, then, else_, results });
                     }
                 }
                 Stmt::At(span) => {
                     self.here = Some(span);
                     out.push(Stmt::At(span));
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { iter_args, body, continuing, results } => {
                     // A loop of only what's known runs now: what it leaves in its locals.
                     let at = body.iter().find_map(|s| match s {
                         Stmt::At(span) => Some(*span),
                         _ => None,
                     });
-                    if let Some(left) = self.run_loop(f, &body, &continuing, st, taken, at) {
+                    if iter_args.is_empty()
+                        && results.is_empty()
+                        && let Some(left) = self.run_loop(f, &body, &continuing, st, taken, at)
+                    {
                         self.changed = true;
                         for (l, k) in left {
                             let t = f.locals[l.index()].ty;
@@ -217,7 +222,7 @@ impl Folder<'_> {
                     forget(st);
                     let continuing = self.block(f, continuing, st, taken);
                     forget(st);
-                    out.push(Stmt::Loop { body, continuing });
+                    out.push(Stmt::Loop { iter_args, body, continuing, results });
                 }
                 s => out.push(s),
             }
@@ -326,7 +331,7 @@ impl Folder<'_> {
                         return None;
                     }
                 }
-                Stmt::If { cond, then, else_ } => {
+                Stmt::If { cond, then, else_, .. } => {
                     let c = match self.known.get(cond)? {
                         K::S(Const::Bool(c)) => *c,
                         _ => return None,
@@ -337,9 +342,9 @@ impl Folder<'_> {
                     }
                 }
                 // A loop inside: run to its break, which leaves it alone.
-                Stmt::Loop { body, continuing } => self.run_loop_body(f, body, continuing, cx)?,
-                Stmt::Break => return Some(Run::Break),
-                Stmt::Continue => return Some(Run::Continue),
+                Stmt::Loop { body, continuing, .. } => self.run_loop_body(f, body, continuing, cx)?,
+                Stmt::Break(_) => return Some(Run::Break),
+                Stmt::Continue(_) => return Some(Run::Continue),
                 // A return, an effect: not run here.
                 _ => return None,
             }
@@ -1233,7 +1238,7 @@ mod tests {
         let dead_arg = f.let_(&mut then, f32t, Expr::Const(Const::F32(3.0)));
         let dead_sin = f.let_(&mut then, f32t, Expr::Builtin(Builtin::Sin, vec![dead_arg]));
         then.push(Stmt::Store(Place::local(acc), dead_sin));
-        body.push(Stmt::If { cond, then, else_: Vec::new() });
+        body.push(Stmt::If { cond, then, else_: Vec::new(), results: Vec::new() });
         let out = f.let_(&mut body, f32t, Expr::Load(Place::local(acc)));
         body.push(Stmt::Return(Some(out)));
         f.body = body;

@@ -210,7 +210,7 @@ fn each_loop<'a>(
                 each_loop(then, ord, visit);
                 each_loop(else_, ord, visit);
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { body, continuing, .. } => {
                 let here = *ord;
                 *ord += 1;
                 visit(here, body, continuing);
@@ -263,7 +263,7 @@ impl Costs<'_> {
                     let e = self.block(func, f, else_, ord);
                     work::OP.saturating_add(t.max(e))
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, .. } => {
                     let here = *ord;
                     *ord += 1;
                     // The loops inside are counted in their own places either way.
@@ -347,7 +347,7 @@ fn sync(f: &mut Function, b: &mut Block, shared: &Place, local: &Place, u: TypeI
                 sync(f, then, shared, local, u);
                 sync(f, else_, shared, local, u);
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { body, continuing, .. } => {
                 sync(f, body, shared, local, u);
                 sync(f, continuing, shared, local, u);
             }
@@ -407,7 +407,7 @@ fn raise(
     let c = f.let_(&mut then, u, Expr::Const(Const::U32(code)));
     let at = Place { root: PlaceRoot::Resource(flag), path: vec![Proj::Index(z)] };
     then.push(Stmt::Eval(Expr::Atomic(AtomicOp::Max, at, vec![c])));
-    out.push(Stmt::If { cond: empty, then, else_: Vec::new() });
+    out.push(Stmt::if_void(empty, then, Vec::new()));
 }
 
 /// Writes the charges into one function's body.
@@ -431,14 +431,16 @@ impl Charge<'_> {
                     self.block(then);
                     self.block(else_);
                 }
-                Stmt::Loop { body, continuing } => {
+                Stmt::Loop { body, continuing, results, .. } => {
                     let here = self.ord;
                     self.ord += 1;
                     let charge = self.plan.get(&(self.func, here)).copied().unwrap_or(Some(1));
+                    let res_tys: Vec<TypeId> =
+                        results.iter().map(|r| self.f.value_ty(*r)).collect();
                     self.block(body);
                     self.block(continuing);
                     if let Some(c) = charge {
-                        let mut head = self.head(c);
+                        let mut head = self.head(c, &res_tys);
                         head.append(body);
                         *body = head;
                         self.charged += 1;
@@ -452,7 +454,7 @@ impl Charge<'_> {
     /// A pass's charge, at its top: `if fuel <= c { fuel = 0; break } fuel -= c`. A lane that
     /// pays every pass keeps at least one, so an empty tank says it ran out, and its entry point
     /// sets the flag as it returns ([`flag_on_return`]): nothing but the charge is in the loop.
-    fn head(&mut self, c: u64) -> Block {
+    fn head(&mut self, c: u64, res_tys: &[TypeId]) -> Block {
         let (u, b) = (self.u32_ty, self.bool_ty);
         let tank = self.tank.clone();
         let mut out = Vec::new();
@@ -463,8 +465,10 @@ impl Charge<'_> {
         let mut then = Vec::new();
         let zero = self.f.let_(&mut then, u, Expr::Const(Const::U32(0)));
         then.push(Stmt::Store(tank.clone(), zero));
-        then.push(Stmt::Break);
-        out.push(Stmt::If { cond: short, then, else_: Vec::new() });
+        let break_vals: Vec<ValueId> =
+            res_tys.iter().map(|&t| self.f.let_(&mut then, t, Expr::Zero(t))).collect();
+        then.push(Stmt::Break(break_vals));
+        out.push(Stmt::if_void(short, then, Vec::new()));
         let rest = self.f.let_(&mut out, u, Expr::Binary(BinOp::Sub, left, cost));
         out.push(Stmt::Store(tank, rest));
         out

@@ -19,6 +19,7 @@ mod const_fold;
 pub mod counted;
 pub use const_fold::FUEL as FOLD_FUEL;
 pub mod depends;
+pub mod facts;
 pub mod field_deps;
 pub mod derive;
 mod error;
@@ -26,6 +27,7 @@ pub mod fingerprint;
 pub mod fuel;
 pub mod gpu_memory;
 pub mod hoist;
+pub mod index;
 pub mod layout;
 pub mod merge;
 mod merge_calls;
@@ -37,6 +39,7 @@ pub mod same;
 pub mod scalarize;
 pub mod schedule;
 mod single_exit;
+pub mod ssa;
 pub mod strict;
 pub mod tally;
 mod types;
@@ -713,20 +716,35 @@ pub enum Stmt {
     /// Evaluates for its effect (a call returning nothing, or a host op).
     Eval(Expr),
     Store(Place, ValueId),
+    /// Structured SSA conditional region. Each branch that falls through ends with
+    /// [`Stmt::Yield`] supplying values matching `results` in count and type (empty when
+    /// `results` is empty).
     If {
         cond: ValueId,
         then: Block,
         else_: Block,
+        results: Vec<ValueId>,
     },
-    /// Runs `body`, then `continuing`, and repeats, until a `Break` (or `Return`) leaves it.
-    /// `Continue` in `body` jumps to `continuing`. `continuing` can't break, continue or
-    /// return (WGSL's rule).
+    /// Structured SSA loop region. Runs `body`, then `continuing`, and repeats until a
+    /// [`Stmt::Break`] (or [`Stmt::Return`]) leaves it.
+    ///
+    /// Each `(init, param)` in `iter_args` binds `param` inside `body` and `continuing` to
+    /// `init` on entry and to the values passed by [`Stmt::Continue`] (or `continuing`'s
+    /// [`Stmt::Yield`]) on back-edges. Each [`Stmt::Break`] yields values matching `results`.
     Loop {
+        iter_args: Vec<(ValueId, ValueId)>,
         body: Block,
         continuing: Block,
+        results: Vec<ValueId>,
     },
-    Break,
-    Continue,
+    /// Yields SSA values from an [`Stmt::If`] branch (matching `results`) or from a
+    /// [`Stmt::Loop`]'s `continuing` block (matching `iter_args`).
+    Yield(Vec<ValueId>),
+    /// Exits the enclosing [`Stmt::Loop`], yielding SSA values matching its `results`.
+    Break(Vec<ValueId>),
+    /// Jumps to the enclosing [`Stmt::Loop`]'s `continuing` block, or starts the next iteration
+    /// supplying `iter_args` values when `continuing` is empty.
+    Continue(Vec<ValueId>),
     Return(Option<ValueId>),
     /// Unreachable: traps on the CPU.
     Trap,
@@ -734,6 +752,18 @@ pub enum Stmt {
     /// nothing, and lets a trap say where it happened (and an error in a derived function
     /// point at the code that caused it).
     At(wrela_diag::Span),
+}
+
+impl Stmt {
+    /// Convenience constructor for an `If` region with no SSA results.
+    pub fn if_void(cond: ValueId, then: Block, else_: Block) -> Stmt {
+        Stmt::If { cond, then, else_, results: Vec::new() }
+    }
+
+    /// Convenience constructor for a `Loop` region with no SSA iter_args or results.
+    pub fn loop_void(body: Block, continuing: Block) -> Stmt {
+        Stmt::Loop { iter_args: Vec::new(), body, continuing, results: Vec::new() }
+    }
 }
 
 pub type Block = Vec<Stmt>;

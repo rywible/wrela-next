@@ -801,3 +801,59 @@ fn translator_provable_for_loop_and_pow2_mask_validate() {
     assert!(wgsl.contains("& 15u"), "expected pow2 mask & 15u:\n{wgsl}");
     assert!(!wgsl.contains("l0_tbl[min("), "redundant min clamp on pow2 array should be gone:\n{wgsl}");
 }
+
+#[test]
+fn structured_ssa_if_and_loop_parallel_swap_validate_offline() {
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let bool_t = b.scalar(Scalar::Bool);
+    let out = b.storage("out", 0, u, true);
+    let mut f = ir::Function::new("ssa_fib", Vec::new(), None);
+    let mut body = Vec::new();
+    let z = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(0)));
+    let one = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(1)));
+    let ten = f.let_(&mut body, u, ir::Expr::Const(ir::Const::U32(10)));
+    let cond = f.let_(&mut body, bool_t, ir::Expr::Const(ir::Const::Bool(true)));
+    let start_b = f.new_value(u);
+    body.push(ir::Stmt::If {
+        cond,
+        then: vec![ir::Stmt::Yield(vec![one])],
+        else_: vec![ir::Stmt::Yield(vec![z])],
+        results: vec![start_b],
+    });
+    let ia_i = f.new_value(u);
+    let ia_a = f.new_value(u);
+    let ia_b = f.new_value(u);
+    let res_a = f.new_value(u);
+    let mut lbody = Vec::new();
+    let done = f.let_(&mut lbody, bool_t, ir::Expr::Binary(BinOp::Ge, ia_i, ten));
+    lbody.push(ir::Stmt::If {
+        cond: done,
+        then: vec![ir::Stmt::Break(vec![ia_a])],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    let next_i = f.let_(&mut lbody, u, ir::Expr::Binary(BinOp::Add, ia_i, one));
+    let next_b = f.let_(&mut lbody, u, ir::Expr::Binary(BinOp::Add, ia_a, ia_b));
+    lbody.push(ir::Stmt::Yield(vec![next_i, ia_b, next_b]));
+    body.push(ir::Stmt::Loop {
+        iter_args: vec![(z, ia_i), (z, ia_a), (start_b, ia_b)],
+        body: lbody,
+        continuing: Vec::new(),
+        results: vec![res_a],
+    });
+    body.push(ir::Stmt::Store(Builder::element(out, z), res_a));
+    f.body = body;
+    let fid = b.m.add_function(f);
+    b.m.entry_points.push(ir::EntryPoint {
+        name: "ssa_fib".into(),
+        stage: ir::Stage::Compute { workgroup_size: [1, 1, 1] },
+        function: fid,
+        inputs: Vec::new(),
+    });
+    ir::verify(&b.m).expect("valid Structured SSA IR");
+    let (wgsl, _) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    for tool in [offline::Tool::Naga, offline::Tool::Tint] {
+        offline::check(tool, wgsl.as_bytes()).expect("Structured SSA WGSL must validate");
+    }
+}

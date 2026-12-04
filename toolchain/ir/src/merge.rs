@@ -278,17 +278,21 @@ fn remap_block(
             Stmt::Let(v, e) => Stmt::Let(*v, remap_expr(e, tm, dm, rm, fm, om)),
             Stmt::Eval(e) => Stmt::Eval(remap_expr(e, tm, dm, rm, fm, om)),
             Stmt::Store(p, v) => Stmt::Store(remap_place(p, dm, rm), *v),
-            Stmt::If { cond, then, else_ } => Stmt::If {
+            Stmt::If { cond, then, else_, results } => Stmt::If {
                 cond: *cond,
                 then: remap_block(then, tm, dm, rm, fm, om),
                 else_: remap_block(else_, tm, dm, rm, fm, om),
+                results: results.clone(),
             },
-            Stmt::Loop { body, continuing } => Stmt::Loop {
+            Stmt::Loop { iter_args, body, continuing, results } => Stmt::Loop {
+                iter_args: iter_args.clone(),
                 body: remap_block(body, tm, dm, rm, fm, om),
                 continuing: remap_block(continuing, tm, dm, rm, fm, om),
+                results: results.clone(),
             },
-            Stmt::Break => Stmt::Break,
-            Stmt::Continue => Stmt::Continue,
+            Stmt::Yield(vs) => Stmt::Yield(vs.clone()),
+            Stmt::Break(vs) => Stmt::Break(vs.clone()),
+            Stmt::Continue(vs) => Stmt::Continue(vs.clone()),
             Stmt::Return(v) => Stmt::Return(*v),
             Stmt::Trap => Stmt::Trap,
             Stmt::At(sp) => Stmt::At(*sp),
@@ -514,19 +518,51 @@ fn feed_block(h: &mut Sha256, b: &[Stmt]) {
                 feed_place(h, p);
                 h.update(v.0.to_le_bytes());
             }
-            Stmt::If { cond, then, else_ } => {
+            Stmt::If { cond, then, else_, results } => {
                 h.update([4]);
                 h.update(cond.0.to_le_bytes());
+                h.update((results.len() as u32).to_le_bytes());
+                for r in results {
+                    h.update(r.0.to_le_bytes());
+                }
                 feed_block(h, then);
                 feed_block(h, else_);
             }
-            Stmt::Loop { body, continuing } => {
+            Stmt::Loop { iter_args, body, continuing, results } => {
                 h.update([5]);
+                h.update((iter_args.len() as u32).to_le_bytes());
+                for (init, param) in iter_args {
+                    h.update(init.0.to_le_bytes());
+                    h.update(param.0.to_le_bytes());
+                }
+                h.update((results.len() as u32).to_le_bytes());
+                for r in results {
+                    h.update(r.0.to_le_bytes());
+                }
                 feed_block(h, body);
                 feed_block(h, continuing);
             }
-            Stmt::Break => h.update([6]),
-            Stmt::Continue => h.update([7]),
+            Stmt::Break(vs) => {
+                h.update([6]);
+                h.update((vs.len() as u32).to_le_bytes());
+                for v in vs {
+                    h.update(v.0.to_le_bytes());
+                }
+            }
+            Stmt::Continue(vs) => {
+                h.update([7]);
+                h.update((vs.len() as u32).to_le_bytes());
+                for v in vs {
+                    h.update(v.0.to_le_bytes());
+                }
+            }
+            Stmt::Yield(vs) => {
+                h.update([10]);
+                h.update((vs.len() as u32).to_le_bytes());
+                for v in vs {
+                    h.update(v.0.to_le_bytes());
+                }
+            }
             Stmt::Return(v) => {
                 h.update([8]);
                 match v {

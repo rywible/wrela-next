@@ -28,12 +28,15 @@ fn block(m: &mut Module, f: &mut Function, b: Block) -> Block {
     let b: Block = b
         .into_iter()
         .map(|s| match s {
-            Stmt::If { cond, then, else_ } => {
-                Stmt::If { cond, then: block(m, f, then), else_: block(m, f, else_) }
+            Stmt::If { cond, then, else_, results } => {
+                Stmt::If { cond, then: block(m, f, then), else_: block(m, f, else_), results }
             }
-            Stmt::Loop { body, continuing } => {
-                Stmt::Loop { body: block(m, f, body), continuing: block(m, f, continuing) }
-            }
+            Stmt::Loop { iter_args, body, continuing, results } => Stmt::Loop {
+                iter_args,
+                body: block(m, f, body),
+                continuing: block(m, f, continuing),
+                results,
+            },
             s => s,
         })
         .collect();
@@ -198,7 +201,7 @@ fn emit(m: &mut Module, f: &mut Function, b: &Block, run: &Run, out: &mut Block)
     let i = f.let_(&mut body, u, Expr::Load(Place::local(counter)));
     let count = f.let_(&mut body, u, Expr::Const(Const::U32(n)));
     let done = f.let_(&mut body, bool_, Expr::Binary(BinOp::Ge, i, count));
-    body.push(Stmt::If { cond: done, then: vec![Stmt::Break], else_: Vec::new() });
+    body.push(Stmt::if_void(done, vec![Stmt::Break(Vec::new())], Vec::new()));
     let mut args = Vec::new();
     for p in &params {
         match *p {
@@ -219,7 +222,7 @@ fn emit(m: &mut Module, f: &mut Function, b: &Block, run: &Run, out: &mut Block)
     let one = f.let_(&mut continuing, u, Expr::Const(Const::U32(1)));
     let next = f.let_(&mut continuing, u, Expr::Binary(BinOp::Add, now, one));
     continuing.push(Stmt::Store(Place::local(counter), next));
-    out.push(Stmt::Loop { body, continuing });
+    out.push(Stmt::loop_void(body, continuing));
     // Each call's result, under its own name, then what read them.
     for (k, (v, _)) in calls.iter().enumerate() {
         let index = f.let_(out, u, Expr::Const(Const::U32(k as u32)));

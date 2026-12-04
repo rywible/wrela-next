@@ -2147,7 +2147,7 @@ fn enum_wrapper(cx: &Cx, mb: &mut ModuleBuilder, f: FnId, inner: ir::FuncId) -> 
             let mut then = Vec::new();
             let v = w.let_(&mut then, q.ty, ir::Expr::Variant(q.ty, k as u32, None));
             then.push(ir::Stmt::Store(ir::Place::local(local), v));
-            test.push(ir::Stmt::If { cond: eq, then, else_: chain });
+            test.push(ir::Stmt::If { cond: eq, then, else_: chain, results: Vec::new() });
             chain = test;
         }
         body.extend(chain);
