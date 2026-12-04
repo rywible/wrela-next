@@ -22,6 +22,8 @@ Dependencies point down. A game file that imports `std::gpu` is an engine bug. T
 
 The engine draws each frame from samples of the fields (`docs/plans/samples-engine.md`). It has one draw path. Do not add a second path or a setting that selects one.
 
+The boundary between `game/` and `lib/` is the Tape ABI (`docs/plans/compiler-frontier.md`). Pipeline count stays `O(1)` in world content and live spells: express new Kinds, bodies, spells, reactions, forces, and audio as certified Tapes executed by `lib/`'s universal Tape VM, and keep fixed engine plumbing (transport, spatial indexing, allocators, IO, and UI) in compiled WGSL and WASM.
+
 ## How to work
 
 **Solve each problem one time, in the engine.**
