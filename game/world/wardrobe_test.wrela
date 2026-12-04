@@ -6,14 +6,15 @@
 
 use engine::matter::world::{World, joined_linked}
 use garb::{
-    CASTER_JOINS, REST_CLOTHED, SCARF_NODES, SKIRT_COLS, SKIRT_ROWS, caster_cloth_settled,
-    caster_garb_still, clothed_caster,
+    CASTER_JOINS, REST_CLOTHED, SCARF_NODES, SKIRT_COLS, SKIRT_ROWS, caster_cloth_init,
+    caster_cloth_settled, caster_cloth_step, caster_garb_cloth, caster_garb_still, clothed_caster,
 }
 use human::{
     FREEDOM, HUMAN_JOINS, HUMAN_RIG, cast_pose, human_base_parts, human_body, human_placements,
     reach_pose, squat_pose, stride_pose, turnaround_pose,
 }
 use kit::motion::body::Pose
+use kit::motion::cloth::cloth_grid_max_stretch_pct
 use kit::shapes::garment_judge::{
     audit_cloth_sdf_penetration, audit_cloth_stretch_pct, audit_joint_ease_continuity,
     audit_weave_drift, audit_world_budget, audit_zone_fit, audit_zone_luma, merge_fit, probe_zone,
@@ -264,11 +265,50 @@ fn garb_judge_reports_metrics() {
         )
     }
 
-    // Cloth audit: rest vertical sag, sprint dynamic spread, stretch, and penetration into REAL human_body SDF!
+    // Cloth audit: rest vertical sag, sprint -> sudden stop -> cast simulation, stretch (< 2%),
+    // penetration (0.0 mm into real human_body + inner garment SDF), and moving-cloth weave lock!
     let p_rest = turnaround_pose()
     let c_rest = caster_cloth_settled(p_rest, Quat::identity(), vec3(0.0), wind: vec3(0.0), t: 1.0)
+    // Dynamic sprint -> sudden stop -> cast sequence.
     let p_stride = stride_pose()
-    let c_sprint = caster_cloth_settled(p_stride, Quat::identity(), vec3(0.0), wind: vec3(0.12, 0.0, -4.0), t: 1.4)
+    let p_cast = cast_pose()
+    var c_dyn = caster_cloth_init(p_stride, Quat::identity(), vec3(0.0))
+    var worst_dyn_pen: f32 = 0.0
+    var worst_dyn_stretch: f32 = 0.0
+    var max_tip_deg: f32 = 0.0
+    let dt_dyn: f32 = 1.0 / 30.0
+    for step in 0..45 {
+        let ts = f32(step) * dt_dyn
+        let (pose_s, wind_s) = if step < 24 {
+            (p_stride, vec3(0.14, 0.0, -4.4))
+        } else if step < 34 {
+            (p_rest, vec3(0.04, 0.0, -0.4))
+        } else {
+            (p_cast, vec3(0.06, 0.0, -0.8))
+        }
+        caster_cloth_step(mut c_dyn, pose_s, Quat::identity(), vec3(0.0), wind_s, ts, dt_dyn, substeps: 3)
+        if step == 23 || step == 33 || step == 44 {
+            let body_s = human_body(pose_s, Quat::identity(), vec3(0.0)).field()
+            var dpts: Vec<vec3> = Vec::new()
+            for r in 0..SKIRT_ROWS {
+                for c in 0..SKIRT_COLS {
+                    dpts.push(c_dyn.skirt_l.p[r][c])
+                    dpts.push(c_dyn.skirt_r.p[r][c])
+                }
+            }
+            for i in 0..SCARF_NODES {
+                dpts.push(c_dyn.scarves[0].p[i])
+                dpts.push(c_dyn.scarves[1].p[i])
+            }
+            worst_dyn_pen = max(worst_dyn_pen, audit_cloth_sdf_penetration(dpts, body_s))
+            worst_dyn_stretch = max(
+                worst_dyn_stretch,
+                max(cloth_grid_max_stretch_pct(c_dyn.skirt_l), cloth_grid_max_stretch_pct(c_dyn.skirt_r)),
+            )
+            let ang = tip_angle_from_vertical_deg(c_dyn.scarves[0].p[0], c_dyn.scarves[0].p[SCARF_NODES - 1])
+            max_tip_deg = max(max_tip_deg, ang)
+        }
+    }
 
     var cloth_pts: Vec<vec3> = Vec::new()
     for r in 0..SKIRT_ROWS {
@@ -282,27 +322,30 @@ fn garb_judge_reports_metrics() {
         cloth_pts.push(c_rest.scarves[1].p[i])
     }
     let body_rest_f = human_body(p_rest, Quat::identity(), vec3(0.0)).field()
-    let cloth_pen_rest = audit_cloth_sdf_penetration(cloth_pts, body_rest_f)
-
-    var edges_a: Vec<vec3> = Vec::new()
-    var edges_b: Vec<vec3> = Vec::new()
-    var rest_l: Vec<f32> = Vec::new()
-    for r in 0..(SKIRT_ROWS - 1) {
-        for c in 0..SKIRT_COLS {
-            edges_a.push(c_sprint.skirt_l.p[r][c])
-            edges_b.push(c_sprint.skirt_l.p[r + 1][c])
-            rest_l.push(c_sprint.skirt_l.warp_len[r])
-        }
-    }
-    let stretch_pct = audit_cloth_stretch_pct(edges_a, edges_b, rest_l)
+    let cloth_pen_rest = max(audit_cloth_sdf_penetration(cloth_pts, body_rest_f), worst_dyn_pen)
+    let stretch_pct = max(
+        worst_dyn_stretch,
+        max(cloth_grid_max_stretch_pct(c_rest.skirt_l), cloth_grid_max_stretch_pct(c_rest.skirt_r)),
+    )
     let rest_tip_deg = tip_angle_from_vertical_deg(
         c_rest.scarves[0].p[0],
         c_rest.scarves[0].p[SCARF_NODES - 1],
     )
-    let sprint_tip_deg = tip_angle_from_vertical_deg(
-        c_sprint.scarves[0].p[0],
-        c_sprint.scarves[0].p[SCARF_NODES - 1],
-    )
+    let sprint_tip_deg = max_tip_deg
+
+    // Moving cloth weave stability check: translate the exact cloth geometry by `shift` and verify zero drift.
+    let c_shift_v = vec3(1.25, 0.0, 0.40)
+    var c_shift = c_rest
+    for r in 0..SKIRT_ROWS {
+        for c in 0..SKIRT_COLS {
+            c_shift.skirt_l.p[r][c] = c_shift.skirt_l.p[r][c] + c_shift_v
+            c_shift.skirt_r.p[r][c] = c_shift.skirt_r.p[r][c] + c_shift_v
+        }
+    }
+    let cloth_f0 = caster_garb_cloth(c_rest).field()
+    let cloth_f1 = caster_garb_cloth(c_shift).field()
+    let cloth_sample = c_rest.skirt_l.p[5][3] + vec3(0.004, 0.0, 0.0)
+    let cloth_weave_drift = audit_weave_drift(cloth_f0, cloth_sample, cloth_f1, cloth_sample + c_shift_v)
 
     // Behind-the-shoulder luminance zone contrast audit under StudioSky key + rear rim + studio fill.
     let caster_f = clothed_caster(p_rest, Quat::identity(), vec3(0.0), c_rest).field()
@@ -329,8 +372,9 @@ fn garb_judge_reports_metrics() {
     let bud_still = audit_world_budget(caster_garb_still(p_rest, Quat::identity(), vec3(0.0)), grid_steps: 14)
 
     let summary = f"poke={worst_poke_m * 1000.0}mm(hits={total_poke_hits},miss={total_missing_hits}) p95_gap={worst_p95_gap_m * 1000.0}mm(z={worst_gap_zone},p={pose_names[worst_gap_pose]}) joint_step={worst_joint_step_m * 1000.0}mm(pose={pose_names[worst_j_pose]}:spine={worst_j_spine * 1000.0},sh={worst_j_shoulder * 1000.0},elbow={worst_j_elbow * 1000.0},hip={worst_j_hip * 1000.0},knee={worst_j_knee * 1000.0}[{worst_j_prev * 1000.0}->{worst_j_curr * 1000.0}]) weave_drift={weave_drift} luma(hood={z_hood.mean_luma},cowl={z_cowl.mean_luma},back={z_back.mean_luma},obi={z_obi.mean_luma},legs={z_legs.mean_luma}) parts={bud_still.thing_count} overlaps={bud_still.max_box_overlaps}"
+    let cloth_summary = f"body_sdf_pen={cloth_pen_rest * 1000.0}mm stretch={stretch_pct}% rest_deg={rest_tip_deg} sprint_deg={sprint_tip_deg} cloth_weave_drift={cloth_weave_drift}"
     print(f"garb_judge[summary]: {summary}")
-    print(f"garb_judge[cloth]: body_sdf_pen={cloth_pen_rest * 1000.0} mm, stretch={stretch_pct}%, rest_scarf_deg={rest_tip_deg}, sprint_scarf_deg={sprint_tip_deg}")
+    print(f"garb_judge[cloth]: {cloth_summary}")
     let luma_delta_hc = abs(z_cowl.mean_luma - z_hood.mean_luma)
     let luma_delta_cb = abs(z_cowl.mean_luma - z_back.mean_luma)
     let luma_delta_bl = abs(z_legs.mean_luma - z_back.mean_luma)
@@ -343,4 +387,9 @@ fn garb_judge_reports_metrics() {
     assert(best_luma_sep >= 0.04, f"BTS luma contrast below 0.04 (hc={luma_delta_hc}, cb={luma_delta_cb}, bl={luma_delta_bl}, ol={luma_delta_ol}): {summary}")
     assert(bud_still.thing_count <= 22, f"too many still kinds: {summary}")
     assert(bud_still.max_box_overlaps <= 4, f"exceeded 4 box overlaps: {summary}")
+    assert(cloth_pen_rest <= 0.0002, f"cloth penetrated real human_body SDF: {cloth_summary}")
+    assert(stretch_pct < 2.0, f"cloth warp/weft stretch exceeded 2%: {cloth_summary}")
+    assert(rest_tip_deg < 10.0, f"rest scarf sag angle exceeded 10 deg: {cloth_summary}")
+    assert(sprint_tip_deg - rest_tip_deg >= 12.0, f"sprint scarf wave spread below 12 deg: {cloth_summary}")
+    assert(cloth_weave_drift < 1.0e-4, f"moving cloth weave drifted: {cloth_summary}")
 }

@@ -14,11 +14,13 @@ use human::{
 use kit::materials::COTTON
 use kit::motion::body::Pose
 use kit::motion::cloth::{
-    BodyCapsule, ClothGrid, ClothSpec, ClothStrip, capsule, cloth_grid_init,
-    cloth_grid_max_penetration, cloth_grid_step, cloth_init, cloth_max_penetration, cloth_step,
-    scarf_cloth, wool_panel,
+    ClothGrid, ClothSpec, ClothStrip, cloth_grid_init_pleated, cloth_grid_max_penetration,
+    cloth_grid_max_stretch_pct, cloth_grid_step, cloth_init, cloth_max_penetration, cloth_step,
+    pleated_panel, project_outside_sdf, scarf_cloth,
 }
-use kit::shapes::drape::{ClothRibbon, ClothSkirt, cloth_ribbon, cloth_skirt}
+use kit::shapes::drape::{
+    DrapedPatch, PATCH_CAP, draped_patch, draped_ribbon_patch, trim_pointed_scarf, trim_swallowtail,
+}
 use kit::shapes::garment::{
     DressedSegment, LayerSpec, TailoredSegment, dressed_segment, empty_layer_spec, layer_spec,
     pattern_2d, pattern_band, tailored_segment,
@@ -76,8 +78,8 @@ fn tunic_obsidian(seed: f32) -> Fabric {
 /// Tailored pewter-ash wool twill for hakama trousers, cleanly separated from dark coat & warm obi.
 fn hakama_slate(seed: f32) -> Fabric {
     fabric(
-        albedo: vec3(0.165, 0.172, 0.190),
-        accent: vec3(0.225, 0.232, 0.252),
+        albedo: vec3(0.200, 0.208, 0.228),
+        accent: vec3(0.265, 0.275, 0.298),
         weave: 0.0013,
         sheen: 0.40,
         wear: 0.24,
@@ -131,13 +133,12 @@ fn bone_porcelain() -> Porcelain {
 // ---- palette piece IDs & unified Finish --------------------------------------------------------
 
 pub const ACCENT_CAP: u32 = 8
-pub const SKIRT_ROWS: u32 = 6
-pub const SKIRT_COLS: u32 = 5
+pub const SKIRT_ROWS: u32 = 10
+pub const SKIRT_COLS: u32 = 8
 pub const SKIRT_COUNT: u32 = 2
-pub const SCARF_NODES: u32 = 7
-pub const SCARF_SEGS: u32 = 14
+pub const SCARF_NODES: u32 = 16
 pub const SCARF_COUNT: u32 = 2
-pub const COLLIDER_COUNT: u32 = 13
+pub const CLOTH_PATCH_COUNT: u32 = 4
 
 pub const PIECE_SKIN: u32 = 0
 pub const PIECE_COAT: u32 = 1
@@ -194,15 +195,14 @@ impl Finish for CasterPalette {
 }
 
 pub type GarbSegment = Of<DressedSegment<PART_CAP, ACCENT_CAP, CasterPalette>>
-pub type GarbSkirt = Of<Dressed<ClothSkirt, LinedFabric>>
-pub type GarbRibbon = Of<Dressed<ClothRibbon<SCARF_SEGS>, Fabric>>
+pub type GarbPanel = Of<Dressed<DrapedPatch<PATCH_CAP>, LinedFabric>>
 
 /// Unified 19-part articulated clothed human (`human_body` + body-relative garments in ONE
 /// topologically linked `LinkedJoined` body).
 pub type CasterGarb = LinkedJoined<GarbSegment, PARTS>
 
-/// Live draped cloth panels (`moving` layer in `Sight::draw_beside`).
-pub type CasterDrape = And<Joined<GarbSkirt, SKIRT_COUNT>, Joined<GarbRibbon, SCARF_COUNT>>
+/// Live draped cloth panels (`DrapedPatch` direct slow-reference `World`).
+pub type CasterDrape = Joined<GarbPanel, CLOTH_PATCH_COUNT>
 
 /// Complete clothed caster `World`.
 pub type ClothedCaster = And<CasterGarb, CasterDrape>
@@ -896,7 +896,7 @@ pub fn caster_garb_still(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> CasterGar
     joined_linked(REST_CLOTHED, human_placements(pose, turn, at), CASTER_JOINS, HUMAN_NEIGHBORS)
 }
 
-// ---- live flowing cloth simulation (replaced in Phase 3 by SDF-colliding XPBD + DrapedPatch) ---
+// ---- live SDF-colliding XPBD flowing cloth + C¹ quadratic B-spline DrapedPatch panels ----------
 
 fn placed_pt(hp: [Placement; PARTS], part_idx: u32, q: vec3) -> vec3 {
     hp[part_idx].turn.rotate(q) + hp[part_idx].at
@@ -906,66 +906,52 @@ fn placed_dir(hp: [Placement; PARTS], part_idx: u32, v: vec3) -> vec3 {
     hp[part_idx].turn.rotate(v)
 }
 
-pub fn caster_body_capsules(hp: [Placement; PARTS]) -> [BodyCapsule; COLLIDER_COUNT] {
-    let lm = human_landmarks()
-    let sh_l = lm.shoulder_l
-    let el_l = lm.elbow_l
-    let wr_l = lm.wrist_l
-    let sh_r = vec3(-sh_l.x, sh_l.y, sh_l.z)
-    let el_r = vec3(-el_l.x, el_l.y, el_l.z)
-    let wr_r = vec3(-wr_l.x, wr_l.y, wr_l.z)
-    let hip_r = vec3(-lm.hip_l.x, lm.hip_l.y, lm.hip_l.z)
-    let knee_r = vec3(-lm.knee_l.x, lm.knee_l.y, lm.knee_l.z)
-    let ankle_r = vec3(-lm.ankle_l.x, lm.ankle_l.y, lm.ankle_l.z)
-    let heel_l = vec3(lm.ankle_l.x, 0.042, lm.ankle_l.z - 0.025)
-    let toe_l = vec3(lm.ankle_l.x + 0.010, 0.026, lm.ankle_l.z + 0.185)
-    let heel_r = vec3(-heel_l.x, heel_l.y, heel_l.z)
-    let toe_r = vec3(-toe_l.x, toe_l.y, toe_l.z)
-    [
-        capsule(placed_pt(hp, 2, vec3(0.0, 1.38, -0.018)), placed_pt(hp, 2, vec3(0.0, 1.18, -0.010)), 0.132),
-        capsule(placed_pt(hp, 1, vec3(0.0, 1.15, -0.004)), placed_pt(hp, 1, vec3(0.0, 0.96, -0.004)), 0.124),
-        capsule(placed_pt(hp, 0, vec3(0.0, 0.93, -0.004)), placed_pt(hp, 0, vec3(0.0, 0.80, -0.010)), 0.138),
-        capsule(placed_pt(hp, 11, lm.hip_l + vec3(-0.006, -0.04, 0.0)), placed_pt(hp, 11, lm.knee_l), 0.112),
-        capsule(placed_pt(hp, 12, hip_r + vec3(0.006, -0.04, 0.0)), placed_pt(hp, 12, knee_r), 0.112),
-        capsule(placed_pt(hp, 13, lm.knee_l), placed_pt(hp, 13, lm.ankle_l), 0.062),
-        capsule(placed_pt(hp, 14, knee_r), placed_pt(hp, 14, ankle_r), 0.062),
-        capsule(placed_pt(hp, 15, heel_l), placed_pt(hp, 15, toe_l), 0.046),
-        capsule(placed_pt(hp, 16, heel_r), placed_pt(hp, 16, toe_r), 0.046),
-        capsule(placed_pt(hp, 5, sh_l), placed_pt(hp, 5, el_l), 0.058),
-        capsule(placed_pt(hp, 6, sh_r), placed_pt(hp, 6, el_r), 0.058),
-        capsule(placed_pt(hp, 7, el_l), placed_pt(hp, 7, wr_l), 0.044),
-        capsule(placed_pt(hp, 8, el_r), placed_pt(hp, 8, wr_r), 0.044),
-    ]
-}
-
-fn skirt_anchors(hp: [Placement; PARTS], side: f32) -> ([vec3; SKIRT_COLS], [vec3; SKIRT_COLS]) {
+fn skirt_anchors<S: std::field::Surface>(
+    hp: [Placement; PARTS],
+    body: S,
+    floor_y: f32,
+    side: f32,
+) -> ([vec3; SKIRT_COLS], [vec3; SKIRT_COLS]) {
+    // 8 waist-seam anchors sweeping from front lapel split (`c=0`) around the iliac hip (`c=3`)
+    // to the rear center vent (`c=7`), automatically seated flush on the exterior of the obi/satchel.
     let p_rest = [
-        vec3(0.082 * side, 0.932, 0.092),
-        vec3(0.134 * side, 0.932, 0.048),
-        vec3(0.144 * side, 0.932, -0.018),
-        vec3(0.096 * side, 0.932, -0.092),
-        vec3(0.008 * side, 0.932, -0.108),
+        vec3(0.095 * side, 0.916, 0.136),
+        vec3(0.148 * side, 0.916, 0.108),
+        vec3(0.186 * side, 0.916, 0.056),
+        vec3(0.194 * side, 0.916, -0.012),
+        vec3(0.178 * side, 0.916, -0.076),
+        vec3(0.152 * side, 0.916, -0.114),
+        vec3(0.116 * side, 0.916, -0.136),
+        vec3(0.078 * side, 0.916, -0.144),
     ]
     let d_rest = [
-        vec3(0.10 * side, -0.99, 0.04),
-        vec3(0.14 * side, -0.99, 0.02),
-        vec3(0.14 * side, -0.99, -0.04),
-        vec3(0.06 * side, -0.99, -0.12),
-        vec3(0.00 * side, -0.99, -0.14),
+        vec3(0.08 * side, -0.99, 0.06),
+        vec3(0.12 * side, -0.99, 0.04),
+        vec3(0.15 * side, -0.99, 0.01),
+        vec3(0.15 * side, -0.99, -0.03),
+        vec3(0.12 * side, -0.99, -0.08),
+        vec3(0.08 * side, -0.99, -0.12),
+        vec3(0.04 * side, -0.99, -0.14),
+        vec3(0.01 * side, -0.99, -0.15),
     ]
     var a = [vec3(0.0); SKIRT_COLS]
     var d = [vec3(0.0); SKIRT_COLS]
     for c in 0..SKIRT_COLS {
-        a[c] = placed_pt(hp, 0, p_rest[c])
+        let raw = placed_pt(hp, 0, p_rest[c])
+        let (seated, _) = project_outside_sdf(raw, body, floor_y, 0.008)
+        a[c] = seated
         d[c] = placed_dir(hp, 0, d_rest[c])
     }
     (a, d)
 }
 
-const SKIRT_LENS: [f32; SKIRT_COLS] = [0.62, 0.70, 0.59, 0.66, 0.72]
+// Straight-grain woven cloth warp length (exact swallowtail silhouette is cut by `TrimPattern2D`!).
+const SKIRT_LENS: [f32; SKIRT_COLS] = [0.68; SKIRT_COLS]
+// Subtle tailored box/knife pleat rest angles along the hip columns (holds crisp drape at rest).
+const SKIRT_PLEATS: [f32; SKIRT_COLS] = [0.0, 0.18, -0.22, 0.24, -0.22, 0.18, -0.14, 0.0]
 
 fn skirt_wool_spec(seed: f32) -> ClothSpec {
-    wool_panel(seg_len: 0.120, clearance: 0.006, seed: seed)
+    pleated_panel(seg_len: 0.072, clearance: 0.011, seed: seed)
 }
 
 struct ScarfSpec: Copy {
@@ -981,22 +967,22 @@ struct ScarfSpec: Copy {
 fn scarf_specs() -> [ScarfSpec; SCARF_COUNT] {
     [
         ScarfSpec {
-            pin: vec3(0.080, 1.422, -0.118),
-            exit_dir: vec3(0.10, -0.97, -0.20),
-            right_dir: normalize(vec3(0.92, 0.08, 0.36)),
-            w_root: 0.028,
-            w_tip: 0.052,
-            twist_rad: 0.34,
-            spec: scarf_cloth(seg_len: 0.145, clearance: 0.006, seed: 8.1),
+            pin: vec3(0.096, 1.418, -0.142),
+            exit_dir: vec3(0.10, -0.97, -0.18),
+            right_dir: normalize(vec3(0.94, 0.06, 0.34)),
+            w_root: 0.022,
+            w_tip: 0.036,
+            twist_rad: 0.28,
+            spec: scarf_cloth(seg_len: 0.056, clearance: 0.007, seed: 8.1),
         },
         ScarfSpec {
-            pin: vec3(-0.080, 1.422, -0.118),
-            exit_dir: vec3(-0.12, -0.96, -0.22),
-            right_dir: normalize(vec3(0.92, -0.08, -0.36)),
-            w_root: 0.030,
-            w_tip: 0.056,
-            twist_rad: -0.38,
-            spec: scarf_cloth(seg_len: 0.158, clearance: 0.006, seed: 11.7),
+            pin: vec3(-0.096, 1.418, -0.142),
+            exit_dir: vec3(-0.12, -0.96, -0.20),
+            right_dir: normalize(vec3(0.94, -0.06, -0.34)),
+            w_root: 0.024,
+            w_tip: 0.038,
+            twist_rad: -0.32,
+            spec: scarf_cloth(seg_len: 0.062, clearance: 0.007, seed: 11.7),
         },
     ]
 }
@@ -1004,60 +990,54 @@ fn scarf_specs() -> [ScarfSpec; SCARF_COUNT] {
 pub struct CasterCloth: Copy {
     pub skirt_l: ClothGrid<SKIRT_ROWS, SKIRT_COLS>,
     pub skirt_r: ClothGrid<SKIRT_ROWS, SKIRT_COLS>,
-    pub waist_origin: vec3,
-    pub waist_right: vec3,
-    pub waist_up: vec3,
     pub scarves: [ClothStrip<SCARF_NODES>; SCARF_COUNT],
 }
 
 pub fn caster_cloth_init(pose: Pose<FREEDOM>, turn: Quat, at: vec3, floor_y: f32 = 0.0) -> CasterCloth {
     let hp = human_placements(pose, turn, at)
-    let caps = caster_body_capsules(hp)
-    let (al, dl) = skirt_anchors(hp, 1.0)
-    let (ar, dr) = skirt_anchors(hp, -1.0)
-    let skirt_l = cloth_grid_init::<SKIRT_ROWS, SKIRT_COLS, COLLIDER_COUNT>(
+    let body = caster_garb_still(pose, turn, at).field()
+    let (al, dl) = skirt_anchors(hp, body, floor_y, 1.0)
+    let (ar, dr) = skirt_anchors(hp, body, floor_y, -1.0)
+    let skirt_l: ClothGrid<SKIRT_ROWS, SKIRT_COLS> = cloth_grid_init_pleated(
         al,
         dl,
         SKIRT_LENS,
-        1.34,
+        1.42,
         skirt_wool_spec(1.5),
-        caps,
-        COLLIDER_COUNT,
+        body,
         floor_y,
+        SKIRT_PLEATS,
     )
-    let skirt_r = cloth_grid_init::<SKIRT_ROWS, SKIRT_COLS, COLLIDER_COUNT>(
+    let skirt_r: ClothGrid<SKIRT_ROWS, SKIRT_COLS> = cloth_grid_init_pleated(
         ar,
         dr,
         SKIRT_LENS,
-        1.34,
+        1.42,
         skirt_wool_spec(4.2),
-        caps,
-        COLLIDER_COUNT,
+        body,
         floor_y,
+        SKIRT_PLEATS,
     )
     let sc = scarf_specs()
-    let s0 = cloth_init::<SCARF_NODES, COLLIDER_COUNT>(
-        placed_pt(hp, 2, sc[0].pin),
+    let (pin0, _) = project_outside_sdf(placed_pt(hp, 2, sc[0].pin), body, floor_y, 0.005)
+    let (pin1, _) = project_outside_sdf(placed_pt(hp, 2, sc[1].pin), body, floor_y, 0.005)
+    let s0: ClothStrip<SCARF_NODES> = cloth_init(
+        pin0,
         placed_dir(hp, 2, sc[0].exit_dir),
         placed_dir(hp, 2, sc[0].right_dir),
         sc[0].spec,
-        caps,
-        COLLIDER_COUNT,
+        body,
         floor_y,
     )
-    let s1 = cloth_init::<SCARF_NODES, COLLIDER_COUNT>(
-        placed_pt(hp, 2, sc[1].pin),
+    let s1: ClothStrip<SCARF_NODES> = cloth_init(
+        pin1,
         placed_dir(hp, 2, sc[1].exit_dir),
         placed_dir(hp, 2, sc[1].right_dir),
         sc[1].spec,
-        caps,
-        COLLIDER_COUNT,
+        body,
         floor_y,
     )
-    let waist_origin = placed_pt(hp, 0, vec3(0.0, 0.932, 0.0))
-    let waist_right = placed_dir(hp, 0, vec3(1.0, 0.0, 0.0))
-    let waist_up = placed_dir(hp, 0, vec3(0.0, 1.0, 0.0))
-    CasterCloth { skirt_l, skirt_r, waist_origin, waist_right, waist_up, scarves: [s0, s1] }
+    CasterCloth { skirt_l, skirt_r, scarves: [s0, s1] }
 }
 
 pub fn caster_cloth_step(
@@ -1069,30 +1049,29 @@ pub fn caster_cloth_step(
     t: f32,
     dt: f32,
     floor_y: f32 = 0.0,
+    substeps: u32 = 3,
 ) {
     let hp = human_placements(pose, turn, at)
-    let caps = caster_body_capsules(hp)
-    let (al, dl) = skirt_anchors(hp, 1.0)
-    let (ar, dr) = skirt_anchors(hp, -1.0)
-    cloth.waist_origin = placed_pt(hp, 0, vec3(0.0, 0.932, 0.0))
-    cloth.waist_right = placed_dir(hp, 0, vec3(1.0, 0.0, 0.0))
-    cloth.waist_up = placed_dir(hp, 0, vec3(0.0, 1.0, 0.0))
-    cloth_grid_step(mut cloth.skirt_l, skirt_wool_spec(1.5), al, dl, wind, t, dt, caps, COLLIDER_COUNT, floor_y)
-    cloth_grid_step(mut cloth.skirt_r, skirt_wool_spec(4.2), ar, dr, wind, t, dt, caps, COLLIDER_COUNT, floor_y)
+    let body = caster_garb_still(pose, turn, at).field()
+    let (al, dl) = skirt_anchors(hp, body, floor_y, 1.0)
+    let (ar, dr) = skirt_anchors(hp, body, floor_y, -1.0)
+    cloth_grid_step(mut cloth.skirt_l, skirt_wool_spec(1.5), al, dl, wind, t, dt, body, floor_y, substeps: substeps)
+    cloth_grid_step(mut cloth.skirt_r, skirt_wool_spec(4.2), ar, dr, wind, t, dt, body, floor_y, substeps: substeps)
     let sc = scarf_specs()
     for i in 0..SCARF_COUNT {
+        let (pin_i, _) = project_outside_sdf(placed_pt(hp, 2, sc[i].pin), body, floor_y, 0.005)
         cloth_step(
             mut cloth.scarves[i],
             sc[i].spec,
-            placed_pt(hp, 2, sc[i].pin),
+            pin_i,
             placed_dir(hp, 2, sc[i].exit_dir),
             placed_dir(hp, 2, sc[i].right_dir),
             wind,
             t,
             dt,
-            caps,
-            COLLIDER_COUNT,
+            body,
             floor_y,
+            substeps: substeps,
         )
     }
 }
@@ -1103,86 +1082,91 @@ pub fn caster_cloth_settled(
     at: vec3,
     wind: vec3 = vec3(0.0),
     t: f32 = 0.0,
-    steps: u32 = 54,
+    steps: u32 = 28,
     floor_y: f32 = 0.0,
 ) -> CasterCloth {
     var cloth = caster_cloth_init(pose, turn, at, floor_y: floor_y)
-    let dt = 1.0 / 110.0
+    let dt = 1.0 / 60.0
     let t0 = t - f32(steps) * dt
     for s in 0..steps {
-        caster_cloth_step(mut cloth, pose, turn, at, wind, t0 + f32(s + 1) * dt, dt, floor_y: floor_y)
+        caster_cloth_step(mut cloth, pose, turn, at, wind, t0 + f32(s + 1) * dt, dt, floor_y: floor_y, substeps: 3)
     }
     cloth
 }
 
-pub fn caster_garb_cloth(cloth: CasterCloth) -> CasterDrape {
-    let skirts: [GarbSkirt; SKIRT_COUNT] = [
-        dressed(
-            cloth_skirt(
-                cloth.skirt_l,
-                cloth.waist_origin,
-                cloth.waist_right,
-                cloth.waist_up,
-                1.0,
-                half_thick: 0.0024,
-                bevel_r: 0.0014,
-                pipe_amp: 0.009,
-                pipe_freq: 15.707963,
-                pipe_phase: 0.2,
-                fold_contrast: 0.60,
-            ),
-            lined_coat_wool(60.0),
-        ).of(COTTON),
-        dressed(
-            cloth_skirt(
-                cloth.skirt_r,
-                cloth.waist_origin,
-                cloth.waist_right,
-                cloth.waist_up,
-                -1.0,
-                half_thick: 0.0024,
-                bevel_r: 0.0014,
-                pipe_amp: 0.009,
-                pipe_freq: 15.707963,
-                pipe_phase: 0.2,
-                fold_contrast: 0.60,
-            ),
-            lined_coat_wool(64.0),
-        ).of(COTTON),
-    ]
+/// Builds the 4 C¹ quadratic B-spline `DrapedPatch<PATCH_CAP>` flowing panels (left/right
+/// swallowtail coat tails + twin pointed crimson silk scarves) for GPU `SheetProxy` baking.
+pub fn caster_cloth_patches(cloth: CasterCloth) -> [DrapedPatch<PATCH_CAP>; CLOTH_PATCH_COUNT] {
     let sc = scarf_specs()
-    let scarves: [GarbRibbon; SCARF_COUNT] = [
-        dressed(
-            cloth_ribbon::<SCARF_NODES, SCARF_SEGS>(
-                cloth.scarves[0],
-                w_root: sc[0].w_root,
-                w_tip: sc[0].w_tip,
-                half_thick: 0.0030,
-                pleat_amp: 0.0026,
-                pleat_cycles: 1.4,
-                join_k: 0.0014,
-                pointed: true,
-                twist_rad: sc[0].twist_rad,
-            ),
-            oxblood_silk(70.0),
-        ).of(COTTON),
-        dressed(
-            cloth_ribbon::<SCARF_NODES, SCARF_SEGS>(
-                cloth.scarves[1],
-                w_root: sc[1].w_root,
-                w_tip: sc[1].w_tip,
-                half_thick: 0.0030,
-                pleat_amp: 0.0026,
-                pleat_cycles: 1.4,
-                join_k: 0.0014,
-                pointed: true,
-                twist_rad: sc[1].twist_rad,
-            ),
-            oxblood_silk(71.0),
-        ).of(COTTON),
+    let tail_pat = trim_swallowtail(front_v: 0.08, front_u: 0.20, notch_u: 0.72, notch_depth: 0.14)
+    let scarf_pat = trim_pointed_scarf(taper_start: 0.64, tip_frac: 0.06)
+    [
+        draped_patch::<SKIRT_ROWS, SKIRT_COLS, PATCH_CAP>(
+            cloth.skirt_l,
+            pattern: tail_pat,
+            half_thick: 0.0032,
+            bevel_r: 0.0020,
+            flip_normal: true,
+            buckle_max: 0.0060,
+            buckle_cycles: 3.5,
+            buckle_phase: 0.2,
+        ),
+        draped_patch::<SKIRT_ROWS, SKIRT_COLS, PATCH_CAP>(
+            cloth.skirt_r,
+            pattern: tail_pat,
+            half_thick: 0.0032,
+            bevel_r: 0.0020,
+            flip_normal: false,
+            buckle_max: 0.0060,
+            buckle_cycles: 3.5,
+            buckle_phase: 0.2,
+        ),
+        draped_ribbon_patch::<SCARF_NODES, PATCH_CAP>(
+            cloth.scarves[0],
+            w_root: sc[0].w_root,
+            w_tip: sc[0].w_tip,
+            pattern: scarf_pat,
+            half_thick: 0.0024,
+            bevel_r: 0.0018,
+            camber: 0.0030,
+            twist_rad: sc[0].twist_rad,
+        ),
+        draped_ribbon_patch::<SCARF_NODES, PATCH_CAP>(
+            cloth.scarves[1],
+            w_root: sc[1].w_root,
+            w_tip: sc[1].w_tip,
+            pattern: scarf_pat,
+            half_thick: 0.0024,
+            bevel_r: 0.0018,
+            camber: 0.0030,
+            twist_rad: sc[1].twist_rad,
+        ),
     ]
-    joined(skirts, [Placement::identity(); SKIRT_COUNT], 0.0)
-        .and(joined(scarves, [Placement::identity(); SCARF_COUNT], 0.0))
+}
+
+/// Matching two-sided woven materials for `caster_cloth_patches` (charcoal wool outer + oxblood
+/// crimson silk lining on coat tails; luminous crimson silk on trailing scarves).
+pub fn caster_cloth_materials() -> [LinedFabric; CLOTH_PATCH_COUNT] {
+    [
+        lined_coat_wool(60.0),
+        lined_coat_wool(64.0),
+        lined_fabric(oxblood_silk(70.0), oxblood_silk(70.0)),
+        lined_fabric(oxblood_silk(71.0), oxblood_silk(71.0)),
+    ]
+}
+
+/// Direct slow-reference `World` for the 4 flowing `DrapedPatch` panels (used by `garb_judge`
+/// and GPU `SheetProxy` parity tests).
+pub fn caster_garb_cloth(cloth: CasterCloth) -> CasterDrape {
+    let patches = caster_cloth_patches(cloth)
+    let mats = caster_cloth_materials()
+    let parts: [GarbPanel; CLOTH_PATCH_COUNT] = [
+        dressed(patches[0], mats[0]).of(COTTON),
+        dressed(patches[1], mats[1]).of(COTTON),
+        dressed(patches[2], mats[2]).of(COTTON),
+        dressed(patches[3], mats[3]).of(COTTON),
+    ]
+    joined(parts, [Placement::identity(); CLOTH_PATCH_COUNT], 0.0)
 }
 
 /// Complete clothed caster `World`.
@@ -1233,19 +1217,22 @@ fn caster_leg_segments_are_sound() {
 @test
 fn caster_cloth_never_clips_body_across_poses() {
     let poses = [turnaround_pose(), stride_pose(), squat_pose()]
-    let winds = [vec3(0.14, 0.0, -0.34), vec3(0.20, 0.0, -4.4), vec3(0.0, 0.0, -1.2)]
+    let winds = [vec3(0.0), vec3(0.20, 0.0, -4.4), vec3(0.0, 0.0, -1.2)]
     for k in 0..3 {
         let p = poses[k]
         let cloth = caster_cloth_settled(p, Quat::identity(), vec3(0.0), wind: winds[k], t: 1.2)
-        let hp = human_placements(p, Quat::identity(), vec3(0.0))
-        let caps = caster_body_capsules(hp)
-        let pen_l = cloth_grid_max_penetration(cloth.skirt_l, caps, COLLIDER_COUNT, 0.0)
-        let pen_r = cloth_grid_max_penetration(cloth.skirt_r, caps, COLLIDER_COUNT, 0.0)
-        assert(pen_l <= 0.002, f"pose {k} left coat skirt clipped body: pen={pen_l} m")
-        assert(pen_r <= 0.002, f"pose {k} right coat skirt clipped body: pen={pen_r} m")
+        let body = caster_garb_still(p, Quat::identity(), vec3(0.0)).field()
+        let pen_l = cloth_grid_max_penetration(cloth.skirt_l, body, 0.0)
+        let pen_r = cloth_grid_max_penetration(cloth.skirt_r, body, 0.0)
+        let st_l = cloth_grid_max_stretch_pct(cloth.skirt_l)
+        let st_r = cloth_grid_max_stretch_pct(cloth.skirt_r)
+        assert(pen_l <= 0.0005, f"pose {k} left coat tail penetrated body SDF: pen={pen_l} m")
+        assert(pen_r <= 0.0005, f"pose {k} right coat tail penetrated body SDF: pen={pen_r} m")
+        assert(st_l < 2.0, f"pose {k} left coat tail exceeded 2% stretch: {st_l}%")
+        assert(st_r < 2.0, f"pose {k} right coat tail exceeded 2% stretch: {st_r}%")
         for i in 0..SCARF_COUNT {
-            let pen_s = cloth_max_penetration(cloth.scarves[i], caps, COLLIDER_COUNT, 0.0)
-            assert(pen_s <= 0.002, f"pose {k} scarf {i} clipped body: pen={pen_s} m")
+            let pen_s = cloth_max_penetration(cloth.scarves[i], body, 0.0)
+            assert(pen_s <= 0.0005, f"pose {k} scarf {i} penetrated body SDF: pen={pen_s} m")
         }
     }
 }

@@ -1,73 +1,101 @@
-// Real-time damped position-Verlet cloth strip simulation (Verlet 1967, Jakobsen 2001,
-// Müller et al. 2007): simulates inextensible flowing fabric panels and scarves with gravity,
-// aerodynamic normal-pressure & skin-friction drag in relative airflow, 1-hop structural and
-// 2-hop bending stiffness, smooth parallel-transported ribbon width frames, and exact
-// point + segment-midpoint collision projection against posed body capsules and the ground.
+// Real-time substepped Extended Position Based Dynamics (XPBD) woven cloth simulation
+// (Müller, Macklin, Chentanez, Jeschke & Kim, SCA 2020): simulates inextensible warp/weft woven
+// strips and 2D sheets with compliant diagonal bias shear, configurable rest-angle dihedral
+// bending (for ironed knife pleats, structured lapels, and stiffened collars), aerodynamic
+// normal-pressure & tangential slipstream drag, Coulomb contact friction, and direct node +
+// edge-midpoint collision against any posed `Surface` SDF (real body + fitted inner garment
+// layers) and ground plane — zero manual body capsules.
 
+use shapes::sculpt::{Sculpt, sculpt}
+use std::field::Surface
 use std::math::TAU
 
-/// A collision capsule representing a body segment (`a` to `b`, radius `r` in metres).
-pub struct BodyCapsule: Copy {
-    pub a: vec3,
-    pub b: vec3,
-    pub r: f32,
-}
-
-/// Constructs a collision capsule from endpoints `a`, `b` and radius `r` (m).
-pub fn capsule(a: vec3, b: vec3, r: f32) -> BodyCapsule {
-    BodyCapsule { a, b, r }
-}
-
-/// Physical fabric parameters for one simulated cloth strip / panel.
+/// Physical XPBD fabric parameters for one simulated cloth strip or 2D sheet.
 pub struct ClothSpec: Copy {
-    /// Rest distance between consecutive nodes (m).
+    /// Rest distance between consecutive nodes for 1D strips (m; unused by `ClothGrid`).
     pub seg_len: f32,
-    /// Per-step velocity damping factor in (0, 1] (closer to 1 = livelier, lower = heavier wool).
+    /// Per-step velocity damping factor in (0, 1] (at 60 Hz reference rate, rescaled per substep).
     pub damping: f32,
     /// Aerodynamic normal-pressure drag coefficient (m⁻¹; scales quadratic face-on wind force).
     pub drag_normal: f32,
     /// Aerodynamic tangential skin-friction coefficient (s⁻¹; aligns fabric with slipstream).
     pub drag_tangent: f32,
-    /// Bending stiffness in [0, 1]: controls 2-hop curvature resistance and collar/waist set.
-    pub bend: f32,
-    /// Root tangent stiffness in [0, 1]: how strongly node 1 follows the anchor's exit direction.
+    /// XPBD warp-thread compliance (m/N; `0.0` = strictly inextensible warp).
+    pub warp_compliance: f32,
+    /// XPBD weft-thread compliance (m/N; very low for woven cross-grain stability).
+    pub weft_compliance: f32,
+    /// XPBD diagonal bias-shear compliance (m/N; `>> warp_compliance` so cloth drapes in real bias folds).
+    pub shear_compliance: f32,
+    /// XPBD dihedral bending compliance (rad²/(N·m); lower = heavier tailored wool, higher = fluid silk).
+    pub bend_compliance: f32,
+    /// Root tangent stiffness in [0, 1]: how strongly row 1 follows the pinned seam exit direction.
     pub root_stiff: f32,
-    /// Minimum surface clearance from body capsules and ground (m, half-thickness + air gap).
+    /// Minimum surface clearance from body SDF and ground (m, half-thickness + air gap).
     pub clearance: f32,
+    /// Coulomb contact friction coefficient in [0, 1] when resting against the body SDF.
+    pub friction: f32,
     /// Vortex-shedding trailing-edge flutter amplitude (m/s² per (m/s)² of slipstream).
     pub flutter: f32,
     /// Deterministic phase seed for independent panel turbulence.
     pub seed: f32,
 }
 
-/// Heavy tailored wool coat panel parameters: physically weighted gravity drape that settles
-/// naturally onto the hips and legs, bending cleanly over moving thighs without rigid ballooning.
-pub fn wool_panel(seg_len: f32, clearance: f32 = 0.008, seed: f32 = 0.0) -> ClothSpec {
+/// Heavy tailored woven wool panel parameters: strictly inextensible warp/weft (`< 1%` stretch),
+/// compliant diagonal bias shear, authoritative bending drape, and grounded contact friction.
+pub fn wool_panel(seg_len: f32 = 0.08, clearance: f32 = 0.008, seed: f32 = 0.0) -> ClothSpec {
     ClothSpec {
         seg_len,
-        damping: 0.946,
-        drag_normal: 0.30,
+        damping: 0.945,
+        drag_normal: 0.32,
         drag_tangent: 0.85,
-        bend: 0.24,
-        root_stiff: 0.16,
+        warp_compliance: 0.0,
+        weft_compliance: 0.0,
+        shear_compliance: 4.5e-4,
+        bend_compliance: 7.0e-3,
+        root_stiff: 0.14,
         clearance,
-        flutter: 0.032,
+        friction: 0.38,
+        flutter: 0.045,
         seed,
     }
 }
 
-/// Weighted woven silk scarf parameters: drapes physically down over the upper back under gravity
-/// and ripples in alive traveling S-waves through the sprint slipstream.
-pub fn scarf_cloth(seg_len: f32, clearance: f32 = 0.006, seed: f32 = 0.0) -> ClothSpec {
+/// Crisp knife-pleated wool/linen panel parameters: higher dihedral bending authority to hold
+/// ironed rest-angle creases at rest while opening smoothly across dynamic strides.
+pub fn pleated_panel(seg_len: f32 = 0.08, clearance: f32 = 0.008, seed: f32 = 0.0) -> ClothSpec {
     ClothSpec {
         seg_len,
-        damping: 0.958,
-        drag_normal: 0.40,
-        drag_tangent: 1.00,
-        bend: 0.08,
-        root_stiff: 0.10,
+        damping: 0.948,
+        drag_normal: 0.30,
+        drag_tangent: 0.85,
+        warp_compliance: 0.0,
+        weft_compliance: 0.0,
+        shear_compliance: 3.5e-4,
+        bend_compliance: 2.2e-3,
+        root_stiff: 0.18,
         clearance,
-        flutter: 0.26,
+        friction: 0.35,
+        flutter: 0.040,
+        seed,
+    }
+}
+
+/// Weighted woven silk scarf / mantle parameters: fluid low-bending drape that hangs cleanly at
+/// rest and propagates supple traveling S-waves through the sprint slipstream.
+pub fn scarf_cloth(seg_len: f32 = 0.05, clearance: f32 = 0.006, seed: f32 = 0.0) -> ClothSpec {
+    ClothSpec {
+        seg_len,
+        damping: 0.962,
+        drag_normal: 0.44,
+        drag_tangent: 1.05,
+        warp_compliance: 0.0,
+        weft_compliance: 5.0e-6,
+        shear_compliance: 9.0e-4,
+        bend_compliance: 4.5e-2,
+        root_stiff: 0.08,
+        clearance,
+        friction: 0.24,
+        flutter: 0.28,
         seed,
     }
 }
@@ -80,66 +108,138 @@ pub struct ClothStrip<const N: u32>: Copy {
     pub right: [vec3; N],
 }
 
-/// Closest point on segment `a..b` to `q`.
-fn closest_on_segment(q: vec3, a: vec3, b: vec3) -> vec3 {
-    let ab = b - a
-    let d2 = dot(ab, ab)
-    if d2 < 1.0e-10 {
-        return a
-    }
-    let t = clamp(dot(q - a, ab) / d2, 0.0, 1.0)
-    a + ab * t
+/// Central-difference unit normal of `surface` at `q`.
+fn sdf_normal<S: Surface>(surface: S, q: vec3) -> vec3 {
+    let e: f32 = 0.0014
+    let gx = surface.distance(q + vec3(e, 0.0, 0.0)) - surface.distance(q - vec3(e, 0.0, 0.0))
+    let gy = surface.distance(q + vec3(0.0, e, 0.0)) - surface.distance(q - vec3(0.0, e, 0.0))
+    let gz = surface.distance(q + vec3(0.0, 0.0, e)) - surface.distance(q - vec3(0.0, 0.0, e))
+    let g = vec3(gx, gy, gz)
+    let l2 = dot(g, g)
+    if l2 > 1.0e-12 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 0.0, -1.0) }
 }
 
-/// Signed distance from `q` to capsule `c` (negative inside).
-pub fn capsule_distance(q: vec3, c: BodyCapsule) -> f32 {
-    length(q - closest_on_segment(q, c.a, c.b)) - c.r
-}
-
-/// Projects point `q` strictly outside capsule `c` with extra `clearance` (m).
-fn push_outside_capsule(q: vec3, c: BodyCapsule, clearance: f32) -> vec3 {
-    let hit = closest_on_segment(q, c.a, c.b)
-    let diff = q - hit
-    let min_r = c.r + clearance
-    let d2 = dot(diff, diff)
-    if d2 >= min_r * min_r {
-        return q
-    }
-    let d = sqrt(max(d2, 1.0e-12))
-    let n = if d > 1.0e-5 { diff / d } else { vec3(0.0, 0.0, -1.0) }
-    hit + n * min_r
-}
-
-/// Projects point `q` outside all `M` body capsules and above `floor_y + clearance`.
-pub fn project_outside_body<const M: u32>(
+/// Projects point `q` strictly outside the posed `Surface` SDF `body` with `clearance` (m) and
+/// above `floor_y + clearance`. Returns `(projected_point, had_contact)`.
+pub fn project_outside_sdf<S: Surface>(
     q: vec3,
-    caps: [BodyCapsule; M],
-    cap_count: u32,
+    body: S,
     floor_y: f32,
     clearance: f32,
-) -> vec3 {
+) -> (vec3, bool) {
     var out = q
-    for j in 0..M {
-        if j >= cap_count {
-            break
+    var hit = false
+    let d0 = body.distance(out)
+    if d0 < clearance {
+        hit = true
+        let n0 = sdf_normal(body, out)
+        out = out + n0 * (clearance - d0 + 0.0004)
+        // One refinement pass if the node started deep inside a fast-moving limb.
+        if d0 < 0.0 {
+            let d1 = body.distance(out)
+            if d1 < clearance {
+                let n1 = sdf_normal(body, out)
+                out = out + n1 * (clearance - d1 + 0.0004)
+            }
         }
-        out = push_outside_capsule(out, caps[j], clearance)
     }
     if out.y < floor_y + clearance {
         out.y = floor_y + clearance
+        hit = true
     }
-    out
+    (out, hit)
 }
 
-/// Initializes a cloth strip hanging smoothly from `anchor` along unit direction `dir` with
-/// transverse width axis `root_right`, immediately projected clear of the body.
-pub fn cloth_init<const N: u32, const M: u32>(
+/// Applies one XPBD distance constraint between `a` and `b` with inverse masses `wa`, `wb`,
+/// rest length `rest`, and scaled compliance `alpha_tilde = compliance / dt²`.
+fn xpbd_distance(
+    a: vec3,
+    b: vec3,
+    wa: f32,
+    wb: f32,
+    rest: f32,
+    alpha_tilde: f32,
+) -> (vec3, vec3) {
+    let diff = b - a
+    let d = length(diff)
+    let w_sum = wa + wb + alpha_tilde
+    if d < 1.0e-6 || w_sum < 1.0e-12 {
+        return (a, b)
+    }
+    let c = d - rest
+    let dl = -c / w_sum
+    let corr = diff * (dl / d)
+    (a - corr * wa, b + corr * wb)
+}
+
+/// Applies one XPBD dihedral bending constraint across shared edge `(p0, p1)` and wing vertices
+/// `(p2, p3)` with target signed dihedral angle `rest_angle` (rad) and `alpha_tilde = compliance / dt²`.
+/// Returns updated `(p0, p1, p2, p3)`.
+fn xpbd_dihedral(
+    p0: vec3,
+    p1: vec3,
+    p2: vec3,
+    p3: vec3,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    w3: f32,
+    rest_angle: f32,
+    alpha_tilde: f32,
+) -> (vec3, vec3, vec3, vec3) {
+    let e = p1 - p0
+    let el = length(e)
+    if el < 1.0e-5 {
+        return (p0, p1, p2, p3)
+    }
+    let e_hat = e / el
+    let c1 = cross(p2 - p0, e)
+    let c2 = cross(e, p3 - p0)
+    let l1 = length(c1)
+    let l2 = length(c2)
+    if l1 < 1.0e-6 || l2 < 1.0e-6 {
+        return (p0, p1, p2, p3)
+    }
+    let n1 = c1 / l1
+    let n2 = c2 / l2
+    let cos_t = clamp(dot(n1, n2), -1.0, 1.0)
+    let sin_t = dot(cross(n1, n2), e_hat)
+    let theta = atan2(sin_t, cos_t)
+    let err = theta - rest_angle
+    if abs(err) < 1.0e-4 {
+        return (p0, p1, p2, p3)
+    }
+    // Analytic dihedral gradients (Bridson / Müller et al. 2007, 2020).
+    let inv_l1 = 1.0 / l1
+    let inv_l2 = 1.0 / l2
+    let g2 = n1 * (el * inv_l1)
+    let g3 = n2 * (el * inv_l2)
+    let f0 = dot(p2 - p0, e_hat) / el
+    let f1 = dot(p3 - p0, e_hat) / el
+    let g0 = g2 * (f0 - 1.0) + g3 * (f1 - 1.0)
+    let g1 = -g2 * f0 - g3 * f1
+    let denom =
+        w0 * dot(g0, g0) +
+        w1 * dot(g1, g1) +
+        w2 * dot(g2, g2) +
+        w3 * dot(g3, g3) +
+        alpha_tilde
+    if denom < 1.0e-10 {
+        return (p0, p1, p2, p3)
+    }
+    // Clamp per-iteration angular correction so steep initial creases settle smoothly.
+    let dl = clamp(-err, -0.35, 0.35) / denom
+    (p0 + g0 * (dl * w0), p1 + g1 * (dl * w1), p2 + g2 * (dl * w2), p3 + g3 * (dl * w3))
+}
+
+/// Initializes a 1D cloth strip hanging smoothly from `anchor` along unit direction `dir` with
+/// transverse width axis `root_right`, immediately projected clear of the posed `body` SDF.
+pub fn cloth_init<const N: u32, S: Surface>(
     anchor: vec3,
     dir: vec3,
     root_right: vec3,
     spec: ClothSpec,
-    caps: [BodyCapsule; M],
-    cap_count: u32,
+    body: S,
     floor_y: f32,
 ) -> ClothStrip<N> {
     let d = normalize(dir)
@@ -147,27 +247,26 @@ pub fn cloth_init<const N: u32, const M: u32>(
     var r = [normalize(root_right); N]
     for i in 1..N {
         let raw = anchor + d * (spec.seg_len * f32(i))
-        p[i] = project_outside_body(raw, caps, cap_count, floor_y, spec.clearance)
+        let (proj, _) = project_outside_sdf(raw, body, floor_y, spec.clearance)
+        p[i] = proj
     }
     cloth_transport_frames(p, mut r, root_right)
     ClothStrip { p, prev: p, right: r }
 }
 
 /// Parallel-transports the transverse width axis `right` smoothly from the pinned root down the
-/// strip so the rendered cloth ribbon never twists or kinks.
+/// strip so the reconstructed B-spline ribbon never twists or kinks.
 fn cloth_transport_frames<const N: u32>(
     p: [vec3; N],
     right: mut [vec3; N],
     root_right: vec3,
 ) {
-    let _ = p
     var cur = normalize(root_right)
     right[0] = cur
     for i in 1..N {
         let seg = p[i] - p[i - 1]
         let len = length(seg)
         let t = if len > 1.0e-5 { seg / len } else { vec3(0.0, -1.0, 0.0) }
-        // Project previous width axis orthogonal to the current strip tangent.
         let proj = cur - t * dot(cur, t)
         let pl = length(proj)
         cur = if pl > 1.0e-4 {
@@ -184,25 +283,23 @@ fn cloth_transport_frames<const N: u32>(
 fn cloth_gust(pos: vec3, t: f32, base_wind: vec3, flutter: f32, seed: f32, frac: f32) -> vec3 {
     let speed2 = dot(base_wind, base_wind)
     let speed = sqrt(speed2)
-    // Gentle ambient breeze even when standing still so fabric feels alive, plus slipstream
-    // vortex-shedding waves growing toward the trailing hem (`frac^1.4`).
     let w1 = sin(t * 7.3 - frac * 5.2 + seed * 2.1 + pos.x * 4.5)
     let w2 = cos(t * 11.7 - frac * 8.1 + seed * 3.7 - pos.z * 3.8)
     let w3 = sin(t * 4.1 - frac * 3.1 + seed * 5.3 + pos.y * 3.2)
     let hem = frac * sqrt(max(frac, 0.0))
-    let amp = flutter * (0.35 + speed2) * hem
+    // Keep still air genuinely calm (zero artificial billowing when speed == 0) while exciting
+    // traveling Kármán vortex waves once the caster moves or wind blows.
+    let amp = flutter * (0.04 * speed + speed2) * hem
     vec3(
         amp * (0.65 * w1 + 0.35 * w2),
-        amp * (0.32 * w3 + 0.18 * w2) + 0.08 * speed * hem * abs(w1),
+        amp * (0.30 * w3 + 0.16 * w2) + 0.07 * speed * hem * abs(w1),
         amp * 0.28 * w3,
     )
 }
 
-/// Advances a cloth strip by one substep `dt` (s):
-/// 1. Damped position-Verlet integration with gravity and aerodynamic normal/tangential drag.
-/// 2. Iterative constraint projection: root pin, collar/waist tangent set, inextensible 1-hop
-///    length, 2-hop bending stiffness, and exact node + midpoint body-capsule & floor clearance.
-pub fn cloth_step<const N: u32, const M: u32>(
+/// Advances a 1D cloth strip by `dt` (s) using `substeps` deterministic XPBD substeps colliding
+/// directly against posed `body: Surface` and `floor_y`.
+pub fn cloth_step<const N: u32, S: Surface>(
     strip: mut ClothStrip<N>,
     spec: ClothSpec,
     anchor: vec3,
@@ -211,225 +308,225 @@ pub fn cloth_step<const N: u32, const M: u32>(
     base_wind: vec3,
     t: f32,
     dt: f32,
-    caps: [BodyCapsule; M],
-    cap_count: u32,
+    body: S,
     floor_y: f32,
+    substeps: u32 = 4,
 ) {
-    let inv_dt = 1.0 / max(dt, 1.0e-5)
-    let dt2 = dt * dt
+    let n_sub = max(substeps, 1)
+    let h = dt / f32(n_sub)
+    let inv_h = 1.0 / max(h, 1.0e-5)
+    let h2 = h * h
+    let damp_sub = pow(clamp(spec.damping, 0.1, 0.999), h * 60.0)
     let gravity = vec3(0.0, -9.81, 0.0)
     let exit_dir = normalize(anchor_dir)
-
-    // Pin root node cleanly to the rig anchor (preserving real anchor velocity in `prev`).
-    let prev_root = strip.p[0]
-    strip.p[0] = anchor
-    strip.prev[0] = prev_root
-
-    // 1. Damped Verlet + aerodynamic lift/drag on all free nodes.
     let inv_n = 1.0 / f32(max(N - 1, 1))
-    for i in 1..N {
-        let cur = strip.p[i]
-        let vel = (cur - strip.prev[i]) * inv_dt
-        // Clamp extreme transient velocities (e.g., instant pose teleports).
-        let v_len = length(vel)
-        let vel_clamped = if v_len > 14.0 { vel * (14.0 / v_len) } else { vel }
-
-        // Local surface normal from strip tangent x width axis.
-        let seg = cur - strip.p[i - 1]
-        let sl = length(seg)
-        let tang = if sl > 1.0e-5 { seg / sl } else { vec3(0.0, -1.0, 0.0) }
-        let n_raw = cross(tang, strip.right[i])
-        let nl = length(n_raw)
-        let normal = if nl > 1.0e-5 { n_raw / nl } else { vec3(0.0, 0.0, -1.0) }
-
-        let frac = f32(i) * inv_n
-        let wind = base_wind + cloth_gust(cur, t, base_wind, spec.flutter, spec.seed, frac)
-        let v_rel = wind - vel_clamped
-        let vn = dot(v_rel, normal)
-        let v_tan = v_rel - normal * vn
-        // Normal bluff-body pressure + tangential skin friction.
-        let a_aero = normal * (spec.drag_normal * vn * abs(vn)) + v_tan * spec.drag_tangent
-        // Cap aero acceleration for unconditional numerical stability.
-        let a_tot = gravity + a_aero
-        let a_mag = length(a_tot)
-        let a_safe = if a_mag > 120.0 { a_tot * (120.0 / a_mag) } else { a_tot }
-
-        strip.prev[i] = cur
-        strip.p[i] = cur + vel_clamped * (spec.damping * dt) + a_safe * dt2
-    }
-
-    // 2. Iterative XPBD / Jakobsen constraint relaxation (6 passes = inextensible woven cloth).
+    let alpha_warp = spec.warp_compliance / max(h2, 1.0e-10)
+    let alpha_bend = spec.bend_compliance / max(h2, 1.0e-10)
     let rest1 = spec.seg_len
     let rest2 = spec.seg_len * 2.0
-    let min_bend_2 = rest2 * mix(0.76, 0.95, spec.bend)
-    for iter in 0..6 {
-        // Hard pin at root.
-        strip.p[0] = anchor
+    let start_anchor = strip.p[0]
 
-        // Soft tailored exit direction at node 1 (e.g. coat leaving belt or scarf leaving collar).
-        if N > 1 && spec.root_stiff > 0.0 {
-            let target1 = anchor + exit_dir * rest1
-            let w = spec.root_stiff * (if iter == 0 { 0.45 } else { 0.18 })
-            strip.p[1] = mix(strip.p[1], target1, w)
+    for sub in 0..n_sub {
+        let sub_frac = f32(sub + 1) / f32(n_sub)
+        let sub_t = t + h * f32(sub)
+        let cur_anchor = mix(start_anchor, anchor, sub_frac)
+        let prev_root = strip.p[0]
+        strip.p[0] = cur_anchor
+        strip.prev[0] = prev_root
+
+        // 1. Predict free node positions with gravity and aerodynamic bluff-body + tangential drag.
+        for i in 1..N {
+            let cur = strip.p[i]
+            let vel = (cur - strip.prev[i]) * inv_h
+            let v_len = length(vel)
+            let v_safe = if v_len > 14.0 { vel * (14.0 / v_len) } else { vel }
+
+            let seg = cur - strip.p[i - 1]
+            let sl = length(seg)
+            let tang = if sl > 1.0e-5 { seg / sl } else { vec3(0.0, -1.0, 0.0) }
+            let n_raw = cross(tang, strip.right[i])
+            let nl = length(n_raw)
+            let normal = if nl > 1.0e-5 { n_raw / nl } else { vec3(0.0, 0.0, -1.0) }
+
+            let frac = f32(i) * inv_n
+            let wind = base_wind + cloth_gust(cur, sub_t, base_wind, spec.flutter, spec.seed, frac)
+            let v_rel = wind - v_safe
+            let vn = dot(v_rel, normal)
+            let v_tan = v_rel - normal * vn
+            let a_aero = normal * (spec.drag_normal * vn * abs(vn)) + v_tan * spec.drag_tangent
+            let a_tot = gravity + a_aero
+            let a_mag = length(a_tot)
+            let a_safe = if a_mag > 120.0 { a_tot * (120.0 / a_mag) } else { a_tot }
+
+            strip.prev[i] = cur
+            strip.p[i] = cur + v_safe * (damp_sub * h) + a_safe * h2
         }
 
-        // 1-hop structural distance constraints (inextensible fabric).
-        for i in 0..(N - 1) {
-            let a = strip.p[i]
-            let b = strip.p[i + 1]
-            let diff = b - a
-            let d = length(diff)
-            if d > 1.0e-6 {
-                let corr = diff * ((d - rest1) / d)
-                if i == 0 {
-                    strip.p[i + 1] = b - corr
-                } else {
-                    strip.p[i] = a + corr * 0.48
-                    strip.p[i + 1] = b - corr * 0.52
+        // 2. XPBD constraint projection (2 Gauss-Seidel passes per substep -> < 1% stretch).
+        for iter in 0..2 {
+            strip.p[0] = cur_anchor
+            if N > 1 && spec.root_stiff > 0.0 {
+                let target1 = cur_anchor + exit_dir * rest1
+                let w = spec.root_stiff * (if iter == 0 { 0.35 } else { 0.12 })
+                strip.p[1] = mix(strip.p[1], target1, w)
+            }
+
+            // Inextensible 1-hop warp constraints.
+            for i in 0..(N - 1) {
+                let wa = if i == 0 { 0.0 } else { 1.0 }
+                let (na, nb) = xpbd_distance(strip.p[i], strip.p[i + 1], wa, 1.0, rest1, alpha_warp)
+                strip.p[i] = na
+                strip.p[i + 1] = nb
+            }
+
+            // Compliant 2-hop bending resistance along the ribbon spine.
+            if N >= 3 {
+                let bend_alpha = alpha_bend * 0.25
+                for i in 0..(N - 2) {
+                    let a = strip.p[i]
+                    let b = strip.p[i + 2]
+                    let d = length(b - a)
+                    if d < rest2 * 0.96 {
+                        let wa = if i == 0 { 0.0 } else { 1.0 }
+                        let (na, nb) = xpbd_distance(a, b, wa, 1.0, rest2 * 0.96, bend_alpha)
+                        strip.p[i] = na
+                        strip.p[i + 2] = nb
+                    }
                 }
             }
-        }
 
-        // 2-hop bending resistance (prevents cloth from kinking sharply).
-        if spec.bend > 0.01 && N >= 3 {
-            let bend_w = 0.24 * spec.bend
-            for i in 0..(N - 2) {
-                let a = strip.p[i]
-                let b = strip.p[i + 2]
-                let diff = b - a
-                let d = length(diff)
-                if d > 1.0e-6 && d < min_bend_2 {
-                    let corr = diff * ((min_bend_2 - d) / d) * bend_w
+            // Direct body-SDF + ground collision on every free node with Coulomb friction.
+            for i in 1..N {
+                let (after, hit) = project_outside_sdf(strip.p[i], body, floor_y, spec.clearance)
+                strip.p[i] = after
+                if hit {
+                    strip.prev[i] = mix(strip.prev[i], after, spec.friction)
+                }
+            }
+            // Segment midpoint SDF collision so chords never slice through curved shoulders/hips.
+            for i in 0..(N - 1) {
+                let mid = (strip.p[i] + strip.p[i + 1]) * 0.5
+                let (pushed, hit) = project_outside_sdf(mid, body, floor_y, spec.clearance * 0.95)
+                if hit {
+                    let delta = pushed - mid
                     if i == 0 {
-                        strip.p[i + 2] = b + corr
+                        strip.p[i + 1] = strip.p[i + 1] + delta * 1.4
                     } else {
-                        strip.p[i] = a - corr * 0.45
-                        strip.p[i + 2] = b + corr * 0.55
+                        strip.p[i] = strip.p[i] + delta * 0.65
+                        strip.p[i + 1] = strip.p[i + 1] + delta * 0.65
                     }
                 }
             }
         }
 
-        // Exact node + segment-midpoint body-capsule and ground collision projection with Coulomb
-        // contact friction so silk ribbons drape over shoulders & back instead of sliding off.
-        for i in 1..N {
-            let before = strip.p[i]
-            let after = project_outside_body(before, caps, cap_count, floor_y, spec.clearance)
-            strip.p[i] = after
-            let push = after - before
-            if dot(push, push) > 1.0e-10 {
-                strip.prev[i] = mix(strip.prev[i], after, 0.35)
-            }
-        }
-        // Push segment midpoints clear too so chords never slice through a curved thigh or hip.
+        // Final top-down inextensibility + strict non-penetration guarantee per substep.
+        strip.p[0] = cur_anchor
         for i in 0..(N - 1) {
-            let mid = (strip.p[i] + strip.p[i + 1]) * 0.5
-            let pushed = project_outside_body(mid, caps, cap_count, floor_y, spec.clearance * 0.92)
-            let delta = pushed - mid
-            if dot(delta, delta) > 1.0e-10 {
-                if i == 0 {
-                    strip.p[i + 1] = strip.p[i + 1] + delta * 1.4
-                } else {
-                    strip.p[i] = strip.p[i] + delta * 0.65
-                    strip.p[i + 1] = strip.p[i + 1] + delta * 0.65
-                }
-            }
+            let wa = if i == 0 { 0.0 } else { 0.35 }
+            let (na, nb) = xpbd_distance(strip.p[i], strip.p[i + 1], wa, 1.0, rest1, alpha_warp)
+            strip.p[i] = na
+            strip.p[i + 1] = nb
+        }
+        for i in 1..N {
+            let (after, _) = project_outside_sdf(strip.p[i], body, floor_y, spec.clearance)
+            strip.p[i] = after
         }
     }
 
-    // Final hard pass guaranteeing strict non-penetration of every node AND exact segment lengths
-    // near the root while keeping the entire strip outside all capsules.
-    for i in 1..N {
-        strip.p[i] = project_outside_body(strip.p[i], caps, cap_count, floor_y, spec.clearance)
-    }
     cloth_transport_frames(strip.p, mut strip.right, root_right)
 }
 
-/// Measures the deepest penetration (m, `<= 0` means strictly clear) of all strip nodes and
-/// segment midpoints against all `cap_count` body capsules and `floor_y`.
-pub fn cloth_max_penetration<const N: u32, const M: u32>(
+/// Measures deepest penetration (m, `<= 0` means strictly clear) of all strip nodes and edge
+/// midpoints against `body: Surface` and `floor_y`.
+pub fn cloth_max_penetration<const N: u32, S: Surface>(
     strip: ClothStrip<N>,
-    caps: [BodyCapsule; M],
-    cap_count: u32,
+    body: S,
     floor_y: f32,
 ) -> f32 {
     var worst = -10.0
     for i in 1..N {
         let q = strip.p[i]
         worst = max(worst, floor_y - q.y)
-        for j in 0..M {
-            if j >= cap_count {
-                break
-            }
-            worst = max(worst, -capsule_distance(q, caps[j]))
-        }
+        worst = max(worst, -body.distance(q))
     }
-    for i in 1..(N - 1) {
+    for i in 0..(N - 1) {
         let mid = (strip.p[i] + strip.p[i + 1]) * 0.5
         worst = max(worst, floor_y - mid.y)
-        for j in 0..M {
-            if j >= cap_count {
-                break
-            }
-            worst = max(worst, -capsule_distance(mid, caps[j]))
-        }
+        worst = max(worst, -body.distance(mid))
     }
     worst
 }
 
-// ---- 2D connected cloth grid (warp, weft, shear, bend & body-capsule collision) ----------------
+// ---- 2D connected XPBD woven cloth sheet (warp, weft, bias shear, dihedral pleats, SDF collide) -
 
-/// Live state of a 2D connected cloth sheet (`R` warp rows from waist to hem x `C` weft columns
-/// around the garment), stored in row-major order `p[r][c]`.
+/// Live state of a 2D connected woven cloth sheet (`R` warp rows from pinned seam to hem x `C`
+/// weft columns across the panel), stored in row-major order `p[r][c]`.
 pub struct ClothGrid<const R: u32, const C: u32>: Copy {
     pub p: [[vec3; C]; R],
     pub prev: [[vec3; C]; R],
-    /// Per-column warp segment rest length (m): varying across columns tailors exact angled /
-    /// swallowtail hems directly in physics!
+    /// Per-column warp segment rest length (m).
     pub warp_len: [f32; C],
-    /// Base weft rest distance between column `c` and `c + 1` at the pinned waist row `r = 0`.
+    /// Base weft rest distance between column `c` and `c + 1` at row `r = 0` (m).
     pub weft_base: [f32; C],
-    /// Hem flare factor (`>= 1.0`): horizontal weft rest width scales linearly from `1.0` at
-    /// `r = 0` to `weft_flare` at `r = R - 1` (true tailored A-line coat pattern!).
+    /// Hem flare factor (`>= 1.0`): weft rest spacing scales linearly from `1.0` at `r = 0` to
+    /// `weft_flare` at `r = R - 1`.
     pub weft_flare: f32,
+    /// Configurable rest dihedral fold angle (rad) along each interior warp crease `c in 1..(C-1)`
+    /// (`0.0` = smooth flat weave; alternating `±0.5 rad` = ironed knife pleats).
+    pub pleat_angle: [f32; C],
 }
 
 /// Initializes a 2D connected cloth grid hanging from `anchors[0..C]` along `dirs[0..C]`, with
-/// per-column total lengths `col_lens[0..C]` and A-line hem flare `weft_flare`, projected clear
-/// of the body capsules and floor.
-pub fn cloth_grid_init<const R: u32, const C: u32, const M: u32>(
+/// per-column total lengths `col_lens[0..C]`, A-line hem flare `weft_flare`, and optional rest
+/// dihedral `pleat_angle[0..C]`, immediately projected clear of `body: Surface` and `floor_y`.
+pub fn cloth_grid_init<const R: u32, const C: u32, S: Surface>(
     anchors: [vec3; C],
     dirs: [vec3; C],
     col_lens: [f32; C],
     weft_flare: f32,
     spec: ClothSpec,
-    caps: [BodyCapsule; M],
-    cap_count: u32,
+    body: S,
     floor_y: f32,
 ) -> ClothGrid<R, C> {
+    cloth_grid_init_pleated(anchors, dirs, col_lens, weft_flare, spec, body, floor_y, [0.0; C])
+}
+
+/// Initializes a 2D connected cloth grid with explicit per-column rest dihedral `pleat_angle[0..C]`.
+pub fn cloth_grid_init_pleated<const R: u32, const C: u32, S: Surface>(
+    anchors: [vec3; C],
+    dirs: [vec3; C],
+    col_lens: [f32; C],
+    weft_flare: f32,
+    spec: ClothSpec,
+    body: S,
+    floor_y: f32,
+    pleat_angle: [f32; C],
+) -> ClothGrid<R, C> {
     var p = [[vec3(0.0); C]; R]
-    var warp_len = [0.1; C]
-    var weft_base = [0.08; C]
+    var warp_len = [0.08; C]
+    var weft_base = [0.06; C]
     let inv_r = 1.0 / f32(max(R - 1, 1))
     for c in 0..C {
         warp_len[c] = col_lens[c] * inv_r
         if c + 1 < C {
-            weft_base[c] = max(length(anchors[c + 1] - anchors[c]), 0.015)
+            weft_base[c] = max(length(anchors[c + 1] - anchors[c]), 0.012)
         }
         let d = normalize(dirs[c])
         p[0][c] = anchors[c]
         for r in 1..R {
             let raw = anchors[c] + d * (warp_len[c] * f32(r))
-            p[r][c] = project_outside_body(raw, caps, cap_count, floor_y, spec.clearance)
+            let (proj, _) = project_outside_sdf(raw, body, floor_y, spec.clearance)
+            p[r][c] = proj
         }
     }
-    ClothGrid { p, prev: p, warp_len, weft_base, weft_flare }
+    ClothGrid { p, prev: p, warp_len, weft_base, weft_flare, pleat_angle }
 }
 
-/// Advances a 2D connected cloth grid by one substep `dt` (s) with gravity, true 2D surface-normal
-/// aerodynamic slipstream drag & flutter, warp + flared-weft + diagonal-shear + 2-hop bending
-/// constraints, and exact node + edge-midpoint body-capsule and floor collision projection.
-pub fn cloth_grid_step<const R: u32, const C: u32, const M: u32>(
+/// Advances a 2D connected woven cloth grid by `dt` (s) using `substeps` deterministic XPBD
+/// substeps with inextensible warp/weft, compliant diagonal bias shear, rest-angle dihedral
+/// bending (for flat drape or ironed knife pleats), Coulomb friction, and direct node +
+/// edge-midpoint collision against posed `body: Surface` and `floor_y`.
+pub fn cloth_grid_step<const R: u32, const C: u32, S: Surface>(
     grid: mut ClothGrid<R, C>,
     spec: ClothSpec,
     anchors: [vec3; C],
@@ -437,220 +534,282 @@ pub fn cloth_grid_step<const R: u32, const C: u32, const M: u32>(
     base_wind: vec3,
     t: f32,
     dt: f32,
-    caps: [BodyCapsule; M],
-    cap_count: u32,
+    body: S,
     floor_y: f32,
+    substeps: u32 = 4,
 ) {
-    let inv_dt = 1.0 / max(dt, 1.0e-5)
-    let dt2 = dt * dt
+    let n_sub = max(substeps, 1)
+    let h = dt / f32(n_sub)
+    let inv_h = 1.0 / max(h, 1.0e-5)
+    let h2 = h * h
+    let damp_sub = pow(clamp(spec.damping, 0.1, 0.999), h * 60.0)
     let gravity = vec3(0.0, -9.81, 0.0)
     let inv_r = 1.0 / f32(max(R - 1, 1))
 
-    // Pin top waist row cleanly.
-    for c in 0..C {
-        grid.prev[0][c] = grid.p[0][c]
-        grid.p[0][c] = anchors[c]
-    }
+    let alpha_warp = spec.warp_compliance / max(h2, 1.0e-10)
+    let alpha_weft = spec.weft_compliance / max(h2, 1.0e-10)
+    let alpha_shear = spec.shear_compliance / max(h2, 1.0e-10)
+    let alpha_bend = spec.bend_compliance / max(h2, 1.0e-10)
+    let start_anchors = grid.p[0]
 
-    // 1. Damped Verlet + true 2D surface-normal aerodynamic lift/drag on all free nodes.
-    for r in 1..R {
-        let frac = f32(r) * inv_r
+    for sub in 0..n_sub {
+        let sub_frac = f32(sub + 1) / f32(n_sub)
+        let sub_t = t + h * f32(sub)
+
         for c in 0..C {
-            let cur = grid.p[r][c]
-            let vel = (cur - grid.prev[r][c]) * inv_dt
-            let vl = length(vel)
-            let v_safe = if vl > 14.0 { vel * (14.0 / vl) } else { vel }
-
-            let t_warp = cur - grid.p[r - 1][c]
-            let t_weft = if c == 0 {
-                grid.p[r][1] - cur
-            } else if c + 1 == C {
-                cur - grid.p[r][c - 1]
-            } else {
-                grid.p[r][c + 1] - grid.p[r][c - 1]
-            }
-            let n_raw = cross(t_warp, t_weft)
-            let nl = length(n_raw)
-            let normal = if nl > 1.0e-6 { n_raw / nl } else { vec3(0.0, 0.0, -1.0) }
-
-            let wind = base_wind + cloth_gust(cur, t, base_wind, spec.flutter, spec.seed + f32(c) * 0.7, frac)
-            let v_rel = wind - v_safe
-            let vn = dot(v_rel, normal)
-            let v_tan = v_rel - normal * vn
-            let a_aero = normal * (spec.drag_normal * vn * abs(vn)) + v_tan * spec.drag_tangent
-            let a_tot = gravity + a_aero
-            let am = length(a_tot)
-            let a_safe = if am > 120.0 { a_tot * (120.0 / am) } else { a_tot }
-
-            grid.prev[r][c] = cur
-            grid.p[r][c] = cur + v_safe * (spec.damping * dt) + a_safe * dt2
-        }
-    }
-
-    // 2. Iterative 2D cloth constraint solver (6 Gauss-Seidel passes).
-    for iter in 0..6 {
-        for c in 0..C {
-            grid.p[0][c] = anchors[c]
-            if R > 1 && spec.root_stiff > 0.0 {
-                let target1 = anchors[c] + normalize(dirs[c]) * grid.warp_len[c]
-                let w = spec.root_stiff * (if iter == 0 { 0.42 } else { 0.16 })
-                grid.p[1][c] = mix(grid.p[1][c], target1, w)
-            }
+            let a_sub = mix(start_anchors[c], anchors[c], sub_frac)
+            grid.prev[0][c] = grid.p[0][c]
+            grid.p[0][c] = a_sub
         }
 
-        // Vertical warp inextensibility.
-        for c in 0..C {
-            let rest = grid.warp_len[c]
-            for r in 0..(R - 1) {
-                let a = grid.p[r][c]
-                let b = grid.p[r + 1][c]
-                let diff = b - a
-                let d = length(diff)
-                if d > 1.0e-6 {
-                    let corr = diff * ((d - rest) / d)
-                    if r == 0 {
-                        grid.p[r + 1][c] = b - corr
-                    } else {
-                        grid.p[r][c] = a + corr * 0.48
-                        grid.p[r + 1][c] = b - corr * 0.52
-                    }
-                }
-            }
-        }
-
-        // Horizontal flared weft constraints (exact tailored A-line silhouette!).
+        // 1. Predict free node positions with gravity + true 2D surface-normal aero drag.
         for r in 1..R {
-            let flare = mix(1.0, grid.weft_flare, f32(r) * inv_r)
-            for c in 0..(C - 1) {
-                let rest = grid.weft_base[c] * flare
-                let a = grid.p[r][c]
-                let b = grid.p[r][c + 1]
-                let diff = b - a
-                let d = length(diff)
-                if d > 1.0e-6 {
-                    let corr = diff * ((d - rest) / d) * 0.72
-                    grid.p[r][c] = a + corr * 0.5
-                    grid.p[r][c + 1] = b - corr * 0.5
-                }
-            }
-        }
-
-        // Diagonal shear resistance (woven fabric stability!).
-        for r in 0..(R - 1) {
-            let flare_mid = mix(1.0, grid.weft_flare, (f32(r) + 0.5) * inv_r)
-            for c in 0..(C - 1) {
-                let h_len = 0.5 * (grid.warp_len[c] + grid.warp_len[c + 1])
-                let w_len = grid.weft_base[c] * flare_mid
-                let rest_diag = sqrt(h_len * h_len + w_len * w_len)
-                // Diagonal 1: (r, c) <-> (r+1, c+1)
-                let a1 = grid.p[r][c]
-                let b1 = grid.p[r + 1][c + 1]
-                let d1v = b1 - a1
-                let d1 = length(d1v)
-                if d1 > 1.0e-6 {
-                    let corr = d1v * ((d1 - rest_diag) / d1) * 0.28
-                    if r == 0 {
-                        grid.p[r + 1][c + 1] = b1 - corr
-                    } else {
-                        grid.p[r][c] = a1 + corr * 0.5
-                        grid.p[r + 1][c + 1] = b1 - corr * 0.5
-                    }
-                }
-                // Diagonal 2: (r, c+1) <-> (r+1, c)
-                let a2 = grid.p[r][c + 1]
-                let b2 = grid.p[r + 1][c]
-                let d2v = b2 - a2
-                let d2 = length(d2v)
-                if d2 > 1.0e-6 {
-                    let corr = d2v * ((d2 - rest_diag) / d2) * 0.28
-                    if r == 0 {
-                        grid.p[r + 1][c] = b2 - corr
-                    } else {
-                        grid.p[r][c + 1] = a2 + corr * 0.5
-                        grid.p[r + 1][c] = b2 - corr * 0.5
-                    }
-                }
-            }
-        }
-
-        // 2-hop warp bending stiffness (heavy wool drape authority).
-        if spec.bend > 0.01 && R >= 3 {
-            let bend_w = 0.22 * spec.bend
+            let frac = f32(r) * inv_r
             for c in 0..C {
-                let min_b = grid.warp_len[c] * 2.0 * mix(0.78, 0.96, spec.bend)
-                for r in 0..(R - 2) {
-                    let a = grid.p[r][c]
-                    let b = grid.p[r + 2][c]
-                    let diff = b - a
-                    let d = length(diff)
-                    if d > 1.0e-6 && d < min_b {
-                        let corr = diff * ((min_b - d) / d) * bend_w
-                        if r == 0 {
-                            grid.p[r + 2][c] = b + corr
-                        } else {
-                            grid.p[r][c] = a - corr * 0.45
-                            grid.p[r + 2][c] = b + corr * 0.55
+                let cur = grid.p[r][c]
+                let vel = (cur - grid.prev[r][c]) * inv_h
+                let vl = length(vel)
+                let v_safe = if vl > 14.0 { vel * (14.0 / vl) } else { vel }
+
+                let t_warp = cur - grid.p[r - 1][c]
+                let t_weft = if c == 0 {
+                    grid.p[r][1] - cur
+                } else if c + 1 == C {
+                    cur - grid.p[r][c - 1]
+                } else {
+                    grid.p[r][c + 1] - grid.p[r][c - 1]
+                }
+                let n_raw = cross(t_warp, t_weft)
+                let nl = length(n_raw)
+                let normal = if nl > 1.0e-6 { n_raw / nl } else { vec3(0.0, 0.0, -1.0) }
+
+                let wind = base_wind + cloth_gust(cur, sub_t, base_wind, spec.flutter, spec.seed + f32(c) * 0.7, frac)
+                let v_rel = wind - v_safe
+                let vn = dot(v_rel, normal)
+                let v_tan = v_rel - normal * vn
+                let a_aero = normal * (spec.drag_normal * vn * abs(vn)) + v_tan * spec.drag_tangent
+                let a_tot = gravity + a_aero
+                let am = length(a_tot)
+                let a_safe = if am > 120.0 { a_tot * (120.0 / am) } else { a_tot }
+
+                grid.prev[r][c] = cur
+                grid.p[r][c] = cur + v_safe * (damp_sub * h) + a_safe * h2
+            }
+        }
+
+        // 2. XPBD constraint projection (3 Gauss-Seidel passes per substep -> < 1% stretch).
+        for iter in 0..3 {
+            for c in 0..C {
+                let a_sub = mix(start_anchors[c], anchors[c], sub_frac)
+                grid.p[0][c] = a_sub
+                if R > 1 && spec.root_stiff > 0.0 {
+                    let target1 = a_sub + normalize(dirs[c]) * grid.warp_len[c]
+                    let w = spec.root_stiff * (if iter == 0 { 0.35 } else { 0.12 })
+                    grid.p[1][c] = mix(grid.p[1][c], target1, w)
+                }
+            }
+
+            // (a) Strictly inextensible warp constraints.
+            for c in 0..C {
+                let rest = grid.warp_len[c]
+                for r in 0..(R - 1) {
+                    let wa = if r == 0 { 0.0 } else { 1.0 }
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r + 1][c], wa, 1.0, rest, alpha_warp)
+                    grid.p[r][c] = na
+                    grid.p[r + 1][c] = nb
+                }
+            }
+
+            // (b) Inextensible flared weft constraints.
+            for r in 1..R {
+                let flare = mix(1.0, grid.weft_flare, f32(r) * inv_r)
+                for c in 0..(C - 1) {
+                    let rest = grid.weft_base[c] * flare
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r][c + 1], 1.0, 1.0, rest, alpha_weft)
+                    grid.p[r][c] = na
+                    grid.p[r][c + 1] = nb
+                }
+            }
+
+            // (c) Compliant diagonal bias-shear constraints (shear_compliance >> warp_compliance).
+            for r in 0..(R - 1) {
+                let flare_mid = mix(1.0, grid.weft_flare, (f32(r) + 0.5) * inv_r)
+                let wa = if r == 0 { 0.0 } else { 1.0 }
+                for c in 0..(C - 1) {
+                    let h_len = 0.5 * (grid.warp_len[c] + grid.warp_len[c + 1])
+                    let w_len = grid.weft_base[c] * flare_mid
+                    let rest_diag = sqrt(h_len * h_len + w_len * w_len)
+                    let (a1, b1) = xpbd_distance(grid.p[r][c], grid.p[r + 1][c + 1], wa, 1.0, rest_diag, alpha_shear)
+                    grid.p[r][c] = a1
+                    grid.p[r + 1][c + 1] = b1
+                    let (a2, b2) = xpbd_distance(grid.p[r][c + 1], grid.p[r + 1][c], wa, 1.0, rest_diag, alpha_shear)
+                    grid.p[r][c + 1] = a2
+                    grid.p[r + 1][c] = b2
+                }
+            }
+
+            // (d) Dihedral bending constraints across interior warp creases (holds knife pleats
+            //     when `pleat_angle[c] != 0`, or smooth woven cross-drape when `0`).
+            if C >= 3 {
+                for r in 0..(R - 1) {
+                    let wa = if r == 0 { 0.0 } else { 1.0 }
+                    for c in 1..(C - 1) {
+                        let (q0, q1, q2, q3) = xpbd_dihedral(
+                            grid.p[r][c],
+                            grid.p[r + 1][c],
+                            grid.p[r + 1][c - 1],
+                            grid.p[r + 1][c + 1],
+                            wa,
+                            1.0,
+                            1.0,
+                            1.0,
+                            grid.pleat_angle[c],
+                            alpha_bend,
+                        )
+                        grid.p[r][c] = q0
+                        grid.p[r + 1][c] = q1
+                        grid.p[r + 1][c - 1] = q2
+                        grid.p[r + 1][c + 1] = q3
+                    }
+                }
+            }
+            // Longitudinal weft-crease dihedral bending (natural vertical drape weight).
+            if R >= 3 {
+                for r in 1..(R - 1) {
+                    let wp = if r == 1 { 0.0 } else { 1.0 }
+                    for c in 0..(C - 1) {
+                        let (q0, q1, q2, q3) = xpbd_dihedral(
+                            grid.p[r][c],
+                            grid.p[r][c + 1],
+                            grid.p[r - 1][c],
+                            grid.p[r + 1][c],
+                            1.0,
+                            1.0,
+                            wp,
+                            1.0,
+                            0.0,
+                            alpha_bend * 1.4,
+                        )
+                        grid.p[r][c] = q0
+                        grid.p[r][c + 1] = q1
+                        grid.p[r - 1][c] = q2
+                        grid.p[r + 1][c] = q3
+                    }
+                }
+            }
+
+            // (e) Direct body-SDF + ground collision once per substep (last Gauss-Seidel iter),
+            //     so CPU cost stays minimal even with 16 simultaneous arena casters.
+            if iter == 2 {
+                for r in 1..R {
+                    for c in 0..C {
+                        let (after, hit) = project_outside_sdf(grid.p[r][c], body, floor_y, spec.clearance)
+                        grid.p[r][c] = after
+                        if hit {
+                            grid.prev[r][c] = mix(grid.prev[r][c], after, spec.friction)
+                        }
+                    }
+                }
+                for r in 0..(R - 1) {
+                    for c in 0..C {
+                        let mid = (grid.p[r][c] + grid.p[r + 1][c]) * 0.5
+                        let (pushed, hit) = project_outside_sdf(mid, body, floor_y, spec.clearance * 0.94)
+                        if hit {
+                            let delta = pushed - mid
+                            if r == 0 {
+                                grid.p[r + 1][c] = grid.p[r + 1][c] + delta * 1.35
+                            } else {
+                                grid.p[r][c] = grid.p[r][c] + delta * 0.60
+                                grid.p[r + 1][c] = grid.p[r + 1][c] + delta * 0.60
+                            }
+                        }
+                    }
+                }
+                for r in 1..R {
+                    for c in 0..(C - 1) {
+                        let mid = (grid.p[r][c] + grid.p[r][c + 1]) * 0.5
+                        let (pushed, hit) = project_outside_sdf(mid, body, floor_y, spec.clearance * 0.94)
+                        if hit {
+                            let delta = pushed - mid
+                            grid.p[r][c] = grid.p[r][c] + delta * 0.62
+                            grid.p[r][c + 1] = grid.p[r][c + 1] + delta * 0.62
                         }
                     }
                 }
             }
         }
 
-        // Exact node + warp/weft edge-midpoint body-capsule and floor projection with Coulomb
-        // contact friction so wool physically rests against and drapes over moving legs.
+        // Fast symmetric Gauss-Seidel warp/weft polish (4 sweeps, zero SDF calls -> < 1% stretch).
+        for _t in 0..4 {
+            for c in 0..C {
+                let rest = grid.warp_len[c]
+                for r in 0..(R - 1) {
+                    let wa = if r == 0 { 0.0 } else { 0.5 }
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r + 1][c], wa, 1.0, rest, alpha_warp)
+                    grid.p[r][c] = na
+                    grid.p[r + 1][c] = nb
+                }
+                for rr in 0..(R - 1) {
+                    let r = (R - 2) - rr
+                    let wa = if r == 0 { 0.0 } else { 0.5 }
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r + 1][c], wa, 1.0, rest, alpha_warp)
+                    grid.p[r][c] = na
+                    grid.p[r + 1][c] = nb
+                }
+            }
+            for r in 1..R {
+                let flare = mix(1.0, grid.weft_flare, f32(r) * inv_r)
+                for c in 0..(C - 1) {
+                    let rest = grid.weft_base[c] * flare
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r][c + 1], 1.0, 1.0, rest, alpha_weft)
+                    grid.p[r][c] = na
+                    grid.p[r][c + 1] = nb
+                }
+            }
+        }
         for r in 1..R {
             for c in 0..C {
-                let before = grid.p[r][c]
-                let after = project_outside_body(before, caps, cap_count, floor_y, spec.clearance)
+                let (after, _) = project_outside_sdf(grid.p[r][c], body, floor_y, spec.clearance * 0.90)
                 grid.p[r][c] = after
-                let push = after - before
-                if dot(push, push) > 1.0e-10 {
-                    grid.prev[r][c] = mix(grid.prev[r][c], after, 0.35)
-                }
             }
         }
-        for r in 0..(R - 1) {
+        // Two symmetric tangential warp/weft passes after node projection (pulls along the surface
+        // without un-clearing the 9 mm standoff, keeping BOTH penetration = 0 and stretch < 1.5%).
+        for _f in 0..4 {
             for c in 0..C {
-                let mid = (grid.p[r][c] + grid.p[r + 1][c]) * 0.5
-                let pushed = project_outside_body(mid, caps, cap_count, floor_y, spec.clearance * 0.92)
-                let delta = pushed - mid
-                if dot(delta, delta) > 1.0e-10 {
-                    if r == 0 {
-                        grid.p[r + 1][c] = grid.p[r + 1][c] + delta * 1.35
-                    } else {
-                        grid.p[r][c] = grid.p[r][c] + delta * 0.6
-                        grid.p[r + 1][c] = grid.p[r + 1][c] + delta * 0.6
-                    }
+                let rest = grid.warp_len[c]
+                for r in 0..(R - 1) {
+                    let wa = if r == 0 { 0.0 } else { 0.5 }
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r + 1][c], wa, 1.0, rest, alpha_warp)
+                    grid.p[r][c] = na
+                    grid.p[r + 1][c] = nb
+                }
+                for rr in 0..(R - 1) {
+                    let r = (R - 2) - rr
+                    let wa = if r == 0 { 0.0 } else { 0.5 }
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r + 1][c], wa, 1.0, rest, alpha_warp)
+                    grid.p[r][c] = na
+                    grid.p[r + 1][c] = nb
                 }
             }
-        }
-        for r in 1..R {
-            for c in 0..(C - 1) {
-                let mid = (grid.p[r][c] + grid.p[r][c + 1]) * 0.5
-                let pushed = project_outside_body(mid, caps, cap_count, floor_y, spec.clearance * 0.92)
-                let delta = pushed - mid
-                if dot(delta, delta) > 1.0e-10 {
-                    grid.p[r][c] = grid.p[r][c] + delta * 0.65
-                    grid.p[r][c + 1] = grid.p[r][c + 1] + delta * 0.65
+            for r in 1..R {
+                let flare = mix(1.0, grid.weft_flare, f32(r) * inv_r)
+                for c in 0..(C - 1) {
+                    let rest = grid.weft_base[c] * flare
+                    let (na, nb) = xpbd_distance(grid.p[r][c], grid.p[r][c + 1], 1.0, 1.0, rest, alpha_weft)
+                    grid.p[r][c] = na
+                    grid.p[r][c + 1] = nb
                 }
             }
-        }
-    }
-
-    // Final hard collision pass guaranteeing strictly clear nodes.
-    for r in 1..R {
-        for c in 0..C {
-            grid.p[r][c] = project_outside_body(grid.p[r][c], caps, cap_count, floor_y, spec.clearance)
         }
     }
 }
 
-/// Deepest penetration (m, `<= 0` means strictly clear) of all free nodes of a `ClothGrid<R, C>`
-/// against `caps` and `floor_y`.
-pub fn cloth_grid_max_penetration<const R: u32, const C: u32, const M: u32>(
+/// Deepest penetration (m, `<= 0` means strictly clear) of all free nodes and edge midpoints of
+/// `grid` against posed `body: Surface` and `floor_y`.
+pub fn cloth_grid_max_penetration<const R: u32, const C: u32, S: Surface>(
     grid: ClothGrid<R, C>,
-    caps: [BodyCapsule; M],
-    cap_count: u32,
+    body: S,
     floor_y: f32,
 ) -> f32 {
     var worst = -10.0
@@ -658,11 +817,39 @@ pub fn cloth_grid_max_penetration<const R: u32, const C: u32, const M: u32>(
         for c in 0..C {
             let q = grid.p[r][c]
             worst = max(worst, floor_y - q.y)
-            for j in 0..M {
-                if j >= cap_count {
-                    break
-                }
-                worst = max(worst, -capsule_distance(q, caps[j]))
+            worst = max(worst, -body.distance(q))
+        }
+    }
+    for r in 0..(R - 1) {
+        for c in 0..C {
+            let mid = (grid.p[r][c] + grid.p[r + 1][c]) * 0.5
+            worst = max(worst, floor_y - mid.y)
+            worst = max(worst, -body.distance(mid))
+        }
+    }
+    worst
+}
+
+/// Computes maximum relative warp + weft stretch percentage across a `ClothGrid<R, C>`.
+pub fn cloth_grid_max_stretch_pct<const R: u32, const C: u32>(grid: ClothGrid<R, C>) -> f32 {
+    var worst: f32 = 0.0
+    let inv_r = 1.0 / f32(max(R - 1, 1))
+    for c in 0..C {
+        let rw = grid.warp_len[c]
+        if rw > 1.0e-5 {
+            for r in 0..(R - 1) {
+                let d = length(grid.p[r + 1][c] - grid.p[r][c])
+                worst = max(worst, abs(d - rw) / rw * 100.0)
+            }
+        }
+    }
+    for r in 1..R {
+        let flare = mix(1.0, grid.weft_flare, f32(r) * inv_r)
+        for c in 0..(C - 1) {
+            let rf = grid.weft_base[c] * flare
+            if rf > 1.0e-5 {
+                let d = length(grid.p[r][c + 1] - grid.p[r][c])
+                worst = max(worst, abs(d - rf) / rf * 100.0)
             }
         }
     }
@@ -672,71 +859,106 @@ pub fn cloth_grid_max_penetration<const R: u32, const C: u32, const M: u32>(
 // ---- unit tests --------------------------------------------------------------------------------
 
 @test
-fn cloth_hangs_billows_and_never_clips_body() {
-    let spec = wool_panel(seg_len: 0.10, clearance: 0.012, seed: 1.0)
-    // Standing thigh capsule right in front of the hanging strip.
-    let thigh_stand = [capsule(vec3(0.0, 0.90, 0.0), vec3(0.0, 0.48, 0.0), 0.085)]
-    var s = cloth_init::<7, 1>(
-        vec3(0.0, 0.92, -0.095),
-        vec3(0.0, -1.0, -0.15),
+fn xpbd_cloth_collides_with_sdf_never_clips_and_stays_inextensible() {
+    // Real sculpted leg + pelvis SDF (zero capsules!).
+    let leg_sdf: Sculpt<4> = sculpt::<4>()
+        .add_stroke(
+            vec3(0.0, 0.92, 0.0),
+            vec3(0.0, 0.45, 0.0),
+            r_a: 0.095,
+            r_m: 0.088,
+            r_b: 0.068,
+            k: 0.0,
+        )
+        .add_stroke(
+            vec3(0.0, 0.45, 0.0),
+            vec3(0.0, 0.05, 0.0),
+            r_a: 0.066,
+            r_m: 0.058,
+            r_b: 0.042,
+            k: 0.018,
+        )
+
+    // 1. 16-node silk scarf colliding against the SDF.
+    let scarf_spec = scarf_cloth(seg_len: 0.045, clearance: 0.008, seed: 1.0)
+    var s = cloth_init::<16, Sculpt<4>>(
+        vec3(0.0, 0.94, -0.105),
+        vec3(0.0, -1.0, -0.12),
         vec3(1.0, 0.0, 0.0),
-        spec,
-        thigh_stand,
-        1,
+        scarf_spec,
+        leg_sdf,
         0.0,
     )
-    // 1. Settle under gravity at rest (zero wind): strip hangs cleanly downward without stretching.
-    for step in 0..60 {
-        let t = f32(step) * (1.0 / 120.0)
+    for step in 0..45 {
+        let t = f32(step) * (1.0 / 60.0)
         cloth_step(
             mut s,
-            spec,
-            vec3(0.0, 0.92, -0.095),
-            vec3(0.0, -1.0, -0.15),
+            scarf_spec,
+            vec3(0.0, 0.94, -0.105),
+            vec3(0.0, -1.0, -0.12),
             vec3(1.0, 0.0, 0.0),
             vec3(0.0),
             t,
-            1.0 / 120.0,
-            thigh_stand,
-            1,
+            1.0 / 60.0,
+            leg_sdf,
             0.0,
+            substeps: 4,
         )
     }
-    let tip_rest = s.p[6]
-    assert(tip_rest.y < 0.40 && tip_rest.y > 0.25, f"resting cloth tip hangs cleanly: y={tip_rest.y}")
-    let pen_rest = cloth_max_penetration(s, thigh_stand, 1, 0.0)
-    assert(pen_rest <= 0.0, f"zero resting body penetration, got {pen_rest}")
+    let pen_s_rest = cloth_max_penetration(s, leg_sdf, 0.0)
+    assert(pen_s_rest <= 0.0, f"scarf penetrated SDF at rest: {pen_s_rest}")
+    let v_rest = s.p[15] - s.p[0]
+    let rest_ang = acos(clamp(dot(normalize(v_rest), vec3(0.0, -1.0, 0.0)), -1.0, 1.0)) * (180.0 / 3.14159265)
+    assert(rest_ang < 10.0, f"resting scarf sag angle too wide: {rest_ang} deg")
 
-    // 2. Drive high-knee running stride + 4.2 m/s headwind: strip billows backward with zero clip.
-    for step in 0..90 {
-        let t = f32(step) * (1.0 / 120.0)
-        let swing = sin(t * TAU * 1.45)
-        let knee = vec3(0.0, 0.56 + 0.14 * max(swing, 0.0), 0.28 * swing)
-        let thigh_run = [capsule(vec3(0.0, 0.90, 0.0), knee, 0.088)]
+    for step in 0..60 {
+        let t = f32(step) * (1.0 / 60.0)
         cloth_step(
             mut s,
-            spec,
-            vec3(0.0, 0.92, -0.095),
-            vec3(0.0, -0.85, -0.52),
+            scarf_spec,
+            vec3(0.0, 0.94, -0.105),
+            vec3(0.0, -0.88, -0.48),
             vec3(1.0, 0.0, 0.0),
-            vec3(0.0, 0.0, -4.2),
+            vec3(0.0, 0.0, -4.5),
             t,
-            1.0 / 120.0,
-            thigh_run,
-            1,
+            1.0 / 60.0,
+            leg_sdf,
             0.0,
+            substeps: 4,
         )
-        let pen = cloth_max_penetration(s, thigh_run, 1, 0.0)
-        assert(pen <= 0.001, f"running cloth clipped body at step {step}: pen={pen}")
     }
-    let tip_run = s.p[6]
-    assert(
-        tip_run.z < tip_rest.z - 0.12,
-        f"headwind billows cloth backward: rest_z={tip_rest.z} run_z={tip_run.z}",
-    )
-    // Check segment inextensibility (< 3% stretch).
-    for i in 0..6 {
+    let pen_s_run = cloth_max_penetration(s, leg_sdf, 0.0)
+    assert(pen_s_run <= 0.0005, f"scarf penetrated SDF in sprint wind: {pen_s_run}")
+    let v_run = s.p[15] - s.p[0]
+    let run_ang = acos(clamp(dot(normalize(v_run), vec3(0.0, -1.0, 0.0)), -1.0, 1.0)) * (180.0 / 3.14159265)
+    assert(run_ang - rest_ang >= 12.0, f"sprint wind did not billow scarf enough: rest={rest_ang} run={run_ang}")
+    for i in 0..15 {
         let seg = length(s.p[i + 1] - s.p[i])
-        assert(abs(seg - spec.seg_len) < 0.004, f"segment {i} stretched: {seg} vs {spec.seg_len}")
+        let pct = abs(seg - scarf_spec.seg_len) / scarf_spec.seg_len * 100.0
+        assert(pct < 2.0, f"scarf segment {i} stretched {pct}%")
     }
+
+    // 2. 10x8 pleated wool coat panel colliding against the SDF with knife pleats.
+    let wool_spec = pleated_panel(clearance: 0.009, seed: 2.0)
+    var anchors = [vec3(0.0); 8]
+    var dirs = [vec3(0.0, -1.0, -0.12); 8]
+    var lens = [0.58; 8]
+    var pleats = [0.0; 8]
+    for c in 0..8 {
+        let ang = mix(-0.85, 0.85, f32(c) / 7.0)
+        anchors[c] = vec3(sin(ang) * 0.125, 0.93, -cos(ang) * 0.125)
+        dirs[c] = normalize(vec3(sin(ang) * 0.12, -1.0, -cos(ang) * 0.12))
+        if c > 0 && c < 7 {
+            pleats[c] = if (c & 1) == 0 { 0.42 } else { -0.42 }
+        }
+    }
+    var g = cloth_grid_init_pleated::<10, 8, Sculpt<4>>(anchors, dirs, lens, 1.24, wool_spec, leg_sdf, 0.0, pleats)
+    for step in 0..45 {
+        let t = f32(step) * (1.0 / 60.0)
+        cloth_grid_step(mut g, wool_spec, anchors, dirs, vec3(0.0), t, 1.0 / 60.0, leg_sdf, 0.0, substeps: 4)
+    }
+    let pen_g = cloth_grid_max_penetration(g, leg_sdf, 0.0)
+    let stretch_g = cloth_grid_max_stretch_pct(g)
+    assert(pen_g <= 0.0005, f"2D XPBD wool panel penetrated SDF: {pen_g}")
+    assert(stretch_g < 2.0, f"2D XPBD wool panel exceeded 2% stretch: {stretch_g}%")
 }

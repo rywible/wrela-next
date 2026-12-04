@@ -1,0 +1,418 @@
+// GPU narrow-band signed-midsurface proxy (`SheetProxy` / `BakedSheets`) for thin-walled
+// deformable surfaces (`ThinSheet`).
+//
+// Each active sheet is evaluated once per frame (skipped automatically when its `StateHash` is
+// unchanged) by a lightweight compute pass into a tight `32 x 40 x 32` `R16Float` signed
+// midsurface distance grid + `Rgba16Float` intrinsic `(u, v, relief)` grid. Primary rays, sun
+// shadow rays, point-light shadows, and reflections inside `Sight::draw_beside` sample the proxy
+// in O(1) hardware trilinear fetches and reconstruct exact thin-wall thickness (`abs(d) - h`)
+// and analytic 2D silhouette trim (`trim_2d(u, v)`) per step — eliminating thin-wall voxel
+// aliasing and self-fold root-finder failure while staying strictly 1-Lipschitz.
+
+use matter::substance::Substance
+use matter::world::{Thing, Things, World}
+use std::collections::Vec
+use std::derive::{Box3, Interval}
+use std::field::{
+    Bound, Field, FieldFacts, Live, MapBox, Material, Physical, Pruned, SlopeBox, Surface,
+    slope_lip,
+}
+use std::gpu::{
+    Address, Filter, GlobalId, R16Float, Rgba16Float, Sampler, SamplerHandle, Texels3d, Texture3d,
+    Texture3dHandle, dispatch, sampler, texture3d,
+}
+use std::hash::{Hasher, StateHash}
+
+/// Voxel resolution per baked thin-sheet slot (`32 x 40 x 32 = 40,960` voxels; ~1 cm cells
+/// with exact trilinear zero-crossing midsurface SDF + analytic 2D silhouette trim).
+pub const PROXY_W: u32 = 32
+pub const PROXY_H: u32 = 40
+pub const PROXY_D: u32 = 32
+/// Maximum simultaneous thin-shell proxy slots packed along Z in one 3D texture pair.
+pub const MAX_SHEETS: u32 = 8
+
+/// Compact analytic 2D silhouette trim carried inside `BakedSheets` (no B-spline control points
+/// in raymarching shaders — typically 16-32 bytes per sheet).
+pub trait SheetTrim: Copy + GpuData + StateHash {
+    /// Exact 2D pattern silhouette distance in metres (`<= 0` inside, `> 0` outside) from `(u, v)`.
+    fn eval_trim(self, uv: vec2, width_m: f32, len_m: f32) -> f32
+}
+
+/// A thin-walled deformable surface whose smooth zero-thickness signed midsurface distance
+/// `d_mid` and extrapolated intrinsic coordinates `(u_ext, v_ext, relief)` can be baked into
+/// `SheetProxy` once per frame and reconstructed analytically at every ray step.
+pub trait ThinSheet: Copy + GpuData + StateHash {
+    type Trim: SheetTrim
+    /// Tight world-space AABB enclosing the trimmed thin sheet (including thickness and bevel).
+    fn sheet_bound(self) -> Bound
+    /// Zero-thickness signed midsurface distance `d_mid` (positive on exterior, negative on
+    /// interior) and `(u_ext, v_ext, relief, 0.0)` at world point `p`.
+    fn midsurface(self, p: vec3) -> (f32, vec4)
+    /// Compact analytic 2D trim silhouette carried into `BakedSheets`.
+    fn sheet_trim(self) -> Self::Trim
+    /// Sheet metrics: `(half_thick_m, bevel_r_m, width_m, len_m)`.
+    fn sheet_params(self) -> vec4
+}
+
+/// Surface appearance evaluator for a `BakedSheet` field, consuming intrinsic `(u, v)`, side
+/// `depth` (`0` = exterior, `1` = interior lining), fold `exposure`, and hem border `edge` (m).
+pub trait SheetMatter: Copy + GpuData + StateHash {
+    fn shade_sheet(self, p: vec3, uv: vec2, depth: f32, exposure: f32, edge: f32) -> Substance
+    fn sheet_material(self) -> Material
+    fn sheet_facts(self) -> FieldFacts
+}
+
+/// Reconstructs exact thin-walled trimmed sheet signed distance (m) from smooth midsurface
+/// signed distance `d_mid`, analytic 2D trim distance `d_pat`, half-thickness `half_thick`,
+/// and hem bevel radius `bevel_r`.
+pub fn thin_sheet_distance(d_mid: f32, d_pat: f32, half_thick: f32, bevel_r: f32) -> f32 {
+    let d_wall = abs(d_mid) - half_thick
+    let r = max(bevel_r, 0.0)
+    let q = vec2(d_wall + r, d_pat + r)
+    length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r
+}
+
+@compute(64)
+fn bake_sheet_cs<S: ThinSheet>(
+    sheet: S,
+    grid_lo: vec3,
+    grid_hi: vec3,
+    slot: u32,
+    dist_out: mut Texels3d<R16Float>,
+    meta_out: mut Texels3d<Rgba16Float>,
+    id: GlobalId,
+) {
+    let total = PROXY_W * PROXY_H * PROXY_D
+    if id.x >= total {
+        return
+    }
+    let ix = id.x % PROXY_W
+    let iy = (id.x / PROXY_W) % PROXY_H
+    let iz = id.x / (PROXY_W * PROXY_H)
+    let uvw = vec3(
+        f32(ix) / f32(PROXY_W - 1),
+        f32(iy) / f32(PROXY_H - 1),
+        f32(iz) / f32(PROXY_D - 1),
+    )
+    let p = mix(grid_lo, grid_hi, uvw)
+    let (d_mid, meta) = sheet.midsurface(p)
+    let gz = slot * PROXY_D + iz
+    dist_out.store_at(ix, iy, gz, clamp(d_mid, -32.0, 32.0))
+    meta_out.store_at(ix, iy, gz, meta)
+}
+
+/// GPU narrow-band thin-sheet atlas holding up to `MAX_SHEETS` (`8`) active `32 x 40 x 32`
+/// midsurface proxies (`~3.2 MiB` VRAM total).
+pub struct SheetProxy {
+    dist: Texture3d<R16Float>,
+    meta: Texture3d<Rgba16Float>,
+    smp: Sampler,
+    hashes: [u64; MAX_SHEETS],
+    grid_lo: [vec3; MAX_SHEETS],
+    grid_hi: [vec3; MAX_SHEETS],
+    versions: [u32; MAX_SHEETS],
+}
+
+/// Allocates a fresh `SheetProxy` GPU atlas.
+pub fn sheet_proxy() -> SheetProxy {
+    SheetProxy {
+        dist: texture3d(width: PROXY_W, height: PROXY_H, depth: PROXY_D * MAX_SHEETS),
+        meta: texture3d(width: PROXY_W, height: PROXY_H, depth: PROXY_D * MAX_SHEETS),
+        smp: sampler(filter: Filter::Linear, address: Address::Clamp),
+        hashes: [0; MAX_SHEETS],
+        grid_lo: [vec3(0.0); MAX_SHEETS],
+        grid_hi: [vec3(1.0); MAX_SHEETS],
+        versions: [0; MAX_SHEETS],
+    }
+}
+
+impl SheetProxy {
+    /// Bakes `sheet` into `slot` (`0..MAX_SHEETS`) if its `StateHash` changed since the last bake.
+    pub fn bake<S: ThinSheet>(mut self, slot: u32, sheet: S) {
+        if slot >= MAX_SHEETS {
+            return
+        }
+        var h = Hasher::new()
+        sheet.state_hash(mut h)
+        let hash = h.finish() | 1
+        if self.hashes[slot] == hash {
+            return
+        }
+        let b = sheet.sheet_bound()
+        let span = max(b.hi - b.lo, vec3(0.04))
+        // Pad by >= 2 voxels on every face so trilinear interpolation never clips at `b.lo..b.hi`.
+        let pad = max(span * 0.08, vec3(0.025))
+        let lo = b.lo - pad
+        let hi = b.hi + pad
+        dispatch(
+            bake_sheet_cs.bind(
+                sheet: sheet,
+                grid_lo: lo,
+                grid_hi: hi,
+                slot: slot,
+                dist_out: mut self.dist,
+                meta_out: mut self.meta,
+            ),
+            over: PROXY_W * PROXY_H * PROXY_D,
+        )
+        self.hashes[slot] = hash
+        self.grid_lo[slot] = lo
+        self.grid_hi[slot] = hi
+        self.versions[slot] += 1
+    }
+
+    /// Bakes all `K` sheets (`K <= MAX_SHEETS`) into slots `0..K` (skipping unchanged slots) and
+    /// returns a compact `World + Copy` carrying ONLY 3D texture handles + tiny 2D trim descriptors
+    /// (zero B-spline control-point arrays in raymarching shaders!).
+    pub fn bake_all<S: ThinSheet, M: SheetMatter, const K: u32>(
+        mut self,
+        sheets: [S; K],
+        mats: [M; K],
+    ) -> BakedSheets<S::Trim, M, K> {
+        var trims = [sheets[0].sheet_trim(); K]
+        var params = [sheets[0].sheet_params(); K]
+        var bounds = [Bound::boxed(vec3(0.0), vec3(0.01), 1.0); K]
+        var lo_arr = [vec3(0.0); K]
+        var inv_arr = [vec3(1.0); K]
+        var hashes: [vec2u; K] = [vec2u(0); K]
+        var all_lo = vec3(1.0e9)
+        var all_hi = vec3(-1.0e9)
+        for i in 0..K {
+            let slot = min(i, MAX_SHEETS - 1)
+            self.bake(slot, sheets[i])
+            trims[i] = sheets[i].sheet_trim()
+            params[i] = sheets[i].sheet_params()
+            let b_raw = sheets[i].sheet_bound()
+            let b = Bound::boxed(b_raw.lo, b_raw.hi, 1.0)
+            bounds[i] = b
+            all_lo = min(all_lo, b.lo)
+            all_hi = max(all_hi, b.hi)
+            lo_arr[i] = self.grid_lo[slot]
+            inv_arr[i] = vec3(1.0) / max(self.grid_hi[slot] - self.grid_lo[slot], vec3(1.0e-4))
+            let hh = self.hashes[slot]
+            hashes[i] = vec2u(u32(hh & 0xFFFFFFFF), u32(hh >> 32))
+        }
+        BakedSheets {
+            dist: self.dist.to_handle(),
+            meta: self.meta.to_handle(),
+            smp: self.smp.to_handle(),
+            trims,
+            params,
+            mats,
+            bounds,
+            grid_lo: lo_arr,
+            inv_span: inv_arr,
+            hashes,
+            total_bound: Bound::boxed(all_lo, all_hi, 1.0),
+        }
+    }
+}
+
+/// A compact `World + Copy` bundle of `K` GPU-baked thin sheets ready for `Sight::draw_beside`
+/// `moving` (holds only 3D texture handles + tiny 2D trim descriptors — zero control points!).
+pub struct BakedSheets<T, M, const K: u32>: Copy + GpuData {
+    pub dist: Texture3dHandle<R16Float>,
+    pub meta: Texture3dHandle<Rgba16Float>,
+    pub smp: SamplerHandle,
+    pub trims: [T; K],
+    pub params: [vec4; K],
+    pub mats: [M; K],
+    pub bounds: [Bound; K],
+    pub grid_lo: [vec3; K],
+    pub inv_span: [vec3; K],
+    pub hashes: [vec2u; K],
+    pub total_bound: Bound,
+}
+
+impl<T: SheetTrim, M: SheetMatter, const K: u32> StateHash for BakedSheets<T, M, K> {
+    fn state_hash(self, h: mut Hasher) {
+        for i in 0..K {
+            h.write_u32(self.hashes[i].x)
+            h.write_u32(self.hashes[i].y)
+            self.mats[i].state_hash(mut h)
+        }
+    }
+}
+
+impl<T: SheetTrim, M: SheetMatter, const K: u32> BakedSheets<T, M, K> {
+    fn slot_uvw(self, slot: u32, p: vec3) -> vec3 {
+        let t = clamp((p - self.grid_lo[slot]) * self.inv_span[slot], vec3(0.0), vec3(1.0))
+        let z_tex = f32(slot * PROXY_D) + 0.5 + t.z * f32(PROXY_D - 1)
+        vec3(
+            (0.5 + t.x * f32(PROXY_W - 1)) / f32(PROXY_W),
+            (0.5 + t.y * f32(PROXY_H - 1)) / f32(PROXY_H),
+            z_tex / f32(MAX_SHEETS * PROXY_D),
+        )
+    }
+
+    fn slot_distance(self, slot: u32, p: vec3) -> f32 {
+        let b_box = self.bounds[slot]
+        let p_cl = clamp(p, b_box.lo, b_box.hi)
+        let b = length(p - p_cl)
+        // Skip 3D texture fetches when well outside the AABB (`> 8 cm`, far above any pixel
+        // footprint hit threshold so rays never falsely terminate on the empty AABB wall).
+        if b > 0.08 {
+            return b
+        }
+        let uvw = self.slot_uvw(slot, p_cl)
+        let d_mid = self.dist.sample_level(self.smp, uvw)
+        let m = self.meta.sample_level(self.smp, uvw)
+        let params = self.params[slot]
+        let d_pat = self.trims[slot].eval_trim(m.xy, params.z, params.w)
+        let d_sheet = thin_sheet_distance(d_mid, d_pat, params.x, params.y)
+        // `m.w` stores the non-negative Euclidean distance `||p - S(u*, v*)||` to the real patch
+        // midsurface, preventing phantom zero-crossings where tangent-plane `d_mid` crosses zero
+        // in empty air or across curved-panel trilinear UV interpolation.
+        let d_euclid = m.w - params.x - 0.005
+        max(b, max(d_sheet, d_euclid) * 0.72)
+    }
+}
+
+impl<T: SheetTrim, M: SheetMatter, const K: u32> Surface for BakedSheets<T, M, K> {
+    fn distance(self, p: vec3) -> f32 {
+        var best: f32 = 1.0e30
+        for i in 0..K {
+            let lb = self.bounds[i].below(p)
+            if lb < best {
+                best = min(best, self.slot_distance(i, p))
+            }
+        }
+        best
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let tb = self.total_bound.below(p)
+        if tb >= most {
+            return tb
+        }
+        var best = most
+        for i in 0..K {
+            let lb = self.bounds[i].below(p)
+            if lb < best {
+                best = min(best, self.slot_distance(i, p))
+            }
+        }
+        best
+    }
+
+    /// Explicit closure-free tetrahedral gradient (required for GPU structs carrying texture handles).
+    fn gradient(self, p: vec3) -> vec3 {
+        let e: f32 = 0.0005
+        let k0 = vec3(1.0, -1.0, -1.0)
+        let k1 = vec3(-1.0, -1.0, 1.0)
+        let k2 = vec3(-1.0, 1.0, -1.0)
+        let k3 = vec3(1.0, 1.0, 1.0)
+        (k0 * self.distance(p + k0 * e) +
+            k1 * self.distance(p + k1 * e) +
+            k2 * self.distance(p + k2 * e) +
+            k3 * self.distance(p + k3 * e)) * (0.25 / e)
+    }
+
+    fn bound(self) -> Bound {
+        self.total_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        let c = b.center()
+        let r = length(b.half())
+        let d = self.distance(c)
+        Interval { lo: d - r, hi: d + r }
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        let c = at(over.center())
+        let r = length(over.half()) * stretch
+        let d = self.distance(c)
+        Pruned { live, range: Interval { lo: d - r, hi: d + r } }
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<T: SheetTrim, M: SheetMatter, const K: u32> Field<Substance> for BakedSheets<T, M, K> {
+    fn channels(self, p: vec3) -> Substance {
+        var best: f32 = 1.0e30
+        var best_i: u32 = 0
+        for i in 0..K {
+            let lb = self.bounds[i].below(p)
+            if lb < best {
+                let d = self.slot_distance(i, p)
+                if d < best {
+                    best = d
+                    best_i = i
+                }
+            }
+        }
+        let uvw = self.slot_uvw(best_i, clamp(p, self.bounds[best_i].lo, self.bounds[best_i].hi))
+        let d_mid = self.dist.sample_level(self.smp, uvw)
+        let m = self.meta.sample_level(self.smp, uvw)
+        let params = self.params[best_i]
+        let d_pat = self.trims[best_i].eval_trim(m.xy, params.z, params.w)
+        let depth = smoothstep(0.0008, -0.0008, d_mid)
+        let uv = vec2(m.x * params.z, m.y * params.w)
+        let edge = max(-d_pat, 0.0)
+        self.mats[best_i].shade_sheet(p, uv, depth, m.z, edge)
+    }
+
+    fn channels_filtered(self, p: vec3, _width: vec3) -> Substance {
+        self.channels(p)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.mats[0].sheet_facts()
+    }
+}
+
+impl<T: SheetTrim, M: SheetMatter, const K: u32> Physical for BakedSheets<T, M, K> {
+    fn materials(self, out: mut Vec<Material>) {
+        out.push(self.mats[0].sheet_material())
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        self.mats[0].sheet_material().density
+    }
+}
+
+impl<T: SheetTrim, M: SheetMatter, const K: u32> World for BakedSheets<T, M, K> {
+    type Field = BakedSheets<T, M, K>
+
+    fn field(self) -> BakedSheets<T, M, K> {
+        self
+    }
+
+    fn count(self) -> u32 {
+        K
+    }
+
+    fn things(self, out: mut Vec<Thing>) {
+        for i in 0..K {
+            let st = u64(self.hashes[i].x) | (u64(self.hashes[i].y) << 32)
+            out.push(Thing { bound: self.bounds[i], state: st })
+        }
+    }
+
+    fn each<X: Things>(self, _first: u32, _to: mut X) {
+        // GPU-backed non-emissive thin-sheet proxy: never registers point/area light emitters on CPU.
+    }
+}

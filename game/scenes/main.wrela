@@ -47,6 +47,7 @@
 //     wrela build game/scenes -o <out> [--set SCENE=21] [--set VIEW=0] [--set JUDGE=true]
 
 use engine::judge::audit::{Auditing, auditing, each, whole}
+use engine::march::sheet_proxy::{SheetProxy, sheet_proxy}
 use engine::march::sight::{Sight, sight}
 use engine::matter::edits::{WorldEdits, edit_capsule_sub, edit_sphere_add, edit_sphere_sub, edited, world_edits}
 use engine::matter::matter::{Matter, matter}
@@ -89,8 +90,8 @@ use world::chair::chair
 use world::citadel::{citadel, marble_column}
 use world::creature::{Creature, creature, creature_body, limbs, limbs_placed, wand, wand_placed}
 use world::garb::{
-    CasterCloth, caster_cloth_init, caster_cloth_settled, caster_cloth_step, caster_garb_cloth,
-    caster_garb_still,
+    CasterCloth, caster_cloth_init, caster_cloth_materials, caster_cloth_patches,
+    caster_cloth_settled, caster_cloth_step, caster_garb_cloth, caster_garb_still,
 }
 use world::grimoire::grimoire
 use world::human::{human_body, reach_pose, squat_pose, stride_pose, turnaround_pose}
@@ -284,9 +285,11 @@ pub struct Program {
     /// Settle-triggered span timing state (`SPAN_RUN > 0`).
     span_began: u32,
     span_done: bool,
-    /// Persistent stateful cloth simulation for continuous 60 fps clothed locomotion (`SCENE 21`).
+    /// Persistent stateful cloth simulation for continuous 60 fps clothed locomotion (`SCENE 22`).
     caster_cloth: CasterCloth,
     caster_cloth_ready: bool,
+    /// GPU narrow-band thin-shell proxy atlas for flowing `DrapedPatch` cloth panels.
+    sheets: SheetProxy,
 }
 
 pub fn init() -> Program {
@@ -306,6 +309,7 @@ pub fn init() -> Program {
         span_done: false,
         caster_cloth: caster_cloth_init(turnaround_pose(), Quat::identity(), vec3(0.0)),
         caster_cloth_ready: false,
+        sheets: sheet_proxy(),
     }
 }
 
@@ -943,16 +947,21 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
         // actuation stress sheets, and 60 fps locomotion views.
         let s_sky = studio_sky(vec3(0.68, 0.56, 0.48))
         let s_look = photo(EXPOSURE * 1.04)
-        if VIEW == 18 || (VIEW >= 22 && VIEW <= 29) {
+        if VIEW == 18 || (VIEW >= 22 && VIEW <= 30) {
             // Unified clothed human rendered through the engine's one store path (`Sight::draw_beside`):
             // 19-part `LinkedJoined` body (real `human_body` + rigid garments) in `Store`, and
-            // physics-draped cloth in `moving`.
-            let mode = if VIEW == 18 { 3 } else { VIEW - 22 }
+            // SDF-colliding XPBD `DrapedPatch` panels baked into GPU `SheetProxy` (`VIEW 30` = direct
+            // slow-reference `DrapedPatch` on the `VIEW 25` 3/4 camera for proxy-vs-reference parity).
+            let is_direct_ref = VIEW == 30
+            let mode = if VIEW == 18 || is_direct_ref { 3 } else { VIEW - 22 }
             let pose = if mode == 7 { stride_pose() } else { turnaround_pose() }
             let wind = if mode == 7 { vec3(0.14, 0.0, -3.4) } else { vec3(0.08, 0.0, -0.18) }
-            let cloth = caster_cloth_settled(pose, Quat::identity(), vec3(0.0), wind: wind, t: 1.4)
+            if !p.caster_cloth_ready {
+                p.caster_cloth = caster_cloth_settled(pose, Quat::identity(), vec3(0.0), wind: wind, t: 1.4)
+                p.caster_cloth_ready = true
+            }
+            let cloth = p.caster_cloth
             let still_world = one(studio_floor()).and(caster_garb_still(pose, Quat::identity(), vec3(0.0)))
-            let moving_world = caster_garb_cloth(cloth)
             let eye = if mode == 0 {
                 Eye { at: vec3(0.0, 0.94, 3.55), toward: vec3(0.0, 0.88, 0.0), wide: 0.56 }
             } else if mode == 1 {
@@ -970,10 +979,16 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             } else {
                 Eye { at: vec3(-2.75, 0.94, 1.95), toward: vec3(0.0, 0.86, -0.08), wide: 0.56 }
             }
-            drawn = p.sight.draw_beside(still_world, moving_world, NoMedium {}, NoSwarm {}, s_sky, s_look, eye, width, height)
+            if is_direct_ref {
+                let moving_ref = caster_garb_cloth(cloth)
+                drawn = p.sight.draw_beside(still_world, moving_ref, NoMedium {}, NoSwarm {}, s_sky, s_look, eye, width, height)
+            } else {
+                let moving_proxy = p.sheets.bake_all(caster_cloth_patches(cloth), caster_cloth_materials())
+                drawn = p.sight.draw_beside(still_world, moving_proxy, NoMedium {}, NoSwarm {}, s_sky, s_look, eye, width, height)
+            }
         } else if VIEW == 19 || VIEW == 20 || VIEW == 21 {
-            // Persistent continuous 60 fps physics-draped clothed caster sprinting at 4.2 m/s,
-            // drawn through `Sight::draw_beside` (`Store` + `moving` cloth).
+            // Persistent continuous 60 fps SDF-colliding XPBD clothed caster sprinting at 4.2 m/s,
+            // drawn through `Sight::draw_beside` (`Store` + GPU `SheetProxy` cloth).
             let st = mind_athletic_run(4.2)
             let gf0 = human_run(0.0, st, treadmill: true)
             let fi = (p.frames + 15) % 16
@@ -985,46 +1000,39 @@ pub fn frame(p: mut Program, time: f32, width: u32, height: u32) {
             let gf = human_run(sim_t, st, treadmill: true)
             let wind = vec3(0.10, 0.0, -3.4)
             let cloth = if VIEW == 19 {
-                let steps: u32 = 48
-                let dt = 1.0 / 120.0
+                let steps: u32 = 28
+                let dt = 1.0 / 60.0
                 let t_start = sim_t - f32(steps) * dt
                 let p_init = human_run(t_start, st, treadmill: true).pose
                 var c = caster_cloth_init(p_init, Quat::identity(), vec3(0.0))
                 for s in 0..steps {
                     let ts = t_start + f32(s + 1) * dt
                     let ps = human_run(ts, st, treadmill: true).pose
-                    caster_cloth_step(mut c, ps, Quat::identity(), vec3(0.0), wind, ts, dt)
+                    caster_cloth_step(mut c, ps, Quat::identity(), vec3(0.0), wind, ts, dt, substeps: 3)
                 }
                 c
             } else {
                 if !p.caster_cloth_ready {
-                    let warm: u32 = 60
-                    let dt = 1.0 / 120.0
+                    let warm: u32 = 30
+                    let dt = 1.0 / 60.0
                     let t_start = sim_t - f32(warm) * dt
                     let p_init = human_run(t_start, st, treadmill: true).pose
                     p.caster_cloth = caster_cloth_init(p_init, Quat::identity(), vec3(0.0))
                     for s in 0..warm {
                         let ts = t_start + f32(s + 1) * dt
                         let ps = human_run(ts, st, treadmill: true).pose
-                        caster_cloth_step(mut p.caster_cloth, ps, Quat::identity(), vec3(0.0), wind, ts, dt)
+                        caster_cloth_step(mut p.caster_cloth, ps, Quat::identity(), vec3(0.0), wind, ts, dt, substeps: 3)
                     }
                     p.caster_cloth_ready = true
                 } else if p.frames >= 2 {
-                    let prev_t = f32(p.frames - 2) / 60.0
-                    let substeps: u32 = 3
-                    let sub_dt = (1.0 / 60.0) / f32(substeps)
-                    for s in 0..substeps {
-                        let ts = prev_t + f32(s + 1) * sub_dt
-                        let ps = human_run(ts, st, treadmill: true).pose
-                        caster_cloth_step(mut p.caster_cloth, ps, Quat::identity(), vec3(0.0), wind, ts, sub_dt)
-                    }
+                    caster_cloth_step(mut p.caster_cloth, gf.pose, Quat::identity(), vec3(0.0), wind, sim_t, 1.0 / 60.0, substeps: 3)
                 }
                 p.caster_cloth
             }
             let tile_z = -((gf.travel_z * 2.0 - floor(gf.travel_z * 2.0)) * 0.5)
             let floor = one(studio_floor().translate(vec3(0.0, 0.0, tile_z)))
             let still_world = floor.and(caster_garb_still(gf.pose, Quat::identity(), vec3(0.0)))
-            let moving_world = caster_garb_cloth(cloth)
+            let moving_world = p.sheets.bake_all(caster_cloth_patches(cloth), caster_cloth_materials())
             let eye = if VIEW == 19 {
                 if fi < 8 {
                     Eye { at: vec3(-3.75, 0.92, -0.05), toward: vec3(0.0, 0.88, -0.10), wide: 0.56 }

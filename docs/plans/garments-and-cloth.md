@@ -154,7 +154,7 @@ Purpose: replace rigid cylindrical tubes and world-space weave noise with anatom
 - Behind-the-shoulder renders show clear luminance separation across hood, shoulders, torso, waist, and legs, with zero weave swimming in motion.
 - `tools/w test` and `tools/w check` pass.
 
-## 8. Phase 3: SDF-colliding woven cloth and smooth draped patches
+## 8. Phase 3: SDF-colliding woven cloth and smooth draped patches — Done (2026-12-03)
 
 Purpose: replace polar skirts, triangle soups, and manual capsules with real woven cloth colliding against the human SDF and drawing cleanly in `Sight::draw_beside` at 60 fps.
 
