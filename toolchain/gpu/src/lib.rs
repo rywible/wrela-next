@@ -1,44 +1,18 @@
-//! The native host's GPU, straight on the machine's own API: Metal on Apple's machines
-//! ([`metal`], objc2-metal), Vulkan everywhere else ([`vulkan`], ash). One small API in front of
-//! both, cut to what the host does (`wrela_host`'s `gpu.rs`): a device and its limits; buffers,
-//! textures and samplers; bind groups laid out as the compiler binds them
-//! ([`wrela_abi::metal`], [`wrela_abi::vulkan`]); compute and render pipelines from the
-//! compiler's own shaders (MSL text, SPIR-V words); command encoders with compute and render
-//! passes, copies and timestamps; submissions, their completion, and reads back.
-//!
-//! Its shape is wgpu's, which the host ran on before (toolchain 0.33's backend change), so the
-//! host's logic moved over unchanged: queue writes are staged and land before the next
-//! submission, as wgpu's do; a render pass's draws are recorded where it ends. What wgpu decided
-//! for the host (hazards and barriers, memory, the binding model) is decided here, and said:
-//!
-//! - **The table.** Every texture view and sampler has an index in the device's one table
-//!   (`wrela_abi::table`), given when it's made. A bind group's textures and samplers that its
-//!   layout says the table holds are not bound: their indices go into a block of bytes the
-//!   group sets with its buffers (push constants, `setBytes`), and the group says what they are
-//!   for the hazards between commands (and, on Metal, their residency).
-//! - **Hazards.** Metal's resources are tracked: Metal orders what reads after what writes.
-//!   Vulkan's aren't: a tracker of each buffer's and each texture subresource's last use
-//!   inserts the barriers (and image layouts) each command needs.
-//! - **Memory.** Both machines are unified: a mapped buffer is the GPU's own, read in place once
-//!   its submission is done.
-//!
-//! The one crate that may use `unsafe`: every call into the GPU's API is here.
+//! The native host's single WebGPU runtime ([`webgpu`], backed by `wgpu` over Metal on macOS
+//! and Vulkan on Linux). One small API in front of WebGPU, cut to what `wrela-host` does: a
+//! device and its limits; buffers, textures and samplers; bind groups matching WGSL `@group(0)
+//! @binding(b)` (`wrela_abi::manifest::layout`); compute and render pipelines compiled from
+//! standard WGSL modules; command encoders with compute and render passes, copies and timestamps;
+//! submissions, their completion, and readbacks.
 
 use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
-pub use wrela_abi::manifest::{Blend, Cull, DepthBias, DepthState};
+pub use wrela_abi::manifest::{Blend, Cull, DepthBias, DepthState, Stages};
 pub use wrela_abi::stream::{Compare, TextureFormat};
 
-#[cfg(target_vendor = "apple")]
-pub mod metal;
-#[cfg(target_vendor = "apple")]
-pub use metal as backend;
-
-#[cfg(not(target_vendor = "apple"))]
-pub mod vulkan;
-#[cfg(not(target_vendor = "apple"))]
-pub use vulkan as backend;
+pub mod webgpu;
+pub use webgpu as backend;
 
 pub use backend::{
     BindGroup, BindGroupLayout, Buffer, CommandBuffer, CommandEncoder, ComputePass,
@@ -51,8 +25,6 @@ pub const CLOCK_KEPT: usize = 4096;
 
 /// How a surface's frames reach the display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-/// On Metal every mode presents as `Fifo`: turning display sync off was followed twice by
-/// WindowServer hanging (see `metal.rs`).
 pub enum PresentMode {
     /// In order, one each refresh: no tearing, a frame may wait for a refresh (vsync).
     Fifo,
@@ -126,8 +98,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// The screen's format: `wrela_abi::manifest::SCREEN_FORMAT`, rgba8unorm.
 pub const SCREEN_FORMAT: TextureFormat = TextureFormat::Rgba8;
 
-/// The alignment of a buffer-to-texture copy's rows, in bytes (WebGPU's, which the host pads
-/// its uploads to: both APIs take it).
+/// The alignment of a buffer-to-texture copy's rows, in bytes (WebGPU's spec requirement).
 pub const COPY_BYTES_PER_ROW_ALIGNMENT: u32 = 256;
 
 /// The alignment of a buffer copy's offsets and sizes, in bytes.
@@ -144,9 +115,10 @@ pub enum DeviceType {
     Other,
 }
 
-/// Which API a device is driven through.
+/// Which underlying native driver `wgpu` selected for WebGPU execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
+    WebGpu,
     Metal,
     Vulkan,
 }
@@ -192,7 +164,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// WebGPU's default limits (the WebGPU specification's limits table): what a browser's
+    /// WebGPU's default limits (the WebGPU 1.0 specification's limits table): what a browser's
     /// device has unless it asks for more.
     pub fn webgpu_defaults() -> Limits {
         Limits {
@@ -242,12 +214,18 @@ pub struct DeviceOptions {
     pub allow_software: bool,
     /// The optional features to open it with where it has them (all of them, unless masked).
     pub features: Option<Vec<String>>,
+    /// Strict WebGPU 1.0 core mode (`wgpu::Limits::default()`, `wgpu::Features::empty()`):
+    /// catches any accidental reliance on native limits or optional extensions.
+    pub core_only: bool,
 }
 
 impl DeviceOptions {
     /// Of the optional features a device `found`, those it opens with: every one, or only those
-    /// [`DeviceOptions::features`] names.
+    /// [`DeviceOptions::features`] names (or none if `core_only`).
     pub(crate) fn features_of(&self, found: Vec<&'static str>) -> Features {
+        if self.core_only {
+            return Features::default();
+        }
         let found = Features(found);
         match &self.features {
             Some(keep) => found.filtered(|f| keep.iter().any(|k| k == f)),
@@ -273,18 +251,6 @@ pub enum TextureDimension {
     D3,
 }
 
-impl TextureDimension {
-    /// A copy's third coordinate (`TextureCopy::origin[2]`, or an extent's third) as `(layers,
-    /// depth)`: a 2D texture's is its layers, a 3D texture's its depth; the other is `other` (0
-    /// for an origin, 1 for an extent).
-    pub(crate) fn split(self, third: u32, other: u32) -> (u32, u32) {
-        match self {
-            TextureDimension::D2 => (third, other),
-            TextureDimension::D3 => (other, third),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextureUsage {
     pub sampled: bool,
@@ -293,8 +259,8 @@ pub struct TextureUsage {
     pub copy_src: bool,
     pub copy_dst: bool,
     /// Render-pass-only transient attachment: never sampled, copied, or preserved across passes.
-    /// Lowers to `MTLStorageMode::Memoryless` on Metal and `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`
-    /// (with `LAZILY_ALLOCATED` fallback) on Vulkan.
+    /// Lowers to `wgpu::TextureUsages::TRANSIENT_ATTACHMENT` (`MTLStorageMode::Memoryless` /
+    /// `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`).
     pub transient: bool,
 }
 
@@ -339,9 +305,6 @@ pub struct SamplerDesc {
     pub anisotropy: u16,
     pub compare: Option<Compare>,
 }
-
-/// The shader stages that see a binding.
-pub use wrela_abi::metal::Stages;
 
 /// How a shader reads a sampled texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -389,34 +352,16 @@ impl BindingType {
             BindingType::Uniform { dynamic: true, .. } | BindingType::Storage { dynamic: true, .. }
         )
     }
-
-    /// Which of a Metal stage's argument tables it takes a slot of: 0 buffers, 1 textures, 2
-    /// samplers (`wrela_abi::metal::Table`'s order).
-    pub fn table(self) -> u8 {
-        match self {
-            BindingType::Uniform { .. } | BindingType::Storage { .. } => 0,
-            BindingType::Texture { .. } | BindingType::StorageTexture { .. } => 1,
-            BindingType::Sampler { .. } => 2,
-        }
-    }
 }
 
-/// An entry of bind group 0's layout: the pipeline's binding number, the stages that see it, and
-/// what it is. A layout's entries come in ascending binding order: Vulkan numbers each by its
-/// place among them (`wrela_abi::vulkan::descriptor`), Metal gives each a slot of its table in
-/// each stage that sees it (`wrela_abi::metal::slots`). A texture or sampler reached through the
-/// device's table (`wrela_abi::table`) takes no slot or descriptor: its index goes into the
-/// group's block at `index_at`.
+/// An entry of bind group 0's layout: the pipeline's WGSL `@binding(b)` number, the stages that
+/// see it, and what it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LayoutEntry {
     pub binding: u32,
     pub visibility: Stages,
     pub ty: BindingType,
-    /// The byte of the block of indices that holds its index in the device's table, where the
-    /// table holds it.
-    pub index_at: Option<u32>,
-    /// True for atomic-only diagnostic buffers (such as `Entry::DebugFlag`) that GPU passes never
-    /// read back within the same compute encoder, so they do not force intra-encoder barriers.
+    /// True for atomic-only diagnostic buffers (`Entry::DebugFlag`).
     pub order_independent: bool,
 }
 
@@ -544,123 +489,7 @@ pub struct RenderPassDesc<'a> {
 /// completed count is past it.
 pub type SubmissionIndex = u64;
 
-// ---- what both backends share -------------------------------------------------------------------
-
 /// `m` locked, whether or not a thread panicked holding it.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// How many views and samplers the device's table (`wrela_abi::table`) holds at once (fewer where
-/// a Vulkan device's limits say so).
-pub(crate) const TABLE_LEN: u32 = 1 << 16;
-
-/// The free indices of the device's table: those let go, and the next never used.
-pub(crate) struct IndexPool {
-    len: u32,
-    free: Mutex<(Vec<u32>, u32)>,
-}
-
-impl IndexPool {
-    /// A pool of the indices `0..len`.
-    pub(crate) fn new(len: u32) -> IndexPool {
-        IndexPool { len, free: Mutex::new((Vec::new(), 0)) }
-    }
-
-    /// A free index: one let go, else the next never used.
-    pub(crate) fn take(&self) -> u32 {
-        let mut f = lock(&self.free);
-        match f.0.pop() {
-            Some(i) => i,
-            None => {
-                let i = f.1;
-                assert!(i < self.len, "the table of views and samplers is full");
-                f.1 += 1;
-                i
-            }
-        }
-    }
-
-    pub(crate) fn give_back(&self, index: u32) {
-        lock(&self.free).0.push(index);
-    }
-}
-
-/// A host-visible buffer of the staging belt.
-pub(crate) trait StagingBuffer: Clone {
-    /// Its bytes.
-    fn size(&self) -> u64;
-
-    /// Copies `data` into it at `at`.
-    ///
-    /// # Safety
-    /// It holds `at + data.len()` bytes, and no submission uses them.
-    unsafe fn write(&self, at: u64, data: &[u8]);
-}
-
-/// The least a staging buffer holds.
-const BELT_CHUNK: u64 = 4 << 20;
-
-/// How many free staging buffers the belt keeps for reuse; past them, the free ones go.
-const BELT_KEPT_FREE: usize = 8;
-
-/// The staging belt: the buffer this submission's writes go into (and how much of it they
-/// fill), the full ones this submission also uses, and those earlier submissions use or used.
-pub(crate) struct Belt<B> {
-    current: Option<(B, u64)>,
-    filled: Vec<B>,
-    in_flight: Vec<(SubmissionIndex, B)>,
-    free: Vec<B>,
-}
-
-impl<B> Default for Belt<B> {
-    fn default() -> Belt<B> {
-        Belt { current: None, filled: Vec::new(), in_flight: Vec::new(), free: Vec::new() }
-    }
-}
-
-impl<B: StagingBuffer> Belt<B> {
-    /// `data` copied into the belt at an offset aligned to `align`: the buffer and the offset,
-    /// which the next submission copies from. A buffer it needs and hasn't free is `make(len)`.
-    pub(crate) fn stage(
-        &mut self,
-        data: &[u8],
-        align: u64,
-        make: impl FnOnce(u64) -> B,
-    ) -> (B, u64) {
-        let need = data.len() as u64;
-        let (buffer, at) = match self.current.take() {
-            Some((b, used)) if used.next_multiple_of(align) + need <= b.size() => {
-                (b, used.next_multiple_of(align))
-            }
-            other => {
-                if let Some((b, _)) = other {
-                    self.filled.push(b);
-                }
-                let free = self.free.iter().position(|b| b.size() >= need);
-                let b = match free {
-                    Some(k) => self.free.swap_remove(k),
-                    None => make(need.max(BELT_CHUNK).next_power_of_two()),
-                };
-                (b, 0)
-            }
-        };
-        // SAFETY: the buffer holds `at + need` bytes; no submission uses this part of it yet.
-        unsafe { buffer.write(at, data) };
-        self.current = Some((buffer.clone(), at + need));
-        (buffer, at)
-    }
-
-    /// The buffers submission `index` uses go in flight with it; those of submissions up to
-    /// `done` are free again.
-    pub(crate) fn turn(&mut self, index: SubmissionIndex, done: SubmissionIndex) {
-        let current = self.current.take().map(|c| c.0);
-        let used: Vec<_> = self.filled.drain(..).chain(current).collect();
-        self.in_flight.extend(used.into_iter().map(|b| (index, b)));
-        let (ready, busy): (Vec<_>, Vec<_>) =
-            self.in_flight.drain(..).partition(|(i, _)| *i <= done);
-        self.in_flight = busy;
-        self.free.extend(ready.into_iter().map(|(_, b)| b));
-        self.free.truncate(BELT_KEPT_FREE);
-    }
 }

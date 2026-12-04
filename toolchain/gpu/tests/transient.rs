@@ -14,6 +14,7 @@ fn transient_depth_and_dont_care_store_render_cleanly() {
         label: "transient_test".to_string(),
         allow_software: true,
         features: None,
+        core_only: false,
     }) {
         Ok(d) => d,
         Err(e) => {

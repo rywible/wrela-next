@@ -40,6 +40,22 @@ pub const ALLOW_SOFTWARE: &str = "WRELA_ALLOW_SOFTWARE";
 pub fn software_allowed() -> bool {
     std::env::var(ALLOW_SOFTWARE).is_ok_and(|v| v == "1")
 }
+
+/// Environment variable that forces strict WebGPU 1.0 core mode (`wgpu::Limits::default()`,
+/// `wgpu::Features::empty()`), matching `wrela-host --webgpu-core-only`.
+pub const WEBGPU_CORE_ONLY: &str = "WRELA_WEBGPU_CORE_ONLY";
+
+static FORCE_CORE_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_webgpu_core_only(on: bool) {
+    FORCE_CORE_ONLY.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn webgpu_core_only() -> bool {
+    FORCE_CORE_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+        || std::env::var(WEBGPU_CORE_ONLY).is_ok_and(|v| v == "1")
+}
 #[cfg(feature = "gpu")]
 mod handover;
 #[cfg(feature = "gpu")]

@@ -7,9 +7,9 @@ fn every_shader_is_checked_and_each_failure_named() {
     let dir = package(
         "shaders-checked",
         &[
-            ("pipeline_0.metal", "kernel void k() {}\n"),
-            ("pipeline_1.metal", "kernel void k() {}\n"),
-            ("pipeline_2.metal", "kernel void k( {\n"),
+            ("pipeline_0.wgsl", "@compute @workgroup_size(1) fn k() {}\n"),
+            ("pipeline_1.wgsl", "@compute @workgroup_size(1) fn k() {}\n"),
+            ("pipeline_2.wgsl", "@compute @workgroup_size(1) fn k( {\n"),
             ("manifest.json", "{}"),
         ],
     );
@@ -22,7 +22,7 @@ fn every_shader_is_checked_and_each_failure_named() {
         return;
     }
     assert_eq!(code, Some(1), "{said}");
-    assert!(said.contains("FAILED pipeline_2.metal"), "{said}");
+    assert!(said.contains("FAILED pipeline_2.wgsl"), "{said}");
     assert!(!said.contains("FAILED pipeline_0") && !said.contains("FAILED pipeline_1"), "{said}");
     assert!(said.contains("shaders: 2 of 3 pass"), "{said}");
 }

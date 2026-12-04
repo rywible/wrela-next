@@ -296,7 +296,7 @@ fn filtered_builtins_are_their_footprints_average_on_the_gpu() {
 fn a_depth_behind_its_triangle_is_metals_conservative_depth() {
     let dir = wrela_tests::repo_root().join("toolchain/tests/depth-behind");
     let msl = |dir: &Path| -> Vec<String> {
-        let built = wrela_tests::build_for(dir, wrela_abi::Target::Metal)
+        let built = wrela_tests::build_for(dir, wrela_abi::Target::WebGpu)
             .unwrap_or_else(|e| panic!("doesn't build:\n{e}"));
         built
             .files

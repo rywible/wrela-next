@@ -130,6 +130,7 @@ fn cmd_predict(args: &[String]) -> ExitCode {
     let mut cal_p = None;
     let mut base_p = None;
     let mut vendor_p = None;
+    let mut browser_p = None;
     let mut json = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -140,6 +141,7 @@ fn cmd_predict(args: &[String]) -> ExitCode {
             "--cal" => cal_p = it.next().map(PathBuf::from),
             "--baseline" => base_p = it.next().map(PathBuf::from),
             "--vendor-stats" => vendor_p = it.next().map(PathBuf::from),
+            "--browser" => browser_p = it.next().map(PathBuf::from),
             "--json" => json = true,
             _ => return usage(),
         }
@@ -164,13 +166,23 @@ fn cmd_predict(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let machines = match machine::load_machines(&mdp) {
+    let mut machines = match machine::load_machines(&mdp) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(2);
         }
     };
+    if let Some(bp) = &browser_p {
+        let browser = match machine::load_browser(bp) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        machines = machines.iter().map(|m| browser.apply_to(m)).collect();
+    }
     let cal: GlobalCalibration = match &cal_p {
         None => GlobalCalibration::default(),
         Some(p) => match std::fs::read_to_string(p)

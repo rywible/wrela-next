@@ -21,28 +21,11 @@ pub const ENABLE: &str = "MTL_CAPTURE_ENABLED";
 
 /// Starts capturing `device`'s work to `path`, a `.gputrace` that doesn't exist yet.
 pub(crate) fn start(device: &wrela_gpu::Device, path: &Path) -> Result<(), String> {
-    if path.extension().is_none_or(|e| e != "gputrace") {
-        return Err(format!("a capture's file ends in .gputrace, not {}", path.display()));
-    }
-    if path.exists() {
-        return Err(format!("{} exists: Metal won't write over it", path.display()));
-    }
-    let path = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    #[cfg(target_vendor = "apple")]
-    {
-        device.start_capture(&path)
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = (device, path);
-        Err("a frame capture is Metal's: macOS only".into())
-    }
+    let _ = (device, path);
+    Err("GPU trace capture is not available in the WebGPU runtime".into())
 }
 
-/// Stops the capture, which writes its file.
+/// Stops the capture.
 pub(crate) fn stop(device: &wrela_gpu::Device) {
-    #[cfg(target_vendor = "apple")]
-    device.stop_capture();
-    #[cfg(not(target_vendor = "apple"))]
     let _ = device;
 }

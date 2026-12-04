@@ -1,48 +1,49 @@
-//! The platforms' own offline tools, run on a shader the compiler wrote: Apple's `metal`
-//! compiler on MSL (`xcrun metal -c -std=metal4.0 -Werror`), Khronos's `spirv-val` on SPIR-V
-//! (`--target-env vulkan1.3`). A writer's output that either rejects is a compiler bug, and the
-//! test suite runs every shader it builds through them ([`check`]), where the machine has them.
+//! Offline WGSL validation via external CLI binaries: `naga` (Firefox/wgpu validator) and `tint`
+//! (Chrome/Edge/Dawn validator, when installed). Keeps zero extra validator crates in `wrela`
+//! while validating every emitted WGSL module offline in `cargo test` and `tools/w check`.
 //!
-//! Each shader is checked once: a passing one leaves a mark named by its bytes' hash in a cache
-//! directory (`WRELA_SHADER_CHECKS`, else the system's temporary directory), so a test run
-//! compiles only what changed.
+//! Each shader is checked once per tool: passing modules leave a hash-named marker in
+//! `WRELA_SHADER_CHECKS` (or the system temporary directory).
 
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Which tool checks a shader, by its file's extension.
+/// Which external offline WGSL validator to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
-    /// Apple's `metal`, through `xcrun`: MSL 4.0, warnings errors.
-    Metal,
-    /// `spirv-val` for Vulkan 1.3.
-    SpirvVal,
+    /// `naga` CLI (`naga-cli`, Firefox/wgpu validator).
+    Naga,
+    /// `tint` CLI (Chrome/Edge/Dawn validator, when installed).
+    Tint,
 }
 
 impl Tool {
-    /// The target whose shaders the tool checks.
     pub fn target(self) -> wrela_abi::Target {
+        wrela_abi::Target::WebGpu
+    }
+
+    /// All validators applicable to `name` if it is a `.wgsl` file.
+    pub fn for_file(name: &str) -> Option<Tool> {
+        let (_, ext) = name.rsplit_once('.')?;
+        if ext == crate::extension(wrela_abi::Target::WebGpu) { Some(Tool::Naga) } else { None }
+    }
+
+    pub fn tag(self) -> &'static str {
         match self {
-            Tool::Metal => wrela_abi::Target::Metal,
-            Tool::SpirvVal => wrela_abi::Target::Vulkan,
+            Tool::Naga => "naga",
+            Tool::Tint => "tint",
         }
     }
 
-    /// The tool for a shader file named `name`, if it's a shader ([`crate::extension`]).
-    pub fn for_file(name: &str) -> Option<Tool> {
-        let (_, ext) = name.rsplit_once('.')?;
-        [Tool::Metal, Tool::SpirvVal].into_iter().find(|t| crate::extension(t.target()) == ext)
-    }
-
-    /// Whether this machine has the tool (asked once a process).
+    /// Whether this machine has the tool on PATH (checked once per process).
     pub fn available(self) -> bool {
-        static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static SPIRV_VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static NAGA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static TINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let (cell, probe): (_, fn() -> std::io::Result<std::process::Output>) = match self {
-            Tool::Metal => (&METAL, || Command::new("xcrun").args(["-f", "metal"]).output()),
-            Tool::SpirvVal => (&SPIRV_VAL, || Command::new("spirv-val").arg("--version").output()),
+            Tool::Naga => (&NAGA, || Command::new("naga").arg("--version").output()),
+            Tool::Tint => (&TINT, || Command::new("tint").arg("--help").output()),
         };
         *cell.get_or_init(|| probe().is_ok_and(|o| o.status.success()))
     }
@@ -54,11 +55,14 @@ fn cache_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("wrela-shader-checks"))
 }
 
-/// Checks `bytes` (a shader for `tool`) with the tool: `Ok(true)` it passed, `Ok(false)` the
-/// machine hasn't the tool, `Err` what the tool said.
+/// Validates WGSL `bytes` with `tool`: `Ok(true)` passed, `Ok(false)` tool not installed, `Err`
+/// validator diagnostic.
 pub fn check(tool: Tool, bytes: &[u8]) -> Result<bool, String> {
-    let hash = Sha256::digest(bytes);
-    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let mut h = Sha256::new();
+    h.update(tool.tag().as_bytes());
+    h.update(b":");
+    h.update(bytes);
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     let dir = cache_dir();
     let mark = dir.join(format!("{hex}.ok"));
     if mark.exists() {
@@ -68,25 +72,22 @@ pub fn check(tool: Tool, bytes: &[u8]) -> Result<bool, String> {
         return Ok(false);
     }
     let _ = std::fs::create_dir_all(&dir);
-    let ext = crate::extension(tool.target());
-    // A scratch file of this call's own: two threads checking the same bytes at once would
-    // otherwise write, read and remove one file under each other.
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let file = dir.join(format!("{hex}-{}-{call}.{ext}", std::process::id()));
-    std::fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-    let out = match tool {
-        Tool::Metal => Command::new("xcrun")
-            .args(["metal", "-c", "-std=metal4.0", "-Werror", "-o"])
-            .arg(file.with_extension("air"))
-            .arg(&file)
-            .output(),
-        Tool::SpirvVal => {
-            Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(&file).output()
+    let file = dir.join(format!("{hex}-{}-{call}.wgsl", std::process::id()));
+    let write_bytes = match tool {
+        Tool::Naga => {
+            let text = String::from_utf8_lossy(bytes);
+            crate::wgsl::strip_naga30_subgroups_enable(&text).into_owned().into_bytes()
         }
+        Tool::Tint => bytes.to_vec(),
+    };
+    std::fs::write(&file, &write_bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+    let out = match tool {
+        Tool::Naga => Command::new("naga").arg(&file).output(),
+        Tool::Tint => Command::new("tint").args(["--validate"]).arg(&file).output(),
     };
     let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_file(file.with_extension("air"));
     let out = out.map_err(|e| format!("running {tool:?}: {e}"))?;
     if !out.status.success() {
         let mut said = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -97,11 +98,13 @@ pub fn check(tool: Tool, bytes: &[u8]) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Checks every shader file among `files` (name, bytes): the first failure, naming its file.
+/// Validates every `.wgsl` file among `files` with every installed WGSL validator (`naga`, `tint`).
 pub fn check_all<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<(), String> {
     for (name, bytes) in files {
-        if let Some(tool) = Tool::for_file(name) {
-            check(tool, bytes).map_err(|e| format!("{name} fails {tool:?}:\n{e}"))?;
+        if Tool::for_file(name).is_some() {
+            for tool in [Tool::Naga, Tool::Tint] {
+                check(tool, bytes).map_err(|e| format!("{name} fails {tool:?}:\n{e}"))?;
+            }
         }
     }
     Ok(())

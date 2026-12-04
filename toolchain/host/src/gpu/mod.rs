@@ -411,8 +411,6 @@ pub(crate) struct Pipeline {
     bindings: Vec<ResourceBinding>,
     /// A debug build's: where its bounds checks' flag is bound.
     debug_flag: Option<u32>,
-    /// Where its shader reads its storage buffers' sizes, and whose.
-    sizes: Option<wrela_abi::manifest::BufferSizes>,
     /// A compute pipeline's most work an invocation, as its build states it, which a dispatch is
     /// weighed by before it runs (`crate::step`).
     bound: crate::step::Bound,
@@ -1176,6 +1174,7 @@ pub fn open_device(label: &str, keep: Option<Vec<String>>) -> Result<wrela_gpu::
         label: label.to_string(),
         allow_software: crate::software_allowed(),
         features: keep,
+        core_only: crate::webgpu_core_only(),
     })
     .map_err(|e| Error::Gpu(e.0))?;
     let info = device.info();
@@ -1264,23 +1263,21 @@ impl Gpu {
             }
         });
         let kept = |name: &str| keep.as_ref().is_none_or(|k| k.iter().any(|x| x == name));
-        let asked: Vec<String> = wrela_abi::FEATURES
-            .iter()
-            .filter(|f| **f == "timestamp-query" || **f == "indirect-first-instance" || kept(f))
-            .map(|f| f.to_string())
-            .collect();
+        let asked: Vec<String> = if crate::webgpu_core_only() {
+            Vec::new()
+        } else {
+            wrela_abi::FEATURES
+                .iter()
+                .filter(|f| **f == "timestamp-query" || **f == "indirect-first-instance" || kept(f))
+                .map(|f| f.to_string())
+                .collect()
+        };
         let device = match &shared_pool {
             Some(pool) => pool.device.clone(),
             None => open_device("wrela-host", Some(asked))?,
         };
-        // Indirect arguments include first_instance, including arguments written by a kernel.
-        // Without this feature, a non-zero value can silently discard the draw.
-        for need in
-            ["indirect-first-instance"].into_iter().chain(timestamps.then_some("timestamp-query"))
-        {
-            if !device.features().has(need) {
-                return Err(Error::Gpu(format!("{} doesn't support {need}", device.info().name)));
-            }
+        if timestamps && !device.features().has("timestamp-query") {
+            return Err(Error::Gpu(format!("{} doesn't support timestamp-query", device.info().name)));
         }
         let indirect = crate::step::Indirect::new(&device)?;
         // Pipelines are compiled for their target's limits: a device with less of any can't run
@@ -1811,15 +1808,20 @@ impl Builder {
     /// Builds metadata and bind group layout for a deferred tier-1 pipeline without compiling its
     /// shader until first use.
     fn stub(&self, p: &wrela_abi::manifest::Pipeline) -> Pipeline {
-        let layout = self.device.create_bind_group_layout(&layout_entries(p));
+        let features = self.device.features();
+        let unavailable = p.requires.iter().any(|f| !features.has(f));
+        let layout = if unavailable {
+            self.device.create_bind_group_layout(&[])
+        } else {
+            self.device.create_bind_group_layout(&layout_entries(p))
+        };
         Pipeline {
             name: p.name.as_str().into(),
-            kind: Kind::Pending,
+            kind: if unavailable { Kind::Unavailable } else { Kind::Pending },
             layout,
             uniform: p.uniform.as_ref().map(|u| (u.binding, u.size)),
             bindings: p.bindings.clone(),
             debug_flag: p.debug_flag,
-            sizes: p.sizes.clone(),
             bound: crate::step::Bound::of(p),
             screen_depths: match &p.stage {
                 Stage::Render { targets, .. } => {
@@ -1860,7 +1862,11 @@ impl Builder {
         // command that records it, naming the feature.
         let features = self.device.features();
         let unavailable = p.requires.iter().any(|f| !features.has(f));
-        let layout = self.device.create_bind_group_layout(&layout_entries(p));
+        let layout = if unavailable {
+            self.device.create_bind_group_layout(&[])
+        } else {
+            self.device.create_bind_group_layout(&layout_entries(p))
+        };
         let kind = if unavailable {
             Kind::Unavailable
         } else {
@@ -1935,7 +1941,6 @@ impl Builder {
             uniform: p.uniform.as_ref().map(|u| (u.binding, u.size)),
             bindings: p.bindings.clone(),
             debug_flag: p.debug_flag,
-            sizes: p.sizes.clone(),
             bound: crate::step::Bound::of(p),
             screen_depths: match &p.stage {
                 Stage::Render { targets, .. } => {
@@ -1953,58 +1958,35 @@ impl Builder {
     }
 }
 
-/// Bind group 0's layout of pipeline `p`, as the compiler wrote the shader's argument tables for
-/// (`wrela_abi::metal`): the same bindings, each seen by the same stages.
+/// Bind group 0's layout of pipeline `p`, matching WGSL `@group(0) @binding(b)`
+/// (`wrela_abi::manifest::layout`).
 pub(crate) fn layout_entries(p: &wrela_abi::manifest::Pipeline) -> Vec<wrela_gpu::LayoutEntry> {
-    wrela_abi::metal::layout(p)
+    wrela_abi::manifest::layout(p)
         .iter()
         .map(|e| wrela_gpu::LayoutEntry {
             binding: e.binding,
             visibility: e.visibility,
             ty: binding_type(e, p),
-            index_at: if e.table { wrela_abi::table::index_offset(p, e.binding) } else { None },
-            order_independent: matches!(e.entry, wrela_abi::metal::Entry::DebugFlag),
+            order_independent: matches!(e.entry, wrela_abi::manifest::LayoutBinding::DebugFlag),
         })
         .collect()
 }
 
-/// The uniform buffer a bind group's shader reads its storage buffers' bound sizes from
-/// (`wrela_abi::metal`): `words`, one a buffer in `BufferSizes::buffers`' order, padded to 16
-/// bytes. Staged: it lands before the submission that first binds it.
-pub(crate) fn sizes_buffer(
-    device: &wrela_gpu::Device,
-    label: &str,
-    words: impl IntoIterator<Item = u32>,
-) -> wrela_gpu::Buffer {
-    let mut bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-    bytes.resize(bytes.len().next_multiple_of(16).max(16), 0);
-    let buffer = device.create_buffer(&wrela_gpu::BufferDesc {
-        label,
-        size: bytes.len() as u64,
-        mappable: false,
-    });
-    device.write_buffer(&buffer, 0, &bytes);
-    buffer
-}
-
 /// What a layout entry of pipeline `p` binds.
 fn binding_type(
-    e: &wrela_abi::metal::LayoutEntry,
+    e: &wrela_abi::manifest::LayoutEntry,
     p: &wrela_abi::manifest::Pipeline,
 ) -> wrela_gpu::BindingType {
-    use wrela_abi::metal::Entry;
+    use wrela_abi::manifest::LayoutBinding as Entry;
     use wrela_gpu::BindingType as T;
     match e.entry {
         Entry::Uniforms { space, size } => match space {
             UniformSpace::Uniform => T::Uniform { dynamic: true, size: u64::from(size) },
-            // A uniform block held in storage (Vulkan's two-row matrices) is read at a dynamic
-            // offset too: the ring's, as a uniform's.
             UniformSpace::Storage => {
                 T::Storage { read_only: true, dynamic: true, size: u64::from(size) }
             }
         },
         Entry::DebugFlag => T::Storage { read_only: false, dynamic: false, size: 0 },
-        Entry::Sizes { .. } => T::Uniform { dynamic: false, size: 0 },
         Entry::Binding(kind) => match kind {
             BindingKind::Read | BindingKind::ReadWrite => {
                 T::Storage { read_only: kind == BindingKind::Read, dynamic: false, size: 0 }
@@ -2026,7 +2008,6 @@ fn binding_type(
             BindingKind::Sampler => T::Sampler { comparison: false, filtering: true },
             BindingKind::ComparisonSampler => T::Sampler { comparison: true, filtering: true },
             BindingKind::NonFilteringSampler => T::Sampler { comparison: false, filtering: false },
-            // Only a kernel writes a texture's texels.
             BindingKind::StorageTexture
             | BindingKind::StorageTextureArray
             | BindingKind::StorageTexture3d => {
@@ -2045,15 +2026,12 @@ impl Builder {
     /// Reports the pipeline built of `p` on stderr, in a line, as it's built
     /// ([`crate::pipeline_report`]).
     fn report(&self, p: &wrela_abi::manifest::Pipeline, source: &[u8], kind: &Kind, ms: f64) {
-        use crate::pipeline_report::{Report, line, metal};
+        use crate::pipeline_report::{Report, line};
         let report = match (&p.stage, kind) {
             (_, Kind::Unavailable) => Report::Unavailable { features: &p.requires },
-            (Stage::Compute { entry, workgroup_size }, _) => Report::Compute {
+            (Stage::Compute { workgroup_size, .. }, _) => Report::Compute {
                 workgroup: *workgroup_size,
-                metal: match (wrela_abi::Target::HERE, std::str::from_utf8(source)) {
-                    (wrela_abi::Target::Metal, Ok(text)) => metal(&self.device, text, entry),
-                    _ => Err("only Metal reports more".into()),
-                },
+                metal: Err("webgpu runtime".into()),
                 device_max: self.limits.max_compute_invocations_per_workgroup,
             },
             (Stage::Render { vertex_entry, fragment_entry, .. }, _) => Report::Render {
@@ -2066,20 +2044,8 @@ impl Builder {
             },
         };
         let bytes = source.len();
-        let vk_extra = if let Kind::Compute(cp) = kind {
-            let stats = self.device.compute_executable_stats(cp);
-            if stats.is_empty() {
-                String::new()
-            } else {
-                let joined: Vec<String> =
-                    stats.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-                format!("  vk_stats[{}]", joined.join(", "))
-            }
-        } else {
-            String::new()
-        };
         eprintln!(
-            "{}  shader {bytes} B  built in {ms:.1} ms{vk_extra}",
+            "{}  shader {bytes} B  built in {ms:.1} ms",
             line(&p.shader, &p.name, &report)
         );
     }
@@ -2468,37 +2434,6 @@ impl Gpu {
             let resource =
                 wrela_gpu::Resource::Buffer { buffer: &flag.buffer, offset: 0, size: None };
             entries.push(wrela_gpu::BindGroupEntry { binding, resource });
-        }
-        // The bound size of each storage buffer the shader reads the length of
-        // (`wrela_abi::metal`), in a uniform buffer of this bind group's own, which the bind
-        // group keeps alive.
-        // The flag's buffer: its one word, or a counting build's tallies after it.
-        let flag_bytes = self.debug_flag.as_ref().map_or(4, |f| (4 * f.words) as u32);
-        let sizes = p.sizes.as_ref().map(|s| {
-            let words = s.buffers.iter().map(|&binding| {
-                if Some(binding) == p.debug_flag {
-                    return flag_bytes;
-                }
-                let at = p.bindings.iter().position(|b| b.binding == binding);
-                let (b, resource) = match at {
-                    Some(k) => (&bindings[k], &resources[k].0),
-                    None => return 0,
-                };
-                match resource {
-                    Resource::Buffer(buffer) if b.size == 0 => {
-                        u32::try_from(buffer.size().saturating_sub(u64::from(b.offset)))
-                            .unwrap_or(u32::MAX)
-                    }
-                    _ => b.size,
-                }
-            });
-            (s.binding, sizes_buffer(&self.device, "buffer sizes", words))
-        });
-        if let Some((binding, buffer)) = &sizes {
-            entries.push(wrela_gpu::BindGroupEntry {
-                binding: *binding,
-                resource: wrela_gpu::Resource::Buffer { buffer, offset: 0, size: None },
-            });
         }
         let bg = self.device.create_bind_group(&p.layout, &entries);
         // The reverse index holds this key once per resource. Share its binding array rather

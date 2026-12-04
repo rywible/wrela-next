@@ -16,7 +16,7 @@ use wrela_tests::page;
 #[test]
 fn a_draw_is_charged_only_past_the_lines_work_or_unbounded_and_named_between() {
     let pkg = wrela_tests::repo_root().join("toolchain/tests/fuel");
-    for target in [wrela_abi::Target::Metal, wrela_abi::Target::Vulkan] {
+    for target in [wrela_abi::Target::WebGpu] {
         let limits = target.limits();
         let (fuel, line) = (limits.lane_idle_work(), limits.lane_line_work());
         assert_eq!(limits.lane_fuel(), line, "a charged lane's ceiling is an uncounted one's");
@@ -34,21 +34,17 @@ fn a_draw_is_charged_only_past_the_lines_work_or_unbounded_and_named_between() {
             let most = p.work.iter().flatten().copied().max().unwrap_or(0);
             assert_eq!(p.debug_flag.is_some(), counted, "{target:?} {}: {:?}", p.name, p.work);
             assert_eq!(named(&p.name), !counted && most > fuel, "{target:?} {}", p.name);
-            if target == wrela_abi::Target::Metal {
-                let (_, b) = built.files.iter().find(|(n, _)| *n == p.shader).expect("shader");
-                assert_eq!(
-                    String::from_utf8_lossy(b).contains("wrela_fuel"),
-                    counted,
-                    "{}",
-                    p.name
-                );
-            }
+            let (_, b) = built.files.iter().find(|(n, _)| *n == p.shader).expect("shader");
+            assert_eq!(
+                String::from_utf8_lossy(b).contains("wrela_fuel"),
+                counted,
+                "{}",
+                p.name
+            );
         }
         let p = |name: &str| manifest.pipelines.iter().find(|p| p.name == name).expect(name);
         assert!(p("cover+march").debug_flag.is_some(), "{target:?}: no bound, so charged");
-        if target == wrela_abi::Target::Metal {
-            assert!(named("cover+under_line") && p("cover+over_line").debug_flag.is_some());
-        }
+        assert!(named("cover+under_line") && p("cover+over_line").debug_flag.is_some());
     }
 }
 

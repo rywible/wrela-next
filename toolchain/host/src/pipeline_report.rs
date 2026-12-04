@@ -96,37 +96,10 @@ pub(crate) fn line(shader: &str, name: &str, report: &Report) -> String {
 
 /// Metal's account of the compute pipeline of the MSL `source`'s kernel `entry`; an error
 /// saying why there's none, on another backend among them.
+#[allow(dead_code)]
 pub(crate) fn metal(device: &wrela_gpu::Device, msl: &str, entry: &str) -> Result<Metal, String> {
-    #[cfg(target_vendor = "apple")]
-    {
-        // The MSL writer caps the kernel at its workgroup
-        // (`[[max_total_threads_per_threadgroup(N)]]`), so as built its max is the workgroup's
-        // size unless registers hold it below that. Without the cap, Metal says how many
-        // threads its registers allow.
-        let built = device.kernel_report(msl, entry).map_err(|e| e.0)?;
-        let cap = msl
-            .find("[[max_total_threads_per_threadgroup(")
-            .and_then(|at| Some(at..at + msl[at..].find(")]] ")? + ")]] ".len()));
-        let uncapped = match cap {
-            Some(cap) => {
-                let mut text = msl.to_string();
-                text.replace_range(cap, "");
-                device.kernel_report(&text, entry).map_err(|e| e.0)?.max_threads
-            }
-            None => built.max_threads,
-        };
-        Ok(Metal {
-            simd: built.simd,
-            max_threads: built.max_threads,
-            uncapped,
-            threadgroup_memory: built.threadgroup_memory,
-        })
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = (device, msl, entry);
-        Err("only Metal reports more".into())
-    }
+    let _ = (device, msl, entry);
+    Err("webgpu runtime".into())
 }
 
 #[cfg(test)]

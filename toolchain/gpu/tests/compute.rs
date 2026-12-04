@@ -2,9 +2,7 @@
 //! a buffer and read back. Run with `cargo test -p wrela-gpu -- --ignored` (under the machine's
 //! GPU lock: tools/gpulock.py).
 
-use wrela_abi::manifest::{
-    BindingKind, BindingStage, BufferSizes, Pipeline, ResourceBinding, Stage,
-};
+use wrela_abi::manifest::{BindingKind, BindingStage, Pipeline, ResourceBinding, Stage};
 use wrela_gpu::*;
 use wrela_ir::{BinOp, BuiltinInput, Scalar};
 use wrela_shader::build::Builder;
@@ -65,39 +63,17 @@ fn a_kernel_writes_a_buffer_the_cpu_reads_back() {
         device.create_buffer(&BufferDesc { label: "out", size: u64::from(n) * 4, mappable: false });
     let read =
         device.create_buffer(&BufferDesc { label: "read", size: u64::from(n) * 4, mappable: true });
-    // The layout: the storage buffer, and where Metal's shader reads buffers' sizes.
-    let mut entries = vec![LayoutEntry {
+    let entries = vec![LayoutEntry {
         binding: 0,
         visibility: Stages::COMPUTE,
         ty: BindingType::Storage { read_only: false, dynamic: false, size: 0 },
-        index_at: None,
         order_independent: false,
     }];
-    let sizes_buffer = p.sizes.as_ref().map(|s: &BufferSizes| {
-        entries.push(LayoutEntry {
-            binding: s.binding,
-            visibility: Stages::COMPUTE,
-            ty: BindingType::Uniform { dynamic: false, size: 16 },
-            index_at: None,
-            order_independent: false,
-        });
-        let b = device.create_buffer(&BufferDesc { label: "sizes", size: 16, mappable: false });
-        let mut words = [0u32; 4];
-        words[0] = n * 4;
-        device.write_buffer(&b, 0, &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
-        (s.binding, b)
-    });
     let layout = device.create_bind_group_layout(&entries);
-    let mut group = vec![BindGroupEntry {
+    let group = vec![BindGroupEntry {
         binding: 0,
         resource: Resource::Buffer { buffer: &out, offset: 0, size: None },
     }];
-    if let Some((binding, b)) = &sizes_buffer {
-        group.push(BindGroupEntry {
-            binding: *binding,
-            resource: Resource::Buffer { buffer: b, offset: 0, size: None },
-        });
-    }
     let group = device.create_bind_group(&layout, &group);
     let module = device.create_shader_module("triple", &shader.bytes).expect("a module");
     let pipeline = device

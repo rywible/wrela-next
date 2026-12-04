@@ -30,7 +30,7 @@ fn bound_of(name: &str, sets: &[(&str, &str)], target: Target) -> Bound {
 /// (a millisecond or two), unless the limit is lowered.
 #[test]
 fn the_reference_that_took_the_machine_down_is_refused_before_it_runs() {
-    for target in [Target::Metal, Target::Vulkan] {
+    for target in [Target::WebGpu] {
         let first = bound_of("march", &[], target);
         let Bound::Unbounded(at) = &first else { panic!("{target:?}: {first:?}") };
         assert!(at.starts_with("main.wrela:"), "{at}");

@@ -534,12 +534,11 @@ fn bind(binding: u32, kind: BindingKind) -> ResourceBinding {
 /// only on the screen, none of them taking anything. The other render pipelines may be drawn
 /// into any targets their kind takes.
 pub fn check_manifest() -> Manifest {
-    // Metal's, on any machine: the vectors are the same everywhere.
     let mut m = Manifest::new("game.wasm");
-    m.target = crate::Target::Metal;
+    m.target = crate::Target::WebGpu;
     let shape = |name: &str, stage| Pipeline {
         name: name.into(),
-        shader: format!("{name}.metal"),
+        shader: format!("{name}.wgsl"),
         stage,
         uniform: Some(UniformBlock { binding: 0, size: 16, space: UniformSpace::Uniform }),
         bindings: vec![bind(1, BindingKind::Read), bind(2, BindingKind::ReadWrite)],
@@ -1306,12 +1305,11 @@ fn checks() -> Value {
 }
 
 pub(crate) fn sample_manifest() -> Manifest {
-    // Metal's, on any machine: the vectors are the same everywhere.
     let mut m = Manifest::new("game.wasm");
-    m.target = crate::Target::Metal;
+    m.target = crate::Target::WebGpu;
     m.pipelines.push(Pipeline {
         name: "sample".into(),
-        shader: "pipeline_0.metal".into(),
+        shader: "pipeline_0.wgsl".into(),
         stage: Stage::Compute { entry: "main".into(), workgroup_size: [64, 1, 1] },
         uniform: Some(UniformBlock { binding: 0, size: 32, space: UniformSpace::Uniform }),
         bindings: vec![bind(1, BindingKind::ReadWrite)],
@@ -1328,7 +1326,7 @@ pub(crate) fn sample_manifest() -> Manifest {
     });
     m.pipelines.push(Pipeline {
         name: "cover+shade".into(),
-        shader: "pipeline_1.metal".into(),
+        shader: "pipeline_1.wgsl".into(),
         stage: render_stage(false, false, vec![RenderTarget::screen(false)]),
         uniform: None,
         bindings: vec![bind(0, BindingKind::Texture), bind(1, BindingKind::Sampler)],

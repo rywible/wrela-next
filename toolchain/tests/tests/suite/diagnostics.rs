@@ -69,7 +69,7 @@ fn compile(name: &str, text: &str, dir: Option<&std::path::Path>) -> Outcome {
         }
     }
     // Built for Metal on every machine: the limits the corpus was written for, and its goldens.
-    let built = wrela_tests::shipped_for(&pkg, wrela_abi::Target::Metal);
+    let built = wrela_tests::shipped_for(&pkg, wrela_abi::Target::WebGpu);
     let errors: Vec<_> = built.diagnostics.iter().filter(|d| d.is_error()).cloned().collect();
     let main =
         built.sources.files().find(|(_, f)| f.name.ends_with("main.wrela")).map(|(id, _)| id);

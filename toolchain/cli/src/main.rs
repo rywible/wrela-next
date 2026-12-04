@@ -123,7 +123,7 @@ mod trace;
 pub(crate) fn usage() -> ExitCode {
     let lines = [
         "wrela check <package-dir> [--json]",
-        "wrela build <package-dir> [-o <out-dir>] [--debug] [--testing] [--optimize [size|speed]] [--relaxed-simd] [--trusted-shaders] [--exact] [--tally] [--target metal|vulkan] [--lift <package>]... [--set NAME=VALUE]... [--report data|consts] [--json]",
+        "wrela build <package-dir> [-o <out-dir>] [--debug] [--testing] [--optimize [size|speed]] [--relaxed-simd] [--trusted-shaders] [--exact] [--tally] [--target webgpu] [--lift <package>]... [--set NAME=VALUE]... [--report data|consts] [--json]",
         "wrela fmt <file-or-dir>... [--check]",
         "wrela fix <package-dir> [--dry-run] [--json]",
         "wrela migrate <package-dir> [--dry-run] [--json]",
@@ -330,7 +330,7 @@ pub(crate) fn package_args(args: &[String], takes_out: bool) -> Result<PackageAr
             "--target" if takes_out => match it.next().and_then(|t| wrela_abi::Target::parse(t)) {
                 Some(t) => target = Some(t),
                 None => {
-                    eprintln!("error: `--target` takes `metal` or `vulkan`");
+                    eprintln!("error: `--target` takes `webgpu`");
                     return Err(ExitCode::from(2));
                 }
             },

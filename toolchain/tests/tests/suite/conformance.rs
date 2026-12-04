@@ -98,7 +98,7 @@ fn errors(case: &Case) -> (Errors, Vec<String>) {
     let built = if accepting {
         wrela_driver::build_every_fn(&dir)
     } else {
-        wrela_tests::shipped_for(&dir, wrela_abi::Target::Metal)
+        wrela_tests::shipped_for(&dir, wrela_abi::Target::WebGpu)
     };
     let mut out: Errors = BTreeMap::new();
     // A case is about something else than `frame`, which a program must export: a case

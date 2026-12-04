@@ -814,7 +814,7 @@ fn associated_constants_specialize_each_pipeline() {
     let dir = wrela_tests::repo_root().join("toolchain/tests/assoc_consts");
     assert_eq!(crate::tests_pass(&dir), 1);
     // Read in Metal's shading language, on any machine.
-    let built = wrela_tests::build_for(&dir, wrela_abi::Target::Metal).expect("builds");
+    let built = wrela_tests::build_for(&dir, wrela_abi::Target::WebGpu).expect("builds");
     let msl = |i: usize| {
         let name = format!("pipeline_{i}.metal");
         let (_, bytes) = built.files.iter().find(|(n, _)| *n == name).expect("its shader");
@@ -967,7 +967,7 @@ fn gathers_read_four_texels_in_wgsls_order() {
 #[test]
 fn a_gather_is_one_fetch_in_the_shader() {
     let dir = wrela_tests::repo_root().join("toolchain/tests/gather");
-    let built = wrela_tests::build_for(&dir, wrela_abi::Target::Metal)
+    let built = wrela_tests::build_for(&dir, wrela_abi::Target::WebGpu)
         .unwrap_or_else(|e| panic!("doesn't build:\n{e}"));
     let msl: String = built
         .files

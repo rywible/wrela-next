@@ -505,7 +505,7 @@ def stop_gpu_host(quiet=False):
 
 
 def target_name():
-    return "metal" if sys.platform == "darwin" else "vulkan"
+    return "webgpu"
 
 
 def parse_size(s):
@@ -563,41 +563,19 @@ def print_build_errors(bresp):
 
 
 def validate_dirty_shaders(build_dir, changed, target):
-    dirty = [f for f in changed if f.endswith(".spv") or f.endswith(".metal")]
+    dirty = [f for f in changed if f.endswith(".wgsl")]
     if not dirty or len(dirty) > 16:
         return True, 0.0, ""
     t0 = time.monotonic()
-    if target == "vulkan":
-        spv_val = shutil.which("spirv-val")
-        if not spv_val:
-            return True, 0.0, ""
-        spvs = [os.path.join(build_dir, f) for f in dirty if f.endswith(".spv")]
-        if not spvs:
-            return True, 0.0, ""
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(spvs))) as pool:
-            futs = [
-                pool.submit(
-                    subprocess.run,
-                    [spv_val, "--target-env", "vulkan1.3", p],
-                    capture_output=True,
-                    text=True,
-                )
-                for p in spvs
-            ]
-            for f, p in zip(futs, spvs):
-                r = f.result()
-                if r.returncode != 0:
-                    return False, (time.monotonic() - t0) * 1000.0, f"spirv-val {os.path.basename(p)}: {r.stderr or r.stdout}"
+    r = subprocess.run(
+        [WRELA_BIN, "shaders", build_dir, "--only", ",".join(dirty)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode == 2 and "this machine hasn't" in (r.stderr or r.stdout):
         return True, (time.monotonic() - t0) * 1000.0, ""
-    if target == "metal" and sys.platform == "darwin":
-        r = subprocess.run(
-            [WRELA_BIN, "shaders", build_dir, "--only", ",".join(dirty)],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-        )
-        return r.returncode == 0, (time.monotonic() - t0) * 1000.0, r.stderr or r.stdout
-    return True, 0.0, ""
+    return r.returncode == 0, (time.monotonic() - t0) * 1000.0, r.stderr or r.stdout
 
 
 def _layers_tree_digest():

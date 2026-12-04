@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn a_dispatch_is_refused_past_the_limit_and_when_its_kernel_is_unbounded() {
-        for t in [Target::Metal, Target::Vulkan] {
+        for t in [Target::WebGpu] {
             let most = most_groups(1000, 1, t);
             assert!(most > width(t), "{t:?}: {most}");
             assert!(check("k", &Bound::Most(1000), Some(most), t).is_ok());
@@ -486,7 +486,7 @@ impl Indirect {
         let (layout, entry) = (&self.layout, &self.entry);
         let (args, checks) = (&self.args, &self.checks);
         let group = self.groups.entry(handle).or_insert_with(|| {
-            let mut entries = vec![
+            let entries = vec![
                 wrela_gpu::BindGroupEntry {
                     binding: 0,
                     resource: wrela_gpu::Resource::Buffer { buffer: source, offset: 0, size: None },
@@ -504,21 +504,7 @@ impl Indirect {
                     },
                 },
             ];
-            // Metal's shader reads its buffers' sizes from a uniform of their own.
-            let sizes = entry.sizes.as_ref().map(|s| {
-                let words = s.buffers.iter().map(|&b| match b {
-                    0 => source.size() as u32,
-                    1 => args.size() as u32,
-                    _ => 0,
-                });
-                (s.binding, crate::gpu::sizes_buffer(device, "indirect check sizes", words))
-            });
-            if let Some((binding, b)) = &sizes {
-                entries.push(wrela_gpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: wrela_gpu::Resource::Buffer { buffer: b, offset: 0, size: None },
-                });
-            }
+            let _ = entry;
             device.create_bind_group(layout, &entries)
         });
         self.names.push(name.to_string());

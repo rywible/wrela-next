@@ -54,12 +54,9 @@ pub mod input;
 pub mod lines;
 pub mod manifest;
 pub mod memory;
-pub mod metal;
 pub mod stream;
-pub mod table;
 pub mod ticks;
 pub mod vectors;
-pub mod vulkan;
 pub mod wrela;
 
 pub use input::{IMPORT_INPUT, IMPORT_PAYLOAD};
@@ -271,63 +268,49 @@ pub fn read_pair(wasm: &[u8]) -> Option<u64> {
     pair
 }
 
-/// The machine a build is for, which decides its shaders' language and the limits it is compiled
-/// for: Apple's GPUs through Metal (Metal shading language), or everything else through Vulkan
-/// (SPIR-V). A build runs on its own target's host alone.
+/// The GPU target a build emits shaders for: WebGPU (WGSL), running identically in native
+/// `wrela-host` (via `wgpu`) and in every WebGPU browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
-    Metal,
-    Vulkan,
+    WebGpu,
 }
 
 impl Target {
-    /// Both, in the order a list of them is written.
-    pub const ALL: [Target; 2] = [Target::Metal, Target::Vulkan];
+    /// All supported targets.
+    pub const ALL: [Target; 1] = [Target::WebGpu];
 
-    /// The machine this program runs on: Metal on Apple's, Vulkan on any other.
-    pub const HERE: Target =
-        if cfg!(target_vendor = "apple") { Target::Metal } else { Target::Vulkan };
+    /// The target for this host.
+    pub const HERE: Target = Target::WebGpu;
 
     /// Its name in a manifest and on a command line.
     pub fn name(self) -> &'static str {
         match self {
-            Target::Metal => "metal",
-            Target::Vulkan => "vulkan",
+            Target::WebGpu => "webgpu",
         }
     }
 
     /// The target named `name`, if there is one.
     pub fn parse(name: &str) -> Option<Target> {
-        Target::ALL.into_iter().find(|t| t.name() == name)
+        match name {
+            "webgpu" => Some(Target::WebGpu),
+            _ => None,
+        }
     }
 
-    /// The limits a pipeline for it is compiled for, which its host requires of a device.
-    /// Whether this target's GPU computes a square root as IEEE 754 rounds it, in a strict
-    /// kernel, as the strict model has it (a subnormal a zero): then a strict kernel's root is the
-    /// GPU's, else std's (`std::math::sqrt_rounded`). Metal's `precise::sqrt`, which the writer
-    /// uses in exact mode, does on the M4 for all 2³² arguments (`wrela-host`'s
-    /// `the_gpu_rounds_the_safe_operations_as_the_cpu_does`, 2026-11-25; its plain `sqrt` differs
-    /// in 605,737,168). The Radeon's is not tested yet.
+    /// Portable WebGPU uses `std::math::sqrt_rounded` in `@strict` kernels so every GPU and
+    /// browser computes identical bits.
     pub const fn rounds_sqrt(self) -> bool {
-        matches!(self, Target::Metal)
+        false
     }
 
-    /// Whether this target's GPU divides as IEEE 754 rounds it, in a strict kernel, as the strict
-    /// model has it: then a strict kernel's `/` of f32s is the GPU's, else std's
-    /// (`std::math::div_rounded`). The M4's does for every pair tested (`wrela-host`'s
-    /// `the_gpu_rounds_the_safe_operations_as_the_cpu_does`: 16,781,060 pairs, and 1 / x for all
-    /// 2³² arguments). Vulkan allows a division two and a half ulps, and the Radeon's driver
-    /// multiplies by a reciprocal: 1,813,385 of those pairs differed and 452,428,200 of the
-    /// reciprocals (2026-11-26).
+    /// Portable WebGPU uses `std::math::div_rounded` in `@strict` kernels so every GPU and
+    /// browser computes identical bits.
     pub const fn rounds_div(self) -> bool {
-        matches!(self, Target::Metal)
+        false
     }
 
     pub const fn limits(self) -> &'static TargetLimits {
-        match self {
-            Target::Metal => &TargetLimits::METAL,
-            Target::Vulkan => &TargetLimits::VULKAN,
-        }
+        &TargetLimits::WEBGPU
     }
 }
 
@@ -434,105 +417,43 @@ pub const fn step_work(ms: u64, femtoseconds: u32) -> u32 {
 }
 
 impl TargetLimits {
-    /// An Apple M4's (8 GPU cores) as wgpu 30's Metal backend reports them (`wrela-host
-    /// --adapter`, 2026-11-15).
-    pub const METAL: TargetLimits = TargetLimits {
+    /// Strict W3C WebGPU 1.0 core floor: every pipeline is compiled and validated against these
+    /// limits so builds run identically on Chrome, Firefox, Safari, and native `wrela-host`.
+    pub const WEBGPU: TargetLimits = TargetLimits {
         device: Limits {
-            max_texture_size: 16_384,
-            // `maxStorageBufferBindingSize`, 4 GiB less 4, the lesser of it and `maxBufferSize`.
-            max_buffer_size: 4_294_967_292,
-            max_storage_buffers_per_stage: 29,
-            max_uniform_buffer_binding_size: u32::MAX,
-            max_workgroup_storage_size: 32_768,
-            max_workgroup_invocations: 1024,
-            max_workgroup_size: [1024, 1024, 1024],
-            max_workgroups_per_dimension: 65_535,
-            features: REQUIRED_FEATURES,
-            subgroup_min_size: 0,
-            subgroup_max_size: 0,
-            step_work: step_work(STEP_MS as u64, METAL_FS),
-            lane_work: lane_work(step_work(STEP_MS as u64, METAL_FS), 8192),
-            screen: 0,
-            headroom: 1000,
-            epoch: 0,
-        },
-        storage_buffers_per_stage: 29,
-        sampled_textures_per_stage: 96,
-        samplers_per_stage: 16,
-        storage_textures_per_stage: 32,
-        varyings: 31,
-        color_attachment_bytes: 64,
-        // A kernel that reaches the device's table has two fewer (`table::METAL_BLOCK`,
-        // `METAL_TABLE`).
-        buffer_slots_per_stage: Some(31),
-        step_femtoseconds: METAL_FS,
-        step_width: 8192,
-        // The M4's fastest timings of `wrela-host`'s calibration kernel (8,192 invocations of a
-        // chain of 8,192 sines), warmed: 1.14 to 1.21 ms (2026-11-19).
-        calibration_ns: 1_150_000,
-        // A pass of 1.24 ms took 5.33 ms after a second idle (2026-11-20).
-        idle_slowdown_tenths: 43,
-    };
-
-    /// The floor of the Vulkan devices wrela runs on (Phase 5's minimum spec, backend.md item
-    /// 35): what pipelines are compiled for, and less than which the host refuses an adapter.
-    /// Each is Vulkan Roadmap 2022's (every Vulkan 1.3 desktop device: NVIDIA, AMD, Intel, the
-    /// Steam Deck) or under it where content needs no more, and never more than the three
-    /// vendors' devices report: until 2026-11-19 it was the Radeon 5500U's own numbers, which
-    /// an NVIDIA GPU (48 KiB of workgroup memory, a 64 KiB uniform range) is short of.
-    /// What a device has above the floor a program reads at run time (`std::gpu::limits()`).
-    pub const VULKAN: TargetLimits = TargetLimits {
-        device: Limits {
-            // Roadmap 2022 is 8192; desktop devices 16384 or more.
-            max_texture_size: 16_384,
-            // `maxStorageBufferRange`: Intel's integrated GPUs report 1 GiB.
-            max_buffer_size: 1_073_741_824,
-            // Roadmap 2022.
-            max_storage_buffers_per_stage: 30,
-            // Roadmap 2022 (`maxUniformBufferRange`), NVIDIA's.
+            max_texture_size: 8_192,
+            max_buffer_size: 128 << 20,
+            max_storage_buffers_per_stage: 8,
             max_uniform_buffer_binding_size: 65_536,
-            // Apple's 32 KiB, under NVIDIA's 48 and AMD's and Intel's 64 (the core floor is 16).
-            max_workgroup_storage_size: 32_768,
-            // Every desktop vendor's and Metal's (Roadmap 2022 is 256, and 64 along z: NVIDIA's).
-            max_workgroup_invocations: 1024,
-            max_workgroup_size: [1024, 1024, 64],
+            max_workgroup_storage_size: 16_384,
+            max_workgroup_invocations: 256,
+            max_workgroup_size: [256, 256, 64],
             max_workgroups_per_dimension: 65_535,
             features: REQUIRED_FEATURES,
             subgroup_min_size: 0,
             subgroup_max_size: 0,
-            step_work: step_work(STEP_MS as u64, VULKAN_FS),
-            lane_work: lane_work(step_work(STEP_MS as u64, VULKAN_FS), 4096),
+            step_work: step_work(STEP_MS as u64, WEBGPU_FS),
+            lane_work: lane_work(step_work(STEP_MS as u64, WEBGPU_FS), 4096),
             screen: 0,
             headroom: 1000,
             epoch: 0,
         },
-        // Roadmap 2022's per-stage descriptors.
-        storage_buffers_per_stage: 30,
-        sampled_textures_per_stage: 200,
-        samplers_per_stage: 64,
-        storage_textures_per_stage: 16,
-        varyings: 31,
-        color_attachment_bytes: 128,
+        storage_buffers_per_stage: 8,
+        sampled_textures_per_stage: 16,
+        samplers_per_stage: 16,
+        storage_textures_per_stage: 4,
+        varyings: 16,
+        color_attachment_bytes: 32,
         buffer_slots_per_stage: None,
-        step_femtoseconds: VULKAN_FS,
+        step_femtoseconds: WEBGPU_FS,
         step_width: 4096,
-        // The Radeon 5500U's (RADV), warmed: 1.19 to 1.25 ms (2026-11-19).
         calibration_ns: 1_180_000,
-        // A pass of 0.088 ms took 0.361 ms after any idle of 5 ms or more (2026-11-20).
         idle_slowdown_tenths: 41,
     };
 }
 
-/// [`TargetLimits::step_femtoseconds`] on the M4: sines in a chain at their bound, the slowest
-/// arithmetic measured (2.51 fs a unit; a chain of multiply-adds 1.93, four in a vector 1.48),
-/// with no load beside it, so at the clock the GPU lowers to under a light load (2026-11-15).
-/// One invocation alone: 20 to 22 ns a unit, so about 8,192 run side by side.
-const METAL_FS: u32 = 2500;
-/// [`TargetLimits::step_femtoseconds`] on the Radeon: a dependent chain of multiply-adds at its
-/// bound, the slowest arithmetic measured (2.25 fs a unit; four chains in a vector 1.25, sines
-/// 1.41), rounded up (2026-11-15). One invocation alone: 5.1 to 7.6 ns a unit, so about 4,096
-/// run side by side.
-const VULKAN_FS: u32 = 2500;
+/// [`TargetLimits::step_femtoseconds`] floor for WebGPU devices.
+const WEBGPU_FS: u32 = 2500;
 
 /// The GPU limits a program can ask for (`wrela.limit(index)`, by index in this order) and the
 /// hosts check commands against. The host opens its device with the adapter's own limits, and
@@ -705,9 +626,9 @@ pub fn feature_bit(name: &str) -> Option<u32> {
     FEATURES.iter().position(|f| *f == name).map(|i| 1 << i)
 }
 
-/// The features every host requires of its device, as [`feature_bit`]s:
-/// `indirect-first-instance` alone.
-pub const REQUIRED_FEATURES: u32 = 1 << 11;
+/// The features every host requires of its device: none (strict WebGPU 1.0 core requires zero
+/// optional features).
+pub const REQUIRED_FEATURES: u32 = 0;
 
 /// The checked-in files generated from this crate, each as (path, contents): std's ([`wrela`])
 /// and the test vectors ([`vectors`]). `cargo run -p wrela-abi --bin generate` writes them.
@@ -751,10 +672,10 @@ mod tests {
         assert_ne!(super::pair_id(Some(b"a"), None), super::pair_id(None, Some(b"a")));
     }
 
-    /// The required features' bit is `indirect-first-instance`'s, in [`super::FEATURES`]' order.
+    /// Strict WebGPU 1.0 core requires zero optional features.
     #[test]
-    fn required_features_are_indirect_first_instance() {
-        assert_eq!(super::feature_bit("indirect-first-instance"), Some(super::REQUIRED_FEATURES));
+    fn required_features_are_none() {
+        assert_eq!(super::REQUIRED_FEATURES, 0);
     }
 
     #[test]

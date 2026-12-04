@@ -80,22 +80,11 @@ pub const VERSION: u32 = 16;
 pub const SCREEN_TEXTURE: TextureFormat = TextureFormat::Rgba8;
 /// [`SCREEN_TEXTURE`] in WebGPU's spelling.
 pub const SCREEN_FORMAT: &str = SCREEN_TEXTURE.info().name;
-/// The most a workgroup may be along each axis, and in all, on every target: 1024, and 64
-/// along z (the Vulkan floor's: NVIDIA's).
-pub const MAX_WORKGROUP_SIZE: [u32; 3] = {
-    let m = crate::TargetLimits::METAL.device.max_workgroup_size;
-    let v = crate::TargetLimits::VULKAN.device.max_workgroup_size;
-    [min(m[0], v[0]), min(m[1], v[1]), min(m[2], v[2])]
-};
+/// The most a workgroup may be along each axis, and in all, on WebGPU core: `[256, 256, 64]`,
+/// 256 total invocations.
+pub const MAX_WORKGROUP_SIZE: [u32; 3] = crate::TargetLimits::WEBGPU.device.max_workgroup_size;
 pub const MAX_WORKGROUP_INVOCATIONS: u32 =
-    crate::TargetLimits::METAL.device.max_workgroup_invocations;
-const _: () = assert!(
-    crate::TargetLimits::VULKAN.device.max_workgroup_invocations == MAX_WORKGROUP_INVOCATIONS
-);
-
-const fn min(a: u32, b: u32) -> u32 {
-    if a < b { a } else { b }
-}
+    crate::TargetLimits::WEBGPU.device.max_workgroup_invocations;
 /// WebGPU's default `maxBindingsPerBindGroup`: every binding number is below this.
 pub const MAX_BINDINGS_PER_GROUP: u32 = 1000;
 
@@ -1616,6 +1605,75 @@ mod read {
     }
 }
 
+/// The shader stages that see a binding (`wgpu::ShaderStages` equivalent in `wrela-abi`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Stages {
+    pub vertex: bool,
+    pub fragment: bool,
+    pub compute: bool,
+}
+
+impl Stages {
+    pub const COMPUTE: Stages = Stages { vertex: false, fragment: false, compute: true };
+    pub const VERTEX: Stages = Stages { vertex: true, fragment: false, compute: false };
+    pub const FRAGMENT: Stages = Stages { vertex: false, fragment: true, compute: false };
+    pub const VERTEX_FRAGMENT: Stages = Stages { vertex: true, fragment: true, compute: false };
+}
+
+/// What a binding of bind group 0 is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutBinding {
+    Uniforms { space: UniformSpace, size: u32 },
+    DebugFlag,
+    Binding(BindingKind),
+}
+
+/// One entry of bind group 0's layout, in ascending binding number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutEntry {
+    pub binding: u32,
+    pub entry: LayoutBinding,
+    pub visibility: Stages,
+}
+
+/// The pipeline's bind group 0 layout, in ascending binding number: uniform block, debug flag,
+/// and all manifest bindings, each visible to the stages that read or write it.
+pub fn layout(p: &Pipeline) -> Vec<LayoutEntry> {
+    let compute = matches!(p.stage, Stage::Compute { .. });
+    let all = if compute { Stages::COMPUTE } else { Stages::VERTEX_FRAGMENT };
+    let mut out = Vec::with_capacity(p.bindings.len() + 2);
+    if let Some(u) = &p.uniform {
+        out.push(LayoutEntry {
+            binding: u.binding,
+            entry: LayoutBinding::Uniforms { space: u.space, size: u.size },
+            visibility: all,
+        });
+    }
+    if let Some(binding) = p.debug_flag {
+        let visibility = if compute { all } else { Stages::FRAGMENT };
+        out.push(LayoutEntry { binding, entry: LayoutBinding::DebugFlag, visibility });
+    }
+    for b in &p.bindings {
+        let seen = match b.stage {
+            BindingStage::Both => all,
+            BindingStage::Vertex => Stages::VERTEX,
+            BindingStage::Fragment => Stages::FRAGMENT,
+        };
+        let visibility = match b.kind {
+            BindingKind::ReadWrite if !compute => Stages::FRAGMENT,
+            k if k.is_storage() => Stages::COMPUTE,
+            _ => seen,
+        };
+        out.push(LayoutEntry {
+            binding: b.binding,
+            entry: LayoutBinding::Binding(b.kind),
+            visibility,
+        });
+    }
+    out.sort_by_key(|e| e.binding);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,12 +1686,12 @@ mod tests {
         let expected = r#"{
   "manifest_version": 16,
   "stream_version": 14,
-  "target": "metal",
+  "target": "webgpu",
   "wasm": "game.wasm",
   "pipelines": [
     {
       "name": "sample",
-      "shader": "pipeline_0.metal",
+      "shader": "pipeline_0.wgsl",
       "kind": "compute",
       "entry": "main",
       "workgroup_size": [
@@ -1659,7 +1717,7 @@ mod tests {
     },
     {
       "name": "cover+shade",
-      "shader": "pipeline_1.metal",
+      "shader": "pipeline_1.wgsl",
       "kind": "render",
       "vertex_entry": "vs",
       "fragment_entry": "fs",
@@ -1908,10 +1966,10 @@ mod tests {
         let f = Output::Float;
         with(vec![f, f, f, Output::Uint], &[F::Rgba16Float, F::Rg16Float, F::R8, F::R32Uint])
             .expect("20 bytes a sample");
-        with(vec![f, f, f, f], &[F::Rgba32Float, F::Rgba8, F::Rgba8, F::Rgba16Float])
-            .expect("40 bytes a sample");
-        let e = with(vec![f; 5], &[F::Rgba32Float; 5]).expect_err("80 bytes a sample");
-        assert!(e.0.contains("80 bytes a sample, over the machine's 64"), "{}", e.0);
+        with(vec![f, f, f, f], &[F::Rgba16Float; 4]).expect("32 bytes a sample");
+        let e = with(vec![f, f, f, f], &[F::Rgba32Float, F::Rgba8, F::Rgba8, F::Rgba16Float])
+            .expect_err("40 bytes a sample");
+        assert!(e.0.contains("40 bytes a sample, over the machine's 32"), "{}", e.0);
         let e = with(vec![f, f], &[F::Rgba8]).expect_err("two outputs into one colour");
         assert!(e.0.contains("writes 2 colours, and it has 1"), "{}", e.0);
         let e = with(vec![f], &[F::R32Uint]).expect_err("floats into integers");

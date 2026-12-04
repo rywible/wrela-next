@@ -121,7 +121,7 @@ pub fn frame(time: f32, width: u32, height: u32) {{
 "
     );
     let built =
-        wrela_tests::build_for(&crate::package("early_returns", &src), wrela_abi::Target::Metal)
+        wrela_tests::build_for(&crate::package("early_returns", &src), wrela_abi::Target::WebGpu)
             .unwrap_or_else(|e| panic!("doesn't build:\n{e}"));
     let mut shaders = 0;
     for (path, bytes) in &built.files {
@@ -220,15 +220,11 @@ pub fn frame(time: f32, width: u32, height: u32) {
         out.files.iter().filter(|(n, _)| n.ends_with(&ext)).flat_map(|(_, b)| b.clone()).collect()
     };
     let (checked, trusted) =
-        (shaders(wrela_abi::Target::Metal, false), shaders(wrela_abi::Target::Metal, true));
+        (shaders(wrela_abi::Target::WebGpu, false), shaders(wrela_abi::Target::WebGpu, true));
     let (checked, trusted) = (String::from_utf8_lossy(&checked), String::from_utf8_lossy(&trusted));
-    for check in ["_buffer_sizes.size", "loop_bound"] {
+    for check in ["arrayLength(", "var lb_"] {
         assert!(checked.contains(check), "a build checks: no `{check}`");
         assert!(!trusted.contains(check), "a trusted build doesn't: `{check}`");
     }
-    // SPIR-V's checks are instructions: a trusted build's shader is smaller.
-    let checked = shaders(wrela_abi::Target::Vulkan, false);
-    let trusted = shaders(wrela_abi::Target::Vulkan, true);
-    assert_eq!(&checked[..4], &[0x03, 0x02, 0x23, 0x07], "SPIR-V");
     assert!(trusted.len() < checked.len(), "{} against {}", trusted.len(), checked.len());
 }

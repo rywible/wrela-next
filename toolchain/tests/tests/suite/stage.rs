@@ -99,9 +99,9 @@ fn tapes_match_their_compiled_fields_on_the_gpu() {
         // `trig`'s `asin` and `acos` on RADV are 2.2e-4 and 1.25e-4 from the CPU's (in [-2, 2],
         // 2026-11-15), as Vulkan allows (its bound is atan2's, 4,096 ulps), and its tape and
         // its compiled field compute them differently: within twice that.
-        if wrela_abi::Target::HERE == wrela_abi::Target::Vulkan && name.starts_with("trig") {
-            eprintln!("{name}: {worst:e} on Vulkan");
-            assert!(worst <= 7e-4, "{name}: {worst:e} on Vulkan, over 7e-4");
+        if cfg!(not(target_vendor = "apple")) && name.starts_with("trig") {
+            eprintln!("{name}: {worst:e} on WebGPU/Vulkan");
+            assert!(worst <= 7e-4, "{name}: {worst:e} on WebGPU/Vulkan, over 7e-4");
             continue;
         }
         measured.push((name, worst));

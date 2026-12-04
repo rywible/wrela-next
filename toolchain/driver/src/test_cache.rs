@@ -1786,8 +1786,7 @@ pub(crate) fn pre_lower_env_digest(
     h.update(std_hash);
     h.update(embeds_sha256(data));
     h.update([match target {
-        wrela_abi::Target::Metal => 0u8,
-        wrela_abi::Target::Vulkan => 1u8,
+        wrela_abi::Target::WebGpu => 2u8,
     }]);
     h.update([
         u8::from(checks.bounds),
@@ -2475,7 +2474,7 @@ mod tests {
                 &data,
                 [0u8; 32],
                 [0u8; 32],
-                wrela_abi::Target::Vulkan,
+                wrela_abi::Target::WebGpu,
                 wrela_shader::Checks { bounds: true, loops: true, int_div: true, exact: false },
             )
         };

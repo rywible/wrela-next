@@ -36,7 +36,7 @@ fn folded_constants_are_what_the_gpu_computes() {
     // Read in Metal's shading language, on any machine.
     let pkg = wrela_tests::repo_root().join("toolchain/tests/folded");
     let built =
-        wrela_tests::build_for(&pkg, wrela_abi::Target::Metal).unwrap_or_else(|e| panic!("{e}"));
+        wrela_tests::build_for(&pkg, wrela_abi::Target::WebGpu).unwrap_or_else(|e| panic!("{e}"));
     let shader = built
         .files
         .iter()
@@ -124,7 +124,7 @@ fn alike_work_the_cpu_can_do_moves_there_and_the_rest_is_e0712() {
 fn the_hoisted_fixture_ships_with_its_alike_work_on_the_cpu() {
     let pkg = wrela_tests::repo_root().join("toolchain/tests/hoisted");
     assert_eq!(e0712(&pkg), Vec::<String>::new());
-    let built = wrela_tests::build_for(&pkg, wrela_abi::Target::Metal).expect("builds");
+    let built = wrela_tests::build_for(&pkg, wrela_abi::Target::WebGpu).expect("builds");
     let manifest = wrela_tests::built_manifest(&built);
     let msl = |k: &str| {
         let p = manifest.pipelines.iter().find(|p| p.name == k).expect(k);

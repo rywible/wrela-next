@@ -35,7 +35,7 @@ pub fn frame(time: f32, width: u32, height: u32) {
 }
 "#,
     );
-    let built = wrela_tests::shipped_for(&dir, wrela_abi::Target::Metal);
+    let built = wrela_tests::shipped_for(&dir, wrela_abi::Target::WebGpu);
     assert!(!built.has_errors(), "{:?}", built.diagnostics);
     assert_eq!(built.files.iter().filter(|(path, _)| path.ends_with(".metal")).count(), 2);
 }

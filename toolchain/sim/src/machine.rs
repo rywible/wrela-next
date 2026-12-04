@@ -117,3 +117,78 @@ pub fn load_machines(dir: &Path) -> Result<Vec<MachineProfile>, String> {
     }
     Ok(out)
 }
+
+/// Browser WebGPU translation, validation, and IPC overhead overlay (`tools/machines/browsers/*.json`).
+/// Composes cleanly on top of any [`MachineProfile`] without duplicating hardware specs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserProfile {
+    pub name: String,
+    pub display_name: String,
+    /// Native translator backend ("d3d12_tint", "metal_tint", "metal_webkit", "d3d12_naga", etc.).
+    pub translator: String,
+    /// Relative ALU slowdown from WGSL->native translation and robustness clamping (>= 1.0).
+    pub alu_overhead_factor: f64,
+    /// Relative memory/texture overhead from WebGPU bounds clamping (>= 1.0).
+    pub bounds_check_overhead_factor: f64,
+    /// Extra per-pass CPU/GPU IPC & command-validation overhead in microseconds.
+    pub ipc_pass_overhead_us: f64,
+    /// Extra per-barrier synchronization overhead in microseconds.
+    pub barrier_overhead_us: f64,
+    /// Estimated cold shader compilation cost per KiB of WGSL source (ms).
+    pub compile_ms_per_kb: f64,
+    /// Base cold pipeline creation cost per pipeline (ms).
+    pub pipeline_base_compile_ms: f64,
+    /// Whether the browser commonly exposes optional WebGPU extensions.
+    pub supports_subgroups: bool,
+    pub supports_f16: bool,
+    pub supports_r16float_storage: bool,
+    pub supports_timestamps: bool,
+}
+
+impl BrowserProfile {
+    /// Produces a hardware+browser composite [`MachineProfile`] with browser translation,
+    /// bounds-check, and IPC/pass overheads folded into the underlying GPU profile.
+    pub fn apply_to(&self, base: &MachineProfile) -> MachineProfile {
+        let alu_div = self.alu_overhead_factor.max(1.0);
+        let mem_div = self.bounds_check_overhead_factor.max(1.0);
+        let mut p = base.clone();
+        p.name = format!("{}+{}", base.name, self.name);
+        p.display_name = format!("{} ({})", base.display_name, self.display_name);
+        p.alu_f32_per_cu_cycle /= alu_div;
+        p.alu_f16_per_cu_cycle /= if self.supports_f16 { alu_div } else { alu_div * 1.5 };
+        p.sfu_per_cu_cycle /= alu_div;
+        p.l2_bw_gbps /= mem_div;
+        p.dram_bw_gbps /= mem_div;
+        p.launch_overhead_us += self.ipc_pass_overhead_us;
+        p.barrier_overhead_us += self.barrier_overhead_us;
+        p
+    }
+
+    /// Predicts cold shader/pipeline compilation time in milliseconds for a build.
+    pub fn predict_compile_ms(&self, wgsl_bytes: usize, pipeline_count: usize) -> f64 {
+        let kb = wgsl_bytes as f64 / 1024.0;
+        kb * self.compile_ms_per_kb + pipeline_count as f64 * self.pipeline_base_compile_ms
+    }
+}
+
+pub fn load_browser(path: &Path) -> Result<BrowserProfile, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read browser profile `{}`: {e}", path.display()))?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("invalid browser profile `{}`: {e}", path.display()))
+}
+
+pub fn load_browsers(dir: &Path) -> Result<Vec<BrowserProfile>, String> {
+    let mut out = Vec::new();
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| format!("cannot read browsers dir `{}`: {e}", dir.display()))?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        out.push(load_browser(&p)?);
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}

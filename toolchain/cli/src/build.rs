@@ -447,7 +447,11 @@ const LINES: &str = "game.lines";
 pub(crate) fn written_by_build(name: &str) -> bool {
     let pipeline = name
         .strip_prefix("pipeline_")
-        .and_then(|n| n.strip_suffix(".metal").or_else(|| n.strip_suffix(".spv")))
+        .and_then(|n| {
+            n.strip_suffix(".wgsl")
+                .or_else(|| n.strip_suffix(".metal"))
+                .or_else(|| n.strip_suffix(".spv"))
+        })
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     // A shipped constant's files (`std::io::Shipped`): `files/<dir>/<name>`.
     let shipped = name.strip_prefix("files/").is_some_and(|rest| {
@@ -552,11 +556,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         // `pipeline_2.spv`: another target's build's, stale as well.
-        let old = ["pipeline_0.metal", "pipeline_1.metal", "pipeline_2.spv", "pipeline_x.metal"];
+        let old = ["pipeline_0.wgsl", "pipeline_1.wgsl", "pipeline_2.spv", "pipeline_x.wgsl"];
         for f in old.into_iter().chain(["game.wasm", "notes.txt"]) {
             std::fs::write(dir.join(f), "old").expect("write");
         }
-        let files = vec![("pipeline_0.metal".to_string(), Vec::new())];
+        let files = vec![("pipeline_0.wgsl".to_string(), Vec::new())];
         // A build wrote these before there was a list: every file a build writes is stale.
         std::fs::write(dir.join("manifest.json"), "old").expect("write");
         let owned = owned(&dir).expect("owned");
@@ -566,7 +570,7 @@ mod tests {
             .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
             .collect();
         left.sort();
-        assert_eq!(left, ["notes.txt", "pipeline_0.metal", "pipeline_x.metal"]);
+        assert_eq!(left, ["notes.txt", "pipeline_0.wgsl", "pipeline_x.wgsl"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -581,8 +585,8 @@ mod tests {
         }
         assert!(owned(&dir).expect("owned").is_empty());
         // The list names what the last build wrote, and nothing else counts.
-        std::fs::write(dir.join(LIST), "game.wasm\npipeline_0.metal\nnotes.txt\n").expect("write");
-        assert_eq!(owned(&dir).expect("owned"), ["game.wasm", "pipeline_0.metal"]);
+        std::fs::write(dir.join(LIST), "game.wasm\npipeline_0.wgsl\nnotes.txt\n").expect("write");
+        assert_eq!(owned(&dir).expect("owned"), ["game.wasm", "pipeline_0.wgsl"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

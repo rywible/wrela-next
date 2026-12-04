@@ -216,11 +216,7 @@ pub fn is_vertex_output(p: &Program, t: TyId) -> bool {
 /// (`maxInterStageShaderVariables`).
 /// The most of any target ([`wrela_abi::TargetLimits::varyings`]): a vertex shader's outputs are
 /// checked here before a target is known, and again against the build's own when it's lowered.
-pub const MAX_VARYINGS: usize = {
-    let (m, v) =
-        (wrela_abi::TargetLimits::METAL.varyings, wrela_abi::TargetLimits::VULKAN.varyings);
-    if m > v { m } else { v }
-};
+pub const MAX_VARYINGS: usize = wrela_abi::TargetLimits::WEBGPU.varyings;
 
 /// Whether a vertex output's field of type `t` can pass to the fragment shader.
 pub fn is_varying(p: &Program, t: TyId) -> bool {

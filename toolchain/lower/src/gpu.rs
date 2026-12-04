@@ -3644,16 +3644,11 @@ fn bind_uniform(cx: &mut Cx, mb: &mut ModuleBuilder, iface: &Interface) -> Optio
 }
 
 /// A uniform block of type `ty`: its size, and whether it's a read-only storage binding.
-/// A uniform binding has stricter layout rules; otherwise the same bytes are a read-only
-/// storage binding. Over 64 KiB is storage too: the machine allows a uniform binding of
-/// 4 GiB, and 64 KiB is a choice kept from WebGPU's limit, not measured since.
-/// On Vulkan, a block holding a two-row matrix is storage too: its columns are 8 bytes apart
-/// (WGSL's layout, the CPU's), and Vulkan's standard layout for a uniform block puts a
-/// matrix's columns 16 apart (std140's extended alignment); a storage block takes 8.
-fn block_space_for(target: wrela_abi::Target, types: &ir::Types, ty: ir::TypeId) -> (u32, bool) {
+/// A uniform binding has stricter WGSL layout rules (16-byte array/struct stride) and WebGPU's
+/// 64 KiB uniform-binding ceiling; otherwise the same bytes are a read-only storage binding.
+fn block_space_for(_target: wrela_abi::Target, types: &ir::Types, ty: ir::TypeId) -> (u32, bool) {
     let size = ir::layout::round_up(16, ir::layout::layout(types, ty).size);
-    let two_row_matrix = target == wrela_abi::Target::Vulkan && holds_two_row_matrix(types, ty);
-    let storage = !ir::layout::uniform_compatible(types, ty) || size > 65_536 || two_row_matrix;
+    let storage = !ir::layout::uniform_compatible(types, ty) || size > 65_536;
     (size, storage)
 }
 
@@ -3661,59 +3656,23 @@ fn block_space(cx: &Cx, types: &ir::Types, ty: ir::TypeId) -> (u32, bool) {
     block_space_for(cx.data.target, types, ty)
 }
 
-/// Whether `t` is or holds a matrix of two rows.
-fn holds_two_row_matrix(types: &ir::Types, t: ir::TypeId) -> bool {
-    match types.get(t) {
-        ir::TypeDef::Matrix(_, r) => *r == 2,
-        ir::TypeDef::Array(e, _) => holds_two_row_matrix(types, *e),
-        ir::TypeDef::Struct { fields, .. } => {
-            fields.iter().any(|(_, f)| holds_two_row_matrix(types, *f))
-        }
-        _ => false,
-    }
+/// The storage buffers a stage of a pipeline may bind on the target (`TargetLimits`).
+fn storage_buffers_per_stage_for(target: wrela_abi::Target) -> usize {
+    target.limits().storage_buffers_per_stage
 }
 
-/// The storage buffers a stage of a pipeline may bind on the machine: its limit, less the two
-/// buffer slots of a Metal stage that reach the device's table (`wrela_abi::table::METAL_SLOTS`)
-/// where the pipeline is a kernel that takes a texture or a sampler (`tabled`). What
-/// [`check_storage_buffers`] holds a pipeline to and [`flag_binding`] leaves a flag room within.
-fn storage_buffers_per_stage_for(target: wrela_abi::Target, tabled: bool) -> usize {
-    let limits = target.limits();
-    if tabled && limits.buffer_slots_per_stage.is_some() {
-        limits.storage_buffers_per_stage - wrela_abi::table::METAL_SLOTS
-    } else {
-        limits.storage_buffers_per_stage
-    }
+fn storage_buffers_per_stage(cx: &Cx) -> usize {
+    storage_buffers_per_stage_for(cx.data.target)
 }
 
-fn storage_buffers_per_stage(cx: &Cx, tabled: bool) -> usize {
-    storage_buffers_per_stage_for(cx.data.target, tabled)
-}
-
-/// E0602 when a shader of a pipeline binds more storage buffers than a stage may on the
-/// machine (Metal's argument table, through wgpu: 29): its
-/// own buffers (each shader's are its own bindings, which the other doesn't see), and the
+/// E0602 when a shader of a pipeline binds more storage buffers than a stage may on WebGPU:
+/// its own buffers (each shader's are its own bindings, which the other doesn't see), and the
 /// uniform block when that's in storage space and a lifted build's literals, which both see.
-///
-/// A kernel that takes a texture or a sampler reaches them through the device's table
-/// (`wrela_abi::table`), whose block and table take two of a Metal stage's buffer slots: it may
-/// bind two fewer there.
 fn check_storage_buffers(cx: &mut Cx, iface: &Interface, uniform: Option<&UniformOut>) {
     let in_storage = uniform.is_some_and(|u| u.storage);
     let shared = usize::from(in_storage) + usize::from(crate::lift::len(cx) > 0);
+    let max = storage_buffers_per_stage(cx);
     for e in 0..iface.entries.len() {
-        let kernel = matches!(cx.entry_of(iface.entries[e].func), Some(Entry::Compute(_)));
-        let tabled = kernel
-            && iface.bound.iter().any(|l| {
-                l.entry == e
-                    && matches!(
-                        l.class,
-                        ParamClass::Texture { .. }
-                            | ParamClass::MipStep { .. }
-                            | ParamClass::Sampler { .. }
-                    )
-            });
-        let max = storage_buffers_per_stage(cx, tabled);
         // An `Append` is two buffers.
         let buffers: Vec<&Leaf> = iface
             .bound
@@ -4504,10 +4463,7 @@ fn debug_checks_in(
 fn flag_binding_for(target: wrela_abi::Target, out: &PipelineOut) -> Option<u32> {
     let storage = out.bindings.iter().filter(|b| b.kind.is_buffer()).count()
         + usize::from(out.uniform.as_ref().is_some_and(|u| u.storage));
-    // A kernel that takes a texture or a sampler reaches them through the device's table.
-    let tabled = matches!(out.kind, PipelineKind::Compute { .. })
-        && out.bindings.iter().any(|b| wrela_abi::table::in_table(b.kind));
-    if storage >= storage_buffers_per_stage_for(target, tabled) {
+    if storage >= storage_buffers_per_stage_for(target) {
         return None;
     }
     let used =
@@ -5404,18 +5360,17 @@ fn shade() -> vec4 { vec4(1.0) }
 pub fn frame(time: f32, width: u32, height: u32) {
     let pass = begin_screen_pass(clear: vec4(0.0))
     draw(pass, cover.bind(values: (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
-        10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0,
-        25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0)), shade, vertices: 3)
+        10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0)), shade, vertices: 3)
     pass.present()
 }
 "#;
-        let (_, errors) = lower_source(&source.replace(", 32.0", ""));
-        assert!(!wrela_diag::has_errors(&errors), "31 locations: {errors:?}");
+        let (_, errors) = lower_source(&source.replace(", 17.0", ""));
+        assert!(!wrela_diag::has_errors(&errors), "16 locations: {errors:?}");
         let (_, errors) = lower_source(source);
         let errors: Vec<_> = errors.into_iter().filter(Diagnostic::is_error).collect();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, codes::E0602);
-        assert!(errors[0].message.contains("passes 32 values"), "{errors:?}");
+        assert!(errors[0].message.contains("passes 17 values"), "{errors:?}");
     }
 
     #[test]

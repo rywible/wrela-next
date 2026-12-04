@@ -137,8 +137,7 @@ impl PipelineCache for DiskPipelineCache<'_> {
             h.update([0u8]);
         }
         h.update([match input.target {
-            wrela_abi::Target::Metal => 0u8,
-            wrela_abi::Target::Vulkan => 1u8,
+            wrela_abi::Target::WebGpu => 2u8,
         }]);
         h.update([
             u8::from(self.checks.bounds),

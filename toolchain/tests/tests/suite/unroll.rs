@@ -13,7 +13,7 @@ fn small_counted_loops_are_written_out_and_give_the_same_results() {
     let (dir, _) = page("toolchain/tests/unroll", "unroll-native");
     // The loops left in each kernel's MSL, built for Metal on any machine.
     let pkg = wrela_tests::repo_root().join("toolchain/tests/unroll");
-    let metal = wrela_tests::build_for(&pkg, wrela_abi::Target::Metal).expect("builds");
+    let metal = wrela_tests::build_for(&pkg, wrela_abi::Target::WebGpu).expect("builds");
     let manifest = wrela_tests::built_manifest(&metal);
     let loops = |name: &str| {
         let p = manifest.pipelines.iter().find(|p| p.name == name).expect(name);

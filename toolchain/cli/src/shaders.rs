@@ -132,7 +132,7 @@ pub fn run(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        by_bytes.entry((*tool == Tool::Metal, bytes)).or_default().push(i);
+        by_bytes.entry((*tool == Tool::Naga, bytes)).or_default().push(i);
     }
     let distinct: Vec<(&[u8], Tool, &[usize])> = by_bytes
         .iter()
@@ -191,7 +191,7 @@ pub fn run(args: &[String]) -> ExitCode {
 /// The tool, as a person would look for it.
 fn tool_name(tool: Tool) -> &'static str {
     match tool {
-        Tool::Metal => "xcrun metal",
-        Tool::SpirvVal => "spirv-val",
+        Tool::Naga => "naga",
+        Tool::Tint => "tint",
     }
 }

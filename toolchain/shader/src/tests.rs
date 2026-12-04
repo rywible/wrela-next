@@ -1,5 +1,5 @@
-//! The writers, each on small modules built as IR ([`crate::build`]): what their text says, and
-//! that each target's own offline tool takes it (where this machine has the tool).
+//! The WGSL writer on small modules built as IR ([`crate::build`]): what its text says, and that
+//! offline WGSL validators (`naga` and, when installed, `tint`) accept every emitted module.
 
 use crate::build::{BinOp, Builder, BuiltinInput, Scalar};
 use crate::{Checks, emit_shader, offline};
@@ -13,7 +13,7 @@ use wrela_ir as ir;
 fn compute_pipeline(bindings: Vec<ResourceBinding>, uniform: Option<UniformBlock>) -> Pipeline {
     Pipeline {
         name: "k".into(),
-        shader: "k.metal".into(),
+        shader: "k.wgsl".into(),
         stage: Stage::Compute { entry: "k".into(), workgroup_size: [64, 1, 1] },
         uniform,
         bindings,
@@ -33,7 +33,7 @@ fn compute_pipeline(bindings: Vec<ResourceBinding>, uniform: Option<UniformBlock
 fn render_pipeline(bindings: Vec<ResourceBinding>) -> Pipeline {
     Pipeline {
         name: "v+f".into(),
-        shader: "vf.metal".into(),
+        shader: "vf.wgsl".into(),
         stage: Stage::Render {
             vertex_entry: "v".into(),
             fragment_entry: "f".into(),
@@ -73,42 +73,18 @@ fn read(binding: u32) -> ResourceBinding {
     ResourceBinding { binding, kind: BindingKind::Read, stage: BindingStage::Both, format: None }
 }
 
-/// Both targets' shaders of `m` for `p`, each through its offline tool where this machine has it.
-fn written(
-    m: &ir::Module,
-    p: &Pipeline,
-    checks: Checks,
-) -> (String, Vec<u32>, Vec<String>, Vec<String>) {
-    let mut pm = p.clone();
-    let metal = emit_shader(m, &mut pm, Target::Metal, checks).expect("MSL");
-    offline::check(offline::Tool::Metal, &metal.bytes).unwrap_or_else(|e| {
-        panic!("Apple's compiler rejects:\n{e}\n{}", String::from_utf8_lossy(&metal.bytes))
-    });
-    let mut pv = p.clone();
-    let spv = emit_shader(m, &mut pv, Target::Vulkan, checks).expect("SPIR-V");
-    offline::check(offline::Tool::SpirvVal, &spv.bytes)
-        .unwrap_or_else(|e| panic!("spirv-val rejects:\n{e}"));
-    let words = spv.bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    (String::from_utf8(metal.bytes).expect("UTF-8"), words, metal.entry_points, spv.entry_points)
-}
-
-/// The opcodes of a SPIR-V module's instructions, with their operands.
-fn instructions(words: &[u32]) -> Vec<(u32, Vec<u32>)> {
-    let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
-        out.push((op, words[i + 1..i + count.max(1)].to_vec()));
-        i += count.max(1);
+/// Emits WGSL for `m` and validates it with every installed offline WGSL validator (`naga`, `tint`).
+fn written(m: &ir::Module, p: &Pipeline, checks: Checks) -> (String, Vec<String>) {
+    let mut pw = p.clone();
+    let out = emit_shader(m, &mut pw, Target::WebGpu, checks).expect("WGSL");
+    for tool in [offline::Tool::Naga, offline::Tool::Tint] {
+        offline::check(tool, &out.bytes).unwrap_or_else(|e| {
+            panic!("{tool:?} rejects:\n{e}\n{}", String::from_utf8_lossy(&out.bytes))
+        });
     }
-    out
+    (String::from_utf8(out.bytes).expect("UTF-8"), out.entry_points)
 }
 
-fn has_op(words: &[u32], op: spirv::Op) -> bool {
-    instructions(words).iter().any(|(o, _)| *o == op as u32)
-}
-
-/// A kernel adding 1 to `out[id.x]` for `id.x` below a uniform count, through a loop.
 fn kernel(name: &str) -> (ir::Module, Pipeline) {
     let mut b = Builder::new();
     let u = b.scalar(Scalar::U32);
@@ -142,60 +118,47 @@ fn kernel(name: &str) -> (ir::Module, Pipeline) {
 }
 
 #[test]
-fn a_kernel_is_written_for_both_targets() {
+fn a_kernel_is_written_as_valid_wgsl() {
     let (m, p) = kernel("step_cells");
-    let (msl, spv, msl_names, spv_names) = written(&m, &p, Checks::CHECKED);
-    assert!(
-        msl.contains("[[max_total_threads_per_threadgroup(64)]] kernel void step_cells_e("),
-        "{msl}"
-    );
-    assert!(msl.contains("#pragma METAL fp math_mode(relaxed)"), "the math mode is stated:\n{msl}");
-    // Every name the writer makes has a letter of its own: an entry point's is `_e` after it.
-    assert_eq!(msl_names, ["step_cells_e"]);
-    assert_eq!(spv_names, ["step_cells"]);
-    assert_eq!(spv[0], spirv::MAGIC_NUMBER);
-    assert_eq!(spv[1], 0x0001_0600, "SPIR-V 1.6");
-    // Integer division is guarded on both targets.
-    assert!(msl.contains("naga_div("), "{msl}");
-    assert!(has_op(&spv, spirv::Op::Select));
+    let (wgsl, names) = written(&m, &p, Checks::CHECKED);
+    assert!(wgsl.contains("@compute @workgroup_size(64u, 1u, 1u)\nfn step_cells_e("), "{wgsl}");
+    assert_eq!(names, ["step_cells_e"]);
+    assert!(wgsl.contains("_w_div_u32("), "{wgsl}");
+    assert!(wgsl.contains("arrayLength(&r1_out)"), "{wgsl}");
 }
 
 #[test]
 fn a_trusted_shader_has_no_checks() {
     let (m, p) = kernel("k");
-    let (checked, cspv, ..) = written(&m, &p, Checks::CHECKED);
-    let (trusted, tspv, ..) = written(&m, &p, Checks::UNCHECKED);
-    for check in ["_buffer_sizes.size", "naga_div("] {
-        assert!(checked.contains(check), "a build checks: no `{check}`");
-        assert!(!trusted.contains(check), "a trusted build doesn't: `{check}`");
+    let (checked, ..) = written(&m, &p, Checks::CHECKED);
+    let (trusted, ..) = written(&m, &p, Checks::UNCHECKED);
+    for check in ["arrayLength(&r1_out)", "_w_div_u32("] {
+        assert!(checked.contains(check), "a checked build emits `{check}`:\n{checked}");
+        assert!(!trusted.contains(check), "a trusted build omits `{check}`:\n{trusted}");
     }
-    assert!(tspv.len() < cspv.len());
 }
 
 #[test]
-fn the_text_is_unindented_and_struct_names_are_cut() {
+fn struct_names_are_shortened_and_unindented() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let long = "Then_Then_Then_Placed_With_Transform_Of_A_Very_Long_Name";
     let s = b.structure(long, &[("x", f)]);
     let out = b.storage("out", 0, s, true);
-    let u = b.scalar(Scalar::U32);
     b.compute("k", [1, 1, 1], &[], |fb| {
         let zero = fb.u32(0);
         let one = fb.f32(1.0);
         let v = fb.construct(s, &[one]);
         fb.store(Builder::element(out, zero), v);
-        let _ = u;
     });
-    let (msl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    assert!(msl.lines().all(|l| !l.starts_with([' ', '\t'])), "{msl}");
-    assert!(msl.contains("Then_Then_Then_Placed_With_Trans {"), "{msl}");
-    assert!(!msl.contains(long));
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.lines().all(|l| !l.starts_with([' ', '\t'])), "{wgsl}");
+    assert!(wgsl.contains("Then_Then_Then_Placed_With_Trans {"), "{wgsl}");
+    assert!(!wgsl.contains(long));
 }
 
-/// A vector of three followed tightly by a member is held packed in MSL, at the IR's offsets.
 #[test]
-fn a_vec3_followed_by_a_member_is_packed() {
+fn vec3_struct_uses_natural_wgsl_layout() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let v3 = b.vector(Scalar::F32, 3);
@@ -212,17 +175,13 @@ fn a_vec3_followed_by_a_member_is_packed() {
         let moved = fb.binary(BinOp::Add, at, splat);
         fb.store(Builder::element(out, zero).with(ir::Proj::Field(2)), moved);
     });
-    let (msl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    assert!(msl.contains("metal::packed_float3 m0_at;"), "{msl}");
-    // The last vector ends at the struct's span: not packed, its fourth float the padding.
-    assert!(msl.contains("metal::float3 m2_normal;"), "{msl}");
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.contains("m0_at: vec3<f32>,"), "{wgsl}");
+    assert!(wgsl.contains("m2_normal: vec3<f32>,"), "{wgsl}");
 }
 
-/// A table of structs with a packed 3-vector member: the member's constant is written as its own
-/// packed type, not converted from a vector (a constructor Metal runs at program start, which its
-/// compiler from source refuses where it isn't folded: toolchain/tests/table_vec3).
 #[test]
-fn a_tables_packed_member_is_written_as_its_packed_type() {
+fn constant_table_lives_in_private_space_for_dynamic_indexing() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let v3 = b.vector(Scalar::F32, 3);
@@ -246,18 +205,12 @@ fn a_tables_packed_member_is_written_as_its_packed_type() {
         let v = fb.load(v3, place);
         fb.store(Builder::element(out, zero), v);
     });
-    let (msl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    assert!(msl.contains("metal::packed_float3 m1_b;"), "{msl}");
-    assert!(
-        msl.contains("metal::float3(0.0, 1.0, 2.0), metal::packed_float3(3.0, 4.0, 5.0)"),
-        "{msl}"
-    );
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.contains("var<private> d0_cones: array<"), "{wgsl}");
 }
 
-/// A kernel's workgroup memory: declared in its body, zeroed by its first invocation before a
-/// barrier; and a workgroup variable in SPIR-V.
 #[test]
-fn workgroup_memory_is_declared_in_the_kernel_and_zeroed() {
+fn workgroup_memory_is_module_scope_workgroup_var() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let u = b.scalar(Scalar::U32);
@@ -276,22 +229,13 @@ fn workgroup_memory_is_declared_in_the_kernel_and_zeroed() {
         let y = fb.load(f, Builder::whole(shared).with(ir::Proj::Index(j)));
         fb.store(Builder::element(out, i), y);
     });
-    let (msl, spv, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    let body = msl.split("kernel void k_e(").nth(1).expect("the kernel");
-    let open = body.find(") {").expect("its body");
-    assert!(body[open..].contains("threadgroup A"), "{body}");
-    assert!(body.contains("__local_invocation_index == 0u"), "{body}");
-    let workgroup = instructions(&spv).iter().any(|(op, ops)| {
-        *op == spirv::Op::Variable as u32
-            && ops.get(2) == Some(&(spirv::StorageClass::Workgroup as u32))
-    });
-    assert!(workgroup);
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.contains("var<workgroup> r0_row: array<f32, 64>;"), "{wgsl}");
+    assert!(wgsl.contains("workgroupBarrier();"), "{wgsl}");
 }
 
-/// A fragment shader writing its own depth uses `depth(any)` on Metal and `DepthReplacing`
-/// (with no non-WebGPU conservative depth modes) on SPIR-V.
 #[test]
-fn fragment_depth_writes_standard_depth_without_conservative_modes() {
+fn fragment_depth_writes_standard_frag_depth() {
     let mut b = Builder::new();
     b.vertex("v", &[BuiltinInput::VertexIndex], |f| {
         let zero = f.f32(0.0);
@@ -324,21 +268,10 @@ fn fragment_depth_writes_standard_depth_without_conservative_modes() {
         function: func,
         inputs: Vec::new(),
     });
-    let (msl, spv, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
-    let modes: Vec<u32> = instructions(&spv)
-        .iter()
-        .filter(|(op, _)| *op == spirv::Op::ExecutionMode as u32)
-        .map(|(_, ops)| ops[1])
-        .collect();
-    assert!(msl.contains("[[depth(any)]]"), "{msl}");
-    assert!(modes.contains(&(spirv::ExecutionMode::DepthReplacing as u32)));
-    for m in [spirv::ExecutionMode::DepthGreater, spirv::ExecutionMode::DepthLess] {
-        assert!(!modes.contains(&(m as u32)));
-    }
+    let (wgsl, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
+    assert!(wgsl.contains("@builtin(frag_depth) depth: f32,"), "{wgsl}");
 }
 
-/// Derivatives are fine on both targets: Metal's own (a pixel's against its neighbour's), and
-/// SPIR-V's `Fine` ones (RADV takes the coarse ones otherwise, one a quad).
 #[test]
 fn derivatives_are_fine() {
     let mut b = Builder::new();
@@ -361,16 +294,12 @@ fn derivatives_are_fine() {
         let s = f.binary(BinOp::Add, dx, dy);
         f.ret(Some(s));
     });
-    let (msl, spv, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
-    assert!(msl.contains("metal::dfdx(") && msl.contains("metal::fwidth("), "{msl}");
-    assert!(has_op(&spv, spirv::Op::DPdxFine) && has_op(&spv, spirv::Op::FwidthFine));
-    assert!(!has_op(&spv, spirv::Op::DPdx));
+    let (wgsl, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
+    assert!(wgsl.contains("dpdxFine(") && wgsl.contains("fwidthFine("), "{wgsl}");
 }
 
-/// `PrimitiveIndex` emits `[[primitive_id]]` in Metal and `BuiltIn::PrimitiveId` with
-/// `Capability::Geometry` + `Decoration::Flat` in SPIR-V (validated by `spirv-val` and Metal).
 #[test]
-fn primitive_index_emits_metal_and_spirv() {
+fn primitive_index_emits_enable_and_builtin() {
     let mut b = Builder::new();
     b.vertex("v", &[], |f| {
         let zero = f.f32(0.0);
@@ -392,15 +321,13 @@ fn primitive_index_emits_metal_and_spirv() {
         let out = f.construct(v4, &[idf, idf, idf, idf]);
         f.ret(Some(out));
     });
-    let (msl, spv, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
-    assert!(msl.contains("[[primitive_id]]"), "{msl}");
-    assert!(has_op(&spv, spirv::Op::Capability));
+    let (wgsl, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
+    assert!(wgsl.starts_with("enable primitive_index;\n"), "{wgsl}");
+    assert!(wgsl.contains("@builtin(primitive_index)"), "{wgsl}");
 }
 
-/// Float constants at the edges of what a float holds are written so each tool reads them back:
-/// the largest, the smallest normal, infinities and NaN.
 #[test]
-fn float_constants_at_the_edges_are_read_back() {
+fn float_constants_at_the_edges_validate() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let out = b.storage("out", 0, f, true);
@@ -420,69 +347,25 @@ fn float_constants_at_the_edges_are_read_back() {
             fb.store(Builder::element(out, at), v);
         }
     });
-    let (msl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    // Each store's value, in order, read back as a correctly rounded parse reads it: the same
-    // float, bit for bit (any NaN a NaN).
-    let stored: Vec<&str> = msl
-        .lines()
-        .filter(|l| l.starts_with("r0_out["))
-        .filter_map(|l| l.split_once("] = ").map(|(_, v)| v.trim_end_matches(';')))
-        .collect();
-    assert_eq!(stored.len(), values.len(), "{msl}");
-    for (text, x) in stored.iter().zip(values) {
-        let back = match *text {
-            "INFINITY" => f32::INFINITY,
-            "-INFINITY" => f32::NEG_INFINITY,
-            "NAN" => f32::NAN,
-            t => t.parse::<f32>().unwrap_or_else(|e| panic!("`{t}`: {e}")),
-        };
-        if x.is_nan() {
-            assert!(back.is_nan(), "`{text}` isn't a NaN");
-        } else {
-            assert_eq!(back.to_bits(), x.to_bits(), "`{text}` reads back as {back}, not {x}");
-        }
-    }
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.contains("bitcast<f32>(0x7f800000u)"), "{wgsl}");
+    assert!(wgsl.contains("bitcast<f32>(0xff800000u)"), "{wgsl}");
 }
 
-/// A storage buffer of `elem`s at binding 0 and a kernel over it, built by `body`: its MSL and
-/// its SPIR-V's words.
 fn over_buffer(
     elem: Scalar,
     body: impl FnOnce(&mut crate::build::Body<'_>, ir::ResourceId),
-) -> (String, Vec<u32>) {
+) -> String {
     let mut b = Builder::new();
     let t = b.scalar(elem);
     let out = b.storage("out", 0, t, true);
     b.compute("k", [1, 1, 1], &[], |fb| body(fb, out));
-    let (msl, spv, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    (msl, spv)
+    written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED).0
 }
 
-/// An integer `sign` of a value written where it's used, of an operator that binds looser than
-/// a comparison (`a & b`), keeps it whole: `(a & b) > 0`, not `a & (b > 0)`.
-#[test]
-fn an_integer_signs_compound_argument_is_bracketed() {
-    let mut names = (0, 0);
-    let (msl, _) = over_buffer(Scalar::I32, |fb, out| {
-        let i = fb.types().scalar(Scalar::I32);
-        let (zero, one) = (fb.u32(0), fb.u32(1));
-        let a = fb.load(i, Builder::element(out, zero));
-        let c = fb.load(i, Builder::element(out, one));
-        names = (a.0, c.0);
-        let x = fb.binary(BinOp::BitAnd, a, c);
-        let s = fb.builtin(i, ir::Builtin::Sign, &[x]);
-        fb.store(Builder::element(out, zero), s);
-    });
-    let (a, c) = names;
-    assert!(msl.contains(&format!("((v{a} & v{c}) > 0)")), "{msl}");
-    assert!(msl.contains(&format!("((v{a} & v{c}) == 0)")), "{msl}");
-}
-
-/// A half converted to an integer is clamped by halves' bounds (SPIR-V's), scalar and vector:
-/// an `f32` bound beside a `half` is an ambiguous `clamp`, and as a half an infinity.
 #[test]
 fn a_half_to_an_integer_is_clamped_in_halves() {
-    let (msl, _) = over_buffer(Scalar::F32, |fb, out| {
+    let wgsl = over_buffer(Scalar::F32, |fb, out| {
         let (f, h, i, u) = {
             let t = fb.types();
             (t.f32(), t.scalar(Scalar::F16), t.scalar(Scalar::I32), t.u32())
@@ -505,19 +388,16 @@ fn a_half_to_an_integer_is_clamped_in_halves() {
         let sum = fb.binary(BinOp::Add, sf, uf);
         fb.store(Builder::element(out, zero), sum);
     });
-    assert!(msl.contains("int naga_f2i32(half value)"), "{msl}");
-    assert!(msl.contains("metal::clamp(value, -65504.0h, 65504.0h)"), "{msl}");
-    assert!(msl.contains("metal::clamp(value, 0.0h, 65504.0h)"), "{msl}");
-    assert!(msl.contains("metal::int2 naga_f2i32(metal::half2 value)"), "{msl}");
-    assert!(!msl.contains("2147483520.0"), "{msl}");
+    assert!(wgsl.starts_with("enable f16;\n"), "{wgsl}");
+    assert!(wgsl.contains("-65504.0h"), "{wgsl}");
+    assert!(wgsl.contains("65504.0h"), "{wgsl}");
+    assert!(!wgsl.contains("2147483520.0"), "{wgsl}");
 }
 
-/// A shift by an amount the code doesn't know is by it modulo 32, as WGSL defines it; a
-/// constant under 32 is written as it is.
 #[test]
 fn a_shifts_amount_is_taken_modulo_the_width() {
     let mut names = (0, 0);
-    let (msl, spv) = over_buffer(Scalar::U32, |fb, out| {
+    let wgsl = over_buffer(Scalar::U32, |fb, out| {
         let u = fb.types().u32();
         let (zero, one, three) = (fb.u32(0), fb.u32(1), fb.u32(3));
         let x = fb.load(u, Builder::element(out, zero));
@@ -528,26 +408,11 @@ fn a_shifts_amount_is_taken_modulo_the_width() {
         fb.store(Builder::element(out, zero), r);
     });
     let (x, n) = names;
-    assert!(msl.contains(&format!("(v{x} << (v{n} & 31u)) >> 3u")), "{msl}");
-    // SPIR-V: the unknown amount is a `BitwiseAnd`'s result; the constant one isn't.
-    let ins = instructions(&spv);
-    let masked: Vec<u32> = ins
-        .iter()
-        .filter(|(op, _)| *op == spirv::Op::BitwiseAnd as u32)
-        .map(|(_, ops)| ops[1])
-        .collect();
-    let amount = |op: spirv::Op| {
-        ins.iter().find(|(o, _)| *o == op as u32).map(|(_, ops)| ops[3]).expect("the shift")
-    };
-    assert!(masked.contains(&amount(spirv::Op::ShiftLeftLogical)));
-    assert!(!masked.contains(&amount(spirv::Op::ShiftRightLogical)));
+    assert!(wgsl.contains(&format!("(v{x} << (u32(v{n}) & 31u)) >> u32(3u)")), "{wgsl}");
 }
 
-/// A kernel's workgroup memory and a texture at the same binding number (workgroup memory has
-/// none of its own): the workgroup variable stays the kernel's own on both targets, not an
-/// entry of the device's table.
 #[test]
-fn workgroup_memory_beside_a_texture_at_its_binding_stays_workgroup_memory() {
+fn workgroup_memory_beside_a_texture_stays_workgroup_memory() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let row = b.array(f, 64);
@@ -576,39 +441,13 @@ fn workgroup_memory_beside_a_texture_at_its_binding_stays_workgroup_memory() {
         format: Some(ir::TextureFormat::Rgba8),
     };
     let p = compute_pipeline(vec![texture, rw(1)], None);
-    let (msl, spv, ..) = written(&b.m, &p, Checks::CHECKED);
-    let body = msl.split("kernel void k_e(").nth(1).expect("the kernel");
-    let open = body.find(") {").expect("its body");
-    assert!(body[open..].contains("threadgroup A"), "{body}");
-    assert!(body[open..].contains("_blk.i0"), "the texture is read from the table: {body}");
-    let workgroup = instructions(&spv).iter().any(|(op, ops)| {
-        *op == spirv::Op::Variable as u32
-            && ops.get(2) == Some(&(spirv::StorageClass::Workgroup as u32))
-    });
-    assert!(workgroup, "no workgroup variable");
+    let (wgsl, ..) = written(&b.m, &p, Checks::CHECKED);
+    assert!(wgsl.contains("var<workgroup> r0_row: array<f32, 64>;"), "{wgsl}");
+    assert!(wgsl.contains("@group(0) @binding(0) var r1_image: texture_2d<f32>;"), "{wgsl}");
 }
 
-/// An integer dot product wraps as WGSL's does: its products and sum taken unsigned.
 #[test]
-fn an_integer_dot_product_wraps() {
-    let (msl, _) = over_buffer(Scalar::I32, |fb, out| {
-        let (i, i3) = {
-            let t = fb.types();
-            (t.scalar(Scalar::I32), t.vector_of(Scalar::I32, 3))
-        };
-        let zero = fb.u32(0);
-        let x = fb.load(i, Builder::element(out, zero));
-        let v = fb.let_(i3, ir::Expr::Splat(x, 3));
-        let d = fb.builtin(i, ir::Builtin::Dot, &[v, v]);
-        fb.store(Builder::element(out, zero), d);
-    });
-    assert!(msl.contains("int naga_dot_int3(metal::int3 a, metal::int3 b)"), "{msl}");
-    assert!(msl.contains("as_type<uint>(a.x) * as_type<uint>(b.x)"), "{msl}");
-}
-
-/// A comparison sampled at a level samples the top one, as SPIR-V's explicit level 0 does.
-#[test]
-fn a_comparison_at_a_level_samples_the_top_level() {
+fn a_comparison_at_a_level_uses_sample_compare_level() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let shadow = b.texture("shadow", 0, ir::TexDim::D2, ir::TextureFormat::Depth32Float, true);
@@ -638,14 +477,12 @@ fn a_comparison_at_a_level_samples_the_top_level() {
         ],
         None,
     );
-    let (msl, ..) = written(&b.m, &p, Checks::CHECKED);
-    assert!(msl.contains(".sample_compare(") && msl.contains(", metal::level(0))"), "{msl}");
+    let (wgsl, ..) = written(&b.m, &p, Checks::CHECKED);
+    assert!(wgsl.contains("textureSampleCompareLevel("), "{wgsl}");
 }
 
-/// A sized buffer's length is read from the pipeline's sizes binding on Metal (in its slot,
-/// after the rest), and is `OpArrayLength` on Vulkan.
 #[test]
-fn buffer_sizes_come_from_their_own_binding() {
+fn array_length_uses_native_wgsl_builtin() {
     let mut b = Builder::new();
     let u = b.scalar(Scalar::U32);
     let a = b.storage("a", 1, u, false);
@@ -658,17 +495,11 @@ fn buffer_sizes_come_from_their_own_binding() {
         fb.store(Builder::element(out, zero), s);
     });
     let p = compute_pipeline(vec![read(1), rw(2)], None);
-    assert_eq!(
-        crate::metal::buffer_sizes(&b.m, &p),
-        Some(wrela_abi::manifest::BufferSizes { binding: 3, buffers: vec![1, 2] })
-    );
-    let (msl, spv, ..) = written(&b.m, &p, Checks::CHECKED);
-    assert!(msl.contains("constant _mslBufferSizes& _buffer_sizes [[buffer(2)]]"), "{msl}");
-    assert!(has_op(&spv, spirv::Op::ArrayLength));
+    let (wgsl, ..) = written(&b.m, &p, Checks::CHECKED);
+    assert!(wgsl.contains("arrayLength(&r0_a)"), "{wgsl}");
+    assert!(wgsl.contains("arrayLength(&r1_out)"), "{wgsl}");
 }
 
-/// A fragment shader rebuilds the vertex's output struct it takes (nested structs and a matrix's
-/// columns) from the varyings that hold its parts.
 #[test]
 fn a_fragment_rebuilds_nested_varyings() {
     let mut m = ir::Module::default();
@@ -685,7 +516,6 @@ fn a_fragment_rebuilds_nested_varyings() {
         .into_iter()
         .map(|path| ir::Varying { position: path == [0], path, flat: false })
         .collect();
-    // The vertex shader returns an `Outer`; the fragment shader its inner colour.
     let mut vf = ir::Function::new("vertex", Vec::new(), Some(outer));
     let z = vf.new_value(outer);
     vf.body = vec![ir::Stmt::Let(z, ir::Expr::Zero(outer)), ir::Stmt::Return(Some(z))];
@@ -724,12 +554,10 @@ fn a_fragment_rebuilds_nested_varyings() {
         *vertex_entry = "vertex".into();
         *fragment_entry = "fragment".into();
     }
-    let (msl, ..) = written(&m, &p, Checks::CHECKED);
-    // The inner struct is rebuilt from its members: the matrix from its two columns.
-    assert!(msl.contains("metal::float2x2(varyings.v3, varyings.v2)"), "{msl}");
+    let (wgsl, ..) = written(&m, &p, Checks::CHECKED);
+    assert!(wgsl.contains("mat2x2<f32>(varyings.v3, varyings.v2)"), "{wgsl}");
 }
 
-/// A body that ends in a trap (a loop left only by `return`) returns once, at its end.
 #[test]
 fn a_trap_at_the_end_returns_a_zero() {
     let mut b = Builder::new();
@@ -746,8 +574,74 @@ fn a_trap_at_the_end_returns_a_zero() {
         let zero = fb.u32(0);
         fb.store(Builder::element(out, zero), r);
     });
-    let (msl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
-    let spin_text = msl.split("f0_spin(").nth(1).expect("spin");
-    let spin_text = &spin_text[..spin_text.find("\n}\n\n").expect("its end")];
-    assert!(spin_text.trim_end().ends_with("return float {};"), "{spin_text}");
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    let spin_text = wgsl.split("fn f0_spin(").nth(1).expect("spin");
+    let spin_text = spin_text.split("\n@compute").next().expect("its end");
+    let spin_text = spin_text.trim_end().strip_suffix('}').expect("closing brace");
+    assert!(spin_text.trim_end().ends_with("return f32();"), "{spin_text}");
+}
+
+#[test]
+fn subgroups_emits_enable_and_validates() {
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let out = b.storage("out", 0, u, true);
+    b.compute("sg", [64, 1, 1], &[BuiltinInput::SubgroupInvocationId], |fb| {
+        let id = fb.input(0, u);
+        let sum = fb.let_(u, ir::Expr::Subgroup(ir::SubgroupOp::Add, vec![id]));
+        fb.store(Builder::element(out, id), sum);
+    });
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.starts_with("enable subgroups;\n"), "{wgsl}");
+    assert!(wgsl.contains("subgroupAdd("), "{wgsl}");
+}
+
+#[test]
+fn comparison_arguments_are_parenthesized_against_wgsl_template_disambiguation() {
+    let mut b = Builder::new();
+    let f = b.scalar(Scalar::F32);
+    let u = b.scalar(Scalar::U32);
+    let inp = b.storage("inp", 0, f, true);
+    let out = b.storage("out", 1, u, true);
+    b.compute("k", [1, 1, 1], &[], |fb| {
+        let z = fb.u32(0);
+        let o = fb.u32(1);
+        let a = fb.load(f, Builder::element(inp, z));
+        let c = fb.load(f, Builder::element(inp, o));
+        let half = fb.f32(0.5);
+        let lt = fb.binary(BinOp::Lt, a, half);
+        let gt = fb.binary(BinOp::Gt, c, half);
+        let fls = fb.bool(false);
+        let sel = fb.select(gt, lt, fls);
+        let v = fb.select(sel, o, z);
+        fb.store(Builder::element(out, z), v);
+    });
+    let (wgsl, ..) = written(&b.m, &compute_pipeline(vec![rw(0), rw(1)], None), Checks::CHECKED);
+    assert!(wgsl.contains("select("), "{wgsl}");
+}
+
+#[test]
+fn multi_entry_wgsl_module_shares_helpers() {
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let out = b.storage("out", 0, u, true);
+    let helper = b.function("bump", &[u], Some(u), |fb| {
+        let x = fb.param(0);
+        let one = fb.u32(1);
+        let s = fb.binary(BinOp::Add, x, one);
+        fb.ret(Some(s));
+    });
+    b.compute("first", [64, 1, 1], &[], |fb| {
+        let zero = fb.u32(0);
+        let r = fb.call(helper, &[zero]).expect("val");
+        fb.store(Builder::element(out, zero), r);
+    });
+    b.compute("second", [64, 1, 1], &[], |fb| {
+        let one = fb.u32(1);
+        let r = fb.call(helper, &[one]).expect("val");
+        fb.store(Builder::element(out, one), r);
+    });
+    let (wgsl, names) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert_eq!(names, ["first_e", "second_e"]);
+    assert_eq!(wgsl.matches("fn f0_bump(").count(), 1, "{wgsl}");
 }

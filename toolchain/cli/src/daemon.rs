@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub fn run(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage:\n  wrela daemon start [--socket PATH] [--idle-mins N]\n  wrela daemon status [--socket PATH]\n  wrela daemon trim [--socket PATH] [--soft]\n  wrela daemon stop [--socket PATH]\n  wrela daemon build <package-dir> [-o <dir>] [--target metal|vulkan] [--set K=V]... [--tally] [--exact] [--debug] [--trusted-shaders] [--budget FILE] [--json]\n  wrela daemon check <package-dir> [--json]\n  wrela daemon test <package-dir> [filter] [--no-cache] [--json]"
+            "usage:\n  wrela daemon start [--socket PATH] [--idle-mins N]\n  wrela daemon status [--socket PATH]\n  wrela daemon trim [--socket PATH] [--soft]\n  wrela daemon stop [--socket PATH]\n  wrela daemon build <package-dir> [-o <dir>] [--target webgpu] [--set K=V]... [--tally] [--exact] [--debug] [--trusted-shaders] [--budget FILE] [--json]\n  wrela daemon check <package-dir> [--json]\n  wrela daemon test <package-dir> [filter] [--no-cache] [--json]"
         );
         return ExitCode::from(2);
     };

@@ -141,7 +141,7 @@ pub fn frame(time: f32, width: u32, height: u32) {
 }
 ";
     let pkg = crate::package("channels-once", src);
-    let built = wrela_tests::build_for(&pkg, wrela_abi::Target::Metal)
+    let built = wrela_tests::build_for(&pkg, wrela_abi::Target::WebGpu)
         .unwrap_or_else(|e| panic!("doesn't build:\n{e}"));
     let mut counts: Vec<usize> = built
         .files

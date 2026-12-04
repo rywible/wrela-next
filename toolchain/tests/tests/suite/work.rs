@@ -324,7 +324,7 @@ fn checks_the_count_proves_unneeded_are_left_out() {
             ),
         ],
     );
-    let built = wrela_driver::build_for(&dir, &wrela_tests::testing_for(wrela_abi::Target::Metal));
+    let built = wrela_driver::build_for(&dir, &wrela_tests::testing_for(wrela_abi::Target::WebGpu));
     assert!(!built.has_errors(), "{:?}", built.diagnostics);
     let msl = |entry: &str| -> String {
         built
@@ -472,7 +472,7 @@ fn a_counting_build_tallies_every_pipeline_into_the_flags_buffer() {
     );
     let how = |tally: bool| wrela_driver::BuildFor {
         tally,
-        ..wrela_driver::BuildFor::new(wrela_abi::Target::Metal)
+        ..wrela_driver::BuildFor::new(wrela_abi::Target::WebGpu)
     };
     let counted = wrela_driver::build_for(&dir, &how(true));
     assert!(!counted.has_errors(), "{:?}", counted.diagnostics);

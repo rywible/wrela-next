@@ -233,6 +233,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--replay" => args.replay = Some(value("--replay")?.into()),
             "--timestamps" => args.timestamps = true,
             "--serial" => args.serial = true,
+            "--webgpu-core-only" => wrela_host::set_webgpu_core_only(true),
             #[cfg(feature = "gpu")]
             "--keep-clocked" => wrela_host::keep_clocked(),
             "--cpu" => args.cpu = true,

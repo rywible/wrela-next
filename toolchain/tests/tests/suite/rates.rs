@@ -39,8 +39,8 @@ fn kept(out: &wrela_driver::Output) -> Vec<(String, u32)> {
 /// shader the hand's `const` gave it, byte for byte, and no loop.
 #[test]
 fn a_sum_of_constants_is_worked_out_when_the_game_is_built() {
-    let first = fixture("sum", false, Target::Metal);
-    let moved = fixture("sum", true, Target::Metal);
+    let first = fixture("sum", false, Target::WebGpu);
+    let moved = fixture("sum", true, Target::WebGpu);
     let (a, b) = (shader(&first, "cover+foam"), shader(&moved, "cover+foam"));
     assert!(!a.contains("while"), "the sum's loop is still in the pixel program:\n{a}");
     assert_eq!(a, b, "as first written and as moved differ");
@@ -52,13 +52,13 @@ fn a_sum_of_constants_is_worked_out_when_the_game_is_built() {
 /// target.
 #[test]
 fn a_constant_table_is_kept_once() {
-    for target in [Target::Metal, Target::Vulkan] {
+    for target in [Target::WebGpu] {
         let first = fixture("table", false, target);
         for (name, bytes) in kept(&first) {
             assert_eq!(bytes, 0, "{target:?}: `{name}` keeps {bytes} bytes an invocation");
         }
     }
-    let text = shader(&fixture("table", false, Target::Metal), "step");
+    let text = shader(&fixture("table", false, Target::WebGpu), "step");
     // A table at program scope in the `constant` address space, read in place by the kernel.
     let table = text
         .lines()
@@ -107,7 +107,7 @@ pub fn frame(time: f32, width: u32, height: u32) {
 }
 ",
     );
-    let out = wrela_tests::shipped_for(&dir, Target::Metal);
+    let out = wrela_tests::shipped_for(&dir, Target::WebGpu);
     let said: Vec<_> = out.diagnostics.iter().filter(|d| d.code == codes::W0014).collect();
     assert_eq!(said.len(), 1, "{:?}", out.diagnostics);
     assert!(said[0].message.contains("loop of constants"), "{}", said[0].message);
@@ -166,7 +166,7 @@ pub fn frame(time: f32, width: u32, height: u32) {{
     let said = |name: &str, budget: &str| {
         let dir = scratch(name);
         write_package(&dir, "count", &program(budget));
-        let out = wrela_tests::shipped_for(&dir, Target::Metal);
+        let out = wrela_tests::shipped_for(&dir, Target::WebGpu);
         assert!(!out.has_errors(), "{:?}", out.diagnostics);
         out.diagnostics.into_iter().filter(|d| d.code == codes::W0014).collect::<Vec<_>>()
     };
@@ -235,7 +235,7 @@ pub fn frame(time: f32, width: u32, height: u32) {{
     let said = |name: &str, budget: &str| {
         let dir = scratch(name);
         write_package(&dir, "rock", &program(budget));
-        let out = wrela_tests::shipped_for(&dir, Target::Metal);
+        let out = wrela_tests::shipped_for(&dir, Target::WebGpu);
         assert!(!out.has_errors(), "{:?}", out.diagnostics);
         out.diagnostics.into_iter().filter(|d| d.code == codes::W0014).collect::<Vec<_>>()
     };

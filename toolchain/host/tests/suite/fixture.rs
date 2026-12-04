@@ -79,11 +79,10 @@ fn each_targets_build_is_its_sources() {
             for (name, bytes) in shaders {
                 let file = read(&name);
                 let same = match target {
-                    Target::Metal => {
+                    Target::WebGpu => {
                         uncommented(&String::from_utf8_lossy(&file))
                             == uncommented(&String::from_utf8_lossy(&bytes))
                     }
-                    Target::Vulkan => file == bytes,
                 };
                 if bless && !same {
                     std::fs::write(out.join(&name), &bytes).expect("the shader");
