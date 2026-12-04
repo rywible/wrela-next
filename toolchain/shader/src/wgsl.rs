@@ -9,7 +9,9 @@
 //! - Supports multi-entry WGSL modules (multiple `@compute`, `@vertex`, and `@fragment` entry
 //!   points sharing struct definitions, constant tables, resources, and helper functions).
 //! - Aligns `Checks::bounds`, `Checks::loops`, and `Checks::int_div` with WGSL rules so browser
-//!   translators (Tint/Dawn, Naga, WebKit) add minimal extra runtime guards.
+//!   translators (Tint/Dawn, Naga, WebKit) add minimal extra runtime guards, and under
+//!   `Checks::exact` materializes float arithmetic operations into separate `let` bindings to
+//!   inhibit expression-level FMA contraction.
 
 use crate::{Checks, analysis};
 use std::collections::{BTreeSet, HashMap};
@@ -888,6 +890,26 @@ fn written_at_each_use(e: &ir::Expr) -> bool {
     matches!(e, ir::Expr::Const(_) | ir::Expr::Zero(_) | ir::Expr::Extract(..))
 }
 
+/// True when `e` performs a floating-point arithmetic operation that under `Checks::exact` should
+/// be materialized into its own `let` binding rather than inlined into a compound expression
+/// (preventing expression-level `(a * b) + c` contraction).
+fn is_exact_float_op(e: &ir::Expr, types: &ir::Types, t: ir::TypeId) -> bool {
+    let is_float = matches!(
+        types.get(t),
+        ir::TypeDef::Scalar(ir::Scalar::F32 | ir::Scalar::F16)
+            | ir::TypeDef::Vector(ir::Scalar::F32 | ir::Scalar::F16, _)
+            | ir::TypeDef::Matrix(..)
+    );
+    is_float
+        && matches!(
+            e,
+            ir::Expr::Binary(
+                ir::BinOp::Add | ir::BinOp::Sub | ir::BinOp::Mul | ir::BinOp::Div | ir::BinOp::Rem,
+                ..
+            ) | ir::Expr::Builtin(..)
+        )
+}
+
 struct FunctionWriter<'a, 'm> {
     w: &'a mut Writer<'m>,
     f: &'m ir::Function,
@@ -1155,6 +1177,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                         let _ = writeln!(out, "_ = {};", text.text);
                     }
                 } else if analysis::pure(e)
+                    && !(self.w.checks.exact && is_exact_float_op(e, &self.w.m.types, t))
                     && (self.uses[v.index()] <= 1 || written_at_each_use(e))
                     && nesting(&text.text) <= MOST_NESTING
                 {

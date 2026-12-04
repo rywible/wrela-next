@@ -1082,8 +1082,12 @@ pub(package) fn f32_to_f16_bits(v: f32) -> u32 {
     if unbiased > 15 {
         return sign | 0x7BFF
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign
+    }
+    if unbiased == -25 {
+        // Exact halfway is 2^-25 (mant == 0), which rounds-to-even to 0; anything strictly larger rounds up to 0x0001.
+        return if mant != 0 { sign | 1 } else { sign }
     }
     if unbiased < -14 {
         let m = mant | 0x00800000
@@ -1098,7 +1102,12 @@ pub(package) fn f32_to_f16_bits(v: f32) -> u32 {
     let h_mant = mant >> 13
     let rem = mant & 0x1FFF
     let inc: u32 = if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) == 1) { 1 } else { 0 }
-    sign | ((h_exp << 10) + h_mant + inc)
+    let packed = (h_exp << 10) + h_mant + inc
+    // Saturate finite overflows (`[65520, 65536)`) to max finite f16 (`0x7BFF`) consistently with `unbiased > 15`.
+    if packed >= 0x7C00 {
+        return sign | 0x7BFF
+    }
+    sign | packed
 }
 
 /// Evaluates one voxel of a brick's SDF distance for `store_far` and `store_far_buf` using kind
@@ -1581,7 +1590,20 @@ fn f32_to_f16_bits_matches_ieee754() {
     assert(f32_to_f16_bits(0.5) == 0x3800)
     assert(f32_to_f16_bits(65504.0) == 0x7BFF)
     assert(f32_to_f16_bits(-65504.0) == 0xFBFF)
+    // Finite values in [65520, 65536) saturate to max finite f16 instead of producing Inf.
+    assert(f32_to_f16_bits(65520.0) == 0x7BFF)
+    assert(f32_to_f16_bits(65535.0) == 0x7BFF)
+    assert(f32_to_f16_bits(-65520.0) == 0xFBFF)
+    assert(f32_to_f16_bits(100000.0) == 0x7BFF)
     assert(f32_to_f16_bits(0.00006103515625) == 0x0400)
     assert(f32_to_f16_bits(0.000000059604645) == 0x0001)
+    // Exact halfway 2^-25 rounds-to-even to 0; values in (2^-25, 2^-24) round to 0x0001.
+    assert(f32_to_f16_bits(bitcast_f32(0x33000000)) == 0x0000)
+    assert(f32_to_f16_bits(bitcast_f32(0x33400000)) == 0x0001)
+    assert(f32_to_f16_bits(bitcast_f32(0xB3400000)) == 0x8001)
+    // Inf and NaN preserve IEEE-754 encoding.
+    assert(f32_to_f16_bits(bitcast_f32(0x7F800000)) == 0x7C00)
+    assert(f32_to_f16_bits(bitcast_f32(0xFF800000)) == 0xFC00)
+    assert(f32_to_f16_bits(bitcast_f32(0x7FC00000)) == 0x7E00)
 }
 

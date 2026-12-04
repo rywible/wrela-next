@@ -559,6 +559,9 @@ impl Device {
         if r16_storage {
             found.push("texture-formats-tier1");
         }
+        if avail.contains(wgpu::Features::PRIMITIVE_INDEX) {
+            found.push("primitive-index");
+        }
 
         let features = options.features_of(found);
 
@@ -608,7 +611,7 @@ impl Device {
             if features.has("texture-formats-tier1") {
                 req |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
             }
-            if avail.contains(wgpu::Features::PRIMITIVE_INDEX) {
+            if features.has("primitive-index") {
                 req |= wgpu::Features::PRIMITIVE_INDEX;
             }
             (req, adapter_limits.clone())
@@ -1059,6 +1062,36 @@ impl Device {
                 })
             })
             .collect();
+        self.create_render_pipeline_with_targets(desc, &targets)
+    }
+
+    /// Creates a render pipeline targeting a swapchain surface's exact native format (including
+    /// `Bgra8Unorm` on Metal/Vulkan/Windows when `Rgba8Unorm` is not offered by the surface).
+    pub fn create_surface_render_pipeline(
+        &self,
+        desc: &RenderPipelineDesc<'_>,
+        target_format: SurfaceFormat,
+    ) -> Result<RenderPipeline> {
+        let targets: Vec<Option<wgpu::ColorTargetState>> = desc
+            .colors
+            .iter()
+            .enumerate()
+            .map(|(i, c): (usize, &ColorTarget)| {
+                Some(wgpu::ColorTargetState {
+                    format: if i == 0 { target_format.0 } else { to_wgpu_format(c.format) },
+                    blend: to_wgpu_blend(c.blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })
+            })
+            .collect();
+        self.create_render_pipeline_with_targets(desc, &targets)
+    }
+
+    fn create_render_pipeline_with_targets(
+        &self,
+        desc: &RenderPipelineDesc<'_>,
+        targets: &[Option<wgpu::ColorTargetState>],
+    ) -> Result<RenderPipeline> {
         let depth_stencil = desc.depth.map(|d: DepthDesc| wgpu::DepthStencilState {
             format: to_wgpu_format(d.format),
             depth_write_enabled: Some(d.state.write),
@@ -1191,31 +1224,49 @@ impl Device {
         // as soon as `poll` processes completion, without stalling the submit path.
         if let Some(clock) = &self.0.clock {
             let period_ns = f64::from(self.0.timestamp_period);
-            for (k, rb) in readbacks.into_iter().enumerate() {
-                let clock_c = Arc::clone(clock);
-                let rb_arc = Arc::new(rb);
-                let rb_cb = Arc::clone(&rb_arc);
-                // Record the last command buffer's span for this submission.
-                let is_last = k == 0;
-                rb_arc.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-                    if res.is_ok() {
-                        if let Ok(range) = rb_cb.slice(..).get_mapped_range() {
-                            if range.len() >= 16 && is_last {
-                                let t0 = u64::from_le_bytes(range[0..8].try_into().unwrap());
-                                let t1 = u64::from_le_bytes(range[8..16].try_into().unwrap());
-                                lock(&clock_c.times).record(index, t0, t1, period_ns);
+            let total = readbacks.len();
+            if total > 0 {
+                // Accumulate the full span [min(t0), max(t1)] across all command buffers in the
+                // submission so multi-command-buffer submissions never under-report GPU time.
+                let acc: Arc<Mutex<(usize, u64, u64)>> =
+                    Arc::new(Mutex::new((total, u64::MAX, 0u64)));
+                for rb in readbacks {
+                    let clock_c = Arc::clone(clock);
+                    let acc_c = Arc::clone(&acc);
+                    let rb_arc = Arc::new(rb);
+                    let rb_cb = Arc::clone(&rb_arc);
+                    rb_arc.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                        let mut sample: Option<(u64, u64)> = None;
+                        if res.is_ok() {
+                            if let Ok(range) = rb_cb.slice(..).get_mapped_range() {
+                                if range.len() >= 16 {
+                                    let t0 = u64::from_le_bytes(range[0..8].try_into().unwrap());
+                                    let t1 = u64::from_le_bytes(range[8..16].try_into().unwrap());
+                                    sample = Some((t0, t1));
+                                }
+                                drop(range);
                             }
-                            drop(range);
+                            rb_cb.unmap();
                         }
-                        rb_cb.unmap();
-                    }
-                    if let Ok(owned) = Arc::try_unwrap(rb_cb) {
-                        let mut pool = lock(&clock_c.free_readbacks);
-                        if pool.len() < 32 {
-                            pool.push(owned);
+                        {
+                            let mut st = lock(&acc_c);
+                            if let Some((t0, t1)) = sample {
+                                st.1 = st.1.min(t0);
+                                st.2 = st.2.max(t1);
+                            }
+                            st.0 = st.0.saturating_sub(1);
+                            if st.0 == 0 && st.1 <= st.2 {
+                                lock(&clock_c.times).record(index, st.1, st.2, period_ns);
+                            }
                         }
-                    }
-                });
+                        if let Ok(owned) = Arc::try_unwrap(rb_cb) {
+                            let mut pool = lock(&clock_c.free_readbacks);
+                            if pool.len() < 32 {
+                                pool.push(owned);
+                            }
+                        }
+                    });
+                }
             }
         }
 
@@ -1303,6 +1354,7 @@ impl Device {
             asked: (false, false),
             done: (false, false),
             format: TextureFormat::Rgba8,
+            raw_format: wgpu::TextureFormat::Rgba8Unorm,
             next_id: 1,
             presented: Vec::new(),
             _window: window,
@@ -1782,6 +1834,17 @@ impl RenderPass<'_> {
 
 // ---- surface ------------------------------------------------------------------------------------
 
+/// Exact native swapchain format configured on a [`Surface`], preserving formats like `Bgra8Unorm`
+/// that differ from the engine's canonical `Rgba8` offscreen screen format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceFormat(pub(crate) wgpu::TextureFormat);
+
+impl From<TextureFormat> for SurfaceFormat {
+    fn from(f: TextureFormat) -> Self {
+        Self(to_wgpu_format(f))
+    }
+}
+
 pub struct Surface {
     raw: wgpu::Surface<'static>,
     device: Device,
@@ -1789,6 +1852,7 @@ pub struct Surface {
     asked: (bool, bool),
     done: (bool, bool),
     format: TextureFormat,
+    raw_format: wgpu::TextureFormat,
     next_id: u64,
     presented: Vec<(u64, Instant)>,
     // Kept alive until after `raw` is dropped.
@@ -1804,6 +1868,10 @@ pub struct SurfaceTexture {
 impl Surface {
     pub fn format(&self) -> TextureFormat {
         self.format
+    }
+
+    pub fn surface_format(&self) -> SurfaceFormat {
+        SurfaceFormat(self.raw_format)
     }
 
     pub fn set_space(&mut self, hdr: bool, p3: bool) -> (bool, bool) {
@@ -1840,8 +1908,21 @@ impl Surface {
                 TextureFormat::Rgba8,
                 false,
             )
+        } else if caps.formats.contains(&wgpu::TextureFormat::Bgra8Unorm) {
+            (
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::SurfaceColorSpace::Auto,
+                TextureFormat::Rgba8,
+                false,
+            )
         } else {
-            (caps.formats[0], wgpu::SurfaceColorSpace::Auto, TextureFormat::Rgba8, false)
+            let f = caps.formats[0];
+            let logical = if f == wgpu::TextureFormat::Rgba16Float {
+                TextureFormat::Rgba16Float
+            } else {
+                TextureFormat::Rgba8
+            };
+            (f, wgpu::SurfaceColorSpace::Auto, logical, f == wgpu::TextureFormat::Rgba16Float)
         };
         let present_mode = {
             let want = to_wgpu_present(c.present);
@@ -1870,6 +1951,7 @@ impl Surface {
             },
         );
         self.format = out_fmt;
+        self.raw_format = fmt;
         self.done = (got_hdr, self.asked.1 && got_hdr);
         Ok(())
     }

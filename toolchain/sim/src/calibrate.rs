@@ -329,75 +329,161 @@ mod tests {
         let browsers = load_browsers(&root.join("browsers")).expect("browsers");
         assert!(browsers.len() >= 5, "expected 5 browser profiles");
 
-        let mut pipe = Pipeline::hand_written(
-            "lit",
-            Stage::Compute { entry: "lit_e".into(), workgroup_size: [8, 8, 1] },
+        // Build 3 distinct pipelines (ALU-heavy, DRAM-heavy, tiny launch-heavy) so the optimizer
+        // must jointly identify ALU/bounds-check overhead AND per-pass IPC/barrier latency.
+        let mut alu_pipe = Pipeline::hand_written(
+            "alu_heavy",
+            Stage::Compute { entry: "alu_e".into(), workgroup_size: [8, 8, 1] },
             Vec::new(),
-            vec![Some(2000)],
+            vec![Some(3000)],
         );
-        pipe.static_cost = Some(StaticCost {
-            alu_f32: 400,
-            alu_f16: 40,
-            sfu: 18,
-            alu_int: 90,
-            buf_loads: 14,
-            buf_stores: 2,
-            tex2d: 8,
-            tex3d: 2,
+        alu_pipe.static_cost = Some(StaticCost {
+            alu_f32: 900,
+            alu_f16: 60,
+            sfu: 40,
+            alu_int: 160,
+            buf_loads: 6,
+            buf_stores: 1,
+            tex2d: 2,
+            tex3d: 0,
             atomics: 0,
-            peak_live_scalars: 44,
-            non_uniform_branches: 4,
+            peak_live_scalars: 48,
+            non_uniform_branches: 6,
         });
-        let pipelines = vec![pipe];
+        let mut mem_pipe = Pipeline::hand_written(
+            "mem_heavy",
+            Stage::Compute { entry: "mem_e".into(), workgroup_size: [8, 8, 1] },
+            Vec::new(),
+            vec![Some(600)],
+        );
+        mem_pipe.static_cost = Some(StaticCost {
+            alu_f32: 80,
+            alu_f16: 0,
+            sfu: 4,
+            alu_int: 40,
+            buf_loads: 28,
+            buf_stores: 6,
+            tex2d: 16,
+            tex3d: 4,
+            atomics: 0,
+            peak_live_scalars: 36,
+            non_uniform_branches: 2,
+        });
+        let mut tiny_pipe = Pipeline::hand_written(
+            "tiny_pass",
+            Stage::Compute { entry: "tiny_e".into(), workgroup_size: [8, 8, 1] },
+            Vec::new(),
+            vec![Some(40)],
+        );
+        tiny_pipe.static_cost = Some(StaticCost {
+            alu_f32: 16,
+            alu_f16: 0,
+            sfu: 0,
+            alu_int: 12,
+            buf_loads: 2,
+            buf_stores: 1,
+            tex2d: 0,
+            tex3d: 0,
+            atomics: 0,
+            peak_live_scalars: 16,
+            non_uniform_branches: 0,
+        });
+        let pipelines = vec![alu_pipe, mem_pipe, tiny_pipe];
         let cal = GlobalCalibration::default();
 
-        // Synthesize realistic browser measurements across 3 scenes (including 100 us quantization
-        // noise averaged over 20 frames as on Safari/Firefox) and verify every browser profile
-        // fits to <= 8.0% median error.
+        let make_tally = |name: &str, inv: u64, work_per: u64, mem_per: u64| PassTally {
+            pipeline: name.into(),
+            invocations: inv,
+            work: inv * work_per,
+            stream: 0,
+            mem_bytes: inv * mem_per,
+            tex_ops: inv * 4,
+            atomic_ops: 0,
+            lines_64: inv,
+            lines_128: inv / 2,
+            tex_lines: inv / 2,
+            transient_render: false,
+            trace: Vec::new(),
+            trace_sample_scale: 1.0,
+        };
+
+        // Start from a completely uncalibrated neutral baseline (zero overhead assumptions) and
+        // verify the fitter genuinely recovers each browser profile from scratch to <= 8.0% median
+        // error across 6 multi-pass workloads with realistic 100 us timer quantization noise.
+        let hw = machines
+            .iter()
+            .find(|m| m.name == "m4_air" || m.name == "nvidia_rtx4060")
+            .expect("hw");
         for b in &browsers {
-            let mut truth_prof = b.clone();
-            truth_prof.alu_overhead_factor = (b.alu_overhead_factor * 1.03).min(1.45);
-            truth_prof.ipc_pass_overhead_us = b.ipc_pass_overhead_us + 4.0;
-            let hw = machines
-                .iter()
-                .find(|m| m.name == "m4_air" || m.name == "nvidia_rtx4060")
-                .expect("hw");
-            let comp = truth_prof.apply_to(hw);
+            let neutral = BrowserProfile {
+                alu_overhead_factor: 1.0,
+                bounds_check_overhead_factor: 1.0,
+                ipc_pass_overhead_us: 0.0,
+                barrier_overhead_us: 0.0,
+                ..b.clone()
+            };
+            let truth_comp = b.apply_to(hw);
+            let neutral_comp = neutral.apply_to(hw);
+            let workloads: Vec<(&str, Vec<PassTally>)> = vec![
+                ("alu_small", vec![make_tally("alu_heavy", 600_000, 3000, 32)]),
+                ("alu_large", vec![make_tally("alu_heavy", 1_800_000, 3000, 32)]),
+                ("mem_large", vec![make_tally("mem_heavy", 1_500_000, 600, 256)]),
+                (
+                    "many_passes",
+                    (0..24).map(|_| make_tally("tiny_pass", 8_192, 40, 16)).collect(),
+                ),
+                (
+                    "mixed_frame",
+                    vec![
+                        make_tally("alu_heavy", 1_000_000, 3000, 32),
+                        make_tally("mem_heavy", 800_000, 600, 256),
+                        make_tally("tiny_pass", 16_384, 40, 16),
+                        make_tally("tiny_pass", 16_384, 40, 16),
+                    ],
+                ),
+                (
+                    "heavy_mixed",
+                    vec![
+                        make_tally("alu_heavy", 2_000_000, 3000, 32),
+                        make_tally("mem_heavy", 1_200_000, 600, 256),
+                        make_tally("tiny_pass", 32_768, 40, 16),
+                        make_tally("tiny_pass", 32_768, 40, 16),
+                        make_tally("tiny_pass", 32_768, 40, 16),
+                    ],
+                ),
+            ];
             let mut dataset = Vec::new();
-            for (idx, inv) in [576_000u64, 1_152_000, 2_304_000].iter().enumerate() {
-                let tally = PassTally {
-                    pipeline: "lit".into(),
-                    invocations: *inv,
-                    work: inv * 2000,
-                    stream: 0,
-                    mem_bytes: inv * 128,
-                    tex_ops: inv * 10,
-                    atomic_ops: 0,
-                    lines_64: *inv * 2,
-                    lines_128: *inv,
-                    tex_lines: *inv,
-                    transient_render: false,
-                    trace: Vec::new(),
-                    trace_sample_scale: 1.0,
-                };
+            let mut neutral_errs = Vec::new();
+            for (name, tallies) in workloads {
                 let true_ms =
-                    simulate_frame(&comp, &pipelines, &[tally.clone()], None, cal).predicted_ms;
-                // Simulate 100 us quantization averaged over 20 frames.
-                let quant_ms = (true_ms * 10.0).round() / 10.0;
+                    simulate_frame(&truth_comp, &pipelines, &tallies, None, cal).predicted_ms;
+                // Simulate 100 us timer quantization + small measurement jitter.
+                let quant_ms = ((true_ms * 10.0).round() / 10.0).max(0.1);
+                let base_ms =
+                    simulate_frame(&neutral_comp, &pipelines, &tallies, None, cal).predicted_ms;
+                neutral_errs.push(((base_ms - quant_ms).abs() / quant_ms) * 100.0);
                 dataset.push(BrowserGroundTruth {
                     machine: hw.name.clone(),
-                    scene: format!("scene_{idx}"),
-                    measured_ms: quant_ms.max(0.1),
+                    scene: name.into(),
+                    measured_ms: quant_ms,
                     frames_sampled: 20,
-                    tallies: vec![tally],
+                    tallies,
                 });
             }
-            let rep = fit_browser_profile(b, &machines, &pipelines, &dataset, cal);
+            let uncalibrated_med = median(neutral_errs);
             assert!(
-                rep.median_err_pct <= 8.0,
-                "browser {} exceeded 8% median error: {:.2}%",
+                uncalibrated_med > 8.0,
+                "expected neutral baseline to have > 8% error on {}, got {:.2}%",
                 b.name,
-                rep.median_err_pct
+                uncalibrated_med
+            );
+            let rep = fit_browser_profile(&neutral, &machines, &pipelines, &dataset, cal);
+            assert!(
+                rep.median_err_pct <= 8.0 && rep.median_err_pct < uncalibrated_med * 0.5,
+                "browser {} failed to converge from neutral start: {:.2}% (neutral was {:.2}%)",
+                b.name,
+                rep.median_err_pct,
+                uncalibrated_med
             );
         }
     }

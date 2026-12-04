@@ -12,8 +12,8 @@ pub(super) struct Presenter {
     pub(super) id_base: u64,
     pub(super) next_id: u64,
     pub(super) surface: wrela_gpu::Surface,
-    /// The format its pipeline draws: the surface's.
-    pub(super) format: TextureFormat,
+    /// The exact swapchain surface format its pipeline draws into.
+    pub(super) format: wrela_gpu::SurfaceFormat,
     pub(super) config: wrela_gpu::SurfaceConfig,
     pub(super) pipeline: wrela_gpu::RenderPipeline,
     pub(super) layout: wrela_gpu::BindGroupLayout,
@@ -22,9 +22,10 @@ pub(super) struct Presenter {
 /// The present pass's pipeline for frames of `format`, and its layout (the screen at binding 0).
 pub(super) fn present_pipeline(
     device: &wrela_gpu::Device,
-    format: TextureFormat,
+    format: impl Into<wrela_gpu::SurfaceFormat>,
 ) -> Result<(wrela_gpu::RenderPipeline, wrela_gpu::BindGroupLayout)> {
     use wrela_abi::manifest::{BindingKind, BindingStage, Output, RenderTarget, ResourceBinding};
+    let target_format = format.into();
     let gpu_err = |e: wrela_gpu::Error| Error::Gpu(e.0);
     let mut entry = wrela_abi::manifest::Pipeline::hand_written(
         "present",
@@ -37,7 +38,7 @@ pub(super) fn present_pipeline(
             depth: DepthState::default(),
             writes_depth: false,
             outputs: vec![Output::Float],
-            targets: vec![RenderTarget::of(&[format], false)],
+            targets: vec![RenderTarget::of(&[TextureFormat::Rgba8], false)],
         },
         vec![ResourceBinding {
             binding: 0,
@@ -56,16 +57,22 @@ pub(super) fn present_pipeline(
         unreachable!("a render pipeline");
     };
     let pipeline = device
-        .create_render_pipeline(&wrela_gpu::RenderPipelineDesc {
-            label: "present",
-            layout: &layout,
-            module: &module,
-            vertex_entry,
-            fragment_entry,
-            colors: &[wrela_gpu::ColorTarget { format, blend: Blend::Replace }],
-            depth: None,
-            cull: Cull::None,
-        })
+        .create_surface_render_pipeline(
+            &wrela_gpu::RenderPipelineDesc {
+                label: "present",
+                layout: &layout,
+                module: &module,
+                vertex_entry,
+                fragment_entry,
+                colors: &[wrela_gpu::ColorTarget {
+                    format: TextureFormat::Rgba8,
+                    blend: Blend::Replace,
+                }],
+                depth: None,
+                cull: Cull::None,
+            },
+            target_format,
+        )
         .map_err(gpu_err)?;
     Ok((pipeline, layout))
 }

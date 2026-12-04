@@ -17,7 +17,7 @@ pub use webgpu as backend;
 pub use backend::{
     BindGroup, BindGroupLayout, Buffer, CommandBuffer, CommandEncoder, ComputePass,
     ComputePipeline, Device, QuerySet, RenderPass, RenderPipeline, Sampler, ShaderModule, Surface,
-    SurfaceTexture, Texture, TextureView,
+    SurfaceFormat, SurfaceTexture, Texture, TextureView,
 };
 
 /// How many of the last submissions' GPU times a device keeps (`Device::gpu_ms`).

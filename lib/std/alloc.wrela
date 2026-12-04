@@ -17,7 +17,10 @@
 // what one thread counts doesn't depend on another's timing. So are the times a thread found the
 // lock taken, and the tries it spun before it got it: hosts measure the waits with them.
 
-use std::abi::{ALLOCATIONS, ALLOC_STATE, LOCK_SPINS, LOCK_WAITS, SEEN_END}
+use std::abi::{
+    ALLOCATIONS, ALLOC_STATE, LOCK_SPINS, LOCK_WAITS, PAR_NO_WAIT_MASK, SEEN_END, THREAD_BLOCKS,
+    THREAD_BLOCK_SIZE,
+}
 use std::mem::{
     align_of, atomic_load, atomic_store, compare_swap, copy, count, exchange, heap_base, load_u32,
     memory_grow, memory_pages, notify, size_of, store_u32, thread_block, wait, write,
@@ -291,9 +294,11 @@ fn lock() {
         if compare_swap(LOCK, expected: 0, new: 1) == 0 {
             return
         }
+        let tid = (thread_block() - THREAD_BLOCKS) / THREAD_BLOCK_SIZE
+        let can_wait = (atomic_load(PAR_NO_WAIT_MASK) & (1 << tid)) == 0
         var spins: u32 = 1
         loop {
-            if spins < SPINS_BEFORE_SLEEPING {
+            if !can_wait || spins < SPINS_BEFORE_SLEEPING {
                 if compare_swap(LOCK, expected: 0, new: 1) == 0 {
                     break
                 }

@@ -97,7 +97,14 @@ function startCoopCoepServer(buildDir, port = 0) {
   const tsCache = new Map();
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    let pathname = decodeURIComponent(url.pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(url.pathname);
+    } catch {
+      res.writeHead(400);
+      res.end("bad url encoding");
+      return;
+    }
     if (pathname === "/") pathname = "/index.html";
 
     // Strict COOP/COEP headers enable SharedArrayBuffer + WASM threads natively.
@@ -189,7 +196,14 @@ function stopWarmChrome() {
   if (!fs.existsSync(CHROME_STATE)) return;
   try {
     const st = JSON.parse(fs.readFileSync(CHROME_STATE, "utf8"));
-    if (st.pid) process.kill(st.pid, "SIGTERM");
+    // Kill both the Chrome child (if recorded) and the watcher process so Chrome is never orphaned.
+    for (const pid of [st.chromePid, st.pid]) {
+      if (typeof pid === "number" && pid > 1) {
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {}
+      }
+    }
   } catch {
     // Already exited.
   }
@@ -223,27 +237,48 @@ async function ensureWarmChrome() {
   fs.mkdirSync(userDataDir, { recursive: true });
   const debugPort = 9333 + Math.floor(Math.random() * 400);
 
-  // Detached idle-exiting watcher wraps Chrome so it uses 0 RAM until touched and auto-exits
-  // after 15 minutes of inactivity.
+  // Detached idle-exiting watcher wraps Chrome so it uses 0 RAM until touched, auto-exits
+  // after 15 minutes of inactivity, and tears down Chrome cleanly on SIGTERM/SIGINT.
   const watcherCode = `
     const { spawn } = require("node:child_process");
     const fs = require("node:fs");
     const stateFile = process.argv[1];
     const idleMs = Number(process.argv[2]);
-    const bin = process.argv[3];
-    const args = process.argv.slice(4);
+    const debugPort = Number(process.argv[3]);
+    const bin = process.argv[4];
+    const args = process.argv.slice(5);
     const child = spawn(bin, args, { stdio: "ignore" });
+    const recordChromePid = () => {
+      try {
+        const cur = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, "utf8")) : {};
+        fs.writeFileSync(stateFile, JSON.stringify({
+          ...cur,
+          pid: process.pid,
+          chromePid: child.pid,
+          port: debugPort,
+          lastUsed: cur.lastUsed || Date.now(),
+        }));
+      } catch {}
+    };
+    recordChromePid();
+    const shutdown = () => {
+      try { child.kill("SIGTERM"); } catch {}
+      setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+        process.exit(0);
+      }, 400).unref();
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
     child.on("exit", () => process.exit(0));
     setInterval(() => {
       try {
         const st = JSON.parse(fs.readFileSync(stateFile, "utf8"));
         if (Date.now() - (st.lastUsed || 0) > idleMs) {
-          child.kill("SIGTERM");
-          process.exit(0);
+          shutdown();
         }
       } catch {
-        child.kill("SIGTERM");
-        process.exit(0);
+        shutdown();
       }
     }, 30000);
   `;
@@ -263,10 +298,14 @@ async function ensureWarmChrome() {
     "about:blank",
   ];
 
-  const proc = spawn(process.execPath, ["-e", watcherCode, CHROME_STATE, String(IDLE_MS), bin, ...chromeArgs], {
-    detached: true,
-    stdio: "ignore",
-  });
+  const proc = spawn(
+    process.execPath,
+    ["-e", watcherCode, CHROME_STATE, String(IDLE_MS), String(debugPort), bin, ...chromeArgs],
+    {
+      detached: true,
+      stdio: "ignore",
+    },
+  );
   proc.unref();
 
   const deadline = Date.now() + 12000;
@@ -274,9 +313,14 @@ async function ensureWarmChrome() {
     try {
       const ver = await fetchJson(`http://127.0.0.1:${debugPort}/json/version`);
       if (ver?.webSocketDebuggerUrl) {
+        let chromePid = null;
+        try {
+          const cur = JSON.parse(fs.readFileSync(CHROME_STATE, "utf8"));
+          chromePid = cur.chromePid ?? null;
+        } catch {}
         fs.writeFileSync(
           CHROME_STATE,
-          JSON.stringify({ pid: proc.pid, port: debugPort, lastUsed: Date.now() }),
+          JSON.stringify({ pid: proc.pid, chromePid, port: debugPort, lastUsed: Date.now() }),
         );
         return debugPort;
       }
@@ -383,13 +427,26 @@ async function runInBrowser(opts) {
         returnByValue: true,
       });
       const val = ev?.result?.value;
-      if (val && val.readyState === "complete" && (val.diag?.frameCount >= 1 || val.bootError)) {
+      // Require at least 2 rendered frames so steady-state frame loop + async GPU errors are tested.
+      if (val && val.readyState === "complete" && (val.diag?.frameCount >= 2 || val.bootError)) {
         diag = val;
         break;
       }
       await new Promise((r) => setTimeout(r, 100));
     }
-    if (!diag) {
+    // Wait for submitted GPU work to finish + drain async uncapturederror microtasks.
+    await cdp.send("Runtime.evaluate", {
+      expression: `(async () => {
+        const h = window.__wrelaHost;
+        if (h?.device?.queue?.onSubmittedWorkDone) {
+          await h.device.queue.onSubmittedWorkDone();
+        }
+        await new Promise((r) => setTimeout(r, 60));
+      })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    {
       const ev = await cdp.send("Runtime.evaluate", {
         expression: `({
           readyState: document.readyState,
@@ -405,27 +462,53 @@ async function runInBrowser(opts) {
       diag = ev?.result?.value;
     }
 
-    // Exercise UI overlay interactions + instant replay URL codec right inside real Chrome.
+    // Exercise UI overlay interactions, XSS sanitization, Grimoire schema validation, offline shell
+    // guards, and instant replay URL codec right inside real Chrome.
     const uiCheck = await cdp.send("Runtime.evaluate", {
       expression: `(async () => {
-        const mod = await import("/ui/replay.js");
-        const payload = mod.encodeReplayPayload({ seasonSeed: "s01-test", scene: 16, t: 1.18, speed: 0.25, inputs: [[0,0,1],[1.18,1,0]] });
-        const parsed = mod.parseReplayUrl(location.origin + "/#replay=" + payload);
+        const repMod = await import("/ui/replay.js");
+        const grimMod = await import("/ui/grimoire.js");
+        const payload = repMod.encodeReplayPayload({ seasonSeed: "s01-test", scene: 16, t: 1.18, speed: 0.25, inputs: [[0,0,1],[1.18,1,0]] });
+        const parsed = repMod.parseReplayUrl(location.origin + "/#replay=" + payload);
+
+        // H5 XSS regression check: malicious replay seed must be sanitized and never execute script.
+        const xssJson = JSON.stringify({ v: 1, s: '<img src=x onerror="window.__wrelaXss=1">', sc: 16, t: 1.0, sp: 0.25, in: [] });
+        const xssB64 = btoa(xssJson).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+        const xssParsed = repMod.parseReplayUrl(location.origin + "/#replay=" + xssB64);
+        const xssSanitized = Boolean(xssParsed && !xssParsed.seasonSeed.includes("<") && !window.__wrelaXss);
+
+        // M13 Grimoire schema validation check.
+        const invalidTreeRejected = !grimMod.isValidTongueTree({ root: [null, 1, 2, 3, 4, 5, 6, 7] });
+
         const wasReplay = !document.getElementById("panel-replay")?.hidden;
-        const grimBtn = document.querySelector('.hud-btn[data-panel="grimoire"]');
-        grimBtn?.click();
+        document.querySelector('.hud-btn[data-panel="grimoire"]')?.click();
         const grimOpen = !document.getElementById("panel-grimoire")?.hidden;
-        const repBtn = document.querySelector('.hud-btn[data-panel="replay"]');
-        repBtn?.click();
+        document.querySelector('.hud-btn[data-panel="replay"]')?.click();
         const repOpen = !document.getElementById("panel-replay")?.hidden;
-        if (!wasReplay) {
-          document.querySelector('.hud-btn[data-panel="wheel"]')?.click();
+
+        // M14 Replay "Play Offline" must release replay time control back to live simulation.
+        document.getElementById("rep-offline")?.click();
+        const playOfflineReleased =
+          document.getElementById("panel-replay")?.hidden === true &&
+          window.__wrelaHost?.overlay?.isReplayActive?.() === false;
+
+        // H6 Offline shell must NEVER fake verified/authenticated status.
+        const authStatus = window.__wrelaHost?.overlay?.handleHostService?.("auth/status", new Uint8Array(0));
+        const verifyStatus = window.__wrelaHost?.overlay?.handleHostService?.("verify/status", new Uint8Array(0));
+        const shellHonest = authStatus === "unauthenticated" && verifyStatus === "unverified";
+
+        if (wasReplay) {
+          document.querySelector('.hud-btn[data-panel="replay"]')?.click();
         }
         return {
           replayRoundTripOk: parsed && parsed.seasonSeed === "s01-test" && parsed.scene === 16 && Math.abs(parsed.t - 1.18) < 0.01,
           replayPayloadBytes: payload.length,
+          xssSanitized,
+          invalidTreeRejected,
           grimOpen,
           repOpen,
+          playOfflineReleased,
+          shellHonest,
         };
       })()`,
       awaitPromise: true,
@@ -447,22 +530,28 @@ async function runInBrowser(opts) {
           return e.params?.exceptionDetails?.text || "uncaught exception";
         }
         return (e.params?.args || []).map((a) => a.value || a.description || "").join(" ");
-      })
-      .filter((msg) => !msg.includes("requestAdapter() returned null") && !msg.includes("Boot error: navigator.gpu.requestAdapter()"));
+      });
 
     const validationErrors = diag?.diag?.validationErrors || [];
     const totalMs = performance.now() - t0;
+    const webgpuBooted = Boolean(diag?.diag?.frameCount >= 2 && !diag?.bootError);
+    const ui = uiCheck?.result?.value || {};
 
     return {
       ok:
+        webgpuBooted &&
         consoleErrors.length === 0 &&
         validationErrors.length === 0 &&
         Boolean(diag?.crossOriginIsolated) &&
         Boolean(diag?.panelsOk) &&
         diag?.wedges === 8 &&
-        Boolean(uiCheck?.result?.value?.replayRoundTripOk) &&
-        Boolean(uiCheck?.result?.value?.grimOpen) &&
-        Boolean(uiCheck?.result?.value?.repOpen) &&
+        Boolean(ui.replayRoundTripOk) &&
+        Boolean(ui.xssSanitized) &&
+        Boolean(ui.invalidTreeRejected) &&
+        Boolean(ui.grimOpen) &&
+        Boolean(ui.repOpen) &&
+        Boolean(ui.playOfflineReleased) &&
+        Boolean(ui.shellHonest) &&
         bundle.brMib <= BUNDLE_BUDGET_MIB,
       totalMs: Number(totalMs.toFixed(1)),
       bundle: {
@@ -472,10 +561,10 @@ async function runInBrowser(opts) {
         budgetMib: BUNDLE_BUDGET_MIB,
       },
       crossOriginIsolated: Boolean(diag?.crossOriginIsolated),
-      webgpuBooted: Boolean(diag?.diag?.frameCount >= 1),
+      webgpuBooted,
       bootNote: diag?.bootError || null,
       host: diag?.diag || null,
-      ui: uiCheck?.result?.value || null,
+      ui,
       consoleErrors,
       validationErrors,
       shotPath,

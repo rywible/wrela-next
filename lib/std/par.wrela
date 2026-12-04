@@ -20,8 +20,8 @@
 use std::abi::{
     DEPTH, JOB_CHUNKS, JOB_CONTEXT, JOB_DONE, JOB_DONE_FAILED, JOB_FAILED, JOB_GENERATION,
     TASK_SLOTS, TASK_SLOT_COUNT, TASK_SLOT_SIZE, JOB_TASK, JOB_TICKET, JOIN_WAITS, PAR_HELPED,
-    PAR_HELPERS, PAR_HOLD, PAR_SHUTDOWN, PAR_WAKE, RUNNING, SLOT_FAILED, SLOT_FREE, SLOT_THREAD,
-    THREADS, THREAD_BLOCKS, THREAD_BLOCK_SIZE,
+    PAR_HELPERS, PAR_HOLD, PAR_NO_WAIT_MASK, PAR_SHUTDOWN, PAR_WAKE, RUNNING, SLOT_FAILED,
+    SLOT_FREE, SLOT_THREAD, THREADS, THREAD_BLOCKS, THREAD_BLOCK_SIZE,
 }
 use std::alloc::{free, place, reach_heap}
 use std::collections::replace
@@ -106,13 +106,15 @@ pub(package) fn run_chunks(task: u32, ctx: u32, n: u32) {
     }
     unsafe {
         let me = thread_block()
-        if load_u32(me + DEPTH) > 0 {
-            // Inside another job's chunk: this thread alone, chunk after chunk.
+        if load_u32(me + DEPTH) > 0 || atomic_load(PAR_HELPERS) == 0 {
+            // Inside another job's chunk, or with no helper workers: this thread alone, chunk after chunk.
             for c in 0..n {
                 run_task(task, ctx, c)
             }
             return
         }
+        let tid = (me - THREAD_BLOCKS) / THREAD_BLOCK_SIZE
+        let can_wait = (atomic_load(PAR_NO_WAIT_MASK) & (1 << tid)) == 0
         let gen = atomic_load(me + JOB_GENERATION) + 1
         // The new ticket first: a late helper's claim on this thread's last job fails from
         // here on.
@@ -136,7 +138,9 @@ pub(package) fn run_chunks(task: u32, ctx: u32, n: u32) {
                 reach_heap()
                 return
             }
-            let _ = wait(me + JOB_DONE, done)
+            if can_wait {
+                let _ = wait(me + JOB_DONE, done)
+            }
         }
     }
 }
@@ -373,7 +377,10 @@ impl<O> Task<O> {
                     } else if state == STARTED {
                         // Counted for the hosts, which log a ticker's waits.
                         count(JOIN_WAITS, 1)
-                        let _ = wait(self.slot, STARTED)
+                        let tid = (thread_block() - THREAD_BLOCKS) / THREAD_BLOCK_SIZE
+                        if (atomic_load(PAR_NO_WAIT_MASK) & (1 << tid)) == 0 {
+                            let _ = wait(self.slot, STARTED)
+                        }
                     } else if state == SLOT_FAILED {
                         // Its host wrote the helper's number, and the helper's panic message is
                         // still in its block: it runs nothing more.

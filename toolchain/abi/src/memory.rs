@@ -94,6 +94,10 @@ pub const PAR_HOLD: u32 = PAR_STATE + 12;
 /// With none (a page on a machine of two cores, a test run on one thread), std runs a task when
 /// it's first asked whether it's done, since no helper would ever start it.
 pub const PAR_HELPERS: u32 = PAR_STATE + 16;
+/// Bitmask of thread IDs (bit `t` = thread `t`) that must NOT call `memory.atomic.wait` (e.g.
+/// browser window main thread where W3C HTML forbids blocking `Atomics.wait`): those threads
+/// spin-wait briefly instead while helper workers still use `memory.atomic.wait` normally.
+pub const PAR_NO_WAIT_MASK: u32 = PAR_STATE + 20;
 
 /// The ticker's words.
 pub const TICK_STATE: u32 = 512;

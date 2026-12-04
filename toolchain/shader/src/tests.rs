@@ -324,6 +324,35 @@ fn primitive_index_emits_enable_and_builtin() {
     let (wgsl, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
     assert!(wgsl.starts_with("enable primitive_index;\n"), "{wgsl}");
     assert!(wgsl.contains("@builtin(primitive_index)"), "{wgsl}");
+    assert!(
+        b.m.requires().iter().any(|r| r == "primitive-index"),
+        "Module::requires() must include primitive-index: {:?}",
+        b.m.requires()
+    );
+}
+
+#[test]
+fn exact_mode_materializes_float_arithmetic() {
+    let mut b = Builder::new();
+    let fl = b.scalar(Scalar::F32);
+    let buf = b.storage("buf", 0, fl, true);
+    b.compute("k", [1, 1, 1], &[], |f| {
+        let i0 = f.u32(0);
+        let i1 = f.u32(1);
+        let i2 = f.u32(2);
+        let a = f.load(fl, Builder::element(buf, i0));
+        let b_val = f.load(fl, Builder::element(buf, i1));
+        let c = f.load(fl, Builder::element(buf, i2));
+        let prod = f.binary(BinOp::Mul, a, b_val);
+        let sum = f.binary(BinOp::Add, prod, c);
+        f.store(Builder::element(buf, i0), sum);
+    });
+    let pipe = compute_pipeline(vec![rw(0)], None);
+    let (exact_wgsl, ..) = written(&b.m, &pipe, Checks { exact: true, ..Checks::CHECKED });
+    // Exact mode materializes the product into its own `let` statement instead of nesting `a * b + c`.
+    assert!(exact_wgsl.contains("let v"), "{exact_wgsl}");
+    assert!(exact_wgsl.contains(" * ") && exact_wgsl.contains(" + "), "{exact_wgsl}");
+    assert!(!exact_wgsl.contains(") + "), "product should not be inlined into add: {exact_wgsl}");
 }
 
 #[test]

@@ -2287,9 +2287,10 @@ impl Gpu {
             Some(p) => {
                 let done = p.surface.set_space(hdr, p3);
                 // The present pass draws the surface's frames: in their new format, if it moved.
-                if p.surface.format() != p.format {
-                    let (pipeline, layout) = present_pipeline(&device, p.surface.format())?;
-                    (p.pipeline, p.layout, p.format) = (pipeline, layout, p.surface.format());
+                let sf = p.surface.surface_format();
+                if sf != p.format {
+                    let (pipeline, layout) = present_pipeline(&device, sf)?;
+                    (p.pipeline, p.layout, p.format) = (pipeline, layout, sf);
                 }
                 done
             }
@@ -2328,8 +2329,8 @@ impl Gpu {
         let mut surface = self.device.create_surface(window.clone()).map_err(gpu_err)?;
         let config = wrela_gpu::SurfaceConfig { width, height, present, frames: 3 };
         surface.configure(&config).map_err(gpu_err)?;
-        let (pipeline, layout) = present_pipeline(&self.device, surface.format())?;
-        let format = surface.format();
+        let format = surface.surface_format();
+        let (pipeline, layout) = present_pipeline(&self.device, format)?;
         self.presenter = Some(Presenter {
             window,
             id_base: 0,

@@ -1252,6 +1252,12 @@ impl Module {
         if r16f_storage {
             out.push("texture-formats-tier1".to_string());
         }
+        let prim_idx = self.entry_points.iter().any(|e| {
+            e.inputs.iter().any(|b| matches!(b, BuiltinInput::PrimitiveIndex))
+        });
+        if prim_idx {
+            out.push("primitive-index".to_string());
+        }
         out
     }
 

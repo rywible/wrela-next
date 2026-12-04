@@ -2,6 +2,8 @@
 // and spectator read overlay (branch probabilities, cast/parry breakdown, slow-motion scrub,
 // free-orbit camera toggle, progressive freeze-frame refinement, and one-click offline play).
 
+import { escapeHtml } from "./escape.js";
+
 const DEFAULT_REPLAY = {
   v: 1,
   seasonSeed: "s01-9f4c2a18",
@@ -27,6 +29,13 @@ const DEFAULT_REPLAY = {
   ],
 };
 
+const SAFE_SEED_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+function sanitizeSeed(raw) {
+  const s = String(raw ?? "");
+  return SAFE_SEED_RE.test(s) ? s : DEFAULT_REPLAY.seasonSeed;
+}
+
 function toBase64Url(bytes) {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
@@ -45,11 +54,11 @@ function fromBase64Url(str) {
 export function encodeReplayPayload(state) {
   const compact = {
     v: 1,
-    s: state.seasonSeed || DEFAULT_REPLAY.seasonSeed,
-    sc: state.scene ?? 16,
-    t: Number((state.t ?? 1.2).toFixed(3)),
-    sp: Number((state.speed ?? 0.25).toFixed(2)),
-    in: state.inputs || DEFAULT_REPLAY.inputs,
+    s: sanitizeSeed(state.seasonSeed),
+    sc: Number.isFinite(Number(state.scene)) ? Number(state.scene) : 16,
+    t: Number((Number.isFinite(Number(state.t)) ? Number(state.t) : 1.2).toFixed(3)),
+    sp: Number((Number.isFinite(Number(state.speed)) ? Number(state.speed) : 0.25).toFixed(2)),
+    in: Array.isArray(state.inputs) ? state.inputs : DEFAULT_REPLAY.inputs,
   };
   return toBase64Url(new TextEncoder().encode(JSON.stringify(compact)));
 }
@@ -70,13 +79,18 @@ export function parseReplayUrl(href) {
     }
     if (!raw) return null;
     const json = JSON.parse(new TextDecoder().decode(fromBase64Url(raw)));
+    const t = Number(json.t);
+    const sp = Number(json.sp);
+    const sc = Number(json.sc);
     return {
       ...structuredClone(DEFAULT_REPLAY),
-      seasonSeed: String(json.s || DEFAULT_REPLAY.seasonSeed),
-      scene: Number(json.sc ?? 16),
-      t: Number(json.t ?? 1.2),
-      speed: Number(json.sp ?? 0.25),
-      inputs: Array.isArray(json.in) ? json.in : DEFAULT_REPLAY.inputs,
+      seasonSeed: sanitizeSeed(json.s),
+      scene: Number.isFinite(sc) ? Math.max(0, Math.min(999, Math.floor(sc))) : 16,
+      t: Number.isFinite(t) ? Math.max(0, Math.min(DEFAULT_REPLAY.duration, t)) : 1.2,
+      speed: Number.isFinite(sp) ? Math.max(0.05, Math.min(4.0, sp)) : 0.25,
+      inputs: Array.isArray(json.in)
+        ? json.in.slice(0, 1024).filter((x) => Array.isArray(x))
+        : DEFAULT_REPLAY.inputs,
     };
   } catch {
     return null;
@@ -85,6 +99,7 @@ export function parseReplayUrl(href) {
 
 export function mountReplay(rootEl, { initialReplay, onPlayOffline, onShare }) {
   const state = initialReplay ? structuredClone(initialReplay) : structuredClone(DEFAULT_REPLAY);
+  state.seasonSeed = sanitizeSeed(state.seasonSeed);
   let lastWall = performance.now();
 
   function render() {
@@ -92,20 +107,21 @@ export function mountReplay(rootEl, { initialReplay, onPlayOffline, onShare }) {
       <div class="spectator-row">
         <div class="card">
           <h3>Cast vs Parry Breakdown</h3>
-          <div class="status-note"><strong>${state.casterA.name}:</strong> ${state.casterA.cast.join(" · ")} (${state.casterA.fluxKw} kW)</div>
-          <div class="status-note"><strong>${state.casterB.name}:</strong> ${state.casterB.parry.join(" · ")} @ ${state.casterB.contactS}s</div>
-          <div class="status-note">Seed <code>${state.seasonSeed}</code> · ${state.inputs.length} input frames</div>
+          <div class="status-note"><strong>${escapeHtml(state.casterA.name)}:</strong> ${escapeHtml(state.casterA.cast.join(" · "))} (${escapeHtml(state.casterA.fluxKw)} kW)</div>
+          <div class="status-note"><strong>${escapeHtml(state.casterB.name)}:</strong> ${escapeHtml(state.casterB.parry.join(" · "))} @ ${escapeHtml(state.casterB.contactS)}s</div>
+          <div class="status-note">Seed <code>${escapeHtml(state.seasonSeed)}</code> · ${state.inputs.length} input frames</div>
         </div>
         <div class="card">
           <h3>Opponent Tongue-Tree Read</h3>
           ${state.branches
-            .map(
-              (b) => `
+            .map((b) => {
+              const prob = Math.max(0, Math.min(1, Number(b.prob) || 0));
+              return `
               <div>
-                <div class="status-note">${b.label} — <strong>${Math.round(b.prob * 100)}%</strong></div>
-                <div class="prob-bar"><div class="prob-fill" style="transform:scaleX(${b.prob})"></div></div>
-              </div>`,
-            )
+                <div class="status-note">${escapeHtml(b.label)} — <strong>${Math.round(prob * 100)}%</strong></div>
+                <div class="prob-bar"><div class="prob-fill" style="transform:scaleX(${prob})"></div></div>
+              </div>`;
+            })
             .join("")}
         </div>
         <div class="card">

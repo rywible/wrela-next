@@ -12,6 +12,7 @@ const PANELS = ["wheel", "grimoire", "replay", "shell"];
 
 export function mountOverlay({ host, replay, onReplayShare }) {
   let activePanel = replay ? "replay" : "wheel";
+  let replayActive = Boolean(replay);
 
   const wheelHost = document.getElementById("wheel-host");
   const grimoireEl = document.getElementById("panel-grimoire");
@@ -36,7 +37,13 @@ export function mountOverlay({ host, replay, onReplayShare }) {
   const replayCtrl = mountReplay(replayEl, {
     initialReplay: replay,
     onShare: onReplayShare,
-    onPlayOffline: () => setPanel("wheel"),
+    onPlayOffline: () => {
+      replayActive = false;
+      if (location.hash.includes("replay=")) {
+        history.replaceState(null, "", `${location.pathname}${location.search}`);
+      }
+      setPanel("wheel");
+    },
   });
   const shell = mountShell(shellEl);
 
@@ -53,6 +60,7 @@ export function mountOverlay({ host, replay, onReplayShare }) {
 
   function setPanel(name) {
     activePanel = PANELS.includes(name) ? name : "wheel";
+    if (activePanel === "replay") replayActive = true;
     for (const p of PANELS) {
       const el = document.getElementById(`panel-${p}`);
       if (el) el.hidden = p !== activePanel;
@@ -95,11 +103,12 @@ export function mountOverlay({ host, replay, onReplayShare }) {
       focus.onGamepadAxis(axis, value);
     },
     getFrameTime(defaultTime) {
-      if (activePanel === "replay" || replay) {
+      if (replayActive) {
         return replayCtrl.advanceTime(defaultTime);
       }
       return defaultTime;
     },
+    isReplayActive: () => replayActive,
     onFrameTick({ fps, vramLiveMib, vramBudgetMib, wasmMib, epoch }) {
       if (!metricsEl) return;
       metricsEl.textContent = `${fps.toFixed(0)} fps · VRAM ${vramLiveMib.toFixed(0)}/${vramBudgetMib} MiB · WASM ${wasmMib.toFixed(0)} MiB${epoch ? ` · E${epoch}` : ""}`;

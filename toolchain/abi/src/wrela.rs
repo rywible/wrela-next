@@ -39,6 +39,11 @@ const NUMBERS: &[(&str, u32, &str)] = &[
         PAR_HELPERS,
         "How many helpers the host started: with none, `done` runs a task.",
     ),
+    (
+        "PAR_NO_WAIT_MASK",
+        PAR_NO_WAIT_MASK,
+        "Bitmask of thread IDs that must spin instead of calling `memory.atomic.wait` (browser main thread).",
+    ),
     ("TICK_WANT_HASH", TICK_WANT_HASH, "Nonzero when the host wants the ticker's state hash."),
     ("TICK_HASH", TICK_HASH, "The state hash the ticker reported last, a `u64`."),
     ("TICK_ORIGIN", TICK_ORIGIN, "The sim clock's origin, an `f64`: when tick 0 was due."),

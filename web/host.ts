@@ -33,8 +33,19 @@ const REQUEST_MISSING = -3;
 const PAR_WAKE = 256;
 const PAR_SHUTDOWN = 260;
 const PAR_HELPERS = 272;
+const PAR_NO_WAIT_MASK = 276;
+const TICK_ORIGIN = 512 + 16;
+const TICK_RECORDS = 0x12_C000;
+const MAX_TICK_RECORDS = 256;
 const AUDIO_OUT = 0x13_0000;
 const AUDIO_QUANTUM = 128;
+
+const KERNEL_WORK_LIMIT = 1 << 20;
+const STEP_WORK = 20_000_000;
+const STEP_WIDTH = 4096;
+const LANE_WORK = Math.floor((STEP_WORK * 1000) / STEP_WIDTH);
+const DRAWN_MOST = 4096;
+const DRAWN_WORDS = 5;
 
 const UPLOAD_START = 256 * 1024;
 const UPLOAD_RING_CAP = 8 * 1024 * 1024;
@@ -54,6 +65,7 @@ const FEATURES: readonly string[] = [
   "chromium-experimental-multi-draw-indirect",
   "indirect-first-instance",
   "texture-formats-tier1",
+  "primitive-index",
 ];
 
 const TEXTURE_FORMATS: readonly GPUTextureFormat[] = [
@@ -79,8 +91,28 @@ const TEXTURE_FORMATS: readonly GPUTextureFormat[] = [
   "astc-4x4-unorm",   // 19
 ];
 
-const FORMAT_BPP: readonly number[] = [
-  4, 8, 4, 2, 4, 4, 4, 1, 2, 4, 8, 16, 8, 4, 1, 1, 1, 1, 1, 1,
+// [blockDim, bytesPerBlock] matching wrela_abi::stream::TextureFormat::info().
+const FORMAT_BLOCK: readonly [number, number][] = [
+  [1, 4],   // 0 rgba8unorm
+  [1, 8],   // 1 rgba16float
+  [1, 4],   // 2 depth32float
+  [1, 2],   // 3 r16float
+  [1, 4],   // 4 rg16float
+  [1, 4],   // 5 r32float
+  [1, 4],   // 6 r32uint
+  [1, 1],   // 7 r8unorm
+  [1, 2],   // 8 rg8unorm
+  [1, 4],   // 9 rgb10a2unorm
+  [1, 8],   // 10 rg32float
+  [1, 16],  // 11 rgba32float
+  [1, 8],   // 12 rg32uint
+  [1, 4],   // 13 rg11b10ufloat
+  [4, 8],   // 14 bc1-rgba-unorm
+  [4, 8],   // 15 bc4-r-unorm
+  [4, 16],  // 16 bc5-rg-unorm
+  [4, 16],  // 17 bc7-rgba-unorm
+  [4, 8],   // 18 etc2-rgb8unorm
+  [4, 16],  // 19 astc-4x4-unorm
 ];
 
 const COMPARE_FUNCS: readonly (GPUCompareFunction | undefined)[] = [
@@ -152,6 +184,7 @@ interface ManifestPipeline {
   depth_bias?: { constant?: number; slope_scale?: number; clamp?: number };
   outputs?: string[];
   targets?: ManifestTarget[];
+  work?: Array<number | null>;
 }
 
 interface Manifest {
@@ -173,6 +206,7 @@ interface TrackedTex {
   depth: number;
   levels: number;
   format: GPUTextureFormat;
+  fmtIdx: number;
   kind: number;
   writable: boolean;
   transient: boolean;
@@ -314,11 +348,11 @@ class WrelaStorage {
   }
 }
 
-// ---- Network: WebTransport with automatic WebSocket fallback ------------------------------------
+// ---- Network: Reliable WebTransport bidirectional stream with WebSocket fallback ----------------
 
 class WrelaNet {
   private nextConn = 1;
-  private conns = new Map<number, { kind: "wt" | "ws"; send: (data: Uint8Array) => void; close: () => void }>();
+  private conns = new Map<number, { kind: "wt" | "ws"; send: (data: Uint8Array) => boolean; close: () => void }>();
   private onMessage: (conn: number, bytes: Uint8Array) => void;
   private onState: (conn: number, open: boolean) => void;
 
@@ -337,22 +371,52 @@ class WrelaNet {
       try {
         const wt = new (globalThis as any).WebTransport(url);
         await wt.ready;
-        const writer = wt.datagrams.writable.getWriter();
-        const reader = wt.datagrams.readable.getReader();
+        // Use a reliable ordered bidirectional stream with 4-byte LE length framing so large
+        // messages are never truncated or dropped like ~1.2 KB unreliable datagrams.
+        const stream = await wt.createBidirectionalStream();
+        const writer = stream.writable.getWriter();
+        const reader = stream.readable.getReader();
+        let closed = false;
         this.conns.set(id, {
           kind: "wt",
-          send: (d) => { writer.write(d).catch(() => {}); },
-          close: () => { wt.close(); },
+          send: (d) => {
+            if (closed) return false;
+            const framed = new Uint8Array(4 + d.byteLength);
+            new DataView(framed.buffer).setUint32(0, d.byteLength, true);
+            framed.set(d, 4);
+            writer.write(framed).catch(() => { closed = true; });
+            return true;
+          },
+          close: () => {
+            closed = true;
+            try { writer.close().catch(() => {}); } catch {}
+            try { wt.close(); } catch {}
+          },
         });
         this.onState(id, true);
         (async () => {
+          let buf = new Uint8Array(0);
           try {
             while (true) {
               const { value, done } = await reader.read();
               if (done) break;
-              if (value) this.onMessage(id, new Uint8Array(value));
+              if (value && value.byteLength > 0) {
+                const chunk = new Uint8Array(value);
+                const merged = new Uint8Array(buf.byteLength + chunk.byteLength);
+                merged.set(buf, 0);
+                merged.set(chunk, buf.byteLength);
+                buf = merged;
+                while (buf.byteLength >= 4) {
+                  const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, true);
+                  if (buf.byteLength < 4 + len) break;
+                  const msg = buf.slice(4, 4 + len);
+                  buf = buf.subarray(4 + len);
+                  this.onMessage(id, msg);
+                }
+              }
             }
           } finally {
+            closed = true;
             this.conns.delete(id);
             this.onState(id, false);
           }
@@ -365,20 +429,40 @@ class WrelaNet {
     const wsUrl = url.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
     const ws = new WebSocket(wsUrl);
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => this.onState(id, true);
+    const pending: Uint8Array[] = [];
+    ws.onopen = () => {
+      while (pending.length > 0 && ws.readyState === WebSocket.OPEN) {
+        ws.send(pending.shift()!);
+      }
+      this.onState(id, true);
+    };
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
         this.onMessage(id, new Uint8Array(ev.data));
       }
     };
     ws.onclose = () => {
+      pending.length = 0;
       this.conns.delete(id);
       this.onState(id, false);
     };
     this.conns.set(id, {
       kind: "ws",
-      send: (d) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); },
-      close: () => ws.close(),
+      send: (d) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(d);
+          return true;
+        }
+        if (ws.readyState === WebSocket.CONNECTING) {
+          pending.push(d.slice());
+          return true;
+        }
+        return false;
+      },
+      close: () => {
+        pending.length = 0;
+        ws.close();
+      },
     });
     return id;
   }
@@ -386,8 +470,7 @@ class WrelaNet {
   send(conn: number, bytes: Uint8Array): boolean {
     const c = this.conns.get(conn);
     if (!c) return false;
-    c.send(bytes);
-    return true;
+    return c.send(bytes);
   }
 
   close(conn: number): void {
@@ -482,6 +565,23 @@ export class WrelaBrowserHost {
   private buffers = new Map<number, TrackedBuf>();
   private textures = new Map<number, TrackedTex>();
   private samplers = new Map<number, GPUSampler>();
+  // Saved resource descriptors so `device.lost` recovery recreates every live handle zeroed.
+  private bufferDescs = new Map<number, { size: number }>();
+  private textureDescs = new Map<number, {
+    width: number;
+    height: number;
+    fmtWord: number;
+    kind: number;
+    depth: number;
+    levels: number;
+  }>();
+  private samplerDescs = new Map<number, {
+    filter: GPUFilterMode;
+    addr: GPUAddressMode;
+    cmp: GPUCompareFunction | undefined;
+    mip: GPUMipmapFilterMode;
+    aniso: number;
+  }>();
   private bindGroupCache = new Map<string, GPUBindGroup>();
   private pendingDestroyBuffers: GPUBuffer[] = [];
   private pendingDestroyTextures: GPUTexture[] = [];
@@ -491,6 +591,7 @@ export class WrelaBrowserHost {
   private uniformCap = UNIFORM_RING_START;
   private uniformData = new Uint8Array(UNIFORM_RING_START);
   private uniformOff = 0;
+  private uniformGen = 0;
 
   private uploadBuf!: GPUBuffer;
   private uploadCap = UPLOAD_START;
@@ -498,9 +599,22 @@ export class WrelaBrowserHost {
   private uploadOff = 0;
 
   private debugFlagBuf!: GPUBuffer;
+  private debugFlagBytes = 0;
   private encoder: GPUCommandEncoder | null = null;
   private activePass: RecordedPass | null = null;
   private currentLabel = "";
+  private recovering = false;
+  private pendingScreenConfig: { hdr: boolean; p3: boolean } | null = null;
+
+  // GPU timestamp query infrastructure (for `?calibrate=1` and WRCS opcode 30 `Timed`).
+  private tsQuerySet: GPUQuerySet | null = null;
+  private tsResolveBuf: GPUBuffer | null = null;
+  private tsReadBuf: GPUBuffer | null = null;
+  private tsReadInFlight = false;
+  private tsPassLabels: string[] = [];
+  private tsCursor = 0;
+  private pendingTimed: Array<{ req: number; label: string }> = [];
+  private preparedBuilds = new Set<string>();
 
   // VRAM accounting (6 tags: Atlas, Substance, Index, RadianceCache, Targets, Scratch).
   vramLive = 0;
@@ -527,6 +641,14 @@ export class WrelaBrowserHost {
   private prevPadButtons: number[][] = [];
   private prevPadAxes: number[][] = [];
   private workers: Worker[] = [];
+  private compiledModule: WebAssembly.Module | null = null;
+  private audioInstance: WebAssembly.Instance | null = null;
+  private tickInstance: WebAssembly.Instance | null = null;
+  private tickTask = 0;
+  private tickCtxPtr = 0;
+  private tickHz = 0;
+  private tickCount = 0;
+  private tickNextMs = 0;
   private audioCtx: AudioContext | null = null;
   private audioSab: SharedArrayBuffer | null = null;
   private audioWorkletReady = false;
@@ -539,13 +661,17 @@ export class WrelaBrowserHost {
   coldCompileMs = 0;
   frameCount = 0;
   lastFrameMs = 0;
+  lastRafMs = 16.67;
+  private prevRafTs = 0;
   private startPerf = performance.now();
   private running = false;
   private replayState: any = null;
   private overlay: any = null;
   private calibrateMode = false;
   private calFrameTimes: number[] = [];
-  private calPassNames: string[] = [];
+  private calGpuFrameTimes: number[] = [];
+  private calPassUs = new Map<string, number>();
+  private calWorkDoneInFlight = false;
 
   constructor(canvas: HTMLCanvasElement, buildBase = "/build/") {
     this.canvas = canvas;
@@ -615,6 +741,7 @@ export class WrelaBrowserHost {
         `ABI mismatch: manifest=${this.manifest.manifest_version}/${this.manifest.stream_version} expected=${MANIFEST_VERSION}/${WRCS_VERSION}`,
       );
     }
+    this.ensureDebugFlagBuf();
 
     // Fetch unique WGSL modules in parallel (at most 6 modules after Phase 3!).
     const uniqueShaders = [...new Set(this.manifest.pipelines.map((p) => p.shader))];
@@ -746,13 +873,50 @@ export class WrelaBrowserHost {
       size: this.uploadCap,
       usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    const tallyWords = Math.max(1, this.manifest?.tally_words || 1);
+    this.trackAlloc(5, this.uniformCap + this.uploadCap);
+    this.debugFlagBytes = 0;
+    this.ensureDebugFlagBuf();
+
+    // Timestamp query pool when `timestamp-query` is supported.
+    this.tsQuerySet = null;
+    this.tsResolveBuf = null;
+    this.tsReadBuf = null;
+    this.tsReadInFlight = false;
+    this.tsPassLabels = [];
+    this.tsCursor = 0;
+    if (this.device.features.has("timestamp-query")) {
+      const cap = 256;
+      this.tsQuerySet = this.device.createQuerySet({ type: "timestamp", count: cap });
+      this.tsResolveBuf = this.device.createBuffer({
+        label: "ts resolve",
+        size: cap * 8,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      this.tsReadBuf = this.device.createBuffer({
+        label: "ts read",
+        size: cap * 8,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      });
+    }
+  }
+
+  private ensureDebugFlagBuf(): void {
+    const tally = Math.max(1, this.manifest?.tally_words || 1);
+    const words = tally > 1 ? tally + DRAWN_MOST * DRAWN_WORDS : tally;
+    const needBytes = words * 4;
+    if (this.debugFlagBytes === needBytes && this.debugFlagBuf) return;
+    if (this.debugFlagBytes > 0 && this.debugFlagBuf) {
+      this.trackFree(5, this.debugFlagBytes);
+      this.pendingDestroyBuffers.push(this.debugFlagBuf);
+      this.bindGroupCache.clear();
+    }
     this.debugFlagBuf = this.device.createBuffer({
       label: "debug flag",
-      size: tallyWords * 4,
+      size: needBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    this.trackAlloc(5, this.uniformCap + this.uploadCap + tallyWords * 4);
+    this.debugFlagBytes = needBytes;
+    this.trackAlloc(5, needBytes);
   }
 
   private configureCanvas(wantHdr: boolean, wantP3: boolean): void {
@@ -798,24 +962,142 @@ export class WrelaBrowserHost {
     }
   }
 
+  private createBufferHandle(handle: number, size: number): void {
+    const alloc = Math.max(4, alignTo(size, 4));
+    const raw = this.device.createBuffer({
+      label: `buf ${handle}`,
+      size: alloc,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.INDEX |
+        GPUBufferUsage.INDIRECT |
+        GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST,
+    });
+    const tag = alloc >= 1 << 20 ? 2 : 5;
+    this.buffers.set(handle, { raw, size, bytes: alloc, tag });
+    this.bufferDescs.set(handle, { size });
+    this.trackAlloc(tag, alloc);
+  }
+
+  private createTextureHandle(
+    handle: number,
+    width: number,
+    height: number,
+    fmtWord: number,
+    kind: number,
+    depth: number,
+    levels: number,
+  ): void {
+    const writable = (fmtWord & TEX_WRITABLE) !== 0;
+    const transient = (fmtWord & TEX_TRANSIENT) !== 0;
+    const fmtIdx = fmtWord & 0xffff;
+    const format = TEXTURE_FORMATS[fmtIdx] || "rgba8unorm";
+    const isDepth = format === "depth32float";
+    const isCompressed = format.startsWith("bc") || format.startsWith("etc") || format.startsWith("astc");
+    const dim: GPUTextureDimension = kind === 1 ? "3d" : "2d";
+
+    let usage: number;
+    if (transient) {
+      usage = GPUTextureUsage.RENDER_ATTACHMENT | (this.supportsTransient ? (GPUTextureUsage as any).TRANSIENT_ATTACHMENT : 0);
+    } else {
+      usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | (isDepth ? 0 : GPUTextureUsage.COPY_DST);
+      const canRender =
+        dim === "2d" &&
+        !isCompressed &&
+        (format !== "rg11b10ufloat" || this.device.features.has("rg11b10ufloat-renderable"));
+      if (canRender) {
+        usage |= GPUTextureUsage.RENDER_ATTACHMENT;
+      }
+      if (writable && !isDepth) usage |= GPUTextureUsage.STORAGE_BINDING;
+    }
+    const raw = this.device.createTexture({
+      label: `tex ${handle}`,
+      size: { width, height, depthOrArrayLayers: depth },
+      mipLevelCount: levels,
+      dimension: dim,
+      format,
+      usage,
+    });
+    const [block, bpb] = FORMAT_BLOCK[fmtIdx] || [1, 4];
+    const bytes = transient ? 0 : Math.ceil(width / block) * Math.ceil(height / block) * depth * bpb;
+    const tag = kind === 1 ? (format === "r16float" ? 0 : format === "rgba8unorm" ? 1 : 3) : 4;
+    this.textures.set(handle, { raw, width, height, depth, levels, format, fmtIdx, kind, writable, transient, bytes, tag, views: new Map() });
+    this.textureDescs.set(handle, { width, height, fmtWord, kind, depth, levels });
+    this.trackAlloc(tag, bytes);
+  }
+
+  private createSamplerHandle(
+    handle: number,
+    filter: GPUFilterMode,
+    addr: GPUAddressMode,
+    cmp: GPUCompareFunction | undefined,
+    mip: GPUMipmapFilterMode,
+    aniso: number,
+  ): void {
+    this.samplers.set(
+      handle,
+      this.device.createSampler({
+        magFilter: filter,
+        minFilter: filter,
+        mipmapFilter: mip,
+        addressModeU: addr,
+        addressModeV: addr,
+        addressModeW: addr,
+        compare: cmp,
+        maxAnisotropy: filter === "linear" && mip === "linear" ? aniso : 1,
+      }),
+    );
+    this.samplerDescs.set(handle, { filter, addr, cmp, mip, aniso });
+  }
+
   private async recoverDevice(): Promise<void> {
-    this.deviceEpoch += 1;
-    this.buffers.clear();
-    this.textures.clear();
-    this.samplers.clear();
-    this.bindGroupCache.clear();
-    this.shaderModules.clear();
-    this.bglCache.clear();
-    this.vramLive = 0;
-    this.vramByTag.fill(0);
-    await this.openDevice();
-    await this.compileAllPipelines();
+    if (this.recovering) return;
+    this.recovering = true;
+    try {
+      // Discard any stale in-flight encoding / deferred destroys from the lost device.
+      this.encoder = null;
+      this.activePass = null;
+      this.pendingDestroyBuffers.length = 0;
+      this.pendingDestroyTextures.length = 0;
+      this.uniformOff = 0;
+      this.uploadOff = 0;
+      this.uniformGen += 1;
+      this.deviceEpoch += 1;
+      this.buffers.clear();
+      this.textures.clear();
+      this.samplers.clear();
+      this.bindGroupCache.clear();
+      this.shaderModules.clear();
+      this.bglCache.clear();
+      this.vramLive = 0;
+      this.vramByTag.fill(0);
+      await this.openDevice();
+      await this.compileAllPipelines();
+
+      // Recreate every live handle zeroed at its exact handle ID (ABI device-loss contract).
+      for (const [h, d] of this.bufferDescs) {
+        this.createBufferHandle(h, d.size);
+      }
+      for (const [h, d] of this.textureDescs) {
+        this.createTextureHandle(h, d.width, d.height, d.fmtWord, d.kind, d.depth, d.levels);
+      }
+      for (const [h, d] of this.samplerDescs) {
+        this.createSamplerHandle(h, d.filter, d.addr, d.cmp, d.mip, d.aniso);
+      }
+    } finally {
+      this.recovering = false;
+    }
   }
 
   async triggerSyntheticDeviceLoss(): Promise<number> {
     (this as any)._testingLoss = true;
+    const before = this.deviceEpoch;
     this.device.destroy();
-    await new Promise((r) => setTimeout(r, 120));
+    const deadline = performance.now() + 3000;
+    while ((this.deviceEpoch === before || this.recovering) && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     (this as any)._testingLoss = false;
     return this.deviceEpoch;
   }
@@ -1026,26 +1308,54 @@ export class WrelaBrowserHost {
 
   private async instantiateWasm(wasmBytes: ArrayBuffer): Promise<void> {
     const memSpec = this.manifest.wasm_abi?.memory || { initial: 256, maximum: 16384, shared: true };
-    const canShare = Boolean(memSpec.shared && typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated);
+    const wantShared = Boolean(memSpec.shared);
+    const canShare = Boolean(typeof SharedArrayBuffer !== "undefined" && self.crossOriginIsolated);
+    if (wantShared && !canShare) {
+      throw new Error(
+        "Cross-Origin Isolation (COOP: same-origin, COEP: require-corp) is required for shared WebAssembly memory",
+      );
+    }
     this.memory = new WebAssembly.Memory({
       initial: memSpec.initial,
       maximum: memSpec.maximum ?? 16384,
-      shared: canShare,
+      shared: wantShared,
     });
     this.refreshViews();
 
-    const imports: WebAssembly.Imports = {
+    // Mark window-thread IDs (0 = MAIN, 1 = TICK, 2 = AUDIO) in PAR_NO_WAIT_MASK so they never
+    // invoke `memory.atomic.wait` on the browser main thread (W3C HTML spec forbids blocking waits
+    // on window threads while Web Workers still use `memory.atomic.wait` normally).
+    if (wantShared) {
+      Atomics.store(new Int32Array(this.memory.buffer), PAR_NO_WAIT_MASK >> 2, 0b111);
+    } else {
+      this.dv.setUint32(PAR_NO_WAIT_MASK, 0b111, true);
+    }
+
+    const baseImports = (allowGpu: boolean): WebAssembly.Imports => ({
       wrela: {
         memory: this.memory,
-        submit: (ptr: number, len: number) => this.handleSubmit(ptr >>> 0, len >>> 0),
-        request_status: (id: number) => this.handleRequestStatus(id >>> 0),
-        request_take: (id: number, ptr: number) => this.handleRequestTake(id >>> 0, ptr >>> 0),
+        submit: allowGpu
+          ? (ptr: number, len: number) => this.handleSubmit(ptr >>> 0, len >>> 0)
+          : () => {},
+        request_status: allowGpu
+          ? (id: number) => this.handleRequestStatus(id >>> 0)
+          : () => REQUEST_FAILED,
+        request_take: allowGpu
+          ? (id: number, ptr: number) => this.handleRequestTake(id >>> 0, ptr >>> 0)
+          : () => {},
         limit: (idx: number) => this.handleLimit(idx >>> 0),
-        audio: (task: number, ctx: number) => this.handleStartAudio(task >>> 0, ctx >>> 0),
-        input: (ptr: number, cap: number) => this.handleDrainInput(ptr >>> 0, cap >>> 0),
+        audio: allowGpu
+          ? (task: number, ctx: number) => this.handleStartAudio(task >>> 0, ctx >>> 0)
+          : () => {},
+        input: allowGpu
+          ? (ptr: number, cap: number) => this.handleDrainInput(ptr >>> 0, cap >>> 0)
+          : () => 0,
         payload: (lo: number, hi: number, ptr: number, cap: number) =>
           this.handlePayload(lo >>> 0, hi >>> 0, ptr >>> 0, cap >>> 0),
-        tick: (_task: number, _ctx: number, _hz: number) => {},
+        tick: allowGpu
+          ? (task: number, ctx: number, hz: number) =>
+              this.handleStartTick(task >>> 0, ctx >>> 0, hz >>> 0)
+          : () => {},
         keep: (_ptr: number, _len: number) => {},
         kept: (_ptr: number, _cap: number) => 0,
         clock: (ptr: number) => {
@@ -1062,20 +1372,44 @@ export class WrelaBrowserHost {
         },
         phase: (_ptr: number, _len: number) => {},
       },
-    };
+    });
 
     const compiled = await WebAssembly.compile(wasmBytes);
-    this.instance = await WebAssembly.instantiate(compiled, imports);
+    this.compiledModule = compiled;
+    this.instance = await WebAssembly.instantiate(compiled, baseImports(true));
     this.exports = this.instance.exports as Record<string, any>;
 
-    // Spawn Web Worker pool for `std::par` when crossOriginIsolated + `__worker` export exist.
-    if (canShare && typeof this.exports.__worker === "function") {
+    // Dedicated WASM instances for THREAD_AUDIO (2) and THREAD_TICK (1) sharing linear memory so
+    // their shadow stacks & globals never collide with THREAD_MAIN (0).
+    if (typeof this.exports.__audio === "function") {
+      this.audioInstance = await WebAssembly.instantiate(compiled, baseImports(false));
+    }
+    if (typeof this.exports.__tick === "function") {
+      this.tickInstance = await WebAssembly.instantiate(compiled, baseImports(false));
+    }
+
+    // Spawn Web Worker pool for `std::par` when shared memory + `__worker` export exist.
+    if (wantShared && typeof this.exports.__worker === "function") {
       const nWorkers = Math.max(0, Math.min((navigator.hardwareConcurrency || 4) - 1, 8));
       this.refreshViews();
       Atomics.store(new Int32Array(this.memory.buffer), PAR_HELPERS >> 2, nWorkers);
+      const limitsSnapshot: number[] = [];
+      for (let i = 0; i <= 18; i++) limitsSnapshot.push(this.handleLimit(i));
+      const kernelWorks = this.manifest.pipelines.map((p) => {
+        const w = p.work?.[0];
+        return typeof w === "number" && Number.isFinite(w) ? Math.min(0xffff_ffff, Math.floor(w)) : 0xffff_ffff;
+      });
+      const startEpochMs = performance.timeOrigin + this.startPerf;
       for (let i = 0; i < nWorkers; i++) {
         const w = new Worker("/worker.js", { type: "module" });
-        w.postMessage({ module: compiled, memory: this.memory, threadId: 3 + i });
+        w.postMessage({
+          module: compiled,
+          memory: this.memory,
+          threadId: 3 + i,
+          startEpochMs,
+          limits: limitsSnapshot,
+          kernelWorks,
+        });
         this.workers.push(w);
       }
     }
@@ -1086,8 +1420,17 @@ export class WrelaBrowserHost {
   }
 
   private handleLimit(idx: number): number {
+    if (idx >= KERNEL_WORK_LIMIT) {
+      const pIdx = idx - KERNEL_WORK_LIMIT;
+      const w = this.manifest?.pipelines?.[pIdx]?.work?.[0];
+      if (typeof w === "number" && Number.isFinite(w)) {
+        return Math.min(0xffff_ffff, Math.max(0, Math.floor(w))) >>> 0;
+      }
+      return 0xffff_ffff;
+    }
     const l = this.device.limits;
     const clamp32 = (v: number) => Math.min(0xffff_ffff, Math.max(0, Math.floor(v)));
+    const hasSubgroups = (this.featureMask & (1 << 1)) !== 0;
     switch (idx) {
       case 0: return clamp32(l.maxTextureDimension2D);
       case 1: return clamp32(Math.min(l.maxBufferSize, l.maxStorageBufferBindingSize));
@@ -1100,13 +1443,13 @@ export class WrelaBrowserHost {
       case 8: return clamp32(l.maxComputeWorkgroupSizeZ);
       case 9: return clamp32(l.maxComputeWorkgroupsPerDimension);
       case 10: return this.featureMask >>> 0;
-      case 11: return (this.adapter.info as any)?.subgroupMinSize || 32;
-      case 12: return (this.adapter.info as any)?.subgroupMaxSize || 32;
-      case 13: return 20_000_000;
+      case 11: return hasSubgroups ? ((this.adapter.info as any)?.subgroupMinSize || 32) : 0;
+      case 12: return hasSubgroups ? ((this.adapter.info as any)?.subgroupMaxSize || 32) : 0;
+      case 13: return STEP_WORK;
       case 14: return this.screenBits >>> 0;
       case 15: return this.headroom >>> 0;
       case 16: return this.deviceEpoch >>> 0;
-      case 17: return 2_441_406;
+      case 17: return LANE_WORK;
       case 18: return this.vramBudgetMib >>> 0;
       default: return 0;
     }
@@ -1158,15 +1501,56 @@ export class WrelaBrowserHost {
     window.addEventListener("keydown", () => { if (!this.audioWorkletReady) bootAudio(); else this.audioCtx?.resume(); }, { once: true });
   }
 
+  private handleStartTick(task: number, ctxPtr: number, hz: number): void {
+    this.tickTask = task;
+    this.tickCtxPtr = ctxPtr;
+    this.tickHz = Math.max(1, Math.min(240, hz || 60));
+    this.tickCount = 0;
+    const nowMs = performance.now();
+    this.tickNextMs = nowMs;
+    this.refreshViews();
+    this.dv.setFloat64(TICK_ORIGIN, (nowMs - this.startPerf) * 0.001, true);
+  }
+
+  private pumpTicks(nowMs: number): void {
+    if (this.tickHz <= 0 || !this.tickInstance) return;
+    const tickFn = (this.tickInstance.exports as Record<string, any>).__tick;
+    if (typeof tickFn !== "function") return;
+    const stepMs = 1000 / this.tickHz;
+    // Clamp catch-up if tab was backgrounded, moving TICK_ORIGIN forward cleanly.
+    if (nowMs - this.tickNextMs > stepMs * 8) {
+      this.tickNextMs = nowMs;
+      this.refreshViews();
+      this.dv.setFloat64(TICK_ORIGIN, (nowMs - this.startPerf) * 0.001 - this.tickCount / this.tickHz, true);
+    }
+    let ran = 0;
+    while (this.tickNextMs <= nowMs && ran < 4) {
+      this.refreshViews();
+      const n = Math.min(this.inputQueue.length, MAX_TICK_RECORDS);
+      this.dv.setUint32(TICK_RECORDS, n, true);
+      for (let i = 0; i < n; i++) {
+        const ev = this.inputQueue[i];
+        const base = (TICK_RECORDS + 4 + i * 24) >>> 2;
+        for (let w = 0; w < 6; w++) this.u32[base + w] = ev[w];
+      }
+      if (n > 0) this.inputQueue.splice(0, n);
+      tickFn(1, this.tickTask, this.tickCtxPtr, this.tickCount >>> 0);
+      this.tickCount++;
+      this.tickNextMs += stepMs;
+      ran++;
+    }
+  }
+
   private pumpAudio(): void {
-    if (!this.audioWorkletReady || !this.audioSab || typeof this.exports.__audio !== "function") return;
+    const audioFn = (this.audioInstance?.exports as Record<string, any> | undefined)?.__audio;
+    if (!this.audioWorkletReady || !this.audioSab || typeof audioFn !== "function") return;
     const ctrl = new Int32Array(this.audioSab, 0, 4);
     const ring = new Float32Array(this.audioSab, 16);
     const cap = ring.length >> 1;
     let writeIdx = Atomics.load(ctrl, 0);
     const readIdx = Atomics.load(ctrl, 1);
     while (((writeIdx - readIdx) & (cap - 1)) < cap - AUDIO_QUANTUM * 2) {
-      this.exports.__audio(2, this.audioTask, this.audioCtxPtr);
+      audioFn(2, this.audioTask, this.audioCtxPtr);
       this.refreshViews();
       const left = AUDIO_OUT >> 2;
       const right = left + AUDIO_QUANTUM;
@@ -1253,7 +1637,10 @@ export class WrelaBrowserHost {
       this.pushInputEvent(3, mods(e), f32Bits(x), f32Bits(y), e.button, 0);
     });
     this.canvas.addEventListener("wheel", (e) => {
-      this.pushInputEvent(4, mods(e), f32Bits(e.clientX), f32Bits(e.clientY), f32Bits(e.deltaX), f32Bits(e.deltaY));
+      const rect = this.canvas.getBoundingClientRect();
+      const x = (e.clientX - rect.left) * (this.canvas.width / Math.max(1, rect.width));
+      const y = (e.clientY - rect.top) * (this.canvas.height / Math.max(1, rect.height));
+      this.pushInputEvent(4, mods(e), f32Bits(x), f32Bits(y), f32Bits(e.deltaX), f32Bits(e.deltaY));
     }, { passive: true });
     window.addEventListener("keydown", (e) => {
       const code = KEY_MAP.get(e.code) || 0;
@@ -1308,6 +1695,20 @@ export class WrelaBrowserHost {
     return this.encoder;
   }
 
+  private allocTimestampPair(label: string): { querySet: GPUQuerySet; beginningOfPassWriteIndex: number; endOfPassWriteIndex: number } | undefined {
+    if (!this.tsQuerySet || this.tsReadInFlight) return undefined;
+    if (!this.calibrateMode && this.pendingTimed.length === 0) return undefined;
+    if (this.tsCursor + 2 > 256) return undefined;
+    const beg = this.tsCursor;
+    this.tsCursor += 2;
+    this.tsPassLabels.push(label);
+    return {
+      querySet: this.tsQuerySet,
+      beginningOfPassWriteIndex: beg,
+      endOfPassWriteIndex: beg + 1,
+    };
+  }
+
   private flush(): void {
     if (!this.encoder) return;
     if (this.uniformOff > 0) {
@@ -1318,9 +1719,73 @@ export class WrelaBrowserHost {
       this.device.queue.writeBuffer(this.uploadBuf, 0, this.uploadData, 0, this.uploadOff);
       this.uploadOff = 0;
     }
+
+    const resolveTimestamps =
+      this.tsQuerySet !== null &&
+      this.tsResolveBuf !== null &&
+      this.tsReadBuf !== null &&
+      !this.tsReadInFlight &&
+      this.tsCursor > 0;
+    const tsCount = this.tsCursor;
+    const tsLabels = resolveTimestamps ? this.tsPassLabels.slice() : [];
+    if (resolveTimestamps) {
+      this.encoder.resolveQuerySet(this.tsQuerySet!, 0, tsCount, this.tsResolveBuf!, 0);
+      this.encoder.copyBufferToBuffer(this.tsResolveBuf!, 0, this.tsReadBuf!, 0, tsCount * 8);
+      this.tsReadInFlight = true;
+      this.tsCursor = 0;
+      this.tsPassLabels.length = 0;
+    }
+
     const cb = this.encoder.finish();
     this.encoder = null;
     this.device.queue.submit([cb]);
+
+    if (resolveTimestamps && this.tsReadBuf) {
+      const readBuf = this.tsReadBuf;
+      readBuf.mapAsync(GPUMapMode.READ, 0, tsCount * 8).then(
+        () => {
+          try {
+            const view = new BigUint64Array(readBuf.getMappedRange(0, tsCount * 8));
+            const byLabel = new Map<string, number>();
+            let totalUs = 0;
+            for (let i = 0; i < tsLabels.length; i++) {
+              const t0 = view[i * 2];
+              const t1 = view[i * 2 + 1];
+              const dtUs = t1 >= t0 ? Number(t1 - t0) * 0.001 : 0;
+              totalUs += dtUs;
+              const lbl = tsLabels[i];
+              byLabel.set(lbl, (byLabel.get(lbl) || 0) + dtUs);
+              this.calPassUs.set(lbl, dtUs);
+            }
+            if (totalUs > 0 && this.calibrateMode) {
+              this.calGpuFrameTimes.push(totalUs * 0.001);
+              if (this.calGpuFrameTimes.length > 64) this.calGpuFrameTimes.shift();
+            }
+            // Answer any pending WRCS opcode 30 (`Timed`) requests whose label ran.
+            if (this.pendingTimed.length > 0) {
+              const keep: Array<{ req: number; label: string }> = [];
+              for (const item of this.pendingTimed) {
+                const us = byLabel.get(item.label);
+                if (us !== undefined) {
+                  const out = new Uint8Array(4);
+                  new DataView(out.buffer).setFloat32(0, us, true);
+                  this.setRequest(item.req, 4, out);
+                } else {
+                  keep.push(item);
+                }
+              }
+              this.pendingTimed = keep;
+            }
+          } finally {
+            readBuf.unmap();
+            this.tsReadInFlight = false;
+          }
+        },
+        () => {
+          this.tsReadInFlight = false;
+        },
+      );
+    }
 
     // Safe explicit `.destroy()` immediately after `queue.submit` — zero GC wait!
     for (let i = 0; i < this.pendingDestroyBuffers.length; i++) {
@@ -1352,6 +1817,28 @@ export class WrelaBrowserHost {
     const off = alignTo(this.uniformOff, this.uniformAlign);
     const need = off + bytes.length;
     if (need > this.uniformCap) {
+      if (this.activePass) {
+        // Growing mid-render-pass: preserve already-staged draw uniforms at their offsets so all
+        // queued ops in `activePass` stay valid against the new `uniformBuf` when resolved at end.
+        const nextCap = Math.max(this.uniformCap * 2, alignTo(need, 4096));
+        this.trackFree(5, this.uniformCap);
+        this.pendingDestroyBuffers.push(this.uniformBuf);
+        const nextData = new Uint8Array(nextCap);
+        nextData.set(this.uniformData.subarray(0, this.uniformOff), 0);
+        this.uniformCap = nextCap;
+        this.uniformData = nextData;
+        this.uniformBuf = this.device.createBuffer({
+          label: "uniform ring",
+          size: nextCap,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.uniformGen += 1;
+        this.bindGroupCache.clear();
+        this.trackAlloc(5, nextCap);
+        this.uniformData.set(bytes, off);
+        this.uniformOff = alignTo(need, this.uniformAlign);
+        return off;
+      }
       this.flush();
       const nextCap = Math.max(this.uniformCap * 2, alignTo(bytes.length, 4096));
       this.trackFree(5, this.uniformCap);
@@ -1363,6 +1850,8 @@ export class WrelaBrowserHost {
         size: nextCap,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
+      this.uniformGen += 1;
+      this.bindGroupCache.clear();
       this.trackAlloc(5, nextCap);
       this.uniformData.set(bytes, 0);
       this.uniformOff = alignTo(bytes.length, this.uniformAlign);
@@ -1399,7 +1888,7 @@ export class WrelaBrowserHost {
     const layout = this.pipelineLayouts[pipeIdx];
     if (!p || !layout) return null;
 
-    let key = `${pipeIdx}`;
+    let key = `${this.uniformGen}:${pipeIdx}`;
     for (let i = 0; i < rawBindings.length; i++) {
       const b = rawBindings[i];
       key += `|${b[0]},${b[1]},${b[2]}`;
@@ -1420,7 +1909,11 @@ export class WrelaBrowserHost {
       if (mb.kind === "read" || mb.kind === "read_write") {
         const buf = this.buffers.get(handle);
         if (!buf) return null;
-        entries.push({ binding: mb.binding, resource: { buffer: buf.raw, offset: w1, size: w2 } });
+        // WRCS ABI: size == 0 binds the rest of the buffer from `offset` (omit `size` in WebGPU).
+        entries.push({
+          binding: mb.binding,
+          resource: w2 === 0 ? { buffer: buf.raw, offset: w1 } : { buffer: buf.raw, offset: w1, size: w2 },
+        });
       } else if (mb.kind.includes("sampler")) {
         const samp = this.samplers.get(handle);
         if (!samp) return null;
@@ -1456,10 +1949,14 @@ export class WrelaBrowserHost {
 
     const colorAttachments: GPURenderPassColorAttachment[] = [];
     for (const c of pass.colors) {
-      const view =
-        c.handle === SCREEN_HANDLE
-          ? this.ctx.getCurrentTexture().createView()
-          : this.getTextureView(this.textures.get(c.handle)!, c.level + 1, c.layer + 1, "2d", false);
+      let view: GPUTextureView;
+      if (c.handle === SCREEN_HANDLE) {
+        view = this.ctx.getCurrentTexture().createView();
+      } else {
+        const tex = this.textures.get(c.handle);
+        if (!tex) return;
+        view = this.getTextureView(tex, c.level + 1, c.layer + 1, "2d", false);
+      }
       colorAttachments.push({
         view,
         loadOp: c.load === 1 ? "load" : "clear",
@@ -1467,9 +1964,15 @@ export class WrelaBrowserHost {
         clearValue: { r: c.clear[0], g: c.clear[1], b: c.clear[2], a: c.clear[3] },
       });
     }
-    const desc: GPURenderPassDescriptor = { label: pass.label || "pass", colorAttachments };
+    const label = pass.label || "pass";
+    const desc: GPURenderPassDescriptor = {
+      label,
+      colorAttachments,
+      timestampWrites: this.allocTimestampPair(label),
+    };
     if (pass.depth) {
-      const dTex = this.textures.get(pass.depth.handle)!;
+      const dTex = this.textures.get(pass.depth.handle);
+      if (!dTex) return;
       desc.depthStencilAttachment = {
         view: this.getTextureView(dTex, 1, pass.depth.layer + 1, "2d", false),
         depthLoadOp: pass.depth.load === 1 ? "load" : "clear",
@@ -1533,20 +2036,7 @@ export class WrelaBrowserHost {
       case 1: { // CreateBuffer
         const handle = dv.getUint32(p, true);
         const size = dv.getUint32(p + 4, true);
-        const alloc = Math.max(4, alignTo(size, 4));
-        const raw = this.device.createBuffer({
-          label: `buf ${handle}`,
-          size: alloc,
-          usage:
-            GPUBufferUsage.STORAGE |
-            GPUBufferUsage.INDEX |
-            GPUBufferUsage.INDIRECT |
-            GPUBufferUsage.COPY_SRC |
-            GPUBufferUsage.COPY_DST,
-        });
-        const tag = alloc >= 1 << 20 ? 2 : 5;
-        this.buffers.set(handle, { raw, size, bytes: alloc, tag });
-        this.trackAlloc(tag, alloc);
+        this.createBufferHandle(handle, size);
         break;
       }
       case 2: { // WriteBuffer
@@ -1591,10 +2081,15 @@ export class WrelaBrowserHost {
         const cp = this.ensureComputePipeline(pipe);
         if (!cp || gx === 0 || gy === 0 || gz === 0) break;
         const { bindings, uniforms } = this.readBindingsAndUniforms(p + 16);
+        // Stage uniforms BEFORE makeBindGroup so any uniform-ring growth invalidates & refreshes bg.
+        const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
         const bg = this.makeBindGroup(pipe, bindings);
         if (!bg) break;
-        const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
-        const pass = this.takeEncoder().beginComputePass({ label: this.currentLabel || this.manifest.pipelines[pipe].name });
+        const lbl = this.currentLabel || this.manifest.pipelines[pipe].name;
+        const pass = this.takeEncoder().beginComputePass({
+          label: lbl,
+          timestampWrites: this.allocTimestampPair(lbl),
+        });
         pass.setPipeline(cp);
         pass.setBindGroup(0, bg, dyn);
         pass.dispatchWorkgroups(gx, gy, gz);
@@ -1626,10 +2121,11 @@ export class WrelaBrowserHost {
         const insts = dv.getUint32(p + 8, true);
         const { bindings, uniforms } = this.readBindingsAndUniforms(p + 12);
         const rpObj = this.resolveRenderPipeline(pipe, this.activePass);
-        const bg = this.makeBindGroup(pipe, bindings);
-        if (!rpObj || !bg) break;
+        if (!rpObj) break;
         const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
         this.activePass.ops.push(() => {
+          const bg = this.makeBindGroup(pipe, bindings);
+          if (!bg) return;
           const rp: GPURenderPassEncoder = (this as any)._liveRp;
           rp.setPipeline(rpObj);
           rp.setBindGroup(0, bg, dyn);
@@ -1644,6 +2140,7 @@ export class WrelaBrowserHost {
       }
       case 7: { // DestroyBuffer
         const handle = dv.getUint32(p, true);
+        this.bufferDescs.delete(handle);
         const b = this.buffers.get(handle);
         if (b) {
           this.buffers.delete(handle);
@@ -1672,36 +2169,7 @@ export class WrelaBrowserHost {
         const kind = dv.getUint32(p + 16, true);
         const depth = Math.max(1, dv.getUint32(p + 20, true));
         const levels = Math.max(1, dv.getUint32(p + 24, true));
-        const writable = (fmtWord & TEX_WRITABLE) !== 0;
-        const transient = (fmtWord & TEX_TRANSIENT) !== 0;
-        const fmtIdx = fmtWord & 0xffff;
-        const format = TEXTURE_FORMATS[fmtIdx] || "rgba8unorm";
-        const isDepth = format === "depth32float";
-        const dim: GPUTextureDimension = kind === 1 ? "3d" : "2d";
-
-        let usage: number;
-        if (transient) {
-          usage = GPUTextureUsage.RENDER_ATTACHMENT | (this.supportsTransient ? (GPUTextureUsage as any).TRANSIENT_ATTACHMENT : 0);
-        } else {
-          usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
-          if (dim === "2d" && !format.startsWith("bc") && !format.startsWith("etc") && !format.startsWith("astc")) {
-            usage |= GPUTextureUsage.RENDER_ATTACHMENT;
-          }
-          if (writable && !isDepth) usage |= GPUTextureUsage.STORAGE_BINDING;
-        }
-        const raw = this.device.createTexture({
-          label: `tex ${handle}`,
-          size: { width, height, depthOrArrayLayers: depth },
-          mipLevelCount: levels,
-          dimension: dim,
-          format,
-          usage,
-        });
-        const bpp = FORMAT_BPP[fmtIdx] || 4;
-        const bytes = transient ? 0 : width * height * depth * bpp;
-        const tag = kind === 1 ? (format === "r16float" ? 0 : format === "rgba8unorm" ? 1 : 3) : 4;
-        this.textures.set(handle, { raw, width, height, depth, levels, format, kind, writable, transient, bytes, tag, views: new Map() });
-        this.trackAlloc(tag, bytes);
+        this.createTextureHandle(handle, width, height, fmtWord, kind, depth, levels);
         break;
       }
       case 10: { // WriteTexture
@@ -1716,18 +2184,24 @@ export class WrelaBrowserHost {
         const tex = this.textures.get(handle);
         if (!tex || len === 0) break;
         const data = this.u8.subarray(p + 32, p + 32 + len);
-        const bytesPerRow = Math.floor(len / Math.max(1, h));
+        const [block, bpb] = FORMAT_BLOCK[tex.fmtIdx] || [1, 4];
+        const bx = Math.max(1, Math.ceil(w / block));
+        const by = Math.max(1, Math.ceil(h / block));
+        const bytesPerRow = bx * bpb;
+        const copyW = bx * block;
+        const copyH = by * block;
         this.flush();
         this.device.queue.writeTexture(
           { texture: tex.raw, mipLevel: level, origin: { x, y, z: layer } },
           data,
-          { bytesPerRow, rowsPerImage: h },
-          { width: w, height: h, depthOrArrayLayers: 1 },
+          { bytesPerRow, rowsPerImage: by },
+          { width: copyW, height: copyH, depthOrArrayLayers: 1 },
         );
         break;
       }
       case 11: { // DestroyTexture
         const handle = dv.getUint32(p, true);
+        this.textureDescs.delete(handle);
         const t = this.textures.get(handle);
         if (t) {
           this.textures.delete(handle);
@@ -1744,23 +2218,13 @@ export class WrelaBrowserHost {
         const cmp = COMPARE_FUNCS[dv.getUint32(p + 12, true)];
         const mip: GPUMipmapFilterMode = dv.getUint32(p + 16, true) === 1 ? "linear" : "nearest";
         const aniso = Math.max(1, Math.min(16, dv.getUint32(p + 20, true) || 1));
-        this.samplers.set(
-          handle,
-          this.device.createSampler({
-            magFilter: filter,
-            minFilter: filter,
-            mipmapFilter: mip,
-            addressModeU: addr,
-            addressModeV: addr,
-            addressModeW: addr,
-            compare: cmp,
-            maxAnisotropy: filter === "linear" && mip === "linear" ? aniso : 1,
-          }),
-        );
+        this.createSamplerHandle(handle, filter, addr, cmp, mip, aniso);
         break;
       }
       case 13: { // DestroySampler
-        this.samplers.delete(dv.getUint32(p, true));
+        const handle = dv.getUint32(p, true);
+        this.samplerDescs.delete(handle);
+        this.samplers.delete(handle);
         this.bindGroupCache.clear();
         break;
       }
@@ -1816,10 +2280,14 @@ export class WrelaBrowserHost {
         const cp = this.ensureComputePipeline(pipe);
         if (!cp || !argBuf) break;
         const { bindings, uniforms } = this.readBindingsAndUniforms(p + 16);
+        const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
         const bg = this.makeBindGroup(pipe, bindings);
         if (!bg) break;
-        const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
-        const pass = this.takeEncoder().beginComputePass({ label: this.currentLabel || this.manifest.pipelines[pipe].name });
+        const lbl = this.currentLabel || this.manifest.pipelines[pipe].name;
+        const pass = this.takeEncoder().beginComputePass({
+          label: lbl,
+          timestampWrites: this.allocTimestampPair(lbl),
+        });
         pass.setPipeline(cp);
         pass.setBindGroup(0, bg, dyn);
         pass.dispatchWorkgroupsIndirect(argBuf.raw, argOff);
@@ -1833,10 +2301,11 @@ export class WrelaBrowserHost {
         const argOff = dv.getUint32(p + 8, true);
         const { bindings, uniforms } = this.readBindingsAndUniforms(p + 12);
         const rpObj = this.resolveRenderPipeline(pipe, this.activePass);
-        const bg = this.makeBindGroup(pipe, bindings);
-        if (!rpObj || !bg || !argBuf) break;
+        if (!rpObj || !argBuf) break;
         const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
         this.activePass.ops.push(() => {
+          const bg = this.makeBindGroup(pipe, bindings);
+          if (!bg) return;
           const rp: GPURenderPassEncoder = (this as any)._liveRp;
           rp.setPipeline(rpObj);
           rp.setBindGroup(0, bg, dyn);
@@ -1911,6 +2380,20 @@ export class WrelaBrowserHost {
           .catch(() => this.setRequest(req, REQUEST_FAILED));
         break;
       }
+      case 23: { // Post
+        const req = dv.getUint32(p, true);
+        const urlLen = dv.getUint32(p + 4, true);
+        const bodyLen = dv.getUint32(p + 8, true);
+        const url = new TextDecoder().decode(new Uint8Array(this.u8.subarray(p + 12, p + 12 + urlLen)));
+        const bodyAt = p + 12 + alignTo(urlLen, 4);
+        const body = new Uint8Array(this.u8.subarray(bodyAt, bodyAt + bodyLen)).slice();
+        this.setRequest(req, REQUEST_PENDING);
+        fetch(`${this.buildBase}${url}`, { method: "POST", body })
+          .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))))
+          .then((ab) => this.setRequest(req, ab.byteLength, new Uint8Array(ab)))
+          .catch(() => this.setRequest(req, REQUEST_FAILED));
+        break;
+      }
       case 24: { // DrawIndexedIndirect
         if (!this.activePass) break;
         const pipe = dv.getUint32(p, true);
@@ -1921,10 +2404,11 @@ export class WrelaBrowserHost {
         const argOff = dv.getUint32(p + 20, true);
         const { bindings, uniforms } = this.readBindingsAndUniforms(p + 24);
         const rpObj = this.resolveRenderPipeline(pipe, this.activePass);
-        const bg = this.makeBindGroup(pipe, bindings);
-        if (!rpObj || !bg || !idxBuf || !argBuf) break;
+        if (!rpObj || !idxBuf || !argBuf) break;
         const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
         this.activePass.ops.push(() => {
+          const bg = this.makeBindGroup(pipe, bindings);
+          if (!bg) return;
           const rp: GPURenderPassEncoder = (this as any)._liveRp;
           rp.setPipeline(rpObj);
           rp.setBindGroup(0, bg, dyn);
@@ -1938,6 +2422,34 @@ export class WrelaBrowserHost {
         this.currentLabel = new TextDecoder().decode(new Uint8Array(this.u8.subarray(p + 4, p + 4 + len)));
         break;
       }
+      case 26: { // Prepare
+        const req = dv.getUint32(p, true);
+        const pathLen = dv.getUint32(p + 4, true);
+        const rel = new TextDecoder().decode(new Uint8Array(this.u8.subarray(p + 8, p + 8 + pathLen)));
+        this.setRequest(req, REQUEST_PENDING);
+        const clean = rel.replace(/^\/+|\/+$/g, "");
+        fetch(`${this.buildBase}${clean}/manifest.json`)
+          .then((r) => {
+            if (!r.ok) throw new Error(String(r.status));
+            this.preparedBuilds.add(clean);
+            this.setRequest(req, 0, new Uint8Array(0));
+          })
+          .catch(() => this.setRequest(req, REQUEST_FAILED));
+        break;
+      }
+      case 27: { // Unprepare
+        const pathLen = dv.getUint32(p, true);
+        const rel = new TextDecoder().decode(new Uint8Array(this.u8.subarray(p + 4, p + 4 + pathLen)));
+        this.preparedBuilds.delete(rel.replace(/^\/+|\/+$/g, ""));
+        break;
+      }
+      case 28: { // HandOver
+        const req = dv.getUint32(p, true);
+        // Single-build browser pages cannot hot-swap WASM in place; report REQUEST_FAILED so the
+        // running program continues cleanly per ABI spec.
+        this.setRequest(req, REQUEST_FAILED);
+        break;
+      }
       case 29: { // HostRequest (UI diffs, environment, cursor, net, auth, trade, guild, replay)
         const req = dv.getUint32(p, true);
         const svcLen = dv.getUint32(p + 4, true);
@@ -1946,6 +2458,18 @@ export class WrelaBrowserHost {
         const bodyAt = p + 12 + alignTo(svcLen, 4);
         const body = new Uint8Array(this.u8.subarray(bodyAt, bodyAt + bodyLen)).slice();
         this.handleHostRequest(req, service, body);
+        break;
+      }
+      case 30: { // Timed
+        const req = dv.getUint32(p, true);
+        const lblLen = dv.getUint32(p + 4, true);
+        const label = new TextDecoder().decode(new Uint8Array(this.u8.subarray(p + 8, p + 8 + lblLen)));
+        if (!this.tsQuerySet) {
+          this.setRequest(req, REQUEST_FAILED);
+        } else {
+          this.setRequest(req, REQUEST_PENDING);
+          this.pendingTimed.push({ req, label });
+        }
         break;
       }
       case 31: { // CopyTexture
@@ -2038,10 +2562,11 @@ export class WrelaBrowserHost {
         const firstInst = dv.getUint32(p + 32, true);
         const { bindings, uniforms } = this.readBindingsAndUniforms(p + 36);
         const rpObj = this.resolveRenderPipeline(pipe, this.activePass);
-        const bg = this.makeBindGroup(pipe, bindings);
-        if (!rpObj || !bg || !idxBuf) break;
+        if (!rpObj || !idxBuf) break;
         const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
         this.activePass.ops.push(() => {
+          const bg = this.makeBindGroup(pipe, bindings);
+          if (!bg) return;
           const rp: GPURenderPassEncoder = (this as any)._liveRp;
           rp.setPipeline(rpObj);
           rp.setBindGroup(0, bg, dyn);
@@ -2050,11 +2575,76 @@ export class WrelaBrowserHost {
         });
         break;
       }
-      case 39: { // ConfigureScreen
+      case 37: { // MultiDrawIndirect
+        if (!this.activePass) break;
+        const pipe = dv.getUint32(p, true);
+        const argBuf = this.buffers.get(dv.getUint32(p + 4, true));
+        const argOff = dv.getUint32(p + 8, true);
+        const count = dv.getUint32(p + 12, true);
+        const countBufHandle = dv.getUint32(p + 16, true);
+        const countOff = dv.getUint32(p + 20, true);
+        const { bindings, uniforms } = this.readBindingsAndUniforms(p + 24);
+        const rpObj = this.resolveRenderPipeline(pipe, this.activePass);
+        if (!rpObj || !argBuf) break;
+        const countBuf = countBufHandle === NONE_HANDLE ? null : this.buffers.get(countBufHandle);
+        const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
+        this.activePass.ops.push(() => {
+          const bg = this.makeBindGroup(pipe, bindings);
+          if (!bg) return;
+          const rp: any = (this as any)._liveRp;
+          rp.setPipeline(rpObj);
+          rp.setBindGroup(0, bg, dyn);
+          if (countBuf && typeof rp.multiDrawIndirect === "function") {
+            rp.multiDrawIndirect(argBuf.raw, argOff, count, countBuf.raw, countOff);
+          } else {
+            for (let i = 0; i < count; i++) {
+              rp.drawIndirect(argBuf.raw, argOff + i * 16);
+            }
+          }
+        });
+        break;
+      }
+      case 38: { // MultiDrawIndexedIndirect
+        if (!this.activePass) break;
+        const pipe = dv.getUint32(p, true);
+        const idxBuf = this.buffers.get(dv.getUint32(p + 4, true));
+        const idxOff = dv.getUint32(p + 8, true);
+        const idxSize = dv.getUint32(p + 12, true);
+        const argBuf = this.buffers.get(dv.getUint32(p + 16, true));
+        const argOff = dv.getUint32(p + 20, true);
+        const count = dv.getUint32(p + 24, true);
+        const countBufHandle = dv.getUint32(p + 28, true);
+        const countOff = dv.getUint32(p + 32, true);
+        const { bindings, uniforms } = this.readBindingsAndUniforms(p + 36);
+        const rpObj = this.resolveRenderPipeline(pipe, this.activePass);
+        if (!rpObj || !idxBuf || !argBuf) break;
+        const countBuf = countBufHandle === NONE_HANDLE ? null : this.buffers.get(countBufHandle);
+        const dyn = this.manifest.pipelines[pipe].uniform ? [this.stageUniform(uniforms)] : [];
+        this.activePass.ops.push(() => {
+          const bg = this.makeBindGroup(pipe, bindings);
+          if (!bg) return;
+          const rp: any = (this as any)._liveRp;
+          rp.setPipeline(rpObj);
+          rp.setBindGroup(0, bg, dyn);
+          rp.setIndexBuffer(idxBuf.raw, "uint32", idxOff, idxSize);
+          if (countBuf && typeof rp.multiDrawIndexedIndirect === "function") {
+            rp.multiDrawIndexedIndirect(argBuf.raw, argOff, count, countBuf.raw, countOff);
+          } else {
+            for (let i = 0; i < count; i++) {
+              rp.drawIndexedIndirect(argBuf.raw, argOff + i * 20);
+            }
+          }
+        });
+        break;
+      }
+      case 39: { // ConfigureScreen (applied cleanly between frames before the next frame starts)
         const hdr = dv.getUint32(p, true) !== 0;
         const p3 = dv.getUint32(p + 4, true) !== 0;
-        this.configureCanvas(hdr, p3);
+        this.pendingScreenConfig = { hdr, p3 };
         break;
+      }
+      default: {
+        throw new Error(`unknown WRCS opcode ${op}`);
       }
     }
   }
@@ -2064,9 +2654,16 @@ export class WrelaBrowserHost {
     const p = this.manifest.pipelines[pipeIdx];
     const layout = this.pipelineLayouts[pipeIdx];
     if (!map || !p || !layout) return undefined;
-    const colors = pass.colors.map((c) =>
-      c.handle === SCREEN_HANDLE ? this.screenFormat : this.textures.get(c.handle)!.format,
-    );
+    const colors: GPUTextureFormat[] = [];
+    for (const c of pass.colors) {
+      if (c.handle === SCREEN_HANDLE) {
+        colors.push(this.screenFormat);
+      } else {
+        const tex = this.textures.get(c.handle);
+        if (!tex) return undefined;
+        colors.push(tex.format);
+      }
+    }
     const hasDepth = Boolean(pass.depth);
     const key = `${colors.join(",")}|${hasDepth ? 1 : 0}`;
     let rp = map.get(key);
@@ -2141,60 +2738,112 @@ export class WrelaBrowserHost {
 
   private startLoop(): void {
     this.running = true;
-    const step = () => {
+    const step = (rafTs: number) => {
       if (!this.running) return;
-      const t0 = performance.now();
-      this.pollGamepads();
-      this.pumpAudio();
-
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-      const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
-      if (this.canvas.width !== w || this.canvas.height !== h) {
-        this.canvas.width = w;
-        this.canvas.height = h;
-      }
-
-      const simTime = this.overlay?.getFrameTime?.((t0 - this.startPerf) * 0.001) ?? (t0 - this.startPerf) * 0.001;
-      if (typeof this.exports.frame === "function") {
-        this.exports.frame(simTime, w, h);
-      }
-      this.flushActivePass();
-      this.flush();
-      this.shrinkUploadRing();
-
-      this.lastFrameMs = performance.now() - t0;
-      this.frameCount++;
-
-      if (this.calibrateMode) {
-        this.calFrameTimes.push(this.lastFrameMs);
-        if (this.calFrameTimes.length >= 24) {
-          const sorted = [...this.calFrameTimes.slice(4)].sort((a, b) => a - b);
-          const med = sorted[Math.floor(sorted.length / 2)] || 0;
-          (window as any).__wrelaCalibration = {
-            browser: navigator.userAgent,
-            adapter: (this.adapter.info as any)?.device || (this.adapter.info as any)?.description || "webgpu",
-            cold_compile_ms: Number(this.coldCompileMs.toFixed(2)),
-            median_frame_ms: Number(med.toFixed(3)),
-            vram_live_mib: Number((this.vramLive / 1048576).toFixed(2)),
-            vram_peak_mib: Number((this.vramPeak / 1048576).toFixed(2)),
-            wasm_linear_mib: Number((this.memory.buffer.byteLength / 1048576).toFixed(2)),
-            frames_sampled: sorted.length,
-          };
+      try {
+        if (this.recovering) return;
+        const t0 = performance.now();
+        if (this.prevRafTs > 0 && rafTs > this.prevRafTs) {
+          this.lastRafMs = this.lastRafMs * 0.8 + (rafTs - this.prevRafTs) * 0.2;
         }
+        this.prevRafTs = rafTs;
+
+        // Apply deferred ConfigureScreen cleanly between frames (never mid-frame).
+        if (this.pendingScreenConfig) {
+          const cfg = this.pendingScreenConfig;
+          this.pendingScreenConfig = null;
+          this.configureCanvas(cfg.hdr, cfg.p3);
+        }
+        // Reset per-frame debug label (matches native Gpu::begin_frame).
+        this.currentLabel = "";
+
+        this.pollGamepads();
+        this.pumpTicks(t0);
+        this.pumpAudio();
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+        const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+        if (this.canvas.width !== w || this.canvas.height !== h) {
+          this.canvas.width = w;
+          this.canvas.height = h;
+        }
+
+        const simTime = this.overlay?.getFrameTime?.((t0 - this.startPerf) * 0.001) ?? (t0 - this.startPerf) * 0.001;
+        if (typeof this.exports.frame === "function") {
+          this.exports.frame(simTime, w, h);
+        }
+        this.flushActivePass();
+        this.flush();
+        this.shrinkUploadRing();
+
+        this.lastFrameMs = performance.now() - t0;
+        this.frameCount++;
+
+        if (this.calibrateMode) {
+          this.calFrameTimes.push(this.lastFrameMs);
+          if (this.calFrameTimes.length > 64) this.calFrameTimes.shift();
+
+          // On browsers without timestamp-query, measure wall GPU completion via onSubmittedWorkDone().
+          if (!this.tsQuerySet && !this.calWorkDoneInFlight) {
+            this.calWorkDoneInFlight = true;
+            const submitAt = t0;
+            this.device.queue.onSubmittedWorkDone().then(
+              () => {
+                const gpuMs = performance.now() - submitAt;
+                this.calGpuFrameTimes.push(gpuMs);
+                if (this.calGpuFrameTimes.length > 64) this.calGpuFrameTimes.shift();
+                this.calWorkDoneInFlight = false;
+              },
+              () => {
+                this.calWorkDoneInFlight = false;
+              },
+            );
+          }
+
+          if (this.frameCount >= 24 && (this.frameCount % 8 === 0 || !(window as any).__wrelaCalibration)) {
+            const pickMedian = (arr: number[]) => {
+              if (arr.length === 0) return 0;
+              const s = [...arr].sort((a, b) => a - b);
+              return s[Math.floor(s.length / 2)] || 0;
+            };
+            const cpuMed = pickMedian(this.calFrameTimes);
+            const gpuMed = pickMedian(this.calGpuFrameTimes);
+            const passBreakdown: Record<string, number> = {};
+            for (const [k, v] of this.calPassUs) passBreakdown[k] = Number(v.toFixed(1));
+            (window as any).__wrelaCalibration = {
+              browser: navigator.userAgent,
+              adapter: (this.adapter.info as any)?.device || (this.adapter.info as any)?.description || "webgpu",
+              cold_compile_ms: Number(this.coldCompileMs.toFixed(2)),
+              median_frame_ms: Number((gpuMed > 0 ? gpuMed : cpuMed).toFixed(3)),
+              median_cpu_frame_ms: Number(cpuMed.toFixed(3)),
+              median_gpu_frame_ms: Number(gpuMed.toFixed(3)),
+              timestamp_query: Boolean(this.tsQuerySet),
+              pass_us: passBreakdown,
+              vram_live_mib: Number((this.vramLive / 1048576).toFixed(2)),
+              vram_peak_mib: Number((this.vramPeak / 1048576).toFixed(2)),
+              wasm_linear_mib: Number((this.memory.buffer.byteLength / 1048576).toFixed(2)),
+              frames_sampled: Math.max(this.calGpuFrameTimes.length, this.calFrameTimes.length),
+            };
+          }
+        }
+
+        this.overlay?.onFrameTick?.({
+          fps: this.lastRafMs > 0 ? 1000 / this.lastRafMs : 60,
+          frameMs: this.lastFrameMs,
+          vramLiveMib: this.vramLive / 1048576,
+          vramPeakMib: this.vramPeak / 1048576,
+          vramBudgetMib: this.vramBudgetMib,
+          wasmMib: this.memory.buffer.byteLength / 1048576,
+          epoch: this.deviceEpoch,
+        });
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        this.validationErrors.push(`frame error: ${msg}`);
+        console.error("[wrela-host] frame error:", err);
+      } finally {
+        if (this.running) requestAnimationFrame(step);
       }
-
-      this.overlay?.onFrameTick?.({
-        fps: this.lastFrameMs > 0 ? 1000 / this.lastFrameMs : 60,
-        frameMs: this.lastFrameMs,
-        vramLiveMib: this.vramLive / 1048576,
-        vramPeakMib: this.vramPeak / 1048576,
-        vramBudgetMib: this.vramBudgetMib,
-        wasmMib: this.memory.buffer.byteLength / 1048576,
-        epoch: this.deviceEpoch,
-      });
-
-      requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
   }

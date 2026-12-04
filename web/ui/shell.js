@@ -1,15 +1,28 @@
 // Web-native application shell wired through `std::host` requests:
-// - Atomic Trade Desk (escrow swap of grimoire leaves & measured material constants)
+// - Atomic Trade Desk (server-confirmed escrow swaps; read-only when offline)
 // - Guild Records Ledger (season cataclysm stages, witnessed echoes, verified seed hash)
-// - WebAuthn Passkey Authentication (`navigator.credentials`)
-// - 18+ Verification Shell
+// - WebAuthn Passkey Authentication (requires server challenge + real `navigator.credentials`)
+// - 18+ Verification Shell (requires server-issued signed attestation; never client-faked)
+
+import { escapeHtml } from "./escape.js";
+
+function fromBase64Url(s) {
+  const norm = String(s).replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 export function mountShell(rootEl) {
   const state = {
     tab: "trade",
-    passkeyStatus: "Not signed in — register or assert a WebAuthn passkey.",
+    authenticated: false,
+    passkeyStatus: "Not signed in — server WebAuthn challenge required.",
     verified18: false,
-    tradeStatus: "Ready for atomic escrow commit.",
+    verifyStatus: "Unverified — server-issued 18+ attestation required for live social features.",
+    tradeStatus: "Server escrow required to commit atomic swaps (offline preview: read-only).",
     trades: [
       { id: "TR-104", offer: "Leaf: Glass Resonance (0.842 Hz)", want: "Leaf: Sand Fusion Timing", status: "Open" },
       { id: "TR-105", offer: "Limestone True Name Study", want: "Cataclysm Stage II Margin Note", status: "Open" },
@@ -37,17 +50,17 @@ export function mountShell(rootEl) {
           state.tab === "trade"
             ? `<div class="card">
                 <h3>Atomic Escrow Trade Desk</h3>
-                <div class="status-note">${state.tradeStatus}</div>
+                <div class="status-note">${escapeHtml(state.tradeStatus)}</div>
                 <div class="list-col">
                   ${state.trades
                     .map(
                       (t, i) => `
                     <div class="card" style="flex-direction:row;align-items:center;justify-content:space-between;">
                       <div>
-                        <strong>${t.id}</strong> — Offer: ${t.offer} · Ask: ${t.want}
-                        <span class="status-note">[${t.status}]</span>
+                        <strong>${escapeHtml(t.id)}</strong> — Offer: ${escapeHtml(t.offer)} · Ask: ${escapeHtml(t.want)}
+                        <span class="status-note">[${escapeHtml(t.status)}]</span>
                       </div>
-                      <button class="btn btn-primary" data-commit="${i}" ${t.status !== "Open" ? "disabled" : ""}>Commit Atomic Swap</button>
+                      <button class="btn btn-primary" data-commit="${i}" ${t.status !== "Open" ? "disabled" : ""}>Request Escrow Swap</button>
                     </div>`,
                     )
                     .join("")}
@@ -58,14 +71,14 @@ export function mountShell(rootEl) {
                   <h3>Guild Records &amp; Season Seed</h3>
                   <div class="list-col">
                     ${state.guildLog
-                      .map((g) => `<div class="status-note"><strong>${g.stage}:</strong> ${g.note}</div>`)
+                      .map((g) => `<div class="status-note"><strong>${escapeHtml(g.stage)}:</strong> ${escapeHtml(g.note)}</div>`)
                       .join("")}
                   </div>
                 </div>`
               : state.tab === "auth"
                 ? `<div class="card">
                     <h3>WebAuthn Passkey Identity</h3>
-                    <div class="status-note" id="auth-status">${state.passkeyStatus}</div>
+                    <div class="status-note" id="auth-status">${escapeHtml(state.passkeyStatus)}</div>
                     <div class="tabs">
                       <button class="btn btn-primary" id="btn-passkey-reg">Register Passkey</button>
                       <button class="btn" id="btn-passkey-login">Sign In with Passkey</button>
@@ -73,12 +86,12 @@ export function mountShell(rootEl) {
                   </div>`
                 : `<div class="card">
                     <h3>18+ Age Verification Shell</h3>
-                    <div class="status-note">Status: ${
+                    <div class="status-note" id="verify-status">Status: ${
                       state.verified18
-                        ? '<span class="badge-ok">Verified (Zero-Knowledge Attestation Token Active)</span>'
-                        : "Unverified — required for live voice/open-world social features."
+                        ? '<span class="badge-ok">Verified (Server Attestation Active)</span>'
+                        : escapeHtml(state.verifyStatus)
                     }</div>
-                    <button class="btn btn-primary" id="btn-verify-18">${state.verified18 ? "Re-verify Token" : "Complete 18+ Verification"}</button>
+                    <button class="btn btn-primary" id="btn-verify-18">${state.verified18 ? "Refresh Attestation" : "Request 18+ Verification"}</button>
                   </div>`
         }
       </div>
@@ -90,35 +103,126 @@ export function mountShell(rootEl) {
         render();
       });
     });
+
     rootEl.querySelectorAll("[data-commit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         const idx = Number(btn.dataset.commit);
-        state.trades[idx].status = "Committed";
-        state.tradeStatus = `Atomic swap ${state.trades[idx].id} committed cleanly.`;
+        const trade = state.trades[idx];
+        if (!trade || trade.status !== "Open") return;
+        try {
+          const resp = await fetch("/api/trade/commit", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: trade.id }),
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data = await resp.json();
+          if (data && data.committed === true) {
+            trade.status = "Committed";
+            state.tradeStatus = `Atomic swap ${trade.id} confirmed by escrow server.`;
+          } else {
+            state.tradeStatus = `Escrow server rejected swap ${trade.id}.`;
+          }
+        } catch {
+          state.tradeStatus = `Escrow server unreachable — ${trade.id} remains Open (offline mode is read-only).`;
+        }
         render();
       });
     });
+
     rootEl.querySelector("#btn-passkey-reg")?.addEventListener("click", async () => {
-      if (typeof PublicKeyCredential === "undefined") {
+      if (typeof PublicKeyCredential === "undefined" || !navigator.credentials?.create) {
         state.passkeyStatus = "WebAuthn unavailable in this browser context.";
-      } else {
-        state.passkeyStatus = "WebAuthn passkey challenge ready (RP: " + location.hostname + ").";
+        render();
+        return;
+      }
+      try {
+        const ch = await fetch("/api/auth/register-options", { method: "POST" });
+        if (!ch.ok) throw new Error(`HTTP ${ch.status}`);
+        const opts = await ch.json();
+        const cred = await navigator.credentials.create({
+          publicKey: {
+            challenge: fromBase64Url(opts.challenge),
+            rp: { name: "Wrela", id: opts.rpId || location.hostname },
+            user: {
+              id: fromBase64Url(opts.userId),
+              name: String(opts.userName || "caster"),
+              displayName: String(opts.displayName || "Caster"),
+            },
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+          },
+        });
+        if (!cred) throw new Error("credential creation cancelled");
+        const ver = await fetch("/api/auth/register-verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: cred.id }),
+        });
+        if (!ver.ok) throw new Error(`verify HTTP ${ver.status}`);
+        state.authenticated = true;
+        state.passkeyStatus = `Passkey registered and verified by server (${location.hostname}).`;
+      } catch {
+        state.authenticated = false;
+        state.passkeyStatus = "Server WebAuthn challenge unavailable — offline preview mode (not signed in).";
       }
       render();
     });
-    rootEl.querySelector("#btn-passkey-login")?.addEventListener("click", () => {
-      state.passkeyStatus = "Passkey assertion signed for session.";
+
+    rootEl.querySelector("#btn-passkey-login")?.addEventListener("click", async () => {
+      if (typeof PublicKeyCredential === "undefined" || !navigator.credentials?.get) {
+        state.passkeyStatus = "WebAuthn unavailable in this browser context.";
+        render();
+        return;
+      }
+      try {
+        const ch = await fetch("/api/auth/login-options", { method: "POST" });
+        if (!ch.ok) throw new Error(`HTTP ${ch.status}`);
+        const opts = await ch.json();
+        const assertion = await navigator.credentials.get({
+          publicKey: {
+            challenge: fromBase64Url(opts.challenge),
+            rpId: opts.rpId || location.hostname,
+          },
+        });
+        if (!assertion) throw new Error("assertion cancelled");
+        const ver = await fetch("/api/auth/login-verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: assertion.id }),
+        });
+        if (!ver.ok) throw new Error(`verify HTTP ${ver.status}`);
+        state.authenticated = true;
+        state.passkeyStatus = `Signed in with server-verified passkey (${location.hostname}).`;
+      } catch {
+        state.authenticated = false;
+        state.passkeyStatus = "Server WebAuthn challenge unavailable — offline preview mode (not signed in).";
+      }
       render();
     });
-    rootEl.querySelector("#btn-verify-18")?.addEventListener("click", () => {
-      state.verified18 = true;
+
+    rootEl.querySelector("#btn-verify-18")?.addEventListener("click", async () => {
+      try {
+        const resp = await fetch("/api/verify/status", { method: "POST" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        if (data && data.verified === true && typeof data.attestation === "string" && data.attestation.length > 0) {
+          state.verified18 = true;
+          state.verifyStatus = "Verified by server attestation.";
+        } else {
+          state.verified18 = false;
+          state.verifyStatus = "Unverified — attestation not yet completed with verification provider.";
+        }
+      } catch {
+        state.verified18 = false;
+        state.verifyStatus = "Offline preview — verification server unreachable (status remains unverified).";
+      }
       render();
     });
   }
 
   function handleService(service, body) {
     const txt = new TextDecoder().decode(body);
-    if (service === "auth/status") return state.passkeyStatus;
+    if (service === "auth/status") return state.authenticated ? "authenticated" : "unauthenticated";
     if (service === "verify/status") return state.verified18 ? "verified" : "unverified";
     if (service === "trade/list") return JSON.stringify(state.trades);
     if (service === "guild/append" && txt) {

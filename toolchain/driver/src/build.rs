@@ -498,6 +498,11 @@ fn emit_in(
                 }
             }
             if !ok {
+                for &idx in &indices {
+                    if let Some(sh) = emitted_shaders[idx].as_ref() {
+                        files.push((manifest.pipelines[idx].shader.clone(), sh.bytes.clone()));
+                    }
+                }
                 continue;
             }
             let refs: Vec<(&str, &[String])> =
@@ -531,6 +536,13 @@ fn emit_in(
                     diagnostics.push(Diagnostic::internal(format!(
                         "failed to merge WGSL module `{module_name}`: {e}"
                     )));
+                    // Fallback to individual per-pipeline files so manifest.json never references
+                    // a missing WGSL module.
+                    for &idx in &indices {
+                        if let Some(sh) = emitted_shaders[idx].as_ref() {
+                            files.push((manifest.pipelines[idx].shader.clone(), sh.bytes.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -550,11 +562,13 @@ fn emit_in(
     BuildOutput { files, diagnostics, lines: code_lines, wasm_time, shader_time }
 }
 
-/// Maps each pipeline to its multi-entry WGSL module filename (`<= 6` core/extension modules
-/// in shipped builds: `store_core`, `march_core`, `light_core`, `post_core`, `ext_subgroups`,
-/// `ext_r16`, plus `ref_core`/`judge_core` only when present). Optional-feature pipelines are
-/// strictly segregated by their exact `requires` set so `createShaderModule()` on a WebGPU 1.0
-/// core adapter never fails due to an unsupported extension in another pipeline.
+/// Maps each pipeline to a multi-entry WGSL module filename using only generic IR/manifest
+/// structure (stage kind + optional feature requirements, with zero game/engine names):
+/// - Optional-feature pipelines are strictly segregated by their exact `requires` set so
+///   `createShaderModule()` on a WebGPU 1.0 core adapter never parses unsupported extensions.
+/// - Core render pipelines share `core_render.wgsl`.
+/// - Core compute pipelines are deterministically partitioned across 3 balanced buckets
+///   (`core_compute_0.wgsl`..`core_compute_2.wgsl`) so shipped builds emit `<= 6` WGSL modules.
 fn wgsl_module_name(p: &wrela_abi::manifest::Pipeline) -> String {
     if !p.requires.is_empty() {
         let mut req = p.requires.clone();
@@ -570,53 +584,17 @@ fn wgsl_module_name(p: &wrela_abi::manifest::Pipeline) -> String {
         }
         return format!("ext_{}.wgsl", req.join("_").replace('-', "_"));
     }
-    let name = p.name.as_str();
-    if name.contains("judge") || name.contains("flicker") || name.contains("audit") {
-        return "judge_core.wgsl".to_string();
+    match p.stage {
+        wrela_abi::manifest::Stage::Render { .. } => "core_render.wgsl".to_string(),
+        wrela_abi::manifest::Stage::Compute { .. } => {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in p.name.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            format!("core_compute_{}.wgsl", h % 3)
+        }
     }
-    if name.starts_with("ref_") || name.starts_with("trace_ref") || name.starts_with("path_") {
-        return "ref_core.wgsl".to_string();
-    }
-    if name.starts_with("store_")
-        || name.starts_with("box_")
-        || name.starts_with("plane_")
-        || name.starts_with("planes_")
-        || name.starts_with("joined_")
-        || name.starts_with("kinds_")
-        || name.starts_with("instances_")
-        || name.starts_with("partnered_")
-        || name.starts_with("resolve_")
-        || name.starts_with("hiz_")
-        || name.starts_with("finish_")
-        || name.starts_with("fin_tile")
-        || name.starts_with("stuff_")
-        || name.starts_with("mass_")
-        || name.starts_with("near_")
-        || name == "sun_emptied"
-        || name == "sun_put"
-    {
-        return "store_core.wgsl".to_string();
-    }
-    if name.contains("light")
-        || name.starts_with("rc_")
-        || name.contains("reflect")
-        || name.contains("caustic")
-        || name.contains("refract")
-        || name.contains("sky")
-        || name.contains("macro_ao")
-        || name.contains("contact_ao")
-    {
-        return "light_core.wgsl".to_string();
-    }
-    if name.contains("bloom")
-        || name.contains("upscale")
-        || name.contains("post_tone")
-        || name.contains("shown")
-        || name.contains("half_depth")
-    {
-        return "post_core.wgsl".to_string();
-    }
-    "march_core.wgsl".to_string()
 }
 
 /// Where each part of the code came from, as `file:line:column`, for trap messages: the lines

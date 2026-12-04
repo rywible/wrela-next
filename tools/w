@@ -564,7 +564,7 @@ def print_build_errors(bresp):
 
 def validate_dirty_shaders(build_dir, changed, target):
     dirty = [f for f in changed if f.endswith(".wgsl")]
-    if not dirty or len(dirty) > 16:
+    if not dirty:
         return True, 0.0, ""
     t0 = time.monotonic()
     r = subprocess.run(
@@ -573,8 +573,6 @@ def validate_dirty_shaders(build_dir, changed, target):
         capture_output=True,
         text=True,
     )
-    if r.returncode == 2 and "this machine hasn't" in (r.stderr or r.stdout):
-        return True, (time.monotonic() - t0) * 1000.0, ""
     return r.returncode == 0, (time.monotonic() - t0) * 1000.0, r.stderr or r.stdout
 
 
@@ -942,41 +940,65 @@ def cmd_check(args):
     sim_data = run_sim_from_log(build_dir, log_chunk, tallies=gresp.get("tallies"))
     if sim_data and not extra_sets:
         maybe_save_head_perf_baseline(args.scene, args.view, w, h, sim_data, gresp.get("timings"))
-    t_total_ms = (time.monotonic() - t_total) * 1000.0
     total_passed = sum(r.get("passed", 0) for _, r in test_res)
     soak_alert = read_soak_alert()
 
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "total_ms": round(t_total_ms, 1),
-                    "layers_ms": round(t_layers, 1),
-                    "build_ms": round(t_build, 1),
-                    "shaders_ms": round(t_shaders, 1),
-                    "tests_ms": round(t_tests, 1),
-                    "tests_passed": total_passed,
-                    "gpu_ms": round(t_gpu, 1),
-                    "swap_ms": round(gresp.get("swap_ms", 0.0), 1),
-                    "run_ms": round(gresp.get("run_ms", 0.0), 1),
-                    "compiled_pipelines": gresp.get("compiled_pipelines", 0),
-                    "manifest_pipelines": n_pipes,
-                    "wgsl_modules": n_mods,
-                    "vram_live_mib": vram_live,
-                    "vram_peak_mib": vram_peak,
-                    "vram_budget_mib": vram_budget,
-                    "vram_by_tag": vram_by_tag,
-                    "wasm_linear_mib": wasm_mib,
-                    "hot_swapped": gresp.get("hot_swapped", False),
-                    "png_out": gresp.get("png_out"),
-                    "sim": sim_data,
-                    "soak_alert": soak_alert,
-                },
-                indent=2,
-            )
+    web_data = None
+    web_rc = 0
+    if web_tree_dirty():
+        web_args = argparse.Namespace(
+            scene=args.scene,
+            view=args.view,
+            serve=False,
+            check=True,
+            shot=False,
+            diff=False,
+            stop=False,
+            port=8080,
+            out=None,
+            ref=None,
+            url_suffix="",
+            set=list(args.set or []),
+            json=True,
         )
-        return 0
+        web_rc, web_data = _run_web_check(web_args)
+    t_total_ms = (time.monotonic() - t_total) * 1000.0
+
+    if args.json:
+        payload = {
+            "ok": web_rc == 0,
+            "total_ms": round(t_total_ms, 1),
+            "layers_ms": round(t_layers, 1),
+            "build_ms": round(t_build, 1),
+            "shaders_ms": round(t_shaders, 1),
+            "tests_ms": round(t_tests, 1),
+            "tests_passed": total_passed,
+            "gpu_ms": round(t_gpu, 1),
+            "swap_ms": round(gresp.get("swap_ms", 0.0), 1),
+            "run_ms": round(gresp.get("run_ms", 0.0), 1),
+            "compiled_pipelines": gresp.get("compiled_pipelines", 0),
+            "manifest_pipelines": n_pipes,
+            "wgsl_modules": n_mods,
+            "vram_live_mib": vram_live,
+            "vram_peak_mib": vram_peak,
+            "vram_budget_mib": vram_budget,
+            "vram_by_tag": vram_by_tag,
+            "wasm_linear_mib": wasm_mib,
+            "hot_swapped": gresp.get("hot_swapped", False),
+            "png_out": gresp.get("png_out"),
+            "sim": sim_data,
+            "soak_alert": soak_alert,
+        }
+        if web_data is not None:
+            payload["web"] = web_data
+        print(json.dumps(payload, indent=2))
+        return web_rc
+
+    if web_rc != 0:
+        if web_data is not None:
+            sys.stderr.write(json.dumps(web_data, indent=2) + "\n")
+        print("FAIL check: web check failed", file=sys.stderr)
+        return web_rc
 
     mode = "hot" if gresp.get("hot_swapped") else "cold"
     sim_str = fmt_sim_summary(sim_data)
@@ -993,27 +1015,15 @@ def cmd_check(args):
         print(f"  sim: {sim_str}")
     if gresp.get("png_out"):
         print(f"  png: {gresp['png_out']}")
+    if web_data is not None:
+        b = web_data.get("bundle") or {}
+        h = web_data.get("host") or {}
+        print(
+            f"  web: PASS ({web_data.get('totalMs', 0):.0f}ms, bundle {b.get('brMib', 0):.2f}/{b.get('budgetMib', 6):.1f}MiB br, "
+            f"frames={h.get('frameCount', 0)}, errors=0)"
+        )
     if soak_alert:
         print(f"  WARN {soak_alert}")
-    if web_tree_dirty():
-        web_args = argparse.Namespace(
-            scene=args.scene,
-            view=args.view,
-            serve=False,
-            check=True,
-            shot=False,
-            diff=False,
-            stop=False,
-            port=8080,
-            out=None,
-            ref=None,
-            url_suffix="",
-            set=extra_sets,
-            json=args.json,
-        )
-        wrc = cmd_web(web_args)
-        if wrc != 0:
-            return wrc
     return 0
 
 
@@ -2219,15 +2229,9 @@ def web_tree_dirty():
         return False
 
 
-def cmd_web(args):
-    """COOP/COEP dev server & lazy warm idle-exiting headless Chromium runner (`tools/w web`)."""
-    t0 = time.monotonic()
-    touch_activity()
+def _run_web_check(args):
+    """Internal helper returning `(rc, data)` for `cmd_check` and `cmd_web`."""
     runner = os.path.join(TOOLS, "web_runner.mjs")
-    if getattr(args, "stop", False):
-        r = subprocess.run(["node", runner, "--stop"], cwd=ROOT)
-        return r.returncode
-
     ensure_binaries()
     target = target_name()
     extra_sets = parse_set_args(getattr(args, "set", []))
@@ -2238,12 +2242,7 @@ def cmd_web(args):
     bresp = run_build("game/scenes", build_dir, target, scene, view, tally=False, extra_sets=extra_sets)
     if not bresp.get("ok"):
         print_build_errors(bresp)
-        return 1
-
-    if getattr(args, "serve", False):
-        cmd = ["node", runner, "--serve", "--build-dir", os.path.abspath(build_dir), "--port", str(args.port)]
-        return subprocess.run(cmd, cwd=ROOT).returncode
-
+        return 1, None
     mode = "--shot" if (getattr(args, "shot", False) or getattr(args, "diff", False)) else "--check"
     out_png = None
     if mode == "--shot":
@@ -2253,13 +2252,51 @@ def cmd_web(args):
         cmd += ["-o", out_png]
     if getattr(args, "url_suffix", ""):
         cmd += ["--url-suffix", args.url_suffix]
-
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    data = None
+    try:
+        data = json.loads(r.stdout) if r.stdout.strip() else None
+    except Exception:
+        data = None
     if r.returncode != 0:
-        sys.stderr.write(r.stdout + r.stderr)
-        print("FAIL web check", file=sys.stderr)
+        if data is None:
+            sys.stderr.write(r.stdout + r.stderr)
+        return r.returncode, data
+    return 0, data
+
+
+def cmd_web(args):
+    """COOP/COEP dev server & lazy warm idle-exiting headless Chromium runner (`tools/w web`)."""
+    t0 = time.monotonic()
+    touch_activity()
+    runner = os.path.join(TOOLS, "web_runner.mjs")
+    if getattr(args, "stop", False):
+        r = subprocess.run(["node", runner, "--stop"], cwd=ROOT)
         return r.returncode
-    data = json.loads(r.stdout)
+
+    if getattr(args, "serve", False):
+        ensure_binaries()
+        target = target_name()
+        extra_sets = parse_set_args(getattr(args, "set", []))
+        scene = getattr(args, "scene", 21)
+        view = getattr(args, "view", 0)
+        _, build_dir = build_key_and_dir(scene, view, target, False, extra_sets)
+        bresp = run_build("game/scenes", build_dir, target, scene, view, tally=False, extra_sets=extra_sets)
+        if not bresp.get("ok"):
+            print_build_errors(bresp)
+            return 1
+        cmd = ["node", runner, "--serve", "--build-dir", os.path.abspath(build_dir), "--port", str(args.port)]
+        return subprocess.run(cmd, cwd=ROOT).returncode
+
+    scene = getattr(args, "scene", 21)
+    view = getattr(args, "view", 0)
+    rc, data = _run_web_check(args)
+    if rc != 0 or data is None:
+        if data is not None:
+            sys.stderr.write(json.dumps(data, indent=2) + "\n")
+        print("FAIL web check", file=sys.stderr)
+        return rc or 1
+    out_png = data.get("shotPath")
     dt_ms = (time.monotonic() - t0) * 1000.0
 
     if getattr(args, "diff", False) and out_png:
