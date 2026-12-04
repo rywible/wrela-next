@@ -131,7 +131,8 @@ design accepts that and builds around what a wiki cannot hand a player:
 
 A spell is a sentence. The game compiles it into a field program: words become fields and the
 combinators that join them. The server runs it in the physics of the world. The engine sees only
-fields (AGENTS.md, three layers). The language belongs to the game, in `game/`.
+fields (AGENTS.md, three layers). The language belongs to the game, in `game/` (technical grammar,
+morphology, rally mechanics, and Tape v3 lowering are specified in `docs/spell-language.md`).
 
 A sentence has these parts:
 
@@ -201,9 +202,16 @@ way. A stream gives burst for duration. A fan gives range for width.
 ### The grimoire
 
 A caster carries one grimoire with a limited number of pages (eight, as a first value). A caster
-can know forty spells and carry eight. To choose them is a build. Complex spells are engineered
-at rest and written in the grimoire so they can be invoked quickly in a duel and modified live
-with one or two spoken words.
+can know forty spells and carry eight. To choose them is a build. Complex sentences are engineered
+at rest, pre-compiled onto a page, and used in two ways:
+
+- **Signature playbook in duels.** A page does not deal more raw damage than a short spoken cast;
+  it spends the same flux ceiling on intricate choreography, traps, or specialist counter-parries
+  that cannot be flicked live. A page can also leave one open blank slot (such as a matter or
+  arena-fuel input) filled live with a single flick, and still telegraphs fairly as a harmonic
+  chord over 1.5 to 2.0 seconds—best unleashed after earning momentum on a clean parry.
+- **Field engineering outside duels.** Long multi-stage pages are the main tool for quieting wild
+  magic, solving ruin locks, casting rituals behind a second's ward, and answering the cataclysm.
 
 ## 5. Power is horizontal
 
@@ -263,8 +271,9 @@ one.
 ### Two triggers, one wheel
 
 - **Cast control** (right trigger, or a key/mouse button) walks the caster's attack tongue tree.
-- **Answer control** (left trigger, or a key/mouse button) primes a parry to splice onto the
-  opponent's incoming sentence.
+- **Answer control** (left trigger, or a key/mouse button) snaps straight to the caster's fixed
+  eight-slot defensive answer wheel—priming a block, volley, transmutation, bank, or specialist
+  counter page without moving slots or revealing what the opponent is casting.
 - While either control is held, the right stick or mouse becomes a wheel of eight words. Flick to
   add a word; flick again for the next word; release to cast or parry.
 - The left stick or movement keys still move the caster. While a speak control is held, the
@@ -333,25 +342,38 @@ A novice who does not yet know a veteran's rare words can still read the physica
 land a basic counter. Fluency in the language sharpens the read—revealing delays, splits and
 feints—without locking new casters out of parrying.
 
-### A physical spectrum of outcomes
+### The rally and the physical spectrum of outcomes
 
-Parrying is not a binary pass or fail, and it does not use a hidden stat multiplier. Outcome
-emerges physically from two skills—**timing** (how much of the incoming field meets the counter)
-and **precision of the answer** (what the chosen words do with that energy):
+A duel between two skilled casters plays like a rally: both casters trade returns, feel out each
+other's timing, build live momentum, and leave physical fuel across the arena until one breaks the
+rhythm with a cadence feint, a court bank-shot, or a prepared signature page.
 
-- **Basic counter, exact timing** (one flick, such as raw "sand"): intercepts and grounds part of
-  the bolt in a messy splatter. The defender takes reduced shock or knockback and resets neutral.
-- **Elegant counter, exact timing** (two flicks, such as "through" → "sand"): captures the full
-  bolt cleanly into a hanging branch of glowing glass. Zero damage, physical material left in
-  play, and a **longer counter-window** that lets the defender answer with a deeper follow-up
-  spell.
+Parrying is not a binary pass or fail, and a novice never needs to parse a veteran's rare words to
+survive. **Timing is the floor; turning the parry into your next strike is the ceiling.** Outcome
+emerges physically from timing and what the chosen answer does with the incoming energy:
+
+- **Safe block, exact timing** (one flick, such as raw "ward" or "sand"): survives on timing and
+  eyeballs alone. Grounds or deflects the hit in a messy burst with minor knockback and resets to
+  neutral.
+- **Volley / redirect, exact timing** (two flicks, such as "back" → "wide" or "spin" → "fast"):
+  keeps the rally live, sending the captured energy back across the arena faster and hotter. Each
+  return escalates intensity until someone changes the court or breaks rhythm.
+- **Transmute / plant, exact timing** (two flicks, such as "through" → "sand"): captures the full
+  bolt cleanly into a hanging branch of glowing glass. Zero damage, physical fuel left in play,
+  and a **longer counter-window** to launch a follow-up strike or prepared grimoire page.
+- **Bank / absorb, exact timing** (two flicks, such as "into" → "floor" or "draw" → "heat"):
+  kills pace and stores the opponent's energy in the arena or in hand for a fast, cheap surprise
+  shot on a later beat.
 - **Mistimed counter:** too early and the sand scatters before impact; too late and the front of
   the bolt hits the ward before the tail fuses.
 - **Wrong counter** (such as "water" into "lightning"): physically conducts and makes the hit
   worse.
 
-Each spell is a physical thing with a cadence, so each spell has a counter. A strong spell creates
-a new physical answer to discover, not a fixed best play.
+In a fast 1.2 to 2.0 second duel, an answer operates directly on the incoming physical field; on
+slow world-scale magic (wild storms, ruins, and the cataclysm), the exact same modifier grammar
+literally completes the sentence hanging in the air. Each spell is a physical thing with a cadence,
+so each spell has a counter. A strong spell creates a new physical answer to discover, not a fixed
+best play.
 
 ## 8. The three parts of the game
 

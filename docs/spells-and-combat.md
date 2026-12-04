@@ -4,9 +4,11 @@ Status: design document (2026-12-01). Only the signature lightning-sand-glass pa
 (`game/world/parry.wrela`) and the compact world-edit primitives (`lib/engine/matter/edits.wrela`)
 exist today. Everything else in this document specifies what to build next.
 
-This document expands on `docs/lore.md` (language, controls, parry cadence, and duel wards) and
-connects it to `docs/plans/m4-visual-and-perf.md` (physical spell optics, radiance cache, caustics,
-and M4 frame budgets).
+This document expands on `docs/lore.md` (language, controls, parry cadence, and duel wards),
+pairs with `docs/spell-language.md` (constrained CCG grammar, morphology, rally mechanics,
+pre-compiled grimoire Subtapes, and Tape v3 lowering), and connects both to
+`docs/plans/m4-visual-and-perf.md` (physical spell optics, radiance cache, caustics, and M4 frame
+budgets).
 
 ---
 
@@ -140,17 +142,25 @@ from grammar alone**:
 | **Wind / Shockwave ($P, \mathbf{v}$)** | **Molten glass / Water** | Stretches fluid matter into spun filaments, arcs, or tearing liquid sheets along the velocity gradient. |
 | **Wind / Shockwave ($P, \mathbf{v}$)** | **Rigid glass / Ice** | Triggers acoustic resonance shatter, launching curved `Fragment` shards downrange along the pressure gradient. |
 
-### Physical parry outcomes and sculptural hang beats
+### Physical rally outcomes and sculptural hang beats
 
-Outcomes follow `docs/lore.md` section 7 directly from overlap geometry and timing:
+Outcomes follow `docs/lore.md` section 7 and `docs/spell-language.md` section 4 directly from
+overlap geometry, timing, and return mode (timing is the novice floor; setup is the master
+ceiling):
 
-- **One-flick raw counter, exact timing** (e.g., `sand`): partial interception; messy fused splatter,
-  reduced knockback, neutral reset.
-- **Two-flick spliced counter, exact timing** (e.g., `through, sand`): captures the full energy
+- **Safe block, exact timing** (1 flick, e.g., raw `ward` or `sand`): survives on timing and
+  physical sight alone; messy fused splatter, reduced knockback, neutral reset.
+- **Volley / redirect, exact timing** (2 flicks, e.g., `back, wide` or `spin, fast`): keeps the
+  rally live by returning the captured energy packet faster and hotter—escalating blackbody
+  temperature and pace with each exchange so rallies build toward a decisive break.
+- **Transmute / plant, exact timing** (2 flicks, e.g., `through, sand`): captures the full energy
   cleanly into a coherent transmuted sculpture. Zero damage, **physical matter left in play**, and a
   **sculptural hang beat** (~0.8 to 2.0 s of suspended glowing glass, hovering vapor torus, or
   ringing crystalline lattice). That hang beat gives the defender's earned counter-window an
-  unmistakable visual climax and keeps fast duels readable rather than chaotic.
+  unmistakable visual climax—and the momentum window to fire a prepared signature grimoire page or
+  harvest the new fuel immediately.
+- **Bank / absorb, exact timing** (2 flicks, e.g., `into, floor` or `draw, heat`): kills rally pace
+  and stores the energy in arena fuel or in hand for a fast follow-up beat.
 - **Mistimed counter:** too early and the medium disperses before contact; too late and the leading
   edge strikes the caster's ward before the tail transmutes.
 - **Wrong counter** (e.g., `water` into `lightning`): physical conduction makes the impact worse.
