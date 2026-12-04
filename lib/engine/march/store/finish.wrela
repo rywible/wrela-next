@@ -6,7 +6,7 @@ use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::proof::{discard_proven, prove_another_kind}
 use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
-use march::store::tape::{KIND_TAPE_VECS, eval_finish_tape}
+use march::store::tape::{KIND_TAPE_VECS, eval_finish_tape, eval_finish_tape_32, eval_finish_tape_64}
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
 use std::gpu::{
@@ -47,8 +47,7 @@ fn slot_dist_at(
     atlas.sample_level(smp, (s0 + u) * inv_dims)
 }
 
-@fragment
-pub(package) fn finish_fs(
+fn finish_fs_tier(
     pixel: FragCoord,
     tapes: [vec4u],
     kind: u32,
@@ -77,6 +76,7 @@ pub(package) fn finish_fs(
     has_strain: u32,
     same_view: u32,
     fresh: u32,
+    tier: u32,
 ) -> Targets4<vec4, vec4, vec4, vec4> {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -178,7 +178,13 @@ pub(package) fn finish_fs(
     let dp_y = pl.way_to_store((v.up - d * (dot(v.up, n_world) / nd)) * fp)
     let width = sqrt(dp_x * dp_x + dp_y * dp_y)
     let shdr = tapes[hdr + 4]
-    let s = eval_finish_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
+    let s = if tier == 32 {
+        eval_finish_tape_32(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
+    } else if tier == 64 {
+        eval_finish_tape_64(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
+    } else {
+        eval_finish_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
+    }
     let p_surf = p + d * pull_t
     let m_tilt = if s.micro > 0.01 { pack_tilt(at.xyz, micro_grad(p_surf, s.micro, fp)) } else { vec2(0.0) }
     let r_filt = if s.micro > 0.01 {
@@ -193,6 +199,111 @@ pub(package) fn finish_fs(
         third: vec4(s.ior, s.transmission, clamp(s.subsurface + st.y, 0.0, 1.0), s.coat),
         fourth: vec4(s.bump + st.x, m_tilt.x, m_tilt.y, s.film_nm),
     }
+}
+
+/// Zero-spill `tape_32` (`8 x vec4` hardware locals) deferred finish fragment shader.
+@fragment
+pub(package) fn finish_fs_32(
+    pixel: FragCoord,
+    tapes: [vec4u],
+    kind: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    world: [u32],
+    wl: WorldLayout,
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_gbuf: TextureArray<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    idx: [u32],
+    il: IndexLayout,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+    vis_slot: Texture<Rg32Uint>,
+    strain: Texture<Rgba16Float>,
+    has_strain: u32,
+    same_view: u32,
+    fresh: u32,
+) -> Targets4<vec4, vec4, vec4, vec4> {
+    finish_fs_tier(pixel, tapes, kind, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32)
+}
+
+/// Compact `tape_64` (`[f32; 64]` = `256 B`) deferred finish fragment shader.
+@fragment
+pub(package) fn finish_fs_64(
+    pixel: FragCoord,
+    tapes: [vec4u],
+    kind: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    world: [u32],
+    wl: WorldLayout,
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_gbuf: TextureArray<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    idx: [u32],
+    il: IndexLayout,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+    vis_slot: Texture<Rg32Uint>,
+    strain: Texture<Rgba16Float>,
+    has_strain: u32,
+    same_view: u32,
+    fresh: u32,
+) -> Targets4<vec4, vec4, vec4, vec4> {
+    finish_fs_tier(pixel, tapes, kind, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 64)
+}
+
+/// Full `tape_128` (`[f32; 128]` = `512 B`) deferred finish fragment shader.
+@fragment
+pub(package) fn finish_fs(
+    pixel: FragCoord,
+    tapes: [vec4u],
+    kind: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    world: [u32],
+    wl: WorldLayout,
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_gbuf: TextureArray<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    idx: [u32],
+    il: IndexLayout,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+    vis_slot: Texture<Rg32Uint>,
+    strain: Texture<Rgba16Float>,
+    has_strain: u32,
+    same_view: u32,
+    fresh: u32,
+) -> Targets4<vec4, vec4, vec4, vec4> {
+    finish_fs_tier(pixel, tapes, kind, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128)
 }
 
 /// Tile size (pixels) for `finish_tiles` and `fin_tile_vs`.

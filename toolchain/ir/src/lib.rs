@@ -43,6 +43,7 @@ mod single_exit;
 pub mod ssa;
 pub mod strict;
 pub mod tally;
+pub mod tape;
 mod types;
 pub mod uniformity;
 mod unroll;

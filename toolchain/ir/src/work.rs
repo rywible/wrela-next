@@ -622,6 +622,35 @@ impl State {
 struct Exits {
     breaks: Option<State>,
     continues: Option<State>,
+    break_vals: Option<Vec<Option<Const>>>,
+    cont_vals: Option<Vec<Option<Const>>>,
+}
+
+fn join_consts(slot: &mut Option<Vec<Option<Const>>>, vals: &[Option<Const>]) {
+    match slot {
+        Some(prev) => {
+            for (p, v) in prev.iter_mut().zip(vals.iter()) {
+                if p.as_ref() != v.as_ref() {
+                    *p = None;
+                }
+            }
+        }
+        None => *slot = Some(vals.to_vec()),
+    }
+}
+
+fn bind_ssa_results(fr: &mut Frame, dsts: &[ValueId], vals: Option<&[Option<Const>]>) {
+    for (k, &dst) in dsts.iter().enumerate() {
+        match vals.and_then(|vs| vs.get(k)).and_then(|c| c.clone()) {
+            Some(c) => {
+                fr.vals.insert(dst, c);
+            }
+            None => {
+                fr.vals.remove(&dst);
+            }
+        }
+        fr.most.remove(&dst);
+    }
 }
 
 fn join_into(slot: &mut Option<State>, st: &State) {
@@ -654,6 +683,8 @@ struct Frame<'f> {
     sites: Option<SiteLog>,
     /// The loops being followed, innermost last, and the ways out of each found so far.
     exits: Vec<Exits>,
+    /// Values yielded by the last `Stmt::Yield` executed in the current region.
+    yielded: Option<Vec<Option<Const>>>,
     /// The most work any way through the function that has already returned did: a side of an
     /// `if` that returns ends its way there, so the code after the `if` is counted only on the
     /// sides that go on, and the call's work is the most of every way.
@@ -681,6 +712,7 @@ impl<'f> Frame<'f> {
             calls: HashMap::new(),
             sites: None,
             exits: Vec::new(),
+            yielded: None,
             left: 0,
             broke: 0,
         }
@@ -832,24 +864,52 @@ impl<'a> Counter<'a> {
                     _ => {}
                 }
             }
-            Stmt::If { cond, then, else_, .. } => {
+            Stmt::If { cond, then, else_, results } => {
                 fr.work = fr.work.saturating_add(OP);
                 match fr.vals.get(cond) {
-                    Some(Const::Bool(true)) => return self.block(fr, st, then),
-                    Some(Const::Bool(false)) => return self.block(fr, st, else_),
-                    _ => return self.both(fr, st, *cond, then, else_),
+                    Some(Const::Bool(true)) => {
+                        fr.yielded = None;
+                        let fl = self.block(fr, st, then);
+                        let y = fr.yielded.take();
+                        if !results.is_empty() {
+                            bind_ssa_results(fr, results, y.as_deref());
+                        }
+                        return fl;
+                    }
+                    Some(Const::Bool(false)) => {
+                        fr.yielded = None;
+                        let fl = self.block(fr, st, else_);
+                        let y = fr.yielded.take();
+                        if !results.is_empty() {
+                            bind_ssa_results(fr, results, y.as_deref());
+                        }
+                        return fl;
+                    }
+                    _ => return self.both(fr, st, *cond, then, else_, results),
                 }
             }
-            Stmt::Loop { body, continuing, .. } => return self.lp(fr, st, body, continuing),
-            Stmt::Break(_) => {
+            Stmt::Loop { iter_args, body, continuing, results } => {
+                return self.lp(fr, st, iter_args, body, continuing, results);
+            }
+            Stmt::Break(vs) => {
+                let bvals: Vec<Option<Const>> =
+                    vs.iter().map(|v| fr.vals.get(v).cloned()).collect();
                 if let Some(x) = fr.exits.last_mut() {
                     join_into(&mut x.breaks, st);
+                    if !bvals.is_empty() {
+                        join_consts(&mut x.break_vals, &bvals);
+                    }
                 }
                 return Flow::Break;
             }
-            Stmt::Continue(_) => {
+            Stmt::Continue(vs) => {
+                let cvals: Vec<Option<Const>> =
+                    vs.iter().map(|v| fr.vals.get(v).cloned()).collect();
                 if let Some(x) = fr.exits.last_mut() {
                     join_into(&mut x.continues, st);
+                    if !cvals.is_empty() {
+                        join_consts(&mut x.cont_vals, &cvals);
+                    }
                 }
                 return Flow::Continue;
             }
@@ -861,7 +921,9 @@ impl<'a> Counter<'a> {
                 });
                 return Flow::Return;
             }
-            Stmt::Yield(_) => {}
+            Stmt::Yield(vs) => {
+                fr.yielded = Some(vs.iter().map(|v| fr.vals.get(v).cloned()).collect());
+            }
             Stmt::Trap => return Flow::Return,
         }
         Flow::Normal
@@ -877,18 +939,39 @@ impl<'a> Counter<'a> {
         cond: ValueId,
         then: &[Stmt],
         else_: &[Stmt],
+        results: &[ValueId],
     ) -> Flow {
         let start = fr.work;
         let mut a = st.clone();
         a.on_side(cond, true, &fr.nots);
+        fr.yielded = None;
         let fa = self.block(fr, &mut a, then);
+        let ya = fr.yielded.take();
         let wa = fr.work - start;
         fr.work = start;
         let mut b = st.clone();
         b.on_side(cond, false, &fr.nots);
+        fr.yielded = None;
         let fb = self.block(fr, &mut b, else_);
+        let yb = fr.yielded.take();
         let wb = fr.work - start;
         fr.work = start.saturating_add(wa.max(wb));
+        if !results.is_empty() {
+            match (fa, fb) {
+                (Flow::Normal, Flow::Normal) => {
+                    let mut joined = ya;
+                    if let Some(y2) = yb {
+                        join_consts(&mut joined, &y2);
+                    } else {
+                        joined = None;
+                    }
+                    bind_ssa_results(fr, results, joined.as_deref());
+                }
+                (Flow::Normal, _) => bind_ssa_results(fr, results, ya.as_deref()),
+                (_, Flow::Normal) => bind_ssa_results(fr, results, yb.as_deref()),
+                _ => bind_ssa_results(fr, results, None),
+            }
+        }
         match (fa, fb) {
             // One side returns: its way ends with its own work, and only the other's goes on.
             (Flow::Normal, Flow::Return) => {
@@ -939,9 +1022,36 @@ impl<'a> Counter<'a> {
         }
     }
 
-    fn lp(&mut self, fr: &mut Frame, st: &mut State, body: &[Stmt], continuing: &[Stmt]) -> Flow {
+    fn lp(
+        &mut self,
+        fr: &mut Frame,
+        st: &mut State,
+        iter_args: &[(ValueId, ValueId)],
+        body: &[Stmt],
+        continuing: &[Stmt],
+        results: &[ValueId],
+    ) -> Flow {
         let at = fr.here;
         let mut passes = 0u32;
+        // Bind initial Structured SSA `iter_args` values before pass 0.
+        for &(init, param) in iter_args {
+            match fr.vals.get(&init).cloned() {
+                Some(c) => {
+                    fr.vals.insert(param, c);
+                }
+                None => {
+                    fr.vals.remove(&param);
+                }
+            }
+            match fr.most.get(&init).copied() {
+                Some(m) => {
+                    fr.most.insert(param, m);
+                }
+                None => {
+                    fr.most.remove(&param);
+                }
+            }
+        }
         // (Counting its calls' runs, a loop goes on past an unbounded call in it: its passes
         // are still sure. Unbounded itself, each call in it counts one pass, and met again, it
         // runs one.)
@@ -988,6 +1098,9 @@ impl<'a> Counter<'a> {
                 }
                 // Not followed to its end: only what no pass followed changed is still known.
                 let exits = fr.exits.pop().expect("this loop's exits");
+                if !results.is_empty() {
+                    bind_ssa_results(fr, results, exits.break_vals.as_deref());
+                }
                 if let Some(b) = &exits.breaks {
                     st.join(b);
                 }
@@ -1000,9 +1113,14 @@ impl<'a> Counter<'a> {
             passes += 1;
             ran += 1;
             let before = st.locals.clone();
+            let before_iter: Vec<Option<Const>> =
+                iter_args.iter().map(|&(_, p)| fr.vals.get(&p).cloned()).collect();
+            fr.yielded = None;
             let flow = self.block(fr, st, body);
+            let body_yield = fr.yielded.take();
             let x = fr.exits.last_mut().expect("this loop's exits");
             let continues = x.continues.take();
+            let cont_vals = x.cont_vals.take();
             // What's known on every way on to `continuing`: through the body's end, and from
             // each `continue`.
             let on = match (flow, continues) {
@@ -1017,13 +1135,18 @@ impl<'a> Counter<'a> {
                 }
                 (_, None) => false,
             };
+            fr.yielded = None;
             let on = on && self.block(fr, st, continuing) == Flow::Normal;
+            let cont_yield = fr.yielded.take();
             if !on {
                 // No way goes on to another pass: after the loop is what each `break` knew,
                 // and its work the most of its passes' and of any way that left it by `break`.
                 fr.work = fr.work.max(fr.broke);
                 fr.broke = broke_at;
                 let exits = fr.exits.pop().expect("this loop's exits");
+                if !results.is_empty() {
+                    bind_ssa_results(fr, results, exits.break_vals.as_deref());
+                }
                 if let Some(t) = self.totals.as_mut() {
                     let total = fr.work.max(fr.left).saturating_sub(work_at);
                     let e = t.entry(body_at).or_insert(Some(0));
@@ -1042,8 +1165,45 @@ impl<'a> Counter<'a> {
                     None => Flow::Return,
                 };
             }
+            // Update Structured SSA `iter_args` simultaneously for the next pass.
+            let mut next_iter: Vec<Option<Const>> = vec![None; iter_args.len()];
+            if !iter_args.is_empty() {
+                let mut merged: Option<Vec<Option<Const>>> = None;
+                if continuing.is_empty() {
+                    if flow == Flow::Normal
+                        && let Some(by) = body_yield
+                    {
+                        join_consts(&mut merged, &by);
+                    }
+                    if let Some(cv) = cont_vals {
+                        join_consts(&mut merged, &cv);
+                    }
+                } else if let Some(cy) = cont_yield {
+                    join_consts(&mut merged, &cy);
+                }
+                if let Some(vals) = merged {
+                    for (k, &(_, param)) in iter_args.iter().enumerate() {
+                        let c = vals.get(k).cloned().flatten();
+                        next_iter[k] = c.clone();
+                        match c {
+                            Some(cv) => {
+                                fr.vals.insert(param, cv);
+                            }
+                            None => {
+                                fr.vals.remove(&param);
+                            }
+                        }
+                        fr.most.remove(&param);
+                    }
+                } else {
+                    for &(_, param) in iter_args {
+                        fr.vals.remove(&param);
+                        fr.most.remove(&param);
+                    }
+                }
+            }
             // A pass that ends where it began runs the same way forever: no exit is sure.
-            if st.locals == before {
+            if st.locals == before && next_iter == before_iter {
                 passes = MOST_PASSES + 1;
             }
         }

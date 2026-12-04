@@ -84,7 +84,7 @@ use march::store::codec::{
 }
 use march::store::finish::{
     FINISH_FRESH, FINISH_WORK_MOST, FIN_SLICES, FIN_TILE, fin_tile_vs, finish_args, finish_fs,
-    finish_tiles,
+    finish_fs_32, finish_fs_64, finish_tiles,
 }
 use march::store::grids::{
     SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, footprint, near_emptied, near_put, put_run,
@@ -97,7 +97,7 @@ use march::survey::{
 }
 use matter::extent::extent
 use matter::mass::{Inertial, MOMENT_WORDS, SLAB, check_material, grid, inertial_of, inertial_of_at, mass_added}
-use matter::matter::matter
+use matter::matter::{Matter, matter}
 use matter::substance::Substance
 use matter::thermal::LIGHT_UNIT
 use matter::world::{Things, World}
@@ -118,6 +118,26 @@ use std::hash::{Hasher, StateHash, canonical_bits}
 use std::io::{Pending, load, print}
 use std::quat::Quat
 use std::time::now
+
+fn pack_kind_fine<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>) -> (u32, u32, u32, u32) {
+    let raw = tape_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS>(|q: vec3| m.far_at(q, 0.0))
+    pack_tape(raw, DIST_REGS, mut out)
+}
+
+fn pack_kind_coarse<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>) -> (u32, u32, u32, u32) {
+    let raw = tape_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS>(|q: vec3| m.far_at(q, 0.008))
+    pack_tape(raw, DIST_REGS, mut out)
+}
+
+fn pack_kind_sub<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>) -> (u32, u32, u32, u32, u32) {
+    let raw = tape_filtered_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS, Substance>(|q: vec3, w: vec3| (0.0, m.made_of_filtered(q, w)))
+    pack_tape_info(raw, SUB_REGS, mut out)
+}
+
+fn pack_kind_mass<M: Field<Substance> + Physical>(own: M, out: mut Vec<vec4u>) -> (u32, u32, u32, u32) {
+    let raw = tape_with_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS, f32>(|q: vec3| (own.distance(q), own.density_near(q)))
+    pack_tape(raw, DIST_REGS, mut out)
+}
 
 /// The instances a store's buffers hold first: they grow, a power of two, with the world's.
 const INSTANCES_FIRST: u32 = 16
@@ -966,6 +986,7 @@ impl Store {
 
     /// Compiles and packs kind `k`'s fine/coarse distance, filtered substance, and mass `(dist,
     /// density)` bytecode tapes into `self.tapes_cpu` for universal O(1)-pipeline GPU evaluation.
+    /// Scopes each `Taped<32768, 2048>` independently so WASM shadow stack holds only one at a time.
     /// Returns `true` when kind `k`'s expanded substance tape fits in the high-occupancy per-pixel
     /// `finish_fs` budget (`<= MAX_FIN_OPS` ops and `<= FIN_REGS` registers).
     fn record_kind_tapes<M: Field<Substance> + Physical>(mut self, k: u32, own: M) -> bool {
@@ -973,14 +994,10 @@ impl Store {
             return false
         }
         let m = matter(own.translate(self.shifts[k]))
-        let fine_raw = tape_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS>(|q: vec3| m.far_at(q, 0.0))
-        let coarse_raw = tape_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS>(|q: vec3| m.far_at(q, 0.008))
-        let sub_raw = tape_filtered_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS, Substance>(|q: vec3, w: vec3| (0.0, m.made_of_filtered(q, w)))
-        let mass_raw = tape_with_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS, f32>(|q: vec3| (own.distance(q), own.density_near(q)))
-        let (f_op, f_len, f_c, f_out) = pack_tape(fine_raw, DIST_REGS, mut self.tapes_cpu)
-        let (c_op, c_len, c_c, c_out) = pack_tape(coarse_raw, DIST_REGS, mut self.tapes_cpu)
-        let (s_op, s_len, s_c, s_out, s_peak) = pack_tape_info(sub_raw, SUB_REGS, mut self.tapes_cpu)
-        let (m_op, m_len, m_c, m_out) = pack_tape(mass_raw, DIST_REGS, mut self.tapes_cpu)
+        let (f_op, f_len, f_c, f_out) = pack_kind_fine(m, mut self.tapes_cpu)
+        let (c_op, c_len, c_c, c_out) = pack_kind_coarse(m, mut self.tapes_cpu)
+        let (s_op, s_len, s_c, s_out, s_peak) = pack_kind_sub(m, mut self.tapes_cpu)
+        let (m_op, m_len, m_c, m_out) = pack_kind_mass(own, mut self.tapes_cpu)
         let has_thin = m.field.parts() > 1
         if has_thin {
             self.any_thin = true
@@ -3359,12 +3376,29 @@ impl Store {
                 for k in 0..kinds_n {
                     if (patterned & (1 << k)) != 0 {
                         let vs = fin_tile_vs.bind(tiles: self.fin_tiles.items(), counts: self.fin_counts.items(), kind: k, cap: self.fin_tile_cap, slice: s, sliced: 1, inv_size: inv_size)
-                        draw(
-                            pass,
-                            vs,
-                            finish_fs.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
-                            indirect: self.fin_args.at(KINDS + k * FIN_SLICES + s),
-                        )
+                        let s_peak = self.tapes_cpu[k * KIND_TAPE_VECS + 4].w >> 16
+                        if s_peak > 0 && s_peak <= 32 {
+                            draw(
+                                pass,
+                                vs,
+                                finish_fs_32.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
+                                indirect: self.fin_args.at(KINDS + k * FIN_SLICES + s),
+                            )
+                        } else if s_peak > 0 && s_peak <= 64 {
+                            draw(
+                                pass,
+                                vs,
+                                finish_fs_64.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
+                                indirect: self.fin_args.at(KINDS + k * FIN_SLICES + s),
+                            )
+                        } else {
+                            draw(
+                                pass,
+                                vs,
+                                finish_fs.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
+                                indirect: self.fin_args.at(KINDS + k * FIN_SLICES + s),
+                            )
+                        }
                     }
                 }
                 pass.end()
@@ -3374,12 +3408,29 @@ impl Store {
             for k in 0..kinds_n {
                 if (patterned & (1 << k)) != 0 {
                     let vs = fin_tile_vs.bind(tiles: self.fin_tiles.items(), counts: self.fin_counts.items(), kind: k, cap: self.fin_tile_cap, slice: 0, sliced: 0, inv_size: inv_size)
-                    draw(
-                        pass,
-                        vs,
-                        finish_fs.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
-                        indirect: self.fin_args.at(k),
-                    )
+                    let s_peak = self.tapes_cpu[k * KIND_TAPE_VECS + 4].w >> 16
+                    if s_peak > 0 && s_peak <= 32 {
+                        draw(
+                            pass,
+                            vs,
+                            finish_fs_32.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
+                            indirect: self.fin_args.at(k),
+                        )
+                    } else if s_peak > 0 && s_peak <= 64 {
+                        draw(
+                            pass,
+                            vs,
+                            finish_fs_64.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
+                            indirect: self.fin_args.at(k),
+                        )
+                    } else {
+                        draw(
+                            pass,
+                            vs,
+                            finish_fs.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
+                            indirect: self.fin_args.at(k),
+                        )
+                    }
                 }
             }
             pass.end()
