@@ -14,7 +14,7 @@ use engine::matter::verify::verify_field_soundness
 use engine::matter::world::{LinkedJoined, joined_linked}
 use kit::materials::FLESH
 use kit::motion::biomech::{BodyMass, SegMass, body_mass, massless}
-use kit::motion::body::{Body, Pose, Segment, body}
+use kit::motion::body::{Body, Pose, Segment, body, joint_bridge_delta}
 use kit::motion::gait::BipedSpec
 use kit::motion::joint::{Frame, Joint, Kind, NONE, turn_of_vector, vector_of_turn}
 use kit::shapes::made::{Dressed, dressed}
@@ -1874,23 +1874,19 @@ pub fn human_base_parts() -> [Sculpt<PART_CAP>; PARTS] {
     ]
 }
 
-/// Dual-bone hip-pivoted bridge frame for a flexing gluteus maximus (`GLUTE_L` / `GLUTE_R`):
-/// blends `weight` of the thigh's relative rotation around the hip socket plus subtle anatomical
-/// stretch on forward flexion and contraction lift on backward extension.
+/// Dual-bone hip-pivoted bridge frame for a flexing gluteus maximus (`GLUTE_L` / `GLUTE_R`),
+/// built on `kit::motion::body::joint_bridge_delta` with anatomical stretch on forward flexion
+/// and contraction lift on backward extension.
 fn glute_bridge_delta(
     pelvis_delta: Frame,
     thigh_delta: Frame,
     hip_rest: vec3,
     hip_flex: f32,
 ) -> Frame {
-    let q_rel = pelvis_delta.q.inverse().mul(thigh_delta.q)
     // Smaller rotation share on forward flexion (30%) so posterior glute tissue stretches forward
     // and upward along the flexing femur instead of swinging below the hip in deep squats; higher
     // share (46%) on backward extension so the glute contracts and lifts cleanly on push-off!
     let rot_w = if hip_flex >= 0.0 { 0.30 } else { 0.46 }
-    let q_half = turn_of_vector(vector_of_turn(q_rel) * rot_w)
-    let q_g = pelvis_delta.q.mul(q_half)
-    let hip_w = pelvis_delta.apply(hip_rest)
     let flex_n = clamp(hip_flex / 1.5, 0.0, 1.30)
     let ext_pos = max(-hip_flex, 0.0)
     let shift_local = vec3(
@@ -1898,8 +1894,7 @@ fn glute_bridge_delta(
         0.024 * flex_n + 0.008 * ext_pos,
         0.028 * flex_n - 0.004 * ext_pos,
     )
-    let t_g = hip_w - q_g.rotate(hip_rest) + pelvis_delta.q.rotate(shift_local)
-    Frame { q: q_g, t: t_g }
+    joint_bridge_delta(pelvis_delta, thigh_delta, hip_rest, rot_w, shift_local: shift_local)
 }
 
 /// Rigid delta placement moving rest-space part `i` onto bone `PART_BONE[i]` in `pose` (with

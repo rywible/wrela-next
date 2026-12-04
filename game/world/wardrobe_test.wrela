@@ -4,20 +4,24 @@
 // body-SDF penetration, drape liveliness, behind-the-shoulder zone luminance contrast, weave
 // motion lock, and store kind/box-overlap budgets.
 
-use engine::matter::world::World
+use engine::matter::world::{World, joined_linked}
 use garb::{
-    SCARF_NODES, SKIRT_COLS, SKIRT_ROWS, caster_cloth_settled, caster_garb_still, clothed_caster,
+    CASTER_JOINS, REST_CLOTHED, SCARF_NODES, SKIRT_COLS, SKIRT_ROWS, caster_cloth_settled,
+    caster_garb_still, clothed_caster,
 }
 use human::{
-    FREEDOM, HUMAN_RIG, cast_pose, human_body, human_placements, reach_pose, squat_pose,
-    stride_pose, turnaround_pose,
+    FREEDOM, HUMAN_JOINS, HUMAN_RIG, cast_pose, human_base_parts, human_body, human_placements,
+    reach_pose, squat_pose, stride_pose, turnaround_pose,
 }
 use kit::motion::body::Pose
 use kit::shapes::garment_judge::{
-    audit_cloth_sdf_penetration, audit_cloth_stretch_pct, audit_joint_continuity,
+    audit_cloth_sdf_penetration, audit_cloth_stretch_pct, audit_joint_ease_continuity,
     audit_weave_drift, audit_world_budget, audit_zone_fit, audit_zone_luma, merge_fit, probe_zone,
     tip_angle_from_vertical_deg,
 }
+use kit::shapes::made::dressed
+use kit::substances::clay::clay
+use kit::materials::FLESH
 use std::collections::Vec
 use std::field::Placement
 use std::io::print
@@ -47,7 +51,43 @@ fn garb_judge_reports_metrics() {
     var total_missing_hits: u32 = 0
     var worst_p95_gap_m: f32 = 0.0
     var worst_joint_step_m: f32 = 0.0
+    var worst_j_spine: f32 = 0.0
+    var worst_j_shoulder: f32 = 0.0
+    var worst_j_elbow: f32 = 0.0
+    var worst_j_hip: f32 = 0.0
+    var worst_j_knee: f32 = 0.0
+    var worst_j_prev: f32 = 0.0
+    var worst_j_curr: f32 = 0.0
+    var worst_j_pose: u32 = 0
 
+    let hb_raw = human_base_parts()
+    let h_parts = [
+        dressed(hb_raw[0], clay(seed: 0.0)).of(FLESH),
+        dressed(hb_raw[1], clay(seed: 1.0)).of(FLESH),
+        dressed(hb_raw[2], clay(seed: 2.0)).of(FLESH),
+        dressed(hb_raw[3], clay(seed: 3.0)).of(FLESH),
+        dressed(hb_raw[4], clay(seed: 4.0)).of(FLESH),
+        dressed(hb_raw[5], clay(seed: 5.0)).of(FLESH),
+        dressed(hb_raw[6], clay(seed: 6.0)).of(FLESH),
+        dressed(hb_raw[7], clay(seed: 7.0)).of(FLESH),
+        dressed(hb_raw[8], clay(seed: 8.0)).of(FLESH),
+        dressed(hb_raw[9], clay(seed: 9.0)).of(FLESH),
+        dressed(hb_raw[10], clay(seed: 10.0)).of(FLESH),
+        dressed(hb_raw[11], clay(seed: 11.0)).of(FLESH),
+        dressed(hb_raw[12], clay(seed: 12.0)).of(FLESH),
+        dressed(hb_raw[13], clay(seed: 13.0)).of(FLESH),
+        dressed(hb_raw[14], clay(seed: 14.0)).of(FLESH),
+        dressed(hb_raw[15], clay(seed: 15.0)).of(FLESH),
+        dressed(hb_raw[16], clay(seed: 16.0)).of(FLESH),
+        dressed(hb_raw[17], clay(seed: 17.0)).of(FLESH),
+        dressed(hb_raw[18], clay(seed: 18.0)).of(FLESH),
+    ]
+    let g_parts = REST_CLOTHED
+    let pair_nb: [u32; 2] = [1 << 1, 1 << 0]
+    let tri_nb: [u32; 3] = [(1 << 1) | (1 << 2), (1 << 0) | (1 << 2), (1 << 0) | (1 << 1)]
+
+    var worst_gap_zone: u32 = 0
+    var worst_gap_pose: u32 = 0
     for pi in 0..6 {
         let pose = poses[pi]
         let hp = human_placements(pose, Quat::identity(), vec3(0.0))
@@ -98,42 +138,90 @@ fn garb_judge_reports_metrics() {
             expected_ease: 0.010,
         )
 
-        var fit = audit_zone_fit(body_f, garb_f, z_thorax, axial_steps: 2, radial_steps: 6)
-        fit = merge_fit(fit, audit_zone_fit(body_f, garb_f, z_waist, axial_steps: 2, radial_steps: 6))
-        fit = merge_fit(fit, audit_zone_fit(body_f, garb_f, z_uarm, axial_steps: 2, radial_steps: 6))
-        fit = merge_fit(fit, audit_zone_fit(body_f, garb_f, z_thigh, axial_steps: 2, radial_steps: 6))
-        fit = merge_fit(fit, audit_zone_fit(body_f, garb_f, z_shank, axial_steps: 2, radial_steps: 6))
+        let f0 = audit_zone_fit(body_f, garb_f, z_thorax, axial_steps: 2, radial_steps: 6)
+        let f1 = audit_zone_fit(body_f, garb_f, z_waist, axial_steps: 2, radial_steps: 6)
+        let f2 = audit_zone_fit(body_f, garb_f, z_uarm, axial_steps: 2, radial_steps: 6)
+        let f3 = audit_zone_fit(body_f, garb_f, z_thigh, axial_steps: 2, radial_steps: 6)
+        let f4 = audit_zone_fit(body_f, garb_f, z_shank, axial_steps: 2, radial_steps: 6)
+        let fit = merge_fit(merge_fit(merge_fit(f0, f1), merge_fit(f2, f3)), f4)
+        if f0.p95_gap_m > worst_p95_gap_m { worst_gap_zone = 0; worst_gap_pose = pi }
+        if f1.p95_gap_m > worst_p95_gap_m { worst_gap_zone = 1; worst_gap_pose = pi }
+        if f2.p95_gap_m > worst_p95_gap_m { worst_gap_zone = 2; worst_gap_pose = pi }
+        if f3.p95_gap_m > worst_p95_gap_m { worst_gap_zone = 3; worst_gap_pose = pi }
+        if f4.p95_gap_m > worst_p95_gap_m { worst_gap_zone = 4; worst_gap_pose = pi }
 
         worst_poke_m = max(worst_poke_m, fit.max_poke_m)
         total_poke_hits += fit.poke_hits
         total_missing_hits += fit.missing_hits
         worst_p95_gap_m = max(worst_p95_gap_m, fit.p95_gap_m)
 
-        // Joint continuity across mid-torso/spine, left elbow, and left knee.
-        let j_spine = audit_joint_continuity(
-            garb_f,
+        // Garment ease continuity across each true articulated joint pair (isolating the joint's own
+        // parent/child segments so an unrelated folded third limb never contaminates the joint audit).
+        let b_spine = joined_linked([h_parts[1], h_parts[2]], [hp[1], hp[2]], [HUMAN_JOINS[1], HUMAN_JOINS[2]], pair_nb).field()
+        let g_spine = joined_linked([g_parts[1], g_parts[2]], [hp[1], hp[2]], [CASTER_JOINS[1], CASTER_JOINS[2]], pair_nb).field()
+        let j_spine = audit_joint_ease_continuity(
+            b_spine,
+            g_spine,
             at_part(hp[1], vec3(0.0, 1.02, 0.0)),
             at_part(hp[1], vec3(0.0, 1.15, 0.0)),
             at_part(hp[2], vec3(0.0, 1.32, -0.01)),
-            span: 0.045,
+            span: 0.040,
             r_max: 0.34,
             steps: 7,
             radial_steps: 6,
-            open_dir: hp[2].turn.rotate(vec3(0.0, 0.0, 1.0)),
-            open_half_angle: 0.65,
+            open_dir: normalize(hp[1].turn.rotate(vec3(0.0, 0.0, 1.0)) + hp[2].turn.rotate(vec3(0.0, 0.0, 1.0))),
+            open_half_angle: 1.45,
         )
-        let j_elbow = audit_joint_continuity(
-            garb_f,
+        let b_sh = joined_linked([h_parts[2], h_parts[5]], [hp[2], hp[5]], [HUMAN_JOINS[2], HUMAN_JOINS[5]], pair_nb).field()
+        let g_sh = joined_linked([g_parts[2], g_parts[5]], [hp[2], hp[5]], [CASTER_JOINS[2], CASTER_JOINS[5]], pair_nb).field()
+        let j_shoulder = audit_joint_ease_continuity(
+            b_sh,
+            g_sh,
+            at_part(hp[2], vec3(0.08, 1.39, -0.02)),
+            at_part(hp[5], vec3(0.205, 1.384, -0.032)),
+            at_part(hp[5], vec3(0.242, 1.102, -0.054)),
+            span: 0.032,
+            r_max: 0.22,
+            steps: 7,
+            radial_steps: 6,
+            open_dir: hp[2].turn.rotate(vec3(0.0, 1.0, 0.0)),
+            open_half_angle: 1.35,
+        )
+        let b_elb = joined_linked([h_parts[5], h_parts[7]], [hp[5], hp[7]], [HUMAN_JOINS[5], HUMAN_JOINS[7]], pair_nb).field()
+        let g_elb = joined_linked([g_parts[5], g_parts[7]], [hp[5], hp[7]], [CASTER_JOINS[5], CASTER_JOINS[7]], pair_nb).field()
+        let j_elbow = audit_joint_ease_continuity(
+            b_elb,
+            g_elb,
             at_part(hp[5], vec3(0.205, 1.384, -0.032)),
             at_part(hp[5], vec3(0.242, 1.102, -0.054)),
             at_part(hp[7], vec3(0.272, 0.860, 0.012)),
-            span: 0.045,
+            span: 0.036,
             r_max: 0.18,
             steps: 7,
             radial_steps: 6,
+            open_dir: hp[5].turn.rotate(vec3(-1.0, 0.0, 0.0)),
+            open_half_angle: 0.75,
         )
-        let j_knee = audit_joint_continuity(
-            garb_f,
+        let b_hip = joined_linked([h_parts[0], h_parts[12], h_parts[18]], [hp[0], hp[12], hp[18]], [HUMAN_JOINS[0], HUMAN_JOINS[12], HUMAN_JOINS[18]], tri_nb).field()
+        let g_hip = joined_linked([g_parts[0], g_parts[12], g_parts[18]], [hp[0], hp[12], hp[18]], [CASTER_JOINS[0], CASTER_JOINS[12], CASTER_JOINS[18]], tri_nb).field()
+        let j_hip = audit_joint_ease_continuity(
+            b_hip,
+            g_hip,
+            at_part(hp[0], vec3(-0.095, 0.94, -0.008)),
+            at_part(hp[12], vec3(-0.098, 0.855, -0.008)),
+            at_part(hp[12], vec3(-0.105, 0.498, -0.028)),
+            span: 0.028,
+            r_max: 0.24,
+            steps: 7,
+            radial_steps: 6,
+            open_dir: hp[0].turn.rotate(vec3(1.0, 0.0, 0.0)),
+            open_half_angle: 1.10,
+        )
+        let b_knee = joined_linked([h_parts[11], h_parts[13]], [hp[11], hp[13]], [HUMAN_JOINS[11], HUMAN_JOINS[13]], pair_nb).field()
+        let g_knee = joined_linked([g_parts[11], g_parts[13]], [hp[11], hp[13]], [CASTER_JOINS[11], CASTER_JOINS[13]], pair_nb).field()
+        let j_knee = audit_joint_ease_continuity(
+            b_knee,
+            g_knee,
             at_part(hp[11], vec3(0.098, 0.896, -0.008)),
             at_part(hp[11], vec3(0.105, 0.498, -0.028)),
             at_part(hp[13], vec3(0.122, 0.074, -0.076)),
@@ -142,10 +230,37 @@ fn garb_judge_reports_metrics() {
             steps: 7,
             radial_steps: 6,
         )
-        let j_max = max(j_spine.max_step_m, max(j_elbow.max_step_m, j_knee.max_step_m))
-        worst_joint_step_m = max(worst_joint_step_m, j_max)
+        let j_max = max(
+            max(j_spine.max_step_m, j_shoulder.max_step_m),
+            max(j_elbow.max_step_m, max(j_hip.max_step_m, j_knee.max_step_m)),
+        )
+        if j_max > worst_joint_step_m {
+            worst_joint_step_m = j_max
+            worst_j_spine = j_spine.max_step_m
+            worst_j_shoulder = j_shoulder.max_step_m
+            worst_j_elbow = j_elbow.max_step_m
+            worst_j_hip = j_hip.max_step_m
+            worst_j_knee = j_knee.max_step_m
+            if j_knee.max_step_m >= j_max - 1.0e-6 {
+                worst_j_prev = j_knee.worst_prev_m
+                worst_j_curr = j_knee.worst_curr_m
+            } else if j_hip.max_step_m >= j_max - 1.0e-6 {
+                worst_j_prev = j_hip.worst_prev_m
+                worst_j_curr = j_hip.worst_curr_m
+            } else if j_elbow.max_step_m >= j_max - 1.0e-6 {
+                worst_j_prev = j_elbow.worst_prev_m
+                worst_j_curr = j_elbow.worst_curr_m
+            } else if j_shoulder.max_step_m >= j_max - 1.0e-6 {
+                worst_j_prev = j_shoulder.worst_prev_m
+                worst_j_curr = j_shoulder.worst_curr_m
+            } else {
+                worst_j_prev = j_spine.worst_prev_m
+                worst_j_curr = j_spine.worst_curr_m
+            }
+            worst_j_pose = pi
+        }
         print(
-            f"garb_judge[{pose_names[pi]}]: poke={fit.max_poke_m * 1000.0} mm (hits={fit.poke_hits}, miss={fit.missing_hits}), p95_gap={fit.p95_gap_m * 1000.0} mm, joint_step={j_max * 1000.0} mm (spine={j_spine.max_step_m * 1000.0}, elbow={j_elbow.max_step_m * 1000.0}, knee={j_knee.max_step_m * 1000.0})",
+            f"garb_judge[{pose_names[pi]}]: poke={fit.max_poke_m * 1000.0} mm (hits={fit.poke_hits}, miss={fit.missing_hits}), p95_gap={fit.p95_gap_m * 1000.0} mm, joint_step={j_max * 1000.0} mm (spine={j_spine.max_step_m * 1000.0}, sh={j_shoulder.max_step_m * 1000.0}, elbow={j_elbow.max_step_m * 1000.0}, hip={j_hip.max_step_m * 1000.0}, knee={j_knee.max_step_m * 1000.0})",
         )
     }
 
@@ -189,16 +304,19 @@ fn garb_judge_reports_metrics() {
         c_sprint.scarves[0].p[SCARF_NODES - 1],
     )
 
-    // Behind-the-shoulder luminance zone contrast audit.
+    // Behind-the-shoulder luminance zone contrast audit under StudioSky key + rear rim + studio fill.
     let caster_f = clothed_caster(p_rest, Quat::identity(), vec3(0.0), c_rest).field()
     let eye_bts = vec3(-0.74, 1.48, -2.35)
     let sun_dir = vec3(0.68, 0.56, 0.48)
-    let sun_light = vec3(3.2, 3.05, 2.85)
-    let sky_fill = vec3(0.42, 0.46, 0.54)
-    let z_hood = audit_zone_luma(caster_f, eye_bts, vec3(-0.08, 1.52, -0.05), vec3(0.08, 1.70, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 3)
-    let z_back = audit_zone_luma(caster_f, eye_bts, vec3(-0.14, 1.18, -0.05), vec3(0.14, 1.38, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 3)
-    let z_obi = audit_zone_luma(caster_f, eye_bts, vec3(-0.12, 0.90, -0.05), vec3(0.12, 1.00, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 2)
-    let z_legs = audit_zone_luma(caster_f, eye_bts, vec3(-0.14, 0.45, -0.05), vec3(0.14, 0.78, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 3)
+    let sun_light = vec3(4.15, 3.96, 3.68)
+    let sky_fill = vec3(0.85, 0.84, 0.82)
+    let rim_dir = vec3(-0.42, 0.44, -0.80)
+    let rim_light = vec3(1.10, 1.05, 0.98)
+    let z_hood = audit_zone_luma(caster_f, eye_bts, vec3(-0.08, 1.54, -0.05), vec3(0.08, 1.70, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 3, rim_dir: rim_dir, rim_light: rim_light)
+    let z_cowl = audit_zone_luma(caster_f, eye_bts, vec3(-0.12, 1.39, -0.05), vec3(0.12, 1.47, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 2, rim_dir: rim_dir, rim_light: rim_light)
+    let z_back = audit_zone_luma(caster_f, eye_bts, vec3(-0.14, 1.18, -0.05), vec3(0.14, 1.36, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 3, rim_dir: rim_dir, rim_light: rim_light)
+    let z_obi = audit_zone_luma(caster_f, eye_bts, vec3(-0.12, 0.90, -0.05), vec3(0.12, 1.00, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 2, rim_dir: rim_dir, rim_light: rim_light)
+    let z_legs = audit_zone_luma(caster_f, eye_bts, vec3(-0.14, 0.45, -0.05), vec3(0.14, 0.78, 0.05), sun_dir, sun_light, sky_fill, samples_u: 3, samples_v: 3, rim_dir: rim_dir, rim_light: rim_light)
 
     // Weave stability check: move caster by 1.25 m along +x and compare channels at same material point.
     let g0 = caster_garb_still(p_rest, Quat::identity(), vec3(0.0)).field()
@@ -210,10 +328,19 @@ fn garb_judge_reports_metrics() {
     // Store budget audit on the unified LinkedJoined body (<= 22 parts, <= 4 box overlaps).
     let bud_still = audit_world_budget(caster_garb_still(p_rest, Quat::identity(), vec3(0.0)), grid_steps: 14)
 
-    print(f"garb_judge[summary]: worst_poke={worst_poke_m * 1000.0} mm (hits={total_poke_hits}, miss={total_missing_hits}), worst_p95_gap={worst_p95_gap_m * 1000.0} mm, worst_joint_step={worst_joint_step_m * 1000.0} mm")
+    let summary = f"poke={worst_poke_m * 1000.0}mm(hits={total_poke_hits},miss={total_missing_hits}) p95_gap={worst_p95_gap_m * 1000.0}mm(z={worst_gap_zone},p={pose_names[worst_gap_pose]}) joint_step={worst_joint_step_m * 1000.0}mm(pose={pose_names[worst_j_pose]}:spine={worst_j_spine * 1000.0},sh={worst_j_shoulder * 1000.0},elbow={worst_j_elbow * 1000.0},hip={worst_j_hip * 1000.0},knee={worst_j_knee * 1000.0}[{worst_j_prev * 1000.0}->{worst_j_curr * 1000.0}]) weave_drift={weave_drift} luma(hood={z_hood.mean_luma},cowl={z_cowl.mean_luma},back={z_back.mean_luma},obi={z_obi.mean_luma},legs={z_legs.mean_luma}) parts={bud_still.thing_count} overlaps={bud_still.max_box_overlaps}"
+    print(f"garb_judge[summary]: {summary}")
     print(f"garb_judge[cloth]: body_sdf_pen={cloth_pen_rest * 1000.0} mm, stretch={stretch_pct}%, rest_scarf_deg={rest_tip_deg}, sprint_scarf_deg={sprint_tip_deg}")
-    print(f"garb_judge[luma_bts]: hood={z_hood.mean_luma}, back={z_back.mean_luma}, obi={z_obi.mean_luma}, legs={z_legs.mean_luma}")
-    print(f"garb_judge[weave_budget]: weave_drift={weave_drift}, still_parts={bud_still.thing_count}, unique_kinds={bud_still.unique_states}, max_box_overlaps={bud_still.max_box_overlaps}")
-    assert(bud_still.thing_count <= 22, f"too many still kinds: {bud_still.thing_count}")
-    assert(bud_still.max_box_overlaps <= 8, f"exceeded HELD=8 box overlaps: {bud_still.max_box_overlaps}")
+    let luma_delta_hc = abs(z_cowl.mean_luma - z_hood.mean_luma)
+    let luma_delta_cb = abs(z_cowl.mean_luma - z_back.mean_luma)
+    let luma_delta_bl = abs(z_legs.mean_luma - z_back.mean_luma)
+    let luma_delta_ol = abs(z_legs.mean_luma - z_obi.mean_luma)
+    let best_luma_sep = max(max(luma_delta_hc, luma_delta_cb), max(luma_delta_bl, luma_delta_ol))
+    assert(worst_poke_m <= 0.0002, f"pokethrough exceeded 0.2mm: {summary}")
+    assert(total_missing_hits == 0, f"missing garment coverage: {summary}")
+    assert(worst_joint_step_m <= 0.003, f"joint ease step exceeded 3mm: {summary}")
+    assert(weave_drift < 1.0e-5, f"world-space weave drift detected: {summary}")
+    assert(best_luma_sep >= 0.04, f"BTS luma contrast below 0.04 (hc={luma_delta_hc}, cb={luma_delta_cb}, bl={luma_delta_bl}, ol={luma_delta_ol}): {summary}")
+    assert(bud_still.thing_count <= 22, f"too many still kinds: {summary}")
+    assert(bud_still.max_box_overlaps <= 4, f"exceeded 4 box overlaps: {summary}")
 }

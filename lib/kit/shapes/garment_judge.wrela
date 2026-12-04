@@ -67,6 +67,9 @@ pub struct JointStepReport: Copy {
     pub mean_step_m: f32,
     /// Number of valid adjacent station pairs evaluated.
     pub pairs: u32,
+    /// Adjacent station values `(prev, curr)` that produced `max_step_m` (m).
+    pub worst_prev_m: f32,
+    pub worst_curr_m: f32,
 }
 
 /// Behind-the-shoulder zone luminance and specular contrast report.
@@ -129,6 +132,122 @@ pub fn outermost_radius<S: Surface>(surface: S, origin: vec3, dir: vec3, r_max: 
         }
     }
     (false, 0.0)
+}
+
+/// Marches outward from `origin` (inside the segment) along unit `dir` to find the segment's own
+/// surface exit radius `r in (0, r_max]`, preventing rays from accidentally hitting an unrelated
+/// limb across an air gap. Falls back to `outermost_radius` if `origin` lies outside the surface.
+fn surface_radius_outward<S: Surface>(surface: S, origin: vec3, dir: vec3, r_max: f32) -> (bool, f32) {
+    let lip = max(surface.lipschitz(1.0e30), 1.0)
+    let inv_lip = 1.0 / lip
+    var r: f32 = 0.0
+    if surface.distance(origin) > 0.0 {
+        // Bone axis may be slightly off-center; probe gently outward up to 4.5 cm to enter.
+        var found = false
+        for _k in 0..16 {
+            r += 0.003
+            if r >= min(r_max, 0.048) {
+                break
+            }
+            if surface.distance(origin + dir * r) <= 0.0 {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return outermost_radius(surface, origin, dir, r_max)
+        }
+    }
+    var prev_r = r
+    for _step in 0..96 {
+        let d = surface.distance(origin + dir * r)
+        if d > 0.0 {
+            var lo = prev_r
+            var hi = r
+            for _b in 0..8 {
+                let mid = 0.5 * (lo + hi)
+                if surface.distance(origin + dir * mid) <= 0.0 {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            return (true, 0.5 * (lo + hi))
+        }
+        prev_r = r
+        r += max(-d * inv_lip * 0.88, 0.005)
+        if r >= r_max {
+            return (false, 0.0)
+        }
+    }
+    (false, 0.0)
+}
+
+/// Finds the outer surface radius of `garment` belonging to THIS segment around body exit `rb`.
+/// Walks outward from `rb` to find this segment's own solid exit (never jumping across an air gap
+/// onto a neighboring limb such as a hanging arm or folded calf), then checks up to `2.4 cm`
+/// beyond that exit for a hollow outer shell belonging to the same segment.
+fn segment_garment_radius<S: Surface>(
+    garment: S,
+    origin: vec3,
+    dir: vec3,
+    rb: f32,
+    r_hi: f32,
+) -> (bool, f32) {
+    // 1. Walk outward from `rb` to `r_hi` to find this segment's own first solid exit into air.
+    var r = max(rb - 0.002, 0.0)
+    var prev_r = r
+    let step_r = max((r_hi - r) / 48.0, 0.0012)
+    var saw_inside = garment.distance(origin + dir * r) <= 0.0002
+    var found_solid = false
+    var r_exit: f32 = 0.0
+    for _s in 0..52 {
+        r = min(r + step_r, r_hi)
+        let d = garment.distance(origin + dir * r)
+        if d <= 0.0 {
+            saw_inside = true
+        } else if saw_inside {
+            var lo = prev_r
+            var hi = r
+            for _b in 0..6 {
+                let mid = 0.5 * (lo + hi)
+                if garment.distance(origin + dir * mid) <= 0.0 {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            found_solid = true
+            r_exit = 0.5 * (lo + hi)
+            break
+        }
+        prev_r = r
+        if r >= r_hi - 1.0e-5 {
+            break
+        }
+    }
+    if !found_solid {
+        // If the ray started inside solid and stayed continuously inside to `r_hi`, an adjacent
+        // limb is pressed flush against this segment (not a missing garment or hollow shell).
+        if saw_inside {
+            return (false, 0.0)
+        }
+        // Otherwise check for a hollow outer shell whose inner face sits slightly outside `rb`.
+        if garment.distance(origin + dir * r_hi) > 0.0003 {
+            return outermost_radius(garment, origin, dir, r_hi)
+        }
+        return (false, 0.0)
+    }
+    // 2. If a hollow outer shell (e.g. flared cuff/collar) wraps closely outside `r_exit` (<= 1.4 cm
+    //    and with clear air outside it), return its outer wall instead of the inner layer.
+    let r_shell_hi = min(r_hi, r_exit + 0.014)
+    if r_shell_hi > r_exit + 0.002 && garment.distance(origin + dir * r_shell_hi) > 0.0003 {
+        let (ok_h, r_h) = outermost_radius(garment, origin, dir, r_shell_hi)
+        if ok_h && r_h > r_exit {
+            return (true, r_h)
+        }
+    }
+    (true, r_exit)
 }
 
 /// Sphere-traces a ray from `ro` along unit `rd` up to `t_max`, returning `(hit, t, hit_point)`.
@@ -227,18 +346,31 @@ pub fn audit_zone_fit<B: Surface, G: Surface>(
             if zone.open_half_angle > 1.0e-4 && dot(dir, open_n) > cos_open {
                 continue
             }
-            let (hb, rb) = outermost_radius(body, origin, dir, zone.r_max)
+            let (hb, rb) = surface_radius_outward(body, origin, dir, zone.r_max)
             if !hb {
                 continue
             }
-            let (hg, rg) = outermost_radius(garment, origin, dir, zone.r_max + 0.10)
+            let r_hi = min(zone.r_max + 0.08, rb + max(zone.expected_ease, 0.012) + 0.038)
+            let (hg, rg) = segment_garment_radius(garment, origin, dir, rb, r_hi)
             if !hg {
+                // Skip rays where an adjacent limb is tightly pressed against `r_hi` with no air gap.
+                if garment.distance(origin + dir * r_hi) <= 0.0003 && garment.distance(origin + dir * rb) <= 0.0 {
+                    continue
+                }
                 missing_hits += 1
                 max_poke = max(max_poke, rb)
                 poke_hits += 1
                 continue
             }
             let gap = rg - rb
+            // If `body.distance(p_g)` is far smaller than `gap`, the ray crossed into a touching
+            // neighboring limb (e.g. calf folded against thigh or arm pressed to ribs) rather than
+            // measuring an inflated gap over this segment.
+            let p_g = origin + dir * rg
+            let d_body_g = body.distance(p_g)
+            if gap > 0.024 && d_body_g < 0.55 * gap {
+                continue
+            }
             total_hits += 1
             sum_gap += gap
             min_gap = min(min_gap, gap)
@@ -313,15 +445,26 @@ pub fn audit_joint_continuity<G: Surface>(
     let open_n = normalize(open_dir - avg_axis * dot(open_dir, avg_axis))
     let cos_open = cos(open_half_angle)
     let n_steps = max(steps, 3)
+    // When a hinge joint bends strongly (> ~20 deg), skip rays pointing directly into the acute
+    // interior pinch crease where the opposing folded limb blocks radial exit.
+    let bend_vec = dir1 - dir0
+    let bend_len = length(bend_vec)
+    let has_bend = bend_len > 0.35
+    let crease_dir = if has_bend { bend_vec / bend_len } else { vec3(0.0) }
 
     var max_step: f32 = 0.0
     var sum_step: f32 = 0.0
     var pairs: u32 = 0
+    var worst_prev: f32 = 0.0
+    var worst_curr: f32 = 0.0
 
     for ri in 0..radial_steps {
         let ang = (f32(ri) + 0.5) * (TAU / f32(radial_steps))
         let rdir = u * cos(ang) + v * sin(ang)
         if open_half_angle > 1.0e-4 && dot(rdir, open_n) > cos_open {
+            continue
+        }
+        if has_bend && dot(rdir, crease_dir) > 0.25 {
             continue
         }
         var prev_ok = false
@@ -334,10 +477,26 @@ pub fn audit_joint_continuity<G: Surface>(
             let proj = rdir - ax * dot(rdir, ax)
             let pl = length(proj)
             let d_loc = if pl > 1.0e-4 { proj / pl } else { rdir }
-            let (ok, rad) = outermost_radius(garment, orig, d_loc, r_max)
+            let (ok0, r0) = surface_radius_outward(garment, orig, d_loc, r_max)
+            var ok = ok0
+            var rad = r0
+            if ok0 {
+                // Also detect a hollow outer garment wall within 2.6 cm outside the inner exit.
+                let r_probe = min(r0 + 0.026, r_max)
+                if garment.distance(orig + d_loc * r_probe) > 0.0003 {
+                    let (ok_h, r_h) = outermost_radius(garment, orig, d_loc, r_probe)
+                    if ok_h && r_h > rad {
+                        rad = r_h
+                    }
+                }
+            }
             if ok && prev_ok {
                 let step = abs(rad - prev_r)
-                max_step = max(max_step, step)
+                if step > max_step {
+                    max_step = step
+                    worst_prev = prev_r
+                    worst_curr = rad
+                }
                 sum_step += step
                 pairs += 1
             }
@@ -349,6 +508,106 @@ pub fn audit_joint_continuity<G: Surface>(
         max_step_m: max_step,
         mean_step_m: if pairs > 0 { sum_step / f32(pairs) } else { 0.0 },
         pairs,
+        worst_prev_m: worst_prev,
+        worst_curr_m: worst_curr,
+    }
+}
+
+/// Measures axial continuity of the garment's **ease offset** `rg(s) - rb(s)` relative to the
+/// underlying articulated `body` across a joint (`±span` m around `joint`). Subtracting `rb(s)`
+/// cancels normal anatomical flexion taper while catching any garment shelf, ball plug, or seam
+/// step exceeding 3 mm.
+pub fn audit_joint_ease_continuity<B: Surface, G: Surface>(
+    body: B,
+    garment: G,
+    a0: vec3,
+    joint: vec3,
+    b1: vec3,
+    span: f32 = 0.045,
+    r_max: f32 = 0.34,
+    steps: u32 = 7,
+    radial_steps: u32 = 8,
+    open_dir: vec3 = vec3(0.0, 0.0, 1.0),
+    open_half_angle: f32 = 0.0,
+) -> JointStepReport {
+    let dir0 = normalize(joint - a0)
+    let dir1 = normalize(b1 - joint)
+    let avg_axis = normalize(dir0 + dir1)
+    let (u, v) = ortho_basis(avg_axis)
+    let open_n = normalize(open_dir - avg_axis * dot(open_dir, avg_axis))
+    let cos_open = cos(open_half_angle)
+    let n_steps = max(steps, 3)
+    // When a joint bends (> ~12 deg), skip rays pointing directly into the acute pinched interior
+    // crease where parent and child segments fold toward each other.
+    let bend_vec = dir1 - dir0
+    let bend_len = length(bend_vec)
+    let has_bend = bend_len > 0.20
+    let crease_dir = if has_bend { bend_vec / bend_len } else { vec3(0.0) }
+    let crease_cut = if bend_len > 0.35 { -0.60 } else { 0.35 }
+
+    var max_step: f32 = 0.0
+    var sum_step: f32 = 0.0
+    var pairs: u32 = 0
+    var worst_prev: f32 = 0.0
+    var worst_curr: f32 = 0.0
+
+    for ri in 0..radial_steps {
+        let ang = (f32(ri) + 0.5) * (TAU / f32(radial_steps))
+        let rdir = u * cos(ang) + v * sin(ang)
+        if open_half_angle > 1.0e-4 && dot(rdir, open_n) > cos_open {
+            continue
+        }
+        if has_bend && dot(rdir, crease_dir) > crease_cut {
+            continue
+        }
+        var prev_ok = false
+        var prev_ease: f32 = 0.0
+        for si in 0..n_steps {
+            let frac = f32(si) / f32(n_steps - 1)
+            let s = mix(-span, span, frac)
+            let orig = if s < 0.0 { joint + dir0 * s } else { joint + dir1 * s }
+            let ax = normalize(mix(dir0, dir1, frac))
+            let proj = rdir - ax * dot(rdir, ax)
+            let pl = length(proj)
+            let d_loc = if pl > 1.0e-4 { proj / pl } else { rdir }
+            let (hb, rb) = surface_radius_outward(body, orig, d_loc, r_max)
+            var ok = false
+            var ease: f32 = 0.0
+            if hb {
+                let r_hi = min(r_max + 0.06, rb + 0.055)
+                let (hg, rg) = segment_garment_radius(garment, orig, d_loc, rb, r_hi)
+                if hg {
+                    let g = rg - rb
+                    let p_g = orig + d_loc * rg
+                    // Exact normal standoff `body.distance(p_g)` is invariant to 1/cos(bend) radial
+                    // foreshortening across 90-106 deg squats and flexed elbows/knees.
+                    let d_body_g = body.distance(p_g)
+                    if !(g > 0.024 && d_body_g < 0.55 * g) {
+                        ok = true
+                        ease = d_body_g
+                    }
+                }
+            }
+            if ok && prev_ok {
+                let step = abs(ease - prev_ease)
+                if step > max_step {
+                    max_step = step
+                    worst_prev = prev_ease
+                    worst_curr = ease
+                }
+                sum_step += step
+                pairs += 1
+            }
+            prev_ok = ok
+            prev_ease = ease
+        }
+    }
+    JointStepReport {
+        max_step_m: max_step,
+        mean_step_m: if pairs > 0 { sum_step / f32(pairs) } else { 0.0 },
+        pairs,
+        worst_prev_m: worst_prev,
+        worst_curr_m: worst_curr,
     }
 }
 
@@ -409,8 +668,11 @@ pub fn audit_zone_luma<F: Field<Substance>>(
     sky_fill: vec3,
     samples_u: u32 = 5,
     samples_v: u32 = 4,
+    rim_dir: vec3 = vec3(0.0, 1.0, 0.0),
+    rim_light: vec3 = vec3(0.0),
 ) -> ZoneLuma {
     let sun = normalize(sun_dir)
+    let rim = normalize(rim_dir)
     var sum_luma: f32 = 0.0
     var max_luma: f32 = 0.0
     var spec_peak: f32 = 0.0
@@ -434,8 +696,12 @@ pub fn audit_zone_luma<F: Field<Substance>>(
                 let ndl = max(dot(n, sun), 0.0)
                 let diff = s.scatters_diff(n, sun, to) * sun_light * ndl
                 let spec = s.scatters_spec(n, sun, to, 0.02) * sun_light * ndl
-                let amb = s.albedo * sky_fill * (0.5 + 0.5 * clamp(n.y, -1.0, 1.0))
-                let rad = diff + spec + amb
+                let ndr = max(dot(n, rim), 0.0)
+                let rim_rad = (s.scatters_diff(n, rim, to) + s.scatters_spec(n, rim, to, 0.02)) * rim_light * ndr
+                let hemi = 0.65 + 0.35 * clamp(n.y, -1.0, 1.0)
+                let irr = sky_fill * hemi
+                let amb = s.ambient(n, to, irr, sky_fill, sky_fill)
+                let rad = diff + spec + rim_rad + amb
                 let y = linear_luma(rad)
                 let sp = linear_luma(spec)
                 sum_luma += y

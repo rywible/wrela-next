@@ -8,7 +8,7 @@
 // segments, and the frame of its root (`Pose`). The build knows how many numbers a body has, so a
 // knee with one number can't be given a second.
 
-use motion::joint::{Frame, Joint, Kind, NONE}
+use motion::joint::{Frame, Joint, Kind, NONE, turn_of_vector, vector_of_turn}
 use std::quat::Quat
 
 /// A segment of a body: its joint to its parent, and the far end of its bone in its own frame
@@ -177,6 +177,26 @@ impl<const S: u32> Body<S> {
     }
 }
 
+/// General dual-bone garment/flesh bridge delta (`parent_delta`, `child_delta` moving rest space
+/// to posed space) pivoted at `pivot_rest`: rotates by `weight` of the child's relative rotation
+/// around `pivot_rest` and adds `shift_local` in the parent's frame. Works across shoulders,
+/// elbows, waist, hips/glutes, and knees to keep multi-bone garments continuous without rigid
+/// splitting or hidden ball plugs.
+pub fn joint_bridge_delta(
+    parent_delta: Frame,
+    child_delta: Frame,
+    pivot_rest: vec3,
+    weight: f32,
+    shift_local: vec3 = vec3(0.0),
+) -> Frame {
+    let q_rel = parent_delta.q.inverse().mul(child_delta.q)
+    let q_w = turn_of_vector(vector_of_turn(q_rel) * clamp(weight, 0.0, 1.0))
+    let q_b = parent_delta.q.mul(q_w)
+    let pivot_w = parent_delta.apply(pivot_rest)
+    let t_b = pivot_w - q_b.rotate(pivot_rest) + parent_delta.q.rotate(shift_local)
+    Frame { q: q_b, t: t_b }
+}
+
 /// The distance from `p` to the segment from `a` to `b`.
 pub fn segment_distance(p: vec3, a: vec3, b: vec3) -> f32 {
     let ab = b - a
@@ -237,4 +257,28 @@ fn a_body_counts_its_numbers_and_places_its_segments() {
     for k in 0..6 {
         assert(abs(back.q[k] - q.q[k]) < 2.0e-5, f"number {k}: {back.q[k]} for {q.q[k]}")
     }
+}
+
+@test
+fn joint_bridge_delta_interpolates_about_pivot() {
+    let pivot = vec3(0.20, 1.38, -0.03)
+    let parent = Frame {
+        q: Quat::axis_angle(vec3(0.0, 1.0, 0.0), 0.25),
+        t: vec3(0.10, 0.02, -0.05),
+    }
+    let child_q = parent.q.mul(Quat::axis_angle(vec3(1.0, 0.0, 0.0), 1.2))
+    let pivot_w = parent.apply(pivot)
+    let child = Frame { q: child_q, t: pivot_w - child_q.rotate(pivot) }
+    let mid = joint_bridge_delta(parent, child, pivot, 0.5)
+    // Pivot point stays fixed under any bridge weight with zero shift.
+    assert(length(mid.apply(pivot) - pivot_w) < 1.0e-5, f"pivot drifted: {mid.apply(pivot)} vs {pivot_w}")
+    // Half-rotation matches 0.6 rad about parent local x.
+    let expected_q = parent.q.mul(Quat::axis_angle(vec3(1.0, 0.0, 0.0), 0.6))
+    assert(abs(dot(mid.q.v, expected_q.v)) > 0.9999, "midpoint orientation mismatch")
+    // Local shift translates along parent orientation.
+    let shifted = joint_bridge_delta(parent, child, pivot, 0.5, shift_local: vec3(0.0, 0.02, 0.01))
+    assert(
+        length(shifted.apply(pivot) - (pivot_w + parent.q.rotate(vec3(0.0, 0.02, 0.01)))) < 1.0e-5,
+        "local shift mismatch",
+    )
 }

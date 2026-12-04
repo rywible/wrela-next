@@ -420,16 +420,29 @@ pub struct LinkedStrainedJoined<M, const N: u32>: Copy + GpuData + StateHash {
     pub parts: [M; N],
     pub ks: [f32; N],
     pub neighbors: [u32; N],
+    pub cached_bound: Bound,
+    pub max_join: f32,
 }
 
-impl<M: Surface, const N: u32> LinkedStrainedJoined<M, N> {
-    fn max_k(self) -> f32 {
-        var mk: f32 = 0.0
-        for i in 0..N {
-            mk = max(mk, self.ks[i])
-        }
-        mk
+fn linked_strained_joined<M: Surface, const N: u32>(
+    parts: [M; N],
+    ks: [f32; N],
+    neighbors: [u32; N],
+) -> LinkedStrainedJoined<M, N> {
+    var mk: f32 = 0.0
+    for i in 0..N {
+        mk = max(mk, ks[i])
     }
+    var b = if N == 0 {
+        Bound::round(vec3(0.0), radius: 0.0, slope: 1.0)
+    } else {
+        var acc = parts[0].bound()
+        for i in 1..N {
+            acc = acc.and(parts[i].bound())
+        }
+        acc.lowered(0.25 * mk)
+    }
+    LinkedStrainedJoined { parts, ks, neighbors, cached_bound: b, max_join: mk }
 }
 
 impl<M: Surface, const N: u32> Surface for LinkedStrainedJoined<M, N> {
@@ -488,23 +501,15 @@ impl<M: Surface, const N: u32> Surface for LinkedStrainedJoined<M, N> {
     }
 
     fn distance_within(self, p: vec3, most: f32) -> f32 {
-        let mk = self.max_k()
-        let b = self.bound().below(p)
-        if b - 0.25 * mk >= most {
-            return b - 0.25 * mk
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
         }
         self.distance(p)
     }
 
     fn bound(self) -> Bound {
-        if N == 0 {
-            return Bound::round(vec3(0.0), radius: 0.0, slope: 1.0)
-        }
-        var b = self.parts[0].bound()
-        for i in 1..N {
-            b = b.and(self.parts[i].bound())
-        }
-        b.lowered(0.25 * self.max_k())
+        self.cached_bound
     }
 
     fn parts(self) -> u32 {
@@ -846,7 +851,7 @@ impl<M: Field<Substance> + StateHash + Physical, const N: u32> World for LinkedJ
         for i in 0..N {
             parts[i] = self.thing(i)
         }
-        LinkedStrainedJoined { parts, ks: self.ks, neighbors: self.neighbors }
+        linked_strained_joined(parts, self.ks, self.neighbors)
     }
 
     fn count(self) -> u32 {
@@ -1062,17 +1067,9 @@ fn linked_joined_blends_neighbors_and_never_melts_unrelated_limbs() {
     let a = ball.rotate(Quat::identity()).translate(vec3(-0.08, 0.0, 0.0))
     let b = ball.rotate(Quat::identity()).translate(vec3(0.08, 0.0, 0.0))
     // Part 0 and 1 linked -> smooth union with k = 0.06 lowers distance below hard min at midpoint.
-    let linked = LinkedStrainedJoined {
-        parts: [a, b],
-        ks: [0.06, 0.06],
-        neighbors: [2, 1],
-    }
+    let linked = linked_strained_joined([a, b], [0.06, 0.06], [2, 1])
     // Part 0 and 1 unlinked -> crisp hard union, zero smin lowering and zero seam strain!
-    let unlinked = LinkedStrainedJoined {
-        parts: [a, b],
-        ks: [0.06, 0.06],
-        neighbors: [0, 0],
-    }
+    let unlinked = linked_strained_joined([a, b], [0.06, 0.06], [0, 0])
     let mid = vec3(0.0, 0.09, 0.0)
     let d_hard = min(a.distance(mid), b.distance(mid))
     let d_link = linked.distance(mid)

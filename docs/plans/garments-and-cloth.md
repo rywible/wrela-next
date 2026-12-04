@@ -125,7 +125,7 @@ Purpose: measure the current outfit's faults in numbers, fix `Store` and `Joined
 - `SCENE 22` includes the real `human_body` inside one `LinkedJoined` body (`<= 22` parts, `<= 4` overlapping boxes per point) and renders through `Sight::draw_beside`.
 - `tools/w check` passes.
 
-## 7. Phase 2: body-relative tailoring kit and intrinsic fabric
+## 7. Phase 2: body-relative tailoring kit and intrinsic fabric — Done (2026-12-03)
 
 Purpose: replace rigid cylindrical tubes and world-space weave noise with anatomical body-relative garment layers, real joint bridges, and surface-locked textile shading.
 

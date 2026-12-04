@@ -1,0 +1,1472 @@
+// Body-relative tailoring kit (`kit::shapes::garment`): anatomical garment layers built directly
+// from sculpted human base hulls (`Sculpt<N>`), strictly 1-Lipschitz everywhere in R³.
+//
+// Core operators:
+//   - `drape_hull(base, slack)`: concavity-bridged body hull that spans anatomical hollows while
+//     staying taut across bone tension landmarks (`Sculpt::bridged` / `Sculpt::distance_bridged`).
+//   - `Pattern2D`: 2D signed distance pattern in physical metres (`u`, `v`) defining shaped top and
+//     bottom hems, V-front / lapel / hood / vent openings, and flat-sheet swallowtail trims —
+//     shared across both body-relative `GarmentLayer`s and Phase 3 simulated `DrapedPatch` sheets.
+//   - `garment_layer`: offsets outward from an underlying hull by an anatomical ease profile
+//     `ease(v)` (solid fitted layer or thin-walled hollow shell with two-sided `Story::depth`
+//     lining), trims cleanly to `Pattern2D <= 0` with rounded hem bevels, and writes intrinsic
+//     surface-locked `(u, v)` and hem-border distance `edge` into `Story`.
+//   - `cinched`: depresses an underlying garment inward along a belt/obi/strap band (clamped never
+//     to penetrate the body beneath) and raises asymmetric gathered blousing above and below.
+//   - `wrapped_bands`: overlapping flat leather/puttee/obi strips with crisp asymmetric step
+//     ledges (zero sine-wave corrugations, zero polar seam).
+//   - `folded_rim`: continuous turned-back lapels, rolled collars, and folded cuffs riding the
+//     cut boundary `d_pat == 0` of a `GarmentLayer`.
+//   - `TailoredSegment<B, A>`: compact unified GPU segment holding the real `human_body` base hull
+//     once (`Sculpt<B>`) plus up to 4 zero-copy static body-relative `LayerSpec`s and an optional
+//     hardware/mask `Sculpt<A>` (`<= 3.3 KiB`, strictly within `Store`'s `4096 B` `kept` budget).
+
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::verify::{verify_field_soundness, verify_surface_soundness}
+use shapes::made::{Finish, KEPT_DEPTH, Shaped, Story, plain, stepped, stepped_near, story_uv}
+use shapes::sculpt::{Sculpt, frame_uv, sculpt}
+use std::cmp::Eq
+use std::derive::{Box3, Interval}
+use std::field::{Bound, Field, FieldFacts, Live, MapBox, Pruned, SlopeBox, Surface, slope_lip}
+use std::hash::StateHash
+use std::math::{PI, TAU}
+use std::quat::Quat
+
+/// Evaluates quadratic Bezier `(1-t)^2 a + 2t(1-t) c + t^2 b`.
+fn qbez(a: f32, c: f32, b: f32, t: f32) -> f32 {
+    let it = 1.0 - t
+    it * it * a + 2.0 * t * it * c + t * t * b
+}
+
+/// Exact max `|d/dt qbez(a, c, b, t)|` on `t in [0, 1]`.
+fn qbez_max_dt(a: f32, c: f32, b: f32) -> f32 {
+    max(2.0 * abs(c - a), 2.0 * abs(b - c))
+}
+
+/// Smooth polynomial `smax(a, b, k)` (strictly 1-Lipschitz convex combination of `∇a` and `∇b`).
+fn smax_lip(a: f32, b: f32, k: f32) -> f32 {
+    if k > 1.0e-6 {
+        let h = max(k - abs(a - b), 0.0)
+        max(a, b) + h * h * (0.25 / k)
+    } else {
+        max(a, b)
+    }
+}
+
+/// Smooth asymmetric overlap step ledge in `[0, 1]` with flat rising band `[0, 1 - ramp]` and
+/// crisp drop-off ledge `[1 - ramp, 1]` (zero sine waves, exact global slope `<= 1 / ramp`).
+fn step_ledge(phase: f32, ramp: f32) -> (f32, f32) {
+    let f = phase - floor(phase)
+    let r = clamp(ramp, 0.08, 0.45)
+    let inv_up = 1.0 / (1.0 - r)
+    let inv_dn = 1.0 / r
+    let val = if f < 1.0 - r { f * inv_up } else { (1.0 - f) * inv_dn }
+    // Under-ledge shadow crease right along the drop-off step (`f near 1` or `f near 0`).
+    let near_step = max(smoothstep(1.0 - r * 1.4, 1.0, f), 1.0 - smoothstep(0.0, r * 0.9, f))
+    (val, near_step)
+}
+
+// ---- 1. Concavity-bridged drape hull -----------------------------------------------------------
+
+/// Returns a concavity-bridged drape hull of `base`: strips negative anatomical carvings and
+/// inflates additive blend widths by `slack` (m), so garments pull taut across bony landmarks
+/// while spanning minor hollows. Strictly 1-Lipschitz everywhere in R³.
+pub fn drape_hull<const N: u32>(base: Sculpt<N>, slack: f32 = 0.014) -> Sculpt<N> {
+    base.bridged(slack)
+}
+
+// ---- 2. Reusable 2D Pattern SDF (`Pattern2D`) --------------------------------------------------
+
+/// Physical 2D garment cut pattern (`96 B`, `Copy + GpuData + Eq + StateHash`):
+/// - On body-relative `GarmentLayer`s (`eval_frame`), defines shaped top/bottom hems (`v_lo..v_hi`
+///   in metres along segment `a..b`, plus front/back `tilt` and 2-lobe `peak`) and an optional
+///   quadratic Bezier angular opening (`open_a -> open_m -> open_b` rad around `open_angle`,
+///   active over `[open_v_lo, open_v_hi]`).
+/// - On flat simulated `DrapedPatch` sheets (`distance_2d`), defines exact tapered panel borders
+///   and swallowtail/pointed hem cuts in physical metres `(u, v)`.
+pub struct Pattern2D: Copy + GpuData + Eq + StateHash {
+    /// `(v_lo, v_hi, bot_tilt, bot_peak)` in metres.
+    pub v_limits: vec4,
+    /// `(top_tilt, top_peak, open_v_lo, open_v_hi)` in metres.
+    pub top_hem: vec4,
+    /// Quadratic Bezier opening half-angle in rad: `(open_a, open_c, open_b, open_angle)`.
+    pub open_bez: vec4,
+    /// `(cos(open_angle), sin(open_angle), has_open, r_ref)`.
+    pub open_trig: vec4,
+    /// Flat-2D panel silhouette `(u_half_a, u_half_b, notch_depth, notch_width)` in metres.
+    pub flat_2d: vec4,
+    /// Exact inverse Lipschitz & singularity damping `(inv_l_v, inv_l_open, r_damp, r_cap)`.
+    pub inv_lip: vec4,
+}
+
+/// Builds a strictly 1-Lipschitz `Pattern2D` in physical metres.
+/// - `v_lo`, `v_hi`: axial cut limits along segment `a..b` (m; `0` at `a`, `len` at `b`).
+/// - `bot_tilt`, `top_tilt`: front-vs-back hem slant (m; `+` raises front `+z`, lowers back `-z`).
+/// - `bot_peak`, `top_peak`: 2-lobe peak/scoop (m; `+` raises front & back relative to sides).
+/// - `open_angle`: azimuth of front/side/back opening (`0` = front `+z`, `PI` = back `-z`).
+/// - `open_a`, `open_m`, `open_b`: opening half-angle (rad) at bottom, middle, top of `[open_v_lo, open_v_hi]`.
+/// - `r_ref`: nominal circumferential radius (m) mapping angle to physical textile `u = r_ref * theta`.
+/// - `u_half_a`, `u_half_b`, `notch_depth`, `notch_width`: flat-2D sheet silhouette for `DrapedPatch`.
+pub fn pattern_2d(
+    v_lo: f32,
+    v_hi: f32,
+    bot_tilt: f32 = 0.0,
+    bot_peak: f32 = 0.0,
+    top_tilt: f32 = 0.0,
+    top_peak: f32 = 0.0,
+    open_angle: f32 = 0.0,
+    open_a: f32 = 0.0,
+    open_m: f32 = 0.0,
+    open_b: f32 = 0.0,
+    open_v_lo: f32 = -10.0,
+    open_v_hi: f32 = 10.0,
+    r_ref: f32 = 0.14,
+    r_damp: f32 = 0.032,
+    r_cap: f32 = 0.34,
+    u_half_a: f32 = 0.18,
+    u_half_b: f32 = 0.24,
+    notch_depth: f32 = 0.0,
+    notch_width: f32 = 0.06,
+) -> Pattern2D {
+    let rd = max(r_damp, 0.012)
+    let rc = max(r_cap, rd + 0.02)
+    let has_open = if open_a > 1.0e-4 || open_m > 1.0e-4 || open_b > 1.0e-4 { 1.0 } else { 0.0 }
+    let oa = clamp(open_a, 0.0, 3.02)
+    let om = clamp(open_m, 0.0, 3.02)
+    let ob = clamp(open_b, 0.0, 3.02)
+    let oc = clamp(2.0 * om - 0.5 * (oa + ob), 0.0, 3.02)
+
+    // Exact global gradient bound for `d_v`:
+    // `|∇cos_d| <= 1/rd`, `|∇cos2_d| <= 1.25/rd`.
+    let g_bot = (abs(bot_tilt) + 1.25 * abs(bot_peak)) / rd
+    let g_top = (abs(top_tilt) + 1.25 * abs(top_peak)) / rd
+    let g_v_xz = max(g_bot, g_top)
+    let inv_l_v = 1.0 / (sqrt(1.0 + g_v_xz * g_v_xz) * 1.02)
+
+    // Exact global gradient bound for `d_wedge` with `(fwd, side)` clamped to disk `rc`:
+    let ov_lo = if open_v_lo < -5.0 { v_lo - 0.25 } else { open_v_lo }
+    let ov_hi = if open_v_hi > 5.0 { v_hi + 0.25 } else { open_v_hi }
+    let o_span = max(ov_hi - ov_lo, 1.0e-3)
+    let dalpha_dv = if has_open > 0.5 { qbez_max_dt(oa, oc, ob) / o_span } else { 0.0 }
+    let g_open_y = rc * dalpha_dv
+    let inv_l_open = 1.0 / (sqrt(1.0 + g_open_y * g_open_y) * 1.02)
+
+    Pattern2D {
+        v_limits: vec4(v_lo, v_hi, bot_tilt, bot_peak),
+        top_hem: vec4(top_tilt, top_peak, ov_lo, ov_hi),
+        open_bez: vec4(oa, oc, ob, open_angle),
+        open_trig: vec4(cos(open_angle), sin(open_angle), has_open, max(r_ref, 0.02)),
+        flat_2d: vec4(max(u_half_a, 0.005), max(u_half_b, 0.005), notch_depth, max(notch_width, 0.005)),
+        inv_lip: vec4(inv_l_v, inv_l_open, rd, rc),
+    }
+}
+
+/// Full closed cylindrical tube pattern spanning `[v_lo, v_hi]` with optional hem shaping.
+pub fn pattern_band(
+    v_lo: f32,
+    v_hi: f32,
+    bot_tilt: f32 = 0.0,
+    bot_peak: f32 = 0.0,
+    top_tilt: f32 = 0.0,
+    top_peak: f32 = 0.0,
+    r_ref: f32 = 0.12,
+    r_damp: f32 = 0.028,
+    r_cap: f32 = 0.30,
+) -> Pattern2D {
+    pattern_2d(
+        v_lo,
+        v_hi,
+        bot_tilt: bot_tilt,
+        bot_peak: bot_peak,
+        top_tilt: top_tilt,
+        top_peak: top_peak,
+        r_ref: r_ref,
+        r_damp: r_damp,
+        r_cap: r_cap,
+    )
+}
+
+/// Mirrors a unit quaternion across the x = 0 plane while preserving right-handedness.
+fn mirror_x_quat(q: Quat) -> Quat {
+    let m = q.to_mat3()
+    let u = vec3(m[0].x, -m[0].y, -m[0].z)
+    let v = vec3(-m[1].x, m[1].y, m[1].z)
+    let w = cross(u, v)
+    Quat::from_mat3(mat3(u, v, w))
+}
+
+impl Pattern2D {
+    /// Mirrors this pattern across `x = 0` (flipping `open_angle` to `-open_angle`).
+    pub fn mirrored_x(self) -> Pattern2D {
+        Pattern2D {
+            open_bez: vec4(self.open_bez.x, self.open_bez.y, self.open_bez.z, -self.open_bez.w),
+            open_trig: vec4(self.open_trig.x, -self.open_trig.y, self.open_trig.z, self.open_trig.w),
+            ..self
+        }
+    }
+
+    /// Distance-only 3D wrapped pattern evaluation (omits `atan2` UV calculation for fast marching):
+    /// returns `(d_pat, d_v, d_cut, v_m, cos_d, cos2_d, damp)`.
+    pub fn eval_frame_dist(self, q: vec3) -> (f32, f32, f32, f32, f32, f32, f32) {
+        let rd = self.inv_lip.z
+        let rc = self.inv_lip.w
+        let rho2 = q.x * q.x + q.z * q.z
+        let rho = sqrt(rho2)
+        let denom2 = rho2 + rd * rd
+        let denom = sqrt(denom2)
+
+        let cos_o = self.open_trig.x
+        let sin_o = self.open_trig.y
+        let fwd = q.z * cos_o + q.x * sin_o
+        let side = -q.z * sin_o + q.x * cos_o
+
+        let cos_d = fwd / denom
+        let cos2_d = (fwd * fwd - side * side) / denom2
+
+        let v_bot = self.v_limits.x + self.v_limits.z * cos_d + self.v_limits.w * cos2_d
+        let v_top = self.v_limits.y + self.top_hem.x * cos_d + self.top_hem.y * cos2_d
+        let d_v = max(v_bot - q.y, q.y - v_top) * self.inv_lip.x
+
+        var d_cut: f32 = -1.0e6
+        var d_pat = d_v
+        if self.open_trig.z > 0.5 {
+            let ov_lo = self.top_hem.z
+            let ov_hi = self.top_hem.w
+            let s_o = clamp((q.y - ov_lo) / max(ov_hi - ov_lo, 1.0e-4), 0.0, 1.0)
+            let alpha = qbez(self.open_bez.x, self.open_bez.y, self.open_bez.z, s_o)
+            let rc_scale = min(1.0, rc / max(rho, 1.0e-6))
+            let d_wedge = (sin(alpha) * fwd - cos(alpha) * abs(side)) * rc_scale * self.inv_lip.y
+            d_cut = min(d_wedge, min(q.y - ov_lo, ov_hi - q.y))
+            d_pat = max(d_pat, d_cut)
+        }
+        (d_pat, d_v, d_cut, q.y, cos_d, cos2_d, rho / denom)
+    }
+
+    /// Evaluates the strictly 1-Lipschitz 3D wrapped pattern SDF (`<= 0` inside cut cloth, `> 0`
+    /// trimmed away) and returns `(d_pat, d_v, d_cut, u_m, v_m, cos_d, cos2_d)` in local coordinates `q`.
+    pub fn eval_frame(self, q: vec3) -> (f32, f32, f32, f32, f32, f32, f32) {
+        let (d_pat, d_v, d_cut, v_m, cos_d, cos2_d, _damp) = self.eval_frame_dist(q)
+        let u_m = self.open_trig.w * atan2(q.x, q.z)
+        (d_pat, d_v, d_cut, u_m, v_m, cos_d, cos2_d)
+    }
+
+    /// Evaluates the exact 1-Lipschitz flat 2D pattern SDF (`<= 0` inside panel, `> 0` trimmed
+    /// away) in physical metres `(u, v)` with `u` centered at `0` and `v in [v_lo, v_hi]`.
+    /// Used by Phase 3 `DrapedPatch` panels and Phase 4 reusable pattern templates.
+    pub fn distance_2d(self, u: f32, v: f32) -> f32 {
+        let v_lo = self.v_limits.x
+        let v_hi = self.v_limits.y
+        let span = max(v_hi - v_lo, 1.0e-4)
+        let s = clamp((v - v_lo) / span, 0.0, 1.0)
+        let u_a = self.flat_2d.x
+        let u_b = self.flat_2d.y
+        let half_w = mix(u_a, u_b, s)
+        let slope_u = abs(u_b - u_a) / span
+        let inv_lu = 1.0 / sqrt(1.0 + slope_u * slope_u)
+        let d_side = (abs(u) - half_w) * inv_lu
+
+        // Shaped bottom/top hem curve across `u / max(half_w, 0.02)`.
+        let un = clamp(u / max(half_w, 0.02), -1.0, 1.0)
+        let u2 = un * un
+        let v_bot = v_lo + self.v_limits.z * (1.0 - 2.0 * u2) + self.v_limits.w * u2
+        let v_top = v_hi + self.top_hem.x * (1.0 - 2.0 * u2) + self.top_hem.y * u2
+        let dv_du = (4.0 * max(abs(self.v_limits.z), abs(self.top_hem.x)) +
+            2.0 * max(abs(self.v_limits.w), abs(self.top_hem.y))) / max(min(u_a, u_b), 0.02)
+        let inv_lv = 1.0 / sqrt(1.0 + dv_du * dv_du)
+        let d_v = max(v_bot - v, v - v_top) * inv_lv
+        var d = max(d_side, d_v)
+
+        // Optional bottom hem swallowtail notch (`notch_depth > 0`) or pointed hem (`notch_depth < 0`).
+        let nd = self.flat_2d.z
+        let nw = self.flat_2d.w
+        if nd > 1.0e-4 {
+            // Centered triangular V-notch cut upward from `v_hi` (swallowtail split).
+            let k = nd / nw
+            let inv_k = 1.0 / sqrt(1.0 + k * k)
+            let d_notch = ((v - (v_hi - nd)) - k * abs(u)) * inv_k
+            d = max(d, d_notch)
+        } else if nd < -1.0e-4 {
+            // Pointed tapered tip extending toward `u = 0` at `v = v_hi`.
+            let ad = -nd
+            let k = ad / nw
+            let inv_k = 1.0 / sqrt(1.0 + k * k)
+            let d_tip = ((v - v_hi) + k * abs(u)) * inv_k
+            d = max(d, d_tip)
+        }
+        d
+    }
+}
+
+// ---- 3. Unified Body-Relative Layer Specification (`LayerSpec`) --------------------------------
+
+/// One body-relative tailored garment layer (`224 B`, `Copy + GpuData + Eq + StateHash`):
+/// wraps an underlying body hull (`Sculpt::distance_bridged(p, slack)`) with anatomical ease
+/// `ease(v)`, optional directional flare, optional belt cinching + blousing, optional crisp
+/// overlapping wrap bands, optional hollow thin-wall lining, `Pattern2D` cut trim, and optional
+/// turned-back `folded_rim` lapel/collar. Strictly 1-Lipschitz everywhere in R³.
+pub struct LayerSpec: Copy + GpuData + Eq + StateHash {
+    /// Segment origin `a` (`xyz`) and axial length `len` (`w`, m).
+    pub a_len: vec4,
+    /// Inverse segment orientation mapping part-space offsets into local `(x, y=axis, z=front)`.
+    pub inv_rot: Quat,
+    /// Anatomical ease quadratic Bezier `(ease_a, ease_c, ease_b)` + bridging `slack` (m).
+    pub ease_bez: vec4,
+    /// `(half_thick, bevel_r, flare_fwd, flare_side)`: `half_thick <= 0` => solid outer shell,
+    /// `half_thick > 0` => hollow thin-walled shell with two-sided `Story::depth` lining.
+    pub shell_p: vec4,
+    /// Belt/obi cinch `(v_lo, v_hi, depth, blouse)` (`depth > 0` activates cinch + blousing).
+    pub cinch_p: vec4,
+    /// Wrapped bands `(pitch, step_depth, lead, ramp)` (`step_depth > 0` activates flat step ledges).
+    pub wrap_p: vec4,
+    /// Folded rim lapel/collar `(width, thick, rim_piece_f32, inv_l_wall)`.
+    pub rim_p: vec4,
+    /// 2D cut pattern defining hems and openings.
+    pub pat: Pattern2D,
+    /// Material piece ID for `Story::piece`.
+    pub piece: u32,
+    /// Minimum clearance above raw body hull (encoded as mm * 1000? stored in `min_clear`).
+    pub min_clear: f32,
+    /// Padding for 16-byte alignment.
+    pub _pad0: f32,
+    pub _pad1: f32,
+}
+
+/// Builds a strictly 1-Lipschitz body-relative `LayerSpec` around bone segment `a -> b`.
+pub fn layer_spec(
+    a: vec3,
+    b: vec3,
+    pat: Pattern2D,
+    piece: u32 = 1,
+    u_hint: vec3 = vec3(1.0, 0.0, 0.0),
+    ease_a: f32 = 0.012,
+    ease_m: f32 = 0.012,
+    ease_b: f32 = 0.012,
+    slack: f32 = 0.012,
+    half_thick: f32 = 0.0,
+    bevel_r: f32 = 0.0025,
+    flare_fwd: f32 = 0.0,
+    flare_side: f32 = 0.0,
+    cinch_v_lo: f32 = 0.0,
+    cinch_v_hi: f32 = 0.0,
+    cinch_depth: f32 = 0.0,
+    cinch_blouse: f32 = 0.0,
+    wrap_pitch: f32 = 0.032,
+    wrap_depth: f32 = 0.0,
+    wrap_lead: f32 = 0.0,
+    wrap_ramp: f32 = 0.16,
+    rim_width: f32 = 0.0,
+    rim_thick: f32 = 0.004,
+    rim_piece: u32 = 0,
+    min_clear: f32 = 0.003,
+) -> LayerSpec {
+    let ab = b - a
+    let len = max(length(ab), 1.0e-4)
+    let v_dir = if length(ab) > 1.0e-6 { ab / len } else { vec3(0.0, 1.0, 0.0) }
+    let rot = frame_uv(u_hint, v_dir)
+    let ea = max(ease_a, min_clear)
+    let em = max(ease_m, min_clear)
+    let eb = max(ease_b, min_clear)
+    let ec = 2.0 * em - 0.5 * (ea + eb)
+
+    let rd = pat.inv_lip.z
+    let g_flare_xz = (abs(flare_fwd) + 1.25 * abs(flare_side)) / rd
+    let g_ease_y = qbez_max_dt(ea, ec, eb) / len
+
+    // Cinch axial slope bound (transition half-width `w = 0.018 m`).
+    let w_c: f32 = 0.018
+    let g_cinch_y = if cinch_depth > 1.0e-5 {
+        cinch_depth * (0.75 / w_c) + max(cinch_blouse, 0.0) * (3.08 / (2.0 * w_c))
+    } else {
+        0.0
+    }
+
+    // Wrap bands slope bound (zero singularity via `damp = rho / sqrt(rho^2 + rd^2)`).
+    let wp = max(wrap_pitch, 0.008)
+    let wr = clamp(wrap_ramp, 0.08, 0.45)
+    let wd = max(wrap_depth, 0.0)
+    let g_wrap_y = if wd > 1.0e-5 { wd / (wp * wr) } else { 0.0 }
+    let g_wrap_xz = if wd > 1.0e-5 {
+        wd * (1.0 / rd + abs(wrap_lead) / (TAU * rd * wr))
+    } else {
+        0.0
+    }
+
+    let g_xz = g_flare_xz + g_wrap_xz
+    let g_y = g_ease_y + g_cinch_y + g_wrap_y
+    let l_wall = (1.0 + sqrt(g_xz * g_xz + g_y * g_y)) * 1.02
+    let inv_l_wall = 1.0 / max(l_wall, 1.0)
+    let rp = if rim_piece == 0 { piece } else { rim_piece }
+
+    LayerSpec {
+        a_len: vec4(a, len),
+        inv_rot: rot.inverse(),
+        ease_bez: vec4(ea, ec, eb, max(slack, 0.0)),
+        shell_p: vec4(max(half_thick, 0.0), max(bevel_r, 0.0), flare_fwd, flare_side),
+        cinch_p: vec4(cinch_v_lo, cinch_v_hi, max(cinch_depth, 0.0), max(cinch_blouse, 0.0)),
+        wrap_p: vec4(wp, wd, wrap_lead, wr),
+        rim_p: vec4(max(rim_width, 0.0), max(rim_thick, 0.001), f32(rp), inv_l_wall),
+        pat,
+        piece,
+        min_clear: max(min_clear, 0.001),
+        _pad0: 0.0,
+        _pad1: 0.0,
+    }
+}
+
+/// Placeholder unused `LayerSpec`.
+pub fn empty_layer_spec() -> LayerSpec {
+    layer_spec(vec3(0.0), vec3(0.0, 0.1, 0.0), pattern_band(0.0, 0.1))
+}
+
+impl LayerSpec {
+    /// Mirrors this body-relative layer across `x = 0` for exact bilateral left/right symmetry.
+    pub fn mirrored_x(self) -> LayerSpec {
+        let a = self.a_len.xyz
+        let m_rot = mirror_x_quat(self.inv_rot.inverse())
+        LayerSpec {
+            a_len: vec4(-a.x, a.y, a.z, self.a_len.w),
+            inv_rot: m_rot.inverse(),
+            wrap_p: vec4(self.wrap_p.x, self.wrap_p.y, -self.wrap_p.z, self.wrap_p.w),
+            pat: self.pat.mirrored_x(),
+            ..self
+        }
+    }
+
+    /// Conservative maximum radial outward expansion beyond the underlying hull (m).
+    /// Note: hollow walls place their outer face at `ease_eff` (`(ease_eff - ht) + ht`), so
+    /// `half_thick` does not expand past `ease_max`.
+    pub fn max_expansion(self) -> f32 {
+        let e_mid = 0.25 * self.ease_bez.x + 0.5 * self.ease_bez.y + 0.25 * self.ease_bez.z
+        let e_max = max(max(self.ease_bez.x, self.ease_bez.z), e_mid)
+        e_max +
+            abs(self.shell_p.z) +
+            abs(self.shell_p.w) +
+            self.cinch_p.w +
+            self.wrap_p.y +
+            self.rim_p.y +
+            0.002
+    }
+
+    /// Evaluates distance only for this layer over pre-evaluated `d_under` at local `p`.
+    pub fn eval_distance(self, p: vec3, d_under: f32) -> f32 {
+        let q = self.inv_rot.rotate(p - self.a_len.xyz)
+        let (d_pat, d_v, d_cut, v_m, cos_d, cos2_d, damp) = self.pat.eval_frame_dist(q)
+        let vn = clamp(q.y / self.a_len.w, 0.0, 1.0)
+        var ease = qbez(self.ease_bez.x, self.ease_bez.y, self.ease_bez.z, vn) +
+            self.shell_p.z * cos_d +
+            self.shell_p.w * cos2_d
+
+        // Optional cinch + asymmetric gathered blousing (compact cubic Hermite).
+        if self.cinch_p.z > 1.0e-5 {
+            let vlo = self.cinch_p.x
+            let vhi = self.cinch_p.y
+            let u0 = clamp((v_m - vlo + 0.018) * 27.777778, 0.0, 1.0)
+            let u1 = clamp((vhi - v_m + 0.018) * 27.777778, 0.0, 1.0)
+            let in_band = u0 * u0 * (3.0 - 2.0 * u0) * u1 * u1 * (3.0 - 2.0 * u1)
+            let t_top = clamp((v_m - vhi) * 19.84127, 0.0, 1.0)
+            let bt = t_top * (1.0 - t_top)
+            let t_bot = clamp((vlo - v_m) * 27.777778, 0.0, 1.0)
+            let bb = t_bot * (1.0 - t_bot)
+            ease += -self.cinch_p.z * in_band + self.cinch_p.w * 16.0 * (bt * bt + 0.55 * bb * bb)
+        }
+
+        // Optional wrapped bands (asymmetric flat step ledges, zero sine waves).
+        if self.wrap_p.y > 1.0e-5 {
+            let phase = v_m / self.wrap_p.x + self.wrap_p.z * atan2(q.x, q.z) * (1.0 / TAU)
+            let f = phase - floor(phase)
+            let r = self.wrap_p.w
+            let ledge = if f < 1.0 - r { f / (1.0 - r) } else { (1.0 - f) / r }
+            ease += damp * self.wrap_p.y * ledge
+        }
+
+        let ease_eff = max(ease, self.min_clear)
+        let ht = self.shell_p.x
+        let inv_l = self.rim_p.w
+        let d_outer = (d_under - ease_eff) * inv_l
+        let d_wall = if ht > 1.0e-5 {
+            let d_mid = d_under - max(ease_eff - ht, self.min_clear)
+            (abs(d_mid) - ht) * inv_l
+        } else {
+            d_outer
+        }
+        var d = smax_lip(d_wall, d_pat, self.shell_p.y)
+
+        // Optional continuous turned-back `folded_rim` riding ONLY the opening cut boundary `d_cut == 0`
+        // (V-front lapels / collar edges), clipped cleanly within the vertical hem window `d_v`.
+        if self.rim_p.x > 1.0e-4 {
+            let rt = self.rim_p.y
+            let d_n = abs(d_outer - 0.5 * rt) - 0.5 * rt
+            let d_edge = if self.pat.open_trig.z > 0.5 { d_cut } else { d_pat }
+            let d_band = max(max(-self.rim_p.x - d_edge, d_edge - 0.002), d_v)
+            let d_rim = smax_lip(d_n, d_band, 0.0014)
+            d = min(d, d_rim)
+        }
+        d
+    }
+
+    /// Evaluates `(distance, Story)` for this layer over pre-evaluated `d_under` at local `p`.
+    pub fn eval_shaped(self, p: vec3, d_under: f32) -> (f32, Story) {
+        let q = self.inv_rot.rotate(p - self.a_len.xyz)
+        let (d_pat, d_v, d_cut, u_m, v_m, cos_d, cos2_d) = self.pat.eval_frame(q)
+        let vn = clamp(q.y / self.a_len.w, 0.0, 1.0)
+        var ease = qbez(self.ease_bez.x, self.ease_bez.y, self.ease_bez.z, vn) +
+            self.shell_p.z * cos_d +
+            self.shell_p.w * cos2_d
+        var exp_ao: f32 = 0.0
+
+        if self.cinch_p.z > 1.0e-5 {
+            let w_c: f32 = 0.018
+            let vlo = self.cinch_p.x
+            let vhi = self.cinch_p.y
+            let in_band = smoothstep(vlo - w_c, vlo + w_c, v_m) * (1.0 - smoothstep(vhi - w_c, vhi + w_c, v_m))
+            let t_top = clamp((v_m - vhi) / (2.8 * w_c), 0.0, 1.0)
+            let bell_top = 16.0 * t_top * t_top * (1.0 - t_top) * (1.0 - t_top)
+            let t_bot = clamp((vlo - v_m) / (2.0 * w_c), 0.0, 1.0)
+            let bell_bot = 16.0 * t_bot * t_bot * (1.0 - t_bot) * (1.0 - t_bot)
+            ease += -self.cinch_p.z * in_band + self.cinch_p.w * (bell_top + 0.55 * bell_bot)
+            exp_ao -= 0.24 * in_band
+            exp_ao += 0.14 * (bell_top + 0.5 * bell_bot)
+        }
+
+        if self.wrap_p.y > 1.0e-5 {
+            let rd = self.pat.inv_lip.z
+            let rho = sqrt(q.x * q.x + q.z * q.z)
+            let damp = rho / sqrt(rho * rho + rd * rd)
+            let phase = v_m / self.wrap_p.x + self.wrap_p.z * atan2(q.x, q.z) / TAU
+            let (ledge, crease) = step_ledge(phase, self.wrap_p.w)
+            ease += damp * self.wrap_p.y * ledge
+            exp_ao += 0.16 * (ledge - 0.5) - 0.36 * crease
+        }
+
+        let ease_eff = max(ease, self.min_clear)
+        let ht = self.shell_p.x
+        let inv_l = self.rim_p.w
+        let d_outer = (d_under - ease_eff) * inv_l
+        var lining_depth: f32 = 0.0
+        let d_wall = if ht > 1.0e-5 {
+            let d_mid = d_under - max(ease_eff - ht, self.min_clear)
+            // Interior face (`d_mid < 0`) receives `KEPT_DEPTH` lining signal for `LinedFabric`.
+            let inside = 1.0 - smoothstep(-ht * 0.45, ht * 0.25, d_mid)
+            lining_depth = inside * KEPT_DEPTH
+            (abs(d_mid) - ht) * inv_l
+        } else {
+            d_outer
+        }
+
+        let d_main = smax_lip(d_wall, d_pat, self.shell_p.y)
+        let edge_m = max(-d_pat, 0.0)
+        var best_d = d_main
+        var best_story = story_uv(
+            exposure: clamp(exp_ao, -0.85, 0.85),
+            depth: lining_depth,
+            uv: vec2(u_m, v_m),
+            edge: edge_m,
+            piece: self.piece,
+        )
+
+        if self.rim_p.x > 1.0e-4 {
+            let rt = self.rim_p.y
+            let d_n = abs(d_outer - 0.5 * rt) - 0.5 * rt
+            let d_edge = if self.pat.open_trig.z > 0.5 { d_cut } else { d_pat }
+            let d_band = max(max(-self.rim_p.x - d_edge, d_edge - 0.002), d_v)
+            let d_rim = smax_lip(d_n, d_band, 0.0014)
+            if d_rim < best_d {
+                best_d = d_rim
+                best_story = story_uv(
+                    exposure: clamp(exp_ao + 0.18, -0.85, 0.85),
+                    depth: KEPT_DEPTH,
+                    uv: vec2(u_m, v_m),
+                    edge: max(min(-d_edge, self.rim_p.x + d_edge), 0.0),
+                    piece: u32(self.rim_p.z + 0.5),
+                )
+            }
+        }
+        (best_d, best_story)
+    }
+}
+
+// ---- 4. Standalone Composable Operators (`GarmentLayer`, `Cinched`, `WrappedBands`, `FoldedRim`)
+
+/// Standalone body-relative `GarmentLayer<S>` wrapping any 1-Lipschitz `Surface`.
+pub struct GarmentLayer<S>: Copy + GpuData + Eq + StateHash {
+    pub under: S,
+    pub spec: LayerSpec,
+    pub cached_bound: Bound,
+}
+
+/// Builds a standalone strictly 1-Lipschitz `GarmentLayer<S>` over `under`.
+pub fn garment_layer<S: Surface + StateHash + Eq>(under: S, spec: LayerSpec) -> GarmentLayer<S> {
+    let ub = under.bound()
+    let pad = vec3(spec.max_expansion())
+    let ms = max(ub.slope * spec.rim_p.w * 0.96, 0.05)
+    GarmentLayer {
+        under,
+        spec,
+        cached_bound: Bound::boxed(ub.lo - pad, ub.hi + pad, ms),
+    }
+}
+
+impl<S: Surface + StateHash + Eq> Surface for GarmentLayer<S> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        self.spec.eval_distance(p, self.under.distance(p))
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<S: Surface + StateHash + Eq> Shaped for GarmentLayer<S> {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        if self.cached_bound.below(p) > 0.25 {
+            return (self.distance(p), plain())
+        }
+        self.spec.eval_shaped(p, self.under.distance(p))
+    }
+}
+
+/// Standalone belt/obi cinching operator (`cinched`): pinches `under` inward along `[v_lo, v_hi]`
+/// and raises asymmetric gathered blousing above and below, strictly 1-Lipschitz.
+pub struct Cinched<S>: Copy + GpuData + Eq + StateHash {
+    pub under: S,
+    pub a_w: vec4,
+    pub inv_rot: Quat,
+    pub params: vec4,
+    pub cached_bound: Bound,
+}
+
+/// Depresses `under` inward by `depth` (m) along `[v_lo, v_hi]` (m along `a -> b`) and raises
+/// gathered blousing `blouse` (m) above and below the cinched band.
+pub fn cinched<S: Surface + StateHash + Eq>(
+    under: S,
+    a: vec3,
+    b: vec3,
+    v_lo: f32,
+    v_hi: f32,
+    depth: f32,
+    blouse: f32,
+    u_hint: vec3 = vec3(1.0, 0.0, 0.0),
+) -> Cinched<S> {
+    let ab = b - a
+    let len = max(length(ab), 1.0e-4)
+    let v_dir = if length(ab) > 1.0e-6 { ab / len } else { vec3(0.0, 1.0, 0.0) }
+    let rot = frame_uv(u_hint, v_dir)
+    let w_c: f32 = 0.018
+    let d_c = max(depth, 0.0)
+    let bl = max(blouse, 0.0)
+    let gy = d_c * (0.75 / w_c) + bl * (3.08 / (2.0 * w_c))
+    let inv_l = 1.0 / ((1.0 + gy) * 1.02)
+    let ub = under.bound()
+    let pad = vec3(bl + 0.006)
+    Cinched {
+        under,
+        a_w: vec4(a, inv_l),
+        inv_rot: rot.inverse(),
+        params: vec4(v_lo, v_hi, d_c, bl),
+        cached_bound: Bound::boxed(ub.lo - pad, ub.hi + pad, max(ub.slope * inv_l * 0.96, 0.05)),
+    }
+}
+
+impl<S: Surface + StateHash + Eq> Surface for Cinched<S> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        let q = self.inv_rot.rotate(p - self.a_w.xyz)
+        let v_m = q.y
+        let w_c: f32 = 0.018
+        let vlo = self.params.x
+        let vhi = self.params.y
+        let in_band = smoothstep(vlo - w_c, vlo + w_c, v_m) * (1.0 - smoothstep(vhi - w_c, vhi + w_c, v_m))
+        let t_top = clamp((v_m - vhi) / (2.8 * w_c), 0.0, 1.0)
+        let bell_top = 16.0 * t_top * t_top * (1.0 - t_top) * (1.0 - t_top)
+        let t_bot = clamp((vlo - v_m) / (2.0 * w_c), 0.0, 1.0)
+        let bell_bot = 16.0 * t_bot * t_bot * (1.0 - t_bot) * (1.0 - t_bot)
+        let delta = -self.params.z * in_band + self.params.w * (bell_top + 0.55 * bell_bot)
+        (self.under.distance(p) - delta) * self.a_w.w
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<S: Surface + StateHash + Eq> Shaped for Cinched<S> {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        let d = self.distance(p)
+        let q = self.inv_rot.rotate(p - self.a_w.xyz)
+        let w_c: f32 = 0.018
+        let in_band = smoothstep(self.params.x - w_c, self.params.x + w_c, q.y) *
+            (1.0 - smoothstep(self.params.y - w_c, self.params.y + w_c, q.y))
+        (d, story_uv(exposure: -0.24 * in_band, depth: 0.0, uv: vec2(0.0), edge: 0.0, piece: 0))
+    }
+}
+
+/// Convenience builder for overlapping flat wrapped leather/puttee/obi strips (`GarmentLayer<S>`)
+/// with crisp asymmetric step ledges (zero sine waves).
+pub fn wrapped_bands<S: Surface + StateHash + Eq>(
+    under: S,
+    a: vec3,
+    b: vec3,
+    v_lo: f32,
+    v_hi: f32,
+    count: u32,
+    step_depth: f32,
+    base_ease: f32 = 0.005,
+    lead: f32 = 0.0,
+    piece: u32 = 7,
+    u_hint: vec3 = vec3(1.0, 0.0, 0.0),
+    r_ref: f32 = 0.08,
+) -> GarmentLayer<S> {
+    let pitch = max((v_hi - v_lo) / f32(max(count, 1)), 0.010)
+    let pat = pattern_band(v_lo, v_hi, r_ref: r_ref, r_damp: max(r_ref * 0.35, 0.014))
+    let spec = layer_spec(
+        a,
+        b,
+        pat,
+        piece: piece,
+        u_hint: u_hint,
+        ease_a: base_ease,
+        ease_m: base_ease,
+        ease_b: base_ease,
+        bevel_r: 0.002,
+        wrap_pitch: pitch,
+        wrap_depth: step_depth,
+        wrap_lead: lead,
+        wrap_ramp: 0.16,
+    )
+    garment_layer(under, spec)
+}
+
+/// Standalone turned-back lapel / collar rim (`folded_rim`) riding the cut boundary `d_pat == 0`
+/// of `spec` over `under`, strictly 1-Lipschitz.
+pub struct FoldedRim<S>: Copy + GpuData + Eq + StateHash {
+    pub under: S,
+    pub spec: LayerSpec,
+    pub width: f32,
+    pub thick: f32,
+    pub cached_bound: Bound,
+}
+
+/// Builds a standalone strictly 1-Lipschitz `FoldedRim<S>` riding the cut edge of `spec`.
+pub fn folded_rim<S: Surface + StateHash + Eq>(
+    under: S,
+    spec: LayerSpec,
+    width: f32,
+    thick: f32,
+) -> FoldedRim<S> {
+    let ub = under.bound()
+    let pad = vec3(spec.max_expansion() + max(thick, 0.002) + 0.006)
+    let ms = max(ub.slope * spec.rim_p.w * 0.96, 0.05)
+    FoldedRim {
+        under,
+        spec,
+        width: max(width, 0.004),
+        thick: max(thick, 0.0015),
+        cached_bound: Bound::boxed(ub.lo - pad, ub.hi + pad, ms),
+    }
+}
+
+impl<S: Surface + StateHash + Eq> Surface for FoldedRim<S> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        let q = self.spec.inv_rot.rotate(p - self.spec.a_len.xyz)
+        let (d_pat, d_v, d_cut, _u, _v, cos_d, cos2_d) = self.spec.pat.eval_frame(q)
+        let vn = clamp(q.y / self.spec.a_len.w, 0.0, 1.0)
+        let ease = max(
+            qbez(self.spec.ease_bez.x, self.spec.ease_bez.y, self.spec.ease_bez.z, vn) +
+                self.spec.shell_p.z * cos_d +
+                self.spec.shell_p.w * cos2_d,
+            self.spec.min_clear,
+        )
+        let d_outer = (self.under.distance(p) - ease) * self.spec.rim_p.w
+        let d_n = abs(d_outer - 0.5 * self.thick) - 0.5 * self.thick
+        let d_edge = if self.spec.pat.open_trig.z > 0.5 { d_cut } else { d_pat }
+        let d_band = max(max(-self.width - d_edge, d_edge - 0.002), d_v)
+        smax_lip(d_n, d_band, 0.0014)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<S: Surface + StateHash + Eq> Shaped for FoldedRim<S> {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        let d = self.distance(p)
+        let q = self.spec.inv_rot.rotate(p - self.spec.a_len.xyz)
+        let (d_pat, _dv, d_cut, u_m, v_m, _c1, _c2) = self.spec.pat.eval_frame(q)
+        let d_edge = if self.spec.pat.open_trig.z > 0.5 { d_cut } else { d_pat }
+        let edge_m = max(min(-d_edge, self.width + d_edge), 0.0)
+        (d, story_uv(exposure: 0.16, depth: KEPT_DEPTH, uv: vec2(u_m, v_m), edge: edge_m, piece: self.spec.piece))
+    }
+}
+
+// ---- 5. Unified Compact GPU Segment (`TailoredSegment<B, A>`) ----------------------------------
+
+/// Unified clothed anatomical segment (`<= 3.3 KiB` uniform footprint for `B=20, A=8`):
+/// stores the real `human_body` base `Sculpt<B>` ONCE, computes concavity-bridged drape hulls
+/// on the fly via `Sculpt::distance_bridged` (zero duplicate hull storage!), and composites up
+/// to 4 static zero-copy `LayerSpec`s plus an optional sculptural hardware/mask `Sculpt<A>`.
+/// Every layer writes its material `piece`, intrinsic `(u, v)`, `edge`, and `depth` into `Story`.
+pub struct TailoredSegment<const B: u32, const A: u32>: Copy + GpuData + Eq + StateHash {
+    pub body: Sculpt<B>,
+    pub l0: LayerSpec,
+    pub l1: LayerSpec,
+    pub l2: LayerSpec,
+    pub l3: LayerSpec,
+    pub accent: Sculpt<A>,
+    pub layer_count: u32,
+    pub body_piece: u32,
+    pub accent_piece: u32,
+    pub accent_join: f32,
+    pub drape_slack: f32,
+    /// Optional sagittal midline clip: `> 0` clips to `p.x >= midline_clip` (left limb inseam),
+    /// `< 0` clips to `p.x <= midline_clip` (right limb inseam), `0` disables clipping.
+    pub midline_clip: f32,
+    pub cached_bound: Bound,
+}
+
+/// Builds a unified `TailoredSegment<B, A>` with exact conservative `Bound`.
+pub fn tailored_segment<const B: u32, const A: u32>(
+    body: Sculpt<B>,
+    accent: Sculpt<A>,
+    l0: LayerSpec = empty_layer_spec(),
+    l1: LayerSpec = empty_layer_spec(),
+    l2: LayerSpec = empty_layer_spec(),
+    l3: LayerSpec = empty_layer_spec(),
+    layer_count: u32 = 0,
+    body_piece: u32 = 0,
+    accent_piece: u32 = 8,
+    accent_join: f32 = 0.0,
+    midline_clip: f32 = 0.0,
+) -> TailoredSegment<B, A> {
+    let lc = min(layer_count, 4)
+    var b = body.bound()
+    var max_slack: f32 = 0.0
+    var max_exp: f32 = 0.0
+    var min_inv_l: f32 = 1.0
+    if lc > 0 {
+        max_slack = max(max_slack, l0.ease_bez.w)
+        max_exp = max(max_exp, l0.max_expansion())
+        min_inv_l = min(min_inv_l, l0.rim_p.w)
+    }
+    if lc > 1 {
+        max_slack = max(max_slack, l1.ease_bez.w)
+        max_exp = max(max_exp, l1.max_expansion())
+        min_inv_l = min(min_inv_l, l1.rim_p.w)
+    }
+    if lc > 2 {
+        max_slack = max(max_slack, l2.ease_bez.w)
+        max_exp = max(max_exp, l2.max_expansion())
+        min_inv_l = min(min_inv_l, l2.rim_p.w)
+    }
+    if lc > 3 {
+        max_slack = max(max_slack, l3.ease_bez.w)
+        max_exp = max(max_exp, l3.max_expansion())
+        min_inv_l = min(min_inv_l, l3.rim_p.w)
+    }
+    if lc > 0 {
+        let br_b = if max_slack > 1.0e-5 && body.count > 1 { body.bridged(max_slack).bound() } else { body.bound() }
+        let pad = vec3(max_exp)
+        var lo = br_b.lo - pad
+        var hi = br_b.hi + pad
+        if midline_clip > 0.0 {
+            lo.x = max(lo.x, midline_clip)
+        } else if midline_clip < 0.0 {
+            hi.x = min(hi.x, midline_clip)
+        }
+        let lb = Bound::boxed(lo, hi, max(br_b.slope * min_inv_l * 0.96, 0.05))
+        b = b.and(lb)
+    }
+    if accent.count > 0 {
+        let ab = accent.bound()
+        let pad = vec3(0.30 * max(accent_join, 0.0) + 0.002)
+        b = b.and(Bound::boxed(ab.lo - pad, ab.hi + pad, ab.slope))
+    }
+    if midline_clip > 0.0 {
+        b = Bound::boxed(vec3(max(b.lo.x, midline_clip), b.lo.y, b.lo.z), b.hi, b.slope)
+    } else if midline_clip < 0.0 {
+        b = Bound::boxed(b.lo, vec3(min(b.hi.x, midline_clip), b.hi.y, b.hi.z), b.slope)
+    }
+    TailoredSegment {
+        body,
+        l0,
+        l1,
+        l2,
+        l3,
+        accent,
+        layer_count: lc,
+        body_piece,
+        accent_piece,
+        accent_join: max(accent_join, 0.0),
+        drape_slack: max_slack,
+        midline_clip,
+        cached_bound: b,
+    }
+}
+
+impl<const B: u32, const A: u32> Surface for TailoredSegment<B, A> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        let (d_body, d_hull) = self.body.distance_and_bridged(p, self.drape_slack)
+        var d = d_body
+        if self.layer_count > 0 {
+            d = min(d, self.l0.eval_distance(p, d_hull))
+            if self.layer_count > 1 {
+                d = min(d, self.l1.eval_distance(p, d_hull))
+                if self.layer_count > 2 {
+                    d = min(d, self.l2.eval_distance(p, d_hull))
+                    if self.layer_count > 3 {
+                        d = min(d, self.l3.eval_distance(p, d_hull))
+                    }
+                }
+            }
+        }
+        if self.accent.count > 0 {
+            let da = self.accent.distance(p)
+            if self.accent_join > 1.0e-5 {
+                let h = max(self.accent_join - abs(d - da), 0.0)
+                d = min(d, da) - h * h * (0.25 / self.accent_join)
+            } else {
+                d = min(d, da)
+            }
+        }
+        if self.midline_clip > 0.0 {
+            d = max(d, self.midline_clip - p.x)
+        } else if self.midline_clip < 0.0 {
+            d = max(d, p.x - self.midline_clip)
+        }
+        d
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let b = self.cached_bound.below(p)
+        if b >= most {
+            return b
+        }
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        self.cached_bound
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.0
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        stepped_near(self, b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        _first: u32,
+    ) -> Pruned {
+        stepped(self, over, at, stretch, live)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let _ = (over, at, live, first)
+        to.out(slope_lip(self.distance(to.at), 1.0, to.rad()))
+    }
+}
+
+impl<const B: u32, const A: u32> Shaped for TailoredSegment<B, A> {
+    fn shaped(self, p: vec3) -> (f32, Story) {
+        if self.cached_bound.below(p) > 0.25 {
+            return (self.distance(p), plain())
+        }
+        let (d_body, sb_raw, d_hull) = self.body.shaped_and_bridged(p, self.drape_slack)
+        var best_d = d_body
+        var best_story = Story { piece: self.body_piece, ..sb_raw }
+
+        if self.layer_count > 0 {
+            let (d0, st0) = self.l0.eval_shaped(p, d_hull)
+            if d0 < best_d {
+                best_d = d0
+                best_story = st0
+            }
+            if self.layer_count > 1 {
+                let (d1, st1) = self.l1.eval_shaped(p, d_hull)
+                if d1 < best_d {
+                    best_d = d1
+                    best_story = st1
+                }
+                if self.layer_count > 2 {
+                    let (d2, st2) = self.l2.eval_shaped(p, d_hull)
+                    if d2 < best_d {
+                        best_d = d2
+                        best_story = st2
+                    }
+                    if self.layer_count > 3 {
+                        let (d3, st3) = self.l3.eval_shaped(p, d_hull)
+                        if d3 < best_d {
+                            best_d = d3
+                            best_story = st3
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.accent.count > 0 {
+            let (da, sa_raw) = self.accent.shaped(p)
+            if da < best_d {
+                best_story = Story { piece: self.accent_piece, ..sa_raw }
+            }
+            if self.accent_join > 1.0e-5 {
+                let h = max(self.accent_join - abs(best_d - da), 0.0)
+                best_d = min(best_d, da) - h * h * (0.25 / self.accent_join)
+            } else {
+                best_d = min(best_d, da)
+            }
+        }
+        if self.midline_clip > 0.0 {
+            best_d = max(best_d, self.midline_clip - p.x)
+        } else if self.midline_clip < 0.0 {
+            best_d = max(best_d, p.x - self.midline_clip)
+        }
+        (best_d, best_story)
+    }
+}
+
+impl<const B: u32, const A: u32> TailoredSegment<B, A> {
+    /// Mirrors this entire clothed anatomical segment across `x = 0` for bilateral L/R limbs.
+    pub fn mirrored_x(self) -> TailoredSegment<B, A> {
+        tailored_segment::<B, A>(
+            self.body.mirrored_x(),
+            self.accent.mirrored_x(),
+            l0: self.l0.mirrored_x(),
+            l1: self.l1.mirrored_x(),
+            l2: self.l2.mirrored_x(),
+            l3: self.l3.mirrored_x(),
+            layer_count: self.layer_count,
+            body_piece: self.body_piece,
+            accent_piece: self.accent_piece,
+            accent_join: self.accent_join,
+            midline_clip: -self.midline_clip,
+        )
+    }
+}
+
+/// Fast single-sample dressed garment segment (`Field<Substance>`) for `Store` / `Sight::draw_beside`.
+/// Evaluates `Finish::at` once per pixel (zero 4x Toksvig multi-sample blowup in `finish_fs`) and
+/// advertises exact `lip = 1.0` and tight work budgets.
+pub struct DressedSegment<const B: u32, const A: u32, M>: Copy + GpuData + Eq + StateHash {
+    pub shape: TailoredSegment<B, A>,
+    pub finish: M,
+    pub has_metal: bool,
+}
+
+/// Wraps a `TailoredSegment<B, A>` in a `Finish` for `Store` rendering.
+pub fn dressed_segment<const B: u32, const A: u32, M: Finish>(
+    shape: TailoredSegment<B, A>,
+    finish: M,
+    has_metal: bool = false,
+) -> DressedSegment<B, A, M> {
+    DressedSegment { shape, finish, has_metal }
+}
+
+impl<const B: u32, const A: u32, M: Finish> Surface for DressedSegment<B, A, M> {
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 {
+        self.shape.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.shape.distance_within(p, most)
+    }
+
+    fn bound(self) -> Bound {
+        self.shape.bound()
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.shape.lipschitz(near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.shape.interval_near(b)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.shape.pruned(over, at, stretch, live, first)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.shape.slope_box(over, at, to, live, first)
+    }
+}
+
+impl<const B: u32, const A: u32, M: Finish> Field<Substance> for DressedSegment<B, A, M> {
+    fn uniform(self, _over: Box3) -> bool {
+        false
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, Substance) {
+        let (d, s) = self.shape.shaped(p)
+        (d, self.finish.at(p, s))
+    }
+
+    fn channels(self, p: vec3) -> Substance {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, _width: vec3) -> Substance {
+        self.channels(p)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FieldFacts::asserted(
+            lip: 1.0,
+            may_transmit: self.finish.may_transmit(),
+            may_emit: self.finish.may_emit(),
+            may_coat: true,
+            may_subsurface: true,
+            may_micro: self.finish.may_micro(),
+            channels_proven: true,
+            may_bump: true,
+            distance_work: 512,
+            channels_work: 900,
+            may_metal: self.has_metal,
+            may_ior_vary: true,
+        )
+    }
+}
+
+// ---- tests --------------------------------------------------------------------------------------
+
+fn test_torso_hull() -> Sculpt<6> {
+    sculpt::<6>()
+        .add_mass(vec3(0.0, 1.28, -0.01), vec3(0.145, 0.16, 0.098), taper: 0.14, k: 0.0)
+        .add_mass(vec3(0.0, 1.06, -0.005), vec3(0.120, 0.12, 0.088), taper: -0.06, k: 0.020)
+        .carve_stroke(vec3(0.0, 1.15, 0.088), vec3(0.0, 1.40, 0.088), r_a: 0.014, r_m: 0.016, r_b: 0.012, k: 0.008)
+}
+
+@test
+fn garment_primitives_are_strictly_1_lipschitz_and_sound() {
+    let body = test_torso_hull()
+    let hull = drape_hull(body, slack: 0.014)
+    verify_surface_soundness(hull, "drape_hull")
+
+    // 1. Open V-front hollow coat layer with turned-back lapel rim.
+    let v_pat = pattern_2d(
+        v_lo: 0.02,
+        v_hi: 0.36,
+        bot_tilt: 0.02,
+        top_tilt: -0.02,
+        open_angle: 0.0,
+        open_a: 0.12,
+        open_m: 0.34,
+        open_b: 0.56,
+        open_v_lo: 0.08,
+        open_v_hi: 0.42,
+        r_ref: 0.15,
+        r_damp: 0.035,
+        r_cap: 0.32,
+    )
+    let coat_spec = layer_spec(
+        vec3(0.0, 1.02, -0.01),
+        vec3(0.0, 1.44, -0.01),
+        v_pat,
+        piece: 5,
+        ease_a: 0.016,
+        ease_m: 0.018,
+        ease_b: 0.014,
+        slack: 0.014,
+        half_thick: 0.0025,
+        bevel_r: 0.002,
+        rim_width: 0.030,
+        rim_thick: 0.004,
+    )
+    let coat = garment_layer(hull, coat_spec)
+    verify_surface_soundness(coat, "garment_layer_hollow_v_coat")
+
+    // 2. Standalone FoldedRim riding the cut boundary of `coat_spec`.
+    let lapel = folded_rim(hull, coat_spec, width: 0.030, thick: 0.004)
+    verify_surface_soundness(lapel, "folded_rim_lapel")
+
+    // 3. Standalone Cinched operator (waist cinch + blousing).
+    let cinched_tunic = cinched(
+        hull,
+        vec3(0.0, 0.96, -0.01),
+        vec3(0.0, 1.40, -0.01),
+        v_lo: 0.04,
+        v_hi: 0.12,
+        depth: 0.008,
+        blouse: 0.012,
+    )
+    verify_surface_soundness(cinched_tunic, "cinched_tunic")
+
+    // 4. Standalone WrappedBands (crisp asymmetric leather/puttee step ledges, helical lead = 1).
+    let puttees = wrapped_bands(
+        hull,
+        vec3(0.0, 1.02, -0.01),
+        vec3(0.0, 1.24, -0.01),
+        v_lo: 0.0,
+        v_hi: 0.22,
+        count: 6,
+        step_depth: 0.003,
+        base_ease: 0.007,
+        lead: 1.0,
+        r_ref: 0.13,
+    )
+    verify_surface_soundness(puttees, "wrapped_bands_helical")
+}
+
+@test
+@fuel(2 ** 40)
+fn tailored_and_dressed_segments_are_sound() {
+    let body = test_torso_hull()
+    let v_pat = pattern_2d(
+        v_lo: 0.02,
+        v_hi: 0.36,
+        bot_tilt: 0.02,
+        top_tilt: -0.02,
+        open_angle: 0.0,
+        open_a: 0.12,
+        open_m: 0.34,
+        open_b: 0.56,
+        open_v_lo: 0.08,
+        open_v_hi: 0.42,
+        r_ref: 0.15,
+        r_damp: 0.035,
+        r_cap: 0.32,
+    )
+    let coat_spec = layer_spec(
+        vec3(0.0, 1.02, -0.01),
+        vec3(0.0, 1.44, -0.01),
+        v_pat,
+        piece: 5,
+        ease_a: 0.016,
+        ease_m: 0.018,
+        ease_b: 0.014,
+        slack: 0.014,
+        half_thick: 0.0025,
+        bevel_r: 0.002,
+        rim_width: 0.030,
+        rim_thick: 0.004,
+    )
+    // 5. Unified TailoredSegment combining real body + fitted tunic + hollow V-coat + obi wrap.
+    let tunic_spec = layer_spec(
+        vec3(0.0, 1.00, -0.01),
+        vec3(0.0, 1.44, -0.01),
+        pattern_band(0.0, 0.42, r_ref: 0.14),
+        piece: 2,
+        ease_a: 0.007,
+        ease_m: 0.008,
+        ease_b: 0.007,
+        slack: 0.010,
+        cinch_v_lo: 0.01,
+        cinch_v_hi: 0.08,
+        cinch_depth: 0.004,
+        cinch_blouse: 0.009,
+    )
+    let obi_spec = layer_spec(
+        vec3(0.0, 1.00, -0.01),
+        vec3(0.0, 1.12, -0.01),
+        pattern_band(0.0, 0.10, r_ref: 0.14),
+        piece: 7,
+        ease_a: 0.013,
+        ease_m: 0.013,
+        ease_b: 0.013,
+        slack: 0.012,
+        wrap_pitch: 0.026,
+        wrap_depth: 0.003,
+    )
+    let seg = tailored_segment::<6, 4>(
+        body,
+        sculpt::<4>(),
+        l0: tunic_spec,
+        l1: coat_spec,
+        l2: obi_spec,
+        layer_count: 3,
+    )
+    verify_surface_soundness(seg, "tailored_segment_unified")
+
+    // Verify zero pokethrough on covered back torso: garment is strictly outside body!
+    let p_back = vec3(0.0, 1.28, -0.115)
+    assert(seg.distance(p_back) < body.distance(p_back) - 0.005, "tailored coat must clear body hull")
+    // Verify intrinsic (u, v) and edge are populated on the coat layer.
+    let (_, st_back) = seg.shaped(vec3(0.0, 1.28, -0.130))
+    assert(st_back.piece == 5, f"expected coat piece 5, got {st_back.piece}")
+    assert(dot(st_back.uv, st_back.uv) > 1.0e-4, f"expected non-zero intrinsic uv, got {st_back.uv}")
+    assert(st_back.edge > 0.01, f"expected positive inward hem distance, got {st_back.edge}")
+
+    // Verify flat 2D Pattern2D swallowtail distance_2d.
+    let tail_pat = pattern_2d(
+        v_lo: 0.0,
+        v_hi: 0.55,
+        u_half_a: 0.14,
+        u_half_b: 0.22,
+        notch_depth: 0.10,
+        notch_width: 0.07,
+    )
+    assert(tail_pat.distance_2d(0.0, 0.25) < -0.10, "center of panel is inside")
+    assert(tail_pat.distance_2d(0.0, 0.52) > 0.01, "swallowtail V-notch is trimmed away")
+    assert(tail_pat.distance_2d(0.14, 0.52) < -0.01, "swallowtail tips remain inside")
+
+    // Verify DressedSegment field soundness (channels + distance + Lipschitz).
+    let dressed_seg = dressed_segment(seg, TestGarmentFinish {})
+    verify_field_soundness(dressed_seg, "dressed_segment_unified")
+}
+
+struct TestGarmentFinish: Copy + GpuData + Eq + StateHash {}
+
+impl Finish for TestGarmentFinish {
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    fn may_micro(self) -> bool {
+        false
+    }
+
+    fn at(self, _p: vec3, s: Story) -> Substance {
+        let base = if s.piece == 5 { vec3(0.06, 0.07, 0.09) } else { vec3(0.18, 0.14, 0.12) }
+        Substance { roughness: 0.78, ior: 1.54, subsurface: 0.08, ..lambert(base) }
+    }
+}

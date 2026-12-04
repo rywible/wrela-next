@@ -425,8 +425,9 @@ impl<const N: u32> Sculpt<N> {
         out.count += 1
         if f.blend.w > 0.0 {
             let (flo, fhi) = form_box_extents(f)
-            // Polynomial `smin(a, b, k)` can bulge outward by at most `0.25 * k`.
-            let pad = vec3(0.30 * f.blend.x + 0.002)
+            // Polynomial `smin(a, b, k)` can bulge outward by at most `0.25 * k`; the first form
+            // has no prior form to blend with so it needs only the 2 mm safety margin.
+            let pad = if out.count == 1 { vec3(0.002) } else { vec3(0.30 * f.blend.x + 0.002) }
             out.lo = min(out.lo, flo - pad)
             out.hi = max(out.hi, fhi + pad)
             out.min_slope = min(out.min_slope, form_min_slope(f) * 0.98)
@@ -704,6 +705,151 @@ impl<const N: u32> Sculpt<N> {
             out = out.push(nf)
         }
         out
+    }
+
+    /// Returns a concavity-bridged drape hull of `self`: drops negative carvings (`op_sign < 0`)
+    /// and inflates additive blend widths `k` by `slack` (m), so cloth draped over `self` spans
+    /// anatomical hollows (sternum groove, spine furrow, deltopectoral groove) while staying taut
+    /// across bony landmarks. Strictly 1-Lipschitz everywhere in R³.
+    pub fn bridged(self, slack: f32) -> Sculpt<N> {
+        let s = max(slack, 0.0)
+        var out = sculpt::<N>()
+        for i in 0..self.count {
+            let f = self.forms[i]
+            if f.blend.w > 0.0 {
+                var nf = f
+                let kk = f.blend.x + s
+                let q_inv_k = if kk > 1.0e-5 { 0.25 / kk } else { 0.0 }
+                nf.blend = vec4(kk, f.blend.y, q_inv_k, 1.0)
+                out = out.push(nf)
+            }
+        }
+        out
+    }
+
+    /// Evaluates both the exact sculpted distance `d_raw` and the concavity-bridged drape hull
+    /// distance `d_bridged` in ONE single pass over `forms` (evaluating `eval_form` only once per
+    /// form!). Strictly 1-Lipschitz for both outputs.
+    pub fn distance_and_bridged(self, p: vec3, slack: f32) -> (f32, f32) {
+        if self.count == 0 {
+            return (1.0e9, 1.0e9)
+        }
+        let s = max(slack, 0.0)
+        var d_raw = eval_form(self.forms[0], p)
+        var d_br = if self.forms[0].blend.w > 0.0 { d_raw } else { 1.0e9 }
+        var any_br = self.forms[0].blend.w > 0.0
+        for i in 1..N {
+            if i >= self.count {
+                break
+            }
+            let f = self.forms[i]
+            let df = eval_form(f, p)
+            let sgn = f.blend.w
+            let sd = sgn * d_raw
+            let h = max(f.blend.x - abs(sd - df), 0.0)
+            d_raw = sgn * (min(sd, df) - h * h * f.blend.z)
+            if sgn > 0.0 {
+                if !any_br {
+                    d_br = df
+                    any_br = true
+                } else {
+                    let kb = f.blend.x + s
+                    if kb > 1.0e-5 {
+                        let hb = max(kb - abs(d_br - df), 0.0)
+                        d_br = min(d_br, df) - hb * hb * (0.25 / kb)
+                    } else {
+                        d_br = min(d_br, df)
+                    }
+                }
+            }
+        }
+        (d_raw, d_br)
+    }
+
+    /// Evaluates `(d_raw, story_raw, d_bridged)` in ONE single pass over `forms`.
+    pub fn shaped_and_bridged(self, p: vec3, slack: f32) -> (f32, Story, f32) {
+        if self.count == 0 {
+            return (1.0e9, plain(), 1.0e9)
+        }
+        let s = max(slack, 0.0)
+        var d_raw = eval_form(self.forms[0], p)
+        var d_br = if self.forms[0].blend.w > 0.0 { d_raw } else { 1.0e9 }
+        var any_br = self.forms[0].blend.w > 0.0
+        var recess = 0.0
+        var crease = 0.0
+        for i in 1..N {
+            if i >= self.count {
+                break
+            }
+            let f = self.forms[i]
+            let df = eval_form(f, p)
+            let k = f.blend.x
+            let q_inv_k = f.blend.z
+            let sgn = f.blend.w
+            let sd = sgn * d_raw
+            let h = max(k - abs(sd - df), 0.0)
+            let nh = h * 4.0 * q_inv_k
+            let nh2 = nh * nh
+            let nh4 = nh2 * nh2
+            let tight = min(nh4 * (q_inv_k * 0.028), nh4)
+            crease = max(crease, tight * sgn)
+            let neg_minus_d = -df - d_raw
+            let t_cut = clamp(neg_minus_d * 60.0 + 0.35, 0.0, 1.0)
+            let cut = t_cut * t_cut * (3.0 - 2.0 * t_cut)
+            let is_cavity = if f.kind == KIND_FACET { 0.0 } else { 1.0 }
+            recess = max(recess, -(cut * clamp(max(neg_minus_d, 0.0), 0.0, 0.010) * sgn * is_cavity))
+            d_raw = sgn * (min(sd, df) - h * h * q_inv_k)
+            if sgn > 0.0 {
+                if !any_br {
+                    d_br = df
+                    any_br = true
+                } else {
+                    let kb = k + s
+                    if kb > 1.0e-5 {
+                        let hb = max(kb - abs(d_br - df), 0.0)
+                        d_br = min(d_br, df) - hb * hb * (0.25 / kb)
+                    } else {
+                        d_br = min(d_br, df)
+                    }
+                }
+            }
+        }
+        let exp = -clamp(crease * 0.22 + recess * 28.0, 0.0, 0.55)
+        (d_raw, story(exposure: exp, depth: recess), d_br)
+    }
+
+    /// Evaluates the concavity-bridged drape hull distance directly from `self` without storing a
+    /// duplicate `Sculpt<N>` copy (zero extra GPU uniform bytes!). Strictly 1-Lipschitz and
+    /// bit-identical to `self.bridged(slack).distance(p)`.
+    pub fn distance_bridged(self, p: vec3, slack: f32) -> f32 {
+        if self.count == 0 {
+            return 1.0e9
+        }
+        let s = max(slack, 0.0)
+        var d: f32 = 1.0e9
+        var any = false
+        for i in 0..N {
+            if i >= self.count {
+                break
+            }
+            let f = self.forms[i]
+            if f.blend.w > 0.0 {
+                let df = eval_form(f, p)
+                if !any {
+                    d = df
+                    any = true
+                } else {
+                    let k = f.blend.x + s
+                    if k > 1.0e-5 {
+                        let h = max(k - abs(d - df), 0.0)
+                        d = min(d, df) - h * h * (0.25 / k)
+                    } else {
+                        d = min(d, df)
+                    }
+                }
+            }
+        }
+        d
     }
 
     /// Evaluates the sculpted clay distance and sculptural `Story` (carved recess depth and crease
@@ -1087,4 +1233,8 @@ fn a_sculpt_is_sound_and_mirrors_cleanly() {
     }
     verify_surface_soundness(s, "sculpt_sample")
     verify_surface_soundness(left, "layered_sculpt_sample")
+    let br = s.bridged(0.015)
+    assert(abs(br.distance(vec3(0.035, 0.04, 0.085)) - s.distance_bridged(vec3(0.035, 0.04, 0.085), 0.015)) < 1.0e-5, "distance_bridged matches bridged()")
+    assert(br.distance(vec3(0.035, 0.04, 0.072)) < s.distance(vec3(0.035, 0.04, 0.072)), "bridged hull spans carved hollow")
+    verify_surface_soundness(br, "sculpt_bridged")
 }

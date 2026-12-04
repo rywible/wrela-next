@@ -354,7 +354,40 @@ fn ggx_ms_env(f0: vec3, a: f32, ndv: f32) -> vec3 {
     f_ms_col * (1.0 - ev)
 }
 
+/// Estevez & Kulla (SIGGRAPH 2017) Charlie microfacet normal distribution `D_charlie(ndh, r)` for
+/// grazing microfiber retroreflection on wool, linen, velvet, and silk.
+pub fn charlie_d(ndh: f32, r: f32) -> f32 {
+    let inv_r = 1.0 / max(r, 0.12)
+    let cos2h = clamp(ndh * ndh, 0.0, 1.0)
+    let sin2h = max(1.0 - cos2h, 0.0078125)
+    (2.0 + inv_r) * pow(sin2h, inv_r * 0.5) / (2.0 * PI)
+}
+
+/// Ashikhmin-Premoze / Estevez-Kulla grazing microfiber visibility term `V = 1 / (4(ndl + ndv - ndl*ndv))`.
+pub fn charlie_v(ndl: f32, ndv: f32) -> f32 {
+    1.0 / max(4.0 * (ndl + ndv - ndl * ndv), 0.15)
+}
+
 impl Substance {
+    /// Physical microfiber grazing sheen strength (`0..1`) derived cleanly from woven-textile
+    /// optical properties (`ior >= 1.51`, `subsurface > 0.02`, `roughness >= 0.38`, dielectric,
+    /// opaque, uncoated): zero on clay, leather, wood, stone, glass, porcelain, and metals;
+    /// active on woven wool, linen, velvet, and satin silk.
+    pub fn fiber_sheen_weight(self) -> f32 {
+        if self.metallic > 0.02 || self.transmission > 0.02 || self.coat > 0.05 || self.subsurface <= 0.02 || self.ior <= 1.51 || self.roughness <= 0.38 {
+            return 0.0
+        }
+        let w_ior = smoothstep(1.51, 1.545, self.ior)
+        let w_sub = smoothstep(0.02, 0.12, self.subsurface)
+        let w_rgh = smoothstep(0.38, 0.55, self.roughness)
+        w_ior * w_sub * w_rgh * (1.0 - clamp(self.coat * 20.0, 0.0, 1.0))
+    }
+
+    /// Microfiber grazing retroreflection tint: desaturated luminous rim over the dyed yarn.
+    fn fiber_sheen_tint(self) -> vec3 {
+        let base_lift = clamp(self.albedo * 1.45 + vec3(0.06), vec3(0.06), vec3(0.75))
+        mix(base_lift, vec3(0.62, 0.61, 0.60), 0.32)
+    }
     /// Base reflectance `F0` and Fresnel active weight (`0.0` only for pure vacuum-matched matte).
     pub fn f0(self) -> vec3 {
         let f0_d = ior_to_f0(max(self.ior, 1.0))
@@ -420,6 +453,13 @@ impl Substance {
             (1.0 - clamp(self.metallic, 0.0, 1.0)) *
             (1.0 - clamp(self.transmission, 0.0, 1.0))
         var brdf = self.albedo * (kd * ONE_OVER_PI) + spec
+        let sheen_w = self.fiber_sheen_weight()
+        if sheen_w > 1.0e-4 {
+            let sr = clamp(mix(0.65, 0.34, sheen_w), 0.25, 0.85)
+            let sh = self.fiber_sheen_tint() * (sheen_w * 0.28 * charlie_d(ndh, sr) * charlie_v(max(ndl, 1.0e-4), ndv))
+            let g_att = 1.0 - sheen_w * 0.22 * (1.0 - ndv) * (1.0 - ndv)
+            brdf = brdf * g_att + sh
+        }
 
         // Optional clearcoat dielectric glaze (fixed IOR 1.5, glossy alpha = 0.04). What lies under
         // it gets the light the coat lets through on the way in and on the way out (its Fresnel
@@ -521,6 +561,10 @@ impl Substance {
         let f = self.fresnel(self.f0(), vdh) * sw
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
         var diff = self.albedo * (kd * ONE_OVER_PI)
+        let sheen_w = self.fiber_sheen_weight()
+        if sheen_w > 1.0e-4 {
+            diff *= 1.0 - sheen_w * 0.22 * (1.0 - ndv) * (1.0 - ndv)
+        }
         if self.coat > 1.0e-4 {
             let k = clamp(self.coat, 0.0, 1.0)
             let fc_in = fresnel_schlick(vec3(0.04), ndl).x * k
@@ -561,6 +605,11 @@ impl Substance {
         var spec = f * (ggx_d(ndh, a2_p) * ggx_v(max(ndl, 1.0e-4), ndv, a2))
         if self.metallic > 0.01 || self.ior > 1.8 {
             spec += ggx_ms_direct(f0, a, ndv, max(ndl, 1.0e-4)) * sw
+        }
+        let sheen_w = self.fiber_sheen_weight()
+        if sheen_w > 1.0e-4 {
+            let sr = clamp(mix(0.65, 0.34, sheen_w), 0.25, 0.85)
+            spec += self.fiber_sheen_tint() * (sheen_w * 0.28 * charlie_d(ndh, sr) * charlie_v(max(ndl, 1.0e-4), ndv))
         }
 
         if self.coat > 1.0e-4 {
@@ -622,6 +671,12 @@ impl Substance {
         let kd = (vec3(1.0) - f) * (1.0 - clamp(self.metallic, 0.0, 1.0)) * keep
         let spec_env = self.ambient_spec_weight(ndv)
         var out = self.albedo * kd * (irradiance * ONE_OVER_PI) + glossy * spec_env
+        let sheen_w = self.fiber_sheen_weight()
+        if sheen_w > 1.0e-4 {
+            let omv = clamp(1.0 - ndv, 0.0, 1.0)
+            let g_rim = omv * omv * sqrt(omv)
+            out = out * (1.0 - sheen_w * 0.18 * g_rim) + self.fiber_sheen_tint() * (irradiance * ONE_OVER_PI) * (sheen_w * 0.48 * g_rim)
+        }
         if self.coat > 1.0e-4 {
             let fc = fresnel_schlick(vec3(0.04), ndv).x * clamp(self.coat, 0.0, 1.0)
             out = out * ((1.0 - fc) * (1.0 - fc)) + sharp * fc
@@ -901,4 +956,37 @@ fn airy_thin_film_is_spectral_bounded_and_continuous() {
     // Grazing incidence approaches 1.0 without exceeding it.
     let graze = fresnel_airy(vec3(0.85, 0.65, 0.3), 1.5, 1.0, 420.0, 0.01)
     assert(graze.x > 0.9 && graze.x <= 1.0 && graze.y <= 1.0 && graze.z <= 1.0, f"grazing {graze}")
+}
+
+@test
+fn charlie_microfiber_sheen_activates_only_on_woven_textiles() {
+    let wool = Substance {
+        roughness: 0.86,
+        ior: 1.55,
+        subsurface: 0.09,
+        ..lambert(vec3(0.06, 0.065, 0.08))
+    }
+    let clay = Substance { roughness: 0.72, ior: 1.48, subsurface: 0.0, ..lambert(vec3(0.42, 0.35, 0.30)) }
+    let leather = Substance { roughness: 0.52, ior: 1.48, subsurface: 0.02, ..lambert(vec3(0.06, 0.05, 0.05)) }
+    let metal = Substance { roughness: 0.45, metallic: 1.0, ior: 1.6, subsurface: 0.0, ..lambert(vec3(0.8, 0.6, 0.3)) }
+    let porcelain = Substance { roughness: 0.50, ior: 1.56, subsurface: 0.08, coat: 0.45, ..lambert(vec3(0.7)) }
+
+    assert(wool.fiber_sheen_weight() > 0.4, f"wool sheen weight {wool.fiber_sheen_weight()}")
+    assert(clay.fiber_sheen_weight() == 0.0, "clay must have zero fiber sheen")
+    assert(leather.fiber_sheen_weight() == 0.0, "leather must have zero fiber sheen")
+    assert(metal.fiber_sheen_weight() == 0.0, "metal must have zero fiber sheen")
+    assert(porcelain.fiber_sheen_weight() == 0.0, "coated porcelain must have zero fiber sheen")
+
+    let n = vec3(0.0, 1.0, 0.0)
+    // Grazing retroreflection (`from` and `to` both at grazing incidence -> small ndh, large sin(theta_h)).
+    let to_grazing = normalize(vec3(0.95, 0.30, 0.0))
+    let from_rim = normalize(vec3(0.88, 0.46, 0.0))
+    let wool_spec = wool.scatters_spec(n, from_rim, to_grazing, 0.0)
+    let no_sheen_wool = Substance { ior: 1.50, subsurface: 0.0, ..wool }
+    let plain_spec = no_sheen_wool.scatters_spec(n, from_rim, to_grazing, 0.0)
+    assert(wool_spec.x > plain_spec.x + 0.01, f"grazing microfiber sheen should boost rim: {wool_spec} vs {plain_spec}")
+    assert(wool_spec.x < 1.5 && wool_spec.y < 1.5 && wool_spec.z < 1.5, f"sheen bounded: {wool_spec}")
+    let amb_wool = wool.ambient(n, to_grazing, vec3(0.5), vec3(0.5), vec3(0.5))
+    let amb_plain = no_sheen_wool.ambient(n, to_grazing, vec3(0.5), vec3(0.5), vec3(0.5))
+    assert(amb_wool.x > amb_plain.x + 0.005, f"ambient grazing sheen active: {amb_wool} vs {amb_plain}")
 }
