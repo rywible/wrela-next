@@ -437,6 +437,7 @@ impl TargetLimits {
             screen: 0,
             headroom: 1000,
             epoch: 0,
+            vram_budget_mib: 512,
         },
         storage_buffers_per_stage: 8,
         sampled_textures_per_stage: 16,
@@ -505,6 +506,9 @@ pub struct Limits {
     /// every buffer and texture is there at its handle and size, zeroed. Not the device's: the
     /// host's count.
     pub epoch: u32,
+    /// Physical GPU VRAM budget tier in MiB ([`VRAM_BUDGET_LIMIT`]): 1024 desktop, 512 8 GiB
+    /// laptop/integrated, 256 ultra-constrained fallback.
+    pub vram_budget_mib: u32,
 }
 
 impl Limits {
@@ -575,6 +579,7 @@ impl Limits {
             SCREEN_LIMIT => self.screen,
             HEADROOM_LIMIT => self.headroom,
             EPOCH_LIMIT => self.epoch,
+            VRAM_BUDGET_LIMIT => self.vram_budget_mib,
             _ => 0,
         }
     }
@@ -600,6 +605,9 @@ pub const EPOCH_LIMIT: u32 = 16;
 
 /// `wrela.limit`'s index of the display's headroom (`std::gpu::headroom`), in thousandths.
 pub const HEADROOM_LIMIT: u32 = 15;
+
+/// `wrela.limit`'s index of the physical GPU VRAM budget tier in MiB (`std::gpu::limits().vram_budget_mib`).
+pub const VRAM_BUDGET_LIMIT: u32 = 18;
 
 /// The optional WebGPU features the hosts request when the adapter has them, and report to a
 /// program (`std::gpu::features`), in the order `wrela.features` sets their bits: WebGPU's names.

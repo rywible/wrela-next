@@ -46,10 +46,9 @@ fn each_targets_build_is_its_sources() {
     let bless = std::env::var_os("WRELA_BLESS").is_some();
     for dir in fixtures() {
         let wasm = wat::parse_file(dir.join("game.wat")).expect("game.wat compiles");
-        // The pipelines as the Metal build's manifest states them, which the Vulkan build's
-        // follows.
-        let template =
-            std::fs::read_to_string(dir.join("metal/manifest.json")).expect("metal/manifest.json");
+        // The pipelines as the WebGPU build's manifest states them.
+        let template = std::fs::read_to_string(dir.join("webgpu/manifest.json"))
+            .expect("webgpu/manifest.json");
         let template = Manifest::parse(&template).expect("a valid manifest");
         for target in Target::ALL {
             let out = dir.join(target.name());

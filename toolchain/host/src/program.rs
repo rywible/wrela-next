@@ -2277,6 +2277,11 @@ impl<E: Executor> Program<E> {
     pub(crate) fn update_checker_work(&mut self, manifest: &Manifest) {
         self.store.data_mut().checker.update_work(manifest);
     }
+
+    /// Current WASM linear memory size in bytes.
+    pub(crate) fn wasm_linear_bytes(&self) -> u64 {
+        self.store.data().memory.data_size() as u64
+    }
 }
 
 pub(crate) fn valid_fps(fps: f64) -> Result<()> {

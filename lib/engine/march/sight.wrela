@@ -37,13 +37,20 @@ use std::field::Field
 use std::hash::{Hasher, StateHash, canonical_bits}
 use std::io::print
 
-/// The store's atlas in bricks (across, up and deep), the bricks a frame bakes at the most, and
-/// the levels added to what a pixel asks (0: a voxel a pixel to two). A voxel of a pixel holds
-/// the judge's hits and facings to their targets (SCENE 13 from 0.6 m: 0.33% of hits over half
-/// a pixel off, 0.81 degrees), and its bricks, twice as wide as at -1, are a quarter as many: the
-/// boxes 6.3 ms where 8.9, and 5.7 where 11.7 for a thousand instances, whose far bricks covered
-/// a few pixels each.
-const ATLAS = vec3u(64, 64, 96)
+/// Adaptive brick-atlas capacity (across, up, deep in 8^3-voxel bricks) chosen from the host's
+/// physical VRAM budget (`std::gpu::limits().vram_budget_mib`):
+/// - Desktop (`>= 750 MiB`): `64 x 64 x 64` (262,144 bricks, ~256 MiB distance atlas)
+/// - 8-16 GiB unified / laptop (`>= 400 MiB`): `64 x 32 x 64` (131,072 bricks, ~128 MiB distance atlas)
+/// - Constrained / 256 MiB fallback (`< 400 MiB`): `32 x 32 x 64` (65,536 bricks, ~64 MiB distance atlas)
+fn atlas_for_budget(mib: u32) -> vec3u {
+    if mib >= 750 {
+        vec3u(64, 64, 64)
+    } else if mib >= 400 {
+        vec3u(64, 32, 64)
+    } else {
+        vec3u(32, 32, 64)
+    }
+}
 const PACE: u32 = 4096
 const BIAS: f32 = 0.0
 
@@ -59,6 +66,7 @@ pub struct Sight {
     store: Store,
     grains: Grains,
     made: bool,
+    epoch: u32,
     drawn: u32,
     marked: bool,
     /// Latched settle-triggered judge target frame (`0xFFFFFFFF` until settled), whether the last
@@ -90,17 +98,36 @@ pub struct Sight {
 }
 
 pub fn sight() -> Sight {
-    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new(), last_moving_keys: Vec::new() }
+    Sight { march: march_sight(), truth: march_sight(), judge: judge(), flicker: flicker(), store: store(1, 1, 1), grains: grains(), made: false, epoch: std::gpu::device_epoch(), drawn: 0, marked: false, judge_at: 0xFFFFFFFF, judge_printed: false, light_fast_done: false, reference: reference(looks: 2, rays: 1, bounces: 0), ref_scratch: truth(), ref_whole: picture(width: 1, height: 1), ref_first: picture(width: 1, height: 1), ref_second: picture(width: 1, height: 1), light_judge: light_judge(), light_made: false, light_done: false, bias: BIAS, moving_hash: 0, last_moving_bounds: Vec::new(), last_moving_keys: Vec::new() }
 }
 
 impl Sight {
+    /// Rebuilds GPU-backed caches cleanly if the WebGPU device was lost and recreated.
+    fn check_epoch(mut self) {
+        let ep = std::gpu::device_epoch()
+        if ep != self.epoch {
+            self.epoch = ep
+            self.made = false
+            self.march = march_sight()
+            self.truth = march_sight()
+            self.store = store(1, 1, 1)
+            self.grains = grains()
+            self.drawn = 0
+            self.moving_hash = 0
+            self.last_moving_bounds = Vec::new()
+            self.last_moving_keys = Vec::new()
+        }
+    }
+
     /// The store made, once, and `world`'s kinds found and its things placed in it, as `eye` sees
     /// them on a `width` x `height` screen (a thing too narrow there to see is not loaded): false
     /// while the first world's kinds' coarsest bricks are baked, and then nothing is drawn.
     fn found<W: World>(mut self, world: W, eye: Eye, width: u32, height: u32) -> bool {
+        self.check_epoch()
         if !self.made {
             self.made = true
-            self.store = store(ATLAS.x, ATLAS.y, ATLAS.z)
+            let atlas = atlas_for_budget(std::gpu::limits().vram_budget_mib)
+            self.store = store(atlas.x, atlas.y, atlas.z)
             self.store.paced(PACE)
         }
         self.store.found(world, eye.at, self.march.view_for(eye, width, height).pixel())
@@ -339,6 +366,7 @@ impl Sight {
     /// A frame of `world` by its fields alone: each ray through the fields' code. For a world
     /// all of whose things change each frame.
     pub fn draw_fields<W: World, S: Sky, L: Look>(mut self, world: W, sky: S, look: L, eye: Eye, width: u32, height: u32) {
+        self.check_epoch()
         self.march.given(false)
         self.march.draw(world, sky, look, eye, width, height)
     }

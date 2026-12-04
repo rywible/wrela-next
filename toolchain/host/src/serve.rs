@@ -1292,6 +1292,18 @@ fn handle_rpc(
             })
         })
         .collect();
+    let vram = slot.host.vram_stats();
+    let vram_budget_mib = slot.host.vram_budget_mib();
+    let wasm_linear_mib = slot.host.wasm_linear_bytes() as f64 / (1024.0 * 1024.0);
+    let mib = |b: u64| (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+    let vram_by_tag = serde_json::json!({
+        "atlas": mib(vram.by_tag[wrela_gpu::VramTag::Atlas as usize]),
+        "substance": mib(vram.by_tag[wrela_gpu::VramTag::Substance as usize]),
+        "index": mib(vram.by_tag[wrela_gpu::VramTag::Index as usize]),
+        "radiance_cache": mib(vram.by_tag[wrela_gpu::VramTag::RadianceCache as usize]),
+        "targets": mib(vram.by_tag[wrela_gpu::VramTag::Targets as usize]),
+        "scratch": mib(vram.by_tag[wrela_gpu::VramTag::Scratch as usize]),
+    });
     (
         200,
         serde_json::json!({
@@ -1309,6 +1321,11 @@ fn handle_rpc(
             "logs": logs,
             "timings": timings_json,
             "tallies": tallies_json,
+            "vram_live_mib": mib(vram.live_bytes),
+            "vram_peak_mib": mib(vram.peak_bytes),
+            "vram_budget_mib": vram_budget_mib,
+            "vram_by_tag": vram_by_tag,
+            "wasm_linear_mib": (wasm_linear_mib * 10.0).round() / 10.0,
             "png_out": png_written,
             "png_base64": png_b64_out,
             "mp4_out": mp4_written,

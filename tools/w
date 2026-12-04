@@ -916,6 +916,24 @@ def cmd_check(args):
         print(f"FAIL gpu: {gresp.get('error')}", file=sys.stderr)
         return 1
 
+    vram_live = gresp.get("vram_live_mib")
+    vram_peak = gresp.get("vram_peak_mib")
+    vram_budget = gresp.get("vram_budget_mib")
+    vram_by_tag = gresp.get("vram_by_tag")
+    wasm_mib = gresp.get("wasm_linear_mib")
+    if vram_peak is not None and vram_budget is not None and vram_peak > vram_budget:
+        print(
+            f"FAIL memory-budget: peak VRAM {vram_peak:.1f} MiB exceeds budget {vram_budget} MiB ({vram_by_tag})",
+            file=sys.stderr,
+        )
+        return 1
+    if wasm_mib is not None and wasm_mib > 128.0:
+        print(
+            f"FAIL memory-budget: WASM linear memory {wasm_mib:.1f} MiB exceeds 128.0 MiB budget",
+            file=sys.stderr,
+        )
+        return 1
+
     log_chunk = ""
     if os.path.isfile(SERVE_LOG_FILE):
         with open(SERVE_LOG_FILE, "rb") as lf:
@@ -945,6 +963,11 @@ def cmd_check(args):
                     "compiled_pipelines": gresp.get("compiled_pipelines", 0),
                     "manifest_pipelines": n_pipes,
                     "wgsl_modules": n_mods,
+                    "vram_live_mib": vram_live,
+                    "vram_peak_mib": vram_peak,
+                    "vram_budget_mib": vram_budget,
+                    "vram_by_tag": vram_by_tag,
+                    "wasm_linear_mib": wasm_mib,
                     "hot_swapped": gresp.get("hot_swapped", False),
                     "png_out": gresp.get("png_out"),
                     "sim": sim_data,
@@ -957,9 +980,14 @@ def cmd_check(args):
 
     mode = "hot" if gresp.get("hot_swapped") else "cold"
     sim_str = fmt_sim_summary(sim_data)
+    mem_str = ""
+    if vram_live is not None and vram_budget is not None:
+        mem_str = f", vram {vram_live:.0f}/{vram_peak:.0f}/{vram_budget}MiB"
+    if wasm_mib is not None:
+        mem_str += f", wasm {wasm_mib:.1f}MiB"
     print(
         f"PASS check ({t_total_ms:.0f} ms) | build {t_build:.0f}ms ({n_pipes}p/{n_mods}wgsl), tests {total_passed} ok ({t_tests:.0f}ms), "
-        f"gpu {mode}/{gresp.get('compiled_pipelines', 0)}p (swap {gresp.get('swap_ms', 0):.0f}ms, run {gresp.get('run_ms', 0):.0f}ms)"
+        f"gpu {mode}/{gresp.get('compiled_pipelines', 0)}p (swap {gresp.get('swap_ms', 0):.0f}ms, run {gresp.get('run_ms', 0):.0f}ms{mem_str})"
     )
     if sim_str:
         print(f"  sim: {sim_str}")
@@ -1145,6 +1173,11 @@ def cmd_perf(args):
                     "total_ms": round(t_total_ms, 1),
                     "build_ms": round(t_build, 1),
                     "gpu_run_ms": round(gresp.get("run_ms", 0.0), 2),
+                    "vram_live_mib": gresp.get("vram_live_mib"),
+                    "vram_peak_mib": gresp.get("vram_peak_mib"),
+                    "vram_budget_mib": gresp.get("vram_budget_mib"),
+                    "vram_by_tag": gresp.get("vram_by_tag"),
+                    "wasm_linear_mib": gresp.get("wasm_linear_mib"),
                     "timings": gresp.get("timings"),
                     "sim": sim_data,
                     "baseline_diff": compute_perf_diff(sim_data, gresp.get("timings"), head_bl) if head_bl else None,
@@ -1159,6 +1192,14 @@ def cmd_perf(args):
         f"perf scene={args.scene} view={args.view} {w}x{h} ({t_total_ms:.0f} ms | "
         f"build={t_build:.0f}ms swap={gresp.get('swap_ms', 0):.0f}ms run={gresp.get('run_ms', 0):.1f}ms)"
     )
+    if gresp.get("vram_live_mib") is not None:
+        tags = gresp.get("vram_by_tag") or {}
+        tag_str = " ".join(f"{k}={v:.1f}" for k, v in tags.items() if v)
+        wasm_s = f", wasm={gresp['wasm_linear_mib']:.1f}MiB" if gresp.get("wasm_linear_mib") is not None else ""
+        print(
+            f"  memory: vram live={gresp['vram_live_mib']:.1f}MiB peak={gresp['vram_peak_mib']:.1f}MiB "
+            f"budget={gresp.get('vram_budget_mib')}MiB ({tag_str}){wasm_s}"
+        )
     if saved_bl:
         print(f"  saved baseline: {saved_bl}")
     if gresp.get("timings") and isinstance(gresp["timings"], dict):

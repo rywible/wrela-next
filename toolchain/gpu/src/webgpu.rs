@@ -10,7 +10,7 @@ use crate::{
     Features, LayoutEntry, Limits, LoadOp, PassTimestamps, PresentMode, RenderPassDesc,
     RenderPipelineDesc, Resource, Result, SampleType, SamplerDesc, Stages, StoreOp,
     SubmissionIndex, SurfaceConfig, TextureCopy, TextureDesc, TextureDimension, TextureFormat,
-    ViewDesc, ViewDimension, Window, lock,
+    ViewDesc, ViewDimension, VramStats, VramTag, Window, lock,
 };
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -275,6 +275,170 @@ impl ClockState {
 
 // ---- device -------------------------------------------------------------------------------------
 
+struct VramLedger {
+    live_bytes: u64,
+    peak_bytes: u64,
+    by_tag: [u64; 6],
+    /// Resources dropped during command recording; `.destroy()` is called right after
+    /// `queue.submit()` so unsubmitted command encoders never reference a destroyed resource.
+    pending_buffers: Vec<wgpu::Buffer>,
+    pending_textures: Vec<wgpu::Texture>,
+}
+
+impl VramLedger {
+    fn new() -> Self {
+        Self {
+            live_bytes: 0,
+            peak_bytes: 0,
+            by_tag: [0; 6],
+            pending_buffers: Vec::new(),
+            pending_textures: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, tag: VramTag, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+        self.by_tag[tag as usize] = self.by_tag[tag as usize].saturating_add(bytes);
+        if self.live_bytes > self.peak_bytes {
+            self.peak_bytes = self.live_bytes;
+        }
+    }
+
+    fn free(&mut self, tag: VramTag, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.by_tag[tag as usize] = self.by_tag[tag as usize].saturating_sub(bytes);
+    }
+
+    fn defer_buffer(&mut self, buf: wgpu::Buffer) {
+        self.pending_buffers.push(buf);
+    }
+
+    fn defer_texture(&mut self, tex: wgpu::Texture) {
+        self.pending_textures.push(tex);
+    }
+
+    fn flush_destroys(&mut self) {
+        for b in self.pending_buffers.drain(..) {
+            b.destroy();
+        }
+        for t in self.pending_textures.drain(..) {
+            t.destroy();
+        }
+    }
+
+    fn snapshot(&self) -> VramStats {
+        VramStats { live_bytes: self.live_bytes, peak_bytes: self.peak_bytes, by_tag: self.by_tag }
+    }
+
+    fn reset_peak(&mut self) {
+        self.peak_bytes = self.live_bytes;
+    }
+}
+
+fn classify_buffer(desc: &BufferDesc<'_>, bytes: u64) -> VramTag {
+    let l = desc.label;
+    if desc.mappable || l.contains("staging") || l.contains("uniform") || l.contains("ring") || l.contains("readback") {
+        VramTag::Scratch
+    } else if l.contains("rc_") || l.contains("radiance") {
+        VramTag::RadianceCache
+    } else if bytes >= (1 << 20) || l.contains("store") || l.contains("index") || l.contains("tape") {
+        VramTag::Index
+    } else {
+        VramTag::Scratch
+    }
+}
+
+fn classify_texture(desc: &TextureDesc<'_>) -> (VramTag, u64) {
+    if desc.usage.transient {
+        return (VramTag::Targets, 0);
+    }
+    let bpp = u64::from(desc.format.bytes_per_texel().max(1));
+    let levels = desc.levels.max(1);
+    let layers = u64::from(desc.depth_or_layers.max(1));
+    let mut total: u64 = 0;
+    for lvl in 0..levels {
+        let w = u64::from((desc.width.max(1) >> lvl).max(1));
+        let h = u64::from((desc.height.max(1) >> lvl).max(1));
+        let d = match desc.dimension {
+            TextureDimension::D3 => (layers >> lvl).max(1),
+            TextureDimension::D2 => layers,
+        };
+        total = total.saturating_add(w * h * d * bpp);
+    }
+    let tag = match desc.dimension {
+        TextureDimension::D3 => match desc.format {
+            TextureFormat::R16Float => VramTag::Atlas,
+            TextureFormat::Rgba8 => VramTag::Substance,
+            TextureFormat::Rgba16Float if desc.width == 32 && desc.height == 256 => VramTag::RadianceCache,
+            TextureFormat::Rgba16Float if desc.width == 256 && desc.height == 256 => VramTag::RadianceCache,
+            TextureFormat::Rgba16Float => VramTag::Substance,
+            TextureFormat::Rg32Uint | TextureFormat::Rgba32Float | TextureFormat::R32Float => {
+                VramTag::RadianceCache
+            }
+            _ => VramTag::Substance,
+        },
+        TextureDimension::D2 => VramTag::Targets,
+    };
+    (tag, total)
+}
+
+struct TrackedBuffer {
+    raw: wgpu::Buffer,
+    tag: VramTag,
+    bytes: u64,
+    ledger: Arc<Mutex<VramLedger>>,
+}
+
+impl std::ops::Deref for TrackedBuffer {
+    type Target = wgpu::Buffer;
+    fn deref(&self) -> &wgpu::Buffer {
+        &self.raw
+    }
+}
+
+impl Drop for TrackedBuffer {
+    fn drop(&mut self) {
+        let mut ledger = lock(&self.ledger);
+        ledger.free(self.tag, self.bytes);
+        ledger.defer_buffer(self.raw.clone());
+    }
+}
+
+struct TrackedTexture {
+    raw: wgpu::Texture,
+    tag: VramTag,
+    bytes: u64,
+    owned: bool,
+    ledger: Option<Arc<Mutex<VramLedger>>>,
+}
+
+impl std::ops::Deref for TrackedTexture {
+    type Target = wgpu::Texture;
+    fn deref(&self) -> &wgpu::Texture {
+        &self.raw
+    }
+}
+
+impl Drop for TrackedTexture {
+    fn drop(&mut self) {
+        if let Some(ledger) = &self.ledger {
+            let mut l = lock(ledger);
+            l.free(self.tag, self.bytes);
+            if self.owned {
+                l.defer_texture(self.raw.clone());
+            }
+        } else if self.owned {
+            self.raw.destroy();
+        }
+    }
+}
+
 struct Inner {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -292,6 +456,8 @@ struct Inner {
     errors: Arc<Mutex<Vec<String>>>,
     lost: Arc<AtomicBool>,
     clock: Option<Arc<ClockState>>,
+    /// Live and peak GPU VRAM ledger tracked by [`VramTag`].
+    vram: Arc<Mutex<VramLedger>>,
     /// Cached `wgpu::ShaderModule`s keyed by `(label, source_hash)` so multi-entry WGSL modules
     /// are parsed once across all pipelines sharing that module.
     shader_cache: Mutex<HashMap<(String, u64), ShaderModule>>,
@@ -527,9 +693,24 @@ impl Device {
             errors,
             lost,
             clock,
+            vram: Arc::new(Mutex::new(VramLedger::new())),
             shader_cache: Mutex::new(HashMap::new()),
             bgl_cache: Mutex::new(HashMap::new()),
         })))
+    }
+
+    pub fn vram_stats(&self) -> VramStats {
+        lock(&self.0.vram).snapshot()
+    }
+
+    pub fn reset_vram_peak(&self) {
+        lock(&self.0.vram).reset_peak();
+    }
+
+    /// Destroys the underlying `wgpu::Device` and marks it lost (synthetic `device.lost` recovery testing).
+    pub fn trigger_device_lost(&self) {
+        self.0.lost.store(true, Ordering::Release);
+        self.0.device.destroy();
     }
 
     pub fn info(&self) -> &AdapterInfo {
@@ -577,7 +758,18 @@ impl Device {
             usage,
             mapped_at_creation: false,
         });
-        Buffer { raw: Arc::new(raw), size: desc.size, device: self.clone() }
+        let tag = classify_buffer(desc, alloc_size);
+        lock(&self.0.vram).alloc(tag, alloc_size);
+        Buffer {
+            raw: Arc::new(TrackedBuffer {
+                raw,
+                tag,
+                bytes: alloc_size,
+                ledger: Arc::clone(&self.0.vram),
+            }),
+            size: desc.size,
+            device: self.clone(),
+        }
     }
 
     pub fn create_texture(&self, desc: &TextureDesc<'_>) -> Texture {
@@ -622,8 +814,16 @@ impl Device {
             usage,
             view_formats: &[],
         });
+        let (tag, bytes) = classify_texture(desc);
+        lock(&self.0.vram).alloc(tag, bytes);
         Texture {
-            raw: Arc::new(raw),
+            raw: Arc::new(TrackedTexture {
+                raw,
+                tag,
+                bytes,
+                owned: true,
+                ledger: Some(Arc::clone(&self.0.vram)),
+            }),
             width: desc.width,
             height: desc.height,
             depth_or_layers: layers,
@@ -972,6 +1172,9 @@ impl Device {
             .collect();
         let index = self.0.submitted.fetch_add(1, Ordering::AcqRel) + 1;
         let wgpu_idx = self.0.queue.submit(raw_cbs);
+        // Safe to call `.destroy()` on resources dropped during command encoding now that
+        // `queue.submit` has taken ownership of all referenced command buffers.
+        lock(&self.0.vram).flush_destroys();
         {
             let mut subs = lock(&self.0.submissions);
             subs.push_back((index, wgpu_idx));
@@ -1111,7 +1314,7 @@ impl Device {
 
 #[derive(Clone)]
 pub struct Buffer {
-    raw: Arc<wgpu::Buffer>,
+    raw: Arc<TrackedBuffer>,
     size: u64,
     device: Device,
 }
@@ -1160,7 +1363,7 @@ impl Buffer {
 
 #[derive(Clone)]
 pub struct Texture {
-    raw: Arc<wgpu::Texture>,
+    raw: Arc<TrackedTexture>,
     width: u32,
     height: u32,
     depth_or_layers: u32,
@@ -1680,7 +1883,13 @@ impl Surface {
         let h = frame.texture.height();
         let view_raw = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let texture = Texture {
-            raw: Arc::new(frame.texture.clone()),
+            raw: Arc::new(TrackedTexture {
+                raw: frame.texture.clone(),
+                tag: VramTag::Targets,
+                bytes: 0,
+                owned: false,
+                ledger: None,
+            }),
             width: w,
             height: h,
             depth_or_layers: 1,

@@ -1847,6 +1847,8 @@ impl Store {
         let np = words[4]
         let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
         let cell_base = u32(self.tree_cells.len())
+        self.tree_nodes.reserve_exact(nn * NODE_TEXELS * 4)
+        self.tree_cells.reserve_exact(nc + ns)
         var at = TREE_HEAD
         for j in 0..(nn * NODE_TEXELS * 4) {
             self.tree_nodes.push(words[at + j])
@@ -1986,16 +1988,14 @@ impl Store {
         h.finish()
     }
 
-    /// Kind `k`'s tree's words (`tree_files[k]`) stored in its file, a piece of `TREE_CHUNK`
-    /// words a request.
-    fn tree_stored(mut self, k: u32) {
+    /// Kind `k`'s tree's words stored in its file, a piece of `TREE_CHUNK` words a request.
+    fn tree_stored(mut self, k: u32, words: Vec<u32>) {
         let name = self.tree_name(k)
-        let words = self.tree_files[k].clone()
         var piece: u32 = 0
         var at: u32 = 0
         while at < u32(words.len()) {
             let m = min(u32(words.len()) - at, TREE_CHUNK)
-            var bytes: Vec<u8> = Vec::new()
+            var bytes: Vec<u8> = Vec::with_capacity(m * 4)
             for j in 0..m {
                 let x = words[at + j]
                 bytes.push(u8(x & 255))
@@ -2073,6 +2073,9 @@ impl Store {
                     let have = u32(self.tree_files[k].len())
                     if have <= TREE_CHUNK && have > 0 {
                         let want = self.tree_files[k][0]
+                        if want > have {
+                            self.tree_files[k].reserve_exact(want - have)
+                        }
                         let name = self.tree_name(k)
                         for piece in 1..((want + TREE_CHUNK - 1) / TREE_CHUNK) {
                             self.tree_reads[k].push(load(tree_path(name, piece)))
@@ -2137,15 +2140,19 @@ impl Store {
         // (Its tree as it is read: a plane may carry a pattern where its finish is worked out at
         // each pixel; a kind that may let light into its matter keeps samples inside.) Read from
         // its file where it has one (`tree_file`), else made, and its file written.
-        let made = u32(self.tree_files[k].len()) == 0
+        // Move `tree_files[k]` out in O(1) without cloning to keep peak WASM linear memory bounded.
+        var words: Vec<u32> = Vec::new()
+        std::collections::swap(mut words, mut self.tree_files[k])
+        let made = u32(words.len()) == 0
         if made {
             let ways = Ways { patterned: self.finish_work[k] <= FINISH_WORK_MOST, opaque: !own.field_facts().may_transmit }
-            let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
-            self.tree_files[k] = tree_words(t)
-            tree_moved(mut self.tree_files[k], -a)
-            self.tree_stored(k)
+            words = {
+                let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
+                tree_words(t)
+            }
+            tree_moved(mut words, -a)
+            self.tree_stored(k, words)
         }
-        var words = self.tree_files[k].clone()
         tree_moved(mut words, a)
         let samples = self.tree_kept(k, words)
         if self.kind_transmits[k] {
@@ -2179,7 +2186,7 @@ impl Store {
                 self.kind_transmits[k] = false
             }
         }
-        self.tree_files[k] = Vec::new()
+        words = Vec::new()
         // Its materials, each held to the ranges of real matter.
         var mats: Vec<Material> = Vec::new()
         own.materials(mut mats)

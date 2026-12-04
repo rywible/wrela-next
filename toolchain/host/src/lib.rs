@@ -1319,6 +1319,26 @@ impl Host {
         self.p().executor().device_epoch()
     }
 
+    /// Live and peak GPU memory tracked on the active device, by subsystem tag.
+    pub fn vram_stats(&mut self) -> wrela_gpu::VramStats {
+        self.p().executor().vram_stats()
+    }
+
+    /// Adaptive VRAM budget (MiB) reported to the program.
+    pub fn vram_budget_mib(&mut self) -> u32 {
+        self.p().executor().vram_budget_mib()
+    }
+
+    /// Current WASM linear memory footprint in bytes.
+    pub fn wasm_linear_bytes(&self) -> u64 {
+        self.program.as_ref().map_or(0, Program::wasm_linear_bytes)
+    }
+
+    /// Synthetically destroys the underlying WebGPU device to exercise `device.lost` recovery.
+    pub fn trigger_device_lost(&mut self) {
+        self.p().executor().trigger_device_lost();
+    }
+
     /// The frames the window showed since the last take: each id and when it reached the
     /// display.
     pub fn take_presented(&mut self) -> Vec<(u64, std::time::Instant)> {

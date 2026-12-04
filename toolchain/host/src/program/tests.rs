@@ -362,15 +362,17 @@ fn host_controls_without_control_words_do_not_panic() {
     assert!(matches!(error, Error::Program(why) if why.contains("hasn't started a ticker")));
 }
 
-/// WebGPU's default limits are less than the machine's that pipelines are compiled for.
+/// WebGPU 1.0 default limits satisfy every target's compiled limits; anything smaller is refused.
 #[cfg(feature = "gpu")]
 #[test]
-fn webgpus_default_limits_are_short_of_the_machines() {
-    // WebGPU's defaults fall short of the machine's: the host refuses such a device.
+fn webgpus_default_limits_satisfy_target_limits() {
     let defaults = crate::gpu::limits_of(&wrela_gpu::Limits::webgpu_defaults());
+    let mut too_small = defaults;
+    too_small.max_texture_size /= 2;
     for target in wrela_abi::Target::ALL {
         let need = &target.limits().device;
-        assert_eq!(defaults.short_of(need), Some("max_texture_size"));
+        assert_eq!(defaults.short_of(need), None);
+        assert_eq!(too_small.short_of(need), Some("max_texture_size"));
         assert_eq!(need.short_of(need), None);
     }
 }
@@ -1021,7 +1023,7 @@ fn nothing_runs_after_the_host_fails_to_finish_a_call() {
 
 #[test]
 fn calls_other_exports() {
-    let wasm = include_bytes!("../../../fixtures/first-light/metal/game.wasm");
+    let wasm = include_bytes!("../../../fixtures/first-light/webgpu/game.wasm");
     let compiled = compile_with(wasm, None).expect("the fixture is a valid program");
     let mut program =
         Program::instantiate(&compiled, &manifest(), Recorder::default(), Io::default(), false, 1)

@@ -339,7 +339,7 @@ mod tests {
         .unwrap();
         let compiled = crate::program::compile_with(&wasm, None).unwrap();
         let manifest = Manifest::new("game.wasm");
-        let gpu = Gpu::new(&manifest, &[], Timing::Off, false).unwrap();
+        let gpu = Gpu::new::<std::sync::Arc<[u8]>>(&manifest, &[], Timing::Off, false).unwrap();
         let mut program =
             Program::instantiate(&compiled, &manifest, gpu, Io::default(), false, 1).unwrap();
         program.hand_over_here();

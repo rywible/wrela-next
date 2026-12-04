@@ -34,14 +34,14 @@ fn a_software_adapter_runs_only_when_allowed() {
 #[test]
 #[ignore = "needs a GPU"]
 fn indirect_draws_enable_nonzero_first_instances() {
-    let gpu = Gpu::new(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
+    let gpu = Gpu::new::<Arc<[u8]>>(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
     assert!(gpu.device.features().has("indirect-first-instance"));
 }
 
 #[test]
 #[ignore = "needs a GPU"]
 fn buffer_readback_reuses_storage_and_reads_only_the_requested_range() {
-    let mut gpu = Gpu::new(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
+    let mut gpu = Gpu::new::<Arc<[u8]>>(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
     gpu.create_buffer(1, 64);
     let mut previous: Option<wrela_gpu::Buffer> = None;
     for (frame, size) in [16, 8, 16, 32, 4, 32, 0].into_iter().enumerate() {
@@ -970,7 +970,8 @@ fn a_timed_ask_is_answered_once_and_a_retired_build_drops_its_asks() {
             assert_eq!(gpu.take_timings().unwrap().len(), 3, "the profiled run's timings");
         }
         gpu.ask_time(2, "count").unwrap();
-        gpu.reload(&manifest, &shaders).unwrap();
+        let shaders_arc: Vec<Arc<[u8]>> = shaders.iter().map(|s| Arc::from(s.as_slice())).collect();
+        gpu.reload(&manifest, &shaders_arc).unwrap();
         run(&mut gpu);
         assert!(gpu.times().is_empty(), "a retired build's ask was answered");
         gpu.check_errors().unwrap();
@@ -1010,7 +1011,7 @@ fn a_timed_ask_times_only_work_recorded_after_it_in_the_same_call() {
 #[ignore = "needs a GPU"]
 fn an_indexed_draw_past_the_last_instance_fails_its_command() {
     use crate::program::Executor;
-    let mut gpu = Gpu::new(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
+    let mut gpu = Gpu::new::<Arc<[u8]>>(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
     gpu.create_texture(2, [4, 4, 1], TextureFormat::Rgba8, false, false, TextureKind::D2, 1);
     gpu.execute(&Command::BeginPass(Pass::one(2, false, [0.0; 4]))).unwrap();
     let draw = |instances: u32, first_instance: u32, index_count: u32, first_index: u32| {
@@ -1047,7 +1048,8 @@ fn a_retired_build_lets_its_readback_buffers_go() {
     gpu.create_buffer(1, 1 << 16);
     gpu.read_range(1, 0, 1 << 16).unwrap();
     assert!(gpu.buffer_readback.is_some());
-    gpu.reload(&manifest, &shaders).unwrap();
+    let shaders_arc: Vec<Arc<[u8]>> = shaders.iter().map(|s| Arc::from(s.as_slice())).collect();
+    gpu.reload(&manifest, &shaders_arc).unwrap();
     assert!(gpu.buffer_readback.is_none() && gpu.image_readback.is_none());
     gpu.check_errors().unwrap();
 }
@@ -1087,7 +1089,7 @@ fn snapshot_texture(
 #[test]
 #[ignore = "needs a GPU"]
 fn texture_uploads_preserve_rows_rectangles_and_order() {
-    let mut gpu = Gpu::new(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
+    let mut gpu = Gpu::new::<Arc<[u8]>>(&Manifest::new("game.wasm"), &[], Timing::Off, false).unwrap();
     gpu.create_buffer(2, 4);
     for format in [
         TextureFormat::Rgba8,
@@ -1271,5 +1273,70 @@ fn a_settled_read_holds_the_work_before_it_and_waits_for_none() {
     let lost = gpu.settled();
     assert_eq!(lost.len(), 1);
     assert!(lost[0].0 == 8 && lost[0].1.is_err(), "{lost:?}");
+    gpu.check_errors().unwrap();
+}
+
+#[test]
+fn vram_budget_tiers_match_adapter_and_limits() {
+    let base_info = wrela_gpu::AdapterInfo {
+        name: "test".into(),
+        backend: wrela_gpu::Backend::Vulkan,
+        device_type: wrela_gpu::DeviceType::DiscreteGpu,
+        vendor: 0,
+        device: 0,
+        driver: String::new(),
+        driver_info: String::new(),
+        subgroup_min_size: 32,
+        subgroup_max_size: 32,
+    };
+    let mut core_limits = wrela_gpu::Limits::webgpu_defaults();
+    core_limits.max_buffer_size = 256 * 1024 * 1024;
+    let mut big_limits = core_limits.clone();
+    big_limits.max_buffer_size = 1024 * 1024 * 1024;
+
+    if std::env::var("WRELA_VRAM_MIB").is_err() {
+        assert_eq!(vram_budget_mib_for(&base_info, &core_limits), 256);
+        assert_eq!(vram_budget_mib_for(&base_info, &big_limits), 1024);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vram_ledger_reclaims_on_destroy_and_recovers_from_real_device_destroy() {
+    let (manifest, shaders) = increment();
+    let mut gpu = Gpu::new(&manifest, &shaders, Timing::Off, false).unwrap();
+    let before = gpu.vram_stats();
+    gpu.create_buffer(1, 2 * 1024 * 1024);
+    let after_alloc = gpu.vram_stats();
+    assert!(
+        after_alloc.live_bytes >= before.live_bytes + 2 * 1024 * 1024,
+        "live VRAM should reflect 2 MiB allocation: before={before:?} after={after_alloc:?}"
+    );
+    assert!(
+        after_alloc.by_tag[wrela_gpu::VramTag::Index as usize]
+            >= before.by_tag[wrela_gpu::VramTag::Index as usize] + 2 * 1024 * 1024
+    );
+    gpu.destroy(1);
+    let after_free = gpu.vram_stats();
+    assert_eq!(
+        after_free.live_bytes, before.live_bytes,
+        "destroying buffer must immediately reclaim tracked VRAM"
+    );
+    assert!(after_free.peak_bytes >= after_alloc.live_bytes);
+
+    // Real device.destroy() recovery: epoch increments and buffer survives zeroed for re-use.
+    gpu.create_buffer(2, 4);
+    gpu.dispatch(0, Ok([1, 1, 1]), &[Binding::range(2, 0, 4)], &[]).unwrap();
+    gpu.end_frame().unwrap();
+    assert_eq!(gpu.read_buffer(2).unwrap(), 1u32.to_le_bytes());
+    assert_eq!(gpu.device_epoch(), 0);
+
+    gpu.trigger_device_lost();
+    gpu.end_frame().unwrap();
+    assert_eq!(gpu.device_epoch(), 1, "real device.destroy() must trigger recovery and bump epoch");
+    assert_eq!(gpu.read_buffer(2).unwrap(), 0u32.to_le_bytes(), "recovered buffer starts zeroed");
+    gpu.dispatch(0, Ok([1, 1, 1]), &[Binding::range(2, 0, 4)], &[]).unwrap();
+    gpu.end_frame().unwrap();
+    assert_eq!(gpu.read_buffer(2).unwrap(), 1u32.to_le_bytes(), "recovered device executes work");
     gpu.check_errors().unwrap();
 }

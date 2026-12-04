@@ -69,6 +69,8 @@ fn align_to(x: u64, alignment: u64) -> u64 {
 }
 /// The uniform ring's starting size.
 const RING_START: u64 = 64 * 1024;
+/// Bounded upload staging ring ceiling (8 MiB): avoids long-lived staging bloat in browser VRAM.
+const UPLOAD_RING_CAP: u64 = 8 * 1024 * 1024;
 /// Timestamp queries the timer starts with (two per timed pass).
 const TIMESTAMP_QUERIES: u32 = 512;
 /// The most the timer grows to: 2,048 timed passes between two readings (32 KB of samples, the
@@ -567,6 +569,15 @@ impl Ring {
             self.staging.clear();
         }
     }
+
+    /// Shrinks the ring buffer back to `cap` bytes after a flush if an oversized upload grew it.
+    fn shrink_if_over(&mut self, device: &wrela_gpu::Device, cap: u64) {
+        if self.staging.is_empty() && self.capacity() > cap {
+            self.staging.shrink_to(1024 * 1024);
+            let staging = std::mem::take(&mut self.staging);
+            *self = Ring { staging, ..Ring::new(device, self.label, cap) };
+        }
+    }
 }
 
 struct Timer {
@@ -791,7 +802,11 @@ enum Made {
 /// hang that ended its work).
 fn says_lost(e: &Error) -> bool {
     let s = e.to_string();
-    s.contains("lost the device") || s.contains("device was lost") || s.contains("Hang")
+    s.contains("lost the device")
+        || s.contains("device was lost")
+        || s.contains("device lost")
+        || s.contains("Device is invalid")
+        || s.contains("Hang")
 }
 
 /// What the submission being recorded holds (`SUBMIT_LINES`, `SUBMIT_COMMANDS`).
@@ -1083,6 +1098,9 @@ pub(crate) struct Gpu {
     /// The limits the program sees (`wrela.limit`), with its optional features
     /// ([`feature_bits`]) and, with subgroups, their sizes.
     program_limits: wrela_abi::Limits,
+    /// Per-instance peak GPU memory tracked across this `Gpu` (isolated from other slots sharing
+    /// the same `SharedGpuPool` device).
+    vram_peak_bytes: u64,
     /// The window the screen is shown in, when there is one ([`Gpu::attach_window`]).
     presenter: Option<Presenter>,
     /// How the program last asked to show the screen (`ConfigureScreen`), done between frames.
@@ -1142,6 +1160,33 @@ const DRAWN_WORDS: u64 = 5;
 /// How many frames' copies of the flag are kept ([`DebugFlag::ring`]): more than are ever in
 /// flight.
 const FLAG_RING: u64 = 64;
+
+/// Adaptive physical VRAM budget (MiB) exposed to programs via `std::gpu::limits().vram_budget_mib`:
+/// - `WRELA_VRAM_MIB` overrides for testing constrained tiers (e.g. `256`, `512`, `1024`).
+/// - Strict core / small-buffer adapters (`max_buffer_size <= 256 MiB`) -> 256 MiB tier.
+/// - Integrated GPUs on <= 20 GiB unified-memory hosts -> 512 MiB tier.
+/// - Discrete GPUs and > 20 GiB unified-memory workstations -> 1024 MiB tier.
+pub(crate) fn vram_budget_mib_for(
+    info: &wrela_gpu::AdapterInfo,
+    limits: &wrela_gpu::Limits,
+) -> u32 {
+    if let Ok(raw) = std::env::var("WRELA_VRAM_MIB")
+        && let Ok(v) = raw.trim().parse::<u32>()
+        && v >= 128
+    {
+        return v;
+    }
+    if limits.max_buffer_size <= 256 * 1024 * 1024 {
+        return 256;
+    }
+    if info.device_type == wrela_gpu::DeviceType::IntegratedGpu {
+        let low_unified = crate::system_memory_mb().is_none_or(|(total_mb, _)| total_mb <= 20_480);
+        if low_unified {
+            return 512;
+        }
+    }
+    1024
+}
 
 /// The limits a program sees, from the device's.
 pub(crate) fn limits_of(l: &wrela_gpu::Limits) -> wrela_abi::Limits {
@@ -1296,6 +1341,7 @@ impl Gpu {
             ensure_unit(&device.info())?;
         }
         let limits = device.limits().clone();
+        let info = device.info();
         let mut program_limits = limits_of(&limits);
         program_limits.features = feature_bits(device.features(), kept);
         program_limits.step_work = crate::step::step_work(wrela_abi::Target::HERE);
@@ -1303,8 +1349,8 @@ impl Gpu {
             program_limits.step_work,
             crate::step::width(wrela_abi::Target::HERE) as u32,
         );
+        program_limits.vram_budget_mib = vram_budget_mib_for(&info, &limits);
         if program_limits.has("subgroups") {
-            let info = device.info();
             program_limits.subgroup_min_size = info.subgroup_min_size;
             program_limits.subgroup_max_size = info.subgroup_max_size;
         }
@@ -1387,6 +1433,7 @@ impl Gpu {
             frame: 0,
             debug_flag: None,
             program_limits,
+            vram_peak_bytes: 0,
             presenter: None,
             screen_asked: None,
             offscreen_hdr: false,
@@ -2350,6 +2397,92 @@ impl Gpu {
         self.program_limits.epoch
     }
 
+    /// Live and peak GPU memory owned by this `Gpu` instance (isolated per scene/slot even when
+    /// sharing one `SharedGpuPool` device), classified by [`wrela_gpu::VramTag`].
+    pub(crate) fn vram_stats(&self) -> wrela_gpu::VramStats {
+        use wrela_gpu::VramTag;
+        let mut by_tag = [0u64; 6];
+        let mut add = |tag: VramTag, bytes: u64| {
+            by_tag[tag as usize] = by_tag[tag as usize].saturating_add(bytes);
+        };
+        for m in self.made.values() {
+            match *m {
+                Made::Buffer { size } => {
+                    let b = u64::from(size).max(4).next_multiple_of(4);
+                    let tag = if b >= (1 << 20) { VramTag::Index } else { VramTag::Scratch };
+                    add(tag, b);
+                }
+                Made::Texture { size: [w, h, d], format, transient, kind, levels, .. } => {
+                    if transient {
+                        continue;
+                    }
+                    let bpp = u64::from(format.bytes_per_texel().max(1));
+                    let lvls = levels.max(1);
+                    let layers = u64::from(d.max(1));
+                    let mut total = 0u64;
+                    for lvl in 0..lvls {
+                        let lw = u64::from((w.max(1) >> lvl).max(1));
+                        let lh = u64::from((h.max(1) >> lvl).max(1));
+                        let ld = if kind == TextureKind::D3 { (layers >> lvl).max(1) } else { layers };
+                        total = total.saturating_add(lw * lh * ld * bpp);
+                    }
+                    let tag = if kind == TextureKind::D3 {
+                        match format {
+                            TextureFormat::R16Float => VramTag::Atlas,
+                            TextureFormat::Rgba8 => VramTag::Substance,
+                            TextureFormat::Rgba16Float if (w == 32 || w == 256) && h == 256 => {
+                                VramTag::RadianceCache
+                            }
+                            TextureFormat::Rg32Uint
+                            | TextureFormat::Rgba32Float
+                            | TextureFormat::R32Float => VramTag::RadianceCache,
+                            _ => VramTag::Substance,
+                        }
+                    } else {
+                        VramTag::Targets
+                    };
+                    add(tag, total);
+                }
+                Made::Sampler { .. } => {}
+            }
+        }
+        add(VramTag::Scratch, self.ring.capacity());
+        add(VramTag::Scratch, self.upload.capacity());
+        if let Some(b) = &self.buffer_readback {
+            add(VramTag::Scratch, b.size());
+        }
+        if let Some(b) = &self.image_readback {
+            add(VramTag::Scratch, b.size());
+        }
+        if let Some(s) = &self.screen {
+            let bpp = u64::from(s.format.bytes_per_texel().max(1));
+            add(VramTag::Targets, u64::from(s.width) * u64::from(s.height) * bpp);
+        }
+        let live_bytes: u64 = by_tag.iter().copied().sum();
+        wrela_gpu::VramStats {
+            live_bytes,
+            peak_bytes: self.vram_peak_bytes.max(live_bytes),
+            by_tag,
+        }
+    }
+
+    fn record_vram_peak(&mut self) {
+        let live = self.vram_stats().live_bytes;
+        if live > self.vram_peak_bytes {
+            self.vram_peak_bytes = live;
+        }
+    }
+
+    /// Adaptive VRAM budget (MiB) given to the program.
+    pub(crate) fn vram_budget_mib(&self) -> u32 {
+        self.program_limits.vram_budget_mib
+    }
+
+    /// Destroys the active `wgpu::Device` to trigger real WebGPU `device.lost` recovery.
+    pub(crate) fn trigger_device_lost(&mut self) {
+        self.device.trigger_device_lost();
+    }
+
     /// A frame begins: no label carries over from the last one.
     pub(crate) fn set_frame(&mut self, frame: usize) {
         self.frame = frame;
@@ -2805,6 +2938,7 @@ impl Gpu {
             mappable: false,
         });
         self.resources.insert(handle, Resource::Buffer(buffer));
+        self.record_vram_peak();
     }
 
     /// A texture `size[0]` × `size[1]` of `kind`, `size[2]` deep (a 3D one) or layers (an
@@ -2860,6 +2994,7 @@ impl Gpu {
         });
         let views = std::cell::RefCell::new(HashMap::new());
         self.resources.insert(handle, Resource::Texture(Texture { texture, format, views }));
+        self.record_vram_peak();
     }
 
     fn create_sampler(
@@ -3934,6 +4069,8 @@ impl Gpu {
         self.copy_flag(&mut encoder);
         self.encoder = Some(encoder);
         self.flush()?;
+        self.upload.shrink_if_over(&self.device, UPLOAD_RING_CAP);
+        self.record_vram_peak();
         self.flag_submitted();
         wait(&self.device);
         self.check_debug_flag()
@@ -4196,6 +4333,8 @@ impl Gpu {
         self.copy_flag(&mut encoder);
         self.encoder = Some(encoder);
         self.flush()?;
+        self.upload.shrink_if_over(&self.device, UPLOAD_RING_CAP);
+        self.record_vram_peak();
         self.flag_submitted();
         self.behind.submitted(&self.device);
         self.collect()?;

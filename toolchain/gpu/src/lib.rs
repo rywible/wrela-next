@@ -354,6 +354,48 @@ impl BindingType {
     }
 }
 
+/// Live GPU VRAM allocation category tracked by [`Device::vram_stats`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum VramTag {
+    Atlas = 0,
+    Substance = 1,
+    Index = 2,
+    RadianceCache = 3,
+    Targets = 4,
+    Scratch = 5,
+}
+
+impl VramTag {
+    pub const ALL: [VramTag; 6] = [
+        VramTag::Atlas,
+        VramTag::Substance,
+        VramTag::Index,
+        VramTag::RadianceCache,
+        VramTag::Targets,
+        VramTag::Scratch,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VramTag::Atlas => "atlas",
+            VramTag::Substance => "substance",
+            VramTag::Index => "index",
+            VramTag::RadianceCache => "radiance_cache",
+            VramTag::Targets => "targets",
+            VramTag::Scratch => "scratch",
+        }
+    }
+}
+
+/// Live and peak GPU allocation ledger snapshot (bytes, excluding `TRANSIENT_ATTACHMENT` targets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VramStats {
+    pub live_bytes: u64,
+    pub peak_bytes: u64,
+    pub by_tag: [u64; 6],
+}
+
 /// An entry of bind group 0's layout: the pipeline's WGSL `@binding(b)` number, the stages that
 /// see it, and what it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
