@@ -24,6 +24,8 @@ pub(crate) fn call(
         Lang::AffineOf => DeriveKind::Affine,
         Lang::AffineForm => DeriveKind::AffineForm,
         Lang::Lipschitz => DeriveKind::Lipschitz,
+        Lang::Simd4 => DeriveKind::Simd4,
+        Lang::RayJet => DeriveKind::RayJet,
         Lang::Precision => DeriveKind::Precision,
         Lang::Filtered => DeriveKind::Filtered,
         Lang::LiftGradient | Lang::LiftJacobian => DeriveKind::Literals,
@@ -48,6 +50,17 @@ pub(crate) fn call(
             (substs[0], substs.get(1).copied())
         }
         DeriveKind::AffineForm | DeriveKind::Lipschitz => (substs[0], None),
+        DeriveKind::Simd4 => {
+            let s4 = fl
+                .cx
+                .checked
+                .program
+                .lang_adt(Lang::Simd4Vec3)
+                .map(|a| fl.cx.checked.program.types.adt(a, Vec::new()))
+                .unwrap_or(fl.cx.checked.program.types.unit);
+            (s4, None)
+        }
+        DeriveKind::RayJet => (fl.cx.checked.program.types.unit, None),
         DeriveKind::Filtered => (substs[0], substs.get(1).copied()),
         // `gradient<const N>`: the literals' type and the result's are the call's.
         DeriveKind::Literals => {
@@ -74,7 +87,7 @@ pub(crate) fn call(
         let x = fl.arg_value(&c.args[1])?;
         args.push(ir::Arg::Value(x));
     }
-    if kind == DeriveKind::Filtered {
+    if kind == DeriveKind::Filtered || kind == DeriveKind::RayJet {
         let width = fl.arg_value(&c.args[2])?;
         args.push(ir::Arg::Value(width));
     }
@@ -218,6 +231,19 @@ pub(crate) fn signature(cx: &mut Cx, mb: &mut ModuleBuilder, key: &InstanceKey) 
             let f32_ty = mb.m.types.f32();
             ir::Function::new("lipschitz", params, Some(f32_ty))
         }
+        DeriveKind::Simd4 => {
+            if let Some(s4) = cx.lower_ty(mb, *input, span) {
+                params.push(ir::Param::value("pts", s4));
+            }
+            let v4 = mb.m.types.vector_of(ir::Scalar::F32, 4);
+            ir::Function::new("simd4", params, Some(v4))
+        }
+        DeriveKind::RayJet => {
+            let v3 = mb.m.types.vector_of(ir::Scalar::F32, 3);
+            params.push(ir::Param::value("at", v3));
+            params.push(ir::Param::value("rd", v3));
+            ir::Function::new("ray_jet", params, Some(v3))
+        }
     }
 }
 
@@ -324,6 +350,8 @@ pub(crate) fn build_next(cx: &mut Cx, mb: &mut ModuleBuilder) {
                 "its affine form"
             }
             InstanceKey::Derived { kind: DeriveKind::Lipschitz, .. } => "its Lipschitz bound",
+            InstanceKey::Derived { kind: DeriveKind::Simd4, .. } => "its 4-wide SIMD evaluation",
+            InstanceKey::Derived { kind: DeriveKind::RayJet, .. } => "its ray jet",
             InstanceKey::Derived { kind: DeriveKind::Filtered, .. } => "its filtered value",
             InstanceKey::Derived { kind: DeriveKind::Tape, .. } => "its tape",
             _ => "its gradient",
@@ -548,6 +576,19 @@ fn build(
                 }
                 None => Err(ir::Error::internal("a Lipschitz bound's signature has no box")),
             }
+        }
+        DeriveKind::Simd4 => {
+            let sig = &mb.m.functions[id.index()];
+            let ncap = (sig.params.len() as u32).saturating_sub(1);
+            match sig.params.last().map(|p| p.ty) {
+                Some(s4_ty) => ir::derive::simd4::derive_simd4_for(&mut mb.m, inner, ncap, s4_ty),
+                None => Err(ir::Error::internal("`simd4` signature missing Simd4Vec3")),
+            }
+        }
+        DeriveKind::RayJet => {
+            let sig = &mb.m.functions[id.index()];
+            let ncap = (sig.params.len() as u32).saturating_sub(2);
+            ir::derive::jet::derive_ray_jet_for(&mut mb.m, &mut mb.derived, inner, ncap, target)
         }
     };
     match result {

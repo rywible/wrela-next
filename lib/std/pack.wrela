@@ -72,6 +72,54 @@ impl BitWriter {
         self.write_bits(if b { 1 } else { 0 }, 1)
     }
 
+    /// Writes a range-bounded `f32` in `[lo, hi]` quantized to `bits` bits (`1..=24`), e.g.
+    /// `[-512m, 512m]` at `1 mm` precision fits cleanly in 20 bits.
+    pub fn write_quantized_f32(mut self, v: f32, lo: f32, hi: f32, bits: u32) {
+        let q = quantize_f32_code(v, lo, hi, bits)
+        self.write_bits(q, bits)
+    }
+
+    /// Writes a unit 3D vector into 32 bits via octahedral `snorm16x2` encoding
+    /// (Cigolle et al., JCGT 2014; `< 0.0001 rad` angular error).
+    pub fn write_oct_unit_vec3(mut self, n: vec3) {
+        self.write_bits(pack_oct_u32(n), 32)
+    }
+
+    /// Writes a quantized `f32` delta: `0` (1 bit) if `next` quantizes identically to `prev`,
+    /// else `1` + `bits`-bit quantized value.
+    pub fn write_delta_quantized_f32(mut self, prev: f32, next: f32, lo: f32, hi: f32, bits: u32) {
+        let qp = quantize_f32_code(prev, lo, hi, bits)
+        let qn = quantize_f32_code(next, lo, hi, bits)
+        if qp == qn {
+            self.write_bool(false)
+        } else {
+            self.write_bool(true)
+            self.write_bits(qn, bits)
+        }
+    }
+
+    /// Writes a bounded integer delta: `0` (1 bit) if unchanged, else `1` + `(next - lo)` in `bits`.
+    pub fn write_delta_bounded_u32(mut self, prev: u32, next: u32, lo: u32, bits: u32) {
+        if prev == next {
+            self.write_bool(false)
+        } else {
+            self.write_bool(true)
+            self.write_bits(next - lo, bits)
+        }
+    }
+
+    /// Writes an octahedral unit-vector delta: `0` (1 bit) if unchanged, else `1` + 32-bit oct code.
+    pub fn write_delta_oct_unit_vec3(mut self, prev: vec3, next: vec3) {
+        let cp = pack_oct_u32(prev)
+        let cn = pack_oct_u32(next)
+        if cp == cn {
+            self.write_bool(false)
+        } else {
+            self.write_bool(true)
+            self.write_bits(cn, 32)
+        }
+    }
+
     /// Writes `x` as a varint.
     pub fn write_varint(mut self, x: u32) {
         self.write_varint64(u64(x))
@@ -159,6 +207,56 @@ impl BitReader {
     /// The next bit.
     pub fn read_bool(mut self) -> Result<bool, PackError> {
         Ok(self.read_bits(1)? == 1)
+    }
+
+    /// Reads a range-bounded `f32` quantized by `write_quantized_f32`.
+    pub fn read_quantized_f32(mut self, lo: f32, hi: f32, bits: u32) -> Result<f32, PackError> {
+        let q = self.read_bits(bits)?
+        Ok(dequantize_f32_code(q, lo, hi, bits))
+    }
+
+    /// Reads a 32-bit octahedral unit 3D vector written by `write_oct_unit_vec3`.
+    pub fn read_oct_unit_vec3(mut self) -> Result<vec3, PackError> {
+        let code = self.read_bits(32)?
+        Ok(unpack_oct_u32(code))
+    }
+
+    /// Reads a quantized `f32` delta written by `write_delta_quantized_f32`.
+    pub fn read_delta_quantized_f32(
+        mut self,
+        prev: f32,
+        lo: f32,
+        hi: f32,
+        bits: u32,
+    ) -> Result<f32, PackError> {
+        if self.read_bool()? {
+            self.read_quantized_f32(lo, hi, bits)
+        } else {
+            Ok(prev)
+        }
+    }
+
+    /// Reads a bounded `u32` delta written by `write_delta_bounded_u32`.
+    pub fn read_delta_bounded_u32(
+        mut self,
+        prev: u32,
+        lo: u32,
+        bits: u32,
+    ) -> Result<u32, PackError> {
+        if self.read_bool()? {
+            Ok(lo + self.read_bits(bits)?)
+        } else {
+            Ok(prev)
+        }
+    }
+
+    /// Reads an octahedral unit-vector delta written by `write_delta_oct_unit_vec3`.
+    pub fn read_delta_oct_unit_vec3(mut self, prev: vec3) -> Result<vec3, PackError> {
+        if self.read_bool()? {
+            self.read_oct_unit_vec3()
+        } else {
+            Ok(prev)
+        }
     }
 
     /// A varint of at most `bits` bits (16, 32 or 64).
@@ -810,4 +908,72 @@ fn packing_is_smaller_than_saving() {
     assert(packed.len() == 3, f"{packed.len()}")
     // Its name (a count and 3 bytes), then each field's name and value: 7 + 6 + 9.
     assert(saved.len() == 22, f"{saved.len()}")
+}
+
+/// Quantizes `v` in `[lo, hi]` to an unsigned integer code in `0..=(2^bits - 1)` (`1 <= bits <= 24`).
+pub fn quantize_f32_code(v: f32, lo: f32, hi: f32, bits: u32) -> u32 {
+    let b = clamp(bits, 1, 24)
+    let max_q = (1 << b) - 1
+    let t = if hi > lo { clamp((v - lo) / (hi - lo), 0.0, 1.0) } else { 0.0 }
+    u32(floor(t * f32(max_q) + 0.5))
+}
+
+/// Dequantizes a code produced by `quantize_f32_code` back to `[lo, hi]`.
+pub fn dequantize_f32_code(code: u32, lo: f32, hi: f32, bits: u32) -> f32 {
+    let b = clamp(bits, 1, 24)
+    let max_q = (1 << b) - 1
+    let t = f32(min(code, max_q)) / f32(max_q)
+    lo + t * (hi - lo)
+}
+
+/// Packs a unit 3D vector into 32 bits via octahedral `snorm16x2` encoding.
+pub fn pack_oct_u32(n: vec3) -> u32 {
+    let l1 = abs(n.x) + abs(n.y) + abs(n.z)
+    let p = n / max(l1, 1.0e-30)
+    var ox = p.x
+    var oy = p.y
+    if p.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        let nx = (1.0 - abs(oy)) * sx
+        let ny = (1.0 - abs(ox)) * sy
+        ox = nx
+        oy = ny
+    }
+    let ix = u32(clamp(floor((ox + 1.0) * 32767.0 + 0.5), 0.0, 65534.0))
+    let iy = u32(clamp(floor((oy + 1.0) * 32767.0 + 0.5), 0.0, 65534.0))
+    ix | (iy << 16)
+}
+
+/// Unpacks a 32-bit octahedral unit vector written by `pack_oct_u32`.
+pub fn unpack_oct_u32(code: u32) -> vec3 {
+    let ox = f32(code & 65535) * (1.0 / 32767.0) - 1.0
+    let oy = f32((code >> 16) & 65535) * (1.0 / 32767.0) - 1.0
+    let oz = 1.0 - abs(ox) - abs(oy)
+    var x = ox
+    var y = oy
+    if oz < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        x = (1.0 - abs(oy)) * sx
+        y = (1.0 - abs(ox)) * sy
+    }
+    normalize(vec3(x, y, oz))
+}
+
+@test
+fn quantized_delta_and_octahedral_packing_stay_within_tolerance() {
+    var w = BitWriter::new()
+    // [-512m, 512m] at 20 bits gives < 0.5mm max error; unchanged field costs 1 bit!
+    w.write_delta_quantized_f32(12.5, 12.5, -512.0, 512.0, 20)
+    w.write_delta_quantized_f32(1.0, 123.456, -512.0, 512.0, 20)
+    let n = normalize(vec3(0.3, -0.7, 0.65))
+    w.write_delta_oct_unit_vec3(vec3(0.0, 0.0, 1.0), n)
+    assert(w.bits() == 1 + 21 + 33, f"expected 55 bits, got {w.bits()}")
+    var r = BitReader::new(take w.into_bytes(), Budget::new())
+    let a = r.read_delta_quantized_f32(12.5, -512.0, 512.0, 20).unwrap()
+    let b = r.read_delta_quantized_f32(1.0, -512.0, 512.0, 20).unwrap()
+    let nb = r.read_delta_oct_unit_vec3(vec3(0.0, 0.0, 1.0)).unwrap()
+    assert(a == 12.5 && abs(b - 123.456) < 0.001 && dot(nb, n) > 0.99999)
+    assert(r.finish().is_ok())
 }

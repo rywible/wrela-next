@@ -44,46 +44,87 @@ pub struct ArenaPromotionPlan {
     pub scratch_bytes_reclaimed: u32,
 }
 
-/// Flattens a small aggregate (`<= MAX_SROA_BYTES`) into a flat list of WASM `ValType` registers
-/// (`f32`/`i32`/`i64`/`f64`/`v128`) if eligible for multi-value SROA; returns `None` if larger
-/// than `32 B` or containing unsupported dynamic/enum layouts.
-pub fn flatten_sroa_valtypes(types: &ir::Types, ty: ir::TypeId, simd: bool) -> Option<Vec<ValType>> {
+/// A single scalar or `v128` register leaf produced by multi-value SROA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SroaLeaf {
+    Scalar(ir::Scalar),
+    Vec(u8),
+}
+
+impl SroaLeaf {
+    pub fn valtype(self) -> ValType {
+        match self {
+            SroaLeaf::Scalar(s) => valtype(s),
+            SroaLeaf::Vec(_) => ValType::V128,
+        }
+    }
+}
+
+/// Flattens a small aggregate (`<= MAX_SROA_BYTES`) into `(byte_offset, SroaLeaf)` pairs for
+/// WebAssembly multi-value returns without shadow-stack `sret` pointers or `memory.copy`.
+pub fn flatten_sroa_leaves(
+    types: &ir::Types,
+    ty: ir::TypeId,
+    simd: bool,
+) -> Option<Vec<(u32, SroaLeaf)>> {
     let lay = ir::layout::layout(types, ty);
     if lay.size == 0 || lay.size > MAX_SROA_BYTES {
         return None;
     }
     let mut out = Vec::new();
-    fn go(types: &ir::Types, ty: ir::TypeId, simd: bool, out: &mut Vec<ValType>) -> bool {
+    fn go(
+        types: &ir::Types,
+        ty: ir::TypeId,
+        base: u32,
+        simd: bool,
+        out: &mut Vec<(u32, SroaLeaf)>,
+    ) -> bool {
         if out.len() > MAX_SROA_REGS {
             return false;
         }
-        if v128_lanes(types, ty, simd).is_some() {
-            out.push(ValType::V128);
+        if let Some((_, n)) = crate::v128_kind(types, ty, simd) {
+            out.push((base, SroaLeaf::Vec(n)));
             return out.len() <= MAX_SROA_REGS;
         }
         match types.get(ty) {
             ir::TypeDef::Scalar(s) => {
-                out.push(valtype(*s));
+                out.push((base, SroaLeaf::Scalar(*s)));
                 out.len() <= MAX_SROA_REGS
             }
             ir::TypeDef::Vector(s, n) => {
-                for _ in 0..*n {
-                    out.push(valtype(*s));
+                let stride = (s.bits() as u32).div_ceil(8);
+                for i in 0..u32::from(*n) {
+                    out.push((base + i * stride, SroaLeaf::Scalar(*s)));
                 }
                 out.len() <= MAX_SROA_REGS
             }
             ir::TypeDef::Struct { fields, .. } => {
-                fields.iter().all(|(_, ft)| go(types, *ft, simd, out))
+                let offs = ir::layout::field_offsets(types, ty);
+                fields
+                    .iter()
+                    .zip(offs)
+                    .all(|((_, ft), off)| go(types, *ft, base + off, simd, out))
             }
-            ir::TypeDef::Array(elem, n) if *n <= 8 => (0..*n).all(|_| go(types, *elem, simd, out)),
+            ir::TypeDef::Array(elem, n) if *n <= 8 => {
+                let stride = ir::layout::array_stride(types, *elem);
+                (0..*n).all(|i| go(types, *elem, base + i * stride, simd, out))
+            }
             _ => false,
         }
     }
-    if go(types, ty, simd, &mut out) && !out.is_empty() {
+    if go(types, ty, 0, simd, &mut out) && !out.is_empty() {
         Some(out)
     } else {
         None
     }
+}
+
+/// Flattens a small aggregate (`<= MAX_SROA_BYTES`) into a flat list of WASM `ValType` registers
+/// (`f32`/`i32`/`i64`/`f64`/`v128`) if eligible for multi-value SROA; returns `None` if larger
+/// than `32 B` or containing unsupported dynamic/enum layouts.
+pub fn flatten_sroa_valtypes(types: &ir::Types, ty: ir::TypeId, simd: bool) -> Option<Vec<ValType>> {
+    flatten_sroa_leaves(types, ty, simd)
+        .map(|leaves| leaves.into_iter().map(|(_, l)| l.valtype()).collect())
 }
 
 /// Analyzes `f` for WASM multi-value return SROA and non-escaping small local promotion.

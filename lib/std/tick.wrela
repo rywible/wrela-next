@@ -230,3 +230,58 @@ pub(package) fn tick(thread: u32, task: u32, ticker: u32, k: u32) {
 pub fn origin() -> f64 {
     unsafe { read::<f64>(TICK_ORIGIN) }
 }
+
+/// Zero-allocation fixed-capacity rollback checkpoint ring buffer (`docs/plans/compiler-architecture.md`
+/// Phase 10.2). Stores strictly the minimal mutated state snapshot `T` per tick for instant
+/// client-side prediction rewind and deterministic URL duel replay seeking with zero per-tick
+/// heap allocations after construction.
+pub struct RollbackRing<T: Copy>: Clone {
+    cap: u32,
+    ticks: Vec<u32>,
+    valid: Vec<bool>,
+    slots: Vec<T>,
+}
+
+impl<T: Copy> RollbackRing<T> {
+    /// Pre-allocates a fixed-capacity ring buffer holding `cap` tick checkpoints.
+    pub fn new(cap: u32, init: T) -> RollbackRing<T> {
+        let n = max(cap, 1)
+        RollbackRing {
+            cap: n,
+            ticks: Vec::filled(n, 0),
+            valid: Vec::filled(n, false),
+            slots: Vec::filled(n, init),
+        }
+    }
+
+    /// Captures minimal mutated state `snap` for `tick` in O(1) with zero heap allocations.
+    pub fn capture(mut self, tick: u32, snap: T) {
+        let idx = tick % self.cap
+        self.ticks[idx] = tick
+        self.valid[idx] = true
+        self.slots[idx] = snap
+    }
+
+    /// Restores the exact captured snapshot for `target_tick`, or `None` if evicted/absent.
+    pub fn rollback_to(self, target_tick: u32) -> Option<T> {
+        let idx = target_tick % self.cap
+        if self.valid[idx] && self.ticks[idx] == target_tick {
+            Some(self.slots[idx])
+        } else {
+            None
+        }
+    }
+}
+
+@test
+fn rollback_ring_captures_with_zero_allocations_and_rewinds_deterministically() {
+    var ring = RollbackRing::new(64, vec3(0.0))
+    let allocs_before = std::alloc::allocations()
+    for tick in 0..120 {
+        ring.capture(tick, vec3(f32(tick), f32(tick * 2), f32(tick * 3)))
+    }
+    assert(std::alloc::allocations() == allocs_before, "rollback ring capture must allocate zero blocks")
+    let restored = ring.rollback_to(85).expect("tick 85 inside 64-tick window")
+    assert(restored == vec3(85.0, 170.0, 255.0))
+    assert(ring.rollback_to(10).is_none(), "evicted tick 10 returns None")
+}

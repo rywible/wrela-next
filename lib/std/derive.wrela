@@ -547,6 +547,162 @@ pub fn affine_form<X: Domain>(f: fn(X) -> f32, over: X::Box) -> X::Affine {}
 @intrinsic
 pub fn lipschitz<X: Domain>(f: fn(X) -> f32, over: X::Box) -> f32 {}
 
+/// 4-wide Structure-of-Arrays 3D point packet for compiler-derived SPMD SIMD evaluation (`simd4`).
+pub struct Simd4Vec3: Copy + GpuData {
+    pub x: vec4,
+    pub y: vec4,
+    pub z: vec4,
+}
+
+/// Evaluates `f` on 4 points simultaneously using compiler-derived 4-wide SoA SPMD vectorization
+/// (lane-by-lane IEEE-754 bit-identical to 4 scalar evaluations).
+@intrinsic
+pub fn simd4(f: fn(vec3) -> f32, pts: Simd4Vec3) -> vec4 {}
+
+/// 2nd-order 1D directional ray jet `(f(at), D_rd f(at), D_rd² f(at))` along ray direction `rd`,
+/// powering proven `tangent_step`, `miss_ahead`, and `chord_step` grazing-ray acceleration.
+@intrinsic
+pub fn ray_jet(f: fn(vec3) -> f32, at: vec3, rd: vec3) -> vec3 {}
+
+/// Structured 1D 2nd-order directional ray jet `(val, d1, d2)` with proven convex stepping rules
+/// (`theory/Theory/Air/Step.lean`).
+pub struct RayJet: Copy + GpuData {
+    pub val: f32,
+    pub d1: f32,
+    pub d2: f32,
+}
+
+impl RayJet {
+    pub fn from_vec3(v: vec3) -> RayJet {
+        RayJet { val: v.x, d1: v.y, d2: v.z }
+    }
+
+    /// True when a convex field is proven to move strictly away from the ray forever (`d > 0 && d1 >= 0`).
+    pub fn miss_ahead(self, convex: bool) -> bool {
+        convex && self.val > 0.0 && self.d1 >= 0.0
+    }
+
+    /// Proven safe convex tangent step (`max(d / L, d / -d1)`), 2x–5x larger on grazing rays.
+    pub fn tangent_step(self, convex: bool, lip: f32) -> f32 {
+        let sphere = self.val / max(lip, 1.0e-6)
+        if convex && self.val > 0.0 && self.d1 < -1.0e-6 {
+            max(sphere, self.val / (-self.d1))
+        } else {
+            sphere
+        }
+    }
+
+    /// Local 2nd-order quadratic root step (`val + d1*dt + 0.5*d2*dt² = 0`) when convex along ray;
+    /// returns `-1.0` when no positive root exists.
+    pub fn chord_step(self) -> f32 {
+        if self.val <= 0.0 || self.d1 >= 0.0 {
+            return -1.0
+        }
+        if abs(self.d2) < 1.0e-6 {
+            return self.val / (-self.d1)
+        }
+        let disc = self.d1 * self.d1 - 2.0 * self.val * self.d2
+        if disc < 0.0 {
+            return -1.0
+        }
+        let dt = (-self.d1 - sqrt(disc)) / self.d2
+        if dt > 0.0 { dt } else { -1.0 }
+    }
+}
+
+/// 2nd-order 3D Taylor Model quadric enclosure `c + dot(g, u) + uᵀ H u ± e` over `u ∈ [-1, 1]³`
+/// (`theory/Theory/Taylor/Model2.lean`), supporting cancellation-free closed-form ray intersection
+/// and analytical outward normals without distance bricks.
+pub struct Quadric3: Copy + GpuData {
+    pub c: f32,
+    pub g: vec3,
+    pub h_diag: vec3,
+    pub h_off: vec3,
+    pub e: f32,
+}
+
+impl Quadric3 {
+    /// Evaluates the quadratic polynomial at normalized box coordinate `u ∈ [-1, 1]³`.
+    pub fn eval(self, u: vec3) -> f32 {
+        self.c +
+            dot(self.g, u) +
+            self.h_diag.x * u.x * u.x +
+            self.h_diag.y * u.y * u.y +
+            self.h_diag.z * u.z * u.z +
+            self.h_off.x * u.x * u.y +
+            self.h_off.y * u.x * u.z +
+            self.h_off.z * u.y * u.z
+    }
+
+    /// Analytical outward unit normal at world/store point `q` inside `[lo, hi]`.
+    pub fn normal(self, q: vec3, lo: vec3, hi: vec3) -> vec3 {
+        let mid = 0.5 * (lo + hi)
+        let half = max(0.5 * (hi - lo), vec3(1.0e-9))
+        let u = (q - mid) / half
+        let du = vec3(
+            self.g.x + 2.0 * self.h_diag.x * u.x + self.h_off.x * u.y + self.h_off.y * u.z,
+            self.g.y + 2.0 * self.h_diag.y * u.y + self.h_off.x * u.x + self.h_off.z * u.z,
+            self.g.z + 2.0 * self.h_diag.z * u.z + self.h_off.y * u.x + self.h_off.z * u.y,
+        )
+        let grad = du / half
+        let gl = length(grad)
+        if gl > 1.0e-12 { grad / gl } else { vec3(0.0, 1.0, 0.0) }
+    }
+
+    /// Cancellation-free closed-form ray intersection (`eye + d * t`, unit `d`) against this
+    /// 2nd-order quadric clipped to `[lo, hi]` (Press et al., Numerical Recipes). Returns `(hit, t)`.
+    pub fn intersect_ray(self, eye: vec3, d: vec3, lo: vec3, hi: vec3) -> (bool, f32) {
+        let mid = 0.5 * (lo + hi)
+        let half = max(0.5 * (hi - lo), vec3(1.0e-9))
+        let u0 = (eye - mid) / half
+        let du = d / half
+        let a =
+            self.h_diag.x * du.x * du.x +
+                self.h_diag.y * du.y * du.y +
+                self.h_diag.z * du.z * du.z +
+                self.h_off.x * du.x * du.y +
+                self.h_off.y * du.x * du.z +
+                self.h_off.z * du.y * du.z
+        let b =
+            dot(self.g, du) +
+                2.0 * (self.h_diag.x * u0.x * du.x + self.h_diag.y * u0.y * du.y + self.h_diag.z * u0.z * du.z) +
+                self.h_off.x * (u0.x * du.y + u0.y * du.x) +
+                self.h_off.y * (u0.x * du.z + u0.z * du.x) +
+                self.h_off.z * (u0.y * du.z + u0.z * du.y)
+        let c = self.eval(u0)
+        var t: f32 = -1.0
+        if abs(a) < 1.0e-12 {
+            if abs(b) > 1.0e-12 {
+                t = -c / b
+            }
+        } else {
+            let disc = b * b - 4.0 * a * c
+            if disc >= 0.0 {
+                let s = sqrt(disc)
+                let q = -0.5 * (b + (if b >= 0.0 { s } else { -s }))
+                let r1 = if abs(q) > 1.0e-20 { q / a } else { 0.0 }
+                let r2 = if abs(q) > 1.0e-20 { c / q } else { -b / a }
+                let t_lo = min(r1, r2)
+                let t_hi = max(r1, r2)
+                t = if t_lo > 0.0 { t_lo } else { t_hi }
+            }
+        }
+        if t <= 0.0 {
+            return (false, -1.0)
+        }
+        let hit_p = eye + d * t
+        let room = 0.001 * length(hi - lo)
+        let ok =
+            hit_p.x >= lo.x - room &&
+                hit_p.y >= lo.y - room &&
+                hit_p.z >= lo.z - room &&
+                hit_p.x <= hi.x + room &&
+                hit_p.y <= hi.y + room &&
+                hit_p.z <= hi.z + room
+        (ok, t)
+    }
+}
+
 /// For `wrela precision`: `interval(f, over)` twice, once widened as an `f32` rounds and once as
 /// a half float rounds, each noting every operation's range (`precision_note`). It returns
 /// nothing; `wrela precision` reads the notes and says where an `f16` twin would be safe. The
@@ -1043,4 +1199,41 @@ fn vector_affine_bounds_gradient_and_vectors() {
     assert(v2.lo.x >= 0.199 && v2.hi.x <= 0.501, f"vec2 cancellation failed: [{v2.lo}, {v2.hi}]")
     let v4 = affine(|t: f32| vec4(t, -t, t * t, 1.0 - t), Interval { lo: 0.25, hi: 0.75 })
     assert(v4.lo.x <= 0.25 && v4.hi.x >= 0.75 && v4.lo.z >= 0.0 && v4.hi.z <= 0.6)
+}
+
+@test
+fn simd4_ray_jet_and_quadric3_match_exact_geometry() {
+    // 1. Compiler-derived 4-wide SoA SPMD evaluation matches 4 scalar SDF calls bit-for-bit.
+    let pts = Simd4Vec3 {
+        x: vec4(1.0, -2.0, 0.5, 3.0),
+        y: vec4(0.0, 1.0, -0.5, -1.5),
+        z: vec4(0.0, 0.5, 2.0, 0.25),
+    }
+    let got4 = simd4(|p: vec3| length(p) - 1.0, pts)
+    let w0 = length(vec3(pts.x.x, pts.y.x, pts.z.x)) - 1.0
+    let w1 = length(vec3(pts.x.y, pts.y.y, pts.z.y)) - 1.0
+    let w2 = length(vec3(pts.x.z, pts.y.z, pts.z.z)) - 1.0
+    let w3 = length(vec3(pts.x.w, pts.y.w, pts.z.w)) - 1.0
+    assert(
+        got4.x == w0 && got4.y == w1 && got4.z == w2 && got4.w == w3,
+        "simd4 lanes must match scalar IEEE-754 bits",
+    )
+
+    // 2. Compiler-derived 2nd-order 1D ray jet accelerates grazing rays past a unit sphere.
+    let j = RayJet::from_vec3(ray_jet(|p: vec3| length(p) - 1.0, vec3(-2.0, 1.05, 0.0), vec3(1.0, 0.0, 0.0)))
+    assert(j.val > 1.2 && j.d1 < -0.8 && j.d2 > 0.0, "sphere grazing ray jet has convex curvature")
+    assert(j.tangent_step(true, 1.0) > j.val, "tangent step exceeds sphere-tracing step on grazing ray")
+
+    // 3. Quadric3 exact analytical intersection on x² + y² + z² - 1 over [-1, 1]³.
+    let q = Quadric3 {
+        c: -1.0,
+        g: vec3(0.0),
+        h_diag: vec3(1.0, 1.0, 1.0),
+        h_off: vec3(0.0),
+        e: 0.0,
+    }
+    let (hit, t) = q.intersect_ray(vec3(0.0, 0.0, 3.0), vec3(0.0, 0.0, -1.0), vec3(-1.0), vec3(1.0))
+    assert(hit && abs(t - 2.0) < 1.0e-5, f"expected quadric hit at t=2.0, got hit={hit} t={t}")
+    let n = q.normal(vec3(0.0, 0.0, 1.0), vec3(-1.0), vec3(1.0))
+    assert(length(n - vec3(0.0, 0.0, 1.0)) < 1.0e-5, "quadric outward normal is exact")
 }

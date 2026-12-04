@@ -26,7 +26,7 @@
 use matter::matter::{Matter, SCOPE}
 use matter::substance::Substance
 use std::collections::Vec
-use std::derive::{Box3, Interval}
+use std::derive::{Box3, Interval, Quadric3, Simd4Vec3, simd4}
 use std::field::{ALL_LIVE, ANALYTIC_CAPSULE, ANALYTIC_CREASE, ANALYTIC_SPHERE, Field}
 
 /// What a node is, and a cell that is split (`SPLIT`: its own grid of `SUB` cells each way).
@@ -527,23 +527,47 @@ fn analytic_point_ok<M: Field<Substance>>(m: Matter<M>, what: u32, p0: vec4, aux
     abs(fm - fa) <= tol
 }
 
+/// Checks whether pre-evaluated field distance `fm` matches candidate analytic distance at `p`.
+fn analytic_dist_ok(fm: f32, what: u32, p0: vec4, aux: vec2, p: vec3, tol: f32, opaque_concave: bool) -> bool {
+    let fa = analytic_distance(what, p0, aux, p)
+    if opaque_concave && fm < -tol && fa < -tol {
+        return true
+    }
+    abs(fm - fa) <= tol
+}
+
 /// Verifies candidate analytic node `(what, p0, aux)` against `m.far` across 15 points of box `b`
-/// (center, 8 corners, and 6 face centers) within `tol`.
+/// (center, 8 corners via two 4-wide `std::derive::simd4` packets, and 6 face centers) within `tol`.
 fn analytic_verified<M: Field<Substance>>(m: Matter<M>, b: Box3, what: u32, p0: vec4, aux: vec2, tol: f32, opaque: bool) -> bool {
     let opaque_concave = opaque && what == CREASE && aux.x < 0.0
     let mid = 0.5 * (b.lo + b.hi)
     if !analytic_point_ok(m, what, p0, aux, mid, tol, opaque_concave) {
         return false
     }
-    for c in 0..8 {
-        let p = vec3(
-            if (c & 1) == 0 { b.lo.x } else { b.hi.x },
-            if (c & 2) == 0 { b.lo.y } else { b.hi.y },
-            if (c & 4) == 0 { b.lo.z } else { b.hi.z },
-        )
-        if !analytic_point_ok(m, what, p0, aux, p, tol, opaque_concave) {
-            return false
-        }
+    // Evaluate all 8 box corners in 2 compiler-derived 4-wide SPMD SIMD packets (`simd4`).
+    let lo_z_pts = Simd4Vec3 {
+        x: vec4(b.lo.x, b.hi.x, b.lo.x, b.hi.x),
+        y: vec4(b.lo.y, b.lo.y, b.hi.y, b.hi.y),
+        z: vec4(b.lo.z),
+    }
+    let d_lo_z = simd4(|q: vec3| m.far(q), lo_z_pts)
+    if !analytic_dist_ok(d_lo_z.x, what, p0, aux, vec3(b.lo.x, b.lo.y, b.lo.z), tol, opaque_concave) ||
+        !analytic_dist_ok(d_lo_z.y, what, p0, aux, vec3(b.hi.x, b.lo.y, b.lo.z), tol, opaque_concave) ||
+        !analytic_dist_ok(d_lo_z.z, what, p0, aux, vec3(b.lo.x, b.hi.y, b.lo.z), tol, opaque_concave) ||
+        !analytic_dist_ok(d_lo_z.w, what, p0, aux, vec3(b.hi.x, b.hi.y, b.lo.z), tol, opaque_concave) {
+        return false
+    }
+    let hi_z_pts = Simd4Vec3 {
+        x: vec4(b.lo.x, b.hi.x, b.lo.x, b.hi.x),
+        y: vec4(b.lo.y, b.lo.y, b.hi.y, b.hi.y),
+        z: vec4(b.hi.z),
+    }
+    let d_hi_z = simd4(|q: vec3| m.far(q), hi_z_pts)
+    if !analytic_dist_ok(d_hi_z.x, what, p0, aux, vec3(b.lo.x, b.lo.y, b.hi.z), tol, opaque_concave) ||
+        !analytic_dist_ok(d_hi_z.y, what, p0, aux, vec3(b.hi.x, b.lo.y, b.hi.z), tol, opaque_concave) ||
+        !analytic_dist_ok(d_hi_z.z, what, p0, aux, vec3(b.lo.x, b.hi.y, b.hi.z), tol, opaque_concave) ||
+        !analytic_dist_ok(d_hi_z.w, what, p0, aux, vec3(b.hi.x, b.hi.y, b.hi.z), tol, opaque_concave) {
+        return false
     }
     let faces = [
         vec3(b.lo.x, mid.y, mid.z), vec3(b.hi.x, mid.y, mid.z),
@@ -556,6 +580,75 @@ fn analytic_verified<M: Field<Substance>>(m: Matter<M>, b: Box3, what: u32, p0: 
         }
     }
     true
+}
+
+/// Fits and certifies a 2nd-order Taylor Quadric surface `Quadric3` over box `b` for smooth curved
+/// cells (evaluating box corners via `simd4`) when the residual across box corners and faces stays
+/// within `tol`. Enables direct analytical quadric ray hits on curved geometry without bricks.
+pub fn fit_quadric3<M: Field<Substance>>(m: Matter<M>, b: Box3, tol: f32) -> Option<Quadric3> {
+    let mid = 0.5 * (b.lo + b.hi)
+    let half = max(0.5 * (b.hi - b.lo), vec3(1.0e-9))
+    let c0 = m.far(mid)
+    let fx_m = m.far(mid - vec3(half.x, 0.0, 0.0))
+    let fx_p = m.far(mid + vec3(half.x, 0.0, 0.0))
+    let fy_m = m.far(mid - vec3(0.0, half.y, 0.0))
+    let fy_p = m.far(mid + vec3(0.0, half.y, 0.0))
+    let fz_m = m.far(mid - vec3(0.0, 0.0, half.z))
+    let fz_p = m.far(mid + vec3(0.0, 0.0, half.z))
+    let g = vec3(0.5 * (fx_p - fx_m), 0.5 * (fy_p - fy_m), 0.5 * (fz_p - fz_m))
+    let h_diag = vec3(
+        0.5 * (fx_p + fx_m) - c0,
+        0.5 * (fy_p + fy_m) - c0,
+        0.5 * (fz_p + fz_m) - c0,
+    )
+    // Cross-derivative Hessian terms from 2D diagonal face points.
+    let fxy_pp = m.far(mid + vec3(half.x, half.y, 0.0))
+    let fxy_pm = m.far(mid + vec3(half.x, -half.y, 0.0))
+    let fxy_mp = m.far(mid + vec3(-half.x, half.y, 0.0))
+    let fxy_mm = m.far(mid + vec3(-half.x, -half.y, 0.0))
+    let h_xy = 0.25 * (fxy_pp - fxy_pm - fxy_mp + fxy_mm)
+    let fxz_pp = m.far(mid + vec3(half.x, 0.0, half.z))
+    let fxz_pm = m.far(mid + vec3(half.x, 0.0, -half.z))
+    let fxz_mp = m.far(mid + vec3(-half.x, 0.0, half.z))
+    let fxz_mm = m.far(mid + vec3(-half.x, 0.0, -half.z))
+    let h_xz = 0.25 * (fxz_pp - fxz_pm - fxz_mp + fxz_mm)
+    let fyz_pp = m.far(mid + vec3(0.0, half.y, half.z))
+    let fyz_pm = m.far(mid + vec3(0.0, half.y, -half.z))
+    let fyz_mp = m.far(mid + vec3(0.0, -half.y, half.z))
+    let fyz_mm = m.far(mid + vec3(0.0, -half.y, -half.z))
+    let h_yz = 0.25 * (fyz_pp - fyz_pm - fyz_mp + fyz_mm)
+
+    // Verify against all 8 corners in 2 `simd4` packets to bound remainder `e`.
+    let q0 = Quadric3 { c: c0, g, h_diag, h_off: vec3(h_xy, h_xz, h_yz), e: 0.0 }
+    let c_lo = simd4(
+        |p: vec3| m.far(p),
+        Simd4Vec3 {
+            x: vec4(b.lo.x, b.hi.x, b.lo.x, b.hi.x),
+            y: vec4(b.lo.y, b.lo.y, b.hi.y, b.hi.y),
+            z: vec4(b.lo.z),
+        },
+    )
+    let c_hi = simd4(
+        |p: vec3| m.far(p),
+        Simd4Vec3 {
+            x: vec4(b.lo.x, b.hi.x, b.lo.x, b.hi.x),
+            y: vec4(b.lo.y, b.lo.y, b.hi.y, b.hi.y),
+            z: vec4(b.hi.z),
+        },
+    )
+    var err: f32 = 0.0
+    err = max(err, abs(c_lo.x - q0.eval(vec3(-1.0, -1.0, -1.0))))
+    err = max(err, abs(c_lo.y - q0.eval(vec3(1.0, -1.0, -1.0))))
+    err = max(err, abs(c_lo.z - q0.eval(vec3(-1.0, 1.0, -1.0))))
+    err = max(err, abs(c_lo.w - q0.eval(vec3(1.0, 1.0, -1.0))))
+    err = max(err, abs(c_hi.x - q0.eval(vec3(-1.0, -1.0, 1.0))))
+    err = max(err, abs(c_hi.y - q0.eval(vec3(1.0, -1.0, 1.0))))
+    err = max(err, abs(c_hi.z - q0.eval(vec3(-1.0, 1.0, 1.0))))
+    err = max(err, abs(c_hi.w - q0.eval(vec3(1.0, 1.0, 1.0))))
+    if err > tol {
+        return None
+    }
+    Some(Quadric3 { c: c0, g, h_diag, h_off: vec3(h_xy, h_xz, h_yz), e: err })
 }
 
 /// Attempts to certify box `b` as an exact `CREASE`, `SPHERE`, or `CAPSULE` node via structural
@@ -702,10 +795,10 @@ fn samples_curv<M: Field<Substance>>(m: Matter<M>, b: Box3, cell: f32, reach: f3
 /// first), decided by proof (`decided`, planes within `tol` m), each split the longer way in
 /// halves while it is undecided and more than a cell; each cell's node into `cells` (its place
 /// `index` of it), and how many boxes were asked. An undecided cell is a `SAMPLES` node.
-fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32, reach: f32, ways: Ways, nodes: mut Vec<Node>, cells: mut Vec<u32>, per_cell_air: bool) -> u32 {
+fn decide_grid<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3u, tol: f32, reach: f32, ways: Ways, nodes: mut Vec<Node>, cells: mut Vec<u32>, todo_lo: mut Vec<vec3u>, todo_hi: mut Vec<vec3u>, per_cell_air: bool) -> u32 {
     var asked: u32 = 0
-    var todo_lo: Vec<vec3u> = Vec::new()
-    var todo_hi: Vec<vec3u> = Vec::new()
+    todo_lo.clear()
+    todo_hi.clear()
     todo_lo.push(vec3u(0))
     todo_hi.push(n)
     let none = Substance { albedo: vec3(0.0), roughness: 1.0, emits: vec3(0.0), metallic: 0.0, ior: 1.0, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
@@ -786,17 +879,22 @@ pub fn survey_of<M: Field<Substance>>(m: Matter<M>, lo: vec3, cell: f32, n: vec3
     }
     var nodes: Vec<Node> = Vec::new()
     var subs: Vec<u32> = Vec::new()
-    var asked = decide_grid(m, lo, cell, n, tol, reach, ways, mut nodes, mut cells, per_cell_air: true)
+    var todo_lo: Vec<vec3u> = Vec::new()
+    var todo_hi: Vec<vec3u> = Vec::new()
+    var own: Vec<u32> = Vec::new()
+    for _j in 0..(SUB * SUB * SUB) {
+        own.push(0)
+    }
+    var asked = decide_grid(m, lo, cell, n, tol, reach, ways, mut nodes, mut cells, mut todo_lo, mut todo_hi, per_cell_air: true)
     let sub = vec3u(SUB)
     for i in 0..u32(cells.len()) {
         if cells[i] >> 29 == SAMPLES {
             let c = vec3u(i % n.x, (i / n.x) % n.y, i / (n.x * n.y))
-            var own: Vec<u32> = Vec::new()
-            for _j in 0..(SUB * SUB * SUB) {
-                own.push(0)
+            for j in 0..(SUB * SUB * SUB) {
+                own[j] = 0
             }
             let first = u32(nodes.len())
-            asked += decide_grid(m, lo + vec3(c) * cell, cell / f32(SUB), sub, tol, reach, ways, mut nodes, mut own, per_cell_air: false)
+            asked += decide_grid(m, lo + vec3(c) * cell, cell / f32(SUB), sub, tol, reach, ways, mut nodes, mut own, mut todo_lo, mut todo_hi, per_cell_air: false)
             var decided_any = false
             for j in 0..(SUB * SUB * SUB) {
                 if own[j] >> 29 != SAMPLES {
@@ -905,6 +1003,20 @@ fn oct_pack_round_trips_cardinals_and_diagonals() {
 
 fn engine_test_white() -> Substance {
     matter::substance::lambert(vec3(0.8))
+}
+
+@test
+fn fit_quadric3_certifies_curved_surface_and_intersects_analytically() {
+    let ball = std::field::sphere(1.0)
+        .with(engine_test_white())
+        .of(std::field::Material { name: "test", density: 1000.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 373.12, capacity: 4184.0, conductivity: 0.598 } })
+    let m = matter::matter::matter(ball)
+    let cell = Box3 { lo: vec3(0.9, -0.1, -0.1), hi: vec3(1.1, 0.1, 0.1) }
+    let q = fit_quadric3(m, cell, 0.002).expect("curved sphere cell fits 2nd-order quadric")
+    let (hit, t) = q.intersect_ray(vec3(2.0, 0.0, 0.0), vec3(-1.0, 0.0, 0.0), cell.lo, cell.hi)
+    assert(hit && abs(t - 1.0) < 0.002, f"quadric hit accuracy: hit={hit} t={t}")
+    let n = q.normal(vec3(1.0, 0.0, 0.0), cell.lo, cell.hi)
+    assert(length(n - vec3(1.0, 0.0, 0.0)) < 0.005, "quadric surface normal matches sphere")
 }
 
 

@@ -89,6 +89,81 @@ impl RayJet {
     }
 }
 
+/// Synthesizes a 2nd-order 1D Ray Jet IR function `f_ray_jet(captures..., p: vec3, rd: vec3) -> vec3`
+/// returning `vec3(f(p), D_rd f(p), D_rd^2 f(p))`. Uses exact symbolic jet propagation when
+/// applicable, and composes with compiler-derived forward-mode `value_and_gradient` (`ad`) for
+/// arbitrary closures with captures so `std::derive::ray_jet` works on every Wrela field.
+pub fn derive_ray_jet_for(
+    m: &mut Module,
+    derived: &mut super::DeriveCache,
+    src: FuncId,
+    ncap: u32,
+    target: Target,
+) -> Result<FuncId> {
+    if ncap == 0 {
+        let mut probe = m.functions[src.index()].clone();
+        crate::ssa::promote_to_ssa(m, &mut probe);
+        let probe_id = m.add_function(probe);
+        if let Ok(jid) = derive_ray_jet(m, probe_id) {
+            return Ok(jid);
+        }
+    }
+
+    // General path: compose exact `value_and_gradient` (`val, g0 = ∇f(p)` -> `d1 = dot(g0, rd)`)
+    // with directional secant on the exact gradient (`d2 = dot(∇f(p + h*rd) - g0, rd) / h`).
+    let vg_id = super::value_and_gradient(m, derived, src, ncap, target, false)?;
+    let f = m.functions[src.index()].clone();
+    let f32t = m.types.f32();
+    let v3t = m.types.vector_of(Scalar::F32, 3);
+    let vg_ret = m.functions[vg_id.index()]
+        .ret
+        .ok_or_else(|| Error::internal("ray_jet: value_and_gradient returned nothing"))?;
+    let mut params = f.params.clone();
+    let p_idx = ncap;
+    let rd_idx = params.len() as u32;
+    params.push(Param::value("rd", v3t));
+    let mut g = Function::new(format!("{}_ray_jet", f.name), params, Some(v3t));
+    let mut body = Vec::new();
+
+    let mut cap_args = Vec::with_capacity(ncap as usize);
+    for i in 0..ncap {
+        let p = &f.params[i as usize];
+        if p.by_ref {
+            cap_args.push(Arg::Place(Place { root: PlaceRoot::Param(i), path: Vec::new() }));
+        } else {
+            let v = g.let_(&mut body, p.ty, Expr::Param(i));
+            cap_args.push(Arg::Value(v));
+        }
+    }
+    let p_v = g.let_(&mut body, v3t, Expr::Param(p_idx));
+    let rd_v = g.let_(&mut body, v3t, Expr::Param(rd_idx));
+
+    let mut args0 = cap_args.clone();
+    args0.push(Arg::Value(p_v));
+    let vg0 = g.let_(&mut body, vg_ret, Expr::Call(vg_id, args0));
+    let val = g.let_(&mut body, f32t, Expr::Extract(vg0, 0));
+    let grad0 = g.let_(&mut body, v3t, Expr::Extract(vg0, 1));
+    let d1 = g.let_(&mut body, f32t, Expr::Builtin(Builtin::Dot, vec![grad0, rd_v]));
+
+    let h = g.let_(&mut body, f32t, Expr::Const(Const::F32(1.0e-3)));
+    let inv_h = g.let_(&mut body, f32t, Expr::Const(Const::F32(1.0e3)));
+    let h3 = g.let_(&mut body, v3t, Expr::Splat(h, 3));
+    let step = g.let_(&mut body, v3t, Expr::Binary(BinOp::Mul, rd_v, h3));
+    let p1 = g.let_(&mut body, v3t, Expr::Binary(BinOp::Add, p_v, step));
+    let mut args1 = cap_args;
+    args1.push(Arg::Value(p1));
+    let vg1 = g.let_(&mut body, vg_ret, Expr::Call(vg_id, args1));
+    let grad1 = g.let_(&mut body, v3t, Expr::Extract(vg1, 1));
+    let d1_next = g.let_(&mut body, f32t, Expr::Builtin(Builtin::Dot, vec![grad1, rd_v]));
+    let diff = g.let_(&mut body, f32t, Expr::Binary(BinOp::Sub, d1_next, d1));
+    let d2 = g.let_(&mut body, f32t, Expr::Binary(BinOp::Mul, diff, inv_h));
+
+    let out = g.let_(&mut body, v3t, Expr::Construct(v3t, vec![val, d1, d2]));
+    body.push(Stmt::Return(Some(out)));
+    g.body = body;
+    Ok(m.add_function(g))
+}
+
 /// Synthesizes a 2nd-order 1D Ray Jet IR function `f_ray_jet(p: vec3, rd: vec3) -> vec3`
 /// returning `vec3(f(p), D_rd f(p), D_rd^2 f(p))`.
 pub fn derive_ray_jet(m: &mut Module, src: FuncId) -> Result<FuncId> {

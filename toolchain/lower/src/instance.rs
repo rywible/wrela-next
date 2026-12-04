@@ -44,6 +44,10 @@ pub enum DeriveKind {
     /// Sound upper bound on `sup ||∇f||₂` over a box (`std::derive::lipschitz`), using hybrid
     /// Clarke-subdifferential and interval-Jacobian propagation.
     Lipschitz,
+    /// Compiler-derived 4-wide SoA SPMD vectorization (`std::derive::simd4`).
+    Simd4,
+    /// Compiler-derived 2nd-order 1D directional ray jet (`std::derive::ray_jet`).
+    RayJet,
     /// A precision report over a box (`std::derive::precision`, `wrela precision`): nothing.
     Precision,
     /// The value box-filtered over a footprint (`filtered`): `f32`.

@@ -151,6 +151,8 @@ pub struct PipelineSummary {
     pub rate_audits: Vec<wrela_ir::rates_opt::RateAudit>,
     /// Per-entry-point whole-kernel sound mixed-precision reports (`wrela precision --check`).
     pub precision_reports: Vec<wrela_ir::precision_opt::PrecisionReport>,
+    /// Potential internal GPU struct bitpack byte savings per record (Phase 8 `bitpack` + `layout_opt`).
+    pub layout_bitpack_savings_bytes: u32,
 }
 
 /// A function an entry point calls with few numbers that vary between invocations (§18.13).
@@ -1633,6 +1635,11 @@ fn summarize(
                 } else {
                     Vec::new()
                 },
+                layout_bitpack_savings_bytes: if !out.module.functions.is_empty() {
+                    audit_module_bitpack_savings(&out.module)
+                } else {
+                    0
+                },
             }
         })
         .collect();
@@ -1647,6 +1654,33 @@ fn summarize(
         }
     }
     out
+}
+
+/// Audits internal GPU storage buffer struct types in `m` via `layout_opt` + `bitpack` to report
+/// per-record byte savings achievable by range-driven automatic bitpacking.
+fn audit_module_bitpack_savings(m: &wrela_ir::Module) -> u32 {
+    let mut saved = 0u32;
+    let empty_abi = std::collections::HashSet::new();
+    for (i, r) in m.resources.iter().enumerate() {
+        let rid = wrela_ir::ResourceId(i as u32);
+        if !wrela_ir::layout_opt::is_internal_gpu_buffer(m, rid, &empty_abi) {
+            continue;
+        }
+        if let wrela_ir::TypeDef::Struct { name, fields } = m.types.get(r.ty) {
+            let specs: Vec<wrela_ir::bitpack::BitpackFieldSpec> = fields
+                .iter()
+                .map(|(fname, ft)| wrela_ir::bitpack::BitpackFieldSpec {
+                    name: fname.clone(),
+                    ty: *ft,
+                    int_range: None,
+                    unit_norm: false,
+                })
+                .collect();
+            let plan = wrela_ir::bitpack::plan_struct_bitpack(&m.types, name, &specs);
+            saved = saved.saturating_add(plan.raw_gpu_bytes.saturating_sub(plan.packed_gpu_bytes));
+        }
+    }
+    saved
 }
 
 /// The program package's own files, and where each is.

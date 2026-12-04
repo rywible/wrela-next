@@ -584,6 +584,8 @@ fn derived_callables(p: &Program, f: FnId, body: &Body) -> Vec<(BodyId, Span)> {
                     | Lang::AffineOf
                     | Lang::AffineForm
                     | Lang::Lipschitz
+                    | Lang::Simd4
+                    | Lang::RayJet
                     | Lang::Precision
                     | Lang::Filtered
                     | Lang::TapeOf

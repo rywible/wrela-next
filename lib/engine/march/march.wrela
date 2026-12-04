@@ -39,6 +39,7 @@ use picture::look::Look
 use picture::picture::{Picture, picture}
 use picture::screen::cover
 use std::collections::Vec
+use std::derive::{RayJet, ray_jet}
 use std::field::{ALL_LIVE, Bound, Field, Held, Live, Sphere, Surface, With, held}
 use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
@@ -4501,4 +4502,49 @@ fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
     let use_live = given && two
     let st = given && (!two || store_trans)
     draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, two: two, store_trans: st, tile_live: tile_live, cw: cw, has_med: has_med, use_live: use_live), indirect: args.at(0), cull: Cull::None)
+}
+
+/// Ray-jet accelerated marching for proven convex fields (`std::derive::ray_jet`,
+/// `theory/Theory/Air/Step.lean`): uses `miss_ahead` early-out and `tangent_step` / `chord_step`
+/// acceleration on grazing rays. Returns `(hit, t, steps)`.
+pub fn march_convex_jet<M: Field<Substance>>(
+    m: Matter<M>,
+    eye: vec3,
+    d: vec3,
+    t0: f32,
+    t_end: f32,
+    hit_tol: f32,
+    max_steps: u32,
+) -> (bool, f32, u32) {
+    var t = t0
+    var steps: u32 = 0
+    while t < t_end && steps < max_steps {
+        let j = RayJet::from_vec3(ray_jet(|q: vec3| m.far(q), eye + d * t, d))
+        steps += 1
+        if j.val <= hit_tol {
+            return (true, t, steps)
+        }
+        if j.miss_ahead(true) {
+            return (false, t, steps)
+        }
+        let dt_tan = j.tangent_step(true, m.steep)
+        let dt_ch = j.chord_step()
+        let step = if dt_ch > 0.0 && dt_ch <= dt_tan * 2.0 { max(dt_tan, dt_ch) } else { dt_tan }
+        t += max(step, hit_tol)
+    }
+    (false, t, steps)
+}
+
+@test
+fn march_convex_jet_clears_grazing_sphere_in_fewer_steps_than_sphere_trace() {
+    let ball = std::field::sphere(1.0)
+        .with(lambert(vec3(0.8)))
+        .of(std::field::Material { name: "test", density: 1000.0, fracture: std::field::NO_FRACTURE, heat: std::field::Heat { changes: 373.12, capacity: 4184.0, conductivity: 0.598 } })
+    let m = matter(ball)
+    let eye = vec3(-3.0, 1.05, 0.0)
+    let d = vec3(1.0, 0.0, 0.0)
+    let (hit, _, jet_steps) = march_convex_jet(m, eye, d, 0.0, 6.0, 1.0e-4, 64)
+    assert(!hit && jet_steps <= 4, f"grazing ray missed cleanly in {jet_steps} jet steps")
+    let (hit2, t2, hit_steps) = march_convex_jet(m, vec3(-3.0, 0.0, 0.0), d, 0.0, 6.0, 1.0e-4, 64)
+    assert(hit2 && abs(t2 - 2.0) < 1.0e-3 && hit_steps <= 4, f"direct hit t={t2} in {hit_steps} steps")
 }

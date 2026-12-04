@@ -1687,6 +1687,8 @@ pub(crate) fn intrinsic(
             | Lang::AffineOf
             | Lang::AffineForm
             | Lang::Lipschitz
+            | Lang::Simd4
+            | Lang::RayJet
             | Lang::Precision
             | Lang::Filtered
             | Lang::TapeOf
@@ -3141,6 +3143,9 @@ pub(crate) fn pipeline_stage5_finish(
         st.checked = st
             .checked
             .and_then(|()| ir::gpu_memory::lay_out_gpu_memory(&mut st.mb.m))
+            .map(|()| {
+                let _ = crate::pack_bindings::pack_module_bindings(&mut st.mb.m);
+            })
             .and_then(|()| ir::verify(&st.mb.m));
         if st.checked.is_ok() {
             let (flat_each, _) = ir::work::module_work(&st.mb.m);

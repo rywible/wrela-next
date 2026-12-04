@@ -458,3 +458,87 @@ fn mass_file_round_trips_exactly() {
     assert(back.inertia[1] == orig.inertia[1])
     assert(back.inertia[2] == orig.inertia[2])
 }
+
+/// Magic header (`"WPK1"` = `0x314B5057`) for build-time pre-baked Kind blobs (`PrebakedKindArtifact`).
+pub const PREBAKE_MAGIC: u32 = 0x314B5057
+pub const PREBAKE_VERSION: u32 = 1
+
+/// Combined build-time pre-baked Kind artifact aggregating survey tree words, Tape v2 bytecode
+/// words, and exact integrated inertial moments into one compact streamable blob.
+pub struct PrebakedKind: Clone {
+    pub survey_words: Vec<u32>,
+    pub tape_words: Vec<u32>,
+    pub inertial: Inertial,
+}
+
+/// Serializes a `PrebakedKind` into a little-endian `u32` word stream for instant OPFS/const load.
+pub fn prebake_encode(pk: PrebakedKind) -> Vec<u32> {
+    var out: Vec<u32> = Vec::new()
+    out.push(PREBAKE_MAGIC)
+    out.push(PREBAKE_VERSION)
+    out.push(u32(pk.survey_words.len()))
+    out.push(u32(pk.tape_words.len()))
+    for w in pk.survey_words {
+        out.push(w)
+    }
+    for w in pk.tape_words {
+        out.push(w)
+    }
+    out.push(bitcast_u32(pk.inertial.mass))
+    out.push(bitcast_u32(pk.inertial.centre.x))
+    out.push(bitcast_u32(pk.inertial.centre.y))
+    out.push(bitcast_u32(pk.inertial.centre.z))
+    for col in 0..3 {
+        let v = pk.inertial.inertia[col]
+        out.push(bitcast_u32(v.x))
+        out.push(bitcast_u32(v.y))
+        out.push(bitcast_u32(v.z))
+    }
+    out
+}
+
+/// Decodes a `PrebakedKind` word stream, returning `None` on magic/version/length mismatch.
+pub fn prebake_decode(words: Vec<u32>) -> Option<PrebakedKind> {
+    let n = u32(words.len())
+    if n < 17 || words[0] != PREBAKE_MAGIC || words[1] != PREBAKE_VERSION {
+        return None
+    }
+    let ns = words[2]
+    let nt = words[3]
+    if 4 + ns + nt + 13 != n {
+        return None
+    }
+    var survey_words: Vec<u32> = Vec::new()
+    for i in 0..ns {
+        survey_words.push(words[4 + i])
+    }
+    var tape_words: Vec<u32> = Vec::new()
+    for i in 0..nt {
+        tape_words.push(words[4 + ns + i])
+    }
+    let base = 4 + ns + nt
+    let mass = bitcast_f32(words[base])
+    let centre = vec3(bitcast_f32(words[base + 1]), bitcast_f32(words[base + 2]), bitcast_f32(words[base + 3]))
+    let c0 = vec3(bitcast_f32(words[base + 4]), bitcast_f32(words[base + 5]), bitcast_f32(words[base + 6]))
+    let c1 = vec3(bitcast_f32(words[base + 7]), bitcast_f32(words[base + 8]), bitcast_f32(words[base + 9]))
+    let c2 = vec3(bitcast_f32(words[base + 10]), bitcast_f32(words[base + 11]), bitcast_f32(words[base + 12]))
+    Some(PrebakedKind { survey_words, tape_words, inertial: Inertial { mass, centre, inertia: mat3(c0, c1, c2) } })
+}
+
+@test
+fn prebaked_kind_blob_round_trips_survey_tape_and_inertia() {
+    let pk = PrebakedKind {
+        survey_words: Vec::from([1, 2, 3, 4]),
+        tape_words: Vec::from([0x10203040, 0x50607080]),
+        inertial: Inertial {
+            mass: 4.18879,
+            centre: vec3(0.0, 0.5, -0.25),
+            inertia: mat3(vec3(1.6, 0.0, 0.0), vec3(0.0, 1.6, 0.0), vec3(0.0, 0.0, 1.6)),
+        },
+    }
+    let words = prebake_encode(pk.clone())
+    let back = prebake_decode(words).expect("valid prebaked kind blob")
+    assert(back.survey_words.len() == 4 && back.tape_words.len() == 2)
+    assert(back.tape_words[0] == 0x10203040 && back.inertial.mass == pk.inertial.mass)
+    assert(back.inertial.centre == pk.inertial.centre)
+}

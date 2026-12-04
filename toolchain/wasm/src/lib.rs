@@ -157,10 +157,25 @@ impl TypeTable {
     }
 }
 
+/// Multi-value SROA return leaves for small (`<= 32 B`) by-value aggregate returns (`Interval`,
+/// `Box3`, `Affine1`, `(f32, vec3)`), bypassing shadow-stack `sret` pointers and return `memory.copy`.
+pub(crate) fn sroa_return(
+    m: &ir::Module,
+    f: &ir::Function,
+    simd: bool,
+) -> Option<Vec<(u32, sroa::SroaLeaf)>> {
+    let t = f.ret?;
+    if f.ret_ref || !in_memory(&m.types, t, simd) {
+        return None;
+    }
+    sroa::flatten_sroa_leaves(&m.types, t, simd)
+}
+
 /// Whether an IR function returns its result through a pointer, its first WASM parameter: a
-/// value in memory it returns by value.
+/// value in memory it returns by value (and not promoted to multi-value SROA registers).
 pub(crate) fn sret(m: &ir::Module, f: &ir::Function, simd: bool) -> bool {
     f.ret.is_some_and(|t| !f.ret_ref && in_memory(&m.types, t, simd))
+        && sroa_return(m, f, simd).is_none()
 }
 
 /// The WASM signature of an IR function: (params, results).
@@ -170,16 +185,21 @@ pub(crate) fn signature(
     simd: bool,
 ) -> (Vec<ValType>, Vec<ValType>) {
     let mut params = Vec::new();
+    let sroa_ret = sroa_return(m, f, simd);
     if sret(m, f, simd) {
         params.push(ValType::I32);
     }
     for p in &f.params {
         params.push(if p.by_ref { ValType::I32 } else { repr(&m.types, p.ty, simd) });
     }
-    let results = match f.ret {
-        Some(_) if f.ret_ref => vec![ValType::I32],
-        Some(t) if !in_memory(&m.types, t, simd) => vec![repr(&m.types, t, simd)],
-        _ => Vec::new(),
+    let results = if let Some(leaves) = sroa_ret {
+        leaves.into_iter().map(|(_, l)| l.valtype()).collect()
+    } else {
+        match f.ret {
+            Some(_) if f.ret_ref => vec![ValType::I32],
+            Some(t) if !in_memory(&m.types, t, simd) => vec![repr(&m.types, t, simd)],
+            _ => Vec::new(),
+        }
     };
     (params, results)
 }

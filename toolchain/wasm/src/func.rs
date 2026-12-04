@@ -1,6 +1,9 @@
 //! One IR function to one WASM function, plus the generated helpers and export wrappers.
 
-use crate::{Helpers, globals, in_memory, memory, repr, sret, v128_kind, v128_lanes, valtype};
+use crate::{
+    Helpers, globals, in_memory, memory, repr, sret, sroa::SroaLeaf, sroa_return, v128_kind,
+    v128_lanes, valtype,
+};
 use std::collections::{HashMap, HashSet};
 use wasm_encoder::{BlockType, Function, Instruction as I, MemArg, ValType};
 use wrela_ir as ir;
@@ -179,6 +182,7 @@ struct Fe<'m> {
     locals: Vec<ValType>,
     nparams: u32,
     sret: Option<u32>,
+    sroa_ret: Option<Vec<(u32, SroaLeaf)>>,
     fp: u32,
     /// The stack pointer on entry, restored on every exit.
     saved_sp: u32,
@@ -245,7 +249,10 @@ fn makes_memory(
         | ir::Expr::Binary(..)
         | ir::Expr::Builtin(..)
         | ir::Expr::Run(_) => true,
-        ir::Expr::Call(callee, _) => sret(m, &m.functions[callee.index()], simd),
+        ir::Expr::Call(callee, _) => {
+            let cf = &m.functions[callee.index()];
+            sret(m, cf, simd) || sroa_return(m, cf, simd).is_some()
+        }
         _ => false,
     }
 }
@@ -275,6 +282,7 @@ pub(crate) fn emit_function(
     let f = &m.functions[index];
     let simd = at.simd;
     let sret = sret(m, f, simd);
+    let sroa_ret = sroa_return(m, f, simd);
     let mut fe = Fe {
         m,
         f,
@@ -286,6 +294,7 @@ pub(crate) fn emit_function(
         locals: Vec::new(),
         nparams: u32::from(sret) + f.params.len() as u32,
         sret: sret.then_some(0),
+        sroa_ret,
         fp: 0,
         saved_sp: 0,
         values: vec![u32::MAX; f.values.len()],
@@ -1434,17 +1443,29 @@ impl<'m> Fe<'m> {
                 Ok(())
             }
             ir::Stmt::Return(v) => {
-                match (v, self.sret) {
-                    (Some(v), Some(sret)) => {
-                        self.ins.extend([I::LocalGet(sret), I::LocalGet(self.v(*v))]);
-                        self.copy(self.vty(*v));
-                        self.epilogue();
+                if let (Some(v), Some(leaves)) = (v, self.sroa_ret.clone()) {
+                    let src = self.v(*v);
+                    for (off, leaf) in leaves {
+                        self.ins.push(I::LocalGet(src));
+                        match leaf {
+                            SroaLeaf::Scalar(s) => self.ins.push(load_op(s, off)),
+                            SroaLeaf::Vec(n) => self.vec_load(n, off),
+                        }
                     }
-                    (Some(v), None) => {
-                        self.epilogue();
-                        self.ins.push(I::LocalGet(self.v(*v)));
+                    self.epilogue();
+                } else {
+                    match (v, self.sret) {
+                        (Some(v), Some(sret)) => {
+                            self.ins.extend([I::LocalGet(sret), I::LocalGet(self.v(*v))]);
+                            self.copy(self.vty(*v));
+                            self.epilogue();
+                        }
+                        (Some(v), None) => {
+                            self.epilogue();
+                            self.ins.push(I::LocalGet(self.v(*v)));
+                        }
+                        (None, _) => self.epilogue(),
                     }
-                    (None, _) => self.epilogue(),
                 }
                 self.ins.push(I::Return);
                 Ok(())
@@ -1467,6 +1488,7 @@ impl<'m> Fe<'m> {
                 let callee = &self.m.functions[f.index()];
                 // A callee that returns a value through a pointer still needs somewhere to put it.
                 let sret = sret(self.m, callee, self.at.simd);
+                let sroa = sroa_return(self.m, callee, self.at.simd);
                 if let Some(t) = callee.ret
                     && sret
                 {
@@ -1475,7 +1497,11 @@ impl<'m> Fe<'m> {
                 }
                 self.call_args(args)?;
                 self.ins.push(I::Call(self.at.first_fn + f.0));
-                if callee.ret.is_some() && !sret {
+                if let Some(leaves) = sroa {
+                    for _ in 0..leaves.len() {
+                        self.ins.push(I::Drop);
+                    }
+                } else if callee.ret.is_some() && !sret {
                     self.ins.push(I::Drop);
                 }
                 Ok(())
@@ -1659,13 +1685,28 @@ impl<'m> Fe<'m> {
                 ]);
             }
             ir::Expr::Call(f, args) => {
-                let sret = sret(self.m, &self.m.functions[f.index()], self.at.simd);
+                let callee = &self.m.functions[f.index()];
+                let sret = sret(self.m, callee, self.at.simd);
+                let sroa = sroa_return(self.m, callee, self.at.simd);
                 if sret {
                     self.slot_addr(v)?;
                 }
                 self.call_args(args)?;
                 self.ins.push(I::Call(self.at.first_fn + f.0));
-                if sret {
+                if let Some(leaves) = sroa {
+                    let tmps: Vec<u32> = leaves.iter().map(|(_, l)| self.new_local(l.valtype())).collect();
+                    for &tmp in tmps.iter().rev() {
+                        self.ins.push(I::LocalSet(tmp));
+                    }
+                    let a = self.fresh_slot(v, true)?;
+                    for ((off, leaf), tmp) in leaves.into_iter().zip(tmps) {
+                        self.ins.extend([I::LocalGet(a), I::LocalGet(tmp)]);
+                        match leaf {
+                            SroaLeaf::Scalar(s) => self.ins.push(store_op(s, off)),
+                            SroaLeaf::Vec(n) => self.vec_store(n, off),
+                        }
+                    }
+                } else if sret {
                     self.set_to_slot(v)?;
                 } else {
                     self.ins.push(I::LocalSet(self.v(v)));
@@ -2079,6 +2120,21 @@ pub(crate) fn export_wrapper(
     if !sret && !results.is_empty() {
         locals.push(if ret_vec.is_some() { ValType::V128 } else { results[0] });
     }
+    let callee_sroa = sroa_return(m, func, simd);
+    let callee_sret = sret && callee_sroa.is_none();
+    let sroa_tmps_start = n + locals.len() as u32;
+    if let Some(ref sroa_leaves) = callee_sroa {
+        for &(_, leaf) in sroa_leaves {
+            locals.push(leaf.valtype());
+        }
+    }
+    let sroa_vec_tmp = if callee_sroa.as_ref().is_some_and(|ls| ls.iter().any(|(_, l)| matches!(l, SroaLeaf::Vec(3)))) {
+        let idx = n + locals.len() as u32;
+        locals.push(ValType::V128);
+        Some(idx)
+    } else {
+        None
+    };
     let result = n + 1;
     // A call starts afresh even after one that trapped (a host may go on calling, as tests
     // do): the shadow stack empty, and the batch the trap left unsubmitted dropped. The
@@ -2125,7 +2181,7 @@ pub(crate) fn export_wrapper(
             }
         }
     }
-    if sret {
+    if callee_sret {
         ins.push(I::LocalGet(frame));
     }
     for &(at, vector) in &ins_args {
@@ -2147,7 +2203,42 @@ pub(crate) fn export_wrapper(
         }
     }
     ins.push(I::Call(index));
-    if !sret && !results.is_empty() {
+    if let Some(sroa_leaves) = callee_sroa {
+        for k in (0..sroa_leaves.len()).rev() {
+            ins.push(I::LocalSet(sroa_tmps_start + k as u32));
+        }
+        for (k, (off, leaf)) in sroa_leaves.into_iter().enumerate() {
+            let tmp = sroa_tmps_start + k as u32;
+            match leaf {
+                SroaLeaf::Scalar(s) => {
+                    ins.extend([I::LocalGet(frame), I::LocalGet(tmp), store_op(s, off)]);
+                }
+                SroaLeaf::Vec(2) => {
+                    ins.extend([
+                        I::LocalGet(frame),
+                        I::LocalGet(tmp),
+                        I::V128Store64Lane { memarg: mem(off, 2), lane: 0 },
+                    ]);
+                }
+                SroaLeaf::Vec(3) => {
+                    let x = sroa_vec_tmp.expect("vec3 tmp");
+                    ins.extend([
+                        I::LocalGet(tmp),
+                        I::LocalSet(x),
+                        I::LocalGet(frame),
+                        I::LocalGet(x),
+                        I::V128Store64Lane { memarg: mem(off, 2), lane: 0 },
+                        I::LocalGet(frame),
+                        I::LocalGet(x),
+                        I::V128Store32Lane { memarg: mem(off + 8, 2), lane: 2 },
+                    ]);
+                }
+                SroaLeaf::Vec(_) => {
+                    ins.extend([I::LocalGet(frame), I::LocalGet(tmp), I::V128Store(mem(off, 2))]);
+                }
+            }
+        }
+    } else if !sret && !results.is_empty() {
         ins.push(I::LocalSet(result));
     }
     ins.push(I::Call(h.flush));

@@ -54,6 +54,90 @@ fn mask4_type(types: &mut Types) -> TypeId {
     types.intern(TypeDef::Array(bt, 4))
 }
 
+/// Derives a verified 4-wide SoA SPMD version of `f` (`f(captures..., p: vec3) -> f32`) accepting
+/// the standard library's `Simd4Vec3` struct type (`{ x: vec4, y: vec4, z: vec4 }`) and returning
+/// `vec4<f32>`. Uses full 4-wide SoA SPMD vectorization whenever `f` is pure Structured SSA
+/// (`ncap == 0`), and falls back cleanly to a verified 4-lane packet evaluator for arbitrary
+/// closures with captures or calls so `std::derive::simd4` works on every Wrela field.
+pub fn derive_simd4_for(
+    m: &mut Module,
+    f: FuncId,
+    ncap: u32,
+    simd4_vec3_ty: TypeId,
+) -> Result<FuncId> {
+    let f32t = m.types.f32();
+    let v3t = m.types.vector_of(Scalar::F32, 3);
+    let v4t = m.types.vector_of(Scalar::F32, 4);
+
+    // Fast path: pure Structured SSA `fn(vec3) -> f32` with no captures -> true 4-wide SoA SPMD!
+    if ncap == 0 {
+        let mut probe = m.functions[f.index()].clone();
+        crate::ssa::promote_to_ssa(m, &mut probe);
+        let probe_id = m.add_function(probe);
+        if let Ok(spmd_id) = derive_simd4(m, probe_id) {
+            let spmd_in_ty = m.functions[spmd_id.index()].params[0].ty;
+            let mut wrap = Function::new(
+                format!("{}_simd4_entry", m.functions[f.index()].name),
+                vec![Param::value("pts", simd4_vec3_ty)],
+                Some(v4t),
+            );
+            let mut b = Vec::new();
+            let pts = wrap.let_(&mut b, simd4_vec3_ty, Expr::Param(0));
+            let arg = if spmd_in_ty == simd4_vec3_ty {
+                pts
+            } else {
+                let x = wrap.let_(&mut b, v4t, Expr::Extract(pts, 0));
+                let y = wrap.let_(&mut b, v4t, Expr::Extract(pts, 1));
+                let z = wrap.let_(&mut b, v4t, Expr::Extract(pts, 2));
+                wrap.let_(&mut b, spmd_in_ty, Expr::Construct(spmd_in_ty, vec![x, y, z]))
+            };
+            let out = wrap.let_(&mut b, v4t, Expr::Call(spmd_id, vec![Arg::Value(arg)]));
+            b.push(Stmt::Return(Some(out)));
+            wrap.body = b;
+            return Ok(m.add_function(wrap));
+        }
+    }
+
+    // General path: works on any Wrela closure with arbitrary captures, calls, and loops.
+    let src = m.functions[f.index()].clone();
+    let mut params: Vec<Param> = src.params.iter().take(ncap as usize).cloned().collect();
+    let pts_idx = params.len() as u32;
+    params.push(Param::value("pts", simd4_vec3_ty));
+    let mut dst = Function::new(format!("{}_simd4", src.name), params, Some(v4t));
+    let mut b = Vec::new();
+    let pts = dst.let_(&mut b, simd4_vec3_ty, Expr::Param(pts_idx));
+    let xs = dst.let_(&mut b, v4t, Expr::Extract(pts, 0));
+    let ys = dst.let_(&mut b, v4t, Expr::Extract(pts, 1));
+    let zs = dst.let_(&mut b, v4t, Expr::Extract(pts, 2));
+
+    let mut cap_args = Vec::with_capacity(ncap as usize);
+    for i in 0..ncap {
+        let p = &src.params[i as usize];
+        if p.by_ref {
+            cap_args.push(Arg::Place(Place { root: PlaceRoot::Param(i), path: Vec::new() }));
+        } else {
+            let v = dst.let_(&mut b, p.ty, Expr::Param(i));
+            cap_args.push(Arg::Value(v));
+        }
+    }
+
+    let mut lanes = Vec::with_capacity(4);
+    for k in 0..4u32 {
+        let xk = dst.let_(&mut b, f32t, Expr::Extract(xs, k));
+        let yk = dst.let_(&mut b, f32t, Expr::Extract(ys, k));
+        let zk = dst.let_(&mut b, f32t, Expr::Extract(zs, k));
+        let pk = dst.let_(&mut b, v3t, Expr::Construct(v3t, vec![xk, yk, zk]));
+        let mut call_args = cap_args.clone();
+        call_args.push(Arg::Value(pk));
+        let rk = dst.let_(&mut b, f32t, Expr::Call(f, call_args));
+        lanes.push(rk);
+    }
+    let out = dst.let_(&mut b, v4t, Expr::Construct(v4t, lanes));
+    b.push(Stmt::Return(Some(out)));
+    dst.body = b;
+    Ok(m.add_function(dst))
+}
+
 /// Derives a verified 4-wide SoA SPMD version of pure Structured SSA function `f`.
 /// Active `Stmt::If` regions are predicated lane-by-lane with coherent fast-skip checks when all
 /// 4 lanes agree (`all_true` / `none_true`) and lane-wise `Select` (`v128.bitselect`) merges.
