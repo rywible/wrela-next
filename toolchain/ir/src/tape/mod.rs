@@ -23,6 +23,8 @@ use crate::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+pub mod v3;
+
 /// Tape ISA v2 8-bit opcodes packed into 64-bit (`vec2u`) instructions:
 /// `word0 = (op as u32) | ((dst as u32) << 8) | ((src_a as u32) << 16) | ((src_b as u32) << 24)`
 /// `word1 = f32_bits | ((src_c as u32) | ((imm16 as u32) << 8))`
@@ -91,6 +93,13 @@ pub enum OpCode {
     WidthX = 64,
     WidthY = 65,
     WidthZ = 66,
+    // Tape ISA v3: subtapes (max depth 2), domain-native symmetry/repetition, semantic scale slicing
+    CallSubtape = 70,
+    RetSubtape = 71,
+    FoldSymm = 72,
+    ModCell = 73,
+    ModPolar = 74,
+    SkipIfScaleLt = 75,
 }
 
 impl OpCode {
@@ -151,6 +160,12 @@ impl OpCode {
             64 => Self::WidthX,
             65 => Self::WidthY,
             66 => Self::WidthZ,
+            70 => Self::CallSubtape,
+            71 => Self::RetSubtape,
+            72 => Self::FoldSymm,
+            73 => Self::ModCell,
+            74 => Self::ModPolar,
+            75 => Self::SkipIfScaleLt,
             _ => return None,
         })
     }
@@ -167,19 +182,24 @@ impl OpCode {
                 | Self::VMax3
                 | Self::VNorm3
                 | Self::Affine3
+                | Self::FoldSymm
+                | Self::ModCell
+                | Self::ModPolar
         )
     }
 
     pub fn is_skip(self) -> bool {
-        matches!(self, Self::SkipIfGt | Self::SkipIfGe | Self::SkipIfFalse)
+        matches!(self, Self::SkipIfGt | Self::SkipIfGe | Self::SkipIfFalse | Self::SkipIfScaleLt)
     }
 }
 
 /// Hardware register-file tier selected statically from `peak_regs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TapeTier {
-    /// `<= 32` regs (`8 x vec4f` unrolled hardware locals, zero scratch DRAM spill).
+    /// `<= 32` regs (`8 x vec4f` unrolled hardware locals + `acc/tos/nos`, zero scratch spill).
     T32 = 32,
+    /// `<= 64` `f16` regs (`8 x vec4<f16>` = 256 B hardware locals when `shader-f16` & certified).
+    T32F16 = 48,
     /// `<= 64` regs (`256 B` compact private array).
     T64 = 64,
     /// `<= 128` regs (`512 B` private array).
@@ -190,8 +210,14 @@ pub enum TapeTier {
 
 impl TapeTier {
     pub fn for_regs(peak_regs: u32) -> Self {
+        Self::for_regs_with_f16(peak_regs, false)
+    }
+
+    pub fn for_regs_with_f16(peak_regs: u32, f16_certified: bool) -> Self {
         if peak_regs <= 32 {
             Self::T32
+        } else if peak_regs <= 64 && f16_certified {
+            Self::T32F16
         } else if peak_regs <= 64 {
             Self::T64
         } else if peak_regs <= 128 {

@@ -1,18 +1,17 @@
-// Deferred per-pixel patterned finish pass (`Store::finished`): 16x16 screen tile classification,
-// indirect tile draw setup, temporal finish reuse, and zero-level-set surface pull.
+// Deferred per-pixel patterned finish pass (`Store::finished`): 1-pass `var<workgroup>` warp-binned
+// lockstep Tape ISA v3 execution (`finish_binned_cs`, `@compute(8, 8)`), temporal finish reuse,
+// and zero-level-set surface pull (`docs/plans/compiler-frontier.md` §8).
 
-use march::baked::{BRICK, IndexLayout, NO_SLOT, PLACE_WORDS, TEX, WorldLayout, placing_of}
+use march::baked::{BRICK, IndexLayout, PLACE_WORDS, TEX, WorldLayout, placing_of}
 use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
-use march::proof::{discard_proven, prove_another_kind}
-use march::store::boxes::{FIN_SLICES, VIS_JOINED_BIT, VIS_PLANE_BIT}
+use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
 use march::store::tape::{KIND_TAPE_VECS, eval_finish_tape, eval_finish_tape_32}
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
 use std::gpu::{
-    Atomics, ClipPosition, FragCoord, InstanceIndex, LocalId, R16Float,
-    R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics,
-    Targets4, Texture, Texture3d, TextureArray, VertexIndex, WorkgroupId,
+    LocalId, R16Float, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics,
+    TexelsArray, Texture, Texture3d, TextureArray, WorkgroupId,
 }
 
 /// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
@@ -20,19 +19,17 @@ use std::gpu::{
 /// bricks' substances.
 pub(package) const FINISH_WORK_MOST: u32 = 32768
 
-/// What a pixel of kind `kind`'s surface is made of (`Store::finished`), its finish worked out as
-/// code at its point (`m`: the kind's own field in the store's space, `Matter::made_of`), its
-/// instance's (`which`) point of the surface the frame drew there (`place`, through `v`); a pixel
-/// of another kind's left as it is. Where the last frame's finishes stand (`reuse`), a pixel of an
-/// instance that has not moved since (`places`: the frame it last moved before this, `frame`) whose
-/// point the last frame saw (`last_place`, `last_which`, through `lv`) as the same instance's, no
-/// farther off than `FINISH_SAME` of its pixel (the same point: where the rays move through their
-/// pixels a frame at a time, each frame's point is its own, and the frames gather the finish over
-/// the pixel), keeps what it was made of then (`last_a` to
-/// `last_c`): a still thing's finish is its point's. (An eighth of the pixels, in tiles of 8 x
-/// 8, are worked out afresh each frame, in turn: what the store bakes reaches every pixel.)
-/// The baked distance in `atlas` at store-space point `q` from level `k` up (first present
-/// brick), or `1.0e30` if none is in the store.
+/// Tile side for 1-pass `var<workgroup>` warp-binned lockstep execution (`8x8` = 64 lanes = 2 warps).
+pub(package) const FIN_TILE: u32 = 8
+
+/// How near (in a pixel's footprint) the last frame's point is to a pixel's for its finish to be
+/// kept (`finish_binned_cs`).
+const FINISH_SAME: f32 = 0.5
+
+/// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
+/// this many (`finish_binned_cs`).
+pub(package) const FINISH_FRESH: u32 = 32
+
 /// Samples baked distance directly inside brick `slot`'s `[lo, lo + BRICK * voxel]` bounds.
 fn slot_dist_at(
     q: vec3,
@@ -47,13 +44,15 @@ fn slot_dist_at(
     atlas.sample_level(smp, (s0 + u) * inv_dims)
 }
 
-fn finish_fs_tier(
-    pixel: FragCoord,
-    tapes: [vec4u],
-    kind: u32,
+/// Attempts temporal finish reuse for pixel `(x, y)` of instance `i` (`w == i + 1`), storing
+/// reused G-buffer layers into `gbuf` and returning `true` on hit.
+fn try_reuse_finish(
+    x: u32,
+    y: u32,
+    w: u32,
+    at_w: f32,
+    i: u32,
     v: View,
-    place: Texture<Rgba32Float>,
-    which: Texture<R32Uint>,
     world: [u32],
     wl: WorldLayout,
     reuse: u32,
@@ -62,6 +61,56 @@ fn finish_fs_tier(
     last_place: Texture<Rgba32Float>,
     last_which: Texture<R32Uint>,
     last_gbuf: TextureArray<Rgba16Float>,
+    strain_y: f32,
+    same_view: u32,
+    fresh: u32,
+    gbuf: mut TexelsArray<Rgba16Float>,
+) -> bool {
+    let fp = v.pixel() * at_w
+    if reuse == 0 || strain_y > 0.0 || world[wl.places + i * PLACE_WORDS + 23] >= frame || ((x / 8) * 5 + (y / 8) * 3 + frame) % max(fresh, 1) == 0 {
+        return false
+    }
+    if same_view != 0 {
+        let was = last_place.load(x, y)
+        if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at_w) < FINISH_SAME * fp {
+            gbuf.store_at(x, y, GBUF_A, last_gbuf.load(x, y, GBUF_A))
+            gbuf.store_at(x, y, GBUF_B, last_gbuf.load(x, y, GBUF_B))
+            gbuf.store_at(x, y, GBUF_C, last_gbuf.load(x, y, GBUF_C))
+            gbuf.store_at(x, y, GBUF_N, last_gbuf.load(x, y, GBUF_N))
+            return true
+        }
+        return false
+    }
+    let d0 = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+    let p0 = v.at + d0 * at_w
+    let lp = lv.pixel_of(p0) - lv.jitter
+    if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p0 - lv.at, lv.forward) > 0.0 {
+        let lx = u32(lp.x)
+        let ly = u32(lp.y)
+        let was = last_place.load(lx, ly)
+        let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
+        if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p0) < FINISH_SAME * fp {
+            gbuf.store_at(x, y, GBUF_A, last_gbuf.load(lx, ly, GBUF_A))
+            gbuf.store_at(x, y, GBUF_B, last_gbuf.load(lx, ly, GBUF_B))
+            gbuf.store_at(x, y, GBUF_C, last_gbuf.load(lx, ly, GBUF_C))
+            gbuf.store_at(x, y, GBUF_N, last_gbuf.load(lx, ly, GBUF_N))
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates zero-level-set surface pull + Tape ISA v3 substance shader for pixel `(x, y)` and
+/// writes all 4 G-buffer layers directly to `gbuf`.
+fn finish_eval_pixel(
+    x: u32,
+    y: u32,
+    tapes: [vec4u],
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    world: [u32],
+    wl: WorldLayout,
     origin: vec3,
     fine: f32,
     ax: u32,
@@ -74,59 +123,17 @@ fn finish_fs_tier(
     vis_slot: Texture<Rg32Uint>,
     strain: Texture<Rgba16Float>,
     has_strain: u32,
-    same_view: u32,
-    fresh: u32,
     tier: u32,
-) -> Targets4<vec4, vec4, vec4, vec4> {
-    let x = u32(pixel.position.x)
-    let y = u32(pixel.position.y)
+    gbuf: mut TexelsArray<Rgba16Float>,
+) {
     let w = which.load(x, y)
     let at = place.load(x, y)
     let i = if w > 0 { w - 1 } else { 0 }
     let pl = placing_of(world, wl, i)
-    match prove_another_kind(w == 0 || at.w <= 0.0 || pl.kind != kind) {
-        Some(proof) => discard_proven(proof),
-        None => {},
-    }
     let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
     let fp = v.pixel() * at.w
-    // (An instance that moved since the last frame's finishes: its point then is not its point now.)
-    if reuse != 0 && st.y <= 0.0 && world[wl.places + i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % max(fresh, 1) != 0 {
-        if same_view != 0 {
-            let was = last_place.load(x, y)
-            if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at.w) < FINISH_SAME * fp {
-                return Targets4 {
-                    first: last_gbuf.load(x, y, GBUF_A),
-                    second: last_gbuf.load(x, y, GBUF_B),
-                    third: last_gbuf.load(x, y, GBUF_C),
-                    fourth: last_gbuf.load(x, y, GBUF_N),
-                }
-            }
-        } else {
-            let d0 = v.ray(pixel.position.xy)
-            let p0 = v.at + d0 * at.w
-            let lp = lv.pixel_of(p0) - lv.jitter
-            if lp.x >= 0.0 && lp.y >= 0.0 && lp.x < lv.size.x && lp.y < lv.size.y && dot(p0 - lv.at, lv.forward) > 0.0 {
-                let lx = u32(lp.x)
-                let ly = u32(lp.y)
-                let was = last_place.load(lx, ly)
-                let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
-                if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p0) < FINISH_SAME * fp {
-                    return Targets4 {
-                        first: last_gbuf.load(lx, ly, GBUF_A),
-                        second: last_gbuf.load(lx, ly, GBUF_B),
-                        third: last_gbuf.load(lx, ly, GBUF_C),
-                        fourth: last_gbuf.load(lx, ly, GBUF_N),
-                    }
-                }
-            }
-        }
-    }
-    let d = v.ray(pixel.position.xy)
+    let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
     let p = v.at + d * at.w
-    // Pull a face hit from the half-pixel stop tolerance along the ray onto the baked zero level
-    // set (reading `atlas`, never invoking the field's distance code) before asking its finish:
-    // grazing surfaces otherwise shift across fine grain. Analytic planes are already exact on d=0.
     var q = pl.to_store(p)
     var pull_t: f32 = 0.0
     let cos_in = -dot(d, at.xyz)
@@ -170,8 +177,6 @@ fn finish_fs_tier(
             }
         }
     }
-    // Closed-form tangent-plane anisotropic 3D store-space pixel footprint (zero `dpdx`/`dpdy`
-    // silhouette spikes; zero smearing along the surface normal; capped at ~6.7x grazing).
     let n_world = at.xyz
     let nd = max(abs(dot(d, n_world)), 0.15)
     let dp_x = pl.way_to_store((v.right - d * (dot(v.right, n_world) / nd)) * fp)
@@ -191,181 +196,204 @@ fn finish_fs_tier(
     } else {
         s.roughness
     }
-    Targets4 {
-        first: vec4(s.albedo, r_filt),
-        second: vec4(s.given_off(), s.metallic),
-        third: vec4(s.ior, s.transmission, clamp(s.subsurface + st.y, 0.0, 1.0), s.coat),
-        fourth: vec4(s.bump + st.x, m_tilt.x, m_tilt.y, s.film_nm),
-    }
+    gbuf.store_at(x, y, GBUF_A, vec4(s.albedo, r_filt))
+    gbuf.store_at(x, y, GBUF_B, vec4(s.given_off(), s.metallic))
+    gbuf.store_at(x, y, GBUF_C, vec4(s.ior, s.transmission, clamp(s.subsurface + st.y, 0.0, 1.0), s.coat))
+    gbuf.store_at(x, y, GBUF_N, vec4(s.bump + st.x, m_tilt.x, m_tilt.y, s.film_nm))
 }
 
-/// Zero-spill `tape_32` (`8 x vec4` hardware locals) deferred finish fragment shader.
-@fragment
-pub(package) fn finish_fs_32(
-    pixel: FragCoord,
+/// 1-pass `var<workgroup>` warp-binned lockstep deferred finish pass (`8x8` tile = 64 threads):
+/// - Empty tiles early-out immediately after 1 shared-memory OR.
+/// - Single-kind tiles (~92%+ of screen) bypass sorting completely and run in 100% uniform lockstep.
+/// - Multi-kind tiles run a 1-pass `var<workgroup>` histogram + prefix-sum sort by `kind` so every
+///   warp executes identical `pc` and `opcode` with zero `discard()` lanes.
+fn finish_binned_body(
     tapes: [vec4u],
-    kind: u32,
-    v: View,
-    place: Texture<Rgba32Float>,
-    which: Texture<R32Uint>,
-    world: [u32],
-    wl: WorldLayout,
-    reuse: u32,
-    frame: u32,
-    lv: View,
-    last_place: Texture<Rgba32Float>,
-    last_which: Texture<R32Uint>,
-    last_gbuf: TextureArray<Rgba16Float>,
-    origin: vec3,
-    fine: f32,
-    ax: u32,
-    ay: u32,
-    az: u32,
-    idx: [u32],
-    il: IndexLayout,
-    atlas: Texture3d<R16Float>,
-    smp: Sampler,
-    vis_slot: Texture<Rg32Uint>,
-    strain: Texture<Rgba16Float>,
-    has_strain: u32,
-    same_view: u32,
-    fresh: u32,
-) -> Targets4<vec4, vec4, vec4, vec4> {
-    finish_fs_tier(pixel, tapes, kind, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32)
-}
-
-/// Full `tape_128` (`[f32; 128]` = `512 B`) deferred finish fragment shader.
-@fragment
-pub(package) fn finish_fs(
-    pixel: FragCoord,
-    tapes: [vec4u],
-    kind: u32,
-    v: View,
-    place: Texture<Rgba32Float>,
-    which: Texture<R32Uint>,
-    world: [u32],
-    wl: WorldLayout,
-    reuse: u32,
-    frame: u32,
-    lv: View,
-    last_place: Texture<Rgba32Float>,
-    last_which: Texture<R32Uint>,
-    last_gbuf: TextureArray<Rgba16Float>,
-    origin: vec3,
-    fine: f32,
-    ax: u32,
-    ay: u32,
-    az: u32,
-    idx: [u32],
-    il: IndexLayout,
-    atlas: Texture3d<R16Float>,
-    smp: Sampler,
-    vis_slot: Texture<Rg32Uint>,
-    strain: Texture<Rgba16Float>,
-    has_strain: u32,
-    same_view: u32,
-    fresh: u32,
-) -> Targets4<vec4, vec4, vec4, vec4> {
-    finish_fs_tier(pixel, tapes, kind, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128)
-}
-
-/// Tile size (pixels) for `finish_tiles` and `fin_tile_vs`.
-pub(package) const FIN_TILE: u32 = 16
-
-/// Classifies each 16x16 screen tile by which patterned kinds appear in it (`which` -> `places`),
-/// appending active tile coordinates into per-kind slices of `tiles`.
-@compute(8, 8)
-pub(package) fn finish_tiles(
-    which: Texture<R32Uint>,
-    world: [u32],
-    wl: WorldLayout,
+    patterned: u32,
     width: u32,
     height: u32,
-    patterned: u32,
-    cap: u32,
-    mask_sh: mut SharedAtomics<1>,
-    counts: mut Atomics<u32>,
-    tiles: mut Atomics<u32>,
+    y_off: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    world: [u32],
+    wl: WorldLayout,
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_gbuf: TextureArray<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    idx: [u32],
+    il: IndexLayout,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+    vis_slot: Texture<Rg32Uint>,
+    strain: Texture<Rgba16Float>,
+    has_strain: u32,
+    same_view: u32,
+    fresh: u32,
+    tier: u32,
+    sh: mut SharedAtomics<98>,
+    gbuf: mut TexelsArray<Rgba16Float>,
     lid: LocalId,
     wid: WorkgroupId,
 ) {
-    if lid.x == 0 && lid.y == 0 {
-        mask_sh.store(i: 0, value: 0)
+    let tid = lid.y * 8 + lid.x
+    if tid == 0 {
+        sh.store(0, 0)
+        sh.store(1, 0)
     }
-    mask_sh.barrier()
-    let bx = wid.x * FIN_TILE + lid.x * 2
-    let by = wid.y * FIN_TILE + lid.y * 2
-    var m: u32 = 0
-    for dy in 0..2 {
-        let y = by + dy
-        if y < height {
-            for dx in 0..2 {
-                let x = bx + dx
-                if x < width {
-                    let w = which.load(x, y)
-                    if w > 0 {
-                        let k = world[wl.places + (w - 1) * PLACE_WORDS + 7]
-                        if k < KINDS {
-                            m = m | (1 << k)
-                        }
+    if tid < KINDS {
+        sh.store(2 + tid, 0)
+    }
+    sh.barrier()
+    let x = wid.x * FIN_TILE + lid.x
+    let y = y_off + wid.y * FIN_TILE + lid.y
+    var need_eval = false
+    var kind: u32 = 0
+    if x < width && y < height {
+        let w = which.load(x, y)
+        if w > 0 {
+            let i = w - 1
+            let k = world[wl.places + i * PLACE_WORDS + 7]
+            if k < KINDS && (patterned & (1 << k)) != 0 {
+                let at = place.load(x, y)
+                if at.w > 0.0 {
+                    let st_y = if has_strain != 0 { strain.load(x, y).y } else { 0.0 }
+                    if !try_reuse_finish(x, y, w, at.w, i, v, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, st_y, same_view, fresh, mut gbuf) {
+                        need_eval = true
+                        kind = k
+                        let _ = sh.or(0, 1 << k)
+                        let _ = sh.add(1, 1)
+                        let _ = sh.add(2 + k, 1)
                     }
                 }
             }
         }
     }
-    let hit = m & patterned
-    if hit != 0 {
-        let _ = mask_sh.or(i: 0, value: hit)
-    }
-    mask_sh.barrier()
-    if lid.x == 0 && lid.y == 0 {
-        var bits = mask_sh.load(0)
-        let packed = wid.x | (wid.y << 16)
-        for _i in 0..KINDS {
-            if bits != 0 {
-                let k = bits.trailing_zeros()
-                bits = bits & (bits - 1)
-                let slot = counts.add(i: k, value: 1)
-                if slot < cap {
-                    tiles.store(i: k * cap + slot, value: packed)
-                }
-            }
+    sh.barrier()
+    let mask = sh.load(0)
+    let mixed = (mask & (mask - 1)) != 0
+    if mixed && tid == 0 {
+        var sum: u32 = 0
+        for k in 0..KINDS {
+            let cnt = sh.load(2 + k)
+            sh.store(2 + k, sum)
+            sum += cnt
         }
     }
+    sh.barrier()
+    if mixed && need_eval {
+        let dst = sh.add(2 + kind, 1)
+        if dst < 64 {
+            sh.store(34 + dst, lid.x | (lid.y << 3))
+        }
+    }
+    sh.barrier()
+    if mask == 0 {
+        return
+    }
+    var ex = x
+    var ey = y
+    var eval_me = need_eval
+    if mixed {
+        let n_act = sh.load(1)
+        eval_me = tid < n_act
+        if eval_me {
+            let packed = sh.load(34 + tid)
+            ex = wid.x * FIN_TILE + (packed & 7)
+            ey = y_off + wid.y * FIN_TILE + ((packed >> 3) & 7)
+        }
+    }
+    if eval_me {
+        finish_eval_pixel(ex, ey, tapes, v, place, which, world, wl, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, tier, mut gbuf)
+    }
 }
 
-/// Draws 16x16 screen quads for active tiles of kind `kind` (computing any slice offset in-shader
-/// so `first_instance` is always 0 on strict WebGPU 1.0 core adapters).
-@vertex
-pub(package) fn fin_tile_vs(
-    tiles: [u32],
-    counts: [u32],
-    kind: u32,
-    cap: u32,
-    slice: u32,
-    sliced: u32,
-    inv_size: vec2,
-    vi: VertexIndex,
-    ii: InstanceIndex,
-) -> ClipPosition {
-    let n = min(counts[kind], cap)
-    let per = (n + FIN_SLICES - 1) / FIN_SLICES
-    let first = if sliced != 0 { min(slice * per, n) } else { 0 }
-    let t = tiles[kind * cap + first + ii.index]
-    let side = f32(FIN_TILE)
-    let tx = f32(t & 65535) * side
-    let ty = f32(t >> 16) * side
-    let cx = if vi.index == 1 || vi.index == 2 || vi.index == 4 { side } else { 0.0 }
-    let cy = if vi.index == 2 || vi.index == 4 || vi.index == 5 { side } else { 0.0 }
-    let uv = vec2(tx + cx, ty + cy) * inv_size
-    ClipPosition { position: vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0) }
+/// Zero-spill Tape ISA v3 `tape_32` (`8 x vec4` + `acc`/`tos`/`nos`) 1-pass warp-binned finish kernel.
+@compute(8, 8)
+pub(package) fn finish_binned_cs(
+    tapes: [vec4u],
+    patterned: u32,
+    width: u32,
+    height: u32,
+    y_off: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    world: [u32],
+    wl: WorldLayout,
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_gbuf: TextureArray<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    idx: [u32],
+    il: IndexLayout,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+    vis_slot: Texture<Rg32Uint>,
+    strain: Texture<Rgba16Float>,
+    has_strain: u32,
+    same_view: u32,
+    fresh: u32,
+    sh: mut SharedAtomics<98>,
+    gbuf: mut TexelsArray<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32, mut sh, mut gbuf, lid, wid)
 }
 
-/// How near (in a pixel's footprint) the last frame's point is to a pixel's for its finish to be
-/// kept (`finish_fs`).
-const FINISH_SAME: f32 = 0.5
-
-/// The share of the pixels whose finish is worked out afresh each frame, at the least: one in
-/// this many (`finish_fs`).
-pub(package) const FINISH_FRESH: u32 = 32
-
+/// Fallback `tape_128` (`[f32; 128]` = `512 B`) 1-pass warp-binned finish kernel for rare >32-reg kinds.
+@compute(8, 8)
+pub(package) fn finish_binned_128_cs(
+    tapes: [vec4u],
+    patterned: u32,
+    width: u32,
+    height: u32,
+    y_off: u32,
+    v: View,
+    place: Texture<Rgba32Float>,
+    which: Texture<R32Uint>,
+    world: [u32],
+    wl: WorldLayout,
+    reuse: u32,
+    frame: u32,
+    lv: View,
+    last_place: Texture<Rgba32Float>,
+    last_which: Texture<R32Uint>,
+    last_gbuf: TextureArray<Rgba16Float>,
+    origin: vec3,
+    fine: f32,
+    ax: u32,
+    ay: u32,
+    az: u32,
+    idx: [u32],
+    il: IndexLayout,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+    vis_slot: Texture<Rg32Uint>,
+    strain: Texture<Rgba16Float>,
+    has_strain: u32,
+    same_view: u32,
+    fresh: u32,
+    sh: mut SharedAtomics<98>,
+    gbuf: mut TexelsArray<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    finish_binned_body(tapes, patterned, width, height, y_off, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 128, mut sh, mut gbuf, lid, wid)
+}

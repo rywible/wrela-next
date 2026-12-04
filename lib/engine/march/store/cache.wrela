@@ -10,7 +10,7 @@ use march::baked::{
 }
 use march::store::codec::boxes_meet
 use march::store::grids::{first_holder, holders_in}
-use march::store::tape::{KIND_TAPE_VECS, eval_dist_interval_tape, eval_dist_tape, eval_sub_tape}
+use march::store::tape::{FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_OPS, eval_dist_interval_tape, eval_dist_tape, eval_sub_tape_4, eval_sub_tape_raw}
 use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, is_analytic}
 use picture::eye::View
 use std::derive::Box3
@@ -952,8 +952,8 @@ pub(package) fn store_brick_meta_cs(
         let side = voxel * f32(BRICK)
         let brick_lo = origin + c * side
         let c_oct = brick_lo + (vec3(f32(oct & 1), f32((oct >> 1) & 1), f32((oct >> 2) & 1)) * 4.0 + vec3(2.0)) * voxel
-        let hdr = tapes[kind * KIND_TAPE_VECS + (if bucket >= 1 { 1 } else { 0 })]
-        let f_oct = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, c_oct)
+        let hdr = tapes[kind * KIND_TAPE_VECS]
+        let f_oct = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, c_oct, if bucket >= 1 { 0.008 } else { 0.0 })
         queues.store(ql.oct_f + j * 8 + oct, bitcast_u32(f_oct))
         let shell = JOIN_REACH * bitcast_f32(world[wl.boxes + kind * KIND_WORDS + 3])
         let limit = 5.25 * voxel + shell + 0.002
@@ -1253,8 +1253,8 @@ fn store_far_eval(
     let p = brick_lo + vec3(l) * voxel
     var d: f32 = 0.0
     if active {
-        let hdr = tapes[kind * KIND_TAPE_VECS + (if tier >= 1 { 1 } else { 0 })]
-        d = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, p)
+        let hdr = tapes[kind * KIND_TAPE_VECS]
+        d = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, p, if tier >= 1 { 0.008 } else { 0.0 })
     } else {
         let f_oct = bitcast_f32(queues[ql.oct_f + j * 8 + oct_pick])
         let c_oct = brick_lo + (vec3(f32(oct_pick & 1), f32((oct_pick >> 1) & 1), f32((oct_pick >> 2) & 1)) * 4.0 + vec3(2.0)) * voxel
@@ -1323,9 +1323,10 @@ pub(package) fn store_far_pack_cs(
     far_packed.store(j * PACK_BRICK_U32 + z * PACK_SLICE_U32 + y * PACK_ROW_U32 + row_u32, packed)
 }
 
-/// The substances of all non-uniform jobs' bricks from `first` on: sample `id.x` of them
-/// (`STUFF_TEX` cubed a brick, one every other cell), evaluated from each job's kind's packed GPU
-/// substance tape into each brick's decoupled `qa` (`Rgba8`) and optional `qb`/`qc` (`Rgba16Float`).
+/// 4-wide packet substance baking for all non-uniform jobs' bricks (`STUFF_TEX^3 = 125` samples
+/// packed into `32` 4-wide `vec4` packets per brick, amortizing `tapes[pc]` fetch & decode by 4x).
+pub(package) const STUFF_PKTS: u32 = (STUFF_TEX * STUFF_TEX * STUFF_TEX + 3) / 4
+
 @compute(64)
 pub(package) fn store_stuff(
     tapes: [vec4u],
@@ -1336,6 +1337,7 @@ pub(package) fn store_stuff(
     qbc_ax: u32,
     qbc_ay: u32,
     first: u32,
+    sub_lane: u32,
     ql: QueueLayout,
     il: IndexLayout,
     queues: [u32],
@@ -1346,7 +1348,7 @@ pub(package) fn store_stuff(
     id: GlobalId,
 ) {
     let n = STUFF_TEX * STUFF_TEX * STUFF_TEX
-    let r = first + id.x / n
+    let r = first + id.x / STUFF_PKTS
     if r >= queues[ql.job_count + 2] {
         return
     }
@@ -1364,22 +1366,73 @@ pub(package) fn store_stuff(
     let key = queues[o] - 1
     let k = (key >> 26) & 7
     let cc = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues[o + 1]))
-    let t = id.x % n
-    let l = vec3u(t % STUFF_TEX, (t / STUFF_TEX) % STUFF_TEX, t / (STUFF_TEX * STUFF_TEX))
-    let p = origin + (cc * f32(BRICK) + vec3(l) * 2.0) * (fine * f32(1 << k))
+    let step_v = fine * f32(1 << k)
+    let t0 = (id.x % STUFF_PKTS) * 4
+    let base_p = origin + cc * f32(BRICK) * step_v
     let shdr = tapes[kind * KIND_TAPE_VECS + 4]
-    let sub = eval_sub_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, p, vec3(0.0))
-    let sa = vec3u(qa_s % qa_ax, (qa_s / qa_ax) % qa_ay, qa_s / (qa_ax * qa_ay)) * STUFF_TEX + l
-    a.store_at(sa.x, sa.y, sa.z, vec4(sqrt(clamp(sub.albedo, vec3(0.0), vec3(1.0))), clamp(sub.roughness, 0.0, 1.0)))
+    let qa_base = vec3u(qa_s % qa_ax, (qa_s / qa_ax) % qa_ay, qa_s / (qa_ax * qa_ay)) * STUFF_TEX
     let qbc = idx[il.qbc_of + slot]
     let qb_s = qbc & 0xFFFF
+    let qc_s = qbc >> 16
+    let qb_base = vec3u(qb_s % qbc_ax, (qb_s / qbc_ax) % qbc_ay, qb_s / (qbc_ax * qbc_ay)) * STUFF_TEX
+    let qc_base = vec3u(qc_s % qbc_ax, (qc_s / qbc_ax) % qbc_ay, qc_s / (qbc_ax * qbc_ay)) * STUFF_TEX
+    let is_fast = (shdr.w & FLAG_ACC_V3) != 0 && shdr.y <= MAX_FIN_OPS
+    if sub_lane == 0 {
+        if is_fast {
+            let t1 = min(t0 + 1, n - 1)
+            let t2 = min(t0 + 2, n - 1)
+            let t3 = min(t0 + 3, n - 1)
+            let l0 = vec3u(t0 % STUFF_TEX, (t0 / STUFF_TEX) % STUFF_TEX, t0 / (STUFF_TEX * STUFF_TEX))
+            let l1 = vec3u(t1 % STUFF_TEX, (t1 / STUFF_TEX) % STUFF_TEX, t1 / (STUFF_TEX * STUFF_TEX))
+            let l2 = vec3u(t2 % STUFF_TEX, (t2 / STUFF_TEX) % STUFF_TEX, t2 / (STUFF_TEX * STUFF_TEX))
+            let l3 = vec3u(t3 % STUFF_TEX, (t3 / STUFF_TEX) % STUFF_TEX, t3 / (STUFF_TEX * STUFF_TEX))
+            let p0 = base_p + vec3(l0) * (2.0 * step_v)
+            let p1 = base_p + vec3(l1) * (2.0 * step_v)
+            let p2 = base_p + vec3(l2) * (2.0 * step_v)
+            let p3 = base_p + vec3(l3) * (2.0 * step_v)
+            let (s0, s1, s2, s3) = eval_sub_tape_4(tapes, shdr.x, shdr.y, shdr.z, shdr.w, p0, p1, p2, p3)
+            store_stuff_lane(qa_base, qb_s, qb_base, qc_s, qc_base, l0, s0, mut a, mut b, mut c)
+            if t0 + 1 < n {
+                store_stuff_lane(qa_base, qb_s, qb_base, qc_s, qc_base, l1, s1, mut a, mut b, mut c)
+            }
+            if t0 + 2 < n {
+                store_stuff_lane(qa_base, qb_s, qb_base, qc_s, qc_base, l2, s2, mut a, mut b, mut c)
+            }
+            if t0 + 3 < n {
+                store_stuff_lane(qa_base, qb_s, qb_base, qc_s, qc_base, l3, s3, mut a, mut b, mut c)
+            }
+        }
+    } else if !is_fast {
+        let ti = t0 + (sub_lane - 1)
+        if ti < n {
+            let l = vec3u(ti % STUFF_TEX, (ti / STUFF_TEX) % STUFF_TEX, ti / (STUFF_TEX * STUFF_TEX))
+            let p = base_p + vec3(l) * (2.0 * step_v)
+            let sub = eval_sub_tape_raw(tapes, shdr.x, shdr.y, shdr.z, shdr.w, p, vec3(0.0))
+            store_stuff_lane(qa_base, qb_s, qb_base, qc_s, qc_base, l, sub, mut a, mut b, mut c)
+        }
+    }
+}
+
+fn store_stuff_lane(
+    qa_base: vec3u,
+    qb_s: u32,
+    qb_base: vec3u,
+    qc_s: u32,
+    qc_base: vec3u,
+    l: vec3u,
+    sub: matter::substance::Substance,
+    a: mut Texels3d<Rgba8>,
+    b: mut Texels3d<Rgba16Float>,
+    c: mut Texels3d<Rgba16Float>,
+) {
+    let sa = qa_base + l
+    a.store_at(sa.x, sa.y, sa.z, vec4(sqrt(clamp(sub.albedo, vec3(0.0), vec3(1.0))), clamp(sub.roughness, 0.0, 1.0)))
     if qb_s != NO_QBC {
-        let sb = vec3u(qb_s % qbc_ax, (qb_s / qbc_ax) % qbc_ay, qb_s / (qbc_ax * qbc_ay)) * STUFF_TEX + l
+        let sb = qb_base + l
         b.store_at(sb.x, sb.y, sb.z, vec4(sub.given_off(), sub.metallic))
     }
-    let qc_s = qbc >> 16
     if qc_s != NO_QBC {
-        let sc = vec3u(qc_s % qbc_ax, (qc_s / qbc_ax) % qbc_ay, qc_s / (qbc_ax * qbc_ay)) * STUFF_TEX + l
+        let sc = qc_base + l
         c.store_at(sc.x, sc.y, sc.z, vec4(sub.ior, sub.transmission, sub.subsurface, sub.coat))
     }
 }

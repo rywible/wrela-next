@@ -66,12 +66,12 @@ use march::store::cache::{
     ASKS, ASK_WORDS, COUNTS, C_ASKED, C_FULL, C_LATE, C_OVER, C_REFUSED, C_SEEN, C_TAKEN, FINE,
     FIRST_FRAME, FIRST_MOST, JOBS, JOB_WORDS, KINDS, KIND_WORDS, NO_KIND, PIN_BIT, PIN_WORDS,
     RANKS, RUNS, RUN_SHARE, RUN_WORDS, PACK_BRICK_U32, PACK_JOBS, PACK_PER_BRICK,
-    PACK_SLICE_U32, store_admin_cs, store_ask_cs, store_brick_meta_cs, store_far,
+    PACK_SLICE_U32, STUFF_PKTS, store_admin_cs, store_ask_cs, store_brick_meta_cs, store_far,
     store_far_pack_cs, store_stuff,
 }
 use march::store::tape::{
-    DIST_REGS, FIN_REGS, KIND_TAPE_VECS, MAX_FIN_OPS, SUB_REGS, TAPE_CAP_CONSTS, TAPE_CAP_OPS,
-    mass_cells_tape, pack_tape, pack_tape_info,
+    DIST_REGS, FIN_REGS, FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_OPS, SUB_REGS, TAPE_CAP_CONSTS,
+    TAPE_CAP_OPS, mass_cells_tape, pack_tape, pack_tape_info,
 }
 use march::store::codec::{
     MASS_FILE_WORDS, MASS_VERSION, TREE_CHUNK, TREE_HEAD, TREE_VERSION, absent_words,
@@ -79,8 +79,7 @@ use march::store::codec::{
     node_words, placed_words, tree_moved, tree_path, tree_words,
 }
 use march::store::finish::{
-    FINISH_FRESH, FINISH_WORK_MOST, FIN_TILE, fin_tile_vs, finish_fs,
-    finish_fs_32, finish_tiles,
+    FINISH_FRESH, FINISH_WORK_MOST, FIN_TILE, finish_binned_128_cs, finish_binned_cs,
 }
 use march::store::grids::{
     SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, footprint, put_run, spatial_grid_cs,
@@ -116,11 +115,6 @@ use std::time::now
 
 fn pack_kind_fine<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>) -> (u32, u32, u32, u32) {
     let raw = tape_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS>(|q: vec3| m.far_at(q, 0.0))
-    pack_tape(raw, DIST_REGS, mut out)
-}
-
-fn pack_kind_coarse<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>) -> (u32, u32, u32, u32) {
-    let raw = tape_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS>(|q: vec3| m.far_at(q, 0.008))
     pack_tape(raw, DIST_REGS, mut out)
 }
 
@@ -989,8 +983,8 @@ impl Store {
             return false
         }
         let m = matter(own.translate(self.shifts[k]))
+        // Unified scale-sliced distance tape (retiring duplicate coarse distance bytecode).
         let (f_op, f_len, f_c, f_out) = pack_kind_fine(m, mut self.tapes_cpu)
-        let (c_op, c_len, c_c, c_out) = pack_kind_coarse(m, mut self.tapes_cpu)
         let (s_op, s_len, s_c, s_out, s_peak) = pack_kind_sub(m, mut self.tapes_cpu)
         let (m_op, m_len, m_c, m_out) = pack_kind_mass(own, mut self.tapes_cpu)
         let has_thin = m.field.parts() > 1
@@ -999,7 +993,7 @@ impl Store {
         }
         let h = k * KIND_TAPE_VECS
         self.tapes_cpu[h] = vec4u(f_op, f_len, f_c, f_out)
-        self.tapes_cpu[h + 1] = vec4u(c_op, c_len, c_c, c_out)
+        self.tapes_cpu[h + 1] = vec4u(f_op, f_len, f_c, f_out)
         self.tapes_cpu[h + 2] = vec4u(bitcast_u32(m.steep), bitcast_u32(m.slope), bitcast_u32(m.held.x), bitcast_u32(m.held.y))
         self.tapes_cpu[h + 3] = vec4u(bitcast_u32(m.held.z), bitcast_u32(m.held.w), bitcast_u32(m.scope), if has_thin { 1 } else { 0 })
         self.tapes_cpu[h + 4] = vec4u(s_op, s_len, s_c, s_out)
@@ -2489,9 +2483,8 @@ impl Store {
             self.run_count[K_THIN] = 0
         }
         if self.any_non_uniform {
-            let sn = STUFF_TEX * STUFF_TEX * STUFF_TEX
-            let sw = kernel_work(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
-            self.sized(K_STUFF, 2, clamp(u32(step / ((f32(sw) + 200.0) * f32(sn))), 1, JOBS), sn)
+            let sw = kernel_work(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: 0, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
+            self.sized(K_STUFF, 2, clamp(u32(step / ((f32(sw) + 200.0) * f32(STUFF_PKTS))), 1, JOBS), STUFF_PKTS)
         } else {
             self.run_count[K_STUFF] = 0
         }
@@ -2524,7 +2517,19 @@ impl Store {
             } else if stage == K_THIN {
                 dispatch(store_brick_meta_cs.bind(op: 1, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 1, first: first, most: 0, ax: self.ax, ay: self.ay, atlas: self.atlas, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else {
-                dispatch(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: first, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_TEX * STUFF_TEX * STUFF_TEX + 63) / 64, 1))
+                var any_slow = false
+                for kk in 0..self.laid {
+                    let sh = self.tapes_cpu[kk * KIND_TAPE_VECS + 4]
+                    if sh.y > 0 && ((sh.w & FLAG_ACC_V3) == 0 || sh.y > MAX_FIN_OPS) {
+                        any_slow = true
+                    }
+                }
+                dispatch(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: first, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_PKTS + 63) / 64, 1))
+                if any_slow {
+                    for sl in 1..5 {
+                        dispatch(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: first, sub_lane: sl, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_PKTS + 63) / 64, 1))
+                    }
+                }
             }
         }
     }
@@ -3295,23 +3300,23 @@ impl Store {
         false
     }
 
-    /// What each pixel the store drew is made of, its kind's finish worked out as code at its
-    /// point (`finish_fs`, a pass a kind over the frame, `world`'s kinds), where the finish's work
-    /// is `FINISH_WORK_MOST` or less; else as the boxes drew it, its bricks' substances. `place`
-    /// and `which` are the frame's surfaces and their instances (through `v`); `stuff_a` to
-    /// `stuff_c` what each is made of, written over.
+    /// Evaluates patterned per-pixel finishes via 1-pass `var<workgroup>` warp-binned lockstep
+    /// Tape ISA v3 execution (`finish_binned_cs`), bypassing per-kind render draws and `discard()`.
     pub fn finished<W: World>(mut self, world: W, v: View, place: Texture<Rgba32Float>, which: Texture<R32Uint>, gbuf: mut TextureArray<Rgba16Float>) {
-        var patterned: u32 = 0
-        var heavy_patterned = false
+        let _ = world
+        var mask_32: u32 = 0
+        var mask_128: u32 = 0
         for k in 0..min(u32(self.finish_work.len()), KINDS) {
             if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
-                patterned = patterned | (1 << k)
-                if self.finish_work[k] > 4096 {
-                    heavy_patterned = true
+                let s_out = self.tapes_cpu[k * KIND_TAPE_VECS + 4].w
+                if (s_out & FLAG_ACC_V3) != 0 {
+                    mask_32 = mask_32 | (1 << k)
+                } else {
+                    mask_128 = mask_128 | (1 << k)
                 }
             }
         }
-        if patterned == 0 {
+        if mask_32 == 0 && mask_128 == 0 {
             self.fin_kept = false
             self.fin_warm = false
             return
@@ -3320,22 +3325,6 @@ impl Store {
         let w = gbuf.width()
         let h = gbuf.height()
         let tw = (w + FIN_TILE - 1) / FIN_TILE
-        let th = (h + FIN_TILE - 1) / FIN_TILE
-        let cap = max(tw * th, 1)
-        if self.fin_tile_cap < cap {
-            self.fin_tile_cap = cap
-            self.fin_tiles = buffer(KINDS * cap)
-        }
-        self.fin_size = vec2(f32(w), f32(h))
-        write(mut self.fin_counts, 0, [0; KINDS])
-        dispatch(
-            finish_tiles.bind(which: which, world: self.store_world.items(), wl: self.w_lay, width: w, height: h, patterned: patterned, cap: self.fin_tile_cap, counts: mut self.fin_counts, tiles: mut self.fin_tiles),
-            groups: (tw, th, 1),
-        )
-        dispatch(
-            draw_args_setup.bind(op: 2, cap: self.fin_tile_cap, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.scatter_args, partner_args: mut self.partner_args, draw_args: mut self.fin_args),
-            over: KINDS * (1 + FIN_SLICES),
-        )
         if self.fin_gbuf.width() != w || self.fin_gbuf.height() != h {
             self.fin_gbuf = texture_array(width: w, height: h, layers: 4)
             self.fin_which = texture(width: w, height: h)
@@ -3344,82 +3333,45 @@ impl Store {
         }
         let reuse_ready = self.fin_kept && self.last_kept && self.last_place.width() == w && self.last_place.height() == h
         let same_cam = self.fin_warm && self.last_kept && self.fin_last_view.at == v.at && self.fin_last_view.forward == v.forward && self.fin_last_view.right == v.right && self.fin_last_view.up == v.up && self.fin_last_view.focal == v.focal
-        // When the camera is static and sub-pixel Halton jitter jumps farther than `FINISH_SAME`
-        // (`0.5` display pixels, always true at `SCALE=2`), no pixel can match `last_place` within
-        // tolerance: skip the wasted reprojection loads and the 5 full-res history copies.
         let jitter_shift = length(v.jitter - self.fin_last_view.jitter) * max(v.across, 1.0)
         let jitter_unreusable = same_cam && jitter_shift >= 0.5
         let reuse: u32 = if reuse_ready && !jitter_unreusable { 1 } else { 0 }
         let same_view: u32 = if reuse != 0 && same_cam && self.fin_last_view.jitter == v.jitter { 1 } else { 0 }
         let fresh: u32 = if self.sun_stale > 0 { 8 } else { FINISH_FRESH }
-        let inv_size = vec2(1.0) / max(self.fin_size, vec2(1.0))
-        // Only slice when cold (`!self.fin_warm`), very high internal res, or a heavy patterned kind
-        // itself moved this frame (an unrelated moving uniform body never forces 16 render passes).
-        var heavy_moved = false
-        if heavy_patterned && self.moved_at >= self.frame {
-            for i in 0..min(self.count, u32(self.moved_now.len())) {
-                if self.moved_now[i] {
-                    let k = self.of_thing[i]
-                    if k < u32(self.finish_work.len()) && self.finish_work[k] > 4096 && self.finish_work[k] <= FINISH_WORK_MOST {
-                        heavy_moved = true
-                    }
-                }
+        self.flush_tapes()
+        let has_strain: u32 = if self.joined_any { 1 } else { 0 }
+        let step_budget = f32(limits().step_work) * 1000.0 * 0.40
+        if mask_32 != 0 {
+            let kw = kernel_work(finish_binned_cs.bind(tapes: self.tapes_gpu.items(), patterned: mask_32, width: w, height: h, y_off: 0, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh, gbuf: mut gbuf))
+            let max_inv = max(u32(step_budget / (f32(kw) + 250.0)), tw * 64)
+            let band_th = max(max_inv / max(tw * 64, 1), 1)
+            let band_h = band_th * FIN_TILE
+            var y0: u32 = 0
+            while y0 < h {
+                let bh = min(band_h, h - y0)
+                let th = (bh + FIN_TILE - 1) / FIN_TILE
+                dispatch(
+                    finish_binned_cs.bind(tapes: self.tapes_gpu.items(), patterned: mask_32, width: w, height: h, y_off: y0, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh, gbuf: mut gbuf),
+                    groups: (tw, th, 1),
+                )
+                y0 += bh
             }
         }
-        self.flush_tapes()
-        let need_slice = !self.fin_warm || w * h > 1200000 || heavy_moved
-        let kinds_n = min(u32(self.finish_work.len()), KINDS)
-        let has_strain: u32 = if self.joined_any { 1 } else { 0 }
-        if need_slice {
-            for s in 0..FIN_SLICES {
-                let pass = begin_array_pass4(mut gbuf, GBUF_A, GBUF_B, GBUF_C, GBUF_N, clear: vec4(0.0), keep: s > 0 || !self.all_patterned)
-                for k in 0..kinds_n {
-                    if (patterned & (1 << k)) != 0 {
-                        let vs = fin_tile_vs.bind(tiles: self.fin_tiles.items(), counts: self.fin_counts.items(), kind: k, cap: self.fin_tile_cap, slice: s, sliced: 1, inv_size: inv_size)
-                        let s_peak = self.tapes_cpu[k * KIND_TAPE_VECS + 4].w >> 16
-                        if s_peak > 0 && s_peak <= 32 {
-                            draw(
-                                pass,
-                                vs,
-                                finish_fs_32.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
-                                indirect: self.fin_args.at(KINDS + k * FIN_SLICES + s),
-                            )
-                        } else {
-                            draw(
-                                pass,
-                                vs,
-                                finish_fs.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
-                                indirect: self.fin_args.at(KINDS + k * FIN_SLICES + s),
-                            )
-                        }
-                    }
-                }
-                pass.end()
+        if mask_128 != 0 {
+            let kw = kernel_work(finish_binned_128_cs.bind(tapes: self.tapes_gpu.items(), patterned: mask_128, width: w, height: h, y_off: 0, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh, gbuf: mut gbuf))
+            let max_inv = max(u32(step_budget / (f32(kw) + 250.0)), tw * 64)
+            let band_th = max(max_inv / max(tw * 64, 1), 1)
+            let band_h = band_th * FIN_TILE
+            var y0: u32 = 0
+            while y0 < h {
+                let bh = min(band_h, h - y0)
+                let th = (bh + FIN_TILE - 1) / FIN_TILE
+                dispatch(
+                    finish_binned_128_cs.bind(tapes: self.tapes_gpu.items(), patterned: mask_128, width: w, height: h, y_off: y0, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh, gbuf: mut gbuf),
+                    groups: (tw, th, 1),
+                )
+                y0 += bh
             }
-        } else {
-            let pass = begin_array_pass4(mut gbuf, GBUF_A, GBUF_B, GBUF_C, GBUF_N, clear: vec4(0.0), keep: !self.all_patterned)
-            for k in 0..kinds_n {
-                if (patterned & (1 << k)) != 0 {
-                    let vs = fin_tile_vs.bind(tiles: self.fin_tiles.items(), counts: self.fin_counts.items(), kind: k, cap: self.fin_tile_cap, slice: 0, sliced: 0, inv_size: inv_size)
-                    let s_peak = self.tapes_cpu[k * KIND_TAPE_VECS + 4].w >> 16
-                    if s_peak > 0 && s_peak <= 32 {
-                        draw(
-                            pass,
-                            vs,
-                            finish_fs_32.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
-                            indirect: self.fin_args.at(k),
-                        )
-                    } else {
-                        draw(
-                            pass,
-                            vs,
-                            finish_fs.bind(tapes: self.tapes_gpu.items(), kind: k, v: v, place: place, which: which, world: self.store_world.items(), wl: self.w_lay, reuse: reuse, frame: self.frame, lv: self.fin_last_view, last_place: self.last_place, last_which: self.fin_which, last_gbuf: self.fin_gbuf, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, idx: self.store_index.items(), il: self.i_lay, atlas: self.atlas, smp: self.smp, vis_slot: self.vis_slot, strain: self.strain, has_strain: has_strain, same_view: same_view, fresh: fresh),
-                            indirect: self.fin_args.at(k),
-                        )
-                    }
-                }
-            }
-            pass.end()
         }
         if !jitter_unreusable {
             copy_texture(from: gbuf.layer(GBUF_A), to: self.fin_gbuf.layer_mut(GBUF_A))

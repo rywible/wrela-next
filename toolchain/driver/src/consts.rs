@@ -1076,12 +1076,13 @@ fn enclosing_fn(checked: &Checked, s: Span) -> Option<String> {
 /// Phase 9.3).
 ///
 /// Aggregates all deterministic build-time products of a static field (spatial survey nodes,
-/// 2nd-order Taylor Quadric nodes, 64-bit Tape v2 bytecode, and exact octree-integrated inertial
-/// moments) into a single content-addressed binary blob that loads directly from `const_cache`
-/// at startup in O(1) time without running survey/compile/moment passes at launch.
+/// 2nd-order Taylor Quadric nodes, 64-bit Tape v3 bytecode + SHA-256 subtapes, and exact
+/// octree-integrated inertial moments) into a single content-addressed binary blob that loads
+/// directly from `const_cache` at startup in O(1) time without running survey/compile/moment
+/// passes at launch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrebakedKindArtifact {
-    /// Stable schema version tag (`1`).
+    /// Stable schema version tag (`3`, Tape ISA v3).
     pub version: u32,
     /// Content-addressed SHA-256 digest of the source Kind IR + options.
     pub source_digest: [u8; 32],
@@ -1089,21 +1090,23 @@ pub struct PrebakedKindArtifact {
     pub survey_nodes: Vec<u64>,
     /// 2nd-order Taylor Model Quadric nodes (`[c0, gx, gy, gz, hxx, hyy, hzz, hxy, hxz, hyz, r]`).
     pub quadric_nodes: Vec<[f32; 11]>,
-    /// Pre-compiled, register-allocated 64-bit Tape v2 bytecode words.
-    pub tape_v2_words: Vec<u64>,
+    /// Pre-compiled, accumulator-hybrid 64-bit Tape v3 bytecode words.
+    pub tape_v3_words: Vec<u64>,
+    /// Shared SHA-256 deduplicated subtape words referenced by `CALL_SUBTAPE` (max depth 2).
+    pub subtape_words: Vec<u64>,
     /// Exact integrated inertial moments: `[mass, com_x, com_y, com_z, ixx, iyy, izz, ixy, ixz, iyz]`.
     pub inertial_moments: [f64; 10],
 }
 
 impl PrebakedKindArtifact {
-    pub const MAGIC: [u8; 4] = *b"WPK1";
-    pub const VERSION: u32 = 1;
+    pub const MAGIC: [u8; 4] = *b"WPK3";
+    pub const VERSION: u32 = 3;
 
     /// Computes a deterministic build-time [`PrebakedKindArtifact`] directly from a scalar SDF
     /// IR function `f(p)` over `[box_lo, box_hi]` by running inductive algebraic geometry proofs
     /// (`proofs::prove_field_properties`), Taylor2-pruned octree inertial integration
     /// (`proofs::compute_moments`), 2nd-order Taylor Quadric fitting (`taylor2::eval_ir_taylor2`),
-    /// and 64-bit Tape v2 compilation (`tape::compile_tape_v2`).
+    /// and 64-bit Tape v3 compilation (`tape::v3::compile_function_v3`).
     pub fn from_ir_field(
         m: &wrela_ir::Module,
         f: &wrela_ir::Function,
@@ -1155,14 +1158,16 @@ impl PrebakedKindArtifact {
             ]);
         }
 
-        let tape_v2_words = wrela_ir::tape::compile_function(m, f)
-            .map(|t| {
-                t.insts
-                    .into_iter()
-                    .map(|inst| (u64::from(inst.word1) << 32) | u64::from(inst.word0))
-                    .collect()
+        let mut sub_table = wrela_ir::tape::v3::SubtapeTable::new();
+        let tape_v3_words = wrela_ir::tape::v3::compile_function_v3(m, f)
+            .map(|mut t| {
+                let mut slice = [t];
+                wrela_ir::tape::v3::deduplicate_subtapes(&mut slice, &mut sub_table, 6);
+                t = slice.into_iter().next().unwrap();
+                t.to_u64_words()
             })
             .unwrap_or_default();
+        let subtape_words = sub_table.to_u64_words();
 
         // Bit 0: exact_eikonal (`L == 1.0`), Bit 1: convex_in_p (`ConvexIn(p)`).
         let flags_word = u64::from(props.exact_eikonal) | (u64::from(props.convex_in_p) << 1);
@@ -1171,7 +1176,8 @@ impl PrebakedKindArtifact {
             source_digest,
             survey_nodes: vec![flags_word],
             quadric_nodes,
-            tape_v2_words,
+            tape_v3_words,
+            subtape_words,
             inertial_moments,
         })
     }
@@ -1184,9 +1190,10 @@ impl PrebakedKindArtifact {
 
     /// Deterministically serializes the pre-baked artifact into a compact little-endian byte blob.
     pub fn encode_bytes(&self) -> Vec<u8> {
-        let cap = 4 + 4 + 32 + 12 + self.survey_nodes.len() * 8
+        let cap = 4 + 4 + 32 + 16 + self.survey_nodes.len() * 8
             + self.quadric_nodes.len() * 44
-            + self.tape_v2_words.len() * 8
+            + self.tape_v3_words.len() * 8
+            + self.subtape_words.len() * 8
             + 80;
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&Self::MAGIC);
@@ -1194,7 +1201,8 @@ impl PrebakedKindArtifact {
         out.extend_from_slice(&self.source_digest);
         out.extend_from_slice(&(self.survey_nodes.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.quadric_nodes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.tape_v2_words.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.tape_v3_words.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.subtape_words.len() as u32).to_le_bytes());
         for &w in &self.survey_nodes {
             out.extend_from_slice(&w.to_le_bytes());
         }
@@ -1203,7 +1211,10 @@ impl PrebakedKindArtifact {
                 out.extend_from_slice(&c.to_bits().to_le_bytes());
             }
         }
-        for &w in &self.tape_v2_words {
+        for &w in &self.tape_v3_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &w in &self.subtape_words {
             out.extend_from_slice(&w.to_le_bytes());
         }
         for &m in &self.inertial_moments {
@@ -1234,6 +1245,7 @@ impl PrebakedKindArtifact {
         let n_survey = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
         let n_quadric = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
         let n_tape = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+        let n_sub = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
         let mut survey_nodes = Vec::with_capacity(n_survey);
         for _ in 0..n_survey {
             survey_nodes.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
@@ -1246,9 +1258,13 @@ impl PrebakedKindArtifact {
             }
             quadric_nodes.push(q);
         }
-        let mut tape_v2_words = Vec::with_capacity(n_tape);
+        let mut tape_v3_words = Vec::with_capacity(n_tape);
         for _ in 0..n_tape {
-            tape_v2_words.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
+            tape_v3_words.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
+        }
+        let mut subtape_words = Vec::with_capacity(n_sub);
+        for _ in 0..n_sub {
+            subtape_words.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
         }
         let mut inertial_moments = [0.0f64; 10];
         for m in &mut inertial_moments {
@@ -1262,7 +1278,8 @@ impl PrebakedKindArtifact {
             source_digest,
             survey_nodes,
             quadric_nodes,
-            tape_v2_words,
+            tape_v3_words,
+            subtape_words,
             inertial_moments,
         })
     }
@@ -1279,7 +1296,8 @@ mod prebake_tests {
             source_digest: const_cache::digest(b"kind_ir_v1"),
             survey_nodes: vec![0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
             quadric_nodes: vec![[0.25, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.001]],
-            tape_v2_words: vec![0x0001_0002_0003_0004, 0x0005_0006_0007_0008],
+            tape_v3_words: vec![0x0001_0002_0003_0004, 0x0005_0006_0007_0008],
+            subtape_words: vec![0x0009_000a_000b_000c],
             inertial_moments: [4.18879, 0.0, 0.0, 0.0, 1.6755, 1.6755, 1.6755, 0.0, 0.0, 0.0],
         };
         let encoded = art.encode_bytes();

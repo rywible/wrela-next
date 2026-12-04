@@ -36,7 +36,7 @@ pub const MOST_PASSES: u32 = 1 << 12;
 
 /// The most statements the count follows for one entry point (a guard on the count's own time):
 /// past it, the work is unbounded.
-pub const MOST_STEPS: u64 = 1 << 24;
+pub const MOST_STEPS: u64 = 1 << 25;
 
 /// Work units: arithmetic on one component.
 pub const OP: u64 = 1;
