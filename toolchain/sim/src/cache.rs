@@ -291,3 +291,50 @@ pub fn synthesize_pass_trace(
 
     (events, sample_scale)
 }
+
+/// L1 cache-line coalescing telemetry for one storage buffer layout (Phase 8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CacheLineTelemetry {
+    /// Bytes requested across one warp/wavefront of `warp_lanes` adjacent indices.
+    pub useful_bytes_per_warp: u32,
+    /// Total L1 cache-line bytes fetched from L2/DRAM for that warp access.
+    pub fetched_bytes_per_warp: u32,
+    /// Useful fraction in `(0.0, 1.0]`: `useful / fetched`.
+    pub l1_utilization: f64,
+    /// Wasted bytes per L1 cache-line transaction (`line_bytes * (1 - l1_utilization)`).
+    pub wasted_bytes_per_line: f64,
+}
+
+/// Measures L1 cache-line utilization for a warp of `warp_lanes` adjacent threads reading
+/// `hot_bytes_per_elem` bytes from each element of a storage buffer with stride `elem_stride_bytes`.
+pub fn measure_buffer_layout_utilization(
+    line_bytes: u32,
+    elem_stride_bytes: u32,
+    hot_bytes_per_elem: u32,
+    warp_lanes: u32,
+) -> CacheLineTelemetry {
+    let line = line_bytes.max(32);
+    let stride = elem_stride_bytes.max(4);
+    let hot = hot_bytes_per_elem.clamp(1, stride);
+    let lanes = warp_lanes.max(1);
+
+    // Count distinct cache lines touched by lanes `0..lanes` reading `[i*stride .. i*stride + hot)`.
+    let mut touched_lines = std::collections::HashSet::new();
+    for i in 0..lanes {
+        let start = i.saturating_mul(stride);
+        let end = start.saturating_add(hot).saturating_sub(1);
+        for line_idx in (start / line)..=(end / line) {
+            touched_lines.insert(line_idx);
+        }
+    }
+    let useful = lanes.saturating_mul(hot);
+    let fetched = (touched_lines.len() as u32).saturating_mul(line).max(1);
+    let util = (f64::from(useful) / f64::from(fetched)).clamp(0.0, 1.0);
+    let wasted = f64::from(line) * (1.0 - util);
+    CacheLineTelemetry {
+        useful_bytes_per_warp: useful,
+        fetched_bytes_per_warp: fetched,
+        l1_utilization: util,
+        wasted_bytes_per_line: wasted,
+    }
+}

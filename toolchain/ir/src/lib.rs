@@ -13,6 +13,7 @@
 //! resources and entry points, and GPU code has constant data only as the tables flattening
 //! keeps (`const_fold::keep_tables`).
 
+pub mod bitpack;
 pub mod bounds;
 pub mod codec;
 mod const_fold;
@@ -31,6 +32,7 @@ pub mod gpu_memory;
 pub mod hoist;
 pub mod index;
 pub mod layout;
+pub mod layout_opt;
 pub mod merge;
 mod merge_calls;
 pub mod opt;
