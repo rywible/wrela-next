@@ -1607,7 +1607,7 @@ impl<'m> FunctionWriter<'_, 'm> {
                 ));
             }
             ir::Stage::Vertex { .. } => {}
-            ir::Stage::Fragment { depth, promise, .. } => {
+            ir::Stage::Fragment { depth, .. } => {
                 self.w
                     .execution_modes
                     .extend(inst(Op::ExecutionMode, &[fid, ExecutionMode::OriginUpperLeft as u32]));
@@ -1616,14 +1616,6 @@ impl<'m> FunctionWriter<'_, 'm> {
                         Op::ExecutionMode,
                         &[fid, ExecutionMode::DepthReplacing as u32],
                     ));
-                    // Conservative depth: never nearer than the triangle's.
-                    if let Some(p) = promise {
-                        let mode = match p {
-                            ir::DepthPromise::Greater => ExecutionMode::DepthGreater,
-                            ir::DepthPromise::Less => ExecutionMode::DepthLess,
-                        };
-                        self.w.execution_modes.extend(inst(Op::ExecutionMode, &[fid, mode as u32]));
-                    }
                 }
             }
         }

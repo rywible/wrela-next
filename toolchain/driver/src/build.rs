@@ -474,6 +474,9 @@ fn emit_in(
     if let Err(e) = manifest.validate() {
         diagnostics.push(Diagnostic::internal(e.to_string()));
     }
+    for v in wrela_abi::check::check_webgpu_core_manifest(&manifest) {
+        diagnostics.push(Diagnostic::internal(format!("WebGPU core limit exceeded: {v}")));
+    }
     files.push(("manifest.json".to_string(), manifest.to_json().into_bytes()));
     let shader_time = shaders_began.elapsed();
     BuildOutput { files, diagnostics, lines: code_lines, wasm_time, shader_time }

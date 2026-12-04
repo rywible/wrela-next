@@ -11,8 +11,8 @@ use std::gpu::{
 use std::hash::{Hasher, StateHash}
 use std::math::{PI, TAU}
 
-/// Sky irradiance table resolution (octahedral hemisphere map, texels per side).
-pub const IRRADIANCE_SIDE: u32 = 32
+/// Sky irradiance table resolution (octahedral hemisphere map, mip level 1 of `SkyCache::maps`).
+pub const IRRADIANCE_SIDE: u32 = 64
 
 const GATHER: u32 = 24
 
@@ -146,24 +146,20 @@ pub fn sky_spec<S: Sky>(
     out.store(id, vec4(rad, 1.0))
 }
 
-/// Persistent GPU cache for ANY `S: Sky`: diffuse irradiance + 3-level GGX specular PMREM.
+/// Persistent GPU cache for ANY `S: Sky`: packs mirror dome (mip 0: 128×128), diffuse irradiance
+/// (mip 1: 64×64), glossy PMREM (mip 2: 32×32), and satin PMREM (mip 3: 16×16) into a single
+/// 4-level `Texture<Rgba16Float>` (~172 KB VRAM, 1 sampled texture binding instead of 4).
 pub struct SkyCache {
-    pub diff: Texture<Rgba16Float>,
-    pub spec0: Texture<Rgba16Float>,
-    pub spec1: Texture<Rgba16Float>,
-    pub spec2: Texture<Rgba16Float>,
+    pub maps: Texture<Rgba16Float>,
     pub s: Sampler,
     key: u64,
     ready: bool,
 }
 
-/// Allocates a fresh `SkyCache` (~50 KB total VRAM).
+/// Allocates a fresh `SkyCache` (~172 KB total VRAM, 1 sampled texture binding).
 pub fn sky_cache() -> SkyCache {
     SkyCache {
-        diff: writable_texture(width: IRRADIANCE_SIDE, height: IRRADIANCE_SIDE),
-        spec0: writable_texture(width: SPEC0_SIDE, height: SPEC0_SIDE),
-        spec1: writable_texture(width: SPEC1_SIDE, height: SPEC1_SIDE),
-        spec2: writable_texture(width: SPEC2_SIDE, height: SPEC2_SIDE),
+        maps: writable_texture(width: SPEC0_SIDE, height: SPEC0_SIDE, levels: 4),
         s: sampler(filter: Filter::Linear, address: Address::Clamp),
         key: 0,
         ready: false,
@@ -185,19 +181,19 @@ impl SkyCache {
         }
         label("sky_kept")
         dispatch(
-            skylit.bind(sky: sky, out: mut self.diff),
-            over: (IRRADIANCE_SIDE, IRRADIANCE_SIDE),
-        )
-        dispatch(
-            sky_spec.bind(sky: sky, side: SPEC0_SIDE, roughness: SPEC0_ROUGH, out: mut self.spec0),
+            sky_spec.bind(sky: sky, side: SPEC0_SIDE, roughness: SPEC0_ROUGH, out: self.maps.level_mut(0)),
             over: (SPEC0_SIDE, SPEC0_SIDE),
         )
         dispatch(
-            sky_spec.bind(sky: sky, side: SPEC1_SIDE, roughness: SPEC1_ROUGH, out: mut self.spec1),
+            skylit.bind(sky: sky, out: self.maps.level_mut(1)),
+            over: (IRRADIANCE_SIDE, IRRADIANCE_SIDE),
+        )
+        dispatch(
+            sky_spec.bind(sky: sky, side: SPEC1_SIDE, roughness: SPEC1_ROUGH, out: self.maps.level_mut(2)),
             over: (SPEC1_SIDE, SPEC1_SIDE),
         )
         dispatch(
-            sky_spec.bind(sky: sky, side: SPEC2_SIDE, roughness: SPEC2_ROUGH, out: mut self.spec2),
+            sky_spec.bind(sky: sky, side: SPEC2_SIDE, roughness: SPEC2_ROUGH, out: self.maps.level_mut(3)),
             over: (SPEC2_SIDE, SPEC2_SIDE),
         )
         self.key = key
@@ -213,22 +209,22 @@ fn sky_key<S: Sky>(sky: S) -> u64 {
     h.finish()
 }
 
-/// Reads an octahedral map of resolution `side` at precomputed octahedral UV `e` in `[0, 1]^2`.
-fn sample_octa_e(tex: Texture<Rgba16Float>, s: Sampler, e: vec2, side: u32) -> vec3 {
+/// Reads mip `level` (resolution `side`) of the packed octahedral sky map at UV `e` in `[0, 1]^2`.
+fn sample_octa_e(tex: Texture<Rgba16Float>, s: Sampler, e: vec2, side: u32, level: f32) -> vec3 {
     let fside = f32(side)
-    tex.sample_level(s, (e * (fside - 1.0) + vec2(0.5)) / fside, 0.0).xyz
+    tex.sample_level(s, (e * (fside - 1.0) + vec2(0.5)) / fside, level).xyz
 }
 
-/// Reads an octahedral map of resolution `side` at direction `d`.
-fn sample_octa(tex: Texture<Rgba16Float>, s: Sampler, d: vec3, side: u32) -> vec3 {
+/// Reads mip `level` (resolution `side`) of the packed octahedral sky map at direction `d`.
+fn sample_octa(tex: Texture<Rgba16Float>, s: Sampler, d: vec3, side: u32, level: f32) -> vec3 {
     let e = octa(sky_frame(d)) * 0.5 + vec2(0.5)
-    sample_octa_e(tex, s, e, side)
+    sample_octa_e(tex, s, e, side, level)
 }
 
-/// Reads the cached sky dome (`spec0`) plus crisp analytic sun disc (1 texture tap,
+/// Reads the cached sky dome (mip 0) plus crisp analytic sun disc (1 texture tap,
 /// 0.05 ms at 1080p regardless of how expensive `Sky::light` is).
-pub fn sky_background(star: Sun, spec0: Texture<Rgba16Float>, s: Sampler, way: vec3) -> vec3 {
-    let base = sample_octa(spec0, s, way, SPEC0_SIDE)
+pub fn sky_background(star: Sun, maps: Texture<Rgba16Float>, s: Sampler, way: vec3) -> vec3 {
+    let base = sample_octa(maps, s, way, SPEC0_SIDE, 0.0)
     let c = cos(star.size)
     if dot(way, star.way) >= c {
         return base + star.light / (TAU * max(1.0 - c, 1.0e-9))
@@ -236,17 +232,14 @@ pub fn sky_background(star: Sun, spec0: Texture<Rgba16Float>, s: Sampler, way: v
     base
 }
 
-/// Reads the open sky's cosine-weighted irradiance on a surface facing `n`.
-pub fn sky_irradiance(table: Texture<Rgba16Float>, s: Sampler, n: vec3) -> vec3 {
-    sample_octa(table, s, n, IRRADIANCE_SIDE)
+/// Reads the open sky's cosine-weighted irradiance (mip 1) on a surface facing `n`.
+pub fn sky_irradiance(maps: Texture<Rgba16Float>, s: Sampler, n: vec3) -> vec3 {
+    sample_octa(maps, s, n, IRRADIANCE_SIDE, 1.0)
 }
 
 /// Reads the prefiltered sky specular radiance along reflection vector `refl` at `roughness`.
 pub fn sky_specular(
-    spec0: Texture<Rgba16Float>,
-    spec1: Texture<Rgba16Float>,
-    spec2: Texture<Rgba16Float>,
-    diff: Texture<Rgba16Float>,
+    maps: Texture<Rgba16Float>,
     s: Sampler,
     refl: vec3,
     roughness: f32,
@@ -254,25 +247,25 @@ pub fn sky_specular(
     let r = clamp(roughness, 0.0, 1.0)
     let e = octa(sky_frame(refl)) * 0.5 + vec2(0.5)
     if r <= SPEC0_ROUGH {
-        return sample_octa_e(spec0, s, e, SPEC0_SIDE)
+        return sample_octa_e(maps, s, e, SPEC0_SIDE, 0.0)
     }
     if r <= SPEC1_ROUGH {
         let t = (r - SPEC0_ROUGH) / (SPEC1_ROUGH - SPEC0_ROUGH)
-        let a = sample_octa_e(spec0, s, e, SPEC0_SIDE)
-        let b = sample_octa_e(spec1, s, e, SPEC1_SIDE)
+        let a = sample_octa_e(maps, s, e, SPEC0_SIDE, 0.0)
+        let b = sample_octa_e(maps, s, e, SPEC1_SIDE, 2.0)
         return mix(a, b, vec3(t))
     }
     if r <= SPEC2_ROUGH {
         let t = (r - SPEC1_ROUGH) / (SPEC2_ROUGH - SPEC1_ROUGH)
-        let a = sample_octa_e(spec1, s, e, SPEC1_SIDE)
-        let b = sample_octa_e(spec2, s, e, SPEC2_SIDE)
+        let a = sample_octa_e(maps, s, e, SPEC1_SIDE, 2.0)
+        let b = sample_octa_e(maps, s, e, SPEC2_SIDE, 3.0)
         return mix(a, b, vec3(t))
     }
     if r >= 0.99 {
-        return sample_octa_e(diff, s, e, IRRADIANCE_SIDE) * ONE_OVER_PI
+        return sample_octa_e(maps, s, e, IRRADIANCE_SIDE, 1.0) * ONE_OVER_PI
     }
     let t = (r - SPEC2_ROUGH) / (1.0 - SPEC2_ROUGH)
-    let a = sample_octa_e(spec2, s, e, SPEC2_SIDE)
-    let b = sample_octa_e(diff, s, e, IRRADIANCE_SIDE) * ONE_OVER_PI
+    let a = sample_octa_e(maps, s, e, SPEC2_SIDE, 3.0)
+    let b = sample_octa_e(maps, s, e, IRRADIANCE_SIDE, 1.0) * ONE_OVER_PI
     mix(a, b, vec3(t))
 }

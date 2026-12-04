@@ -35,10 +35,13 @@
 //! restores the checker's resources to those from before the call (language.md §18.3).
 
 use crate::Manifest;
-use crate::manifest::{BindingKind, Blend, RenderTarget, SCREEN_TEXTURE, Stage};
+use crate::manifest::{
+    BindingKind, BindingStage, Blend, RenderTarget, SCREEN_TEXTURE, Stage, StageLimit,
+    UniformSpace,
+};
 use crate::stream::{
     Binding, Can, Command, MAX_LAYERS, MAX_TEXTURE_3D, NONE, Opcode, Pass, SCREEN, TexelAt,
-    TexelRect, TextureFormat, TextureKind, View, level_size, max_levels,
+    TexelRect, TextureFormat, TextureKind, View, color_attachment_bytes, level_size, max_levels,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -88,6 +91,145 @@ pub fn build_path_problem(path: &str) -> Option<&'static str> {
         return Some("climbs more than one directory: a build names its own or one beside it");
     }
     path_problem(rest)
+}
+
+/// Strict W3C WebGPU 1.0 core per-stage and attachment limits checked statically against a
+/// compiled manifest (`check_webgpu_core_manifest`).
+pub const WEBGPU_CORE_STORAGE_BUFFERS_PER_STAGE: usize = 8;
+pub const WEBGPU_CORE_SAMPLED_TEXTURES_PER_STAGE: usize = 16;
+pub const WEBGPU_CORE_SAMPLERS_PER_STAGE: usize = 16;
+pub const WEBGPU_CORE_STORAGE_TEXTURES_PER_STAGE: usize = 4;
+pub const WEBGPU_CORE_COLOR_ATTACHMENT_BYTES: u32 = 32;
+pub const WEBGPU_CORE_UNIFORM_BUFFER_BINDING_SIZE: u32 = 65_536;
+pub const WEBGPU_CORE_MAX_STORAGE_BUFFER_BINDING_SIZE: u32 = 128 * 1024 * 1024;
+pub const WEBGPU_CORE_MAX_WORKGROUP_INVOCATIONS: u32 = 256;
+pub const WEBGPU_CORE_MAX_WORKGROUP_SIZE: [u32; 3] = [256, 256, 64];
+
+/// One violation of strict W3C WebGPU 1.0 core limits found in a compiled [`Manifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebGpuCoreViolation {
+    pub pipeline: usize,
+    pub name: String,
+    pub stage: &'static str,
+    pub why: String,
+}
+
+impl fmt::Display for WebGpuCoreViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pipeline {} ({}) [{}]: {}", self.pipeline, self.name, self.stage, self.why)
+    }
+}
+
+/// Validates every pipeline in `manifest` against the strict W3C WebGPU 1.0 core floor:
+/// - `<= 8` storage buffers per shader stage (including storage-space uniforms and debug flag)
+/// - `<= 16` sampled textures per shader stage
+/// - `<= 16` samplers per shader stage
+/// - `<= 4` storage textures per shader stage
+/// - `<= 32 B/sample` color attachments per render target
+/// - `<= 64 KiB` uniform buffer binding size
+/// - `<= 256` compute workgroup invocations (`[256, 256, 64]`)
+pub fn check_webgpu_core_manifest(manifest: &Manifest) -> Vec<WebGpuCoreViolation> {
+    let mut out = Vec::new();
+    for (i, p) in manifest.pipelines.iter().enumerate() {
+        let render = matches!(p.stage, Stage::Render { .. });
+        let in_storage =
+            usize::from(p.uniform.as_ref().is_some_and(|u| u.space == UniformSpace::Storage));
+        if let Some(u) = &p.uniform
+            && u.space == UniformSpace::Uniform
+            && u.size > WEBGPU_CORE_UNIFORM_BUFFER_BINDING_SIZE
+        {
+            out.push(WebGpuCoreViolation {
+                pipeline: i,
+                name: p.name.clone(),
+                stage: if render { "render" } else { "compute" },
+                why: format!(
+                    "uniform block is {} bytes (WebGPU core limit is {})",
+                    u.size, WEBGPU_CORE_UNIFORM_BUFFER_BINDING_SIZE
+                ),
+            });
+        }
+        let stages: &[BindingStage] = if render {
+            &[BindingStage::Vertex, BindingStage::Fragment]
+        } else {
+            &[BindingStage::Both]
+        };
+        for &stage in stages {
+            let stage_name = match stage {
+                BindingStage::Vertex => "vertex",
+                BindingStage::Fragment => "fragment",
+                BindingStage::Both => "compute",
+            };
+            let checks = [
+                (StageLimit::StorageBuffers, WEBGPU_CORE_STORAGE_BUFFERS_PER_STAGE),
+                (StageLimit::SampledTextures, WEBGPU_CORE_SAMPLED_TEXTURES_PER_STAGE),
+                (StageLimit::Samplers, WEBGPU_CORE_SAMPLERS_PER_STAGE),
+                (StageLimit::StorageTextures, WEBGPU_CORE_STORAGE_TEXTURES_PER_STAGE),
+            ];
+            for (limit, max) in checks {
+                let mut n = p
+                    .bindings
+                    .iter()
+                    .filter(|b| b.kind.limit() == limit && b.stage.sees(stage))
+                    .count();
+                if limit == StageLimit::StorageBuffers {
+                    n += in_storage
+                        + usize::from(p.debug_flag.is_some() && stage != BindingStage::Vertex);
+                }
+                if n > max {
+                    out.push(WebGpuCoreViolation {
+                        pipeline: i,
+                        name: p.name.clone(),
+                        stage: stage_name,
+                        why: format!("{} {} (WebGPU core limit is {})", n, limit.name(), max),
+                    });
+                }
+            }
+        }
+        match &p.stage {
+            Stage::Compute { workgroup_size, .. } => {
+                let invocations = workgroup_size
+                    .iter()
+                    .try_fold(1u32, |a, &b| a.checked_mul(b))
+                    .unwrap_or(u32::MAX);
+                let ok_dims = workgroup_size
+                    .iter()
+                    .zip(WEBGPU_CORE_MAX_WORKGROUP_SIZE)
+                    .all(|(&s, m)| s >= 1 && s <= m);
+                if !ok_dims || invocations > WEBGPU_CORE_MAX_WORKGROUP_INVOCATIONS {
+                    out.push(WebGpuCoreViolation {
+                        pipeline: i,
+                        name: p.name.clone(),
+                        stage: "compute",
+                        why: format!(
+                            "workgroup size {:?} ({} invocations) exceeds WebGPU core {:?} / {}",
+                            workgroup_size,
+                            invocations,
+                            WEBGPU_CORE_MAX_WORKGROUP_SIZE,
+                            WEBGPU_CORE_MAX_WORKGROUP_INVOCATIONS
+                        ),
+                    });
+                }
+            }
+            Stage::Render { targets, .. } => {
+                for (ti, t) in targets.iter().enumerate() {
+                    let fmts: Vec<TextureFormat> = t.colors.iter().copied().flatten().collect();
+                    let bytes = color_attachment_bytes(&fmts);
+                    if bytes > WEBGPU_CORE_COLOR_ATTACHMENT_BYTES {
+                        out.push(WebGpuCoreViolation {
+                            pipeline: i,
+                            name: p.name.clone(),
+                            stage: "fragment",
+                            why: format!(
+                                "target {ti} uses {bytes} color attachment bytes/sample (WebGPU core limit is {})",
+                                WEBGPU_CORE_COLOR_ATTACHMENT_BYTES
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 struct Shape {
@@ -612,10 +754,28 @@ impl Checker {
             }
             Command::CopyBufferToTexture { buffer, offset, bytes_per_row, destination } => {
                 let t = self.texture(op, destination.texture)?;
-                if t.kind == TextureKind::D3 || t.format.is_depth() {
-                    return err("a buffer is copied into a 2D colour texture".into());
+                if t.format.is_depth() {
+                    return err("a buffer is copied into a colour texture".into());
                 }
-                self.rect(op, &t, destination, "copying to")?;
+                if t.kind == TextureKind::D3 {
+                    if destination.level >= t.levels || destination.layer >= t.layers {
+                        return err(format!(
+                            "3D texture {} has {} levels and depth {}: there's no level {} slice {}",
+                            destination.texture, t.levels, t.layers, destination.level, destination.layer
+                        ));
+                    }
+                    let (w, h) = t.size(destination.level);
+                    if u64::from(destination.x) + u64::from(destination.width) > u64::from(w)
+                        || u64::from(destination.y) + u64::from(destination.height) > u64::from(h)
+                    {
+                        return err(format!(
+                            "copying to {}x{} texels at ({}, {}) overruns level {} of 3D texture {} ({w}x{h})",
+                            destination.width, destination.height, destination.x, destination.y, destination.level, destination.texture
+                        ));
+                    }
+                } else {
+                    self.rect(op, &t, destination, "copying to")?;
+                }
                 self.buffer_rows(op, t.format, destination, *buffer, *offset, *bytes_per_row)?;
             }
             // A dispatch and a pass start from the empty scope `check` swapped in.
@@ -1783,5 +1943,35 @@ mod tests {
                 assert!(crate::feature_bit(feature.name()).is_some(), "{}", feature.name());
             }
         }
+    }
+
+    #[test]
+    fn webgpu_core_manifest_checker_catches_limit_violations() {
+        let mut m = crate::vectors::check_manifest();
+        assert!(check_webgpu_core_manifest(&m).is_empty());
+        // Add 9 read storage buffers to a compute pipeline (pipeline 4).
+        m.pipelines[4].bindings = (0..9)
+            .map(|binding| crate::manifest::ResourceBinding {
+                binding,
+                kind: BindingKind::Read,
+                stage: BindingStage::Both,
+                format: None,
+            })
+            .collect();
+        let v = check_webgpu_core_manifest(&m);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].why.contains("9 storage buffers"));
+        // Add 5 storage textures as well.
+        for b in 9..14 {
+            m.pipelines[4].bindings.push(crate::manifest::ResourceBinding {
+                binding: b,
+                kind: BindingKind::StorageTexture,
+                stage: BindingStage::Both,
+                format: Some(TextureFormat::Rgba16Float),
+            });
+        }
+        let v2 = check_webgpu_core_manifest(&m);
+        assert_eq!(v2.len(), 2);
+        assert!(v2.iter().any(|x| x.why.contains("5 storage textures")));
     }
 }

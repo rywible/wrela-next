@@ -1123,7 +1123,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 self.vertex_out = Some(out_name.clone());
                 result = out_name;
             }
-            ir::Stage::Fragment { varyings, outputs, depth, promise } => {
+            ir::Stage::Fragment { varyings, outputs, depth } => {
                 if let Some((vt, map)) = varyings {
                     let in_name = format!("{name}Input");
                     self.varying_struct(&in_name, map, *vt, false)?;
@@ -1140,13 +1140,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     let _ = writeln!(def, "{ty} color{location} [[color({location})]];");
                 }
                 if depth.is_some() {
-                    // Conservative depth: never nearer than the triangle's (`ir::DepthPromise`).
-                    let q = match promise {
-                        Some(ir::DepthPromise::Greater) => "depth(greater)",
-                        Some(ir::DepthPromise::Less) => "depth(less)",
-                        None => "depth(any)",
-                    };
-                    let _ = writeln!(def, "float depth [[{q}]];");
+                    let _ = writeln!(def, "float depth [[depth(any)]];");
                 }
                 def.push_str("};\n");
                 self.w.type_defs.push_str(&def);

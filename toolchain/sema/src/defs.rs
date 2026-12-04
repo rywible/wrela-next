@@ -327,6 +327,12 @@ impl Lang {
                 )
             }
 
+            /// Whether it's a `Copy + GpuData` resource handle held inside a struct (bound beside
+            /// the struct's uniforms in GPU entry points).
+            pub fn is_handle(self) -> bool {
+                matches!(self, Lang::Texture3dHandle | Lang::SamplerHandle | Lang::BufferHandle)
+            }
+
             /// Whether it's a GPU resource other than a buffer: bound by its handle.
             pub fn is_texture_or_sampler(self) -> bool {
                 matches!(
@@ -375,6 +381,7 @@ impl Lang {
                 match self {
                     Lang::Pass
                     | Lang::LayerPass
+                    | Lang::ArrayPass4
                     | Lang::Pass2
                     | Lang::Pass3
                     | Lang::Pass4
@@ -460,7 +467,6 @@ lang_items! {
     Step = "std::job::Step",
     Over = "std::gpu::Over",
     WithDepth = "std::gpu::WithDepth",
-    WithDepthBehind = "std::gpu::WithDepthBehind",
     Cull = "std::gpu::Cull",
     DepthBias = "std::gpu::DepthBias",
     Depth = "std::gpu::Depth",
@@ -482,6 +488,7 @@ lang_items! {
     ScreenPass = "std::gpu::ScreenPass",
     ScreenDepthPass = "std::gpu::ScreenDepthPass",
     LayerPass = "std::gpu::LayerPass",
+    ArrayPass4 = "std::gpu::ArrayPass4",
     LayerDepthPass = "std::gpu::LayerDepthPass",
     DepthLayerPass = "std::gpu::DepthLayerPass",
     Pass2 = "std::gpu::Pass2",
@@ -595,8 +602,11 @@ lang_items! {
     Texture3dLoad = "std::gpu::texture3d_load",
     Texture3dHandle = "std::gpu::Texture3dHandle",
     SamplerHandle = "std::gpu::SamplerHandle",
+    BufferHandle = "std::gpu::BufferHandle",
     Texture3dHandleLoad = "std::gpu::texture3d_handle_load",
     Texture3dHandleSampleLevel = "std::gpu::texture3d_handle_sample_level",
+    BufferHandleLoad = "std::gpu::buffer_handle_load",
+    BufferHandleLen = "std::gpu::buffer_handle_len",
     TextureWidth = "std::gpu::texture_width",
     TextureHeight = "std::gpu::texture_height",
     TextureDepth = "std::gpu::texture_depth",

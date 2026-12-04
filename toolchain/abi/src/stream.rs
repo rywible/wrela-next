@@ -421,6 +421,7 @@ pub enum FormatFeature {
     TextureCompressionBc,
     TextureCompressionEtc2,
     TextureCompressionAstc,
+    TextureFormatsTier1,
 }
 
 impl FormatFeature {
@@ -433,6 +434,7 @@ impl FormatFeature {
             FormatFeature::TextureCompressionBc => "texture-compression-bc",
             FormatFeature::TextureCompressionEtc2 => "texture-compression-etc2",
             FormatFeature::TextureCompressionAstc => "texture-compression-astc",
+            FormatFeature::TextureFormatsTier1 => "texture-formats-tier1",
         }
     }
 }
@@ -581,7 +583,9 @@ impl TextureFormat {
                 i.depth = true;
                 i
             }
-            TextureFormat::R16Float => row("r16float", 2, 1, 1, Yes, Yes, Yes, Yes, (2, 2)),
+            TextureFormat::R16Float => {
+                row("r16float", 2, 1, 1, Yes, With(F::TextureFormatsTier1), Yes, Yes, (2, 2))
+            }
             TextureFormat::Rg16Float => row("rg16float", 4, 1, 2, Yes, No, Yes, Yes, (4, 2)),
             TextureFormat::R32Float => row(
                 "r32float",

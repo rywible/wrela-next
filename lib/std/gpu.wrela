@@ -84,7 +84,38 @@ impl<T: GpuData> GpuBuffer<T> {
         }
         GpuSpanMut { buffer: mut self, start, count }
     }
+
+    /// Its handle, as data a field may hold: a `BufferHandle<T>`, which names this buffer while it
+    /// lives.
+    pub fn to_handle(self) -> BufferHandle<T> {
+        BufferHandle { handle: self.handle, count: self.count }
+    }
 }
+
+/// A read-only storage buffer's handle as data: `Copy` and `GpuData`, so a value (such as a field
+/// holding GPU tables) can carry storage buffers beside its uniforms into GPU entry points.
+pub struct BufferHandle<T: GpuData>: Copy + GpuData {
+    handle: u32,
+    count: u32,
+}
+
+impl<T: GpuData> BufferHandle<T> {
+    /// How many elements it holds. In GPU code too.
+    pub fn len(self) -> u32 {
+        buffer_handle_len(self)
+    }
+
+    /// Element `i`, read-only: any GPU code.
+    pub fn load(self, i: u32) -> T {
+        buffer_handle_load(self, i)
+    }
+}
+
+@intrinsic
+fn buffer_handle_load<T: GpuData>(b: BufferHandle<T>, i: u32) -> T {}
+
+@intrinsic
+fn buffer_handle_len<T: GpuData>(b: BufferHandle<T>) -> u32 {}
 
 /// A run of a GPU buffer's elements, read-only: a projection of the buffer, as `[T]` is of an
 /// array (§18.3). Two spans of one buffer bound together count as overlapping, even if their
@@ -261,24 +292,6 @@ pub struct Over: Copy {
 /// show something at other depths (an impostor's leaves). The GPU's early depth test is off for
 /// a shader that returns one.
 pub struct WithDepth<C>: Copy {
-    pub color: C,
-    pub depth: f32,
-}
-
-/// A fragment shader's colour and its own depth, as a `WithDepth`'s, with a promise: the depth
-/// is never nearer than its triangle's (the depth the GPU gave the fragment), only behind it or
-/// on it. Nearer is as the draw's depth test reads it: smaller under a test that keeps the
-/// smaller (`Compare::Less` or `LessEqual`, the default: depth 0 near), larger under one that
-/// keeps the larger (`Greater` or `GreaterEqual`: reversed depth, 1 near). With the promise the
-/// GPU tests the triangle's depth before the shader runs and skips a fragment that is already
-/// hidden (Metal's conservative depth), as it does for a shader that gives no depth; a
-/// `WithDepth` turns that test off. For a surface drawn on the nearest face of a box or a card
-/// around it and pushed back to where it is (a quadric met by its pixel's ray).
-///
-/// A depth nearer than the triangle's breaks the promise: what the GPU does with it is
-/// undefined (it may keep or drop the fragment). Under any other test (`Equal`, `Always`, ...)
-/// nearer means nothing, and it draws as a `WithDepth`.
-pub struct WithDepthBehind<C>: Copy {
     pub color: C,
     pub depth: f32,
 }
@@ -1296,6 +1309,22 @@ pub fn texture3d<F: Storage>(width: u32, height: u32, depth: u32) -> Texture3d<F
     }
 }
 
+/// A new sampled-only 3D texture of format `F`, `width` × `height` × `depth` texels (each 1 to
+/// 2048), zeroed. Written via `copy_buffer_to_texture3d_slice` when storage writes are not
+/// supported for `F` (e.g. `R16Float` on core WebGPU without `texture-formats-tier1`).
+pub fn texture3d_sampled<F: Storage>(width: u32, height: u32, depth: u32) -> Texture3d<F> {
+    let max = MAX_TEXTURE_3D
+    if width == 0 || height == 0 || depth == 0 || width > max || height > max || depth > max {
+        panic(f"texture3d_sampled: a side is 1 to {max} texels")
+    }
+    Texture3d {
+        handle: create_texture_of(width, height, F::code(), KIND_3D, depth, 1, F::bytes(), F::block()),
+        width,
+        height,
+        depth,
+    }
+}
+
 /// A new array of `layers` colour textures (1 to 256) of format `F`, zeroed, each with `levels`
 /// mip levels.
 pub fn texture_array<F: Format>(
@@ -2065,6 +2094,39 @@ pub fn copy_buffer_to_texture<F: Format, T: TexelTarget<F>>(from: GpuSpan<u32>, 
     )
 }
 
+/// Copies a 2D slice (`width` × `height` texels, rows padded to 256 bytes) from `from` into
+/// `(x, y, z)` of a 3D texture `to`, in recorded order.
+pub fn copy_buffer_to_texture3d_slice<F: Storage>(
+    from: GpuSpan<u32>,
+    to: mut Texture3d<F>,
+    x: u32,
+    y: u32,
+    z: u32,
+    width: u32,
+    height: u32,
+) {
+    let row = ((width * F::bytes() + 255) / 256) * 256
+    if u64(from.count) * 4 < u64(row) * u64(height) {
+        panic("copy_buffer_to_texture3d_slice: the span is smaller than the slice's padded rows")
+    }
+    let offset = u64(from.start) * 4
+    if offset > 4294967295 {
+        panic("copy_buffer_to_texture3d_slice: the span starts 4 GiB or more into its buffer")
+    }
+    copy_buffer_to_texture_command(
+        buffer: from.buffer.handle,
+        offset: u32(offset),
+        bytes_per_row: row,
+        texture: to.handle,
+        level: 0,
+        layer: z,
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+    )
+}
+
 /// Where a copy reads texels (`copy_texture`, `copy_texture_to_buffer`, `read_texture`): a level
 /// of a texture (`tex.level(i)`), or level 0 of an array's layer or a cube's face
 /// (`arr.layer(i)`).
@@ -2307,6 +2369,21 @@ impl<F: Target> LayerPass<F> {
 }
 
 impl<F: Target> RenderPass for LayerPass<F> {}
+
+/// An open pass that draws into four distinct layers of one texture array at once
+/// (`begin_array_pass4`).
+pub borrow struct ArrayPass4<F: Target> {
+    pub target: mut TextureArray<F>,
+}
+
+impl<F: Target> ArrayPass4<F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<F: Target> RenderPass for ArrayPass4<F> {}
 
 /// An open pass into one layer of an array (or a cube's face), with a depth target.
 pub borrow struct LayerDepthPass<F: Target> {
@@ -2882,6 +2959,64 @@ pub fn begin_pass3_with_depth<A: Target, B: Target, C: Target>(
     let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
     begin3(a, b, c, clear, keep, depth.handle, clear_depth, keep_depth, flags)
     DepthPass3 { first: mut first, second: mut second, third: mut third, depth: mut depth }
+}
+
+/// Starts a pass that draws into four distinct layers of `target` at once.
+pub fn begin_array_pass4<F: Target>(
+    target: mut TextureArray<F>,
+    layer0: u32,
+    layer1: u32,
+    layer2: u32,
+    layer3: u32,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> ArrayPass4<F> {
+    if layer0 >= target.layers || layer1 >= target.layers || layer2 >= target.layers || layer3 >= target.layers {
+        panic("begin_array_pass4: the array has no such layer")
+    }
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass4_command(
+        count: 4,
+        join: 0,
+        t0: target.handle,
+        level0: 0,
+        layer0: layer0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: target.handle,
+        level1: 0,
+        layer1: layer1,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: target.handle,
+        level2: 0,
+        layer2: layer2,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        t3: target.handle,
+        level3: 0,
+        layer3: layer3,
+        keep3: k,
+        r3: x,
+        g3: y,
+        b3: z,
+        a3: w,
+        depth: NO_TARGET,
+        depth_layer: 0,
+        keep_depth: 0,
+        clear_depth: 1.0,
+    )
+    ArrayPass4 { target: mut target }
 }
 
 /// Starts a pass that draws into four textures at once.
@@ -3724,6 +3859,11 @@ impl<F: Storage> TexelsArray<F> {
     /// Writes `value` to the invocation's own texel, (`id.x`, `id.y`) of layer `id.z`.
     pub fn store(mut self, id: GlobalId, value: F::Texel) {
         texels_array_store(mut self, id.x, id.y, id.z, value)
+    }
+
+    /// Writes `value` to texel (`x`, `y`) of layer `layer`.
+    pub fn store_at(mut self, x: u32, y: u32, layer: u32, value: F::Texel) {
+        texels_array_store(mut self, x, y, layer, value)
     }
 }
 
@@ -4672,6 +4812,8 @@ pub struct Features: Copy {
     pub multi_draw_indirect: bool,
     /// Always true: every host requires it.
     pub indirect_first_instance: bool,
+    /// `r16float` storage texture writes (`texture-formats-tier1`): false on strict WebGPU core.
+    pub r16float_storage: bool,
     /// 64-bit atomic minimum and maximum: false on every host, since neither WebGPU's core nor
     /// a shipped browser has them yet (docs/toolchain-gaps.md in rywible/wrela).
     pub atomic64_min_max: bool,
@@ -4696,6 +4838,7 @@ pub fn features() -> Features {
         timestamps: has(9),
         multi_draw_indirect: has(10),
         indirect_first_instance: has(11),
+        r16float_storage: has(12),
         atomic64_min_max: false,
     }
 }

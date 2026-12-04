@@ -288,64 +288,52 @@ fn workgroup_memory_is_declared_in_the_kernel_and_zeroed() {
     assert!(workgroup);
 }
 
-/// A fragment shader's promised depth: Metal's `depth(greater)` or `depth(less)`, SPIR-V's
-/// `DepthGreater` or `DepthLess`; with no promise, `depth(any)` and neither mode.
+/// A fragment shader writing its own depth uses `depth(any)` on Metal and `DepthReplacing`
+/// (with no non-WebGPU conservative depth modes) on SPIR-V.
 #[test]
-fn a_promised_depth_is_each_targets_own() {
-    for promise in [None, Some(ir::DepthPromise::Greater), Some(ir::DepthPromise::Less)] {
-        let mut b = Builder::new();
-        b.vertex("v", &[BuiltinInput::VertexIndex], |f| {
-            let zero = f.f32(0.0);
-            let one = f.f32(1.0);
-            let v4 = f.types().vector(4);
-            let p = f.construct(v4, &[zero, zero, zero, one]);
-            f.ret_clip(p);
-        });
-        let v4 = b.vector(Scalar::F32, 4);
-        let f32t = b.scalar(Scalar::F32);
-        let out = b.structure("Out", &[("colour", v4), ("depth", f32t)]);
-        let func = b.function("f", &[], Some(out), |f| {
-            let half = f.f32(0.5);
-            let one = f.f32(1.0);
-            let c = f.construct(v4, &[half, half, half, one]);
-            let o = f.construct(out, &[c, half]);
-            f.ret(Some(o));
-        });
-        b.m.entry_points.push(ir::EntryPoint {
-            name: "f".into(),
-            stage: ir::Stage::Fragment {
-                varyings: None,
-                outputs: vec![ir::FragmentColour {
-                    path: vec![0],
-                    scalar: Scalar::F32,
-                    components: 4,
-                }],
-                depth: Some(vec![1]),
-                promise,
-            },
-            function: func,
-            inputs: Vec::new(),
-        });
-        let (msl, spv, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
-        let modes: Vec<u32> = instructions(&spv)
-            .iter()
-            .filter(|(op, _)| *op == spirv::Op::ExecutionMode as u32)
-            .map(|(_, ops)| ops[1])
-            .collect();
-        let (quals, mode) = match promise {
-            None => ("[[depth(any)]]", None),
-            Some(ir::DepthPromise::Greater) => {
-                ("[[depth(greater)]]", Some(spirv::ExecutionMode::DepthGreater))
-            }
-            Some(ir::DepthPromise::Less) => {
-                ("[[depth(less)]]", Some(spirv::ExecutionMode::DepthLess))
-            }
-        };
-        assert!(msl.contains(quals), "{msl}");
-        assert!(modes.contains(&(spirv::ExecutionMode::DepthReplacing as u32)));
-        for m in [spirv::ExecutionMode::DepthGreater, spirv::ExecutionMode::DepthLess] {
-            assert_eq!(modes.contains(&(m as u32)), Some(m) == mode, "{promise:?}");
-        }
+fn fragment_depth_writes_standard_depth_without_conservative_modes() {
+    let mut b = Builder::new();
+    b.vertex("v", &[BuiltinInput::VertexIndex], |f| {
+        let zero = f.f32(0.0);
+        let one = f.f32(1.0);
+        let v4 = f.types().vector(4);
+        let p = f.construct(v4, &[zero, zero, zero, one]);
+        f.ret_clip(p);
+    });
+    let v4 = b.vector(Scalar::F32, 4);
+    let f32t = b.scalar(Scalar::F32);
+    let out = b.structure("Out", &[("colour", v4), ("depth", f32t)]);
+    let func = b.function("f", &[], Some(out), |f| {
+        let half = f.f32(0.5);
+        let one = f.f32(1.0);
+        let c = f.construct(v4, &[half, half, half, one]);
+        let o = f.construct(out, &[c, half]);
+        f.ret(Some(o));
+    });
+    b.m.entry_points.push(ir::EntryPoint {
+        name: "f".into(),
+        stage: ir::Stage::Fragment {
+            varyings: None,
+            outputs: vec![ir::FragmentColour {
+                path: vec![0],
+                scalar: Scalar::F32,
+                components: 4,
+            }],
+            depth: Some(vec![1]),
+        },
+        function: func,
+        inputs: Vec::new(),
+    });
+    let (msl, spv, ..) = written(&b.m, &render_pipeline(Vec::new()), Checks::CHECKED);
+    let modes: Vec<u32> = instructions(&spv)
+        .iter()
+        .filter(|(op, _)| *op == spirv::Op::ExecutionMode as u32)
+        .map(|(_, ops)| ops[1])
+        .collect();
+    assert!(msl.contains("[[depth(any)]]"), "{msl}");
+    assert!(modes.contains(&(spirv::ExecutionMode::DepthReplacing as u32)));
+    for m in [spirv::ExecutionMode::DepthGreater, spirv::ExecutionMode::DepthLess] {
+        assert!(!modes.contains(&(m as u32)));
     }
 }
 
@@ -727,7 +715,6 @@ fn a_fragment_rebuilds_nested_varyings() {
                 components: 4,
             }],
             depth: None,
-            promise: None,
         },
         function,
         inputs: Vec::new(),

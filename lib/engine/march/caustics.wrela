@@ -18,7 +18,7 @@
 // Wet-surface porous darkening: J. Lekner & M. C. Dorf, "Why some things are darker when wet",
 // Applied Optics 27(7), 1988.)
 
-use march::common::ign
+use march::common::{GBUF_C, ign}
 use march::lights::{LIGHTS_MOST, Light}
 use matter::sky::Sun
 use matter::substance::{Substance, ior_to_f0}
@@ -27,7 +27,7 @@ use picture::eye::View
 use std::field::Field
 use std::gpu::{
     Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rgba16Float, Rgba32Float, SharedAtomics,
-    Slots, Texels, Texture, WorkgroupId, buffer, dispatch, kernel_work, label, limits,
+    Slots, Texels, Texture, TextureArray, WorkgroupId, buffer, dispatch, kernel_work, label, limits,
     writable_texture,
 }
 use std::math::PI
@@ -142,14 +142,12 @@ fn caustic_setup(
     }
 }
 
-/// Clears the half-res fixed-point RGB caustic accumulator and per-8x8-tile occupancy flags.
+/// Clears the half-res fixed-point RGB caustic accumulator and per-8x8-tile occupancy flags
+/// (packed consecutively into one `accum` storage buffer starting at `tile_off = hw * hh * 3`).
 @compute(64)
-fn caustic_clear(total: u32, tile_total: u32, accum: mut Atomics<u32>, tile_flags: mut Atomics<u32>, id: GlobalId) {
+fn caustic_clear(total: u32, accum: mut Atomics<u32>, id: GlobalId) {
     if id.x < total {
         accum.store(i: id.x, value: 0)
-    }
-    if id.x < tile_total {
-        tile_flags.store(i: id.x, value: 0)
     }
 }
 
@@ -167,11 +165,11 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     hw: u32,
     hh: u32,
     tw: u32,
+    tile_off: u32,
     first_y: u32,
     rows: u32,
     frame: u32,
     accum: mut Atomics<u32>,
-    tile_flags: mut Atomics<u32>,
     id: GlobalId,
 ) {
     let gx = id.x
@@ -358,7 +356,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
                                 let q = u32(q_f * (wx * wy) + 0.5)
                                 if q > 0 {
                                     let _ = accum.add((hy * hw + hx) * 3 + ch, q)
-                                    tile_flags.store(i: (hy >> 3) * tw + (hx >> 3), value: 1)
+                                    accum.store(i: tile_off + (hy >> 3) * tw + (hx >> 3), value: 1)
                                 }
                             }
                         }
@@ -380,9 +378,9 @@ fn is_water_stuff(sc: vec4) -> bool {
 fn caustic_resolve(
     v: View,
     place: Texture<Rgba32Float>,
-    stuff_c: Texture<Rgba16Float>,
+    gbuf: TextureArray<Rgba16Float>,
     accum: [u32],
-    tile_flags: [u32],
+    tile_off: u32,
     hw: u32,
     hh: u32,
     tw: u32,
@@ -399,7 +397,7 @@ fn caustic_resolve(
             let cy = clamp(i32(wid.y) + ty, 0, i32(th) - 1)
             for tx in -1..2 {
                 let cx = clamp(i32(wid.x) + tx, 0, i32(tw) - 1)
-                if tile_flags[u32(cy) * tw + u32(cx)] != 0 {
+                if accum[tile_off + u32(cy) * tw + u32(cx)] != 0 {
                     has_c = 1
                 }
             }
@@ -416,7 +414,7 @@ fn caustic_resolve(
     if in_bounds {
         let px = min(id.x * 2, fw - 1)
         let py = min(id.y * 2, fh - 1)
-        sc_c = stuff_c.load(px, py)
+        sc_c = gbuf.load(px, py, GBUF_C)
         local_water = is_water_stuff(sc_c)
         // Check 1-texel apron on tile borders so shore dampness never clips across 8x8 tile edges.
         if !local_water && (lid.x == 0 || lid.x == 7 || lid.y == 0 || lid.y == 7) {
@@ -424,7 +422,7 @@ fn caustic_resolve(
             let oy = if lid.y == 0 { -1 } else if lid.y == 7 { 1 } else { 0 }
             let ax = u32(clamp(i32(id.x) + ox, 0, i32(hw) - 1))
             let ay = u32(clamp(i32(id.y) + oy, 0, i32(hh) - 1))
-            if is_water_stuff(stuff_c.load(min(ax * 2, fw - 1), min(ay * 2, fh - 1))) {
+            if is_water_stuff(gbuf.load(min(ax * 2, fw - 1), min(ay * 2, fh - 1), GBUF_C)) {
                 local_water = true
             }
         }
@@ -476,7 +474,7 @@ fn caustic_resolve(
                     sum_w += wt
                 }
                 if has_w_tile && is_solid {
-                    let nsc = stuff_c.load(npx, npy)
+                    let nsc = gbuf.load(npx, npy, GBUF_C)
                     if is_water_stuff(nsc) {
                         let n_p = v.at + v.ray(vec2(f32(npx) + 0.5, f32(npy) + 0.5)) * nat.w
                         min_water_d = min(min_water_d, length(n_p - p_c))
@@ -499,7 +497,6 @@ fn caustic_resolve(
 /// Real-time refractive caustic splatting & capillary dampness state (lazily sized when active).
 pub struct Caustics {
     accum: GpuBuffer<u32>,
-    tile_flags: GpuBuffer<u32>,
     cf_buf: GpuBuffer<CausticFrame>,
     pub out: Texture<Rgba16Float>,
     hw: u32,
@@ -511,8 +508,7 @@ pub struct Caustics {
 
 pub fn caustics() -> Caustics {
     Caustics {
-        accum: buffer(3),
-        tile_flags: buffer(1),
+        accum: buffer(4),
         cf_buf: buffer(1),
         out: writable_texture(width: 1, height: 1),
         hw: 0,
@@ -530,8 +526,7 @@ impl Caustics {
         if self.hw != hw || self.hh != hh {
             let tw = max((hw + 7) / 8, 1)
             let th = max((hh + 7) / 8, 1)
-            self.accum = buffer(hw * hh * 3)
-            self.tile_flags = buffer(tw * th)
+            self.accum = buffer(hw * hh * 3 + tw * th)
             self.out = writable_texture(width: hw, height: hh)
             self.hw = hw
             self.hh = hh
@@ -547,7 +542,7 @@ impl Caustics {
         occ: O,
         v: View,
         place: Texture<Rgba32Float>,
-        stuff_c: Texture<Rgba16Float>,
+        gbuf: TextureArray<Rgba16Float>,
         star: Sun,
         lights: GpuSpan<Light>,
         lights_n: u32,
@@ -557,9 +552,9 @@ impl Caustics {
         self.ensure(place.width(), place.height())
         self.frame += 1
         label("march_caustics")
-        let total = self.hw * self.hh * 3
-        let tile_total = self.tw * self.th
-        dispatch(caustic_clear.bind(total: total, tile_total: tile_total, accum: mut self.accum, tile_flags: mut self.tile_flags), over: max(total, tile_total))
+        let tile_off = self.hw * self.hh * 3
+        let total = tile_off + self.tw * self.th
+        dispatch(caustic_clear.bind(total: total, accum: mut self.accum), over: total)
         if box_lo.x <= box_hi.x {
             dispatch(
                 caustic_setup.bind(star: star, lights: lights, lights_n: lights_n, box_lo: box_lo, box_hi: box_hi, out: mut self.cf_buf),
@@ -575,11 +570,11 @@ impl Caustics {
                     hw: self.hw,
                     hh: self.hh,
                     tw: self.tw,
+                    tile_off: tile_off,
                     first_y: 0,
                     rows: CAUSTIC_GRID,
                     frame: self.frame,
                     accum: mut self.accum,
-                    tile_flags: mut self.tile_flags,
                 ),
             )
             let per_inv = clamp(u32(f32(limits().step_work) * 1000.0 * CAUSTIC_SHARE / (f32(w) + 250.0)), CAUSTIC_GRID, CAUSTIC_GRID * CAUSTIC_GRID)
@@ -597,11 +592,11 @@ impl Caustics {
                         hw: self.hw,
                         hh: self.hh,
                         tw: self.tw,
+                        tile_off: tile_off,
                         first_y: y0,
                         rows: rn,
                         frame: self.frame,
                         accum: mut self.accum,
-                        tile_flags: mut self.tile_flags,
                     ),
                     over: (CAUSTIC_GRID, rn),
                 )
@@ -612,9 +607,9 @@ impl Caustics {
             caustic_resolve.bind(
                 v: v,
                 place: place,
-                stuff_c: stuff_c,
+                gbuf: gbuf,
                 accum: self.accum.items(),
-                tile_flags: self.tile_flags.items(),
+                tile_off: tile_off,
                 hw: self.hw,
                 hh: self.hh,
                 tw: self.tw,

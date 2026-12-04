@@ -196,7 +196,6 @@ impl Builder {
                     components: 4,
                 }],
                 depth: None,
-                promise: None,
             },
             function,
             inputs: inputs.to_vec(),

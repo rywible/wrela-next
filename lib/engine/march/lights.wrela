@@ -182,6 +182,16 @@ pub fn light_cells<M: Field<Substance>>(
     norm_c[id] = nc
 }
 
+/// Packed 4-moment bin (`flux`, `pos`, `sq`, `norm`) for 2-pass light reduction (`light_columns`
+/// -> `light_rows` -> `light_summed` / `light_patches_summed`), fitting inside WebGPU's 8 storage
+/// buffers/stage limit.
+pub struct LightMoments: Copy + GpuData {
+    pub flux: vec4,
+    pub pos: vec4,
+    pub sq: vec4,
+    pub norm: vec4,
+}
+
 /// Column × face bin (`id.x = col * 6 + face`) of grid `g`'s cells (`light_cells`) summed along
 /// `z`, into per-(column, face) flux, position moment, squared-position moment, and normal moment.
 @compute(64)
@@ -190,10 +200,7 @@ pub fn light_columns(
     lit: [vec4],
     pos_face: [vec4],
     norm_c: [vec4],
-    col_flux: mut Slots<vec4>,
-    col_pos: mut Slots<vec4>,
-    col_sq: mut Slots<vec4>,
-    col_norm: mut Slots<vec4>,
+    cols_out: mut Slots<LightMoments>,
     id: GlobalId,
 ) {
     let cols = g.n.x * g.n.y
@@ -222,10 +229,7 @@ pub fn light_columns(
             }
         }
     }
-    col_flux[id] = flux
-    col_pos[id] = pos
-    col_sq[id] = sq
-    col_norm[id] = norm
+    cols_out[id] = LightMoments { flux: flux, pos: pos, sq: sq, norm: norm }
 }
 
 /// Row × face bin (`id.x = row * 6 + face`, `row` in `0..g.n.y`) reduced across `x` from
@@ -234,14 +238,8 @@ pub fn light_columns(
 @compute(64)
 pub fn light_rows(
     g: LightGrid,
-    col_flux: [vec4],
-    col_pos: [vec4],
-    col_sq: [vec4],
-    col_norm: [vec4],
-    row_flux: mut Slots<vec4>,
-    row_pos: mut Slots<vec4>,
-    row_sq: mut Slots<vec4>,
-    row_norm: mut Slots<vec4>,
+    cols: [LightMoments],
+    rows_out: mut Slots<LightMoments>,
     id: GlobalId,
 ) {
     let total = g.n.y * PATCHES_PER_LIGHT
@@ -257,26 +255,21 @@ pub fn light_rows(
     for ix in 0..LIGHT_CELLS {
         if ix < g.n.x {
             let ci = (iy * g.n.x + ix) * PATCHES_PER_LIGHT + f
-            flux += col_flux[ci]
-            pos += col_pos[ci]
-            sq += col_sq[ci]
-            norm += col_norm[ci]
+            let m = cols[ci]
+            flux += m.flux
+            pos += m.pos
+            sq += m.sq
+            norm += m.norm
         }
     }
-    row_flux[id] = flux
-    row_pos[id] = pos
-    row_sq[id] = sq
-    row_norm[id] = norm
+    rows_out[id] = LightMoments { flux: flux, pos: pos, sq: sq, norm: norm }
 }
 
 /// Builds oriented `LightPatch` `id.x` (0..5) from the row×face sums (`light_rows`).
 @compute(6)
 pub fn light_patches_summed(
     g: LightGrid,
-    row_flux: [vec4],
-    row_pos: [vec4],
-    row_sq: [vec4],
-    row_norm: [vec4],
+    rows: [LightMoments],
     one_patches: mut Slots<LightPatch>,
     id: GlobalId,
 ) {
@@ -292,10 +285,11 @@ pub fn light_patches_summed(
     for r in 0..LIGHT_CELLS {
         if r < n_rows {
             let ri = r * PATCHES_PER_LIGHT + f
-            flux += row_flux[ri]
-            pos += row_pos[ri].xyz
-            sq += row_sq[ri]
-            norm += row_norm[ri].xyz
+            let m = rows[ri]
+            flux += m.flux
+            pos += m.pos.xyz
+            sq += m.sq
+            norm += m.norm.xyz
         }
     }
     if flux.w > 0.0 {
@@ -344,7 +338,7 @@ pub fn light_patches_summed(
                 var ffw: f32 = 0.0
                 for rr in 0..LIGHT_CELLS {
                     if rr < n_rows {
-                        ffw += row_flux[rr * PATCHES_PER_LIGHT + ff].w
+                        ffw += rows[rr * PATCHES_PER_LIGHT + ff].flux.w
                     }
                 }
                 if ffw > 0.0 {
@@ -368,7 +362,7 @@ pub fn light_patches_summed(
                 var ffw: f32 = 0.0
                 for rr in 0..LIGHT_CELLS {
                     if rr < n_rows {
-                        ffw += row_flux[rr * PATCHES_PER_LIGHT + ff].w
+                        ffw += rows[rr * PATCHES_PER_LIGHT + ff].flux.w
                     }
                 }
                 if ffw > 0.0 {
@@ -385,10 +379,7 @@ pub fn light_patches_summed(
 @compute(1)
 pub fn light_summed(
     g: LightGrid,
-    row_flux: [vec4],
-    row_pos: [vec4],
-    row_sq: [vec4],
-    row_norm: [vec4],
+    rows: [LightMoments],
     tag: f32,
     one: mut Slots<Light>,
     id: GlobalId,
@@ -405,11 +396,12 @@ pub fn light_summed(
         for r in 0..LIGHT_CELLS {
             if r < n_rows {
                 let ri = r * PATCHES_PER_LIGHT + f
-                all_flux += row_flux[ri]
-                all_pos += row_pos[ri].xyz
-                all_sq += row_sq[ri].w
-                all_norm += row_norm[ri].xyz
-                fw += row_flux[ri].w
+                let m = rows[ri]
+                all_flux += m.flux
+                all_pos += m.pos.xyz
+                all_sq += m.sq.w
+                all_norm += m.norm.xyz
+                fw += m.flux.w
             }
         }
         f_min = min(f_min, fw)
@@ -1267,14 +1259,8 @@ pub struct Lights {
     lit: GpuBuffer<vec4>,
     pos_face: GpuBuffer<vec4>,
     norm_c: GpuBuffer<vec4>,
-    col_flux: GpuBuffer<vec4>,
-    col_pos: GpuBuffer<vec4>,
-    col_sq: GpuBuffer<vec4>,
-    col_norm: GpuBuffer<vec4>,
-    row_flux: GpuBuffer<vec4>,
-    row_pos: GpuBuffer<vec4>,
-    row_sq: GpuBuffer<vec4>,
-    row_norm: GpuBuffer<vec4>,
+    col_moments: GpuBuffer<LightMoments>,
+    row_moments: GpuBuffer<LightMoments>,
     one: GpuBuffer<Light>,
     one_patches: GpuBuffer<LightPatch>,
     keys: Vec<u32>,
@@ -1313,14 +1299,8 @@ pub fn lights() -> Lights {
         lit: buffer(cells),
         pos_face: buffer(cells),
         norm_c: buffer(cells),
-        col_flux: buffer(col_bins),
-        col_pos: buffer(col_bins),
-        col_sq: buffer(col_bins),
-        col_norm: buffer(col_bins),
-        row_flux: buffer(row_bins),
-        row_pos: buffer(row_bins),
-        row_sq: buffer(row_bins),
-        row_norm: buffer(row_bins),
+        col_moments: buffer(col_bins),
+        row_moments: buffer(row_bins),
         one: buffer(1),
         one_patches: buffer(PATCHES_PER_LIGHT),
         keys: keys.clone(),
@@ -1428,10 +1408,10 @@ impl Lights {
         let g = light_grid_of(b, cells)
         let cols = g.n.x * g.n.y
         dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
-        dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), col_flux: mut self.col_flux, col_pos: mut self.col_pos, col_sq: mut self.col_sq, col_norm: mut self.col_norm), over: cols * PATCHES_PER_LIGHT)
-        dispatch(light_rows.bind(g: g, col_flux: self.col_flux.items(), col_pos: self.col_pos.items(), col_sq: self.col_sq.items(), col_norm: self.col_norm.items(), row_flux: mut self.row_flux, row_pos: mut self.row_pos, row_sq: mut self.row_sq, row_norm: mut self.row_norm), over: g.n.y * PATCHES_PER_LIGHT)
-        dispatch(light_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), tag: tag, one: mut self.one), over: 1)
-        dispatch(light_patches_summed.bind(g: g, row_flux: self.row_flux.items(), row_pos: self.row_pos.items(), row_sq: self.row_sq.items(), row_norm: self.row_norm.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
+        dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), cols_out: mut self.col_moments), over: cols * PATCHES_PER_LIGHT)
+        dispatch(light_rows.bind(g: g, cols: self.col_moments.items(), rows_out: mut self.row_moments), over: g.n.y * PATCHES_PER_LIGHT)
+        dispatch(light_summed.bind(g: g, rows: self.row_moments.items(), tag: tag, one: mut self.one), over: 1)
+        dispatch(light_patches_summed.bind(g: g, rows: self.row_moments.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
     }
 
     /// Field `field`'s light and six oriented patches summed (in its own frame: a kind's) into

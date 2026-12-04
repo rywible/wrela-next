@@ -505,6 +505,9 @@ impl Device {
             ) {
                 features.push("rg11b10ufloat-renderable");
             }
+            if format_has(vk::Format::R16_SFLOAT, vk::FormatFeatureFlags::STORAGE_IMAGE) {
+                features.push("texture-formats-tier1");
+            }
             features.push("indirect-first-instance");
             if base.multi_draw_indirect == vk::TRUE {
                 features.push("chromium-experimental-multi-draw-indirect");

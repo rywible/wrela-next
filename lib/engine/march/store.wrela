@@ -50,25 +50,29 @@
 
 
 use march::baked::{
-    BRICK, Baked, INDEX_W, JOINED_MOST, JOIN_REACH, JOIN_RISE, KIND_NEEDS_QB, KIND_NEEDS_QC,
-    KIND_PATTERNED, KIND_UNIFORM, LEVELS, NEAR_ACROSS, NEAR_WORDS, NO_CELL, NearGrid, PLACE_ROWS,
-    PLACE_TEXELS, PLACE_WORDS, STUFF_TEX, SURVEY_WORDS, TEX, WAYS, box_turned, brick_at,
-    cell_node, cell_what, key_word,
+    BRICK, Baked, DrawLayout, INDEX_W, IndexLayout, JOINED_MOST, JOIN_REACH, JOIN_RISE,
+    KIND_NEEDS_QB, KIND_NEEDS_QC, KIND_PATTERNED, KIND_UNIFORM, LEVELS, NEAR_ACROSS, NEAR_WORDS,
+    NO_CELL, NearGrid, PLACE_WORDS, QueueLayout, STUFF_TEX, SURVEY_WORDS, SunLayout, TEX, WAYS,
+    WorldLayout, box_turned, brick_at, cell_node, cell_what, key_word,
 }
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::lights::{Light, LightPatch, Lights, MOVED_MOST, PATCHES_PER_LIGHT, lights, no_light, no_patch}
 use march::store::boxes::{
-    BOX_BUCKETS, JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP, box_bucket_scan, box_draws, box_fs,
-    box_listed, box_scatter, box_sorted_vs, box_vs, instances_seen, joined_fs, joined_partnered,
-    joined_vs, kinds_paired, kinds_slotted, kinds_summed, partnered_runs, plane_fs, plane_listed,
-    plane_vs, planes_paired, resolve_cs, resolve_joined_cs, resolve_place_cs,
+    BOX_BUCKETS, HIZ_LEVELS, JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP, box_bucket_scan,
+    box_draws, box_fs, box_listed, box_scatter, box_vs, hiz_build_0, hiz_downsample,
+    instances_seen, joined_fs, joined_partnered, joined_vs, kinds_paired, kinds_slotted,
+    kinds_summed, partnered_runs, plane_fs, plane_listed, plane_vs, planes_paired, resolve_cs,
+    resolve_joined_cs, resolve_place_cs,
 }
 use march::store::cache::{
     ASKS, ASK_WORDS, COUNTS, C_ASKED, C_FULL, C_LATE, C_OVER, C_REFUSED, C_SEEN, C_TAKEN, FINE,
     FIRST_FRAME, FIRST_MOST, JOBS, JOB_WORDS, KINDS, KIND_WORDS, NO_KIND, PIN_BIT, PIN_WORDS,
-    RANKS, RUNS, RUN_SHARE, RUN_WORDS, kind_stuff_put, store_cut, store_drop, store_far_coarse,
-    store_far_fine, store_far_mid, store_forgot, store_live, store_outline, store_parts,
-    store_prep_coarse, store_prep_fine, store_prep_mid, store_put, store_queue, store_ranked,
-    store_runs, store_seen, store_sorted, store_stuff, store_take, store_thin, stuff_slots_init,
+    RANKS, RUNS, RUN_SHARE, RUN_WORDS, PACK_BRICK_U32, PACK_JOBS, PACK_PER_BRICK,
+    PACK_SLICE_U32, store_cut, store_drop, store_far_buf_coarse, store_far_buf_fine,
+    store_far_buf_mid, store_far_coarse, store_far_fine, store_far_mid, store_far_pack,
+    store_forgot, store_live, store_outline, store_parts, store_prep_coarse, store_prep_fine,
+    store_prep_mid, store_put, store_queue, store_ranked, store_runs, store_seen, store_sorted,
+    store_stuff, store_take, store_thin, stuff_slots_init,
 }
 use march::store::codec::{
     MASS_FILE_WORDS, MASS_VERSION, TREE_CHUNK, TREE_HEAD, TREE_VERSION, absent_words,
@@ -80,8 +84,8 @@ use march::store::finish::{
     finish_tiles,
 }
 use march::store::grids::{
-    SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, cells_put, footprint, listed_dims, near_emptied,
-    near_put, near_tex_put, nodes_put, places_put, put_run, sun_emptied, sun_put, trees_put,
+    SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, footprint, near_emptied, near_put, put_run,
+    sun_emptied, sun_put,
 }
 use march::store::shadows::{SUN_FRESH, sun_through}
 use march::survey::{
@@ -100,12 +104,12 @@ use std::collections::Vec
 use std::derive::Box3
 use std::field::{Bound, Field, Material, Physical, Placement, Surface}
 use std::gpu::{
-    Address, AppendBuffer, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter,
-    GpuBuffer, GpuSpan, Pass4, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float,
-    Rgba32Float, Sampler, StoreOp, Texture, Texture3d, append_buffer, begin_pass,
-    begin_pass2_with_depth, begin_pass4, buffer, copy, copy_texture, dispatch, draw,
-    kernel_work, label, limits, read, sampler, texture, texture3d, transient_depth_texture,
-    writable_texture, write,
+    Address, ArrayPass4, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter,
+    GpuBuffer, GpuSpan, R16Float, R32Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float,
+    Sampler, StoreOp, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass,
+    begin_pass2_with_depth, buffer, copy, copy_buffer_to_texture3d_slice, copy_texture, dispatch,
+    draw, features, kernel_work, label, limits, mip_levels, read, sampler, texture, texture3d,
+    texture3d_sampled, texture_array, transient_depth_texture, writable_texture, write,
 }
 use std::hash::{Hasher, StateHash, canonical_bits}
 use std::io::{Pending, load, print}
@@ -138,7 +142,125 @@ const MEASURING: u32 = 10
 const PLACING: u32 = 11
 const SIZING: u32 = 12
 
-/// The store: its atlases, its index (kept, and as the marcher reads it), and a frame's lists.
+/// Computes `IndexLayout` and total `u32` word count for `Store::store_index`.
+fn index_layout(buckets: u32, slots: u32, qa_slots: u32, qbc_slots: u32) -> (IndexLayout, u32) {
+    let kept: u32 = 0
+    let keys = kept + buckets * WAYS * 2
+    let used = keys + slots * 2
+    let parts = used + slots
+    let tight = parts + slots
+    let kind_of = tight + slots * 8
+    let qa_of = kind_of + slots
+    let qbc_of = qa_of + slots
+    let qa_owner = qbc_of + slots
+    let qb_owner = qa_owner + qa_slots
+    let qc_owner = qb_owner + qbc_slots
+    let total = qc_owner + qbc_slots
+    (
+        IndexLayout {
+            kept: kept, keys: keys, used: used, parts: parts, tight: tight, kind_of: kind_of,
+            qa_of: qa_of, qbc_of: qbc_of, qa_owner: qa_owner, qb_owner: qb_owner, qc_owner: qc_owner, pad: 0,
+        },
+        total,
+    )
+}
+
+/// Computes `QueueLayout` and total `u32` word count for `Store::store_queues`.
+fn queue_layout() -> (QueueLayout, u32) {
+    let asks: u32 = 0
+    let jobs = asks + ASKS * ASK_WORDS
+    let state = jobs + JOBS * JOB_WORDS
+    let ranks = state + 6
+    let counts = ranks + RANKS + 1
+    let job_count = counts + COUNTS
+    let lists = job_count + KINDS * BUCKETS
+    let job_live = lists + KINDS * BUCKETS * JOBS
+    let oct_f = job_live + JOBS * 4
+    let oct_mask = oct_f + JOBS * 8
+    let thin_mask = oct_mask + JOBS
+    let run_descs = thin_mask + JOBS
+    let total = run_descs + RUNS * RUN_WORDS
+    (
+        QueueLayout {
+            asks: asks, jobs: jobs, state: state, ranks: ranks, counts: counts, job_count: job_count,
+            lists: lists, job_live: job_live, oct_f: oct_f, oct_mask: oct_mask, thin_mask: thin_mask, run_descs: run_descs,
+        },
+        total,
+    )
+}
+
+/// Computes `WorldLayout` and total `u32` word count for `Store::store_world`.
+fn world_layout(cells_cap: u32, nodes_cap: u32, planes_cap: u32, inst_cap: u32, near_cap: u32) -> (WorldLayout, u32) {
+    let boxes: u32 = 0
+    let trees = boxes + KINDS * KIND_WORDS
+    let kind_flags = trees + KINDS * SURVEY_WORDS
+    let kind_uniform = kind_flags + KINDS
+    let plane_ranges = kind_uniform + KINDS * 12
+    let cells = plane_ranges + KINDS * 2
+    let nodes = cells + cells_cap
+    let plane_nodes = nodes + nodes_cap
+    let places = plane_nodes + planes_cap
+    let ways = places + inst_cap * PLACE_WORDS
+    let eyes = ways + inst_cap * 4
+    let joins = eyes + inst_cap * 8
+    let near = joins + inst_cap * JOIN_WORDS
+    let total = near + near_cap
+    (
+        WorldLayout {
+            boxes: boxes, trees: trees, kind_flags: kind_flags, kind_uniform: kind_uniform,
+            plane_ranges: plane_ranges, cells: cells, nodes: nodes, plane_nodes: plane_nodes,
+            places: places, ways: ways, eyes: eyes, joins: joins, near: near, pad0: 0, pad1: 0, pad2: 0,
+        },
+        total,
+    )
+}
+
+/// Computes `DrawLayout` and total `u32` word count for `Store::store_draw`.
+fn draw_layout(slots: u32, inst_cap: u32) -> (DrawLayout, u32) {
+    let kind_seen: u32 = 0
+    let of_kind = kind_seen + KINDS
+    let kind_counts = of_kind + KINDS * inst_cap
+    let kind_firsts = kind_counts + KINDS
+    let slotted = kind_firsts + KINDS + 1
+    let pair_ends = slotted + slots
+    let plane_ends = pair_ends + KINDS
+    let bucket_counts = plane_ends + KINDS
+    let bucket_offsets = bucket_counts + BOX_BUCKETS
+    let listed_count = bucket_offsets + BOX_BUCKETS
+    let listed = listed_count + 1
+    let sorted_listed = listed + slots * 2
+    let late_count = sorted_listed + slots * 2
+    let late = late_count + 1
+    let joined_count = late + slots * 2
+    let joined = joined_count + 1
+    let joined_partners = joined + slots * 2
+    let planes_count = joined_partners + slots * PARTNER_WORDS
+    let planes = planes_count + 1
+    let total = planes + PLANES_LISTED_CAP * 2
+    (
+        DrawLayout {
+            kind_seen: kind_seen, of_kind: of_kind, kind_counts: kind_counts, kind_firsts: kind_firsts,
+            slotted: slotted, pair_ends: pair_ends, plane_ends: plane_ends, bucket_counts: bucket_counts,
+            bucket_offsets: bucket_offsets, listed_count: listed_count, listed: listed,
+            sorted_listed: sorted_listed, late_count: late_count, late: late, joined_count: joined_count,
+            joined: joined, joined_partners: joined_partners, planes_count: planes_count, planes: planes, pad: 0,
+        },
+        total,
+    )
+}
+
+/// Computes `SunLayout` and total `u32` word count for `Store::store_sun`.
+fn sun_layout(shadows_cap: u32, clear_cap: u32, clear_at_cap: u32) -> (SunLayout, u32) {
+    let shadows: u32 = 0
+    let sun_wide = shadows + shadows_cap
+    let clear = sun_wide + SUN_WIDE_MOST + 1
+    let clear_at = clear + clear_cap
+    let total = clear_at + clear_at_cap
+    (SunLayout { shadows: shadows, sun_wide: sun_wide, clear: clear, clear_at: clear_at }, total)
+}
+
+/// The store: its 4 3D atlases and 5 packed storage slabs (`store_index`, `store_world`,
+/// `store_queues`, `store_draw`, `store_sun`) so every stage stays within WebGPU core limits.
 pub struct Store {
     /// The atlas in bricks, its slots, and the index's buckets.
     ax: u32,
@@ -163,64 +285,41 @@ pub struct Store {
     qa: Texture3d<Rgba8>,
     qb: Texture3d<Rgba16Float>,
     qc: Texture3d<Rgba16Float>,
-    qa_of: GpuBuffer<u32>,
-    qbc_of: GpuBuffer<u32>,
-    qa_owner: GpuBuffer<u32>,
-    qb_owner: GpuBuffer<u32>,
-    qc_owner: GpuBuffer<u32>,
-    stuff_map: Texture3d<Rg32Uint>,
     kind_flags_cpu: Vec<u32>,
     kind_uniform_cpu: Vec<vec4>,
-    kind_flags: GpuBuffer<u32>,
-    kind_uniform: GpuBuffer<vec4>,
-    kind_stuff_tex: Texture3d<Rgba32Float>,
     kind_stuff_dirty: bool,
-    index: Texture3d<Rg32Uint>,
-    kept: GpuBuffer<u32>,
-    /// Each slot's key and the frame it was last used (`PINNED` for a kind's coarsest brick);
-    /// which of each slot's brick's eight parts hold surface (`store_parts`: what the boxes drawn
-    /// are chosen by); the bricks asked for and the jobs of a frame; the place round the atlas and
-    /// the jobs taken; a frame's counts.
-    keys: GpuBuffer<u32>,
-    used: GpuBuffer<u32>,
-    parts: GpuBuffer<u32>,
-    /// Each slot's parts' boxes of their surface (`store_parts`, `tight_box`), a word a part.
-    tight: GpuBuffer<u32>,
-    /// Each slot's kind (`store_take`).
-    kind_of: GpuBuffer<u32>,
-    asks: GpuBuffer<u32>,
-    jobs: GpuBuffer<u32>,
-    state: GpuBuffer<u32>,
-    /// The bricks asked for a frame by rank, and the rank its jobs are cut at (`store_cut`).
-    ranks: GpuBuffer<u32>,
-    counts: GpuBuffer<u32>,
+    /// Packed per-slot and hash-index slab (`IndexLayout`).
+    store_index: GpuBuffer<u32>,
+    i_lay: IndexLayout,
+    /// Packed static/uploaded world and kind tables (`WorldLayout`) and dynamic region capacities.
+    store_world: GpuBuffer<u32>,
+    w_lay: WorldLayout,
+    w_cells_cap: u32,
+    w_nodes_cap: u32,
+    w_planes_cap: u32,
+    w_near_cap: u32,
+    /// Packed ask/bake queue tables (`QueueLayout`).
+    store_queues: GpuBuffer<u32>,
+    q_lay: QueueLayout,
+    /// Packed per-frame visibility/draw-list scratch slab (`DrawLayout`).
+    store_draw: GpuBuffer<u32>,
+    d_lay: DrawLayout,
+    /// Packed sun-grid and beam-clearance slab (`SunLayout`) and dynamic region capacities.
+    store_sun: GpuBuffer<u32>,
+    s_lay: SunLayout,
+    s_shadows_cap: u32,
+    s_clear_cap: u32,
+    s_clear_at_cap: u32,
     no_jobs: Vec<u32>,
-    /// Its instances (`Placing`): as the CPU holds them, the sun's way and the eye in each one's
-    /// space (a frame's), as its passes read them and as a field does, how many, and whether the
-    /// list has changed since it was last sent.
+    /// Its instances (`Placing`): as the CPU holds them, how many, and whether changed since sent.
     words: Vec<u32>,
-    ways: GpuBuffer<u32>,
-    eyes: GpuBuffer<u32>,
-    places: GpuBuffer<u32>,
-    placed: Texture3d<Rgba32Float>,
     count: u32,
     sent: bool,
-    /// How many instances the buffers above hold (a power of two; they grow with the world),
-    /// and the grid of near things that lists the instances (`near_put`: its words, and as a
-    /// texture).
+    /// How many instances the slabs hold (a power of two; they grow with the world), and `NearGrid`.
     cap: u32,
     grid: NearGrid,
-    near: GpuBuffer<u32>,
-    near_tex: Texture3d<R32Uint>,
-    /// The grid of the sun's shadows (`sun_put`), its wide list, and the sun's way and the
-    /// instances' version it was made for.
+    /// The grid of the sun's shadows (`sun_put`).
     sun: SunGrid,
-    shadows: GpuBuffer<u32>,
-    sun_wide: GpuBuffer<u32>,
-    /// Each kind's cells' clearance toward the sun, cached by kind and direction signs
-    /// (`clear_made`: an `f32`'s bits a cell, each instance's first word in `clear_at`).
-    clear: GpuBuffer<u32>,
-    clear_at: GpuBuffer<u32>,
     clear_words: Vec<u32>,
     clear_cache: Vec<u32>,
     clear_dirs_kind: Vec<u32>,
@@ -247,10 +346,7 @@ pub struct Store {
     moved_at: u32,
     prev_moved_lo: vec3,
     prev_moved_hi: vec3,
-    /// The boxes of the world instances moved in or out of since the lights last took them
-    /// (`lit_moved`, pairs of corners, `MOVED_MOST` at the most: past it the last is the box round
-    /// it and every one after), and whether an edit's bricks were dropped since (`edited`, at its
-    /// `reshaped`; `relit`, once they are: every light's cube is cast again).
+    /// The boxes of the world instances moved in or out of since the lights last took them.
     lit_boxes: Vec<vec3>,
     lit_keys: Vec<u32>,
     edited: bool,
@@ -259,38 +355,16 @@ pub struct Store {
     sun_way: vec3,
     sun_made: u32,
     placed_version: u32,
-    /// Each kind's bricks an eye may draw counted and listed (`kinds_slotted`, `kinds_summed`),
-    /// whether the slot table changed since last listed, and the groups of the pairs listed of them.
+    /// Whether the slot table changed since last listed, and indirect dispatch args.
     slotted_dirty: bool,
-    kind_counts: GpuBuffer<u32>,
-    kind_firsts: GpuBuffer<u32>,
-    slotted: GpuBuffer<u32>,
-    pair_ends: GpuBuffer<u32>,
     pair_args: GpuBuffer<DispatchArgs>,
-    /// Each kind's instances in view, how many (`instances_seen`), and each kind's plane nodes
-    /// (`plane_spans`: where its first is among the planes listed and how many, on the CPU and
-    /// as `plane_ranges`) and the groups of its pairs (`planes_paired`).
-    kind_seen: GpuBuffer<u32>,
-    of_kind: GpuBuffer<u32>,
     plane_spans: Vec<u32>,
-    plane_ranges: GpuBuffer<u32>,
-    plane_ends: GpuBuffer<u32>,
     plane_pairs: GpuBuffer<DispatchArgs>,
-    /// The kinds it has found (`found`): each one's own field's state and its box in its own
-    /// frame; how many are laid out in the store's space (`lay_out`), and each one's place there
-    /// (what its field is moved by) and its part (its tree's grid, round its box), how far up the
-    /// next kind's is and how far the space reaches; whether its tree is made; the thing its
-    /// bricks are baked from this frame; each thing's kind and placement; each kind's part as the
-    /// GPU reads it (`KIND_WORDS` a kind); and what a pass of the kinds does now.
+    /// The kinds it has found (`found`).
     ids: Vec<u64>,
     kind_lo: Vec<vec3>,
     kind_hi: Vec<vec3>,
-    /// Each kind's join (m: how wide the parts of the body it is a part of are joined; 0 for
-    /// none), and each instance's partners (`JOIN_WORDS` an instance, `instances_sent`).
     kind_join: Vec<f32>,
-    joins: GpuBuffer<u32>,
-    /// Each instance's box in the world when last sent (`instances_sent`: a moved one is listed
-    /// for the sun by where it was and where it is).
     last_boxes: Vec<vec3>,
     laid: u32,
     shifts: Vec<vec3>,
@@ -302,15 +376,11 @@ pub struct Store {
     of_thing: Vec<u32>,
     thing_states: Vec<u64>,
     thing_ids: Vec<u64>,
-    /// Each kind's base (`Surface::edit_base_hash`: the field its edits cut, 0 for none), and the
-    /// kinds to make again within a box of their own frame this frame (`reshaped`).
     base_ids: Vec<u64>,
     reshapes: Vec<u32>,
     reshape_boxes: Vec<Box3>,
     forgets: Vec<vec3>,
     trees_due: bool,
-    /// Each kind's file of its tree (`tree_ready`): its reads, its words as read, whether asked;
-    /// and the writes of new files.
     tree_reads: Vec<Vec<Pending<u8>>>,
     tree_files: Vec<Vec<u32>>,
     tree_asked: Vec<bool>,
@@ -318,11 +388,6 @@ pub struct Store {
     mass_file_reads: Vec<Vec<Pending<u8>>>,
     mass_files: Vec<Vec<u32>>,
     placed_at: Vec<Placement>,
-    /// Each thing of the world (`found`): the body it is a part of (its first part's number), how
-    /// wide it looks from the eye as a share of the eye's pixel (a body's first part's: the most
-    /// of its parts'), whether it is loaded (a body's first part's says for its parts:
-    /// `LOAD_SHARE`), and whether it moved since the last frame; the eye it is seen from and the
-    /// eye's pixel (m a metre off); and how many things the last pass handed on.
     body_of: Vec<u32>,
     shares: Vec<f32>,
     wanted: Vec<bool>,
@@ -330,11 +395,6 @@ pub struct Store {
     eye: vec3,
     pixel: f32,
     handed: u32,
-    /// Each kind's index: free (`freed`: the next new kind takes it) or not; the frame any of its
-    /// things was last loaded; its coarsest bricks not yet sent and the frame its last was;
-    /// whether it is laid out in the store's space, and the cells of the store's space it was
-    /// given (a low corner and how many each way); how many of its things are loaded; and its
-    /// tree's words.
     kind_free: Vec<bool>,
     kind_seen_at: Vec<u32>,
     pins_left: Vec<u32>,
@@ -344,11 +404,6 @@ pub struct Store {
     slot_foot: Vec<vec3u>,
     kind_shown: Vec<u32>,
     tree_size: Vec<u32>,
-    /// The parts of the store's space freed, each a low corner and how many cells each way (a
-    /// kind that fits takes one whole); the words of freed kinds' trees (`trees_compacted` drops
-    /// them past half of every tree's); the identities of kinds there was no room for (tried again
-    /// once a kind is freed); and what is said (`kinds_said`): the things wanted and not loaded,
-    /// those loaded, the kinds freed in all, the most in the store at once, and what was last said.
     free_parts: Vec<vec3u>,
     dead_words: u32,
     refused_ids: Vec<u64>,
@@ -362,35 +417,17 @@ pub struct Store {
     listed_n: u32,
     /// Each thing's placement as the last frame's motions left it (`motions`).
     last_placed: Vec<Placement>,
-    boxes: GpuBuffer<u32>,
     doing: u32,
-    /// Every kind's tree (`march::survey`): as the CPU holds them (each kind's `SURVEY_WORDS`, every
-    /// kind's cells, every node's words, and each plane node with its kind), as the store's passes
-    /// read them, and as a field does (`baked::Baked`); and whether what the CPU holds is sent.
+    /// Every kind's tree (`march::survey`): as the CPU holds them.
     tree_words: Vec<u32>,
     tree_cells: Vec<u32>,
     tree_nodes: Vec<u32>,
     plane_list: Vec<u32>,
-    trees: GpuBuffer<u32>,
-    cells: GpuBuffer<u32>,
-    nodes: GpuBuffer<u32>,
-    plane_nodes: GpuBuffer<u32>,
-    trees_tex: Texture3d<Rgba32Float>,
-    cells_tex: Texture3d<R32Uint>,
-    nodes_tex: Texture3d<Rgba32Float>,
     trees_sent: bool,
-    /// Each kind's coarsest bricks in its samples cells, asked for when the kind's tree is made
-    /// (`PIN_WORDS` a brick: a key's first word and 1, its depth with `PIN_BIT`, and its kind,
-    /// with `PIN_BIT` where its kind is loaded once it is baked: `pins_left`; a kind made again
-    /// within its edits draws on as its own are baked, `reshaped`), how many are sent, and when
-    /// the first kind was found (s).
     pins: Vec<u32>,
     pins_sent: u32,
     load_began: f64,
     loaded_said: bool,
-    /// Each kind's inertial properties (its mass, centre and inertia, once its sums are back:
-    /// `matter::mass`), and the sums under way: each one's kind (`NO_KIND` once its kind is
-    /// freed), its columns, its buffer and its read.
     bodies: Vec<Inertial>,
     weighed: Vec<bool>,
     mass_kinds: Vec<u32>,
@@ -399,8 +436,6 @@ pub struct Store {
     mass_origins: Vec<vec3>,
     mass_bufs: Vec<GpuBuffer<u32>>,
     mass_reads: Vec<Pending<u32>>,
-    /// Each kind's light (`march::lights`, summed in its own frame when it is found), read back:
-    /// the kinds' lights on the GPU, the reads and their kinds, and each kind's once back.
     kind_light_buf: GpuBuffer<Light>,
     kind_patch_buf: GpuBuffer<LightPatch>,
     light_reads: Vec<Pending<Light>>,
@@ -409,42 +444,21 @@ pub struct Store {
     patch_kinds: Vec<u32>,
     kind_lights: Vec<Light>,
     kind_patches: Vec<LightPatch>,
-    /// A frame's bake by kind: each kind's jobs (`store_sorted`, `JOBS` a kind) and how many;
-    /// the frame's runs (`RUN_WORDS` a run, as the CPU lists them and as the GPU reads them) and
-    /// their groups (`store_runs`); and each kind's kernel's first run, its jobs a run, and its
-    /// runs (`KINDS` by `KERNELS`).
-    job_count: GpuBuffer<u32>,
-    lists: GpuBuffer<u32>,
-    job_live: GpuBuffer<u32>,
-    oct_f: GpuBuffer<u32>,
-    oct_mask: GpuBuffer<u32>,
-    thin_mask: GpuBuffer<u32>,
     descs: Vec<u32>,
-    run_descs: GpuBuffer<u32>,
     run_args: GpuBuffer<DispatchArgs>,
     run_first: Vec<u32>,
     run_per: Vec<u32>,
     run_count: Vec<u32>,
-    /// Its low corner and finest voxel (set when its first kinds are laid out), and its frames.
     origin: vec3,
     fine: f32,
     begun: bool,
     frame: u32,
-    /// The bricks a frame takes at the most (`JOBS` or fewer: `Store::paced`).
     most: u32,
-    /// The boxes' depth (`boxed`), and how the atlas is read between its samples.
     pub depth: DepthTexture,
     smp: Sampler,
-    /// The last frame's finishes (`finished`): read for temporal reuse while this frame draws
-    /// directly into `stuff_a/b/c` in a single render pass (reuses `last_place` from `sun_kept`).
-    fin_a: Texture<Rgba16Float>,
-    fin_b: Texture<Rgba16Float>,
-    fin_c: Texture<Rgba16Float>,
-    fin_n: Texture<Rgba16Float>,
+    fin_gbuf: TextureArray<Rgba16Float>,
     fin_which: Texture<R32Uint>,
     fin_last_view: View,
-    /// Kinds recently CSG-reshaped whose instances need shadow-cube tile refresh once their new
-    /// bricks finish baking (`lit_moved`).
     reshaped_kinds: Vec<u32>,
     reshaped_wait: Vec<u32>,
     reshaped_probe_boost: bool,
@@ -455,45 +469,39 @@ pub struct Store {
     finish_work: Vec<u32>,
     kind_transmits: Vec<bool>,
     kind_bumps: Vec<bool>,
-    /// Tile-binned finish lists (`finish_tiles`, `finish_args`, `fin_tile_vs`).
     fin_counts: GpuBuffer<u32>,
     fin_tiles: GpuBuffer<u32>,
     fin_args: GpuBuffer<DrawArgs>,
     fin_tile_cap: u32,
     fin_size: vec2,
-    /// The bricks a frame's boxes are drawn of (`box_listed`: those of the level asked, bucketed
-    /// into 8 front-to-back depth slices into `sorted_listed`, and the coarser ones that stand in
-    /// where it is late) and their draws' arguments; the plane nodes the same (`plane_listed`).
-    listed: AppendBuffer<vec2u>,
-    bucket_counts: GpuBuffer<u32>,
-    bucket_offsets: GpuBuffer<u32>,
     scatter_args: GpuBuffer<DispatchArgs>,
-    sorted_listed: GpuBuffer<u32>,
     box_args: GpuBuffer<DrawArgs>,
-    late_listed: AppendBuffer<vec2u>,
-    /// The bricks of parts of bodies drawn again joined (`box_listed`), each one's partners
-    /// (`PARTNER_WORDS` a brick, at its place in the list), and their draw's arguments.
-    joined_listed: AppendBuffer<vec2u>,
-    joined_partners: GpuBuffer<u32>,
     joined_args: GpuBuffer<DrawArgs>,
-    /// Whether any instance is a part of a body (`instances_sent`): else no brick is joined.
     joined_any: bool,
     partner_args: GpuBuffer<DispatchArgs>,
     /// Second half of the VisBuffer (`which` + `(vis, bitcast_u32(t))`, letting `depth` stay transient).
-    vis_slot: Texture<Rg32Uint>,
+    pub vis_slot: Texture<Rg32Uint>,
     /// Per-pixel strain `(fold_bump_m, subsurface_boost, 0, 0)` for joined body seams (1x1 unless `joined_any`).
     strain: Texture<Rgba16Float>,
+    /// 6-level half-resolution reversed-Z Hi-Z min-depth pyramid for static brick/instance culling.
+    hiz: Texture<R32Float>,
+    hiz_levels: u32,
+    hiz_view: View,
+    hiz_valid: bool,
+    /// Packed `R16Float` brick upload buffers used only when `features().r16float_storage` is false.
+    far_f32: GpuBuffer<u32>,
+    far_packed: GpuBuffer<u32>,
+    pack_jobs: GpuBuffer<u32>,
+    pack_oct: GpuBuffer<u32>,
+    pack_read: Vec<Pending<u32>>,
+    pack_pending: bool,
+    pack_discard: bool,
+    pack_count: u32,
     late_args: GpuBuffer<DrawArgs>,
-    planes_listed: AppendBuffer<vec2u>,
     plane_args: GpuBuffer<DrawArgs>,
-    /// The counts read back not yet said, and the frame each is of.
     reads: Vec<Pending<u32>>,
     read_frames: Vec<u32>,
-    /// Consecutive readback frames with all kinds loaded, zero asked/taken bricks, zero late
-    /// coarse pixels, and fresh sun shadows.
     settled_frames: u32,
-    /// Last readback counts (`C_ASKED`, `C_OVER`) used to pace per-frame bake runs tightly without
-    /// starving loading or camera cuts (`frame_most`).
     last_asked: u32,
     last_over: u32,
     frame_most: u32,
@@ -506,13 +514,10 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
     if slots > 524288 {
         panic("engine::march::store: a store holds at most 524,288 bricks")
     }
-    // Four times as many buckets as slots at the least, a power of two: a bucket holds a
-    // quarter of a brick on the mean and four at the most.
     var buckets: u32 = INDEX_W
     while buckets < slots * 4 {
         buckets = buckets * 2
     }
-    let rows = buckets * WAYS / INDEX_W
     var no_jobs: Vec<u32> = Vec::new()
     for _i in 0..(JOBS * JOB_WORDS) {
         no_jobs.push(0)
@@ -529,7 +534,6 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
     let qbc_ay = max(ay / 2, 1)
     let qbc_az = min(max(az / 3, 1), 65534 / max(qbc_ax * qbc_ay, 1))
     let qbc_slots = qbc_ax * qbc_ay * qbc_az
-    let sm_dims = listed_dims(slots)
     var kind_flags_cpu: Vec<u32> = Vec::new()
     var kind_uniform_cpu: Vec<vec4> = Vec::new()
     for _k in 0..KINDS {
@@ -538,6 +542,12 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         kind_uniform_cpu.push(vec4(0.0))
         kind_uniform_cpu.push(vec4(1.5, 0.0, 0.0, 0.0))
     }
+    let (i_lay, i_words) = index_layout(buckets, slots, qa_slots, qbc_slots)
+    let (q_lay, q_words) = queue_layout()
+    let (w_lay, w_words) = world_layout(1, 1, 2, INSTANCES_FIRST, NEAR_WORDS)
+    let (d_lay, d_words) = draw_layout(slots, INSTANCES_FIRST)
+    let (s_lay, s_words) = sun_layout(SUN_WORDS, 1, 1)
+    let direct_r16 = features().r16float_storage
     Store {
         ax: ax,
         ay: ay,
@@ -555,51 +565,41 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         qb_allocated: false,
         qc_allocated: false,
         stuff_inited: false,
-        atlas: texture3d(width: ax * TEX, height: ay * TEX, depth: az * TEX),
+        atlas: if direct_r16 {
+            texture3d(width: ax * TEX, height: ay * TEX, depth: az * TEX)
+        } else {
+            texture3d_sampled(width: ax * TEX, height: ay * TEX, depth: az * TEX)
+        },
         qa: texture3d(width: qa_ax * STUFF_TEX, height: qa_ay * STUFF_TEX, depth: qa_az * STUFF_TEX),
         qb: texture3d(width: 1, height: 1, depth: 1),
         qc: texture3d(width: 1, height: 1, depth: 1),
-        qa_of: buffer(slots),
-        qbc_of: buffer(slots),
-        qa_owner: buffer(qa_slots),
-        qb_owner: buffer(qbc_slots),
-        qc_owner: buffer(qbc_slots),
-        stuff_map: texture3d(width: sm_dims.x, height: sm_dims.y, depth: sm_dims.z),
         kind_flags_cpu: kind_flags_cpu,
         kind_uniform_cpu: kind_uniform_cpu,
-        kind_flags: buffer(KINDS),
-        kind_uniform: buffer(KINDS * 3),
-        kind_stuff_tex: texture3d(width: 4, height: KINDS, depth: 1),
         kind_stuff_dirty: true,
-        index: texture3d(width: INDEX_W, height: min(rows, INDEX_W), depth: (rows + INDEX_W - 1) / INDEX_W),
-        kept: buffer(buckets * WAYS * 2),
-        keys: buffer(slots * 2),
-        used: buffer(slots),
-        parts: buffer(slots),
-        tight: buffer(slots * 8),
-        kind_of: buffer(slots),
-        asks: buffer(ASKS * ASK_WORDS),
-        jobs: buffer(JOBS * JOB_WORDS),
-        state: buffer(6),
-        ranks: buffer(RANKS + 1),
-        counts: buffer(COUNTS),
+        store_index: buffer(i_words),
+        i_lay: i_lay,
+        store_world: buffer(w_words),
+        w_lay: w_lay,
+        w_cells_cap: 1,
+        w_nodes_cap: 1,
+        w_planes_cap: 2,
+        w_near_cap: NEAR_WORDS,
+        store_queues: buffer(q_words),
+        q_lay: q_lay,
+        store_draw: buffer(d_words),
+        d_lay: d_lay,
+        store_sun: buffer(s_words),
+        s_lay: s_lay,
+        s_shadows_cap: SUN_WORDS,
+        s_clear_cap: 1,
+        s_clear_at_cap: 1,
         no_jobs: no_jobs,
         words: Vec::new(),
-        ways: buffer(INSTANCES_FIRST * 4),
-        eyes: buffer(INSTANCES_FIRST * 8),
-        places: buffer(INSTANCES_FIRST * PLACE_WORDS),
-        placed: texture3d(width: PLACE_TEXELS, height: INSTANCES_FIRST, depth: 1),
         count: 0,
         sent: false,
         cap: INSTANCES_FIRST,
         grid: NearGrid { lo: vec3(0.0), cell: 1.0, dims: vec3u(1), slack: 0.0 },
-        near: buffer(NEAR_WORDS),
-        near_tex: texture3d(width: 1, height: 1, depth: 1),
         sun: SunGrid { across: vec3(1.0, 0.0, 0.0), lo_u: 0.0, up: vec3(0.0, 1.0, 0.0), lo_v: 0.0, cell: 1.0, du: 1, dv: 1, pad: 0 },
-        shadows: buffer(SUN_WORDS),
-        sun_wide: buffer(SUN_WIDE_MOST + 1),
-        clear: buffer(1),
-        clear_at: buffer(1),
         clear_words: Vec::new(),
         clear_cache: Vec::new(),
         clear_dirs_kind: Vec::new(),
@@ -629,22 +629,13 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         sun_made: 0,
         placed_version: 1,
         slotted_dirty: true,
-        kind_counts: buffer(KINDS),
-        kind_firsts: buffer(KINDS + 1),
-        slotted: buffer(slots),
-        pair_ends: buffer(KINDS),
         pair_args: buffer(1),
-        kind_seen: buffer(KINDS),
-        of_kind: buffer(KINDS * INSTANCES_FIRST),
         plane_spans: Vec::new(),
-        plane_ranges: buffer(KINDS * 2),
-        plane_ends: buffer(KINDS),
         plane_pairs: buffer(1),
         ids: Vec::new(),
         kind_lo: Vec::new(),
         kind_hi: Vec::new(),
         kind_join: Vec::new(),
-        joins: buffer(INSTANCES_FIRST * JOIN_WORDS),
         last_boxes: Vec::new(),
         laid: 0,
         shifts: Vec::new(),
@@ -695,19 +686,11 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         listed_things: buffer(1),
         listed_n: 0,
         last_placed: Vec::new(),
-        boxes: buffer(KINDS * KIND_WORDS),
         doing: PLACING,
         tree_words: Vec::new(),
         tree_cells: Vec::new(),
         tree_nodes: Vec::new(),
         plane_list: Vec::new(),
-        trees: buffer(KINDS * SURVEY_WORDS),
-        cells: buffer(1),
-        nodes: buffer(1),
-        plane_nodes: buffer(2),
-        trees_tex: texture3d(width: KINDS * 2, height: 1, depth: 1),
-        cells_tex: texture3d(width: 1, height: 1, depth: 1),
-        nodes_tex: texture3d(width: 1, height: 1, depth: 1),
         trees_sent: true,
         pins: Vec::new(),
         pins_sent: 0,
@@ -729,14 +712,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         patch_kinds: Vec::new(),
         kind_lights: Vec::new(),
         kind_patches: Vec::new(),
-        job_count: buffer(KINDS * BUCKETS),
-        lists: buffer(KINDS * BUCKETS * JOBS),
-        job_live: buffer(JOBS * 4),
-        oct_f: buffer(JOBS * 8),
-        oct_mask: buffer(JOBS),
-        thin_mask: buffer(JOBS),
         descs: Vec::new(),
-        run_descs: buffer(RUNS * RUN_WORDS),
         run_args: buffer(RUNS),
         run_first: by_kind.clone(),
         run_per: by_kind.clone(),
@@ -748,10 +724,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         most: JOBS,
         depth: transient_depth_texture(width: 1, height: 1),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
-        fin_a: texture(width: 1, height: 1),
-        fin_b: texture(width: 1, height: 1),
-        fin_c: texture(width: 1, height: 1),
-        fin_n: texture(width: 1, height: 1),
+        fin_gbuf: texture_array(width: 1, height: 1, layers: 4),
         fin_which: texture(width: 1, height: 1),
         reshaped_kinds: Vec::new(),
         reshaped_wait: Vec::new(),
@@ -769,22 +742,26 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         fin_args: buffer(KINDS * (1 + FIN_SLICES)),
         fin_tile_cap: 1,
         fin_size: vec2(1.0),
-        listed: append_buffer(slots),
-        bucket_counts: buffer(BOX_BUCKETS),
-        bucket_offsets: buffer(BOX_BUCKETS),
         scatter_args: buffer(1),
-        sorted_listed: buffer(slots * 2),
         box_args: buffer(1),
-        late_listed: append_buffer(slots),
-        joined_listed: append_buffer(slots),
-        joined_partners: buffer(slots * PARTNER_WORDS),
         joined_args: buffer(1),
         joined_any: false,
         partner_args: buffer(1),
         vis_slot: texture(width: 1, height: 1),
         strain: writable_texture(width: 1, height: 1),
+        hiz: writable_texture(width: 1, height: 1, levels: 1),
+        hiz_levels: 1,
+        hiz_view: View { at: vec3(0.0), focal: 1.0, forward: vec3(0.0, 0.0, 1.0), across: 1.0, right: vec3(1.0, 0.0, 0.0), spare2: 0.0, up: vec3(0.0, 1.0, 0.0), spare3: 0.0, size: vec2(1.0), jitter: vec2(0.0) },
+        hiz_valid: false,
+        far_f32: if direct_r16 { buffer(1) } else { buffer(PACK_JOBS * TEX * TEX * TEX) },
+        far_packed: if direct_r16 { buffer(1) } else { buffer(PACK_JOBS * PACK_BRICK_U32) },
+        pack_jobs: if direct_r16 { buffer(1) } else { buffer(PACK_JOBS * JOB_WORDS) },
+        pack_oct: if direct_r16 { buffer(1) } else { buffer(PACK_JOBS) },
+        pack_read: Vec::new(),
+        pack_pending: false,
+        pack_discard: false,
+        pack_count: 0,
         late_args: buffer(1),
-        planes_listed: append_buffer(PLANES_LISTED_CAP),
         plane_args: buffer(1),
         reads: Vec::new(),
         read_frames: Vec::new(),
@@ -843,24 +820,91 @@ impl Store {
         (dist + qa_b + qb_b + qc_b) / 1048576.0
     }
 
+    /// Grows `store_world` when any dynamic region exceeds its capacity, preserving all live
+    /// GPU-side regions via device-to-device copies.
+    fn ensure_world_cap(mut self, cells_need: u32, nodes_need: u32, planes_need: u32, inst_need: u32, near_need: u32) {
+        if cells_need <= self.w_cells_cap && nodes_need <= self.w_nodes_cap && planes_need <= self.w_planes_cap && inst_need <= self.cap && near_need <= self.w_near_cap {
+            return
+        }
+        let next_cells = if cells_need > self.w_cells_cap { max(cells_need, self.w_cells_cap * 2) } else { self.w_cells_cap }
+        let next_nodes = if nodes_need > self.w_nodes_cap { max(nodes_need, self.w_nodes_cap * 2) } else { self.w_nodes_cap }
+        let next_planes = if planes_need > self.w_planes_cap { max(planes_need, self.w_planes_cap * 2) } else { self.w_planes_cap }
+        var next_cap = self.cap
+        while next_cap < inst_need {
+            next_cap = next_cap * 2
+        }
+        let next_near = if near_need > self.w_near_cap { max(near_need, self.w_near_cap * 2) } else { self.w_near_cap }
+        let (nl, total) = world_layout(next_cells, next_nodes, next_planes, next_cap, next_near)
+        let ol = self.w_lay
+        var next: GpuBuffer<u32> = buffer(total)
+        copy(self.store_world.span(0, ol.cells), next.span_mut(0, ol.cells))
+        copy(self.store_world.span(ol.cells, self.w_cells_cap), next.span_mut(nl.cells, self.w_cells_cap))
+        copy(self.store_world.span(ol.nodes, self.w_nodes_cap), next.span_mut(nl.nodes, self.w_nodes_cap))
+        copy(self.store_world.span(ol.plane_nodes, self.w_planes_cap), next.span_mut(nl.plane_nodes, self.w_planes_cap))
+        copy(self.store_world.span(ol.places, self.cap * PLACE_WORDS), next.span_mut(nl.places, self.cap * PLACE_WORDS))
+        copy(self.store_world.span(ol.ways, self.cap * 4), next.span_mut(nl.ways, self.cap * 4))
+        copy(self.store_world.span(ol.eyes, self.cap * 8), next.span_mut(nl.eyes, self.cap * 8))
+        copy(self.store_world.span(ol.joins, self.cap * JOIN_WORDS), next.span_mut(nl.joins, self.cap * JOIN_WORDS))
+        copy(self.store_world.span(ol.near, self.w_near_cap), next.span_mut(nl.near, self.w_near_cap))
+        self.store_world = take next
+        self.w_lay = nl
+        self.w_cells_cap = next_cells
+        self.w_nodes_cap = next_nodes
+        self.w_planes_cap = next_planes
+        self.w_near_cap = next_near
+        if next_cap != self.cap {
+            self.cap = next_cap
+            let (dl, d_total) = draw_layout(self.slots, self.cap)
+            self.store_draw = buffer(d_total)
+            self.d_lay = dl
+            self.slotted_dirty = true
+        }
+    }
+
+    /// Grows `store_sun` when shadows or clearance tables exceed their capacity, preserving live regions.
+    fn ensure_sun_cap(mut self, shadows_need: u32, clear_need: u32, clear_at_need: u32) {
+        if shadows_need <= self.s_shadows_cap && clear_need <= self.s_clear_cap && clear_at_need <= self.s_clear_at_cap {
+            return
+        }
+        let next_sh = if shadows_need > self.s_shadows_cap { max(shadows_need, self.s_shadows_cap * 2) } else { self.s_shadows_cap }
+        let next_cl = if clear_need > self.s_clear_cap { max(clear_need, self.s_clear_cap * 2) } else { self.s_clear_cap }
+        let next_at = if clear_at_need > self.s_clear_at_cap { max(clear_at_need, self.s_clear_at_cap * 2) } else { self.s_clear_at_cap }
+        let (nl, total) = sun_layout(next_sh, next_cl, next_at)
+        let ol = self.s_lay
+        var next: GpuBuffer<u32> = buffer(total)
+        copy(self.store_sun.span(ol.shadows, self.s_shadows_cap), next.span_mut(nl.shadows, self.s_shadows_cap))
+        copy(self.store_sun.span(ol.sun_wide, SUN_WIDE_MOST + 1), next.span_mut(nl.sun_wide, SUN_WIDE_MOST + 1))
+        copy(self.store_sun.span(ol.clear, self.s_clear_cap), next.span_mut(nl.clear, self.s_clear_cap))
+        copy(self.store_sun.span(ol.clear_at, self.s_clear_at_cap), next.span_mut(nl.clear_at, self.s_clear_at_cap))
+        self.store_sun = take next
+        self.s_lay = nl
+        self.s_shadows_cap = next_sh
+        self.s_clear_cap = next_cl
+        self.s_clear_at_cap = next_at
+    }
+
     /// Ensures decoupled substance slot tables are initialized and per-kind fallback buffers are
     /// uploaded to the GPU before any read or bake.
     fn ensure_stuff_ready(mut self) {
         if !self.stuff_inited {
             self.stuff_inited = true
             dispatch(
-                stuff_slots_init.bind(slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map),
+                stuff_slots_init.bind(slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, il: self.i_lay, idx: mut self.store_index),
                 over: self.slots,
             )
         }
         if self.kind_stuff_dirty {
             self.kind_stuff_dirty = false
-            write(mut self.kind_flags, 0, self.kind_flags_cpu.clone())
-            write(mut self.kind_uniform, 0, self.kind_uniform_cpu.clone())
-            dispatch(
-                kind_stuff_put.bind(kind_flags: self.kind_flags.items(), kind_uniform: self.kind_uniform.items(), out: mut self.kind_stuff_tex),
-                over: KINDS,
-            )
+            write(mut self.store_world, self.w_lay.kind_flags, self.kind_flags_cpu.clone())
+            var uw: Vec<u32> = Vec::new()
+            for j in 0..u32(self.kind_uniform_cpu.len()) {
+                let v = self.kind_uniform_cpu[j]
+                uw.push(bitcast_u32(v.x))
+                uw.push(bitcast_u32(v.y))
+                uw.push(bitcast_u32(v.z))
+                uw.push(bitcast_u32(v.w))
+            }
+            write(mut self.store_world, self.w_lay.kind_uniform, uw)
         }
     }
 
@@ -1186,7 +1230,7 @@ impl Store {
                     self.slot_base[k] = at
                     self.slot_foot[k] = given
                     self.laid_out[k] = true
-                    write(mut self.boxes, k * KIND_WORDS, [bitcast_u32(a.x), bitcast_u32(a.y), bitcast_u32(a.z), bitcast_u32(self.kind_join[k]), bitcast_u32(b.x), bitcast_u32(b.y), bitcast_u32(b.z), 0])
+                    write(mut self.store_world, self.w_lay.boxes + k * KIND_WORDS, [bitcast_u32(a.x), bitcast_u32(a.y), bitcast_u32(a.z), bitcast_u32(self.kind_join[k]), bitcast_u32(b.x), bitcast_u32(b.y), bitcast_u32(b.z), 0])
                 } else {
                     print(f"store: no room in the store's space for kind {k}: it waits till a kind is freed")
                     self.refused_ids.push(self.ids[k])
@@ -1365,7 +1409,7 @@ impl Store {
             let inset = vec3(0.5 * self.fine)
             self.forgets.push(self.part_lo[k] + inset)
             self.forgets.push(self.part_hi[k] - inset)
-            write(mut self.boxes, k * KIND_WORDS, [bitcast_u32(1.0e30), bitcast_u32(1.0e30), bitcast_u32(1.0e30), 0, bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), 0])
+            write(mut self.store_world, self.w_lay.boxes + k * KIND_WORDS, [bitcast_u32(1.0e30), bitcast_u32(1.0e30), bitcast_u32(1.0e30), 0, bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), 0])
         }
         if self.treed[k] {
             self.dead_words += self.tree_size[k]
@@ -2160,7 +2204,7 @@ impl Store {
             self.relit = false
             out.changed()
         }
-        copy(self.counts.span(C_TAKEN, 1), out.baked.span_mut(0, 1))
+        copy(self.store_queues.span(self.q_lay.counts + C_TAKEN, 1), out.baked.span_mut(0, 1))
         while self.light_reads.len() > 0 {
             match self.light_reads[0].poll() {
                 Some(Ok(c)) => {
@@ -2317,7 +2361,7 @@ impl Store {
     /// Lists the runs of kind `k`'s kernel `kernel` (reading bucket `bucket` of `0..BUCKETS`) this
     /// frame: `per` jobs a run, each job `samples` invocations.
     fn sized(mut self, k: u32, kernel: u32, bucket: u32, per: u32, samples: u32) {
-        let cap = max(self.frame_most, 1)
+        let cap = if features().r16float_storage { max(self.frame_most, 1) } else { min(max(self.frame_most, 1), PACK_JOBS) }
         let runs = (cap + per - 1) / per
         let o = k * KERNELS + kernel
         let b = k * BUCKETS + bucket
@@ -2376,15 +2420,7 @@ impl Store {
             write(mut self.listed_things, 0, listed)
         }
         if self.count > self.cap {
-            while self.cap < self.count {
-                self.cap = self.cap * 2
-            }
-            self.ways = buffer(self.cap * 4)
-            self.eyes = buffer(self.cap * 8)
-            self.places = buffer(self.cap * PLACE_WORDS)
-            self.placed = texture3d(width: PLACE_TEXELS, height: min(self.cap, PLACE_ROWS), depth: (self.cap + PLACE_ROWS - 1) / PLACE_ROWS)
-            self.of_kind = buffer(KINDS * self.cap)
-            self.joins = buffer(self.cap * JOIN_WORDS)
+            self.ensure_world_cap(0, 0, 0, self.count, 0)
         }
         // Each instance's box swept from where it was when last sent (what the grid of the sun's
         // shadows lists it by); each body's round its parts' swept boxes, with how many parts and
@@ -2443,7 +2479,7 @@ impl Store {
             }
         }
         if self.count > 0 {
-            write(mut self.places, 0, self.words)
+            write(mut self.store_world, self.w_lay.places, self.words)
         }
         // Each part of a body's partners: the parts of its body whose boxes meet its own (a body's
         // parts are numbered one after another from its first).
@@ -2477,8 +2513,7 @@ impl Store {
             }
         }
         if self.count > 0 {
-            write(mut self.joins, 0, jw)
-            dispatch(places_put.bind(count: self.count, places: self.places.items(), out: mut self.placed), over: self.count * PLACE_TEXELS)
+            write(mut self.store_world, self.w_lay.joins, jw)
         }
         self.placed_version += 1
         // The grid: round every instance's box, `NEAR_ACROSS` cells along its longest side.
@@ -2489,19 +2524,14 @@ impl Store {
         self.grid = NearGrid { lo: lo, cell: cell, dims: dims, slack: slack }
         let cells = dims.x * dims.y * dims.z
         let words = cells * NEAR_WORDS
-        if self.near.len() < words || self.near_tex.width() * self.near_tex.height() * self.near_tex.depth() < words {
-            self.near = buffer(max(words, self.near.len()))
-            let d = listed_dims(words)
-            self.near_tex = texture3d(width: d.x, height: d.y, depth: d.z)
-        }
-        dispatch(near_emptied.bind(cells: cells, out: mut self.near), over: cells)
+        self.ensure_world_cap(0, 0, 0, 0, words)
+        dispatch(near_emptied.bind(cells: cells, wl: self.w_lay, world: mut self.store_world), over: cells)
         var from: u32 = 0
         while from < self.listed_n {
             let run = put_run(cells, self.listed_n - from)
-            dispatch(near_put.bind(grid: self.grid, cells: cells, count: self.listed_n, from: from, run: run, listed: self.listed_things.items(), places: self.places.items(), out: mut self.near), over: cells * run)
+            dispatch(near_put.bind(grid: self.grid, cells: cells, count: self.listed_n, from: from, run: run, listed: self.listed_things.items(), wl: self.w_lay, world: mut self.store_world), over: cells * run)
             from += run
         }
-        dispatch(near_tex_put.bind(n: words, near: self.near.items(), out: mut self.near_tex), over: words)
     }
 
     /// The grid of the sun's shadows (`SunGrid`) made again for the sun's way `way`: the plane
@@ -2535,12 +2565,10 @@ impl Store {
         let dv = max(u32(ceil(span.y / cell)), 1)
         self.sun = SunGrid { across: a, lo_u: lo.x, up: b, lo_v: lo.y, cell: cell, du: du, dv: dv, pad: 0 }
         let cells = du * dv
-        if self.shadows.len() < cells * SUN_WORDS {
-            self.shadows = buffer(cells * SUN_WORDS)
-        }
-        dispatch(sun_emptied.bind(cells: cells, out: mut self.shadows, wide: mut self.sun_wide), over: cells)
+        self.ensure_sun_cap(cells * SUN_WORDS, 0, 0)
+        dispatch(sun_emptied.bind(cells: cells, sl: self.s_lay, sun_buf: mut self.store_sun), over: cells)
         if self.listed_n > 0 {
-            dispatch(sun_put.bind(sun: self.sun, count: self.listed_n, listed: self.listed_things.items(), places: self.places.items(), out: mut self.shadows, wide: mut self.sun_wide), over: self.listed_n)
+            dispatch(sun_put.bind(sun: self.sun, count: self.listed_n, listed: self.listed_things.items(), world: self.store_world.items(), wl: self.w_lay, sl: self.s_lay, sun_buf: mut self.store_sun), over: self.listed_n)
         }
     }
 
@@ -2658,19 +2686,15 @@ impl Store {
             at.push(self.clear_cache[ck])
         }
         at.push(0)
-        if self.clear_words.len() != old_len || self.clear.len() < max(u32(self.clear_words.len()), 1) {
-            if self.clear_words.len() == 0 {
-                self.clear_words.push(0)
-            }
-            if self.clear.len() < u32(self.clear_words.len()) {
-                self.clear = buffer(u32(self.clear_words.len()))
-            }
-            write(mut self.clear, 0, self.clear_words)
+        if self.clear_words.len() == 0 {
+            self.clear_words.push(0)
         }
-        if self.clear_at.len() < u32(at.len()) {
-            self.clear_at = buffer(u32(at.len()))
+        let need_clear_upload = self.clear_words.len() != old_len || u32(self.clear_words.len()) > self.s_clear_cap
+        self.ensure_sun_cap(0, u32(self.clear_words.len()), u32(at.len()))
+        if need_clear_upload {
+            write(mut self.store_sun, self.s_lay.clear, self.clear_words)
         }
-        write(mut self.clear_at, 0, at)
+        write(mut self.store_sun, self.s_lay.clear_at, at)
     }
 
     /// Instance `i`'s box in the world (`PLACE_WORDS`).
@@ -2735,34 +2759,22 @@ impl Store {
             self.trees_sent = true
             self.trees_version += 1
             self.sun_stale = SUN_FRESH
+            let nc = u32(self.tree_cells.len())
+            let nn = u32(self.tree_nodes.len())
+            let np = u32(self.plane_list.len())
+            self.ensure_world_cap(max(nc, 1), max(nn, 1), max(np, 2), 0, 0)
             let kinds = u32(self.tree_words.len()) / SURVEY_WORDS
             if kinds > 0 {
-                write(mut self.trees, 0, self.tree_words)
-                dispatch(trees_put.bind(kinds: kinds, trees: self.trees.items(), out: mut self.trees_tex), over: kinds)
+                write(mut self.store_world, self.w_lay.trees, self.tree_words)
             }
-            let nc = u32(self.tree_cells.len())
-            self.cells = buffer(max(nc, 1))
             if nc > 0 {
-                write(mut self.cells, 0, self.tree_cells)
-                let dc = listed_dims(nc)
-                if self.cells_tex.width() < dc.x || self.cells_tex.height() < dc.y || self.cells_tex.depth() < dc.z {
-                    self.cells_tex = texture3d(width: dc.x, height: dc.y, depth: dc.z)
-                }
-                dispatch(cells_put.bind(n: nc, cells: self.cells.items(), out: mut self.cells_tex), over: nc)
+                write(mut self.store_world, self.w_lay.cells, self.tree_cells)
             }
-            let nt = u32(self.tree_nodes.len()) / 4
-            self.nodes = buffer(max(u32(self.tree_nodes.len()), 1))
-            if nt > 0 {
-                write(mut self.nodes, 0, self.tree_nodes)
-                let dn = listed_dims(nt)
-                if self.nodes_tex.width() < dn.x || self.nodes_tex.height() < dn.y || self.nodes_tex.depth() < dn.z {
-                    self.nodes_tex = texture3d(width: dn.x, height: dn.y, depth: dn.z)
-                }
-                dispatch(nodes_put.bind(n: nt, nodes: self.nodes.items(), out: mut self.nodes_tex), over: nt)
+            if nn > 0 {
+                write(mut self.store_world, self.w_lay.nodes, self.tree_nodes)
             }
-            self.plane_nodes = buffer(max(u32(self.plane_list.len()), 2))
-            if self.plane_list.len() > 0 {
-                write(mut self.plane_nodes, 0, self.plane_list)
+            if np > 0 {
+                write(mut self.store_world, self.w_lay.plane_nodes, self.plane_list)
             }
             // (Each kind's plane nodes: they are listed a kind after another.)
             self.plane_spans = Vec::new()
@@ -2780,7 +2792,7 @@ impl Store {
                 self.plane_spans.push(first)
                 self.plane_spans.push(n)
             }
-            write(mut self.plane_ranges, 0, self.plane_spans.clone())
+            write(mut self.store_world, self.w_lay.plane_ranges, self.plane_spans.clone())
         }
     }
 
@@ -2792,19 +2804,15 @@ impl Store {
         self.flush_trees()
         self.ensure_stuff_ready()
         Baked {
-            index: self.index.to_handle(),
             atlas: self.atlas.to_handle(),
             qa: self.qa.to_handle(),
             qb: self.qb.to_handle(),
             qc: self.qc.to_handle(),
-            stuff_map: self.stuff_map.to_handle(),
-            kind_stuff: self.kind_stuff_tex.to_handle(),
-            places: self.placed.to_handle(),
-            near: self.near_tex.to_handle(),
+            world: self.store_world.to_handle(),
+            index: self.store_index.to_handle(),
+            wl: self.w_lay,
+            il: self.i_lay,
             grid: self.grid,
-            trees: self.trees_tex.to_handle(),
-            cells: self.cells_tex.to_handle(),
-            nodes: self.nodes_tex.to_handle(),
             origin: self.origin,
             fine: self.fine,
             ax: self.ax,
@@ -2893,71 +2901,84 @@ impl Store {
         v: View,
         bias: f32,
         place: mut Texture<Rgba32Float>,
-        stuff_a: mut Texture<Rgba16Float>,
-        stuff_b: mut Texture<Rgba16Float>,
-        stuff_c: mut Texture<Rgba16Float>,
-        shade_n: mut Texture<Rgba16Float>,
+        gbuf: mut TextureArray<Rgba16Float>,
         which: mut Texture<R32Uint>,
         moves: GpuSpan<vec4>,
         moves_n: u32,
-        motion: mut Texture<Rgba16Float>,
     ) {
         self.fin_bias = bias
         let w = u32(v.size.x)
         let h = u32(v.size.y)
+        let hw = max(w / 2, 1)
+        let hh = max(h / 2, 1)
         if self.depth.width() != w || self.depth.height() != h {
             self.depth = transient_depth_texture(width: w, height: h)
         }
         if self.vis_slot.width() != w || self.vis_slot.height() != h {
             self.vis_slot = texture(width: w, height: h)
         }
+        if self.hiz.width() != hw || self.hiz.height() != hh {
+            self.hiz_levels = min(HIZ_LEVELS, mip_levels(hw, hh))
+            self.hiz = writable_texture(width: hw, height: hh, levels: self.hiz_levels)
+            self.hiz_valid = false
+        }
+        if !self.joined_any && self.moved_at == self.frame {
+            self.hiz_valid = false
+        }
+        let move_dist = length(v.at - self.hiz_view.at)
+        let use_hiz_levels = if self.hiz_valid && move_dist <= 0.2 && self.hiz_view.size.x == v.size.x && self.hiz_view.size.y == v.size.y {
+            self.hiz_levels
+        } else {
+            0
+        }
+        let hiz_pad = 2.0 + move_dist * self.hiz_view.focal * self.hiz_view.size.y * 1.5
         let eyes = self.eyes_in_each(v.at, v.forward)
-        write(mut self.eyes, 0, eyes)
+        write(mut self.store_world, self.w_lay.eyes, eyes)
         label("store_listed")
         // The instances in view; each kind's bricks an eye may draw, counted, then listed in
         // its place; and each pair of an instance in view and a brick (or plane node) of its
         // kind asked whether it is drawn.
-        write(mut self.kind_seen, 0, [0; KINDS])
-        dispatch(instances_seen.bind(count: self.count, cap: self.cap, places: self.places.items(), v: v, kind_seen: mut self.kind_seen, of_kind: mut self.of_kind), over: self.count)
+        write(mut self.store_draw, self.d_lay.kind_seen, [0; KINDS])
+        dispatch(instances_seen.bind(count: self.count, cap: self.cap, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, draw: mut self.store_draw), over: self.count)
         let np = u32(self.plane_list.len()) / 2
         if self.slotted_dirty {
-            write(mut self.kind_counts, 0, [0; KINDS])
-            dispatch(kinds_slotted.bind(fill: 0, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kind_of: self.kind_of.items(), firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
-            dispatch(kinds_summed.bind(kinds: self.laid, counts: self.kind_counts.items(), firsts: mut self.kind_firsts), groups: 1)
-            write(mut self.kind_counts, 0, [0; KINDS])
-            dispatch(kinds_slotted.bind(fill: 1, slots: self.slots, keys: self.keys.items(), parts: self.parts.items(), kind_of: self.kind_of.items(), firsts: self.kind_firsts.items(), counts: mut self.kind_counts, slotted: mut self.slotted), over: self.slots)
+            write(mut self.store_draw, self.d_lay.kind_counts, [0; KINDS])
+            dispatch(kinds_slotted.bind(fill: 0, slots: self.slots, il: self.i_lay, dl: self.d_lay, idx: self.store_index.items(), draw: mut self.store_draw), over: self.slots)
+            dispatch(kinds_summed.bind(kinds: self.laid, dl: self.d_lay, draw: mut self.store_draw), groups: 1)
+            write(mut self.store_draw, self.d_lay.kind_counts, [0; KINDS])
+            dispatch(kinds_slotted.bind(fill: 1, slots: self.slots, il: self.i_lay, dl: self.d_lay, idx: self.store_index.items(), draw: mut self.store_draw), over: self.slots)
             self.slotted_dirty = false
         }
-        self.listed.clear()
-        self.late_listed.clear()
-        self.joined_listed.clear()
-        write(mut self.bucket_counts, 0, [0; BOX_BUCKETS])
+        write(mut self.store_draw, self.d_lay.listed_count, [0])
+        write(mut self.store_draw, self.d_lay.late_count, [0])
+        write(mut self.store_draw, self.d_lay.joined_count, [0])
+        write(mut self.store_draw, self.d_lay.bucket_counts, [0; BOX_BUCKETS])
         // All kinds' pairs of instances in view and their bricks, in one indirect dispatch.
-        dispatch(kinds_paired.bind(kinds: self.laid, counts: self.kind_counts.items(), kind_seen: self.kind_seen.items(), ends: mut self.pair_ends, args: mut self.pair_args), groups: 1)
+        dispatch(kinds_paired.bind(kinds: self.laid, dl: self.d_lay, draw: mut self.store_draw, args: mut self.pair_args), groups: 1)
         dispatch(
-            box_listed.bind(ends: self.pair_ends.items(), cap: self.cap, list_cap: self.slots, keys: self.keys.items(), parts: self.parts.items(), tight: self.tight.items(), index: self.kept.items(), mask: self.buckets - 1, kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), firsts: self.kind_firsts.items(), counts: self.kind_counts.items(), slotted: self.slotted.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), v: v, origin: self.origin, fine: self.fine, bias: bias, bucket_counts: mut self.bucket_counts, list: mut self.listed, late: mut self.late_listed, joined: mut self.joined_listed),
+            box_listed.bind(cap: self.cap, list_cap: self.slots, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
             groups: self.pair_args.at(0),
         )
-        dispatch(box_bucket_scan.bind(count: self.listed.count(), cap: self.slots, bucket_counts: self.bucket_counts.items(), bucket_offsets: mut self.bucket_offsets, scatter_args: mut self.scatter_args, draw_args: mut self.box_args), groups: 1)
-        dispatch(box_scatter.bind(count: self.listed.count(), cap: self.slots, list: self.listed.items(), bucket_offsets: mut self.bucket_offsets, sorted: mut self.sorted_listed), groups: self.scatter_args.at(0), most: max((self.slots + 63) / 64, 1))
-        dispatch(box_draws.bind(count: self.late_listed.count(), cap: self.slots, args: mut self.late_args), groups: 1)
-        dispatch(box_draws.bind(count: self.joined_listed.count(), cap: self.slots, args: mut self.joined_args), groups: 1)
+        dispatch(box_bucket_scan.bind(cap: self.slots, dl: self.d_lay, draw: mut self.store_draw, scatter_args: mut self.scatter_args, draw_args: mut self.box_args), groups: 1)
+        dispatch(box_scatter.bind(cap: self.slots, dl: self.d_lay, draw: mut self.store_draw), groups: self.scatter_args.at(0), most: max((self.slots + 63) / 64, 1))
+        dispatch(box_draws.bind(draw: self.store_draw.items(), count_off: self.d_lay.late_count, cap: self.slots, args: mut self.late_args), groups: 1)
+        dispatch(box_draws.bind(draw: self.store_draw.items(), count_off: self.d_lay.joined_count, cap: self.slots, args: mut self.joined_args), groups: 1)
         // The joined bricks' partners (where a body is), in runs each a share of the GPU's step
         // at the most.
         if self.joined_any {
             let dims = vec3(f32(self.ax * TEX), f32(self.ay * TEX), f32(self.az * TEX))
-            let pw = kernel_work(joined_partnered.bind(from: 0, cap: self.slots, count: self.joined_listed.count(), joined: self.joined_listed.items(), keys: self.keys.items(), index: self.kept.items(), mask: self.buckets - 1, places: self.places.items(), joins: self.joins.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, partners: mut self.joined_partners))
+            let pw = kernel_work(joined_partnered.bind(from: 0, cap: self.slots, dl: self.d_lay, il: self.i_lay, wl: self.w_lay, draw: mut self.store_draw, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine))
             let run = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / (f32(pw) + 200.0)) / 64, 1) * 64
             let runs = (self.slots + run - 1) / run
             if self.partner_args.len() < runs {
                 self.partner_args = buffer(runs)
             }
-            dispatch(partnered_runs.bind(count: self.joined_listed.count(), cap: self.slots, run: run, runs: runs, args: mut self.partner_args), over: runs)
+            dispatch(partnered_runs.bind(dl: self.d_lay, cap: self.slots, run: run, runs: runs, draw: self.store_draw.items(), args: mut self.partner_args), over: runs)
             for r in 0..runs {
-                dispatch(joined_partnered.bind(from: r * run, cap: self.slots, count: self.joined_listed.count(), joined: self.joined_listed.items(), keys: self.keys.items(), index: self.kept.items(), mask: self.buckets - 1, places: self.places.items(), joins: self.joins.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, partners: mut self.joined_partners), groups: self.partner_args.at(r), most: max((run + 63) / 64, 1))
+                dispatch(joined_partnered.bind(from: r * run, cap: self.slots, dl: self.d_lay, il: self.i_lay, wl: self.w_lay, draw: mut self.store_draw, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine), groups: self.partner_args.at(r), most: max((run + 63) / 64, 1))
             }
         }
-        self.planes_listed.clear()
+        write(mut self.store_draw, self.d_lay.planes_count, [0])
         if np > 0 {
             var plane_pairs_most: u32 = 0
             for i in 0..self.count {
@@ -2966,10 +2987,10 @@ impl Store {
                     plane_pairs_most += self.plane_spans[k * 2 + 1]
                 }
             }
-            dispatch(planes_paired.bind(kinds: self.laid, planes: self.plane_ranges.items(), kind_seen: self.kind_seen.items(), ends: mut self.plane_ends, args: mut self.plane_pairs), groups: 1)
-            dispatch(plane_listed.bind(ends: self.plane_ends.items(), cap: self.cap, ranges: self.plane_ranges.items(), planes: self.plane_nodes.items(), nodes: self.nodes.items(), kind_seen: self.kind_seen.items(), of_kind: self.of_kind.items(), places: self.places.items(), eyes: self.eyes.items(), v: v, list: mut self.planes_listed), groups: self.plane_pairs.at(0), most: max((plane_pairs_most + 63) / 64, 1))
+            dispatch(planes_paired.bind(kinds: self.laid, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, args: mut self.plane_pairs), groups: 1)
+            dispatch(plane_listed.bind(cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), v: v, draw: mut self.store_draw), groups: self.plane_pairs.at(0), most: max((plane_pairs_most + 63) / 64, 1))
         }
-        dispatch(box_draws.bind(count: self.planes_listed.count(), cap: PLANES_LISTED_CAP, args: mut self.plane_args), groups: 1)
+        dispatch(box_draws.bind(draw: self.store_draw.items(), count_off: self.d_lay.planes_count, cap: PLANES_LISTED_CAP, args: mut self.plane_args), groups: 1)
         label("store_boxes")
         // Primary visibility into a VisBuffer (`which` + `(vis, bitcast_u32(t))`) with strictly
         // tile-local transient depth (`StoreOp::DontCare`): 32-bucket front-to-back sorted bricks
@@ -2978,15 +2999,15 @@ impl Store {
         let pass = begin_pass2_with_depth(mut which, mut self.vis_slot, mut self.depth, clear: vec4(0.0), keep: false, clear_depth: 0.0, store_depth: StoreOp::DontCare)
         draw(
             pass,
-            box_sorted_vs.bind(sorted: self.sorted_listed.items(), keys: self.keys.items(), parts: self.parts.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), atlas: self.atlas, smp: self.smp),
+            box_vs.bind(draw: self.store_draw.items(), list_off: self.d_lay.sorted_listed, idx: self.store_index.items(), il: self.i_lay, world: self.store_world.items(), wl: self.w_lay, v: v, origin: self.origin, fine: self.fine),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, il: self.i_lay, wl: self.w_lay, idx: self.store_index.items(), world: self.store_world.items(), atlas: self.atlas, smp: self.smp),
             indirect: self.box_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
         )
         draw(
             pass,
-            plane_vs.bind(list: self.planes_listed.items(), nodes: self.nodes.items(), places: self.places.items(), eyes: self.eyes.items(), v: v),
+            plane_vs.bind(draw: self.store_draw.items(), dl: self.d_lay, world: self.store_world.items(), wl: self.w_lay, v: v),
             plane_fs.bind(v: v),
             indirect: self.plane_args.at(0),
             cull: Cull::None,
@@ -2994,8 +3015,8 @@ impl Store {
         )
         draw(
             pass,
-            box_vs.bind(list: self.late_listed.items(), keys: self.keys.items(), parts: self.parts.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), v: v, origin: self.origin, fine: self.fine),
-            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), atlas: self.atlas, smp: self.smp),
+            box_vs.bind(draw: self.store_draw.items(), list_off: self.d_lay.late, idx: self.store_index.items(), il: self.i_lay, world: self.store_world.items(), wl: self.w_lay, v: v, origin: self.origin, fine: self.fine),
+            box_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, il: self.i_lay, wl: self.w_lay, idx: self.store_index.items(), world: self.store_world.items(), atlas: self.atlas, smp: self.smp),
             indirect: self.late_args.at(0),
             cull: Cull::None,
             depth: Depth { compare: Compare::Greater, write: true },
@@ -3003,8 +3024,8 @@ impl Store {
         if self.joined_any {
             draw(
                 pass,
-                joined_vs.bind(list: self.joined_listed.items(), keys: self.keys.items(), parts: self.parts.items(), tight: self.tight.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), partners_of: self.joined_partners.items(), v: v, origin: self.origin, fine: self.fine),
-                joined_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, kept: self.kept.items(), places: self.places.items(), eyes: self.eyes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), keys: self.keys.items(), partners_of: self.joined_partners.items(), atlas: self.atlas, smp: self.smp),
+                joined_vs.bind(draw: self.store_draw.items(), dl: self.d_lay, idx: self.store_index.items(), il: self.i_lay, world: self.store_world.items(), wl: self.w_lay, v: v, origin: self.origin, fine: self.fine),
+                joined_fs.bind(v: v, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, ax: self.ax, ay: self.ay, az: self.az, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), world: self.store_world.items(), draw: self.store_draw.items(), atlas: self.atlas, smp: self.smp),
                 indirect: self.joined_args.at(0),
                 cull: Cull::None,
                 depth: Depth { compare: Compare::GreaterEqual, write: true },
@@ -3032,20 +3053,35 @@ impl Store {
                 self.strain = writable_texture(width: w, height: h)
             }
             dispatch(
-                resolve_joined_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), kind_flags: self.kind_flags.items(), kind_uniform: self.kind_uniform.items(), joined_listed: self.joined_listed.items(), partners_of: self.joined_partners.items(), moves: moves, moves_n: moves_n, atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask, place_out: mut place, stuff_a_out: mut stuff_a, stuff_b_out: mut stuff_b, stuff_c_out: mut stuff_c, motion_out: mut motion, strain_out: mut self.strain, shade_n_out: mut shade_n),
+                resolve_joined_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, which_tex: which, vis_slot: self.vis_slot, idx: self.store_index.items(), world: self.store_world.items(), draw: self.store_draw.items(), moves: moves, moves_n: moves_n, atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask, place_out: mut place, gbuf_out: mut gbuf, strain_out: mut self.strain),
                 over: (w, h),
             )
         } else if self.all_patterned {
             dispatch(
-                resolve_place_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), atlas: self.atlas, smp: self.smp, place_out: mut place),
+                resolve_place_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, il: self.i_lay, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, idx: self.store_index.items(), world: self.store_world.items(), atlas: self.atlas, smp: self.smp, place_out: mut place),
                 over: (w, h),
             )
         } else {
             dispatch(
-                resolve_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, which_tex: which, vis_slot: self.vis_slot, keys: self.keys.items(), places: self.places.items(), nodes: self.nodes.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), kind_flags: self.kind_flags.items(), kind_uniform: self.kind_uniform.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask, place_out: mut place, stuff_a_out: mut stuff_a, stuff_b_out: mut stuff_b, stuff_c_out: mut stuff_c, shade_n_out: mut shade_n),
+                resolve_cs.bind(width: w, height: h, v: v, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, az: self.az, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qa_az: self.qa_az, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, qbc_az: self.qbc_az, il: self.i_lay, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, idx: self.store_index.items(), world: self.store_world.items(), atlas: self.atlas, qa: self.qa, qb: self.qb, qc: self.qc, smp: self.smp, patterned: patterned_mask, place_out: mut place, gbuf_out: mut gbuf),
                 over: (w, h),
             )
         }
+        label("store_hiz")
+        dispatch(
+            hiz_build_0.bind(w: w, h: h, hw: hw, hh: hh, v: v, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, place: place, world: self.store_world.items(), moves: moves, moves_n: moves_n, hiz_out: self.hiz.level_mut(0)),
+            over: (hw, hh),
+        )
+        for m in 1..self.hiz_levels {
+            let mw = max(hw >> m, 1)
+            let mh = max(hh >> m, 1)
+            dispatch(
+                hiz_downsample.bind(step: self.hiz.mip_step(m), w: mw, h: mh),
+                over: (mw, mh),
+            )
+        }
+        self.hiz_view = v
+        self.hiz_valid = true
     }
 
     /// Returns true once when a CSG-reshaped kind's replacement bricks are ready so probes can
@@ -3109,7 +3145,7 @@ impl Store {
     /// is `FINISH_WORK_MOST` or less; else as the boxes drew it, its bricks' substances. `place`
     /// and `which` are the frame's surfaces and their instances (through `v`); `stuff_a` to
     /// `stuff_c` what each is made of, written over.
-    pub fn finished<W: World>(mut self, world: W, v: View, place: Texture<Rgba32Float>, which: Texture<R32Uint>, stuff_a: mut Texture<Rgba16Float>, stuff_b: mut Texture<Rgba16Float>, stuff_c: mut Texture<Rgba16Float>, shade_n: mut Texture<Rgba16Float>) {
+    pub fn finished<W: World>(mut self, world: W, v: View, place: Texture<Rgba32Float>, which: Texture<R32Uint>, gbuf: mut TextureArray<Rgba16Float>) {
         var patterned: u32 = 0
         var heavy_patterned = false
         for k in 0..min(u32(self.finish_work.len()), KINDS) {
@@ -3126,8 +3162,8 @@ impl Store {
             return
         }
         label("store_finish")
-        let w = stuff_a.width()
-        let h = stuff_a.height()
+        let w = gbuf.width()
+        let h = gbuf.height()
         let tw = (w + FIN_TILE - 1) / FIN_TILE
         let th = (h + FIN_TILE - 1) / FIN_TILE
         let cap = max(tw * th, 1)
@@ -3138,18 +3174,15 @@ impl Store {
         self.fin_size = vec2(f32(w), f32(h))
         write(mut self.fin_counts, 0, [0; KINDS])
         dispatch(
-            finish_tiles.bind(which: which, places: self.places.items(), width: w, height: h, patterned: patterned, cap: self.fin_tile_cap, counts: mut self.fin_counts, tiles: mut self.fin_tiles),
+            finish_tiles.bind(which: which, world: self.store_world.items(), wl: self.w_lay, width: w, height: h, patterned: patterned, cap: self.fin_tile_cap, counts: mut self.fin_counts, tiles: mut self.fin_tiles),
             groups: (tw, th, 1),
         )
         dispatch(
             finish_args.bind(counts: self.fin_counts.items(), cap: self.fin_tile_cap, args: mut self.fin_args),
             over: KINDS * (1 + FIN_SLICES),
         )
-        if self.fin_a.width() != w || self.fin_a.height() != h {
-            self.fin_a = texture(width: w, height: h)
-            self.fin_b = texture(width: w, height: h)
-            self.fin_c = texture(width: w, height: h)
-            self.fin_n = texture(width: w, height: h)
+        if self.fin_gbuf.width() != w || self.fin_gbuf.height() != h {
+            self.fin_gbuf = texture_array(width: w, height: h, layers: 4)
             self.fin_which = texture(width: w, height: h)
             self.fin_kept = false
             self.fin_warm = false
@@ -3181,20 +3214,20 @@ impl Store {
         let need_slice = !self.fin_warm || w * h > 1200000 || heavy_moved
         if need_slice {
             for s in 0..FIN_SLICES {
-                var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: s > 0 || !self.all_patterned), v: v, place: place, which: which, reuse: reuse, same_view: same_view, fresh: fresh, inv_size: inv_size, sliced: true, slice: s }
+                var fp = FinishPass { store: self, pass: begin_array_pass4(mut gbuf, GBUF_A, GBUF_B, GBUF_C, GBUF_N, clear: vec4(0.0), keep: s > 0 || !self.all_patterned), v: v, place: place, which: which, reuse: reuse, same_view: same_view, fresh: fresh, inv_size: inv_size, sliced: true, slice: s }
                 world.each(0, mut fp)
                 fp.pass.end()
             }
         } else {
-            var fp = FinishPass { store: self, pass: begin_pass4(mut stuff_a, mut stuff_b, mut stuff_c, mut shade_n, clear: vec4(0.0), keep: !self.all_patterned), v: v, place: place, which: which, reuse: reuse, same_view: same_view, fresh: fresh, inv_size: inv_size, sliced: false, slice: 0 }
+            var fp = FinishPass { store: self, pass: begin_array_pass4(mut gbuf, GBUF_A, GBUF_B, GBUF_C, GBUF_N, clear: vec4(0.0), keep: !self.all_patterned), v: v, place: place, which: which, reuse: reuse, same_view: same_view, fresh: fresh, inv_size: inv_size, sliced: false, slice: 0 }
             world.each(0, mut fp)
             fp.pass.end()
         }
         if !jitter_unreusable {
-            copy_texture(from: stuff_a.level(0), to: self.fin_a.level_mut(0))
-            copy_texture(from: stuff_b.level(0), to: self.fin_b.level_mut(0))
-            copy_texture(from: stuff_c.level(0), to: self.fin_c.level_mut(0))
-            copy_texture(from: shade_n.level(0), to: self.fin_n.level_mut(0))
+            copy_texture(from: gbuf.layer(GBUF_A), to: self.fin_gbuf.layer_mut(GBUF_A))
+            copy_texture(from: gbuf.layer(GBUF_B), to: self.fin_gbuf.layer_mut(GBUF_B))
+            copy_texture(from: gbuf.layer(GBUF_C), to: self.fin_gbuf.layer_mut(GBUF_C))
+            copy_texture(from: gbuf.layer(GBUF_N), to: self.fin_gbuf.layer_mut(GBUF_N))
             copy_texture(from: which.level(0), to: self.fin_which.level_mut(0))
             self.fin_kept = true
         } else {
@@ -3220,7 +3253,7 @@ impl Store {
         }
         if self.sun_way != way || self.sun_made != self.placed_version || self.clear_version != self.trees_version {
             let ways = self.in_each(way, true)
-            write(mut self.ways, 0, ways)
+            write(mut self.store_world, self.w_lay.ways, ways)
             self.sun_way = way
             self.sun_made = self.placed_version
             self.shadows_made(way)
@@ -3256,7 +3289,7 @@ impl Store {
         draw(
             pass,
             cover,
-            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, shadows: self.shadows.items(), wide: self.sun_wide.items(), places: self.places.items(), ways: self.ways.items(), trees: self.trees.items(), lit_bits: self.clear.items(), clear_at: self.clear_at.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, moved_lo: moved_lo, moved_hi: moved_hi, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, kept: self.kept.items(), used: mut self.used, asks: mut self.asks, atlas: self.atlas, smp: self.smp),
+            sun_through.bind(v: v, way: way, tan: tan, origin: self.origin, fine: self.fine, bias: bias, mask: self.buckets - 1, frame: self.frame, ax: self.ax, ay: self.ay, az: self.az, sun: self.sun, sun_buf: self.store_sun.items(), sl: self.s_lay, world: self.store_world.items(), wl: self.w_lay, il: self.i_lay, ql: self.q_lay, place: place, last_sun: self.last_sun, last_place: self.last_place, lv: self.last_view, reuse: if reuse { 1 } else { 0 }, same_view: if same_pixel { 1 } else { 0 }, fresh: fresh, moved: if self.moved_at > self.last_frame { 1 } else { 0 }, moved_lo: moved_lo, moved_hi: moved_hi, last_frame: self.last_frame, stride: stride, ox: ox, oy: oy, last_stride: self.last_sun_stride, last_ox: self.last_sun_ox, last_oy: self.last_sun_oy, idx: mut self.store_index, queues: mut self.store_queues, atlas: self.atlas, smp: self.smp),
             vertices: 3,
         )
         pass.end()
@@ -3297,6 +3330,7 @@ impl Store {
             self.trees_sent = false
         }
         self.forgot()
+        self.flush_pack_upload(world)
         let had_pins = self.pins_sent * PIN_WORDS < u32(self.pins.len())
         if self.last_same_view && self.last_over == 0 && !had_pins && self.loaded() && self.frame >= self.tend_ready_frame {
             if self.settled_frames >= 6 && self.last_asked == 0 && self.moved_at + 1 < self.frame && self.frame % 8 != 0 {
@@ -3310,14 +3344,14 @@ impl Store {
         label("store_seen")
         // (In bands of rows, each a share of the GPU's step at the most: every point the bound,
         // the most instances listed where it is.)
-        let sw = kernel_work(store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, index: self.kept.items(), parts: self.parts.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts))
+        let sw = kernel_work(store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues))
         let half_x = (u32(v.size.x) + 1) / 2
         let half_y = (u32(v.size.y) + 1) / 2
         let seen_rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 3.6 / ((f32(sw) + 200.0) * f32(half_x))), 1)
         var seen_row: u32 = 0
         while seen_row < half_y {
             dispatch(
-                store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, index: self.kept.items(), parts: self.parts.items(), used: mut self.used, asks: mut self.asks, counts: mut self.counts),
+                store_seen.bind(v: v, pixel: v.pixel(), bias: bias, blend: 0, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues),
                 over: (half_x, min(seen_rows, half_y - seen_row)),
                 origin: (0, seen_row),
             )
@@ -3325,14 +3359,14 @@ impl Store {
         }
         // (In bands of rows, each a share of the GPU's step at the most: every pixel an outline is
         // the bound, and few are.)
-        let ow = kernel_work(store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, index: self.kept.items(), parts: self.parts.items(), used: mut self.used, asks: mut self.asks))
+        let ow = kernel_work(store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues))
         let across = u32(v.size.x)
         let down = u32(v.size.y)
         let rows = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE * 3.6 / ((f32(ow) + 200.0) * f32(across))) / 8, 1) * 8
         var row: u32 = 0
         while row < down {
             dispatch(
-                store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, near: self.near.items(), places: self.places.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), place: place, index: self.kept.items(), parts: self.parts.items(), used: mut self.used, asks: mut self.asks),
+                store_outline.bind(v: v, pixel: v.pixel(), bias: bias, origin: self.origin, fine: self.fine, mask: mask, frame: self.frame, grid: self.grid, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), place: place, idx: mut self.store_index, queues: mut self.store_queues),
                 over: (across, min(rows, down - row)),
                 origin: (0, row),
             )
@@ -3345,12 +3379,12 @@ impl Store {
         }
         self.frame_most = take_most
         label("store_take")
-        dispatch(store_ranked.bind(asks: self.asks.items(), ranks: mut self.ranks), over: ASKS)
-        dispatch(store_cut.bind(most: take_most, state: self.state.items(), ranks: mut self.ranks), over: 1)
-        dispatch(store_queue.bind(most: take_most, turn: 0, asks: mut self.asks, ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
-        dispatch(store_queue.bind(most: take_most, turn: 1, asks: mut self.asks, ranks: self.ranks.items(), jobs: mut self.jobs, state: mut self.state, counts: mut self.counts), over: ASKS)
+        dispatch(store_ranked.bind(ql: self.q_lay, queues: mut self.store_queues), over: ASKS)
+        dispatch(store_cut.bind(most: take_most, ql: self.q_lay, queues: mut self.store_queues), over: 1)
+        dispatch(store_queue.bind(most: take_most, turn: 0, ql: self.q_lay, queues: mut self.store_queues), over: ASKS)
+        dispatch(store_queue.bind(most: take_most, turn: 1, ql: self.q_lay, queues: mut self.store_queues), over: ASKS)
         self.baked(world)
-        self.reads.push(read(self.counts.items()))
+        self.reads.push(read(self.store_queues.span(self.q_lay.counts, COUNTS)))
         self.read_frames.push(frame)
     }
 
@@ -3362,6 +3396,7 @@ impl Store {
         }
         self.frame += 1
         self.forgot()
+        self.flush_pack_upload(world)
         self.pinned(self.most)
         self.frame_most = self.most
         self.baked(world)
@@ -3378,11 +3413,15 @@ impl Store {
             self.ensure_stuff_ready()
             self.sun_stale = SUN_FRESH
             self.slotted_dirty = true
+            self.hiz_valid = false
+            if self.pack_pending {
+                self.pack_discard = true
+            }
             self.last_over = 1
             self.tend_ready_frame = self.frame + 12
             label("store_forgot")
             for j in 0..(u32(self.forgets.len()) / 2) {
-                dispatch(store_forgot.bind(lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], origin: self.origin, fine: self.fine, slots: self.slots, mask: self.buckets - 1, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: self.slots)
+                dispatch(store_forgot.bind(lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], origin: self.origin, fine: self.fine, slots: self.slots, mask: self.buckets - 1, il: self.i_lay, idx: mut self.store_index), over: self.slots)
             }
             self.forgets = Vec::new()
         }
@@ -3415,10 +3454,71 @@ impl Store {
             self.pins = Vec::new()
             self.pins_sent = 0
         }
-        write(mut self.jobs, 0, jobs)
-        write(mut self.state, 1, [n])
-        write(mut self.ranks, 0, [0; RANKS + 1])
-        write(mut self.counts, 0, [0; COUNTS])
+        write(mut self.store_queues, self.q_lay.jobs, jobs)
+        write(mut self.store_queues, self.q_lay.state + 1, [n])
+        write(mut self.store_queues, self.q_lay.ranks, [0; RANKS + 1])
+        write(mut self.store_queues, self.q_lay.counts, [0; COUNTS])
+    }
+
+    /// Completes any pending async packed `R16Float` 3D atlas upload on `!features().r16float_storage`
+    /// devices before `store_seen`/`store_take` or early-return cadencing runs.
+    fn flush_pack_upload<W: World>(mut self, world: W) {
+        if features().r16float_storage || !self.pack_pending {
+            return
+        }
+        if self.pack_read.len() == 0 {
+            self.pack_pending = false
+            self.pack_discard = false
+            return
+        }
+        match self.pack_read[0].poll() {
+            None => {},
+            Some(Err(_)) => {
+                let _ = self.pack_read.remove(0)
+                self.pack_pending = false
+                self.pack_discard = false
+            },
+            Some(Ok(words)) => {
+                let _ = self.pack_read.remove(0)
+                self.pack_pending = false
+                if !self.pack_discard {
+                    var any_job = false
+                    label("store_pack_upload")
+                    for j in 0..self.pack_count {
+                        let o = j * JOB_WORDS
+                        if words[o] != 0 {
+                            any_job = true
+                            let slot = words[o + 2]
+                            let sx = (slot % self.ax) * TEX
+                            let sy = ((slot / self.ax) % self.ay) * TEX
+                            let sz = (slot / (self.ax * self.ay)) * TEX
+                            for dz in 0..TEX {
+                                copy_buffer_to_texture3d_slice(
+                                    from: self.far_packed.span(j * PACK_BRICK_U32 + dz * PACK_SLICE_U32, PACK_SLICE_U32),
+                                    to: mut self.atlas,
+                                    x: sx,
+                                    y: sy,
+                                    z: sz + dz,
+                                    width: TEX,
+                                    height: TEX,
+                                )
+                            }
+                        }
+                    }
+                    if any_job {
+                        let mask = self.buckets - 1
+                        copy(from: self.pack_jobs.span(0, self.pack_count * JOB_WORDS), to: self.store_queues.span_mut(self.q_lay.jobs, self.pack_count * JOB_WORDS))
+                        copy(from: self.pack_oct.span(0, self.pack_count), to: self.store_queues.span_mut(self.q_lay.oct_mask, self.pack_count))
+                        dispatch(store_put.bind(mask: mask, il: self.i_lay, ql: self.q_lay, queues: mut self.store_queues, idx: mut self.store_index), over: self.pack_count)
+                        dispatch(store_parts.bind(most: self.pack_count, ax: self.ax, ay: self.ay, atlas: self.atlas, origin: self.origin, fine: self.fine, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues), over: self.pack_count * 8)
+                        self.doing = K_THIN
+                        world.each(0, mut self)
+                        self.slotted_dirty = true
+                    }
+                }
+                self.pack_discard = false
+            },
+        }
     }
 
     /// The frame's jobs taken and baked, each from its kind's own field: listed by kind, each
@@ -3428,10 +3528,14 @@ impl Store {
         self.flush_trees()
         self.ensure_stuff_ready()
         let mask = self.buckets - 1
-        let take_most = max(self.frame_most, 1)
+        let direct_r16 = features().r16float_storage
+        if !direct_r16 && self.pack_pending {
+            return
+        }
+        let take_most = if direct_r16 { max(self.frame_most, 1) } else { min(max(self.frame_most, 1), PACK_JOBS) }
         // The jobs listed by (kind, LOD tier), and each kind's kernels' runs sized by its own field's work.
-        write(mut self.job_count, 0, [0; KINDS * BUCKETS])
-        dispatch(store_sorted.bind(most: take_most, kinds: self.laid, boxes: self.boxes.items(), origin: self.origin, fine: self.fine, jobs: mut self.jobs, listed: mut self.job_count, lists: mut self.lists, oct_mask: mut self.oct_mask, thin_mask: mut self.thin_mask), over: take_most)
+        write(mut self.store_queues, self.q_lay.job_count, [0; KINDS * BUCKETS])
+        dispatch(store_sorted.bind(most: take_most, kinds: self.laid, wl: self.w_lay, ql: self.q_lay, world: self.store_world.items(), origin: self.origin, fine: self.fine, queues: mut self.store_queues), over: take_most)
         self.descs = Vec::new()
         self.doing = SIZING
         world.each(0, mut self)
@@ -3440,12 +3544,14 @@ impl Store {
             panic("engine::march::store: a frame's bake takes more than `RUNS` runs")
         }
         if runs > 0 {
-            write(mut self.run_descs, 0, self.descs)
-            dispatch(store_runs.bind(count: runs, descs: self.run_descs.items(), listed: self.job_count.items(), args: mut self.run_args), over: runs)
+            write(mut self.store_queues, self.q_lay.run_descs, self.descs)
+            dispatch(store_runs.bind(count: runs, ql: self.q_lay, queues: self.store_queues.items(), args: mut self.run_args), over: runs)
         }
-        dispatch(store_take.bind(frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, used: mut self.used, parts: mut self.parts, keys: mut self.keys, jobs: mut self.jobs, state: mut self.state, counts: mut self.counts, kinds: self.laid, boxes: self.boxes.items(), kind_flags: self.kind_flags.items(), origin: self.origin, fine: self.fine, kind_of: mut self.kind_of, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: take_most)
-        dispatch(store_drop.bind(mask: mask, jobs: self.jobs.items(), index: mut self.kept, seen: mut self.index), over: take_most)
-        dispatch(store_put.bind(mask: mask, jobs: mut self.jobs, keys: mut self.keys, used: mut self.used, index: mut self.kept, seen: mut self.index, counts: mut self.counts, qa_of: mut self.qa_of, qbc_of: mut self.qbc_of, qa_owner: mut self.qa_owner, qb_owner: mut self.qb_owner, qc_owner: mut self.qc_owner, stuff_map: mut self.stuff_map), over: take_most)
+        dispatch(store_take.bind(frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, origin: self.origin, fine: self.fine, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues), over: take_most)
+        dispatch(store_drop.bind(mask: mask, il: self.i_lay, ql: self.q_lay, queues: self.store_queues.items(), idx: mut self.store_index), over: take_most)
+        if direct_r16 {
+            dispatch(store_put.bind(mask: mask, il: self.i_lay, ql: self.q_lay, queues: mut self.store_queues, idx: mut self.store_index), over: take_most)
+        }
         label("store_bake")
         self.doing = K_LIVE
         world.each(0, mut self)
@@ -3461,18 +3567,30 @@ impl Store {
         world.each(0, mut self)
         self.doing = K_FAR_COARSE
         world.each(0, mut self)
-        dispatch(store_parts.bind(jobs: self.jobs.items(), oct_mask: self.oct_mask.items(), most: take_most, ax: self.ax, ay: self.ay, atlas: self.atlas, origin: self.origin, fine: self.fine, kind_of: self.kind_of.items(), kind_flags: self.kind_flags.items(), boxes: self.boxes.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), parts: mut self.parts, tight: mut self.tight, thin_mask: mut self.thin_mask), over: take_most * 8)
-        self.doing = K_THIN
-        world.each(0, mut self)
-        self.slotted_dirty = true
-        self.doing = K_STUFF
-        world.each(0, mut self)
+        if direct_r16 {
+            dispatch(store_parts.bind(most: take_most, ax: self.ax, ay: self.ay, atlas: self.atlas, origin: self.origin, fine: self.fine, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues), over: take_most * 8)
+            self.doing = K_THIN
+            world.each(0, mut self)
+            self.slotted_dirty = true
+            self.doing = K_STUFF
+            world.each(0, mut self)
+        } else {
+            dispatch(store_far_pack.bind(most: take_most, ql: self.q_lay, queues: self.store_queues.items(), far_f32: self.far_f32.items(), far_packed: mut self.far_packed), over: take_most * PACK_PER_BRICK)
+            self.doing = K_STUFF
+            world.each(0, mut self)
+            copy(from: self.store_queues.span(self.q_lay.jobs, take_most * JOB_WORDS), to: self.pack_jobs.span_mut(0, take_most * JOB_WORDS))
+            copy(from: self.store_queues.span(self.q_lay.oct_mask, take_most), to: self.pack_oct.span_mut(0, take_most))
+            self.pack_read.push(read(self.pack_jobs.span(0, take_most * JOB_WORDS)))
+            self.pack_pending = true
+            self.pack_discard = false
+            self.pack_count = take_most
+        }
     }
 
     /// Whether the store has finished loading and had 6 consecutive frames with zero asked/taken
     /// bricks and zero coarse late pixels (and fresh sun shadows when the scene is static).
     pub fn settled(self) -> bool {
-        self.settled_frames >= 6 && (self.sun_stale == 0 || self.moved_at + 2 >= self.frame)
+        self.settled_frames >= 6 && !self.pack_pending && (self.sun_stale == 0 || self.moved_at + 2 >= self.frame)
     }
 
     /// Resets the settled streak (e.g., when switching to a new camera view or pose in a batch).
@@ -3575,10 +3693,10 @@ impl Store {
 }
 
 /// Single-pass finish sink: draws every patterned kind's active 16x16 tiles into one open
-/// `Pass4` over `stuff_a/b/c` and tangent-space normal tilt `shade_n`.
+/// `ArrayPass4` over `gbuf` layers `0..3` (`stuff_a/b/c` and tangent-space normal tilt `shade_n`).
 borrow struct FinishPass {
     store: borrow Store,
-    pass: Pass4<Rgba16Float, Rgba16Float, Rgba16Float, Rgba16Float>,
+    pass: ArrayPass4<Rgba16Float>,
     v: View,
     place: borrow Texture<Rgba32Float>,
     which: borrow Texture<R32Uint>,
@@ -3606,7 +3724,7 @@ impl Things for FinishPass {
             draw(
                 self.pass,
                 vs,
-                finish_fs.bind(m: m, kind: k, v: self.v, place: self.place, which: self.which, places: self.store.places.items(), reuse: self.reuse, frame: self.store.frame, lv: self.store.fin_last_view, last_place: self.store.last_place, last_which: self.store.fin_which, last_a: self.store.fin_a, last_b: self.store.fin_b, last_c: self.store.fin_c, last_n: self.store.fin_n, origin: self.store.origin, fine: self.store.fine, ax: self.store.ax, ay: self.store.ay, az: self.store.az, keys: self.store.keys.items(), atlas: self.store.atlas, smp: self.store.smp, vis_slot: self.store.vis_slot, strain: self.store.strain, has_strain: if self.store.joined_any { 1 } else { 0 }, same_view: self.same_view, fresh: self.fresh),
+                finish_fs.bind(m: m, kind: k, v: self.v, place: self.place, which: self.which, world: self.store.store_world.items(), wl: self.store.w_lay, reuse: self.reuse, frame: self.store.frame, lv: self.store.fin_last_view, last_place: self.store.last_place, last_which: self.store.fin_which, last_gbuf: self.store.fin_gbuf, origin: self.store.origin, fine: self.store.fine, ax: self.store.ax, ay: self.store.ay, az: self.store.az, idx: self.store.store_index.items(), il: self.store.i_lay, atlas: self.store.atlas, smp: self.store.smp, vis_slot: self.store.vis_slot, strain: self.store.strain, has_strain: if self.store.joined_any { 1 } else { 0 }, same_view: self.same_view, fresh: self.fresh),
                 indirect: self.store.fin_args.at(arg_i),
             )
         }
@@ -3639,17 +3757,30 @@ impl Things for Store {
             let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
             let n = TEX * TEX * TEX
             if m.field.parts() > 1 {
-                let lw = kernel_work(store_live.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), out_live: mut self.job_live))
+                let lw = kernel_work(store_live.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, ql: self.q_lay, queues: mut self.store_queues))
                 self.sized(k, K_LIVE, 3, clamp(u32(step / (f32(lw) + 200.0)), 1, JOBS), 1)
             } else {
                 self.run_count[k * KERNELS + K_LIVE] = 0
             }
-            let pw0 = kernel_work(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: 0, first: 0, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask))
-            let pw1 = kernel_work(store_prep_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask))
-            let pw2 = kernel_work(store_prep_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask))
-            let fw0 = kernel_work(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, bucket: 0, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), out: mut self.atlas))
-            let fw1 = kernel_work(store_far_mid.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), out: mut self.atlas))
-            let fw2 = kernel_work(store_far_coarse.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), out: mut self.atlas))
+            let pw0 = kernel_work(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: 0, first: 0, wl: self.w_lay, ql: self.q_lay, world: self.store_world.items(), queues: mut self.store_queues))
+            let pw1 = kernel_work(store_prep_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, wl: self.w_lay, ql: self.q_lay, world: self.store_world.items(), queues: mut self.store_queues))
+            let pw2 = kernel_work(store_prep_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, wl: self.w_lay, ql: self.q_lay, world: self.store_world.items(), queues: mut self.store_queues))
+            let direct_r16 = features().r16float_storage
+            let fw0 = if direct_r16 {
+                kernel_work(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, bucket: 0, first: 0, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), out: mut self.atlas))
+            } else {
+                kernel_work(store_far_buf_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: 0, first: 0, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), far_f32: mut self.far_f32))
+            }
+            let fw1 = if direct_r16 {
+                kernel_work(store_far_mid.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), out: mut self.atlas))
+            } else {
+                kernel_work(store_far_buf_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), far_f32: mut self.far_f32))
+            }
+            let fw2 = if direct_r16 {
+                kernel_work(store_far_coarse.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: 0, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), out: mut self.atlas))
+            } else {
+                kernel_work(store_far_buf_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), far_f32: mut self.far_f32))
+            }
             if fw0 == fw1 && fw1 == fw2 && pw0 == pw1 && pw1 == pw2 {
                 // No LOD octave stripping on this kind: collapse all 3 LOD tiers into bucket 3 (all)
                 // to skip 4 always-redundant indirect dispatches per simple kind every frame.
@@ -3668,14 +3799,14 @@ impl Things for Store {
                 self.sized(k, K_FAR_COARSE, 2, clamp(u32(step / ((f32(fw2) + 200.0) * f32(n))), 1, JOBS), n)
             }
             if m.field.parts() > 1 {
-                let tw = kernel_work(store_thin.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), thin_mask: self.thin_mask.items(), parts: mut self.parts, tight: mut self.tight))
+                let tw = kernel_work(store_thin.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: mut self.store_index))
                 self.sized(k, K_THIN, 2, clamp(u32(step / ((f32(tw) + 200.0) * 8.0)), 1, JOBS), 8)
             } else {
                 self.run_count[k * KERNELS + K_THIN] = 0
             }
             if k < KINDS && (self.kind_flags_cpu[k] & KIND_UNIFORM) == 0 {
                 let sn = STUFF_TEX * STUFF_TEX * STUFF_TEX
-                let sw = kernel_work(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, kind: k, first: 0, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
+                let sw = kernel_work(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, kind: k, first: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
                 self.sized(k, K_STUFF, 3, clamp(u32(step / ((f32(sw) + 200.0) * f32(sn))), 1, JOBS), sn)
             } else {
                 self.run_count[k * KERNELS + K_STUFF] = 0
@@ -3685,29 +3816,47 @@ impl Things for Store {
         let o = k * KERNELS + self.doing
         let at = self.run_first[o]
         let per = self.run_per[o]
-        let cap = max(self.frame_most, 1)
+        let cap = if !features().r16float_storage && self.doing == K_THIN {
+            self.pack_count
+        } else if features().r16float_storage {
+            max(self.frame_most, 1)
+        } else {
+            min(max(self.frame_most, 1), PACK_JOBS)
+        }
         for r in 0..self.run_count[o] {
             let first = r * per
             let run_jobs = min(per, cap - first)
             let fine_bucket = if self.run_count[k * KERNELS + K_PREP_MID] == 0 { 3 } else { 0 }
             if self.doing == K_LIVE {
-                dispatch(store_live.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), out_live: mut self.job_live), groups: self.run_args.at(at + r), most: max((run_jobs + 63) / 64, 1))
+                dispatch(store_live.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, ql: self.q_lay, queues: mut self.store_queues), groups: self.run_args.at(at + r), most: max((run_jobs + 63) / 64, 1))
             } else if self.doing == K_PREP_FINE {
-                dispatch(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: fine_bucket, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
+                dispatch(store_prep_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: fine_bucket, first: first, wl: self.w_lay, ql: self.q_lay, world: self.store_world.items(), queues: mut self.store_queues), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else if self.doing == K_PREP_MID {
-                dispatch(store_prep_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
+                dispatch(store_prep_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, wl: self.w_lay, ql: self.q_lay, world: self.store_world.items(), queues: mut self.store_queues), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else if self.doing == K_PREP_COARSE {
-                dispatch(store_prep_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, boxes: self.boxes.items(), listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: mut self.oct_f, oct_mask: mut self.oct_mask), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
+                dispatch(store_prep_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, wl: self.w_lay, ql: self.q_lay, world: self.store_world.items(), queues: mut self.store_queues), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else if self.doing == K_FAR_FINE {
-                dispatch(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, bucket: fine_bucket, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                if features().r16float_storage {
+                    dispatch(store_far_fine.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, bucket: fine_bucket, first: first, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                } else {
+                    dispatch(store_far_buf_fine.bind(m: m, origin: self.origin, fine: self.fine, kind: k, bucket: fine_bucket, first: first, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), far_f32: mut self.far_f32), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                }
             } else if self.doing == K_FAR_MID {
-                dispatch(store_far_mid.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                if features().r16float_storage {
+                    dispatch(store_far_mid.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                } else {
+                    dispatch(store_far_buf_mid.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), far_f32: mut self.far_f32), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                }
             } else if self.doing == K_FAR_COARSE {
-                dispatch(store_far_coarse.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), job_live: self.job_live.items(), oct_f: self.oct_f.items(), oct_mask: self.oct_mask.items(), trees: self.trees.items(), cells: self.cells.items(), nodes: self.nodes.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                if features().r16float_storage {
+                    dispatch(store_far_coarse.bind(m: m, origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, kind: k, first: first, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                } else {
+                    dispatch(store_far_buf_coarse.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, ql: self.q_lay, wl: self.w_lay, queues: self.store_queues.items(), world: self.store_world.items(), far_f32: mut self.far_f32), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                }
             } else if self.doing == K_THIN {
-                dispatch(store_thin.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), thin_mask: self.thin_mask.items(), parts: mut self.parts, tight: mut self.tight), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
+                dispatch(store_thin.bind(m: m, origin: self.origin, fine: self.fine, kind: k, first: first, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: mut self.store_index), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else {
-                dispatch(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, kind: k, first: first, listed: self.job_count.items(), lists: self.lists.items(), jobs: self.jobs.items(), qa_of: self.qa_of.items(), qbc_of: self.qbc_of.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_TEX * STUFF_TEX * STUFF_TEX + 63) / 64, 1))
+                dispatch(store_stuff.bind(m: m, origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, kind: k, first: first, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_TEX * STUFF_TEX * STUFF_TEX + 63) / 64, 1))
             }
         }
     }

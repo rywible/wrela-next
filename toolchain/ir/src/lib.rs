@@ -968,25 +968,12 @@ pub enum Stage {
     /// members. Returns a value whose parts at `outputs`' paths are its colours, one for each
     /// colour target in order (each written as four of its scalar: missing colour channels 0,
     /// missing alpha 1), and at `depth`'s path, if it has one, its own depth
-    /// (`@builtin(frag_depth)`), with what it promises of it.
+    /// (`@builtin(frag_depth)`).
     Fragment {
         varyings: Option<(TypeId, Vec<Varying>)>,
         outputs: Vec<FragmentColour>,
         depth: Option<Vec<u32>>,
-        promise: Option<DepthPromise>,
     },
-}
-
-/// What a fragment shader's own depth promises against its triangle's (the rasterized depth):
-/// never less, or never greater. The GPU may then test the triangle's depth before the shader
-/// runs (conservative depth). A promise is math, not a convention: which is "never nearer"
-/// depends on the draw's depth test, which lowering reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DepthPromise {
-    /// At least the triangle's.
-    Greater,
-    /// At most the triangle's.
-    Less,
 }
 
 /// One colour a fragment shader writes, to the location of its place in the list: where it is
@@ -1258,6 +1245,12 @@ impl Module {
         });
         if self.subgroups || lanes {
             out.push("subgroups".to_string());
+        }
+        let r16f_storage = self.resources.iter().any(|r| {
+            matches!(r.kind, ResourceKind::StorageTexture { format: TextureFormat::R16Float, .. })
+        });
+        if r16f_storage {
+            out.push("texture-formats-tier1".to_string());
         }
         out
     }

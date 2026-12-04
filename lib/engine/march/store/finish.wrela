@@ -1,7 +1,8 @@
 // Deferred per-pixel patterned finish pass (`Store::finished`): 16x16 screen tile classification,
 // indirect tile draw setup, temporal finish reuse, and zero-level-set surface pull.
 
-use march::baked::{BRICK, NO_SLOT, PLACE_WORDS, TEX, placing_of}
+use march::baked::{BRICK, IndexLayout, NO_SLOT, PLACE_WORDS, TEX, WorldLayout, placing_of}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::proof::{discard_proven, prove_another_kind}
 use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
@@ -12,7 +13,7 @@ use std::field::Field
 use std::gpu::{
     Atomics, ClipPosition, DrawArgs, FragCoord, GlobalId, InstanceIndex, LocalId, R16Float,
     R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots,
-    Targets4, Texture, Texture3d, VertexIndex, WorkgroupId,
+    Targets4, Texture, Texture3d, TextureArray, VertexIndex, WorkgroupId,
 }
 
 /// The most work a kind's finish may be asked at each pixel of its (`Store::finished`): over it,
@@ -55,22 +56,21 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     v: View,
     place: Texture<Rgba32Float>,
     which: Texture<R32Uint>,
-    places: [u32],
+    world: [u32],
+    wl: WorldLayout,
     reuse: u32,
     frame: u32,
     lv: View,
     last_place: Texture<Rgba32Float>,
     last_which: Texture<R32Uint>,
-    last_a: Texture<Rgba16Float>,
-    last_b: Texture<Rgba16Float>,
-    last_c: Texture<Rgba16Float>,
-    last_n: Texture<Rgba16Float>,
+    last_gbuf: TextureArray<Rgba16Float>,
     origin: vec3,
     fine: f32,
     ax: u32,
     ay: u32,
     az: u32,
-    keys: [u32],
+    idx: [u32],
+    il: IndexLayout,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
     vis_slot: Texture<Rg32Uint>,
@@ -84,7 +84,7 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     let w = which.load(x, y)
     let at = place.load(x, y)
     let i = if w > 0 { w - 1 } else { 0 }
-    let pl = placing_of(places, i)
+    let pl = placing_of(world, wl, i)
     match prove_another_kind(w == 0 || at.w <= 0.0 || pl.kind != kind) {
         Some(proof) => discard_proven(proof),
         None => {},
@@ -92,15 +92,15 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     let st = if has_strain != 0 { strain.load(x, y).xy } else { vec2(0.0) }
     let fp = v.pixel() * at.w
     // (An instance that moved since the last frame's finishes: its point then is not its point now.)
-    if reuse != 0 && st.y <= 0.0 && places[i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % max(fresh, 1) != 0 {
+    if reuse != 0 && st.y <= 0.0 && world[wl.places + i * PLACE_WORDS + 23] < frame && ((x / 8) * 5 + (y / 8) * 3 + frame) % max(fresh, 1) != 0 {
         if same_view != 0 {
             let was = last_place.load(x, y)
             if last_which.load(x, y) == w && was.w > 0.0 && abs(was.w - at.w) < FINISH_SAME * fp {
                 return Targets4 {
-                    first: last_a.load(x, y),
-                    second: last_b.load(x, y),
-                    third: last_c.load(x, y),
-                    fourth: last_n.load(x, y),
+                    first: last_gbuf.load(x, y, GBUF_A),
+                    second: last_gbuf.load(x, y, GBUF_B),
+                    third: last_gbuf.load(x, y, GBUF_C),
+                    fourth: last_gbuf.load(x, y, GBUF_N),
                 }
             }
         } else {
@@ -114,10 +114,10 @@ pub(package) fn finish_fs<M: Field<Substance>>(
                 let p_prev = lv.at + lv.ray(vec2(f32(lx), f32(ly)) + vec2(0.5)) * was.w
                 if last_which.load(lx, ly) == w && was.w > 0.0 && length(p_prev - p0) < FINISH_SAME * fp {
                     return Targets4 {
-                        first: last_a.load(lx, ly),
-                        second: last_b.load(lx, ly),
-                        third: last_c.load(lx, ly),
-                        fourth: last_n.load(lx, ly),
+                        first: last_gbuf.load(lx, ly, GBUF_A),
+                        second: last_gbuf.load(lx, ly, GBUF_B),
+                        third: last_gbuf.load(lx, ly, GBUF_C),
+                        fourth: last_gbuf.load(lx, ly, GBUF_N),
                     }
                 }
             }
@@ -134,12 +134,12 @@ pub(package) fn finish_fs<M: Field<Substance>>(
     let vis = vis_slot.load(x, y).x
     if cos_in > 0.15 && (vis & (VIS_PLANE_BIT | VIS_JOINED_BIT)) == 0 {
         let slot = vis & 524287
-        let key = keys[slot * 2] - 1
+        let key = idx[il.keys + slot * 2] - 1
         let k = (key >> 26) & 7
         let voxel = fine * f32(1 << k)
         let inv_voxel = 1.0 / voxel
         let side = voxel * f32(BRICK)
-        let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(keys[slot * 2 + 1])) * side
+        let lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(idx[il.keys + slot * 2 + 1])) * side
         let inv_dims = vec3(1.0 / f32(ax * TEX), 1.0 / f32(ay * TEX), 1.0 / f32(az * TEX))
         let s0 = vec3(f32(slot % ax), f32((slot / ax) % ay), f32(slot / (ax * ay))) * f32(TEX) + vec3(0.5)
         let f0 = slot_dist_at(q, lo, inv_voxel, s0, inv_dims, atlas, smp)
@@ -201,7 +201,8 @@ pub(package) const FIN_TILE: u32 = 16
 @compute(8, 8)
 pub(package) fn finish_tiles(
     which: Texture<R32Uint>,
-    places: [u32],
+    world: [u32],
+    wl: WorldLayout,
     width: u32,
     height: u32,
     patterned: u32,
@@ -227,7 +228,7 @@ pub(package) fn finish_tiles(
                 if x < width {
                     let w = which.load(x, y)
                     if w > 0 {
-                        let k = places[(w - 1) * PLACE_WORDS + 7]
+                        let k = world[wl.places + (w - 1) * PLACE_WORDS + 7]
                         if k < KINDS {
                             m = m | (1 << k)
                         }

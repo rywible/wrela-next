@@ -335,10 +335,8 @@ impl Colour {
 pub struct FragmentOutput {
     /// The colours, each with its path in the returned value.
     pub colours: Vec<(Colour, Vec<u32>)>,
-    /// The depth's path, from a `WithDepth` or a `WithDepthBehind`.
+    /// The depth's path, from a `WithDepth`.
     pub depth: Option<Vec<u32>>,
-    /// The depth is never nearer than the triangle's (`WithDepthBehind`).
-    pub behind: bool,
     /// It returns `Over`: its colour is drawn over the target's unless the draw says otherwise.
     pub over: bool,
 }
@@ -350,7 +348,7 @@ type Colours = (Vec<(Colour, Vec<u32>)>, bool);
 impl FragmentOutput {
     /// What a fragment shader returning `t` writes; `None` if it can't return `t`: a colour
     /// ([`Colour::of`]); an `Over` (a `vec4` to blend); a `Targets2` to `Targets8`
-    /// of colours; or a `WithDepth` or a `WithDepthBehind` of any of those and a depth.
+    /// of colours; or a `WithDepth` of any of those and a depth.
     pub fn of(p: &Program, t: TyId) -> Option<FragmentOutput> {
         let colours = |t: TyId, at: Vec<u32>| -> Option<Colours> {
             if let Some(c) = Colour::of(p, t) {
@@ -380,19 +378,18 @@ impl FragmentOutput {
             }
         };
         if let Some((colours, over)) = colours(t, Vec::new()) {
-            return Some(FragmentOutput { colours, depth: None, behind: false, over });
+            return Some(FragmentOutput { colours, depth: None, over });
         }
         match (p.lang_of_ty(t)?, p.types.kind(t)) {
-            (lang @ (Lang::WithDepth | Lang::WithDepthBehind), TyKind::Adt(_, args)) => {
+            (Lang::WithDepth, TyKind::Adt(_, args)) => {
                 let (colours, over) = colours(*args.first()?, vec![0])?;
-                let behind = lang == Lang::WithDepthBehind;
-                Some(FragmentOutput { colours, depth: Some(vec![1]), behind, over })
+                Some(FragmentOutput { colours, depth: Some(vec![1]), over })
             }
             _ => None,
         }
     }
 
-    /// Whether it gives the fragment's depth (`WithDepth`, `WithDepthBehind`).
+    /// Whether it gives the fragment's depth (`WithDepth`).
     pub fn writes_depth(&self) -> bool {
         self.depth.is_some()
     }
@@ -468,7 +465,7 @@ pub fn hides_texture_handle(p: &Program, t: TyId, within: bool, depth: u32) -> b
         return false;
     }
     match p.types.kind(t) {
-        _ if matches!(p.lang_of_ty(t), Some(Lang::Texture3dHandle | Lang::SamplerHandle)) => within,
+        _ if p.lang_of_ty(t).is_some_and(Lang::is_handle) => within,
         TyKind::Tuple(ts) => ts.iter().any(|&e| hides_texture_handle(p, e, true, depth + 1)),
         &TyKind::Array(e, _) => hides_texture_handle(p, e, true, depth + 1),
         TyKind::Adt(a, args) if p.adt(*a).lang.is_none() => {
@@ -504,8 +501,7 @@ fn holds_texture_handle(p: &Program, t: TyId, depth: u32) -> bool {
         return false;
     }
     p.fields_of(*a, args, None).into_iter().any(|ft| {
-        matches!(p.lang_of_ty(ft), Some(Lang::Texture3dHandle | Lang::SamplerHandle))
-            || holds_texture_handle(p, ft, depth + 1)
+        p.lang_of_ty(ft).is_some_and(Lang::is_handle) || holds_texture_handle(p, ft, depth + 1)
     })
 }
 
@@ -546,7 +542,7 @@ fn check_group(
                     format!("`{at}` holds a `{}` by value; a group borrows it", p.display_ty(ft)),
                 ));
             }
-        } else if lang == Some(Lang::GpuSpan) {
+        } else if matches!(lang, Some(Lang::GpuSpan | Lang::BufferHandle)) {
             if let TyKind::Adt(_, sargs) = p.types.kind(ft)
                 && let Some(&elem) = sargs.first()
             {
@@ -725,7 +721,8 @@ fn check_entry(p: &Program, f: FnId, entry: Entry, out: &mut Vec<Diagnostic>) {
         // Data passed by value travels as a uniform, so its layout must be the GPU's. Only a
         // fragment shader takes the vertex output.
         let varyings = is_varyings(p, entry, ps.ty);
-        let resource = lang.is_some_and(Lang::is_texture_or_sampler) || lang == Some(Lang::GpuSpan);
+        let resource = lang.is_some_and(Lang::is_texture_or_sampler)
+            || matches!(lang, Some(Lang::GpuSpan | Lang::BufferHandle));
         let group = is_group(p, ps.ty);
         if group {
             check_group(p, &ps.name, ps.ty, ps.span, stage, out);

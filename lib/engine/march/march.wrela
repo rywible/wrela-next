@@ -25,7 +25,7 @@ use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
 use matter::thermal::glow
 use march::caustics::{Caustics, caustics}
-use march::common::{gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
 use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, light_seen_fast, lights, lights_scattered}
 use march::post::{Post, post}
 use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
@@ -44,8 +44,8 @@ use std::gpu::{
     AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
     GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Targets2, Targets4, Texels, VertexIndex,
     WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
-    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, begin_pass, begin_pass2, begin_pass4, buffer,
-    dispatch, draw, features, label, limits, read, texture, writable_texture, write,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
+    dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
 }
 use std::hash::StateHash
 use std::io::{Pending, print}
@@ -457,6 +457,58 @@ fn tile_eye_prune<M: Field<Substance>>(
     }
 }
 
+/// Workgroup-memory fallback for `tile_eye_prune` when `features().subgroups` is false.
+@compute(8, 8)
+fn tile_eye_prune_wg<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    cw: u32,
+    sh: mut SharedAtomics<1>,
+    tile_live: mut Atomics<u32>,
+    tile_end: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        sh.store(0, 0)
+    }
+    sh.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    var cap: f32 = 0.0
+    if x < width && y < height {
+        let met = place.load(x, y).w
+        cap = if met > 0.0 { met } else { FAR }
+    }
+    if cap > 0.0 {
+        let _ = sh.max(0, bitcast_u32(cap))
+    }
+    sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        let tid = wid.x + wid.y * cw
+        let tmax = min(bitcast_f32(sh.load(0)), FAR)
+        tile_end.store(tid, bitcast_u32(tmax))
+        let d = v.ray(vec2(f32(wid.x * TILE) + 0.5 * f32(TILE), f32(wid.y * TILE) + 0.5 * f32(TILE)))
+        let sp = w.span(v.at, d)
+        let t0 = max(sp.x, 0.0)
+        let t1 = min(min(sp.y, FAR), tmax)
+        var words = vec4u(0)
+        if t1 > t0 {
+            let fp = footprint(v)
+            let lv = w.m.field.live_cone(v.at, d, vec3(0.0), TILE_REACH * fp, 0.0, t0, t1, 0.5 * fp * t1)
+            words = lv.words
+        }
+        let o = tid * 4
+        tile_live.store(o, words.x)
+        tile_live.store(o + 1, words.y)
+        tile_live.store(o + 2, words.z)
+        tile_live.store(o + 3, words.w)
+    }
+}
+
 /// Workgroup `8x8` screen-tile shadow-beam bound pruning for `sun_within` (`again == 4`): bounds the
 /// tile's unoccluded surface origins in shared memory and evaluates `live_cone` once per tile.
 @compute(8, 8)
@@ -530,6 +582,84 @@ fn tile_sun_prune<M: Field<Substance>>(
         let _ = sh.max(5, f32_to_ord(hi_z))
         let _ = sh.max(6, bitcast_u32(max_w))
         let _ = sh.or(7, 1)
+    }
+    sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        let tid = wid.x + wid.y * cw
+        var words = vec4u(0)
+        if sh.load(7) != 0 {
+            let p_lo = vec3(ord_to_f32(sh.load(0)), ord_to_f32(sh.load(1)), ord_to_f32(sh.load(2)))
+            let p_hi = vec3(ord_to_f32(sh.load(3)), ord_to_f32(sh.load(4)), ord_to_f32(sh.load(5)))
+            let p_mid = 0.5 * (p_lo + p_hi)
+            let p_half = 0.5 * (p_hi - p_lo) + vec3(0.01)
+            let p_rad = length(p_half)
+            let eps = 0.5 * footprint(v) * bitcast_f32(sh.load(6))
+            let t_far = min(max(w.span(p_mid, way).y + p_rad, 0.0), most)
+            let lv = w.m.field.live_cone(p_mid, way, p_half, 0.0, tan, 0.0, t_far, eps)
+            words = lv.words
+        }
+        let base = tid * 4
+        tile_live.store(base, words.x)
+        tile_live.store(base + 1, words.y)
+        tile_live.store(base + 2, words.z)
+        tile_live.store(base + 3, words.w)
+    }
+}
+
+/// Workgroup-memory fallback for `tile_sun_prune` when `features().subgroups` is false.
+@compute(8, 8)
+fn tile_sun_prune_wg<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    store_sun: Texture<Rgba32Float>,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    width: u32,
+    height: u32,
+    full_w: u32,
+    full_h: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    cw: u32,
+    sh: mut SharedAtomics<8>,
+    tile_live: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        sh.store(0, 0xFFFFFFFF)
+        sh.store(1, 0xFFFFFFFF)
+        sh.store(2, 0xFFFFFFFF)
+        sh.store(3, 0)
+        sh.store(4, 0)
+        sh.store(5, 0)
+        sh.store(6, 0)
+        sh.store(7, 0)
+    }
+    sh.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    if x < width && y < height {
+        if what_of(store_sun.load(x, y)) == MISSED {
+            let px = min(x * stride + ox, full_w - 1)
+            let py = min(y * stride + oy, full_h - 1)
+            let at = place.load(px, py)
+            if at.w > 0.0 && dot(at.xyz, way) > 0.0 {
+                let fp = footprint(v) * at.w
+                let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+                let _ = sh.min(0, f32_to_ord(o.x))
+                let _ = sh.min(1, f32_to_ord(o.y))
+                let _ = sh.min(2, f32_to_ord(o.z))
+                let _ = sh.max(3, f32_to_ord(o.x))
+                let _ = sh.max(4, f32_to_ord(o.y))
+                let _ = sh.max(5, f32_to_ord(o.z))
+                let _ = sh.max(6, bitcast_u32(at.w))
+                let _ = sh.or(7, 1)
+            }
+        }
     }
     sh.barrier()
     if lid.x == 0 && lid.y == 0 {
@@ -636,6 +766,83 @@ fn tile_light_prune(
             let p_hi = vec3(ord_to_f32(sh.load(3)), ord_to_f32(sh.load(4)), ord_to_f32(sh.load(5))) + vec3(0.08)
             let n_lo = vec3(ord_to_f32(sh.load(7)), ord_to_f32(sh.load(8)), ord_to_f32(sh.load(9)))
             let n_hi = vec3(ord_to_f32(sh.load(10)), ord_to_f32(sh.load(11)), ord_to_f32(sh.load(12)))
+            let n_cnt = min(lights_n, LIGHTS_MOST)
+            for j in 0..n_cnt {
+                let l = lights[j]
+                let pw = l.power.x + l.power.y + l.power.z
+                if pw > 0.0 {
+                    let cl = clamp(l.at, p_lo, p_hi)
+                    let dv = l.at - cl
+                    let eff_d2 = max(dot(dv, dv), l.radius * l.radius)
+                    if pw > 1.0e-5 * eff_d2 {
+                        mask = mask | (1 << j)
+                    }
+                }
+            }
+        }
+        tile_lights.store(wid.x + wid.y * cw, mask)
+    }
+}
+
+/// Workgroup-memory fallback for `tile_light_prune` when `features().subgroups` is false.
+@compute(8, 8)
+fn tile_light_prune_wg(
+    v: View,
+    place: Texture<Rgba32Float>,
+    lights: [Light],
+    lights_n: u32,
+    width: u32,
+    height: u32,
+    cw: u32,
+    sh: mut SharedAtomics<13>,
+    tile_lights: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        sh.store(0, 0xFFFFFFFF)
+        sh.store(1, 0xFFFFFFFF)
+        sh.store(2, 0xFFFFFFFF)
+        sh.store(3, 0)
+        sh.store(4, 0)
+        sh.store(5, 0)
+        sh.store(6, 0)
+        sh.store(7, 0xFFFFFFFF)
+        sh.store(8, 0xFFFFFFFF)
+        sh.store(9, 0xFFFFFFFF)
+        sh.store(10, 0)
+        sh.store(11, 0)
+        sh.store(12, 0)
+    }
+    sh.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    if x < width && y < height {
+        let at = place.load(x, y)
+        if at.w > 0.0 {
+            let p = v.at + v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5)) * at.w
+            let n = at.xyz
+            let _ = sh.min(0, f32_to_ord(p.x))
+            let _ = sh.min(1, f32_to_ord(p.y))
+            let _ = sh.min(2, f32_to_ord(p.z))
+            let _ = sh.max(3, f32_to_ord(p.x))
+            let _ = sh.max(4, f32_to_ord(p.y))
+            let _ = sh.max(5, f32_to_ord(p.z))
+            let _ = sh.or(6, 1)
+            let _ = sh.min(7, f32_to_ord(n.x))
+            let _ = sh.min(8, f32_to_ord(n.y))
+            let _ = sh.min(9, f32_to_ord(n.z))
+            let _ = sh.max(10, f32_to_ord(n.x))
+            let _ = sh.max(11, f32_to_ord(n.y))
+            let _ = sh.max(12, f32_to_ord(n.z))
+        }
+    }
+    sh.barrier()
+    if lid.x == 0 && lid.y == 0 {
+        var mask: u32 = 0
+        if sh.load(6) != 0 {
+            let p_lo = vec3(ord_to_f32(sh.load(0)), ord_to_f32(sh.load(1)), ord_to_f32(sh.load(2))) - vec3(0.08)
+            let p_hi = vec3(ord_to_f32(sh.load(3)), ord_to_f32(sh.load(4)), ord_to_f32(sh.load(5))) + vec3(0.08)
             let n_cnt = min(lights_n, LIGHTS_MOST)
             for j in 0..n_cnt {
                 let l = lights[j]
@@ -887,6 +1094,32 @@ fn tiles_listed(
     }
 }
 
+/// Workgroup-memory fallback for `tiles_listed` when `features().subgroups` is false.
+@compute(8, 8)
+fn tiles_listed_wg(
+    state: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    any: mut SharedAtomics<1>,
+    tiles: mut Append<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        any.store(0, 0)
+    }
+    any.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    if x < width && y < height && what_of(state.load(x, y)) == MARCHING {
+        let _ = any.or(0, 1)
+    }
+    any.barrier()
+    if lid.x == 0 && lid.y == 0 && any.load(0) != 0 {
+        let _ = tiles.push(wid.x | (wid.y << 16))
+    }
+}
+
 /// Lists `8x8` tiles with at least one moving-field hit (`beside_met`, not sky and not a surviving
 /// store hit `HIT && s.z == MET`) so `surfaced_beside` and `moving_finish` run ONLY on active
 /// moving tiles via `tile_quad` instead of full-screen `keep: true` passes.
@@ -916,6 +1149,36 @@ fn moving_tiles_listed(
     let first = subgroup_exclusive_add(1) == 0
     if some && first {
         let _ = any.or(0, 1)
+    }
+    any.barrier()
+    if lid.x == 0 && lid.y == 0 && any.load(0) != 0 {
+        let _ = tiles.push(wid.x | (wid.y << 16))
+    }
+}
+
+/// Workgroup-memory fallback for `moving_tiles_listed` when `features().subgroups` is false.
+@compute(8, 8)
+fn moving_tiles_listed_wg(
+    eye: Texture<Rgba32Float>,
+    width: u32,
+    height: u32,
+    any: mut SharedAtomics<1>,
+    tiles: mut Append<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        any.store(0, 0)
+    }
+    any.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    if x < width && y < height {
+        let s = eye.load(x, y)
+        let ws = what_of(s)
+        if ws != MISSED && !(ws == HIT && s.z == MET) {
+            let _ = any.or(0, 1)
+        }
     }
     any.barrier()
     if lid.x == 0 && lid.y == 0 && any.load(0) != 0 {
@@ -1613,8 +1876,8 @@ fn min_sun(a: vec4, b: vec4) -> vec4 {
 
 /// The sky's light along `way` (unit), as the sky's cache holds it (`march::skylight::SkyCache`:
 /// its mirror map, `spec0`), the sun's disc (`star`) apart.
-fn sky_along(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Texture<Rgba16Float>, diff: Texture<Rgba16Float>, smp: Sampler, way: vec3) -> vec3 {
-    sky_specular(spec0, spec1, spec2, diff, smp, way, roughness: 0.0)
+fn sky_along(sky_maps: Texture<Rgba16Float>, smp: Sampler, way: vec3) -> vec3 {
+    sky_specular(sky_maps, smp, way, roughness: 0.0)
 }
 
 /// Empty sun occluder for media when no store/world surface is supplied.
@@ -1704,10 +1967,7 @@ fn lit_surface<M: Field<Substance>>(
     fp: f32,
     x: u32,
     y: u32,
-    stuff_a: Texture<Rgba16Float>,
-    stuff_b: Texture<Rgba16Float>,
-    stuff_c: Texture<Rgba16Float>,
-    shade_n: Texture<Rgba16Float>,
+    gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     given: bool,
     two: bool,
@@ -1718,21 +1978,21 @@ fn lit_surface<M: Field<Substance>>(
 ) -> (Substance, f32, vec2) {
     let n = at.xyz
     if given && (!two || which.load(x, y) != 0) {
-        let bm = shade_n.load(x, y)
-        return (gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y), if has_bump { bm.x } else { 0.0 }, bm.yz)
+        let bm = gbuf.load(x, y, GBUF_N)
+        return (gbuffer_substance(gbuf, x, y), if has_bump { bm.x } else { 0.0 }, bm.yz)
     }
     var live = ALL_LIVE
     if use_live {
         live = read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw)
         if given && !live.any(0, w.m.field.parts()) {
-            return (gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y), 0.0, vec2(0.0))
+            return (gbuffer_substance(gbuf, x, y), 0.0, vec2(0.0))
         }
     }
     let f0 = if use_live { w.within_live(p_raw, live) } else { w.within(p_raw) }
     if given && f0 > 0.75 * fp {
         // Foreground grain (`which == 0`, far from `moving` field): read its G-buffer substance
         // without leaking the occluded store surface's `shade_n` bump/tilt.
-        return (gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y), 0.0, vec2(0.0))
+        return (gbuffer_substance(gbuf, x, y), 0.0, vec2(0.0))
     }
     var pm = p_raw
     let cos_in = -dot(d, n)
@@ -1784,15 +2044,9 @@ fn lit<M: Field<Substance>>(
     place: Texture<Rgba32Float>,
     sun: Texture<Rgba32Float>,
     star: Sun,
-    spec0: Texture<Rgba16Float>,
-    spec1: Texture<Rgba16Float>,
-    spec2: Texture<Rgba16Float>,
-    diff: Texture<Rgba16Float>,
+    sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    stuff_a: Texture<Rgba16Float>,
-    stuff_b: Texture<Rgba16Float>,
-    stuff_c: Texture<Rgba16Float>,
-    shade_n: Texture<Rgba16Float>,
+    gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     given: const bool,
     sun_vis: Texture<Rgba16Float>,
@@ -1829,14 +2083,14 @@ fn lit<M: Field<Substance>>(
     if has_bump {
         if at.w > 0.0 {
             if given {
-                let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { shade_n.load(x, y) }
-                s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+                let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf.load(x, y, GBUF_N) }
+                s = gbuffer_substance(gbuf, x, y)
                 s.film_nm = max(bm.w, 0.0)
                 h_bump = bm.x
                 m_tilt = bm.yz
                 deep_bulk = bm.w < -0.5
             } else {
-                let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, false, false, true, tile_live, cw, use_live)
+                let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, gbuf, which, false, false, true, tile_live, cw, use_live)
                 s = s0
                 h_bump = hb
                 m_tilt = mt
@@ -1847,7 +2101,7 @@ fn lit<M: Field<Substance>>(
         let dhx = dpdx(h_bump)
         let dhy = dpdy(h_bump)
         if at.w <= 0.0 {
-            var behind = sky_background(star, spec0, smp, d)
+            var behind = sky_background(star, sky_maps, smp, d)
             if has_med {
                 let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
                 behind = behind * m_tr + m_add
@@ -1872,7 +2126,7 @@ fn lit<M: Field<Substance>>(
         }
     } else {
         if at.w <= 0.0 {
-            var behind = sky_background(star, spec0, smp, d)
+            var behind = sky_background(star, sky_maps, smp, d)
             if has_med {
                 let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, MEDIUM_FAR)
                 behind = behind * m_tr + m_add
@@ -1880,13 +2134,13 @@ fn lit<M: Field<Substance>>(
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
         if given {
-            let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { shade_n.load(x, y) }
-            s = gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+            let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf.load(x, y, GBUF_N) }
+            s = gbuffer_substance(gbuf, x, y)
             s.film_nm = max(bm.w, 0.0)
             m_tilt = bm.yz
             deep_bulk = bm.w < -0.5
         } else {
-            let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, stuff_a, stuff_b, stuff_c, shade_n, which, false, false, false, tile_live, cw, use_live)
+            let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, gbuf, which, false, false, false, tile_live, cw, use_live)
             s = s0
             m_tilt = mt
         }
@@ -2010,12 +2264,12 @@ fn lit<M: Field<Substance>>(
         }
     }
     let refl = ns * (2.0 * dot(ns, to)) - to
-    let sky_irr = sky_irradiance(diff, smp, sky_n)
+    let sky_irr = sky_irradiance(sky_maps, smp, sky_n)
     let sky_gl = if s.spec_weight() > 1.0e-5 {
         if s.roughness >= 0.78 && s.metallic < 0.01 {
             sky_irr * (1.0 / PI)
         } else {
-            sky_specular(spec0, spec1, spec2, diff, smp, refl, s.roughness)
+            sky_specular(sky_maps, smp, refl, s.roughness)
         }
     } else {
         vec3(0.0)
@@ -2024,7 +2278,7 @@ fn lit<M: Field<Substance>>(
         if s.roughness <= 0.08 && s.spec_weight() > 1.0e-5 {
             sky_gl
         } else {
-            sky_specular(spec0, spec1, spec2, diff, smp, refl, 0.04)
+            sky_specular(sky_maps, smp, refl, 0.04)
         }
     } else {
         vec3(0.0)
@@ -2092,16 +2346,13 @@ fn snell(inc: vec3, n: vec3, eta: f32) -> (vec3, bool) {
 
 /// Sky radiance along `way` including the sun's disc and roughness blur.
 fn refract_sky(
-    spec0: Texture<Rgba16Float>,
-    spec1: Texture<Rgba16Float>,
-    spec2: Texture<Rgba16Float>,
-    diff: Texture<Rgba16Float>,
+    sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
     star: Sun,
     way: vec3,
     rough: f32,
 ) -> vec3 {
-    var col = sky_specular(spec0, spec1, spec2, diff, smp, way, rough)
+    var col = sky_specular(sky_maps, smp, way, rough)
     let c = cos(max(star.size, rough * 0.08))
     if dot(way, star.way) >= c {
         col += star.light / (TAU * max(1.0 - c, 1.0e-9))
@@ -2134,6 +2385,32 @@ fn refract_tiles_listed(
     let some = subgroup_any(has_t)
     let first = subgroup_exclusive_add(1) == 0
     if some && first {
+        let _ = any.or(0, 1)
+    }
+    any.barrier()
+    if lid.x == 0 && lid.y == 0 && any.load(0) != 0 {
+        let _ = tiles.push(wid.x | (wid.y << 16))
+    }
+}
+
+/// Workgroup-memory fallback for `refract_tiles_listed` when `features().subgroups` is false.
+@compute(8, 8)
+fn refract_tiles_listed_wg(
+    hdr_in: Texture<Rgba16Float>,
+    width: u32,
+    height: u32,
+    any: mut SharedAtomics<1>,
+    tiles: mut Append<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if lid.x == 0 && lid.y == 0 {
+        any.store(0, 0)
+    }
+    any.barrier()
+    let x = wid.x * TILE + lid.x
+    let y = wid.y * TILE + lid.y
+    if x < width && y < height && hdr_in.load(x, y).w > 0.01 {
         let _ = any.or(0, 1)
     }
     any.barrier()
@@ -2175,14 +2452,9 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     hdr_in: Texture<Rgba16Float>,
     place: Texture<Rgba32Float>,
     star: Sun,
-    spec0: Texture<Rgba16Float>,
-    spec1: Texture<Rgba16Float>,
-    spec2: Texture<Rgba16Float>,
-    diff: Texture<Rgba16Float>,
+    sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    stuff_a: Texture<Rgba16Float>,
-    stuff_b: Texture<Rgba16Float>,
-    stuff_c: Texture<Rgba16Float>,
+    gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     given: const bool,
     two: const bool,
@@ -2210,7 +2482,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     let w_id = if given && two { which.load(x, y) } else { 0 }
     let from_store = given && (!two || (w_id != 0 && w_id != 0xFFFFFFFF))
     let s = if given {
-        gbuffer_substance(stuff_a, stuff_b, stuff_c, x, y)
+        gbuffer_substance(gbuf, x, y)
     } else {
         w.m.made_of_surface(p)
     }
@@ -2438,8 +2710,8 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             var e_bg = s_bg.given_off()
             e_bg += s_bg.scatters(n_bg, star.way, to_bg) * star.light * (ndl_bg * 0.7)
             let refl_bg = n_bg * (2.0 * dot(n_bg, to_bg)) - to_bg
-            let irr_bg = sky_irradiance(diff, smp, n_bg)
-            let glossy_bg = sky_specular(spec0, spec1, spec2, diff, smp, refl_bg, s_bg.roughness)
+            let irr_bg = sky_irradiance(sky_maps, smp, n_bg)
+            let glossy_bg = sky_specular(sky_maps, smp, refl_bg, s_bg.roughness)
             e_bg += s_bg.ambient(n_bg, to_bg, irr_bg, glossy_bg, glossy_bg)
             bg_rad = e_bg
         }
@@ -2450,15 +2722,15 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         let (r_b, ok_b) = snell(cur_dir, -n_exit, ior + disp)
         let dir_r = if ok_r { r_r } else { r_out }
         let dir_b = if ok_b { r_b } else { r_out }
-        let sky_r = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_r, rough_bg).x
-        let sky_g = refract_sky(spec0, spec1, spec2, diff, smp, star, r_out, rough_bg).y
-        let sky_b = refract_sky(spec0, spec1, spec2, diff, smp, star, dir_b, rough_bg).z
+        let sky_r = refract_sky(sky_maps, smp, star, dir_r, rough_bg).x
+        let sky_g = refract_sky(sky_maps, smp, star, r_out, rough_bg).y
+        let sky_b = refract_sky(sky_maps, smp, star, dir_b, rough_bg).z
         bg_rad = vec3(sky_r, sky_g, sky_b)
     } else if thick * min_sigma <= 4.0 {
         // Unexited interior ray or low-IOR air/shockwave envelope: evaluate sky refraction once
         // (grazing unexited air envelopes continue along `d` to avoid grazing silhouette seams).
         let sky_dir = if is_shimmer && !exited { d } else { r_out }
-        bg_rad = refract_sky(spec0, spec1, spec2, diff, smp, star, sky_dir, rough_bg)
+        bg_rad = refract_sky(sky_maps, smp, star, sky_dir, rough_bg)
     }
 
     // 4. Physical Beer-Lambert optical absorption and Kirchhoff volumetric thermal emission
@@ -2676,19 +2948,19 @@ fn sample_medium_bilateral(med_tex: Texture<Rgba16Float>, med_depth: Texture<R32
 
 /// The sky's light about a point, taken as alike from every way: its mean over the up and four
 /// ways round the horizon (what a medium scatters of it, `through_medium`).
-fn sky_around(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Texture<Rgba16Float>, diff: Texture<Rgba16Float>, smp: Sampler) -> vec3 {
-    var l = sky_along(spec0, spec1, spec2, diff, smp, vec3(0.0, 1.0, 0.0))
-    l += sky_along(spec0, spec1, spec2, diff, smp, vec3(1.0, 0.2, 0.0))
-    l += sky_along(spec0, spec1, spec2, diff, smp, vec3(-1.0, 0.2, 0.0))
-    l += sky_along(spec0, spec1, spec2, diff, smp, vec3(0.0, 0.2, 1.0))
-    l += sky_along(spec0, spec1, spec2, diff, smp, vec3(0.0, 0.2, -1.0))
+fn sky_around(sky_maps: Texture<Rgba16Float>, smp: Sampler) -> vec3 {
+    var l = sky_along(sky_maps, smp, vec3(0.0, 1.0, 0.0))
+    l += sky_along(sky_maps, smp, vec3(1.0, 0.2, 0.0))
+    l += sky_along(sky_maps, smp, vec3(-1.0, 0.2, 0.0))
+    l += sky_along(sky_maps, smp, vec3(0.0, 0.2, 1.0))
+    l += sky_along(sky_maps, smp, vec3(0.0, 0.2, -1.0))
     l * 0.2
 }
 
 /// The sky's light about a point (`sky_around`), once a frame, for the light's medium.
 @compute(1)
-fn sky_meaned(spec0: Texture<Rgba16Float>, spec1: Texture<Rgba16Float>, spec2: Texture<Rgba16Float>, diff: Texture<Rgba16Float>, smp: Sampler, around: mut Slots<vec4>, id: GlobalId) {
-    around[id] = vec4(sky_around(spec0, spec1, spec2, diff, smp), 0.0)
+fn sky_meaned(sky_maps: Texture<Rgba16Float>, smp: Sampler, around: mut Slots<vec4>, id: GlobalId) {
+    around[id] = vec4(sky_around(sky_maps, smp), 0.0)
 }
 
 /// The counts a frame's rays are said by (`count`), as words of `MarchSight::counts`:
@@ -2837,20 +3109,11 @@ pub struct MarchSight {
     sun_within: bool,
     /// What it drew, at its own size (the screen's over `scale`).
     pub drawn: Picture,
-    /// What each pixel's surface is made of where another way drew it (a store's boxes and plane
-    /// nodes: `Substance`'s albedo and roughness, emits and metallic, then ior, transmission,
-    /// subsurface and coat), and whether the light takes it from there (`given`).
-    pub stuff_a: Texture<Rgba16Float>,
-    pub stuff_b: Texture<Rgba16Float>,
-    pub stuff_c: Texture<Rgba16Float>,
-    /// Per-pixel bump height and packed tangent-space micro-normal tilt (`Rgba16Float`, `.x = bump`, `.yz = (du, dv)`).
-    pub shade_n: Texture<Rgba16Float>,
+    /// Packed 5-layer `Rgba16Float` G-buffer array (`GBUF_A`, `GBUF_B`, `GBUF_C`, `GBUF_N`, `GBUF_MOTION`).
+    pub gbuf: TextureArray<Rgba16Float>,
     /// Which instance of a store each pixel's surface is (its number and 1; 0 for none: drawn
     /// another way): what its finish is worked out by (`store::Store::finished`).
     pub which: Texture<R32Uint>,
-    /// Smooth-min blended world-space displacement (`prev_wp - wp`, `w = 1` on joined seams) for
-    /// temporal upscaling of moving `Joined` bodies.
-    pub motion: Texture<Rgba16Float>,
     has_motion: bool,
     occ_lo: vec3,
     occ_hi: vec3,
@@ -2945,12 +3208,8 @@ pub struct MarchSight {
 pub fn march_sight() -> MarchSight {
     MarchSight {
         drawn: picture(width: 1, height: 1),
-        stuff_a: writable_texture(width: 1, height: 1),
-        stuff_b: writable_texture(width: 1, height: 1),
-        stuff_c: writable_texture(width: 1, height: 1),
-        shade_n: writable_texture(width: 1, height: 1),
+        gbuf: writable_texture_array(width: 1, height: 1, layers: GBUF_LAYERS),
         which: texture(width: 1, height: 1),
-        motion: writable_texture(width: 1, height: 1),
         has_motion: false,
         occ_lo: vec3(1.0),
         occ_hi: vec3(-1.0),
@@ -3054,12 +3313,8 @@ impl MarchSight {
         self.drawn = picture(width, height)
         self.drawn.placed = true
         self.hdr = texture(width: width, height: height)
-        self.stuff_a = writable_texture(width: width, height: height)
-        self.stuff_b = writable_texture(width: width, height: height)
-        self.stuff_c = writable_texture(width: width, height: height)
-        self.shade_n = writable_texture(width: width, height: height)
+        self.gbuf = writable_texture_array(width: width, height: height, layers: GBUF_LAYERS)
         self.which = texture(width: width, height: height)
-        self.motion = writable_texture(width: width, height: height)
         self.state_a = writable_texture(width: width, height: height)
         self.state_b = writable_texture(width: width, height: height)
         self.sun_a = writable_texture(width: width, height: height)
@@ -3099,12 +3354,25 @@ impl MarchSight {
             self.tile_dispatch = buffer(slices)
         }
         self.tiles.clear()
+        let use_sg = features().subgroups
         if src_eye {
-            dispatch(tiles_listed.bind(state: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            if use_sg {
+                dispatch(tiles_listed.bind(state: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            } else {
+                dispatch(tiles_listed_wg.bind(state: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            }
         } else if src_a {
-            dispatch(tiles_listed.bind(state: self.sun_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            if use_sg {
+                dispatch(tiles_listed.bind(state: self.sun_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            } else {
+                dispatch(tiles_listed_wg.bind(state: self.sun_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            }
         } else {
-            dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            if use_sg {
+                dispatch(tiles_listed.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            } else {
+                dispatch(tiles_listed_wg.bind(state: self.sun_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+            }
         }
         dispatch(tile_dispatches.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_dispatch), over: slices)
     }
@@ -3373,10 +3641,17 @@ impl MarchSight {
         let sun_again: u32 = if sun_within_ok { 4 } else { 0 }
         let use_live = sun_again == 4
         if use_live {
-            dispatch(
-                tile_sun_prune.bind(w: wm, v: v, place: self.drawn.place, store_sun: self.sun_half_b, way: star.way, tan: t_tan, most: 1.0e9, width: hw, height: hh, full_w: full_w, full_h: full_h, stride: 2, ox: ox, oy: oy, cw: hcw, tile_live: mut self.tile_sun_live),
-                groups: (hcw, hch, 1),
-            )
+            if features().subgroups {
+                dispatch(
+                    tile_sun_prune.bind(w: wm, v: v, place: self.drawn.place, store_sun: self.sun_half_b, way: star.way, tan: t_tan, most: 1.0e9, width: hw, height: hh, full_w: full_w, full_h: full_h, stride: 2, ox: ox, oy: oy, cw: hcw, tile_live: mut self.tile_sun_live),
+                    groups: (hcw, hch, 1),
+                )
+            } else {
+                dispatch(
+                    tile_sun_prune_wg.bind(w: wm, v: v, place: self.drawn.place, store_sun: self.sun_half_b, way: star.way, tan: t_tan, most: 1.0e9, width: hw, height: hh, full_w: full_w, full_h: full_h, stride: 2, ox: ox, oy: oy, cw: hcw, tile_live: mut self.tile_sun_live),
+                    groups: (hcw, hch, 1),
+                )
+            }
         }
         let pass = begin_pass(mut self.sun_half_also, keep: false)
         banded_sun(pass, wm, v, self.drawn.place, self.sun_half_a, self.last_place, self.sun_half_b, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), hcw, 2, ox, oy, 0, star.way, t_tan, 1.0e9, steps, use_live, b, hw, hh)
@@ -3394,7 +3669,11 @@ impl MarchSight {
                 self.tile_dispatch = buffer(slices)
             }
             self.tiles.clear()
-            dispatch(tiles_listed.bind(state: self.sun_half_also, width: hw, height: hh, tiles: mut self.tiles), groups: (hcw, hch, 1))
+            if features().subgroups {
+                dispatch(tiles_listed.bind(state: self.sun_half_also, width: hw, height: hh, tiles: mut self.tiles), groups: (hcw, hch, 1))
+            } else {
+                dispatch(tiles_listed_wg.bind(state: self.sun_half_also, width: hw, height: hh, tiles: mut self.tiles), groups: (hcw, hch, 1))
+            }
             dispatch(tile_dispatches.bind(count: self.tiles.count(), per: per, slices: slices, args: mut self.tile_dispatch), over: slices)
             for r in 0..cont {
                 if r % 2 == 0 {
@@ -3586,10 +3865,17 @@ impl MarchSight {
         let use_eye_live = LM::ON && self.beside_met
         if LM::ON && marching && self.beside_met {
             label("march_prune")
-            dispatch(
-                tile_eye_prune.bind(w: w, v: v, place: self.drawn.place, width: width, height: height, cw: cw, tile_live: mut self.tile_eye_live, tile_end: mut self.tile_eye_end),
-                groups: (cw, ch, 1),
-            )
+            if features().subgroups {
+                dispatch(
+                    tile_eye_prune.bind(w: w, v: v, place: self.drawn.place, width: width, height: height, cw: cw, tile_live: mut self.tile_eye_live, tile_end: mut self.tile_eye_end),
+                    groups: (cw, ch, 1),
+                )
+            } else {
+                dispatch(
+                    tile_eye_prune_wg.bind(w: w, v: v, place: self.drawn.place, width: width, height: height, cw: cw, tile_live: mut self.tile_eye_live, tile_end: mut self.tile_eye_end),
+                    groups: (cw, ch, 1),
+                )
+            }
         }
         if marching {
             label("march_coarse")
@@ -3654,9 +3940,17 @@ impl MarchSight {
             }
             self.tiles.clear()
             if eye_last_a {
-                dispatch(moving_tiles_listed.bind(eye: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                if features().subgroups {
+                    dispatch(moving_tiles_listed.bind(eye: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                } else {
+                    dispatch(moving_tiles_listed_wg.bind(eye: self.state_a, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                }
             } else {
-                dispatch(moving_tiles_listed.bind(eye: self.state_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                if features().subgroups {
+                    dispatch(moving_tiles_listed.bind(eye: self.state_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                } else {
+                    dispatch(moving_tiles_listed_wg.bind(eye: self.state_b, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                }
             }
             dispatch(refract_draw_args.bind(count: self.tiles.count(), args: mut self.refract_draw), over: 1)
             let inv_size = vec2(1.0 / f32(width), 1.0 / f32(height))
@@ -3667,7 +3961,7 @@ impl MarchSight {
                 draw(sp, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), surfaced_beside.bind(w: w, v: v, eye: self.state_b, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
             }
             sp.end()
-            let fp_pass = begin_pass4(mut self.stuff_a, mut self.stuff_b, mut self.stuff_c, mut self.shade_n, keep: true)
+            let fp_pass = begin_array_pass4(mut self.gbuf, GBUF_A, GBUF_B, GBUF_C, GBUF_N, keep: true)
             if eye_last_a {
                 draw(fp_pass, tile_quad.bind(tiles: self.tiles.items(), inv_size: inv_size), moving_finish.bind(w: w, v: v, eye: self.state_a, place: self.drawn.place, occ_lo: self.occ_lo, occ_hi: self.occ_hi, tile_live: self.tile_eye_live.items(), cw: cw), indirect: self.refract_draw.at(0), cull: Cull::None)
             } else {
@@ -3736,10 +4030,17 @@ impl MarchSight {
             self.sun_last_a = false
         } else {
             if LM::ON && use_sun_live {
-                dispatch(
-                    tile_sun_prune.bind(w: w, v: v, place: self.drawn.place, store_sun: self.sun_also, way: star.way, tan: tan, most: self.sun_to, width: width, height: height, full_w: width, full_h: height, stride: 1, ox: 0, oy: 0, cw: cw, tile_live: mut self.tile_sun_live),
-                    groups: (cw, ch, 1),
-                )
+                if features().subgroups {
+                    dispatch(
+                        tile_sun_prune.bind(w: w, v: v, place: self.drawn.place, store_sun: self.sun_also, way: star.way, tan: tan, most: self.sun_to, width: width, height: height, full_w: width, full_h: height, stride: 1, ox: 0, oy: 0, cw: cw, tile_live: mut self.tile_sun_live),
+                        groups: (cw, ch, 1),
+                    )
+                } else {
+                    dispatch(
+                        tile_sun_prune_wg.bind(w: w, v: v, place: self.drawn.place, store_sun: self.sun_also, way: star.way, tan: tan, most: self.sun_to, width: width, height: height, full_w: width, full_h: height, stride: 1, ox: 0, oy: 0, cw: cw, tile_live: mut self.tile_sun_live),
+                        groups: (cw, ch, 1),
+                    )
+                }
             }
             if self.sun_on && self.sun_last_a {
                 // (Carried on from the first of the sun's two states: into the second, where the
@@ -3787,7 +4088,7 @@ impl MarchSight {
         borrow c = self.sky
         let ms = if D::ACTIVE { med_sun_frame(medium.bound(), star.way) } else { MedSun { bound: vec4(0.0, 0.0, 0.0, 1.0), axis_a: vec4(1.0, 0.0, 0.0, 0.5), axis_c: vec4(0.0, 0.0, 1.0, 0.0) } }
         if D::ACTIVE {
-            dispatch(sky_meaned.bind(spec0: c.spec0, spec1: c.spec1, spec2: c.spec2, diff: c.diff, smp: c.s, around: mut self.around), over: 1)
+            dispatch(sky_meaned.bind(sky_maps: c.maps, smp: c.s, around: mut self.around), over: 1)
             if self.med_sun.width() != MED_SUN_SIZE || self.med_sun.height() != MED_SUN_SIZE {
                 self.med_sun = writable_texture(width: MED_SUN_SIZE, height: MED_SUN_SIZE)
             }
@@ -3823,10 +4124,17 @@ impl MarchSight {
         }
         label("march_light")
         if self.lights.count > 2 {
-            dispatch(
-                tile_light_prune.bind(v: v, place: self.drawn.place, lights: self.lights.lights.items(), lights_n: self.lights.count, width: width, height: height, cw: cw, tile_lights: mut self.tile_lights),
-                groups: (cw, ch, 1),
-            )
+            if features().subgroups {
+                dispatch(
+                    tile_light_prune.bind(v: v, place: self.drawn.place, lights: self.lights.lights.items(), lights_n: self.lights.count, width: width, height: height, cw: cw, tile_lights: mut self.tile_lights),
+                    groups: (cw, ch, 1),
+                )
+            } else {
+                dispatch(
+                    tile_light_prune_wg.bind(v: v, place: self.drawn.place, lights: self.lights.lights.items(), lights_n: self.lights.count, width: width, height: height, cw: cw, tile_lights: mut self.tile_lights),
+                    groups: (cw, ch, 1),
+                )
+            }
         }
         let do_bump = if self.stuff_given && !self.two_suns {
             self.bumped
@@ -3836,13 +4144,13 @@ impl MarchSight {
         let has_caustics_u: u32 = if self.has_caustics && pf.on != 0 { 1 } else { 0 }
         let lp = begin_pass(mut self.hdr, keep: false)
         if sun_last_a {
-            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_a, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
         } else {
-            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
+            draw_lit_pass(lp, w, self.med_tex, self.med_depth, v, self.drawn.place, self.sun_b, star, c.maps, c.s, self.gbuf, self.which, self.sun_half_vis, self.sun_ox, self.sun_oy, self.lights.lights.items(), self.lights.patches.items(), self.lights.count, self.lights.depth, pf.on, self.reflect.raw_ao, self.reflect.raw_rc, self.caustics.out, has_caustics_u, self.tile_eye_live.items(), self.tile_lights.items(), cw, self.stuff_given, self.two_suns, do_bump, D::ACTIVE, lb, width, height)
         }
         lp.end()
         if do_reflect {
-            self.reflect.apply(world.field(), occ_coarse, v, self.hdr, self.drawn.place, self.stuff_a, self.stuff_b, self.stuff_c, self.shade_n, self.which, star, self.lights.lights.items(), self.lights.count, self.stuff_given, self.two_suns, c.spec0, c.spec1, c.spec2, c.diff, c.s, pf)
+            self.reflect.apply(world.field(), occ_coarse, v, self.hdr, self.drawn.place, self.gbuf, self.which, star, self.lights.lights.items(), self.lights.count, self.stuff_given, self.two_suns, c.maps, c.s, pf)
         }
         let do_refract = if self.stuff_given && !self.two_suns {
             self.transmissive
@@ -3861,27 +4169,35 @@ impl MarchSight {
             let inv_size = vec2(1.0 / f32(width), 1.0 / f32(height))
             if do_reflect {
                 copy_texture(from: self.reflect.out.level(0), to: self.hdr_b.level_mut(0))
-                dispatch(refract_tiles_listed.bind(hdr_in: self.reflect.out, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                if features().subgroups {
+                    dispatch(refract_tiles_listed.bind(hdr_in: self.reflect.out, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                } else {
+                    dispatch(refract_tiles_listed_wg.bind(hdr_in: self.reflect.out, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                }
                 dispatch(refract_draw_args.bind(count: self.tiles.count(), args: mut self.refract_draw), over: 1)
                 let rp = begin_pass(mut self.hdr_b, keep: true)
-                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.reflect.out, self.drawn.place, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
+                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.reflect.out, self.drawn.place, star, c.maps, c.s, self.gbuf, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
                 rp.end()
             } else {
                 copy_texture(from: self.hdr.level(0), to: self.hdr_b.level_mut(0))
-                dispatch(refract_tiles_listed.bind(hdr_in: self.hdr, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                if features().subgroups {
+                    dispatch(refract_tiles_listed.bind(hdr_in: self.hdr, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                } else {
+                    dispatch(refract_tiles_listed_wg.bind(hdr_in: self.hdr, width: width, height: height, tiles: mut self.tiles), groups: (cw, ch, 1))
+                }
                 dispatch(refract_draw_args.bind(count: self.tiles.count(), args: mut self.refract_draw), over: 1)
                 let rp = begin_pass(mut self.hdr_b, keep: true)
-                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr, self.drawn.place, star, c.spec0, c.spec1, c.spec2, c.diff, c.s, self.stuff_a, self.stuff_b, self.stuff_c, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
+                draw_refract_pass(rp, w, occ, self.med_tex, self.med_depth, v, self.hdr, self.drawn.place, star, c.maps, c.s, self.gbuf, self.which, self.tile_eye_live.items(), self.tiles.items(), inv_size, self.refract_draw, cw, self.stuff_given, self.two_suns, self.transmissive, D::ACTIVE)
                 rp.end()
             }
         }
         if self.scale > 1 {
             if do_refract {
-                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr_b, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf, self.has_motion, view(eye, screen_w, screen_h), v)
             } else if do_reflect {
-                self.up.made(self.reflect.out, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
+                self.up.made(self.reflect.out, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf, self.has_motion, view(eye, screen_w, screen_h), v)
             } else {
-                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.motion, self.has_motion, view(eye, screen_w, screen_h), v)
+                self.up.made(self.hdr, self.drawn.place, self.which, self.moves.items(), self.moves_n, self.gbuf, self.has_motion, view(eye, screen_w, screen_h), v)
             }
             if self.up.into_a {
                 self.post.apply(look, self.up.hist_b)
@@ -4259,15 +4575,9 @@ fn draw_lit_pass<M: Field<Substance>>(
     place: Texture<Rgba32Float>,
     sun: Texture<Rgba32Float>,
     star: Sun,
-    spec0: Texture<Rgba16Float>,
-    spec1: Texture<Rgba16Float>,
-    spec2: Texture<Rgba16Float>,
-    diff: Texture<Rgba16Float>,
+    sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    stuff_a: Texture<Rgba16Float>,
-    stuff_b: Texture<Rgba16Float>,
-    stuff_c: Texture<Rgba16Float>,
-    shade_n: Texture<Rgba16Float>,
+    gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     sun_vis: Texture<Rgba16Float>,
     sun_ox: u32,
@@ -4298,36 +4608,36 @@ fn draw_lit_pass<M: Field<Substance>>(
             if given {
                 if two {
                     if do_bump {
-                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: true), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: true), vertices: 3)
                     } else {
-                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: true), vertices: 3)
+                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: true), vertices: 3)
                     }
                 } else if do_bump {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
                 } else {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
                 }
             } else if do_bump {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
             } else {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
             }
         } else if given {
             if two {
                 if do_bump {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: true), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: true), vertices: 3)
                 } else {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: true), vertices: 3)
+                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: true), vertices: 3)
                 }
             } else if do_bump {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
             } else {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
+                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
             }
         } else if do_bump {
-            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
+            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
         } else {
-            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, shade_n: shade_n, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
+            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
         }
     }
 }
@@ -4344,14 +4654,9 @@ fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
     hdr_in: Texture<Rgba16Float>,
     place: Texture<Rgba32Float>,
     star: Sun,
-    spec0: Texture<Rgba16Float>,
-    spec1: Texture<Rgba16Float>,
-    spec2: Texture<Rgba16Float>,
-    diff: Texture<Rgba16Float>,
+    sky_maps: Texture<Rgba16Float>,
     smp: Sampler,
-    stuff_a: Texture<Rgba16Float>,
-    stuff_b: Texture<Rgba16Float>,
-    stuff_c: Texture<Rgba16Float>,
+    gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     tile_live: GpuSpan<u32>,
     tiles: GpuSpan<u32>,
@@ -4367,27 +4672,27 @@ fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
         if given {
             if two {
                 if store_trans {
-                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
+                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
                 } else {
-                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
+                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
                 }
             } else {
-                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
+                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
             }
         } else {
-            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
+            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
         }
     } else if given {
         if two {
             if store_trans {
-                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
+                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
             } else {
-                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
+                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
             }
         } else {
-            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
+            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
         }
     } else {
-        draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, spec0: spec0, spec1: spec1, spec2: spec2, diff: diff, smp: smp, stuff_a: stuff_a, stuff_b: stuff_b, stuff_c: stuff_c, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
+        draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
     }
 }

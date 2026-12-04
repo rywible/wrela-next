@@ -684,7 +684,7 @@ pub const HEADROOM_LIMIT: u32 = 15;
 /// program (`std::gpu::features`), in the order `wrela.features` sets their bits: WebGPU's names.
 /// None is required: a program checks before it records what needs one. A pipeline's manifest
 /// entry names the ones its shader needs (`requires`).
-pub const FEATURES: [&str; 12] = [
+pub const FEATURES: [&str; 13] = [
     "shader-f16",
     "subgroups",
     "texture-compression-bc",
@@ -697,6 +697,7 @@ pub const FEATURES: [&str; 12] = [
     "timestamp-query",
     "chromium-experimental-multi-draw-indirect",
     "indirect-first-instance",
+    "texture-formats-tier1",
 ];
 
 /// The bit of `wrela.features`' answer that says a device has feature `name` ([`FEATURES`]).

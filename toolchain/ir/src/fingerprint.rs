@@ -404,7 +404,7 @@ fn feed_stage<F: FnMut(&[u8])>(w: &mut Sink<'_, F>, s: &Stage) {
                 feed_varying(w, v);
             }
         }
-        Stage::Fragment { varyings, outputs, depth, promise } => {
+        Stage::Fragment { varyings, outputs, depth } => {
             w.tag(2);
             match varyings {
                 Some((ty, vs)) => {
@@ -435,11 +435,6 @@ fn feed_stage<F: FnMut(&[u8])>(w: &mut Sink<'_, F>, s: &Stage) {
                     }
                 }
                 None => w.tag(0),
-            }
-            match promise {
-                None => w.tag(0),
-                Some(DepthPromise::Greater) => w.tag(1),
-                Some(DepthPromise::Less) => w.tag(2),
             }
         }
     }

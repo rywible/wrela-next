@@ -385,6 +385,7 @@ impl Device {
                 "bgra8unorm-storage",
                 "indirect-first-instance",
                 "chromium-experimental-multi-draw-indirect",
+                "texture-formats-tier1",
             ];
             if raw.supportsBCTextureCompression() {
                 features.push("texture-compression-bc");

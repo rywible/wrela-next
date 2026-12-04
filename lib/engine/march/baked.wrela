@@ -20,8 +20,9 @@ use std::math::is_finite
 use picture::eye::View
 use picture::screen::encoded
 use std::gpu::{
-    Atomics, GlobalId, GpuBuffer, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float, Rgba32Float, SamplerHandle, Texels, Texture, Texture3dHandle,
-    buffer, dispatch, kernel_work, label, limits, read, writable_texture, write,
+    Atomics, BufferHandle, GlobalId, GpuBuffer, R16Float, R32Uint, Rg32Uint, Rgba8, Rgba16Float,
+    Rgba32Float, SamplerHandle, Texels, Texture, Texture3dHandle, buffer, dispatch, kernel_work,
+    label, limits, read, writable_texture, write,
 }
 use std::hash::{Hasher, StateHash}
 use std::io::{Pending, print}
@@ -72,10 +73,94 @@ pub fn curv_want(l: f32, t_pix: f32, node_plane: vec4, fine: f32) -> f32 {
     max(l, clamp(l_curv, 0.0, f32(LEVELS - 1)))
 }
 
-/// Texel 0 of survey node `node` from the flat `nodes` storage buffer.
-pub fn node_plane_of(nodes: [u32], node: u32) -> vec4 {
-    let b = node * NODE_TEXELS * 4
-    vec4(bitcast_f32(nodes[b]), bitcast_f32(nodes[b + 1]), bitcast_f32(nodes[b + 2]), bitcast_f32(nodes[b + 3]))
+/// Word offsets of all per-slot and hash-index tables packed into `Store::store_index`.
+pub struct IndexLayout: Copy + GpuData {
+    pub kept: u32,
+    pub keys: u32,
+    pub used: u32,
+    pub parts: u32,
+    pub tight: u32,
+    pub kind_of: u32,
+    pub qa_of: u32,
+    pub qbc_of: u32,
+    pub qa_owner: u32,
+    pub qb_owner: u32,
+    pub qc_owner: u32,
+    pub pad: u32,
+}
+
+/// Word offsets of all static/uploaded world and kind tables packed into `Store::store_world`.
+pub struct WorldLayout: Copy + GpuData {
+    pub boxes: u32,
+    pub trees: u32,
+    pub kind_flags: u32,
+    pub kind_uniform: u32,
+    pub plane_ranges: u32,
+    pub cells: u32,
+    pub nodes: u32,
+    pub plane_nodes: u32,
+    pub places: u32,
+    pub ways: u32,
+    pub eyes: u32,
+    pub joins: u32,
+    pub near: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+
+/// Word offsets of all brick-ask and bake-queue tables packed into `Store::store_queues`.
+pub struct QueueLayout: Copy + GpuData {
+    pub asks: u32,
+    pub jobs: u32,
+    pub state: u32,
+    pub ranks: u32,
+    pub counts: u32,
+    pub job_count: u32,
+    pub lists: u32,
+    pub job_live: u32,
+    pub oct_f: u32,
+    pub oct_mask: u32,
+    pub thin_mask: u32,
+    pub run_descs: u32,
+}
+
+/// Word offsets of all visibility/draw-list scratch tables packed into `Store::store_draw`.
+pub struct DrawLayout: Copy + GpuData {
+    pub kind_seen: u32,
+    pub of_kind: u32,
+    pub kind_counts: u32,
+    pub kind_firsts: u32,
+    pub slotted: u32,
+    pub pair_ends: u32,
+    pub plane_ends: u32,
+    pub bucket_counts: u32,
+    pub bucket_offsets: u32,
+    pub listed_count: u32,
+    pub listed: u32,
+    pub sorted_listed: u32,
+    pub late_count: u32,
+    pub late: u32,
+    pub joined_count: u32,
+    pub joined: u32,
+    pub joined_partners: u32,
+    pub planes_count: u32,
+    pub planes: u32,
+    pub pad: u32,
+}
+
+/// Word offsets of all sun-grid and beam-clearance tables packed into `Store::store_sun`.
+pub struct SunLayout: Copy + GpuData {
+    pub shadows: u32,
+    pub sun_wide: u32,
+    pub clear: u32,
+    pub clear_at: u32,
+}
+
+/// Texel 0 of survey node `node` from the packed `world` storage slab.
+pub fn node_plane_of(world: [u32], wl: WorldLayout, node: u32) -> vec4 {
+    let b = wl.nodes + node * NODE_TEXELS * 4
+    vec4(bitcast_f32(world[b]), bitcast_f32(world[b + 1]), bitcast_f32(world[b + 2]), bitcast_f32(world[b + 3]))
 }
 
 /// Decodes the 3-bit per-octant discrete sagitta error tier packed into bits `8 + part * 3` of
@@ -133,23 +218,23 @@ pub const OUTSIDE: u32 = 0xFFFFFFFF
 /// (three floats) and cell (m), its cells each way and where its cells start among every kind's.
 pub const SURVEY_WORDS: u32 = 8
 
-/// The cell word of kind `kind`'s tree at the store's point `q` (`trees`, `cells`: every kind's),
+/// The cell word of kind `kind`'s tree at the store's point `q` from the packed `world` slab,
 /// `OUTSIDE` where the kind's grid does not hold it.
-pub fn survey_cell(trees: [u32], cells: [u32], kind: u32, q: vec3) -> u32 {
-    let o = kind * SURVEY_WORDS
-    let lo = vec3(bitcast_f32(trees[o]), bitcast_f32(trees[o + 1]), bitcast_f32(trees[o + 2]))
-    let u = (q - lo) / bitcast_f32(trees[o + 3])
-    let n = vec3u(trees[o + 4], trees[o + 5], trees[o + 6])
+pub fn survey_cell(world: [u32], wl: WorldLayout, kind: u32, q: vec3) -> u32 {
+    let o = wl.trees + kind * SURVEY_WORDS
+    let lo = vec3(bitcast_f32(world[o]), bitcast_f32(world[o + 1]), bitcast_f32(world[o + 2]))
+    let u = (q - lo) / bitcast_f32(world[o + 3])
+    let n = vec3u(world[o + 4], world[o + 5], world[o + 6])
     if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= f32(n.x) || u.y >= f32(n.y) || u.z >= f32(n.z) {
         return OUTSIDE
     }
     let c = vec3u(u)
-    let w = cells[trees[o + 7] + c.x + (c.y + c.z * n.y) * n.x]
+    let w = world[wl.cells + world[o + 7] + c.x + (c.y + c.z * n.y) * n.x]
     if cell_what(w) != SPLIT {
         return w
     }
     let f = min(vec3u((u - vec3(c)) * f32(SUB)), vec3u(SUB - 1))
-    cells[cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
+    world[wl.cells + cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
 }
 
 /// An instance's words in the store's list of them: its turn's four; then `at` and its kind (a
@@ -272,40 +357,41 @@ impl Placing {
     }
 }
 
-/// Instance `i` of a store's list `places`.
-pub fn placing_of(places: [u32], i: u32) -> Placing {
-    let o = i * PLACE_WORDS
+/// Instance `i` of a store's packed `world` slab.
+pub fn placing_of(world: [u32], wl: WorldLayout, i: u32) -> Placing {
+    let o = wl.places + i * PLACE_WORDS
     Placing {
-        turn: Quat { v: vec4(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2]), bitcast_f32(places[o + 3])) },
-        at: vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6])),
-        lo: vec3(bitcast_f32(places[o + 8]), bitcast_f32(places[o + 9]), bitcast_f32(places[o + 10])),
-        hi: vec3(bitcast_f32(places[o + 12]), bitcast_f32(places[o + 13]), bitcast_f32(places[o + 14])),
-        kind: places[o + 7],
+        turn: Quat { v: vec4(bitcast_f32(world[o]), bitcast_f32(world[o + 1]), bitcast_f32(world[o + 2]), bitcast_f32(world[o + 3])) },
+        at: vec3(bitcast_f32(world[o + 4]), bitcast_f32(world[o + 5]), bitcast_f32(world[o + 6])),
+        lo: vec3(bitcast_f32(world[o + 8]), bitcast_f32(world[o + 9]), bitcast_f32(world[o + 10])),
+        hi: vec3(bitcast_f32(world[o + 12]), bitcast_f32(world[o + 13]), bitcast_f32(world[o + 14])),
+        kind: world[o + 7],
     }
 }
 
-/// Instance `i`'s body and how wide its parts are joined (`PLACE_WORDS`), from a store's list.
-pub fn joined_of(places: [u32], i: u32) -> (u32, f32) {
-    (places[i * PLACE_WORDS + 11], bitcast_f32(places[i * PLACE_WORDS + 15]))
+/// Instance `i`'s body and how wide its parts are joined (`PLACE_WORDS`), from a store's packed `world` slab.
+pub fn joined_of(world: [u32], wl: WorldLayout, i: u32) -> (u32, f32) {
+    let o = wl.places + i * PLACE_WORDS
+    (world[o + 11], bitcast_f32(world[o + 15]))
 }
 
 /// Instance `i`'s body's box in the world and its parts (`PLACE_WORDS`: 0 parts unless `i` is a
-/// body's first part), from a store's list of instances.
-pub fn joined_box_of(places: [u32], i: u32) -> (vec3, vec3, u32) {
-    let o = i * PLACE_WORDS + 24
+/// body's first part), from a store's packed `world` slab.
+pub fn joined_box_of(world: [u32], wl: WorldLayout, i: u32) -> (vec3, vec3, u32) {
+    let o = wl.places + i * PLACE_WORDS + 24
     (
-        vec3(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2])),
-        vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6])),
-        places[o + 3],
+        vec3(bitcast_f32(world[o]), bitcast_f32(world[o + 1]), bitcast_f32(world[o + 2])),
+        vec3(bitcast_f32(world[o + 4]), bitcast_f32(world[o + 5]), bitcast_f32(world[o + 6])),
+        world[o + 3],
     )
 }
 
-/// Instance `i`'s box in the world, from a store's list of instances.
-pub fn box_of(places: [u32], i: u32) -> (vec3, vec3) {
-    let o = i * PLACE_WORDS + 16
+/// Instance `i`'s box in the world, from a store's packed `world` slab.
+pub fn box_of(world: [u32], wl: WorldLayout, i: u32) -> (vec3, vec3) {
+    let o = wl.places + i * PLACE_WORDS + 16
     (
-        vec3(bitcast_f32(places[o]), bitcast_f32(places[o + 1]), bitcast_f32(places[o + 2])),
-        vec3(bitcast_f32(places[o + 4]), bitcast_f32(places[o + 5]), bitcast_f32(places[o + 6])),
+        vec3(bitcast_f32(world[o]), bitcast_f32(world[o + 1]), bitcast_f32(world[o + 2])),
+        vec3(bitcast_f32(world[o + 4]), bitcast_f32(world[o + 5]), bitcast_f32(world[o + 6])),
     )
 }
 
@@ -382,29 +468,19 @@ pub fn brick_at(p: vec3, origin: vec3, fine: f32, k: u32) -> vec3u {
 /// be.
 const RUN_SHARE: f32 = 0.25
 
-/// The store's samples of a still world as a field (`Store::seen`): its index, its distances and
-/// its substances; its instances (`Placing`, six texels each: its turn; `at` and its kind; `lo`;
-/// `hi`; its box in the world's low and high corners) and the grid of near things that lists
-/// them (`near`, its words a texel each, and `grid`); every kind's tree (`trees`,
-/// two texels a kind: its grid's low corner and cell, its cells each way and where its cells
-/// start), their cells (`cells`) and their nodes (`nodes`, `NODE_TEXELS` a node); the store's
-/// low corner, finest voxel (m), atlas across and up in bricks, and index's buckets less 1; the
-/// eye whose pixel a point asks a level by (`pixel` m wide a metre off, `bias` levels added);
-/// the sphere that holds every instance; and `version`, what tells one frame's from another's.
+/// The store's samples of a still world as a field (`Baked`): reads distances and substances
+/// directly from the 4 3D atlases (`atlas`, `qa`, `qb`, `qc`) and all lookup tables directly from
+/// the two packed read-only storage slabs (`world` and `index`) with zero mirrored lookup textures.
 pub struct Baked: Copy + GpuData {
-    pub index: Texture3dHandle<Rg32Uint>,
     pub atlas: Texture3dHandle<R16Float>,
     pub qa: Texture3dHandle<Rgba8>,
     pub qb: Texture3dHandle<Rgba16Float>,
     pub qc: Texture3dHandle<Rgba16Float>,
-    pub stuff_map: Texture3dHandle<Rg32Uint>,
-    pub kind_stuff: Texture3dHandle<Rgba32Float>,
-    pub places: Texture3dHandle<Rgba32Float>,
-    pub near: Texture3dHandle<R32Uint>,
+    pub world: BufferHandle<u32>,
+    pub index: BufferHandle<u32>,
+    pub wl: WorldLayout,
+    pub il: IndexLayout,
     pub grid: NearGrid,
-    pub trees: Texture3dHandle<Rgba32Float>,
-    pub cells: Texture3dHandle<R32Uint>,
-    pub nodes: Texture3dHandle<Rgba32Float>,
     pub origin: vec3,
     pub fine: f32,
     pub ax: u32,
@@ -438,37 +514,36 @@ impl StateHash for Baked {
 }
 
 impl Baked {
-    /// Texel `x` of instance `i`'s (`PLACE_TEXELS`, its row `i`'s place in the texture's
-    /// `PLACE_ROWS` rows a layer).
-    fn place_texel(self, x: u32, i: u32) -> vec4 {
-        self.places.load(x: x, y: i % PLACE_ROWS, z: i / PLACE_ROWS)
+    /// Reads `vec4` at word offset `o` from `self.world`.
+    fn world_vec4(self, o: u32) -> vec4 {
+        vec4(
+            bitcast_f32(self.world.load(o)),
+            bitcast_f32(self.world.load(o + 1)),
+            bitcast_f32(self.world.load(o + 2)),
+            bitcast_f32(self.world.load(o + 3)),
+        )
     }
 
     /// Instance `i`.
     fn placing(self, i: u32) -> Placing {
-        let at = self.place_texel(1, i)
+        let o = self.wl.places + i * PLACE_WORDS
         Placing {
-            turn: Quat { v: self.place_texel(0, i) },
-            at: at.xyz,
-            lo: self.place_texel(2, i).xyz,
-            hi: self.place_texel(3, i).xyz,
-            kind: u32(at.w),
+            turn: Quat { v: self.world_vec4(o) },
+            at: vec3(bitcast_f32(self.world.load(o + 4)), bitcast_f32(self.world.load(o + 5)), bitcast_f32(self.world.load(o + 6))),
+            lo: vec3(bitcast_f32(self.world.load(o + 8)), bitcast_f32(self.world.load(o + 9)), bitcast_f32(self.world.load(o + 10))),
+            hi: vec3(bitcast_f32(self.world.load(o + 12)), bitcast_f32(self.world.load(o + 13)), bitcast_f32(self.world.load(o + 14))),
+            kind: self.world.load(o + 7),
         }
     }
 
     /// The instances listed in cell `c` (its first word) whose boxes in the world hold `p`, `HELD`
     /// at the most, in two fours (`NO_CELL` for none); and, into `f`, how near the matter of the
-    /// rest comes (past its box, by the box's slack at the least). (A box is a cheap ask; an
-    /// instance's matter is not: the most a point asks of is bounded apart from how many its cell
-    /// lists.)
+    /// rest comes (past its box, by the box's slack at the least).
     fn holders(self, c: u32, p: vec3, f: mut f32) -> (vec4u, vec4u) {
         var h = vec4u(NO_CELL)
         var g = vec4u(NO_CELL)
         var held: u32 = 0
         let n = min(self.near_word(c), NEAR_MOST)
-        // (A body listed, `JOINED_BIT`: each of its parts, where its box round them holds `p`. A
-        // single-pass walk of the cell's entries and those parts, a turn each, `NEAR_TURNS` at the
-        // most.)
         var j: u32 = 0
         var first: u32 = 0
         var m: u32 = 0
@@ -477,8 +552,9 @@ impl Baked {
             if m < parts {
                 let i = first + m
                 m += 1
-                let lo = self.place_texel(4, i)
-                let hi = self.place_texel(5, i).xyz
+                let po = self.wl.places + i * PLACE_WORDS + 16
+                let lo = self.world_vec4(po)
+                let hi = vec3(bitcast_f32(self.world.load(po + 4)), bitcast_f32(self.world.load(po + 5)), bitcast_f32(self.world.load(po + 6)))
                 let b = box_beyond(lo.xyz, hi, p)
                 if b > 0.0 {
                     f = min(f, max(b, lo.w))
@@ -493,13 +569,15 @@ impl Baked {
                 m = 0
                 parts = 1
                 if e & JOINED_BIT != 0 {
-                    let bl = self.place_texel(6, first)
-                    let eb = box_beyond(bl.xyz, self.place_texel(7, first).xyz, p)
+                    let bo = self.wl.places + first * PLACE_WORDS + 24
+                    let blo = vec3(bitcast_f32(self.world.load(bo)), bitcast_f32(self.world.load(bo + 1)), bitcast_f32(self.world.load(bo + 2)))
+                    let bhi = vec3(bitcast_f32(self.world.load(bo + 4)), bitcast_f32(self.world.load(bo + 5)), bitcast_f32(self.world.load(bo + 6)))
+                    let eb = box_beyond(blo, bhi, p)
                     if eb > 0.0 {
-                        f = min(f, max(eb, self.place_texel(4, first).w))
+                        f = min(f, max(eb, bitcast_f32(self.world.load(self.wl.places + first * PLACE_WORDS + 19))))
                         parts = 0
                     } else {
-                        parts = u32(bl.w)
+                        parts = self.world.load(bo + 3)
                     }
                 }
             } else {
@@ -512,7 +590,8 @@ impl Baked {
     /// Instance `i`'s body (its first part's number) and how wide its parts are joined (0 for
     /// none).
     fn joined(self, i: u32) -> (u32, f32) {
-        (u32(self.place_texel(2, i).w), self.place_texel(3, i).w)
+        let o = self.wl.places + i * PLACE_WORDS
+        (self.world.load(o + 11), bitcast_f32(self.world.load(o + 15)))
     }
 
     /// The first instance listed where `p` is whose box in the world holds it (a body's first
@@ -531,8 +610,7 @@ impl Baked {
             if m < parts {
                 let i = first + m
                 m += 1
-                let lo = self.place_texel(4, i).xyz
-                let hi = self.place_texel(5, i).xyz
+                let (lo, hi) = self.box_of(i)
                 if box_beyond(lo, hi, p) <= 0.0 {
                     return i
                 }
@@ -543,8 +621,10 @@ impl Baked {
                 m = 0
                 parts = 1
                 if e & JOINED_BIT != 0 {
-                    let bl = self.place_texel(6, first)
-                    parts = if box_beyond(bl.xyz, self.place_texel(7, first).xyz, p) > 0.0 { 0 } else { u32(bl.w) }
+                    let bo = self.wl.places + first * PLACE_WORDS + 24
+                    let blo = vec3(bitcast_f32(self.world.load(bo)), bitcast_f32(self.world.load(bo + 1)), bitcast_f32(self.world.load(bo + 2)))
+                    let bhi = vec3(bitcast_f32(self.world.load(bo + 4)), bitcast_f32(self.world.load(bo + 5)), bitcast_f32(self.world.load(bo + 6)))
+                    parts = if box_beyond(blo, bhi, p) > 0.0 { 0 } else { self.world.load(bo + 3) }
                 }
             } else {
                 break
@@ -555,40 +635,39 @@ impl Baked {
 
     /// Word `w` of the grid of near things.
     fn near_word(self, w: u32) -> u32 {
-        let e = texel_of(w)
-        self.near.load(x: e.x, y: e.y, z: e.z)
+        self.world.load(self.wl.near + w)
     }
 
     /// Instance `i`'s box in the world.
     fn box_of(self, i: u32) -> (vec3, vec3) {
-        (self.place_texel(4, i).xyz, self.place_texel(5, i).xyz)
+        let o = self.wl.places + i * PLACE_WORDS + 16
+        (
+            vec3(bitcast_f32(self.world.load(o)), bitcast_f32(self.world.load(o + 1)), bitcast_f32(self.world.load(o + 2))),
+            vec3(bitcast_f32(self.world.load(o + 4)), bitcast_f32(self.world.load(o + 5)), bitcast_f32(self.world.load(o + 6))),
+        )
     }
 
-    /// The cell word of kind `kind`'s tree at the store's point `q` (`survey_cell`, from the
-    /// textures).
+    /// The cell word of kind `kind`'s tree at the store's point `q`.
     fn cell(self, kind: u32, q: vec3) -> u32 {
-        let a = self.trees.load(x: kind * 2, y: 0, z: 0)
-        let b = self.trees.load(x: kind * 2 + 1, y: 0, z: 0)
-        let u = (q - a.xyz) / a.w
-        if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= b.x || u.y >= b.y || u.z >= b.z {
+        let o = self.wl.trees + kind * SURVEY_WORDS
+        let lo = vec3(bitcast_f32(self.world.load(o)), bitcast_f32(self.world.load(o + 1)), bitcast_f32(self.world.load(o + 2)))
+        let u = (q - lo) / bitcast_f32(self.world.load(o + 3))
+        let n = vec3u(self.world.load(o + 4), self.world.load(o + 5), self.world.load(o + 6))
+        if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= f32(n.x) || u.y >= f32(n.y) || u.z >= f32(n.z) {
             return OUTSIDE
         }
         let c = vec3u(u)
-        let n = vec3u(b.xyz)
-        let e = texel_of(bitcast_u32(b.w) + c.x + (c.y + c.z * n.y) * n.x)
-        let w = self.cells.load(x: e.x, y: e.y, z: e.z)
+        let w = self.world.load(self.wl.cells + self.world.load(o + 7) + c.x + (c.y + c.z * n.y) * n.x)
         if cell_what(w) != SPLIT {
             return w
         }
         let f = min(vec3u((u - vec3(c)) * f32(SUB)), vec3u(SUB - 1))
-        let e2 = texel_of(cell_node(w) + f.x + (f.y + f.z * SUB) * SUB)
-        self.cells.load(x: e2.x, y: e2.y, z: e2.z)
+        self.world.load(self.wl.cells + cell_node(w) + f.x + (f.y + f.z * SUB) * SUB)
     }
 
     /// Texel `k` of node `node`.
     fn node(self, node: u32, k: u32) -> vec4 {
-        let e = texel_of(node * NODE_TEXELS + k)
-        self.nodes.load(x: e.x, y: e.y, z: e.z)
+        self.world_vec4(self.wl.nodes + (node * NODE_TEXELS + k) * 4)
     }
 
     /// A plane or solid node's finish.
@@ -602,19 +681,21 @@ impl Baked {
     /// What the index holds for the brick of level `k` at `c` (`brick_at`): its slot, or
     /// `NO_SLOT`.
     fn found(self, k: u32, c: vec3u) -> u32 {
-        let t = self.index
         let w = key_word(k, c) + 1
         let b = bucket_of(w - 1, c.z, self.mask) * WAYS
         var slot = NO_SLOT
         for j in 0..WAYS {
-            let e = texel_of(b + j)
-            let v = t.load(x: e.x, y: e.y, z: e.z)
-            if v.x == 0 {
+            let e = self.il.kept + (b + j) * 2
+            let vx = self.index.load(e)
+            if vx == 0 {
                 break
             }
-            if v.x == w && (v.y >> 19) == c.z {
-                slot = v.y & 524287
-                break
+            if vx == w {
+                let vy = self.index.load(e + 1)
+                if (vy >> 19) == c.z {
+                    slot = vy & 524287
+                    break
+                }
             }
         }
         slot
@@ -655,11 +736,15 @@ impl Baked {
         self.atlas.sample_level(self.smp, (s0 + q) / dims)
     }
 
-    /// Per-kind uniform substance fallback stored in `kind_stuff` (`y = kind`).
+    /// Per-kind uniform substance fallback stored in `world` (`wl.kind_uniform`, 12 u32 words/kind).
+    fn kind_uniform_vec4(self, kind: u32, idx: u32) -> vec4 {
+        self.world_vec4(self.wl.kind_uniform + kind * 12 + idx * 4)
+    }
+
     fn kind_uniform_stuff(self, kind: u32) -> Substance {
-        let va = self.kind_stuff.load(x: 0, y: kind, z: 0)
-        let vb = self.kind_stuff.load(x: 1, y: kind, z: 0)
-        let vc = self.kind_stuff.load(x: 2, y: kind, z: 0)
+        let va = self.kind_uniform_vec4(kind, 0)
+        let vb = self.kind_uniform_vec4(kind, 1)
+        let vc = self.kind_uniform_vec4(kind, 2)
         Substance {
             albedo: va.xyz,
             roughness: va.w,
@@ -680,12 +765,11 @@ impl Baked {
 
     /// Decoupled `(qa_slot, qb_slot | (qc_slot << 16))` pair for distance brick `slot`.
     fn stuff_slot(self, slot: u32) -> vec2u {
-        let e = texel_of(slot)
-        self.stuff_map.load(x: e.x, y: e.y, z: e.z)
+        vec2u(self.index.load(self.il.qa_of + slot), self.index.load(self.il.qbc_of + slot))
     }
 
     /// The substance at `q` (`within`) of the brick in slot `slot` of kind `kind`, hardware-
-    /// trilinear filtered across its decoupled 5³ substance slots (falling back to `kind_stuff`
+    /// trilinear filtered across its decoupled 5³ substance slots (falling back to `kind_uniform`
     /// where `qb`/`qc` are omitted for non-emissive/non-metallic/opaque uniform-IOR kinds).
     fn brick_stuff(self, kind: u32, slot: u32, q: vec3) -> Substance {
         let sm = self.stuff_slot(slot)
@@ -696,7 +780,7 @@ impl Baked {
             let raw = self.qa.sample_level(self.smp, st)
             vec4(raw.xyz * raw.xyz, raw.w)
         } else {
-            self.kind_stuff.load(x: 0, y: kind, z: 0)
+            self.kind_uniform_vec4(kind, 0)
         }
         let qb_slot = sm.y & 0xFFFF
         let qc_slot = sm.y >> 16
@@ -705,13 +789,13 @@ impl Baked {
             let st = (vec3(f32(qb_slot % self.qbc_ax), f32((qb_slot / self.qbc_ax) % self.qbc_ay), f32(qb_slot / (self.qbc_ax * self.qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
             self.qb.sample_level(self.smp, st)
         } else {
-            self.kind_stuff.load(x: 1, y: kind, z: 0)
+            self.kind_uniform_vec4(kind, 1)
         }
         let vc = if qc_slot != NO_QBC {
             let st = (vec3(f32(qc_slot % self.qbc_ax), f32((qc_slot / self.qbc_ax) % self.qbc_ay), f32(qc_slot / (self.qbc_ax * self.qbc_ay))) * f32(STUFF_TEX) + q * 0.5 + vec3(0.5)) / qbc_d
             self.qc.sample_level(self.smp, st)
         } else {
-            self.kind_stuff.load(x: 2, y: kind, z: 0)
+            self.kind_uniform_vec4(kind, 2)
         }
         Substance {
             albedo: va.xyz,
@@ -791,7 +875,7 @@ impl Baked {
     /// directly for uniform kinds or the finest brick at `>= want` that holds a decoupled `qa`
     /// slot (stepping up to `>= STUFF_FINE_SKIP` on patterned kinds).
     fn samples_stuff(self, kind: u32, q: vec3, want: u32, fr: f32) -> Substance {
-        let flags = u32(self.kind_stuff.load(x: 3, y: kind, z: 0).x)
+        let flags = self.world.load(self.wl.kind_flags + kind)
         if (flags & KIND_UNIFORM) != 0 {
             return self.kind_uniform_stuff(kind)
         }

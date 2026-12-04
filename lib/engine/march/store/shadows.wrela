@@ -2,12 +2,13 @@
 // bounds, and brick distance atlas.
 
 use march::baked::{
-    BARE_BIT, BRICK, JOINED_BIT, LEVELS, NO_CELL, NO_SLOT, OUTSIDE, PLACE_WORDS, SURVEY_WORDS, TEX,
-    box_of, brick_at, cell_node, cell_what, joined_box_of, key_word, placing_of,
+    BARE_BIT, BRICK, IndexLayout, JOINED_BIT, LEVELS, NO_CELL, NO_SLOT, OUTSIDE, PLACE_WORDS,
+    QueueLayout, SURVEY_WORDS, SunLayout, TEX, WorldLayout, box_of, brick_at, cell_node, cell_what,
+    joined_box_of, key_word, placing_of,
 }
 use march::march::{OVER, across, hidden}
 use march::store::boxes::{brick_read, node_word}
-use march::store::cache::{SUB_LEVEL, ask_spare, found_any_key}
+use march::store::cache::{SUB_LEVEL, ask_spare, found_any_key_mut}
 use march::store::grids::{SUN_MOST, SUN_WIDE_MOST, SUN_WORDS, SunGrid}
 use march::survey::{
     EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, SPLIT, SUB, analytic_distance, is_analytic,
@@ -44,18 +45,18 @@ pub(package) const SUN_FRESH: u32 = 8
 const INSIDE: f32 = 1.0e-4
 
 
-fn grid_cell(cells: [u32], lo: vec3, cell: f32, n: vec3u, first: u32, q: vec3) -> u32 {
+fn grid_cell(world: [u32], wl: WorldLayout, lo: vec3, cell: f32, n: vec3u, first: u32, q: vec3) -> u32 {
     let u = (q - lo) / cell
     if u.x < 0.0 || u.y < 0.0 || u.z < 0.0 || u.x >= f32(n.x) || u.y >= f32(n.y) || u.z >= f32(n.z) {
         return OUTSIDE
     }
     let c = vec3u(u)
-    let w = cells[first + c.x + (c.y + c.z * n.y) * n.x]
+    let w = world[wl.cells + first + c.x + (c.y + c.z * n.y) * n.x]
     if cell_what(w) != SPLIT {
         return w
     }
     let f = min(vec3u((u - vec3(c)) * f32(SUB)), vec3u(SUB - 1))
-    cells[cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
+    world[wl.cells + cell_node(w) + f.x + (f.y + f.z * SUB) * SUB]
 }
 
 /// How far matter is from the store's `q` by its bricks: tries the cached brick from the last
@@ -76,9 +77,10 @@ fn sun_bricks(
     ax: u32,
     ay: u32,
     dims: vec3,
-    kept: [u32],
-    used: mut Atomics<u32>,
-    asks: mut Atomics<u32>,
+    il: IndexLayout,
+    ql: QueueLayout,
+    idx: mut Atomics<u32>,
+    queues: mut Atomics<u32>,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
     last: mut vec4u,
@@ -97,10 +99,10 @@ fn sun_bricks(
     // 2. Try `need` directly: one hash probe and one texture fetch where the eye's bricks stand.
     let cn = brick_at(q, origin, fine, need)
     let kn = key_word(need, cn)
-    let sn = found_any_key(kept, mask, kn, cn.z)
+    let sn = found_any_key_mut(mut idx, il, mask, kn, cn.z)
     if sn != NO_SLOT {
-        if mark_used && used.load(sn) < frame {
-            let _ = used.max(sn, frame)
+        if mark_used && idx.load(il.used + sn) < frame {
+            let _ = idx.max(il.used + sn, frame)
         }
         last = vec4u(need + 1, sn, (cn.x << 13) | cn.y, cn.z)
         return brick_read(sn, q, cn, need, origin, fine, ax, ay, dims, atlas, smp)
@@ -111,26 +113,26 @@ fn sun_bricks(
     if need < SUB_LEVEL {
         let cs = brick_at(q, origin, fine, SUB_LEVEL)
         let ks = key_word(SUB_LEVEL, cs)
-        let ss = found_any_key(kept, mask, ks, cs.z)
+        let ss = found_any_key_mut(mut idx, il, mask, ks, cs.z)
         if ss != NO_SLOT {
-            if mark_used && used.load(ss) < frame {
-                let _ = used.max(ss, frame)
+            if mark_used && idx.load(il.used + ss) < frame {
+                let _ = idx.max(il.used + ss, frame)
             }
             last = vec4u(SUB_LEVEL + 1, ss, (cs.x << 13) | cs.y, cs.z)
             let fs = brick_read(ss, q, cs, SUB_LEVEL, origin, fine, ax, ay, dims, atlas, smp)
             if ask && fs < max(0.5 * fp, wide) {
-                ask_spare(mut asks, kn | BARE_BIT, cn.z)
+                ask_spare(mut queues, ql, kn | BARE_BIT, cn.z)
             }
             return fs
         }
         if ask {
-            ask_spare(mut asks, ks | BARE_BIT, cs.z)
+            ask_spare(mut queues, ql, ks | BARE_BIT, cs.z)
         }
     } else if ask {
-        ask_spare(mut asks, kn | BARE_BIT, cn.z)
+        ask_spare(mut queues, ql, kn | BARE_BIT, cn.z)
     }
     let cc = brick_at(q, origin, fine, LEVELS - 1)
-    let sc = found_any_key(kept, mask, key_word(LEVELS - 1, cc), cc.z)
+    let sc = found_any_key_mut(mut idx, il, mask, key_word(LEVELS - 1, cc), cc.z)
     if sc != NO_SLOT {
         last = vec4u(LEVELS, sc, (cc.x << 13) | cc.y, cc.z)
         return brick_read(sc, q, cc, LEVELS - 1, origin, fine, ax, ay, dims, atlas, smp)
@@ -155,15 +157,12 @@ fn sun_through_pixel(
     ay: u32,
     az: u32,
     sun: SunGrid,
-    shadows: [u32],
-    wide: [u32],
-    places: [u32],
-    ways: [u32],
-    trees: [u32],
-    lit_bits: [u32],
-    clear_at: [u32],
-    cells: [u32],
-    nodes: [u32],
+    sun_buf: [u32],
+    sl: SunLayout,
+    world: [u32],
+    wl: WorldLayout,
+    il: IndexLayout,
+    ql: QueueLayout,
     place: Texture<Rgba32Float>,
     last_sun: Texture<Rgba32Float>,
     last_place: Texture<Rgba32Float>,
@@ -178,9 +177,8 @@ fn sun_through_pixel(
     last_stride: u32,
     last_ox: u32,
     last_oy: u32,
-    kept: [u32],
-    used: mut Atomics<u32>,
-    asks: mut Atomics<u32>,
+    idx: mut Atomics<u32>,
+    queues: mut Atomics<u32>,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
 ) -> vec4 {
@@ -258,7 +256,7 @@ fn sun_through_pixel(
                     if moved_lo.x > moved_hi.x || ray_box_in_inv(o, inv_way, moved_lo, moved_hi) > 1.0e29 {
                         return ls
                     }
-                    let m_in = moved_earliest(sun, shadows, wide, places, o, inv_way, last_frame)
+                    let m_in = moved_earliest(sun, sun_buf, sl, world, wl, o, inv_way, last_frame)
                     if m_in > 1.0e29 {
                         return ls
                     }
@@ -280,10 +278,10 @@ fn sun_through_pixel(
     let k = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
     let sc = sun.at(o)
-    let nn = if sc == NO_CELL { 0 } else { min(shadows[sc], SUN_MOST) }
-    let nw = min(wide[0], SUN_WIDE_MOST)
+    let nn = if sc == NO_CELL { 0 } else { min(sun_buf[sl.shadows + sc], SUN_MOST) }
+    let nw = min(sun_buf[sl.sun_wide], SUN_WIDE_MOST)
     let total = nn + nw
-    let overflow = (sc != NO_CELL && shadows[sc] > SUN_MOST) || wide[0] > SUN_WIDE_MOST
+    let overflow = (sc != NO_CELL && sun_buf[sl.shadows + sc] > SUN_MOST) || sun_buf[sl.sun_wide] > SUN_WIDE_MOST
     var jn: u32 = 0
     var live = false
     var a = vec3(0.0)
@@ -323,36 +321,37 @@ fn sun_through_pixel(
                     next += 1
                     left -= 1
                 } else {
-                    let e = if jn < nw { wide[1 + jn] } else { shadows[sc + 2 + (jn - nw)] }
+                    let e = if jn < nw { sun_buf[sl.sun_wide + 1 + jn] } else { sun_buf[sl.shadows + sc + 2 + (jn - nw)] }
                     jn += 1
-                    let idx = e & (JOINED_BIT - 1)
+                    let inst_idx = e & (JOINED_BIT - 1)
                     let is_joined = e & JOINED_BIT != 0
-                    if !only_moved || places[idx * PLACE_WORDS + (if is_joined { 31 } else { 23 })] > last_frame {
+                    if !only_moved || world[wl.places + inst_idx * PLACE_WORDS + (if is_joined { 31 } else { 23 })] > last_frame {
                         if is_joined {
-                            let (blo, bhi, bcount) = joined_box_of(places, idx)
+                            let (blo, bhi, bcount) = joined_box_of(world, wl, inst_idx)
                             let w0 = (blo - o) * inv_way
                             let w1 = (bhi - o) * inv_way
                             if max(max(min(w0.x, w1.x), min(w0.y, w1.y)), max(min(w0.z, w1.z), 0.0)) <= min(min(max(w0.x, w1.x), max(w0.y, w1.y)), max(w0.z, w1.z)) {
-                                body = idx
-                                next = idx + 1
+                                body = inst_idx
+                                next = inst_idx + 1
                                 left = bcount - 1
-                                i = idx
+                                i = inst_idx
                             }
                         } else {
-                            i = idx
+                            i = inst_idx
                         }
                     }
                 }
                 if i != NO_CELL {
-                    let (wlo, whi) = box_of(places, i)
+                    let (wlo, whi) = box_of(world, wl, i)
                     let w0 = (wlo - o) * inv_way
                     let w1 = (whi - o) * inv_way
                     let bt_in = max(max(min(w0.x, w1.x), min(w0.y, w1.y)), max(min(w0.z, w1.z), 0.0))
                     let bt_out = min(min(max(w0.x, w1.x), max(w0.y, w1.y)), max(w0.z, w1.z))
                     if bt_in <= bt_out {
-                        let pl = placing_of(places, i)
+                        let pl = placing_of(world, wl, i)
                         a = pl.to_store(o)
-                        bd = vec3(bitcast_f32(ways[i * 4]), bitcast_f32(ways[i * 4 + 1]), bitcast_f32(ways[i * 4 + 2]))
+                        let wo = wl.ways + i * 4
+                        bd = vec3(bitcast_f32(world[wo]), bitcast_f32(world[wo + 1]), bitcast_f32(world[wo + 2]))
                         inv_bd = vec3(1.0) / bd
                         let t0 = (pl.lo - a) * inv_bd
                         let t1 = (pl.hi - a) * inv_bd
@@ -360,12 +359,12 @@ fn sun_through_pixel(
                         let t_out = min(min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z)), bt_out)
                         if t_in <= t_out {
                             kind = pl.kind
-                            let ko = kind * SURVEY_WORDS
-                            g_lo = vec3(bitcast_f32(trees[ko]), bitcast_f32(trees[ko + 1]), bitcast_f32(trees[ko + 2]))
-                            g_cell = bitcast_f32(trees[ko + 3])
-                            g_n = vec3u(trees[ko + 4], trees[ko + 5], trees[ko + 6])
-                            g_first = trees[ko + 7]
-                            g_clear = clear_at[i]
+                            let ko = wl.trees + kind * SURVEY_WORDS
+                            g_lo = vec3(bitcast_f32(world[ko]), bitcast_f32(world[ko + 1]), bitcast_f32(world[ko + 2]))
+                            g_cell = bitcast_f32(world[ko + 3])
+                            g_n = vec3u(world[ko + 4], world[ko + 5], world[ko + 6])
+                            g_first = world[ko + 7]
+                            g_clear = sun_buf[sl.clear_at + i]
                             live = true
                             span = vec2(t_in, t_out)
                             t = t_in + INSIDE
@@ -391,7 +390,7 @@ fn sun_through_pixel(
             var f: f32 = 1.0e30
             var clear: f32 = 1.0e30
             var cross: f32 = 1.0e30
-            let cw = grid_cell(cells, g_lo, g_cell, g_n, g_first, q)
+            let cw = grid_cell(world, wl, g_lo, g_cell, g_n, g_first, q)
             if cw == OUTSIDE {
                 cross = span.y - t + 0.05 * fp
             } else {
@@ -400,31 +399,31 @@ fn sun_through_pixel(
                 var empty_d: f32 = 0.0
                 var empty_exit: f32 = 0.0
                 if what == SOLID {
-                    f = node_word(nodes, cell_node(cw), 3)
+                    f = node_word(world, wl, cell_node(cw), 3)
                 } else if what == EMPTY {
                     let node = cell_node(cw)
-                    let d = node_word(nodes, node, 3)
+                    let d = node_word(world, wl, node, 3)
                     let cu = vec3u(max((q - g_lo) / g_cell, vec3(0.0)))
                     let ci = cu.x + (cu.y + cu.z * g_n.y) * g_n.x
-                    if bitcast_f32(lit_bits[g_clear + ci]) >= span.y * tan {
+                    if bitcast_f32(sun_buf[sl.clear + g_clear + ci]) >= span.y * tan {
                         clear = d
                         cross = span.y - t + 0.05 * fp
                     } else {
-                        let bw = node * NODE_TEXELS * 4
-                        let o0 = (vec3(bitcast_f32(nodes[bw + 4]), bitcast_f32(nodes[bw + 5]), bitcast_f32(nodes[bw + 6])) - q) * inv_bd
-                        let o1 = (vec3(bitcast_f32(nodes[bw + 8]), bitcast_f32(nodes[bw + 9]), bitcast_f32(nodes[bw + 10])) - q) * inv_bd
+                        let bw = wl.nodes + node * NODE_TEXELS * 4
+                        let o0 = (vec3(bitcast_f32(world[bw + 4]), bitcast_f32(world[bw + 5]), bitcast_f32(world[bw + 6])) - q) * inv_bd
+                        let o1 = (vec3(bitcast_f32(world[bw + 8]), bitcast_f32(world[bw + 9]), bitcast_f32(world[bw + 10])) - q) * inv_bd
                         let outer = min(min(max(o0.x, o1.x), max(o0.y, o1.y)), max(o0.z, o1.z))
-                        let bmin = vec3(bitcast_f32(nodes[bw + 16]), bitcast_f32(nodes[bw + 17]), bitcast_f32(nodes[bw + 18]))
-                        let bmax = vec3(bitcast_f32(nodes[bw + 20]), bitcast_f32(nodes[bw + 21]), bitcast_f32(nodes[bw + 22]))
+                        let bmin = vec3(bitcast_f32(world[bw + 16]), bitcast_f32(world[bw + 17]), bitcast_f32(world[bw + 18]))
+                        let bmax = vec3(bitcast_f32(world[bw + 20]), bitcast_f32(world[bw + 21]), bitcast_f32(world[bw + 22]))
                         let e0 = (bmin - q) * inv_bd
                         let e1 = (bmax - q) * inv_bd
                         let exit = min(min(max(e0.x, e1.x), max(e0.y, e1.y)), max(e0.z, e1.z))
-                        let ln = vec3(bitcast_f32(nodes[bw + 12]), bitcast_f32(nodes[bw + 13]), bitcast_f32(nodes[bw + 14]))
-                        let l0 = dot(ln, q) + bitcast_f32(nodes[bw + 15])
+                        let ln = vec3(bitcast_f32(world[bw + 12]), bitcast_f32(world[bw + 13]), bitcast_f32(world[bw + 14]))
+                        let l0 = dot(ln, q) + bitcast_f32(world[bw + 15])
                         let l1 = l0 + exit * dot(ln, bd)
-                        let rs = bitcast_f32(nodes[bw + 11]) - length(q - 0.5 * (bmin + bmax))
+                        let rs = bitcast_f32(world[bw + 11]) - length(q - 0.5 * (bmin + bmax))
                         let near = max(max(d, l0), rs)
-                        if bitcast_f32(nodes[bw + 7]) >= (t + outer) * tan {
+                        if bitcast_f32(world[bw + 7]) >= (t + outer) * tan {
                             clear = near
                             cross = max(outer + 0.05 * fp, near)
                         } else if d >= (t + exit) * tan || (l0 >= wide_t && l1 >= (t + exit) * tan) {
@@ -438,13 +437,13 @@ fn sun_through_pixel(
                     }
                 } else if what == PLANE {
                     let node = cell_node(cw)
-                    let d = node_word(nodes, node, 3)
-                    let pn = vec3(node_word(nodes, node, 0), node_word(nodes, node, 1), node_word(nodes, node, 2))
+                    let d = node_word(world, wl, node, 3)
+                    let pn = vec3(node_word(world, wl, node, 0), node_word(world, wl, node, 1), node_word(world, wl, node, 2))
                     let pd = dot(pn, q) + d
                     if dot(pn, bd) > 0.0 && pd > 0.0 {
-                        let bw = node * NODE_TEXELS * 4
-                        let e0 = (vec3(bitcast_f32(nodes[bw + 16]), bitcast_f32(nodes[bw + 17]), bitcast_f32(nodes[bw + 18])) - q) * inv_bd
-                        let e1 = (vec3(bitcast_f32(nodes[bw + 20]), bitcast_f32(nodes[bw + 21]), bitcast_f32(nodes[bw + 22])) - q) * inv_bd
+                        let bw = wl.nodes + node * NODE_TEXELS * 4
+                        let e0 = (vec3(bitcast_f32(world[bw + 16]), bitcast_f32(world[bw + 17]), bitcast_f32(world[bw + 18])) - q) * inv_bd
+                        let e1 = (vec3(bitcast_f32(world[bw + 20]), bitcast_f32(world[bw + 21]), bitcast_f32(world[bw + 22])) - q) * inv_bd
                         let exit = min(min(max(e0.x, e1.x), max(e0.y, e1.y)), max(e0.z, e1.z))
                         clear = pd
                         cross = max(exit + 0.05 * fp, pd)
@@ -453,13 +452,13 @@ fn sun_through_pixel(
                     }
                 } else if is_analytic(what) {
                     let node = cell_node(cw)
-                    let bw = node * NODE_TEXELS * 4
-                    let p0 = vec4(bitcast_f32(nodes[bw]), bitcast_f32(nodes[bw + 1]), bitcast_f32(nodes[bw + 2]), bitcast_f32(nodes[bw + 3]))
-                    let aux = vec2(bitcast_f32(nodes[bw + 19]), bitcast_f32(nodes[bw + 23]))
+                    let bw = wl.nodes + node * NODE_TEXELS * 4
+                    let p0 = vec4(bitcast_f32(world[bw]), bitcast_f32(world[bw + 1]), bitcast_f32(world[bw + 2]), bitcast_f32(world[bw + 3]))
+                    let aux = vec2(bitcast_f32(world[bw + 19]), bitcast_f32(world[bw + 23]))
                     f = analytic_distance(what, p0, aux, q)
                 }
                 if close {
-                    let fs = sun_bricks(q, mwide == 0.0, ((px ^ py) & 3) == 0, need, fp, wide_t, origin, fine, mask, frame, ax, ay, dims, kept, mut used, mut asks, atlas, smp, mut last_brick)
+                    let fs = sun_bricks(q, mwide == 0.0, ((px ^ py) & 3) == 0, need, fp, wide_t, origin, fine, mask, frame, ax, ay, dims, il, ql, mut idx, mut queues, atlas, smp, mut last_brick)
                     if fs < 1.0e29 {
                         f = fs
                     } else if what == EMPTY {
@@ -534,15 +533,15 @@ fn sun_through_pixel(
     } else if spent || live || left > 0 || jn < total {
         carry = if live { t } else { 1.0e30 }
         if left > 0 {
-            let (blo, bhi, _) = joined_box_of(places, body)
+            let (blo, bhi, _) = joined_box_of(world, wl, body)
             carry = min(carry, ray_box_in_inv(o, inv_way, blo, bhi))
         }
         var jr = jn
         while jr < total {
-            let e = if jr < nw { wide[1 + jr] } else { shadows[sc + 2 + (jr - nw)] }
+            let e = if jr < nw { sun_buf[sl.sun_wide + 1 + jr] } else { sun_buf[sl.shadows + sc + 2 + (jr - nw)] }
             let i = e & (JOINED_BIT - 1)
-            let (blo, bhi, _) = joined_box_of(places, i)
-            let (ilo, ihi) = box_of(places, i)
+            let (blo, bhi, _) = joined_box_of(world, wl, i)
+            let (ilo, ihi) = box_of(world, wl, i)
             carry = min(carry, if e & JOINED_BIT != 0 { ray_box_in_inv(o, inv_way, blo, bhi) } else { ray_box_in_inv(o, inv_way, ilo, ihi) })
             jr += 1
         }
@@ -570,15 +569,12 @@ pub(package) fn sun_through(
     ay: u32,
     az: u32,
     sun: SunGrid,
-    shadows: [u32],
-    wide: [u32],
-    places: [u32],
-    ways: [u32],
-    trees: [u32],
-    lit_bits: [u32],
-    clear_at: [u32],
-    cells: [u32],
-    nodes: [u32],
+    sun_buf: [u32],
+    sl: SunLayout,
+    world: [u32],
+    wl: WorldLayout,
+    il: IndexLayout,
+    ql: QueueLayout,
     place: Texture<Rgba32Float>,
     last_sun: Texture<Rgba32Float>,
     last_place: Texture<Rgba32Float>,
@@ -596,9 +592,8 @@ pub(package) fn sun_through(
     last_stride: u32,
     last_ox: u32,
     last_oy: u32,
-    kept: [u32],
-    used: mut Atomics<u32>,
-    asks: mut Atomics<u32>,
+    idx: mut Atomics<u32>,
+    queues: mut Atomics<u32>,
     atlas: Texture3d<R16Float>,
     smp: Sampler,
 ) -> vec4 {
@@ -606,25 +601,25 @@ pub(package) fn sun_through(
     let max_y = u32(v.size.y) - 1
     let px = min(u32(pixel.position.x) * stride + ox, max_x)
     let py = min(u32(pixel.position.y) * stride + oy, max_y)
-    sun_through_pixel(px, py, v, way, tan, origin, fine, bias, mask, frame, ax, ay, az, sun, shadows, wide, places, ways, trees, lit_bits, clear_at, cells, nodes, place, last_sun, last_place, lv, reuse, same_view, fresh, moved, moved_lo, moved_hi, last_frame, last_stride, last_ox, last_oy, kept, mut used, mut asks, atlas, smp)
+    sun_through_pixel(px, py, v, way, tan, origin, fine, bias, mask, frame, ax, ay, az, sun, sun_buf, sl, world, wl, il, ql, place, last_sun, last_place, lv, reuse, same_view, fresh, moved, moved_lo, moved_hi, last_frame, last_stride, last_ox, last_oy, mut idx, mut queues, atlas, smp)
 }
 
 /// Returns the earliest `t_in` along the ray from `o` (`inv_way`) where it enters any instance
 /// that moved since frame `last`: `1.0e30` if none moved along the ray, or `-1.0` if the sun grid
 /// overflowed (requiring a full march).
-fn moved_earliest(sun: SunGrid, shadows: [u32], wide: [u32], places: [u32], o: vec3, inv_way: vec3, last: u32) -> f32 {
+fn moved_earliest(sun: SunGrid, sun_buf: [u32], sl: SunLayout, world: [u32], wl: WorldLayout, o: vec3, inv_way: vec3, last: u32) -> f32 {
     let sc = sun.at(o)
-    if wide[0] > SUN_WIDE_MOST || (sc != NO_CELL && shadows[sc] > SUN_MOST) {
+    if sun_buf[sl.sun_wide] > SUN_WIDE_MOST || (sc != NO_CELL && sun_buf[sl.shadows + sc] > SUN_MOST) {
         return -1.0
     }
     var best: f32 = 1.0e30
-    let nw = min(wide[0], SUN_WIDE_MOST)
+    let nw = min(sun_buf[sl.sun_wide], SUN_WIDE_MOST)
     var jw: u32 = 0
     while jw < nw {
-        let e = wide[1 + jw]
+        let e = sun_buf[sl.sun_wide + 1 + jw]
         let i = e & (JOINED_BIT - 1)
-        if places[i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
-            let (lo, hi, _) = joined_box_of(places, i)
+        if world[wl.places + i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
+            let (lo, hi, _) = joined_box_of(world, wl, i)
             best = min(best, ray_box_in_inv(o, inv_way, lo, hi))
         }
         jw += 1
@@ -632,13 +627,13 @@ fn moved_earliest(sun: SunGrid, shadows: [u32], wide: [u32], places: [u32], o: v
     if sc == NO_CELL {
         return best
     }
-    let n = min(shadows[sc], SUN_MOST)
+    let n = min(sun_buf[sl.shadows + sc], SUN_MOST)
     var js: u32 = 0
     while js < n {
-        let e = shadows[sc + 2 + js]
+        let e = sun_buf[sl.shadows + sc + 2 + js]
         let i = e & (JOINED_BIT - 1)
-        if places[i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
-            let (lo, hi, _) = joined_box_of(places, i)
+        if world[wl.places + i * PLACE_WORDS + (if e & JOINED_BIT != 0 { 31 } else { 23 })] > last {
+            let (lo, hi, _) = joined_box_of(world, wl, i)
             best = min(best, ray_box_in_inv(o, inv_way, lo, hi))
         }
         js += 1

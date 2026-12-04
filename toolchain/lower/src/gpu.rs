@@ -553,7 +553,7 @@ fn resource_class(cx: &Cx, ty: TyId) -> Option<ParamClass> {
         (Lang::DepthTextureArray, _) => depth(ir::TexDim::D2Array),
         (Lang::Sampler | Lang::SamplerHandle, _) => ParamClass::Sampler { comparison: false },
         (Lang::ComparisonSampler, _) => ParamClass::Sampler { comparison: true },
-        (Lang::GpuSpan, TyKind::Adt(_, args)) => {
+        (Lang::GpuSpan | Lang::BufferHandle, TyKind::Adt(_, args)) => {
             ParamClass::Buffer { elem: args[0], read_write: false, atomic: false }
         }
         _ => return None,
@@ -780,7 +780,9 @@ pub(crate) fn interface(cx: &mut Cx, key: &PipelineKey) -> Interface {
 pub(crate) fn is_resource_ty(p: &wrela_sema::program::Program, t: TyId) -> bool {
     matches!(p.types.kind(t), TyKind::Slice(_))
         || p.lang_of_ty(t).is_some_and(|l| {
-            l.is_invocation_safe() || l.is_texture_or_sampler() || l == Lang::GpuSpan
+            l.is_invocation_safe()
+                || l.is_texture_or_sampler()
+                || matches!(l, Lang::GpuSpan | Lang::BufferHandle)
         })
 }
 
@@ -1524,6 +1526,10 @@ fn draw_target(
         _ => Vec::new(),
     };
     let target = match p.lang_of_ty(t) {
+        Some(Lang::ArrayPass4) => {
+            let f = formats.first().copied().unwrap_or(ir::TextureFormat::Rgba16Float);
+            ir::RenderTarget::of(&[f, f, f, f], false)
+        }
         Some(l) if let Some(depth) = l.textures_pass() => ir::RenderTarget::of(&formats, depth),
         Some(Lang::DepthOnlyPass | Lang::DepthLayerPass) => ir::RenderTarget::of(&[], true),
         Some(Lang::ScreenPass) => ir::RenderTarget::screen(false),
@@ -2162,6 +2168,44 @@ pub(crate) fn intrinsic(
             let t = fl.ty(ty?, c.span)?;
             let buffer = fl.value(fl.mb.m.types.field(t, 0)?, ir::Expr::Extract(v, 0));
             Some(fl.value(t, ir::Expr::Construct(t, vec![buffer, from, count])))
+        }
+        Some(Lang::BufferHandleLoad) => {
+            if !fl.is_gpu() {
+                let at = user_span(fl, c.span);
+                fl.cx.err(Diagnostic::new(
+                    codes::E0607,
+                    at,
+                    "a `BufferHandle`'s elements are read in GPU code, and this is CPU code",
+                ));
+                return None;
+            }
+            let r = resource_arg(
+                fl,
+                c,
+                0,
+                "a `BufferHandle`'s elements are read through the handle the shader received",
+            )?;
+            let i = fl.arg_value(&c.args[1])?;
+            let place =
+                ir::Place { root: ir::PlaceRoot::Resource(r), path: vec![ir::Proj::Index(i)] };
+            let t = fl.ty(ty?, c.span)?;
+            Some(fl.value(t, ir::Expr::Load(place)))
+        }
+        Some(Lang::BufferHandleLen) => {
+            let u = fl.mb.m.types.u32();
+            if fl.is_gpu() {
+                let r = resource_arg(
+                    fl,
+                    c,
+                    0,
+                    "a `BufferHandle`'s length is read through the handle the shader received",
+                )?;
+                return Some(
+                    fl.value(u, ir::Expr::ArrayLength(ir::Place::root(ir::PlaceRoot::Resource(r)))),
+                );
+            }
+            let v = fl.arg_value(&c.args[0])?;
+            Some(fl.value(u, ir::Expr::Extract(v, 1)))
         }
         // A span's length: its count on the CPU, its binding's on the GPU (bound to its range).
         Some(Lang::SpanLen) => {
@@ -3858,23 +3902,11 @@ fn prepare_compute(
     Some((mb, name.clone(), name, PipelineKind::Compute { workgroup_size: wg }, uniform, bindings))
 }
 
-/// What a fragment depth never nearer than its triangle's (`WithDepthBehind`) promises under the
-/// depth test `compare`: never less where the test keeps the smaller (depth 0 near), never
-/// greater where it keeps the larger (reversed depth); nothing under a test with no near side.
-fn depth_promise(compare: wrela_abi::stream::Compare) -> Option<ir::DepthPromise> {
-    use wrela_abi::stream::Compare;
-    match compare {
-        Compare::Less | Compare::LessEqual => Some(ir::DepthPromise::Greater),
-        Compare::Greater | Compare::GreaterEqual => Some(ir::DepthPromise::Less),
-        _ => None,
-    }
-}
-
 fn prepare_render(
     cx: &mut Cx,
     iface: Arc<Interface>,
     consts: Vec<ir::Const>,
-    compare: wrela_abi::stream::Compare,
+    _compare: wrela_abi::stream::Compare,
 ) -> Option<PreparedParts> {
     let checked = cx.checked;
     let [vertex, fragment] = &iface.entries[..] else { return None };
@@ -3935,7 +3967,6 @@ fn prepare_render(
                 })
                 .collect(),
             depth: output.depth.clone(),
-            promise: if output.behind { depth_promise(compare) } else { None },
         },
         function: fentry,
         inputs: finputs,

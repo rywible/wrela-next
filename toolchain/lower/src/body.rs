@@ -2777,9 +2777,10 @@ impl<'c, 'a> Fl<'c, 'a> {
                 });
                 if r.is_none() {
                     let lang = self.cx.checked.program.lang_of_ty(pt);
-                    let d = if matches!(lang, Some(Lang::Texture3dHandle | Lang::SamplerHandle)) {
+                    let d = if lang.is_some_and(Lang::is_handle) {
                         let (what, ty_name) = match lang {
                             Some(Lang::SamplerHandle) => ("a sampler", "SamplerHandle"),
+                            Some(Lang::BufferHandle) => ("a buffer", "BufferHandle"),
                             _ => ("a texture", "Texture3dHandle"),
                         };
                         Diagnostic::new(

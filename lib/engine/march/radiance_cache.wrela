@@ -30,9 +30,9 @@ use matter::thermal::luminance
 use picture::eye::View
 use std::field::Field
 use std::gpu::{
-    Append, AppendBuffer, Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rg32Uint,
+    Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rg32Uint,
     Rgba16Float, Rgba32Float, Sampler, Slots, Texels3d, Texture, Texture3d, Texture3dHandle,
-    append_buffer, buffer, dispatch, kernel_work, label, limits, texture3d, write,
+    buffer, dispatch, kernel_work, label, limits, texture3d, write,
 }
 use std::math::{PI, TAU}
 
@@ -362,7 +362,7 @@ fn rc_touch_surface(
     meta_buf: mut Atomics<u32>,
     keys_tex: mut Texels3d<Rg32Uint>,
     surf_tex: mut Texels3d<Rgba32Float>,
-    active: mut Append<u32>,
+    active: mut Atomics<u32>,
 ) {
     let key = rc_key(p, n, c)
     let (slot, newly) = rc_insert_slot(key, frame, mut keys_buf, mut meta_buf)
@@ -379,7 +379,10 @@ fn rc_touch_surface(
         let phase = (((slot >> 2) ^ (slot & 3)) + frame) & 3
         if always_trace || prev_n < 16 || phase == 0 {
             surf_tex.store_at(bx, by, w, vec4(p, rc_pack_nc(n, c)))
-            let _ = active.push(slot)
+            let idx = active.add(i: 0, value: 1)
+            if idx < RC_ACTIVE_CAP {
+                active.store(i: 1 + idx, value: slot)
+            }
         }
     }
 }
@@ -398,7 +401,7 @@ fn rc_mark_visible(
     meta_buf: mut Atomics<u32>,
     keys_tex: mut Texels3d<Rg32Uint>,
     surf_tex: mut Texels3d<Rgba32Float>,
-    active: mut Append<u32>,
+    active: mut Atomics<u32>,
     id: GlobalId,
 ) {
     let gw = (width + 1) / 2
@@ -519,22 +522,22 @@ fn rc_seed_args(count: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
 /// non-aliasing with `rc_trace_rays`).
 @compute(64)
 fn rc_commit_seeds(
-    seeds: [vec4],
-    seed_count: [u32],
+    seeds: [u32],
     frame: u32,
     flash_state: [u32],
     keys_buf: mut Atomics<u32>,
     meta_buf: mut Atomics<u32>,
     keys_tex: mut Texels3d<Rg32Uint>,
     surf_tex: mut Texels3d<Rgba32Float>,
-    active_b: mut Append<u32>,
+    active_b: mut Atomics<u32>,
     id: GlobalId,
 ) {
-    let n = min(seed_count[0], RC_SEEDS_CAP)
+    let n = min(seeds[0], RC_SEEDS_CAP)
     if id.x >= n {
         return
     }
-    let sd = seeds[id.x]
+    let o = 1 + id.x * 4
+    let sd = vec4(bitcast_f32(seeds[o]), bitcast_f32(seeds[o + 1]), bitcast_f32(seeds[o + 2]), bitcast_f32(seeds[o + 3]))
     let (nq, ch) = rc_unpack_nc(sd.w)
     let always_trace = flash_state[1] > 0
     rc_touch_surface(sd.xyz, nq, ch, frame, always_trace, mut keys_buf, mut meta_buf, mut keys_tex, mut surf_tex, mut active_b)
@@ -555,16 +558,15 @@ fn rc_trace_rays<S: Field<Substance>>(
     count_lights: u32,
     prev_rc: RadianceField,
     active: [u32],
-    active_count: [u32],
     first_ray: u32,
     ray_chunk: u32,
     turn: f32,
     seed_bounce: u32,
-    seeds: mut Append<vec4>,
+    seeds: mut Atomics<u32>,
     rays_out: mut Texels3d<Rgba16Float>,
     id: GlobalId,
 ) {
-    let n_cells = min(active_count[0], RC_ACTIVE_CAP)
+    let n_cells = min(active[0], RC_ACTIVE_CAP)
     let total_rays = n_cells * RC_RAYS
     let ray_idx = first_ray + id.x
     if id.x >= ray_chunk || ray_idx >= total_rays {
@@ -572,7 +574,7 @@ fn rc_trace_rays<S: Field<Substance>>(
     }
     let cell_i = ray_idx / RC_RAYS
     let r = ray_idx % RC_RAYS
-    let slot = active[cell_i]
+    let slot = active[1 + cell_i]
     let b = slot >> 2
     let way = slot & 3
     let bx = b & 255
@@ -685,7 +687,14 @@ fn rc_trace_rays<S: Field<Substance>>(
             // Record off-screen hit cell so 2-bounce flash lighting propagates in 1-2 frames.
             if seed_bounce != 0 && r < 2 {
                 let ch = min(rc_cascade_of(length(q - prev_rc.eye)), 2)
-                let _ = seeds.push(vec4(q, rc_pack_nc(nq, ch)))
+                let si = seeds.add(i: 0, value: 1)
+                if si < RC_SEEDS_CAP {
+                    let so = 1 + si * 4
+                    seeds.store(i: so, value: bitcast_u32(q.x))
+                    seeds.store(i: so + 1, value: bitcast_u32(q.y))
+                    seeds.store(i: so + 2, value: bitcast_u32(q.z))
+                    seeds.store(i: so + 3, value: bitcast_u32(rc_pack_nc(nq, ch)))
+                }
             }
             let direct_em = if count_lights > 0 { vec3(0.0) } else { s.given_off() }
             let metal_bounce = clamp(s.metallic, 0.0, 1.0) * clamp((s.roughness - 0.15) * (1.0 / 0.35), 0.0, 1.0)
@@ -702,7 +711,6 @@ fn rc_trace_rays<S: Field<Substance>>(
 @compute(64)
 fn rc_resolve(
     active: [u32],
-    active_count: [u32],
     rays: Texture3dHandle<Rgba16Float>,
     prev_rad: Texture3dHandle<Rgba16Float>,
     flash_state: [u32],
@@ -711,12 +719,12 @@ fn rc_resolve(
     resolved: mut Slots<vec4>,
     id: GlobalId,
 ) {
-    let n_cells = min(active_count[0], RC_ACTIVE_CAP)
+    let n_cells = min(active[0], RC_ACTIVE_CAP)
     if id.x >= n_cells {
         return
     }
     let cell_i = id.x
-    let slot = active[cell_i]
+    let slot = active[1 + cell_i]
     let b = slot >> 2
     let way = slot & 3
     let bx = b & 255
@@ -753,16 +761,15 @@ fn rc_resolve(
 @compute(64)
 fn rc_commit_rad(
     active: [u32],
-    active_count: [u32],
     resolved: [vec4],
     out_rad: mut Texels3d<Rgba16Float>,
     id: GlobalId,
 ) {
-    let n_cells = min(active_count[0], RC_ACTIVE_CAP)
+    let n_cells = min(active[0], RC_ACTIVE_CAP)
     if id.x >= n_cells {
         return
     }
-    let slot = active[id.x]
+    let slot = active[1 + id.x]
     let b = slot >> 2
     let way = slot & 3
     out_rad.store_at(b & 255, b >> 8, way, resolved[id.x])
@@ -797,9 +804,9 @@ pub struct RadianceCache {
     surf: Texture3d<Rgba32Float>,
     rays: Texture3d<Rgba16Float>,
     resolved: GpuBuffer<vec4>,
-    active: AppendBuffer<u32>,
-    active_b: AppendBuffer<u32>,
-    bounce_seeds: AppendBuffer<vec4>,
+    active: GpuBuffer<u32>,
+    active_b: GpuBuffer<u32>,
+    bounce_seeds: GpuBuffer<u32>,
     ray_args: GpuBuffer<DispatchArgs>,
     res_args: GpuBuffer<DispatchArgs>,
     seed_args: GpuBuffer<DispatchArgs>,
@@ -820,9 +827,9 @@ pub fn radiance_cache() -> RadianceCache {
         surf: texture3d(width: RC_W, height: RC_H, depth: RC_WAYS),
         rays: texture3d(width: RC_RAYS, height: 256, depth: RC_ACTIVE_CAP / 256),
         resolved: buffer(RC_ACTIVE_CAP),
-        active: append_buffer(RC_ACTIVE_CAP),
-        active_b: append_buffer(RC_ACTIVE_CAP),
-        bounce_seeds: append_buffer(RC_SEEDS_CAP),
+        active: buffer(1 + RC_ACTIVE_CAP),
+        active_b: buffer(1 + RC_ACTIVE_CAP),
+        bounce_seeds: buffer(1 + RC_SEEDS_CAP * 4),
         ray_args: buffer(32),
         res_args: buffer(1),
         seed_args: buffer(1),
@@ -882,7 +889,6 @@ impl RadianceCache {
                 count_lights: count,
                 prev_rc: prev,
                 active: self.active.items(),
-                active_count: self.active.count(),
                 first_ray: 0,
                 ray_chunk: 0,
                 turn: turn,
@@ -897,9 +903,9 @@ impl RadianceCache {
         let max_groups = max((chunk + 63) / 64, 1)
         let max_res_groups = max((RC_ACTIVE_CAP + 63) / 64, 1)
         if use_active_b {
-            dispatch(rc_dispatch_args.bind(count: self.active_b.count(), per_ray_slice: chunk, ray_slices: slices, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
+            dispatch(rc_dispatch_args.bind(count: self.active_b.items(), per_ray_slice: chunk, ray_slices: slices, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
         } else {
-            dispatch(rc_dispatch_args.bind(count: self.active.count(), per_ray_slice: chunk, ray_slices: slices, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
+            dispatch(rc_dispatch_args.bind(count: self.active.items(), per_ray_slice: chunk, ray_slices: slices, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
         }
         for s in 0..slices {
             let first = s * chunk
@@ -916,7 +922,6 @@ impl RadianceCache {
                         count_lights: count,
                         prev_rc: prev,
                         active: self.active_b.items(),
-                        active_count: self.active_b.count(),
                         first_ray: first,
                         ray_chunk: chunk,
                         turn: turn,
@@ -940,7 +945,6 @@ impl RadianceCache {
                         count_lights: count,
                         prev_rc: prev,
                         active: self.active.items(),
-                        active_count: self.active.count(),
                         first_ray: first,
                         ray_chunk: chunk,
                         turn: turn,
@@ -955,11 +959,11 @@ impl RadianceCache {
         }
         let prev_rad = self.rad.to_handle()
         if use_active_b {
-            dispatch(rc_resolve.bind(active: self.active_b.items(), active_count: self.active_b.count(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, resolved: mut self.resolved), groups: self.res_args.at(0), most: max_res_groups)
-            dispatch(rc_commit_rad.bind(active: self.active_b.items(), active_count: self.active_b.count(), resolved: self.resolved.items(), out_rad: mut self.rad), groups: self.res_args.at(0), most: max_res_groups)
+            dispatch(rc_resolve.bind(active: self.active_b.items(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, resolved: mut self.resolved), groups: self.res_args.at(0), most: max_res_groups)
+            dispatch(rc_commit_rad.bind(active: self.active_b.items(), resolved: self.resolved.items(), out_rad: mut self.rad), groups: self.res_args.at(0), most: max_res_groups)
         } else {
-            dispatch(rc_resolve.bind(active: self.active.items(), active_count: self.active.count(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, resolved: mut self.resolved), groups: self.res_args.at(0), most: max_res_groups)
-            dispatch(rc_commit_rad.bind(active: self.active.items(), active_count: self.active.count(), resolved: self.resolved.items(), out_rad: mut self.rad), groups: self.res_args.at(0), most: max_res_groups)
+            dispatch(rc_resolve.bind(active: self.active.items(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, resolved: mut self.resolved), groups: self.res_args.at(0), most: max_res_groups)
+            dispatch(rc_commit_rad.bind(active: self.active.items(), resolved: self.resolved.items(), out_rad: mut self.rad), groups: self.res_args.at(0), most: max_res_groups)
         }
     }
 
@@ -1003,9 +1007,9 @@ impl RadianceCache {
         let min_alpha = if fast { 0.90 } else if count > 0 { 0.12 } else { 0.05 }
         let turn = fract(f32(self.frame) * 0.61803399)
 
-        self.active.clear()
-        self.active_b.clear()
-        self.bounce_seeds.clear()
+        write(mut self.active, 0, [0])
+        write(mut self.active_b, 0, [0])
+        write(mut self.bounce_seeds, 0, [0])
         let pw = place.width()
         let ph = place.height()
         let gw = (pw + 1) / 2
@@ -1034,11 +1038,10 @@ impl RadianceCache {
         // Pass 2: commit off-screen bounce seeds into `active_b` and trace them so 2-bounce GI
         // propagates across alcoves and off-screen reflectors in 1-2 frames.
         if do_bounce {
-            dispatch(rc_seed_args.bind(count: self.bounce_seeds.count(), args: mut self.seed_args), over: 1)
+            dispatch(rc_seed_args.bind(count: self.bounce_seeds.items(), args: mut self.seed_args), over: 1)
             dispatch(
                 rc_commit_seeds.bind(
                     seeds: self.bounce_seeds.items(),
-                    seed_count: self.bounce_seeds.count(),
                     frame: self.frame,
                     flash_state: self.flash_state.items(),
                     keys_buf: mut self.keys_buf,
