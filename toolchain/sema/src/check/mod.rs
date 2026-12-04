@@ -159,6 +159,10 @@ pub(crate) struct Checker<'p> {
     pub(crate) saw_syntax_error: bool,
     /// E0329 has been reported: a type that grew too large once grows again from the error.
     pub(crate) too_large: bool,
+    /// Inferred 5-axis SI dimensions `[L, M, T, Theta, I]` for local bindings (erased before lowering).
+    pub(super) local_dims: HashMap<LocalId, units::Dim>,
+    /// Inferred 5-axis SI dimensions for struct fields of local bindings.
+    pub(super) field_dims: HashMap<(LocalId, String), units::Dim>,
 }
 
 impl<'p> Checker<'p> {
@@ -198,6 +202,8 @@ impl<'p> Checker<'p> {
             binding_mut: false,
             saw_syntax_error: false,
             too_large: false,
+            local_dims: HashMap::new(),
+            field_dims: HashMap::new(),
         }
     }
 
@@ -467,13 +473,15 @@ impl<'p> Checker<'p> {
     fn check_stmt(&mut self, s: &ast::Stmt) -> Option<Stmt> {
         let kind = match &s.kind {
             ast::StmtKind::Let { pat, ty, init, else_ } => {
-                let (ty, init) = self.check_init(ty.as_ref(), init);
+                let init_ast = init;
+                let (ty, init) = self.check_init(ty.as_ref(), init_ast);
                 let keyword = Span::new(s.span.file, s.span.start, s.span.start + 3);
                 let Some(else_) = else_ else {
                     let help = "use `match` to handle the other cases";
                     let p = self.check_let_pattern(pat, ty, &init, "`let`", help);
                     if let PatKind::Bind(id) = p.kind {
                         self.locals[id.index()].keyword = Some(keyword);
+                        self.record_binding_dims(id, init_ast);
                         // `let` owns its value (§6.3): a place it would share is an error,
                         // unless its type is `Copy` (decided once its type is known).
                         if init.is_place() {
@@ -523,11 +531,12 @@ impl<'p> Checker<'p> {
                 StmtKind::Bind { pat: p, init, else_: Some(eb) }
             }
             ast::StmtKind::Var { kind, name, ty, init } => {
+                let init_ast = init;
                 // `borrow x = if c { a.p } else { a.q }`: a projection names one place, and an
                 // `if` or a `match` gives a value, which would move out of the place it picks.
                 let chooses = matches!(kind, ast::VarKind::Borrow | ast::VarKind::Mut)
-                    && matches!(init.kind, ast::ExprKind::If { .. } | ast::ExprKind::Match { .. });
-                let (ty, checked) = self.check_init(ty.as_ref(), init);
+                    && matches!(init_ast.kind, ast::ExprKind::If { .. } | ast::ExprKind::Match { .. });
+                let (ty, checked) = self.check_init(ty.as_ref(), init_ast);
                 let copy = crate::traits::implements_builtin(
                     self.p,
                     self.infer.resolve(&self.p.types, ty),
@@ -576,6 +585,7 @@ impl<'p> Checker<'p> {
                     ast::VarKind::Borrow => LocalKind::Projection { mutable: false },
                 };
                 let id = self.declare_local(&name.name, ty, lk, name.span);
+                self.record_binding_dims(id, init_ast);
                 if *kind == ast::VarKind::Var {
                     let kw = Span::new(s.span.file, s.span.start, s.span.start + 3);
                     self.locals[id.index()].keyword = Some(kw);
@@ -634,6 +644,7 @@ impl<'p> Checker<'p> {
         value: &ast::Expr,
         span: Span,
     ) -> Stmt {
+        self.check_assign_units(target, op, value);
         let place = self.check_expr(target, None);
         self.assign_to(place, op, value, span)
     }
