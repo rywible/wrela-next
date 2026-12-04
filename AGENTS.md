@@ -54,7 +54,7 @@ The boundary between `game/` and `lib/` is the Tape ABI (`docs/plans/compiler-fr
 
 ## Devloop (`tools/w`)
 
-Run all sessions natively on the Linux build server (`pop-os`, linked in T3 Code) so the laptop stays free. Every daily command lives under **`tools/w`** and uses the shared warm compiler daemon (`wrela daemon`) and warm GPU server (`wrela-host --serve`).
+Sessions can run natively on either macOS (Apple Silicon / Metal) or the Linux build server (`pop-os`, linked in T3 Code). Every daily command lives under **`tools/w`** and uses the shared warm compiler daemon (`wrela daemon`) and warm GPU server (`wrela-host --serve`).
 
 | Command | What it does |
 | --- | --- |

@@ -130,7 +130,43 @@ BUILT_STAMP_FILE = os.path.join(TARGET_DIR, ".wrela-built.stamp")
 
 
 def system_memory_mb():
-    """Returns (total_mb, avail_mb, swap_used_mb, swap_total_mb) on Linux, or Nones elsewhere."""
+    """Returns (total_mb, avail_mb, swap_used_mb, swap_total_mb) on Linux and macOS, or Nones elsewhere."""
+    if sys.platform == "darwin":
+        try:
+            sc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize", "vm.swapusage"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if sc.returncode != 0:
+                return None, None, None, None
+            lines = [ln.strip() for ln in sc.stdout.splitlines() if ln.strip()]
+            total_mb = int(lines[0]) // (1024 * 1024)
+            sw_tot = 0
+            sw_used = 0
+            if len(lines) > 1:
+                m_tot = re.search(r"total\s*=\s*([0-9.]+)([KMG])", lines[1])
+                m_used = re.search(r"used\s*=\s*([0-9.]+)([KMG])", lines[1])
+                scale = {"K": 1.0 / 1024.0, "M": 1.0, "G": 1024.0}
+                if m_tot:
+                    sw_tot = int(round(float(m_tot.group(1)) * scale[m_tot.group(2)]))
+                if m_used:
+                    sw_used = int(round(float(m_used.group(1)) * scale[m_used.group(2)]))
+            avail_mb = 0
+            vs = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2)
+            if vs.returncode == 0:
+                m_pg = re.search(r"page size of (\d+) bytes", vs.stdout)
+                page_sz = int(m_pg.group(1)) if m_pg else 16384
+                pages = 0
+                for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                    m_k = re.search(rf"^{key}:\s+(\d+)\.", vs.stdout, re.MULTILINE)
+                    if m_k:
+                        pages += int(m_k.group(1))
+                avail_mb = (pages * page_sz) // (1024 * 1024)
+            return total_mb, avail_mb, sw_used, sw_tot
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, None, None, None
     try:
         vals = {}
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
