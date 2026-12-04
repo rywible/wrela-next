@@ -1695,9 +1695,14 @@ pub(crate) fn intrinsic(
             | Lang::TapeWith
             | Lang::TapeSized
             | Lang::TapeWithSized
-            | Lang::TapeFilteredSized),
+            | Lang::TapeFilteredSized
+            | Lang::TapeV3Pack
+            | Lang::TapeV3PackWith),
         ) => {
             return crate::derive::call(fl, l, substs, c, ty);
+        }
+        Some(Lang::TapeV3Subtapes) => {
+            return crate::derive::call_tape_v3_subtapes(fl, c, ty);
         }
         Some(l @ (Lang::WorkOf | Lang::StrictWorkOf)) => {
             return work_call(fl, c, l == Lang::StrictWorkOf);

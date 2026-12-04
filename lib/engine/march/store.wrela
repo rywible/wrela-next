@@ -70,8 +70,7 @@ use march::store::cache::{
     store_far_pack_cs, store_stuff,
 }
 use march::store::tape::{
-    DIST_REGS, FIN_REGS, FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_OPS, SUB_REGS, TAPE_CAP_CONSTS,
-    TAPE_CAP_OPS, mass_cells_tape, pack_tape, pack_tape_info,
+    DIST_REGS, FIN_REGS, FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_OPS, SUB_REGS, mass_cells_tape,
 }
 use march::store::codec::{
     MASS_FILE_WORDS, MASS_VERSION, TREE_CHUNK, TREE_HEAD, TREE_VERSION, absent_words,
@@ -98,7 +97,7 @@ use matter::world::{Things, World}
 use picture::eye::View
 use picture::screen::cover
 use std::collections::Vec
-use std::derive::{Box3, tape_filtered_sized, tape_sized, tape_with_sized}
+use std::derive::{Box3, tape_v3_pack, tape_v3_pack_with, tape_v3_subtapes}
 use std::field::{Bound, Field, Material, Physical, Placement, Surface}
 use std::gpu::{
     Address, ArrayPass4, Compare, Cull, Depth, DepthTexture, DispatchArgs, DrawArgs, Filter,
@@ -113,19 +112,21 @@ use std::io::{Pending, load, print}
 use std::quat::Quat
 use std::time::now
 
-fn pack_kind_fine<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>) -> (u32, u32, u32, u32) {
-    let raw = tape_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS>(|q: vec3| m.far_at(q, 0.0))
-    pack_tape(raw, DIST_REGS, mut out)
+fn pack_kind_fine<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>, sub_base: u32) -> (u32, u32, u32, u32) {
+    let h = tape_v3_pack::<DIST_REGS>(|q: vec3| m.far_at(q, 0.0), mut out, sub_base)
+    (h.op_off, h.op_len, h.const_off, h.out_packed)
 }
 
-fn pack_kind_sub<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>) -> (u32, u32, u32, u32, u32) {
-    let raw = tape_filtered_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS, Substance>(|q: vec3, w: vec3| (0.0, m.made_of_filtered(q, w)))
-    pack_tape_info(raw, SUB_REGS, mut out)
+fn pack_kind_sub<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>, sub_base: u32) -> (u32, u32, u32, u32, u32) {
+    // Phase 2: compile ONE compact canonical unfiltered substance tape at build time; Algebra 7
+    // (`eval_finish_filtered_tape_*`) filters footprint widths live on the GPU with 0 extra bytecode.
+    let h = tape_v3_pack_with::<SUB_REGS, Substance>(|q: vec3| (0.0, m.made_of(q)), mut out, sub_base)
+    (h.op_off, h.op_len, h.const_off, h.out_packed, h.peak_regs)
 }
 
-fn pack_kind_mass<M: Field<Substance> + Physical>(own: M, out: mut Vec<vec4u>) -> (u32, u32, u32, u32) {
-    let raw = tape_with_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS, f32>(|q: vec3| (own.distance(q), own.density_near(q)))
-    pack_tape(raw, DIST_REGS, mut out)
+fn pack_kind_mass<M: Field<Substance> + Physical>(own: M, out: mut Vec<vec4u>, sub_base: u32) -> (u32, u32, u32, u32) {
+    let h = tape_v3_pack_with::<DIST_REGS, f32>(|q: vec3| (own.distance(q), own.density_near(q)), mut out, sub_base)
+    (h.op_off, h.op_len, h.const_off, h.out_packed)
 }
 
 /// The instances a store's buffers hold first: they grow, a power of two, with the world's.
@@ -296,9 +297,11 @@ pub struct Store {
     kind_flags_cpu: Vec<u32>,
     kind_uniform_cpu: Vec<vec4>,
     kind_stuff_dirty: bool,
-    /// Universal per-kind GPU bytecode tapes (`KINDS * KIND_TAPE_VECS` header + packed `vec4u` ops/consts).
+    /// Universal per-kind GPU bytecode tapes (`KINDS * KIND_TAPE_VECS` header + shared SHA-256
+    /// deduplicated `SubtapeTable` + packed build-time Tape v3 `vec4u` ops/consts).
     tapes_cpu: Vec<vec4u>,
     tapes_gpu: GpuBuffer<vec4u>,
+    tapes_sub_base: u32,
     tapes_dirty: bool,
     any_thin: bool,
     any_non_uniform: bool,
@@ -544,6 +547,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
     for _i in 0..(KINDS * KIND_TAPE_VECS) {
         tapes_cpu.push(vec4u(0))
     }
+    let tapes_sub_base = tape_v3_subtapes(mut tapes_cpu)
+    let tapes_init_len = max(u32(tapes_cpu.len()), KINDS * KIND_TAPE_VECS)
     let qa_ax = max(ax / 2, 1)
     let qa_ay = max(ay / 2, 1)
     let qa_az = az
@@ -595,7 +600,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         kind_uniform_cpu: kind_uniform_cpu,
         kind_stuff_dirty: true,
         tapes_cpu: tapes_cpu,
-        tapes_gpu: buffer(KINDS * KIND_TAPE_VECS),
+        tapes_gpu: buffer(tapes_init_len),
+        tapes_sub_base: tapes_sub_base,
         tapes_dirty: true,
         any_thin: false,
         any_non_uniform: false,
@@ -983,21 +989,21 @@ impl Store {
             return false
         }
         let m = matter(own.translate(self.shifts[k]))
-        // Unified scale-sliced distance tape (retiring duplicate coarse distance bytecode).
-        let (f_op, f_len, f_c, f_out) = pack_kind_fine(m, mut self.tapes_cpu)
-        let (s_op, s_len, s_c, s_out, s_peak) = pack_kind_sub(m, mut self.tapes_cpu)
-        let (m_op, m_len, m_c, m_out) = pack_kind_mass(own, mut self.tapes_cpu)
+        // Build-time Tape ISA v3 unified scale-sliced distance, canonical substance, and mass tapes
+        // sharing the module-wide SHA-256 deduplicated subtape table at `self.tapes_sub_base`.
+        let (f_op, f_len, f_c, f_out) = pack_kind_fine(m, mut self.tapes_cpu, self.tapes_sub_base)
+        let (s_op, s_len, s_c, s_out, s_peak) = pack_kind_sub(m, mut self.tapes_cpu, self.tapes_sub_base)
+        let (m_op, m_len, m_c, m_out) = pack_kind_mass(own, mut self.tapes_cpu, self.tapes_sub_base)
         let has_thin = m.field.parts() > 1
         if has_thin {
             self.any_thin = true
         }
         let h = k * KIND_TAPE_VECS
         self.tapes_cpu[h] = vec4u(f_op, f_len, f_c, f_out)
-        self.tapes_cpu[h + 1] = vec4u(f_op, f_len, f_c, f_out)
-        self.tapes_cpu[h + 2] = vec4u(bitcast_u32(m.steep), bitcast_u32(m.slope), bitcast_u32(m.held.x), bitcast_u32(m.held.y))
-        self.tapes_cpu[h + 3] = vec4u(bitcast_u32(m.held.z), bitcast_u32(m.held.w), bitcast_u32(m.scope), if has_thin { 1 } else { 0 })
-        self.tapes_cpu[h + 4] = vec4u(s_op, s_len, s_c, s_out)
-        self.tapes_cpu[h + 5] = vec4u(m_op, m_len, m_c, m_out)
+        self.tapes_cpu[h + 1] = vec4u(bitcast_u32(m.steep), bitcast_u32(m.slope), bitcast_u32(m.held.x), bitcast_u32(m.held.y))
+        self.tapes_cpu[h + 2] = vec4u(bitcast_u32(m.held.z), bitcast_u32(m.held.w), bitcast_u32(m.scope), if has_thin { 1 } else { 0 })
+        self.tapes_cpu[h + 3] = vec4u(s_op, s_len, s_c, s_out)
+        self.tapes_cpu[h + 4] = vec4u(m_op, m_len, m_c, m_out)
         self.tapes_dirty = true
         s_len <= MAX_FIN_OPS && s_peak <= FIN_REGS
     }
@@ -2519,7 +2525,7 @@ impl Store {
             } else {
                 var any_slow = false
                 for kk in 0..self.laid {
-                    let sh = self.tapes_cpu[kk * KIND_TAPE_VECS + 4]
+                    let sh = self.tapes_cpu[kk * KIND_TAPE_VECS + 3]
                     if sh.y > 0 && ((sh.w & FLAG_ACC_V3) == 0 || sh.y > MAX_FIN_OPS) {
                         any_slow = true
                     }
@@ -3308,7 +3314,7 @@ impl Store {
         var mask_128: u32 = 0
         for k in 0..min(u32(self.finish_work.len()), KINDS) {
             if k < u32(self.kind_shown.len()) && self.kind_shown[k] > 0 && self.finish_work[k] <= FINISH_WORK_MOST {
-                let s_out = self.tapes_cpu[k * KIND_TAPE_VECS + 4].w
+                let s_out = self.tapes_cpu[k * KIND_TAPE_VECS + 3].w
                 if (s_out & FLAG_ACC_V3) != 0 {
                     mask_32 = mask_32 | (1 << k)
                 } else {

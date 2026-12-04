@@ -60,6 +60,9 @@ pub enum DeriveKind {
     /// The tape of a function of a point (`std::derive::tape`): `input` is the tape's type;
     /// with an `output` `T`, `tape_with`'s, whose function returns `(f32, T)`.
     Tape,
+    /// Build-time compiled Tape ISA v3 (`std::derive::tape_v3_pack*`): `input` is `ConstU32(max_regs)`,
+    /// with an `output` `T` for `tape_v3_pack_with`.
+    TapeV3,
 }
 
 /// GPU only: what a parameter is bound to.

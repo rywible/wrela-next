@@ -20,6 +20,7 @@ pub mod rev_ad;
 pub mod rollback;
 pub mod simd4;
 pub mod tape;
+pub mod tape_v3;
 pub mod taylor2;
 
 pub use interval::Report;

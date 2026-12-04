@@ -11,6 +11,7 @@
 // read-only storage binding past 64 KiB: a `Tape` holds `TAPE_LEN` operations, a `ShortTape`
 // `TAPE_SHORT`, both a `Taped` of their sizes.
 
+use std::collections::Vec
 use std::derive::{Box2, Box3, Interval, interval}
 use std::math::is_finite
 use std::field::{
@@ -175,6 +176,71 @@ pub const BOXNOISE3: u32 = 62
 pub const WX: u32 = 63
 pub const WY: u32 = 64
 pub const WZ: u32 = 65
+/// Tape ISA v3 superinstructions: quintic fade, fused multiply-add, SHA-256 deduplicated subtapes
+/// (max call depth 2), domain-native symmetry/repetition, and semantic scale slicing.
+pub const FADE5: u32 = 66
+pub const FMA: u32 = 67
+pub const CALL_SUBTAPE: u32 = 70
+pub const RET_SUBTAPE: u32 = 71
+pub const FOLD_SYMM: u32 = 72
+pub const MOD_CELL: u32 = 73
+pub const MOD_POLAR: u32 = 74
+pub const SKIP_IF_SCALE_LT: u32 = 75
+
+/// Header returned by build-time Tape ISA v3 compilation (`std::derive::tape_v3_pack*`).
+pub struct TapeV3Header: Copy {
+    pub op_off: u32,
+    pub op_len: u32,
+    pub const_off: u32,
+    pub out_packed: u32,
+    pub peak_regs: u32,
+}
+
+/// Sink helpers invoked by build-time compiled `tape_v3_pack*` functions to copy static
+/// pre-compiled Tape v3 `vec4u` words into `out` and patch runtime capture immediates or
+/// `CALL_SUBTAPE` table offsets.
+pub fn tape_v3_len(out: Vec<vec4u>) -> u32 {
+    u32(out.len())
+}
+
+pub fn tape_v3_push(out: mut Vec<vec4u>, w: vec4u) {
+    out.push(w)
+}
+
+pub fn tape_v3_patch_w1(out: mut Vec<vec4u>, op_base: u32, inst_idx: u32, bits: u32) {
+    let slot = op_base + (inst_idx >> 1)
+    let v = out[slot]
+    out[slot] = if (inst_idx & 1) == 0 {
+        vec4u(v.x, bits, v.z, v.w)
+    } else {
+        vec4u(v.x, v.y, v.z, bits)
+    }
+}
+
+pub fn tape_v3_patch_subtape(out: mut Vec<vec4u>, op_base: u32, inst_idx: u32, subtape_base: u32) {
+    let slot = op_base + (inst_idx >> 1)
+    let v = out[slot]
+    let w1 = if (inst_idx & 1) == 0 { v.y } else { v.w }
+    let sub_off = (w1 >> 16) + subtape_base
+    let nw1 = (sub_off << 16) | (w1 & 0xFFFF)
+    out[slot] = if (inst_idx & 1) == 0 {
+        vec4u(v.x, nw1, v.z, v.w)
+    } else {
+        vec4u(v.x, v.y, v.z, nw1)
+    }
+}
+
+pub fn tape_v3_patch_const(out: mut Vec<vec4u>, const_base: u32, const_idx: u32, bits: u32) {
+    let slot = const_base + (const_idx >> 2)
+    let lane = const_idx & 3
+    let v = out[slot]
+    out[slot] = vec4u(
+        if lane == 0 { bits } else { v.x },
+        if lane == 1 { bits } else { v.y },
+        if lane == 2 { bits } else { v.z },
+        if lane == 3 { bits } else { v.w },
+    )
+}
 
 /// How many registers an operation reads (`a`, `b`, then the third), the vector operations
 /// aside (`reads`).

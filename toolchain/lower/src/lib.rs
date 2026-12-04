@@ -383,6 +383,8 @@ pub(crate) struct ModuleBuilder {
     pub data: HashMap<wrela_sema::ty::ConstId, Option<ir::DataId>>,
     /// Derived instances waiting for what they derive from to be lowered.
     pub deriving: Vec<derive::Pending>,
+    /// Build-time Tape ISA v3 programs awaiting module-wide SHA-256 subtape deduplication.
+    pub tape_v3_pool: ir::derive::tape_v3::TapeV3Pool,
     /// The constant data holding each text (CPU only).
     pub texts: HashMap<String, ir::DataId>,
     /// A lifted build's table of literals, and what keeps its GPU copy (CPU only).
@@ -1608,6 +1610,7 @@ impl<'a> Cx<'a> {
                 body::lower_body(self, mb, &key, id);
             }
             if mb.deriving.is_empty() {
+                mb.tape_v3_pool.finalize(&mut mb.m);
                 return;
             }
             derive::build_next(self, mb);

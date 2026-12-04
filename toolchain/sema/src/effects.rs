@@ -593,6 +593,8 @@ fn derived_callables(p: &Program, f: FnId, body: &Body) -> Vec<(BodyId, Span)> {
                     | Lang::TapeSized
                     | Lang::TapeWithSized
                     | Lang::TapeFilteredSized
+                    | Lang::TapeV3Pack
+                    | Lang::TapeV3PackWith
                     | Lang::WorkOf
                     | Lang::StrictWorkOf
                     | Lang::ReadsOnlyInput

@@ -35,6 +35,7 @@ pub(crate) fn call(
         | Lang::TapeSized
         | Lang::TapeWithSized
         | Lang::TapeFilteredSized => DeriveKind::Tape,
+        Lang::TapeV3Pack | Lang::TapeV3PackWith => DeriveKind::TapeV3,
         _ => DeriveKind::ValueAndGradient,
     };
     let Some(Repr::Callable(callable, srcs)) = fl.callable_arg(&c.args[0]) else {
@@ -76,6 +77,10 @@ pub(crate) fn call(
                 None
             },
         ),
+        DeriveKind::TapeV3 => (
+            fl.concrete(substs[0]),
+            if lang == Lang::TapeV3PackWith { substs.get(1).copied() } else { None },
+        ),
         DeriveKind::ValueAndGradient => {
             (substs[0], if lang == Lang::ValueGradientWith { substs.get(1).copied() } else { None })
         }
@@ -83,9 +88,15 @@ pub(crate) fn call(
     let key = InstanceKey::Derived { of: callable, kind, input, output };
     let callee = fl.cx.instance(fl.mb, key, Some((fl.id, c.span)));
     let mut args = fl.capture_args(&srcs)?;
-    if !matches!(kind, DeriveKind::Reads | DeriveKind::Tape) {
+    if !matches!(kind, DeriveKind::Reads | DeriveKind::Tape | DeriveKind::TapeV3) {
         let x = fl.arg_value(&c.args[1])?;
         args.push(ir::Arg::Value(x));
+    }
+    if kind == DeriveKind::TapeV3 {
+        let out_place = fl.place(c.args[1].place()?)?;
+        args.push(ir::Arg::Place(out_place));
+        let sub_base = fl.arg_value(&c.args[2])?;
+        args.push(ir::Arg::Value(sub_base));
     }
     if kind == DeriveKind::Filtered || kind == DeriveKind::RayJet {
         let width = fl.arg_value(&c.args[2])?;
@@ -105,6 +116,74 @@ pub(crate) fn call(
         }
         _ => Some(v),
     }
+}
+
+/// Lowers `std::derive::tape_v3_subtapes(mut out) -> u32`: creates a deferred loader function
+/// populated during `ModuleBuilder::drain()` once all `TapeV3` programs are SHA-256 deduplicated.
+pub(crate) fn call_tape_v3_subtapes(
+    fl: &mut Fl,
+    c: &mir::Call,
+    _ty: Option<TyId>,
+) -> Option<ir::ValueId> {
+    let out_place = fl.place(c.args[0].place()?)?;
+    let vec_ty = fl.cx.checked.program.types.adt(
+        fl.cx.checked.program.lang_adt(Lang::Vec)?,
+        vec![fl.cx.checked.program.types.intern(wrela_sema::ty::TyKind::Vec(wrela_sema::ty::VecElem::U32, 4))],
+    );
+    let helpers = tape_v3_helpers(fl.cx, fl.mb, fl.id, vec_ty, c.span)?;
+    let u32t = fl.mb.m.types.u32();
+    let loader = ir::Function::new(
+        format!("tape_v3_subtapes_{}", fl.mb.m.functions.len()),
+        vec![ir::Param {
+            name: "out".into(),
+            ty: helpers.vec_vec4u_ty,
+            by_ref: true,
+            mutable: true,
+        }],
+        Some(u32t),
+    );
+    let fid = fl.mb.m.add_function(loader);
+    fl.mb.tape_v3_pool.subtape_fns.push((fid, helpers));
+    Some(fl.value(u32t, ir::Expr::Call(fid, vec![ir::Arg::Place(out_place)])))
+}
+
+fn tape_v3_helpers(
+    cx: &mut Cx,
+    mb: &mut ModuleBuilder,
+    id: ir::FuncId,
+    vec_ty: TyId,
+    span: Span,
+) -> Option<ir::derive::tape_v3::TapeV3Helpers> {
+    let program = &cx.checked.program;
+    let hdr_adt = program.lang_adt(Lang::TapeV3Header)?;
+    let hdr_ty_sema = program.types.adt(hdr_adt, Vec::new());
+    let header_ty = cx.lower_ty(mb, hdr_ty_sema, span)?;
+    let vec_vec4u_ty = cx.lower_ty(mb, vec_ty, span)?;
+    let at = mb.callers.get(&id).map(|c| (id, c.1)).or(Some((id, span)));
+    let inst_plain = |cx: &mut Cx, mb: &mut ModuleBuilder, l: Lang| {
+        let f = cx.checked.program.lang_fn(l)?;
+        Some(cx.instance(mb, InstanceKey::plain(f, Vec::new()), at))
+    };
+    // Instantiate dummy `Building<1, 1>` (`Taped<1, 1>`) solely as a type/method handle for
+    // `derive::tape::derive` — zero `Building` instances are ever allocated in WASM!
+    let c1 = cx.checked.program.types.intern(wrela_sema::ty::TyKind::ConstU32(1));
+    let taped_adt = cx.checked.program.lang_adt(Lang::Building)?;
+    let _ = taped_adt;
+    let taped_ty = cx.checked.program.types.adt(
+        cx.checked.program.adts.iter().position(|a| a.name == "Taped").map(|i| wrela_sema::ty::AdtId(i as u32))?,
+        vec![c1, c1],
+    );
+    let building_fns = tape_fns(cx, mb, id, taped_ty)?;
+    Some(ir::derive::tape_v3::TapeV3Helpers {
+        header_ty,
+        vec_vec4u_ty,
+        len_fn: inst_plain(cx, mb, Lang::TapeV3Len)?,
+        push_fn: inst_plain(cx, mb, Lang::TapeV3Push)?,
+        patch_w1_fn: inst_plain(cx, mb, Lang::TapeV3PatchW1)?,
+        patch_subtape_fn: inst_plain(cx, mb, Lang::TapeV3PatchSubtape)?,
+        patch_const_fn: inst_plain(cx, mb, Lang::TapeV3PatchConst)?,
+        building_fns,
+    })
 }
 
 /// std's functions that build a tape of type `tape` (a `Taped<N, K>`), instantiated for it,
@@ -167,7 +246,7 @@ pub(crate) fn signature(cx: &mut Cx, mb: &mut ModuleBuilder, key: &InstanceKey) 
     };
     let span = callable_span(cx, of);
     let mut params = cx.callable_params(mb, of);
-    let x = cx.lower_ty(mb, *input, span);
+    let x = if *kind == DeriveKind::TapeV3 { None } else { cx.lower_ty(mb, *input, span) };
     match kind {
         DeriveKind::ValueAndGradient => {
             // `T`'s type, with `value_gradient_with`: one with no value (`()`) leaves the
@@ -205,6 +284,27 @@ pub(crate) fn signature(cx: &mut Cx, mb: &mut ModuleBuilder, key: &InstanceKey) 
         }
         // `input` is the tape's type.
         DeriveKind::Tape => ir::Function::new("tape", params, x),
+        DeriveKind::TapeV3 => {
+            let vec_ty = cx.checked.program.lang_adt(Lang::Vec).map(|v| {
+                let v4u = cx
+                    .checked
+                    .program
+                    .types
+                    .intern(wrela_sema::ty::TyKind::Vec(wrela_sema::ty::VecElem::U32, 4));
+                cx.checked.program.types.adt(v, vec![v4u])
+            });
+            let hdr_ty = cx
+                .checked
+                .program
+                .lang_adt(Lang::TapeV3Header)
+                .map(|a| cx.checked.program.types.adt(a, Vec::new()))
+                .and_then(|t| cx.lower_ty(mb, t, span));
+            if let Some(vt) = vec_ty.and_then(|t| cx.lower_ty(mb, t, span)) {
+                params.push(ir::Param { name: "out".into(), ty: vt, by_ref: true, mutable: true });
+                params.push(ir::Param::value("subtape_base", mb.m.types.u32()));
+            }
+            ir::Function::new("tape_v3", params, hdr_ty)
+        }
         DeriveKind::Interval | DeriveKind::Affine | DeriveKind::Precision => {
             let (bt, it) = box_types(cx, mb, *input, *output, span);
             if let Some(bt) = bt {
@@ -512,6 +612,40 @@ fn build(
                     "a tape's signature returns no tape, or std has no `Building`",
                 )),
             }
+        }
+        DeriveKind::TapeV3 => {
+            let span = callable_span(cx, of);
+            let ncap = (mb.m.functions[id.index()].params.len() as u32).saturating_sub(2);
+            let max_regs = match cx.checked.program.types.kind(*input) {
+                wrela_sema::ty::TyKind::ConstU32(r) => *r,
+                _ => 256,
+            };
+            let vec_ty = cx.checked.program.lang_adt(Lang::Vec).map(|v| {
+                let v4u = cx
+                    .checked
+                    .program
+                    .types
+                    .intern(wrela_sema::ty::TyKind::Vec(wrela_sema::ty::VecElem::U32, 4));
+                cx.checked.program.types.adt(v, vec![v4u])
+            });
+            let res = match vec_ty.and_then(|vt| tape_v3_helpers(cx, mb, id, vt, span)) {
+                Some(helpers) => ir::derive::tape_v3::derive_tape_v3(
+                    &mut mb.m,
+                    &mut mb.derived,
+                    &mut mb.tape_v3_pool,
+                    id,
+                    inner,
+                    ncap,
+                    output.is_some(),
+                    max_regs,
+                    helpers,
+                ),
+                None => Err(ir::Error::internal("`tape_v3_pack`: std helpers unavailable")),
+            };
+            if let Err(e) = res {
+                cx.err(Diagnostic::internal(format!("build-time tape_v3 failed: {e}")));
+            }
+            return;
         }
         DeriveKind::Precision => {
             let sig = &mb.m.functions[id.index()];

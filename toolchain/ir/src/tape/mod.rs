@@ -23,6 +23,7 @@ use crate::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+pub mod algebras;
 pub mod v3;
 
 /// Tape ISA v2 8-bit opcodes packed into 64-bit (`vec2u`) instructions:
@@ -550,6 +551,28 @@ pub fn lower_ir_to_tape_ssa(m: &Module, f: &Function) -> Result<TapeSsa> {
                                     let e0 = sa[i.min(sa.len() - 1)];
                                     let e1 = sb[i.min(sb.len() - 1)];
                                     push(&mut ssa, OpCode::Smoothstep, vec![e0, e1, x], 0)
+                                })
+                                .collect()
+                        }
+                        Builtin::Step => {
+                            let sa = &val_map[&xs[0]];
+                            let sb = &val_map[&xs[1]];
+                            sa.iter()
+                                .zip(sb)
+                                .map(|(&a, &b)| push(&mut ssa, OpCode::Step, vec![a, b], 0))
+                                .collect()
+                        }
+                        Builtin::Clamp => {
+                            let sx = &val_map[&xs[0]];
+                            let slo = &val_map[&xs[1]];
+                            let shi = &val_map[&xs[2]];
+                            sx.iter()
+                                .enumerate()
+                                .map(|(i, &x)| {
+                                    let lo = slo[i.min(slo.len() - 1)];
+                                    let hi = shi[i.min(shi.len() - 1)];
+                                    let m = push(&mut ssa, OpCode::Max, vec![x, lo], 0);
+                                    push(&mut ssa, OpCode::Min, vec![m, hi], 0)
                                 })
                                 .collect()
                         }
