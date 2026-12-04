@@ -46,13 +46,29 @@ pub(crate) fn fold_constants(m: &mut Module, f: &mut Function) -> bool {
         types: &mut m.types,
         private,
         known: Vals::default(),
+        renames: HashMap::new(),
         changed: false,
         here: None,
         out_of_fuel: Vec::new(),
         exact: m.exact,
     };
     let mut st = Places::default();
-    f.body = fx.block(f, body, &mut st, &taken);
+    let mut new_body = fx.block(f, body, &mut st, &taken);
+    if !fx.renames.is_empty() {
+        let resolve = |mut v: ValueId| {
+            while let Some(&next) = fx.renames.get(&v) {
+                if next == v {
+                    break;
+                }
+                v = next;
+            }
+            v
+        };
+        visit::walk_mut(&mut new_body, &mut |s| {
+            s.for_each_value_mut(&mut |v| *v = resolve(*v));
+        });
+    }
+    f.body = new_body;
     for at in fx.out_of_fuel {
         let u = Unfolded { function: name.clone(), at };
         if !m.unfolded.contains(&u) {
@@ -113,6 +129,8 @@ struct Folder<'t> {
     /// The private variables (one per invocation), which only the invocation's own stores write.
     private: HashSet<ResourceId>,
     known: Vals,
+    /// Value renames produced when folding SSA `If::results` or `Loop::results`.
+    renames: HashMap<ValueId, ValueId>,
     changed: bool,
     /// The source of the statement being folded, where known.
     here: Option<wrela_diag::Span>,
@@ -123,9 +141,31 @@ struct Folder<'t> {
 }
 
 impl Folder<'_> {
+    fn resolve_val(&self, mut v: ValueId) -> ValueId {
+        while let Some(&next) = self.renames.get(&v) {
+            if next == v {
+                break;
+            }
+            v = next;
+        }
+        v
+    }
+
     fn block(&mut self, f: &mut Function, b: Block, st: &mut Places, taken: &[bool]) -> Block {
         let mut out = Vec::with_capacity(b.len());
-        for s in b {
+        for mut s in b {
+            if !self.renames.is_empty() {
+                s.for_each_value_mut(&mut |v| {
+                    let mut cur = *v;
+                    while let Some(&next) = self.renames.get(&cur) {
+                        if next == cur {
+                            break;
+                        }
+                        cur = next;
+                    }
+                    *v = cur;
+                });
+            }
             match s {
                 Stmt::Let(v, e) => {
                     let k = self.expr(f, &e, st);
@@ -153,18 +193,46 @@ impl Folder<'_> {
                     out.push(Stmt::Store(p, v));
                 }
                 Stmt::If { cond, then, else_, results } => {
-                    if results.is_empty()
-                        && let Some(&K::S(Const::Bool(c))) = self.known.get(&cond)
-                    {
+                    if let Some(&K::S(Const::Bool(c))) = self.known.get(&cond) {
                         self.changed = true;
                         let live = if c { then } else { else_ };
-                        let kept = self.block(f, live, st, taken);
+                        let mut kept = self.block(f, live, st, taken);
+                        if !results.is_empty()
+                            && matches!(kept.last(), Some(Stmt::Yield(ys)) if ys.len() == results.len())
+                        {
+                            if let Some(Stmt::Yield(ys)) = kept.pop() {
+                                for (&rv, yv) in results.iter().zip(ys.into_iter()) {
+                                    let yv = self.resolve_val(yv);
+                                    if let Some(k) = self.known.get(&yv).cloned() {
+                                        self.known.insert(rv, k);
+                                    }
+                                    self.renames.insert(rv, yv);
+                                }
+                            }
+                        }
                         out.extend(kept);
                     } else {
                         let mut on_else = st.clone();
                         let then = self.block(f, then, st, taken);
                         let else_ = self.block(f, else_, &mut on_else, taken);
                         st.join(&on_else);
+                        if !results.is_empty()
+                            && let (Some(Stmt::Yield(ty)), Some(Stmt::Yield(ey))) =
+                                (then.last(), else_.last())
+                            && ty.len() == results.len()
+                            && ey.len() == results.len()
+                        {
+                            for (i, &rv) in results.iter().enumerate() {
+                                let tv = self.resolve_val(ty[i]);
+                                let ev = self.resolve_val(ey[i]);
+                                if let (Some(kt), Some(ke)) =
+                                    (self.known.get(&tv), self.known.get(&ev))
+                                    && kt == ke
+                                {
+                                    self.known.insert(rv, kt.clone());
+                                }
+                            }
+                        }
                         out.push(Stmt::If { cond, then, else_, results });
                     }
                 }
@@ -173,14 +241,13 @@ impl Folder<'_> {
                     out.push(Stmt::At(span));
                 }
                 Stmt::Loop { iter_args, body, continuing, results } => {
-                    // A loop of only what's known runs now: what it leaves in its locals.
+                    // A loop of only what's known runs now: what it leaves in its locals and SSA results.
                     let at = body.iter().find_map(|s| match s {
                         Stmt::At(span) => Some(*span),
                         _ => None,
                     });
-                    if iter_args.is_empty()
-                        && results.is_empty()
-                        && let Some(left) = self.run_loop(f, &body, &continuing, st, taken, at)
+                    if let Some((left, res_ks)) =
+                        self.run_loop(f, &iter_args, &body, &continuing, &results, st, taken, at)
                     {
                         self.changed = true;
                         for (l, k) in left {
@@ -188,6 +255,12 @@ impl Folder<'_> {
                             let Some(v) = self.emit(f, t, &k, &mut out) else { unreachable!() };
                             out.push(Stmt::Store(Place::local(l), v));
                             st.locals.insert(l, k);
+                        }
+                        for (&rv, k) in results.iter().zip(res_ks.into_iter()) {
+                            let t = f.value_ty(rv);
+                            let Some(v) = self.emit(f, t, &k, &mut out) else { unreachable!() };
+                            self.known.insert(rv, k);
+                            self.renames.insert(rv, v);
                         }
                         continue;
                     }
@@ -230,26 +303,40 @@ impl Folder<'_> {
         out
     }
 
-    /// Runs a loop whose every value is known, from what `st` knows: the locals it stores, with
-    /// what each holds after it, in a kind `emit` writes. `None` (the loop left as it is) where
-    /// a value isn't known, it has an effect beyond its locals' stores, or it runs past
-    /// [`FUEL`] (then recorded, at `at` or where the fold is).
+    /// Runs a loop whose every value is known, from what `st` knows: the locals it stores and its
+    /// SSA `results`, with what each holds after it, in a kind `emit` writes. `None` (the loop
+    /// left as it is) where a value isn't known, it has an effect beyond its locals' stores, or it
+    /// runs past [`FUEL`] (then recorded, at `at` or where the fold is).
+    #[allow(clippy::too_many_arguments)]
     fn run_loop(
         &mut self,
         f: &Function,
+        iter_args: &[(ValueId, ValueId)],
         body: &[Stmt],
         continuing: &[Stmt],
+        results: &[ValueId],
         st: &Places,
         taken: &[bool],
         at: Option<wrela_diag::Span>,
-    ) -> Option<Vec<(LocalId, K)>> {
+    ) -> Option<(Vec<(LocalId, K)>, Vec<K>)> {
+        let mut init_ks = Vec::with_capacity(iter_args.len());
+        for &(init, _) in iter_args {
+            let init = self.resolve_val(init);
+            init_ks.push(self.known.get(&init)?.clone());
+        }
         let mut pl = Places { locals: st.locals.clone(), private: HashMap::new() };
         // The locals it stores, and its own values, known while it runs, forgotten after.
         let mut stored: HashSet<LocalId> = HashSet::new();
         let mut defined: Vec<ValueId> = Vec::new();
+        for &(_, arg) in iter_args {
+            defined.push(arg);
+        }
         for b in [body, continuing] {
             visit::walk(b, &mut |s| match s {
                 Stmt::Let(v, _) => defined.push(*v),
+                Stmt::If { results: rs, .. } | Stmt::Loop { results: rs, .. } => {
+                    defined.extend(rs.iter().copied());
+                }
                 Stmt::Store(p, _) => {
                     if let Some(l) = p.root_local() {
                         stored.insert(l);
@@ -257,11 +344,18 @@ impl Folder<'_> {
                 }
                 _ => {}
             });
+            visit::walk(b, &mut |s| {
+                if let Stmt::Loop { iter_args: inner_ia, .. } = s {
+                    for &(_, arg) in inner_ia {
+                        defined.push(arg);
+                    }
+                }
+            });
         }
         let mut steps = 0u64;
         let ran = {
             let mut cx = RunCx { pl: &mut pl, steps: &mut steps, taken };
-            self.run_loop_body(f, body, continuing, &mut cx)
+            self.run_loop_body(f, iter_args, &init_ks, body, continuing, results.len(), &mut cx)
         };
         for v in &defined {
             self.known.remove(v);
@@ -269,33 +363,88 @@ impl Folder<'_> {
         if steps > FUEL {
             self.out_of_fuel.push(at.or(self.here));
         }
-        ran?;
+        let res_ks = ran?;
+        if res_ks.len() != results.len() {
+            return None;
+        }
+        for (&rv, k) in results.iter().zip(res_ks.iter()) {
+            if !writable(self.types, f.value_ty(rv), k) {
+                return None;
+            }
+        }
         let mut stored: Vec<LocalId> = stored.into_iter().collect();
         stored.sort_by_key(|l| l.0);
         // A local the loop could store, but didn't, unknown before it, is as it was: a store
         // the run made leaves its local known (else the run fails).
-        stored
+        let left: Option<Vec<(LocalId, K)>> = stored
             .into_iter()
             .filter_map(|l| Some((l, pl.locals.get(&l)?.clone())))
             .map(|(l, k)| writable(self.types, f.locals[l.index()].ty, &k).then_some((l, k)))
-            .collect()
+            .collect();
+        Some((left?, res_ks))
     }
 
     /// Runs a loop's passes until it breaks: `None` where it can't be run here.
+    #[allow(clippy::too_many_arguments)]
     fn run_loop_body(
         &mut self,
         f: &Function,
+        iter_args: &[(ValueId, ValueId)],
+        init_ks: &[K],
         body: &[Stmt],
         continuing: &[Stmt],
+        num_results: usize,
         cx: &mut RunCx,
-    ) -> Option<()> {
+    ) -> Option<Vec<K>> {
+        for (&(_, arg), k) in iter_args.iter().zip(init_ks.iter()) {
+            self.known.insert(arg, k.clone());
+        }
         loop {
             match self.run(f, body, cx)? {
-                Run::Break => return Some(()),
-                Run::Normal | Run::Continue => {}
+                Run::Break(ks) => {
+                    return (ks.len() == num_results).then_some(ks);
+                }
+                Run::Continue(ks) | Run::Yield(ks) => {
+                    if continuing.is_empty() {
+                        if ks.len() != iter_args.len() {
+                            return None;
+                        }
+                        for (&(_, arg), k) in iter_args.iter().zip(ks.into_iter()) {
+                            self.known.insert(arg, k);
+                        }
+                        continue;
+                    } else if !ks.is_empty() {
+                        if ks.len() != iter_args.len() {
+                            return None;
+                        }
+                        for (&(_, arg), k) in iter_args.iter().zip(ks.into_iter()) {
+                            self.known.insert(arg, k);
+                        }
+                    }
+                }
+                Run::Normal => {
+                    if continuing.is_empty() && !iter_args.is_empty() {
+                        return None;
+                    }
+                }
             }
-            if self.run(f, continuing, cx)? != Run::Normal {
-                return None;
+            if !continuing.is_empty() {
+                match self.run(f, continuing, cx)? {
+                    Run::Normal => {
+                        if !iter_args.is_empty() {
+                            return None;
+                        }
+                    }
+                    Run::Yield(ks) => {
+                        if ks.len() != iter_args.len() {
+                            return None;
+                        }
+                        for (&(_, arg), k) in iter_args.iter().zip(ks.into_iter()) {
+                            self.known.insert(arg, k);
+                        }
+                    }
+                    _ => return None,
+                }
             }
         }
     }
@@ -331,20 +480,69 @@ impl Folder<'_> {
                         return None;
                     }
                 }
-                Stmt::If { cond, then, else_, .. } => {
+                Stmt::If { cond, then, else_, results } => {
                     let c = match self.known.get(cond)? {
                         K::S(Const::Bool(c)) => *c,
                         _ => return None,
                     };
                     let r = self.run(f, if c { then } else { else_ }, cx)?;
-                    if r != Run::Normal {
-                        return Some(r);
+                    match r {
+                        Run::Normal => {
+                            if !results.is_empty() {
+                                return None;
+                            }
+                        }
+                        Run::Yield(ks) => {
+                            if ks.len() != results.len() {
+                                return None;
+                            }
+                            for (&rv, k) in results.iter().zip(ks.into_iter()) {
+                                self.known.insert(rv, k);
+                            }
+                        }
+                        other => return Some(other),
                     }
                 }
-                // A loop inside: run to its break, which leaves it alone.
-                Stmt::Loop { body, continuing, .. } => self.run_loop_body(f, body, continuing, cx)?,
-                Stmt::Break(_) => return Some(Run::Break),
-                Stmt::Continue(_) => return Some(Run::Continue),
+                // A loop inside: run to its break, binding its SSA results if any.
+                Stmt::Loop { iter_args, body, continuing, results } => {
+                    let mut inner_init = Vec::with_capacity(iter_args.len());
+                    for &(init, _) in iter_args {
+                        inner_init.push(self.known.get(&init)?.clone());
+                    }
+                    let res_ks = self.run_loop_body(
+                        f,
+                        iter_args,
+                        &inner_init,
+                        body,
+                        continuing,
+                        results.len(),
+                        cx,
+                    )?;
+                    for (&rv, k) in results.iter().zip(res_ks.into_iter()) {
+                        self.known.insert(rv, k);
+                    }
+                }
+                Stmt::Break(vs) => {
+                    let mut ks = Vec::with_capacity(vs.len());
+                    for v in vs {
+                        ks.push(self.known.get(v)?.clone());
+                    }
+                    return Some(Run::Break(ks));
+                }
+                Stmt::Continue(vs) => {
+                    let mut ks = Vec::with_capacity(vs.len());
+                    for v in vs {
+                        ks.push(self.known.get(v)?.clone());
+                    }
+                    return Some(Run::Continue(ks));
+                }
+                Stmt::Yield(vs) => {
+                    let mut ks = Vec::with_capacity(vs.len());
+                    for v in vs {
+                        ks.push(self.known.get(v)?.clone());
+                    }
+                    return Some(Run::Yield(ks));
+                }
                 // A return, an effect: not run here.
                 _ => return None,
             }
@@ -547,11 +745,12 @@ struct RunCx<'a> {
 }
 
 /// How a block `run_loop` runs ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum Run {
     Normal,
-    Break,
-    Continue,
+    Break(Vec<K>),
+    Continue(Vec<K>),
+    Yield(Vec<K>),
 }
 
 /// Whether `emit` writes a `k` of type `t`: a scalar or a vector of known constants.
@@ -1025,6 +1224,7 @@ pub(crate) fn keep_tables(m: &mut Module, f: &mut Function) -> bool {
             types: &mut m.types,
             private: HashSet::new(),
             known: Vals::default(),
+            renames: HashMap::new(),
             changed: false,
             here: None,
             out_of_fuel: Vec::new(),

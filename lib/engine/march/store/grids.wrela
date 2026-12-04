@@ -86,21 +86,78 @@ pub(package) fn first_holder(grid: NearGrid, world: [u32], wl: WorldLayout, p: v
     NO_CELL
 }
 
-/// Instances `from` to `from + run` (of `count`) into each cell of the grid of near things
-/// (`id.x` a pair of a cell and an instance; `NearGrid`), reading `places` and writing `near` in
-/// the single `world` slab.
+/// Unified spatial-grid kernel (`op`: 0 = empty near grid, 1 = insert near grid,
+/// 2 = empty sun shadow grid, 3 = insert sun shadow grid).
 @compute(64)
-pub(package) fn near_put(grid: NearGrid, cells: u32, count: u32, from: u32, run: u32, listed: [u32], wl: WorldLayout, world: mut Atomics<u32>, id: GlobalId) {
-    let c = id.x % cells
-    let k = from + id.x / cells
-    if id.x >= cells * run || k >= count {
+pub(package) fn spatial_grid_cs(
+    op: u32,
+    grid: NearGrid,
+    sun: SunGrid,
+    cells: u32,
+    count: u32,
+    from: u32,
+    run: u32,
+    listed: [u32],
+    wl: WorldLayout,
+    sl: SunLayout,
+    world: mut Atomics<u32>,
+    sun_buf: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if op == 0 {
+        if id.x >= cells {
+            return
+        }
+        let o = wl.near + id.x * NEAR_WORDS
+        world.store(o, 0)
+        world.store(o + 1, bitcast_u32(1.0e30))
         return
     }
-    let i = listed[k]
-    let at = vec3u(c % grid.dims.x, (c / grid.dims.x) % grid.dims.y, c / (grid.dims.x * grid.dims.y))
-    let clo = grid.lo + vec3(at) * grid.cell
-    let chi = clo + vec3(grid.cell)
-    let o = wl.near + c * NEAR_WORDS
+    if op == 1 {
+        let c = id.x % cells
+        let k = from + id.x / cells
+        if id.x >= cells * run || k >= count {
+            return
+        }
+        let i = listed[k]
+        let at = vec3u(c % grid.dims.x, (c / grid.dims.x) % grid.dims.y, c / (grid.dims.x * grid.dims.y))
+        let clo = grid.lo + vec3(at) * grid.cell
+        let chi = clo + vec3(grid.cell)
+        let o = wl.near + c * NEAR_WORDS
+        let po = wl.places + i * PLACE_WORDS
+        let body = world.load(po + 11)
+        let join = bitcast_f32(world.load(po + 15))
+        if join > 0.0 && body != i {
+            return
+        }
+        let bo = if join > 0.0 { po + 24 } else { po + 16 }
+        let lo = vec3(bitcast_f32(world.load(bo)), bitcast_f32(world.load(bo + 1)), bitcast_f32(world.load(bo + 2)))
+        let hi = vec3(bitcast_f32(world.load(bo + 4)), bitcast_f32(world.load(bo + 5)), bitcast_f32(world.load(bo + 6)))
+        let entry = if join > 0.0 { i | JOINED_BIT } else { i }
+        let gap = length(max(max(lo - chi, clo - hi), vec3(0.0)))
+        if gap <= 0.0 {
+            let m = world.add(i: o, value: 1)
+            if m < NEAR_MOST {
+                world.store(o + 2 + m, entry)
+            }
+        } else {
+            let _ = world.min(o + 1, bitcast_u32(max(gap, bitcast_f32(world.load(po + 19)))))
+        }
+        return
+    }
+    if op == 2 {
+        if id.x == 0 {
+            sun_buf.store(sl.sun_wide, 0)
+        }
+        if id.x < cells {
+            sun_buf.store(sl.shadows + id.x * SUN_WORDS, 0)
+        }
+        return
+    }
+    if id.x >= count {
+        return
+    }
+    let i = listed[id.x]
     let po = wl.places + i * PLACE_WORDS
     let body = world.load(po + 11)
     let join = bitcast_f32(world.load(po + 15))
@@ -110,65 +167,6 @@ pub(package) fn near_put(grid: NearGrid, cells: u32, count: u32, from: u32, run:
     let bo = if join > 0.0 { po + 24 } else { po + 16 }
     let lo = vec3(bitcast_f32(world.load(bo)), bitcast_f32(world.load(bo + 1)), bitcast_f32(world.load(bo + 2)))
     let hi = vec3(bitcast_f32(world.load(bo + 4)), bitcast_f32(world.load(bo + 5)), bitcast_f32(world.load(bo + 6)))
-    let entry = if join > 0.0 { i | JOINED_BIT } else { i }
-    let gap = length(max(max(lo - chi, clo - hi), vec3(0.0)))
-    if gap <= 0.0 {
-        let m = world.add(i: o, value: 1)
-        if m < NEAR_MOST {
-            world.store(o + 2 + m, entry)
-        }
-    } else {
-        let _ = world.min(o + 1, bitcast_u32(max(gap, bitcast_f32(world.load(po + 19)))))
-    }
-}
-
-/// The grid of the sun's shadows (`sun_put`): the plane square to the sun's way cut in cells,
-/// `SUN_ACROSS` along its longer side, round every instance's box seen along that way; each cell
-/// `SUN_WORDS` words: how many instances' boxes, seen so, cover it, and the first `SUN_MOST` of
-/// them.
-pub struct SunGrid: Copy + GpuData {
-    pub across: vec3,
-    pub lo_u: f32,
-    pub up: vec3,
-    pub lo_v: f32,
-    pub cell: f32,
-    pub du: u32,
-    pub dv: u32,
-    pub pad: u32,
-}
-
-pub(package) const SUN_ACROSS: f32 = 256.0
-pub(package) const SUN_MOST: u32 = 30
-pub(package) const SUN_WORDS: u32 = SUN_MOST + 2
-pub(package) const SUN_WIDE_MOST: u32 = 32
-const SUN_WIDE_CELLS: u32 = 256
-
-impl SunGrid {
-    /// The first word of the cell that holds `p` seen along the sun's way, or `NO_CELL`.
-    pub(package) fn at(self, p: vec3) -> u32 {
-        let u = (dot(p, self.across) - self.lo_u) / self.cell
-        let v = (dot(p, self.up) - self.lo_v) / self.cell
-        if u < 0.0 || v < 0.0 || u >= f32(self.du) || v >= f32(self.dv) {
-            return NO_CELL
-        }
-        (u32(u) + u32(v) * self.du) * SUN_WORDS
-    }
-}
-
-/// Each listed instance (`id.x` of `count`) into the cells of the grid of the sun's shadows its
-/// box covers seen along the sun's way (`SunGrid`), or into `sun_wide` where it covers more than
-/// `SUN_WIDE_CELLS` cells.
-@compute(64)
-pub(package) fn sun_put(sun: SunGrid, count: u32, listed: [u32], world: [u32], wl: WorldLayout, sl: SunLayout, sun_buf: mut Atomics<u32>, id: GlobalId) {
-    if id.x >= count {
-        return
-    }
-    let i = listed[id.x]
-    let (body, join) = joined_of(world, wl, i)
-    if join > 0.0 && body != i {
-        return
-    }
-    let (lo, hi, _) = joined_box_of(world, wl, i)
     let mid = 0.5 * (lo + hi)
     let half = 0.5 * (hi - lo)
     let ru = abs(sun.across.x) * half.x + abs(sun.across.y) * half.y + abs(sun.across.z) * half.z
@@ -203,26 +201,37 @@ pub(package) fn sun_put(sun: SunGrid, count: u32, listed: [u32], world: [u32], w
     }
 }
 
-/// The grid of the sun's shadows' cells (`id.x` a cell) and its wide list made empty.
-@compute(64)
-pub(package) fn sun_emptied(cells: u32, sl: SunLayout, sun_buf: mut Atomics<u32>, id: GlobalId) {
-    if id.x == 0 {
-        sun_buf.store(sl.sun_wide, 0)
-    }
-    if id.x < cells {
-        sun_buf.store(sl.shadows + id.x * SUN_WORDS, 0)
-    }
+/// The grid of the sun's shadows (`sun_put`): the plane square to the sun's way cut in cells,
+/// `SUN_ACROSS` along its longer side, round every instance's box seen along that way; each cell
+/// `SUN_WORDS` words: how many instances' boxes, seen so, cover it, and the first `SUN_MOST` of
+/// them.
+pub struct SunGrid: Copy + GpuData {
+    pub across: vec3,
+    pub lo_u: f32,
+    pub up: vec3,
+    pub lo_v: f32,
+    pub cell: f32,
+    pub du: u32,
+    pub dv: u32,
+    pub pad: u32,
 }
 
-/// The grid of near things' cells (`id.x` a cell) made empty: none listed, nothing near.
-@compute(64)
-pub(package) fn near_emptied(cells: u32, wl: WorldLayout, world: mut Atomics<u32>, id: GlobalId) {
-    if id.x >= cells {
-        return
+pub(package) const SUN_ACROSS: f32 = 256.0
+pub(package) const SUN_MOST: u32 = 30
+pub(package) const SUN_WORDS: u32 = SUN_MOST + 2
+pub(package) const SUN_WIDE_MOST: u32 = 32
+const SUN_WIDE_CELLS: u32 = 256
+
+impl SunGrid {
+    /// The first word of the cell that holds `p` seen along the sun's way, or `NO_CELL`.
+    pub(package) fn at(self, p: vec3) -> u32 {
+        let u = (dot(p, self.across) - self.lo_u) / self.cell
+        let v = (dot(p, self.up) - self.lo_v) / self.cell
+        if u < 0.0 || v < 0.0 || u >= f32(self.du) || v >= f32(self.dv) {
+            return NO_CELL
+        }
+        (u32(u) + u32(v) * self.du) * SUN_WORDS
     }
-    let o = wl.near + id.x * NEAR_WORDS
-    world.store(o, 0)
-    world.store(o + 1, bitcast_u32(1.0e30))
 }
 
 /// The cells a kind whose box is `lo` to `hi` takes in the store's space (`Store::lay_out`): its

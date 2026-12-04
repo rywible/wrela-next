@@ -440,6 +440,44 @@ fn remap_expr(
     ok.then_some(out)
 }
 
+/// Fuses all planned compute pairs from `plans` over a frame's lowered GPU IR `modules`,
+/// returning `(producer_pipeline, consumer_pipeline, FusedPass)` for every verified,
+/// WebGPU-core-compliant, `wrela-sim`-beneficial fusion.
+pub fn fuse_compute_modules(
+    modules: &[Option<Module>],
+    plans: &[FusionPlan],
+    invocations: u64,
+) -> Vec<(usize, usize, FusedPass)> {
+    let mut fused_out = Vec::new();
+    for plan in plans {
+        let Some(Some(m1)) = modules.get(plan.producer) else { continue };
+        let Some(Some(m2)) = modules.get(plan.consumer) else { continue };
+        // Locate the first writable storage resource in `m1` and readable storage resource in `m2`
+        // matching the shared resource binding.
+        let p1_out = m1.resources.iter().enumerate().find_map(|(idx, r)| {
+            matches!(r.kind, ResourceKind::StorageReadWrite | ResourceKind::StorageTexture { .. })
+                .then_some(ResourceId(idx as u32))
+        });
+        let p2_in = m2.resources.iter().enumerate().find_map(|(idx, r)| {
+            matches!(r.kind, ResourceKind::StorageRead | ResourceKind::Texture { .. })
+                .then_some(ResourceId(idx as u32))
+        });
+        let (Some(r1), Some(r2)) = (p1_out, p2_in) else { continue };
+        if let Some(fp) = fuse_compute_pair(
+            m1,
+            m2,
+            r1,
+            r2,
+            plan.kind,
+            plan.saved_dram_bytes,
+            invocations,
+        ) {
+            fused_out.push((plan.producer, plan.consumer, fp));
+        }
+    }
+    fused_out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1099,6 +1099,83 @@ impl PrebakedKindArtifact {
     pub const MAGIC: [u8; 4] = *b"WPK1";
     pub const VERSION: u32 = 1;
 
+    /// Computes a deterministic build-time [`PrebakedKindArtifact`] directly from a scalar SDF
+    /// IR function `f(p)` over `[box_lo, box_hi]` by running inductive algebraic geometry proofs
+    /// (`proofs::prove_field_properties`), Taylor2-pruned octree inertial integration
+    /// (`proofs::compute_moments`), 2nd-order Taylor Quadric fitting (`taylor2::eval_ir_taylor2`),
+    /// and 64-bit Tape v2 compilation (`tape::compile_tape_v2`).
+    pub fn from_ir_field(
+        m: &wrela_ir::Module,
+        f: &wrela_ir::Function,
+        box_lo: [f64; 3],
+        box_hi: [f64; 3],
+        density: f64,
+        max_depth: u32,
+    ) -> Result<Self, String> {
+        let mut hash_buf = Vec::new();
+        wrela_ir::fingerprint::feed_module(m, &mut |b| hash_buf.extend_from_slice(b));
+        let source_digest = const_cache::digest(&hash_buf);
+
+        let props = wrela_ir::proofs::prove_field_properties(m, f, 0);
+        let mom = wrela_ir::proofs::compute_moments(m, f, box_lo, box_hi, density, max_depth)
+            .map_err(|e| format!("compute_moments failed: {e}"))?;
+        let inertial_moments = [
+            mom.mass,
+            mom.center_of_mass[0],
+            mom.center_of_mass[1],
+            mom.center_of_mass[2],
+            mom.inertia[0],
+            mom.inertia[1],
+            mom.inertia[2],
+            mom.inertia[3],
+            mom.inertia[4],
+            mom.inertia[5],
+        ];
+
+        let mut quadric_nodes = Vec::new();
+        if let Ok(t2) = wrela_ir::derive::taylor2::eval_ir_taylor2(
+            m,
+            f,
+            box_lo,
+            box_hi,
+            wrela_ir::Target::Cpu,
+        ) {
+            quadric_nodes.push([
+                t2.c as f32,
+                t2.g[0] as f32,
+                t2.g[1] as f32,
+                t2.g[2] as f32,
+                t2.h_diag[0] as f32,
+                t2.h_diag[1] as f32,
+                t2.h_diag[2] as f32,
+                t2.h_off[0] as f32,
+                t2.h_off[1] as f32,
+                t2.h_off[2] as f32,
+                t2.e as f32,
+            ]);
+        }
+
+        let tape_v2_words = wrela_ir::tape::compile_function(m, f)
+            .map(|t| {
+                t.insts
+                    .into_iter()
+                    .map(|inst| (u64::from(inst.word1) << 32) | u64::from(inst.word0))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Bit 0: exact_eikonal (`L == 1.0`), Bit 1: convex_in_p (`ConvexIn(p)`).
+        let flags_word = u64::from(props.exact_eikonal) | (u64::from(props.convex_in_p) << 1);
+        Ok(Self {
+            version: Self::VERSION,
+            source_digest,
+            survey_nodes: vec![flags_word],
+            quadric_nodes,
+            tape_v2_words,
+            inertial_moments,
+        })
+    }
+
     /// Computes a deterministic SHA-256 cache key for this pre-baked artifact (for `const_cache`).
     pub fn cache_key(&self) -> [u8; 32] {
         let bytes = self.encode_bytes();

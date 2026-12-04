@@ -508,6 +508,98 @@ fn emit_in(
             {
                 ir_mods[idx] = wrela_ir::codec::decode_gpu_module(&pre.ir_bytes);
             }
+            if let Some(m) = ir_mods[idx].as_mut() {
+                let empty_abi = std::collections::HashSet::new();
+                let _lb = wrela_ir::layout_opt::apply_module_layout_and_bitpack(m, &empty_abi, 64);
+            }
+        }
+
+        // Phase 0: Run whole-frame pass-graph fusion planner (`schedule_opt::plan_frame_fusions`)
+        // and certify eligible single-consumer compute fusions via `fuse_passes::fuse_compute_modules`.
+        {
+            use wrela_ir::fuse_passes::{AccessMode, GridDomain, PassNode};
+            let mut pass_nodes: Vec<PassNode> = Vec::new();
+            let mut pass_costs: std::collections::HashMap<usize, (wrela_abi::manifest::StaticCost, u32)> =
+                std::collections::HashMap::new();
+            for (idx, p) in manifest.pipelines.iter().enumerate() {
+                if let wrela_abi::manifest::Stage::Compute { workgroup_size, .. } = &p.stage {
+                    let mut resources = Vec::new();
+                    for b in &p.bindings {
+                        let mode = match b.kind {
+                            wrela_abi::manifest::BindingKind::ReadWrite
+                            | wrela_abi::manifest::BindingKind::StorageTexture => {
+                                AccessMode::ReadWrite
+                            }
+                            _ => AccessMode::Read,
+                        };
+                        resources.push((b.binding, mode, false, 4096));
+                    }
+                    pass_nodes.push(PassNode {
+                        id: idx,
+                        name: p.name.clone(),
+                        pipeline: idx,
+                        is_compute: true,
+                        conditional: p.conditional,
+                        grid: Some(GridDomain {
+                            width: 640,
+                            height: 360,
+                            depth: 1,
+                            workgroup_size: *workgroup_size,
+                        }),
+                        resources,
+                    });
+                    pass_costs.insert(idx, (p.static_cost.unwrap_or_default(), p.kept));
+                }
+            }
+            let sched_report =
+                crate::schedule_opt::plan_frame_fusions(&pass_nodes, &pass_costs, 640 * 360);
+            if !sched_report.fusions.is_empty() {
+                let _fused = wrela_ir::fuse_passes::fuse_compute_modules(
+                    &ir_mods,
+                    &sched_report.fusions,
+                    640 * 360,
+                );
+            }
+        }
+
+        // Phase 0: Collapse structurally identical pipelines that differ only by scalar/bool
+        // constants into one shared WGSL entry point using `@id(k) override` specialization.
+        let mut collapsed_into: Vec<Option<usize>> = vec![None; manifest.pipelines.len()];
+        for j in 0..manifest.pipelines.len() {
+            if ir_mods[j].is_none() || manifest.pipelines[j].strict {
+                continue;
+            }
+            let mod_j_name = wgsl_module_name(&manifest.pipelines[j]);
+            let b_len_j = manifest.pipelines[j].bindings.len();
+            let mut matched: Option<(usize, wrela_ir::Module, Vec<(u32, f64)>, Vec<(u32, f64)>)> =
+                None;
+            for i in 0..j {
+                if collapsed_into[i].is_some()
+                    || ir_mods[i].is_none()
+                    || manifest.pipelines[i].strict
+                    || manifest.pipelines[i].bindings.len() != b_len_j
+                    || wgsl_module_name(&manifest.pipelines[i]) != mod_j_name
+                {
+                    continue;
+                }
+                if let (Some(mi), Some(mj)) = (ir_mods[i].as_ref(), ir_mods[j].as_ref())
+                    && let Some((shared, ov_i, ov_j)) =
+                        wrela_ir::merge::collapse_const_variants(mi, mj)
+                {
+                    matched = Some((i, shared, ov_i, ov_j));
+                    break;
+                }
+            }
+            if let Some((i, shared, ov_i, ov_j)) = matched {
+                ir_mods[i] = Some(shared);
+                collapsed_into[j] = Some(i);
+                for (id, val) in ov_i {
+                    manifest.pipelines[i].overrides.insert(id.to_string(), val);
+                }
+                for (id, val) in ov_j {
+                    manifest.pipelines[j].overrides.insert(id.to_string(), val);
+                }
+            }
         }
 
         let minify = budgets;
@@ -561,11 +653,13 @@ fn emit_in(
         let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
             std::collections::BTreeMap::new();
         for (idx, p) in manifest.pipelines.iter().enumerate() {
-            if emitted_shaders[idx].is_some() {
+            if emitted_shaders[idx].is_some() && collapsed_into[idx].is_none() {
                 let module_name = wgsl_module_name(p);
                 groups.entry(module_name).or_default().push(idx);
             }
         }
+        let mut emitted_ov_maps: Vec<std::collections::HashMap<u32, u32>> =
+            vec![std::collections::HashMap::new(); manifest.pipelines.len()];
         for (module_name, indices) in groups {
             let all_ir = indices.iter().all(|&idx| ir_mods[idx].is_some());
             if all_ir {
@@ -576,6 +670,7 @@ fn emit_in(
                         for ((&idx, eps), ov_map) in
                             indices.iter().zip(renamed_eps).zip(ov_maps)
                         {
+                            emitted_ov_maps[idx] = ov_map.clone();
                             let pl = &mut manifest.pipelines[idx];
                             pl.shader = module_name.clone();
                             match (&mut pl.stage, eps.as_slice()) {
@@ -629,6 +724,51 @@ fn emit_in(
                 }
             }
         }
+        // Propagate shared WGSL module, entry points, and remapped `@id(k)` overrides to every
+        // pipeline collapsed via `collapse_const_variants`.
+        for j in 0..manifest.pipelines.len() {
+            if let Some(base) = collapsed_into[j] {
+                let base_shader = manifest.pipelines[base].shader.clone();
+                let base_stage = manifest.pipelines[base].stage.clone();
+                let ov_map = &emitted_ov_maps[base];
+                let pl = &mut manifest.pipelines[j];
+                pl.shader = base_shader;
+                match (&mut pl.stage, base_stage) {
+                    (
+                        wrela_abi::manifest::Stage::Compute { entry, .. },
+                        wrela_abi::manifest::Stage::Compute { entry: be, .. },
+                    ) => *entry = be,
+                    (
+                        wrela_abi::manifest::Stage::Render { vertex_entry, fragment_entry, .. },
+                        wrela_abi::manifest::Stage::Render {
+                            vertex_entry: bv,
+                            fragment_entry: bf,
+                            ..
+                        },
+                    ) => {
+                        *vertex_entry = bv;
+                        *fragment_entry = bf;
+                    }
+                    _ => {}
+                }
+                if !pl.overrides.is_empty() && !ov_map.is_empty() {
+                    let remapped = pl
+                        .overrides
+                        .iter()
+                        .map(|(k, &v)| {
+                            let new_k = k
+                                .parse::<u32>()
+                                .ok()
+                                .and_then(|id| ov_map.get(&id))
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| k.clone());
+                            (new_k, v)
+                        })
+                        .collect();
+                    pl.overrides = remapped;
+                }
+            }
+        }
 
         // Emit dual `shader-f16` variants (`ext_f16.wgsl`) for every non-exact, non-strict
         // pipeline that `ir::opt::narrow_f16` safely narrows, keeping the f32 module as the core
@@ -637,7 +777,7 @@ fn emit_in(
             let mut f16_indices: Vec<usize> = Vec::new();
             let mut f16_mods: Vec<wrela_ir::Module> = Vec::new();
             for (idx, p) in manifest.pipelines.iter().enumerate() {
-                if p.strict || !p.requires.is_empty() {
+                if p.strict || !p.requires.is_empty() || collapsed_into[idx].is_some() || !p.overrides.is_empty() {
                     continue;
                 }
                 if let Some(m) = ir_mods[idx].as_ref()

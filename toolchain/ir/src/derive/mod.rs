@@ -71,6 +71,8 @@ pub struct DeriveCache {
     lipschitz_open: Vec<(FuncId, Vec<Bits>, u8)>,
     /// Functions cloned and rewritten by `egraph::optimize_enclosure` prior to enclosure derivation.
     enclosure_prepped: HashMap<FuncId, FuncId>,
+    /// Reverse-mode AD functions cached by `(src, ncap, target)`.
+    rev_ad: HashMap<(FuncId, u32, Target), FuncId>,
 }
 
 /// Clones `f` and runs E-Graph enclosure-tightness rewriting (`CostModel::Enclosure`) on the clone
@@ -106,6 +108,29 @@ pub fn value_and_gradient(
     target: Target,
     with: bool,
 ) -> Result<FuncId> {
+    // Phase 0: automatically dispatch pure scalar-returning functions with >= 3 input scalar
+    // components to compile-time reverse-mode AD (`rev_ad::derive_grad_rev`) for O(1)-pass
+    // gradient synthesis instead of N-directional forward AD. Falls back cleanly to forward AD
+    // when control flow or unsupported ops are present.
+    if !with && target != Target::Strict {
+        let f_ref = &m.functions[f.index()];
+        let f32_ty = m.types.f32();
+        let last_ok = f_ref.params.len() == (ncap as usize) + 1
+            && f_ref.ret == Some(f32_ty)
+            && matches!(
+                m.types.get(f_ref.params[ncap as usize].ty),
+                TypeDef::Vector(Scalar::F32, n) if *n >= 3
+            );
+        if last_ok {
+            if let Some(&cached) = cache.rev_ad.get(&(f, ncap, target)) {
+                return Ok(cached);
+            }
+            if let Ok(gid) = rev_ad::derive_grad_rev(m, f) {
+                cache.rev_ad.insert((f, ncap, target), gid);
+                return Ok(gid);
+            }
+        }
+    }
     ad::value_and_gradient(m, cache, f, ncap, target, with)
 }
 

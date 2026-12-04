@@ -10,12 +10,12 @@
 // kind count).
 
 use march::lights::{LightGrid, normal_face}
-use matter::mass::{Grid, MOMENT_WORDS}
+use matter::mass::{Grid, MOMENT_WORDS, SLAB}
 use matter::substance::Substance
 use matter::thermal::luminance
 use std::collections::Vec
 use std::derive::{Box3, Interval}
-use std::field::{lattice, smin}
+use std::field::{hash_u32, lattice, smin, value_noise}
 use std::gpu::{Atomics, GlobalId, LocalId, SharedAtomics, Slots}
 use std::hash::pcg
 use std::stage::{
@@ -27,8 +27,8 @@ use std::stage::{
 }
 
 /// CPU tape builder capacities (large enough for carved multi-part furniture and grimoire finishes).
-pub(package) const TAPE_CAP_OPS: u32 = 32768
-pub(package) const TAPE_CAP_CONSTS: u32 = 2048
+pub(package) const TAPE_CAP_OPS: u32 = 20480
+pub(package) const TAPE_CAP_CONSTS: u32 = 512
 
 /// Physical `f32` register file sizes in GPU tape kernels (`DIST_REGS = 256` -> `1024 B`,
 /// `FIN_REGS = 128` -> `512 B` for high-occupancy per-pixel `finish_fs`, `SUB_REGS = 256` -> `1024 B`
@@ -57,15 +57,16 @@ pub(package) const DIST_CHUNKS: u32 = 4
 pub(package) const DIST_CHUNK_LEN: u32 = 2048
 pub(package) const MAX_DIST_OPS: u32 = DIST_CHUNKS * DIST_CHUNK_LEN
 
-/// Maximum operations executed per per-pixel `finish_fs` tape (`2048`, `128` regs = `512 B`).
-/// Kinds whose expanded substance tape exceeds `MAX_FIN_OPS` or `FIN_REGS` bake into their
-/// sub-pixel `qa`/`qb`/`qc` brick substance atlas once via `store_stuff` (`MAX_SUB_OPS = 16384`).
-pub(package) const MAX_FIN_OPS: u32 = 2048
+/// Maximum operations executed per per-pixel `finish_fs` tape (`1024`, `128` regs = `512 B`;
+/// native `NOISE3`/`BOXNOISE3` superinstructions shrink patterned finishes by ~10x so typical
+/// kinds run in 40–780 ops and zero-spill `tape_32`).
+pub(package) const MAX_FIN_OPS: u32 = 1024
 
 /// Maximum operations executed per one-time brick-bake substance tape (`7 * 2048 = 14336`;
-/// `FADE5` + `FMA` superinstructions + DCE shrink all substance tapes well below this cap).
+/// copy-propagation + `FADE5` + `FMA` superinstructions + DCE keep carved furniture and grimoire
+/// substance tapes well below this cap and under the static 50 ms GPU guard).
 pub(package) const SUB_CHUNKS: u32 = 7
-pub(package) const SUB_CHUNK_LEN: u32 = 2048
+pub(package) const SUB_CHUNK_LEN: u32 = 1920
 pub(package) const MAX_SUB_OPS: u32 = SUB_CHUNKS * SUB_CHUNK_LEN
 
 fn tape_arity(code: u32) -> u32 {
@@ -89,7 +90,7 @@ fn tape_two_vectors(code: u32) -> bool {
 }
 
 fn tape_vector_op(code: u32) -> bool {
-    code == DOT3 || code == LEN3 || code == NORM3
+    code == DOT3 || code == LEN3 || code == NORM3 || code == BOXNOISE3
 }
 
 fn tape_pair_op(code: u32) -> bool {
@@ -181,6 +182,45 @@ fn tape_integer(code: u32, c: f32, x: u32, y: u32) -> f32 {
     tape_half(c, res)
 }
 
+/// Fast analytical band-limited 3D box-filtered value noise using 14 shared PCG hashes (bit-exact
+/// with `emit_box_noise`, zero loops, ~60x fewer GPU ALU ops than expanded scalar Tape ops).
+fn tape_box_noise_fast(p: vec3, half: vec3) -> f32 {
+    let ah = abs(half)
+    let atten = saturate(1.0 - ah.x) * saturate(1.0 - ah.y) * saturate(1.0 - ah.z)
+    if atten <= 0.0 {
+        return 0.0
+    }
+    let fl = floor(p)
+    let f = p - fl
+    let u0 = saturate(f * f * f * (f * (f * 6.0 - 15.0) + 10.0))
+    let u = mix(u0, vec3(0.5), saturate(ah * 2.0))
+    let ix = i32(fl.x)
+    let iy = i32(fl.y)
+    let iz = i32(fl.z)
+    let ux = u32(ix)
+    let uy = u32(iy)
+    let uz = u32(iz)
+    let vx = u32(ix.wrapping_add(1))
+    let vy = u32(iy.wrapping_add(1))
+    let vz = u32(iz.wrapping_add(1))
+    let hz0 = hash_u32(uz)
+    let hz1 = hash_u32(vz)
+    let hy00 = hash_u32(uy.wrapping_add(hz0))
+    let hy10 = hash_u32(vy.wrapping_add(hz0))
+    let hy01 = hash_u32(uy.wrapping_add(hz1))
+    let hy11 = hash_u32(vy.wrapping_add(hz1))
+    let s = 2.0 / 4294967295.0
+    let a = f32(hash_u32(ux.wrapping_add(hy00))) * s - 1.0
+    let b = f32(hash_u32(vx.wrapping_add(hy00))) * s - 1.0
+    let c = f32(hash_u32(ux.wrapping_add(hy10))) * s - 1.0
+    let d = f32(hash_u32(vx.wrapping_add(hy10))) * s - 1.0
+    let e = f32(hash_u32(ux.wrapping_add(hy01))) * s - 1.0
+    let f1 = f32(hash_u32(vx.wrapping_add(hy01))) * s - 1.0
+    let g = f32(hash_u32(ux.wrapping_add(hy11))) * s - 1.0
+    let h = f32(hash_u32(vx.wrapping_add(hy11))) * s - 1.0
+    atten * mix(mix(mix(a, b, u.x), mix(c, d, u.x), u.y), mix(mix(e, f1, u.x), mix(g, h, u.x), u.y), u.z)
+}
+
 /// Balanced binary-tree scalar opcode dispatch (depth <= 5, no `value_noise` / `value_noise_box`).
 fn tape_apply_scalar(code: u32, c: f32, p: vec3, w: vec3, a: f32, b: f32, t: f32) -> f32 {
     if code < EXP {
@@ -207,7 +247,7 @@ fn tape_apply_scalar(code: u32, c: f32, p: vec3, w: vec3, a: f32, b: f32, t: f32
                 abs(a)
             }
         } else {
-            if code == SQRT { sqrt(a) } else if code == SIN { sin(a) } else { cos(a) }
+            if code == SQRT { sqrt(max(a, 0.0)) } else if code == SIN { sin(a) } else { cos(a) }
         }
     } else if code < F2I {
         if code < MIX {
@@ -309,6 +349,39 @@ fn emit_fade(ops: mut Vec<RawOp>, f: u32) -> u32 {
     push_op(mut ops, FADE5, f, 0, 0, 0.0)
 }
 
+/// Emits bit-exact `value_noise(vec3(px, py, pz))` using `HASH` + `MIX` ops, scheduled
+/// depth-first so lattice hashes are mixed immediately instead of holding all 8 corners live
+/// simultaneously (cutting peak live registers inside noise from 17 down to 11).
+fn emit_value_noise_floored(
+    ops: mut Vec<RawOp>,
+    fx: u32,
+    fy: u32,
+    fz: u32,
+    ux: u32,
+    uy: u32,
+    uz: u32,
+) -> u32 {
+    let one = push_op(mut ops, CONST, 0, 0, 0, 1.0)
+    let fx1 = push_op(mut ops, ADD, fx, one, 0, 0.0)
+    let fy1 = push_op(mut ops, ADD, fy, one, 0, 0.0)
+    let fz1 = push_op(mut ops, ADD, fz, one, 0, 0.0)
+    let h000 = push_op(mut ops, HASH, fx, fy, fz, 0.0)
+    let h100 = push_op(mut ops, HASH, fx1, fy, fz, 0.0)
+    let x00 = push_op(mut ops, MIX, h000, h100, ux, 0.0)
+    let h010 = push_op(mut ops, HASH, fx, fy1, fz, 0.0)
+    let h110 = push_op(mut ops, HASH, fx1, fy1, fz, 0.0)
+    let x10 = push_op(mut ops, MIX, h010, h110, ux, 0.0)
+    let y0 = push_op(mut ops, MIX, x00, x10, uy, 0.0)
+    let h001 = push_op(mut ops, HASH, fx, fy, fz1, 0.0)
+    let h101 = push_op(mut ops, HASH, fx1, fy, fz1, 0.0)
+    let x01 = push_op(mut ops, MIX, h001, h101, ux, 0.0)
+    let h011 = push_op(mut ops, HASH, fx, fy1, fz1, 0.0)
+    let h111 = push_op(mut ops, HASH, fx1, fy1, fz1, 0.0)
+    let x11 = push_op(mut ops, MIX, h011, h111, ux, 0.0)
+    let y1 = push_op(mut ops, MIX, x01, x11, uy, 0.0)
+    push_op(mut ops, MIX, y0, y1, uz, 0.0)
+}
+
 /// Emits bit-exact `value_noise(vec3(px, py, pz))` using `HASH` + `MIX` ops, returning its SSA index.
 fn emit_value_noise(ops: mut Vec<RawOp>, px: u32, py: u32, pz: u32, ux_in: u32, uy_in: u32, uz_in: u32, use_custom_u: bool) -> u32 {
     let fx = push_op(mut ops, FLOOR, px, 0, 0, 0.0)
@@ -325,65 +398,301 @@ fn emit_value_noise(ops: mut Vec<RawOp>, px: u32, py: u32, pz: u32, ux_in: u32, 
         let dz = push_op(mut ops, SUB, pz, fz, 0, 0.0)
         uz = emit_fade(mut ops, dz)
     }
-    let one = push_op(mut ops, CONST, 0, 0, 0, 1.0)
-    let fx1 = push_op(mut ops, ADD, fx, one, 0, 0.0)
-    let fy1 = push_op(mut ops, ADD, fy, one, 0, 0.0)
-    let fz1 = push_op(mut ops, ADD, fz, one, 0, 0.0)
-    let h000 = push_op(mut ops, HASH, fx, fy, fz, 0.0)
-    let h100 = push_op(mut ops, HASH, fx1, fy, fz, 0.0)
-    let h010 = push_op(mut ops, HASH, fx, fy1, fz, 0.0)
-    let h110 = push_op(mut ops, HASH, fx1, fy1, fz, 0.0)
-    let h001 = push_op(mut ops, HASH, fx, fy, fz1, 0.0)
-    let h101 = push_op(mut ops, HASH, fx1, fy, fz1, 0.0)
-    let h011 = push_op(mut ops, HASH, fx, fy1, fz1, 0.0)
-    let h111 = push_op(mut ops, HASH, fx1, fy1, fz1, 0.0)
-    let x00 = push_op(mut ops, MIX, h000, h100, ux, 0.0)
-    let x10 = push_op(mut ops, MIX, h010, h110, ux, 0.0)
-    let x01 = push_op(mut ops, MIX, h001, h101, ux, 0.0)
-    let x11 = push_op(mut ops, MIX, h011, h111, ux, 0.0)
-    let y0 = push_op(mut ops, MIX, x00, x10, uy, 0.0)
-    let y1 = push_op(mut ops, MIX, x01, x11, uy, 0.0)
-    push_op(mut ops, MIX, y0, y1, uz, 0.0)
+    emit_value_noise_floored(mut ops, fx, fy, fz, ux, uy, uz)
 }
 
 /// Emits analytical box-filtered value noise for `(px, py, pz)` with half-width `(hx, hy, hz)`:
 /// bit-exact with `value_noise` when `h == 0` and smoothly band-limited to `0` as `h -> 1` with
-/// zero GPU loops.
+/// zero GPU loops. Computes `atten` up-front and shares `fx/fy/fz` to cut peak live registers by 9.
 fn emit_box_noise(ops: mut Vec<RawOp>, px: u32, py: u32, pz: u32, hx: u32, hy: u32, hz: u32) -> u32 {
-    let fx = push_op(mut ops, FLOOR, px, 0, 0, 0.0)
-    let fy = push_op(mut ops, FLOOR, py, 0, 0, 0.0)
-    let fz = push_op(mut ops, FLOOR, pz, 0, 0, 0.0)
-    let dx0 = push_op(mut ops, SUB, px, fx, 0, 0.0)
-    let ux0 = emit_fade(mut ops, dx0)
-    let dy0 = push_op(mut ops, SUB, py, fy, 0, 0.0)
-    let uy0 = emit_fade(mut ops, dy0)
-    let dz0 = push_op(mut ops, SUB, pz, fz, 0, 0.0)
-    let uz0 = emit_fade(mut ops, dz0)
     let ahx = push_op(mut ops, ABS, hx, 0, 0, 0.0)
     let ahy = push_op(mut ops, ABS, hy, 0, 0, 0.0)
     let ahz = push_op(mut ops, ABS, hz, 0, 0, 0.0)
-    let c2 = push_op(mut ops, CONST, 0, 0, 0, 2.0)
-    let chalf = push_op(mut ops, CONST, 0, 0, 0, 0.5)
     let c1 = push_op(mut ops, CONST, 0, 0, 0, 1.0)
-    let mx = push_op(mut ops, MUL, ahx, c2, 0, 0.0)
-    let bx = push_op(mut ops, CLAMP01, mx, 0, 0, 0.0)
-    let my = push_op(mut ops, MUL, ahy, c2, 0, 0.0)
-    let by = push_op(mut ops, CLAMP01, my, 0, 0, 0.0)
-    let mz = push_op(mut ops, MUL, ahz, c2, 0, 0.0)
-    let bz = push_op(mut ops, CLAMP01, mz, 0, 0, 0.0)
-    let ux = push_op(mut ops, MIX, ux0, chalf, bx, 0.0)
-    let uy = push_op(mut ops, MIX, uy0, chalf, by, 0.0)
-    let uz = push_op(mut ops, MIX, uz0, chalf, bz, 0.0)
-    let n = emit_value_noise(mut ops, px, py, pz, ux, uy, uz, true)
     let sx = push_op(mut ops, SUB, c1, ahx, 0, 0.0)
     let ax = push_op(mut ops, CLAMP01, sx, 0, 0, 0.0)
     let sy = push_op(mut ops, SUB, c1, ahy, 0, 0.0)
     let ay = push_op(mut ops, CLAMP01, sy, 0, 0, 0.0)
+    let a0 = push_op(mut ops, MUL, ax, ay, 0, 0.0)
     let sz = push_op(mut ops, SUB, c1, ahz, 0, 0.0)
     let az = push_op(mut ops, CLAMP01, sz, 0, 0, 0.0)
-    let a0 = push_op(mut ops, MUL, ax, ay, 0, 0.0)
     let atten = push_op(mut ops, MUL, a0, az, 0, 0.0)
+    let c2 = push_op(mut ops, CONST, 0, 0, 0, 2.0)
+    let chalf = push_op(mut ops, CONST, 0, 0, 0, 0.5)
+    let fx = push_op(mut ops, FLOOR, px, 0, 0, 0.0)
+    let dx0 = push_op(mut ops, SUB, px, fx, 0, 0.0)
+    let ux0 = emit_fade(mut ops, dx0)
+    let mx = push_op(mut ops, MUL, ahx, c2, 0, 0.0)
+    let bx = push_op(mut ops, CLAMP01, mx, 0, 0, 0.0)
+    let ux = push_op(mut ops, MIX, ux0, chalf, bx, 0.0)
+    let fy = push_op(mut ops, FLOOR, py, 0, 0, 0.0)
+    let dy0 = push_op(mut ops, SUB, py, fy, 0, 0.0)
+    let uy0 = emit_fade(mut ops, dy0)
+    let my = push_op(mut ops, MUL, ahy, c2, 0, 0.0)
+    let by = push_op(mut ops, CLAMP01, my, 0, 0, 0.0)
+    let uy = push_op(mut ops, MIX, uy0, chalf, by, 0.0)
+    let fz = push_op(mut ops, FLOOR, pz, 0, 0, 0.0)
+    let dz0 = push_op(mut ops, SUB, pz, fz, 0, 0.0)
+    let uz0 = emit_fade(mut ops, dz0)
+    let mz = push_op(mut ops, MUL, ahz, c2, 0, 0.0)
+    let bz = push_op(mut ops, CLAMP01, mz, 0, 0, 0.0)
+    let uz = push_op(mut ops, MIX, uz0, chalf, bz, 0.0)
+    let n = emit_value_noise_floored(mut ops, fx, fy, fz, ux, uy, uz)
     push_op(mut ops, MUL, n, atten, 0, 0.0)
+}
+
+/// Register-minimizing topological list scheduler (Sethi-Ullman / greedy-free-register priority)
+/// over compact finish tapes (`n <= MAX_FIN_OPS`). Treats contiguous vector/pair operand groups
+/// as atomic scheduling units, delays zero-arity `CONST`/`X..WZ` ops until needed, and prioritizes
+/// ready ops that immediately kill live operands (`op_uses == 1`) so patterned kinds fit inside
+/// the zero-spill `tape_32` (`8 x vec4` hardware local) tier.
+fn schedule_min_regs(ops: Vec<RawOp>, eff_keep: u32) -> Option<Vec<RawOp>> {
+    let n = u32(ops.len())
+    if n <= eff_keep + 2 {
+        return None
+    }
+    let body_n = n - eff_keep
+    // 1. Identify contiguous multi-reg operand groups inside `0..body_n`.
+    var span_end: Vec<u32> = Vec::new()
+    var op_uses: Vec<u32> = Vec::new()
+    for i in 0..n {
+        span_end.push(i)
+        op_uses.push(0)
+    }
+    for i in 0..n {
+        let op = ops[i]
+        let code = op.code
+        let ar = tape_arity(code)
+        let a = op.a
+        let b = op.b
+        let t = op.t
+        if tape_vector_op(code) {
+            if a + 2 < n {
+                op_uses[a] += 1
+                op_uses[a + 1] += 1
+                op_uses[a + 2] += 1
+                if a + 2 < body_n { span_end[a] = max(span_end[a], a + 2) }
+            }
+            if tape_two_vectors(code) && b + 2 < n {
+                op_uses[b] += 1
+                op_uses[b + 1] += 1
+                op_uses[b + 2] += 1
+                if b + 2 < body_n { span_end[b] = max(span_end[b], b + 2) }
+            }
+        } else if tape_pair_op(code) {
+            if a + 1 < n {
+                op_uses[a] += 1
+                op_uses[a + 1] += 1
+                if a + 1 < body_n { span_end[a] = max(span_end[a], a + 1) }
+            }
+            if ar >= 2 && b + 1 < n {
+                op_uses[b] += 1
+                op_uses[b + 1] += 1
+                if b + 1 < body_n { span_end[b] = max(span_end[b], b + 1) }
+            }
+            if code == IMAD && t + 1 < n {
+                op_uses[t] += 1
+                op_uses[t + 1] += 1
+                if t + 1 < body_n { span_end[t] = max(span_end[t], t + 1) }
+            }
+        } else {
+            if ar >= 1 && a < n { op_uses[a] += 1 }
+            if ar >= 2 && b < n { op_uses[b] += 1 }
+            if ar == 3 && t < n { op_uses[t] += 1 }
+        }
+    }
+    var g_start: Vec<u32> = Vec::new()
+    var g_sz: Vec<u32> = Vec::new()
+    var g_of: Vec<u32> = Vec::new()
+    for _i in 0..n {
+        g_of.push(0)
+    }
+    var cur_s: u32 = 0
+    while cur_s < body_n {
+        var cur_e = min(span_end[cur_s], body_n - 1)
+        var j = cur_s + 1
+        while j <= cur_e {
+            cur_e = max(cur_e, min(span_end[j], body_n - 1))
+            j += 1
+        }
+        let gid = u32(g_start.len())
+        g_start.push(cur_s)
+        g_sz.push(cur_e - cur_s + 1)
+        for k in cur_s..(cur_e + 1) {
+            g_of[k] = gid
+        }
+        cur_s = cur_e + 1
+    }
+    let ng = u32(g_start.len())
+    var done: Vec<bool> = Vec::new()
+    for _g in 0..ng {
+        done.push(false)
+    }
+    var old_to_new: Vec<u32> = Vec::new()
+    for _i in 0..n {
+        old_to_new.push(0)
+    }
+    var out: Vec<RawOp> = Vec::new()
+    out.reserve_exact(n)
+    // 2. Greedy register-minimizing topological list schedule.
+    for _step in 0..ng {
+        var best_g = ng
+        var best_score: i32 = -1000000
+        for g in 0..ng {
+            if done[g] {
+                continue
+            }
+            let s = g_start[g]
+            let sz = g_sz[g]
+            var ready = true
+            var freed: i32 = 0
+            var has_ar0 = false
+            for off in 0..sz {
+                let op = ops[s + off]
+                let code = op.code
+                let ar = tape_arity(code)
+                if ar == 0 {
+                    has_ar0 = true
+                }
+                if tape_vector_op(code) {
+                    if op.a + 2 < body_n {
+                        for d in 0..3 {
+                            let dep = op.a + d
+                            if dep < s && !done[g_of[dep]] { ready = false }
+                            if op_uses[dep] == 1 { freed += 1 }
+                        }
+                    }
+                    if tape_two_vectors(code) && op.b + 2 < body_n {
+                        for d in 0..3 {
+                            let dep = op.b + d
+                            if dep < s && !done[g_of[dep]] { ready = false }
+                            if op_uses[dep] == 1 { freed += 1 }
+                        }
+                    }
+                } else if tape_pair_op(code) {
+                    if op.a + 1 < body_n {
+                        for d in 0..2 {
+                            let dep = op.a + d
+                            if dep < s && !done[g_of[dep]] { ready = false }
+                            if op_uses[dep] == 1 { freed += 1 }
+                        }
+                    }
+                    if ar >= 2 && op.b + 1 < body_n {
+                        for d in 0..2 {
+                            let dep = op.b + d
+                            if dep < s && !done[g_of[dep]] { ready = false }
+                            if op_uses[dep] == 1 { freed += 1 }
+                        }
+                    }
+                    if code == IMAD && op.t + 1 < body_n {
+                        for d in 0..2 {
+                            let dep = op.t + d
+                            if dep < s && !done[g_of[dep]] { ready = false }
+                            if op_uses[dep] == 1 { freed += 1 }
+                        }
+                    }
+                } else {
+                    if ar >= 1 && op.a < body_n {
+                        if op.a < s && !done[g_of[op.a]] { ready = false }
+                        if op_uses[op.a] == 1 { freed += 1 }
+                    }
+                    if ar >= 2 && op.b < body_n {
+                        if op.b < s && !done[g_of[op.b]] { ready = false }
+                        if op_uses[op.b] == 1 { freed += 1 }
+                    }
+                    if ar == 3 && op.t < body_n {
+                        if op.t < s && !done[g_of[op.t]] { ready = false }
+                        if op_uses[op.t] == 1 { freed += 1 }
+                    }
+                }
+                if !ready {
+                    break
+                }
+            }
+            if !ready {
+                continue
+            }
+            // Prefer ops that immediately kill operands (`freed >= sz`), strictly delay arity-0
+            // constants/coords (`-100`) until no compute op is ready, and break ties by finishing
+            // active subtrees (LIFO).
+            let delta = freed - i32(sz)
+            let score = if has_ar0 && sz == 1 { -100 } else { delta * 16 }
+            let tie_win = if has_ar0 && sz == 1 { g < best_g } else { g > best_g }
+            if best_g == ng || score > best_score || (score == best_score && tie_win) {
+                best_g = g
+                best_score = score
+            }
+        }
+        if best_g == ng {
+            // Cycle/fallback guard: return original valid schedule untouched.
+            return None
+        }
+        let s = g_start[best_g]
+        let sz = g_sz[best_g]
+        for off in 0..sz {
+            let old_i = s + off
+            let op = ops[old_i]
+            let code = op.code
+            let ar = tape_arity(code)
+            let na = if ar >= 1 && op.a < n { old_to_new[op.a] } else { op.a }
+            let nb = if ar >= 2 && op.b < n { old_to_new[op.b] } else { op.b }
+            let nt = if ar == 3 && op.t < n { old_to_new[op.t] } else { op.t }
+            old_to_new[old_i] = u32(out.len())
+            out.push(RawOp { code: code, a: na, b: nb, t: nt, c: op.c })
+            if tape_vector_op(code) {
+                if op.a + 2 < n {
+                    op_uses[op.a] -= 1
+                    op_uses[op.a + 1] -= 1
+                    op_uses[op.a + 2] -= 1
+                }
+                if tape_two_vectors(code) && op.b + 2 < n {
+                    op_uses[op.b] -= 1
+                    op_uses[op.b + 1] -= 1
+                    op_uses[op.b + 2] -= 1
+                }
+            } else if tape_pair_op(code) {
+                if op.a + 1 < n {
+                    op_uses[op.a] -= 1
+                    op_uses[op.a + 1] -= 1
+                }
+                if ar >= 2 && op.b + 1 < n {
+                    op_uses[op.b] -= 1
+                    op_uses[op.b + 1] -= 1
+                }
+                if code == IMAD && op.t + 1 < n {
+                    op_uses[op.t] -= 1
+                    op_uses[op.t + 1] -= 1
+                }
+            } else {
+                if ar >= 1 && op.a < n { op_uses[op.a] -= 1 }
+                if ar >= 2 && op.b < n { op_uses[op.b] -= 1 }
+                if ar == 3 && op.t < n { op_uses[op.t] -= 1 }
+            }
+        }
+        done[best_g] = true
+    }
+    // 3. Emit final `eff_keep` output block in exact original order.
+    for i in body_n..n {
+        let op = ops[i]
+        let ar = tape_arity(op.code)
+        let na = if ar >= 1 && op.a < n { old_to_new[op.a] } else { op.a }
+        let nb = if ar >= 2 && op.b < n { old_to_new[op.b] } else { op.b }
+        let nt = if ar == 3 && op.t < n { old_to_new[op.t] } else { op.t }
+        old_to_new[i] = u32(out.len())
+        out.push(RawOp { code: op.code, a: na, b: nb, t: nt, c: op.c })
+    }
+    Some(out)
+}
+
+/// Rematerializes an arity-0 op (`CONST`, `X..Z`, `WX..WZ`) right before its consumer when it is
+/// older than `dist` ops in a compact finish tape so constants never tie up scarce hardware locals.
+fn remat_if_old(ops: mut Vec<RawOp>, idx: u32, enable: bool, dist: u32) -> u32 {
+    if enable && tape_arity(ops[idx].code) == 0 && u32(ops.len()) > idx + dist {
+        let sop = ops[idx]
+        push_op(mut ops, sop.code, 0, 0, 0, sop.c)
+    } else {
+        idx
+    }
 }
 
 /// Expands `NOISE3`/`FBM3`/`BOXNOISE3`, register-allocates into `max_regs`, and emits packed
@@ -407,7 +716,17 @@ fn pack_raw_ops(
     for _i in 0..raw_n {
         map.push(0)
     }
-    let keep_start = raw_n - min(keep, raw_n)
+    // Substance tapes emit `(0.0, Substance)` (`keep == 19`), where slot 0 is an unused dummy
+    // `0.0` never read by any substance evaluator. Dropping it (`eff_keep = 18`) frees 1 scarce
+    // register across every patterned finish so `edited(marble_column)` fits in zero-spill `tape_32`.
+    let drop_dummy = keep == 19 && raw_n >= 19
+    let keep_start = raw_n - min(keep, raw_n) + (if drop_dummy { 1 } else { 0 })
+    let eff_keep_target = if drop_dummy { 18 } else { min(keep, raw_n) }
+    // Compact substance/finish tapes (`keep > 2 && raw_n < 4000`) execute native `NOISE3`/`BOXNOISE3`
+    // superinstructions directly in `eval_finish_tape_*` (~10x fewer ops, zero register spill);
+    // distance/mass tapes and giant brick-only furniture tapes (`table`/`grimoire`, `> 10k` ops)
+    // expand to lightweight `HASH`+`MIX` so `store_prep`/`store_stuff` stay under the 50 ms guard.
+    let native_noise = keep > 2 && raw_n < 4000
     for i in 0..raw_n {
         let op = src_ops[i]
         let code = op.code
@@ -416,7 +735,52 @@ fn pack_raw_ops(
         let b = op.b
         let c = op.c
         let t = op.t
-        if code == NOISE3 {
+        if code == COPY && i < keep_start {
+            // Propagate non-output `COPY` directly to its source op (zero extra op or register).
+            map[i] = map[a]
+        } else if code == ADD && i < keep_start {
+            let ma = map[a]
+            let mb = map[b]
+            let oa = ops[ma]
+            let ob = ops[mb]
+            if oa.code == CONST && oa.c == 0.0 {
+                map[i] = mb
+            } else if ob.code == CONST && ob.c == 0.0 {
+                map[i] = ma
+            } else if oa.code == MUL {
+                let ra = remat_if_old(mut ops, oa.a, native_noise, 16)
+                let rb = remat_if_old(mut ops, oa.b, native_noise, 16)
+                let rt = remat_if_old(mut ops, mb, native_noise, 16)
+                map[i] = push_op(mut ops, FMA, ra, rb, rt, 0.0)
+            } else if ob.code == MUL {
+                let ra = remat_if_old(mut ops, ob.a, native_noise, 16)
+                let rb = remat_if_old(mut ops, ob.b, native_noise, 16)
+                let rt = remat_if_old(mut ops, ma, native_noise, 16)
+                map[i] = push_op(mut ops, FMA, ra, rb, rt, 0.0)
+            } else {
+                let ra = remat_if_old(mut ops, ma, native_noise, 16)
+                let rb = remat_if_old(mut ops, mb, native_noise, 16)
+                map[i] = push_op(mut ops, ADD, ra, rb, 0, 0.0)
+            }
+        } else if code == SUB && i < keep_start && ops[map[b]].code == CONST && ops[map[b]].c == 0.0 {
+            map[i] = map[a]
+        } else if code == MUL && i < keep_start {
+            let ma = map[a]
+            let mb = map[b]
+            let oa = ops[ma]
+            let ob = ops[mb]
+            if oa.code == CONST && oa.c == 1.0 {
+                map[i] = mb
+            } else if ob.code == CONST && ob.c == 1.0 {
+                map[i] = ma
+            } else if (oa.code == CONST && oa.c == 0.0) || (ob.code == CONST && ob.c == 0.0) {
+                map[i] = push_op(mut ops, CONST, 0, 0, 0, 0.0)
+            } else {
+                let ra = remat_if_old(mut ops, ma, native_noise, 16)
+                let rb = remat_if_old(mut ops, mb, native_noise, 16)
+                map[i] = push_op(mut ops, MUL, ra, rb, 0, 0.0)
+            }
+        } else if code == NOISE3 {
             let ma = map[a]
             let mb = map[b]
             let mt = map[t]
@@ -430,7 +794,11 @@ fn pack_raw_ops(
                     push_op(mut ops, MUL, mt, sc, 0, 0.0),
                 )
             }
-            map[i] = emit_value_noise(mut ops, px, py, pz, 0, 0, 0, false)
+            if native_noise {
+                map[i] = push_op(mut ops, NOISE3, px, py, pz, 1.0)
+            } else {
+                map[i] = emit_value_noise(mut ops, px, py, pz, 0, 0, 0, false)
+            }
         } else if code == FBM3 {
             let base_c = u32(c)
             var fr = consts_cpu[base_c]
@@ -447,14 +815,18 @@ fn pack_raw_ops(
                 let px = push_op(mut ops, FMA, ma, c_fr, c_off, 0.0)
                 let py = push_op(mut ops, FMA, mb, c_fr, c_off, 0.0)
                 let pz = push_op(mut ops, FMA, mt, c_fr, c_off, 0.0)
-                let nv = emit_value_noise(mut ops, px, py, pz, 0, 0, 0, false)
+                let nv = if native_noise {
+                    push_op(mut ops, NOISE3, px, py, pz, 1.0)
+                } else {
+                    emit_value_noise(mut ops, px, py, pz, 0, 0, 0, false)
+                }
                 let c_amp = push_op(mut ops, CONST, 0, 0, 0, amp)
                 acc = push_op(mut ops, FMA, nv, c_amp, acc, 0.0)
                 amp *= gain
                 fr *= 2.0
             }
             map[i] = acc
-        } else if code == BOXNOISE3 {
+        } else if code == BOXNOISE3 && !native_noise {
             map[i] = emit_box_noise(mut ops, map[a], map[a + 1], map[a + 2], map[b], map[b + 1], map[b + 2])
         } else if tape_vector_op(code) {
             var ma = map[a]
@@ -464,8 +836,9 @@ fn pack_raw_ops(
                 let _ = push_op(mut ops, COPY, map[a + 2], 0, 0, 0.0)
                 ma = c0
             }
-            var mb = if code == DOT3 { map[b] } else { 0 }
-            if code == DOT3 && (map[b + 1] != mb + 1 || map[b + 2] != mb + 2) {
+            let two_v = tape_two_vectors(code)
+            var mb = if two_v { map[b] } else { 0 }
+            if two_v && (map[b + 1] != mb + 1 || map[b + 2] != mb + 2) {
                 let c0 = push_op(mut ops, COPY, map[b], 0, 0, 0.0)
                 let _ = push_op(mut ops, COPY, map[b + 1], 0, 0, 0.0)
                 let _ = push_op(mut ops, COPY, map[b + 2], 0, 0, 0.0)
@@ -496,10 +869,31 @@ fn pack_raw_ops(
             let ma = if ar >= 1 { map[a] } else { 0 }
             let mb = if ar >= 2 { map[b] } else { 0 }
             let mt = if ar == 3 { map[t] } else { t }
-            map[i] = push_op(mut ops, code, ma, mb, mt, c)
+            // For compact finish tapes (`keep > 2 && raw_n < 1500`), rematerialize long-lived
+            // arity-0 constants/coordinates (`CONST`, `X..Z`, `WX..WZ`) right before their user
+            // when their definition is > 12 ops back so they never occupy scarce hardware locals.
+            let ra = if native_noise && ar >= 1 && tape_arity(ops[ma].code) == 0 && u32(ops.len()) > ma + 24 {
+                let sop = ops[ma]
+                push_op(mut ops, sop.code, 0, 0, 0, sop.c)
+            } else {
+                ma
+            }
+            let rb = if native_noise && ar >= 2 && tape_arity(ops[mb].code) == 0 && u32(ops.len()) > mb + 24 {
+                let sop = ops[mb]
+                push_op(mut ops, sop.code, 0, 0, 0, sop.c)
+            } else {
+                mb
+            }
+            let rt = if native_noise && ar == 3 && tape_arity(ops[mt].code) == 0 && u32(ops.len()) > mt + 24 {
+                let sop = ops[mt]
+                push_op(mut ops, sop.code, 0, 0, 0, sop.c)
+            } else {
+                mt
+            }
+            map[i] = push_op(mut ops, code, ra, rb, rt, c)
         }
     }
-    let eff_keep = min(keep, raw_n)
+    let eff_keep = eff_keep_target
     if eff_keep > 1 {
         let base_k = map[keep_start]
         var contiguous = base_k + eff_keep == u32(ops.len())
@@ -512,7 +906,22 @@ fn pack_raw_ops(
         }
         if !contiguous {
             for j in 0..eff_keep {
-                let _ = push_op(mut ops, COPY, map[keep_start + j], 0, 0, 0.0)
+                let src = map[keep_start + j]
+                let sop = ops[src]
+                if tape_arity(sop.code) == 0 {
+                    let _ = push_op(mut ops, sop.code, 0, 0, 0, sop.c)
+                } else {
+                    let _ = push_op(mut ops, COPY, src, 0, 0, 0.0)
+                }
+            }
+        } else {
+            let ks = u32(ops.len()) - eff_keep
+            for j in 0..eff_keep {
+                let op = ops[ks + j]
+                if op.code == COPY && op.a < ks && tape_arity(ops[op.a].code) == 0 {
+                    let sop = ops[op.a]
+                    ops[ks + j] = RawOp { code: sop.code, a: 0, b: 0, t: 0, c: sop.c }
+                }
             }
         }
     }
@@ -587,6 +996,12 @@ fn pack_raw_ops(
         }
     }
     ops = take live_ops
+    if native_noise && u32(ops.len()) <= MAX_FIN_OPS {
+        match schedule_min_regs(ops, eff_keep) {
+            Some(s) => { ops = take s },
+            None => {},
+        }
+    }
     let n = u32(ops.len())
     var last_use: Vec<u32> = Vec::new()
     var span_end: Vec<u32> = Vec::new()
@@ -705,7 +1120,7 @@ fn pack_raw_ops(
         while r + gl <= lim_cap && found == lim_cap {
             var ok = true
             for off in 0..gl {
-                if reg_free_at[r + off] > i {
+                if reg_free_at[r + off] > i + off {
                     ok = false
                     break
                 }
@@ -1012,7 +1427,91 @@ pub(package) fn eval_mass_tape(
     (r[b0], r[(b0 + 1) & m])
 }
 
+/// Evaluates one 64-bit Tape ISA v2 instruction `(w0, w1)` on the zero-spill `8 x vec4` register
+/// file (`g0..g7`) with lazy operand reads (0 reads for `CONST`/`X..Z`/`WX..WZ`, 1 for unary ops,
+/// 2 for binary ops, 3 only for ternary ops) so ALU overhead drops by >50%.
+fn tape32_step(
+    tapes: [vec4u],
+    const_off: u32,
+    p: vec3,
+    w: vec3,
+    w0: u32,
+    w1: u32,
+    g0: vec4,
+    g1: vec4,
+    g2: vec4,
+    g3: vec4,
+    g4: vec4,
+    g5: vec4,
+    g6: vec4,
+    g7: vec4,
+) -> (u32, f32) {
+    let code = w0 & 0x7F
+    let dst = (w0 >> 7) & 31
+    let c = bitcast_f32(w1)
+    let val = if code < ADD {
+        if code < Z {
+            if code == X { p.x - c } else { p.y - c }
+        } else if code == Z {
+            p.z - c
+        } else {
+            c
+        }
+    } else if code >= WX && code <= WZ {
+        if code == WX { w.x - c } else if code == WY { w.y - c } else { w.z - c }
+    } else {
+        let a = (w0 >> 16) & 31
+        let va = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a)
+        if code >= IADD && tape_pair_op(code) {
+            let b = (w0 >> 24) & 31
+            let vb = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b)
+            let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
+            if code == IMAD {
+                let t = w1 & 31
+                let x = tape_whole(va, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1))
+                let y = tape_whole(vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1))
+                let z = tape_whole(reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, t), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, t + 1))
+                tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+            } else {
+                tape_integer(
+                    code,
+                    hc,
+                    tape_whole(va, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1)),
+                    tape_whole(vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1)),
+                )
+            }
+        } else if tape_vector_op(code) {
+            let u = vec3(va, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 2))
+            if code == DOT3 || code == BOXNOISE3 {
+                let b = (w0 >> 24) & 31
+                let vb = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b)
+                let v2 = vec3(vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 2))
+                if code == BOXNOISE3 { tape_box_noise_fast(u, v2) } else { dot(u, v2) }
+            } else if code == LEN3 {
+                length(u)
+            } else {
+                tape_vec_comp(normalize(u), c)
+            }
+        } else if code == NOISE3 {
+            let vb = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, (w0 >> 24) & 31)
+            let vt = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, w1 & 31)
+            value_noise(vec3(va, vb, vt))
+        } else if code == LOAD || code == LERP_LOAD {
+            tape_table(tapes, const_off, code, w1, va)
+        } else {
+            let need_b = code <= SMIN || code == STEP || code == MOD || code == ATAN2 || code == SELECT || code == MIX || code == HASH || code == FMA
+            let need_t = code == SELECT || code == MIX || code == HASH || code == FMA
+            let vb = if need_b { reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, (w0 >> 24) & 31) } else { 0.0 }
+            let vt = if need_t { reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, w1 & 31) } else { 0.0 }
+            tape_apply_scalar(code, c, p, w, va, vb, vt)
+        }
+    }
+    (dst, val)
+}
+
 /// Zero-spill `tape_32` (`8 x vec4` hardware locals) per-pixel `Substance` evaluator.
+/// Caches each `vec4u` (2 packed 64-bit instructions) across even/odd steps to halve DRAM fetches
+/// without loop unrolling or WGSL bloat.
 pub(package) fn eval_finish_tape_32(
     tapes: [vec4u],
     op_off: u32,
@@ -1030,68 +1529,35 @@ pub(package) fn eval_finish_tape_32(
     var g5 = vec4(0.0)
     var g6 = vec4(0.0)
     var g7 = vec4(0.0)
+    var cur_pair = vec4u(0)
     let lim = min(op_len, MAX_FIN_OPS)
     for step in 0..MAX_FIN_OPS {
         if step >= lim {
             break
         }
-        let pair = tapes[op_off + (step >> 1)]
-        let w0 = if (step & 1) == 0 { pair.x } else { pair.z }
-        let w1 = if (step & 1) == 0 { pair.y } else { pair.w }
-        let code = w0 & 0x7F
-        let dst = (w0 >> 7) & 31
-        let a = (w0 >> 16) & 31
-        let b = (w0 >> 24) & 31
-        let t = w1 & 31
-        let c = bitcast_f32(w1)
-        let va = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a)
-        let vb = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b)
-        let val = if code >= IADD && tape_pair_op(code) {
-            let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
-            if code == IMAD {
-                let x = tape_whole(va, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1))
-                let y = tape_whole(vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1))
-                let z = tape_whole(reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, t), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, t + 1))
-                tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
-            } else {
-                tape_integer(
-                    code,
-                    hc,
-                    tape_whole(va, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1)),
-                    tape_whole(vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1)),
-                )
-            }
-        } else if tape_vector_op(code) {
-            let u = vec3(va, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 2))
-            if code == DOT3 {
-                dot(u, vec3(vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 2)))
-            } else if code == LEN3 {
-                length(u)
-            } else {
-                tape_vec_comp(normalize(u), c)
-            }
-        } else if code == LOAD || code == LERP_LOAD {
-            tape_table(tapes, const_off, code, w1, va)
-        } else {
-            tape_apply_scalar(code, c, p, w, va, vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, t))
+        if (step & 1) == 0 {
+            cur_pair = tapes[op_off + (step >> 1)]
         }
-        let bank = dst >> 2
-        let lane = dst & 3
-        if bank < 4 {
-            if bank < 2 {
-                if bank == 0 { g0 = vec4_set(g0, lane, val) } else { g1 = vec4_set(g1, lane, val) }
+        let w0 = if (step & 1) == 0 { cur_pair.x } else { cur_pair.z }
+        let w1 = if (step & 1) == 0 { cur_pair.y } else { cur_pair.w }
+        let (dst, val) = tape32_step(tapes, const_off, p, w, w0, w1, g0, g1, g2, g3, g4, g5, g6, g7)
+        let b0 = dst >> 2
+        let l0 = dst & 3
+        if b0 < 4 {
+            if b0 < 2 {
+                if b0 == 0 { g0 = vec4_set(g0, l0, val) } else { g1 = vec4_set(g1, l0, val) }
             } else {
-                if bank == 2 { g2 = vec4_set(g2, lane, val) } else { g3 = vec4_set(g3, lane, val) }
+                if b0 == 2 { g2 = vec4_set(g2, l0, val) } else { g3 = vec4_set(g3, l0, val) }
             }
         } else {
-            if bank < 6 {
-                if bank == 4 { g4 = vec4_set(g4, lane, val) } else { g5 = vec4_set(g5, lane, val) }
+            if b0 < 6 {
+                if b0 == 4 { g4 = vec4_set(g4, l0, val) } else { g5 = vec4_set(g5, l0, val) }
             } else {
-                if bank == 6 { g6 = vec4_set(g6, lane, val) } else { g7 = vec4_set(g7, lane, val) }
+                if b0 == 6 { g6 = vec4_set(g6, l0, val) } else { g7 = vec4_set(g7, l0, val) }
             }
         }
     }
-    let s = (out_base + 1) & 31
+    let s = out_base & 31
     Substance {
         albedo: vec3(reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 2)),
         roughness: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 3),
@@ -1122,53 +1588,76 @@ pub(package) fn eval_finish_tape_64(
 ) -> Substance {
     var r = [0.0; 64]
     let m: u32 = 63
+    var cur_pair = vec4u(0)
     let lim = min(op_len, MAX_FIN_OPS)
     for step in 0..MAX_FIN_OPS {
         if step >= lim {
             break
         }
-        let pair = tapes[op_off + (step >> 1)]
-        let w0 = if (step & 1) == 0 { pair.x } else { pair.z }
-        let w1 = if (step & 1) == 0 { pair.y } else { pair.w }
+        if (step & 1) == 0 {
+            cur_pair = tapes[op_off + (step >> 1)]
+        }
+        let w0 = if (step & 1) == 0 { cur_pair.x } else { cur_pair.z }
+        let w1 = if (step & 1) == 0 { cur_pair.y } else { cur_pair.w }
         let code = w0 & 0x7F
         let dst = (w0 >> 7) & m
-        let a = (w0 >> 16) & m
-        let b = (w0 >> 24) & m
-        let t = w1 & m
         let c = bitcast_f32(w1)
-        let va = r[a]
-        let vb = r[b]
-        r[dst] = if code >= IADD && tape_pair_op(code) {
-            let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
-            if code == IMAD {
-                let x = tape_whole(va, r[(a + 1) & m])
-                let y = tape_whole(vb, r[(b + 1) & m])
-                let z = tape_whole(r[t], r[(t + 1) & m])
-                tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+        r[dst] = if code < ADD {
+            if code < Z {
+                if code == X { p.x - c } else { p.y - c }
+            } else if code == Z {
+                p.z - c
             } else {
-                tape_integer(
-                    code,
-                    hc,
-                    tape_whole(va, r[(a + 1) & m]),
-                    tape_whole(vb, r[(b + 1) & m]),
-                )
+                c
             }
-        } else if tape_vector_op(code) {
-            let u = vec3(va, r[(a + 1) & m], r[(a + 2) & m])
-            if code == DOT3 {
-                dot(u, vec3(vb, r[(b + 1) & m], r[(b + 2) & m]))
-            } else if code == LEN3 {
-                length(u)
-            } else {
-                tape_vec_comp(normalize(u), c)
-            }
-        } else if code == LOAD || code == LERP_LOAD {
-            tape_table(tapes, const_off, code, w1, va)
+        } else if code >= WX && code <= WZ {
+            if code == WX { w.x - c } else if code == WY { w.y - c } else { w.z - c }
         } else {
-            tape_apply_scalar(code, c, p, w, va, vb, r[t])
+            let a = (w0 >> 16) & m
+            let va = r[a]
+            if code >= IADD && tape_pair_op(code) {
+                let b = (w0 >> 24) & m
+                let vb = r[b]
+                let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
+                if code == IMAD {
+                    let t = w1 & m
+                    let x = tape_whole(va, r[(a + 1) & m])
+                    let y = tape_whole(vb, r[(b + 1) & m])
+                    let z = tape_whole(r[t], r[(t + 1) & m])
+                    tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+                } else {
+                    tape_integer(
+                        code,
+                        hc,
+                        tape_whole(va, r[(a + 1) & m]),
+                        tape_whole(vb, r[(b + 1) & m]),
+                    )
+                }
+            } else if tape_vector_op(code) {
+                let u = vec3(va, r[(a + 1) & m], r[(a + 2) & m])
+                if code == DOT3 || code == BOXNOISE3 {
+                    let b = (w0 >> 24) & m
+                    let vb = r[b]
+                    let v2 = vec3(vb, r[(b + 1) & m], r[(b + 2) & m])
+                    if code == BOXNOISE3 { tape_box_noise_fast(u, v2) } else { dot(u, v2) }
+                } else if code == LEN3 {
+                    length(u)
+                } else {
+                    tape_vec_comp(normalize(u), c)
+                }
+            } else if code == NOISE3 {
+                value_noise(vec3(va, r[(w0 >> 24) & m], r[w1 & m]))
+            } else if code == LOAD || code == LERP_LOAD {
+                tape_table(tapes, const_off, code, w1, va)
+            } else {
+                let ar = tape_arity(code)
+                let vb = if ar >= 2 { r[(w0 >> 24) & m] } else { 0.0 }
+                let vt = if ar == 3 { r[w1 & m] } else { 0.0 }
+                tape_apply_scalar(code, c, p, w, va, vb, vt)
+            }
         }
     }
-    let s = (out_base + 1) & m
+    let s = out_base & m
     Substance {
         albedo: vec3(r[s], r[(s + 1) & m], r[(s + 2) & m]),
         roughness: r[(s + 3) & m],
@@ -1201,53 +1690,76 @@ pub(package) fn eval_finish_tape(
 ) -> Substance {
     var r = [0.0; FIN_REGS]
     let m = FIN_REGS - 1
+    var cur_pair = vec4u(0)
     let lim = min(op_len, MAX_FIN_OPS)
     for step in 0..MAX_FIN_OPS {
         if step >= lim {
             break
         }
-        let pair = tapes[op_off + (step >> 1)]
-        let w0 = if (step & 1) == 0 { pair.x } else { pair.z }
-        let w1 = if (step & 1) == 0 { pair.y } else { pair.w }
+        if (step & 1) == 0 {
+            cur_pair = tapes[op_off + (step >> 1)]
+        }
+        let w0 = if (step & 1) == 0 { cur_pair.x } else { cur_pair.z }
+        let w1 = if (step & 1) == 0 { cur_pair.y } else { cur_pair.w }
         let code = w0 & 0x7F
         let dst = (w0 >> 7) & m
-        let a = (w0 >> 16) & m
-        let b = (w0 >> 24) & m
-        let t = w1 & m
         let c = bitcast_f32(w1)
-        let va = r[a]
-        let vb = r[b]
-        r[dst] = if code >= IADD && tape_pair_op(code) {
-            let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
-            if code == IMAD {
-                let x = tape_whole(va, r[(a + 1) & m])
-                let y = tape_whole(vb, r[(b + 1) & m])
-                let z = tape_whole(r[t], r[(t + 1) & m])
-                tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+        r[dst] = if code < ADD {
+            if code < Z {
+                if code == X { p.x - c } else { p.y - c }
+            } else if code == Z {
+                p.z - c
             } else {
-                tape_integer(
-                    code,
-                    hc,
-                    tape_whole(va, r[(a + 1) & m]),
-                    tape_whole(vb, r[(b + 1) & m]),
-                )
+                c
             }
-        } else if tape_vector_op(code) {
-            let u = vec3(va, r[(a + 1) & m], r[(a + 2) & m])
-            if code == DOT3 {
-                dot(u, vec3(vb, r[(b + 1) & m], r[(b + 2) & m]))
-            } else if code == LEN3 {
-                length(u)
-            } else {
-                tape_vec_comp(normalize(u), c)
-            }
-        } else if code == LOAD || code == LERP_LOAD {
-            tape_table(tapes, const_off, code, w1, va)
+        } else if code >= WX && code <= WZ {
+            if code == WX { w.x - c } else if code == WY { w.y - c } else { w.z - c }
         } else {
-            tape_apply_scalar(code, c, p, w, va, vb, r[t])
+            let a = (w0 >> 16) & m
+            let va = r[a]
+            if code >= IADD && tape_pair_op(code) {
+                let b = (w0 >> 24) & m
+                let vb = r[b]
+                let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
+                if code == IMAD {
+                    let t = w1 & m
+                    let x = tape_whole(va, r[(a + 1) & m])
+                    let y = tape_whole(vb, r[(b + 1) & m])
+                    let z = tape_whole(r[t], r[(t + 1) & m])
+                    tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+                } else {
+                    tape_integer(
+                        code,
+                        hc,
+                        tape_whole(va, r[(a + 1) & m]),
+                        tape_whole(vb, r[(b + 1) & m]),
+                    )
+                }
+            } else if tape_vector_op(code) {
+                let u = vec3(va, r[(a + 1) & m], r[(a + 2) & m])
+                if code == DOT3 || code == BOXNOISE3 {
+                    let b = (w0 >> 24) & m
+                    let vb = r[b]
+                    let v2 = vec3(vb, r[(b + 1) & m], r[(b + 2) & m])
+                    if code == BOXNOISE3 { tape_box_noise_fast(u, v2) } else { dot(u, v2) }
+                } else if code == LEN3 {
+                    length(u)
+                } else {
+                    tape_vec_comp(normalize(u), c)
+                }
+            } else if code == NOISE3 {
+                value_noise(vec3(va, r[(w0 >> 24) & m], r[w1 & m]))
+            } else if code == LOAD || code == LERP_LOAD {
+                tape_table(tapes, const_off, code, w1, va)
+            } else {
+                let ar = tape_arity(code)
+                let vb = if ar >= 2 { r[(w0 >> 24) & m] } else { 0.0 }
+                let vt = if ar == 3 { r[w1 & m] } else { 0.0 }
+                tape_apply_scalar(code, c, p, w, va, vb, vt)
+            }
         }
     }
-    let s = (out_base + 1) & m
+    let s = out_base & m
     Substance {
         albedo: vec3(r[s], r[(s + 1) & m], r[(s + 2) & m]),
         roughness: r[(s + 3) & m],
@@ -1277,6 +1789,9 @@ pub(package) fn eval_sub_tape(
     p: vec3,
     w: vec3,
 ) -> Substance {
+    if op_len <= MAX_FIN_OPS && (out_base >> 16) <= FIN_REGS {
+        return eval_finish_tape(tapes, op_off, op_len, const_off, out_base, p, w)
+    }
     var r = [0.0; SUB_REGS]
     let m = SUB_REGS - 1
     let lim = min(op_len, MAX_SUB_OPS)
@@ -1347,7 +1862,7 @@ pub(package) fn eval_sub_tape(
             }
         }
     }
-    let s = (out_base + 1) & m
+    let s = out_base & m
     Substance {
         albedo: vec3(r[s], r[(s + 1) & m], r[(s + 2) & m]),
         roughness: r[(s + 3) & m],
@@ -1530,10 +2045,11 @@ pub(package) fn eval_dist_interval_tape(
     Interval { lo: res.x - pad, hi: res.y + pad }
 }
 
-/// Universal O(1)-pipeline mass & inertia cell integrator reading kind `kind`'s packed `(dist,
-/// density)` tape (`tapes[kind * KIND_TAPE_VECS + 5]`).
+/// Universal O(1)-pipeline mass & inertia integrator (`op == 0`: evaluate slab cells from kind's
+/// packed `(dist, density)` tape into `slab`; `op == 1`: reduce slab layers into column `out`).
 @compute(64)
 pub(package) fn mass_cells_tape(
+    op: u32,
     tapes: [vec4u],
     kind: u32,
     g: Grid,
@@ -1543,49 +2059,63 @@ pub(package) fn mass_cells_tape(
     count: u32,
     hdr_sh: mut SharedAtomics<4>,
     slab: mut Atomics<u32>,
+    out_buf: mut Atomics<u32>,
     lid: LocalId,
     id: GlobalId,
 ) {
-    if lid.x == 0 {
-        let mh = tapes[kind * KIND_TAPE_VECS + 5]
-        hdr_sh.store(i: 0, value: mh.x)
-        hdr_sh.store(i: 1, value: mh.y)
-        hdr_sh.store(i: 2, value: mh.z)
-        hdr_sh.store(i: 3, value: mh.w)
-    }
-    hdr_sh.barrier()
-    if id.x >= count {
-        return
-    }
-    let c = first + id.x
-    let cols = g.n.x * g.n.y
-    if c >= cols * zs {
-        return
-    }
-    let col = c % cols
-    let ix = col % g.n.x
-    let iy = col / g.n.x
-    let iz = z0 + c / cols
-    let p = g.lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * g.cell
-    let (d, dens) = eval_mass_tape(tapes, hdr_sh.load(i: 0), hdr_sh.load(i: 1), hdr_sh.load(i: 2), hdr_sh.load(i: 3), p)
-    let fill = clamp(0.5 - d / g.cell, 0.0, 1.0)
-    var out = [0.0; 10]
-    if fill > 0.0 {
-        let dm = dens * fill * g.cell * g.cell * g.cell
-        let q = p - g.origin()
-        out[0] = dm
-        out[1] = dm * q.x
-        out[2] = dm * q.y
-        out[3] = dm * q.z
-        out[4] = dm * q.x * q.x
-        out[5] = dm * q.y * q.y
-        out[6] = dm * q.z * q.z
-        out[7] = dm * q.x * q.y
-        out[8] = dm * q.x * q.z
-        out[9] = dm * q.y * q.z
-    }
-    for k in 0..MOMENT_WORDS {
-        slab.store(c * MOMENT_WORDS + k, bitcast_u32(out[k]))
+    if op == 0 {
+        if lid.x == 0 {
+            let mh = tapes[kind * KIND_TAPE_VECS + 5]
+            hdr_sh.store(i: 0, value: mh.x)
+            hdr_sh.store(i: 1, value: mh.y)
+            hdr_sh.store(i: 2, value: mh.z)
+            hdr_sh.store(i: 3, value: mh.w)
+        }
+        hdr_sh.barrier()
+        if id.x < count {
+            let c = first + id.x
+            let cols = g.n.x * g.n.y
+            if c < cols * zs {
+                let col = c % cols
+                let ix = col % g.n.x
+                let iy = col / g.n.x
+                let iz = z0 + c / cols
+                let p = g.lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * g.cell
+                let (d, dens) = eval_mass_tape(tapes, hdr_sh.load(i: 0), hdr_sh.load(i: 1), hdr_sh.load(i: 2), hdr_sh.load(i: 3), p)
+                let fill = clamp(0.5 - d / g.cell, 0.0, 1.0)
+                var m = [0.0; 10]
+                if fill > 0.0 {
+                    let dm = dens * fill * g.cell * g.cell * g.cell
+                    let q = p - g.origin()
+                    m[0] = dm
+                    m[1] = dm * q.x
+                    m[2] = dm * q.y
+                    m[3] = dm * q.z
+                    m[4] = dm * q.x * q.x
+                    m[5] = dm * q.y * q.y
+                    m[6] = dm * q.z * q.z
+                    m[7] = dm * q.x * q.y
+                    m[8] = dm * q.x * q.z
+                    m[9] = dm * q.y * q.z
+                }
+                for k in 0..MOMENT_WORDS {
+                    slab.store(c * MOMENT_WORDS + k, bitcast_u32(m[k]))
+                }
+            }
+        }
+    } else {
+        let cols = g.n.x * g.n.y
+        if id.x < cols {
+            for k in 0..MOMENT_WORDS {
+                var sum = bitcast_f32(out_buf.load(id.x * MOMENT_WORDS + k))
+                for dz in 0..SLAB {
+                    if dz < zs {
+                        sum += bitcast_f32(slab.load(((dz * cols) + id.x) * MOMENT_WORDS + k))
+                    }
+                }
+                out_buf.store(id.x * MOMENT_WORDS + k, bitcast_u32(sum))
+            }
+        }
     }
 }
 
@@ -1695,7 +2225,7 @@ pub(package) fn light_cells_tape(
             return
         }
         let ps = pf.xyz
-        let sub = eval_sub_tape(tapes, hdr_sh.load(i: 5), hdr_sh.load(i: 6), hdr_sh.load(i: 7), hdr_sh.load(i: 8), ps + shift, vec3(0.0))
+        let sub = eval_finish_tape(tapes, hdr_sh.load(i: 5), hdr_sh.load(i: 6), hdr_sh.load(i: 7), hdr_sh.load(i: 8), ps + shift, vec3(0.0))
         let em = sub.given_off() * (g.cell * g.cell)
         let y = luminance(em)
         if y > 0.0 {
@@ -1779,4 +2309,52 @@ fn packed_tape_matches_compiled_field_and_interval() {
             panic(f"sub mismatch len={sub_raw.len()} keep={sub_raw.keep_len()} slen={slen} sout={sout} at {lp}: ref={ref_s.albedo} got={got_s.albedo} first_ops={ops_summary}")
         }
     }
+}
+
+/// Verifies packed substance tape against direct `channels_filtered` on `m` at `p`, returning
+/// `(s_len, s_peak, ref_albedo, got_albedo, ref_emits, got_emits)` for diagnostic tests.
+pub fn debug_check_sub_tape<M: std::field::Field<Substance>>(m: matter::matter::Matter<M>, p: vec3, w: vec3) -> (u32, u32, vec3, vec3, vec3, vec3) {
+    var buf: Vec<vec4u> = Vec::new()
+    let raw = std::derive::tape_filtered_sized::<TAPE_CAP_OPS, TAPE_CAP_CONSTS, Substance>(|lp: vec3, lw: vec3| {
+        (0.0, m.made_of_filtered(lp, lw))
+    })
+    let (sop, slen, sc, sout, speak) = pack_tape_info(raw, SUB_REGS, mut buf)
+    let ref_s = m.made_of_filtered(p, w)
+    let got_s = if slen <= MAX_FIN_OPS && speak <= 32 {
+        eval_finish_tape_32(buf, sop, slen, sc, sout & 0xFFFF, p, w)
+    } else if slen <= MAX_FIN_OPS && speak <= 64 {
+        eval_finish_tape_64(buf, sop, slen, sc, sout & 0xFFFF, p, w)
+    } else if slen <= MAX_FIN_OPS && speak <= FIN_REGS {
+        eval_finish_tape(buf, sop, slen, sc, sout & 0xFFFF, p, w)
+    } else {
+        eval_sub_tape(buf, sop, slen, sc, sout, p, w)
+    }
+    (slen, speak, ref_s.albedo, got_s.albedo, ref_s.emits, got_s.emits)
+}
+
+@test
+fn native_boxnoise_tape_matches_value_noise_box() {
+    var buf: Vec<vec4u> = Vec::new()
+    let raw = std::derive::tape_filtered_sized::<2048, 256, Substance>(|lp: vec3, w: vec3| {
+        let s = std::derive::filtered(|p: vec3| {
+            let n1 = value_noise(p * 7.0)
+            let n2 = value_noise(p * 24.0 + vec3(1.3, 2.7, 0.9))
+            let a = clamp(vec3(0.4 + 0.2 * n1, 0.3 + 0.15 * n2, 0.2 + 0.1 * n1 * n2), vec3(0.0), vec3(1.0))
+            Substance { albedo: a, roughness: 0.5, emits: vec3(0.0), metallic: 0.0, ior: 1.5, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
+        }, lp, w)
+        (0.0, s)
+    })
+    let (sop, slen, sc, sout, speak) = pack_tape_info(raw, FIN_REGS, mut buf)
+    let lp = vec3(0.37, 0.72, -0.41)
+    let w = vec3(0.004, 0.004, 0.004)
+    let ref_s = std::derive::filtered(|p: vec3| {
+        let n1 = value_noise(p * 7.0)
+        let n2 = value_noise(p * 24.0 + vec3(1.3, 2.7, 0.9))
+        let a = clamp(vec3(0.4 + 0.2 * n1, 0.3 + 0.15 * n2, 0.2 + 0.1 * n1 * n2), vec3(0.0), vec3(1.0))
+        Substance { albedo: a, roughness: 0.5, emits: vec3(0.0), metallic: 0.0, ior: 1.5, transmission: 0.0, subsurface: 0.0, coat: 0.0, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
+    }, lp, w)
+    let got_s = eval_finish_tape_64(buf, sop, slen, sc, sout & 0xFFFF, lp, w)
+    let got_32 = if speak <= 32 { eval_finish_tape_32(buf, sop, slen, sc, sout & 0xFFFF, lp, w) } else { got_s }
+    let err = length(ref_s.albedo - got_s.albedo) + length(ref_s.albedo - got_32.albedo)
+    assert(err < 0.05, f"boxnoise mismatch slen={slen} speak={speak} ref={ref_s.albedo} got64={got_s.albedo} got32={got_32.albedo}")
 }

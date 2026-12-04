@@ -9,7 +9,8 @@
 
 use march::march::sun_seen
 use march::survey::{
-    EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, SPLIT, SUB, analytic_distance, is_analytic,
+    EMPTY, NODE_TEXELS, PLANE, QUADRIC, SAMPLES, SOLID, SPLIT, SUB, analytic_distance, is_analytic,
+    quadric_distance_packed,
 }
 use matter::matter::{Matter, SCOPE}
 use matter::substance::Substance
@@ -205,11 +206,11 @@ pub const BARE_BIT: u32 = 0x20000000
 /// node's number among every kind's nodes (a split cell's: where its own grid's words start
 /// among every kind's cells); and what a read outside the kind's grid gives.
 pub fn cell_what(w: u32) -> u32 {
-    w >> 29
+    w >> 28
 }
 
 pub fn cell_node(w: u32) -> u32 {
-    w & 0x1FFFFFFF
+    w & 0x0FFFFFFF
 }
 
 pub const OUTSIDE: u32 = 0xFFFFFFFF
@@ -942,6 +943,11 @@ impl Baked {
         if what == PLANE {
             return (dot(n.xyz, q) + n.w, w, q)
         }
+        if what == QUADRIC {
+            let t4 = self.node(nd, 4)
+            let t5 = self.node(nd, 5)
+            return (quadric_distance_packed(n, vec2(t4.w, t5.w), self.node(nd, 3).y, t4.xyz, t5.xyz, q), w, q)
+        }
         if is_analytic(what) {
             let aux = vec2(self.node(nd, 4).w, self.node(nd, 5).w)
             return (analytic_distance(what, n, aux, q), w, q)
@@ -1141,7 +1147,11 @@ impl Field<Substance> for Baked {
         }
         let what = cell_what(w)
         if is_analytic(what) {
-            return self.node_finish(cell_node(w))
+            var fin = self.node_finish(cell_node(w))
+            if what == QUADRIC {
+                fin.transmission = 0.0
+            }
+            return fin
         }
         if what == SAMPLES {
             let np = self.node(cell_node(w), 0)

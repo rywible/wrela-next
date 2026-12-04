@@ -22,16 +22,22 @@ use std::gpu::{
 }
 use std::math::{PI, TAU}
 
-/// Builds a compact L2-resident half-resolution linear depth buffer (`R32Float`, 4 B/px — 16x
-/// smaller working set than full-res `place`) shared by screen-space contact AO and SSR.
+/// Fused half-resolution linear depth buffer (`R32Float`, 4 B/px) + quarter-resolution coarse SDF
+/// macro-AO & bent-normal compute pass (`0.25 m`, `0.70 m`, `1.50 m` radii): writes `half_depth`
+/// for every `(id.x, id.y)` and `macro_ao` for every even `(id.x, id.y)` in a single pass.
 @compute(8, 8)
-fn build_half_depth(
+fn half_depth_macro_ao_cs<O: Field<Substance>>(
+    occ: O,
+    v: View,
     place: Texture<Rgba32Float>,
     fw: u32,
     fh: u32,
     hw: u32,
     hh: u32,
-    out: mut Texels<R32Float>,
+    qw: u32,
+    qh: u32,
+    half_out: mut Texels<R32Float>,
+    macro_out: mut Texels<Rgba16Float>,
     id: GlobalId,
 ) {
     if id.x >= hw || id.y >= hh {
@@ -39,34 +45,26 @@ fn build_half_depth(
     }
     let x = min(id.x * 2, fw - 1)
     let y = min(id.y * 2, fh - 1)
-    out.store_at(id.x, id.y, place.load(x, y).w)
-}
-
-/// Quarter-resolution coarse `Baked` SDF macro-AO & bent-normal pass (`0.25 m`, `0.70 m`,
-/// `1.50 m` radii): 4x fewer SDF lookups than half-res while depth+normal-aware 2x2 upsampling
-/// in `contact_ao_trace` smooths angular jitter without bleeding across depth/normal edges.
-/// Writes `(macro_vis, hit_t, oct_pack_sn(bent_n).x, oct_pack_sn(bent_n).y)`.
-@fragment
-fn macro_ao_trace<O: Field<Substance>>(
-    pixel: FragCoord,
-    occ: O,
-    v: View,
-    place: Texture<Rgba32Float>,
-) -> vec4 {
-    let fw = u32(v.size.x)
-    let fh = u32(v.size.y)
-    let x = min(u32(pixel.position.x) * 4, fw - 1)
-    let y = min(u32(pixel.position.y) * 4, fh - 1)
     let at = place.load(x, y)
+    half_out.store_at(id.x, id.y, at.w)
+    if (id.x & 1) != 0 || (id.y & 1) != 0 {
+        return
+    }
+    let qx = id.x >> 1
+    let qy = id.y >> 1
+    if qx >= qw || qy >= qh {
+        return
+    }
     if at.w <= 0.0 {
-        return vec4(1.0, 0.0, 0.0, 0.0)
+        macro_out.store_at(qx, qy, vec4(1.0, 0.0, 0.0, 0.0))
+        return
     }
     let n = at.xyz
     var bent_n = n
     var macro_vis = 1.0
     if occ.bound().radius > 0.0 {
         let p = v.at + v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5)) * at.w
-        let ang0 = ign(pixel.position.xy) * (TAU / 3.0)
+        let ang0 = ign(vec2(f32(qx) + 0.5, f32(qy) + 0.5)) * (TAU / 3.0)
         let ref_v = if abs(n.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
         let t1 = normalize(cross(ref_v, n))
         let t2 = cross(n, t1)
@@ -86,7 +84,7 @@ fn macro_ao_trace<O: Field<Substance>>(
         macro_vis = clamp(1.0 - occ_w, 0.0, 1.0)
     }
     let bn = oct_pack_sn(bent_n)
-    vec4(macro_vis, at.w, bn.x, bn.y)
+    macro_out.store_at(qx, qy, vec4(macro_vis, at.w, bn.x, bn.y))
 }
 
 /// Half-resolution short-range screen-space horizon contact AO (`<= 0.16 m`, reading L2-resident
@@ -677,7 +675,7 @@ impl ReflectAo {
         if self.half_w != hw || self.half_h != hh {
             self.raw_refl = texture(width: hw, height: hh)
             self.half_depth = writable_texture(width: hw, height: hh)
-            self.macro_ao = texture(width: qw, height: qh)
+            self.macro_ao = writable_texture(width: qw, height: qh)
             self.raw_ao = texture(width: hw, height: hh)
             self.raw_rc = texture(width: hw, height: hh)
             self.half_w = hw
@@ -696,12 +694,9 @@ impl ReflectAo {
         self.ensure(fw, fh)
         label("march_ao")
         dispatch(
-            build_half_depth.bind(place: place, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, out: mut self.half_depth),
+            half_depth_macro_ao_cs.bind(occ: occ, v: v, place: place, fw: fw, fh: fh, hw: self.half_w, hh: self.half_h, qw: max(self.half_w / 2, 1), qh: max(self.half_h / 2, 1), half_out: mut self.half_depth, macro_out: mut self.macro_ao),
             over: (self.half_w, self.half_h),
         )
-        let pm = begin_pass(mut self.macro_ao, keep: false)
-        draw(pm, cover, macro_ao_trace.bind(occ: occ, v: v, place: place), vertices: 3)
-        pm.end()
         let p = begin_pass2(mut self.raw_ao, mut self.raw_rc, keep: false)
         draw(p, cover, contact_ao_trace.bind(v: v, place: place, half_depth: self.half_depth, macro_ao: self.macro_ao, rc: rc), vertices: 3)
         p.end()

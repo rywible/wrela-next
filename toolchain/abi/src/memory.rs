@@ -227,13 +227,13 @@ pub const MAX_TICK_RECORDS: u32 = 256;
 /// many of the right ([`crate::AUDIO_CHANNELS`]).
 pub const AUDIO_OUT: u32 = 0x13_0000;
 
-/// The program's thread's shadow stack: from [`STACK_TOP`] down to [`STACK_LIMIT`], 16 MiB
-/// (holds large `Taped<32768, 2048>` builders during kind tape compilation).
+/// The program's thread's shadow stack: from [`STACK_TOP`] down to [`STACK_LIMIT`], 8 MiB
+/// (holds `Taped<16384, 512>` builders during kind tape compilation).
 pub const STACK_LIMIT: u32 = 2 << 20;
-pub const STACK_SIZE: u32 = 16 << 20;
+pub const STACK_SIZE: u32 = 8 << 20;
 pub const STACK_TOP: u32 = STACK_LIMIT + STACK_SIZE;
-/// Each other thread's shadow stack (512 KiB; multi-value SROA keeps small aggregates in registers).
-pub const THREAD_STACK_SIZE: u32 = 512 << 10;
+/// Each other thread's shadow stack (256 KiB; multi-value SROA keeps small aggregates in registers).
+pub const THREAD_STACK_SIZE: u32 = 256 << 10;
 /// Where the constants start: after the threads' stacks.
 pub const DATA_BASE: u32 = STACK_TOP + (THREADS - 1) * THREAD_STACK_SIZE;
 /// The most the memory grows to: 1 GiB.

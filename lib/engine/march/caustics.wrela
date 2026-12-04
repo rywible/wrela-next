@@ -79,75 +79,74 @@ fn caustic_normal<F: Field<Substance>>(f: F, p: vec3, d0: f32, h: f32) -> vec3 {
     if l2 > 1.0e-18 { g * (1.0 / sqrt(l2)) } else { vec3(0.0, 1.0, 0.0) }
 }
 
-/// Computes the uniform photon-source direction, flux, and box-projected tangent frame once on
-/// 1 thread so `caustic_splat` performs zero redundant uniform work (`E0712`).
-@compute(1)
-fn caustic_setup(
+/// Fused caustic prep kernel: clears the half-res fixed-point RGB accumulator & tile flags while
+/// thread 0 computes the uniform photon-source direction, flux, and box-projected tangent frame.
+@compute(64)
+fn caustic_prep_cs(
+    total: u32,
+    do_setup: u32,
     star: Sun,
     lights: [Light],
     lights_n: u32,
     box_lo: vec3,
     box_hi: vec3,
+    accum: mut Atomics<u32>,
     out: mut Slots<CausticFrame>,
     id: GlobalId,
 ) {
-    let centre = 0.5 * (box_lo + box_hi)
-    let half = max(0.5 * (box_hi - box_lo), vec3(0.05))
-    let rad = length(half)
-    if rad > 40.0 || box_lo.x > box_hi.x {
-        out[id] = CausticFrame {
-            dir_act: vec4(0.0, -1.0, 0.0, 0.0),
-            rad_area: vec4(0.0),
-            u_span: vec4(0.0),
-            v_span: vec4(0.0),
-            centre: vec4(centre, 0.0),
-        }
-        return
+    if id.x < total {
+        accum.store(i: id.x, value: 0)
     }
-    var ray_dir = -star.way
-    var src_rad = star.light
-    var has_src = star.way.y > 0.02 && luminance(star.light) > 0.04
-    if !has_src && lights_n > 0 {
-        var best_e: f32 = 0.0
-        for j in 0..LIGHTS_MOST {
-            if j < lights_n {
-                let l = lights[j]
-                let dv = centre - l.at
-                let d2 = dot(dv, dv)
-                if d2 > max(l.radius * l.radius, 0.04) {
-                    let e_l = luminance(l.power) / max(d2, 0.25)
-                    if e_l > best_e {
-                        best_e = e_l
-                        ray_dir = normalize(dv)
-                        src_rad = l.power / max(d2, 0.25)
-                        has_src = true
+    if id.x == 0 && do_setup != 0 {
+        let centre = 0.5 * (box_lo + box_hi)
+        let half = max(0.5 * (box_hi - box_lo), vec3(0.05))
+        let rad = length(half)
+        if rad > 40.0 || box_lo.x > box_hi.x {
+            out[id] = CausticFrame {
+                dir_act: vec4(0.0, -1.0, 0.0, 0.0),
+                rad_area: vec4(0.0),
+                u_span: vec4(0.0),
+                v_span: vec4(0.0),
+                centre: vec4(centre, 0.0),
+            }
+        } else {
+            var ray_dir = -star.way
+            var src_rad = star.light
+            var has_src = star.way.y > 0.02 && luminance(star.light) > 0.04
+            if !has_src && lights_n > 0 {
+                var best_e: f32 = 0.0
+                for j in 0..LIGHTS_MOST {
+                    if j < lights_n {
+                        let l = lights[j]
+                        let dv = centre - l.at
+                        let d2 = dot(dv, dv)
+                        if d2 > max(l.radius * l.radius, 0.04) {
+                            let e_l = luminance(l.power) / max(d2, 0.25)
+                            if e_l > best_e {
+                                best_e = e_l
+                                ray_dir = normalize(dv)
+                                src_rad = l.power / max(d2, 0.25)
+                                has_src = true
+                            }
+                        }
                     }
                 }
             }
+            let ref_v = if abs(ray_dir.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+            let u_ax = normalize(cross(ref_v, ray_dir))
+            let v_ax = cross(ray_dir, u_ax)
+            let span_u = abs(u_ax.x) * half.x + abs(u_ax.y) * half.y + abs(u_ax.z) * half.z
+            let span_v = abs(v_ax.x) * half.x + abs(v_ax.y) * half.y + abs(v_ax.z) * half.z
+            let span_w = abs(ray_dir.x) * half.x + abs(ray_dir.y) * half.y + abs(ray_dir.z) * half.z
+            let cell_area = (2.0 * span_u / f32(CAUSTIC_GRID)) * (2.0 * span_v / f32(CAUSTIC_GRID))
+            out[id] = CausticFrame {
+                dir_act: vec4(ray_dir, if has_src { 1.0 } else { 0.0 }),
+                rad_area: vec4(src_rad, cell_area),
+                u_span: vec4(u_ax * span_u, span_w),
+                v_span: vec4(v_ax * span_v, 0.0),
+                centre: vec4(centre, 0.0),
+            }
         }
-    }
-    let ref_v = if abs(ray_dir.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
-    let u_ax = normalize(cross(ref_v, ray_dir))
-    let v_ax = cross(ray_dir, u_ax)
-    let span_u = abs(u_ax.x) * half.x + abs(u_ax.y) * half.y + abs(u_ax.z) * half.z
-    let span_v = abs(v_ax.x) * half.x + abs(v_ax.y) * half.y + abs(v_ax.z) * half.z
-    let span_w = abs(ray_dir.x) * half.x + abs(ray_dir.y) * half.y + abs(ray_dir.z) * half.z
-    let cell_area = (2.0 * span_u / f32(CAUSTIC_GRID)) * (2.0 * span_v / f32(CAUSTIC_GRID))
-    out[id] = CausticFrame {
-        dir_act: vec4(ray_dir, if has_src { 1.0 } else { 0.0 }),
-        rad_area: vec4(src_rad, cell_area),
-        u_span: vec4(u_ax * span_u, span_w),
-        v_span: vec4(v_ax * span_v, 0.0),
-        centre: vec4(centre, 0.0),
-    }
-}
-
-/// Clears the half-res fixed-point RGB caustic accumulator and per-8x8-tile occupancy flags
-/// (packed consecutively into one `accum` storage buffer starting at `tile_off = hw * hh * 3`).
-@compute(64)
-fn caustic_clear(total: u32, accum: mut Atomics<u32>, id: GlobalId) {
-    if id.x < total {
-        accum.store(i: id.x, value: 0)
     }
 }
 
@@ -554,12 +553,22 @@ impl Caustics {
         label("march_caustics")
         let tile_off = self.hw * self.hh * 3
         let total = tile_off + self.tw * self.th
-        dispatch(caustic_clear.bind(total: total, accum: mut self.accum), over: total)
-        if box_lo.x <= box_hi.x {
-            dispatch(
-                caustic_setup.bind(star: star, lights: lights, lights_n: lights_n, box_lo: box_lo, box_hi: box_hi, out: mut self.cf_buf),
-                over: 1,
-            )
+        let has_box = box_lo.x <= box_hi.x
+        dispatch(
+            caustic_prep_cs.bind(
+                total: total,
+                do_setup: if has_box { 1 } else { 0 },
+                star: star,
+                lights: lights,
+                lights_n: lights_n,
+                box_lo: box_lo,
+                box_hi: box_hi,
+                accum: mut self.accum,
+                out: mut self.cf_buf,
+            ),
+            over: max(total, 1),
+        )
+        if has_box {
             let w = kernel_work(
                 caustic_splat.bind(
                     caster: caster,

@@ -2137,6 +2137,39 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             let sym = if op == B::Shl { "<<" } else { ">>" };
             return Ok(atom(format!("({l} {sym} {rhs_u})")));
         }
+        if matches!(op, B::Add | B::Sub | B::Mul | B::Div | B::Rem)
+            && let (Some(ca), Some(cb)) = (self.consts.get(&a), self.consts.get(&b))
+        {
+            match (ca, cb) {
+                (ir::Const::F32(x), ir::Const::F32(y)) => {
+                    let res = match op {
+                        B::Add => x + y,
+                        B::Sub => x - y,
+                        B::Mul => x * y,
+                        B::Div => x / y,
+                        B::Rem => x % y,
+                        _ => unreachable!(),
+                    };
+                    if !res.is_finite() {
+                        return Ok(atom(f32_literal(res)));
+                    }
+                }
+                (ir::Const::F16(x), ir::Const::F16(y)) => {
+                    let res = match op {
+                        B::Add => x + y,
+                        B::Sub => x - y,
+                        B::Mul => x * y,
+                        B::Div => x / y,
+                        B::Rem => x % y,
+                        _ => unreachable!(),
+                    };
+                    if !res.is_finite() {
+                        return Ok(atom(half_literal(half::f16::from_f32(res))));
+                    }
+                }
+                _ => {}
+            }
+        }
         let sym = match op {
             B::Add | B::WrappingAdd => "+",
             B::Sub | B::WrappingSub => "-",

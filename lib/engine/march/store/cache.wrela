@@ -321,13 +321,11 @@ fn samples_level(world: [u32], wl: WorldLayout, pl: Placing, q: vec3, l: f32, t_
     (true, curv_want(l, t_pix, node_plane_of(world, wl, cell_node(w)), fine))
 }
 
-/// Every other pixel each way of a drawn frame seen (`Store::tend`): its surface (`place`: how
-/// far along its ray, 0 for none) through `v`, a pixel `pixel` m wide a metre off, `bias` levels
-/// added to what it asks; asked of each instance that holds it where its kind's tree says
-/// samples (`samples_level`: a plane or empty node has no bricks), and its lateness the most of
-/// theirs.
+/// Unified brick-ask kernel (`op == 0`: `store_seen` surface + neighbor brick asks;
+/// `op == 1`: `store_outline` silhouette grazed-ray asks).
 @compute(8, 8)
-pub(package) fn store_seen(
+pub(package) fn store_ask_cs(
+    op: u32,
     v: View,
     pixel: f32,
     bias: f32,
@@ -346,106 +344,70 @@ pub(package) fn store_seen(
     queues: mut Atomics<u32>,
     id: GlobalId,
 ) {
-    let x = id.x * 2
-    let y = id.y * 2
-    if f32(x) >= v.size.x || f32(y) >= v.size.y {
-        return
-    }
-    let s = place.load(x, y)
-    if s.w <= 0.0 {
-        return
-    }
-    let t_pix = s.w * pixel
-    let l = log2(max(t_pix, 1.0e-9) / fine) + bias
-    let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
-    let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
-    let p = v.at + d * s.w
-    // (And a few voxels before the surface along the ray, where the ray's last steps read.)
-    let before = p - d * (3.0 * fine * f32(1 << want))
-    // A pixel's ray meets the surface where it passes within half the pixel's footprint of it
-    // (as the marcher's does): a brick beside the surface's own, across a face that is nearer
-    // than that, is where such a ray stops past an edge, and is asked for too (no hit lands in
-    // it, so nothing else would ask it).
-    let reach = 0.5 * t_pix
-    var late: u32 = 0
-    var held = false
-    let (ha, hb) = holders_in(grid, world, wl, p)
-    for jh in 0..HELD {
-        let i = if jh == 0 { ha.x } else if jh == 1 { ha.y } else if jh == 2 { ha.z } else if jh == 3 { ha.w } else if jh == 4 { hb.x } else if jh == 5 { hb.y } else if jh == 6 { hb.z } else { hb.w }
-        if i != NO_CELL {
-            let pl = placing_of(world, wl, i)
-            let q = pl.to_store(p)
-            if pl.holds(q) {
-                let (has_q, lq) = samples_level(world, wl, pl, q, l, t_pix, fine)
-                if has_q {
-                    held = true
-                    late = max(late, seen_at(q, lq, t_pix, blend, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues))
-                    // (A part of a body is read by its partners `PARTNER_LEVELS` coarser.)
-                    if joined_of(world, wl, i).1 > 0.0 {
-                        let _ = seen_at(q, lq + f32(PARTNER_LEVELS), t_pix, 0, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues)
+    if op == 0 {
+        let x = id.x * 2
+        let y = id.y * 2
+        if f32(x) >= v.size.x || f32(y) >= v.size.y {
+            return
+        }
+        let s = place.load(x, y)
+        if s.w <= 0.0 {
+            return
+        }
+        let t_pix = s.w * pixel
+        let l = log2(max(t_pix, 1.0e-9) / fine) + bias
+        let want = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
+        let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+        let p = v.at + d * s.w
+        let before = p - d * (3.0 * fine * f32(1 << want))
+        let reach = 0.5 * t_pix
+        var late: u32 = 0
+        var held = false
+        let (ha, hb) = holders_in(grid, world, wl, p)
+        for jh in 0..HELD {
+            let i = if jh == 0 { ha.x } else if jh == 1 { ha.y } else if jh == 2 { ha.z } else if jh == 3 { ha.w } else if jh == 4 { hb.x } else if jh == 5 { hb.y } else if jh == 6 { hb.z } else { hb.w }
+            if i != NO_CELL {
+                let pl = placing_of(world, wl, i)
+                let q = pl.to_store(p)
+                if pl.holds(q) {
+                    let (has_q, lq) = samples_level(world, wl, pl, q, l, t_pix, fine)
+                    if has_q {
+                        held = true
+                        late = max(late, seen_at(q, lq, t_pix, blend, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues))
+                        if joined_of(world, wl, i).1 > 0.0 {
+                            let _ = seen_at(q, lq + f32(PARTNER_LEVELS), t_pix, 0, RANKS - 1, origin, fine, mask, frame, il, ql, mut idx, mut queues)
+                        }
                     }
-                }
-                let qb = pl.to_store(before)
-                let (has_b, lb) = samples_level(world, wl, pl, qb, l, t_pix, fine)
-                if has_b {
-                    let _ = seen_at(qb, lb, t_pix, blend, 16, origin, fine, mask, frame, il, ql, mut idx, mut queues)
-                }
-                let want_q = if has_q { u32(clamp(floor(lq), 0.0, f32(LEVELS - 1))) } else { want }
-                let side = fine * f32(BRICK << want_q)
-                let u = (q - origin) / side
-                let w = u - floor(u)
-                let m = reach / side
-                for a in 0..3 {
-                    let e = if a == 0 { vec3(1.0, 0.0, 0.0) } else if a == 1 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }
-                    let wa = if a == 0 { w.x } else if a == 1 { w.y } else { w.z }
-                    let qn = if wa < m { q - e * reach } else { q + e * reach }
-                    if wa < m || wa > 1.0 - m {
-                        let (has_n, ln) = samples_level(world, wl, pl, qn, l, t_pix, fine)
-                        if has_n {
-                            let _ = seen_at(qn, ln, t_pix, blend, 16, origin, fine, mask, frame, il, ql, mut idx, mut queues)
+                    let qb = pl.to_store(before)
+                    let (has_b, lb) = samples_level(world, wl, pl, qb, l, t_pix, fine)
+                    if has_b {
+                        let _ = seen_at(qb, lb, t_pix, blend, 16, origin, fine, mask, frame, il, ql, mut idx, mut queues)
+                    }
+                    let want_q = if has_q { u32(clamp(floor(lq), 0.0, f32(LEVELS - 1))) } else { want }
+                    let side = fine * f32(BRICK << want_q)
+                    let u = (q - origin) / side
+                    let w = u - floor(u)
+                    let m = reach / side
+                    for a in 0..3 {
+                        let e = if a == 0 { vec3(1.0, 0.0, 0.0) } else if a == 1 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }
+                        let wa = if a == 0 { w.x } else if a == 1 { w.y } else { w.z }
+                        let qn = if wa < m { q - e * reach } else { q + e * reach }
+                        if wa < m || wa > 1.0 - m {
+                            let (has_n, ln) = samples_level(world, wl, pl, qn, l, t_pix, fine)
+                            if has_n {
+                                let _ = seen_at(qn, ln, t_pix, blend, 16, origin, fine, mask, frame, il, ql, mut idx, mut queues)
+                            }
                         }
                     }
                 }
             }
         }
+        if held {
+            queues.add(i: ql.counts + C_SEEN, value: 1)
+            queues.add(i: ql.counts + C_LATE + late, value: 1)
+        }
+        return
     }
-    if held {
-        queues.add(i: ql.counts + C_SEEN, value: 1)
-        queues.add(i: ql.counts + C_LATE + late, value: 1)
-    }
-}
-
-/// The bricks along a ray beside an outline that are asked for (`store_outline`).
-const GRAZED: u32 = 8
-
-/// Each pixel of a drawn frame (`place`, through `v`, a pixel `pixel` m wide a metre off, `bias`
-/// levels added to what it asks) whose surface is beside a pixel that sees past it (to nothing,
-/// or to something farther): the field's outline is half a pixel wider than its surface, and
-/// where the samples' outline is narrower (a rounded edge, a brick not there) no surface of the
-/// pixel beside is seen, so nothing would ask for the brick its ray grazes. That ray is asked
-/// for from this surface's depth on, a brick at a time for `GRAZED` bricks (at a grazing angle
-/// a pixel spans many voxels of a face, and the edge is as far behind the surface seen), through
-/// the first instance that holds the ray, as a seen surface is (`seen_at`: what is there is
-/// marked used, and the bricks finer than it to the one asked, asked for).
-@compute(8, 8)
-pub(package) fn store_outline(
-    v: View,
-    pixel: f32,
-    bias: f32,
-    origin: vec3,
-    fine: f32,
-    mask: u32,
-    frame: u32,
-    grid: NearGrid,
-    wl: WorldLayout,
-    il: IndexLayout,
-    ql: QueueLayout,
-    world: [u32],
-    place: Texture<Rgba32Float>,
-    idx: mut Atomics<u32>,
-    queues: mut Atomics<u32>,
-    id: GlobalId,
-) {
     let px = id.x
     let py = id.y
     if f32(px) >= v.size.x || f32(py) >= v.size.y {
@@ -466,7 +428,6 @@ pub(package) fn store_outline(
             let o = place.load(nx, ny)
             if o.w <= 0.0 || o.w > s.w * 1.05 {
                 let dn = v.ray(vec2(f32(nx) + 0.5, f32(ny) + 0.5))
-                // (The instance that holds the ray where it starts holds it for these bricks.)
                 let i = first_holder(grid, world, wl, v.at + dn * s.w)
                 if i != NO_CELL {
                     let pl = placing_of(world, wl, i)
@@ -488,172 +449,8 @@ pub(package) fn store_outline(
     }
 }
 
-/// Each brick asked for counted under its rank (`id.x` its place among those asked for; `ranks`,
-/// `RANKS` of them), for `store_cut`.
-@compute(64)
-pub(package) fn store_ranked(ql: QueueLayout, queues: mut Atomics<u32>, id: GlobalId) {
-    if id.x >= ASKS {
-        return
-    }
-    let i = ql.asks + id.x * ASK_WORDS
-    let w = queues.load(i)
-    let z = queues.load(i + 1)
-    if w == 0 || queues.load(i + 2) != checked(w, z) {
-        return
-    }
-    let tag = queues.load(i + 3)
-    let r = if tag > 0 { min(tag - 1, RANKS - 1) } else { 0 }
-    let _ = queues.add(i: ql.ranks + r, value: 1)
-}
-
-/// The rank a frame's jobs are cut at (into `ranks`' last word): the highest whose bricks asked
-/// for, with all those ranked above it, are more than the jobs left of `most` (those queued
-/// already, `state`'s second word: a kind's coarsest bricks); 0 where all are taken.
-@compute(64)
-pub(package) fn store_cut(most: u32, ql: QueueLayout, queues: mut Atomics<u32>, id: GlobalId) {
-    if id.x != 0 {
-        return
-    }
-    let room = most - min(queues.load(ql.state + 1), most)
-    var above: u32 = 0
-    var cut: u32 = 0
-    var found = false
-    for s in 0..RANKS {
-        let r = RANKS - 1 - s
-        if !found {
-            above += queues.load(ql.ranks + r)
-            if above > room {
-                cut = r
-                found = true
-            }
-        }
-    }
-    queues.store(ql.ranks + RANKS, cut)
-}
-
-/// Each brick asked for takes a job (`id.x` its place among those asked for), `most` a frame:
-/// its key into the job's first two words (its slot is `store_take`'s to say). The highest
-/// ranks first (`rank_of`), so what is most late is baked first: in turns, `turn` 0 takes
-/// those ranked above the frame's cut (`store_cut`: all of them are taken), 1 those at it, as
-/// many as are left, and leaves those below.
-@compute(64)
-pub(package) fn store_queue(most: u32, turn: u32, ql: QueueLayout, queues: mut Atomics<u32>, id: GlobalId) {
-    if id.x >= ASKS {
-        return
-    }
-    let i = ql.asks + id.x * ASK_WORDS
-    let w = queues.load(i)
-    let z = queues.load(i + 1)
-    let chk = queues.load(i + 2)
-    let tag = queues.load(i + 3)
-    // Clear the ask bucket on the second pass so the CPU never has to upload a zero buffer.
-    if turn == 1 {
-        queues.store(i, 0)
-        queues.store(i + 3, 0)
-    }
-    if w == 0 || chk != checked(w, z) {
-        return
-    }
-    let r = if tag > 0 { min(tag - 1, RANKS - 1) } else { 0 }
-    let cut = queues.load(ql.ranks + RANKS)
-    if (turn == 0) != (r > cut) {
-        return
-    }
-    queues.add(i: ql.counts + C_ASKED, value: 1)
-    if r < cut {
-        let _ = queues.add(i: ql.counts + C_OVER, value: 1)
-        return
-    }
-    let j = queues.add(i: ql.state + 1, value: 1)
-    if j >= most {
-        let _ = queues.add(i: ql.counts + C_OVER, value: 1)
-        return
-    }
-    queues.store(ql.jobs + j * JOB_WORDS + 1, z)
-    queues.store(ql.jobs + j * JOB_WORDS, w)
-}
-
-/// Each job of the frame (`id.x`) listed under the kind whose part of the store's space holds
-/// its brick's middle (`boxes`, `kinds` of them): its place in the kind's list is the kind's
-/// count, and the count one more. A job no kind's part holds is no job (its first word 0).
-@compute(64)
-pub(package) fn store_sorted(most: u32, kinds: u32, wl: WorldLayout, ql: QueueLayout, world: [u32], origin: vec3, fine: f32, queues: mut Atomics<u32>, id: GlobalId) {
-    if id.x >= most {
-        return
-    }
-    queues.store(ql.oct_mask + id.x, 0)
-    queues.store(ql.thin_mask + id.x, 0)
-    let o = ql.jobs + id.x * JOB_WORDS
-    let w = queues.load(o)
-    if w == 0 {
-        return
-    }
-    let key = w - 1
-    let lv = (key >> 26) & 7
-    let tier: u32 = if lv <= 4 { 0 } else { 1 }
-    let side = fine * f32(BRICK << lv)
-    // (A pinned job's depth carries `PIN_BIT` till it is taken: its place is the depth's own bits.)
-    let c = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues.load(o + 1) & 0x7FFFFFFF)) + vec3(0.5)) * side
-    var found = false
-    for k in 0..KINDS {
-        if !found && k < kinds {
-            let b = wl.boxes + k * KIND_WORDS
-            let lo = vec3(bitcast_f32(world[b]), bitcast_f32(world[b + 1]), bitcast_f32(world[b + 2]))
-            let hi = vec3(bitcast_f32(world[b + 4]), bitcast_f32(world[b + 5]), bitcast_f32(world[b + 6]))
-            if c.x >= lo.x && c.y >= lo.y && c.z >= lo.z && c.x <= hi.x && c.y <= hi.y && c.z <= hi.z {
-                found = true
-                queues.store(ql.job_live + id.x * 4, k)
-                let nt = queues.add(i: ql.job_count + tier, value: 1)
-                queues.store(ql.lists + tier * JOBS + nt, id.x)
-                if (world[wl.kind_flags + k] & KIND_UNIFORM) == 0 {
-                    let ns = queues.add(i: ql.job_count + 2, value: 1)
-                    queues.store(ql.lists + 2 * JOBS + ns, id.x)
-                }
-            }
-        }
-    }
-    if !found {
-        queues.store(o, 0)
-    }
-}
-
-/// Each run of a frame's bake (`id.x`, `count` of them: `descs`, `RUN_WORDS` a run) as the
-/// groups it dispatches: its kind's jobs listed from its first, as many as it takes at the most,
-/// each `descs`' invocations.
-@compute(64)
-pub(package) fn store_runs(count: u32, ql: QueueLayout, queues: [u32], args: mut Slots<DispatchArgs>, id: GlobalId) {
-    if id.x >= count {
-        return
-    }
-    let o = ql.run_descs + id.x * RUN_WORDS
-    let have = queues[ql.job_count + queues[o]]
-    let first = queues[o + 1]
-    let n = if have > first { min(have - first, queues[o + 2]) } else { 0 }
-    args[id] = DispatchArgs { x: (n * queues[o + 3] + 63) / 64, y: 1, z: 1 }
-}
-
-/// Initializes decoupled substance slot tables and ownership arrays to sentinel values.
-@compute(64)
-pub(package) fn stuff_slots_init(
-    slots: u32,
-    qa_slots: u32,
-    qbc_slots: u32,
-    il: IndexLayout,
-    idx: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    if id.x < slots {
-        idx.store(il.qa_of + id.x, NO_SLOT)
-        idx.store(il.qbc_of + id.x, NO_QBC_PAIR)
-    }
-    if id.x < qa_slots {
-        idx.store(il.qa_owner + id.x, NO_SLOT)
-    }
-    if id.x < qbc_slots {
-        idx.store(il.qb_owner + id.x, NO_SLOT)
-        idx.store(il.qc_owner + id.x, NO_SLOT)
-    }
-}
+/// The bricks along a ray beside an outline that are asked for (`store_ask_cs` op 1).
+const GRAZED: u32 = 8
 
 /// Releases any decoupled `qa`/`qb`/`qc` slots owned by distance brick `slot`.
 fn release_stuff_slots(slot: u32, il: IndexLayout, idx: mut Atomics<u32>) {
@@ -763,32 +560,450 @@ fn claim_qbc_slot(
     got
 }
 
-/// Each job takes the next slot round the atlas whose brick was not used for `KEEP` frames, of
-/// `TAKE_TRIES` tried (a `PINNED` slot, a kind's first brick, never is, and is passed untried, up to
-/// `PINNED_PASSED`); one that finds none is no
-/// job (its first word 0). A job whose depth has `PIN_BIT` (a coarsest brick asked when its kind
-/// was found) pins its slot, and the bit is taken off its depth. `state` holds the place round
-/// the atlas and the jobs queued this frame (plus decoupled substance cursors in words 3..5);
-/// `keys` each slot's key.
+/// Unified store queue & index administration kernel (`op`: 0 = ranked, 1 = cut, 2 = queue(0),
+/// 3 = queue(1), 4 = sorted, 5 = runs, 6 = take, 7 = drop, 8 = put, 9 = forgot, 10 = stuff_init).
 @compute(64)
-pub(package) fn store_take(
+pub(package) fn store_admin_cs(
+    op: u32,
     frame: u32,
     slots: u32,
     qa_slots: u32,
     qbc_slots: u32,
     most: u32,
     kinds: u32,
+    mask: u32,
     origin: vec3,
     fine: f32,
+    lo: vec3,
+    hi: vec3,
     il: IndexLayout,
     ql: QueueLayout,
     wl: WorldLayout,
     world: [u32],
     idx: mut Atomics<u32>,
     queues: mut Atomics<u32>,
+    args: mut Slots<DispatchArgs>,
     id: GlobalId,
 ) {
-    let j = id.x
+    if op == 0 {
+        if id.x >= ASKS {
+            return
+        }
+        let i = ql.asks + id.x * ASK_WORDS
+        let w = queues.load(i)
+        let z = queues.load(i + 1)
+        if w == 0 || queues.load(i + 2) != checked(w, z) {
+            return
+        }
+        let tag = queues.load(i + 3)
+        let r = if tag > 0 { min(tag - 1, RANKS - 1) } else { 0 }
+        let _ = queues.add(i: ql.ranks + r, value: 1)
+        return
+    }
+    if op == 1 {
+        if id.x != 0 {
+            return
+        }
+        let room = most - min(queues.load(ql.state + 1), most)
+        var above: u32 = 0
+        var cut: u32 = 0
+        var found = false
+        for s in 0..RANKS {
+            let r = RANKS - 1 - s
+            if !found {
+                above += queues.load(ql.ranks + r)
+                if above > room {
+                    cut = r
+                    found = true
+                }
+            }
+        }
+        queues.store(ql.ranks + RANKS, cut)
+        return
+    }
+    if op == 2 || op == 3 {
+        if id.x >= ASKS {
+            return
+        }
+        let turn: u32 = if op == 3 { 1 } else { 0 }
+        let i = ql.asks + id.x * ASK_WORDS
+        let w = queues.load(i)
+        let z = queues.load(i + 1)
+        let chk = queues.load(i + 2)
+        let tag = queues.load(i + 3)
+        if turn == 1 {
+            queues.store(i, 0)
+            queues.store(i + 3, 0)
+        }
+        if w == 0 || chk != checked(w, z) {
+            return
+        }
+        let r = if tag > 0 { min(tag - 1, RANKS - 1) } else { 0 }
+        let cut = queues.load(ql.ranks + RANKS)
+        if (turn == 0) != (r > cut) {
+            return
+        }
+        queues.add(i: ql.counts + C_ASKED, value: 1)
+        if r < cut {
+            let _ = queues.add(i: ql.counts + C_OVER, value: 1)
+            return
+        }
+        let j = queues.add(i: ql.state + 1, value: 1)
+        if j >= most {
+            let _ = queues.add(i: ql.counts + C_OVER, value: 1)
+            return
+        }
+        queues.store(ql.jobs + j * JOB_WORDS + 1, z)
+        queues.store(ql.jobs + j * JOB_WORDS, w)
+        return
+    }
+    if op == 4 {
+        if id.x >= most {
+            return
+        }
+        queues.store(ql.oct_mask + id.x, 0)
+        queues.store(ql.thin_mask + id.x, 0)
+        let o = ql.jobs + id.x * JOB_WORDS
+        let w = queues.load(o)
+        if w == 0 {
+            return
+        }
+        let key = w - 1
+        let lv = (key >> 26) & 7
+        let tier: u32 = if lv <= 4 { 0 } else { 1 }
+        let side = fine * f32(BRICK << lv)
+        let c = origin + (vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues.load(o + 1) & 0x7FFFFFFF)) + vec3(0.5)) * side
+        var found = false
+        for k in 0..KINDS {
+            if !found && k < kinds {
+                let b = wl.boxes + k * KIND_WORDS
+                let blo = vec3(bitcast_f32(world[b]), bitcast_f32(world[b + 1]), bitcast_f32(world[b + 2]))
+                let bhi = vec3(bitcast_f32(world[b + 4]), bitcast_f32(world[b + 5]), bitcast_f32(world[b + 6]))
+                if c.x >= blo.x && c.y >= blo.y && c.z >= blo.z && c.x <= bhi.x && c.y <= bhi.y && c.z <= bhi.z {
+                    found = true
+                    queues.store(ql.job_live + id.x * 4, k)
+                    let nt = queues.add(i: ql.job_count + tier, value: 1)
+                    queues.store(ql.lists + tier * JOBS + nt, id.x)
+                    if (world[wl.kind_flags + k] & KIND_UNIFORM) == 0 {
+                        let ns = queues.add(i: ql.job_count + 2, value: 1)
+                        queues.store(ql.lists + 2 * JOBS + ns, id.x)
+                    }
+                }
+            }
+        }
+        if !found {
+            queues.store(o, 0)
+        }
+        return
+    }
+    if op == 5 {
+        if id.x >= most {
+            return
+        }
+        let o = ql.run_descs + id.x * RUN_WORDS
+        let have = queues.load(ql.job_count + queues.load(o))
+        let first = queues.load(o + 1)
+        let n = if have > first { min(have - first, queues.load(o + 2)) } else { 0 }
+        args[id] = DispatchArgs { x: (n * queues.load(o + 3) + 63) / 64, y: 1, z: 1 }
+        return
+    }
+    if op == 6 {
+        let j = id.x
+        if j >= most {
+            return
+        }
+        let o = ql.jobs + j * JOB_WORDS
+        let w = queues.load(o)
+        if w == 0 {
+            return
+        }
+        let zp = queues.load(o + 1)
+        let z = zp & 0x7FFFFFFF
+        let want_used = if zp & PIN_BIT != 0 { PINNED } else { frame }
+        var slot = NO_SLOT
+        var tries: u32 = 0
+        for _t in 0..(TAKE_TRIES + PINNED_PASSED) {
+            if slot == NO_SLOT && tries < TAKE_TRIES {
+                let s = queues.add(i: ql.state, value: 1) % slots
+                let u = idx.load(il.used + s)
+                if u != PINNED {
+                    tries += 1
+                    if u + KEEP < frame {
+                        let (_, claimed) = idx.compare_exchange_weak(il.used + s, u, want_used)
+                        if claimed {
+                            slot = s
+                        }
+                    }
+                }
+            }
+        }
+        if slot == NO_SLOT {
+            queues.store(o, 0)
+            let _ = queues.add(i: ql.counts + C_REFUSED, value: 1)
+            return
+        }
+        release_stuff_slots(slot, il, mut idx)
+        idx.store(il.parts + slot, 0)
+        queues.store(o + 1, z)
+        queues.store(o + 2, slot)
+        queues.store(o + 3, idx.load(il.keys + slot * 2))
+        queues.store(o + 4, idx.load(il.keys + slot * 2 + 1))
+        idx.store(il.keys + slot * 2, w)
+        idx.store(il.keys + slot * 2 + 1, z)
+        let kind = kind_holding(kinds, world, wl, origin, fine, w - 1, z)
+        idx.store(il.kind_of + slot, kind)
+        let key = w - 1
+        let is_bare = (key & BARE_BIT) != 0
+        let k_level = (key >> 26) & 7
+        let kf = if kind < KINDS { world[wl.kind_flags + kind] } else { 0 }
+        let need_qa = !is_bare && kind < KINDS && (kf & KIND_UNIFORM) == 0 && ((kf & KIND_PATTERNED) == 0 || k_level >= STUFF_FINE_SKIP)
+        let qa_s = if need_qa {
+            claim_qa_slot(slot, qa_slots, frame, il, ql, mut idx, mut queues)
+        } else {
+            NO_SLOT
+        }
+        let qb_s = if is_real(qa_s) && (kf & KIND_NEEDS_QB) != 0 {
+            claim_qbc_slot(slot, qbc_slots, 4, false, frame, il, ql, mut idx, mut queues)
+        } else {
+            NO_QBC
+        }
+        let qc_s = if is_real(qa_s) && (kf & KIND_NEEDS_QC) != 0 {
+            claim_qbc_slot(slot, qbc_slots, 5, true, frame, il, ql, mut idx, mut queues)
+        } else {
+            NO_QBC
+        }
+        let qbc_pair = (qc_s << 16) | (qb_s & 0xFFFF)
+        idx.store(il.qa_of + slot, qa_s)
+        idx.store(il.qbc_of + slot, qbc_pair)
+        let _ = queues.add(i: ql.counts + C_TAKEN, value: 1)
+        return
+    }
+    if op == 7 {
+        if id.x >= JOBS {
+            return
+        }
+        let o = ql.jobs + id.x * JOB_WORDS
+        let old = queues.load(o + 3)
+        if queues.load(o) == 0 || old == 0 {
+            return
+        }
+        let z = queues.load(o + 4)
+        let slot = queues.load(o + 2)
+        let b = bucket_of(old - 1, z, mask) * WAYS
+        for j in 0..WAYS {
+            let e = il.kept + (b + j) * 2
+            if idx.load(e) == old && idx.load(e + 1) == ((z << 19) | (slot & 524287)) {
+                idx.store(e, GONE)
+            }
+        }
+        return
+    }
+    if op == 8 {
+        if id.x >= JOBS {
+            return
+        }
+        let o = ql.jobs + id.x * JOB_WORDS
+        let w = queues.load(o)
+        if w == 0 {
+            return
+        }
+        let z = queues.load(o + 1)
+        let slot = queues.load(o + 2)
+        let v = (z << 19) | (slot & 524287)
+        let b = bucket_of(w - 1, z, mask) * WAYS
+        var put = false
+        if (w - 1) & BARE_BIT == 0 {
+            let wb = ((w - 1) | BARE_BIT) + 1
+            for j in 0..WAYS {
+                if !put {
+                    let e = il.kept + (b + j) * 2
+                    let now = idx.load(e)
+                    if now == wb {
+                        let old_v = idx.load(e + 1)
+                        if (old_v >> 19) == z {
+                            let (_, did) = idx.compare_exchange_weak(e, wb, w)
+                            if did {
+                                idx.store(e + 1, v)
+                                let old_slot = old_v & 524287
+                                if old_slot != slot {
+                                    release_stuff_slots(old_slot, il, mut idx)
+                                    idx.store(il.keys + old_slot * 2, 0)
+                                    idx.store(il.keys + old_slot * 2 + 1, 0)
+                                    idx.store(il.used + old_slot, 0)
+                                }
+                                put = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for j in 0..WAYS {
+            let e = il.kept + (b + j) * 2
+            var taken = false
+            for _t in 0..4 {
+                if !put && !taken {
+                    let now = idx.load(e)
+                    if now != 0 && now != GONE {
+                        taken = true
+                    } else {
+                        let (_, did) = idx.compare_exchange_weak(e, now, w)
+                        if did {
+                            idx.store(e + 1, v)
+                            put = true
+                        }
+                    }
+                }
+            }
+        }
+        if !put {
+            release_stuff_slots(slot, il, mut idx)
+            idx.store(il.keys + slot * 2, 0)
+            idx.store(il.keys + slot * 2 + 1, 0)
+            idx.store(il.used + slot, 0)
+            queues.store(o, 0)
+            let _ = queues.add(i: ql.counts + C_FULL, value: 1)
+        }
+        return
+    }
+    if op == 9 {
+        let s = id.x
+        if s >= slots {
+            return
+        }
+        let w = idx.load(il.keys + s * 2)
+        if w == 0 {
+            return
+        }
+        let key = w - 1
+        let z = idx.load(il.keys + s * 2 + 1)
+        let side = fine * f32(BRICK << ((key >> 26) & 7))
+        let blo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) * side
+        let bhi = blo + vec3(side)
+        if !boxes_meet(blo, bhi, lo, hi) {
+            return
+        }
+        let b = bucket_of(key, z, mask) * WAYS
+        for j in 0..WAYS {
+            let e = il.kept + (b + j) * 2
+            if idx.load(e) == w && idx.load(e + 1) == ((z << 19) | (s & 524287)) {
+                idx.store(e, GONE)
+            }
+        }
+        release_stuff_slots(s, il, mut idx)
+        idx.store(il.keys + s * 2, 0)
+        idx.store(il.keys + s * 2 + 1, 0)
+        idx.store(il.used + s, 0)
+        return
+    }
+    if id.x < slots {
+        idx.store(il.qa_of + id.x, NO_SLOT)
+        idx.store(il.qbc_of + id.x, NO_QBC_PAIR)
+    }
+    if id.x < qa_slots {
+        idx.store(il.qa_owner + id.x, NO_SLOT)
+    }
+    if id.x < qbc_slots {
+        idx.store(il.qb_owner + id.x, NO_SLOT)
+        idx.store(il.qc_owner + id.x, NO_SLOT)
+    }
+}
+
+/// Unified brick-metadata kernel (`op == 0`: `store_prep` octant culling,
+/// `op == 1`: `store_thin` coarse thin-feature interval check,
+/// `op == 2`: `store_parts` trilinear surface & curvature classification).
+@compute(64)
+pub(package) fn store_brick_meta_cs(
+    op: u32,
+    tapes: [vec4u],
+    origin: vec3,
+    fine: f32,
+    bucket: u32,
+    first: u32,
+    most: u32,
+    ax: u32,
+    ay: u32,
+    atlas: Texture3d<R16Float>,
+    wl: WorldLayout,
+    il: IndexLayout,
+    ql: QueueLayout,
+    world: [u32],
+    idx: mut Atomics<u32>,
+    queues: mut Atomics<u32>,
+    id: GlobalId,
+) {
+    if op == 0 {
+        let r = first + id.x / 8
+        if r >= queues.load(ql.job_count + bucket) {
+            return
+        }
+        let j = queues.load(ql.lists + bucket * JOBS + r)
+        let o = ql.jobs + j * JOB_WORDS
+        let w = queues.load(o)
+        if w == 0 {
+            return
+        }
+        let kind = queues.load(ql.job_live + j * 4)
+        let oct = id.x % 8
+        let key = w - 1
+        let k = (key >> 26) & 7
+        let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues.load(o + 1)))
+        let voxel = fine * f32(1 << k)
+        let side = voxel * f32(BRICK)
+        let brick_lo = origin + c * side
+        let c_oct = brick_lo + (vec3(f32(oct & 1), f32((oct >> 1) & 1), f32((oct >> 2) & 1)) * 4.0 + vec3(2.0)) * voxel
+        let hdr = tapes[kind * KIND_TAPE_VECS + (if bucket >= 1 { 1 } else { 0 })]
+        let f_oct = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, c_oct)
+        queues.store(ql.oct_f + j * 8 + oct, bitcast_u32(f_oct))
+        let shell = JOIN_REACH * bitcast_f32(world[wl.boxes + kind * KIND_WORDS + 3])
+        let limit = 5.25 * voxel + shell + 0.002
+        if shell > 0.0 || abs(f_oct) <= limit {
+            let _ = queues.or(ql.oct_mask + j, 1 << oct)
+        }
+        return
+    }
+    if op == 1 {
+        let r = first + id.x / 8
+        if r >= queues.load(ql.job_count + 1) {
+            return
+        }
+        let j = queues.load(ql.lists + 1 * JOBS + r)
+        let o = ql.jobs + j * JOB_WORDS
+        let w = queues.load(o)
+        if w == 0 {
+            return
+        }
+        let kind = queues.load(ql.job_live + j * 4)
+        let base = kind * KIND_TAPE_VECS
+        if (tapes[base + 3].w & 1) == 0 {
+            return
+        }
+        let part = id.x % 8
+        if ((queues.load(ql.thin_mask + j) >> part) & 1) == 0 {
+            return
+        }
+        let slot = queues.load(o + 2)
+        let key = w - 1
+        let k = (key >> 26) & 7
+        let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues.load(o + 1)))
+        let side = fine * f32(BRICK << k)
+        let brick_lo = origin + c * side
+        let half_s = 0.5 * side
+        let oct_lo = brick_lo + vec3(f32(part & 1), f32((part >> 1) & 1), f32((part >> 2) & 1)) * half_s
+        let hdr = tapes[base]
+        let iv = eval_dist_interval_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, oct_lo, oct_lo + vec3(half_s))
+        if iv.lo <= 0.0 && iv.hi >= 0.0 {
+            let bits = (1 << part) | (7 << (8 + part * 3))
+            let _ = idx.or(il.parts + slot, bits)
+            let half = BRICK / 2
+            let off = vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
+            let tb = off + vec3u(half)
+            idx.store(il.tight + slot * 8 + part, off.x | (off.y << 4) | (off.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20))
+        }
+        return
+    }
+    let j = first + id.x / 8
+    let part = id.x % 8
     if j >= most {
         return
     }
@@ -797,258 +1012,118 @@ pub(package) fn store_take(
     if w == 0 {
         return
     }
-    let zp = queues.load(o + 1)
-    let z = zp & 0x7FFFFFFF
-    let want_used = if zp & PIN_BIT != 0 { PINNED } else { frame }
-    var slot = NO_SLOT
-    // (A pinned slot is not a try: a kind's first bricks lie in a run as long as its load, which
-    // a job passes, up to `PINNED_PASSED` of them.)
-    var tries: u32 = 0
-    for _t in 0..(TAKE_TRIES + PINNED_PASSED) {
-        if slot == NO_SLOT && tries < TAKE_TRIES {
-            let s = queues.add(i: ql.state, value: 1) % slots
-            let u = idx.load(il.used + s)
-            if u != PINNED {
-                tries += 1
-                if u + KEEP < frame {
-                    let (_, claimed) = idx.compare_exchange_weak(il.used + s, u, want_used)
-                    if claimed {
-                        slot = s
+    if ((queues.load(ql.oct_mask + j) >> part) & 1) == 0 {
+        return
+    }
+    let key = w - 1
+    let z = queues.load(o + 1)
+    let slot = queues.load(o + 2)
+    let k = (key >> 26) & 7
+    let voxel = fine * f32(1 << k)
+    let side = voxel * f32(BRICK)
+    let brick_lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) * side
+    let kind = idx.load(il.kind_of + slot)
+    let shell = if kind < KINDS { JOIN_RISE * bitcast_f32(world[wl.boxes + kind * KIND_WORDS + 3]) } else { 0.0 }
+    let s = vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay)) * TEX
+    let half = BRICK / 2
+    let off = vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
+    let lo = s + off
+    var a = vec3u(half)
+    var b = vec3u(0)
+    var oct_min: f32 = 1.0e30
+    var oct_lo_d: f32 = 1.0e30
+    var oct_hi_d: f32 = -1.0e30
+    var any = false
+    let can_stop = k <= 4 && shell <= 0.0 && kind < KINDS && (world[wl.kind_flags + kind] & (KIND_UNIFORM | KIND_PATTERNED)) != 0
+    var bad_grad = !can_stop
+    var e_max: f32 = 0.0
+    let inv_v = 0.25 / max(voxel, 1.0e-9)
+    let limit = voxel + shell
+    for t in 0..(half * half * half) {
+        let c = vec3u(t % half, (t / half) % half, t / (half * half))
+        let base = lo + c
+        let r0 = atlas.load(base.x, base.y, base.z)
+        let r1 = atlas.load(base.x + 1, base.y, base.z)
+        let r2 = atlas.load(base.x, base.y + 1, base.z)
+        let r3 = atlas.load(base.x + 1, base.y + 1, base.z)
+        let r4 = atlas.load(base.x, base.y, base.z + 1)
+        let r5 = atlas.load(base.x + 1, base.y, base.z + 1)
+        let r6 = atlas.load(base.x, base.y + 1, base.z + 1)
+        let r7 = atlas.load(base.x + 1, base.y + 1, base.z + 1)
+        let cmin = min(min(min(r0, r1), min(r2, r3)), min(min(r4, r5), min(r6, r7)))
+        let cmax = max(max(max(r0, r1), max(r2, r3)), max(max(r4, r5), max(r6, r7)))
+        let near_hit = cmin <= limit && cmax >= -1.0e-5
+        let thin_cand = k >= 5 && !near_hit && cmax >= 0.0 && cmin <= limit + 0.25 * voxel
+        if near_hit || thin_cand {
+            var keep = true
+            if kind < KINDS {
+                let pc = brick_lo + (vec3(off + c) + vec3(0.5)) * voxel
+                let tw = survey_cell(world, wl, kind, pc)
+                if tw == OUTSIDE {
+                    keep = false
+                } else {
+                    let what = cell_what(tw)
+                    if is_analytic(what) || what == SOLID {
+                        keep = false
+                    } else if what == EMPTY {
+                        let d_emp = bitcast_f32(world[wl.nodes + cell_node(tw) * NODE_TEXELS * 4 + 3])
+                        if d_emp > voxel {
+                            keep = false
+                        }
                     }
                 }
             }
-        }
-    }
-    if slot == NO_SLOT {
-        queues.store(o, 0)
-        let _ = queues.add(i: ql.counts + C_REFUSED, value: 1)
-        return
-    }
-    release_stuff_slots(slot, il, mut idx)
-    idx.store(il.parts + slot, 0)
-    queues.store(o + 1, z)
-    queues.store(o + 2, slot)
-    queues.store(o + 3, idx.load(il.keys + slot * 2))
-    queues.store(o + 4, idx.load(il.keys + slot * 2 + 1))
-    idx.store(il.keys + slot * 2, w)
-    idx.store(il.keys + slot * 2 + 1, z)
-    // (Its kind: the one whose part of the store's space holds it, `kinds_slotted`'s to read.)
-    let kind = kind_holding(kinds, world, wl, origin, fine, w - 1, z)
-    idx.store(il.kind_of + slot, kind)
-    // Allocate decoupled substance slots only when the brick actually needs them.
-    let key = w - 1
-    let is_bare = (key & BARE_BIT) != 0
-    let k_level = (key >> 26) & 7
-    let kf = if kind < KINDS { world[wl.kind_flags + kind] } else { 0 }
-    let need_qa = !is_bare && kind < KINDS && (kf & KIND_UNIFORM) == 0 && ((kf & KIND_PATTERNED) == 0 || k_level >= STUFF_FINE_SKIP)
-    let qa_s = if need_qa {
-        claim_qa_slot(slot, qa_slots, frame, il, ql, mut idx, mut queues)
-    } else {
-        NO_SLOT
-    }
-    let qb_s = if is_real(qa_s) && (kf & KIND_NEEDS_QB) != 0 {
-        claim_qbc_slot(slot, qbc_slots, 4, false, frame, il, ql, mut idx, mut queues)
-    } else {
-        NO_QBC
-    }
-    let qc_s = if is_real(qa_s) && (kf & KIND_NEEDS_QC) != 0 {
-        claim_qbc_slot(slot, qbc_slots, 5, true, frame, il, ql, mut idx, mut queues)
-    } else {
-        NO_QBC
-    }
-    let qbc_pair = (qc_s << 16) | (qb_s & 0xFFFF)
-    idx.store(il.qa_of + slot, qa_s)
-    idx.store(il.qbc_of + slot, qbc_pair)
-    let _ = queues.add(i: ql.counts + C_TAKEN, value: 1)
-}
-
-/// Each job's slot's old brick leaves the index.
-@compute(64)
-pub(package) fn store_drop(mask: u32, il: IndexLayout, ql: QueueLayout, queues: [u32], idx: mut Atomics<u32>, id: GlobalId) {
-    if id.x >= JOBS {
-        return
-    }
-    let o = ql.jobs + id.x * JOB_WORDS
-    let old = queues[o + 3]
-    if queues[o] == 0 || old == 0 {
-        return
-    }
-    let z = queues[o + 4]
-    let slot = queues[o + 2]
-    let b = bucket_of(old - 1, z, mask) * WAYS
-    for j in 0..WAYS {
-        let e = il.kept + (b + j) * 2
-        if idx.load(e) == old && idx.load(e + 1) == ((z << 19) | (slot & 524287)) {
-            idx.store(e, GONE)
-        }
-    }
-}
-
-@compute(64)
-pub(package) fn store_forgot(
-    lo: vec3,
-    hi: vec3,
-    origin: vec3,
-    fine: f32,
-    slots: u32,
-    mask: u32,
-    il: IndexLayout,
-    idx: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    let s = id.x
-    if s >= slots {
-        return
-    }
-    let w = idx.load(il.keys + s * 2)
-    if w == 0 {
-        return
-    }
-    let key = w - 1
-    let z = idx.load(il.keys + s * 2 + 1)
-    let side = fine * f32(BRICK << ((key >> 26) & 7))
-    let blo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) * side
-    let bhi = blo + vec3(side)
-    if !boxes_meet(blo, bhi, lo, hi) {
-        return
-    }
-    let b = bucket_of(key, z, mask) * WAYS
-    for j in 0..WAYS {
-        let e = il.kept + (b + j) * 2
-        if idx.load(e) == w && idx.load(e + 1) == ((z << 19) | (s & 524287)) {
-            idx.store(e, GONE)
-        }
-    }
-    release_stuff_slots(s, il, mut idx)
-    idx.store(il.keys + s * 2, 0)
-    idx.store(il.keys + s * 2 + 1, 0)
-    idx.store(il.used + s, 0)
-}
-
-/// Each job's brick enters the index: a full brick replaces any bare entry for the same brick in
-/// its bucket, else claims the first entry that is free or whose brick has gone, claimed against
-/// the other jobs of the frame. If the bucket is full, the job and its slot are released so
-/// nothing bakes into an unreachable slot.
-@compute(64)
-pub(package) fn store_put(
-    mask: u32,
-    il: IndexLayout,
-    ql: QueueLayout,
-    queues: mut Atomics<u32>,
-    idx: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    if id.x >= JOBS {
-        return
-    }
-    let o = ql.jobs + id.x * JOB_WORDS
-    let w = queues.load(o)
-    if w == 0 {
-        return
-    }
-    let z = queues.load(o + 1)
-    let slot = queues.load(o + 2)
-    let v = (z << 19) | (slot & 524287)
-    let b = bucket_of(w - 1, z, mask) * WAYS
-    var put = false
-    if (w - 1) & BARE_BIT == 0 {
-        let wb = ((w - 1) | BARE_BIT) + 1
-        for j in 0..WAYS {
-            if !put {
-                let e = il.kept + (b + j) * 2
-                let now = idx.load(e)
-                if now == wb {
-                    let old_v = idx.load(e + 1)
-                    if (old_v >> 19) == z {
-                        let (_, did) = idx.compare_exchange_weak(e, wb, w)
-                        if did {
-                            idx.store(e + 1, v)
-                            let old_slot = old_v & 524287
-                            if old_slot != slot {
-                                release_stuff_slots(old_slot, il, mut idx)
-                                idx.store(il.keys + old_slot * 2, 0)
-                                idx.store(il.keys + old_slot * 2 + 1, 0)
-                                idx.store(il.used + old_slot, 0)
-                            }
-                            put = true
+            if keep {
+                oct_lo_d = min(oct_lo_d, cmin)
+                oct_hi_d = max(oct_hi_d, cmax)
+                if near_hit {
+                    any = true
+                    a = min(a, c)
+                    b = max(b, c + vec3u(1))
+                    oct_min = min(oct_min, max(cmin - shell, 0.0))
+                    if !bad_grad {
+                        let gx = ((r1 - r0) + (r3 - r2) + (r5 - r4) + (r7 - r6)) * inv_v
+                        let gy = ((r2 - r0) + (r3 - r1) + (r6 - r4) + (r7 - r5)) * inv_v
+                        let gz = ((r4 - r0) + (r5 - r1) + (r6 - r2) + (r7 - r3)) * inv_v
+                        let gl2 = gx * gx + gy * gy + gz * gz
+                        if gl2 < 0.88 || gl2 > 1.12 {
+                            bad_grad = true
+                        } else {
+                            let lc = clamp(off + c, vec3u(1), vec3u(BRICK - 1))
+                            let sc = s + lc
+                            let rc = atlas.load(sc.x, sc.y, sc.z)
+                            let ex = 0.5 * abs(atlas.load(sc.x - 1, sc.y, sc.z) - 2.0 * rc + atlas.load(sc.x + 1, sc.y, sc.z))
+                            let ey = 0.5 * abs(atlas.load(sc.x, sc.y - 1, sc.z) - 2.0 * rc + atlas.load(sc.x, sc.y + 1, sc.z))
+                            let ez = 0.5 * abs(atlas.load(sc.x, sc.y, sc.z - 1) - 2.0 * rc + atlas.load(sc.x, sc.y, sc.z + 1))
+                            e_max = max(e_max, max(ex, max(ey, ez)))
                         }
                     }
                 }
             }
         }
     }
-    for j in 0..WAYS {
-        let e = il.kept + (b + j) * 2
-        // (Free, or its brick gone: either is taken.)
-        var taken = false
-        for _t in 0..4 {
-            if !put && !taken {
-                let now = idx.load(e)
-                if now != 0 && now != GONE {
-                    taken = true
-                } else {
-                    let (_, did) = idx.compare_exchange_weak(e, now, w)
-                    if did {
-                        idx.store(e + 1, v)
-                        put = true
-                    }
-                }
-            }
+    if any {
+        let tier: u32 = if bad_grad || e_max > 0.00050 {
+            7
+        } else if e_max <= 0.00002 {
+            0
+        } else if e_max <= 0.00006 {
+            1
+        } else if e_max <= 0.00012 {
+            2
+        } else if e_max <= 0.00025 {
+            3
+        } else {
+            4
         }
-    }
-    if !put {
-        release_stuff_slots(slot, il, mut idx)
-        idx.store(il.keys + slot * 2, 0)
-        idx.store(il.keys + slot * 2 + 1, 0)
-        idx.store(il.used + slot, 0)
-        queues.store(o, 0)
-        let _ = queues.add(i: ql.counts + C_FULL, value: 1)
-    }
-}
-
-/// Evaluates the 8 octant centers of each brick in `bucket` (`8` threads/brick) using kind
-/// `kind`'s packed GPU distance tape to classify provably surface-free octants via the exact
-/// 1-Lipschitz bound. Inactive octants store their center distance in `oct_f` so `store_far` fills
-/// them in 3 FLOPs without running the tape.
-@compute(64)
-pub(package) fn store_prep(
-    tapes: [vec4u],
-    origin: vec3,
-    fine: f32,
-    bucket: u32,
-    first: u32,
-    wl: WorldLayout,
-    ql: QueueLayout,
-    world: [u32],
-    queues: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    let r = first + id.x / 8
-    if r >= queues.load(ql.job_count + bucket) {
-        return
-    }
-    let j = queues.load(ql.lists + bucket * JOBS + r)
-    let o = ql.jobs + j * JOB_WORDS
-    let w = queues.load(o)
-    if w == 0 {
-        return
-    }
-    let kind = queues.load(ql.job_live + j * 4)
-    let oct = id.x % 8
-    let key = w - 1
-    let k = (key >> 26) & 7
-    let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues.load(o + 1)))
-    let voxel = fine * f32(1 << k)
-    let side = voxel * f32(BRICK)
-    let brick_lo = origin + c * side
-    let c_oct = brick_lo + (vec3(f32(oct & 1), f32((oct >> 1) & 1), f32((oct >> 2) & 1)) * 4.0 + vec3(2.0)) * voxel
-    let hdr = tapes[kind * KIND_TAPE_VECS + (if bucket >= 1 { 1 } else { 0 })]
-    let f_oct = eval_dist_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, c_oct)
-    queues.store(ql.oct_f + j * 8 + oct, bitcast_u32(f_oct))
-    let shell = JOIN_REACH * bitcast_f32(world[wl.boxes + kind * KIND_WORDS + 3])
-    let limit = 5.25 * voxel + shell + 0.002
-    if shell > 0.0 || abs(f_oct) <= limit {
-        let _ = queues.or(ql.oct_mask + j, 1 << oct)
+        let bits = (1 << part) | (tier << (8 + part * 3))
+        let _ = idx.or(il.parts + slot, bits)
+        let ta = off + a
+        let tb = off + b
+        let q_min = min(u32(floor(clamp(oct_min / max(voxel, 1.0e-9), 0.0, 1.0) * 255.0)), 255)
+        idx.store(il.tight + slot * 8 + part, ta.x | (ta.y << 4) | (ta.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20) | (q_min << 24))
+    } else if k >= 5 && oct_lo_d <= limit + 0.25 * voxel && oct_hi_d >= 0.0 {
+        let _ = queues.or(ql.thin_mask + j, 1 << part)
     }
 }
 
@@ -1204,30 +1279,30 @@ pub(package) fn store_far(
     out.store_at(at.x, at.y, at.z, d)
 }
 
+/// Unified non-storage-R16Float bake & pack kernel (`op == 0`: `store_far_buf`, `op == 1`: `store_far_pack`).
 @compute(64)
-pub(package) fn store_far_buf(
-    tapes: [vec4u], origin: vec3, fine: f32, bucket: u32, first: u32,
-    ql: QueueLayout, queues: [u32],
-    far_f32: mut Atomics<u32>, id: GlobalId,
-) {
-    let (ok, j, _, l, d) = store_far_eval(tapes, origin, fine, first, ql, queues, bucket, id)
-    if !ok {
-        return
-    }
-    far_f32.store(j * (TEX * TEX * TEX) + l.z * (TEX * TEX) + l.y * TEX + l.x, bitcast_u32(d))
-}
-
-/// Packs buffered `f32` brick distances (`far_f32`) into 256-byte-row-aligned `R16Float` slices
-/// (`far_packed`) for `copy_buffer_to_texture3d_slice` on WebGPU 1.0 core devices.
-@compute(64)
-pub(package) fn store_far_pack(
+pub(package) fn store_far_pack_cs(
+    op: u32,
+    tapes: [vec4u],
+    origin: vec3,
+    fine: f32,
+    bucket: u32,
+    first: u32,
     most: u32,
     ql: QueueLayout,
     queues: [u32],
-    far_f32: [u32],
+    far_f32: mut Atomics<u32>,
     far_packed: mut Atomics<u32>,
     id: GlobalId,
 ) {
+    if op == 0 {
+        let (ok, j, _, l, d) = store_far_eval(tapes, origin, fine, first, ql, queues, bucket, id)
+        if !ok {
+            return
+        }
+        far_f32.store(j * (TEX * TEX * TEX) + l.z * (TEX * TEX) + l.y * TEX + l.x, bitcast_u32(d))
+        return
+    }
     let j = id.x / PACK_PER_BRICK
     if j >= most {
         return
@@ -1242,63 +1317,10 @@ pub(package) fn store_far_pack(
     let z = yz / TEX
     let x0 = row_u32 * 2
     let base = j * (TEX * TEX * TEX) + z * (TEX * TEX) + y * TEX + x0
-    let f0 = bitcast_f32(far_f32[base])
-    let f1 = if x0 + 1 < TEX { bitcast_f32(far_f32[base + 1]) } else { 0.0 }
+    let f0 = bitcast_f32(far_f32.load(base))
+    let f1 = if x0 + 1 < TEX { bitcast_f32(far_f32.load(base + 1)) } else { 0.0 }
     let packed = f32_to_f16_bits(f0) | (f32_to_f16_bits(f1) << 16)
     far_packed.store(j * PACK_BRICK_U32 + z * PACK_SLICE_U32 + y * PACK_ROW_U32 + row_u32, packed)
-}
-
-/// Post-`store_parts` coarse thin-feature pass (`k >= 5`, 8 threads/brick): exits immediately
-/// unless `store_parts` marked `thin_mask` (i.e. `!any` yet the octant's sampled min/max lies
-/// within `±1.5 * voxel` of 0, so a sub-voxel thin feature could straddle 0 between corners).
-@compute(64)
-pub(package) fn store_thin(
-    tapes: [vec4u],
-    origin: vec3,
-    fine: f32,
-    first: u32,
-    ql: QueueLayout,
-    il: IndexLayout,
-    queues: [u32],
-    idx: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    let r = first + id.x / 8
-    if r >= queues[ql.job_count + 1] {
-        return
-    }
-    let j = queues[ql.lists + 1 * JOBS + r]
-    let o = ql.jobs + j * JOB_WORDS
-    if queues[o] == 0 {
-        return
-    }
-    let kind = queues[ql.job_live + j * 4]
-    let base = kind * KIND_TAPE_VECS
-    if (tapes[base + 3].w & 1) == 0 {
-        return
-    }
-    let part = id.x % 8
-    if ((queues[ql.thin_mask + j] >> part) & 1) == 0 {
-        return
-    }
-    let slot = queues[o + 2]
-    let key = queues[o] - 1
-    let k = (key >> 26) & 7
-    let c = vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(queues[o + 1]))
-    let side = fine * f32(BRICK << k)
-    let brick_lo = origin + c * side
-    let half_s = 0.5 * side
-    let oct_lo = brick_lo + vec3(f32(part & 1), f32((part >> 1) & 1), f32((part >> 2) & 1)) * half_s
-    let hdr = tapes[base]
-    let iv = eval_dist_interval_tape(tapes, hdr.x, hdr.y, hdr.z, hdr.w, oct_lo, oct_lo + vec3(half_s))
-    if iv.lo <= 0.0 && iv.hi >= 0.0 {
-        let bits = (1 << part) | (7 << (8 + part * 3))
-        let _ = idx.or(il.parts + slot, bits)
-        let half = BRICK / 2
-        let off = vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
-        let tb = off + vec3u(half)
-        idx.store(il.tight + slot * 8 + part, off.x | (off.y << 4) | (off.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20))
-    }
 }
 
 /// The substances of all non-uniform jobs' bricks from `first` on: sample `id.x` of them
@@ -1362,158 +1384,6 @@ pub(package) fn store_stuff(
     }
 }
 
-
-/// Which of a job's brick's eight parts (its halves along each axis: bit `x | y << 1 | z << 2`)
-/// hold surface, from its samples as baked: tests each of the 4³ voxel cells directly by the
-/// trilinear min/max theorem (extrema on [0,1]³ occur at the 8 cell corners), keeping only cells
-/// whose survey leaf is `SAMPLES` (skipping `PLANE` drawn analytically by `plane_fs`, `SOLID`,
-/// and `EMPTY` proven beyond `voxel`) and whose values satisfy `cmin <= voxel + shell && cmax >=
-/// -1e-5`. Packs a conservative lower bound on `max(cmin - shell, 0) / voxel` into bits 24..31
-/// of `tight` so `box_listed` culls air-only coarse octants whose clearance exceeds `max_hit`.
-@compute(64)
-pub(package) fn store_parts(
-    most: u32,
-    ax: u32,
-    ay: u32,
-    atlas: Texture3d<R16Float>,
-    origin: vec3,
-    fine: f32,
-    wl: WorldLayout,
-    il: IndexLayout,
-    ql: QueueLayout,
-    world: [u32],
-    idx: mut Atomics<u32>,
-    queues: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    let j = id.x / 8
-    let part = id.x % 8
-    if j >= most {
-        return
-    }
-    let o = ql.jobs + j * JOB_WORDS
-    let w = queues.load(o)
-    if w == 0 {
-        return
-    }
-    if ((queues.load(ql.oct_mask + j) >> part) & 1) == 0 {
-        return
-    }
-    let key = w - 1
-    let z = queues.load(o + 1)
-    let slot = queues.load(o + 2)
-    let k = (key >> 26) & 7
-    let voxel = fine * f32(1 << k)
-    let side = voxel * f32(BRICK)
-    let brick_lo = origin + vec3(f32((key >> 13) & 8191), f32(key & 8191), f32(z)) * side
-    let kind = idx.load(il.kind_of + slot)
-    let shell = if kind < KINDS { JOIN_RISE * bitcast_f32(world[wl.boxes + kind * KIND_WORDS + 3]) } else { 0.0 }
-    let s = vec3u(slot % ax, (slot / ax) % ay, slot / (ax * ay)) * TEX
-    let half = BRICK / 2
-    let off = vec3u((part & 1) * half, ((part >> 1) & 1) * half, ((part >> 2) & 1) * half)
-    let lo = s + off
-    var a = vec3u(half)
-    var b = vec3u(0)
-    var oct_min: f32 = 1.0e30
-    var oct_lo_d: f32 = 1.0e30
-    var oct_hi_d: f32 = -1.0e30
-    var any = false
-    let can_stop = k <= 4 && shell <= 0.0 && kind < KINDS && (world[wl.kind_flags + kind] & (KIND_UNIFORM | KIND_PATTERNED)) != 0
-    var bad_grad = !can_stop
-    var e_max: f32 = 0.0
-    let inv_v = 0.25 / max(voxel, 1.0e-9)
-    let limit = voxel + shell
-    for t in 0..(half * half * half) {
-        let c = vec3u(t % half, (t / half) % half, t / (half * half))
-        let base = lo + c
-        let r0 = atlas.load(base.x, base.y, base.z)
-        let r1 = atlas.load(base.x + 1, base.y, base.z)
-        let r2 = atlas.load(base.x, base.y + 1, base.z)
-        let r3 = atlas.load(base.x + 1, base.y + 1, base.z)
-        let r4 = atlas.load(base.x, base.y, base.z + 1)
-        let r5 = atlas.load(base.x + 1, base.y, base.z + 1)
-        let r6 = atlas.load(base.x, base.y + 1, base.z + 1)
-        let r7 = atlas.load(base.x + 1, base.y + 1, base.z + 1)
-        let cmin = min(min(min(r0, r1), min(r2, r3)), min(min(r4, r5), min(r6, r7)))
-        let cmax = max(max(max(r0, r1), max(r2, r3)), max(max(r4, r5), max(r6, r7)))
-        let near_hit = cmin <= limit && cmax >= -1.0e-5
-        // Only air-side coarse cells (`cmax >= 0.0`) can harbor a thin feature missed by corners;
-        // never flag solid-interior (`cmax < -1e-5`) octants whose negative corners would cause
-        // `box_fs` to hit the coarse brick's bounding box wall.
-        let thin_cand = k >= 5 && !near_hit && cmax >= 0.0 && cmin <= limit + 0.25 * voxel
-        if near_hit || thin_cand {
-            var keep = true
-            if kind < KINDS {
-                let pc = brick_lo + (vec3(off + c) + vec3(0.5)) * voxel
-                let tw = survey_cell(world, wl, kind, pc)
-                if tw == OUTSIDE {
-                    keep = false
-                } else {
-                    let what = cell_what(tw)
-                    if is_analytic(what) || what == SOLID {
-                        keep = false
-                    } else if what == EMPTY {
-                        let d_emp = bitcast_f32(world[wl.nodes + cell_node(tw) * NODE_TEXELS * 4 + 3])
-                        if d_emp > voxel {
-                            keep = false
-                        }
-                    }
-                }
-            }
-            if keep {
-                oct_lo_d = min(oct_lo_d, cmin)
-                oct_hi_d = max(oct_hi_d, cmax)
-                if near_hit {
-                    any = true
-                    a = min(a, c)
-                    b = max(b, c + vec3u(1))
-                    oct_min = min(oct_min, max(cmin - shell, 0.0))
-                    if !bad_grad {
-                        let gx = ((r1 - r0) + (r3 - r2) + (r5 - r4) + (r7 - r6)) * inv_v
-                        let gy = ((r2 - r0) + (r3 - r1) + (r6 - r4) + (r7 - r5)) * inv_v
-                        let gz = ((r4 - r0) + (r5 - r1) + (r6 - r2) + (r7 - r3)) * inv_v
-                        let gl2 = gx * gx + gy * gy + gz * gz
-                        if gl2 < 0.88 || gl2 > 1.12 {
-                            bad_grad = true
-                        } else {
-                            let lc = clamp(off + c, vec3u(1), vec3u(BRICK - 1))
-                            let sc = s + lc
-                            let rc = atlas.load(sc.x, sc.y, sc.z)
-                            let ex = 0.5 * abs(atlas.load(sc.x - 1, sc.y, sc.z) - 2.0 * rc + atlas.load(sc.x + 1, sc.y, sc.z))
-                            let ey = 0.5 * abs(atlas.load(sc.x, sc.y - 1, sc.z) - 2.0 * rc + atlas.load(sc.x, sc.y + 1, sc.z))
-                            let ez = 0.5 * abs(atlas.load(sc.x, sc.y, sc.z - 1) - 2.0 * rc + atlas.load(sc.x, sc.y, sc.z + 1))
-                            e_max = max(e_max, max(ex, max(ey, ez)))
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if any {
-        let tier: u32 = if bad_grad || e_max > 0.00050 {
-            7
-        } else if e_max <= 0.00002 {
-            0
-        } else if e_max <= 0.00006 {
-            1
-        } else if e_max <= 0.00012 {
-            2
-        } else if e_max <= 0.00025 {
-            3
-        } else {
-            4
-        }
-        let bits = (1 << part) | (tier << (8 + part * 3))
-        let _ = idx.or(il.parts + slot, bits)
-        let ta = off + a
-        let tb = off + b
-        let q_min = min(u32(floor(clamp(oct_min / max(voxel, 1.0e-9), 0.0, 1.0) * 255.0)), 255)
-        idx.store(il.tight + slot * 8 + part, ta.x | (ta.y << 4) | (ta.z << 8) | (tb.x << 12) | (tb.y << 16) | (tb.z << 20) | (q_min << 24))
-    } else if k >= 5 && oct_lo_d <= limit + 0.25 * voxel && oct_hi_d >= 0.0 {
-        // Rare air-side sub-voxel thin-feature candidate near 0: let `store_thin` verify via interval.
-        let _ = queues.or(ql.thin_mask + j, 1 << part)
-    }
-}
 
 /// The kind whose part of the store's space holds the middle of the brick of key `key` and depth
 /// `z` (`KINDS` for none).

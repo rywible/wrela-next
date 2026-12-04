@@ -6,7 +6,7 @@
 // A tree that says empty where there is matter lets a ray pass through it.
 
 use engine::judge::micro::{assert_micro_ok, micro_judge}
-use engine::march::survey::{EMPTY, PLANE, SOLID, Survey, survey_of}
+use engine::march::survey::{EMPTY, PLANE, QUADRIC, SOLID, Survey, quadric_distance_packed, survey_of}
 use engine::matter::matter::{Matter, matter}
 use engine::matter::substance::Substance
 use kit::materials::{LIMESTONE, OAK}
@@ -36,6 +36,10 @@ fn held<M: Field<Substance>>(m: Matter<M>, t: Survey, n: u32, tol: f32, name: Te
                 bad = m.field.distance(p) > 0.0
             } else if nd.what == PLANE {
                 let e = abs(m.field.distance(p) - (dot(nd.plane.xyz, p) + nd.plane.w))
+                worst = max(worst, e)
+                bad = e > tol * 4.0 + 1.0e-5
+            } else if nd.what == QUADRIC {
+                let e = abs(m.field.distance(p) - quadric_distance_packed(nd.plane, nd.aux, nd.finish.transmission, nd.lo, nd.hi, p))
                 worst = max(worst, e)
                 bad = e > tol * 4.0 + 1.0e-5
             }
@@ -78,4 +82,26 @@ fn a_room_s_tree_holds_its_field() {
 fn table_and_grimoire_pass_micro_judge() {
     assert_micro_ok(micro_judge(table(), tol: 5.0e-4, rays: 64), "table")
     assert_micro_ok(micro_judge(grimoire(), tol: 5.0e-4, rays: 64), "grimoire")
+}
+
+@test
+fn table_and_grimoire_finish_tapes_match_reference() {
+    let tm = matter(table())
+    let (tlen, tpeak, tra, tga, tre, tge) = engine::march::store::tape::debug_check_sub_tape(tm, vec3(0.1, 0.74, 0.05), vec3(0.004))
+    print(f"table tape: len={tlen} peak={tpeak} ref_a={tra} got_a={tga} ref_e={tre} got_e={tge}")
+    let gm = matter(grimoire())
+    let (glen, gpeak, gra, gga, gre, gge) = engine::march::store::tape::debug_check_sub_tape(gm, vec3(0.0, 0.02, 0.0), vec3(0.004))
+    print(f"grimoire tape: len={glen} peak={gpeak} ref_a={gra} got_a={gga} ref_e={gre} got_e={gge}")
+    let cm = matter(citadel::marble_column(centre_x: 0.0, centre_z: 0.0))
+    let (clen, cpeak, cra, cga, cre, cge) = engine::march::store::tape::debug_check_sub_tape(cm, vec3(0.35, 1.0, 0.0), vec3(0.004))
+    print(f"marble_column tape: len={clen} peak={cpeak} ref_a={cra} got_a={cga} ref_e={cre} got_e={cge}")
+    var ce = engine::matter::edits::world_edits()
+    ce.append(engine::matter::edits::edit_sphere_sub(vec3(1.25, 1.45, -0.30), radius: 0.42, k: 0.04, interior: Some(Substance { kelvin: 1350.0, emissivity: 0.85, roughness: 0.5, ..engine::matter::substance::lambert(vec3(1.0, 0.55, 0.22)) })))
+    let ecm = matter(engine::matter::edits::edited(citadel::marble_column(centre_x: 1.55, centre_z: -0.65), ce))
+    let (elen, epeak, era, ega, ere, ege) = engine::march::store::tape::debug_check_sub_tape(ecm, vec3(1.2, 1.0, -0.65), vec3(0.004))
+    print(f"edited_col tape: len={elen} peak={epeak} ref_a={era} got_a={ega} ref_e={ere} got_e={ege}")
+    assert(length(tra - tga) < 0.08 && length(tre - tge) < 0.05, f"table mismatch len={tlen} peak={tpeak} ref={tra}/{tre} got={tga}/{tge}")
+    assert(length(gra - gga) < 0.08 && length(gre - gge) < 0.05, f"grimoire mismatch len={glen} peak={gpeak} ref={gra}/{gre} got={gga}/{gge}")
+    assert(length(cra - cga) < 0.08 && length(cre - cge) < 0.05, f"column mismatch len={clen} peak={cpeak} ref={cra}/{cre} got={cga}/{cge}")
+    assert(epeak <= 32 && length(era - ega) < 0.08 && length(ere - ege) < 0.05, f"edited_col mismatch len={elen} peak={epeak} ref={era}/{ere} got={ega}/{ege}")
 }

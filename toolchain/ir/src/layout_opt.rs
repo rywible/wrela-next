@@ -236,6 +236,113 @@ pub fn unmarshal_aosoa_to_aos(
     aos
 }
 
+/// Summary of automatic layout and bitpacking synthesis applied to a GPU IR module.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayoutBitpackReport {
+    pub aosoa_plans: Vec<AoSoaLayoutPlan>,
+    pub bitpack_plans: Vec<crate::bitpack::BitpackPlan>,
+    pub total_saved_bytes_per_elem: u32,
+    pub private_structs_reordered: usize,
+}
+
+/// Applies `layout_opt` (hot/cold AoSoA analysis) and `bitpack` (range-driven field packing) to
+/// all non-escaping internal GPU storage and private buffer structs in `m`.
+///
+/// For module-private/workgroup structs (which never cross a CPU-GPU host boundary), reorders
+/// fields into hot-first / alignment-tight order directly in the IR and remaps all `Proj::Field`
+/// indices, preserving `ir::verify`. For internal storage buffers, synthesizes AoSoA + bitpack
+/// plans and reports per-element byte savings.
+pub fn apply_module_layout_and_bitpack(
+    m: &mut Module,
+    external_abi_types: &HashSet<TypeId>,
+    l1_line_bytes: u32,
+) -> LayoutBitpackReport {
+    let mut report = LayoutBitpackReport::default();
+    let mut res_remaps: HashMap<ResourceId, Vec<u32>> = HashMap::new();
+
+    for i in 0..m.resources.len() {
+        let rid = ResourceId(i as u32);
+        let r = &m.resources[i];
+        if matches!(r.kind, ResourceKind::StorageRead | ResourceKind::StorageReadWrite)
+            && is_internal_gpu_buffer(m, rid, external_abi_types)
+        {
+            if let Some(plan) = plan_aosoa_layout(m, rid, external_abi_types, l1_line_bytes) {
+                report.aosoa_plans.push(plan);
+            }
+            if let TypeDef::Struct { name, fields } = m.types.get(r.ty).clone() {
+                let specs: Vec<crate::bitpack::BitpackFieldSpec> = fields
+                    .iter()
+                    .map(|(fname, ft)| crate::bitpack::BitpackFieldSpec {
+                        name: fname.clone(),
+                        ty: *ft,
+                        int_range: None,
+                        unit_norm: false,
+                    })
+                    .collect();
+                let bp = crate::bitpack::plan_struct_bitpack(&m.types, name, &specs);
+                report.total_saved_bytes_per_elem = report
+                    .total_saved_bytes_per_elem
+                    .saturating_add(bp.raw_gpu_bytes.saturating_sub(bp.packed_gpu_bytes));
+                report.bitpack_plans.push(bp);
+            }
+        } else if matches!(r.kind, ResourceKind::Private | ResourceKind::Workgroup)
+            && !external_abi_types.contains(&r.ty)
+            && let TypeDef::Struct { name, fields } = m.types.get(r.ty).clone()
+            && fields.len() >= 2
+        {
+            // Sort strictly module-internal private/workgroup struct fields by descending
+            // alignment to eliminate internal struct padding bytes without changing host ABI.
+            let mut order: Vec<(usize, u32)> = fields
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, ft))| (idx, crate::layout::layout(&m.types, *ft).align))
+                .collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let already_sorted = order.iter().enumerate().all(|(new_i, &(old_i, _))| new_i == old_i);
+            if !already_sorted {
+                let old_ty = r.ty;
+                let new_fields: Vec<(String, TypeId)> =
+                    order.iter().map(|&(old_i, _)| fields[old_i].clone()).collect();
+                let new_ty = m.types.intern(TypeDef::Struct {
+                    name: format!("{name}_packed"),
+                    fields: new_fields,
+                });
+                let old_sz = crate::layout::layout(&m.types, old_ty).size;
+                let new_sz = crate::layout::layout(&m.types, new_ty).size;
+                if new_sz < old_sz {
+                    let mut old_to_new = vec![0u32; fields.len()];
+                    for (new_i, &(old_i, _)) in order.iter().enumerate() {
+                        old_to_new[old_i] = new_i as u32;
+                    }
+                    m.resources[i].ty = new_ty;
+                    res_remaps.insert(rid, old_to_new);
+                    report.total_saved_bytes_per_elem =
+                        report.total_saved_bytes_per_elem.saturating_add(old_sz - new_sz);
+                    report.private_structs_reordered += 1;
+                }
+            }
+        }
+    }
+
+    if !res_remaps.is_empty() {
+        for f in &mut m.functions {
+            visit::walk_mut(&mut f.body, &mut |s| {
+                s.for_each_place_mut(&mut |p| {
+                    if let PlaceRoot::Resource(rid) = p.root
+                        && let Some(rm) = res_remaps.get(&rid)
+                        && let Some(Proj::Field(fi)) = p.path.first_mut()
+                        && (*fi as usize) < rm.len()
+                    {
+                        *fi = rm[*fi as usize];
+                    }
+                });
+            });
+        }
+    }
+
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

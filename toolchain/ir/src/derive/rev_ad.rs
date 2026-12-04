@@ -33,8 +33,9 @@ pub fn derive_grad_rev(m: &mut Module, src: FuncId) -> Result<FuncId> {
     let mut g = Function::new(format!("{}_grad_rev", f.name), f.params.clone(), Some(out_ty));
     let mut body: Block = Vec::new();
 
-    // Forward primal sweep: copy primal `Let`s and record primal value mapping.
+    // Forward primal sweep: copy primal `Let`s and record primal value mapping + activity.
     let mut primal_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut active: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
     let mut trace: Vec<(ValueId, Expr)> = Vec::new();
     let mut ret_primal: Option<ValueId> = None;
     let mut param_vals: Vec<ValueId> = Vec::new();
@@ -43,13 +44,20 @@ pub fn derive_grad_rev(m: &mut Module, src: FuncId) -> Result<FuncId> {
         match s {
             Stmt::Let(v, e) => {
                 let mut e2 = e.clone();
+                let mut is_active = matches!(e, Expr::Param(i) if *i as usize == last_param);
                 e2.for_each_value_mut(&mut |x| {
                     if let Some(&mapped) = primal_map.get(x) {
                         *x = mapped;
                     }
+                    if active.contains(x) {
+                        is_active = true;
+                    }
                 });
                 let pv = g.let_(&mut body, f.value_ty(*v), e2.clone());
                 primal_map.insert(*v, pv);
+                if is_active {
+                    active.insert(pv);
+                }
                 if matches!(e, Expr::Param(i) if *i as usize == last_param) {
                     param_vals.push(pv);
                 }
@@ -211,9 +219,12 @@ pub fn derive_grad_rev(m: &mut Module, src: FuncId) -> Result<FuncId> {
             }
             Expr::Builtin(Builtin::Min, xs) if xs.len() == 2 => {
                 let (a, b) = (xs[0], xs[1]);
-                let bool_t = m.types.bool();
+                let cond_t = match *m.types.get(vty) {
+                    TypeDef::Vector(_, n) => m.types.vector_of(Scalar::Bool, n),
+                    _ => m.types.bool(),
+                };
                 let z = g.let_(&mut body, vty, Expr::Zero(vty));
-                let cond = g.let_(&mut body, bool_t, Expr::Binary(BinOp::Le, a, b));
+                let cond = g.let_(&mut body, cond_t, Expr::Binary(BinOp::Le, a, b));
                 let da = g.let_(&mut body, vty, Expr::Select { cond, if_true: dv, if_false: z });
                 let db = g.let_(&mut body, vty, Expr::Select { cond, if_true: z, if_false: dv });
                 accum(&mut g, &mut body, &mut adj, a, da);
@@ -221,16 +232,134 @@ pub fn derive_grad_rev(m: &mut Module, src: FuncId) -> Result<FuncId> {
             }
             Expr::Builtin(Builtin::Max, xs) if xs.len() == 2 => {
                 let (a, b) = (xs[0], xs[1]);
-                let bool_t = m.types.bool();
+                let cond_t = match *m.types.get(vty) {
+                    TypeDef::Vector(_, n) => m.types.vector_of(Scalar::Bool, n),
+                    _ => m.types.bool(),
+                };
                 let z = g.let_(&mut body, vty, Expr::Zero(vty));
-                let cond = g.let_(&mut body, bool_t, Expr::Binary(BinOp::Ge, a, b));
+                let cond = g.let_(&mut body, cond_t, Expr::Binary(BinOp::Ge, a, b));
                 let da = g.let_(&mut body, vty, Expr::Select { cond, if_true: dv, if_false: z });
                 let db = g.let_(&mut body, vty, Expr::Select { cond, if_true: z, if_false: dv });
                 accum(&mut g, &mut body, &mut adj, a, da);
                 accum(&mut g, &mut body, &mut adj, b, db);
             }
+            Expr::Builtin(Builtin::Saturate, xs) if xs.len() == 1 => {
+                let x = xs[0];
+                let cond_t = match *m.types.get(vty) {
+                    TypeDef::Vector(_, n) => m.types.vector_of(Scalar::Bool, n),
+                    _ => m.types.bool(),
+                };
+                let z = g.let_(&mut body, vty, Expr::Zero(vty));
+                let one_s = g.let_(&mut body, f32_ty, Expr::Const(Const::F32(1.0)));
+                let one_v = match *m.types.get(vty) {
+                    TypeDef::Vector(_, n) => g.let_(&mut body, vty, Expr::Splat(one_s, n)),
+                    _ => one_s,
+                };
+                let ge0 = g.let_(&mut body, cond_t, Expr::Binary(BinOp::Ge, x, z));
+                let le1 = g.let_(&mut body, cond_t, Expr::Binary(BinOp::Le, x, one_v));
+                let in_rng = g.let_(&mut body, cond_t, Expr::Binary(BinOp::And, ge0, le1));
+                let dx = g.let_(&mut body, vty, Expr::Select { cond: in_rng, if_true: dv, if_false: z });
+                accum(&mut g, &mut body, &mut adj, x, dx);
+            }
+            Expr::Builtin(Builtin::Clamp, xs) if xs.len() == 3 => {
+                let (x, lo, hi) = (xs[0], xs[1], xs[2]);
+                let cond_t = match *m.types.get(vty) {
+                    TypeDef::Vector(_, n) => m.types.vector_of(Scalar::Bool, n),
+                    _ => m.types.bool(),
+                };
+                let z = g.let_(&mut body, vty, Expr::Zero(vty));
+                let lt_lo = g.let_(&mut body, cond_t, Expr::Binary(BinOp::Lt, x, lo));
+                let gt_hi = g.let_(&mut body, cond_t, Expr::Binary(BinOp::Gt, x, hi));
+                let out_lo = g.let_(&mut body, vty, Expr::Select { cond: lt_lo, if_true: dv, if_false: z });
+                let out_hi = g.let_(&mut body, vty, Expr::Select { cond: gt_hi, if_true: dv, if_false: z });
+                let not_lo = g.let_(&mut body, cond_t, Expr::Unary(UnOp::Not, lt_lo));
+                let not_hi = g.let_(&mut body, cond_t, Expr::Unary(UnOp::Not, gt_hi));
+                let in_rng = g.let_(&mut body, cond_t, Expr::Binary(BinOp::And, not_lo, not_hi));
+                let dx = g.let_(&mut body, vty, Expr::Select { cond: in_rng, if_true: dv, if_false: z });
+                accum(&mut g, &mut body, &mut adj, x, dx);
+                accum(&mut g, &mut body, &mut adj, lo, out_lo);
+                accum(&mut g, &mut body, &mut adj, hi, out_hi);
+            }
+            Expr::Builtin(Builtin::Mix, xs) if xs.len() == 3 => {
+                let (a, b, t) = (xs[0], xs[1], xs[2]);
+                let one_s = g.let_(&mut body, f32_ty, Expr::Const(Const::F32(1.0)));
+                let one_v = match *m.types.get(vty) {
+                    TypeDef::Vector(_, n) => g.let_(&mut body, vty, Expr::Splat(one_s, n)),
+                    _ => one_s,
+                };
+                let t_v = if g.value_ty(t) == vty {
+                    t
+                } else if let TypeDef::Vector(_, n) = *m.types.get(vty) {
+                    g.let_(&mut body, vty, Expr::Splat(t, n))
+                } else {
+                    t
+                };
+                let one_m_t = g.let_(&mut body, vty, Expr::Binary(BinOp::Sub, one_v, t_v));
+                let da = g.let_(&mut body, vty, Expr::Binary(BinOp::Mul, dv, one_m_t));
+                let db = g.let_(&mut body, vty, Expr::Binary(BinOp::Mul, dv, t_v));
+                let diff = g.let_(&mut body, vty, Expr::Binary(BinOp::Sub, b, a));
+                let dt_full = g.let_(&mut body, vty, Expr::Binary(BinOp::Mul, dv, diff));
+                let dt = if g.value_ty(t) == vty {
+                    dt_full
+                } else if let TypeDef::Vector(_, n) = *m.types.get(vty) {
+                    let mut sum = g.let_(&mut body, f32_ty, Expr::Extract(dt_full, 0));
+                    for k in 1..u32::from(n) {
+                        let lane = g.let_(&mut body, f32_ty, Expr::Extract(dt_full, k));
+                        sum = g.let_(&mut body, f32_ty, Expr::Binary(BinOp::Add, sum, lane));
+                    }
+                    sum
+                } else {
+                    dt_full
+                };
+                accum(&mut g, &mut body, &mut adj, a, da);
+                accum(&mut g, &mut body, &mut adj, b, db);
+                accum(&mut g, &mut body, &mut adj, t, dt);
+            }
+            Expr::Select { cond, if_true, if_false } => {
+                let z = g.let_(&mut body, vty, Expr::Zero(vty));
+                let dt = g.let_(&mut body, vty, Expr::Select { cond, if_true: dv, if_false: z });
+                let df = g.let_(&mut body, vty, Expr::Select { cond, if_true: z, if_false: dv });
+                accum(&mut g, &mut body, &mut adj, if_true, dt);
+                accum(&mut g, &mut body, &mut adj, if_false, df);
+            }
+            Expr::Swizzle(a, cs) => {
+                let aty = g.value_ty(a);
+                if let TypeDef::Vector(Scalar::F32, n) = *m.types.get(aty) {
+                    let zero = g.let_(&mut body, f32_ty, Expr::Const(Const::F32(0.0)));
+                    let mut acc_lanes = vec![zero; usize::from(n)];
+                    for (out_k, &src_k) in cs.iter().enumerate() {
+                        let lane = g.let_(&mut body, f32_ty, Expr::Extract(dv, out_k as u32));
+                        let idx = usize::from(src_k);
+                        acc_lanes[idx] = if acc_lanes[idx] == zero {
+                            lane
+                        } else {
+                            g.let_(&mut body, f32_ty, Expr::Binary(BinOp::Add, acc_lanes[idx], lane))
+                        };
+                    }
+                    let da = g.let_(&mut body, aty, Expr::Construct(aty, acc_lanes));
+                    accum(&mut g, &mut body, &mut adj, a, da);
+                } else {
+                    return Err(Error::internal("grad_rev: unsupported swizzle base type"));
+                }
+            }
+            Expr::Builtin(Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::Trunc | Builtin::Sign | Builtin::Step, _) => {
+                // Piecewise-constant almost everywhere: zero subgradient.
+            }
             Expr::Param(_) | Expr::Const(_) | Expr::Zero(_) => {}
-            _ => {}
+            other => {
+                // Only safe to skip if no operand of `other` is active (depends on `last_param`).
+                let mut has_active_op = false;
+                other.for_each_value(&mut |x| {
+                    if active.contains(&x) {
+                        has_active_op = true;
+                    }
+                });
+                if has_active_op {
+                    return Err(Error::internal(format!(
+                        "grad_rev: unsupported active expression in reverse tape: {other:?}"
+                    )));
+                }
+            }
         }
     }
 

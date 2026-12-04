@@ -69,6 +69,11 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         forward_extracts(m, &mut f);
         narrow_loads(m, &mut f);
         dce(&mut f);
+        // Phase 0 (SSA-first): promote whole-access control-flow locals into Structured SSA
+        // (`If::results`, `Loop::iter_args`, `Loop::results`) *before* constant folding,
+        // range simplification, branch folding, CSE, and if-conversion so all downstream
+        // passes operate natively on SSA values.
+        let mut ssa_changed = crate::ssa::promote_to_ssa(m, &mut f);
         // What's computed from constants is computed now, once (§18.13), and branches settled by
         // constants (e.g. build-time proven `FieldFacts`) are erased to fixpoint so cascading
         // dead paths and unused verifier/fallback branches vanish completely.
@@ -111,10 +116,9 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         forward(m, &mut f);
         narrow_loads(m, &mut f);
         dce(&mut f);
-        // Promote remaining whole-access scalar/vector/small-struct control-flow locals into
-        // Structured SSA (`If::results`, `Loop::iter_args`, `Loop::results`), run fuel-bounded
-        // pure-subgraph E-Graph execution optimization, and clean up.
-        let ssa_changed = crate::ssa::promote_to_ssa(m, &mut f);
+        // Catch any remaining locals made promotable by `narrow_loads` / `forward`, then run
+        // rate lifting, ray-invariant lifting, and fuel-bounded E-Graph execution optimization.
+        ssa_changed |= crate::ssa::promote_to_ssa(m, &mut f);
         let ro_stats = crate::rates_opt::optimize_rates(m, &mut f, &crate::rates_opt::RateOptConfig::default());
         let rl_stats = crate::ray_lift::lift_ray_invariants(m, &mut f);
         let eg_stats = crate::egraph::optimize_execution(m, &mut f);
@@ -183,15 +187,172 @@ fn if_convert(m: &Module, f: &mut Function) {
     });
     // The innermost first: a converted `if` makes the one around it straight too.
     visit::expand(&mut body, &mut |s, b| match s {
-        Stmt::If { cond, then, else_, results } if results.is_empty() => {
-            match as_selects(m, f, cond, &then, &else_, &known) {
-                Some(straight) => b.extend(straight),
-                None => b.push(Stmt::If { cond, then, else_, results }),
+        Stmt::If { cond, then, else_, results } => {
+            if results.is_empty() {
+                match as_selects(m, f, cond, &then, &else_, &known) {
+                    Some(straight) => b.extend(straight),
+                    None => b.push(Stmt::If { cond, then, else_, results }),
+                }
+            } else {
+                match as_ssa_selects(m, f, cond, &then, &else_, &results, &known) {
+                    Some(straight) => b.extend(straight),
+                    None => b.push(Stmt::If { cond, then, else_, results }),
+                }
             }
         }
         s => b.push(s),
     });
     f.body = body;
+}
+
+/// Converts a pure Structured SSA `if cond { ..; yield t } else { ..; yield e } -> results`
+/// directly into straight-line code + `Expr::Select` (small branches) or [`Merger`] (larger
+/// alike branches), with zero mutable-local fallbacks.
+fn as_ssa_selects(
+    m: &Module,
+    f: &mut Function,
+    cond: ValueId,
+    then: &Block,
+    else_: &Block,
+    results: &[ValueId],
+    known: &HashMap<ValueId, u64>,
+) -> Option<Block> {
+    let comp_a = size_of(then);
+    let comp_b = size_of(else_);
+    let comp_total = comp_a + comp_b;
+    if then.is_empty() || else_.is_empty() || comp_total > MERGE_SIZE {
+        return None;
+    }
+    if !results.iter().all(|&rv| selectable(m, f.value_ty(rv))) {
+        return None;
+    }
+    let (Some(Stmt::Yield(ty)), Some(Stmt::Yield(ey))) = (then.last(), else_.last()) else {
+        return None;
+    };
+    if ty.len() != results.len() || ey.len() != results.len() {
+        return None;
+    }
+    let check_side = |side: &Block| -> bool {
+        side[..side.len() - 1].iter().all(|st| match st {
+            Stmt::Let(_, e) => select_safe(m, f, e, known),
+            Stmt::At(_) => true,
+            _ => false,
+        })
+    };
+    if !check_side(then) || !check_side(else_) {
+        return None;
+    }
+    let has_sfu = |side: &Block| -> bool {
+        side.iter().any(|st| {
+            matches!(
+                st,
+                Stmt::Let(
+                    _,
+                    Expr::Builtin(
+                        Builtin::Sin
+                            | Builtin::Cos
+                            | Builtin::Tan
+                            | Builtin::Asin
+                            | Builtin::Acos
+                            | Builtin::Atan
+                            | Builtin::Atan2
+                            | Builtin::Exp
+                            | Builtin::Exp2
+                            | Builtin::Log
+                            | Builtin::Log2
+                            | Builtin::Pow
+                            | Builtin::Sqrt
+                            | Builtin::InverseSqrt,
+                        _
+                    )
+                )
+            )
+        })
+    };
+    let size = then.len() + else_.len();
+    if size <= SELECT_SIZE && !has_sfu(then) && !has_sfu(else_) {
+        let mut out = Vec::with_capacity(comp_total + results.len());
+        for st in then[..then.len() - 1].iter().chain(else_[..else_.len() - 1].iter()) {
+            if matches!(st, Stmt::Let(..)) {
+                out.push(st.clone());
+            }
+        }
+        for (i, &rv) in results.iter().enumerate() {
+            out.push(Stmt::Let(
+                rv,
+                Expr::Select { cond, if_true: ty[i], if_false: ey[i] },
+            ));
+        }
+        return Some(out);
+    }
+    // Larger alike SSA branch: merge shared expressions via `Merger`.
+    let (larger, smaller) = (comp_a.max(comp_b), comp_a.min(comp_b));
+    let mark = f.values.len();
+    let mut out: Block = then[..then.len() - 1]
+        .iter()
+        .chain(else_[..else_.len() - 1].iter())
+        .filter(|st| matches!(st, Stmt::Let(..)))
+        .cloned()
+        .collect();
+    let mut merger = Merger {
+        m,
+        cond,
+        defs: [then, else_].map(|side| {
+            side.iter()
+                .filter_map(|st| match st {
+                    Stmt::Let(v, e) => Some((*v, e)),
+                    _ => None,
+                })
+                .collect()
+        }),
+        done: HashMap::new(),
+        shared: 0,
+    };
+    let mut merged_lets = Vec::with_capacity(results.len());
+    for (i, &rv) in results.iter().enumerate() {
+        let Some(v) = merger.merge(f, &mut out, ty[i], ey[i]) else {
+            f.values.truncate(mark);
+            return None;
+        };
+        merged_lets.push((rv, v));
+    }
+    // Replace each merged value's defining `Stmt::Let(v, e)` or bind `rv` directly.
+    let mut def_of: HashMap<ValueId, Expr> = HashMap::new();
+    for st in &out {
+        if let Stmt::Let(v, e) = st {
+            def_of.insert(*v, e.clone());
+        }
+    }
+    for (rv, v) in merged_lets {
+        if let Some(expr) = def_of.get(&v).cloned() {
+            out.push(Stmt::Let(rv, expr));
+        } else {
+            out.push(Stmt::Let(rv, Expr::Select { cond, if_true: v, if_false: v }));
+        }
+    }
+    let keep_results: HashSet<ValueId> = results.iter().copied().collect();
+    let mut used = keep_results;
+    let mut trimmed = Vec::new();
+    for st in out.into_iter().rev() {
+        if let Stmt::Let(v, ref e) = st {
+            if used.contains(&v) {
+                e.for_each_value(&mut |x| {
+                    used.insert(x);
+                });
+                trimmed.push(st);
+            }
+        }
+    }
+    trimmed.reverse();
+    if merger.shared > 0
+        && 3 * merger.shared >= 2 * smaller
+        && trimmed.len() <= larger + SELECT_SIZE / 2
+    {
+        Some(trimmed)
+    } else {
+        f.values.truncate(mark);
+        None
+    }
 }
 
 /// `if cond { then } else { else_ }` as straight-line code, if its sides only compute (pure
@@ -617,6 +778,9 @@ fn cse_block(b: &mut Block, rename: &mut [Option<ValueId>], seen: &mut HashMap<C
             }
         });
         match s {
+            Stmt::Let(v, Expr::Select { if_true, if_false, .. }) if if_true == if_false => {
+                rename[v.index()] = Some(if_true);
+            }
             Stmt::Let(v, ref e) if e.only_computes() => match seen.entry(CseKey(e.clone())) {
                 Entry::Occupied(o) => rename[v.index()] = Some(*o.get()),
                 Entry::Vacant(slot) => {
@@ -628,7 +792,44 @@ fn cse_block(b: &mut Block, rename: &mut [Option<ValueId>], seen: &mut HashMap<C
             Stmt::If { cond, mut then, mut else_, results } => {
                 cse_block(&mut then, rename, seen);
                 cse_block(&mut else_, rename, seen);
-                b.push(Stmt::If { cond, then, else_, results });
+                if !results.is_empty()
+                    && let (Some(Stmt::Yield(ty)), Some(Stmt::Yield(ey))) =
+                        (then.last(), else_.last())
+                    && ty.len() == results.len()
+                    && ey.len() == results.len()
+                {
+                    // Any SSA result that yields the exact same outer ValueId on both sides can be
+                    // renamed directly without depending on the branch merge.
+                    let mut keep_indices = Vec::new();
+                    for (i, &rv) in results.iter().enumerate() {
+                        if ty[i] == ey[i] {
+                            rename[rv.index()] = Some(ty[i]);
+                        } else {
+                            keep_indices.push(i);
+                        }
+                    }
+                    if keep_indices.len() < results.len() {
+                        let new_results: Vec<ValueId> =
+                            keep_indices.iter().map(|&i| results[i]).collect();
+                        if let Some(Stmt::Yield(ty_m)) = then.last_mut() {
+                            *ty_m = keep_indices.iter().map(|&i| ty_m[i]).collect();
+                            if ty_m.is_empty() {
+                                then.pop();
+                            }
+                        }
+                        if let Some(Stmt::Yield(ey_m)) = else_.last_mut() {
+                            *ey_m = keep_indices.iter().map(|&i| ey_m[i]).collect();
+                            if ey_m.is_empty() {
+                                else_.pop();
+                            }
+                        }
+                        b.push(Stmt::If { cond, then, else_, results: new_results });
+                    } else {
+                        b.push(Stmt::If { cond, then, else_, results });
+                    }
+                } else {
+                    b.push(Stmt::If { cond, then, else_, results });
+                }
             }
             Stmt::Loop { iter_args, mut body, mut continuing, results } => {
                 cse_block(&mut body, rename, seen);
@@ -3085,9 +3286,26 @@ fn fold_constant_branches(m: &Module, f: &mut Function) -> bool {
         values: HashMap::new(),
         ints: HashMap::new(),
         floats: HashMap::new(),
+        renames: HashMap::new(),
         changed: false,
     };
-    f.body = fold.block(body, &mut HashMap::new(), &taken);
+    let mut new_body = fold.block(body, &mut HashMap::new(), &taken);
+    if !fold.renames.is_empty() {
+        let renames = &fold.renames;
+        visit::walk_mut(&mut new_body, &mut |s| {
+            s.for_each_value_mut(&mut |v| {
+                let mut cur = *v;
+                while let Some(&next) = renames.get(&cur) {
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                *v = cur;
+            });
+        });
+    }
+    f.body = new_body;
     fold.changed
 }
 
@@ -3186,10 +3404,33 @@ struct Fold<'m> {
     values: HashMap<ValueId, bool>,
     ints: HashMap<ValueId, (Scalar, i128)>,
     floats: HashMap<ValueId, (Scalar, f64)>,
+    renames: HashMap<ValueId, ValueId>,
     changed: bool,
 }
 
 impl Fold<'_> {
+    fn resolve_val(&self, mut v: ValueId) -> ValueId {
+        while let Some(&next) = self.renames.get(&v) {
+            if next == v {
+                break;
+            }
+            v = next;
+        }
+        v
+    }
+
+    fn propagate_known(&mut self, dst: ValueId, src: ValueId) {
+        let src = self.resolve_val(src);
+        if let Some(&b) = self.values.get(&src) {
+            self.values.insert(dst, b);
+        }
+        if let Some(&iv) = self.ints.get(&src) {
+            self.ints.insert(dst, iv);
+        }
+        if let Some(&fv) = self.floats.get(&src) {
+            self.floats.insert(dst, fv);
+        }
+    }
     fn record_const(&mut self, v: ValueId, c: &Const) {
         if let Const::Bool(b) = *c {
             self.values.insert(v, b);
@@ -3246,7 +3487,19 @@ impl Fold<'_> {
     /// write).
     fn block(&mut self, b: Block, locals: &mut HashMap<LocalId, bool>, taken: &[bool]) -> Block {
         let mut out = Vec::with_capacity(b.len());
-        for s in b {
+        for mut s in b {
+            if !self.renames.is_empty() {
+                s.for_each_value_mut(&mut |v| {
+                    let mut cur = *v;
+                    while let Some(&next) = self.renames.get(&cur) {
+                        if next == cur {
+                            break;
+                        }
+                        cur = next;
+                    }
+                    *v = cur;
+                });
+            }
             match s {
                 Stmt::Let(v, Expr::Const(c)) => {
                     self.record_const(v, &c);
@@ -3339,11 +3592,23 @@ impl Fold<'_> {
                     out.push(Stmt::Store(p, v));
                 }
                 Stmt::If { cond, then, else_, results } => {
-                    match self.values.get(&cond).copied().filter(|_| results.is_empty()) {
+                    match self.values.get(&cond).copied() {
                         Some(c) => {
                             self.changed = true;
                             let taken_branch = if c { then } else { else_ };
-                            out.extend(self.block(taken_branch, locals, taken))
+                            let mut folded = self.block(taken_branch, locals, taken);
+                            if !results.is_empty()
+                                && matches!(folded.last(), Some(Stmt::Yield(ys)) if ys.len() == results.len())
+                            {
+                                if let Some(Stmt::Yield(ys)) = folded.pop() {
+                                    for (&rv, yv) in results.iter().zip(ys.into_iter()) {
+                                        let yv = self.resolve_val(yv);
+                                        self.propagate_known(rv, yv);
+                                        self.renames.insert(rv, yv);
+                                    }
+                                }
+                            }
+                            out.extend(folded);
                         }
                         None => {
                             // A local is known after the `if` where both branches leave it the same.
@@ -3351,6 +3616,36 @@ impl Fold<'_> {
                             let then = self.block(then, locals, taken);
                             let else_ = self.block(else_, &mut on_else, taken);
                             locals.retain(|l, c| on_else.get(l) == Some(c));
+                            if !results.is_empty()
+                                && let (Some(Stmt::Yield(ty)), Some(Stmt::Yield(ey))) =
+                                    (then.last(), else_.last())
+                                && ty.len() == results.len()
+                                && ey.len() == results.len()
+                            {
+                                for (i, &rv) in results.iter().enumerate() {
+                                    let tv = self.resolve_val(ty[i]);
+                                    let ev = self.resolve_val(ey[i]);
+                                    if let (Some(&bt), Some(&be)) =
+                                        (self.values.get(&tv), self.values.get(&ev))
+                                        && bt == be
+                                    {
+                                        self.values.insert(rv, bt);
+                                    }
+                                    if let (Some(&it), Some(&ie)) =
+                                        (self.ints.get(&tv), self.ints.get(&ev))
+                                        && it == ie
+                                    {
+                                        self.ints.insert(rv, it);
+                                    }
+                                    if let (Some(&ft), Some(&fe)) =
+                                        (self.floats.get(&tv), self.floats.get(&ev))
+                                        && ft.0 == fe.0
+                                        && ft.1.to_bits() == fe.1.to_bits()
+                                    {
+                                        self.floats.insert(rv, ft);
+                                    }
+                                }
+                            }
                             out.push(Stmt::If { cond, then, else_, results });
                         }
                     }

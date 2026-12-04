@@ -794,6 +794,157 @@ fn feed_expr(h: &mut Sha256, e: &Expr) {
     }
 }
 
+/// Converts a WGSL override-eligible scalar IR constant into its WebGPU `f64` override value.
+fn const_to_override_f64(c: &Const) -> Option<(Scalar, f64)> {
+    match *c {
+        Const::Bool(b) => Some((Scalar::Bool, if b { 1.0 } else { 0.0 })),
+        Const::I32(v) => Some((Scalar::I32, f64::from(v))),
+        Const::U32(v) => Some((Scalar::U32, f64::from(v))),
+        Const::F32(v) if v.is_finite() => Some((Scalar::F32, f64::from(v))),
+        _ => None,
+    }
+}
+
+/// Checks if two GPU IR modules `base` and `variant` are structurally identical except for
+/// differing scalar/bool `Expr::Const` values (and identical resource bindings, entry point
+/// stages, types, and control flow). When they match, returns a shared parameterized `Module`
+/// whose differing constants are replaced by `@id(k) override` declarations, plus the override
+/// maps `(id, value)` for `base` and `variant`.
+pub fn collapse_const_variants(
+    base: &Module,
+    variant: &Module,
+) -> Option<(Module, Vec<(u32, f64)>, Vec<(u32, f64)>)> {
+    if base.exact != variant.exact
+        || base.strict != variant.strict
+        || base.functions.len() != variant.functions.len()
+        || base.entry_points.len() != variant.entry_points.len()
+        || base.resources.len() != variant.resources.len()
+        || base.data.len() != variant.data.len()
+        || base.overrides.len() != variant.overrides.len()
+    {
+        return None;
+    }
+    for (r0, r1) in base.resources.iter().zip(&variant.resources) {
+        if r0.binding != r1.binding
+            || r0.kind != r1.kind
+            || base.types.display(r0.ty) != variant.types.display(r1.ty)
+        {
+            return None;
+        }
+    }
+    for (e0, e1) in base.entry_points.iter().zip(&variant.entry_points) {
+        if e0.stage != e1.stage || e0.function != e1.function || e0.inputs != e1.inputs {
+            return None;
+        }
+    }
+
+    let mut out = base.clone();
+    let mut base_ovs: Vec<(u32, f64)> = Vec::new();
+    let mut var_ovs: Vec<(u32, f64)> = Vec::new();
+    let mut next_id = out.overrides.iter().map(|o| o.id).max().map_or(0, |m| m + 1);
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_block(
+        b0: &mut Block,
+        b1: &Block,
+        out_overrides: &mut Vec<Override>,
+        base_ovs: &mut Vec<(u32, f64)>,
+        var_ovs: &mut Vec<(u32, f64)>,
+        next_id: &mut u32,
+        types: &Types,
+        f: &Function,
+    ) -> bool {
+        if b0.len() != b1.len() {
+            return false;
+        }
+        for (s0, s1) in b0.iter_mut().zip(b1.iter()) {
+            match (s0, s1) {
+                (Stmt::Let(v0, e0), Stmt::Let(v1, Expr::Const(c1)))
+                    if *v0 == *v1 && matches!(e0, Expr::Const(_)) =>
+                {
+                    let Expr::Const(c0) = e0 else { unreachable!() };
+                    if c0 != c1 {
+                        let Some((sc0, f0)) = const_to_override_f64(c0) else { return false };
+                        let Some((sc1, f1)) = const_to_override_f64(c1) else { return false };
+                        if sc0 != sc1 {
+                            return false;
+                        }
+                        let ty = f.value_ty(*v0);
+                        if !matches!(types.get(ty), TypeDef::Scalar(s) if *s == sc0) {
+                            return false;
+                        }
+                        let ov_id = *next_id;
+                        *next_id += 1;
+                        let ov_idx = out_overrides.len() as u32;
+                        out_overrides.push(Override {
+                            name: format!("ov_c{ov_id}"),
+                            id: ov_id,
+                            ty,
+                            default: c0.clone(),
+                        });
+                        base_ovs.push((ov_id, f0));
+                        var_ovs.push((ov_id, f1));
+                        *e0 = Expr::Override(ov_idx);
+                    }
+                }
+                (
+                    Stmt::If { cond: c0, then: t0, else_: e0, results: r0 },
+                    Stmt::If { cond: c1, then: t1, else_: e1, results: r1 },
+                ) if c0 == c1 && r0 == r1 => {
+                    if !diff_block(t0, t1, out_overrides, base_ovs, var_ovs, next_id, types, f)
+                        || !diff_block(e0, e1, out_overrides, base_ovs, var_ovs, next_id, types, f)
+                    {
+                        return false;
+                    }
+                }
+                (
+                    Stmt::Loop { iter_args: ia0, body: bd0, continuing: ct0, results: r0 },
+                    Stmt::Loop { iter_args: ia1, body: bd1, continuing: ct1, results: r1 },
+                ) if ia0 == ia1 && r0 == r1 => {
+                    if !diff_block(bd0, bd1, out_overrides, base_ovs, var_ovs, next_id, types, f)
+                        || !diff_block(ct0, ct1, out_overrides, base_ovs, var_ovs, next_id, types, f)
+                    {
+                        return false;
+                    }
+                }
+                (a, b) if *a == *b => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    for (fi, f1) in variant.functions.iter().enumerate() {
+        let mut f0 = std::mem::take(&mut out.functions[fi]);
+        if f0.params.len() != f1.params.len()
+            || f0.values.len() != f1.values.len()
+            || f0.locals.len() != f1.locals.len()
+        {
+            return None;
+        }
+        let mut body0 = std::mem::take(&mut f0.body);
+        let ok = diff_block(
+            &mut body0,
+            &f1.body,
+            &mut out.overrides,
+            &mut base_ovs,
+            &mut var_ovs,
+            &mut next_id,
+            &out.types,
+            &f0,
+        );
+        f0.body = body0;
+        out.functions[fi] = f0;
+        if !ok {
+            return None;
+        }
+    }
+    if base_ovs.is_empty() || crate::verify(&out).is_err() {
+        return None;
+    }
+    Some((out, base_ovs, var_ovs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

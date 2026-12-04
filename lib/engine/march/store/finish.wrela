@@ -4,14 +4,14 @@
 use march::baked::{BRICK, IndexLayout, NO_SLOT, PLACE_WORDS, TEX, WorldLayout, placing_of}
 use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::proof::{discard_proven, prove_another_kind}
-use march::store::boxes::{VIS_JOINED_BIT, VIS_PLANE_BIT}
+use march::store::boxes::{FIN_SLICES, VIS_JOINED_BIT, VIS_PLANE_BIT}
 use march::store::cache::KINDS
-use march::store::tape::{KIND_TAPE_VECS, eval_finish_tape, eval_finish_tape_32, eval_finish_tape_64}
+use march::store::tape::{KIND_TAPE_VECS, eval_finish_tape, eval_finish_tape_32}
 use matter::substance::{Substance, micro_grad, micro_rough_var, pack_tilt}
 use picture::eye::View
 use std::gpu::{
-    Atomics, ClipPosition, DrawArgs, FragCoord, GlobalId, InstanceIndex, LocalId, R16Float,
-    R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics, Slots,
+    Atomics, ClipPosition, FragCoord, InstanceIndex, LocalId, R16Float,
+    R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Sampler, SharedAtomics,
     Targets4, Texture, Texture3d, TextureArray, VertexIndex, WorkgroupId,
 }
 
@@ -180,8 +180,6 @@ fn finish_fs_tier(
     let shdr = tapes[hdr + 4]
     let s = if tier == 32 {
         eval_finish_tape_32(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
-    } else if tier == 64 {
-        eval_finish_tape_64(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
     } else {
         eval_finish_tape(tapes, shdr.x, shdr.y, shdr.z, shdr.w, q, width)
     }
@@ -234,41 +232,6 @@ pub(package) fn finish_fs_32(
     fresh: u32,
 ) -> Targets4<vec4, vec4, vec4, vec4> {
     finish_fs_tier(pixel, tapes, kind, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 32)
-}
-
-/// Compact `tape_64` (`[f32; 64]` = `256 B`) deferred finish fragment shader.
-@fragment
-pub(package) fn finish_fs_64(
-    pixel: FragCoord,
-    tapes: [vec4u],
-    kind: u32,
-    v: View,
-    place: Texture<Rgba32Float>,
-    which: Texture<R32Uint>,
-    world: [u32],
-    wl: WorldLayout,
-    reuse: u32,
-    frame: u32,
-    lv: View,
-    last_place: Texture<Rgba32Float>,
-    last_which: Texture<R32Uint>,
-    last_gbuf: TextureArray<Rgba16Float>,
-    origin: vec3,
-    fine: f32,
-    ax: u32,
-    ay: u32,
-    az: u32,
-    idx: [u32],
-    il: IndexLayout,
-    atlas: Texture3d<R16Float>,
-    smp: Sampler,
-    vis_slot: Texture<Rg32Uint>,
-    strain: Texture<Rgba16Float>,
-    has_strain: u32,
-    same_view: u32,
-    fresh: u32,
-) -> Targets4<vec4, vec4, vec4, vec4> {
-    finish_fs_tier(pixel, tapes, kind, v, place, which, world, wl, reuse, frame, lv, last_place, last_which, last_gbuf, origin, fine, ax, ay, az, idx, il, atlas, smp, vis_slot, strain, has_strain, same_view, fresh, 64)
 }
 
 /// Full `tape_128` (`[f32; 128]` = `512 B`) deferred finish fragment shader.
@@ -367,38 +330,6 @@ pub(package) fn finish_tiles(
                     tiles.store(i: k * cap + slot, value: packed)
                 }
             }
-        }
-    }
-}
-
-/// Number of indirect draw slices for cold (`reuse == 0`) or moving heavy patterned finishes
-/// so no single render pass exceeds the 50 ms GPU guard.
-pub(package) const FIN_SLICES: u32 = 16
-
-/// Builds one full indirect `DrawArgs` per kind (`0..KINDS`) plus `FIN_SLICES` sliced `DrawArgs`
-/// per kind (`KINDS..KINDS * (1 + FIN_SLICES)`) from `finish_tiles` counts.
-@compute(32)
-pub(package) fn finish_args(counts: [u32], cap: u32, args: mut Slots<DrawArgs>, id: GlobalId) {
-    if id.x < KINDS {
-        args[id] = DrawArgs {
-            vertices: 6,
-            instances: min(counts[id.x], cap),
-            first_vertex: 0,
-            first_instance: 0,
-        }
-    } else if id.x < KINDS * (1 + FIN_SLICES) {
-        let rel = id.x - KINDS
-        let k = rel / FIN_SLICES
-        let s = rel % FIN_SLICES
-        let n = min(counts[k], cap)
-        let per = (n + FIN_SLICES - 1) / FIN_SLICES
-        let first = min(s * per, n)
-        let cnt = min(per, n - first)
-        args[id] = DrawArgs {
-            vertices: 6,
-            instances: cnt,
-            first_vertex: 0,
-            first_instance: 0,
         }
     }
 }
