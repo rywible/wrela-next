@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         "diff" => cmd_diff(rest),
         "predict" => cmd_predict(rest),
         "calibrate" => cmd_calibrate(rest),
+        "calibrate-browser" => cmd_calibrate_browser(rest),
         _ => usage(),
     }
 }
@@ -360,4 +361,85 @@ fn cmd_calibrate(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+fn cmd_calibrate_browser(args: &[String]) -> ExitCode {
+    let mut manifest_p = None;
+    let mut dataset_p = None;
+    let mut machines_p = None;
+    let mut browser_p = None;
+    let mut write_p = None;
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--manifest" => manifest_p = it.next().map(PathBuf::from),
+            "--dataset" => dataset_p = it.next().map(PathBuf::from),
+            "--machines" => machines_p = it.next().map(PathBuf::from),
+            "--browser" => browser_p = it.next().map(PathBuf::from),
+            "--write" => write_p = it.next().map(PathBuf::from),
+            "--json" => json = true,
+            _ => return usage(),
+        }
+    }
+    let (Some(mp), Some(dp), Some(mdp), Some(bp)) = (manifest_p, dataset_p, machines_p, browser_p)
+    else {
+        return usage();
+    };
+    let manifest = match read_manifest(&mp) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let machines = match machine::load_machines(&mdp) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let browser = match machine::load_browser(&bp) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let ds_text = match std::fs::read_to_string(&dp) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {}: {e}", dp.display());
+            return ExitCode::from(2);
+        }
+    };
+    let dataset: Vec<calibrate::BrowserGroundTruth> = match serde_json::from_str(&ds_text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: parse browser dataset: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let report = calibrate::fit_browser_profile(
+        &browser,
+        &machines,
+        &manifest.pipelines,
+        &dataset,
+        GlobalCalibration::default(),
+    );
+    if let Some(out_p) = &write_p
+        && let Ok(text) = serde_json::to_string_pretty(&report.profile)
+    {
+        let _ = std::fs::write(out_p, format!("{text}\n"));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        println!(
+            "wrela-sim browser calibration ({}): median error {:.2}% (target <= 8.0%)",
+            report.browser, report.median_err_pct
+        );
+    }
+    if report.median_err_pct > 8.0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }

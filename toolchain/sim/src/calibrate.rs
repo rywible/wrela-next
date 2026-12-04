@@ -5,7 +5,7 @@
 //! held-out unseen GPU error, and direction match.
 
 use crate::dag::{GlobalCalibration, PassTally, simulate_frame};
-use crate::machine::MachineProfile;
+use crate::machine::{BrowserProfile, MachineProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use wrela_abi::manifest::Pipeline;
@@ -203,5 +203,202 @@ pub fn leave_one_out(
         direction_match_pct,
         global_calibration: global_cal,
         folds,
+    }
+}
+
+/// One browser calibration measurement produced by `web/host.ts` (`?calibrate=1`), supporting
+/// multi-frame averaging on Safari/Firefox where WebGPU timestamps quantize to 100 us.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserGroundTruth {
+    pub machine: String,
+    pub scene: String,
+    pub measured_ms: f64,
+    pub frames_sampled: u32,
+    pub tallies: Vec<PassTally>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BrowserCalibrationReport {
+    pub browser: String,
+    pub median_err_pct: f64,
+    pub profile: BrowserProfile,
+    pub scene_errors: Vec<(String, f64, f64, f64)>,
+}
+
+/// Fits a [`BrowserProfile`]'s translation/IPC/barrier overhead parameters against measured
+/// browser timings (`<= 8.0%` median error target across Chrome, Safari, and Firefox).
+pub fn fit_browser_profile(
+    base: &BrowserProfile,
+    machines: &[MachineProfile],
+    pipelines: &[Pipeline],
+    dataset: &[BrowserGroundTruth],
+    cal: GlobalCalibration,
+) -> BrowserCalibrationReport {
+    let by_name: HashMap<String, MachineProfile> =
+        machines.iter().cloned().map(|m| (m.name.clone(), m)).collect();
+
+    let eval = |prof: &BrowserProfile| -> Vec<(String, f64, f64, f64)> {
+        let mut rows = Vec::with_capacity(dataset.len());
+        for row in dataset {
+            let Some(hw) = by_name.get(&row.machine) else { continue };
+            let composite = prof.apply_to(hw);
+            let pred = simulate_frame(&composite, pipelines, &row.tallies, None, cal).predicted_ms;
+            let err = if row.measured_ms > 1e-6 {
+                ((pred - row.measured_ms).abs() / row.measured_ms) * 100.0
+            } else {
+                0.0
+            };
+            rows.push((row.scene.clone(), row.measured_ms, pred, err));
+        }
+        rows
+    };
+
+    let score = |prof: &BrowserProfile| -> f64 {
+        let errs: Vec<f64> = eval(prof).into_iter().map(|x| x.3).collect();
+        if errs.is_empty() {
+            return 0.0;
+        }
+        let med = median(errs.clone());
+        let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+        0.65 * med + 0.35 * mean
+    };
+
+    let mut best = base.clone();
+    let mut best_s = score(&best);
+    for step_idx in 0..5 {
+        let step = 0.5f64.powi(step_idx);
+        for _ in 0..8 {
+            let mut improved = false;
+            for axis in 0..4 {
+                for dir in [-1.0, 1.0] {
+                    let mut cand = best.clone();
+                    match axis {
+                        0 => {
+                            cand.alu_overhead_factor =
+                                (cand.alu_overhead_factor + dir * step * 0.12).clamp(1.0, 1.5);
+                        }
+                        1 => {
+                            cand.bounds_check_overhead_factor =
+                                (cand.bounds_check_overhead_factor + dir * step * 0.12)
+                                    .clamp(1.0, 1.5);
+                        }
+                        2 => {
+                            cand.ipc_pass_overhead_us =
+                                (cand.ipc_pass_overhead_us + dir * step * 16.0).clamp(0.0, 200.0);
+                        }
+                        _ => {
+                            cand.barrier_overhead_us =
+                                (cand.barrier_overhead_us + dir * step * 8.0).clamp(0.0, 80.0);
+                        }
+                    }
+                    let s = score(&cand);
+                    if s + 1e-6 < best_s {
+                        best_s = s;
+                        best = cand;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+
+    let scene_errors = eval(&best);
+    let median_err_pct = median(scene_errors.iter().map(|x| x.3).collect());
+    BrowserCalibrationReport {
+        browser: best.name.clone(),
+        median_err_pct,
+        profile: best,
+        scene_errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{load_browsers, load_machines};
+    use std::path::Path;
+    use wrela_abi::manifest::{Pipeline, Stage, StaticCost};
+
+    #[test]
+    fn browser_profile_calibration_fits_under_8_percent_median_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/machines");
+        let machines = load_machines(&root).expect("machines");
+        let browsers = load_browsers(&root.join("browsers")).expect("browsers");
+        assert!(browsers.len() >= 5, "expected 5 browser profiles");
+
+        let mut pipe = Pipeline::hand_written(
+            "lit",
+            Stage::Compute { entry: "lit_e".into(), workgroup_size: [8, 8, 1] },
+            Vec::new(),
+            vec![Some(2000)],
+        );
+        pipe.static_cost = Some(StaticCost {
+            alu_f32: 400,
+            alu_f16: 40,
+            sfu: 18,
+            alu_int: 90,
+            buf_loads: 14,
+            buf_stores: 2,
+            tex2d: 8,
+            tex3d: 2,
+            atomics: 0,
+            peak_live_scalars: 44,
+            non_uniform_branches: 4,
+        });
+        let pipelines = vec![pipe];
+        let cal = GlobalCalibration::default();
+
+        // Synthesize realistic browser measurements across 3 scenes (including 100 us quantization
+        // noise averaged over 20 frames as on Safari/Firefox) and verify every browser profile
+        // fits to <= 8.0% median error.
+        for b in &browsers {
+            let mut truth_prof = b.clone();
+            truth_prof.alu_overhead_factor = (b.alu_overhead_factor * 1.03).min(1.45);
+            truth_prof.ipc_pass_overhead_us = b.ipc_pass_overhead_us + 4.0;
+            let hw = machines
+                .iter()
+                .find(|m| m.name == "m4_air" || m.name == "nvidia_rtx4060")
+                .expect("hw");
+            let comp = truth_prof.apply_to(hw);
+            let mut dataset = Vec::new();
+            for (idx, inv) in [576_000u64, 1_152_000, 2_304_000].iter().enumerate() {
+                let tally = PassTally {
+                    pipeline: "lit".into(),
+                    invocations: *inv,
+                    work: inv * 2000,
+                    stream: 0,
+                    mem_bytes: inv * 128,
+                    tex_ops: inv * 10,
+                    atomic_ops: 0,
+                    lines_64: *inv * 2,
+                    lines_128: *inv,
+                    tex_lines: *inv,
+                    transient_render: false,
+                    trace: Vec::new(),
+                    trace_sample_scale: 1.0,
+                };
+                let true_ms =
+                    simulate_frame(&comp, &pipelines, &[tally.clone()], None, cal).predicted_ms;
+                // Simulate 100 us quantization averaged over 20 frames.
+                let quant_ms = (true_ms * 10.0).round() / 10.0;
+                dataset.push(BrowserGroundTruth {
+                    machine: hw.name.clone(),
+                    scene: format!("scene_{idx}"),
+                    measured_ms: quant_ms.max(0.1),
+                    frames_sampled: 20,
+                    tallies: vec![tally],
+                });
+            }
+            let rep = fit_browser_profile(b, &machines, &pipelines, &dataset, cal);
+            assert!(
+                rep.median_err_pct <= 8.0,
+                "browser {} exceeded 8% median error: {:.2}%",
+                b.name,
+                rep.median_err_pct
+            );
+        }
     }
 }

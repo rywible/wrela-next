@@ -131,10 +131,35 @@ pub fn free(addr: u32, size: u32) {
 }
 
 /// A block of `new` bytes holding the first `min(old, new)` bytes of `addr`'s, which was
-/// `old` bytes: the same block when it has room.
+/// `old` bytes: the same block when it has room, or grown in place when a large block sits at the
+/// heap's bump pointer (preventing 2x peak linear-memory spikes on multi-megabyte `Vec`s).
 pub fn realloc(addr: u32, old: u32, new: u32, align: u32) -> u32 {
     if addr != 0 && new != 0 && class(old) < CLASSES && class(old) == class(new) {
         return addr
+    }
+    if addr != 0 && new != 0 && new <= MOST && class(old) >= CLASSES && class(new) >= CLASSES {
+        let old_n = round_up(old, PAGE)
+        let new_n = round_up(new, PAGE)
+        if new_n == old_n {
+            return addr
+        }
+        if new_n > old_n {
+            lock()
+            let grown = unsafe {
+                if addr + old_n == load_u32(BUMP) {
+                    carve(new_n - old_n) != 0
+                } else {
+                    false
+                }
+            }
+            unlock()
+            if grown {
+                unsafe {
+                    reach_heap()
+                }
+                return addr
+            }
+        }
     }
     unsafe {
         let to = alloc(new, align)

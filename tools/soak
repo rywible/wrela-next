@@ -132,6 +132,23 @@ def main():
     rc = p.returncode
     out_text = open(SOAK_LOG_FILE, errors="replace").read()
 
+    # Also verify the real browser WebGPU + HTML/CSS/SVG build during background soak so any
+    # Chrome/Dawn regression surfaces via `WARN soak ALERT` without adding latency to `tools/w check`.
+    if rc == 0 and not args.only:
+        web_r = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "w"), "web", "--check"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        with open(SOAK_LOG_FILE, "a") as lf:
+            lf.write("\n--- tools/w web --check ---\n")
+            lf.write(web_r.stdout + web_r.stderr)
+        if web_r.returncode != 0:
+            rc = web_r.returncode
+            out_text += "\nFAIL web: " + (web_r.stderr or web_r.stdout).strip()
+
     lines = [l.strip() for l in out_text.splitlines() if l.strip()]
     fails = [l for l in lines if l.startswith("FAIL ") or "over " in l]
     summary = "all passed" if rc == 0 else (fails[0][:140] if fails else f"exit {rc}")

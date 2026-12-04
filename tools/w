@@ -995,6 +995,25 @@ def cmd_check(args):
         print(f"  png: {gresp['png_out']}")
     if soak_alert:
         print(f"  WARN {soak_alert}")
+    if web_tree_dirty():
+        web_args = argparse.Namespace(
+            scene=args.scene,
+            view=args.view,
+            serve=False,
+            check=True,
+            shot=False,
+            diff=False,
+            stop=False,
+            port=8080,
+            out=None,
+            ref=None,
+            url_suffix="",
+            set=extra_sets,
+            json=args.json,
+        )
+        wrc = cmd_web(web_args)
+        if wrc != 0:
+            return wrc
     return 0
 
 
@@ -2185,6 +2204,95 @@ def cmd_trim(args):
     return 0
 
 
+def web_tree_dirty():
+    """Returns True only when files under `web/` are modified or untracked (~4 ms)."""
+    try:
+        r = subprocess.run(
+            ["git", "status", "--porcelain", "web/"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return r.returncode == 0 and bool(r.stdout.strip())
+    except Exception:
+        return False
+
+
+def cmd_web(args):
+    """COOP/COEP dev server & lazy warm idle-exiting headless Chromium runner (`tools/w web`)."""
+    t0 = time.monotonic()
+    touch_activity()
+    runner = os.path.join(TOOLS, "web_runner.mjs")
+    if getattr(args, "stop", False):
+        r = subprocess.run(["node", runner, "--stop"], cwd=ROOT)
+        return r.returncode
+
+    ensure_binaries()
+    target = target_name()
+    extra_sets = parse_set_args(getattr(args, "set", []))
+    scene = getattr(args, "scene", 21)
+    view = getattr(args, "view", 0)
+    # Browser builds always omit `--tally` so WGSL modules stay clean and compact.
+    _, build_dir = build_key_and_dir(scene, view, target, False, extra_sets)
+    bresp = run_build("game/scenes", build_dir, target, scene, view, tally=False, extra_sets=extra_sets)
+    if not bresp.get("ok"):
+        print_build_errors(bresp)
+        return 1
+
+    if getattr(args, "serve", False):
+        cmd = ["node", runner, "--serve", "--build-dir", os.path.abspath(build_dir), "--port", str(args.port)]
+        return subprocess.run(cmd, cwd=ROOT).returncode
+
+    mode = "--shot" if (getattr(args, "shot", False) or getattr(args, "diff", False)) else "--check"
+    out_png = None
+    if mode == "--shot":
+        out_png = os.path.abspath(args.out or os.path.join(WRELA_HOME, f"web_shot_s{scene}_v{view}.png"))
+    cmd = ["node", runner, mode, "--build-dir", os.path.abspath(build_dir)]
+    if out_png:
+        cmd += ["-o", out_png]
+    if getattr(args, "url_suffix", ""):
+        cmd += ["--url-suffix", args.url_suffix]
+
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        print("FAIL web check", file=sys.stderr)
+        return r.returncode
+    data = json.loads(r.stdout)
+    dt_ms = (time.monotonic() - t0) * 1000.0
+
+    if getattr(args, "diff", False) and out_png:
+        ref_png = args.ref or os.path.join(REFS_DIR, f"web_s{scene}_v{view}.png")
+        os.makedirs(REFS_DIR, exist_ok=True)
+        if not os.path.isfile(ref_png):
+            shutil.copy2(out_png, ref_png)
+            print(f"web diff: saved reference {ref_png} ({dt_ms:.0f} ms)")
+            return 0
+        diff_png = os.path.join(WRELA_HOME, f"web_diff_s{scene}_v{view}.png")
+        metrics = diff_png_files(ref_png, out_png, diff_png, gain=8.0)
+        print(
+            f"web diff s{scene} v{view} ({dt_ms:.0f} ms): PSNR={metrics['psnr']:.2f} dB, "
+            f"MAE={metrics['mae']:.2f}, changed={metrics['pct_changed']:.2f}% -> {diff_png}"
+        )
+        return 0
+
+    if getattr(args, "json", False):
+        print(json.dumps(data, indent=2))
+        return 0
+
+    b = data.get("bundle") or {}
+    h = data.get("host") or {}
+    compile_s = f", compile {h['coldCompileMs']:.0f}ms" if "coldCompileMs" in h else ""
+    vram_s = f", vram {h['vramLiveMib']:.0f}/{h['vramPeakMib']:.0f}MiB" if "vramLiveMib" in h else ""
+    shot_s = f" -> {out_png}" if out_png else ""
+    print(
+        f"PASS web ({dt_ms:.0f} ms) | bundle {b.get('brMib', 0):.2f}/{b.get('budgetMib', 6):.1f}MiB br, "
+        f"COOP/COEP={data.get('crossOriginIsolated')}, errors=0{compile_s}{vram_s}{shot_s}"
+    )
+    return 0
+
+
 def cmd_stop(args):
     stop_gpu_host()
     socks = [daemon_sock_path()]
@@ -2294,6 +2402,21 @@ def main():
     p_trim = sub.add_parser("trim", help="Drop live daemon RAM caches and idle GPU slots without stopping servers")
     p_trim.add_argument("--soft", action="store_true", help="Keep AST/sema caches and the active GPU slot warm")
 
+    p_web = sub.add_parser("web", help="COOP/COEP dev server & lazy warm headless Chromium check/shot/diff")
+    p_web.add_argument("scene", nargs="?", type=int, default=21)
+    p_web.add_argument("view", nargs="?", type=int, default=0)
+    p_web.add_argument("--serve", action="store_true", help="Serve local COOP/COEP browser build")
+    p_web.add_argument("--check", action="store_true", help="Run headless Chromium WebGPU + UI + bundle check")
+    p_web.add_argument("--shot", action="store_true", help="Capture composited canvas + HTML/CSS/SVG PNG")
+    p_web.add_argument("--diff", action="store_true", help="Diff composited browser screenshot against ref")
+    p_web.add_argument("--stop", action="store_true", help="Stop idle headless Chromium")
+    p_web.add_argument("--port", type=int, default=8080)
+    p_web.add_argument("-o", "--out", default=None)
+    p_web.add_argument("--ref", default=None)
+    p_web.add_argument("--url-suffix", default="")
+    p_web.add_argument("--set", action="append", default=[])
+    p_web.add_argument("--json", action="store_true")
+
     sub.add_parser("status", help="Show daemon, warm GPU server, soak, and disk status")
     p_stop = sub.add_parser("stop", help="Stop warm daemon and GPU server")
     p_stop.add_argument("--all", action="store_true", help="Stop daemons for all worktree binaries")
@@ -2314,6 +2437,7 @@ def main():
         "test": cmd_test,
         "prune": cmd_prune,
         "trim": cmd_trim,
+        "web": cmd_web,
         "status": cmd_status,
         "stop": cmd_stop,
     }
