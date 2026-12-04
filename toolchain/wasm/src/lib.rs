@@ -19,6 +19,7 @@
 //!   memory, flushed through `submit` when it fills and when every exported call returns.
 
 mod func;
+pub mod sroa;
 
 use std::collections::HashMap;
 use wasm_encoder::*;

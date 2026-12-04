@@ -16,6 +16,7 @@ pub mod jet;
 mod lipschitz;
 pub mod literal;
 pub mod rev_ad;
+pub mod simd4;
 pub mod tape;
 pub mod taylor2;
 

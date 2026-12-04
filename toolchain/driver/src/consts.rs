@@ -1071,3 +1071,147 @@ fn enclosing_fn(checked: &Checked, s: Span) -> Option<String> {
     }
     best.map(|(_, n)| n)
 }
+
+/// Build-time pre-baked artifact for a static `Kind` (`docs/plans/compiler-architecture.md`
+/// Phase 9.3).
+///
+/// Aggregates all deterministic build-time products of a static field (spatial survey nodes,
+/// 2nd-order Taylor Quadric nodes, 64-bit Tape v2 bytecode, and exact octree-integrated inertial
+/// moments) into a single content-addressed binary blob that loads directly from `const_cache`
+/// at startup in O(1) time without running survey/compile/moment passes at launch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrebakedKindArtifact {
+    /// Stable schema version tag (`1`).
+    pub version: u32,
+    /// Content-addressed SHA-256 digest of the source Kind IR + options.
+    pub source_digest: [u8; 32],
+    /// Quantized octree/BVH survey nodes (64-bit packed records).
+    pub survey_nodes: Vec<u64>,
+    /// 2nd-order Taylor Model Quadric nodes (`[c0, gx, gy, gz, hxx, hyy, hzz, hxy, hxz, hyz, r]`).
+    pub quadric_nodes: Vec<[f32; 11]>,
+    /// Pre-compiled, register-allocated 64-bit Tape v2 bytecode words.
+    pub tape_v2_words: Vec<u64>,
+    /// Exact integrated inertial moments: `[mass, com_x, com_y, com_z, ixx, iyy, izz, ixy, ixz, iyz]`.
+    pub inertial_moments: [f64; 10],
+}
+
+impl PrebakedKindArtifact {
+    pub const MAGIC: [u8; 4] = *b"WPK1";
+    pub const VERSION: u32 = 1;
+
+    /// Computes a deterministic SHA-256 cache key for this pre-baked artifact (for `const_cache`).
+    pub fn cache_key(&self) -> [u8; 32] {
+        let bytes = self.encode_bytes();
+        const_cache::digest(&bytes)
+    }
+
+    /// Deterministically serializes the pre-baked artifact into a compact little-endian byte blob.
+    pub fn encode_bytes(&self) -> Vec<u8> {
+        let cap = 4 + 4 + 32 + 12 + self.survey_nodes.len() * 8
+            + self.quadric_nodes.len() * 44
+            + self.tape_v2_words.len() * 8
+            + 80;
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&Self::MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.source_digest);
+        out.extend_from_slice(&(self.survey_nodes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.quadric_nodes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.tape_v2_words.len() as u32).to_le_bytes());
+        for &w in &self.survey_nodes {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for q in &self.quadric_nodes {
+            for &c in q {
+                out.extend_from_slice(&c.to_bits().to_le_bytes());
+            }
+        }
+        for &w in &self.tape_v2_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for &m in &self.inertial_moments {
+            out.extend_from_slice(&m.to_bits().to_le_bytes());
+        }
+        out
+    }
+
+    /// Decodes a previously serialized [`PrebakedKindArtifact`], returning `None` on corruption or
+    /// version mismatch.
+    pub fn decode_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = pos.checked_add(n)?;
+            let slice = bytes.get(*pos..end)?;
+            *pos = end;
+            Some(slice)
+        };
+        if take(&mut pos, 4)? != Self::MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?);
+        if version != Self::VERSION {
+            return None;
+        }
+        let mut source_digest = [0u8; 32];
+        source_digest.copy_from_slice(take(&mut pos, 32)?);
+        let n_survey = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+        let n_quadric = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+        let n_tape = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+        let mut survey_nodes = Vec::with_capacity(n_survey);
+        for _ in 0..n_survey {
+            survey_nodes.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
+        }
+        let mut quadric_nodes = Vec::with_capacity(n_quadric);
+        for _ in 0..n_quadric {
+            let mut q = [0.0f32; 11];
+            for c in &mut q {
+                *c = f32::from_bits(u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?));
+            }
+            quadric_nodes.push(q);
+        }
+        let mut tape_v2_words = Vec::with_capacity(n_tape);
+        for _ in 0..n_tape {
+            tape_v2_words.push(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
+        }
+        let mut inertial_moments = [0.0f64; 10];
+        for m in &mut inertial_moments {
+            *m = f64::from_bits(u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?));
+        }
+        if pos != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            version,
+            source_digest,
+            survey_nodes,
+            quadric_nodes,
+            tape_v2_words,
+            inertial_moments,
+        })
+    }
+}
+
+#[cfg(test)]
+mod prebake_tests {
+    use super::*;
+
+    #[test]
+    fn prebaked_kind_artifact_round_trips_and_content_hashes_deterministically() {
+        let art = PrebakedKindArtifact {
+            version: PrebakedKindArtifact::VERSION,
+            source_digest: const_cache::digest(b"kind_ir_v1"),
+            survey_nodes: vec![0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
+            quadric_nodes: vec![[0.25, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.001]],
+            tape_v2_words: vec![0x0001_0002_0003_0004, 0x0005_0006_0007_0008],
+            inertial_moments: [4.18879, 0.0, 0.0, 0.0, 1.6755, 1.6755, 1.6755, 0.0, 0.0, 0.0],
+        };
+        let encoded = art.encode_bytes();
+        let decoded = PrebakedKindArtifact::decode_bytes(&encoded).expect("valid blob");
+        assert_eq!(art, decoded);
+        assert_eq!(art.cache_key(), decoded.cache_key());
+        // Corruption detection: flipping a magic byte rejects the blob cleanly.
+        let mut bad = encoded.clone();
+        bad[0] ^= 0xff;
+        assert!(PrebakedKindArtifact::decode_bytes(&bad).is_none());
+    }
+}
