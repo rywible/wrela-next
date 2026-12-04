@@ -146,6 +146,8 @@ pub struct PipelineSummary {
     /// between invocations, all else alike (§18.13): what a table over those numbers could
     /// replace, costliest first. Empty when the compile didn't count it.
     pub few: Vec<Vec<FewCall>>,
+    /// Per-entry-point 7-rate static cost breakdown (`wrela profile --rates`).
+    pub rate_audits: Vec<wrela_ir::rates_opt::RateAudit>,
 }
 
 /// A function an entry point calls with few numbers that vary between invocations (§18.13).
@@ -1598,6 +1600,17 @@ fn summarize(
                             .collect()
                     })
                     .collect(),
+                rate_audits: if !out.module.functions.is_empty() {
+                    wrela_ir::rates_opt::audit_module(&out.module)
+                } else if let Some(pre) = &out.pre_emitted
+                    && !pre.ir_bytes.is_empty()
+                {
+                    wrela_ir::codec::decode_gpu_module(&pre.ir_bytes)
+                        .map(|m| wrela_ir::rates_opt::audit_module(&m))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect();

@@ -37,6 +37,7 @@ pub mod print;
 pub mod proofs;
 pub mod ranges;
 pub mod rates;
+pub mod rates_opt;
 pub mod ray_lift;
 pub mod same;
 pub mod scalarize;

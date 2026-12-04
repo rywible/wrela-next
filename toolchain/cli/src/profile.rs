@@ -69,6 +69,8 @@ struct Args {
     worst: usize,
     /// A relaxed-SIMD build (`--relaxed-simd`), its relaxed module run where the host runs it.
     relaxed_simd: bool,
+    /// Print static 7-rate execution breakdown per pipeline without launching a GPU (`--rates`).
+    rates: bool,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -88,6 +90,7 @@ fn parse(args: &[String]) -> Option<Args> {
         optimize: None,
         worst: 5,
         relaxed_simd: false,
+        rates: false,
     };
     let mut dir = None;
     let mut it = args.iter();
@@ -110,6 +113,7 @@ fn parse(args: &[String]) -> Option<Args> {
             "--serial" => a.serial = true,
             "--worst" => a.worst = it.next()?.parse().ok()?,
             "--relaxed-simd" => a.relaxed_simd = true,
+            "--rates" => a.rates = true,
             "--optimize" => a.optimize = Some(wrela_driver::optimize::Level::parse(it.next()?)?),
             "--json" => a.json = true,
             "--baseline" => a.baseline = Some(PathBuf::from(it.next()?)),
@@ -277,6 +281,24 @@ fn baseline_problem(serial: bool, baseline: &Baseline) -> Option<String> {
 
 pub fn run(args: &[String]) -> ExitCode {
     let Some(a) = parse(args) else { return crate::usage() };
+    if a.rates {
+        let out = wrela_driver::check_pipelines(&a.dir);
+        if out.has_errors() {
+            crate::report(&out, a.json);
+            return ExitCode::from(1);
+        }
+        println!("7-rate static cost audit ({} pipelines):", out.pipelines.len());
+        for p in &out.pipelines {
+            if p.rate_audits.is_empty() {
+                println!("  {:<28} (cached / no IR)", p.entries.join(" + "));
+            } else {
+                for audit in &p.rate_audits {
+                    println!("  {}", audit.format_line());
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
     match run_report(&a) {
         Ok(report) => {
             print!("{report}");

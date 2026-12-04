@@ -115,9 +115,15 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         // Structured SSA (`If::results`, `Loop::iter_args`, `Loop::results`), run fuel-bounded
         // pure-subgraph E-Graph execution optimization, and clean up.
         let ssa_changed = crate::ssa::promote_to_ssa(m, &mut f);
+        let ro_stats = crate::rates_opt::optimize_rates(m, &mut f, &crate::rates_opt::RateOptConfig::default());
         let rl_stats = crate::ray_lift::lift_ray_invariants(m, &mut f);
         let eg_stats = crate::egraph::optimize_execution(m, &mut f);
-        if ssa_changed || rl_stats.dots_lifted > 0 || rl_stats.mats_lifted > 0 || eg_stats.blocks_rewritten > 0 {
+        if ssa_changed
+            || ro_stats.licm_hoisted > 0
+            || rl_stats.dots_lifted > 0
+            || rl_stats.mats_lifted > 0
+            || eg_stats.blocks_rewritten > 0
+        {
             cse(&mut f);
             dce(&mut f);
         }

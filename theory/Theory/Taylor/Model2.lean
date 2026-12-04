@@ -165,7 +165,7 @@ def Model2.mul (a b : Model2) : Model2 :=
 theorem add_sound {a b : Model2} {f g : ℝ → ℝ → ℝ → ℝ}
     (ha : Encloses a f) (hb : Encloses b g) :
     Encloses (a.add b) (fun u0 u1 u2 => f u0 u1 u2 + g u0 u1 u2) := by
-  refine ⟨by linarith [ha.1, hb.1], fun u0 u1 u2 hu => ?_⟩
+  refine ⟨by unfold Model2.add; linarith [ha.1, hb.1], fun u0 u1 u2 hu => ?_⟩
   have heq : (f u0 u1 u2 + g u0 u1 u2) - (a.add b).eval u0 u1 u2 =
       (f u0 u1 u2 - a.eval u0 u1 u2) + (g u0 u1 u2 - b.eval u0 u1 u2) := by
     unfold Model2.add Model2.eval; ring
@@ -243,7 +243,7 @@ theorem mul_sound {a b : Model2} {f g : ℝ → ℝ → ℝ → ℝ}
 theorem widen_sound {a : Model2} {f : ℝ → ℝ → ℝ → ℝ} {δ : ℝ}
     (ha : Encloses a f) (hδ : 0 ≤ δ) :
     Encloses { a with e := a.e + δ } f := by
-  refine ⟨by linarith [ha.1], fun u0 u1 u2 hu => ?_⟩
+  refine ⟨by dsimp; linarith [ha.1], fun u0 u1 u2 hu => ?_⟩
   have := ha.2 u0 u1 u2 hu
   change |f u0 u1 u2 - a.eval u0 u1 u2| ≤ a.e + δ
   linarith
