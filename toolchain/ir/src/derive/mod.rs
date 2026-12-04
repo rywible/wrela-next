@@ -63,6 +63,30 @@ pub struct DeriveCache {
     lipschitz: HashMap<(FuncId, Vec<Bits>, u8), FuncId>,
     /// Clarke-Lipschitz functions being built, to refuse recursion.
     lipschitz_open: Vec<(FuncId, Vec<Bits>, u8)>,
+    /// Functions cloned and rewritten by `egraph::optimize_enclosure` prior to enclosure derivation.
+    enclosure_prepped: HashMap<FuncId, FuncId>,
+}
+
+/// Clones `f` and runs E-Graph enclosure-tightness rewriting (`CostModel::Enclosure`) on the clone
+/// when `target != Target::Strict`, returning `f` unchanged if no enclosure improvement was found.
+fn enclosure_prepped(m: &mut Module, cache: &mut DeriveCache, f: FuncId, target: Target) -> FuncId {
+    if target == Target::Strict {
+        return f;
+    }
+    if let Some(&cached) = cache.enclosure_prepped.get(&f) {
+        return cached;
+    }
+    let mut cloned = m.functions[f.index()].clone();
+    cloned.name = format!("{}_enc", cloned.name);
+    let stats = crate::egraph::optimize_enclosure(m, &mut cloned, None);
+    let res = if stats.blocks_rewritten > 0 {
+        crate::opt::dce(&mut cloned);
+        m.add_function(cloned)
+    } else {
+        f
+    };
+    cache.enclosure_prepped.insert(f, res);
+    res
 }
 
 /// A function of `f`'s captures and `x` (its last parameter) returning `(f32, X)`: `f(x)` and
@@ -128,6 +152,7 @@ pub fn interval(
     box_ty: TypeId,
     interval_ty: TypeId,
 ) -> Result<FuncId> {
+    let f = enclosure_prepped(m, cache, f, target);
     interval::interval(m, cache, f, ncap, target, (box_ty, interval_ty), None)
 }
 
@@ -144,6 +169,7 @@ pub fn affine(
     box_ty: TypeId,
     interval_ty: TypeId,
 ) -> Result<FuncId> {
+    let f = enclosure_prepped(m, cache, f, target);
     affine::affine(m, cache, f, ncap, target, (box_ty, interval_ty))
 }
 
@@ -159,6 +185,7 @@ pub fn affine_form(
     box_ty: TypeId,
     affine_ty: TypeId,
 ) -> Result<FuncId> {
+    let f = enclosure_prepped(m, cache, f, target);
     affine::affine_form(m, cache, f, ncap, target, (box_ty, affine_ty))
 }
 
@@ -172,6 +199,7 @@ pub fn lipschitz(
     target: Target,
     box_ty: TypeId,
 ) -> Result<FuncId> {
+    let f = enclosure_prepped(m, cache, f, target);
     lipschitz::lipschitz(m, cache, f, ncap, target, box_ty)
 }
 

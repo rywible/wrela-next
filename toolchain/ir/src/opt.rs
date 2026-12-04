@@ -112,8 +112,11 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         narrow_loads(m, &mut f);
         dce(&mut f);
         // Promote remaining whole-access scalar/vector/small-struct control-flow locals into
-        // Structured SSA (`If::results`, `Loop::iter_args`, `Loop::results`) and clean up.
-        if crate::ssa::promote_to_ssa(m, &mut f) {
+        // Structured SSA (`If::results`, `Loop::iter_args`, `Loop::results`), run fuel-bounded
+        // pure-subgraph E-Graph execution optimization, and clean up.
+        let ssa_changed = crate::ssa::promote_to_ssa(m, &mut f);
+        let eg_stats = crate::egraph::optimize_execution(m, &mut f);
+        if ssa_changed || eg_stats.blocks_rewritten > 0 {
             cse(&mut f);
             dce(&mut f);
         }
