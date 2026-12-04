@@ -3,4 +3,5 @@ module
 public import Theory.Air.Ball
 public import Theory.Air.Convex
 public import Theory.Air.Step
+public import Theory.Compiler.Rules
 public import Theory.Taylor.Model2

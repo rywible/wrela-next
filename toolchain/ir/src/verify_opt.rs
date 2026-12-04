@@ -1,0 +1,759 @@
+//! Automated Translation Validation & Cross-Target Differential Fuzzing
+//! (`docs/plans/compiler-architecture.md` Phase 11; Pnueli et al. 1998; Lopes et al. PLDI 2021).
+//!
+//! Snapshots pre-pass and post-pass Structured SSA IR across every major compiler pass
+//! (`promote_to_ssa`, `egraph` Exact/Relaxed, `ray_lift`, `rates_opt` LICM, `reg_pressure`,
+//! `tape_v2`, `derive::simd4`, and `derive::taylor2`) and verifies exact bit equality or certified
+//! error containment via [`crate::eval`].
+//!
+//! Also includes a deterministic random field/math IR fuzzer cross-checking `ir::eval`,
+//! `egraph`-optimized IR, 4-wide `simd4` SPMD execution (bit-exact across all 4 lanes), and
+//! 64-bit `Tape v2` bytecode execution.
+
+use crate::derive::simd4::derive_simd4;
+use crate::derive::taylor2::Taylor2;
+use crate::egraph;
+use crate::eval::{EvalMode, EvalValue, eval_function};
+use crate::rates_opt::{RateOptConfig, optimize_rates};
+use crate::ray_lift::lift_ray_invariants;
+use crate::reg_pressure::schedule_register_pressure;
+use crate::ssa::promote_to_ssa;
+use crate::tape::{compile_function as compile_tape_fn, eval_tape_v2};
+use crate::*;
+
+/// Validation outcome for one compiler pass.
+#[derive(Clone, Debug)]
+pub struct PassValidationResult {
+    pub pass_name: String,
+    pub cases_checked: usize,
+    pub max_abs_err: f64,
+    pub passed: bool,
+    pub failure_detail: Option<String>,
+}
+
+/// Complete report produced by `wrela verify-opt`.
+#[derive(Clone, Debug)]
+pub struct ValidationSuiteReport {
+    pub passes: Vec<PassValidationResult>,
+    pub fuzz_programs: usize,
+    pub fuzz_failures: usize,
+    pub first_counterexample: Option<String>,
+}
+
+impl ValidationSuiteReport {
+    pub fn all_passed(&self) -> bool {
+        self.passes.iter().all(|p| p.passed) && self.fuzz_failures == 0
+    }
+}
+
+/// Runs the full automated translation validation suite across all optimization & derivation passes.
+pub fn run_translation_validation() -> Vec<PassValidationResult> {
+    vec![
+        validate_promote_to_ssa(),
+        validate_egraph_exact(),
+        validate_egraph_relaxed(),
+        validate_rates_licm(),
+        validate_reg_pressure_remat(),
+        validate_ray_lift(),
+        validate_tape_v2(),
+        validate_simd4_bit_exact(),
+        validate_taylor2_enclosure(),
+    ]
+}
+
+fn corner_f32s() -> &'static [f32] {
+    &[0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.5, -3.75, 1e-6, -1e-6, 1e-40, 100.0, -100.0, f32::NAN]
+}
+
+fn validate_promote_to_ssa() -> PassValidationResult {
+    let mut m = Module::default();
+    let f32t = m.types.f32();
+    let bt = m.types.bool();
+    let mut f = Function::new("branch_loop_local", vec![Param::value("x", f32t)], Some(f32t));
+    let acc = f.new_local("acc", f32t);
+    let mut b = Vec::new();
+    let x = f.let_(&mut b, f32t, Expr::Param(0));
+    let z = f.let_(&mut b, f32t, Expr::Const(Const::F32(0.0)));
+    let one = f.let_(&mut b, f32t, Expr::Const(Const::F32(1.0)));
+    b.push(Stmt::Store(Place::local(acc), x));
+    let c = f.let_(&mut b, bt, Expr::Binary(BinOp::Gt, x, z));
+    let mut tb = Vec::new();
+    let a1 = f.let_(&mut tb, f32t, Expr::Load(Place::local(acc)));
+    let a1n = f.let_(&mut tb, f32t, Expr::Binary(BinOp::Add, a1, one));
+    tb.push(Stmt::Store(Place::local(acc), a1n));
+    let mut eb = Vec::new();
+    let a2 = f.let_(&mut eb, f32t, Expr::Load(Place::local(acc)));
+    let a2n = f.let_(&mut eb, f32t, Expr::Binary(BinOp::Sub, a2, one));
+    eb.push(Stmt::Store(Place::local(acc), a2n));
+    b.push(Stmt::If { cond: c, then: tb, else_: eb, results: Vec::new() });
+    let fin = f.let_(&mut b, f32t, Expr::Load(Place::local(acc)));
+    b.push(Stmt::Return(Some(fin)));
+    f.body = b;
+    let fid = m.add_function(f);
+
+    let pre = m.clone();
+    let mut func = m.functions[fid.index()].clone();
+    promote_to_ssa(&m, &mut func);
+    m.functions[fid.index()] = func;
+    if let Err(e) = verify(&m) {
+        return PassValidationResult {
+            pass_name: "ssa::promote_to_ssa".into(),
+            cases_checked: 0,
+            max_abs_err: f64::INFINITY,
+            passed: false,
+            failure_detail: Some(format!("post-pass IR failed verify: {e}")),
+        };
+    }
+
+    let mut cases = 0;
+    for &v in corner_f32s() {
+        cases += 1;
+        let a = eval_function(&pre, fid, &[EvalValue::F32(v)], EvalMode::CpuIeee).unwrap();
+        let b = eval_function(&m, fid, &[EvalValue::F32(v)], EvalMode::CpuIeee).unwrap();
+        if !a.value.as_ref().unwrap().bit_eq(b.value.as_ref().unwrap()) {
+            return PassValidationResult {
+                pass_name: "ssa::promote_to_ssa".into(),
+                cases_checked: cases,
+                max_abs_err: f64::INFINITY,
+                passed: false,
+                failure_detail: Some(format!("mismatch on {v}: {a:?} vs {b:?}")),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "ssa::promote_to_ssa".into(),
+        cases_checked: cases,
+        max_abs_err: 0.0,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn build_algebraic_sdf_module(exact: bool) -> (Module, FuncId) {
+    let mut m = Module::default();
+    m.exact = exact;
+    let f32t = m.types.f32();
+    let v3t = m.types.vector_of(Scalar::F32, 3);
+    let mut f = Function::new("sdf_alg", vec![Param::value("p", v3t)], Some(f32t));
+    let mut b = Vec::new();
+    let p = f.let_(&mut b, v3t, Expr::Param(0));
+    let z = f.let_(&mut b, f32t, Expr::Const(Const::F32(0.0)));
+    let one = f.let_(&mut b, f32t, Expr::Const(Const::F32(1.0)));
+    let two = f.let_(&mut b, f32t, Expr::Const(Const::F32(2.0)));
+    let px = f.let_(&mut b, f32t, Expr::Extract(p, 0));
+    let py = f.let_(&mut b, f32t, Expr::Extract(p, 1));
+    let pz = f.let_(&mut b, f32t, Expr::Extract(p, 2));
+    // Redundant identities & algebraic forms for e-graph extraction:
+    let px0 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Add, px, z));
+    let py1 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Mul, py, one));
+    let p2 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Div, pz, two));
+    let len = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Length, vec![p]));
+    let s1 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Sub, len, one));
+    let s2 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Add, px0, py1));
+    let s3 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Add, s2, p2));
+    let out = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Min, vec![s1, s3]));
+    b.push(Stmt::Return(Some(out)));
+    f.body = b;
+    let fid = m.add_function(f);
+    (m, fid)
+}
+
+fn validate_egraph_exact() -> PassValidationResult {
+    let (mut m, fid) = build_algebraic_sdf_module(true);
+    let pre = m.clone();
+    let mut func = m.functions[fid.index()].clone();
+    egraph::optimize_execution(&mut m, &mut func);
+    m.functions[fid.index()] = func;
+    if let Err(e) = verify(&m) {
+        return PassValidationResult {
+            pass_name: "egraph::exact".into(),
+            cases_checked: 0,
+            max_abs_err: f64::INFINITY,
+            passed: false,
+            failure_detail: Some(format!("verify failed: {e}")),
+        };
+    }
+    let mut cases = 0;
+    for &x in &[-2.5, -0.0, 0.0, 1e-40, 1.25, f32::NAN] {
+        for &y in &[-1.0, 0.0, 3.5] {
+            cases += 1;
+            let arg = EvalValue::vec3(x, y, 0.75);
+            let a = eval_function(&pre, fid, std::slice::from_ref(&arg), EvalMode::CpuIeee).unwrap();
+            let b = eval_function(&m, fid, &[arg], EvalMode::CpuIeee).unwrap();
+            if !a.value.as_ref().unwrap().bit_eq(b.value.as_ref().unwrap()) {
+                return PassValidationResult {
+                    pass_name: "egraph::exact".into(),
+                    cases_checked: cases,
+                    max_abs_err: f64::INFINITY,
+                    passed: false,
+                    failure_detail: Some(format!("exact mismatch at ({x},{y}): {a:?} vs {b:?}")),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "egraph::exact".into(),
+        cases_checked: cases,
+        max_abs_err: 0.0,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_egraph_relaxed() -> PassValidationResult {
+    let (mut m, fid) = build_algebraic_sdf_module(false);
+    let pre = m.clone();
+    let mut func = m.functions[fid.index()].clone();
+    egraph::optimize_execution(&mut m, &mut func);
+    m.functions[fid.index()] = func;
+    let mut cases = 0;
+    let mut max_err = 0.0f64;
+    for i in -5..=5 {
+        for j in -3..=3 {
+            cases += 1;
+            let arg = EvalValue::vec3(i as f32 * 0.7, j as f32 * 1.1, (i + j) as f32 * 0.3);
+            let a = eval_function(&pre, fid, std::slice::from_ref(&arg), EvalMode::GpuFtz).unwrap();
+            let b = eval_function(&m, fid, &[arg], EvalMode::GpuFtz).unwrap();
+            let err = a.value.unwrap().max_abs_diff(&b.value.unwrap()).unwrap_or(f64::INFINITY);
+            max_err = max_err.max(err);
+            if err > 1e-4 {
+                return PassValidationResult {
+                    pass_name: "egraph::relaxed".into(),
+                    cases_checked: cases,
+                    max_abs_err: max_err,
+                    passed: false,
+                    failure_detail: Some(format!("relaxed err {err} > 1e-4")),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "egraph::relaxed".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_rates_licm() -> PassValidationResult {
+    let mut m = Module::default();
+    let f32t = m.types.f32();
+    let u32t = m.types.u32();
+    let bt = m.types.bool();
+    let mut f = Function::new(
+        "licm_kernel",
+        vec![Param::value("a", f32t), Param::value("b", f32t)],
+        Some(f32t),
+    );
+    let mut body = Vec::new();
+    let a = f.let_(&mut body, f32t, Expr::Param(0));
+    let bp = f.let_(&mut body, f32t, Expr::Param(1));
+    let zero_u = f.let_(&mut body, u32t, Expr::Const(Const::U32(0)));
+    let one_u = f.let_(&mut body, u32t, Expr::Const(Const::U32(1)));
+    let four_u = f.let_(&mut body, u32t, Expr::Const(Const::U32(4)));
+    let zero_f = f.let_(&mut body, f32t, Expr::Const(Const::F32(0.0)));
+    let i_arg = f.new_value(u32t);
+    let acc_arg = f.new_value(f32t);
+    let res = f.new_value(f32t);
+    let mut lb = Vec::new();
+    let done = f.let_(&mut lb, bt, Expr::Binary(BinOp::Ge, i_arg, four_u));
+    lb.push(Stmt::If {
+        cond: done,
+        then: vec![Stmt::Break(vec![acc_arg])],
+        else_: Vec::new(),
+        results: Vec::new(),
+    });
+    // Loop-invariant computation `a * b + 1.5`:
+    let inv_mul = f.let_(&mut lb, f32t, Expr::Binary(BinOp::Mul, a, bp));
+    let c15 = f.let_(&mut lb, f32t, Expr::Const(Const::F32(1.5)));
+    let inv = f.let_(&mut lb, f32t, Expr::Binary(BinOp::Add, inv_mul, c15));
+    let next_acc = f.let_(&mut lb, f32t, Expr::Binary(BinOp::Add, acc_arg, inv));
+    let next_i = f.let_(&mut lb, u32t, Expr::Binary(BinOp::WrappingAdd, i_arg, one_u));
+    lb.push(Stmt::Continue(vec![next_i, next_acc]));
+    body.push(Stmt::Loop {
+        iter_args: vec![(zero_u, i_arg), (zero_f, acc_arg)],
+        body: lb,
+        continuing: Vec::new(),
+        results: vec![res],
+    });
+    body.push(Stmt::Return(Some(res)));
+    f.body = body;
+    let fid = m.add_function(f);
+
+    let pre = m.clone();
+    let mut func = m.functions[fid.index()].clone();
+    let _ = optimize_rates(&mut m, &mut func, &RateOptConfig::default());
+    m.functions[fid.index()] = func;
+    verify(&m).expect("post-LICM IR valid");
+    let mut cases = 0;
+    for &x in &[-2.0, 0.0, 0.5, 3.25] {
+        for &y in &[-1.5, 0.0, 2.0] {
+            cases += 1;
+            let a_out =
+                eval_function(&pre, fid, &[EvalValue::F32(x), EvalValue::F32(y)], EvalMode::CpuIeee)
+                    .unwrap();
+            let b_out =
+                eval_function(&m, fid, &[EvalValue::F32(x), EvalValue::F32(y)], EvalMode::CpuIeee)
+                    .unwrap();
+            if !a_out.value.unwrap().bit_eq(&b_out.value.unwrap()) {
+                return PassValidationResult {
+                    pass_name: "rates_opt::licm".into(),
+                    cases_checked: cases,
+                    max_abs_err: f64::INFINITY,
+                    passed: false,
+                    failure_detail: Some("LICM mismatch".into()),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "rates_opt::licm".into(),
+        cases_checked: cases,
+        max_abs_err: 0.0,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_reg_pressure_remat() -> PassValidationResult {
+    let (mut m, fid) = build_algebraic_sdf_module(false);
+    let pre = m.clone();
+    let mut func = m.functions[fid.index()].clone();
+    let _ = schedule_register_pressure(&m, &mut func);
+    m.functions[fid.index()] = func;
+    verify(&m).expect("post-remat IR valid");
+    let mut cases = 0;
+    for &x in &[-1.5, 0.0, 2.25] {
+        cases += 1;
+        let arg = EvalValue::vec3(x, x * 0.5, -x);
+        let a = eval_function(&pre, fid, std::slice::from_ref(&arg), EvalMode::CpuIeee).unwrap();
+        let b = eval_function(&m, fid, &[arg], EvalMode::CpuIeee).unwrap();
+        if !a.value.unwrap().bit_eq(&b.value.unwrap()) {
+            return PassValidationResult {
+                pass_name: "reg_pressure::remat".into(),
+                cases_checked: cases,
+                max_abs_err: f64::INFINITY,
+                passed: false,
+                failure_detail: Some("remat mismatch".into()),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "reg_pressure::remat".into(),
+        cases_checked: cases,
+        max_abs_err: 0.0,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_ray_lift() -> PassValidationResult {
+    let (mut m, fid) = build_algebraic_sdf_module(false);
+    let pre = m.clone();
+    let mut func = m.functions[fid.index()].clone();
+    let _ = lift_ray_invariants(&mut m, &mut func);
+    m.functions[fid.index()] = func;
+    verify(&m).expect("post-ray-lift IR valid");
+    let mut cases = 0;
+    for &x in &[-3.0, 0.0, 1.5, 4.0] {
+        cases += 1;
+        let arg = EvalValue::vec3(x, 0.5, -0.25);
+        let a = eval_function(&pre, fid, std::slice::from_ref(&arg), EvalMode::CpuIeee).unwrap();
+        let b = eval_function(&m, fid, &[arg], EvalMode::CpuIeee).unwrap();
+        if !a.value.unwrap().bit_eq(&b.value.unwrap()) {
+            return PassValidationResult {
+                pass_name: "ray_lift".into(),
+                cases_checked: cases,
+                max_abs_err: f64::INFINITY,
+                passed: false,
+                failure_detail: Some("ray_lift mismatch".into()),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "ray_lift".into(),
+        cases_checked: cases,
+        max_abs_err: 0.0,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_tape_v2() -> PassValidationResult {
+    // Compare Tape v2 compiled bytecode vs direct IR evaluation on a CSG sphere+box SDF.
+    let mut m = Module::default();
+    let f32t = m.types.f32();
+    let v3t = m.types.vector_of(Scalar::F32, 3);
+    let mut f = Function::new("csg_sdf", vec![Param::value("p", v3t)], Some(f32t));
+    let mut b = Vec::new();
+    let p = f.let_(&mut b, v3t, Expr::Param(0));
+    let rad = f.let_(&mut b, f32t, Expr::Const(Const::F32(0.8)));
+    let len = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Length, vec![p]));
+    let d1 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Sub, len, rad));
+    let py = f.let_(&mut b, f32t, Expr::Extract(p, 1));
+    let off = f.let_(&mut b, f32t, Expr::Const(Const::F32(0.25)));
+    let d2 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Add, py, off));
+    let d = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Min, vec![d1, d2]));
+    b.push(Stmt::Return(Some(d)));
+    f.body = b;
+    let fid = m.add_function(f);
+
+    let compiled = compile_tape_fn(&m, &m.functions[fid.index()]).expect("tape v2 compile ok");
+
+    let mut cases = 0;
+    let mut max_err = 0.0f64;
+    for ix in -3..=3 {
+        for iy in -3..=3 {
+            cases += 1;
+            let p_arr = [ix as f32 * 0.4, iy as f32 * 0.4, (ix - iy) as f32 * 0.2];
+            let ir_val = eval_function(
+                &m,
+                fid,
+                &[EvalValue::vec3(p_arr[0], p_arr[1], p_arr[2])],
+                EvalMode::CpuIeee,
+            )
+            .unwrap()
+            .value
+            .unwrap()
+            .as_f32()
+            .unwrap();
+            let tape_val = eval_tape_v2(&compiled, p_arr, [0.0; 3])[0];
+            let err = (f64::from(ir_val) - f64::from(tape_val)).abs();
+            max_err = max_err.max(err);
+            if err > 1e-5 {
+                return PassValidationResult {
+                    pass_name: "tape::v2".into(),
+                    cases_checked: cases,
+                    max_abs_err: max_err,
+                    passed: false,
+                    failure_detail: Some(format!(
+                        "tape v2 mismatch at {p_arr:?}: ir={ir_val} vs tape={tape_val}"
+                    )),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::v2".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_simd4_bit_exact() -> PassValidationResult {
+    let mut m = Module::default();
+    let f32t = m.types.f32();
+    let v3t = m.types.vector_of(Scalar::F32, 3);
+    let bt = m.types.bool();
+    let mut f = Function::new("branching_sdf", vec![Param::value("p", v3t)], Some(f32t));
+    let mut b = Vec::new();
+    let p = f.let_(&mut b, v3t, Expr::Param(0));
+    let px = f.let_(&mut b, f32t, Expr::Extract(p, 0));
+    let py = f.let_(&mut b, f32t, Expr::Extract(p, 1));
+    let z = f.let_(&mut b, f32t, Expr::Const(Const::F32(0.0)));
+    let one = f.let_(&mut b, f32t, Expr::Const(Const::F32(1.0)));
+    let half = f.let_(&mut b, f32t, Expr::Const(Const::F32(0.5)));
+    let cond = f.let_(&mut b, bt, Expr::Binary(BinOp::Gt, px, z));
+    let res = f.new_value(f32t);
+    let mut tb = Vec::new();
+    let len = f.let_(&mut tb, f32t, Expr::Builtin(Builtin::Length, vec![p]));
+    let d1 = f.let_(&mut tb, f32t, Expr::Binary(BinOp::Sub, len, one));
+    tb.push(Stmt::Yield(vec![d1]));
+    let mut eb = Vec::new();
+    let ay = f.let_(&mut eb, f32t, Expr::Builtin(Builtin::Abs, vec![py]));
+    let d2 = f.let_(&mut eb, f32t, Expr::Binary(BinOp::Sub, ay, half));
+    eb.push(Stmt::Yield(vec![d2]));
+    b.push(Stmt::If { cond, then: tb, else_: eb, results: vec![res] });
+    b.push(Stmt::Return(Some(res)));
+    f.body = b;
+    let fid = m.add_function(f);
+    let sfid = derive_simd4(&mut m, fid).expect("derive_simd4 ok");
+    verify(&m).expect("simd4 IR valid");
+
+    // Test coherent all-true, coherent all-false, and divergent 4-lane packets!
+    let packets: [[[f32; 3]; 4]; 3] = [
+        [[1.0, 0.2, 0.3], [2.5, -0.4, 0.1], [0.1, 1.0, -2.0], [3.0, 0.0, 0.0]],
+        [[-1.0, 0.2, 0.3], [-0.0, -0.4, 0.1], [-2.0, 1.0, -2.0], [-0.5, 0.0, 0.0]],
+        [[1.0, 0.2, 0.3], [-1.0, -0.4, 0.1], [0.25, 1.0, -2.0], [-0.0, 1e-40, 0.0]],
+    ];
+    let mut cases = 0;
+    for pkt in packets {
+        let soa = EvalValue::Struct(vec![
+            EvalValue::vec4(pkt[0][0], pkt[1][0], pkt[2][0], pkt[3][0]),
+            EvalValue::vec4(pkt[0][1], pkt[1][1], pkt[2][1], pkt[3][1]),
+            EvalValue::vec4(pkt[0][2], pkt[1][2], pkt[2][2], pkt[3][2]),
+        ]);
+        let simd_out = eval_function(&m, sfid, &[soa], EvalMode::CpuIeee).unwrap().value.unwrap();
+        let EvalValue::Vec(lanes) = simd_out else {
+            panic!("simd4 must return vec4<f32>");
+        };
+        for k in 0..4 {
+            cases += 1;
+            let sc = eval_function(
+                &m,
+                fid,
+                &[EvalValue::vec3(pkt[k][0], pkt[k][1], pkt[k][2])],
+                EvalMode::CpuIeee,
+            )
+            .unwrap()
+            .value
+            .unwrap();
+            if !sc.bit_eq(&lanes[k]) {
+                return PassValidationResult {
+                    pass_name: "derive::simd4".into(),
+                    cases_checked: cases,
+                    max_abs_err: f64::INFINITY,
+                    passed: false,
+                    failure_detail: Some(format!(
+                        "lane {k} bit mismatch on {:?}: scalar={sc:?} vs simd4={:?}",
+                        pkt[k], lanes[k]
+                    )),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "derive::simd4".into(),
+        cases_checked: cases,
+        max_abs_err: 0.0,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_taylor2_enclosure() -> PassValidationResult {
+    // Verify Taylor2 enclosure strictly contains every sampled point of f(x,y,z) = (x+0.5)^2 + y*z - 0.3.
+    let center = [0.25f64, -0.5, 0.75];
+    let half = [0.3f64, 0.25, 0.2];
+    let x = Taylor2::axis(0, center[0] - half[0], center[0] + half[0]);
+    let y = Taylor2::axis(1, center[1] - half[1], center[1] + half[1]);
+    let z = Taylor2::axis(2, center[2] - half[2], center[2] + half[2]);
+    let xp = x.add(Taylor2::constant(0.5), Target::Cpu);
+    let model = xp
+        .mul(xp, Target::Cpu)
+        .add(y.mul(z, Target::Cpu), Target::Cpu)
+        .add(Taylor2::constant(-0.3), Target::Cpu);
+    let (lo, hi) = model.range();
+
+    let mut cases = 0;
+    for ix in 0..10 {
+        for iy in 0..10 {
+            for iz in 0..10 {
+                cases += 1;
+                let tx = -1.0 + 2.0 * (ix as f64 / 9.0);
+                let ty = -1.0 + 2.0 * (iy as f64 / 9.0);
+                let tz = -1.0 + 2.0 * (iz as f64 / 9.0);
+                let px = center[0] + tx * half[0];
+                let py = center[1] + ty * half[1];
+                let pz = center[2] + tz * half[2];
+                let exact = (px + 0.5) * (px + 0.5) + py * pz - 0.3;
+                if exact < lo - 1e-12 || exact > hi + 1e-12 {
+                    return PassValidationResult {
+                        pass_name: "derive::taylor2".into(),
+                        cases_checked: cases,
+                        max_abs_err: (lo - exact).max(exact - hi),
+                        passed: false,
+                        failure_detail: Some(format!(
+                            "point {exact} escaped enclosure [{lo}, {hi}]"
+                        )),
+                    };
+                }
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "derive::taylor2".into(),
+        cases_checked: cases,
+        max_abs_err: 0.0,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+/// Deterministic PRNG for reproducible differential fuzzing.
+struct Rng(u64);
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn next_f32(&mut self) -> f32 {
+        let u = (self.next_u64() & 0xffff) as f32 / 65535.0;
+        u * 4.0 - 2.0
+    }
+}
+
+/// Generates `count` random valid Structured SSA field/math programs and cross-checks
+/// `ir::eval` reference vs `egraph` (Exact) vs 4-wide `derive_simd4` (lane-by-lane bit-exact!).
+pub fn run_differential_fuzz(count: usize) -> (usize, Option<String>) {
+    let mut rng = Rng(0x517c_c1b7_2722_0a95);
+    let mut failures = 0usize;
+    let mut first_ce = None;
+
+    for seed in 0..count {
+        let mut m = Module::default();
+        m.exact = true;
+        let f32t = m.types.f32();
+        let v3t = m.types.vector_of(Scalar::F32, 3);
+        let bt = m.types.bool();
+        let mut f = Function::new(format!("fuzz_{seed}"), vec![Param::value("p", v3t)], Some(f32t));
+        let mut b = Vec::new();
+        let p = f.let_(&mut b, v3t, Expr::Param(0));
+        let px = f.let_(&mut b, f32t, Expr::Extract(p, 0));
+        let py = f.let_(&mut b, f32t, Expr::Extract(p, 1));
+        let pz = f.let_(&mut b, f32t, Expr::Extract(p, 2));
+        let mut pool = vec![px, py, pz];
+
+        // Build 4–8 random arithmetic / SDF operations:
+        let n_ops = 4 + (rng.next_u64() as usize % 5);
+        for _ in 0..n_ops {
+            let a = pool[rng.next_u64() as usize % pool.len()];
+            let b_v = pool[rng.next_u64() as usize % pool.len()];
+            let c_const = f.let_(&mut b, f32t, Expr::Const(Const::F32((rng.next_f32() * 0.5).clamp(-2.0, 2.0))));
+            let v = match rng.next_u64() % 7 {
+                0 => f.let_(&mut b, f32t, Expr::Binary(BinOp::Add, a, b_v)),
+                1 => f.let_(&mut b, f32t, Expr::Binary(BinOp::Sub, a, c_const)),
+                2 => f.let_(&mut b, f32t, Expr::Binary(BinOp::Mul, a, c_const)),
+                3 => f.let_(&mut b, f32t, Expr::Builtin(Builtin::Abs, vec![a])),
+                4 => f.let_(&mut b, f32t, Expr::Builtin(Builtin::Min, vec![a, b_v])),
+                5 => f.let_(&mut b, f32t, Expr::Builtin(Builtin::Max, vec![a, b_v])),
+                _ => {
+                    let len = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Length, vec![p]));
+                    f.let_(&mut b, f32t, Expr::Binary(BinOp::Sub, len, c_const))
+                }
+            };
+            pool.push(v);
+        }
+
+        // Optional structured SSA `If` branch with `Yield`:
+        let last = *pool.last().unwrap();
+        let prev = pool[pool.len().saturating_sub(2)];
+        let ret_val = if (rng.next_u64() & 1) == 0 {
+            let thresh = f.let_(&mut b, f32t, Expr::Const(Const::F32(rng.next_f32() * 0.5)));
+            let cond = f.let_(&mut b, bt, Expr::Binary(BinOp::Gt, px, thresh));
+            let res = f.new_value(f32t);
+            let mut tb = Vec::new();
+            let t_v = f.let_(&mut tb, f32t, Expr::Binary(BinOp::Add, last, prev));
+            tb.push(Stmt::Yield(vec![t_v]));
+            let mut eb = Vec::new();
+            let e_v = f.let_(&mut eb, f32t, Expr::Builtin(Builtin::Min, vec![last, prev]));
+            eb.push(Stmt::Yield(vec![e_v]));
+            b.push(Stmt::If { cond, then: tb, else_: eb, results: vec![res] });
+            res
+        } else {
+            last
+        };
+        b.push(Stmt::Return(Some(ret_val)));
+        f.body = b;
+        let fid = m.add_function(f);
+
+        // Target 2: E-Graph Exact optimization
+        let mut m_opt = m.clone();
+        let mut opt_fn = m_opt.functions[fid.index()].clone();
+        egraph::optimize_execution(&mut m_opt, &mut opt_fn);
+        m_opt.functions[fid.index()] = opt_fn;
+        // Target 3: 4-wide SPMD SIMD vectorization
+        let mut m_simd = m.clone();
+        let sfid = derive_simd4(&mut m_simd, fid).expect("fuzz simd4 derive ok");
+        // Target 4: 64-bit Tape v2 bytecode (whenever the random program is branch-free SDF)
+        let compiled_tape = compile_tape_fn(&m, &m.functions[fid.index()]);
+
+        // Evaluate 4 random points in scalar ref, exact egraph, and 1 4-lane simd4 packet:
+        let pts = [
+            [rng.next_f32(), rng.next_f32(), rng.next_f32()],
+            [rng.next_f32(), rng.next_f32(), rng.next_f32()],
+            [rng.next_f32(), rng.next_f32(), rng.next_f32()],
+            [rng.next_f32(), rng.next_f32(), rng.next_f32()],
+        ];
+        let soa = EvalValue::Struct(vec![
+            EvalValue::vec4(pts[0][0], pts[1][0], pts[2][0], pts[3][0]),
+            EvalValue::vec4(pts[0][1], pts[1][1], pts[2][1], pts[3][1]),
+            EvalValue::vec4(pts[0][2], pts[1][2], pts[2][2], pts[3][2]),
+        ]);
+        let simd_res = eval_function(&m_simd, sfid, &[soa], EvalMode::CpuIeee)
+            .unwrap()
+            .value
+            .unwrap();
+        let EvalValue::Vec(lanes) = simd_res else {
+            failures += 1;
+            continue;
+        };
+
+        for k in 0..4 {
+            let arg = EvalValue::vec3(pts[k][0], pts[k][1], pts[k][2]);
+            let ref_v = eval_function(&m, fid, std::slice::from_ref(&arg), EvalMode::CpuIeee)
+                .unwrap()
+                .value
+                .unwrap();
+            let opt_v = eval_function(&m_opt, fid, &[arg], EvalMode::CpuIeee)
+                .unwrap()
+                .value
+                .unwrap();
+            if !ref_v.bit_eq(&opt_v) || !ref_v.bit_eq(&lanes[k]) {
+                failures += 1;
+                if first_ce.is_none() {
+                    first_ce = Some(format!(
+                        "seed={seed} lane={k} pt={:?}: ref={ref_v:?} opt={opt_v:?} simd4={:?}",
+                        pts[k], lanes[k]
+                    ));
+                }
+                break;
+            }
+            if let Ok(ref tape) = compiled_tape {
+                let tv = eval_tape_v2(tape, pts[k], [0.0; 3])[0];
+                let rv = ref_v.as_f32().unwrap();
+                if (f64::from(rv) - f64::from(tv)).abs() > 1e-4 {
+                    failures += 1;
+                    if first_ce.is_none() {
+                        first_ce = Some(format!(
+                            "seed={seed} lane={k} pt={:?}: ref={rv} vs tape_v2={tv}",
+                            pts[k]
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    (failures, first_ce)
+}
+
+/// Runs both translation validation and `fuzz_count` differential fuzzing programs.
+pub fn run_full_suite(fuzz_count: usize) -> ValidationSuiteReport {
+    let passes = run_translation_validation();
+    let (fuzz_failures, first_counterexample) = run_differential_fuzz(fuzz_count);
+    ValidationSuiteReport {
+        passes,
+        fuzz_programs: fuzz_count,
+        fuzz_failures,
+        first_counterexample,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translation_validation_and_2000_program_differential_fuzz_pass_with_zero_mismatches() {
+        let report = run_full_suite(2_000);
+        for p in &report.passes {
+            assert!(
+                p.passed,
+                "translation validation failed for {}: {:?}",
+                p.pass_name, p.failure_detail
+            );
+        }
+        assert_eq!(
+            report.fuzz_failures, 0,
+            "differential fuzz found mismatch: {:?}",
+            report.first_counterexample
+        );
+    }
+}

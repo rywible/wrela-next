@@ -119,6 +119,7 @@ mod test;
 mod tool;
 mod toolchain;
 mod trace;
+mod verify_opt;
 
 pub(crate) fn usage() -> ExitCode {
     let lines = [
@@ -146,6 +147,7 @@ pub(crate) fn usage() -> ExitCode {
         "wrela shaders <build-dir> [--jobs N]",
         "wrela same <package-dir> --against <build-dir> [--set NAME=VALUE]... [--frames n] [--fps f] [--size WxH] [--input <script.json>] [--within x] [--no-gpu] [--json]",
         "wrela suite [fmt | allow | wrela::<package-path>::[<test-name>]] [--workspace <dir>]",
+        "wrela verify-opt [--fuzz N] [--export-lean <path>] [--json]",
         "wrela tool (<package-dir> | <name>) [--read NAME=DIR]... [--write NAME=DIR]... [--secret NAME]... [--net HOST]... [--allow-run NAME[=PATH]]... [--browser] [--timeout S] [--workers N] [--blob-budget B] [-- args...]",
         "wrela --version",
     ];
@@ -230,6 +232,7 @@ fn main() -> ExitCode {
         "context" => query::context(rest),
         "trace" => trace::trace(rest),
         "bisect" => trace::bisect(rest),
+        "verify-opt" => verify_opt::run(rest),
         "--version" | "-V" if rest.is_empty() => {
             println!("{}", version_line());
             ExitCode::SUCCESS
