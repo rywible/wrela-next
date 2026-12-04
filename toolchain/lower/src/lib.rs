@@ -23,6 +23,7 @@ mod instance;
 mod job;
 mod lift;
 mod mem;
+pub mod pack_bindings;
 mod par;
 mod task;
 mod ty;

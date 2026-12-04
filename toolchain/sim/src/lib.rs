@@ -4,6 +4,7 @@ pub mod cache;
 pub mod calibrate;
 pub mod dag;
 pub mod machine;
+pub mod oracle;
 pub mod scheduler;
 pub mod tbdr;
 pub mod vendor;

@@ -127,6 +127,8 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
             cse(&mut f);
             dce(&mut f);
         }
+        // Occupancy-aware live-range rematerialization guided by `wrela-sim` oracle.
+        let _rp = crate::reg_pressure::schedule_register_pressure(m, &mut f);
         // Last: the calls left are the ones a browser's compiler writes out at each place.
         crate::merge_calls::merge_calls(m, &mut f);
         m.functions[i] = f;

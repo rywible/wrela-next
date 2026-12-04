@@ -26,6 +26,7 @@ pub mod primer;
 pub mod query;
 pub mod reach;
 pub mod refactor;
+pub mod schedule_opt;
 pub mod script;
 pub mod shipped;
 pub mod suite;
