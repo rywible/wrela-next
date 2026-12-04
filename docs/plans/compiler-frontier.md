@@ -16,6 +16,7 @@ Commit `faa3381` established a rare compiler baseline across `toolchain/`, `lib/
 2. **Core runtime wiring started in `faa3381`.** WASM multi-value SROA and compacted helper stacks lowered `SCENE 21` live WASM memory from `198.6 MiB` to `104.1 MiB`. `std::derive::{simd4, ray_jet}`, `RayJet`, `Quadric3`, `pack_bindings`, `PrebakedKind` codecs, `lib/std/pack.wrela`, `lib/std/tick.wrela`, and `game/rules/caster.wrela` are now active.
 3. **Large gains remain unharvested.** `SCENE 21` still compiles `116` pipelines, uses `345 / 350 MiB` VRAM, runs `4.2 ms` on `wrela-sim` `m4_air` (`13.0 ms` on `handheld`), and expands tapes on the CPU in `lib/engine/march/store/tape.wrela`. Several passes in `toolchain/ir/` (`tape/`, `rev_ad.rs`, `proofs.rs`, `fuse_passes.rs`, `layout_opt.rs`, `bitpack.rs`) and helpers in `lib/engine/march/` (`fit_quadric3`, `march_convex_jet`) are not yet connected to the primary frame loop.
 4. **Tapes are severely underutilized.** Today a Tape runs only scalar point evaluation as a fallback for `O(1)` pipeline invariance. From first principles, a Tape is a first-class, content-addressed, GPU-resident algebraic program where code is data across GPU, CPU, disk, and network.
+5. **The Engine and the World separate cleanly at the Tape boundary.** The fixed Engine (transport, spatial indexing, memory management, rasterizer, ray-marcher loop, lighting/GI integrator, upscaler, network framing, UI, and the 7-Algebra Tape VM) compiles once into immutable WGSL and thin WASM. Everything that exists or happens inside the World—static geometry, materials, parametric animated bodies, creatures, spells, live destruction, sky/weather/media, force fields, seasonal material reactions, and procedural audio—executes as content-addressed Tapes. New biomes, creatures, spells, and three-month seasons (`docs/lore.md`) stream live from the server as kilobytes of certified Tapes with zero client binary updates and zero shader compilation stutter.
 
 This plan harvests the remaining `faa3381` baseline wins first and then builds eleven frontier systems on top of them:
 
@@ -25,11 +26,11 @@ This plan harvests the remaining `faa3381` baseline wins first and then builds e
 - **Phase 3 (Automatic ISA synthesis and algebraic BVH inside Tapes):** Mine recurring `game/` IR subgraphs to synthesize optimal superinstructions automatically, compile associative CSG `min`/`smin` clusters into an `O(log N)` SAH BVH inside Tape v3, and run cell-local E-Graph re-saturation per survey box.
 - **Phase 4 (Adaptive degree-3 Bernstein/Chebyshev surrogates and Bézier clipping):** Replace 70% to 85% of voxel bricks with certified adaptive-degree (`d in {1, 2, 3}`) Bernstein polynomial nodes intersected analytically along rays with exact `C^inf` normals.
 - **Phase 5 (GPU-resident Tape algebra, live destruction, and tracing-JIT specialization):** Splice and compose Cell Tapes directly on the GPU for infinite-resolution destruction, optimize Tape constants via GPU backprop for automatic LODs, and trace-specialize hot visible cells.
-- **Phase 6 (Sub-200 us in-WASM live spell JIT and zero-knowledge MMO Tape streaming):** Embed a tiny deterministic Tape v3 compiler + safety certifier in game WASM to compile player-spoken spells and duel parries live, and stream constant-folded spell Tapes from the server without leaking the secret season seed (`docs/lore.md` §3).
-- **Phase 7 (4D space-time field compilation):** Factor diffeomorphic domain warps from topology changes to reuse rest-space bricks across motion, derive exact analytical implicit surface velocities for zero-ghosting temporal reprojection, and synthesize zero-tunneling 4D continuous collision detection.
+- **Phase 6 (Sub-200 us in-WASM live spell JIT, zero-knowledge MMO Tape streaming, and seasonal reaction Tapes):** Embed a tiny deterministic Tape v3 compiler + safety certifier in game WASM to compile player-spoken spells and duel parries live, express seasonal material reactions as pure state-transition Tapes, and stream constant-folded world and spell Tapes from the server without leaking the secret season seed (`docs/lore.md` §3).
+- **Phase 7 (4D space-time field compilation and parametric body Tapes):** Factor diffeomorphic domain warps from topology changes so animated bodies and creatures execute as immutable parametric Tapes `f(p, pose[])` reusing rest-space bricks, derive exact analytical implicit surface velocities for zero-ghosting temporal reprojection, and synthesize zero-tunneling 4D continuous collision detection.
 - **Phase 8 (2nd-order differential geometry and automatic implicit differentiation):** Derive Hessians and Weingarten principal curvatures `(k1, k2)` for exact specular anti-aliasing and caustic focusing, and apply the Implicit Function Theorem as a compiler pass for `O(1)`-memory gradients through ray marching, IK, and physics equilibria.
 - **Phase 9 (Symbolic scale-space compilation and analytic control-variate light transport):** Synthesize multiscale `(macro_sdf, subpixel_opacity + SGGX NDF)` fields automatically, integrate polynomial surrogates analytically as zero-variance Monte Carlo control variates, and integrate heterogeneous media optical depth in closed form.
-- **Phase 10 (Universal non-geometry Tapes):** Execute physics/thermal force fields (with automatic CFL timesteps), procedural modal audio (`AudioWorklet` SIMD), and spectral-norm Lipschitz-certified hybrid micro-neural residual fields (`MAT4_ACT`) on the same Tape v3 VM.
+- **Phase 10 (Universal non-geometry Tapes):** Execute sky/weather/media, physics/thermal force fields (with automatic CFL timesteps), procedural modal audio (`AudioWorklet` SIMD), and spectral-norm Lipschitz-certified hybrid micro-neural residual fields (`MAT4_ACT`) on the same Tape v3 VM, completing the Immutable Engine / 100% Tape World boundary.
 - **Phase 11 (Whole-frame VRAM coloring, stability superoptimization, refinement types, and proof-carrying compilation):** Add 2D lifetime-graph VRAM aliasing, divergence-driven warp compaction, numerical-stability E-Graph rewrites with `wrela-sim` DAG extraction, erased refinement types with causal light-cone MMO culling, 4-target real hardware differential fuzzing with `ddmin` shrinking, and machine-checked IEEE-rounded Lean 4 proof certificates.
 
 ## 2. Targets
@@ -49,6 +50,7 @@ All targets hold on desktop Chrome, Safari, and Firefox, on the headless native 
 | Tape VM throughput vs native specialized WGSL | ~25% to 40% | 85% to 95% (warp-binned + accumulator + 4-wide packet) |
 | Complex composite Kind evaluation scaling (`N` parts) | `O(N)` linear tape | `O(log N)` via Tape SAH BVH + cell-local E-Graph collapse |
 | Live spell sentence compile to certified GPU Tape | Not supported | 200 us or less in WASM (`<= 1,200 B` network payload) |
+| New season biomes, creatures, spells, and material reactions | Requires client rebuild | 0 client binary updates and 0 new WebGPU pipelines (100% streamed Tapes) |
 
 ### Memory, bricks, and rendering quality
 
@@ -75,6 +77,9 @@ All targets hold on desktop Chrome, Safari, and Firefox, on the headless native 
 
 | Term | Meaning |
 | --- | --- |
+| Immutable Engine | The fixed compiled WGSL and WASM runtime that owns transport, spatial indexing, VRAM/WASM memory management, lighting/upscaling passes, IO/UI, and the Tape v3 VM. |
+| Tape World | All game content and physical rules expressed as content-addressed Tapes: geometry, materials, parametric bodies, spells, destruction, sky/media, force fields, material reactions, and procedural audio. |
+| Reaction Tape | A pure, deterministic state-transition Tape `(matter_a, matter_b, energy) -> (d_temp, d_phase, new_matter, force)` defining physical and magical matter interactions for a season. |
 | Tape v3 | The 64-bit accumulator-hybrid, warp-binned, subroutine-capable bytecode ISA executed by universal `O(1)` GPU and CPU interpreters. |
 | Accumulator Hybrid | A Tape register architecture where three hardware-pinned registers (`acc`, `tos`, `nos`) satisfy most operands without dynamic register-array indexing. |
 | Subtape | A content-addressed, SHA-256-deduplicated bytecode subroutine invoked via `CALL_SUBTAPE` from multiple Kind or Cell Tapes. |
@@ -106,13 +111,28 @@ Obey `AGENTS.md` and `docs/plans/compiler-architecture.md` §4 in every phase. T
 7. **Protect the sub-second devloop.** Keep warm `tools/w check` at `200 ms` or less and warm daemon + host RSS at `750 MiB` or less. Bound every saturation, mining, BVH, and extraction pass with deterministic fuel caps.
 8. **Keep `@strict` and `@deterministic` bit-exact.** Relaxed algebraic identities, `f16` narrowing, quad coarsening, and neural residual opcodes apply only outside `@strict` and `@deterministic` contracts unless explicitly IEEE-exact.
 9. **Cite every outside method in `docs/citations.md`.** Add every published algorithm, paper, or specification in the same commit that implements it.
+10. **Hold the Immutable Engine / Tape World boundary.** Keep fixed transport, spatial indexing, memory allocators, outer ray-march and lighting loops, network framing, and UI in compiled WGSL and WASM. Express all world geometry, animated bodies, spells, destruction edits, sky/media, force fields, seasonal material reactions, and procedural audio as safety-certified Tapes.
 
 ## 5. Architecture overview
 
-The frontier compiler and Tape stack operate as one unified pipeline across build time, server runtime, client WASM, and WebGPU:
+The frontier compiler enforces a strict split between the **Immutable Engine** (fixed WGSL + fixed WASM plumbing) and the **100% Tape World** (all content and physical/magical rules as content-addressed Tapes):
 
 ```text
-  Wrela Source (.wrela) + Runtime Spell AST (docs/lore.md)
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │  IMMUTABLE ENGINE  (Compiled ONCE: <= 6 WGSL modules + thin WASM)       │
+  │  • Transport, spatial indexing, VRAM/WASM allocators, rasterizer,       │
+  │    ray-marcher, light/GI/upscaler, rollback/net/UI, 7-Algebra Tape VM   │
+  └──────────────────────────────────┬──────────────────────────────────────┘
+                                     │ executes content-addressed Tapes
+                                     ▼
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │  100% TAPE WORLD  (Streamed SHA-256 Data: 300 B – 4 KiB per Tape)       │
+  │  • Static Kinds & Cell Tapes      • Parametric 4D Bodies & Creatures    │
+  │  • Live Spells, Parries & Edits   • Seasonal Material-Reaction Tapes    │
+  │  • Sky, Weather, Media & Forces   • Procedural Modal Audio Tapes        │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+  Wrela Source (.wrela) + Runtime Spell / Reaction AST (docs/lore.md)
         │
         ▼
   syntax ──► sema (effects, borrowck, 5-axis SI units, erased Refinement Types)
@@ -166,11 +186,11 @@ Each phase delivers measurable value on its own and builds directly on the previ
 | 3 | PGO ISA synthesis and Tape SAH BVH | `toolchain/ir/src/tape/isa_mine.rs`, `bvh.rs`, `toolchain/ir/src/egraph.rs` | Compiler-mined superinstructions; `O(log N)` composite Kinds; cell-local E-Graph collapse |
 | 4 | Degree-3 Bernstein surrogates and Bézier clipping | `theory/Theory/Bernstein/`, `toolchain/ir/src/derive/bernstein.rs`, `lib/engine/march/` | Cut 70%–85% of voxel bricks; exact analytical cubics with `C^inf` normals |
 | 5 | GPU Tape algebra, live splicing, and tracing JIT | `lib/engine/march/store/splice.wrela`, `lib/engine/march/store/tape.wrela` | Infinite-resolution GPU destruction; GPU backprop LODs; hot-cell trace specialization |
-| 6 | In-WASM live spell JIT and ZK MMO Tape streaming | `toolchain/tape-jit/`, `game/rules/`, `lib/std/net.wrela` | `<= 200 us` live spell/parry compilation; `<= 1.2 KB` zero-knowledge spell packets |
-| 7 | 4D space-time field compilation | `theory/Theory/Motion/`, `toolchain/ir/src/derive/spacetime.rs`, `lib/engine/march/` | Rest-space animated bricks; exact implicit motion vectors; zero-tunneling CCD |
+| 6 | In-WASM live spell JIT, ZK streaming, and Reaction Tapes | `toolchain/tape-jit/`, `game/rules/`, `lib/std/net.wrela` | `<= 200 us` live spells; `<= 1.2 KB` ZK packets; zero-patch seasonal chemistry |
+| 7 | 4D space-time compilation and parametric body Tapes | `theory/Theory/Motion/`, `toolchain/ir/src/derive/spacetime.rs`, `lib/engine/march/` | Immutable parametric creature Tapes; exact implicit velocity; zero-tunneling CCD |
 | 8 | Weingarten Hessians and Implicit Function AD | `toolchain/ir/src/derive/hessian.rs`, `implicit_ad.rs`, `lib/engine/march/` | Exact curvature specular AA and caustics; `O(1)`-memory solver/ray-march gradients |
 | 9 | Multiscale SGGX and analytic control variates | `toolchain/ir/src/derive/multiscale.rs`, `control_variate.rs`, `lib/engine/matter/medium.wrela` | Sub-pixel SDF-to-SGGX AA; 100x+ MC variance drop; 2–4 step heterogeneous media |
-| 10 | Universal non-geometry Tapes (physics, audio, neural) | `lib/engine/matter/thermal.wrela`, `lib/std/audio.wrela`, `toolchain/ir/src/tape/` | CFL-safe force Tapes; SIMD modal audio Tapes; Lipschitz-certified `MAT4_ACT` hybrids |
+| 10 | Universal non-geometry Tapes (sky, physics, audio, neural) | `lib/engine/matter/`, `lib/std/audio.wrela`, `toolchain/ir/src/tape/` | 100% Tape World boundary: sky/media, CFL force Tapes, SIMD audio, `MAT4_ACT` hybrids |
 | 11 | VRAM coloring, stability superopt, refinements, 4-target fuzz | `toolchain/ir/src/{vram_alias,egraph,verify_opt,lean_export}.rs`, `toolchain/sema/` | `-30%` peak VRAM; Herbie stability -> more `f16`; refinement types; 4-target proof soundness |
 
 ---
@@ -355,14 +375,15 @@ GPU Tape splicing, backprop LOD fitting, and hot-cell trace specialization run l
 
 ---
 
-## 13. Phase 6: sub-200 us in-WASM live spell JIT and zero-knowledge MMO Tape streaming
+## 13. Phase 6: sub-200 us in-WASM live spell JIT, zero-knowledge MMO Tape streaming, and seasonal Reaction Tapes
 
-Goal: make Wrela's core game design (`docs/lore.md` — live spoken spell language, mid-duel parries, and server-sealed season vocabulary) run natively on the compiler's own Tape v3 stack at `120 fps` with zero shader compile stutter.
+Goal: make Wrela's core game design (`docs/lore.md` — live spoken spell language, mid-duel parries, server-sealed season vocabulary, and seasonal magical physics) run natively on the Tape v3 stack at `120 fps` with zero client binary updates and zero shader compile stutter.
 
 ### Check first
 
 1. Add a latency and safety benchmark compiling 1,000 randomly composed spell sentences and duel parry combinations inside WASM, asserting p99 compile time `<= 200 us`, `100%` pass rate on static work/Lipschitz/NaN safety certification, and `<= 1,200 B` compressed payload size.
-2. Add a security/information-leakage test confirming that server-compiled spell Tapes contain zero secret vocabulary seed bytes or un-folded rule tables.
+2. Add a security/information-leakage test confirming that server-compiled spell and reaction Tapes contain zero secret vocabulary seed bytes or un-folded rule tables.
+3. Add a zero-patch content streaming test confirming that a client running an unchanged engine binary loads a newly authored biome Kind, spell, and Reaction Tape from the server with `0` new WebGPU pipelines.
 
 ### Work
 
@@ -370,20 +391,23 @@ Goal: make Wrela's core game design (`docs/lore.md` — live spoken spell langua
    - Factor a `no_std`-compatible subset (`<= 60 KiB` Brotli WASM) of Structured SSA -> fuel-bounded E-Graph (`MAX_ENODES = 512`, `MAX_ITERS = 3`) -> Tape v3 compiler -> Interval/Lipschitz/StaticCost certifier.
    - Compile composed runtime spell ASTs (including live duel parries that combine two spell fields into a third physical interaction, such as lightning through sand producing glowing glass fulgurite) into certified Tape v3 bytecode in `<= 200 us`.
    - Reject or automatically clamp any expression exceeding the static work budget or Lipschitz cap before uploading to the GPU `tapes` buffer.
-2. **Implement Zero-Knowledge Server-to-Client Spell and World Tape Streaming (`lib/std/net.wrela`, `game/rules/`).**
-   - On the authoritative server, bind the secret season vocabulary seed and material resonance constants as compile-time constants into the spell field IR, then run constant folding + partial evaluation + Tape v3 emission.
+2. **Implement Seasonal Material-Reaction Tapes (`lib/engine/matter/edits.wrela`, `game/rules/`).**
+   - Express physical and magical matter interactions as pure deterministic state-transition Tapes `(matter_a, matter_b, energy, temp, charge) -> (d_temp, d_phase, new_matter, impulse)` (for example lightning + sand -> molten glass -> cooling fulgurite shards).
+   - Execute Reaction Tapes identically on server WASM, client prediction WASM, and GPU thermal/contact passes so every three-month season can introduce new elemental chemistry without changing the Immutable Engine binary.
+3. **Implement Zero-Knowledge Server-to-Client World, Spell, and Reaction Tape Streaming (`lib/std/net.wrela`, `game/rules/`).**
+   - On the authoritative server, bind the secret season vocabulary seed and material resonance constants as compile-time constants into the spell or reaction IR, then run constant folding + partial evaluation + Tape v3 emission.
    - Stream the resulting SHA-256-addressed, self-contained physical Tape (`300 B to 1,200 B`, single MTU packet) over WebRTC/WebSocket to nearby clients.
    - Clients verify the Tape's static work budget and `pair_id` header in `<= 10 us`, upload it directly into the live `O(1)` GPU `tapes` buffer, and render full-physics caustics, refraction, melting, and fracture with zero WebGPU pipeline creation and zero exposure of the secret season seed.
 
 ### Done when
 
-`toolchain/tape-jit` runs end-to-end inside client and server WASM for live `game/` duel spells and parries, streaming constant-folded Tapes into the live GPU `tapes` buffer. 1,000 live spell and parry sentences compile in WASM with p99 `<= 200 us`, `<= 60 KiB` WASM size impact, zero GPU pipeline creation at runtime, `<= 1,200 B` network packet size per spell, zero secret-seed leakage, and `100%` pass rate across visual and safety judges.
+`toolchain/tape-jit`, Reaction Tapes, and zero-knowledge Tape streaming run end-to-end inside client and server WASM for live `game/` duel spells, parries, and streamed world Kinds with `0` client binary updates and `0` runtime GPU pipeline creations. 1,000 live spell and parry sentences compile in WASM with p99 `<= 200 us`, `<= 60 KiB` WASM size impact, `<= 1,200 B` network packet size per spell, zero secret-seed leakage, and `100%` pass rate across visual and safety judges.
 
 ---
 
-## 14. Phase 7: 4D space-time field compilation ("motion by structure")
+## 14. Phase 7: 4D space-time field compilation ("motion by structure") and parametric body Tapes
 
-Goal: eliminate per-frame brick re-baking on deforming and animated fields, synthesize mathematically exact temporal motion vectors for implicit surfaces, and guarantee zero-tunneling continuous collision detection for high-speed duel parries.
+Goal: represent all animated bodies and creatures as immutable parametric Tapes `f(p, pose[])`, eliminate per-frame brick re-baking via warp factorization, synthesize exact temporal motion vectors, and guarantee zero-tunneling continuous collision detection for high-speed duel parries.
 
 ### Check first
 
@@ -392,8 +416,9 @@ Goal: eliminate per-frame brick re-baking on deforming and animated fields, synt
 
 ### Work
 
-1. **Implement Symbolic Diffeomorphic Warp Factorization (`toolchain/ir/src/derive/spacetime.rs`).**
-   - Analyze parametric fields `f(p, q)` (pose `q` or time `t`) on Structured SSA to factor coordinate warps `p' = Phi(p, q)` (rigid transforms, bone skinning, bend, twist, wind sway) from intrinsic topology edits (`smin`, fracture, melting).
+1. **Implement Symbolic Diffeomorphic Warp Factorization and Parametric Body Tapes (`toolchain/ir/src/derive/spacetime.rs`, `lib/engine/march/store/tape.wrela`).**
+   - Analyze parametric fields `f(p, q)` (pose vector `q` or time `t`) on Structured SSA to factor coordinate warps `p' = Phi(p, q)` (rigid transforms, bone skinning, bend, twist, cloth sway, wind) from intrinsic topology edits (`smin`, fracture, melting).
+   - Emit animated casters, robes, and creatures as immutable parametric Tape v3 programs whose bytecode never changes; update only their compact per-instance uniform parameter slice each frame.
    - Keep rest-space bricks and Bernstein Surrogates cached in canonical `p'` coordinates and map rays and boxes backward through `Phi^-1` using the compiler-derived Jacobian norm bound `||J_{Phi^-1}||_2`.
    - Enclose non-diffeomorphic deformations over 4D space-time cells `(Box3 x [t0, t1])` via 4D Taylor/Bernstein enclosures so cached survey trees survive multi-frame motion windows cleanly.
 2. **Synthesize Exact Implicit Level-Set Motion Vectors (`std::derive::surface_velocity`).**
@@ -467,20 +492,21 @@ Goal: solve sub-pixel SDF aliasing from first principles via automatic geometry-
 
 ---
 
-## 17. Phase 10: universal non-geometry Tapes — physics force fields, procedural audio, and Lipschitz-certified hybrid neural Tapes
+## 17. Phase 10: universal non-geometry Tapes — sky, media, physics force fields, procedural audio, and hybrid neural Tapes
 
-Goal: extend the universal Tape v3 VM beyond static SDFs so force fields, procedural audio, and compact neural residual fields share the same zero-compile, safety-certified execution engine.
+Goal: complete the Immutable Engine / 100% Tape World boundary by routing sky/weather/media, physics force fields, procedural audio, and spectral-norm Lipschitz-certified neural residual fields onto the same zero-compile Tape v3 VM.
 
 ### Check first
 
 1. Add a CFL stability test verifying that Tape-driven force/thermal fields compute sound maximum wave/advection speeds via Algebra 4 (Interval/Lipschitz) with zero numerical blowups across 10,000 simulation ticks.
 2. Add an `AudioWorklet` benchmark verifying 4-wide WASM SIMD Audio Tape synthesis renders `128` stereo samples at `48 kHz` in `<= 0.15 ms` with zero heap allocations.
 3. Add a Lipschitz soundness test proving that hybrid `MAT4_ACT` neural residual Tapes satisfy exact sphere-tracing reach `v / L` with `0` surface holes.
+4. Add a zero-patch world-swap test confirming that an unchanged Immutable Engine binary loads a complete new scene (sky, media, forces, bodies, props, audio, and reactions) strictly from a content-addressed Tape manifest with `0` new pipelines.
 
 ### Work
 
-1. **Unify Force-Field, Fluid, and Thermal Sources on Tape v3 (`lib/engine/matter/thermal.wrela`, `swarm.wrela`).**
-   - Express wind, gravity wells, spell shockwaves, electrical arcs, and heat sources as Tape v3 programs evaluated on the GPU.
+1. **Unify Sky, Weather, Media, Force-Field, and Thermal Sources on Tape v3 (`lib/engine/matter/{sky,medium,thermal,swarm}.wrela`).**
+   - Express atmospheric scattering profiles, clouds, fog/dust densities, wind, gravity wells, spell shockwaves, electrical arcs, and heat sources as Tape v3 programs evaluated on the GPU.
    - Query Algebra 4 (Interval + Lipschitz) over each simulation grid cell to derive exact CFL-safe per-cell timesteps automatically.
 2. **Compile Procedural Foley and Modal Audio Into Tape v3 (`lib/std/audio.wrela`, `toolchain/wasm/`).**
    - Represent procedural sound and modal impact resonators as pure 1D time fields `s(t) -> f32` compiled into Tape v3 and executed via Algebra 5 (`vec4f` WASM `f32x4` SIMD) inside the browser `AudioWorklet`.
@@ -491,7 +517,7 @@ Goal: extend the universal Tape v3 VM beyond static SDFs so force fields, proced
 
 ### Done when
 
-Force-field Tapes, modal Audio Tapes, and `MAT4_ACT` hybrid Tapes run live across `lib/engine/matter/`, `lib/std/audio.wrela`, browser `AudioWorklet`, and `game/` scenes. Physics/thermal force Tapes maintain zero CFL blowups across 10,000 ticks, Audio Tapes synthesize `128` stereo samples in `<= 0.15 ms` with zero allocations, and hybrid `MAT4_ACT` Tapes pass all `samples`/`still` judges with `0` holes and verified spectral-norm Lipschitz bounds.
+Sky/media Tapes, force-field Tapes, modal Audio Tapes, and `MAT4_ACT` hybrid Tapes run live across `lib/engine/matter/`, `lib/std/audio.wrela`, browser `AudioWorklet`, and `game/` scenes, and an unchanged Immutable Engine binary loads a full alternate world strictly from a Tape manifest with `0` new pipelines. Physics/thermal force Tapes maintain zero CFL blowups across 10,000 ticks, Audio Tapes synthesize `128` stereo samples in `<= 0.15 ms` with zero allocations, and hybrid `MAT4_ACT` Tapes pass all `samples`/`still` judges with `0` holes and verified spectral-norm Lipschitz bounds.
 
 ---
 
@@ -533,6 +559,7 @@ VRAM lifetime coloring, divergence compaction, `CostModel::Stability` + DAG extr
 - **Replacing `wrela_ir` with LLVM, MLIR, Cranelift, or Naga IR.** Excluded. Full mathematical control, sub-second incremental builds, tiny WASM payloads, and direct Lean 4 proof export require owning the full IR stack.
 - **Adding native Metal MSL, Vulkan SPIR-V, or D3D12 HLSL backends.** Excluded. Standard W3C WGSL on WebGPU 1.0 core remains the single GPU backend (`AGENTS.md`).
 - **Compiling WGSL pipelines at runtime per Kind or per player spell.** Excluded. Pipeline count stays strictly `O(1)`; all runtime geometry and spell specialization executes on Tape v3 and Bernstein Surrogates.
+- **Moving Immutable Engine plumbing into the Tape VM.** Excluded. Memory allocators, spatial index structures, outer ray-march and lighting transport loops, WebGPU command encoding, network sockets, authentication, and UI remain compiled native WGSL and WASM because there is only one engine and pointer-heavy plumbing would run `10x to 30x` slower inside a numeric bytecode VM with zero `O(1)` pipeline benefit.
 - **Unbounded neural networks without analytical Lipschitz proofs.** Excluded. Only spectral-norm Lipschitz-certified micro-layers (`MAT4_ACT`) are permitted so sphere-tracing and survey bounds remain mathematically sound.
 - **Unbounded compile-time SMT or autotuning searches during `tools/w check`.** Excluded. Every saturation, mining, BVH, and extraction pass uses strict deterministic fuel caps to protect the `<= 200 ms` devloop.
 
