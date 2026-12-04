@@ -288,7 +288,11 @@ pub(crate) trait Executor: 'static {
     }
     /// Hot reload: forget the old build's resources, and take the new build's pipelines.
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    fn reload(&mut self, _manifest: &Manifest, _shaders: &[Vec<u8>]) -> Result<()> {
+    fn reload(
+        &mut self,
+        _manifest: &Manifest,
+        _shaders: &[std::sync::Arc<[u8]>],
+    ) -> Result<()> {
         Ok(())
     }
 }

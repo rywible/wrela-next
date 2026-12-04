@@ -284,12 +284,9 @@ impl Sight {
             self.last_moving_keys = take next_keys
         }
         let stored_shadow = self.store.seen(eye.at, v.pixel(), self.bias + 5.0)
-        if self.last_moving_keys.len() == 0 {
-            self.march.lights.cast(stored_shadow)
-        } else {
-            let both_shadow = Beside { stored: stored_shadow, moving: matter(moving.field()) }
-            self.march.lights.cast(both_shadow)
-        }
+        let shadow_mask: u32 = if self.last_moving_keys.len() == 0 { 1 } else { 3 }
+        let both_shadow = Beside { stored: stored_shadow, moving: matter(moving.field()), mask: shadow_mask }
+        self.march.lights.cast(both_shadow)
         self.march.radiance.update(stored_shadow, v, self.march.drawn.place, sky.sun(), self.march.sky.maps, self.march.sky.s, self.march.lights.lights.items(), self.march.lights.patches.items(), self.march.lights.depth, self.march.lights.count, self.march.lights.any_switched)
         let store_trans = self.store.has_transmissive()
         let mov_trans = moving.field().field_facts().may_transmit
@@ -306,16 +303,10 @@ impl Sight {
                     }
                 }
             }
-            if store_trans && mov_trans {
-                let stored_caustic = self.store.seen(eye.at, v.pixel(), self.bias + 2.0)
-                let both_caustic = Beside { stored: stored_caustic, moving: matter(moving.field()) }
-                self.march.caustics.update(both_caustic, stored_shadow, v, self.march.drawn.place, self.march.gbuf, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
-            } else if store_trans {
-                let stored_caustic = self.store.seen(eye.at, v.pixel(), self.bias + 2.0)
-                self.march.caustics.update(stored_caustic, stored_shadow, v, self.march.drawn.place, self.march.gbuf, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
-            } else {
-                self.march.caustics.update(moving.field(), stored_shadow, v, self.march.drawn.place, self.march.gbuf, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
-            }
+            let stored_caustic = self.store.seen(eye.at, v.pixel(), self.bias + 2.0)
+            let caustic_mask: u32 = (if store_trans { 1 } else { 0 }) | (if mov_trans { 2 } else { 0 })
+            let both_caustic = Beside { stored: stored_caustic, moving: matter(moving.field()), mask: caustic_mask }
+            self.march.caustics.update(both_caustic, stored_shadow, v, self.march.drawn.place, self.march.gbuf, sky.sun(), self.march.lights.lights.items(), self.march.lights.count, t_lo, t_hi)
             self.march.set_caustics(true)
         } else {
             self.march.set_caustics(false)

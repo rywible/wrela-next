@@ -292,6 +292,12 @@ struct Inner {
     errors: Arc<Mutex<Vec<String>>>,
     lost: Arc<AtomicBool>,
     clock: Option<Arc<ClockState>>,
+    /// Cached `wgpu::ShaderModule`s keyed by `(label, source_hash)` so multi-entry WGSL modules
+    /// are parsed once across all pipelines sharing that module.
+    shader_cache: Mutex<HashMap<(String, u64), ShaderModule>>,
+    /// Cached `BindGroupLayout` + `PipelineLayout` pairs keyed by exact layout entries so
+    /// pipelines with matching bindings share one layout object.
+    bgl_cache: Mutex<HashMap<Vec<LayoutEntry>, BindGroupLayout>>,
 }
 
 #[derive(Clone)]
@@ -521,6 +527,8 @@ impl Device {
             errors,
             lost,
             clock,
+            shader_cache: Mutex::new(HashMap::new()),
+            bgl_cache: Mutex::new(HashMap::new()),
         })))
     }
 
@@ -667,6 +675,9 @@ impl Device {
     }
 
     pub fn create_bind_group_layout(&self, entries: &[LayoutEntry]) -> BindGroupLayout {
+        if let Some(hit) = lock(&self.0.bgl_cache).get(entries) {
+            return hit.clone();
+        }
         let wgpu_entries: Vec<wgpu::BindGroupLayoutEntry> = entries
             .iter()
             .map(|e| {
@@ -734,7 +745,14 @@ impl Device {
                 bind_group_layouts: &[Some(&bgl)],
                 immediate_size: 0,
             });
-        BindGroupLayout { bgl: Arc::new(bgl), pipeline_layout: Arc::new(pipeline_layout) }
+        let built =
+            BindGroupLayout { bgl: Arc::new(bgl), pipeline_layout: Arc::new(pipeline_layout) };
+        let mut cache = lock(&self.0.bgl_cache);
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(entries.to_vec(), built.clone());
+        built
     }
 
     pub fn create_bind_group(
@@ -769,6 +787,12 @@ impl Device {
     }
 
     pub fn create_shader_module(&self, label: &str, source: &[u8]) -> Result<ShaderModule> {
+        let mut h = wrela_abi::hash::StateHash::new();
+        h.update(source);
+        let key = (label.to_string(), h.value());
+        if let Some(hit) = lock(&self.0.shader_cache).get(&key) {
+            return Ok(hit.clone());
+        }
         let text = std::str::from_utf8(source)
             .map_err(|e| Error(format!("{label}: WGSL is not UTF-8: {e}")))?;
         let text = strip_naga30_subgroups_enable(text);
@@ -780,14 +804,22 @@ impl Device {
         if let Some(err) = block_on(guard.pop()) {
             return Err(Error(format!("{label}: {err}")));
         }
-        Ok(ShaderModule { raw: Arc::new(raw) })
+        let module = ShaderModule { raw: Arc::new(raw) };
+        let mut cache = lock(&self.0.shader_cache);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, module.clone());
+        Ok(module)
     }
 
     pub fn with_compile_cache<R>(&self, f: impl FnOnce() -> R) -> R {
         f()
     }
 
-    pub fn flush_pipeline_cache(&self) {}
+    pub fn flush_pipeline_cache(&self) {
+        lock(&self.0.shader_cache).clear();
+    }
 
     pub fn create_compute_pipeline(
         &self,

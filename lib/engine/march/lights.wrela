@@ -16,6 +16,7 @@
 // matter it meets; a surface sees a light where the light's rays toward it passed it
 // (`light_seen`).
 
+use march::store::tape::light_cells_tape
 use matter::matter::{Matter, matter}
 use matter::substance::Substance
 use matter::thermal::luminance
@@ -23,7 +24,7 @@ use matter::world::Things
 use std::collections::Vec
 use std::derive::Box3
 use std::field::{Bound, Field, Live, Physical, Surface}
-use std::gpu::{Append, AppendBuffer, Atomics, DispatchArgs, GlobalId, GpuBuffer, LocalId, R32Float, SharedAtomics, Slots, Texels3d, Texture3d, append_buffer, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
+use std::gpu::{Append, AppendBuffer, Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, LocalId, R32Float, SharedAtomics, Slots, Texels3d, Texture3d, append_buffer, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
@@ -100,7 +101,7 @@ pub fn light_grid(b: Bound) -> LightGrid {
 }
 
 /// Dominant cardinal face bin (0..5: +x, -x, +y, -y, +z, -z) of outward unit normal `n`.
-fn normal_face(n: vec3) -> u32 {
+pub(package) fn normal_face(n: vec3) -> u32 {
     let a = abs(n)
     if a.x >= a.y && a.x >= a.z {
         if n.x >= 0.0 { 0 } else { 1 }
@@ -1428,6 +1429,44 @@ impl Lights {
             return
         }
         self.reduce_field(field, b, -1.0, LIGHT_CELLS)
+        copy(self.one.span(0, 1), out.span_mut(slot, 1))
+        copy(self.one_patches.span(0, PATCHES_PER_LIGHT), out_patches.span_mut(slot * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
+    }
+
+    /// Universal tape-driven light reduction for static store kind `kind` (shifted by `shift`),
+    /// avoiding per-kind `light_cells` pipeline monomorphization.
+    pub fn summed_tape_into(
+        mut self,
+        tapes: GpuSpan<vec4u>,
+        kind: u32,
+        shift: vec3,
+        b: Bound,
+        out: mut GpuBuffer<Light>,
+        out_patches: mut GpuBuffer<LightPatch>,
+        slot: u32,
+    ) {
+        if !(b.radius > 0.0 && b.radius < 1.0e4) {
+            return
+        }
+        label("lights_gathered")
+        let g = light_grid_of(b, LIGHT_CELLS)
+        let cols = g.n.x * g.n.y
+        let total = cols * g.n.z
+        let w = kernel_work(light_cells_tape.bind(tapes: tapes, kind: kind, shift: shift, g: g, stage: 0, first: 0, count: 0, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c))
+        let step = f32(limits().step_work) * 1000.0 * 0.25
+        let per = max(clamp(u32(step / (f32(w) + 200.0)), 64, total) / 64 * 64, 64)
+        for stage in 0..6 {
+            var first: u32 = 0
+            while first < total {
+                let c = min(per, total - first)
+                dispatch(light_cells_tape.bind(tapes: tapes, kind: kind, shift: shift, g: g, stage: stage, first: first, count: c, lit: self.lit.span_mut(first, c), pos_face: self.pos_face.span_mut(first, c), norm_c: self.norm_c.span_mut(first, c)), groups: ((c + 63) / 64, 1, 1))
+                first += per
+            }
+        }
+        dispatch(light_columns.bind(g: g, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), cols_out: mut self.col_moments), over: cols * PATCHES_PER_LIGHT)
+        dispatch(light_rows.bind(g: g, cols: self.col_moments.items(), rows_out: mut self.row_moments), over: g.n.y * PATCHES_PER_LIGHT)
+        dispatch(light_summed.bind(g: g, rows: self.row_moments.items(), tag: -1.0, one: mut self.one), over: 1)
+        dispatch(light_patches_summed.bind(g: g, rows: self.row_moments.items(), one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
         copy(self.one.span(0, 1), out.span_mut(slot, 1))
         copy(self.one_patches.span(0, PATCHES_PER_LIGHT), out_patches.span_mut(slot * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT))
     }

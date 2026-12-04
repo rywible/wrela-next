@@ -1687,7 +1687,9 @@ pub(crate) fn intrinsic(
             | Lang::Filtered
             | Lang::TapeOf
             | Lang::TapeWith
-            | Lang::TapeSized),
+            | Lang::TapeSized
+            | Lang::TapeWithSized
+            | Lang::TapeFilteredSized),
         ) => {
             return crate::derive::call(fl, l, substs, c, ty);
         }

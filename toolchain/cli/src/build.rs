@@ -453,12 +453,21 @@ pub(crate) fn written_by_build(name: &str) -> bool {
                 .or_else(|| n.strip_suffix(".spv"))
         })
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let wgsl_module = name.strip_suffix(".wgsl").is_some_and(|stem| {
+        matches!(
+            stem,
+            "store_core" | "march_core" | "light_core" | "post_core" | "ref_core" | "judge_core"
+        ) || (stem.starts_with("ext_")
+            && stem.len() > 4
+            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
     // A shipped constant's files (`std::io::Shipped`): `files/<dir>/<name>`.
     let shipped = name.strip_prefix("files/").is_some_and(|rest| {
         let parts: Vec<&str> = rest.split('/').collect();
         parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != "..")
     });
     pipeline
+        || wgsl_module
         || shipped
         || name == "game.wasm"
         || name == LINES

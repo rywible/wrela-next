@@ -1177,11 +1177,16 @@ impl Physical for Baked {
 pub struct Beside<M>: Copy + GpuData {
     pub stored: Baked,
     pub moving: Matter<M>,
+    /// Bit 0: include `stored`; bit 1: include `moving` (`3` = both).
+    pub mask: u32,
 }
 
 impl<M: Field<Substance>> Surface for Beside<M> {
     fn distance(self, p: vec3) -> f32 {
-        let ds = self.stored.distance(p)
+        let ds = if (self.mask & 1) != 0 { self.stored.distance(p) } else { 1.0e30 }
+        if (self.mask & 2) == 0 {
+            return ds
+        }
         let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
         if mb >= ds {
             return ds
@@ -1191,7 +1196,10 @@ impl<M: Field<Substance>> Surface for Beside<M> {
     }
 
     fn safe_distance(self, p: vec3, most: f32, _inv_steep: f32) -> f32 {
-        let ds = self.stored.distance(p)
+        let ds = if (self.mask & 1) != 0 { self.stored.distance(p) } else { 1.0e30 }
+        if (self.mask & 2) == 0 {
+            return ds
+        }
         let lim = min(most, ds)
         let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
         if mb >= lim {
@@ -1202,7 +1210,10 @@ impl<M: Field<Substance>> Surface for Beside<M> {
     }
 
     fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
-        let ds = self.stored.distance(p)
+        let ds = if (self.mask & 1) != 0 { self.stored.distance(p) } else { 1.0e30 }
+        if (self.mask & 2) == 0 {
+            return ds
+        }
         let lim = min(most, ds)
         let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
         if mb >= lim {
@@ -1235,8 +1246,8 @@ impl<M: Field<Substance>> Surface for Beside<M> {
     }
 
     fn distance_live(self, p: vec3, live: Live) -> f32 {
-        let ds = self.stored.distance(p)
-        if !live.any(0, self.moving.field.parts()) {
+        let ds = if (self.mask & 1) != 0 { self.stored.distance(p) } else { 1.0e30 }
+        if (self.mask & 2) == 0 || !live.any(0, self.moving.field.parts()) {
             return ds
         }
         let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
@@ -1248,8 +1259,8 @@ impl<M: Field<Substance>> Surface for Beside<M> {
     }
 
     fn ray_step_live(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32, live: Live, _first: u32) -> f32 {
-        let ds = self.stored.distance(p)
-        if !live.any(0, self.moving.field.parts()) {
+        let ds = if (self.mask & 1) != 0 { self.stored.distance(p) } else { 1.0e30 }
+        if (self.mask & 2) == 0 || !live.any(0, self.moving.field.parts()) {
             return ds
         }
         let lim = min(most, ds)
@@ -1268,13 +1279,17 @@ impl<M: Field<Substance>> Surface for Beside<M> {
 
 impl<M: Field<Substance>> Field<Substance> for Beside<M> {
     fn channels(self, p: vec3) -> Substance {
-        let ds = self.stored.distance(p)
-        let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
-        if mb < ds && self.moving.far(p) < ds {
-            self.moving.made_of(p)
-        } else {
-            self.stored.channels(p)
+        if (self.mask & 1) == 0 {
+            return self.moving.made_of(p)
         }
+        let ds = self.stored.distance(p)
+        if (self.mask & 2) != 0 {
+            let mb = self.moving.slope * (length(p - self.moving.held.xyz) - self.moving.held.w)
+            if mb < ds && self.moving.far(p) < ds {
+                return self.moving.made_of(p)
+            }
+        }
+        self.stored.channels(p)
     }
 
     fn channels_filtered(self, p: vec3, _width: vec3) -> Substance {

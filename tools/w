@@ -781,6 +781,55 @@ def fmt_sim_summary(sim_data):
     return " ".join(parts)
 
 
+PIPELINE_BUDGET_MAX = 120
+WGSL_MODULE_BUDGET_MAX = 6
+UNIVERSAL_STORE_PIPELINES = (
+    "store_prep",
+    "store_far",
+    "store_far_buf",
+    "store_thin",
+    "store_stuff",
+    "fin_tile_vs+finish_fs",
+    "mass_cells_tape",
+    "light_cells_tape",
+)
+
+
+def check_pipeline_budget(build_dir):
+    """Verifies Phase 3 WGSL module count, total pipeline budget, and O(1) store invariance."""
+    manifest_path = os.path.join(build_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return True, 0, 0, ""
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, ValueError) as e:
+        return False, 0, 0, f"failed to read manifest.json: {e}"
+    pipes = m.get("pipelines", [])
+    n_pipes = len(pipes)
+    core_mods = sorted(
+        {
+            p.get("shader", "")
+            for p in pipes
+            if p.get("shader", "") and p.get("shader", "") not in ("ref_core.wgsl", "judge_core.wgsl")
+        }
+    )
+    errs = []
+    if len(core_mods) > WGSL_MODULE_BUDGET_MAX:
+        errs.append(f"WGSL modules {len(core_mods)} > budget {WGSL_MODULE_BUDGET_MAX}: {core_mods}")
+    if n_pipes > PIPELINE_BUDGET_MAX:
+        errs.append(f"pipeline count {n_pipes} > budget {PIPELINE_BUDGET_MAX}")
+    counts = {}
+    for p in pipes:
+        nm = p.get("name", "")
+        if nm in UNIVERSAL_STORE_PIPELINES:
+            counts[nm] = counts.get(nm, 0) + 1
+    for nm, cnt in sorted(counts.items()):
+        if cnt > 1:
+            errs.append(f"universal store pipeline `{nm}` duplicated {cnt}x (must be O(1) in kind count)")
+    return (len(errs) == 0), n_pipes, len(core_mods), "\n".join(errs)
+
+
 def cmd_check(args):
     t_total = time.monotonic()
     touch_activity()
@@ -812,6 +861,10 @@ def cmd_check(args):
         return 1
     if not bresp.get("ok"):
         print_build_errors(bresp)
+        return 1
+    pb_ok, n_pipes, n_mods, pb_err = check_pipeline_budget(build_dir)
+    if not pb_ok:
+        print(f"FAIL pipeline-budget:\n{pb_err}", file=sys.stderr)
         return 1
 
     # 2. Overlap dirty shader validation, parallel cached CPU tests, and warm GPU canary frame!
@@ -890,6 +943,8 @@ def cmd_check(args):
                     "swap_ms": round(gresp.get("swap_ms", 0.0), 1),
                     "run_ms": round(gresp.get("run_ms", 0.0), 1),
                     "compiled_pipelines": gresp.get("compiled_pipelines", 0),
+                    "manifest_pipelines": n_pipes,
+                    "wgsl_modules": n_mods,
                     "hot_swapped": gresp.get("hot_swapped", False),
                     "png_out": gresp.get("png_out"),
                     "sim": sim_data,
@@ -903,7 +958,7 @@ def cmd_check(args):
     mode = "hot" if gresp.get("hot_swapped") else "cold"
     sim_str = fmt_sim_summary(sim_data)
     print(
-        f"PASS check ({t_total_ms:.0f} ms) | build {t_build:.0f}ms, tests {total_passed} ok ({t_tests:.0f}ms), "
+        f"PASS check ({t_total_ms:.0f} ms) | build {t_build:.0f}ms ({n_pipes}p/{n_mods}wgsl), tests {total_passed} ok ({t_tests:.0f}ms), "
         f"gpu {mode}/{gresp.get('compiled_pipelines', 0)}p (swap {gresp.get('swap_ms', 0):.0f}ms, run {gresp.get('run_ms', 0):.0f}ms)"
     )
     if sim_str:
@@ -932,6 +987,10 @@ def cmd_shot(args):
     t_build = (time.monotonic() - t_b0) * 1000.0
     if not bresp.get("ok"):
         print_build_errors(bresp)
+        return 1
+    pb_ok, n_pipes, n_mods, pb_err = check_pipeline_budget(build_dir)
+    if not pb_ok:
+        print(f"FAIL pipeline-budget:\n{pb_err}", file=sys.stderr)
         return 1
 
     os.makedirs(os.path.dirname(out_png), exist_ok=True)
@@ -983,6 +1042,10 @@ def cmd_clip(args):
     if not bresp.get("ok"):
         print_build_errors(bresp)
         return 1
+    pb_ok, n_pipes, n_mods, pb_err = check_pipeline_budget(build_dir)
+    if not pb_ok:
+        print(f"FAIL pipeline-budget:\n{pb_err}", file=sys.stderr)
+        return 1
 
     os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
     rpc_req = {
@@ -1028,6 +1091,10 @@ def cmd_perf(args):
     t_build = (time.monotonic() - t_b0) * 1000.0
     if not bresp.get("ok"):
         print_build_errors(bresp)
+        return 1
+    pb_ok, n_pipes, n_mods, pb_err = check_pipeline_budget(build_dir)
+    if not pb_ok:
+        print(f"FAIL pipeline-budget:\n{pb_err}", file=sys.stderr)
         return 1
 
     log_offset = os.path.getsize(SERVE_LOG_FILE) if os.path.isfile(SERVE_LOG_FILE) else 0

@@ -989,7 +989,7 @@ pub(crate) struct Gpu {
     /// What it was made with, kept to make it again on a new device when this one is lost
     /// (`Gpu::recover`): the build, how it times, and each live resource's making.
     manifest: Manifest,
-    shaders: Vec<Vec<u8>>,
+    shaders: Vec<Arc<[u8]>>,
     timing: Timing,
     made: HashMap<u32, Made>,
     device: wrela_gpu::Device,
@@ -1223,18 +1223,19 @@ impl Gpu {
     /// Opens the GPU and builds every pipeline. `shaders[i]` is pipeline `i`'s WGSL source.
     /// `timing` says whether passes are timed, and how; `report`, whether each pipeline built
     /// is reported on stderr ([`crate::pipeline_report`]).
-    pub(crate) fn new(
+    pub(crate) fn new<S: AsRef<[u8]>>(
         manifest: &Manifest,
-        shaders: &[Vec<u8>],
+        shaders: &[S],
         timing: Timing,
         report: bool,
     ) -> Result<Gpu> {
-        Self::new_with_pool(manifest, shaders, timing, report, None)
+        let shared: Vec<Arc<[u8]>> = shaders.iter().map(|s| Arc::<[u8]>::from(s.as_ref())).collect();
+        Self::new_with_pool(manifest, &shared, timing, report, None)
     }
 
     pub(crate) fn new_with_pool(
         manifest: &Manifest,
-        shaders: &[Vec<u8>],
+        shaders: &[Arc<[u8]>],
         timing: Timing,
         report: bool,
         shared_pool: Option<Arc<SharedGpuPool>>,
@@ -1401,7 +1402,7 @@ impl Gpu {
 
     /// Builds the manifest's pipelines, keeping each of the ones it has whose manifest entry
     /// and WGSL are the same.
-    fn take_pipelines(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
+    fn take_pipelines(&mut self, manifest: &Manifest, shaders: &[Arc<[u8]>]) -> Result<()> {
         if self.debug_flag.is_none() && manifest.pipelines.iter().any(|p| p.debug_flag.is_some()) {
             let tally = u64::from(manifest.tally_words.max(1));
             let words = if tally > 1 { tally + DRAWN_MOST * DRAWN_WORDS } else { tally };
@@ -1454,7 +1455,7 @@ impl Gpu {
                 if !self.report && p.conditional {
                     kept.push(Some(builder.stub(p)));
                 } else {
-                    missing.push((p, source.as_slice()));
+                    missing.push((p, source.as_ref()));
                     kept.push(None);
                 }
             } else {
@@ -1485,7 +1486,11 @@ impl Gpu {
 
     /// A fresh program on the same device: only immutable pipelines and upload allocations
     /// survive. In particular, a program that doesn't draw mustn't see the last one's screen.
-    pub(crate) fn restart_build(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
+    pub(crate) fn restart_build(
+        &mut self,
+        manifest: &Manifest,
+        shaders: &[Arc<[u8]>],
+    ) -> Result<()> {
         self.finish_build()?;
         // The screen as a new program's is: SDR, none made, and so the program is told; a window
         // shown HDR is set back at the frame's end unless the program asks it again.
@@ -1508,7 +1513,7 @@ impl Gpu {
     /// Takes the build `manifest` and `shaders` in place of the one whose work
     /// [`Gpu::finish_build`] finished: its pipelines, keeping each of the ones it has that are
     /// the same.
-    pub(crate) fn take_build(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
+    pub(crate) fn take_build(&mut self, manifest: &Manifest, shaders: &[Arc<[u8]>]) -> Result<()> {
         self.manifest = manifest.clone();
         self.shaders = shaders.to_vec();
         self.take_pipelines(manifest, shaders)
@@ -1520,7 +1525,7 @@ impl Gpu {
     pub(crate) fn swap_pipelines_in_place(
         &mut self,
         manifest: &Manifest,
-        shaders: &[Vec<u8>],
+        shaders: &[Arc<[u8]>],
     ) -> Result<()> {
         self.pass = None;
         self.label = None;
@@ -1555,7 +1560,7 @@ impl Gpu {
                 need_built.push(false);
                 pooled.push(None);
             } else {
-                missing.push((p, source.as_slice()));
+                missing.push((p, source.as_ref()));
                 need_built.push(true);
                 pooled.push(None);
             }
@@ -1744,7 +1749,7 @@ impl Builder {
     pub(crate) fn build_all(
         &self,
         manifest: &Manifest,
-        shaders: &[Vec<u8>],
+        shaders: &[Arc<[u8]>],
         have: &HashSet<u64>,
     ) -> Result<Ready> {
         let mut keys = Vec::new();
@@ -1753,7 +1758,7 @@ impl Builder {
             let key = pipeline_key(p, source);
             if !have.contains(&key) && !keys.contains(&key) {
                 keys.push(key);
-                missing.push((p, source.as_slice()));
+                missing.push((p, source.as_ref()));
             }
         }
         let pipelines = keys.into_iter().zip(self.build_many(&missing)?).collect();
@@ -1776,6 +1781,37 @@ impl Builder {
             });
         // A report times each pipeline's build, so they're built one at a time.
         let threads = if self.report { 1 } else { cores.min(jobs.len()) };
+        // Pre-parse each distinct multi-entry WGSL module once in parallel before worker threads
+        // compile pipelines, so `create_shader_module` runs at most once per `.wgsl` file instead of
+        // racing across threads.
+        let features = self.device.features();
+        let mut unique_modules: Vec<(&str, &[u8])> = Vec::new();
+        {
+            let mut seen_mods: HashSet<(&str, usize, u64)> = HashSet::new();
+            for &(p, source) in jobs {
+                if p.requires.iter().any(|f| !features.has(f)) {
+                    continue;
+                }
+                let mut h = StateHash::new();
+                h.update(source);
+                if seen_mods.insert((p.shader.as_str(), source.len(), h.value())) {
+                    unique_modules.push((p.shader.as_str(), source));
+                }
+            }
+        }
+        if unique_modules.len() > 1 && threads > 1 {
+            let mod_next = AtomicUsize::new(0);
+            let mod_threads = threads.min(unique_modules.len());
+            std::thread::scope(|scope| {
+                for _ in 0..mod_threads {
+                    scope.spawn(|| loop {
+                        let i = mod_next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(label, src)) = unique_modules.get(i) else { break };
+                        let _ = self.device.create_shader_module(label, src);
+                    });
+                }
+            });
+        }
         if threads <= 1 {
             let out: Result<Vec<Pipeline>> =
                 jobs.iter().map(|(p, source)| self.build(p, source)).collect();
@@ -4521,7 +4557,7 @@ impl Executor for Gpu {
 
     /// Finishes the old build's work, forgets its resources, and takes the new build's
     /// pipelines. The device, the screen and the rings stay.
-    fn reload(&mut self, manifest: &Manifest, shaders: &[Vec<u8>]) -> Result<()> {
+    fn reload(&mut self, manifest: &Manifest, shaders: &[Arc<[u8]>]) -> Result<()> {
         self.finish_build()?;
         self.take_build(manifest, shaders)
     }

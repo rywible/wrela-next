@@ -725,6 +725,14 @@ fn lower_in(
     // Pipelines: those CPU code records and their stand-ins, then the standalone GPU checks.
     let t_pipes_start = std::time::Instant::now();
     let standins = gpu::add_standins(&mut cx);
+    // Move any pipelines referenced ONLY by `KernelWork` (never dispatched, drawn, or a stand-in)
+    // to the tail of `cx.pipelines` so truncating them after computing their `work` bound never
+    // shifts the indices (or 1-based tally/debug codes) of real runtime pipelines.
+    let real_pipelines = if emit && !wrela_diag::has_errors(&cx.diags) {
+        partition_work_only_pipelines(&mut cx, &mut cpu.m, &standins)
+    } else {
+        cx.pipelines.len()
+    };
     let mut pipelines = lower_pipelines_parallel(&mut cx, &standins, cache);
     gpu::name_uncounted(&mut cx);
     if emit && !wrela_diag::has_errors(&cx.diags) {
@@ -777,6 +785,9 @@ fn lower_in(
                 c.put_hoisted_cpu(key, &cpu.m);
             }
         }
+    }
+    if emit && !wrela_diag::has_errors(&cx.diags) && real_pipelines < pipelines.len() {
+        inline_and_drop_work_only(&mut cpu.m, &mut pipelines, real_pipelines);
     }
     let t_hoist = t_hoist_start.elapsed();
     let t_checks_start = std::time::Instant::now();
@@ -1192,22 +1203,26 @@ fn lower_pipelines_parallel(
     done.into_iter().flatten().collect()
 }
 
-/// Drops the pipelines no dispatch, draw or `kernel_work` in `cpu` names, and numbers the rest in
-/// order.
+/// Drops the pipelines no dispatch, draw or `kernel_work` in `cpu` names, redirects `kernel_work`
+/// queries whose compute kernel is already dispatched (with `over:`/`origin:`) to that dispatched
+/// pipeline so no duplicate never-dispatched shader is compiled, and numbers the rest in order.
 fn recorded_pipelines_only(cx: &mut Cx, cpu: &mut ir::Module) {
+    let mut dispatched = vec![false; cx.pipelines.len()];
     let mut used = vec![false; cx.pipelines.len()];
     // Each render pipeline's targets, from the draws left: one a draw that's gone drew into
     // isn't made.
     let mut targets: Vec<Vec<ir::RenderTarget>> = vec![Vec::new(); cx.pipelines.len()];
     for f in &cpu.functions {
         ir::visit::walk(&f.body, &mut |s| match s.expr() {
-            Some(ir::Expr::Host(
-                ir::HostOp::Dispatch { pipeline, .. } | ir::HostOp::KernelWork { pipeline },
-                _,
-            )) => {
+            Some(ir::Expr::Host(ir::HostOp::Dispatch { pipeline, .. }, _)) => {
+                dispatched[*pipeline as usize] = true;
+                used[*pipeline as usize] = true;
+            }
+            Some(ir::Expr::Host(ir::HostOp::KernelWork { pipeline }, _)) => {
                 used[*pipeline as usize] = true;
             }
             Some(ir::Expr::Host(ir::HostOp::Draw { pipeline, target, .. }, _)) => {
+                dispatched[*pipeline as usize] = true;
                 used[*pipeline as usize] = true;
                 let ts = &mut targets[*pipeline as usize];
                 if !ts.contains(target) {
@@ -1216,6 +1231,25 @@ fn recorded_pipelines_only(cx: &mut Cx, cpu: &mut ir::Module) {
             }
             _ => {}
         });
+    }
+    // Redirect any `KernelWork`-only compute pipeline to a matching dispatched compute pipeline
+    // (same kernel, type arguments, and const arguments; only `over`/`origin` differs).
+    let mut redirect: Vec<u32> = (0..cx.pipelines.len() as u32).collect();
+    for i in 0..cx.pipelines.len() {
+        if used[i] && !dispatched[i]
+            && let PipelineKey::Compute { kernel, substs, consts, .. } = &cx.pipelines[i].0
+            && let Some(j) = (0..cx.pipelines.len()).find(|&j| {
+                dispatched[j]
+                    && matches!(
+                        &cx.pipelines[j].0,
+                        PipelineKey::Compute { kernel: k2, substs: s2, consts: c2, .. }
+                            if k2 == kernel && s2 == substs && c2 == consts
+                    )
+            })
+        {
+            redirect[i] = j as u32;
+            used[i] = false;
+        }
     }
     cx.pipeline_targets = targets;
     if used.iter().all(|&u| u) {
@@ -1237,13 +1271,110 @@ fn recorded_pipelines_only(cx: &mut Cx, cpu: &mut ir::Module) {
                     _,
                 ) = e
             {
-                *pipeline = renumber[*pipeline as usize];
+                *pipeline = renumber[redirect[*pipeline as usize] as usize];
             }
         });
     }
     retain_used(&mut cx.pipelines, &used);
     retain_used(&mut cx.pipeline_sites, &used);
     retain_used(&mut cx.pipeline_targets, &used);
+}
+
+/// Moves pipelines referenced ONLY by `KernelWork` (never dispatched, drawn, or a stand-in) to
+/// the end of `cx.pipelines` and updates `cpu` references. Returns the count of real pipelines
+/// before the work-only tail. Skips reordering when stand-ins are present so stand-in pair indices
+/// remain untouched.
+fn partition_work_only_pipelines(
+    cx: &mut Cx,
+    cpu: &mut ir::Module,
+    standins: &[(u32, u32)],
+) -> usize {
+    if !standins.is_empty() {
+        return cx.pipelines.len();
+    }
+    let n = cx.pipelines.len();
+    let mut real = vec![false; n];
+    for f in &cpu.functions {
+        ir::visit::walk(&f.body, &mut |s| match s.expr() {
+            Some(ir::Expr::Host(
+                ir::HostOp::Dispatch { pipeline, .. } | ir::HostOp::Draw { pipeline, .. },
+                _,
+            )) => {
+                if (*pipeline as usize) < n {
+                    real[*pipeline as usize] = true;
+                }
+            }
+            _ => {}
+        });
+    }
+    let real_count = real.iter().filter(|&&r| r).count();
+    if real_count == n {
+        return n;
+    }
+    let mut order = Vec::with_capacity(n);
+    for (i, &r) in real.iter().enumerate() {
+        if r {
+            order.push(i);
+        }
+    }
+    for (i, &r) in real.iter().enumerate() {
+        if !r {
+            order.push(i);
+        }
+    }
+    let mut renumber = vec![0u32; n];
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        renumber[old_idx] = new_idx as u32;
+    }
+    for f in &mut cpu.functions {
+        ir::visit::walk_mut(&mut f.body, &mut |s| {
+            if let ir::Stmt::Let(_, e) | ir::Stmt::Eval(e) = s
+                && let ir::Expr::Host(
+                    ir::HostOp::Dispatch { pipeline, .. }
+                    | ir::HostOp::Draw { pipeline, .. }
+                    | ir::HostOp::KernelWork { pipeline },
+                    _,
+                ) = e
+            {
+                *pipeline = renumber[*pipeline as usize];
+            }
+        });
+    }
+    let old_pipes: Vec<_> = cx.pipelines.drain(..).map(Some).collect();
+    let mut old_pipes = old_pipes;
+    let mut old_sites: Vec<_> = cx.pipeline_sites.drain(..).map(Some).collect();
+    let mut old_targets: Vec<_> = cx.pipeline_targets.drain(..).map(Some).collect();
+    for &old_idx in &order {
+        cx.pipelines.push(old_pipes[old_idx].take().unwrap());
+        cx.pipeline_sites.push(old_sites[old_idx].take().unwrap());
+        cx.pipeline_targets.push(old_targets[old_idx].take().unwrap());
+    }
+    real_count
+}
+
+/// Replaces `HostOp::KernelWork` targeting the work-only tail (`>= real_pipelines`) with its
+/// compile-time constant `work` bound and drops those never-dispatched probe pipelines before
+/// shader/manifest emission.
+fn inline_and_drop_work_only(
+    cpu: &mut ir::Module,
+    pipelines: &mut Vec<gpu::PipelineOut>,
+    real_pipelines: usize,
+) {
+    for f in &mut cpu.functions {
+        ir::visit::walk_mut(&mut f.body, &mut |s| {
+            if let ir::Stmt::Let(_, e) | ir::Stmt::Eval(e) = s
+                && let ir::Expr::Host(ir::HostOp::KernelWork { pipeline }, _) = *e
+                && (pipeline as usize) >= real_pipelines
+            {
+                let w = pipelines
+                    .get(pipeline as usize)
+                    .and_then(|p| p.work.first().copied().flatten())
+                    .map_or(u32::MAX, |w| u32::try_from(w).unwrap_or(u32::MAX));
+                *e = ir::Expr::Const(ir::Const::U32(w));
+            }
+        });
+    }
+    pipelines.truncate(real_pipelines);
 }
 
 /// E0714 at each dispatch whose size the build knows (every group count a constant of the CPU

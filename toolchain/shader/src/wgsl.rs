@@ -47,6 +47,241 @@ pub fn strip_naga30_subgroups_enable(wgsl: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Merges multiple single-pipeline WGSL sources (emitted by [`write`]) into one multi-entry WGSL
+/// module with deduplicated `enable` directives and shared `_w_*` helpers, prefixing each
+/// fragment's module-scope declarations (`struct`, `var`, `fn`, entry points) so they never
+/// collide. Returns `(merged_wgsl, renamed_entry_points_per_fragment)`.
+///
+/// When `minify` is true, internal module-scope identifiers are compacted and redundant whitespace
+/// is stripped to shrink download and parse time for browser builds.
+pub fn merge_modules(
+    frags: &[(&str, &[String])],
+    minify: bool,
+) -> R<(String, Vec<Vec<String>>)> {
+    use std::collections::{BTreeMap, HashSet};
+
+    if frags.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    if frags.len() == 1 && !minify {
+        return Ok((frags[0].0.to_string(), vec![frags[0].1.to_vec()]));
+    }
+
+    let mut enables: BTreeSet<String> = BTreeSet::new();
+    let mut shared_helpers: BTreeMap<String, String> = BTreeMap::new();
+    let mut bodies: Vec<String> = Vec::with_capacity(frags.len());
+    let mut renamed_eps: Vec<Vec<String>> = Vec::with_capacity(frags.len());
+
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let first_ident_after = |s: &str| -> Option<String> {
+        let s = s.trim_start();
+        let end = s
+            .as_bytes()
+            .iter()
+            .position(|&b| !is_ident_char(b))
+            .unwrap_or(s.len());
+        (end > 0).then(|| s[..end].to_string())
+    };
+    let var_ident = |line: &str| -> Option<String> {
+        let idx = line.find("var")?;
+        let after = &line[idx + 3..];
+        let rest = if let Some(lt) = after.trim_start().strip_prefix('<') {
+            let gt = lt.find('>')?;
+            &lt[gt + 1..]
+        } else {
+            after
+        };
+        first_ident_after(rest)
+    };
+
+    for (slot, (src, eps)) in frags.iter().enumerate() {
+        let mut decls: HashSet<String> = HashSet::new();
+        for ep in *eps {
+            decls.insert(ep.clone());
+        }
+        let mut body = String::with_capacity(src.len());
+        let mut depth: i32 = 0;
+        let mut in_shared_helper: Option<(String, String)> = None;
+
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if let Some((hname, mut hbuf)) = in_shared_helper.take() {
+                hbuf.push_str(trimmed);
+                hbuf.push('\n');
+                for b in trimmed.bytes() {
+                    match b {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                if depth <= 0 {
+                    depth = 0;
+                    shared_helpers.entry(hname).or_insert(hbuf);
+                } else {
+                    in_shared_helper = Some((hname, hbuf));
+                }
+                continue;
+            }
+
+            if depth == 0 {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with("enable ") && trimmed.ends_with(';') {
+                    enables.insert(trimmed.to_string());
+                    continue;
+                }
+                if let Some(after_fn) = trimmed.strip_prefix("fn _w_")
+                    && let Some(suf) = first_ident_after(after_fn)
+                {
+                    let hname = format!("_w_{suf}");
+                    let mut hbuf = String::new();
+                    hbuf.push_str(trimmed);
+                    hbuf.push('\n');
+                    for b in trimmed.bytes() {
+                        match b {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    if depth <= 0 {
+                        depth = 0;
+                        shared_helpers.entry(hname).or_insert(hbuf);
+                    } else {
+                        in_shared_helper = Some((hname, hbuf));
+                    }
+                    continue;
+                }
+                if let Some(after) = trimmed.strip_prefix("struct ")
+                    && let Some(id) = first_ident_after(after)
+                {
+                    decls.insert(id);
+                } else if let Some(after) = trimmed.strip_prefix("fn ")
+                    && let Some(id) = first_ident_after(after)
+                {
+                    decls.insert(id);
+                } else if (trimmed.starts_with("@group(") || trimmed.starts_with("var<"))
+                    && let Some(id) = var_ident(trimmed)
+                {
+                    decls.insert(id);
+                }
+            }
+
+            for b in trimmed.bytes() {
+                match b {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth < 0 {
+                depth = 0;
+            }
+            body.push_str(trimmed);
+            body.push('\n');
+        }
+
+        let mut rename: HashMap<String, String> = HashMap::with_capacity(decls.len());
+        let ep_set: HashSet<&str> = eps.iter().map(String::as_str).collect();
+        let mut sorted_decls: Vec<&String> = decls.iter().collect();
+        sorted_decls.sort();
+        let mut short_idx = 0usize;
+        for name in sorted_decls {
+            let new_name = if ep_set.contains(name.as_str()) || !minify {
+                format!("m{slot}_{name}")
+            } else {
+                let s = format!("m{slot}_{short_idx}");
+                short_idx += 1;
+                s
+            };
+            rename.insert(name.clone(), new_name);
+        }
+
+        let mut new_eps = Vec::with_capacity(eps.len());
+        for ep in *eps {
+            new_eps.push(rename.get(ep).cloned().unwrap_or_else(|| format!("m{slot}_{ep}")));
+        }
+        renamed_eps.push(new_eps);
+
+        let bytes = body.as_bytes();
+        let mut rewritten = String::with_capacity(body.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_char(bytes[i]) {
+                    i += 1;
+                }
+                let tok = &body[start..i];
+                let after_dot = start > 0 && bytes[start - 1] == b'.';
+                if !after_dot && let Some(rep) = rename.get(tok) {
+                    rewritten.push_str(rep);
+                } else {
+                    rewritten.push_str(tok);
+                }
+            } else {
+                rewritten.push(b as char);
+                i += 1;
+            }
+        }
+        if minify {
+            rewritten = minify_wgsl_body(&rewritten);
+        }
+        bodies.push(rewritten);
+    }
+
+    let total_len: usize = bodies.iter().map(String::len).sum::<usize>() + 256;
+    let mut out = String::with_capacity(total_len);
+    for en in enables {
+        out.push_str(&en);
+        out.push('\n');
+    }
+    for (_, hbody) in shared_helpers {
+        if minify {
+            out.push_str(&minify_wgsl_body(&hbody));
+        } else {
+            out.push_str(&hbody);
+        }
+    }
+    for b in bodies {
+        out.push_str(&b);
+    }
+    Ok((out, renamed_eps))
+}
+
+/// Safe whitespace compaction for WGSL emitted by [`Writer`]: removes blank lines and
+/// whitespace around punctuation/binary operators that cannot alter WGSL tokenization.
+fn minify_wgsl_body(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let compacted = t
+            .replace(", ", ",")
+            .replace(": ", ":")
+            .replace(" = ", "=")
+            .replace(" + ", "+")
+            .replace(" * ", "*")
+            .replace(" == ", "==")
+            .replace(" != ", "!=")
+            .replace(" <= ", "<=")
+            .replace(" >= ", ">=")
+            .replace(" && ", "&&")
+            .replace(" || ", "||")
+            .replace(" {", "{")
+            .replace("; ", ";");
+        out.push_str(&compacted);
+        out.push('\n');
+    }
+    out
+}
+
 // ---- names ---------------------------------------------------------------------------------------
 
 fn entry_name(name: &str) -> String {

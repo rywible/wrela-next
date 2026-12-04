@@ -28,7 +28,11 @@ pub(crate) fn call(
         Lang::Filtered => DeriveKind::Filtered,
         Lang::LiftGradient | Lang::LiftJacobian => DeriveKind::Literals,
         Lang::LiftReads => DeriveKind::Reads,
-        Lang::TapeOf | Lang::TapeWith | Lang::TapeSized => DeriveKind::Tape,
+        Lang::TapeOf
+        | Lang::TapeWith
+        | Lang::TapeSized
+        | Lang::TapeWithSized
+        | Lang::TapeFilteredSized => DeriveKind::Tape,
         _ => DeriveKind::ValueAndGradient,
     };
     let Some(Repr::Callable(callable, srcs)) = fl.callable_arg(&c.args[0]) else {
@@ -51,9 +55,14 @@ pub(crate) fn call(
             (which, ty.map(|t| fl.concrete(t)))
         }
         DeriveKind::Reads => (fl.cx.checked.program.types.unit, ty.map(|t| fl.concrete(t))),
-        DeriveKind::Tape => {
-            (fl.concrete(ty?), if lang == Lang::TapeWith { substs.first().copied() } else { None })
-        }
+        DeriveKind::Tape => (
+            fl.concrete(ty?),
+            if matches!(lang, Lang::TapeWith | Lang::TapeWithSized | Lang::TapeFilteredSized) {
+                substs.last().copied()
+            } else {
+                None
+            },
+        ),
         DeriveKind::ValueAndGradient => {
             (substs[0], if lang == Lang::ValueGradientWith { substs.get(1).copied() } else { None })
         }

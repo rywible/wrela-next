@@ -402,7 +402,7 @@ fn same_build(log: &TickLog, build: u64) -> Result<(), ReplayError> {
 struct Build {
     manifest: Manifest,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    shaders: Vec<Vec<u8>>,
+    shaders: Vec<std::sync::Arc<[u8]>>,
     /// FNV-1a 64 of the WASM: which build a tick log is for.
     wasm_hash: u64,
     compiled: program::Compiled,
@@ -475,7 +475,18 @@ fn driven_build(build: &BuildDir, shaders: bool, code: &CodeFor) -> Result<Build
     let manifest = Manifest::parse(&text(file("manifest.json")?, "manifest.json")?)?;
     let wasm = file(&manifest.wasm)?;
     let shaders = if shaders {
-        manifest.pipelines.iter().map(|p| file(&p.shader)).collect::<Result<_>>()?
+        let mut cache: std::collections::HashMap<String, std::sync::Arc<[u8]>> = Default::default();
+        let mut out = Vec::with_capacity(manifest.pipelines.len());
+        for p in &manifest.pipelines {
+            if let Some(bytes) = cache.get(&p.shader) {
+                out.push(std::sync::Arc::clone(bytes));
+            } else {
+                let bytes: std::sync::Arc<[u8]> = file(&p.shader)?.into();
+                cache.insert(p.shader.clone(), std::sync::Arc::clone(&bytes));
+                out.push(bytes);
+            }
+        }
+        out
     } else {
         Vec::new()
     };
@@ -503,16 +514,24 @@ fn read_build(
     dir: &Path,
     shaders: bool,
     relaxed: bool,
-) -> Result<(Manifest, Vec<u8>, Vec<Vec<u8>>)> {
+) -> Result<(Manifest, Vec<u8>, Vec<std::sync::Arc<[u8]>>)> {
     let text = |name: &str| read_file(dir, name, |path| std::fs::read_to_string(path));
     let manifest = chosen(Manifest::parse(&text("manifest.json")?)?, relaxed);
     let wasm = read_file(dir, &manifest.wasm, |path| std::fs::read(path))?;
     let shaders = if shaders {
-        manifest
-            .pipelines
-            .iter()
-            .map(|p| read_file(dir, &p.shader, |path| std::fs::read(path)))
-            .collect::<Result<Vec<_>>>()?
+        let mut cache: std::collections::HashMap<String, std::sync::Arc<[u8]>> = Default::default();
+        let mut out = Vec::with_capacity(manifest.pipelines.len());
+        for p in &manifest.pipelines {
+            if let Some(bytes) = cache.get(&p.shader) {
+                out.push(std::sync::Arc::clone(bytes));
+            } else {
+                let bytes: std::sync::Arc<[u8]> =
+                    read_file(dir, &p.shader, |path| std::fs::read(path))?.into();
+                cache.insert(p.shader.clone(), std::sync::Arc::clone(&bytes));
+                out.push(bytes);
+            }
+        }
+        out
     } else {
         Vec::new()
     };

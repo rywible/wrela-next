@@ -290,6 +290,7 @@ fn marched<M: Field<Substance>>(
     half: f32,
     grows: f32,
     steps: u32,
+    max_steps: u32,
     track: bool,
     tan: f32,
     cone: f32,
@@ -310,9 +311,11 @@ fn marched<M: Field<Substance>>(
     var mt: f32 = 0.0
     var mlow: f32 = 0.0
     var mwide: f32 = 0.0
-    var i: u32 = 0
-    while i < steps && what == MARCHING {
-        i += 1
+    let lim = min(steps, max_steps)
+    for i in 0..max_steps {
+        if i >= lim || what != MARCHING {
+            break
+        }
         if t > end && mwide == 0.0 {
             what = MISSED
         } else {
@@ -889,8 +892,8 @@ fn eye_round<M: Field<Substance>>(
     tile_live: [u32],
     cw: u32,
     begun: u32,
-    steps: const u32,
-    use_live: const bool,
+    steps: u32,
+    use_live: bool,
 ) -> vec4 {
     let px = u32(pixel.position.x)
     let py = u32(pixel.position.y)
@@ -934,7 +937,7 @@ fn eye_round<M: Field<Substance>>(
         return s
     }
     let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
-    let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, max_steps: 256, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
     if what_of(r) == MISSED && met > 0.0 {
         return state(met, 0, HIT, false, MET, 1.0)
     }
@@ -956,8 +959,8 @@ fn eye_tile_round<M: Field<Substance>>(
     width: u32,
     height: u32,
     cw: u32,
-    steps: const u32,
-    use_live: const bool,
+    steps: u32,
+    use_live: bool,
     out: mut Texels<Rgba32Float>,
     lid: LocalId,
     wid: WorkgroupId,
@@ -979,7 +982,7 @@ fn eye_tile_round<M: Field<Substance>>(
     let live = if use_live { read_tile_live(tile_live, tx + ty * cw) } else { ALL_LIVE }
     let d = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
     let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
-    var r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    var r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, max_steps: 256, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
     if what_of(r) == MISSED && met > 0.0 {
         r = state(met, 0, HIT, false, MET, 1.0)
     }
@@ -1029,8 +1032,8 @@ fn coarse_round<M: Field<Substance>>(
     tile_end: [u32],
     cw: u32,
     begun: u32,
-    steps: const u32,
-    use_live: const bool,
+    steps: u32,
+    use_live: bool,
 ) -> vec4 {
     let tx = u32(pixel.position.x)
     let ty = u32(pixel.position.y)
@@ -1056,7 +1059,7 @@ fn coarse_round<M: Field<Substance>>(
     }
     let cone = TILE_REACH * footprint(v)
     let end = min(min(w.span(v.at, d).y, FAR), cap)
-    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live)
+    marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, max_steps: 256, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live)
 }
 
 /// The tiles of `TILE` x `TILE` pixels whose rays are still marching after a round (`state`),
@@ -1402,8 +1405,8 @@ fn sun_round<M: Field<Substance>>(
     way: vec3,
     tan: f32,
     most: f32,
-    steps: const u32,
-    use_live: const bool,
+    steps: u32,
+    use_live: bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -1484,7 +1487,7 @@ fn sun_round<M: Field<Substance>>(
     if what_of(s) != MARCHING {
         return s
     }
-    let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 256, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
     if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
         let sh = w.m.made_of_surface(o + way * r.x)
         if sh.transmission > 0.85 && sh.ior < 1.04 {
@@ -1521,8 +1524,8 @@ fn sun_tile_round<M: Field<Substance>>(
     way: vec3,
     tan: f32,
     most: f32,
-    steps: const u32,
-    use_live: const bool,
+    steps: u32,
+    use_live: bool,
     out: mut Texels<Rgba32Float>,
     lid: LocalId,
     wid: WorkgroupId,
@@ -1594,7 +1597,7 @@ fn sun_tile_round<M: Field<Substance>>(
             s = state(first, 0, MARCHING, false, first, 1.0)
         }
     }
-    var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 256, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
     if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
         let sh = w.m.made_of_surface(o + way * r.x)
         if sh.transmission > 0.85 && sh.ior < 1.04 {
@@ -1716,7 +1719,7 @@ fn sun_carry_cs<M: Field<Substance>>(
     way: vec3,
     tan: f32,
     most: f32,
-    steps: const u32,
+    steps: u32,
     carry_out: mut Slots<vec4>,
     id: GlobalId,
 ) {
@@ -1745,7 +1748,7 @@ fn sun_carry_cs<M: Field<Substance>>(
     let fp = footprint(v) * at.w
     let o = v.at + v.ray(vec2(f32(sx) + 0.5, f32(sy) + 0.5)) * at.w + at.xyz * (fp * w.steep())
     let end = min(min(w.span(o, way).y, FAR), most)
-    carry_out[id] = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false)
+    carry_out[id] = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 32, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false)
 }
 
 /// Combines half-res Bayer-jittered store + moving sun shadows into one compact `Rgba16Float`
@@ -2048,11 +2051,11 @@ fn lit<M: Field<Substance>>(
     smp: Sampler,
     gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
-    given: const bool,
+    given: bool,
     sun_vis: Texture<Rgba16Float>,
     sun_ox: u32,
     sun_oy: u32,
-    two: const bool,
+    two: bool,
     lights: [Light],
     light_patches: [LightPatch],
     lights_n: u32,
@@ -2065,9 +2068,9 @@ fn lit<M: Field<Substance>>(
     tile_live: [u32],
     tile_lights: [u32],
     cw: u32,
-    has_bump: const bool,
-    has_med: const bool,
-    use_live: const bool,
+    has_bump: bool,
+    has_med: bool,
+    use_live: bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -2456,13 +2459,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     smp: Sampler,
     gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
-    given: const bool,
-    two: const bool,
-    store_trans: const bool,
+    given: bool,
+    two: bool,
+    store_trans: bool,
     tile_live: [u32],
     cw: u32,
-    has_med: const bool,
-    use_live: const bool,
+    has_med: bool,
+    use_live: bool,
 ) -> vec4 {
     let x = u32(pixel.position.x)
     let y = u32(pixel.position.y)
@@ -3559,22 +3562,10 @@ impl MarchSight {
         for s in 0..slices {
             let first = s * chunk
             if half {
-                if steps == 32 {
-                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_half_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 32, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
-                } else if steps == 16 {
-                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_half_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 16, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
-                } else {
-                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_half_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 8, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
-                }
+                dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_half_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: steps, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
                 dispatch(sun_carry_scatter_buf.bind(carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, carry_out: self.carry_out.items(), out_tex: mut self.sun_half_b), groups: self.pack_scatter.at(s), most: safe_groups)
             } else {
-                if steps == 32 {
-                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 32, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
-                } else if steps == 16 {
-                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 16, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
-                } else {
-                    dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: 8, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
-                }
+                dispatch(sun_carry_cs.bind(w: w, v: v, place: self.drawn.place, prev_tex: self.sun_b, carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, stride: stride, ox: ox, oy: oy, way: star.way, tan: t_tan, most: 1.0e9, steps: steps, carry_out: mut self.carry_out), groups: self.pack_scatter.at(s), most: safe_groups)
                 dispatch(sun_carry_scatter_buf.bind(carry_pixels: self.edge_pixels.items(), carry_count: self.edge_count.items(), max_edges: max_carry, first: first, chunk: chunk, carry_out: self.carry_out.items(), out_tex: mut self.sun_b), groups: self.pack_scatter.at(s), most: safe_groups)
             }
         }
@@ -3754,7 +3745,7 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
-        self.draw_in_shadowed_live(NoLive {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
+        self.draw_in_shadowed_live::<7, NoLive, W, O, D, S, L>(NoLive {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
     }
 
     /// As `draw`, with compile-time tile-frustum live-child pruning enabled for moving worlds drawn
@@ -3768,7 +3759,7 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
-        self.draw_in_shadowed_live(UseLive {}, world, NoOccluder {}, NoOccluder {}, NoMedium {}, sky, look, eye, width, height)
+        self.draw_in_shadowed_live::<1, UseLive, W, NoOccluder, NoMedium, S, L>(UseLive {}, world, NoOccluder {}, NoOccluder {}, NoMedium {}, sky, look, eye, width, height)
     }
 
     /// As `draw_in_shadowed`, with compile-time tile-frustum live-child pruning enabled for moving
@@ -3785,10 +3776,10 @@ impl MarchSight {
         width: u32,
         height: u32,
     ) {
-        self.draw_in_shadowed_live(UseLive {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
+        self.draw_in_shadowed_live::<4, UseLive, W, O, D, S, L>(UseLive {}, world, occ, occ_coarse, medium, sky, look, eye, width, height)
     }
 
-    fn draw_in_shadowed_live<LM: LiveMode, W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
+    fn draw_in_shadowed_live<const STAGES: u32, LM: LiveMode, W: World, O: Field<Substance> + Copy + GpuData, D: Medium, S: Sky, L: Look>(
         mut self,
         _lm: LM,
         world: W,
@@ -3806,10 +3797,10 @@ impl MarchSight {
         let width = max(screen_w / self.scale, 1)
         let height = max(screen_h / self.scale, 1)
         self.sized(width, height)
-        let eye_stage = self.stages & 1 != 0
-        let sun_stage = self.stages & 2 != 0
-        let light_stage = self.stages & 4 != 0
-        if eye_stage {
+        let eye_stage = (STAGES & 1 != 0) && (self.stages & 1 != 0)
+        let sun_stage = (STAGES & 2 != 0) && (self.stages & 2 != 0)
+        let light_stage = (STAGES & 4 != 0) && (self.stages & 4 != 0)
+        if (STAGES & 1) != 0 && eye_stage {
             self.frames += 1
         }
         self.sky.sync(sky)
@@ -3984,7 +3975,7 @@ impl MarchSight {
             sp.end()
         }
         }
-        if sun_stage {
+        if (STAGES & 2) != 0 && sun_stage {
         // The rays toward the sun.
         label("march_sun")
         let star = sky.sun()
@@ -4070,7 +4061,7 @@ impl MarchSight {
         }
         }
         let sun_last_a = self.sun_last_a
-        if light_stage {
+        if (STAGES & 4) != 0 && light_stage {
         let star = sky.sun()
         // What the next frame starts from: this frame's surfaces and sun rays.
         if self.stages == 7 {
@@ -4315,33 +4306,7 @@ fn banded_eye<M: Field<Substance>>(
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
-        if use_live {
-            if steps == 256 {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 256, use_live: true), vertices: 3)
-            } else if steps == 128 {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 128, use_live: true), vertices: 3)
-            } else if steps == 64 {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 64, use_live: true), vertices: 3)
-            } else if steps == 32 {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 32, use_live: true), vertices: 3)
-            } else if steps == 16 {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 16, use_live: true), vertices: 3)
-            } else {
-                draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 8, use_live: true), vertices: 3)
-            }
-        } else if steps == 256 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 256, use_live: false), vertices: 3)
-        } else if steps == 128 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 128, use_live: false), vertices: 3)
-        } else if steps == 64 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 64, use_live: false), vertices: 3)
-        } else if steps == 32 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 32, use_live: false), vertices: 3)
-        } else if steps == 16 {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 16, use_live: false), vertices: 3)
-        } else {
-            draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: 8, use_live: false), vertices: 3)
-        }
+        draw(pass, cover, eye_round.bind(w: w, v: v, prev: prev, coarse: coarse, last: last, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, begun: round, steps: steps, use_live: use_live), vertices: 3)
     }
 }
 
@@ -4363,33 +4328,7 @@ fn banded_coarse<M: Field<Substance>>(
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
-        if use_live {
-            if steps == 256 {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 256, use_live: true), vertices: 3)
-            } else if steps == 128 {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 128, use_live: true), vertices: 3)
-            } else if steps == 64 {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 64, use_live: true), vertices: 3)
-            } else if steps == 32 {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 32, use_live: true), vertices: 3)
-            } else if steps == 16 {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 16, use_live: true), vertices: 3)
-            } else {
-                draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 8, use_live: true), vertices: 3)
-            }
-        } else if steps == 256 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 256, use_live: false), vertices: 3)
-        } else if steps == 128 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 128, use_live: false), vertices: 3)
-        } else if steps == 64 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 64, use_live: false), vertices: 3)
-        } else if steps == 32 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 32, use_live: false), vertices: 3)
-        } else if steps == 16 {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 16, use_live: false), vertices: 3)
-        } else {
-            draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: 8, use_live: false), vertices: 3)
-        }
+        draw(pass, cover, coarse_round.bind(w: w, v: v, prev: prev, tile_live: tile_live, tile_end: tile_end, cw: cw, begun: round, steps: steps, use_live: use_live), vertices: 3)
     }
 }
 
@@ -4422,33 +4361,7 @@ fn banded_sun<M: Field<Substance>>(
 ) {
     for k in 0..band_count(b, height) {
         band(pass, k, b, width, height)
-        if use_live {
-            if steps == 256 {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 256, use_live: true), vertices: 3)
-            } else if steps == 128 {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 128, use_live: true), vertices: 3)
-            } else if steps == 64 {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 64, use_live: true), vertices: 3)
-            } else if steps == 32 {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 32, use_live: true), vertices: 3)
-            } else if steps == 16 {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 16, use_live: true), vertices: 3)
-            } else {
-                draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 8, use_live: true), vertices: 3)
-            }
-        } else if steps == 256 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 256, use_live: false), vertices: 3)
-        } else if steps == 128 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 128, use_live: false), vertices: 3)
-        } else if steps == 64 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 64, use_live: false), vertices: 3)
-        } else if steps == 32 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 32, use_live: false), vertices: 3)
-        } else if steps == 16 {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 16, use_live: false), vertices: 3)
-        } else {
-            draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: 8, use_live: false), vertices: 3)
-        }
+        draw(pass, cover, sun_round.bind(w: w, v: v, place: place, prev: prev, last_place: last_place, last_sun: last_sun, again: again, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, cw: cw, stride: stride, ox: ox, oy: oy, begun: round, way: way, tan: tan, most: most, steps: steps, use_live: use_live), vertices: 3)
     }
 }
 
@@ -4473,33 +4386,7 @@ fn dispatched_eye<M: Field<Substance>>(
 ) {
     for k in 0..slices {
         let first_tile = k * per
-        if use_live {
-            if steps == 256 {
-                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 256, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 128 {
-                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 128, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 64 {
-                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 64, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 32 {
-                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 32, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 16 {
-                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 16, use_live: true, out: mut out), groups: args.at(k))
-            } else {
-                dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 8, use_live: true, out: mut out), groups: args.at(k))
-            }
-        } else if steps == 256 {
-            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 256, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 128 {
-            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 128, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 64 {
-            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 64, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 32 {
-            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 32, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 16 {
-            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 16, use_live: false, out: mut out), groups: args.at(k))
-        } else {
-            dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: 8, use_live: false, out: mut out), groups: args.at(k))
-        }
+        dispatch(eye_tile_round.bind(w: w, v: v, prev: prev, last: last, again: again, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, steps: steps, use_live: use_live, out: mut out), groups: args.at(k))
     }
 }
 
@@ -4535,37 +4422,11 @@ fn dispatched_sun<M: Field<Substance>>(
 ) {
     for k in 0..slices {
         let first_tile = k * per
-        if use_live {
-            if steps == 256 {
-                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 256, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 128 {
-                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 128, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 64 {
-                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 64, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 32 {
-                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 32, use_live: true, out: mut out), groups: args.at(k))
-            } else if steps == 16 {
-                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 16, use_live: true, out: mut out), groups: args.at(k))
-            } else {
-                dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 8, use_live: true, out: mut out), groups: args.at(k))
-            }
-        } else if steps == 256 {
-            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 256, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 128 {
-            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 128, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 64 {
-            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 64, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 32 {
-            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 32, use_live: false, out: mut out), groups: args.at(k))
-        } else if steps == 16 {
-            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 16, use_live: false, out: mut out), groups: args.at(k))
-        } else {
-            dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: 8, use_live: false, out: mut out), groups: args.at(k))
-        }
+        dispatch(sun_tile_round.bind(w: w, v: v, place: place, prev: prev, store_sun: store_sun, again: again, begun: begun, stride: stride, ox: ox, oy: oy, live_shift: live_shift, spheres: spheres, n_spheres: n_spheres, tile_live: tile_live, tiles: tiles, first_tile: first_tile, width: width, height: height, cw: cw, way: way, tan: tan, most: most, steps: steps, use_live: use_live, out: mut out), groups: args.at(k))
     }
 }
 
-/// Draws the banded lighting pass into `lp`, specializing `lit` on `(given, two, do_bump, has_med)`.
+/// Draws the banded lighting pass into `lp`, passing warp-uniform mode flags to one `lit` pipeline.
 fn draw_lit_pass<M: Field<Substance>>(
     lp: std::gpu::Pass<Rgba16Float>,
     w: Asked<M>,
@@ -4602,48 +4463,14 @@ fn draw_lit_pass<M: Field<Substance>>(
     width: u32,
     height: u32,
 ) {
+    let use_live = given && two
     for k in 0..band_count(lb, height) {
         band(lp, k, lb, width, height)
-        if has_med {
-            if given {
-                if two {
-                    if do_bump {
-                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: true), vertices: 3)
-                    } else {
-                        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: true), vertices: 3)
-                    }
-                } else if do_bump {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
-                } else {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
-                }
-            } else if do_bump {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: true, use_live: false), vertices: 3)
-            } else {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: true, use_live: false), vertices: 3)
-            }
-        } else if given {
-            if two {
-                if do_bump {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: true), vertices: 3)
-                } else {
-                    draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: true, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: true), vertices: 3)
-                }
-            } else if do_bump {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
-            } else {
-                draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
-            }
-        } else if do_bump {
-            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: true, has_med: false, use_live: false), vertices: 3)
-        } else {
-            draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: false, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: false, has_med: false, use_live: false), vertices: 3)
-        }
+        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med, use_live: use_live), vertices: 3)
     }
 }
 
-/// Draws the active-tile transmissive refraction pass into `rp`, specializing `refract_glass` on
-/// `(given, two, has_med)` and touching ONLY tiles listed by `refract_tiles_listed`.
+/// Draws the active-tile transmissive refraction pass into `rp`, touching ONLY tiles listed by `refract_tiles_listed`.
 fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
     rp: std::gpu::Pass<Rgba16Float>,
     w: Asked<M>,
@@ -4668,31 +4495,7 @@ fn draw_refract_pass<M: Field<Substance>, O: Field<Substance>>(
     store_trans: bool,
     has_med: bool,
 ) {
-    if has_med {
-        if given {
-            if two {
-                if store_trans {
-                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
-                } else {
-                    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: true), indirect: args.at(0), cull: Cull::None)
-                }
-            } else {
-                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
-            }
-        } else {
-            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: true, use_live: false), indirect: args.at(0), cull: Cull::None)
-        }
-    } else if given {
-        if two {
-            if store_trans {
-                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
-            } else {
-                draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: true, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: true), indirect: args.at(0), cull: Cull::None)
-            }
-        } else {
-            draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: true, two: false, store_trans: true, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
-        }
-    } else {
-        draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: false, two: false, store_trans: false, tile_live: tile_live, cw: cw, has_med: false, use_live: false), indirect: args.at(0), cull: Cull::None)
-    }
+    let use_live = given && two
+    let st = given && (!two || store_trans)
+    draw(rp, tile_quad.bind(tiles: tiles, inv_size: inv_size), refract_glass.bind(w: w, occ: occ, med_tex: med_tex, med_depth: med_depth, v: v, hdr_in: hdr_in, place: place, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, two: two, store_trans: st, tile_live: tile_live, cw: cw, has_med: has_med, use_live: use_live), indirect: args.at(0), cull: Cull::None)
 }

@@ -73,6 +73,7 @@ const F2U: u32 = 59;
 const PCG: u32 = 60;
 const IMAD: u32 = 61;
 const BOXNOISE3: u32 = 62;
+const WX: u32 = 63;
 
 /// What a tape is of: a function of its captures (`ncap` of them) and the point, returning an
 /// `f32` (with `with`, an `(f32, T)`), into a tape of type `tape`, built by `fns`.
@@ -149,6 +150,15 @@ pub(super) fn tape(
     if m.types.get(x_ty) != &TypeDef::Vector(Scalar::F32, 3) {
         return Err(Error::not_tapeable("a tape is of a function of a `vec3`"));
     }
+    let two_inputs = func.params.len() == xi + 2;
+    if two_inputs {
+        let w_ty = func.params[xi + 1].ty;
+        if m.types.get(w_ty) != &TypeDef::Vector(Scalar::F32, 3) {
+            return Err(Error::not_tapeable(
+                "a filtered tape takes two `vec3` inputs `(point, width)`",
+            ));
+        }
+    }
     let ret = func.ret.ok_or_else(|| Error::internal("a field returns nothing"))?;
     let f32 = m.types.f32();
     match (with, m.types.get(ret)) {
@@ -163,6 +173,9 @@ pub(super) fn tape(
     }
     let mut mask = vec![0; func.params.len()];
     mask[xi] = all_bits(&m.types, x_ty);
+    if two_inputs {
+        mask[xi + 1] = all_bits(&m.types, x_ty);
+    }
     let d = derive(m, cache, f, mask.clone(), lay, false)?;
     let returns = returns_active(m, cache, f, mask, Mode::Interval) != 0;
     let mut params = func.params.clone();
@@ -193,7 +206,28 @@ pub(super) fn tape(
     };
     let by_ref = func.params[xi].by_ref;
     args.push(pass(&mut g, &mut body, x_value, by_ref, "x"));
-    args.push(pass(&mut g, &mut body, x_regs, by_ref, "x_regs"));
+    if two_inputs {
+        let mut wcoords = Vec::new();
+        for k in 0..3u32 {
+            let r = emit(
+                &mut g,
+                &m.types,
+                &mut body,
+                &tp,
+                lay,
+                Push::One(OpArgs::leaf(WX + k, None)),
+            )?;
+            wcoords.push(r);
+        }
+        let w_regs = g.let_(&mut body, x_ty, Expr::Construct(x_ty, wcoords));
+        let w_value = g.let_(&mut body, x_ty, Expr::Zero(x_ty));
+        let w_by_ref = func.params[xi + 1].by_ref;
+        args.push(pass(&mut g, &mut body, w_value, w_by_ref, "w"));
+        args.push(pass(&mut g, &mut body, x_regs, by_ref, "x_regs"));
+        args.push(pass(&mut g, &mut body, w_regs, w_by_ref, "w_regs"));
+    } else {
+        args.push(pass(&mut g, &mut body, x_regs, by_ref, "x_regs"));
+    }
     args.push(Arg::Place(tp.clone()));
     let dret = m.functions[d.index()].ret.ok_or_else(|| Error::internal("no result"))?;
     let r = g.let_(&mut body, dret, Expr::Call(d, args));
@@ -1423,6 +1457,30 @@ impl Tp<'_> {
         i: ValueId,
         ty: TypeId,
     ) -> Result<ValueId> {
+        if let TypeDef::Struct { fields, .. } = self.m.types.get(ty).clone() {
+            let mut fregs = Vec::with_capacity(fields.len());
+            for (fi, (_, fty)) in fields.iter().enumerate() {
+                let felems: Vec<ValueId> = elems
+                    .iter()
+                    .map(|&e| self.val(out, *fty, Expr::Extract(e, fi as u32)))
+                    .collect();
+                fregs.push(self.table(out, &felems, i, *fty)?);
+            }
+            let rt = reg_ty(&mut self.m.types, ty)?;
+            return Ok(self.val(out, rt, Expr::Construct(rt, fregs)));
+        }
+        if let TypeDef::Array(ety, n) = self.m.types.get(ty).clone() {
+            let mut eregs = Vec::with_capacity(n as usize);
+            for ei in 0..n {
+                let eelems: Vec<ValueId> = elems
+                    .iter()
+                    .map(|&e| self.val(out, ety, Expr::Extract(e, ei)))
+                    .collect();
+                eregs.push(self.table(out, &eelems, i, ety)?);
+            }
+            let rt = reg_ty(&mut self.m.types, ty)?;
+            return Ok(self.val(out, rt, Expr::Construct(rt, eregs)));
+        }
         let f = self.f32();
         let signed_index =
             self.m.types.element_scalar(self.f.value_ty(i)).is_some_and(Scalar::signed);

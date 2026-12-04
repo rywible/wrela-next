@@ -405,6 +405,7 @@ fn emit_in(
         }
         (*i, Ok((pipeline, shader)))
     });
+    let mut emitted_shaders: Vec<Option<wrela_shader::Shader>> = Vec::with_capacity(emitted.len());
     for (i, res) in emitted {
         let p = &l.pipelines[i];
         let (pipeline, shader) = match res {
@@ -462,10 +463,77 @@ fn emit_in(
                 }
             }
         }
-        if let Some(written) = shader {
-            files.push((pipeline.shader.clone(), written.bytes));
-        }
+        let shader_opt = shader;
         manifest.pipelines.push(pipeline);
+        emitted_shaders.push(shader_opt);
+    }
+    // Group emitted WGSL pipelines into <= 6 multi-entry domain/feature modules so WebGPU
+    // hosts parse WGSL at most 6 times instead of once per pipeline, while keeping per-pipeline
+    // DiskPipelineCache granularity intact.
+    if shaders.is_some() && !manifest.pipelines.is_empty() {
+        let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, p) in manifest.pipelines.iter().enumerate() {
+            if emitted_shaders[idx].is_some() {
+                let module_name = wgsl_module_name(p);
+                groups.entry(module_name).or_default().push(idx);
+            }
+        }
+        let minify = budgets;
+        for (module_name, indices) in groups {
+            let mut texts: Vec<(String, Vec<String>)> = Vec::with_capacity(indices.len());
+            let mut ok = true;
+            for &idx in &indices {
+                let Some(sh) = emitted_shaders[idx].as_ref() else { continue };
+                match std::str::from_utf8(&sh.bytes) {
+                    Ok(s) => texts.push((s.to_string(), sh.entry_points.clone())),
+                    Err(e) => {
+                        diagnostics.push(Diagnostic::internal(format!(
+                            "WGSL for `{}` is not UTF-8: {e}",
+                            manifest.pipelines[idx].name
+                        )));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let refs: Vec<(&str, &[String])> =
+                texts.iter().map(|(s, eps)| (s.as_str(), eps.as_slice())).collect();
+            match wrela_shader::wgsl::merge_modules(&refs, minify) {
+                Ok((merged, renamed_eps)) => {
+                    for (&idx, eps) in indices.iter().zip(renamed_eps) {
+                        let pl = &mut manifest.pipelines[idx];
+                        pl.shader = module_name.clone();
+                        match (&mut pl.stage, eps.as_slice()) {
+                            (wrela_abi::manifest::Stage::Compute { entry, .. }, [e]) => {
+                                *entry = e.clone();
+                            }
+                            (
+                                wrela_abi::manifest::Stage::Render {
+                                    vertex_entry,
+                                    fragment_entry,
+                                    ..
+                                },
+                                [v, f],
+                            ) => {
+                                *vertex_entry = v.clone();
+                                *fragment_entry = f.clone();
+                            }
+                            _ => {}
+                        }
+                    }
+                    files.push((module_name, merged.into_bytes()));
+                }
+                Err(e) => {
+                    diagnostics.push(Diagnostic::internal(format!(
+                        "failed to merge WGSL module `{module_name}`: {e}"
+                    )));
+                }
+            }
+        }
     }
     if l.tally {
         let n = manifest.pipelines.len() as u32;
@@ -480,6 +548,75 @@ fn emit_in(
     files.push(("manifest.json".to_string(), manifest.to_json().into_bytes()));
     let shader_time = shaders_began.elapsed();
     BuildOutput { files, diagnostics, lines: code_lines, wasm_time, shader_time }
+}
+
+/// Maps each pipeline to its multi-entry WGSL module filename (`<= 6` core/extension modules
+/// in shipped builds: `store_core`, `march_core`, `light_core`, `post_core`, `ext_subgroups`,
+/// `ext_r16`, plus `ref_core`/`judge_core` only when present). Optional-feature pipelines are
+/// strictly segregated by their exact `requires` set so `createShaderModule()` on a WebGPU 1.0
+/// core adapter never fails due to an unsupported extension in another pipeline.
+fn wgsl_module_name(p: &wrela_abi::manifest::Pipeline) -> String {
+    if !p.requires.is_empty() {
+        let mut req = p.requires.clone();
+        req.sort();
+        req.dedup();
+        if req.len() == 1 {
+            return match req[0].as_str() {
+                "subgroups" => "ext_subgroups.wgsl".to_string(),
+                "texture-formats-tier1" => "ext_r16.wgsl".to_string(),
+                "shader-f16" => "ext_f16.wgsl".to_string(),
+                other => format!("ext_{}.wgsl", other.replace('-', "_")),
+            };
+        }
+        return format!("ext_{}.wgsl", req.join("_").replace('-', "_"));
+    }
+    let name = p.name.as_str();
+    if name.contains("judge") || name.contains("flicker") || name.contains("audit") {
+        return "judge_core.wgsl".to_string();
+    }
+    if name.starts_with("ref_") || name.starts_with("trace_ref") || name.starts_with("path_") {
+        return "ref_core.wgsl".to_string();
+    }
+    if name.starts_with("store_")
+        || name.starts_with("box_")
+        || name.starts_with("plane_")
+        || name.starts_with("planes_")
+        || name.starts_with("joined_")
+        || name.starts_with("kinds_")
+        || name.starts_with("instances_")
+        || name.starts_with("partnered_")
+        || name.starts_with("resolve_")
+        || name.starts_with("hiz_")
+        || name.starts_with("finish_")
+        || name.starts_with("fin_tile")
+        || name.starts_with("stuff_")
+        || name.starts_with("mass_")
+        || name.starts_with("near_")
+        || name == "sun_emptied"
+        || name == "sun_put"
+    {
+        return "store_core.wgsl".to_string();
+    }
+    if name.contains("light")
+        || name.starts_with("rc_")
+        || name.contains("reflect")
+        || name.contains("caustic")
+        || name.contains("refract")
+        || name.contains("sky")
+        || name.contains("macro_ao")
+        || name.contains("contact_ao")
+    {
+        return "light_core.wgsl".to_string();
+    }
+    if name.contains("bloom")
+        || name.contains("upscale")
+        || name.contains("post_tone")
+        || name.contains("shown")
+        || name.contains("half_depth")
+    {
+        return "post_core.wgsl".to_string();
+    }
+    "march_core.wgsl".to_string()
 }
 
 /// Where each part of the code came from, as `file:line:column`, for trap messages: the lines

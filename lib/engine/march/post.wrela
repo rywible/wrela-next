@@ -23,133 +23,73 @@ fn soft_threshold(c: vec3, threshold: f32, knee: f32) -> vec3 {
     c * max(contrib, 0.0)
 }
 
-/// First 5-tap bilinear downsample with soft HDR threshold and Karis firefly suppression.
+/// Unified HDR bloom pyramid fragment shader (`mode`: 0 = prefilter with Karis firefly suppression,
+/// 1 = 13-tap Jimenez 2014 downsample, 2 = 9-tap tent upsample onto `base`, 3 = upsample + 6-blade
+/// Fraunhofer hexagonal aperture diffraction starbursts).
 @fragment
-fn bloom_prefilter(
+fn bloom_fs(
     pixel: FragCoord,
     src: Texture<Rgba16Float>,
+    base: Texture<Rgba16Float>,
     smp: Sampler,
     inv_dst: vec2,
-    inv_src: vec2,
+    step: vec2,
     threshold: f32,
     knee: f32,
-) -> vec4 {
-    let uv = pixel.position.xy * inv_dst
-    let dx = inv_src.x
-    let dy = inv_src.y
-    let e = soft_threshold(min(max(src.sample_level(smp, uv, 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let j = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let k = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let l = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-    let m = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
-
-    let w0 = 1.0 / (1.0 + luma(e))
-    let w1 = 1.0 / (1.0 + luma(j))
-    let w2 = 1.0 / (1.0 + luma(k))
-    let w3 = 1.0 / (1.0 + luma(l))
-    let w4 = 1.0 / (1.0 + luma(m))
-    let w_sum = w0 * 0.5 + (w1 + w2 + w3 + w4) * 0.125
-    let out = (e * (w0 * 0.5) + (j * w1 + k * w2 + l * w3 + m * w4) * 0.125) / max(w_sum, 1.0e-5)
-    vec4(max(out, vec3(0.0)), 1.0)
-}
-
-/// 13-tap Jimenez 2014 energy-preserving bloom downsample.
-@fragment
-fn bloom_down(
-    pixel: FragCoord,
-    src: Texture<Rgba16Float>,
-    smp: Sampler,
-    inv_dst: vec2,
-    inv_src: vec2,
-) -> vec4 {
-    let uv = pixel.position.xy * inv_dst
-    let dx = inv_src.x
-    let dy = inv_src.y
-    let a = src.sample_level(smp, uv + vec2(-2.0 * dx, 2.0 * dy), 0.0).xyz
-    let b = src.sample_level(smp, uv + vec2(0.0, 2.0 * dy), 0.0).xyz
-    let c = src.sample_level(smp, uv + vec2(2.0 * dx, 2.0 * dy), 0.0).xyz
-    let d = src.sample_level(smp, uv + vec2(-2.0 * dx, 0.0), 0.0).xyz
-    let e = src.sample_level(smp, uv, 0.0).xyz
-    let f = src.sample_level(smp, uv + vec2(2.0 * dx, 0.0), 0.0).xyz
-    let g = src.sample_level(smp, uv + vec2(-2.0 * dx, -2.0 * dy), 0.0).xyz
-    let h = src.sample_level(smp, uv + vec2(0.0, -2.0 * dy), 0.0).xyz
-    let i = src.sample_level(smp, uv + vec2(2.0 * dx, -2.0 * dy), 0.0).xyz
-    let j = src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz
-    let k = src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz
-    let l = src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz
-    let m = src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz
-
-    let out = e * 0.125 +
-        (a + c + g + i) * 0.03125 +
-        (b + d + f + h) * 0.0625 +
-        (j + k + l + m) * 0.125
-    vec4(max(out, vec3(0.0)), 1.0)
-}
-
-/// 9-tap 3x3 tent upsample composited additively onto `base`.
-@fragment
-fn bloom_up(
-    pixel: FragCoord,
-    low: Texture<Rgba16Float>,
-    base: Texture<Rgba16Float>,
-    smp: Sampler,
-    inv_dst: vec2,
-    step: vec2,
-) -> vec4 {
-    let uv = pixel.position.xy * inv_dst
-    let dx = step.x
-    let dy = step.y
-    let a = low.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz
-    let b = low.sample_level(smp, uv + vec2(0.0, dy), 0.0).xyz
-    let c = low.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz
-    let d = low.sample_level(smp, uv + vec2(-dx, 0.0), 0.0).xyz
-    let e = low.sample_level(smp, uv, 0.0).xyz
-    let f = low.sample_level(smp, uv + vec2(dx, 0.0), 0.0).xyz
-    let g = low.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz
-    let h = low.sample_level(smp, uv + vec2(0.0, -dy), 0.0).xyz
-    let i = low.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz
-    let up = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0)
-    let cur = base.sample_level(smp, uv, 0.0).xyz
-    vec4(cur + up, 1.0)
-}
-
-/// Extreme-HDR incandescent threshold for Fraunhofer 6-blade hexagonal aperture diffraction spikes
-/// (only triggers on > 1,500 K molten cores and lightning arcs, zero effect on normal sunlit stone).
-fn starburst_excess(c: vec3) -> vec3 {
-    max(c - vec3(12.0), vec3(0.0))
-}
-
-/// Final 9-tap 3x3 tent upsample composited additively onto `base`, fused with 6-blade hexagonal
-/// Fraunhofer aperture diffraction starbursts at `<= 640x416` (16x fewer pixels than Retina display,
-/// gated on blurred bloom luminance so non-incandescent regions skip all 54 diffraction fetches).
-@fragment
-fn bloom_up_star(
-    pixel: FragCoord,
-    low: Texture<Rgba16Float>,
-    base: Texture<Rgba16Float>,
-    star_src: Texture<Rgba16Float>,
-    smp: Sampler,
-    inv_dst: vec2,
-    step: vec2,
     aspect: f32,
+    mode: u32,
 ) -> vec4 {
     let uv = pixel.position.xy * inv_dst
     let dx = step.x
     let dy = step.y
-    let a = low.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz
-    let b = low.sample_level(smp, uv + vec2(0.0, dy), 0.0).xyz
-    let c = low.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz
-    let d = low.sample_level(smp, uv + vec2(-dx, 0.0), 0.0).xyz
-    let e = low.sample_level(smp, uv, 0.0).xyz
-    let f = low.sample_level(smp, uv + vec2(dx, 0.0), 0.0).xyz
-    let g = low.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz
-    let h = low.sample_level(smp, uv + vec2(0.0, -dy), 0.0).xyz
-    let i = low.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz
+    if mode == 0 {
+        let e = soft_threshold(min(max(src.sample_level(smp, uv, 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+        let j = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+        let k = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+        let l = soft_threshold(min(max(src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+        let m = soft_threshold(min(max(src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz, vec3(0.0)), vec3(64.0)), threshold, knee)
+        let w0 = 1.0 / (1.0 + luma(e))
+        let w1 = 1.0 / (1.0 + luma(j))
+        let w2 = 1.0 / (1.0 + luma(k))
+        let w3 = 1.0 / (1.0 + luma(l))
+        let w4 = 1.0 / (1.0 + luma(m))
+        let w_sum = w0 * 0.5 + (w1 + w2 + w3 + w4) * 0.125
+        let out = (e * (w0 * 0.5) + (j * w1 + k * w2 + l * w3 + m * w4) * 0.125) / max(w_sum, 1.0e-5)
+        return vec4(max(out, vec3(0.0)), 1.0)
+    }
+    if mode == 1 {
+        let a = src.sample_level(smp, uv + vec2(-2.0 * dx, 2.0 * dy), 0.0).xyz
+        let b = src.sample_level(smp, uv + vec2(0.0, 2.0 * dy), 0.0).xyz
+        let c = src.sample_level(smp, uv + vec2(2.0 * dx, 2.0 * dy), 0.0).xyz
+        let d = src.sample_level(smp, uv + vec2(-2.0 * dx, 0.0), 0.0).xyz
+        let e = src.sample_level(smp, uv, 0.0).xyz
+        let f = src.sample_level(smp, uv + vec2(2.0 * dx, 0.0), 0.0).xyz
+        let g = src.sample_level(smp, uv + vec2(-2.0 * dx, -2.0 * dy), 0.0).xyz
+        let h = src.sample_level(smp, uv + vec2(0.0, -2.0 * dy), 0.0).xyz
+        let i = src.sample_level(smp, uv + vec2(2.0 * dx, -2.0 * dy), 0.0).xyz
+        let j = src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz
+        let k = src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz
+        let l = src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz
+        let m = src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz
+        let out = e * 0.125 +
+            (a + c + g + i) * 0.03125 +
+            (b + d + f + h) * 0.0625 +
+            (j + k + l + m) * 0.125
+        return vec4(max(out, vec3(0.0)), 1.0)
+    }
+    let a = src.sample_level(smp, uv + vec2(-dx, dy), 0.0).xyz
+    let b = src.sample_level(smp, uv + vec2(0.0, dy), 0.0).xyz
+    let c = src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz
+    let d = src.sample_level(smp, uv + vec2(-dx, 0.0), 0.0).xyz
+    let e = src.sample_level(smp, uv, 0.0).xyz
+    let f = src.sample_level(smp, uv + vec2(dx, 0.0), 0.0).xyz
+    let g = src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz
+    let h = src.sample_level(smp, uv + vec2(0.0, -dy), 0.0).xyz
+    let i = src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz
     let up = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0)
     let cur = base.sample_level(smp, uv, 0.0).xyz
     var star = vec3(0.0)
-    // Any incandescent `d1 > 12.0` source within `0.039` UV lifts multi-level bloom `e` well above 0.002.
-    if max(e.x, max(e.y, e.z)) > 0.002 {
+    if mode == 3 && max(e.x, max(e.y, e.z)) > 0.002 {
         let a0 = vec2(1.0, 0.0)
         let a1 = vec2(0.5, 0.8660254 * aspect)
         let a2 = vec2(-0.5, 0.8660254 * aspect)
@@ -161,17 +101,23 @@ fn bloom_up_star(
                 let dr = dir * (rad * 1.08)
                 let dg = dir * rad
                 let db = dir * (rad * 0.90)
-                let sp_r = starburst_excess(star_src.sample_level(smp, uv + dr, 0.0).xyz).x +
-                    starburst_excess(star_src.sample_level(smp, uv - dr, 0.0).xyz).x
-                let sp_g = starburst_excess(star_src.sample_level(smp, uv + dg, 0.0).xyz).y +
-                    starburst_excess(star_src.sample_level(smp, uv - dg, 0.0).xyz).y
-                let sp_b = starburst_excess(star_src.sample_level(smp, uv + db, 0.0).xyz).z +
-                    starburst_excess(star_src.sample_level(smp, uv - db, 0.0).xyz).z
+                let sp_r = starburst_excess(base.sample_level(smp, uv + dr, 0.0).xyz).x +
+                    starburst_excess(base.sample_level(smp, uv - dr, 0.0).xyz).x
+                let sp_g = starburst_excess(base.sample_level(smp, uv + dg, 0.0).xyz).y +
+                    starburst_excess(base.sample_level(smp, uv - dg, 0.0).xyz).y
+                let sp_b = starburst_excess(base.sample_level(smp, uv + db, 0.0).xyz).z +
+                    starburst_excess(base.sample_level(smp, uv - db, 0.0).xyz).z
                 star += vec3(sp_r, sp_g, sp_b) * att
             }
         }
     }
     vec4(cur + up + star, 1.0)
+}
+
+/// Extreme-HDR incandescent threshold for Fraunhofer 6-blade hexagonal aperture diffraction spikes
+/// (only triggers on > 1,500 K molten cores and lightning arcs, zero effect on normal sunlit stone).
+fn starburst_excess(c: vec3) -> vec3 {
+    max(c - vec3(12.0), vec3(0.0))
 }
 
 /// Final display-resolution tone-mapping pass: adds linear optical bloom + diffraction starbursts
@@ -291,40 +237,40 @@ impl Post {
         let inv5 = vec2(1.0 / f32(self.d5.width()), 1.0 / f32(self.d5.height()))
 
         let p0 = begin_pass(mut self.d0, keep: false)
-        draw(p0, cover, bloom_prefilter.bind(src: hdr, smp: self.smp, inv_dst: inv0, inv_src: inv_h, threshold: threshold, knee: knee), vertices: 3)
+        draw(p0, cover, bloom_fs.bind(src: hdr, base: hdr, smp: self.smp, inv_dst: inv0, step: inv_h, threshold: threshold, knee: knee, aspect: 1.0, mode: 0), vertices: 3)
         p0.end()
         let p1 = begin_pass(mut self.d1, keep: false)
-        draw(p1, cover, bloom_down.bind(src: self.d0, smp: self.smp, inv_dst: inv1, inv_src: inv0), vertices: 3)
+        draw(p1, cover, bloom_fs.bind(src: self.d0, base: self.d0, smp: self.smp, inv_dst: inv1, step: inv0, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
         p1.end()
         let p2 = begin_pass(mut self.d2, keep: false)
-        draw(p2, cover, bloom_down.bind(src: self.d1, smp: self.smp, inv_dst: inv2, inv_src: inv1), vertices: 3)
+        draw(p2, cover, bloom_fs.bind(src: self.d1, base: self.d1, smp: self.smp, inv_dst: inv2, step: inv1, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
         p2.end()
         let p3 = begin_pass(mut self.d3, keep: false)
-        draw(p3, cover, bloom_down.bind(src: self.d2, smp: self.smp, inv_dst: inv3, inv_src: inv2), vertices: 3)
+        draw(p3, cover, bloom_fs.bind(src: self.d2, base: self.d2, smp: self.smp, inv_dst: inv3, step: inv2, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
         p3.end()
         let p4 = begin_pass(mut self.d4, keep: false)
-        draw(p4, cover, bloom_down.bind(src: self.d3, smp: self.smp, inv_dst: inv4, inv_src: inv3), vertices: 3)
+        draw(p4, cover, bloom_fs.bind(src: self.d3, base: self.d3, smp: self.smp, inv_dst: inv4, step: inv3, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
         p4.end()
         let p5 = begin_pass(mut self.d5, keep: false)
-        draw(p5, cover, bloom_down.bind(src: self.d4, smp: self.smp, inv_dst: inv5, inv_src: inv4), vertices: 3)
+        draw(p5, cover, bloom_fs.bind(src: self.d4, base: self.d4, smp: self.smp, inv_dst: inv5, step: inv4, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
         p5.end()
 
         let rad = max(radius, 0.25)
         let q4 = begin_pass(mut self.u4, keep: false)
-        draw(q4, cover, bloom_up.bind(low: self.d5, base: self.d4, smp: self.smp, inv_dst: inv4, step: inv5 * rad), vertices: 3)
+        draw(q4, cover, bloom_fs.bind(src: self.d5, base: self.d4, smp: self.smp, inv_dst: inv4, step: inv5 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 2), vertices: 3)
         q4.end()
         let q3 = begin_pass(mut self.u3, keep: false)
-        draw(q3, cover, bloom_up.bind(low: self.u4, base: self.d3, smp: self.smp, inv_dst: inv3, step: inv4 * rad), vertices: 3)
+        draw(q3, cover, bloom_fs.bind(src: self.u4, base: self.d3, smp: self.smp, inv_dst: inv3, step: inv4 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 2), vertices: 3)
         q3.end()
         let q2 = begin_pass(mut self.u2, keep: false)
-        draw(q2, cover, bloom_up.bind(low: self.u3, base: self.d2, smp: self.smp, inv_dst: inv2, step: inv3 * rad), vertices: 3)
+        draw(q2, cover, bloom_fs.bind(src: self.u3, base: self.d2, smp: self.smp, inv_dst: inv2, step: inv3 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 2), vertices: 3)
         q2.end()
         let aspect = f32(w) / max(f32(h), 1.0)
         let q1 = begin_pass(mut self.u1, keep: false)
-        draw(q1, cover, bloom_up_star.bind(low: self.u2, base: self.d1, star_src: self.d1, smp: self.smp, inv_dst: inv1, step: inv2 * rad, aspect: aspect), vertices: 3)
+        draw(q1, cover, bloom_fs.bind(src: self.u2, base: self.d1, smp: self.smp, inv_dst: inv1, step: inv2 * rad, threshold: 0.0, knee: 0.0, aspect: aspect, mode: 3), vertices: 3)
         q1.end()
         let q0 = begin_pass(mut self.u0, keep: false)
-        draw(q0, cover, bloom_up.bind(low: self.u1, base: self.d0, smp: self.smp, inv_dst: inv0, step: inv1 * rad), vertices: 3)
+        draw(q0, cover, bloom_fs.bind(src: self.u1, base: self.d0, smp: self.smp, inv_dst: inv0, step: inv1 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 2), vertices: 3)
         q0.end()
     }
 

@@ -645,3 +645,29 @@ fn multi_entry_wgsl_module_shares_helpers() {
     assert_eq!(names, ["first_e", "second_e"]);
     assert_eq!(wgsl.matches("fn f0_bump(").count(), 1, "{wgsl}");
 }
+
+#[test]
+fn merge_modules_combines_and_minifies_independent_pipelines() {
+    let make = |val: u32| {
+        let mut b = Builder::new();
+        let u = b.scalar(Scalar::U32);
+        let out = b.storage("out", 0, u, true);
+        b.compute("fill", [64, 1, 1], &[], |fb| {
+            let zero = fb.u32(0);
+            let k = fb.u32(val);
+            let q = fb.binary(BinOp::Div, k, zero);
+            fb.store(Builder::element(out, zero), q);
+        });
+        written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED)
+    };
+    let (s0, ep0) = make(7);
+    let (s1, ep1) = make(9);
+    let (merged, renamed) =
+        crate::wgsl::merge_modules(&[(&s0, &ep0), (&s1, &ep1)], true).expect("merge");
+    assert_eq!(renamed, vec![vec!["m0_fill_e"], vec!["m1_fill_e"]]);
+    // Shared integer-division guard helper is deduplicated once across the merged module.
+    assert_eq!(merged.matches("fn _w_div_u32(").count(), 1, "{merged}");
+    assert!(merged.len() < s0.len() + s1.len(), "minification should shrink merged WGSL");
+    crate::offline::check(crate::offline::Tool::Naga, merged.as_bytes())
+        .expect("merged WGSL must validate with naga");
+}

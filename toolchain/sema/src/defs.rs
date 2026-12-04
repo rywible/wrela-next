@@ -712,6 +712,8 @@ lang_items! {
     TapeOf = "std::derive::tape",
     TapeWith = "std::derive::tape_with",
     TapeSized = "std::derive::tape_sized",
+    TapeWithSized = "std::derive::tape_with_sized",
+    TapeFilteredSized = "std::derive::tape_filtered_sized",
     WorkOf = "std::derive::work",
     StrictWorkOf = "std::derive::strict_work",
     ReadsOnlyInput = "std::derive::reads_only_input",
