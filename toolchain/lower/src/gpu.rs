@@ -81,6 +81,10 @@ pub struct UniformOut {
 #[derive(Clone, Debug)]
 pub struct PreEmittedShader {
     pub bytes: Vec<u8>,
+    /// Compact binary-encoded optimized GPU IR module (`wrela_ir::codec::encode_gpu_module`)
+    /// so `build::emit` can run IR-level multi-entry merging and `f16` dual-variant emission even
+    /// on disk-cached pipelines.
+    pub ir_bytes: Vec<u8>,
     pub entry_points: Vec<String>,
     pub requires: Vec<String>,
     pub kept: u32,

@@ -14,6 +14,7 @@
 //! keeps (`const_fold::keep_tables`).
 
 pub mod bounds;
+pub mod codec;
 mod const_fold;
 pub mod counted;
 pub use const_fold::FUEL as FOLD_FUEL;
@@ -26,6 +27,7 @@ pub mod fuel;
 pub mod gpu_memory;
 pub mod hoist;
 pub mod layout;
+pub mod merge;
 mod merge_calls;
 pub mod opt;
 pub mod print;
@@ -696,6 +698,8 @@ pub enum Expr {
     /// `discard` (a fragment shader only): the fragment writes nothing, and its invocation goes
     /// on only as a helper, so derivatives stay defined (WGSL's demotion).
     Discard,
+    /// A GPU pipeline-overridable constant (`@id(k) override`), by index into [`Module::overrides`].
+    Override(u32),
     /// A GPU builtin input of the entry point (`@builtin(...)`), by index into the entry's
     /// inputs, as the std struct that holds it (`GlobalId`, `FragCoord`, ...).
     EntryInput(u32),
@@ -1031,12 +1035,24 @@ pub struct Data {
     pub value: ConstValue,
 }
 
+/// A GPU pipeline-overridable constant (`@id(id) override name: ty = default;`), supplied via
+/// WebGPU `GPUProgrammableStage.constants` at pipeline creation without re-compiling WGSL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Override {
+    pub id: u32,
+    pub name: String,
+    pub ty: TypeId,
+    pub default: Const,
+}
+
 /// A compiled unit for one target: the CPU program, or one GPU pipeline's shader module.
 #[derive(Clone, Debug, Default)]
 pub struct Module {
     pub types: Types,
     pub functions: Vec<Function>,
     pub resources: Vec<Resource>,
+    /// GPU only: pipeline-overridable constants (`@id(k) override`), read via [`Expr::Override`].
+    pub overrides: Vec<Override>,
     pub entry_points: Vec<EntryPoint>,
     /// CPU only: functions exported from the WASM, by name.
     pub exports: Vec<(String, FuncId)>,
@@ -1264,6 +1280,11 @@ impl Module {
     pub fn add_resource(&mut self, r: Resource) -> ResourceId {
         self.resources.push(r);
         ResourceId(self.resources.len() as u32 - 1)
+    }
+
+    pub fn add_override(&mut self, o: Override) -> u32 {
+        self.overrides.push(o);
+        self.overrides.len() as u32 - 1
     }
 
     pub fn add_data(&mut self, d: Data) -> DataId {

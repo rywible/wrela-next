@@ -134,8 +134,25 @@ fn ram_wasm_cache() -> &'static std::sync::Mutex<Vec<([u8; 32], CachedWasm)>> {
     WASM_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+#[derive(Clone)]
+struct CachedMergedWgsl {
+    wgsl: Vec<u8>,
+    entry_points: Vec<Vec<String>>,
+    override_ids: Vec<std::collections::HashMap<u32, u32>>,
+}
+
+fn ram_wgsl_cache() -> &'static std::sync::Mutex<Vec<([u8; 32], CachedMergedWgsl)>> {
+    static WGSL_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<([u8; 32], CachedMergedWgsl)>>> =
+        std::sync::OnceLock::new();
+    WGSL_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 pub(crate) fn clear_wasm_cache() {
     if let Ok(mut guard) = ram_wasm_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+    if let Ok(mut guard) = ram_wgsl_cache().lock() {
         guard.clear();
         guard.shrink_to_fit();
     }
@@ -347,6 +364,8 @@ fn emit_in(
                     .map(|s| s.map(|s| sources.file(s.file).location(s.start)))
                     .collect(),
                 static_cost: p.static_cost,
+                overrides: Default::default(),
+                f16_variant: None,
             };
             (i, Ok(pipeline))
         })
@@ -467,10 +486,78 @@ fn emit_in(
         manifest.pipelines.push(pipeline);
         emitted_shaders.push(shader_opt);
     }
-    // Group emitted WGSL pipelines into <= 6 multi-entry domain/feature modules so WebGPU
-    // hosts parse WGSL at most 6 times instead of once per pipeline, while keeping per-pipeline
-    // DiskPipelineCache granularity intact.
-    if shaders.is_some() && !manifest.pipelines.is_empty() {
+    // Group emitted WGSL pipelines into <= 6 multi-entry IR-merged modules so WebGPU hosts parse
+    // WGSL at most 6 times, deduplicating structs, constant tables, matching bindings, and pure
+    // helper functions at IR level before WGSL emission, and emitting a dual `ext_f16.wgsl`
+    // module for non-exact pipelines that `narrow_f16` narrows.
+    if let Some(sh_cfg) = shaders
+        && !manifest.pipelines.is_empty()
+    {
+        use sha2::{Digest, Sha256};
+
+        // Reconstruct or borrow each pipeline's optimized GPU `ir::Module`.
+        let mut ir_mods: Vec<Option<wrela_ir::Module>> = vec![None; manifest.pipelines.len()];
+        for (idx, p) in l.pipelines.iter().enumerate() {
+            if emitted_shaders.get(idx).and_then(Option::as_ref).is_none() {
+                continue;
+            }
+            if !p.module.functions.is_empty() {
+                ir_mods[idx] = Some(p.module.clone());
+            } else if let Some(pre) = &p.pre_emitted
+                && !pre.ir_bytes.is_empty()
+            {
+                ir_mods[idx] = wrela_ir::codec::decode_gpu_module(&pre.ir_bytes);
+            }
+        }
+
+        let minify = budgets;
+        let emit_bucket = |bucket_name: &str,
+                           indices: &[usize],
+                           mods_ref: &[&wrela_ir::Module]|
+         -> Result<(Vec<u8>, Vec<Vec<String>>, Vec<std::collections::HashMap<u32, u32>>), String> {
+            let mut h = Sha256::new();
+            h.update(b"wrelawgsl\x00\x01");
+            if let Some(eh) = crate::pipeline_cache::exe_sha256() {
+                h.update(eh);
+            }
+            h.update(bucket_name.as_bytes());
+            h.update([
+                u8::from(minify),
+                u8::from(sh_cfg.checks.bounds),
+                u8::from(sh_cfg.checks.loops),
+                u8::from(sh_cfg.checks.int_div),
+                u8::from(sh_cfg.checks.exact),
+            ]);
+            for m in mods_ref {
+                wrela_ir::fingerprint::feed_module(m, &mut |b| h.update(b));
+            }
+            let key: [u8; 32] = h.finalize().into();
+            if let Ok(guard) = ram_wgsl_cache().lock()
+                && let Some((_, hit)) = guard.iter().find(|(k, _)| *k == key)
+            {
+                return Ok((hit.wgsl.clone(), hit.entry_points.clone(), hit.override_ids.clone()));
+            }
+            let _ = indices;
+            let (wgsl_text, eps, ov_maps) =
+                wrela_shader::wgsl::emit_merged(mods_ref, sh_cfg.checks, minify)?;
+            let wgsl = wgsl_text.into_bytes();
+            let cap = if wrela_host::low_ram_machine() { 12 } else { 32 };
+            if let Ok(mut guard) = ram_wgsl_cache().lock() {
+                while guard.len() >= cap {
+                    guard.remove(0);
+                }
+                guard.push((
+                    key,
+                    CachedMergedWgsl {
+                        wgsl: wgsl.clone(),
+                        entry_points: eps.clone(),
+                        override_ids: ov_maps.clone(),
+                    },
+                ));
+            }
+            Ok((wgsl, eps, ov_maps))
+        };
+
         let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
             std::collections::BTreeMap::new();
         for (idx, p) in manifest.pipelines.iter().enumerate() {
@@ -479,69 +566,104 @@ fn emit_in(
                 groups.entry(module_name).or_default().push(idx);
             }
         }
-        let minify = budgets;
         for (module_name, indices) in groups {
-            let mut texts: Vec<(String, Vec<String>)> = Vec::with_capacity(indices.len());
-            let mut ok = true;
-            for &idx in &indices {
-                let Some(sh) = emitted_shaders[idx].as_ref() else { continue };
-                match std::str::from_utf8(&sh.bytes) {
-                    Ok(s) => texts.push((s.to_string(), sh.entry_points.clone())),
+            let all_ir = indices.iter().all(|&idx| ir_mods[idx].is_some());
+            if all_ir {
+                let mods_ref: Vec<&wrela_ir::Module> =
+                    indices.iter().map(|&idx| ir_mods[idx].as_ref().unwrap()).collect();
+                match emit_bucket(&module_name, &indices, &mods_ref) {
+                    Ok((merged, renamed_eps, ov_maps)) => {
+                        for ((&idx, eps), ov_map) in
+                            indices.iter().zip(renamed_eps).zip(ov_maps)
+                        {
+                            let pl = &mut manifest.pipelines[idx];
+                            pl.shader = module_name.clone();
+                            match (&mut pl.stage, eps.as_slice()) {
+                                (wrela_abi::manifest::Stage::Compute { entry, .. }, [e]) => {
+                                    *entry = e.clone();
+                                }
+                                (
+                                    wrela_abi::manifest::Stage::Render {
+                                        vertex_entry,
+                                        fragment_entry,
+                                        ..
+                                    },
+                                    [v, f],
+                                ) => {
+                                    *vertex_entry = v.clone();
+                                    *fragment_entry = f.clone();
+                                }
+                                _ => {}
+                            }
+                            if !pl.overrides.is_empty() && !ov_map.is_empty() {
+                                let remapped = pl
+                                    .overrides
+                                    .iter()
+                                    .map(|(k, &v)| {
+                                        let new_k = k
+                                            .parse::<u32>()
+                                            .ok()
+                                            .and_then(|id| ov_map.get(&id))
+                                            .map(|id| id.to_string())
+                                            .unwrap_or_else(|| k.clone());
+                                        (new_k, v)
+                                    })
+                                    .collect();
+                                pl.overrides = remapped;
+                            }
+                        }
+                        files.push((module_name, merged));
+                        continue;
+                    }
                     Err(e) => {
                         diagnostics.push(Diagnostic::internal(format!(
-                            "WGSL for `{}` is not UTF-8: {e}",
-                            manifest.pipelines[idx].name
+                            "failed to IR-merge WGSL module `{module_name}`: {e}"
                         )));
-                        ok = false;
-                        break;
                     }
                 }
             }
-            if !ok {
-                for &idx in &indices {
-                    if let Some(sh) = emitted_shaders[idx].as_ref() {
-                        files.push((manifest.pipelines[idx].shader.clone(), sh.bytes.clone()));
-                    }
+            // Fallback to individual per-pipeline files if IR was unavailable.
+            for &idx in &indices {
+                if let Some(sh) = emitted_shaders[idx].as_ref() {
+                    files.push((manifest.pipelines[idx].shader.clone(), sh.bytes.clone()));
                 }
-                continue;
             }
-            let refs: Vec<(&str, &[String])> =
-                texts.iter().map(|(s, eps)| (s.as_str(), eps.as_slice())).collect();
-            match wrela_shader::wgsl::merge_modules(&refs, minify) {
-                Ok((merged, renamed_eps)) => {
-                    for (&idx, eps) in indices.iter().zip(renamed_eps) {
-                        let pl = &mut manifest.pipelines[idx];
-                        pl.shader = module_name.clone();
-                        match (&mut pl.stage, eps.as_slice()) {
-                            (wrela_abi::manifest::Stage::Compute { entry, .. }, [e]) => {
-                                *entry = e.clone();
-                            }
-                            (
-                                wrela_abi::manifest::Stage::Render {
-                                    vertex_entry,
-                                    fragment_entry,
-                                    ..
-                                },
-                                [v, f],
-                            ) => {
-                                *vertex_entry = v.clone();
-                                *fragment_entry = f.clone();
-                            }
-                            _ => {}
-                        }
-                    }
-                    files.push((module_name, merged.into_bytes()));
+        }
+
+        // Emit dual `shader-f16` variants (`ext_f16.wgsl`) for every non-exact, non-strict
+        // pipeline that `ir::opt::narrow_f16` safely narrows, keeping the f32 module as the core
+        // WebGPU 1.0 fallback.
+        if !sh_cfg.checks.exact {
+            let mut f16_indices: Vec<usize> = Vec::new();
+            let mut f16_mods: Vec<wrela_ir::Module> = Vec::new();
+            for (idx, p) in manifest.pipelines.iter().enumerate() {
+                if p.strict || !p.requires.is_empty() {
+                    continue;
                 }
-                Err(e) => {
-                    diagnostics.push(Diagnostic::internal(format!(
-                        "failed to merge WGSL module `{module_name}`: {e}"
-                    )));
-                    // Fallback to individual per-pipeline files so manifest.json never references
-                    // a missing WGSL module.
-                    for &idx in &indices {
-                        if let Some(sh) = emitted_shaders[idx].as_ref() {
-                            files.push((manifest.pipelines[idx].shader.clone(), sh.bytes.clone()));
+                if let Some(m) = ir_mods[idx].as_ref()
+                    && let Some(narrowed) = wrela_shader::narrow_f16_module(m, sh_cfg.checks)
+                {
+                    f16_indices.push(idx);
+                    f16_mods.push(narrowed);
+                }
+            }
+            if !f16_mods.is_empty() {
+                let f16_refs: Vec<&wrela_ir::Module> = f16_mods.iter().collect();
+                match emit_bucket("ext_f16.wgsl", &f16_indices, &f16_refs) {
+                    Ok((merged_f16, f16_eps, _)) => {
+                        for (&idx, eps) in f16_indices.iter().zip(f16_eps) {
+                            manifest.pipelines[idx].f16_variant =
+                                Some(wrela_abi::manifest::F16Variant {
+                                    shader: "ext_f16.wgsl".to_string(),
+                                    entry_points: eps,
+                                });
                         }
+                        files.push(("ext_f16.wgsl".to_string(), merged_f16));
+                    }
+                    Err(e) => {
+                        diagnostics.push(Diagnostic::internal(format!(
+                            "failed to emit `ext_f16.wgsl`: {e}"
+                        )));
                     }
                 }
             }
@@ -592,7 +714,7 @@ fn wgsl_module_name(p: &wrela_abi::manifest::Pipeline) -> String {
                 h ^= u64::from(*b);
                 h = h.wrapping_mul(0x100000001b3);
             }
-            format!("core_compute_{}.wgsl", h % 3)
+            format!("core_compute_{}.wgsl", h % 2)
         }
     }
 }
@@ -809,6 +931,7 @@ fn records_commands() {}
                         // Nor does it read buffers' sizes, which a shader is given, or what a
                         // GPU's invocation keeps (the GPU's build is optimized more).
                         let gpu_only = [
+                            "shader",
                             "entry",
                             "vertex_entry",
                             "fragment_entry",
@@ -816,6 +939,7 @@ fn records_commands() {}
                             "sizes",
                             "kept",
                             "static_cost",
+                            "f16_variant",
                         ];
                         for key in gpu_only {
                             pipeline.remove(key);

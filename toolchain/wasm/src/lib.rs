@@ -104,12 +104,22 @@ pub(crate) fn valtype(s: ir::Scalar) -> ValType {
     }
 }
 
-/// The lanes of a value of type `t` that is a `v128`: an f32 vector's components, with SIMD.
-pub(crate) fn v128_lanes(types: &ir::Types, t: ir::TypeId, simd: bool) -> Option<u8> {
+/// The element scalar and lane count of a value of type `t` represented as a `v128` (`f32`,
+/// `i32`, or `u32` vectors of 2..=4 lanes, with SIMD enabled).
+pub(crate) fn v128_kind(types: &ir::Types, t: ir::TypeId, simd: bool) -> Option<(ir::Scalar, u8)> {
     match types.get(t) {
-        ir::TypeDef::Vector(ir::Scalar::F32, n) if simd => Some(*n),
+        ir::TypeDef::Vector(s @ (ir::Scalar::F32 | ir::Scalar::I32 | ir::Scalar::U32), n)
+            if simd =>
+        {
+            Some((*s, *n))
+        }
         _ => None,
     }
+}
+
+/// The lanes of a value of type `t` that is a `v128`: an f32/i32/u32 vector's components, with SIMD.
+pub(crate) fn v128_lanes(types: &ir::Types, t: ir::TypeId, simd: bool) -> Option<u8> {
+    v128_kind(types, t, simd).map(|(_, n)| n)
 }
 
 /// A type's WASM value type: its scalar's, a `v128` for a vector with SIMD, or a pointer (i32)
@@ -215,6 +225,17 @@ pub fn emit(m: &ir::Module) -> Result<Emitted, String> {
 
 /// [`emit`], with these options.
 pub fn emit_with(m: &ir::Module, options: Options) -> Result<Emitted, String> {
+    let scalarized;
+    let m = if !options.simd {
+        scalarized = {
+            let mut c = m.clone();
+            ir::scalarize::scalarize_all_non_f32(&mut c);
+            c
+        };
+        &scalarized
+    } else {
+        m
+    };
     let Options { shared_memory, simd, max_pages, relaxed } = options;
     if !m.entry_points.is_empty() || !m.resources.is_empty() {
         return Err("internal: a GPU module reached the WASM back end".into());
@@ -1121,6 +1142,49 @@ mod tests {
 
     /// `xs[i] = xs[i] * 2.0` runs four iterations at a time; `s = s + xs[i]` doesn't (it keeps
     /// `s` from one iteration to the next); nor does anything without SIMD.
+    #[test]
+    fn overflow_free_int_vectors_emit_native_i32x4_simd() {
+        use wrela_ir::{BinOp, Const, Expr, Param, Scalar, Stmt};
+        let mut m = wrela_ir::Module::default();
+        let i32t = m.types.scalar(Scalar::I32);
+        let v4i = m.types.vector_of(Scalar::I32, 4);
+        let mut f = wrela_ir::Function::new("add_masked", vec![Param::value("a", v4i)], Some(v4i));
+        let mut b = Vec::new();
+        let pa = f.let_(&mut b, v4i, Expr::Param(0));
+        let mask_s = f.let_(&mut b, i32t, Expr::Const(Const::I32(0xFF)));
+        let mask_v = f.let_(&mut b, v4i, Expr::Splat(mask_s, 4));
+        // Proven in [0, 255] via BitAnd -> Add is proven overflow-free!
+        let ma = f.let_(&mut b, v4i, Expr::Binary(BinOp::BitAnd, pa, mask_v));
+        let sum = f.let_(&mut b, v4i, Expr::Binary(BinOp::Add, ma, ma));
+        b.push(Stmt::Return(Some(sum)));
+        f.body = b;
+        let fid = m.add_function(f);
+        m.exports.push(("add_masked".into(), fid));
+        wrela_ir::scalarize::scalarize_vectors(&mut m);
+        let out = emit_with(&m, Options { simd: true, ..Options::default() }).expect("emits simd");
+        let mut has_i32x4_add = false;
+        let mut has_v128_and = false;
+        for payload in wasmparser::Parser::new(0).parse_all(&out.wasm) {
+            if let Ok(wasmparser::Payload::CodeSectionEntry(body)) = payload {
+                let mut ops = body.get_operators_reader().expect("operators");
+                while !ops.eof() {
+                    let s = format!("{:?}", ops.read().expect("op"));
+                    if s.contains("I32x4Add") {
+                        has_i32x4_add = true;
+                    }
+                    if s.contains("V128And") {
+                        has_v128_and = true;
+                    }
+                }
+            }
+        }
+        assert!(has_v128_and && has_i32x4_add, "expected native V128And + I32x4Add");
+        // Non-SIMD fallback must also emit valid WASM.
+        let nosimd =
+            emit_with(&m, Options { simd: false, ..Options::default() }).expect("emits no-simd");
+        wasmparser::validate(&nosimd.wasm).expect("valid no-simd wasm");
+    }
+
     #[test]
     fn independent_loops_run_four_at_a_time() {
         use wrela_ir::{BinOp, Const, Expr, Place, PlaceRoot, Proj, Stmt};

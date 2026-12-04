@@ -432,6 +432,7 @@ impl Indirect {
                 module: &module,
                 entry: name,
                 workgroup_size: [1, 1, 1],
+                overrides: &[],
             })
             .map_err(|e| Error::Gpu(format!("the indirect check's pipeline: {}", e.0)))?;
         let (args, checks) = Indirect::buffers(device, MOST_INDIRECT);

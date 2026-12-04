@@ -1,6 +1,6 @@
 //! One IR function to one WASM function, plus the generated helpers and export wrappers.
 
-use crate::{Helpers, globals, in_memory, memory, repr, sret, v128_lanes, valtype};
+use crate::{Helpers, globals, in_memory, memory, repr, sret, v128_kind, v128_lanes, valtype};
 use std::collections::{HashMap, HashSet};
 use wasm_encoder::{BlockType, Function, Instruction as I, MemArg, ValType};
 use wrela_ir as ir;
@@ -760,6 +760,12 @@ impl<'m> Fe<'m> {
     }
 
     /// A vector type's components, when its values are `v128`s.
+    /// Whether `t` is represented as a `v128` (`f32`, `i32`, or `u32` vector with SIMD), and its
+    /// element scalar and lane count.
+    fn vec_kind(&self, t: ir::TypeId) -> Option<(ir::Scalar, u8)> {
+        v128_kind(&self.m.types, t, self.at.simd)
+    }
+
     fn vec_n(&self, t: ir::TypeId) -> Option<u8> {
         v128_lanes(&self.m.types, t, self.at.simd)
     }
@@ -1026,7 +1032,14 @@ impl<'m> Fe<'m> {
             match p.path.as_slice() {
                 [] => {}
                 // A component of a vector in a `v128`.
-                [ir::Proj::Comp(c)] => self.ins.push(I::F32x4ExtractLane(*c)),
+                [ir::Proj::Comp(c)] => {
+                    let s = self.vec_kind(self.f.locals[l.index()].ty).map(|(s, _)| s);
+                    self.ins.push(if s == Some(ir::Scalar::F32) {
+                        I::F32x4ExtractLane(*c)
+                    } else {
+                        I::I32x4ExtractLane(*c)
+                    });
+                }
                 _ => return Err(format!("internal: a load of {p:?} from a local in a register")),
             }
             self.ins.push(I::LocalSet(self.v(dst)));
@@ -1060,12 +1073,19 @@ impl<'m> Fe<'m> {
             match p.path.as_slice() {
                 [] => self.ins.extend([I::LocalGet(self.v(v)), I::LocalSet(w)]),
                 // A component of a vector in a `v128`.
-                [ir::Proj::Comp(c)] => self.ins.extend([
-                    I::LocalGet(w),
-                    I::LocalGet(self.v(v)),
-                    I::F32x4ReplaceLane(*c),
-                    I::LocalSet(w),
-                ]),
+                [ir::Proj::Comp(c)] => {
+                    let s = self.vec_kind(self.f.locals[l.index()].ty).map(|(s, _)| s);
+                    self.ins.extend([
+                        I::LocalGet(w),
+                        I::LocalGet(self.v(v)),
+                        if s == Some(ir::Scalar::F32) {
+                            I::F32x4ReplaceLane(*c)
+                        } else {
+                            I::I32x4ReplaceLane(*c)
+                        },
+                        I::LocalSet(w),
+                    ]);
+                }
                 _ => return Err(format!("internal: a store to {p:?} in a local in a register")),
             }
             return Ok(());
@@ -1545,16 +1565,23 @@ impl<'m> Fe<'m> {
                 }
             }
             ir::Expr::Extract(x, i) => self.extract(v, *x, *i)?,
-            ir::Expr::ExtractDyn(x, i) if self.vec_n(self.vty(*x)).is_some() => {
+            ir::Expr::ExtractDyn(x, i) if self.vec_kind(self.vty(*x)).is_some() => {
                 // A lane of a `v128`, by a value: checked, then each lane chosen in turn.
-                let n = self.vec_n(self.vty(*x)).unwrap_or(4);
+                let (s, n) = self.vec_kind(self.vty(*x)).unwrap_or((ir::Scalar::F32, 4));
+                let extract = |lane| {
+                    if s == ir::Scalar::F32 {
+                        I::F32x4ExtractLane(lane)
+                    } else {
+                        I::I32x4ExtractLane(lane)
+                    }
+                };
                 self.bounds_check(*i, u32::from(n));
-                self.ins.extend([I::LocalGet(self.v(*x)), I::F32x4ExtractLane(0)]);
+                self.ins.extend([I::LocalGet(self.v(*x)), extract(0)]);
                 for lane in 1..n {
                     self.ins.extend([
                         I::LocalSet(self.v(v)),
                         I::LocalGet(self.v(*x)),
-                        I::F32x4ExtractLane(lane),
+                        extract(lane),
                         I::LocalGet(self.v(v)),
                         I::LocalGet(self.v(*i)),
                         I::I32Const(i32::from(lane)),
@@ -1578,10 +1605,12 @@ impl<'m> Fe<'m> {
                     self.ins.extend([load_op(s, 0), I::LocalSet(self.v(v))]);
                 }
             }
-            ir::Expr::Splat(x, _) if self.at.simd => {
-                self.ins.extend([I::LocalGet(self.v(*x)), I::F32x4Splat, I::LocalSet(self.v(v))]);
+            ir::Expr::Splat(x, _) if self.vec_kind(t).is_some() => {
+                let s = self.vec_kind(t).map(|(s, _)| s);
+                let op = if s == Some(ir::Scalar::F32) { I::F32x4Splat } else { I::I32x4Splat };
+                self.ins.extend([I::LocalGet(self.v(*x)), op, I::LocalSet(self.v(v))]);
             }
-            ir::Expr::Swizzle(x, comps) if self.at.simd => {
+            ir::Expr::Swizzle(x, comps) if self.vec_kind(t).is_some() => {
                 // Lanes past the result's repeat its first component.
                 let lanes = std::array::from_fn(|k| comps.get(k).copied().unwrap_or(comps[0]));
                 self.ins.extend([
@@ -1666,6 +1695,7 @@ impl<'m> Fe<'m> {
             }
             ir::Expr::Host(op, args) => ops::host(self, op, args, Some(v))?,
             ir::Expr::Mem(op, args) => self.mem_op(*op, args, Some(v))?,
+            ir::Expr::Override(_) => return Err("internal: a GPU override in CPU code".into()),
             ir::Expr::EntryInput(_) => return Err("internal: a GPU entry input in CPU code".into()),
             ir::Expr::ArrayLength(_) => {
                 return Err("internal: a storage buffer's length in CPU code".into());
@@ -1688,12 +1718,18 @@ impl<'m> Fe<'m> {
     }
 
     fn construct(&mut self, v: ir::ValueId, t: ir::TypeId, parts: &[ir::ValueId]) -> R<()> {
-        if self.vec_n(t).is_some() {
+        if let Some((s, _)) = self.vec_kind(t) {
             // The first component in every lane, then the others in theirs.
             let (first, rest) = parts.split_first().ok_or("internal: an empty vector")?;
-            self.ins.extend([I::LocalGet(self.v(*first)), I::F32x4Splat]);
+            let splat = if s == ir::Scalar::F32 { I::F32x4Splat } else { I::I32x4Splat };
+            self.ins.extend([I::LocalGet(self.v(*first)), splat]);
             for (k, p) in rest.iter().enumerate() {
-                self.ins.extend([I::LocalGet(self.v(*p)), I::F32x4ReplaceLane(k as u8 + 1)]);
+                let rep = if s == ir::Scalar::F32 {
+                    I::F32x4ReplaceLane(k as u8 + 1)
+                } else {
+                    I::I32x4ReplaceLane(k as u8 + 1)
+                };
+                self.ins.extend([I::LocalGet(self.v(*p)), rep]);
             }
             self.ins.push(I::LocalSet(self.v(v)));
             return Ok(());
@@ -1710,11 +1746,16 @@ impl<'m> Fe<'m> {
 
     fn extract(&mut self, v: ir::ValueId, x: ir::ValueId, i: u32) -> R<()> {
         let xt = self.vty(x);
-        if self.vec_n(xt).is_some() {
+        if let Some((s, _)) = self.vec_kind(xt) {
             let lane = u8::try_from(i).map_err(|_| "internal: a vector component past 3")?;
+            let op = if s == ir::Scalar::F32 {
+                I::F32x4ExtractLane(lane)
+            } else {
+                I::I32x4ExtractLane(lane)
+            };
             self.ins.extend([
                 I::LocalGet(self.v(x)),
-                I::F32x4ExtractLane(lane),
+                op,
                 I::LocalSet(self.v(v)),
             ]);
             return Ok(());
@@ -1861,24 +1902,26 @@ pub(crate) fn export_wrapper(
     // The bytes of a value's slot in the wrapper's frame: a multiple of 16, so each slot is
     // aligned.
     let slot_bytes = |t| round_up(16, layout(&m.types, t).size) as i32;
-    // A result: a scalar; an f32 vector as a `v128`, with SIMD (`comps` lanes); or anything
+    // A result: a scalar; an f32/i32/u32 vector as a `v128`, with SIMD (`comps` lanes); or anything
     // else in memory (`sret`), returned as its scalars in order (`leaves`).
-    let (results, sret, comps, leaves, ret_bytes) = match func.ret {
-        None => (Vec::new(), false, 0, Vec::new(), 0),
-        Some(t) => match (m.types.get(t), v128_lanes(&m.types, t, simd)) {
-            (ir::TypeDef::Scalar(s), _) => (vec![valtype(*s)], false, 0, Vec::new(), 0),
-            (_, Some(n)) => (vec![ValType::F32; n as usize], false, u32::from(n), Vec::new(), 0),
+    let (results, sret, ret_vec, leaves, ret_bytes) = match func.ret {
+        None => (Vec::new(), false, None, Vec::new(), 0),
+        Some(t) => match (m.types.get(t), v128_kind(&m.types, t, simd)) {
+            (ir::TypeDef::Scalar(s), _) => (vec![valtype(*s)], false, None, Vec::new(), 0),
+            (_, Some((s, n))) => {
+                (vec![valtype(s); n as usize], false, Some((s, u32::from(n))), Vec::new(), 0)
+            }
             _ => {
                 let leaves = ir::layout::scalars(&m.types, t);
                 if leaves.is_empty() {
                     return Err(format!("internal: export {} returns no numbers", func.name));
                 }
                 let results = leaves.iter().map(|&(_, s)| valtype(s)).collect();
-                (results, true, 0, leaves, slot_bytes(t))
+                (results, true, None, leaves, slot_bytes(t))
             }
         },
     };
-    // Each parameter: its first WASM parameter, and for a vector, its components and offset
+    // Each parameter: its first WASM parameter, and for a vector, its `(scalar, comps)` and offset
     // (`None` for a `v128`).
     let mut params = Vec::new();
     let mut ins_args = Vec::new();
@@ -1886,16 +1929,16 @@ pub(crate) fn export_wrapper(
     let mut size = ret_bytes;
     for p in &func.params {
         let at = params.len() as u32;
-        match (m.types.get(p.ty), v128_lanes(&m.types, p.ty, simd)) {
-            (_, Some(n)) if !p.by_ref => {
-                params.extend(std::iter::repeat_n(ValType::F32, n as usize));
-                ins_args.push((at, Some((u32::from(n), None))));
+        match (m.types.get(p.ty), v128_kind(&m.types, p.ty, simd)) {
+            (_, Some((s, n))) if !p.by_ref => {
+                params.extend(std::iter::repeat_n(valtype(s), n as usize));
+                ins_args.push((at, Some((s, u32::from(n), None))));
             }
-            // As a place (or by value, without SIMD, or not f32s), a vector parameter is its
+            // As a place (or by value, without SIMD, or not 32-bit), a vector parameter is its
             // address.
             (&ir::TypeDef::Vector(s, n), _) => {
                 params.extend(std::iter::repeat_n(valtype(s), n as usize));
-                ins_args.push((at, Some((u32::from(n), Some(size)))));
+                ins_args.push((at, Some((s, u32::from(n), Some(size)))));
                 size += slot_bytes(p.ty);
             }
             _ if in_memory(&m.types, p.ty, simd) => {
@@ -1916,7 +1959,7 @@ pub(crate) fn export_wrapper(
     let frame = n;
     let mut locals: Vec<ValType> = vec![ValType::I32];
     if !sret && !results.is_empty() {
-        locals.push(if comps > 0 { ValType::V128 } else { results[0] });
+        locals.push(if ret_vec.is_some() { ValType::V128 } else { results[0] });
     }
     let result = n + 1;
     // A call starts afresh even after one that trapped (a host may go on calling, as tests
@@ -1958,7 +2001,7 @@ pub(crate) fn export_wrapper(
         ]);
     }
     for (p, &(at, vector)) in func.params.iter().zip(&ins_args) {
-        if let Some((_, Some(off))) = vector {
+        if let Some((_, _, Some(off))) = vector {
             for (c, (o, s)) in (at..).zip(ir::layout::scalars(&m.types, p.ty)) {
                 ins.extend([I::LocalGet(frame), I::LocalGet(c), store_op(s, off as u32 + o)]);
             }
@@ -1969,11 +2012,17 @@ pub(crate) fn export_wrapper(
     }
     for &(at, vector) in &ins_args {
         match vector {
-            Some((_, Some(off))) => ins.extend([I::LocalGet(frame), I::I32Const(off), I::I32Add]),
-            Some((comps, None)) => {
-                ins.extend([I::LocalGet(at), I::F32x4Splat]);
+            Some((_, _, Some(off))) => ins.extend([I::LocalGet(frame), I::I32Const(off), I::I32Add]),
+            Some((s, comps, None)) => {
+                let splat = if s == ir::Scalar::F32 { I::F32x4Splat } else { I::I32x4Splat };
+                ins.extend([I::LocalGet(at), splat]);
                 for c in 1..comps {
-                    ins.extend([I::LocalGet(at + c), I::F32x4ReplaceLane(c as u8)]);
+                    let rep = if s == ir::Scalar::F32 {
+                        I::F32x4ReplaceLane(c as u8)
+                    } else {
+                        I::I32x4ReplaceLane(c as u8)
+                    };
+                    ins.extend([I::LocalGet(at + c), rep]);
                 }
             }
             None => ins.push(I::LocalGet(at)),
@@ -1988,9 +2037,14 @@ pub(crate) fn export_wrapper(
         for &(at, s) in &leaves {
             ins.extend([I::LocalGet(frame), load_op(s, at)]);
         }
-    } else if comps > 0 {
+    } else if let Some((s, comps)) = ret_vec {
         for c in 0..comps {
-            ins.extend([I::LocalGet(result), I::F32x4ExtractLane(c as u8)]);
+            let ext = if s == ir::Scalar::F32 {
+                I::F32x4ExtractLane(c as u8)
+            } else {
+                I::I32x4ExtractLane(c as u8)
+            };
+            ins.extend([I::LocalGet(result), ext]);
         }
     } else if !results.is_empty() {
         ins.push(I::LocalGet(result));

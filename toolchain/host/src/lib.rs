@@ -403,6 +403,8 @@ struct Build {
     manifest: Manifest,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     shaders: Vec<std::sync::Arc<[u8]>>,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    f16_shaders: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
     /// FNV-1a 64 of the WASM: which build a tick log is for.
     wasm_hash: u64,
     compiled: program::Compiled,
@@ -426,14 +428,14 @@ fn compile_build_with_shaders(
     shaders: bool,
     relaxed: bool,
 ) -> Result<Build> {
-    let (manifest, wasm, shaders) = read_build(dir, shaders, relaxed)?;
+    let (manifest, wasm, shaders, f16_shaders) = read_build(dir, shaders, relaxed)?;
     let wasm_hash = wrela_abi::ticks::wasm_hash(&wasm);
     // An optimized build keeps its trap locations beside its WASM; without them, a trap gives
     // its code offset.
     let sidecar = Path::new(&manifest.wasm).with_extension(wrela_abi::lines::SIDECAR);
     let sidecar = std::fs::read(dir.join(sidecar)).ok();
     let compiled = program::compile_cached(&wasm, fuel, sidecar.as_deref())?;
-    Ok(Build { manifest, shaders, wasm_hash, compiled, driven: None })
+    Ok(Build { manifest, shaders, f16_shaders, wasm_hash, compiled, driven: None })
 }
 
 /// A build's directory, opened: a driven build reads its files, and its program fetches, only
@@ -474,8 +476,10 @@ fn driven_build(build: &BuildDir, shaders: bool, code: &CodeFor) -> Result<Build
     };
     let manifest = Manifest::parse(&text(file("manifest.json")?, "manifest.json")?)?;
     let wasm = file(&manifest.wasm)?;
-    let shaders = if shaders {
+    let (shaders, f16_shaders) = if shaders {
         let mut cache: std::collections::HashMap<String, std::sync::Arc<[u8]>> = Default::default();
+        let mut f16_cache: std::collections::HashMap<String, std::sync::Arc<[u8]>> =
+            Default::default();
         let mut out = Vec::with_capacity(manifest.pipelines.len());
         for p in &manifest.pipelines {
             if let Some(bytes) = cache.get(&p.shader) {
@@ -485,17 +489,23 @@ fn driven_build(build: &BuildDir, shaders: bool, code: &CodeFor) -> Result<Build
                 cache.insert(p.shader.clone(), std::sync::Arc::clone(&bytes));
                 out.push(bytes);
             }
+            if let Some(v) = &p.f16_variant
+                && !f16_cache.contains_key(&v.shader)
+                && let Ok(bytes) = file(&v.shader)
+            {
+                f16_cache.insert(v.shader.clone(), bytes.into());
+            }
         }
-        out
+        (out, f16_cache)
     } else {
-        Vec::new()
+        (Vec::new(), Default::default())
     };
     let wasm_hash = wrela_abi::ticks::wasm_hash(&wasm);
     let sidecar = Path::new(&manifest.wasm).with_extension(wrela_abi::lines::SIDECAR);
     let sidecar = read(&sidecar.to_string_lossy()).ok();
     let module = code(&wasm).map_err(|why| Error::Program(format!("its code: {why}")))?;
     let compiled = program::compile_driven(module, &wasm, sidecar.as_deref())?;
-    Ok(Build { manifest, shaders, wasm_hash, compiled, driven: None })
+    Ok(Build { manifest, shaders, f16_shaders, wasm_hash, compiled, driven: None })
 }
 
 /// `manifest` as the host loads it: its relaxed module, if it has one, with `relaxed`
@@ -510,16 +520,24 @@ fn chosen(manifest: Manifest, relaxed: bool) -> Manifest {
 }
 
 /// Reads a build's manifest, WASM and shaders (MSL or SPIR-V) from `dir`.
+#[allow(clippy::type_complexity)]
 fn read_build(
     dir: &Path,
     shaders: bool,
     relaxed: bool,
-) -> Result<(Manifest, Vec<u8>, Vec<std::sync::Arc<[u8]>>)> {
+) -> Result<(
+    Manifest,
+    Vec<u8>,
+    Vec<std::sync::Arc<[u8]>>,
+    std::collections::HashMap<String, std::sync::Arc<[u8]>>,
+)> {
     let text = |name: &str| read_file(dir, name, |path| std::fs::read_to_string(path));
     let manifest = chosen(Manifest::parse(&text("manifest.json")?)?, relaxed);
     let wasm = read_file(dir, &manifest.wasm, |path| std::fs::read(path))?;
-    let shaders = if shaders {
+    let (shaders, f16_shaders) = if shaders {
         let mut cache: std::collections::HashMap<String, std::sync::Arc<[u8]>> = Default::default();
+        let mut f16_cache: std::collections::HashMap<String, std::sync::Arc<[u8]>> =
+            Default::default();
         let mut out = Vec::with_capacity(manifest.pipelines.len());
         for p in &manifest.pipelines {
             if let Some(bytes) = cache.get(&p.shader) {
@@ -530,12 +548,18 @@ fn read_build(
                 cache.insert(p.shader.clone(), std::sync::Arc::clone(&bytes));
                 out.push(bytes);
             }
+            if let Some(v) = &p.f16_variant
+                && !f16_cache.contains_key(&v.shader)
+                && let Ok(bytes) = read_file(dir, &v.shader, |path| std::fs::read(path))
+            {
+                f16_cache.insert(v.shader.clone(), bytes.into());
+            }
         }
-        out
+        (out, f16_cache)
     } else {
-        Vec::new()
+        (Vec::new(), Default::default())
     };
-    Ok((manifest, wasm, shaders))
+    Ok((manifest, wasm, shaders, f16_shaders))
 }
 
 /// Reads the file `name` in `dir` with `read` (`std::fs::read` or `std::fs::read_to_string`).
@@ -565,9 +589,10 @@ pub struct Beside {
 /// A new device for `build`, as `options` say.
 #[cfg(feature = "gpu")]
 fn gpu_for(build: &Build, options: &Options) -> Result<Gpu> {
-    let mut gpu = Gpu::new_with_pool(
+    let mut gpu = Gpu::new_with_pool_and_f16(
         &build.manifest,
         &build.shaders,
+        &build.f16_shaders,
         options.timing,
         options.report_pipelines,
         options.shared_pool.clone(),
@@ -750,7 +775,8 @@ impl Host {
     /// device (still reusing all unchanged compiled pipelines).
     pub fn swap_shaders_in_place(&mut self, dir: &Path) -> Result<ShaderSwap> {
         let t0 = std::time::Instant::now();
-        let (manifest, wasm, shaders) = read_build(dir, true, self.options.relaxed_simd)?;
+        let (manifest, wasm, shaders, _f16_shaders) =
+            read_build(dir, true, self.options.relaxed_simd)?;
         let new_wasm_hash = wrela_abi::ticks::wasm_hash(&wasm);
         let compatible = new_wasm_hash == self.build.wasm_hash
             && manifest.pipelines.len() == self.build.manifest.pipelines.len()

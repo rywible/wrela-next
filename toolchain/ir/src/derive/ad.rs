@@ -1260,6 +1260,7 @@ impl Ad<'_> {
         Ok(match e {
             Expr::Const(_)
             | Expr::Zero(_)
+            | Expr::Override(_)
             | Expr::EntryInput(_)
             | Expr::Bitcast(..)
             | Expr::ArrayLength(_) => None,

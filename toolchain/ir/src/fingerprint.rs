@@ -71,6 +71,14 @@ pub fn feed_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
         w.u32(r.ty.0);
     }
 
+    w.len(m.overrides.len());
+    for o in &m.overrides {
+        w.u32(o.id);
+        w.str(&o.name);
+        w.u32(o.ty.0);
+        feed_const(&mut w, &o.default);
+    }
+
     w.len(m.entry_points.len());
     for e in &m.entry_points {
         w.str(&e.name);
@@ -103,6 +111,7 @@ pub fn feed_cpu_module(m: &Module, feed: &mut impl FnMut(&[u8])) {
         types: _,
         functions: _,
         resources: _,
+        overrides: _,
         entry_points: _,
         exports,
         data: _,
@@ -875,6 +884,10 @@ fn feed_expr<F: FnMut(&[u8])>(w: &mut Sink<'_, F>, e: &Expr) {
         }
         Expr::Barrier => w.tag(25),
         Expr::Discard => w.tag(26),
+        Expr::Override(i) => {
+            w.tag(29);
+            w.u32(*i);
+        }
         Expr::EntryInput(i) => {
             w.tag(27);
             w.u32(*i);

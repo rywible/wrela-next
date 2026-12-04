@@ -1069,6 +1069,7 @@ impl<'a> Counter<'a> {
             | Expr::Bitcast(..)
             | Expr::Run(_)
             | Expr::Addr(_)
+            | Expr::Override(_)
             | Expr::EntryInput(_)
             | Expr::Discard
             | Expr::Host(..)

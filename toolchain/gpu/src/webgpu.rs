@@ -1034,7 +1034,10 @@ impl Device {
             layout: Some(&desc.layout.pipeline_layout),
             module: &desc.module.raw,
             entry_point: Some(desc.entry),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: desc.overrides,
+                ..Default::default()
+            },
             cache: None,
         });
         if let Some(err) = block_on(guard.pop()) {
@@ -1111,7 +1114,10 @@ impl Device {
             vertex: wgpu::VertexState {
                 module: &desc.module.raw,
                 entry_point: Some(desc.vertex_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                constants: desc.overrides,
+                ..Default::default()
+            },
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState {
@@ -1128,7 +1134,10 @@ impl Device {
             fragment: Some(wgpu::FragmentState {
                 module: &desc.module.raw,
                 entry_point: Some(desc.fragment_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                constants: desc.overrides,
+                ..Default::default()
+            },
                 targets: &targets,
             }),
             multiview_mask: None,

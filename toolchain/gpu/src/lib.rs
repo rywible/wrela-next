@@ -433,6 +433,7 @@ pub struct ComputePipelineDesc<'a> {
     pub module: &'a ShaderModule,
     pub entry: &'a str,
     pub workgroup_size: [u32; 3],
+    pub overrides: &'a [(&'a str, f64)],
 }
 
 /// A colour target of a render pipeline: its format and how a fragment blends into it.
@@ -461,6 +462,7 @@ pub struct RenderPipelineDesc<'a> {
     pub colors: &'a [ColorTarget],
     pub depth: Option<DepthDesc>,
     pub cull: Cull,
+    pub overrides: &'a [(&'a str, f64)],
 }
 
 /// A copy's place in a buffer: rows `bytes_per_row` apart from `offset`, `rows_per_image` of

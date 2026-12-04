@@ -202,6 +202,14 @@ impl Verifier<'_> {
                 Some(p) if !p.by_ref => Some(p.ty),
                 _ => return Err(bug(format!("param {i} isn't a by-value parameter"))),
             },
+            Expr::Override(i) => {
+                let o = self
+                    .m
+                    .overrides
+                    .get(*i as usize)
+                    .ok_or_else(|| bug(format!("override {i} out of range")))?;
+                Some(o.ty)
+            }
             Expr::EntryInput(_) => return Ok(None),
             Expr::Load(p) => Some(self.place(p)?),
             Expr::Run(p) => match self.def(self.place(p)?) {

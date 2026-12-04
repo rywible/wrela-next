@@ -293,13 +293,95 @@ impl FlowEnv {
         Self::default()
     }
 
-    /// Integer range of `v` (falling back to the full range of its scalar integer type).
+    pub fn set_local_int(&mut self, l: LocalId, r: IntRange) {
+        self.local_ints.insert(l, r);
+    }
+
+    /// Integer range of `v` (falling back to the full range of its scalar or vector element type).
     pub fn int_of(&self, types: &Types, f: &Function, v: ValueId) -> Option<IntRange> {
         if let Some(&r) = self.ints.get(&v) {
             return Some(r);
         }
-        let s = types.as_scalar(f.value_ty(v))?;
+        let s = types.element_scalar(f.value_ty(v))?;
         IntRange::of_scalar(s)
+    }
+
+    /// Whether `e` operating on `s` (`I32` or `U32`, scalar or vector) is proven overflow-free and
+    /// trap-free in this flow environment.
+    pub fn is_overflow_free_int_op(
+        &self,
+        types: &Types,
+        f: &Function,
+        s: Scalar,
+        e: &Expr,
+    ) -> bool {
+        let Some(lim) = IntRange::of_scalar(s) else { return false };
+        match e {
+            Expr::Splat(..) | Expr::Swizzle(..) => true,
+            Expr::Unary(UnOp::Not, _) => true,
+            Expr::Unary(UnOp::Neg, x) => {
+                if s == Scalar::I32 {
+                    self.int_of(types, f, *x).is_some_and(|r| r.lo > lim.lo)
+                } else {
+                    false
+                }
+            }
+            Expr::Binary(op, a, b) => match op {
+                BinOp::WrappingAdd
+                | BinOp::WrappingSub
+                | BinOp::WrappingMul
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor => true,
+                BinOp::Add => {
+                    let (Some(ra), Some(rb)) =
+                        (self.int_of(types, f, *a), self.int_of(types, f, *b))
+                    else {
+                        return false;
+                    };
+                    ra.lo.checked_add(rb.lo).is_some_and(|lo| lo >= lim.lo)
+                        && ra.hi.checked_add(rb.hi).is_some_and(|hi| hi <= lim.hi)
+                }
+                BinOp::Sub => {
+                    let (Some(ra), Some(rb)) =
+                        (self.int_of(types, f, *a), self.int_of(types, f, *b))
+                    else {
+                        return false;
+                    };
+                    ra.lo.checked_sub(rb.hi).is_some_and(|lo| lo >= lim.lo)
+                        && ra.hi.checked_sub(rb.lo).is_some_and(|hi| hi <= lim.hi)
+                }
+                BinOp::Mul => {
+                    let (Some(ra), Some(rb)) =
+                        (self.int_of(types, f, *a), self.int_of(types, f, *b))
+                    else {
+                        return false;
+                    };
+                    let ps = [
+                        ra.lo.checked_mul(rb.lo),
+                        ra.lo.checked_mul(rb.hi),
+                        ra.hi.checked_mul(rb.lo),
+                        ra.hi.checked_mul(rb.hi),
+                    ];
+                    ps.into_iter().all(|p| p.is_some_and(|v| v >= lim.lo && v <= lim.hi))
+                }
+                _ => false,
+            },
+            Expr::Builtin(b, args) => match b {
+                Builtin::Min | Builtin::Max | Builtin::Clamp | Builtin::AllEqual => true,
+                Builtin::Abs => {
+                    if s == Scalar::I32 {
+                        args.first()
+                            .and_then(|&x| self.int_of(types, f, x))
+                            .is_some_and(|r| r.lo > lim.lo)
+                    } else {
+                        s == Scalar::U32
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// Float range of `v`, if finite and bounded at this point.
@@ -395,8 +477,8 @@ impl FlowEnv {
             }
         }
 
-        // Track integer range if `ty` is an integer scalar.
-        if let Some(s) = types.as_scalar(ty)
+        // Track integer range if `ty` is an integer scalar or integer vector.
+        if let Some(s) = types.element_scalar(ty)
             && s.is_int()
             && let Some(r) = self.eval_int(types, f, s, e)
         {
@@ -452,6 +534,33 @@ impl FlowEnv {
         match e {
             Expr::Const(c) => int_const_val(c).map(IntRange::point),
             Expr::Zero(_) => Some(IntRange::point(0)),
+            Expr::Splat(x, _) | Expr::Extract(x, _) | Expr::Swizzle(x, _) => get(*x),
+            Expr::Construct(_, xs) if !xs.is_empty() => {
+                let mut acc = get(xs[0])?;
+                for &x in &xs[1..] {
+                    acc = acc.hull(get(x)?);
+                }
+                Some(acc)
+            }
+            Expr::Unary(UnOp::Neg, x) if signed => {
+                let r = get(*x)?;
+                let lo = r.hi.checked_neg()?;
+                let hi = r.lo.checked_neg()?;
+                (lo >= lim.lo && hi <= lim.hi).then_some(IntRange { lo, hi })
+            }
+            Expr::Builtin(Builtin::Abs, xs) if xs.len() == 1 => {
+                let r = get(xs[0])?;
+                if r.lo >= 0 {
+                    Some(r)
+                } else if r.hi <= 0 {
+                    let lo = r.hi.checked_neg()?;
+                    let hi = r.lo.checked_neg()?;
+                    (lo >= lim.lo && hi <= lim.hi).then_some(IntRange { lo, hi })
+                } else {
+                    let hi = r.hi.max(r.lo.checked_neg()?);
+                    (hi <= lim.hi).then_some(IntRange { lo: 0, hi })
+                }
+            }
             Expr::Load(p) if p.path.is_empty() => match p.root {
                 PlaceRoot::Local(l) => self.local_ints.get(&l).copied(),
                 _ => None,
@@ -760,7 +869,7 @@ impl FlowEnv {
         continuing: &[Stmt],
     ) -> Option<(LocalId, IntRange, Option<PlaceRoot>)> {
         // Continuing block must have a single store `l = l + 1` (plus pure `let`s).
-        let (inc_local, step) = find_simple_increment(continuing)?;
+        let (inc_local, step) = find_simple_increment(continuing, &self.ints)?;
         if step != 1 {
             return None;
         }
@@ -831,11 +940,20 @@ pub fn always_exits(b: &[Stmt]) -> bool {
     false
 }
 
-fn find_simple_increment(continuing: &[Stmt]) -> Option<(LocalId, i128)> {
+fn find_simple_increment(
+    continuing: &[Stmt],
+    outer_ints: &HashMap<ValueId, IntRange>,
+) -> Option<(LocalId, i128)> {
     let mut loads: HashMap<ValueId, LocalId> = HashMap::new();
     let mut consts: HashMap<ValueId, i128> = HashMap::new();
     let mut adds: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
     let mut found: Option<(LocalId, i128)> = None;
+    let const_of = |v: ValueId, consts: &HashMap<ValueId, i128>| -> Option<i128> {
+        if let Some(&n) = consts.get(&v) {
+            return Some(n);
+        }
+        outer_ints.get(&v).and_then(|r| (r.lo == r.hi).then_some(r.lo))
+    };
     for s in continuing {
         match s {
             Stmt::Let(v, Expr::Load(Place { root: PlaceRoot::Local(l), path }))
@@ -848,7 +966,7 @@ fn find_simple_increment(continuing: &[Stmt]) -> Option<(LocalId, i128)> {
                     consts.insert(*v, n);
                 }
             }
-            Stmt::Let(v, Expr::Binary(BinOp::Add, a, b)) => {
+            Stmt::Let(v, Expr::Binary(BinOp::Add | BinOp::WrappingAdd, a, b)) => {
                 adds.insert(*v, (*a, *b));
             }
             Stmt::Store(Place { root: PlaceRoot::Local(l), path }, val) if path.is_empty() => {
@@ -856,15 +974,19 @@ fn find_simple_increment(continuing: &[Stmt]) -> Option<(LocalId, i128)> {
                     return None;
                 }
                 let &(a, b) = adds.get(val)?;
-                if loads.get(&a) == Some(l) && consts.contains_key(&b) {
-                    found = Some((*l, consts[&b]));
-                } else if loads.get(&b) == Some(l) && consts.contains_key(&a) {
-                    found = Some((*l, consts[&a]));
+                if loads.get(&a) == Some(l)
+                    && let Some(step) = const_of(b, &consts)
+                {
+                    found = Some((*l, step));
+                } else if loads.get(&b) == Some(l)
+                    && let Some(step) = const_of(a, &consts)
+                {
+                    found = Some((*l, step));
                 } else {
                     return None;
                 }
             }
-            Stmt::Let(..) => {}
+            Stmt::Let(..) | Stmt::At(_) => {}
             _ => return None,
         }
     }

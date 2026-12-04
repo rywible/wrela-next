@@ -26,7 +26,7 @@ use wrela_lower::{
     PipelineKind, PipelineOut, PreEmittedShader, PreLowerHit, Roots, UniformOut,
 };
 
-const MAGIC: &[u8; 8] = b"wrelap\x00\x03";
+const MAGIC: &[u8; 8] = b"wrelap\x00\x04";
 const MAGIC_WORK: &[u8; 8] = b"wrelaw\x00\x01";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEY_BYTES: usize = 64;
@@ -261,6 +261,8 @@ impl PipelineCache for DiskPipelineCache<'_> {
             work: Vec::new(),
             unbounded: Vec::new(),
             static_cost: out.static_cost,
+            overrides: Default::default(),
+            f16_variant: None,
         };
         let written =
             match wrela_shader::emit_shader(&out.module, &mut pipeline, self.target, self.checks) {
@@ -273,8 +275,10 @@ impl PipelineCache for DiskPipelineCache<'_> {
                     )));
                 }
             };
+        let ir_bytes = ir::codec::encode_gpu_module(&out.module);
         let pre = PreEmittedShader {
             bytes: written.bytes,
+            ir_bytes,
             entry_points: written.entry_points,
             requires: out.module.requires(),
             kept: out.module.kept_bytes(),
@@ -863,6 +867,7 @@ fn encode(key: &str, c: &CachedPipeline) -> Option<Vec<u8>> {
         put_slice(o, &sz.buffers, |o, &b| put_u32(o, b));
     });
     put_bytes(&mut out, &c.shader.bytes);
+    put_bytes(&mut out, &c.shader.ir_bytes);
     let checksum = Sha256::digest(&out);
     out.extend_from_slice(&checksum);
     Some(out)
@@ -965,6 +970,7 @@ fn decode(key: &str, bytes: &[u8]) -> Option<CachedPipeline> {
     let kept = r.u32()?;
     let sizes = r.opt(|r| Some(BufferSizes { binding: r.u32()?, buffers: r.vec(|r| r.u32())? }))?;
     let shader_bytes = r.bytes()?;
+    let ir_bytes = r.bytes()?;
     if r.at != r.bytes.len() {
         return None;
     }
@@ -982,7 +988,7 @@ fn decode(key: &str, bytes: &[u8]) -> Option<CachedPipeline> {
         hoisted_types,
         uncounted_most,
         static_cost,
-        shader: PreEmittedShader { bytes: shader_bytes, entry_points, requires, kept, sizes },
+        shader: PreEmittedShader { bytes: shader_bytes, ir_bytes, entry_points, requires, kept, sizes },
     })
 }
 
@@ -1784,6 +1790,7 @@ mod tests {
             }),
             shader: PreEmittedShader {
                 bytes: b"metal shader bytes".to_vec(),
+                ir_bytes: Vec::new(),
                 entry_points: vec!["vs_e".into(), "fs_e".into()],
                 requires: vec!["shader-f16".into()],
                 kept: 256,

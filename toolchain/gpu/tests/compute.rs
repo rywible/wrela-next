@@ -47,6 +47,8 @@ fn pipeline() -> Pipeline {
         work: Vec::new(),
         unbounded: Vec::new(),
         static_cost: None,
+        overrides: Default::default(),
+        f16_variant: None,
     }
 }
 
@@ -83,6 +85,7 @@ fn a_kernel_writes_a_buffer_the_cpu_reads_back() {
             module: &module,
             entry,
             workgroup_size: [64, 1, 1],
+            overrides: &[],
         })
         .expect("a pipeline");
     let mut enc = device.create_command_encoder("triple");

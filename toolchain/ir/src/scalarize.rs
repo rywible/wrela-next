@@ -1,15 +1,19 @@
-//! Vectors whose components aren't `f32`s, on the CPU (language.md §4): their arithmetic a
-//! component at a time, as scalar code, so an integer component's is checked as a scalar's is
-//! (WASM's integer SIMD wraps). The WASM back end keeps these vectors in memory and does only
-//! `f32` vectors' arithmetic in SIMD; the GPU does every vector's itself.
+//! Vectors whose components aren't `f32`s, on the CPU (language.md §4): operations that may trap
+//! on integer overflow (or operate on `f64` vectors) are expanded a component at a time as scalar
+//! code so integer overflow checks match scalar semantics. Operations on `vec2/3/4<i32>` and
+//! `vec2/3/4<u32>` that [`ranges::FlowEnv`] proves overflow-free (or that never trap: bitwise ops,
+//! wrapping ops, `min`, `max`, `clamp`, `splat`, `swizzle`, `AllEqual`) stay as native vector ops
+//! so the WASM backend emits native `i32x4` SIMD instructions.
 
+use crate::ranges::FlowEnv;
 use crate::*;
 
-/// Expands the arithmetic on vectors of `i32`s, `u32`s and `f64`s in every function of a CPU
-/// module into scalar arithmetic on their components.
+/// Expands potentially-trapping integer vector ops and `f64` vector arithmetic in every function
+/// of a CPU module into scalar arithmetic on their components, keeping proven overflow-free
+/// `i32`/`u32` vector operations intact for native WASM `i32x4` SIMD.
 pub fn scalarize_vectors(m: &mut Module) {
     for i in 0..m.functions.len() {
-        scalarize_function(m, i);
+        scalarize_function(m, i, true);
     }
 }
 
@@ -17,24 +21,155 @@ pub fn scalarize_vectors(m: &mut Module) {
 pub fn scalarize_vectors_in(m: &mut Module, indices: &[usize]) {
     for &i in indices {
         if i < m.functions.len() {
-            scalarize_function(m, i);
+            scalarize_function(m, i, true);
         }
     }
 }
 
-fn scalarize_function(m: &mut Module, i: usize) {
+/// Unconditionally expands all non-`f32` vector arithmetic (used by the non-SIMD WASM fallback).
+pub fn scalarize_all_non_f32(m: &mut Module) {
+    for i in 0..m.functions.len() {
+        scalarize_function(m, i, false);
+    }
+}
+
+fn scalarize_function(m: &mut Module, i: usize, keep_safe_i32x4: bool) {
     let mut f = std::mem::take(&mut m.functions[i]);
-    let mut body = std::mem::take(&mut f.body);
-    visit::expand(&mut body, &mut |s, out| match s {
-        Stmt::Let(v, e) => {
-            if !scalarize_let(m, &mut f, v, &e, out) {
-                out.push(Stmt::Let(v, e));
+    let body = std::mem::take(&mut f.body);
+    let mut env = FlowEnv::new();
+    let mut out = Vec::with_capacity(body.len());
+    scalarize_block(m, &mut f, body, &mut env, &mut out, keep_safe_i32x4);
+    f.body = out;
+    m.functions[i] = f;
+}
+
+fn scalarize_block(
+    m: &mut Module,
+    f: &mut Function,
+    stmts: Block,
+    env: &mut FlowEnv,
+    out: &mut Block,
+    keep_safe_i32x4: bool,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let(v, e) => {
+                if keep_safe_i32x4 && can_keep_int_simd(m, f, env, v, &e) {
+                    env.record_let(&m.types, f, v, &e);
+                    out.push(Stmt::Let(v, e));
+                } else {
+                    let start = out.len();
+                    if !scalarize_let(m, f, v, &e, out) {
+                        env.record_let(&m.types, f, v, &e);
+                        out.push(Stmt::Let(v, e));
+                    } else {
+                        for emitted in &out[start..] {
+                            if let Stmt::Let(ev, ee) = emitted {
+                                env.record_let(&m.types, f, *ev, ee);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Store(p, v) => {
+                env.record_store(&m.types, f, &p, v);
+                out.push(Stmt::Store(p, v));
+            }
+            Stmt::If { cond, then, else_ } => {
+                let mut then_env = env.clone();
+                then_env.narrow_cond(&m.types, f, cond, true);
+                let mut then_out = Vec::with_capacity(then.len());
+                scalarize_block(m, f, then, &mut then_env, &mut then_out, keep_safe_i32x4);
+
+                let mut else_env = env.clone();
+                else_env.narrow_cond(&m.types, f, cond, false);
+                let mut else_out = Vec::with_capacity(else_.len());
+                scalarize_block(m, f, else_, &mut else_env, &mut else_out, keep_safe_i32x4);
+
+                let then_exits = ranges::always_exits(&then_out);
+                let else_exits = ranges::always_exits(&else_out);
+                if then_exits && !else_exits {
+                    *env = else_env;
+                } else if else_exits && !then_exits {
+                    *env = then_env;
+                } else {
+                    env.havoc_written(m, &then_out);
+                    env.havoc_written(m, &else_out);
+                }
+                out.push(Stmt::If { cond, then: then_out, else_: else_out });
+            }
+            Stmt::Loop { body, continuing } => {
+                let ind = env.detect_loop_induction(&m.types, f, &body, &continuing);
+                env.havoc_written(m, &body);
+                env.havoc_written(m, &continuing);
+                let mut body_env = env.clone();
+                if let Some((loc, range, _)) = ind {
+                    body_env.set_local_int(loc, range);
+                }
+                let mut body_out = Vec::with_capacity(body.len());
+                scalarize_block(m, f, body, &mut body_env, &mut body_out, keep_safe_i32x4);
+                let mut cont_out = Vec::with_capacity(continuing.len());
+                scalarize_block(m, f, continuing, &mut body_env, &mut cont_out, keep_safe_i32x4);
+                out.push(Stmt::Loop { body: body_out, continuing: cont_out });
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+/// Whether `let v = e` is an `i32`/`u32` vector operation proven overflow-free by `env` that the
+/// WASM backend can execute directly with native `i32x4` SIMD instructions.
+fn can_keep_int_simd(
+    m: &Module,
+    f: &Function,
+    env: &FlowEnv,
+    v: ValueId,
+    e: &Expr,
+) -> bool {
+    let vt = f.value_ty(v);
+    let result = match *m.types.get(vt) {
+        TypeDef::Vector(s @ (Scalar::I32 | Scalar::U32), n) if (2..=4).contains(&n) => Some(s),
+        _ => None,
+    };
+    let s = match e {
+        Expr::Builtin(Builtin::AllEqual, args) => {
+            match args.first().map(|&a| m.types.get(f.value_ty(a))) {
+                Some(&TypeDef::Vector(s @ (Scalar::I32 | Scalar::U32), n))
+                    if (2..=4).contains(&n) =>
+                {
+                    s
+                }
+                _ => return false,
             }
         }
-        s => out.push(s),
-    });
-    f.body = body;
-    m.functions[i] = f;
+        _ => match result {
+            Some(s) => s,
+            None => return false,
+        },
+    };
+    // Ensure operands don't mix scalar types (e.g., conversions stay scalarized).
+    match e {
+        Expr::Convert(..) => return false,
+        Expr::Binary(_, a, b) => {
+            let sa = m.types.element_scalar(f.value_ty(*a));
+            let sb = m.types.element_scalar(f.value_ty(*b));
+            if sa != Some(s) || sb != Some(s) {
+                return false;
+            }
+        }
+        Expr::Unary(_, a) | Expr::Splat(a, _) | Expr::Swizzle(a, _) => {
+            if m.types.element_scalar(f.value_ty(*a)) != Some(s) {
+                return false;
+            }
+        }
+        Expr::Builtin(_, args) => {
+            if !args.iter().all(|&a| m.types.element_scalar(f.value_ty(a)) == Some(s)) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    env.is_overflow_free_int_op(&m.types, f, s, e)
 }
 
 /// A vector type whose components aren't `f32`s: its component and size.

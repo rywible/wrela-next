@@ -32,10 +32,41 @@ pub struct Wgsl {
 
 /// Writes module `m` as WGSL for pipeline `p` with `checks` written in.
 pub fn write(m: &ir::Module, p: &Pipeline, checks: Checks) -> R<Wgsl> {
-    let mut w = Writer::new(m, p, checks);
+    write_with_options(m, p, checks, false)
+}
+
+/// Writes module `m` as WGSL with optional direct identifier/whitespace minification.
+pub fn write_with_options(m: &ir::Module, p: &Pipeline, checks: Checks, minify: bool) -> R<Wgsl> {
+    let mut w = Writer::new(m, p, checks, minify);
     w.module()?;
     let entry_points = w.entry_names.clone();
     Ok(Wgsl { text: w.finish(), entry_points })
+}
+
+/// Merges `modules` at IR level (deduplicating structs, constant tables, matching bindings, and
+/// pure helper functions via [`ir::merge::merge_modules`]) and emits one standard multi-entry
+/// WGSL module directly. Returns `(wgsl_text, entry_points_per_input_module, override_id_maps)`.
+pub fn emit_merged(
+    modules: &[&ir::Module],
+    checks: Checks,
+    minify: bool,
+) -> R<(String, Vec<Vec<String>>, Vec<HashMap<u32, u32>>)> {
+    if modules.is_empty() {
+        return Ok((String::new(), Vec::new(), Vec::new()));
+    }
+    let merged = ir::merge::merge_modules(modules);
+    let dummy = Pipeline::hand_written("merged", wrela_abi::manifest::Stage::Compute { entry: String::new(), workgroup_size: [1, 1, 1] }, Vec::new(), Vec::new());
+    let mut w = Writer::new(&merged.module, &dummy, checks, minify);
+    w.module()?;
+    let all_emitted = w.entry_names.clone();
+    let mut per_mod = Vec::with_capacity(merged.entry_points.len());
+    let mut cursor = 0usize;
+    for eps in &merged.entry_points {
+        let end = cursor + eps.len();
+        per_mod.push(all_emitted[cursor..end].to_vec());
+        cursor = end;
+    }
+    Ok((w.finish(), per_mod, merged.override_ids))
 }
 
 /// Strips `enable subgroups;\n` when targeting naga 30 (which supports WGSL subgroup builtins
@@ -49,215 +80,9 @@ pub fn strip_naga30_subgroups_enable(wgsl: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Merges multiple single-pipeline WGSL sources (emitted by [`write`]) into one multi-entry WGSL
-/// module with deduplicated `enable` directives and shared `_w_*` helpers, prefixing each
-/// fragment's module-scope declarations (`struct`, `var`, `fn`, entry points) so they never
-/// collide. Returns `(merged_wgsl, renamed_entry_points_per_fragment)`.
-///
-/// When `minify` is true, internal module-scope identifiers are compacted and redundant whitespace
-/// is stripped to shrink download and parse time for browser builds.
-pub fn merge_modules(
-    frags: &[(&str, &[String])],
-    minify: bool,
-) -> R<(String, Vec<Vec<String>>)> {
-    use std::collections::{BTreeMap, HashSet};
-
-    if frags.is_empty() {
-        return Ok((String::new(), Vec::new()));
-    }
-    if frags.len() == 1 && !minify {
-        return Ok((frags[0].0.to_string(), vec![frags[0].1.to_vec()]));
-    }
-
-    let mut enables: BTreeSet<String> = BTreeSet::new();
-    let mut shared_helpers: BTreeMap<String, String> = BTreeMap::new();
-    let mut bodies: Vec<String> = Vec::with_capacity(frags.len());
-    let mut renamed_eps: Vec<Vec<String>> = Vec::with_capacity(frags.len());
-
-    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let first_ident_after = |s: &str| -> Option<String> {
-        let s = s.trim_start();
-        let end = s
-            .as_bytes()
-            .iter()
-            .position(|&b| !is_ident_char(b))
-            .unwrap_or(s.len());
-        (end > 0).then(|| s[..end].to_string())
-    };
-    let var_ident = |line: &str| -> Option<String> {
-        let idx = line.find("var")?;
-        let after = &line[idx + 3..];
-        let rest = if let Some(lt) = after.trim_start().strip_prefix('<') {
-            let gt = lt.find('>')?;
-            &lt[gt + 1..]
-        } else {
-            after
-        };
-        first_ident_after(rest)
-    };
-
-    for (slot, (src, eps)) in frags.iter().enumerate() {
-        let mut decls: HashSet<String> = HashSet::new();
-        for ep in *eps {
-            decls.insert(ep.clone());
-        }
-        let mut body = String::with_capacity(src.len());
-        let mut depth: i32 = 0;
-        let mut in_shared_helper: Option<(String, String)> = None;
-
-        for line in src.lines() {
-            let trimmed = line.trim();
-            if let Some((hname, mut hbuf)) = in_shared_helper.take() {
-                hbuf.push_str(trimmed);
-                hbuf.push('\n');
-                for b in trimmed.bytes() {
-                    match b {
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if depth <= 0 {
-                    depth = 0;
-                    shared_helpers.entry(hname).or_insert(hbuf);
-                } else {
-                    in_shared_helper = Some((hname, hbuf));
-                }
-                continue;
-            }
-
-            if depth == 0 {
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.starts_with("enable ") && trimmed.ends_with(';') {
-                    enables.insert(trimmed.to_string());
-                    continue;
-                }
-                if let Some(after_fn) = trimmed.strip_prefix("fn _w_")
-                    && let Some(suf) = first_ident_after(after_fn)
-                {
-                    let hname = format!("_w_{suf}");
-                    let mut hbuf = String::new();
-                    hbuf.push_str(trimmed);
-                    hbuf.push('\n');
-                    for b in trimmed.bytes() {
-                        match b {
-                            b'{' => depth += 1,
-                            b'}' => depth -= 1,
-                            _ => {}
-                        }
-                    }
-                    if depth <= 0 {
-                        depth = 0;
-                        shared_helpers.entry(hname).or_insert(hbuf);
-                    } else {
-                        in_shared_helper = Some((hname, hbuf));
-                    }
-                    continue;
-                }
-                if let Some(after) = trimmed.strip_prefix("struct ")
-                    && let Some(id) = first_ident_after(after)
-                {
-                    decls.insert(id);
-                } else if let Some(after) = trimmed.strip_prefix("fn ")
-                    && let Some(id) = first_ident_after(after)
-                {
-                    decls.insert(id);
-                } else if (trimmed.starts_with("@group(") || trimmed.starts_with("var<"))
-                    && let Some(id) = var_ident(trimmed)
-                {
-                    decls.insert(id);
-                }
-            }
-
-            for b in trimmed.bytes() {
-                match b {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    _ => {}
-                }
-            }
-            if depth < 0 {
-                depth = 0;
-            }
-            body.push_str(trimmed);
-            body.push('\n');
-        }
-
-        let mut rename: HashMap<String, String> = HashMap::with_capacity(decls.len());
-        let ep_set: HashSet<&str> = eps.iter().map(String::as_str).collect();
-        let mut sorted_decls: Vec<&String> = decls.iter().collect();
-        sorted_decls.sort();
-        let mut short_idx = 0usize;
-        for name in sorted_decls {
-            let new_name = if ep_set.contains(name.as_str()) || !minify {
-                format!("m{slot}_{name}")
-            } else {
-                let s = format!("m{slot}_{short_idx}");
-                short_idx += 1;
-                s
-            };
-            rename.insert(name.clone(), new_name);
-        }
-
-        let mut new_eps = Vec::with_capacity(eps.len());
-        for ep in *eps {
-            new_eps.push(rename.get(ep).cloned().unwrap_or_else(|| format!("m{slot}_{ep}")));
-        }
-        renamed_eps.push(new_eps);
-
-        let bytes = body.as_bytes();
-        let mut rewritten = String::with_capacity(body.len());
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_alphabetic() || b == b'_' {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && is_ident_char(bytes[i]) {
-                    i += 1;
-                }
-                let tok = &body[start..i];
-                let after_dot = start > 0 && bytes[start - 1] == b'.';
-                if !after_dot && let Some(rep) = rename.get(tok) {
-                    rewritten.push_str(rep);
-                } else {
-                    rewritten.push_str(tok);
-                }
-            } else {
-                rewritten.push(b as char);
-                i += 1;
-            }
-        }
-        if minify {
-            rewritten = minify_wgsl_body(&rewritten);
-        }
-        bodies.push(rewritten);
-    }
-
-    let total_len: usize = bodies.iter().map(String::len).sum::<usize>() + 256;
-    let mut out = String::with_capacity(total_len);
-    for en in enables {
-        out.push_str(&en);
-        out.push('\n');
-    }
-    for (_, hbody) in shared_helpers {
-        if minify {
-            out.push_str(&minify_wgsl_body(&hbody));
-        } else {
-            out.push_str(&hbody);
-        }
-    }
-    for b in bodies {
-        out.push_str(&b);
-    }
-    Ok((out, renamed_eps))
-}
-
-/// Safe whitespace compaction for WGSL emitted by [`Writer`]: removes blank lines and
-/// whitespace around punctuation/binary operators that cannot alter WGSL tokenization.
-fn minify_wgsl_body(src: &str) -> String {
+/// Safe whitespace compaction for WGSL emitted by [`Writer`] in minified mode: removes blank lines
+/// and whitespace around punctuation/operators that cannot alter WGSL tokenization.
+fn compact_wgsl(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for line in src.lines() {
         let t = line.trim();
@@ -331,7 +156,21 @@ fn scalar_name(s: ir::Scalar) -> R<&'static str> {
 }
 
 fn vector_name(s: ir::Scalar, n: u8) -> R<String> {
-    Ok(format!("vec{n}<{}>", scalar_name(s)?))
+    vector_name_opt(s, n, false)
+}
+
+fn vector_name_opt(s: ir::Scalar, n: u8, minify: bool) -> R<String> {
+    if minify {
+        Ok(match s {
+            ir::Scalar::F32 => format!("vec{n}f"),
+            ir::Scalar::F16 => format!("vec{n}h"),
+            ir::Scalar::U32 => format!("vec{n}u"),
+            ir::Scalar::I32 => format!("vec{n}i"),
+            _ => format!("vec{n}<{}>", scalar_name(s)?),
+        })
+    } else {
+        Ok(format!("vec{n}<{}>", scalar_name(s)?))
+    }
 }
 
 fn storage_format_name(f: TextureFormat) -> R<&'static str> {
@@ -371,6 +210,10 @@ enum Helper {
 
 // ---- writer --------------------------------------------------------------------------------------
 
+fn named_opt(prefix: &str, name: &str, k: usize, minify: bool) -> String {
+    if minify { format!("{prefix}{k}") } else { named(prefix, name, k) }
+}
+
 struct StructInfo {
     members: Vec<String>,
     empty: bool,
@@ -380,6 +223,7 @@ struct Writer<'m> {
     m: &'m ir::Module,
     _p: &'m Pipeline,
     checks: Checks,
+    minify: bool,
     proofs: wrela_ir::work::Proofs,
     enable_f16: bool,
     enable_subgroups: bool,
@@ -388,22 +232,38 @@ struct Writer<'m> {
     structs: HashMap<ir::TypeId, StructInfo>,
     type_defs: String,
     globals: String,
+    overrides_out: String,
     helpers: BTreeSet<Helper>,
     constants: String,
     functions: String,
     resource_names: Vec<String>,
+    override_names: Vec<String>,
     function_names: Vec<String>,
     data_names: HashMap<ir::DataId, String>,
     entry_names: Vec<String>,
 }
 
 impl<'m> Writer<'m> {
-    fn new(m: &'m ir::Module, p: &'m Pipeline, checks: Checks) -> Self {
+    fn new(m: &'m ir::Module, p: &'m Pipeline, checks: Checks, minify: bool) -> Self {
         let proofs = analysis::proofs(m, checks);
-        let resource_names =
-            m.resources.iter().enumerate().map(|(k, r)| named("r", &r.name, k)).collect();
-        let function_names =
-            m.functions.iter().enumerate().map(|(k, f)| named("f", &f.name, k)).collect();
+        let resource_names = m
+            .resources
+            .iter()
+            .enumerate()
+            .map(|(k, r)| named_opt("r", &r.name, k, minify))
+            .collect();
+        let override_names = m
+            .overrides
+            .iter()
+            .enumerate()
+            .map(|(k, o)| named_opt("o", &o.name, k, minify))
+            .collect();
+        let function_names = m
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(k, f)| if minify { format!("F{k}") } else { named("f", &f.name, k) })
+            .collect();
         let mut enable_f16 = false;
         for (_, d) in m.types.iter() {
             if matches!(
@@ -445,6 +305,7 @@ impl<'m> Writer<'m> {
             m,
             _p: p,
             checks,
+            minify,
             proofs,
             enable_f16,
             enable_subgroups,
@@ -453,10 +314,12 @@ impl<'m> Writer<'m> {
             structs: HashMap::new(),
             type_defs: String::new(),
             globals: String::new(),
+            overrides_out: String::new(),
             helpers: BTreeSet::new(),
             constants: String::new(),
             functions: String::new(),
             resource_names,
+            override_names,
             function_names,
             data_names: HashMap::new(),
             entry_names: Vec::new(),
@@ -464,6 +327,14 @@ impl<'m> Writer<'m> {
     }
 
     fn module(&mut self) -> R<()> {
+        // Emit pipeline-overridable constants (`@id(k) override ...`).
+        for i in 0..self.m.overrides.len() {
+            let o = &self.m.overrides[i];
+            let name = self.override_names[i].clone();
+            let ty = self.ty(o.ty)?;
+            let def = literal(&o.default)?;
+            let _ = writeln!(self.overrides_out, "@id({}) override {name}: {ty} = {def};", o.id);
+        }
         // Emit module-scope resource declarations (only those actually referenced by reachable code).
         let uses = analysis::resource_uses(self.m);
         let mut used_resources: BTreeSet<usize> = BTreeSet::new();
@@ -582,7 +453,7 @@ impl<'m> Writer<'m> {
         }
         let name = match self.m.types.get(t) {
             ir::TypeDef::Scalar(s) => scalar_name(*s)?.to_string(),
-            ir::TypeDef::Vector(s, n) => vector_name(*s, *n)?,
+            ir::TypeDef::Vector(s, n) => vector_name_opt(*s, *n, self.minify)?,
             ir::TypeDef::Matrix(c, r) => format!("mat{c}x{r}<f32>"),
             ir::TypeDef::Atomic(s) => format!("atomic<{}>", scalar_name(*s)?),
             ir::TypeDef::Array(e, n) => {
@@ -594,7 +465,7 @@ impl<'m> Writer<'m> {
                 format!("array<{et}>")
             }
             ir::TypeDef::Struct { name, fields } => {
-                let sname = named("S", name, t.0 as usize);
+                let sname = named_opt("S", name, t.0 as usize, self.minify);
                 let mut members = Vec::with_capacity(fields.len());
                 let mut def = format!("struct {sname} {{\n");
                 let empty = fields.is_empty();
@@ -603,7 +474,7 @@ impl<'m> Writer<'m> {
                 } else {
                     for (k, (fname, fty)) in fields.iter().enumerate() {
                         let ft = self.ty(*fty)?;
-                        let mname = named("m", fname, k);
+                        let mname = named_opt("m", fname, k, self.minify);
                         let _ = writeln!(def, "{mname}: {ft},");
                         members.push(mname);
                     }
@@ -614,7 +485,7 @@ impl<'m> Writer<'m> {
                 sname
             }
             ir::TypeDef::Enum { name, variants, .. } => {
-                let sname = named("E", name, t.0 as usize);
+                let sname = named_opt("E", name, t.0 as usize, self.minify);
                 let mut members = Vec::new();
                 let mut def = format!("struct {sname} {{\n");
                 def.push_str("m0_tag: u32,\n");
@@ -622,7 +493,7 @@ impl<'m> Writer<'m> {
                 for (vk, (vname, payload)) in variants.iter().enumerate() {
                     let Some(pt) = payload else { continue };
                     let pty = self.ty(*pt)?;
-                    let mname = named("v", vname, vk);
+                    let mname = named_opt("v", vname, vk, self.minify);
                     let _ = writeln!(def, "{mname}: {pty},");
                     members.push(mname);
                 }
@@ -663,7 +534,7 @@ impl<'m> Writer<'m> {
             return Ok(name.clone());
         }
         let item = &self.m.data[d.index()];
-        let name = named("d", &item.name, d.index());
+        let name = named_opt("d", &item.name, d.index(), self.minify);
         let ty = self.ty(item.ty)?;
         let val = self.const_value(item.ty, &item.value)?;
         // `var<private>` allows dynamic runtime indexing in WGSL across naga, Tint, and WebKit.
@@ -812,12 +683,13 @@ impl<'m> Writer<'m> {
         if self.enable_primitive_index {
             out.push_str("enable primitive_index;\n");
         }
+        out.push_str(&self.overrides_out);
         out.push_str(&self.type_defs);
         out.push_str(&self.globals);
         out.push_str(&self.constants);
         out.push_str(&self.helper_defs());
         out.push_str(&self.functions);
-        out
+        if self.minify { compact_wgsl(&out) } else { out }
     }
 }
 
@@ -916,6 +788,7 @@ struct FunctionWriter<'a, 'm> {
     _id: ir::FuncId,
     entry: Option<&'m ir::EntryPoint>,
     ranges: wrela_ir::ranges::Ranges<'m>,
+    flow: wrela_ir::ranges::FlowEnv,
     vals: Vec<Option<Val>>,
     uses: Vec<u32>,
     locals: Vec<String>,
@@ -940,14 +813,26 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         ir::visit::walk(&f.body, &mut |s| {
             s.for_each_value(&mut |v| uses[v.index()] += 1);
         });
-        let locals = f.locals.iter().enumerate().map(|(k, l)| named("l", &l.name, k)).collect();
-        let params = f.params.iter().enumerate().map(|(k, p)| named("p", &p.name, k)).collect();
+        let minify = w.minify;
+        let locals = f
+            .locals
+            .iter()
+            .enumerate()
+            .map(|(k, l)| named_opt("l", &l.name, k, minify))
+            .collect();
+        let params = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(k, p)| named_opt("p", &p.name, k, minify))
+            .collect();
         Ok(Self {
             w,
             f,
             _id: id,
             entry,
             ranges: wrela_ir::ranges::Ranges::new(f),
+            flow: wrela_ir::ranges::FlowEnv::new(),
             vals: vec![None; f.values.len()],
             uses,
             locals,
@@ -1147,7 +1032,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
 
     fn numeric_like(&self, t: ir::TypeId, s: ir::Scalar) -> R<String> {
         match self.w.m.types.get(t) {
-            ir::TypeDef::Vector(_, n) => vector_name(s, *n),
+            ir::TypeDef::Vector(_, n) => vector_name_opt(s, *n, self.w.minify),
             _ => Ok(scalar_name(s)?.to_string()),
         }
     }
@@ -1168,6 +1053,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
     fn stmt(&mut self, s: &ir::Stmt, out: &mut String) -> R<()> {
         match s {
             ir::Stmt::Let(v, e) => {
+                self.flow.record_let(&self.w.m.types, self.f, *v, e);
                 let t = self.f.value_ty(*v);
                 let text = self.value(*v, e, out)?;
                 if self.uses[v.index()] == 0 {
@@ -1185,7 +1071,11 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 } else {
                     let name = format!("v{}", v.0);
                     let ty = self.w.ty(t)?;
-                    let _ = writeln!(out, "let {name}: {ty} = {};", text.text);
+                    if self.w.minify {
+                        let _ = writeln!(out, "let {name}={};", text.text);
+                    } else {
+                        let _ = writeln!(out, "let {name}: {ty} = {};", text.text);
+                    }
                     self.vals[v.index()] = Some(atom(name));
                 }
             }
@@ -1211,6 +1101,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 _ => {}
             },
             ir::Stmt::Store(p, v) => {
+                self.flow.record_store(&self.w.m.types, self.f, p, *v);
                 let (place, atomic, bool_tag) = self.place(p)?;
                 let value = self.arg(*v)?;
                 if atomic {
@@ -1223,34 +1114,100 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
             }
             ir::Stmt::If { cond, then, else_ } => {
                 let c = self.arg(*cond)?;
+                let saved = self.flow.clone();
                 let _ = writeln!(out, "if ({c}) {{");
+                self.flow.narrow_cond(&self.w.m.types, self.f, *cond, true);
                 self.block(then, out)?;
+                let after_then = self.flow.clone();
+                self.flow = saved.clone();
                 if !else_.is_empty() {
                     out.push_str("} else {\n");
+                    self.flow.narrow_cond(&self.w.m.types, self.f, *cond, false);
                     self.block(else_, out)?;
+                } else {
+                    self.flow.narrow_cond(&self.w.m.types, self.f, *cond, false);
                 }
+                let after_else = self.flow.clone();
                 out.push_str("}\n");
+                let then_exits = wrela_ir::ranges::always_exits(then);
+                let else_exits = wrela_ir::ranges::always_exits(else_);
+                if then_exits && !else_exits {
+                    self.flow = after_else;
+                } else if else_exits && !then_exits {
+                    self.flow = after_then;
+                } else {
+                    self.flow = saved;
+                    self.flow.havoc_written(self.w.m, then);
+                    self.flow.havoc_written(self.w.m, else_);
+                }
             }
             ir::Stmt::Loop { body, continuing } => {
-                let bound = (self.w.checks.loops && !self.w.proofs.ends(body))
-                    .then(|| self.fresh("lb"));
-                if let Some(b) = &bound {
-                    let _ = writeln!(out, "var {b}: vec2<u32> = vec2<u32>({}u);", u32::MAX);
+                let ind = self.flow.detect_loop_induction(&self.w.m.types, self.f, body, continuing);
+                let canonical = self.try_canonical_for(body, continuing, ind.as_ref());
+                self.flow.havoc_written(self.w.m, body);
+                self.flow.havoc_written(self.w.m, continuing);
+                let saved = self.flow.clone();
+                if let Some((loc, range, _)) = &ind {
+                    self.flow.set_local_int(*loc, *range);
                 }
-                out.push_str("loop {\n");
-                if let Some(b) = &bound {
-                    let _ = writeln!(
-                        out,
-                        "if (all({b} == vec2<u32>(0u))) {{ break; }}\n{b} = {b} - vec2<u32>(select(0u, 1u, {b}.y == 0u), 1u);"
-                    );
-                }
-                self.block(body, out)?;
-                if !continuing.is_empty() {
-                    out.push_str("continuing {\n");
-                    self.block(continuing, out)?;
+                if let Some((loc, bound_lit, step_lit, guard_idx)) = canonical {
+                    let lname = self.locals[loc.index()].clone();
+                    let _ = writeln!(out, "for (; {lname} < {bound_lit}; {lname} += {step_lit}) {{");
+                    // Re-emit any pure `Let`s before the exit guard that the body may use,
+                    // skipping the exit comparison/negation if unused below.
+                    for s in &body[..guard_idx] {
+                        if let ir::Stmt::Let(v, e) = s {
+                            self.flow.record_let(&self.w.m.types, self.f, *v, e);
+                            let t = self.f.value_ty(*v);
+                            let text = self.value(*v, e, out)?;
+                            if self.uses[v.index()] > 0 {
+                                if analysis::pure(e)
+                                    && !(self.w.checks.exact
+                                        && is_exact_float_op(e, &self.w.m.types, t))
+                                    && (self.uses[v.index()] <= 1 || written_at_each_use(e))
+                                    && nesting(&text.text) <= MOST_NESTING
+                                {
+                                    self.vals[v.index()] = Some(text);
+                                } else {
+                                    let name = format!("v{}", v.0);
+                                    let ty = self.w.ty(t)?;
+                                    if self.w.minify {
+                                        let _ = writeln!(out, "let {name}={};", text.text);
+                                    } else {
+                                        let _ = writeln!(out, "let {name}: {ty} = {};", text.text);
+                                    }
+                                    self.vals[v.index()] = Some(atom(name));
+                                }
+                            }
+                        }
+                    }
+                    if let ir::Stmt::If { cond, .. } = &body[guard_idx] {
+                        self.flow.narrow_cond(&self.w.m.types, self.f, *cond, false);
+                    }
+                    self.block(&body[guard_idx + 1..], out)?;
+                    out.push_str("}\n");
+                } else {
+                    let bound = (self.w.checks.loops && !self.w.proofs.ends(body))
+                        .then(|| self.fresh("lb"));
+                    if let Some(b) = &bound {
+                        let _ = writeln!(out, "var {b}: vec2<u32> = vec2<u32>({}u);", u32::MAX);
+                    }
+                    out.push_str("loop {\n");
+                    if let Some(b) = &bound {
+                        let _ = writeln!(
+                            out,
+                            "if (all({b} == vec2<u32>(0u))) {{ break; }}\n{b} = {b} - vec2<u32>(select(0u, 1u, {b}.y == 0u), 1u);"
+                        );
+                    }
+                    self.block(body, out)?;
+                    if !continuing.is_empty() {
+                        out.push_str("continuing {\n");
+                        self.block(continuing, out)?;
+                        out.push_str("}\n");
+                    }
                     out.push_str("}\n");
                 }
-                out.push_str("}\n");
+                self.flow = saved;
             }
             ir::Stmt::Break => out.push_str("break;\n"),
             ir::Stmt::Continue => out.push_str("continue;\n"),
@@ -1366,6 +1323,101 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
 
     // ---- places ----
 
+    /// Detects canonical counted ascending loops (`for (; l < N; l += 1u)`) with a constant upper
+    /// bound proven by [`FlowEnv`], allowing WGSL translators (Tint/Naga) to omit infinite-loop
+    /// instrumentation overhead.
+    fn try_canonical_for(
+        &self,
+        body: &[ir::Stmt],
+        continuing: &[ir::Stmt],
+        ind: Option<&(ir::LocalId, wrela_ir::ranges::IntRange, Option<ir::PlaceRoot>)>,
+    ) -> Option<(ir::LocalId, String, &'static str, usize)> {
+        let (loc, range, _) = ind?;
+        // Ensure `range.hi` is a constant upper bound matching the exit guard.
+        let scalar = self.w.m.types.as_scalar(self.f.locals[loc.index()].ty)?;
+        if !matches!(scalar, ir::Scalar::U32 | ir::Scalar::I32) {
+            return None;
+        }
+        // Only rewrite when `continuing` has solely pure `let`s and the single increment store.
+        let mut stores = 0usize;
+        for s in continuing {
+            match s {
+                ir::Stmt::Let(_, e) if e.only_computes() || matches!(e, ir::Expr::Load(_)) => {}
+                ir::Stmt::Store(ir::Place { root: ir::PlaceRoot::Local(l), path }, _)
+                    if *l == *loc && path.is_empty() =>
+                {
+                    stores += 1;
+                }
+                ir::Stmt::At(_) => {}
+                _ => return None,
+            }
+        }
+        if stores != 1 {
+            return None;
+        }
+        // Find the top-of-body exit guard `if cond { break; }` preceded only by pure `let`s.
+        let mut guard_idx = None;
+        let mut loaded_loc: HashMap<ir::ValueId, ir::LocalId> = HashMap::new();
+        let mut cmp_defs: HashMap<ir::ValueId, (ir::BinOp, ir::ValueId, ir::ValueId)> =
+            HashMap::new();
+        let mut not_defs: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
+        for (idx, s) in body.iter().enumerate() {
+            match s {
+                ir::Stmt::At(_) => {}
+                ir::Stmt::Let(v, e) => {
+                    match e {
+                        ir::Expr::Load(ir::Place { root: ir::PlaceRoot::Local(l), path })
+                            if path.is_empty() =>
+                        {
+                            loaded_loc.insert(*v, *l);
+                        }
+                        ir::Expr::Binary(op, a, b) if op.is_comparison() => {
+                            cmp_defs.insert(*v, (*op, *a, *b));
+                        }
+                        ir::Expr::Unary(ir::UnOp::Not, x) => {
+                            not_defs.insert(*v, *x);
+                        }
+                        _ if e.only_computes() => {}
+                        _ => return None,
+                    }
+                }
+                ir::Stmt::If { cond, then, else_ }
+                    if then.len() == 1
+                        && matches!(then[0], ir::Stmt::Break)
+                        && else_.is_empty() =>
+                {
+                    // Check that `cond` is `!(loc < N)` or `loc >= N` for constant `N == range.hi`.
+                    let is_lt_guard = |c: ir::ValueId, negated: bool| -> Option<i128> {
+                        let &(op, a, b) = cmp_defs.get(&c)?;
+                        let expected_op = if negated { ir::BinOp::Lt } else { ir::BinOp::Ge };
+                        if op == expected_op && loaded_loc.get(&a) == Some(loc) {
+                            let rb = self.flow.int_of(&self.w.m.types, self.f, b)?;
+                            if rb.lo == rb.hi && rb.hi == range.hi {
+                                return Some(rb.hi);
+                            }
+                        }
+                        None
+                    };
+                    let bound = not_defs
+                        .get(cond)
+                        .and_then(|&inner| is_lt_guard(inner, true))
+                        .or_else(|| is_lt_guard(*cond, false))?;
+                    let bound_lit = match scalar {
+                        ir::Scalar::U32 => format!("{}u", u32::try_from(bound).ok()?),
+                        ir::Scalar::I32 => format!("{}i", i32::try_from(bound).ok()?),
+                        _ => return None,
+                    };
+                    let step_lit = if scalar == ir::Scalar::U32 { "1u" } else { "1i" };
+                    guard_idx = Some((idx, bound_lit, step_lit));
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let (idx, bound_lit, step_lit) = guard_idx?;
+        Some((*loc, bound_lit, step_lit, idx))
+    }
+
     fn index_text(
         &mut self,
         i: ir::ValueId,
@@ -1381,8 +1433,25 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         {
             return Ok(text);
         }
-        if let Some(n) = len
-            && self.w.proofs.in_range(self.f, i, n)
+        if let Some(n) = len {
+            let proven = self.w.proofs.in_range(self.f, i, n)
+                || self.flow.in_const_bounds(&self.w.m.types, self.f, i, n);
+            if proven {
+                // For power-of-two arrays, emit `u32(i) & (N - 1)u` so browser WGSL translators
+                // (Tint/Naga) statically prove in-bounds without inserting a `min()` clamp.
+                if n.is_power_of_two() && n > 1 {
+                    return Ok(format!("(u32({text}) & {}u)", n - 1));
+                }
+                return Ok(text);
+            }
+        }
+        if let Some(r) = sized_buf
+            && self.flow.in_storage_bounds(
+                &self.w.m.types,
+                self.f,
+                i,
+                &ir::PlaceRoot::Resource(ir::ResourceId(r as u32)),
+            )
         {
             return Ok(text);
         }
@@ -1491,6 +1560,13 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     atom(self.params[*i as usize].clone())
                 }
             }
+            ir::Expr::Override(i) => atom(
+                self.w
+                    .override_names
+                    .get(*i as usize)
+                    .cloned()
+                    .ok_or("internal: a missing override")?,
+            ),
             ir::Expr::EntryInput(i) => {
                 let arg = match (self.entry, self.position_arg.clone()) {
                     (Some(e), Some(position))
@@ -1634,7 +1710,7 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                     .types
                     .as_scalar(self.ty_of(*x))
                     .ok_or("internal: a splat of a non-scalar")?;
-                atom(format!("{}({})", vector_name(s, *n)?, self.arg(*x)?))
+                atom(format!("{}({})", vector_name_opt(s, *n, self.w.minify)?, self.arg(*x)?))
             }
             ir::Expr::Swizzle(x, comps) => {
                 let pattern: String =
@@ -1646,13 +1722,15 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
                 let xt = self.ty_of(*x);
                 let to = self.numeric_like(xt, *s)?;
                 let signed = *s == ir::Scalar::I32;
+                let lo_bound = if signed { -2147483648.0 } else { -0.999 };
+                let hi_bound = if signed { 2147483520.0 } else { 4294967040.0 };
                 let bounded = from.is_float()
                     && matches!(s, ir::Scalar::I32 | ir::Scalar::U32)
-                    && self.ranges.within(
-                        *x,
-                        if signed { -2147483648.0 } else { -0.999 },
-                        if signed { 2147483520.0 } else { 4294967040.0 },
-                    );
+                    && (self.ranges.within(*x, lo_bound, hi_bound)
+                        || self
+                            .flow
+                            .float_of(*x)
+                            .is_some_and(|(a, b)| a >= lo_bound && b <= hi_bound));
                 if from.is_float() && matches!(s, ir::Scalar::I32 | ir::Scalar::U32) && !bounded {
                     let from_name = self.numeric_like(xt, from)?;
                     let half = from == ir::Scalar::F16;
@@ -1764,10 +1842,29 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         let signed = scalar == Some(ir::Scalar::I32) && is_int;
         let (l, r) = (self.operand(a)?, self.operand(b)?);
         use ir::BinOp as B;
+        let flow_safe_div = is_int && matches!(op, B::Div | B::Rem) && {
+            self.flow.int_of(&m.types, self.f, b).is_some_and(|rb| {
+                let nonzero = rb.lo > 0 || rb.hi < 0;
+                if !nonzero {
+                    return false;
+                }
+                if !signed {
+                    return true;
+                }
+                // For signed i32, also avoid i32::MIN / -1.
+                let not_neg_one = rb.lo > -1 || rb.hi < -1;
+                let a_not_min = self
+                    .flow
+                    .int_of(&m.types, self.f, a)
+                    .is_some_and(|ra| ra.lo > i128::from(i32::MIN));
+                not_neg_one || a_not_min
+            })
+        };
         if is_int
             && matches!(op, B::Div | B::Rem)
             && self.w.checks.int_div
             && !self.w.proofs.safe_divisor(self.f, b)
+            && !flow_safe_div
         {
             let tn = self.w.ty(t)?;
             let suf = wgsl_helper_suffix(&tn);

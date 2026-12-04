@@ -70,6 +70,7 @@ pub(super) fn present_pipeline(
                 }],
                 depth: None,
                 cull: Cull::None,
+                overrides: &[],
             },
             target_format,
         )

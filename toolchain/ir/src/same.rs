@@ -169,7 +169,7 @@ impl Analysis<'_> {
     /// Whether `e`'s value is the same for every invocation.
     fn expr(&self, e: &Expr) -> bool {
         match e {
-            Expr::Const(_) | Expr::Zero(_) => true,
+            Expr::Const(_) | Expr::Zero(_) | Expr::Override(_) => true,
             Expr::Param(i) => self.args.get(*i as usize).copied().unwrap_or(false),
             Expr::EntryInput(i) => {
                 // Only the number of workgroups is the dispatch's, not the invocation's.

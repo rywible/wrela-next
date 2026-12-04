@@ -214,6 +214,15 @@ pub struct StaticCost {
     pub non_uniform_branches: u32,
 }
 
+/// Optional `shader-f16` variant of a pipeline (same bindings/uniforms, narrower f16 ALU).
+/// Hosts with `shader-f16` use this shader module and entry points; core adapters fall back to
+/// the standard `f32` `shader`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct F16Variant {
+    pub shader: String,
+    pub entry_points: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Pipeline {
     /// For diagnostics: the entry points' names.
@@ -262,6 +271,13 @@ pub struct Pipeline {
     /// Static IR cost vector of the flattened pipeline (omitted on hand-written manifests).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub static_cost: Option<StaticCost>,
+    /// Optional WGSL pipeline-overridable constants (`@id(k)` string key -> numeric value), passed
+    /// via WebGPU `GPUProgrammableStage.constants` (`wgpu::PipelineCompilationOptions.constants`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, f64>,
+    /// Optional `shader-f16` variant of this pipeline (same bindings/uniforms, narrower f16 ALU).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f16_variant: Option<F16Variant>,
 }
 
 impl Pipeline {
@@ -291,6 +307,8 @@ impl Pipeline {
             work,
             unbounded: Vec::new(),
             static_cost: None,
+            overrides: BTreeMap::new(),
+            f16_variant: None,
         }
     }
 }
@@ -1489,6 +1507,42 @@ mod read {
                 })
             }
         };
+        let overrides = match o.get("overrides") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(v) => {
+                let op = format!("{place}.overrides");
+                let oo = object(v, &op)?;
+                let mut map = BTreeMap::new();
+                for (k, val) in oo {
+                    let n = match val {
+                        Value::Number(num) => num.as_f64().ok_or_else(|| {
+                            ManifestError(format!("{op}.{k} is not a finite number"))
+                        })?,
+                        other => {
+                            return fail(format!(
+                                "{op}.{k} must be a number, not {}",
+                                show(other)
+                            ));
+                        }
+                    };
+                    map.insert(k.clone(), n);
+                }
+                map
+            }
+        };
+        let f16_variant = match o.get("f16_variant") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let fp = format!("{place}.f16_variant");
+                let fo = object(v, &fp)?;
+                let shader = string(fo, "shader", &fp)?;
+                let eps = list(fo, "entry_points", &fp, |ep, x| match x {
+                    Value::String(s) => Ok(s.clone()),
+                    other => fail(format!("{ep} must be a string, not {}", show(other))),
+                })?;
+                Some(F16Variant { shader, entry_points: eps })
+            }
+        };
         Ok(Pipeline {
             name,
             shader,
@@ -1505,6 +1559,8 @@ mod read {
             work,
             unbounded,
             static_cost,
+            overrides,
+            f16_variant,
         })
     }
 

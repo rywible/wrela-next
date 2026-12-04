@@ -152,6 +152,7 @@ fn expr(m: &Module, e: &Expr) -> String {
         Expr::Addr(p) => format!("&{}", place(p)),
         Expr::Host(op, args) => format!("host {op:?}({})", vals(args)),
         Expr::Mem(op, args) => format!("mem {op:?}({})", vals(args)),
+        Expr::Override(i) => format!("override {i}"),
         Expr::EntryInput(i) => format!("input {i}"),
         Expr::Param(i) => format!("param {i}"),
     }

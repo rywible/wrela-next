@@ -65,6 +65,7 @@ impl Expr {
         match self {
             Expr::Const(_)
             | Expr::Zero(_)
+            | Expr::Override(_)
             | Expr::EntryInput(_)
             | Expr::Param(_)
             | Expr::Barrier
@@ -115,6 +116,7 @@ impl Expr {
         match self {
             Expr::Const(_)
             | Expr::Zero(_)
+            | Expr::Override(_)
             | Expr::EntryInput(_)
             | Expr::Param(_)
             | Expr::Barrier
@@ -180,6 +182,7 @@ impl Expr {
             }
             Expr::Const(_)
             | Expr::Zero(_)
+            | Expr::Override(_)
             | Expr::EntryInput(_)
             | Expr::Param(_)
             | Expr::Unary(..)
@@ -221,6 +224,7 @@ impl Expr {
             }
             Expr::Const(_)
             | Expr::Zero(_)
+            | Expr::Override(_)
             | Expr::EntryInput(_)
             | Expr::Param(_)
             | Expr::Unary(..)
@@ -293,6 +297,7 @@ impl Expr {
             | Expr::Subgroup(..)
             | Expr::Barrier
             | Expr::Discard
+            | Expr::Override(_)
             | Expr::EntryInput(_)
             | Expr::Param(_) => false,
         }

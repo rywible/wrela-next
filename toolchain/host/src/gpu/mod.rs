@@ -436,6 +436,7 @@ enum Kind {
         cull: Cull,
         depth_bias: DepthBias,
         depth: DepthState,
+        overrides: Vec<(String, f64)>,
         variants: HashMap<Targets, wrela_gpu::RenderPipeline>,
     },
     /// Its shader needs device features this device hasn't (the manifest's `requires`): the
@@ -1285,6 +1286,24 @@ impl Gpu {
         report: bool,
         shared_pool: Option<Arc<SharedGpuPool>>,
     ) -> Result<Gpu> {
+        Self::new_with_pool_and_f16(
+            manifest,
+            shaders,
+            &HashMap::new(),
+            timing,
+            report,
+            shared_pool,
+        )
+    }
+
+    pub(crate) fn new_with_pool_and_f16(
+        manifest: &Manifest,
+        shaders: &[Arc<[u8]>],
+        f16_shaders: &HashMap<String, Arc<[u8]>>,
+        timing: Timing,
+        report: bool,
+        shared_pool: Option<Arc<SharedGpuPool>>,
+    ) -> Result<Gpu> {
         let timestamps = timing != Timing::Off;
         // Shaders are handed over as the target's own (`passthrough`): a build for another
         // machine can't run here.
@@ -1321,6 +1340,42 @@ impl Gpu {
         let device = match &shared_pool {
             Some(pool) => pool.device.clone(),
             None => open_device("wrela-host", Some(asked))?,
+        };
+        // Promote `f16_variant` pipelines when the adapter supports `shader-f16` (and not core-only).
+        let (promoted_manifest, promoted_shaders);
+        let (manifest, shaders) = if !crate::webgpu_core_only()
+            && device.features().has("shader-f16")
+            && !f16_shaders.is_empty()
+            && manifest.pipelines.iter().any(|p| p.f16_variant.is_some())
+        {
+            let mut m = manifest.clone();
+            let mut s = shaders.to_vec();
+            for (idx, p) in m.pipelines.iter_mut().enumerate() {
+                if let Some(v) = p.f16_variant.clone()
+                    && let Some(bytes) = f16_shaders.get(&v.shader)
+                {
+                    p.shader = v.shader;
+                    match (&mut p.stage, v.entry_points.as_slice()) {
+                        (Stage::Compute { entry, .. }, [e]) => *entry = e.clone(),
+                        (
+                            Stage::Render { vertex_entry, fragment_entry, .. },
+                            [ve, fe],
+                        ) => {
+                            *vertex_entry = ve.clone();
+                            *fragment_entry = fe.clone();
+                        }
+                        _ => {}
+                    }
+                    if idx < s.len() {
+                        s[idx] = Arc::clone(bytes);
+                    }
+                }
+            }
+            promoted_manifest = m;
+            promoted_shaders = s;
+            (&promoted_manifest, promoted_shaders.as_slice())
+        } else {
+            (manifest, shaders)
         };
         if timestamps && !device.features().has("timestamp-query") {
             return Err(Error::Gpu(format!("{} doesn't support timestamp-query", device.info().name)));
@@ -1950,10 +2005,14 @@ impl Builder {
         } else {
             self.device.create_bind_group_layout(&layout_entries(p))
         };
+        let overrides_vec: Vec<(String, f64)> =
+            p.overrides.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        let overrides_ref: Vec<(&str, f64)> =
+            overrides_vec.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let kind = if unavailable {
             Kind::Unavailable
         } else {
-            // Its MSL or SPIR-V, as the compiler wrote it for this machine's API.
+            // Its WGSL, as the compiler wrote it for WebGPU.
             let module =
                 self.device.create_shader_module(&p.shader, source).map_err(|e| shader_err(e.0))?;
             match &p.stage {
@@ -1965,6 +2024,7 @@ impl Builder {
                             module: &module,
                             entry,
                             workgroup_size: *workgroup_size,
+                            overrides: &overrides_ref,
                         })
                         .map_err(|e| shader_err(e.0))?,
                 ),
@@ -1986,6 +2046,7 @@ impl Builder {
                         cull: *cull,
                         depth_bias: *depth_bias,
                         depth: *depth,
+                        overrides: overrides_vec,
                         variants: HashMap::new(),
                     };
                     // A variant for each of its targets (the passes the program draws it in, which
@@ -4711,7 +4772,17 @@ fn render_variant(
     kind: &mut Kind,
     targets: Targets,
 ) -> std::result::Result<(), String> {
-    let Kind::Render { module, vertex, fragment, blends, cull, depth_bias, depth, variants } = kind
+    let Kind::Render {
+        module,
+        vertex,
+        fragment,
+        blends,
+        cull,
+        depth_bias,
+        depth,
+        overrides,
+        variants,
+    } = kind
     else {
         return Ok(());
     };
@@ -4729,6 +4800,8 @@ fn render_variant(
         .collect();
     let depth =
         targets.1.map(|format| wrela_gpu::DepthDesc { format, state: *depth, bias: *depth_bias });
+    let overrides_ref: Vec<(&str, f64)> =
+        overrides.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     // Triangle list, counter-clockwise front faces: WebGPU's defaults.
     let pipeline = device
         .create_render_pipeline(&wrela_gpu::RenderPipelineDesc {
@@ -4740,6 +4813,7 @@ fn render_variant(
             colors: &colors,
             depth,
             cull: *cull,
+            overrides: &overrides_ref,
         })
         .map_err(|e| e.0)?;
     variants.insert(targets, pipeline);

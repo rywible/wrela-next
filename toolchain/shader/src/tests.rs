@@ -27,6 +27,8 @@ fn compute_pipeline(bindings: Vec<ResourceBinding>, uniform: Option<UniformBlock
         work: Vec::new(),
         unbounded: Vec::new(),
         static_cost: None,
+        overrides: Default::default(),
+        f16_variant: None,
     }
 }
 
@@ -57,6 +59,8 @@ fn render_pipeline(bindings: Vec<ResourceBinding>) -> Pipeline {
         work: Vec::new(),
         unbounded: Vec::new(),
         static_cost: None,
+        overrides: Default::default(),
+        f16_variant: None,
     }
 }
 
@@ -676,27 +680,124 @@ fn multi_entry_wgsl_module_shares_helpers() {
 }
 
 #[test]
-fn merge_modules_combines_and_minifies_independent_pipelines() {
+fn ir_emit_merged_deduplicates_helpers_minifies_and_validates() {
     let make = |val: u32| {
         let mut b = Builder::new();
         let u = b.scalar(Scalar::U32);
         let out = b.storage("out", 0, u, true);
+        let helper = b.function("sq", &[u], Some(u), |fb| {
+            let p = fb.param(0);
+            let r = fb.binary(BinOp::Mul, p, p);
+            fb.ret(Some(r));
+        });
         b.compute("fill", [64, 1, 1], &[], |fb| {
             let zero = fb.u32(0);
             let k = fb.u32(val);
-            let q = fb.binary(BinOp::Div, k, zero);
+            let s = fb.call(helper, &[k]).expect("u32");
+            let q = fb.binary(BinOp::Div, s, zero);
             fb.store(Builder::element(out, zero), q);
         });
-        written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED)
+        b.m
     };
-    let (s0, ep0) = make(7);
-    let (s1, ep1) = make(9);
-    let (merged, renamed) =
-        crate::wgsl::merge_modules(&[(&s0, &ep0), (&s1, &ep1)], true).expect("merge");
-    assert_eq!(renamed, vec![vec!["m0_fill_e"], vec!["m1_fill_e"]]);
-    // Shared integer-division guard helper is deduplicated once across the merged module.
+    let m0 = make(7);
+    let m1 = make(9);
+    let (s0, _) = written(&m0, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    let (s1, _) = written(&m1, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    let (merged, renamed, _) =
+        crate::wgsl::emit_merged(&[&m0, &m1], Checks::CHECKED, true).expect("IR merge");
+    assert_eq!(renamed, vec![vec!["p0_fill_e"], vec!["p1_fill_e"]]);
+    // Both the shared helper `sq` and `_w_div_u32` are deduplicated once at IR level.
+    assert_eq!(merged.matches("fn F0(").count(), 1, "{merged}");
     assert_eq!(merged.matches("fn _w_div_u32(").count(), 1, "{merged}");
-    assert!(merged.len() < s0.len() + s1.len(), "minification should shrink merged WGSL");
-    crate::offline::check(crate::offline::Tool::Naga, merged.as_bytes())
-        .expect("merged WGSL must validate with naga");
+    assert!(merged.len() < s0.len() + s1.len(), "IR merge + minify should shrink WGSL");
+    for tool in [offline::Tool::Naga, offline::Tool::Tint] {
+        offline::check(tool, merged.as_bytes()).expect("IR-merged WGSL must validate");
+    }
+}
+
+#[test]
+fn narrow_f16_dual_variant_and_override_validate_offline() {
+    let mut b = Builder::new();
+    let f = b.scalar(Scalar::F32);
+    let f4 = b.vector(Scalar::F32, 4);
+    let u = b.scalar(Scalar::U32);
+    let tex = b.texture("img", 0, ir::TexDim::D2, ir::TextureFormat::Rgba16Float, false);
+    let out = b.storage("out", 1, f4, true);
+    let ov = b.m.add_override(ir::Override {
+        id: 0,
+        name: "gain".into(),
+        ty: f,
+        default: ir::Const::F32(0.5),
+    });
+    b.compute("tint", [8, 8, 1], &[], |fb| {
+        let z = fb.u32(0);
+        let one = fb.u32(1);
+        let c0 = fb.texel(tex, z, z, z);
+        let c1 = fb.texel(tex, one, z, z);
+        let half = fb.f32(0.5);
+        let s0 = fb.binary(BinOp::Mul, c0, half);
+        let s1 = fb.binary(BinOp::Mul, c1, half);
+        let blended = fb.binary(BinOp::Add, s0, s1);
+        let g = fb.let_(f, ir::Expr::Override(ov));
+        let g4 = fb.let_(f4, ir::Expr::Splat(g, 4));
+        let res = fb.binary(BinOp::Add, blended, g4);
+        fb.store(Builder::element(out, z), res);
+    });
+    let pipe = compute_pipeline(vec![rw(1)], None);
+    let (core_wgsl, _) = written(&b.m, &pipe, Checks::CHECKED);
+    assert!(core_wgsl.contains("@id(0) override "), "{core_wgsl}");
+    assert!(!core_wgsl.contains("enable f16;"), "{core_wgsl}");
+
+    let narrowed = crate::narrow_f16_module(&b.m, Checks::CHECKED).expect("should narrow f16");
+    let (f16_wgsl, _) = written(&narrowed, &pipe, Checks::CHECKED);
+    assert!(f16_wgsl.starts_with("enable f16;\n"), "{f16_wgsl}");
+    let _ = u;
+}
+
+#[test]
+fn translator_provable_for_loop_and_pow2_mask_validate() {
+    let mut b = Builder::new();
+    let u = b.scalar(Scalar::U32);
+    let arr_t = b.array(u, 16);
+    let out = b.storage("out", 0, u, true);
+    b.compute("sum_pow2", [1, 1, 1], &[], |fb| {
+        let tbl = fb.local("tbl", arr_t);
+        let acc = fb.local("acc", u);
+        let idx = fb.local("i", u);
+        let z = fb.u32(0);
+        let n = fb.u32(16);
+        let one = fb.u32(1);
+        fb.store(idx.clone(), z);
+        fb.store(acc.clone(), z);
+        // Canonical ascending counted loop: `i = 0; loop { if !(i < 16) { break; } ... continuing { i += 1 } }`
+        fb.loop_(|fb| {
+            let iv = fb.load(u, idx.clone());
+            let lt = fb.binary(BinOp::Lt, iv, n);
+            let bool_t = fb.types().bool();
+            let done = fb.let_(bool_t, ir::Expr::Unary(ir::UnOp::Not, lt));
+            fb.if_(done, |fb| fb.break_(), |_| {});
+            let elem = fb.load(u, tbl.with(ir::Proj::Index(iv)));
+            let cur = fb.load(u, acc.clone());
+            let next = fb.binary(BinOp::Add, cur, elem);
+            fb.store(acc.clone(), next);
+        });
+        // Attach continuing increment `i = i + 1` to the loop we just pushed.
+        let iv_c = fb.load(u, idx.clone());
+        let inc = fb.binary(BinOp::Add, iv_c, one);
+        fb.store(idx.clone(), inc);
+        let res = fb.load(u, acc);
+        fb.store(Builder::element(out, z), res);
+    });
+    // Move the trailing increment into `continuing` of the loop so it forms a canonical for-loop.
+    let f = &mut b.m.functions[0];
+    let stmts_tail: Vec<ir::Stmt> = f.body.drain(f.body.len() - 5..f.body.len() - 2).collect();
+    if let Some(ir::Stmt::Loop { continuing, .. }) =
+        f.body.iter_mut().find(|s| matches!(s, ir::Stmt::Loop { .. }))
+    {
+        *continuing = stmts_tail;
+    }
+    let (wgsl, _) = written(&b.m, &compute_pipeline(vec![rw(0)], None), Checks::CHECKED);
+    assert!(wgsl.contains("for (; "), "expected canonical for-loop:\n{wgsl}");
+    assert!(wgsl.contains("& 15u"), "expected pow2 mask & 15u:\n{wgsl}");
+    assert!(!wgsl.contains("l0_tbl[min("), "redundant min clamp on pow2 array should be gone:\n{wgsl}");
 }

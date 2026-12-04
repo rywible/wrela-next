@@ -455,11 +455,15 @@ pub(in crate::func) fn fused_madd(
     fe.ins.push(I::LocalSet(fe.v(v)));
 }
 
-/// Pushes `x` as a `v128`: a vector, or a scalar in every lane.
+/// Pushes `x` as a `v128`: a vector, or a scalar splatted into every lane (`f32x4` or `i32x4`).
 fn vec_operand(fe: &mut Fe, x: ir::ValueId) {
     fe.ins.push(I::LocalGet(fe.v(x)));
     if fe.vec_n(fe.vty(x)).is_none() {
-        fe.ins.push(I::F32x4Splat);
+        let op = match fe.m.types.as_scalar(fe.vty(x)) {
+            Some(ir::Scalar::I32 | ir::Scalar::U32) => I::I32x4Splat,
+            _ => I::F32x4Splat,
+        };
+        fe.ins.push(op);
     }
 }
 
@@ -766,7 +770,10 @@ pub(super) fn binary(
     b: ir::ValueId,
 ) -> R<()> {
     let t = fe.vty(v);
-    if let Some(n) = fe.vec_n(t) {
+    if let Some((s, n)) = fe.vec_kind(t) {
+        if matches!(s, ir::Scalar::I32 | ir::Scalar::U32) {
+            return int_vec_binary(fe, v, s, op, a, b);
+        }
         return vec_binary(fe, v, n, op, a, b);
     }
     let (ta, tb) = (fe.vty(a), fe.vty(b));
@@ -843,10 +850,74 @@ pub(super) fn binary(
     Ok(())
 }
 
+/// An overflow-free integer binary operator on `v128` (`vecN<i32>` or `vecN<u32>`).
+fn int_vec_binary(
+    fe: &mut Fe,
+    v: ir::ValueId,
+    _s: ir::Scalar,
+    op: ir::BinOp,
+    a: ir::ValueId,
+    b: ir::ValueId,
+) -> R<()> {
+    use ir::BinOp as B;
+    vec_operand(fe, a);
+    vec_operand(fe, b);
+    fe.ins.push(match op {
+        B::Add | B::WrappingAdd => I::I32x4Add,
+        B::Sub | B::WrappingSub => I::I32x4Sub,
+        B::Mul | B::WrappingMul => I::I32x4Mul,
+        B::BitAnd => I::V128And,
+        B::BitOr => I::V128Or,
+        B::BitXor => I::V128Xor,
+        _ => return Err(format!("internal: {op:?} on integer v128 vectors")),
+    });
+    fe.ins.push(I::LocalSet(fe.v(v)));
+    Ok(())
+}
+
+/// An overflow-free componentwise integer built-in on `v128` (`vecN<i32>` or `vecN<u32>`).
+fn int_vec_builtin(fe: &mut Fe, s: ir::Scalar, b: ir::Builtin, xs: &[ir::ValueId]) -> R<()> {
+    use ir::Builtin as B;
+    let signed = s == ir::Scalar::I32;
+    match b {
+        B::Min => {
+            vec_operand(fe, xs[0]);
+            vec_operand(fe, xs[1]);
+            fe.ins.push(if signed { I::I32x4MinS } else { I::I32x4MinU });
+        }
+        B::Max => {
+            vec_operand(fe, xs[0]);
+            vec_operand(fe, xs[1]);
+            fe.ins.push(if signed { I::I32x4MaxS } else { I::I32x4MaxU });
+        }
+        B::Clamp => {
+            vec_operand(fe, xs[0]);
+            vec_operand(fe, xs[1]);
+            fe.ins.push(if signed { I::I32x4MaxS } else { I::I32x4MaxU });
+            vec_operand(fe, xs[2]);
+            fe.ins.push(if signed { I::I32x4MinS } else { I::I32x4MinU });
+        }
+        B::Abs => {
+            vec_operand(fe, xs[0]);
+            if signed {
+                fe.ins.push(I::I32x4Abs);
+            }
+        }
+        _ => return Err(format!("internal: {b:?} on integer v128 vectors")),
+    }
+    Ok(())
+}
+
 pub(super) fn unary(fe: &mut Fe, v: ir::ValueId, op: ir::UnOp, x: ir::ValueId) -> R<()> {
     let t = fe.vty(x);
-    if fe.vec_n(t).is_some() {
-        fe.ins.extend([I::LocalGet(fe.v(x)), I::F32x4Neg, I::LocalSet(fe.v(v))]);
+    if let Some((s, _)) = fe.vec_kind(t) {
+        let instr = match (s, op) {
+            (ir::Scalar::F32, ir::UnOp::Neg) => I::F32x4Neg,
+            (ir::Scalar::I32 | ir::Scalar::U32, ir::UnOp::Neg) => I::I32x4Neg,
+            (ir::Scalar::I32 | ir::Scalar::U32, ir::UnOp::Not) => I::V128Not,
+            _ => return Err(format!("internal: {op:?} on {s:?} v128")),
+        };
+        fe.ins.extend([I::LocalGet(fe.v(x)), instr, I::LocalSet(fe.v(v))]);
         return Ok(());
     }
     if let Some(d) = dims(fe, t) {
@@ -1102,7 +1173,7 @@ pub(super) fn builtin(fe: &mut Fe, v: ir::ValueId, b: ir::Builtin, args: &[ir::V
     let t = fe.vty(v);
     let arg0 = fe.vty(args[0]);
     // Vector reductions in `v128`s.
-    if let Some(n) = fe.vec_n(arg0) {
+    if let Some((s, n)) = fe.vec_kind(arg0) {
         match b {
             B::Dot => {
                 fe.ins.extend([
@@ -1136,10 +1207,11 @@ pub(super) fn builtin(fe: &mut Fe, v: ir::ValueId, b: ir::Builtin, args: &[ir::V
             }
             B::AllEqual => {
                 let all = (1 << n) - 1;
+                let eq = if s == ir::Scalar::F32 { I::F32x4Eq } else { I::I32x4Eq };
                 fe.ins.extend([
                     I::LocalGet(fe.v(args[0])),
                     I::LocalGet(fe.v(args[1])),
-                    I::F32x4Eq,
+                    eq,
                     I::I32x4Bitmask,
                     I::I32Const(all),
                     I::I32And,
@@ -1177,8 +1249,12 @@ pub(super) fn builtin(fe: &mut Fe, v: ir::ValueId, b: ir::Builtin, args: &[ir::V
             _ => {}
         }
     }
-    if fe.vec_n(t).is_some() {
-        vec_builtin(fe, b, args)?;
+    if let Some((s, _)) = fe.vec_kind(t) {
+        if matches!(s, ir::Scalar::I32 | ir::Scalar::U32) {
+            int_vec_builtin(fe, s, b, args)?;
+        } else {
+            vec_builtin(fe, b, args)?;
+        }
         fe.ins.push(I::LocalSet(fe.v(v)));
         return Ok(());
     }

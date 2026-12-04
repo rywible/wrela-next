@@ -457,8 +457,8 @@ pub(crate) fn written_by_build(name: &str) -> bool {
         matches!(
             stem,
             "store_core" | "march_core" | "light_core" | "post_core" | "ref_core" | "judge_core"
-        ) || (stem.starts_with("ext_")
-            && stem.len() > 4
+        ) || (((stem.starts_with("core_") && stem.len() > 5)
+            || (stem.starts_with("ext_") && stem.len() > 4))
             && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     });
     // A shipped constant's files (`std::io::Shipped`): `files/<dir>/<name>`.
