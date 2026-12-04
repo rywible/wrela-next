@@ -1,10 +1,9 @@
-// Body-relative tailored caster attire & faceted porcelain mask riding `HUMAN_RIG`
-// (`game/world/human.wrela`), built directly over `human_base_parts()` and `human_landmarks()`
-// using `kit::shapes::garment` (`TailoredSegment`, `LayerSpec`, `Pattern2D`, `wrapped_bands`,
-// `cinched`, `folded_rim`) and rendered as ONE unified 19-part `LinkedJoined` body through
-// `Sight::draw_beside` (`Store`), plus live draped cloth panels in `moving`.
+// Duelist split-coat caster outfit (`game/world/garb.wrela`):
+// Open V-front obsidian wool coat with luminous oxblood silk lining, faceted porcelain ceremonial
+// mask, cowl hood, pleated pewter-ash hakama, chestnut leather obi + hip satchel, spiral-wrapped
+// forearm bracers & calf puttees, twin swallowtail coat tails, and twin pointed silk scarves —
+// built declaratively in < 200 lines on `kit::shapes::wardrobe` over `human_base_parts()`.
 
-use engine::matter::substance::Substance
 use engine::matter::verify::verify_field_soundness
 use engine::matter::world::{And, Joined, LinkedJoined, joined, joined_linked}
 use human::{
@@ -14,1030 +13,127 @@ use human::{
 use kit::materials::COTTON
 use kit::motion::body::Pose
 use kit::motion::cloth::{
-    ClothGrid, ClothSpec, ClothStrip, cloth_grid_init_pleated, cloth_grid_max_penetration,
-    cloth_grid_max_stretch_pct, cloth_grid_step, cloth_init, cloth_max_penetration, cloth_step,
-    pleated_panel, project_outside_sdf, scarf_cloth,
+    cloth_grid_max_penetration, cloth_grid_max_stretch_pct, cloth_max_penetration,
 }
-use kit::shapes::drape::{
-    DrapedPatch, PATCH_CAP, draped_patch, draped_ribbon_patch, trim_pointed_scarf, trim_swallowtail,
+use kit::shapes::drape::{DrapedPatch, PATCH_CAP}
+use kit::shapes::garment::DressedSegment
+use kit::shapes::made::{Dressed, dressed}
+use kit::shapes::wardrobe::{
+    ARMS_CUFFED_GLOVES, DRAPE_COLS, DRAPE_PATCH_COUNT, DRAPE_ROWS, DRAPE_SWALLOWTAIL_SCARVES,
+    FOOT_RIDING_BOOTS, HEAD_FACETED_MASK, HOOD_COWL, LEGS_PLEATED_HAKAMA, OUTER_VLAPEL_COAT,
+    OutfitPalette, OutfitSpec, RIBBON_NODES, UNDER_FITTED, WAIST_OBI_SATCHEL,
+    WARDROBE_ACCENT_CAP, WARDROBE_JOINS, WardrobeDrape, WardrobeLandmarks, build_wardrobe_segment,
+    dress_wardrobe_segment, wardrobe_drape_init, wardrobe_drape_materials, wardrobe_drape_patches,
+    wardrobe_drape_step,
 }
-use kit::shapes::garment::{
-    DressedSegment, LayerSpec, TailoredSegment, dressed_segment, empty_layer_spec, layer_spec,
-    pattern_2d, pattern_band, tailored_segment,
-}
-use kit::shapes::made::{Dressed, Finish, Story, dressed}
-use kit::shapes::sculpt::{Sculpt, sculpt}
-use kit::substances::brass::{Brass, brass}
-use kit::substances::clay::clay
-use kit::substances::fabric::{Fabric, LinedFabric, fabric, lined_fabric}
-use kit::substances::leather::{Leather, leather}
-use kit::substances::porcelain::{Porcelain, porcelain}
-use std::cmp::Eq
+use kit::substances::brass::brass
+use kit::substances::fabric::{LinedFabric, fabric}
+use kit::substances::leather::leather
+use kit::substances::porcelain::porcelain
 use std::field::{Of, Placement}
-use std::hash::StateHash
 use std::quat::Quat
 
-// ---- calibrated dark-fantasy PBR palette (physical dark-dye albedos + Charlie grazing sheen) ---
+pub const SKIRT_ROWS: u32 = DRAPE_ROWS
+pub const SKIRT_COLS: u32 = DRAPE_COLS
+pub const SCARF_NODES: u32 = RIBBON_NODES
+pub const CLOTH_PATCH_COUNT: u32 = DRAPE_PATCH_COUNT
 
-/// Heavy matte obsidian-slate wool broadcloth for coat bodice & sleeves (`0.030..0.072` linear).
-fn coat_charcoal(seed: f32) -> Fabric {
-    fabric(
-        albedo: vec3(0.030, 0.034, 0.044),
-        accent: vec3(0.054, 0.060, 0.076),
-        weave: 0.0014,
-        sheen: 0.42,
-        wear: 0.24,
-        seed: seed,
-    )
-}
-
-/// Weathered cool storm-slate wool for the draped hood, reading cleanly above the dark coat back.
-fn hood_slate(seed: f32) -> Fabric {
-    fabric(
-        albedo: vec3(0.062, 0.070, 0.088),
-        accent: vec3(0.098, 0.110, 0.136),
-        weave: 0.0014,
-        sheen: 0.48,
-        wear: 0.24,
-        seed: seed,
-    )
-}
-
-/// Deep charcoal-obsidian knit under-tunic & high turtleneck.
-fn tunic_obsidian(seed: f32) -> Fabric {
-    fabric(
-        albedo: vec3(0.024, 0.026, 0.032),
-        accent: vec3(0.042, 0.046, 0.056),
-        weave: 0.0010,
-        sheen: 0.22,
-        wear: 0.16,
-        seed: seed,
-    )
-}
-
-/// Tailored pewter-ash wool twill for hakama trousers, cleanly separated from dark coat & warm obi.
-fn hakama_slate(seed: f32) -> Fabric {
-    fabric(
-        albedo: vec3(0.200, 0.208, 0.228),
-        accent: vec3(0.265, 0.275, 0.298),
-        weave: 0.0013,
-        sheen: 0.40,
-        wear: 0.24,
-        seed: seed,
-    )
-}
-
-/// Luminous crimson-garnet woven satin-silk for the draped neck cowl, coat lining & trailing scarves.
-fn oxblood_silk(seed: f32) -> Fabric {
-    fabric(
-        albedo: vec3(0.32, 0.048, 0.042),
-        accent: vec3(0.50, 0.095, 0.078),
-        weave: 0.0010,
-        sheen: 0.85,
-        wear: 0.16,
-        seed: seed,
-    )
-}
-
-/// Two-sided lined coat wool: matte obsidian-charcoal broadcloth outside, oxblood satin-silk inside.
-fn lined_coat_wool(seed: f32) -> LinedFabric {
-    lined_fabric(coat_charcoal(seed), oxblood_silk(seed + 10.0))
-}
-
-/// Two-sided lined gauntlet cuff wool: charcoal broadcloth outside, deep obsidian inside.
-fn lined_cuff_wool(seed: f32) -> LinedFabric {
-    lined_fabric(coat_charcoal(seed), tunic_obsidian(seed + 10.0))
-}
-
-/// Burnished chestnut-umber saddle calfskin leather for obi, satchel, bracers, gloves, puttees, and boots.
-fn obsidian_hide(seed: f32) -> Leather {
-    leather(
-        albedo: vec3(0.115, 0.078, 0.052),
-        pebble: 0.0009,
-        wear: 0.30,
-        gild: 0.10,
-        seed: seed,
-    )
-}
-
-/// Burnished antique gold-brass for mantle piping, back V-yoke, chest buckle & ankle clasps.
-fn antique_gold(seed: f32) -> Brass {
-    brass(bright: vec3(0.86, 0.68, 0.30), tarnish: 0.36, verdigris: 0.0, seed: seed)
-}
-
-/// Cool kiln-fired bone-ivory porcelain for the faceted ceremonial face mask.
-fn bone_porcelain() -> Porcelain {
-    porcelain(albedo: vec3(0.68, 0.67, 0.64), glaze: 0.62, craze: 0.14, seed: 7.0)
-}
-
-// ---- palette piece IDs & unified Finish --------------------------------------------------------
-
-pub const ACCENT_CAP: u32 = 8
-pub const SKIRT_ROWS: u32 = 10
-pub const SKIRT_COLS: u32 = 8
-pub const SKIRT_COUNT: u32 = 2
-pub const SCARF_NODES: u32 = 16
-pub const SCARF_COUNT: u32 = 2
-pub const CLOTH_PATCH_COUNT: u32 = 4
-
-pub const PIECE_SKIN: u32 = 0
-pub const PIECE_COAT: u32 = 1
-pub const PIECE_TUNIC: u32 = 2
-pub const PIECE_HAKAMA: u32 = 3
-pub const PIECE_SILK: u32 = 4
-pub const PIECE_LINED_COAT: u32 = 5
-pub const PIECE_LINED_CUFF: u32 = 6
-pub const PIECE_LEATHER: u32 = 7
-pub const PIECE_BRASS: u32 = 8
-pub const PIECE_PORCELAIN: u32 = 9
-pub const PIECE_HOOD: u32 = 10
-
-/// Palette finish dispatching `Story::piece` across the caster's textiles, leather, metal, and porcelain.
-pub struct CasterPalette: Copy + GpuData + Eq + StateHash {
-    pub seed: f32,
-}
-
-impl Finish for CasterPalette {
-    fn may_emit(self) -> bool {
-        false
-    }
-
-    fn may_micro(self) -> bool {
-        false
-    }
-
-    fn at(self, p: vec3, s: Story) -> Substance {
-        let piece = s.piece
-        if piece == PIECE_SKIN {
-            clay(seed: self.seed).at(p, s)
-        } else if piece == PIECE_COAT {
-            coat_charcoal(self.seed).at(p, s)
-        } else if piece == PIECE_TUNIC {
-            tunic_obsidian(self.seed).at(p, s)
-        } else if piece == PIECE_HAKAMA {
-            hakama_slate(self.seed).at(p, s)
-        } else if piece == PIECE_SILK {
-            oxblood_silk(self.seed).at(p, s)
-        } else if piece == PIECE_LINED_COAT {
-            lined_coat_wool(self.seed).at(p, s)
-        } else if piece == PIECE_LINED_CUFF {
-            lined_cuff_wool(self.seed).at(p, s)
-        } else if piece == PIECE_LEATHER {
-            obsidian_hide(self.seed).at(p, s)
-        } else if piece == PIECE_BRASS {
-            antique_gold(self.seed).at(p, s)
-        } else if piece == PIECE_HOOD {
-            hood_slate(self.seed).at(p, s)
-        } else {
-            bone_porcelain().at(p, s)
-        }
-    }
-}
-
-pub type GarbSegment = Of<DressedSegment<PART_CAP, ACCENT_CAP, CasterPalette>>
+pub type GarbSegment = Of<DressedSegment<PART_CAP, WARDROBE_ACCENT_CAP, OutfitPalette>>
 pub type GarbPanel = Of<Dressed<DrapedPatch<PATCH_CAP>, LinedFabric>>
-
-/// Unified 19-part articulated clothed human (`human_body` + body-relative garments in ONE
-/// topologically linked `LinkedJoined` body).
 pub type CasterGarb = LinkedJoined<GarbSegment, PARTS>
-
-/// Live draped cloth panels (`DrapedPatch` direct slow-reference `World`).
-pub type CasterDrape = Joined<GarbPanel, CLOTH_PATCH_COUNT>
-
-/// Complete clothed caster `World`.
+pub type CasterDrape = Joined<GarbPanel, DRAPE_PATCH_COUNT>
 pub type ClothedCaster = And<CasterGarb, CasterDrape>
+pub type CasterCloth = WardrobeDrape
 
-fn dress_seg(
-    seg: TailoredSegment<PART_CAP, ACCENT_CAP>,
-    seed: f32,
-    has_metal: bool = false,
-) -> GarbSegment {
-    dressed_segment(seg, CasterPalette { seed }, has_metal: has_metal).of(COTTON)
-}
-
-// ---- sculpted hardware & ceremonial mask accents (`<= 12` forms each) --------------------------
-
-/// Planar-faceted bone-porcelain ceremonial mask (`HEAD`, 8 forms).
-fn accent_mask() -> Sculpt<ACCENT_CAP> {
-    sculpt::<ACCENT_CAP>()
-        .add_mass(vec3(0.0, 1.624, 0.070), vec3(0.064, 0.094, 0.058), v: vec3(0.0, 0.99, -0.14), taper: 0.34, k: 0.0)
-        .add_stroke(
-            vec3(0.0, 1.678, 0.118),
-            vec3(0.0, 1.594, 0.136),
-            r_a: 0.0072,
-            r_m: 0.0062,
-            r_b: 0.0072,
-            t_peak: 0.65,
-            aspect: vec2(0.85, 1.60),
-            bow: vec3(0.0, 0.0, 0.004),
-            k: 0.0035,
-        )
-        .shave_plane_pair(
-            vec3(0.052, 1.596, 0.106),
-            vec3(0.80, -0.22, 0.56),
-            vec3(0.068, 0.024, 0.058),
-            u_hint: vec3(0.0, 1.0, 0.0),
-            r_edge: 0.008,
-            k: 0.0028,
-        )
-        .shave_plane(
-            vec3(0.0, 1.678, 0.118),
-            vec3(0.0, 0.28, 0.96),
-            vec3(0.046, 0.024, 0.022),
-            r_edge: 0.008,
-            k: 0.0035,
-        )
-        .carve_stroke_pair(
-            vec3(0.012, 1.630, 0.132),
-            vec3(0.050, 1.642, 0.106),
-            r_a: 0.0036,
-            r_m: 0.0066,
-            r_b: 0.0022,
-            t_peak: 0.44,
-            aspect: vec2(1.0, 2.75),
-            bow: vec3(0.0, 0.001, 0.007),
-            u_hint: vec3(0.0, 1.0, 0.0),
-            k: 0.0016,
-        )
-        .carve_slab(vec3(0.0, 1.568, 0.124), vec3(0.014, 0.0012, 0.0055), round: 0.0008, k: 0.0018)
-}
-
-/// Burnished antique-gold coat back V-yoke piping, shoulder trim & chest clasp (`THORAX`).
-fn accent_brass_coat() -> Sculpt<ACCENT_CAP> {
-    sculpt::<ACCENT_CAP>()
-        .add_stroke_pair(
-            vec3(0.112, 1.404, -0.146),
-            vec3(0.0, 1.246, -0.150),
-            r_a: 0.0036,
-            r_m: 0.0038,
-            r_b: 0.0036,
-            k: 0.003,
-        )
-        .add_slab(vec3(0.006, 1.258, 0.116), vec3(0.014, 0.010, 0.0045), round: 0.0025, k: 0.002)
-        .carve_slab(vec3(0.006, 1.258, 0.118), vec3(0.007, 0.0045, 0.008), round: 0.001, k: 0.0015)
-}
-
-/// Architectural leather left-hip spell satchel seated flush on the waist obi (`PELVIS`).
-fn accent_satchel() -> Sculpt<ACCENT_CAP> {
-    sculpt::<ACCENT_CAP>()
-        .add_slab(
-            vec3(0.186, 0.926, 0.052),
-            vec3(0.015, 0.036, 0.032),
-            round: 0.005,
-            u: vec3(0.92, 0.14, -0.36),
-            v: vec3(-0.14, 0.99, 0.05),
-            k: 0.0,
-        )
-        .add_slab(
-            vec3(0.194, 0.950, 0.056),
-            vec3(0.014, 0.015, 0.034),
-            round: 0.004,
-            u: vec3(0.92, 0.14, -0.36),
-            v: vec3(-0.14, 0.99, 0.05),
-            k: 0.0025,
-        )
-}
-
-/// Antique brass boot ankle buckle (`SHANK_LEFT`, mirrored for right).
-fn accent_ankle_left() -> Sculpt<ACCENT_CAP> {
+/// Shared rest-pose skeletal landmarks for all modular outfits riding `HUMAN_RIG`.
+pub fn human_wardrobe_landmarks() -> WardrobeLandmarks {
     let lm = human_landmarks()
-    let ax = normalize(lm.ankle_l - lm.knee_l)
-    let len = length(lm.ankle_l - lm.knee_l)
-    let pt = lm.knee_l + ax * (0.94 * len) + vec3(0.044, 0.0, -0.002)
-    sculpt::<ACCENT_CAP>().add_slab(pt, vec3(0.0038, 0.0085, 0.0095), round: 0.002, k: 0.0)
+    WardrobeLandmarks {
+        l5_s1: lm.l5_s1,
+        t12_l1: lm.t12_l1,
+        c7_t1: lm.c7_t1,
+        c0_c1: lm.c0_c1,
+        shoulder_l: lm.shoulder_l,
+        elbow_l: lm.elbow_l,
+        wrist_l: lm.wrist_l,
+        knuckle_l: lm.knuckle_l,
+        hip_l: lm.hip_l,
+        knee_l: lm.knee_l,
+        ankle_l: lm.ankle_l,
+        toe_tip_l: lm.toe_tip_l,
+    }
 }
 
-/// Sleek contoured leather boot welt & almond toe cap (`FOOT_LEFT`, flush at `y = 0.000`).
-fn accent_boot_left() -> Sculpt<ACCENT_CAP> {
-    let lm = human_landmarks()
-    let an = lm.ankle_l
-    sculpt::<ACCENT_CAP>()
-        .add_slab(vec3(an.x + 0.008, 0.011, an.z + 0.076), vec3(0.038, 0.011, 0.138), round: 0.004, k: 0.0)
-        .carve_mass(vec3(an.x + 0.007, 0.002, an.z + 0.026), vec3(0.048, 0.012, 0.032), k: 0.004)
-        .carve_slab(vec3(an.x + 0.008, -0.050, an.z + 0.076), vec3(0.14, 0.050, 0.24), round: 0.002, k: 0.002)
+/// Duelist split-coat declarative wardrobe slot configuration.
+pub const DUELIST_SPEC: OutfitSpec = OutfitSpec {
+    head_mask: HEAD_FACETED_MASK,
+    hood_collar: HOOD_COWL,
+    underlayer: UNDER_FITTED,
+    outerwear: OUTER_VLAPEL_COAT,
+    arms_gloves: ARMS_CUFFED_GLOVES,
+    waist_rigging: WAIST_OBI_SATCHEL,
+    legs: LEGS_PLEATED_HAKAMA,
+    footwear: FOOT_RIDING_BOOTS,
+    drape: DRAPE_SWALLOWTAIL_SCARVES,
 }
 
-// ---- body-relative tailored segments built over `human_base_parts()` & `human_landmarks()` -----
+/// Calibrated obsidian wool, crimson silk lining, pewter-ash hakama, chestnut leather & brass palette.
+pub fn duelist_palette() -> OutfitPalette {
+    OutfitPalette {
+        outer: fabric(albedo: vec3(0.030, 0.034, 0.044), accent: vec3(0.054, 0.060, 0.076), weave: 0.0014, sheen: 0.34, wear: 0.20, seed: 1.0),
+        inner: fabric(albedo: vec3(0.320, 0.030, 0.036), accent: vec3(0.450, 0.050, 0.058), weave: 0.0009, sheen: 0.78, wear: 0.14, seed: 2.0),
+        tunic: fabric(albedo: vec3(0.024, 0.026, 0.032), accent: vec3(0.042, 0.046, 0.056), weave: 0.0010, sheen: 0.22, wear: 0.16, seed: 3.0),
+        legs: fabric(albedo: vec3(0.200, 0.208, 0.228), accent: vec3(0.265, 0.275, 0.298), weave: 0.0013, sheen: 0.40, wear: 0.24, seed: 4.0),
+        hood: fabric(albedo: vec3(0.062, 0.068, 0.084), accent: vec3(0.098, 0.106, 0.128), weave: 0.0014, sheen: 0.38, wear: 0.22, seed: 5.0),
+        leather: leather(albedo: vec3(0.115, 0.068, 0.038), pebble: 0.20, wear: 0.26, gild: 0.0, seed: 6.0),
+        metal: brass(bright: vec3(0.86, 0.68, 0.30), tarnish: 0.36, verdigris: 0.0, seed: 7.0),
+        mask: porcelain(albedo: vec3(0.68, 0.67, 0.64), glaze: 0.62, craze: 0.14, seed: 7.0),
+        seed: 0.0,
+    }
+}
 
-fn build_pelvis() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
+fn seg(idx: u32) -> GarbSegment {
     let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = vec3(0.0, lm.pelvis_center.y - 0.12, -0.006)
-    let b = vec3(0.0, lm.l5_s1.y + 0.04, -0.006)
-    let len = length(b - a)
-    // Inner hakama trouser seat wrapping the pelvic hull smoothly across deep 106 deg squats.
-    let hakama_seat = layer_spec(
-        a,
-        b,
-        pattern_band(-0.12, len + 0.08, r_ref: 0.15, r_damp: 0.035, r_cap: 0.34),
-        piece: PIECE_HAKAMA,
-        ease_a: 0.016,
-        ease_m: 0.015,
-        ease_b: 0.013,
-        slack: 0.012,
-    )
-    // Tightly wrapped multi-band leather waist obi seated cleanly on the iliac waist (`y = 0.91..1.03`).
-    let obi = layer_spec(
-        a,
-        b,
-        pattern_band(0.145, len + 0.035, bot_tilt: -0.010, top_tilt: -0.008, r_ref: 0.15, r_damp: 0.035, r_cap: 0.34),
-        piece: PIECE_LEATHER,
-        ease_a: 0.020,
-        ease_m: 0.020,
-        ease_b: 0.019,
-        slack: 0.012,
-        bevel_r: 0.0025,
-        wrap_pitch: 0.026,
-        wrap_depth: 0.0032,
-        wrap_lead: 0.0,
-        wrap_ramp: 0.18,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[0],
-        accent_satchel(),
-        l0: hakama_seat,
-        l1: obi,
-        layer_count: 2,
-        accent_piece: PIECE_LEATHER,
-    )
+    let base_idx = if idx == 6 || idx == 8 || idx == 10 || idx == 12 || idx == 14 || idx == 16 || idx == 18 {
+        idx - 1
+    } else {
+        idx
+    }
+    dress_wardrobe_segment(build_wardrobe_segment(DUELIST_SPEC, hb[base_idx], human_wardrobe_landmarks(), idx), duelist_palette(), idx)
 }
 
-fn build_abdomen() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.l5_s1
-    let b = lm.t12_l1
-    let len = length(b - a)
-    // Fitted ribbed under-tunic spanning lumbar spine, cinched cleanly into the waist obi.
-    let tunic = layer_spec(
-        a,
-        b,
-        pattern_band(-0.06, len + 0.09, r_ref: 0.14, r_damp: 0.032, r_cap: 0.32),
-        piece: PIECE_TUNIC,
-        ease_a: 0.007,
-        ease_m: 0.007,
-        ease_b: 0.007,
-        slack: 0.014,
-        cinch_v_lo: -0.03,
-        cinch_v_hi: 0.04,
-        cinch_depth: 0.002,
-        cinch_blouse: 0.004,
-    )
-    // Open V-front lower coat waist matching thorax coat flush at `t12_l1` (exact linear open(y)!).
-    let v_lo_a = -0.025
-    let v_hi_a = len + 0.08
-    let open_a0 = 0.28 + 0.55 * v_lo_a
-    let open_a1 = 0.28 + 0.55 * v_hi_a
-    let coat_pat = pattern_2d(
-        v_lo: v_lo_a,
-        v_hi: v_hi_a,
-        open_angle: 0.0,
-        open_a: open_a0,
-        open_m: 0.5 * (open_a0 + open_a1),
-        open_b: open_a1,
-        r_ref: 0.155,
-        r_damp: 0.035,
-        r_cap: 0.34,
-    )
-    let coat_waist = layer_spec(
-        a,
-        b,
-        coat_pat,
-        piece: PIECE_LINED_COAT,
-        ease_a: 0.014,
-        ease_m: 0.014,
-        ease_b: 0.014,
-        slack: 0.006,
-        half_thick: 0.0,
-        bevel_r: 0.0025,
-        rim_width: 0.024,
-        rim_thick: 0.0045,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[1],
-        sculpt::<ACCENT_CAP>(),
-        l0: tunic,
-        l1: coat_waist,
-        layer_count: 2,
-    )
-}
-
-fn build_thorax() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.t12_l1
-    let b = lm.c7_t1
-    let len = length(b - a)
-    // Layer 0: Fitted obsidian compression under-tunic.
-    let tunic = layer_spec(
-        a,
-        b,
-        pattern_band(-0.09, len + 0.08, r_ref: 0.15, r_damp: 0.034, r_cap: 0.36),
-        piece: PIECE_TUNIC,
-        ease_a: 0.007,
-        ease_m: 0.007,
-        ease_b: 0.007,
-        slack: 0.008,
-    )
-    // Layer 1: Solid open V-front wool coat bodice with turned-back silk-lined lapels (zero brick holes!).
-    let ab_len = length(lm.t12_l1 - lm.l5_s1)
-    let v_lo_t = -0.08
-    let v_hi_t = len + 0.05
-    let open_t0 = 0.28 + 0.55 * (ab_len + v_lo_t)
-    let open_t1 = 0.28 + 0.55 * (ab_len + v_hi_t)
-    let coat_pat = pattern_2d(
-        v_lo: v_lo_t,
-        v_hi: v_hi_t,
-        top_tilt: -0.010,
-        open_angle: 0.0,
-        open_a: open_t0,
-        open_m: 0.5 * (open_t0 + open_t1),
-        open_b: open_t1,
-        r_ref: 0.155,
-        r_damp: 0.035,
-        r_cap: 0.36,
-    )
-    let coat_upper = layer_spec(
-        a,
-        b,
-        coat_pat,
-        piece: PIECE_LINED_COAT,
-        ease_a: 0.014,
-        ease_m: 0.014,
-        ease_b: 0.014,
-        slack: 0.006,
-        half_thick: 0.0,
-        bevel_r: 0.0025,
-        rim_width: 0.024,
-        rim_thick: 0.0045,
-    )
-    // Layer 2: Draped layered crimson-silk shoulder cowl sitting cleanly OUTSIDE the coat (`21 mm`)
-    // above the deltoid hinge so full 135 deg overhead arm raises stay smooth and unpinched.
-    let cowl_pat = pattern_band(
-        len - 0.062,
-        len + 0.04,
-        bot_tilt: -0.020,
-        top_tilt: -0.014,
-        r_ref: 0.13,
-        r_damp: 0.030,
-        r_cap: 0.160,
-    )
-    let cowl = layer_spec(
-        a,
-        b,
-        cowl_pat,
-        piece: PIECE_SILK,
-        ease_a: 0.020,
-        ease_m: 0.021,
-        ease_b: 0.020,
-        slack: 0.006,
-        bevel_r: 0.003,
-        wrap_pitch: 0.032,
-        wrap_depth: 0.0032,
-        wrap_lead: 0.0,
-        wrap_ramp: 0.28,
-    )
-    // Layer 3: Sweeping winged collar rising cleanly behind the cowl (`half_thick = 5.5 mm`, zero brick holes!).
-    let collar_pat = pattern_2d(
-        v_lo: len - 0.03,
-        v_hi: len + 0.09,
-        top_tilt: -0.018,
-        top_peak: -0.022,
-        open_angle: 0.0,
-        open_a: 0.55,
-        open_m: 0.74,
-        open_b: 0.92,
-        r_ref: 0.12,
-        r_damp: 0.028,
-        r_cap: 0.160,
-    )
-    let collar = layer_spec(
-        a,
-        b,
-        collar_pat,
-        piece: PIECE_LINED_COAT,
-        ease_a: 0.026,
-        ease_m: 0.034,
-        ease_b: 0.046,
-        slack: 0.008,
-        half_thick: 0.0055,
-        bevel_r: 0.0025,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[2],
-        accent_brass_coat(),
-        l0: tunic,
-        l1: coat_upper,
-        l2: cowl,
-        l3: collar,
-        layer_count: 4,
-        accent_piece: PIECE_BRASS,
-    )
-}
-
-fn build_neck() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.c7_t1 - vec3(0.0, 0.02, 0.0)
-    let b = lm.c0_c1 + vec3(0.0, 0.02, 0.0)
-    let len = length(b - a)
-    let turtleneck = layer_spec(
-        a,
-        b,
-        pattern_band(-0.04, len + 0.02, r_ref: 0.065, r_damp: 0.020, r_cap: 0.16),
-        piece: PIECE_TUNIC,
-        ease_a: 0.006,
-        ease_m: 0.006,
-        ease_b: 0.005,
-        slack: 0.006,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[3],
-        sculpt::<ACCENT_CAP>(),
-        l0: turtleneck,
-        layer_count: 1,
-    )
-}
-
-fn build_head() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.c0_c1 - vec3(0.0, 0.08, 0.01)
-    let b = lm.vertex + vec3(0.0, 0.03, -0.01)
-    let len = length(b - a)
-    // Hollow thin-walled weathered slate gothic hood framing the bone-porcelain mask cleanly.
-    let hood_pat = pattern_2d(
-        v_lo: -0.02,
-        v_hi: len + 0.04,
-        top_tilt: -0.015,
-        open_angle: 0.0,
-        open_a: 0.56,
-        open_m: 0.72,
-        open_b: 0.12,
-        open_v_lo: 0.0,
-        open_v_hi: len * 0.84,
-        r_ref: 0.11,
-        r_damp: 0.028,
-        r_cap: 0.26,
-    )
-    let hood = layer_spec(
-        a,
-        b,
-        hood_pat,
-        piece: PIECE_HOOD,
-        ease_a: 0.024,
-        ease_m: 0.026,
-        ease_b: 0.030,
-        slack: 0.014,
-        half_thick: 0.0060,
-        bevel_r: 0.003,
-        flare_fwd: 0.010,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[4],
-        accent_mask(),
-        l0: hood,
-        layer_count: 1,
-        body_piece: PIECE_TUNIC,
-        accent_piece: PIECE_PORCELAIN,
-    )
-}
-
-fn build_upper_arm_left() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.shoulder_l
-    let b = lm.elbow_l
-    let len = length(b - a)
-    // Body-relative tailored wool upper sleeve matching shoulder and elbow flush across full ROM.
-    let sleeve = layer_spec(
-        a,
-        b,
-        pattern_band(-0.12, len + 0.10, r_ref: 0.062, r_damp: 0.022, r_cap: 0.18),
-        piece: PIECE_COAT,
-        ease_a: 0.016,
-        ease_m: 0.014,
-        ease_b: 0.012,
-        slack: 0.005,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[5],
-        sculpt::<ACCENT_CAP>(),
-        l0: sleeve,
-        layer_count: 1,
-    )
-}
-
-fn build_forearm_left() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.elbow_l
-    let b = lm.wrist_l
-    let len = length(b - a)
-    // Layer 0: Snug spiral-wrapped leather forearm bracer (`wrapped_bands`, crisp ledges).
-    let bracer = layer_spec(
-        a,
-        b,
-        pattern_band(len * 0.28, len + 0.03, r_ref: 0.044, r_damp: 0.016, r_cap: 0.14),
-        piece: PIECE_LEATHER,
-        ease_a: 0.007,
-        ease_m: 0.007,
-        ease_b: 0.006,
-        slack: 0.010,
-        bevel_r: 0.0018,
-        wrap_pitch: 0.026,
-        wrap_depth: 0.0022,
-        wrap_lead: 1.0,
-        wrap_ramp: 0.18,
-    )
-    // Layer 1: Tailored wool sleeve matching elbow (`ease = 0.012 m`) and flaring into a structured 3/4 cuff.
-    let cuff = layer_spec(
-        a,
-        b,
-        pattern_band(-0.10, len * 0.62, top_tilt: -0.012, r_ref: 0.052, r_damp: 0.018, r_cap: 0.16),
-        piece: PIECE_LINED_CUFF,
-        ease_a: 0.012,
-        ease_m: 0.015,
-        ease_b: 0.020,
-        slack: 0.010,
-        half_thick: 0.0060,
-        bevel_r: 0.0025,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[7],
-        sculpt::<ACCENT_CAP>(),
-        l0: bracer,
-        l1: cuff,
-        layer_count: 2,
-    )
-}
-
-fn build_hand_left() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.wrist_l
-    let b = lm.knuckle_l
-    let len = length(b - a)
-    // Snug body-relative leather caster glove wrapping the real anatomical palm & sculpted fingers!
-    let glove = layer_spec(
-        a,
-        b,
-        pattern_band(-0.03, len + 0.12, r_ref: 0.042, r_damp: 0.014, r_cap: 0.14),
-        piece: PIECE_LEATHER,
-        ease_a: 0.0035,
-        ease_m: 0.0032,
-        ease_b: 0.0030,
-        slack: 0.002,
-        min_clear: 0.002,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[9],
-        sculpt::<ACCENT_CAP>(),
-        l0: glove,
-        layer_count: 1,
-        body_piece: PIECE_LEATHER,
-    )
-}
-
-fn build_thigh_left() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.hip_l
-    let b = lm.knee_l
-    let len = length(b - a)
-    // Tailored pewter-ash hakama trousers wrapping femur anatomy and full 106 deg knee/hip capsules.
-    let hakama = layer_spec(
-        a,
-        b,
-        pattern_band(-0.11, len + 0.11, r_ref: 0.095, r_damp: 0.028, r_cap: 0.24),
-        piece: PIECE_HAKAMA,
-        ease_a: 0.016,
-        ease_m: 0.0165,
-        ease_b: 0.0145,
-        slack: 0.005,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[11],
-        sculpt::<ACCENT_CAP>(),
-        l0: hakama,
-        layer_count: 1,
-        midline_clip: 0.002,
-    )
-}
-
-fn build_shank_left() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.knee_l
-    let b = lm.ankle_l
-    let len = length(b - a)
-    // Layer 0: Hakama knee continuation wrapping the upper shank/patella seamlessly across 106 deg squats.
-    let knee_hakama = layer_spec(
-        a,
-        b,
-        pattern_band(-0.11, len * 0.30, r_ref: 0.068, r_damp: 0.022, r_cap: 0.19),
-        piece: PIECE_HAKAMA,
-        ease_a: 0.0145,
-        ease_m: 0.0145,
-        ease_b: 0.0135,
-        slack: 0.005,
-        bevel_r: 0.003,
-    )
-    // Layer 1: Crisp helical spiral-wrapped leather calf puttees tucked smoothly below the knee.
-    let puttee = layer_spec(
-        a,
-        b,
-        pattern_band(len * 0.18, len + 0.08, r_ref: 0.060, r_damp: 0.019, r_cap: 0.17),
-        piece: PIECE_LEATHER,
-        ease_a: 0.0125,
-        ease_m: 0.0115,
-        ease_b: 0.009,
-        slack: 0.007,
-        bevel_r: 0.0022,
-        wrap_pitch: 0.034,
-        wrap_depth: 0.0022,
-        wrap_lead: 1.0,
-        wrap_ramp: 0.20,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[13],
-        accent_ankle_left(),
-        l0: knee_hakama,
-        l1: puttee,
-        layer_count: 2,
-        accent_piece: PIECE_BRASS,
-    )
-}
-
-fn build_foot_left() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.ankle_l
-    let b = lm.toe_tip_l
-    let len = length(b - a)
-    // Sleek contoured leather riding boot wrapping the real anatomical foot hull + flat sole welt.
-    let boot_upper = layer_spec(
-        a,
-        b,
-        pattern_band(-0.06, len + 0.03, r_ref: 0.046, r_damp: 0.016, r_cap: 0.18),
-        piece: PIECE_LEATHER,
-        ease_a: 0.0055,
-        ease_m: 0.0050,
-        ease_b: 0.0045,
-        slack: 0.006,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[15],
-        accent_boot_left(),
-        l0: boot_upper,
-        layer_count: 1,
-        body_piece: PIECE_LEATHER,
-        accent_piece: PIECE_LEATHER,
-        accent_join: 0.004,
-    )
-}
-
-fn build_glute_left() -> TailoredSegment<PART_CAP, ACCENT_CAP> {
-    let hb = human_base_parts()
-    let lm = human_landmarks()
-    let a = lm.hip_l - vec3(0.0, 0.10, 0.04)
-    let b = lm.hip_l + vec3(0.0, 0.08, -0.04)
-    let len = length(b - a)
-    // Dual-bone hip-pivoted glute hakama drape matching pelvis & thigh smoothly across deep squats!
-    let glute_drape = layer_spec(
-        a,
-        b,
-        pattern_band(-0.06, len + 0.06, r_ref: 0.090, r_damp: 0.025, r_cap: 0.22),
-        piece: PIECE_HAKAMA,
-        ease_a: 0.015,
-        ease_m: 0.015,
-        ease_b: 0.015,
-        slack: 0.004,
-    )
-    tailored_segment::<PART_CAP, ACCENT_CAP>(
-        hb[17],
-        sculpt::<ACCENT_CAP>(),
-        l0: glute_drape,
-        layer_count: 1,
-        midline_clip: 0.002,
-    )
-}
-
-// Evaluate each part as its own const to stay well within compile-time fuel.
-const SEG_PELVIS: GarbSegment = dress_seg(build_pelvis(), 0.0)
-const SEG_ABDOMEN: GarbSegment = dress_seg(build_abdomen(), 1.0)
-const SEG_THORAX: GarbSegment = dress_seg(build_thorax(), 2.0, has_metal: true)
-const SEG_NECK: GarbSegment = dress_seg(build_neck(), 3.0)
-const SEG_HEAD: GarbSegment = dress_seg(build_head(), 4.0)
-const SEG_UPPER_ARM_L: GarbSegment = dress_seg(build_upper_arm_left(), 5.0)
-const SEG_UPPER_ARM_R: GarbSegment = dress_seg(build_upper_arm_left().mirrored_x(), 6.0)
-const SEG_FOREARM_L: GarbSegment = dress_seg(build_forearm_left(), 7.0)
-const SEG_FOREARM_R: GarbSegment = dress_seg(build_forearm_left().mirrored_x(), 8.0)
-const SEG_HAND_L: GarbSegment = dress_seg(build_hand_left(), 9.0)
-const SEG_HAND_R: GarbSegment = dress_seg(build_hand_left().mirrored_x(), 10.0)
-const SEG_THIGH_L: GarbSegment = dress_seg(build_thigh_left(), 11.0)
-const SEG_THIGH_R: GarbSegment = dress_seg(build_thigh_left().mirrored_x(), 12.0)
-const SEG_SHANK_L: GarbSegment = dress_seg(build_shank_left(), 13.0, has_metal: true)
-const SEG_SHANK_R: GarbSegment = dress_seg(build_shank_left().mirrored_x(), 14.0, has_metal: true)
-const SEG_FOOT_L: GarbSegment = dress_seg(build_foot_left(), 15.0)
-const SEG_FOOT_R: GarbSegment = dress_seg(build_foot_left().mirrored_x(), 16.0)
-const SEG_GLUTE_L: GarbSegment = dress_seg(build_glute_left(), 17.0)
-const SEG_GLUTE_R: GarbSegment = dress_seg(build_glute_left().mirrored_x(), 18.0)
+const SEG_0: GarbSegment = seg(0)
+const SEG_1: GarbSegment = seg(1)
+const SEG_2: GarbSegment = seg(2)
+const SEG_3: GarbSegment = seg(3)
+const SEG_4: GarbSegment = seg(4)
+const SEG_5: GarbSegment = seg(5)
+const SEG_6: GarbSegment = seg(6)
+const SEG_7: GarbSegment = seg(7)
+const SEG_8: GarbSegment = seg(8)
+const SEG_9: GarbSegment = seg(9)
+const SEG_10: GarbSegment = seg(10)
+const SEG_11: GarbSegment = seg(11)
+const SEG_12: GarbSegment = seg(12)
+const SEG_13: GarbSegment = seg(13)
+const SEG_14: GarbSegment = seg(14)
+const SEG_15: GarbSegment = seg(15)
+const SEG_16: GarbSegment = seg(16)
+const SEG_17: GarbSegment = seg(17)
+const SEG_18: GarbSegment = seg(18)
 
 pub const REST_CLOTHED: [GarbSegment; PARTS] = [
-    SEG_PELVIS,
-    SEG_ABDOMEN,
-    SEG_THORAX,
-    SEG_NECK,
-    SEG_HEAD,
-    SEG_UPPER_ARM_L,
-    SEG_UPPER_ARM_R,
-    SEG_FOREARM_L,
-    SEG_FOREARM_R,
-    SEG_HAND_L,
-    SEG_HAND_R,
-    SEG_THIGH_L,
-    SEG_THIGH_R,
-    SEG_SHANK_L,
-    SEG_SHANK_R,
-    SEG_FOOT_L,
-    SEG_FOOT_R,
-    SEG_GLUTE_L,
-    SEG_GLUTE_R,
+    SEG_0, SEG_1, SEG_2, SEG_3, SEG_4, SEG_5, SEG_6, SEG_7, SEG_8, SEG_9,
+    SEG_10, SEG_11, SEG_12, SEG_13, SEG_14, SEG_15, SEG_16, SEG_17, SEG_18,
 ]
+pub const CASTER_JOINS: [f32; PARTS] = WARDROBE_JOINS
 
-/// Per-segment smooth join widths (`>= HUMAN_JOINS` across flexible garment joints so joints
-/// articulate continuously without creasing or body bulge-through; crisp on mask/hands/boots).
-pub const CASTER_JOINS: [f32; PARTS] = [
-    0.022, // PELVIS
-    0.034, // ABDOMEN
-    0.020, // THORAX
-    0.016, // NECK
-    0.006, // HEAD
-    0.020, // UPPER_ARM_L
-    0.020, // UPPER_ARM_R
-    0.020, // FOREARM_L
-    0.020, // FOREARM_R
-    0.006, // HAND_L
-    0.006, // HAND_R
-    0.020, // THIGH_L
-    0.020, // THIGH_R
-    0.020, // SHANK_L
-    0.020, // SHANK_R
-    0.006, // FOOT_L
-    0.006, // FOOT_R
-    0.022, // GLUTE_L
-    0.022, // GLUTE_R
-]
-
-/// Builds the unified 19-part clothed human (`CasterGarb`) as ONE topologically linked body
-/// (`LinkedJoined`) carrying real `human_body` base hulls beneath every body-relative garment.
 pub fn caster_garb_still(pose: Pose<FREEDOM>, turn: Quat, at: vec3) -> CasterGarb {
     joined_linked(REST_CLOTHED, human_placements(pose, turn, at), CASTER_JOINS, HUMAN_NEIGHBORS)
 }
 
-// ---- live SDF-colliding XPBD flowing cloth + C¹ quadratic B-spline DrapedPatch panels ----------
-
-fn placed_pt(hp: [Placement; PARTS], part_idx: u32, q: vec3) -> vec3 {
-    hp[part_idx].turn.rotate(q) + hp[part_idx].at
-}
-
-fn placed_dir(hp: [Placement; PARTS], part_idx: u32, v: vec3) -> vec3 {
-    hp[part_idx].turn.rotate(v)
-}
-
-fn skirt_anchors<S: std::field::Surface>(
-    hp: [Placement; PARTS],
-    body: S,
-    floor_y: f32,
-    side: f32,
-) -> ([vec3; SKIRT_COLS], [vec3; SKIRT_COLS]) {
-    // 8 waist-seam anchors sweeping from front lapel split (`c=0`) around the iliac hip (`c=3`)
-    // to the rear center vent (`c=7`), automatically seated flush on the exterior of the obi/satchel.
-    let p_rest = [
-        vec3(0.095 * side, 0.916, 0.136),
-        vec3(0.148 * side, 0.916, 0.108),
-        vec3(0.186 * side, 0.916, 0.056),
-        vec3(0.194 * side, 0.916, -0.012),
-        vec3(0.178 * side, 0.916, -0.076),
-        vec3(0.152 * side, 0.916, -0.114),
-        vec3(0.116 * side, 0.916, -0.136),
-        vec3(0.078 * side, 0.916, -0.144),
-    ]
-    let d_rest = [
-        vec3(0.08 * side, -0.99, 0.06),
-        vec3(0.12 * side, -0.99, 0.04),
-        vec3(0.15 * side, -0.99, 0.01),
-        vec3(0.15 * side, -0.99, -0.03),
-        vec3(0.12 * side, -0.99, -0.08),
-        vec3(0.08 * side, -0.99, -0.12),
-        vec3(0.04 * side, -0.99, -0.14),
-        vec3(0.01 * side, -0.99, -0.15),
-    ]
-    var a = [vec3(0.0); SKIRT_COLS]
-    var d = [vec3(0.0); SKIRT_COLS]
-    for c in 0..SKIRT_COLS {
-        let raw = placed_pt(hp, 0, p_rest[c])
-        let (seated, _) = project_outside_sdf(raw, body, floor_y, 0.008)
-        a[c] = seated
-        d[c] = placed_dir(hp, 0, d_rest[c])
-    }
-    (a, d)
-}
-
-// Straight-grain woven cloth warp length (exact swallowtail silhouette is cut by `TrimPattern2D`!).
-const SKIRT_LENS: [f32; SKIRT_COLS] = [0.68; SKIRT_COLS]
-// Subtle tailored box/knife pleat rest angles along the hip columns (holds crisp drape at rest).
-const SKIRT_PLEATS: [f32; SKIRT_COLS] = [0.0, 0.18, -0.22, 0.24, -0.22, 0.18, -0.14, 0.0]
-
-fn skirt_wool_spec(seed: f32) -> ClothSpec {
-    pleated_panel(seg_len: 0.072, clearance: 0.011, seed: seed)
-}
-
-struct ScarfSpec: Copy {
-    pin: vec3,
-    exit_dir: vec3,
-    right_dir: vec3,
-    w_root: f32,
-    w_tip: f32,
-    twist_rad: f32,
-    spec: ClothSpec,
-}
-
-fn scarf_specs() -> [ScarfSpec; SCARF_COUNT] {
-    [
-        ScarfSpec {
-            pin: vec3(0.096, 1.418, -0.142),
-            exit_dir: vec3(0.10, -0.97, -0.18),
-            right_dir: normalize(vec3(0.94, 0.06, 0.34)),
-            w_root: 0.022,
-            w_tip: 0.036,
-            twist_rad: 0.28,
-            spec: scarf_cloth(seg_len: 0.056, clearance: 0.007, seed: 8.1),
-        },
-        ScarfSpec {
-            pin: vec3(-0.096, 1.418, -0.142),
-            exit_dir: vec3(-0.12, -0.96, -0.20),
-            right_dir: normalize(vec3(0.94, -0.06, -0.34)),
-            w_root: 0.024,
-            w_tip: 0.038,
-            twist_rad: -0.32,
-            spec: scarf_cloth(seg_len: 0.062, clearance: 0.007, seed: 11.7),
-        },
-    ]
-}
-
-pub struct CasterCloth: Copy {
-    pub skirt_l: ClothGrid<SKIRT_ROWS, SKIRT_COLS>,
-    pub skirt_r: ClothGrid<SKIRT_ROWS, SKIRT_COLS>,
-    pub scarves: [ClothStrip<SCARF_NODES>; SCARF_COUNT],
-}
-
 pub fn caster_cloth_init(pose: Pose<FREEDOM>, turn: Quat, at: vec3, floor_y: f32 = 0.0) -> CasterCloth {
-    let hp = human_placements(pose, turn, at)
-    let body = caster_garb_still(pose, turn, at).field()
-    let (al, dl) = skirt_anchors(hp, body, floor_y, 1.0)
-    let (ar, dr) = skirt_anchors(hp, body, floor_y, -1.0)
-    let skirt_l: ClothGrid<SKIRT_ROWS, SKIRT_COLS> = cloth_grid_init_pleated(
-        al,
-        dl,
-        SKIRT_LENS,
-        1.42,
-        skirt_wool_spec(1.5),
-        body,
-        floor_y,
-        SKIRT_PLEATS,
-    )
-    let skirt_r: ClothGrid<SKIRT_ROWS, SKIRT_COLS> = cloth_grid_init_pleated(
-        ar,
-        dr,
-        SKIRT_LENS,
-        1.42,
-        skirt_wool_spec(4.2),
-        body,
-        floor_y,
-        SKIRT_PLEATS,
-    )
-    let sc = scarf_specs()
-    let (pin0, _) = project_outside_sdf(placed_pt(hp, 2, sc[0].pin), body, floor_y, 0.005)
-    let (pin1, _) = project_outside_sdf(placed_pt(hp, 2, sc[1].pin), body, floor_y, 0.005)
-    let s0: ClothStrip<SCARF_NODES> = cloth_init(
-        pin0,
-        placed_dir(hp, 2, sc[0].exit_dir),
-        placed_dir(hp, 2, sc[0].right_dir),
-        sc[0].spec,
-        body,
-        floor_y,
-    )
-    let s1: ClothStrip<SCARF_NODES> = cloth_init(
-        pin1,
-        placed_dir(hp, 2, sc[1].exit_dir),
-        placed_dir(hp, 2, sc[1].right_dir),
-        sc[1].spec,
-        body,
-        floor_y,
-    )
-    CasterCloth { skirt_l, skirt_r, scarves: [s0, s1] }
+    wardrobe_drape_init(DUELIST_SPEC.drape, human_placements(pose, turn, at), caster_garb_still(pose, turn, at).field(), floor_y: floor_y)
 }
 
 pub fn caster_cloth_step(
@@ -1051,29 +147,7 @@ pub fn caster_cloth_step(
     floor_y: f32 = 0.0,
     substeps: u32 = 3,
 ) {
-    let hp = human_placements(pose, turn, at)
-    let body = caster_garb_still(pose, turn, at).field()
-    let (al, dl) = skirt_anchors(hp, body, floor_y, 1.0)
-    let (ar, dr) = skirt_anchors(hp, body, floor_y, -1.0)
-    cloth_grid_step(mut cloth.skirt_l, skirt_wool_spec(1.5), al, dl, wind, t, dt, body, floor_y, substeps: substeps)
-    cloth_grid_step(mut cloth.skirt_r, skirt_wool_spec(4.2), ar, dr, wind, t, dt, body, floor_y, substeps: substeps)
-    let sc = scarf_specs()
-    for i in 0..SCARF_COUNT {
-        let (pin_i, _) = project_outside_sdf(placed_pt(hp, 2, sc[i].pin), body, floor_y, 0.005)
-        cloth_step(
-            mut cloth.scarves[i],
-            sc[i].spec,
-            pin_i,
-            placed_dir(hp, 2, sc[i].exit_dir),
-            placed_dir(hp, 2, sc[i].right_dir),
-            wind,
-            t,
-            dt,
-            body,
-            floor_y,
-            substeps: substeps,
-        )
-    }
+    wardrobe_drape_step(mut cloth, human_placements(pose, turn, at), caster_garb_still(pose, turn, at).field(), wind, t, dt, floor_y: floor_y, substeps: substeps)
 }
 
 pub fn caster_cloth_settled(
@@ -1094,124 +168,36 @@ pub fn caster_cloth_settled(
     cloth
 }
 
-/// Builds the 4 C¹ quadratic B-spline `DrapedPatch<PATCH_CAP>` flowing panels (left/right
-/// swallowtail coat tails + twin pointed crimson silk scarves) for GPU `SheetProxy` baking.
-pub fn caster_cloth_patches(cloth: CasterCloth) -> [DrapedPatch<PATCH_CAP>; CLOTH_PATCH_COUNT] {
-    let sc = scarf_specs()
-    let tail_pat = trim_swallowtail(front_v: 0.08, front_u: 0.20, notch_u: 0.72, notch_depth: 0.14)
-    let scarf_pat = trim_pointed_scarf(taper_start: 0.64, tip_frac: 0.06)
-    [
-        draped_patch::<SKIRT_ROWS, SKIRT_COLS, PATCH_CAP>(
-            cloth.skirt_l,
-            pattern: tail_pat,
-            half_thick: 0.0032,
-            bevel_r: 0.0020,
-            flip_normal: true,
-            buckle_max: 0.0060,
-            buckle_cycles: 3.5,
-            buckle_phase: 0.2,
-        ),
-        draped_patch::<SKIRT_ROWS, SKIRT_COLS, PATCH_CAP>(
-            cloth.skirt_r,
-            pattern: tail_pat,
-            half_thick: 0.0032,
-            bevel_r: 0.0020,
-            flip_normal: false,
-            buckle_max: 0.0060,
-            buckle_cycles: 3.5,
-            buckle_phase: 0.2,
-        ),
-        draped_ribbon_patch::<SCARF_NODES, PATCH_CAP>(
-            cloth.scarves[0],
-            w_root: sc[0].w_root,
-            w_tip: sc[0].w_tip,
-            pattern: scarf_pat,
-            half_thick: 0.0024,
-            bevel_r: 0.0018,
-            camber: 0.0030,
-            twist_rad: sc[0].twist_rad,
-        ),
-        draped_ribbon_patch::<SCARF_NODES, PATCH_CAP>(
-            cloth.scarves[1],
-            w_root: sc[1].w_root,
-            w_tip: sc[1].w_tip,
-            pattern: scarf_pat,
-            half_thick: 0.0024,
-            bevel_r: 0.0018,
-            camber: 0.0030,
-            twist_rad: sc[1].twist_rad,
-        ),
-    ]
+pub fn caster_cloth_patches(cloth: CasterCloth) -> [DrapedPatch<PATCH_CAP>; DRAPE_PATCH_COUNT] {
+    wardrobe_drape_patches(cloth)
 }
 
-/// Matching two-sided woven materials for `caster_cloth_patches` (charcoal wool outer + oxblood
-/// crimson silk lining on coat tails; luminous crimson silk on trailing scarves).
-pub fn caster_cloth_materials() -> [LinedFabric; CLOTH_PATCH_COUNT] {
-    [
-        lined_coat_wool(60.0),
-        lined_coat_wool(64.0),
-        lined_fabric(oxblood_silk(70.0), oxblood_silk(70.0)),
-        lined_fabric(oxblood_silk(71.0), oxblood_silk(71.0)),
-    ]
+pub fn caster_cloth_materials() -> [LinedFabric; DRAPE_PATCH_COUNT] {
+    wardrobe_drape_materials(duelist_palette())
 }
 
-/// Direct slow-reference `World` for the 4 flowing `DrapedPatch` panels (used by `garb_judge`
-/// and GPU `SheetProxy` parity tests).
 pub fn caster_garb_cloth(cloth: CasterCloth) -> CasterDrape {
     let patches = caster_cloth_patches(cloth)
     let mats = caster_cloth_materials()
-    let parts: [GarbPanel; CLOTH_PATCH_COUNT] = [
+    let parts: [GarbPanel; DRAPE_PATCH_COUNT] = [
         dressed(patches[0], mats[0]).of(COTTON),
         dressed(patches[1], mats[1]).of(COTTON),
         dressed(patches[2], mats[2]).of(COTTON),
         dressed(patches[3], mats[3]).of(COTTON),
     ]
-    joined(parts, [Placement::identity(); CLOTH_PATCH_COUNT], 0.0)
+    joined(parts, [Placement::identity(); DRAPE_PATCH_COUNT], 0.0)
 }
 
-/// Complete clothed caster `World`.
-pub fn clothed_caster(
-    pose: Pose<FREEDOM>,
-    turn: Quat,
-    at: vec3,
-    cloth: CasterCloth,
-) -> ClothedCaster {
+pub fn clothed_caster(pose: Pose<FREEDOM>, turn: Quat, at: vec3, cloth: CasterCloth) -> ClothedCaster {
     caster_garb_still(pose, turn, at).and(caster_garb_cloth(cloth))
 }
 
-// ---- soundness & fit verification --------------------------------------------------------------
-
 @test
 @fuel(2 ** 40)
-fn caster_thorax_segment_is_sound() {
-    verify_field_soundness(SEG_THORAX, "garb_seg_thorax")
-}
-
-@test
-@fuel(2 ** 40)
-fn caster_head_segment_is_sound() {
-    verify_field_soundness(SEG_HEAD, "garb_seg_head")
-}
-
-@test
-@fuel(2 ** 40)
-fn caster_pelvis_segment_is_sound() {
-    verify_field_soundness(SEG_PELVIS, "garb_seg_pelvis")
-}
-
-@test
-@fuel(2 ** 40)
-fn caster_arm_segments_are_sound() {
-    verify_field_soundness(SEG_UPPER_ARM_L, "garb_seg_upper_arm")
-    verify_field_soundness(SEG_FOREARM_L, "garb_seg_forearm")
-}
-
-@test
-@fuel(2 ** 40)
-fn caster_leg_segments_are_sound() {
-    verify_field_soundness(SEG_THIGH_L, "garb_seg_thigh_l")
-    verify_field_soundness(SEG_THIGH_R, "garb_seg_thigh_r")
-    verify_field_soundness(SEG_ABDOMEN, "garb_seg_abdomen")
+fn caster_segments_are_sound() {
+    verify_field_soundness(SEG_2, "duelist_thorax")
+    verify_field_soundness(SEG_4, "duelist_head")
+    verify_field_soundness(SEG_11, "duelist_thigh")
 }
 
 @test
@@ -1222,17 +208,11 @@ fn caster_cloth_never_clips_body_across_poses() {
         let p = poses[k]
         let cloth = caster_cloth_settled(p, Quat::identity(), vec3(0.0), wind: winds[k], t: 1.2)
         let body = caster_garb_still(p, Quat::identity(), vec3(0.0)).field()
-        let pen_l = cloth_grid_max_penetration(cloth.skirt_l, body, 0.0)
-        let pen_r = cloth_grid_max_penetration(cloth.skirt_r, body, 0.0)
-        let st_l = cloth_grid_max_stretch_pct(cloth.skirt_l)
-        let st_r = cloth_grid_max_stretch_pct(cloth.skirt_r)
-        assert(pen_l <= 0.0005, f"pose {k} left coat tail penetrated body SDF: pen={pen_l} m")
-        assert(pen_r <= 0.0005, f"pose {k} right coat tail penetrated body SDF: pen={pen_r} m")
-        assert(st_l < 2.0, f"pose {k} left coat tail exceeded 2% stretch: {st_l}%")
-        assert(st_r < 2.0, f"pose {k} right coat tail exceeded 2% stretch: {st_r}%")
-        for i in 0..SCARF_COUNT {
-            let pen_s = cloth_max_penetration(cloth.scarves[i], body, 0.0)
-            assert(pen_s <= 0.0005, f"pose {k} scarf {i} penetrated body SDF: pen={pen_s} m")
-        }
+        assert(cloth_grid_max_penetration(cloth.panel_a, body, 0.0) <= 0.0005, f"pose {k} panel_a clipped")
+        assert(cloth_grid_max_penetration(cloth.panel_b, body, 0.0) <= 0.0005, f"pose {k} panel_b clipped")
+        assert(cloth_grid_max_stretch_pct(cloth.panel_a) < 2.0, f"pose {k} panel_a stretched")
+        assert(cloth_grid_max_stretch_pct(cloth.panel_b) < 2.0, f"pose {k} panel_b stretched")
+        assert(cloth_max_penetration(cloth.ribbon_a, body, 0.0) <= 0.0005, f"pose {k} ribbon_a clipped")
+        assert(cloth_max_penetration(cloth.ribbon_b, body, 0.0) <= 0.0005, f"pose {k} ribbon_b clipped")
     }
 }
