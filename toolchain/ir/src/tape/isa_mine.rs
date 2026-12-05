@@ -6,7 +6,7 @@
 //! `case` bodies so GPU shaders stay compact within the `<= 1.5 s` cold compile gate.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Live Tape ISA v3 PGO-synthesized superinstruction opcodes (`76..=84`) and BVH skip (`85`).
 /// Must match `lib/std/stage.wrela`, `toolchain/ir/src/derive/tape_v3.rs`, and
@@ -130,6 +130,21 @@ impl SuperOpKind {
             Self::Smax => {
                 "case 84u: { let k = max(bitcast<f32>(bitcast<u32>(c) & 0x7FFFFFFEu), 1e-6); let h = max(k - abs(va - vb), 0.0) / k; out_v = max(va, vb) + h * h * k * 0.25; }"
             }
+        }
+    }
+
+    /// Representative `(producer_op, consumer_op)` base opcode pair for `wprof 2` dynamic weighting.
+    pub fn primary_pair(self) -> (u32, u32) {
+        match self {
+            Self::AddC => (CONST, ADD),
+            Self::MulC => (CONST, MUL),
+            Self::Fms => (MUL, SUB),
+            Self::BoxAx => (ABS, SUB),
+            Self::SqAdd => (MUL, ADD),
+            Self::Len2 => (ADD, SQRT),
+            Self::Hermite3 => (MUL, FMA),
+            Self::SatFma => (FMA, CLAMP01),
+            Self::Smax => (SMIN, NEG),
         }
     }
 
@@ -306,6 +321,77 @@ pub fn mine_superinstructions(programs: &[&[MineNode]]) -> SynthesizedIsa {
     sha256.copy_from_slice(&digest);
 
     SynthesizedIsa { ops: ranked, wgsl_module, sha256 }
+}
+
+/// Mines pure field Tape DAGs weighted by `wprof 2` live counters
+/// (`kind_pixels * dynamic_exec_count * hardware_cost_saved`), caps at `MAX_SYNTHESIZED_SUPEROPS`
+/// (`16`), and emits a deterministic content-hashed WGSL interpreter switch body.
+pub fn mine_superinstructions_pgo(
+    programs: &[(u32, &[MineNode])],
+    prof: Option<&crate::pgo::Wprof>,
+) -> SynthesizedIsa {
+    let mut freqs: HashMap<SuperOpKind, u32> = HashMap::new();
+    let mut weighted_scores: HashMap<SuperOpKind, u64> = HashMap::new();
+
+    for &(kind_id, ops) in programs {
+        let single = mine_superinstructions(&[ops]);
+        for m in single.ops {
+            *freqs.entry(m.kind).or_insert(0) += m.frequency;
+            let (op_a, op_b) = m.kind.primary_pair();
+            let w = prof.map_or(u64::from(m.kind.sim_cost_saved()), |p| {
+                p.hardware_superop_weight(kind_id, op_a, op_b, m.kind.sim_cost_saved())
+            });
+            let add_score = u64::from(m.frequency).saturating_mul(w);
+            let entry = weighted_scores.entry(m.kind).or_insert(0);
+            *entry = entry.saturating_add(add_score);
+        }
+    }
+
+    let mut ranked: Vec<MinedSuperOp> = freqs
+        .into_iter()
+        .filter(|(_, f)| *f > 0)
+        .map(|(kind, frequency)| MinedSuperOp {
+            kind,
+            opcode: kind.opcode(),
+            frequency,
+            score: weighted_scores.get(&kind).copied().unwrap_or(0),
+            wgsl_case: kind.wgsl_case(),
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.opcode.cmp(&b.opcode)));
+    ranked.truncate(MAX_SYNTHESIZED_SUPEROPS);
+
+    let wgsl_module = emit_wgsl_superop_dispatch(&ranked);
+    let mut hasher = Sha256::new();
+    hasher.update(wgsl_module.as_bytes());
+    let digest = hasher.finalize();
+    let mut sha256 = [0u8; 32];
+    sha256.copy_from_slice(&digest);
+    SynthesizedIsa { ops: ranked, wgsl_module, sha256 }
+}
+
+/// Prunes unreferenced cold opcode `case <N>u: { ... }` lines from a synthesized WGSL dispatch
+/// switch so hot shading loops keep smaller instruction cache footprints.
+pub fn prune_cold_opcodes_wgsl(wgsl: &str, live_opcodes: &BTreeSet<u32>) -> (String, usize) {
+    if live_opcodes.is_empty() {
+        return (wgsl.to_string(), 0);
+    }
+    let mut out = String::with_capacity(wgsl.len());
+    let mut pruned = 0usize;
+    for line in wgsl.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("case ")
+            && let Some((num_s, _)) = rest.split_once("u:")
+            && let Ok(code) = num_s.trim().parse::<u32>()
+            && !live_opcodes.contains(&code)
+        {
+            pruned += 1;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, pruned)
 }
 
 /// Generates one compact, deterministic WGSL `switch` fragment implementing all mined

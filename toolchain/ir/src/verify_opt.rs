@@ -67,6 +67,9 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_multiscale_and_control_variates(),
         validate_mat4_act_lipschitz(),
         validate_stability_ddmin_and_4target(),
+        validate_superop_10k(),
+        validate_minimax_10k(),
+        validate_precision_opt_hdr(),
     ]
 }
 
@@ -977,6 +980,179 @@ fn validate_bernstein_bezier_clip() -> PassValidationResult {
         max_abs_err: max_err,
         passed: true,
         failure_detail: None,
+    }
+}
+
+fn validate_superop_10k() -> PassValidationResult {
+    use crate::tape::isa_mine::SuperOpKind;
+    let kinds = [
+        SuperOpKind::AddC,
+        SuperOpKind::MulC,
+        SuperOpKind::Fms,
+        SuperOpKind::BoxAx,
+        SuperOpKind::SqAdd,
+        SuperOpKind::Len2,
+        SuperOpKind::Hermite3,
+        SuperOpKind::SatFma,
+        SuperOpKind::Smax,
+    ];
+    let mut max_err = 0.0f64;
+    let mut cases = 0usize;
+    for i in 0..10_000usize {
+        let a = ((i as f32) * 0.0137).sin() * 4.0;
+        let b = ((i as f32) * 0.0291).cos() * 4.0;
+        let t = ((i as f32) * 0.0419).sin() * 2.0;
+        let c = 0.05 + ((i % 97) as f32) * 0.01;
+        for kind in kinds {
+            let got = kind.eval_scalar(a, b, t, c);
+            let want = match kind {
+                SuperOpKind::AddC => a + c,
+                SuperOpKind::MulC => a * c,
+                SuperOpKind::Fms => a * b - t,
+                SuperOpKind::BoxAx => a.abs() - c,
+                SuperOpKind::SqAdd => a * a + b * b,
+                SuperOpKind::Len2 => (a * a + b * b).sqrt(),
+                SuperOpKind::Hermite3 => {
+                    let u = a.clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u)
+                }
+                SuperOpKind::SatFma => (a * b + t).clamp(0.0, 1.0),
+                SuperOpKind::Smax => {
+                    let k = f32::from_bits(c.to_bits() & 0x7FFF_FFFE);
+                    let h = (k - (a - b).abs()).max(0.0) / k;
+                    a.max(b) + h * h * k * 0.25
+                }
+            };
+            let err = (f64::from(got) - f64::from(want)).abs();
+            max_err = max_err.max(err);
+            cases += 1;
+            if !got.is_finite() || err > 1e-5 {
+                return PassValidationResult {
+                    pass_name: "tape::isa_mine::superop_10k".into(),
+                    cases_checked: cases,
+                    max_abs_err: max_err,
+                    passed: false,
+                    failure_detail: Some(format!("{} err={err:.3e} at sample {i}", kind.name())),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::isa_mine::superop_10k".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_minimax_10k() -> PassValidationResult {
+    let catalog = crate::egraph::hot_shading_minimax_catalog();
+    if catalog.len() < 4 {
+        return PassValidationResult {
+            pass_name: "egraph::minimax_10k".into(),
+            cases_checked: 0,
+            max_abs_err: 1.0,
+            passed: false,
+            failure_detail: Some("minimax catalog incomplete".into()),
+        };
+    }
+    let mut max_err = 0.0f64;
+    let mut cases = 0usize;
+    for poly in &catalog {
+        let (lo, hi) = poly.domain;
+        for i in 0..2_500usize {
+            let u = (i as f64) / 2_499.0;
+            let x = f64::from(lo) + u * (f64::from(hi) - f64::from(lo));
+            let got = poly.eval(x as f32);
+            let want = match poly.name {
+                "exp_neg_0_2" => (-x).exp(),
+                "rcp_1p_0_1" => 1.0 / (1.0 + x),
+                "schlick_pow5_0_1" => x.powi(5),
+                "cos_quarter_pi" => x.cos(),
+                _ => unreachable!(),
+            };
+            let err = (f64::from(got) - want).abs();
+            max_err = max_err.max(err);
+            cases += 1;
+            if !got.is_finite() || err > 1e-4 {
+                return PassValidationResult {
+                    pass_name: "egraph::minimax_10k".into(),
+                    cases_checked: cases,
+                    max_abs_err: max_err,
+                    passed: false,
+                    failure_detail: Some(format!("{} err={err:.3e} at x={x}", poly.name)),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "egraph::minimax_10k".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_precision_opt_hdr() -> PassValidationResult {
+    // IEEE-754 binary16 round-trip across HDR [1e-4, 65000.0]: verify 0 NaNs and PSNR >= 44 dB
+    // on ACES/Reinhard tonemapped display colors (x / (1 + x)).
+    fn f32_to_f16_roundtrip(v: f32) -> f32 {
+        let clamped = v.clamp(-65504.0, 65504.0);
+        let bits = clamped.to_bits();
+        let sign = (bits >> 31) & 1;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+        let mant = bits & 0x007F_FFFF;
+        if exp < -14 {
+            return if sign == 1 { -0.0 } else { 0.0 };
+        }
+        // Round mantissa to 10 bits (IEEE binary16).
+        let mant_q = (mant + 0x1000) & 0x007F_E000;
+        let (exp_q, mant_final) = if mant_q >= 0x0080_0000 {
+            (exp + 1, 0)
+        } else {
+            (exp, mant_q)
+        };
+        if exp_q > 15 {
+            return if sign == 1 { -65504.0 } else { 65504.0 };
+        }
+        let out_bits = (sign << 31) | (((exp_q + 127) as u32) << 23) | mant_final;
+        f32::from_bits(out_bits)
+    }
+
+    let mut mse = 0.0f64;
+    let mut max_err = 0.0f64;
+    let n = 10_000usize;
+    for i in 0..n {
+        // Log-spaced sweep across [1e-4, 65000.0].
+        let t = (i as f64) / ((n - 1) as f64);
+        let x = (1e-4_f64 * (65000.0_f64 / 1e-4_f64).powf(t)) as f32;
+        let x16 = f32_to_f16_roundtrip(x);
+        if !x16.is_finite() {
+            return PassValidationResult {
+                pass_name: "precision_opt::hdr_f16_psnr".into(),
+                cases_checked: i,
+                max_abs_err: f64::INFINITY,
+                passed: false,
+                failure_detail: Some(format!("non-finite f16 at x={x}")),
+            };
+        }
+        let ldr_ref = f64::from(x) / (1.0 + f64::from(x));
+        let ldr_f16 = f64::from(x16) / (1.0 + f64::from(x16));
+        let diff = (ldr_ref - ldr_f16).abs();
+        max_err = max_err.max(diff);
+        mse += diff * diff;
+    }
+    mse /= n as f64;
+    let psnr = if mse < 1e-18 { 999.0 } else { 10.0 * (1.0 / mse).log10() };
+    let passed = psnr >= 44.0;
+    PassValidationResult {
+        pass_name: "precision_opt::hdr_f16_psnr".into(),
+        cases_checked: n,
+        max_abs_err: max_err,
+        passed,
+        failure_detail: (!passed).then(|| format!("HDR f16 PSNR={psnr:.2}dB < 44 dB")),
     }
 }
 

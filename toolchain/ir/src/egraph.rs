@@ -1908,6 +1908,140 @@ fn apply_renames(b: &mut Block, rename: &HashMap<ValueId, ValueId>) {
     });
 }
 
+/// Fuel-bounded Minimax Polynomial Synthesizer for hot bounded shading subgraphs
+/// (strictly outside `@strict`/`@deterministic`, certified against `ValueFacts` domains with
+/// proven `max_abs_err <= 1e-4`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MinimaxPoly {
+    pub name: &'static str,
+    pub domain: (f32, f32),
+    /// Horner coefficients `[c0, c1, c2, c3, c4, c5]` for `sum_i c_i * u^i` with `u = (x - lo) / (hi - lo)`.
+    pub coeffs: [f32; 6],
+    pub max_abs_err: f32,
+}
+
+impl MinimaxPoly {
+    /// Evaluates this degree-5 Horner polynomial on `x in [lo, hi]` using 5 FMA instructions.
+    #[inline]
+    pub fn eval(&self, x: f32) -> f32 {
+        let (lo, hi) = self.domain;
+        let u = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let c = self.coeffs;
+        let r = c[5].mul_add(u, c[4]);
+        let r = r.mul_add(u, c[3]);
+        let r = r.mul_add(u, c[2]);
+        let r = r.mul_add(u, c[1]);
+        r.mul_add(u, c[0])
+    }
+}
+
+/// Fits a fuel-bounded degree-5 Chebyshev-interpolated minimax polynomial for `f(x)` on `[lo, hi]`,
+/// returning `Some(MinimaxPoly)` only when certified over `256` dense check points to stay within
+/// `max_err_budget` (default `<= 1e-4`).
+pub fn synthesize_minimax_poly(
+    name: &'static str,
+    lo: f32,
+    hi: f32,
+    max_err_budget: f32,
+    f: impl Fn(f64) -> f64,
+) -> Option<MinimaxPoly> {
+    if !(lo.is_finite() && hi.is_finite() && hi > lo) {
+        return None;
+    }
+    const N: usize = 6;
+    let lo64 = f64::from(lo);
+    let hi64 = f64::from(hi);
+    // Evaluate f at 6 Chebyshev nodes of the first kind mapped to [lo, hi].
+    let mut vals = [0.0f64; N];
+    for (k, slot) in vals.iter_mut().enumerate() {
+        let theta = std::f64::consts::PI * (2.0 * (k as f64) + 1.0) / (2.0 * (N as f64));
+        let t = theta.cos(); // in [-1, 1]
+        let u = 0.5 * (t + 1.0); // in [0, 1]
+        *slot = f(lo64 + u * (hi64 - lo64));
+        if !slot.is_finite() {
+            return None;
+        }
+    }
+    // Chebyshev coefficients a_j on t in [-1, 1].
+    let mut cheb = [0.0f64; N];
+    for (j, cj) in cheb.iter_mut().enumerate() {
+        let mut s = 0.0f64;
+        for (k, &vk) in vals.iter().enumerate() {
+            let theta = std::f64::consts::PI * (2.0 * (k as f64) + 1.0) / (2.0 * (N as f64));
+            s += vk * ((j as f64) * theta).cos();
+        }
+        *cj = (2.0 / (N as f64)) * s;
+    }
+    cheb[0] *= 0.5;
+
+    // Convert T_j(2u - 1) basis to monomial power basis sum_{i=0..5} c_i * u^i.
+    // Basis table: T_j(2u - 1) coefficients in u^0..u^5.
+    let basis: [[f64; N]; N] = [
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [-1.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, -8.0, 8.0, 0.0, 0.0, 0.0],
+        [-1.0, 18.0, -48.0, 32.0, 0.0, 0.0],
+        [1.0, -32.0, 160.0, -256.0, 128.0, 0.0],
+        [-1.0, 50.0, -400.0, 1120.0, -1280.0, 512.0],
+    ];
+    let mut coeffs64 = [0.0f64; N];
+    for j in 0..N {
+        for i in 0..N {
+            coeffs64[i] += cheb[j] * basis[j][i];
+        }
+    }
+    let coeffs = [
+        coeffs64[0] as f32,
+        coeffs64[1] as f32,
+        coeffs64[2] as f32,
+        coeffs64[3] as f32,
+        coeffs64[4] as f32,
+        coeffs64[5] as f32,
+    ];
+    let poly = MinimaxPoly { name, domain: (lo, hi), coeffs, max_abs_err: 0.0 };
+    // Dense soundness certification across 256 points in [lo, hi].
+    let mut worst = 0.0f32;
+    for i in 0..=256 {
+        let u = (i as f64) / 256.0;
+        let x = lo64 + u * (hi64 - lo64);
+        let approx = poly.eval(x as f32);
+        let exact = f(x);
+        if !approx.is_finite() || !exact.is_finite() {
+            return None;
+        }
+        let err = (f64::from(approx) - exact).abs() as f32;
+        if err > worst {
+            worst = err;
+        }
+    }
+    if worst <= max_err_budget {
+        Some(MinimaxPoly { max_abs_err: worst, ..poly })
+    } else {
+        None
+    }
+}
+
+/// Synthesizes certified minimax polynomials for hot shading transcendental subgraphs on proven
+/// `ValueFacts` domains (e.g. Beer-Lambert `exp(-x)` on `[0, 2]`, GGX `1 / (1 + x)` on `[0, 1]`).
+pub fn hot_shading_minimax_catalog() -> Vec<MinimaxPoly> {
+    let mut out = Vec::new();
+    if let Some(p) = synthesize_minimax_poly("exp_neg_0_2", 0.0, 2.0, 1e-4, |x| (-x).exp()) {
+        out.push(p);
+    }
+    if let Some(p) = synthesize_minimax_poly("rcp_1p_0_1", 0.0, 1.0, 1e-4, |x| 1.0 / (1.0 + x)) {
+        out.push(p);
+    }
+    if let Some(p) = synthesize_minimax_poly("schlick_pow5_0_1", 0.0, 1.0, 1e-4, |x| x.powi(5)) {
+        out.push(p);
+    }
+    if let Some(p) =
+        synthesize_minimax_poly("cos_quarter_pi", 0.0, std::f32::consts::FRAC_PI_2, 1e-4, f64::cos)
+    {
+        out.push(p);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

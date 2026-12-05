@@ -715,8 +715,8 @@ def parse_tally_frames(text):
     return by_frame
 
 
-def write_wprof(tallies, timings=None, scene="21", out_path=None):
-    """Atomically writes a deterministic `wprof 1` profile consumed by `wrela-ir::pgo::Wprof`."""
+def write_wprof(tallies, timings=None, scene="21", out_path=None, workgroup_shapes=None):
+    """Atomically writes a deterministic `wprof 2` profile consumed by `wrela-ir::pgo::Wprof`."""
     if not tallies:
         return None
     dest = out_path or os.environ.get("WRELA_PGO_PROFILE") or WPROF_FILE
@@ -752,7 +752,7 @@ def write_wprof(tallies, timings=None, scene="21", out_path=None):
         for item in timings:
             if isinstance(item, dict) and item.get("name"):
                 pass_ms[item["name"]] = float(item.get("ms", 0.0) or 0.0)
-    lines = [f"wprof 1 scene={scene}"]
+    lines = [f"wprof 2 scene={scene}"]
     for name in sorted(agg.keys()):
         d = agg[name]
         alu = d["alu"]
@@ -768,6 +768,12 @@ def write_wprof(tallies, timings=None, scene="21", out_path=None):
             f"kernel {name} alu={alu} inv={d['inv']} mem={d['mem']} tex={d['tex']} "
             f"l64={d['l64']} tl={d['tl']} gpu_ms={gms:.3f} bottleneck={bn}"
         )
+    for lbl in sorted(pass_ms.keys()):
+        lines.append(f"pass {lbl} gpu_ms={pass_ms[lbl]:.3f}")
+    if workgroup_shapes:
+        for kname in sorted(workgroup_shapes.keys()):
+            shape, gms = workgroup_shapes[kname]
+            lines.append(f"workgroup {kname} {shape[0]} {shape[1]} {shape[2]} gpu_ms={gms:.3f}")
     tmp = f"{dest}.tmp.{os.getpid()}"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1686,14 +1692,57 @@ def cmd_pgo(args):
         "settle_if_cold": True,
         "settle_max": 120,
         "timestamps": True,
-        "serial": False,
+        "serial": True,
     }
     gresp = gpu_rpc(rpc_req)
     if not gresp.get("ok"):
         print(f"FAIL pgo: {gresp.get('error')}", file=sys.stderr)
         return 1
     tallies = gresp.get("tallies") or []
-    dest = write_wprof(tallies, timings=gresp.get("timings"), scene=str(args.scene), out_path=args.out)
+    workgroup_shapes = {}
+    if getattr(args, "tune", False):
+        # Offline hardware schedule sweep over (8,8,1), (16,4,1), (32,2,1) using real --serial timings.
+        best_shape = (8, 8, 1)
+        best_ms = float("inf")
+        for cand in [(8, 8, 1), (16, 4, 1), (32, 2, 1)]:
+            write_wprof(
+                tallies,
+                timings=gresp.get("timings"),
+                scene=str(args.scene),
+                out_path=args.out,
+                workgroup_shapes={"finish_binned_cs": (cand, 0.0)},
+            )
+            try:
+                daemon_rpc_raw({"op": "shutdown"}, timeout=1.0, sock_path=daemon_sock_path())
+            except Exception:
+                pass
+            shutil.rmtree(build_dir, ignore_errors=True)
+            bt = run_build("game/scenes", build_dir, target, args.scene, args.view, tally=True, extra_sets=extra_sets)
+            if not bt.get("ok"):
+                continue
+            gt = gpu_rpc(rpc_req)
+            if not gt.get("ok"):
+                continue
+            tim = gt.get("timings") or {}
+            ms = 0.0
+            if isinstance(tim, dict) and isinstance(tim.get("passes"), list):
+                for p in tim["passes"]:
+                    if p.get("label") == "store_finish":
+                        ms += float(p.get("us", 0.0) or 0.0) / 1000.0
+            print(f"  pgo --tune finish_binned_cs {cand[0]}x{cand[1]}x{cand[2]}: store_finish={ms:.3f} ms")
+            if ms > 0.0 and ms < best_ms:
+                best_ms = ms
+                best_shape = cand
+        if best_ms < float("inf"):
+            workgroup_shapes["finish_binned_cs"] = (best_shape, best_ms)
+            print(f"  pgo --tune winner: finish_binned_cs {best_shape[0]}x{best_shape[1]}x{best_shape[2]} ({best_ms:.3f} ms)")
+    dest = write_wprof(
+        tallies,
+        timings=gresp.get("timings"),
+        scene=str(args.scene),
+        out_path=args.out,
+        workgroup_shapes=workgroup_shapes,
+    )
     if not dest:
         print("FAIL pgo: no tallies available to write .wprof", file=sys.stderr)
         return 1
@@ -2946,11 +2995,12 @@ def main():
     p_perf.add_argument("--set", action="append", default=[])
     p_perf.add_argument("--json", action="store_true")
 
-    p_pgo = sub.add_parser("pgo", help="Capture live .wprof GPU profile and inspect/apply PGO feedback")
+    p_pgo = sub.add_parser("pgo", help="Capture live wprof 2 GPU profile and inspect/tune/apply PGO feedback")
     p_pgo.add_argument("scene", nargs="?", type=int, default=21)
     p_pgo.add_argument("view", nargs="?", type=int, default=0)
     p_pgo.add_argument("--size", default="640x360")
     p_pgo.add_argument("--rebuild", action="store_true", help="Restart daemon and rebuild shaders under the fresh .wprof")
+    p_pgo.add_argument("--tune", action="store_true", help="Sweep candidate workgroup shapes (8x8, 16x4, 32x2) with real --serial timings")
     p_pgo.add_argument("--out", default=None, help="Output .wprof path (defaults to ~/.wrela/pgo.wprof)")
     p_pgo.add_argument("--set", action="append", default=[])
 

@@ -194,15 +194,28 @@ impl TapeV3Pool {
         let mut pgo_superops: [u64; 16] = [0; 16];
         let mut pgo_total_insts: u64 = 0;
         let mut pgo_sparse_saved: u64 = 0;
-        for p in &self.pending {
+        let mut mined_programs: Vec<(u32, Vec<crate::tape::isa_mine::MineNode>)> =
+            Vec::with_capacity(self.pending.len());
+        for (kind_idx, p) in self.pending.iter().enumerate() {
             let weight = wprof
                 .as_deref()
                 .map(|w| w.tape_heat_weight(p.is_distance))
                 .unwrap_or(1);
             pgo_total_insts += (p.insts.len() as u64) * weight;
             pgo_sparse_saved += u64::from(p.sparse_mask.count_ones()) * weight;
-            for &(w0, _) in &p.insts {
+            let mut nodes = Vec::with_capacity(p.insts.len());
+            for &(w0, w1) in &p.insts {
                 let c = w0 & 0x7F;
+                let a = (w0 >> 7) & 0x3FF;
+                let b = (w0 >> 17) & 0x3FF;
+                let t = (w1 >> 22) & 0x3FF;
+                nodes.push(crate::tape::isa_mine::MineNode {
+                    code: c,
+                    a,
+                    b,
+                    t,
+                    const_f32: (c == CONST).then(|| f32::from_bits(w1)),
+                });
                 match c {
                     FBM3 => pgo_superops[0] += weight,
                     FMA => pgo_superops[1] += weight,
@@ -223,6 +236,7 @@ impl TapeV3Pool {
                     _ => {}
                 }
             }
+            mined_programs.push((kind_idx as u32, nodes));
             let pset: HashSet<usize> = p.cap_patches.iter().map(|&(idx, _)| idx as usize).collect();
             // Skip tiny tapes or tapes using REG_ACC (stack state across calls must stay clean).
             if !p.use_acc && p.insts.len() >= BLOCK_LEN * 2 {
@@ -318,10 +332,19 @@ impl TapeV3Pool {
         for (fid, helpers) in subtape_fns {
             emit_subtape_loader_body(m, fid, helpers, &subtape_vec4s);
         }
+        let mine_refs: Vec<(u32, &[crate::tape::isa_mine::MineNode])> =
+            mined_programs.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+        let mined_isa = crate::tape::isa_mine::mine_superinstructions_pgo(&mine_refs, wprof.as_deref());
+        let live_opcodes: std::collections::BTreeSet<u32> =
+            mined_programs.iter().flat_map(|(_, v)| v.iter().map(|n| n.code)).collect();
+        let (_pruned_wgsl, pruned_cases) =
+            crate::tape::isa_mine::prune_cold_opcodes_wgsl(&mined_isa.wgsl_module, &live_opcodes);
         if std::env::var_os("WRELA_PGO_LOG").is_some() {
             eprintln!(
-                "pgo tape_v4: wprof={} weighted_insts={} sparse_ch_saved={} subtape_calls={} subtape_saved={} superops[FBM3={} FMA={} ADD_C={} MUL_C={} FMS={} BOX_AX={} SQ_ADD={} LEN2={} HERMITE3={} SAT_FMA={} SMAX={} ABS_SIN={} AFFINE_P={} SMOOTHSTEP_C={} MIX_C={} SIN_C={}]",
+                "pgo tape_v4: wprof={} mined_ops={} pruned_cases={} weighted_insts={} sparse_ch_saved={} subtape_calls={} subtape_saved={} superops[FBM3={} FMA={} ADD_C={} MUL_C={} FMS={} BOX_AX={} SQ_ADD={} LEN2={} HERMITE3={} SAT_FMA={} SMAX={} ABS_SIN={} AFFINE_P={} SMOOTHSTEP_C={} MIX_C={} SIN_C={}]",
                 wprof.is_some(),
+                mined_isa.ops.len(),
+                pruned_cases,
                 pgo_total_insts,
                 pgo_sparse_saved,
                 self.subtape_calls_emitted,

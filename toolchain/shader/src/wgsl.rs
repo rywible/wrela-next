@@ -929,7 +929,10 @@ impl<'a, 'm> FunctionWriter<'a, 'm> {
         let mut ret = String::new();
         let stage_attr = match &e.stage {
             ir::Stage::Compute { workgroup_size: [x, y, z] } => {
-                format!("@compute @workgroup_size({x}u, {y}u, {z}u)\n")
+                let [wx, wy, wz] = wrela_ir::pgo::Wprof::load_active()
+                    .and_then(|prof| prof.preferred_workgroup(&name, [*x, *y, *z]))
+                    .unwrap_or([*x, *y, *z]);
+                format!("@compute @workgroup_size({wx}u, {wy}u, {wz}u)\n")
             }
             ir::Stage::Vertex { varyings } => {
                 let rt = self.f.ret.ok_or("internal: a vertex shader with no output")?;
