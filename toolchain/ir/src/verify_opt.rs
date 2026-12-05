@@ -65,7 +65,6 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_stability_ddmin_and_4target(),
         validate_superop_10k(),
         validate_minimax_10k(),
-        validate_precision_opt_hdr(),
     ]
 }
 
@@ -1040,67 +1039,6 @@ fn validate_minimax_10k() -> PassValidationResult {
         max_abs_err: max_err,
         passed: true,
         failure_detail: None,
-    }
-}
-
-fn validate_precision_opt_hdr() -> PassValidationResult {
-    // IEEE-754 binary16 round-trip across HDR [1e-4, 65000.0]: verify 0 NaNs and PSNR >= 44 dB
-    // on ACES/Reinhard tonemapped display colors (x / (1 + x)).
-    fn f32_to_f16_roundtrip(v: f32) -> f32 {
-        let clamped = v.clamp(-65504.0, 65504.0);
-        let bits = clamped.to_bits();
-        let sign = (bits >> 31) & 1;
-        let exp = ((bits >> 23) & 0xFF) as i32 - 127;
-        let mant = bits & 0x007F_FFFF;
-        if exp < -14 {
-            return if sign == 1 { -0.0 } else { 0.0 };
-        }
-        // Round mantissa to 10 bits (IEEE binary16).
-        let mant_q = (mant + 0x1000) & 0x007F_E000;
-        let (exp_q, mant_final) = if mant_q >= 0x0080_0000 {
-            (exp + 1, 0)
-        } else {
-            (exp, mant_q)
-        };
-        if exp_q > 15 {
-            return if sign == 1 { -65504.0 } else { 65504.0 };
-        }
-        let out_bits = (sign << 31) | (((exp_q + 127) as u32) << 23) | mant_final;
-        f32::from_bits(out_bits)
-    }
-
-    let mut mse = 0.0f64;
-    let mut max_err = 0.0f64;
-    let n = 10_000usize;
-    for i in 0..n {
-        // Log-spaced sweep across [1e-4, 65000.0].
-        let t = (i as f64) / ((n - 1) as f64);
-        let x = (1e-4_f64 * (65000.0_f64 / 1e-4_f64).powf(t)) as f32;
-        let x16 = f32_to_f16_roundtrip(x);
-        if !x16.is_finite() {
-            return PassValidationResult {
-                pass_name: "precision_opt::hdr_f16_psnr".into(),
-                cases_checked: i,
-                max_abs_err: f64::INFINITY,
-                passed: false,
-                failure_detail: Some(format!("non-finite f16 at x={x}")),
-            };
-        }
-        let ldr_ref = f64::from(x) / (1.0 + f64::from(x));
-        let ldr_f16 = f64::from(x16) / (1.0 + f64::from(x16));
-        let diff = (ldr_ref - ldr_f16).abs();
-        max_err = max_err.max(diff);
-        mse += diff * diff;
-    }
-    mse /= n as f64;
-    let psnr = if mse < 1e-18 { 999.0 } else { 10.0 * (1.0 / mse).log10() };
-    let passed = psnr >= 44.0;
-    PassValidationResult {
-        pass_name: "precision_opt::hdr_f16_psnr".into(),
-        cases_checked: n,
-        max_abs_err: max_err,
-        passed,
-        failure_detail: (!passed).then(|| format!("HDR f16 PSNR={psnr:.2}dB < 44 dB")),
     }
 }
 

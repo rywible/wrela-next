@@ -28,7 +28,6 @@ fn compute_pipeline(bindings: Vec<ResourceBinding>, uniform: Option<UniformBlock
         unbounded: Vec::new(),
         static_cost: None,
         overrides: Default::default(),
-        f16_variant: None,
     }
 }
 
@@ -60,7 +59,6 @@ fn render_pipeline(bindings: Vec<ResourceBinding>) -> Pipeline {
         unbounded: Vec::new(),
         static_cost: None,
         overrides: Default::default(),
-        f16_variant: None,
     }
 }
 
@@ -717,11 +715,10 @@ fn ir_emit_merged_deduplicates_helpers_minifies_and_validates() {
 }
 
 #[test]
-fn narrow_f16_dual_variant_and_override_validate_offline() {
+fn override_constant_validates_offline() {
     let mut b = Builder::new();
     let f = b.scalar(Scalar::F32);
     let f4 = b.vector(Scalar::F32, 4);
-    let u = b.scalar(Scalar::U32);
     let tex = b.texture("img", 0, ir::TexDim::D2, ir::TextureFormat::Rgba16Float, false);
     let out = b.storage("out", 1, f4, true);
     let ov = b.m.add_override(ir::Override {
@@ -748,11 +745,6 @@ fn narrow_f16_dual_variant_and_override_validate_offline() {
     let (core_wgsl, _) = written(&b.m, &pipe, Checks::CHECKED);
     assert!(core_wgsl.contains("@id(0) override "), "{core_wgsl}");
     assert!(!core_wgsl.contains("enable f16;"), "{core_wgsl}");
-
-    let narrowed = crate::narrow_f16_module(&b.m, Checks::CHECKED).expect("should narrow f16");
-    let (f16_wgsl, _) = written(&narrowed, &pipe, Checks::CHECKED);
-    assert!(f16_wgsl.starts_with("enable f16;\n"), "{f16_wgsl}");
-    let _ = u;
 }
 
 #[test]

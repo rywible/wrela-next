@@ -348,7 +348,6 @@ mod tests {
             build: Build {
                 manifest,
                 shaders: Vec::new(),
-                f16_shaders: std::collections::HashMap::new(),
                 wasm_hash: 0,
                 compiled,
                 driven: None,

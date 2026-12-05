@@ -262,7 +262,6 @@ impl PipelineCache for DiskPipelineCache<'_> {
             unbounded: Vec::new(),
             static_cost: out.static_cost,
             overrides: Default::default(),
-            f16_variant: None,
         };
         let written =
             match wrela_shader::emit_shader(&out.module, &mut pipeline, self.target, self.checks) {

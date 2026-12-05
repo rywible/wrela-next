@@ -58,22 +58,6 @@ pub fn extension(target: wrela_abi::Target) -> &'static str {
     }
 }
 
-/// Attempts to produce a narrowed `shader-f16` IR variant of `m` for non-exact, non-strict
-/// pipelines using [`ir::opt::narrow_f16`]. Returns `Some(narrowed_module)` iff at least one
-/// operation was safely narrowed to `f16` (the caller keeps the unnarrowed `f32` module as the
-/// WebGPU core fallback).
-pub fn narrow_f16_module(m: &ir::Module, checks: Checks) -> Option<ir::Module> {
-    if checks.exact || m.strict {
-        return None;
-    }
-    let mut narrowed = m.clone();
-    let count = ir::precision_opt::narrow_f16_whole_kernel(
-        &mut narrowed,
-        ir::precision_opt::OutputContract::DisplayColor,
-    );
-    if count > 0 { Some(narrowed) } else { None }
-}
-
 /// Writes a GPU module for pipeline `p` as WGSL with `checks` written in.
 pub fn emit_shader(
     m: &ir::Module,

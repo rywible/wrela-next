@@ -48,7 +48,6 @@ fn pipeline() -> Pipeline {
         unbounded: Vec::new(),
         static_cost: None,
         overrides: Default::default(),
-        f16_variant: None,
     }
 }
 

@@ -364,7 +364,6 @@ fn emit_in(
                     .collect(),
                 static_cost: p.static_cost,
                 overrides: Default::default(),
-                f16_variant: None,
             };
             (i, Ok(pipeline))
         })
@@ -481,8 +480,7 @@ fn emit_in(
     }
     // Group emitted WGSL pipelines into <= 6 multi-entry IR-merged modules so WebGPU hosts parse
     // WGSL at most 6 times, deduplicating structs, constant tables, matching bindings, and pure
-    // helper functions at IR level before WGSL emission, and emitting a dual `ext_f16.wgsl`
-    // module for non-exact pipelines that `narrow_f16` narrows.
+    // helper functions at IR level before WGSL emission.
     if let Some(sh_cfg) = shaders
         && !manifest.pipelines.is_empty()
     {
@@ -763,59 +761,6 @@ fn emit_in(
             }
         }
 
-        // Emit dual `shader-f16` variants (`ext_f16.wgsl`) ONLY for hot ALU shading/post kernels
-        // that benefit from `f16x2` throughput (keeping `f32` fallback when `shader-f16` is absent,
-        // and avoiding 10+ MiB of duplicate cold/setup shader variants).
-        let is_hot_f16_kernel = |name: &str| {
-            name.contains("finish_binned")
-                || name.contains("shade_mega")
-                || name.ends_with("+lit")
-                || name.contains("post_tone")
-                || name.contains("upscaled")
-                || name.contains("bloom")
-                || name.contains("sun_through")
-                || name.contains("restir")
-        };
-        if !sh_cfg.checks.exact {
-            let mut f16_indices: Vec<usize> = Vec::new();
-            let mut f16_mods: Vec<wrela_ir::Module> = Vec::new();
-            for (idx, p) in manifest.pipelines.iter().enumerate() {
-                if p.strict
-                    || !p.requires.is_empty()
-                    || collapsed_into[idx].is_some()
-                    || !p.overrides.is_empty()
-                    || !is_hot_f16_kernel(&p.name)
-                {
-                    continue;
-                }
-                if let Some(m) = ir_mods[idx].as_ref()
-                    && let Some(narrowed) = wrela_shader::narrow_f16_module(m, sh_cfg.checks)
-                {
-                    f16_indices.push(idx);
-                    f16_mods.push(narrowed);
-                }
-            }
-            if !f16_mods.is_empty() {
-                let f16_refs: Vec<&wrela_ir::Module> = f16_mods.iter().collect();
-                match emit_bucket("ext_f16.wgsl", &f16_indices, &f16_refs) {
-                    Ok((merged_f16, f16_eps, _)) => {
-                        for (&idx, eps) in f16_indices.iter().zip(f16_eps) {
-                            manifest.pipelines[idx].f16_variant =
-                                Some(wrela_abi::manifest::F16Variant {
-                                    shader: "ext_f16.wgsl".to_string(),
-                                    entry_points: eps,
-                                });
-                        }
-                        files.push(("ext_f16.wgsl".to_string(), merged_f16));
-                    }
-                    Err(e) => {
-                        diagnostics.push(Diagnostic::internal(format!(
-                            "failed to emit `ext_f16.wgsl`: {e}"
-                        )));
-                    }
-                }
-            }
-        }
         // Run whole-frame 2D lifetime-graph VRAM aliasing verification over the build's pipelines.
         let alias_nodes: Vec<wrela_ir::fuse_passes::PassNode> = manifest
             .pipelines
@@ -900,7 +845,6 @@ fn wgsl_module_name(p: &wrela_abi::manifest::Pipeline) -> String {
             return match req[0].as_str() {
                 "subgroups" => "ext_subgroups.wgsl".to_string(),
                 "texture-formats-tier1" => "ext_r16.wgsl".to_string(),
-                "shader-f16" => "ext_f16.wgsl".to_string(),
                 other => format!("ext_{}.wgsl", other.replace('-', "_")),
             };
         }
@@ -1080,7 +1024,6 @@ fn records_commands() {}
                             "sizes",
                             "kept",
                             "static_cost",
-                            "f16_variant",
                         ];
                         for key in gpu_only {
                             pipeline.remove(key);

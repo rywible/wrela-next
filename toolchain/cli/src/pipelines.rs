@@ -281,7 +281,6 @@ mod tests {
             standin: None,
             stands_in: false,
             few: Vec::new(),
-            precision_reports: Vec::new(),
             rate_audits: Vec::new(),
             layout_bitpack_savings_bytes: 0,
         };

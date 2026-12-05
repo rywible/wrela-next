@@ -26,7 +26,6 @@ mod dce;
 mod if_convert;
 mod inline;
 mod locals;
-mod narrow_f16;
 mod range_simplify;
 
 pub(crate) use cse::cse;
@@ -36,7 +35,6 @@ pub(crate) use inline::{callee_order, size_of};
 pub use inline::{clear_inline_cache, flattened_copy, inline_cache_len, inline_cpu};
 pub(crate) use locals::address_taken;
 pub use locals::{Copied, MOST_COPIED_BYTES, read_only_copies};
-pub use narrow_f16::{can_narrow_f16, narrow_f16};
 
 use const_fold::fold_constant_branches;
 use dce::{compact_locals, drop_dead_values, keep_reachable, sink_values};

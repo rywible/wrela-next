@@ -164,11 +164,6 @@ interface ManifestTarget {
   screen?: boolean;
 }
 
-interface ManifestF16Variant {
-  shader: string;
-  entry_points: string[];
-}
-
 interface ManifestPipeline {
   name: string;
   shader: string;
@@ -178,7 +173,6 @@ interface ManifestPipeline {
   fragment_entry?: string;
   workgroup_size?: [number, number, number];
   overrides?: Record<string, number>;
-  f16_variant?: ManifestF16Variant;
   uniform?: ManifestUniform;
   bindings: ManifestBinding[];
   debug_flag?: number;
@@ -756,22 +750,6 @@ export class WrelaBrowserHost {
       );
     }
     this.ensureDebugFlagBuf();
-
-    // Promote dual f16 shader variants when the adapter supports `shader-f16`; core adapters keep
-    // the unnarrowed `f32` shaders and never fetch `ext_f16.wgsl`.
-    if (this.device.features.has("shader-f16")) {
-      for (const p of this.manifest.pipelines) {
-        if (p.f16_variant) {
-          p.shader = p.f16_variant.shader;
-          if (p.kind === "compute" && p.f16_variant.entry_points.length >= 1) {
-            p.entry = p.f16_variant.entry_points[0];
-          } else if (p.kind === "render" && p.f16_variant.entry_points.length >= 2) {
-            p.vertex_entry = p.f16_variant.entry_points[0];
-            p.fragment_entry = p.f16_variant.entry_points[1];
-          }
-        }
-      }
-    }
 
     // Fetch unique WGSL modules in parallel (at most 6 modules).
     const uniqueShaders = [...new Set(this.manifest.pipelines.map((p) => p.shader))];

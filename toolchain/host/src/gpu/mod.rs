@@ -875,24 +875,6 @@ impl Gpu {
         report: bool,
         shared_pool: Option<Arc<SharedGpuPool>>,
     ) -> Result<Gpu> {
-        Self::new_with_pool_and_f16(
-            manifest,
-            shaders,
-            &HashMap::new(),
-            timing,
-            report,
-            shared_pool,
-        )
-    }
-
-    pub(crate) fn new_with_pool_and_f16(
-        manifest: &Manifest,
-        shaders: &[Arc<[u8]>],
-        f16_shaders: &HashMap<String, Arc<[u8]>>,
-        timing: Timing,
-        report: bool,
-        shared_pool: Option<Arc<SharedGpuPool>>,
-    ) -> Result<Gpu> {
         let timestamps = timing != Timing::Off;
         // Shaders are handed over as the target's own (`passthrough`): a build for another
         // machine can't run here.
@@ -929,42 +911,6 @@ impl Gpu {
         let device = match &shared_pool {
             Some(pool) => pool.device.clone(),
             None => open_device("wrela-host", Some(asked))?,
-        };
-        // Promote `f16_variant` pipelines when the adapter supports `shader-f16` (and not core-only).
-        let (promoted_manifest, promoted_shaders);
-        let (manifest, shaders) = if !crate::webgpu_core_only()
-            && device.features().has("shader-f16")
-            && !f16_shaders.is_empty()
-            && manifest.pipelines.iter().any(|p| p.f16_variant.is_some())
-        {
-            let mut m = manifest.clone();
-            let mut s = shaders.to_vec();
-            for (idx, p) in m.pipelines.iter_mut().enumerate() {
-                if let Some(v) = p.f16_variant.clone()
-                    && let Some(bytes) = f16_shaders.get(&v.shader)
-                {
-                    p.shader = v.shader;
-                    match (&mut p.stage, v.entry_points.as_slice()) {
-                        (Stage::Compute { entry, .. }, [e]) => *entry = e.clone(),
-                        (
-                            Stage::Render { vertex_entry, fragment_entry, .. },
-                            [ve, fe],
-                        ) => {
-                            *vertex_entry = ve.clone();
-                            *fragment_entry = fe.clone();
-                        }
-                        _ => {}
-                    }
-                    if idx < s.len() {
-                        s[idx] = Arc::clone(bytes);
-                    }
-                }
-            }
-            promoted_manifest = m;
-            promoted_shaders = s;
-            (&promoted_manifest, promoted_shaders.as_slice())
-        } else {
-            (manifest, shaders)
         };
         if timestamps && !device.features().has("timestamp-query") {
             return Err(Error::Gpu(format!("{} doesn't support timestamp-query", device.info().name)));

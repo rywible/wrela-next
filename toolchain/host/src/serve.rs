@@ -1537,7 +1537,6 @@ mod tests {
             unbounded: Vec::new(),
             static_cost: None,
             overrides: Default::default(),
-            f16_variant: None,
         });
         std::fs::write(dir.join("manifest.json"), m.to_json()).unwrap();
         let err = check_kept_guard(&dir).expect_err("must reject > 8192 kept");

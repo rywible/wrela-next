@@ -146,8 +146,6 @@ pub struct PipelineSummary {
     pub few: Vec<Vec<FewCall>>,
     /// Per-entry-point 7-rate static cost breakdown (`wrela profile --rates`).
     pub rate_audits: Vec<wrela_ir::rates_opt::RateAudit>,
-    /// Per-entry-point whole-kernel sound mixed-precision reports (`wrela precision --check`).
-    pub precision_reports: Vec<wrela_ir::precision_opt::PrecisionReport>,
     /// Potential internal GPU struct bitpack byte savings per record (Phase 8 `bitpack` + `layout_opt`).
     pub layout_bitpack_savings_bytes: u32,
 }
@@ -1611,25 +1609,6 @@ fn summarize(
                 {
                     wrela_ir::codec::decode_gpu_module(&pre.ir_bytes)
                         .map(|m| wrela_ir::rates_opt::audit_module(&m))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                },
-                precision_reports: if !out.module.functions.is_empty() {
-                    wrela_ir::precision_opt::analyze_module_precision(
-                        &out.module,
-                        wrela_ir::precision_opt::OutputContract::DisplayColor,
-                    )
-                } else if let Some(pre) = &out.pre_emitted
-                    && !pre.ir_bytes.is_empty()
-                {
-                    wrela_ir::codec::decode_gpu_module(&pre.ir_bytes)
-                        .map(|m| {
-                            wrela_ir::precision_opt::analyze_module_precision(
-                                &m,
-                                wrela_ir::precision_opt::OutputContract::DisplayColor,
-                            )
-                        })
                         .unwrap_or_default()
                 } else {
                     Vec::new()

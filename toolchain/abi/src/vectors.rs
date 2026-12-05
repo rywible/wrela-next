@@ -553,7 +553,6 @@ pub fn check_manifest() -> Manifest {
         unbounded: Vec::new(),
         static_cost: None,
         overrides: Default::default(),
-        f16_variant: None,
     };
     let render = target_bound(false, false);
     m.pipelines.push(shape("draw", render.clone()));
@@ -1326,7 +1325,6 @@ pub(crate) fn sample_manifest() -> Manifest {
         unbounded: Vec::new(),
         static_cost: None,
         overrides: Default::default(),
-        f16_variant: None,
     });
     m.pipelines.push(Pipeline {
         name: "cover+shade".into(),
@@ -1345,7 +1343,6 @@ pub(crate) fn sample_manifest() -> Manifest {
         unbounded: vec![None, Some("main.wrela:3:5".into())],
         static_cost: None,
         overrides: Default::default(),
-        f16_variant: None,
     });
     m
 }

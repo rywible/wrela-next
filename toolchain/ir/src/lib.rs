@@ -38,7 +38,6 @@ pub mod merge;
 mod merge_calls;
 pub mod opt;
 pub mod pgo;
-pub mod precision_opt;
 pub mod print;
 pub mod proofs;
 pub mod ranges;
