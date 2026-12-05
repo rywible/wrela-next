@@ -654,9 +654,7 @@ fn apply_renames(b: &mut Block, rename: &HashMap<ValueId, ValueId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::derive::abstract_interp::{AbstractDomain, interpret_block};
     use crate::facts::{Rate, ValueFactMap};
-    use crate::index::IrIndex;
 
     #[test]
     fn promotes_if_and_loop_with_parallel_swap_and_keeps_addressable_local() {
@@ -721,15 +719,13 @@ mod tests {
         verify(&m).expect("post-SSA IR must verify");
 
         let f = &m.functions[0];
-        let idx = IrIndex::build(f);
+        let mut mentions = vec![0u32; f.locals.len()];
+        crate::visit::count_local_mentions(&f.body, &mut mentions);
         // Zero scalar locals remain referenced after SSA promotion; only `ltbl` stays addressable.
-        assert_eq!(idx.local_reads[la.index()], 0);
-        assert_eq!(idx.local_writes[la.index()], 0);
-        assert_eq!(idx.local_reads[lb.index()], 0);
-        assert_eq!(idx.local_writes[lb.index()], 0);
-        assert_eq!(idx.local_reads[li.index()], 0);
-        assert_eq!(idx.local_writes[li.index()], 0);
-        assert!(idx.local_writes[ltbl.index()] > 0);
+        assert_eq!(mentions[la.index()], 0);
+        assert_eq!(mentions[lb.index()], 0);
+        assert_eq!(mentions[li.index()], 0);
+        assert!(mentions[ltbl.index()] > 0);
 
         // Verify `If` and `Loop` gained SSA results / iter_args.
         let has_if_res = f.body.iter().any(|s| matches!(s, Stmt::If { results, .. } if !results.is_empty()));
@@ -744,57 +740,6 @@ mod tests {
         assert_eq!(facts.get(c0).rate, Rate::Const);
         assert_eq!(facts.get(c0).int_range, Some(crate::ranges::IntRange::point(0)));
         assert_eq!(facts.get(pn).rate, Rate::Invocation);
-
-        // Exercise the generic Structured SSA abstract interpreter.
-        #[derive(Clone, PartialEq, Debug)]
-        struct ConstU32(Option<u32>);
-        struct ToyDomain;
-        impl AbstractDomain for ToyDomain {
-            type Val = ConstU32;
-            type Cx = ();
-            fn eval_expr(
-                &mut self,
-                _cx: &mut (),
-                _v: ValueId,
-                e: &Expr,
-                env: &HashMap<ValueId, Self::Val>,
-            ) -> Result<Self::Val> {
-                Ok(match e {
-                    Expr::Const(Const::U32(x)) => ConstU32(Some(*x)),
-                    Expr::Binary(BinOp::Add, a, b) => match (env.get(a), env.get(b)) {
-                        (Some(ConstU32(Some(x))), Some(ConstU32(Some(y)))) => {
-                            ConstU32(x.checked_add(*y))
-                        }
-                        _ => ConstU32(None),
-                    },
-                    _ => ConstU32(None),
-                })
-            }
-            fn join_if(
-                &mut self,
-                _cx: &mut (),
-                _cond: &Self::Val,
-                then_val: &Self::Val,
-                else_val: &Self::Val,
-                _result_ty: TypeId,
-            ) -> Result<Self::Val> {
-                Ok(if then_val == else_val { then_val.clone() } else { ConstU32(None) })
-            }
-            fn join_loop(
-                &mut self,
-                _cx: &mut (),
-                a: &Self::Val,
-                b: &Self::Val,
-                _ty: TypeId,
-            ) -> Result<Self::Val> {
-                Ok(if a == b { a.clone() } else { ConstU32(None) })
-            }
-        }
-        let mut aenv = HashMap::new();
-        let mut dom = ToyDomain;
-        let mut cx = ();
-        interpret_block(&mut dom, &mut cx, f, &f.body, &mut aenv).expect("abstract interp");
-        assert_eq!(aenv.get(&c2), Some(&ConstU32(Some(2))));
     }
 
     #[test]

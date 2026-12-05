@@ -7,24 +7,16 @@
 //! input being derived for. Inactive code is copied as is, so a field's data (radii, offsets,
 //! counts) costs nothing extra; only the arithmetic on the input's path is transformed.
 
-pub mod abstract_interp;
 pub mod ad;
 mod affine;
 pub mod bernstein;
-pub mod control_variate;
-pub mod delta;
 mod exits;
-pub mod hessian;
-pub mod implicit_ad;
 pub mod interval;
 pub mod jet;
 mod lipschitz;
 pub mod literal;
-pub mod multiscale;
 pub mod rev_ad;
-pub mod rollback;
 pub mod simd4;
-pub mod spacetime;
 pub mod tape;
 pub mod tape_v3;
 pub mod taylor2;

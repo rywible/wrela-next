@@ -31,7 +31,6 @@ pub mod fuel;
 pub mod fuse_passes;
 pub mod gpu_memory;
 pub mod hoist;
-pub mod index;
 pub mod layout;
 pub mod layout_opt;
 pub mod lean_export;

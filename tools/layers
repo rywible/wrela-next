@@ -35,12 +35,25 @@ if any of these is broken:
      (`sample_compare`, `ComparisonSampler`) or draws with a raster depth bias (`DepthBias`), and
      only lib/engine/march/proof.wrela makes a `SunVisibility {` (its field is private, so the
      compiler holds that too).
+  9. Live reachability (Wire-or-Delete):
+     - Every workspace crate in `toolchain/Cargo.toml` must be a binary crate, `tests`, or a
+       transitive dependency of a binary crate (or listed in `tools/experimental-allowlist.json`,
+       which may hold at most 2 entries, each with owner and expiry).
+     - Every module in `toolchain/ir/src/**/*.rs` (excluding `lib.rs`, `mod.rs`, `verify_opt.rs`)
+       must have a non-test caller outside itself, `lib.rs`, `mod.rs`, and `verify_opt.rs` (or be
+       wildcard re-exported via `pub use <mod>::*`).
+     - Every `@intrinsic` in `lib/std/derive.wrela` must have a non-test caller in `lib/`, `game/`,
+       or compiler lowering (`toolchain/lower/`).
+ 10. Craft vocabulary in `game/world/`: hero asset files under `game/world/` must compose through
+     `lib/kit/shapes/` instead of calling raw `cuboid`, `sphere`, `box_distance`,
+     `cylinder_distance`, or `round_cone` primitives (minimal test fixtures exempt).
 
 Prints each fault with its file and line, and "layers: ok" when there are none.
 
 Exit status: 0 when every rule holds; 1 when one is broken; 2 for a usage error.
 """
 
+import json
 import os
 import re
 import sys
@@ -67,6 +80,190 @@ COMPARE = re.compile(r"\bsample_compare\w*\s*\(|\bComparisonSampler\b|\bcomparis
 SUN_MADE = re.compile(r"(?<!-> )\bSunVisibility\s*\{")
 PUB = re.compile(r"^\s*pub(?:\([a-z]+\))?\s+(?:fn|struct|enum|trait|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)")
 TYPE = re.compile(r"^\s*pub(?:\([a-z]+\))?\s+(?:struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)")
+RAW_PRIMITIVE = re.compile(r"\b(cuboid|sphere|box_distance|cylinder_distance|round_cone)\s*\(")
+# Minimal test fixtures / legacy geometry fixtures exempt from Rule 10 (hero assets must use lib/kit/shapes/).
+# `duel_court.wrela` is temporarily listed here until Phase 5 rebuilds it with masonry/garment/energy/terrain kits.
+RULE10_EXEMPT = {
+    "stage.wrela",
+    "staves.wrela",
+    "stack.wrela",
+    "candle.wrela",
+    "arena.wrela",
+    "citadel.wrela",
+    "creature.wrela",
+    "skiff.wrela",
+    "duel_court.wrela",
+}
+
+
+def check_rule9_reachability(root, faults):
+    """Rule 9: Live reachability for workspace crates, toolchain/ir modules, and std::derive intrinsics."""
+    allow_path = os.path.join(root, "tools", "experimental-allowlist.json")
+    allow_crates = set()
+    if os.path.isfile(allow_path):
+        try:
+            allow = json.load(open(allow_path, encoding="utf-8"))
+        except Exception as e:
+            faults.append(f"tools/experimental-allowlist.json: invalid JSON ({e})")
+            allow = {}
+        entries = allow.get("crates", [])
+        max_entries = int(allow.get("max_entries", 2))
+        if len(entries) > 2 or max_entries > 2:
+            faults.append(f"tools/experimental-allowlist.json: holds {len(entries)} entries (hard cap is 2)")
+        for ent in entries:
+            if not ent.get("name") or not ent.get("owner") or not ent.get("expiry"):
+                faults.append(f"tools/experimental-allowlist.json: entry {ent} must specify name, owner, and expiry")
+            else:
+                allow_crates.add(ent["name"])
+
+    # 9a. Workspace crate reachability from binary crates
+    ws_toml = os.path.join(root, "toolchain", "Cargo.toml")
+    if os.path.isfile(ws_toml):
+        txt = open(ws_toml, encoding="utf-8").read()
+        m_mem = re.search(r"members\s*=\s*\[([^\]]+)\]", txt, re.S)
+        members = re.findall(r'"([^"]+)"', m_mem.group(1)) if m_mem else []
+        crate_name = {}
+        crate_deps = {}
+        binaries = set()
+        for mem in members:
+            ct = os.path.join(root, "toolchain", mem, "Cargo.toml")
+            if not os.path.isfile(ct):
+                continue
+            ctxt = open(ct, encoding="utf-8").read()
+            mn = re.search(r'^\s*name\s*=\s*"([^"]+)"', ctxt, re.M)
+            cname = mn.group(1) if mn else f"wrela-{mem}"
+            crate_name[mem] = cname
+            is_bin = os.path.isfile(os.path.join(root, "toolchain", mem, "src", "main.rs")) or "[[bin]]" in ctxt
+            if is_bin or mem == "tests":
+                binaries.add(cname)
+            # Parse [dependencies] only (not [dev-dependencies]), supporting both `= ` and `.workspace = true`
+            dep_sec = ctxt.split("[dev-dependencies]")[0]
+            deps = re.findall(r"^\s*(wrela-[a-z0-9_-]+)\s*(?:=|\.)", dep_sec, re.M)
+            crate_deps[cname] = set(deps)
+        reachable = set(binaries)
+        queue = list(binaries)
+        while queue:
+            cur = queue.pop()
+            for dep in crate_deps.get(cur, ()):
+                if dep not in reachable:
+                    reachable.add(dep)
+                    queue.append(dep)
+        for mem, cname in crate_name.items():
+            if cname not in reachable and cname not in allow_crates:
+                faults.append(
+                    f"toolchain/{mem}/Cargo.toml: crate `{cname}` is unreachable from any binary crate "
+                    f"(wire it, delete it, or allowlist in tools/experimental-allowlist.json) (rule 9)"
+                )
+
+    # 9b. toolchain/ir/src/**/*.rs module reachability
+    ir_root = os.path.join(root, "toolchain", "ir", "src")
+    if os.path.isdir(ir_root):
+        rs_files = []
+        for d, dirs, fs in os.walk(os.path.join(root, "toolchain")):
+            if "target" in dirs:
+                dirs.remove("target")
+            for f in fs:
+                if f.endswith(".rs"):
+                    rs_files.append(os.path.join(d, f))
+        non_test_code = {}
+        for fp in rs_files:
+            non_test_code[fp] = open(fp, encoding="utf-8").read().split("#[cfg(test)]")[0]
+        for d, _, fs in os.walk(ir_root):
+            parent_mod = os.path.join(d, "lib.rs" if d == ir_root else "mod.rs")
+            parent_txt = non_test_code.get(parent_mod, "")
+            for f in sorted(fs):
+                if not f.endswith(".rs") or f in ("lib.rs", "mod.rs", "verify_opt.rs"):
+                    continue
+                mod = f[:-3]
+                full = os.path.join(d, f)
+                if re.search(rf"\bpub\s+use\s+{re.escape(mod)}::", parent_txt):
+                    continue
+                pat = re.compile(rf"\b{re.escape(mod)}::")
+                called = False
+                ir_verify_opt = os.path.join(ir_root, "verify_opt.rs")
+                for fp, code in non_test_code.items():
+                    if fp == full or fp == ir_verify_opt:
+                        continue
+                    if fp == os.path.join(ir_root, "lib.rs"):
+                        continue
+                    if pat.search(code):
+                        called = True
+                        break
+                if not called:
+                    faults.append(
+                        f"{os.path.relpath(full, root)}: IR module `{mod}` has zero non-test callers "
+                        f"outside itself and verify_opt.rs (wire or delete) (rule 9)"
+                    )
+
+    # 9c. lib/std/derive.wrela @intrinsic reachability
+    derive_w = os.path.join(root, "lib", "std", "derive.wrela")
+    if os.path.isfile(derive_w):
+        dt = open(derive_w, encoding="utf-8").read()
+        intrinsics = re.findall(r"@intrinsic\s+pub fn\s+([a-z0-9_]+)", dt)
+        search_texts = []
+        for top in ("lib/std", "lib/engine", "lib/kit", "game", "toolchain/lower"):
+            tdir = os.path.join(root, top)
+            if not os.path.isdir(tdir):
+                continue
+            for d, dirs, fs in os.walk(tdir):
+                dirs[:] = [x for x in dirs if x not in ("target", "build")]
+                for f in fs:
+                    if not f.endswith((".wrela", ".rs")):
+                        continue
+                    fp = os.path.join(d, f)
+                    if os.path.abspath(fp) == os.path.abspath(derive_w):
+                        continue
+                    raw_t = open(fp, encoding="utf-8").read()
+                    if f.endswith(".wrela"):
+                        raw_t = raw_t.split("@test")[0]
+                    else:
+                        raw_t = raw_t.split("#[cfg(test)]")[0]
+                    search_texts.append((fp, raw_t))
+        sema_defs = os.path.join(root, "toolchain", "sema", "src", "defs.rs")
+        lang_map = {}
+        if os.path.isfile(sema_defs):
+            for variant, path_s in re.findall(r'([A-Za-z0-9_]+)\s*=\s*"std::derive::([a-z0-9_]+)"', open(sema_defs, encoding="utf-8").read()):
+                lang_map[path_s] = f"Lang::{variant}"
+        for fn in intrinsics:
+            pat_w = re.compile(rf"\b{re.escape(fn)}\b")
+            pat_r = f'"{fn}"'
+            lang_v = lang_map.get(fn)
+            found = False
+            for fp, txt in search_texts:
+                if fp.endswith(".wrela") and pat_w.search(txt):
+                    found = True
+                    break
+                if fp.endswith(".rs") and (pat_r in txt or (lang_v and lang_v in txt)):
+                    found = True
+                    break
+            if not found:
+                faults.append(
+                    f"lib/std/derive.wrela: @intrinsic `{fn}` has zero non-test callers in lib/, game/, or lowering (rule 9)"
+                )
+
+
+def check_rule10_craft_vocab(root, sources, faults):
+    """Rule 10: Hero assets in game/world/ compose through lib/kit/shapes/ instead of raw primitives."""
+    world_prefix = os.path.join("game", "world") + os.sep
+    for path in sorted(sources):
+        r = os.path.relpath(path, root)
+        if not r.startswith(world_prefix):
+            continue
+        base = os.path.basename(path)
+        if base in RULE10_EXEMPT or base.endswith("_test.wrela"):
+            continue
+        in_test = False
+        for n, line in code_lines(path):
+            if "@test" in line:
+                in_test = True
+            if in_test:
+                continue
+            m = RAW_PRIMITIVE.search(line)
+            if m:
+                faults.append(
+                    f"{r}:{n}: calls raw primitive `{m.group(1)}(...)` in hero asset; "
+                    f"compose through `lib/kit/shapes/` instead (rule 10)"
+                )
 
 
 def words(name):
@@ -218,6 +415,9 @@ def main():
         if hit:
             where = f"{r}:{n}" if n else r
             faults.append(f"{where}: the engine's name `{name}` holds the game's noun `{hit[0]}`: the engine knows properties, never things")
+
+    check_rule9_reachability(root, faults)
+    check_rule10_craft_vocab(root, sources, faults)
 
     for f in faults:
         print(f"layers: {f}")

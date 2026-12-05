@@ -31,7 +31,7 @@ This plan harvests the remaining `faa3381` baseline wins first and then builds e
 - **Phase 8 (2nd-order differential geometry and automatic implicit differentiation):** Derive Hessians and Weingarten principal curvatures `(k1, k2)` for exact specular anti-aliasing and caustic focusing, and apply the Implicit Function Theorem as a compiler pass for `O(1)`-memory gradients through ray marching, IK, and physics equilibria.
 - **Phase 9 (Symbolic scale-space compilation and analytic control-variate light transport):** Synthesize multiscale `(macro_sdf, subpixel_opacity + SGGX NDF)` fields automatically, integrate polynomial surrogates analytically as zero-variance Monte Carlo control variates, and integrate heterogeneous media optical depth in closed form.
 - **Phase 10 (Universal non-geometry Tapes):** Execute sky/weather/media, physics/thermal force fields (with automatic CFL timesteps), procedural modal audio (`AudioWorklet` SIMD), and spectral-norm Lipschitz-certified hybrid micro-neural residual fields (`MAT4_ACT`) on the same Tape v3 VM, completing the Immutable Engine / 100% Tape World boundary.
-- **Phase 11 (Whole-frame VRAM coloring, stability superoptimization, refinement types, and proof-carrying compilation):** Add 2D lifetime-graph VRAM aliasing, divergence-driven warp compaction, numerical-stability E-Graph rewrites with `wrela-sim` DAG extraction, erased refinement types with causal light-cone MMO culling, 4-target real hardware differential fuzzing with `ddmin` shrinking, and machine-checked IEEE-rounded Lean 4 proof certificates.
+- **Phase 11 (Whole-frame VRAM coloring, stability superoptimization, refinement types, and design-time Lean 4 proofs):** Add 2D lifetime-graph VRAM aliasing, divergence-driven warp compaction, numerical-stability E-Graph rewrites with `wrela-sim` DAG extraction, erased refinement types with causal light-cone MMO culling, 4-target real hardware differential fuzzing with `ddmin` shrinking, and design-time Lean 4 theorem checks (`theory/Theory/`).
 
 ## 2. Targets
 
@@ -71,7 +71,7 @@ All targets hold on desktop Chrome, Safari, and Firefox, on the headless native 
 | Warm `tools/w check` latency | 140 ms | 200 ms or less (zero regression) |
 | Warm `wrela daemon` + `wrela-host --serve` RSS | <= 750 MiB | 750 MiB or less (zero regression) |
 | Cross-target differential verification (`wrela verify-opt`) | IR vs IR only | 4-target real execution (IR, `wgpu` WGSL, `wgpu` Tape v3, `wasmtime`) |
-| Lean 4 compiler proof suite (`theory/Theory/`) | 6544 jobs, 0 sorry | 100% of E-Graph, Bernstein, Motion, and IEEE-rounded enclosure rules proven with 0 sorry |
+| Lean 4 design-time proof suite (`theory/Theory/`) | 53 proven theorems across 6 files, 0 sorry | Keep core mathematical laws proven with 0 sorry (`theory/README.md`) |
 
 ## 3. Terms
 

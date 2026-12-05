@@ -39,6 +39,8 @@ lake build
 
 ## Results
 
+Current suite: **53 proven theorems and lemmas across 6 Lean 4 files** in `theory/Theory/` (`Air/Ball.lean` 7, `Air/Convex.lean` 7, `Air/Step.lean` 5, `Bernstein/Clip.lean` 17, `Motion/Warp.lean` 6, `Taylor/Model2.lean` 11; `0` `sorry`). These are design-time mathematical proofs over the reals, not runtime proof-carrying compilation certificates.
+
 ### 1. Air from points (`Theory/Air/`)
 
 The question: what does one point of a field prove about the space round it, with no enclosure

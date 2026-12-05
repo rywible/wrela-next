@@ -23,9 +23,7 @@ use crate::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-pub mod algebras;
 pub mod bvh;
-pub mod cell_opt;
 pub mod isa_mine;
 pub mod v3;
 
