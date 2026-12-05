@@ -651,6 +651,43 @@ impl<M: Field<Substance> + StateHash> Field<Substance> for Edited<M> {
     }
 }
 
+/// Pure subtractive CSG edit wrapper exposing the base field's true 3D interior substance with
+/// zero per-pixel edit-loop overhead in Tape v3 substance evaluation (`finish_binned_cs`).
+pub struct CutEdited<M>: Copy + GpuData + Eq + StateHash {
+    pub inner: Edited<M>,
+}
+
+/// Composes `base` with cut-only `edits` (`interior: None`), keeping `base`'s exact compact
+/// per-pixel substance tape while carving its geometry identically to `edited(base, edits)`.
+pub fn edited_cut<M: Field<Substance> + StateHash>(base: M, edits: WorldEdits) -> CutEdited<M> {
+    CutEdited { inner: edited(base, edits) }
+}
+
+impl<M: Field<Substance> + StateHash> Surface for CutEdited<M> {
+    fn distance(self, p: vec3) -> f32 { self.inner.distance(p) }
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 { self.inner.masked(p, live, first) }
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 { self.inner.masked_at(p, live, first, voxel_floor) }
+    fn distance_within(self, p: vec3, most: f32) -> f32 { self.inner.distance_within(p, most) }
+    fn bound(self) -> Bound { self.inner.bound() }
+    fn lipschitz(self, near: f32) -> f32 { self.inner.lipschitz(near) }
+    fn pruned<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, stretch: f32, live: Live, first: u32) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+    fn dirty_region(self) -> Option<Box3> { self.inner.dirty_region() }
+    fn edit_base_hash(self) -> Option<u64> { self.inner.edit_base_hash() }
+}
+
+impl<M: Field<Substance> + StateHash + Physical> Physical for CutEdited<M> {
+    fn materials(self, out: mut std::collections::Vec<Material>) { self.inner.materials(mut out) }
+    fn density_near(self, p: vec3) -> f32 { self.inner.density_near(p) }
+}
+
+impl<M: Field<Substance> + StateHash> Field<Substance> for CutEdited<M> {
+    fn channels(self, p: vec3) -> Substance { self.inner.base.channels(p) }
+    fn channels_filtered(self, p: vec3, width: vec3) -> Substance { self.inner.base.channels_filtered(p, width) }
+    fn field_facts(self) -> FieldFacts { self.inner.base.field_facts() }
+}
+
 /// Parametric actively melting/slumping direct field for `draw_beside`: inside `heat_radius`
 /// around `heat_center`, `melt` (`0..1`) smoothly slumps matter downward along `-Y` and heats the
 /// melt front to `heat_kelvin`. Once melting finishes and solidifies, call `commit_edit()` to

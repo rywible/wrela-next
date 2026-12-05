@@ -241,6 +241,12 @@ impl<const N: u32> Shaped for Turned<N> {
         let s = self.profile.at(vec2(radius_of(p), p.y))
         (s.distance(), story(exposure_of(s.bend)))
     }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let e = self.profile.extent()
+        let d = max(radius_of(p) - e.x, max(e.y - p.y, p.y - e.z))
+        (d, plain())
+    }
 }
 
 // ---- plans --------------------------------------------------------------------------------------
@@ -342,6 +348,12 @@ impl<const N: u32> Shaped for Moulded<N> {
         let s = self.edge.at(self.section(p))
         (s.distance(), story(exposure_of(s.bend)))
     }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let e = self.edge.extent()
+        let d = max(plan_distance(p.xz, self.half, self.corner), max(e.y - p.y, p.y - e.z))
+        (d, plain())
+    }
 }
 
 // ---- banded -------------------------------------------------------------------------------------
@@ -432,6 +444,23 @@ impl<const N: u32> Shaped for Banded<N> {
     fn shaped(self, p: vec3) -> (f32, Story) {
         let s = self.section.at(self.local(p))
         (s.distance(), story(exposure_of(s.bend)))
+    }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        var x_lo = self.section.points[0].x
+        var x_hi = x_lo
+        var y_lo = self.section.points[0].y
+        var y_hi = y_lo
+        for i in 1..N {
+            let pt = self.section.points[i]
+            x_lo = min(x_lo, pt.x)
+            x_hi = max(x_hi, pt.x)
+            y_lo = min(y_lo, pt.y)
+            y_hi = max(y_hi, pt.y)
+        }
+        let pd = plan_distance(p.xz, self.half, self.corner)
+        let d = max(max(x_lo - pd, pd - x_hi), max(y_lo - p.y, p.y - y_hi))
+        (d, plain())
     }
 }
 
@@ -547,6 +576,24 @@ impl<const N: u32> Shaped for Extruded<N> {
         let at_end = clamp(1.0 - abs(w.y) / 0.002, 0.0, 1.0) *
             clamp(1.0 - abs(w.x) / 0.002, 0.0, 1.0)
         (extrusion(w), story(max(exposure_of(bend), at_end)))
+    }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        var z_lo = self.section.points[0].x
+        var z_hi = z_lo
+        var y_lo = self.section.points[0].y
+        var y_hi = y_lo
+        for i in 1..N {
+            let pt = self.section.points[i]
+            z_lo = min(z_lo, pt.x)
+            z_hi = max(z_hi, pt.x)
+            y_lo = min(y_lo, pt.y)
+            y_hi = max(y_hi, pt.y)
+        }
+        let mid = vec3(0.0, 0.5 * (y_lo + y_hi), 0.5 * (z_lo + z_hi))
+        let half = vec3(0.5 * self.length, 0.5 * (y_hi - y_lo), 0.5 * (z_hi - z_lo))
+        let q = abs(p - mid) - half
+        (length(max(q, vec3(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0), plain())
     }
 }
 
@@ -693,6 +740,10 @@ impl Shaped for Board {
             exposure_of(1.0 / max(self.round, 1.0e-4))
         } else { 0.0 }
         (self.distance(p), story(edge))
+    }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        (self.distance(p), plain())
     }
 }
 
@@ -933,6 +984,18 @@ impl<A: Shaped, B: Shaped> Shaped for Joined<A, B> {
         } else { sb }
         (d, story)
     }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let (da, sa) = self.a.finish_story(p)
+        let (db, sb) = self.b.finish_story(p)
+        let near_seam = 0.5 * abs(da - db) < self.gap
+        let story = if near_seam {
+            Story { exposure: -1.0, depth: self.depth, piece: if da <= db { sa.piece } else { sb.piece } }
+        } else if da <= db {
+            sa
+        } else { sb }
+        (min(da, db), story)
+    }
 }
 
 // ---- folded -------------------------------------------------------------------------------------
@@ -1063,6 +1126,10 @@ impl<S: Shaped> Shaped for Folded<S> {
 
     fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
         self.part.shaped_within(self.fold(p), most)
+    }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        self.part.finish_story(self.fold(p))
     }
 }
 
@@ -1215,6 +1282,10 @@ impl<S: Shaped> Shaped for Placed<S> {
     fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
         self.part.shaped_within(self.local(p), most)
     }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        self.part.finish_story(self.local(p))
+    }
 }
 
 // ---- several ------------------------------------------------------------------------------------
@@ -1343,6 +1414,12 @@ impl<A: Shaped, B: Shaped> Shaped for Both<A, B> {
         let (db, sb) = self.b.shaped_within(p, lim)
         if da <= db { (da, sa) } else { (db, sb) }
     }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let (da, sa) = self.a.finish_story(p)
+        let (db, sb) = self.b.finish_story(p)
+        if da <= db { (da, sa) } else { (db, sb) }
+    }
 }
 
 // ---- grown --------------------------------------------------------------------------------------
@@ -1444,6 +1521,11 @@ impl<S: Shaped> Shaped for Grown<S> {
 
     fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) {
         let (d, s) = self.part.shaped_within(p, most + self.by)
+        (d - self.by, s)
+    }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let (d, s) = self.part.finish_story(p)
         (d - self.by, s)
     }
 }
@@ -1549,6 +1631,12 @@ impl<S: Shaped, R: Surface + StateHash + Eq> Shaped for Sheathed<S, R> {
         let (d, s) = self.part.shaped_within(p, most + self.thick)
         let rim = clamp(1.0 + r / max(self.thick, 1.0e-5), 0.0, 1.0)
         (self.sheet(d, r), Story { exposure: max(s.exposure, rim), ..s })
+    }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let (d, s) = self.part.finish_story(p)
+        let r = self.region.distance(p)
+        (self.sheet(d, r), s)
     }
 }
 

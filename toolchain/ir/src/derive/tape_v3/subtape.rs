@@ -173,34 +173,49 @@ impl TapeV3Pool {
         let pending = std::mem::take(&mut self.pending);
         for (pi, mut p) in pending.into_iter().enumerate() {
             let pset = &patch_sets[pi];
+            let orig_len = p.insts.len();
             let mut subtape_call_indices: Vec<u32> = Vec::new();
-            if !p.use_acc && !subtape_map.is_empty() && p.insts.len() >= BLOCK_LEN * 2 {
-                let mut new_insts: Vec<(u32, u32)> = Vec::with_capacity(p.insts.len());
-                let mut old_to_new: Vec<u32> = vec![0; p.insts.len()];
+            if !p.use_acc && !subtape_map.is_empty() && orig_len >= BLOCK_LEN * 2 {
+                let mut new_insts: Vec<(u32, u32)> = Vec::with_capacity(orig_len);
+                let mut old_to_new: Vec<u32> = vec![0; orig_len];
+                let mut dyn_steps = orig_len;
                 let mut i = 0usize;
-                while i < p.insts.len() {
-                    if i + BLOCK_LEN <= p.insts.len()
+                while i < orig_len {
+                    if i + BLOCK_LEN <= orig_len
                         && is_pure_subtape_slice(&p.insts[i..i + BLOCK_LEN], pset, i)
                     {
                         let hash = hash_insts(&p.insts[i..i + BLOCK_LEN]);
                         if let Some(&(sub_off, sub_len)) = subtape_map.get(&hash) {
-                            let call_idx = new_insts.len() as u32;
-                            new_insts.push((CALL_SUBTAPE, (sub_off << 16) | (sub_len & 0xFFFF)));
-                            subtape_call_indices.push(call_idx);
-                            self.subtape_calls_emitted += 1;
-                            self.insts_saved_by_subtapes += (BLOCK_LEN as u32).saturating_sub(1);
-                            i += BLOCK_LEN;
-                            continue;
+                            // Never let subtape call overhead push an in-budget finish tape past
+                            // `MAX_FIN_OPS` dynamic steps (which would truncate mid-tape on GPU).
+                            if orig_len > MAX_FIN_OPS as usize || dyn_steps + 1 <= MAX_FIN_OPS as usize {
+                                let call_idx = new_insts.len() as u32;
+                                new_insts.push((CALL_SUBTAPE, (sub_off << 16) | (sub_len & 0xFFFF)));
+                                subtape_call_indices.push(call_idx);
+                                dyn_steps += 1;
+                                i += BLOCK_LEN;
+                                continue;
+                            }
                         }
                     }
                     old_to_new[i] = new_insts.len() as u32;
                     new_insts.push(p.insts[i]);
                     i += 1;
                 }
-                for (idx, _) in &mut p.cap_patches {
-                    *idx = old_to_new[*idx as usize];
+                // Guard against compressing an over-budget (`> MAX_FIN_OPS` dynamic) tape into a
+                // compressed `<= MAX_FIN_OPS` static length, which would misroute it into the
+                // `MAX_FIN_OPS`-step `finish_binned_128_cs` interpreter and truncate mid-execution.
+                if orig_len > MAX_FIN_OPS as usize && new_insts.len() <= MAX_FIN_OPS as usize {
+                    subtape_call_indices.clear();
+                } else {
+                    let calls = subtape_call_indices.len() as u32;
+                    self.subtape_calls_emitted += calls;
+                    self.insts_saved_by_subtapes += calls * (BLOCK_LEN as u32).saturating_sub(1);
+                    for (idx, _) in &mut p.cap_patches {
+                        *idx = old_to_new[*idx as usize];
+                    }
+                    p.insts = new_insts;
                 }
-                p.insts = new_insts;
             }
             emit_wrapper_body(m, p, &subtape_call_indices);
         }

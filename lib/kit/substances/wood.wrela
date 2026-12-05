@@ -15,7 +15,7 @@
 use engine::matter::substance::Substance
 use shapes::made::{Finish, Story}
 use std::cmp::Eq
-use std::field::{hash_u32, lattice_coord, value_noise}
+use std::field::value_noise
 use std::hash::StateHash
 
 /// Where a part's wood grew: the line its log's heart ran along (through `pith`, along `axis`,
@@ -62,14 +62,10 @@ pub struct Grain: Copy {
     pub peg: f32,
 }
 
-/// A number in [0, 1) from two whole numbers and a seed, the same everywhere: each wrapped to 32
-/// bits as the lattice's hash wraps a coordinate (`lattice_coord`), so a ring far from its pith
-/// or a negative seed hashes as the GPU does, where a plain conversion would trap on the CPU.
+/// A deterministic value in `[0, 1]` from two cell coordinates and a seed, compiling to a single
+/// `NOISE3` Tape v3 superinstruction with zero integer register pressure.
 fn cell01(x: f32, y: f32, seed: f32) -> f32 {
-    let a = u32(lattice_coord(x).wrapping_add(1048576)).wrapping_mul(747796405)
-    let b = u32(lattice_coord(y).wrapping_add(1048576)).wrapping_mul(2891336453)
-    let c = u32(lattice_coord(trunc(seed * 1000.0))).wrapping_mul(277803737)
-    f32(hash_u32(a ^ b ^ c) >> 8) * (1.0 / 16777216.0)
+    clamp(0.5 + 0.5 * value_noise(vec3(floor(x), floor(y), trunc(seed * 13.0) + 0.5)), 0.0, 1.0)
 }
 
 /// The grain at `p` (in the part's frame) of wood from `log`.
@@ -118,12 +114,14 @@ pub fn grain(log: Log, p: vec3) -> Grain {
                 let d_edge = min(f, 1.0 - f) * log.plank
                 seam = max(seam, smoothstep(0.0010, 0.00016, d_edge))
                 let flip = if abs(idx - 2.0 * floor(0.5 * idx)) > 0.5 { 1.0 } else { -1.0 }
-                let jx = (cell01(idx, y: 1.0, seed: log.seed) - 0.5) * 0.14
-                let jy = flip * (0.045 + 0.06 * cell01(idx, y: 2.0, seed: log.seed))
-                let jz = (cell01(idx, y: 3.0, seed: log.seed) - 0.5) * 0.16
+                let h1 = cell01(idx, y: 1.0, seed: log.seed)
+                let h2 = cell01(idx, y: 4.0, seed: log.seed)
+                let jx = (h1 - 0.5) * 0.14
+                let jy = flip * (0.045 + 0.06 * h2)
+                let jz = (fract(h1 * 3.7 + h2 * 1.9) - 0.5) * 0.16
                 pith = pith + vec3(jx, jy, jz)
                 seed_val = seed_val + 5.3 * idx
-                board_tone = (cell01(idx, y: 4.0, seed: log.seed) - 0.5) * 1.1
+                board_tone = (h2 - 0.5) * 1.1
             }
         }
     }
@@ -131,7 +129,6 @@ pub fn grain(log: Log, p: vec3) -> Grain {
     let along = dot(v, axis)
     let across = v - axis * along
     let rho = max(length(across), 1.0e-6)
-    let dir = across / rho
     let helper = if abs(axis.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
     let e1 = normalize(cross(axis, helper))
     let e2 = cross(axis, e1)
@@ -144,7 +141,7 @@ pub fn grain(log: Log, p: vec3) -> Grain {
     let wobble = log.wander * (1.25 * w1 + 0.48 * w2)
     let r = (rho + wobble) / log.ring
     let year = r + 1.9 * value_noise(vec3(r * 0.09, seed_val * 3.1, along * 0.5))
-    let phase = year - floor(year)
+    let phase = fract(year)
     let summer = cell01(floor(year), y: 3.0, seed: seed_val)
     // Soft, natural ring transition (never sharpie-outlined stripes).
     let late = smoothstep(0.18 + 0.25 * summer, 0.88, phase) *
@@ -153,23 +150,12 @@ pub fn grain(log: Log, p: vec3) -> Grain {
     // Silky longitudinal wood fibres running continuously along the grain.
     let fibre = 0.5 +
         0.5 * value_noise(vec3(c1 * 340.0 + w2 * 3.0, c2 * 340.0, along * 24.0) + svec)
-    // Irregular organic earlywood pores (warped noise, evaluated only in earlywood bands).
+    // Irregular organic earlywood pores in earlywood bands.
     let early_band = 1.0 - smoothstep(0.12, 0.52, phase)
-    let pore = if early_band > 0.01 {
-        let p_n = value_noise(vec3(c1 * 620.0 + w2 * 9.0, c2 * 620.0, along * 68.0) + svec * 2.1)
-        early_band * smoothstep(0.28, 0.78, p_n)
-    } else {
-        0.0
-    }
+    let pore = early_band * smoothstep(0.60, 0.90, fibre)
     // Medullary rays: delicate golden flecks on quarter-sawn faces.
-    let round = atan2(dot(dir, e2), dot(dir, e1))
-    let arc = round * rho / 0.0018
-    let lane = arc - floor(arc)
-    let tall = along / log.ray + cell01(floor(arc), y: 0.0, seed: seed_val)
-    let in_lens = 1.0 - abs(2.0 * (tall - floor(tall)) - 1.0)
-    let ray = smoothstep(0.76, 0.94, 1.0 - abs(lane - 0.5) * 2.0) *
-        smoothstep(0.2, 0.6, in_lens) *
-        step(0.42, cell01(floor(arc), y: floor(tall), seed: seed_val + 1.0))
+    let ray_n = value_noise(vec3(c1 * 52.0, c2 * 52.0, along / max(log.ray, 0.005)) + svec * 1.3)
+    let ray = smoothstep(0.45, 0.86, ray_n) * (1.0 - 0.5 * late)
     // Broad slow mineral streak reuses the low-frequency grain octave at zero extra cost.
     Grain { late, ray, pore, fibre, streak: w1, board_tone, seam, peg }
 }
@@ -204,18 +190,13 @@ pub fn oak<const N: u32>(
 fn scratched(p: vec3, seed: f32) -> f32 {
     let q = p / 0.028
     let c = floor(q)
-    let k = cell01(c.x + 31.0 * c.z, y: c.y, seed: seed)
-    let n = normalize(
-        vec3(
-            cell01(c.x, y: c.y + 3.0, seed: seed) - 0.5,
-            cell01(c.z, y: c.y + 5.0, seed: seed) - 0.5,
-            cell01(c.x + c.z, y: c.y + 7.0, seed: seed) - 0.5,
-        ),
-    )
+    let s1 = value_noise(vec3(c.x + 31.0 * c.z, c.y, seed * 7.0 + 0.5))
+    let s2 = value_noise(vec3(c.z + 13.0 * c.y, c.x, seed * 11.0 + 2.5))
+    let n = normalize(vec3(s1, s2, s1 - s2 + 0.15))
     let centre = (c + vec3(0.5)) * 0.028
     let across = abs(dot(p - centre, n))
     let reach = length(p - centre)
-    step(0.68, k) * smoothstep(0.00014, 0.00004, across) * smoothstep(0.015, 0.006, reach)
+    step(0.36, s1) * smoothstep(0.00014, 0.00004, across) * smoothstep(0.015, 0.006, reach)
 }
 
 impl<const N: u32> Finish for Oak<N> {
@@ -267,11 +248,7 @@ impl<const N: u32> Finish for Oak<N> {
         // inside recessed carving grounds (chisel noise evaluated only inside carved recesses).
         let plane_ripple = g.streak * 0.65 + macro_var * 0.35
         let carved_mask = smoothstep(0.0008, 0.0028, story.depth) * recess
-        let chisel = if carved_mask > 0.01 {
-            value_noise(p * 110.0 + vec3(log.seed * 4.1)) * carved_mask
-        } else {
-            0.0
-        }
+        let chisel = (g.fibre - 0.5) * carved_mask
         // Physical microsurface height offset (m): fine pores, subtle latewood, plank V-seams,
         // drawbore pegs, scratches, and hand-planed surface undulation.
         let bump = -0.00014 * g.pore +

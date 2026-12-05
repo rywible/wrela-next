@@ -9,15 +9,21 @@
 // The book lies closed on its back cover, centred on the origin: spine toward -x, fore-edge
 // toward +x, head toward -z. Every number carries its physical unit and belongs to a named part.
 
+use engine::matter::substance::Substance
+use engine::matter::verify::verify_surface_soundness
 use kit::shapes::carve::{Cuts, cuts, draped_face, groove}
 use kit::shapes::craft::{Craft, MotifOps, lathe, pt, rail}
-use kit::shapes::made::Asset
+use kit::shapes::made::{Asset, Finish, Shaped, Story, plain}
 use kit::shapes::making::{board, running_z}
 use kit::shapes::ornament::rosette
-use kit::materials::{BRASS, LEATHER, PAPER}
-use kit::substances::brass::brass
-use kit::substances::leather::leather
-use kit::substances::paper::paper
+use kit::materials::LEATHER
+use kit::substances::brass::{Brass, brass}
+use kit::substances::leather::{Leather, leather}
+use kit::substances::paper::{Paper, paper}
+use std::cmp::Eq
+use std::derive::{Box3, Interval}
+use std::field::{Bound, Live, MapBox, PartName, Pruned, SlopeBox, Surface}
+use std::hash::StateHash
 use std::units::{cm, mm}
 
 /// Overall book dimensions (spine-to-fore-edge width, head-to-tail height, total thickness).
@@ -222,19 +228,102 @@ pub const PIECE_BRASS: u32 = 2
 pub const GATHERINGS: f32 = 2.2mm
 pub const LEATHER_WEAR: f32 = 0.65
 
+/// Multi-piece grimoire finish dispatching calfskin, deckled rag paper, and cast brass by
+/// `Story::piece` so the whole tome evaluates per-pixel in `finish_binned_cs`.
+pub struct TomeBinding: Copy + GpuData + Eq + StateHash {
+    pub cover: Leather,
+    pub leaf: Paper,
+    pub metal: Brass,
+}
+
+impl Finish for TomeBinding {
+    fn may_emit(self) -> bool {
+        false
+    }
+
+    fn may_micro(self) -> bool {
+        true
+    }
+
+    fn at(self, p: vec3, story: Story) -> Substance {
+        if story.piece == PIECE_PAGES {
+            self.leaf.at(p, story)
+        } else if story.piece == PIECE_BRASS {
+            self.metal.at(p, story)
+        } else {
+            self.cover.at(p, story)
+        }
+    }
+}
+
+/// Wraps the grimoire's full carved geometry with a compact analytic `finish_story` piece router
+/// so leather covers, deckled rag-paper gatherings, and cast brass fittings all shade per-pixel
+/// inside `finish_binned_cs` (`<= 1024` ops) without re-evaluating 14 sub-parts in the finish tape.
+struct TomeShell<S>: Copy + GpuData + Eq + StateHash {
+    part: S,
+}
+
+impl<S: Shaped> Surface for TomeShell<S> {
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, to: MapBox, live: Live, first: u32) -> SlopeBox {
+        self.part.slope_box(over, at, to, live, first)
+    }
+    fn interval_near(self, b: Box3) -> Interval { self.part.interval_near(b) }
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 { self.part.masked(p, live, first) }
+    fn pruned<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, stretch: f32, live: Live, first: u32) -> Pruned {
+        self.part.pruned(over, at, stretch, live, first)
+    }
+    @budget(work: 4096)
+    fn distance(self, p: vec3) -> f32 { self.part.distance(p) }
+    fn distance_within(self, p: vec3, most: f32) -> f32 { self.part.distance_within(p, most) }
+    fn parts(self) -> u32 { self.part.parts() }
+    fn part_at(self, p: vec3) -> (f32, u32) { self.part.part_at(p) }
+    fn part_distance(self, p: vec3, i: u32) -> f32 { self.part.part_distance(p, i) }
+    fn part_name(self, i: u32) -> PartName { self.part.part_name(i) }
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 { self.part.part_offset(p, i, by) }
+    fn bound(self) -> Bound { self.part.bound() }
+    fn lipschitz(self, near: f32) -> f32 { self.part.lipschitz(near) }
+}
+
+impl<S: Shaped> Shaped for TomeShell<S> {
+    fn shaped(self, p: vec3) -> (f32, Story) { self.part.shaped(p) }
+    fn shaped_within(self, p: vec3, most: f32) -> (f32, Story) { self.part.shaped_within(p, most) }
+    fn piece_of(self, part: u32) -> u32 { self.part.piece_of(part) }
+    fn shaped_part(self, p: vec3) -> (f32, Story, u32) { self.part.shaped_part(p) }
+    fn detail_at(self, p: vec3, part: u32, story: Story) -> (Story, f32) { self.part.detail_at(p, part, story) }
+
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let ay = abs(p.y)
+        let az = abs(p.z)
+        let in_boss = p.y > 0.5 * THICK - 1.5mm && length(vec2(p.x - (0.5 * JOINT + 4mm), p.z)) < 27mm
+        let in_corner = ay > 0.5 * THICK - BOARD - 2mm && p.x > 0.5 * WIDTH - 3.6cm && az > 0.5 * HEIGHT - 3.6cm
+        let in_clasp = p.x > 0.5 * WIDTH - 2.5cm && abs(az - 6.2cm) < 1.1cm
+        let is_brass = in_boss || in_corner || in_clasp
+        let is_pages = !is_brass && ay < 0.5 * THICK - BOARD - SKIN - 0.5mm && p.x > -0.5 * WIDTH + JOINT
+        let piece = if is_brass { PIECE_BRASS } else if is_pages { PIECE_PAGES } else { PIECE_LEATHER }
+        (0.0, Story { piece, ..plain() })
+    }
+}
+
 /// The grimoire in its antique oxblood-chestnut gilded calfskin, deckled rag paper and cast brass.
 pub fn grimoire() -> Asset {
-    let binding = covers()
-        .named_piece(PIECE_LEATHER, "covers")
-        .with_part(spine().named_piece(PIECE_LEATHER, "spine"))
-        .made(of: LEATHER, finish: leather(wear: LEATHER_WEAR, gild: 0.26, seed: 2.0))
-    let leaves = pages()
-        .named_piece(PIECE_PAGES, "pages")
-        .made(of: PAPER, finish: paper(stack: vec3(0.0, 1.0, 0.0), gathering: GATHERINGS))
-    let fittings = corners()
-        .named_piece(PIECE_BRASS, "corners")
-        .with_part(clasps().named_piece(PIECE_BRASS, "clasps"))
-        .with_part(boss().named_piece(PIECE_BRASS, "boss"))
-        .made(of: BRASS, finish: brass(tarnish: 0.68, verdigris: 0.10, seed: 2.0))
-    binding.union(leaves).union(fittings)
+    let body = TomeShell {
+        part: covers()
+            .named_piece(PIECE_LEATHER, "covers")
+            .with_part(spine().named_piece(PIECE_LEATHER, "spine"))
+            .with_part(pages().named_piece(PIECE_PAGES, "pages"))
+            .with_part(corners().named_piece(PIECE_BRASS, "corners"))
+            .with_part(clasps().named_piece(PIECE_BRASS, "clasps"))
+            .with_part(boss().named_piece(PIECE_BRASS, "boss")),
+    }
+    let fin = TomeBinding {
+        cover: leather(wear: LEATHER_WEAR, gild: 0.26, seed: 2.0),
+        leaf: paper(stack: vec3(0.0, 1.0, 0.0), gathering: GATHERINGS),
+        metal: brass(tarnish: 0.68, verdigris: 0.10, seed: 2.0),
+    }
+    body.made(of: LEATHER, finish: fin)
+}
+
+@test
+fn grimoire_shell_field_is_sound() {
+    verify_surface_soundness(TomeShell { part: pages() }, "tome_shell")
 }

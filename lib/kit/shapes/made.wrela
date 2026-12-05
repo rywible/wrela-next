@@ -65,6 +65,14 @@ pub trait Shaped: Surface + StateHash + Eq {
         self.shaped(p)
     }
 
+    /// Compact per-pixel finish proxy `(approx_distance, story)` for Tape v3 substance evaluation:
+    /// preserves piece routing, joinery seams, and macro shape envelopes without re-evaluating
+    /// multi-thousand-op carved relief motifs or multi-segment arc profiles already baked into the
+    /// distance atlas.
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        self.shaped_within(p, 1.0e30)
+    }
+
     /// Which piece part `part` (`part_at`'s numbering) is (`Story::piece`): 0 unless a `piece`
     /// says.
     fn piece_of(self, part: u32) -> u32 {
@@ -211,6 +219,11 @@ impl<S: Shaped> Shaped for Piece<S> {
         (d, Story { piece: self.k, ..s })
     }
 
+    fn finish_story(self, p: vec3) -> (f32, Story) {
+        let (d, s) = self.part.finish_story(p)
+        (d, Story { piece: self.k, ..s })
+    }
+
     fn piece_of(self, part: u32) -> u32 {
         self.k
     }
@@ -325,11 +338,12 @@ impl<S: Shaped, M: Finish> Surface for Dressed<S, M> {
 
 impl<S: Shaped, M: Finish> Field<Substance> for Dressed<S, M> {
     fn channels(self, p: vec3) -> Substance {
-        self.distance_and_channels(p).1
+        let (_, story) = self.shape.finish_story(p)
+        self.finish.at(p, story)
     }
 
     fn channels_filtered(self, p: vec3, width: vec3) -> Substance {
-        let (_, story) = self.shape.shaped_within(p, 1.0e30)
+        let (_, story) = self.shape.finish_story(p)
         std::derive::filtered(|pt: vec3| self.finish.at(pt, story), p, width)
     }
 

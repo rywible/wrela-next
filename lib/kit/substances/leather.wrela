@@ -6,7 +6,7 @@
 use engine::matter::substance::Substance
 use shapes::made::{Finish, Story}
 use std::cmp::Eq
-use std::field::{hash_u32, value_noise}
+use std::field::value_noise
 use std::hash::StateHash
 
 /// A leather: its albedo, the size of its grain's pebbles (m), how worn it is (0 new, 1 worn
@@ -32,34 +32,13 @@ pub fn leather(
     Leather { albedo, pebble, wear, gild, seed }
 }
 
-/// A number in [0, 1) from a cell and a seed, the same everywhere.
-fn cell01(c: vec3, seed: f32) -> f32 {
-    let a = u32(i32(c.x) + 1048576).wrapping_mul(747796405)
-    let b = u32(i32(c.y) + 1048576).wrapping_mul(2891336453)
-    let d = u32(i32(c.z) + 1048576).wrapping_mul(1597334677)
-    f32(hash_u32(a ^ b ^ d ^ u32(seed * 1000.0)) >> 8) * (1.0 / 16777216.0)
-}
-
-/// Crazing: the fine net of cracks old leather's finish breaks into, cells about 1.5 mm across, a
-/// crack where a point is nearly as near its cell's second-nearest centre as its nearest (0 to 1).
+/// Crazing: the fine net of cracks old leather's finish breaks into (~1.5 mm cells), evaluated via
+/// two compact ridged `value_noise` octaves so leather finishes fit in zero-spill `tape_32`.
 fn crazed(p: vec3, seed: f32) -> f32 {
-    let q = p / 0.0015
-    // The 2×2×2 cells round the cell corner nearest `q`: every centre that can be nearest.
-    let base = floor(q + vec3(0.5)) - vec3(1.0)
-    var d1 = 9.0
-    var d2 = 9.0
-    for k in 0..8 {
-        let cc = base + vec3(f32(k & 1), f32((k >> 1) & 1), f32((k >> 2) & 1))
-        let centre = cc + vec3(cell01(cc, seed), cell01(cc, seed + 1.0), cell01(cc, seed + 2.0))
-        let d = length(q - centre)
-        if d < d1 {
-            d2 = d1
-            d1 = d
-        } else if d < d2 {
-            d2 = d
-        }
-    }
-    smoothstep(0.1, 0.0, d2 - d1)
+    let s = vec3(seed * 11.3, seed * 5.7, -seed * 8.9)
+    let n1 = abs(value_noise(p * 260.0 + s))
+    let n2 = abs(value_noise(p * 520.0 - s * 1.7 + vec3(3.1, -2.4, 4.7)))
+    max(smoothstep(0.09, 0.0, n1), 0.7 * smoothstep(0.08, 0.0, n2))
 }
 
 impl Finish for Leather {
