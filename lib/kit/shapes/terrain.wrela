@@ -8,9 +8,8 @@
 use engine::matter::substance::{Substance, lambert}
 use engine::matter::verify::{prove_field_facts, verify_field_soundness}
 use materials::{BASALT, SAND}
-use nature::geology::{hex_basalt_cell, hex_basalt_step_height}
 use std::cmp::Eq
-use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, material_into, smin, value_noise}
+use std::field::{Bound, Field, FieldFacts, Material, Physical, Surface, material_into, value_noise}
 use std::hash::StateHash
 
 /// Aeolian wind-rippled quartz sand drift bank with optional spell-harvest slump crater.
@@ -138,25 +137,33 @@ pub fn basalt_strata(
 }
 
 impl Surface for BasaltStrata {
-    @budget(work: 128)
+    @budget(work: 160)
     fn distance(self, p: vec3) -> f32 {
         let q = p - self.center
         let r = length(q.xz)
-        let step_h = hex_basalt_step_height(q.xz, self.col_width, self.height * 0.24)
-        let falloff = 1.0 - smoothstep(self.radius * 0.45, self.radius, r)
-        let top_y = (self.height * 0.55 + step_h) * falloff
-        let d_strata = max((q.y - top_y) * 0.42, -0.45 - q.y)
-        // Talus scree contact apron smoothly grounding the ledge into the floor plane.
-        let d_talus = length(vec2(max(r - self.radius * 0.88, 0.0), max(abs(q.y) - 0.15, 0.0))) - 0.34
-        smin(max(d_strata, r - self.radius * 1.05), d_talus, 0.18)
+        // Angular coastal volcanic basalt headland with crisp stepped strata benches and ridged
+        // cliff fractures (replaces smooth rounded clay pillows with real geological rock faces).
+        let falloff = 1.0 - smoothstep(self.radius * 0.22, self.radius, r)
+        let n1 = value_noise(vec3(q.x * 0.34, 0.0, q.z * 0.34) + vec3(1.7, 0.0, -2.3))
+        let n2 = value_noise(vec3(q.x * 0.85, q.y * 0.45, q.z * 0.85) - vec3(3.1, 0.0, 1.9))
+        let n3 = value_noise(vec3(q.x * 2.1, q.y * 1.6, q.z * 2.1) + vec3(5.3, -2.1, 0.7))
+        let crag1 = 1.0 - abs(n1)
+        let crag2 = 1.0 - abs(n2)
+        let crag3 = 1.0 - abs(n3)
+        // Smoothly terraced basalt bedding ledges carved into the cliff slope.
+        let raw_h = self.height * (0.24 + 0.44 * crag1 * crag1 + 0.24 * crag2 + 0.11 * crag3) * falloff
+        let ledge_step = 0.075 * sin(q.y * 5.8 + 1.4 * n1)
+        let d_rock = max((q.y - raw_h + ledge_step) * 0.46, -0.55 - q.y)
+        let d_rad = r - self.radius * (0.92 + 0.14 * crag1)
+        max(d_rock, d_rad)
     }
 
     fn bound(self) -> Bound {
-        Bound::round(self.center + vec3(0.0, self.height * 0.3, 0.0), self.radius * 1.35 + 0.75, 0.38)
+        Bound::round(self.center + vec3(0.0, self.height * 0.4, 0.0), self.radius * 1.35 + 0.75, 0.38)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
-        1.60
+        1.85
     }
 }
 
@@ -173,25 +180,44 @@ impl Physical for BasaltStrata {
 impl Field<Substance> for BasaltStrata {
     fn channels(self, p: vec3) -> Substance {
         let q = p - self.center
-        let (d_hex, h_cell) = hex_basalt_cell(q.xz, self.col_width)
-        let joint = smoothstep(-0.08, 0.01, d_hex)
-        let rock_n = clamp(0.5 + 0.30 * value_noise(q * 3.8) + 0.20 * value_noise(q * 11.5), 0.0, 1.0)
-        let strata = clamp(0.5 + 0.5 * value_noise(vec3(q.x * 1.4, q.y * 6.5, q.z * 1.4)), 0.0, 1.0)
-        // Weathered sunlit coastal basalt & volcanic tuff (`0.14..0.34`, never crushing to pure black).
-        let base_c = mix(vec3(0.14, 0.135, 0.13), vec3(0.32, 0.29, 0.25), clamp(0.45 * h_cell + 0.35 * rock_n + 0.20 * strata, 0.0, 1.0))
-        var col = base_c * (1.0 - 0.38 * joint)
-        let moss_m = smoothstep(0.15, 0.65, value_noise(q * 2.1 + vec3(6.4))) * (0.25 + 0.75 * joint) * 0.55
-        col = mix(col, vec3(0.15, 0.22, 0.11), moss_m)
-        let wet = self.wetness * (1.0 - smoothstep(0.0, 0.45, q.y))
-        col = col * mix(1.0, 0.72, wet)
+        // Multi-scale coastal volcanic basalt & limestone cliff geology: organic warped strata
+        // ledges, ridged fracture faces, and fine mineral grit (zero regular grid lines).
+        let warp = 1.15 * value_noise(q * 0.42 + vec3(1.7, -0.9, 2.3))
+        let warp2 = 0.45 * value_noise(q * 1.25 - vec3(2.4, 1.1, -1.5))
+        let strata = value_noise(vec3(q.x * 0.55, q.y * 2.6 + warp + warp2, q.z * 0.55) + vec3(2.1))
+        let bed_crack = 1.0 - smoothstep(0.0, 0.14, abs(strata))
+        let face_n = value_noise(q * 1.15 + vec3(3.7, -1.2, 2.4))
+        let face_h = clamp(0.5 + 0.55 * face_n + 0.25 * warp2, 0.0, 1.0)
+        // Mid-scale & fine ridged rock cleavage (values centered in [-0.45, +0.45]).
+        let n_mid = value_noise(q * 2.8 + vec3(3.7, -1.2, 2.4))
+        let n_fine = value_noise(q * 8.2 - vec3(2.1, 3.4, -1.7))
+        let n_grit = value_noise(q * 22.0 + vec3(5.2))
+        let ridge = 1.0 - smoothstep(0.0, 0.16, abs(n_mid))
+        let micro_crack = 1.0 - smoothstep(0.0, 0.16, abs(n_fine))
+        let fiss = clamp(max(bed_crack * 0.85, max(ridge * 0.72, micro_crack * 0.45)), 0.0, 1.0)
+        // Coastal volcanic tuff & weathered limestone-basalt palette with strong tonal hierarchy.
+        let charcoal = vec3(0.032, 0.034, 0.036)
+        let slate = vec3(0.145, 0.138, 0.126)
+        let warm_rock = vec3(0.31, 0.265, 0.205)
+        var col = mix(slate, warm_rock, clamp(0.62 * face_h + 0.38 * (0.5 + n_mid), 0.0, 1.0))
+        col = mix(col, charcoal, clamp(0.84 * fiss + 0.28 * (0.5 - n_fine), 0.0, 0.94))
+        col = col * (0.86 + 0.28 * (0.5 + n_grit))
+        // Sparse dark coastal cliff lichen/moss clinging strictly inside horizontal bedding ledges.
+        let moss_n = smoothstep(0.04, 0.34, value_noise(q * 1.45 + vec3(6.4, -2.1, 3.8)))
+        let moss_amt = clamp(moss_n * (0.55 * bed_crack + 0.22 * ridge), 0.0, 0.68)
+        col = mix(col, vec3(0.055, 0.088, 0.040), moss_amt)
+        let wet = self.wetness * (1.0 - smoothstep(0.0, 0.55, q.y))
+        col = col * mix(1.0, 0.68, wet)
+        let rough = clamp(mix(0.86 - 0.22 * face_h + 0.14 * fiss + 0.12 * n_grit, 0.34, wet), 0.30, 0.98)
+        let bump = -0.055 * fiss + 0.030 * (face_h - 0.5) + 0.022 * n_mid + 0.014 * n_fine + 0.008 * n_grit
         Substance {
-            albedo: clamp(col, vec3(0.08), vec3(0.42)),
-            roughness: clamp(mix(0.84 - 0.12 * rock_n, 0.32, wet), 0.24, 0.95),
+            albedo: clamp(col, vec3(0.024), vec3(0.36)),
+            roughness: rough,
             ior: 1.52,
-            coat: 0.42 * wet,
-            micro: 0.38,
-            bump: -0.007 * joint + 0.0028 * (rock_n - 0.5) + 0.0014 * (strata - 0.5),
-            ..lambert(clamp(col, vec3(0.08), vec3(0.42)))
+            coat: 0.18 * wet,
+            micro: 0.88,
+            bump,
+            ..lambert(clamp(col, vec3(0.024), vec3(0.36)))
         }
     }
 

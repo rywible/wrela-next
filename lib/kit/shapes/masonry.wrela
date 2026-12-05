@@ -16,15 +16,13 @@ use shapes::made::{Finish, Story}
 use std::cmp::Eq
 use std::field::{
     Bound, Field, FieldFacts, Material, Physical, Surface, box_distance, cylinder_distance,
-    hash_u32, material_into, value_noise,
+    material_into, value_noise,
 }
 use std::hash::StateHash
 use std::math::PI
 
-fn hash01_2(ix: i32, iz: i32, seed: u32) -> f32 {
-    let a = u32(ix + 1048576).wrapping_mul(747796405)
-    let b = u32(iz + 1048576).wrapping_mul(2891336453)
-    f32(hash_u32(a ^ b ^ seed.wrapping_mul(1597334677)) >> 8) * (1.0 / 16777216.0)
+fn hash01_2(ix: f32, iz: f32, seed: f32) -> f32 {
+    clamp(0.5 + 0.5 * value_noise(vec3(ix, iz, seed * 0.37 + 0.5)), 0.0, 1.0)
 }
 
 /// Weathered limestone / travertine finish (`Finish`) driven by `Story` exposure and depth.
@@ -68,30 +66,32 @@ pub fn weathered_stone_at(
     let q = p + vec3(seed * 3.7, seed * 1.3, -seed * 2.1)
     let bed = value_noise(vec3(q.x * 1.6, q.y * 5.2, q.z * 1.6))
     let stain = value_noise(q * 0.85 + vec3(4.1, -1.7, 2.9))
-    let pit = value_noise(q * 11.0) * 0.65 + value_noise(q * 26.0 + vec3(7.3)) * 0.35
-    let fine = value_noise(q * 48.0 - vec3(2.4))
-    let warm_tint = mix(vec3(0.80, 0.74, 0.66), vec3(1.16, 1.05, 0.89), slab_h)
-    let ochre = mix(vec3(1.0), vec3(0.80, 0.66, 0.48), smoothstep(0.12, 0.78, stain) * 0.65)
-    let mineral = 0.78 + 0.24 * bed + 0.18 * pit
-    var col = base * warm_tint * ochre * mineral
+    let drip = value_noise(vec3(q.x * 4.5, q.y * 0.65, q.z * 4.5) - vec3(1.8))
+    let pit = value_noise(q * 12.0) * 0.65 + value_noise(q * 28.0 + vec3(7.3)) * 0.35
+    let fine = value_noise(q * 54.0 - vec3(2.4))
+    let warm_tint = mix(vec3(0.68, 0.64, 0.59), vec3(1.26, 1.14, 0.94), slab_h)
+    let ochre = mix(vec3(1.0), vec3(0.72, 0.58, 0.40), smoothstep(0.05, 0.72, stain) * 0.76)
+    let streak = mix(1.0, 0.68, smoothstep(0.22, 0.74, drip) * 0.62)
+    let mineral = 0.70 + 0.32 * bed + 0.28 * pit
+    var col = base * warm_tint * ochre * mineral * streak
     // Darken mortar joints, flutes, and pitted crevices with realistic dust/grime occlusion.
     let occ = clamp(cavity, 0.0, 1.0)
-    col = mix(col, base * vec3(0.24, 0.22, 0.19), occ * 0.82)
-    // Subtle lichen / dry crevice moss in shadowed hollows.
+    col = mix(col, base * vec3(0.15, 0.13, 0.11), occ * 0.88)
+    // Subtle lichen / dry crevice moss in shadowed hollows and weathered pockets.
     if moss > 0.01 {
-        let m_noise = smoothstep(0.15, 0.65, value_noise(q * 2.4 + vec3(9.1)))
-        let m_amt = clamp(moss * m_noise * (0.28 + 0.72 * occ), 0.0, 0.62)
-        col = mix(col, vec3(0.13, 0.18, 0.10), m_amt)
+        let m_noise = smoothstep(0.08, 0.54, value_noise(q * 2.4 + vec3(9.1)))
+        let m_amt = clamp(moss * m_noise * (0.35 + 0.65 * occ), 0.0, 0.72)
+        col = mix(col, vec3(0.085, 0.135, 0.06), m_amt)
     }
-    let rough = clamp(0.76 + 0.18 * occ + 0.14 * (0.5 - pit) + 0.06 * fine, 0.52, 0.97)
-    let bump = -0.022 * occ + 0.012 * pit + 0.005 * fine
+    let rough = clamp(0.72 + 0.22 * occ + 0.24 * (0.5 - pit) + 0.10 * fine, 0.36, 0.98)
+    let bump = -0.028 * occ + 0.026 * pit + 0.013 * fine
     Substance {
-        albedo: clamp(col, vec3(0.05), vec3(0.62)),
+        albedo: clamp(col, vec3(0.035), vec3(0.55)),
         roughness: rough,
         ior: 1.50,
-        micro: 0.65,
+        micro: 0.75,
         bump,
-        ..lambert(clamp(col, vec3(0.05), vec3(0.62)))
+        ..lambert(clamp(col, vec3(0.035), vec3(0.55)))
     }
 }
 
@@ -213,7 +213,7 @@ impl Surface for FlutedColumn {
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
-        1.55
+        1.70
     }
 }
 
@@ -281,17 +281,19 @@ fn flagstone_grid(xz: vec2, slab_size: f32) -> (f32, f32, f32) {
     let stagger = (row - 2.0 * floor(row * 0.5)) * 0.5
     let u = xz.x / slab_size + stagger
     let v = xz.y / slab_size
-    let ix = i32(floor(u))
-    let iz = i32(row)
-    let fx = abs(fract(u) - 0.5)
-    let fz = abs(fract(v) - 0.5)
-    let edge = max(fx, fz)
-    // Smooth 3.5 cm beveled stone chamfer dropping into an 8 mm recessed mortar joint.
-    let joint = smoothstep(0.445, 0.495, edge)
-    let h = hash01_2(ix, iz, 17)
-    // Slight per-tile settle (`±3.5 mm`), damped smoothly at joints so Lipschitz stays <= 1.08.
+    let ix = floor(u)
+    let iz = row
+    // Continuous periodic distance to stone slab joints (zero discontinuity at integers under
+    // Algebra 7 filtering, avoiding double-rail sawtooth artifacts).
+    let dx = abs(sin(3.14159265 * u)) / 3.14159265
+    let dz = abs(sin(3.14159265 * v)) / 3.14159265
+    let d_joint = min(dx, dz)
+    // Tight 2.2 cm hand-dressed flagstone chamfer dropping into a crisp 7 mm mortar seam.
+    let joint = smoothstep(0.036, 0.006, d_joint)
+    let h = hash01_2(ix, iz, 17.0)
+    // Slight per-tile settle (`±3.5 mm`), damped smoothly at joints so Lipschitz stays <= 1.12.
     let settle = (h - 0.5) * 0.007 * (1.0 - joint)
-    (joint * 0.0085, settle, h)
+    (joint * 0.0075, settle, h)
 }
 
 impl Surface for FlagstonePaving {
@@ -302,7 +304,8 @@ impl Surface for FlagstonePaving {
         let d_base = min(d_top, d_step)
         let near_top = smoothstep(0.28, 0.02, abs(p.y)) * smoothstep(self.radius + 0.15, self.radius - 0.25, length(p.xz))
         let (recess, settle, _) = flagstone_grid(p.xz, self.slab_size)
-        d_base + (recess - settle) * near_top
+        let stone_undul = 0.005 * value_noise(vec3(p.x * 3.8, 0.5, p.z * 3.8))
+        d_base + (recess - settle + stone_undul) * near_top
     }
 
     fn bound(self) -> Bound {
@@ -310,7 +313,7 @@ impl Surface for FlagstonePaving {
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
-        1.12
+        1.25
     }
 }
 
@@ -386,12 +389,24 @@ impl Surface for AshlarArch {
     @budget(work: 160)
     fn distance(self, p: vec3) -> f32 {
         let half_w = self.span * 0.78
-        let ruin_dip = 0.14 * sin(p.x * 1.9 + 0.4) * smoothstep(self.height - 0.65, self.height, p.y)
-        let d_wall = box_distance(
+        // Stepped broken coursed ashlar skyline built from real stone course boxes (exact SDF, ||grad|| = 1).
+        let base_h = self.height - 0.38
+        let d_wall_base = box_distance(
             p,
-            centre: vec3(0.0, self.height * 0.5, 0.0),
-            half: vec3(half_w, self.height * 0.5, self.thick * 0.5),
-        ) - 0.025 + ruin_dip
+            centre: vec3(0.0, base_h * 0.5, 0.0),
+            half: vec3(half_w, base_h * 0.5, self.thick * 0.5),
+        ) - 0.018
+        let d_crest_l = box_distance(
+            p,
+            centre: vec3(-half_w * 0.52, base_h + 0.16, 0.0),
+            half: vec3(half_w * 0.44, 0.20, self.thick * 0.5),
+        ) - 0.016
+        let d_crest_r = box_distance(
+            p,
+            centre: vec3(half_w * 0.58, base_h + 0.10, 0.0),
+            half: vec3(half_w * 0.36, 0.14, self.thick * 0.5),
+        ) - 0.016
+        let d_wall = min(d_wall_base, min(d_crest_l, d_crest_r))
         // Semicircular arch opening with proud impost ledge & keystone ring.
         let open_r = self.span * 0.38
         let spring_y = self.height * 0.54
@@ -402,19 +417,34 @@ impl Surface for AshlarArch {
         )
         let d_semi = max(length(vec2(p.x, p.y - spring_y)) - open_r, abs(p.z) - self.thick)
         let d_open = min(d_rect, d_semi)
-        // Moulded voussoir archivolts framing the opening.
+        // Carved impost cornice moulding where the arch springs from the piers.
+        let d_impost = box_distance(
+            p,
+            centre: vec3(0.0, spring_y - 0.04, 0.0),
+            half: vec3(half_w + 0.055, 0.075, self.thick * 0.5 + 0.055),
+        ) - 0.012
+        // Flush Romanesque radial voussoir joints around the semicircular arch ring (zero grazing
+        // protruding step so weathered stone edges stay clean without jagged outer-ring scallops).
         let r_arch = length(vec2(p.x, p.y - spring_y))
-        let d_vous = max(
-            abs(r_arch - (open_r + 0.14)) - 0.14,
-            max(abs(p.z) - (self.thick * 0.5 + 0.045), spring_y - p.y),
-        ) - 0.015
-        // Ashlar block joint grooves along horizontal courses.
+        let in_vous = p.y >= spring_y && r_arch >= open_r - 0.02 && r_arch <= open_r + 0.30
+        // Organic weathered stone chipping along masonry silhouettes (breaks laser-straight CAD edges).
+        let erode = 0.010 * value_noise(p * 3.6 + vec3(1.3, 0.7, -2.1)) +
+            0.004 * value_noise(p * 9.5 - vec3(2.7))
+        // Ashlar block joint grooves along horizontal courses (crisp 1.8 cm mortar joints).
         let cy = floor(p.y * 2.1)
         let cx_off = (cy - 2.0 * floor(cy * 0.5)) * 0.5
-        let jx = abs(fract(p.x * 1.15 + cx_off) - 0.5)
-        let jy = abs(fract(p.y * 2.1) - 0.5)
-        let joint = smoothstep(0.45, 0.495, max(jx, jy)) * 0.006
-        min(max(d_wall, -d_open) + joint, d_vous)
+        let jx = abs(sin(3.14159265 * (p.x * 1.15 + cx_off))) / 3.14159265
+        let jy = abs(sin(3.14159265 * (p.y * 2.1))) / 3.14159265
+        let j_wall = smoothstep(0.030, 0.005, min(jx, jy)) * 0.004
+        let j_vous = if in_vous {
+            let ang = atan2(p.y - spring_y, p.x) * (11.0 / 3.14159265)
+            let dj_ang = abs(sin(3.14159265 * ang)) / 3.14159265
+            let dj_rad = abs(r_arch - (open_r + 0.28))
+            max(smoothstep(0.045, 0.008, dj_ang), smoothstep(0.018, 0.003, dj_rad)) * 0.004
+        } else {
+            j_wall
+        }
+        max(min(d_wall, d_impost), -d_open) + j_vous + erode
     }
 
     fn bound(self) -> Bound {
@@ -429,7 +459,7 @@ impl Surface for AshlarArch {
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
-        1.55
+        1.70
     }
 }
 
@@ -445,13 +475,29 @@ impl Physical for AshlarArch {
 
 impl Field<Substance> for AshlarArch {
     fn channels(self, p: vec3) -> Substance {
-        let cy = i32(floor(p.y * 2.1))
-        let stagger = f32(cy & 1) * 0.5
-        let cx = i32(floor(p.x * 1.15 + stagger))
-        let jx = abs(fract(p.x * 1.15 + stagger) - 0.5)
-        let jy = abs(fract(p.y * 2.1) - 0.5)
-        let joint = smoothstep(0.44, 0.495, max(jx, jy))
-        let h = hash01_2(cx, cy, 41)
+        let open_r = self.span * 0.38
+        let spring_y = self.height * 0.54
+        let r_arch = length(vec2(p.x, p.y - spring_y))
+        let in_vous = p.y >= spring_y && r_arch >= open_r - 0.02 && r_arch <= open_r + 0.30
+        if in_vous {
+            // Radial voussoir wedge joints around the semicircular Romanesque arch ring.
+            let ang = atan2(p.y - spring_y, p.x) * (11.0 / 3.14159265)
+            let vi = floor(ang)
+            let dj_ang = abs(sin(3.14159265 * ang)) / 3.14159265
+            let dj_rad = abs(r_arch - (open_r + 0.28))
+            let j_v = max(smoothstep(0.045, 0.008, dj_ang), smoothstep(0.018, 0.003, dj_rad))
+            let hv = hash01_2(vi, 9.0, 67.0)
+            return weathered_stone_at(p, self.albedo, j_v, hv, self.moss, 7.3)
+        }
+        let cy = floor(p.y * 2.1)
+        let stagger = (cy - 2.0 * floor(cy * 0.5)) * 0.5
+        let ux = p.x * 1.15 + stagger
+        let uy = p.y * 2.1
+        let cx = floor(ux)
+        let jx = abs(sin(3.14159265 * ux)) / 3.14159265
+        let jy = abs(sin(3.14159265 * uy)) / 3.14159265
+        let joint = smoothstep(0.032, 0.005, min(jx, jy))
+        let h = hash01_2(cx, cy, 41.0)
         weathered_stone_at(p, self.albedo, joint, h, self.moss, 7.3)
     }
 

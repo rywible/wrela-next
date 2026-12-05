@@ -87,7 +87,7 @@ pub fn grain(log: Log, p: vec3) -> Grain {
         if log.breadboard > 0.0 && abs(along_orig) + seam_wobble > log.breadboard {
             let end_side = if along_orig > 0.0 { 1.0 } else { -1.0 }
             let d_joint = abs(abs(along_orig) + seam_wobble - log.breadboard)
-            seam = max(seam, smoothstep(0.0012, 0.00018, d_joint))
+            seam = max(seam, smoothstep(0.0044, 0.0006, d_joint))
             // Drawbore oak dowel pins 2.8 cm past the breadboard joint, one centered on each plank.
             if log.plank > 0.0 {
                 let u_peg = across_orig / log.plank
@@ -105,14 +105,15 @@ pub fn grain(log: Log, p: vec3) -> Grain {
         } else {
             if log.breadboard > 0.0 {
                 let d_joint = abs(abs(along_orig) + seam_wobble - log.breadboard)
-                seam = max(seam, smoothstep(0.0012, 0.00018, d_joint))
+                seam = max(seam, smoothstep(0.0044, 0.0006, d_joint))
             }
             if log.plank > 0.0 {
                 let u = (across_orig + seam_wobble) / log.plank
                 let idx = floor(u)
-                let f = u - idx
-                let d_edge = min(f, 1.0 - f) * log.plank
-                seam = max(seam, smoothstep(0.0010, 0.00016, d_edge))
+                // Continuous periodic distance to integer plank seams (zero discontinuity at seams
+                // under Algebra 7 scale-space filtering, unlike sawtooth `min(fract, 1-fract)`).
+                let d_edge = (abs(sin(3.14159265 * u)) / 3.14159265) * log.plank
+                seam = max(seam, smoothstep(0.0052, 0.0006, d_edge))
                 let flip = if abs(idx - 2.0 * floor(0.5 * idx)) > 0.5 { 1.0 } else { -1.0 }
                 let h1 = cell01(idx, y: 1.0, seed: log.seed)
                 let h2 = cell01(idx, y: 4.0, seed: log.seed)
@@ -121,7 +122,7 @@ pub fn grain(log: Log, p: vec3) -> Grain {
                 let jz = (fract(h1 * 3.7 + h2 * 1.9) - 0.5) * 0.16
                 pith = pith + vec3(jx, jy, jz)
                 seed_val = seed_val + 5.3 * idx
-                board_tone = (h2 - 0.5) * 1.1
+                board_tone = (h2 - 0.5) * 1.35
             }
         }
     }
@@ -176,12 +177,12 @@ pub struct Oak<const N: u32>: Copy + GpuData + Eq + StateHash {
 /// English walnut-oak finished in hand-rubbed beeswax (matte-satin, never plastic lacquer).
 pub fn oak<const N: u32>(
     logs: [Log; N],
-    early: vec3 = vec3(0.148, 0.088, 0.044),
-    late: vec3 = vec3(0.092, 0.052, 0.025),
-    finish: f32 = 0.62,
-    age: f32 = 0.65,
-    grime: f32 = 0.72,
-    use_: f32 = 0.65,
+    early: vec3 = vec3(0.145, 0.082, 0.036),
+    late: vec3 = vec3(0.026, 0.012, 0.005),
+    finish: f32 = 0.65,
+    age: f32 = 0.72,
+    grime: f32 = 0.78,
+    use_: f32 = 0.70,
 ) -> Oak<N> {
     Oak { logs, early, late, finish, age, grime, use_ }
 }
@@ -214,21 +215,21 @@ impl<const N: u32> Finish for Oak<N> {
         let log = self.logs[min(story.piece, N - 1)]
         let g = grain(log, p)
         var albedo = mix(self.early, self.late, g.late)
-        // Fine fibrous variation + board-to-board warm/cool timber diversity.
+        // Fine fibrous variation + rich board-to-board warm/cool timber & heartwood diversity.
         let piece_shift = cell01(log.seed, y: 0.0, seed: 9.0) - 0.5
         albedo = albedo *
-            (0.92 + 0.16 * g.fibre) *
-            (1.0 + 0.14 * piece_shift + 0.24 * g.board_tone + 0.14 * g.streak)
+            (0.88 + 0.24 * g.fibre) *
+            (1.0 + 0.20 * piece_shift + 0.52 * g.board_tone + 0.44 * g.streak)
         // Medullary rays catch subtle pale golden chatoyancy; earlywood pores hold dark aged wax.
-        albedo = mix(albedo, albedo * vec3(1.24, 1.18, 1.08), 0.7 * g.ray)
-        albedo = albedo * (1.0 - 0.44 * g.pore)
+        albedo = mix(albedo, albedo * vec3(1.28, 1.20, 1.08), 0.7 * g.ray)
+        albedo = albedo * (1.0 - 0.48 * g.pore)
         // Plank seams & drawbore end-grain oak dowel pegs darken authentically.
-        albedo = albedo * (1.0 - 0.48 * g.seam) * (1.0 - 0.36 * g.peg)
-        // Broad organic macro-patina: uneven centuries of hand oils, sunlight fade, subtle stains.
+        albedo = albedo * (1.0 - 0.72 * g.seam) * (1.0 - 0.48 * g.peg)
+        // Broad organic macro-patina: uneven centuries of hand oils, sunlight fade, dark tannin stains.
         let macro_var = value_noise(p * 2.6 + vec3(log.seed * 1.3))
         let blotch = g.streak
-        let patina = clamp(0.5 + 0.35 * macro_var + 0.25 * blotch, 0.0, 1.0)
-        albedo = albedo * mix(vec3(0.94, 0.90, 0.85), vec3(0.66, 0.55, 0.42), self.age * patina)
+        let patina = clamp(0.5 + 0.48 * macro_var + 0.34 * blotch, 0.0, 1.0)
+        albedo = albedo * mix(vec3(1.06, 1.00, 0.92), vec3(0.48, 0.38, 0.28), self.age * patina)
         // Floor-proximity grime near y = 0..5 cm (feet & lower mop wear).
         let floor_dust = smoothstep(0.06, 0.0, p.y) * 0.28 * self.grime
         albedo = albedo * (1.0 - floor_dust)
@@ -249,29 +250,30 @@ impl<const N: u32> Finish for Oak<N> {
         let plane_ripple = g.streak * 0.65 + macro_var * 0.35
         let carved_mask = smoothstep(0.0008, 0.0028, story.depth) * recess
         let chisel = (g.fibre - 0.5) * carved_mask
-        // Physical microsurface height offset (m): fine pores, subtle latewood, plank V-seams,
+        // Physical microsurface height offset (m): fine pores, latewood ridges, plank V-seams,
         // drawbore pegs, scratches, and hand-planed surface undulation.
-        let bump = -0.00014 * g.pore +
-            0.000032 * g.late +
-            0.000022 * g.fibre -
-            0.00024 * g.seam -
-            0.00008 * g.peg -
-            0.00011 * scratch -
-            0.000045 * chisel +
-            0.000042 * plane_ripple
-        // True beeswax satin roughness (no mirror car-paint clearcoat!): rubbed edges satin ~0.36,
-        // flat waxed boards ~0.48-0.58, open pores/crevices/dusty grounds matte ~0.78-0.90.
+        let bump = -0.00038 * g.pore +
+            0.00014 * g.late +
+            0.00007 * g.fibre -
+            0.0018 * g.seam -
+            0.00028 * g.peg -
+            0.00028 * scratch -
+            0.00012 * chisel +
+            0.00048 * plane_ripple
+        // True beeswax satin roughness (no mirror car-paint clearcoat!): rubbed edges satin ~0.28,
+        // hand-planed waxed boards ~0.38-0.66 with broad oil/patina sheen, seams/pores matte ~0.86.
         let rough = clamp(
-            0.55 -
-                0.18 * self.finish * (0.35 + 0.65 * rubbed) +
+            0.52 -
+                0.20 * self.finish * (0.30 + 0.70 * rubbed) +
                 0.24 * recess +
                 0.22 * g.pore +
-                0.22 * g.seam +
+                0.26 * g.seam +
                 0.24 * scratch +
-                0.10 * blotch +
+                0.18 * (patina - 0.5) -
+                0.12 * blotch +
                 0.12 * floor_dust -
                 0.08 * g.ray,
-            0.28,
+            0.24,
             0.94,
         )
         Substance {

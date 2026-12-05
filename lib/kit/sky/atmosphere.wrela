@@ -205,42 +205,37 @@ fn atmo_noise(p: vec2) -> f32 {
     )
 }
 
-fn atmo_fbm2(p: vec2) -> f32 {
-    let q = vec2(p.x * 1.92 - p.y * 0.72, p.x * 0.72 + p.y * 1.92) + vec2(13.7, -9.3)
-    0.66 * atmo_noise(p) + 0.34 * atmo_noise(q)
+fn atmo_fbm3(p: vec2) -> f32 {
+    let q1 = vec2(p.x * 1.92 - p.y * 0.72, p.x * 0.72 + p.y * 1.92) + vec2(13.7, -9.3)
+    let q2 = vec2(q1.x * 1.96 - q1.y * 0.68, q1.x * 0.68 + q1.y * 1.96) + vec2(-7.1, 11.4)
+    0.56 * atmo_noise(p) + 0.28 * atmo_noise(q1) + 0.16 * atmo_noise(q2)
 }
 
-/// Physically-lit 2-layer procedural atmospheric clouds evaluated inside `Sky::light(way)` so
-/// real-time irradiance/PMREM and path-traced references share identical cloud illumination
-/// while keeping `sky_bake_cs` well within the 50 ms GPU dispatch work guard.
+/// Physically-lit 3-octave cumulus clouds evaluated inside `Sky::light(way)` so real-time
+/// irradiance/PMREM and path-traced references share identical cloud illumination while staying
+/// well inside the 50 ms `sky_bake_cs` GPU dispatch work guard.
 fn atmo_clouds(sun_dir: vec3, sun_light: vec3, way: vec3, base_sky: vec3, weight: f32) -> vec3 {
     let elev = max(way.y, 0.025)
-    let horizon_fade = smoothstep(0.012, 0.14, way.y)
+    let horizon_fade = smoothstep(0.015, 0.16, way.y)
     let cos_s = dot(way, sun_dir)
-    let g_fwd = 0.72
+    let g_fwd = 0.70
     let hg_den = max(1.0 + g_fwd * g_fwd - 2.0 * g_fwd * cos_s, 0.04)
     let hg = (1.0 - g_fwd * g_fwd) / (4.0 * PI * hg_den * sqrt(hg_den))
-    let silver = clamp(hg * 1.15, 0.0, 2.2)
+    let silver = clamp(hg * 1.10, 0.0, 2.0)
 
-    let dome_t = 1.65 / (elev + 0.18)
-    let uv1 = way.xz * dome_t * 0.55 + vec2(1.4, -0.8)
-    let d1_raw = atmo_fbm2(uv1)
-    let cov1 = smoothstep(0.46, 0.78, d1_raw) * horizon_fade * weight
+    let dome_t = 1.85 / (elev + 0.22)
+    let uv0 = way.xz * dome_t * 0.65 + vec2(1.4, -0.8)
+    let w_n = atmo_noise(uv0 * 0.85 + vec2(4.2, -1.9)) - 0.5
+    let uv1 = uv0 + vec2(w_n * 0.55, -w_n * 0.45)
+    let d1_raw = atmo_fbm3(uv1)
+    let cov1 = smoothstep(0.47, 0.76, d1_raw) * horizon_fade * weight
     let sun_uv = normalize(vec2(sun_dir.x, sun_dir.z) + vec2(1.0e-4, 0.0))
-    let d1_sun = atmo_noise(uv1 + sun_uv * 0.24)
-    let lit1 = clamp(0.55 + 1.35 * (d1_raw - d1_sun) + 0.35 * (1.0 - cov1), 0.12, 1.0)
-    let sun_tint = sun_light * (0.28 + 0.26 * silver)
-    let amb_tint = base_sky * vec3(0.76, 0.84, 0.96) + vec3(0.06, 0.08, 0.12)
-    let col1 = mix(amb_tint * 0.72, sun_tint + amb_tint * 0.55, lit1)
-
-    let uv2 = way.xz * (2.8 / (elev + 0.28)) * vec2(0.45, 1.15) + vec2(-3.2, 2.1)
-    let w2 = atmo_noise(uv2 + vec2(d1_raw * 0.65, 0.0))
-    let cov2 = smoothstep(0.55, 0.86, w2) * 0.40 * horizon_fade * weight
-    let col2 = sun_tint * 0.85 + amb_tint * 0.45
-
-    var res = mix(base_sky, col2, cov2)
-    res = mix(res, col1, cov1 * 0.88)
-    res
+    let d1_sun = atmo_noise(uv1 + sun_uv * 0.22)
+    let lit1 = clamp(0.52 + 1.65 * (d1_raw - d1_sun) + 0.30 * (1.0 - cov1), 0.10, 1.0)
+    let sun_tint = sun_light * (0.30 + 0.24 * silver)
+    let amb_tint = base_sky * vec3(0.72, 0.80, 0.94) + vec3(0.05, 0.07, 0.11)
+    let col1 = mix(amb_tint * 0.68, sun_tint + amb_tint * 0.50, lit1)
+    mix(base_sky, col1, cov1 * 0.90)
 }
 
 impl Sky for Atmosphere {
