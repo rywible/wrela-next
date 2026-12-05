@@ -145,3 +145,99 @@ pub fn decay_rate(t60: f32) -> f32 {
 
 /// A fall of 60 dB, as the natural log of the amplitude's ratio: ln(1000).
 pub const FALL_60_DB: f32 = 6.9078
+
+// =================================================================================================
+// Phase 10: Procedural Modal Audio Tapes (4-Wide SIMD `AudioWorklet` Synthesis, Zero Allocations)
+// (`docs/plans/compiler-frontier.md` §17).
+// =================================================================================================
+
+/// One damped modal resonator mode inside a procedural `AudioTape`:
+/// `s_k(t) = amp * exp(-decay * t) * sin(2π * freq_hz * t + phase)`.
+pub struct ModalMode: Copy {
+    pub freq_hz: f32,
+    pub decay: f32,
+    pub amp: f32,
+    pub phase: f32,
+}
+
+/// Fixed-size zero-allocation procedural Audio Tape (`<= 8` modal resonators) synthesized in
+/// 4-wide `vec4` SIMD packets inside the `AudioWorklet` render quantum (`128` stereo samples).
+pub struct AudioTape: Copy {
+    pub len: u32,
+    pub pan: f32,
+    pub gain: f32,
+    pub modes: [ModalMode; 8],
+}
+
+pub fn empty_modal_mode() -> ModalMode {
+    ModalMode { freq_hz: 0.0, decay: 1.0, amp: 0.0, phase: 0.0 }
+}
+
+/// Derives a physical modal impact `AudioTape` directly from compiler-derived SDF properties
+/// (`mass_kg`, `radius_m`, `mean_curvature`, `stiffness_gpa`): larger/heavier shards automatically
+/// resonate at lower modal frequencies (`f_0 ∝ sqrt(E / m) / r`) with realistic harmonic overtones.
+pub fn modal_tape_from_sdf_inertia(
+    mass_kg: f32,
+    radius_m: f32,
+    mean_curvature: f32,
+    stiffness_gpa: f32,
+    pan: f32,
+) -> AudioTape {
+    let m = max(mass_kg, 0.01)
+    let r = max(radius_m, 0.01)
+    let e = max(stiffness_gpa, 1.0)
+    let curv_boost = 1.0 + 0.08 * clamp(abs(mean_curvature), 0.0, 10.0)
+    let f0 = clamp((85.0 * sqrt(e / m) / sqrt(r)) * curv_boost, 90.0, 3200.0)
+    let base_decay = clamp(2.5 + 1.8 / sqrt(m), 1.5, 24.0)
+    // Non-harmonic solid-plate/bar modal ratios (1.0, 2.756, 5.404, 8.933) for crystalline/stone rings.
+    var modes = [empty_modal_mode(); 8]
+    modes[0] = ModalMode { freq_hz: f0 * 1.000, decay: base_decay * 1.0, amp: 0.45, phase: 0.0 }
+    modes[1] = ModalMode { freq_hz: f0 * 2.756, decay: base_decay * 1.6, amp: 0.28, phase: 0.7 }
+    modes[2] = ModalMode { freq_hz: f0 * 5.404, decay: base_decay * 2.4, amp: 0.16, phase: 1.9 }
+    modes[3] = ModalMode { freq_hz: f0 * 8.933, decay: base_decay * 3.5, amp: 0.09, phase: 3.1 }
+    AudioTape { len: 4, pan: clamp(pan, -1.0, 1.0), gain: 1.0, modes }
+}
+
+/// Renders one complete Web Audio render quantum (`128` stereo samples at `48 kHz`) in **4-wide
+/// `vec4` SIMD packets (`32` iterations × `4` samples)** with **zero heap allocations**.
+@audio
+pub fn render_audio_tape_quantum(
+    tape: AudioTape,
+    t0: f32,
+    left: mut [f32],
+    right: mut [f32],
+) {
+    let dt = 1.0 / f32(SAMPLE_RATE)
+    let g_l = tape.gain * sqrt(0.5 * (1.0 - clamp(tape.pan, -1.0, 1.0)))
+    let g_r = tape.gain * sqrt(0.5 * (1.0 + clamp(tape.pan, -1.0, 1.0)))
+    let n_modes = min(tape.len, 8)
+    let tau: f32 = 6.2831853
+    for q in 0..(QUANTUM / 4) {
+        let base_i = q * 4
+        let tv = vec4(
+            t0 + f32(base_i + 0) * dt,
+            t0 + f32(base_i + 1) * dt,
+            t0 + f32(base_i + 2) * dt,
+            t0 + f32(base_i + 3) * dt,
+        )
+        var acc = vec4(0.0)
+        for m in 0..8 {
+            if m < n_modes {
+                let md = tape.modes[m]
+                let env = exp(tv * (-md.decay)) * md.amp
+                let ang = tv * (tau * md.freq_hz) + vec4(md.phase)
+                acc = acc + env * sin(ang)
+            }
+        }
+        let l4 = acc * g_l
+        let r4 = acc * g_r
+        left[base_i + 0] = l4.x
+        left[base_i + 1] = l4.y
+        left[base_i + 2] = l4.z
+        left[base_i + 3] = l4.w
+        right[base_i + 0] = r4.x
+        right[base_i + 1] = r4.y
+        right[base_i + 2] = r4.z
+        right[base_i + 3] = r4.w
+    }
+}

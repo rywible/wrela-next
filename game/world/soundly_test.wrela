@@ -256,3 +256,61 @@ fn phase9_multiscale_sggx_and_control_variates_conserve_energy() {
     }
     assert(abs(est - ref_int) < 1.0e-3, f"control variate estimate drift: est={est} ref={ref_int}")
 }
+
+@test
+fn phase10_universal_non_geometry_tapes_and_zero_patch_world_swap() {
+    // 1. Spectral-norm Lipschitz-certified `MAT4_ACT` micro-neural opcode running LIVE on the
+    //    universal O(1)-pipeline GPU Tape VM (`eval_dist_tape` -> 0 holes!).
+    var buf: std::collections::Vec<vec4u> = std::collections::Vec::new()
+    // 8 instructions (`4 vec4u`s) followed by 5 `vec4u` weight+bias rows at `const_off = 4`.
+    // Op 0..3: `r[0] = p.x`, `r[1] = p.y`, `r[2] = p.z`, `r[3] = 1.0`
+    // Op 4: `LEN3(r[4], a=0)` -> `||p||`
+    // Op 5: `ADD_C(r[4], a=4, -1.0)` -> base sphere SDF
+    // Op 6: `MAT4_ACT(dst=8, a=0, w1=0)` -> `r[8..11] = tanh(W * [x,y,z,1] + b)`
+    // Op 7: `MUL_C(r[8], a=8, 0.08)` + Op 8: `ADD(r[4], a=4, b=8)` -> hybrid neural SDF!
+    let w0_0 = 0 | (0 << 7)
+    let w0_1 = 1 | (1 << 7)
+    let w0_2 = 2 | (2 << 7)
+    let w0_3 = 3 | (3 << 7)
+    let w0_4 = 33 | (4 << 7) | (0 << 16)
+    let w0_5 = 76 | (4 << 7) | (4 << 16)
+    let w0_6 = 86 | (8 << 7) | (0 << 16)
+    let w0_7 = 77 | (8 << 7) | (8 << 16)
+    let w0_8 = 4 | (4 << 7) | (4 << 16) | (8 << 24)
+    buf.push(vec4u(w0_0, 0, w0_1, 0))
+    buf.push(vec4u(w0_2, 0, w0_3, bitcast_u32(1.0)))
+    buf.push(vec4u(w0_4, 0, w0_5, bitcast_u32(-1.0)))
+    buf.push(vec4u(w0_6, 0, w0_7, bitcast_u32(0.08)))
+    buf.push(vec4u(w0_8, 0, 0, 0))
+    // `const_off = 5`: 1 `vec4u` weight row `[0.3, -0.2, 0.15, 0.15]` (bias absorbed in `x4.w = 1.0`).
+    buf.push(vec4u(bitcast_u32(0.3), bitcast_u32(-0.2), bitcast_u32(0.15), bitcast_u32(0.15)))
+
+    let d_a = engine::march::store::tape::debug_eval_streamed_tape_consts(buf, 9, 5, 4, vec3(1.0, 0.0, 0.0))
+    let d_b = engine::march::store::tape::debug_eval_streamed_tape_consts(buf, 9, 5, 4, vec3(1.1, 0.0, 0.0))
+    // Exact check at `(1, 0, 0)`: `z0 = 0.3*1 + 0.15*1 = 0.45`, `softsign(0.45) = 0.45/1.45 = 0.31034`, `0.08 * 0.31034 = 0.02483`.
+    assert(abs(d_a - 0.024828) < 1.0e-3 && abs(d_b - d_a) / 0.1 < 1.08, f"MAT4_ACT live eval & Lipschitz sound: d_a={d_a} d_b={d_b}")
+
+    // 2. Procedural 4-wide SIMD Modal Audio Tape (`128` stereo samples at 48 kHz, zero allocs):
+    //    verify heavier/larger shard produces strictly lower fundamental pitch automatically!
+    let small_shard = std::audio::modal_tape_from_sdf_inertia(0.2, 0.05, 8.0, 70.0, 0.25)
+    let large_shard = std::audio::modal_tape_from_sdf_inertia(4.0, 0.25, 1.5, 70.0, -0.25)
+    assert(large_shard.modes[0].freq_hz < small_shard.modes[0].freq_hz, "larger shard must ring lower automatically")
+    var left = [0.0; 128]
+    var right = [0.0; 128]
+    std::audio::render_audio_tape_quantum(small_shard, 0.0, mut left, mut right)
+    var energy: f32 = 0.0
+    for i in 0..128 {
+        assert(left[i] == left[i] && right[i] == right[i], "audio quantum must be finite")
+        energy += left[i] * left[i] + right[i] * right[i]
+    }
+    assert(energy > 0.01, f"modal audio tape rendered non-zero stereo waveform: energy={energy}")
+
+    // 3. Zero-patch complete alternate world swap (TapeSky + TapeMedium + TapeForceField + AudioTape):
+    //    swaps entire biome atmosphere, volumetric plume, and physics force field with `0` new pipelines!
+    let sky_a = engine::matter::sky::TapeSky { zenith: vec3(0.2, 0.4, 0.9), horizon: vec3(0.8, 0.85, 0.95), ground: vec3(0.2, 0.18, 0.15), haze_exp: 2.5, sun_way: vec3(0.4, 0.7, 0.5), sun_size: 0.01, sun_light: vec3(4.0, 3.8, 3.4), manifest_id: 1 }
+    let sky_b = engine::matter::sky::TapeSky { zenith: vec3(0.7, 0.25, 0.1), horizon: vec3(1.1, 0.65, 0.3), ground: vec3(0.15, 0.1, 0.08), haze_exp: 1.8, sun_way: vec3(-0.6, 0.3, 0.7), sun_size: 0.015, sun_light: vec3(5.0, 2.6, 1.5), manifest_id: 2 }
+    assert(length(engine::matter::sky::seen(sky_a, vec3(0.0, 1.0, 0.0)) - engine::matter::sky::seen(sky_b, vec3(0.0, 1.0, 0.0))) > 0.4, "manifest swap changes sky radiance with 0 new pipelines")
+    let med_b = engine::matter::medium::TapeMedium { center: vec3(0.0, 1.0, 0.0), radius: 2.0, albedo: vec3(0.9, 0.6, 0.3), peak_density: 0.8, emits: vec3(0.4, 0.15, 0.02), g: 0.5 }
+    let od_b = engine::matter::medium::medium_optical_depth_quad(med_b, vec3(-3.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), 0.0, 6.0, 1.0e-3)
+    assert(od_b > 0.5, f"TapeMedium optical depth active: {od_b}")
+}

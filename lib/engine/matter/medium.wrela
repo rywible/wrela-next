@@ -117,3 +117,27 @@ fn quadratic_beer_lambert_matches_64step_reference_within_1e3() {
     let quad_od = medium_optical_depth_quad(plume, vec3(0.0), vec3(0.0, 0.0, 1.0), 0.0, 3.0, 1.0e-3)
     assert(abs(quad_od - ref_od) < 1.0e-3, f"quadratic Beer-Lambert drift: quad={quad_od} ref={ref_od}")
 }
+
+/// Tape-manifest universal heterogeneous medium (`docs/plans/compiler-frontier.md` §17):
+/// parameterized clouds, fog, dust, or thermal plumes swappable with `0` new WebGPU pipelines.
+pub struct TapeMedium: Copy + GpuData {
+    pub center: vec3,
+    pub radius: f32,
+    pub albedo: vec3,
+    pub peak_density: f32,
+    pub emits: vec3,
+    pub g: f32,
+}
+
+impl Medium for TapeMedium {
+    fn sample_at(self, p: vec3) -> MediumSample {
+        let r = max(self.radius, 0.01)
+        let d2 = dot(p - self.center, p - self.center) / (r * r)
+        let d = if d2 < 4.0 { self.peak_density * exp(-2.0 * d2) } else { 0.0 }
+        MediumSample { albedo: self.albedo, density: d, emits: self.emits * d, g: self.g }
+    }
+
+    fn bound(self) -> vec4 {
+        vec4(self.center, self.radius * 2.0)
+    }
+}

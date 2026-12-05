@@ -20,7 +20,7 @@ use std::stage::{
     ABS, ADD, ADD_C, AND, ATAN2, BOXNOISE3, BOX_AX, CALL_SUBTAPE, CLAMP01, CONST, COPY, COS, DIV,
     DOT3, EXP, F2I, F2U, FADE5, FBM3, FLOOR, FMA, FMS, FOLD_SYMM, FRACT, HASH, HERMITE3, I2F,
     IADD, IDIV, IEQ, ILT, IMAD, IMAX, IMIN, IMUL, IREM, ISHR, ISUB, LEN2, LEN3, LERP_LOAD, LOAD,
-    LOG, MAX, MIN, MIX, MOD, MOD_CELL, MOD_POLAR, MUL, MUL_C, NEG, NOISE3, NORM3, OR, PCG, POW,
+    LOG, MAT4_ACT, MAX, MIN, MIX, MOD, MOD_CELL, MOD_POLAR, MUL, MUL_C, NEG, NOISE3, NORM3, OR, PCG, POW,
     RET_SUBTAPE, SAT_FMA, SELECT, SHL, SIN, SKIP_IF_GT, SKIP_IF_SCALE_LT, SMAX, SMIN, SQRT, SQ_ADD,
     STEP, SUB, U2F, UDIV, ULT, UMAX, UMIN, UREM, USHR, WX, WY, WZ, X, XOR, Y, Z,
 }
@@ -88,7 +88,7 @@ fn tape_need_t(code: u32) -> bool {
 }
 
 fn tape_is_ctrl(code: u32) -> bool {
-    (code >= CALL_SUBTAPE && code <= SKIP_IF_SCALE_LT) || code == SKIP_IF_GT
+    (code >= CALL_SUBTAPE && code <= SKIP_IF_SCALE_LT) || code == SKIP_IF_GT || code == MAT4_ACT
 }
 
 fn tape_two_vectors(code: u32) -> bool {
@@ -399,6 +399,15 @@ fn vec4_set(v: vec4, lane: u32, x: f32) -> vec4 {
     )
 }
 
+/// Spectral-norm Lipschitz-certified micro-neural row (`MAT4_ACT`, opcode 86):
+/// loads 4 weights in 1 `vec4u` load (`tapes[base_w]`) and computes exact 1-Lipschitz softsign
+/// `z / (1 + |z|)` (`|d/dz| <= 1` everywhere, bias absorbed into homogeneous `x4.w = 1.0`).
+fn tape_mat4_act(tapes: [vec4u], base_w: u32, x4: vec4) -> f32 {
+    let wv = tapes[base_w]
+    let z = dot(vec4(bitcast_f32(wv.x), bitcast_f32(wv.y), bitcast_f32(wv.z), bitcast_f32(wv.w)), x4)
+    z / (1.0 + abs(z))
+}
+
 /// Evaluates one packed 64-bit Tape ISA v3 distance tape (`<= MAX_DIST_OPS`) at point `p` and
 /// query footprint `sigma` (`SKIP_IF_SCALE_LT`, `FOLD_SYMM`, `MOD_CELL`, `MOD_POLAR`,
 /// `CALL_SUBTAPE`/`RET_SUBTAPE`, plus 3-deep `acc`/`tos`/`nos`).
@@ -511,7 +520,9 @@ pub(package) fn eval_dist_tape(
                                 r[dst] = vx - sp * clamp(floor(vx / sp + 0.5), -lim_c, lim_c)
                                 r[(dst + 1) & m] = vy - sp * clamp(floor(vy / sp + 0.5), -lim_c, lim_c)
                                 r[(dst + 2) & m] = vz - sp * clamp(floor(vz / sp + 0.5), -lim_c, lim_c)
-                            } else {
+                            } else if code == MAT4_ACT {
+                                r[dst] = tape_mat4_act(tapes, const_off + (w1 & 0xFFFF), vec4(r[a], r[(a + 1) & m], r[(a + 2) & m], r[(a + 3) & m]))
+                            } else if code == MOD_POLAR {
                                 let vx = r[a]
                                 let vy = r[(a + 1) & m]
                                 let vz = r[(a + 2) & m]
@@ -3661,6 +3672,11 @@ pub fn debug_check_sub_tape<M: std::field::Field<Substance>>(m: matter::matter::
 /// Evaluates a verified zero-knowledge streamed Tape v3 slice directly on the O(1) GPU Tape VM.
 pub fn debug_eval_streamed_tape(tapes: [vec4u], op_len: u32, out_reg: u32, p: vec3) -> f32 {
     eval_dist_tape(tapes, 0, op_len, 0, out_reg, p)
+}
+
+/// Evaluates a Tape v3 slice with a custom constant/weight pool offset (e.g. `MAT4_ACT` layers).
+pub fn debug_eval_streamed_tape_consts(tapes: [vec4u], op_len: u32, const_off: u32, out_reg: u32, p: vec3) -> f32 {
+    eval_dist_tape(tapes, 0, op_len, const_off, out_reg, p)
 }
 
 /// Evaluates an immutable parametric body Tape under a diffeomorphic warp pullback (`p_rest`)

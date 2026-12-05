@@ -65,6 +65,7 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_spacetime_ccd4(),
         validate_hessian_and_implicit_ad(),
         validate_multiscale_and_control_variates(),
+        validate_mat4_act_lipschitz(),
     ]
 }
 
@@ -1202,6 +1203,54 @@ fn validate_multiscale_and_control_variates() -> PassValidationResult {
         max_abs_err: max_err,
         passed: ok,
         failure_detail: if ok { None } else { Some(format!("segs={segs} tau_err={tau_err} cv_err={cv_err}")) },
+    }
+}
+
+fn validate_mat4_act_lipschitz() -> PassValidationResult {
+    use crate::tape::{Mat4ActLayer, hybrid_mat4_lipschitz};
+    let l1 = Mat4ActLayer {
+        w: [
+            [0.45, -0.30, 0.25, 0.10],
+            [-0.20, 0.50, -0.15, 0.35],
+            [0.30, 0.15, -0.40, 0.20],
+            [-0.10, 0.25, 0.35, -0.45],
+        ],
+        b: [0.1, -0.2, 0.05, 0.15],
+    };
+    let lip = hybrid_mat4_lipschitz(1.0, 0.1, &[l1]);
+    let mut seed: u64 = 0x55AA_33CC_11EE_7799;
+    let mut next = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((((seed >> 32) as u32) as f32) * (1.0 / 4294967296.0)) * 2.0 - 1.0
+    };
+    let mut max_over = 0.0f64;
+    for i in 0..1024 {
+        let p = [next(), next(), next()];
+        let dp = [next() * 0.1, next() * 0.1, next() * 0.1];
+        let q = [p[0] + dp[0], p[1] + dp[1], p[2] + dp[2]];
+        let d = (dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]).sqrt();
+        if d > 1e-6 {
+            let fp = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0 + 0.1 * l1.eval([p[0], p[1], p[2], 1.0])[0];
+            let fq = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt() - 1.0 + 0.1 * l1.eval([q[0], q[1], q[2], 1.0])[0];
+            let over = ((fq - fp).abs() / d - lip).max(0.0) as f64;
+            max_over = max_over.max(over);
+            if over > 1e-4 {
+                return PassValidationResult {
+                    pass_name: "tape::mat4_act::lipschitz".into(),
+                    cases_checked: i,
+                    max_abs_err: max_over,
+                    passed: false,
+                    failure_detail: Some(format!("Lipschitz excess {over}")),
+                };
+            }
+        }
+    }
+    PassValidationResult {
+        pass_name: "tape::mat4_act::lipschitz".into(),
+        cases_checked: 1024,
+        max_abs_err: max_over,
+        passed: true,
+        failure_detail: None,
     }
 }
 

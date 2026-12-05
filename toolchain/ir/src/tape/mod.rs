@@ -104,6 +104,61 @@ pub enum OpCode {
     ModCell = 73,
     ModPolar = 74,
     SkipIfScaleLt = 75,
+    // Phase 10 spectral-norm Lipschitz-certified 4x4 micro-neural layer (`tanh` activation)
+    Mat4Act = 86,
+}
+
+/// One 4x4 micro-neural layer (`y = tanh(W * x + b)`) certified for hybrid Tape v3 fields.
+/// Because `|d/dz tanh(z)| <= 1`, the exact layer Lipschitz constant is bounded above by
+/// `min(sqrt(||W||_1 * ||W||_inf), ||W||_F)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Mat4ActLayer {
+    pub w: [[f32; 4]; 4],
+    pub b: [f32; 4],
+}
+
+impl Mat4ActLayer {
+    pub fn spectral_norm_upper(&self) -> f32 {
+        let mut norm_inf = 0.0f32;
+        let mut norm_1 = 0.0f32;
+        let mut frob2 = 0.0f32;
+        for i in 0..4 {
+            let mut row_sum = 0.0f32;
+            let mut col_sum = 0.0f32;
+            for j in 0..4 {
+                let v = self.w[i][j].abs();
+                row_sum += v;
+                col_sum += self.w[j][i].abs();
+                frob2 += v * v;
+            }
+            norm_inf = norm_inf.max(row_sum);
+            norm_1 = norm_1.max(col_sum);
+        }
+        (norm_1 * norm_inf).sqrt().min(frob2.sqrt())
+    }
+
+    #[inline]
+    pub fn eval(&self, x: [f32; 4]) -> [f32; 4] {
+        let mut y = [0.0f32; 4];
+        for i in 0..4 {
+            let z = self.w[i][0] * x[0]
+                + self.w[i][1] * x[1]
+                + self.w[i][2] * x[2]
+                + self.w[i][3] * x[3]
+                + self.b[i];
+            y[i] = z.tanh();
+        }
+        y
+    }
+}
+
+/// Certified total Lipschitz bound for a hybrid SDF `f_base(p) + gain * NN(p)` (`prod ||W_i||_2`).
+pub fn hybrid_mat4_lipschitz(base_lip: f32, gain: f32, layers: &[Mat4ActLayer]) -> f32 {
+    let mut prod = 1.0f32;
+    for l in layers {
+        prod *= l.spectral_norm_upper();
+    }
+    base_lip + gain.abs() * prod
 }
 
 impl OpCode {
@@ -1260,5 +1315,51 @@ mod tests {
         let got = eval_tape_v2(&compiled, [2.0, 3.0, 4.0], [0.0; 3])[0];
         let want = (2.0 + 1.0) * (3.0 + 2.0) + (4.0 + 3.0) * (2.0 + 4.0);
         assert!((got - want).abs() < 1e-5, "got={got} want={want}");
+    }
+
+    #[test]
+    fn mat4_act_spectral_norm_lipschitz_is_sound_with_zero_holes() {
+        let l1 = Mat4ActLayer {
+            w: [
+                [0.45, -0.30, 0.25, 0.10],
+                [-0.20, 0.50, -0.15, 0.35],
+                [0.30, 0.15, -0.40, 0.20],
+                [-0.10, 0.25, 0.35, -0.45],
+            ],
+            b: [0.1, -0.2, 0.05, 0.15],
+        };
+        let l2 = Mat4ActLayer {
+            w: [
+                [0.35, 0.25, -0.30, 0.15],
+                [-0.25, 0.40, 0.20, -0.30],
+                [0.15, -0.35, 0.45, 0.10],
+                [0.20, 0.10, -0.25, 0.40],
+            ],
+            b: [-0.05, 0.1, -0.1, 0.0],
+        };
+        let gain = 0.08f32;
+        let lip = hybrid_mat4_lipschitz(1.0, gain, &[l1, l2]);
+        let eval_hybrid = |p: [f32; 3]| -> f32 {
+            let base = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0;
+            let h1 = l1.eval([p[0], p[1], p[2], 1.0]);
+            let h2 = l2.eval(h1);
+            base + gain * h2[0]
+        };
+        // Verify Lipschitz inequality across 10,000 random point pairs (`|f(p) - f(q)| <= L * ||p - q||`).
+        let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((((seed >> 32) as u32) as f32) * (1.0 / 4294967296.0)) * 2.0 - 1.0
+        };
+        for _ in 0..10_000 {
+            let p = [next() * 1.5, next() * 1.5, next() * 1.5];
+            let dp = [next() * 0.2, next() * 0.2, next() * 0.2];
+            let q = [p[0] + dp[0], p[1] + dp[1], p[2] + dp[2]];
+            let dist = (dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]).sqrt();
+            if dist > 1e-6 {
+                let slope = (eval_hybrid(q) - eval_hybrid(p)).abs() / dist;
+                assert!(slope <= lip + 1e-4, "Lipschitz violation: slope={slope} > lip={lip}");
+            }
+        }
     }
 }
