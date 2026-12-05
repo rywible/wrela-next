@@ -33,7 +33,7 @@ use march::reflect::{ReflectAo, reflect_ao}
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
 use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
-use march::skylight::{SkyCache, sky_background, sky_cache, sky_irradiance, sky_specular}
+use march::skylight::{SkyCache, sky_background, sky_cache, sky_clouds, sky_irradiance, sky_specular}
 use picture::eye::{Eye, View, view}
 use picture::look::Look
 use picture::picture::{Picture, picture}
@@ -209,7 +209,8 @@ impl<M: Field<Substance>> Asked<M> {
             g += e * self.within(p + e * h)
         }
         if dot(g, g) > 1.0e-20 {
-            return normalize(g)
+            let gn = normalize(g)
+            return self.m.field.shade_normal(p, gn, max(across * 4.0, 1.0e-5))
         }
         came
     }
@@ -224,7 +225,8 @@ impl<M: Field<Substance>> Asked<M> {
             g += e * self.within_live(p + e * h, live)
         }
         if dot(g, g) > 1.0e-20 {
-            return normalize(g)
+            let gn = normalize(g)
+            return self.m.field.shade_normal(p, gn, max(across * 4.0, 1.0e-5))
         }
         came
     }
@@ -1279,14 +1281,16 @@ fn moving_finish<M: Field<Substance>>(
     if s.transmission > 0.01 {
         let emit_rad = s.given_off()
         let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
-        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0
+        let is_water = s.ior > 1.25 && s.ior < 1.38
+        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * (if is_water { 1.15 } else { 3.0 })
         let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
         if !has_emit && min_sigma > 2.2 {
             let ior = max(s.ior, 1.02)
             let (r_in, _) = snell(d, n, 1.0 / ior)
             let p_deep = p + r_in * (1.8 / min_sigma)
             let dv_box = max(max(occ_lo - p_deep, p_deep - occ_hi), vec3(0.0))
-            if occ_lo.x > occ_hi.x || dot(dv_box, dv_box) > 0.35 * 0.35 {
+            let shore_pad = if is_water { 3.5 } else { 0.35 }
+            if occ_lo.x > occ_hi.x || dot(dv_box, dv_box) > shore_pad * shore_pad {
                 if w.far_live(p_deep, live) < -0.20 {
                     deep_bulk = 1.0
                 }
@@ -1384,10 +1388,10 @@ fn sample_sun_half_vis(
     let fy = (f32(y) - f32(oy)) * 0.5
     let uv = vec2((fx + 0.5) / f32(hw), (fy + 0.5) / f32(hh))
     let s_bil = sun_vis.sample_level(smp, uv, 0.0)
-    if s_bil.x >= 0.999 {
+    if s_bil.x >= 0.999 && abs(s_bil.y - at_w) < max(0.08 * at_w, 0.08) {
         return 1.0
     }
-    if s_bil.x <= 0.001 && s_bil.y > 0.01 {
+    if s_bil.x <= 0.001 && s_bil.y > 0.01 && abs(s_bil.y - at_w) < max(0.08 * at_w, 0.08) {
         return 0.0
     }
     let x0 = i32(floor(fx))
@@ -1690,18 +1694,30 @@ fn lit<M: Field<Substance>>(
             return vec4(min(max(behind, vec3(0.0)), vec3(60000.0)), 0.0)
         }
         let n_b = at.xyz
-        let max_dp2 = max(dot(dpx, dpx), dot(dpy, dpy))
-        if (abs(dhx) + abs(dhy) > 1.0e-7) && max_dp2 < 25.0 * fp_in * fp_in {
+        let ndv_b = abs(dot(d, n_b))
+        let graze_w = smoothstep(0.14, 0.44, ndv_b)
+        let dpx2 = dot(dpx, dpx)
+        let dpy2 = dot(dpy, dpy)
+        let max_dp2 = max(dpx2, dpy2)
+        if graze_w > 0.01 && (abs(dhx) + abs(dhy) > 1.0e-7) && max_dp2 < 16.0 * fp_in * fp_in {
             let r1 = cross(dpy, n_b)
             let r2 = cross(n_b, dpx)
             let det = dot(dpx, r1)
-            if abs(det) > 1.0e-12 {
-                let sg = (r1 * dhx + r2 * dhy) / det
+            let area_est = sqrt(max(dpx2 * dpy2, 0.0))
+            if abs(det) > max(1.0e-9, 0.22 * area_est) {
+                var sg = (r1 * dhx + r2 * dhy) / det
                 let sg2 = dot(sg, sg)
                 if sg2 > 1.0e-12 && sg2 < 1.0e8 {
-                    // Band-limit screen-space quad derivatives so sub-pixel wood pores and leather
-                    // pebbles add crisp tactile relief without 45-degree quad-aliasing spikes.
-                    m_tilt += pack_tilt(n_b, sg * 0.35)
+                    // Clamp extreme quad-derivative spikes and fade smoothly at grazing silhouettes
+                    // to eliminate 2x2 black bump speckles on steep dunes and curved slopes.
+                    if sg2 > 6.25 {
+                        sg = sg * (2.5 / sqrt(sg2))
+                    }
+                    m_tilt += pack_tilt(n_b, sg * (0.35 * graze_w))
+                    let mt2 = dot(m_tilt, m_tilt)
+                    if mt2 > 0.5184 {
+                        m_tilt = m_tilt * (0.72 / sqrt(mt2))
+                    }
                 }
             }
         }
@@ -1864,7 +1880,7 @@ fn lit<M: Field<Substance>>(
     }
     let refl = ns * (2.0 * dot(ns, to)) - to
     let sky_irr = sky_irradiance(sky_maps, smp, sky_n)
-    let sky_gl = if s.spec_weight() > 1.0e-5 {
+    let sky_gl_raw = if s.spec_weight() > 1.0e-5 {
         if s.roughness >= 0.78 && s.metallic < 0.01 {
             sky_irr * (1.0 / PI)
         } else {
@@ -1872,6 +1888,11 @@ fn lit<M: Field<Substance>>(
         }
     } else {
         vec3(0.0)
+    }
+    let sky_gl = if s.roughness < 0.28 && refl.y > 0.015 && s.spec_weight() > 1.0e-5 {
+        mix(sky_gl_raw, sky_clouds(star, refl, sky_gl_raw), clamp(1.0 - s.roughness * 3.2, 0.0, 1.0))
+    } else {
+        sky_gl_raw
     }
     let sky_sh = if s.coat > 1.0e-4 {
         if s.roughness <= 0.08 && s.spec_weight() > 1.0e-5 {
@@ -1888,11 +1909,16 @@ fn lit<M: Field<Substance>>(
         let diff_keep = (1.0 - clamp(s.metallic, 0.0, 1.0)) * (1.0 - clamp(s.transmission, 0.0, 1.0))
         e += caustic_irr * (s.albedo * (diff_keep / PI))
     }
-    // Subtle Rayleigh/Mie aerial perspective on distant geometry (> 14 m) when full lighting is active.
-    if rc_on != 0 && at.w > 14.0 {
-        let aerial_t = 1.0 - exp(-max(at.w - 14.0, 0.0) * 0.0020)
-        let aerial_sky = sky_irr * (1.0 / PI)
-        e = mix(e, aerial_sky, clamp(aerial_t, 0.0, 0.55))
+    // Directional Rayleigh/Mie aerial perspective on distant geometry (> 16 m) when full lighting
+    // is active: blends toward the directional horizon sky + warm golden Mie forward-scattering
+    // around the sun with gentle sea-level marine mist stratification for crisp depth separation.
+    if rc_on != 0 && at.w > 16.0 {
+        let elev_k = 0.55 + 0.45 * exp(-max(p.y, 0.0) * 0.045)
+        let aerial_t = 1.0 - exp(-max(at.w - 16.0, 0.0) * (0.0036 * elev_k))
+        let h_dir = normalize(vec3(d.x, max(d.y, 0.035), d.z))
+        let mie_fwd = pow(max(dot(d, star.way), 0.0), 6.0)
+        let aerial_sky = sky_specular(sky_maps, smp, h_dir, 0.14) + star.light * (0.045 * mie_fwd)
+        e = mix(e, aerial_sky, clamp(aerial_t, 0.0, 0.68))
     }
     let needs_refract = s.transmission > 0.01 && !deep_bulk
     if has_med && !needs_refract {
@@ -2009,12 +2035,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
         return vec4(base.xyz, 0.0)
     }
     let d = v.ray(pixel.position.xy)
-    var n = at.xyz
     let p = v.at + d * at.w
     let fp = footprint(v) * at.w
     let live = if use_live { read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw) } else { ALL_LIVE }
     let w_id = if given && two { which.load(x, y) } else { 0 }
     let from_store = given && (!two || (w_id != 0 && w_id != 0xFFFFFFFF))
+    let bm_r = if given && !(two && w_id == 0xFFFFFFFF) { gbuf.load(x, y, GBUF_N) } else { vec4(0.0) }
+    var n = if dot(bm_r.yz, bm_r.yz) > 1.0e-8 { apply_tilt(at.xyz, bm_r.yz, -d) } else { at.xyz }
     let s = if given {
         gbuffer_substance(gbuf, x, y)
     } else {
@@ -2022,7 +2049,8 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     }
     let trans = clamp(s.transmission, 0.0, 1.0)
     let ior = max(s.ior, 1.001)
-    if ior > 1.25 && ior < 1.38 && two {
+    let is_water = ior > 1.25 && ior < 1.38
+    if is_water && two {
         let d_sol = occ.distance(p)
         if d_sol > 0.0005 && d_sol < 0.09 {
             let g_sol = refract_normal_occ(occ, p, d_sol, 0.015)
@@ -2038,7 +2066,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     let emit_rad = s.given_off()
     let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
     let is_shimmer = ior < 1.04 && !has_emit
-    let sigma_a = if is_shimmer { vec3(0.0) } else { -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0 }
+    let sigma_a = if is_shimmer { vec3(0.0) } else if is_water { -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 1.15 } else { -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0 }
     let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
     // On glowing transmissive pixels (e.g. cooling molten glass branch / hot shards, ~1-2% of
     // screen), read the exact surface/core thermal profile once so volumetric internal blackbody
@@ -2058,15 +2086,20 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     // 6 steps for cold dielectrics / low-IOR refractive spell envelopes).
     let (r_in, _) = snell(d, n, 1.0 / ior)
     // Fast 1-step deep absorbing bulk early-out (e.g. open deep ocean away from solid shore):
-    // uses `occ.distance(p_deep) > 0.35` so deep ocean tiles inside the arena bounding box also
-    // exit in 1 step while shallow shore water and thin glass still march fully.
+    // keeps shallow coastal water (`<= 3.5 m` from solid shoreline) marching for real Beer-Lambert
+    // seabed refraction while open deep ocean returns physical oceanic in-scattering + Fresnel.
     if !has_emit && min_sigma > 2.2 && !(from_store && two) {
         let probe_d = 1.8 / min_sigma
         let p_deep = p + r_in * probe_d
-        if !two || occ.distance(p_deep) > 0.35 {
+        let shore_pad = if is_water { 3.5 } else { 0.35 }
+        if !two || occ.distance(p_deep) > shore_pad {
             let dv_deep = if use_live { w.far_live(p_deep, live) } else { w.within(p_deep) }
             if dv_deep < -0.20 {
                 var deep_col = base.xyz
+                if is_water {
+                    let sky_up = sky_irradiance(sky_maps, smp, vec3(0.0, 1.0, 0.0))
+                    deep_col += s.albedo * (sky_up * (0.14 * (1.0 - f_in) * trans))
+                }
                 if has_med {
                     let (m_add, m_tr) = sample_medium_bilateral(med_tex, med_depth, x, y, at.w)
                     deep_col = deep_col * m_tr + m_add
@@ -2086,15 +2119,32 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     var n_exit = vec3(0.0, 1.0, 0.0)
     var r_out = r_in
     var exited = false
+    var hit_submerged = false
+    var sub_dv: f32 = 0.0
     var bounces: u32 = 0
     var vol_rad = vec3(0.0)
     var vol_trans = vec3(1.0)
-    let max_int_steps: u32 = if has_core { 10 } else if is_shimmer { 4 } else { 6 }
-    // 1-2. Single flat interior march + volumetric blackbody integration + thermal GRIN + TIR.
-    // Constant-bounded `for` loop + single normal site keep static pipeline weight far below 300k.
+    let max_int_steps: u32 = if has_core { 10 } else if is_shimmer { 4 } else if is_water { 8 } else { 6 }
+    // 1-2. Single flat interior march + volumetric blackbody integration + thermal GRIN + TIR
+    // + submerged shoreline seabed detection inside coastal water (`is_water && two`).
     for is_step in 0..10 {
         if is_step >= max_int_steps {
             break
+        }
+        if is_water && two && !from_store && !has_emit {
+            let d_sub = occ.distance(p_cur)
+            if d_sub <= max(fp * 1.8, 0.025) {
+                hit_submerged = true
+                sub_dv = d_sub
+                break
+            }
+            let adv_w = clamp(min(d_sub * 0.85, 0.72), 0.08, 0.72)
+            p_cur += cur_dir * adv_w
+            thick += adv_w
+            if thick > 4.6 {
+                break
+            }
+            continue
         }
         let dv = if store_trans && from_store && two {
             occ.distance(p_cur)
@@ -2173,12 +2223,12 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
 
     // 3. Trace refracted exit ray through both stored and moving scenes in <= 10 steps, skipping
     // `occ.distance` completely whenever the exit ray misses `occ`'s bounding sphere.
-    let o_bg = p_cur + n_exit * max(fp * 2.0, 0.006)
+    let o_bg = if hit_submerged { p_cur } else { p_cur + n_exit * max(fp * 2.0, 0.006) }
     var t_bg: f32 = 0.0
-    var hit_bg = false
-    var dv_bg: f32 = 0.0
+    var hit_bg = hit_submerged
+    var dv_bg: f32 = sub_dv
     var hit_moving = false
-    if exited {
+    if exited && !hit_submerged {
         var occ_t_lo: f32 = 1.0e30
         var occ_t_hi: f32 = -1.0
         if two {
@@ -2281,6 +2331,10 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             disp_sky += refract_sky(sky_maps, smp, star, dir_b, rough_bg) * spectral_band_rgb(bnd)
         }
         bg_rad = disp_sky
+    } else if is_water {
+        // Open deep ocean (did not reach seabed within 4.6 m): physical oceanic volumetric scatter.
+        let sky_up = sky_irradiance(sky_maps, smp, vec3(0.0, 1.0, 0.0))
+        bg_rad = s.albedo * (sky_up * 0.20)
     } else if thick * min_sigma <= 4.0 {
         // Unexited interior ray or low-IOR air/shockwave envelope: evaluate sky refraction once
         // (grazing unexited air envelopes continue along `d` to avoid grazing silhouette seams).

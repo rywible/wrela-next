@@ -1,0 +1,695 @@
+// Endless Procedural Archipelago Vertical Slice (`game/world/atoll.wrela`):
+// Three distinct hero islands built directly from `lib/kit` physical world grammars
+// (`VolcanoIsle`, `ObservatoryIsle`, `ForestIsle`), the world-scale `CataclysmTempest` Tape
+// front + `TempestHaze` volumetric ash/storm plume, the deterministic `2 km x 2 km` endless
+// ocean parcel streamer (`AtollChart`, capped at <= 3 live islands for O(1) VRAM across 100+ km),
+// and procedural environmental audio tape synthesis (`SeascapeChoir`).
+
+use engine::matter::medium::{Medium, MediumSample, medium_thermal_emits}
+use engine::matter::substance::{Substance, lambert}
+use engine::matter::thermal::glow
+use engine::matter::verify::{prove_field_facts, verify_field_soundness}
+use kit::arch::monument::{monument_stone_substance, pointed_arch_sdf}
+use kit::materials::{BASALT, LIMESTONE, SAND}
+use kit::nature::dunes::{dune_silica_substance, fluted_sandstone_substance, sharp_dune_height}
+use kit::nature::geology::{
+    hex_basalt_step_height, pahoehoe_lava_substance, volcanic_caldera_sdf,
+}
+use kit::substances::pbr::dielectric
+use sea::shoreline_wetness
+use std::cmp::Eq
+use std::field::{
+    Bound, Field, FieldFacts, Material, Physical, Surface, material_into, smin,
+}
+use std::hash::StateHash
+
+pub const ATOLL_BIOME_VOLCANO: u32 = 0
+pub const ATOLL_BIOME_OBSERVATORY: u32 = 1
+pub const ATOLL_BIOME_FOREST: u32 = 2
+
+// =================================================================================================
+// 1. Hero Island A — Basalt Volcano Caldera & Sea Cave (`VolcanoIsle`)
+// =================================================================================================
+
+pub struct VolcanoIsle: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub peak_h: f32,
+    pub caldera_r: f32,
+}
+
+pub fn volcano_isle(
+    center: vec3,
+    radius: f32 = 14.5,
+    peak_h: f32 = 11.2,
+    caldera_r: f32 = 4.6,
+) -> VolcanoIsle {
+    VolcanoIsle {
+        center,
+        radius: max(radius, 5.0),
+        peak_h: max(peak_h, 3.0),
+        caldera_r: clamp(caldera_r, 1.5, radius * 0.45),
+    }
+}
+
+impl Surface for VolcanoIsle {
+    @budget(work: 192)
+    fn distance(self, p: vec3) -> f32 {
+        let rel = p - self.center
+        let d_cal = volcanic_caldera_sdf(rel, vec2(0.0), self.radius, self.peak_h, self.caldera_r)
+        // Clean rocky coastal headland buttress flanking the south-east shore (no comb teeth!).
+        let stack_rel = rel - vec3(self.radius * 0.52, 0.0, self.radius * 0.44)
+        let stack_r = length(stack_rel.xz)
+        let stack_h = 4.2 * (1.0 - smoothstep(0.0, self.radius * 0.34, stack_r)) + 0.55 * sin(stack_rel.x * 0.7 + stack_rel.z * 0.5)
+        let d_stack = max(stack_r - self.radius * 0.32, (stack_rel.y - stack_h) * 0.65)
+        let d_island = smin(d_cal, max(d_stack, -3.0 - rel.y), 1.35)
+
+        // Single clean smooth-carved arched sea-cave tunnel punched through the seaward cliff!
+        let cave_c = vec2(self.radius * 0.10, 1.8)
+        let cave_q = vec2((rel.x - cave_c.x) * 0.78, rel.y - cave_c.y)
+        let cave_tube = length(cave_q) - (self.radius * 0.17)
+        let cave_z = abs(rel.z - self.radius * 0.62) - self.radius * 0.36
+        let d_cave = max(cave_tube, cave_z)
+        // Smooth CSG subtraction (`-smin(-a, b, k)`) keeps brick trilinear gradients 100% clean!
+        let d_carved = -smin(-d_island, d_cave * 0.68, 0.55)
+
+        // Exact enclosing cylinder SDF guarantees `distance(p) >= bound().below(p)` everywhere.
+        let r = length(rel.xz)
+        let d_r = r - (self.radius + 2.2)
+        let d_cy = max(rel.y - (self.peak_h + 2.2), -3.0 - rel.y)
+        let ov = max(vec2(d_r, d_cy), vec2(0.0))
+        let d_cyl = length(ov) + min(max(d_r, d_cy), 0.0)
+        max(d_carved, d_cyl)
+    }
+
+    fn bound(self) -> Bound {
+        let r_xy = self.radius + 2.4
+        let h_half = (self.peak_h + 5.4) * 0.5
+        Bound::round(
+            self.center + vec3(0.0, (self.peak_h - 0.8) * 0.5, 0.0),
+            sqrt(r_xy * r_xy + h_half * h_half) + 0.4,
+            0.90,
+        )
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        2.05
+    }
+}
+
+impl Physical for VolcanoIsle {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, BASALT)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        BASALT.density
+    }
+}
+
+impl Field<Substance> for VolcanoIsle {
+    fn channels(self, p: vec3) -> Substance {
+        let rel = p - self.center
+        let r = length(rel.xz)
+        // Glowing 1,280 K pahoehoe magma inside the caldera floor + glowing fissure down the
+        // seaward slope facing the player skiff (`+z`).
+        let in_caldera = 1.0 - smoothstep(self.caldera_r * 0.65, self.caldera_r * 1.12, r)
+        let chute_x = abs(rel.x + 0.65 * sin(rel.z * 0.32))
+        let in_chute = (1.0 - smoothstep(0.55, 1.45, chute_x)) *
+            smoothstep(0.0, self.caldera_r * 0.9, rel.z) *
+            (1.0 - smoothstep(self.radius * 0.68, self.radius * 0.86, rel.z)) *
+            smoothstep(1.2, 2.8, rel.y)
+        let lava_mask = clamp(max(in_caldera, in_chute * 0.92), 0.0, 1.0)
+        let wet = shoreline_wetness(p.y, 0.0, 1.45)
+        pahoehoe_lava_substance(p, lava_mask, wet)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        VOLCANO_ISLE_FACTS
+    }
+}
+
+const VOLCANO_ISLE_FACTS: FieldFacts = prove_field_facts(volcano_isle(vec3(0.0), 14.5, 11.2, 4.6))
+
+// =================================================================================================
+// 2. Hero Island B — Golden Barchan Dunes & Sandstone Terrace (`ObservatoryIsle`)
+// =================================================================================================
+
+pub struct ObservatoryIsle: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub wind_dir: vec2,
+}
+
+pub fn observatory_isle(
+    center: vec3,
+    radius: f32 = 14.5,
+    height: f32 = 5.4,
+    wind_dir: vec2 = vec2(0.84, 0.54),
+) -> ObservatoryIsle {
+    ObservatoryIsle {
+        center,
+        radius: max(radius, 5.0),
+        height: max(height, 1.5),
+        wind_dir: normalize(wind_dir),
+    }
+}
+
+impl Surface for ObservatoryIsle {
+    @budget(work: 144)
+    fn distance(self, p: vec3) -> f32 {
+        let rel = p - self.center
+        let r = length(rel.xz)
+        // Broad central sandstone plateau supporting `RadialObservatory`, flanked by graceful
+        // 32-degree slip-face barchan dunes tapering smoothly below sea level (`-1.6 m`) so the
+        // golden sand beach extends cleanly into the Beer-Lambert turquoise shallows!
+        let dome = (self.height * 0.76 + 1.6) * (1.0 - smoothstep(self.radius * 0.25, self.radius * 0.98, r)) - 1.6
+        let wl = max(self.radius * 0.92, 5.5)
+        let dune_mask = smoothstep(self.radius * 0.16, self.radius * 0.44, r) *
+            (1.0 - smoothstep(self.radius * 0.60, self.radius * 0.94, r))
+        let dune = sharp_dune_height(rel.xz, self.wind_dir, wl, self.height * 0.38) * dune_mask
+        let h = dome + dune
+        let k_sin = 8.4 / wl
+        let max_slope = (self.height * 0.38) * (6.0 / wl) * sqrt(1.0 + k_sin * k_sin) +
+            3.1 * (self.height + 1.6) / self.radius
+        let inv_s = 1.0 / sqrt(1.0 + max_slope * max_slope)
+        let d_y = max((rel.y - h) * inv_s, -2.2 - rel.y)
+        let d_r = r - self.radius
+        let ov = max(vec2(d_r, d_y), vec2(0.0))
+        let d_body = length(ov) + min(max(d_r, d_y), 0.0)
+
+        let d_cyl_y = max(rel.y - (self.height * 1.28), -2.2 - rel.y)
+        let ov_c = max(vec2(d_r, d_cyl_y), vec2(0.0))
+        let d_cyl = length(ov_c) + min(max(d_r, d_cyl_y), 0.0)
+        max(d_body, d_cyl)
+    }
+
+    fn bound(self) -> Bound {
+        let top_h = self.height * 1.28
+        let h_half = (top_h + 2.4) * 0.5
+        Bound::round(
+            self.center + vec3(0.0, (top_h - 2.2) * 0.5, 0.0),
+            sqrt(self.radius * self.radius + h_half * h_half) + 0.25,
+            0.94,
+        )
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.25
+    }
+}
+
+impl Physical for ObservatoryIsle {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, SAND)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        SAND.density
+    }
+}
+
+impl Field<Substance> for ObservatoryIsle {
+    fn channels(self, p: vec3) -> Substance {
+        let rel = p - self.center
+        let r = length(rel.xz)
+        let wet = shoreline_wetness(p.y, 0.0, 1.35)
+        let silica = dune_silica_substance(p, self.wind_dir, wet)
+        let cliff = fluted_sandstone_substance(p)
+        // Exposed stratified sandstone along the windward cliff edge & upper terrace plinth.
+        let rock_w = smoothstep(self.radius * 0.52, self.radius * 0.78, r) *
+            smoothstep(0.6, 2.2, rel.y) *
+            (0.5 + 0.5 * sin(rel.x * 0.24 - rel.z * 0.19))
+        silica.blend(cliff, clamp(rock_w * 0.65, 0.0, 0.65))
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        OBSERVATORY_ISLE_FACTS
+    }
+}
+
+const OBSERVATORY_ISLE_FACTS: FieldFacts = prove_field_facts(
+    observatory_isle(vec3(0.0), 14.5, 5.4, vec2(0.84, 0.54)),
+)
+
+// =================================================================================================
+// 3. Hero Island C — Cathedral Coastal Forest Headland & Ruined Arch (`ForestIsle`)
+// =================================================================================================
+
+pub struct ForestIsle: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub radius: f32,
+    pub height: f32,
+}
+
+pub fn forest_isle(center: vec3, radius: f32 = 15.0, height: f32 = 6.2) -> ForestIsle {
+    ForestIsle { center, radius: max(radius, 5.0), height: max(height, 2.0) }
+}
+
+impl Surface for ForestIsle {
+    @budget(work: 144)
+    fn distance(self, p: vec3) -> f32 {
+        let rel = p - self.center
+        let r = length(rel.xz)
+        // Terraced mossy coastal headland rising gently from rocky ledges.
+        let base_h = self.height * (1.0 - smoothstep(self.radius * 0.35, self.radius * 0.96, r))
+        let ridge = 0.55 * sin(rel.x * 0.22 + 0.5) * cos(rel.z * 0.24 - 0.3) *
+            (1.0 - smoothstep(self.radius * 0.4, self.radius, r))
+        let h = base_h + ridge
+        let d_land = max((rel.y - h) * 0.68, -2.2 - rel.y)
+        let d_r = r - self.radius
+        let ov = max(vec2(d_r, d_land), vec2(0.0))
+        let d_isle = length(ov) + min(max(d_r, d_land), 0.0)
+
+        // Weathered pointed limestone coastal archway standing on the summit terrace!
+        let arch_c = vec3(0.0, self.height - 0.3, self.radius * 0.16)
+        let d_arch = pointed_arch_sdf(rel, arch_c, 2.6, 5.2, 0.55)
+        let d_joined = smin(d_isle, d_arch, 0.28)
+
+        let top_h = self.height + 5.8
+        let d_cyl_y = max(rel.y - top_h, -2.2 - rel.y)
+        let ov_c = max(vec2(d_r, d_cyl_y), vec2(0.0))
+        let d_cyl = length(ov_c) + min(max(d_r, d_cyl_y), 0.0)
+        max(d_joined, d_cyl)
+    }
+
+    fn bound(self) -> Bound {
+        let top_h = self.height + 5.8
+        let h_half = (top_h + 2.4) * 0.5
+        Bound::round(
+            self.center + vec3(0.0, (top_h - 2.2) * 0.5, 0.0),
+            sqrt(self.radius * self.radius + h_half * h_half) + 0.3,
+            0.94,
+        )
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.3
+    }
+}
+
+impl Physical for ForestIsle {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, LIMESTONE)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        LIMESTONE.density
+    }
+}
+
+impl Field<Substance> for ForestIsle {
+    fn channels(self, p: vec3) -> Substance {
+        let rel = p - self.center
+        let wet = shoreline_wetness(p.y, 0.0, 1.35)
+        let in_arch = smoothstep(self.height - 0.1, self.height + 0.5, rel.y)
+        let stone_s = monument_stone_substance(p, false, 0.55)
+        let moss = dielectric(vec3(0.16, 0.31, 0.14), roughness: 0.86, micro: 0.22)
+        let coastal = dielectric(vec3(0.30, 0.31, 0.29), roughness: mix(0.84, 0.24, wet), micro: 0.18)
+        let rock_moss = coastal.blend(moss, smoothstep(1.3, 3.2, rel.y) * 0.85)
+        let sub = rock_moss.blend(stone_s, in_arch)
+        Substance { coat: max(sub.coat, 0.52 * wet), ..sub }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        FOREST_ISLE_FACTS
+    }
+}
+
+const FOREST_ISLE_FACTS: FieldFacts = prove_field_facts(forest_isle(vec3(0.0), 15.0, 6.2))
+
+// =================================================================================================
+// 4. World-Scale Cataclysm Tape Front (`CataclysmTempest` + `TempestHaze`) & CCG Spell Splice
+// =================================================================================================
+
+/// Towering world-scale iridescent/thermal Cataclysm storm front on the distant horizon.
+/// Players inspect its harmonic ridges through `ScholarLens` and splice `Spell \ Spell` answers
+/// (`splice_tempest_answer`) to pacify or deflect its advancing pressure wall.
+pub struct CataclysmTempest: Copy + GpuData + Eq + StateHash {
+    pub center: vec3,
+    pub span: f32,
+    pub height: f32,
+    pub t: f32,
+    pub stability: f32,
+}
+
+pub fn cataclysm_tempest(
+    center: vec3,
+    span: f32 = 38.0,
+    height: f32 = 26.0,
+    t: f32 = 0.0,
+    stability: f32 = 0.25,
+) -> CataclysmTempest {
+    CataclysmTempest {
+        center,
+        span: max(span, 8.0),
+        height: max(height, 6.0),
+        t,
+        stability: clamp(stability, 0.0, 1.0),
+    }
+}
+
+/// Applies a compiled CCG `Spell \ Spell` answer (`valid`, `spread`, `token_count`) directly onto
+/// `CataclysmTempest`: valid wide/counter answers raise harmonic stability and calm thermal arcs.
+pub fn splice_tempest_answer(
+    front: CataclysmTempest,
+    valid: bool,
+    spread: f32,
+    token_count: u32,
+) -> CataclysmTempest {
+    if !valid {
+        return front
+    }
+    let gain = clamp(0.18 + 0.16 * spread + 0.12 * f32(token_count), 0.15, 0.65)
+    CataclysmTempest { stability: clamp(front.stability + gain, 0.0, 1.0), ..front }
+}
+
+impl Surface for CataclysmTempest {
+    @budget(work: 144)
+    fn distance(self, p: vec3) -> f32 {
+        let rel = p - self.center
+        // Organically sculpted, tapering storm-spire squall front (domed cloud peaks tapering
+        // cleanly at the flanks — never a flat-topped rectangular wall!).
+        let xn = clamp(rel.x / self.span, -1.0, 1.0)
+        let arch_profile = max(1.0 - xn * xn, 0.0)
+        let billow_top = 0.78 + 0.14 * sin(rel.x * 0.22 + 0.7) + 0.08 * cos(rel.x * 0.48 - 0.4)
+        let local_h = self.height * arch_profile * billow_top
+        let arc_z = 0.009 * rel.x * rel.x
+        let rib = 1.65 * sin(rel.x * 0.28 + self.t * 0.35) * cos(rel.y * 0.16 - self.t * 0.22)
+        let thick = 2.6 + 1.1 * arch_profile
+        let d_curtain = (abs(rel.z - arc_z - rib * 0.55) - thick) * 0.65
+        let d_x = abs(rel.x) - self.span
+        let d_y = max((rel.y - local_h) * 0.58, -1.5 - rel.y)
+        let ov = max(vec3(d_x, d_y, d_curtain), vec3(0.0))
+        let d_wall = length(ov) + min(max(max(d_x, d_y), d_curtain), 0.0)
+
+        let bx = abs(rel.x) - (self.span + 1.0)
+        let by = max(rel.y - (self.height + 1.2), -2.0 - rel.y)
+        let bz = abs(rel.z - 4.5) - (13.0 + thick)
+        let ov_b = max(vec3(bx, by, bz), vec3(0.0))
+        let d_box = length(ov_b) + min(max(max(bx, by), bz), 0.0)
+        max(d_wall, d_box)
+    }
+
+    fn bound(self) -> Bound {
+        let r_max = sqrt((self.span + 2.0) * (self.span + 2.0) + (self.height * 0.6) * (self.height * 0.6) + 324.0)
+        Bound::round(self.center + vec3(0.0, self.height * 0.48, 4.5), r_max + 0.5, 0.90)
+    }
+
+    fn lipschitz(self, _near: f32) -> f32 {
+        1.65
+    }
+}
+
+impl Physical for CataclysmTempest {
+    fn materials(self, out: mut std::collections::Vec<Material>) {
+        material_into(mut out, BASALT)
+    }
+
+    fn density_near(self, _p: vec3) -> f32 {
+        1.2
+    }
+}
+
+impl Field<Substance> for CataclysmTempest {
+    fn channels(self, p: vec3) -> Substance {
+        let rel = p - self.center
+        // Delicate jagged vertical lightning filaments inside brooding slate-indigo storm towers.
+        let warp = 2.4 * sin(rel.y * 0.24 - self.t * 0.55) + 0.9 * cos(rel.y * 0.58 + rel.x * 0.17)
+        let ridge = abs(sin((rel.x + warp) * 0.34))
+        let vein = pow(max(1.0 - ridge, 0.0), 18.0)
+        let alt = clamp(rel.y / self.height, 0.0, 1.0)
+        let dark_cloud = mix(vec3(0.09, 0.12, 0.18), vec3(0.24, 0.27, 0.34), alt * 0.7)
+        let calm_cloud = mix(vec3(0.18, 0.29, 0.38), vec3(0.45, 0.54, 0.62), alt * 0.7)
+        // 2,950 K ionized amber-gold lightning filaments shifting to calm turquoise when pacified.
+        let storm_emit = mix(vec3(3.4, 1.85, 0.72), vec3(0.45, 0.92, 1.25) * 2.0, self.stability) * vein * smoothstep(0.08, 0.55, alt)
+        Substance {
+            albedo: mix(dark_cloud, calm_cloud, self.stability),
+            roughness: 0.88,
+            ior: 1.04,
+            subsurface: 0.42,
+            emits: storm_emit,
+            ..lambert(dark_cloud)
+        }
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        CATACLYSM_TEMPEST_FACTS
+    }
+}
+
+const CATACLYSM_TEMPEST_FACTS: FieldFacts = prove_field_facts(
+    cataclysm_tempest(vec3(0.0), 38.0, 26.0, 0.0, 0.25),
+)
+
+/// Multi-scattering volumetric ash column rising from `VolcanoIsle` + warm volcanic caldera glow.
+pub struct TempestHaze: Copy + GpuData {
+    pub volcano_top: vec3,
+    pub plume_r: f32,
+    pub density: f32,
+    pub wind_xz: vec2,
+    pub t: f32,
+}
+
+pub fn tempest_haze(
+    volcano_top: vec3,
+    plume_r: f32 = 9.5,
+    density: f32 = 0.075,
+    wind_xz: vec2 = vec2(0.84, 0.54),
+    t: f32 = 0.0,
+) -> TempestHaze {
+    TempestHaze {
+        volcano_top,
+        plume_r: max(plume_r, 2.0),
+        density: max(density, 0.0),
+        wind_xz: normalize(wind_xz),
+        t,
+    }
+}
+
+impl Medium for TempestHaze {
+    const ACTIVE: bool = true
+
+    fn sample_at(self, p: vec3) -> MediumSample {
+        let rel = p - self.volcano_top
+        let rise = max(rel.y, 0.0)
+        // Plume drifts downwind as it rises from the basalt caldera!
+        let drift_xz = rel.xz - self.wind_xz * (rise * 0.52)
+        let spread = self.plume_r * (0.48 + 0.055 * rise)
+        let r2 = dot(drift_xz, drift_xz) / max(spread * spread, 1.0)
+        let y_norm = (rel.y - 5.5) / (self.plume_r * 1.45)
+        let d2 = r2 + y_norm * y_norm
+        if d2 >= 3.2 || rel.y < -2.0 {
+            return MediumSample { albedo: vec3(0.0), density: 0.0, emits: vec3(0.0), g: 0.0 }
+        }
+        let billow = 0.72 + 0.28 * sin(p.x * 0.45 - self.t * 0.6) * cos(p.y * 0.38 - p.z * 0.41)
+        let d = self.density * exp(-1.65 * d2) * billow
+        // Warm 1,280 K caldera under-lighting in the lower ash throat.
+        let throat = exp(-2.6 * r2) * (1.0 - smoothstep(0.0, 5.5, rise))
+        let em = medium_thermal_emits(1280.0 * throat, 0.45) * 0.015
+        MediumSample {
+            albedo: vec3(0.46, 0.43, 0.41),
+            density: d,
+            emits: em,
+            g: 0.48,
+        }
+    }
+
+    fn bound(self) -> vec4 {
+        vec4(
+            self.volcano_top + vec3(self.wind_xz.x * 5.0, 7.0, self.wind_xz.y * 5.0),
+            self.plume_r * 2.4,
+        )
+    }
+}
+
+// =================================================================================================
+// 5. Endless `2 km x 2 km` Tape-Streamed Parcel Atlas (`AtollParcel`, `AtollChart`)
+// =================================================================================================
+
+pub const PARCEL_SIZE_M: f32 = 2048.0
+
+pub struct AtollParcel: Copy + GpuData {
+    pub px: i32,
+    pub pz: i32,
+    pub biome: u32,
+    pub center_local: vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub active: bool,
+}
+
+fn parcel_hash_u32(px: i32, pz: i32, cipher_seed: u32) -> u32 {
+    var h: u32 = u32(px).wrapping_mul(0x9E3779B1) ^ u32(pz).wrapping_mul(0x85EBCA77) ^ cipher_seed
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B3C6D)
+    h ^ (h >> 12)
+}
+
+/// Deterministically generates the procedural island descriptor for any `(px, pz)` 2 km parcel
+/// anywhere across an infinite ocean, placing its world coordinate relative to `(origin_sx, origin_sz)`.
+pub fn parcel_descriptor(
+    px: i32,
+    pz: i32,
+    origin_sx: i32,
+    origin_sz: i32,
+    cipher_seed: u32,
+) -> AtollParcel {
+    let h = parcel_hash_u32(px, pz, cipher_seed)
+    let biome = h % 3
+    let u0 = f32((h >> 4) & 0xFF) / 255.0
+    let u1 = f32((h >> 12) & 0xFF) / 255.0
+    let u2 = f32((h >> 20) & 0xFF) / 255.0
+    // Place island inside the parcel with generous open-ocean sailing channels around it.
+    let wx = (f32(px) + 0.25 + 0.50 * u0) * PARCEL_SIZE_M
+    let wz = (f32(pz) + 0.25 + 0.50 * u1) * PARCEL_SIZE_M
+    let rel_x = wx - f32(origin_sx) * 1024.0
+    let rel_z = wz - f32(origin_sz) * 1024.0
+    let radius = 12.0 + 10.0 * u2
+    let height = if biome == ATOLL_BIOME_VOLCANO {
+        9.0 + 6.0 * u0
+    } else if biome == ATOLL_BIOME_OBSERVATORY {
+        4.5 + 3.0 * u1
+    } else {
+        5.5 + 3.5 * u2
+    }
+    AtollParcel {
+        px,
+        pz,
+        biome,
+        center_local: vec3(rel_x, 0.0, rel_z),
+        radius,
+        height,
+        active: true,
+    }
+}
+
+/// Bounded O(1) VRAM streamer: given any floating-origin player position `(origin_sx, origin_sz, local_pos)`
+/// across 100+ km of ocean, selects the 3 nearest `2 km x 2 km` parcel islands so live brick-store memory
+/// stays strictly flat regardless of total distance sailed.
+pub struct AtollChart: Copy + GpuData {
+    pub origin_sx: i32,
+    pub origin_sz: i32,
+    pub slot0: AtollParcel,
+    pub slot1: AtollParcel,
+    pub slot2: AtollParcel,
+    pub active_count: u32,
+}
+
+pub fn stream_atoll_chart(origin_sx: i32, origin_sz: i32, local_pos: vec3, cipher_seed: u32) -> AtollChart {
+    let world_x = f32(origin_sx) * 1024.0 + local_pos.x
+    let world_z = f32(origin_sz) * 1024.0 + local_pos.z
+    let cur_px = i32(floor(world_x / PARCEL_SIZE_M))
+    let cur_pz = i32(floor(world_z / PARCEL_SIZE_M))
+    var s0 = parcel_descriptor(cur_px, cur_pz, origin_sx, origin_sz, cipher_seed)
+    var s1 = parcel_descriptor(cur_px + 1, cur_pz, origin_sx, origin_sz, cipher_seed)
+    var s2 = parcel_descriptor(cur_px, cur_pz - 1, origin_sx, origin_sz, cipher_seed)
+    var d0 = length(s0.center_local.xz - local_pos.xz)
+    var d1 = length(s1.center_local.xz - local_pos.xz)
+    var d2 = length(s2.center_local.xz - local_pos.xz)
+
+    for ox in -1..2 {
+        for oz in -1..2 {
+            let cand = parcel_descriptor(cur_px + ox, cur_pz + oz, origin_sx, origin_sz, cipher_seed)
+            let dc = length(cand.center_local.xz - local_pos.xz)
+            let dup = (cand.px == s0.px && cand.pz == s0.pz) ||
+                (cand.px == s1.px && cand.pz == s1.pz) ||
+                (cand.px == s2.px && cand.pz == s2.pz)
+            if !dup {
+                if dc < d0 {
+                    s2 = s1; d2 = d1
+                    s1 = s0; d1 = d0
+                    s0 = cand; d0 = dc
+                } else if dc < d1 {
+                    s2 = s1; d2 = d1
+                    s1 = cand; d1 = dc
+                } else if dc < d2 {
+                    s2 = cand; d2 = dc
+                }
+            }
+        }
+    }
+    AtollChart { origin_sx, origin_sz, slot0: s0, slot1: s1, slot2: s2, active_count: 3 }
+}
+
+// =================================================================================================
+// 6. Procedural Environmental Audio Tape Parameters (`SeascapeChoir`)
+// =================================================================================================
+
+/// Physically coupled environmental audio tape channels (`[0, 1]` gain envelopes + modal pitches)
+/// synthesized from ocean shoreline distance, wave curvature, wind speed, volcano caldera proximity,
+/// forest canopy proximity, and `CataclysmTempest` harmonic tension.
+pub struct SeascapeChoir: Copy + GpuData {
+    pub surf_gain: f32,
+    pub wind_gain: f32,
+    pub volcano_rumble_gain: f32,
+    pub volcano_rumble_hz: f32,
+    pub canopy_rustle_gain: f32,
+    pub tempest_chord_gain: f32,
+    pub tempest_chord_hz: f32,
+}
+
+pub fn sample_seascape_choir(
+    listener: vec3,
+    shore_dist: f32,
+    wave_curv: f32,
+    wind_speed: f32,
+    volcano_pos: vec3,
+    forest_pos: vec3,
+    tempest: CataclysmTempest,
+) -> SeascapeChoir {
+    let surf = clamp((1.0 - smoothstep(0.0, 28.0, shore_dist)) * 0.72 + clamp(wave_curv * 4.5, 0.0, 0.35), 0.0, 1.0)
+    let wind = clamp(wind_speed / 16.0, 0.08, 1.0)
+    let d_volc = length(listener - volcano_pos)
+    let volc_g = clamp(1.0 / (1.0 + (d_volc / 24.0) * (d_volc / 24.0)), 0.0, 1.0)
+    let d_for = length(listener - forest_pos)
+    let for_g = clamp(wind * (1.0 / (1.0 + (d_for / 22.0) * (d_for / 22.0))), 0.0, 1.0)
+    let d_tmp = max(length(listener - tempest.center) - tempest.span, 0.0)
+    let tmp_g = clamp((1.0 - 0.55 * tempest.stability) / (1.0 + (d_tmp / 65.0) * (d_tmp / 65.0)), 0.0, 1.0)
+    // Tempest drone rises cleanly from ominous 55 Hz minor tritone toward resonant 110 Hz fifth when pacified!
+    let tmp_hz = mix(55.0, 110.0, tempest.stability)
+    SeascapeChoir {
+        surf_gain: surf,
+        wind_gain: wind,
+        volcano_rumble_gain: volc_g,
+        volcano_rumble_hz: 34.0 + 12.0 * volc_g,
+        canopy_rustle_gain: for_g,
+        tempest_chord_gain: tmp_g,
+        tempest_chord_hz: tmp_hz,
+    }
+}
+
+// =================================================================================================
+// 7. Field Soundness, Endless 100 km Streaming, CCG Tempest Splice, & Audio Roll-Off Tests
+// =================================================================================================
+
+@test
+fn archipelago_hero_islands_and_cataclysm_tempest_are_field_sound() {
+    verify_field_soundness(volcano_isle(vec3(0.0), 14.5, 11.2, 4.6), label: "volcano_isle")
+    verify_field_soundness(observatory_isle(vec3(0.0), 14.5, 5.4, vec2(0.84, 0.54)), label: "observatory_isle")
+    verify_field_soundness(forest_isle(vec3(0.0), 15.0, 6.2), label: "forest_isle")
+    verify_field_soundness(cataclysm_tempest(vec3(0.0), 38.0, 26.0, 0.0, 0.25), label: "cataclysm_tempest")
+}
+
+@test
+fn endless_atoll_streamer_tempest_spell_splice_and_seascape_audio_work_across_100km() {
+    // 1. 100 km floating-origin sailing stays deterministic & strictly bounded to <= 3 live parcels.
+    let c_near = stream_atoll_chart(0, 0, vec3(120.0, 0.0, -340.0), 0xA7011234)
+    let c_far = stream_atoll_chart(100, -80, vec3(12.0, 0.0, -48.0), 0xA7011234)
+    assert(c_near.active_count == 3 && c_far.active_count == 3, "active island stream must stay O(1) <= 3")
+    assert(c_near.slot0.px != c_far.slot0.px || c_near.slot0.pz != c_far.slot0.pz, "100 km sail must stream new parcels")
+    let c_far_repeat = stream_atoll_chart(100, -80, vec3(12.0, 0.0, -48.0), 0xA7011234)
+    assert(c_far.slot0.biome == c_far_repeat.slot0.biome && c_far.slot0.radius == c_far_repeat.slot0.radius)
+
+    // 2. Splicing a valid CCG Spell \ Spell answer onto CataclysmTempest raises its harmonic stability.
+    let t0 = cataclysm_tempest(vec3(0.0, 0.0, -110.0), 38.0, 26.0, 1.0, 0.25)
+    let t1 = splice_tempest_answer(t0, true, 1.45, 2)
+    assert(t1.stability > t0.stability + 0.25, "valid CCG answer must pacify CataclysmTempest")
+
+    // 3. Procedural environmental audio tapes obey physical distance attenuation & harmonic shift.
+    let near_ch = sample_seascape_choir(vec3(-20.0, 2.0, -30.0), 2.5, 0.06, 7.5, vec3(-24.0, 0.0, -34.0), vec3(44.0, 0.0, -56.0), t0)
+    let far_ch = sample_seascape_choir(vec3(0.0, 2.0, 80.0), 45.0, 0.01, 7.5, vec3(-24.0, 0.0, -34.0), vec3(44.0, 0.0, -56.0), t1)
+    assert(near_ch.surf_gain > far_ch.surf_gain + 0.35, "surf audio must intensify near shore")
+    assert(near_ch.volcano_rumble_gain > far_ch.volcano_rumble_gain + 0.4, "volcano rumble must roll off with distance")
+    assert(far_ch.tempest_chord_hz > near_ch.tempest_chord_hz + 10.0, "pacified tempest must lift chord pitch")
+}

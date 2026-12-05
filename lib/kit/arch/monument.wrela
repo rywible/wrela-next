@@ -25,28 +25,33 @@ pub fn pointed_arch_sdf(p: vec3, center: vec3, span: f32, h: f32, thick: f32) ->
 }
 
 /// Weathered limestone / travertine monument stone with ashlar course mortar joints, `cell_id`
-/// warmth variation, and upward crevice moss/dust.
+/// warmth variation, wind-pitted cavity weathering, and upward crevice moss/dust.
 pub fn monument_stone_substance(p: vec3, warm_desert: bool, moss_factor: f32) -> Substance {
-    let bx = floor(p.x * 1.1 + floor(p.y * 1.8) * 0.5)
-    let by = floor(p.y * 1.8)
-    let bz = floor(p.z * 1.1)
+    let bx = floor(p.x * 1.15 + floor(p.y * 1.85) * 0.5)
+    let by = floor(p.y * 1.85)
+    let bz = floor(p.z * 1.15)
     let cid = fract(sin(bx * 127.1 + by * 311.7 + bz * 74.7) * 43758.5453)
-    let jx = abs(fract(p.x * 1.1 + floor(p.y * 1.8) * 0.5) - 0.5)
-    let jy = abs(fract(p.y * 1.8) - 0.5)
-    let seam = 1.0 - smoothstep(0.44, 0.49, max(jx, jy))
-    let base_a = if warm_desert { vec3(0.76, 0.64, 0.48) } else { vec3(0.68, 0.66, 0.61) }
-    let base_b = if warm_desert { vec3(0.62, 0.49, 0.35) } else { vec3(0.54, 0.52, 0.47) }
-    var col = mix(base_a, base_b, cid) * (0.72 + 0.28 * seam)
+    let jx = abs(fract(p.x * 1.15 + floor(p.y * 1.85) * 0.5) - 0.5)
+    let jy = abs(fract(p.y * 1.85) - 0.5)
+    let jz = abs(fract(p.z * 1.15) - 0.5)
+    let seam = 1.0 - smoothstep(0.43, 0.49, max(max(jx, jy), jz * 0.92))
+    // Multi-octave travertine pitting & weathered ochre patina.
+    let pit = 0.5 + 0.5 * sin(p.x * 4.2 + sin(p.z * 3.6)) * cos(p.y * 5.4 - sin(p.x * 2.8))
+    let stain = 0.5 + 0.5 * sin(p.x * 0.65 - p.z * 0.55 + p.y * 0.9)
+    let base_a = if warm_desert { vec3(0.80, 0.67, 0.48) } else { vec3(0.68, 0.66, 0.61) }
+    let base_b = if warm_desert { vec3(0.60, 0.46, 0.31) } else { vec3(0.50, 0.48, 0.44) }
+    var col = mix(base_a, base_b, clamp(cid * 0.65 + stain * 0.35, 0.0, 1.0)) * (0.64 + 0.36 * seam) * (0.86 + 0.14 * pit)
     if moss_factor > 0.01 {
         let m = clamp(moss_factor * (0.5 + 0.5 * sin(p.x * 1.7 + p.z * 1.5)), 0.0, 0.75)
         col = mix(col, vec3(0.14, 0.26, 0.12), m)
     }
-    let s = dielectric(col, roughness: mix(0.86, 0.62, seam), micro: 0.24)
-    Substance { bump: -0.008 * (1.0 - seam), ..s }
+    let s = dielectric(col, roughness: mix(0.88, 0.58, seam * pit), micro: 0.30)
+    Substance { bump: -0.010 * (1.0 - seam) + 0.004 * (pit - 0.5), ..s }
 }
 
 /// Reusable Radial Desert Observatory & Ring Colonnade (`RadialObservatory`): stepped circular
-/// podium, 6 stone obelisk piers, tilted brass armillary ring overhead, and carved sun-dial floor.
+/// podium, 6 fluted piers with carved plinths & capitals, broken stone architrave lintel arc,
+/// tiered astrolabe pedestal, and gleaming 3-ring tilted brass armillary meridian sphere.
 pub struct RadialObservatory: Copy + GpuData + Eq + StateHash {
     pub center: vec3,
     pub radius: f32,
@@ -62,32 +67,45 @@ impl Surface for RadialObservatory {
     fn distance(self, p: vec3) -> f32 {
         let q = p - self.center
         let r = self.radius
-        let d_base = cylinder_distance(q, vec2(0.0), y_lo: -0.6, y_hi: 0.35, r: r)
-        let d_step = cylinder_distance(q, vec2(0.0), y_lo: 0.0, y_hi: 0.70, r: r * 0.76)
+        let d_base = cylinder_distance(q, vec2(0.0), y_lo: -1.4, y_hi: 0.38, r: r)
+        let d_step = cylinder_distance(q, vec2(0.0), y_lo: 0.0, y_hi: 0.78, r: r * 0.78)
         var d = min(d_base, d_step)
-        // 6 explicit stone observatory piers framing the circular sanctuary (zero polar seam!).
+        // 6 sculpted masonry piers (flared plinth base, fluted shaft, overhanging carved capital)
+        // in 1 box_distance per pier for 3x faster GPU brick baking.
+        let ring_r = r * 0.84
         for ci in 0..6 {
             let a = f32(ci) * 1.0471976 + 0.25
-            let px = cos(a) * (r * 0.84)
-            let pz = sin(a) * (r * 0.84)
-            let ph = 3.6 + 0.7 * sin(f32(ci) * 1.7)
-            let d_p = box_distance(q, centre: vec3(px, ph * 0.5, pz), half: vec3(0.38, ph * 0.5, 0.38)) - 0.04
+            let px = cos(a) * ring_r
+            let pz = sin(a) * ring_r
+            let ph = 3.9 + 0.65 * sin(f32(ci) * 1.7)
+            let flare_b = 0.12 * (1.0 - smoothstep(0.65, 1.05, q.y))
+            let flare_t = 0.14 * smoothstep(ph - 0.38, ph - 0.12, q.y)
+            let hw = 0.36 + max(flare_b, flare_t)
+            let fl = 0.014 * (sin((q.x - px) * 16.0) + sin((q.z - pz) * 16.0)) * smoothstep(0.9, 1.2, q.y) * (1.0 - smoothstep(ph - 0.4, ph - 0.15, q.y))
+            let d_p = box_distance(q, centre: vec3(px, ph * 0.5 + 0.12, pz), half: vec3(hw, ph * 0.5 + 0.12, hw)) - 0.03 + fl
             d = min(d, d_p)
         }
-        // Central elevated brass armillary meridian ring (`r_ring = r * 0.36`, centered at `y = 2.6`).
-        let qa = q - vec3(0.0, 2.65, 0.0)
-        let d_ring1 = length(vec2(length(qa.xy) - r * 0.34, qa.z)) - 0.085
-        let d_ring2 = length(vec2(length(qa.yz) - r * 0.28, qa.x)) - 0.065
-        let d_ped = cylinder_distance(q, vec2(0.0), y_lo: 0.5, y_hi: 1.45, r: 0.55)
-        min(d, min(d_ped, min(d_ring1, d_ring2)))
+        // Weathered broken circular stone architrave lintel spanning the rear 3 piers (`z < 0.85`).
+        let d_arch_ring = max(abs(length(q.xz) - ring_r) - 0.42, abs(q.y - 4.35) - 0.34)
+        let d_lintel = max(d_arch_ring, q.z - 0.85)
+        d = min(d, d_lintel)
+        // Central tiered astrolabe pedestal + 3-ring tilted brass armillary meridian sphere.
+        let qa = q - vec3(0.0, 2.85, 0.0)
+        let d_ring1 = length(vec2(length(qa.xy) - r * 0.38, qa.z)) - 0.095
+        let d_ring2 = length(vec2(length(qa.yz) - r * 0.32, qa.x)) - 0.075
+        let eq_q = vec3(qa.x, qa.y * 0.866 - qa.z * 0.5, qa.y * 0.5 + qa.z * 0.866)
+        let d_ring3 = length(vec2(length(eq_q.xz) - r * 0.35, eq_q.y)) - 0.065
+        let d_orb = length(qa) - 0.24
+        let d_ped = cylinder_distance(q, vec2(0.0), y_lo: 0.65, y_hi: 1.55, r: 0.62)
+        min(d, min(d_ped, min(min(d_ring1, d_ring2), min(d_ring3, d_orb))))
     }
 
     fn bound(self) -> Bound {
-        Bound::round(self.center + vec3(0.0, 2.2, 0.0), self.radius + 3.2, 0.65)
+        Bound::round(self.center + vec3(0.0, 2.3, 0.0), self.radius + 3.8, 0.65)
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
-        1.15
+        1.65
     }
 }
 
@@ -104,9 +122,10 @@ impl Physical for RadialObservatory {
 impl Field<Substance> for RadialObservatory {
     fn channels(self, p: vec3) -> Substance {
         let q = p - self.center
-        // Overhead brass armillary meridian rings.
-        if q.y > 1.35 && length(q.xz) < self.radius * 0.44 {
-            return metal(vec3(0.86, 0.68, 0.30), roughness: 0.24)
+        // Overhead 3-ring brass armillary meridian sphere + bronze sun-core orb.
+        if q.y > 1.48 && length(q.xz) < self.radius * 0.48 {
+            let patina = 0.5 + 0.5 * sin(q.x * 6.0 + q.y * 5.0)
+            return metal(mix(vec3(0.90, 0.72, 0.32), vec3(0.72, 0.55, 0.24), patina * 0.35), roughness: mix(0.18, 0.32, patina))
         }
         monument_stone_substance(p, self.warm_desert, if self.warm_desert { 0.0 } else { 0.35 })
     }

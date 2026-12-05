@@ -156,6 +156,17 @@ impl<H: Height + GpuData + StateHash> Surface for HeightField<H> {
     fn lipschitz(self, near: f32) -> f32 {
         1.0
     }
+
+    /// Propagates the analytic `HeightSample::normal` (including high-frequency ocean capillary
+    /// wavelets) with distance-based Nyquist band-limiting to prevent far-field shimmer.
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        let qxz = clamp(p.xz, self.lo.xz, self.hi.xz)
+        let hs = self.h.height_at(qxz)
+        let nyq = 1.0 / (1.0 + max(fp, 0.0) * 1.45)
+        let n_mix = mix(geom_n, hs.normal, nyq)
+        let l2 = dot(n_mix, n_mix)
+        if l2 > 1.0e-8 { n_mix * (1.0 / sqrt(l2)) } else { geom_n }
+    }
 }
 
 /// Its material, as stated.
@@ -169,14 +180,21 @@ impl<H: Height + GpuData + StateHash> Physical for HeightField<H> {
     }
 }
 
-/// Its surface's finish where it is (`Height::height_at`).
+/// Its surface's finish where it is (`Height::height_at`), folding Nyquist-attenuated sub-pixel
+/// wave-slope variance into GGX roughness (Toksvig / Kaplanyan-Hill anti-aliasing).
 impl<H: Height + GpuData + StateHash> Field<Substance> for HeightField<H> {
     fn channels(self, p: vec3) -> Substance {
-        self.h.height_at(p.xz).sub
+        self.h.height_at(clamp(p.xz, self.lo.xz, self.hi.xz)).sub
     }
 
-    fn channels_filtered(self, p: vec3, _width: vec3) -> Substance {
-        self.h.height_at(p.xz).sub
+    fn channels_filtered(self, p: vec3, width: vec3) -> Substance {
+        let hs = self.h.height_at(clamp(p.xz, self.lo.xz, self.hi.xz))
+        let fp = max(width.x, width.z)
+        let nyq = 1.0 / (1.0 + max(fp, 0.0) * 1.45)
+        let slope2 = (hs.normal.x * hs.normal.x + hs.normal.z * hs.normal.z) / max(hs.normal.y * hs.normal.y, 0.16)
+        let filtered_var = (1.0 - nyq) * min(slope2 * 0.45, 0.12)
+        let r_eff = sqrt(clamp(hs.sub.roughness * hs.sub.roughness + filtered_var, 0.0016, 1.0))
+        Substance { roughness: r_eff, ..hs.sub }
     }
 
     fn field_facts(self) -> FieldFacts {

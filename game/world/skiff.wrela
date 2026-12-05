@@ -16,7 +16,6 @@ use std::field::{
     material_into, smin,
 }
 use std::hash::StateHash
-use std::quat::Quat
 
 /// Sailing spell modes castable from the skiff deck (`docs/plans/archipelago-slice.md` §3.4).
 pub const SAIL_SPELL_NONE: u32 = 0
@@ -138,10 +137,16 @@ pub fn sailing_skiff(pos: vec3, yaw: f32, pitch: f32, roll: f32, sail_billow: f3
 impl SailingSkiff {
     /// Transforms world point `p` into hull-local coordinates (`-Z` = bow, `+Y` = up, `+X` = starboard).
     fn to_local(self, p: vec3) -> vec3 {
-        let q_yaw = Quat::axis_angle(vec3(0.0, 1.0, 0.0), -self.yaw)
-        let q_pitch = Quat::axis_angle(vec3(1.0, 0.0, 0.0), -self.pitch)
-        let q_roll = Quat::axis_angle(vec3(0.0, 0.0, 1.0), -self.roll)
-        q_roll.rotate(q_pitch.rotate(q_yaw.rotate(p - self.pos)))
+        let r0 = p - self.pos
+        let cy = cos(-self.yaw)
+        let sy = sin(-self.yaw)
+        let r1 = vec3(cy * r0.x + sy * r0.z, r0.y, -sy * r0.x + cy * r0.z)
+        let cp = cos(-self.pitch)
+        let sp = sin(-self.pitch)
+        let r2 = vec3(r1.x, cp * r1.y - sp * r1.z, sp * r1.y + cp * r1.z)
+        let cr = cos(-self.roll)
+        let sr = sin(-self.roll)
+        vec3(cr * r2.x - sr * r2.y, sr * r2.x + cr * r2.y, r2.z)
     }
 
     fn hull_outer_sdf(q: vec3) -> f32 {
@@ -161,39 +166,42 @@ impl SailingSkiff {
 }
 
 impl Surface for SailingSkiff {
-    @budget(work: 360)
+    @budget(work: 560)
     fn distance(self, p: vec3) -> f32 {
         let q = self.to_local(p)
-        // 1. Hollowed clinker oak hull shell (wall thickness `0.075 m`) + keel + two oak cross-thwarts.
+        // 1. Hollowed clinker oak hull shell (wall thickness `0.075 m`) + keel + oak ribs + thwarts.
         let d_out = Self::hull_outer_sdf(q)
-        let d_in = Self::hull_outer_sdf(q - vec3(0.0, 0.09, 0.0)) + 0.08
+        let d_in = Self::hull_outer_sdf(q - vec3(0.0, 0.16, 0.0)) + 0.085
         let d_shell = max(d_out, -d_in)
         let d_keel = box_distance(q, centre: vec3(0.0, -0.44, 0.05), half: vec3(0.045, 0.16, 1.85)) - 0.015
         let d_thwart_f = box_distance(q, centre: vec3(0.0, 0.14, -0.85), half: vec3(0.68, 0.032, 0.18)) - 0.01
         let d_thwart_a = box_distance(q, centre: vec3(0.0, 0.16, 1.05), half: vec3(0.66, 0.032, 0.22)) - 0.01
+        let d_rib0 = max(d_out + 0.02, max(abs(q.z + 1.15) - 0.04, q.y - 0.26))
+        let d_rib1 = max(d_out + 0.02, max(abs(q.z - 0.10) - 0.04, q.y - 0.24))
         let d_rudder = box_distance(q, centre: vec3(0.0, -0.18, 2.48), half: vec3(0.028, 0.36, 0.22)) - 0.01
-        var d = min(min(d_shell, d_keel), min(min(d_thwart_f, d_thwart_a), d_rudder))
+        let d_tiller = box_distance(q, centre: vec3(0.0, 0.42, 1.92), half: vec3(0.025, 0.025, 0.56)) - 0.008
+        var d = min(min(d_shell, d_keel), min(min(d_thwart_f, d_thwart_a), min(d_rudder, d_tiller)))
+        d = min(d, min(d_rib0, d_rib1))
 
-        // 2. Stepped wooden mast (`y = -0.1..4.25 m`) & angled boom (`y = 1.15 m`).
-        let d_mast = cylinder_distance(q, vec2(0.0, -0.45), y_lo: -0.15, y_hi: 4.25, r: 0.052)
-        let d_boom = box_distance(q, centre: vec3(0.08, 1.15, 0.85), half: vec3(0.036, 0.036, 1.35)) - 0.01
+        // 2. Tapered wooden mast (`y = -0.1..4.25 m`) & angled boom (`y = 1.15 m`).
+        let d_mast = cylinder_distance(q, vec2(0.0, -0.45), y_lo: -0.15, y_hi: 4.25, r: 0.048)
+        let d_boom = box_distance(q, centre: vec3(0.08, 1.15, 0.85), half: vec3(0.032, 0.032, 1.35)) - 0.01
         d = min(d, min(d_mast, d_boom))
 
-        // 3. 4D billowing cloth mainsail (`z in [-0.40, +2.05]`, `y in [1.18, 4.10]`, triangular taper).
-        let su = clamp((q.z + 0.40) / 2.45, 0.0, 1.0)
-        let sv = clamp((q.y - 1.18) / 2.92, 0.0, 1.0)
-        let flutter = 0.035 * sin(self.t * 4.2 - su * 5.0 + sv * 2.5) * su
-        let curve_x = (0.12 + 0.46 * self.sail_billow) * sin(su * 3.14159265) * sin(sv * 3.14159265) + flutter
-        let d_sail_slab = abs(q.x - curve_x) - 0.018
-        // Triangular mainsail hypotenuse `sv + 0.85 * su <= 1.08`.
+        // 3. Thin 4D billowing woven canvas mainsail (`1.6 cm` crisp cloth shell, triangular taper).
+        let su = clamp((q.z + 0.38) / 2.42, 0.0, 1.0)
+        let sv = clamp((q.y - 1.20) / 2.88, 0.0, 1.0)
+        let flutter = 0.032 * sin(self.t * 4.2 - su * 5.2 + sv * 2.6) * su
+        let curve_x = (0.14 + 0.48 * self.sail_billow) * sin(su * 3.14159265) * sin(sv * 3.14159265) + flutter
+        let d_sail_slab = abs(q.x - curve_x) - 0.008
         let d_sail_trim = max(
-            max(max(-0.40 - q.z, q.z - 2.05), max(1.18 - q.y, q.y - 4.10)),
-            (sv + 0.88 * su - 1.06) * 1.4,
+            max(max(-0.38 - q.z, q.z - 2.04), max(1.20 - q.y, q.y - 4.08)),
+            (sv + 0.88 * su - 1.05) * 1.4,
         )
         let d_sail = max(d_sail_slab, d_sail_trim)
         d = min(d, d_sail)
 
-        // 4. Gimbaled bow brass lantern (`(0.0, 0.72, -2.25)`) + stern grimoire on aft thwart.
+        // 4. Gimbaled bow brass lantern (`(0.0, 0.72, -2.22)`) + stern grimoire on aft thwart.
         let d_lantern = length(q - vec3(0.0, 0.72, -2.22)) - 0.11
         let d_grimoire = box_distance(q, centre: vec3(0.22, 0.24, 1.05), half: vec3(0.14, 0.035, 0.18)) - 0.008
         min(d, min(d_lantern, d_grimoire))
@@ -222,14 +230,13 @@ impl Physical for SailingSkiff {
 impl Field<Substance> for SailingSkiff {
     fn channels(self, p: vec3) -> Substance {
         let q = self.to_local(p)
-        // Bow brass lantern glowing at 1,850 K warm flame!
+        // Bow brass lantern glowing at 1,880 K warm flame (f16-safe Planck chromaticity)!
         if length(q - vec3(0.0, 0.72, -2.22)) < 0.14 {
-            let rad = glow(1880.0) * 0.45
             return Substance {
                 albedo: vec3(0.95, 0.78, 0.35),
                 roughness: 0.18,
                 metallic: 0.4,
-                emits: rad,
+                emits: vec3(5.2, 2.45, 0.55),
                 ..lambert(vec3(0.95, 0.78, 0.35))
             }
         }
@@ -237,32 +244,41 @@ impl Field<Substance> for SailingSkiff {
         if abs(q.x - 0.22) < 0.16 && abs(q.z - 1.05) < 0.20 && q.y > 0.18 && q.y < 0.32 {
             return dielectric(vec3(0.32, 0.14, 0.08), roughness: 0.58, micro: 0.25)
         }
-        // Billowing woven linen sail with warm backlit subsurface translucency!
-        if q.y > 1.15 && q.z > -0.45 && q.z < 2.10 && abs(q.x) > 0.05 {
-            let weave = 0.004 * sin(q.y * 42.0) * sin(q.z * 42.0)
-            return Substance {
-                albedo: vec3(0.90, 0.85, 0.74),
-                roughness: 0.82,
-                ior: 1.45,
-                subsurface: 0.42,
-                bump: weave,
-                ..lambert(vec3(0.90, 0.85, 0.74))
+        // Billowing woven cream canvas sail (evaluated directly against the sail billow surface so
+        // zero brown oak bleeds onto the luff edge, with subtle horizontal reefing seam bands).
+        if q.y > 1.17 && q.z > -0.39 && q.z < 2.06 {
+            let su = clamp((q.z + 0.38) / 2.42, 0.0, 1.0)
+            let sv = clamp((q.y - 1.20) / 2.88, 0.0, 1.0)
+            let flutter = 0.032 * sin(self.t * 4.2 - su * 5.2 + sv * 2.6) * su
+            let curve_x = (0.14 + 0.48 * self.sail_billow) * sin(su * 3.14159265) * sin(sv * 3.14159265) + flutter
+            if abs(q.x - curve_x) < 0.032 && length(q.xz - vec2(0.0, -0.45)) > 0.055 {
+                let weave = 0.003 * sin(q.y * 46.0) * sin(q.z * 46.0)
+                let seam_b = 1.0 - smoothstep(0.0, 0.04, abs(fract(sv * 4.0) - 0.5))
+                let canvas = mix(vec3(0.95, 0.89, 0.76), vec3(0.84, 0.75, 0.60), seam_b * 0.45)
+                return Substance {
+                    albedo: canvas,
+                    roughness: 0.78,
+                    ior: 1.45,
+                    subsurface: 0.82,
+                    bump: weave - 0.002 * seam_b,
+                    ..lambert(canvas)
+                }
             }
         }
-        // Brass fittings near mast collar and bow cap.
-        if (length(q.xz - vec2(0.0, -0.45)) < 0.08 && abs(q.y - 1.15) < 0.14) || q.z < -2.30 {
-            return metal(vec3(0.84, 0.66, 0.28), roughness: 0.26)
+        // Brass fittings near mast collar, boom rings, and bow cap.
+        if (length(q.xz - vec2(0.0, -0.45)) < 0.075 && (abs(q.y - 1.15) < 0.14 || abs(q.y - 2.65) < 0.08)) || q.z < -2.30 {
+            return metal(vec3(0.88, 0.69, 0.30), roughness: 0.22)
         }
         // Clinker-built seasoned oak planking with overlapping lapstrake bevel grooves & wet waterline coat!
-        let lap = fract((q.y + 0.5) * 6.5)
-        let groove = 1.0 - smoothstep(0.0, 0.14, lap)
-        let grain = 0.5 + 0.5 * sin(q.z * 5.2 + 0.9 * sin(q.y * 14.0))
-        let oak_col = mix(vec3(0.28, 0.16, 0.09), vec3(0.42, 0.26, 0.14), grain) * (1.0 - 0.25 * groove)
-        let wet = 1.0 - smoothstep(-0.08, 0.22, q.y)
+        let lap = fract((q.y + 0.5) * 7.2)
+        let groove = 1.0 - smoothstep(0.0, 0.13, lap)
+        let grain = 0.5 + 0.5 * sin(q.z * 5.8 + 0.9 * sin(q.y * 15.0))
+        let oak_col = mix(vec3(0.24, 0.13, 0.07), vec3(0.40, 0.23, 0.12), grain) * (1.0 - 0.28 * groove)
+        let wet = 1.0 - smoothstep(-0.08, 0.24, q.y)
         Substance {
-            albedo: oak_col * (1.0 - 0.32 * wet),
-            roughness: mix(0.56, 0.18, wet),
-            coat: 0.65 * wet,
+            albedo: oak_col * (1.0 - 0.35 * wet),
+            roughness: mix(0.52, 0.16, wet),
+            coat: 0.70 * wet,
             ior: 1.5,
             bump: -0.006 * groove,
             ..lambert(oak_col)

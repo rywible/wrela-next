@@ -297,15 +297,19 @@ fn sun_trace_pixel(
     let fp = v.pixel() * at.w
     let rd = v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5))
     let x = v.at + rd * at.w
-    let o = x + at.xyz * fp
+    let l = log2(max(fp, 1.0e-9) / fine) + bias
+    let k = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
+    // Voxel-aware normal + sun bias: eliminates trilinear brick self-shadowing stair-steps on
+    // distant coarse-LOD slopes while remaining sub-millimeter tight on close-up surfaces.
+    let voxel_k = fine * exp2(f32(k))
+    let n_bias = max(fp * 1.45, min(voxel_k * 0.45, fp * 3.6))
+    let o = x + at.xyz * n_bias + way * (fp * 0.45)
     let safe_way = vec3(
         if abs(way.x) < 1.0e-12 { 1.0e-12 } else { way.x },
         if abs(way.y) < 1.0e-12 { 1.0e-12 } else { way.y },
         if abs(way.z) < 1.0e-12 { 1.0e-12 } else { way.z },
     )
     let inv_way = vec3(1.0) / safe_way
-    let l = log2(max(fp, 1.0e-9) / fine) + bias
-    let k = u32(clamp(floor(l), 0.0, f32(LEVELS - 1)))
     let dims = vec3(f32(ax * TEX), f32(ay * TEX), f32(az * TEX))
     let sc = sun.at(o)
     let nn = if sc == NO_CELL { 0 } else { min(sun_buf[sl.shadows + sc], SUN_MOST) }

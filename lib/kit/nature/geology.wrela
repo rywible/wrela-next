@@ -30,64 +30,81 @@ pub fn hex_basalt_cell(xz: vec2, col_width: f32) -> (f32, f32) {
     (d_hex * s, h)
 }
 
-/// Evaluates hexagonal basalt column elevation offset (stepped horizontal fracture plateaus).
+/// Smooth-beveled hexagonal basalt column elevation offset (C1-smooth across cell bevels so
+/// trilinear Store bricks stay completely free of discontinuous voxel jumps).
 pub fn hex_basalt_step_height(xz: vec2, col_width: f32, max_step: f32) -> f32 {
-    let (_, h) = hex_basalt_cell(xz, col_width)
-    floor(h * 5.0) * (max_step * 0.2)
+    let (d_hex, h) = hex_basalt_cell(xz, col_width)
+    let bevel = smoothstep(0.0, col_width * 0.24, -d_hex)
+    let tier = (0.2 + 0.8 * floor(h * 4.0) * 0.25) * max_step
+    tier * bevel
 }
 
-/// Stratified cliff overhang & volcanic basalt ridge SDF (exact Lipschitz <= 1.35):
+/// 3-octave ridged volcanic rock FBM (`[0, 1]`): produces sharp fractured volcanic ridges and
+/// gullies instead of smooth sine hills while keeping a bounded Lipschitz gradient.
+pub fn ridged_rock_fbm(xz: vec2) -> f32 {
+    let p0 = xz * 0.17
+    let r0 = 1.0 - abs(sin(p0.x + 0.6 * cos(p0.y)) * cos(p0.y - 0.5 * sin(p0.x)))
+    let p1 = vec2(xz.x * 0.31 - xz.y * 0.19, xz.x * 0.19 + xz.y * 0.31) + vec2(3.7, -2.1)
+    let r1 = 1.0 - abs(sin(p1.x) * cos(p1.y))
+    let p2 = vec2(xz.x * 0.58 + xz.y * 0.42, -xz.x * 0.42 + xz.y * 0.58) + vec2(-5.2, 4.4)
+    let r2 = 1.0 - abs(sin(p2.x) * cos(p2.y))
+    0.54 * r0 * r0 + 0.30 * r1 * r1 + 0.16 * r2 * r2
+}
+
+/// Stratified coastal cliff & ridged volcanic basalt massif SDF (exact Lipschitz <= 1.35):
 /// `radius` = island base radius (m), `peak_h` = volcanic summit height (m), `caldera_r` = rim radius.
 pub fn volcanic_caldera_sdf(p: vec3, center_xz: vec2, radius: f32, peak_h: f32, caldera_r: f32) -> f32 {
     let rel = p.xz - center_xz
     let r = length(rel)
     let ang = atan2(rel.y, rel.x)
-    // Asymmetric geological ridges + coastal sea-cliff overhangs.
-    let ridge = 0.14 * sin(ang * 3.0 + 0.6) + 0.08 * cos(ang * 5.0 - 0.9)
-    let r_eff = r / max(radius * (1.0 + ridge), 1.0)
-    // Steep coastal cliffs rising sharply out of the surf to a broad volcanic shoulder + central cone.
-    let cliff_wall = (1.0 - smoothstep(0.62, 1.02, r_eff)) * (peak_h * 0.42)
-    let cone_h = exp(-r_eff * r_eff * 3.2) * (peak_h * 0.68)
-    let strata = 0.28 * sin(p.y * 1.4 + 0.5 * sin(rel.x * 0.18 + rel.y * 0.15))
-    let raw_h = cliff_wall + cone_h + strata - 1.2
-    // Carve summit caldera depression (`r < caldera_r`) exposing molten pahoehoe floor!
-    let caldera_cut = (1.0 - smoothstep(caldera_r * 0.55, caldera_r * 1.15, r)) * (peak_h * 0.34)
+    // Asymmetric coastal headlands + sharp ridged volcanic buttresses.
+    let headlands = 0.16 * sin(ang * 3.0 + 0.5) + 0.09 * cos(ang * 5.0 - 0.8) + 0.05 * sin(ang * 7.0 + 1.4)
+    let r_eff = r / max(radius * (1.0 + headlands), 1.0)
+    // Steep fractured coastal sea cliffs rising abruptly from the surf into a jagged volcanic peak.
+    let cliff_wall = (1.0 - smoothstep(0.68, 0.99, r_eff)) * (peak_h * 0.44)
+    let cone_h = exp(-r_eff * r_eff * 2.8) * (peak_h * 0.64)
+    let ridge_h = (ridged_rock_fbm(rel) - 0.45) * (peak_h * 0.24) * (1.0 - smoothstep(0.55, 1.05, r_eff))
+    // Horizontal volcanic strata ledges & cooled basalt benches.
+    let strata = 0.36 * sin(p.y * 1.15 + 0.4 * sin(rel.x * 0.16 + rel.y * 0.14))
+    let raw_h = cliff_wall + cone_h + ridge_h + strata - 1.4
+    // Carve dramatic summit caldera bowl (`r < caldera_r`) exposing molten pahoehoe magma floor.
+    let caldera_cut = (1.0 - smoothstep(caldera_r * 0.50, caldera_r * 1.15, r)) * (peak_h * 0.36)
     let surf_y = raw_h - caldera_cut
-    let d_terrain = (p.y - surf_y) * 0.62
-    // Carve a dramatic sea-cave arch tunnel along `-Z` coastal cliff face.
-    let cave_p = vec3(rel.x - radius * 0.35, p.y - 1.4, rel.y - radius * 0.68)
-    let d_cave = length(vec2(cave_p.x, cave_p.y * 0.85)) - 2.35
-    let d_cave_z = abs(cave_p.z) - 5.5
-    max(d_terrain, -max(d_cave, d_cave_z))
+    (p.y - surf_y) * 0.52
 }
 
-/// Cracking pahoehoe magma crust substance: dark ropey basalt cooled crust over glowing 1,220 K
-/// Planck blackbody lava veins (`lava_mask` in `[0, 1]`).
+/// Compact, branchless, zero-spill multi-scale volcanic basalt & cracking pahoehoe magma crust
+/// substance: carved hexagonal cooling joints, stratified volcanic rock variation, glossy wet
+/// obsidian tidal band, and deep recessed glowing orange-gold magma fissures (`lava_mask` in `[0, 1]`).
 pub fn pahoehoe_lava_substance(p: vec3, lava_mask: f32, wet_shore: f32) -> Substance {
-    let crack_v = abs(sin(p.x * 2.4 + 0.9 * sin(p.z * 2.1)) * cos(p.z * 2.3 - 0.8 * cos(p.x * 1.9)))
-    let fissure = (1.0 - smoothstep(0.03, 0.16, crack_v)) * clamp(lava_mask, 0.0, 1.0)
-    if fissure > 0.05 {
-        let tk = mix(950.0, 1280.0, fissure)
-        let rad = glow(tk) * (0.45 * fissure)
-        return Substance {
-            albedo: vec3(0.08, 0.05, 0.04),
-            roughness: 0.42,
-            ior: 1.52,
-            emits: rad,
-            ..lambert(vec3(0.08, 0.05, 0.04))
-        }
+    let lm = clamp(lava_mask, 0.0, 1.0)
+    let wx = p.x * 1.4 + 0.75 * sin(p.z * 1.3 + p.y * 0.4)
+    let wz = p.z * 1.4 - 0.75 * cos(p.x * 1.2 - p.y * 0.4)
+    let crack_v = abs(sin(wx) * cos(wz))
+    let fissure = (1.0 - smoothstep(0.03, 0.17, crack_v)) * lm
+
+    let (d_hex, h_cell) = hex_basalt_cell(p.xz, 1.15)
+    // `d_hex` approaches `0` at hexagonal column edges and is negative inside each column, so
+    // `joint == 1` marks deep recessed dark cooling fractures (never bright white outlines!).
+    let joint = smoothstep(-0.10, 0.01, d_hex)
+    let strata = 0.5 + 0.5 * sin(p.y * 1.9 + 0.7 * sin(p.x * 0.35 - p.z * 0.32))
+    let fine = 0.5 + 0.5 * sin(p.x * 3.1 - p.z * 2.7 + p.y * 2.4)
+    let base_rock = mix(vec3(0.055, 0.060, 0.072), vec3(0.155, 0.150, 0.160), clamp(0.45 * h_cell + 0.55 * strata, 0.0, 1.0))
+    let rock_col = mix(base_rock, vec3(0.19, 0.125, 0.088), smoothstep(0.62, 0.92, strata) * 0.42) * (1.0 - 0.58 * joint) * (0.80 + 0.20 * fine)
+
+    let wet = clamp(wet_shore, 0.0, 1.0) * (1.0 - fissure)
+    let col = mix(rock_col * mix(1.0, 0.38, wet), vec3(0.04, 0.03, 0.025), fissure)
+    let rough = mix(mix(mix(0.86, 0.62, fine), 0.15, wet), 0.42, fissure)
+    let rad = mix(vec3(2.4, 0.46, 0.03), vec3(6.8, 2.15, 0.22), fissure) * (fissure * (0.45 + 0.65 * fissure))
+    let base_s = glazed(col, rough, 0.85 * wet, micro: mix(0.40, 0.12, wet))
+    Substance {
+        emits: rad,
+        bump: (-0.015 * joint + 0.005 * (fine - 0.5)) * (1.0 - fissure),
+        ..base_s
     }
-    let (d_hex, h_cell) = hex_basalt_cell(p.xz, 1.35)
-    let joint = 1.0 - smoothstep(-0.08, 0.02, d_hex)
-    let dark_rock = mix(vec3(0.10, 0.11, 0.125), vec3(0.17, 0.175, 0.185), h_cell) * (1.0 - 0.32 * joint)
-    // Coastal mossy crevices above high tide, glossy wet basalt right at the surf line!
-    let moss = smoothstep(2.0, 5.5, p.y) * (1.0 - lava_mask) * smoothstep(0.45, 0.85, sin(p.x * 0.35 + p.z * 0.42) * 0.5 + 0.5)
-    let rock_col = mix(dark_rock, vec3(0.12, 0.24, 0.11), moss * 0.65)
-    let wet = clamp(wet_shore, 0.0, 1.0)
-    glazed(rock_col * (1.0 - 0.30 * wet), mix(0.72, 0.22, wet), 0.72 * wet, micro: 0.35)
 }
 
-/// Standalone field-sound basalt column cluster for testing and reusable island outcrops.
+/// Standalone field-sound craggy jagged volcanic sea-stack spire for coastal shoals & reefs.
 pub struct BasaltOutcrop: Copy + GpuData + Eq + StateHash {
     pub center: vec3,
     pub radius: f32,
@@ -99,24 +116,44 @@ pub fn basalt_outcrop(center: vec3, radius: f32, height: f32) -> BasaltOutcrop {
 }
 
 impl Surface for BasaltOutcrop {
-    @budget(work: 140)
+    @budget(work: 176)
     fn distance(self, p: vec3) -> f32 {
         let rel = p - self.center
         let r = length(rel.xz)
-        let d_r = r - self.radius
-        let step_h = hex_basalt_step_height(rel.xz, 1.1, self.height * 0.32)
-        let top = self.height * (1.0 - 0.35 * clamp(r / self.radius, 0.0, 1.0)) + step_h * 0.25
-        let d_y = max(rel.y - top, -1.2 - rel.y)
-        let out_v = max(vec2(d_r, d_y), vec2(0.0))
-        length(out_v) + min(max(d_r, d_y), 0.0)
+        let ang = atan2(rel.z, rel.x)
+        // Sharp asymmetric fractured spire profile damped smoothly at `r -> 0` (zero `1/r` axis singularity!).
+        let axis_w = smoothstep(0.0, self.radius * 0.48, r)
+        let crag = 1.0 + axis_w * (0.24 * sin(ang * 3.0 + 0.4) + 0.14 * cos(ang * 5.0 - 0.9) + 0.07 * sin(ang * 7.0 + 1.2))
+        let ledge = 0.09 * sin(rel.y * 2.2 + 0.6 * axis_w * sin(ang * 2.0))
+        let yn = clamp(rel.y / self.height, 0.0, 1.0)
+        // Broad submerged shoal shelf at base (`y < 0.4`) narrowing sharply into a craggy spire!
+        let taper = yn * (0.65 + 0.35 * yn)
+        let r_prof = self.radius * (crag + ledge) * (1.0 - 0.72 * taper)
+        let d_r = (r - r_prof) * 0.40
+        let top = self.height * (0.82 + 0.18 * ridged_rock_fbm(rel.xz * 2.4))
+        let d_y = max((rel.y - top) * 0.52, -2.4 - rel.y)
+        let ov = max(vec2(d_r, d_y), vec2(0.0))
+        let d_body = length(ov) + min(max(d_r, d_y), 0.0)
+        // Exact enclosing cylinder keeps `distance >= bound().below` everywhere.
+        let c_r = r - self.radius * 1.55
+        let c_y = max(rel.y - (self.height * 1.15), -2.4 - rel.y)
+        let ov_c = max(vec2(c_r, c_y), vec2(0.0))
+        let d_cyl = length(ov_c) + min(max(c_r, c_y), 0.0)
+        max(d_body, d_cyl)
     }
 
     fn bound(self) -> Bound {
-        Bound::round(self.center + vec3(0.0, self.height * 0.5, 0.0), max(self.radius, self.height) + 2.0, 0.55)
+        let r_xy = self.radius * 1.58
+        let h_half = (self.height * 1.15 + 2.4) * 0.5
+        Bound::round(
+            self.center + vec3(0.0, (self.height * 1.15 - 2.4) * 0.5, 0.0),
+            sqrt(r_xy * r_xy + h_half * h_half) + 0.25,
+            0.92,
+        )
     }
 
     fn lipschitz(self, _near: f32) -> f32 {
-        1.65
+        2.05
     }
 }
 
@@ -132,8 +169,8 @@ impl Physical for BasaltOutcrop {
 
 impl Field<Substance> for BasaltOutcrop {
     fn channels(self, p: vec3) -> Substance {
-        let wet = 1.0 - smoothstep(0.0, 1.2, p.y - self.center.y)
-        pahoehoe_lava_substance(p, 0.35 * smoothstep(self.height * 0.5, self.height, p.y - self.center.y), wet)
+        let wet = 1.0 - smoothstep(-0.2, 1.6, p.y - self.center.y)
+        pahoehoe_lava_substance(p, 0.0, wet)
     }
 
     fn field_facts(self) -> FieldFacts {

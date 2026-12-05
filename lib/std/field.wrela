@@ -106,6 +106,12 @@ pub trait Surface: Copy + GpuData {
         self.ray_step(p, d, most, inv_steep, over)
     }
 
+    /// Optional analytical shading normal override (e.g. multi-octave heightfield capillary
+    /// ripples filtered by pixel footprint `fp`). Defaults to the geometric SDF gradient `geom_n`.
+    fn shade_normal(self, _p: vec3, geom_n: vec3, _fp: f32) -> vec3 {
+        geom_n
+    }
+
     /// Its distance at `p` as something `footprint` wide sees it (a pixel's or a cell's span):
     /// detail finer than the footprint fades to its mean instead of aliasing. A displacement
     /// filters its noise (`Noise::filtered`), and every combinator passes the footprint on, so
@@ -2840,6 +2846,16 @@ impl<A: Surface, B: Surface> Surface for Union<A, B> {
         min(self.a.distance(p), self.b.distance(p))
     }
 
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        let a = self.a.distance_within(p, 1.0e30)
+        let b = self.b.distance_within(p, a)
+        if a <= b {
+            self.a.shade_normal(p, geom_n, fp)
+        } else {
+            self.b.shade_normal(p, geom_n, fp)
+        }
+    }
+
     /// Each operand asked within the nearer of `most` and what the other gave: one past them
     /// both is past the `min`, so only what is nearer than everything before it is asked.
     fn distance_within(self, p: vec3, most: f32) -> f32 {
@@ -3178,6 +3194,19 @@ impl<S: Surface, const N: u32> Surface for UnionAll<S, N> {
             first += n
         }
         self.bound()
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        var best = 1.0e30
+        var idx: u32 = 0
+        for j in 0..N {
+            let d = self.parts[j].distance_within(p, best)
+            if d < best {
+                best = d
+                idx = j
+            }
+        }
+        self.parts[idx].shade_normal(p, geom_n, fp)
     }
 
     /// Its parts' own, joined by `min`, within its own (`own_near`).
@@ -5765,6 +5794,9 @@ impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
         self.inner.is_convex()
     }
 
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -5924,6 +5956,10 @@ impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
 
     fn is_convex(self) -> bool {
         self.inner.is_convex()
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
     }
 
     fn slope_box<G: Copy + fn(vec3) -> vec3>(
@@ -6612,6 +6648,10 @@ impl<S: Surface> Surface for Held<S> {
         held(self.inner.unplaced())
     }
 
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
+
 
     /// Past `most` by its kept bound, that bound; else its surface's, within `most`.
     fn distance_within(self, p: vec3, most: f32) -> f32 {
@@ -6854,6 +6894,19 @@ impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
             first += n
         }
         self.held
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        var best = 1.0e30
+        var idx: u32 = 0
+        for j in 0..N {
+            let d = self.parts[j].distance_within(p, best)
+            if d < best {
+                best = d
+                idx = j
+            }
+        }
+        self.parts[idx].shade_normal(p, geom_n, fp)
     }
 
     fn interval_near(self, b: Box3) -> Interval {
@@ -7361,6 +7414,9 @@ impl<S: Surface> Surface for Of<S> {
         self.inner.is_convex()
     }
 
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
@@ -7504,6 +7560,9 @@ impl<S: Surface> Surface for NotMatter<S> {
         self.inner.is_convex()
     }
 
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
 
     fn slope_box<F: Copy + fn(vec3) -> vec3>(
         self,
