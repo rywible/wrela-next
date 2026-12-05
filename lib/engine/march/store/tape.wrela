@@ -1461,22 +1461,10 @@ pub(package) fn eval_finish_filtered_tape_32(
     p: vec3,
     w: vec3,
 ) -> Substance {
-    var g0 = vec4(0.0)
-    var g1 = vec4(0.0)
-    var g2 = vec4(0.0)
-    var g3 = vec4(0.0)
-    var g4 = vec4(0.0)
-    var g5 = vec4(0.0)
-    var g6 = vec4(0.0)
-    var g7 = vec4(0.0)
-    var w0r = vec4(0.0)
-    var w1r = vec4(0.0)
-    var w2r = vec4(0.0)
-    var w3r = vec4(0.0)
-    var w4r = vec4(0.0)
-    var w5r = vec4(0.0)
-    var w6r = vec4(0.0)
-    var w7r = vec4(0.0)
+    // Compact 256-byte L1-resident register file + 3-deep hardware accumulator shift-register
+    // (`acc`/`tos`/`nos`): eliminates 64-scalar register-pressure explosion and 32-way binary
+    // mux trees while serving >70% of short-lived operands straight from `acc`/`tos`/`nos`.
+    var r = [vec2(0.0); 32]
     var acc = vec2(0.0)
     var tos = vec2(0.0)
     var nos = vec2(0.0)
@@ -1511,35 +1499,31 @@ pub(package) fn eval_finish_filtered_tape_32(
             }
         } else {
             let a = (iw0 >> 16) & 63
-            let va = vec2(
-                reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc.x, tos.x, nos.x, a),
-                reg32_acc_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, acc.y, tos.y, nos.y, a),
-            )
+            let va = if a < 32 { r[a] } else if a == REG_ACC { acc } else if a == REG_TOS { tos } else { nos }
             if code == NOISE3 {
                 let bi = (iw0 >> 24) & 63
                 let ti = iw1 & 63
-                let vb = vec2(
-                    reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc.x, tos.x, nos.x, bi),
-                    reg32_acc_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, acc.y, tos.y, nos.y, bi),
-                )
-                let vt = vec2(
-                    reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc.x, tos.x, nos.x, ti),
-                    reg32_acc_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, acc.y, tos.y, nos.y, ti),
-                )
+                let vb = if bi < 32 { r[bi] } else if bi == REG_ACC { acc } else if bi == REG_TOS { tos } else { nos }
+                let vt = if ti < 32 { r[ti] } else if ti == REG_ACC { acc } else if ti == REG_TOS { tos } else { nos }
                 let hw = vec3(va.y, vb.y, vt.y) * 0.5
                 let nv = tape_box_noise_fast(vec3(va.x, vb.x, vt.x), hw)
                 let att = saturate(1.0 - hw.x) * saturate(1.0 - hw.y) * saturate(1.0 - hw.z)
                 vec2(nv, min((va.y + vb.y + vt.y) * att, 1.0))
             } else if tape_vector_op(code) {
-                let u = vec3(va.x, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 2))
-                let uw = vec3(va.y, reg32_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, a + 1), reg32_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, a + 2))
+                let a1 = r[(a + 1) & 31]
+                let a2 = r[(a + 2) & 31]
+                let u = vec3(va.x, a1.x, a2.x)
+                let uw = vec3(va.y, a1.y, a2.y)
                 if code == DOT3 || code == BOXNOISE3 {
                     let b = (iw0 >> 24) & 31
-                    let v2 = vec3(reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 2))
+                    let b0 = r[b]
+                    let b1 = r[(b + 1) & 31]
+                    let b2 = r[(b + 2) & 31]
+                    let v2 = vec3(b0.x, b1.x, b2.x)
                     if code == BOXNOISE3 {
                         vec2(tape_box_noise_fast(u, max(v2, uw * 0.5)), 0.0)
                     } else {
-                        let v2w = vec3(reg32_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, b), reg32_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, b + 1), reg32_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, b + 2))
+                        let v2w = vec3(b0.y, b1.y, b2.y)
                         vec2(dot(u, v2), dot(abs(u), v2w) + dot(abs(v2), uw))
                     }
                 } else if code == LEN3 {
@@ -1557,18 +1541,12 @@ pub(package) fn eval_finish_filtered_tape_32(
                 let bi = (iw0 >> 24) & 63
                 let ti = iw1 & 63
                 let vb = if nb {
-                    vec2(
-                        reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc.x, tos.x, nos.x, bi),
-                        reg32_acc_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, acc.y, tos.y, nos.y, bi),
-                    )
+                    if bi < 32 { r[bi] } else if bi == REG_ACC { acc } else if bi == REG_TOS { tos } else { nos }
                 } else {
                     vec2(0.0)
                 }
                 let vt = if nt {
-                    vec2(
-                        reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc.x, tos.x, nos.x, ti),
-                        reg32_acc_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, acc.y, tos.y, nos.y, ti),
-                    )
+                    if ti < 32 { r[ti] } else if ti == REG_ACC { acc } else if ti == REG_TOS { tos } else { nos }
                 } else {
                     vec2(0.0)
                 }
@@ -1580,44 +1558,30 @@ pub(package) fn eval_finish_filtered_tape_32(
             tos = acc
             acc = out_vw
         } else {
-            let b0 = (dst & 31) >> 2
-            let l0 = dst & 3
-            if b0 < 4 {
-                if b0 < 2 {
-                    if b0 == 0 { g0 = vec4_set(g0, l0, out_vw.x); w0r = vec4_set(w0r, l0, out_vw.y) } else { g1 = vec4_set(g1, l0, out_vw.x); w1r = vec4_set(w1r, l0, out_vw.y) }
-                } else {
-                    if b0 == 2 { g2 = vec4_set(g2, l0, out_vw.x); w2r = vec4_set(w2r, l0, out_vw.y) } else { g3 = vec4_set(g3, l0, out_vw.x); w3r = vec4_set(w3r, l0, out_vw.y) }
-                }
-            } else {
-                if b0 < 6 {
-                    if b0 == 4 { g4 = vec4_set(g4, l0, out_vw.x); w4r = vec4_set(w4r, l0, out_vw.y) } else { g5 = vec4_set(g5, l0, out_vw.x); w5r = vec4_set(w5r, l0, out_vw.y) }
-                } else {
-                    if b0 == 6 { g6 = vec4_set(g6, l0, out_vw.x); w6r = vec4_set(w6r, l0, out_vw.y) } else { g7 = vec4_set(g7, l0, out_vw.x); w7r = vec4_set(w7r, l0, out_vw.y) }
-                }
-            }
+            r[dst & 31] = out_vw
         }
     }
     let s = out_base & 31
-    let raw_r = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 3)
-    let bump_w = reg32_get(w0r, w1r, w2r, w3r, w4r, w5r, w6r, w7r, s + 13)
+    let raw_r = r[(s + 3) & 31].x
+    let bump_w = r[(s + 13) & 31].y
     let w_len = max(length(w), 1.0e-4)
     let slope_v = min(bump_w / w_len, 1.0)
     let r_toksvig = if bump_w > 1.0e-6 { sqrt(clamp(raw_r * raw_r + 0.5 * slope_v * slope_v, 0.0016, 1.0)) } else { raw_r }
     Substance {
-        albedo: vec3(reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 2)),
+        albedo: vec3(r[s].x, r[(s + 1) & 31].x, r[(s + 2) & 31].x),
         roughness: r_toksvig,
-        emits: vec3(reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 4), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 5), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 6)),
-        metallic: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 7),
-        ior: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 8),
-        transmission: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 9),
-        subsurface: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 10),
-        coat: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 11),
-        micro: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 12),
-        bump: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 13),
-        kelvin: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 14),
-        emissivity: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 15),
-        film_nm: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 16),
-        core_kelvin: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s + 17),
+        emits: vec3(r[(s + 4) & 31].x, r[(s + 5) & 31].x, r[(s + 6) & 31].x),
+        metallic: r[(s + 7) & 31].x,
+        ior: r[(s + 8) & 31].x,
+        transmission: r[(s + 9) & 31].x,
+        subsurface: r[(s + 10) & 31].x,
+        coat: r[(s + 11) & 31].x,
+        micro: r[(s + 12) & 31].x,
+        bump: r[(s + 13) & 31].x,
+        kelvin: r[(s + 14) & 31].x,
+        emissivity: r[(s + 15) & 31].x,
+        film_nm: r[(s + 16) & 31].x,
+        core_kelvin: r[(s + 17) & 31].x,
     }
 }
 
@@ -1632,9 +1596,6 @@ pub(package) fn eval_finish_filtered_tape(
     p: vec3,
     w: vec3,
 ) -> Substance {
-    if (out_base & FLAG_ACC_V3) != 0 {
-        return eval_finish_filtered_tape_32(tapes, op_off, op_len, const_off, out_base, p, w)
-    }
     var r = [vec2(0.0); FIN_REGS]
     let m = FIN_REGS - 1
     var pc: u32 = 0

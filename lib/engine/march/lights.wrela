@@ -634,7 +634,7 @@ const TILES_PER_FACE: u32 = TILES_SIDE * TILES_SIDE
 const TILES_PER_LIGHT: u32 = 6 * TILES_PER_FACE
 const CAST_TILES_MAX: u32 = LIGHTS_MOST * TILES_PER_LIGHT
 const TILES_PER_GROUP: u32 = 64 / (CUBE_TILE * CUBE_TILE)
-const DEPTH_STEPS: u32 = 16
+const DEPTH_STEPS: u32 = 12
 const DEPTH_REACH: f32 = 80.0
 
 /// How far (m, and a hundredth of the way come) a light's ray is from matter when it is clear of
@@ -864,19 +864,19 @@ pub fn light_depth_setup_cs(
                         }
                     }
                 } else {
-                    let sweep_mod: u32 = if smooth_move { 192 } else { 96 }
+                    let sweep_mod: u32 = if smooth_move { 384 } else { 192 }
                     let sweep_idx = (frame + j * 13) % sweep_mod
-                    let sweep_face = if smooth_move { sweep_idx / 32 } else { sweep_idx / 16 }
-                    let sweep_slot = if smooth_move { sweep_idx % 32 } else { sweep_idx % 16 }
+                    let sweep_face = if smooth_move { sweep_idx / 64 } else { sweep_idx / 32 }
+                    let sweep_slot = if smooth_move { sweep_idx % 64 } else { sweep_idx % 32 }
                     let sweep_lo = if smooth_move {
-                        if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
+                        if sweep_slot < 32 { 0x1 << sweep_slot } else { 0 }
                     } else {
-                        if sweep_slot < 8 { 0xF << (sweep_slot * 4) } else { 0 }
+                        if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
                     }
                     let sweep_hi = if smooth_move {
-                        if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
+                        if sweep_slot >= 32 { 0x1 << (sweep_slot - 32) } else { 0 }
                     } else {
-                        if sweep_slot >= 8 { 0xF << ((sweep_slot - 8) * 4) } else { 0 }
+                        if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
                     }
                     var mask = if face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
                     if moved_n > 0 && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
@@ -1255,6 +1255,8 @@ pub struct Lights {
     moved: Vec<vec4>,
     moved_buf: GpuBuffer<vec4>,
     all: bool,
+    grid_ready: bool,
+    depth_ready: bool,
     pub any_switched: bool,
 }
 
@@ -1267,20 +1269,19 @@ pub fn lights() -> Lights {
         states.push(0)
         decided.push(0)
     }
-    let cells = LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS
-    let col_bins = LIGHT_CELLS * LIGHT_CELLS * PATCHES_PER_LIGHT
-    let row_bins = LIGHT_CELLS * PATCHES_PER_LIGHT
+    // Lazy-allocate heavy reduction grids (`lit/pos_face/norm_c/moments`) and shadow-cube
+    // depth/tile storage on first use so inactive `MarchSight` instances (`Sight::truth`) hold ~0 MiB.
     Lights {
         lights: buffer(LIGHTS_MOST),
         patches: buffer(LIGHTS_MOST * PATCHES_PER_LIGHT),
         count: 0,
-        depth: texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST),
+        depth: texture3d(width: 1, height: 1, depth: 1),
         baked: buffer(1),
-        lit: buffer(cells),
-        pos_face: buffer(cells),
-        norm_c: buffer(cells),
-        col_moments: buffer(col_bins),
-        row_moments: buffer(row_bins),
+        lit: buffer(1),
+        pos_face: buffer(1),
+        norm_c: buffer(1),
+        col_moments: buffer(1),
+        row_moments: buffer(1),
         one: buffer(1),
         one_patches: buffer(PATCHES_PER_LIGHT),
         keys: keys.clone(),
@@ -1290,16 +1291,41 @@ pub fn lights() -> Lights {
         frames: 1,
         cast_at: buffer(LIGHTS_MOST * 4),
         now_at: buffer(LIGHTS_MOST * 4),
-        cast_tiles: buffer(1 + CAST_TILES_MAX),
+        cast_tiles: buffer(1),
         args: buffer(LIGHTS_MOST),
         moved: Vec::new(),
         moved_buf: buffer(MOVED_MOST * 2),
         all: true,
+        grid_ready: false,
+        depth_ready: false,
         any_switched: false,
     }
 }
 
 impl Lights {
+    fn ensure_grid(mut self) {
+        if self.grid_ready {
+            return
+        }
+        self.grid_ready = true
+        let cells = LIGHT_CELLS * LIGHT_CELLS * LIGHT_CELLS
+        let col_bins = LIGHT_CELLS * LIGHT_CELLS * PATCHES_PER_LIGHT
+        let row_bins = LIGHT_CELLS * PATCHES_PER_LIGHT
+        self.lit = buffer(cells)
+        self.pos_face = buffer(cells)
+        self.norm_c = buffer(cells)
+        self.col_moments = buffer(col_bins)
+        self.row_moments = buffer(row_bins)
+    }
+
+    fn ensure_depth(mut self) {
+        if self.depth_ready {
+            return
+        }
+        self.depth_ready = true
+        self.depth = texture3d(width: 6 * FACE, height: FACE, depth: LIGHTS_MOST)
+        self.cast_tiles = buffer(1 + CAST_TILES_MAX)
+    }
     /// Empties the list for a new frame: each place's key kept as the last frame's.
     pub fn begun(mut self) {
         self.count = 0
@@ -1384,6 +1410,7 @@ impl Lights {
 
     /// Runs the 5-stage light reduction for `field` (over bound `b`, at `cells` resolution) into `self.one`/`self.one_patches`.
     fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound, tag: f32, cells: u32) {
+        self.ensure_grid()
         label("lights_gathered")
         let g = light_grid_of(b, cells)
         let cols = g.n.x * g.n.y
@@ -1426,6 +1453,7 @@ impl Lights {
         if !(b.radius > 0.0 && b.radius < 1.0e4) {
             return
         }
+        self.ensure_grid()
         label("lights_gathered")
         let g = light_grid_of(b, LIGHT_CELLS)
         let cols = g.n.x * g.n.y
@@ -1508,6 +1536,7 @@ impl Lights {
         if self.count == 0 {
             return
         }
+        self.ensure_depth()
         label("lights_cast")
         let max_tiles = self.count * TILES_PER_LIGHT
         let w = kernel_work(light_depths.bind(stored: stored, lights: self.lights.items(), cast_tiles: self.cast_tiles.items(), first_tile: 0, count_tiles: 0, depth: mut self.depth))

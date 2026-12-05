@@ -407,6 +407,8 @@ pub struct Store {
     tree_reads: Vec<Vec<Pending<u8>>>,
     tree_files: Vec<Vec<u32>>,
     tree_asked: Vec<bool>,
+    tree_pieces_next: Vec<u32>,
+    tree_pieces_end: Vec<u32>,
     tree_writes: Vec<Pending<u8>>,
     mass_file_reads: Vec<Vec<Pending<u8>>>,
     mass_files: Vec<Vec<u32>>,
@@ -693,6 +695,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         tree_reads: Vec::new(),
         tree_files: Vec::new(),
         tree_asked: Vec::new(),
+        tree_pieces_next: Vec::new(),
+        tree_pieces_end: Vec::new(),
         tree_writes: Vec::new(),
         mass_file_reads: Vec::new(),
         mass_files: Vec::new(),
@@ -1664,6 +1668,8 @@ impl Store {
             self.tree_reads[k] = Vec::new()
             self.tree_files[k] = Vec::new()
             self.tree_asked[k] = false
+            self.tree_pieces_next[k] = 0
+            self.tree_pieces_end[k] = 0
         }
         if k < u32(self.mass_file_reads.len()) {
             self.mass_file_reads[k] = Vec::new()
@@ -2164,6 +2170,8 @@ impl Store {
             self.tree_reads.push(Vec::new())
             self.tree_files.push(Vec::new())
             self.tree_asked.push(false)
+            self.tree_pieces_next.push(0)
+            self.tree_pieces_end.push(0)
             self.mass_file_reads.push(Vec::new())
             self.mass_files.push(Vec::new())
         }
@@ -2193,7 +2201,9 @@ impl Store {
                 },
             }
         }
-        // Its pieces in turn: the first says how many words.
+        // Its pieces in turn: pipeline at most 2 chunks in flight (~2 MiB) instead of queuing
+        // all chunks simultaneously so multi-MiB survey loads stay well under WASM heap budgets.
+        let name = self.tree_name(k)
         while u32(self.tree_reads[k].len()) > 0 {
             match self.tree_reads[k][0].poll() {
                 Some(Ok(bytes)) => {
@@ -2203,23 +2213,27 @@ impl Store {
                         j += 4
                     }
                     let _ = self.tree_reads[k].remove(0)
-                    // (Its first piece read: every other asked at once, read in turn.)
                     let have = u32(self.tree_files[k].len())
-                    if have <= TREE_CHUNK && have > 0 {
+                    if self.tree_pieces_end[k] == 0 && have <= TREE_CHUNK && have > 0 {
                         let want = self.tree_files[k][0]
                         if want > have {
                             self.tree_files[k].reserve_exact(want - have)
                         }
-                        let name = self.tree_name(k)
-                        for piece in 1..((want + TREE_CHUNK - 1) / TREE_CHUNK) {
-                            self.tree_reads[k].push(load(tree_path(name, piece)))
-                        }
+                        self.tree_pieces_next[k] = 1
+                        self.tree_pieces_end[k] = (want + TREE_CHUNK - 1) / TREE_CHUNK
+                    }
+                    while u32(self.tree_reads[k].len()) < 2 && self.tree_pieces_next[k] < self.tree_pieces_end[k] {
+                        let piece = self.tree_pieces_next[k]
+                        self.tree_pieces_next[k] = piece + 1
+                        self.tree_reads[k].push(load(tree_path(name, piece)))
                     }
                 },
                 Some(Err(_)) => {
                     // (No file, or a broken one: the tree is made.)
                     self.tree_reads[k] = Vec::new()
                     self.tree_files[k] = Vec::new()
+                    self.tree_pieces_next[k] = 0
+                    self.tree_pieces_end[k] = 0
                 },
                 None => {
                     return false

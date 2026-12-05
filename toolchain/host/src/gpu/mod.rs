@@ -2492,7 +2492,9 @@ impl Gpu {
                         match format {
                             TextureFormat::R16Float => VramTag::Atlas,
                             TextureFormat::Rgba8 => VramTag::Substance,
-                            TextureFormat::Rgba16Float if (w == 32 || w == 256) && h == 256 => {
+                            TextureFormat::Rgba16Float
+                                if (w == 32 || w == 128 || w == 256) && (h == 128 || h == 256) =>
+                            {
                                 VramTag::RadianceCache
                             }
                             TextureFormat::Rg32Uint
@@ -2521,6 +2523,29 @@ impl Gpu {
             add(VramTag::Targets, u64::from(s.width) * u64::from(s.height) * bpp);
         }
         let live_bytes: u64 = by_tag.iter().copied().sum();
+        static VRAM_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *VRAM_LOG.get_or_init(|| std::env::var_os("WRELA_VRAM_LOG").is_some()) {
+            let mut items: Vec<(u64, String)> = self
+                .made
+                .iter()
+                .filter_map(|(id, m)| match *m {
+                    Made::Buffer { size } if size >= (512 << 10) => {
+                        Some((u64::from(size), format!("buf#{id} {:.2}MiB", f64::from(size) / 1048576.0)))
+                    }
+                    Made::Texture { size: [w, h, d], format, transient: false, kind, .. } => {
+                        let b = u64::from(w) * u64::from(h) * u64::from(d.max(1)) * u64::from(format.bytes_per_texel().max(1));
+                        if b >= (512 << 10) {
+                            Some((b, format!("tex#{id} {:?} {w}x{h}x{d} {:?} {:.2}MiB", kind, format, b as f64 / 1048576.0)))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            items.sort_by(|a, b| b.0.cmp(&a.0));
+            eprintln!("vram_top (live={:.1}MiB): {}", live_bytes as f64 / 1048576.0, items.iter().take(15).map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(", "));
+        }
         wrela_gpu::VramStats {
             live_bytes,
             peak_bytes: self.vram_peak_bytes.max(live_bytes),

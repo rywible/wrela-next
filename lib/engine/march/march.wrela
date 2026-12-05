@@ -2795,10 +2795,13 @@ impl MarchSight {
         self.gbuf = writable_texture_array(width: width, height: height, layers: GBUF_LAYERS)
         self.which = texture(width: width, height: height)
         self.state_a = writable_texture(width: width, height: height)
-        self.state_b = writable_texture(width: width, height: height)
-        self.sun_a = writable_texture(width: width, height: height)
-        self.sun_b = writable_texture(width: width, height: height)
-        self.sun_also = writable_texture(width: width, height: height)
+        // Transient lifetime aliasing: keep full-res continuation/sun/history targets at 1x1
+        // until a path that actually writes them executes (`ensure_state_b`, `ensure_full_sun`,
+        // `ensure_last_history`).
+        self.state_b = writable_texture(width: 1, height: 1)
+        self.sun_a = writable_texture(width: 1, height: 1)
+        self.sun_b = writable_texture(width: 1, height: 1)
+        self.sun_also = writable_texture(width: 1, height: 1)
         let hw = max((width + 1) / 2, 1)
         let hh = max((height + 1) / 2, 1)
         self.sun_half_a = writable_texture(width: hw, height: hh)
@@ -2814,11 +2817,38 @@ impl MarchSight {
         self.tile_eye_end = buffer(n_tiles)
         self.tile_sun_live = buffer(n_tiles * 4)
         self.tile_lights = buffer(n_tiles)
-        self.last_place = texture(width: width, height: height)
-        self.last_sun = texture(width: width, height: height)
+        self.last_place = texture(width: 1, height: 1)
+        self.last_sun = texture(width: 1, height: 1)
         self.last_valid = false
         self.width = width
         self.height = height
+    }
+
+    /// Lazily sizes `state_b` only when multi-round eye continuation actually executes.
+    fn ensure_state_b(mut self) {
+        if self.state_b.width() != self.width || self.state_b.height() != self.height {
+            self.state_b = writable_texture(width: self.width, height: self.height)
+        }
+    }
+
+    /// Lazily sizes full-res sun targets (`sun_a`, `sun_b`) only for full-res sun marching paths.
+    pub fn ensure_full_sun(mut self) {
+        if self.sun_a.width() != self.width || self.sun_a.height() != self.height {
+            self.sun_a = writable_texture(width: self.width, height: self.height)
+        }
+        if self.sun_b.width() != self.width || self.sun_b.height() != self.height {
+            self.sun_b = writable_texture(width: self.width, height: self.height)
+        }
+    }
+
+    /// Lazily sizes full-res temporal history targets (`last_place`, `last_sun`) for `draw_fields`.
+    fn ensure_last_history(mut self) {
+        if self.last_place.width() != self.width || self.last_place.height() != self.height {
+            self.last_place = texture(width: self.width, height: self.height)
+        }
+        if self.last_sun.width() != self.width || self.last_sun.height() != self.height {
+            self.last_sun = texture(width: self.width, height: self.height)
+        }
     }
 
     /// Lists tiles still `MARCHING` in `src` (`eye` -> `state_a`, else `sun_a`/`sun_b`) and builds
@@ -2976,6 +3006,7 @@ impl MarchSight {
     /// says whether the light takes the less of theirs and the next draw's (`on`).
     pub fn sun_aside(mut self, on: bool) {
         if on {
+            self.ensure_full_sun()
             if self.sun_also.width() != self.sun_a.width() || self.sun_also.height() != self.sun_a.height() {
                 self.sun_also = writable_texture(width: self.sun_a.width(), height: self.sun_a.height())
             }
@@ -3037,6 +3068,7 @@ impl MarchSight {
     /// Carries the few full-res store sun rays in `sun_b` that exceeded `sun_through`'s step cap
     /// via guard-safe sliced compacted indirect compute passes + scatter back to `sun_b`.
     pub fn sun_carry_store<W: World>(mut self, world: W, v: View, star: Sun) {
+        self.ensure_full_sun()
         let width = self.width
         let height = self.height
         let cw = (width + TILE - 1) / TILE
@@ -3350,6 +3382,7 @@ impl MarchSight {
             let cont_raw = rem + (rem % 2)
             let cont = if self.beside_met { if steps >= 256 { 0 } else { min(cont_raw, 2) } } else { cont_raw }
             if cont > 0 {
+                self.ensure_state_b()
                 let cont_steps = if self.beside_met { min(steps, 16) } else { steps }
                 let cont_slices = max(bands(width, height, cont_steps, step), 1)
                 let cont_per = (cw * ch + cont_slices - 1) / cont_slices
@@ -3413,6 +3446,7 @@ impl MarchSight {
         }
         }
         if (STAGES & 2) != 0 && sun_stage {
+        self.ensure_full_sun()
         // The rays toward the sun.
         label("march_sun")
         let star = sky.sun()
@@ -3495,6 +3529,8 @@ impl MarchSight {
         let star = sky.sun()
         // What the next frame starts from: this frame's surfaces and sun rays.
         if self.stages == 7 {
+            self.ensure_last_history()
+            self.ensure_full_sun()
             copy_texture(from: self.drawn.place.level(0), to: self.last_place.level_mut(0))
             if sun_last_a {
                 copy_texture(from: self.sun_a.level(0), to: self.last_sun.level_mut(0))

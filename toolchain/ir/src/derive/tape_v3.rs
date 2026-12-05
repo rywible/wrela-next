@@ -3638,7 +3638,9 @@ fn alloc_regs_linear_scan(ops: &[BuildOp], eff_keep: usize, max_regs: u32) -> (V
         while r + gl <= cap_r {
             let mut fits = true;
             for off in 0..gl {
-                if reg_free_at[r + off] > i {
+                // Slot `r + off` is written at instruction `i + off`; any older value in `r + off`
+                // whose `last_use <= i + off` is read before or at `i + off` and is safe to reuse.
+                if reg_free_at[r + off] > i + off {
                     fits = false;
                     break;
                 }

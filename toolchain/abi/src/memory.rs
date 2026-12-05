@@ -227,10 +227,10 @@ pub const MAX_TICK_RECORDS: u32 = 256;
 /// many of the right ([`crate::AUDIO_CHANNELS`]).
 pub const AUDIO_OUT: u32 = 0x13_0000;
 
-/// The program's thread's shadow stack: from [`STACK_TOP`] down to [`STACK_LIMIT`], 8 MiB
-/// (holds `Taped<16384, 512>` builders during kind tape compilation).
+/// The program's thread's shadow stack: from [`STACK_TOP`] down to [`STACK_LIMIT`], 2 MiB
+/// (build-time Tape ISA v3 eliminated the legacy runtime `Taped<16384, 512>` stack builder).
 pub const STACK_LIMIT: u32 = 2 << 20;
-pub const STACK_SIZE: u32 = 8 << 20;
+pub const STACK_SIZE: u32 = 2 << 20;
 pub const STACK_TOP: u32 = STACK_LIMIT + STACK_SIZE;
 /// Each other thread's shadow stack (256 KiB; multi-value SROA keeps small aggregates in registers).
 pub const THREAD_STACK_SIZE: u32 = 256 << 10;
