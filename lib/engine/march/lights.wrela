@@ -18,17 +18,317 @@
 
 use march::store::tape::light_cells_tape
 use matter::matter::{Matter, matter}
+use matter::medium::dual_hg_phase
 use matter::substance::Substance
 use matter::thermal::luminance
 use matter::world::Things
+use picture::eye::View
 use std::collections::Vec
 use std::derive::{Box3, specular_aa_roughness}
 use std::field::{Bound, Field, Live, Physical, Surface}
-use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, SharedAtomics, Slots, Texels3d, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
+use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rgba32Float, SharedAtomics, Slots, Texels3d, Texture, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
 pub const LIGHTS_MOST: u32 = 16
+
+/// Dynamic micro-emitter pool capacity for O(1) Spatiotemporal ReSTIR DI & Volumetric ReSTIR
+/// (sparks, molten shards, lightning segments, lanterns, lava cracks).
+pub const MANY_LIGHTS_CAP: u32 = 1024
+
+/// Sentinel index for an empty ReSTIR reservoir.
+pub const RESTIR_NONE: u32 = 0xFFFF
+
+/// Candidate count drawn per pixel during initial RIS and temporal/spatial M-clamps.
+const RESTIR_CANDS: u32 = 8
+const RESTIR_M_TEMP: u32 = 20
+const RESTIR_M_SPATIAL: u32 = 40
+
+/// Spatiotemporal ReSTIR DI reservoir (32 bytes, Bitterli et al., SIGGRAPH 2020):
+/// - `y_m`: low 16 bits = winning emitter index (`RESTIR_NONE` if empty), high 16 bits = stream count `M`.
+/// - `w_sum`, `w_out`, `p_hat`: RIS weight sum, unbiased shading weight `W`, and target PDF.
+/// - `n_depth`: `(nx, ny, nz, depth)` surface sample metadata for exact temporal & spatial rejection.
+pub struct Reservoir: Copy + GpuData {
+    pub y_m: u32,
+    pub w_sum: f32,
+    pub w_out: f32,
+    pub p_hat: f32,
+    pub n_depth: vec4,
+}
+
+/// Empty ReSTIR reservoir.
+pub fn empty_reservoir() -> Reservoir {
+    Reservoir { y_m: RESTIR_NONE, w_sum: 0.0, w_out: 0.0, p_hat: 0.0, n_depth: vec4(0.0) }
+}
+
+/// Fast PCG hash for per-pixel spatiotemporal reservoir resampling.
+pub fn restir_hash(seed: u32) -> u32 {
+    let s = seed.wrapping_mul(747796405).wrapping_add(2891336453)
+    let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277803737)
+    (w >> 22) ^ w
+}
+
+/// Advances PRNG state and returns `(u in [0, 1), next_state)`.
+pub fn restir_next_u01(state: u32) -> (f32, u32) {
+    let next = state.wrapping_mul(747796405).wrapping_add(2891336453)
+    let h = restir_hash(next)
+    (f32(h & 0x00FFFFFF) * (1.0 / 16777216.0), next)
+}
+
+/// Unshadowed direct-lighting target PDF `p_hat` of emitter `l` at surface `(p, n)`.
+pub fn restir_target_pdf(l: Light, p: vec3, n: vec3) -> f32 {
+    let pw = luminance(l.power)
+    if pw <= 0.0 {
+        return 0.0
+    }
+    let d_vec = l.at - p
+    let d2 = dot(d_vec, d_vec)
+    let eff_d2 = max(d2, l.radius * l.radius + 0.04)
+    let dist = sqrt(max(d2, 1.0e-12))
+    let cos_l = max(dot(d_vec / dist, n), 0.0)
+    pw * cos_l / eff_d2
+}
+
+/// Streams candidate `(y, w, p_hat)` into reservoir `r` using uniform draw `u in [0, 1)`.
+pub fn restir_update(r: Reservoir, y: u32, w: f32, p_hat: f32, u: f32) -> Reservoir {
+    let cur_y = r.y_m & 0xFFFF
+    let cur_m = min((r.y_m >> 16) + 1, 0xFFFF)
+    let new_sum = r.w_sum + max(w, 0.0)
+    let pick = w > 0.0 && new_sum > 0.0 && u * new_sum < w
+    let out_y = if pick { y & 0xFFFF } else { cur_y }
+    let out_p = if pick { p_hat } else { r.p_hat }
+    Reservoir {
+        y_m: out_y | (cur_m << 16),
+        w_sum: new_sum,
+        w_out: r.w_out,
+        p_hat: out_p,
+        n_depth: r.n_depth,
+    }
+}
+
+/// Combines neighbor reservoir `src` (evaluated at destination with `p_hat_at_dst`) into `dst`.
+pub fn restir_combine(dst: Reservoir, src: Reservoir, p_hat_at_dst: f32, m_cap: u32, u: f32) -> Reservoir {
+    let sy = src.y_m & 0xFFFF
+    let sm = min(src.y_m >> 16, m_cap)
+    if sy == RESTIR_NONE || sm == 0 || src.w_out <= 0.0 {
+        return dst
+    }
+    let cur_y = dst.y_m & 0xFFFF
+    let cur_m = dst.y_m >> 16
+    let w_src = max(p_hat_at_dst * src.w_out * f32(sm), 0.0)
+    let new_sum = dst.w_sum + w_src
+    let new_m = min(cur_m + sm, 0xFFFF)
+    let pick = w_src > 0.0 && new_sum > 0.0 && u * new_sum < w_src
+    Reservoir {
+        y_m: (if pick { sy } else { cur_y }) | (new_m << 16),
+        w_sum: new_sum,
+        w_out: dst.w_out,
+        p_hat: if pick { p_hat_at_dst } else { dst.p_hat },
+        n_depth: dst.n_depth,
+    }
+}
+
+/// Computes unbiased reservoir output weight `W = w_sum / (p_hat * M)`.
+pub fn restir_finalize(r: Reservoir) -> Reservoir {
+    let m = r.y_m >> 16
+    let y = r.y_m & 0xFFFF
+    let w_out = if y != RESTIR_NONE && m > 0 && r.p_hat > 1.0e-7 {
+        min(r.w_sum / (r.p_hat * f32(m)), 2048.0)
+    } else {
+        0.0
+    }
+    Reservoir { w_out, ..r }
+}
+
+/// Evaluates the winning ReSTIR DI micro-emitter in `lit` with full PBR scatter (`s.scatters`).
+pub fn restir_shaded(
+    s: Substance,
+    p: vec3,
+    n: vec3,
+    to: vec3,
+    many: [Light],
+    many_n: u32,
+    res: Reservoir,
+) -> vec3 {
+    let y = res.y_m & 0xFFFF
+    if y == RESTIR_NONE || y >= many_n || res.w_out <= 0.0 {
+        return vec3(0.0)
+    }
+    let l = many[y]
+    let d_vec = l.at - p
+    let d2 = dot(d_vec, d_vec)
+    let dist = sqrt(max(d2, 1.0e-12))
+    let l_dir = d_vec / dist
+    let cos_l = max(dot(l_dir, n), 0.0)
+    if cos_l <= 0.0 {
+        return vec3(0.0)
+    }
+    let eff_d2 = max(d2, l.radius * l.radius + 0.04)
+    let irrad = l.power * (cos_l * res.w_out / eff_d2)
+    s.scatters(n, l_dir, to) * irrad
+}
+
+/// O(1) Volumetric RIS over up to 1,024 dynamic micro-emitters (Volumetric ReSTIR): draws 4
+/// importance-weighted candidates using dual-lobe Henyey-Greenstein phase and inverse-square falloff.
+pub fn restir_vol_ris_many(
+    p: vec3,
+    d: vec3,
+    g: f32,
+    many: [Light],
+    many_n: u32,
+    salt: u32,
+) -> vec3 {
+    if many_n == 0 {
+        return vec3(0.0)
+    }
+    var st = restir_hash(salt)
+    var w_sum: f32 = 0.0
+    var best_idx: u32 = RESTIR_NONE
+    var best_phat: f32 = 0.0
+    var best_rad = vec3(0.0)
+    let n_cands: u32 = min(many_n, 4)
+    let inv_p_src = f32(many_n)
+    for _c in 0..4 {
+        if _c >= n_cands {
+            break
+        }
+        let (u0, st1) = restir_next_u01(st)
+        let (u1, st2) = restir_next_u01(st1)
+        st = st2
+        let idx = if many_n <= 4 { _c } else { min(u32(u0 * f32(many_n)), many_n - 1) }
+        let l = many[idx]
+        let to_l = l.at - p
+        let d2 = dot(to_l, to_l)
+        let eff_d2 = max(d2, l.radius * l.radius + 0.06)
+        let dist = sqrt(max(d2, 1.0e-12))
+        let ph = dual_hg_phase(dot(d, to_l / dist), g)
+        let contrib = l.power * (ph / eff_d2)
+        let p_hat = luminance(contrib)
+        let w = if many_n <= 4 { p_hat } else { p_hat * inv_p_src }
+        w_sum += w
+        if w > 0.0 && w_sum > 0.0 && u1 * w_sum < w {
+            best_idx = idx
+            best_phat = p_hat
+            best_rad = contrib
+        }
+    }
+    if best_idx == RESTIR_NONE || best_phat <= 1.0e-7 {
+        return vec3(0.0)
+    }
+    let scale = if many_n <= 4 {
+        w_sum / best_phat
+    } else {
+        w_sum / (best_phat * f32(n_cands))
+    }
+    best_rad * min(scale, 1024.0)
+}
+
+/// Unified Spatiotemporal ReSTIR DI compute pass (`op == 0`: 8-candidate initial RIS + temporal
+/// reservoir reuse with normal/depth rejection; `op == 1`: 4-neighbor spatial reservoir reuse).
+@compute(64)
+pub fn restir_di_cs(
+    op: u32,
+    w: u32,
+    h: u32,
+    frame: u32,
+    many_n: u32,
+    has_prev: u32,
+    v: View,
+    prev_v: View,
+    place: Texture<Rgba32Float>,
+    many: [Light],
+    prev_res: [Reservoir],
+    out_res: mut Slots<Reservoir>,
+    id: GlobalId,
+) {
+    let total = w * h
+    if id.x >= total {
+        return
+    }
+    let x = id.x % w
+    let y = id.x / w
+    let at = place.load(x, y)
+    if at.w <= 0.0 || many_n == 0 {
+        out_res[id] = empty_reservoir()
+        return
+    }
+    let n = at.xyz
+    let depth = at.w
+    let ray = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+    let p = v.at + ray * depth
+    var st = restir_hash(id.x ^ frame.wrapping_mul(1664525) ^ op.wrapping_mul(2246822519))
+
+    if op == 0 {
+        var r = Reservoir { y_m: RESTIR_NONE, w_sum: 0.0, w_out: 0.0, p_hat: 0.0, n_depth: vec4(n, depth) }
+        let n_cands = min(many_n, RESTIR_CANDS)
+        let inv_p_src = f32(many_n)
+        for c in 0..RESTIR_CANDS {
+            if c >= n_cands {
+                break
+            }
+            let (u0, st1) = restir_next_u01(st)
+            let (u1, st2) = restir_next_u01(st1)
+            st = st2
+            let idx = if many_n <= RESTIR_CANDS { c } else { min(u32(u0 * f32(many_n)), many_n - 1) }
+            let ph = restir_target_pdf(many[idx], p, n)
+            let wt = if many_n <= RESTIR_CANDS { ph * f32(n_cands) } else { ph * inv_p_src }
+            r = restir_update(r, idx, wt, ph, u1)
+        }
+        r = restir_finalize(r)
+        if has_prev != 0 {
+            let prev_px = prev_v.pixel_of(p)
+            let px = i32(floor(prev_px.x))
+            let py = i32(floor(prev_px.y))
+            if px >= 0 && py >= 0 && u32(px) < w && u32(py) < h {
+                let pr = prev_res[u32(py) * w + u32(px)]
+                let pnd = pr.n_depth
+                if pnd.w > 0.0 && dot(n, pnd.xyz) > 0.85 && abs(depth - pnd.w) < 0.12 * max(depth, 0.2) {
+                    let py_idx = pr.y_m & 0xFFFF
+                    if py_idx < many_n {
+                        let (ut, st3) = restir_next_u01(st)
+                        st = st3
+                        let ph_now = restir_target_pdf(many[py_idx], p, n)
+                        var comb = empty_reservoir()
+                        comb.n_depth = vec4(n, depth)
+                        comb = restir_combine(comb, r, r.p_hat, RESTIR_M_TEMP, 0.5)
+                        comb = restir_combine(comb, pr, ph_now, RESTIR_M_TEMP, ut)
+                        r = restir_finalize(comb)
+                    }
+                }
+            }
+        }
+        out_res[id] = r
+        return
+    }
+
+    // Spatial reuse pass (`op == 1`): merge 4 disk neighbors within 12 px radius.
+    let center = prev_res[id.x]
+    var comb = empty_reservoir()
+    comb.n_depth = vec4(n, depth)
+    comb = restir_combine(comb, center, center.p_hat, RESTIR_M_TEMP, 0.5)
+    for k in 0..4 {
+        let (u_ang, st1) = restir_next_u01(st)
+        let (u_rad, st2) = restir_next_u01(st1)
+        let (u_pick, st3) = restir_next_u01(st2)
+        st = st3
+        let ang = u_ang * 6.2831853
+        let rad = 2.0 + 10.0 * sqrt(u_rad)
+        let nx = i32(x) + i32(round(cos(ang) * rad))
+        let ny = i32(y) + i32(round(sin(ang) * rad))
+        if nx >= 0 && ny >= 0 && u32(nx) < w && u32(ny) < h {
+            let nb = prev_res[u32(ny) * w + u32(nx)]
+            let nnd = nb.n_depth
+            if nnd.w > 0.0 && dot(n, nnd.xyz) > 0.85 && abs(depth - nnd.w) < 0.10 * max(depth, 0.2) {
+                let ny_idx = nb.y_m & 0xFFFF
+                if ny_idx < many_n {
+                    let ph_nb = restir_target_pdf(many[ny_idx], p, n)
+                    comb = restir_combine(comb, nb, ph_nb, RESTIR_M_SPATIAL, u_pick)
+                }
+            }
+        }
+    }
+    out_res[id] = restir_finalize(comb)
+}
 
 /// Oriented surface patches kept for each light (binned by dominant outward normal ±x, ±y, ±z).
 pub const PATCHES_PER_LIGHT: u32 = 6
@@ -1364,6 +1664,20 @@ pub struct Lights {
     depth_ready: bool,
     static_depth_ready: bool,
     pub any_switched: bool,
+    /// Dynamic micro-emitter pool (`<= MANY_LIGHTS_CAP`) and ping-pong ReSTIR DI reservoirs
+    /// (lazy-allocated on first dynamic emitter so calm scenes pay 0 MiB & 0 ms).
+    pub many_lights: GpuBuffer<Light>,
+    many_cpu: Vec<Light>,
+    pub many_count: u32,
+    pub restir_a: GpuBuffer<Reservoir>,
+    pub restir_b: GpuBuffer<Reservoir>,
+    restir_tmp: GpuBuffer<Reservoir>,
+    restir_w: u32,
+    restir_h: u32,
+    pub restir_into_a: bool,
+    restir_valid: bool,
+    restir_frame: u32,
+    restir_prev_v: View,
 }
 
 pub fn lights() -> Lights {
@@ -1407,10 +1721,105 @@ pub fn lights() -> Lights {
         depth_ready: false,
         static_depth_ready: false,
         any_switched: false,
+        many_lights: buffer(1),
+        many_cpu: Vec::new(),
+        many_count: 0,
+        restir_a: buffer(1),
+        restir_b: buffer(1),
+        restir_tmp: buffer(1),
+        restir_w: 0,
+        restir_h: 0,
+        restir_into_a: true,
+        restir_valid: false,
+        restir_frame: 0,
+        restir_prev_v: View {
+            at: vec3(0.0),
+            focal: 1.0,
+            forward: vec3(0.0, 0.0, -1.0),
+            across: 1.0,
+            right: vec3(1.0, 0.0, 0.0),
+            spare2: 0.0,
+            up: vec3(0.0, 1.0, 0.0),
+            spare3: 0.0,
+            size: vec2(1.0),
+            jitter: vec2(0.0),
+        },
     }
 }
 
 impl Lights {
+    /// Queues one dynamic micro-emitter (`at`, `radius`, `power`) into the O(1) ReSTIR DI &
+    /// Volumetric ReSTIR pool for the current frame (capped at `MANY_LIGHTS_CAP = 1024`).
+    pub fn add_many_light(mut self, at: vec3, radius: f32, power: vec3) {
+        if self.many_cpu.len() < MANY_LIGHTS_CAP {
+            self.many_cpu.push(Light { at, radius: max(radius, 0.02), power: max(power, vec3(0.0)), spare: -1.0 })
+        }
+    }
+
+    /// Resets queued micro-emitters (called automatically after frame shading).
+    pub fn reset_many_lights(mut self) {
+        self.many_cpu = Vec::new()
+        self.many_count = 0
+    }
+
+    /// Runs Spatiotemporal ReSTIR DI (8-candidate RIS + temporal reuse + 4-neighbor spatial reuse)
+    /// when `many_cpu` is non-empty; zero dispatches and zero VRAM allocation when empty.
+    pub fn run_restir(mut self, place: Texture<Rgba32Float>, v: View, w: u32, h: u32) {
+        let n = min(self.many_cpu.len(), MANY_LIGHTS_CAP)
+        self.many_count = n
+        if n == 0 {
+            self.restir_valid = false
+            return
+        }
+        if self.many_lights.len() < MANY_LIGHTS_CAP {
+            self.many_lights = buffer(MANY_LIGHTS_CAP)
+        }
+        write(mut self.many_lights, 0, self.many_cpu)
+        if self.restir_w != w || self.restir_h != h {
+            let n_px = max(w * h, 1)
+            self.restir_a = buffer(n_px)
+            self.restir_b = buffer(n_px)
+            self.restir_tmp = buffer(n_px)
+            self.restir_w = w
+            self.restir_h = h
+            self.restir_valid = false
+        }
+        let n_px = w * h
+        let hp: u32 = if self.restir_valid { 1 } else { 0 }
+        label("march_restir")
+        if self.restir_into_a {
+            dispatch(
+                restir_di_cs.bind(op: 0, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: hp, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_b.items(), out_res: mut self.restir_tmp),
+                over: n_px,
+            )
+            dispatch(
+                restir_di_cs.bind(op: 1, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_tmp.items(), out_res: mut self.restir_a),
+                over: n_px,
+            )
+        } else {
+            dispatch(
+                restir_di_cs.bind(op: 0, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: hp, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_a.items(), out_res: mut self.restir_tmp),
+                over: n_px,
+            )
+            dispatch(
+                restir_di_cs.bind(op: 1, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_tmp.items(), out_res: mut self.restir_b),
+                over: n_px,
+            )
+        }
+        self.restir_into_a = !self.restir_into_a
+        self.restir_valid = true
+        self.restir_prev_v = v
+        self.restir_frame += 1
+    }
+
+    /// Returns the active finalized ReSTIR reservoir buffer span for `lit`.
+    pub fn restir_active(self) -> GpuSpan<Reservoir> {
+        if self.restir_into_a {
+            self.restir_b.items()
+        } else {
+            self.restir_a.items()
+        }
+    }
     fn ensure_grid(mut self) {
         if self.grid_ready {
             return
@@ -1900,4 +2309,41 @@ fn projected_cone_covers_every_ray_through_moved_sphere() {
     }
     // Partial projection must mark far fewer tiles than all 4 * 384 = 1536 tiles.
     assert(total_marked < 256, f"cone projection too loose: marked {total_marked} of 1536 tiles")
+}
+
+@test
+fn restir_di_converges_unbiased_over_256_dynamic_emitters() {
+    // Place 256 varied dynamic emitters above a receiver plane at (0, 0, 0) with normal +Y.
+    var pool: Vec<Light> = Vec::new()
+    var exact_sum: f32 = 0.0
+    let p = vec3(0.0, 0.0, 0.0)
+    let n = vec3(0.0, 1.0, 0.0)
+    for i in 0..256 {
+        let ang = f32(i) * 0.371
+        let rad = 1.2 + f32(i % 16) * 0.35
+        let h = 0.8 + f32(i / 32) * 0.45
+        let pwr = if (i % 19) == 0 { 18.0 } else { 0.8 + f32(i % 5) * 0.3 }
+        let l = Light { at: vec3(cos(ang) * rad, h, sin(ang) * rad), radius: 0.12, power: vec3(pwr), spare: -1.0 }
+        exact_sum += restir_target_pdf(l, p, n)
+        pool.push(l)
+    }
+    var est_sum: f32 = 0.0
+    let trials: u32 = 400
+    for tr in 0..trials {
+        var st = restir_hash(tr.wrapping_mul(9781).wrapping_add(1337))
+        var r = empty_reservoir()
+        for _c in 0..RESTIR_CANDS {
+            let (u0, s1) = restir_next_u01(st)
+            let (u1, s2) = restir_next_u01(s1)
+            st = s2
+            let idx = min(u32(u0 * 256.0), 255)
+            let ph = restir_target_pdf(pool[idx], p, n)
+            r = restir_update(r, idx, ph * 256.0, ph, u1)
+        }
+        r = restir_finalize(r)
+        est_sum += r.p_hat * r.w_out
+    }
+    let est_mean = est_sum / f32(trials)
+    let rel_err = abs(est_mean - exact_sum) / max(exact_sum, 1.0e-5)
+    assert(rel_err < 0.08, f"ReSTIR DI Monte Carlo estimate drifted: est={est_mean} exact={exact_sum} rel={rel_err}")
 }
