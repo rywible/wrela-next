@@ -3,8 +3,9 @@
 //!
 //! Ranges: E00xx lexical, E01xx syntax, E02xx names and modules, E03xx types, E04xx traits and
 //! generics, E05xx modes, moves, projections and exclusivity, E06xx effects and GPU rules, E07xx
-//! derived interpretations and back ends, E09xx not in tier 0, W0xxx warnings, I0xxx bugs in
-//! the compiler itself.
+//! derived interpretations and back ends, E08xx code hygiene and bug prevention, E09xx not in tier
+//! 0, I0xxx bugs in the compiler itself. Every diagnostic is an error; the compiler emits zero
+//! warnings.
 //!
 //! A code's number and meaning never change once released; retired codes stay reserved.
 
@@ -30,12 +31,19 @@ impl Code {
     }
 
     pub fn severity(self) -> Severity {
-        if self.0.code.starts_with('W') { Severity::Warning } else { Severity::Error }
+        let _ = self;
+        Severity::Error
     }
 
     /// Whether the code reports a bug in the compiler rather than in the program.
     pub fn is_internal(self) -> bool {
         self.0.code.starts_with('I')
+    }
+
+    /// Whether the code is a code-hygiene error (`E08xx`): still a hard error that fails the
+    /// build, but does not prevent lowering from running to report deeper type/GPU/const errors.
+    pub fn is_hygiene(self) -> bool {
+        self.0.code.starts_with("E08")
     }
 
     /// Looks a code up by its text, e.g. `"E0001"`.
@@ -50,16 +58,14 @@ impl fmt::Display for Code {
     }
 }
 
-/// The migrations: warnings for a form the language moved away from, whose one fix a tool always
-/// makes (`wrela migrate`), each with the release since which it's a migration. A W01xx code is
-/// one too, whether listed here or not. When a form is removed, the error that replaces it
-/// carries the same fix and the warning is retired (docs/release.md, "Deprecations").
-pub const MIGRATIONS: &[(Code, &str)] = &[(W0004, "0.5.0")];
+/// The migrations: errors for a form the language moved away from, whose one fix a tool always
+/// makes (`wrela migrate`), each with the release since which it's a migration.
+pub const MIGRATIONS: &[(Code, &str)] = &[(E0803, "0.5.0")];
 
 impl Code {
     /// Whether it's a migration ([`MIGRATIONS`]).
     pub fn is_migration(self) -> bool {
-        self.as_str().starts_with("W01") || MIGRATIONS.iter().any(|(c, _)| *c == self)
+        MIGRATIONS.iter().any(|(c, _)| *c == self)
     }
 
     /// The release since which it's a migration, if it is one and that's recorded.
@@ -85,6 +91,22 @@ pub const RETIRED: &[(&str, &str)] = &[
     ("E0901", "strings were tier 1: milestone 2 built them"),
     ("E0903", "tier-1 attributes: milestone 2 built them all (E0204 reports an unknown one)"),
     ("E0906", "constants computed by the build were tier 1: milestone 2 built them"),
+    ("W0001", "retired when warnings were removed: E0800 reports an unused local as an error"),
+    ("W0002", "retired when warnings were removed: E0801 reports unreachable code as an error"),
+    ("W0003", "retired when warnings were removed: E0802 reports case-conflicting entry modules as an error"),
+    ("W0004", "retired when warnings were removed: E0803 reports `Clone` beside `Copy` as an error"),
+    ("W0005", "retired when warnings were removed: positional literal heuristic deleted"),
+    ("W0006", "retired when warnings were removed: E0804 reports an unchanged `var` as an error"),
+    ("W0007", "retired when warnings were removed: E0805 reports suboptimal `GpuData` layout as an error"),
+    ("W0008", "retired when warnings were removed: E0806 reports an unused private item as an error"),
+    ("W0009", "retired when warnings were removed: E0807 reports redundant `take` in struct literals as an error"),
+    ("W0010", "retired when warnings were removed: E0808 reports a read-only clone as an error"),
+    ("W0011", "retired when warnings were removed: E0809 reports a test that cannot fail as an error"),
+    ("W0012", "retired when warnings were removed: E0810 reports a request polled in the same call as an error"),
+    ("W0013", "retired when warnings were removed: E0811 reports a counted `while` loop as an error"),
+    ("W0014", "retired when warnings were removed: heuristic GPU loop warning deleted (`@budget` E0710 and cost budgets enforce work)"),
+    ("W0015", "retired when warnings were removed: E0812 reports a local shadowing a `const` parameter as an error"),
+    ("W0016", "retired when warnings were removed: heuristic idle-clock draw warning deleted (E0714 and cost budgets enforce work)"),
 ];
 
 macro_rules! codes {
@@ -269,27 +291,22 @@ codes! {
     E0714 = "E0714", "a dispatch whose size the build knows, past the work one dispatch may do";
     E0715 = "E0715", "GPU code that definitely produces NaN or divides by zero";
 
+    // ---- E08xx: code hygiene and bug prevention (promoted from retired W0xxx) --------------
+    E0800 = "E0800", "an unused local";
+    E0801 = "E0801", "unreachable code";
+    E0802 = "E0802", "a file named like the entry module, in another case";
+    E0803 = "E0803", "`Clone` declared beside `Copy`, which implies it";
+    E0804 = "E0804", "a `var` that never changes";
+    E0805 = "E0805", "a `GpuData` struct whose fields would take fewer bytes in another order";
+    E0806 = "E0806", "a private function or constant that nothing uses";
+    E0807 = "E0807", "`take` before a local in a struct literal, which moves it anyway";
+    E0808 = "E0808", "a copy of a place that is only read, where a borrow would do";
+    E0809 = "E0809", "a test of code that can't fail: nothing it runs asserts, panics or traps";
+    E0810 = "E0810", "a request polled in the call that made it, which is always `None`";
+    E0811 = "E0811", "a `while` that counts an index over a run only to index it";
+    E0812 = "E0812", "a local named like a `const` parameter, which hides it";
+
     // ---- E09xx: not in tier 0 --------------------------------------------------------------
-
-    // ---- W0xxx: warnings -------------------------------------------------------------------
-    W0001 = "W0001", "an unused local";
-    W0002 = "W0002", "unreachable code";
-    W0003 = "W0003", "a file named like the entry module, in another case";
-    W0004 = "W0004", "`Clone` declared beside `Copy`, which implies it";
-    W0005 = "W0005", "an argument passed by position where a swap would compile";
-    W0006 = "W0006", "a `var` that never changes";
-    W0007 = "W0007", "a `GpuData` struct whose fields would take fewer bytes in another order";
-    W0008 = "W0008", "a private function or constant that nothing uses";
-    W0009 = "W0009", "`take` before a local in a struct literal, which moves it anyway";
-    W0010 = "W0010", "a copy of a place that is only read, where a borrow would do";
-    W0011 = "W0011", "a test of code that can't fail: nothing it runs asserts, panics or traps";
-    W0012 = "W0012", "a request polled in the call that made it, which is always `None`";
-    W0013 = "W0013", "a `while` that counts an index over a run only to index it";
-    W0014 = "W0014", "GPU work every invocation does again that the compiler couldn't move to an earlier rate";
-    W0015 = "W0015", "a local named like a `const` parameter, which hides it";
-    W0016 = "W0016", "a draw whose lanes may do more than the line's work at an idle clock, left as written";
-
-    // ---- W01xx: forms the language moved away from (`MIGRATIONS`, `wrela migrate`) --------
 
     // ---- I0xxx: bugs in the compiler -------------------------------------------------------
     I0001 = "I0001", "an internal compiler error";
@@ -307,7 +324,7 @@ mod tests {
             assert!(seen.insert(c.as_str()), "{} declared twice", c);
             let s = c.as_str();
             assert_eq!(s.len(), 5, "{s}");
-            assert!(s.starts_with('E') || s.starts_with('W') || s.starts_with('I'), "{s}");
+            assert!(s.starts_with('E') || s.starts_with('I'), "{s}");
             assert!(s[1..].bytes().all(|b| b.is_ascii_digit()), "{s}");
             assert!(!c.title().is_empty());
         }
@@ -340,6 +357,7 @@ mod tests {
     fn lookup_finds_codes() {
         assert_eq!(Code::lookup("E0001"), Some(E0001));
         assert_eq!(Code::lookup("E9999"), None);
-        assert_eq!(W0001.severity(), Severity::Warning);
+        assert_eq!(E0800.severity(), Severity::Error);
+        assert_eq!(Code::lookup("W0001"), None);
     }
 }

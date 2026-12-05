@@ -448,7 +448,7 @@ fn solve(
         }
     }
     let what = if spec { "the spec's loss".to_string() } else { format!("{module}::{function}") };
-    let warnings: Vec<String> = lits
+    let notes: Vec<String> = lits
         .iter()
         .zip(&changes)
         .filter(|(_, changed)| !**changed)
@@ -482,7 +482,7 @@ fn solve(
             "literal": l.index, "file": l.file, "line": l.line, "name": l.name, "text": l.edit.text,
             "before": num(*b), "after": num(*a), "changes": changed,
         })).collect::<Vec<_>>(),
-        "warnings": warnings,
+        "notes": notes,
         "written": false,
     });
     if let Some(why) = refused {
@@ -565,8 +565,8 @@ fn print_report(r: &serde_json::Value) {
     if r["written"] == true {
         println!("written");
     }
-    for w in r["warnings"].as_array().into_iter().flatten() {
-        eprintln!("warning: {}", w.as_str().unwrap_or(""));
+    for w in r["notes"].as_array().into_iter().flatten() {
+        eprintln!("note: {}", w.as_str().unwrap_or(""));
     }
     // A solve not written says why where an error is read, with the checks that miss.
     if let Some(why) = r["refused"].as_str() {

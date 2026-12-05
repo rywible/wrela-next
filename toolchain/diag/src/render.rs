@@ -90,19 +90,8 @@ pub fn render_all(map: &SourceMap, diags: &[Diagnostic]) -> String {
         out.push('\n');
     }
     let errors = diags.iter().filter(|d| d.is_error()).count();
-    let warnings = diags.len() - errors;
     if errors > 0 {
-        let _ = writeln!(
-            out,
-            "{} error{}{}",
-            errors,
-            plural(errors),
-            if warnings > 0 {
-                format!(", {} warning{}", warnings, plural(warnings))
-            } else {
-                String::new()
-            }
-        );
+        let _ = writeln!(out, "{} error{}", errors, plural(errors));
     }
     out
 }

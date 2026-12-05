@@ -19,7 +19,7 @@ const UNTESTED: &[&str] = &[
 const FROM_TESTS: &[&str] = &["E0706"];
 
 /// The codes only a shipped build reports: their programs are built, not only checked.
-const FROM_BUILDS: &[&str] = &["E0707", "E0712", "E0713", "E0714", "E0715", "W0014", "W0016"];
+const FROM_BUILDS: &[&str] = &["E0707", "E0712", "E0713", "E0714", "E0715"];
 
 /// The codes only a build with `--set` reports (language.md §3.5), and the set their programs
 /// are checked with.
@@ -120,10 +120,10 @@ fn explanations_programs_do_what_they_say() {
             }
             let mut fixed = diagnose(e.code, &write("fixed", &e.fixed));
             // No diagnostic at all: a warning in a fixed program would teach the wrong thing.
-            // But W0008: an explanation's program shows a function, which nothing need call
-            // (W0008's own program shows one that something does).
-            if e.code != "W0008" {
-                fixed.1.retain(|d| d.code != wrela_diag::codes::W0008);
+            // But E0806: an explanation's program shows a function, which nothing need call
+            // (E0806's own program shows one that something does).
+            if e.code != "E0806" {
+                fixed.1.retain(|d| d.code != wrela_diag::codes::E0806);
             }
             if !fixed.1.is_empty() {
                 problems.push(format!(

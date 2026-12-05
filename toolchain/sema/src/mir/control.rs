@@ -145,7 +145,7 @@ mod tests {
         );
         let mut diagnostics = Vec::new();
         let checked = crate::check_program(crate::test_units(&source), &mut diagnostics);
-        assert!(!wrela_diag::has_errors(&diagnostics), "{body}: {diagnostics:#?}");
+        assert!(!wrela_diag::has_blocking_errors(&diagnostics), "{body}: {diagnostics:#?}");
         let (_, frame) = checked
             .mir
             .iter()

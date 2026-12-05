@@ -485,7 +485,7 @@ mod tests {
                 (
                     "app/main.wrela",
                     &format!(
-                        "fn size() -> f32 {{\n    solid::volume::unit() + geo_shapes::area::unit()\n}}\n\n{FRAME}"
+                        "pub fn size() -> f32 {{\n    solid::volume::unit() + geo_shapes::area::unit()\n}}\n\n{FRAME}"
                     ),
                 ),
             ],
@@ -518,7 +518,7 @@ mod tests {
                 ),
                 (
                     "inner/main.wrela",
-                    &format!("fn n() -> u32 {{\n    lib::near::near()\n}}\n\n{FRAME}"),
+                    &format!("pub fn n() -> u32 {{\n    lib::near::near()\n}}\n\n{FRAME}"),
                 ),
                 ("inner/lib/wrela.toml", "[package]\nname = \"lib\"\n"),
                 ("inner/lib/near.wrela", "pub fn near() -> u32 {\n    2\n}\n"),

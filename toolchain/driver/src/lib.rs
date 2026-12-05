@@ -48,11 +48,8 @@ use wrela_sema::defs::PackageKind;
 pub struct Output {
     /// Every source file read: std's, then the package's.
     pub sources: SourceMap,
-    /// Every diagnostic, sorted, but warnings in std's own code.
+    /// Every diagnostic, sorted. Every diagnostic is an error; the compiler emits zero warnings.
     pub diagnostics: Vec<Diagnostic>,
-    /// Warnings in std's own code: std's authors' to fix, not the program's, so they aren't
-    /// among `diagnostics`. Kept for std's tests, which expect none.
-    pub std_warnings: Vec<Diagnostic>,
     /// The build's files by path relative to the output directory, in a fixed order; empty
     /// unless building found no errors.
     pub files: Vec<(String, Vec<u8>)>,
@@ -402,7 +399,9 @@ pub fn build_for_tests(root: &Path, debug: bool) -> Output {
 /// [`build`], lowering every function of the package that can be lowered on its own, exported
 /// or not ([`wrela_lower::Roots::every_fn`]): for tests of code that nothing calls.
 pub fn build_every_fn(root: &Path) -> Output {
-    on_compiler_thread(|| compile(root, Mode::RELEASE, wrela_lower::Roots::every_fn, &[]))
+    on_compiler_thread(|| {
+        compile(root, Mode { every_fn: true, ..Mode::RELEASE }, wrela_lower::Roots::every_fn, &[])
+    })
 }
 
 /// [`build`], with no SIMD in the WASM (language.md §11): for the test that a build with SIMD
@@ -730,12 +729,12 @@ pub fn with_partial_in<T: Send>(
         let checked = wrela_sema::check_packages(units, &packages, &mut diagnostics);
         scope.stop()?;
         let mut lowered = None;
-        if lower && !has_errors(&diagnostics) {
+        if lower && !wrela_diag::has_blocking_errors(&diagnostics) {
             let mut data = wrela_lower::BuildData::default();
             let cache = scope.cache_of(root);
             prepare(&checked, &sources, &dirs, &mut data, &mut diagnostics, &cache, scope);
             scope.stop()?;
-            if !has_errors(&diagnostics) {
+            if !wrela_diag::has_blocking_errors(&diagnostics) {
                 let roots = wrela_lower::Roots::every_fn(&checked);
                 lowered = Some(wrela_lower::lower(&checked, &roots, &data, false).0);
             }
@@ -929,7 +928,7 @@ fn run_tests_in(
     stop()?;
     let (sources, mut diagnostics, loaded) = load_scoped(root, &Overlay::new(), scope);
     let Some(Loaded { units, packages, dirs, .. }) = loaded else {
-        finish_diagnostics(&sources, &mut diagnostics);
+        finish_diagnostics(&mut diagnostics);
         return Ok(TestOutput { sources, diagnostics, results: Vec::new(), filtered_out: 0 });
     };
     // std's own tests memory-check its bodies, which other programs leave out.
@@ -1053,7 +1052,7 @@ fn run_tests_in(
         }
     }
     sort_and_dedup(&mut diagnostics);
-    finish_diagnostics(&sources, &mut diagnostics);
+    finish_diagnostics(&mut diagnostics);
     Ok(TestOutput { sources, diagnostics, results, filtered_out })
 }
 
@@ -1077,6 +1076,9 @@ struct Mode {
     exact: bool,
     /// A counting build ([`BuildFor::tally`]).
     tally: bool,
+    /// Every function in the package is lowered as a root ([`build_every_fn`]), so private
+    /// functions/constants are compiled directly rather than treated as unused (`E0806`).
+    every_fn: bool,
     /// The machine the shaders are for ([`BuildFor::target`]).
     target: wrela_abi::Target,
 }
@@ -1092,6 +1094,7 @@ impl Mode {
         trusted_shaders: false,
         exact: false,
         tally: false,
+        every_fn: false,
         target: wrela_abi::Target::HERE,
     };
     const RELEASE: Mode = Mode { emit: true, ..Mode::CHECK };
@@ -1159,11 +1162,10 @@ fn compile_loaded_in(
 ) -> Result<Output, String> {
     scope.stop()?;
     let Some(Loaded { units, mut packages, dirs, files: all_files, .. }) = loaded else {
-        let std_warnings = finish_diagnostics(&sources, &mut diagnostics);
+        finish_diagnostics(&mut diagnostics);
         return Ok(Output {
             sources,
             diagnostics,
-            std_warnings,
             files: Vec::new(),
             pipelines: Vec::new(),
             program_files: Vec::new(),
@@ -1216,18 +1218,18 @@ fn compile_loaded_in(
     let stats = prepare(&checked, &sources, &dirs, &mut data, &mut diagnostics, &cache, scope);
     times.add("constants and proofs", lap());
     scope.stop()?;
-    if !lift.is_empty() && !has_errors(&diagnostics) {
+    if !lift.is_empty() && !wrela_diag::has_blocking_errors(&diagnostics) {
         data.lift = Some(lift::table(&checked, &sources, &lifted_files));
     }
     // A build that's emitted ships its shipped constants' files; one that's only checked, or run
     // as tests, keeps their bytes.
     let mut shipped_files = Vec::new();
-    if mode.emit && !has_errors(&diagnostics) {
+    if mode.emit && !wrela_diag::has_blocking_errors(&diagnostics) {
         let (f, d) = shipped::take(&checked, &mut data);
         shipped_files = f;
         diagnostics.extend(d);
     }
-    if !has_errors(&diagnostics) {
+    if !wrela_diag::has_blocking_errors(&diagnostics) {
         let roots = roots(&checked);
         // Each role the program has is a build of its own, from that role's entries (§15).
         for role in roles(&checked) {
@@ -1254,7 +1256,7 @@ fn compile_loaded_in(
             );
             times.add("lowering", lap());
             scope.stop()?;
-            let ok = !has_errors(&d);
+            let ok = !wrela_diag::has_blocking_errors(&d);
             diagnostics.extend(d);
             if role == wrela_sema::defs::Role::Client {
                 // A build works out which pipelines are reached only under a condition: the
@@ -1337,15 +1339,17 @@ fn compile_loaded_in(
             build::pair(client, server, relaxed);
         }
     }
+    if mode.every_fn {
+        diagnostics.retain(|d| d.code != wrela_diag::codes::E0806);
+    }
     sort_and_dedup(&mut diagnostics);
     if has_errors(&diagnostics) {
         files.clear();
     }
-    let std_warnings = finish_diagnostics(&sources, &mut diagnostics);
+    finish_diagnostics(&mut diagnostics);
     Ok(Output {
         sources,
         diagnostics,
-        std_warnings,
         files,
         pipelines,
         program_files,
@@ -1392,13 +1396,13 @@ fn prepare(
     cache: &[std::path::PathBuf],
     scope: &Scope,
 ) -> consts::ConstStats {
-    if has_errors(diagnostics) {
+    if wrela_diag::has_blocking_errors(diagnostics) {
         return consts::ConstStats::default();
     }
     let (embeds, d) = consts::read_embeds_in(&scope.reach, checked, dirs);
     data.embeds = embeds;
     diagnostics.extend(d);
-    if has_errors(diagnostics) {
+    if wrela_diag::has_blocking_errors(diagnostics) {
         return consts::ConstStats::default();
     }
     let (d, stats) =
@@ -1408,17 +1412,12 @@ fn prepare(
 }
 
 /// Readies `diags` to leave the driver: each gets a next step if it has none
-/// (`Diagnostic::with_next_step`), and the warnings in std's own code are taken out and
-/// returned.
-fn finish_diagnostics(sources: &SourceMap, diags: &mut Vec<Diagnostic>) -> Vec<Diagnostic> {
+/// (`Diagnostic::with_next_step`).
+fn finish_diagnostics(diags: &mut Vec<Diagnostic>) {
+    if wrela_diag::has_blocking_errors(diags) {
+        diags.retain(|d| !d.code.is_hygiene());
+    }
     *diags = std::mem::take(diags).into_iter().map(Diagnostic::with_next_step).collect();
-    let in_std = |d: &Diagnostic| {
-        !d.is_error() && d.span().is_some_and(|s| sources.file(s.file).name.starts_with("<std::"))
-    };
-    let (std, rest): (Vec<Diagnostic>, Vec<Diagnostic>) =
-        std::mem::take(diags).into_iter().partition(in_std);
-    *diags = rest;
-    std
 }
 
 /// Each dispatch and draw of the functions that hold one of `sites`, by its statement's span,
@@ -1755,7 +1754,7 @@ fn load_scoped(
         let file = u.ast.span.file;
         l.diags.push(
             Diagnostic::new(
-                codes::W0003,
+                codes::E0802,
                 Span::new(file, 0, 0),
                 format!(
                     "`{}.wrela` isn't the entry module, which is `main.wrela` in lower case: the package is a library, with no exports",
@@ -2492,7 +2491,7 @@ mod tests {
             d.join("main.wrela"),
             concat!(
                 "enum Never {}\n\n",
-                "const IMPOSSIBLE: Never = never()\n\n",
+                "pub const IMPOSSIBLE: Never = never()\n\n",
                 "fn never() -> Never {\n",
                 "    panic(\"no value\")\n",
                 "}\n",
@@ -2548,6 +2547,6 @@ mod tests {
         assert_eq!(codes_of("empty", &[("main.wrela", "")]), ["E0703"]);
         assert_eq!(codes_of("uses", &[("main.wrela", "use std::gpu::buffer\n")]), ["E0703"]);
         let upper = codes_of("upper", &[("Main.wrela", "pub fn f() -> i32 {\n    1\n}\n")]);
-        assert_eq!(upper, ["W0003"]);
+        assert_eq!(upper, ["E0802"]);
     }
 }

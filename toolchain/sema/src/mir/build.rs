@@ -692,7 +692,7 @@ impl<'a> Builder<'a> {
                 };
                 self.diags.push(
                     Diagnostic::new(
-                        codes::W0009,
+                        codes::E0807,
                         at,
                         "`take` is implied: a struct literal moves a local it names",
                     )

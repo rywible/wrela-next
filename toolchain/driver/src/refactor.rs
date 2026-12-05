@@ -1439,7 +1439,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("directory");
         let source = "pub fn helper() -> i32 { 1 }\npub fn moved() -> i32 { helper() }\n";
         std::fs::write(dir.join("a.wrela"), source).expect("source module");
-        std::fs::write(dir.join("b.wrela"), "fn helper() -> i32 { 2 }\n").expect("target module");
+        std::fs::write(dir.join("b.wrela"), "pub fn helper() -> i32 { 2 }\n").expect("target module");
         let result = move_item(&dir, "a::moved", "b");
         assert!(result.is_err_and(|r| r.why.contains("another function")));
         assert_eq!(std::fs::read_to_string(dir.join("a.wrela")).expect("source"), source);
@@ -1457,7 +1457,7 @@ mod tests {
             "pub const VALUE: i32 = 1\npub fn moved() -> i32 { VALUE }\n",
         )
         .expect("source module");
-        std::fs::write(dir.join("b.wrela"), "const VALUE: i32 = 2\n").expect("target module");
+        std::fs::write(dir.join("b.wrela"), "pub const VALUE: i32 = 2\n").expect("target module");
         assert!(
             move_item(&dir, "a::moved", "b")
                 .is_err_and(|r| r.why.contains("qualify it as `a::VALUE`"))
@@ -1502,7 +1502,7 @@ mod tests {
             .join(format!("wrela-refactor-extract-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("directory");
-        let source = "pub fn frame(time: f32, width: u32, height: u32) {}\n\nfn total(n: u32) -> u32 {\n    var t = n\n    t += 1\n    var r: u32 = 0\n    if n > 2 {\n        r = t\n        t += 1\n    }\n    r\n}\n";
+        let source = "pub fn frame(time: f32, width: u32, height: u32) {}\n\npub fn total(n: u32) -> u32 {\n    var t = n\n    t += 1\n    var r: u32 = 0\n    if n > 2 {\n        r = t\n        t += 1\n    }\n    r\n}\n";
         std::fs::write(dir.join("main.wrela"), source).expect("source");
         let plan = extract_fn(&dir, "main.wrela:4-5", "start").expect("extract plan");
         let text = &plan.files[0].new;

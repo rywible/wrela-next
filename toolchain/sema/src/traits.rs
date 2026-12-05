@@ -1229,7 +1229,7 @@ struct Stored<T> { value: T }
         }
         let source = "
 fn item(values: Arena<f32>, key: Handle<f32>) -> borrow f32 { values[key] }
-fn inspect(values: Arena<f32>, key: mut Handle<f32>, replacement: Handle<f32>) -> f32 {
+pub fn inspect(values: Arena<f32>, key: mut Handle<f32>, replacement: Handle<f32>) -> f32 {
     borrow held = item(values, key)
     key = replacement
     held

@@ -2347,7 +2347,7 @@ fn unchanged_vars(body: &Body, effects: &LocalEffects) -> Vec<Diagnostic> {
         let Some(kw) = d.keyword else { continue };
         out.push(
             Diagnostic::new(
-                codes::W0006,
+                codes::E0804,
                 d.span,
                 format!("`{}` is a `var`, but it never changes", d.name),
             )
@@ -2468,7 +2468,7 @@ fn read_only_clones(p: &Program, body: &Body, effects: &LocalEffects) -> Vec<Dia
         let place = p.text(at).unwrap_or("the place").to_string();
         out.push(
             Diagnostic::new(
-                codes::W0010,
+                codes::E0808,
                 call,
                 format!("`{}` is a copy of `{place}`, and nothing changes either", d.name),
             )
@@ -2534,17 +2534,17 @@ fn unused_locals(p: &Program, body: &Body) -> Vec<Diagnostic> {
             continue;
         }
         let name = &d.name;
-        let warning = Diagnostic::new(codes::W0001, d.span, format!("`{name}` is never used"));
+        let diag = Diagnostic::new(codes::E0800, d.span, format!("`{name}` is never used"));
         let rename = format!("rename it `_{name}`");
         out.push(if d.shorthand {
-            warning.with_fix(rename, d.span, format!("{name}: _{name}"))
+            diag.with_fix(rename, d.span, format!("{name}: _{name}"))
         } else if assigned[i] > 1 {
             // Its assignments name it too, and only its binding has a span here.
-            warning.with_help(format!(
+            diag.with_help(format!(
                 "{rename} where it's bound and where it's assigned, or remove it"
             ))
         } else {
-            warning.with_fix(rename, d.span.shrink_to_start(), "_")
+            diag.with_fix(rename, d.span.shrink_to_start(), "_")
         });
     }
     out
@@ -2850,9 +2850,9 @@ pub fn inspect(value: mut String) -> u32 {
         }
         for source in [
             "fn project(v: f32) -> borrow f32 { v }\n\
-             fn valid(v: vec3) -> borrow f32 { project(v.y) }\n",
+             pub fn valid(v: vec3) -> borrow f32 { project(v.y) }\n",
             "fn project(v: vec2) -> borrow vec2 { v }\n\
-             fn valid(v: vec3) -> vec2 {\n\
+             pub fn valid(v: vec3) -> vec2 {\n\
                  borrow parts = project(v.yx)\n\
                  parts\n\
              }\n",
@@ -2867,7 +2867,7 @@ pub fn inspect(value: mut String) -> u32 {
         let source = "
 fn first<T>(value: T, marker: i32) -> borrow T { value }
 
-fn inspect(value: String, marker: mut i32) -> u32 {
+pub fn inspect(value: String, marker: mut i32) -> u32 {
     borrow held = first(value, marker)
     marker += 1
     held.len()
@@ -2892,7 +2892,7 @@ fn inspect(value: String, marker: mut i32) -> u32 {
 borrow struct View<T> { value: borrow T }
 fn view<T, M>(value: T, marker: M) -> View<T> { View { value } }
 
-fn inspect(value: String, marker: mut i32) -> u32 {
+pub fn inspect(value: String, marker: mut i32) -> u32 {
     let held = view(value, marker)
     marker += 1
     held.value.len()

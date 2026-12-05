@@ -378,7 +378,7 @@ fn check(
         let check::FnCheck { body, diags: mut d, incomplete } = check::check_fn(p, &const_tys, f);
         let used_consts =
             if cache_key.is_some() { fn_cache::end_const_use_recording() } else { Vec::new() };
-        let typed = !wrela_diag::has_errors(&d);
+        let typed = !wrela_diag::has_blocking_errors(&d);
         let mut hidden_out = None;
         let mut assoc_out = None;
         let mut mir_out = None;
@@ -487,7 +487,7 @@ fn check(
     for i in 0..p.adts.len() {
         diags.extend(check::check_field_defaults(p, &const_tys, ty::AdtId(i as u32)));
     }
-    if !wrela_diag::has_errors(diags) {
+    if !wrela_diag::has_blocking_errors(diags) {
         diags.extend(unused_items(p, &mir));
     }
     let hidden = hidden.into_iter().collect();
@@ -522,7 +522,7 @@ fn unused_items(p: &Program, mir: &BTreeMap<ty::FnId, mir::Body>) -> Vec<Diagnos
     let mut out = Vec::new();
     let unused = |name: &str, kind: &str, span| {
         Diagnostic::new(
-            wrela_diag::codes::W0008,
+            wrela_diag::codes::E0806,
             span,
             format!("the {kind} `{name}` is never used"),
         )

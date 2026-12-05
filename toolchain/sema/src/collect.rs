@@ -2418,7 +2418,7 @@ impl<'d, 'u> Collector<'d, 'u> {
         };
         self.diags.push(
             Diagnostic::new(
-                codes::W0004,
+                codes::E0803,
                 span,
                 "`Copy` implies `Clone`, so it needn't be declared",
             )

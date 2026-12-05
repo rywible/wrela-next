@@ -4402,58 +4402,6 @@ fn tally_in(
     }
 }
 
-/// W0016: the draws left as written whose lanes may do more than the line's work at the idle
-/// clock (`fuel`), one warning for each place that records some, naming each with its bound, so
-/// the list of draws to bring within it is in every build.
-pub(crate) fn name_uncounted(cx: &mut Cx) {
-    let limits = cx.data.target.limits();
-    let (idle_work, line) = (limits.lane_idle_work(), limits.lane_line_work());
-    let idle = f64::from(limits.idle_slowdown_tenths) / 10.0;
-    let mut all = std::mem::take(&mut cx.uncounted);
-    all.sort_by(|a, b| (a.0.file, a.0.start).cmp(&(b.0.file, b.0.start)).then(b.2.cmp(&a.2)));
-    let mut i = 0;
-    while i < all.len() {
-        let at = all[i].0;
-        let here: Vec<&(Span, String, u64)> = all[i..].iter().take_while(|x| x.0 == at).collect();
-        i += here.len();
-        let times = |w: u64| w as f64 / idle_work as f64;
-        let message = if let [(_, name, most)] = here.as_slice() {
-            format!(
-                "`{name}`'s lanes may do {most} work each, {:.1} times the line's work at an idle \
-                 clock ({idle_work}): it's left as written",
-                times(*most)
-            )
-        } else {
-            format!(
-                "{} draws recorded here may do more work a lane than the line's work at an idle \
-                 clock ({idle_work}): they're left as written",
-                here.len()
-            )
-        };
-        let mut d = Diagnostic::new(codes::W0016, at, message);
-        if here.len() > 1 {
-            for (_, name, most) in &here {
-                d = d.with_note(format!(
-                    "`{name}`: {most} work a lane, {:.1} times the line's work at an idle clock",
-                    times(*most)
-                ));
-            }
-        }
-        cx.err(
-            d.with_note(format!(
-                "a bound within the line's work at the warm clock ({line}) can't run away, but on an \
-                 idle GPU one lane may hold its tile up to {:.0} ms ({idle} times the line), which \
-                 the guard ends after the fact (language.md §18.11)",
-                50.0 * idle
-            ))
-            .with_help(
-                "bound its loops so the draw's work a lane is within the line's work at an idle clock \
-                 (a smaller count, or the work cut over frames or draws)",
-            ),
-        );
-    }
-}
-
 /// A debug build's bounds checks (`ir::bounds`), whose flag is pipeline number `code` (from
 /// 1). A pipeline that already has the machine's limit of storage buffers isn't checked.
 fn debug_checks_in(
@@ -5314,7 +5262,7 @@ mod tests {
             .collect();
         assert!(!wrela_diag::has_errors(&diags), "syntax: {diags:?}");
         let checked = wrela_sema::check_program(units, &mut diags);
-        assert!(!wrela_diag::has_errors(&diags), "semantics: {diags:?}");
+        assert!(!wrela_diag::has_blocking_errors(&diags), "semantics: {diags:?}");
         let roots = crate::Roots::of(&checked);
         crate::lower(&checked, &roots, &crate::BuildData::default(), false)
     }

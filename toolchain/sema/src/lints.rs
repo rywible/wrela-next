@@ -50,7 +50,7 @@ fn hiding_consts(b: &ast::Block, consts: &[&str]) -> Vec<Diagnostic> {
             let n = &name.name;
             out.push(
                 Diagnostic::new(
-                    codes::W0015,
+                    codes::E0812,
                     name.span,
                     format!("`{n}` hides the `const` parameter `{n}`"),
                 )
@@ -214,7 +214,7 @@ fn is_user_owned(body: &Body, x: Local) -> bool {
 fn poll_warning(body: &Body, x: Local, made: Span, poll: Span) -> Diagnostic {
     let name = &body.local(x).name;
     Diagnostic::new(
-        codes::W0012,
+        codes::E0810,
         poll,
         format!("`{name}` is polled in the call that made its request, so it's `None` here"),
     )
@@ -371,7 +371,7 @@ fn counted_whiles(p: &Program, b: &ast::Block) -> Vec<Diagnostic> {
         };
         out.push(
             Diagnostic::new(
-                codes::W0013,
+                codes::E0811,
                 s.span.to(cond.span),
                 format!("this `while` counts `{name}` over `{seq}` only to index it"),
             )
@@ -384,20 +384,22 @@ fn counted_whiles(p: &Program, b: &ast::Block) -> Vec<Diagnostic> {
 
 #[cfg(test)]
 mod tests {
-    fn warnings(source: &str) -> Vec<(String, String)> {
+    fn lint_errors(source: &str) -> Vec<(String, String)> {
         let mut diagnostics = Vec::new();
         crate::check_program(crate::test_units(source), &mut diagnostics);
-        assert!(!diagnostics.iter().any(|d| d.is_error()), "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().all(|d| matches!(d.code.as_str(), "E0810" | "E0811")),
+            "{diagnostics:?}"
+        );
         diagnostics
             .into_iter()
-            .filter(|d| matches!(d.code.as_str(), "W0012" | "W0013"))
             .map(|d| (d.code.as_str().to_string(), d.message))
             .collect()
     }
 
     #[test]
     fn a_counted_while_over_a_run_is_reported() {
-        let w = warnings(
+        let w = lint_errors(
             "pub fn sum(xs: [f32]) -> f32 {
     var total = 0.0
     var i = 0
@@ -410,7 +412,7 @@ mod tests {
 ",
         );
         assert_eq!(w.len(), 1, "{w:?}");
-        assert_eq!(w[0].0, "W0013");
+        assert_eq!(w[0].0, "E0811");
     }
 
     #[test]
@@ -437,7 +439,7 @@ mod tests {
             // A shorthand field keeps the index after the loop.
             "var t = 0.0\n    var i = 0\n    while i < xs.len() {\n        t += xs[i]\n        i += 1\n    }\n    w.at = At { i }\n    t",
         ] {
-            let w = warnings(&format!(
+            let w = lint_errors(&format!(
                 "pub struct At {{ pub i: u32 }}\npub struct W {{ pub xs: Vec<f32>, pub n: u32, pub at: At }}\npub fn bump(i: mut u32) {{\n    i += 1\n}}\npub fn f(xs: [f32], w: mut W) -> f32 {{\n    {body}\n}}\n"
             ));
             assert!(w.is_empty(), "{body}: {w:?}");

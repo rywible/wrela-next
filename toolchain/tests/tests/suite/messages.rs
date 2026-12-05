@@ -47,7 +47,7 @@ pub fn frame(s: mut Seen, time: f32, width: u32, height: u32) {
     }
     for e in events() {
         match e {
-            Event::Message { conn, len, .. } => {
+            Event::Message { conn, .. } => {
                 let Some(bytes) = payload(e) else { continue }
                 s.messages += 1
                 s.bytes += bytes.len()

@@ -9,7 +9,8 @@ mod source;
 
 pub use codes::Code;
 pub use diagnostic::{
-    Diagnostic, Edit, Fix, Label, Severity, apply_edits, has_errors, sort_and_dedup,
+    Diagnostic, Edit, Fix, Label, Severity, apply_edits, has_blocking_errors, has_errors,
+    sort_and_dedup,
 };
 pub use source::{FileId, LineCol, SourceFile, SourceMap, Span};
 

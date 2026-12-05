@@ -8,14 +8,12 @@ use crate::source::Span;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     Error,
-    Warning,
 }
 
 impl Severity {
     pub fn as_str(self) -> &'static str {
         match self {
             Severity::Error => "error",
-            Severity::Warning => "warning",
         }
     }
 }
@@ -201,6 +199,13 @@ impl Diagnostic {
 /// Whether any of the diagnostics is an error.
 pub fn has_errors(diags: &[Diagnostic]) -> bool {
     diags.iter().any(Diagnostic::is_error)
+}
+
+/// Whether any diagnostic is a non-hygiene error (`!code.is_hygiene()`) that prevents later
+/// compiler stages (MIR, const evaluation, lowering, shader validation) from producing valid
+/// diagnostics.
+pub fn has_blocking_errors(diags: &[Diagnostic]) -> bool {
+    diags.iter().any(|d| d.is_error() && !d.code.is_hygiene())
 }
 
 /// Sorts diagnostics into a stable order: by file, then position, then code. Duplicates (same

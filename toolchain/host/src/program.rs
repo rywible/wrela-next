@@ -2279,6 +2279,7 @@ impl<E: Executor> Program<E> {
     }
 
     /// Current WASM linear memory size in bytes.
+    #[cfg(feature = "gpu")]
     pub(crate) fn wasm_linear_bytes(&self) -> u64 {
         self.store.data().memory.data_size() as u64
     }

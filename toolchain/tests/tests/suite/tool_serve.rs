@@ -47,8 +47,8 @@ fn utf8(text: str) -> Vec<u8> {
 
 pub fn tool() -> u32 {
     let given = args()
-    let what = given[0].clone()
-    let root = given[1].clone()
+    borrow what = given[0]
+    borrow root = given[1]
     var port = u32(0)
     if given.len() > 2 {
         let Some(p) = given[2].as_str().parse_u32() else { return 3 }

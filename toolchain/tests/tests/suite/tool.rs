@@ -355,7 +355,7 @@ use std::tool::time::after
 pub fn tool() -> u32 {
     let _ = blob::new().wait()
     // Made and answered, but its answer never read: the host releases it too.
-    let unread = blob::new()
+    let _unread = blob::new()
     let _ = after(0.05).wait()
     panic("the tool broke after its blobs")
 }

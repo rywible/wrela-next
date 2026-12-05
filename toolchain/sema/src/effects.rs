@@ -204,7 +204,7 @@ pub fn check(p: &Program, mir: &BTreeMap<FnId, Body>) -> (Vec<Diagnostic>, Direc
         {
             out.push(
                 Diagnostic::new(
-                    codes::W0011,
+                    codes::E0809,
                     def.name_span,
                     format!(
                         "the test `{}` can't fail: nothing it runs asserts, panics or traps",
@@ -1409,7 +1409,7 @@ mod tests {
                  }}\n"
             );
             let diagnostics = check_source(&source);
-            assert!(!wrela_diag::has_errors(&diagnostics), "{diagnostics:#?}");
+            assert!(!wrela_diag::has_blocking_errors(&diagnostics), "{diagnostics:#?}");
         }
         let source = "
 use std::time::now

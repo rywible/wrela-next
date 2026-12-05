@@ -50,11 +50,11 @@ fn blob_in(d: Data) -> Blob {
 
 pub fn tool() -> u32 {
     let given = args()
-    let what = given[0].clone()
+    borrow what = given[0]
     if what.as_str() == "decode" {
         let names = [String::from("quadrants.png"), String::from("quadrants.jpg"), String::from("quadrants.webp")]
         for i in 0..3 {
-            let name = names[i].clone()
+            borrow name = names[i]
             let file = got(files::read_blob(f"in/{name}".as_str()).wait(), "read")
             let decoded = got(image::decode(Data::Blob(file)).wait(), "decode")
             done(files::write_blob(f"out/{name}.rgba".as_str(), blob_in(decoded.rgba)).wait(), "write")

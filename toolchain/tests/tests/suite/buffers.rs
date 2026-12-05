@@ -22,9 +22,9 @@ pub fn frame(time: f32, width: u32, height: u32) {
 }
 
 pub fn empty() -> u32 {
-    let a: GpuBuffer<vec4> = buffer(0)
-    let b: GpuBuffer<f32> = buffer(0)
-    let c: GpuBuffer<vec4> = buffer(3)
+    let _a: GpuBuffer<vec4> = buffer(0)
+    let _b: GpuBuffer<f32> = buffer(0)
+    let _c: GpuBuffer<vec4> = buffer(3)
     1
 }
 
@@ -135,7 +135,7 @@ fn twice(input: [f32], out: mut Slots<f32>, id: GlobalId) {
 }
 
 pub fn frame(time: f32, width: u32, height: u32) {
-    var a: GpuBuffer<f32> = buffer(256)
+    let a: GpuBuffer<f32> = buffer(256)
     var b: GpuBuffer<f32> = buffer(128)
     dispatch(twice.bind(input: a.span(64, 64), out: b.span_mut(64, 64)), groups: 1)
     copy(from: a.span(0, 64), to: b.span_mut(0, 64))
@@ -367,7 +367,7 @@ pub fn huge() -> u32 {
 }
 
 pub fn small() -> u32 {
-    let c: GpuBuffer<f32> = buffer(2)
+    let _c: GpuBuffer<f32> = buffer(2)
     1
 }
 ";
@@ -386,12 +386,12 @@ fn a_trapped_call_submits_nothing() {
     let src = "use std::gpu::{GpuBuffer, buffer}
 
 pub fn made() -> u32 {
-    let b: GpuBuffer<f32> = buffer(4)
+    let _b: GpuBuffer<f32> = buffer(4)
     1
 }
 
 pub fn trapped(x: u32) -> u32 {
-    let b: GpuBuffer<f32> = buffer(4)
+    let _b: GpuBuffer<f32> = buffer(4)
     1 / x
 }
 ";

@@ -737,7 +737,6 @@ fn lower_in(
         cx.pipelines.len()
     };
     let mut pipelines = lower_pipelines_parallel(&mut cx, &standins, cache);
-    gpu::name_uncounted(&mut cx);
     if emit && !wrela_diag::has_errors(&cx.diags) {
         known_dispatches_within_the_line(&mut cx, &cpu.m, &pipelines);
     }

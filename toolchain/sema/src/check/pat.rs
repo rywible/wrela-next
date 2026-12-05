@@ -749,7 +749,7 @@ impl<'p> Checker<'p> {
             if !useful(self.p, &rows, std::slice::from_ref(&d), &[ty], &mut steps) {
                 self.err(
                     Diagnostic::new(
-                        codes::W0002,
+                        codes::E0801,
                         pat.span,
                         "this arm can never match: the arms before it cover everything it does",
                     )
@@ -1142,9 +1142,9 @@ mod tests {
                 );
                 let mut diagnostics = Vec::new();
                 crate::check_program(crate::test_units(&source), &mut diagnostics);
-                assert!(!wrela_diag::has_errors(&diagnostics), "{source}: {diagnostics:#?}");
+                assert!(!wrela_diag::has_blocking_errors(&diagnostics), "{source}: {diagnostics:#?}");
                 assert_eq!(
-                    diagnostics.iter().any(|d| d.code.as_str() == "W0002"),
+                    diagnostics.iter().any(|d| d.code.as_str() == "E0801"),
                     unreachable,
                     "{source}: {diagnostics:#?}"
                 );

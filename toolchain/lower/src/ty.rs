@@ -670,6 +670,7 @@ impl Cx<'_> {
     fn check_padding(&mut self, mb: &ModuleBuilder, a: AdtId, t: ir::TypeId) {
         let p = &self.checked.program;
         if !wrela_sema::traits::implements_builtin_declared(p, a, Lang::GpuData)
+            || !p.adt(a).generics.is_empty()
             || !self.padded.insert(a)
         {
             return;
@@ -697,7 +698,7 @@ impl Cx<'_> {
         let adt = p.adt(a);
         self.diags.push(
             Diagnostic::new(
-                wrela_diag::codes::W0007,
+                wrela_diag::codes::E0805,
                 adt.name_span,
                 format!(
                     "`{}`'s fields take {now} bytes as WGSL lays them out; ordered `{}`, they'd take {then}",

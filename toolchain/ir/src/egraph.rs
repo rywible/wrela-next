@@ -1716,7 +1716,7 @@ fn optimize_block(
         .filter(|v| non_pure_uses.contains(v))
         .filter_map(|v| val_to_class.get(v).and_then(|c| before_map.get(&eg.find_ro(*c))))
         .map(|(_, c, _)| *c)
-        .sum();
+        .fold(0u64, u64::saturating_add);
 
     saturate(&mut eg, types, mode, max_iters);
 
@@ -1732,7 +1732,7 @@ fn optimize_block(
         let before_c = before_map.get(&cid).or_else(|| before_map.get(&val_to_class[&v])).map(|x| x.1);
         let after = after_map.get(&cid);
         if let (Some(bc), Some((_, ac, max_pos))) = (before_c, after) {
-            cost_after += *ac;
+            cost_after = cost_after.saturating_add(*ac);
             if *ac < bc && *max_pos <= idx {
                 improved_vals.push((v, idx, cid));
             }
@@ -1743,8 +1743,8 @@ fn optimize_block(
         return;
     }
     stats.blocks_rewritten += 1;
-    stats.cost_before += cost_before;
-    stats.cost_after += cost_after;
+    stats.cost_before = stats.cost_before.saturating_add(cost_before);
+    stats.cost_after = stats.cost_after.saturating_add(cost_after);
 
     // Group improved roots by their statement index so each rewritten expression is emitted right
     // at its original position (guaranteeing dominance over all uses).

@@ -8,7 +8,7 @@ use crate::resolve;
 use crate::thir::*;
 use crate::traits;
 use crate::ty::*;
-use wrela_diag::{Diagnostic, Edit, Span, codes};
+use wrela_diag::{Diagnostic, Span, codes};
 use wrela_syntax::ast;
 
 /// Arguments by their parameters' positions.
@@ -716,7 +716,6 @@ impl<'p> Checker<'p> {
         gpu: bool,
     ) -> (Vec<Expr>, Vec<Mode>, Vec<usize>) {
         let offset = usize::from(receiver.is_some());
-        self.positional_literals(name, params, offset, args);
         let mut slots: Vec<Option<Expr>> = vec![None; params.len()];
         let mut suggested: Vec<&str> = Vec::new();
         // The order the arguments are written in: evaluation order (language.md §3).
@@ -843,73 +842,6 @@ impl<'p> Checker<'p> {
             }
         }
         (out, params.iter().map(|p| p.mode).collect(), order)
-    }
-
-    /// W0005: a bare literal passed by position where a swap would still compile (§3): two
-    /// neighbouring parameters of one type both given bare numbers (`round_cone(a, b, 0.3,
-    /// 0.1)`), or a bare `bool` to a function that takes more than one argument. One per call;
-    /// its fix names that argument and every positional one after it, since a named argument
-    /// can't be followed by a positional one.
-    fn positional_literals(
-        &mut self,
-        name: &str,
-        params: &[CallParam],
-        offset: usize,
-        args: &[ast::Arg],
-    ) {
-        let positional = args.iter().take_while(|a| a.name.is_none()).count();
-        let takes = params.len().saturating_sub(offset);
-        // Too many arguments is an error of its own (E0301).
-        if args.len() > takes {
-            return;
-        }
-        let literal = |k: usize| (k < positional).then(|| bare_literal(&args[k].value)).flatten();
-        for k in 0..positional {
-            let idx = offset + k;
-            if idx >= params.len() {
-                return;
-            }
-            let Some(boolean) = literal(k) else { continue };
-            let message = if boolean {
-                if takes < 2 {
-                    continue;
-                }
-                let word = if bare_true(&args[k].value) { "true" } else { "false" };
-                format!("a bare `{word}` says nothing at the call: name it")
-            } else {
-                // The next parameter, of the same type, also given a bare number.
-                let next = idx + 1;
-                let ty = self.infer.resolve(&self.p.types, params[idx].ty);
-                let same =
-                    next < params.len() && self.infer.resolve(&self.p.types, params[next].ty) == ty;
-                if !same || literal(k + 1) != Some(false) {
-                    continue;
-                }
-                let shown = self.display(ty);
-                let of = if shown.contains('_') {
-                    "of one type".to_string()
-                } else {
-                    format!("both `{shown}`")
-                };
-                format!(
-                    "`{name}` takes `{}` and `{}`, {of}: name these numbers, so a swap can't compile",
-                    params[idx].name, params[next].name
-                )
-            };
-            let edits: Vec<Edit> = (k..positional)
-                .take_while(|&m| offset + m < params.len())
-                .map(|m| Edit {
-                    span: args[m].value.span.shrink_to_start(),
-                    replacement: format!("{}: ", params[offset + m].name),
-                })
-                .collect();
-            self.err(
-                Diagnostic::new(codes::W0005, args[k].value.span, message)
-                    .with_note("an argument can be named at any call (§3)")
-                    .with_fix_edits("name the arguments", edits),
-            );
-            return;
-        }
     }
 
     /// One argument against its parameter: type, and the call-site marker for its mode.
@@ -1460,30 +1392,6 @@ impl<'p> Checker<'p> {
                 ),
             ));
             return None;
-        }
-        // The two values by position: which is which is only their order.
-        let positional = args.iter().take_while(|a| a.name.is_none()).count();
-        if positional >= 2 {
-            let edits = args[..positional]
-                .iter()
-                .zip(names)
-                .map(|(a, n)| Edit {
-                    span: a.value.span.shrink_to_start(),
-                    replacement: format!("{n}: "),
-                })
-                .collect();
-            self.err(
-                Diagnostic::new(
-                    codes::W0005,
-                    args[0].value.span.to(args[1].value.span),
-                    format!(
-                        "`{}` takes the value for `false` first: name its arguments, so the order is plain",
-                        b.name()
-                    ),
-                )
-                .with_note("an argument can be named at any call (§3)")
-                .with_fix_edits("name the arguments", edits),
-            );
         }
         Some((slots.into_iter().map(|s| s.expect("each given")).collect(), written))
     }
@@ -4344,24 +4252,6 @@ fn passed(m: Mode) -> String {
         Mode::Borrow => "by borrow".to_string(),
         m => format!("as `{}`", m.keyword()),
     }
-}
-
-/// Whether `e` is a bare literal: `Some(true)` for a `bool`, `Some(false)` for a number (with a
-/// unit suffix or a minus too), `None` otherwise.
-fn bare_literal(e: &ast::Expr) -> Option<bool> {
-    match &e.kind {
-        ast::ExprKind::Lit(l) => match l.kind {
-            ast::LitKind::Bool(_) => Some(true),
-            ast::LitKind::Int(_) | ast::LitKind::Float(_) | ast::LitKind::Suffixed => Some(false),
-            ast::LitKind::Str => None,
-        },
-        ast::ExprKind::Unary(ast::UnOp::Neg, x) => bare_literal(x).filter(|b| !b),
-        _ => None,
-    }
-}
-
-fn bare_true(e: &ast::Expr) -> bool {
-    matches!(&e.kind, ast::ExprKind::Lit(l) if l.kind == ast::LitKind::Bool(true))
 }
 
 /// The two operands of a comparison: of numbers, `bool` and vectors (`Binary`), or through

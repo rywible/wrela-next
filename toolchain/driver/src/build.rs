@@ -246,7 +246,6 @@ fn emit_in(
     set: &[(String, String)],
 ) -> BuildOutput {
     let mut diagnostics = Vec::new();
-    let mut costly_said = std::collections::HashSet::new();
     let mut copies_said = std::collections::HashSet::new();
     let mut files = Vec::new();
     let mut code_lines = Vec::new();
@@ -466,12 +465,6 @@ fn emit_in(
             for w in &p.same {
                 let Some(at) = w.at else { continue };
                 diagnostics.push(same_work(at, w));
-            }
-            for c in &p.costly {
-                // Once a loop, however many pipelines run it.
-                if costly_said.insert(c.at) {
-                    diagnostics.push(costly_loop(c));
-                }
             }
             for c in &p.copies {
                 // Once a place, however many pipelines copy there.
@@ -927,58 +920,6 @@ fn same_work(at: wrela_diag::Span, w: &wrela_ir::same::SameWork) -> Diagnostic {
     .with_note(format!("in the invocations of entry point {path}"))
     .with_note("it's computed only from what the command gives every invocation alike: its uniform block, the pipeline's constants, a buffer or a texture read at a same place (§18.13)")
     .with_help("compute it once, on the CPU or in a kernel of one invocation (`@compute(1)`), and pass the result in")
-}
-
-/// W0014: a shipped build's GPU loop that every invocation runs, that the compiler couldn't move
-/// to an earlier rate and that costs (`wrela_ir::rates`, language.md §18.13), at the loop.
-fn costly_loop(c: &wrela_ir::rates::Costly) -> Diagnostic {
-    use wrela_ir::rates::Why;
-    // The count's passes include the last, which only tests and leaves: a `for` over 0..4 makes
-    // 5. Said as the body's.
-    let passes = match c.passes {
-        Some(n) => format!("{} passes", n.saturating_sub(1)),
-        None => "passes with no bound the count is sure of".to_string(),
-    };
-    let work = match c.work {
-        Some(w) => format!("{w} work"),
-        None => "work with no bound".to_string(),
-    };
-    let each = c.each;
-    let (message, note, help) = match c.why {
-        Why::Constants => (
-            format!(
-                "every {each} runs this loop of constants again, to the same result: {passes}, {work}"
-            ),
-            format!(
-                "every value it computes is a constant, but running it at the build took more than the {} steps the build runs a loop for (§18.13)",
-                wrela_ir::FOLD_FUEL
-            ),
-            "compute it as a `const` (`const SUM: f32 = sum()`), with `@fuel(..)` on the `const` if it needs more than the build's default; or compute less".to_string(),
-        ),
-        Why::SameCount => (
-            format!(
-                "every {each} runs this loop to a count the command gives, the same for all of them: up to {passes}, {work}"
-            ),
-            "its count is the same for the whole command (read from its uniform block or a buffer), so every invocation tests it and carries the loop's code".to_string(),
-            "take the count as a `const` parameter of the entry point (`lights: const u32`), so each count a command has is a pipeline of its own and one with none has no loop (the engine's listers draw so); or hold the function to a `@budget(work: n)` if the loop is meant".to_string(),
-        ),
-        Why::Heavy => {
-            let callee = c.callee.as_deref().unwrap_or("this function");
-            let times = if c.times == 1 { "once".to_string() } else { format!("{} times", c.times) };
-            // (Counted before flattening, a call may weigh more than its whole invocation does after,
-            // where the build did some of it.)
-            let of = match (c.of, c.work) {
-                (Some(all), Some(w)) if w <= all => format!(" of its {all}"),
-                _ => String::new(),
-            };
-            (
-                format!("every {each} calls `{callee}` here {times}: {work}{of}"),
-                "what reads the invocation's own place runs at every invocation: the compiler moves to the build only what reads constants alone (§18.13). Work that depends only on what never changes (a look on a fixed solid's own points) is the engine's to bake".to_string(),
-                format!("compute it at a lower rate (a table, a cook, a constant), or compute less; if it's meant, hold `{callee}`, or a function that calls it, to a `@budget(work: n)`"),
-            )
-        }
-    };
-    Diagnostic::new(wrela_diag::codes::W0014, c.at, message).with_note(note).with_help(help)
 }
 
 /// E0707: a shipped build over one of its budgets, at the command that records what's over.

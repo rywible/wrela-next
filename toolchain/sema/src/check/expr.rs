@@ -2958,6 +2958,7 @@ mod tests {
                 "pub fn power() -> f32 {{\n\
                      let base = 2\n\
                      let exponent = 3\n\
+                     let _keep = base + exponent\n\
                      let value = {expression}\n\
                      let floating: f32 = value\n\
                      floating\n\

@@ -14,26 +14,19 @@ use wrela_tests::page;
 /// `over_line` sit either side of Metal's line; `fixed` is within the fuel; `march` has no
 /// bound.
 #[test]
-fn a_draw_is_charged_only_past_the_lines_work_or_unbounded_and_named_between() {
+fn a_draw_is_charged_only_past_the_lines_work_or_unbounded() {
     let pkg = wrela_tests::repo_root().join("toolchain/tests/fuel");
     for target in [wrela_abi::Target::WebGpu] {
         let limits = target.limits();
-        let (fuel, line) = (limits.lane_idle_work(), limits.lane_line_work());
+        let line = limits.lane_line_work();
         assert_eq!(limits.lane_fuel(), line, "a charged lane's ceiling is an uncounted one's");
         let built = wrela_tests::build_for(&pkg, target).expect("builds");
         let manifest = wrela_tests::built_manifest(&built);
-        let named = |name: &str| {
-            built.diagnostics.iter().any(|d| {
-                d.code == wrela_diag::codes::W0016 && d.message.contains(&format!("`{name}`"))
-            })
-        };
         for p in &manifest.pipelines {
             // (The manifest's work is counted before the shader is written; these loops have no
             // constants to fold, so it's the same count.)
             let counted = p.work.iter().any(|w| w.is_none_or(|w| w > line));
-            let most = p.work.iter().flatten().copied().max().unwrap_or(0);
             assert_eq!(p.debug_flag.is_some(), counted, "{target:?} {}: {:?}", p.name, p.work);
-            assert_eq!(named(&p.name), !counted && most > fuel, "{target:?} {}", p.name);
             let (_, b) = built.files.iter().find(|(n, _)| *n == p.shader).expect("shader");
             assert_eq!(
                 String::from_utf8_lossy(b).contains("wrela_fuel"),
@@ -44,7 +37,7 @@ fn a_draw_is_charged_only_past_the_lines_work_or_unbounded_and_named_between() {
         }
         let p = |name: &str| manifest.pipelines.iter().find(|p| p.name == name).expect(name);
         assert!(p("cover+march").debug_flag.is_some(), "{target:?}: no bound, so charged");
-        assert!(named("cover+under_line") && p("cover+over_line").debug_flag.is_some());
+        assert!(!p("cover+under_line").debug_flag.is_some() && p("cover+over_line").debug_flag.is_some());
     }
 }
 

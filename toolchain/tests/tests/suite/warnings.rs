@@ -1,28 +1,24 @@
-//! Warnings: W0001 (a local bound and never used), W0002 (an arm that can't match), W0004
-//! (`Clone` declared beside `Copy`), W0005 (a bare literal by position where a swap would
-//! compile, or a `select` by position), W0006 (a `var` that never changes), W0007 (a `GpuData`
-//! struct's padding that another order saves), W0008 (a private function or constant that
-//! nothing uses), W0009 (`take` before a local in a struct literal), W0010 (a copy of a place
-//! that is only read), W0011 (a test of code that can't fail), W0012 (a request polled in the
-//! call that made it), W0013 (a counted `while` that only indexes a run) and W0015 (a local
-//! named like a `const` parameter, which hides it). The conformance
-//! suite checks errors only.
+//! Code hygiene and bug-prevention errors (`E0800`..`E0812`, promoted from retired `W0xxx`
+//! warnings; the compiler emits zero warnings).
 
 use crate::package;
 
-fn warnings(name: &str, text: &str) -> Vec<(String, usize)> {
-    all_warnings(name, text).into_iter().filter(|(c, _)| c != "W0008").collect()
+fn hygiene(name: &str, text: &str) -> Vec<(String, usize)> {
+    all_hygiene(name, text).into_iter().filter(|(c, _)| c != "E0806").collect()
 }
 
-/// [`warnings`], W0008 too: the cases above show functions nothing calls.
-fn all_warnings(name: &str, text: &str) -> Vec<(String, usize)> {
+/// [`hygiene`], `E0806` too: the cases above show functions nothing calls.
+fn all_hygiene(name: &str, text: &str) -> Vec<(String, usize)> {
     let out = wrela_driver::check(&package(&format!("warnings/{name}"), text));
-    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert!(
+        out.diagnostics.iter().all(|d| d.is_error() && d.code.as_str().starts_with("E08")),
+        "unexpected non-E08xx diagnostics: {:?}",
+        out.diagnostics
+    );
     out.diagnostics
         .iter()
-        .filter(|d| !d.is_error())
         .map(|d| {
-            let span = d.span().expect("warnings have spans");
+            let span = d.span().expect("hygiene errors have spans");
             let f = out.sources.file(span.file);
             (d.code.to_string(), f.line_index(span.start) + 1)
         })
@@ -51,9 +47,9 @@ fn unused_locals_are_reported_once_each() {
     let h = |x: i32| x + g
     b + e + h(1)
 }";
-    let w = warnings("unused", src);
+    let w = hygiene("unused", src);
     // `a`, `c` (assigned, never read), `d`, `k`.
-    assert_eq!(lines(&w, "W0001"), [2, 4, 7, 8], "{w:?}");
+    assert_eq!(lines(&w, "E0800"), [2, 4, 7, 8], "{w:?}");
 }
 
 /// A `var` that nothing changes is W0006, with a fix that makes it a `let`; one that's assigned,
@@ -88,13 +84,13 @@ fn f() -> f32 {
     add(1.0)
     same + assigned + field.x + lent.x + pushed[0] + projected.x + captured
 }";
-    let w = warnings("var", src);
-    assert_eq!(w, [("W0006".to_string(), 10)], "{w:?}");
+    let w = hygiene("var", src);
+    assert_eq!(w, [("E0804".to_string(), 10)], "{w:?}");
     let out = wrela_driver::check(&package("warnings/var-fixed", src));
     let file = out.diagnostics[0].span().expect("a span").file;
     let fixed = wrela_tests::apply_fixes(src, file, &out.diagnostics);
     assert!(fixed.contains("    let same = 1.0"), "{fixed}");
-    assert!(warnings("var-fixed-again", &fixed).is_empty());
+    assert!(hygiene("var-fixed-again", &fixed).is_empty());
 }
 
 /// `take` before a local in a struct literal is W0009: the literal moves it anyway. The fix
@@ -128,15 +124,15 @@ fn g() -> Pair {
     let b = Log { lines: Vec::new() }
     Pair { log: take a, other: take b }
 }";
-    let w = warnings("literal-take", src);
-    let at = |line| ("W0009".to_string(), line);
+    let w = hygiene("literal-take", src);
+    let at = |line| ("E0807".to_string(), line);
     assert_eq!(w, [at(19), at(25), at(25)], "{w:?}");
     let out = wrela_driver::check(&package("warnings/literal-take-fixed", src));
     let file = out.diagnostics.iter().find_map(|d| d.span()).expect("a span").file;
     let fixed = wrela_tests::apply_fixes(src, file, &out.diagnostics);
     assert!(fixed.contains("Pair { log, other: take both.other }"), "{fixed}");
     assert!(fixed.contains("Pair { log: a, other: b }"), "{fixed}");
-    assert!(warnings("literal-take-fixed-again", &fixed).is_empty());
+    assert!(hygiene("literal-take-fixed-again", &fixed).is_empty());
 }
 
 #[test]
@@ -147,8 +143,8 @@ fn unreachable_arms_are_reported() {
         3 => 2,
     }
 }";
-    let w = warnings("unreachable", src);
-    assert_eq!(w, [("W0002".to_string(), 4)]);
+    let w = hygiene("unreachable", src);
+    assert_eq!(w, [("E0801".to_string(), 4)]);
     // Literals compare by value: `-0.0` is `0.0`.
     let src = "fn g(x: f32) -> u32 {
     match x {
@@ -157,8 +153,8 @@ fn unreachable_arms_are_reported() {
         _ => 3,
     }
 }";
-    let w = warnings("unreachable_zero", src);
-    assert_eq!(w, [("W0002".to_string(), 4)]);
+    let w = hygiene("unreachable_zero", src);
+    assert_eq!(w, [("E0801".to_string(), 4)]);
 }
 
 #[test]
@@ -212,7 +208,7 @@ fn plain() -> u32 {
     let fixes: Vec<(String, Vec<String>)> = out
         .diagnostics
         .iter()
-        .filter(|d| d.code.as_str() == "W0001")
+        .filter(|d| d.code.as_str() == "E0800")
         .map(|d| {
             let edits = d.fixes.iter().flat_map(|f| &f.edits).map(|e| e.replacement.clone());
             (d.message.clone(), edits.collect())
@@ -229,8 +225,7 @@ fn plain() -> u32 {
     let main = out.sources.files().find(|(_, f)| f.name.ends_with("main.wrela")).map(|(id, _)| id);
     let fixed = wrela_tests::apply_fixes(src, main.expect("main.wrela"), &out.diagnostics);
     let again = wrela_driver::check(&package("warnings/fixed", &fixed));
-    assert!(!again.has_errors(), "{fixed}\n{:?}", again.diagnostics);
-    assert!(again.diagnostics.iter().filter(|d| d.code.as_str() == "W0001").count() == 1);
+    assert!(again.diagnostics.iter().filter(|d| d.code.as_str() == "E0800").count() == 1);
 }
 
 /// `Clone` beside `Copy`, in a type's traits or a trait set's, before or after it: W0004, whose
@@ -257,8 +252,8 @@ struct D: Copy {
     x: f32,
 }
 ";
-    let w = warnings("clone-copy", src);
-    assert_eq!(lines(&w, "W0004"), [3, 5, 9, 13]);
+    let w = hygiene("clone-copy", src);
+    assert_eq!(lines(&w, "E0803"), [3, 5, 9, 13]);
     let out = wrela_driver::check(&package("warnings/clone-copy-fix", src));
     let main = out.sources.files().find(|(_, f)| f.name.ends_with("main.wrela")).map(|(id, _)| id);
     let fixed = wrela_tests::apply_fixes(src, main.expect("main.wrela"), &out.diagnostics);
@@ -266,77 +261,14 @@ struct D: Copy {
     assert!(fixed.contains("struct A: Copy {"), "{fixed}");
     assert!(fixed.contains("struct B: Copy + Eq {"), "{fixed}");
     assert!(fixed.contains("struct C: Pod {"), "{fixed}");
-    let again = warnings("clone-copy-fixed", &fixed);
-    assert!(again.iter().all(|(c, _)| c != "W0004"), "{again:?}");
+    let again = hygiene("clone-copy-fixed", &fixed);
+    assert!(again.iter().all(|(c, _)| c != "E0803"), "{again:?}");
 }
 
-/// W0005: two neighbouring parameters of one type both given bare numbers, or a bare `bool` to
-/// a function of several arguments; one per call, and its fix names every positional argument
-/// from that one on. One literal beside a variable, a named argument, a single parameter or
-/// too many arguments isn't reported.
+/// std's own code compiles with zero diagnostics.
 #[test]
-fn bare_literals_that_could_swap_are_reported_and_named() {
-    let src = "fn area(width: f32, height: f32) -> f32 {
-    width * height
-}
-
-fn show(id: u32, visible: bool) -> u32 {
-    id
-}
-
-fn one(on: bool) -> bool {
-    on
-}
-
-fn f(w: f32) -> f32 {
-    let a = area(3.0, 4.0)
-    let b = area(w, 4.0)
-    let c = area(3.0, height: 4.0)
-    let d = show(1, true)
-    let e = one(true)
-    a + b + c + f32(d) + if e { 1.0 } else { 0.0 }
-}
-";
-    let w = warnings("bare-literals", src);
-    assert_eq!(lines(&w, "W0005"), [14, 17]);
-    let out = wrela_driver::check(&package("warnings/bare-literals-fix", src));
-    let main = out.sources.files().find(|(_, f)| f.name.ends_with("main.wrela")).map(|(id, _)| id);
-    let fixed = wrela_tests::apply_fixes(src, main.expect("main.wrela"), &out.diagnostics);
-    assert!(fixed.contains("area(width: 3.0, height: 4.0)"), "{fixed}");
-    assert!(fixed.contains("show(1, visible: true)"), "{fixed}");
-    let again = warnings("bare-literals-fixed", &fixed);
-    assert!(again.iter().all(|(c, _)| c != "W0005"), "{again:?}");
-}
-
-/// W0005 for `select`: its two values by position, whatever they are, since the value for
-/// `false` comes first. Its fix names every positional argument; named ones, in any order,
-/// aren't reported.
-#[test]
-fn a_positional_select_is_reported_and_named() {
-    let src = "fn f(c: f32, a: f32, b: f32) -> f32 {
-    let x = select(a, b, c > 0.0)
-    let y = select(a, if_true: b, cond: c > 0.0)
-    let z = select(cond: c > 0.0, if_true: b, if_false: a)
-    x + y + z
-}
-";
-    let w = warnings("select", src);
-    assert_eq!(lines(&w, "W0005"), [2]);
-    let out = wrela_driver::check(&package("warnings/select-fix", src));
-    let main = out.sources.files().find(|(_, f)| f.name.ends_with("main.wrela")).map(|(id, _)| id);
-    let fixed = wrela_tests::apply_fixes(src, main.expect("main.wrela"), &out.diagnostics);
-    assert!(fixed.contains("select(if_false: a, if_true: b, cond: c > 0.0)"), "{fixed}");
-    let again = warnings("select-fixed", &fixed);
-    assert!(again.iter().all(|(c, _)| c != "W0005"), "{again:?}");
-}
-
-/// std's own code has no warnings. A warning there would be std's authors' to fix, so a
-/// program's diagnostics leave it out (`Output::std_warnings`); this keeps std clean.
-#[test]
-fn std_has_no_warnings() {
+fn std_has_no_diagnostics() {
     let out = wrela_driver::check(&package("warnings/std", ""));
-    let shown = wrela_diag::render::render_all(&out.sources, &out.std_warnings);
-    assert!(out.std_warnings.is_empty(), "std's warnings:\n{shown}");
     assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
 }
 
@@ -400,8 +332,8 @@ pub fn frame(time: f32, width: u32, height: u32) {
     screen.present()
 }
 ";
-    let w = all_warnings("unused-items", src);
-    assert_eq!(lines(&w, "W0008"), [2, 12, 16], "{w:?}");
+    let w = all_hygiene("unused-items", src);
+    assert_eq!(lines(&w, "E0806"), [2, 12, 16], "{w:?}");
 }
 
 /// A `GpuData` struct whose fields another order would lay out in fewer bytes is W0007, with
@@ -432,7 +364,7 @@ pub fn frame(time: f32, width: u32, height: u32) {}
 ";
     let out = wrela_driver::check(&package("warnings/padding", src));
     let w: Vec<&wrela_diag::Diagnostic> =
-        out.diagnostics.iter().filter(|d| d.code == wrela_diag::codes::W0007).collect();
+        out.diagnostics.iter().filter(|d| d.code == wrela_diag::codes::E0805).collect();
     assert_eq!(w.len(), 1, "{:?}", out.diagnostics);
     assert!(
         w[0].message.contains("take 48 bytes") && w[0].message.contains("they'd take 32"),
@@ -506,8 +438,8 @@ fn _uses() -> f32 {
     let c = outlives_the_source()
     a + b[0] + c + f32(copies_a_number(f)) + replaces_the_source() + replaces_a_parameter(mut f.hs)
 }";
-    let w = warnings("copy-read", src);
-    assert_eq!(lines(&w, "W0010"), [7], "{w:?}");
+    let w = hygiene("copy-read", src);
+    assert_eq!(lines(&w, "E0808"), [7], "{w:?}");
 }
 
 /// W0011: a test of code that reaches no `assert`, no panic and no trap passes whatever it
@@ -563,8 +495,8 @@ fn takes_a_remainder() {
 fn halves() {
     let _h = one() / 2
 }";
-    let w = warnings("test-cant-fail", src);
-    assert_eq!(lines(&w, "W0011"), [11, 46], "{w:?}");
+    let w = hygiene("test-cant-fail", src);
+    assert_eq!(lines(&w, "E0809"), [11, 46], "{w:?}");
 }
 
 /// W0012: a request's handle polled in the call that made it is `None` every time; one kept in
@@ -604,8 +536,8 @@ pub fn frame(game: mut Game, time: f32, width: u32, height: u32) {
         }
     }
 }";
-    let w = warnings("polled-at-once", src);
-    assert_eq!(lines(&w, "W0012"), [12], "{w:?}");
+    let w = hygiene("polled-at-once", src);
+    assert_eq!(lines(&w, "E0810"), [12], "{w:?}");
 }
 
 /// W0013: a counted `while` over a run that only indexes it is a `for` loop; one whose index
@@ -636,8 +568,8 @@ fn first_negative(xs: [f32]) -> u32 {
 fn _uses() -> f32 {
     total([1.0]) + f32(first_negative([1.0]))
 }";
-    let w = warnings("counted-while", src);
-    assert_eq!(lines(&w, "W0013"), [4], "{w:?}");
+    let w = hygiene("counted-while", src);
+    assert_eq!(lines(&w, "E0811"), [4], "{w:?}");
 }
 
 /// W0015: a `let` or `var` named like a `const` parameter of its entry point hides it, so what
@@ -680,6 +612,6 @@ pub fn frame(s: mut State, time: f32, width: u32, height: u32) {
     dispatch(blur.bind(out: mut s.out, taps: 4, gain: 0.5), groups: 1)
     let _ = other(3)
 }";
-    let w = warnings("hides-const", src);
-    assert_eq!(lines(&w, "W0015"), [5, 9], "{w:?}");
+    let w = hygiene("hides-const", src);
+    assert_eq!(lines(&w, "E0812"), [5, 9], "{w:?}");
 }
