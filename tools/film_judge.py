@@ -127,7 +127,7 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
     # 1. Tonal hierarchy, clip, black, key-to-fill ratio
     p05, p20, p50, p90, p95 = [float(np.percentile(luma, q)) for q in (5, 20, 50, 90, 95)]
     clip_pct = float((luma > 251.0).mean() * 100.0)
-    black_pct = float((luma < 3.0).mean() * 100.0)
+    black_pct = float((luma < 4.0).mean() * 100.0)
     key_fill = p90 / max(p20, 4.0)
     dyn_range = p95 - p05
     metrics["tonal"] = {
@@ -143,8 +143,12 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
     }
     if not is_night and clip_pct > 2.5:
         faults.append(f"tonal_clip: {clip_pct:.2f}% pixels clipped (>2.5%)")
-    if not is_night and black_pct > 4.0 and p50 > 40.0:
-        faults.append(f"tonal_crush: {black_pct:.2f}% pure black (>4.0%)")
+    black_limit = 12.0 if is_night else 4.0
+    if black_pct > black_limit:
+        faults.append(f"tonal_crush: {black_pct:.2f}% pure black (>{black_limit:.1f}%)")
+    min_p50 = 20.0 if is_night else 30.0
+    if p50 < min_p50:
+        faults.append(f"tonal_underexposed: median luma p50={p50:.1f} (<{min_p50:.0f})")
     if dyn_range < 60.0:
         faults.append(f"tonal_flat: dynamic range {dyn_range:.1f} (<60)")
     if key_fill < 1.55:
@@ -273,14 +277,33 @@ def run_tier1(image_path, aov_dir=None, is_night=False):
         ]
     )
     spike_pct = float(((luma - max_nbr) > 45.0).mean() * 100.0)
+    # Sky/medium 1px speckle & vertical-streak artifact detector (catches broken volumetric/swarm dithering)
+    sky_speckle_pct = 0.0
+    if "depth" in aovs:
+        d_full = _resize_mask_to(aovs["depth"], h, w)
+        sky_m = (d_full <= 0.05) | (d_full >= 400.0) | (~np.isfinite(d_full))
+        # Erode sky mask by 2px so silhouette borders are excluded
+        sky_inner = (
+            sky_m[2:-2, 2:-2]
+            & sky_m[1:-3, 2:-2]
+            & sky_m[3:-1, 2:-2]
+            & sky_m[2:-2, 1:-3]
+            & sky_m[2:-2, 3:-1]
+        )
+        if sky_inner.sum() > 200:
+            dh = np.abs(luma[2:-2, 2:-2] - 0.5 * (luma[2:-2, 1:-3] + luma[2:-2, 3:-1]))
+            sky_speckle_pct = float((dh[sky_inner] > 10.0).mean() * 100.0)
     metrics["defects"] = {
         "checkerboard_pct": round(chk_bad_pct, 4),
         "spike_pct": round(spike_pct, 4),
+        "sky_speckle_pct": round(sky_speckle_pct, 4),
     }
     if chk_bad_pct > chk_limit:
         faults.append(f"shadow_checkerboard: {chk_bad_pct:.3f}% pixels show coherent 2x2 stair-step (>{chk_limit:.2f}%)")
     if spike_pct > 0.15:
         faults.append(f"firefly_spikes: {spike_pct:.3f}% isolated 1px >45/255 fireflies (>0.15%)")
+    if sky_speckle_pct > 1.5:
+        faults.append(f"volumetric_speckle: {sky_speckle_pct:.2f}% sky pixels show 1px speckle/streak noise (>1.5%)")
 
     return {
         "pass": len(faults) == 0,
@@ -472,6 +495,7 @@ class Tier2Models:
         cls_toy = float(np.mean(np.sort(cls @ toy_cls.T)[-2:]))
         cls_margin = cls_real - cls_toy
         mean_patch_margin = float(patch_margin.mean())
+        p10_patch_margin = float(np.percentile(patch_margin, 10))
 
         siglip_realism, brief_sim = self.siglip_scores(im, brief=brief)
 
@@ -501,14 +525,18 @@ class Tier2Models:
             bh = int(min(h - by, 3 * h / hp))
             worst_boxes.append({"x": bx, "y": by, "w": bw, "h": bh, "toyness": round(best_score, 4)})
 
-        # Combined deterministic realism verdict (subject-independent patch margin + SigLIP realism;
-        # global `dino_cls_margin` is logged as a diagnostic so same-subject craft scenes are not
-        # penalized for sharing semantic subject matter with toy calibration scenes).
+        # Strict film-quality realism gates calibrated directly to the real CC0 photo floor
+        # (real CC0 photos measure: dino_patch +0.094..+0.365, p10 +0.012..+0.209,
+        #  dino_cls -0.021..+0.445, siglip +0.019..+0.142).
         faults = []
-        if mean_patch_margin < -0.005:
-            faults.append(f"dino_patch_toy_margin: {mean_patch_margin:+.4f} (< -0.005)")
-        if siglip_realism < 0.002:
-            faults.append(f"siglip_realism_low: {siglip_realism:+.4f} (< +0.002)")
+        if mean_patch_margin < 0.085:
+            faults.append(f"dino_patch_toy_margin: {mean_patch_margin:+.4f} (< +0.085)")
+        if p10_patch_margin < 0.005:
+            faults.append(f"dino_patch_worst_decile: {p10_patch_margin:+.4f} (< +0.005)")
+        if cls_margin < -0.025:
+            faults.append(f"dino_cls_toy_margin: {cls_margin:+.4f} (< -0.025)")
+        if siglip_realism < 0.016:
+            faults.append(f"siglip_realism_low: {siglip_realism:+.4f} (< +0.016)")
         if brief and brief_sim is not None and brief_sim < 0.08:
             faults.append(f"siglip_brief_mismatch: {brief_sim:.4f} (< 0.08)")
 
@@ -541,6 +569,7 @@ class Tier2Models:
             "faults": faults,
             "metrics": {
                 "dino_patch_margin": round(mean_patch_margin, 4),
+                "dino_patch_p10": round(p10_patch_margin, 4),
                 "dino_cls_margin": round(cls_margin, 4),
                 "siglip_realism": round(siglip_realism, 4),
                 "siglip_brief": round(brief_sim, 4) if brief_sim is not None else None,
@@ -662,17 +691,25 @@ def main():
     t1 = run_tier1(args.image, aov_dir=args.aov_dir, is_night=args.night)
     t2 = models.evaluate(args.image, brief=args.brief, heatmap_out=args.heatmap, exclude_toy_id=args.exclude_toy)
     stress = {}
+    stress_faults = []
     if args.stress_dir:
         cu_p, sil_p = build_stress_views(args.image, args.aov_dir, args.stress_dir)
         t2_cu = models.evaluate(cu_p, brief=args.brief, exclude_toy_id=args.exclude_toy)
+        cu_dp = t2_cu["metrics"]["dino_patch_margin"]
+        cu_sig = t2_cu["metrics"]["siglip_realism"]
+        if cu_dp < 0.04:
+            stress_faults.append(f"closeup_05m_toy_margin: {cu_dp:+.4f} (< +0.040)")
+        if cu_sig < 0.008:
+            stress_faults.append(f"closeup_05m_siglip_low: {cu_sig:+.4f} (< +0.008)")
         stress = {
             "closeup_path": cu_p,
             "silhouette_path": sil_p,
-            "closeup_dino_patch_margin": t2_cu["metrics"]["dino_patch_margin"],
-            "closeup_siglip_realism": t2_cu["metrics"]["siglip_realism"],
+            "closeup_dino_patch_margin": cu_dp,
+            "closeup_siglip_realism": cu_sig,
+            "faults": stress_faults,
         }
     dt = (time.monotonic() - t0) * 1000.0
-    passed = t1["pass"] and t2["pass"]
+    passed = t1["pass"] and t2["pass"] and len(stress_faults) == 0
     out = {
         "ok": passed,
         "ms": round(dt, 1),
@@ -688,13 +725,15 @@ def main():
     print(
         f"{tag} film-judge ({os.path.basename(args.image)}, {dt:.0f} ms) | "
         f"T1[{'ok' if t1['pass'] else 'FAIL'}] T2[{'ok' if t2['pass'] else 'FAIL'}] "
-        f"dino_patch={m2['dino_patch_margin']:+.3f} dino_cls={m2['dino_cls_margin']:+.3f} "
-        f"siglip={m2['siglip_realism']:+.3f}"
+        f"dino_patch={m2['dino_patch_margin']:+.3f} (p10={m2['dino_patch_p10']:+.3f}) "
+        f"dino_cls={m2['dino_cls_margin']:+.3f} siglip={m2['siglip_realism']:+.3f}"
     )
     for f in t1["faults"]:
         print(f"  T1 FAULT: {f}")
     for f in t2["faults"]:
         print(f"  T2 FAULT: {f}")
+    for f in stress_faults:
+        print(f"  STRESS FAULT: {f}")
     if not passed and t2["worst_boxes"]:
         print("  WORST TOY REGIONS:")
         for i, b in enumerate(t2["worst_boxes"]):
