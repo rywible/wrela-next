@@ -1,0 +1,1644 @@
+// GPU textures, texture views, samplers, copies, and readbacks (`std::gpu::textures`).
+
+use std::abi::{
+    COMPARE_ALWAYS, COMPARE_EQUAL, COMPARE_GREATER, COMPARE_GREATER_EQUAL, COMPARE_LESS,
+    COMPARE_LESS_EQUAL, COMPARE_NEVER, COMPARE_NOT_EQUAL, FORMAT_DEPTH32FLOAT, FORMAT_R16FLOAT,
+    FORMAT_R16FLOAT_BYTES, FORMAT_R32FLOAT, FORMAT_R32FLOAT_BYTES, FORMAT_R32UINT,
+    FORMAT_R32UINT_BYTES, FORMAT_RG16FLOAT, FORMAT_RG16FLOAT_BYTES, FORMAT_RGBA16FLOAT,
+    FORMAT_RGBA16FLOAT_BYTES, FORMAT_RGBA8UNORM, FORMAT_RGBA8UNORM_BYTES, FORMAT_R8UNORM,
+    FORMAT_R8UNORM_BYTES, FORMAT_RG8UNORM, FORMAT_RG8UNORM_BYTES, FORMAT_RGB10A2UNORM,
+    FORMAT_RGB10A2UNORM_BYTES, FORMAT_RG32FLOAT, FORMAT_RG32FLOAT_BYTES, FORMAT_RGBA32FLOAT,
+    FORMAT_RGBA32FLOAT_BYTES, FORMAT_RG32UINT, FORMAT_RG32UINT_BYTES, FORMAT_RG11B10UFLOAT,
+    FORMAT_RG11B10UFLOAT_BYTES, FORMAT_BC1_RGBA_UNORM, FORMAT_BC1_RGBA_UNORM_BYTES,
+    FORMAT_BC4_R_UNORM, FORMAT_BC4_R_UNORM_BYTES, FORMAT_BC5_RG_UNORM, FORMAT_BC5_RG_UNORM_BYTES,
+    FORMAT_BC7_RGBA_UNORM, FORMAT_BC7_RGBA_UNORM_BYTES, FORMAT_ETC2_RGB8UNORM,
+    FORMAT_ETC2_RGB8UNORM_BYTES, FORMAT_ASTC_4X4_UNORM, FORMAT_ASTC_4X4_UNORM_BYTES, KIND_2D,
+    KIND_3D, KIND_ARRAY, KIND_CUBE, MAX_LAYERS, MAX_TEXTURE_3D, PASS_COLOR_DONT_CARE_SHIFT,
+    PASS_DEPTH_DONT_CARE, TEXTURE_TRANSIENT, TEXTURE_WRITABLE, FORMAT_DEPTH32FLOAT_BYTES,
+}
+use std::gpu::compute::MipStep
+use std::io::{IoError, Pending, next_request}
+use std::mem::{Drop, gpu_count, own_gpu_count, set_gpu_count, size_of}
+
+use std::gpu::{
+    Astc4x4, Bc1, Bc4, Bc5, Bc7, BufferHandle, ClipPosition, Cull, Depth, DepthBias, Etc2Rgb8, Features, Filtered, Flat, Format, FragCoord, FragmentShader, Gamut, GlobalId, GpuBuffer, GpuField, GpuSpan, GpuSpanMut, InstanceIndex, Kernel, LANE_WORK_LEAST, Limits, LocalId, Memory, Over, PrimitiveIndex, R16Float, R32Float, R32Uint, R8, RenderPass, Rg11b10Float, Rg16Float, Rg32Float, Rg32Uint, Rg8, Rgb10a2, Rgba16Float, Rgba32Float, Rgba8, Screen, ScreenPass, Slots, Storage, SubgroupInvocation, SubgroupSize, TEXTURES, Target, VertexIndex, VertexShader, WithDepth, WorkgroupId, begin_screen_pass, buffer, buffer_bytes, buffer_of, copy, count_memory, device_epoch, discard, dispatch, draw, draw_multi, features, headroom, kernel_work, limit, limits, memory, present, screen, screen_is, write,
+}
+
+/// A 2D colour texture on the GPU, its texels of format `F`: an owned value, like a
+/// `GpuBuffer`. CPU code makes one, writes texels into it, draws into it in a pass and passes
+/// it to shaders, which read it. Dropping it releases it. It has `levels` mip levels, each half
+/// the size of the one before (at least 1 texel): level 0 is the whole texture.
+pub struct Texture<F: Format> {
+    // The compiler binds a texture by its handle, the first field.
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+}
+
+impl<F: Format> Drop for Texture<F> {
+    fn drop(mut self) {
+        if self.handle != 0 {
+            drop_texture(self.handle, colour_bytes::<F>(self.width, self.height, 1, self.levels))
+        }
+    }
+}
+
+/// A 2D texture of depths (32-bit floats): a pass's depth target, which shaders read with a
+/// `ComparisonSampler` or `load`.
+pub struct DepthTexture {
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Drop for DepthTexture {
+    fn drop(mut self) {
+        if self.handle != 0 {
+            drop_texture(
+                self.handle,
+                texture_bytes(
+                    width: self.width,
+                    height: self.height,
+                    layers: 1,
+                    levels: 1,
+                    bytes: FORMAT_DEPTH32FLOAT_BYTES,
+                    block: 1,
+                ),
+            )
+        }
+    }
+}
+
+/// A 3D colour texture on the GPU, its texels of format `F` (a `Storage` one): an owned value,
+/// like a `Texture`. CPU code makes one and passes it to kernels, which write its texels
+/// (`Texels3d`), and to shaders, which read it. Dropping it releases it.
+pub struct Texture3d<F: Storage> {
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+impl<F: Storage> Drop for Texture3d<F> {
+    fn drop(mut self) {
+        if self.handle != 0 {
+            drop_texture(self.handle, colour_bytes::<F>(self.width, self.height, self.depth, 1))
+        }
+    }
+}
+
+/// `layers` 2D colour textures of one size and format, each with `levels` mip levels: shaders
+/// sample one by its layer (`sample(s, uv, layer)`), so one binding holds many (a forest's
+/// kinds of leaf, a light's shadow cascades). A layer is a 2D texture of its own to a pass
+/// (`begin_layer_pass`), a kernel (`layer_mut(i)` for a `Texels<F>`) or a shader
+/// (`layer(i)` for a `Texture<F>`). Dropping it releases it.
+pub struct TextureArray<F: Format> {
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub levels: u32,
+}
+
+impl<F: Format> Drop for TextureArray<F> {
+    fn drop(mut self) {
+        if self.handle != 0 {
+            drop_texture(
+                self.handle,
+                colour_bytes::<F>(self.width, self.height, self.layers, self.levels),
+            )
+        }
+    }
+}
+
+/// Six square colour textures, the faces of a cube (+x, -x, +y, -y, +z, -z, WebGPU's order),
+/// sampled by direction (`sample(s, dir)`): an environment, a reflection probe. Each face is a
+/// layer of its array: drawn into with `begin_face_pass`, written by a kernel through
+/// `face_mut(i)`. Dropping it releases it.
+pub struct Cubemap<F: Format> {
+    // The compiler binds a cube by its array's handle.
+    pub array: TextureArray<F>,
+}
+
+/// `layers` depth textures of one size: shadow cascades in one binding, each a layer a depth
+/// pass draws into (`begin_depth_layer_pass`) and a shader compares against by its layer.
+pub struct DepthTextureArray {
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+}
+
+impl Drop for DepthTextureArray {
+    fn drop(mut self) {
+        if self.handle != 0 {
+            drop_texture(
+                self.handle,
+                texture_bytes(
+                    width: self.width,
+                    height: self.height,
+                    layers: self.layers,
+                    levels: 1,
+                    bytes: FORMAT_DEPTH32FLOAT_BYTES,
+                    block: 1,
+                ),
+            )
+        }
+    }
+}
+
+/// One mip level of a texture, to read: what a shader taking a `Texture<F>` sees as a texture
+/// of one level (its level 0 is this one). It borrows its texture.
+pub borrow struct TextureLevel<F: Format> {
+    pub texture: borrow Texture<F>,
+    pub level: u32,
+}
+
+/// One mip level of a texture, to write: a kernel's `Texels<F>` (`writable_texture`'s), or a
+/// copy's destination. It borrows its texture mutably.
+pub borrow struct TextureLevelMut<F: Format> {
+    pub texture: mut Texture<F>,
+    pub level: u32,
+}
+
+/// One layer of an array (or a cube's face), to read, all its levels: what a shader taking a
+/// `Texture<F>` sees as a 2D texture.
+pub borrow struct TextureLayer<F: Format> {
+    pub array: borrow TextureArray<F>,
+    pub layer: u32,
+}
+
+/// One level of one layer of an array (or a cube's face), to write: a kernel's `Texels<F>`.
+pub borrow struct TextureLayerMut<F: Format> {
+    pub array: mut TextureArray<F>,
+    pub layer: u32,
+    pub level: u32,
+}
+
+/// Level `level` of a texture to write, and the level before it to read: a kernel's
+/// `MipStep<F>`, which makes a mip chain one level at a time (`generate_mips`, a depth
+/// pyramid, a bloom chain). Two levels of one texture bound together don't overlap (WebGPU
+/// tracks each level apart), so one dispatch reads one and writes the other.
+pub borrow struct TextureStep<F: Storage> {
+    pub texture: mut Texture<F>,
+    pub level: u32,
+}
+
+/// The most mip levels a `width` × `height` texture has: its whole chain, down to 1 × 1.
+pub fn mip_levels(width: u32, height: u32) -> u32 {
+    // The longer side's bit length: 1 for a side of 0 or 1.
+    32 - max(max(width, height), 1).leading_zeros()
+}
+
+/// How a `Sampler` filters.
+pub enum Filter: Copy {
+    /// The nearest texel.
+    Nearest,
+    /// A blend of the four nearest texels.
+    Linear,
+}
+
+/// What a `Sampler` does with coordinates outside [0, 1].
+pub enum Address: Copy {
+    /// The edge texels continue.
+    Clamp,
+    /// The texture tiles.
+    Repeat,
+}
+
+/// How two depths compare: a comparison sampler's test (a texel passes when the reference depth
+/// is less than it, and so on), and a draw's depth test (a fragment passes when its depth is
+/// less than the target's, and so on). `Always` passes every one, and `Never` none.
+pub enum Compare: Copy {
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Equal,
+    NotEqual,
+    Always,
+    Never,
+}
+
+/// How shaders read a `Texture` between its texels.
+pub struct Sampler {
+    pub handle: u32,
+}
+
+impl Sampler {
+    /// Its handle, as data a field may hold: a `SamplerHandle`, which names this sampler while it
+    /// lives.
+    pub fn to_handle(self) -> SamplerHandle {
+        SamplerHandle { handle: self.handle }
+    }
+}
+
+/// A sampler's handle as data: `Copy` and `GpuData`, so a value (such as a field holding a
+/// `Texture3dHandle`) can carry a sampler beside its textures into GPU entry points.
+pub struct SamplerHandle: Copy + GpuData {
+    pub handle: u32,
+}
+
+impl Drop for Sampler {
+    fn drop(mut self) {
+        if self.handle != 0 {
+            destroy_sampler(self.handle)
+        }
+    }
+}
+
+/// How shaders compare a reference depth with a `DepthTexture`'s texels (shadow maps).
+pub struct ComparisonSampler {
+    pub handle: u32,
+}
+
+impl Drop for ComparisonSampler {
+    fn drop(mut self) {
+        if self.handle != 0 {
+            destroy_sampler(self.handle)
+        }
+    }
+}
+
+/// A side is 1 texel to the GPU's limit (`limits().max_texture_size`, at least 8192), and a
+/// texture has 1 to its chain's levels.
+pub fn check_texture_size(width: u32, height: u32, levels: u32) {
+    let max = limit(0)
+    if width == 0 || height == 0 || width > max || height > max {
+        panic(f"texture: a side is 1 to {max} texels")
+    }
+    let most = mip_levels(width, height)
+    if levels == 0 || levels > most {
+        panic(f"texture: a {width}x{height} texture has 1 to {most} mip levels")
+    }
+}
+
+/// A new colour texture of format `F`, zeroed: `texture::<Rgba8>(width: 4, height: 4)`, or
+/// with `F` from where it goes; with `levels` mip levels (`mip_levels(w, h)` for the whole
+/// chain), which `generate_mips` fills, or a kernel or a pass each.
+pub fn texture<F: Format>(width: u32, height: u32, levels: u32 = 1) -> Texture<F> {
+    texture_of(width, height, levels, flags: 0)
+}
+
+/// A new colour texture of format `F`, zeroed, that kernels can also write (a `Texels`): a
+/// `Storage` format. Storage can cost a drawn texture its compression, so only textures kernels
+/// write are made this way.
+pub fn writable_texture<F: Storage>(width: u32, height: u32, levels: u32 = 1) -> Texture<F> {
+    texture_of(width, height, levels, flags: TEXTURE_WRITABLE)
+}
+
+/// A new 2D colour texture of format `F`, its size checked, with `flags` added to its format's
+/// code (`TEXTURE_WRITABLE`, or 0).
+pub fn texture_of<F: Format>(width: u32, height: u32, levels: u32, flags: u32) -> Texture<F> {
+    check_texture_size(width, height, levels)
+    let code = F::code() | flags
+    Texture {
+        handle: create_texture_of(width, height, code, KIND_2D, 1, levels, F::bytes(), F::block()),
+        width,
+        height,
+        levels,
+    }
+}
+
+/// A new 3D texture of format `F`, `width` × `height` × `depth` texels (each 1 to 2048),
+/// zeroed. Kernels write its texels (`Texels3d`): CPU code can't.
+pub fn texture3d<F: Storage>(width: u32, height: u32, depth: u32) -> Texture3d<F> {
+    let max = MAX_TEXTURE_3D
+    if width == 0 || height == 0 || depth == 0 || width > max || height > max || depth > max {
+        panic(f"texture3d: a side is 1 to {max} texels")
+    }
+    let code = F::code() | TEXTURE_WRITABLE
+    Texture3d {
+        handle: create_texture_of(width, height, code, KIND_3D, depth, 1, F::bytes(), F::block()),
+        width,
+        height,
+        depth,
+    }
+}
+
+/// A new sampled-only 3D texture of format `F`, `width` × `height` × `depth` texels (each 1 to
+/// 2048), zeroed. Written via `copy_buffer_to_texture3d_slice` when storage writes are not
+/// supported for `F` (e.g. `R16Float` on core WebGPU without `texture-formats-tier1`).
+pub fn texture3d_sampled<F: Storage>(width: u32, height: u32, depth: u32) -> Texture3d<F> {
+    let max = MAX_TEXTURE_3D
+    if width == 0 || height == 0 || depth == 0 || width > max || height > max || depth > max {
+        panic(f"texture3d_sampled: a side is 1 to {max} texels")
+    }
+    Texture3d {
+        handle: create_texture_of(width, height, F::code(), KIND_3D, depth, 1, F::bytes(), F::block()),
+        width,
+        height,
+        depth,
+    }
+}
+
+/// A new array of `layers` colour textures (1 to 256) of format `F`, zeroed, each with `levels`
+/// mip levels.
+pub fn texture_array<F: Format>(
+    width: u32,
+    height: u32,
+    layers: u32,
+    levels: u32 = 1,
+) -> TextureArray<F> {
+    layered_of(width, height, layers, levels, KIND_ARRAY, flags: 0)
+}
+
+/// A new array of colour textures, zeroed, whose layers kernels can also write.
+pub fn writable_texture_array<F: Storage>(
+    width: u32,
+    height: u32,
+    layers: u32,
+    levels: u32 = 1,
+) -> TextureArray<F> {
+    layered_of(width, height, layers, levels, KIND_ARRAY, flags: TEXTURE_WRITABLE)
+}
+
+pub fn check_layers(layers: u32) {
+    if layers == 0 || layers > MAX_LAYERS {
+        panic(f"texture_array: an array has 1 to {MAX_LAYERS} layers")
+    }
+}
+
+/// A new cube of six `side` × `side` faces of format `F`, zeroed, each with `levels` levels.
+pub fn cubemap<F: Format>(side: u32, levels: u32 = 1) -> Cubemap<F> {
+    Cubemap { array: layered_of(side, side, 6, levels, KIND_CUBE, flags: 0) }
+}
+
+/// A new cube whose faces kernels can also write.
+pub fn writable_cubemap<F: Storage>(side: u32, levels: u32 = 1) -> Cubemap<F> {
+    Cubemap { array: layered_of(side, side, 6, levels, KIND_CUBE, flags: TEXTURE_WRITABLE) }
+}
+
+/// A new array (`kind` `KIND_ARRAY`) or cube (`KIND_CUBE`) of colour textures of format `F`, its
+/// size and layers checked, with `flags` added to its format's code (`TEXTURE_WRITABLE`, or 0).
+pub fn layered_of<F: Format>(
+    width: u32,
+    height: u32,
+    layers: u32,
+    levels: u32,
+    kind: u32,
+    flags: u32,
+) -> TextureArray<F> {
+    check_texture_size(width, height, levels)
+    check_layers(layers)
+    let (code, bytes, block) = (F::code() | flags, F::bytes(), F::block())
+    let handle = create_texture_of(width, height, code, kind, layers, levels, bytes, block)
+    TextureArray { handle, width, height, layers, levels }
+}
+
+/// What a render pass does with an attachment when the pass ends.
+pub enum StoreOp: Copy {
+    Store,
+    DontCare,
+}
+
+/// A new transient render-pass-only colour texture: never sampled, copied, or preserved outside a
+/// render pass (`MTLStorageMode::Memoryless` on Metal, `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`
+/// with lazily-allocated fallback on Vulkan).
+pub fn transient_texture<F: Target>(width: u32, height: u32) -> Texture<F> {
+    texture_of(width, height, levels: 1, flags: TEXTURE_TRANSIENT)
+}
+
+/// A new depth texture, zeroed.
+pub fn depth_texture(width: u32, height: u32) -> DepthTexture {
+    check_texture_size(width, height, 1)
+    let handle = create_texture_of(
+        width,
+        height,
+        format: FORMAT_DEPTH32FLOAT,
+        kind: KIND_2D,
+        layers: 1,
+        levels: 1,
+        bytes: FORMAT_DEPTH32FLOAT_BYTES,
+        block: 1,
+    )
+    DepthTexture { handle, width, height }
+}
+
+/// A new transient render-pass-only depth texture: never sampled, copied, or preserved outside a
+/// render pass (`MTLStorageMode::Memoryless` on Metal, `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT`
+/// with lazily-allocated fallback on Vulkan).
+pub fn transient_depth_texture(width: u32, height: u32) -> DepthTexture {
+    check_texture_size(width, height, 1)
+    let handle = create_texture_of(
+        width,
+        height,
+        format: FORMAT_DEPTH32FLOAT | TEXTURE_TRANSIENT,
+        kind: KIND_2D,
+        layers: 1,
+        levels: 1,
+        bytes: FORMAT_DEPTH32FLOAT_BYTES,
+        block: 1,
+    )
+    DepthTexture { handle, width, height }
+}
+
+/// A new array of `layers` depth textures, zeroed.
+pub fn depth_texture_array(width: u32, height: u32, layers: u32) -> DepthTextureArray {
+    check_texture_size(width, height, 1)
+    check_layers(layers)
+    let handle = create_texture_of(
+        width,
+        height,
+        format: FORMAT_DEPTH32FLOAT,
+        kind: KIND_ARRAY,
+        layers: layers,
+        levels: 1,
+        bytes: FORMAT_DEPTH32FLOAT_BYTES,
+        block: 1,
+    )
+    DepthTextureArray { handle, width, height, layers }
+}
+
+/// A new sampler: `filter` within a level, `mip` between levels, and with `anisotropy` above 1
+/// (to 16) more texels along a surface seen at a slant, which needs both linear (WebGPU's rule).
+pub fn sampler(
+    filter: Filter = Filter::Linear,
+    address: Address = Address::Clamp,
+    mip: Filter = Filter::Linear,
+    anisotropy: u32 = 1,
+) -> Sampler {
+    let linear = u32(filter == Filter::Linear)
+    let repeat = u32(address == Address::Repeat)
+    let mip_linear = u32(mip == Filter::Linear)
+    if anisotropy == 0 || anisotropy > 16 {
+        panic("sampler: anisotropy is 1 to 16")
+    }
+    if anisotropy > 1 && (linear == 0 || mip_linear == 0) {
+        panic("sampler: an anisotropic sampler filters linearly, within and between levels")
+    }
+    Sampler {
+        handle: create_sampler(
+            linear,
+            repeat,
+            compare: 0,
+            mip_linear: mip_linear,
+            anisotropy: anisotropy,
+        ),
+    }
+}
+
+/// A new comparison sampler: linear, so each comparison blends four texels' results.
+pub fn comparison_sampler(compare: Compare = Compare::LessEqual) -> ComparisonSampler {
+    let code: u32 = match compare {
+        Compare::Less => COMPARE_LESS,
+        Compare::LessEqual => COMPARE_LESS_EQUAL,
+        Compare::Greater => COMPARE_GREATER,
+        Compare::GreaterEqual => COMPARE_GREATER_EQUAL,
+        Compare::Equal => COMPARE_EQUAL,
+        Compare::NotEqual => COMPARE_NOT_EQUAL,
+        Compare::Always => COMPARE_ALWAYS,
+        Compare::Never => COMPARE_NEVER,
+    }
+    ComparisonSampler {
+        handle: create_sampler(linear: 1, repeat: 0, compare: code, mip_linear: 0, anisotropy: 1),
+    }
+}
+
+/// The most bytes one texture write command carries: writes are split into rows that fit.
+pub const TEXTURE_WRITE_BYTES: u32 = 512 * 1024
+
+/// The side of a level: `side` halved `level` times, at least 1.
+pub fn level_side(side: u32, level: u32) -> u32 {
+    max(1, side >> level)
+}
+
+/// Writes `bytes` (rows top to bottom: a row of texels of format `F`, or of a compressed
+/// format's blocks) into the rectangle of level `level`, layer `layer` of texture `handle`,
+/// whose level 0 is `base_w` × `base_h`.
+pub fn write_rows<F: Format>(
+    handle: u32,
+    base_w: u32,
+    base_h: u32,
+    level: u32,
+    layer: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: [u8],
+) {
+    let (w, h) = (level_side(base_w, level), level_side(base_h, level))
+    if x > w || width > w - x || y > h || height > h - y {
+        panic("write: the rectangle runs past the texture's edge")
+    }
+    let (row, block) = (row_bytes::<F>(width), F::block())
+    let rows = blocks(height, block)
+    if u64(bytes.len()) != u64(row) * u64(rows) {
+        panic(
+            "write: the bytes aren't the rectangle's texels (rows of blocks, for a compressed format)",
+        )
+    }
+    if row == 0 || height == 0 {
+        return
+    }
+    let fit = max(1, TEXTURE_WRITE_BYTES / row)
+    var done = 0
+    while done < rows {
+        let n = min(fit, rows - done)
+        // In texels: a block's rows, but at the rectangle's last, which may be short.
+        let texel_rows = min(n * block, height - done * block)
+        write_texture_rows(
+            handle,
+            level,
+            layer,
+            x,
+            y + done * block,
+            width,
+            texel_rows,
+            bytes,
+            done * row,
+            n * row,
+        )
+        done += n
+    }
+}
+
+impl<F: Format> Texture<F> {
+    /// Its width in texels: in GPU code, its level 0's (a level's binding is a texture of its
+    /// own size).
+    pub fn width(self) -> u32 {
+        texture_width(self)
+    }
+
+    /// Its height in texels.
+    pub fn height(self) -> u32 {
+        texture_height(self)
+    }
+
+    /// How many mip levels it has: in GPU code too (a level's binding has 1).
+    pub fn levels(self) -> u32 {
+        texture_levels(self)
+    }
+
+    /// Copies texels into the rectangle at (`x`, `y`) of `width` by `height` texels of level
+    /// `level`: `bytes` holds its rows, top to bottom, `F::bytes()` a texel. It happens in
+    /// recorded order with dispatches and draws. A rectangle past the level's edge, or the wrong
+    /// number of bytes, panics.
+    pub fn write(mut self, x: u32, y: u32, width: u32, height: u32, bytes: [u8], level: u32 = 0) {
+        if level >= self.levels {
+            panic("write: the texture has no such level")
+        }
+        write_rows::<F>(self.handle, self.width, self.height, level, 0, x, y, width, height, bytes)
+    }
+
+    /// The texel at (`x`, `y`) of level `level`, unfiltered: any GPU code.
+    pub fn load(self, x: u32, y: u32, level: u32 = 0) -> F::Texel {
+        texture_load(self, x, y, level)
+    }
+
+    /// Level `i` alone, to read: a `Texture<F>` of one level to a shader. It borrows the texture.
+    pub fn level(self, i: u32) -> TextureLevel<F> {
+        if i >= self.levels {
+            panic("level: the texture has no such level")
+        }
+        TextureLevel { texture: self, level: i }
+    }
+
+    /// Level `i` alone, to write: a kernel's `Texels<F>`, or a copy's destination.
+    pub fn level_mut(mut self, i: u32) -> TextureLevelMut<F> {
+        if i >= self.levels {
+            panic("level_mut: the texture has no such level")
+        }
+        TextureLevelMut { texture: mut self, level: i }
+    }
+}
+
+impl<F: Storage> Texture<F> {
+    /// Level `i` to write and level `i - 1` to read, for a kernel's `MipStep<F>`: from level 1.
+    pub fn mip_step(mut self, i: u32) -> TextureStep<F> {
+        if i == 0 || i >= self.levels {
+            panic("mip_step: a step writes a level from 1 to the last")
+        }
+        TextureStep { texture: mut self, level: i }
+    }
+}
+
+impl<F: Filtered> Texture<F> {
+    /// The texel at (`u`, `v`) in [0, 1], filtered by `s` and at the level its footprint picks
+    /// (trilinear between levels with a sampler whose `mip` is linear): fragment shaders only,
+    /// since it reads the footprint from neighbouring pixels (as `dpdx` does).
+    pub fn sample(self, s: Sampler, uv: vec2) -> F::Texel {
+        texture_sample(self, s, uv)
+    }
+
+    /// The texel at (`u`, `v`) in [0, 1] of mip level `level` (between levels, by `s`'s `mip`
+    /// filter, at a fraction), filtered by `s`: any GPU code.
+    pub fn sample_level(self, s: Sampler, uv: vec2, level: f32 = 0.0) -> F::Texel {
+        texture_sample_level(self, s, uv, level)
+    }
+
+    /// The four texels a bilinear sample at `uv` reads, component `component` of each (0 to 3,
+    /// red to alpha), in WGSL's order: (min u, max v), (max u, max v), (max u, min v), (min u,
+    /// min v), at level 0. One fetch for what four loads read: any GPU code. Each component is
+    /// a fetch of its own, so a `component` that isn't a constant picks one with a branch.
+    pub fn gather(self, s: Sampler, uv: vec2, component: u32 = 0) -> vec4 {
+        if component == 0 {
+            texture_gather::<0, F>(self, s, uv)
+        } else if component == 1 {
+            texture_gather::<1, F>(self, s, uv)
+        } else if component == 2 {
+            texture_gather::<2, F>(self, s, uv)
+        } else {
+            texture_gather::<3, F>(self, s, uv)
+        }
+    }
+
+    /// The texel at (`u`, `v`), at the level the footprint `ddx` and `ddy` (how `uv` changes
+    /// from one pixel to the next, across and down) picks: any GPU code, so a kernel or a
+    /// vertex shader filters as a fragment shader does.
+    pub fn sample_grad(self, s: Sampler, uv: vec2, ddx: vec2, ddy: vec2) -> F::Texel {
+        texture_sample_grad(self, s, uv, ddx, ddy)
+    }
+
+    /// The texel at (`u`, `v`), at the level the footprint picks moved by `bias`: fragment
+    /// shaders only.
+    pub fn sample_bias(self, s: Sampler, uv: vec2, bias: f32) -> F::Texel {
+        texture_sample_bias(self, s, uv, bias)
+    }
+}
+
+impl<F: Format> TextureLevel<F> {
+    /// Its width in texels.
+    pub fn width(self) -> u32 {
+        level_side(self.texture.width, self.level)
+    }
+
+    /// Its height in texels.
+    pub fn height(self) -> u32 {
+        level_side(self.texture.height, self.level)
+    }
+}
+
+impl<F: Format> TextureLevelMut<F> {
+    /// Its width in texels.
+    pub fn width(self) -> u32 {
+        level_side(self.texture.width, self.level)
+    }
+
+    /// Its height in texels.
+    pub fn height(self) -> u32 {
+        level_side(self.texture.height, self.level)
+    }
+}
+
+impl<F: Format> TextureArray<F> {
+    /// Its width in texels. In GPU code too.
+    pub fn width(self) -> u32 {
+        texture_width(self)
+    }
+
+    /// Its height in texels. In GPU code too.
+    pub fn height(self) -> u32 {
+        texture_height(self)
+    }
+
+    /// How many layers it has. In GPU code too.
+    pub fn layers(self) -> u32 {
+        texture_layers(self)
+    }
+
+    /// How many mip levels each layer has. In GPU code too.
+    pub fn levels(self) -> u32 {
+        texture_levels(self)
+    }
+
+    /// Copies texels into a rectangle of layer `layer`'s level `level`, as `Texture::write`.
+    pub fn write(
+        mut self,
+        layer: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bytes: [u8],
+        level: u32 = 0,
+    ) {
+        if layer >= self.layers || level >= self.levels {
+            panic("write: the array has no such layer or level")
+        }
+        write_rows::<F>(
+            self.handle,
+            self.width,
+            self.height,
+            level,
+            layer,
+            x,
+            y,
+            width,
+            height,
+            bytes,
+        )
+    }
+
+    /// The texel at (`x`, `y`) of layer `layer`'s level `level`, unfiltered: any GPU code.
+    pub fn load(self, x: u32, y: u32, layer: u32, level: u32 = 0) -> F::Texel {
+        array_load(self, x, y, layer, level)
+    }
+
+    /// Layer `i`, all its levels, to read: a `Texture<F>` to a shader.
+    pub fn layer(self, i: u32) -> TextureLayer<F> {
+        if i >= self.layers {
+            panic("layer: the array has no such layer")
+        }
+        TextureLayer { array: self, layer: i }
+    }
+
+    /// Layer `i`'s level `level`, to write: a kernel's `Texels<F>`.
+    pub fn layer_mut(mut self, i: u32, level: u32 = 0) -> TextureLayerMut<F> {
+        if i >= self.layers || level >= self.levels {
+            panic("layer_mut: the array has no such layer or level")
+        }
+        TextureLayerMut { array: mut self, layer: i, level }
+    }
+}
+
+impl<F: Filtered> TextureArray<F> {
+    /// Layer `layer`'s texel at (`u`, `v`), filtered: fragment shaders only.
+    pub fn sample(self, s: Sampler, uv: vec2, layer: u32) -> F::Texel {
+        array_sample(self, s, uv, layer)
+    }
+
+    /// Layer `layer`'s texel at (`u`, `v`) of mip level `level`: any GPU code.
+    pub fn sample_level(self, s: Sampler, uv: vec2, layer: u32, level: f32 = 0.0) -> F::Texel {
+        array_sample_level(self, s, uv, layer, level)
+    }
+
+    /// As `Texture::gather`, of layer `layer`.
+    pub fn gather(self, s: Sampler, uv: vec2, layer: u32, component: u32 = 0) -> vec4 {
+        if component == 0 {
+            array_gather::<0, F>(self, s, uv, layer)
+        } else if component == 1 {
+            array_gather::<1, F>(self, s, uv, layer)
+        } else if component == 2 {
+            array_gather::<2, F>(self, s, uv, layer)
+        } else {
+            array_gather::<3, F>(self, s, uv, layer)
+        }
+    }
+
+    /// Layer `layer`'s texel at (`u`, `v`), at the level the footprint picks: any GPU code.
+    pub fn sample_grad(self, s: Sampler, uv: vec2, layer: u32, ddx: vec2, ddy: vec2) -> F::Texel {
+        array_sample_grad(self, s, uv, layer, ddx, ddy)
+    }
+}
+
+impl<F: Format> Cubemap<F> {
+    /// A face's side in texels.
+    pub fn side(self) -> u32 {
+        self.array.width
+    }
+
+    /// How many mip levels each face has.
+    pub fn levels(self) -> u32 {
+        self.array.levels
+    }
+
+    /// Face `i` (+x, -x, +y, -y, +z, -z), all its levels, to read.
+    pub fn face(self, i: u32) -> TextureLayer<F> {
+        self.array.layer(i)
+    }
+
+    /// Face `i`'s level `level`, to write: a kernel's `Texels<F>`.
+    pub fn face_mut(mut self, i: u32, level: u32 = 0) -> TextureLayerMut<F> {
+        self.array.layer_mut(i, level)
+    }
+
+    /// Copies texels into a rectangle of face `face`'s level `level`.
+    pub fn write(
+        mut self,
+        face: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        bytes: [u8],
+        level: u32 = 0,
+    ) {
+        self.array.write(face, x, y, width, height, bytes, level)
+    }
+}
+
+impl<F: Filtered> Cubemap<F> {
+    /// The texel the direction `dir` from the cube's centre meets, filtered: fragment shaders
+    /// only.
+    pub fn sample(self, s: Sampler, dir: vec3) -> F::Texel {
+        cube_sample(self, s, dir)
+    }
+
+    /// As `sample`, at mip level `level`: any GPU code (a probe's roughness picks its level).
+    pub fn sample_level(self, s: Sampler, dir: vec3, level: f32 = 0.0) -> F::Texel {
+        cube_sample_level(self, s, dir, level)
+    }
+}
+
+impl DepthTexture {
+    /// Its width in texels. In GPU code too.
+    pub fn width(self) -> u32 {
+        texture_width(self)
+    }
+
+    /// Its height in texels. In GPU code too.
+    pub fn height(self) -> u32 {
+        texture_height(self)
+    }
+
+    /// The fraction of the texels around (`u`, `v`) in [0, 1] that pass `s`'s test against
+    /// `reference`: fragment shaders only.
+    pub fn sample_compare(self, s: ComparisonSampler, uv: vec2, reference: f32) -> f32 {
+        texture_sample_compare(self, s, uv, reference)
+    }
+
+    /// As `sample_compare`, at level 0: any GPU code.
+    pub fn sample_compare_level(self, s: ComparisonSampler, uv: vec2, reference: f32) -> f32 {
+        texture_sample_compare_level(self, s, uv, reference)
+    }
+
+    /// The four depths a bilinear sample at `uv` reads, in `Texture::gather`'s order, at level
+    /// 0: any GPU code.
+    pub fn gather(self, s: Sampler, uv: vec2) -> vec4 {
+        depth_gather(self, s, uv)
+    }
+
+    /// Each of `gather`'s four depths against `reference` by `s`'s test, 1 or 0: four shadow
+    /// taps in one fetch. Any GPU code.
+    pub fn gather_compare(self, s: ComparisonSampler, uv: vec2, reference: f32) -> vec4 {
+        depth_gather_compare(self, s, uv, reference)
+    }
+
+    /// The depth at (`x`, `y`): any GPU code.
+    pub fn load(self, x: u32, y: u32) -> f32 {
+        depth_load(self, x, y, 0)
+    }
+}
+
+impl DepthTextureArray {
+    /// Its width in texels. In GPU code too.
+    pub fn width(self) -> u32 {
+        texture_width(self)
+    }
+
+    /// Its height in texels. In GPU code too.
+    pub fn height(self) -> u32 {
+        texture_height(self)
+    }
+
+    /// How many layers it has. In GPU code too.
+    pub fn layers(self) -> u32 {
+        texture_layers(self)
+    }
+
+    /// The fraction of layer `layer`'s texels around (`u`, `v`) that pass `s`'s test against
+    /// `reference`: fragment shaders only.
+    pub fn sample_compare(self, s: ComparisonSampler, uv: vec2, layer: u32, reference: f32) -> f32 {
+        depth_array_compare(self, s, uv, layer, reference)
+    }
+
+    /// As `sample_compare`, at level 0: any GPU code.
+    pub fn sample_compare_level(
+        self,
+        s: ComparisonSampler,
+        uv: vec2,
+        layer: u32,
+        reference: f32,
+    ) -> f32 {
+        depth_array_compare_level(self, s, uv, layer, reference)
+    }
+
+    /// As `DepthTexture::gather`, of layer `layer`.
+    pub fn gather(self, s: Sampler, uv: vec2, layer: u32) -> vec4 {
+        depth_array_gather(self, s, uv, layer)
+    }
+
+    /// As `DepthTexture::gather_compare`, of layer `layer`.
+    pub fn gather_compare(
+        self,
+        s: ComparisonSampler,
+        uv: vec2,
+        layer: u32,
+        reference: f32,
+    ) -> vec4 {
+        depth_array_gather_compare(self, s, uv, layer, reference)
+    }
+
+    /// Layer `layer`'s depth at (`x`, `y`): any GPU code.
+    pub fn load(self, x: u32, y: u32, layer: u32) -> f32 {
+        depth_array_load(self, x, y, layer, 0)
+    }
+}
+
+impl<F: Storage> Texture3d<F> {
+    /// Its width in texels. In GPU code too.
+    pub fn width(self) -> u32 {
+        texture_width(self)
+    }
+
+    /// Its height in texels. In GPU code too.
+    pub fn height(self) -> u32 {
+        texture_height(self)
+    }
+
+    /// Its depth in texels. In GPU code too.
+    pub fn depth(self) -> u32 {
+        texture_depth(self)
+    }
+
+    /// The texel at (`x`, `y`, `z`), unfiltered: any GPU code.
+    pub fn load(self, x: u32, y: u32, z: u32) -> F::Texel {
+        texture3d_load(self, x, y, z, 0)
+    }
+}
+
+impl<F: Storage + Filtered> Texture3d<F> {
+    /// The texel at (`u`, `v`, `w`) in [0, 1], filtered by `s`: any GPU code. 3D textures have
+    /// one mip level, 0.
+    pub fn sample_level(self, s: Sampler, uvw: vec3, level: f32 = 0.0) -> F::Texel {
+        texture3d_sample_level(self, s, uvw, level)
+    }
+}
+
+impl<F: Storage> Texture3d<F> {
+    /// Its handle, as data a field may hold: a `Texture3dHandle`, which names this texture while
+    /// it lives.
+    pub fn to_handle(self) -> Texture3dHandle<F> {
+        Texture3dHandle {
+            handle: self.handle,
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+        }
+    }
+}
+
+/// A 3D texture's handle as data (language.md §20.3): `Copy` and `GpuData`, so a value, a
+/// field's among them, can hold the texture whose texels are its data. Where a value that holds
+/// one, at any depth of its fields, is an entry point's argument, the compiler binds the texture
+/// beside it as it binds a group's (§18): its other fields are the entry point's uniforms, and
+/// GPU code reads its texels (`load`). CPU code knows its size. It names its texture while the
+/// texture lives; the texture's owner keeps it.
+pub struct Texture3dHandle<F: Storage>: Copy + GpuData {
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
+impl<F: Storage> Texture3dHandle<F> {
+    /// Its width in texels. In GPU code too.
+    pub fn width(self) -> u32 {
+        texture_width(self)
+    }
+
+    /// Its height in texels. In GPU code too.
+    pub fn height(self) -> u32 {
+        texture_height(self)
+    }
+
+    /// Its depth in texels. In GPU code too.
+    pub fn depth(self) -> u32 {
+        texture_depth(self)
+    }
+
+    /// The texel at (`x`, `y`, `z`), unfiltered: any GPU code.
+    pub fn load(self, x: u32, y: u32, z: u32) -> F::Texel {
+        texture3d_handle_load(self, x, y, z, 0)
+    }
+}
+
+impl<F: Storage + Filtered> Texture3dHandle<F> {
+    /// The texel at (`u`, `v`, `w`) in [0, 1], hardware-filtered by `s`: any GPU code.
+    pub fn sample_level(self, s: SamplerHandle, uvw: vec3, level: f32 = 0.0) -> F::Texel {
+        texture3d_handle_sample_level(self, s, uvw, level)
+    }
+}
+
+// ---- copies and readback (§18.8) ---------------------------------------------------------------
+
+/// Copies a `width` × `height` rectangle at (`x`, `y`) of `from` into `to` at (`to_x`, `to_y`),
+/// in recorded order with dispatches and draws: two textures of one format, each at the level
+/// it names (`tex.level(i)`, `other.level_mut(j)`), or whole (level 0). A `width` or `height` of
+/// 0 (the default) reaches the source's edge from `x` or `y`. A rectangle past either level's
+/// edge panics.
+pub fn copy_texture<F: Format, S: TexelSource<F>, T: TexelTarget<F>>(
+    from: S,
+    to: T,
+    x: u32 = 0,
+    y: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    to_x: u32 = 0,
+    to_y: u32 = 0,
+) {
+    let (a, b) = (from.source(), to.target())
+    if x > a.width || y > a.height {
+        panic("copy_texture: the rectangle runs past the source's edge")
+    }
+    let w = if width == 0 { a.width - x } else { width }
+    let h = if height == 0 { a.height - y } else { height }
+    if w > a.width - x || h > a.height - y {
+        panic("copy_texture: the rectangle runs past the source's edge")
+    }
+    if to_x > b.width || w > b.width - to_x || to_y > b.height || h > b.height - to_y {
+        panic("copy_texture: the rectangle runs past the destination's edge")
+    }
+    copy_texture_command(
+        from: a.handle,
+        from_level: a.level,
+        from_layer: a.layer,
+        x: x,
+        y: y,
+        to: b.handle,
+        to_level: b.level,
+        to_layer: b.layer,
+        to_x: to_x,
+        to_y: to_y,
+        width: w,
+        height: h,
+    )
+}
+
+/// Copies a level of a texture into a buffer of its texels, row by row, each row padded to 256
+/// bytes (WebGPU's rule): `to` must hold a padded row's bytes / 4 `u32`s for each row of texels
+/// (of blocks, for a compressed format). `read_texture` unpads them. In recorded order.
+pub fn copy_texture_to_buffer<F: Format, S: TexelSource<F>>(from: S, to: mut GpuBuffer<u32>) {
+    let a = from.source()
+    let (row, bh) = padded_rows::<F>(a)
+    if u64(to.len()) * 4 < u64(row) * u64(bh) {
+        panic("copy_texture_to_buffer: the buffer is smaller than the texture's padded rows")
+    }
+    record_to_buffer(a, to.handle, row)
+}
+
+/// Copies a buffer of texels into a level of a texture, row by row (rows padded to 256 bytes,
+/// as `copy_texture_to_buffer` writes them): what a kernel encoded (compressed blocks too, a
+/// row of blocks a row) becomes a texture. In recorded order.
+pub fn copy_buffer_to_texture<F: Format, T: TexelTarget<F>>(from: GpuSpan<u32>, to: T) {
+    let b = to.target()
+    let (row, bh) = padded_rows::<F>(b)
+    if u64(from.count) * 4 < u64(row) * u64(bh) {
+        panic("copy_buffer_to_texture: the span is smaller than the texture's padded rows")
+    }
+    let offset = u64(from.start) * 4
+    if offset > 4294967295 {
+        panic("copy_buffer_to_texture: the span starts 4 GiB or more into its buffer")
+    }
+    if offset % u64(F::bytes()) != 0 {
+        panic(
+            "copy_buffer_to_texture: the span starts inside a texel block (WebGPU copies whole blocks)",
+        )
+    }
+    copy_buffer_to_texture_command(
+        buffer: from.buffer.handle,
+        offset: u32(offset),
+        bytes_per_row: row,
+        texture: b.handle,
+        level: b.level,
+        layer: b.layer,
+        x: 0,
+        y: 0,
+        width: b.width,
+        height: b.height,
+    )
+}
+
+/// Copies a 2D slice (`width` × `height` texels, rows padded to 256 bytes) from `from` into
+/// `(x, y, z)` of a 3D texture `to`, in recorded order.
+pub fn copy_buffer_to_texture3d_slice<F: Storage>(
+    from: GpuSpan<u32>,
+    to: mut Texture3d<F>,
+    x: u32,
+    y: u32,
+    z: u32,
+    width: u32,
+    height: u32,
+) {
+    let row = ((width * F::bytes() + 255) / 256) * 256
+    if u64(from.count) * 4 < u64(row) * u64(height) {
+        panic("copy_buffer_to_texture3d_slice: the span is smaller than the slice's padded rows")
+    }
+    let offset = u64(from.start) * 4
+    if offset > 4294967295 {
+        panic("copy_buffer_to_texture3d_slice: the span starts 4 GiB or more into its buffer")
+    }
+    copy_buffer_to_texture_command(
+        buffer: from.buffer.handle,
+        offset: u32(offset),
+        bytes_per_row: row,
+        texture: to.handle,
+        level: 0,
+        layer: z,
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+    )
+}
+
+/// Where a copy reads texels (`copy_texture`, `copy_texture_to_buffer`, `read_texture`): a level
+/// of a texture (`tex.level(i)`), or level 0 of an array's layer or a cube's face
+/// (`arr.layer(i)`).
+pub trait TexelSource<F: Format> {
+    /// The level, the layer and their size.
+    fn source(self) -> TexelPlace
+}
+
+/// Where a copy writes texels (`copy_texture`, `copy_buffer_to_texture`): a level of a texture
+/// (`tex.level_mut(i)`), or a level of an array's layer (`arr.layer_mut(i, level)`).
+pub trait TexelTarget<F: Format> {
+    /// The level, the layer and their size.
+    fn target(self) -> TexelPlace
+}
+
+/// One level of one layer of a texture, and its size: what a copy reads or writes.
+pub struct TexelPlace: Copy {
+    pub handle: u32,
+    pub level: u32,
+    pub layer: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl<F: Format> TexelSource<F> for TextureLevel<F> {
+    fn source(self) -> TexelPlace {
+        TexelPlace {
+            handle: self.texture.handle,
+            level: self.level,
+            layer: 0,
+            width: self.width(),
+            height: self.height(),
+        }
+    }
+}
+
+impl<F: Format> TexelSource<F> for TextureLayer<F> {
+    fn source(self) -> TexelPlace {
+        TexelPlace {
+            handle: self.array.handle,
+            level: 0,
+            layer: self.layer,
+            width: self.array.width,
+            height: self.array.height,
+        }
+    }
+}
+
+impl<F: Format> TexelTarget<F> for TextureLevelMut<F> {
+    fn target(self) -> TexelPlace {
+        TexelPlace {
+            handle: self.texture.handle,
+            level: self.level,
+            layer: 0,
+            width: self.width(),
+            height: self.height(),
+        }
+    }
+}
+
+impl<F: Format> TexelTarget<F> for TextureLayerMut<F> {
+    fn target(self) -> TexelPlace {
+        TexelPlace {
+            handle: self.array.handle,
+            level: self.level,
+            layer: self.layer,
+            width: level_side(self.array.width, self.level),
+            height: level_side(self.array.height, self.level),
+        }
+    }
+}
+
+/// `n` texels in blocks of `b`.
+pub fn blocks(n: u32, b: u32) -> u32 {
+    (n + b - 1) / b
+}
+
+/// The bytes of a row `width` texels wide of format `F`: its texels, or its blocks.
+pub fn row_bytes<F: Format>(width: u32) -> u32 {
+    blocks(width, F::block()) * F::bytes()
+}
+
+/// A row of `bytes` padded to 256, as a copy between a texture and a buffer lays it out.
+pub fn padded_row(bytes: u32) -> u32 {
+    blocks(bytes, 256) * 256
+}
+
+/// How a copy between `p` and a buffer lays out its texels of format `F`: the bytes of each
+/// row, padded (`padded_row`), and the rows (of blocks, for a compressed format).
+pub fn padded_rows<F: Format>(p: TexelPlace) -> (u32, u32) {
+    (padded_row(row_bytes::<F>(p.width)), blocks(p.height, F::block()))
+}
+
+/// Records a copy of `p`'s texels into buffer `buffer` from its start, `row` bytes a row.
+pub fn record_to_buffer(p: TexelPlace, buffer: u32, row: u32) {
+    copy_texture_to_buffer_command(
+        texture: p.handle,
+        level: p.level,
+        layer: p.layer,
+        x: 0,
+        y: 0,
+        width: p.width,
+        height: p.height,
+        buffer: buffer,
+        offset: 0,
+        bytes_per_row: row,
+    )
+}
+
+/// Reads a level of a texture back to the CPU, once the GPU work recorded before is done: its
+/// texels' bytes, rows top to bottom, `F::bytes()` a texel, unpadded. A request, answered on a
+/// later call (§17.1), and `nondet` as `read` is. It records a copy into a buffer it makes,
+/// which the `TextureRead` holds until it's dropped: a program drops a read once it has its
+/// bytes. A level of 4 GiB or more of padded rows panics.
+pub fn read_texture<F: Format, S: TexelSource<F>>(from: S) -> TextureRead {
+    let a = from.source()
+    let (row, bh) = padded_rows::<F>(a)
+    let total = u64(row) * u64(bh)
+    if total > 4294967295 {
+        panic("read_texture: the level's padded rows are 4 GiB or more, more than one read carries")
+    }
+    let bytes = u32(total)
+    var staging: GpuBuffer<u32> = buffer(bytes / 4)
+    record_to_buffer(a, staging.handle, row)
+    // The staging buffer's bytes, as `read` would ask for its elements.
+    let request = next_request()
+    read_buffer_command(request, staging.handle, 0, bytes)
+    TextureRead {
+        staging,
+        pending: Pending::new(request),
+        row,
+        packed: row_bytes::<F>(a.width),
+        height: bh,
+    }
+}
+
+/// A texture's texels on their way back to the CPU (`read_texture`). It holds the buffer the
+/// texels are copied into until it's dropped, after its answer as before it.
+pub struct TextureRead {
+    pub staging: GpuBuffer<u32>,
+    pub pending: Pending<u8>,
+    pub row: u32,
+    pub packed: u32,
+    pub height: u32,
+}
+
+impl TextureRead {
+    /// Its texels' bytes, once they've come back: `None` until then, and `Some(Err)` if the read
+    /// failed. Its buffer stays until the read is dropped.
+    pub fn poll(mut self) -> Option<Result<Vec<u8>, IoError>> {
+        match self.pending.poll() {
+            None => None,
+            Some(Err(e)) => Some(Err(e)),
+            Some(Ok(bytes)) => {
+                var out = take bytes
+                if self.row != self.packed {
+                    // Each row moves down over the padding of the rows above it.
+                    for y in 1..self.height {
+                        for b in 0..self.packed {
+                            out[y * self.packed + b] = out[y * self.row + b]
+                        }
+                    }
+                    out.truncate(self.packed * self.height)
+                }
+                Some(Ok(out))
+            },
+        }
+    }
+}
+
+
+@intrinsic
+pub fn new_texture(width: u32, height: u32, format: u32, kind: u32, layers: u32, levels: u32) -> u32 {}
+
+/// A texture of `format` (whose blocks are `block` texels square, `bytes` each), counted in
+/// `memory()`.
+pub fn create_texture_of(
+    width: u32,
+    height: u32,
+    format: u32,
+    kind: u32,
+    layers: u32,
+    levels: u32,
+    bytes: u32,
+    block: u32,
+) -> u32 {
+    let handle = new_texture(width, height, format, kind, layers, levels)
+    count_memory(TEXTURES, texture_bytes(width, height, layers, levels, bytes, block), add: true)
+    handle
+}
+
+/// A texture's bytes as the hosts count them: each level's blocks, for each layer (a 3D
+/// texture's depth counts as its layers).
+pub fn texture_bytes(width: u32, height: u32, layers: u32, levels: u32, bytes: u32, block: u32) -> u64 {
+    var total: u64 = 0
+    for l in 0..levels {
+        let w = blocks(level_side(width, l), block)
+        let h = blocks(level_side(height, l), block)
+        total += u64(w) * u64(h) * u64(bytes)
+    }
+    total * u64(layers)
+}
+
+/// A colour texture's bytes, its texels of format `F`, as `texture_bytes` counts them.
+pub fn colour_bytes<F: Format>(width: u32, height: u32, layers: u32, levels: u32) -> u64 {
+    texture_bytes(width, height, layers, levels, F::bytes(), F::block())
+}
+
+/// Destroys texture `handle`, its bytes uncounted from `memory()`.
+pub fn drop_texture(handle: u32, bytes: u64) {
+    destroy_texture(handle)
+    count_memory(TEXTURES, bytes, add: false)
+}
+
+@intrinsic
+pub fn write_texture_rows(
+    handle: u32,
+    level: u32,
+    layer: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    bytes: [u8],
+    from: u32,
+    count: u32,
+) {}
+
+@intrinsic
+pub fn destroy_texture(handle: u32) {}
+
+@intrinsic
+pub fn create_sampler(
+    linear: u32,
+    repeat: u32,
+    compare: u32,
+    mip_linear: u32,
+    anisotropy: u32,
+) -> u32 {}
+
+@intrinsic
+pub fn destroy_sampler(handle: u32) {}
+
+@intrinsic
+pub fn copy_texture_command(
+    from: u32,
+    from_level: u32,
+    from_layer: u32,
+    x: u32,
+    y: u32,
+    to: u32,
+    to_level: u32,
+    to_layer: u32,
+    to_x: u32,
+    to_y: u32,
+    width: u32,
+    height: u32,
+) {}
+
+@intrinsic
+pub fn copy_texture_to_buffer_command(
+    texture: u32,
+    level: u32,
+    layer: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    buffer: u32,
+    offset: u32,
+    bytes_per_row: u32,
+) {}
+
+@intrinsic
+pub fn copy_buffer_to_texture_command(
+    buffer: u32,
+    offset: u32,
+    bytes_per_row: u32,
+    texture: u32,
+    level: u32,
+    layer: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) {}
+
+
+@intrinsic
+pub fn texture_sample<F: Filtered>(t: Texture<F>, s: Sampler, uv: vec2) -> F::Texel {}
+
+@intrinsic
+pub fn texture_sample_level<F: Filtered>(t: Texture<F>, s: Sampler, uv: vec2, level: f32) -> F::Texel {}
+
+@intrinsic
+pub fn texture_gather<const C: u32, F: Filtered>(t: Texture<F>, s: Sampler, uv: vec2) -> vec4 {}
+
+@intrinsic
+pub fn array_gather<const C: u32, F: Filtered>(
+    t: TextureArray<F>,
+    s: Sampler,
+    uv: vec2,
+    layer: u32,
+) -> vec4 {}
+
+@intrinsic
+pub fn depth_gather(t: DepthTexture, s: Sampler, uv: vec2) -> vec4 {}
+
+@intrinsic
+pub fn depth_gather_compare(t: DepthTexture, s: ComparisonSampler, uv: vec2, reference: f32) -> vec4 {}
+
+@intrinsic
+pub fn depth_array_gather(t: DepthTextureArray, s: Sampler, uv: vec2, layer: u32) -> vec4 {}
+
+@intrinsic
+pub fn depth_array_gather_compare(
+    t: DepthTextureArray,
+    s: ComparisonSampler,
+    uv: vec2,
+    layer: u32,
+    reference: f32,
+) -> vec4 {}
+
+@intrinsic
+pub fn texture_sample_grad<F: Filtered>(
+    t: Texture<F>,
+    s: Sampler,
+    uv: vec2,
+    ddx: vec2,
+    ddy: vec2,
+) -> F::Texel {}
+
+@intrinsic
+pub fn texture_sample_bias<F: Filtered>(t: Texture<F>, s: Sampler, uv: vec2, bias: f32) -> F::Texel {}
+
+@intrinsic
+pub fn texture_sample_compare(t: DepthTexture, s: ComparisonSampler, uv: vec2, reference: f32) -> f32 {}
+
+@intrinsic
+pub fn texture_sample_compare_level(
+    t: DepthTexture,
+    s: ComparisonSampler,
+    uv: vec2,
+    reference: f32,
+) -> f32 {}
+
+@intrinsic
+pub fn texture_load<F: Format>(t: Texture<F>, x: u32, y: u32, level: u32) -> F::Texel {}
+
+@intrinsic
+pub fn depth_load(t: DepthTexture, x: u32, y: u32, level: u32) -> f32 {}
+
+@intrinsic
+pub fn array_sample<F: Filtered>(t: TextureArray<F>, s: Sampler, uv: vec2, layer: u32) -> F::Texel {}
+
+@intrinsic
+pub fn array_sample_level<F: Filtered>(
+    t: TextureArray<F>,
+    s: Sampler,
+    uv: vec2,
+    layer: u32,
+    level: f32,
+) -> F::Texel {}
+
+@intrinsic
+pub fn array_sample_grad<F: Filtered>(
+    t: TextureArray<F>,
+    s: Sampler,
+    uv: vec2,
+    layer: u32,
+    ddx: vec2,
+    ddy: vec2,
+) -> F::Texel {}
+
+@intrinsic
+pub fn array_load<F: Format>(t: TextureArray<F>, x: u32, y: u32, layer: u32, level: u32) -> F::Texel {}
+
+@intrinsic
+pub fn cube_sample<F: Filtered>(t: Cubemap<F>, s: Sampler, dir: vec3) -> F::Texel {}
+
+@intrinsic
+pub fn cube_sample_level<F: Filtered>(t: Cubemap<F>, s: Sampler, dir: vec3, level: f32) -> F::Texel {}
+
+@intrinsic
+pub fn depth_array_compare(
+    t: DepthTextureArray,
+    s: ComparisonSampler,
+    uv: vec2,
+    layer: u32,
+    reference: f32,
+) -> f32 {}
+
+@intrinsic
+pub fn depth_array_compare_level(
+    t: DepthTextureArray,
+    s: ComparisonSampler,
+    uv: vec2,
+    layer: u32,
+    reference: f32,
+) -> f32 {}
+
+@intrinsic
+pub fn depth_array_load(t: DepthTextureArray, x: u32, y: u32, layer: u32, level: u32) -> f32 {}
+
+@intrinsic
+pub fn texture3d_sample_level<F: Storage + Filtered>(
+    t: Texture3d<F>,
+    s: Sampler,
+    uvw: vec3,
+    level: f32,
+) -> F::Texel {}
+
+@intrinsic
+pub fn texture3d_load<F: Storage>(t: Texture3d<F>, x: u32, y: u32, z: u32, level: u32) -> F::Texel {}
+
+@intrinsic
+pub fn texture3d_handle_load<F: Storage>(
+    t: Texture3dHandle<F>,
+    x: u32,
+    y: u32,
+    z: u32,
+    level: u32,
+) -> F::Texel {}
+
+@intrinsic
+pub fn texture3d_handle_sample_level<F: Storage + Filtered>(
+    t: Texture3dHandle<F>,
+    s: SamplerHandle,
+    uvw: vec3,
+    level: f32,
+) -> F::Texel {}
+
+@intrinsic
+pub fn mip_step_load<F: Storage>(m: MipStep<F>, x: u32, y: u32) -> F::Texel {}
+
+@intrinsic
+pub fn mip_step_sample<F: Storage + Filtered>(m: MipStep<F>, s: Sampler, uv: vec2) -> F::Texel {}
+
+@intrinsic
+pub fn mip_step_width<F: Storage>(m: MipStep<F>) -> u32 {}
+
+@intrinsic
+pub fn mip_step_height<F: Storage>(m: MipStep<F>) -> u32 {}
+
+@intrinsic
+pub fn texture_width<T>(t: T) -> u32 {}
+
+@intrinsic
+pub fn texture_height<T>(t: T) -> u32 {}
+
+@intrinsic
+pub fn texture_depth<T>(t: T) -> u32 {}
+
+@intrinsic
+pub fn texture_levels<T>(t: T) -> u32 {}
+
+@intrinsic
+pub fn texture_layers<T>(t: T) -> u32 {}
+
+// ---- readback, indirect work and limits -------------------------------------------------------
+
+/// Reads a span of a buffer back to the CPU, once the GPU work recorded before it is done: a
+/// request, answered on a later call (§17.1). It's `nondet`: when the answer arrives depends on
+/// the GPU.
+pub fn read<T: GpuData + Plain>(span: GpuSpan<T>) -> Pending<T> {
+    let n = size_of::<T>()
+    let request = next_request()
+    read_buffer_command(request, span.buffer.handle, span.start * n, span.count * n)
+    Pending::new(request)
+}
+
+@intrinsic
+pub fn read_buffer_command(request: u32, handle: u32, offset: u32, size: u32) {}
+
+/// [`read`]'s read without its wait: answered on the first call after the GPU has done the work
+/// recorded before it, which the GPU decides (as [`timed`]'s), and never by waiting for it. What
+/// a frame's own work wants to know of an earlier frame's (how much a pass made, say) reads so,
+/// a call or a few late, and costs the frame nothing; what a program must have on the next call
+/// reads with [`read`]. It's `nondet`: when the answer arrives depends on the GPU.
+pub fn read_settled<T: GpuData + Plain>(span: GpuSpan<T>) -> Pending<T> {
+    let n = size_of::<T>()
+    let request = next_request()
+    read_settled_command(request, span.buffer.handle, span.start * n, span.count * n)
+    Pending::new(request)
+}
+
+@intrinsic
+pub fn read_settled_command(request: u32, handle: u32, offset: u32, size: u32) {}
+
+/// The GPU time of the passes and dispatches labelled `name` (`label`), in microseconds: a
+/// request, answered with their time in the first frame from this one on that runs one, from the
+/// first one's start to the last one's end (passes of one submission overlap on the GPU, so
+/// their own spans don't add up to what they took), once the host has read it. It fails on a host that can't time GPU work (the CPU host, or a
+/// GPU without timestamp queries). A host times only the work of a label asked for and not yet
+/// answered, from the ask on in the order it was recorded, and none of the rest (whose passes
+/// and dispatches then cost nothing more): to time a frame's work, ask before recording it. It's
+/// `nondet`: the time is the device's. A program measures its own costs with it (a planner's,
+/// say); a test can check that a cost was measured, but no test asserts how small it is.
+pub fn timed(name: str) -> Pending<f32> {
+    let request = next_request()
+    timed_command(request, name)
+    Pending::new(request)
+}
+
+@intrinsic
+pub fn timed_command(request: u32, name: str) {}
+

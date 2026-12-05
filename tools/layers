@@ -265,6 +265,86 @@ def check_rule10_craft_vocab(root, sources, faults):
                 )
 
 
+SIZE_LIMIT = 2500
+
+
+def _count_non_test_lines(path):
+    """Counts non-test source lines in a `.rs` (excluding `#[cfg(test)]` blocks/items) or
+    `.wrela` (excluding `@test` functions) file."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    is_rs = path.endswith(".rs")
+    n = 0
+    in_test = False
+    depth = 0
+    saw_brace = False
+    for line in lines:
+        s = line.strip()
+        if not in_test:
+            if (is_rs and s.startswith("#[cfg(test)]")) or (
+                not is_rs and (s == "@test" or s.startswith("@test "))
+            ):
+                in_test = True
+                depth = 0
+                saw_brace = False
+                continue
+            n += 1
+        else:
+            code = re.sub(r"//.*", "", s)
+            code = re.sub(r'"(?:\\.|[^"\\])*"', "", code)
+            opens = code.count("{")
+            closes = code.count("}")
+            if opens > 0:
+                saw_brace = True
+            depth += opens - closes
+            if saw_brace and depth <= 0:
+                in_test = False
+            elif is_rs and not saw_brace and code.endswith(";"):
+                in_test = False
+    return n
+
+
+def check_rule11_size_ratchet(root, faults):
+    """Rule 11: binary 2,500 non-test-line file-size ratchet (`tools/size-ratchet.json`).
+    Silent for any file <= 2,500 non-test lines; fails any new file > 2,500 or any ratcheted
+    file that grows above its recorded cap."""
+    ratchet_path = os.path.join(root, "tools", "size-ratchet.json")
+    ratchet = {}
+    if os.path.isfile(ratchet_path):
+        try:
+            with open(ratchet_path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                ratchet = {k: int(v) for k, v in data.get("files", data).items() if isinstance(v, (int, float))}
+        except Exception as exc:
+            faults.append(f"tools/size-ratchet.json: invalid JSON ({exc})")
+            return
+
+    for top in ("toolchain", "lib", "game"):
+        top_dir = os.path.join(root, top)
+        if not os.path.isdir(top_dir):
+            continue
+        for dp, dns, fns in os.walk(top_dir):
+            dns[:] = [d for d in dns if d not in ("target", "build", ".git", "node_modules")]
+            for fn in sorted(fns):
+                if not (fn.endswith(".rs") or fn.endswith(".wrela")):
+                    continue
+                full = os.path.join(dp, fn)
+                rel = os.path.relpath(full, root)
+                nt = _count_non_test_lines(full)
+                if nt <= SIZE_LIMIT:
+                    continue
+                cap = ratchet.get(rel)
+                if cap is None:
+                    faults.append(
+                        f"{rel}: {nt} non-test lines exceeds limit {SIZE_LIMIT} (rule 11; split into submodules)"
+                    )
+                elif nt > cap:
+                    faults.append(
+                        f"{rel}: {nt} non-test lines grew above size-ratchet cap {cap} (rule 11)"
+                    )
+
+
 def words(name):
     """A name's words, lower case: snake_case and CamelCase both split."""
     out = []
@@ -417,6 +497,7 @@ def main():
 
     check_rule9_reachability(root, faults)
     check_rule10_craft_vocab(root, sources, faults)
+    check_rule11_size_ratchet(root, faults)
 
     for f in faults:
         print(f"layers: {f}")

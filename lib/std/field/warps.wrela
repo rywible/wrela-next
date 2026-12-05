@@ -1,0 +1,695 @@
+// Point-map warps, rigid/scale transforms, displacement, and FBM noise (`std::field::warps`).
+
+use std::collections::Vec
+use std::derive::{
+    Affine3, Box3, Interval, affine, affine_form, filtered, gradient, interval, plus_work,
+    reads_only_input, tape, value_and_gradient, work,
+}
+use std::stage::Tape
+use std::quat::Quat
+use std::hash::{Hasher, StateHash, canonical_bits, pcg, state_hash}
+use std::mem::debug_build
+use std::gpu::{R32Float, Texture3dHandle}
+
+use std::field::{
+    ALL_LIVE, ANALYTIC_CAPSULE, ANALYTIC_CREASE, ANALYTIC_NONE, ANALYTIC_SPHERE, AnalyticHint, Blend, Bound, Cat, Certified, Color, Deform, Deformed, FBM_OCTAVES, FOLD_LOWERING, Field, FieldFacts, Live, MOST_BOX_SIDE, Noise, PartName, Placement, Pruned, Surface, UNBOUNDED, UnitVec3, array_masked, array_masked_at, array_part_distance, array_part_name, array_parts, back, bottom, bound_meets, box_weight, cat, certify_apart, certify_clear, certify_positive, crease_of_pair, deformed, farthest, flush_concave_crease, fold_lowering, fold_lowerings, front, hash_u32, hit, kernel_integral, lattice, lattice_coord, leaf_bits, leaves_in_a_word, locate, meets, no_analytic, pair_masked, pair_masked_at, pair_offsets, pair_part_bound, pair_part_distance, pair_part_name, pair_parts, pair_pruned, part_families, part_family, part_image, part_named, part_share, plane_in_box, rgb, slab_inverse, smax, smin, smooth_reach, span_bits, spans, top, unit_vec3, unnamed, value_noise, value_noise_box, value_noise_box_near, wave, wave_cos, wave_sin, width,
+}
+use std::field::enclosures::{
+    MapBox, SLOPE_EPS, SLOPE_TINY, SLOPE_UNBOUNDED, Slope3, SlopeBox, apart, array_slope, both, fold_row, form_box, joined, narrowed, near_scope, negated, outward, own_near, pair_slope, seam, seam_lines, slope_abs, slope_add, slope_const, slope_empty, slope_from_g, slope_lip, slope_max, slope_min, slope_neg, slope_of_form, slope_reach, slope_scale, slope_shift, slope_smax, slope_smin, slope_span, slope_sub_half, slope_thick, slope_to_affine, smax_range, smin_range, sum_abs,
+}
+use std::field::primitives::{
+    Cuboid, Ellipsoid, HalfSpace, Oval, RoundCone, Sampled3d, Sphere, Tube, box_distance, cuboid, cylinder_distance, ellipsoid, half_space, oval, round_cone, sampled3d, sphere, tube,
+}
+use std::field::combinators::{
+    EMPTY, Intersect, Mirror, Named, SmoothIntersect, SmoothSubtract, SmoothUnion, SmoothUnionAll, ToBound, Union, UnionAll, array_analytic, bound_broken, check_bound, check_lipschitz, least_abs, mirrored,
+}
+
+/// How a warp takes a point into its surface's own space (`translate`, `rotate`, `scale`), and
+/// its distances back: what each combinator that moves the point does, while the warp passes
+/// every method of the surface on through it, once for all of them.
+pub trait PointMap: Copy + GpuData {
+
+    /// `p` in the surface's own space.
+    fn local(self, p: vec3) -> vec3
+
+    /// A distance in the surface's own space, in this one.
+    fn distance_out(self, d: f32) -> f32 {
+        d
+    }
+
+    /// A distance in this space, in the surface's own.
+    fn distance_in(self, d: f32) -> f32 {
+        d
+    }
+
+    /// A length in this space (a footprint, a bound's scope), in the surface's own.
+    fn length_in(self, x: f32) -> f32 {
+        x
+    }
+
+    /// The surface's bound (`Surface::bound`), in this space. Every map states it, as every
+    /// surface does.
+    fn bound(self, b: Bound) -> Bound
+
+    /// A box holding `local(p)` for every `p` in `b`: what a join's range is asked over in the
+    /// surface's own space (`Surface::interval_near`). Every map states it.
+    fn box_in(self, b: Box3) -> Box3
+
+    /// Where the map places its surface, if it is a turn or a move (`Surface::placement`):
+    /// `None` for any other map (a scale is the surface's own size, not where it stands).
+    fn placement(self) -> Option<Placement> {
+        None
+    }
+
+    /// The same map placing nothing (`Surface::unplaced`): a turn or a move set to none; any
+    /// other map as it is.
+    fn unplaced(self) -> Self {
+        self
+    }
+
+    /// Where the maps above take a box, to first order (`MapBox`), with this map after them:
+    /// what `Surface::slope_box` hands the surface. Every map states it.
+    fn through(self, to: MapBox) -> MapBox
+
+    /// An enclosure of the surface's distance, as one of `distance_out` of it. A map whose
+    /// `distance_out` is not the distance itself states it.
+    fn slope_out(self, sb: SlopeBox) -> SlopeBox {
+        sb
+    }
+
+    /// Maps an analytic surface hint from the inner surface's local space back to this space.
+    fn analytic_out(self, _h: AnalyticHint) -> AnalyticHint {
+        no_analytic()
+    }
+}
+
+/// A surface whose points are moved before it's asked about them: `s.translate(by)`,
+/// `s.rotate(by)` and `s.scale(by)`, each a `PointMap`.
+pub struct Warp<S, M>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub map: M,
+}
+
+impl<S: Surface, M: PointMap> Surface for Warp<S, M> {
+
+    /// Its surface's enclosure through its map too (`PointMap::through`), as a distance in
+    /// this space (`PointMap::slope_out`).
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let map = self.map
+        map.slope_out(
+            self.inner.slope_box(over, |q: vec3| map.local(at(q)), map.through(to), live, first),
+        )
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.map.bound(self.inner.part_bound(i))
+    }
+
+    /// Its surface's own over the box moved in (`PointMap::box_in`), moved out, within its own
+    /// (`own_near`).
+    fn interval_near(self, b: Box3) -> Interval {
+        let x = self.interval(b)
+        let v = self.inner.interval_near(self.map.box_in(b))
+        let (lo, hi) = (self.map.distance_out(v.lo), self.map.distance_out(v.hi))
+        both(own_near(self, b, x), Interval { lo: min(lo, hi), hi: max(lo, hi) })
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.map.distance_out(self.inner.distance(self.map.local(p)))
+    }
+
+    /// Its surface's, asked where the map takes the point within `most` in its own space.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.map.distance_out(
+            self.inner.distance_within(self.map.local(p), self.map.distance_in(most)),
+        )
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.map.distance_out(self.inner.masked(self.map.local(p), live, first))
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.map.distance_out(self.inner.masked_at(self.map.local(p), live, first, self.map.length_in(voxel_floor)))
+    }
+
+    /// The inner surface's, asked where the map takes each point; its range in this space
+    /// (`distance_out` rises with the distance, and so does its rounding).
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        let map = self.map
+        let r = self.inner.pruned(
+            over,
+            |q: vec3| map.local(at(q)),
+            map.length_in(stretch),
+            live,
+            first,
+        )
+        Pruned {
+            live: r.live,
+            range: Interval { lo: map.distance_out(r.range.lo), hi: map.distance_out(r.range.hi) },
+        }
+    }
+
+    fn bound(self) -> Bound {
+        self.map.bound(self.inner.bound())
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.map.distance_out(self.inner.filtered(self.map.local(p), self.map.length_in(footprint)))
+    }
+
+    /// `by` is in this surface's units: the inner surface's part is raised by as much in its
+    /// own.
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.map.distance_out(
+            self.inner.part_offset(self.map.local(p), i, self.map.distance_in(by)),
+        )
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        let (d, i) = self.inner.part_at(self.map.local(p))
+        (self.map.distance_out(d), i)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.map.distance_out(self.inner.part_distance(self.map.local(p), i))
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    /// Moving, turning and scaling keep a gradient's length; the scope is the inner surface's.
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(self.map.length_in(near))
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(self.map.box_in(over), self.map.length_in(near))
+    }
+
+    /// Its map's placement and its surface's under it, where its map is a turn or a move.
+    fn placement(self) -> Placement {
+        match self.map.placement() {
+            Some(outer) => outer.after(self.inner.placement()),
+            None => Placement::identity(),
+        }
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.map.distance_out(
+            self.inner.safe_distance(self.map.local(p), self.map.distance_in(most), inv_steep),
+        )
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.map.distance_out(
+            self.inner.safe_masked_at(self.map.local(p), live, first, self.map.distance_in(most), inv_steep, self.map.length_in(scope), self.map.length_in(voxel_floor)),
+        )
+    }
+
+    /// Its map and its surface placing nothing, where its map is a turn or a move.
+    fn unplaced(self) -> Warp<S, M> {
+        match self.map.placement() {
+            Some(_) => Warp { inner: self.inner.unplaced(), map: self.map.unplaced() },
+            None => self,
+        }
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        match self.inner.dirty_region() {
+            Some(bx) => {
+                let b = self.map.bound(Bound::boxed(bx.lo, bx.hi, 1.0))
+                Some(Box3 { lo: b.lo, hi: b.hi })
+            },
+            None => None,
+        }
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        match self.map.placement() {
+            Some(pl) if pl.at == vec3(0.0) && pl.turn == Quat::identity() => {
+                self.inner.edit_base_hash()
+            },
+            _ => None,
+        }
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.map.analytic_out(self.inner.analytic_in(self.map.box_in(over), self.map.length_in(tol)))
+    }
+
+}
+
+/// A surface moved by `by`: `s.translate(by)`.
+pub type Translate<S> = Warp<S, Shift>
+
+/// A surface turned about the origin: `s.rotate(by)`.
+pub type Rotate<S> = Warp<S, Turn>
+
+/// A surface scaled about the origin: `s.scale(by)`. Distances scale with it, so a distance
+/// stays a distance. The scale is nonzero; `Surface::scale` enforces that invariant.
+pub type Scale<S> = Warp<S, Size>
+
+/// Moved by `by`.
+pub struct Shift: Copy + GpuData + Eq {
+    pub by: vec3,
+}
+
+/// A move of nothing is no move: it writes nothing, so a surface under it has the state it has
+/// alone (what tells two things placed apart that they are one: `Surface::unplaced`).
+impl StateHash for Shift {
+    fn state_hash(self, h: mut Hasher) {
+        if self.by.x != 0.0 || self.by.y != 0.0 || self.by.z != 0.0 {
+            self.by.state_hash(mut h)
+        }
+    }
+}
+
+impl PointMap for Shift {
+
+    fn local(self, p: vec3) -> vec3 {
+        p - self.by
+    }
+
+    fn bound(self, b: Bound) -> Bound {
+        b.moved(self.by)
+    }
+
+    /// Moved: `local` is monotone in each axis, so the corners' images hold the rest.
+    fn box_in(self, b: Box3) -> Box3 {
+        Box3 { lo: self.local(b.lo), hi: self.local(b.hi) }
+    }
+
+    fn placement(self) -> Option<Placement> {
+        Some(Placement { turn: Quat::identity(), at: self.by })
+    }
+
+    fn unplaced(self) -> Shift {
+        Shift { by: vec3(0.0) }
+    }
+
+    fn through(self, to: MapBox) -> MapBox {
+        to.moved(self.by, self.local(to.at))
+    }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: h.a + self.by, ..h }
+        } else if h.kind == ANALYTIC_CAPSULE {
+            AnalyticHint { a: h.a + self.by, b: h.b + self.by, ..h }
+        } else if h.kind == ANALYTIC_CREASE {
+            AnalyticHint { c1: h.c1 - dot(h.a, self.by), c2: h.c2 - dot(h.b, self.by), ..h }
+        } else {
+            h
+        }
+    }
+}
+
+/// Turned about the origin: `to_local` takes a point into the surface's own space.
+pub struct Turn: Copy + GpuData + Eq {
+    pub to_local: mat3,
+}
+
+/// A turn of nothing is no turn: it writes nothing (as `Shift`'s).
+impl StateHash for Turn {
+    fn state_hash(self, h: mut Hasher) {
+        let m = self.to_local
+        let none = m[0].x == 1.0 && m[0].y == 0.0 && m[0].z == 0.0 && m[1].x == 0.0 && m[1].y == 1.0 && m[1].z == 0.0 && m[2].x == 0.0 && m[2].y == 0.0 && m[2].z == 1.0
+        if !none {
+            m.state_hash(mut h)
+        }
+    }
+}
+
+impl PointMap for Turn {
+
+    /// Column by column, as a derived interval needs (it has no matrix arithmetic).
+    fn local(self, p: vec3) -> vec3 {
+        let m = self.to_local
+        m[0] * p.x + m[1] * p.y + m[2] * p.z
+    }
+
+    /// Its centre turned back: `to_local` is a rotation, so its inverse is its transpose, and
+    /// the radius and slope stay.
+    fn bound(self, b: Bound) -> Bound {
+        // (The inverse of `to_local` is its transpose: its rows are the turn's columns.)
+        let m = self.to_local
+        b.through(vec3(m[0].x, m[1].x, m[2].x), vec3(m[0].y, m[1].y, m[2].y), vec3(m[0].z, m[1].z, m[2].z), vec3(0.0))
+    }
+
+    /// Its centre turned, its half-widths by the turn's entries' sizes, widened by the rounding
+    /// of `local`'s sums and of this one's (each a few ulps of the sizes it sums: 2e-6 of them).
+    fn box_in(self, b: Box3) -> Box3 {
+        let m = self.to_local
+        let h = 0.5 * (b.hi - b.lo)
+        let o = 0.5 * (b.lo + b.hi)
+        let c = self.local(o)
+        let w = abs(m[0]) * h.x + abs(m[1]) * h.y + abs(m[2]) * h.z
+        let size = abs(m[0]) * (abs(o.x) + h.x) +
+            abs(m[1]) * (abs(o.y) + h.y) +
+            abs(m[2]) * (abs(o.z) + h.z)
+        let e = size * 2.0e-6 + vec3(1.0e-30)
+        Box3 { lo: c - w - e, hi: c + w + e }
+    }
+
+    /// (`to_local` is the turn's inverse.)
+    fn placement(self) -> Option<Placement> {
+        Some(Placement { turn: Quat::from_mat3(self.to_local).inverse(), at: vec3(0.0) })
+    }
+
+    fn unplaced(self) -> Turn {
+        Turn { to_local: mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)) }
+    }
+
+    /// `local`'s rows: its columns' components.
+    fn through(self, to: MapBox) -> MapBox {
+        let m = self.to_local
+        to.turned(
+            vec3(m[0].x, m[1].x, m[2].x),
+            vec3(m[0].y, m[1].y, m[2].y),
+            vec3(m[0].z, m[1].z, m[2].z),
+            self.local(to.at),
+        )
+    }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        let m = self.to_local
+        let fwd = |v: vec3| vec3(dot(m[0], v), dot(m[1], v), dot(m[2], v))
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: fwd(h.a), ..h }
+        } else if h.kind == ANALYTIC_CAPSULE || h.kind == ANALYTIC_CREASE {
+            AnalyticHint { a: fwd(h.a), b: fwd(h.b), ..h }
+        } else {
+            h
+        }
+    }
+}
+
+/// Scaled by `by` about the origin.
+pub struct Size: Copy + GpuData + Eq + StateHash {
+    pub by: f32,
+}
+
+impl PointMap for Size {
+
+    fn local(self, p: vec3) -> vec3 {
+        p / self.by
+    }
+
+    fn distance_out(self, d: f32) -> f32 {
+        d * abs(self.by)
+    }
+
+    fn distance_in(self, d: f32) -> f32 {
+        d / abs(self.by)
+    }
+
+    fn length_in(self, x: f32) -> f32 {
+        x / abs(self.by)
+    }
+
+    /// Scaled with it; an unbounded surface stays unbounded (its radius isn't a size).
+    fn bound(self, b: Bound) -> Bound {
+        if b.radius >= 1.0e30 {
+            return UNBOUNDED
+        }
+        b.sized(self.by)
+    }
+
+    /// Divided by the factor: its corners' images, ordered (a negative factor swaps them).
+    fn box_in(self, b: Box3) -> Box3 {
+        let (u, v) = (self.local(b.lo), self.local(b.hi))
+        Box3 { lo: min(u, v), hi: max(u, v) }
+    }
+
+    fn through(self, to: MapBox) -> MapBox {
+        to.scaled(self.by, self.local(to.at))
+    }
+
+    fn slope_out(self, sb: SlopeBox) -> SlopeBox {
+        slope_scale(sb, abs(self.by))
+    }
+
+    fn analytic_out(self, h: AnalyticHint) -> AnalyticHint {
+        let s = abs(self.by)
+        if h.kind == ANALYTIC_SPHERE {
+            AnalyticHint { a: h.a * self.by, r: h.r * s, ..h }
+        } else if h.kind == ANALYTIC_CAPSULE {
+            AnalyticHint { a: h.a * self.by, b: h.b * self.by, r: h.r * s, ..h }
+        } else if h.kind == ANALYTIC_CREASE {
+            let sg = if self.by >= 0.0 { 1.0 } else { -1.0 }
+            AnalyticHint { a: h.a * sg, b: h.b * sg, c1: h.c1 * s, c2: h.c2 * s, ..h }
+        } else {
+            h
+        }
+    }
+}
+
+/// A surface with noise added to its distance: `s.displace(noise, amp)`.
+pub struct Displace<S, N>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub noise: N,
+    pub amp: f32,
+}
+
+impl<S, N: Noise> Displace<S, N> {
+    /// The most the displacement moves the distance, either way.
+    fn reach(self) -> f32 {
+        let r = self.noise.range()
+        abs(self.amp) * max(abs(r.lo), abs(r.hi))
+    }
+}
+
+impl<S: Surface, N: Noise> Surface for Displace<S, N> {
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i).lowered(self.reach())
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p) + self.amp * self.noise.value(p)
+    }
+
+    /// Its surface within `most` and its reach: where that is past it, the displacement can
+    /// bring it no nearer than `most`.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let reach = self.reach()
+        let d = self.inner.distance_within(p, most + reach)
+        if d >= most + reach {
+            return d - reach
+        }
+        d + self.amp * self.noise.value(p)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first) + self.amp * self.noise.value(p)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor) + self.amp * self.noise.value_at_scale(p, voxel_floor)
+    }
+
+    /// Its surface's enclosure plus its displacement's: the compiler's form of `amp` times the
+    /// noise over the box (`slope_of_form`), which keeps the noise's slopes where its range and
+    /// its steepness alone would be a ball about its value (no tighter than its interval, which
+    /// the form's range is held within).
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        let s = self.inner.slope_box(over, at, to, live, first)
+        let (noise, amp) = (self.noise, self.amp)
+        let n = slope_of_form(
+            affine_form(|q: vec3| amp * noise.value(at(q)), over),
+            interval(|q: vec3| amp * noise.value(at(q)), over),
+        )
+        slope_add(s, n)
+    }
+
+    /// The inner surface's (a displacement moves every operand of a union inside it alike),
+    /// and its range plus the displacement's.
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        let r = self.inner.pruned(over, at, stretch, live, first)
+        let (noise, amp) = (self.noise, self.amp)
+        let n = interval(|q: vec3| amp * noise.value(at(q)), over)
+        Pruned {
+            live: r.live,
+            range: outward(Interval { lo: r.range.lo + n.lo, hi: r.range.hi + n.hi }),
+        }
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound().lowered(self.reach())
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint) + self.amp * self.noise.filtered(p, vec3(footprint))
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by) + self.amp * self.noise.value(p)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        let (d, i) = self.inner.part_at(p)
+        (d + self.amp * self.noise.value(p), i)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i) + self.amp * self.noise.value(p)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    /// The inner surface's bound, where it's within `near` plus the displacement's reach, and
+    /// the noise's, scaled by the amplitude.
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near + self.reach()) + abs(self.amp) * self.noise.lipschitz()
+    }
+
+    /// The inner surface's, plus the noise's range scaled by the amplitude: no noise evaluated,
+    /// and narrower than the noise's steepness allows. Widened by the rounding of the noise's
+    /// sum and of this one.
+    fn interval_near(self, b: Box3) -> Interval {
+        let x = self.inner.interval_near(b)
+        let r = self.noise.range()
+        let e = 1.0e-5 * max(abs(r.lo), abs(r.hi))
+        let (a, c) = (self.amp * (r.lo - e), self.amp * (r.hi + e))
+        let lo = x.lo + min(a, c)
+        let hi = x.hi + max(a, c)
+        Interval { lo: lo - 1.0e-6 * abs(lo), hi: hi + 1.0e-6 * abs(hi) }
+    }
+}
+
+
+/// Fractal noise: `octaves` layers of value noise (at most `FBM_OCTAVES`), each at twice the
+/// frequency and half the amplitude of the last, sampled at `p + offset`.
+pub struct Fbm: Copy + GpuData + Eq + StateHash {
+    pub freq: f32,
+    pub octaves: u32,
+    pub offset: vec3,
+}
+
+/// Fractal noise at base frequency `freq`, with `octaves` layers, sampled at `p + offset`.
+pub fn fbm(freq: f32, octaves: u32, offset: vec3 = vec3()) -> Fbm {
+    Fbm { freq, octaves, offset }
+}
+
+impl Noise for Fbm {
+    fn noise_state(self, h: mut Hasher) -> bool {
+        self.state_hash(mut h)
+        true
+    }
+
+    fn value(self, p: vec3) -> f32 {
+        let q = p + self.offset
+        var s = 0.0
+        var a = 1.0
+        var fr = self.freq
+        for o in 0..min(self.octaves, FBM_OCTAVES) {
+            s += a * value_noise(q * fr + f32(o) * 17.0)
+            a *= 0.5
+            fr *= 2.0
+        }
+        s
+    }
+
+    fn value_at_scale(self, p: vec3, voxel_floor: f32) -> f32 {
+        let q = p + self.offset
+        var s = 0.0
+        var a = 1.0
+        var fr = self.freq
+        for o in 0..min(self.octaves, FBM_OCTAVES) {
+            if voxel_floor <= 0.0 || 0.5 >= abs(fr) * voxel_floor {
+                s += a * value_noise(q * fr + f32(o) * 17.0)
+            }
+            a *= 0.5
+            fr *= 2.0
+        }
+        s
+    }
+
+    /// The sum of the octaves' amplitudes, each way: 2 − 2^(1 − octaves).
+    /// Closed form, rather than a loop over the octaves: every invocation that bounds a
+    /// displaced surface computes it, alike (§18.13), and a loop's passes have no bound here.
+    fn range(self) -> Interval {
+        let r = 2.0 - exp2(1.0 - f32(self.octaves))
+        Interval { lo: -r, hi: r }
+    }
+
+    /// Each octave's gradient is at most its amplitude times its frequency (which is `freq`
+    /// for every octave) times value noise's bound.
+    fn lipschitz(self) -> f32 {
+        f32(self.octaves) * abs(self.freq) * VALUE_NOISE_LIPSCHITZ
+    }
+
+    /// The finest octave's lattice frequency.
+    fn bandlimit(self) -> f32 {
+        if self.octaves == 0 { 0.0 } else { abs(self.freq) * exp2(f32(self.octaves - 1)) }
+    }
+
+    /// Each octave by its size against the footprint: sampled where its cells are 16 or more
+    /// footprints across, averaged over the footprint exactly (`value_noise_box`) where they're
+    /// down to a quarter of one, and its mean, 0, where they're finer still.
+    fn filtered(self, p: vec3, footprint: vec3) -> f32 {
+        let q = p + self.offset
+        var s = 0.0
+        var a = 1.0
+        var fr = self.freq
+        for o in 0..min(self.octaves, FBM_OCTAVES) {
+            let half = abs(footprint) * (0.5 * abs(fr))
+            let r = 2.0 * max(half.x, max(half.y, half.z))
+            let at = q * fr + f32(o) * 17.0
+            if r < 0.0625 {
+                s += a * value_noise(at)
+            } else if r <= 4.0 {
+                s += a * value_noise_box(at, half)
+            }
+            a *= 0.5
+            fr *= 2.0
+        }
+        s
+    }
+}
+
+/// A bound on value noise's gradient: the quintic fade's slope is at most 30/16, the lattice
+/// values differ by at most 2, so each component is at most 3.75, and the length at most
+/// 3.75 √3 (with room for rounding).
+pub const VALUE_NOISE_LIPSCHITZ: f32 = 6.5
+

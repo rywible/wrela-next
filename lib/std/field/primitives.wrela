@@ -1,0 +1,541 @@
+// Primitive signed-distance surfaces (`std::field::primitives`).
+
+use std::collections::Vec
+use std::derive::{
+    Affine3, Box3, Interval, affine, affine_form, filtered, gradient, interval, plus_work,
+    reads_only_input, tape, value_and_gradient, work,
+}
+use std::stage::Tape
+use std::quat::Quat
+use std::hash::{Hasher, StateHash, canonical_bits, pcg, state_hash}
+use std::mem::debug_build
+use std::gpu::{R32Float, Texture3dHandle}
+
+use std::field::{
+    ALL_LIVE, ANALYTIC_CAPSULE, ANALYTIC_CREASE, ANALYTIC_NONE, ANALYTIC_SPHERE, AnalyticHint, Blend, Bound, Cat, Certified, Color, Deform, Deformed, FBM_OCTAVES, FOLD_LOWERING, Field, FieldFacts, Live, MOST_BOX_SIDE, Noise, PartName, Placement, Pruned, Surface, UNBOUNDED, UnitVec3, array_masked, array_masked_at, array_part_distance, array_part_name, array_parts, back, bottom, bound_meets, box_weight, cat, certify_apart, certify_clear, certify_positive, crease_of_pair, deformed, farthest, flush_concave_crease, fold_lowering, fold_lowerings, front, hash_u32, hit, kernel_integral, lattice, lattice_coord, leaf_bits, leaves_in_a_word, locate, meets, no_analytic, pair_masked, pair_masked_at, pair_offsets, pair_part_bound, pair_part_distance, pair_part_name, pair_parts, pair_pruned, part_families, part_family, part_image, part_named, part_share, plane_in_box, rgb, slab_inverse, smax, smin, smooth_reach, span_bits, spans, top, unit_vec3, unnamed, value_noise, value_noise_box, value_noise_box_near, wave, wave_cos, wave_sin, width,
+}
+use std::field::enclosures::{
+    MapBox, SLOPE_EPS, SLOPE_TINY, SLOPE_UNBOUNDED, Slope3, SlopeBox, apart, array_slope, both, fold_row, form_box, joined, narrowed, near_scope, negated, outward, own_near, pair_slope, seam, seam_lines, slope_abs, slope_add, slope_const, slope_empty, slope_from_g, slope_lip, slope_max, slope_min, slope_neg, slope_of_form, slope_reach, slope_scale, slope_shift, slope_smax, slope_smin, slope_span, slope_sub_half, slope_thick, slope_to_affine, smax_range, smin_range, sum_abs,
+}
+
+
+/// A sphere centred at the origin. Exact.
+pub struct Sphere: Copy + GpuData + Eq + StateHash {
+    pub radius: f32,
+}
+
+/// A sphere of radius `radius`, centred at the origin.
+pub fn sphere(radius: f32) -> Sphere {
+    Sphere { radius }
+}
+
+impl Surface for Sphere {
+
+    fn distance(self, p: vec3) -> f32 {
+        length(p) - self.radius
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        Bound::round(vec3(), self.radius, 1.0)
+    }
+
+    /// Exact: its gradient is a unit vector.
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+
+    fn is_convex(self) -> bool {
+        true
+    }
+
+    fn analytic_in(self, _over: Box3, _tol: f32) -> AnalyticHint {
+        AnalyticHint { kind: ANALYTIC_SPHERE, a: vec3(0.0), b: vec3(0.0), r: self.radius, c1: 0.0, c2: 0.0 }
+    }
+
+}
+
+/// A surface whose distance is a texture's data (language.md §20.3): a 3D texture of distances,
+/// texel (`i`, `j`, `k`) the distance at `origin + (vec3(i, j, k) + 0.5) × voxel`, read between
+/// the eight texels round a point (trilinear). GPU code reads it; the texture is bound beside the
+/// value wherever an entry point takes one (a `Texture3dHandle`), so a march generic over
+/// `Surface` takes it as it takes an analytic field. Past the grid, its distance is the
+/// distance to the grid's box added to the distance where the point meets it, which a sphere
+/// tracer may step by.
+pub struct Sampled3d: Copy + GpuData {
+    /// The distances.
+    pub texels: Texture3dHandle<R32Float>,
+    /// The grid's corner, the first texel's outer corner.
+    pub origin: vec3,
+    /// A texel's side.
+    pub voxel: f32,
+}
+
+/// A surface of the distances `texels` holds, the grid's corner at `origin` and each texel
+/// `voxel` on a side.
+pub fn sampled3d(texels: Texture3dHandle<R32Float>, origin: vec3, voxel: f32) -> Sampled3d {
+    Sampled3d { texels, origin, voxel }
+}
+
+impl Sampled3d {
+    /// The grid's size in texels.
+    fn dims(self) -> vec3u {
+        vec3u(self.texels.width(), self.texels.height(), self.texels.depth())
+    }
+
+    /// The distance between the texels round grid point `q` (in texels, centres at `i + 0.5`),
+    /// clamped to the texel centres, and its gradient in texels: zero along an axis the clamp
+    /// holds, where the distance doesn't change with `q`.
+    fn trilinear(self, q: vec3) -> (f32, vec3) {
+        let hi = vec3(self.dims()) - vec3(1.0)
+        let u = q - vec3(0.5)
+        let c = clamp(u, vec3(0.0), hi)
+        let free = vec3(f32(u.x == c.x), f32(u.y == c.y), f32(u.z == c.z))
+        let lo = min(floor(c), max(hi - vec3(1.0), vec3(0.0)))
+        let f = c - lo
+        let i = vec3u(lo)
+        let n = min(i + vec3u(1), vec3u(hi))
+        let t = self.texels
+        let d000 = t.load(x: i.x, y: i.y, z: i.z)
+        let d100 = t.load(x: n.x, y: i.y, z: i.z)
+        let d010 = t.load(x: i.x, y: n.y, z: i.z)
+        let d110 = t.load(x: n.x, y: n.y, z: i.z)
+        let d001 = t.load(x: i.x, y: i.y, z: n.z)
+        let d101 = t.load(x: n.x, y: i.y, z: n.z)
+        let d011 = t.load(x: i.x, y: n.y, z: n.z)
+        let d111 = t.load(x: n.x, y: n.y, z: n.z)
+        let x00 = mix(d000, d100, f.x)
+        let x10 = mix(d010, d110, f.x)
+        let x01 = mix(d001, d101, f.x)
+        let x11 = mix(d011, d111, f.x)
+        let y0 = mix(x00, x10, f.y)
+        let y1 = mix(x01, x11, f.y)
+        let d = mix(y0, y1, f.z)
+        // The trilinear's derivative along each axis, from the same eight.
+        let dx = mix(mix(d100 - d000, d110 - d010, f.y), mix(d101 - d001, d111 - d011, f.y), f.z)
+        let dy = mix(x10 - x00, x11 - x01, f.z)
+        let dz = y1 - y0
+        (d, vec3(dx, dy, dz) * free)
+    }
+
+    /// `p`'s distance from the grid's box (0 inside), and the point of the box nearest it.
+    fn outside(self, p: vec3) -> (f32, vec3) {
+        let top = self.origin + vec3(self.dims()) * self.voxel
+        let near = clamp(p, self.origin, top)
+        (length(p - near), near)
+    }
+}
+
+impl Surface for Sampled3d {
+    fn distance(self, p: vec3) -> f32 {
+        let (out, near) = self.outside(p)
+        let (d, _) = self.trilinear((near - self.origin) / self.voxel)
+        d + out
+    }
+
+    /// The trilinear's own gradient (inside the grid), from the eight texels it reads.
+    fn gradient(self, p: vec3) -> vec3 {
+        let (_, g) = self.sample(p)
+        g
+    }
+
+    /// Past the grid: the box's distance's gradient, and the trilinear's along each axis that
+    /// `p` is within the box on (the point where `p` meets the box moves with `p` there).
+    fn sample(self, p: vec3) -> (f32, vec3) {
+        let (out, near) = self.outside(p)
+        let (d, g) = self.trilinear((near - self.origin) / self.voxel)
+        if out > 0.0 {
+            let along = vec3(f32(near.x == p.x), f32(near.y == p.y), f32(near.z == p.z))
+            return (d + out, g / self.voxel * along + (p - near) / out)
+        }
+        (d, g / self.voxel)
+    }
+    /// Unbounded: the texels may hold distances below zero at the grid's edge, which reach
+    /// past it, so the sphere round the grid holds nothing out.
+    fn bound(self) -> Bound {
+        UNBOUNDED
+    }
+}
+
+/// An ellipsoid centred at the origin. No exact distance exists; this is the usual bound.
+pub struct Ellipsoid: Copy + GpuData + Eq + StateHash {
+    pub radii: vec3,
+}
+
+/// An ellipsoid with half-axes `radii`, centred at the origin.
+pub fn ellipsoid(radii: vec3) -> Ellipsoid {
+    Ellipsoid { radii }
+}
+
+impl Surface for Ellipsoid {
+
+    fn distance(self, p: vec3) -> f32 {
+        let k0 = length(p / self.radii)
+        let k1 = length(p / (self.radii * self.radii))
+        // The usual bound, k0 (k0 - 1) / k1, written as (k0 - 1) times k0 / k1, which always
+        // lies between the smallest and the largest radius. Held there, it's the same value
+        // everywhere but the centre, where it's 0 / 0 and the distance is minus the smallest
+        // radius; and its interval never reaches 0 inside the body. (Spike 13's certificate
+        // found the zero that k0 (k0 - 1) / k1's interval had at the centre.)
+        let shortest = min(self.radii.x, min(self.radii.y, self.radii.z))
+        let longest = max(self.radii.x, max(self.radii.y, self.radii.z))
+        (k0 - 1.0) * clamp(k0 / max(k1, 0.000000001), shortest, longest)
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        // The usual bound's distance, assumed to fall off at least half as fast as the true
+        // distance does.
+        Bound { lo: -self.radii, hi: self.radii, ..Bound::round(vec3(), max(self.radii.x, max(self.radii.y, self.radii.z)), 0.5) }
+    }
+
+    /// The bound k0 (k0 − 1) / k1, with k0 = |p / r| and k1 = |p / r²|, has a gradient that
+    /// grows without bound at the centre. Where |distance| < near, |k0 − 1| < e = near /
+    /// min(r), and its gradient is at most max(2 − 1 / (1 + e), 1 / (1 − e) − 2) +
+    /// e (max(r) / min(r))² / (1 − e). Infinite from e = 1 on, where the centre is in scope.
+    fn lipschitz(self, near: f32) -> f32 {
+        let lo = min(self.radii.x, min(self.radii.y, self.radii.z))
+        let hi = max(self.radii.x, max(self.radii.y, self.radii.z))
+        let e = max(near, 0.0) / lo
+        if e >= 1.0 {
+            return 1.0 / 0.0
+        }
+        let first = max(2.0 - 1.0 / (1.0 + e), 1.0 / (1.0 - e) - 2.0)
+        let r = hi / lo
+        (first + e * r * r / (1.0 - e)) * 1.001
+    }
+
+}
+
+/// An ellipsoid whose distance stays well behaved: outside it's `Ellipsoid`'s, which is near
+/// the true distance; inside it's (k0 − 1) times the smallest radius, whose gradient is never
+/// more than 1, where `Ellipsoid`'s grows without bound towards the centre (3 to 25 in thin or
+/// blended ellipsoids). The surface is the same. Prefer it for parts that blend.
+pub struct Oval: Copy + GpuData + Eq + StateHash {
+    pub radii: vec3,
+}
+
+/// An oval with half-axes `radii`, centred at the origin (`Oval`).
+pub fn oval(radii: vec3) -> Oval {
+    Oval { radii }
+}
+
+impl Surface for Oval {
+
+    fn distance(self, p: vec3) -> f32 {
+        let k0 = length(p / self.radii)
+        if k0 < 1.0 {
+            return (k0 - 1.0) * min(self.radii.x, min(self.radii.y, self.radii.z))
+        }
+        let k1 = length(p / (self.radii * self.radii))
+        k0 * (k0 - 1.0) / max(k1, 0.000000001)
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        ellipsoid(self.radii).bound()
+    }
+
+    /// Inside, 1. Outside, within `near` (e = near / min(r)): the first term of `Ellipsoid`'s
+    /// gradient is at most 2 − 1 / (1 + e), and the second, from k1's change, e (max(r) /
+    /// min(r))² / (1 + e).
+    fn lipschitz(self, near: f32) -> f32 {
+        let lo = min(self.radii.x, min(self.radii.y, self.radii.z))
+        let hi = max(self.radii.x, max(self.radii.y, self.radii.z))
+        let e = max(near, 0.0) / lo
+        let r = hi / lo
+        max(1.0, 2.0 - 1.0 / (1.0 + e) + e * r * r / (1.0 + e)) * 1.001
+    }
+
+}
+
+/// Round cones through `points`, each `radii` thick there, joined end to end: a limb, a neck
+/// or a tail that bends at its points. Consecutive cones share the sphere at their joint, so
+/// their union is smooth there and swells nothing (a smooth seam between segments bulges by a
+/// quarter of its width). Exact.
+pub struct Tube<const N: u32>: Copy + GpuData + Eq + StateHash {
+    pub points: [vec3; N],
+    pub radii: [f32; N],
+}
+
+/// A tube through `points`, `radii` thick at each (`Tube`).
+pub fn tube<const N: u32>(points: [vec3; N], radii: [f32; N]) -> Tube<N> {
+    Tube { points, radii }
+}
+
+impl<const N: u32> Surface for Tube<N> {
+
+    fn distance(self, p: vec3) -> f32 {
+        var d = length(p - self.points[0]) - self.radii[0]
+        for i in 1..N {
+            let c = round_cone(
+                self.points[i - 1],
+                self.points[i],
+                r_top: self.radii[i - 1],
+                r_bottom: self.radii[i],
+            )
+            d = min(d, c.distance(p))
+        }
+        d
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    /// Its cones' bounds, joined.
+    fn bound(self) -> Bound {
+        var b = Bound::round(self.points[0], self.radii[0], 1.0)
+        for i in 1..N {
+            let c = round_cone(
+                self.points[i - 1],
+                self.points[i],
+                r_top: self.radii[i - 1],
+                r_bottom: self.radii[i],
+            )
+            b = b.and(c.bound())
+        }
+        b
+    }
+
+    /// A union of exact distances: 1.
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+
+}
+
+/// The hull of two spheres, centred at `a` with radius `r1` and at `b` with radius `r2`.
+/// Exact, also where one sphere holds the other (the hull is then the larger sphere).
+pub struct RoundCone: Copy + GpuData + Eq + StateHash {
+    pub a: vec3,
+    pub r1: f32,
+    pub b: vec3,
+    pub r2: f32,
+    /// What `round_cone` works out once from those, where the cone is made, not at each point it
+    /// is asked at (a GPU invocation would compute them again, the same for all): the axis's
+    /// direction `u` and length `l`, the radii's difference per unit of it `q`, and `√(1 - q²)`;
+    /// `u` and `q` 0 where one sphere holds the other.
+    pub u: vec3,
+    pub l: f32,
+    pub q: f32,
+    pub side: f32,
+}
+
+/// The hull of a sphere of radius `r_top` at `a` and one of radius `r_bottom` at `b`.
+pub fn round_cone(a: vec3, b: vec3, r_top: f32, r_bottom: f32) -> RoundCone {
+    let ba = b - a
+    let l = length(ba)
+    let rr = r_top - r_bottom
+    let holds = l <= abs(rr)
+    let u = if holds { vec3(0.0) } else { ba / l }
+    let q = if holds { 0.0 } else { rr / l }
+    RoundCone { a, b, r1: r_top, r2: r_bottom, u, l, q, side: sqrt(1.0 - q * q) }
+}
+
+impl Surface for RoundCone {
+
+    fn distance(self, p: vec3) -> f32 {
+        let l = self.l
+        let rr = self.r1 - self.r2
+        // Where |r1 - r2| >= |b - a| (a == b too), one sphere holds the other, and the hull is
+        // the larger one.
+        if l <= abs(rr) {
+            length(p - select(if_false: self.b, if_true: self.a, cond: rr >= 0.0)) -
+                max(self.r1, self.r2)
+        } else {
+            // Inigo Quilez's round cone, written with the axis's direction u and q, the radii's
+            // difference per unit of length: each term is about |p - a|². (The usual form's
+            // terms grow as |b - a|⁶, and leave f32's range for ends closer than about 10⁻⁷.)
+            let u = self.u
+            let q = self.q
+            let a2 = 1.0 - q * q
+            let pa = p - self.a
+            let y = dot(pa, u)
+            let z = y - l
+            let xv = pa - u * y
+            let x2 = dot(xv, xv)
+            let k = abs(q) * q * x2
+            // Past `b`'s end its sphere, past `a`'s end its sphere, else the cone's side: the
+            // exact distance in each region, so they meet where a region ends.
+            if meets(a2 * (abs(z) * z) - k) {
+                length(p - self.b) - self.r2
+            } else if meets(k - a2 * (abs(y) * y)) {
+                length(p - self.a) - self.r1
+            } else {
+                length(xv) * self.side + y * q - self.r1
+            }
+        }
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        let half = 0.5 * length(self.b - self.a)
+        let lo = min(self.a - vec3(self.r1), self.b - vec3(self.r2))
+        let hi = max(self.a + vec3(self.r1), self.b + vec3(self.r2))
+        Bound { lo, hi, ..Bound::round(0.5 * (self.a + self.b), half + max(self.r1, self.r2), 1.0) }
+    }
+
+    /// Exact.
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+
+    fn is_convex(self) -> bool {
+        true
+    }
+
+    fn analytic_in(self, _over: Box3, _tol: f32) -> AnalyticHint {
+        let rr = self.r1 - self.r2
+        if self.l <= abs(rr) {
+            let c = if rr >= 0.0 { self.a } else { self.b }
+            return AnalyticHint { kind: ANALYTIC_SPHERE, a: c, b: vec3(0.0), r: max(self.r1, self.r2), c1: 0.0, c2: 0.0 }
+        }
+        if abs(rr) <= 1.0e-6 {
+            return AnalyticHint { kind: ANALYTIC_CAPSULE, a: self.a, b: self.b, r: 0.5 * (self.r1 + self.r2), c1: 0.0, c2: 0.0 }
+        }
+        no_analytic()
+    }
+
+}
+
+/// A box centred at the origin, with half-extents `half`. Exact.
+pub struct Cuboid: Copy + GpuData + Eq + StateHash {
+    pub half: vec3,
+}
+
+/// A box with half-extents `half`, centred at the origin.
+pub fn cuboid(half: vec3) -> Cuboid {
+    Cuboid { half }
+}
+
+impl Surface for Cuboid {
+
+    /// Outside an edge or corner (at least two components of `q` positive), the Euclidean distance
+    /// to it; on every face and throughout the interior (at most one component positive), simply the
+    /// largest component `m`. Branching on the median (`second > 0.0`) avoids `sqrt(0)` and sign
+    /// straddling on faces, keeping affine bounds and gradients exact there.
+    fn distance(self, p: vec3) -> f32 {
+        box_distance(p, vec3(0.0), self.half)
+    }
+
+    /// Its distance: a primitive's is cheaper than its bound, so it is asked whole.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.distance(p)
+    }
+
+    fn bound(self) -> Bound {
+        Bound { lo: -self.half, hi: self.half, ..Bound::round(vec3(), length(self.half), 1.0) }
+    }
+
+    /// Exact.
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+
+    fn is_convex(self) -> bool {
+        true
+    }
+
+    /// Any edge box where one axis is strictly inactive (`q_hi < 0` and strictly below the other
+    /// two axes' minimum) and the other two axes have definite sign is an exact orthogonal convex
+    /// two-plane crease.
+    fn analytic_in(self, over: Box3, _tol: f32) -> AnalyticHint {
+        let qlo = vec3(
+            (if over.lo.x <= 0.0 && over.hi.x >= 0.0 { 0.0 } else { min(abs(over.lo.x), abs(over.hi.x)) }) - self.half.x,
+            (if over.lo.y <= 0.0 && over.hi.y >= 0.0 { 0.0 } else { min(abs(over.lo.y), abs(over.hi.y)) }) - self.half.y,
+            (if over.lo.z <= 0.0 && over.hi.z >= 0.0 { 0.0 } else { min(abs(over.lo.z), abs(over.hi.z)) }) - self.half.z,
+        )
+        let qhi = max(abs(over.lo), abs(over.hi)) - self.half
+        let sx = if over.lo.x >= 0.0 { 1.0 } else if over.hi.x <= 0.0 { -1.0 } else { 0.0 }
+        let sy = if over.lo.y >= 0.0 { 1.0 } else if over.hi.y <= 0.0 { -1.0 } else { 0.0 }
+        let sz = if over.lo.z >= 0.0 { 1.0 } else if over.hi.z <= 0.0 { -1.0 } else { 0.0 }
+        if qhi.z < 0.0 && qhi.z < max(qlo.x, qlo.y) && sx != 0.0 && sy != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(sx, 0.0, 0.0), b: vec3(0.0, sy, 0.0), r: 1.0, c1: -self.half.x, c2: -self.half.y }
+        }
+        if qhi.y < 0.0 && qhi.y < max(qlo.x, qlo.z) && sx != 0.0 && sz != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(sx, 0.0, 0.0), b: vec3(0.0, 0.0, sz), r: 1.0, c1: -self.half.x, c2: -self.half.z }
+        }
+        if qhi.x < 0.0 && qhi.x < max(qlo.y, qlo.z) && sy != 0.0 && sz != 0.0 {
+            return AnalyticHint { kind: ANALYTIC_CREASE, a: vec3(0.0, sy, 0.0), b: vec3(0.0, 0.0, sz), r: 1.0, c1: -self.half.y, c2: -self.half.z }
+        }
+        no_analytic()
+    }
+
+}
+
+/// Everything on the negative side of a plane: `dot(p, normal) < offset`. The distance is
+/// exact when `normal` is a unit vector, as `half_space` makes it.
+pub struct HalfSpace: Copy + GpuData + Eq + StateHash {
+    pub normal: vec3,
+    pub offset: f32,
+}
+
+/// The half-space `dot(p, normal) < offset`, for a nonzero `normal` of any length: both are
+/// divided by its length, which leaves the same half-space.
+pub fn half_space(normal: vec3, offset: f32) -> HalfSpace {
+    // Scaled by its largest component first, so its length neither overflows nor underflows.
+    let m = max(max(abs(normal.x), abs(normal.y)), abs(normal.z))
+    let n = normal / m
+    let l = length(n)
+    HalfSpace { normal: n / l, offset: offset / m / l }
+}
+
+impl Surface for HalfSpace {
+
+    fn distance(self, p: vec3) -> f32 {
+        dot(p, self.normal) - self.offset
+    }
+
+    /// Unbounded: it reaches to infinity.
+    fn bound(self) -> Bound {
+        UNBOUNDED
+    }
+
+    /// Exact: `half_space` makes its normal a unit vector.
+    fn lipschitz(self, near: f32) -> f32 {
+        1.0
+    }
+}
+
+// ---- combinators --------------------------------------------------------------------------------
+
+/// The exact distance from `p` to the box centred at `centre` with half-widths `half`: past
+/// two faces at once (the second largest of `|p - centre| - half` above 0) to the nearest edge or
+/// corner, else to the nearest face. Its branch `meets` where that second largest is 0: there
+/// the one positive part is the largest, and both are it.
+pub fn box_distance(p: vec3, centre: vec3, half: vec3) -> f32 {
+    let q = abs(p - centre) - half
+    let xy_hi = max(q.x, q.y)
+    let xy_lo = min(q.x, q.y)
+    let second = max(xy_lo, min(xy_hi, q.z))
+    if meets(second) { length(max(q, vec3(0.0))) } else { max(xy_hi, q.z) }
+}
+
+/// The exact distance from `p` to the upright cylinder round `(centre.x, centre.y)` in x and z,
+/// from `y_lo` to `y_hi`, of radius `r`: past its side and an end at once to the rim, else to
+/// the nearer of side and end. Its branch `meets` where the lesser of the two is 0: there the
+/// other is the rim's distance, and both are it.
+pub fn cylinder_distance(p: vec3, centre: vec2, y_lo: f32, y_hi: f32, r: f32) -> f32 {
+    let dr = length(vec2(p.x - centre.x, p.z - centre.y)) - r
+    let dy = max(p.y - y_hi, y_lo - p.y)
+    if meets(min(dr, dy)) { length(vec2(dr, dy)) } else { max(dr, dy) }
+}
+

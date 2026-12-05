@@ -1,0 +1,1046 @@
+// GPU workgroup shared memory, subgroups, atomics, append buffers, indirect args, and packed formats (`std::gpu::compute`).
+
+use std::abi::{
+    COMPARE_ALWAYS, COMPARE_EQUAL, COMPARE_GREATER, COMPARE_GREATER_EQUAL, COMPARE_LESS,
+    COMPARE_LESS_EQUAL, COMPARE_NEVER, COMPARE_NOT_EQUAL, FORMAT_DEPTH32FLOAT, FORMAT_R16FLOAT,
+    FORMAT_R16FLOAT_BYTES, FORMAT_R32FLOAT, FORMAT_R32FLOAT_BYTES, FORMAT_R32UINT,
+    FORMAT_R32UINT_BYTES, FORMAT_RG16FLOAT, FORMAT_RG16FLOAT_BYTES, FORMAT_RGBA16FLOAT,
+    FORMAT_RGBA16FLOAT_BYTES, FORMAT_RGBA8UNORM, FORMAT_RGBA8UNORM_BYTES, FORMAT_R8UNORM,
+    FORMAT_R8UNORM_BYTES, FORMAT_RG8UNORM, FORMAT_RG8UNORM_BYTES, FORMAT_RGB10A2UNORM,
+    FORMAT_RGB10A2UNORM_BYTES, FORMAT_RG32FLOAT, FORMAT_RG32FLOAT_BYTES, FORMAT_RGBA32FLOAT,
+    FORMAT_RGBA32FLOAT_BYTES, FORMAT_RG32UINT, FORMAT_RG32UINT_BYTES, FORMAT_RG11B10UFLOAT,
+    FORMAT_RG11B10UFLOAT_BYTES, FORMAT_BC1_RGBA_UNORM, FORMAT_BC1_RGBA_UNORM_BYTES,
+    FORMAT_BC4_R_UNORM, FORMAT_BC4_R_UNORM_BYTES, FORMAT_BC5_RG_UNORM, FORMAT_BC5_RG_UNORM_BYTES,
+    FORMAT_BC7_RGBA_UNORM, FORMAT_BC7_RGBA_UNORM_BYTES, FORMAT_ETC2_RGB8UNORM,
+    FORMAT_ETC2_RGB8UNORM_BYTES, FORMAT_ASTC_4X4_UNORM, FORMAT_ASTC_4X4_UNORM_BYTES, KIND_2D,
+    KIND_3D, KIND_ARRAY, KIND_CUBE, MAX_LAYERS, MAX_TEXTURE_3D, PASS_COLOR_DONT_CARE_SHIFT,
+    PASS_DEPTH_DONT_CARE, TEXTURE_TRANSIENT, TEXTURE_WRITABLE, FORMAT_DEPTH32FLOAT_BYTES,
+}
+use std::io::{IoError, Pending, next_request}
+use std::mem::{Drop, gpu_count, own_gpu_count, set_gpu_count, size_of}
+
+use std::gpu::{
+    Astc4x4, Bc1, Bc4, Bc5, Bc7, BufferHandle, ClipPosition, Cull, Depth, DepthBias, Etc2Rgb8, Features, Filtered, Flat, Format, FragCoord, FragmentShader, Gamut, GlobalId, GpuBuffer, GpuField, GpuSpan, GpuSpanMut, InstanceIndex, Kernel, LANE_WORK_LEAST, Limits, LocalId, Memory, Over, PrimitiveIndex, R16Float, R32Float, R32Uint, R8, RenderPass, Rg11b10Float, Rg16Float, Rg32Float, Rg32Uint, Rg8, Rgb10a2, Rgba16Float, Rgba32Float, Rgba8, Screen, ScreenPass, Slots, Storage, SubgroupInvocation, SubgroupSize, TEXTURES, Target, VertexIndex, VertexShader, WithDepth, WorkgroupId, begin_screen_pass, buffer, buffer_bytes, buffer_of, copy, count_memory, device_epoch, discard, dispatch, draw, draw_multi, features, headroom, kernel_work, limit, limits, memory, present, screen, screen_is, write,
+}
+use std::gpu::textures::{
+    Address, Compare, ComparisonSampler, Cubemap, DepthTexture, DepthTextureArray, Filter, Sampler, SamplerHandle, StoreOp, TEXTURE_WRITE_BYTES, TexelPlace, TexelSource, TexelTarget, Texture, Texture3d, Texture3dHandle, TextureArray, TextureLayer, TextureLayerMut, TextureLevel, TextureLevelMut, TextureRead, TextureStep, array_gather, array_load, array_sample, array_sample_grad, array_sample_level, blocks, check_layers, check_texture_size, colour_bytes, comparison_sampler, copy_buffer_to_texture, copy_buffer_to_texture3d_slice, copy_buffer_to_texture_command, copy_texture, copy_texture_command, copy_texture_to_buffer, copy_texture_to_buffer_command, create_sampler, create_texture_of, cube_sample, cube_sample_level, cubemap, depth_array_compare, depth_array_compare_level, depth_array_gather, depth_array_gather_compare, depth_array_load, depth_gather, depth_gather_compare, depth_load, depth_texture, depth_texture_array, destroy_sampler, destroy_texture, drop_texture, layered_of, level_side, mip_levels, mip_step_height, mip_step_load, mip_step_sample, mip_step_width, new_texture, padded_row, padded_rows, read, read_buffer_command, read_settled, read_settled_command, read_texture, record_to_buffer, row_bytes, sampler, texture, texture3d, texture3d_handle_load, texture3d_handle_sample_level, texture3d_load, texture3d_sample_level, texture3d_sampled, texture_array, texture_bytes, texture_depth, texture_gather, texture_height, texture_layers, texture_levels, texture_load, texture_of, texture_sample, texture_sample_bias, texture_sample_compare, texture_sample_compare_level, texture_sample_grad, texture_sample_level, texture_width, timed, timed_command, transient_depth_texture, transient_texture, writable_cubemap, writable_texture, writable_texture_array, write_rows, write_texture_rows,
+}
+
+/// A texture array of format `F` that a kernel writes, each invocation only its own texel:
+/// (`id.x`, `id.y`) of layer `id.z` of its `GlobalId`. A kernel's `mut TexelsArray<F>`
+/// parameter, for which CPU code passes `mut arr` of a `TextureArray<F>` made by
+/// `writable_texture_array` (its first level of every layer).
+pub struct TexelsArray<F: Storage> {
+    unused: u32,
+}
+
+impl<F: Storage> TexelsArray<F> {
+    /// Writes `value` to the invocation's own texel, (`id.x`, `id.y`) of layer `id.z`.
+    pub fn store(mut self, id: GlobalId, value: F::Texel) {
+        texels_array_store(mut self, id.x, id.y, id.z, value)
+    }
+
+    /// Writes `value` to texel (`x`, `y`) of layer `layer`.
+    pub fn store_at(mut self, x: u32, y: u32, layer: u32, value: F::Texel) {
+        texels_array_store(mut self, x, y, layer, value)
+    }
+}
+
+/// One step of a mip chain, as a kernel sees it: the level it writes, each invocation its own
+/// texel (`id.x`, `id.y`), and the level before it, which it reads. A kernel's `mut MipStep<F>`
+/// parameter, for which CPU code passes `tex.mip_step(i)`. What it computes from the level
+/// before is the kernel's: a filtered average (`generate_mips`), the farthest of a depth
+/// pyramid's texels, a bloom's blur.
+pub struct MipStep<F: Storage> {
+    unused: u32,
+}
+
+impl<F: Storage> MipStep<F> {
+    /// The level it reads's texel at (`x`, `y`), unfiltered.
+    pub fn load(self, x: u32, y: u32) -> F::Texel {
+        mip_step_load(self, x, y)
+    }
+
+    /// The level it reads's width and height.
+    pub fn source_size(self) -> vec2u {
+        vec2u(mip_step_width(self), mip_step_height(self))
+    }
+
+    /// Writes `value` to the invocation's own texel of the level it writes.
+    pub fn store(mut self, id: GlobalId, value: F::Texel) {
+        mip_step_store(mut self, id.x, id.y, value)
+    }
+}
+
+impl<F: Storage + Filtered> MipStep<F> {
+    /// The level it reads, filtered by `s` at (`u`, `v`) in [0, 1]: any GPU code.
+    pub fn sample(self, s: Sampler, uv: vec2) -> F::Texel {
+        mip_step_sample(self, s, uv)
+    }
+}
+
+@compute(8, 8)
+pub fn downsample<F: Storage + Filtered>(step: mut MipStep<F>, s: Sampler, size: vec2u, id: GlobalId) {
+    if id.x < size.x && id.y < size.y {
+        let uv = (vec2(f32(id.x), f32(id.y)) + vec2(0.5)) / vec2(f32(size.x), f32(size.y))
+        step.store(id, step.sample(s, uv))
+    }
+}
+
+/// Fills levels 1 to the last of `tex` from level 0, each the average of the level before it
+/// (`s`, a linear sampler, filters each texel from the four under it): `levels - 1` dispatches,
+/// each binding level `i - 1` to read and level `i` to write, never the whole chain (WebGPU
+/// refuses a binding that both reads and writes a level). A `Storage` and `Filtered` format,
+/// made by `writable_texture`.
+pub fn generate_mips<F: Storage + Filtered>(tex: mut Texture<F>, s: Sampler) {
+    let levels = tex.levels
+    for i in 1..levels {
+        let size = vec2u(level_side(tex.width, i), level_side(tex.height, i))
+        let groups = (blocks(size.x, 8), blocks(size.y, 8), 1)
+        dispatch(downsample.bind(tex.mip_step(i), s, size), groups: groups)
+    }
+}
+
+
+// ---- workgroup memory, atomics, appending and maps (§18.4, §18.5) -------------------------------
+
+/// Workgroup memory: `N` `T`s that all of a workgroup's invocations share, as a kernel's
+/// `mut` parameter (CPU code doesn't pass it). Between barriers, each invocation writes only
+/// its own chunk: `shared.write(shared.chunk(lid), k, value)`. Any invocation reads any element
+/// with `shared.get(i)`. `barrier(mut shared)` separates a phase of writes from a phase of
+/// reads; the compiler rejects a read of what another invocation may still be writing, or a
+/// write of what another may still be reading, with no barrier between (E0609). Its elements
+/// start zeroed.
+pub struct Shared<T, const N: u32> {
+    unused: u32,
+}
+
+/// The elements an invocation writes: element `first + k * stride`, for `k` below `len()`. Each
+/// invocation's are its own, as its `LocalId` is.
+pub struct Chunk: Copy {
+    first: u32,
+    stride: u32,
+    count: u32,
+}
+
+impl Chunk {
+    /// How many elements it has.
+    pub fn len(self) -> u32 {
+        self.count
+    }
+
+    /// Which element its `k`th is.
+    pub fn index(self, k: u32) -> u32 {
+        self.first + k * self.stride
+    }
+}
+
+impl<T, const N: u32> Shared<T, N> {
+    /// The chunk invocation `lid` writes: every `W`th element from its index in the workgroup,
+    /// where `W` is the workgroup's size.
+    pub fn chunk(self, lid: LocalId) -> Chunk {
+        let first = local_index(lid)
+        let stride = workgroup_invocations()
+        let count = if first < N { (N - first + stride - 1) / stride } else { 0 }
+        Chunk { first, stride, count }
+    }
+
+    /// Writes `value` to the `k`th element of `chunk`, this invocation's. A `k` past the chunk's
+    /// end writes nothing.
+    pub fn write(mut self, chunk: Chunk, k: u32, value: T) {
+        if k < chunk.count {
+            shared_set(mut self, chunk.first + k * chunk.stride, value)
+        }
+    }
+
+    /// Element `i`, which any invocation may have written before the last barrier.
+    pub fn get(self, i: u32) -> T {
+        shared_get(self, i)
+    }
+
+    /// `N`.
+    pub fn len(self) -> u32 {
+        N
+    }
+}
+
+/// Waits until every invocation of the workgroup has reached it: their writes to workgroup
+/// memory before it are visible to every read after it. It must be reached by all of the
+/// workgroup's invocations together, so it's in uniform control flow (E0608).
+pub fn barrier<T, const N: u32>(shared: mut Shared<T, N>) {
+    workgroup_barrier(mut shared)
+}
+
+/// Workgroup memory of `N` `u32`s that any of a workgroup's invocations may change at once,
+/// each operation whole (a kernel's `mut SharedAtomics<N>` parameter; CPU code doesn't pass
+/// it): a histogram's bins, a compaction's counters, a scatter to any index. Its elements start
+/// zeroed. Its own operations need no barrier between them; a barrier (`atomics.barrier()`)
+/// before reading what every invocation added sees all of it.
+pub struct SharedAtomics<const N: u32> {
+    unused: u32,
+}
+
+impl<const N: u32> SharedAtomics<N> {
+    /// `N`.
+    pub fn len(self) -> u32 {
+        N
+    }
+
+    /// Element `i`.
+    pub fn load(self, i: u32) -> u32 {
+        atomic_load(self, i)
+    }
+
+    /// Sets element `i` to `value`: a scatter that can't race.
+    pub fn store(mut self, i: u32, value: u32) {
+        atomic_store(mut self, i, value)
+    }
+
+    /// Adds `value` to element `i`; the element's old value.
+    pub fn add(mut self, i: u32, value: u32) -> u32 {
+        atomic_add(mut self, i, value)
+    }
+
+    /// Sets element `i` to the smaller of it and `value`; the element's old value.
+    pub fn min(mut self, i: u32, value: u32) -> u32 {
+        atomic_min(mut self, i, value)
+    }
+
+    /// Sets element `i` to the larger of it and `value`; the element's old value.
+    pub fn max(mut self, i: u32, value: u32) -> u32 {
+        atomic_max(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise and with `value`; the element's old value.
+    pub fn and(mut self, i: u32, value: u32) -> u32 {
+        atomic_and(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise or with `value`; the element's old value.
+    pub fn or(mut self, i: u32, value: u32) -> u32 {
+        atomic_or(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise exclusive or with `value`; the element's old value.
+    pub fn xor(mut self, i: u32, value: u32) -> u32 {
+        atomic_xor(mut self, i, value)
+    }
+
+    /// Sets element `i` to `value`; the element's old value.
+    pub fn exchange(mut self, i: u32, value: u32) -> u32 {
+        atomic_exchange(mut self, i, value)
+    }
+
+    /// Stores `new` if element `i` is `expected`: the old value, which is `expected` exactly
+    /// when it stored.
+    pub fn compare_exchange(mut self, i: u32, expected: u32, new: u32) -> u32 {
+        strong_compare_exchange(mut self, i, expected, new)
+    }
+
+    /// Waits until every invocation of the workgroup has reached it: what each added before it
+    /// is in every element read after it. In uniform control flow (E0608).
+    pub fn barrier(mut self) {
+        atomics_barrier(mut self)
+    }
+}
+
+/// `SharedAtomics<N>` of `i32`s: workgroup memory any invocation changes at once, each operation
+/// whole, for signed counts and a signed minimum or maximum.
+pub struct SharedAtomicsI<const N: u32> {
+    unused: u32,
+}
+
+impl<const N: u32> SharedAtomicsI<N> {
+    /// `N`.
+    pub fn len(self) -> u32 {
+        N
+    }
+
+    /// Element `i`.
+    pub fn load(self, i: u32) -> i32 {
+        atomic_load(self, i)
+    }
+
+    /// Sets element `i` to `value`: a scatter that can't race.
+    pub fn store(mut self, i: u32, value: i32) {
+        atomic_store(mut self, i, value)
+    }
+
+    /// Adds `value` to element `i`; the element's old value.
+    pub fn add(mut self, i: u32, value: i32) -> i32 {
+        atomic_add(mut self, i, value)
+    }
+
+    /// Sets element `i` to the smaller of it and `value`; the element's old value.
+    pub fn min(mut self, i: u32, value: i32) -> i32 {
+        atomic_min(mut self, i, value)
+    }
+
+    /// Sets element `i` to the larger of it and `value`; the element's old value.
+    pub fn max(mut self, i: u32, value: i32) -> i32 {
+        atomic_max(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise and with `value`; the element's old value.
+    pub fn and(mut self, i: u32, value: i32) -> i32 {
+        atomic_and(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise or with `value`; the element's old value.
+    pub fn or(mut self, i: u32, value: i32) -> i32 {
+        atomic_or(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise exclusive or with `value`; the element's old value.
+    pub fn xor(mut self, i: u32, value: i32) -> i32 {
+        atomic_xor(mut self, i, value)
+    }
+
+    /// Sets element `i` to `value`; the element's old value.
+    pub fn exchange(mut self, i: u32, value: i32) -> i32 {
+        atomic_exchange(mut self, i, value)
+    }
+
+    /// Stores `new` if element `i` is `expected`: the old value, which is `expected` exactly
+    /// when it stored.
+    pub fn compare_exchange(mut self, i: u32, expected: i32, new: i32) -> i32 {
+        strong_compare_exchange(mut self, i, expected, new)
+    }
+
+    /// Waits until every invocation of the workgroup has reached it: what each added before it
+    /// is in every element read after it. In uniform control flow (E0608).
+    pub fn barrier(mut self) {
+        atomics_barrier(mut self)
+    }
+}
+
+/// A barrier on workgroup atomics (`SharedAtomics<N>`, `SharedAtomicsI<N>`).
+@intrinsic
+pub fn atomics_barrier<A>(shared: mut A) {}
+
+/// The sum of `value` over the invocations of the workgroup before this one (by `LocalId`'s
+/// index: an exclusive prefix sum), the building block of a compaction: each invocation's place
+/// in a list of what's kept. `shared` holds one element for each of the workgroup's
+/// invocations (`N` its size); after the call, each element holds its invocation's inclusive
+/// sum, so element `N - 1` is the workgroup's total. A Hillis–Steele scan: log2(N) steps, each a
+/// barrier apart, so every invocation reaches it (uniform control flow). `subgroup_prefix_sum`
+/// gives the same results on a device with `subgroups`.
+pub fn workgroup_prefix_sum<const N: u32>(
+    shared: mut Shared<u32, N>,
+    lid: LocalId,
+    value: u32,
+) -> u32 {
+    let c = shared.chunk(lid)
+    let i = c.index(0)
+    shared.write(c, 0, value)
+    barrier(mut shared)
+    var sum = value
+    var offset = 1
+    while offset < N {
+        let add = if i >= offset { shared.get(i - offset) } else { 0 }
+        barrier(mut shared)
+        sum += add
+        shared.write(c, 0, sum)
+        barrier(mut shared)
+        offset = offset * 2
+    }
+    sum - value
+}
+
+// ---- subgroups (§18.10) --------------------------------------------------------------------------
+//
+// A subgroup is a set of a kernel's invocations that run in lockstep (a SIMD group: 32 on
+// most GPUs, 4 to 128 on others): its operations combine their values without workgroup
+// memory or barriers. Kernels only, on a device with `features().subgroups`; a pipeline that
+// uses one needs the feature, and its program keeps a path without (`workgroup_prefix_sum`
+// for `subgroup_prefix_sum`). Each is called by all of its subgroup's invocations together
+// (E0610): in flow that's uniform, or that branched only on what's the same across the subgroup,
+// such as a reduction's result (language.md §18.11). They take an `i32`, `u32`, `f32` or `f16`,
+// or a vector of them, unless they say otherwise.
+
+/// The sum of `x` over the subgroup.
+@intrinsic
+pub fn subgroup_add<T>(x: T) -> T {}
+
+/// The sum of `x` over the invocations of the subgroup before this one (0 for the first).
+@intrinsic
+pub fn subgroup_exclusive_add<T>(x: T) -> T {}
+
+/// The sum of `x` over the invocations of the subgroup up to this one.
+@intrinsic
+pub fn subgroup_inclusive_add<T>(x: T) -> T {}
+
+/// The least `x` of the subgroup.
+@intrinsic
+pub fn subgroup_min<T>(x: T) -> T {}
+
+/// The greatest `x` of the subgroup.
+@intrinsic
+pub fn subgroup_max<T>(x: T) -> T {}
+
+/// The bitwise and of `x` (an `i32` or `u32`) over the subgroup.
+@intrinsic
+pub fn subgroup_and<T>(x: T) -> T {}
+
+/// The bitwise or of `x` (an `i32` or `u32`) over the subgroup.
+@intrinsic
+pub fn subgroup_or<T>(x: T) -> T {}
+
+/// The bitwise exclusive or of `x` (an `i32` or `u32`) over the subgroup.
+@intrinsic
+pub fn subgroup_xor<T>(x: T) -> T {}
+
+/// Whether `b` is true for any invocation of the subgroup.
+@intrinsic
+pub fn subgroup_any(b: bool) -> bool {}
+
+/// Whether `b` is true for every invocation of the subgroup.
+@intrinsic
+pub fn subgroup_all(b: bool) -> bool {}
+
+/// A bit for each invocation of the subgroup, set where `b` is true: invocation `i`'s is bit
+/// `i % 32` of component `i / 32`.
+@intrinsic
+pub fn subgroup_ballot(b: bool) -> vec4u {}
+
+/// `x` of the subgroup's first active invocation.
+@intrinsic
+pub fn subgroup_broadcast_first<T>(x: T) -> T {}
+
+/// `x` of invocation `from` of the subgroup.
+@intrinsic
+pub fn subgroup_shuffle<T>(x: T, from: u32) -> T {}
+
+/// A compaction's places with subgroup operations: each invocation gets the sum of `value` over
+/// the invocations before it in the workgroup's subgroup order, an exclusive scan, so the places
+/// are distinct and dense (0 to the workgroup's total) on any GPU. The order is the subgroups'
+/// by their first invocation's `LocalId` index, then each subgroup's own: WGSL leaves which
+/// invocations share a subgroup to the GPU, so the order may not be `LocalId`'s. Where subgroups
+/// are runs of consecutive indices (every GPU this toolchain has run on forms them so for a
+/// one-dimensional workgroup), the results are `workgroup_prefix_sum`'s exactly; a compaction
+/// that must keep `LocalId` order uses that one. One barrier, not `workgroup_prefix_sum`'s
+/// 2 log2(N) + 1.
+/// `shared` holds one element for each of the workgroup's invocations (`N` its size); after the
+/// call, each subgroup's first invocation's element holds its subgroup's total and the others
+/// 0. Uniform control flow. Its subgroups may be partial (a workgroup size that isn't a multiple
+/// of theirs): each reads `N` divided by its own invocations' count.
+pub fn subgroup_prefix_sum<const N: u32>(
+    shared: mut Shared<u32, N>,
+    lid: LocalId,
+    value: u32,
+) -> u32 {
+    let c = shared.chunk(lid)
+    let i = c.index(0)
+    let mine = subgroup_exclusive_add(value)
+    let total = subgroup_add(value)
+    // The subgroup's invocations, ranked among those it has: a subgroup may have fewer than its
+    // width (the workgroup's last), and WGSL doesn't say which lanes they are. Rank 0 is the
+    // lowest lane, whose index `subgroup_broadcast_first` gives, and it writes the total there.
+    let rank = subgroup_exclusive_add(1)
+    let count = subgroup_add(1)
+    let first = subgroup_broadcast_first(i)
+    shared.write(c, 0, if rank == 0 { total } else { 0 })
+    barrier(mut shared)
+    // The totals of the subgroups whose first invocation comes before this one's: every element
+    // below `first`, each rank taking every `count`th, then summed across the subgroup.
+    var partial = 0
+    var k = rank
+    while k < first {
+        partial += shared.get(k)
+        k += count
+    }
+    subgroup_add(partial) + mine
+}
+
+/// An indirect draw's arguments (`draw(pass, vs, fs, indirect: buf)`, of a `GpuBuffer` or span of
+/// these): its vertices and instances, its first vertex and first instance. GPU code writes
+/// them; the draw reads them.
+pub struct DrawArgs: Copy + GpuData {
+    pub vertices: u32,
+    pub instances: u32,
+    pub first_vertex: u32,
+    pub first_instance: u32,
+}
+
+/// An indexed indirect draw's arguments (`draw(pass, vs, fs, indices: idx, indirect: buf)`): its
+/// indices and instances, its first index, the vertex its indices count from, and its first
+/// instance.
+pub struct DrawIndexedArgs: Copy + GpuData {
+    pub indices: u32,
+    pub instances: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+/// An indirect dispatch's workgroup counts (`dispatch(k.bind(...), groups: buf)`).
+pub struct DispatchArgs: Copy + GpuData {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+/// One value a kernel writes, from one invocation: the dispatch's first, (0, 0, 0) of its
+/// `GlobalId`. A kernel's `mut One<T>` parameter, for which CPU code passes `mut buf` of a
+/// `GpuBuffer<T>` (its first element) or a `GpuSpanMut<T>` (its first). Any invocation may
+/// call `set` and `update`; only the first's does anything, so invocations never race for it.
+pub struct One<T> {
+    unused: u32,
+}
+
+impl<T: GpuData> One<T> {
+    /// Writes `value`, in the dispatch's first invocation.
+    pub fn set(mut self, id: GlobalId, value: T) {
+        if first(id) {
+            one_set(mut self, value)
+        }
+    }
+
+    /// Writes `f` of the value before, in the dispatch's first invocation: a value kept from
+    /// dispatch to dispatch (a running mean).
+    pub fn update(mut self, id: GlobalId, f: fn(T) -> T) {
+        if first(id) {
+            one_set(mut self, f(one_get(self)))
+        }
+    }
+}
+
+/// Whether `id` is the dispatch's first invocation's.
+pub fn first(id: GlobalId) -> bool {
+    id.x == 0 && id.y == 0 && id.z == 0
+}
+
+@intrinsic
+pub fn one_get<T>(o: One<T>) -> T {}
+
+@intrinsic
+pub fn one_set<T>(o: mut One<T>, value: T) {}
+
+/// A texture of format `F` that a kernel writes, each invocation only its own texel: (`id.x`,
+/// `id.y`) of its `GlobalId` (§18.4). A kernel's `mut Texels<F>` parameter, for which CPU code
+/// passes `mut tex` of a `Texture<F>` made by `writable_texture`. A kernel reads what it writes
+/// only through another pass's binding of the texture, never in the same dispatch.
+pub struct Texels<F: Storage> {
+    unused: u32,
+}
+
+impl<F: Storage> Texels<F> {
+    /// Writes `value` to the invocation's own texel, (`id.x`, `id.y`).
+    pub fn store(mut self, id: GlobalId, value: F::Texel) {
+        texels_store(mut self, id.x, id.y, value)
+    }
+
+    /// Writes `value` to texel (`x`, `y`), which need not be the invocation's own: for tile-based
+    /// compute kernels where each workgroup covers a listed tile (`x`, `y` disjoint across threads).
+    pub fn store_at(mut self, x: u32, y: u32, value: F::Texel) {
+        texels_store(mut self, x, y, value)
+    }
+}
+
+/// A 3D texture of format `F` that a kernel writes, each invocation only its own texel:
+/// (`id.x`, `id.y`, `id.z`) of its `GlobalId`. A kernel's `mut Texels3d<F>` parameter, for which
+/// CPU code passes `mut tex` of a `Texture3d<F>`. As with `Texels`, a kernel reads what it
+/// writes only through another pass's binding of the texture.
+pub struct Texels3d<F: Storage> {
+    unused: u32,
+}
+
+impl<F: Storage> Texels3d<F> {
+    /// Writes `value` to the invocation's own texel, (`id.x`, `id.y`, `id.z`).
+    pub fn store(mut self, id: GlobalId, value: F::Texel) {
+        texels3d_store(mut self, id.x, id.y, id.z, value)
+    }
+
+    /// Writes `value` to texel (`x`, `y`, `z`), which need not be the invocation's own: for a
+    /// kernel whose invocations each fill a texel of a place that only the dispatch's data
+    /// says (a brick's slot in an atlas, which a buffer names). No two invocations of a
+    /// dispatch may write one texel: which value would stay is the GPU's to say. The kernel
+    /// keeps them apart (each invocation a texel of its own job, each job a slot of its own).
+    pub fn store_at(mut self, x: u32, y: u32, z: u32, value: F::Texel) {
+        texels3d_store(mut self, x, y, z, value)
+    }
+}
+
+/// Integers that every invocation of a dispatch may change at once: a kernel's `mut
+/// Atomics<u32>` or `mut Atomics<i32>` parameter, for which CPU code passes `mut buf` of a
+/// `GpuBuffer<u32>` (or `<i32>`). Each operation on an element happens whole, before or after
+/// every other invocation's on it, and gives the element's old value.
+pub struct Atomics<T> {
+    unused: u32,
+}
+
+impl<T> Atomics<T> {
+    /// How many elements it holds.
+    pub fn len(self) -> u32 {
+        atomic_len(self)
+    }
+
+    /// Element `i`.
+    pub fn load(self, i: u32) -> T {
+        atomic_load(self, i)
+    }
+
+    /// Sets element `i` to `value`.
+    pub fn store(mut self, i: u32, value: T) {
+        atomic_store(mut self, i, value)
+    }
+
+    /// Adds `value` to element `i`; the element's old value.
+    pub fn add(mut self, i: u32, value: T) -> T {
+        atomic_add(mut self, i, value)
+    }
+
+    /// Subtracts `value` from element `i`; the element's old value.
+    pub fn sub(mut self, i: u32, value: T) -> T {
+        atomic_sub(mut self, i, value)
+    }
+
+    /// Sets element `i` to the smaller of it and `value`; the element's old value.
+    pub fn min(mut self, i: u32, value: T) -> T {
+        atomic_min(mut self, i, value)
+    }
+
+    /// Sets element `i` to the larger of it and `value`; the element's old value.
+    pub fn max(mut self, i: u32, value: T) -> T {
+        atomic_max(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise and with `value`; the element's old value.
+    pub fn and(mut self, i: u32, value: T) -> T {
+        atomic_and(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise or with `value`; the element's old value.
+    pub fn or(mut self, i: u32, value: T) -> T {
+        atomic_or(mut self, i, value)
+    }
+
+    /// Sets element `i` to its bitwise exclusive or with `value`; the element's old value.
+    pub fn xor(mut self, i: u32, value: T) -> T {
+        atomic_xor(mut self, i, value)
+    }
+
+    /// Sets element `i` to `value`; the element's old value.
+    pub fn exchange(mut self, i: u32, value: T) -> T {
+        atomic_exchange(mut self, i, value)
+    }
+}
+
+impl<T: Eq + Copy> Atomics<T> {
+    /// Stores `new` if element `i` is `expected`: the old value, which is `expected` exactly
+    /// when it stored.
+    pub fn compare_exchange(mut self, i: u32, expected: T, new: T) -> T {
+        strong_compare_exchange(mut self, i, expected, new)
+    }
+
+    /// Single-step compare-and-swap: stores `new` if element `i` is `expected`, returning
+    /// `(old, stored)` without an unbounded retry loop.
+    pub fn compare_exchange_weak(mut self, i: u32, expected: T, new: T) -> (T, bool) {
+        atomic_compare_exchange(mut self, i, expected, new)
+    }
+}
+
+/// A kernel's output of any number of `T`s, in no particular order: its `mut Append<T>`
+/// parameter, for which CPU code passes `mut` an `AppendBuffer<T>`. `out.push(value)` takes
+/// the next free place; a push past the buffer's capacity is counted but kept nowhere.
+pub struct Append<T> {
+    unused: u32,
+}
+
+impl<T> Append<T> {
+    /// Takes the next free place for `value`, and returns its index. An index at or past the
+    /// buffer's capacity was counted but kept nowhere.
+    pub fn push(mut self, value: T) -> u32 {
+        append_push(mut self, value)
+    }
+}
+
+/// What a kernel appends to (`Append<T>`): room for `capacity` `T`s, and how many were pushed.
+pub struct AppendBuffer<T> {
+    items: GpuBuffer<T>,
+    // The count: one `u32`, then 1 and 1, so it's an indirect dispatch's group counts too.
+    count: GpuBuffer<u32>,
+}
+
+/// An `AppendBuffer` with room for `capacity` `T`s, empty.
+pub fn append_buffer<T: GpuData>(capacity: u32) -> AppendBuffer<T> {
+    let count: GpuBuffer<u32> = buffer_of([0, 1, 1])
+    AppendBuffer { items: buffer(capacity), count }
+}
+
+impl<T: GpuData> AppendBuffer<T> {
+    /// Empties it: what's pushed after starts at the start again.
+    pub fn clear(mut self) {
+        write(mut self.count, 0, [0])
+    }
+
+    /// Room for how many.
+    pub fn capacity(self) -> u32 {
+        self.items.len()
+    }
+
+    /// The items: the first `count` of them were pushed (to read back, or pass on).
+    pub fn items(self) -> GpuSpan<T> {
+        self.items.items()
+    }
+
+    /// The items, for a kernel to change in place (where it takes `mut Slots<T>`).
+    pub fn items_mut(mut self) -> GpuSpanMut<T> {
+        self.items.items_mut()
+    }
+
+    /// Items `start` to `start + count`, for a kernel to change in place: a slice of a dispatch
+    /// too large for one (`GpuBuffer::span_mut`).
+    pub fn span_mut(mut self, start: u32, count: u32) -> GpuSpanMut<T> {
+        self.items.span_mut(start: start, count: count)
+    }
+
+    /// How many were pushed, the first of three `u32`s (then 1 and 1): to read back, or as an
+    /// indirect dispatch's group counts.
+    pub fn count(self) -> GpuSpan<u32> {
+        self.count.span(start: 0, count: 3)
+    }
+
+    /// Takes its count from the first `u32` of `from` (a count the GPU holds): the items before
+    /// it are kept, and what is pushed after follows them.
+    pub fn count_from(mut self, from: GpuSpan<u32>) {
+        copy(from: from.sub(start: 0, count: 1), to: self.count.span_mut(start: 0, count: 1))
+    }
+}
+
+/// A map from `u32` keys to `u32` values that every invocation of a dispatch may change at once:
+/// a kernel's `mut AtomicMap` parameter, for which CPU code passes `mut` an `AtomicMapBuffer`.
+/// It holds at most its capacity of keys; the key `EMPTY` can't be stored.
+pub struct AtomicMap {
+    unused: u32,
+}
+
+/// The key no entry has.
+pub const EMPTY: u32 = 4294967295
+
+impl AtomicMap {
+    /// Where key `key` is, or would go: its slot, and whether this call claimed it; `EMPTY`
+    /// if the map is full of other keys.
+    fn slot(mut self, key: u32, claim: bool) -> (u32, bool) {
+        let cap = atomic_len(self) / 2
+        var at = hash_key(key) % cap
+        for _ in 0..cap {
+            let there = atomic_load(self, 2 * at)
+            if there == key {
+                return (at, false)
+            }
+            if there == EMPTY {
+                if !claim {
+                    return (EMPTY, false)
+                }
+                let old = strong_compare_exchange(mut self, 2 * at, EMPTY, key)
+                if old == EMPTY {
+                    return (at, true)
+                }
+                if old == key {
+                    return (at, false)
+                }
+            }
+            at = (at + 1) % cap
+        }
+        (EMPTY, false)
+    }
+
+    /// Sets `key`'s value if it has none yet: whether it had none (and the map had room).
+    pub fn insert(mut self, key: u32, value: u32) -> bool {
+        if key == EMPTY {
+            return false
+        }
+        let (at, claimed) = self.slot(key, claim: true)
+        if at == EMPTY || !claimed {
+            return false
+        }
+        // A claimed slot starts at 0. Addition keeps increments from other invocations that
+        // reach the same key while its initial value is being added.
+        atomic_add(mut self, 2 * at + 1, value)
+        true
+    }
+
+    /// Adds `delta` to `key`'s value (from 0 if it had none): whether the map had room.
+    pub fn add(mut self, key: u32, delta: u32) -> bool {
+        if key == EMPTY {
+            return false
+        }
+        let (at, _) = self.slot(key, claim: true)
+        if at == EMPTY {
+            return false
+        }
+        atomic_add(mut self, 2 * at + 1, delta)
+        true
+    }
+
+    /// `key`'s value, if it has one. A new key starts at 0 while an `insert` in another
+    /// invocation adds its initial value; read in a later dispatch to see completed inserts.
+    pub fn get(mut self, key: u32) -> Option<u32> {
+        if key == EMPTY {
+            return None
+        }
+        let (at, _) = self.slot(key, claim: false)
+        if at == EMPTY {
+            return None
+        }
+        Some(atomic_load(self, 2 * at + 1))
+    }
+}
+
+/// A key's first slot: its bits mixed, so near keys spread out.
+pub fn hash_key(key: u32) -> u32 {
+    let h = key.wrapping_mul(2654435761)
+    h ^ (h >> 16)
+}
+
+/// What a kernel's `AtomicMap` lives in: room for `capacity` keys, each with its value.
+pub struct AtomicMapBuffer {
+    entries: GpuBuffer<u32>,
+}
+
+/// An empty `AtomicMapBuffer` with room for `capacity` keys.
+pub fn atomic_map_buffer(capacity: u32) -> AtomicMapBuffer {
+    let initial = Vec::from_fn(2 * capacity, |i| if i % 2 == 0 { EMPTY } else { 0 })
+    AtomicMapBuffer { entries: buffer_of(initial) }
+}
+
+impl AtomicMapBuffer {
+    /// Its entries, key then value: an unused slot's key is `EMPTY`, its value 0. To read back.
+    pub fn entries(self) -> GpuSpan<u32> {
+        self.entries.items()
+    }
+}
+
+/// The invocation's index in its workgroup: `x`, then `y` rows, then `z` layers.
+@intrinsic
+pub fn local_index(lid: LocalId) -> u32 {}
+
+/// The workgroup's size: how many invocations it has.
+@intrinsic
+pub fn workgroup_invocations() -> u32 {}
+
+@intrinsic
+pub fn shared_get<T, const N: u32>(shared: Shared<T, N>, i: u32) -> T {}
+
+@intrinsic
+pub fn shared_set<T, const N: u32>(shared: mut Shared<T, N>, i: u32, value: T) {}
+
+@intrinsic
+pub fn workgroup_barrier<T, const N: u32>(shared: mut Shared<T, N>) {}
+
+@intrinsic
+pub fn texels_store<F: Storage>(t: mut Texels<F>, x: u32, y: u32, value: F::Texel) {}
+
+@intrinsic
+pub fn texels3d_store<F: Storage>(t: mut Texels3d<F>, x: u32, y: u32, z: u32, value: F::Texel) {}
+
+@intrinsic
+pub fn texels_array_store<F: Storage>(
+    t: mut TexelsArray<F>,
+    x: u32,
+    y: u32,
+    layer: u32,
+    value: F::Texel,
+) {}
+
+@intrinsic
+pub fn mip_step_store<F: Storage>(m: mut MipStep<F>, x: u32, y: u32, value: F::Texel) {}
+
+@intrinsic
+pub fn atomic_len<A>(a: A) -> u32 {}
+
+@intrinsic
+pub fn atomic_load<A, T>(a: A, i: u32) -> T {}
+
+@intrinsic
+pub fn atomic_store<A, T>(a: mut A, i: u32, value: T) {}
+
+@intrinsic
+pub fn atomic_add<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+@intrinsic
+pub fn atomic_sub<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+@intrinsic
+pub fn atomic_min<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+@intrinsic
+pub fn atomic_max<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+@intrinsic
+pub fn atomic_and<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+@intrinsic
+pub fn atomic_or<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+@intrinsic
+pub fn atomic_xor<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+@intrinsic
+pub fn atomic_exchange<A, T>(a: mut A, i: u32, value: T) -> T {}
+
+/// Stores `new` at element `i` if it's `expected`: the old value, and whether it stored. It may
+/// not store though they're equal (WGSL's `atomicCompareExchangeWeak`).
+@intrinsic
+pub fn atomic_compare_exchange<A, T>(a: mut A, i: u32, expected: T, new: T) -> (T, bool) {}
+
+/// As `atomic_compare_exchange`, but trying again when it didn't store though it could have:
+/// the old value, `expected` exactly when it stored.
+pub fn strong_compare_exchange<A, T: Eq + Copy>(a: mut A, i: u32, expected: T, new: T) -> T {
+    loop {
+        let (old, stored) = atomic_compare_exchange(mut a, i, expected, new)
+        if stored || old != expected {
+            return old
+        }
+    }
+}
+
+@intrinsic
+pub fn append_push<T>(a: mut Append<T>, value: T) -> u32 {}
+
+// ---- lossy encodings ----------------------------------------------------------------------------
+// A layout never loses precision on its own: a type that does says so in its name. Each packs
+// into one `u32`, which every GPU buffer can hold, and decodes with the same code on both
+// targets.
+
+/// Four values in [0, 1], 8 bits each: colours. Each decodes to the nearest of 256 steps, so
+/// within 0.5/255 of what was encoded, once that's clamped to [0, 1].
+pub struct Unorm8x4: Copy + GpuData + Eq {
+    pub bits: u32,
+}
+
+impl Unorm8x4 {
+    /// `v`, clamped to [0, 1] and rounded to the nearest of 256 steps.
+    pub fn encode(v: vec4) -> Unorm8x4 {
+        let q = clamp(v, vec4(0.0), vec4(1.0)) * 255.0 + vec4(0.5)
+        Unorm8x4 { bits: u32(q.x) | (u32(q.y) << 8) | (u32(q.z) << 16) | (u32(q.w) << 24) }
+    }
+
+    /// The four values, each in [0, 1].
+    pub fn decode(self) -> vec4 {
+        let b = self.bits
+        vec4(f32(b & 255), f32((b >> 8) & 255), f32((b >> 16) & 255), f32(b >> 24)) / 255.0
+    }
+}
+
+/// Two `f32`s as IEEE half floats, rounded to nearest, ties to even: within 2⁻¹¹ of the value
+/// relatively where |x| is in [2⁻¹⁴, 65504], and within 2⁻²⁵ absolutely below that. Larger
+/// values become infinite; a NaN stays a NaN.
+pub struct Half2: Copy + GpuData + Eq {
+    pub bits: u32,
+}
+
+/// `x` as a half float's 16 bits, rounded to nearest, ties to even.
+pub fn to_half(x: f32) -> u32 {
+    let b = bitcast_u32(x)
+    let sign = (b >> 16) & 32768
+    let e = i32((b >> 23) & 255)
+    let m = b & 8388607
+    if e == 255 {
+        // Infinity, or a NaN (kept a NaN: a mantissa bit set).
+        return sign | 31744 | (if m != 0 { 512 } else { 0 })
+    }
+    let he = e - 112
+    if he >= 31 {
+        return sign | 31744
+    }
+    if he <= 0 {
+        // A subnormal half, or zero: the mantissa with its implicit bit, shifted into place.
+        if he < -10 {
+            return sign
+        }
+        let full = m | 8388608
+        let shift = u32(14 - he)
+        var h = full >> shift
+        let rest = full & ((1 << shift) - 1)
+        let halfway = 1 << (shift - 1)
+        if rest > halfway || (rest == halfway && (h & 1) == 1) {
+            h += 1
+        }
+        return sign | h
+    }
+    var h = (u32(he) << 10) | (m >> 13)
+    let rest = m & 8191
+    if rest > 4096 || (rest == 4096 && (h & 1) == 1) {
+        // A carry into the exponent is right: the next binade, or infinity.
+        h += 1
+    }
+    sign | h
+}
+
+/// A half float's 16 bits as an `f32`, exactly.
+pub fn from_half(h: u32) -> f32 {
+    let sign = (h & 32768) << 16
+    let e = (h >> 10) & 31
+    let m = h & 1023
+    if e == 0 {
+        // Zero or subnormal: m × 2⁻²⁴, exact in an f32.
+        let v = f32(m) * 5.9604645e-8
+        return if sign != 0 { -v } else { v }
+    }
+    if e == 31 {
+        return bitcast_f32(sign | 2139095040 | (m << 13))
+    }
+    bitcast_f32(sign | ((e + 112) << 23) | (m << 13))
+}
+
+impl Half2 {
+    /// `v`, each value rounded to the nearest half float.
+    pub fn encode(v: vec2) -> Half2 {
+        Half2 { bits: to_half(v.x) | (to_half(v.y) << 16) }
+    }
+
+    /// The two values, as `f32`s.
+    pub fn decode(self) -> vec2 {
+        vec2(from_half(self.bits & 65535), from_half(self.bits >> 16))
+    }
+}
+
+/// A unit vector, octahedral, 16 bits a coordinate: normals. It decodes within 1.5 × 10⁻⁴
+/// radians of the direction encoded, in the worst case.
+pub struct Oct32: Copy + GpuData + Eq {
+    pub bits: u32,
+}
+
+impl Oct32 {
+    /// `n`'s direction; `n` needn't be unit length, but mustn't be zero.
+    pub fn encode(n: vec3) -> Oct32 {
+        let s = abs(n.x) + abs(n.y) + abs(n.z)
+        var p = vec2(n.x, n.y) / s
+        if n.z < 0.0 {
+            p = vec2((1.0 - abs(p.y)) * sign_of(p.x), (1.0 - abs(p.x)) * sign_of(p.y))
+        }
+        let q = clamp(p, vec2(-1.0), vec2(1.0)) * 32767.0
+        let x = u32(i32(round(q.x)) + 32768)
+        let y = u32(i32(round(q.y)) + 32768)
+        Oct32 { bits: x | (y << 16) }
+    }
+
+    /// The unit vector it holds.
+    pub fn decode(self) -> vec3 {
+        let p = vec2(f32(i32(self.bits & 65535) - 32768), f32(i32(self.bits >> 16) - 32768)) /
+            32767.0
+        var n = vec3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y))
+        if n.z < 0.0 {
+            n = vec3((1.0 - abs(n.y)) * sign_of(n.x), (1.0 - abs(n.x)) * sign_of(n.y), n.z)
+        }
+        normalize(n)
+    }
+}
+
+/// 1 for x ≥ 0, else -1: the octahedral fold's sign, which `sign` would make 0 at 0.
+pub fn sign_of(x: f32) -> f32 {
+    if x >= 0.0 { 1.0 } else { -1.0 }
+}
+
+@test
+fn a_chain_halves_the_longer_side_down_to_one_texel() {
+    assert(mip_levels(width: 0, height: 0) == 1)
+    assert(mip_levels(width: 1, height: 1) == 1)
+    assert(mip_levels(width: 2, height: 1) == 2)
+    assert(mip_levels(width: 5, height: 3) == 3)
+    assert(mip_levels(width: 3, height: 8) == 4)
+    assert(mip_levels(width: 8192, height: 9) == 14)
+    assert(mip_levels(width: 4294967295, height: 1) == 32)
+}

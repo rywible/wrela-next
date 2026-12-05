@@ -114,424 +114,273 @@ use std::io::{Pending, load, print}
 use std::quat::Quat
 use std::time::now
 
-fn pack_kind_fine<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>, sub_base: u32) -> (u32, u32, u32, u32) {
-    let h = tape_v3_pack::<DIST_REGS>(|q: vec3| m.far_at(q, 0.0), mut out, sub_base)
-    (h.op_off, h.op_len, h.const_off, h.out_packed)
-}
-
-fn pack_kind_sub<M: Field<Substance>>(m: Matter<M>, out: mut Vec<vec4u>, sub_base: u32) -> (u32, u32, u32, u32, u32) {
-    // Phase 2: compile ONE compact canonical unfiltered substance tape at build time; Algebra 7
-    // (`eval_finish_filtered_tape_*`) filters footprint widths live on the GPU with 0 extra bytecode.
-    let h = tape_v3_pack_with::<SUB_REGS, Substance>(|q: vec3| (0.0, m.made_of(q)), mut out, sub_base)
-    (h.op_off, h.op_len, h.const_off, h.out_packed, h.peak_regs)
-}
-
-fn pack_kind_mass<M: Field<Substance> + Physical>(own: M, out: mut Vec<vec4u>, sub_base: u32) -> (u32, u32, u32, u32) {
-    let h = tape_v3_pack_with::<DIST_REGS, f32>(|q: vec3| (own.distance(q), own.density_near(q)), mut out, sub_base)
-    (h.op_off, h.op_len, h.const_off, h.out_packed)
-}
-
-/// The instances a store's buffers hold first: they grow, a power of two, with the world's.
-const INSTANCES_FIRST: u32 = 16
-/// How wide a thing must look from the eye, as a share of the eye's pixel, for the store to load
-/// it (`Store::found`; a body's parts by the widest of them).
-const LOAD_SHARE: f32 = 0.125
-/// The frames a kind stays in the store after any of its things was last loaded (`Store::freed`).
-const KIND_KEEP: u32 = 60
-/// The margin round an instance's box (not a part of a body's), in a tree's cells (`Store::place`).
-const BOX_MARGIN: f32 = 0.125
-/// Global bake buckets (`store_sorted`: `0` fine/mid, `1` coarse, `2` non-uniform substances) and
-/// universal tape-driven bake stages (`Store::dispatch_bake_stage`).
-const BUCKETS: u32 = 3
-const K_PREP_FINE: u32 = 0
-const K_PREP_COARSE: u32 = 1
-const K_FAR_FINE: u32 = 2
-const K_FAR_COARSE: u32 = 3
-const K_THIN: u32 = 4
-const K_STUFF: u32 = 5
-const KERNELS: u32 = 6
-const MEASURING: u32 = 10
-const PLACING: u32 = 11
-
-/// Computes `IndexLayout` and total `u32` word count for `Store::store_index`.
-fn index_layout(buckets: u32, slots: u32, qa_slots: u32, qbc_slots: u32) -> (IndexLayout, u32) {
-    let kept: u32 = 0
-    let keys = kept + buckets * WAYS * 2
-    let used = keys + slots * 2
-    let parts = used + slots
-    let tight = parts + slots
-    let kind_of = tight + slots * 8
-    let qa_of = kind_of + slots
-    let qbc_of = qa_of + slots
-    let qa_owner = qbc_of + slots
-    let qb_owner = qa_owner + qa_slots
-    let qc_owner = qb_owner + qbc_slots
-    let total = qc_owner + qbc_slots
-    (
-        IndexLayout {
-            kept: kept, keys: keys, used: used, parts: parts, tight: tight, kind_of: kind_of,
-            qa_of: qa_of, qbc_of: qbc_of, qa_owner: qa_owner, qb_owner: qb_owner, qc_owner: qc_owner, pad: 0,
-        },
-        total,
-    )
-}
-
-/// Computes `QueueLayout` and total `u32` word count for `Store::store_queues`.
-fn queue_layout() -> (QueueLayout, u32) {
-    let asks: u32 = 0
-    let jobs = asks + ASKS * ASK_WORDS
-    let state = jobs + JOBS * JOB_WORDS
-    let ranks = state + 6
-    let counts = ranks + RANKS + 1
-    let job_count = counts + COUNTS
-    let lists = job_count + BUCKETS
-    let job_live = lists + BUCKETS * JOBS
-    let oct_f = job_live + JOBS * 4
-    let oct_mask = oct_f + JOBS * 8
-    let thin_mask = oct_mask + JOBS
-    let run_descs = thin_mask + JOBS
-    let trace = run_descs + RUNS * RUN_WORDS
-    let total = trace + TRACE_CELLS
-    (
-        QueueLayout {
-            asks: asks, jobs: jobs, state: state, ranks: ranks, counts: counts, job_count: job_count,
-            lists: lists, job_live: job_live, oct_f: oct_f, oct_mask: oct_mask, thin_mask: thin_mask,
-            run_descs: run_descs, trace: trace, pad0: 0, pad1: 0, pad2: 0,
-        },
-        total,
-    )
-}
-
-/// Computes `WorldLayout` and total `u32` word count for `Store::store_world`.
-fn world_layout(cells_cap: u32, nodes_cap: u32, planes_cap: u32, inst_cap: u32, near_cap: u32) -> (WorldLayout, u32) {
-    let boxes: u32 = 0
-    let trees = boxes + KINDS * KIND_WORDS
-    let kind_flags = trees + KINDS * SURVEY_WORDS
-    let kind_uniform = kind_flags + KINDS
-    let plane_ranges = kind_uniform + KINDS * 12
-    let cells = plane_ranges + KINDS * 2
-    let nodes = cells + cells_cap
-    let plane_nodes = nodes + nodes_cap
-    let places = plane_nodes + planes_cap
-    let ways = places + inst_cap * PLACE_WORDS
-    let eyes = ways + inst_cap * 4
-    let joins = eyes + inst_cap * 8
-    let near = joins + inst_cap * JOIN_WORDS
-    let total = near + near_cap
-    (
-        WorldLayout {
-            boxes: boxes, trees: trees, kind_flags: kind_flags, kind_uniform: kind_uniform,
-            plane_ranges: plane_ranges, cells: cells, nodes: nodes, plane_nodes: plane_nodes,
-            places: places, ways: ways, eyes: eyes, joins: joins, near: near, pad0: 0, pad1: 0, pad2: 0,
-        },
-        total,
-    )
-}
-
-/// Computes `DrawLayout` and total `u32` word count for `Store::store_draw`.
-fn draw_layout(slots: u32, inst_cap: u32) -> (DrawLayout, u32) {
-    let kind_seen: u32 = 0
-    let of_kind = kind_seen + KINDS
-    let kind_counts = of_kind + KINDS * inst_cap
-    let kind_firsts = kind_counts + KINDS
-    let slotted = kind_firsts + KINDS + 1
-    let pair_ends = slotted + slots
-    let plane_ends = pair_ends + KINDS
-    let bucket_counts = plane_ends + KINDS
-    let bucket_offsets = bucket_counts + BOX_BUCKETS
-    let listed_count = bucket_offsets + BOX_BUCKETS
-    let listed = listed_count + 1
-    let sorted_listed = listed + slots * 2
-    let late_count = sorted_listed + slots * 2
-    let late = late_count + 1
-    let joined_count = late + slots * 2
-    let joined = joined_count + 1
-    let joined_partners = joined + slots * 2
-    let planes_count = joined_partners + slots * PARTNER_WORDS
-    let planes = planes_count + 1
-    let total = planes + PLANES_LISTED_CAP * 2
-    (
-        DrawLayout {
-            kind_seen: kind_seen, of_kind: of_kind, kind_counts: kind_counts, kind_firsts: kind_firsts,
-            slotted: slotted, pair_ends: pair_ends, plane_ends: plane_ends, bucket_counts: bucket_counts,
-            bucket_offsets: bucket_offsets, listed_count: listed_count, listed: listed,
-            sorted_listed: sorted_listed, late_count: late_count, late: late, joined_count: joined_count,
-            joined: joined, joined_partners: joined_partners, planes_count: planes_count, planes: planes, pad: 0,
-        },
-        total,
-    )
-}
-
-/// Computes `SunLayout` and total `u32` word count for `Store::store_sun`.
-fn sun_layout(shadows_cap: u32, clear_cap: u32, clear_at_cap: u32) -> (SunLayout, u32) {
-    let shadows: u32 = 0
-    let sun_wide = shadows + shadows_cap
-    let clear = sun_wide + SUN_WIDE_MOST + 1
-    let clear_at = clear + clear_cap
-    let total = clear_at + clear_at_cap
-    (SunLayout { shadows: shadows, sun_wide: sun_wide, clear: clear, clear_at: clear_at }, total)
+use march::store::kinds::{
+    BOX_MARGIN, BUCKETS, INSTANCES_FIRST, KERNELS, KIND_KEEP, K_FAR_COARSE, K_FAR_FINE,
+    K_PREP_COARSE, K_PREP_FINE, K_STUFF, K_THIN, LOAD_SHARE, MEASURING, PLACING, Pack,
+    draw_layout, index_layout, pack_kind_fine, pack_kind_mass, pack_kind_sub, queue_layout,
+    sun_layout, world_layout,
 }
 
 /// The store: its 4 3D atlases and 5 packed storage slabs (`store_index`, `store_world`,
 /// `store_queues`, `store_draw`, `store_sun`) so every stage stays within WebGPU core limits.
 pub struct Store {
     /// The atlas in bricks, its slots, and the index's buckets.
-    ax: u32,
-    ay: u32,
-    az: u32,
-    slots: u32,
-    buckets: u32,
+    pub ax: u32,
+    pub ay: u32,
+    pub az: u32,
+    pub slots: u32,
+    pub buckets: u32,
     /// Decoupled substance atlas dimensions (`qa`: `Rgba8` at `qa_slots`, `qb`/`qc`: lazy
     /// `Rgba16Float` at `qbc_slots` allocated only when a non-uniform kind needs them).
-    qa_ax: u32,
-    qa_ay: u32,
-    qa_az: u32,
-    qa_slots: u32,
-    qbc_ax: u32,
-    qbc_ay: u32,
-    qbc_az: u32,
-    qbc_slots: u32,
-    qb_allocated: bool,
-    qc_allocated: bool,
-    stuff_inited: bool,
-    atlas: Texture3d<R16Float>,
-    qa: Texture3d<Rgba8>,
-    qb: Texture3d<Rgba16Float>,
-    qc: Texture3d<Rgba16Float>,
-    kind_flags_cpu: Vec<u32>,
-    kind_uniform_cpu: Vec<vec4>,
-    kind_stuff_dirty: bool,
+    pub qa_ax: u32,
+    pub qa_ay: u32,
+    pub qa_az: u32,
+    pub qa_slots: u32,
+    pub qbc_ax: u32,
+    pub qbc_ay: u32,
+    pub qbc_az: u32,
+    pub qbc_slots: u32,
+    pub qb_allocated: bool,
+    pub qc_allocated: bool,
+    pub stuff_inited: bool,
+    pub atlas: Texture3d<R16Float>,
+    pub qa: Texture3d<Rgba8>,
+    pub qb: Texture3d<Rgba16Float>,
+    pub qc: Texture3d<Rgba16Float>,
+    pub kind_flags_cpu: Vec<u32>,
+    pub kind_uniform_cpu: Vec<vec4>,
+    pub kind_stuff_dirty: bool,
     /// Universal per-kind GPU bytecode tapes (`KINDS * KIND_TAPE_VECS` header + shared SHA-256
     /// deduplicated `SubtapeTable` + packed build-time Tape v3 `vec4u` ops/consts).
-    tapes_cpu: Vec<vec4u>,
-    tapes_gpu: GpuBuffer<vec4u>,
-    tapes_sub_base: u32,
-    tapes_dyn_base: u32,
-    tapes_dyn_head: u32,
-    tapes_dirty: bool,
-    any_thin: bool,
-    any_non_uniform: bool,
+    pub tapes_cpu: Vec<vec4u>,
+    pub tapes_gpu: GpuBuffer<vec4u>,
+    pub tapes_sub_base: u32,
+    pub tapes_dyn_base: u32,
+    pub tapes_dyn_head: u32,
+    pub tapes_dirty: bool,
+    pub any_thin: bool,
+    pub any_non_uniform: bool,
     /// Packed per-slot and hash-index slab (`IndexLayout`).
-    store_index: GpuBuffer<u32>,
-    i_lay: IndexLayout,
+    pub store_index: GpuBuffer<u32>,
+    pub i_lay: IndexLayout,
     /// Packed static/uploaded world and kind tables (`WorldLayout`) and dynamic region capacities.
-    store_world: GpuBuffer<u32>,
-    w_lay: WorldLayout,
-    w_cells_cap: u32,
-    w_nodes_cap: u32,
-    w_planes_cap: u32,
-    w_near_cap: u32,
+    pub store_world: GpuBuffer<u32>,
+    pub w_lay: WorldLayout,
+    pub w_cells_cap: u32,
+    pub w_nodes_cap: u32,
+    pub w_planes_cap: u32,
+    pub w_near_cap: u32,
     /// Packed ask/bake queue tables (`QueueLayout`).
-    store_queues: GpuBuffer<u32>,
-    q_lay: QueueLayout,
+    pub store_queues: GpuBuffer<u32>,
+    pub q_lay: QueueLayout,
     /// Packed per-frame visibility/draw-list scratch slab (`DrawLayout`).
-    store_draw: GpuBuffer<u32>,
-    d_lay: DrawLayout,
+    pub store_draw: GpuBuffer<u32>,
+    pub d_lay: DrawLayout,
     /// Packed sun-grid and beam-clearance slab (`SunLayout`) and dynamic region capacities.
-    store_sun: GpuBuffer<u32>,
-    s_lay: SunLayout,
-    s_shadows_cap: u32,
-    s_clear_cap: u32,
-    s_clear_at_cap: u32,
-    no_jobs: Vec<u32>,
+    pub store_sun: GpuBuffer<u32>,
+    pub s_lay: SunLayout,
+    pub s_shadows_cap: u32,
+    pub s_clear_cap: u32,
+    pub s_clear_at_cap: u32,
+    pub no_jobs: Vec<u32>,
     /// Its instances (`Placing`): as the CPU holds them, how many, and whether changed since sent.
-    words: Vec<u32>,
-    count: u32,
-    sent: bool,
+    pub words: Vec<u32>,
+    pub count: u32,
+    pub sent: bool,
     /// How many instances the slabs hold (a power of two; they grow with the world), and `NearGrid`.
-    cap: u32,
-    grid: NearGrid,
+    pub cap: u32,
+    pub grid: NearGrid,
     /// The grid of the sun's shadows (`sun_put`).
-    sun: SunGrid,
-    clear_words: Vec<u32>,
-    clear_cache: Vec<u32>,
-    clear_dirs_kind: Vec<u32>,
-    clear_dirs_w: Vec<vec3>,
-    clear_dirs_base: Vec<u32>,
-    clear_version: u32,
-    trees_version: u32,
+    pub sun: SunGrid,
+    pub clear_words: Vec<u32>,
+    pub clear_cache: Vec<u32>,
+    pub clear_dirs_kind: Vec<u32>,
+    pub clear_dirs_w: Vec<vec3>,
+    pub clear_dirs_base: Vec<u32>,
+    pub clear_version: u32,
+    pub trees_version: u32,
     /// The last frame's rays toward the sun as the marcher left them, its surfaces and its view,
     /// and whether the sun, the instances and the store's bricks were as they are now
     /// (`sun_kept`, `sun_begun`).
-    last_sun: Texture<Rgba32Float>,
-    last_place: Texture<Rgba32Float>,
-    last_view: View,
-    last_same_view: bool,
-    last_kept: bool,
-    last_frame: u32,
-    last_sun_stride: u32,
-    last_sun_ox: u32,
-    last_sun_oy: u32,
+    pub last_sun: Texture<Rgba32Float>,
+    pub last_place: Texture<Rgba32Float>,
+    pub last_view: View,
+    pub last_same_view: bool,
+    pub last_kept: bool,
+    pub last_frame: u32,
+    pub last_sun_stride: u32,
+    pub last_sun_ox: u32,
+    pub last_sun_oy: u32,
     /// Frames remaining to refresh still pixels' sun rays after a bake, drop or tree change.
-    sun_stale: u32,
+    pub sun_stale: u32,
     /// The frame an instance last moved (`place`), and the previous frame's moved world AABB
     /// (unioned into `sun_through` so vacated shadows never stall).
-    moved_at: u32,
-    prev_moved_lo: vec3,
-    prev_moved_hi: vec3,
+    pub moved_at: u32,
+    pub prev_moved_lo: vec3,
+    pub prev_moved_hi: vec3,
     /// The boxes of the world instances moved in or out of since the lights last took them.
-    lit_boxes: Vec<vec3>,
-    lit_keys: Vec<u32>,
-    edited: bool,
-    relit: bool,
-    last_way: vec3,
-    sun_way: vec3,
-    sun_made: u32,
-    placed_version: u32,
+    pub lit_boxes: Vec<vec3>,
+    pub lit_keys: Vec<u32>,
+    pub edited: bool,
+    pub relit: bool,
+    pub last_way: vec3,
+    pub sun_way: vec3,
+    pub sun_made: u32,
+    pub placed_version: u32,
     /// Whether the slot table changed since last listed, and indirect dispatch args.
-    slotted_dirty: bool,
-    pair_args: GpuBuffer<DispatchArgs>,
-    plane_spans: Vec<u32>,
-    plane_pairs: GpuBuffer<DispatchArgs>,
+    pub slotted_dirty: bool,
+    pub pair_args: GpuBuffer<DispatchArgs>,
+    pub plane_spans: Vec<u32>,
+    pub plane_pairs: GpuBuffer<DispatchArgs>,
     /// The kinds it has found (`found`).
-    ids: Vec<u64>,
-    kind_lo: Vec<vec3>,
-    kind_hi: Vec<vec3>,
-    kind_join: Vec<f32>,
-    last_boxes: Vec<vec3>,
-    laid: u32,
-    shifts: Vec<vec3>,
-    part_lo: Vec<vec3>,
-    part_hi: Vec<vec3>,
-    pack: Pack,
-    treed: Vec<bool>,
-    sources: Vec<u32>,
-    of_thing: Vec<u32>,
-    thing_states: Vec<u64>,
-    thing_ids: Vec<u64>,
-    base_ids: Vec<u64>,
-    reshapes: Vec<u32>,
-    reshape_boxes: Vec<Box3>,
-    forgets: Vec<vec3>,
-    trees_due: bool,
-    tree_reads: Vec<Vec<Pending<u8>>>,
-    tree_files: Vec<Vec<u32>>,
-    tree_asked: Vec<bool>,
-    tree_pieces_next: Vec<u32>,
-    tree_pieces_end: Vec<u32>,
-    tree_writes: Vec<Pending<u8>>,
-    mass_file_reads: Vec<Vec<Pending<u8>>>,
-    mass_files: Vec<Vec<u32>>,
-    placed_at: Vec<Placement>,
-    body_of: Vec<u32>,
-    shares: Vec<f32>,
-    wanted: Vec<bool>,
-    moved_now: Vec<bool>,
-    eye: vec3,
-    pixel: f32,
-    handed: u32,
-    kind_free: Vec<bool>,
-    kind_seen_at: Vec<u32>,
-    pins_left: Vec<u32>,
-    pin_frame: Vec<u32>,
-    laid_out: Vec<bool>,
-    slot_base: Vec<vec3u>,
-    slot_foot: Vec<vec3u>,
-    kind_shown: Vec<u32>,
-    tree_size: Vec<u32>,
-    free_parts: Vec<vec3u>,
-    dead_words: u32,
-    refused_ids: Vec<u64>,
-    waiting: u32,
-    shown_things: u32,
-    freed_count: u32,
-    kinds_most: u32,
-    kinds_last: vec4u,
+    pub ids: Vec<u64>,
+    pub kind_lo: Vec<vec3>,
+    pub kind_hi: Vec<vec3>,
+    pub kind_join: Vec<f32>,
+    pub last_boxes: Vec<vec3>,
+    pub laid: u32,
+    pub shifts: Vec<vec3>,
+    pub part_lo: Vec<vec3>,
+    pub part_hi: Vec<vec3>,
+    pub pack: Pack,
+    pub treed: Vec<bool>,
+    pub sources: Vec<u32>,
+    pub of_thing: Vec<u32>,
+    pub thing_states: Vec<u64>,
+    pub thing_ids: Vec<u64>,
+    pub base_ids: Vec<u64>,
+    pub reshapes: Vec<u32>,
+    pub reshape_boxes: Vec<Box3>,
+    pub forgets: Vec<vec3>,
+    pub trees_due: bool,
+    pub tree_reads: Vec<Vec<Pending<u8>>>,
+    pub tree_files: Vec<Vec<u32>>,
+    pub tree_asked: Vec<bool>,
+    pub tree_pieces_next: Vec<u32>,
+    pub tree_pieces_end: Vec<u32>,
+    pub tree_writes: Vec<Pending<u8>>,
+    pub mass_file_reads: Vec<Vec<Pending<u8>>>,
+    pub mass_files: Vec<Vec<u32>>,
+    pub placed_at: Vec<Placement>,
+    pub body_of: Vec<u32>,
+    pub shares: Vec<f32>,
+    pub wanted: Vec<bool>,
+    pub moved_now: Vec<bool>,
+    pub eye: vec3,
+    pub pixel: f32,
+    pub handed: u32,
+    pub kind_free: Vec<bool>,
+    pub kind_seen_at: Vec<u32>,
+    pub pins_left: Vec<u32>,
+    pub pin_frame: Vec<u32>,
+    pub laid_out: Vec<bool>,
+    pub slot_base: Vec<vec3u>,
+    pub slot_foot: Vec<vec3u>,
+    pub kind_shown: Vec<u32>,
+    pub tree_size: Vec<u32>,
+    pub free_parts: Vec<vec3u>,
+    pub dead_words: u32,
+    pub refused_ids: Vec<u64>,
+    pub waiting: u32,
+    pub shown_things: u32,
+    pub freed_count: u32,
+    pub kinds_most: u32,
+    pub kinds_last: vec4u,
     /// The things the grids of near things and of the sun's shadows list (`instances_sent`).
-    listed_things: GpuBuffer<u32>,
-    listed_n: u32,
+    pub listed_things: GpuBuffer<u32>,
+    pub listed_n: u32,
     /// Each thing's placement as the last frame's motions left it (`motions`).
-    last_placed: Vec<Placement>,
-    doing: u32,
+    pub last_placed: Vec<Placement>,
+    pub doing: u32,
     /// Every kind's tree (`march::survey`): as the CPU holds them.
-    tree_words: Vec<u32>,
-    tree_cells: Vec<u32>,
-    tree_nodes: Vec<u32>,
-    plane_list: Vec<u32>,
-    trees_sent: bool,
-    pins: Vec<u32>,
-    pins_sent: u32,
-    load_began: f64,
-    loaded_said: bool,
-    bodies: Vec<Inertial>,
-    weighed: Vec<bool>,
-    mass_kinds: Vec<u32>,
-    mass_names: Vec<u64>,
-    mass_cols: Vec<u32>,
-    mass_origins: Vec<vec3>,
-    mass_bufs: Vec<GpuBuffer<u32>>,
-    mass_reads: Vec<Pending<u32>>,
-    kind_light_buf: GpuBuffer<Light>,
-    kind_patch_buf: GpuBuffer<LightPatch>,
-    light_reads: Vec<Pending<Light>>,
-    light_kinds: Vec<u32>,
-    patch_reads: Vec<Pending<LightPatch>>,
-    patch_kinds: Vec<u32>,
-    kind_lights: Vec<Light>,
-    kind_patches: Vec<LightPatch>,
-    descs: Vec<u32>,
-    run_args: GpuBuffer<DispatchArgs>,
-    run_first: Vec<u32>,
-    run_per: Vec<u32>,
-    run_count: Vec<u32>,
-    origin: vec3,
-    fine: f32,
-    begun: bool,
-    frame: u32,
-    most: u32,
+    pub tree_words: Vec<u32>,
+    pub tree_cells: Vec<u32>,
+    pub tree_nodes: Vec<u32>,
+    pub plane_list: Vec<u32>,
+    pub trees_sent: bool,
+    pub pins: Vec<u32>,
+    pub pins_sent: u32,
+    pub load_began: f64,
+    pub loaded_said: bool,
+    pub bodies: Vec<Inertial>,
+    pub weighed: Vec<bool>,
+    pub mass_kinds: Vec<u32>,
+    pub mass_names: Vec<u64>,
+    pub mass_cols: Vec<u32>,
+    pub mass_origins: Vec<vec3>,
+    pub mass_bufs: Vec<GpuBuffer<u32>>,
+    pub mass_reads: Vec<Pending<u32>>,
+    pub kind_light_buf: GpuBuffer<Light>,
+    pub kind_patch_buf: GpuBuffer<LightPatch>,
+    pub light_reads: Vec<Pending<Light>>,
+    pub light_kinds: Vec<u32>,
+    pub patch_reads: Vec<Pending<LightPatch>>,
+    pub patch_kinds: Vec<u32>,
+    pub kind_lights: Vec<Light>,
+    pub kind_patches: Vec<LightPatch>,
+    pub descs: Vec<u32>,
+    pub run_args: GpuBuffer<DispatchArgs>,
+    pub run_first: Vec<u32>,
+    pub run_per: Vec<u32>,
+    pub run_count: Vec<u32>,
+    pub origin: vec3,
+    pub fine: f32,
+    pub begun: bool,
+    pub frame: u32,
+    pub most: u32,
     pub depth: DepthTexture,
-    smp: Sampler,
-    fin_gbuf: TextureArray<Rgba16Float>,
-    fin_which: Texture<R32Uint>,
-    fin_last_view: View,
-    reshaped_kinds: Vec<u32>,
-    reshaped_wait: Vec<u32>,
-    reshaped_probe_boost: bool,
-    fin_kept: bool,
-    fin_warm: bool,
-    all_patterned: bool,
-    fin_bias: f32,
-    finish_work: Vec<u32>,
-    kind_transmits: Vec<bool>,
-    kind_bumps: Vec<bool>,
-    fin_counts: GpuBuffer<u32>,
-    fin_tiles: GpuBuffer<u32>,
-    fin_args: GpuBuffer<DrawArgs>,
-    fin_tile_cap: u32,
-    fin_size: vec2,
-    scatter_args: GpuBuffer<DispatchArgs>,
-    box_args: GpuBuffer<DrawArgs>,
-    joined_args: GpuBuffer<DrawArgs>,
-    joined_any: bool,
-    partner_args: GpuBuffer<DispatchArgs>,
+    pub smp: Sampler,
+    pub fin_gbuf: TextureArray<Rgba16Float>,
+    pub fin_which: Texture<R32Uint>,
+    pub fin_last_view: View,
+    pub reshaped_kinds: Vec<u32>,
+    pub reshaped_wait: Vec<u32>,
+    pub reshaped_probe_boost: bool,
+    pub fin_kept: bool,
+    pub fin_warm: bool,
+    pub all_patterned: bool,
+    pub fin_bias: f32,
+    pub finish_work: Vec<u32>,
+    pub kind_transmits: Vec<bool>,
+    pub kind_bumps: Vec<bool>,
+    pub fin_counts: GpuBuffer<u32>,
+    pub fin_tiles: GpuBuffer<u32>,
+    pub fin_args: GpuBuffer<DrawArgs>,
+    pub fin_tile_cap: u32,
+    pub fin_size: vec2,
+    pub scatter_args: GpuBuffer<DispatchArgs>,
+    pub box_args: GpuBuffer<DrawArgs>,
+    pub joined_args: GpuBuffer<DrawArgs>,
+    pub joined_any: bool,
+    pub partner_args: GpuBuffer<DispatchArgs>,
     /// Second half of the VisBuffer (`which` + `(vis, bitcast_u32(t))`, letting `depth` stay transient).
     pub vis_slot: Texture<Rg32Uint>,
     /// Per-pixel strain `(fold_bump_m, subsurface_boost, 0, 0)` for joined body seams (1x1 unless `joined_any`).
-    strain: Texture<Rgba16Float>,
+    pub strain: Texture<Rgba16Float>,
     /// 6-level half-resolution reversed-Z Hi-Z min-depth pyramid for static brick/instance culling.
-    hiz: GpuBuffer<u32>,
-    hiz_lay: HizLayout,
-    hiz_levels: u32,
-    hiz_view: View,
-    hiz_valid: bool,
+    pub hiz: GpuBuffer<u32>,
+    pub hiz_lay: HizLayout,
+    pub hiz_levels: u32,
+    pub hiz_view: View,
+    pub hiz_valid: bool,
     /// Packed `R16Float` brick upload buffers used only when `features().r16float_storage` is false.
-    far_f32: GpuBuffer<u32>,
-    far_packed: GpuBuffer<u32>,
-    pack_jobs: GpuBuffer<u32>,
-    pack_oct: GpuBuffer<u32>,
-    pack_read: Vec<Pending<u32>>,
-    pack_pending: bool,
-    pack_discard: bool,
-    pack_count: u32,
-    late_args: GpuBuffer<DrawArgs>,
-    plane_args: GpuBuffer<DrawArgs>,
-    reads: Vec<Pending<u32>>,
-    read_frames: Vec<u32>,
-    settled_frames: u32,
-    last_asked: u32,
-    last_over: u32,
-    frame_most: u32,
-    tend_ready_frame: u32,
+    pub far_f32: GpuBuffer<u32>,
+    pub far_packed: GpuBuffer<u32>,
+    pub pack_jobs: GpuBuffer<u32>,
+    pub pack_oct: GpuBuffer<u32>,
+    pub pack_read: Vec<Pending<u32>>,
+    pub pack_pending: bool,
+    pub pack_discard: bool,
+    pub pack_count: u32,
+    pub late_args: GpuBuffer<DrawArgs>,
+    pub plane_args: GpuBuffer<DrawArgs>,
+    pub reads: Vec<Pending<u32>>,
+    pub read_frames: Vec<u32>,
+    pub settled_frames: u32,
+    pub last_asked: u32,
+    pub last_over: u32,
+    pub frame_most: u32,
+    pub tend_ready_frame: u32,
 }
 
 /// A store whose atlas is `ax` by `ay` by `az` bricks (at most 524,288 in all).
@@ -819,1555 +668,8 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
 
 /// Where the next kind goes in the store's space, in its coarsest bricks' cells: kinds along x in
 /// a row, rows along z in a layer, layers up y; how deep the row is and how high the layer.
-struct Pack: Copy {
-    next: vec3u,
-    row: u32,
-    layer: u32,
-}
-
-impl Pack {
-    /// Where a kind `foot` cells each way goes, no row or layer passing `limit` cells where a
-    /// kind before it is in it (a kind wider than that is alone in its row).
-    fn packed(mut self, foot: vec3u, limit: u32) -> vec3u {
-        if self.next.x > 0 && self.next.x + foot.x > limit {
-            self.next = vec3u(0, self.next.y, self.next.z + self.row)
-            self.row = 0
-        }
-        if self.next.z > 0 && self.next.z + foot.z > limit {
-            self.next = vec3u(0, self.next.y + self.layer, 0)
-            self.layer = 0
-        }
-        let at = self.next
-        self.next = vec3u(at.x + foot.x, at.y, at.z)
-        self.row = max(self.row, foot.z)
-        self.layer = max(self.layer, foot.y)
-        at
-    }
-}
-
 
 impl Store {
-    /// Sets the bricks a frame takes at the most (no more than `JOBS`): what a frame's bake may
-    /// cost against how soon a view is whole.
-    pub fn paced(mut self, most: u32) {
-        self.most = clamp(most, 1, JOBS)
-    }
-
-    /// Total GPU memory (MiB) currently allocated for the distance atlas and decoupled substance
-    /// atlases (`qa`, plus `qb`/`qc` if lazily allocated).
-    fn sample_mib(self) -> f64 {
-        let dist = f64(self.slots) * f64(TEX * TEX * TEX) * 2.0
-        let qa_b = f64(self.qa_slots) * f64(STUFF_TEX * STUFF_TEX * STUFF_TEX) * 4.0
-        let qbc_one = f64(self.qbc_slots) * f64(STUFF_TEX * STUFF_TEX * STUFF_TEX) * 8.0
-        let qb_b = if self.qb_allocated { qbc_one } else { 0.0 }
-        let qc_b = if self.qc_allocated { qbc_one } else { 0.0 }
-        (dist + qa_b + qb_b + qc_b) / 1048576.0
-    }
-
-    /// Grows `store_world` when any dynamic region exceeds its capacity, preserving all live
-    /// GPU-side regions via device-to-device copies.
-    fn ensure_world_cap(mut self, cells_need: u32, nodes_need: u32, planes_need: u32, inst_need: u32, near_need: u32) {
-        if cells_need <= self.w_cells_cap && nodes_need <= self.w_nodes_cap && planes_need <= self.w_planes_cap && inst_need <= self.cap && near_need <= self.w_near_cap {
-            return
-        }
-        let next_cells = if cells_need > self.w_cells_cap { max(cells_need, self.w_cells_cap * 2) } else { self.w_cells_cap }
-        let next_nodes = if nodes_need > self.w_nodes_cap { max(nodes_need, self.w_nodes_cap * 2) } else { self.w_nodes_cap }
-        let next_planes = if planes_need > self.w_planes_cap { max(planes_need, self.w_planes_cap * 2) } else { self.w_planes_cap }
-        var next_cap = self.cap
-        while next_cap < inst_need {
-            next_cap = next_cap * 2
-        }
-        let next_near = if near_need > self.w_near_cap { max(near_need, self.w_near_cap * 2) } else { self.w_near_cap }
-        let (nl, total) = world_layout(next_cells, next_nodes, next_planes, next_cap, next_near)
-        let ol = self.w_lay
-        var next: GpuBuffer<u32> = buffer(total)
-        copy(self.store_world.span(0, ol.cells), next.span_mut(0, ol.cells))
-        copy(self.store_world.span(ol.cells, self.w_cells_cap), next.span_mut(nl.cells, self.w_cells_cap))
-        copy(self.store_world.span(ol.nodes, self.w_nodes_cap), next.span_mut(nl.nodes, self.w_nodes_cap))
-        copy(self.store_world.span(ol.plane_nodes, self.w_planes_cap), next.span_mut(nl.plane_nodes, self.w_planes_cap))
-        copy(self.store_world.span(ol.places, self.cap * PLACE_WORDS), next.span_mut(nl.places, self.cap * PLACE_WORDS))
-        copy(self.store_world.span(ol.ways, self.cap * 4), next.span_mut(nl.ways, self.cap * 4))
-        copy(self.store_world.span(ol.eyes, self.cap * 8), next.span_mut(nl.eyes, self.cap * 8))
-        copy(self.store_world.span(ol.joins, self.cap * JOIN_WORDS), next.span_mut(nl.joins, self.cap * JOIN_WORDS))
-        copy(self.store_world.span(ol.near, self.w_near_cap), next.span_mut(nl.near, self.w_near_cap))
-        self.store_world = take next
-        self.w_lay = nl
-        self.w_cells_cap = next_cells
-        self.w_nodes_cap = next_nodes
-        self.w_planes_cap = next_planes
-        self.w_near_cap = next_near
-        if next_cap != self.cap {
-            self.cap = next_cap
-            let (dl, d_total) = draw_layout(self.slots, self.cap)
-            self.store_draw = buffer(d_total)
-            self.d_lay = dl
-            self.slotted_dirty = true
-        }
-    }
-
-    /// Grows `store_sun` when shadows or clearance tables exceed their capacity, preserving live regions.
-    fn ensure_sun_cap(mut self, shadows_need: u32, clear_need: u32, clear_at_need: u32) {
-        if shadows_need <= self.s_shadows_cap && clear_need <= self.s_clear_cap && clear_at_need <= self.s_clear_at_cap {
-            return
-        }
-        let next_sh = if shadows_need > self.s_shadows_cap { max(shadows_need, self.s_shadows_cap * 2) } else { self.s_shadows_cap }
-        let next_cl = if clear_need > self.s_clear_cap { max(clear_need, self.s_clear_cap * 2) } else { self.s_clear_cap }
-        let next_at = if clear_at_need > self.s_clear_at_cap { max(clear_at_need, self.s_clear_at_cap * 2) } else { self.s_clear_at_cap }
-        let (nl, total) = sun_layout(next_sh, next_cl, next_at)
-        let ol = self.s_lay
-        var next: GpuBuffer<u32> = buffer(total)
-        copy(self.store_sun.span(ol.shadows, self.s_shadows_cap), next.span_mut(nl.shadows, self.s_shadows_cap))
-        copy(self.store_sun.span(ol.sun_wide, SUN_WIDE_MOST + 1), next.span_mut(nl.sun_wide, SUN_WIDE_MOST + 1))
-        copy(self.store_sun.span(ol.clear, self.s_clear_cap), next.span_mut(nl.clear, self.s_clear_cap))
-        copy(self.store_sun.span(ol.clear_at, self.s_clear_at_cap), next.span_mut(nl.clear_at, self.s_clear_at_cap))
-        self.store_sun = take next
-        self.s_lay = nl
-        self.s_shadows_cap = next_sh
-        self.s_clear_cap = next_cl
-        self.s_clear_at_cap = next_at
-    }
-
-    /// Ensures decoupled substance slot tables are initialized and per-kind fallback buffers are
-    /// uploaded to the GPU before any read or bake.
-    fn ensure_stuff_ready(mut self) {
-        if !self.stuff_inited {
-            self.stuff_inited = true
-            dispatch(
-                store_admin_cs.bind(op: 10, frame: 0, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: 0, kinds: 0, mask: 0, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args),
-                over: self.slots,
-            )
-        }
-        if self.kind_stuff_dirty {
-            self.kind_stuff_dirty = false
-            write(mut self.store_world, self.w_lay.kind_flags, self.kind_flags_cpu.clone())
-            var uw: Vec<u32> = Vec::new()
-            for j in 0..u32(self.kind_uniform_cpu.len()) {
-                let v = self.kind_uniform_cpu[j]
-                uw.push(bitcast_u32(v.x))
-                uw.push(bitcast_u32(v.y))
-                uw.push(bitcast_u32(v.z))
-                uw.push(bitcast_u32(v.w))
-            }
-            write(mut self.store_world, self.w_lay.kind_uniform, uw)
-        }
-    }
-
-    /// Records kind `k`'s decoupled substance flags and uniform fallback values from `own` and
-    /// lazily allocates the `qb` / `qc` atlases only when a non-uniform kind actually needs them.
-    fn record_kind_stuff<M: Field<Substance>>(mut self, k: u32, own: M, is_uniform: bool, is_patterned: bool) {
-        if k >= KINDS {
-            return
-        }
-        let facts = own.field_facts()
-        let needs_qb = !is_uniform && (facts.may_emit || facts.may_metal)
-        let needs_qc = !is_uniform && (facts.may_transmit || facts.may_subsurface || facts.may_coat || facts.may_ior_vary)
-        if needs_qb && !self.qb_allocated {
-            self.qb = texture3d(width: self.qbc_ax * STUFF_TEX, height: self.qbc_ay * STUFF_TEX, depth: self.qbc_az * STUFF_TEX)
-            self.qb_allocated = true
-            print(f"store: allocated qb ({self.qbc_slots} slots; total {self.sample_mib()} MiB of samples)")
-        }
-        if needs_qc && !self.qc_allocated {
-            self.qc = texture3d(width: self.qbc_ax * STUFF_TEX, height: self.qbc_ay * STUFF_TEX, depth: self.qbc_az * STUFF_TEX)
-            self.qc_allocated = true
-            print(f"store: allocated qc ({self.qbc_slots} slots; total {self.sample_mib()} MiB of samples)")
-        }
-        let flags = (if is_uniform { KIND_UNIFORM } else { 0 }) | (if is_patterned { KIND_PATTERNED } else { 0 }) | (if needs_qb { KIND_NEEDS_QB } else { 0 }) | (if needs_qc { KIND_NEEDS_QC } else { 0 })
-        let mid = 0.5 * (self.kind_lo[k] + self.kind_hi[k])
-        let sub = own.channels(mid)
-        self.kind_flags_cpu[k] = flags
-        self.kind_uniform_cpu[k * 3] = vec4(sub.albedo, sub.roughness)
-        self.kind_uniform_cpu[k * 3 + 1] = if is_uniform || needs_qb { vec4(sub.given_off(), sub.metallic) } else { vec4(0.0) }
-        self.kind_uniform_cpu[k * 3 + 2] = if is_uniform || needs_qc { vec4(sub.ior, sub.transmission, sub.subsurface, sub.coat) } else { vec4(sub.ior, 0.0, 0.0, 0.0) }
-        self.kind_stuff_dirty = true
-    }
-
-    /// Uploads any newly recorded kind bytecode tapes to `self.tapes_gpu` and initializes the
-    /// ring-buffered dynamic GPU Tape heap right behind the static bytecode (`O(1)` bindings).
-    fn flush_tapes(mut self) {
-        if !self.tapes_dirty {
-            return
-        }
-        let static_len = max(u32(self.tapes_cpu.len()), KINDS * KIND_TAPE_VECS)
-        let need = static_len + DYN_HEAP_VECS
-        if self.tapes_gpu.len() < need {
-            self.tapes_gpu = buffer(need)
-        }
-        write(mut self.tapes_gpu, 0, self.tapes_cpu)
-        self.tapes_dyn_base = static_len
-        self.tapes_dyn_head = 0
-        var ring_ctrl: Vec<vec4u> = Vec::new()
-        ring_ctrl.push(vec4u(0, 1, 0, DYN_HEAP_VECS - DYN_CTRL_VECS))
-        for _k in 0..KINDS {
-            ring_ctrl.push(vec4u(0, 0, 0, 0))
-        }
-        write(mut self.tapes_gpu, static_len, ring_ctrl)
-        self.tapes_dirty = false
-    }
-
-    /// Reserves `need_vecs` contiguous slots from the GPU dynamic Tape ring heap (wrapping cleanly
-    /// so VRAM stays strictly bounded across infinite live battles).
-    fn alloc_dyn_ring(mut self, need_vecs: u32) -> u32 {
-        let cap = DYN_HEAP_VECS - DYN_CTRL_VECS
-        if self.tapes_dyn_head + need_vecs > cap {
-            self.tapes_dyn_head = 0
-        }
-        let dst = self.tapes_dyn_base + DYN_CTRL_VECS + self.tapes_dyn_head
-        self.tapes_dyn_head += need_vecs
-        dst
-    }
-
-    /// Executes live GPU-resident COW Tape splicing (`splice_tape_cs` + Algebra 4 interval check)
-    /// inside `self.tapes_gpu` for a spherical crater/fracture/melt edit on `kind` with zero CPU
-    /// stalls, then invalidates only bricks overlapping the edit sphere.
-    pub fn splice_edit(mut self, kind: u32, center: vec3, radius: f32, smooth_k: f32, mode: u32) {
-        if kind >= KINDS {
-            return
-        }
-        self.flush_tapes()
-        let patch_vecs: u32 = 64
-        let dst_vec = self.alloc_dyn_ring(patch_vecs)
-        var patch: GpuBuffer<vec4u> = buffer(patch_vecs + 1)
-        let box_lo = self.kind_lo[kind]
-        let box_hi = self.kind_hi[kind]
-        dispatch(
-            splice_tape_cs.bind(
-                dyn_base: self.tapes_dyn_base,
-                dst_vec: dst_vec,
-                kind: kind,
-                mode: mode,
-                box_lo: box_lo,
-                box_hi: box_hi,
-                center: center,
-                radius: radius,
-                smooth_k: smooth_k,
-                src_tapes: self.tapes_gpu.items(),
-                out_patch: mut patch,
-            ),
-            over: patch_vecs + 1,
-        )
-        copy(from: patch.span(1, patch_vecs), to: self.tapes_gpu.span_mut(dst_vec, patch_vecs))
-        copy(from: patch.span(0, 1), to: self.tapes_gpu.span_mut(kind * KIND_TAPE_VECS, 1))
-        let reach = radius + smooth_k + self.fine * f32(BRICK)
-        let edit_lo = center - vec3(reach)
-        let edit_hi = center + vec3(reach)
-        dispatch(
-            store_admin_cs.bind(
-                op: 9,
-                frame: self.frame,
-                slots: self.slots,
-                qa_slots: self.qa_slots,
-                qbc_slots: self.qbc_slots,
-                most: 0,
-                kinds: KINDS,
-                mask: self.buckets - 1,
-                origin: self.origin,
-                fine: self.fine,
-                lo: edit_lo,
-                hi: edit_hi,
-                il: self.i_lay,
-                ql: self.q_lay,
-                wl: self.w_lay,
-                world: self.store_world.items(),
-                idx: mut self.store_index,
-                queues: mut self.store_queues,
-                args: mut self.run_args,
-            ),
-            over: self.slots,
-        )
-    }
-
-    /// Fits a compact 23-op distant LOD Tape (or freezes cooled battle scars when
-    /// `freeze_into_main` is true) for `kind` via Algebra 2 GPU Adam backprop (`fit_lod_tape_cs`).
-    pub fn fit_lod_tape(mut self, kind: u32, freeze_into_main: bool) {
-        if kind >= KINDS {
-            return
-        }
-        self.flush_tapes()
-        let patch_vecs: u32 = 12
-        let dst_vec = self.alloc_dyn_ring(patch_vecs)
-        var patch: GpuBuffer<vec4u> = buffer(patch_vecs + 1)
-        dispatch(
-            fit_lod_tape_cs.bind(
-                dst_vec: dst_vec,
-                kind: kind,
-                box_lo: self.kind_lo[kind],
-                box_hi: self.kind_hi[kind],
-                src_tapes: self.tapes_gpu.items(),
-                out_patch: mut patch,
-            ),
-            over: patch_vecs + 1,
-        )
-        copy(from: patch.span(1, patch_vecs), to: self.tapes_gpu.span_mut(dst_vec, patch_vecs))
-        copy(from: patch.span(0, 1), to: self.tapes_gpu.span_mut(self.tapes_dyn_base + 1 + kind, 1))
-        if freeze_into_main {
-            copy(from: patch.span(0, 1), to: self.tapes_gpu.span_mut(kind * KIND_TAPE_VECS, 1))
-        }
-    }
-
-    /// Compiles and packs kind `k`'s fine/coarse distance, filtered substance, and mass `(dist,
-    /// density)` bytecode tapes into `self.tapes_cpu` for universal O(1)-pipeline GPU evaluation.
-    /// Scopes each `Taped<32768, 2048>` independently so WASM shadow stack holds only one at a time.
-    /// Returns `true` when kind `k`'s expanded substance tape fits in the high-occupancy per-pixel
-    /// `finish_fs` budget (`<= MAX_FIN_OPS` ops and `<= FIN_REGS` registers).
-    fn record_kind_tapes<M: Field<Substance> + Physical>(mut self, k: u32, own: M) -> bool {
-        if k >= KINDS {
-            return false
-        }
-        let m = matter(own.translate(self.shifts[k]))
-        // Build-time Tape ISA v3 unified scale-sliced distance, canonical substance, and mass tapes
-        // sharing the module-wide SHA-256 deduplicated subtape table at `self.tapes_sub_base`.
-        let (f_op, f_len, f_c, f_out) = pack_kind_fine(m, mut self.tapes_cpu, self.tapes_sub_base)
-        let (s_op, s_len, s_c, s_out, s_peak) = pack_kind_sub(m, mut self.tapes_cpu, self.tapes_sub_base)
-        let (m_op, m_len, m_c, m_out) = pack_kind_mass(own, mut self.tapes_cpu, self.tapes_sub_base)
-        let has_thin = m.field.parts() > 1
-        if has_thin {
-            self.any_thin = true
-        }
-        let h = k * KIND_TAPE_VECS
-        self.tapes_cpu[h] = vec4u(f_op, f_len, f_c, f_out)
-        self.tapes_cpu[h + 1] = vec4u(bitcast_u32(m.steep), bitcast_u32(m.slope), bitcast_u32(m.held.x), bitcast_u32(m.held.y))
-        self.tapes_cpu[h + 2] = vec4u(bitcast_u32(m.held.z), bitcast_u32(m.held.w), bitcast_u32(m.scope), if has_thin { 1 } else { 0 })
-        self.tapes_cpu[h + 3] = vec4u(s_op, s_len, s_c, s_out)
-        self.tapes_cpu[h + 4] = vec4u(m_op, m_len, m_c, m_out)
-        self.tapes_dirty = true
-        (s_len & 0xFFFF) <= MAX_FIN_OPS && s_peak <= FIN_REGS
-    }
-
-    /// The side of a cell of a kind's tree (m): the store's coarsest brick.
-    fn cell(self) -> f32 {
-        self.fine * f32(BRICK << (LEVELS - 1))
-    }
-
-    /// Finds the kinds of `world` as an eye at `eye` sees it (a pixel `pixel` m wide a metre off)
-    /// and places its things: what the store's frame reads and bakes is then this world's. A thing
-    /// is loaded where it looks at least `LOAD_SHARE` of the eye's pixel wide (a body by its
-    /// widest part; one loaded is dropped where it looks under half of that). A new kind of a
-    /// thing to be loaded is measured (its own field's state and its box, `measured`), laid out in
-    /// the store's space (`lay_out`: the first kinds set the store's finest voxel), and its tree
-    /// made and its coarsest bricks asked for, and weighed (`placed`). A thing is drawn once its
-    /// kind's coarsest bricks are baked, and a kind none of whose things is loaded for `KIND_KEEP`
-    /// frames is freed (`kinds_placed`).
-    pub fn found<W: World>(mut self, world: W, eye: vec3, pixel: f32) {
-        self.eye = eye
-        self.pixel = pixel
-        self.handed = 0
-        self.doing = MEASURING
-        world.each(0, mut self)
-        for i in 0..self.handed {
-            if self.body_of[i] == i {
-                let s = self.shares[i]
-                self.wanted[i] = s >= LOAD_SHARE || (self.wanted[i] && s >= 0.5 * LOAD_SHARE)
-            }
-        }
-        self.lay_out()
-        for k in 0..u32(self.sources.len()) {
-            self.sources[k] = NO_KIND
-        }
-        self.doing = PLACING
-        world.each(0, mut self)
-        // (An edit of a kind whose tree is not yet made is in the tree it is made of.)
-        self.reshapes = Vec::new()
-        self.reshape_boxes = Vec::new()
-        self.kinds_placed()
-        self.kinds_said()
-    }
-
-    /// How wide a thing whose bound is `b` looks from the eye, as a share of the eye's pixel: the
-    /// bound's width (its sphere's or its box's, the less) over its nearest distance (the more of
-    /// the two's); where the eye is in it, or it holds everything, as wide as can be.
-    fn share_of(self, b: Bound) -> f32 {
-        if b.radius >= 1.0e29 {
-            return 1.0e30
-        }
-        let e = self.eye
-        let wide = min(2.0 * b.radius, length(b.hi - b.lo))
-        let near = max(length(b.centre - e) - b.radius, length(max(max(b.lo - e, e - b.hi), vec3(0.0))))
-        if near <= 0.0 {
-            return 1.0e30
-        }
-        wide / (near * max(self.pixel, 1.0e-9))
-    }
-
-    /// Thing `i`'s kind's identity (`kind_id`, and how wide its join is: a part of a body keeps
-    /// samples where its join reads them), its own field `own`: as the last frame found it
-    /// where its own field's state is the same (a world's thing `i` is one field's from frame to
-    /// frame: its type is the world's), else found again.
-    fn thing_kind_id<M: Field<Substance> + StateHash>(mut self, i: u32, own: M, join: f32) -> u64 {
-        var sh = Hasher::new()
-        own.state_hash(mut sh)
-        sh.write_u32(canonical_bits(join))
-        let state = sh.finish()
-        while u32(self.thing_states.len()) <= i {
-            self.thing_states.push(0)
-            self.thing_ids.push(0)
-        }
-        if self.thing_states[i] != state || self.thing_ids[i] == 0 {
-            self.thing_states[i] = state
-            var h = Hasher::new()
-            h.write_u64(kind_id(own))
-            h.write_u32(canonical_bits(join))
-            self.thing_ids[i] = h.finish()
-        }
-        self.thing_ids[i]
-    }
-
-    /// The kind in the store whose identity is `id`, or `NO_KIND`.
-    fn kind_of_id(self, id: u64) -> u32 {
-        for n in 0..u32(self.ids.len()) {
-            if !self.kind_free[n] && self.ids[n] == id {
-                return n
-            }
-        }
-        NO_KIND
-    }
-
-    /// Thing `i` (a part of `body`, its first part's number; `i` for none) seen: how wide it looks
-    /// (`share_of`, its body's the most of its parts'), and, where it is to be loaded (it looks
-    /// wide enough, or its body was loaded the last frame), its kind, found or new: its own field
-    /// (`Surface::unplaced`) and its state, and, where no kind has that state, its box in its own
-    /// frame (`matter::extent`), and, for a part of a body joined `join` m wide, the reach of its
-    /// join round it (`JOIN_REACH`). A new kind takes a freed kind's index, or the next; where the
-    /// store holds `KINDS`, it waits till one is freed.
-    fn measured<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
-        while u32(self.body_of.len()) <= i {
-            self.body_of.push(u32(self.body_of.len()))
-            self.shares.push(0.0)
-            self.wanted.push(false)
-            self.moved_now.push(false)
-        }
-        self.handed = max(self.handed, i + 1)
-        self.body_of[i] = body
-        let share = self.share_of(field.bound())
-        self.shares[body] = if body == i { share } else { max(self.shares[body], share) }
-        if share < LOAD_SHARE && !self.wanted[body] {
-            return
-        }
-        let own = field.unplaced()
-        let id = self.thing_kind_id(i, own, join)
-        if self.kind_of_id(id) != NO_KIND {
-            return
-        }
-        for r in 0..u32(self.refused_ids.len()) {
-            if self.refused_ids[r] == id {
-                return
-            }
-        }
-        // (A thing cut since the last frame, its kind its alone and its tree made: its kind made
-        // again within the cuts' box, `reshaped`, not a kind made anew. Cuts of a shared kind
-        // (`!alone_in`) and edits that add matter (`edit_base_hash() == None`, which can expand
-        // outside the kind's box or lower distances outside `dirty`) fall through to allocate a
-        // fresh kind for this thing alone, handed off without a blink in `kinds_placed`.)
-        match (own.edit_base_hash(), own.dirty_region()) {
-            (Some(base), Some(dirty)) => {
-                if i < u32(self.of_thing.len()) {
-                    let kp = self.of_thing[i]
-                    if kp != NO_KIND && self.treed[kp] && self.base_ids[kp] == base && self.alone_in(kp, i) {
-                        self.ids[kp] = id
-                        self.reshapes.push(kp)
-                        self.reshape_boxes.push(dirty)
-                        return
-                    }
-                }
-            },
-            _ => {},
-        }
-        var k = NO_KIND
-        for n in 0..u32(self.kind_free.len()) {
-            if k == NO_KIND && self.kind_free[n] {
-                k = n
-            }
-        }
-        if k == NO_KIND && u32(self.ids.len()) >= KINDS {
-            self.refused_ids.push(id)
-            print(f"store: no room for thing {i}'s kind: the store holds {KINDS} kinds; it waits till one is freed")
-            return
-        }
-        if k == NO_KIND {
-            k = u32(self.ids.len())
-        }
-        let b = own.bound()
-        let (bx, asked) = extent(own, max(b.radius / 1024.0, 1.0e-5))
-        if self.load_began == 0.0 {
-            self.load_began = now()
-        }
-        let base = match own.edit_base_hash() {
-            Some(h) => h,
-            None => 0,
-        }
-        self.kind_made(k, id, base, bx.lo - vec3(JOIN_REACH * join), bx.hi + vec3(JOIN_REACH * join), join)
-        print(f"store: kind {k}, thing {i}: its box in its own frame ({bx.lo.x}, {bx.lo.y}, {bx.lo.z}) to ({bx.hi.x}, {bx.hi.y}, {bx.hi.z}) m, {asked} boxes asked")
-    }
-
-    /// Kind `k` (a freed kind's index, or the next) made: its identity `id`, its base `base`
-    /// (`Surface::edit_base_hash`, 0 for none), its box `lo` to `hi` in its own frame (its join's
-    /// reach round it) and its join `join`; not yet laid out, its tree not yet made.
-    fn kind_made(mut self, k: u32, id: u64, base: u64, lo: vec3, hi: vec3, join: f32) {
-        if k == u32(self.ids.len()) {
-            self.ids.push(0)
-            self.base_ids.push(0)
-            self.kind_lo.push(lo)
-            self.kind_hi.push(hi)
-            self.kind_join.push(0.0)
-            self.treed.push(false)
-            self.sources.push(NO_KIND)
-            self.kind_free.push(false)
-            self.kind_seen_at.push(0)
-            self.pins_left.push(0)
-            self.pin_frame.push(0)
-            self.laid_out.push(false)
-            self.slot_base.push(vec3u(0))
-            self.slot_foot.push(vec3u(0))
-            self.kind_shown.push(0)
-            self.tree_size.push(0)
-            self.shifts.push(vec3(0.0))
-            self.part_lo.push(vec3(0.0))
-            self.part_hi.push(vec3(0.0))
-        }
-        self.ids[k] = id
-        self.base_ids[k] = base
-        self.kind_lo[k] = lo
-        self.kind_hi[k] = hi
-        self.kind_join[k] = join
-        self.treed[k] = false
-        self.sources[k] = NO_KIND
-        self.kind_free[k] = false
-        self.kind_seen_at[k] = self.frame
-        self.pins_left[k] = 0
-        self.pin_frame[k] = self.frame
-        self.laid_out[k] = false
-        self.kind_shown[k] = 0
-        self.tree_size[k] = 0
-        self.laid = u32(self.ids.len())
-    }
-
-    /// Lays out the kinds found and not yet laid out in the store's space, each its tree's grid of
-    /// coarsest bricks with a cell of air round its box: in a part a freed kind left that holds it
-    /// (taken whole), else the next in rows, rows in layers (`packed`), where the store's space
-    /// (8,191 bricks each way at the finest level) holds it; else it waits till a kind is freed.
-    /// The first time, the store's finest voxel is set: `FINE`, or as fine as the store's space
-    /// holds every kind at.
-    fn lay_out(mut self) {
-        let n = u32(self.ids.len())
-        var any = false
-        for k in 0..n {
-            any = any || (!self.kind_free[k] && !self.laid_out[k])
-        }
-        if !any {
-            return
-        }
-        if !self.begun {
-            self.begun = true
-            var fine = FINE
-            for _round in 0..4 {
-                let cell = fine * f32(BRICK << (LEVELS - 1))
-                let limit = u32(8191.0 * f32(BRICK) * fine / cell)
-                var at = Pack { next: vec3u(0), row: 0, layer: 0 }
-                var span: u32 = 0
-                for k in 0..n {
-                    if !self.kind_free[k] {
-                        let foot = footprint(self.kind_lo[k], self.kind_hi[k], cell)
-                        let c = at.packed(foot, limit)
-                        span = max(span, max(c.x + foot.x, max(c.y + foot.y, c.z + foot.z)))
-                    }
-                }
-                fine = max(FINE, 1.01 * f32(span) * cell / (8191.0 * f32(BRICK)))
-            }
-            self.fine = fine
-            self.origin = vec3(0.0)
-            let mib = self.sample_mib()
-            print(f"store: {self.slots} bricks of {BRICK} cells ({mib} MiB of samples), {LEVELS} levels of voxels {self.fine * 1000.0} mm to {self.fine * 1000.0 * f32(1 << (LEVELS - 1))} mm, a tree's cell {self.cell()} m, an index of {self.buckets} buckets of {WAYS}, {self.most} bricks taken a frame at the most")
-        }
-        let cell = self.cell()
-        let limit = u32(8191.0 * f32(BRICK) * self.fine / cell)
-        let room = 8191.0 * f32(BRICK) * self.fine
-        for k in 0..n {
-            if !self.kind_free[k] && !self.laid_out[k] {
-                let lo = self.kind_lo[k]
-                let hi = self.kind_hi[k]
-                let foot = footprint(lo, hi, cell)
-                var at = vec3u(0)
-                var given = vec3u(0)
-                var placed = false
-                var j: u32 = 0
-                while !placed && j < u32(self.free_parts.len()) {
-                    let f = self.free_parts[j + 1]
-                    if foot.x <= f.x && foot.y <= f.y && foot.z <= f.z {
-                        at = self.free_parts[j]
-                        given = f
-                        placed = true
-                        let _ = self.free_parts.remove(j + 1)
-                        let _ = self.free_parts.remove(j)
-                    } else {
-                        j += 2
-                    }
-                }
-                if !placed {
-                    // (Where its part's high corner is within the space: `footprint` holds a
-                    // cell between it and the next past it.)
-                    var next = self.pack
-                    let c = next.packed(foot, limit)
-                    let top = (ceil((hi + vec3(c) * cell + vec3(2.0 * cell) - lo) / cell) + vec3(1.0)) * cell
-                    if max(top.x, max(top.y, top.z)) <= room {
-                        self.pack = next
-                        at = c
-                        given = foot
-                        placed = true
-                    }
-                }
-                if placed {
-                    // Its box from two cells in, a cell of air before it and its grid from there.
-                    let base = vec3(at) * cell
-                    let shift = base + vec3(2.0 * cell) - lo
-                    let a = base + vec3(cell)
-                    let b = (ceil((hi + shift) / cell) + vec3(1.0)) * cell
-                    self.shifts[k] = shift
-                    self.part_lo[k] = a
-                    self.part_hi[k] = b
-                    self.slot_base[k] = at
-                    self.slot_foot[k] = given
-                    self.laid_out[k] = true
-                    write(mut self.store_world, self.w_lay.boxes + k * KIND_WORDS, [bitcast_u32(a.x), bitcast_u32(a.y), bitcast_u32(a.z), bitcast_u32(self.kind_join[k]), bitcast_u32(b.x), bitcast_u32(b.y), bitcast_u32(b.z), 0])
-                } else {
-                    print(f"store: no room in the store's space for kind {k}: it waits till a kind is freed")
-                    self.refused_ids.push(self.ids[k])
-                    self.ids[k] = 0
-                    self.kind_free[k] = true
-                }
-            }
-        }
-    }
-
-    /// Thing `i` of the world, `field`, placed: its kind found (`of_thing`, `NO_KIND` for none in
-    /// the store), and, where it is to be loaded, its kind's tree made, and the kind weighed, where
-    /// the kind is new (`grown`); a part of `body` joined `join` m wide. A kind's bricks are baked
-    /// from the first of its things (`sources`), loaded or not. Its instance is set after
-    /// (`kinds_placed`).
-    fn placed<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
-        let own = field.unplaced()
-        let id = self.thing_kind_id(i, own, join)
-        let k = self.kind_of_id(id)
-        while u32(self.of_thing.len()) <= i {
-            self.of_thing.push(NO_KIND)
-            self.placed_at.push(field.placement())
-        }
-        let pl = field.placement()
-        self.moved_now[i] = self.placed_at[i] != pl
-        self.placed_at[i] = pl
-        if k == NO_KIND {
-            self.of_thing[i] = NO_KIND
-            return
-        }
-        if self.sources[k] == NO_KIND {
-            self.sources[k] = i
-        }
-        if self.of_thing[i] != k && self.sources[k] != i {
-            print(f"store: thing {i} is kind {k} again, placed apart: its bricks are the kind's, baked from thing {self.sources[k]}")
-        }
-        self.of_thing[i] = k
-        if self.treed[k] {
-            for r in 0..u32(self.reshapes.len()) {
-                if self.reshapes[r] == k {
-                    self.reshaped(k, own, self.reshape_boxes[r])
-                    self.reshapes[r] = NO_KIND
-                }
-            }
-        }
-        if !self.wanted[self.body_of[i]] || !self.laid_out[k] {
-            return
-        }
-        self.kind_seen_at[k] = self.frame
-        if !self.treed[k] {
-            if !self.tree_ready(k) {
-                return
-            }
-            self.grown(k, own)
-        }
-    }
-
-    /// Whether kind `k`'s tree is made and its coarsest bricks baked: its things can be drawn.
-    fn kind_ready(self, k: u32) -> bool {
-        self.treed[k] && self.pins_left[k] == 0 && self.frame >= self.pin_frame[k] + 2
-    }
-
-    /// Each thing's instance set from the pass just made (`placed`), a body's parts together: a
-    /// thing to be loaded whose kinds are ready (`kind_ready`) is placed where it moved or was
-    /// not; any other is no instance (`absent`). The world's things past its last are gone. And a
-    /// kind none of whose things is loaded for `KIND_KEEP` frames, or that no thing is of, is
-    /// freed (`freed`).
-    fn kinds_placed(mut self) {
-        let n = self.handed
-        if n < self.count {
-            for j in n..self.count {
-                self.lit_moved(j)
-            }
-            self.of_thing.truncate(n)
-            self.placed_at.truncate(n)
-            self.last_placed.truncate(n)
-            self.thing_states.truncate(n)
-            self.thing_ids.truncate(n)
-            self.last_boxes.truncate(n * 2)
-            self.words.truncate(n * PLACE_WORDS)
-            self.moved_at = self.frame
-            self.sun_stale = SUN_FRESH
-            self.sent = false
-        }
-        while u32(self.words.len()) < n * PLACE_WORDS {
-            let j = u32(self.words.len()) / PLACE_WORDS
-            for _w in 0..PLACE_WORDS {
-                self.words.push(0)
-            }
-            absent_words(mut self.words, j)
-            self.sent = false
-        }
-        self.count = n
-        for k in 0..u32(self.kind_shown.len()) {
-            self.kind_shown[k] = 0
-        }
-        self.waiting = 0
-        self.shown_things = 0
-        var i: u32 = 0
-        while i < n {
-            var e = i + 1
-            while e < n && self.body_of[e] == i {
-                e += 1
-            }
-            var ready = self.wanted[i]
-            var refused = false
-            for j in i..e {
-                let k = self.of_thing[j]
-                ready = ready && k != NO_KIND && self.kind_ready(k)
-                for r in 0..u32(self.refused_ids.len()) {
-                    refused = refused || (k == NO_KIND && self.refused_ids[r] == self.thing_ids[j])
-                }
-            }
-            for j in i..e {
-                let k = self.of_thing[j]
-                if ready {
-                    if self.words[j * PLACE_WORDS + 7] != k || self.moved_now[j] {
-                        let pl = self.placed_at[j]
-                        self.place(j, k, pl.turn, pl.at, i)
-                    }
-                    self.kind_shown[k] += 1
-                    self.shown_things += 1
-                } else {
-                    let prev_k = self.words[j * PLACE_WORDS + 7]
-                    if self.wanted[i] && prev_k != NO_KIND && !self.kind_free[prev_k] && self.kind_ready(prev_k) {
-                        // Keep drawing the previous kind while a newly forked or expanded edited
-                        // kind surveys and pins its coarsest bricks (no single-frame blink).
-                        if self.moved_now[j] {
-                            let pl = self.placed_at[j]
-                            self.place(j, prev_k, pl.turn, pl.at, i)
-                        }
-                        self.kind_shown[prev_k] += 1
-                        self.shown_things += 1
-                    } else if prev_k != NO_KIND {
-                        self.absent(j)
-                    }
-                }
-            }
-            if self.wanted[i] && !ready && !refused {
-                self.waiting += e - i
-            }
-            i = e
-        }
-        for k in 0..u32(self.ids.len()) {
-            if !self.kind_free[k] && self.kind_shown[k] == 0 && (self.sources[k] == NO_KIND || self.kind_seen_at[k] + KIND_KEEP < self.frame) {
-                self.freed(k)
-            }
-        }
-        if self.dead_words > 0 && self.dead_words * 2 > u32(self.tree_cells.len()) + u32(self.tree_nodes.len()) {
-            self.trees_compacted()
-        }
-    }
-
-    /// Thing `i`'s instance made none: no kind (`NO_KIND`), no body, an empty box; the instances
-    /// sent again, as having moved.
-    fn absent(mut self, i: u32) {
-        self.lit_moved(i)
-        absent_words(mut self.words, i)
-        self.moved_at = self.frame
-        self.sun_stale = SUN_FRESH
-        self.sent = false
-    }
-
-    /// Kind `k` freed: its bricks dropped from the store (`store_forgot`, at the next frame's bake:
-    /// a pinned one too), its part of the store's space given back whole (`free_parts`), its
-    /// tree's words dropped (made none: `dead_words`, `trees_compacted`) and its plane nodes and
-    /// coarsest bricks not yet sent, what was under way for it let go (its light, its weight, its
-    /// file's reads), and its index free for the next new kind. Its file stays: where it comes
-    /// back, its tree is read (`tree_ready`).
-    fn freed(mut self, k: u32) {
-        let gone = self.sources[k] == NO_KIND
-        if self.laid_out[k] {
-            self.free_parts.push(self.slot_base[k])
-            self.free_parts.push(self.slot_foot[k])
-            // (Its bricks are within its part: those that meet it a little inside.)
-            let inset = vec3(0.5 * self.fine)
-            self.forgets.push(self.part_lo[k] + inset)
-            self.forgets.push(self.part_hi[k] - inset)
-            write(mut self.store_world, self.w_lay.boxes + k * KIND_WORDS, [bitcast_u32(1.0e30), bitcast_u32(1.0e30), bitcast_u32(1.0e30), 0, bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), bitcast_u32(-1.0e30), 0])
-        }
-        if self.treed[k] {
-            self.dead_words += self.tree_size[k]
-            let o = k * SURVEY_WORDS
-            for w in 0..SURVEY_WORDS {
-                self.tree_words[o + w] = 0
-            }
-            self.tree_words[o + 3] = bitcast_u32(1.0)
-            self.trees_sent = false
-        }
-        var planes: Vec<u32> = Vec::new()
-        for j in 0..(u32(self.plane_list.len()) / 2) {
-            if self.plane_list[j * 2 + 1] != k {
-                planes.push(self.plane_list[j * 2])
-                planes.push(self.plane_list[j * 2 + 1])
-            }
-        }
-        self.plane_list = take planes
-        var pins: Vec<u32> = Vec::new()
-        for j in self.pins_sent..(u32(self.pins.len()) / PIN_WORDS) {
-            if self.pins[j * PIN_WORDS + 2] & 0x7FFFFFFF != k {
-                for w in 0..PIN_WORDS {
-                    pins.push(self.pins[j * PIN_WORDS + w])
-                }
-            }
-        }
-        self.pins = take pins
-        self.pins_sent = 0
-        var j: u32 = 0
-        while j < u32(self.light_kinds.len()) {
-            if self.light_kinds[j] == k {
-                let _ = self.light_reads.remove(j)
-                let _ = self.light_kinds.remove(j)
-            } else {
-                j += 1
-            }
-        }
-        var jp: u32 = 0
-        while jp < u32(self.patch_kinds.len()) {
-            if self.patch_kinds[jp] == k {
-                let _ = self.patch_reads.remove(jp)
-                let _ = self.patch_kinds.remove(jp)
-            } else {
-                jp += 1
-            }
-        }
-        if k < u32(self.kind_lights.len()) {
-            self.kind_lights[k] = no_light()
-            for f in 0..PATCHES_PER_LIGHT {
-                self.kind_patches[k * PATCHES_PER_LIGHT + f] = no_patch()
-            }
-        }
-        for m in 0..u32(self.mass_kinds.len()) {
-            if self.mass_kinds[m] == k {
-                self.mass_kinds[m] = NO_KIND
-            }
-        }
-        if k < u32(self.weighed.len()) {
-            self.weighed[k] = false
-        }
-        if k < u32(self.tree_reads.len()) {
-            self.tree_reads[k] = Vec::new()
-            self.tree_files[k] = Vec::new()
-            self.tree_asked[k] = false
-            self.tree_pieces_next[k] = 0
-            self.tree_pieces_end[k] = 0
-        }
-        if k < u32(self.mass_file_reads.len()) {
-            self.mass_file_reads[k] = Vec::new()
-            self.mass_files[k] = Vec::new()
-        }
-        for r in 0..u32(self.reshapes.len()) {
-            if self.reshapes[r] == k {
-                self.reshapes[r] = NO_KIND
-            }
-        }
-        for i in 0..u32(self.of_thing.len()) {
-            if self.of_thing[i] == k {
-                self.of_thing[i] = NO_KIND
-            }
-        }
-        self.ids[k] = 0
-        self.base_ids[k] = 0
-        self.sources[k] = NO_KIND
-        self.treed[k] = false
-        self.laid_out[k] = false
-        self.pins_left[k] = 0
-        self.kind_free[k] = true
-        self.freed_count += 1
-        // (A kind there was no room for may fit now.)
-        self.refused_ids = Vec::new()
-        if gone {
-            print(f"store: kind {k} freed: no thing of the world is of it")
-        } else {
-            print(f"store: kind {k} freed: none of its things loaded for {KIND_KEEP} frames")
-        }
-    }
-
-    /// Every kind's tree's words made again without the freed kinds' (`dead_words`): each kind's
-    /// cells and split cells' own grids, after one another, and the nodes they are of (and its
-    /// plane nodes), each once, numbered anew.
-    fn trees_compacted(mut self) {
-        let began = now()
-        let nt = u32(self.tree_nodes.len()) / 4
-        var moved: Vec<u32> = Vec::filled(nt, NO_KIND)
-        var cells: Vec<u32> = Vec::new()
-        var nodes: Vec<u32> = Vec::new()
-        for k in 0..u32(self.ids.len()) {
-            if !self.kind_free[k] && self.treed[k] {
-                let o = k * SURVEY_WORDS
-                let nc = self.tree_words[o + 4] * self.tree_words[o + 5] * self.tree_words[o + 6]
-                let first = self.tree_words[o + 7]
-                let at = u32(cells.len())
-                for _c in 0..nc {
-                    cells.push(0)
-                }
-                for c in 0..nc {
-                    let w = self.tree_cells[first + c]
-                    if w >> 28 == SPLIT {
-                        let subs = u32(cells.len())
-                        for s in 0..(SUB * SUB * SUB) {
-                            let sw = self.tree_cells[(w & 0x0FFFFFFF) + s]
-                            let stag = sw >> 28
-                            cells.push(word(stag, node_moved_tagged(mut moved, mut nodes, self.tree_nodes, stag, sw & 0x0FFFFFFF)))
-                        }
-                        cells[at + c] = word(SPLIT, subs)
-                    } else {
-                        let wtag = w >> 28
-                        cells[at + c] = word(wtag, node_moved_tagged(mut moved, mut nodes, self.tree_nodes, wtag, w & 0x0FFFFFFF))
-                    }
-                }
-                self.tree_words[o + 7] = at
-            }
-        }
-        var planes: Vec<u32> = Vec::new()
-        for j in 0..(u32(self.plane_list.len()) / 2) {
-            let pw = self.plane_list[j * 2]
-            let ptag = analytic_what(pw)
-            planes.push(pack_analytic(ptag, node_moved_tagged(mut moved, mut nodes, self.tree_nodes, ptag, analytic_node(pw))))
-            planes.push(self.plane_list[j * 2 + 1])
-        }
-        let was = u32(self.tree_cells.len()) + u32(self.tree_nodes.len())
-        self.tree_cells = take cells
-        self.tree_nodes = take nodes
-        self.plane_list = take planes
-        self.dead_words = 0
-        self.trees_sent = false
-        let ms = (now() - began) * 1000.0
-        print(f"store: the trees made again without the freed kinds': {u32(self.tree_cells.len()) + u32(self.tree_nodes.len())} words where {was}, {ms} ms")
-    }
-
-    /// What is said of the kinds when it changes: how many are in the store (and the most at
-    /// once), the things loaded of the world's and those wanted and not yet loaded, the kinds
-    /// freed in all, and the words of the kinds' trees.
-    fn kinds_said(mut self) {
-        var held: u32 = 0
-        for k in 0..u32(self.kind_free.len()) {
-            if !self.kind_free[k] {
-                held += 1
-            }
-        }
-        self.kinds_most = max(self.kinds_most, held)
-        let said = vec4u(held, self.shown_things, self.waiting, self.freed_count)
-        if said.x != self.kinds_last.x || said.y != self.kinds_last.y || said.z != self.kinds_last.z || said.w != self.kinds_last.w {
-            self.kinds_last = said
-            let words = u32(self.tree_cells.len()) + u32(self.tree_nodes.len()) + u32(self.tree_words.len()) + u32(self.plane_list.len()) + u32(self.pins.len())
-            print(f"store: kinds at frame {self.frame - FIRST_FRAME}: {held} in the store (the most at once {self.kinds_most}), {self.shown_things} things of {self.count} loaded, {self.waiting} waiting, {self.freed_count} kinds freed in all; the trees {words} words")
-        }
-    }
-
-    /// Whether thing `i` is the only thing of kind `k`.
-    fn alone_in(self, k: u32, i: u32) -> bool {
-        for j in 0..u32(self.of_thing.len()) {
-            if j != i && self.of_thing[j] == k {
-                return false
-            }
-        }
-        true
-    }
-
-    /// Kind `k` made again from its own field `own` within `dirty` (its own frame: where `own`
-    /// differs from the field the kind was made of, `Surface::dirty_region`): its tree's cells
-    /// there decided again (and every cell whose node's box meets there: a node of many cells
-    /// is drawn by its box), its plane nodes there put by the new ones, its bricks there dropped
-    /// from the store (`store_forgot`: asked again, they are baked from `own`), its coarsest
-    /// bricks there asked for again, and the kind weighed and its light summed again. An edit's
-    /// cost is its box's, not its thing's.
-    fn reshaped<M: Field<Substance> + Physical>(mut self, k: u32, own: M, dirty: Box3) {
-        self.settled_frames = 0
-        let began = now()
-        let cell = self.cell()
-        let a = self.part_lo[k]
-        let n = vec3u((self.part_hi[k] - a) / cell + vec3(0.5))
-        let o = k * SURVEY_WORDS
-        let first = self.tree_words[o + 7]
-        let dlo = dirty.lo + self.shifts[k]
-        let dhi = dirty.hi + self.shifts[k]
-        // The cells there, and every cell whose node's box meets there.
-        var c0 = n
-        var c1 = vec3u(0)
-        for idx in 0..(n.x * n.y * n.z) {
-            let c = vec3u(idx % n.x, (idx / n.x) % n.y, idx / (n.x * n.y))
-            let clo = a + vec3(c) * cell
-            var meets = boxes_meet(clo, clo + vec3(cell), dlo, dhi)
-            let w = self.tree_cells[first + idx]
-            if !meets {
-                if cell_what(w) == SPLIT {
-                    for j in 0..(SUB * SUB * SUB) {
-                        let sw = self.tree_cells[cell_node(w) + j]
-                        meets = meets || self.node_meets(cell_what(sw), cell_node(sw), dlo, dhi)
-                    }
-                } else {
-                    meets = self.node_meets(cell_what(w), cell_node(w), dlo, dhi)
-                }
-            }
-            if meets {
-                c0 = min(c0, c)
-                c1 = max(c1, c + vec3u(1))
-            }
-        }
-        if c1.x <= c0.x || c1.y <= c0.y || c1.z <= c0.z {
-            return
-        }
-        let ns = c1 - c0
-        let m = matter(own.translate(self.shifts[k]))
-        let facts = own.field_facts()
-        if k < u32(self.kind_transmits.len()) {
-            self.kind_transmits[k] = facts.may_transmit
-        }
-        if k < u32(self.kind_bumps.len()) {
-            self.kind_bumps[k] = facts.may_bump
-        }
-        let is_uniform = own.uniform(Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
-        let fits_fin = self.record_kind_tapes(k, own)
-        let is_patterned = !is_uniform && fits_fin && self.finish_work[k] <= FINISH_WORK_MOST
-        if !is_uniform {
-            self.any_non_uniform = true
-        }
-        self.record_kind_stuff(k, own, is_uniform, is_patterned)
-        let ways = Ways { patterned: is_patterned, opaque: !facts.may_transmit }
-        let t = survey_of(m, a + vec3(c0) * cell, cell, ns, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
-        let rlo = a + vec3(c0) * cell
-        let rhi = a + vec3(c1) * cell
-        // Its nodes, after every node; its plane nodes put for the kind's there.
-        let node_base = u32(self.tree_nodes.len()) / 4
-        let nodes_before = u32(self.tree_nodes.len())
-        var planes: Vec<u32> = Vec::new()
-        let node_map = pack_survey_nodes(t, mut self.tree_nodes, mut planes)
-        var kept: Vec<u32> = Vec::new()
-        var at = NO_KIND
-        for j in 0..(u32(self.plane_list.len()) / 2) {
-            let pn = self.plane_list[j * 2]
-            let pk = self.plane_list[j * 2 + 1]
-            if pk == k {
-                if at == NO_KIND {
-                    at = u32(kept.len())
-                }
-                if !self.node_meets(analytic_what(pn), analytic_node(pn), rlo + vec3(1.0e-4), rhi - vec3(1.0e-4)) {
-                    kept.push(pn)
-                    kept.push(pk)
-                }
-            } else {
-                kept.push(pn)
-                kept.push(pk)
-            }
-        }
-        if at == NO_KIND {
-            at = u32(kept.len())
-        }
-        var list: Vec<u32> = Vec::new()
-        for j in 0..at {
-            list.push(kept[j])
-        }
-        for j in 0..u32(planes.len()) {
-            let pw = planes[j]
-            list.push(pack_analytic(analytic_what(pw), node_base + analytic_node(pw)))
-            list.push(k)
-        }
-        for j in at..u32(kept.len()) {
-            list.push(kept[j])
-        }
-        self.plane_list = take list
-        // Its cells, each where it is in the kind's grid; a split cell's own grid after every cell.
-        let subs_base = u32(self.tree_cells.len())
-        let added = u32(t.subs.len()) + (u32(self.tree_nodes.len()) - nodes_before)
-        self.tree_size[k] += added
-        self.dead_words += added
-        for j in 0..u32(t.subs.len()) {
-            let w = t.subs[j]
-            self.tree_cells.push(word(w >> 28, node_base + node_map[w & 0x0FFFFFFF]))
-        }
-        var samples: u32 = 0
-        for c in 0..u32(t.cells.len()) {
-            let w = t.cells[c]
-            let what = w >> 28
-            let sc = vec3u(c % ns.x, (c / ns.x) % ns.y, c / (ns.x * ns.y))
-            let g = c0 + sc
-            self.tree_cells[first + g.x + (g.y + g.z * n.y) * n.x] = if what == SPLIT { word(SPLIT, subs_base + (w & 0x0FFFFFFF)) } else { word(what, node_base + node_map[w & 0x0FFFFFFF]) }
-            var has = what == SAMPLES
-            if what == SPLIT {
-                for j in 0..(SUB * SUB * SUB) {
-                    if t.subs[(w & 0x0FFFFFFF) + j] >> 28 == SAMPLES {
-                        has = true
-                    }
-                }
-            }
-            if has {
-                samples += 1
-                let _ = self.pins_put(k, a + vec3(g) * cell, self.first_level(k), k)
-            }
-        }
-        // (Its tree as the GPU reads it, sent with its bricks dropped: at this frame's bake.)
-        self.trees_due = true
-        // Its bricks there dropped, at this frame's bake (the frame draws them as they were, and
-        // its bake takes the coarsest asked again first): asked again, they are baked from the
-        // field as it is now.
-        self.forgets.push(rlo)
-        self.forgets.push(rhi)
-        self.edited = true
-        self.fin_kept = false
-        self.fin_warm = false
-        self.reshaped_kinds.push(k)
-        self.reshaped_wait.push(3)
-        let ms = (now() - began) * 1000.0
-        print(f"store: kind {k} made again within its edits: {ns.x} by {ns.y} by {ns.z} cells of {n.x} by {n.y} by {n.z}, {samples} with samples, {t.asked} boxes asked, {ms} ms")
-        self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
-        self.kind_lit(k, own)
-    }
-
-    /// Whether variable-stride node of tag `what` at texel offset `nd` meets box `lo` to `hi`.
-    fn node_meets(self, what: u32, nd: u32, lo: vec3, hi: vec3) -> bool {
-        if what == SAMPLES {
-            return false
-        }
-        let b = nd * 4
-        if what == EMPTY && bitcast_f32(self.tree_nodes[b]) < 0.5 {
-            let nlo = vec3(bitcast_f32(self.tree_nodes[b + 4]), bitcast_f32(self.tree_nodes[b + 5]), bitcast_f32(self.tree_nodes[b + 6]))
-            let nhi = vec3(bitcast_f32(self.tree_nodes[b + 8]), bitcast_f32(self.tree_nodes[b + 9]), bitcast_f32(self.tree_nodes[b + 10]))
-            return boxes_meet(nlo, nhi, lo, hi)
-        }
-        let nlo = vec3(bitcast_f32(self.tree_nodes[b + 16]), bitcast_f32(self.tree_nodes[b + 17]), bitcast_f32(self.tree_nodes[b + 18]))
-        let nhi = vec3(bitcast_f32(self.tree_nodes[b + 20]), bitcast_f32(self.tree_nodes[b + 21]), bitcast_f32(self.tree_nodes[b + 22]))
-        boxes_meet(nlo, nhi, lo, hi)
-    }
-
-    /// Kind `k`'s light and six oriented patches, where it may give off any, summed in its own
-    /// frame (`own`) and read back.
-    fn kind_lit<M: Field<Substance>>(mut self, k: u32, own: M) {
-        while u32(self.kind_lights.len()) <= k {
-            self.kind_lights.push(no_light())
-            for _f in 0..PATCHES_PER_LIGHT {
-                self.kind_patches.push(no_patch())
-            }
-        }
-        if own.field_facts().may_emit {
-            self.flush_tapes()
-            var summer = lights()
-            summer.summed_tape_into(self.tapes_gpu.items(), k, self.shifts[k], own.bound(), mut self.kind_light_buf, mut self.kind_patch_buf, k)
-            self.light_reads.push(read(self.kind_light_buf.span(k, 1)))
-            self.light_kinds.push(k)
-            self.patch_reads.push(read(self.kind_patch_buf.span(k * PATCHES_PER_LIGHT, PATCHES_PER_LIGHT)))
-            self.patch_kinds.push(k)
-        }
-    }
-
-    /// Kind `k`'s tree from its words (`tree_words`: a survey's nodes, plane nodes, cells and
-    /// split cells' own grids, made or read from its file): its nodes and cells after every
-    /// kind's, its plane nodes listed, its grid's words, and its coarsest bricks in its samples
-    /// cells asked for. How many of its cells have samples.
-    fn tree_kept(mut self, k: u32, words: Vec<u32>) -> u32 {
-        let cell = self.cell()
-        let a = self.part_lo[k]
-        let n = vec3u((self.part_hi[k] - a) / cell + vec3(0.5))
-        let nt = words[1]
-        let nc = words[2]
-        let ns = words[3]
-        let np = words[4]
-        let node_base = u32(self.tree_nodes.len()) / 4
-        let cell_base = u32(self.tree_cells.len())
-        self.tree_nodes.reserve_exact(nt * 4)
-        self.tree_cells.reserve_exact(nc + ns)
-        var at = TREE_HEAD
-        for j in 0..(nt * 4) {
-            self.tree_nodes.push(words[at + j])
-        }
-        at += nt * 4
-        for j in 0..np {
-            let pw = words[at + j]
-            self.plane_list.push(pack_analytic(analytic_what(pw), node_base + analytic_node(pw)))
-            self.plane_list.push(k)
-        }
-        at += np
-        let cells_at = at
-        let subs_at = at + nc
-        let subs_base = cell_base + nc
-        var samples: u32 = 0
-        var pins: u32 = 0
-        let level = self.first_level(k)
-        for c in 0..nc {
-            let w = words[cells_at + c]
-            let what = w >> 28
-            if what == SPLIT {
-                self.tree_cells.push(word(SPLIT, subs_base + (w & 0x0FFFFFFF)))
-            } else {
-                self.tree_cells.push(word(what, node_base + (w & 0x0FFFFFFF)))
-            }
-            // A samples cell's coarsest brick, and a split cell's where any of its own cells
-            // has samples.
-            let cc = vec3u(c % n.x, (c / n.x) % n.y, c / (n.x * n.y))
-            var has = what == SAMPLES
-            if what == SPLIT {
-                for j in 0..(SUB * SUB * SUB) {
-                    if words[subs_at + (w & 0x0FFFFFFF) + j] >> 28 == SAMPLES {
-                        has = true
-                    }
-                }
-            }
-            if has {
-                samples += 1
-                pins += self.pins_put(k, a + vec3(cc) * cell, level, k | PIN_BIT)
-            }
-        }
-        for j in 0..ns {
-            let w = words[subs_at + j]
-            self.tree_cells.push(word(w >> 28, node_base + (w & 0x0FFFFFFF)))
-        }
-        let o = k * SURVEY_WORDS
-        while u32(self.tree_words.len()) < o + SURVEY_WORDS {
-            self.tree_words.push(0)
-        }
-        self.tree_words[o] = bitcast_u32(a.x)
-        self.tree_words[o + 1] = bitcast_u32(a.y)
-        self.tree_words[o + 2] = bitcast_u32(a.z)
-        self.tree_words[o + 3] = bitcast_u32(cell)
-        self.tree_words[o + 4] = n.x
-        self.tree_words[o + 5] = n.y
-        self.tree_words[o + 6] = n.z
-        self.tree_words[o + 7] = cell_base
-        self.trees_sent = false
-        self.tree_size[k] = nc + ns + nt * 4
-        // (Its things are drawn once these are baked: `kind_ready`.)
-        self.pins_left[k] = pins
-        self.pin_frame[k] = self.frame
-        samples
-    }
-
-    /// The level of kind `k`'s first bricks finer than its coarsest: the coarsest whose voxel is no
-    /// more than half its box's least side, so its samples hold a point inside it (a thing
-    /// narrower than a voxel is no surface in its samples, and no pixel would see it to ask for
-    /// finer); no finer than where its box takes `FIRST_MOST` bricks. `LEVELS - 1` (none finer)
-    /// for a kind as thick as two of the coarsest voxels.
-    fn first_level(self, k: u32) -> u32 {
-        let e = self.kind_hi[k] - self.kind_lo[k]
-        let least = min(e.x, min(e.y, e.z))
-        var l = LEVELS - 1
-        var more = true
-        while more && l > 0 && self.fine * f32(1 << l) > 0.5 * least {
-            let n = ceil(e / (self.fine * f32(BRICK << (l - 1)))) + vec3(1.0)
-            if n.x * n.y * n.z > f32(FIRST_MOST) {
-                more = false
-            } else {
-                l -= 1
-            }
-        }
-        l
-    }
-
-    /// Kind `k`'s first bricks in its samples cell whose low corner is `lo` (the store's space),
-    /// asked for and kept while it is in the store (`pins`, each tagged `tag`): the cell's
-    /// coarsest brick, and its bricks at `level` within the kind's box there (`first_level`). How
-    /// many.
-    fn pins_put(mut self, k: u32, lo: vec3, level: u32, tag: u32) -> u32 {
-        let cell = self.cell()
-        let bc = brick_at(lo + vec3(0.5 * cell), self.origin, self.fine, LEVELS - 1)
-        self.pins.push(key_word(LEVELS - 1, bc) + 1)
-        self.pins.push(bc.z | PIN_BIT)
-        self.pins.push(tag)
-        var n: u32 = 1
-        if level < LEVELS - 1 {
-            let s = self.shifts[k]
-            let blo = max(lo, self.kind_lo[k] + s)
-            let bhi = min(lo + vec3(cell), self.kind_hi[k] + s)
-            if blo.x < bhi.x && blo.y < bhi.y && blo.z < bhi.z {
-                let c0 = brick_at(blo, self.origin, self.fine, level)
-                let c1 = brick_at(max(bhi - vec3(0.5 * self.fine), blo), self.origin, self.fine, level)
-                for z in c0.z..(c1.z + 1) {
-                    for y in c0.y..(c1.y + 1) {
-                        for x in c0.x..(c1.x + 1) {
-                            self.pins.push(key_word(level, vec3u(x, y, z)) + 1)
-                            self.pins.push(z | PIN_BIT)
-                            self.pins.push(tag)
-                            n += 1
-                        }
-                    }
-                }
-            }
-        }
-        n
-    }
-
-    /// Kind `k`'s file's name: its identity, the survey's own version (`TREE_VERSION`), the store's
-    /// finest voxel, and its part's size and where its own frame is in its part (its file's tree
-    /// is in its part's frame: `tree_moved`; these are its identity's and the voxel's, wherever
-    /// the kind is laid out).
-    fn tree_name(self, k: u32) -> u64 {
-        var h = Hasher::new()
-        h.write_u64(self.ids[k])
-        h.write_u32(TREE_VERSION)
-        h.write_u32(bitcast_u32(self.fine))
-        // (Its part's cells each way, and its own frame's place in its part, `shift - part_lo`:
-        // the cell less its box's low corner, worked out so, as no place in the space rounds it.)
-        let cell = self.cell()
-        let n = vec3u((self.part_hi[k] - self.part_lo[k]) / cell + vec3(0.5))
-        let own = vec3(cell) - self.kind_lo[k]
-        for x in [n.x, n.y, n.z, canonical_bits(own.x), canonical_bits(own.y), canonical_bits(own.z)] {
-            h.write_u32(x)
-        }
-        h.finish()
-    }
-
-    /// Kind `k`'s tree's words stored in its file, a piece of `TREE_CHUNK` words a request.
-    fn tree_stored(mut self, k: u32, words: Vec<u32>) {
-        let name = self.tree_name(k)
-        var piece: u32 = 0
-        var at: u32 = 0
-        while at < u32(words.len()) {
-            let m = min(u32(words.len()) - at, TREE_CHUNK)
-            var bytes: Vec<u8> = Vec::with_capacity(m * 4)
-            for j in 0..m {
-                let x = words[at + j]
-                bytes.push(u8(x & 255))
-                bytes.push(u8((x >> 8) & 255))
-                bytes.push(u8((x >> 16) & 255))
-                bytes.push(u8(x >> 24))
-            }
-            self.tree_writes.push(std::io::store(tree_path(name, piece), bytes))
-            piece += 1
-            at += m
-        }
-    }
-
-    /// Kind `k`'s weight file's name: its state and its own-frame box.
-    fn mass_name(self, k: u32) -> u64 {
-        var h = Hasher::new()
-        h.write_u64(self.ids[k])
-        h.write_u32(MASS_VERSION)
-        for x in [
-            canonical_bits(self.kind_lo[k].x), canonical_bits(self.kind_lo[k].y), canonical_bits(self.kind_lo[k].z),
-            canonical_bits(self.kind_hi[k].x), canonical_bits(self.kind_hi[k].y), canonical_bits(self.kind_hi[k].z),
-        ] {
-            h.write_u32(x)
-        }
-        h.finish()
-    }
-
-    /// Whether kind `k`'s tree (and cached weight, if present) can be made now: its files read, or
-    /// found missing (made by a survey / GPU weigh), or not asked for and asked now (and not yet).
-    fn tree_ready(mut self, k: u32) -> bool {
-        while u32(self.tree_reads.len()) <= k {
-            self.tree_reads.push(Vec::new())
-            self.tree_files.push(Vec::new())
-            self.tree_asked.push(false)
-            self.tree_pieces_next.push(0)
-            self.tree_pieces_end.push(0)
-            self.mass_file_reads.push(Vec::new())
-            self.mass_files.push(Vec::new())
-        }
-        if !self.tree_asked[k] {
-            self.tree_asked[k] = true
-            self.tree_reads[k].push(load(tree_path(self.tree_name(k), 0)))
-            self.mass_file_reads[k].push(load(mass_path(self.mass_name(k))))
-            return false
-        }
-        // Poll the weight file alongside the tree pieces.
-        while u32(self.mass_file_reads[k].len()) > 0 {
-            match self.mass_file_reads[k][0].poll() {
-                Some(Ok(bytes)) => {
-                    var j: u32 = 0
-                    while j + 3 < u32(bytes.len()) {
-                        self.mass_files[k].push(u32(bytes[j]) | (u32(bytes[j + 1]) << 8) | (u32(bytes[j + 2]) << 16) | (u32(bytes[j + 3]) << 24))
-                        j += 4
-                    }
-                    let _ = self.mass_file_reads[k].remove(0)
-                },
-                Some(Err(_)) => {
-                    self.mass_file_reads[k] = Vec::new()
-                    self.mass_files[k] = Vec::new()
-                },
-                None => {
-                    break
-                },
-            }
-        }
-        // Its pieces in turn: pipeline at most 2 chunks in flight (~2 MiB) instead of queuing
-        // all chunks simultaneously so multi-MiB survey loads stay well under WASM heap budgets.
-        let name = self.tree_name(k)
-        while u32(self.tree_reads[k].len()) > 0 {
-            match self.tree_reads[k][0].poll() {
-                Some(Ok(bytes)) => {
-                    var j: u32 = 0
-                    while j + 3 < u32(bytes.len()) {
-                        self.tree_files[k].push(u32(bytes[j]) | (u32(bytes[j + 1]) << 8) | (u32(bytes[j + 2]) << 16) | (u32(bytes[j + 3]) << 24))
-                        j += 4
-                    }
-                    let _ = self.tree_reads[k].remove(0)
-                    let have = u32(self.tree_files[k].len())
-                    if self.tree_pieces_end[k] == 0 && have <= TREE_CHUNK && have > 0 {
-                        let want = self.tree_files[k][0]
-                        if want > have {
-                            self.tree_files[k].reserve_exact(want - have)
-                        }
-                        self.tree_pieces_next[k] = 1
-                        self.tree_pieces_end[k] = (want + TREE_CHUNK - 1) / TREE_CHUNK
-                    }
-                    while u32(self.tree_reads[k].len()) < 2 && self.tree_pieces_next[k] < self.tree_pieces_end[k] {
-                        let piece = self.tree_pieces_next[k]
-                        self.tree_pieces_next[k] = piece + 1
-                        self.tree_reads[k].push(load(tree_path(name, piece)))
-                    }
-                },
-                Some(Err(_)) => {
-                    // (No file, or a broken one: the tree is made.)
-                    self.tree_reads[k] = Vec::new()
-                    self.tree_files[k] = Vec::new()
-                    self.tree_pieces_next[k] = 0
-                    self.tree_pieces_end[k] = 0
-                },
-                None => {
-                    return false
-                },
-            }
-        }
-        if u32(self.mass_file_reads[k].len()) > 0 {
-            return false
-        }
-        // (A file whose words are not what its first says is made again.)
-        if u32(self.tree_files[k].len()) > 0 && self.tree_files[k][0] != u32(self.tree_files[k].len()) {
-            self.tree_files[k] = Vec::new()
-        }
-        if u32(self.mass_files[k].len()) != MASS_FILE_WORDS || self.mass_files[k][0] != MASS_VERSION {
-            self.mass_files[k] = Vec::new()
-        }
-        true
-    }
-
-    /// Kind `k`'s tree made from its own field `own` (`survey_of`, over its part of the store's
-    /// space), kept for the GPU, its coarsest bricks in its samples cells asked for, its
-    /// materials held to the ranges of real matter and put in the build's table, and the kind
-    /// weighed.
-    fn grown<M: Field<Substance> + Physical>(mut self, k: u32, own: M) {
-        self.treed[k] = true
-        let began = now()
-        let cell = self.cell()
-        let a = self.part_lo[k]
-        let b = self.part_hi[k]
-        let n = vec3u((b - a) / cell + vec3(0.5))
-        let m = matter(own.translate(self.shifts[k]))
-        while u32(self.finish_work.len()) <= k {
-            self.finish_work.push(0)
-            self.kind_transmits.push(false)
-            self.kind_bumps.push(false)
-        }
-        let own_facts = own.field_facts()
-        self.kind_transmits[k] = own_facts.may_transmit
-        self.kind_bumps[k] = own_facts.may_bump
-        // (A kind whose finish is alike everywhere in its box, with no per-pixel micro-relief or
-        // thin-film thickness: its samples are its finish.)
-        let mid_sub = own.channels(0.5 * (self.kind_lo[k] + self.kind_hi[k]))
-        let is_uniform = own.uniform(Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] }) && mid_sub.micro <= 0.01 && mid_sub.film_nm <= 1.0e-3
-        let fits_fin = self.record_kind_tapes(k, own)
-        self.finish_work[k] = if is_uniform || !fits_fin { FINISH_WORK_MOST + 1 } else { std::derive::work(|p: vec3| own.channels(p).albedo.x) }
-        let is_patterned = !is_uniform && fits_fin && self.finish_work[k] <= FINISH_WORK_MOST
-        if !is_uniform {
-            self.any_non_uniform = true
-        }
-        self.record_kind_stuff(k, own, is_uniform, is_patterned)
-        print(f"store: kind {k}: its finish {self.finish_work[k]} work at a point{if is_patterned { ", worked out at each pixel" } else { ", alike everywhere or over the most: its bricks' substances" }}")
-        // (Its tree as it is read: a plane may carry a pattern where its finish is worked out at
-        // each pixel; a kind that may let light into its matter keeps samples inside.) Read from
-        // its file where it has one (`tree_file`), else made, and its file written.
-        // Move `tree_files[k]` out in O(1) without cloning to keep peak WASM linear memory bounded.
-        var words: Vec<u32> = Vec::new()
-        std::collections::swap(mut words, mut self.tree_files[k])
-        let made = u32(words.len()) == 0
-        if made {
-            let ways = Ways { patterned: self.finish_work[k] <= FINISH_WORK_MOST, opaque: !own.field_facts().may_transmit }
-            words = {
-                let t = survey_of(m, a, cell, n, tol: PLANE_MOST * self.fine, reach: JOIN_REACH * self.kind_join[k], ways: ways)
-                tree_words(t)
-            }
-            tree_moved(mut words, -a)
-            self.tree_stored(k, words)
-        }
-        tree_moved(mut words, a)
-        let samples = self.tree_kept(k, words)
-        if self.kind_transmits[k] {
-            let nt = words[1]
-            let nc = words[2]
-            let ns = words[3]
-            let np = words[4]
-            let cells_at = TREE_HEAD + nt * 4 + np
-            var any_trans = false
-            for c in 0..(nc + ns) {
-                if !any_trans {
-                    let cw = words[cells_at + c]
-                    let tag = cw >> 28
-                    let idx = cw & 0x0FFFFFFF
-                    if tag == SAMPLES {
-                        any_trans = true
-                    } else if tag != EMPTY && tag != SPLIT && idx < nt {
-                        let o = TREE_HEAD + idx * 4
-                        if bitcast_f32(words[o + 13]) > 0.01 {
-                            any_trans = true
-                        } else {
-                            let nlo = vec3(bitcast_f32(words[o + 16]), bitcast_f32(words[o + 17]), bitcast_f32(words[o + 18]))
-                            let nhi = vec3(bitcast_f32(words[o + 20]), bitcast_f32(words[o + 21]), bitcast_f32(words[o + 22]))
-                            let nmid = 0.5 * (nlo + nhi)
-                            if m.made_of(nmid).transmission > 0.01 || m.made_of(nlo).transmission > 0.01 || m.made_of(nhi).transmission > 0.01 {
-                                any_trans = true
-                            }
-                        }
-                    }
-                }
-            }
-            if !any_trans {
-                self.kind_transmits[k] = false
-            }
-        }
-        words = Vec::new()
-        // Its materials, each held to the ranges of real matter.
-        var mats: Vec<Material> = Vec::new()
-        own.materials(mut mats)
-        var names = String::new()
-        for j in 0..u32(mats.len()) {
-            check_material(mats[j])
-            names.push_str(f"{if j > 0 { ", " } else { "" }}{mats[j].name} ({mats[j].density} kg/m³)")
-        }
-        if mats.len() == 0 {
-            names.push_str("not matter")
-        }
-        let ms = (now() - began) * 1000.0
-        print(f"store: kind {k}: its tree {n.x} by {n.y} by {n.z} cells of {cell} m, {samples} with samples, {if made { "made" } else { "read from its file" }} in {ms} ms; its materials: {names}")
-        if u32(self.mass_files[k].len()) == MASS_FILE_WORDS {
-            while u32(self.bodies.len()) <= k {
-                self.bodies.push(inertial_of([0.0; 10]))
-                self.weighed.push(false)
-            }
-            let b = mass_decode(self.mass_files[k].clone())
-            self.mass_files[k] = Vec::new()
-            self.bodies[k] = b
-            self.weighed[k] = true
-            let i = b.inertia
-            print(f"store: kind {k} weighs {b.mass} kg, its centre ({b.centre.x}, {b.centre.y}, {b.centre.z}) m in its own frame, its inertia about it ({i[0].x}, {i[1].y}, {i[2].z}; {i[1].x}, {i[2].x}, {i[2].y}) kg m² (read from its file)")
-        } else {
-            self.weigh(k, own, Box3 { lo: self.kind_lo[k], hi: self.kind_hi[k] })
-        }
-        self.kind_lit(k, own)
-    }
-
-    /// Each thing's motion since the last frame this was asked, into `out` (two words a thing,
-    /// `march::upscale`'s: the rotation that takes its matter's point now to where it was, and
-    /// the move after it: where it was is `turn.rotate(p) + at`); how many things there are.
     pub fn motions(mut self, out: mut GpuBuffer<vec4>) -> u32 {
         let n = min(u32(self.placed_at.len()), self.count)
         while u32(self.last_placed.len()) < n {
@@ -2516,7 +818,7 @@ impl Store {
     /// Kind `k`'s mass, centre and inertia summed from its own field `own` over its box `b`
     /// (`matter::mass`, a column an invocation, in runs each a share of the GPU's step), read
     /// back for `said`.
-    fn weigh<M: Physical>(mut self, k: u32, own: M, b: Box3) {
+    pub fn weigh<M: Physical>(mut self, k: u32, own: M, b: Box3) {
         while u32(self.bodies.len()) <= k {
             self.bodies.push(inertial_of([0.0; 10]))
             self.weighed.push(false)
@@ -2589,7 +891,7 @@ impl Store {
 
     /// Lists the runs of universal bake stage `kernel` (reading global bucket `bucket` of
     /// `0..BUCKETS`) this frame: `per` jobs a run, each job `samples` invocations.
-    fn sized(mut self, kernel: u32, bucket: u32, per: u32, samples: u32) {
+    pub fn sized(mut self, kernel: u32, bucket: u32, per: u32, samples: u32) {
         let cap = if features().r16float_storage { max(self.frame_most, 1) } else { min(max(self.frame_most, 1), PACK_JOBS) }
         let runs = (cap + per - 1) / per
         self.run_first[kernel] = u32(self.descs.len()) / RUN_WORDS
@@ -2604,7 +906,7 @@ impl Store {
     }
 
     /// Sizes all universal tape-driven bake runs (`O(1)` in kind count).
-    fn size_bake_runs(mut self) {
+    pub fn size_bake_runs(mut self) {
         let step = f32(limits().step_work) * 1000.0 * RUN_SHARE
         let n = TEX * TEX * TEX
         let pw = kernel_work(store_brick_meta_cs.bind(op: 0, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: 0, most: 0, ax: self.ax, ay: self.ay, atlas: self.atlas, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues))
@@ -2681,7 +983,7 @@ impl Store {
     /// Sets instance `i`: kind `k`'s part of the store's space, in the world turned by `turn` and
     /// moved by `at` (a point `x` of the kind's own frame is the world's `turn` of `x`, and `at`),
     /// a part of `body` (its first part's number, `i` for none).
-    fn place(mut self, i: u32, k: u32, turn: Quat, at: vec3, body: u32) {
+    pub fn place(mut self, i: u32, k: u32, turn: Quat, at: vec3, body: u32) {
         // (The store's point `q` is the kind's `q - shift`.) Its box is its kind's (a part of a
         // body's holds its matter and its join's reach round it), and a margin round it
         // (`BOX_MARGIN` of a tree's cell, or the join's reach): a point outside it is that far from
@@ -2704,7 +1006,7 @@ impl Store {
     /// the CPU changed is sent first: the instances, and the trees.
     /// The instances to the GPU: their list (its buffers grown with the world), its texture, and
     /// the grid of near things made again over their boxes in the world.
-    fn instances_sent(mut self) {
+    pub fn instances_sent(mut self) {
         // (The things the grids list: each body once, by its first part, and every other
         // instance loaded: `near_put`, `sun_put`.)
         var listed: Vec<u32> = Vec::new()
@@ -2839,7 +1141,7 @@ impl Store {
     /// The grid of the sun's shadows (`SunGrid`) made again for the sun's way `way`: the plane
     /// square to it round every instance's swept box seen along it, `SUN_ACROSS` cells along its
     /// longer side.
-    fn shadows_made(mut self, way: vec3) {
+    pub fn shadows_made(mut self, way: vec3) {
         let a = normalize(if abs(way.y) < 0.9 { cross(way, vec3(0.0, 1.0, 0.0)) } else { cross(way, vec3(1.0, 0.0, 0.0)) })
         let b = cross(way, a)
         var lo = vec2(1.0e30)
@@ -3010,7 +1312,7 @@ impl Store {
 
     /// Instance `i`'s box in the world, where it has one, listed for the lights (`lit_boxes`): a
     /// thing moved in or out of it.
-    fn lit_moved(mut self, i: u32) {
+    pub fn lit_moved(mut self, i: u32) {
         let (lo, hi) = self.world_box(i)
         if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
             return
@@ -3041,7 +1343,7 @@ impl Store {
     }
 
     /// The box round every instance's box in the world.
-    fn boxed_all(self) -> (vec3, vec3) {
+    pub fn boxed_all(self) -> (vec3, vec3) {
         var lo = vec3(1.0e30)
         var hi = vec3(-1.0e30)
         for i in 0..self.count {
@@ -3056,7 +1358,7 @@ impl Store {
         (lo, hi)
     }
 
-    fn flush_trees(mut self) {
+    pub fn flush_trees(mut self) {
         if !self.trees_sent {
             self.trees_sent = true
             self.trees_version += 1
@@ -3142,14 +1444,14 @@ impl Store {
     }
 
     /// The sphere that holds every instance's box in the world.
-    fn held(self) -> vec4 {
+    pub fn held(self) -> vec4 {
         let (lo, hi) = self.boxed_all()
         vec4(0.5 * (lo + hi), 0.5 * length(hi - lo))
     }
 
     /// Each instance's local eye position and local camera-forward vector (`8` words per instance)
     /// so `box_fs` and `plane_fs` compute linear depth with one dot product and zero `places` reads.
-    fn eyes_in_each(self, eye: vec3, forward: vec3) -> Vec<u32> {
+    pub fn eyes_in_each(self, eye: vec3, forward: vec3) -> Vec<u32> {
         var out: Vec<u32> = Vec::new()
         for i in 0..self.count {
             let o = i * PLACE_WORDS
@@ -3171,7 +1473,7 @@ impl Store {
     }
 
     /// The eye's place (or the sun's way, `way`) in each instance's space, as words.
-    fn in_each(self, p: vec3, way: bool) -> Vec<u32> {
+    pub fn in_each(self, p: vec3, way: bool) -> Vec<u32> {
         var out: Vec<u32> = Vec::new()
         for i in 0..self.count {
             let o = i * PLACE_WORDS
@@ -3721,7 +2023,7 @@ impl Store {
 
     /// The bricks of the boxes of the store's space listed to be dropped (`forgets`: a kind's
     /// within its edits, `reshaped`, or a kind's freed, `freed`) dropped, a pinned one too.
-    fn forgot(mut self) {
+    pub fn forgot(mut self) {
         if self.edited && self.forgets.len() > 0 {
             self.edited = false
             self.relit = true
@@ -3746,7 +2048,7 @@ impl Store {
 
     /// The frame's jobs made: the kinds' coarsest bricks first, `most` at the most, written as
     /// jobs; the counts emptied.
-    fn pinned(mut self, most: u32) {
+    pub fn pinned(mut self, most: u32) {
         var jobs = self.no_jobs.clone()
         var n: u32 = 0
         while self.pins_sent * PIN_WORDS < u32(self.pins.len()) && n < most {
@@ -3779,7 +2081,7 @@ impl Store {
 
     /// Completes any pending async packed `R16Float` 3D atlas upload on `!features().r16float_storage`
     /// devices before `store_seen`/`store_take` or early-return cadencing runs.
-    fn flush_pack_upload<W: World>(mut self, world: W) {
+    pub fn flush_pack_upload<W: World>(mut self, world: W) {
         if features().r16float_storage || !self.pack_pending {
             return
         }
@@ -3841,7 +2143,7 @@ impl Store {
     /// The frame's jobs taken and baked, each from its kind's own field: listed by kind, each
     /// kind's runs sized by its field's work, each job given a slot, the index made, and the
     /// samples baked.
-    fn baked<W: World>(mut self, _world: W) {
+    pub fn baked<W: World>(mut self, _world: W) {
         self.flush_trees()
         self.ensure_stuff_ready()
         self.flush_tapes()
@@ -3892,7 +2194,7 @@ impl Store {
         }
     }
 
-    fn dispatch_store_parts(mut self, count: u32) {
+    pub fn dispatch_store_parts(mut self, count: u32) {
         let w = kernel_work(store_brick_meta_cs.bind(op: 2, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: 0, most: count, ax: self.ax, ay: self.ay, atlas: self.atlas, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues))
         let max_inv = max(u32(f32(limits().step_work) * 1000.0 * 0.45 / (f32(w) + 250.0)), 64)
         let step_jobs = max(max_inv / 8, 1)
@@ -3919,7 +2221,7 @@ impl Store {
     }
 
     /// The first sum of a kind's weight under way let go (`said`).
-    fn mass_dropped(mut self) {
+    pub fn mass_dropped(mut self) {
         let _ = self.mass_reads.remove(0)
         let _ = self.mass_bufs.remove(0)
         let _ = self.mass_kinds.remove(0)
@@ -4013,7 +2315,7 @@ impl Store {
 /// A pass of the store over a world's things (`World::each`): as `Store::doing` says, each
 /// thing's kind measured (`Store::measured`) or each thing placed (`Store::placed`).
 impl Things for Store {
-    fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
+    pub fn thing<M: Field<Substance> + StateHash + Physical>(mut self, i: u32, field: M, body: u32, join: f32) {
         if self.doing == MEASURING {
             self.measured(i, field, body, join)
             return

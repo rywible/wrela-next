@@ -1,0 +1,1978 @@
+// GPU render passes, multi-target outputs, blend modes, and pass commands (`std::gpu::passes`).
+
+use std::abi::{
+    COMPARE_ALWAYS, COMPARE_EQUAL, COMPARE_GREATER, COMPARE_GREATER_EQUAL, COMPARE_LESS,
+    COMPARE_LESS_EQUAL, COMPARE_NEVER, COMPARE_NOT_EQUAL, FORMAT_DEPTH32FLOAT, FORMAT_R16FLOAT,
+    FORMAT_R16FLOAT_BYTES, FORMAT_R32FLOAT, FORMAT_R32FLOAT_BYTES, FORMAT_R32UINT,
+    FORMAT_R32UINT_BYTES, FORMAT_RG16FLOAT, FORMAT_RG16FLOAT_BYTES, FORMAT_RGBA16FLOAT,
+    FORMAT_RGBA16FLOAT_BYTES, FORMAT_RGBA8UNORM, FORMAT_RGBA8UNORM_BYTES, FORMAT_R8UNORM,
+    FORMAT_R8UNORM_BYTES, FORMAT_RG8UNORM, FORMAT_RG8UNORM_BYTES, FORMAT_RGB10A2UNORM,
+    FORMAT_RGB10A2UNORM_BYTES, FORMAT_RG32FLOAT, FORMAT_RG32FLOAT_BYTES, FORMAT_RGBA32FLOAT,
+    FORMAT_RGBA32FLOAT_BYTES, FORMAT_RG32UINT, FORMAT_RG32UINT_BYTES, FORMAT_RG11B10UFLOAT,
+    FORMAT_RG11B10UFLOAT_BYTES, FORMAT_BC1_RGBA_UNORM, FORMAT_BC1_RGBA_UNORM_BYTES,
+    FORMAT_BC4_R_UNORM, FORMAT_BC4_R_UNORM_BYTES, FORMAT_BC5_RG_UNORM, FORMAT_BC5_RG_UNORM_BYTES,
+    FORMAT_BC7_RGBA_UNORM, FORMAT_BC7_RGBA_UNORM_BYTES, FORMAT_ETC2_RGB8UNORM,
+    FORMAT_ETC2_RGB8UNORM_BYTES, FORMAT_ASTC_4X4_UNORM, FORMAT_ASTC_4X4_UNORM_BYTES, KIND_2D,
+    KIND_3D, KIND_ARRAY, KIND_CUBE, MAX_LAYERS, MAX_TEXTURE_3D, PASS_COLOR_DONT_CARE_SHIFT,
+    PASS_DEPTH_DONT_CARE, TEXTURE_TRANSIENT, TEXTURE_WRITABLE, FORMAT_DEPTH32FLOAT_BYTES,
+}
+use std::io::{IoError, Pending, next_request}
+use std::mem::{Drop, gpu_count, own_gpu_count, set_gpu_count, size_of}
+
+use std::gpu::{
+    Astc4x4, Bc1, Bc4, Bc5, Bc7, BufferHandle, ClipPosition, Cull, Depth, DepthBias, Etc2Rgb8, Features, Filtered, Flat, Format, FragCoord, FragmentShader, Gamut, GlobalId, GpuBuffer, GpuField, GpuSpan, GpuSpanMut, InstanceIndex, Kernel, LANE_WORK_LEAST, Limits, LocalId, Memory, Over, PrimitiveIndex, R16Float, R32Float, R32Uint, R8, RenderPass, Rg11b10Float, Rg16Float, Rg32Float, Rg32Uint, Rg8, Rgb10a2, Rgba16Float, Rgba32Float, Rgba8, Screen, ScreenPass, Slots, Storage, SubgroupInvocation, SubgroupSize, TEXTURES, Target, VertexIndex, VertexShader, WithDepth, WorkgroupId, begin_screen_pass, buffer, buffer_bytes, buffer_of, copy, count_memory, device_epoch, discard, dispatch, draw, draw_multi, features, headroom, kernel_work, limit, limits, memory, present, screen, screen_is, write,
+}
+use std::gpu::textures::{
+    Address, Compare, ComparisonSampler, Cubemap, DepthTexture, DepthTextureArray, Filter, Sampler, SamplerHandle, StoreOp, TEXTURE_WRITE_BYTES, TexelPlace, TexelSource, TexelTarget, Texture, Texture3d, Texture3dHandle, TextureArray, TextureLayer, TextureLayerMut, TextureLevel, TextureLevelMut, TextureRead, TextureStep, array_gather, array_load, array_sample, array_sample_grad, array_sample_level, blocks, check_layers, check_texture_size, colour_bytes, comparison_sampler, copy_buffer_to_texture, copy_buffer_to_texture3d_slice, copy_buffer_to_texture_command, copy_texture, copy_texture_command, copy_texture_to_buffer, copy_texture_to_buffer_command, create_sampler, create_texture_of, cube_sample, cube_sample_level, cubemap, depth_array_compare, depth_array_compare_level, depth_array_gather, depth_array_gather_compare, depth_array_load, depth_gather, depth_gather_compare, depth_load, depth_texture, depth_texture_array, destroy_sampler, destroy_texture, drop_texture, layered_of, level_side, mip_levels, mip_step_height, mip_step_load, mip_step_sample, mip_step_width, new_texture, padded_row, padded_rows, read, read_buffer_command, read_settled, read_settled_command, read_texture, record_to_buffer, row_bytes, sampler, texture, texture3d, texture3d_handle_load, texture3d_handle_sample_level, texture3d_load, texture3d_sample_level, texture3d_sampled, texture_array, texture_bytes, texture_depth, texture_gather, texture_height, texture_layers, texture_levels, texture_load, texture_of, texture_sample, texture_sample_bias, texture_sample_compare, texture_sample_compare_level, texture_sample_grad, texture_sample_level, texture_width, timed, timed_command, transient_depth_texture, transient_texture, writable_cubemap, writable_texture, writable_texture_array, write_rows, write_texture_rows,
+}
+
+/// An open pass that draws into a texture: what `begin_pass` gives. It borrows its target until
+/// `end()`, so the pass's draws can't bind it.
+pub borrow struct Pass<F: Target> {
+    pub target: mut Texture<F>,
+}
+
+impl<F: Target> Pass<F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<F: Target> RenderPass for Pass<F> {}
+
+/// An open pass with a colour target and a depth target.
+pub borrow struct DepthPass<F: Target> {
+    pub target: mut Texture<F>,
+    pub depth: mut DepthTexture,
+}
+
+impl<F: Target> DepthPass<F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<F: Target> RenderPass for DepthPass<F> {}
+
+/// An open pass that draws only depths, into its depth target (a shadow map).
+pub borrow struct DepthOnlyPass {
+    pub depth: mut DepthTexture,
+}
+
+impl DepthOnlyPass {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl RenderPass for DepthOnlyPass {}
+
+/// An open pass on the screen with a depth target.
+pub borrow struct ScreenDepthPass {
+    pub depth: mut DepthTexture,
+}
+
+impl ScreenDepthPass {
+    /// Ends the pass and shows it.
+    pub fn present(self) {
+        present()
+    }
+}
+
+impl RenderPass for ScreenDepthPass {}
+
+/// An open pass that draws into one layer of an array (or a cube's face): `begin_layer_pass`,
+/// `begin_face_pass`.
+pub borrow struct LayerPass<F: Target> {
+    pub target: mut TextureArray<F>,
+}
+
+impl<F: Target> LayerPass<F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<F: Target> RenderPass for LayerPass<F> {}
+
+/// An open pass that draws into four distinct layers of one texture array at once
+/// (`begin_array_pass4`).
+pub borrow struct ArrayPass4<F: Target> {
+    pub target: mut TextureArray<F>,
+}
+
+impl<F: Target> ArrayPass4<F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<F: Target> RenderPass for ArrayPass4<F> {}
+
+/// An open pass into one layer of an array (or a cube's face), with a depth target.
+pub borrow struct LayerDepthPass<F: Target> {
+    pub target: mut TextureArray<F>,
+    pub depth: mut DepthTexture,
+}
+
+impl<F: Target> LayerDepthPass<F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<F: Target> RenderPass for LayerDepthPass<F> {}
+
+/// An open pass that draws only depths, into one layer of a depth array (a shadow cascade).
+pub borrow struct DepthLayerPass {
+    pub depth: mut DepthTextureArray,
+}
+
+impl DepthLayerPass {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl RenderPass for DepthLayerPass {}
+
+/// An open pass that draws into two textures at once: its fragment shader returns a
+/// `Targets2` of their colours (a G-buffer's, a colour and its motion).
+pub borrow struct Pass2<A: Target, B: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+}
+
+/// An open pass into two textures and a depth target.
+pub borrow struct DepthPass2<A: Target, B: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub depth: mut DepthTexture,
+}
+
+/// An open pass into three textures.
+pub borrow struct Pass3<A: Target, B: Target, C: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+}
+
+/// An open pass into three textures and a depth target.
+pub borrow struct DepthPass3<A: Target, B: Target, C: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub depth: mut DepthTexture,
+}
+
+/// An open pass into four textures.
+pub borrow struct Pass4<A: Target, B: Target, C: Target, D: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+}
+
+/// An open pass into four textures and a depth target.
+pub borrow struct DepthPass4<A: Target, B: Target, C: Target, D: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub depth: mut DepthTexture,
+}
+
+/// An open pass into five textures.
+pub borrow struct Pass5<A: Target, B: Target, C: Target, D: Target, E: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+}
+
+/// An open pass into five textures and a depth target.
+pub borrow struct DepthPass5<A: Target, B: Target, C: Target, D: Target, E: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+    pub depth: mut DepthTexture,
+}
+
+/// An open pass into six textures.
+pub borrow struct Pass6<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+    pub sixth: mut Texture<F>,
+}
+
+/// An open pass into six textures and a depth target.
+pub borrow struct DepthPass6<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+    pub sixth: mut Texture<F>,
+    pub depth: mut DepthTexture,
+}
+
+/// An open pass into seven textures.
+pub borrow struct Pass7<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+    pub sixth: mut Texture<F>,
+    pub seventh: mut Texture<G>,
+}
+
+/// An open pass into seven textures and a depth target.
+pub borrow struct DepthPass7<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+    pub sixth: mut Texture<F>,
+    pub seventh: mut Texture<G>,
+    pub depth: mut DepthTexture,
+}
+
+/// An open pass into eight textures.
+pub borrow struct Pass8<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+    pub sixth: mut Texture<F>,
+    pub seventh: mut Texture<G>,
+    pub eighth: mut Texture<H>,
+}
+
+/// An open pass into eight textures and a depth target.
+pub borrow struct DepthPass8<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target> {
+    pub first: mut Texture<A>,
+    pub second: mut Texture<B>,
+    pub third: mut Texture<C>,
+    pub fourth: mut Texture<D>,
+    pub fifth: mut Texture<E>,
+    pub sixth: mut Texture<F>,
+    pub seventh: mut Texture<G>,
+    pub eighth: mut Texture<H>,
+    pub depth: mut DepthTexture,
+}
+
+impl<A: Target, B: Target> Pass2<A, B> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target> DepthPass2<A, B> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target> Pass3<A, B, C> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target> DepthPass3<A, B, C> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target> Pass4<A, B, C, D> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target> DepthPass4<A, B, C, D> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target> Pass5<A, B, C, D, E> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target> DepthPass5<A, B, C, D, E> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target> Pass6<A, B, C, D, E, F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target> DepthPass6<A, B, C, D, E, F> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target> Pass7<A, B, C, D, E, F, G> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target> DepthPass7<A, B, C, D, E, F, G> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target> Pass8<A, B, C, D, E, F, G, H> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target> DepthPass8<A, B, C, D, E, F, G, H> {
+    /// Ends the pass.
+    pub fn end(self) {
+        end_pass_command()
+    }
+}
+
+impl<A: Target, B: Target> RenderPass for Pass2<A, B> {}
+
+impl<A: Target, B: Target> RenderPass for DepthPass2<A, B> {}
+
+impl<A: Target, B: Target, C: Target> RenderPass for Pass3<A, B, C> {}
+
+impl<A: Target, B: Target, C: Target> RenderPass for DepthPass3<A, B, C> {}
+
+impl<A: Target, B: Target, C: Target, D: Target> RenderPass for Pass4<A, B, C, D> {}
+
+impl<A: Target, B: Target, C: Target, D: Target> RenderPass for DepthPass4<A, B, C, D> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target> RenderPass for Pass5<A, B, C, D, E> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target> RenderPass for DepthPass5<A, B, C, D, E> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target> RenderPass for Pass6<A, B, C, D, E, F> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target> RenderPass for DepthPass6<A, B, C, D, E, F> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target> RenderPass for Pass7<A, B, C, D, E, F, G> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target> RenderPass for DepthPass7<A, B, C, D, E, F, G> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target> RenderPass for Pass8<A, B, C, D, E, F, G, H> {}
+
+impl<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target> RenderPass for DepthPass8<A, B, C, D, E, F, G, H> {}
+
+/// A fragment shader's colours for a pass of two targets (`begin_pass2`), in target order: each
+/// a `vec4`, a `vec3`, a `vec2` or an `f32` for a float target, a `u32` or `vec2u` for an
+/// integer one, as the target's format takes.
+pub struct Targets2<A, B>: Copy {
+    pub first: A,
+    pub second: B,
+}
+
+/// A fragment shader's colours for a pass of three targets.
+pub struct Targets3<A, B, C>: Copy {
+    pub first: A,
+    pub second: B,
+    pub third: C,
+}
+
+/// A fragment shader's colours for a pass of four targets.
+pub struct Targets4<A, B, C, D>: Copy {
+    pub first: A,
+    pub second: B,
+    pub third: C,
+    pub fourth: D,
+}
+
+/// A fragment shader's colours for a pass of five targets.
+pub struct Targets5<A, B, C, D, E>: Copy {
+    pub first: A,
+    pub second: B,
+    pub third: C,
+    pub fourth: D,
+    pub fifth: E,
+}
+
+/// A fragment shader's colours for a pass of six targets.
+pub struct Targets6<A, B, C, D, E, F>: Copy {
+    pub first: A,
+    pub second: B,
+    pub third: C,
+    pub fourth: D,
+    pub fifth: E,
+    pub sixth: F,
+}
+
+/// A fragment shader's colours for a pass of seven targets.
+pub struct Targets7<A, B, C, D, E, F, G>: Copy {
+    pub first: A,
+    pub second: B,
+    pub third: C,
+    pub fourth: D,
+    pub fifth: E,
+    pub sixth: F,
+    pub seventh: G,
+}
+
+/// A fragment shader's colours for a pass of eight targets.
+pub struct Targets8<A, B, C, D, E, F, G, H>: Copy {
+    pub first: A,
+    pub second: B,
+    pub third: C,
+    pub fourth: D,
+    pub fifth: E,
+    pub sixth: F,
+    pub seventh: G,
+    pub eighth: H,
+}
+
+/// How a draw's colour meets what's in its target, as WebGPU's blend states define them: part
+/// of the draw's pipeline, so a build-time constant (`draw(..., blend: Blend::Add)`).
+pub enum Blend: Copy {
+    /// It replaces what's there (the default).
+    Replace,
+    /// Straight alpha over what's there: colour `src × src.a + dst × (1 − src.a)`, alpha
+    /// `src.a + dst.a × (1 − src.a)`. What a fragment shader returning `Over` gets.
+    Over,
+    /// Premultiplied alpha: colour `src + dst × (1 − src.a)`, alpha likewise.
+    Premultiplied,
+    /// `src + dst`, each channel: light that adds, accumulation.
+    Add,
+    /// `src × dst`, each channel: what's there darkened, transmittance.
+    Multiply,
+    /// The least of each channel.
+    Min,
+    /// The greatest of each channel.
+    Max,
+}
+
+/// The pass attachment that isn't there.
+pub const NO_TARGET: u32 = 4294967295
+/// The pass attachment that is the screen.
+pub const SCREEN_TARGET: u32 = 4294967294
+
+/// Starts a pass that draws into level `level` of `target`: cleared to `clear` (its first
+/// channels, for a format of fewer), or keeping what's there.
+pub fn begin_pass<F: Target>(
+    target: mut Texture<F>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    level: u32 = 0,
+) -> Pass<F> {
+    if level >= target.levels {
+        panic("begin_pass: the target has no such level")
+    }
+    begin1(target.handle, level, 0, clear, keep)
+    Pass { target: mut target }
+}
+
+/// Starts a pass that draws into level `level` of `target`, keeping each fragment nearer than
+/// what `depth` holds. The two must be the same size. Depths are cleared to `clear_depth`, or
+/// kept. A pass that keeps both may `join` the pass before it, if that one ended right before it
+/// on the same targets: the host may run the two as one (on a tile-based GPU, the targets aren't
+/// stored and loaded again between them), which pays when this one is light; its timing alone
+/// (the serial mode) is its own.
+pub fn begin_pass_with_depth<F: Target>(
+    target: mut Texture<F>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+    level: u32 = 0,
+    store_depth: StoreOp = StoreOp::Store,
+) -> DepthPass<F> {
+    if level >= target.levels {
+        panic("begin_pass_with_depth: the target has no such level")
+    }
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin1(target.handle, level, 0, clear, keep, depth.handle, clear_depth, keep_depth, flags)
+    DepthPass { target: mut target, depth: mut depth }
+}
+
+/// Starts a pass that draws only depths into `depth` (its draws' fragment colours go nowhere).
+pub fn begin_depth_pass(
+    depth: mut DepthTexture,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+) -> DepthOnlyPass {
+    begin_pass0_command(
+        count: 0,
+        join: 0,
+        depth: depth.handle,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+    DepthOnlyPass { depth: mut depth }
+}
+
+/// Starts a pass that draws only depths into layer `layer` of `depth` (a shadow cascade).
+pub fn begin_depth_layer_pass(
+    depth: mut DepthTextureArray,
+    layer: u32,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+) -> DepthLayerPass {
+    if layer >= depth.layers {
+        panic("begin_depth_layer_pass: the array has no such layer")
+    }
+    begin_pass0_command(
+        count: 0,
+        join: 0,
+        depth: depth.handle,
+        depth_layer: layer,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+    DepthLayerPass { depth: mut depth }
+}
+
+/// Starts a pass that draws into level `level` of layer `layer` of `target`.
+pub fn begin_layer_pass<F: Target>(
+    target: mut TextureArray<F>,
+    layer: u32,
+    level: u32 = 0,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> LayerPass<F> {
+    if layer >= target.layers || level >= target.levels {
+        panic("begin_layer_pass: the array has no such layer or level")
+    }
+    begin1(target.handle, level, layer, clear, keep)
+    LayerPass { target: mut target }
+}
+
+/// Starts a pass into level `level` of layer `layer` of `target`, with `depth` (its size).
+pub fn begin_layer_pass_with_depth<F: Target>(
+    target: mut TextureArray<F>,
+    layer: u32,
+    depth: mut DepthTexture,
+    level: u32 = 0,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+) -> LayerDepthPass<F> {
+    if layer >= target.layers || level >= target.levels {
+        panic("begin_layer_pass_with_depth: the array has no such layer or level")
+    }
+    begin1(target.handle, level, layer, clear, keep, depth.handle, clear_depth, keep_depth)
+    LayerDepthPass { target: mut target, depth: mut depth }
+}
+
+/// Starts a pass that draws into level `level` of face `face` of `target` (+x, -x, +y, -y, +z,
+/// -z): a reflection probe's face.
+pub fn begin_face_pass<F: Target>(
+    target: mut Cubemap<F>,
+    face: u32,
+    level: u32 = 0,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> LayerPass<F> {
+    begin_layer_pass(mut target.array, face, level, clear, keep)
+}
+
+/// Starts a pass into level `level` of face `face` of `target`, with `depth` (its size).
+pub fn begin_face_pass_with_depth<F: Target>(
+    target: mut Cubemap<F>,
+    face: u32,
+    depth: mut DepthTexture,
+    level: u32 = 0,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+) -> LayerDepthPass<F> {
+    begin_layer_pass_with_depth(mut target.array, face, mut depth, level, clear, keep, clear_depth)
+}
+
+/// Starts a pass that draws into two textures at once, each cleared to `clear` or kept. The
+/// targets are the same size, and their bytes a texel as attachments are within WebGPU's 32
+/// (the compiler counts them, E0602: `rgba16float` costs 8, `rgba32float` 16, `r32uint` 4).
+pub fn begin_pass2<A: Target, B: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> Pass2<A, B> {
+    begin2(first.handle, second.handle, clear, keep)
+    Pass2 { first: mut first, second: mut second }
+}
+
+/// Starts a pass into two textures with a depth target.
+pub fn begin_pass2_with_depth<A: Target, B: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
+) -> DepthPass2<A, B> {
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin2(first.handle, second.handle, clear, keep, depth.handle, clear_depth, keep_depth, flags)
+    DepthPass2 { first: mut first, second: mut second, depth: mut depth }
+}
+
+/// Starts a pass that draws into three textures at once.
+pub fn begin_pass3<A: Target, B: Target, C: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> Pass3<A, B, C> {
+    begin3(first.handle, second.handle, third.handle, clear, keep)
+    Pass3 { first: mut first, second: mut second, third: mut third }
+}
+
+/// Starts a pass into three textures with a depth target.
+pub fn begin_pass3_with_depth<A: Target, B: Target, C: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
+) -> DepthPass3<A, B, C> {
+    let (a, b, c) = (first.handle, second.handle, third.handle)
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin3(a, b, c, clear, keep, depth.handle, clear_depth, keep_depth, flags)
+    DepthPass3 { first: mut first, second: mut second, third: mut third, depth: mut depth }
+}
+
+/// Starts a pass that draws into four distinct layers of `target` at once.
+pub fn begin_array_pass4<F: Target>(
+    target: mut TextureArray<F>,
+    layer0: u32,
+    layer1: u32,
+    layer2: u32,
+    layer3: u32,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> ArrayPass4<F> {
+    if layer0 >= target.layers || layer1 >= target.layers || layer2 >= target.layers || layer3 >= target.layers {
+        panic("begin_array_pass4: the array has no such layer")
+    }
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass4_command(
+        count: 4,
+        join: 0,
+        t0: target.handle,
+        level0: 0,
+        layer0: layer0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: target.handle,
+        level1: 0,
+        layer1: layer1,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: target.handle,
+        level2: 0,
+        layer2: layer2,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        t3: target.handle,
+        level3: 0,
+        layer3: layer3,
+        keep3: k,
+        r3: x,
+        g3: y,
+        b3: z,
+        a3: w,
+        depth: NO_TARGET,
+        depth_layer: 0,
+        keep_depth: 0,
+        clear_depth: 1.0,
+    )
+    ArrayPass4 { target: mut target }
+}
+
+/// Starts a pass that draws into four textures at once.
+pub fn begin_pass4<A: Target, B: Target, C: Target, D: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> Pass4<A, B, C, D> {
+    begin4(first.handle, second.handle, third.handle, fourth.handle, clear, keep)
+    Pass4 { first: mut first, second: mut second, third: mut third, fourth: mut fourth }
+}
+
+/// Starts a pass into four textures with a depth target.
+pub fn begin_pass4_with_depth<A: Target, B: Target, C: Target, D: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
+) -> DepthPass4<A, B, C, D> {
+    let (a, b, c, d) = (first.handle, second.handle, third.handle, fourth.handle)
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin4(a, b, c, d, clear, keep, depth.handle, clear_depth, keep_depth, flags)
+    DepthPass4 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        depth: mut depth,
+    }
+}
+
+/// Starts a pass that draws into five textures at once.
+pub fn begin_pass5<A: Target, B: Target, C: Target, D: Target, E: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> Pass5<A, B, C, D, E> {
+    let (t0, t1, t2, t3, t4) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+    )
+    begin5(t0, t1, t2, t3, t4, clear, keep)
+    Pass5 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+    }
+}
+
+/// Starts a pass into five textures with a depth target.
+pub fn begin_pass5_with_depth<A: Target, B: Target, C: Target, D: Target, E: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+    store_depth: StoreOp = StoreOp::Store,
+) -> DepthPass5<A, B, C, D, E> {
+    let (t0, t1, t2, t3, t4) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+    )
+    let flags = u32(join) | (if store_depth == StoreOp::DontCare { PASS_DEPTH_DONT_CARE } else { 0 })
+    begin5(t0, t1, t2, t3, t4, clear, keep, depth.handle, clear_depth, keep_depth, flags)
+    DepthPass5 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+        depth: mut depth,
+    }
+}
+
+/// Starts a pass that draws into six textures at once.
+pub fn begin_pass6<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    sixth: mut Texture<F>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> Pass6<A, B, C, D, E, F> {
+    let (t0, t1, t2, t3, t4, t5) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+        sixth.handle,
+    )
+    begin6(t0, t1, t2, t3, t4, t5, clear, keep)
+    Pass6 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+        sixth: mut sixth,
+    }
+}
+
+/// Starts a pass into six textures with a depth target.
+pub fn begin_pass6_with_depth<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    sixth: mut Texture<F>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+) -> DepthPass6<A, B, C, D, E, F> {
+    let (t0, t1, t2, t3, t4, t5) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+        sixth.handle,
+    )
+    begin6(t0, t1, t2, t3, t4, t5, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    DepthPass6 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+        sixth: mut sixth,
+        depth: mut depth,
+    }
+}
+
+/// Starts a pass that draws into seven textures at once.
+pub fn begin_pass7<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    sixth: mut Texture<F>,
+    seventh: mut Texture<G>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> Pass7<A, B, C, D, E, F, G> {
+    let (t0, t1, t2, t3, t4, t5, t6) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+        sixth.handle,
+        seventh.handle,
+    )
+    begin7(t0, t1, t2, t3, t4, t5, t6, clear, keep)
+    Pass7 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+        sixth: mut sixth,
+        seventh: mut seventh,
+    }
+}
+
+/// Starts a pass into seven textures with a depth target.
+pub fn begin_pass7_with_depth<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    sixth: mut Texture<F>,
+    seventh: mut Texture<G>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+) -> DepthPass7<A, B, C, D, E, F, G> {
+    let (t0, t1, t2, t3, t4, t5, t6) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+        sixth.handle,
+        seventh.handle,
+    )
+    begin7(t0, t1, t2, t3, t4, t5, t6, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    DepthPass7 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+        sixth: mut sixth,
+        seventh: mut seventh,
+        depth: mut depth,
+    }
+}
+
+/// Starts a pass that draws into eight textures at once.
+pub fn begin_pass8<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    sixth: mut Texture<F>,
+    seventh: mut Texture<G>,
+    eighth: mut Texture<H>,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+) -> Pass8<A, B, C, D, E, F, G, H> {
+    let (t0, t1, t2, t3, t4, t5, t6, t7) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+        sixth.handle,
+        seventh.handle,
+        eighth.handle,
+    )
+    begin8(t0, t1, t2, t3, t4, t5, t6, t7, clear, keep)
+    Pass8 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+        sixth: mut sixth,
+        seventh: mut seventh,
+        eighth: mut eighth,
+    }
+}
+
+/// Starts a pass into eight textures with a depth target.
+pub fn begin_pass8_with_depth<A: Target, B: Target, C: Target, D: Target, E: Target, F: Target, G: Target, H: Target>(
+    first: mut Texture<A>,
+    second: mut Texture<B>,
+    third: mut Texture<C>,
+    fourth: mut Texture<D>,
+    fifth: mut Texture<E>,
+    sixth: mut Texture<F>,
+    seventh: mut Texture<G>,
+    eighth: mut Texture<H>,
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    keep: bool = false,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+) -> DepthPass8<A, B, C, D, E, F, G, H> {
+    let (t0, t1, t2, t3, t4, t5, t6, t7) = (
+        first.handle,
+        second.handle,
+        third.handle,
+        fourth.handle,
+        fifth.handle,
+        sixth.handle,
+        seventh.handle,
+        eighth.handle,
+    )
+    begin8(t0, t1, t2, t3, t4, t5, t6, t7, clear, keep, depth.handle, clear_depth, keep_depth, join)
+    DepthPass8 {
+        first: mut first,
+        second: mut second,
+        third: mut third,
+        fourth: mut fourth,
+        fifth: mut fifth,
+        sixth: mut sixth,
+        seventh: mut seventh,
+        eighth: mut eighth,
+        depth: mut depth,
+    }
+}
+
+/// Starts drawing to the screen, cleared to `clear`, with `depth` as its depth target (the
+/// screen's size). A client's only.
+@client
+pub fn begin_screen_pass_with_depth(
+    depth: mut DepthTexture,
+    clear: vec4 = vec4(0.0, 0.0, 0.0, 1.0),
+    clear_depth: f32 = 1.0,
+) -> ScreenDepthPass {
+    begin1(
+        SCREEN_TARGET,
+        level: 0,
+        layer: 0,
+        clear: clear,
+        keep: false,
+        depth: depth.handle,
+        clear_depth: clear_depth,
+    )
+    ScreenDepthPass { depth: mut depth }
+}
+
+/// Records the start of a pass into one colour target: level `level` of layer `layer` of texture
+/// `t` (or the screen), cleared to `clear` or kept; and depth target `depth` (`NO_TARGET` for
+/// none), cleared to `clear_depth` or kept, which may `join` the pass before it.
+pub fn begin1(
+    t: u32,
+    level: u32,
+    layer: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    flags: u32 = 0,
+) {
+    begin_pass1_command(
+        count: 1,
+        join: flags,
+        t0: t,
+        level0: level,
+        layer0: layer,
+        keep0: u32(keep),
+        r0: clear.x,
+        g0: clear.y,
+        b0: clear.z,
+        a0: clear.w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+/// Records the start of a pass into two colour targets, the level 0 of textures `t0` and `t1`,
+/// each cleared to `clear` or kept, and a depth target as `begin1`'s.
+pub fn begin2(
+    t0: u32,
+    t1: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    flags: u32 = 0,
+) {
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass2_command(
+        count: 2,
+        join: flags,
+        t0: t0,
+        level0: 0,
+        layer0: 0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: t1,
+        level1: 0,
+        layer1: 0,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+/// Records the start of a pass into three colour targets, as `begin2`.
+pub fn begin3(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    flags: u32 = 0,
+) {
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass3_command(
+        count: 3,
+        join: flags,
+        t0: t0,
+        level0: 0,
+        layer0: 0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: t1,
+        level1: 0,
+        layer1: 0,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: t2,
+        level2: 0,
+        layer2: 0,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+/// Records the start of a pass into four colour targets, as `begin2`.
+pub fn begin4(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    flags: u32 = 0,
+) {
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass4_command(
+        count: 4,
+        join: flags,
+        t0: t0,
+        level0: 0,
+        layer0: 0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: t1,
+        level1: 0,
+        layer1: 0,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: t2,
+        level2: 0,
+        layer2: 0,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        t3: t3,
+        level3: 0,
+        layer3: 0,
+        keep3: k,
+        r3: x,
+        g3: y,
+        b3: z,
+        a3: w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+/// Records the start of a pass into five colour targets, as `begin2`.
+pub fn begin5(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    t4: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    flags: u32 = 0,
+) {
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass5_command(
+        count: 5,
+        join: flags,
+        t0: t0,
+        level0: 0,
+        layer0: 0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: t1,
+        level1: 0,
+        layer1: 0,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: t2,
+        level2: 0,
+        layer2: 0,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        t3: t3,
+        level3: 0,
+        layer3: 0,
+        keep3: k,
+        r3: x,
+        g3: y,
+        b3: z,
+        a3: w,
+        t4: t4,
+        level4: 0,
+        layer4: 0,
+        keep4: k,
+        r4: x,
+        g4: y,
+        b4: z,
+        a4: w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+/// Records the start of a pass into six colour targets, as `begin2`.
+pub fn begin6(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    t4: u32,
+    t5: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+) {
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass6_command(
+        count: 6,
+        join: u32(join),
+        t0: t0,
+        level0: 0,
+        layer0: 0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: t1,
+        level1: 0,
+        layer1: 0,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: t2,
+        level2: 0,
+        layer2: 0,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        t3: t3,
+        level3: 0,
+        layer3: 0,
+        keep3: k,
+        r3: x,
+        g3: y,
+        b3: z,
+        a3: w,
+        t4: t4,
+        level4: 0,
+        layer4: 0,
+        keep4: k,
+        r4: x,
+        g4: y,
+        b4: z,
+        a4: w,
+        t5: t5,
+        level5: 0,
+        layer5: 0,
+        keep5: k,
+        r5: x,
+        g5: y,
+        b5: z,
+        a5: w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+/// Records the start of a pass into seven colour targets, as `begin2`.
+pub fn begin7(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    t4: u32,
+    t5: u32,
+    t6: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+) {
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass7_command(
+        count: 7,
+        join: u32(join),
+        t0: t0,
+        level0: 0,
+        layer0: 0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: t1,
+        level1: 0,
+        layer1: 0,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: t2,
+        level2: 0,
+        layer2: 0,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        t3: t3,
+        level3: 0,
+        layer3: 0,
+        keep3: k,
+        r3: x,
+        g3: y,
+        b3: z,
+        a3: w,
+        t4: t4,
+        level4: 0,
+        layer4: 0,
+        keep4: k,
+        r4: x,
+        g4: y,
+        b4: z,
+        a4: w,
+        t5: t5,
+        level5: 0,
+        layer5: 0,
+        keep5: k,
+        r5: x,
+        g5: y,
+        b5: z,
+        a5: w,
+        t6: t6,
+        level6: 0,
+        layer6: 0,
+        keep6: k,
+        r6: x,
+        g6: y,
+        b6: z,
+        a6: w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+/// Records the start of a pass into eight colour targets, as `begin2`.
+pub fn begin8(
+    t0: u32,
+    t1: u32,
+    t2: u32,
+    t3: u32,
+    t4: u32,
+    t5: u32,
+    t6: u32,
+    t7: u32,
+    clear: vec4,
+    keep: bool,
+    depth: u32 = NO_TARGET,
+    clear_depth: f32 = 1.0,
+    keep_depth: bool = false,
+    join: bool = false,
+) {
+    let k = u32(keep)
+    let (x, y, z, w) = (clear.x, clear.y, clear.z, clear.w)
+    begin_pass8_command(
+        count: 8,
+        join: u32(join),
+        t0: t0,
+        level0: 0,
+        layer0: 0,
+        keep0: k,
+        r0: x,
+        g0: y,
+        b0: z,
+        a0: w,
+        t1: t1,
+        level1: 0,
+        layer1: 0,
+        keep1: k,
+        r1: x,
+        g1: y,
+        b1: z,
+        a1: w,
+        t2: t2,
+        level2: 0,
+        layer2: 0,
+        keep2: k,
+        r2: x,
+        g2: y,
+        b2: z,
+        a2: w,
+        t3: t3,
+        level3: 0,
+        layer3: 0,
+        keep3: k,
+        r3: x,
+        g3: y,
+        b3: z,
+        a3: w,
+        t4: t4,
+        level4: 0,
+        layer4: 0,
+        keep4: k,
+        r4: x,
+        g4: y,
+        b4: z,
+        a4: w,
+        t5: t5,
+        level5: 0,
+        layer5: 0,
+        keep5: k,
+        r5: x,
+        g5: y,
+        b5: z,
+        a5: w,
+        t6: t6,
+        level6: 0,
+        layer6: 0,
+        keep6: k,
+        r6: x,
+        g6: y,
+        b6: z,
+        a6: w,
+        t7: t7,
+        level7: 0,
+        layer7: 0,
+        keep7: k,
+        r7: x,
+        g7: y,
+        b7: z,
+        a7: w,
+        depth: depth,
+        depth_layer: 0,
+        keep_depth: u32(keep_depth),
+        clear_depth: clear_depth,
+    )
+}
+
+
+@intrinsic
+pub fn begin_pass0_command(
+    count: u32,
+    join: u32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass1_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass2_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    t1: u32,
+    level1: u32,
+    layer1: u32,
+    keep1: u32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass3_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    t1: u32,
+    level1: u32,
+    layer1: u32,
+    keep1: u32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    t2: u32,
+    level2: u32,
+    layer2: u32,
+    keep2: u32,
+    r2: f32,
+    g2: f32,
+    b2: f32,
+    a2: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass4_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    t1: u32,
+    level1: u32,
+    layer1: u32,
+    keep1: u32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    t2: u32,
+    level2: u32,
+    layer2: u32,
+    keep2: u32,
+    r2: f32,
+    g2: f32,
+    b2: f32,
+    a2: f32,
+    t3: u32,
+    level3: u32,
+    layer3: u32,
+    keep3: u32,
+    r3: f32,
+    g3: f32,
+    b3: f32,
+    a3: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass5_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    t1: u32,
+    level1: u32,
+    layer1: u32,
+    keep1: u32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    t2: u32,
+    level2: u32,
+    layer2: u32,
+    keep2: u32,
+    r2: f32,
+    g2: f32,
+    b2: f32,
+    a2: f32,
+    t3: u32,
+    level3: u32,
+    layer3: u32,
+    keep3: u32,
+    r3: f32,
+    g3: f32,
+    b3: f32,
+    a3: f32,
+    t4: u32,
+    level4: u32,
+    layer4: u32,
+    keep4: u32,
+    r4: f32,
+    g4: f32,
+    b4: f32,
+    a4: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass6_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    t1: u32,
+    level1: u32,
+    layer1: u32,
+    keep1: u32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    t2: u32,
+    level2: u32,
+    layer2: u32,
+    keep2: u32,
+    r2: f32,
+    g2: f32,
+    b2: f32,
+    a2: f32,
+    t3: u32,
+    level3: u32,
+    layer3: u32,
+    keep3: u32,
+    r3: f32,
+    g3: f32,
+    b3: f32,
+    a3: f32,
+    t4: u32,
+    level4: u32,
+    layer4: u32,
+    keep4: u32,
+    r4: f32,
+    g4: f32,
+    b4: f32,
+    a4: f32,
+    t5: u32,
+    level5: u32,
+    layer5: u32,
+    keep5: u32,
+    r5: f32,
+    g5: f32,
+    b5: f32,
+    a5: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass7_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    t1: u32,
+    level1: u32,
+    layer1: u32,
+    keep1: u32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    t2: u32,
+    level2: u32,
+    layer2: u32,
+    keep2: u32,
+    r2: f32,
+    g2: f32,
+    b2: f32,
+    a2: f32,
+    t3: u32,
+    level3: u32,
+    layer3: u32,
+    keep3: u32,
+    r3: f32,
+    g3: f32,
+    b3: f32,
+    a3: f32,
+    t4: u32,
+    level4: u32,
+    layer4: u32,
+    keep4: u32,
+    r4: f32,
+    g4: f32,
+    b4: f32,
+    a4: f32,
+    t5: u32,
+    level5: u32,
+    layer5: u32,
+    keep5: u32,
+    r5: f32,
+    g5: f32,
+    b5: f32,
+    a5: f32,
+    t6: u32,
+    level6: u32,
+    layer6: u32,
+    keep6: u32,
+    r6: f32,
+    g6: f32,
+    b6: f32,
+    a6: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn begin_pass8_command(
+    count: u32,
+    join: u32,
+    t0: u32,
+    level0: u32,
+    layer0: u32,
+    keep0: u32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    t1: u32,
+    level1: u32,
+    layer1: u32,
+    keep1: u32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    t2: u32,
+    level2: u32,
+    layer2: u32,
+    keep2: u32,
+    r2: f32,
+    g2: f32,
+    b2: f32,
+    a2: f32,
+    t3: u32,
+    level3: u32,
+    layer3: u32,
+    keep3: u32,
+    r3: f32,
+    g3: f32,
+    b3: f32,
+    a3: f32,
+    t4: u32,
+    level4: u32,
+    layer4: u32,
+    keep4: u32,
+    r4: f32,
+    g4: f32,
+    b4: f32,
+    a4: f32,
+    t5: u32,
+    level5: u32,
+    layer5: u32,
+    keep5: u32,
+    r5: f32,
+    g5: f32,
+    b5: f32,
+    a5: f32,
+    t6: u32,
+    level6: u32,
+    layer6: u32,
+    keep6: u32,
+    r6: f32,
+    g6: f32,
+    b6: f32,
+    a6: f32,
+    t7: u32,
+    level7: u32,
+    layer7: u32,
+    keep7: u32,
+    r7: f32,
+    g7: f32,
+    b7: f32,
+    a7: f32,
+    depth: u32,
+    depth_layer: u32,
+    keep_depth: u32,
+    clear_depth: f32,
+) {}
+
+@intrinsic
+pub fn end_pass_command() {}
+
+@intrinsic
+pub fn scissor_command(x: u32, y: u32, width: u32, height: u32) {}
+
+@intrinsic
+pub fn viewport_command(x: f32, y: f32, width: f32, height: f32, min_depth: f32, max_depth: f32) {}
+
+/// Names the passes and dispatches after it in the hosts' timings, up to the next label, a screen
+/// pass or the frame's end (language.md §18): `label("terrain")` before
+/// `begin_pass_with_depth(...)`. A screen pass takes a label given right before it, and is
+/// `screen pass` otherwise. Before a frame's first label, a pass is `pass` (`screen pass` on the
+/// screen), and a dispatch its kernel's pipeline.
+pub fn label(name: str) {
+    label_command(name)
+}
+
+@intrinsic
+pub fn label_command(name: str) {}
+

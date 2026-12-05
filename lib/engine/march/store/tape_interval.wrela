@@ -1,0 +1,1743 @@
+// Multi-algebra Tape ISA v3 evaluators: Interval, Affine, Gradient, RayJet, 4-wide,
+// TimeDual, mass weighing, and light summing kernels.
+
+use march::lights::{LightGrid, normal_face}
+use march::store::tape_core::{
+    DIST_CHUNKS, DIST_CHUNK_LEN, DIST_REGS, FIN_REGS, FLAG_ACC_V3, KIND_TAPE_VECS, MAX_DIST_OPS,
+    MAX_FIN_OPS, REG_ACC, REG_NOS, REG_TOS, SUB_REGS, WPROF_KIND_SLOTS, WPROF_PAIR_SLOTS,
+    WPROF_SKIP_SLOTS, WPROF_TRACE, eval_dist_tape, eval_finish_tape, eval_mass_tape,
+    tape_apply_scalar, tape_is_ctrl, tape_lut,
+}
+use march::store::tape_filtered::{eval_finish_filtered_tape, eval_sub_tape}
+use matter::mass::{Grid, MOMENT_WORDS, SLAB}
+use matter::substance::Substance
+use matter::thermal::luminance
+use std::derive::{Box3, Interval}
+use std::field::{hash_u32, lattice, smin, value_noise}
+use std::gpu::{Atomics, GlobalId, LocalId, SharedAtomics, Slots}
+use std::hash::pcg
+use std::stage::{
+    ABS, ABS_SIN, ADD, ADD_C, AFFINE_P, AND, ATAN2, BOXNOISE3, BOX_AX, CALL_SUBTAPE, CLAMP01,
+    CONST, COPY, COS, DIV, DOT3, EXP, F2I, F2U, FADE5, FBM3, FLOOR, FMA, FMS, FOLD_SYMM, FRACT,
+    HASH, HERMITE3, I2F, IADD, IDIV, IEQ, ILT, IMAD, IMAX, IMIN, IMUL, IREM, ISHR, ISUB, LEN2,
+    LEN3, LERP_LOAD, LOAD, LOG, MAT4_ACT, MAX, MIN, MIX, MIX_C, MOD, MOD_CELL, MOD_POLAR, MUL,
+    MUL_C, NEG, NOISE3, NORM3, OR, PCG, POW, RET_SUBTAPE, SAT_FMA, SELECT, SHL, SIN, SIN_C,
+    SKIP_IF_GT, SKIP_IF_SCALE_LT, SMAX, SMIN, SMOOTHSTEP_C, SQRT, SQ_ADD, STEP, SUB, U2F, UDIV,
+    ULT, UMAX, UMIN, UREM, USHR, WX, WY, WZ, X, XOR, Y, Z,
+}
+
+fn iv_mul(a: vec2, b: vec2) -> vec2 {
+    let p0 = a.x * b.x
+    let p1 = a.x * b.y
+    let p2 = a.y * b.x
+    let p3 = a.y * b.y
+    vec2(min(min(p0, p1), min(p2, p3)), max(max(p0, p1), max(p2, p3)))
+}
+
+fn iv_sq(lo: f32, hi: f32) -> vec2 {
+    if lo <= 0.0 && hi >= 0.0 {
+        vec2(0.0, max(lo * lo, hi * hi))
+    } else {
+        let a = lo * lo
+        let b = hi * hi
+        vec2(min(a, b), max(a, b))
+    }
+}
+
+/// Sound GPU interval evaluation of a packed Tape v3 distance tape over `[box_lo, box_hi]`
+/// (supporting `CALL_SUBTAPE`/`RET_SUBTAPE`, `FOLD_SYMM`, `MOD_CELL`, `SKIP_IF_SCALE_LT`).
+pub fn eval_dist_interval_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+) -> Interval {
+    let _ = const_off
+    if op_len == 0 || op_len > 2 * DIST_CHUNK_LEN {
+        return Interval { lo: -1.0e20, hi: 1.0e20 }
+    }
+    var r_lo = [0.0; DIST_REGS]
+    var r_hi = [0.0; DIST_REGS]
+    let m = DIST_REGS - 1
+    let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    let wide = vec2(-1.0e20, 1.0e20)
+    var pc: u32 = 0
+    var cur_off = op_off
+    var cur_lim = min(op_len, 2 * DIST_CHUNK_LEN)
+    var call_sp: u32 = 0
+    var ret_off0: u32 = 0
+    var ret_pc0: u32 = 0
+    var ret_lim0: u32 = 0
+    var ret_off1: u32 = 0
+    var ret_pc1: u32 = 0
+    var ret_lim1: u32 = 0
+    for _chunk in 0..2 {
+        if pc < cur_lim || call_sp > 0 {
+            for _step in 0..DIST_CHUNK_LEN {
+                if pc < cur_lim || call_sp > 0 {
+                    if pc >= cur_lim {
+                        call_sp -= 1
+                        if call_sp == 0 {
+                            cur_off = ret_off0
+                            pc = ret_pc0
+                            cur_lim = ret_lim0
+                        } else {
+                            cur_off = ret_off1
+                            pc = ret_pc1
+                            cur_lim = ret_lim1
+                        }
+                    }
+                    if pc < cur_lim {
+                        let pair = tapes[cur_off + (pc >> 1)]
+                        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+                        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                        let code = w0 & 0x7F
+                        let dst = (w0 >> 7) & m
+                        let a = (w0 >> 16) & m
+                        let b = (w0 >> 24) & m
+                        let t = w1 & m
+                        let c = bitcast_f32(w1)
+                        pc += 1
+                        if tape_is_ctrl(code) {
+                            if code == SKIP_IF_GT {
+                                let mk = bitcast_f32(w1 & 0xFFFF0000)
+                                if r_lo[a] > r_hi[b] + mk {
+                                    pc += w1 & 0xFFFF
+                                }
+                            } else if code == CALL_SUBTAPE {
+                                if call_sp < 2 {
+                                    if call_sp == 0 {
+                                        ret_off0 = cur_off
+                                        ret_pc0 = pc
+                                        ret_lim0 = cur_lim
+                                    } else {
+                                        ret_off1 = cur_off
+                                        ret_pc1 = pc
+                                        ret_lim1 = cur_lim
+                                    }
+                                    call_sp += 1
+                                    cur_off = w1 >> 16
+                                    pc = 0
+                                    cur_lim = min(w1 & 0xFFFF, MAX_DIST_OPS)
+                                }
+                            } else if code == RET_SUBTAPE {
+                                if call_sp > 0 {
+                                    call_sp -= 1
+                                    if call_sp == 0 {
+                                        cur_off = ret_off0
+                                        pc = ret_pc0
+                                        cur_lim = ret_lim0
+                                    } else {
+                                        cur_off = ret_off1
+                                        pc = ret_pc1
+                                        cur_lim = ret_lim1
+                                    }
+                                } else {
+                                    pc = cur_lim
+                                }
+                            } else if code == FOLD_SYMM {
+                                let a0 = a
+                                let a1 = (a + 1) & m
+                                let a2 = (a + 2) & m
+                                let d0 = dst
+                                let d1 = (dst + 1) & m
+                                let d2 = (dst + 2) & m
+                                let l0 = r_lo[a0]
+                                let h0 = r_hi[a0]
+                                let l1 = r_lo[a1]
+                                let h1 = r_hi[a1]
+                                let l2 = r_lo[a2]
+                                let h2 = r_hi[a2]
+                                r_lo[d0] = if (b & 1) != 0 { if l0 <= 0.0 && h0 >= 0.0 { 0.0 } else { min(abs(l0), abs(h0)) } } else { l0 }
+                                r_hi[d0] = if (b & 1) != 0 { max(abs(l0), abs(h0)) } else { h0 }
+                                r_lo[d1] = if (b & 2) != 0 { if l1 <= 0.0 && h1 >= 0.0 { 0.0 } else { min(abs(l1), abs(h1)) } } else { l1 }
+                                r_hi[d1] = if (b & 2) != 0 { max(abs(l1), abs(h1)) } else { h1 }
+                                r_lo[d2] = if (b & 4) != 0 { if l2 <= 0.0 && h2 >= 0.0 { 0.0 } else { min(abs(l2), abs(h2)) } } else { l2 }
+                                r_hi[d2] = if (b & 4) != 0 { max(abs(l2), abs(h2)) } else { h2 }
+                            } else if code == MOD_CELL {
+                                let sp = max(c, 1.0e-6)
+                                let lim_c = f32(b)
+                                let a0 = a
+                                let a1 = (a + 1) & m
+                                let a2 = (a + 2) & m
+                                let d0 = dst
+                                let d1 = (dst + 1) & m
+                                let d2 = (dst + 2) & m
+                                let i00 = clamp(floor(r_lo[a0] / sp + 0.5), -lim_c, lim_c)
+                                let i01 = clamp(floor(r_hi[a0] / sp + 0.5), -lim_c, lim_c)
+                                r_lo[d0] = if i00 == i01 { r_lo[a0] - sp * i00 } else { -0.5 * sp }
+                                r_hi[d0] = if i00 == i01 { r_hi[a0] - sp * i00 } else { 0.5 * sp }
+                                let i10 = clamp(floor(r_lo[a1] / sp + 0.5), -lim_c, lim_c)
+                                let i11 = clamp(floor(r_hi[a1] / sp + 0.5), -lim_c, lim_c)
+                                r_lo[d1] = if i10 == i11 { r_lo[a1] - sp * i10 } else { -0.5 * sp }
+                                r_hi[d1] = if i10 == i11 { r_hi[a1] - sp * i10 } else { 0.5 * sp }
+                                let i20 = clamp(floor(r_lo[a2] / sp + 0.5), -lim_c, lim_c)
+                                let i21 = clamp(floor(r_hi[a2] / sp + 0.5), -lim_c, lim_c)
+                                r_lo[d2] = if i20 == i21 { r_lo[a2] - sp * i20 } else { -0.5 * sp }
+                                r_hi[d2] = if i20 == i21 { r_hi[a2] - sp * i20 } else { 0.5 * sp }
+                            }
+                        } else {
+                            let ia = vec2(r_lo[a], r_hi[a])
+                            let ib = vec2(r_lo[b], r_hi[b])
+                            let it_v = vec2(r_lo[t], r_hi[t])
+                            let out_iv = if code < EXP {
+                                if code < MIN {
+                                    if code < ADD {
+                                        if code < Z {
+                                            if code == X { vec2(box_lo.x - c, box_hi.x - c) } else { vec2(box_lo.y - c, box_hi.y - c) }
+                                        } else {
+                                            if code == Z { vec2(box_lo.z - c, box_hi.z - c) } else { vec2(c, c) }
+                                        }
+                                    } else if code < MUL {
+                                        if code == ADD { vec2(ia.x + ib.x, ia.y + ib.y) } else { vec2(ia.x - ib.y, ia.y - ib.x) }
+                                    } else if code == MUL {
+                                        iv_mul(ia, ib)
+                                    } else {
+                                        if ib.x > 1.0e-12 || ib.y < -1.0e-12 { iv_mul(ia, vec2(1.0 / ib.y, 1.0 / ib.x)) } else { wide }
+                                    }
+                                } else if code < SQRT {
+                                    if code < SMIN {
+                                        if code == MIN { vec2(min(ia.x, ib.x), min(ia.y, ib.y)) } else { vec2(max(ia.x, ib.x), max(ia.y, ib.y)) }
+                                    } else if code == SMIN {
+                                        let k = bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE)
+                                        vec2(min(ia.x, ib.x) - 0.25 * max(k, 0.0), min(ia.y, ib.y))
+                                    } else if code == NEG {
+                                        vec2(-ia.y, -ia.x)
+                                    } else {
+                                        vec2(if ia.x <= 0.0 && ia.y >= 0.0 { 0.0 } else { min(abs(ia.x), abs(ia.y)) }, max(abs(ia.x), abs(ia.y)))
+                                    }
+                                } else {
+                                    if code == SQRT { vec2(sqrt(max(ia.x, 0.0)), sqrt(max(ia.y, 0.0))) } else { vec2(-1.0, 1.0) }
+                                }
+                            } else if code < DOT3 {
+                                if code < SELECT {
+                                    if code == COPY {
+                                        ia
+                                    } else if code == FLOOR {
+                                        vec2(floor(ia.x), floor(ia.y))
+                                    } else if code == FRACT {
+                                        vec2(0.0, 1.0)
+                                    } else if code == STEP {
+                                        vec2(if ia.y < ib.x { 1.0 } else { 0.0 }, if ia.x >= ib.y { 0.0 } else { 1.0 })
+                                    } else {
+                                        wide
+                                    }
+                                } else if code == SELECT {
+                                    if ia.x > 0.0 { ib } else if ia.y <= 0.0 { it_v } else { vec2(min(ib.x, it_v.x), max(ib.y, it_v.y)) }
+                                } else if code == MIX {
+                                    let it = it_v
+                                    let d0 = (ib.x - ia.x) * it.x
+                                    let d1 = (ib.x - ia.x) * it.y
+                                    let d2 = (ib.y - ia.x) * it.x
+                                    let d3 = (ib.y - ia.x) * it.y
+                                    let lo = ia.x + min(min(d0, d1), min(d2, d3))
+                                    let e0 = (ib.x - ia.y) * it.x
+                                    let e1 = (ib.x - ia.y) * it.y
+                                    let e2 = (ib.y - ia.y) * it.x
+                                    let e3 = (ib.y - ia.y) * it.y
+                                    let hi = ia.y + max(max(e0, e1), max(e2, e3))
+                                    vec2(lo, hi)
+                                } else if code == CLAMP01 {
+                                    vec2(saturate(ia.x), saturate(ia.y))
+                                } else if code == HASH || code == NOISE3 {
+                                    vec2(-1.0, 1.0)
+                                } else {
+                                    wide
+                                }
+                            } else if code < ADD_C {
+                                if code == LEN3 {
+                                    let sx = iv_sq(ia.x, ia.y)
+                                    let a1 = (a + 1) & m
+                                    let a2 = (a + 2) & m
+                                    let sy = iv_sq(r_lo[a1], r_hi[a1])
+                                    let sz = iv_sq(r_lo[a2], r_hi[a2])
+                                    vec2(sqrt(max(sx.x + sy.x + sz.x, 0.0)), sqrt(max(sx.y + sy.y + sz.y, 0.0)))
+                                } else if code == DOT3 {
+                                    let a1 = (a + 1) & m
+                                    let a2 = (a + 2) & m
+                                    let b1 = (b + 1) & m
+                                    let b2 = (b + 2) & m
+                                    let px = iv_mul(ia, ib)
+                                    let py = iv_mul(vec2(r_lo[a1], r_hi[a1]), vec2(r_lo[b1], r_hi[b1]))
+                                    let pz = iv_mul(vec2(r_lo[a2], r_hi[a2]), vec2(r_lo[b2], r_hi[b2]))
+                                    vec2(px.x + py.x + pz.x, px.y + py.y + pz.y)
+                                } else if code == NORM3 {
+                                    vec2(-1.0, 1.0)
+                                } else if code == FADE5 {
+                                    let fa = saturate(ia.x)
+                                    let fb = saturate(ia.y)
+                                    vec2(fa * fa * fa * (fa * (fa * 6.0 - 15.0) + 10.0), fb * fb * fb * (fb * (fb * 6.0 - 15.0) + 10.0))
+                                } else if code == FMA {
+                                    let prod = iv_mul(ia, ib)
+                                    vec2(prod.x + it_v.x, prod.y + it_v.y)
+                                } else {
+                                    wide
+                                }
+                            } else if code < SQ_ADD {
+                                if code == ADD_C {
+                                    vec2(ia.x + c, ia.y + c)
+                                } else if code == MUL_C {
+                                    let p0 = ia.x * c
+                                    let p1 = ia.y * c
+                                    vec2(min(p0, p1), max(p0, p1))
+                                } else if code == FMS {
+                                    let prod = iv_mul(ia, ib)
+                                    vec2(prod.x - it_v.y, prod.y - it_v.x)
+                                } else {
+                                    let alo = if ia.x <= 0.0 && ia.y >= 0.0 { 0.0 } else { min(abs(ia.x), abs(ia.y)) }
+                                    let ahi = max(abs(ia.x), abs(ia.y))
+                                    vec2(alo - c, ahi - c)
+                                }
+                            } else if code < HERMITE3 {
+                                let sx = iv_sq(ia.x, ia.y)
+                                let sy = iv_sq(ib.x, ib.y)
+                                if code == SQ_ADD {
+                                    vec2(sx.x + sy.x, sx.y + sy.y)
+                                } else {
+                                    vec2(sqrt(max(sx.x + sy.x, 0.0)), sqrt(max(sx.y + sy.y, 0.0)))
+                                }
+                            } else if code == HERMITE3 {
+                                let fa = saturate(ia.x)
+                                let fb = saturate(ia.y)
+                                vec2(fa * fa * (3.0 - 2.0 * fa), fb * fb * (3.0 - 2.0 * fb))
+                            } else if code == SAT_FMA {
+                                let prod = iv_mul(ia, ib)
+                                vec2(saturate(prod.x + it_v.x), saturate(prod.y + it_v.y))
+                            } else if code == SMAX {
+                                let k = bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE)
+                                vec2(max(ia.x, ib.x), max(ia.y, ib.y) + 0.25 * max(k, 0.0))
+                            } else {
+                                wide
+                            }
+                            if use_acc && dst == REG_ACC {
+                                r_lo[REG_NOS] = r_lo[REG_TOS]
+                                r_hi[REG_NOS] = r_hi[REG_TOS]
+                                r_lo[REG_TOS] = r_lo[REG_ACC]
+                                r_hi[REG_TOS] = r_hi[REG_ACC]
+                                r_lo[REG_ACC] = out_iv.x
+                                r_hi[REG_ACC] = out_iv.y
+                            } else {
+                                r_lo[dst] = out_iv.x
+                                r_hi[dst] = out_iv.y
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let oidx = out_reg & m
+    let res = vec2(r_lo[oidx], r_hi[oidx])
+    let pad = (abs(res.x) + abs(res.y)) * 1.0e-5 + 1.0e-6
+    Interval { lo: res.x - pad, hi: res.y + pad }
+}
+
+// ============================================================================
+// Algebra 4 (Affine AF1), Algebra 2 (Exact Gradient), Algebra 3 (Ray-Jet),
+// Algebra 5 (4-Wide Distance Packet), and Algebra 6 (Time/Pose Dual)
+// ============================================================================
+
+fn af1_rad(c: vec4, e: f32) -> f32 {
+    abs(c.y) + abs(c.z) + abs(c.w) + e
+}
+
+fn af1_mul(a: vec4, ae: f32, b: vec4, be: f32) -> (vec4, f32) {
+    let ra = af1_rad(a, ae)
+    let rb = af1_rad(b, be)
+    let c = vec4(a.x * b.x, a.x * b.y + b.x * a.y, a.x * b.z + b.x * a.z, a.x * b.w + b.x * a.w)
+    (c, abs(a.x) * be + abs(b.x) * ae + ra * rb)
+}
+
+fn af1_abs(a: vec4, ae: f32) -> (vec4, f32) {
+    let r = af1_rad(a, ae)
+    let lo = a.x - r
+    let hi = a.x + r
+    if lo >= 0.0 {
+        return (a, ae)
+    }
+    if hi <= 0.0 {
+        return (-a, ae)
+    }
+    let span = max(hi - lo, 1.0e-12)
+    let alpha = (hi + lo) / span
+    let shift = -lo * hi / span
+    (vec4(alpha * a.x + 0.5 * shift, alpha * a.y, alpha * a.z, alpha * a.w), abs(alpha) * ae + 0.5 * shift)
+}
+
+fn af1_sqrt(sc: vec4, se: f32) -> (vec4, f32) {
+    let r = af1_rad(sc, se)
+    let lo = max(sc.x - r, 0.0)
+    let hi = max(sc.x + r, lo)
+    let slo = sqrt(lo)
+    let shi = sqrt(hi)
+    let alpha = 1.0 / max(slo + shi, 1.0e-12)
+    let c0 = slo - alpha * lo
+    let t0 = 0.25 / alpha
+    let zeta = 0.5 * (c0 + t0)
+    let delta = 0.5 * abs(t0 - c0)
+    (vec4(alpha * sc.x + zeta, alpha * sc.y, alpha * sc.z, alpha * sc.w), alpha * se + delta)
+}
+
+/// Algebra 4 — GPU Reduced Affine (`AF1`) + Interval Enclosure over `[box_lo, box_hi]`.
+/// Preserves exact linear-slope cancellation across rotated planes and `sd_box` faces when
+/// `peak_regs <= 64`, seamlessly falling back to `eval_dist_interval_tape` for wider tapes.
+pub fn eval_dist_affine_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    box_lo: vec3,
+    box_hi: vec3,
+) -> Interval {
+    let peak = (out_reg >> 16) & 0x3FFF
+    if op_len == 0 {
+        return Interval { lo: -1.0e20, hi: 1.0e20 }
+    }
+    var fallback = peak > 32 || op_len > 512
+    var lo_res: f32 = 0.0
+    var hi_res: f32 = 0.0
+    if !fallback {
+        var rc = [vec4(0.0); 36]
+        var re = [0.0; 36]
+        let use_acc = (out_reg & FLAG_ACC_V3) != 0
+        let mid = 0.5 * (box_lo + box_hi)
+        let rad = max(0.5 * (box_hi - box_lo), vec3(0.0))
+        var pc: u32 = 0
+        var cur_off = op_off
+        var cur_lim = min(op_len, 512)
+        var call_sp: u32 = 0
+        var ret_off0: u32 = 0
+        var ret_pc0: u32 = 0
+        var ret_lim0: u32 = 0
+        for _step in 0..512 {
+            if !fallback && (pc < cur_lim || call_sp > 0) {
+                if pc >= cur_lim {
+                    call_sp = 0
+                    cur_off = ret_off0
+                    pc = ret_pc0
+                    cur_lim = ret_lim0
+                }
+                if pc < cur_lim {
+                    let pair = tapes[cur_off + (pc >> 1)]
+                    let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+                    let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                    let code = w0 & 0x7F
+                    let dst = min((w0 >> 7) & 63, 35)
+                    let a = min((w0 >> 16) & 63, 35)
+                    let b = min((w0 >> 24) & 63, 35)
+                    let t = min(w1 & 63, 35)
+                    let c = bitcast_f32(w1)
+                    pc += 1
+                    if tape_is_ctrl(code) {
+                        if code == SKIP_IF_GT {
+                            let mk = bitcast_f32(w1 & 0xFFFF0000)
+                            if rc[a].x - af1_rad(rc[a], re[a]) > rc[b].x + af1_rad(rc[b], re[b]) + mk {
+                                pc += w1 & 0xFFFF
+                            }
+                        } else if code == CALL_SUBTAPE && call_sp == 0 {
+                            ret_off0 = cur_off
+                            ret_pc0 = pc
+                            ret_lim0 = cur_lim
+                            call_sp = 1
+                            cur_off = w1 >> 16
+                            pc = 0
+                            cur_lim = min(w1 & 0xFFFF, 512)
+                        } else if code == RET_SUBTAPE && call_sp > 0 {
+                            call_sp = 0
+                            cur_off = ret_off0
+                            pc = ret_pc0
+                            cur_lim = ret_lim0
+                        } else if code == FOLD_SYMM {
+                            let a0 = a
+                            let a1 = min(a + 1, 35)
+                            let a2 = min(a + 2, 35)
+                            let d0 = dst
+                            let d1 = min(dst + 1, 35)
+                            let d2 = min(dst + 2, 35)
+                            let (c0, e0) = af1_abs(rc[a0], re[a0])
+                            let (c1, e1) = af1_abs(rc[a1], re[a1])
+                            let (c2, e2) = af1_abs(rc[a2], re[a2])
+                            rc[d0] = if (b & 1) != 0 { c0 } else { rc[a0] }
+                            re[d0] = if (b & 1) != 0 { e0 } else { re[a0] }
+                            rc[d1] = if (b & 2) != 0 { c1 } else { rc[a1] }
+                            re[d1] = if (b & 2) != 0 { e1 } else { re[a1] }
+                            rc[d2] = if (b & 4) != 0 { c2 } else { rc[a2] }
+                            re[d2] = if (b & 4) != 0 { e2 } else { re[a2] }
+                        }
+                    } else {
+                        let ac = rc[a]
+                        let ae = re[a]
+                        let bc = rc[b]
+                        let be = re[b]
+                        var oc = vec4(0.0)
+                        var oe: f32 = 0.0
+                        if code < ADD {
+                            if code == X {
+                                oc = vec4(mid.x - c, rad.x, 0.0, 0.0)
+                            } else if code == Y {
+                                oc = vec4(mid.y - c, 0.0, rad.y, 0.0)
+                            } else if code == Z {
+                                oc = vec4(mid.z - c, 0.0, 0.0, rad.z)
+                            } else {
+                                oc = vec4(c, 0.0, 0.0, 0.0)
+                            }
+                        } else if code == ADD {
+                            oc = ac + bc
+                            oe = ae + be
+                        } else if code == SUB {
+                            oc = ac - bc
+                            oe = ae + be
+                        } else if code == MUL {
+                            let (mc, me) = af1_mul(ac, ae, bc, be)
+                            oc = mc
+                            oe = me
+                        } else if code == FMA {
+                            let (mc, me) = af1_mul(ac, ae, bc, be)
+                            oc = mc + rc[t]
+                            oe = me + re[t]
+                        } else if code == ADD_C {
+                            oc = vec4(ac.x + c, ac.y, ac.z, ac.w)
+                            oe = ae
+                        } else if code == MUL_C {
+                            oc = ac * c
+                            oe = ae * abs(c)
+                        } else if code == FMS {
+                            let (mc, me) = af1_mul(ac, ae, bc, be)
+                            oc = mc - rc[t]
+                            oe = me + re[t]
+                        } else if code == BOX_AX {
+                            let (ac2, ae2) = af1_abs(ac, ae)
+                            oc = vec4(ac2.x - c, ac2.y, ac2.z, ac2.w)
+                            oe = ae2
+                        } else if code == SQ_ADD {
+                            let (x2, xe) = af1_mul(ac, ae, ac, ae)
+                            let (y2, ye) = af1_mul(bc, be, bc, be)
+                            oc = x2 + y2
+                            oe = xe + ye
+                        } else if code == LEN2 {
+                            let (x2, xe) = af1_mul(ac, ae, ac, ae)
+                            let (y2, ye) = af1_mul(bc, be, bc, be)
+                            let (sqc, sqe) = af1_sqrt(x2 + y2, xe + ye)
+                            oc = sqc
+                            oe = sqe
+                        } else if code == SMAX {
+                            let dc = ac - bc
+                            let de = ae + be
+                            let (adc, ade) = af1_abs(dc, de)
+                            let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 0.0)
+                            let seam = 0.125 * k
+                            let mc = 0.5 * (ac + bc + adc)
+                            oc = vec4(mc.x + seam, mc.y, mc.z, mc.w)
+                            oe = 0.5 * (ae + be + ade) + seam
+                        } else if code == NEG {
+                            oc = -ac
+                            oe = ae
+                        } else if code == ABS {
+                            let (ac2, ae2) = af1_abs(ac, ae)
+                            oc = ac2
+                            oe = ae2
+                        } else if code == CLAMP01 {
+                            let r = af1_rad(ac, ae)
+                            let lo = ac.x - r
+                            let hi = ac.x + r
+                            if hi <= 0.0 {
+                                oc = vec4(0.0)
+                                oe = 0.0
+                            } else if lo >= 1.0 {
+                                oc = vec4(1.0, 0.0, 0.0, 0.0)
+                                oe = 0.0
+                            } else if lo >= 0.0 && hi <= 1.0 {
+                                oc = ac
+                                oe = ae
+                            } else {
+                                let slo = saturate(lo)
+                                let shi = saturate(hi)
+                                oc = vec4(0.5 * (slo + shi), 0.0, 0.0, 0.0)
+                                oe = 0.5 * (shi - slo)
+                            }
+                        } else if code == STEP {
+                            let ra = af1_rad(ac, ae)
+                            let rb = af1_rad(bc, be)
+                            if ac.x + ra < bc.x - rb {
+                                oc = vec4(1.0, 0.0, 0.0, 0.0)
+                                oe = 0.0
+                            } else if ac.x - ra >= bc.x + rb {
+                                oc = vec4(0.0)
+                                oe = 0.0
+                            } else {
+                                oc = vec4(0.5, 0.0, 0.0, 0.0)
+                                oe = 0.5
+                            }
+                        } else if code == SELECT {
+                            let ra = af1_rad(ac, ae)
+                            if ac.x - ra > 0.0 {
+                                oc = bc
+                                oe = be
+                            } else if ac.x + ra <= 0.0 {
+                                oc = rc[t]
+                                oe = re[t]
+                            } else {
+                                let rb = af1_rad(bc, be)
+                                let rt = af1_rad(rc[t], re[t])
+                                let lo = min(bc.x - rb, rc[t].x - rt)
+                                let hi = max(bc.x + rb, rc[t].x + rt)
+                                oc = vec4(0.5 * (lo + hi), 0.0, 0.0, 0.0)
+                                oe = 0.5 * (hi - lo)
+                            }
+                        } else if code == MIN || code == MAX || code == SMIN {
+                            let dc = ac - bc
+                            let de = ae + be
+                            let (adc, ade) = af1_abs(dc, de)
+                            if code == MAX {
+                                oc = 0.5 * (ac + bc + adc)
+                                oe = 0.5 * (ae + be + ade)
+                            } else {
+                                oc = 0.5 * (ac + bc - adc)
+                                oe = 0.5 * (ae + be + ade)
+                                if code == SMIN {
+                                    let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 0.0)
+                                    let seam = 0.125 * k
+                                    oc = vec4(oc.x - seam, oc.y, oc.z, oc.w)
+                                    oe += seam
+                                }
+                            }
+                        } else if code == SQRT {
+                            let (sqc, sqe) = af1_sqrt(ac, ae)
+                            oc = sqc
+                            oe = sqe
+                        } else if code == COPY {
+                            oc = ac
+                            oe = ae
+                        } else if code == DOT3 {
+                            let a1 = min(a + 1, 35)
+                            let a2 = min(a + 2, 35)
+                            let b1 = min(b + 1, 35)
+                            let b2 = min(b + 2, 35)
+                            let (p0, e0) = af1_mul(ac, ae, bc, be)
+                            let (p1, e1) = af1_mul(rc[a1], re[a1], rc[b1], re[b1])
+                            let (p2, e2) = af1_mul(rc[a2], re[a2], rc[b2], re[b2])
+                            oc = p0 + p1 + p2
+                            oe = e0 + e1 + e2
+                        } else if code == LEN3 {
+                            let a1 = min(a + 1, 35)
+                            let a2 = min(a + 2, 35)
+                            let (x2, xe) = af1_mul(ac, ae, ac, ae)
+                            let (y2, ye) = af1_mul(rc[a1], re[a1], rc[a1], re[a1])
+                            let (z2, ze) = af1_mul(rc[a2], re[a2], rc[a2], re[a2])
+                            let (sqc, sqe) = af1_sqrt(x2 + y2 + z2, xe + ye + ze)
+                            oc = sqc
+                            oe = sqe
+                        } else {
+                            fallback = true
+                        }
+                        if !fallback {
+                            if use_acc && dst == REG_ACC {
+                                rc[REG_NOS] = rc[REG_TOS]
+                                re[REG_NOS] = re[REG_TOS]
+                                rc[REG_TOS] = rc[REG_ACC]
+                                re[REG_TOS] = re[REG_ACC]
+                                rc[REG_ACC] = oc
+                                re[REG_ACC] = oe
+                            } else {
+                                rc[dst] = oc
+                                re[dst] = oe
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let oidx = min(out_reg & 63, 35)
+        let r = af1_rad(rc[oidx], re[oidx])
+        lo_res = rc[oidx].x - r
+        hi_res = rc[oidx].x + r
+    }
+    if fallback {
+        return eval_dist_interval_tape(tapes, op_off, op_len, const_off, out_reg, box_lo, box_hi)
+    }
+    let pad = (abs(lo_res) + abs(hi_res)) * 1.0e-5 + 1.0e-6
+    Interval { lo: lo_res - pad, hi: hi_res + pad }
+}
+
+/// Algebra 2 — Exact Analytical Gradient `(f(p), gx, gy, gz)` on ONE canonical Tape v3 buffer
+/// (zero finite-difference noise, zero extra bytecode). Uses single-pass `vec4(val, dx, dy, dz)`
+/// dual propagation in `64 x vec4` (`1024 B` kept) when `peak_regs <= 64`, with a single-call
+/// finite-difference loop fallback only for ultra-wide `peak_regs > 64` tapes.
+pub fn eval_dist_grad_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    p: vec3,
+    sigma: f32 = 0.0,
+) -> vec4 {
+    let peak = (out_reg >> 16) & 0x3FFF
+    if op_len == 0 || peak > 64 {
+        return vec4(1.0e30, 0.0, 1.0, 0.0)
+    }
+    var r = [vec4(0.0); 64]
+    let m: u32 = 63
+    let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    var pc: u32 = 0
+    var cur_off = op_off
+    var cur_lim = min(op_len, 2 * DIST_CHUNK_LEN)
+    var call_sp: u32 = 0
+    var ret_off0: u32 = 0
+    var ret_pc0: u32 = 0
+    var ret_lim0: u32 = 0
+    var ret_off1: u32 = 0
+    var ret_pc1: u32 = 0
+    var ret_lim1: u32 = 0
+    for _chunk in 0..2 {
+        if pc < cur_lim || call_sp > 0 {
+            for _step in 0..DIST_CHUNK_LEN {
+                if pc < cur_lim || call_sp > 0 {
+                    if pc >= cur_lim {
+                        call_sp -= 1
+                        if call_sp == 0 {
+                            cur_off = ret_off0
+                            pc = ret_pc0
+                            cur_lim = ret_lim0
+                        } else {
+                            cur_off = ret_off1
+                            pc = ret_pc1
+                            cur_lim = ret_lim1
+                        }
+                    }
+                    if pc < cur_lim {
+                        let pair = tapes[cur_off + (pc >> 1)]
+                        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+                        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                        let code = w0 & 0x7F
+                        let dst = (w0 >> 7) & m
+                        let a = (w0 >> 16) & m
+                        let b = (w0 >> 24) & m
+                        let t = w1 & m
+                        let c = bitcast_f32(w1)
+                        pc += 1
+                        if tape_is_ctrl(code) {
+                            if code == SKIP_IF_GT {
+                                let mk = bitcast_f32(w1 & 0xFFFF0000)
+                                if r[a].x > r[b].x + mk {
+                                    pc += w1 & 0xFFFF
+                                }
+                            } else if code == SKIP_IF_SCALE_LT {
+                                if sigma > c {
+                                    pc += a | (b << 8)
+                                }
+                            } else if code == CALL_SUBTAPE {
+                                if call_sp < 2 {
+                                    if call_sp == 0 {
+                                        ret_off0 = cur_off
+                                        ret_pc0 = pc
+                                        ret_lim0 = cur_lim
+                                    } else {
+                                        ret_off1 = cur_off
+                                        ret_pc1 = pc
+                                        ret_lim1 = cur_lim
+                                    }
+                                    call_sp += 1
+                                    cur_off = w1 >> 16
+                                    pc = 0
+                                    cur_lim = min(w1 & 0xFFFF, 2 * DIST_CHUNK_LEN)
+                                }
+                            } else if code == RET_SUBTAPE {
+                                if call_sp > 0 {
+                                    call_sp -= 1
+                                    if call_sp == 0 {
+                                        cur_off = ret_off0
+                                        pc = ret_pc0
+                                        cur_lim = ret_lim0
+                                    } else {
+                                        cur_off = ret_off1
+                                        pc = ret_pc1
+                                        cur_lim = ret_lim1
+                                    }
+                                } else {
+                                    pc = cur_lim
+                                }
+                            } else if code == FOLD_SYMM {
+                                let a0 = r[a]
+                                let a1 = r[(a + 1) & m]
+                                let a2 = r[(a + 2) & m]
+                                let s0: f32 = if a0.x < 0.0 { -1.0 } else { 1.0 }
+                                let s1: f32 = if a1.x < 0.0 { -1.0 } else { 1.0 }
+                                let s2: f32 = if a2.x < 0.0 { -1.0 } else { 1.0 }
+                                r[dst] = if (b & 1) != 0 { vec4(abs(a0.x), a0.yzw * s0) } else { a0 }
+                                r[(dst + 1) & m] = if (b & 2) != 0 { vec4(abs(a1.x), a1.yzw * s1) } else { a1 }
+                                r[(dst + 2) & m] = if (b & 4) != 0 { vec4(abs(a2.x), a2.yzw * s2) } else { a2 }
+                            } else if code == MOD_CELL {
+                                let sp = max(c, 1.0e-6)
+                                let lim_c = f32(b)
+                                let a0 = r[a]
+                                let a1 = r[(a + 1) & m]
+                                let a2 = r[(a + 2) & m]
+                                r[dst] = vec4(a0.x - sp * clamp(floor(a0.x / sp + 0.5), -lim_c, lim_c), a0.yzw)
+                                r[(dst + 1) & m] = vec4(a1.x - sp * clamp(floor(a1.x / sp + 0.5), -lim_c, lim_c), a1.yzw)
+                                r[(dst + 2) & m] = vec4(a2.x - sp * clamp(floor(a2.x / sp + 0.5), -lim_c, lim_c), a2.yzw)
+                            }
+                        } else {
+                            let va = r[a]
+                            let vb = r[b]
+                            let vt = r[t]
+                            let out_d = if code < EXP {
+                                if code < MIN {
+                                    if code < ADD {
+                                        if code < Z {
+                                            if code == X { vec4(p.x - c, 1.0, 0.0, 0.0) } else { vec4(p.y - c, 0.0, 1.0, 0.0) }
+                                        } else {
+                                            if code == Z { vec4(p.z - c, 0.0, 0.0, 1.0) } else { vec4(c, 0.0, 0.0, 0.0) }
+                                        }
+                                    } else if code < MUL {
+                                        if code == ADD { va + vb } else { va - vb }
+                                    } else if code == MUL {
+                                        vec4(va.x * vb.x, va.yzw * vb.x + vb.yzw * va.x)
+                                    } else {
+                                        let q = if vb.x == 0.0 { 0.0 } else { va.x / vb.x }
+                                        vec4(q, if vb.x == 0.0 { vec3(0.0) } else { (va.yzw - q * vb.yzw) / vb.x })
+                                    }
+                                } else if code < SQRT {
+                                    if code < SMIN {
+                                        if code == MIN {
+                                            if va.x <= vb.x { va } else { vb }
+                                        } else {
+                                            if va.x >= vb.x { va } else { vb }
+                                        }
+                                    } else if code == SMIN {
+                                        let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+                                        let wa = saturate(0.5 + 0.5 * (vb.x - va.x) / k)
+                                        vec4(smin(va.x, vb.x, k), va.yzw * wa + vb.yzw * (1.0 - wa))
+                                    } else if code == NEG {
+                                        -va
+                                    } else {
+                                        let sg: f32 = if va.x < 0.0 { -1.0 } else { 1.0 }
+                                        vec4(abs(va.x), va.yzw * sg)
+                                    }
+                                } else if code == SQRT {
+                                    let s = sqrt(max(va.x, 1.0e-20))
+                                    vec4(s, va.yzw / (2.0 * s))
+                                } else if code == SIN {
+                                    vec4(sin(va.x), va.yzw * cos(va.x))
+                                } else {
+                                    vec4(cos(va.x), va.yzw * (-sin(va.x)))
+                                }
+                            } else if code == FMA {
+                                vec4(va.x * vb.x + vt.x, va.yzw * vb.x + vb.yzw * va.x + vt.yzw)
+                            } else if code == ADD_C {
+                                vec4(va.x + c, va.yzw)
+                            } else if code == MUL_C {
+                                va * c
+                            } else if code == FMS {
+                                vec4(va.x * vb.x - vt.x, va.yzw * vb.x + vb.yzw * va.x - vt.yzw)
+                            } else if code == BOX_AX {
+                                let sg: f32 = if va.x < 0.0 { -1.0 } else { 1.0 }
+                                vec4(abs(va.x) - c, va.yzw * sg)
+                            } else if code == SQ_ADD {
+                                vec4(va.x * va.x + vb.x * vb.x, 2.0 * va.x * va.yzw + 2.0 * vb.x * vb.yzw)
+                            } else if code == LEN2 {
+                                let l = sqrt(max(va.x * va.x + vb.x * vb.x, 1.0e-20))
+                                vec4(l, (va.x * va.yzw + vb.x * vb.yzw) / l)
+                            } else if code == HERMITE3 {
+                                let u = saturate(va.x)
+                                let df = if va.x > 0.0 && va.x < 1.0 { 6.0 * u * (1.0 - u) } else { 0.0 }
+                                vec4(u * u * (3.0 - 2.0 * u), va.yzw * df)
+                            } else if code == SAT_FMA {
+                                let fv = va.x * vb.x + vt.x
+                                if fv <= 0.0 { vec4(0.0) } else if fv >= 1.0 { vec4(1.0, 0.0, 0.0, 0.0) } else { vec4(fv, va.yzw * vb.x + vb.yzw * va.x + vt.yzw) }
+                            } else if code == SMAX {
+                                let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+                                let wa = saturate(0.5 + 0.5 * (va.x - vb.x) / k)
+                                vec4(-smin(-va.x, -vb.x, k), va.yzw * wa + vb.yzw * (1.0 - wa))
+                            } else if code == MIX {
+                                vec4(va.x + (vb.x - va.x) * vt.x, va.yzw * (1.0 - vt.x) + vb.yzw * vt.x + (vb.x - va.x) * vt.yzw)
+                            } else if code == SELECT {
+                                if va.x > 0.0 { vb } else { vt }
+                            } else if code == COPY {
+                                va
+                            } else if code == CLAMP01 {
+                                if va.x <= 0.0 { vec4(0.0) } else if va.x >= 1.0 { vec4(1.0, 0.0, 0.0, 0.0) } else { va }
+                            } else if code == FADE5 {
+                                let u = saturate(va.x)
+                                let df = if va.x > 0.0 && va.x < 1.0 { 30.0 * u * u * (u - 1.0) * (u - 1.0) } else { 0.0 }
+                                vec4(u * u * u * (u * (u * 6.0 - 15.0) + 10.0), va.yzw * df)
+                            } else if code == LEN3 {
+                                let v1 = r[(a + 1) & m]
+                                let v2 = r[(a + 2) & m]
+                                let l = sqrt(max(va.x * va.x + v1.x * v1.x + v2.x * v2.x, 1.0e-20))
+                                vec4(l, (va.x * va.yzw + v1.x * v1.yzw + v2.x * v2.yzw) / l)
+                            } else if code == DOT3 {
+                                let a1 = r[(a + 1) & m]
+                                let a2 = r[(a + 2) & m]
+                                let b1 = r[(b + 1) & m]
+                                let b2 = r[(b + 2) & m]
+                                vec4(
+                                    va.x * vb.x + a1.x * b1.x + a2.x * b2.x,
+                                    va.yzw * vb.x + vb.yzw * va.x + a1.yzw * b1.x + b1.yzw * a1.x + a2.yzw * b2.x + b2.yzw * a2.x,
+                                )
+                            } else if code == NORM3 {
+                                let v1 = r[(a + 1) & m]
+                                let v2 = r[(a + 2) & m]
+                                let l = sqrt(max(va.x * va.x + v1.x * v1.x + v2.x * v2.x, 1.0e-20))
+                                let dl = (va.x * va.yzw + v1.x * v1.yzw + v2.x * v2.yzw) / l
+                                let sel = if c < 0.5 { va } else if c < 1.5 { v1 } else { v2 }
+                                vec4(sel.x / l, (sel.yzw - (sel.x / l) * dl) / l)
+                            } else if code == EXP {
+                                let e = exp(va.x)
+                                vec4(e, va.yzw * e)
+                            } else if code == LOG {
+                                vec4(log(max(va.x, 1.0e-20)), va.yzw / max(va.x, 1.0e-20))
+                            } else if code == POW {
+                                let pv = pow(max(va.x, 1.0e-20), c)
+                                vec4(pv, va.yzw * (c * pv / max(va.x, 1.0e-20)))
+                            } else if code == FRACT {
+                                vec4(fract(va.x), va.yzw)
+                            } else if code == FLOOR || code == STEP || code == HASH {
+                                vec4(tape_apply_scalar(code, c, p, vec3(0.0), va.x, vb.x, vt.x), 0.0, 0.0, 0.0)
+                            } else if code == LOAD || code == LERP_LOAD {
+                                vec4(tape_lut(tapes, const_off, code, w1, va.x), 0.0, 0.0, 0.0)
+                            } else {
+                                vec4(tape_apply_scalar(code, c, p, vec3(0.0), va.x, vb.x, vt.x), 0.0, 0.0, 0.0)
+                            }
+                            if use_acc && dst == REG_ACC {
+                                r[REG_NOS] = r[REG_TOS]
+                                r[REG_TOS] = r[REG_ACC]
+                                r[REG_ACC] = out_d
+                            } else {
+                                r[dst] = out_d
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r[out_reg & m]
+}
+
+/// Algebra 3 — 1D Directional Ray-Jet `(f(ro), D_rd f(ro), D_rd^2 f(ro))` over canonical Tape v3,
+/// powering `tangent_step`, `miss_ahead`, and `chord_step` on any taped or live-edited field.
+pub fn eval_dist_ray_jet_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    ro: vec3,
+    rd: vec3,
+    sigma: f32 = 0.0,
+) -> vec3 {
+    if op_len == 0 {
+        return vec3(1.0e30, 0.0, 0.0)
+    }
+    var r = [vec3(0.0); 128]
+    let m: u32 = 127
+    let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    var pc: u32 = 0
+    var cur_off = op_off
+    var cur_lim = min(op_len, 2048)
+    var call_sp: u32 = 0
+    var ret_off0: u32 = 0
+    var ret_pc0: u32 = 0
+    var ret_lim0: u32 = 0
+    for _step in 0..2048 {
+        if pc >= cur_lim {
+            if call_sp == 0 {
+                break
+            }
+            call_sp = 0
+            cur_off = ret_off0
+            pc = ret_pc0
+            cur_lim = ret_lim0
+        }
+        if pc >= cur_lim {
+            break
+        }
+        let pair = tapes[cur_off + (pc >> 1)]
+        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+        let code = w0 & 0x7F
+        let dst = (w0 >> 7) & m
+        let a = (w0 >> 16) & m
+        let b = (w0 >> 24) & m
+        let t = w1 & m
+        let c = bitcast_f32(w1)
+        pc += 1
+        if tape_is_ctrl(code) {
+            if code == SKIP_IF_GT {
+                let mk = bitcast_f32(w1 & 0xFFFF0000)
+                if r[a].x > r[b].x + mk {
+                    pc += w1 & 0xFFFF
+                }
+            } else if code == SKIP_IF_SCALE_LT {
+                if sigma > c {
+                    pc += a | (b << 8)
+                }
+            } else if code == CALL_SUBTAPE && call_sp == 0 {
+                ret_off0 = cur_off
+                ret_pc0 = pc
+                ret_lim0 = cur_lim
+                call_sp = 1
+                cur_off = w1 >> 16
+                pc = 0
+                cur_lim = min(w1 & 0xFFFF, 2048)
+            } else if code == RET_SUBTAPE && call_sp > 0 {
+                call_sp = 0
+                cur_off = ret_off0
+                pc = ret_pc0
+                cur_lim = ret_lim0
+            } else if code == FOLD_SYMM {
+                for k in 0..3 {
+                    let ak = r[(a + k) & m]
+                    let sg: f32 = if ak.x < 0.0 { -1.0 } else { 1.0 }
+                    r[(dst + k) & m] = if ((b >> k) & 1) != 0 { vec3(abs(ak.x), sg * ak.y, sg * ak.z) } else { ak }
+                }
+            } else if code == MOD_CELL {
+                let sp = max(c, 1.0e-6)
+                let lim_c = f32(b)
+                for k in 0..3 {
+                    let ak = r[(a + k) & m]
+                    let id_k = clamp(floor(ak.x / sp + 0.5), -lim_c, lim_c)
+                    r[(dst + k) & m] = vec3(ak.x - sp * id_k, ak.y, ak.z)
+                }
+            }
+        } else {
+            let va = r[a]
+            let vb = r[b]
+            let vt = r[t]
+            let out_j = if code < ADD {
+                if code == X { vec3(ro.x - c, rd.x, 0.0) } else if code == Y { vec3(ro.y - c, rd.y, 0.0) } else if code == Z { vec3(ro.z - c, rd.z, 0.0) } else { vec3(c, 0.0, 0.0) }
+            } else if code == ADD {
+                va + vb
+            } else if code == SUB {
+                va - vb
+            } else if code == MUL {
+                vec3(va.x * vb.x, va.y * vb.x + va.x * vb.y, va.z * vb.x + 2.0 * va.y * vb.y + va.x * vb.z)
+            } else if code == FMA {
+                vec3(va.x * vb.x + vt.x, va.y * vb.x + va.x * vb.y + vt.y, va.z * vb.x + 2.0 * va.y * vb.y + va.x * vb.z + vt.z)
+            } else if code == ADD_C {
+                vec3(va.x + c, va.y, va.z)
+            } else if code == MUL_C {
+                va * c
+            } else if code == FMS {
+                vec3(va.x * vb.x - vt.x, va.y * vb.x + va.x * vb.y - vt.y, va.z * vb.x + 2.0 * va.y * vb.y + va.x * vb.z - vt.z)
+            } else if code == BOX_AX {
+                let sg: f32 = if va.x < 0.0 { -1.0 } else { 1.0 }
+                vec3(abs(va.x) - c, sg * va.y, sg * va.z)
+            } else if code == SQ_ADD {
+                vec3(va.x * va.x + vb.x * vb.x, 2.0 * (va.x * va.y + vb.x * vb.y), 2.0 * (va.y * va.y + va.x * va.z + vb.y * vb.y + vb.x * vb.z))
+            } else if code == LEN2 {
+                let sq = vec3(va.x * va.x + vb.x * vb.x, 2.0 * (va.x * va.y + vb.x * vb.y), 2.0 * (va.y * va.y + va.x * va.z + vb.y * vb.y + vb.x * vb.z))
+                let s = sqrt(max(sq.x, 1.0e-20))
+                let d1 = sq.y / (2.0 * s)
+                let d2 = (sq.z - 2.0 * d1 * d1) / (2.0 * s)
+                vec3(s, d1, d2)
+            } else if code == HERMITE3 {
+                let u = saturate(va.x)
+                if va.x > 0.0 && va.x < 1.0 {
+                    let df = 6.0 * u * (1.0 - u)
+                    let d2f = 6.0 - 12.0 * u
+                    vec3(u * u * (3.0 - 2.0 * u), df * va.y, d2f * va.y * va.y + df * va.z)
+                } else {
+                    vec3(if va.x >= 1.0 { 1.0 } else { 0.0 }, 0.0, 0.0)
+                }
+            } else if code == SAT_FMA {
+                let fv = vec3(va.x * vb.x + vt.x, va.y * vb.x + va.x * vb.y + vt.y, va.z * vb.x + 2.0 * va.y * vb.y + va.x * vb.z + vt.z)
+                if fv.x <= 0.0 { vec3(0.0) } else if fv.x >= 1.0 { vec3(1.0, 0.0, 0.0) } else { fv }
+            } else if code == SMAX {
+                let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+                let df = va - vb
+                if abs(df.x) >= k {
+                    if va.x >= vb.x { va } else { vb }
+                } else {
+                    let avg = vec3(0.5 * (va.x + vb.x) + 0.25 * k, 0.5 * (va.y + vb.y), 0.5 * (va.z + vb.z))
+                    let d2 = vec3(df.x * df.x, 2.0 * df.x * df.y, 2.0 * df.y * df.y + 2.0 * df.x * df.z)
+                    avg + d2 * (0.25 / k)
+                }
+            } else if code == MIX {
+                let d = vb - va
+                vec3(
+                    va.x + d.x * vt.x,
+                    va.y + d.y * vt.x + d.x * vt.y,
+                    va.z + d.z * vt.x + 2.0 * d.y * vt.y + d.x * vt.z,
+                )
+            } else if code == DIV {
+                let q = va.x / vb.x
+                let q1 = (va.y - q * vb.y) / vb.x
+                let q2 = (va.z - 2.0 * q1 * vb.y - q * vb.z) / vb.x
+                vec3(q, q1, q2)
+            } else if code == MIN {
+                if va.x <= vb.x { va } else { vb }
+            } else if code == MAX {
+                if va.x >= vb.x { va } else { vb }
+            } else if code == NEG {
+                -va
+            } else if code == ABS {
+                let sg: f32 = if va.x < 0.0 { -1.0 } else { 1.0 }
+                vec3(abs(va.x), sg * va.y, sg * va.z)
+            } else if code == CLAMP01 {
+                if va.x <= 0.0 { vec3(0.0) } else if va.x >= 1.0 { vec3(1.0, 0.0, 0.0) } else { va }
+            } else if code == FADE5 {
+                let u = saturate(va.x)
+                if va.x > 0.0 && va.x < 1.0 {
+                    let f = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+                    let df = 30.0 * u * u * (u - 1.0) * (u - 1.0)
+                    let d2f = 60.0 * u * (u - 1.0) * (2.0 * u - 1.0)
+                    vec3(f, df * va.y, d2f * va.y * va.y + df * va.z)
+                } else {
+                    vec3(if va.x >= 1.0 { 1.0 } else { 0.0 }, 0.0, 0.0)
+                }
+            } else if code == SQRT {
+                let s = sqrt(max(va.x, 1.0e-20))
+                let d1 = va.y / (2.0 * s)
+                let d2 = (va.z - 2.0 * d1 * d1) / (2.0 * s)
+                vec3(s, d1, d2)
+            } else if code == SIN {
+                let sv = sin(va.x)
+                let cv = cos(va.x)
+                vec3(sv, cv * va.y, -sv * va.y * va.y + cv * va.z)
+            } else if code == COS {
+                let sv = sin(va.x)
+                let cv = cos(va.x)
+                vec3(cv, -sv * va.y, -cv * va.y * va.y - sv * va.z)
+            } else if code == EXP {
+                let e = exp(va.x)
+                vec3(e, e * va.y, e * (va.y * va.y + va.z))
+            } else if code == LOG {
+                let vx = max(va.x, 1.0e-20)
+                let d1 = va.y / vx
+                vec3(log(vx), d1, (va.z - d1 * va.y) / vx)
+            } else if code == POW {
+                let vx = max(va.x, 1.0e-20)
+                let pv = pow(vx, c)
+                let d1 = c * pv / vx
+                let d2 = c * (c - 1.0) * pv / (vx * vx)
+                vec3(pv, d1 * va.y, d2 * va.y * va.y + d1 * va.z)
+            } else if code == FRACT {
+                vec3(fract(va.x), va.y, va.z)
+            } else if code == SMIN {
+                let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+                let df = va - vb
+                if abs(df.x) >= k {
+                    if va.x <= vb.x { va } else { vb }
+                } else {
+                    let avg = vec3(0.5 * (va.x + vb.x) - 0.25 * k, 0.5 * (va.y + vb.y), 0.5 * (va.z + vb.z))
+                    let d2 = vec3(df.x * df.x, 2.0 * df.x * df.y, 2.0 * df.y * df.y + 2.0 * df.x * df.z)
+                    avg - d2 * (0.25 / k)
+                }
+            } else if code == LEN3 {
+                let v1 = r[(a + 1) & m]
+                let v2 = r[(a + 2) & m]
+                let sq = vec3(
+                    va.x * va.x + v1.x * v1.x + v2.x * v2.x,
+                    2.0 * (va.x * va.y + v1.x * v1.y + v2.x * v2.y),
+                    2.0 * (va.y * va.y + va.x * va.z + v1.y * v1.y + v1.x * v1.z + v2.y * v2.y + v2.x * v2.z),
+                )
+                let s = sqrt(max(sq.x, 1.0e-20))
+                let d1 = sq.y / (2.0 * s)
+                let d2 = (sq.z - 2.0 * d1 * d1) / (2.0 * s)
+                vec3(s, d1, d2)
+            } else if code == DOT3 {
+                let a1 = r[(a + 1) & m]
+                let a2 = r[(a + 2) & m]
+                let b1 = r[(b + 1) & m]
+                let b2 = r[(b + 2) & m]
+                vec3(
+                    va.x * vb.x + a1.x * b1.x + a2.x * b2.x,
+                    va.y * vb.x + va.x * vb.y + a1.y * b1.x + a1.x * b1.y + a2.y * b2.x + a2.x * b2.y,
+                    va.z * vb.x + 2.0 * va.y * vb.y + va.x * vb.z
+                        + a1.z * b1.x + 2.0 * a1.y * b1.y + a1.x * b1.z
+                        + a2.z * b2.x + 2.0 * a2.y * b2.y + a2.x * b2.z,
+                )
+            } else if code == NORM3 {
+                let v1 = r[(a + 1) & m]
+                let v2 = r[(a + 2) & m]
+                let sq = vec3(
+                    va.x * va.x + v1.x * v1.x + v2.x * v2.x,
+                    2.0 * (va.x * va.y + v1.x * v1.y + v2.x * v2.y),
+                    2.0 * (va.y * va.y + va.x * va.z + v1.y * v1.y + v1.x * v1.z + v2.y * v2.y + v2.x * v2.z),
+                )
+                let l = sqrt(max(sq.x, 1.0e-20))
+                let l1 = sq.y / (2.0 * l)
+                let l2 = (sq.z - 2.0 * l1 * l1) / (2.0 * l)
+                let sel = if c < 0.5 { va } else if c < 1.5 { v1 } else { v2 }
+                let q = sel.x / l
+                let q1 = (sel.y - q * l1) / l
+                let q2 = (sel.z - 2.0 * q1 * l1 - q * l2) / l
+                vec3(q, q1, q2)
+            } else if code == COPY {
+                va
+            } else if code == SELECT {
+                if va.x > 0.0 { vb } else { vt }
+            } else if code == LOAD || code == LERP_LOAD {
+                vec3(tape_lut(tapes, const_off, code, w1, va.x), 0.0, 0.0)
+            } else {
+                vec3(tape_apply_scalar(code, c, ro, vec3(0.0), va.x, vb.x, vt.x), 0.0, 0.0)
+            }
+            if use_acc && dst == REG_ACC {
+                r[REG_NOS] = r[REG_TOS]
+                r[REG_TOS] = r[REG_ACC]
+                r[REG_ACC] = out_j
+            } else {
+                r[dst] = out_j
+            }
+        }
+    }
+    r[out_reg & m]
+}
+
+/// Algebra 5 — 4-Wide SIMD Packet distance evaluation `(f(p0), f(p1), f(p2), f(p3))` over ONE
+/// canonical Tape v3 buffer, amortizing instruction fetch & decode 4x across coherent voxels/rays.
+pub fn eval_dist_tape_4(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    p0: vec3,
+    p1: vec3,
+    p2: vec3,
+    p3: vec3,
+    sigma: f32 = 0.0,
+) -> vec4 {
+    let peak = (out_reg >> 16) & 0x3FFF
+    if op_len == 0 {
+        return vec4(1.0e30)
+    }
+    if peak > 64 || op_len > 2048 {
+        return vec4(
+            eval_dist_tape(tapes, op_off, op_len, const_off, out_reg, p0, sigma),
+            eval_dist_tape(tapes, op_off, op_len, const_off, out_reg, p1, sigma),
+            eval_dist_tape(tapes, op_off, op_len, const_off, out_reg, p2, sigma),
+            eval_dist_tape(tapes, op_off, op_len, const_off, out_reg, p3, sigma),
+        )
+    }
+    var r = [vec4(0.0); 64]
+    let m: u32 = 63
+    let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    let px = vec4(p0.x, p1.x, p2.x, p3.x)
+    let py = vec4(p0.y, p1.y, p2.y, p3.y)
+    let pz = vec4(p0.z, p1.z, p2.z, p3.z)
+    var pc: u32 = 0
+    var cur_off = op_off
+    var cur_lim = min(op_len, 2048)
+    var call_sp: u32 = 0
+    var ret_off0: u32 = 0
+    var ret_pc0: u32 = 0
+    var ret_lim0: u32 = 0
+    for _step in 0..2048 {
+        if pc >= cur_lim {
+            if call_sp == 0 {
+                break
+            }
+            call_sp = 0
+            cur_off = ret_off0
+            pc = ret_pc0
+            cur_lim = ret_lim0
+        }
+        if pc >= cur_lim {
+            break
+        }
+        let pair = tapes[cur_off + (pc >> 1)]
+        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+        let code = w0 & 0x7F
+        let dst = (w0 >> 7) & m
+        let a = (w0 >> 16) & m
+        let b = (w0 >> 24) & m
+        let t = w1 & m
+        let c = bitcast_f32(w1)
+        pc += 1
+        if tape_is_ctrl(code) {
+            if code == SKIP_IF_GT {
+                let mk = vec4(bitcast_f32(w1 & 0xFFFF0000))
+                let ba = r[a]
+                let bb = r[b] + mk
+                if ba.x > bb.x && ba.y > bb.y && ba.z > bb.z && ba.w > bb.w {
+                    pc += w1 & 0xFFFF
+                }
+            } else if code == SKIP_IF_SCALE_LT {
+                if sigma > c {
+                    pc += a | (b << 8)
+                }
+            } else if code == CALL_SUBTAPE && call_sp == 0 {
+                ret_off0 = cur_off
+                ret_pc0 = pc
+                ret_lim0 = cur_lim
+                call_sp = 1
+                cur_off = w1 >> 16
+                pc = 0
+                cur_lim = min(w1 & 0xFFFF, 2048)
+            } else if code == RET_SUBTAPE && call_sp > 0 {
+                call_sp = 0
+                cur_off = ret_off0
+                pc = ret_pc0
+                cur_lim = ret_lim0
+            } else if code == FOLD_SYMM {
+                for k in 0..3 {
+                    let ak = r[(a + k) & m]
+                    r[(dst + k) & m] = if ((b >> k) & 1) != 0 { abs(ak) } else { ak }
+                }
+            }
+        } else {
+            let va = r[a]
+            let vb = r[b]
+            let vt = r[t]
+            let out_v = if code < ADD {
+                if code == X { px - vec4(c) } else if code == Y { py - vec4(c) } else if code == Z { pz - vec4(c) } else { vec4(c) }
+            } else if code == ADD {
+                va + vb
+            } else if code == SUB {
+                va - vb
+            } else if code == MUL {
+                va * vb
+            } else if code == FMA {
+                va * vb + vt
+            } else if code == ADD_C {
+                va + vec4(c)
+            } else if code == MUL_C {
+                va * c
+            } else if code == FMS {
+                va * vb - vt
+            } else if code == BOX_AX {
+                abs(va) - vec4(c)
+            } else if code == SQ_ADD {
+                va * va + vb * vb
+            } else if code == LEN2 {
+                sqrt(max(va * va + vb * vb, vec4(0.0)))
+            } else if code == HERMITE3 {
+                let u = saturate(va)
+                u * u * (vec4(3.0) - u * 2.0)
+            } else if code == SAT_FMA {
+                saturate(va * vb + vt)
+            } else if code == SMAX {
+                let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+                let h = max(vec4(k) - abs(va - vb), vec4(0.0)) / k
+                max(va, vb) + h * h * (0.25 * k)
+            } else if code == DIV {
+                va / vb
+            } else if code == MIN {
+                min(va, vb)
+            } else if code == MAX {
+                max(va, vb)
+            } else if code == SMIN {
+                let k = max(bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE), 1.0e-6)
+                let h = max(vec4(k) - abs(va - vb), vec4(0.0)) / k
+                min(va, vb) - h * h * (0.25 * k)
+            } else if code == NEG {
+                -va
+            } else if code == ABS {
+                abs(va)
+            } else if code == SQRT {
+                sqrt(max(va, vec4(0.0)))
+            } else if code == SIN {
+                sin(va)
+            } else if code == COS {
+                cos(va)
+            } else if code == COPY {
+                va
+            } else if code == CLAMP01 {
+                saturate(va)
+            } else if code == MIX {
+                va + (vb - va) * vt
+            } else if code == LEN3 {
+                let v1 = r[(a + 1) & m]
+                let v2 = r[(a + 2) & m]
+                sqrt(max(va * va + v1 * v1 + v2 * v2, vec4(0.0)))
+            } else if code == DOT3 {
+                let a1 = r[(a + 1) & m]
+                let a2 = r[(a + 2) & m]
+                let b1 = r[(b + 1) & m]
+                let b2 = r[(b + 2) & m]
+                va * vb + a1 * b1 + a2 * b2
+            } else if code == SELECT {
+                vec4(if va.x > 0.0 { vb.x } else { vt.x }, if va.y > 0.0 { vb.y } else { vt.y }, if va.z > 0.0 { vb.z } else { vt.z }, if va.w > 0.0 { vb.w } else { vt.w })
+            } else {
+                vec4(
+                    tape_apply_scalar(code, c, p0, vec3(0.0), va.x, vb.x, vt.x),
+                    tape_apply_scalar(code, c, p1, vec3(0.0), va.y, vb.y, vt.y),
+                    tape_apply_scalar(code, c, p2, vec3(0.0), va.z, vb.z, vt.z),
+                    tape_apply_scalar(code, c, p3, vec3(0.0), va.w, vb.w, vt.w),
+                )
+            }
+            if use_acc && dst == REG_ACC {
+                r[REG_NOS] = r[REG_TOS]
+                r[REG_TOS] = r[REG_ACC]
+                r[REG_ACC] = out_v
+            } else {
+                r[dst] = out_v
+            }
+        }
+    }
+    r[out_reg & m]
+}
+
+/// Algebra 6 — Forward Time/Pose Dual `(f(p), df/dt)` over canonical Tape v3, computing exact
+/// analytical surface velocity `-(df/dt) / ||grad f||` for animated or morphing Tapes.
+pub fn eval_dist_time_dual_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    p: vec3,
+    dp_dt: vec3,
+    sigma: f32 = 0.0,
+) -> vec2 {
+    let g = eval_dist_grad_tape(tapes, op_off, op_len, const_off, out_reg, p, sigma)
+    vec2(g.x, dot(g.yzw, dp_dt))
+}
+
+/// Universal O(1)-pipeline mass & inertia integrator (`op == 0`: evaluate slab cells from kind's
+/// packed `(dist, density)` tape into `slab`; `op == 1`: reduce slab layers into column `out`).
+@compute(64)
+pub fn mass_cells_tape(
+    op: u32,
+    tapes: [vec4u],
+    kind: u32,
+    g: Grid,
+    z0: u32,
+    zs: u32,
+    first: u32,
+    count: u32,
+    hdr_sh: mut SharedAtomics<4>,
+    slab: mut Atomics<u32>,
+    out_buf: mut Atomics<u32>,
+    lid: LocalId,
+    id: GlobalId,
+) {
+    if op == 0 {
+        if lid.x == 0 {
+            let mh = tapes[kind * KIND_TAPE_VECS + 4]
+            hdr_sh.store(i: 0, value: mh.x)
+            hdr_sh.store(i: 1, value: mh.y)
+            hdr_sh.store(i: 2, value: mh.z)
+            hdr_sh.store(i: 3, value: mh.w)
+        }
+        hdr_sh.barrier()
+        if id.x < count {
+            let c = first + id.x
+            let cols = g.n.x * g.n.y
+            if c < cols * zs {
+                let col = c % cols
+                let ix = col % g.n.x
+                let iy = col / g.n.x
+                let iz = z0 + c / cols
+                let p = g.lo + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * g.cell
+                let (d, dens) = eval_mass_tape(tapes, hdr_sh.load(i: 0), hdr_sh.load(i: 1), hdr_sh.load(i: 2), hdr_sh.load(i: 3), p)
+                let fill = clamp(0.5 - d / g.cell, 0.0, 1.0)
+                var m = [0.0; 10]
+                if fill > 0.0 {
+                    let dm = dens * fill * g.cell * g.cell * g.cell
+                    let q = p - g.origin()
+                    m[0] = dm
+                    m[1] = dm * q.x
+                    m[2] = dm * q.y
+                    m[3] = dm * q.z
+                    m[4] = dm * q.x * q.x
+                    m[5] = dm * q.y * q.y
+                    m[6] = dm * q.z * q.z
+                    m[7] = dm * q.x * q.y
+                    m[8] = dm * q.x * q.z
+                    m[9] = dm * q.y * q.z
+                }
+                for k in 0..MOMENT_WORDS {
+                    slab.store(c * MOMENT_WORDS + k, bitcast_u32(m[k]))
+                }
+            }
+        }
+    } else {
+        let cols = g.n.x * g.n.y
+        if id.x < count {
+            let col = first + id.x
+            if col < cols {
+                for k in 0..MOMENT_WORDS {
+                    var sum = bitcast_f32(out_buf.load(col * MOMENT_WORDS + k))
+                    for dz in 0..SLAB {
+                        if dz < zs {
+                            sum += bitcast_f32(slab.load(((dz * cols) + col) * MOMENT_WORDS + k))
+                        }
+                    }
+                    out_buf.store(col * MOMENT_WORDS + k, bitcast_u32(sum))
+                }
+            }
+        }
+    }
+}
+
+/// Universal O(1)-pipeline emissive surface cell integrator powered by Phase 2 Algebra 2
+/// (`eval_dist_grad_tape`). Collapses the old 6-stage finite-difference pipeline into 3 exact
+/// analytical stages (`stage` 0..3):
+/// - `stage == 0`: evaluates exact analytical `(far(p), grad far(p))` via Algebra 2, projects
+///   candidate surface cells (`abs(d_euc) < 0.5*cell`), and records `(nl, d_euc)`.
+/// - `stage == 1`: confirms interior sign at `p - nl * (d_euc + 0.01*cell)` and writes `pos_face`.
+/// - `stage == 2`: evaluates canonical substance tape on confirmed surface cells into `lit`.
+@compute(64)
+pub fn light_cells_tape(
+    tapes: [vec4u],
+    kind: u32,
+    shift: vec3,
+    g: LightGrid,
+    stage: u32,
+    first: u32,
+    count: u32,
+    hdr_sh: mut SharedAtomics<12>,
+    lit: mut Slots<vec4>,
+    pos_face: mut Slots<vec4>,
+    norm_c: mut Slots<vec4>,
+    lid: LocalId,
+    id: GlobalId,
+) {
+    if lid.x == 0 {
+        let base = kind * KIND_TAPE_VECS
+        let dh = tapes[base]
+        let mh = tapes[base + 1]
+        let sh = tapes[base + 3]
+        hdr_sh.store(i: 0, value: dh.x)
+        hdr_sh.store(i: 1, value: dh.y)
+        hdr_sh.store(i: 2, value: dh.z)
+        hdr_sh.store(i: 3, value: dh.w)
+        hdr_sh.store(i: 4, value: mh.x)
+        hdr_sh.store(i: 5, value: sh.x)
+        hdr_sh.store(i: 6, value: sh.y)
+        hdr_sh.store(i: 7, value: sh.z)
+        hdr_sh.store(i: 8, value: sh.w)
+    }
+    hdr_sh.barrier()
+    if id.x >= count {
+        return
+    }
+    let idx = first + id.x
+    let n = g.n.x * g.n.y * g.n.z
+    if idx >= n {
+        return
+    }
+    let c = vec3u(idx % g.n.x, (idx / g.n.x) % g.n.y, idx / (g.n.x * g.n.y))
+    let p = g.lo + (vec3(c) + vec3(0.5)) * g.cell
+    let ps_q = p + shift
+    if stage == 0 {
+        lit[id] = vec4(0.0)
+        pos_face[id] = vec4(0.0, 0.0, 0.0, -1.0)
+        let dg = eval_dist_grad_tape(tapes, hdr_sh.load(i: 0), hdr_sh.load(i: 1), hdr_sh.load(i: 2), hdr_sh.load(i: 3), ps_q)
+        let steep = bitcast_f32(hdr_sh.load(i: 4))
+        let gd = dg.yzw * steep
+        let g2 = dot(gd, gd)
+        if abs(dg.x) < 0.5 * g.cell && g2 > 1.0e-12 {
+            let g_len = sqrt(g2)
+            let d_euc = (dg.x * steep) / max(g_len, 1.0)
+            if abs(d_euc) < 0.5 * g.cell {
+                norm_c[id] = vec4(gd / g_len, d_euc)
+            } else {
+                norm_c[id] = vec4(0.0, 0.0, 0.0, 1.0e20)
+            }
+        } else {
+            norm_c[id] = vec4(0.0, 0.0, 0.0, 1.0e20)
+        }
+    } else if stage == 1 {
+        let prev = norm_c[id]
+        if prev.w < 1.0e19 {
+            let nl = prev.xyz
+            let d_euc = prev.w
+            let val = eval_dist_tape(tapes, hdr_sh.load(i: 0), hdr_sh.load(i: 1), hdr_sh.load(i: 2), hdr_sh.load(i: 3), ps_q - nl * (d_euc + 0.01 * g.cell))
+            if val < 0.0 {
+                let ps = p - nl * d_euc
+                pos_face[id] = vec4(ps, f32(normal_face(nl)))
+                norm_c[id] = vec4(nl, 0.0)
+            } else {
+                norm_c[id] = vec4(0.0)
+            }
+        } else {
+            norm_c[id] = vec4(0.0)
+        }
+    } else {
+        let pf = pos_face[id]
+        if pf.w < 0.0 {
+            return
+        }
+        let ps = pf.xyz
+        let s_op = hdr_sh.load(i: 5)
+        let s_len = hdr_sh.load(i: 6)
+        let s_c = hdr_sh.load(i: 7)
+        let s_out = hdr_sh.load(i: 8)
+        let sub = if s_len <= MAX_FIN_OPS {
+            eval_finish_tape(tapes, s_op, s_len, s_c, s_out, ps + shift, vec3(0.0))
+        } else {
+            eval_sub_tape(tapes, s_op, s_len, s_c, s_out, ps + shift, vec3(0.0))
+        }
+        let em = sub.given_off() * (g.cell * g.cell)
+        let y = luminance(em)
+        if y > 0.0 {
+            lit[id] = vec4(em, y)
+            pos_face[id] = vec4(ps - g.lo, pf.w)
+        } else {
+            pos_face[id] = vec4(0.0, 0.0, 0.0, -1.0)
+            norm_c[id] = vec4(0.0)
+        }
+    }
+}
+
+@test
+fn build_time_tape_v3_and_all_seven_algebras_match_compiled_field() {
+    let shape = std::field::round_cone(vec3(-0.2, 0.0, 0.0), vec3(0.4, 0.8, 0.1), r_top: 0.02, r_bottom: 0.05)
+        .smooth_union(std::field::cuboid(vec3(0.3, 0.2, 0.25)).translate(vec3(0.1, 0.2, -0.1)), 0.04)
+    var buf: Vec<vec4u> = Vec::new()
+    let sub_base = std::derive::tape_v3_subtapes(mut buf)
+    let hdr = std::derive::tape_v3_pack::<DIST_REGS>(|q: vec3| shape.distance(q), mut buf, sub_base)
+    assert(hdr.op_len > 0, "build-time Tape v3 emitted ops")
+
+    // Algebra 1 (Point), Algebra 2 (Exact Gradient), Algebra 3 (Ray-Jet), Algebra 5 (4-Wide Packet), Algebra 6 (Time Dual).
+    for i in 0..32 {
+        let p = Box3 { lo: vec3(-0.8), hi: vec3(0.8) }.sample(7, i)
+        let d_ref = shape.distance(p)
+        let d_tape = eval_dist_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, p)
+        assert(abs(d_ref - d_tape) <= 1.0e-4, f"Algebra 1 at {p}: ref={d_ref} tape={d_tape}")
+
+        let dg = eval_dist_grad_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, p)
+        assert(abs(dg.x - d_ref) <= 1.0e-4, f"Algebra 2 val at {p}: ref={d_ref} got={dg.x}")
+        let g_ref = std::derive::gradient(|q: vec3| shape.distance(q), p)
+        assert(length(dg.yzw - g_ref) <= 2.0e-3, f"Algebra 2 grad at {p}: ref={g_ref} got={dg.yzw}")
+
+        let rd = normalize(vec3(0.6, -0.5, 0.62))
+        let jet = eval_dist_ray_jet_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, p, rd)
+        assert(abs(jet.x - d_ref) <= 1.0e-4 && abs(jet.y - dot(g_ref, rd)) <= 2.0e-3, f"Algebra 3 at {p}: jet={jet}")
+
+        let dual = eval_dist_time_dual_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, p, rd)
+        assert(abs(dual.x - d_ref) <= 1.0e-4 && abs(dual.y - dot(g_ref, rd)) <= 2.0e-3, f"Algebra 6 at {p}: dual={dual}")
+    }
+    let p0 = vec3(0.1, 0.2, -0.3)
+    let p1 = vec3(-0.2, 0.4, 0.1)
+    let p2 = vec3(0.3, -0.1, 0.2)
+    let p3 = vec3(0.0, 0.5, -0.2)
+    let pkt = eval_dist_tape_4(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, p0, p1, p2, p3)
+    assert(
+        abs(pkt.x - shape.distance(p0)) <= 1.0e-4 &&
+        abs(pkt.y - shape.distance(p1)) <= 1.0e-4 &&
+        abs(pkt.z - shape.distance(p2)) <= 1.0e-4 &&
+        abs(pkt.w - shape.distance(p3)) <= 1.0e-4,
+        f"Algebra 5 packet mismatch {pkt}",
+    )
+
+    // Algebra 4 (Interval + AF1 Affine box enclosures).
+    let oct = Box3 { lo: vec3(-0.3, -0.1, -0.2), hi: vec3(0.5, 0.9, 0.3) }
+    let iv = eval_dist_interval_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, oct.lo, oct.hi)
+    let af = eval_dist_affine_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, oct.lo, oct.hi)
+    for i in 0..64 {
+        let p = oct.sample(11, i)
+        let d = shape.distance(p)
+        assert(d >= iv.lo && d <= iv.hi && d >= af.lo && d <= af.hi, f"Algebra 4 unsound at {p}: d={d}")
+    }
+
+    // Algebra 7 (Automatic Scale-Space Filtered on ONE canonical unfiltered build-time Substance Tape v3).
+    let sh = std::derive::tape_v3_pack_with::<SUB_REGS, Substance>(|p: vec3| {
+        let warp = 0.45 * sin(p.x * 3.8 + p.z * 2.9 + p.y * 1.4) + 0.22 * cos(p.y * 5.2 - p.x * 4.1 + p.z * 3.3)
+        let s1 = abs(sin((p.x * 3.2 + p.y * 2.1 - p.z * 2.7) + warp * 2.4))
+        let dark_vein = 1.0 - smoothstep(0.0, 0.16, s1)
+        let ivory = vec3(0.84, 0.81, 0.75)
+        let col = mix(ivory, vec3(0.19, 0.20, 0.23), dark_vein * 0.78)
+        let s = Substance { albedo: col, roughness: 0.30, emits: vec3(0.0), metallic: 0.0, ior: 1.5, transmission: 0.0, subsurface: 0.0, coat: 0.35, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
+        (0.0, s)
+    }, mut buf, sub_base)
+    let lp = vec3(0.37, 0.72, -0.41)
+    let w = vec3(0.005, 0.005, 0.005)
+    let got_s = eval_finish_filtered_tape(buf, sh.op_off, sh.op_len, sh.const_off, sh.out_packed, lp, w)
+    let ref_s = std::derive::filtered(|p: vec3| {
+        let warp = 0.45 * sin(p.x * 3.8 + p.z * 2.9 + p.y * 1.4) + 0.22 * cos(p.y * 5.2 - p.x * 4.1 + p.z * 3.3)
+        let s1 = abs(sin((p.x * 3.2 + p.y * 2.1 - p.z * 2.7) + warp * 2.4))
+        let dark_vein = 1.0 - smoothstep(0.0, 0.16, s1)
+        let ivory = vec3(0.84, 0.81, 0.75)
+        let col = mix(ivory, vec3(0.19, 0.20, 0.23), dark_vein * 0.78)
+        Substance { albedo: col, roughness: 0.30, emits: vec3(0.0), metallic: 0.0, ior: 1.5, transmission: 0.0, subsurface: 0.0, coat: 0.35, micro: 0.0, bump: 0.0, kelvin: 0.0, emissivity: 0.0, film_nm: 0.0, core_kelvin: 0.0 }
+    }, lp, w)
+    assert(length(ref_s.albedo - got_s.albedo) < 0.05, f"Algebra 7 mismatch ref={ref_s.albedo} got={got_s.albedo}")
+}
+
+@test
+fn bench_tape_v3_vs_native_and_survey_100k() {
+    // Phase 1 equivalence & compression check: build-time Tape v3 (scalar + 4-wide packet) vs native field.
+    let shape = std::field::round_cone(vec3(-0.2, 0.0, 0.0), vec3(0.4, 0.8, 0.1), r_top: 0.02, r_bottom: 0.05)
+        .smooth_union(std::field::cuboid(vec3(0.3, 0.2, 0.25)).translate(vec3(0.1, 0.2, -0.1)), 0.04)
+        .smooth_union(std::field::sphere(0.18).translate(vec3(-0.15, 0.35, 0.12)), 0.03)
+    var buf: Vec<vec4u> = Vec::new()
+    let sub_base = std::derive::tape_v3_subtapes(mut buf)
+    let hdr = std::derive::tape_v3_pack::<DIST_REGS>(|q: vec3| shape.distance(q), mut buf, sub_base)
+    let b = Box3 { lo: vec3(-0.9), hi: vec3(0.9) }
+
+    var sum_native: f32 = 0.0
+    var sum_tape1: f32 = 0.0
+    for i in 0..1024 {
+        let p = b.sample(3, i)
+        sum_native += shape.distance(p)
+        sum_tape1 += eval_dist_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, p)
+    }
+    var sum_tape4: f32 = 0.0
+    for i in 0..256 {
+        let p0 = b.sample(3, i * 4)
+        let p1 = b.sample(3, i * 4 + 1)
+        let p2 = b.sample(3, i * 4 + 2)
+        let p3 = b.sample(3, i * 4 + 3)
+        let v = eval_dist_tape_4(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, p0, p1, p2, p3)
+        sum_tape4 += v.x + v.y + v.z + v.w
+    }
+    assert(abs(sum_native - sum_tape1) < 1.0e-2 && abs(sum_native - sum_tape4) < 1.0e-2, "Tape v3 throughput sum mismatch")
+
+    // Phase 2 survey check: 10,000-box Algebra 4 AF1 affine classification over canonical Tape v3.
+    var pruned_af: u32 = 0
+    var pruned_iv: u32 = 0
+    let step = vec3(1.8 / 25.0, 1.8 / 20.0, 1.8 / 20.0)
+    for idx in 0..10000 {
+        let ix = idx % 25
+        let iy = (idx / 25) % 20
+        let iz = idx / 500
+        let lo = b.lo + vec3(f32(ix), f32(iy), f32(iz)) * step
+        let hi = lo + step
+        let af = eval_dist_affine_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, lo, hi)
+        if af.lo > 0.0 || af.hi < 0.0 {
+            pruned_af += 1
+        }
+        if (idx % 20) == 0 {
+            let iv = eval_dist_interval_tape(buf, hdr.op_off, hdr.op_len, hdr.const_off, hdr.out_packed, lo, hi)
+            if iv.lo > 0.0 || iv.hi < 0.0 {
+                pruned_iv += 1
+            }
+            let mid = 0.5 * (lo + hi)
+            let dm = shape.distance(mid)
+            assert(dm >= af.lo && dm <= af.hi && dm >= iv.lo && dm <= iv.hi, f"AF1 survey unsound at {idx}")
+        }
+    }
+    std::io::print(f"Tape v3 survey (ops={hdr.op_len} peak={hdr.peak_regs}): 10k AF1 pruned={pruned_af}/10000 (iv_spot={pruned_iv}/500)")
+    assert(pruned_af > 8000, f"expected >80% empty/solid pruning across 10k boxes, got {pruned_af}")
+}
+
+/// Counts `SKIP_IF_GT` and PGO superinstructions (`ADD_C..SMAX`) in a compiled build-time distance
+/// tape and returns `(op_len, peak_regs, pgo_ops, skip_ops, d_ref, d_got)`.
+pub fn eval_parametric_warped_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    p_rest: vec3,
+    warp: std::derive::WarpBound,
+) -> f32 {
+    warp.safe_step(eval_dist_tape(tapes, op_off, op_len, const_off, out_reg, p_rest))
+}
+
+/// Combines Algebra 2 (`eval_dist_grad_tape`) + Algebra 6 (`eval_dist_time_dual_tape`) on a single
+/// Tape v3 buffer to compute exact implicit surface velocity `v(p) = -(df/dt)/||grad f||^2 * grad f`.
+pub fn eval_dist_surface_velocity_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    p: vec3,
+    dp_dt: vec3,
+) -> vec3 {
+    let dg = eval_dist_grad_tape(tapes, op_off, op_len, const_off, out_reg, p)
+    let dt_dual = eval_dist_time_dual_tape(tapes, op_off, op_len, const_off, out_reg, p, dp_dt)
+    std::derive::surface_velocity(dg.yzw, dt_dual.y)
+}

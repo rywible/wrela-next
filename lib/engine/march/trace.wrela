@@ -1,0 +1,1486 @@
+// Ray-marching kernels, tile pruning, surface hit polishing, and sun visibility (`march::trace`).
+
+use matter::matter::{Matter, SCOPE, matter}
+use matter::medium::{Medium, NoMedium, dual_hg_phase, medium_optical_depth_quad, multi_scatter_sun}
+use matter::sky::{Sky, Sun}
+use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt, sellmeier_ior, spectral_band_rgb, wos_sss_thickness}
+use matter::thermal::glow
+use march::caustics::{Caustics, caustics}
+use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_LAYERS, GBUF_N, gbuffer_substance, ign, oct_pack_sn, oct_unpack_sn, tetra_corner}
+use march::lights::{LIGHTS_MOST, Light, LightPatch, Lights, Reservoir, light_seen_fast, lights, lights_scattered, restir_hash, restir_next_u01, restir_shaded, restir_vol_ris_many}
+use march::post::{Post, post}
+use march::radiance_cache::{RadianceCache, RadianceField, radiance_cache, rc_round_packed}
+use march::reflect::{ReflectAo, reflect_ao}
+use march::upscale::{Upscale, jitter_of, upscale}
+use matter::world::{Thing, World, thing}
+use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
+use march::skylight::{SkyCache, sky_background, sky_cache, sky_irradiance, sky_specular}
+use picture::eye::{Eye, View, view}
+use picture::look::Look
+use picture::picture::{Picture, picture}
+use picture::screen::cover
+use std::collections::Vec
+use std::derive::{RayJet, ray_jet}
+use std::field::{ALL_LIVE, Bound, Field, Held, Live, Sphere, Surface, With, held}
+use std::gpu::{
+    AppendBuffer, Append, Atomics, ClipPosition, Cull, DispatchArgs, DrawArgs, FragCoord, GlobalId,
+    GpuBuffer, GpuSpan, InstanceIndex, LocalId, SharedAtomics, Slots, Targets2, Targets4, Texels, VertexIndex,
+    WorkgroupId, append_buffer, buffer_of, copy_texture, kernel_work, subgroup_any,
+    subgroup_exclusive_add, subgroup_max, subgroup_min, R32Float, R32Uint, Rgba16Float, Rgba32Float, Sampler, Texture, Texture3d, TextureArray, begin_array_pass4, begin_pass, begin_pass2, buffer,
+    dispatch, draw, features, label, limits, read, texture, writable_texture, writable_texture_array, write,
+}
+use std::hash::StateHash
+use std::io::{Pending, print}
+use std::math::{PI, TAU}
+
+
+/// The most steps an eye's ray takes, and a ray toward the sun.
+pub const EYE_STEPS: u32 = 512
+pub const SUN_STEPS: u32 = 256
+
+/// The farthest a ray goes (m), where the world's bound reaches farther.
+pub const FAR: f32 = 10000.0
+
+/// A ray's state between rounds (`Rgba32Float`): `x` how far along it is (m: where it asks
+/// next), `y` its steps times 4 plus what it is (one of these), `z` how far along it the empty
+/// spheres it has asked reach (m: the ray is proven clear of matter up to there), `w` the sun's
+/// ray's least share of the disc it has passed (its penumbra, 1 where nothing came near, under 0
+/// as far into matter as it went, -1 all of the disc hidden).
+pub const MARCHING: u32 = 0
+pub const HIT: u32 = 1
+pub const MISSED: u32 = 2
+/// The surface faces away from the sun, or there is no surface: nothing marched.
+pub const UNASKED: u32 = 3
+
+/// A ray's reach (its state's `z`) where its surface was drawn before its first round by another
+/// way and nothing of it is marched (`MarchSight::over`).
+const MET: f32 = -1.0
+
+/// What a ray's state (`MARCHING`...) says it is, its steps, and whether it has stopped taking
+/// longer steps (`plain`: one failed, so it is near what it nearly met).
+pub fn what_of(s: vec4) -> u32 {
+    u32(s.y) % 4
+}
+
+pub fn steps_of(s: vec4) -> u32 {
+    u32(s.y) / 8
+}
+
+pub fn plain_of(s: vec4) -> bool {
+    (u32(s.y) / 4) % 2 == 1
+}
+
+/// A ray's state of `t`, `steps` taken, being `what`, `plain`, proven clear to `reach`, penumbra
+/// `least`.
+pub fn state(t: f32, steps: u32, what: u32, plain: bool, reach: f32, least: f32) -> vec4 {
+    vec4(t, f32(steps * 8 + (if plain { 4 } else { 0 }) + what), reach, least)
+}
+
+/// How much longer a step is than what matter allows (`marched`): kept only where the sphere
+/// it reaches overlaps the one it left (J. Keinert et al., "Enhanced Sphere Tracing", 2014).
+pub const OVER: f32 = 1.6
+
+
+
+/// The steps of a round, as one invocation may do them: the most of 256, 128, 64, 32, 16 and 8
+/// whose work, at `step` work a step and a fifth more, is within the line's work at an idle clock
+/// (`IDLE_SHARE` of what one lane may do, `limits().lane_work`: W0016's line), so no lane of a
+/// round's draw holds its tile long even on a GPU that has slowed its clock.
+pub fn round_steps(step: u32) -> u32 {
+    let each = f32(max(step, 1)) * 1.2 + 24.0
+    let most = IDLE_SHARE * f32(limits().lane_work)
+    if 256.0 * each <= most {
+        256
+    } else if 128.0 * each <= most {
+        128
+    } else if 64.0 * each <= most {
+        64
+    } else if 32.0 * each <= most {
+        32
+    } else if 16.0 * each <= most {
+        16
+    } else {
+        8
+    }
+}
+
+/// The share of a lane's line (its work at the warm clock) it does in the line at an idle clock:
+/// the M4's 567,768 of 2,441,406 (the Radeon's 1,190,929 of 4,882,812 is a little more).
+const IDLE_SHARE: f32 = 0.2325
+
+/// How many bands of rows a round of `steps` steps of `step` work over `width` x `height` pixels
+/// is drawn in: each band's bound (every ray marching every step) at most `BAND_MS` of the GPU's
+/// time at its unit (`limits().step_work` thousand units in 50 ms).
+pub fn bands(width: u32, height: u32, steps: u32, step: u32) -> u32 {
+    let work = f64(width) * f64(height) * f64(steps) * (f64(max(step, 1)) * 1.2 + 24.0)
+    let ms = work * 50.0 / (f64(limits().step_work) * 1000.0)
+    u32(clamp(ceil(ms / BAND_MS), 1.0, f64(max(height / 2, 1))))
+}
+
+/// The most of the GPU's time one band's bound may be (ms).
+pub const BAND_MS: f64 = 20.0
+
+/// The world as the marcher asks it: its field (`Matter`: the world's things joined, each with
+/// its bound kept), within the sphere `held`. Everything a ray asks goes through it: how far
+/// matter is, which way it faces, what it is made of.
+pub borrow struct Asked<M> {
+    pub m: borrow Matter<M>,
+    pub held: vec4,
+    /// How much longer a step is than what matter allows (`OVER`).
+    pub over: f32,
+}
+
+impl<M: Field<Substance>> Asked<M> {
+    /// The steepness a step is divided by: the world's.
+    pub fn steep(self) -> f32 {
+        self.m.steep
+    }
+
+    /// How far matter is from `p` (m), at the least (`Matter::far`).
+    pub fn far(self, p: vec3) -> f32 {
+        self.m.far(p)
+    }
+
+    /// Safe step from `p` along unit ray `d` (`Matter::ray_far`).
+    pub fn ray_far(self, p: vec3, d: vec3, over: f32) -> f32 {
+        self.m.ray_far(p, d, over)
+    }
+
+    /// How far matter is from `p` (m) using pruned tile mask `live`.
+    pub fn far_live(self, p: vec3, live: Live) -> f32 {
+        self.m.far_live_at(p, live, 0.0)
+    }
+
+    /// Safe step from `p` along unit ray `d` using pruned tile mask `live`.
+    pub fn ray_far_live(self, p: vec3, d: vec3, over: f32, live: Live) -> f32 {
+        self.m.ray_far_live(p, d, over, live)
+    }
+
+    /// The world's distance within `SCOPE` using pruned tile mask `live`.
+    pub fn within_live(self, p: vec3, live: Live) -> f32 {
+        self.m.field.distance_live(p, live)
+    }
+
+    /// Where a ray from `o` along `d` (unit) enters and leaves the sphere that holds all matter.
+    pub fn span(self, o: vec3, d: vec3) -> vec2 {
+        let oc = o - self.held.xyz
+        let b = dot(oc, d)
+        let h = b * b - (dot(oc, oc) - self.held.w * self.held.w)
+        if !(h >= 0.0) {
+            return vec2(1.0, 0.0)
+        }
+        let r = sqrt(h)
+        vec2(-b - r, -b + r)
+    }
+
+    /// The world's distance within `SCOPE`.
+    pub fn within(self, p: vec3) -> f32 {
+        self.m.field.distance_within(p, SCOPE)
+    }
+
+    /// Which way matter faces at `p` on its surface as a footprint `across` m wide sees it
+    /// (`Matter::facing_over`'s tetrahedron). Exact Euclidean SDFs (`steep == 1`, no sub-pixel
+    /// displacement noise) use a tight differential (`<= 0.25 mm`) so sharp creases and sub-pixel
+    /// thin staves never blur across their medial axis.
+    pub fn facing_over(self, p: vec3, came: vec3, across: f32) -> vec3 {
+        let h_raw = 0.5 * max(across, 1.0e-5)
+        let h = if self.m.steep <= 1.001 { min(h_raw, 0.00025) } else { h_raw }
+        var g = vec3(0.0)
+        for k in 0..4 {
+            let e = tetra_corner(k)
+            g += e * self.within(p + e * h)
+        }
+        if dot(g, g) > 1.0e-20 {
+            let gn = normalize(g)
+            return self.m.field.shade_normal(p, gn, max(across * 4.0, 1.0e-5))
+        }
+        came
+    }
+
+    /// As `facing_over`, using pruned tile mask `live`.
+    pub fn facing_over_live(self, p: vec3, came: vec3, across: f32, live: Live) -> vec3 {
+        let h_raw = 0.5 * max(across, 1.0e-5)
+        let h = if self.m.steep <= 1.001 { min(h_raw, 0.00025) } else { h_raw }
+        var g = vec3(0.0)
+        for k in 0..4 {
+            let e = tetra_corner(k)
+            g += e * self.within_live(p + e * h, live)
+        }
+        if dot(g, g) > 1.0e-20 {
+            let gn = normalize(g)
+            return self.m.field.shade_normal(p, gn, max(across * 4.0, 1.0e-5))
+        }
+        came
+    }
+}
+
+/// A pixel's footprint a metre along the view (m): its width at `t` m is `t` times this.
+pub fn footprint(v: View) -> f32 {
+    v.pixel()
+}
+
+/// An eye's ray afresh: from where it enters the sphere that holds all matter to where it leaves
+/// it (or `FAR`); missed where it doesn't meet the sphere.
+pub fn eye_begun<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3) -> vec4 {
+    let span = w.span(o, d)
+    let end = min(span.y, FAR)
+    if !(end > max(span.x, 0.0)) {
+        return state(0.0, 0, MISSED, false, 0.0, 1.0)
+    }
+    let t = max(span.x, 0.0)
+    state(t, 0, MARCHING, false, t, 1.0)
+}
+
+/// How far a ray toward a disc asks on past where it met matter (`hidden`): the disc's radius
+/// there (`wide`), or half the eye's footprint (`half`), the wider.
+pub fn across(wide: f32, half: f32) -> f32 {
+    max(wide, half)
+}
+
+/// The share of the disc that matter a ray toward it met hides, as its penumbra (its distance
+/// over the disc's radius `wide`: under 0 as deep in matter as the ray goes, -1 all of the disc
+/// hidden): from its distance where it met it (`f`), and `across` on (`f1`) and twice that on
+/// (`f2`). Where matter is still there twice across on, or near (within half the disc's radius:
+/// a ray that runs along a surface meets it again and again), it is as deep as the disc is
+/// wide: all of the disc hidden. Else it was thinner, and hides as much as the ray went into it (the
+/// deeper of the two asks within it): the disc's inner penumbra, which a thing thinner than the
+/// disc is wide (a rod far from what it shades) casts alone. Two asks for each thing met, so the
+/// ray's work is bounded.
+pub fn hidden(f: f32, f1: f32, f2: f32, wide: f32, half: f32) -> f32 {
+    if f2 < max(half, 0.5 * wide) { -1.0 } else { max(min(f, f1) / wide, -1.0) }
+}
+
+/// A ray from `o` along `d` (unit) moved on from its state `s` by up to `steps` steps: each step
+/// `OVER` times the field's distance over its steepness (`Asked::far`), kept where the sphere
+/// it reaches overlaps the empty ones before it (else the ray goes back to where they reach and
+/// takes plain steps from there on), until that distance is under `half` plus `grows` times how far along it
+/// is (half its footprint there: a hit), or it is past `end` (a miss). A ray still marching is
+/// left so, for the next round. `track` keeps the least share of a disc `tan` wide the ray
+/// passed (`min distance / (t tan)`: its penumbra), and the ray goes on past what it meets
+/// where that hides part of the disc (`hidden`), a hit only where it hides all of it. With `cone` over 0 the ray stands for a cone
+/// `cone` times as wide as it is far: it steps only as far as the sphere holds the whole cone
+/// (to `t + s` where `sqrt(s² + (cone (t + s))²) <= f`, which `s = (f - cone t) / (1 + cone)`
+/// keeps), and stops where the sphere no longer holds the cone (`grows` = `cone`).
+pub fn marched<M: Field<Substance>>(
+    w: Asked<M>,
+    o: vec3,
+    d: vec3,
+    s: vec4,
+    end: f32,
+    half: f32,
+    grows: f32,
+    steps: u32,
+    max_steps: u32,
+    track: bool,
+    tan: f32,
+    cone: f32,
+    use_ray: bool,
+    live: Live,
+    use_live: bool,
+) -> vec4 {
+    var t = s.x
+    var taken = steps_of(s)
+    var what = what_of(s)
+    var reach = s.z
+    var least = s.w
+    var plain = plain_of(s)
+    // (A ray toward the disc that met matter asks on past it (`hidden`), with the loop's one ask
+    // a step so its work is a step's: where it met (`mt`), the least of its distances since
+    // (`mlow`), and the disc's radius there (`mwide`: over 0 as it asks `across` on, under 0 as it
+    // asks twice that, 0 as it marches).)
+    var mt: f32 = 0.0
+    var mlow: f32 = 0.0
+    var mwide: f32 = 0.0
+    let lim = min(steps, max_steps)
+    if w.m.field.is_convex() && !track && cone == 0.0 && !use_live && lim > 0 {
+        let hit_tol = max(half + grows * max(t, 0.0), 1.0e-5)
+        let (hit_j, tj, js) = march_convex_jet(w.m, o, d, t, end, hit_tol, lim)
+        let tot = taken + js
+        if hit_j {
+            return state(tj, tot, HIT, true, tj, least)
+        }
+        if tj >= end || js < lim {
+            return state(tj, tot, MISSED, true, tj, least)
+        }
+        return state(tj, tot, MARCHING, true, tj, least)
+    }
+    for i in 0..max_steps {
+        if i >= lim || what != MARCHING {
+            break
+        }
+        if t > end && mwide == 0.0 {
+            what = MISSED
+        } else {
+            // (Past its end, an ask past what it met finds nothing.)
+            let f = if t > end {
+                1.0e30
+            } else if use_live {
+                if use_ray {
+                    w.ray_far_live(o + d * t, d, if plain { 1.0 } else { w.over }, live)
+                } else {
+                    w.far_live(o + d * t, live)
+                }
+            } else if use_ray {
+                w.ray_far(o + d * t, d, if plain { 1.0 } else { w.over })
+            } else {
+                w.far(o + d * t)
+            }
+            taken += 1
+            if mwide > 0.0 {
+                if f <= -mwide {
+                    // A disc's radius deep: all of it hidden.
+                    what = HIT
+                } else {
+                    mlow = min(mlow, f)
+                    t = mt + 2.0 * across(mwide, half)
+                    mwide = -mwide
+                }
+            } else if mwide < 0.0 {
+                least = min(least, hidden(mlow, mlow, f, -mwide, half))
+                mwide = 0.0
+                if least <= -1.0 {
+                    what = HIT
+                } else {
+                    // Past what it met, a plain step on from here.
+                    reach = t + f
+                    t += f
+                    plain = true
+                }
+            } else if t > reach && t - f > reach {
+                // Past what the spheres before it hold empty: back to where they reach, and
+                // plain steps from there on (Keinert et al.'s rule: it is near something).
+                t = reach
+                plain = true
+            } else if f < half + grows * t {
+                if track && t * tan > half {
+                    // A ray toward the disc: as much of it as what it met hides (`hidden`), and
+                    // on past it where that is not all. (Where the disc is no wider than the
+                    // eye's footprint, its penumbra is under a pixel: a hit.)
+                    mt = t
+                    mlow = f
+                    mwide = t * tan
+                    t = mt + across(mwide, half)
+                } else {
+                    what = HIT
+                }
+            } else {
+                if track && t > 0.0 {
+                    least = min(least, f / (t * tan))
+                }
+                reach = t + f
+                // A cone `cone` wide a metre along stays in the sphere for a step of this.
+                let step = (f - cone * t) / (1.0 + cone)
+                t += if plain { step } else { w.over * step }
+            }
+        }
+    }
+    // (A round that ends as it asks past what it met: back to where it met it, to meet it again.)
+    if mwide != 0.0 {
+        t = mt
+    }
+    state(t, taken, what, plain, reach, least)
+}
+
+/// Reads the 128-bit pruned part mask for screen tile `tile` (`tx + ty * cw`).
+pub fn read_tile_live(tile_live: [u32], tile: u32) -> Live {
+    let o = tile * 4
+    Live { words: vec4u(tile_live[o], tile_live[o + 1], tile_live[o + 2], tile_live[o + 3]) }
+}
+
+/// Order-preserving IEEE-754 f32 -> u32 encoding for shared-memory atomic min/max across signed floats.
+pub fn f32_to_ord(v: f32) -> u32 {
+    let b = bitcast_u32(v)
+    if (b & 0x80000000) != 0 { b ^ 0xFFFFFFFF } else { b ^ 0x80000000 }
+}
+
+pub fn ord_to_f32(u: u32) -> f32 {
+    let b = if (u & 0x80000000) != 0 { u ^ 0x80000000 } else { u ^ 0xFFFFFFFF }
+    bitcast_f32(b)
+}
+
+/// Unified workgroup `8x8` screen-tile frustum/shadow-beam bound pruning (`op == 0`: eye frustum
+/// for `draw_beside`, `op == 1`: sun shadow beam for `sun_within`).
+/// Unified workgroup `8x8` tile pruning (`op == 0`: eye frustum part mask + max depth;
+/// `op == 1`: sun cone part mask; `op == 2`: Forward+ screen-tile light culling).
+@compute(8, 8)
+pub fn tile_prune_cs<M: Field<Substance>>(
+    op: u32,
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    store_sun: Texture<Rgba32Float>,
+    lights: [Light],
+    lights_n: u32,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    width: u32,
+    height: u32,
+    full_w: u32,
+    full_h: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    cw: u32,
+    sh: mut SharedAtomics<13>,
+    tile_live: mut Atomics<u32>,
+    tile_end: mut Atomics<u32>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    if op == 0 {
+        if lid.x == 0 && lid.y == 0 {
+            sh.store(0, 0)
+        }
+        sh.barrier()
+        let x = wid.x * TILE + lid.x
+        let y = wid.y * TILE + lid.y
+        var cap: f32 = 0.0
+        if x < width && y < height {
+            let met = place.load(x, y).w
+            cap = if met > 0.0 { met } else { FAR }
+        }
+        if cap > 0.0 {
+            let _ = sh.max(0, bitcast_u32(cap))
+        }
+        sh.barrier()
+        if lid.x == 0 && lid.y == 0 {
+            let tid = wid.x + wid.y * cw
+            let tmax = min(bitcast_f32(sh.load(0)), FAR)
+            tile_end.store(tid, bitcast_u32(tmax))
+            let d = v.ray(vec2(f32(wid.x * TILE) + 0.5 * f32(TILE), f32(wid.y * TILE) + 0.5 * f32(TILE)))
+            let sp = w.span(v.at, d)
+            let t0 = max(sp.x, 0.0)
+            let t1 = min(min(sp.y, FAR), tmax)
+            var words = vec4u(0)
+            if t1 > t0 {
+                let fp = footprint(v)
+                let lv = w.m.field.live_cone(v.at, d, vec3(0.0), TILE_REACH * fp, 0.0, t0, t1, 0.5 * fp * t1)
+                words = lv.words
+            }
+            let o = tid * 4
+            tile_live.store(o, words.x)
+            tile_live.store(o + 1, words.y)
+            tile_live.store(o + 2, words.z)
+            tile_live.store(o + 3, words.w)
+        }
+    } else if op == 1 {
+        if lid.x == 0 && lid.y == 0 {
+            sh.store(0, 0xFFFFFFFF)
+            sh.store(1, 0xFFFFFFFF)
+            sh.store(2, 0xFFFFFFFF)
+            sh.store(3, 0)
+            sh.store(4, 0)
+            sh.store(5, 0)
+            sh.store(6, 0)
+            sh.store(7, 0)
+        }
+        sh.barrier()
+        let x = wid.x * TILE + lid.x
+        let y = wid.y * TILE + lid.y
+        if x < width && y < height {
+            if what_of(store_sun.load(x, y)) == MISSED {
+                let px = min(x * stride + ox, full_w - 1)
+                let py = min(y * stride + oy, full_h - 1)
+                let at = place.load(px, py)
+                if at.w > 0.0 && dot(at.xyz, way) > 0.0 {
+                    let fp = footprint(v) * at.w
+                    let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+                    let _ = sh.min(0, f32_to_ord(o.x))
+                    let _ = sh.min(1, f32_to_ord(o.y))
+                    let _ = sh.min(2, f32_to_ord(o.z))
+                    let _ = sh.max(3, f32_to_ord(o.x))
+                    let _ = sh.max(4, f32_to_ord(o.y))
+                    let _ = sh.max(5, f32_to_ord(o.z))
+                    let _ = sh.max(6, bitcast_u32(at.w))
+                    let _ = sh.or(7, 1)
+                }
+            }
+        }
+        sh.barrier()
+        if lid.x == 0 && lid.y == 0 {
+            let tid = wid.x + wid.y * cw
+            var words = vec4u(0)
+            if sh.load(7) != 0 {
+                let p_lo = vec3(ord_to_f32(sh.load(0)), ord_to_f32(sh.load(1)), ord_to_f32(sh.load(2)))
+                let p_hi = vec3(ord_to_f32(sh.load(3)), ord_to_f32(sh.load(4)), ord_to_f32(sh.load(5)))
+                let p_mid = 0.5 * (p_lo + p_hi)
+                let p_half = 0.5 * (p_hi - p_lo) + vec3(0.01)
+                let p_rad = length(p_half)
+                let eps = 0.5 * footprint(v) * bitcast_f32(sh.load(6))
+                let t_far = min(max(w.span(p_mid, way).y + p_rad, 0.0), most)
+                let lv = w.m.field.live_cone(p_mid, way, p_half, 0.0, tan, 0.0, t_far, eps)
+                words = lv.words
+            }
+            let base = tid * 4
+            tile_live.store(base, words.x)
+            tile_live.store(base + 1, words.y)
+            tile_live.store(base + 2, words.z)
+            tile_live.store(base + 3, words.w)
+        }
+    } else {
+        if lid.x == 0 && lid.y == 0 {
+            sh.store(0, 0xFFFFFFFF)
+            sh.store(1, 0xFFFFFFFF)
+            sh.store(2, 0xFFFFFFFF)
+            sh.store(3, 0)
+            sh.store(4, 0)
+            sh.store(5, 0)
+            sh.store(6, 0)
+            sh.store(7, 0xFFFFFFFF)
+            sh.store(8, 0xFFFFFFFF)
+            sh.store(9, 0xFFFFFFFF)
+            sh.store(10, 0)
+            sh.store(11, 0)
+            sh.store(12, 0)
+        }
+        sh.barrier()
+        let x = wid.x * TILE + lid.x
+        let y = wid.y * TILE + lid.y
+        if x < width && y < height {
+            let at = place.load(x, y)
+            if at.w > 0.0 {
+                let p = v.at + v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5)) * at.w
+                let n = at.xyz
+                let _ = sh.min(0, f32_to_ord(p.x))
+                let _ = sh.min(1, f32_to_ord(p.y))
+                let _ = sh.min(2, f32_to_ord(p.z))
+                let _ = sh.max(3, f32_to_ord(p.x))
+                let _ = sh.max(4, f32_to_ord(p.y))
+                let _ = sh.max(5, f32_to_ord(p.z))
+                let _ = sh.or(6, 1)
+                let _ = sh.min(7, f32_to_ord(n.x))
+                let _ = sh.min(8, f32_to_ord(n.y))
+                let _ = sh.min(9, f32_to_ord(n.z))
+                let _ = sh.max(10, f32_to_ord(n.x))
+                let _ = sh.max(11, f32_to_ord(n.y))
+                let _ = sh.max(12, f32_to_ord(n.z))
+            }
+        }
+        sh.barrier()
+        if lid.x == 0 && lid.y == 0 {
+            var mask: u32 = 0
+            if sh.load(6) != 0 {
+                let p_lo = vec3(ord_to_f32(sh.load(0)), ord_to_f32(sh.load(1)), ord_to_f32(sh.load(2))) - vec3(0.08)
+                let p_hi = vec3(ord_to_f32(sh.load(3)), ord_to_f32(sh.load(4)), ord_to_f32(sh.load(5))) + vec3(0.08)
+                let n_cnt = min(lights_n, LIGHTS_MOST)
+                for j in 0..n_cnt {
+                    let l = lights[j]
+                    let pw = l.power.x + l.power.y + l.power.z
+                    if pw > 0.0 {
+                        let cl = clamp(l.at, p_lo, p_hi)
+                        let dv = l.at - cl
+                        let eff_d2 = max(dot(dv, dv), l.radius * l.radius)
+                        if pw > 1.0e-5 * eff_d2 {
+                            mask = mask | (1 << j)
+                        }
+                    }
+                }
+            }
+            tile_end.store(wid.x + wid.y * cw, mask)
+        }
+    }
+}
+
+/// Unified indirect dispatch/draw argument builder for the marcher (`op`: 0 = tile dispatch slices,
+/// 1 = sun-edge carry slices, 2 = active-tile quad draw args).
+@compute(64)
+pub fn march_args_cs(
+    op: u32,
+    count: [u32],
+    per: u32,
+    slices: u32,
+    max_edges: u32,
+    dispatch_args: mut Slots<DispatchArgs>,
+    draw_args: mut Slots<DrawArgs>,
+    id: GlobalId,
+) {
+    if op == 0 {
+        let k = id.x
+        if k >= slices {
+            return
+        }
+        let first = k * per
+        let n = if count[0] > first { min(count[0] - first, per) } else { 0 }
+        dispatch_args[id] = DispatchArgs { x: n, y: 1, z: 1 }
+        return
+    }
+    if op == 1 {
+        let s = id.x
+        if s >= slices {
+            return
+        }
+        let total = min(count[0], max_edges)
+        let first = s * per
+        let n = if total > first { min(total - first, per) } else { 0 }
+        dispatch_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+        return
+    }
+    if id.x == 0 {
+        draw_args[id] = DrawArgs { vertices: 6, instances: count[0], first_vertex: 0, first_instance: 0 }
+    }
+}
+
+/// Unified ray-march round fragment shader (`mode`: 0 = eye round, 1 = coarse tile cone round,
+/// 2 = sun shadow round).
+@fragment
+pub fn round_fs<M: Field<Substance>>(
+    mode: u32,
+    pixel: FragCoord,
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    prev: Texture<Rgba32Float>,
+    coarse: Texture<Rgba32Float>,
+    last_place: Texture<Rgba32Float>,
+    last_sun: Texture<Rgba32Float>,
+    again: u32,
+    spheres: [vec4],
+    n_spheres: u32,
+    tile_live: [u32],
+    tile_end: [u32],
+    cw: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    begun: u32,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    steps: u32,
+    use_live: bool,
+) -> vec4 {
+    if mode == 1 {
+        let tx = u32(pixel.position.x)
+        let ty = u32(pixel.position.y)
+        var live = ALL_LIVE
+        var cap = FAR
+        if use_live {
+            let tid = tx + ty * cw
+            cap = bitcast_f32(tile_end[tid])
+            live = read_tile_live(tile_live, tid)
+            if !live.any(0, w.m.field.parts()) {
+                return state(cap, 0, MISSED, true, cap, 1.0)
+            }
+        }
+        let d = v.ray(floor(pixel.position.xy) * f32(TILE) + vec2(0.5 * f32(TILE)))
+        let s = if begun == 0 {
+            let b = eye_begun(w, v.at, d)
+            state(b.x, 0, what_of(b), true, b.z, 1.0)
+        } else {
+            prev.load(tx, ty)
+        }
+        if what_of(s) != MARCHING {
+            return s
+        }
+        let cone = TILE_REACH * footprint(v)
+        let end = min(min(w.span(v.at, d).y, FAR), cap)
+        return marched(w, v.at, d, s, end: end, half: 0.0, grows: 2.0 * cone, steps: steps, max_steps: 256, track: false, tan: 0.0, cone: cone, use_ray: false, live: live, use_live: use_live)
+    }
+    if mode == 0 {
+        let px = u32(pixel.position.x)
+        let py = u32(pixel.position.y)
+        let met = if again == 3 { last_place.load(px, py).w } else { 0.0 }
+        var live = ALL_LIVE
+        if use_live {
+            let tid = (px / TILE) + (py / TILE) * cw
+            live = read_tile_live(tile_live, tid)
+            if !live.any(0, w.m.field.parts()) {
+                return if met > 0.0 { state(met, 0, HIT, false, MET, 1.0) } else { state(FAR, 0, MISSED, false, FAR, 1.0) }
+            }
+        }
+        let d = v.ray(pixel.position.xy)
+        let s = if begun == 0 {
+            let b = eye_begun(w, v.at, d)
+            if what_of(b) == MARCHING {
+                var t0 = max(b.x, coarse.load(px / TILE, py / TILE).x)
+                if again == 1 {
+                    let was = last_place.load(px, py).w
+                    var clear = if was > 0.0 { was } else { min(w.span(v.at, d).y, FAR) }
+                    for k in 0..min(n_spheres, SPHERES_MOST) {
+                        clear = min(clear, entered(v.at, d, spheres[k]))
+                    }
+                    t0 = max(t0, clear)
+                }
+                state(t0, 0, MARCHING, false, t0, 1.0)
+            } else {
+                b
+            }
+        } else {
+            prev.load(px, py)
+        }
+        if what_of(s) == MISSED && met > 0.0 {
+            return state(met, 0, HIT, false, MET, 1.0)
+        }
+        if what_of(s) != MARCHING {
+            return s
+        }
+        let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
+        let r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, max_steps: 256, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+        if what_of(r) == MISSED && met > 0.0 {
+            return state(met, 0, HIT, false, MET, 1.0)
+        }
+        return r
+    }
+    let x = u32(pixel.position.x)
+    let y = u32(pixel.position.y)
+    let px = min(x * stride + ox, u32(v.size.x) - 1)
+    let py = min(y * stride + oy, u32(v.size.y) - 1)
+    let at = place.load(px, py)
+    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
+        return state(0.0, 0, UNASKED, false, 0.0, 1.0)
+    }
+    if begun == 0 && again == 4 && what_of(if stride > 1 { last_sun.load(x, y) } else { last_sun.load(px, py) }) != MISSED {
+        return state(0.0, 0, UNASKED, false, 0.0, 1.0)
+    }
+    var live = ALL_LIVE
+    if use_live {
+        live = read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw)
+        if !live.any(0, w.m.field.parts()) {
+            return state(FAR + 1.0, 0, MISSED, false, FAR, 1.0)
+        }
+    }
+    let fp = footprint(v) * at.w
+    let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+    var end = min(min(w.span(o, way).y, FAR), most)
+    var s = if begun == 0 { state(0.0, 0, MARCHING, false, 0.0, 1.0) } else { prev.load(x, y) }
+    if again == 4 {
+        var first = 2.0 * FAR
+        var last: f32 = 0.0
+        let inv_way = vec3(
+            if abs(way.x) > 1.0e-8 { 1.0 / way.x } else if way.x >= 0.0 { 1.0e8 } else { -1.0e8 },
+            if abs(way.y) > 1.0e-8 { 1.0 / way.y } else if way.y >= 0.0 { 1.0e8 } else { -1.0e8 },
+            if abs(way.z) > 1.0e-8 { 1.0 / way.z } else if way.z >= 0.0 { 1.0e8 } else { -1.0e8 },
+        )
+        let n_b = min(n_spheres / 2, SPHERES_MOST / 2)
+        var k: u32 = 0
+        while k < n_b {
+            let t0 = (spheres[2 * k].xyz - o) * inv_way
+            let t1 = (spheres[2 * k + 1].xyz - o) * inv_way
+            let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
+            let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
+            if t_in <= t_out {
+                first = min(first, t_in)
+                last = max(last, t_out)
+            }
+            k += 1
+        }
+        end = min(end, last)
+        if begun == 0 {
+            if first >= 2.0 * FAR || first >= end {
+                return state(end + 1.0, 0, MISSED, false, end, 1.0)
+            }
+            s = state(first, 0, MARCHING, false, first, 1.0)
+        }
+    }
+    if begun == 0 && again == 3 {
+        s = prev.load(x, y)
+        if what_of(s) == MISSED {
+            s = state(s.x, steps_of(s), MARCHING, false, s.x, s.w)
+        }
+    }
+    if begun == 0 && again != 0 && again != 4 && last_place.load(x, y) == at {
+        let was = last_sun.load(x, y)
+        var clear = if what_of(was) == MISSED { 2.0 * FAR } else { was.z }
+        for k in 0..min(n_spheres, SPHERES_MOST) {
+            clear = min(clear, entered(o, way, spheres[k]))
+        }
+        if clear >= 2.0 * FAR {
+            s = state(end + 1.0, 0, MISSED, false, end, was.w)
+        } else if clear > 0.0 {
+            s = state(clear, 0, MARCHING, false, clear, 1.0)
+        }
+    }
+    if what_of(s) != MARCHING {
+        return s
+    }
+    let r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 256, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+        let sh = w.m.made_of_surface(o + way * r.x)
+        if sh.transmission > 0.85 && sh.ior < 1.04 {
+            return state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
+        }
+    }
+    r
+}
+
+/// Unified active-tile compute continuation for eye (`mode == 0`) and sun (`mode == 1`) rays.
+@compute(8, 8)
+pub fn tile_round_cs<M: Field<Substance>>(
+    mode: u32,
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    prev: Texture<Rgba32Float>,
+    store_sun: Texture<Rgba32Float>,
+    again: u32,
+    begun: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    live_shift: u32,
+    spheres: [vec4],
+    n_spheres: u32,
+    tile_live: [u32],
+    tiles: [u32],
+    first_tile: u32,
+    width: u32,
+    height: u32,
+    cw: u32,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    steps: u32,
+    use_live: bool,
+    out: mut Texels<Rgba32Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+) {
+    let t = tiles[first_tile + wid.x]
+    let tx = t & 65535
+    let ty = t >> 16
+    let x = tx * TILE + lid.x
+    let y = ty * TILE + lid.y
+    if x >= width || y >= height {
+        return
+    }
+    var s = prev.load(x, y)
+    if what_of(s) != MARCHING {
+        out.store_at(x, y, s)
+        return
+    }
+    if mode == 0 {
+        let met = if again == 3 { place.load(x, y).w } else { 0.0 }
+        let live = if use_live { read_tile_live(tile_live, tx + ty * cw) } else { ALL_LIVE }
+        let d = v.ray(vec2(f32(x) + 0.5, f32(y) + 0.5))
+        let end = if met > 0.0 { min(min(w.span(v.at, d).y, FAR), met) } else { min(w.span(v.at, d).y, FAR) }
+        var r = marched(w, v.at, d, s, end: end, half: 0.0, grows: 0.5 * footprint(v), steps: steps, max_steps: 256, track: false, tan: 0.0, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+        if what_of(r) == MISSED && met > 0.0 {
+            r = state(met, 0, HIT, false, MET, 1.0)
+        }
+        out.store_at(x, y, r)
+        return
+    }
+    let px = min(x * stride + ox, u32(v.size.x) - 1)
+    let py = min(y * stride + oy, u32(v.size.y) - 1)
+    let at = place.load(px, py)
+    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
+        out.store_at(x, y, state(0.0, 0, UNASKED, false, 0.0, 1.0))
+        return
+    }
+    if begun == 0 && again == 4 && what_of(store_sun.load(x, y)) != MISSED {
+        out.store_at(x, y, state(0.0, 0, HIT, false, 0.0, -1.0))
+        return
+    }
+    var live = ALL_LIVE
+    if use_live {
+        let ltx = tx >> live_shift
+        let lty = ty >> live_shift
+        live = read_tile_live(tile_live, ltx + lty * cw)
+        if !live.any(0, w.m.field.parts()) {
+            out.store_at(x, y, state(FAR + 1.0, 0, MISSED, false, FAR, 1.0))
+            return
+        }
+    }
+    let fp = footprint(v) * at.w
+    let o = v.at + v.ray(vec2(f32(px) + 0.5, f32(py) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+    var end = min(min(w.span(o, way).y, FAR), most)
+    if again == 4 {
+        var first = 2.0 * FAR
+        var last: f32 = 0.0
+        let inv_way = vec3(
+            if abs(way.x) > 1.0e-8 { 1.0 / way.x } else if way.x >= 0.0 { 1.0e8 } else { -1.0e8 },
+            if abs(way.y) > 1.0e-8 { 1.0 / way.y } else if way.y >= 0.0 { 1.0e8 } else { -1.0e8 },
+            if abs(way.z) > 1.0e-8 { 1.0 / way.z } else if way.z >= 0.0 { 1.0e8 } else { -1.0e8 },
+        )
+        let n_b = min(n_spheres / 2, SPHERES_MOST / 2)
+        var k: u32 = 0
+        while k < n_b {
+            let t0 = (spheres[2 * k].xyz - o) * inv_way
+            let t1 = (spheres[2 * k + 1].xyz - o) * inv_way
+            let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0))
+            let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z))
+            if t_in <= t_out {
+                first = min(first, t_in)
+                last = max(last, t_out)
+            }
+            k += 1
+        }
+        end = min(end, last)
+        if begun == 0 {
+            if first >= 2.0 * FAR || first >= end {
+                out.store_at(x, y, state(end + 1.0, 0, MISSED, false, end, 1.0))
+                return
+            }
+            s = state(first, 0, MARCHING, false, first, 1.0)
+        }
+    }
+    var r = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 256, track: true, tan: tan, cone: 0.0, use_ray: true, live: live, use_live: use_live)
+    if use_live && what_of(r) == HIT && w.m.field.field_facts().may_transmit {
+        let sh = w.m.made_of_surface(o + way * r.x)
+        if sh.transmission > 0.85 && sh.ior < 1.04 {
+            r = state(end + 1.0, steps_of(r), MISSED, false, end, 1.0)
+        }
+    }
+    out.store_at(x, y, r)
+}
+
+/// The most changed things' spheres a frame's start from the last frame's depth takes (step 6):
+/// past them, no ray starts there.
+pub const SPHERES_MOST: u32 = 256
+
+/// Where a ray from `o` along `d` (unit) enters the sphere `s` (centre, radius), m along it: 0
+/// where it starts inside, and far off (`FAR` past any end) where it misses it.
+pub fn entered(o: vec3, d: vec3, s: vec4) -> f32 {
+    let oc = o - s.xyz
+    let c = dot(oc, oc) - s.w * s.w
+    if c <= 0.0 {
+        return 0.0
+    }
+    let b = dot(oc, d)
+    let h = b * b - c
+    if b > 0.0 || h < 0.0 {
+        return 2.0 * FAR
+    }
+    max(-b - sqrt(h), 0.0)
+}
+
+/// A tile's side (px): the coarse round's rays are one a tile (`round_fs` mode 1).
+pub const TILE: u32 = 8
+
+/// How far a tile's corner pixels' middles are from its middle, in pixels, and a little more: the
+/// cone a tile's ray stands for holds every pixel's ray of the tile.
+const TILE_REACH: f32 = 4.95 * 1.02
+
+/// Unified workgroup `8x8` screen utility kernel (`op`: 0 = active marching tiles,
+/// 1 = moving-hit tiles, 2 = transmissive refraction tiles, 3 = sun-edge compaction,
+/// 4 = carried-state scatter, 5 = half-res sun shadow combine, 6 = ray-count tally).
+@compute(8, 8)
+pub fn screen_tiles_cs(
+    op: u32,
+    state: Texture<Rgba32Float>,
+    tex_b: Texture<Rgba32Float>,
+    tex_c: Texture<Rgba32Float>,
+    hdr_in: Texture<Rgba16Float>,
+    way: vec3,
+    width: u32,
+    height: u32,
+    full_w: u32,
+    full_h: u32,
+    ox: u32,
+    oy: u32,
+    max_edges: u32,
+    first: u32,
+    chunk: u32,
+    carry_out: [vec4],
+    sh: mut SharedAtomics<2>,
+    tiles: mut Append<u32>,
+    out_count: mut Atomics<u32>,
+    out_pixels: mut Atomics<u32>,
+    out_tex: mut Texels<Rgba32Float>,
+    out_vis: mut Texels<Rgba16Float>,
+    lid: LocalId,
+    wid: WorkgroupId,
+    id: GlobalId,
+) {
+    if op <= 2 {
+        if lid.x == 0 && lid.y == 0 {
+            sh.store(0, 0)
+        }
+        sh.barrier()
+        let x = wid.x * TILE + lid.x
+        let y = wid.y * TILE + lid.y
+        if x < width && y < height {
+            var hit = false
+            if op == 0 {
+                hit = what_of(state.load(x, y)) == MARCHING
+            } else if op == 1 {
+                let s = state.load(x, y)
+                let ws = what_of(s)
+                hit = ws != MISSED && !(ws == HIT && s.z == MET)
+            } else {
+                hit = hdr_in.load(x, y).w > 0.01
+            }
+            if hit {
+                let _ = sh.or(0, 1)
+            }
+        }
+        sh.barrier()
+        if lid.x == 0 && lid.y == 0 && sh.load(0) != 0 {
+            let _ = tiles.push(wid.x | (wid.y << 16))
+        }
+    } else if op == 3 {
+        if lid.x == 0 && lid.y == 0 {
+            sh.store(0, 0)
+            sh.store(1, 0)
+        }
+        sh.barrier()
+        let x = wid.x * TILE + lid.x
+        let y = wid.y * TILE + lid.y
+        let active = x < width && y < height && what_of(state.load(x, y)) == MARCHING
+        var local_slot: u32 = 0
+        if active {
+            local_slot = sh.add(0, 1)
+        }
+        sh.barrier()
+        if lid.x == 0 && lid.y == 0 {
+            let n = sh.load(0)
+            if n > 0 {
+                sh.store(1, out_count.add(0, n))
+            }
+        }
+        sh.barrier()
+        if active {
+            let dst = sh.load(1) + local_slot
+            if dst < max_edges {
+                out_pixels.store(dst, x | (y << 16))
+            }
+        }
+    } else if op == 4 {
+        let gidx = wid.x * 64 + lid.y * 8 + lid.x
+        if gidx < chunk {
+            let idx = first + gidx
+            if idx < min(out_count.load(0), max_edges) {
+                let packed = out_pixels.load(idx)
+                out_tex.store_at(packed & 65535, packed >> 16, carry_out[gidx])
+            }
+        }
+    } else if op == 5 {
+        if id.x < width && id.y < height {
+            let px = min(id.x, full_w - 1)
+            let py = min(id.y, full_h - 1)
+            let at = tex_c.load(px, py)
+            if at.w <= 0.0 {
+                out_vis.store_at(id.x, id.y, vec4(0.0, 0.0, 0.0, 0.0))
+            } else {
+                let combined = min_sun(state.load(id.x, id.y), tex_b.load(id.x, id.y))
+                let vis = sun_seen(combined, at.xyz, way).vis()
+                let on = oct_pack_sn(at.xyz)
+                out_vis.store_at(id.x, id.y, vec4(vis, min(at.w, 60000.0), on.x, on.y))
+            }
+        }
+    } else if id.x < state.width() && id.y < state.height() {
+        if id.x % TILE == 0 && id.y % TILE == 0 {
+            let _ = out_count.add(i: COARSE_RAYS, value: 1)
+            let _ = out_count.add(i: COARSE_SUM, value: steps_of(tex_c.load(id.x / TILE, id.y / TILE)))
+        }
+        let e = state.load(id.x, id.y)
+        let steps = steps_of(e)
+        let ew = what_of(e)
+        let what = if ew == MARCHING { EYE_OUT } else if ew == HIT { EYE_HIT } else { EYE_MISSED }
+        out_count.add(i: what, value: 1)
+        out_count.add(i: EYE_SUM, value: steps)
+        out_count.max(i: EYE_MOST, value: steps)
+        out_count.add(i: EYE_BINS + step_bin(steps), value: 1)
+        let fb = if ew == MISSED { FAR_BINS } else { far_bin(e.x) }
+        out_count.add(i: FAR_RAYS + fb, value: 1)
+        out_count.add(i: FAR_STEPS + fb, value: steps)
+        let s = tex_b.load(id.x, id.y)
+        let sw0 = what_of(s)
+        if sw0 == UNASKED {
+            let _ = out_count.add(i: SUN_UNASKED, value: 1)
+        } else {
+            let ss = steps_of(s)
+            let sw = if sw0 == MARCHING { SUN_OUT } else if sw0 == HIT { SUN_HIT } else { SUN_MISSED }
+            out_count.add(i: sw, value: 1)
+            out_count.add(i: SUN_SUM, value: ss)
+            out_count.max(i: SUN_MOST, value: ss)
+            let _ = out_count.add(i: SUN_BINS + step_bin(ss), value: 1)
+        }
+    }
+}
+
+/// Refines a sphere-traced surface hit `t` onto the exact zero-crossing `d(o + d*t) = 0` using
+/// guarded secant acceleration (converging in 1-2 steps even on grazing 6-degree planes), or onto
+/// the closest-approach minimum along the ray on a grazing pixel-cone miss.
+pub fn polish_hit<M: Field<Substance>>(w: Asked<M>, o: vec3, d: vec3, t0: f32, fp: f32) -> (f32, f32) {
+    var t = t0
+    var dc = w.far(o + d * t)
+    for _ in 0..4 {
+        if abs(dc) <= 1.0e-4 * fp || abs(dc) > 0.6 * fp {
+            break
+        }
+        let step = dc
+        let t_try = t + step
+        if t_try <= 1.0e-6 {
+            break
+        }
+        let d_try = w.far(o + d * t_try)
+        let drop = dc - d_try
+        if dc > 0.0 && d_try > 0.0 && drop > 0.04 * step && drop < 0.9 * step {
+            let jump = min(dc * step / drop, 3.0 * fp)
+            let t_sec = t + jump
+            let d_mid = w.far(o + d * (t + 0.5 * jump))
+            let d_sec = w.far(o + d * t_sec)
+            if d_mid >= 0.0 && d_sec >= -0.02 * fp && abs(d_sec) < abs(d_try) && abs(d_sec) < abs(dc) {
+                t = t_sec
+                dc = d_sec
+                continue
+            }
+        }
+        if abs(d_try) < abs(dc) {
+            t = t_try
+            dc = d_try
+        } else {
+            let t_half = t + 0.5 * step
+            let d_half = w.far(o + d * t_half)
+            if abs(d_half) < abs(dc) {
+                t = t_half
+                dc = d_half
+            } else {
+                break
+            }
+        }
+    }
+    if dc > 0.02 * fp && dc < 0.6 * fp {
+        var step = 0.5 * dc
+        for _ in 0..3 {
+            let dp = w.far(o + d * (t + step))
+            let dm = w.far(o + d * max(t - step, 1.0e-6))
+            let ap = abs(dp)
+            let am = abs(dm)
+            let ac = abs(dc)
+            if ap < ac && ap <= am {
+                t += step
+                dc = dp
+            } else if am < ac {
+                t = max(t - step, 1.0e-6)
+                dc = dm
+            }
+            step *= 0.5
+        }
+    }
+    (t, dc)
+}
+
+/// Where each pixel's ray met matter (`Picture::place`): the way the matter faces there and how
+/// far along the ray (`w`; 0 where it met none). A ray still marching after its last round has
+/// no more steps: it is a hit where it stands.
+@fragment
+pub fn surfaced<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>) -> vec4 {
+    let s = eye.load(u32(pixel.position.x), u32(pixel.position.y))
+    if what_of(s) == HIT {
+        // Drawn already, by another way (`MarchSight::over`): it stands.
+        match prove_met(s.z, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+    }
+    if what_of(s) == MISSED {
+        return vec4(0.0)
+    }
+    let d = v.ray(pixel.position.xy)
+    let t0 = max(s.x, 1.0e-6)
+    let fp = footprint(v) * t0
+    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
+    vec4(w.facing_over(v.at + d * t, -d, 0.25 * fp), t)
+}
+
+/// As `surfaced` when marching moving fields beside stored samples (`beside_met`): writes `which = 0`
+/// on moving hits so `lit` can skip calling `w.within(p)` on every surviving store pixel (`which != 0`).
+@fragment
+pub fn surfaced_beside<M: Field<Substance>>(pixel: FragCoord, w: Asked<M>, v: View, eye: Texture<Rgba32Float>, tile_live: [u32], cw: u32) -> Targets2<vec4, u32> {
+    let px = u32(pixel.position.x)
+    let py = u32(pixel.position.y)
+    let s = eye.load(px, py)
+    if what_of(s) == HIT {
+        match prove_met(s.z, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+    }
+    if what_of(s) == MISSED {
+        match prove_met(MET, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+        return Targets2 { first: vec4(0.0), second: 0 }
+    }
+    let d = v.ray(pixel.position.xy)
+    let t0 = max(s.x, 1.0e-6)
+    let fp = footprint(v) * t0
+    let t = if w.m.steep <= 1.001 { polish_hit(w, v.at, d, t0, fp).0 } else { t0 }
+    let live = read_tile_live(tile_live, (px / TILE) + (py / TILE) * cw)
+    Targets2 { first: vec4(w.facing_over_live(v.at + d * t, -d, 0.25 * fp, live), t), second: 0 }
+}
+
+/// Evaluates filtered surface materials for moving-field hits (`beside_met`) into the unified
+/// G-buffer `(stuff_a, stuff_b, stuff_c, shade_n)`, discarding stored, grain, and sky pixels so
+/// `lit`, `reflect_trace`, `reflect_apply`, and `refract_glass` never link or evaluate `w`'s
+/// channels on the full screen.
+@fragment
+pub fn moving_finish<M: Field<Substance>>(
+    pixel: FragCoord,
+    w: Asked<M>,
+    v: View,
+    eye: Texture<Rgba32Float>,
+    place: Texture<Rgba32Float>,
+    occ_lo: vec3,
+    occ_hi: vec3,
+    tile_live: [u32],
+    cw: u32,
+) -> Targets4<vec4, vec4, vec4, vec4> {
+    let px = u32(pixel.position.x)
+    let py = u32(pixel.position.y)
+    let es = eye.load(px, py)
+    if what_of(es) == HIT {
+        match prove_met(es.z, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+    }
+    if what_of(es) == MISSED {
+        match prove_met(MET, MET) {
+            Some(proof) => discard_proven(proof),
+            None => {},
+        }
+    }
+    let at = place.load(px, py)
+    let d = v.ray(pixel.position.xy)
+    let n = at.xyz
+    let p = v.at + d * at.w
+    let fp = footprint(v) * max(at.w, 0.0)
+    let nd = max(abs(dot(d, n)), 0.15)
+    let dp_x = (v.right - d * (dot(v.right, n) / nd)) * fp
+    let dp_y = (v.up - d * (dot(v.up, n) / nd)) * fp
+    let width = sqrt(dp_x * dp_x + dp_y * dp_y)
+    let live = read_tile_live(tile_live, (px / TILE) + (py / TILE) * cw)
+    var s = w.m.made_of_surface_filtered_live(p, width, live)
+    var m_tilt = vec2(0.0)
+    if s.micro > 0.01 {
+        m_tilt = pack_tilt(n, micro_grad(p, s.micro, fp))
+        let m_var = micro_rough_var(s.micro, fp)
+        if m_var > 1.0e-5 {
+            s.roughness = sqrt(clamp(s.roughness * s.roughness + m_var, 0.0016, 1.0))
+        }
+    }
+    var deep_bulk: f32 = 0.0
+    if s.transmission > 0.01 {
+        let emit_rad = s.given_off()
+        let has_emit = emit_rad.x + emit_rad.y + emit_rad.z > 1.0e-4
+        let is_water = s.ior > 1.25 && s.ior < 1.38
+        let sigma_a = -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * (if is_water { 1.15 } else { 3.0 })
+        let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
+        if !has_emit && min_sigma > 2.2 {
+            let ior = max(s.ior, 1.02)
+            let (r_in, _) = snell(d, n, 1.0 / ior)
+            let p_deep = p + r_in * (1.8 / min_sigma)
+            let dv_box = max(max(occ_lo - p_deep, p_deep - occ_hi), vec3(0.0))
+            let shore_pad = if is_water { 3.5 } else { 0.35 }
+            if occ_lo.x > occ_hi.x || dot(dv_box, dv_box) > shore_pad * shore_pad {
+                if w.far_live(p_deep, live) < -0.20 {
+                    deep_bulk = 1.0
+                }
+            }
+        }
+    }
+    let gbuf_n = if s.transmission > 0.01 && s.core_kelvin > s.kelvin + 1.0 && s.emissivity > 0.0 {
+        vec4(s.kelvin, s.core_kelvin, s.emissivity, -2.0)
+    } else {
+        vec4(s.bump, m_tilt.x, m_tilt.y, if deep_bulk > 0.5 { -1.0 } else { s.film_nm })
+    }
+    Targets4 {
+        first: vec4(s.albedo, s.roughness),
+        second: vec4(s.given_off(), s.metallic),
+        third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
+        fourth: gbuf_n,
+    }
+}
+
+/// A round of the rays toward the sun (`way`, unit; its disc `tan` wide), one from each pixel's
+/// surface (`place`), afresh (`begun` 0) or from its state in `prev`, moved by up to `steps`
+/// steps. Each starts a footprint and the field's steepness off its surface, along the way it
+/// faces, so it doesn't meet the surface it leaves, and meets matter where the distance is under
+/// Width of the 1D compacted sun-edge scratch strip (`pack_store`, `pack_mov`): 512 pixels/row
+/// = 16 full SIMD32 wavefronts with zero wasted `discard()` lanes.
+pub const PACK_W: u32 = 512
+
+/// Indirect compute carry for any rare store shadow rays that exceeded `SUN_STEPS`: runs 0 groups
+/// (`~6 us`) when `carry_count[0] == 0` instead of paying render-pass startup overhead.
+@compute(64)
+pub fn sun_carry_cs<M: Field<Substance>>(
+    w: Asked<M>,
+    v: View,
+    place: Texture<Rgba32Float>,
+    prev_tex: Texture<Rgba32Float>,
+    carry_pixels: [u32],
+    carry_count: [u32],
+    max_edges: u32,
+    first: u32,
+    chunk: u32,
+    stride: u32,
+    ox: u32,
+    oy: u32,
+    way: vec3,
+    tan: f32,
+    most: f32,
+    steps: u32,
+    carry_out: mut Slots<vec4>,
+    id: GlobalId,
+) {
+    if id.x >= chunk {
+        return
+    }
+    let idx = first + id.x
+    if idx >= min(carry_count[0], max_edges) {
+        return
+    }
+    let packed = carry_pixels[idx]
+    let px = packed & 65535
+    let py = packed >> 16
+    let s = prev_tex.load(px, py)
+    if what_of(s) != MARCHING {
+        carry_out[id] = s
+        return
+    }
+    let sx = min(px * stride + ox, u32(v.size.x) - 1)
+    let sy = min(py * stride + oy, u32(v.size.y) - 1)
+    let at = place.load(sx, sy)
+    if at.w <= 0.0 || dot(at.xyz, way) <= 0.0 {
+        carry_out[id] = state(0.0, 0, UNASKED, false, 0.0, 1.0)
+        return
+    }
+    let fp = footprint(v) * at.w
+    let o = v.at + v.ray(vec2(f32(sx) + 0.5, f32(sy) + 0.5)) * at.w + at.xyz * (fp * w.steep())
+    let end = min(min(w.span(o, way).y, FAR), most)
+    carry_out[id] = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 32, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false)
+}
+
+/// Full-resolution combined sun visibility readout (`sun_vis` holds exact `(vis, depth, oct_n)`
+/// from static store + moving world sun rays, with zero half-res stair-stepping or missed thin geometry).
+pub fn sample_sun_vis_full(
+    sun_vis: Texture<Rgba16Float>,
+    x: u32,
+    y: u32,
+) -> f32 {
+    sun_vis.load(min(x, sun_vis.width() - 1), min(y, sun_vis.height() - 1)).x
+}
+
+/// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none
+/// where it faces away (`n` its facing, `way` the sun's), where the ray met matter or ran out of
+/// steps; where it got out, its penumbra (the least share of the disc it passed, eased).
+pub fn sun_seen(sun: vec4, n: vec3, way: vec3) -> SunVisibility {
+    match prove_sun_backfacing(dot(n, way)) {
+        Some(dark) => dark,
+        None => {
+            let out = what_of(sun) == MISSED
+            let s = clamp(0.5 + 0.5 * sun.w, 0.0, 1.0)
+            sun_marched(out, s * s * (3.0 - 2.0 * s))
+        },
+    }
+}
+
+/// Of two rays toward the sun from one point, the one that let less of the disc through: one that
+/// met matter or ran out of steps, else the less penumbra.
+pub fn min_sun(a: vec4, b: vec4) -> vec4 {
+    if what_of(a) != MISSED {
+        return a
+    }
+    if what_of(b) != MISSED {
+        return b
+    }
+    if a.w <= b.w { a } else { b }
+}
+
+/// The sky's light along `way` (unit), as the sky's cache holds it (`march::skylight::SkyCache`:
+/// its mirror map, `spec0`), the sun's disc (`star`) apart.
+pub fn sky_along(sky_maps: Texture<Rgba16Float>, smp: Sampler, way: vec3) -> vec3 {
+    sky_specular(sky_maps, smp, way, roughness: 0.0)
+}
+
+/// Empty sun occluder for media when no store/world surface is supplied.
+
+/// The counts a frame's rays are said by (`count`), as words of `MarchSight::counts`:
+pub const STEP_BINS: u32 = 12
+/// The eye's rays: hit, missed, ran out of steps; their steps summed; the most; a histogram of
+/// their steps by powers of two (0, 1, 2-3, 4-7, ... 1024 or more).
+pub const EYE_HIT: u32 = 0
+pub const EYE_MISSED: u32 = 1
+pub const EYE_OUT: u32 = 2
+pub const EYE_SUM: u32 = 3
+pub const EYE_MOST: u32 = 4
+pub const EYE_BINS: u32 = 5
+/// The sun's rays the same, and those not asked (no surface, or one facing away).
+pub const SUN_HIT: u32 = EYE_BINS + STEP_BINS
+pub const SUN_MISSED: u32 = SUN_HIT + 1
+pub const SUN_OUT: u32 = SUN_HIT + 2
+pub const SUN_SUM: u32 = SUN_HIT + 3
+pub const SUN_MOST: u32 = SUN_HIT + 4
+pub const SUN_BINS: u32 = SUN_HIT + 5
+pub const SUN_UNASKED: u32 = SUN_BINS + STEP_BINS
+/// The eye's rays by how far they went (`FAR_BINS` by powers of two from under 0.25 m to 256 m or
+/// more, the misses after them): each bin's rays, then their steps summed.
+pub const FAR_BINS: u32 = 12
+pub const FAR_RAYS: u32 = SUN_UNASKED + 1
+pub const FAR_STEPS: u32 = FAR_RAYS + FAR_BINS + 1
+/// The coarse round's rays (a tile each): how many, and their steps summed.
+pub const COARSE_RAYS: u32 = FAR_STEPS + FAR_BINS + 1
+pub const COARSE_SUM: u32 = COARSE_RAYS + 1
+pub const COUNTS: u32 = COARSE_SUM + 1
+
+/// The bin of a ray of `steps` steps: 0 for none, then by powers of two.
+pub fn step_bin(steps: u32) -> u32 {
+    if steps == 0 {
+        return 0
+    }
+    min(32 - steps.leading_zeros(), STEP_BINS - 1)
+}
+
+/// The bin of an eye's ray that went `t` m: by powers of two from under 0.25 m.
+pub fn far_bin(t: f32) -> u32 {
+    if t < 0.25 {
+        return 0
+    }
+    min(u32(floor(log2(t / 0.25))) + 1, FAR_BINS - 1)
+}
+
+pub fn snell(inc: vec3, n: vec3, eta: f32) -> (vec3, bool) {
+    let cos_i = clamp(-dot(inc, n), 0.0, 1.0)
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
+    if k < 0.0 {
+        (inc - n * (2.0 * dot(inc, n)), false)
+    } else {
+        let r = inc * eta + n * (eta * cos_i - sqrt(k))
+        let l2 = dot(r, r)
+        (if l2 > 1.0e-12 { r * (1.0 / sqrt(l2)) } else { inc }, true)
+    }
+}
+
+/// Ray-jet accelerated marching for proven convex fields (`std::derive::ray_jet`,
+/// `theory/Theory/Air/Step.lean`): uses `miss_ahead` early-out and `tangent_step` / `chord_step`
+/// acceleration on grazing rays. Returns `(hit, t, steps)`.
+pub fn march_convex_jet<M: Field<Substance>>(
+    m: Matter<M>,
+    eye: vec3,
+    d: vec3,
+    t0: f32,
+    t_end: f32,
+    hit_tol: f32,
+    max_steps: u32,
+) -> (bool, f32, u32) {
+    var t = t0
+    var steps: u32 = 0
+    while t < t_end && steps < max_steps {
+        let p = eye + d * t
+        let f0 = m.far(p)
+        steps += 1
+        if f0 <= hit_tol {
+            return (true, t, steps)
+        }
+        let h = clamp(f0 * 0.01, 1.0e-4, 0.02)
+        let fp = m.far(p + d * h)
+        let fm = m.far(p - d * h)
+        let d1 = (fp - fm) / (2.0 * h)
+        let d2 = max(0.0, (fp - 2.0 * f0 + fm) / (h * h))
+        let j = RayJet::from_vec3(vec3(f0, d1, d2))
+        if j.miss_ahead(true) {
+            return (false, t, steps)
+        }
+        let dt_tan = j.tangent_step(true, m.steep)
+        let dt_ch = j.chord_step()
+        let step = if dt_ch > 0.0 && dt_ch <= dt_tan * 2.0 { max(dt_tan, dt_ch) } else { dt_tan }
+        t += max(step, hit_tol)
+    }
+    (false, t, steps)
+}
+

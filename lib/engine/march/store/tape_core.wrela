@@ -1,0 +1,1392 @@
+// Universal GPU bytecode Tape ISA v3 Multi-Algebra VM for O(1)-pipeline per-kind baking,
+// weighing, lighting, survey, and deferred patterned finishes (`docs/plans/compiler-frontier.md` §8–§9).
+//
+// Each static world `Kind` is compiled AT BUILD TIME by `std::derive::tape_v3_pack*`
+// (`toolchain/ir/src/derive/tape_v3.rs`) into pre-scheduled, register-allocated, accumulator-hybrid,
+// SHA-256 subtape-deduplicated 64-bit Tape ISA v3 instructions stored in static linear memory.
+// Zero runtime CPU tape expansion, scheduling, or `Taped<20480, 512>` stack frames exist here.
+// One fixed set of universal GPU kernels evaluates any kind under all seven algebras (`O(1)` pipelines).
+
+use matter::substance::Substance
+use std::field::{hash_u32, lattice, smin, value_noise}
+use std::hash::pcg
+use std::stage::{
+    ABS, ABS_SIN, ADD, ADD_C, AFFINE_P, AND, ATAN2, BOXNOISE3, BOX_AX, CALL_SUBTAPE, CLAMP01,
+    CONST, COPY, COS, DIV, DOT3, EXP, F2I, F2U, FADE5, FBM3, FLOOR, FMA, FMS, FOLD_SYMM, FRACT,
+    HASH, HERMITE3, I2F, IADD, IDIV, IEQ, ILT, IMAD, IMAX, IMIN, IMUL, IREM, ISHR, ISUB, LEN2,
+    LEN3, LERP_LOAD, LOAD, LOG, MAT4_ACT, MAX, MIN, MIX, MIX_C, MOD, MOD_CELL, MOD_POLAR, MUL,
+    MUL_C, NEG, NOISE3, NORM3, OR, PCG, POW, RET_SUBTAPE, SAT_FMA, SELECT, SHL, SIN, SIN_C,
+    SKIP_IF_GT, SKIP_IF_SCALE_LT, SMAX, SMIN, SMOOTHSTEP_C, SQRT, SQ_ADD, STEP, SUB, U2F, UDIV,
+    ULT, UMAX, UMIN, UREM, USHR, WX, WY, WZ, X, XOR, Y, Z,
+}
+
+/// Physical `f32` register file sizes in GPU tape kernels (`DIST_REGS = 256` -> `1024 B`,
+/// `FIN_REGS = 128` -> `512 B` for high-occupancy per-pixel `finish_binned_cs`, `SUB_REGS = 512`
+/// for one-time brick baking in `store_stuff`), with zero-spill `tape_32` (`8 x vec4` hardware
+/// locals + 3-deep `acc`/`tos`/`nos`) selected statically at build time.
+pub const DIST_REGS: u32 = 256
+pub const FIN_REGS: u32 = 128
+pub const SUB_REGS: u32 = 256
+
+/// Compile-time override-gated `wprof 2` GPU counter toggle (`0` runtime overhead when `false`).
+pub const WPROF_TRACE: bool = false
+pub const WPROF_KIND_SLOTS: u32 = 256
+pub const WPROF_PAIR_SLOTS: u32 = 128
+pub const WPROF_SKIP_SLOTS: u32 = 64
+
+/// Tape ISA v3 hardware accumulator shift-register indices (`acc`, `tos`, `nos`) and tier flags.
+pub const REG_ACC: u32 = 32
+pub const REG_TOS: u32 = 33
+pub const REG_NOS: u32 = 34
+pub const FLAG_ACC_V3: u32 = 0x40000000
+pub const FLAG_HAS_INT: u32 = 0x80000000
+
+/// Header `vec4u`s per kind at the start of `tapes` (`KINDS * KIND_TAPE_VECS`):
+/// - `[0]`: unified scale-sliced distance tape `(op_off, op_len, const_off, out_reg)`
+/// - `[1]`: `(steep_bits, slope_bits, held_x_bits, held_y_bits)`
+/// - `[2]`: `(held_z_bits, held_w_bits, scope_bits, flags)`
+/// - `[3]`: unified canonical substance tape `(op_off, op_len, const_off, out_base_reg)` (18 f32s)
+/// - `[4]`: mass `(dist, density)` tape `(op_off, op_len, const_off, out_base_reg)` (2 f32s)
+pub const KIND_TAPE_VECS: u32 = 5
+
+/// Maximum operations executed per distance/mass tape (`6 * 2048 = 12288`, nested so
+/// `wrela_ir::work` proves a static bound within `MOST_PASSES = 4096` and complex furniture
+/// distance tapes like `table` (`~10.8k` ops) execute with zero truncation).
+pub const DIST_CHUNKS: u32 = 6
+pub const DIST_CHUNK_LEN: u32 = 2048
+pub const MAX_DIST_OPS: u32 = DIST_CHUNKS * DIST_CHUNK_LEN
+
+/// Maximum operations executed per per-pixel `finish_fs` tape (`1024`, `128` regs = `512 B`;
+/// native `NOISE3`/`BOXNOISE3` superinstructions shrink patterned finishes by ~10x so typical
+/// kinds run in 40–780 ops and zero-spill `tape_32`).
+pub const MAX_FIN_OPS: u32 = 1024
+/// Fast 4-wide brick-bake op cap (`eval_sub_tape_4`), keeping static GPU work well under 50 ms
+/// even with native 4-octave `FBM3` superinstructions.
+pub const MAX_FIN_4_OPS: u32 = 256
+
+/// Maximum operations executed per one-time brick-bake substance tape (`7 * 2048 = 14336`;
+/// copy-propagation + `FADE5` + `FMA` superinstructions + DCE keep carved furniture and grimoire
+/// substance tapes well below this cap and under the static 50 ms GPU guard).
+pub const SUB_CHUNKS: u32 = 7
+pub const SUB_CHUNK_LEN: u32 = 1750
+pub const MAX_SUB_OPS: u32 = SUB_CHUNKS * SUB_CHUNK_LEN
+
+pub fn tape_need_b(code: u32) -> bool {
+    (code >= ADD && code <= SMIN) ||
+        code == STEP ||
+        code == MOD ||
+        code == ATAN2 ||
+        code == SELECT ||
+        code == MIX ||
+        code == HASH ||
+        code == FMA ||
+        code == FMS ||
+        code == SQ_ADD ||
+        code == LEN2 ||
+        code == SAT_FMA ||
+        code == SMAX
+}
+
+pub fn tape_need_t(code: u32) -> bool {
+    code == SELECT || code == MIX || code == HASH || code == FMA || code == FMS || code == SAT_FMA
+}
+
+pub fn tape_is_ctrl(code: u32) -> bool {
+    (code >= CALL_SUBTAPE && code <= SKIP_IF_SCALE_LT) || code == SKIP_IF_GT || code == MAT4_ACT
+}
+
+pub fn tape_vector_op(code: u32) -> bool {
+    code == DOT3 || code == LEN3 || code == NORM3 || code == BOXNOISE3
+}
+
+pub fn tape_pair_op(code: u32) -> bool {
+    (code >= IADD && code < F2I) || code == PCG || code == IMAD
+}
+
+pub fn tape_whole(hi: f32, lo: f32) -> u32 {
+    (u32(clamp(hi, 0.0, 65535.0)) << 16) | u32(clamp(lo, 0.0, 65535.0))
+}
+
+pub fn tape_half(c: f32, x: u32) -> f32 {
+    if c < 0.5 { f32(x >> 16) } else { f32(x & 65535) }
+}
+
+pub fn tape_wrapped(a: f32) -> u32 {
+    if abs(a) < 2147483648.0 {
+        return u32(i32(a))
+    }
+    let low = a - 4294967296.0 * floor(a / 4294967296.0)
+    if low == low { u32(low) } else { 0 }
+}
+
+/// Balanced binary-tree integer opcode dispatch (depth <= 4, `IMAD` handled by caller so `tv` is
+/// never charged alongside `IDIV`/`PCG`).
+pub fn tape_integer(code: u32, c: f32, x: u32, y: u32) -> f32 {
+    if code == I2F {
+        return f32(i32(x))
+    } else if code == U2F {
+        return f32(x)
+    } else if code == ULT {
+        return if x < y { 1.0 } else { 0.0 }
+    } else if code == ILT {
+        return if i32(x) < i32(y) { 1.0 } else { 0.0 }
+    } else if code == IEQ {
+        return if x == y { 1.0 } else { 0.0 }
+    }
+    let i = i32(x)
+    let j = i32(y)
+    let s = y & 31
+    let res: u32 = if code < SHL {
+        if code < AND {
+            if code == IADD {
+                x.wrapping_add(y)
+            } else if code == ISUB {
+                x.wrapping_sub(y)
+            } else {
+                x.wrapping_mul(y)
+            }
+        } else if code == AND {
+            x & y
+        } else if code == OR {
+            x | y
+        } else {
+            x ^ y
+        }
+    } else if code < IMIN {
+        if code < UDIV {
+            if code == SHL {
+                x << s
+            } else if code == USHR {
+                x >> s
+            } else {
+                u32(i >> s)
+            }
+        } else if code < UREM {
+            if code == UDIV {
+                if y == 0 { 0 } else { x / y }
+            } else {
+                if j == 0 || (i == -2147483648 && j == -1) { 0 } else { u32(i / j) }
+            }
+        } else if code == UREM {
+            if y == 0 { 0 } else { x % y }
+        } else {
+            if j == 0 || (i == -2147483648 && j == -1) { 0 } else { u32(i % j) }
+        }
+    } else if code < PCG {
+        if code == IMIN {
+            u32(min(i, j))
+        } else if code == IMAX {
+            u32(max(i, j))
+        } else if code == UMIN {
+            min(x, y)
+        } else {
+            max(x, y)
+        }
+    } else {
+        pcg(x)
+    }
+    tape_half(c, res)
+}
+
+/// Fast analytical band-limited 3D box-filtered value noise using 14 shared PCG hashes (bit-exact
+/// with `emit_box_noise`, zero loops, ~60x fewer GPU ALU ops than expanded scalar Tape ops).
+pub fn tape_box_noise_fast(p: vec3, half: vec3) -> f32 {
+    let ah = abs(half)
+    let atten = saturate(1.0 - ah.x) * saturate(1.0 - ah.y) * saturate(1.0 - ah.z)
+    if atten <= 0.0 {
+        return 0.0
+    }
+    let fl = floor(p)
+    let f = p - fl
+    let u0 = saturate(f * f * f * (f * (f * 6.0 - 15.0) + 10.0))
+    let u = mix(u0, vec3(0.5), saturate(ah * 2.0))
+    let ix = i32(fl.x)
+    let iy = i32(fl.y)
+    let iz = i32(fl.z)
+    let ux = u32(ix)
+    let uy = u32(iy)
+    let uz = u32(iz)
+    let vx = u32(ix.wrapping_add(1))
+    let vy = u32(iy.wrapping_add(1))
+    let vz = u32(iz.wrapping_add(1))
+    let hz0 = hash_u32(uz)
+    let hz1 = hash_u32(vz)
+    let hy00 = hash_u32(uy.wrapping_add(hz0))
+    let hy10 = hash_u32(vy.wrapping_add(hz0))
+    let hy01 = hash_u32(uy.wrapping_add(hz1))
+    let hy11 = hash_u32(vy.wrapping_add(hz1))
+    let s = 2.0 / 4294967295.0
+    let a = f32(hash_u32(ux.wrapping_add(hy00))) * s - 1.0
+    let b = f32(hash_u32(vx.wrapping_add(hy00))) * s - 1.0
+    let c = f32(hash_u32(ux.wrapping_add(hy10))) * s - 1.0
+    let d = f32(hash_u32(vx.wrapping_add(hy10))) * s - 1.0
+    let e = f32(hash_u32(ux.wrapping_add(hy01))) * s - 1.0
+    let f1 = f32(hash_u32(vx.wrapping_add(hy01))) * s - 1.0
+    let g = f32(hash_u32(ux.wrapping_add(hy11))) * s - 1.0
+    let h = f32(hash_u32(vx.wrapping_add(hy11))) * s - 1.0
+    atten * mix(mix(mix(a, b, u.x), mix(c, d, u.x), u.y), mix(mix(e, f1, u.x), mix(g, h, u.x), u.y), u.z)
+}
+
+pub fn tape_norm_comp(u: vec3, c: f32) -> f32 {
+    let d2 = dot(u, u)
+    if d2 > 0.0 { tape_vec_comp(u / sqrt(d2), c) } else { 0.0 }
+}
+
+/// Balanced binary-tree scalar opcode dispatch (depth <= 5, no `value_noise` / `value_noise_box`).
+pub fn tape_apply_scalar(code: u32, c: f32, p: vec3, w: vec3, a: f32, b: f32, t: f32) -> f32 {
+    if code < EXP {
+        if code < MIN {
+            if code < ADD {
+                if code < Z {
+                    if code == X { p.x - c } else { p.y - c }
+                } else {
+                    if code == Z { p.z - c } else { c }
+                }
+            } else if code < MUL {
+                if code == ADD { a + b } else { a - b }
+            } else {
+                if code == MUL { a * b } else if b == 0.0 { 0.0 } else { a / b }
+            }
+        } else if code < SQRT {
+            if code < SMIN {
+                if code == MIN { min(a, b) } else { max(a, b) }
+            } else if code == SMIN {
+                smin(a, b, bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE))
+            } else if code == NEG {
+                -a
+            } else {
+                abs(a)
+            }
+        } else {
+            if code == SQRT { sqrt(max(a, 0.0)) } else if code == SIN { sin(a) } else { cos(a) }
+        }
+    } else if code < F2I {
+        if code < MIX {
+            if code < FRACT {
+                if code == EXP { exp(a) } else if code == COPY { a } else { floor(a) }
+            } else if code == FRACT {
+                fract(a)
+            } else if code == STEP {
+                if a < b { 1.0 } else { 0.0 }
+            } else {
+                if a > 0.0 { b } else { t }
+            }
+        } else if code < LOG {
+            if code == MIX {
+                a + (b - a) * t
+            } else if code == CLAMP01 {
+                saturate(a)
+            } else {
+                pow(max(a, 1.0e-30), c)
+            }
+        } else if code == LOG {
+            log(max(a, 1.0e-30))
+        } else if code == MOD {
+            if b == 0.0 { 0.0 } else { a - b * floor(a / b) }
+        } else if code == HASH {
+            lattice(i32(floor(a)), i32(floor(b)), i32(floor(t)))
+        } else {
+            atan2(a, b)
+        }
+    } else if code < WX {
+        if code == F2I {
+            tape_half(c, tape_wrapped(a))
+        } else if code == F2U {
+            tape_half(c, if a > -1.0 && a < 4294967296.0 { u32(a) } else { 0 })
+        } else {
+            a
+        }
+    } else if code < ADD_C {
+        if code == WX {
+            w.x - c
+        } else if code == WY {
+            w.y - c
+        } else if code == WZ {
+            w.z - c
+        } else if code == FADE5 {
+            saturate(a * a * a * (a * (a * 6.0 - 15.0) + 10.0))
+        } else if code == FMA {
+            a * b + t
+        } else {
+            a
+        }
+    } else if code < SQ_ADD {
+        if code == ADD_C {
+            a + c
+        } else if code == MUL_C {
+            a * c
+        } else if code == FMS {
+            a * b - t
+        } else {
+            abs(a) - c
+        }
+    } else if code < HERMITE3 {
+        if code == SQ_ADD {
+            a * a + b * b
+        } else {
+            sqrt(max(a * a + b * b, 0.0))
+        }
+    } else if code == HERMITE3 {
+        let u = saturate(a)
+        u * u * (3.0 - 2.0 * u)
+    } else if code == SAT_FMA {
+        saturate(a * b + t)
+    } else if code == SMAX {
+        let k = bitcast_f32(bitcast_u32(c) & 0x7FFFFFFE)
+        -smin(-a, -b, k)
+    } else if code == ABS_SIN {
+        abs(sin(a))
+    } else {
+        a
+    }
+}
+
+/// Evaluates Tape ISA v4 `const_table`-indexed superinstructions (`AFFINE_P`, `SMOOTHSTEP_C`,
+/// `MIX_C`, `SIN_C`) in scalar mode.
+pub fn tape_v4_const_scalar(code: u32, tapes: [vec4u], const_off: u32, w1: u32, p: vec3, va: f32) -> f32 {
+    let kv = tapes[const_off + w1]
+    let k0 = bitcast_f32(kv.x)
+    let k1 = bitcast_f32(kv.y)
+    if code == AFFINE_P {
+        p.x * k0 + p.y * k1 + p.z * bitcast_f32(kv.z) + bitcast_f32(kv.w)
+    } else if code == SMOOTHSTEP_C {
+        let u = saturate(va * k0 + k1)
+        u * u * (3.0 - 2.0 * u)
+    } else if code == MIX_C {
+        k0 + k1 * va
+    } else {
+        sin(va * k0 + k1)
+    }
+}
+
+/// Native multi-octave `FBM3` superinstruction (scalar mode, up to 4 octaves per chunk):
+/// collapses 32+ interpreter steps into 1 Tape ISA v4 instruction with zero dispatch overhead.
+fn tape_fbm3_scalar(tapes: [vec4u], const_off: u32, vidx: u32, p: vec3) -> f32 {
+    let kv = tapes[const_off + vidx]
+    var fr = bitcast_f32(kv.x)
+    let octs = u32(bitcast_f32(kv.y))
+    let gain = bitcast_f32(kv.z)
+    let o0 = bitcast_f32(kv.w)
+    var acc: f32 = 0.0
+    var amp: f32 = 1.0
+    for o in 0..4 {
+        if o >= octs {
+            break
+        }
+        acc += value_noise(p * fr + vec3((f32(o) + o0) * 17.0)) * amp
+        amp *= gain
+        fr *= 2.0
+    }
+    acc
+}
+
+fn tape_const(tapes: [vec4u], const_off: u32, idx: u32) -> f32 {
+    let v = tapes[const_off + (idx >> 2)]
+    let lane = idx & 3
+    let bits = if lane == 0 { v.x } else if lane == 1 { v.y } else if lane == 2 { v.z } else { v.w }
+    bitcast_f32(bits)
+}
+
+pub fn tape_lut(tapes: [vec4u], const_off: u32, code: u32, w1: u32, at: f32) -> f32 {
+    let base = w1 & 0xFFF
+    let count = (w1 >> 12) & 0xFFF
+    let last = f32(max(count, 1) - 1)
+    let u = clamp(at, 0.0, last)
+    let idx = floor(u)
+    let lo = tape_const(tapes, const_off, base + u32(idx))
+    if code == LOAD {
+        return lo
+    }
+    let next = min(idx + 1.0, last)
+    let hi = tape_const(tapes, const_off, base + u32(next))
+    lo + (hi - lo) * (u - idx)
+}
+
+fn tape_vec_comp(v: vec3, c: f32) -> f32 {
+    if c < 0.5 { v.x } else if c < 1.5 { v.y } else { v.z }
+}
+
+/// Zero-spill hardware-register accessor for `tape_32` (`8 x vec4` = 32 f32s, 0 private array).
+fn reg32_get(g0: vec4, g1: vec4, g2: vec4, g3: vec4, g4: vec4, g5: vec4, g6: vec4, g7: vec4, idx: u32) -> f32 {
+    let i = idx & 31
+    let bank = i >> 2
+    let v = if bank < 4 {
+        if bank < 2 {
+            if bank == 0 { g0 } else { g1 }
+        } else {
+            if bank == 2 { g2 } else { g3 }
+        }
+    } else {
+        if bank < 6 {
+            if bank == 4 { g4 } else { g5 }
+        } else {
+            if bank == 6 { g6 } else { g7 }
+        }
+    }
+    let lane = i & 3
+    if lane < 2 {
+        if lane == 0 { v.x } else { v.y }
+    } else {
+        if lane == 2 { v.z } else { v.w }
+    }
+}
+
+fn vec4_set(v: vec4, lane: u32, x: f32) -> vec4 {
+    vec4(
+        if lane == 0 { x } else { v.x },
+        if lane == 1 { x } else { v.y },
+        if lane == 2 { x } else { v.z },
+        if lane == 3 { x } else { v.w },
+    )
+}
+
+/// Spectral-norm Lipschitz-certified micro-neural row (`MAT4_ACT`, opcode 86):
+/// loads 4 weights in 1 `vec4u` load (`tapes[base_w]`) and computes exact 1-Lipschitz softsign
+/// `z / (1 + |z|)` (`|d/dz| <= 1` everywhere, bias absorbed into homogeneous `x4.w = 1.0`).
+fn tape_mat4_act(tapes: [vec4u], base_w: u32, x4: vec4) -> f32 {
+    let wv = tapes[base_w]
+    let z = dot(vec4(bitcast_f32(wv.x), bitcast_f32(wv.y), bitcast_f32(wv.z), bitcast_f32(wv.w)), x4)
+    z / (1.0 + abs(z))
+}
+
+/// Evaluates one packed 64-bit Tape ISA v3 distance tape (`<= MAX_DIST_OPS`) at point `p` and
+/// query footprint `sigma` (`SKIP_IF_SCALE_LT`, `FOLD_SYMM`, `MOD_CELL`, `MOD_POLAR`,
+/// `CALL_SUBTAPE`/`RET_SUBTAPE`, plus 3-deep `acc`/`tos`/`nos`).
+pub fn eval_dist_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_reg: u32,
+    p: vec3,
+    sigma: f32 = 0.0,
+) -> f32 {
+    if op_len == 0 {
+        return 1.0e30
+    }
+    var r = [0.0; DIST_REGS]
+    let m = DIST_REGS - 1
+    let use_acc = (out_reg & FLAG_ACC_V3) != 0
+    var pc: u32 = 0
+    var cur_off = op_off
+    var cur_lim = min(op_len, MAX_DIST_OPS)
+    var call_sp: u32 = 0
+    var ret_off0: u32 = 0
+    var ret_pc0: u32 = 0
+    var ret_lim0: u32 = 0
+    var ret_off1: u32 = 0
+    var ret_pc1: u32 = 0
+    var ret_lim1: u32 = 0
+    for _chunk in 0..DIST_CHUNKS {
+        if pc < cur_lim || call_sp > 0 {
+            for _step in 0..DIST_CHUNK_LEN {
+                if pc < cur_lim || call_sp > 0 {
+                    if pc >= cur_lim {
+                        call_sp -= 1
+                        if call_sp == 0 {
+                            cur_off = ret_off0
+                            pc = ret_pc0
+                            cur_lim = ret_lim0
+                        } else {
+                            cur_off = ret_off1
+                            pc = ret_pc1
+                            cur_lim = ret_lim1
+                        }
+                    }
+                    if pc < cur_lim {
+                        let pair = tapes[cur_off + (pc >> 1)]
+                        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+                        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                        let code = w0 & 0x7F
+                        let dst = (w0 >> 7) & m
+                        let a = (w0 >> 16) & m
+                        let b = (w0 >> 24) & m
+                        let t = w1 & m
+                        let c = bitcast_f32(w1)
+                        pc += 1
+                        if tape_is_ctrl(code) {
+                            if code == SKIP_IF_GT {
+                                let mk = bitcast_f32(w1 & 0xFFFF0000)
+                                if r[a] > r[b] + mk {
+                                    pc += w1 & 0xFFFF
+                                }
+                            } else if code == SKIP_IF_SCALE_LT {
+                                if sigma > c {
+                                    pc += a | (b << 8)
+                                }
+                            } else if code == CALL_SUBTAPE {
+                                if call_sp < 2 {
+                                    if call_sp == 0 {
+                                        ret_off0 = cur_off
+                                        ret_pc0 = pc
+                                        ret_lim0 = cur_lim
+                                    } else {
+                                        ret_off1 = cur_off
+                                        ret_pc1 = pc
+                                        ret_lim1 = cur_lim
+                                    }
+                                    call_sp += 1
+                                    cur_off = w1 >> 16
+                                    pc = 0
+                                    cur_lim = min(w1 & 0xFFFF, MAX_DIST_OPS)
+                                }
+                            } else if code == RET_SUBTAPE {
+                                if call_sp > 0 {
+                                    call_sp -= 1
+                                    if call_sp == 0 {
+                                        cur_off = ret_off0
+                                        pc = ret_pc0
+                                        cur_lim = ret_lim0
+                                    } else {
+                                        cur_off = ret_off1
+                                        pc = ret_pc1
+                                        cur_lim = ret_lim1
+                                    }
+                                } else {
+                                    pc = cur_lim
+                                }
+                            } else if code == FOLD_SYMM {
+                                let a0 = r[a]
+                                let a1 = r[(a + 1) & m]
+                                let a2 = r[(a + 2) & m]
+                                r[dst] = if (b & 1) != 0 { abs(a0) } else { a0 }
+                                r[(dst + 1) & m] = if (b & 2) != 0 { abs(a1) } else { a1 }
+                                r[(dst + 2) & m] = if (b & 4) != 0 { abs(a2) } else { a2 }
+                            } else if code == MOD_CELL {
+                                let sp = max(c, 1.0e-6)
+                                let lim_c = f32(b)
+                                let vx = r[a]
+                                let vy = r[(a + 1) & m]
+                                let vz = r[(a + 2) & m]
+                                r[dst] = vx - sp * clamp(floor(vx / sp + 0.5), -lim_c, lim_c)
+                                r[(dst + 1) & m] = vy - sp * clamp(floor(vy / sp + 0.5), -lim_c, lim_c)
+                                r[(dst + 2) & m] = vz - sp * clamp(floor(vz / sp + 0.5), -lim_c, lim_c)
+                            } else if code == MAT4_ACT {
+                                r[dst] = tape_mat4_act(tapes, const_off + (w1 & 0xFFFF), vec4(r[a], r[(a + 1) & m], r[(a + 2) & m], r[(a + 3) & m]))
+                            } else if code == MOD_POLAR {
+                                let vx = r[a]
+                                let vy = r[(a + 1) & m]
+                                let vz = r[(a + 2) & m]
+                                let sec = max(c, 1.0e-6)
+                                let ang = atan2(vz, vx)
+                                let rad = sqrt(vx * vx + vz * vz)
+                                let u = (ang + 0.5 * sec) / sec
+                                let fold = (u - floor(u)) * sec - 0.5 * sec
+                                r[dst] = rad * cos(fold)
+                                r[(dst + 1) & m] = vy
+                                r[(dst + 2) & m] = rad * sin(fold)
+                            }
+                        } else {
+                            let va = r[a]
+                            let vb = r[b]
+                            let val = if code >= IADD && tape_pair_op(code) {
+                                let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
+                                if code == IMAD {
+                                    let x = tape_whole(va, r[(a + 1) & m])
+                                    let y = tape_whole(vb, r[(b + 1) & m])
+                                    let z = tape_whole(r[t], r[(t + 1) & m])
+                                    tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+                                } else {
+                                    tape_integer(
+                                        code,
+                                        hc,
+                                        tape_whole(va, r[(a + 1) & m]),
+                                        tape_whole(vb, r[(b + 1) & m]),
+                                    )
+                                }
+                            } else if tape_vector_op(code) {
+                                let u = vec3(va, r[(a + 1) & m], r[(a + 2) & m])
+                                if code == DOT3 {
+                                    dot(u, vec3(vb, r[(b + 1) & m], r[(b + 2) & m]))
+                                } else if code == LEN3 {
+                                    length(u)
+                                } else {
+                                    tape_norm_comp(u, c)
+                                }
+                            } else if code == LOAD || code == LERP_LOAD {
+                                tape_lut(tapes, const_off, code, w1, va)
+                            } else {
+                                tape_apply_scalar(code, c, p, vec3(0.0), va, vb, r[t])
+                            }
+                            if use_acc && dst == REG_ACC {
+                                r[REG_NOS] = r[REG_TOS]
+                                r[REG_TOS] = r[REG_ACC]
+                                r[REG_ACC] = val
+                            } else {
+                                r[dst] = val
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r[out_reg & m]
+}
+
+/// Evaluates a packed 64-bit Tape ISA v3 mass tape (`<= MAX_DIST_OPS`, `keep = 2`: `(dist, density)`)
+/// at `p` (supporting `CALL_SUBTAPE`/`RET_SUBTAPE`, `FOLD_SYMM`, `MOD_CELL`, `MOD_POLAR`).
+pub fn eval_mass_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_base: u32,
+    p: vec3,
+) -> (f32, f32) {
+    if op_len == 0 {
+        return (1.0e30, 0.0)
+    }
+    var r = [0.0; DIST_REGS]
+    let m = DIST_REGS - 1
+    let use_acc = (out_base & FLAG_ACC_V3) != 0
+    var pc: u32 = 0
+    var cur_off = op_off
+    var cur_lim = min(op_len, MAX_DIST_OPS)
+    var call_sp: u32 = 0
+    var ret_off0: u32 = 0
+    var ret_pc0: u32 = 0
+    var ret_lim0: u32 = 0
+    var ret_off1: u32 = 0
+    var ret_pc1: u32 = 0
+    var ret_lim1: u32 = 0
+    for _chunk in 0..DIST_CHUNKS {
+        if pc < cur_lim || call_sp > 0 {
+            for _step in 0..DIST_CHUNK_LEN {
+                if pc < cur_lim || call_sp > 0 {
+                    if pc >= cur_lim {
+                        call_sp -= 1
+                        if call_sp == 0 {
+                            cur_off = ret_off0
+                            pc = ret_pc0
+                            cur_lim = ret_lim0
+                        } else {
+                            cur_off = ret_off1
+                            pc = ret_pc1
+                            cur_lim = ret_lim1
+                        }
+                    }
+                    if pc < cur_lim {
+                        let pair = tapes[cur_off + (pc >> 1)]
+                        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+                        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+                        let code = w0 & 0x7F
+                        let dst = (w0 >> 7) & m
+                        let a = (w0 >> 16) & m
+                        let b = (w0 >> 24) & m
+                        let t = w1 & m
+                        let c = bitcast_f32(w1)
+                        pc += 1
+                        if tape_is_ctrl(code) {
+                            if code == SKIP_IF_GT {
+                                let mk = bitcast_f32(w1 & 0xFFFF0000)
+                                if r[a] > r[b] + mk {
+                                    pc += w1 & 0xFFFF
+                                }
+                            } else if code == CALL_SUBTAPE {
+                                if call_sp < 2 {
+                                    if call_sp == 0 {
+                                        ret_off0 = cur_off
+                                        ret_pc0 = pc
+                                        ret_lim0 = cur_lim
+                                    } else {
+                                        ret_off1 = cur_off
+                                        ret_pc1 = pc
+                                        ret_lim1 = cur_lim
+                                    }
+                                    call_sp += 1
+                                    cur_off = w1 >> 16
+                                    pc = 0
+                                    cur_lim = min(w1 & 0xFFFF, MAX_DIST_OPS)
+                                }
+                            } else if code == RET_SUBTAPE {
+                                if call_sp > 0 {
+                                    call_sp -= 1
+                                    if call_sp == 0 {
+                                        cur_off = ret_off0
+                                        pc = ret_pc0
+                                        cur_lim = ret_lim0
+                                    } else {
+                                        cur_off = ret_off1
+                                        pc = ret_pc1
+                                        cur_lim = ret_lim1
+                                    }
+                                } else {
+                                    pc = cur_lim
+                                }
+                            } else if code == FOLD_SYMM {
+                                let a0 = r[a]
+                                let a1 = r[(a + 1) & m]
+                                let a2 = r[(a + 2) & m]
+                                r[dst] = if (b & 1) != 0 { abs(a0) } else { a0 }
+                                r[(dst + 1) & m] = if (b & 2) != 0 { abs(a1) } else { a1 }
+                                r[(dst + 2) & m] = if (b & 4) != 0 { abs(a2) } else { a2 }
+                            } else if code == MOD_CELL {
+                                let sp = max(c, 1.0e-6)
+                                let lim_c = f32(b)
+                                r[dst] = r[a] - sp * clamp(floor(r[a] / sp + 0.5), -lim_c, lim_c)
+                                r[(dst + 1) & m] = r[(a + 1) & m] - sp * clamp(floor(r[(a + 1) & m] / sp + 0.5), -lim_c, lim_c)
+                                r[(dst + 2) & m] = r[(a + 2) & m] - sp * clamp(floor(r[(a + 2) & m] / sp + 0.5), -lim_c, lim_c)
+                            } else if code == MOD_POLAR {
+                                let vx = r[a]
+                                let vy = r[(a + 1) & m]
+                                let vz = r[(a + 2) & m]
+                                let sec = max(c, 1.0e-6)
+                                let ang = atan2(vz, vx)
+                                let rad = sqrt(vx * vx + vz * vz)
+                                let u = (ang + 0.5 * sec) / sec
+                                let fold = (u - floor(u)) * sec - 0.5 * sec
+                                r[dst] = rad * cos(fold)
+                                r[(dst + 1) & m] = vy
+                                r[(dst + 2) & m] = rad * sin(fold)
+                            }
+                        } else {
+                            let va = r[a]
+                            let vb = r[b]
+                            let val = if code >= IADD && tape_pair_op(code) {
+                                let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
+                                if code == IMAD {
+                                    let x = tape_whole(va, r[(a + 1) & m])
+                                    let y = tape_whole(vb, r[(b + 1) & m])
+                                    let z = tape_whole(r[t], r[(t + 1) & m])
+                                    tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+                                } else {
+                                    tape_integer(
+                                        code,
+                                        hc,
+                                        tape_whole(va, r[(a + 1) & m]),
+                                        tape_whole(vb, r[(b + 1) & m]),
+                                    )
+                                }
+                            } else if tape_vector_op(code) {
+                                let u = vec3(va, r[(a + 1) & m], r[(a + 2) & m])
+                                if code == DOT3 {
+                                    dot(u, vec3(vb, r[(b + 1) & m], r[(b + 2) & m]))
+                                } else if code == LEN3 {
+                                    length(u)
+                                } else {
+                                    tape_norm_comp(u, c)
+                                }
+                            } else if code == LOAD || code == LERP_LOAD {
+                                tape_lut(tapes, const_off, code, w1, va)
+                            } else {
+                                tape_apply_scalar(code, c, p, vec3(0.0), va, vb, r[t])
+                            }
+                            if use_acc && dst == REG_ACC {
+                                r[REG_NOS] = r[REG_TOS]
+                                r[REG_TOS] = r[REG_ACC]
+                                r[REG_ACC] = val
+                            } else {
+                                r[dst] = val
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let b0 = out_base & m
+    (r[b0], r[(b0 + 1) & m])
+}
+
+/// Fast accumulator-hybrid operand fetch: checks `acc`/`tos`/`nos` (`32..34`) first so >=70% of
+/// operands bypass the `8 x vec4` register-file mux tree completely.
+fn reg32_acc_get(
+    g0: vec4,
+    g1: vec4,
+    g2: vec4,
+    g3: vec4,
+    g4: vec4,
+    g5: vec4,
+    g6: vec4,
+    g7: vec4,
+    acc: f32,
+    tos: f32,
+    nos: f32,
+    idx: u32,
+) -> f32 {
+    if idx >= REG_ACC {
+        return if idx == REG_ACC { acc } else if idx == REG_TOS { tos } else { nos }
+    }
+    reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, idx)
+}
+
+/// Evaluates one 64-bit Tape ISA v3 pure-float instruction `(w0, w1)` on the zero-spill `8 x vec4`
+/// + 3-deep `(acc, tos, nos)` register file (zero integer-op bloat, zero scratch spill).
+fn tape32_step(
+    tapes: [vec4u],
+    const_off: u32,
+    p: vec3,
+    w: vec3,
+    w0: u32,
+    w1: u32,
+    g0: vec4,
+    g1: vec4,
+    g2: vec4,
+    g3: vec4,
+    g4: vec4,
+    g5: vec4,
+    g6: vec4,
+    g7: vec4,
+    acc: f32,
+    tos: f32,
+    nos: f32,
+) -> (u32, f32) {
+    let code = w0 & 0x7F
+    let dst = (w0 >> 7) & 63
+    let c = bitcast_f32(w1)
+    let val = if code < ADD {
+        if code < Z {
+            if code == X { p.x - c } else { p.y - c }
+        } else if code == Z {
+            p.z - c
+        } else {
+            c
+        }
+    } else if code >= WX && code <= WZ {
+        if code == WX { w.x - c } else if code == WY { w.y - c } else { w.z - c }
+    } else {
+        let a = (w0 >> 16) & 63
+        let va = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, a)
+        if code <= MAX {
+            let vb = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, (w0 >> 24) & 63)
+            if code < MUL {
+                if code == ADD { va + vb } else { va - vb }
+            } else if code < MIN {
+                if code == MUL { va * vb } else { va / vb }
+            } else {
+                if code == MIN { min(va, vb) } else { max(va, vb) }
+            }
+        } else if code == FMA || code == MIX {
+            let vb = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, (w0 >> 24) & 63)
+            let vt = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, w1 & 63)
+            if code == FMA { va * vb + vt } else { va + (vb - va) * vt }
+        } else if tape_vector_op(code) {
+            let u = vec3(va, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, a + 2))
+            if code == DOT3 || code == BOXNOISE3 {
+                let b = (w0 >> 24) & 31
+                let vb = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b)
+                let v2 = vec3(vb, reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 1), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, b + 2))
+                if code == BOXNOISE3 { tape_box_noise_fast(u, v2) } else { dot(u, v2) }
+            } else if code == LEN3 {
+                length(u)
+            } else {
+                tape_norm_comp(u, c)
+            }
+        } else if code == NOISE3 {
+            let vb = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, (w0 >> 24) & 63)
+            let vt = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, w1 & 63)
+            value_noise(vec3(va, vb, vt))
+        } else if code == FBM3 {
+            let vb = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, (w0 >> 24) & 63)
+            let vt = reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, w1 & 63)
+            tape_fbm3_scalar(tapes, const_off, (w1 >> 10) & 0x3FFF, vec3(va, vb, vt))
+        } else if code == LOAD || code == LERP_LOAD {
+            tape_lut(tapes, const_off, code, w1, va)
+        } else if code >= AFFINE_P && code <= SIN_C {
+            tape_v4_const_scalar(code, tapes, const_off, w1, p, va)
+        } else {
+            let need_b = tape_need_b(code)
+            let need_t = tape_need_t(code)
+            let vb = if need_b { reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, (w0 >> 24) & 63) } else { 0.0 }
+            let vt = if need_t { reg32_acc_get(g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos, w1 & 63) } else { 0.0 }
+            tape_apply_scalar(code, c, p, w, va, vb, vt)
+        }
+    }
+    (dst, val)
+}
+
+/// Zero-spill Tape ISA v3 `tape_32` (`8 x vec4` + 3-deep `acc`/`tos`/`nos` hardware locals)
+/// per-pixel `Substance` evaluator with software-pipelined `vec4u` instruction prefetch.
+pub fn eval_finish_tape_32(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_base: u32,
+    p: vec3,
+    w: vec3,
+) -> Substance {
+    var g0 = vec4(0.0)
+    var g1 = vec4(0.0)
+    var g2 = vec4(0.0)
+    var g3 = vec4(0.0)
+    var g4 = vec4(0.0)
+    var g5 = vec4(0.0)
+    var g6 = vec4(0.0)
+    var g7 = vec4(0.0)
+    var acc: f32 = 0.0
+    var tos: f32 = 0.0
+    var nos: f32 = 0.0
+    let lim = min(op_len & 0xFFFF, MAX_FIN_OPS)
+    let smask = op_len >> 16
+    let lim_pairs = (lim + 1) >> 1
+    var cur_pair = if lim_pairs > 0 { tapes[op_off] } else { vec4u(0) }
+    var next_pair = if lim_pairs > 1 { tapes[op_off + 1] } else { vec4u(0) }
+    for step in 0..MAX_FIN_OPS {
+        if step >= lim {
+            break
+        }
+        let odd = (step & 1) != 0
+        let w0 = if !odd { cur_pair.x } else { cur_pair.z }
+        let w1 = if !odd { cur_pair.y } else { cur_pair.w }
+        if odd {
+            cur_pair = next_pair
+            let p_idx = (step >> 1) + 2
+            if p_idx < lim_pairs {
+                next_pair = tapes[op_off + p_idx]
+            }
+        }
+        let (dst, val) = tape32_step(tapes, const_off, p, w, w0, w1, g0, g1, g2, g3, g4, g5, g6, g7, acc, tos, nos)
+        if dst == REG_ACC {
+            nos = tos
+            tos = acc
+            acc = val
+        } else {
+            let b0 = (dst & 31) >> 2
+            let l0 = dst & 3
+            if b0 < 4 {
+                if b0 < 2 {
+                    if b0 == 0 { g0 = vec4_set(g0, l0, val) } else { g1 = vec4_set(g1, l0, val) }
+                } else {
+                    if b0 == 2 { g2 = vec4_set(g2, l0, val) } else { g3 = vec4_set(g3, l0, val) }
+                }
+            } else {
+                if b0 < 6 {
+                    if b0 == 4 { g4 = vec4_set(g4, l0, val) } else { g5 = vec4_set(g5, l0, val) }
+                } else {
+                    if b0 == 6 { g6 = vec4_set(g6, l0, val) } else { g7 = vec4_set(g7, l0, val) }
+                }
+            }
+        }
+    }
+    let s = out_base & 31
+    var oi = s + 4
+    let e0 = if (smask & 1) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let e1 = if (smask & 2) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let e2 = if (smask & 4) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let met = if (smask & 8) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let ior = if (smask & 16) != 0 { 0.0 } else if (smask & 0x4000) != 0 { 1.5 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let tr = if (smask & 32) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let sss = if (smask & 64) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let ct = if (smask & 128) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let mic = if (smask & 256) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let bmp = if (smask & 512) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let kel = if (smask & 1024) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let ems = if (smask & 2048) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let flm = if (smask & 4096) != 0 { 0.0 } else { let v = reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31); oi += 1; v }
+    let ckel = if (smask & 8192) != 0 { 0.0 } else { reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, oi & 31) }
+    Substance {
+        albedo: vec3(reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, s), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, (s + 1) & 31), reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, (s + 2) & 31)),
+        roughness: reg32_get(g0, g1, g2, g3, g4, g5, g6, g7, (s + 3) & 31),
+        emits: vec3(e0, e1, e2),
+        metallic: met,
+        ior: ior,
+        transmission: tr,
+        subsurface: sss,
+        coat: ct,
+        micro: mic,
+        bump: bmp,
+        kelvin: kel,
+        emissivity: ems,
+        film_nm: flm,
+        core_kelvin: ckel,
+    }
+}
+
+/// 4-wide packet `Substance` evaluator (`store_stuff`): amortizes `tapes[pc]` instruction fetch
+/// and opcode decode across 4 adjacent brick voxels `(p0, p1, p2, p3)` in lockstep (`FLAG_ACC_V3`).
+pub fn eval_sub_tape_4(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_base: u32,
+    p0: vec3,
+    p1: vec3,
+    p2: vec3,
+    p3: vec3,
+) -> (Substance, Substance, Substance, Substance) {
+    var r = [vec4(0.0); 32]
+    var acc = vec4(0.0)
+    var tos = vec4(0.0)
+    var nos = vec4(0.0)
+    let px = vec4(p0.x, p1.x, p2.x, p3.x)
+    let py = vec4(p0.y, p1.y, p2.y, p3.y)
+    let pz = vec4(p0.z, p1.z, p2.z, p3.z)
+    let lim = min(op_len & 0xFFFF, MAX_FIN_4_OPS)
+    let smask = op_len >> 16
+    let lim_pairs = (lim + 1) >> 1
+    var cur_pair = if lim_pairs > 0 { tapes[op_off] } else { vec4u(0) }
+    var next_pair = if lim_pairs > 1 { tapes[op_off + 1] } else { vec4u(0) }
+    for step in 0..MAX_FIN_4_OPS {
+        if step >= lim {
+            break
+        }
+        let odd = (step & 1) != 0
+        let w0 = if !odd { cur_pair.x } else { cur_pair.z }
+        let w1 = if !odd { cur_pair.y } else { cur_pair.w }
+        if odd {
+            cur_pair = next_pair
+            let p_idx = (step >> 1) + 2
+            if p_idx < lim_pairs {
+                next_pair = tapes[op_off + p_idx]
+            }
+        }
+        let code = w0 & 0x7F
+        let dst = (w0 >> 7) & 63
+        let c = bitcast_f32(w1)
+        let cv = vec4(c)
+        let val = if code < ADD {
+            if code == X { px - cv } else if code == Y { py - cv } else if code == Z { pz - cv } else { cv }
+        } else if code >= WX && code <= WZ {
+            -cv
+        } else if code == AFFINE_P {
+            let kv = tapes[const_off + w1]
+            px * bitcast_f32(kv.x) + py * bitcast_f32(kv.y) + pz * bitcast_f32(kv.z) + vec4(bitcast_f32(kv.w))
+        } else {
+            let a = (w0 >> 16) & 63
+            let b = (w0 >> 24) & 63
+            let t = w1 & 63
+            let va = if a >= REG_ACC { if a == REG_ACC { acc } else if a == REG_TOS { tos } else { nos } } else { r[a & 31] }
+            let vb = if b >= REG_ACC { if b == REG_ACC { acc } else if b == REG_TOS { tos } else { nos } } else { r[b & 31] }
+            let vt = if t >= REG_ACC { if t == REG_ACC { acc } else if t == REG_TOS { tos } else { nos } } else { r[t & 31] }
+            if code == ADD {
+                va + vb
+            } else if code == SUB {
+                va - vb
+            } else if code == MUL {
+                va * vb
+            } else if code == FMA {
+                va * vb + vt
+            } else if code == ADD_C {
+                va + cv
+            } else if code == MUL_C {
+                va * cv
+            } else if code == FMS {
+                va * vb - vt
+            } else if code == BOX_AX {
+                abs(va) - cv
+            } else if code == SQ_ADD {
+                va * va + vb * vb
+            } else if code == LEN2 {
+                sqrt(max(va * va + vb * vb, vec4(0.0)))
+            } else if code == HERMITE3 {
+                let u = clamp(va, vec4(0.0), vec4(1.0))
+                u * u * (vec4(3.0) - u * 2.0)
+            } else if code == SAT_FMA {
+                clamp(va * vb + vt, vec4(0.0), vec4(1.0))
+            } else if code == MIN {
+                min(va, vb)
+            } else if code == MAX {
+                max(va, vb)
+            } else if code == MIX {
+                va + (vb - va) * vt
+            } else if code == CLAMP01 {
+                clamp(va, vec4(0.0), vec4(1.0))
+            } else if code == ABS {
+                abs(va)
+            } else if code == NEG {
+                -va
+            } else if code == FADE5 {
+                clamp(va * va * va * (va * (va * 6.0 - vec4(15.0)) + vec4(10.0)), vec4(0.0), vec4(1.0))
+            } else if code == SELECT {
+                vec4(if va.x > 0.0 { vb.x } else { vt.x }, if va.y > 0.0 { vb.y } else { vt.y }, if va.z > 0.0 { vb.z } else { vt.z }, if va.w > 0.0 { vb.w } else { vt.w })
+            } else if code == BOXNOISE3 {
+                let a0 = a & 31
+                let b0 = b & 31
+                let axv = r[a0]
+                let ayv = r[(a0 + 1) & 31]
+                let azv = r[(a0 + 2) & 31]
+                let bxv = r[b0]
+                let byv = r[(b0 + 1) & 31]
+                let bzv = r[(b0 + 2) & 31]
+                vec4(
+                    tape_box_noise_fast(vec3(axv.x, ayv.x, azv.x), vec3(bxv.x, byv.x, bzv.x)),
+                    tape_box_noise_fast(vec3(axv.y, ayv.y, azv.y), vec3(bxv.y, byv.y, bzv.y)),
+                    tape_box_noise_fast(vec3(axv.z, ayv.z, azv.z), vec3(bxv.z, byv.z, bzv.z)),
+                    tape_box_noise_fast(vec3(axv.w, ayv.w, azv.w), vec3(bxv.w, byv.w, bzv.w)),
+                )
+            } else if code == NOISE3 {
+                vec4(
+                    value_noise(vec3(va.x, vb.x, vt.x)),
+                    value_noise(vec3(va.y, vb.y, vt.y)),
+                    value_noise(vec3(va.z, vb.z, vt.z)),
+                    value_noise(vec3(va.w, vb.w, vt.w)),
+                )
+            } else if code == FBM3 {
+                let vidx = (w1 >> 10) & 0x3FFF
+                vec4(
+                    tape_fbm3_scalar(tapes, const_off, vidx, vec3(va.x, vb.x, vt.x)),
+                    tape_fbm3_scalar(tapes, const_off, vidx, vec3(va.y, vb.y, vt.y)),
+                    tape_fbm3_scalar(tapes, const_off, vidx, vec3(va.z, vb.z, vt.z)),
+                    tape_fbm3_scalar(tapes, const_off, vidx, vec3(va.w, vb.w, vt.w)),
+                )
+            } else if tape_vector_op(code) {
+                let a0 = a & 31
+                let axv = r[a0]
+                let ayv = r[(a0 + 1) & 31]
+                let azv = r[(a0 + 2) & 31]
+                if code == DOT3 {
+                    let b0 = b & 31
+                    axv * r[b0] + ayv * r[(b0 + 1) & 31] + azv * r[(b0 + 2) & 31]
+                } else if code == LEN3 {
+                    sqrt(axv * axv + ayv * ayv + azv * azv)
+                } else {
+                    vec4(
+                        tape_norm_comp(vec3(axv.x, ayv.x, azv.x), c),
+                        tape_norm_comp(vec3(axv.y, ayv.y, azv.y), c),
+                        tape_norm_comp(vec3(axv.z, ayv.z, azv.z), c),
+                        tape_norm_comp(vec3(axv.w, ayv.w, azv.w), c),
+                    )
+                }
+            } else if code == LOAD || code == LERP_LOAD {
+                vec4(
+                    tape_lut(tapes, const_off, code, w1, va.x),
+                    tape_lut(tapes, const_off, code, w1, va.y),
+                    tape_lut(tapes, const_off, code, w1, va.z),
+                    tape_lut(tapes, const_off, code, w1, va.w),
+                )
+            } else if code == SMOOTHSTEP_C {
+                let kv = tapes[const_off + w1]
+                let u = clamp(va * bitcast_f32(kv.x) + vec4(bitcast_f32(kv.y)), vec4(0.0), vec4(1.0))
+                u * u * (vec4(3.0) - u * 2.0)
+            } else if code == MIX_C {
+                let kv = tapes[const_off + w1]
+                vec4(bitcast_f32(kv.x)) + va * bitcast_f32(kv.y)
+            } else if code == SIN_C {
+                let kv = tapes[const_off + w1]
+                let ax = va * bitcast_f32(kv.x) + vec4(bitcast_f32(kv.y))
+                vec4(sin(ax.x), sin(ax.y), sin(ax.z), sin(ax.w))
+            } else {
+                vec4(
+                    tape_apply_scalar(code, c, p0, vec3(0.0), va.x, vb.x, vt.x),
+                    tape_apply_scalar(code, c, p1, vec3(0.0), va.y, vb.y, vt.y),
+                    tape_apply_scalar(code, c, p2, vec3(0.0), va.z, vb.z, vt.z),
+                    tape_apply_scalar(code, c, p3, vec3(0.0), va.w, vb.w, vt.w),
+                )
+            }
+        }
+        if dst == REG_ACC {
+            nos = tos
+            tos = acc
+            acc = val
+        } else {
+            r[dst & 31] = val
+        }
+    }
+    let s = out_base & 31
+    var oi = s + 4
+    let e0 = if (smask & 1) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let e1 = if (smask & 2) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let e2 = if (smask & 4) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let met = if (smask & 8) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let ior = if (smask & 16) != 0 { vec4(0.0) } else if (smask & 0x4000) != 0 { vec4(1.5) } else { let v = r[oi & 31]; oi += 1; v }
+    let tr = if (smask & 32) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let sss = if (smask & 64) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let ct = if (smask & 128) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let mic = if (smask & 256) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let bmp = if (smask & 512) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let kel = if (smask & 1024) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let ems = if (smask & 2048) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let flm = if (smask & 4096) != 0 { vec4(0.0) } else { let v = r[oi & 31]; oi += 1; v }
+    let ckel = if (smask & 8192) != 0 { vec4(0.0) } else { r[oi & 31] }
+    let a0 = r[s]
+    let a1 = r[(s + 1) & 31]
+    let a2 = r[(s + 2) & 31]
+    let rg = r[(s + 3) & 31]
+    (
+        Substance { albedo: vec3(a0.x, a1.x, a2.x), roughness: rg.x, emits: vec3(e0.x, e1.x, e2.x), metallic: met.x, ior: ior.x, transmission: tr.x, subsurface: sss.x, coat: ct.x, micro: mic.x, bump: bmp.x, kelvin: kel.x, emissivity: ems.x, film_nm: flm.x, core_kelvin: ckel.x },
+        Substance { albedo: vec3(a0.y, a1.y, a2.y), roughness: rg.y, emits: vec3(e0.y, e1.y, e2.y), metallic: met.y, ior: ior.y, transmission: tr.y, subsurface: sss.y, coat: ct.y, micro: mic.y, bump: bmp.y, kelvin: kel.y, emissivity: ems.y, film_nm: flm.y, core_kelvin: ckel.y },
+        Substance { albedo: vec3(a0.z, a1.z, a2.z), roughness: rg.z, emits: vec3(e0.z, e1.z, e2.z), metallic: met.z, ior: ior.z, transmission: tr.z, subsurface: sss.z, coat: ct.z, micro: mic.z, bump: bmp.z, kelvin: kel.z, emissivity: ems.z, film_nm: flm.z, core_kelvin: ckel.z },
+        Substance { albedo: vec3(a0.w, a1.w, a2.w), roughness: rg.w, emits: vec3(e0.w, e1.w, e2.w), metallic: met.w, ior: ior.w, transmission: tr.w, subsurface: sss.w, coat: ct.w, micro: mic.w, bump: bmp.w, kelvin: kel.w, emissivity: ems.w, film_nm: flm.w, core_kelvin: ckel.w },
+    )
+}
+
+/// High-occupancy per-pixel `Substance` tape evaluator (`<= MAX_FIN_OPS`, `FIN_REGS = 128` -> `512 B`,
+/// supporting `CALL_SUBTAPE`/`RET_SUBTAPE`, `FOLD_SYMM`, `MOD_CELL`, `MOD_POLAR`).
+/// Pure-float `peak_regs <= 32` kinds dispatch directly to `eval_finish_tape_32` for zero spill.
+pub fn eval_finish_tape(
+    tapes: [vec4u],
+    op_off: u32,
+    op_len: u32,
+    const_off: u32,
+    out_base: u32,
+    p: vec3,
+    w: vec3,
+) -> Substance {
+    if (out_base & FLAG_ACC_V3) != 0 {
+        return eval_finish_tape_32(tapes, op_off, op_len, const_off, out_base, p, w)
+    }
+    var r = [0.0; FIN_REGS]
+    let m = FIN_REGS - 1
+    var pc: u32 = 0
+    var cur_off = op_off
+    var cur_lim = min(op_len & 0xFFFF, MAX_FIN_OPS)
+    let smask = op_len >> 16
+    var call_sp: u32 = 0
+    var ret_off0: u32 = 0
+    var ret_pc0: u32 = 0
+    var ret_lim0: u32 = 0
+    var ret_off1: u32 = 0
+    var ret_pc1: u32 = 0
+    var ret_lim1: u32 = 0
+    for _step in 0..MAX_FIN_OPS {
+        if pc >= cur_lim {
+            if call_sp == 0 {
+                break
+            }
+            call_sp -= 1
+            if call_sp == 0 {
+                cur_off = ret_off0
+                pc = ret_pc0
+                cur_lim = ret_lim0
+            } else {
+                cur_off = ret_off1
+                pc = ret_pc1
+                cur_lim = ret_lim1
+            }
+        }
+        if pc >= cur_lim {
+            break
+        }
+        let pair = tapes[cur_off + (pc >> 1)]
+        let w0 = if (pc & 1) == 0 { pair.x } else { pair.z }
+        let w1 = if (pc & 1) == 0 { pair.y } else { pair.w }
+        let code = w0 & 0x7F
+        let dst = (w0 >> 7) & m
+        let c = bitcast_f32(w1)
+        pc += 1
+        if tape_is_ctrl(code) {
+            if code == CALL_SUBTAPE {
+                if call_sp < 2 {
+                    if call_sp == 0 {
+                        ret_off0 = cur_off
+                        ret_pc0 = pc
+                        ret_lim0 = cur_lim
+                    } else {
+                        ret_off1 = cur_off
+                        ret_pc1 = pc
+                        ret_lim1 = cur_lim
+                    }
+                    call_sp += 1
+                    cur_off = w1 >> 16
+                    pc = 0
+                    cur_lim = min(w1 & 0xFFFF, MAX_FIN_OPS)
+                }
+            } else if code == RET_SUBTAPE {
+                if call_sp > 0 {
+                    call_sp -= 1
+                    if call_sp == 0 {
+                        cur_off = ret_off0
+                        pc = ret_pc0
+                        cur_lim = ret_lim0
+                    } else {
+                        cur_off = ret_off1
+                        pc = ret_pc1
+                        cur_lim = ret_lim1
+                    }
+                } else {
+                    pc = cur_lim
+                }
+            } else if code == FOLD_SYMM {
+                let a = (w0 >> 16) & m
+                let b = (w0 >> 24) & m
+                r[dst] = if (b & 1) != 0 { abs(r[a]) } else { r[a] }
+                r[(dst + 1) & m] = if (b & 2) != 0 { abs(r[(a + 1) & m]) } else { r[(a + 1) & m] }
+                r[(dst + 2) & m] = if (b & 4) != 0 { abs(r[(a + 2) & m]) } else { r[(a + 2) & m] }
+            }
+        } else {
+            r[dst] = if code < ADD {
+                if code < Z {
+                    if code == X { p.x - c } else { p.y - c }
+                } else if code == Z {
+                    p.z - c
+                } else {
+                    c
+                }
+            } else if code >= WX && code <= WZ {
+                if code == WX { w.x - c } else if code == WY { w.y - c } else { w.z - c }
+            } else {
+                let a = (w0 >> 16) & m
+                let va = r[a]
+                if code >= IADD && tape_pair_op(code) {
+                    let b = (w0 >> 24) & m
+                    let vb = r[b]
+                    let hc = if (w1 & 512) != 0 { 1.0 } else { 0.0 }
+                    if code == IMAD {
+                        let t = w1 & m
+                        let x = tape_whole(va, r[(a + 1) & m])
+                        let y = tape_whole(vb, r[(b + 1) & m])
+                        let z = tape_whole(r[t], r[(t + 1) & m])
+                        tape_half(hc, x.wrapping_mul(y).wrapping_add(z))
+                    } else {
+                        tape_integer(
+                            code,
+                            hc,
+                            tape_whole(va, r[(a + 1) & m]),
+                            tape_whole(vb, r[(b + 1) & m]),
+                        )
+                    }
+                } else if tape_vector_op(code) {
+                    let u = vec3(va, r[(a + 1) & m], r[(a + 2) & m])
+                    if code == DOT3 || code == BOXNOISE3 {
+                        let b = (w0 >> 24) & m
+                        let vb = r[b]
+                        let v2 = vec3(vb, r[(b + 1) & m], r[(b + 2) & m])
+                        if code == BOXNOISE3 { tape_box_noise_fast(u, v2) } else { dot(u, v2) }
+                    } else if code == LEN3 {
+                        length(u)
+                    } else {
+                        tape_norm_comp(u, c)
+                    }
+                } else if code == NOISE3 {
+                    value_noise(vec3(va, r[(w0 >> 24) & m], r[w1 & m]))
+                } else if code == FBM3 {
+                    tape_fbm3_scalar(tapes, const_off, (w1 >> 10) & 0x3FFF, vec3(va, r[(w0 >> 24) & m], r[w1 & m]))
+                } else if code == LOAD || code == LERP_LOAD {
+                    tape_lut(tapes, const_off, code, w1, va)
+                } else if code >= AFFINE_P && code <= SIN_C {
+                    tape_v4_const_scalar(code, tapes, const_off, w1, p, va)
+                } else {
+                    let vb = if tape_need_b(code) { r[(w0 >> 24) & m] } else { 0.0 }
+                    let vt = if tape_need_t(code) { r[w1 & m] } else { 0.0 }
+                    tape_apply_scalar(code, c, p, w, va, vb, vt)
+                }
+            }
+        }
+    }
+    let s = out_base & m
+    var oi = s + 4
+    let e0 = if (smask & 1) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let e1 = if (smask & 2) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let e2 = if (smask & 4) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let met = if (smask & 8) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let ior = if (smask & 16) != 0 { 0.0 } else if (smask & 0x4000) != 0 { 1.5 } else { let v = r[oi & m]; oi += 1; v }
+    let tr = if (smask & 32) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let sss = if (smask & 64) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let ct = if (smask & 128) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let mic = if (smask & 256) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let bmp = if (smask & 512) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let kel = if (smask & 1024) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let ems = if (smask & 2048) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let flm = if (smask & 4096) != 0 { 0.0 } else { let v = r[oi & m]; oi += 1; v }
+    let ckel = if (smask & 8192) != 0 { 0.0 } else { r[oi & m] }
+    Substance {
+        albedo: vec3(r[s], r[(s + 1) & m], r[(s + 2) & m]),
+        roughness: r[(s + 3) & m],
+        emits: vec3(e0, e1, e2),
+        metallic: met,
+        ior: ior,
+        transmission: tr,
+        subsurface: sss,
+        coat: ct,
+        micro: mic,
+        bump: bmp,
+        kelvin: kel,
+        emissivity: ems,
+        film_nm: flm,
+        core_kelvin: ckel,
+    }
+}
+

@@ -1,0 +1,2260 @@
+// Field channels, held bounds, physical material wrappers, and combinator Field/Physical impls (`std::field::materials`).
+
+use std::collections::Vec
+use std::derive::{
+    Affine3, Box3, Interval, affine, affine_form, filtered, gradient, interval, plus_work,
+    reads_only_input, tape, value_and_gradient, work,
+}
+use std::stage::Tape
+use std::quat::Quat
+use std::hash::{Hasher, StateHash, canonical_bits, pcg, state_hash}
+use std::mem::debug_build
+use std::gpu::{R32Float, Texture3dHandle}
+
+use std::field::{
+    ALL_LIVE, ANALYTIC_CAPSULE, ANALYTIC_CREASE, ANALYTIC_NONE, ANALYTIC_SPHERE, AnalyticHint, Blend, Bound, Cat, Certified, Color, Deform, Deformed, FBM_OCTAVES, FOLD_LOWERING, Field, FieldFacts, Live, MOST_BOX_SIDE, Noise, PartName, Placement, Pruned, Surface, UNBOUNDED, UnitVec3, array_masked, array_masked_at, array_part_distance, array_part_name, array_parts, back, bottom, bound_meets, box_weight, cat, certify_apart, certify_clear, certify_positive, crease_of_pair, deformed, farthest, flush_concave_crease, fold_lowering, fold_lowerings, front, hash_u32, hit, kernel_integral, lattice, lattice_coord, leaf_bits, leaves_in_a_word, locate, meets, no_analytic, pair_masked, pair_masked_at, pair_offsets, pair_part_bound, pair_part_distance, pair_part_name, pair_parts, pair_pruned, part_families, part_family, part_image, part_named, part_share, plane_in_box, rgb, slab_inverse, smax, smin, smooth_reach, span_bits, spans, top, unit_vec3, unnamed, value_noise, value_noise_box, value_noise_box_near, wave, wave_cos, wave_sin, width,
+}
+use std::field::enclosures::{
+    MapBox, SLOPE_EPS, SLOPE_TINY, SLOPE_UNBOUNDED, Slope3, SlopeBox, apart, array_slope, both, fold_row, form_box, joined, narrowed, near_scope, negated, outward, own_near, pair_slope, seam, seam_lines, slope_abs, slope_add, slope_const, slope_empty, slope_from_g, slope_lip, slope_max, slope_min, slope_neg, slope_of_form, slope_reach, slope_scale, slope_shift, slope_smax, slope_smin, slope_span, slope_sub_half, slope_thick, slope_to_affine, smax_range, smin_range, sum_abs,
+}
+use std::field::primitives::{
+    Cuboid, Ellipsoid, HalfSpace, Oval, RoundCone, Sampled3d, Sphere, Tube, box_distance, cuboid, cylinder_distance, ellipsoid, half_space, oval, round_cone, sampled3d, sphere, tube,
+}
+use std::field::combinators::{
+    EMPTY, Intersect, Mirror, Named, SmoothIntersect, SmoothSubtract, SmoothUnion, SmoothUnionAll, ToBound, Union, UnionAll, array_analytic, bound_broken, check_bound, check_lipschitz, least_abs, mirrored,
+}
+use std::field::warps::{
+    Displace, Fbm, PointMap, Rotate, Scale, Shift, Size, Translate, Turn, VALUE_NOISE_LIPSCHITZ, Warp, fbm,
+}
+
+/// A surface whose points all carry the channels `value`: `.with(...)`.
+pub struct With<S, C>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub value: C,
+}
+
+impl<S: Surface, C: Copy + GpuData> Surface for With<S, C> {
+    /// Its surface's: its channels are the same at every point, so they go with it.
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> With<S, C> {
+        With { inner: self.inner.unplaced(), value: self.value }
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
+    fn is_convex(self) -> bool {
+        self.inner.is_convex()
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound()
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+
+}
+
+impl<S: Surface, C: Copy + GpuData> Field<C> for With<S, C> {
+    /// One value everywhere.
+    fn uniform(self, over: Box3) -> bool {
+        true
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.value
+    }
+
+    fn channels_filtered(self, _p: vec3, _width: vec3) -> C {
+        self.value
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        (self.inner.distance(p), self.value)
+    }
+
+}
+
+/// A surface whose channels a function computes at each point: `.with_at(...)`.
+pub struct WithAt<S, F>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub at: F,
+}
+
+impl<S: Surface, F: Copy + GpuData> Surface for WithAt<S, F> {
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
+    fn is_convex(self) -> bool {
+        self.inner.is_convex()
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
+
+    fn slope_box<G: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: G,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
+    }
+
+    fn pruned<G: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: G,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound()
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+
+}
+
+impl<S: Surface, C, F: Copy + GpuData + fn(vec3) -> C> Field<C> for WithAt<S, F> {
+    fn channels(self, p: vec3) -> C {
+        (self.at)(p)
+    }
+
+}
+
+/// How much of `b` a smooth union of distances `a` and `b` takes, from 0 to 1: the weight
+/// `smin`'s gradient gives `b`'s, which a field's channels blend by too.
+pub fn smin_weight(a: f32, b: f32, k: f32) -> f32 {
+    let m = max(k - select(if_false: abs(a - b), if_true: 0.0, cond: a == b), 0.0)
+    let w = m * (0.5 / max(k, 1.1754944e-38))
+    if a < b { w } else { 1.0 - w }
+}
+
+/// `smin(a, b, k)` and `smin_weight(a, b, k)` at once: the two share `max(k - |a - b|, 0)`.
+/// The same numbers as theirs, bit for bit: for `k` up to 2^124, `0.5 / k` is exactly twice
+/// `0.25 / k`.
+pub fn smin_and_weight(a: f32, b: f32, k: f32) -> (f32, f32) {
+    let s = 0.25 / max(k, 1.1754944e-38)
+    let d = b - a
+    if d > 0.0 {
+        let m = max(k - d, 0.0)
+        (a - m * (m * s), m * (2.0 * s))
+    } else {
+        let m = max(k + select(if_false: d, if_true: 0.0, cond: d != d && a == a && b == b), 0.0)
+        (b - m * (m * s), 1.0 - m * (2.0 * s))
+    }
+}
+
+// The combinators evaluate each part once, for its distance and its channels together: asking
+// each part for its channels after its distance would evaluate a chain of n blended parts
+// O(n²) times.
+
+impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Union<A, B> {
+    /// One operand's where the other's box misses `over`: its surface there is that one's.
+    fn uniform(self, over: Box3) -> bool {
+        if !bound_meets(self.b.bound(), 0.0, over) {
+            self.a.uniform(over)
+        } else if !bound_meets(self.a.bound(), 0.0, over) {
+            self.b.uniform(over)
+        } else {
+            false
+        }
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        if da <= db {
+            self.a.channels_filtered(p, width)
+        } else {
+            self.b.channels_filtered(p, width)
+        }
+    }
+
+    /// The nearer part's channels; a tie takes `a`'s.
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (da, ca) = self.a.distance_and_channels(p)
+        let (db, cb) = self.b.distance_and_channels(p)
+        (min(da, db), if da <= db { ca } else { cb })
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        let (da, ca) = self.a.nearer_channels(p, best_d, take best_c)
+        self.b.nearer_channels(p, da, take ca)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        let (da, ca) = self.a.nearer_channels_filtered(p, width, best_d, take best_c)
+        self.b.nearer_channels_filtered(p, width, da, take ca)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        let na = self.a.parts()
+        var d = best_d
+        var c = take best_c
+        if live.any(first, na) {
+            let (da, ca) = self.a.nearer_channels_filtered_live(p, width, d, take c, live, first)
+            d = da
+            c = take ca
+        }
+        if live.any(first + na, self.b.parts()) {
+            let (db, cb) = self.b.nearer_channels_filtered_live(p, width, d, take c, live, first + na)
+            d = db
+            c = take cb
+        }
+        (d, c)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.a.field_facts().join(self.b.field_facts())
+    }
+
+}
+
+impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothUnion<A, B> {
+    /// As `Union`'s, each box grown by the blend's width.
+    fn uniform(self, over: Box3) -> bool {
+        if !bound_meets(self.b.bound(), max(self.k, 0.0), over) {
+            self.a.uniform(over)
+        } else if !bound_meets(self.a.bound(), max(self.k, 0.0), over) {
+            self.b.uniform(over)
+        } else {
+            false
+        }
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        let w = smin_weight(da, db, self.k)
+        if w <= 1.0e-4 {
+            self.a.channels_filtered(p, width)
+        } else if w >= 1.0 - 1.0e-4 {
+            self.b.channels_filtered(p, width)
+        } else {
+            self.a.channels_filtered(p, width).blend(self.b.channels_filtered(p, width), w)
+        }
+    }
+
+    /// The parts' channels blended by `smin_weight`.
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (da, ca) = self.a.distance_and_channels(p)
+        let (db, cb) = self.b.distance_and_channels(p)
+        let (d, w) = smin_and_weight(da, db, self.k)
+        (d, ca.blend(cb, w))
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.a.field_facts().join(self.b.field_facts())
+    }
+}
+
+impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for Intersect<A, B> {
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        if da >= db {
+            self.a.channels_filtered(p, width)
+        } else {
+            self.b.channels_filtered(p, width)
+        }
+    }
+
+    /// The farther part's channels; a tie takes `a`'s.
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (da, ca) = self.a.distance_and_channels(p)
+        let (db, cb) = self.b.distance_and_channels(p)
+        (max(da, db), if da >= db { ca } else { cb })
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.a.field_facts().join(self.b.field_facts())
+    }
+}
+
+impl<C, S: Field<C>, M: PointMap> Field<C> for Warp<S, M> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(self.map.box_in(over))
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(self.map.local(p))
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(self.map.local(p), width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (d, c) = self.inner.distance_and_channels(self.map.local(p))
+        (self.map.distance_out(d), c)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+
+}
+
+impl<C, S: Field<C>, N: Noise> Field<C> for Displace<S, N> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (d, c) = self.inner.distance_and_channels(p)
+        (d + self.amp * self.noise.value(p), c)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        let f = self.inner.field_facts()
+        FieldFacts::asserted(
+            f.lip + abs(self.amp) * self.noise.lipschitz(),
+            f.may_transmit,
+            f.may_emit,
+            f.may_coat,
+            f.may_subsurface,
+            f.may_micro,
+            f.channels_proven,
+            f.may_bump,
+            may_metal: f.may_metal,
+            may_ior_vary: f.may_ior_vary,
+        )
+    }
+}
+
+/// The nearest part's channels; a tie takes the earlier part's, as `a.union(b)` does. A union
+/// of no parts has no channels: asking for them indexes past the end (§11).
+impl<C: Blend, S: Field<C>, const N: u32> Field<C> for UnionAll<S, N> {
+    /// The one part whose box meets `over`'s, where one does.
+    fn uniform(self, over: Box3) -> bool {
+        var meets: u32 = 0
+        var at: u32 = 0
+        for i in 0..N {
+            if bound_meets(self.parts[i].bound(), 0.0, over) {
+                meets += 1
+                at = i
+            }
+        }
+        if meets == 0 {
+            return true
+        }
+        meets == 1 && self.parts[at].uniform(over)
+    }
+
+
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        var best: u32 = 0
+        var d = self.parts[0].distance(p)
+        for i in 1..N {
+            let di = self.parts[i].distance(p)
+            if di < d {
+                d = di
+                best = i
+            }
+        }
+        self.parts[best].channels_filtered(p, width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (d0, c0) = self.parts[0].distance_and_channels(p)
+        // The same `min`s, in the same order, as `distance`.
+        var d = d0
+        var c = take c0
+        for i in 1..N {
+            let (di, ci) = self.parts[i].distance_and_channels(p)
+            if di < d {
+                c = take ci
+            }
+            d = min(d, di)
+        }
+        (d, c)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels(p, d, take c)
+            d = di
+            c = take ci
+        }
+        (d, c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels_filtered(p, width, d, take c)
+            d = di
+            c = take ci
+        }
+        (d, c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        var d = best_d
+        var c = take best_c
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                let (di, ci) = self.parts[i].nearer_channels_filtered_live(p, width, d, take c, live, f)
+                d = di
+                c = take ci
+            }
+            f += n
+        }
+        (d, c)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        if N == 0 {
+            return FieldFacts::unknown()
+        }
+        var f = self.parts[0].field_facts()
+        for i in 1..N {
+            f = f.join(self.parts[i].field_facts())
+        }
+        f
+    }
+}
+
+/// The parts' channels blended in order, each by `smin_weight`, as `a.smooth_union(b, k)
+/// .smooth_union(c, k)` blends them. A union of no parts has no channels: asking for them
+/// indexes past the end (§11).
+impl<C: Blend, S: Field<C>, const N: u32> Field<C> for SmoothUnionAll<S, N> {
+    /// The one part whose box meets `over`'s, where one does.
+    fn uniform(self, over: Box3) -> bool {
+        var meets: u32 = 0
+        var at: u32 = 0
+        for i in 0..N {
+            if bound_meets(self.parts[i].bound(), max(self.k, 0.0), over) {
+                meets += 1
+                at = i
+            }
+        }
+        if meets == 0 {
+            return true
+        }
+        meets == 1 && self.parts[at].uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        var d = self.parts[0].distance(p)
+        var c = self.parts[0].channels_filtered(p, width)
+        for i in 1..N {
+            let di = self.parts[i].distance(p)
+            let (dn, w) = smin_and_weight(d, di, self.k)
+            if w > 1.0e-4 {
+                let ci = self.parts[i].channels_filtered(p, width)
+                c = if w >= 1.0 - 1.0e-4 { take ci } else { c.blend(ci, w) }
+            }
+            d = dn
+        }
+        c
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (d0, c0) = self.parts[0].distance_and_channels(p)
+        var d = d0
+        var c = take c0
+        for i in 1..N {
+            let (di, ci) = self.parts[i].distance_and_channels(p)
+            let (dn, w) = smin_and_weight(d, di, self.k)
+            c = c.blend(ci, w)
+            d = dn
+        }
+        (d, c)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        if N == 0 {
+            return FieldFacts::unknown()
+        }
+        var f = self.parts[0].field_facts()
+        for i in 1..N {
+            f = f.join(self.parts[i].field_facts())
+        }
+        f
+    }
+}
+
+/// `a`'s channels: the cut takes away, and its face is `a`'s.
+impl<C, A: Field<C>, B: Surface> Field<C> for SmoothSubtract<A, B> {
+    /// What it cuts is what it is: its channels are its first operand's.
+    fn uniform(self, over: Box3) -> bool {
+        self.a.uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.a.channels(p)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.a.channels_filtered(p, width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (da, ca) = self.a.distance_and_channels(p)
+        (smax(da, -self.b.distance(p), self.k), ca)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        let f = self.a.field_facts()
+        FieldFacts::asserted(
+            max(f.lip, self.b.lipschitz(1.0e6)),
+            f.may_transmit,
+            f.may_emit,
+            f.may_coat,
+            f.may_subsurface,
+            f.may_micro,
+            f.channels_proven,
+            f.may_bump,
+            may_metal: f.may_metal,
+            may_ior_vary: f.may_ior_vary,
+        )
+    }
+}
+
+/// The operands' channels blended as the smooth maximum weighs them.
+impl<C: Blend, A: Field<C>, B: Field<C>> Field<C> for SmoothIntersect<A, B> {
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        let da = self.a.distance(p)
+        let db = self.b.distance(p)
+        let w = smin_weight(-da, -db, self.k)
+        if w <= 1.0e-4 {
+            self.a.channels_filtered(p, width)
+        } else if w >= 1.0 - 1.0e-4 {
+            self.b.channels_filtered(p, width)
+        } else {
+            self.a.channels_filtered(p, width).blend(self.b.channels_filtered(p, width), w)
+        }
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (da, ca) = self.a.distance_and_channels(p)
+        let (db, cb) = self.b.distance_and_channels(p)
+        (smax(da, db, self.k), ca.blend(cb, smin_weight(-da, -db, self.k)))
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.a.field_facts().join(self.b.field_facts())
+    }
+}
+
+impl<C, S: Field<C>> Field<C> for Mirror<S> {
+
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(mirrored(p))
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(mirrored(p), width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(mirrored(p))
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+}
+
+impl<C, S: Field<C>> Field<C> for Named<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(p)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+}
+
+/// A surface with its bound worked out once where it was made (on the CPU, `held`), kept beside
+/// it: what `distance_within` reads to skip it whole with one test, where working out a deep
+/// tree's bound at each point asked would cost more than the test saves. A thing of the world
+/// is one (`engine::matter::world`): so the world's field is a tree of unions, each thing with
+/// its bound. Everything else is its surface's.
+pub struct Held<S>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub held: Bound,
+    pub inv_steep: f32,
+}
+
+/// `inner`, its bound and near-surface steepness worked out now and kept (`Held`).
+pub fn held<S: Surface>(inner: S) -> Held<S> {
+    let l = inner.lipschitz(1.0)
+    let inv = if l < 1.0e30 { 1.0 / max(l, 1.0) } else { 0.0 }
+    Held { inner, held: inner.bound(), inv_steep: inv }
+}
+
+impl<S: Surface> Surface for Held<S> {
+    /// Its surface's, its kept bound placed back with it.
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> Held<S> {
+        held(self.inner.unplaced())
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
+
+
+    /// Past `most` by its kept bound, that bound; else its surface's, within `most`.
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most {
+            return below
+        }
+        self.inner.distance_within(p, most)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, _inv_steep: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.safe_distance(p, most, self.inv_steep), below)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, _inv_steep: f32, _scope: f32, voxel_floor: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.safe_masked_at(p, live, first, most, self.inv_steep, 1.0, voxel_floor), below)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.ray_step(p, d, most, self.inv_steep, over), below)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        max(self.inner.ray_step_live(p, d, most, self.inv_steep, over, live, first), below)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        if !self.held.cone_overlaps(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps) {
+            return live.without(first, self.inner.parts())
+        }
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.held
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, stretch: f32, live: Live, first: u32) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(self, over: Box3, at: F, to: MapBox, live: Live, first: u32) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
+    fn is_convex(self) -> bool {
+        self.inner.is_convex()
+    }
+}
+
+impl<C, S: Field<C>> Field<C> for Held<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(p)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        if !live.any(first, self.parts()) || self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+
+}
+
+/// A fixed array of surfaces joined (`UnionAll`), with the whole array's bound and near-surface
+/// steepness kept beside its parts so a far ray skips every part in one test without extracting
+/// the whole array out of its uniform block.
+pub struct HeldAll<S, const N: u32>: Copy + GpuData + Eq + StateHash {
+    pub parts: [S; N],
+    pub held: Bound,
+    pub inv_steep: f32,
+}
+
+/// `parts` joined, with their union's bound and near-surface steepness worked out now and kept
+/// (`HeldAll`).
+pub fn held_all<S: Surface, const N: u32>(parts: [S; N]) -> HeldAll<S, N> {
+    var b = UNBOUNDED
+    var l = 0.0
+    if N > 0 {
+        b = parts[0].bound()
+        l = parts[0].lipschitz(1.0)
+        for i in 1..N {
+            b = b.and(parts[i].bound())
+            l = max(l, parts[i].lipschitz(1.0))
+        }
+    }
+    let inv = if l < 1.0e30 { 1.0 / max(l, 1.0) } else { 0.0 }
+    HeldAll { parts, held: b, inv_steep: inv }
+}
+
+impl<S: Surface, const N: u32> Surface for HeldAll<S, N> {
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        array_slope(self.parts, over, at, to, live, first, 0.0)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        var first: u32 = 0
+        for j in 0..N {
+            let n = self.parts[j].parts()
+            if i < first + n {
+                return self.parts[j].part_bound(i - first)
+            }
+            first += n
+        }
+        self.held
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        var best = 1.0e30
+        var idx: u32 = 0
+        for j in 0..N {
+            let d = self.parts[j].distance_within(p, best)
+            if d < best {
+                best = d
+                idx = j
+            }
+        }
+        self.parts[idx].shade_normal(p, geom_n, fp)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        let x = self.interval(b)
+        var v = Interval { lo: EMPTY, hi: EMPTY }
+        for i in 0..N {
+            v = smin_range(v, self.parts[i].interval_near(b), 0.0)
+        }
+        both(own_near(self, b, x), v)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        if N == 0 {
+            return EMPTY
+        }
+        var d = self.parts[0].distance(p)
+        for i in 1..N {
+            d = min(d, self.parts[i].distance(p))
+        }
+        d
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most {
+            return below
+        }
+        var d = EMPTY
+        for i in 0..N {
+            d = min(d, self.parts[i].distance_within(p, min(most, d)))
+        }
+        d
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, _inv_steep: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        for i in 0..N {
+            best = min(best, self.parts[i].safe_distance(p, min(most, best), self.inv_steep))
+        }
+        max(best, below)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, _inv_steep: f32, _scope: f32, voxel_floor: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(live, first, N)
+            for _ in 0..N {
+                if bits == 0 {
+                    break
+                }
+                let i = bits.trailing_zeros()
+                best = min(best, self.parts[i].safe_masked_at(p, live, first + i, min(most, best), self.inv_steep, 1.0, voxel_floor))
+                bits = bits & (bits - 1)
+            }
+            return max(best, below)
+        }
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                best = min(best, self.parts[i].safe_masked_at(p, live, f, min(most, best), self.inv_steep, 1.0, voxel_floor))
+            }
+            f += n
+        }
+        max(best, below)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        for i in 0..N {
+            best = min(best, self.parts[i].ray_step(p, d, min(most, best), self.inv_steep, over))
+        }
+        max(best, below)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, _inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        let below = self.held.below(p)
+        if below >= most || below >= 1.0 {
+            return below
+        }
+        var best = EMPTY
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(live, first, N)
+            for _ in 0..N {
+                if bits == 0 {
+                    break
+                }
+                let i = bits.trailing_zeros()
+                best = min(best, self.parts[i].ray_step_live(p, d, min(most, best), self.inv_steep, over, live, first + i))
+                bits = bits & (bits - 1)
+            }
+            return max(best, below)
+        }
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                best = min(best, self.parts[i].ray_step_live(p, d, min(most, best), self.inv_steep, over, live, f))
+            }
+            f += n
+        }
+        max(best, below)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        if !self.held.cone_overlaps(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps) {
+            return live.without(first, self.parts())
+        }
+        var out = live
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            out = self.parts[i].cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, out, f)
+            f += n
+        }
+        out
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        array_masked(self.parts, p, live, first, |x: f32, y: f32| min(x, y))
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        array_masked_at(self.parts, p, live, first, voxel_floor, |x: f32, y: f32| min(x, y))
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        var out = live
+        var ranges = [Interval { lo: EMPTY, hi: EMPTY }; N]
+        var firsts = [first; N]
+        var f = first
+        var best: u32 = 0
+        for i in 0..N {
+            let r = self.parts[i].pruned(over, at, stretch, out, f)
+            out = r.live
+            ranges[i] = r.range
+            firsts[i] = f
+            f += self.parts[i].parts()
+            if ranges[i].hi < ranges[best].hi {
+                best = i
+            }
+        }
+        var range = Interval { lo: EMPTY, hi: EMPTY }
+        if leaves_in_a_word(self.parts, first) {
+            var bits = leaf_bits(out, first, N)
+            for i in 0..N {
+                if i != best && apart(ranges[i].lo, ranges[best].hi, 0.0) {
+                    bits = bits & (4294967295 ^ (u32(1) << i))
+                } else {
+                    range = Interval {
+                        lo: min(range.lo, ranges[i].lo),
+                        hi: min(range.hi, ranges[i].hi),
+                    }
+                }
+            }
+            return Pruned { live: out.with_leaf_bits(first, N, bits), range }
+        }
+        for i in 0..N {
+            if i != best && apart(ranges[i].lo, ranges[best].hi, 0.0) {
+                out = out.without(firsts[i], self.parts[i].parts())
+            } else {
+                range = Interval {
+                    lo: min(range.lo, ranges[i].lo),
+                    hi: min(range.hi, ranges[i].hi),
+                }
+            }
+        }
+        Pruned { live: out, range }
+    }
+
+    fn bound(self) -> Bound {
+        self.held
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        array_analytic(self.parts, over, tol)
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        if N == 0 {
+            return EMPTY
+        }
+        var d = self.parts[0].filtered(p, footprint)
+        for i in 1..N {
+            d = min(d, self.parts[i].filtered(p, footprint))
+        }
+        d
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        let (m, j) = locate(self.parts, i)
+        var d = EMPTY
+        for k in 0..N {
+            let dk = if k == m { self.parts[k].part_offset(p, j, by) } else {
+                self.parts[k].distance(p)
+            }
+            d = min(d, dk)
+        }
+        d
+    }
+
+    fn parts(self) -> u32 {
+        array_parts(self.parts)
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        var d = EMPTY
+        var part = 0
+        var first = 0
+        for i in 0..N {
+            let (di, pi) = self.parts[i].part_at(p)
+            if di < d {
+                part = first + pi
+            }
+            d = min(d, di)
+            first += self.parts[i].parts()
+        }
+        (d, part)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        array_part_distance(self.parts, p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        array_part_name(self.parts, i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        var l = 0.0
+        for i in 0..N {
+            l = max(l, self.parts[i].lipschitz(near))
+        }
+        l
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        var min_hi = EMPTY
+        var ranges = [Interval { lo: EMPTY, hi: EMPTY }; N]
+        for i in 0..N {
+            ranges[i] = self.parts[i].interval_near(over)
+            min_hi = min(min_hi, ranges[i].hi)
+        }
+        var l = 1.0
+        for i in 0..N {
+            if ranges[i].lo <= min_hi {
+                l = max(l, self.parts[i].local_lipschitz(over, near))
+            }
+        }
+        l
+    }
+}
+
+impl<C: Blend, S: Field<C>, const N: u32> Field<C> for HeldAll<S, N> {
+    fn uniform(self, over: Box3) -> bool {
+        var meets: u32 = 0
+        var at: u32 = 0
+        for i in 0..N {
+            if bound_meets(self.parts[i].bound(), 0.0, over) {
+                meets += 1
+                at = i
+            }
+        }
+        if meets == 0 {
+            return true
+        }
+        meets == 1 && self.parts[at].uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.distance_and_channels(p).1
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        var best: u32 = 0
+        var d = self.parts[0].distance(p)
+        for i in 1..N {
+            let di = self.parts[i].distance(p)
+            if di < d {
+                d = di
+                best = i
+            }
+        }
+        self.parts[best].channels_filtered(p, width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        let (d0, c0) = self.parts[0].distance_and_channels(p)
+        var d = d0
+        var c = take c0
+        for i in 1..N {
+            let (di, ci) = self.parts[i].distance_and_channels(p)
+            if di < d {
+                c = take ci
+            }
+            d = min(d, di)
+        }
+        (d, c)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels(p, d, take c)
+            d = di
+            c = take ci
+        }
+        (d, c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        if self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        var d = best_d
+        var c = take best_c
+        for i in 0..N {
+            let (di, ci) = self.parts[i].nearer_channels_filtered(p, width, d, take c)
+            d = di
+            c = take ci
+        }
+        (d, c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        if !live.any(first, self.parts()) || self.held.below(p) >= best_d {
+            return (best_d, best_c)
+        }
+        var d = best_d
+        var c = take best_c
+        var f = first
+        for i in 0..N {
+            let n = self.parts[i].parts()
+            if live.any(f, n) {
+                let (di, ci) = self.parts[i].nearer_channels_filtered_live(p, width, d, take c, live, f)
+                d = di
+                c = take ci
+            }
+            f += n
+        }
+        (d, c)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        if N == 0 {
+            return FieldFacts::unknown()
+        }
+        var f = self.parts[0].field_facts()
+        for i in 1..N {
+            f = f.join(self.parts[i].field_facts())
+        }
+        f
+    }
+}
+
+// ---- matter: what each part of a field physically is ----------------------------------------
+//
+// A field says what each of its parts is (docs/plans/samples-engine.md, the contract of a field):
+// a material (`.of`), or that it is not matter (`.not_matter`). A material is constants with
+// units, the same at every point of its part (a thing of two materials is two parts); how the
+// surface looks is its channels, which may change from point to point. An attribute is in a
+// material only where something reads it, and every attribute must be given: a material that
+// leaves one out does not compile. A kit gives materials with their values and their sources
+// (docs/citations.md), so an author writes no physical number.
+
+/// What a part of a field physically is: constants with units.
+pub struct Material: Copy + GpuData + Eq + StateHash {
+    /// What it is called (for a report).
+    pub name: Text,
+    /// Its mass in a cubic metre (kg/m³): what a thing's mass, centre and inertia are worked out
+    /// from (`engine::matter::mass`).
+    pub density: f32,
+    /// How it breaks (`Fracture`): what its pieces are cut by (`engine::matter::fragments`).
+    pub fracture: Fracture,
+    /// How it takes heat (`Heat`): how a hot thing of it cools (`engine::matter::thermal::
+    /// cooled`), and whether a source of heat can change it (`engine::matter::thermal::
+    /// changed_depth`).
+    pub heat: Heat,
+}
+
+/// How a material takes heat: the temperature it stops being the matter it is at one atmosphere
+/// (K: a solid's melting point, a glass's softening point, a liquid's boiling point; or, where it
+/// burns, chars or breaks down first, as wood, leather, flesh and a carbonate's stone do, that
+/// temperature), its specific heat capacity (J/(kg·K)) and its thermal conductivity (W/(m·K)),
+/// each at about 20 °C.
+pub struct Heat: Copy + GpuData + Eq + StateHash {
+    pub changes: f32,
+    pub capacity: f32,
+    pub conductivity: f32,
+}
+
+/// How a material breaks: whether it is brittle (it breaks into pieces; one that is not bends,
+/// or nothing in the game breaks it), its fracture toughness (mode I, Pa·m^0.5) and its Young's
+/// modulus (Pa): what the size of its pieces is worked out from (`engine::matter::fragments::
+/// fragment_size`, Grady's).
+pub struct Fracture: Copy + GpuData + Eq + StateHash {
+    pub brittle: bool,
+    pub toughness: f32,
+    pub stiffness: f32,
+}
+
+/// A material nothing in the game breaks into pieces (its fracture's numbers not given).
+pub const NO_FRACTURE: Fracture = Fracture { brittle: false, toughness: 0.0, stiffness: 0.0 }
+
+/// A field each of whose parts says what it physically is: a material (`Surface::of`), or not
+/// matter (`Surface::not_matter`). Every combinator passes it on: a join's parts are each
+/// what they are, a cut is what it cuts, a move or a turn what it moves.
+pub trait Physical: Surface {
+    /// The materials of its parts into `out`, each once, in the order its parts are written.
+    fn materials(self, out: mut Vec<Material>)
+
+    /// The density (kg/m³) of the part that decides its distance at `p` (the nearest of a join,
+    /// what a cut cuts): 0 where that part is not matter.
+    fn density_near(self, p: vec3) -> f32
+}
+
+/// `m` into `out` where it is not there yet.
+pub fn material_into(out: mut Vec<Material>, m: Material) {
+    var i: u32 = 0
+    while i < u32(out.len()) {
+        if out[i] == m {
+            return
+        }
+        i += 1
+    }
+    out.push(m)
+}
+
+/// The density of `field`'s matter at `p` (kg/m³): its part's material's inside it, 0 outside.
+pub fn density_at<S: Physical>(field: S, p: vec3) -> f32 {
+    if field.distance(p) <= 0.0 { field.density_near(p) } else { 0.0 }
+}
+
+/// A surface made of a material: `s.of(material)`. Its surface and its channels are its inner
+/// surface's.
+pub struct Of<S>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+    pub material: Material,
+}
+
+/// A surface that is not matter: `s.not_matter()`. Its surface and its channels are its inner
+/// surface's.
+pub struct NotMatter<S>: Copy + GpuData + Eq + StateHash {
+    pub inner: S,
+}
+
+impl<S: Surface> Surface for Of<S> {
+    /// Its surface's: its material is the same at every point, so it goes with it.
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> Of<S> {
+        Of { inner: self.inner.unplaced(), material: self.material }
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
+    fn is_convex(self) -> bool {
+        self.inner.is_convex()
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound()
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+
+}
+
+impl<S: Surface> Surface for NotMatter<S> {
+    /// Its surface's.
+    fn placement(self) -> Placement {
+        self.inner.placement()
+    }
+
+    fn unplaced(self) -> NotMatter<S> {
+        NotMatter { inner: self.inner.unplaced() }
+    }
+
+    fn analytic_in(self, over: Box3, tol: f32) -> AnalyticHint {
+        self.inner.analytic_in(over, tol)
+    }
+
+    fn is_convex(self) -> bool {
+        self.inner.is_convex()
+    }
+
+    fn shade_normal(self, p: vec3, geom_n: vec3, fp: f32) -> vec3 {
+        self.inner.shade_normal(p, geom_n, fp)
+    }
+
+    fn slope_box<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        to: MapBox,
+        live: Live,
+        first: u32,
+    ) -> SlopeBox {
+        self.inner.slope_box(over, at, to, live, first)
+    }
+
+    fn part_bound(self, i: u32) -> Bound {
+        self.inner.part_bound(i)
+    }
+
+    fn distance(self, p: vec3) -> f32 {
+        self.inner.distance(p)
+    }
+
+    fn distance_within(self, p: vec3, most: f32) -> f32 {
+        self.inner.distance_within(p, most)
+    }
+
+    fn masked(self, p: vec3, live: Live, first: u32) -> f32 {
+        self.inner.masked(p, live, first)
+    }
+
+    fn masked_at(self, p: vec3, live: Live, first: u32, voxel_floor: f32) -> f32 {
+        self.inner.masked_at(p, live, first, voxel_floor)
+    }
+
+    fn pruned<F: Copy + fn(vec3) -> vec3>(
+        self,
+        over: Box3,
+        at: F,
+        stretch: f32,
+        live: Live,
+        first: u32,
+    ) -> Pruned {
+        self.inner.pruned(over, at, stretch, live, first)
+    }
+
+    fn bound(self) -> Bound {
+        self.inner.bound()
+    }
+
+    fn filtered(self, p: vec3, footprint: f32) -> f32 {
+        self.inner.filtered(p, footprint)
+    }
+
+    fn part_offset(self, p: vec3, i: u32, by: f32) -> f32 {
+        self.inner.part_offset(p, i, by)
+    }
+
+    fn parts(self) -> u32 {
+        self.inner.parts()
+    }
+
+    fn part_at(self, p: vec3) -> (f32, u32) {
+        self.inner.part_at(p)
+    }
+
+    fn part_distance(self, p: vec3, i: u32) -> f32 {
+        self.inner.part_distance(p, i)
+    }
+
+    fn part_name(self, i: u32) -> PartName {
+        self.inner.part_name(i)
+    }
+
+    fn lipschitz(self, near: f32) -> f32 {
+        self.inner.lipschitz(near)
+    }
+
+    fn local_lipschitz(self, over: Box3, near: f32) -> f32 {
+        self.inner.local_lipschitz(over, near)
+    }
+
+    fn interval_near(self, b: Box3) -> Interval {
+        self.inner.interval_near(b)
+    }
+
+    fn safe_distance(self, p: vec3, most: f32, inv_steep: f32) -> f32 {
+        self.inner.safe_distance(p, most, inv_steep)
+    }
+
+    fn safe_masked_at(self, p: vec3, live: Live, first: u32, most: f32, inv_steep: f32, scope: f32, voxel_floor: f32) -> f32 {
+        self.inner.safe_masked_at(p, live, first, most, inv_steep, scope, voxel_floor)
+    }
+
+    fn ray_step(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32) -> f32 {
+        self.inner.ray_step(p, d, most, inv_steep, over)
+    }
+
+    fn ray_step_live(self, p: vec3, d: vec3, most: f32, inv_steep: f32, over: f32, live: Live, first: u32) -> f32 {
+        self.inner.ray_step_live(p, d, most, inv_steep, over, live, first)
+    }
+
+    fn cone_pruned(
+        self,
+        o: vec3,
+        d: vec3,
+        r0: vec3,
+        geom_tan: f32,
+        pen_tan: f32,
+        t_min: f32,
+        t_max: f32,
+        eps: f32,
+        live: Live,
+        first: u32,
+    ) -> Live {
+        self.inner.cone_pruned(o, d, r0, geom_tan, pen_tan, t_min, t_max, eps, live, first)
+    }
+
+    fn dirty_region(self) -> Option<Box3> {
+        self.inner.dirty_region()
+    }
+
+    fn edit_base_hash(self) -> Option<u64> {
+        self.inner.edit_base_hash()
+    }
+
+}
+
+impl<C, S: Field<C>> Field<C> for Of<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(p)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+}
+
+impl<C, S: Field<C>> Field<C> for NotMatter<S> {
+    fn uniform(self, over: Box3) -> bool {
+        self.inner.uniform(over)
+    }
+
+    fn channels(self, p: vec3) -> C {
+        self.inner.channels(p)
+    }
+
+    fn channels_filtered(self, p: vec3, width: vec3) -> C {
+        self.inner.channels_filtered(p, width)
+    }
+
+    fn distance_and_channels(self, p: vec3) -> (f32, C) {
+        self.inner.distance_and_channels(p)
+    }
+
+    fn nearer_channels(self, p: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels(p, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered(self, p: vec3, width: vec3, best_d: f32, best_c: take C) -> (f32, C) {
+        self.inner.nearer_channels_filtered(p, width, best_d, take best_c)
+    }
+
+    fn nearer_channels_filtered_live(
+        self,
+        p: vec3,
+        width: vec3,
+        best_d: f32,
+        best_c: take C,
+        live: Live,
+        first: u32,
+    ) -> (f32, C) {
+        self.inner.nearer_channels_filtered_live(p, width, best_d, take best_c, live, first)
+    }
+
+    fn field_facts(self) -> FieldFacts {
+        self.inner.field_facts()
+    }
+}
+
+impl<S: Surface> Physical for Of<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        material_into(mut out, self.material)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.material.density
+    }
+}
+
+impl<S: Surface> Physical for NotMatter<S> {
+    fn materials(self, out: mut Vec<Material>) {}
+
+    fn density_near(self, p: vec3) -> f32 {
+        0.0
+    }
+}
+
+impl<A: Physical, B: Physical> Physical for Union<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+        self.b.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        if self.a.distance(p) <= self.b.distance(p) { self.a.density_near(p) } else { self.b.density_near(p) }
+    }
+}
+
+impl<A: Physical, B: Physical> Physical for SmoothUnion<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+        self.b.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        if self.a.distance(p) <= self.b.distance(p) { self.a.density_near(p) } else { self.b.density_near(p) }
+    }
+}
+
+impl<S: Physical, const N: u32> Physical for UnionAll<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        for i in 0..N {
+            self.parts[i].materials(mut out)
+        }
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        var best = 1.0e30
+        var rho = 0.0
+        for i in 0..N {
+            if self.parts[i].bound().below(p) < best {
+                let d = self.parts[i].distance(p)
+                if d < best {
+                    best = d
+                    rho = self.parts[i].density_near(p)
+                }
+            }
+        }
+        rho
+    }
+}
+
+impl<S: Physical, const N: u32> Physical for SmoothUnionAll<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        for i in 0..N {
+            self.parts[i].materials(mut out)
+        }
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        var best = 1.0e30
+        var rho = 0.0
+        for i in 0..N {
+            if self.parts[i].bound().below(p) < best {
+                let d = self.parts[i].distance(p)
+                if d < best {
+                    best = d
+                    rho = self.parts[i].density_near(p)
+                }
+            }
+        }
+        rho
+    }
+}
+
+impl<A: Physical, B: Surface> Physical for Intersect<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.a.density_near(p)
+    }
+}
+
+impl<A: Physical, B: Surface> Physical for SmoothIntersect<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.a.density_near(p)
+    }
+}
+
+impl<A: Physical, B: Surface> Physical for SmoothSubtract<A, B> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.a.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.a.density_near(p)
+    }
+}
+
+impl<S: Physical, M: PointMap> Physical for Warp<S, M> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(self.map.local(p))
+    }
+}
+
+impl<S: Physical, N: Noise> Physical for Displace<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical> Physical for Mirror<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(mirrored(p))
+    }
+}
+
+impl<S: Physical> Physical for Named<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical> Physical for Held<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical, const N: u32> Physical for HeldAll<S, N> {
+    fn materials(self, out: mut Vec<Material>) {
+        for i in 0..N {
+            self.parts[i].materials(mut out)
+        }
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        var best = 1.0e30
+        var rho = 0.0
+        for i in 0..N {
+            if self.parts[i].bound().below(p) < best {
+                let d = self.parts[i].distance(p)
+                if d < best {
+                    best = d
+                    rho = self.parts[i].density_near(p)
+                }
+            }
+        }
+        rho
+    }
+}
+
+impl<S: Physical, C: Copy + GpuData> Physical for With<S, C> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical, F: Copy + GpuData> Physical for WithAt<S, F> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
+impl<S: Physical + StateHash, D: Deform> Physical for Deformed<S, D> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(self.by.inverse(p))
+    }
+}
+
+impl<S: Physical> Physical for ToBound<S> {
+    fn materials(self, out: mut Vec<Material>) {
+        self.inner.materials(mut out)
+    }
+
+    fn density_near(self, p: vec3) -> f32 {
+        self.inner.density_near(p)
+    }
+}
+
