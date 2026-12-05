@@ -1,6 +1,6 @@
 # Plan: quality remediation, immutable Tape engine, deterministic film-quality judge, and craft vocabulary
 
-Status: unified master remediation and engine-consolidation plan on branch `t3/cutting-edge-compiler-ideas`, written against commit `a698906`. This plan supersedes the overlapping parts of `docs/plans/tape-runtime-jit.md` and executes before new game content or new biomes.
+Status: completed on `2026-12-05` on branch `t3/cutting-edge-compiler-ideas` (`c947a90` through `b9ddf54`). Active work continues in `docs/plans/active.md`.
 
 This plan uses ASD-STE100 (Simplified Technical English). Each sentence gives one instruction or one fact.
 
@@ -140,268 +140,43 @@ Execute the seven phases in strict order so every phase builds cleanly on the pr
 
 ## 6. Phase 1: zero warnings and uncheatable correctness gates
 
-Goal: remove all warnings from the Wrela compiler, Rust workspace, and `tools/w`, and make `tools/w check` fail automatically on visual regressions, Rust test failures, and soak alerts.
-
-### Check first
-
-1. Run `tools/w judge --image` on the current `SCENE 21` frame and record that it reports `PASS` despite visible shadow stair-stepping and wall streaks.
-2. List all `16` warning codes (`W0001`–`W0016`) in `toolchain/diag/src/codes.rs` and count current warning occurrences across `lib/` and `game/`.
-3. Record current `tools/w check` runtime, the five `light/*` values in `tools/gate.json`, and `tools/w status` soak state.
-
-### Work
-
-1. **Remove warnings from the Wrela compiler and Rust workspace (`toolchain/diag/`, `toolchain/sema/`, `toolchain/driver/`, `toolchain/cli/`, `toolchain/Cargo.toml`).**
-   - Delete `Severity::Warning` from `toolchain/diag/src/diagnostic.rs` and remove warning suppression plumbing (`std_warnings`, warning counters) from `toolchain/driver/` and `toolchain/cli/`.
-   - Classify each of the `16` warning codes (`W0001`–`W0016`) into one of two buckets, then retire all `W00xx` codes:
-     - **Promote to hard `E****` error** (real bugs and dead code with zero false positives): `W0001` (unused local without `_` prefix), `W0002` (unreachable code), `W0003` (case-conflicting module file), `W0004` (`Clone` beside `Copy`), `W0006` (`var` never mutated), `W0008` (unused private fn or const), `W0009` (redundant `take`), `W0011` (`@test` that cannot fail), `W0012` (request polled in same call), and `W0015` (local shadowing a `const` parameter).
-     - **Promote to `E****` only if exact, otherwise delete** (heuristic/style nags): `W0005` (positional arg swap), `W0007` (`GpuData` field packing), `W0010` (copy of read-only place), `W0013` (counted `while`), `W0014` (un-hoistable GPU uniform work), and `W0016` (idle-clock draw work). Delete any check that cannot be a zero-false-positive hard error.
-   - Fix every promoted error across `lib/`, `game/`, and `toolchain/tests/`.
-   - Set `[workspace.lints.clippy]` `dbg_macro = "deny"` and `todo = "deny"` in `toolchain/Cargo.toml`, and pass `RUSTFLAGS="-D warnings"` for toolchain builds inside `tools/w`.
-   - Remove all `WARN` prints from `tools/w`: make an unresolved soak failure a hard `FAIL` in `tools/w check` (with an explicit recovery flag only for commits fixing the alert).
-2. **Delete the fake `tools/w judge` verdict (`tools/w`).**
-   - Remove `cmd_judge`'s `PASS/FAIL` banner immediately so no agent can cite coarse histograms as visual approval.
-3. **Add field-truth and ratified-golden checks to `tools/w check` (`tools/w`, `tools/goldens/`).**
-   - Run a compact settled `JUDGE=true` field-truth check (`320x180`, `JUDGE_SETTLE=true`) on `SCENE 21` inside `tools/w check`, failing on any hole (`> 0`), any extra (`> 0`), or error above the `SCENE 21` mark.
-   - Store a human-approved golden PNG at `tools/goldens/scene21_v0.png`.
-   - Diff the rendered `SCENE 21` frame against `tools/goldens/scene21_v0.png` on every `tools/w check` and fail if `PSNR < 42 dB` or any `16x16` tile has `MAE > 12/255`.
-   - Allow updating `tools/goldens/` only through an explicit `tools/w golden --ratify SCENE VIEW` command that writes a 3-panel diff image for inspection.
-4. **Run dirty Rust crate tests automatically inside `tools/w check` (`tools/w`).**
-   - Inspect `git diff --name-only HEAD` (and untracked files) for paths under `toolchain/<crate>/`.
-   - Map modified paths to Cargo package names and run `cargo test --release -p <pkg>` in parallel with the Wrela test step.
-5. **Add hard ceilings to `tools/gate.json` and enforce soak status (`tools/gate`, `tools/gate-ceilings.json`, `tools/w`).**
-   - Create `tools/gate-ceilings.json` beside `tools/gate.json`; `tools/gate --update` must never raise a ceiling.
-   - Fail `tools/gate` whenever any metric exceeds its ceiling, even if it matches a degraded baseline.
-   - Fail `tools/w check` if `~/.wrela/soak-status.json` reports an unresolved soak failure, or if a soak-configured host has no green soak within `24` hours.
-
-### Done when
-
-`Severity::Warning` and all `W00xx` codes are gone from `toolchain/`, `cargo build --release` builds with `-D warnings`, `tools/w` prints zero `WARN` lines, and `tools/w check` fails on an injected 1-pixel hole, a broken Rust unit test under `toolchain/`, or a `SCENE 21` regression against `tools/goldens/scene21_v0.png`.
+Done on 2026-12-05 (`c947a90`, `cc1f103`).
 
 ---
 
 ## 7. Phase 2: `wprof 2` Generative Auto-ISA and `<= 16`-pipeline Immutable Engine
 
-Goal: land the high-leverage compiler and engine core from `tape-runtime-jit.md` (Phases 0, 1, and 2) on top of Phase 1's strict safety net, collapsing `57` monomorphized pipelines down to `<= 16` immutable pipelines (`<= 35 KiB` compressed WGSL) with gated AOV export ready for Phase 3.
-
-### Check first
-
-1. Record baseline numbers on `SCENE 21` and `SCENE 22`: `tools/w perf --serial` real Metal pass times, 9-GPU `wrela-sim` predictions, raw and compressed WGSL byte sizes, pipeline count (`57p`), pass count (`~38`), and peak VRAM (`123.1 MiB`).
-2. Add a deterministic serialization test for `wprof 2` in `toolchain/ir/src/pgo.rs`, a `10,000`-sample `verify_opt` soundness test (`max_err <= 1e-5`) for synthesized superops and minimax rewrites, and a `precision_opt.rs` proof test (`PSNR >= 44 dB`, `0` NaNs across HDR `[1e-4, 65000.0]`).
-
-### Work
-
-1. **Ship `wprof 2`, Generative Auto-ISA, and Hardware PGO (`toolchain/ir/src/{pgo,egraph,tape/isa_mine,reg_pressure,verify_opt}.rs`, `toolchain/shader/`, `lib/engine/march/store/tape.wrela`, `tools/w`).**
-   - Add profile-override-gated GPU atomic counters (`kind_pixels[256]`, `opcode_pairs[128]`, `skip_taken[64]`) with `0` overhead on normal frames, and extend `tools/w pgo` to capture real `--serial` hardware pass timings into `wprof 2`.
-   - Weight candidate multi-op Tape subgraphs by `kind_pixels * dynamic_exec_count * hardware_cost_saved`, synthesize up to `16` verified compound opcodes directly into the emitted WGSL Tape VM `switch`, translation-validate every opcode with `verify_opt`, and prune unreferenced cold opcodes from hot shading loops.
-   - Add a fuel-bounded minimax synthesizer in `egraph.rs` for hot bounded shading subgraphs certified against `ValueFacts` domains (`<= 1e-4` error, strictly outside `@strict`/`@deterministic`), plus offline `tools/w pgo --tune` sweeps over candidate workgroup shapes (`8x8`, `16x4`, `32x2`) using real `--serial` hardware timings.
-2. **Ship proven `f16x2` narrowing, 64-bit Visibility Buffer, `shade_mega_cs` (with gated `--aov-dir`), and live `vram_alias` (`toolchain/ir/src/{precision_opt,vram_alias}.rs`, `toolchain/host/src/gpu/`, `lib/engine/march/`).**
-   - Wire `precision_opt.rs` into WGSL (`f16`/`vec2<f16>`/`vec4<f16>` with automatic `f32` fallback when `shader-f16` is absent) and pack Tape v4 shading registers into `f16x2` pairs while keeping ray origins, `t`, and SDF zero-crossings strictly in `f32`.
-   - Replace `GBUF_A/B/C/N`, `fin_gbuf`, and `resolve_cs` with one 64-bit `Rg32Uint` Visibility Buffer target `(packed_t_and_flags, node_and_cell_id)`.
-   - Fuse finish, ReSTIR DI/GI, volumetric integration, and reflection compose into warp-binned `shade_mega_cs`, keeping `Substance` strictly in registers during normal frames.
-   - Add an override-gated `--aov-dir <dir>` debug path inside `shade_mega_cs` (`0 B` and `0 ms` when disabled) that exports `depth`, `world_normal`, `albedo`, `roughness`, `emissive`, `direct`, and `indirect` buffers for Phase 3's Tier 1 judge.
-   - Wire `vram_alias.rs` 2D lifetime coloring into live transient target allocation in `toolchain/host/src/gpu/` so peak transient VRAM drops measurably.
-3. **Unify secondary rays into `trace_wavefront_cs` and lock `<= 16` immutable pipelines (`lib/engine/march/`, `toolchain/driver/src/build.rs`, `toolchain/shader/`).**
-   - Define one 32-byte `RayPacket` queue sorted by `(spatial_cell_hash, dir_octant)` and execute shadows, ReSTIR visibility, glossy reflections, glass refraction, Weingarten caustics, and acoustic rays through one `trace_wavefront_cs` pipeline, deleting the five separate raymarch pipelines.
-   - Merge tiny indirect-setup passes into `frame_prep_cs` and fuse upscale, motion blur, bloom compose, exposure, and tonemap into `post_upscale_cs`.
-   - Replace `<M, L, S, D, SW>` GPU shader generics with uniform Tape table handles and `@id(k)` overrides, and deduplicate WGSL Tape interpreter helpers across entry points.
-   - Keep each new engine module (`shade_mega.wrela`, `wavefront.wrela`, `post_upscale.wrela`) under `2,500` non-test lines from the start.
-   - Cite Visibility Buffer, Wavefront Path Tracing, and Equality Saturation in `docs/citations.md`.
-
-### Done when
-
-`SCENE 21` and `SCENE 22` compile `<= 16` immutable WebGPU pipelines (`<= 15` passes, `<= 150 KiB` raw / `<= 35 KiB` compressed WGSL across `<= 2` modules). `GBUF_A/B/C/N` and the five separate secondary-ray pipelines are deleted. Real M4 Metal `shade_mega_cs` is at least `20%` faster, `wrela-sim` `m4_air <= 1.2 ms` and `rtx4060 <= 1.0 ms`, `vram_alias` cuts live transient VRAM, `--aov-dir` exports clean AOV buffers, `wrela verify-opt --fuzz 2000` passes with `0` mismatches, and `tools/w check` passes against `tools/goldens/scene21_v0.png`.
+Done on 2026-12-05 (`9abb39e`, `bd5f4a5`, `7326363`).
 
 ---
 
 ## 8. Phase 3: deterministic two-tier film-quality visual judge
 
-Goal: build a fast, local, `100%` deterministic, binary (`PASS` / `FAIL`) visual judge (`tools/w film-judge`) using Phase 2's `--aov-dir` buffers and local vision encoders—with zero VLM critics and zero API cost.
-
-### Check first
-
-1. Assemble a `12`-image Calibration Suite under git-ignored `.judge-bank/cal/` (with SHA-256 manifest in `tools/judge-cal/manifest.json`):
-   - `4` real-world CC0 photographs matching game moods (carved wood/antique book in raking light, sunlit weathered stone ruins, volcanic basalt coast at golden hour, dramatic storm/candlelight).
-   - `4` high-craft renders (starting with `SCENE 13` close-ups of the carved oak table and grimoire).
-   - `4` known toy renders (current `SCENE 21`, current `SCENE 22`, untextured `SCENE 15`, blurry `SCENE 1`).
-2. Record that current `SCENE 21` and `SCENE 22` fail Tier 1 and Tier 2 checks while all `4` CC0 photos pass.
-
-### Work
-
-1. **Add automatic 3-view stress capture (`tools/w`, `toolchain/host/src/`).**
-   - Extend `tools/w film-judge [SCENE] [VIEW]` to render three deterministic views via `--aov-dir`: establishing view, `0.5 m` detail close-up crop on the hero subject/contact, and a depth-only silhouette cutout (subject black on white).
-2. **Build Tier 1: AOV Physics, Multi-Scale Geometry, and Defect Gate (`tools/film_judge.py`, `tools/w`).**
-   - **Multi-octave normal and depth frequency check (kills smooth primitive toys):** compute a 4-band Laplacian pyramid (`64 px`, `16 px`, `4 px`, `1 px`) on `world_normal` and `depth` inside foreground/hero masks. Fail if the middle craft bands (`16 px`, `4 px`) fall below the calibrated floor relative to the macro band (`64 px`).
-   - **True depth-band tonal hierarchy (kills white-on-white blowout):** segment foreground (`< 6 m`), midground (`6–25 m`), and background (`> 25 m`) from the real `depth` AOV. Require clear foreground-to-background luminance separation, `clip <= 1.5%` and `black <= 0.5%` on daylight scenes, and a real key-to-fill lighting ratio (`p90 / p20` on lit surfaces).
-   - **Physical material and contact-grounding invariants:** fail any non-snow dielectric `albedo > 0.85` or `< 0.02`, fail any non-glass hero material with near-zero local albedo/roughness variance (flat plastic), and fail foreground objects that lack contact AO darkening within `5 cm` of the ground depth plane.
-   - **Strict rendering defect detectors:** fail on 2x2 checkerboard shadow stair-stepping, isolated pixel spikes (`> 0.05%` of pixels differing by `> 40/255` from their `3x3` median), or any `JUDGE=true` hole/extra.
-3. **Build Tier 2: Local Learned Realism Manifold + Patch Toyness Heatmap (`tools/film_judge.py`, `tools/w`, `docs/citations.md`).**
-   - Populate git-ignored `.judge-bank/` with mood-grouped CC0 Real-Photo Anchors (`50` to `100` photographs) and a Toy Anchor Bank (known toy renders from this repo).
-   - Run three local pretrained models on M4 MPS or `pop-os` GPU (zero API calls, bit-reproducible):
-     - **DINOv2 (`ViT-L/14`) Patch Real-vs-Toy Margin:** score every `14x14` spatial patch embedding against the mood-matched Real-Photo Bank vs. the Toy Bank. Fail unless the global margin sits strictly on the Real-Photo side by a calibrated delta.
-     - **Patch Toyness Heatmap output:** whenever a render fails Tier 2, emit a red-tinted overlay PNG and exact pixel bounding boxes of the `3` worst toy regions (paired with any Tier 1 AOV fault in those same boxes) so the authoring agent sees exactly where to work next.
-     - **Q-Align or TOPIQ no-reference perceptual realism floor:** enforce a hard binary score floor calibrated against real CC0 photos.
-     - **SigLIP image–brief alignment:** verify cosine similarity between the beauty render and the scene's plain physical brief so an agent cannot game realism by rendering an unrelated subject.
-   - Cite `DINOv2`, `Q-Align`/`TOPIQ`, `SigLIP`, and CC0 reference photography sources in `docs/citations.md`.
-4. **Gate the judge itself with `tools/w film-judge --calibrate`.**
-   - Run all `12` Calibration Suite images through Tier 1 and Tier 2.
-   - Fail calibration unless `4/4` real CC0 photos `PASS` and `4/4` known toy renders (`SCENE 21`, `SCENE 22`, `SCENE 15`, `SCENE 1`) `FAIL`.
-   - Require `tools/w film-judge --calibrate` to pass whenever `tools/film_judge.py` or `.judge-bank/` thresholds change.
-
-### Done when
-
-`tools/w film-judge --calibrate` passes `4/4` real photos and fails `4/4` known toys deterministically in `<= 1.0 s` per frame locally with zero API calls. Running `tools/w film-judge 22 0` fails cleanly and emits a Patch Toyness Heatmap pointing at the uniform glowing capsules, blown-out court, and clay mannequins.
+Done on 2026-12-05 (`ec2f8b9`).
 
 ---
 
 ## 9. Phase 4: live reachability, craft-vocabulary rules, and dead-code removal
 
-Goal: enforce Wire-or-Delete (Rule 9) and Craft Vocabulary use (Rule 10) mechanically in `tools/layers`, remove unwired IR modules, and streamline `tools/forge`.
-
-### Check first
-
-1. Run a workspace dependency and symbol-reachability audit across `toolchain/`, `lib/`, and `game/`.
-2. List every raw `std::field` geometric primitive call (`cuboid`, `sphere`, `box_distance`, `cylinder_distance`, `round_cone`) inside `game/world/`.
-
-### Work
-
-1. **Add Rule 9 (Live Reachability) to `tools/layers` (`tools/layers`, `tools/experimental-allowlist.json`).**
-   - Check `toolchain/Cargo.toml`: fail if any workspace member crate is not a binary (`cli`, `host`, `sim`), the test runner (`tests`), or a transitive dependency of at least one binary crate (allow `wrela-tape-jit` on the `<= 2`-entry allowlist until Phase 7 wires it into `engine.wasm`).
-   - Check `toolchain/ir/src/**/*.rs`: fail if any module has zero non-test callers outside `lib.rs`, `mod.rs`, and `verify_opt.rs`.
-   - Check `std::derive::*` declarations in `lib/std/derive.wrela`: fail if any intrinsic has zero non-test callers in `lib/engine/`, `lib/kit/`, or `game/` (excluding `*_test.wrela`).
-   - Cap `tools/experimental-allowlist.json` at `2` entries maximum, each with an owner and expiry date.
-2. **Add Rule 10 (Craft Vocabulary in `game/world/`) to `tools/layers` (`tools/layers`).**
-   - Reject raw `std::field` primitive calls (`cuboid`, `sphere`, `box_distance`, `cylinder_distance`, `round_cone`) inside `game/world/` hero asset files (allow them only inside `lib/kit/` craft abstractions and explicitly tagged minimal test fixtures like `stage.wrela` and `staves.wrela`).
-   - Force every hero structure, prop, character, terrain feature, and spell body in `game/world/` to compose through `lib/kit/` craft abstractions.
-3. **Delete unwired compiler IR passes and helpers.**
-   - Audit `toolchain/ir/src/derive/{abstract_interp,rev_ad,spacetime,hessian,implicit_ad,control_variate,multiscale}.rs` and `ccd4_spheres` in `lib/engine/matter/contact.wrela`. Wire each module that improves a live `SCENE` metric, and delete every module with no live caller (`vram_alias.rs` is already live from Phase 2).
-4. **Streamline `tools/forge` to serve vocabulary building (`tools/forge`).**
-   - Remove the unused `.glb`/mesh-sampling and `wrela solve --fit` code paths from `tools/forge`.
-   - Keep only the lightweight brief, offline real-world reference photo organization (`.forge/`), provenance record, and `tools/w film-judge` look-check loop used to build and verify new `lib/kit/` craft abstractions and gold exemplars.
-5. **Align `theory/` documentation with reality (`docs/plans/compiler-frontier.md`, `theory/README.md`).**
-   - Keep `theory/` intact as the design-time Lean 4 proof workshop.
-   - Replace claims of "proof-carrying compilation" and "6544 jobs" with the exact count of proven theorems in `theory/Theory/`.
-
-### Done when
-
-`tools/layers` passes with Rules 9 and 10 enabled, unwired IR module count is `0`, `tools/forge` holds only the brief/exemplar/judge loop, `tools/w check` passes, and `cargo test --release --workspace` passes.
+Done on 2026-12-05 (`5aa6890`).
 
 ---
 
 ## 10. Phase 5: craft vocabulary expansion, scene repair, and light-judge recovery
 
-Goal: expand `lib/kit/shapes/` into four new game craft vocabularies (matching `table.wrela`'s craft bar), repair `SCENE 21` and `SCENE 22` until they pass `tools/w film-judge`, and bring all five broken `light/*` gate marks to `<= 10.0%`.
-
-### Check first
-
-1. Render baseline stills, AOVs, and `tools/w film-judge` Patch Toyness Heatmaps for `SCENE 21` and `SCENE 22`.
-2. Run `tools/gate --only light` and record exact current errors on the M4.
-
-### Work
-
-1. **Build four new reusable craft vocabularies in `lib/kit/shapes/` with one gold exemplar each.**
-   - **Masonry & Ruins (`lib/kit/shapes/masonry.wrela`):** `flagstone_paving` (real joint bevels, recessed mortar, slight tile settle), `fluted_column` (plinth, torus/scotia base moulding via `lathe`, entasis, fluted shaft, capital), `ashlar_wall`, `voussoir_arch`, and stone `wear` (chipped arris, hollow dust/lichen).
-   - **Robed Caster Garments (`lib/kit/shapes/garment.wrela`):** draped hooded cloak, layered tunic, wide sleeves, belt, boots, and carved focus staff built with `sweep`, `lathe`, and crease folds so casters read as iconic robed figures in pure SDFs rather than exposed clay mannequins.
-   - **Physical Magic & Energy (`lib/kit/shapes/energy.wrela`):** tapered multi-scale dielectric filaments (bright narrow core plus soft ionized corona), sintered fulgurite crust, conchoidal fracture facets, and refractive heat/shock envelopes—replacing uniform glowing capsules everywhere.
-   - **Landscape & Coast (`lib/kit/shapes/terrain.wrela`):** upgrade geology, basalt columns, and wind-rippled sand to compose with `Craft` bevelled strata, talus scree contact blends, and cavity wear.
-   - Verify each domain's gold exemplar passes `tools/w film-judge` (Tier 1 + Tier 2) on establishing, `0.5 m` close-up, and silhouette views.
-2. **Fix `SCENE 21` visual defects (`lib/engine/march/`, `game/scenes/main.wrela`).**
-   - Root-cause and eliminate the blocky stair-step shadow beneath the creature and the vertical dark glitch streaks on the limestone wall behind the thin staves.
-   - Replace the clay-mannequin caster and overlapping column/rod composition with clean craft-vocabulary instances.
-   - Pass `tools/w film-judge 21 0` and ratify `tools/goldens/scene21_v0.png`.
-3. **Rebuild `SCENE 22` using the craft vocabulary (`game/world/duel_court.wrela`, `game/scenes/main.wrela`).**
-   - Rebuild the ruined courtyard, perimeter columns, sand bank, robed casters, and lightning-to-glass parry using `masonry`, `garment`, and `energy` abstractions from `lib/kit/shapes/`.
-   - Re-balance albedo, sky, key-to-fill ratio, and bloom so foreground silhouettes, court flagstones, and sky separate cleanly.
-   - Iterate against `tools/w film-judge 22 0` (using the Patch Toyness Heatmap and Tier 1 AOV diagnostics) until `SCENE 22` passes Tier 1 and Tier 2 on establishing, `0.5 m` close-up, and silhouette views, then ratify `tools/goldens/scene22_v0.png`.
-4. **Repair the five broken `light/*` gate cases (`lib/engine/march/`, `tools/gate.json`).**
-   - Fix `light/flash_alcove` (`79.72%`), `light/offscreen_refl` (`54.29%`), `light/parry_shatter` (`29.81%`), `light/parry_branch` (`23.05%`), and `light/glass_caustic` (`18.60%`) until every case measures `10.0%` or less against the path-traced reference.
-   - Update `tools/gate.json` with `--update` and lock `10.0%` ceilings in `tools/gate-ceilings.json`.
-
-### Done when
-
-All four new `lib/kit/shapes/` domain vocabularies have passing gold exemplars, `SCENE 21` and `SCENE 22` pass `tools/w film-judge` (Tier 1 + Tier 2) with ratified goldens, all `light/*` cases in `tools/gate --only light` pass at `<= 10.0%`, and `tools/w check` passes.
+Done on 2026-12-05 (`a372141`, `bcb7707`).
 
 ---
 
 ## 11. Phase 6: file-size ratchets, monolith splits, cost budgets, and devloop hygiene
 
-Goal: prevent extreme god-files without blocking active design, split remaining compiler/stdlib monoliths, lock all `<= 16` immutable pipelines in `tools/cost-budget.json`, and cap devloop RAM, disk, and cold-start latency.
-
-### Check first
-
-1. Generate the non-test line-count table of all `.rs` and `.wrela` files over `2,500` non-test lines (excluding `#[cfg(test)]` blocks and `@test` functions).
-2. Measure combined RSS (`wrela daemon` + `wrela-host --serve`) across `10` sequential scene renders, `~/.wrela` disk size, cold M4 wall-clock breakdown, and per-pipeline `kept`/`tex3d`/`peak_live_scalars` for all `<= 16` pipelines.
-
-### Work
-
-1. **Add a binary file-size ratchet to `tools/layers` (`tools/layers`, `tools/size-ratchet.json`).**
-   - Count non-test lines only so inline Rust `#[cfg(test)]` blocks and Wrela `@test` functions are never penalized.
-   - Stay completely silent for any file at `2,500` non-test lines or less (zero warnings, no function-length cap).
-   - Fail any new `.rs` or `.wrela` file over `2,500` non-test lines.
-   - Record every existing file over `2,500` non-test lines in `tools/size-ratchet.json`; fail if any recorded file increases in non-test line count.
-   - Update `tools/size-ratchet.json` downward in each split commit so limits only move down.
-2. **Split the remaining monolith files in focused, behavior-preserving commits.**
-   - `lib/std/field.wrela` (`8,743` lines) -> `primitives.wrela`, `combinators.wrela`, `bounds.wrela`, `enclosures.wrela`, `materials.wrela`.
-   - `toolchain/ir/src/opt.rs` (`6,308` lines) -> `opt/{mod,const_fold,cse,dce,if_convert,range_simplify,loop_opt}.rs`.
-   - `lib/std/gpu.wrela` (`5,794` lines) -> split by resource types, passes, math/atomics, and intrinsics.
-   - `toolchain/lower/src/gpu.rs` (`5,697` lines) -> split by entry lowering, bindings/layout, intrinsics, and control flow.
-   - `toolchain/ir/src/derive/tape_v3.rs` (`5,305` lines) -> split into `sym_exec.rs`, `opt.rs`, `regalloc.rs`, `subtape.rs`, `emit.rs`.
-   - `toolchain/host/src/gpu/mod.rs` (`5,013` lines) -> split into `pool.rs`, `dispatch.rs`, `textures.rs`, `telemetry.rs`.
-   - Split any surviving engine file in `lib/engine/march/` (such as `store.wrela` or `store/tape.wrela`) that still exceeds `2,500` non-test lines after Phase 2.
-3. **Lock all `<= 16` immutable pipelines in `tools/cost-budget.json`.**
-   - Populate the `pipelines` map with exact `+5%` headroom caps for every surviving immutable pipeline, and tighten global defaults.
-4. **Enforce devloop RSS (`<= 750 MiB`), disk (`<= 2.0 GiB`), cold M4 latency (`<= 10 s`), and repo cleanup (`toolchain/host/`, `toolchain/cli/`, `tools/w`).**
-   - Cap `wrela-host --serve` at `<= 80` pooled pipelines / `<= 450 MiB` RSS and `wrela daemon` at `<= 300 MiB` RSS; auto-run `trim --soft` whenever combined RSS exceeds `750 MiB`.
-   - Upgrade `tools/w prune` to evict oldest `~/.wrela` caches by LRU until `<= 2.0 GiB`.
-   - Verify cold `SCENE 21` and `SCENE 22` M4 runs finish in `<= 10 s` (now aided by `<= 16` immutable pipelines) and fix any remaining `MTLBinaryArchive` or CPU-survey cold bottleneck.
-   - Remove stale `game/{gale,hakuro,moves,opening}/build/` directories and prune stale merged/abandoned branches (with owner confirmation for remote branches).
-
-### Done when
-
-No hot source file exceeds `2,500` non-test lines, `tools/size-ratchet.json` and per-pipeline `tools/cost-budget.json` pass, combined daemon+host RSS stays `<= 750 MiB` across `10` sequential renders, `~/.wrela <= 2.0 GiB`, cold M4 runs finish in `<= 10 s`, and stale build outputs are removed.
+Done on 2026-12-05 (`8cd4b60`, `f98dc3b`, `0b5dc72`, `fa3caa9`).
 
 ---
 
 ## 12. Phase 7: `< 500 KiB` streamed client, Startup Device Calibration, Spell Workbench, and `AGENTS.md`
 
-Goal: separate world content into streamed dictionary-Zstd `.wtape` bundles, wire Tier-0 `wrela-tape-jit` + WASM-SIMD128 VM into a `<= 350 KiB` `engine.wasm`, add cheap deterministic Startup Device Calibration, wire the real Spell Workbench UI, consolidate plans, and integrate every new workflow into `AGENTS.md`.
-
-### Check first
-
-1. Measure current `game.wasm`, `web/host.ts`, `web/ui/*`, and total Brotli/Zstd browser boot payload, plus cold first-frame time in headless Chromium (`tools/w web --check`).
-2. Review every section of `AGENTS.md` and list every stale command, legacy `WARN` reference, or missing workflow.
-
-### Work
-
-1. **Extract world content into dictionary-Zstd `.wtape` manifests and thin `engine.wasm` (`toolchain/{driver,abi,wasm,tape-jit}/`, `game/`, `lib/std/stage.wrela`).**
-   - Compile scenes, Kinds, materials, parametric bodies, sky, media, Reaction Tapes, and modal audio into content-addressed `.wtape` manifests instead of linking them into `game.wasm`.
-   - Train a deterministic `16–32 KiB` Zstd dictionary (`tape.zdict`) over corpus Tape v4 bytecode and survey headers at build time, embed a `no_std` Zstd decoder (`<= 14 KiB` WASM) + `tape.zdict` inside `engine.wasm` (`<= 350 KiB` compressed), and compress `.wtape` blobs and spell packets by `2.5x to 4.0x` (`<= 15 us` decode).
-   - Pack pre-baked Bernstein surrogates and coarse survey roots at the front of `boot.wtape` (`<= 150 KiB` compressed) so Frame 1 renders immediately while fine bricks stream in over frames `2–10`.
-   - Wire the unified 4-wide `v128` WASM-SIMD128 7-Algebra CPU Tape VM and Tier-0 `wrela-tape-jit` (`<= 100 us` p99 live spell compile) into `engine.wasm`, removing `wrela-tape-jit` from `tools/experimental-allowlist.json` (allowlist count becomes `0`).
-   - Delete compiled per-scene and per-Kind CPU code paths from the client WASM binary.
-2. **Add cheap, deterministic Startup Device Calibration (`web/host.ts`, `toolchain/gpu/src/webgpu.rs`, `lib/engine/march/sight.wrela`).**
-   - At boot (`t = 0 ms`), inspect `adapter.limits`, `adapter.features` (`shader-f16`, `subgroups`), `navigator.deviceMemory` (where exposed), and display DPR to select one static VRAM/WASM LRU pool cap:
-     - **Low-RAM tier (`<= 65 MiB` VRAM, `<= 16 MiB` WASM):** tighter brick LRU and higher Bernstein coverage, zero visual quality loss (`PSNR >= 42 dB`).
-     - **Balanced tier (`<= 95–120 MiB` VRAM, `<= 20 MiB` WASM):** default laptop/handheld pool.
-     - **Desktop/Battle tier (`<= 160–180 MiB` VRAM):** opens sparse continuum bricks during active duels and releases them when calm.
-   - On a first visit for an unseen GPU adapter signature, run one fixed `<= 50 ms` 1-frame `shade_mega_cs` + `trace_wavefront_cs` micro-probe timed via `queue.onSubmittedWorkDone()` (works on Chrome, Safari, and Firefox without `timestamp-query`) to choose the static `@id(k)` workgroup shape (`8x8` vs `16x4`) and initial drawn `SCALE` factor for the existing temporal upscaler.
-   - Cache the calibration record per adapter signature in `localStorage`/OPFS so repeat visits take `0 ms` to calibrate and never drift mid-session.
-3. **Ship `< 500 KiB` Cloudflare edge boot, zero-jank accessible UI, and wired Spell Workbench (`web/`, `tools/w`).**
-   - Emit `<= 2 KiB` zero-waterfall `index.html` with Cloudflare `_headers` (`103 Early Hints`, `zstd` primary with `br` fallback), minify `web/host.ts` to `<= 15 KiB` compressed, and lazy-load modal panels via dynamic `import()`.
-   - Remove active combat `backdrop-filter: blur(...)` for direct WebGPU scanout, update HUD slots strictly on dirty state (`<= 0.05 ms` CPU/frame, `0` per-frame allocs), and enforce WCAG AAA (`>= 7:1` contrast), `hidden`/`inert` modal trapping, `prefers-reduced-motion` strobe/blur clamping, and `forced-colors` support.
-   - Wire `web/ui/wheel.js`, `web/ui/overlay.js`, and the keyboard-first **Spell Workbench** (`web/ui/grimoire.js`) directly to `engine.wasm` (`rules::spell_grammar`, `rules::spell_bus`, Tier-0 `tape-jit`), deleting the hardcoded JS `DEFAULT_TONGUE_TREE` and hardcoded `"through" && "sand"` check.
-   - Cite Zstandard RFC 8878 and HTTP `103 Early Hints` RFC 8297 in `docs/citations.md`.
-4. **Consolidate `docs/plans/` and update `AGENTS.md` to integrate all new workflows.**
-   - Move completed and superseded plans (`samples-engine.md`, `m4-visual-and-perf.md`, `aaa-and-fast-loop.md`, `subsecond-devloop.md`, `webgpu-native.md`, `compiler-architecture.md`, `compiler-frontier.md`, `archipelago-slice.md`, `tape-runtime-jit.md`, `bodies-and-movement.md`, `movement-sources.md`) into `docs/plans/archive/`.
-   - Create one concise `docs/plans/active.md` pointing next to the two `docs/lore.md` §16 gameplay prototypes (playable 1v1 controller parry and text/2D language deciphering).
-   - Update `AGENTS.md` completely:
-     - Update the `tools/w` command table with `tools/w check` (including `JUDGE=true`, ratified golden, dirty-crate `cargo test`, `tools/layers` Rules 1–10, binary soak check), `tools/w film-judge [SCENE] [VIEW] [--brief "..."] [-o heatmap.png]`, `tools/w film-judge --calibrate`, `tools/w golden --ratify`, and `tools/w pgo --tune`.
-     - Add the **Craft Vocabulary & Gold Exemplar** workflow section (study gold exemplars, compose through `lib/kit/shapes/`, extend `lib/kit/shapes/` before authoring raw primitives, enforced by `tools/layers` Rule 10).
-     - Add the **Deterministic Visual Iteration Loop** section (run `tools/w film-judge` on establishing, `0.5 m` close-up, and silhouette views; on `FAIL`, inspect Tier 1 AOV diagnostics and the Tier 2 Patch Toyness Heatmap, fix highlighted regions, and repeat until `PASS`; escalate to owner after `5` failed iterations).
-     - Add five permanent binary-gate rules: **Errors or passes only** (zero warnings anywhere), **One concern per commit**, **Wire-or-Delete** (Rule 9), **Size and cost ratchets** (`<= 2,500` non-test lines, `size-ratchet.json`, `cost-budget.json`), and **Honest technical naming**.
-
-### Done when
-
-Total cold-boot browser client is `< 500 KiB` compressed (`engine.wasm <= 350 KiB`, `engine.wgsl <= 35 KiB`, `<= 16` immutable pipelines), boots in `< 400 ms` cold / `< 150 ms` warm, runs Startup Device Calibration cleanly in `<= 50 ms` across Chrome/Safari/Firefox, runs the wired Spell Workbench with `0` hardcoded JS spell rules, `tools/experimental-allowlist.json` is empty (`0` entries), `docs/plans/active.md` is the single active roadmap, `AGENTS.md` integrates every new workflow with zero stale `WARN` references, and `tools/w check` passes.
+Done on 2026-12-05 (`de2f0f4`, `788e75f`, `598917c`, `b9ddf54`, and the plan/AGENTS consolidation commit).
 
 ---
 
