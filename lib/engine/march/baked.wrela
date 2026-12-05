@@ -164,9 +164,9 @@ pub struct SunLayout: Copy + GpuData {
     pub clear_at: u32,
 }
 
-/// Texel 0 of survey node `node` from the packed `world` storage slab.
+/// Texel 0 of survey node at texel offset `node` from the packed `world` storage slab.
 pub fn node_plane_of(world: [u32], wl: WorldLayout, node: u32) -> vec4 {
-    let b = wl.nodes + node * NODE_TEXELS * 4
+    let b = wl.nodes + node * 4
     vec4(bitcast_f32(world[b]), bitcast_f32(world[b + 1]), bitcast_f32(world[b + 2]), bitcast_f32(world[b + 3]))
 }
 
@@ -672,9 +672,9 @@ impl Baked {
         self.world.load(self.wl.cells + cell_node(w) + f.x + (f.y + f.z * SUB) * SUB)
     }
 
-    /// Texel `k` of node `node`.
+    /// Texel `k` of variable-stride node starting at texel offset `node`.
     fn node(self, node: u32, k: u32) -> vec4 {
-        self.world_vec4(self.wl.nodes + (node * NODE_TEXELS + k) * 4)
+        self.world_vec4(self.wl.nodes + (node + k) * 4)
     }
 
     /// A plane or solid node's finish.
@@ -953,8 +953,8 @@ impl Baked {
             let t4 = self.node(nd, 4)
             let t5 = self.node(nd, 5)
             let h_yz = if what >= BERNSTEIN_2 { self.node(nd, 3).y } else { 0.0 }
-            let ca = if what == BERNSTEIN_3 { self.node(nd + 1, 0) } else { vec4(0.0) }
-            let cb = if what == BERNSTEIN_3 { self.node(nd + 1, 1).x } else { 0.0 }
+            let ca = if what == BERNSTEIN_3 { self.node(nd + NODE_TEXELS, 0) } else { vec4(0.0) }
+            let cb = if what == BERNSTEIN_3 { self.node(nd + NODE_TEXELS, 1).x } else { 0.0 }
             return (bernstein_distance_packed(what, n, vec2(t4.w, t5.w), h_yz, ca, cb, t4.xyz, t5.xyz, q), w, q)
         }
         if is_analytic(what) {
@@ -962,20 +962,17 @@ impl Baked {
             return (analytic_distance(what, n, aux, q), w, q)
         }
         if what == EMPTY {
-            // No nearer than its least distance past its nearest face, nor than the plane under its
-            // distances (`survey::Node::low`); and, since it is proven to hold no surface, never near enough
-            // to be met (over half the eye's pixel there: a ray steps on, and a step can pass a
-            // surface beyond the node by no more than a ray stops short of one).
-            let l = self.node(cell_node(w), 3)
+            // Compact 4-texel EMPTY (`n.x < 0.5`) packs `middle` in `n.y` and `[blo, bhi]` in
+            // texels 1..2 (1 single 64-byte cache line); full 6-texel EMPTY uses texels 2, 4, 5.
+            let compact = n.x < 0.5
+            let l = self.node(nd, 3)
             let foot = length(p - self.eye) * self.pixel
-            // (Matter is outside the node: as far as the node's nearest face, and its least
-            // distance past that.)
-            let blo = self.node(cell_node(w), 4).xyz
-            let bhi = self.node(cell_node(w), 5).xyz
+            let blo = self.node(nd, if compact { 1 } else { 4 }).xyz
+            let bhi = self.node(nd, if compact { 2 } else { 5 }).xyz
+            let mid_d = if compact { n.y } else { self.node(nd, 2).w }
             let inside = min(min(q - blo, bhi - q), vec3(1.0e30))
             var near = max(n.w + max(min(inside.x, min(inside.y, inside.z)), 0.0), dot(l.xyz, q) + l.w)
-            // (And no nearer than the distance at its middle less how far from it.)
-            near = max(near, self.node(cell_node(w), 2).w - length(q - 0.5 * (blo + bhi)))
+            near = max(near, mid_d - length(q - 0.5 * (blo + bhi)))
             if near < NEAR_PIXELS * foot {
                 // Near matter by what the node proves: a brick's samples there, where a surface's
                 // brick beside it reaches (a ray grazing an outline steps by them, not by the

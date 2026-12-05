@@ -4,7 +4,7 @@
 use march::baked::{PLACE_WORDS, box_turned}
 use march::store::cache::NO_KIND
 use march::survey::{
-    CAPSULE, CREASE, EMPTY, NODE_TEXELS, Node, PLANE, SAMPLES, SOLID,
+    BERNSTEIN_3, CAPSULE, CREASE, EMPTY, NODE_TEXELS, Node, PLANE, SAMPLES, SOLID,
     SPHERE, SPLIT, SUB, Survey, is_analytic, oct_unpack_f32, pack_analytic,
 }
 use matter::mass::{Inertial, inertial_of}
@@ -15,15 +15,16 @@ use std::hash::{Hasher, StateHash, canonical_bits}
 use std::quat::Quat
 
 
-/// The words of a kind's tree's file's head (`tree_words`): its words in all, its nodes, its
-/// cells, its split cells' own grids' cells and its analytic nodes; then each node's
-/// `NODE_TEXELS * 4` words, the analytic nodes' packed `(what << 27) | idx` entries, the cells'
-/// words and the split cells'.
+/// The words of a kind's tree's file's head (`tree_words`): its words in all, its variable-stride
+/// `vec4` texel count (`nt`), its cells, its split cells' own grids' cells and its analytic nodes;
+/// then `nt * 4` node words, the analytic nodes' packed `(what << 26) | texel_off` entries, the
+/// cells' words and the split cells'.
 pub(package) const TREE_HEAD: u32 = 5
 
-/// The survey's version, in a kind's file's name: a file made by another survey is not read. (9:
-/// adaptive degree-1/2/3 `BERNSTEIN_1/2/3` polynomial surrogates superseding standalone `QUADRIC`.)
-pub(package) const TREE_VERSION: u32 = 9
+/// The survey's version, in a kind's file's name: a file made by another survey is not read. (10:
+/// compact variable-texel nodes — 1 texel `SAMPLES` with shared plain sentinel, 4-texel L1-line
+/// `EMPTY` when `outer == own_box`, 6-texel analytic/full `EMPTY`, 12-texel `BERNSTEIN_3`.)
+pub(package) const TREE_VERSION: u32 = 10
 
 /// The words of a piece of a kind's file (a request holds 1 MiB at the most).
 pub(package) const TREE_CHUNK: u32 = 250000
@@ -83,80 +84,209 @@ pub(package) fn mass_decode(words: Vec<u32>) -> Inertial {
     }
 }
 
-/// A survey's words, as a kind's tree is kept and filed (`TREE_HEAD`): its nodes as the GPU reads
-/// them, its plane nodes, its cells and its split cells' own grids.
+/// Number of `vec4` texels stored for a node of tag `what` starting at texel offset `t_off`
+/// inside packed word array `from` (starting at `base_word`).
+pub(package) fn node_texels_at(from: Vec<u32>, base_word: u32, what: u32, t_off: u32) -> u32 {
+    if what == SAMPLES {
+        1
+    } else if what == EMPTY {
+        if bitcast_f32(from[base_word + t_off * 4]) < 0.5 { 4 } else { NODE_TEXELS }
+    } else if what == BERNSTEIN_3 {
+        NODE_TEXELS * 2
+    } else {
+        NODE_TEXELS
+    }
+}
+
+/// Appends `t.nodes` into `out_nodes` using compact variable-texel encoding, records analytic
+/// entries into `planes` (relative to `base_tex`), and returns a map `old_node_idx -> rel_tex_off`.
+pub(package) fn pack_survey_nodes(
+    t: Survey,
+    out_nodes: mut Vec<u32>,
+    planes: mut Vec<u32>,
+) -> Vec<u32> {
+    let base_tex = u32(out_nodes.len()) / 4
+    let n_in = u32(t.nodes.len())
+    var map: Vec<u32> = Vec::filled(n_in, value: 0)
+    var plain_samples_rel = NO_KIND
+    var j: u32 = 0
+    while j < n_in {
+        let nd = t.nodes[j]
+        let rel = u32(out_nodes.len()) / 4 - base_tex
+        if nd.what == SAMPLES {
+            if nd.plane.w <= 0.5 {
+                if plain_samples_rel == NO_KIND {
+                    plain_samples_rel = rel
+                    out_nodes.push(0)
+                    out_nodes.push(0)
+                    out_nodes.push(0)
+                    out_nodes.push(0)
+                }
+                map[j] = plain_samples_rel
+            } else {
+                map[j] = rel
+                out_nodes.push(bitcast_u32(nd.plane.x))
+                out_nodes.push(bitcast_u32(nd.plane.y))
+                out_nodes.push(bitcast_u32(nd.plane.z))
+                out_nodes.push(bitcast_u32(nd.plane.w))
+            }
+            j += 1
+        } else if nd.what == EMPTY {
+            map[j] = rel
+            let same_outer = nd.outer_lo.x == nd.lo.x && nd.outer_lo.y == nd.lo.y && nd.outer_lo.z == nd.lo.z &&
+                nd.outer_hi.x == nd.hi.x && nd.outer_hi.y == nd.hi.y && nd.outer_hi.z == nd.hi.z
+            if same_outer {
+                // 4-texel (64-byte) compact EMPTY node: fits in a single L1 cache line.
+                out_nodes.push(bitcast_u32(0.0))
+                out_nodes.push(bitcast_u32(nd.middle))
+                out_nodes.push(bitcast_u32(nd.outer))
+                out_nodes.push(bitcast_u32(nd.plane.w))
+                out_nodes.push(bitcast_u32(nd.lo.x))
+                out_nodes.push(bitcast_u32(nd.lo.y))
+                out_nodes.push(bitcast_u32(nd.lo.z))
+                out_nodes.push(0)
+                out_nodes.push(bitcast_u32(nd.hi.x))
+                out_nodes.push(bitcast_u32(nd.hi.y))
+                out_nodes.push(bitcast_u32(nd.hi.z))
+                out_nodes.push(0)
+                out_nodes.push(bitcast_u32(nd.low.x))
+                out_nodes.push(bitcast_u32(nd.low.y))
+                out_nodes.push(bitcast_u32(nd.low.z))
+                out_nodes.push(bitcast_u32(nd.low.w))
+            } else {
+                // 6-texel full EMPTY node with distinct merged outer skip box (`t0.x = 1.0`).
+                let ws = node_words(nd)
+                out_nodes.push(bitcast_u32(1.0))
+                for k in 1..(NODE_TEXELS * 4) {
+                    out_nodes.push(bitcast_u32(ws[k]))
+                }
+            }
+            j += 1
+        } else if nd.what == BERNSTEIN_3 {
+            map[j] = rel
+            let ws0 = node_words(nd)
+            for k in 0..(NODE_TEXELS * 4) {
+                out_nodes.push(bitcast_u32(ws0[k]))
+            }
+            if j + 1 < n_in {
+                map[j + 1] = rel + NODE_TEXELS
+                let ws1 = node_words(t.nodes[j + 1])
+                for k in 0..(NODE_TEXELS * 4) {
+                    out_nodes.push(bitcast_u32(ws1[k]))
+                }
+                planes.push(pack_analytic(BERNSTEIN_3, rel))
+                j += 2
+            } else {
+                for _k in 0..(NODE_TEXELS * 4) {
+                    out_nodes.push(0)
+                }
+                planes.push(pack_analytic(BERNSTEIN_3, rel))
+                j += 1
+            }
+        } else {
+            map[j] = rel
+            let ws = node_words(nd)
+            for k in 0..(NODE_TEXELS * 4) {
+                out_nodes.push(bitcast_u32(ws[k]))
+            }
+            if is_analytic(nd.what) {
+                planes.push(pack_analytic(nd.what, rel))
+            }
+            j += 1
+        }
+    }
+    map
+}
+
+/// A survey's words, as a kind's tree is kept and filed (`TREE_HEAD`): compact variable-texel
+/// nodes, analytic entries, remapped cells, and remapped split sub-cells.
 pub(package) fn tree_words(t: Survey) -> Vec<u32> {
     var planes: Vec<u32> = Vec::new()
-    for j in 0..u32(t.nodes.len()) {
-        if is_analytic(t.nodes[j].what) {
-            planes.push(pack_analytic(t.nodes[j].what, j))
-        }
-    }
-    let total = TREE_HEAD + u32(t.nodes.len()) * NODE_TEXELS * 4 + u32(planes.len()) + u32(t.cells.len()) + u32(t.subs.len())
-    var w: Vec<u32> = Vec::with_capacity(total)
+    var w: Vec<u32> = Vec::new()
     w.push(0)
-    w.push(u32(t.nodes.len()))
+    w.push(0)
     w.push(u32(t.cells.len()))
     w.push(u32(t.subs.len()))
-    w.push(u32(planes.len()))
-    for j in 0..u32(t.nodes.len()) {
-        let ws = node_words(t.nodes[j])
-        for k in 0..(NODE_TEXELS * 4) {
-            w.push(bitcast_u32(ws[k]))
-        }
-    }
+    w.push(0)
+    let map = pack_survey_nodes(t, mut w, mut planes)
+    let nt = (u32(w.len()) - TREE_HEAD) / 4
+    w[1] = nt
+    w[4] = u32(planes.len())
     for j in 0..u32(planes.len()) {
         w.push(planes[j])
     }
     for c in 0..u32(t.cells.len()) {
-        w.push(t.cells[c])
+        let cw = t.cells[c]
+        let tag = cw >> 28
+        if tag == SPLIT {
+            w.push(cw)
+        } else {
+            w.push((tag << 28) | (map[cw & 0x0FFFFFFF] & 0x0FFFFFFF))
+        }
     }
     for j in 0..u32(t.subs.len()) {
-        w.push(t.subs[j])
+        let sw = t.subs[j]
+        let tag = sw >> 28
+        w.push((tag << 28) | (map[sw & 0x0FFFFFFF] & 0x0FFFFFFF))
     }
     w[0] = u32(w.len())
     w
 }
 
 /// A tree's words (`tree_words`) moved by `by` in the store's space: each node's box and plane,
-/// and an empty node's outer box and the plane under its distances (what a node is, its cells'
-/// words say: a node no cell is of is never read, and its plane alone is moved).
+/// and an empty node's outer box and the plane under its distances.
 pub(package) fn tree_moved(words: mut Vec<u32>, by: vec3) {
-    let nn = words[1]
+    let nt = words[1]
     let nc = words[2]
     let ns = words[3]
     let np = words[4]
-    let cells_at = TREE_HEAD + nn * NODE_TEXELS * 4 + np
-    var node_what: Vec<u32> = Vec::filled(nn, value: SAMPLES)
+    let cells_at = TREE_HEAD + nt * 4 + np
+    var tex_what: Vec<u32> = Vec::filled(nt, value: NO_KIND)
     for c in 0..(nc + ns) {
         let w = words[cells_at + c]
         let tag = w >> 28
         let idx = w & 0x0FFFFFFF
-        if tag != SPLIT && idx < nn {
-            node_what[idx] = tag
+        if tag != SPLIT && idx < nt {
+            tex_what[idx] = tag
         }
     }
-    for j in 0..nn {
-        let o = TREE_HEAD + j * NODE_TEXELS * 4
-        let tag = node_what[j]
-        if tag == PLANE {
-            let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
-            words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
-        } else if tag == CREASE {
-            let n1 = oct_unpack_f32(bitcast_f32(words[o]))
-            let n2 = oct_unpack_f32(bitcast_f32(words[o + 1]))
-            words[o + 2] = bitcast_u32(bitcast_f32(words[o + 2]) - dot(n1, by))
-            words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n2, by))
-        } else if tag == SPHERE || tag == CAPSULE {
-            moved_at(mut words, o, by)
-        }
-        moved_at(mut words, o + 16, by)
-        moved_at(mut words, o + 20, by)
-        if tag == EMPTY {
+    var j: u32 = 0
+    while j < nt {
+        let tag = tex_what[j]
+        if tag == NO_KIND {
+            j += 1
+        } else if tag == SAMPLES {
+            j += 1
+        } else if tag == EMPTY {
+            let o = TREE_HEAD + j * 4
+            let compact = bitcast_f32(words[o]) < 0.5
             let low = vec3(bitcast_f32(words[o + 12]), bitcast_f32(words[o + 13]), bitcast_f32(words[o + 14]))
             words[o + 15] = bitcast_u32(bitcast_f32(words[o + 15]) - dot(low, by))
             moved_at(mut words, o + 4, by)
             moved_at(mut words, o + 8, by)
+            if compact {
+                j += 4
+            } else {
+                moved_at(mut words, o + 16, by)
+                moved_at(mut words, o + 20, by)
+                j += NODE_TEXELS
+            }
+        } else {
+            let o = TREE_HEAD + j * 4
+            if tag == PLANE {
+                let n = vec3(bitcast_f32(words[o]), bitcast_f32(words[o + 1]), bitcast_f32(words[o + 2]))
+                words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n, by))
+            } else if tag == CREASE {
+                let n1 = oct_unpack_f32(bitcast_f32(words[o]))
+                let n2 = oct_unpack_f32(bitcast_f32(words[o + 1]))
+                words[o + 2] = bitcast_u32(bitcast_f32(words[o + 2]) - dot(n1, by))
+                words[o + 3] = bitcast_u32(bitcast_f32(words[o + 3]) - dot(n2, by))
+            } else if tag == SPHERE || tag == CAPSULE {
+                moved_at(mut words, o, by)
+            }
+            moved_at(mut words, o + 16, by)
+            moved_at(mut words, o + 20, by)
+            j += if tag == BERNSTEIN_3 { NODE_TEXELS * 2 } else { NODE_TEXELS }
         }
     }
 }
@@ -272,21 +402,16 @@ pub(package) fn absent_words(words: mut Vec<u32>, i: u32) {
     }
 }
 
-/// Node `old` of `from` (`NODE_TEXELS` texels each) as it is numbered in `nodes`, where it is put
-/// the first time (`moved`: each old node's new number, `NO_KIND` for none yet).
-pub(package) fn node_moved(moved: mut Vec<u32>, nodes: mut Vec<u32>, from: Vec<u32>, old: u32) -> u32 {
+/// Moves variable-texel node starting at `old` (in `vec4` texel units) during tree compaction.
+pub(package) fn node_moved_tagged(moved: mut Vec<u32>, nodes: mut Vec<u32>, from: Vec<u32>, tag: u32, old: u32) -> u32 {
     if moved[old] == NO_KIND {
-        moved[old] = u32(nodes.len()) / (NODE_TEXELS * 4)
-        for w in 0..(NODE_TEXELS * 4) {
-            nodes.push(from[old * NODE_TEXELS * 4 + w])
+        let cnt = node_texels_at(from, 0, tag, old)
+        moved[old] = u32(nodes.len()) / 4
+        for w in 0..(cnt * 4) {
+            nodes.push(from[old * 4 + w])
         }
     }
     moved[old]
-}
-
-/// Moves node `old` during tree compaction.
-pub(package) fn node_moved_tagged(moved: mut Vec<u32>, nodes: mut Vec<u32>, from: Vec<u32>, _tag: u32, old: u32) -> u32 {
-    node_moved(mut moved, mut nodes, from, old)
 }
 
 

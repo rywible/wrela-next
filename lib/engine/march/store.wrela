@@ -75,7 +75,7 @@ use march::store::tape::{
 use march::store::codec::{
     MASS_FILE_WORDS, MASS_VERSION, TREE_CHUNK, TREE_HEAD, TREE_VERSION, absent_words,
     beam_clearance, boxes_meet, kind_id, mass_decode, mass_encode, mass_path, node_moved_tagged,
-    node_words, placed_words, tree_moved, tree_path, tree_words,
+    pack_survey_nodes, placed_words, tree_moved, tree_path, tree_words,
 }
 use march::store::finish::{
     FINISH_FRESH, FINISH_WORK_MOST, FIN_TILE, finish_binned_128_cs, finish_binned_cs,
@@ -1707,8 +1707,8 @@ impl Store {
     /// plane nodes), each once, numbered anew.
     fn trees_compacted(mut self) {
         let began = now()
-        let nn = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
-        var moved: Vec<u32> = Vec::filled(nn, NO_KIND)
+        let nt = u32(self.tree_nodes.len()) / 4
+        var moved: Vec<u32> = Vec::filled(nt, NO_KIND)
         var cells: Vec<u32> = Vec::new()
         var nodes: Vec<u32> = Vec::new()
         for k in 0..u32(self.ids.len()) {
@@ -1812,10 +1812,11 @@ impl Store {
             if !meets {
                 if cell_what(w) == SPLIT {
                     for j in 0..(SUB * SUB * SUB) {
-                        meets = meets || self.node_meets(cell_node(self.tree_cells[cell_node(w) + j]), dlo, dhi)
+                        let sw = self.tree_cells[cell_node(w) + j]
+                        meets = meets || self.node_meets(cell_what(sw), cell_node(sw), dlo, dhi)
                     }
                 } else {
-                    meets = self.node_meets(cell_node(w), dlo, dhi)
+                    meets = self.node_meets(cell_what(w), cell_node(w), dlo, dhi)
                 }
             }
             if meets {
@@ -1847,9 +1848,10 @@ impl Store {
         let rlo = a + vec3(c0) * cell
         let rhi = a + vec3(c1) * cell
         // Its nodes, after every node; its plane nodes put for the kind's there.
-        let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
+        let node_base = u32(self.tree_nodes.len()) / 4
+        let nodes_before = u32(self.tree_nodes.len())
         var planes: Vec<u32> = Vec::new()
-        self.nodes_kept(t, mut planes)
+        let node_map = pack_survey_nodes(t, mut self.tree_nodes, mut planes)
         var kept: Vec<u32> = Vec::new()
         var at = NO_KIND
         for j in 0..(u32(self.plane_list.len()) / 2) {
@@ -1859,7 +1861,7 @@ impl Store {
                 if at == NO_KIND {
                     at = u32(kept.len())
                 }
-                if !self.node_meets(analytic_node(pn), rlo + vec3(1.0e-4), rhi - vec3(1.0e-4)) {
+                if !self.node_meets(analytic_what(pn), analytic_node(pn), rlo + vec3(1.0e-4), rhi - vec3(1.0e-4)) {
                     kept.push(pn)
                     kept.push(pk)
                 }
@@ -1886,12 +1888,12 @@ impl Store {
         self.plane_list = take list
         // Its cells, each where it is in the kind's grid; a split cell's own grid after every cell.
         let subs_base = u32(self.tree_cells.len())
-        let added = u32(t.subs.len()) + u32(t.nodes.len()) * NODE_TEXELS * 4
+        let added = u32(t.subs.len()) + (u32(self.tree_nodes.len()) - nodes_before)
         self.tree_size[k] += added
         self.dead_words += added
         for j in 0..u32(t.subs.len()) {
             let w = t.subs[j]
-            self.tree_cells.push(word(w >> 28, node_base + (w & 0x0FFFFFFF)))
+            self.tree_cells.push(word(w >> 28, node_base + node_map[w & 0x0FFFFFFF]))
         }
         var samples: u32 = 0
         for c in 0..u32(t.cells.len()) {
@@ -1899,7 +1901,7 @@ impl Store {
             let what = w >> 28
             let sc = vec3u(c % ns.x, (c / ns.x) % ns.y, c / (ns.x * ns.y))
             let g = c0 + sc
-            self.tree_cells[first + g.x + (g.y + g.z * n.y) * n.x] = if what == SPLIT { word(SPLIT, subs_base + (w & 0x0FFFFFFF)) } else { word(what, node_base + (w & 0x0FFFFFFF)) }
+            self.tree_cells[first + g.x + (g.y + g.z * n.y) * n.x] = if what == SPLIT { word(SPLIT, subs_base + (w & 0x0FFFFFFF)) } else { word(what, node_base + node_map[w & 0x0FFFFFFF]) }
             var has = what == SAMPLES
             if what == SPLIT {
                 for j in 0..(SUB * SUB * SUB) {
@@ -1931,26 +1933,20 @@ impl Store {
         self.kind_lit(k, own)
     }
 
-    /// Whether node `nd`'s box (the store's space) meets the box `lo` to `hi`.
-    fn node_meets(self, nd: u32, lo: vec3, hi: vec3) -> bool {
-        let b = nd * NODE_TEXELS * 4
+    /// Whether variable-stride node of tag `what` at texel offset `nd` meets box `lo` to `hi`.
+    fn node_meets(self, what: u32, nd: u32, lo: vec3, hi: vec3) -> bool {
+        if what == SAMPLES {
+            return false
+        }
+        let b = nd * 4
+        if what == EMPTY && bitcast_f32(self.tree_nodes[b]) < 0.5 {
+            let nlo = vec3(bitcast_f32(self.tree_nodes[b + 4]), bitcast_f32(self.tree_nodes[b + 5]), bitcast_f32(self.tree_nodes[b + 6]))
+            let nhi = vec3(bitcast_f32(self.tree_nodes[b + 8]), bitcast_f32(self.tree_nodes[b + 9]), bitcast_f32(self.tree_nodes[b + 10]))
+            return boxes_meet(nlo, nhi, lo, hi)
+        }
         let nlo = vec3(bitcast_f32(self.tree_nodes[b + 16]), bitcast_f32(self.tree_nodes[b + 17]), bitcast_f32(self.tree_nodes[b + 18]))
         let nhi = vec3(bitcast_f32(self.tree_nodes[b + 20]), bitcast_f32(self.tree_nodes[b + 21]), bitcast_f32(self.tree_nodes[b + 22]))
         boxes_meet(nlo, nhi, lo, hi)
-    }
-
-    /// A survey's nodes after every node (`tree_nodes`, `NODE_TEXELS` texels each), and its plane
-    /// nodes' places among them into `planes`.
-    fn nodes_kept(mut self, t: Survey, planes: mut Vec<u32>) {
-        for j in 0..u32(t.nodes.len()) {
-            let ws = node_words(t.nodes[j])
-            for w in 0..(NODE_TEXELS * 4) {
-                self.tree_nodes.push(bitcast_u32(ws[w]))
-            }
-            if is_analytic(t.nodes[j].what) {
-                planes.push(pack_analytic(t.nodes[j].what, j))
-            }
-        }
     }
 
     /// Kind `k`'s light and six oriented patches, where it may give off any, summed in its own
@@ -1981,19 +1977,19 @@ impl Store {
         let cell = self.cell()
         let a = self.part_lo[k]
         let n = vec3u((self.part_hi[k] - a) / cell + vec3(0.5))
-        let nn = words[1]
+        let nt = words[1]
         let nc = words[2]
         let ns = words[3]
         let np = words[4]
-        let node_base = u32(self.tree_nodes.len()) / (NODE_TEXELS * 4)
+        let node_base = u32(self.tree_nodes.len()) / 4
         let cell_base = u32(self.tree_cells.len())
-        self.tree_nodes.reserve_exact(nn * NODE_TEXELS * 4)
+        self.tree_nodes.reserve_exact(nt * 4)
         self.tree_cells.reserve_exact(nc + ns)
         var at = TREE_HEAD
-        for j in 0..(nn * NODE_TEXELS * 4) {
+        for j in 0..(nt * 4) {
             self.tree_nodes.push(words[at + j])
         }
-        at += nn * NODE_TEXELS * 4
+        at += nt * 4
         for j in 0..np {
             let pw = words[at + j]
             self.plane_list.push(pack_analytic(analytic_what(pw), node_base + analytic_node(pw)))
@@ -2047,7 +2043,7 @@ impl Store {
         self.tree_words[o + 6] = n.z
         self.tree_words[o + 7] = cell_base
         self.trees_sent = false
-        self.tree_size[k] = nc + ns + nn * NODE_TEXELS * 4
+        self.tree_size[k] = nc + ns + nt * 4
         // (Its things are drawn once these are baked: `kind_ready`.)
         self.pins_left[k] = pins
         self.pin_frame[k] = self.frame
@@ -2304,19 +2300,21 @@ impl Store {
         tree_moved(mut words, a)
         let samples = self.tree_kept(k, words)
         if self.kind_transmits[k] {
-            let nn = words[1]
+            let nt = words[1]
             let nc = words[2]
             let ns = words[3]
             let np = words[4]
-            let cells_at = TREE_HEAD + nn * NODE_TEXELS * 4 + np
+            let cells_at = TREE_HEAD + nt * 4 + np
             var any_trans = false
             for c in 0..(nc + ns) {
                 if !any_trans {
                     let cw = words[cells_at + c]
                     let tag = cw >> 28
                     let idx = cw & 0x0FFFFFFF
-                    if tag != EMPTY && tag != SPLIT && idx < nn {
-                        let o = TREE_HEAD + idx * NODE_TEXELS * 4
+                    if tag == SAMPLES {
+                        any_trans = true
+                    } else if tag != EMPTY && tag != SPLIT && idx < nt {
+                        let o = TREE_HEAD + idx * 4
                         if bitcast_f32(words[o + 13]) > 0.01 {
                             any_trans = true
                         } else {
@@ -2918,7 +2916,7 @@ impl Store {
                     var cell_d: Vec<f32> = Vec::new()
                     for c in 0..(n.x * n.y * n.z) {
                         let cw = self.tree_cells[first + c]
-                        cell_d.push(if cw >> 28 == EMPTY { bitcast_f32(self.tree_nodes[(cw & 0x0FFFFFFF) * NODE_TEXELS * 4 + 3]) } else { -1.0 })
+                        cell_d.push(if cw >> 28 == EMPTY { bitcast_f32(self.tree_nodes[(cw & 0x0FFFFFFF) * 4 + 3]) } else { -1.0 })
                     }
                     let beam = beam_clearance(n, cell_d, w)
                     for c in 0..(n.x * n.y * n.z) {
@@ -2954,7 +2952,7 @@ impl Store {
                             let c = x + (y + z * n.y) * n.x
                             let cw = self.tree_cells[first + c]
                             if cw >> 28 == EMPTY {
-                                var near = bitcast_f32(self.tree_nodes[(cw & 0x0FFFFFFF) * NODE_TEXELS * 4 + 3])
+                                var near = bitcast_f32(self.tree_nodes[(cw & 0x0FFFFFFF) * 4 + 3])
                                 // (A next cell out of the grid holds nothing.)
                                 if sx == 2 && x + 1 < n.x {
                                     near = min(near, bitcast_f32(self.clear_words[base + c + 1]))
