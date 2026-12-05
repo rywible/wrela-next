@@ -1407,3 +1407,51 @@ fn simd4_ray_jet_and_bernstein3_match_exact_geometry() {
     let (h3, t3) = c3.intersect_ray(vec3(0.5, 2.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(-1.0), vec3(1.0))
     assert(h3 && abs(t3 - 1.9375) < 1.0e-4, f"expected bernstein3 inflection hit at t=1.9375, got h3={h3} t3={t3}")
 }
+
+// =================================================================================================
+// Phase 7: 4D Space-Time Field Compilation — Level-Set Surface Velocity, Diffeomorphic Warp
+// Bounds, and 4D Continuous Collision Detection (`docs/plans/compiler-frontier.md` §14).
+// =================================================================================================
+
+/// Exact implicit level-set motion velocity (`Theory.Motion.surface_velocity_level_set`):
+/// `v(p) = -(df/dt) / max(||grad f||^2, eps) * grad f`, satisfying `df/dt + dot(grad f, v) == 0`.
+pub fn surface_velocity(grad_f: vec3, df_dt: f32) -> vec3 {
+    let g2 = dot(grad_f, grad_f)
+    if g2 <= 1.0e-10 {
+        return vec3(0.0)
+    }
+    grad_f * (-df_dt / g2)
+}
+
+/// Sound warp pullback bound for an immutable parametric body Tape `f(p, pose) = f0(Phi_inv(p, pose))`
+/// (`Theory.Motion.warp_jacobian_lipschitz`): rest-space bricks & Bernstein surrogates stay cached
+/// in canonical `p'` coordinates and sphere-trace steps divide by `inv_jacobian_lip`.
+pub struct WarpBound: Copy + GpuData {
+    pub inv_jacobian_lip: f32,
+    pub is_diffeo: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+impl WarpBound {
+    pub fn rigid() -> WarpBound {
+        WarpBound { inv_jacobian_lip: 1.0, is_diffeo: 1, pad0: 0, pad1: 0 }
+    }
+
+    pub fn diffeo(inv_jacobian_lip: f32) -> WarpBound {
+        WarpBound { inv_jacobian_lip: max(inv_jacobian_lip, 1.0), is_diffeo: 1, pad0: 0, pad1: 0 }
+    }
+
+    /// Sound world-space sphere-trace reach from a rest-space distance `d_rest`.
+    pub fn safe_step(self, d_rest: f32) -> f32 {
+        d_rest / max(self.inv_jacobian_lip, 1.0)
+    }
+}
+
+/// Result of 4D continuous collision detection (`std::derive::ccd4`).
+pub struct Ccd4Hit: Copy {
+    pub hit: bool,
+    pub toi: f32,
+    pub point: vec3,
+    pub steps: u32,
+}

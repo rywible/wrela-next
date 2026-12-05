@@ -62,6 +62,7 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_bvh_skip_soundness(),
         validate_cell_egraph_resaturation(),
         validate_bernstein_bezier_clip(),
+        validate_spacetime_ccd4(),
     ]
 }
 
@@ -969,6 +970,94 @@ fn validate_bernstein_bezier_clip() -> PassValidationResult {
     PassValidationResult {
         pass_name: "derive::bernstein::bezier_clip".into(),
         cases_checked: cases,
+        max_abs_err: max_err,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+fn validate_spacetime_ccd4() -> PassValidationResult {
+    use crate::derive::spacetime::{Box4D, ccd4_branch_and_bound, surface_velocity};
+    let mut max_err = 0.0f64;
+    for i in 0..256 {
+        let a = (i as f32) * 0.13;
+        let g = [a.cos(), 0.7 * (a * 1.7).sin() + 0.5, a.sin()];
+        let df_dt = -2.3 * (a * 0.9).cos();
+        let v = surface_velocity(g, df_dt);
+        let resid = (df_dt + g[0] * v[0] + g[1] * v[1] + g[2] * v[2]).abs() as f64;
+        max_err = max_err.max(resid);
+        if resid > 1e-5 {
+            return PassValidationResult {
+                pass_name: "derive::spacetime::warp_and_ccd4".into(),
+                cases_checked: i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("surface_velocity residual {resid}")),
+            };
+        }
+    }
+    let dt = 0.0166f32;
+    for i in 0..512 {
+        let ra = 0.04f32;
+        let rb = 0.04f32;
+        let va = 60.0 + (i as f32) * 0.1;
+        let vb = -60.0 - ((i % 37) as f32) * 0.5;
+        let t_cross = dt * (0.15 + 0.7 * ((i % 97) as f32 / 97.0));
+        let a0 = -va * t_cross;
+        let b0 = -vb * t_cross;
+        let rel_v = (va - vb).abs();
+        let t_true = (t_cross - (ra + rb) / rel_v).max(0.0);
+        let res = ccd4_branch_and_bound(
+            Box4D { lo: [-2.0, -0.5, -0.5, 0.0], hi: [2.0, 0.5, 0.5, dt] },
+            0.0004,
+            0.015,
+            va.abs().max(vb.abs()),
+            4096,
+            |p, t| {
+                let da = ((p[0] - (a0 + va * t)).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt() - ra;
+                let db = ((p[0] - (b0 + vb * t)).powi(2) + p[1] * p[1] + p[2] * p[2]).sqrt() - rb;
+                da.max(db)
+            },
+            |b| {
+                let mid = [
+                    0.5 * (b.lo[0] + b.hi[0]),
+                    0.5 * (b.lo[1] + b.hi[1]),
+                    0.5 * (b.lo[2] + b.hi[2]),
+                ];
+                let r_sp = ((0.5 * (b.hi[0] - b.lo[0])).powi(2)
+                    + (0.5 * (b.hi[1] - b.lo[1])).powi(2)
+                    + (0.5 * (b.hi[2] - b.lo[2])).powi(2))
+                .sqrt();
+                let tm = 0.5 * (b.lo[3] + b.hi[3]);
+                let ht = 0.5 * (b.hi[3] - b.lo[3]);
+                let da = ((mid[0] - (a0 + va * tm)).powi(2) + mid[1] * mid[1] + mid[2] * mid[2])
+                    .sqrt()
+                    - ra
+                    - r_sp
+                    - va.abs() * ht;
+                let db = ((mid[0] - (b0 + vb * tm)).powi(2) + mid[1] * mid[1] + mid[2] * mid[2])
+                    .sqrt()
+                    - rb
+                    - r_sp
+                    - vb.abs() * ht;
+                da.max(db)
+            },
+        );
+        let err = (res.toi - t_true).abs() as f64;
+        max_err = max_err.max(err);
+        if !res.hit || err > 1e-3 {
+            return PassValidationResult {
+                pass_name: "derive::spacetime::warp_and_ccd4".into(),
+                cases_checked: 256 + i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("ccd4 err hit={} err={err}", res.hit)),
+            };
+        }
+    }
+    PassValidationResult {
+        pass_name: "derive::spacetime::warp_and_ccd4".into(),
+        cases_checked: 768,
         max_abs_err: max_err,
         passed: true,
         failure_detail: None,
