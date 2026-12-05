@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 /// The most passes a loop is unrolled for, and the most statements its copies may come to.
 const MOST_PASSES: u32 = 16;
-const MOST_STATEMENTS: usize = 2000;
+const MOST_STATEMENTS: usize = 600;
 
 /// Unrolls `f`'s loops that qualify (see the module docs).
 pub(crate) fn unroll(m: &Module, f: &mut Function) {
@@ -142,6 +142,13 @@ fn calls(b: &[Stmt]) -> bool {
     found
 }
 
+/// Whether `b` contains a nested loop (never unroll an outer raymarch loop around an octree walk).
+fn has_loop(b: &[Stmt]) -> bool {
+    let mut found = false;
+    visit::walk(b, &mut |s| found |= matches!(s, Stmt::Loop { .. }));
+    found
+}
+
 /// How many times the loop runs at most, if it qualifies, its test's index in its body, and
 /// whether it may leave sooner by a `break` of its own; `before` is the code before it in its
 /// block.
@@ -151,10 +158,9 @@ fn plan(
     continuing: &Block,
     consts: &HashMap<ValueId, Const>,
 ) -> Option<(u32, usize, bool)> {
-    // A loop that calls a function stays a loop: the calls left after flattening are to big
-    // functions (`opt::outlined`), which a browser's shader compiler copies into each place
-    // they're called, so a copy per pass would cost far more to compile than the loop runs.
-    if calls(body) || calls(continuing) {
+    // A loop that calls a function or encloses an inner loop stays a loop: unrolling it would
+    // duplicate octree/marcher bodies 8x-16x and blow up WGSL compile time and I-cache pressure.
+    if calls(body) || calls(continuing) || has_loop(body) || has_loop(continuing) {
         return None;
     }
     // Counted (`crate::counted`), from a known start, and leaving only at its test.

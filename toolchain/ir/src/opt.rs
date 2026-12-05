@@ -1315,12 +1315,20 @@ fn specialize_uniform_calls(m: &mut Module) -> Vec<bool> {
             .iter()
             .enumerate()
             .filter_map(|(k, a)| match a {
-                Arg::Value(v) if big(k) => loads.get(v).map(|p| (k, p.clone())),
+                Arg::Value(v) if big(k) && callee.params.get(k).is_some_and(|p| !p.by_ref) => {
+                    loads.get(v).map(|p| (k, p.clone()))
+                }
+                Arg::Place(p)
+                    if !p.has_index()
+                        && read_only(m, p)
+                        && callee.params.get(k).is_some_and(|par| par.by_ref && !par.mutable) =>
+                {
+                    Some((k, p.clone()))
+                }
                 _ => None,
             })
             .collect();
-        let by_value = spec.iter().all(|(k, _)| callee.params.get(*k).is_some_and(|p| !p.by_ref));
-        (!spec.is_empty() && by_value).then_some((g.index(), spec))
+        (!spec.is_empty()).then_some((g.index(), spec))
     };
     // The values that are uniform data at a fixed place: a load, a struct's field of one, or
     // a load from a local that holds one (a parameter kept in a local: stored once, whole, and
@@ -1388,8 +1396,14 @@ fn specialize_uniform_calls(m: &mut Module) -> Vec<bool> {
                 }
                 // By-reference parameters are places, named by number too.
                 s.for_each_place_mut(&mut |p| {
-                    if let PlaceRoot::Param(j) = &mut p.root {
-                        *j = kept(*j);
+                    if let PlaceRoot::Param(j) = p.root {
+                        if let Some((_, repl)) = k.1.iter().find(|(i, _)| *i as u32 == j) {
+                            let mut new_p = repl.clone();
+                            new_p.path.extend(p.path.iter().cloned());
+                            *p = new_p;
+                        } else {
+                            p.root = PlaceRoot::Param(kept(j));
+                        }
                     }
                 });
             });
@@ -1459,14 +1473,14 @@ fn uniform_loads(
 /// The size of an entry point inlined whole, in statements, past which functions that take
 /// few arguments stay calls. M1's fields are at most half of it; sketch 02's shaders and the
 /// wolf's are over (up to twelve times), and would be MBs of WGSL.
-const INLINE_LIMIT: usize = 16000;
+const INLINE_LIMIT: usize = 3500;
 
 /// The size of a flattened module (`flattened_size`), in statements, past which functions given
 /// uniform data are specialized to it (`specialize_uniform_calls`): a 70-part creature's
 /// realization and shading (31,000 to 79,000 statements), whose WGSL was up to nine times the
 /// 256 KiB budget. Below it (the herd's, at most 15,300), specialized calls cost the vertex pass
 /// a fifth of its time, kept as calls where they were inlined.
-const SPECIALIZE_LIMIT: usize = 25000;
+const SPECIALIZE_LIMIT: usize = 5000;
 
 /// Which functions stay calls (see `outlined`), with small arguments' functions too if
 /// `small_calls`; and the biggest entry point's size with what it inlines. `order` and `calls`
@@ -1532,6 +1546,24 @@ fn outlined_with(
                     Expr::Builtin(b, _) if !matches!(b, Builtin::Min | Builtin::Max) => {
                         has_math = true;
                     }
+                    Expr::Texture(op, ..)
+                        if small_calls
+                            && !matches!(
+                                op,
+                                TextureOp::Sample
+                                    | TextureOp::SampleBias
+                                    | TextureOp::SampleCompare
+                            ) =>
+                    {
+                        has_math = true;
+                    }
+                    Expr::ArrayLength(p)
+                        if small_calls
+                            && matches!(p.root, PlaceRoot::Resource(_))
+                            && read_only(m, p) =>
+                    {
+                        has_math = true;
+                    }
                     Expr::EntryInput(_)
                     | Expr::Barrier
                     | Expr::Subgroup(..)
@@ -1551,9 +1583,12 @@ fn outlined_with(
                     // A by-reference parameter is the caller's place, which the caller's call
                     // checks (a kept function has none: `signature`).
                     PlaceRoot::Param(_) => {}
-                    // A copy specialized to uniform data reads it (`specialize_uniform_calls`).
+                    // A copy specialized to uniform/storage-read data reads it directly from
+                    // module-scope WGSL bindings (`specialize_uniform_calls`).
                     PlaceRoot::Resource(_)
-                        if small_calls && matches!(e, Expr::Load(_)) && read_only(m, p) =>
+                        if small_calls
+                            && matches!(e, Expr::Load(_) | Expr::ArrayLength(_))
+                            && read_only(m, p) =>
                     {
                         has_math = true;
                     }

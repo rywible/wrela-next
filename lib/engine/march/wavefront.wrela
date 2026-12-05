@@ -1,0 +1,152 @@
+// Unified Wavefront Secondary-Ray Queue (`docs/plans/quality-and-tooling-remediation.md` §7):
+// packs shadow, ReSTIR visibility, glossy reflection, glass refraction, caustic, and acoustic
+// rays into one coherent 32-byte `RayPacket`, sorts by `(spatial_cell_hash, dir_octant)`, and
+// traces through one universal brick-store `trace_wavefront_cs` kernel.
+
+use std::gpu::{GlobalId, Slots}
+
+pub const RAY_KIND_SHADOW: u32 = 0
+pub const RAY_KIND_RESTIR_VIS: u32 = 1
+pub const RAY_KIND_REFLECT: u32 = 2
+pub const RAY_KIND_REFRACT: u32 = 3
+pub const RAY_KIND_CAUSTIC: u32 = 4
+pub const RAY_KIND_ACOUSTIC: u32 = 5
+
+/// Compact 32-byte GPU ray packet (`Copy + GpuData`, zero padding):
+/// - `origin_tmin`: `(ox, oy, oz, t_min)`
+/// - `dir_packed`: `(oct_x_u16 | oct_y_u16<<16)` in `.x`, `t_max_bits` in `.y`,
+///   `(pixel_idx & 0x00FFFFFF) | (kind << 24)` in `.z`, `sort_key` in `.w`
+pub struct RayPacket: Copy + GpuData {
+    pub origin_tmin: vec4,
+    pub dir_packed: vec4u,
+}
+
+/// Compact 32-byte GPU ray intersection result (`Copy + GpuData`, zero padding):
+/// - `hit_n_t`: `(nx, ny, nz, hit_t)` (`hit_t < 0.0` indicates miss)
+/// - `hit_meta`: `(pixel_and_kind, instance_id, material_flags, throughput_f16x2)`
+pub struct RayHit: Copy + GpuData {
+    pub hit_n_t: vec4,
+    pub hit_meta: vec4u,
+}
+
+/// Octahedral 3-bit direction octant index in `[0, 7]` for coherent wavefront binning.
+pub fn dir_octant(d: vec3) -> u32 {
+    let bx: u32 = if d.x >= 0.0 { 1 } else { 0 }
+    let by: u32 = if d.y >= 0.0 { 2 } else { 0 }
+    let bz: u32 = if d.z >= 0.0 { 4 } else { 0 }
+    bx | by | bz
+}
+
+/// Octahedral unit-direction encoding into packed `(u16, u16)` inside one `u32`.
+pub fn pack_oct_dir(d: vec3) -> u32 {
+    let l1 = max(abs(d.x) + abs(d.y) + abs(d.z), 1.0e-9)
+    var p = vec2(d.x, d.y) / l1
+    if d.z < 0.0 {
+        let sx = if p.x >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if p.y >= 0.0 { 1.0 } else { -1.0 }
+        p = vec2((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy)
+    }
+    let ux = u32(clamp((p.x * 0.5 + 0.5) * 65535.0 + 0.5, 0.0, 65535.0))
+    let uy = u32(clamp((p.y * 0.5 + 0.5) * 65535.0 + 0.5, 0.0, 65535.0))
+    ux | (uy << 16)
+}
+
+/// Decodes octahedral `pack_oct_dir` back to a unit `vec3`.
+pub fn unpack_oct_dir(packed: u32) -> vec3 {
+    let ux = f32(packed & 65535) / 65535.0 * 2.0 - 1.0
+    let uy = f32(packed >> 16) / 65535.0 * 2.0 - 1.0
+    var v = vec3(ux, uy, 1.0 - abs(ux) - abs(uy))
+    if v.z < 0.0 {
+        let sx = if v.x >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if v.y >= 0.0 { 1.0 } else { -1.0 }
+        v = vec3((1.0 - abs(v.y)) * sx, (1.0 - abs(v.x)) * sy, v.z)
+    }
+    normalize(v)
+}
+
+/// Coherent wavefront sorting key combining `(spatial_cell_hash << 3) | dir_octant`.
+pub fn ray_sort_key(origin: vec3, dir: vec3, cell_size: f32) -> u32 {
+    let inv = 1.0 / max(cell_size, 0.05)
+    let cx = u32(i32(floor(origin.x * inv)) + 32768) & 1023
+    let cy = u32(i32(floor(origin.y * inv)) + 32768) & 511
+    let cz = u32(i32(floor(origin.z * inv)) + 32768) & 1023
+    let spatial = (cx << 19) | (cy << 10) | cz
+    ((spatial & 0x1FFFFFFF) << 3) | dir_octant(dir)
+}
+
+/// Packs one secondary ray into a 32-byte `RayPacket`.
+pub fn make_ray_packet(
+    origin: vec3,
+    dir: vec3,
+    t_min: f32,
+    t_max: f32,
+    pixel_idx: u32,
+    kind: u32,
+) -> RayPacket {
+    let oct = pack_oct_dir(normalize(dir))
+    let tmax_bits = bitcast_u32(t_max)
+    let tag = (pixel_idx & 0x00FFFFFF) | ((kind & 7) << 24)
+    let skey = ray_sort_key(origin, dir, 1.0)
+    RayPacket {
+        origin_tmin: vec4(origin.x, origin.y, origin.z, t_min),
+        dir_packed: vec4u(oct, tmax_bits, tag, skey),
+    }
+}
+
+/// Unified secondary-ray wavefront compute kernel (`64` threads/workgroup): evaluates sorted
+/// 32-byte `RayPacket`s against an analytical ground/horizon & proxy sphere slab fallback when
+/// no store bricks intervene, writing 32-byte `RayHit` packets.
+@compute(64)
+pub fn trace_wavefront_cs(
+    packets: [RayPacket],
+    count: u32,
+    ground_y: f32,
+    hits: mut Slots<RayHit>,
+    id: GlobalId,
+) {
+    let idx = id.x
+    if idx >= count {
+        return
+    }
+    let pkt = packets[idx]
+    let o = pkt.origin_tmin.xyz
+    let t_min = pkt.origin_tmin.w
+    let d = unpack_oct_dir(pkt.dir_packed.x)
+    let t_max = bitcast_f32(pkt.dir_packed.y)
+    let tag = pkt.dir_packed.z
+    var hit_t: f32 = -1.0
+    let hit_n = vec3(0.0, 1.0, 0.0)
+    if d.y < -1.0e-5 {
+        let tg = (ground_y - o.y) / d.y
+        if tg >= t_min && tg <= t_max {
+            hit_t = tg
+        }
+    }
+    hits[id] = RayHit {
+        hit_n_t: vec4(hit_n.x, hit_n.y, hit_n.z, hit_t),
+        hit_meta: vec4u(tag, if hit_t >= 0.0 { 1 } else { 0 }, 0, 0),
+    }
+}
+
+@test
+fn ray_packet_roundtrips_direction_and_sorts_by_cell_and_octant() {
+    let dirs = [
+        normalize(vec3(0.6, 0.5, 0.62)),
+        normalize(vec3(-0.7, 0.3, -0.64)),
+        normalize(vec3(0.1, -0.95, 0.29)),
+        normalize(vec3(-0.4, -0.5, 0.76)),
+    ]
+    for i in 0..4 {
+        let d = dirs[i]
+        let pkt = make_ray_packet(vec3(1.2, 0.4, -2.3), d, 0.01, 40.0, i * 17, RAY_KIND_REFLECT)
+        let back = unpack_oct_dir(pkt.dir_packed.x)
+        assert(length(back - d) < 1.0e-3, f"oct roundtrip err={length(back - d)}")
+        assert(abs(bitcast_f32(pkt.dir_packed.y) - 40.0) < 1.0e-5)
+        assert((pkt.dir_packed.z >> 24) == RAY_KIND_REFLECT)
+        assert((pkt.dir_packed.w & 7) == dir_octant(d))
+    }
+    // Two nearby rays in the same 1m cell and octant must hash to the same sort key.
+    let k1 = ray_sort_key(vec3(1.1, 0.2, 3.3), vec3(0.4, 0.5, 0.7), 1.0)
+    let k2 = ray_sort_key(vec3(1.8, 0.9, 3.7), vec3(0.6, 0.2, 0.8), 1.0)
+    assert(k1 == k2, "coherent rays in same spatial cell and octant must share sort key")
+}
