@@ -49,6 +49,124 @@ pub struct RateOptStats {
     pub quad_coarsened: usize,
     /// Expensive `Rate::Workgroup` pure subgraphs detected.
     pub workgroup_candidates: usize,
+    /// Divergent heavy loops / Tape dispatches flagged for warp lane compaction.
+    pub warp_compaction_sites: usize,
+}
+
+/// Phase 11 (§18): Fine-grained lane divergence lattice for GPU shaders & Tape dispatches.
+/// `Uniform < Workgroup < Subgroup < CoherentSpatial < Divergent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Divergence {
+    Uniform = 0,
+    Workgroup = 1,
+    Subgroup = 2,
+    CoherentSpatial = 3,
+    Divergent = 4,
+}
+
+impl Divergence {
+    #[inline]
+    pub fn join(self, other: Self) -> Self {
+        self.max(other)
+    }
+
+    /// Maps an execution [`Rate`] onto its corresponding divergence lattice point.
+    #[inline]
+    pub fn from_rate(rate: Rate) -> Self {
+        match rate {
+            Rate::Const | Rate::Build | Rate::Kind | Rate::Command => Divergence::Uniform,
+            Rate::Workgroup => Divergence::Workgroup,
+            Rate::Subgroup => Divergence::Subgroup,
+            Rate::Quad | Rate::RayInvariant => Divergence::CoherentSpatial,
+            Rate::Invocation => Divergence::Divergent,
+        }
+    }
+}
+
+/// A planned subgroup/workgroup lane-compaction site ahead of a heavy divergent loop or branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarpCompactionSite {
+    pub stmt_index: usize,
+    pub divergence: Divergence,
+    pub body_cost: u64,
+    pub use_subgroup_ballot: bool,
+}
+
+/// Analyzes `f` under the [`Divergence`] lattice and plans automatic warp/workgroup lane
+/// compaction sites before heavy divergent loops or branches (cost >= `min_body_cost`).
+pub fn plan_warp_compaction(
+    m: &Module,
+    f: &Function,
+    enable_subgroups: bool,
+    min_body_cost: u64,
+) -> Vec<WarpCompactionSite> {
+    let inputs = m
+        .entry_points
+        .iter()
+        .find(|e| m.functions.get(e.function.index()).is_some_and(|ef| ef.name == f.name))
+        .map(|e| e.inputs.as_slice())
+        .unwrap_or(&[]);
+    let facts = ValueFactMap::analyze(m, f, inputs);
+    let mut sites = Vec::new();
+
+    fn block_cost(b: &Block) -> u64 {
+        let mut c = 0u64;
+        for s in b {
+            match s {
+                Stmt::Let(_, e) | Stmt::Eval(e) => c = c.saturating_add(expr_cost(e)),
+                Stmt::If { then, else_, .. } => {
+                    c = c.saturating_add(block_cost(then)).saturating_add(block_cost(else_));
+                }
+                Stmt::Loop { body, continuing, .. } => {
+                    c = c.saturating_add(
+                        block_cost(body).saturating_add(block_cost(continuing)).saturating_mul(4),
+                    );
+                }
+                _ => {}
+            }
+        }
+        c
+    }
+
+    for (idx, s) in f.body.iter().enumerate() {
+        match s {
+            Stmt::If { cond, then, else_, .. } => {
+                let div = Divergence::from_rate(facts.rate_of(*cond));
+                let cost = block_cost(then).max(block_cost(else_));
+                if div >= Divergence::Divergent && cost >= min_body_cost {
+                    sites.push(WarpCompactionSite {
+                        stmt_index: idx,
+                        divergence: div,
+                        body_cost: cost,
+                        use_subgroup_ballot: enable_subgroups,
+                    });
+                }
+            }
+            Stmt::Loop { iter_args, body, continuing, .. } => {
+                let mut div = Divergence::Uniform;
+                for &(init, _) in iter_args {
+                    div = div.join(Divergence::from_rate(facts.rate_of(init)));
+                }
+                // Check any internal branch condition inside the loop body.
+                for st in body {
+                    if let Stmt::If { cond, .. } = st {
+                        div = div.join(Divergence::from_rate(facts.rate_of(*cond)));
+                    }
+                }
+                let cost = block_cost(body).saturating_add(block_cost(continuing)).saturating_mul(4);
+                if div >= Divergence::Divergent && cost >= min_body_cost {
+                    sites.push(WarpCompactionSite {
+                        stmt_index: idx,
+                        divergence: div,
+                        body_cost: cost,
+                        use_subgroup_ballot: enable_subgroups,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    sites
 }
 
 /// Per-rate breakdown of static operation cost and SSA values for `wrela profile --rates`.
@@ -217,6 +335,9 @@ pub fn optimize_rates(m: &mut Module, f: &mut Function, cfg: &RateOptConfig) -> 
     if cfg.enable_quad_coarsening {
         stats.quad_coarsened = coarsen_quad_subexpressions(m, f, &facts, cfg);
     }
+
+    // 5. Phase 11 (§18): Divergence lattice & warp lane-compaction site planning.
+    stats.warp_compaction_sites = plan_warp_compaction(m, f, cfg.enable_subgroups, 16).len();
 
     stats
 }
@@ -857,5 +978,44 @@ mod tests {
         assert_eq!(audits.len(), 1);
         assert!(audits[0].total_cost > 0);
         assert!(audits[0].format_line().contains("shade"));
+    }
+
+    #[test]
+    fn divergence_lattice_plans_warp_compaction_for_heavy_divergent_loops() {
+        assert!(Divergence::Uniform < Divergence::Workgroup);
+        assert!(Divergence::Workgroup < Divergence::Subgroup);
+        assert!(Divergence::Subgroup < Divergence::CoherentSpatial);
+        assert!(Divergence::CoherentSpatial < Divergence::Divergent);
+        assert_eq!(Divergence::Workgroup.join(Divergence::Subgroup), Divergence::Subgroup);
+
+        let mut m = Module::default();
+        let f32t = m.types.f32();
+        let bt = m.types.bool();
+        let mut f = Function::new("divergent_tape", vec![Param::value("x", f32t)], Some(f32t));
+        let mut body = Vec::new();
+        let x = f.let_(&mut body, f32t, Expr::Param(0));
+        let z = f.let_(&mut body, f32t, Expr::Const(Const::F32(0.0)));
+        let cond = f.let_(&mut body, bt, Expr::Binary(BinOp::Gt, x, z));
+        let res = f.new_value(f32t);
+        let mut tb = Vec::new();
+        // Heavy divergent branch (multiple transcendentals >= cost 16).
+        let s1 = f.let_(&mut tb, f32t, Expr::Builtin(Builtin::Sin, vec![x]));
+        let s2 = f.let_(&mut tb, f32t, Expr::Builtin(Builtin::Cos, vec![s1]));
+        let s3 = f.let_(&mut tb, f32t, Expr::Builtin(Builtin::Exp, vec![s2]));
+        let s4 = f.let_(&mut tb, f32t, Expr::Builtin(Builtin::Sqrt, vec![s3]));
+        let s5 = f.let_(&mut tb, f32t, Expr::Builtin(Builtin::Log, vec![s4]));
+        tb.push(Stmt::Yield(vec![s5]));
+        let mut eb = Vec::new();
+        eb.push(Stmt::Yield(vec![z]));
+        body.push(Stmt::If { cond, then: tb, else_: eb, results: vec![res] });
+        body.push(Stmt::Return(Some(res)));
+        f.body = body;
+        m.add_function(f);
+
+        let sites = plan_warp_compaction(&m, &m.functions[0], true, 16);
+        assert_eq!(sites.len(), 1, "expected 1 divergent compaction site: {sites:?}");
+        assert_eq!(sites[0].divergence, Divergence::Divergent);
+        assert!(sites[0].use_subgroup_ballot);
+        assert!(sites[0].body_cost >= 16);
     }
 }

@@ -464,6 +464,71 @@ fn compute_pair_id(struct_name: &str, fields: &[DeltaField]) -> [u8; 32] {
     id
 }
 
+/// Phase 11 (§18): Kinematic state of a replicated entity with compiler-derived SI velocity
+/// upper bound (`max_speed_mps`, in `m/s`) and bounding radius (`radius_m`, in `m`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityKinematics {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub max_speed_mps: f32,
+    pub radius_m: f32,
+}
+
+/// Phase 11 (§18): Causal Light-Cone spatial interest volume combining observer reach,
+/// SI velocity upper bounds, and replication horizon `dt_s`.
+///
+/// Any entity `e` whose minimum possible separation from the observer over `[0, dt_s]` exceeds
+/// `0` is mathematically guaranteed NOT to causally interact with or enter the observer's
+/// interaction cone during that interval and can be culled from server->client delta packets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CausalLightCone {
+    pub observer_pos: [f32; 3],
+    pub observer_max_speed_mps: f32,
+    pub interaction_radius_m: f32,
+    pub horizon_dt_s: f32,
+}
+
+impl CausalLightCone {
+    /// Returns `true` iff `e` can enter the observer's causal light-cone within `horizon_dt_s`.
+    #[inline]
+    pub fn may_interact(&self, e: &EntityKinematics) -> bool {
+        let dx = e.pos[0] - self.observer_pos[0];
+        let dy = e.pos[1] - self.observer_pos[1];
+        let dz = e.pos[2] - self.observer_pos[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let max_closing =
+            (self.observer_max_speed_mps.max(0.0) + e.max_speed_mps.max(0.0)) * self.horizon_dt_s.max(0.0);
+        let reach = self.interaction_radius_m.max(0.0) + e.radius_m.max(0.0) + max_closing;
+        dist <= reach
+    }
+
+    /// Filters `entities` down to only those inside the causal light cone (zero false negatives).
+    pub fn cull_interest(&self, entities: &[EntityKinematics]) -> Vec<u32> {
+        entities.iter().filter(|e| self.may_interact(e)).map(|e| e.id).collect()
+    }
+}
+
+/// Predictive dead-reckoning bound check: returns `true` when linear extrapolation
+/// `pred = pos + vel * dt` stays within `tolerance_m` of `actual_pos`, allowing the server to
+/// suppress redundant transform delta updates while guaranteeing bounded client error.
+#[inline]
+pub fn dead_reckon_within_bound(
+    prev_pos: [f32; 3],
+    prev_vel: [f32; 3],
+    dt_s: f32,
+    actual_pos: [f32; 3],
+    tolerance_m: f32,
+) -> bool {
+    let px = prev_pos[0] + prev_vel[0] * dt_s;
+    let py = prev_pos[1] + prev_vel[1] * dt_s;
+    let pz = prev_pos[2] + prev_vel[2] * dt_s;
+    let ex = actual_pos[0] - px;
+    let ey = actual_pos[1] - py;
+    let ez = actual_pos[2] - pz;
+    ex * ex + ey * ey + ez * ez <= tolerance_m * tolerance_m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +698,31 @@ mod tests {
             ratio >= 4.0,
             "expected >= 4x delta compression across 10k ticks, got {ratio:.2}x ({total_delta_bytes} B vs {total_raw_bytes} B)"
         );
+    }
+
+    #[test]
+    fn causal_light_cone_culling_never_misses_interactions_and_dead_reckoning_suppresses_steady_motion() {
+        let cone = CausalLightCone {
+            observer_pos: [0.0, 0.0, 0.0],
+            observer_max_speed_mps: 12.0,
+            interaction_radius_m: 40.0,
+            horizon_dt_s: 0.5,
+        };
+        let entities = vec![
+            // Nearby fighter: clearly inside cone.
+            EntityKinematics { id: 1, pos: [15.0, 0.0, 0.0], vel: [-5.0, 0.0, 0.0], max_speed_mps: 10.0, radius_m: 1.0 },
+            // Fast projectile at 65m moving toward observer at 60 m/s: reach = 40 + 0.5 + (12+60)*0.5 = 76.5m -> KEPT!
+            EntityKinematics { id: 2, pos: [65.0, 0.0, 0.0], vel: [-60.0, 0.0, 0.0], max_speed_mps: 60.0, radius_m: 0.5 },
+            // Distant pedestrian at 120m with max speed 8 m/s: reach = 40 + 1 + (12+8)*0.5 = 51m -> CULLED!
+            EntityKinematics { id: 3, pos: [120.0, 0.0, 0.0], vel: [-8.0, 0.0, 0.0], max_speed_mps: 8.0, radius_m: 1.0 },
+            // Distant building at 250m stationary -> CULLED!
+            EntityKinematics { id: 4, pos: [0.0, 0.0, 250.0], vel: [0.0; 3], max_speed_mps: 0.0, radius_m: 8.0 },
+        ];
+        let kept = cone.cull_interest(&entities);
+        assert_eq!(kept, vec![1, 2], "fast closing projectile kept, causally unreachable entities culled");
+
+        // Dead-reckoning suppresses updates during steady motion and triggers immediately on turn.
+        assert!(dead_reckon_within_bound([10.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.05, [10.2, 0.0, 0.0], 0.01));
+        assert!(!dead_reckon_within_bound([10.0, 0.0, 0.0], [4.0, 0.0, 0.0], 0.05, [10.2, 0.25, 0.0], 0.01));
     }
 }

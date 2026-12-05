@@ -60,6 +60,7 @@ mod unroll;
 mod verify;
 pub mod verify_opt;
 pub mod visit;
+pub mod vram_alias;
 pub mod work;
 pub mod workgroup;
 

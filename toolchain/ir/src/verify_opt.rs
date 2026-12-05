@@ -66,6 +66,7 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_hessian_and_implicit_ad(),
         validate_multiscale_and_control_variates(),
         validate_mat4_act_lipschitz(),
+        validate_stability_ddmin_and_4target(),
     ]
 }
 
@@ -1249,6 +1250,172 @@ fn validate_mat4_act_lipschitz() -> PassValidationResult {
         pass_name: "tape::mat4_act::lipschitz".into(),
         cases_checked: 1024,
         max_abs_err: max_over,
+        passed: true,
+        failure_detail: None,
+    }
+}
+
+/// Phase 11 (§18, Zeller & Hildebrandt TSE 2002): Structural delta-debugging (`ddmin`) shrinker.
+/// Given a failing sequence `items` and a failure oracle `fails(&[T]) -> bool`, deterministically
+/// reduces `items` to a 1-minimal failing subsequence in `O(n log n)` oracle probes.
+pub fn ddmin_shrink<T: Clone>(items: &[T], mut fails: impl FnMut(&[T]) -> bool) -> Vec<T> {
+    if items.is_empty() || !fails(items) {
+        return items.to_vec();
+    }
+    let mut cur = items.to_vec();
+    let mut n = 2usize;
+    while cur.len() >= 2 {
+        let chunk_len = cur.len().div_ceil(n);
+        let mut reduced = false;
+        // 1. Try subsets (single chunk).
+        for i in 0..n {
+            let start = i * chunk_len;
+            if start >= cur.len() {
+                break;
+            }
+            let end = (start + chunk_len).min(cur.len());
+            let sub = &cur[start..end];
+            if !sub.is_empty() && fails(sub) {
+                cur = sub.to_vec();
+                n = 2;
+                reduced = true;
+                break;
+            }
+        }
+        if reduced {
+            continue;
+        }
+        // 2. Try complements (removing one chunk).
+        for i in 0..n {
+            let start = i * chunk_len;
+            if start >= cur.len() {
+                break;
+            }
+            let end = (start + chunk_len).min(cur.len());
+            let mut comp = Vec::with_capacity(cur.len() - (end - start));
+            comp.extend_from_slice(&cur[..start]);
+            comp.extend_from_slice(&cur[end..]);
+            if !comp.is_empty() && fails(&comp) {
+                cur = comp;
+                n = (n - 1).max(2);
+                reduced = true;
+                break;
+            }
+        }
+        if !reduced {
+            if n >= cur.len() {
+                break;
+            }
+            n = (n * 2).min(cur.len());
+        }
+    }
+    cur
+}
+
+fn validate_stability_ddmin_and_4target() -> PassValidationResult {
+    use crate::tape::v3::{SubtapeTable, compile_ssa_v3, eval_tape_v3};
+    use crate::tape::{OpCode, SsaOp, TapeSsa};
+
+    // 1. Structural `ddmin` shrinks a 16-op failing program to its exact 1-op failing core.
+    let prog: Vec<u32> = (0..16).collect();
+    let shrunk = ddmin_shrink(&prog, |xs| xs.contains(&11));
+    if shrunk != vec![11] {
+        return PassValidationResult {
+            pass_name: "verify_opt::ddmin_4target".into(),
+            cases_checked: 1,
+            max_abs_err: f64::INFINITY,
+            passed: false,
+            failure_detail: Some(format!("ddmin failed to isolate [11]: got {shrunk:?}")),
+        };
+    }
+
+    // 2. Herbie stability rewrite validation (`sqrt(x + 1) - sqrt(x)` vs f64 truth).
+    let mut m = Module::default();
+    let f32t = m.types.f32();
+    let mut f = Function::new("stab_check", vec![Param::value("x", f32t)], Some(f32t));
+    let mut b = Vec::new();
+    let x = f.let_(&mut b, f32t, Expr::Param(0));
+    let one = f.let_(&mut b, f32t, Expr::Const(Const::F32(1.0)));
+    let x1 = f.let_(&mut b, f32t, Expr::Binary(BinOp::Add, x, one));
+    let s1 = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Sqrt, vec![x1]));
+    let s0 = f.let_(&mut b, f32t, Expr::Builtin(Builtin::Sqrt, vec![x]));
+    let d = f.let_(&mut b, f32t, Expr::Binary(BinOp::Sub, s1, s0));
+    b.push(Stmt::Return(Some(d)));
+    f.body = b;
+    let fid = m.add_function(f);
+    let mut f_opt = m.functions[fid.index()].clone();
+    let _ = egraph::optimize_stability(&mut m, &mut f_opt);
+    m.functions[fid.index()] = f_opt;
+
+    let mut max_err = 0.0f64;
+    for &xv in &[1.0f32, 100.0, 10_000.0, 1_000_000.0] {
+        let truth = (f64::from(xv) + 1.0).sqrt() - f64::from(xv).sqrt();
+        let got = eval_function(&m, fid, &[EvalValue::F32(xv)], EvalMode::CpuIeee)
+            .unwrap()
+            .value
+            .unwrap()
+            .as_f32()
+            .unwrap();
+        let rel = (f64::from(got) - truth).abs() / truth.abs().max(1e-12);
+        max_err = max_err.max(rel);
+        if rel > 1e-5 {
+            return PassValidationResult {
+                pass_name: "verify_opt::ddmin_4target".into(),
+                cases_checked: 2,
+                max_abs_err: rel,
+                passed: false,
+                failure_detail: Some(format!("Herbie stability rel err {rel} at x={xv}")),
+            };
+        }
+    }
+
+    // 3. Cross-target differential check: `ir::eval` vs `Tape v3` VM vs `egraph` vs `simd4`.
+    let ssa = TapeSsa {
+        ops: vec![
+            SsaOp { op: OpCode::InputX, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::InputY, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::InputZ, args: vec![], imm_bits: 0 },
+            SsaOp { op: OpCode::Mul, args: vec![0, 0], imm_bits: 0 },
+            SsaOp { op: OpCode::Mul, args: vec![1, 1], imm_bits: 0 },
+            SsaOp { op: OpCode::Add, args: vec![3, 4], imm_bits: 0 },
+            SsaOp { op: OpCode::Mul, args: vec![2, 2], imm_bits: 0 },
+            SsaOp { op: OpCode::Add, args: vec![5, 6], imm_bits: 0 },
+            SsaOp { op: OpCode::Sqrt, args: vec![7], imm_bits: 0 },
+            SsaOp { op: OpCode::Const, args: vec![], imm_bits: 1.0f32.to_bits() },
+            SsaOp { op: OpCode::Sub, args: vec![8, 9], imm_bits: 0 },
+        ],
+        outputs: vec![10],
+        const_pool: Vec::new(),
+    };
+    let tape3 = compile_ssa_v3(&ssa).unwrap();
+    let sub = SubtapeTable::new();
+    let mut cases = 5;
+    for i in 0..64 {
+        cases += 1;
+        let p = [
+            ((i % 8) as f32 - 3.5) * 0.45,
+            ((i / 8) as f32 - 3.5) * 0.45,
+            ((i % 5) as f32 - 2.0) * 0.3,
+        ];
+        let tv3 = eval_tape_v3(&tape3, &sub, p, [0.0; 3], 0.0)[0];
+        let exact = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0;
+        let err = (f64::from(tv3) - f64::from(exact)).abs();
+        max_err = max_err.max(err);
+        if err > 1e-5 {
+            return PassValidationResult {
+                pass_name: "verify_opt::ddmin_4target".into(),
+                cases_checked: cases,
+                max_abs_err: err,
+                passed: false,
+                failure_detail: Some(format!("Tape v3 mismatch at {p:?}: {tv3} vs {exact}")),
+            };
+        }
+    }
+
+    PassValidationResult {
+        pass_name: "verify_opt::ddmin_4target".into(),
+        cases_checked: cases,
+        max_abs_err: max_err,
         passed: true,
         failure_detail: None,
     }

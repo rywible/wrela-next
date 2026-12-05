@@ -121,12 +121,16 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         ssa_changed |= crate::ssa::promote_to_ssa(m, &mut f);
         let ro_stats = crate::rates_opt::optimize_rates(m, &mut f, &crate::rates_opt::RateOptConfig::default());
         let rl_stats = crate::ray_lift::lift_ray_invariants(m, &mut f);
+        let stab_stats = crate::egraph::optimize_stability(m, &mut f);
         let eg_stats = crate::egraph::optimize_execution(m, &mut f);
+        let erased_guards = erase_proven_refinement_guards(m, &mut f);
         if ssa_changed
             || ro_stats.licm_hoisted > 0
             || rl_stats.dots_lifted > 0
             || rl_stats.mats_lifted > 0
+            || stab_stats.blocks_rewritten > 0
             || eg_stats.blocks_rewritten > 0
+            || erased_guards > 0
         {
             cse(&mut f);
             dce(&mut f);
@@ -144,6 +148,77 @@ pub fn flatten_gpu_folded(m: &mut Module) -> Result<bool> {
         e.function = FuncId(remap[e.function.index()].expect("an entry point is kept"));
     }
     Ok(folded_branch)
+}
+
+/// Phase 11 (§18): Erased zero-cost refinement guard elimination on relaxed GPU shaders.
+/// Uses `ValueFactMap` (`unit_norm`, `non_nan`, `[lo, hi]`) to erase provably redundant
+/// `normalize(v)`, `saturate(x)`, and `clamp(x, a, b)` calls across the function body.
+fn erase_proven_refinement_guards(m: &Module, f: &mut Function) -> usize {
+    if m.exact {
+        return 0;
+    }
+    let inputs = m
+        .entry_points
+        .iter()
+        .find(|e| m.functions.get(e.function.index()).is_some_and(|ef| ef.name == f.name))
+        .map(|e| e.inputs.as_slice())
+        .unwrap_or(&[]);
+    let facts = crate::facts::ValueFactMap::analyze(m, f, inputs);
+    let mut const_f: HashMap<ValueId, f64> = HashMap::new();
+    visit::walk(&f.body, &mut |s| {
+        if let Stmt::Let(v, Expr::Const(Const::F32(x))) = s
+            && x.is_finite()
+        {
+            const_f.insert(*v, f64::from(*x));
+        }
+    });
+
+    let mut rename: HashMap<ValueId, ValueId> = HashMap::new();
+    visit::walk(&f.body, &mut |s| {
+        let Stmt::Let(v, Expr::Builtin(b, args)) = s else { return };
+        match (b, args.as_slice()) {
+            (Builtin::Normalize, [x]) if facts.get(*x).float_domain.unit_norm => {
+                rename.insert(*v, *x);
+            }
+            (Builtin::Saturate, [x]) => {
+                let fd = facts.get(*x).float_domain;
+                if fd.non_nan && fd.non_inf && fd.lo >= 0.0 && fd.hi <= 1.0 {
+                    rename.insert(*v, *x);
+                }
+            }
+            (Builtin::Clamp, [x, lo_v, hi_v]) => {
+                let fd = facts.get(*x).float_domain;
+                if fd.non_nan
+                    && fd.non_inf
+                    && let (Some(&lo), Some(&hi)) = (const_f.get(lo_v), const_f.get(hi_v))
+                    && lo <= hi
+                    && fd.lo >= lo
+                    && fd.hi <= hi
+                {
+                    rename.insert(*v, *x);
+                }
+            }
+            _ => {}
+        }
+    });
+
+    if rename.is_empty() {
+        return 0;
+    }
+    let count = rename.len();
+    let resolve = |mut v: ValueId| -> ValueId {
+        for _ in 0..32 {
+            match rename.get(&v) {
+                Some(&next) if next != v => v = next,
+                _ => break,
+            }
+        }
+        v
+    };
+    visit::walk_mut(&mut f.body, &mut |s| {
+        s.for_each_value_mut(&mut |v| *v = resolve(*v));
+    });
+    count
 }
 
 // ---- small branches as selects (GPU) ----------------------------------------------------------

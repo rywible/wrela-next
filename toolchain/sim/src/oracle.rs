@@ -255,6 +255,55 @@ pub fn estimate_fusion_delta(
     }
 }
 
+/// Phase 11 (§18): Occupancy-cliff-aware DAG extraction decision comparing shared-DAG CSE
+/// (lower ALU, higher live registers) vs tree recomputation (slightly more ALU, fewer live
+/// registers to stay below the `32/48/64/96` hardware occupancy knees).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DagExtractionChoice {
+    /// Keep shared DAG node in registers (CSE).
+    ShareDag,
+    /// Recompute the expression in place (tree duplication / rematerialization) to avoid crossing
+    /// a hardware register occupancy cliff.
+    RecomputeTree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DagExtractionDecision {
+    pub choice: DagExtractionChoice,
+    pub dag_mean_us: f64,
+    pub tree_mean_us: f64,
+    pub dag_min_occupancy: f64,
+    pub tree_min_occupancy: f64,
+}
+
+/// Evaluates whether extracting an E-Graph expression as a shared DAG vs recomputed tree is
+/// faster across [`CANONICAL_FLEET`] once hardware occupancy cliffs (`32/48/64/96` live scalars)
+/// are accounted for.
+pub fn score_dag_extraction(
+    shared_dag: StaticCost,
+    dag_kept: u32,
+    recomputed_tree: StaticCost,
+    tree_kept: u32,
+    invocations: u64,
+) -> DagExtractionDecision {
+    let dag_est = estimate_kernel_cost(shared_dag, dag_kept, invocations);
+    let tree_est = estimate_kernel_cost(recomputed_tree, tree_kept, invocations);
+    let choice = if tree_est.mean_us < dag_est.mean_us
+        || (dag_est.crosses_occupancy_cliff && !tree_est.crosses_occupancy_cliff)
+    {
+        DagExtractionChoice::RecomputeTree
+    } else {
+        DagExtractionChoice::ShareDag
+    };
+    DagExtractionDecision {
+        choice,
+        dag_mean_us: dag_est.mean_us,
+        tree_mean_us: tree_est.mean_us,
+        dag_min_occupancy: dag_est.min_occupancy,
+        tree_min_occupancy: tree_est.min_occupancy,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +375,29 @@ mod tests {
             230_400,
         );
         assert!(!dec_bad.beneficial, "fusion crossing occupancy cliff must be rejected: {dec_bad:?}");
+
+        // Phase 11: Occupancy-cliff-aware DAG extraction chooses recomputation when sharing a
+        // cheap value pushes live registers across a hardware occupancy cliff, and chooses
+        // shared DAG when registers stay comfortably below the knee.
+        let low_reg_dag = StaticCost { alu_f32: 40, peak_live_scalars: 28, ..light_pass };
+        let low_reg_tree = StaticCost { alu_f32: 56, peak_live_scalars: 24, ..light_pass };
+        let d_share = score_dag_extraction(low_reg_dag, 0, low_reg_tree, 0, 230_400);
+        assert_eq!(d_share.choice, DagExtractionChoice::ShareDag);
+
+        let cliff_dag = StaticCost {
+            alu_f32: 40,
+            buf_loads: 8,
+            peak_live_scalars: 160,
+            ..light_pass
+        };
+        let cliff_tree = StaticCost {
+            alu_f32: 46,
+            buf_loads: 8,
+            peak_live_scalars: 44,
+            ..light_pass
+        };
+        let d_remat = score_dag_extraction(cliff_dag, 0, cliff_tree, 0, 230_400);
+        assert_eq!(d_remat.choice, DagExtractionChoice::RecomputeTree);
+        assert!(d_remat.tree_min_occupancy > d_remat.dag_min_occupancy);
     }
 }
