@@ -929,7 +929,7 @@ pub fn light_irradiance_of(l: Light, patches: [LightPatch], j: u32, p: vec3, n: 
             return vec3(0.0)
         }
         let dist = sqrt(max(d2, 1.0e-12))
-        return l.power * ((nd / dist) / (d2 + l.radius * l.radius))
+        return l.power * ((nd / dist) / max(d2, l.radius * l.radius))
     }
     let base = j * PATCHES_PER_LIGHT
     let mask_raw = u32(max(patches[base].e1.w, 0.0)) & 63
@@ -1432,13 +1432,15 @@ pub fn light_seen_fast(l: Light, j: u32, p: vec3, depth: Texture3d<R32Float>) ->
 /// Single-pass 4-tap shadow-cube visibility and optical thickness (m) for subsurface materials:
 /// computes both `light_seen` and `light_thickness` from the same 4 depth-cube loads.
 pub fn light_seen_thick(l: Light, j: u32, p: vec3, n: vec3, depth: Texture3d<R32Float>) -> (f32, f32) {
-    let from = p - l.at
+    let raw_far = length(p - l.at)
+    let texel = 2.0 * raw_far / f32(FACE)
+    let p_off = p + n * min(texel * 0.85, 0.032)
+    let from = p_off - l.at
     let far = length(from)
     let dir = from / max(far, 1.0e-9)
     let (face, uv) = cube_texel(dir)
-    let texel = 2.0 * far / f32(FACE)
-    let lean = max(dot(n, -dir), 0.1)
-    let short = far - texel * min(1.5 + 2.0 * sqrt(max(1.0 - lean * lean, 0.0)) / lean, 12.0)
+    let lean = max(dot(n, -dir), 0.15)
+    let short = far - texel * min(1.25 + 1.0 * sqrt(max(1.0 - lean * lean, 0.0)) / lean, 3.2)
     let q = uv * f32(FACE) - vec2(0.5)
     let c = floor(q)
     let f = q - c
@@ -1560,7 +1562,7 @@ pub fn lights_scattered(
                     }
                     if do_iso && vis > 0.0 {
                         let l_dir = d_vec / dist
-                        let irrad = l.power * (cos_r / (d2 + r2))
+                        let irrad = l.power * (cos_r / max(d2, r2))
                         if sharp_spec {
                             // Karis (2013) sphere representative point for far-field isotropic emitters.
                             let c_to_r = refl * dot(d_vec, refl) - d_vec

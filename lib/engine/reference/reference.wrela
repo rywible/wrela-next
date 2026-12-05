@@ -42,7 +42,7 @@ use std::field::{Field, Physical, hash_u32}
 use std::hash::StateHash
 use std::gpu::{
     AppendBuffer, DispatchArgs, FragCoord, GpuBuffer, append_buffer, Rgba32Float, Targets2,
-    Targets3, Texture, begin_pass, begin_pass2, begin_pass3, buffer, copy, copy_texture, dispatch,
+    Texture, begin_pass, begin_pass2, buffer, copy, copy_texture, dispatch,
     draw, kernel_work, label, limits, read, texture,
 }
 use std::io::Pending
@@ -103,45 +103,65 @@ pub const THICK: f32 = 0.1
 /// that met matter is from what it converges to (their spread over the root of their count: the
 /// reference's own noise in that mean, not one look's).
 @fragment
-pub fn settled(
+pub fn settled_ab(
     pixel: FragCoord,
     said: [u32],
     width: u32,
     which: u32,
     looks: f32,
-) -> Targets3<vec4, vec4, vec4> {
+) -> Targets2<vec4, vec4> {
     let a = said_at(said, width, u32(pixel.position.x), u32(pixel.position.y))
     var met = vec4(0.0)
     var matter = vec4(0.0)
-    var far = vec4(0.0)
     var n = 0.0
     if which != 2 {
         met += a.met0
         matter += a.matter0
-        far += vec4(a.far.x, a.far.y, 0.0, 0.0)
         n += looks
     }
     if which != 1 {
         met += a.met1
         matter += a.matter1
-        far += vec4(a.far.z, a.far.w, 0.0, 0.0)
         n += looks
     }
-    // How far the looks that met matter spread in brightness (their linear luma's deviation):
-    // wide where a pixel holds an edge between two surfaces.
     let count = max(met.w, 1.0)
     let m = matter.xyz / count
     let l = luma(m)
     let spread = sqrt(max(matter.w / count - l * l, 0.0))
-    // How far along the rays the looks that met matter met it, and how far that spreads over the
-    // mean: wide where a pixel holds matter in front of other matter (an inner edge).
-    let t = far.x / count
-    let t_spread = sqrt(max(far.y / count - t * t, 0.0)) / max(t, 1.0e-9)
-    Targets3 {
+    Targets2 {
         first: vec4(met.xyz / n, met.w / n),
         second: vec4(m, spread),
-        third: vec4(t, t_spread, spread / sqrt(count), 0.0),
     }
+}
+
+@fragment
+pub fn settled_c(
+    pixel: FragCoord,
+    said: [u32],
+    width: u32,
+    which: u32,
+) -> vec4 {
+    let a = said_at(said, width, u32(pixel.position.x), u32(pixel.position.y))
+    var met = vec4(0.0)
+    var matter = vec4(0.0)
+    var far = vec4(0.0)
+    if which != 2 {
+        met += a.met0
+        matter += a.matter0
+        far += vec4(a.far.x, a.far.y, 0.0, 0.0)
+    }
+    if which != 1 {
+        met += a.met1
+        matter += a.matter1
+        far += vec4(a.far.z, a.far.w, 0.0, 0.0)
+    }
+    let count = max(met.w, 1.0)
+    let m = matter.xyz / count
+    let l = luma(m)
+    let spread = sqrt(max(matter.w / count - l * l, 0.0))
+    let t = far.x / count
+    let t_spread = sqrt(max(far.y / count - t * t, 0.0)) / max(t, 1.0e-9)
+    vec4(t, t_spread, spread / sqrt(count), 0.0)
 }
 
 /// A reference's means (linear light) as a picture's colour, toned by `look` (linear, in half
@@ -662,11 +682,11 @@ impl Reference {
             truth.thick = texture(width: self.width, height: self.height)
         }
         label("reference settled")
-        let p = begin_pass3(mut truth.mean, mut truth.matter, mut truth.far)
+        let p_ab = begin_pass2(mut truth.mean, mut truth.matter)
         draw(
-            p,
+            p_ab,
             cover,
-            settled.bind(
+            settled_ab.bind(
                 said: self.said.items(),
                 width: self.width,
                 which: which,
@@ -674,10 +694,25 @@ impl Reference {
             ),
             vertices: 3,
         )
-        p.end()
-        let q = begin_pass3(mut truth.centre, mut truth.behind, mut truth.thick)
-        draw(q, cover, middles.bind(said: self.said.items(), width: self.width), vertices: 3)
-        q.end()
+        p_ab.end()
+        let p_c = begin_pass(mut truth.far)
+        draw(
+            p_c,
+            cover,
+            settled_c.bind(
+                said: self.said.items(),
+                width: self.width,
+                which: which,
+            ),
+            vertices: 3,
+        )
+        p_c.end()
+        let q_ab = begin_pass2(mut truth.centre, mut truth.behind)
+        draw(q_ab, cover, middles_ab.bind(said: self.said.items(), width: self.width), vertices: 3)
+        q_ab.end()
+        let q_c = begin_pass(mut truth.thick)
+        draw(q_c, cover, middles_c.bind(said: self.said.items(), width: self.width), vertices: 3)
+        q_c.end()
     }
 
     /// What it says of each pixel as a picture (`which` as `settle` takes it): its mean colour,
@@ -755,9 +790,14 @@ fn said_at(said: [u32], width: u32, x: u32, y: u32) -> Said {
 /// Each pixel's middle ray, as the judges read it: its facing and how far, the sky behind it, and
 /// its thickness.
 @fragment
-pub fn middles(pixel: FragCoord, said: [u32], width: u32) -> Targets3<vec4, vec4, vec4> {
+pub fn middles_ab(pixel: FragCoord, said: [u32], width: u32) -> Targets2<vec4, vec4> {
     let a = said_at(said, width, u32(pixel.position.x), u32(pixel.position.y))
-    Targets3 { first: a.centre, second: a.behind, third: a.thick }
+    Targets2 { first: a.centre, second: a.behind }
+}
+
+@fragment
+pub fn middles_c(pixel: FragCoord, said: [u32], width: u32) -> vec4 {
+    said_at(said, width, u32(pixel.position.x), u32(pixel.position.y)).thick
 }
 
 /// Which light, said.

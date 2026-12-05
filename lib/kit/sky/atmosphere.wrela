@@ -20,18 +20,21 @@ pub struct Atmosphere: Copy + GpuData + StateHash {
     pub intensity: f32,
     /// Precomputed sun irradiance at ground level (`SOLAR * intensity * transmittance`).
     sun_light: vec3,
-    spare0: f32,
+    /// Optional 2-layer procedural cloud coverage (`0.0` clear sky .. `1.0` full maritime cumulus).
+    pub clouds: f32,
     /// Precomputed ground bounce radiance below the horizon.
     ground_light: vec3,
     spare1: f32,
 }
 
-/// Constructs a physical atmospheric sky for a sun direction, aerosol turbidity, and ground tint.
+/// Constructs a physical atmospheric sky for a sun direction, aerosol turbidity, ground tint,
+/// and optional procedural cloud deck coverage (`clouds` in `0.0..1.0`).
 pub fn atmosphere(
     sun: vec3,
     turbidity: f32 = 1.8,
     ground: vec3 = vec3(0.09, 0.095, 0.10),
     intensity: f32 = 1.0,
+    clouds: f32 = 0.0,
 ) -> Atmosphere {
     let dir = normalize(sun)
     let turb = clamp(turbidity, 0.5, 8.0)
@@ -43,15 +46,15 @@ pub fn atmosphere(
     let sun_light = solar * (t_sun * horizon_vis)
     let day_f = clamp(dir.y * 4.0 + 0.25, 0.02, 1.0)
     let ground_light = ground *
-        (solar * t_sun * max(dir.y, 0.0) * 0.22 +
-            vec3(0.08, 0.11, 0.17) * day_f * inten)
+        (solar * t_sun * max(dir.y, 0.0) * 0.34 +
+            vec3(0.10, 0.13, 0.20) * day_f * inten)
     Atmosphere {
         sun_dir: dir,
         turbidity: turb,
         ground_albedo: ground,
         intensity: inten,
         sun_light,
-        spare0: 0.0,
+        clouds: clamp(clouds, 0.0, 1.0),
         ground_light,
         spare1: 0.0,
     }
@@ -169,13 +172,75 @@ impl Atmosphere {
 
             let scatter_r = BETA_R * (dr * pr)
             let scatter_m = vec3(beta_m * dm * pm)
-            let ms = (BETA_R * dr + vec3(beta_m * dm)) * (0.045 * clamp(sun_mu + 0.18, 0.0, 1.0))
+            let ms = (BETA_R * dr + vec3(beta_m * dm)) * (0.095 * clamp(sun_mu + 0.18, 0.0, 1.0))
             inscatter += t_view * (t_sun * (scatter_r + scatter_m) + ms) * ds
         }
 
         let night = vec3(0.008, 0.014, 0.028) * self.intensity * clamp(1.0 - sun_mu * 4.0, 0.0, 1.0)
-        inscatter * solar + night
+        let base_sky = inscatter * solar + night
+        if self.clouds <= 0.01 || d.y <= 0.008 {
+            return base_sky
+        }
+        let day_w = clamp((sun.y + 0.04) * 5.0, 0.0, 1.0)
+        if day_w <= 0.01 {
+            return base_sky
+        }
+        atmo_clouds(sun, self.sun_light, d, base_sky, self.clouds * day_w)
     }
+}
+
+fn atmo_hash2(p: vec2) -> f32 {
+    let q = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))
+    fract(sin(q.x + q.y * 0.37) * 43758.5453)
+}
+
+fn atmo_noise(p: vec2) -> f32 {
+    let i = floor(p)
+    let f = p - i
+    let u = f * f * (vec2(3.0) - f * 2.0)
+    mix(
+        mix(atmo_hash2(i), atmo_hash2(i + vec2(1.0, 0.0)), u.x),
+        mix(atmo_hash2(i + vec2(0.0, 1.0)), atmo_hash2(i + vec2(1.0, 1.0)), u.x),
+        u.y,
+    )
+}
+
+fn atmo_fbm2(p: vec2) -> f32 {
+    let q = vec2(p.x * 1.92 - p.y * 0.72, p.x * 0.72 + p.y * 1.92) + vec2(13.7, -9.3)
+    0.66 * atmo_noise(p) + 0.34 * atmo_noise(q)
+}
+
+/// Physically-lit 2-layer procedural atmospheric clouds evaluated inside `Sky::light(way)` so
+/// real-time irradiance/PMREM and path-traced references share identical cloud illumination
+/// while keeping `sky_bake_cs` well within the 50 ms GPU dispatch work guard.
+fn atmo_clouds(sun_dir: vec3, sun_light: vec3, way: vec3, base_sky: vec3, weight: f32) -> vec3 {
+    let elev = max(way.y, 0.025)
+    let horizon_fade = smoothstep(0.012, 0.14, way.y)
+    let cos_s = dot(way, sun_dir)
+    let g_fwd = 0.72
+    let hg_den = max(1.0 + g_fwd * g_fwd - 2.0 * g_fwd * cos_s, 0.04)
+    let hg = (1.0 - g_fwd * g_fwd) / (4.0 * PI * hg_den * sqrt(hg_den))
+    let silver = clamp(hg * 1.15, 0.0, 2.2)
+
+    let dome_t = 1.65 / (elev + 0.18)
+    let uv1 = way.xz * dome_t * 0.55 + vec2(1.4, -0.8)
+    let d1_raw = atmo_fbm2(uv1)
+    let cov1 = smoothstep(0.46, 0.78, d1_raw) * horizon_fade * weight
+    let sun_uv = normalize(vec2(sun_dir.x, sun_dir.z) + vec2(1.0e-4, 0.0))
+    let d1_sun = atmo_noise(uv1 + sun_uv * 0.24)
+    let lit1 = clamp(0.55 + 1.35 * (d1_raw - d1_sun) + 0.35 * (1.0 - cov1), 0.12, 1.0)
+    let sun_tint = sun_light * (0.28 + 0.26 * silver)
+    let amb_tint = base_sky * vec3(0.76, 0.84, 0.96) + vec3(0.06, 0.08, 0.12)
+    let col1 = mix(amb_tint * 0.72, sun_tint + amb_tint * 0.55, lit1)
+
+    let uv2 = way.xz * (2.8 / (elev + 0.28)) * vec2(0.45, 1.15) + vec2(-3.2, 2.1)
+    let w2 = atmo_noise(uv2 + vec2(d1_raw * 0.65, 0.0))
+    let cov2 = smoothstep(0.55, 0.86, w2) * 0.40 * horizon_fade * weight
+    let col2 = sun_tint * 0.85 + amb_tint * 0.45
+
+    var res = mix(base_sky, col2, cov2)
+    res = mix(res, col1, cov1 * 0.88)
+    res
 }
 
 impl Sky for Atmosphere {

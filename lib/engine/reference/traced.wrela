@@ -221,6 +221,87 @@ pub fn cosine_way(n: vec3, u: f32, v: f32) -> vec3 {
     about(n, sqrt(1.0 - u), v)
 }
 
+/// Probability of importance-sampling the GGX specular lobe versus cosine diffuse hemisphere on `s`.
+/// Returns 0 on rough/matte surfaces so matte scenes use pure cosine sampling.
+pub fn bsdf_spec_prob(s: Substance) -> f32 {
+    let sw = s.spec_weight()
+    if sw <= 1.0e-4 || s.roughness >= 0.55 {
+        return 0.0
+    }
+    let m = clamp(s.metallic, 0.0, 1.0)
+    let f0 = s.f0()
+    let f_avg = (f0.x + f0.y + f0.z) * (1.0 / 3.0)
+    let spec_w = mix(max(f_avg * 2.5, 0.18), 1.0, m) * sw
+    let diff_w = ((s.albedo.x + s.albedo.y + s.albedo.z) * (1.0 / 3.0)) *
+        (1.0 - m) *
+        (1.0 - clamp(s.transmission, 0.0, 1.0))
+    let tot = spec_w + diff_w
+    if tot <= 1.0e-6 {
+        0.0
+    } else {
+        clamp(spec_w / tot, 0.15, 0.90)
+    }
+}
+
+/// Exact 2-lobe (cosine diffuse + GGX microfacet specular) BSDF sampling PDF for direction `way`.
+pub fn bsdf_pdf(s: Substance, n: vec3, way: vec3, to: vec3) -> f32 {
+    let ndl = max(dot(n, way), 0.0)
+    if ndl <= 0.0 {
+        return 0.0
+    }
+    let p_cos = ndl / PI
+    let ps = bsdf_spec_prob(s)
+    if ps <= 0.0 {
+        return p_cos
+    }
+    let h_raw = way + to
+    let hl2 = dot(h_raw, h_raw)
+    if hl2 <= 1.0e-10 {
+        return (1.0 - ps) * p_cos
+    }
+    let h = h_raw * (1.0 / sqrt(hl2))
+    let ndh = max(dot(n, h), 0.0)
+    let vdh = max(dot(to, h), 1.0e-4)
+    let r = clamp(s.roughness, 0.04, 1.0)
+    let a = r * r
+    let a2 = a * a
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0
+    let d_ggx = a2 / max(PI * denom * denom, 1.0e-12)
+    let p_ggx = d_ggx * ndh / max(4.0 * vdh, 1.0e-5)
+    (1.0 - ps) * p_cos + ps * p_ggx
+}
+
+/// Unbiased 2-lobe Diffuse + GGX Specular importance sampler returning `(way, weight, pdf)` where
+/// `weight = s.scatters(n, way, to) * (max(dot(n, way), 0) / pdf)`.
+pub fn sample_bsdf(s: Substance, n: vec3, to: vec3, u_lobe: f32, u1: f32, u2: f32) -> (vec3, vec3, f32) {
+    let ps = bsdf_spec_prob(s)
+    if ps <= 0.0 {
+        let w = cosine_way(n, u1, u2)
+        let pdf = max(dot(n, w), 0.0) / PI
+        return (w, s.scatters(n, w, to) * PI, pdf)
+    }
+    var w = vec3(0.0)
+    if u_lobe < ps {
+        let r = clamp(s.roughness, 0.04, 1.0)
+        let a = r * r
+        let a2 = a * a
+        let cos_t = sqrt(clamp((1.0 - u1) / max(1.0 + (a2 - 1.0) * u1, 1.0e-6), 0.0, 1.0))
+        let h = about(n, cos_t, u2)
+        w = normalize(h * (2.0 * dot(to, h)) - to)
+    } else {
+        w = cosine_way(n, u1, u2)
+    }
+    let ndl = dot(n, w)
+    if ndl <= 1.0e-5 {
+        return (w, vec3(0.0), 0.0)
+    }
+    let pdf = bsdf_pdf(s, n, w, to)
+    if pdf <= 1.0e-7 {
+        return (w, vec3(0.0), 0.0)
+    }
+    (w, s.scatters(n, w, to) * (ndl / pdf), pdf)
+}
+
 /// A way toward an even point of the sun's disc (from two dice).
 pub fn sun_way(sun: Sun, u: f32, v: f32) -> vec3 {
     about(sun.way, 1.0 - u * (1.0 - cos(sun.size)), v)
@@ -423,7 +504,7 @@ pub fn lit<M: Field<Substance>, S: Sky>(
             if cos_l > 0.0 {
                 let p_l = emitter_pdf(o0, emitters, wl)
                 if p_l > 0.0 {
-                    let p_b = cos_l / PI
+                    let p_b = bsdf_pdf(s, n, wl, to)
                     let wt = s.scatters(n, wl, to) * (cos_l / (p_l + p_b) * inv_rays)
                     let tl = entered(m, o0, wl, 0.0, ends(m, o0, wl))
                     if tl < -1.5 {
@@ -435,16 +516,18 @@ pub fn lit<M: Field<Substance>, S: Sky>(
                 }
             }
         }
-        // A way chosen as likely as its cosine: its light times what the surface scatters, over
-        // how likely the way was, is π times the scattering function times the light.
-        var way = cosine_way(n, die(at, k), die(at, k + 1))
-        var carried = s.scatters(n, way, to) * (PI / f32(rays))
-        var p_bsdf = max(dot(n, way), 0.0) / PI
+        // Unbiased 2-lobe Diffuse + GGX Specular BSDF importance sampling (matches `paced`).
+        let (way0, wt0, pb0) = sample_bsdf(s, n, to, die(at, k + 5), die(at, k), die(at, k + 1))
+        var way = way0
+        var carried = wt0 * inv_rays
+        var p_bsdf = pb0
         var o = p + n * LEAVE
         var depth: u32 = 0
-        var going = true
+        var going = pb0 > 0.0
         if light == SIMPLE {
-            e += carried * sky.light(way)
+            if going {
+                e += carried * sky.light(way)
+            }
             going = false
         }
         while depth <= MOST_BOUNCES && depth <= bounces && going {
@@ -488,7 +571,7 @@ pub fn lit<M: Field<Substance>, S: Sky>(
                         if cql > 0.0 {
                             let pql = emitter_pdf(oq, emitters, wql)
                             if pql > 0.0 {
-                                let pqb = cql / PI
+                                let pqb = bsdf_pdf(sq, nq, wql, -way)
                                 let wqt = carried * sq.scatters(nq, wql, -way) * (cql / (pql + pqb))
                                 let tql = entered(m, oq, wql, 0.0, ends(m, oq, wql))
                                 if tql < -1.5 {
@@ -500,11 +583,14 @@ pub fn lit<M: Field<Substance>, S: Sky>(
                             }
                         }
                     }
-                    let next = cosine_way(nq, die(at, kq + 2), die(at, kq + 3))
-                    carried = carried * sq.scatters(nq, next, -way) * PI
-                    p_bsdf = max(dot(nq, next), 0.0) / PI
+                    let (next, wnext, pbnext) = sample_bsdf(sq, nq, -way, die(at, kq + 7), die(at, kq + 2), die(at, kq + 3))
+                    carried = carried * wnext
+                    p_bsdf = pbnext
                     way = next
                     o = q + nq * LEAVE
+                    if pbnext <= 0.0 {
+                        going = false
+                    }
                 }
             }
         }

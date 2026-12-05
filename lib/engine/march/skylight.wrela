@@ -217,81 +217,10 @@ fn sample_octa(tex: Texture<Rgba16Float>, s: Sampler, d: vec3, side: u32, level:
     sample_octa_e(tex, s, e, side, level)
 }
 
-/// Value noise helper for crisp procedural atmospheric cloud decks.
-fn cloud_hash2(p: vec2) -> f32 {
-    let q = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))
-    fract(sin(q.x + q.y * 0.37) * 43758.5453)
-}
-
-fn cloud_noise(p: vec2) -> f32 {
-    let i = floor(p)
-    let f = p - i
-    let u = f * f * (vec2(3.0) - f * 2.0)
-    let a = cloud_hash2(i)
-    let b = cloud_hash2(i + vec2(1.0, 0.0))
-    let c = cloud_hash2(i + vec2(0.0, 1.0))
-    let d = cloud_hash2(i + vec2(1.0, 1.0))
-    mix(mix(a, b, u.x), mix(c, d, u.x), u.y)
-}
-
-fn cloud_fbm4(p: vec2) -> f32 {
-    var v = 0.0
-    var amp = 0.52
-    var q = p
-    for _ in 0..4 {
-        v += amp * cloud_noise(q)
-        q = vec2(q.x * 1.92 - q.y * 0.72, q.x * 0.72 + q.y * 1.92) + vec2(13.7, -9.3)
-        amp *= 0.48
-    }
-    v
-}
-
-/// Physically-lit 2-layer procedural atmospheric clouds (low maritime cumulus bank + high wispy
-/// cirrus veil) with Beer-Powder dark-edge silver linings, Henyey-Greenstein Mie forward-scattering
-/// golden rim glow toward the sun, cool Rayleigh-blue shadowed cloud undersides, and smooth horizon
-/// perspective fading. Only activates when the sun is above the horizon (day/golden hour).
-pub fn sky_clouds(star: Sun, way: vec3, base_sky: vec3) -> vec3 {
-    let day_w = clamp((star.way.y + 0.04) * 5.0, 0.0, 1.0)
-    if way.y <= 0.008 || day_w <= 0.01 {
-        return base_sky
-    }
-    let elev = max(way.y, 0.025)
-    let horizon_fade = smoothstep(0.012, 0.14, way.y)
-    let cos_s = dot(way, star.way)
-    // Dual-lobe Henyey-Greenstein Mie forward-scattering phase (warm silver-lining halo).
-    let g_fwd = 0.72
-    let hg_den = max(1.0 + g_fwd * g_fwd - 2.0 * g_fwd * cos_s, 0.04)
-    let hg = (1.0 - g_fwd * g_fwd) / (4.0 * PI * hg_den * sqrt(hg_den))
-    let silver = clamp(hg * 1.15, 0.0, 2.2)
-
-    // Layer 1: Sculpted sunlit maritime cumulus bank (curved sky-dome projection).
-    let dome_t = 1.65 / (elev + 0.18)
-    let uv1 = way.xz * dome_t * 0.55 + vec2(1.4, -0.8)
-    let d1_raw = cloud_fbm4(uv1)
-    let cov1 = smoothstep(0.47, 0.76, d1_raw) * horizon_fade * day_w
-    // Sunward directional finite difference approximates optical thickness toward the sun!
-    let sun_uv = normalize(vec2(star.way.x, star.way.z) + vec2(1.0e-4, 0.0))
-    let d1_sun = cloud_fbm4(uv1 + sun_uv * 0.22)
-    let lit1 = clamp(0.55 + 1.45 * (d1_raw - d1_sun) + 0.35 * (1.0 - cov1), 0.12, 1.0)
-    let sun_tint = star.light * (0.28 + 0.26 * silver)
-    let amb_tint = base_sky * vec3(0.76, 0.84, 0.96) + vec3(0.06, 0.08, 0.12)
-    let col1 = mix(amb_tint * 0.72, sun_tint + amb_tint * 0.55, lit1)
-
-    // Layer 2: High-altitude wispy cirrus streaks catching golden grazing light.
-    let uv2 = way.xz * (2.8 / (elev + 0.28)) * vec2(0.45, 1.15) + vec2(-3.2, 2.1)
-    let w2 = cloud_fbm4(uv2 + vec2(cloud_noise(uv2 * 1.6) * 0.75, 0.0))
-    let cov2 = smoothstep(0.56, 0.84, w2) * 0.42 * horizon_fade * day_w
-    let col2 = sun_tint * 0.85 + amb_tint * 0.45
-
-    var res = mix(base_sky, col2, cov2)
-    res = mix(res, col1, cov1 * 0.88)
-    res
-}
-
-/// Reads the cached sky dome (mip 0), evaluates crisp full-res procedural clouds, plus crisp
-/// analytic sun disc (1 texture tap + analytic clouds).
+/// Reads the cached sky dome (mip 0) plus crisp analytic sun disc (1 texture tap), faithful to
+/// `Sky::light(way)` so real-time skies and path-traced references match bit-for-bit.
 pub fn sky_background(star: Sun, maps: Texture<Rgba16Float>, s: Sampler, way: vec3) -> vec3 {
-    let base = sky_clouds(star, way, sample_octa(maps, s, way, SPEC0_SIDE, 0.0))
+    let base = sample_octa(maps, s, way, SPEC0_SIDE, 0.0)
     let c = cos(star.size)
     if dot(way, star.way) >= c {
         return base + star.light / (TAU * max(1.0 - c, 1.0e-9))

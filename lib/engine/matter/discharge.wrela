@@ -46,12 +46,17 @@ fn dbm_signed(seed: u32, salt: u32) -> f32 {
     dbm_unit(seed, salt) * 2.0 - 1.0
 }
 
-/// Exact distance from point `p` to capsule segment `(a, b)` of radius `r` (`Lipschitz == 1.0`).
-pub fn streamer_seg_sdf(p: vec3, a: vec3, b: vec3, r: f32) -> f32 {
+/// Tapered capsule segment `(a, b)` from radius `r0` to `r1` (`Lipschitz <= 1.04` for slender filaments).
+pub fn streamer_seg_taper_sdf(p: vec3, a: vec3, b: vec3, r0: f32, r1: f32) -> f32 {
     let pa = p - a
     let ba = b - a
     let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-8), 0.0, 1.0)
-    length(pa - ba * h) - r
+    length(pa - ba * h) - mix(r0, r1, h)
+}
+
+/// Exact distance from point `p` to capsule segment `(a, b)` of radius `r` (`Lipschitz == 1.0`).
+pub fn streamer_seg_sdf(p: vec3, a: vec3, b: vec3, r: f32) -> f32 {
+    streamer_seg_taper_sdf(p, a, b, r, r)
 }
 
 /// Solves a deterministic 3D Dielectric Breakdown Model (DBM, Kim & Lin 2004) discharge from
@@ -129,7 +134,7 @@ pub fn dielectric_breakdown(
     var count: u32 = 0
     for i in 0..trunk_steps {
         let mid_u = (f32(i) + 0.5) / f32(trunk_steps)
-        let rad = 0.036 + 0.022 * sin(mid_u * 3.14159265)
+        let rad = 0.015 + 0.011 * sin(mid_u * 3.14159265)
         segs[count] = StreamerSeg { a_r: vec4(pts[i], rad), b_t: vec4(pts[i + 1], peak_k) }
         count += 1
     }
@@ -157,7 +162,7 @@ pub fn dielectric_breakdown(
                     let b_dir = normalize(fwd * ang_f + side_u * (ang_u * 1.15 * max(spread, 1.0)) + side_v * (ang_v * 0.95))
                     let b_len = cloud_r * (0.45 + 0.55 * dbm_unit(seed, salt + 3))
                     let tip = p_node + b_dir * b_len
-                    let b_rad = 0.020 + 0.014 * dbm_unit(seed, salt + 4)
+                    let b_rad = 0.008 + 0.007 * dbm_unit(seed, salt + 4)
                     segs[count] = StreamerSeg { a_r: vec4(p_node, b_rad), b_t: vec4(tip, peak_k * 0.72) }
                     count += 1
                     branch_count += 1
@@ -175,12 +180,15 @@ pub fn dielectric_breakdown(
 /// smoothly thickening channels by `shell_inflate` when vitrified into a solid fulgurite branch.
 pub fn dielectric_sdf(graph: DielectricGraph, p: vec3, shell_inflate: f32 = 0.0) -> f32 {
     var d: f32 = 1.0e9
+    let trunk_n = if graph.count > graph.branch_count { graph.count - graph.branch_count } else { graph.count }
     for i in 0..MAX_STREAMERS {
         if i >= graph.count {
             break
         }
         let sg = graph.segs[i]
-        let di = streamer_seg_sdf(p, sg.a_r.xyz, sg.b_t.xyz, sg.a_r.w + shell_inflate)
+        let r0 = max(sg.a_r.w + shell_inflate, 0.003)
+        let r1 = if i >= trunk_n { max(r0 * 0.22, 0.0018) } else { r0 }
+        let di = streamer_seg_taper_sdf(p, sg.a_r.xyz, sg.b_t.xyz, r0, r1)
         d = min(d, di)
     }
     d

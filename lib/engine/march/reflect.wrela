@@ -318,7 +318,7 @@ fn reflect_ssr_march(
             let edge_fade = clamp(min(ex, ey), 0.0, 1.0)
             let sample_c = max(hdr.sample_level(smp, best_sp / max(v.size, vec2(1.0)), 0.0).xyz, vec3(0.0))
             hit_col = refl_knee(sample_c)
-            hit_alpha = edge_fade * clamp(1.0 - (eff_rough - 0.12) / 0.36, 0.2, 1.0)
+            hit_alpha = edge_fade * clamp(1.0 - (eff_rough - 0.22) / 0.36, 0.2, 1.0)
             break
         }
         t_prev = t_cur
@@ -393,7 +393,7 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
             let t_hi = min(-b_o + sr, t_light)
             if t_lo < t_hi {
                 t_sdf = t_lo
-                for _s in 0..10 {
+                for _s in 0..20 {
                     if t_sdf >= t_hi {
                         break
                     }
@@ -403,12 +403,12 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
                         dv_hit = dv
                         break
                     }
-                    t_sdf += max(dv, 0.025)
+                    t_sdf += max(dv, 0.04 + 0.02 * t_sdf)
                 }
             }
         }
     }
-    let rough_fade = clamp(1.0 - (eff_rough - 0.12) / 0.36, 0.2, 0.92)
+    let rough_fade = clamp(1.0 - (eff_rough - 0.22) / 0.38, 0.25, 1.0)
     if sdf_hit {
         let qh = start + refl * t_sdf
         let eh = min(0.014 * t_sdf + 0.005, 0.08)
@@ -440,7 +440,21 @@ fn reflect_offscreen_trace<O: Field<Substance>>(
         }
         let (rc_irr, rc_sky, rc_trust) = rc_read_fast(rc, qh, nq)
         let sky_vis = if rc_trust > 0.0 { mix(1.0, rc_sky, rc_trust) } else { 1.0 }
-        let e_h = star.light * sun_v + sky_irradiance(sky_maps, smp, nq) * sky_vis + rc_irr * rc_trust
+        var e_h = star.light * sun_v + sky_irradiance(sky_maps, smp, nq) * sky_vis + rc_irr * rc_trust
+        if lights_n > 0 {
+            for j in 0..LIGHTS_MOST {
+                if j < lights_n {
+                    let l = lights[j]
+                    let lv = l.at - qh
+                    let ld2 = dot(lv, lv)
+                    let ld = sqrt(max(ld2, 1.0e-8))
+                    let nd_l = dot(nq, lv / ld)
+                    if nd_l > 0.0 {
+                        e_h += l.power * (nd_l / max(ld2, l.radius * l.radius))
+                    }
+                }
+            }
+        }
         let diff_keep = (1.0 - clamp(sh.metallic, 0.0, 1.0)) * (1.0 - clamp(sh.transmission, 0.0, 1.0))
         off_col = refl_knee(max(sh.given_off() + sh.albedo * (e_h * (diff_keep / PI)), vec3(0.0)))
         off_alpha = rough_fade
@@ -757,7 +771,7 @@ fn reflect_apply<W: Field<Substance>>(
     let ndv = max(dot(ns, to), 1.0e-4)
     let refl = ns * (2.0 * dot(ns, to)) - to
     let r = clamp(s.roughness, 0.04, 1.0)
-    let base_alpha = r_avg.w * clamp(1.0 - (r - 0.08) / 0.34, 0.0, 1.0)
+    let base_alpha = r_avg.w * clamp(1.0 - (r - 0.22) / 0.36, 0.0, 1.0)
     let coat_alpha = r_avg.w
     let need_base = base_alpha > 0.005 && s.spec_weight() > 1.0e-5
     let need_coat = s.coat > 1.0e-4 && coat_alpha > 0.005

@@ -236,22 +236,44 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         return
     }
 
-    // 2. March through the dielectric interior to find the exit interface.
-    var p_cur = p_in + r_in * 0.008
-    var thick: f32 = 0.008
+    // 2. March through the dielectric interior to find the exit interface (stepping past shallow
+    //    `Baked` SOLID-cell distance bounds and bisecting 3 steps onto the exact exit surface).
+    var p_cur = p_in + r_in * 0.012
+    var thick: f32 = 0.012
+    var last_step: f32 = 0.012
     var d_exit: f32 = 0.0
     var exited = false
-    for _j in 0..10 {
+    for _j in 0..16 {
         let dv = caster.distance(p_cur)
         if dv >= 0.0 {
+            var lo_p = p_cur - r_in * last_step
+            var hi_p = p_cur
+            var lo_t = max(thick - last_step, 0.004)
+            var hi_t = thick
             d_exit = dv
+            for _bi in 0..3 {
+                let mp = 0.5 * (lo_p + hi_p)
+                let mt = 0.5 * (lo_t + hi_t)
+                let dm = caster.distance(mp)
+                if dm >= 0.0 {
+                    hi_p = mp
+                    hi_t = mt
+                    d_exit = dm
+                } else {
+                    lo_p = mp
+                    lo_t = mt
+                }
+            }
+            p_cur = hi_p
+            thick = max(hi_t, 0.004)
             exited = true
             break
         }
-        let step = max(-dv * 1.15, 0.006)
+        let step = max(-dv * 1.45, 0.035)
+        last_step = step
         p_cur += r_in * step
         thick += step
-        if thick > 1.8 {
+        if thick > 2.4 {
             break
         }
     }
@@ -315,9 +337,10 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         }
     }
 
-    // 4-band hero-wavelength Sellmeier dispersed caustic splatting (640, 580, 520, 455 nm)
-    // weighted by analytical Weingarten exit-curvature focal gain.
-    let focal = caustic_focal_gain(k1_exit, k2_exit, t_r, ior)
+    // 4-band hero-wavelength Sellmeier dispersed caustic splatting (640, 580, 520, 455 nm).
+    // Forward photon splatting naturally conserves energy via converging flux density (`Phi / A_px`);
+    // clamp Weingarten focal gain to mild modulation `[0.65, 1.15]` so energy is never double-counted.
+    let focal = clamp(caustic_focal_gain(k1_exit, k2_exit, t_r, ior), 0.65, 1.15)
     for bnd in 0..4 {
         let ior_b = sellmeier_ior(ior, bnd)
         let (r_out, ok_b) = caustic_snell(r_in, -n_exit, ior_b)
@@ -351,7 +374,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
                     let view_dir = normalize(v.at - p_recv)
                     let fp2 = max(2.0 * v.pixel() * pl.w, 0.004)
                     let px_area = max((fp2 * fp2) / max(abs(dot(n_recv, view_dir)), 0.25), cell_area * 0.25)
-                    let irrad_rgb = min(flux_rgb / px_area, vec3(28.0))
+                    let irrad_rgb = min(flux_rgb / px_area, vec3(8.0))
                     let hf = sp * 0.5 - vec2(0.5)
                     let x0 = i32(floor(hf.x))
                     let y0 = i32(floor(hf.y))

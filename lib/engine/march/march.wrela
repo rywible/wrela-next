@@ -33,7 +33,7 @@ use march::reflect::{ReflectAo, reflect_ao}
 use march::upscale::{Upscale, jitter_of, upscale}
 use matter::world::{Thing, World, thing}
 use march::proof::{SunVisibility, discard_proven, prove_met, prove_sun_backfacing, sun_marched}
-use march::skylight::{SkyCache, sky_background, sky_cache, sky_clouds, sky_irradiance, sky_specular}
+use march::skylight::{SkyCache, sky_background, sky_cache, sky_irradiance, sky_specular}
 use picture::eye::{Eye, View, view}
 use picture::look::Look
 use picture::picture::{Picture, picture}
@@ -1065,8 +1065,8 @@ fn screen_tiles_cs(
         }
     } else if op == 5 {
         if id.x < width && id.y < height {
-            let px = min(id.x * 2 + ox, full_w - 1)
-            let py = min(id.y * 2 + oy, full_h - 1)
+            let px = min(id.x, full_w - 1)
+            let py = min(id.y, full_h - 1)
             let at = tex_c.load(px, py)
             if at.w <= 0.0 {
                 out_vis.store_at(id.x, id.y, vec4(0.0, 0.0, 0.0, 0.0))
@@ -1292,11 +1292,16 @@ fn moving_finish<M: Field<Substance>>(
             }
         }
     }
+    let gbuf_n = if s.transmission > 0.01 && s.core_kelvin > s.kelvin + 1.0 && s.emissivity > 0.0 {
+        vec4(s.kelvin, s.core_kelvin, s.emissivity, -2.0)
+    } else {
+        vec4(s.bump, m_tilt.x, m_tilt.y, if deep_bulk > 0.5 { -1.0 } else { s.film_nm })
+    }
     Targets4 {
         first: vec4(s.albedo, s.roughness),
         second: vec4(s.given_off(), s.metallic),
         third: vec4(s.ior, s.transmission, s.subsurface, s.coat),
-        fourth: vec4(s.bump, m_tilt.x, m_tilt.y, if deep_bulk > 0.5 { -1.0 } else { s.film_nm }),
+        fourth: gbuf_n,
     }
 }
 
@@ -1359,70 +1364,14 @@ fn sun_carry_cs<M: Field<Substance>>(
     carry_out[id] = marched(w, o, way, s, end: end, half: 0.5 * fp, grows: 0.0, steps: steps, max_steps: 32, track: true, tan: tan, cone: 0.0, use_ray: true, live: ALL_LIVE, use_live: false)
 }
 
-/// Depth-and-normal-guided 4-tap joint-bilateral upsample of the Bayer-jittered half-res
-/// `sun_half_vis` buffer (`(vis, depth, oct_n.x, oct_n.y)`): 1 exact load on the sampled phase
-/// pixel, 1 hardware bilinear early-out on uniform fully-lit/fully-shadowed interior pixels (~90%
-/// of the screen, exact by convexity since `vis in [0, 1]`), and 4 L2-cached bilateral loads on
-/// shadow edges.
-fn sample_sun_half_vis(
+/// Full-resolution combined sun visibility readout (`sun_vis` holds exact `(vis, depth, oct_n)`
+/// from static store + moving world sun rays, with zero half-res stair-stepping or missed thin geometry).
+fn sample_sun_vis_full(
     sun_vis: Texture<Rgba16Float>,
-    smp: Sampler,
     x: u32,
     y: u32,
-    ox: u32,
-    oy: u32,
-    at_w: f32,
-    n: vec3,
 ) -> f32 {
-    let hw = sun_vis.width()
-    let hh = sun_vis.height()
-    if (x & 1) == ox && (y & 1) == oy {
-        return sun_vis.load(min(x >> 1, hw - 1), min(y >> 1, hh - 1)).x
-    }
-    let fx = (f32(x) - f32(ox)) * 0.5
-    let fy = (f32(y) - f32(oy)) * 0.5
-    let uv = vec2((fx + 0.5) / f32(hw), (fy + 0.5) / f32(hh))
-    let s_bil = sun_vis.sample_level(smp, uv, 0.0)
-    if s_bil.x >= 0.999 && abs(s_bil.y - at_w) < max(0.08 * at_w, 0.08) {
-        return 1.0
-    }
-    if s_bil.x <= 0.001 && s_bil.y > 0.01 && abs(s_bil.y - at_w) < max(0.08 * at_w, 0.08) {
-        return 0.0
-    }
-    let x0 = i32(floor(fx))
-    let y0 = i32(floor(fy))
-    let tx = clamp(fx - f32(x0), 0.0, 1.0)
-    let ty = clamp(fy - f32(y0), 0.0, 1.0)
-    let inv_sig = 1.442695 / max(0.06 * at_w, 0.035)
-    var sum_v: f32 = 0.0
-    var sum_w: f32 = 0.0
-    var best_d: f32 = 1.0e30
-    var best_v: f32 = 1.0
-    var k: u32 = 0
-    while k < 4 {
-        let dx = i32(k & 1)
-        let dy = i32(k >> 1)
-        let bw = (if dx == 0 { 1.0 - tx } else { tx }) * (if dy == 0 { 1.0 - ty } else { ty })
-        if bw > 0.0 {
-            let sx = u32(clamp(x0 + dx, 0, i32(hw) - 1))
-            let sy = u32(clamp(y0 + dy, 0, i32(hh) - 1))
-            let tap = sun_vis.load(sx, sy)
-            if tap.y > 0.0 {
-                let diff = abs(tap.y - at_w)
-                if diff < best_d {
-                    best_d = diff
-                    best_v = tap.x
-                }
-                let nd = max(dot(n, oct_unpack_sn(tap.zw)), 0.0)
-                let nw = nd * nd * nd * nd
-                let w = bw * exp2(-diff * inv_sig) * nw
-                sum_v += tap.x * w
-                sum_w += w
-            }
-        }
-        k += 1
-    }
-    if sum_w > 1.0e-5 { sum_v / sum_w } else { best_v }
+    sun_vis.load(min(x, sun_vis.width() - 1), min(y, sun_vis.height() - 1)).x
 }
 
 /// The share of the sun's disc a surface sees, from its ray toward the sun (`sun`'s state): none
@@ -1627,8 +1576,8 @@ fn lit<M: Field<Substance>>(
     which: Texture<R32Uint>,
     given: bool,
     sun_vis: Texture<Rgba16Float>,
-    sun_ox: u32,
-    sun_oy: u32,
+    _sun_ox: u32,
+    _sun_oy: u32,
     two: bool,
     lights: [Light],
     light_patches: [LightPatch],
@@ -1665,10 +1614,11 @@ fn lit<M: Field<Substance>>(
             if given {
                 let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf.load(x, y, GBUF_N) }
                 s = gbuffer_substance(gbuf, x, y)
+                let has_therm = bm.w < -1.5
                 s.film_nm = max(bm.w, 0.0)
-                h_bump = bm.x
-                m_tilt = bm.yz
-                deep_bulk = bm.w < -0.5
+                h_bump = if has_therm { 0.0 } else { bm.x }
+                m_tilt = if has_therm { vec2(0.0) } else { bm.yz }
+                deep_bulk = bm.w < -0.5 && !has_therm
             } else {
                 let (s0, hb, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, gbuf, which, false, false, true, tile_live, cw, use_live)
                 s = s0
@@ -1728,9 +1678,10 @@ fn lit<M: Field<Substance>>(
         if given {
             let bm = if two && which.load(x, y) == 0xFFFFFFFF { vec4(0.0) } else { gbuf.load(x, y, GBUF_N) }
             s = gbuffer_substance(gbuf, x, y)
+            let has_therm = bm.w < -1.5
             s.film_nm = max(bm.w, 0.0)
-            m_tilt = bm.yz
-            deep_bulk = bm.w < -0.5
+            m_tilt = if has_therm { vec2(0.0) } else { bm.yz }
+            deep_bulk = bm.w < -0.5 && !has_therm
         } else {
             let (s0, _, mt) = lit_surface(w, v, d, at, p_raw, fp, x, y, gbuf, which, false, false, false, tile_live, cw, use_live)
             s = s0
@@ -1757,7 +1708,7 @@ fn lit<M: Field<Substance>>(
     // (And, `two`, the Bayer-jittered half-res combined sun shadow upsampled via depth+normal
     // joint-bilateral filter from the L2-resident `sun_half_vis` texture.)
     let sun_vis_f = if two {
-        if dot(n, star.way) > 0.0 { sample_sun_half_vis(sun_vis, smp, x, y, sun_ox, sun_oy, at.w, n) } else { 0.0 }
+        if dot(n, star.way) > 0.0 { sample_sun_vis_full(sun_vis, x, y) } else { 0.0 }
     } else {
         sun_seen(sun.load(x, y), n, star.way).vis()
     }
@@ -1884,11 +1835,7 @@ fn lit<M: Field<Substance>>(
     } else {
         vec3(0.0)
     }
-    let sky_gl = if s.roughness < 0.28 && refl.y > 0.015 && s.spec_weight() > 1.0e-5 {
-        mix(sky_gl_raw, sky_clouds(star, refl, sky_gl_raw), clamp(1.0 - s.roughness * 3.2, 0.0, 1.0))
-    } else {
-        sky_gl_raw
-    }
+    let sky_gl = sky_gl_raw
     let sky_sh = if s.coat > 1.0e-4 {
         if s.roughness <= 0.08 && s.spec_weight() > 1.0e-5 {
             sky_gl
@@ -2035,8 +1982,13 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     let live = if use_live { read_tile_live(tile_live, (x / TILE) + (y / TILE) * cw) } else { ALL_LIVE }
     let w_id = if given && two { which.load(x, y) } else { 0 }
     let from_store = given && (!two || (w_id != 0 && w_id != 0xFFFFFFFF))
-    let bm_r = if given && !(two && w_id == 0xFFFFFFFF) { gbuf.load(x, y, GBUF_N) } else { vec4(0.0) }
-    var n = if dot(bm_r.yz, bm_r.yz) > 1.0e-8 { apply_tilt(at.xyz, bm_r.yz, -d) } else { at.xyz }
+    let bm_r = if given { gbuf.load(x, y, GBUF_N) } else { vec4(0.0) }
+    let has_therm_gbuf = given && bm_r.w < -1.5
+    var n = if !has_therm_gbuf && !(two && w_id == 0xFFFFFFFF) && dot(bm_r.yz, bm_r.yz) > 1.0e-8 {
+        apply_tilt(at.xyz, bm_r.yz, -d)
+    } else {
+        at.xyz
+    }
     let s = if given {
         gbuffer_substance(gbuf, x, y)
     } else {
@@ -2063,19 +2015,24 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     let is_shimmer = ior < 1.04 && !has_emit
     let sigma_a = if is_shimmer { vec3(0.0) } else if is_water { -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 1.15 } else { -log(clamp(s.albedo, vec3(0.04), vec3(0.996))) * 3.0 }
     let min_sigma = min(sigma_a.x, min(sigma_a.y, sigma_a.z))
-    // On glowing transmissive pixels (e.g. cooling molten glass branch / hot shards, ~1-2% of
-    // screen), read the exact surface/core thermal profile once so volumetric internal blackbody
-    // emission and thermal GRIN bending match the path-traced reference without extra G-buffers.
+    // On glowing transmissive pixels (e.g. cooling molten glass branch / `Store`-resident hot
+    // shards), unpack the exact surface/core thermal profile directly from `GBUF_N` (`bm_r.w < -1.5`)
+    // so both moving and baked shards integrate identical 2,001 K volumetric blackbody cores with
+    // zero extra field evaluations.
     var surf_k: f32 = s.kelvin
     var core_k: f32 = s.core_kelvin
     var therm_e: f32 = s.emissivity
-    if has_emit && given && !(store_trans && from_store && two) {
+    if has_therm_gbuf {
+        surf_k = bm_r.x
+        core_k = bm_r.y
+        therm_e = bm_r.z
+    } else if has_emit && given && !(store_trans && from_store && two) {
         let s_hot = w.m.made_of_surface(p)
         surf_k = s_hot.kelvin
         core_k = s_hot.core_kelvin
         therm_e = s_hot.emissivity
     }
-    let has_core = has_emit && core_k > surf_k + 1.0 && therm_e > 0.0
+    let has_core = (has_emit || has_therm_gbuf) && core_k > surf_k + 1.0 && therm_e > 0.0
 
     // 1. Snell refraction into the dielectric interior (up to 14 steps for hot glowing glass,
     // 6 steps for cold dielectrics / low-IOR refractive spell envelopes).
@@ -2108,8 +2065,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     var p_cur = p + r_in * init_step
     var thick: f32 = init_step
     var dv_exit: f32 = 0.0
-    var prev_dv: f32 = 0.0
-    let nh = max(fp * 1.5, 0.0025)
+    let nh = if from_store { max(fp * 2.5, 0.014) } else { max(fp * 1.5, 0.0025) }
     var cur_dir = r_in
     var n_exit = vec3(0.0, 1.0, 0.0)
     var r_out = r_in
@@ -2119,10 +2075,11 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
     var bounces: u32 = 0
     var vol_rad = vec3(0.0)
     var vol_trans = vec3(1.0)
-    let max_int_steps: u32 = if has_core { 10 } else if is_shimmer { 4 } else if is_water { 8 } else { 6 }
+    let max_int_steps: u32 = if has_core { 16 } else if is_shimmer { 16 } else if is_water { 10 } else { 16 }
+    var last_adv: f32 = init_step
     // 1-2. Single flat interior march + volumetric blackbody integration + thermal GRIN + TIR
     // + submerged shoreline seabed detection inside coastal water (`is_water && two`).
-    for is_step in 0..10 {
+    for is_step in 0..16 {
         if is_step >= max_int_steps {
             break
         }
@@ -2149,9 +2106,39 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             w.within(p_cur) * inv_steep
         }
         dv_exit = dv
-        let do_grin = dv < 0.0 && ((has_core && (-dv) > 0.002 && (is_step & 1) == 1) || (is_shimmer && (-dv) > 0.004))
+        let do_grin = dv < 0.0 && has_core && (-dv) > 0.002 && (is_step & 1) == 1
         var n_step = vec3(0.0, 1.0, 0.0)
         if dv >= 0.0 || do_grin {
+            if dv >= 0.0 && last_adv > 0.004 {
+                // 3-step bisection between `p_cur - cur_dir * last_adv` (inside) and `p_cur`
+                // (outside) so curved dielectrics and `Baked` SOLID bricks land within <1 mm of
+                // the true exit zero-crossing without overshooting onto neighboring surfaces.
+                var lo_p = p_cur - cur_dir * last_adv
+                var hi_p = p_cur
+                var lo_t = max(thick - last_adv, 0.004)
+                var hi_t = thick
+                for _bi in 0..3 {
+                    let mid_p = 0.5 * (lo_p + hi_p)
+                    let mid_t = 0.5 * (lo_t + hi_t)
+                    let dm = if store_trans && from_store && two {
+                        occ.distance(mid_p)
+                    } else if use_live {
+                        w.far_live(mid_p, live)
+                    } else {
+                        w.within(mid_p) * inv_steep
+                    }
+                    if dm >= 0.0 {
+                        hi_p = mid_p
+                        hi_t = mid_t
+                        dv_exit = dm
+                    } else {
+                        lo_p = mid_p
+                        lo_t = mid_t
+                    }
+                }
+                p_cur = hi_p
+                thick = max(hi_t, 0.004)
+            }
             n_step = if store_trans && from_store && two {
                 refract_normal_occ(occ, p_cur, dv_exit, nh)
             } else {
@@ -2173,19 +2160,22 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             bounces += 1
             cur_dir = ro
             p_cur = p_cur - n_exit * max(fp * 1.5, 0.004)
-            prev_dv = 0.0
         } else {
             let depth = -dv
             let adv = if has_core {
-                min(max(depth * 1.2, 0.005), 0.016)
-            } else if dv < prev_dv {
-                max(depth * 2.0, 0.06)
+                min(max(depth, 0.004), 0.012)
+            } else if is_shimmer {
+                max(depth * 1.45, 0.045)
             } else {
-                max(depth * 1.25, 0.015)
+                // Step past shallow `Baked` SOLID-cell distance bounds while bisection above
+                // recovers exact `<1 mm` exit intersections on curved dielectrics.
+                max(depth * 1.45, 0.035)
             }
+            last_adv = adv
             if has_core {
-                // Accumulate depth-dependent blackbody emission attenuated by Beer-Lambert absorption.
-                let t_loc = core_temp_at(surf_k, core_k, depth, 0.036)
+                // Accumulate depth-dependent blackbody emission attenuated by Beer-Lambert absorption
+                // using midpoint depth so 16 steps match the 64-step reference core radiance.
+                let t_loc = core_temp_at(surf_k, core_k, depth + 0.35 * adv, 0.036)
                 let emit_loc = glow(t_loc) * therm_e
                 vol_rad += emit_loc * ((1.0 - exp(-adv * 14.0)) * vol_trans)
                 vol_trans *= exp(-sigma_a * adv)
@@ -2196,33 +2186,31 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
                     let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / ior)
                     cur_dir = normalize(cur_dir + bend)
                 }
-            } else if is_shimmer && do_grin {
-                // Eikonal curved-ray GRIN lensing for hot-air shimmer and spherical shockwave shells:
-                // bends rays continuously along `grad(n(p))` proportional to `(ior - 1)` shell gradient.
-                let dn_mag = (ior - 1.0) * 18.0 * exp(-2.2 * depth)
-                let dn_grad = n_step * dn_mag
-                let bend = (dn_grad - cur_dir * dot(dn_grad, cur_dir)) * (adv / max(ior, 1.0))
-                cur_dir = normalize(cur_dir + bend)
             }
-            prev_dv = dv
             p_cur += cur_dir * adv
             thick += adv
             // Once Beer-Lambert transmittance drops below ~1.8% across RGB (deep water/dark glass)
             // and emission is absent, deeper interior steps cannot affect the pixel.
-            if thick > 1.6 || (!has_emit && thick * min_sigma > 4.0) {
+            if thick > 6.0 || (!has_emit && !is_shimmer && thick * min_sigma > 4.0) {
                 break
             }
         }
     }
     thick = max(thick, 0.006)
 
-    // 3. Trace refracted exit ray through both stored and moving scenes in <= 10 steps, skipping
+    // 3. Trace refracted exit ray through both stored and moving scenes in <= 24 steps, skipping
     // `occ.distance` completely whenever the exit ray misses `occ`'s bounding sphere.
-    let o_bg = if hit_submerged { p_cur } else { p_cur + n_exit * max(fp * 2.0, 0.006) }
+    let exit_pad = max(fp * 2.5, 0.012)
+    let o_bg = if hit_submerged { p_cur } else { p_cur + n_exit * exit_pad + r_out * exit_pad }
     var t_bg: f32 = 0.0
     var hit_bg = hit_submerged
     var dv_bg: f32 = sub_dv
     var hit_moving = false
+    if is_shimmer && !exited {
+        exited = true
+        r_out = cur_dir
+        n_exit = cur_dir
+    }
     if exited && !hit_submerged {
         var occ_t_lo: f32 = 1.0e30
         var occ_t_hi: f32 = -1.0
@@ -2237,24 +2225,37 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
                 occ_t_hi = -b_o + sr
             }
         }
-        let max_ex: u32 = if is_shimmer { 5 } else { 6 }
-        for ex_step in 0..6 {
+        let max_ex: u32 = 32
+        for ex_step in 0..32 {
             if ex_step >= max_ex {
                 break
             }
             let q = o_bg + r_out * t_bg
             let in_occ = two && t_bg >= occ_t_lo && t_bg <= occ_t_hi
             let d_occ = if in_occ { occ.distance(q) } else if two && t_bg < occ_t_lo { max(occ_t_lo - t_bg, 0.03) } else { 1.0e30 }
-            let d_mov = if two && is_shimmer { 1.0e30 } else if use_live { w.far_live(q, live) } else { w.within(q) * inv_steep }
+            let d_mov = if use_live { w.far_live(q, live) } else { w.within(q) * inv_steep }
             let dv = if two { min(d_occ, d_mov) } else { d_mov }
             dv_bg = dv
             if dv < max(0.005, 0.005 * t_bg) {
+                let mov_hit = !two || !in_occ || d_mov < d_occ
+                if is_shimmer && mov_hit {
+                    // Avoid stopping on the air-shimmer envelope itself while still seeing solid
+                    // or glowing moving objects behind it (e.g. `GlassBranch` behind `HeatPlume`).
+                    let s_chk = w.m.made_of_surface(q)
+                    if s_chk.transmission > 0.85 && s_chk.ior < 1.04 {
+                        t_bg += max(min(d_occ * 0.5, 0.12), 0.04)
+                        if t_bg > 30.0 {
+                            break
+                        }
+                        continue
+                    }
+                }
                 hit_bg = true
-                hit_moving = !in_occ || d_mov < d_occ
+                hit_moving = mov_hit
                 break
             }
             t_bg += max(dv, 0.03)
-            if t_bg > 22.0 {
+            if t_bg > 30.0 {
                 break
             }
         }
@@ -2298,7 +2299,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             let s_bg = if two && !hit_moving {
                 occ.channels(p_bg)
             } else {
-                lambert(vec3(0.18, 0.22, 0.28))
+                w.m.made_of_surface(p_bg)
             }
             let bg_h = max(0.004, 0.004 * t_bg)
             let n_bg = if two && !hit_moving {
@@ -2309,7 +2310,7 @@ fn refract_glass<M: Field<Substance>, O: Field<Substance>>(
             let to_bg = -r_out
             let ndl_bg = max(dot(n_bg, star.way), 0.0)
             var e_bg = s_bg.given_off()
-            e_bg += s_bg.scatters(n_bg, star.way, to_bg) * star.light * (ndl_bg * 0.7)
+            e_bg += s_bg.scatters(n_bg, star.way, to_bg) * star.light * ndl_bg
             let refl_bg = n_bg * (2.0 * dot(n_bg, to_bg)) - to_bg
             let irr_bg = sky_irradiance(sky_maps, smp, n_bg)
             let glossy_bg = sky_specular(sky_maps, smp, refl_bg, s_bg.roughness)
@@ -2921,12 +2922,10 @@ impl MarchSight {
         self.sun_a = writable_texture(width: 1, height: 1)
         self.sun_b = writable_texture(width: 1, height: 1)
         self.sun_also = writable_texture(width: 1, height: 1)
-        let hw = max((width + 1) / 2, 1)
-        let hh = max((height + 1) / 2, 1)
-        self.sun_half_a = writable_texture(width: hw, height: hh)
-        self.sun_half_b = writable_texture(width: hw, height: hh)
-        self.sun_half_also = writable_texture(width: hw, height: hh)
-        self.sun_half_vis = writable_texture(width: hw, height: hh)
+        self.sun_half_a = writable_texture(width: 1, height: 1)
+        self.sun_half_b = writable_texture(width: 1, height: 1)
+        self.sun_half_also = writable_texture(width: 1, height: 1)
+        self.sun_half_vis = writable_texture(width: width, height: height)
         let carry_h = clamp((width * height / 64 + PACK_W - 1) / PACK_W, 8, 32)
         self.edge_pixels = buffer(PACK_W * carry_h)
         self.carry_out = buffer(PACK_W * carry_h)
@@ -2950,13 +2949,16 @@ impl MarchSight {
         }
     }
 
-    /// Lazily sizes full-res sun targets (`sun_a`, `sun_b`) only for full-res sun marching paths.
+    /// Lazily sizes full-res sun targets (`sun_a`, `sun_b`, `sun_also`) for full-res sun marching.
     pub fn ensure_full_sun(mut self) {
         if self.sun_a.width() != self.width || self.sun_a.height() != self.height {
             self.sun_a = writable_texture(width: self.width, height: self.height)
         }
         if self.sun_b.width() != self.width || self.sun_b.height() != self.height {
             self.sun_b = writable_texture(width: self.width, height: self.height)
+        }
+        if self.sun_also.width() != self.width || self.sun_also.height() != self.height {
+            self.sun_also = writable_texture(width: self.width, height: self.height)
         }
     }
 
@@ -3203,13 +3205,14 @@ impl MarchSight {
         self.sun_last_a = false
     }
 
-    /// Bayer-jittered half-res moving sun march + compact L2-resident `sun_half_vis` combination
-    /// (`(vis, depth, oct_n.xy)`), eliminating full-res edge compaction and refinement passes.
-    pub fn sun_half_both<W: World, M: World>(mut self, stored: W, moving: M, v: View, star: Sun, ox: u32, oy: u32) {
+    /// Full-resolution combined static-store + moving-world sun shadow pass into `sun_half_vis`
+    /// (zero half-res bilateral stair-stepping or missed sub-pixel shadows on thin staves).
+    pub fn sun_half_both<W: World, M: World>(mut self, stored: W, moving: M, v: View, star: Sun, _ox: u32, _oy: u32) {
+        self.ensure_full_sun()
         let full_w = self.width
         let full_h = self.height
-        let hw = self.sun_half_b.width()
-        let hh = self.sun_half_b.height()
+        let hw = full_w
+        let hh = full_h
         let hcw = (hw + TILE - 1) / TILE
         let hch = (hh + TILE - 1) / TILE
         let max_carry = self.carry_out.len()
@@ -3221,14 +3224,14 @@ impl MarchSight {
         let steps = round_steps(step)
         let b = bands(hw, hh, steps, step)
         let t_tan = tan(star.size)
-        self.sun_ox = ox
-        self.sun_oy = oy
+        self.sun_ox = 0
+        self.sun_oy = 0
         label("march_sun")
-        // 1. Finish any rare half-res store rays that exceeded `SUN_STEPS`.
+        // 1. Finish any rare full-res store rays that exceeded `SUN_STEPS`.
         write(mut self.edge_count, 0, [0])
-        dispatch(screen_tiles_cs.bind(op: 3, state: self.sun_half_b, tex_b: self.state_a, tex_c: self.drawn.place, hdr_in: self.hdr, way: star.way, width: hw, height: hh, full_w: full_w, full_h: full_h, ox: ox, oy: oy, max_edges: max_carry, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
-        self.sun_carry_sliced(ws, v, star, t_tan, stride: 2, ox: ox, oy: oy, half: true)
-        // 2. Half-res moving-world sun march (reads `sun_half_b` directly to skip store shadows).
+        dispatch(screen_tiles_cs.bind(op: 3, state: self.sun_b, tex_b: self.state_a, tex_c: self.drawn.place, hdr_in: self.hdr, way: star.way, width: hw, height: hh, full_w: full_w, full_h: full_h, ox: 0, oy: 0, max_edges: max_carry, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
+        self.sun_carry_sliced(ws, v, star, t_tan, stride: 1, ox: 0, oy: 0, half: false)
+        // 2. Full-res tile-pruned moving-world sun march (skips >90% of tiles outside moving AABBs).
         var now: Vec<Thing> = Vec::new()
         moving.things(mut now)
         var bs: Vec<vec4> = Vec::new()
@@ -3247,12 +3250,12 @@ impl MarchSight {
         let use_live = sun_again == 4
         if use_live {
             dispatch(
-                tile_prune_cs.bind(op: 1, w: wm, v: v, place: self.drawn.place, store_sun: self.sun_half_b, lights: self.lights.lights.items(), lights_n: 0, way: star.way, tan: t_tan, most: 1.0e9, width: hw, height: hh, full_w: full_w, full_h: full_h, stride: 2, ox: ox, oy: oy, cw: hcw, tile_live: mut self.tile_sun_live, tile_end: mut self.tile_eye_end),
+                tile_prune_cs.bind(op: 1, w: wm, v: v, place: self.drawn.place, store_sun: self.sun_b, lights: self.lights.lights.items(), lights_n: 0, way: star.way, tan: t_tan, most: 1.0e9, width: hw, height: hh, full_w: full_w, full_h: full_h, stride: 1, ox: 0, oy: 0, cw: hcw, tile_live: mut self.tile_sun_live, tile_end: mut self.tile_eye_end),
                 groups: (hcw, hch, 1),
             )
         }
-        let pass = begin_pass(mut self.sun_half_also, keep: false)
-        banded_sun(pass, wm, v, self.drawn.place, self.sun_half_a, self.coarse_a, self.last_place, self.sun_half_b, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), hcw, 2, ox, oy, 0, star.way, t_tan, 1.0e9, steps, use_live, b, hw, hh)
+        let pass = begin_pass(mut self.sun_also, keep: false)
+        banded_sun(pass, wm, v, self.drawn.place, self.sun_a, self.coarse_a, self.last_place, self.sun_b, sun_again, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tile_eye_end.items(), hcw, 1, 0, 0, 0, star.way, t_tan, 1.0e9, steps, use_live, b, hw, hh)
         pass.end()
         let sun_rounds = rounds(SUN_STEPS, steps)
         let rem = if sun_rounds > 1 { sun_rounds - 1 } else { 0 }
@@ -3267,20 +3270,19 @@ impl MarchSight {
                 self.tile_dispatch = buffer(slices)
             }
             self.tiles.clear()
-            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_half_also, tex_b: self.sun_half_b, tex_c: self.drawn.place, hdr_in: self.hdr, way: star.way, width: hw, height: hh, full_w: full_w, full_h: full_h, ox: ox, oy: oy, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
+            dispatch(screen_tiles_cs.bind(op: 0, state: self.sun_also, tex_b: self.sun_b, tex_c: self.drawn.place, hdr_in: self.hdr, way: star.way, width: hw, height: hh, full_w: full_w, full_h: full_h, ox: 0, oy: 0, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis), groups: (hcw, hch, 1))
             dispatch(march_args_cs.bind(op: 0, count: self.tiles.count(), per: per, slices: slices, max_edges: 0, dispatch_args: mut self.tile_dispatch, draw_args: mut self.refract_draw), over: slices)
             for r in 0..cont {
                 if r % 2 == 0 {
-                    dispatched_sun(wm, v, self.drawn.place, self.sun_half_also, self.sun_half_b, sun_again, 1, 2, ox, oy, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_half_a)
+                    dispatched_sun(wm, v, self.drawn.place, self.sun_also, self.sun_b, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_a)
                 } else {
-                    dispatched_sun(wm, v, self.drawn.place, self.sun_half_a, self.sun_half_b, sun_again, 1, 2, ox, oy, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_half_also)
+                    dispatched_sun(wm, v, self.drawn.place, self.sun_a, self.sun_b, sun_again, 1, 1, 0, 0, 0, self.spheres.items(), sun_n, self.tile_sun_live.items(), self.tiles.items(), self.tile_dispatch, slices, per, hw, hh, hcw, star.way, t_tan, 1.0e9, steps, use_live, mut self.sun_also)
                 }
             }
         }
-        // 3. Combine static + moving half-res sun shadows into compact 2.1 MiB `sun_half_vis`
-        // for depth+normal joint-bilateral upsampling directly inside `lit`.
+        // 3. Combine full-res static + moving sun shadows into `sun_half_vis`.
         dispatch(
-            screen_tiles_cs.bind(op: 5, state: self.sun_half_b, tex_b: self.sun_half_also, tex_c: self.drawn.place, hdr_in: self.hdr, way: star.way, width: hw, height: hh, full_w: full_w, full_h: full_h, ox: ox, oy: oy, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis),
+            screen_tiles_cs.bind(op: 5, state: self.sun_b, tex_b: self.sun_also, tex_c: self.drawn.place, hdr_in: self.hdr, way: star.way, width: hw, height: hh, full_w: full_w, full_h: full_h, ox: 0, oy: 0, max_edges: 0, first: 0, chunk: 0, carry_out: self.carry_out.items(), tiles: mut self.tiles, out_count: mut self.edge_count, out_pixels: mut self.edge_pixels, out_tex: mut self.sun_a, out_vis: mut self.sun_half_vis),
             groups: (hcw, hch, 1),
         )
         self.sun_last_a = false
@@ -4025,8 +4027,8 @@ fn draw_lit_pass<M: Field<Substance>>(
     gbuf: TextureArray<Rgba16Float>,
     which: Texture<R32Uint>,
     sun_vis: Texture<Rgba16Float>,
-    sun_ox: u32,
-    sun_oy: u32,
+    _sun_ox: u32,
+    _sun_oy: u32,
     lights: GpuSpan<Light>,
     light_patches: GpuSpan<LightPatch>,
     lights_n: u32,
@@ -4052,7 +4054,7 @@ fn draw_lit_pass<M: Field<Substance>>(
     let use_live = given && two
     for k in 0..band_count(lb, height) {
         band(lp, k, lb, width, height)
-        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, sun_vis: sun_vis, sun_ox: sun_ox, sun_oy: sun_oy, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med, use_live: use_live), vertices: 3)
+        draw(lp, cover, lit.bind(w: w, med_tex: med_tex, med_depth: med_depth, v: v, place: place, sun: sun, star: star, sky_maps: sky_maps, smp: smp, gbuf: gbuf, which: which, given: given, sun_vis: sun_vis, _sun_ox: _sun_ox, _sun_oy: _sun_oy, two: two, lights: lights, light_patches: light_patches, lights_n: lights_n, light_depth: light_depth, many_n: many_n, restir_res: restir_res, fb_w: width, rc_on: rc_on, raw_ao: raw_ao, raw_rc: raw_rc, caustic_tex: caustic_tex, has_caustics: has_caustics, tile_live: tile_live, tile_lights: tile_lights, cw: cw, has_bump: do_bump, has_med: has_med, use_live: use_live), vertices: 3)
     }
 }
 

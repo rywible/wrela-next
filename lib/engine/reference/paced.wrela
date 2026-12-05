@@ -17,7 +17,7 @@ use picture::screen::luma
 use reference::reference::{THICK, dice, halton, jitter}
 use reference::traced::{
     Emitters, FACING_H, FAR, HALVINGS, LEAST, LEAST_DOUBLES, LEAST_FAR, LEAVE, MOST_BOUNCES,
-    MOST_RAYS, MOST_STEPS, SIMPLE, WHOLE, cosine_way, die, emitter_pdf, no_emitters,
+    MOST_RAYS, MOST_STEPS, SIMPLE, WHOLE, bsdf_pdf, die, emitter_pdf, no_emitters, sample_bsdf,
     sample_emitter, sun_way, tetra_corner,
 }
 use std::field::Field
@@ -551,7 +551,7 @@ pub fn paced_far_step<M: Field<Substance>, S: Sky, L: Look>(
         }
     } else if stage == RAY_DEPTH {
         let depth = s.st.w
-        if depth <= MOST_BOUNCES && depth <= at.bounces {
+        if depth <= MOST_BOUNCES && depth <= at.bounces && s.extra.w > 0.0 {
             let o = if depth == 0 { s.p.xyz + s.n.xyz * LEAVE } else { s.q.xyz + s.nq.xyz * LEAVE }
             let way = s.way.xyz
             s.march = march_begun(o, way, 0.0, min(m.span(o, way).y, FAR))
@@ -712,14 +712,16 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
             let p = s.p.xyz
             let n = s.n.xyz
             let to = -look_ray(view, at, index).1
-            let way = cosine_way(n, die(a, k), die(a, k + 1))
-            let carried = sub.scatters(n, way, to) * (PI / f32(at.rays))
-            let p_bsdf = max(dot(n, way), 0.0) / PI
+            let inv_rays = 1.0 / f32(at.rays)
+            let (way, wt0, p_bsdf) = sample_bsdf(sub, n, to, die(a, k + 5), die(a, k), die(a, k + 1))
+            let carried = wt0 * inv_rays
             s.carried = vec4(carried, 0.0)
             s.way = vec4(way, 0.0)
             s.st.w = 0
             if at.light == SIMPLE {
-                s.e = vec4(s.e.xyz + carried * sky.light(way), s.e.w)
+                if p_bsdf > 0.0 {
+                    s.e = vec4(s.e.xyz + carried * sky.light(way), s.e.w)
+                }
                 s.st.z = r + 1
             } else {
                 var did_light = false
@@ -730,8 +732,7 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
                     if cos_l > 0.0 {
                         let p_l = emitter_pdf(o0, emitters, wl)
                         if p_l > 0.0 {
-                            let p_b = cos_l / PI
-                            let inv_rays = 1.0 / f32(at.rays)
+                            let p_b = bsdf_pdf(sub, n, wl, to)
                             let wt = sub.scatters(n, wl, to) * (cos_l / (p_l + p_b) * inv_rays)
                             s.extra = vec4(wt, p_bsdf)
                             s.march = march_begun(o0, wl, 0.0, min(m.span(o0, wl).y, FAR))
@@ -742,7 +743,11 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
                 }
                 if !did_light {
                     s.extra = vec4(vec3(0.0), p_bsdf)
-                    s.st.x = RAY_DEPTH
+                    if p_bsdf > 0.0 {
+                        s.st.x = RAY_DEPTH
+                    } else {
+                        s.st.z = r + 1
+                    }
                 }
             }
         } else {
@@ -753,7 +758,12 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
     } else if stage == LIGHT_SHADE {
         s.e = vec4(s.e.xyz + s.extra.xyz * sub.given_off(), s.e.w)
         s.st.w = 0
-        s.st.x = RAY_DEPTH
+        if s.extra.w > 0.0 {
+            s.st.x = RAY_DEPTH
+        } else {
+            s.st.z += 1
+            s.st.x = RAY
+        }
     } else if stage == RAY_SHADE {
         let q = s.q.xyz
         let nq = s.nq.xyz
@@ -784,9 +794,8 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
         let stop = s.st.w - 1
         let a = dice(at.x, at.y, s.st.y, at.salt)
         let kq = 2 + 64 * s.st.z + 8 + 8 * stop
-        let next = cosine_way(nq, die(a, kq + 2), die(a, kq + 3))
-        let next_carried = s.carried.xyz * sub.scatters(nq, next, -way) * PI
-        let next_pb = max(dot(nq, next), 0.0) / PI
+        let (next, wnext, next_pb) = sample_bsdf(sub, nq, -way, die(a, kq + 7), die(a, kq + 2), die(a, kq + 3))
+        let next_carried = s.carried.xyz * wnext
         var did_light = false
         if emitters.count > 0 {
             let oq = q + nq * LEAVE
@@ -795,7 +804,7 @@ pub fn paced_sub_step<M: Field<Substance>, S: Sky>(
             if cql > 0.0 {
                 let pql = emitter_pdf(oq, emitters, wql)
                 if pql > 0.0 {
-                    let pqb = cql / PI
+                    let pqb = bsdf_pdf(sub, nq, wql, -way)
                     let wqt = s.carried.xyz * sub.scatters(nq, wql, -way) * (cql / (pql + pqb))
                     s.extra = vec4(wqt, next_pb)
                     s.carried = vec4(next_carried, s.carried.w)
