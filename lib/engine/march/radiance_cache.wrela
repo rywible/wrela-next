@@ -619,7 +619,7 @@ fn rc_trace_rays<S: Field<Substance>>(
     let step = rc_step(c)
     let reach = 28.0 * step
     let w = rc_hemi_ray(n, r, slot, turn)
-    let o = p + n * max(0.05 * step, 0.025)
+    let o = p + n * max(0.12 * step, 0.035)
     var out = vec4(0.0, 0.0, 0.0, 1.0)
 
     var t: f32 = 0.0
@@ -632,20 +632,23 @@ fn rc_trace_rays<S: Field<Substance>>(
         let h = stored.distance(o + w * t)
         last_h = h
         if h < 0.008 + 0.0025 * t {
-            if _i < 2 && t < 0.14 {
-                t += max(0.05 - h, 0.04)
+            if _i < 3 && t < 0.18 {
+                t += max(0.06 - h, 0.05)
             } else {
                 met = true
                 break
             }
         } else {
-            t += max(h, 0.004)
+            // Minimum stride `0.015 + 0.025 * t` prevents Zeno-creeping along Lipschitz-scaled
+            // grazing surfaces (arches, fluted columns, basalt ledges) while preserving exact
+            // hits on walls and enclosed ceilings.
+            t += max(h, 0.015 + 0.025 * t)
         }
     }
     if !met {
-        // Count as open sky when the ray escaped `reach` or cleared into open air (`last_h > 0.18 m`);
-        // rays trapped in tight enclosed corners stay occluded (`0.0`).
-        out = vec4(0.0, 0.0, 0.0, if t >= reach || last_h > 0.18 { 1.0 } else { 0.0 })
+        // A ray that marched all `RC_STEPS` without hitting solid geometry escaped to sky unless
+        // it stayed trapped tightly against a surface (`last_h <= 0.05 m` and short travel).
+        out = vec4(0.0, 0.0, 0.0, if t >= reach * 0.5 || last_h > 0.06 { 1.0 } else { 0.0 })
     } else {
         let q = o + w * t
         let eh = min(0.014 * t + 0.004, 0.25 * step)
@@ -678,9 +681,9 @@ fn rc_trace_rays<S: Field<Substance>>(
                         out_sun = false
                         break
                     }
-                    u += max(hs, 0.004)
+                    u += max(hs, 0.02 + 0.03 * u)
                 }
-                sun_v = if out_sun && (u >= sun_reach || last_hs > 0.22) { facing } else { 0.0 }
+                sun_v = if out_sun && (u >= sun_reach * 0.5 || last_hs > 0.12) { facing } else { 0.0 }
             }
             var e = star.light * sun_v
             // 2. Direct local lights (shadowed by shadow cubes), tracking dominant emitter for
@@ -720,21 +723,23 @@ fn rc_trace_rays<S: Field<Substance>>(
             var est_sky: f32 = 0.0
             if prev_trust < 0.99 {
                 let up_d = normalize(nq + vec3(0.0, 1.1, 0.0))
-                let up_o = q + nq * 0.03
+                let up_o = q + nq * 0.04
                 var uu: f32 = 0.0
+                var last_hu: f32 = 0.0
                 var up_ok = true
                 for _u in 0..6 {
-                    if uu >= 4.5 {
+                    if uu >= 4.0 {
                         break
                     }
                     let hu = stored.distance(up_o + up_d * uu)
+                    last_hu = hu
                     if hu < 0.015 {
                         up_ok = false
                         break
                     }
-                    uu += max(hu, 0.04)
+                    uu += max(hu, 0.22 + 0.15 * uu)
                 }
-                est_sky = if up_ok && uu >= 4.5 { 1.0 } else { 0.0 }
+                est_sky = if up_ok && (uu >= 2.2 || last_hu > 0.22) { 1.0 } else { 0.0 }
             }
             let seen_sky = mix(est_sky, prev_sky, prev_trust)
             e += sky_irradiance(diff, smp, nq) * seen_sky + prev_irr * prev_trust
