@@ -585,6 +585,31 @@ fn handle_http(stream: &mut TcpStream, state: &mut WarmState, cfg: &ServerConfig
         return false;
     }
 
+    if method == "GET" && path == "/spell-tree" {
+        let json = wrela_tape_jit::workbench::spell_tree_json();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return false;
+    }
+
+    if method == "POST" && path == "/spell" {
+        let req = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+        let utt = req.get("utterance").and_then(|v| v.as_str()).unwrap_or("");
+        let inc = req.get("incoming").and_then(|v| v.as_str()).unwrap_or("burn air strike");
+        let json = wrela_tape_jit::workbench::compile_utterance_json(utt, inc);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json.len(),
+            json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return false;
+    }
+
     if method == "POST" && path == "/trim" {
         let drop_all = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()

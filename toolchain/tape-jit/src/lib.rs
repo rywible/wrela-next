@@ -15,6 +15,12 @@
 #![no_std]
 extern crate alloc;
 
+pub mod simd;
+#[cfg(all(target_arch = "wasm32", not(test)))]
+pub mod wasm_abi;
+pub mod workbench;
+pub mod wtape;
+
 use alloc::vec;
 use alloc::vec::Vec;
 

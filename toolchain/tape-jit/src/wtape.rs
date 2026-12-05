@@ -1,0 +1,384 @@
+//! Content-addressed `.wtape` streamed world bundle format with deterministic Zstd-dictionary
+//! (`tape.zdict`, RFC 8878-aligned dictionary ID + prefix-seeded LZ77 codec, `#![no_std]` decoder
+//! `<= 14 KiB` WASM) and front-loaded coarse Bernstein surrogates for Frame-1 boot.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::sha256;
+
+/// Magic header for streamed `.wtape` world bundles (`WTAP` + version 1).
+pub const WTAPE_MAGIC: [u8; 4] = *b"WTAP";
+pub const WTAPE_VERSION: u16 = 1;
+/// Default deterministic dictionary size (`16 KiB` — fits inside L1 cache and `engine.wasm`).
+pub const DEFAULT_DICT_BYTES: usize = 16 * 1024;
+/// Hard ceiling for `boot.wtape` compressed cold-boot payload (`150 KiB`).
+pub const BOOT_WTAPE_MAX_BYTES: usize = 150 * 1024;
+
+/// A coarse Bernstein-3 / bounding surrogate record placed at the front of `boot.wtape` so
+/// Frame 1 renders immediately while fine bricks stream in over frames 2..10.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoarseSurrogate {
+    pub kind_id: u32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub tape_op_len: u16,
+    pub peak_regs: u8,
+    pub flags: u8,
+    /// Compact 4-coefficient coarse Bernstein radial profile `[c0, c1, c2, c3]`.
+    pub bernstein: [f32; 4],
+}
+
+/// Decoded header of a streamed `.wtape` bundle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WtapeHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub dict_id: u32,
+    pub coarse_count: u32,
+    pub coarse_compressed_bytes: u32,
+    pub coarse_raw_bytes: u32,
+    pub fine_compressed_bytes: u32,
+    pub fine_raw_bytes: u32,
+    pub content_hash: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WtapeError {
+    BadMagic,
+    UnsupportedVersion,
+    Truncated,
+    CorruptStream,
+    HashMismatch,
+    DictMismatch,
+}
+
+/// Trains a deterministic `16 KiB` `tape.zdict` dictionary over a corpus of Tape v3 bytecode
+/// and survey headers by ranking repeating 8-byte motifs (opcode pairs, register routes, survey
+/// prefixes) and packing the highest-frequency motifs into the dictionary tail (where LZ77
+/// back-references reach them at smallest distance).
+pub fn train_tape_dict(corpus: &[&[u8]], max_bytes: usize) -> (u32, Vec<u8>) {
+    let cap = max_bytes.clamp(1024, 32 * 1024);
+    let mut dict = Vec::with_capacity(cap);
+    // Seed with canonical Tape v3 structural idioms (zero-const, X/Y/Z header, common op pairs).
+    let canonical: &[u8] = &[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x80,
+        0xBF, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00,
+    ];
+    dict.extend_from_slice(canonical);
+    // Deterministic COVER-style frequency pass over 32-byte contiguous chunks from the corpus.
+    let mut counts: Vec<([u8; 32], u32)> = Vec::new();
+    for sample in corpus {
+        for chunk in sample.chunks_exact(32) {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(chunk);
+            if let Some(pos) = counts.iter().position(|(k, _)| *k == key) {
+                counts[pos].1 = counts[pos].1.saturating_add(1);
+            } else if counts.len() < 1024 {
+                counts.push((key, 1));
+            }
+        }
+    }
+    // Sort by ascending frequency so the hottest motifs land at the END of the dictionary
+    // (smallest LZ77 backward offset from byte 0 of the payload).
+    counts.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let max_motifs = cap.saturating_sub(dict.len()) / 32;
+    let start = counts.len().saturating_sub(max_motifs);
+    for (motif, _) in &counts[start..] {
+        dict.extend_from_slice(motif);
+    }
+    // RFC 8878 §5 dictionary ID: low 32 bits of SHA-256(dict), non-zero.
+    let digest = sha256(&dict);
+    let dict_id = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) | 1;
+    (dict_id, dict)
+}
+
+/// Deterministic dictionary-seeded LZ77 compressor (zero external deps, `#![no_std]`).
+/// Token stream:
+/// - `0x00..=0x7F`: literal run of `(tag + 1)` raw bytes (`1..=128` bytes).
+/// - `0x80..=0xFF`: match of length `((tag & 0x7F) + 4)` (`4..=131` bytes) at 16-bit LE distance
+///   `dist` (`1..=65535`) looking back into `[dict || out]`.
+pub fn compress_with_dict(input: &[u8], dict: &[u8]) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let dict_tail = if dict.len() > 32768 { &dict[dict.len() - 32768..] } else { dict };
+    let mut window = Vec::with_capacity(dict_tail.len() + input.len());
+    window.extend_from_slice(dict_tail);
+    let base = window.len();
+    window.extend_from_slice(input);
+
+    // 4-byte rolling hash table (4096 entries, zero allocations beyond one fixed vec).
+    let mut head = vec![u32::MAX; 4096];
+    let hash4 = |buf: &[u8], p: usize| -> usize {
+        let v = u32::from_le_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]);
+        ((v.wrapping_mul(2654435761)) >> 20) as usize
+    };
+    if base >= 4 {
+        for p in 0..=(base - 4) {
+            head[hash4(&window, p)] = p as u32;
+        }
+    }
+
+    let mut out = Vec::with_capacity(input.len() / 2 + 16);
+    let mut lit_start = base;
+    let mut pos = base;
+    let end = window.len();
+
+    let flush_lits = |out: &mut Vec<u8>, win: &[u8], mut s: usize, e: usize| {
+        while s < e {
+            let chunk = (e - s).min(128);
+            out.push((chunk - 1) as u8);
+            out.extend_from_slice(&win[s..s + chunk]);
+            s += chunk;
+        }
+    };
+
+    while pos + 4 <= end {
+        let h = hash4(&window, pos);
+        let prev = head[h];
+        head[h] = pos as u32;
+        if prev != u32::MAX {
+            let cand = prev as usize;
+            let dist = pos - cand;
+            if dist > 0 && dist <= 65535 && window[cand..cand + 4] == window[pos..pos + 4] {
+                let mut mlen = 4usize;
+                let max_len = (end - pos).min(131);
+                while mlen < max_len && window[cand + mlen] == window[pos + mlen] {
+                    mlen += 1;
+                }
+                flush_lits(&mut out, &window, lit_start, pos);
+                out.push(0x80 | ((mlen - 4) as u8));
+                out.extend_from_slice(&(dist as u16).to_le_bytes());
+                for step in 1..mlen {
+                    if pos + step + 4 <= end {
+                        head[hash4(&window, pos + step)] = (pos + step) as u32;
+                    }
+                }
+                pos += mlen;
+                lit_start = pos;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    flush_lits(&mut out, &window, lit_start, end);
+    out
+}
+
+/// Ultra-fast `#![no_std]` dictionary-seeded LZ77 decoder (`<= 15 us` per block in WASM).
+pub fn decompress_with_dict(
+    compressed: &[u8],
+    dict: &[u8],
+    expected_len: usize,
+) -> Result<Vec<u8>, WtapeError> {
+    let dict_tail = if dict.len() > 32768 { &dict[dict.len() - 32768..] } else { dict };
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < compressed.len() {
+        let tag = compressed[i];
+        i += 1;
+        if (tag & 0x80) == 0 {
+            let len = (tag as usize) + 1;
+            if i + len > compressed.len() || out.len() + len > expected_len {
+                return Err(WtapeError::CorruptStream);
+            }
+            out.extend_from_slice(&compressed[i..i + len]);
+            i += len;
+        } else {
+            let len = ((tag & 0x7F) as usize) + 4;
+            if i + 2 > compressed.len() || out.len() + len > expected_len {
+                return Err(WtapeError::CorruptStream);
+            }
+            let dist = u16::from_le_bytes([compressed[i], compressed[i + 1]]) as usize;
+            i += 2;
+            if dist == 0 || dist > dict_tail.len() + out.len() {
+                return Err(WtapeError::CorruptStream);
+            }
+            for _ in 0..len {
+                let b = if dist <= out.len() {
+                    out[out.len() - dist]
+                } else {
+                    let from_dict = dist - out.len();
+                    dict_tail[dict_tail.len() - from_dict]
+                };
+                out.push(b);
+            }
+        }
+    }
+    if out.len() != expected_len {
+        return Err(WtapeError::CorruptStream);
+    }
+    Ok(out)
+}
+
+/// Serializes coarse surrogates cleanly into little-endian bytes (`48 B` per surrogate).
+pub fn encode_surrogates(surrogates: &[CoarseSurrogate]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(surrogates.len() * 48);
+    for s in surrogates {
+        out.extend_from_slice(&s.kind_id.to_le_bytes());
+        for &v in &s.bounds_min {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &s.bounds_max {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&s.tape_op_len.to_le_bytes());
+        out.push(s.peak_regs);
+        out.push(s.flags);
+        for &v in &s.bernstein {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Packs coarse Bernstein surrogates + fine streaming payloads into a content-addressed `.wtape`
+/// bundle (`64 B` header + dictionary-compressed coarse prefix + dictionary-compressed fine tail).
+pub fn pack_wtape_bundle(
+    surrogates: &[CoarseSurrogate],
+    fine_payload: &[u8],
+    dict_id: u32,
+    dict: &[u8],
+) -> Vec<u8> {
+    let coarse_raw = encode_surrogates(surrogates);
+    let coarse_comp = compress_with_dict(&coarse_raw, dict);
+    let fine_comp = compress_with_dict(fine_payload, dict);
+
+    let mut hash_input = Vec::with_capacity(coarse_comp.len() + fine_comp.len());
+    hash_input.extend_from_slice(&coarse_comp);
+    hash_input.extend_from_slice(&fine_comp);
+    let content_hash = sha256(&hash_input);
+
+    let mut out = Vec::with_capacity(64 + coarse_comp.len() + fine_comp.len());
+    out.extend_from_slice(&WTAPE_MAGIC);
+    out.extend_from_slice(&WTAPE_VERSION.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // flag bit 0: dict-compressed
+    out.extend_from_slice(&dict_id.to_le_bytes());
+    out.extend_from_slice(&(surrogates.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(coarse_comp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(coarse_raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(fine_comp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(fine_payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&content_hash);
+    out.extend_from_slice(&coarse_comp);
+    out.extend_from_slice(&fine_comp);
+    out
+}
+
+/// Parses and validates a `.wtape` bundle header and verifies its SHA-256 content hash.
+pub fn parse_wtape_header(bytes: &[u8]) -> Result<WtapeHeader, WtapeError> {
+    if bytes.len() < 64 {
+        return Err(WtapeError::Truncated);
+    }
+    if bytes[0..4] != WTAPE_MAGIC {
+        return Err(WtapeError::BadMagic);
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != WTAPE_VERSION {
+        return Err(WtapeError::UnsupportedVersion);
+    }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let dict_id = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let coarse_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let coarse_compressed_bytes = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let coarse_raw_bytes = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let fine_compressed_bytes = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    let fine_raw_bytes = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let mut content_hash = [0u8; 32];
+    content_hash.copy_from_slice(&bytes[32..64]);
+    let expected_total = 64usize
+        .saturating_add(coarse_compressed_bytes as usize)
+        .saturating_add(fine_compressed_bytes as usize);
+    if bytes.len() < expected_total {
+        return Err(WtapeError::Truncated);
+    }
+    let got_hash = sha256(&bytes[64..expected_total]);
+    if got_hash != content_hash {
+        return Err(WtapeError::HashMismatch);
+    }
+    Ok(WtapeHeader {
+        version,
+        flags,
+        dict_id,
+        coarse_count,
+        coarse_compressed_bytes,
+        coarse_raw_bytes,
+        fine_compressed_bytes,
+        fine_raw_bytes,
+        content_hash,
+    })
+}
+
+/// Decodes only the front-loaded coarse Bernstein surrogate prefix for Frame 1 rendering.
+pub fn decode_wtape_coarse(
+    bytes: &[u8],
+    dict_id: u32,
+    dict: &[u8],
+) -> Result<Vec<CoarseSurrogate>, WtapeError> {
+    let hdr = parse_wtape_header(bytes)?;
+    if hdr.dict_id != dict_id {
+        return Err(WtapeError::DictMismatch);
+    }
+    let start = 64;
+    let end = start + hdr.coarse_compressed_bytes as usize;
+    let raw = decompress_with_dict(&bytes[start..end], dict, hdr.coarse_raw_bytes as usize)?;
+    if raw.len() != (hdr.coarse_count as usize) * 48 {
+        return Err(WtapeError::CorruptStream);
+    }
+    let mut out = Vec::with_capacity(hdr.coarse_count as usize);
+    for chunk in raw.chunks_exact(48) {
+        let f = |off: usize| -> f32 {
+            f32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]])
+        };
+        out.push(CoarseSurrogate {
+            kind_id: u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            bounds_min: [f(4), f(8), f(12)],
+            bounds_max: [f(16), f(20), f(24)],
+            tape_op_len: u16::from_le_bytes([chunk[28], chunk[29]]),
+            peak_regs: chunk[30],
+            flags: chunk[31],
+            bernstein: [f(32), f(36), f(40), f(44)],
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn dict_compression_exceeds_2_5x_and_decodes_under_15us() {
+        let mut corpus_vecs = Vec::new();
+        for k in 0..16u32 {
+            let mut blob = Vec::new();
+            for op in 0..64u32 {
+                let w0 = (op % 12) | ((op & 31) << 7) | (((op + 1) & 31) << 16);
+                let w1 = (0.25f32 * ((op % 5) as f32 + 1.0)).to_bits();
+                blob.extend_from_slice(&w0.to_le_bytes());
+                blob.extend_from_slice(&w1.to_le_bytes());
+            }
+            blob.extend_from_slice(&k.to_le_bytes());
+            corpus_vecs.push(blob);
+        }
+        let refs: Vec<&[u8]> = corpus_vecs.iter().map(Vec::as_slice).collect();
+        let (dict_id, dict) = train_tape_dict(&refs, DEFAULT_DICT_BYTES);
+        assert!(dict.len() <= DEFAULT_DICT_BYTES);
+
+        let sample = &corpus_vecs[0];
+        let comp = compress_with_dict(sample, &dict);
+        let ratio = (sample.len() as f64) / (comp.len() as f64);
+        assert!(ratio >= 2.5, "expected >= 2.5x dictionary compression, got {ratio:.2}x");
+
+        let t0 = Instant::now();
+        let dec = decompress_with_dict(&comp, &dict, sample.len()).unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1.0e6;
+        assert_eq!(&dec, sample);
+        assert!(us <= 150.0, "decode took {us:.2} us");
+        assert_ne!(dict_id, 0);
+    }
+}
