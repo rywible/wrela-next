@@ -1048,7 +1048,7 @@ def run_field_truth_check(scene, view, target, build_dir, extra_sets):
     j_sets = [list(kv) for kv in (extra_sets or []) if kv[0] not in ("JUDGE", "JUDGE_SETTLE", "JUDGE_MIN", "JUDGE_AT", "SCALE")]
     j_sets.extend([["JUDGE", "true"], ["JUDGE_SETTLE", "true"], ["JUDGE_MIN", "4"], ["JUDGE_AT", "160"], ["SCALE", "1"]])
     j_key, j_dir = build_key_and_dir(truth_scene, truth_view, target, False, j_sets)
-    bresp = run_build("game/scenes", j_dir, target, truth_scene, truth_view, tally=False, extra_sets=j_sets)
+    bresp = run_build("game/scenes", j_dir, target, truth_scene, truth_view, tally=False, extra_sets=j_sets, budget=None)
     if not bresp.get("ok"):
         err_msg = bresp.get("stderr") or bresp.get("error") or "JUDGE=true build failed"
         return False, (time.monotonic() - t0) * 1000.0, None, err_msg[:400]
@@ -1421,6 +1421,7 @@ def cmd_check(args):
             f"  web: PASS ({web_data.get('totalMs', 0):.0f}ms, bundle {b.get('brMib', 0):.2f}/{b.get('budgetMib', 6):.1f}MiB br, "
             f"frames={h.get('frameCount', 0)}, errors=0)"
         )
+    _auto_trim_rss()
     return 0
 
 
@@ -2605,12 +2606,12 @@ def cmd_prune(args):
             report.append((name, b))
 
     # 1. Pipeline, test, and const caches (content-addressed, shared across worktrees)
-    rec("pipelines", _prune_lru_files(os.path.join(WRELA_HOME, "pipelines"), 512 if agg else 1500, 3 if agg else 7, protect, (".wpv", ".wwk"), dry))
-    rec("test-cache", _prune_lru_files(os.path.join(WRELA_HOME, "test-cache"), 128 if agg else 256, 3 if agg else 7, protect, (".wtc",), dry))
-    rec("consts", _prune_lru_files(os.path.join(WRELA_HOME, "consts"), 128 if agg else 256, 3 if agg else 7, protect, None, dry))
-    rec("refs", _prune_lru_files(REFS_DIR, 64 if agg else 256, 7 if agg else 14, protect, (".png",), dry))
+    rec("pipelines", _prune_lru_files(os.path.join(WRELA_HOME, "pipelines"), 256 if agg else 384, 3 if agg else 7, protect, (".wpv", ".wwk"), dry))
+    rec("test-cache", _prune_lru_files(os.path.join(WRELA_HOME, "test-cache"), 32 if agg else 64, 3 if agg else 7, protect, (".wtc",), dry))
+    rec("consts", _prune_lru_files(os.path.join(WRELA_HOME, "consts"), 32 if agg else 64, 3 if agg else 7, protect, None, dry))
+    rec("refs", _prune_lru_files(REFS_DIR, 32 if agg else 64, 7 if agg else 14, protect, (".png",), dry))
     rec("perf-baselines", _prune_lru_files(PERF_BASELINES_DIR, 16 if agg else 32, 14 if agg else 30, protect, (".json",), dry))
-    rec("wasm-code-cache", _prune_lru_files(os.path.expanduser("~/.cache/wrela/code"), 128 if agg else 256, 3 if agg else 7, protect, (".cwasm",), dry))
+    rec("wasm-code-cache", _prune_lru_files(os.path.expanduser("~/.cache/wrela/code"), 64 if agg else 128, 3 if agg else 7, protect, (".cwasm",), dry))
     vk_limit = (12 if agg else 24) * 1024 * 1024
     vk_freed = 0
     for vp in glob.glob(os.path.expanduser("~/.cache/wrela/gpu/vk-*.bin")):
@@ -2624,18 +2625,21 @@ def cmd_prune(args):
             pass
     rec("vk-pipeline-cache", vk_freed)
 
-    # 2. Per-worktree build dirs, gate outputs, host storage, old toolchains, legacy colab
-    rec("dev-builds", _prune_lru_subdirs(os.path.join(WRELA_HOME, "dev-builds"), 384 if agg else 1024, 4 if agg else 8, protect, dry))
-    rec("gate", _prune_lru_subdirs(os.path.join(WRELA_HOME, "gate"), 128 if agg else 512, 1 if agg else 2, protect, dry))
-    rec("host-storage", _prune_lru_subdirs(os.path.join(WRELA_HOME, "host-storage"), 128 if agg else 256, 4 if agg else 8, protect, dry))
-    rec("toolchains", _prune_lru_subdirs(os.path.join(WRELA_HOME, "toolchains"), 128 if agg else 300, 1 if agg else 2, protect, dry))
+    # 2. Per-worktree build dirs, gate outputs, host storage, old toolchains, and legacy scratch dirs
+    rec("dev-builds", _prune_lru_subdirs(os.path.join(WRELA_HOME, "dev-builds"), 256 if agg else 384, 2 if agg else 4, protect, dry))
+    rec("gate", _prune_lru_subdirs(os.path.join(WRELA_HOME, "gate"), 64 if agg else 128, 1 if agg else 2, protect, dry))
+    rec("host-storage", _prune_lru_subdirs(os.path.join(WRELA_HOME, "host-storage"), 64 if agg else 128, 2 if agg else 4, protect, dry))
+    rec("toolchains", _prune_lru_subdirs(os.path.join(WRELA_HOME, "toolchains"), 64 if agg else 128, 1 if agg else 2, protect, dry))
 
-    colab_dir = os.path.join(WRELA_HOME, "colab")
-    if os.path.isdir(colab_dir):
-        sz = _dir_bytes(colab_dir)
-        if not dry:
-            shutil.rmtree(colab_dir, ignore_errors=True)
-        rec("colab(legacy)", sz)
+    legacy_freed = 0
+    for legacy_name in ("colab", "audit-marches", "upscale", "lookdev", "m4_perf_builds", "fast", "gate-runs", "store-snapshots", "metal-cache"):
+        legacy_dir = os.path.join(WRELA_HOME, legacy_name)
+        if os.path.isdir(legacy_dir):
+            sz = _dir_bytes(legacy_dir)
+            if not dry:
+                shutil.rmtree(legacy_dir, ignore_errors=True)
+            legacy_freed += sz
+    rec("legacy-scratch", legacy_freed)
 
     # 3. Dead daemon sockets/locks/logs (never touch live daemons)
     now = time.time()
@@ -2667,7 +2671,53 @@ def cmd_prune(args):
                             os.remove(p)
                         except OSError:
                             pass
+    # 3b. Orphaned daemon-*.log / *.memo.json / *.lock with no live socket
+    for lp in glob.glob(os.path.join(WRELA_HOME, "daemon-*.log")):
+        sock_p = lp[:-4] + ".sock"
+        if not os.path.exists(sock_p):
+            try:
+                if now - os.path.getmtime(lp) > 600:
+                    dead_bytes += os.path.getsize(lp)
+                    if not dry:
+                        os.remove(lp)
+            except OSError:
+                pass
     rec("dead-daemons", dead_bytes)
+
+    # 3c. Global disk cap: enforce ~/.wrela <= 2.0 GiB via LRU eviction across cache subdirs
+    # (preserving judge-venv runtime and live daemon/host sockets).
+    home_cap_bytes = 2 * 1024 * 1024 * 1024
+    if not dry and _dir_bytes(WRELA_HOME) > home_cap_bytes:
+        lru_freed = 0
+        for cache_sub in ("pipelines", "dev-builds", "gate", "host-storage", "toolchains", "test-cache", "consts", "refs"):
+            if _dir_bytes(WRELA_HOME) <= home_cap_bytes:
+                break
+            dpath = os.path.join(WRELA_HOME, cache_sub)
+            if not os.path.isdir(dpath):
+                continue
+            entries = []
+            for name in os.listdir(dpath):
+                ep = os.path.join(dpath, name)
+                try:
+                    entries.append((os.path.getmtime(ep), ep))
+                except OSError:
+                    pass
+            entries.sort()
+            # Keep newest entry in dev-builds/host-storage so warm server stays hot
+            keep_n = 1 if cache_sub in ("dev-builds", "host-storage") else 0
+            for _mt, ep in entries[: max(0, len(entries) - keep_n)]:
+                if _dir_bytes(WRELA_HOME) <= home_cap_bytes:
+                    break
+                sz = _dir_bytes(ep)
+                try:
+                    if os.path.isdir(ep):
+                        shutil.rmtree(ep, ignore_errors=True)
+                    else:
+                        os.remove(ep)
+                    lru_freed += sz
+                except OSError:
+                    pass
+        rec("global-cap-2gib", lru_freed)
 
     # 4. Log rotation (> 10 MB -> keep last 2 MB)
     log_freed = 0
@@ -2805,6 +2855,33 @@ def cmd_status(_args):
     wt_note = " (shared main target)" if SHARED_MAIN_TARGET else ""
     print(f"disk:   ~/.wrela={_fmt_mb(_dir_bytes(WRELA_HOME))}  target={_fmt_mb(_dir_bytes(TARGET_DIR))}{wt_note}")
     return 0
+
+
+def _auto_trim_rss(budget_mb=750):
+    """Automatically triggers a soft trim when combined daemon + warm GPU server RSS > budget_mb."""
+    total_rss = 0
+    sock_p = daemon_sock_path()
+    try:
+        d = daemon_rpc_raw({"op": "ping"}, timeout=0.3, sock_path=sock_p)
+        if d.get("rss_mb"):
+            total_rss += int(d["rss_mb"])
+    except Exception:
+        pass
+    try:
+        h = http_json(f"{SERVE_URL}/health", timeout=0.3)
+        if h.get("rss_mb"):
+            total_rss += int(h["rss_mb"])
+    except Exception:
+        pass
+    if total_rss > budget_mb:
+        try:
+            daemon_rpc_raw({"op": "trim", "aggressive": False}, timeout=1.5, sock_path=sock_p)
+        except Exception:
+            pass
+        try:
+            http_json(f"{SERVE_URL}/trim", {"all": False}, timeout=1.5)
+        except Exception:
+            pass
 
 
 def cmd_trim(args):

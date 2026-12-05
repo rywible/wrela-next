@@ -281,6 +281,9 @@ mod tests {
             standin: None,
             stands_in: false,
             few: Vec::new(),
+            precision_reports: Vec::new(),
+            rate_audits: Vec::new(),
+            layout_bitpack_savings_bytes: 0,
         };
         assert!(text(std::slice::from_ref(&p)).contains("at main.wrela:3:5, main.wrela:9:5\n"));
         let p = PipelineSummary { conditional: vec![false, true], ..p };

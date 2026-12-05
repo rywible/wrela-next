@@ -71,8 +71,8 @@ impl SharedGpuPool {
         let cap = std::env::var("WRELA_GPU_POOL_MAX")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 64)
-            .unwrap_or(512);
+            .filter(|&n| n >= 32)
+            .unwrap_or(80);
         if let Ok(mut guard) = self.pipelines.write() {
             let new_keys = keys
                 .iter()
@@ -83,7 +83,7 @@ impl SharedGpuPool {
                 guard.clear();
             }
             for (&k, p) in keys.iter().zip(pipelines) {
-                if !matches!(p.kind, Kind::Pending) {
+                if !matches!(p.kind, Kind::Pending) && guard.len() < cap {
                     guard.insert(k, p.clone());
                 }
             }

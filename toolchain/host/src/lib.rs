@@ -256,7 +256,39 @@ pub fn process_rss_mb() -> Option<u64> {
         let rss_pages = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
         Some(rss_pages.saturating_mul(4096) / (1024 * 1024))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        if let Ok(out) = std::process::Command::new("footprint").args(["-p", &pid]).output()
+            && out.status.success()
+            && let Ok(text) = std::str::from_utf8(&out.stdout)
+        {
+            for line in text.lines() {
+                if let Some((_, rest)) = line.split_once("Footprint:") {
+                    let mut parts = rest.split_whitespace();
+                    if let (Some(num), Some(unit)) = (parts.next(), parts.next())
+                        && let Ok(v) = num.parse::<f64>()
+                    {
+                        let mb = match unit {
+                            "GB" => v * 1024.0,
+                            "MB" => v,
+                            "KB" => v / 1024.0,
+                            "B" => v / (1024.0 * 1024.0),
+                            _ => continue,
+                        };
+                        return Some(mb.round() as u64);
+                    }
+                }
+            }
+        }
+        let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kb = std::str::from_utf8(&out.stdout).ok()?.trim().parse::<u64>().ok()?;
+        Some(kb / 1024)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }

@@ -862,11 +862,11 @@ fn maybe_trim_after_job(soft_rss_mb: u64, trimmed_level: &AtomicU8) {
         wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::KeepHotEdit);
         trimmed_level.store(1, Ordering::Relaxed);
         let rss_after = wrela_host::process_rss_mb().unwrap_or(0);
-        if rss_after > soft_rss_mb.saturating_mul(3) / 2 || avail < 2_048 {
+        if rss_after > soft_rss_mb.saturating_mul(115) / 100 || avail < 2_048 {
             wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::DropHeavy);
             trimmed_level.store(2, Ordering::Relaxed);
             let rss_after2 = wrela_host::process_rss_mb().unwrap_or(0);
-            if rss_after2 > soft_rss_mb.saturating_mul(2) || avail < 1_536 {
+            if rss_after2 > soft_rss_mb.saturating_mul(135) / 100 || avail < 1_536 {
                 wrela_driver::trim_ram_caches_level(wrela_driver::TrimLevel::All);
                 trimmed_level.store(3, Ordering::Relaxed);
             }
@@ -891,11 +891,11 @@ fn serve_internal(args: &[String]) -> ExitCode {
     let _ = listener.set_nonblocking(true);
 
     let low_ram = wrela_host::low_ram_machine();
-    let default_soft_rss = if low_ram { 768u64 } else { 2_048u64 };
+    let default_soft_rss = if low_ram { 300u64 } else { 512u64 };
     let soft_rss_mb = std::env::var("WRELA_DAEMON_MAX_MB")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n >= 256)
+        .filter(|&n| n >= 128)
         .unwrap_or(default_soft_rss);
     let trim_idle_ms = std::env::var("WRELA_DAEMON_TRIM_IDLE_SECS")
         .ok()

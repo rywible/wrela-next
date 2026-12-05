@@ -88,11 +88,11 @@ impl WarmState {
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&n| n >= 15)
             .unwrap_or(default_slot_idle);
-        let default_soft_rss = if total_mb <= 16_384 { 768u64 } else { 2048u64 };
+        let default_soft_rss = if total_mb <= 16_384 { 450u64 } else { 600u64 };
         let soft_rss_mb = std::env::var("WRELA_SERVE_MAX_MB")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&n| n >= 256)
+            .filter(|&n| n >= 192)
             .unwrap_or(default_soft_rss);
         Self {
             slots: Vec::with_capacity(max_slots),
@@ -131,6 +131,14 @@ impl WarmState {
                 evicted += 1;
             }
         }
+        // Release pooled pipeline copies whenever host RSS exceeds soft budget or the pool grows
+        // past its cap; active slots retain their own compiled pipeline handles.
+        if let Some(pool) = &self.shared_pool
+            && (rss > self.soft_rss_mb || pool.cached_pipelines() > 80)
+        {
+            let keep = std::collections::HashSet::new();
+            pool.clear_unused(&keep);
+        }
         // 3. Even the last slot releases its WASM memory + VRAM when completely idle for 2x
         //    `slot_idle_limit`, or when system MemAvailable is critically low (< 1.5 GiB) and
         //    idle >= 30s. Compiled pipelines remain warm in `shared_pool`.
@@ -151,12 +159,17 @@ impl WarmState {
         let before = self.slots.len();
         if drop_all {
             self.slots.clear();
+            self.shared_pool = None;
         } else if self.slots.len() > 1 {
             let keep = self.slots.pop();
             self.slots.clear();
             if let Some(s) = keep {
                 self.slots.push(s);
             }
+        }
+        if let Some(pool) = &self.shared_pool {
+            let keep = std::collections::HashSet::new();
+            pool.clear_unused(&keep);
         }
         let evicted = before.saturating_sub(self.slots.len());
         self.evictions += evicted as u64;
