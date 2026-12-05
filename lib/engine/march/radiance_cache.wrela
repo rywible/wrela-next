@@ -417,21 +417,38 @@ fn rc_touch_surface(
 }
 
 /// Unified radiance cache setup & indirect-args kernel (`op`: 0 = flash detection,
-/// 1 = ray/resolve dispatch args, 2 = bounce-seed commit args).
+/// Unified radiance-cache admin & resolve kernel (`op`: 0 = flash detect, 1 = ray/res dispatch args,
+/// 2 = bounce-seed commit args, 3 = init all slots, 4 = commit resolved radiance into `rad`,
+/// 5 = commit secondary bounce seeds into `active_b`, 6 = mark visible screen pixels into spatial hash,
+/// 7 = reduce `RC_RAYS` and blend with `prev_rad` into `resolved`).
 @compute(64)
-fn rc_setup_cs(
+fn rc_admin_cs(
     op: u32,
-    lights: [Light],
+    v: View,
+    place: Texture<Rgba32Float>,
+    rays: Texture3dHandle<Rgba16Float>,
+    prev_rad: Texture3dHandle<Rgba16Float>,
+    width: u32,
+    height: u32,
     count_lights: u32,
     force_fast: u32,
-    count: [u32],
     per_ray_slice: u32,
     ray_slices: u32,
-    flash_state: mut Atomics<u32>,
-    ray_args: mut Slots<DispatchArgs>,
-    res_args: mut Slots<DispatchArgs>,
+    frame: u32,
+    min_alpha: f32,
+    lights: [Light],
+    src_buf: [u32],
+    keys_buf: mut Atomics<u32>,
+    meta_buf: mut Atomics<u32>,
+    active_out: mut Atomics<u32>,
+    resolved: mut Atomics<u32>,
+    rc_args: mut Slots<DispatchArgs>,
+    keys_tex: mut Texels3d<Rg32Uint>,
+    rad: mut Texels3d<Rgba16Float>,
+    surf_tex: mut Texels3d<Rgba32Float>,
     id: GlobalId,
 ) {
+    let flash_off = RC_SLOTS * 2
     if op == 0 {
         if id.x != 0 {
             return
@@ -442,9 +459,9 @@ fn rc_setup_cs(
                 total_p += luminance(lights[j].power)
             }
         }
-        let prev_p = bitcast_f32(flash_state.load(0))
+        let prev_p = bitcast_f32(meta_buf.load(flash_off))
         let jumped = abs(total_p - prev_p) > 0.18 * max(max(total_p, prev_p), 1.0)
-        let prev_ttl = flash_state.load(1)
+        let prev_ttl = meta_buf.load(flash_off + 1)
         let next_ttl = if jumped || force_fast != 0 {
             3
         } else if prev_ttl > 0 {
@@ -452,62 +469,30 @@ fn rc_setup_cs(
         } else {
             0
         }
-        flash_state.store(i: 0, value: bitcast_u32(total_p))
-        flash_state.store(i: 1, value: next_ttl)
-    } else if op == 1 {
-        let n_cells = min(count[0], RC_ACTIVE_CAP)
-        if id.x == 0 {
-            res_args[id] = DispatchArgs { x: (n_cells + 63) / 64, y: 1, z: 1 }
-        }
+        meta_buf.store(i: flash_off, value: bitcast_u32(total_p))
+        meta_buf.store(i: flash_off + 1, value: next_ttl)
+        return
+    }
+    if op == 1 {
+        let n_cells = min(src_buf[0], RC_ACTIVE_CAP)
         if id.x < ray_slices {
             let total_rays = n_cells * RC_RAYS
             let first = id.x * per_ray_slice
             let n = if total_rays > first { min(total_rays - first, per_ray_slice) } else { 0 }
-            ray_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+            rc_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+        } else if id.x == ray_slices {
+            rc_args[id] = DispatchArgs { x: (n_cells + 63) / 64, y: 1, z: 1 }
         }
-    } else if id.x == 0 {
-        let n = min(count[0], RC_SEEDS_CAP)
-        res_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+        return
     }
-}
-
-/// Cosine-weighted hemisphere ray `r` of `RC_RAYS` around unit normal `n`, rotated per frame and
-/// per slot by a low-discrepancy Fibonacci spiral for low-variance irradiance estimation.
-fn rc_hemi_ray(n: vec3, r: u32, slot: u32, turn: f32) -> vec3 {
-    let ref_v = if abs(n.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
-    let t1 = normalize(cross(ref_v, n))
-    let t2 = cross(n, t1)
-    let j = fract(f32(slot & 1023) * 0.75487766 + turn)
-    let u = (f32(r) + 0.5 + 0.45 * (fract(j * 1.618034) - 0.5)) / f32(RC_RAYS)
-    let r_disk = sqrt(clamp(u, 0.02, 0.98))
-    let phi = TAU * (f32(r) * 0.61803399 + j)
-    let z = sqrt(max(1.0 - r_disk * r_disk, 0.01))
-    normalize(t1 * (r_disk * cos(phi)) + t2 * (r_disk * sin(phi)) + n * z)
-}
-
-/// Unified radiance cache storage-texture write kernel (`op`: 0 = init all slots,
-/// 1 = commit resolved active radiance into `rad`, 2 = commit secondary bounce seeds into `active_b`,
-/// 3 = mark visible screen pixels into spatial hash & `active`).
-@compute(64)
-fn rc_write_cs(
-    op: u32,
-    v: View,
-    place: Texture<Rgba32Float>,
-    width: u32,
-    height: u32,
-    src_buf: [u32],
-    resolved: [vec4],
-    frame: u32,
-    flash_state: [u32],
-    keys_buf: mut Atomics<u32>,
-    meta_buf: mut Atomics<u32>,
-    keys_tex: mut Texels3d<Rg32Uint>,
-    rad: mut Texels3d<Rgba16Float>,
-    surf_tex: mut Texels3d<Rgba32Float>,
-    active_out: mut Atomics<u32>,
-    id: GlobalId,
-) {
-    if op == 0 {
+    if op == 2 {
+        if id.x == 0 {
+            let n = min(src_buf[0], RC_SEEDS_CAP)
+            rc_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+        }
+        return
+    }
+    if op == 3 {
         if id.x >= RC_SLOTS {
             return
         }
@@ -518,7 +503,9 @@ fn rc_write_cs(
         keys_tex.store_at(bx, by, w, vec2u(0))
         rad.store_at(bx, by, w, vec4(0.0, 0.0, 0.0, -1.0))
         surf_tex.store_at(bx, by, w, vec4(0.0))
-    } else if op == 1 {
+        return
+    }
+    if op == 4 {
         let n_cells = min(src_buf[0], RC_ACTIVE_CAP)
         if id.x >= n_cells {
             return
@@ -526,8 +513,17 @@ fn rc_write_cs(
         let slot = src_buf[1 + id.x]
         let b = slot >> 2
         let way = slot & 3
-        rad.store_at(b & 255, b >> 8, way, resolved[id.x])
-    } else if op == 2 {
+        let ro = id.x * 4
+        let rv = vec4(
+            bitcast_f32(resolved.load(ro)),
+            bitcast_f32(resolved.load(ro + 1)),
+            bitcast_f32(resolved.load(ro + 2)),
+            bitcast_f32(resolved.load(ro + 3)),
+        )
+        rad.store_at(b & 255, b >> 8, way, rv)
+        return
+    }
+    if op == 5 {
         let n = min(src_buf[0], RC_SEEDS_CAP)
         if id.x >= n {
             return
@@ -535,9 +531,11 @@ fn rc_write_cs(
         let o = 1 + id.x * 4
         let sd = vec4(bitcast_f32(src_buf[o]), bitcast_f32(src_buf[o + 1]), bitcast_f32(src_buf[o + 2]), bitcast_f32(src_buf[o + 3]))
         let (nq, ch) = rc_unpack_nc(sd.w)
-        let always_trace = flash_state[1] > 0
+        let always_trace = meta_buf.load(flash_off + 1) > 0
         rc_touch_surface(sd.xyz, nq, ch, frame, always_trace, mut keys_buf, mut meta_buf, mut keys_tex, mut surf_tex, mut active_out)
-    } else {
+        return
+    }
+    if op == 6 {
         let gw = (width + 1) / 2
         let gh = (height + 1) / 2
         let bx_stride = (gw + 63) / 64
@@ -569,12 +567,65 @@ fn rc_write_cs(
         let p = v.at + d * at.w
         let n = at.xyz
         let c = rc_cascade_of(at.w)
-        let always_trace = flash_state[1] > 0
+        let always_trace = meta_buf.load(flash_off + 1) > 0
         rc_touch_surface(p, n, c, frame, always_trace, mut keys_buf, mut meta_buf, mut keys_tex, mut surf_tex, mut active_out)
         if (gx & 3) == 0 && (gy & 3) == 0 && c < 2 {
             rc_touch_surface(p, n, c + 1, frame, always_trace, mut keys_buf, mut meta_buf, mut keys_tex, mut surf_tex, mut active_out)
         }
+        return
     }
+    // `op == 7`: reduce `RC_RAYS` cosine-weighted rays for each active cell and blend with `prev_rad`.
+    let n_cells = min(src_buf[0], RC_ACTIVE_CAP)
+    if id.x >= n_cells {
+        return
+    }
+    let cell_i = id.x
+    let slot = src_buf[1 + cell_i]
+    let b = slot >> 2
+    let way = slot & 3
+    let bx = b & 255
+    let by = b >> 8
+    var irr = vec3(0.0)
+    var sky_vis: f32 = 0.0
+    for r in 0..RC_RAYS {
+        let rv = rays.load(r, cell_i & 255, cell_i >> 8)
+        irr += rv.xyz
+        sky_vis += rv.w
+    }
+    let inv_r = 1.0 / f32(RC_RAYS)
+    let new_irr = irr * (PI * inv_r)
+    let new_sky = clamp(sky_vis * inv_r, 0.0, 1.0)
+    let flash_ttl = meta_buf.load(flash_off + 1)
+    let old = prev_rad.load(bx, by, way)
+    let prev_n = if flash_ttl >= 3 { 0 } else { meta_buf.load(slot * 2 + 1) }
+    let next_n = min(prev_n + 1, 32)
+    meta_buf.store(i: slot * 2 + 1, value: next_n)
+    let eff_min = if flash_ttl > 0 { max(min_alpha, 0.92) } else { min_alpha }
+    let alpha = if prev_n == 0 { 1.0 } else { max(1.0 / f32(next_n), eff_min) }
+    let blended = if prev_n == 0 || old.w < 0.0 {
+        vec4(min(new_irr, vec3(60000.0)), new_sky)
+    } else {
+        vec4(min(mix(old.xyz, new_irr, vec3(alpha)), vec3(60000.0)), mix(old.w, new_sky, alpha))
+    }
+    let ro = id.x * 4
+    resolved.store(i: ro, value: bitcast_u32(blended.x))
+    resolved.store(i: ro + 1, value: bitcast_u32(blended.y))
+    resolved.store(i: ro + 2, value: bitcast_u32(blended.z))
+    resolved.store(i: ro + 3, value: bitcast_u32(blended.w))
+}
+
+/// Cosine-weighted hemisphere ray `r` of `RC_RAYS` around unit normal `n`, rotated per frame and
+/// per slot by a low-discrepancy Fibonacci spiral for low-variance irradiance estimation.
+fn rc_hemi_ray(n: vec3, r: u32, slot: u32, turn: f32) -> vec3 {
+    let ref_v = if abs(n.y) < 0.9 { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }
+    let t1 = normalize(cross(ref_v, n))
+    let t2 = cross(n, t1)
+    let j = fract(f32(slot & 1023) * 0.75487766 + turn)
+    let u = (f32(r) + 0.5 + 0.45 * (fract(j * 1.618034) - 0.5)) / f32(RC_RAYS)
+    let r_disk = sqrt(clamp(u, 0.02, 0.98))
+    let phi = TAU * (f32(r) * 0.61803399 + j)
+    let z = sqrt(max(1.0 - r_disk * r_disk, 0.01))
+    normalize(t1 * (r_disk * cos(phi)) + t2 * (r_disk * sin(phi)) + n * z)
 }
 
 /// Traces `RC_RAYS` cosine-weighted hemisphere rays per active surface cell through `stored`
@@ -772,70 +823,20 @@ fn rc_trace_rays<S: Field<Substance>>(
     rays_out.store_at(r, cell_i & 255, cell_i >> 8, out)
 }
 
-/// Reduces the `RC_RAYS` cosine-weighted rays for each active cell, blending with `prev_rad` into
-/// compact staging buffer `resolved` (avoiding any full-table 262k-slot copy).
-@compute(64)
-fn rc_resolve(
-    active: [u32],
-    rays: Texture3dHandle<Rgba16Float>,
-    prev_rad: Texture3dHandle<Rgba16Float>,
-    flash_state: [u32],
-    min_alpha: f32,
-    meta_buf: mut Atomics<u32>,
-    resolved: mut Slots<vec4>,
-    id: GlobalId,
-) {
-    let n_cells = min(active[0], RC_ACTIVE_CAP)
-    if id.x >= n_cells {
-        return
-    }
-    let cell_i = id.x
-    let slot = active[1 + cell_i]
-    let b = slot >> 2
-    let way = slot & 3
-    let bx = b & 255
-    let by = b >> 8
-    var irr = vec3(0.0)
-    var sky_vis: f32 = 0.0
-    for r in 0..RC_RAYS {
-        let v = rays.load(r, cell_i & 255, cell_i >> 8)
-        irr += v.xyz
-        sky_vis += v.w
-    }
-    let inv_r = 1.0 / f32(RC_RAYS)
-    // Cosine-weighted PDF is cos(theta)/PI, so integral L_i * cos(theta) dw = PI * mean(L_i).
-    let new_irr = irr * (PI * inv_r)
-    let new_sky = clamp(sky_vis * inv_r, 0.0, 1.0)
-
-    let flash_ttl = flash_state[1]
-    let old = prev_rad.load(bx, by, way)
-    let prev_n = if flash_ttl >= 3 { 0 } else { meta_buf.load(slot * 2 + 1) }
-    let next_n = min(prev_n + 1, 32)
-    meta_buf.store(i: slot * 2 + 1, value: next_n)
-    let eff_min = if flash_ttl > 0 { max(min_alpha, 0.92) } else { min_alpha }
-    let alpha = if prev_n == 0 { 1.0 } else { max(1.0 / f32(next_n), eff_min) }
-    let blended = if prev_n == 0 || old.w < 0.0 {
-        vec4(min(new_irr, vec3(60000.0)), new_sky)
-    } else {
-        vec4(min(mix(old.xyz, new_irr, vec3(alpha)), vec3(60000.0)), mix(old.w, new_sky, alpha))
-    }
-    resolved[id] = blended
-}
-
 /// World-space sparse surface radiance cache state (`~14.8 MiB`, single canonical `rad` texture).
 pub struct RadianceCache {
     keys_buf: GpuBuffer<u32>,
     meta_buf: GpuBuffer<u32>,
     keys_tex: Texture3d<Rg32Uint>,
     rad: Texture3d<Rgba16Float>,
+    rad_dummy: Texture3d<Rgba16Float>,
     surf: Texture3d<Rgba32Float>,
     rays: Texture3d<Rgba16Float>,
-    resolved: GpuBuffer<vec4>,
+    resolved: GpuBuffer<u32>,
     active: GpuBuffer<u32>,
     active_b: GpuBuffer<u32>,
     bounce_seeds: GpuBuffer<u32>,
     ray_args: GpuBuffer<DispatchArgs>,
-    res_args: GpuBuffer<DispatchArgs>,
     seed_args: GpuBuffer<DispatchArgs>,
     flash_state: GpuBuffer<u32>,
     inited: bool,
@@ -853,14 +854,14 @@ pub fn radiance_cache() -> RadianceCache {
         meta_buf: buffer(1),
         keys_tex: texture3d(width: 1, height: 1, depth: 1),
         rad: texture3d(width: 1, height: 1, depth: 1),
+        rad_dummy: texture3d(width: 1, height: 1, depth: 1),
         surf: texture3d(width: 1, height: 1, depth: 1),
         rays: texture3d(width: 1, height: 1, depth: 1),
-        resolved: buffer(1),
+        resolved: buffer(4),
         active: buffer(1),
         active_b: buffer(1),
         bounce_seeds: buffer(1),
         ray_args: buffer(1),
-        res_args: buffer(1),
         seed_args: buffer(1),
         flash_state: buffer(2),
         inited: false,
@@ -933,10 +934,11 @@ impl RadianceCache {
         let chunk = (total_cap + slices - 1) / slices
         let max_groups = max((chunk + 63) / 64, 1)
         let max_res_groups = max((RC_ACTIVE_CAP + 63) / 64, 1)
+        let dummy_h = self.rad_dummy.to_handle()
         if use_active_b {
-            dispatch(rc_setup_cs.bind(op: 1, lights: lights, count_lights: count, force_fast: 0, count: self.active_b.items(), per_ray_slice: chunk, ray_slices: slices, flash_state: mut self.flash_state, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
+            dispatch(rc_admin_cs.bind(op: 1, v: v, place: place, rays: dummy_h, prev_rad: dummy_h, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: chunk, ray_slices: slices, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.active_b.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active, resolved: mut self.resolved, rc_args: mut self.ray_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf), groups: ((slices + 64) / 64, 1, 1))
         } else {
-            dispatch(rc_setup_cs.bind(op: 1, lights: lights, count_lights: count, force_fast: 0, count: self.active.items(), per_ray_slice: chunk, ray_slices: slices, flash_state: mut self.flash_state, ray_args: mut self.ray_args, res_args: mut self.res_args), over: max(slices, 1))
+            dispatch(rc_admin_cs.bind(op: 1, v: v, place: place, rays: dummy_h, prev_rad: dummy_h, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: chunk, ray_slices: slices, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.active.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active_b, resolved: mut self.resolved, rc_args: mut self.ray_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf), groups: ((slices + 64) / 64, 1, 1))
         }
         for s in 0..slices {
             let first = s * chunk
@@ -989,12 +991,13 @@ impl RadianceCache {
             }
         }
         let prev_rad = self.rad.to_handle()
+        let dummy_r = self.rad_dummy.to_handle()
         if use_active_b {
-            dispatch(rc_resolve.bind(active: self.active_b.items(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, resolved: mut self.resolved), groups: self.res_args.at(0), most: max_res_groups)
-            dispatch(rc_write_cs.bind(op: 1, v: v, place: place, width: 1, height: 1, src_buf: self.active_b.items(), resolved: self.resolved.items(), frame: self.frame, flash_state: self.flash_state.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf, active_out: mut self.active), groups: self.res_args.at(0), most: max_res_groups)
+            dispatch(rc_admin_cs.bind(op: 7, v: v, place: place, rays: self.rays.to_handle(), prev_rad: prev_rad, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.active_b.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active, resolved: mut self.resolved, rc_args: mut self.seed_args, keys_tex: mut self.keys_tex, rad: mut self.rad_dummy, surf_tex: mut self.surf), groups: self.ray_args.at(slices), most: max_res_groups)
+            dispatch(rc_admin_cs.bind(op: 4, v: v, place: place, rays: dummy_r, prev_rad: dummy_r, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.active_b.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active, resolved: mut self.resolved, rc_args: mut self.seed_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf), groups: self.ray_args.at(slices), most: max_res_groups)
         } else {
-            dispatch(rc_resolve.bind(active: self.active.items(), rays: self.rays.to_handle(), prev_rad: prev_rad, flash_state: self.flash_state.items(), min_alpha: min_alpha, meta_buf: mut self.meta_buf, resolved: mut self.resolved), groups: self.res_args.at(0), most: max_res_groups)
-            dispatch(rc_write_cs.bind(op: 1, v: v, place: place, width: 1, height: 1, src_buf: self.active.items(), resolved: self.resolved.items(), frame: self.frame, flash_state: self.flash_state.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf, active_out: mut self.active_b), groups: self.res_args.at(0), most: max_res_groups)
+            dispatch(rc_admin_cs.bind(op: 7, v: v, place: place, rays: self.rays.to_handle(), prev_rad: prev_rad, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.active.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active_b, resolved: mut self.resolved, rc_args: mut self.seed_args, keys_tex: mut self.keys_tex, rad: mut self.rad_dummy, surf_tex: mut self.surf), groups: self.ray_args.at(slices), most: max_res_groups)
+            dispatch(rc_admin_cs.bind(op: 4, v: v, place: place, rays: dummy_r, prev_rad: dummy_r, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.active.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active_b, resolved: mut self.resolved, rc_args: mut self.seed_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf), groups: self.ray_args.at(slices), most: max_res_groups)
         }
     }
 
@@ -1016,21 +1019,22 @@ impl RadianceCache {
         lights_changed: bool,
     ) {
         label("radiance_cache")
+        let dummy_h = self.rad_dummy.to_handle()
         if !self.inited {
             self.inited = true
             self.keys_buf = buffer(RC_SLOTS * 2)
-            self.meta_buf = buffer(RC_SLOTS * 2)
+            self.meta_buf = buffer(RC_SLOTS * 2 + 2)
             self.keys_tex = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
             self.rad = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
             self.surf = texture3d(width: RC_W, height: RC_H, depth: RC_WAYS)
             self.rays = texture3d(width: RC_RAYS, height: 256, depth: RC_ACTIVE_CAP / 256)
-            self.resolved = buffer(RC_ACTIVE_CAP)
+            self.resolved = buffer(RC_ACTIVE_CAP * 4)
             self.active = buffer(1 + RC_ACTIVE_CAP)
             self.active_b = buffer(1 + RC_ACTIVE_CAP)
             self.bounce_seeds = buffer(1 + RC_SEEDS_CAP * 4)
-            self.ray_args = buffer(32)
-            write(mut self.flash_state, 0, [0, 3])
-            dispatch(rc_write_cs.bind(op: 0, v: v, place: place, width: 1, height: 1, src_buf: self.bounce_seeds.items(), resolved: self.resolved.items(), frame: 0, flash_state: self.flash_state.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf, active_out: mut self.active_b), groups: ((RC_SLOTS + 63) / 64, 1, 1))
+            self.ray_args = buffer(33)
+            write(mut self.meta_buf, RC_SLOTS * 2, [0, 3])
+            dispatch(rc_admin_cs.bind(op: 3, v: v, place: place, rays: dummy_h, prev_rad: dummy_h, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: 0, min_alpha: 0.05, lights: lights, src_buf: self.bounce_seeds.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active_b, resolved: mut self.resolved, rc_args: mut self.ray_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf), groups: ((RC_SLOTS + 63) / 64, 1, 1))
         }
         self.frame += 1
         self.eye = v.at
@@ -1043,8 +1047,8 @@ impl RadianceCache {
         }
         let force_fast: u32 = if fast { 1 } else { 0 }
         dispatch(
-            rc_setup_cs.bind(op: 0, lights: lights, count_lights: count, force_fast: force_fast, count: self.active.items(), per_ray_slice: 1, ray_slices: 1, flash_state: mut self.flash_state, ray_args: mut self.ray_args, res_args: mut self.res_args),
-            over: 1,
+            rc_admin_cs.bind(op: 0, v: v, place: place, rays: dummy_h, prev_rad: dummy_h, width: 1, height: 1, count_lights: count, force_fast: force_fast, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: 0.05, lights: lights, src_buf: self.active.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active_b, resolved: mut self.resolved, rc_args: mut self.ray_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf),
+            groups: (1, 1, 1),
         )
         let min_alpha = if fast { 0.90 } else if count > 0 { 0.12 } else { 0.05 }
         let turn = fract(f32(self.frame) * 0.61803399)
@@ -1059,23 +1063,7 @@ impl RadianceCache {
         let bx_stride = (gw + 63) / 64
         let by_stride = (gh + 63) / 64
         dispatch(
-            rc_write_cs.bind(
-                op: 3,
-                v: v,
-                place: place,
-                width: pw,
-                height: ph,
-                src_buf: self.bounce_seeds.items(),
-                resolved: self.resolved.items(),
-                frame: self.frame,
-                flash_state: self.flash_state.items(),
-                keys_buf: mut self.keys_buf,
-                meta_buf: mut self.meta_buf,
-                keys_tex: mut self.keys_tex,
-                rad: mut self.rad,
-                surf_tex: mut self.surf,
-                active_out: mut self.active,
-            ),
+            rc_admin_cs.bind(op: 6, v: v, place: place, rays: dummy_h, prev_rad: dummy_h, width: pw, height: ph, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.bounce_seeds.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active, resolved: mut self.resolved, rc_args: mut self.ray_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf),
             groups: (((bx_stride * 64) * (by_stride * 64) + 63) / 64, 1, 1),
         )
         // Pass 1: update active visible surface cells (and collect off-screen bounce hit seeds).
@@ -1084,25 +1072,9 @@ impl RadianceCache {
         // Pass 2: commit off-screen bounce seeds into `active_b` and trace them so 2-bounce GI
         // propagates across alcoves and off-screen reflectors in 1-2 frames.
         if do_bounce {
-            dispatch(rc_setup_cs.bind(op: 2, lights: lights, count_lights: count, force_fast: 0, count: self.bounce_seeds.items(), per_ray_slice: 1, ray_slices: 1, flash_state: mut self.flash_state, ray_args: mut self.ray_args, res_args: mut self.seed_args), over: 1)
+            dispatch(rc_admin_cs.bind(op: 2, v: v, place: place, rays: dummy_h, prev_rad: dummy_h, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.bounce_seeds.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active_b, resolved: mut self.resolved, rc_args: mut self.seed_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf), groups: (1, 1, 1))
             dispatch(
-                rc_write_cs.bind(
-                    op: 2,
-                    v: v,
-                    place: place,
-                    width: 1,
-                    height: 1,
-                    src_buf: self.bounce_seeds.items(),
-                    resolved: self.resolved.items(),
-                    frame: self.frame,
-                    flash_state: self.flash_state.items(),
-                    keys_buf: mut self.keys_buf,
-                    meta_buf: mut self.meta_buf,
-                    keys_tex: mut self.keys_tex,
-                    rad: mut self.rad,
-                    surf_tex: mut self.surf,
-                    active_out: mut self.active_b,
-                ),
+                rc_admin_cs.bind(op: 5, v: v, place: place, rays: dummy_h, prev_rad: dummy_h, width: 1, height: 1, count_lights: count, force_fast: 0, per_ray_slice: 1, ray_slices: 1, frame: self.frame, min_alpha: min_alpha, lights: lights, src_buf: self.bounce_seeds.items(), keys_buf: mut self.keys_buf, meta_buf: mut self.meta_buf, active_out: mut self.active_b, resolved: mut self.resolved, rc_args: mut self.ray_args, keys_tex: mut self.keys_tex, rad: mut self.rad, surf_tex: mut self.surf),
                 groups: self.seed_args.at(0),
                 most: max((RC_SEEDS_CAP + 63) / 64, 1),
             )

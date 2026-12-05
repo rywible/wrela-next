@@ -59,15 +59,15 @@ use march::common::{GBUF_A, GBUF_B, GBUF_C, GBUF_N}
 use march::lights::{Light, LightPatch, Lights, MOVED_MOST, PATCHES_PER_LIGHT, lights, no_light, no_patch}
 use march::store::boxes::{
     BOX_BUCKETS, FIN_SLICES, HIZ_LEVELS, HizLayout, JOIN_WORDS, PARTNER_WORDS, PLANES_LISTED_CAP,
-    box_fs, box_vs, draw_args_setup, draw_list_a, draw_list_b,
-    hiz_build_0, hiz_layout, joined_fs, joined_vs, plane_fs, plane_vs, resolve_cs, spd_hiz_cs,
+    box_fs, box_vs, draw_prep_cs, hiz_build_cs, hiz_layout, joined_fs, joined_vs, plane_fs,
+    plane_vs, resolve_cs,
 }
 use march::store::cache::{
     ASKS, ASK_WORDS, COUNTS, C_ASKED, C_FULL, C_LATE, C_OVER, C_REFUSED, C_SEEN, C_TAKEN, FINE,
     FIRST_FRAME, FIRST_MOST, JOBS, JOB_WORDS, KINDS, KIND_WORDS, NO_KIND, PIN_BIT, PIN_WORDS,
     RANKS, RUNS, RUN_SHARE, RUN_WORDS, PACK_BRICK_U32, PACK_JOBS, PACK_PER_BRICK,
-    PACK_SLICE_U32, STUFF_PKTS, store_admin_cs, store_ask_cs, store_brick_meta_cs, store_far,
-    store_far_pack_cs, store_stuff,
+    PACK_SLICE_U32, STUFF_PKTS, store_admin_cs, store_ask_cs, store_bake_cs, store_brick_meta_cs,
+    store_far,
 }
 use march::store::tape::{
     DIST_REGS, FIN_REGS, FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_4_OPS, MAX_FIN_OPS, SUB_REGS, mass_cells_tape,
@@ -82,7 +82,7 @@ use march::store::finish::{
 }
 use march::store::fit_tape::fit_lod_tape_cs
 use march::store::grids::{
-    SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, footprint, put_run, spatial_grid_cs,
+    SUN_ACROSS, SUN_WIDE_MOST, SUN_WORDS, SunGrid, footprint, put_run,
 }
 use march::store::shadows::{SUN_FRESH, sun_through_wf_cs}
 use march::store::splice::{DYN_CTRL_VECS, DYN_HEAP_VECS, TRACE_CELLS, splice_tape_cs}
@@ -343,7 +343,6 @@ pub struct Store {
     pub finish_work: Vec<u32>,
     pub kind_transmits: Vec<bool>,
     pub kind_bumps: Vec<bool>,
-    pub fin_counts: GpuBuffer<u32>,
     pub fin_tiles: GpuBuffer<u32>,
     pub fin_args: GpuBuffer<DrawArgs>,
     pub fin_tile_cap: u32,
@@ -519,7 +518,7 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         sun_made: 0,
         placed_version: 1,
         slotted_dirty: true,
-        pair_args: buffer(1),
+        pair_args: buffer(2),
         plane_spans: Vec::new(),
         plane_pairs: buffer(1),
         ids: Vec::new(),
@@ -629,12 +628,11 @@ pub fn store(ax: u32, ay: u32, az: u32) -> Store {
         finish_work: Vec::new(),
         kind_transmits: Vec::new(),
         kind_bumps: Vec::new(),
-        fin_counts: buffer(KINDS),
         fin_tiles: buffer(KINDS),
         fin_args: buffer(KINDS * (1 + FIN_SLICES)),
         fin_tile_cap: 1,
         fin_size: vec2(1.0),
-        scatter_args: buffer(1),
+        scatter_args: buffer(2),
         box_args: buffer(3),
         joined_args: buffer(1),
         joined_any: false,
@@ -914,7 +912,7 @@ impl Store {
         let fw = if direct_r16 {
             kernel_work(store_far.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, bucket: 0, first: 0, ql: self.q_lay, queues: self.store_queues.items(), out: mut self.atlas))
         } else {
-            kernel_work(store_far_pack_cs.bind(op: 0, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: 0, most: 0, ql: self.q_lay, queues: self.store_queues.items(), far_f32: mut self.far_f32, far_packed: mut self.far_packed))
+            kernel_work(store_bake_cs.bind(op: 0, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: 0, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), far_f32: mut self.far_f32, a: mut self.qa, b: mut self.qb, c: mut self.qc))
         }
         let prep_per = clamp(u32(step / ((f32(pw) + 200.0) * 8.0)), 1, JOBS)
         let far_per = clamp(u32(step / ((f32(fw) + 200.0) * f32(n))), 1, JOBS)
@@ -929,7 +927,7 @@ impl Store {
             self.run_count[K_THIN] = 0
         }
         if self.any_non_uniform {
-            let sw = kernel_work(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: 0, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc))
+            let sw = kernel_work(store_bake_cs.bind(op: 1, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: 0, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), far_f32: mut self.far_f32, a: mut self.qa, b: mut self.qb, c: mut self.qc))
             self.sized(K_STUFF, 2, clamp(u32(step / ((f32(sw) + 200.0) * f32(STUFF_PKTS))), 1, JOBS), STUFF_PKTS)
         } else {
             self.run_count[K_STUFF] = 0
@@ -940,9 +938,10 @@ impl Store {
     fn dispatch_bake_stage(mut self, stage: u32) {
         let at = self.run_first[stage]
         let per = self.run_per[stage]
-        let cap = if !features().r16float_storage && stage == K_THIN {
+        let direct_r16 = features().r16float_storage
+        let cap = if !direct_r16 && stage == K_THIN {
             self.pack_count
-        } else if features().r16float_storage {
+        } else if direct_r16 {
             max(self.frame_most, 1)
         } else {
             min(max(self.frame_most, 1), PACK_JOBS)
@@ -955,10 +954,10 @@ impl Store {
                 dispatch(store_brick_meta_cs.bind(op: 0, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: bkt, first: first, most: 0, ax: self.ax, ay: self.ay, atlas: self.atlas, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
             } else if stage == K_FAR_FINE || stage == K_FAR_COARSE {
                 let bkt: u32 = if stage == K_FAR_FINE { 0 } else { 1 }
-                if features().r16float_storage {
+                if direct_r16 {
                     dispatch(store_far.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, ax: self.ax, ay: self.ay, bucket: bkt, first: first, ql: self.q_lay, queues: self.store_queues.items(), out: mut self.atlas), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
                 } else {
-                    dispatch(store_far_pack_cs.bind(op: 0, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: bkt, first: first, most: 0, ql: self.q_lay, queues: self.store_queues.items(), far_f32: mut self.far_f32, far_packed: mut self.far_packed), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
+                    dispatch(store_bake_cs.bind(op: 0, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: bkt, first: first, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), far_f32: mut self.far_f32, a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * TEX * TEX * TEX + 63) / 64, 1))
                 }
             } else if stage == K_THIN {
                 dispatch(store_brick_meta_cs.bind(op: 1, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 1, first: first, most: 0, ax: self.ax, ay: self.ay, atlas: self.atlas, wl: self.w_lay, il: self.i_lay, ql: self.q_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues), groups: self.run_args.at(at + r), most: max((run_jobs * 8 + 63) / 64, 1))
@@ -970,10 +969,10 @@ impl Store {
                         any_slow = true
                     }
                 }
-                dispatch(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: first, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_PKTS + 63) / 64, 1))
+                dispatch(store_bake_cs.bind(op: 1, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: first, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, sub_lane: 0, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), far_f32: mut self.far_f32, a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_PKTS + 63) / 64, 1))
                 if any_slow {
                     for sl in 1..5 {
-                        dispatch(store_stuff.bind(tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, first: first, sub_lane: sl, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_PKTS + 63) / 64, 1))
+                        dispatch(store_bake_cs.bind(op: 1, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: first, qa_ax: self.qa_ax, qa_ay: self.qa_ay, qbc_ax: self.qbc_ax, qbc_ay: self.qbc_ay, sub_lane: sl, ql: self.q_lay, il: self.i_lay, queues: self.store_queues.items(), idx: self.store_index.items(), far_f32: mut self.far_f32, a: mut self.qa, b: mut self.qb, c: mut self.qc), groups: self.run_args.at(at + r), most: max((run_jobs * STUFF_PKTS + 63) / 64, 1))
                     }
                 }
             }
@@ -1129,11 +1128,11 @@ impl Store {
         let cells = dims.x * dims.y * dims.z
         let words = cells * NEAR_WORDS
         self.ensure_world_cap(0, 0, 0, 0, words)
-        dispatch(spatial_grid_cs.bind(op: 0, grid: self.grid, sun: self.sun, cells: cells, count: 0, from: 0, run: 0, listed: self.listed_things.items(), wl: self.w_lay, sl: self.s_lay, world: mut self.store_world, sun_buf: mut self.store_sun), over: cells)
+        dispatch(store_admin_cs.bind(op: 11, frame: 0, slots: cells, qa_slots: 0, qbc_slots: 0, most: 0, kinds: 0, mask: 0, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.listed_things.items(), idx: mut self.store_world, queues: mut self.store_sun, args: mut self.run_args), over: cells)
         var from: u32 = 0
         while from < self.listed_n {
             let run = put_run(cells, self.listed_n - from)
-            dispatch(spatial_grid_cs.bind(op: 1, grid: self.grid, sun: self.sun, cells: cells, count: self.listed_n, from: from, run: run, listed: self.listed_things.items(), wl: self.w_lay, sl: self.s_lay, world: mut self.store_world, sun_buf: mut self.store_sun), over: cells * run)
+            dispatch(store_admin_cs.bind(op: 12, frame: 0, slots: cells, qa_slots: self.listed_n, qbc_slots: from, most: run, kinds: 0, mask: 0, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.listed_things.items(), idx: mut self.store_world, queues: mut self.store_sun, args: mut self.run_args), over: cells * run)
             from += run
         }
     }
@@ -1170,9 +1169,9 @@ impl Store {
         self.sun = SunGrid { across: a, lo_u: lo.x, up: b, lo_v: lo.y, cell: cell, du: du, dv: dv, pad: 0 }
         let cells = du * dv
         self.ensure_sun_cap(cells * SUN_WORDS, 0, 0)
-        dispatch(spatial_grid_cs.bind(op: 2, grid: self.grid, sun: self.sun, cells: cells, count: 0, from: 0, run: 0, listed: self.listed_things.items(), wl: self.w_lay, sl: self.s_lay, world: mut self.store_world, sun_buf: mut self.store_sun), over: cells)
+        dispatch(store_admin_cs.bind(op: 13, frame: 0, slots: cells, qa_slots: 0, qbc_slots: 0, most: 0, kinds: 0, mask: 0, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.listed_things.items(), idx: mut self.store_world, queues: mut self.store_sun, args: mut self.run_args), over: cells)
         if self.listed_n > 0 {
-            dispatch(spatial_grid_cs.bind(op: 3, grid: self.grid, sun: self.sun, cells: cells, count: self.listed_n, from: 0, run: 0, listed: self.listed_things.items(), wl: self.w_lay, sl: self.s_lay, world: mut self.store_world, sun_buf: mut self.store_sun), over: self.listed_n)
+            dispatch(store_admin_cs.bind(op: 14, frame: 0, slots: cells, qa_slots: self.listed_n, qbc_slots: 0, most: 0, kinds: 0, mask: 0, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.listed_things.items(), idx: mut self.store_world, queues: mut self.store_sun, args: mut self.run_args), over: self.listed_n)
         }
     }
 
@@ -1541,15 +1540,16 @@ impl Store {
         // The instances in view; each kind's bricks an eye may draw, counted, then listed in
         // its place; and each pair of an instance in view and a brick (or plane node) of its
         // kind asked whether it is drawn.
+        let dims = vec3(f32(self.ax * TEX), f32(self.ay * TEX), f32(self.az * TEX))
         write(mut self.store_draw, self.d_lay.kind_seen, [0; KINDS])
-        dispatch(draw_list_a.bind(op: 0, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, draw: mut self.store_draw), groups: ((self.count + 63) / 64, 1, 1))
+        dispatch(draw_prep_cs.bind(op: 0, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.pair_args, draw_args: mut self.box_args), groups: ((self.count + 63) / 64, 1, 1))
         let np = u32(self.plane_list.len()) / 2
         if self.slotted_dirty {
             write(mut self.store_draw, self.d_lay.kind_counts, [0; KINDS])
-            dispatch(draw_list_a.bind(op: 1, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: ((self.slots + 63) / 64, 1, 1))
-            dispatch(draw_args_setup.bind(op: 3, cap: self.laid, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.pair_args, partner_args: mut self.plane_pairs, draw_args: mut self.box_args), over: 1)
+            dispatch(draw_prep_cs.bind(op: 1, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.pair_args, draw_args: mut self.box_args), groups: ((self.slots + 63) / 64, 1, 1))
+            dispatch(draw_prep_cs.bind(op: 9, count: self.count, cap: self.laid, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.pair_args, draw_args: mut self.box_args), groups: (1, 1, 1))
             write(mut self.store_draw, self.d_lay.kind_counts, [0; KINDS])
-            dispatch(draw_list_a.bind(op: 2, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: ((self.slots + 63) / 64, 1, 1))
+            dispatch(draw_prep_cs.bind(op: 2, count: self.slots, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.pair_args, draw_args: mut self.box_args), groups: ((self.slots + 63) / 64, 1, 1))
             self.slotted_dirty = false
         }
         write(mut self.store_draw, self.d_lay.listed_count, [0])
@@ -1557,38 +1557,37 @@ impl Store {
         write(mut self.store_draw, self.d_lay.joined_count, [0])
         write(mut self.store_draw, self.d_lay.bucket_counts, [0; BOX_BUCKETS])
         write(mut self.store_draw, self.d_lay.planes_count, [0])
-        let dims = vec3(f32(self.ax * TEX), f32(self.ay * TEX), f32(self.az * TEX))
-        // Fused brick + plane pair prefix-sums in a single 1-thread dispatch.
-        dispatch(draw_args_setup.bind(op: 4, cap: self.laid, run: 1, runs: 1, do_flag: if np > 0 { 1 } else { 0 }, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.pair_args, partner_args: mut self.plane_pairs, draw_args: mut self.box_args), over: 1)
+        // Fused brick + plane pair prefix-sums in a single 1-workgroup dispatch (`pair_args[0]`=bricks, `pair_args[1]`=planes).
+        dispatch(draw_prep_cs.bind(op: 10, count: self.count, cap: self.laid, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: if np > 0 { 1 } else { 0 }, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.pair_args, draw_args: mut self.box_args), groups: (1, 1, 1))
         dispatch(
-            draw_list_b.bind(op: 0, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
+            draw_prep_cs.bind(op: 4, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: use_hiz_levels, hiz_pad: hiz_pad, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.scatter_args, draw_args: mut self.box_args),
             groups: self.pair_args.at(0),
         )
         var partner_run: u32 = 64
         var partner_runs: u32 = 1
         if self.joined_any {
-            let pw = kernel_work(draw_list_b.bind(op: 2, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw))
+            let pw = kernel_work(draw_prep_cs.bind(op: 6, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.scatter_args, draw_args: mut self.box_args))
             partner_run = max(u32(f32(limits().step_work) * 1000.0 * RUN_SHARE / (f32(pw) + 200.0)) / 64, 1) * 64
             partner_runs = (self.slots + partner_run - 1) / partner_run
-            if self.partner_args.len() < partner_runs {
-                self.partner_args = buffer(partner_runs)
+            if self.scatter_args.len() < 1 + partner_runs {
+                self.scatter_args = buffer(1 + partner_runs)
             }
         }
-        // Fused bucket scan + scatter_args + box/late/joined DrawArgs + partner_args in one pass.
+        // Fused bucket scan + scatter_args[0] + partner_args[1..1+runs] + box/late/joined DrawArgs in one pass.
         dispatch(
-            draw_args_setup.bind(op: 0, cap: self.slots, run: partner_run, runs: partner_runs, do_flag: if self.joined_any { 1 } else { 0 }, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.scatter_args, partner_args: mut self.partner_args, draw_args: mut self.box_args),
-            over: max(partner_runs, 3),
+            draw_prep_cs.bind(op: 7, count: self.count, cap: self.slots, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: partner_run, runs: partner_runs, do_flag: if self.joined_any { 1 } else { 0 }, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.scatter_args, draw_args: mut self.box_args),
+            groups: ((max(1 + partner_runs, 3) + 63) / 64, 1, 1),
         )
         dispatch(
-            draw_list_b.bind(op: 1, cap: self.cap, list_cap: self.slots, from: 0, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
+            draw_prep_cs.bind(op: 5, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.pair_args, draw_args: mut self.box_args),
             groups: self.scatter_args.at(0),
             most: max((self.slots + 63) / 64, 1),
         )
         if self.joined_any {
             for r in 0..partner_runs {
                 dispatch(
-                    draw_list_b.bind(op: 2, cap: self.cap, list_cap: self.slots, from: r * partner_run, il: self.i_lay, wl: self.w_lay, dl: self.d_lay, idx: self.store_index.items(), mask: self.buckets - 1, world: self.store_world.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw),
-                    groups: self.partner_args.at(r),
+                    draw_prep_cs.bind(op: 6, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: r * partner_run, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.pair_args, draw_args: mut self.box_args),
+                    groups: self.scatter_args.at(1 + r),
                     most: max((partner_run + 63) / 64, 1),
                 )
             }
@@ -1601,11 +1600,11 @@ impl Store {
                     plane_pairs_most += self.plane_spans[k * 2 + 1]
                 }
             }
-            dispatch(draw_list_a.bind(op: 3, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, draw: mut self.store_draw), groups: self.plane_pairs.at(0), most: max((plane_pairs_most + 63) / 64, 1))
+            dispatch(draw_prep_cs.bind(op: 3, count: self.count, cap: self.cap, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.scatter_args, draw_args: mut self.plane_args), groups: self.pair_args.at(1), most: max((plane_pairs_most + 63) / 64, 1))
         }
         dispatch(
-            draw_args_setup.bind(op: 1, cap: PLANES_LISTED_CAP, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, dl: self.d_lay, world: self.store_world.items(), draw: mut self.store_draw, fin_counts: self.fin_counts.items(), scatter_args: mut self.scatter_args, partner_args: mut self.partner_args, draw_args: mut self.plane_args),
-            over: 1,
+            draw_prep_cs.bind(op: 8, count: self.count, cap: PLANES_LISTED_CAP, plane_cap: PLANES_LISTED_CAP, list_cap: self.slots, from: 0, run: 1, runs: 1, do_flag: 0, wl: self.w_lay, il: self.i_lay, dl: self.d_lay, world: self.store_world.items(), idx: self.store_index.items(), mask: self.buckets - 1, v: v, hiz: self.hiz.items(), hl: self.hiz_lay, hiz_v: self.hiz_view, hiz_levels: 0, hiz_pad: 0.0, ax: self.ax, ay: self.ay, dims: dims, atlas: self.atlas, smp: self.smp, origin: self.origin, fine: self.fine, bias: bias, draw: mut self.store_draw, dispatch_args: mut self.scatter_args, draw_args: mut self.plane_args),
+            groups: (1, 1, 1),
         )
         label("store_boxes")
         // Primary visibility into a VisBuffer (`which` + `(vis, bitcast_u32(t))`) with strictly
@@ -1673,30 +1672,21 @@ impl Store {
             over: (w, h),
         )
         label("store_hiz")
-        // AMD FidelityFX SPD-style 2-dispatch Hi-Z build: `hiz_build_0` builds mip 0 (+ mip 1 when
-        // `hw` and `hh` are even), and 1-workgroup `spd_hiz_cs` reduces mips 2..levels in shared memory.
+        // Unified 8x8 Hi-Z pyramid builder: `op == 0` builds mip 0 (+ fused mip 1 when even),
+        // `op == 1` reduces remaining mips 1..levels in one single compute pipeline.
         dispatch(
-            hiz_build_0.bind(w: w, h: h, hl: self.hiz_lay, levels: self.hiz_levels, v: v, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, place: place, world: self.store_world.items(), moves: moves, moves_n: moves_n, hiz_out: mut self.hiz),
+            hiz_build_cs.bind(op: 0, mip: 0, w: w, h: h, hl: self.hiz_lay, levels: self.hiz_levels, v: v, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, place: place, world: self.store_world.items(), moves: moves, moves_n: moves_n, hiz_out: mut self.hiz),
             groups: ((hw + 7) / 8, (hh + 7) / 8, 1),
         )
         let fused_m1 = self.hiz_levels >= 2 && (hw & 1) == 0 && (hh & 1) == 0
-        if self.hiz_levels >= 2 && !fused_m1 {
-            let mw1 = max(hw >> 1, 1)
-            let mh1 = max(hh >> 1, 1)
-            dispatch(spd_hiz_cs.bind(op: 1, mip: 1, levels: self.hiz_levels, hl: self.hiz_lay, hiz: mut self.hiz), groups: ((mw1 + 15) / 16, (mh1 + 15) / 16, 1))
-        }
-        if self.hiz_levels > 2 {
-            let mw2 = max(hw >> 2, 1)
-            let mh2 = max(hh >> 2, 1)
-            if mw2 * mh2 <= 3840 {
-                dispatch(spd_hiz_cs.bind(op: 0, mip: 2, levels: self.hiz_levels, hl: self.hiz_lay, hiz: mut self.hiz), groups: (1, 1, 1))
-            } else {
-                for m in 2..self.hiz_levels {
-                    let mw = max(hw >> m, 1)
-                    let mh = max(hh >> m, 1)
-                    dispatch(spd_hiz_cs.bind(op: 1, mip: m, levels: self.hiz_levels, hl: self.hiz_lay, hiz: mut self.hiz), groups: ((mw + 15) / 16, (mh + 15) / 16, 1))
-                }
-            }
+        let first_m: u32 = if fused_m1 { 2 } else { 1 }
+        for m in first_m..self.hiz_levels {
+            let mw = max(hw >> m, 1)
+            let mh = max(hh >> m, 1)
+            dispatch(
+                hiz_build_cs.bind(op: 1, mip: m, w: w, h: h, hl: self.hiz_lay, levels: self.hiz_levels, v: v, wl: self.w_lay, which_tex: which, vis_slot: self.vis_slot, place: place, world: self.store_world.items(), moves: moves, moves_n: moves_n, hiz_out: mut self.hiz),
+                groups: ((mw + 7) / 8, (mh + 7) / 8, 1),
+            )
         }
         self.hiz_view = v
         self.hiz_valid = true
@@ -1946,6 +1936,9 @@ impl Store {
         }
         self.forgot()
         self.flush_pack_upload(world)
+        if self.pack_pending {
+            return
+        }
         let had_pins = self.pins_sent * PIN_WORDS < u32(self.pins.len())
         if self.last_same_view && self.last_over == 0 && !had_pins && self.loaded() && self.frame >= self.tend_ready_frame {
             if self.settled_frames >= 6 && self.last_asked == 0 && self.moved_at + 1 < self.frame && self.frame % 8 != 0 {
@@ -1955,7 +1948,8 @@ impl Store {
                 return
             }
         }
-        self.pinned(self.most / 2)
+        let max_batch = if features().r16float_storage { self.most } else { min(self.most, PACK_JOBS) }
+        self.pinned(max_batch / 2)
         label("store_seen")
         // Once the initial cache warms up, stagger brick demand scanning 1-in-4 per frame
         // (`op: 2` = 4x4 surface scan, `op: 3` = 2x2 silhouette scan), cutting `store_ask_cs`
@@ -1992,16 +1986,16 @@ impl Store {
             row += rows
         }
         let take_most = if had_pins || self.last_over > 0 || !self.last_same_view || self.frame < self.tend_ready_frame || !self.loaded() {
-            self.most
+            max_batch
         } else {
-            clamp(self.last_asked * 2 + 64, 64, self.most)
+            clamp(self.last_asked * 2 + 64, 64, max_batch)
         }
         self.frame_most = take_most
         label("store_take")
-        dispatch(store_admin_cs.bind(op: 0, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: ASKS)
-        dispatch(store_admin_cs.bind(op: 1, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: 1)
-        dispatch(store_admin_cs.bind(op: 2, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: ASKS)
-        dispatch(store_admin_cs.bind(op: 3, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: ASKS)
+        dispatch(store_admin_cs.bind(op: 0, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: ASKS)
+        dispatch(store_admin_cs.bind(op: 1, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: 1)
+        dispatch(store_admin_cs.bind(op: 2, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: ASKS)
+        dispatch(store_admin_cs.bind(op: 3, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: ASKS)
         self.baked(world)
         self.reads.push(read(self.store_queues.span(self.q_lay.counts, COUNTS)))
         self.read_frames.push(frame)
@@ -2016,8 +2010,12 @@ impl Store {
         self.frame += 1
         self.forgot()
         self.flush_pack_upload(world)
-        self.pinned(self.most)
-        self.frame_most = self.most
+        if self.pack_pending {
+            return
+        }
+        let take_most = if features().r16float_storage { self.most } else { min(self.most, PACK_JOBS) }
+        self.pinned(take_most)
+        self.frame_most = take_most
         self.baked(world)
     }
 
@@ -2040,7 +2038,7 @@ impl Store {
             self.tend_ready_frame = self.frame + 12
             label("store_forgot")
             for j in 0..(u32(self.forgets.len()) / 2) {
-                dispatch(store_admin_cs.bind(op: 9, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: 0, kinds: self.laid, mask: self.buckets - 1, origin: self.origin, fine: self.fine, lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: self.slots)
+                dispatch(store_admin_cs.bind(op: 9, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: 0, kinds: self.laid, mask: self.buckets - 1, origin: self.origin, fine: self.fine, lo: self.forgets[j * 2], hi: self.forgets[j * 2 + 1], grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: self.slots)
             }
             self.forgets = Vec::new()
         }
@@ -2079,8 +2077,7 @@ impl Store {
         write(mut self.store_queues, self.q_lay.counts, [0; COUNTS])
     }
 
-    /// Completes any pending async packed `R16Float` 3D atlas upload on `!features().r16float_storage`
-    /// devices before `store_seen`/`store_take` or early-return cadencing runs.
+    /// Completes any pending async packed `R16Float` 3D atlas upload on `!features().r16float_storage`.
     pub fn flush_pack_upload<W: World>(mut self, world: W) {
         if features().r16float_storage || !self.pack_pending {
             return
@@ -2128,7 +2125,8 @@ impl Store {
                         let mask = self.buckets - 1
                         copy(from: self.pack_jobs.span(0, self.pack_count * JOB_WORDS), to: self.store_queues.span_mut(self.q_lay.jobs, self.pack_count * JOB_WORDS))
                         copy(from: self.pack_oct.span(0, self.pack_count), to: self.store_queues.span_mut(self.q_lay.oct_mask, self.pack_count))
-                        dispatch(store_admin_cs.bind(op: 8, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: self.pack_count, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: self.pack_count)
+                        dispatch(store_admin_cs.bind(op: 8, frame: 0, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: self.pack_count, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: self.pack_count)
+                        dispatch(store_admin_cs.bind(op: 8, frame: 1, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: self.pack_count, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: self.pack_count)
                         self.dispatch_store_parts(self.pack_count)
                         self.flush_tapes()
                         self.dispatch_bake_stage(K_THIN)
@@ -2156,7 +2154,7 @@ impl Store {
         // Jobs sorted into 3 global buckets (fine/mid, coarse, non-uniform stuff); universal
         // tape-driven bake stages run in O(1) dispatches regardless of kind count.
         write(mut self.store_queues, self.q_lay.job_count, [0; BUCKETS])
-        dispatch(store_admin_cs.bind(op: 4, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
+        dispatch(store_admin_cs.bind(op: 4, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
         self.descs = Vec::new()
         self.size_bake_runs()
         let runs = u32(self.descs.len()) / RUN_WORDS
@@ -2165,12 +2163,13 @@ impl Store {
         }
         if runs > 0 {
             write(mut self.store_queues, self.q_lay.run_descs, self.descs)
-            dispatch(store_admin_cs.bind(op: 5, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: runs, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: runs)
+            dispatch(store_admin_cs.bind(op: 5, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: runs, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: runs)
         }
-        dispatch(store_admin_cs.bind(op: 6, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
-        dispatch(store_admin_cs.bind(op: 7, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
+        dispatch(store_admin_cs.bind(op: 6, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
+        dispatch(store_admin_cs.bind(op: 7, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
         if direct_r16 {
-            dispatch(store_admin_cs.bind(op: 8, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), il: self.i_lay, ql: self.q_lay, wl: self.w_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
+            dispatch(store_admin_cs.bind(op: 8, frame: 0, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
+            dispatch(store_admin_cs.bind(op: 8, frame: 1, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: self.qbc_slots, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_world.items(), idx: mut self.store_index, queues: mut self.store_queues, args: mut self.run_args), over: take_most)
         }
         label("store_bake")
         self.dispatch_bake_stage(K_PREP_FINE)
@@ -2183,7 +2182,12 @@ impl Store {
             self.slotted_dirty = true
             self.dispatch_bake_stage(K_STUFF)
         } else {
-            dispatch(store_far_pack_cs.bind(op: 1, tapes: self.tapes_gpu.items(), origin: self.origin, fine: self.fine, bucket: 0, first: 0, most: take_most, ql: self.q_lay, queues: self.store_queues.items(), far_f32: mut self.far_f32, far_packed: mut self.far_packed), groups: ((take_most * PACK_PER_BRICK + 63) / 64, 1, 1))
+            var pf: u32 = 0
+            while pf < take_most {
+                let pc = min(256, take_most - pf)
+                dispatch(store_admin_cs.bind(op: 15, frame: self.frame, slots: self.slots, qa_slots: self.qa_slots, qbc_slots: pf, most: take_most, kinds: self.laid, mask: mask, origin: self.origin, fine: self.fine, lo: vec3(0.0), hi: vec3(0.0), grid: self.grid, sun: self.sun, il: self.i_lay, ql: self.q_lay, wl: self.w_lay, sl: self.s_lay, world: self.store_queues.items(), idx: mut self.far_f32, queues: mut self.far_packed, args: mut self.run_args), over: pc * PACK_PER_BRICK)
+                pf += pc
+            }
             self.dispatch_bake_stage(K_STUFF)
             copy(from: self.store_queues.span(self.q_lay.jobs, take_most * JOB_WORDS), to: self.pack_jobs.span_mut(0, take_most * JOB_WORDS))
             copy(from: self.store_queues.span(self.q_lay.oct_mask, take_most), to: self.pack_oct.span_mut(0, take_most))

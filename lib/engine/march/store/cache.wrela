@@ -4,12 +4,12 @@
 use march::baked::{
     BARE_BIT, BRICK, GONE, HELD, IndexLayout, JOIN_REACH, JOIN_RISE, KIND_NEEDS_QB, KIND_NEEDS_QC,
     KIND_PATTERNED, KIND_UNIFORM, LEVELS, NO_CELL, NO_QBC, NO_QBC_PAIR, NO_SLOT, NearGrid, OUTSIDE,
-    Placing, QueueLayout, STUFF_FINE_SKIP, STUFF_TEX, TEX, WAYS, WorldLayout, brick_at, bucket_of,
-    cell_node, cell_what, curv_want, is_real, joined_of, key_word, node_plane_of, oct_curv_err,
-    placing_of, survey_cell,
+    Placing, QueueLayout, STUFF_FINE_SKIP, STUFF_TEX, SunLayout, TEX, WAYS, WorldLayout, brick_at,
+    bucket_of, cell_node, cell_what, curv_want, is_real, joined_of, key_word, node_plane_of,
+    oct_curv_err, placing_of, survey_cell,
 }
 use march::store::codec::boxes_meet
-use march::store::grids::{first_holder, holders_in}
+use march::store::grids::{SunGrid, first_holder, holders_in, spatial_grid_step}
 use march::store::splice::{TRACE_CELLS, trace_record_cell, trace_step_bucket}
 use march::store::tape::{FLAG_ACC_V3, KIND_TAPE_VECS, MAX_FIN_4_OPS, eval_dist_affine_tape, eval_dist_tape, eval_sub_tape, eval_sub_tape_4}
 use march::survey::{EMPTY, NODE_TEXELS, PLANE, SAMPLES, SOLID, is_analytic}
@@ -198,7 +198,7 @@ fn rank_of(late: f32) -> u32 {
 /// for more than the list holds.
 pub(package) fn ask_spare(queues: mut Atomics<u32>, ql: QueueLayout, key: u32, z: u32) {
     let w = key + 1
-    let i = ql.asks + bucket_of(w, z, ASKS - 1) * ASK_WORDS
+    let i = ql.asks + bucket_of((key & 0x7FFFFFFF) + 1, z, ASKS - 1) * ASK_WORDS
     // `asks[i + 3]` holds `rank + 1` (0 = empty, 1 = rank 0 / spare, 2..RANKS = eye asks):
     // raising 0 -> 1 atomically claims an empty bucket for a single writer.
     if queues.max(i + 3, 1) >= 1 {
@@ -431,7 +431,7 @@ pub(package) fn store_ask_cs(
             let o = place.load(nx, ny)
             if o.w <= 0.0 || o.w > s.w * 1.05 {
                 let dn = v.ray(vec2(f32(nx) + 0.5, f32(ny) + 0.5))
-                let i = first_holder(grid, world, wl, v.at + dn * s.w)
+                let i = first_holder(grid, world, wl, v.at + dn * s.w, frame + nb)
                 if i != NO_CELL {
                     let pl = placing_of(world, wl, i)
                     for g in 0..GRAZED {
@@ -563,8 +563,9 @@ fn claim_qbc_slot(
     got
 }
 
-/// Unified store queue & index administration kernel (`op`: 0 = ranked, 1 = cut, 2 = queue(0),
-/// 3 = queue(1), 4 = sorted, 5 = runs, 6 = take, 7 = drop, 8 = put, 9 = forgot, 10 = stuff_init).
+/// Unified store queue, index, and spatial-grid administration kernel (`op`: 0 = ranked, 1 = cut,
+/// 2 = queue(0), 3 = queue(1), 4 = sorted, 5 = runs, 6 = take, 7 = drop, 8 = put, 9 = forgot,
+/// 10 = stuff_init, 11..14 = spatial_grid_step(0..3)).
 @compute(64)
 pub(package) fn store_admin_cs(
     op: u32,
@@ -579,15 +580,57 @@ pub(package) fn store_admin_cs(
     fine: f32,
     lo: vec3,
     hi: vec3,
+    grid: NearGrid,
+    sun: SunGrid,
     il: IndexLayout,
     ql: QueueLayout,
     wl: WorldLayout,
+    sl: SunLayout,
     world: [u32],
     idx: mut Atomics<u32>,
     queues: mut Atomics<u32>,
     args: mut Slots<DispatchArgs>,
     id: GlobalId,
 ) {
+    if op == 15 {
+        let j = qbc_slots + id.x / PACK_PER_BRICK
+        if j >= most {
+            return
+        }
+        if world[ql.jobs + j * JOB_WORDS] == 0 {
+            return
+        }
+        let rem = id.x % PACK_PER_BRICK
+        let row_u32 = rem % 5
+        let yz = rem / 5
+        let y = yz % TEX
+        let z = yz / TEX
+        let x0 = row_u32 * 2
+        let base = j * (TEX * TEX * TEX) + z * (TEX * TEX) + y * TEX + x0
+        let f0 = bitcast_f32(idx.load(base))
+        let f1 = if x0 + 1 < TEX { bitcast_f32(idx.load(base + 1)) } else { 0.0 }
+        let packed = f32_to_f16_bits(f0) | (f32_to_f16_bits(f1) << 16)
+        queues.store(j * PACK_BRICK_U32 + z * PACK_SLICE_U32 + y * PACK_ROW_U32 + row_u32, packed)
+        return
+    }
+    if op >= 11 {
+        spatial_grid_step(
+            op - 11,
+            grid,
+            sun,
+            slots,
+            qa_slots,
+            qbc_slots,
+            most,
+            world,
+            wl,
+            sl,
+            mut idx,
+            mut queues,
+            id,
+        )
+        return
+    }
     if op == 0 {
         if id.x < TRACE_CELLS {
             let _ = trace_step_bucket(mut queues, ql, id.x, frame)
@@ -853,12 +896,34 @@ pub(package) fn store_admin_cs(
         if w == 0 {
             return
         }
+        // Two-phase race-free put (`frame == 0`: full bricks only, upgrading prior-frame bare
+        // entries without racing concurrent bare inserts; `frame == 1`: bare bricks only, skipping
+        // any brick already inserted as full in phase 0).
+        let is_bare = ((w - 1) & BARE_BIT) != 0
+        if (frame == 0) == is_bare {
+            return
+        }
         let z = queues.load(o + 1)
         let slot = queues.load(o + 2)
         let v = (z << 19) | (slot & 524287)
         let b = bucket_of(w - 1, z, mask) * WAYS
+        if is_bare {
+            let wf = ((w - 1) & 0x7FFFFFFF) + 1
+            for j in 0..WAYS {
+                let e = il.kept + (b + j) * 2
+                let now = idx.load(e)
+                if (now == wf || now == w) && (idx.load(e + 1) >> 19) == z {
+                    release_stuff_slots(slot, il, mut idx)
+                    idx.store(il.keys + slot * 2, 0)
+                    idx.store(il.keys + slot * 2 + 1, 0)
+                    idx.store(il.used + slot, 0)
+                    queues.store(o, 0)
+                    return
+                }
+            }
+        }
         var put = false
-        if (w - 1) & BARE_BIT == 0 {
+        if !is_bare {
             let wb = ((w - 1) | BARE_BIT) + 1
             for j in 0..WAYS {
                 if !put {
@@ -1325,20 +1390,34 @@ pub(package) fn store_far(
     out.store_at(at.x, at.y, at.z, d)
 }
 
-/// Unified non-storage-R16Float bake & pack kernel (`op == 0`: `store_far_buf`, `op == 1`: `store_far_pack`).
+/// 4-wide packet substance baking for all non-uniform jobs' bricks (`STUFF_TEX^3 = 125` samples
+/// packed into `32` 4-wide `vec4` packets per brick, amortizing `tapes[pc]` fetch & decode by 4x).
+pub(package) const STUFF_PKTS: u32 = (STUFF_TEX * STUFF_TEX * STUFF_TEX + 3) / 4
+
+/// Unified WebGPU 1.0 core brick-baking kernel (`op == 0`: SDF distance bake into `far_f32`,
+/// `op == 1`: 4-wide packet substance bake into 3D atlases `a`/`b`/`c`). Replaces both
+/// `store_far` (`ext_r16.wgsl`) and `store_stuff`.
 @compute(64)
-pub(package) fn store_far_pack_cs(
+pub(package) fn store_bake_cs(
     op: u32,
     tapes: [vec4u],
     origin: vec3,
     fine: f32,
     bucket: u32,
     first: u32,
-    most: u32,
+    qa_ax: u32,
+    qa_ay: u32,
+    qbc_ax: u32,
+    qbc_ay: u32,
+    sub_lane: u32,
     ql: QueueLayout,
+    il: IndexLayout,
     queues: [u32],
+    idx: [u32],
     far_f32: mut Atomics<u32>,
-    far_packed: mut Atomics<u32>,
+    a: mut Texels3d<Rgba8>,
+    b: mut Texels3d<Rgba16Float>,
+    c: mut Texels3d<Rgba16Float>,
     id: GlobalId,
 ) {
     if op == 0 {
@@ -1349,50 +1428,6 @@ pub(package) fn store_far_pack_cs(
         far_f32.store(j * (TEX * TEX * TEX) + l.z * (TEX * TEX) + l.y * TEX + l.x, bitcast_u32(d))
         return
     }
-    let j = id.x / PACK_PER_BRICK
-    if j >= most {
-        return
-    }
-    if queues[ql.jobs + j * JOB_WORDS] == 0 {
-        return
-    }
-    let rem = id.x % PACK_PER_BRICK
-    let row_u32 = rem % 5
-    let yz = rem / 5
-    let y = yz % TEX
-    let z = yz / TEX
-    let x0 = row_u32 * 2
-    let base = j * (TEX * TEX * TEX) + z * (TEX * TEX) + y * TEX + x0
-    let f0 = bitcast_f32(far_f32.load(base))
-    let f1 = if x0 + 1 < TEX { bitcast_f32(far_f32.load(base + 1)) } else { 0.0 }
-    let packed = f32_to_f16_bits(f0) | (f32_to_f16_bits(f1) << 16)
-    far_packed.store(j * PACK_BRICK_U32 + z * PACK_SLICE_U32 + y * PACK_ROW_U32 + row_u32, packed)
-}
-
-/// 4-wide packet substance baking for all non-uniform jobs' bricks (`STUFF_TEX^3 = 125` samples
-/// packed into `32` 4-wide `vec4` packets per brick, amortizing `tapes[pc]` fetch & decode by 4x).
-pub(package) const STUFF_PKTS: u32 = (STUFF_TEX * STUFF_TEX * STUFF_TEX + 3) / 4
-
-@compute(64)
-pub(package) fn store_stuff(
-    tapes: [vec4u],
-    origin: vec3,
-    fine: f32,
-    qa_ax: u32,
-    qa_ay: u32,
-    qbc_ax: u32,
-    qbc_ay: u32,
-    first: u32,
-    sub_lane: u32,
-    ql: QueueLayout,
-    il: IndexLayout,
-    queues: [u32],
-    idx: [u32],
-    a: mut Texels3d<Rgba8>,
-    b: mut Texels3d<Rgba16Float>,
-    c: mut Texels3d<Rgba16Float>,
-    id: GlobalId,
-) {
     let n = STUFF_TEX * STUFF_TEX * STUFF_TEX
     let r = first + id.x / STUFF_PKTS
     if r >= queues[ql.job_count + 2] {

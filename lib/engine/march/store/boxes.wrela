@@ -248,10 +248,12 @@ fn hiz_pixel_depth(
     NEAR / max(pl.w * dot(d, v.forward), NEAR)
 }
 
-/// Builds half-resolution Hi-Z level 0 and (when `hw` and `hh` are even) fuses level 1 via
-/// workgroup shared memory (`Shared<f32, 64>` = 256 B) in one dispatch.
+/// Unified Hi-Z pyramid builder (`@compute(8, 8)`: `op == 0` builds mip 0 and fuses mip 1 when
+/// even via 256 B shared memory; `op == 1` builds single mip `mip >= 1` from `mip - 1`).
 @compute(8, 8)
-pub(package) fn hiz_build_0(
+pub(package) fn hiz_build_cs(
+    op: u32,
+    mip: u32,
     w: u32,
     h: u32,
     hl: HizLayout,
@@ -269,6 +271,17 @@ pub(package) fn hiz_build_0(
     id: GlobalId,
     lid: LocalId,
 ) {
+    if op == 1 {
+        let pw = max(hl.w0 >> (mip - 1), 1)
+        let ph = max(hl.h0 >> (mip - 1), 1)
+        let dw = max(hl.w0 >> mip, 1)
+        let dh = max(hl.h0 >> mip, 1)
+        if id.x < dw && id.y < dh {
+            let d = hiz_min_buf(mut hiz_out, hiz_mip_off(hl, mip - 1), id.x, id.y, pw, ph, dw, dh)
+            hiz_out.store(hiz_mip_off(hl, mip) + id.y * dw + id.x, bitcast_u32(d))
+        }
+        return
+    }
     let hw = hl.w0
     let hh = hl.h0
     var d: f32 = 0.0
@@ -316,30 +329,6 @@ pub(package) fn hiz_build_0(
     }
 }
 
-/// Conservative NPOT 2x2 (+ odd edge) min-depth reduction reading a level from workgroup shared memory.
-fn hiz_min_sh(sh: Shared<f32, 3840>, px: u32, py: u32, pw: u32, ph: u32, dw: u32, dh: u32) -> f32 {
-    let x0 = px * 2
-    let y0 = py * 2
-    let x1 = min(x0 + 1, pw - 1)
-    let y1 = min(y0 + 1, ph - 1)
-    var d = min(
-        min(sh.get(y0 * pw + x0), sh.get(y0 * pw + x1)),
-        min(sh.get(y1 * pw + x0), sh.get(y1 * pw + x1)),
-    )
-    let odd_x = (pw & 1) == 1 && px + 1 == dw && x0 + 2 < pw
-    let odd_y = (ph & 1) == 1 && py + 1 == dh && y0 + 2 < ph
-    if odd_x {
-        d = min(d, min(sh.get(y0 * pw + x0 + 2), sh.get(y1 * pw + x0 + 2)))
-    }
-    if odd_y {
-        d = min(d, min(sh.get((y0 + 2) * pw + x0), sh.get((y0 + 2) * pw + x1)))
-        if odd_x {
-            d = min(d, sh.get((y0 + 2) * pw + x0 + 2))
-        }
-    }
-    d
-}
-
 /// Conservative NPOT 2x2 (+ odd edge) min-depth reduction reading a level from `hiz_buf`.
 fn hiz_min_buf(hiz: mut Atomics<u32>, src_off: u32, px: u32, py: u32, pw: u32, ph: u32, dw: u32, dh: u32) -> f32 {
     let x0 = px * 2
@@ -364,103 +353,57 @@ fn hiz_min_buf(hiz: mut Atomics<u32>, src_off: u32, px: u32, py: u32, pw: u32, p
     d
 }
 
-/// AMD FidelityFX SPD-style Single-Pass Downsample Hi-Z kernel (`op == 0`: reduces mips `2..levels`
-/// in 1 single workgroup inside `Shared<f32, 3840>` = 15,360 B with exact NPOT odd-edge handling;
-/// `op == 1`: single-mip fallback for >1440p native resolutions or odd mip-0 dimensions).
-@compute(16, 16)
-pub(package) fn spd_hiz_cs(
+/// Unified draw-list visibility, slot-listing, brick-box culling, scatter, partner lookup, and
+/// indirect draw/dispatch argument setup (`op`: 0..3 = `draw_list_a`, 4..6 = `draw_list_b`,
+/// 7 = bucket/box args, 8 = plane args, 9 = `kinds_summed`, 10 = `kinds_paired` + `planes_paired`).
+@compute(64)
+pub(package) fn draw_prep_cs(
     op: u32,
-    mip: u32,
-    levels: u32,
+    count: u32,
+    cap: u32,
+    plane_cap: u32,
+    list_cap: u32,
+    from: u32,
+    run: u32,
+    runs: u32,
+    do_flag: u32,
+    wl: WorldLayout,
+    il: IndexLayout,
+    dl: DrawLayout,
+    world: [u32],
+    idx: [u32],
+    mask: u32,
+    v: View,
+    hiz: [u32],
     hl: HizLayout,
-    sh: mut Shared<f32, 3840>,
-    hiz: mut Atomics<u32>,
+    hiz_v: View,
+    hiz_levels: u32,
+    hiz_pad: f32,
+    ax: u32,
+    ay: u32,
+    dims: vec3,
+    atlas: Texture3d<R16Float>,
+    smp: Sampler,
+    origin: vec3,
+    fine: f32,
+    bias: f32,
+    draw: mut Atomics<u32>,
+    dispatch_args: mut Slots<DispatchArgs>,
+    draw_args: mut Slots<DrawArgs>,
     id: GlobalId,
-    lid: LocalId,
 ) {
-    if op == 1 {
-        let pw = max(hl.w0 >> (mip - 1), 1)
-        let ph = max(hl.h0 >> (mip - 1), 1)
-        let dw = max(hl.w0 >> mip, 1)
-        let dh = max(hl.h0 >> mip, 1)
-        if id.x < dw && id.y < dh {
-            let d = hiz_min_buf(mut hiz, hiz_mip_off(hl, mip - 1), id.x, id.y, pw, ph, dw, dh)
-            hiz.store(hiz_mip_off(hl, mip) + id.y * dw + id.x, bitcast_u32(d))
-        }
+    if op <= 3 {
+        draw_list_a_step(op, count, cap, plane_cap, wl, il, dl, world, idx, v, hiz, hl, hiz_v, hiz_levels, hiz_pad, mut draw, id)
         return
     }
-    let ch = sh.chunk(lid)
-    let tid = lid.y * 16 + lid.x
-    // Level 2 from Level 1 in `hiz`, stored to `hiz[off2..]` and `sh[0..n2]`.
-    let w1 = max(hl.w0 >> 1, 1)
-    let h1 = max(hl.h0 >> 1, 1)
-    let w2 = max(hl.w0 >> 2, 1)
-    let h2 = max(hl.h0 >> 2, 1)
-    let n2 = w2 * h2
-    if levels > 2 {
-        for k in 0..15 {
-            let idx = tid + k * 256
-            if idx < n2 {
-                let d = hiz_min_buf(mut hiz, hl.off1, idx % w2, idx / w2, w1, h1, w2, h2)
-                hiz.store(hl.off2 + idx, bitcast_u32(d))
-                sh.write(ch, k, d)
-            }
-        }
+    if op <= 6 {
+        draw_list_b_step(op - 4, cap, list_cap, from, il, wl, dl, idx, mask, world, v, hiz, hl, hiz_v, hiz_levels, hiz_pad, ax, ay, dims, atlas, smp, origin, fine, bias, mut draw, id)
+        return
     }
-    barrier(mut sh)
-
-    // Level 3 from Level 2 in `sh[0..n2]`, staged in registers before overwriting `sh[0..n3]`.
-    let w3 = max(hl.w0 >> 3, 1)
-    let h3 = max(hl.h0 >> 3, 1)
-    let n3 = w3 * h3
-    var v0: f32 = 0.0
-    var v1: f32 = 0.0
-    var v2: f32 = 0.0
-    var v3: f32 = 0.0
-    if levels > 3 {
-        if tid < n3 { v0 = hiz_min_sh(sh, tid % w3, tid / w3, w2, h2, w3, h3) }
-        if tid + 256 < n3 { let i1 = tid + 256; v1 = hiz_min_sh(sh, i1 % w3, i1 / w3, w2, h2, w3, h3) }
-        if tid + 512 < n3 { let i2 = tid + 512; v2 = hiz_min_sh(sh, i2 % w3, i2 / w3, w2, h2, w3, h3) }
-        if tid + 768 < n3 { let i3 = tid + 768; v3 = hiz_min_sh(sh, i3 % w3, i3 / w3, w2, h2, w3, h3) }
-    }
-    barrier(mut sh)
-    if levels > 3 {
-        if tid < n3 { sh.write(ch, 0, v0); hiz.store(hl.off3 + tid, bitcast_u32(v0)) }
-        if tid + 256 < n3 { let i1 = tid + 256; sh.write(ch, 1, v1); hiz.store(hl.off3 + i1, bitcast_u32(v1)) }
-        if tid + 512 < n3 { let i2 = tid + 512; sh.write(ch, 2, v2); hiz.store(hl.off3 + i2, bitcast_u32(v2)) }
-        if tid + 768 < n3 { let i3 = tid + 768; sh.write(ch, 3, v3); hiz.store(hl.off3 + i3, bitcast_u32(v3)) }
-    }
-    barrier(mut sh)
-
-    // Level 4 from Level 3 in `sh[0..n3]`.
-    let w4 = max(hl.w0 >> 4, 1)
-    let h4 = max(hl.h0 >> 4, 1)
-    let n4 = w4 * h4
-    var d4: f32 = 0.0
-    if levels > 4 && tid < n4 {
-        d4 = hiz_min_sh(sh, tid % w4, tid / w4, w3, h3, w4, h4)
-    }
-    barrier(mut sh)
-    if levels > 4 && tid < n4 {
-        sh.write(ch, 0, d4)
-        hiz.store(hl.off4 + tid, bitcast_u32(d4))
-    }
-    barrier(mut sh)
-
-    // Level 5 from Level 4 in `sh[0..n4]`.
-    let w5 = max(hl.w0 >> 5, 1)
-    let h5 = max(hl.h0 >> 5, 1)
-    let n5 = w5 * h5
-    if levels > 5 && tid < n5 {
-        let d5 = hiz_min_sh(sh, tid % w5, tid / w5, w4, h4, w5, h5)
-        hiz.store(hl.off5 + tid, bitcast_u32(d5))
-    }
+    draw_args_setup_step(op - 7, cap, run, runs, do_flag, wl, dl, world, mut draw, mut dispatch_args, mut draw_args, id)
 }
 
-/// Unified visibility & slot-listing kernel (`op`: 0 = `instances_seen`, 1 = `kinds_slotted(fill=0)`,
-/// 2 = `kinds_slotted(fill=1)`, 3 = `plane_listed`).
-@compute(64)
-pub(package) fn draw_list_a(
+fn draw_list_a_step(
     op: u32,
     count: u32,
     cap: u32,
@@ -583,8 +526,7 @@ const PAIR_ROW: u32 = 32768
 
 /// Unified brick-box listing, front-to-back bucket scatter, and joined-body partner lookup
 /// (`op`: 0 = `box_listed`, 1 = `box_scatter`, 2 = `joined_partnered`).
-@compute(64)
-pub(package) fn draw_list_b(
+fn draw_list_b_step(
     op: u32,
     cap: u32,
     list_cap: u32,
@@ -875,11 +817,10 @@ pub(package) fn draw_list_b(
     }
 }
 
-/// Fused indirect draw/dispatch argument setup (`op == 0`: bucket prefix scan + scatter_args +
-/// box/late/joined DrawArgs + partner_args; `op == 1`: plane DrawArgs; `op == 2`: per-kind +
-/// sliced finish DrawArgs; `op == 3`: `kinds_summed`; `op == 4`: `kinds_paired` + `planes_paired`).
-@compute(64)
-pub(package) fn draw_args_setup(
+/// Fused indirect draw/dispatch argument setup (`op == 0`: bucket prefix scan + dispatch_args[0]=scatter,
+/// dispatch_args[1..1+runs]=partner + box/late/joined DrawArgs; `op == 1`: plane DrawArgs;
+/// `op == 2`: `kinds_summed`; `op == 3`: `kinds_paired` into dispatch_args[0] + `planes_paired` into dispatch_args[1]).
+fn draw_args_setup_step(
     op: u32,
     cap: u32,
     run: u32,
@@ -889,13 +830,11 @@ pub(package) fn draw_args_setup(
     dl: DrawLayout,
     world: [u32],
     draw: mut Atomics<u32>,
-    fin_counts: [u32],
-    scatter_args: mut Slots<DispatchArgs>,
-    partner_args: mut Slots<DispatchArgs>,
+    dispatch_args: mut Slots<DispatchArgs>,
     draw_args: mut Slots<DrawArgs>,
     id: GlobalId,
 ) {
-    if op == 3 {
+    if op == 2 {
         if id.x == 0 {
             var at: u32 = 0
             for k in 0..KINDS {
@@ -907,7 +846,7 @@ pub(package) fn draw_args_setup(
         }
         return
     }
-    if op == 4 {
+    if op == 3 {
         if id.x == 0 {
             var sum: u32 = 0
             for k in 0..KINDS {
@@ -917,18 +856,17 @@ pub(package) fn draw_args_setup(
                 draw.store(dl.pair_ends + k, sum)
             }
             let groups = (sum + 63) / 64
-            scatter_args[id] = DispatchArgs { x: min(groups, PAIR_ROW), y: (groups + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
-            if do_flag != 0 {
-                var psum: u32 = 0
-                for k in 0..KINDS {
-                    if k < cap {
-                        psum += world[wl.plane_ranges + k * 2 + 1] * draw.load(dl.kind_seen + k)
-                    }
-                    draw.store(dl.plane_ends + k, psum)
+            dispatch_args[id] = DispatchArgs { x: min(groups, PAIR_ROW), y: (groups + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
+        } else if id.x == 1 && do_flag != 0 {
+            var psum: u32 = 0
+            for k in 0..KINDS {
+                if k < cap {
+                    psum += world[wl.plane_ranges + k * 2 + 1] * draw.load(dl.kind_seen + k)
                 }
-                let pgroups = (psum + 63) / 64
-                partner_args[id] = DispatchArgs { x: min(pgroups, PAIR_ROW), y: (pgroups + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
+                draw.store(dl.plane_ends + k, psum)
             }
+            let pgroups = (psum + 63) / 64
+            dispatch_args[id] = DispatchArgs { x: min(pgroups, PAIR_ROW), y: (pgroups + PAIR_ROW - 1) / PAIR_ROW, z: 1 }
         }
         return
     }
@@ -940,48 +878,23 @@ pub(package) fn draw_args_setup(
                 sum += draw.load(dl.bucket_counts + b)
             }
             let total = min(min(draw.load(dl.listed_count), cap), sum)
-            scatter_args[id] = DispatchArgs { x: (total + 63) / 64, y: 1, z: 1 }
+            dispatch_args[id] = DispatchArgs { x: (total + 63) / 64, y: 1, z: 1 }
             draw_args[id] = DrawArgs { vertices: 18, instances: total, first_vertex: 0, first_instance: 0 }
         } else if id.x == 1 {
             draw_args[id] = DrawArgs { vertices: 18, instances: min(draw.load(dl.late_count), cap), first_vertex: 0, first_instance: 0 }
         } else if id.x == 2 {
             draw_args[id] = DrawArgs { vertices: 18, instances: min(draw.load(dl.joined_count), cap), first_vertex: 0, first_instance: 0 }
         }
-        if do_flag != 0 && id.x < runs {
+        if do_flag != 0 && id.x >= 1 && id.x <= runs {
             let total_j = min(draw.load(dl.joined_count), cap)
-            let from = id.x * run
+            let from = (id.x - 1) * run
             let n = if total_j > from { min(total_j - from, run) } else { 0 }
-            partner_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
+            dispatch_args[id] = DispatchArgs { x: (n + 63) / 64, y: 1, z: 1 }
         }
         return
     }
-    if op == 1 {
-        if id.x == 0 {
-            draw_args[id] = DrawArgs { vertices: 18, instances: min(draw.load(dl.planes_count), cap), first_vertex: 0, first_instance: 0 }
-        }
-        return
-    }
-    if id.x < KINDS {
-        draw_args[id] = DrawArgs {
-            vertices: 6,
-            instances: min(fin_counts[id.x], cap),
-            first_vertex: 0,
-            first_instance: 0,
-        }
-    } else if id.x < KINDS * (1 + FIN_SLICES) {
-        let rel = id.x - KINDS
-        let k = rel / FIN_SLICES
-        let s = rel % FIN_SLICES
-        let n = min(fin_counts[k], cap)
-        let per = (n + FIN_SLICES - 1) / FIN_SLICES
-        let first = min(s * per, n)
-        let cnt = min(per, n - first)
-        draw_args[id] = DrawArgs {
-            vertices: 6,
-            instances: cnt,
-            first_vertex: 0,
-            first_instance: 0,
-        }
+    if id.x == 0 {
+        draw_args[id] = DrawArgs { vertices: 18, instances: min(draw.load(dl.planes_count), cap), first_vertex: 0, first_instance: 0 }
     }
 }
 

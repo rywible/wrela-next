@@ -16,17 +16,17 @@
 // matter it meets; a surface sees a light where the light's rays toward it passed it
 // (`light_seen`).
 
-use march::store::tape::light_cells_tape
-use matter::matter::{Matter, matter}
+use march::store::tape::{DIST_REGS, KIND_TAPE_VECS, SUB_REGS, light_cells_tape}
+use matter::matter::matter
 use matter::medium::dual_hg_phase
 use matter::substance::Substance
 use matter::thermal::luminance
 use matter::world::Things
 use picture::eye::View
 use std::collections::Vec
-use std::derive::{Box3, specular_aa_roughness}
+use std::derive::{Box3, specular_aa_roughness, tape_v3_pack, tape_v3_pack_with, tape_v3_subtapes}
 use std::field::{Bound, Field, Live, Physical, Surface}
-use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rgba32Float, SharedAtomics, Slots, Texels3d, Texture, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture3d, write}
+use std::gpu::{Atomics, DispatchArgs, GlobalId, GpuBuffer, GpuSpan, R32Float, Rgba32Float, SharedAtomics, Slots, Texels3d, Texture, Texture3d, buffer, copy, dispatch, kernel_work, label, limits, texture, texture3d, write}
 use std::hash::{Hasher, StateHash, canonical_bits}
 
 /// The most lights a frame has.
@@ -237,8 +237,9 @@ pub fn restir_vol_ris_many(
     best_rad * min(scale, 1024.0)
 }
 
-/// Unified Spatiotemporal ReSTIR DI compute pass (`op == 0`: 8-candidate initial RIS + temporal
-/// reservoir reuse with normal/depth rejection; `op == 1`: 4-neighbor spatial reservoir reuse).
+/// Unified Spatiotemporal ReSTIR DI & shadow-cube setup pass (`op == 0`: 8-candidate initial RIS +
+/// temporal reservoir reuse; `op == 1`: 4-neighbor spatial reservoir reuse; `op == 2`: 1-workgroup
+/// shadow-cube tile classification and indirect `args` setup).
 @compute(64)
 pub fn restir_di_cs(
     op: u32,
@@ -247,14 +248,28 @@ pub fn restir_di_cs(
     frame: u32,
     many_n: u32,
     has_prev: u32,
+    again: u32,
+    moved_n: u32,
+    runs: u32,
+    per_tiles: u32,
+    split_mode: u32,
     v: View,
     prev_v: View,
     place: Texture<Rgba32Float>,
     many: [Light],
     prev_res: [Reservoir],
+    moved: [vec4],
+    tile_cnt: mut SharedAtomics<2>,
     out_res: mut Slots<Reservoir>,
+    cast_at: mut Atomics<u32>,
+    cast_tiles: mut Atomics<u32>,
+    args: mut Slots<DispatchArgs>,
     id: GlobalId,
 ) {
+    if op == 2 {
+        light_depth_setup_step(many, many_n, again, frame, moved, moved_n, runs, per_tiles, split_mode, mut tile_cnt, mut cast_at, mut cast_tiles, mut args, id)
+        return
+    }
     let total = w * h
     if id.x >= total {
         return
@@ -452,59 +467,6 @@ fn face_axis(f: u32) -> vec3 {
 }
 
 /// Cell `id.x` of grid `g` over matter `m`: where the surface crosses it (within half a cell of
-/// it, and matter just past it), records its radiance×area `L * h²` and luminance (`lit`), its
-/// surface-projected position relative to `g.lo` and dominant normal face bin (`pos_face`), and
-/// its outward normal (`norm_c`). Nothing elsewhere.
-@compute(64)
-pub fn light_cells<M: Field<Substance>>(
-    m: Matter<M>,
-    g: LightGrid,
-    lit: mut Slots<vec4>,
-    pos_face: mut Slots<vec4>,
-    norm_c: mut Slots<vec4>,
-    id: GlobalId,
-) {
-    let n = g.n.x * g.n.y * g.n.z
-    if id.x >= n {
-        return
-    }
-    let c = vec3u(id.x % g.n.x, (id.x / g.n.x) % g.n.y, id.x / (g.n.x * g.n.y))
-    let p = g.lo + (vec3(c) + vec3(0.5)) * g.cell
-    let far = m.far(p)
-    let d = far * m.steep
-    var light = vec4(0.0)
-    var pf = vec4(0.0, 0.0, 0.0, -1.0)
-    var nc = vec4(0.0)
-    // Early-out on `|m.far(p)|` (guaranteed `<= |d|` since `m.steep >= 1`), skipping ~95% of
-    // gradient evaluations on empty/interior voxels; divide only by `max(|grad|, 1.0)` so creases
-    // and box edges where finite-difference `|grad| < 1` are never dropped or overshot.
-    if abs(far) < 0.5 * g.cell {
-        let gd = m.field.gradient(p)
-        let g2 = dot(gd, gd)
-        if g2 > 1.0e-12 {
-            let g_len = sqrt(g2)
-            let d_euc = d / max(g_len, 1.0)
-            if abs(d_euc) < 0.5 * g.cell {
-                let nl = gd / g_len
-                if m.inside(p - nl * (d_euc + 0.01 * g.cell)) {
-                    let ps = p - nl * d_euc
-                    let em = m.made_of(ps).given_off() * (g.cell * g.cell)
-                    let y = luminance(em)
-                    if y > 0.0 {
-                        let q = ps - g.lo
-                        light = vec4(em, y)
-                        pf = vec4(q, f32(normal_face(nl)))
-                        nc = vec4(nl, 0.0)
-                    }
-                }
-            }
-        }
-    }
-    lit[id] = light
-    pos_face[id] = pf
-    norm_c[id] = nc
-}
-
 /// Packed 4-moment bin (`flux`, `pos`, `sq`, `norm`) for 2-pass light reduction (`light_columns`
 /// -> `light_rows` -> `light_summed` / `light_patches_summed`), fitting inside WebGPU's 8 storage
 /// buffers/stage limit.
@@ -1143,23 +1105,21 @@ fn face_box_tile_mask(blo: vec3, bhi: vec3, face: u32) -> vec2u {
 /// (`[CAST_TILES_STRIDE..]`) inside the single packed `Lights::cast_tiles` storage buffer.
 const CAST_TILES_STRIDE: u32 = 1 + CAST_TILES_MAX
 
-/// 1-workgroup (`128`-thread) pass: threads `0..95` classify all 6 faces of all 16 lights into
+/// 1-workgroup (`64`-thread, 2-pass) helper: classifies all 6 faces of all 16 lights into
 /// packed `cast_tiles` (`[0..]` dynamic/combined tiles, `[CAST_TILES_STRIDE..]` static tiles),
-/// sync on `tile_cnt`, then write indirect `args` (`[0..runs]` dynamic, `[runs..2*runs]` static).
-@compute(128)
-pub fn light_depth_setup_cs(
+/// syncs on `tile_cnt`, then writes indirect `args` (`[0..runs]` dynamic, `[runs..2*runs]` static).
+fn light_depth_setup_step(
     lights: [Light],
     count: u32,
     again: u32,
     frame: u32,
     moved: [vec4],
     moved_n: u32,
-    cast_at: [u32],
     runs: u32,
     per_tiles: u32,
     split_mode: u32,
     tile_cnt: mut SharedAtomics<2>,
-    now_at: mut Atomics<u32>,
+    cast_at: mut Atomics<u32>,
     cast_tiles: mut Atomics<u32>,
     args: mut Slots<DispatchArgs>,
     id: GlobalId,
@@ -1169,127 +1129,133 @@ pub fn light_depth_setup_cs(
         tile_cnt.store(i: 1, value: 0)
     }
     tile_cnt.barrier()
-    if id.x < LIGHTS_MOST * 6 {
-        let j = id.x / 6
-        let face = id.x % 6
-        var from = vec4(0.0)
-        if j < count {
-            let l = lights[j]
-            if luminance(l.power) > 0.0 {
-                let reach = light_reach(l)
-                let was = vec4(bitcast_f32(cast_at[j * 4]), bitcast_f32(cast_at[j * 4 + 1]), bitcast_f32(cast_at[j * 4 + 2]), bitcast_f32(cast_at[j * 4 + 3]))
-                let shift = length(was.xyz - l.at)
-                let smooth_limit = max(0.5 * l.radius, 0.18)
-                let full = (again >> j) & 1 != 0 || was.w <= 0.0 || reach > was.w * 1.15 + 0.5 || !(shift <= smooth_limit)
-                let smooth_move = !full && shift > HAIR
-                let keep_reach = if full { min(DEPTH_REACH, reach * 1.15 + 0.25) } else { max(was.w, reach) }
-                from = if full || smooth_move { vec4(l.at, keep_reach) } else { was }
-                let lkey = abs(l.spare) - 1.0
-                if full {
-                    for t in 0..TILES_PER_FACE {
-                        let entry = (j << 10) | (face << 6) | t
-                        if split_mode != 0 {
-                            let ss = tile_cnt.add(i: 1, value: 1)
-                            if ss < CAST_TILES_MAX {
-                                cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: entry)
+    for pass in 0..2 {
+        let fi = id.x + pass * 64
+        if fi < LIGHTS_MOST * 6 {
+            let j = fi / 6
+            let face = fi % 6
+            var from = vec4(0.0)
+            if j < count {
+                let l = lights[j]
+                if luminance(l.power) > 0.0 {
+                    let reach = light_reach(l)
+                    let was = vec4(bitcast_f32(cast_at.load(j * 4)), bitcast_f32(cast_at.load(j * 4 + 1)), bitcast_f32(cast_at.load(j * 4 + 2)), bitcast_f32(cast_at.load(j * 4 + 3)))
+                    let shift = length(was.xyz - l.at)
+                    let smooth_limit = max(0.5 * l.radius, 0.18)
+                    let full = (again >> j) & 1 != 0 || was.w <= 0.0 || reach > was.w * 1.15 + 0.5 || !(shift <= smooth_limit)
+                    let smooth_move = !full && shift > HAIR
+                    let keep_reach = if full { min(DEPTH_REACH, reach * 1.15 + 0.25) } else { max(was.w, reach) }
+                    from = if full || smooth_move { vec4(l.at, keep_reach) } else { was }
+                    let lkey = abs(l.spare) - 1.0
+                    if full {
+                        for t in 0..TILES_PER_FACE {
+                            let entry = (j << 10) | (face << 6) | t
+                            if split_mode != 0 {
+                                let ss = tile_cnt.add(i: 1, value: 1)
+                                if ss < CAST_TILES_MAX {
+                                    cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: entry)
+                                }
+                            }
+                            let s = tile_cnt.add(i: 0, value: 1)
+                            if s < CAST_TILES_MAX {
+                                cast_tiles.store(i: 1 + s, value: entry)
                             }
                         }
-                        let s = tile_cnt.add(i: 0, value: 1)
-                        if s < CAST_TILES_MAX {
-                            cast_tiles.store(i: 1 + s, value: entry)
+                    } else {
+                        let sweep_mod: u32 = if smooth_move { 384 } else { 192 }
+                        let sweep_idx = (frame + j * 13) % sweep_mod
+                        let sweep_face = if smooth_move { sweep_idx / 64 } else { sweep_idx / 32 }
+                        let sweep_slot = if smooth_move { sweep_idx % 64 } else { sweep_idx % 32 }
+                        let sweep_lo = if smooth_move {
+                            if sweep_slot < 32 { 0x1 << sweep_slot } else { 0 }
+                        } else {
+                            if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
                         }
-                    }
-                } else {
-                    let sweep_mod: u32 = if smooth_move { 384 } else { 192 }
-                    let sweep_idx = (frame + j * 13) % sweep_mod
-                    let sweep_face = if smooth_move { sweep_idx / 64 } else { sweep_idx / 32 }
-                    let sweep_slot = if smooth_move { sweep_idx % 64 } else { sweep_idx % 32 }
-                    let sweep_lo = if smooth_move {
-                        if sweep_slot < 32 { 0x1 << sweep_slot } else { 0 }
-                    } else {
-                        if sweep_slot < 16 { 0x3 << (sweep_slot * 2) } else { 0 }
-                    }
-                    let sweep_hi = if smooth_move {
-                        if sweep_slot >= 32 { 0x1 << (sweep_slot - 32) } else { 0 }
-                    } else {
-                        if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
-                    }
-                    let static_mask = if face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
-                    var mask = static_mask
-                    if moved_n > 0 && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
-                        for m in 0..MOVED_MOST {
-                            if m < moved_n && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
-                                let mkey = moved[m * 2].w
-                                if mkey < 0.0 || lkey < 0.0 || abs(mkey - lkey) > 0.5 {
-                                    let blo = moved[m * 2].xyz - l.at
-                                    let bhi = moved[m * 2 + 1].xyz - l.at
-                                    let near_p = max(max(blo, -bhi), vec3(0.0))
-                                    let dist = length(near_p)
-                                    if dist < reach && (!smooth_move || dist <= 0.05) {
-                                        if blo.x <= 0.0 && bhi.x >= 0.0 && blo.y <= 0.0 && bhi.y >= 0.0 && blo.z <= 0.0 && bhi.z >= 0.0 {
-                                            mask = vec2u(0xFFFFFFFF, 0xFFFFFFFF)
-                                        } else {
-                                            let bm = face_box_tile_mask(blo, bhi, face)
-                                            mask = vec2u(mask.x | bm.x, mask.y | bm.y)
+                        let sweep_hi = if smooth_move {
+                            if sweep_slot >= 32 { 0x1 << (sweep_slot - 32) } else { 0 }
+                        } else {
+                            if sweep_slot >= 16 { 0x3 << ((sweep_slot - 16) * 2) } else { 0 }
+                        }
+                        let static_mask = if face == sweep_face { vec2u(sweep_lo, sweep_hi) } else { vec2u(0) }
+                        var mask = static_mask
+                        if moved_n > 0 && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
+                            for m in 0..MOVED_MOST {
+                                if m < moved_n && (mask.x != 0xFFFFFFFF || mask.y != 0xFFFFFFFF) {
+                                    let mkey = moved[m * 2].w
+                                    if mkey < 0.0 || lkey < 0.0 || abs(mkey - lkey) > 0.5 {
+                                        let blo = moved[m * 2].xyz - l.at
+                                        let bhi = moved[m * 2 + 1].xyz - l.at
+                                        let near_p = max(max(blo, -bhi), vec3(0.0))
+                                        let dist = length(near_p)
+                                        if dist < reach && (!smooth_move || dist <= 0.05) {
+                                            if blo.x <= 0.0 && bhi.x >= 0.0 && blo.y <= 0.0 && bhi.y >= 0.0 && blo.z <= 0.0 && bhi.z >= 0.0 {
+                                                mask = vec2u(0xFFFFFFFF, 0xFFFFFFFF)
+                                            } else {
+                                                let bm = face_box_tile_mask(blo, bhi, face)
+                                                mask = vec2u(mask.x | bm.x, mask.y | bm.y)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    if split_mode != 0 {
-                        if static_mask.x != 0 {
-                            for t in 0..32 {
-                                if (static_mask.x >> t) & 1 != 0 {
-                                    let ss = tile_cnt.add(i: 1, value: 1)
-                                    if ss < CAST_TILES_MAX {
-                                        cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: (j << 10) | (face << 6) | t)
+                        if split_mode != 0 {
+                            if static_mask.x != 0 {
+                                for t in 0..32 {
+                                    if (static_mask.x >> t) & 1 != 0 {
+                                        let ss = tile_cnt.add(i: 1, value: 1)
+                                        if ss < CAST_TILES_MAX {
+                                            cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: (j << 10) | (face << 6) | t)
+                                        }
+                                    }
+                                }
+                            }
+                            if static_mask.y != 0 {
+                                for t in 0..32 {
+                                    if (static_mask.y >> t) & 1 != 0 {
+                                        let ss = tile_cnt.add(i: 1, value: 1)
+                                        if ss < CAST_TILES_MAX {
+                                            cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: (j << 10) | (face << 6) | (32 + t))
+                                        }
                                     }
                                 }
                             }
                         }
-                        if static_mask.y != 0 {
+                        if mask.x != 0 {
                             for t in 0..32 {
-                                if (static_mask.y >> t) & 1 != 0 {
-                                    let ss = tile_cnt.add(i: 1, value: 1)
-                                    if ss < CAST_TILES_MAX {
-                                        cast_tiles.store(i: CAST_TILES_STRIDE + 1 + ss, value: (j << 10) | (face << 6) | (32 + t))
+                                if (mask.x >> t) & 1 != 0 {
+                                    let s = tile_cnt.add(i: 0, value: 1)
+                                    if s < CAST_TILES_MAX {
+                                        cast_tiles.store(i: 1 + s, value: (j << 10) | (face << 6) | t)
                                     }
                                 }
                             }
                         }
-                    }
-                    if mask.x != 0 {
-                        for t in 0..32 {
-                            if (mask.x >> t) & 1 != 0 {
-                                let s = tile_cnt.add(i: 0, value: 1)
-                                if s < CAST_TILES_MAX {
-                                    cast_tiles.store(i: 1 + s, value: (j << 10) | (face << 6) | t)
-                                }
-                            }
-                        }
-                    }
-                    if mask.y != 0 {
-                        for t in 0..32 {
-                            if (mask.y >> t) & 1 != 0 {
-                                let s = tile_cnt.add(i: 0, value: 1)
-                                if s < CAST_TILES_MAX {
-                                    cast_tiles.store(i: 1 + s, value: (j << 10) | (face << 6) | (32 + t))
+                        if mask.y != 0 {
+                            for t in 0..32 {
+                                if (mask.y >> t) & 1 != 0 {
+                                    let s = tile_cnt.add(i: 0, value: 1)
+                                    if s < CAST_TILES_MAX {
+                                        cast_tiles.store(i: 1 + s, value: (j << 10) | (face << 6) | (32 + t))
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        if face == 0 {
-            now_at.store(j * 4, bitcast_u32(from.x))
-            now_at.store(j * 4 + 1, bitcast_u32(from.y))
-            now_at.store(j * 4 + 2, bitcast_u32(from.z))
-            now_at.store(j * 4 + 3, bitcast_u32(from.w))
+            if face == 0 {
+                cast_at.store(LIGHTS_MOST * 4 + j * 4, bitcast_u32(from.x))
+                cast_at.store(LIGHTS_MOST * 4 + j * 4 + 1, bitcast_u32(from.y))
+                cast_at.store(LIGHTS_MOST * 4 + j * 4 + 2, bitcast_u32(from.z))
+                cast_at.store(LIGHTS_MOST * 4 + j * 4 + 3, bitcast_u32(from.w))
+            }
         }
     }
     tile_cnt.barrier()
+    if id.x < LIGHTS_MOST * 4 {
+        cast_at.store(id.x, cast_at.load(LIGHTS_MOST * 4 + id.x))
+    }
     let total = min(tile_cnt.load(0), CAST_TILES_MAX)
     let stotal = min(tile_cnt.load(1), CAST_TILES_MAX)
     if id.x == 0 {
@@ -1702,6 +1668,8 @@ pub struct Lights {
     restir_valid: bool,
     restir_frame: u32,
     restir_prev_v: View,
+    dummy_place: Texture<Rgba32Float>,
+    moving_tape: GpuBuffer<vec4u>,
 }
 
 pub fn lights() -> Lights {
@@ -1734,7 +1702,7 @@ pub fn lights() -> Lights {
         states,
         decided,
         frames: 1,
-        cast_at: buffer(LIGHTS_MOST * 4),
+        cast_at: buffer(LIGHTS_MOST * 8),
         now_at: buffer(LIGHTS_MOST * 4),
         cast_tiles: buffer(1),
         args: buffer(LIGHTS_MOST * 2),
@@ -1768,6 +1736,8 @@ pub fn lights() -> Lights {
             size: vec2(1.0),
             jitter: vec2(0.0),
         },
+        dummy_place: texture(width: 1, height: 1),
+        moving_tape: buffer(1),
     }
 }
 
@@ -1810,24 +1780,25 @@ impl Lights {
         }
         let n_px = w * h
         let hp: u32 = if self.restir_valid { 1 } else { 0 }
+        let n_groups = (n_px + 63) / 64
         label("march_restir")
         if self.restir_into_a {
             dispatch(
-                restir_di_cs.bind(op: 0, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: hp, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_b.items(), out_res: mut self.restir_tmp),
-                over: n_px,
+                restir_di_cs.bind(op: 0, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: hp, again: 0, moved_n: 0, runs: 0, per_tiles: 0, split_mode: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_b.items(), moved: self.moved_buf.items(), out_res: mut self.restir_tmp, cast_at: mut self.cast_at, cast_tiles: mut self.cast_tiles, args: mut self.args),
+                groups: (n_groups, 1, 1),
             )
             dispatch(
-                restir_di_cs.bind(op: 1, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_tmp.items(), out_res: mut self.restir_a),
-                over: n_px,
+                restir_di_cs.bind(op: 1, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: 0, again: 0, moved_n: 0, runs: 0, per_tiles: 0, split_mode: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_tmp.items(), moved: self.moved_buf.items(), out_res: mut self.restir_a, cast_at: mut self.cast_at, cast_tiles: mut self.cast_tiles, args: mut self.args),
+                groups: (n_groups, 1, 1),
             )
         } else {
             dispatch(
-                restir_di_cs.bind(op: 0, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: hp, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_a.items(), out_res: mut self.restir_tmp),
-                over: n_px,
+                restir_di_cs.bind(op: 0, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: hp, again: 0, moved_n: 0, runs: 0, per_tiles: 0, split_mode: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_a.items(), moved: self.moved_buf.items(), out_res: mut self.restir_tmp, cast_at: mut self.cast_at, cast_tiles: mut self.cast_tiles, args: mut self.args),
+                groups: (n_groups, 1, 1),
             )
             dispatch(
-                restir_di_cs.bind(op: 1, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_tmp.items(), out_res: mut self.restir_b),
-                over: n_px,
+                restir_di_cs.bind(op: 1, w: w, h: h, frame: self.restir_frame, many_n: n, has_prev: 0, again: 0, moved_n: 0, runs: 0, per_tiles: 0, split_mode: 0, v: v, prev_v: self.restir_prev_v, place: place, many: self.many_lights.items(), prev_res: self.restir_tmp.items(), moved: self.moved_buf.items(), out_res: mut self.restir_b, cast_at: mut self.cast_at, cast_tiles: mut self.cast_tiles, args: mut self.args),
+                groups: (n_groups, 1, 1),
             )
         }
         self.restir_into_a = !self.restir_into_a
@@ -1959,13 +1930,41 @@ impl Lights {
         self.all = true
     }
 
-    /// Runs the 5-stage light reduction for `field` (over bound `b`, at `cells` resolution) into `self.one`/`self.one_patches`.
+    /// Runs the universal Tape v3 light reduction for moving/ad-hoc `field` (over bound `b`, at
+    /// `cells` resolution) into `self.one`/`self.one_patches`, eliminating generic `light_cells<M>`.
     fn reduce_field<M: Field<Substance>>(mut self, field: M, b: Bound, tag: f32, cells: u32) {
         self.ensure_grid()
         label("lights_gathered")
+        let m = matter(field)
+        var tcpu: Vec<vec4u> = Vec::new()
+        for _i in 0..KIND_TAPE_VECS {
+            tcpu.push(vec4u(0))
+        }
+        let sub_base = tape_v3_subtapes(mut tcpu)
+        let dh = tape_v3_pack::<DIST_REGS>(|q: vec3| m.far_at(q, 0.0), mut tcpu, sub_base)
+        let sh = tape_v3_pack_with::<SUB_REGS, Substance>(|q: vec3| (0.0, m.made_of(q)), mut tcpu, sub_base)
+        tcpu[0] = vec4u(dh.op_off, dh.op_len, dh.const_off, dh.out_packed)
+        tcpu[1] = vec4u(bitcast_u32(m.steep), bitcast_u32(m.slope), bitcast_u32(m.held.x), bitcast_u32(m.held.y))
+        tcpu[2] = vec4u(bitcast_u32(m.held.z), bitcast_u32(m.held.w), bitcast_u32(m.scope), 0)
+        tcpu[3] = vec4u(sh.op_off, sh.op_len, sh.const_off, sh.out_packed)
+        if self.moving_tape.len() < u32(tcpu.len()) {
+            self.moving_tape = buffer(max(u32(tcpu.len()), 256))
+        }
+        write(mut self.moving_tape, 0, tcpu)
         let g = light_grid_of(b, cells)
         let cols = g.n.x * g.n.y
-        dispatch(light_cells.bind(m: matter(field), g: g, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c), over: cols * g.n.z)
+        let total = cols * g.n.z
+        let w = kernel_work(light_cells_tape.bind(tapes: self.moving_tape.items(), kind: 0, shift: vec3(0.0), g: g, stage: 0, first: 0, count: 0, lit: mut self.lit, pos_face: mut self.pos_face, norm_c: mut self.norm_c))
+        let step = f32(limits().step_work) * 1000.0 * 0.25
+        let per = max(clamp(u32(step / (f32(w) + 200.0)), 64, total) / 64 * 64, 64)
+        for stage in 0..3 {
+            var first: u32 = 0
+            while first < total {
+                let c = min(per, total - first)
+                dispatch(light_cells_tape.bind(tapes: self.moving_tape.items(), kind: 0, shift: vec3(0.0), g: g, stage: stage, first: first, count: c, lit: self.lit.span_mut(first, c), pos_face: self.pos_face.span_mut(first, c), norm_c: self.norm_c.span_mut(first, c)), groups: ((c + 63) / 64, 1, 1))
+                first += per
+            }
+        }
         dispatch(light_reduce_cs.bind(op: 0, g: g, tag: tag, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), cols_in: self.row_moments.items(), out_moments: mut self.col_moments, one: mut self.one, one_patches: mut self.one_patches), over: cols * PATCHES_PER_LIGHT)
         dispatch(light_reduce_cs.bind(op: 1, g: g, tag: tag, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), cols_in: self.col_moments.items(), out_moments: mut self.row_moments, one: mut self.one, one_patches: mut self.one_patches), over: g.n.y * PATCHES_PER_LIGHT)
         dispatch(light_reduce_cs.bind(op: 2, g: g, tag: tag, lit: self.lit.items(), pos_face: self.pos_face.items(), norm_c: self.norm_c.items(), cols_in: self.row_moments.items(), out_moments: mut self.col_moments, one: mut self.one, one_patches: mut self.one_patches), over: PATCHES_PER_LIGHT)
@@ -2103,24 +2102,31 @@ impl Lights {
             write(mut self.moved_buf, 0, self.moved)
         }
         dispatch(
-            light_depth_setup_cs.bind(
-                lights: self.lights.items(),
-                count: self.count,
-                again: again,
+            restir_di_cs.bind(
+                op: 2,
+                w: 1,
+                h: 1,
                 frame: self.frames,
-                moved: self.moved_buf.items(),
+                many_n: self.count,
+                has_prev: 0,
+                again: again,
                 moved_n: moved_n,
-                cast_at: self.cast_at.items(),
                 runs: runs,
                 per_tiles: per_tiles,
                 split_mode: 0,
-                now_at: mut self.now_at,
+                v: self.restir_prev_v,
+                prev_v: self.restir_prev_v,
+                place: self.dummy_place,
+                many: self.lights.items(),
+                prev_res: self.restir_a.items(),
+                moved: self.moved_buf.items(),
+                out_res: mut self.restir_tmp,
+                cast_at: mut self.cast_at,
                 cast_tiles: mut self.cast_tiles,
                 args: mut self.args,
             ),
             groups: (1, 1, 1),
         )
-        copy(self.now_at.span(0, LIGHTS_MOST * 4), self.cast_at.span_mut(0, LIGHTS_MOST * 4))
         for r in 0..runs {
             let first_tile = r * per_tiles
             let cnt_tiles = min(per_tiles, max_tiles - first_tile)
@@ -2183,24 +2189,31 @@ impl Lights {
             write(mut self.moved_buf, 0, self.moved)
         }
         dispatch(
-            light_depth_setup_cs.bind(
-                lights: self.lights.items(),
-                count: self.count,
-                again: again,
+            restir_di_cs.bind(
+                op: 2,
+                w: 1,
+                h: 1,
                 frame: self.frames,
-                moved: self.moved_buf.items(),
+                many_n: self.count,
+                has_prev: 0,
+                again: again,
                 moved_n: moved_n,
-                cast_at: self.cast_at.items(),
                 runs: runs,
                 per_tiles: per_tiles,
                 split_mode: 1,
-                now_at: mut self.now_at,
+                v: self.restir_prev_v,
+                prev_v: self.restir_prev_v,
+                place: self.dummy_place,
+                many: self.lights.items(),
+                prev_res: self.restir_a.items(),
+                moved: self.moved_buf.items(),
+                out_res: mut self.restir_tmp,
+                cast_at: mut self.cast_at,
                 cast_tiles: mut self.cast_tiles,
                 args: mut self.args,
             ),
             groups: (1, 1, 1),
         )
-        copy(self.now_at.span(0, LIGHTS_MOST * 4), self.cast_at.span_mut(0, LIGHTS_MOST * 4))
         for r in 0..runs {
             let first_tile = r * per_tiles
             let cnt_tiles = min(per_tiles, max_tiles - first_tile)

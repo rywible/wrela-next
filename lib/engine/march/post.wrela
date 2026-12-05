@@ -7,11 +7,10 @@
 // When `L::BLOOMS` is false, zero bloom passes are encoded and bloom textures remain 1x1 placeholders.
 
 use picture::look::{Look, Seen}
-use picture::screen::{cover, luma}
+use picture::screen::luma
 use std::gpu::{
-    Address, Atomics, Filter, FragCoord, GpuBuffer, LocalId, Rgba16Float, Sampler, Shared, Texels,
-    Texture, barrier, begin_pass, buffer, dispatch, draw, label, sampler, texture,
-    writable_texture,
+    Address, Atomics, Filter, GlobalId, GpuBuffer, LocalId, Rgba16Float, Sampler, Shared, Texels,
+    Texture, barrier, buffer, dispatch, label, sampler, writable_texture,
 }
 
 /// Soft quadratic luminance threshold (Jimenez 2014): smoothly ramps excess HDR radiance above
@@ -91,23 +90,48 @@ fn sh_bilerp(sh: Shared<vec4, 960>, base: u32, w: u32, h: u32, uv: vec2) -> vec3
     a + (b - a) * fy
 }
 
-/// Unified Dual-Kawase HDR bloom pyramid fragment shader (`mode`: 0 = prefilter with Karis firefly
-/// suppression, 1 = 5-tap Dual-Kawase downsample, 2 = 4-tap bilinear tent upsample onto `base`,
-/// 3 = upsample + 6-blade Fraunhofer hexagonal aperture diffraction starbursts).
-@fragment
-fn bloom_fs(
-    pixel: FragCoord,
+/// Unified compute HDR post-processing & Dual-Kawase bloom kernel (`@compute(8, 8)`, 0 B shared mem):
+/// - `mode == 0`: bloom prefilter with Karis firefly suppression
+/// - `mode == 1`: 5-tap Dual-Kawase downsample
+/// - `mode == 2`: 4-tap bilinear tent upsample onto `base`
+/// - `mode == 3`: upsample + 6-blade Fraunhofer hexagonal diffraction starbursts
+/// - `mode == 4`: display-resolution bloom composite + eye exposure adaptation + `Look::tone`
+@compute(8, 8)
+fn post_bloom_cs<L: Look>(
+    mode: u32,
+    look: L,
     src: Texture<Rgba16Float>,
     base: Texture<Rgba16Float>,
     smp: Sampler,
+    dst_w: u32,
+    dst_h: u32,
     inv_dst: vec2,
     step: vec2,
     threshold: f32,
     knee: f32,
     aspect: f32,
-    mode: u32,
-) -> vec4 {
-    let uv = pixel.position.xy * inv_dst
+    strength: f32,
+    exp_buf: [u32],
+    out: mut Texels<Rgba16Float>,
+    id: GlobalId,
+) {
+    if id.x >= dst_w || id.y >= dst_h {
+        return
+    }
+    if mode == 4 {
+        var light = max(src.load(id.x, id.y).xyz, vec3(0.0))
+        if L::BLOOMS && strength > 0.0 {
+            let uv = (vec2(f32(id.x), f32(id.y)) + vec2(0.5)) * inv_dst
+            let b = max(base.sample_level(smp, uv, 0.0).xyz, vec3(0.0))
+            light += b * strength
+            if bitcast_f32(exp_buf[3]) > 0.5 {
+                light *= bitcast_f32(exp_buf[1])
+            }
+        }
+        out.store_at(id.x, id.y, vec4(look.tone(Seen { light }), 1.0))
+        return
+    }
+    let uv = (vec2(f32(id.x), f32(id.y)) + vec2(0.5)) * inv_dst
     let dx = step.x
     let dy = step.y
     if mode == 0 {
@@ -119,11 +143,12 @@ fn bloom_fs(
         let w0 = 1.0 / (1.0 + luma(e))
         let w1 = 1.0 / (1.0 + luma(j))
         let w2 = 1.0 / (1.0 + luma(k))
-        let w3 = 1.0 / (1.0 + luma(l))
-        let w4 = 1.0 / (1.0 + luma(m))
-        let w_sum = w0 * 0.5 + (w1 + w2 + w3 + w4) * 0.125
-        let out = (e * (w0 * 0.5) + (j * w1 + k * w2 + l * w3 + m * w4) * 0.125) / max(w_sum, 1.0e-5)
-        return vec4(max(out, vec3(0.0)), 1.0)
+        let w3w = 1.0 / (1.0 + luma(l))
+        let w4w = 1.0 / (1.0 + luma(m))
+        let w_sum = w0 * 0.5 + (w1 + w2 + w3w + w4w) * 0.125
+        let res = (e * (w0 * 0.5) + (j * w1 + k * w2 + l * w3w + m * w4w) * 0.125) / max(w_sum, 1.0e-5)
+        out.store_at(id.x, id.y, vec4(max(res, vec3(0.0)), 1.0))
+        return
     }
     if mode == 1 {
         let e = src.sample_level(smp, uv, 0.0).xyz
@@ -131,7 +156,8 @@ fn bloom_fs(
         let k = src.sample_level(smp, uv + vec2(dx, dy), 0.0).xyz
         let l = src.sample_level(smp, uv + vec2(-dx, -dy), 0.0).xyz
         let m = src.sample_level(smp, uv + vec2(dx, -dy), 0.0).xyz
-        return vec4(max(e * 0.5 + (j + k + l + m) * 0.125, vec3(0.0)), 1.0)
+        out.store_at(id.x, id.y, vec4(max(e * 0.5 + (j + k + l + m) * 0.125, vec3(0.0)), 1.0))
+        return
     }
     let hx = dx * 0.5
     let hy = dy * 0.5
@@ -148,8 +174,6 @@ fn bloom_fs(
         let a2 = vec2(-0.5, 0.8660254 * aspect)
         for ax in 0..3 {
             let dir = if ax == 0 { a0 } else if ax == 1 { a1 } else { a2 }
-            // Fraunhofer diffraction angle scales with wavelength (theta ~ lambda / D): disperse
-            // R (1.12x), G (1.00x), and B (0.88x) radially along the 6 hexagonal aperture blades.
             let d1 = dir * 0.011
             let d2 = dir * 0.028
             let s1_r = starburst_excess(base.sample_level(smp, uv + d1 * 1.12, 0.0).xyz).x +
@@ -168,16 +192,16 @@ fn bloom_fs(
                 vec3(s2_r, s2_g, s2_b) * vec3(0.008, 0.009, 0.012)
         }
     }
-    vec4(cur + up + star, 1.0)
+    out.store_at(id.x, id.y, vec4(cur + up + star, 1.0))
 }
 
-/// Single-workgroup shared-memory coarse bloom pyramid (`d3 -> d4 -> d5 -> u4 -> u3`): collapses
-/// 4 tiny render passes and eliminates 3 intermediate VRAM targets (`d4`, `d5`, `u4`) inside
-/// 15,360 B of workgroup storage (`<= 16 KiB` WebGPU core limit).
+/// Dedicated 1-workgroup shared-memory coarse bloom tail (`d3 -> d4 -> d5 -> u4 -> u3`) + HDR
+/// exposure metering, kept separate from `post_bloom_cs` so full-screen post passes reserve 0 B
+/// threadgroup memory and maintain 100% GPU occupancy.
 @compute(16, 16)
 fn bloom_tail_cs(
-    d3: Texture<Rgba16Float>,
-    hdr: Texture<Rgba16Float>,
+    src: Texture<Rgba16Float>,
+    base: Texture<Rgba16Float>,
     smp: Sampler,
     w3: u32,
     h3: u32,
@@ -187,7 +211,7 @@ fn bloom_tail_cs(
     h5: u32,
     rad: f32,
     sh: mut Shared<vec4, 960>,
-    u3_out: mut Texels<Rgba16Float>,
+    out: mut Texels<Rgba16Float>,
     exp_buf: mut Atomics<u32>,
     lid: LocalId,
 ) {
@@ -200,24 +224,22 @@ fn bloom_tail_cs(
     let inv4 = vec2(1.0 / f32(w4), 1.0 / f32(h4))
     let inv5 = vec2(1.0 / f32(w5), 1.0 / f32(h5))
 
-    // 1. Downsample d3 -> d4 into sh[0..n4] (Dual-Kawase 5-tap).
     for k in 0..3 {
         let idx = tid + k * 256
         if idx < n4 {
             let x = idx % w4
             let y = idx / w4
             let uv = (vec2(f32(x), f32(y)) + vec2(0.5)) * inv4
-            let e = d3.sample_level(smp, uv, 0.0).xyz
-            let j = d3.sample_level(smp, uv + vec2(-inv3.x, inv3.y), 0.0).xyz
-            let kk = d3.sample_level(smp, uv + vec2(inv3.x, inv3.y), 0.0).xyz
-            let l = d3.sample_level(smp, uv + vec2(-inv3.x, -inv3.y), 0.0).xyz
-            let m = d3.sample_level(smp, uv + vec2(inv3.x, -inv3.y), 0.0).xyz
+            let e = src.sample_level(smp, uv, 0.0).xyz
+            let j = src.sample_level(smp, uv + vec2(-inv3.x, inv3.y), 0.0).xyz
+            let kk = src.sample_level(smp, uv + vec2(inv3.x, inv3.y), 0.0).xyz
+            let l = src.sample_level(smp, uv + vec2(-inv3.x, -inv3.y), 0.0).xyz
+            let m = src.sample_level(smp, uv + vec2(inv3.x, -inv3.y), 0.0).xyz
             sh.write(ch, k, vec4(max(e * 0.5 + (j + kk + l + m) * 0.125, vec3(0.0)), 1.0))
         }
     }
     barrier(mut sh)
 
-    // 2. Downsample d4 -> d5 into register (read phase), barrier, then write sh[768..768 + n5].
     var d5_v = vec3(0.0)
     if tid < n5 {
         let x = tid % w5
@@ -236,7 +258,6 @@ fn bloom_tail_cs(
     }
     barrier(mut sh)
 
-    // 3. Upsample d5 -> u4 into registers (read phase), barrier, then write u4 into sh[0..n4].
     let s5 = inv5 * (0.5 * rad)
     var u4_0 = vec3(0.0)
     var u4_1 = vec3(0.0)
@@ -264,7 +285,6 @@ fn bloom_tail_cs(
     if tid + 512 < n4 { sh.write(ch, 2, vec4(u4_2, 1.0)) }
     barrier(mut sh)
 
-    // 4. Upsample u4 -> u3 directly to u3_out.
     let s4 = inv4 * (0.5 * rad)
     for k in 0..12 {
         let idx = tid + k * 256
@@ -278,16 +298,14 @@ fn bloom_tail_cs(
                 sh_bilerp(sh, 0, w4, h4, uv + vec2(-s4.x, s4.y)) +
                 sh_bilerp(sh, 0, w4, h4, uv + vec2(s4.x, s4.y))
             ) * 0.25
-            let cur = d3.load(x, y).xyz
-            u3_out.store_at(x, y, vec4(cur + up, 1.0))
+            let cur = src.load(x, y).xyz
+            out.store_at(x, y, vec4(cur + up, 1.0))
         }
     }
 
-    // 5. Fold physical HDR log-luminance & flash metering into the same single-workgroup pass
-    // (zero extra GPU dispatches): sample `hdr` on a 16x16 stratified grid and update `exp_buf[0]`.
     barrier(mut sh)
     let huv = (vec2(f32(lid.x), f32(lid.y)) + vec2(0.5)) * (1.0 / 16.0)
-    let hc = max(hdr.sample_level(smp, huv, 0.0).xyz, vec3(0.0))
+    let hc = max(base.sample_level(smp, huv, 0.0).xyz, vec3(0.0))
     let log_l = log2(clamp(luma(hc), 0.015, 64.0))
     let peak_l = max(hc.x, max(hc.y, hc.z))
     sh.write(ch, 0, vec4(log_l, peak_l, max(peak_l - 24.0, 0.0), 0.0))
@@ -318,34 +336,6 @@ fn bloom_tail_cs(
     }
 }
 
-/// Final display-resolution tone-mapping pass: adds linear optical bloom + spectral diffraction
-/// starbursts (pre-composited into `bloom`), applies physical eye exposure adaptation from
-/// `exp_buf`, and evaluates `Look::tone` into linear display colour.
-@fragment
-fn post_tone<L: Look>(
-    pixel: FragCoord,
-    look: L,
-    hdr: Texture<Rgba16Float>,
-    bloom: Texture<Rgba16Float>,
-    smp: Sampler,
-    inv_size: vec2,
-    strength: f32,
-    exp_buf: [u32],
-) -> vec4 {
-    let x = u32(pixel.position.x)
-    let y = u32(pixel.position.y)
-    var light = max(hdr.load(x, y).xyz, vec3(0.0))
-    if L::BLOOMS && strength > 0.0 {
-        let uv = pixel.position.xy * inv_size
-        let b = max(bloom.sample_level(smp, uv, 0.0).xyz, vec3(0.0))
-        light += b * strength
-        if bitcast_f32(exp_buf[3]) > 0.5 {
-            light *= bitcast_f32(exp_buf[1])
-        }
-    }
-    vec4(look.tone(Seen { light }), 1.0)
-}
-
 /// Post-processing state: compact 4-level outer bloom textures (`d0..d3`, `u0..u3`, with `d4`/`d5`/
 /// `u4` folded into `bloom_tail_cs` shared memory) and display output.
 pub struct Post {
@@ -368,15 +358,15 @@ pub struct Post {
 
 pub fn post() -> Post {
     Post {
-        d0: texture(width: 1, height: 1),
-        d1: texture(width: 1, height: 1),
-        d2: texture(width: 1, height: 1),
-        d3: texture(width: 1, height: 1),
-        u0: texture(width: 1, height: 1),
-        u1: texture(width: 1, height: 1),
-        u2: texture(width: 1, height: 1),
+        d0: writable_texture(width: 1, height: 1),
+        d1: writable_texture(width: 1, height: 1),
+        d2: writable_texture(width: 1, height: 1),
+        d3: writable_texture(width: 1, height: 1),
+        u0: writable_texture(width: 1, height: 1),
+        u1: writable_texture(width: 1, height: 1),
+        u2: writable_texture(width: 1, height: 1),
         u3: writable_texture(width: 1, height: 1),
-        out: texture(width: 1, height: 1),
+        out: writable_texture(width: 1, height: 1),
         exp_buf: buffer(4),
         smp: sampler(filter: Filter::Linear, address: Address::Clamp),
         bloom_w: 0,
@@ -404,64 +394,56 @@ impl Post {
         let h2 = max(h1 / 2, 1)
         let w3 = max(w2 / 2, 1)
         let h3 = max(h2 / 2, 1)
-        self.d0 = texture(width: w0, height: h0)
-        self.d1 = texture(width: w1, height: h1)
-        self.d2 = texture(width: w2, height: h2)
-        self.d3 = texture(width: w3, height: h3)
-        self.u0 = texture(width: w0, height: h0)
-        self.u1 = texture(width: w1, height: h1)
-        self.u2 = texture(width: w2, height: h2)
+        self.d0 = writable_texture(width: w0, height: h0)
+        self.d1 = writable_texture(width: w1, height: h1)
+        self.d2 = writable_texture(width: w2, height: h2)
+        self.d3 = writable_texture(width: w3, height: h3)
+        self.u0 = writable_texture(width: w0, height: h0)
+        self.u1 = writable_texture(width: w1, height: h1)
+        self.u2 = writable_texture(width: w2, height: h2)
         self.u3 = writable_texture(width: w3, height: h3)
         self.bloom_w = w0
         self.bloom_h = h0
     }
 
-    fn run_bloom(mut self, hdr: Texture<Rgba16Float>, threshold: f32, knee: f32, radius: f32) {
+    fn run_bloom<L: Look>(mut self, look: L, hdr: Texture<Rgba16Float>, threshold: f32, knee: f32, radius: f32) {
         let w = hdr.width()
         let h = hdr.height()
         self.ensure_bloom(w, h)
         label("march_bloom")
-        let inv0 = vec2(1.0 / f32(self.d0.width()), 1.0 / f32(self.d0.height()))
-        let inv_h = inv0 * 0.5
-        let inv1 = vec2(1.0 / f32(self.d1.width()), 1.0 / f32(self.d1.height()))
-        let inv2 = vec2(1.0 / f32(self.d2.width()), 1.0 / f32(self.d2.height()))
-        let inv3 = vec2(1.0 / f32(self.d3.width()), 1.0 / f32(self.d3.height()))
-
-        let p0 = begin_pass(mut self.d0, keep: false)
-        draw(p0, cover, bloom_fs.bind(src: hdr, base: hdr, smp: self.smp, inv_dst: inv0, step: inv_h, threshold: threshold, knee: knee, aspect: 1.0, mode: 0), vertices: 3)
-        p0.end()
-        let p1 = begin_pass(mut self.d1, keep: false)
-        draw(p1, cover, bloom_fs.bind(src: self.d0, base: self.d0, smp: self.smp, inv_dst: inv1, step: inv0, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
-        p1.end()
-        let p2 = begin_pass(mut self.d2, keep: false)
-        draw(p2, cover, bloom_fs.bind(src: self.d1, base: self.d1, smp: self.smp, inv_dst: inv2, step: inv1, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
-        p2.end()
-        let p3 = begin_pass(mut self.d3, keep: false)
-        draw(p3, cover, bloom_fs.bind(src: self.d2, base: self.d2, smp: self.smp, inv_dst: inv3, step: inv2, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 1), vertices: 3)
-        p3.end()
-
-        let rad = max(radius, 0.25)
+        let w0 = self.d0.width()
+        let h0 = self.d0.height()
+        let w1 = self.d1.width()
+        let h1 = self.d1.height()
+        let w2 = self.d2.width()
+        let h2 = self.d2.height()
         let w3 = self.d3.width()
         let h3 = self.d3.height()
+        let inv0 = vec2(1.0 / f32(w0), 1.0 / f32(h0))
+        let inv_h = inv0 * 0.5
+        let inv1 = vec2(1.0 / f32(w1), 1.0 / f32(h1))
+        let inv2 = vec2(1.0 / f32(w2), 1.0 / f32(h2))
+        let inv3 = vec2(1.0 / f32(w3), 1.0 / f32(h3))
+
+        dispatch(post_bloom_cs.bind(mode: 0, look: look, src: hdr, base: hdr, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv_h, threshold: threshold, knee: knee, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, look: look, src: self.d0, base: self.d0, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv0, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, look: look, src: self.d1, base: self.d1, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv1, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 1, look: look, src: self.d2, base: self.d2, smp: self.smp, dst_w: w3, dst_h: h3, inv_dst: inv3, step: inv2, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.d3), groups: ((w3 + 7) / 8, (h3 + 7) / 8, 1))
+
+        let rad = max(radius, 0.25)
         let w4 = max(w3 / 2, 1)
         let h4 = max(h3 / 2, 1)
         let w5 = max(w4 / 2, 1)
         let h5 = max(h4 / 2, 1)
         dispatch(
-            bloom_tail_cs.bind(d3: self.d3, hdr: hdr, smp: self.smp, w3: w3, h3: h3, w4: w4, h4: h4, w5: w5, h5: h5, rad: rad, u3_out: mut self.u3, exp_buf: mut self.exp_buf),
+            bloom_tail_cs.bind(src: self.d3, base: hdr, smp: self.smp, w3: w3, h3: h3, w4: w4, h4: h4, w5: w5, h5: h5, rad: rad, out: mut self.u3, exp_buf: mut self.exp_buf),
             groups: (1, 1, 1),
         )
 
-        let q2 = begin_pass(mut self.u2, keep: false)
-        draw(q2, cover, bloom_fs.bind(src: self.u3, base: self.d2, smp: self.smp, inv_dst: inv2, step: inv3 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 2), vertices: 3)
-        q2.end()
+        dispatch(post_bloom_cs.bind(mode: 2, look: look, src: self.u3, base: self.d2, smp: self.smp, dst_w: w2, dst_h: h2, inv_dst: inv2, step: inv3 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u2), groups: ((w2 + 7) / 8, (h2 + 7) / 8, 1))
         let aspect = f32(w) / max(f32(h), 1.0)
-        let q1 = begin_pass(mut self.u1, keep: false)
-        draw(q1, cover, bloom_fs.bind(src: self.u2, base: self.d1, smp: self.smp, inv_dst: inv1, step: inv2 * rad, threshold: 0.0, knee: 0.0, aspect: aspect, mode: 3), vertices: 3)
-        q1.end()
-        let q0 = begin_pass(mut self.u0, keep: false)
-        draw(q0, cover, bloom_fs.bind(src: self.u1, base: self.d0, smp: self.smp, inv_dst: inv0, step: inv1 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, mode: 2), vertices: 3)
-        q0.end()
+        dispatch(post_bloom_cs.bind(mode: 3, look: look, src: self.u2, base: self.d1, smp: self.smp, dst_w: w1, dst_h: h1, inv_dst: inv1, step: inv2 * rad, threshold: 0.0, knee: 0.0, aspect: aspect, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u1), groups: ((w1 + 7) / 8, (h1 + 7) / 8, 1))
+        dispatch(post_bloom_cs.bind(mode: 2, look: look, src: self.u1, base: self.d0, smp: self.smp, dst_w: w0, dst_h: h0, inv_dst: inv0, step: inv1 * rad, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: 0.0, exp_buf: self.exp_buf.items(), out: mut self.u0), groups: ((w0 + 7) / 8, (h0 + 7) / 8, 1))
     }
 
     /// Runs optional HDR bloom and tone mapping from linear HDR `hdr` into `dst`.
@@ -469,14 +451,17 @@ impl Post {
         let b = look.bloom()
         let active = L::BLOOMS && b.strength > 0.0
         if active {
-            self.run_bloom(hdr, b.threshold, b.knee, b.radius)
+            self.run_bloom(look, hdr, b.threshold, b.knee, b.radius)
         }
         label("march_post")
-        let inv = vec2(1.0 / f32(dst.width()), 1.0 / f32(dst.height()))
+        let dw = dst.width()
+        let dh = dst.height()
+        let inv = vec2(1.0 / f32(dw), 1.0 / f32(dh))
         let strength = if active { b.strength } else { 0.0 }
-        let pass = begin_pass(mut dst, keep: false)
-        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength, exp_buf: self.exp_buf.items()), vertices: 3)
-        pass.end()
+        dispatch(
+            post_bloom_cs.bind(mode: 4, look: look, src: hdr, base: self.u0, smp: self.smp, dst_w: dw, dst_h: dh, inv_dst: inv, step: inv, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: strength, exp_buf: self.exp_buf.items(), out: mut dst),
+            groups: ((dw + 7) / 8, (dh + 7) / 8, 1),
+        )
     }
 
     /// Runs optional HDR bloom and tone mapping from linear HDR `hdr` into `self.out` (display size).
@@ -484,21 +469,22 @@ impl Post {
         let w = hdr.width()
         let h = hdr.height()
         if self.out_w != w || self.out_h != h {
-            self.out = texture(width: w, height: h)
+            self.out = writable_texture(width: w, height: h)
             self.out_w = w
             self.out_h = h
         }
         let b = look.bloom()
         let active = L::BLOOMS && b.strength > 0.0
         if active {
-            self.run_bloom(hdr, b.threshold, b.knee, b.radius)
+            self.run_bloom(look, hdr, b.threshold, b.knee, b.radius)
         }
         label("march_post")
         let inv = vec2(1.0 / f32(w), 1.0 / f32(h))
         let strength = if active { b.strength } else { 0.0 }
-        let pass = begin_pass(mut self.out, keep: false)
-        draw(pass, cover, post_tone.bind(look: look, hdr: hdr, bloom: self.u0, smp: self.smp, inv_size: inv, strength: strength, exp_buf: self.exp_buf.items()), vertices: 3)
-        pass.end()
+        dispatch(
+            post_bloom_cs.bind(mode: 4, look: look, src: hdr, base: self.u0, smp: self.smp, dst_w: w, dst_h: h, inv_dst: inv, step: inv, threshold: 0.0, knee: 0.0, aspect: 1.0, strength: strength, exp_buf: self.exp_buf.items(), out: mut self.out),
+            groups: ((w + 7) / 8, (h + 7) / 8, 1),
+        )
     }
 
     /// Presents `self.out` to the screen.

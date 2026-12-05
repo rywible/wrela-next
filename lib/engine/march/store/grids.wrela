@@ -3,7 +3,7 @@
 
 use march::baked::{
     HELD, JOINED_BIT, NEAR_MOST, NEAR_TURNS, NEAR_WORDS, NO_CELL, NearGrid, PLACE_WORDS,
-    SunLayout, WorldLayout, box_beyond, box_of, joined_box_of, joined_of,
+    SunLayout, WorldLayout, box_beyond, box_of, joined_box_of, joined_of, placing_of,
 }
 use std::gpu::{Atomics, GlobalId}
 
@@ -49,9 +49,10 @@ pub(package) fn holders_in(grid: NearGrid, world: [u32], wl: WorldLayout, p: vec
     (h, g)
 }
 
-/// The first instance the grid of near things lists where `p` is whose box in the world holds it
-/// (`holders_in`), or `NO_CELL`.
-pub(package) fn first_holder(grid: NearGrid, world: [u32], wl: WorldLayout, p: vec3) -> u32 {
+/// Deterministic holder selection among instances whose unpadded tree box (`pl.holds`) contains
+/// `p`: sorts up to 4 matching instance IDs ascending (invariant to `near_put` atomic insertion
+/// order) and selects slot `pick % count`, or `NO_CELL` if none match.
+pub(package) fn first_holder(grid: NearGrid, world: [u32], wl: WorldLayout, p: vec3, pick: u32) -> u32 {
     let c = grid.at(p)
     if c == NO_CELL {
         return NO_CELL
@@ -61,13 +62,34 @@ pub(package) fn first_holder(grid: NearGrid, world: [u32], wl: WorldLayout, p: v
     var first: u32 = 0
     var m: u32 = 0
     var parts: u32 = 0
+    var s0: u32 = NO_CELL
+    var s1: u32 = NO_CELL
+    var s2: u32 = NO_CELL
+    var s3: u32 = NO_CELL
     for _t in 0..NEAR_TURNS {
         if m < parts {
             let i = first + m
             m += 1
             let (lo, hi) = box_of(world, wl, i)
             if box_beyond(lo, hi, p) <= 0.0 {
-                return i
+                let pl = placing_of(world, wl, i)
+                if pl.holds(pl.to_store(p)) {
+                    if i < s0 {
+                        s3 = s2
+                        s2 = s1
+                        s1 = s0
+                        s0 = i
+                    } else if i > s0 && i < s1 {
+                        s3 = s2
+                        s2 = s1
+                        s1 = i
+                    } else if i > s1 && i < s2 {
+                        s3 = s2
+                        s2 = i
+                    } else if i > s2 && i < s3 {
+                        s3 = i
+                    }
+                }
             }
         } else if j < n {
             let e = world[wl.near + c + 2 + j]
@@ -83,13 +105,17 @@ pub(package) fn first_holder(grid: NearGrid, world: [u32], wl: WorldLayout, p: v
             break
         }
     }
-    NO_CELL
+    if s0 == NO_CELL {
+        return NO_CELL
+    }
+    let cnt: u32 = if s3 != NO_CELL { 4 } else if s2 != NO_CELL { 3 } else if s1 != NO_CELL { 2 } else { 1 }
+    let idx = pick % cnt
+    if idx == 0 { s0 } else if idx == 1 { s1 } else if idx == 2 { s2 } else { s3 }
 }
 
-/// Unified spatial-grid kernel (`op`: 0 = empty near grid, 1 = insert near grid,
-/// 2 = empty sun shadow grid, 3 = insert sun shadow grid).
-@compute(64)
-pub(package) fn spatial_grid_cs(
+/// Unified spatial-grid helper (`op`: 0 = empty near grid, 1 = insert near grid,
+/// 2 = empty sun shadow grid, 3 = insert sun shadow grid), invoked via `store_admin_cs` (`op 11..14`).
+pub(package) fn spatial_grid_step(
     op: u32,
     grid: NearGrid,
     sun: SunGrid,

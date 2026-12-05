@@ -890,8 +890,7 @@ fn emit_in(
 /// - Optional-feature pipelines are strictly segregated by their exact `requires` set so
 ///   `createShaderModule()` on a WebGPU 1.0 core adapter never parses unsupported extensions.
 /// - Core render pipelines share `core_render.wgsl`.
-/// - Core compute pipelines are deterministically partitioned across 3 balanced buckets
-///   (`core_compute_0.wgsl`..`core_compute_2.wgsl`) so shipped builds emit `<= 6` WGSL modules.
+/// - Core compute pipelines share `core_compute.wgsl` so shipped builds emit `<= 2` core WGSL modules.
 fn wgsl_module_name(p: &wrela_abi::manifest::Pipeline) -> String {
     if !p.requires.is_empty() {
         let mut req = p.requires.clone();
@@ -909,14 +908,7 @@ fn wgsl_module_name(p: &wrela_abi::manifest::Pipeline) -> String {
     }
     match p.stage {
         wrela_abi::manifest::Stage::Render { .. } => "core_render.wgsl".to_string(),
-        wrela_abi::manifest::Stage::Compute { .. } => {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in p.name.as_bytes() {
-                h ^= u64::from(*b);
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            format!("core_compute_{}.wgsl", h % 2)
-        }
+        wrela_abi::manifest::Stage::Compute { .. } => "core_compute.wgsl".to_string(),
     }
 }
 
