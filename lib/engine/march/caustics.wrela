@@ -24,6 +24,7 @@ use matter::sky::Sun
 use matter::substance::{Substance, ior_to_f0}
 use matter::thermal::luminance
 use picture::eye::View
+use std::derive::caustic_focal_gain
 use std::field::Field
 use std::gpu::{
     Atomics, GlobalId, GpuBuffer, GpuSpan, LocalId, Rgba16Float, Rgba32Float, SharedAtomics,
@@ -258,6 +259,19 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
     if dot(n_exit, r_in) < 0.0 {
         n_exit = -n_exit
     }
+    // Phase 8 Weingarten exit curvature focal optics: estimate tangent-plane normal variation
+    // `(k1, k2)` on curved glass/fulgurite exits to compute exact refractive focal gain!
+    let k_s: f32 = if n_exit.z >= 0.0 { 1.0 } else { -1.0 }
+    let k_a = -1.0 / (k_s + n_exit.z)
+    let k_b = n_exit.x * n_exit.y * k_a
+    let kt1 = vec3(1.0 + k_s * n_exit.x * n_exit.x * k_a, k_s * k_b, -k_s * n_exit.x)
+    let kt2 = vec3(k_b, k_s + n_exit.y * n_exit.y * k_a, -n_exit.y)
+    let eps_k: f32 = 0.012
+    let inv_ek = 1.0 / eps_k
+    let dn1 = (caustic_normal(caster, p_cur + kt1 * eps_k, caster.distance(p_cur + kt1 * eps_k), 0.004) - n_exit) * inv_ek
+    let dn2 = (caustic_normal(caster, p_cur + kt2 * eps_k, caster.distance(p_cur + kt2 * eps_k), 0.004) - n_exit) * inv_ek
+    let k1_exit = clamp(dot(dn1, kt1), -8.0, 8.0)
+    let k2_exit = clamp(dot(dn2, kt2), -8.0, 8.0)
     let sigma_a = -log(clamp(s_in.albedo, vec3(0.04), vec3(0.996))) * 3.0
     let absorb = exp(-sigma_a * thick)
     let base_trans = clamp(s_in.transmission, 0.0, 1.0) * (1.0 - f_in)
@@ -320,7 +334,7 @@ fn caustic_splat<C: Field<Substance>, O: Field<Substance>>(
         let f_out = f0 + (1.0 - f0) * pow(1.0 - cos_out, 5.0)
         let ch_absorb = if ch == 0 { absorb.x } else if ch == 1 { absorb.y } else { absorb.z }
         let ch_src = if ch == 0 { src_rad.x } else if ch == 1 { src_rad.y } else { src_rad.z }
-        let flux_c = ch_src * cell_area * base_trans * (1.0 - f_out) * ch_absorb
+        let flux_c = ch_src * cell_area * base_trans * (1.0 - f_out) * ch_absorb * caustic_focal_gain(k1_exit, k2_exit, t_r, ior)
         if flux_c <= 1.0e-6 {
             continue
         }

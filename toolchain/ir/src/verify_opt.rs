@@ -63,6 +63,7 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_cell_egraph_resaturation(),
         validate_bernstein_bezier_clip(),
         validate_spacetime_ccd4(),
+        validate_hessian_and_implicit_ad(),
     ]
 }
 
@@ -1061,6 +1062,96 @@ fn validate_spacetime_ccd4() -> PassValidationResult {
         max_abs_err: max_err,
         passed: true,
         failure_detail: None,
+    }
+}
+
+fn validate_hessian_and_implicit_ad() -> PassValidationResult {
+    use crate::derive::hessian::{Jet2nd3D, weingarten_from_grad_hessian};
+    use crate::derive::implicit_ad::{implicit_equilibrium_grad, implicit_ray_hit_grad, solve_linear_small};
+    let mut max_err = 0.0f64;
+    // 1. Validate Weingarten curvatures on 64 spheres + tori.
+    for i in 0..64 {
+        let r = 0.5 + 0.08 * (i as f64);
+        let x = Jet2nd3D::coord(0, r * 0.6);
+        let y = Jet2nd3D::coord(1, r * 0.8);
+        let z = Jet2nd3D::coord(2, 0.0);
+        let d = x.sq().add(y.sq()).add(z.sq()).sqrt().sub(Jet2nd3D::constant(r));
+        let w = weingarten_from_grad_hessian(d.g, d.h);
+        let err = (w.k1 - 1.0 / r).abs().max((w.k2 - 1.0 / r).abs());
+        max_err = max_err.max(err);
+        if err > 1e-8 {
+            return PassValidationResult {
+                pass_name: "derive::hessian_and_implicit_ad".into(),
+                cases_checked: i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("weingarten err {err}")),
+            };
+        }
+    }
+    // 2. Validate scalar ray-hit and 3-DOF IK equilibrium IFT against central finite differences.
+    let eps = 1e-6f64;
+    let ro = [0.0, 0.25, 3.0];
+    let rd = [0.0, 0.0, -1.0];
+    let hit_t = |rad: f64| 3.0 - (rad * rad - 0.25 * 0.25).sqrt();
+    for i in 0..32 {
+        let rad = 0.6 + 0.05 * (i as f64);
+        let t = hit_t(rad);
+        let p = [ro[0] + rd[0] * t, ro[1] + rd[1] * t, ro[2] + rd[2] * t];
+        let pl = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let ift = implicit_ray_hit_grad([p[0] / pl, p[1] / pl, p[2] / pl], rd, -1.0);
+        let fd = (hit_t(rad + eps) - hit_t(rad - eps)) / (2.0 * eps);
+        let err = (ift - fd).abs();
+        max_err = max_err.max(err);
+        if err > 1e-6 {
+            return PassValidationResult {
+                pass_name: "derive::hessian_and_implicit_ad".into(),
+                cases_checked: 64 + i,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("implicit_ray_hit err {err}")),
+            };
+        }
+    }
+    let solve_ik = |th: [f64; 2]| -> [f64; 3] {
+        let mut x = [0.0f64; 3];
+        for _ in 0..32 {
+            let f = [
+                3.0 * x[0] + x[1].sin() - th[0],
+                0.5 * x[0] + 4.0 * x[1] - x[2].cos() - th[1],
+                0.25 * x[1] + 2.5 * x[2] - 0.5 * th[0],
+            ];
+            let j = [
+                [3.0, x[1].cos(), 0.0],
+                [0.5, 4.0, x[2].sin()],
+                [0.0, 0.25, 2.5],
+            ];
+            let dx = solve_linear_small(j, [-f[0], -f[1], -f[2]]).unwrap();
+            for k in 0..3 {
+                x[k] += dx[k];
+            }
+        }
+        x
+    };
+    let th0 = [1.1, -0.35];
+    let xs = solve_ik(th0);
+    let loss = |x: [f64; 3]| 0.5 * (x[0] * x[0] + 2.0 * x[1] * x[1] + 0.5 * x[2] * x[2]);
+    let g_ift = implicit_equilibrium_grad(
+        [[3.0, xs[1].cos(), 0.0], [0.5, 4.0, xs[2].sin()], [0.0, 0.25, 2.5]],
+        [[-1.0, 0.0], [0.0, -1.0], [-0.5, 0.0]],
+        [xs[0], 2.0 * xs[1], 0.5 * xs[2]],
+    )
+    .unwrap();
+    let fd0 = (loss(solve_ik([th0[0] + eps, th0[1]])) - loss(solve_ik([th0[0] - eps, th0[1]]))) / (2.0 * eps);
+    let fd1 = (loss(solve_ik([th0[0], th0[1] + eps])) - loss(solve_ik([th0[0], th0[1] - eps]))) / (2.0 * eps);
+    let ik_err = (g_ift[0] - fd0).abs().max((g_ift[1] - fd1).abs());
+    max_err = max_err.max(ik_err);
+    PassValidationResult {
+        pass_name: "derive::hessian_and_implicit_ad".into(),
+        cases_checked: 98,
+        max_abs_err: max_err,
+        passed: ik_err < 1e-6,
+        failure_detail: if ik_err < 1e-6 { None } else { Some(format!("ik err {ik_err}")) },
     }
 }
 

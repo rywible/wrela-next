@@ -13,6 +13,8 @@ mod affine;
 pub mod bernstein;
 pub mod delta;
 mod exits;
+pub mod hessian;
+pub mod implicit_ad;
 pub mod interval;
 pub mod jet;
 mod lipschitz;

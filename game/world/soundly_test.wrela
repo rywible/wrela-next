@@ -195,3 +195,35 @@ fn phase6_zero_patch_zk_tape_streaming_and_reaction_invariants() {
     let d_out = engine::march::store::tape::debug_eval_streamed_tape(gpu_vecs, 5, 3, vec3(2.0, 0.5, -2.0))
     assert(abs(d_in + 0.4) < 1.0e-5 && abs(d_out - 0.6) < 1.0e-5, f"streamed Tape evaluates exact SDF: in={d_in} out={d_out}")
 }
+
+@test
+fn phase8_weingarten_curvature_optics_and_implicit_ik_grad() {
+    // 1. Weingarten principal curvatures on a sphere of radius R = 2.0: exact k1 = k2 = 0.5.
+    //    Hessian of `||p|| - R` at `(2, 0, 0)` is `diag(0, 1/R, 1/R) = (0, 0.5, 0.5)`.
+    let c_sph = std::derive::weingarten_curvature(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.5, 0.5), vec3(0.0))
+    assert(abs(c_sph.k1 - 0.5) < 1.0e-5 && abs(c_sph.k2 - 0.5) < 1.0e-5 && abs(c_sph.gaussian_k - 0.25) < 1.0e-5, "sphere Weingarten curvature exact")
+
+    // 2. Specular AA roughness broadening suppresses thin-edge microfacet fireflies!
+    let base_sub = engine::matter::substance::lambert(vec3(0.8))
+    let glossy = Substance { roughness: 0.04, ..base_sub }
+    let aa_sub = engine::march::lights::substance_with_specular_aa(glossy, 12.0, 0.015)
+    assert(aa_sub.roughness > glossy.roughness * 2.5, f"specular AA broadens thin-edge roughness: {aa_sub.roughness}")
+
+    // 3. Curved-glass optical focal gain matches analytical thin-lens focusing `(1 / (1 - d*(n-1)*k)^2)`.
+    let gain = std::derive::caustic_focal_gain(0.5, 0.5, 1.0, 1.5)
+    // `1 - 1.0 * 0.5 * 0.5 = 0.75`, `1 / 0.75^2 = 1.77778`.
+    assert(abs(gain - 1.7777778) < 1.0e-4, f"curved-lens focal gain mismatch: {gain}")
+
+    // 4. Implicit Function Theorem AD (`std::derive::implicit_ray_grad` & `implicit_eq_adjoint3`)
+    //    on a curved-glass ray hit AND a 3-DOF IK equilibrium in O(1) memory!
+    let dt_dr = std::derive::implicit_ray_grad(normalize(vec3(0.0, 0.3, 0.9539392)), vec3(0.0, 0.0, -1.0), -1.0)
+    let expected_dt_dr = -1.0 / 0.9539392
+    assert(abs(dt_dr - expected_dt_dr) < 1.0e-4, f"implicit ray hit grad mismatch: {dt_dr} vs {expected_dt_dr}")
+
+    let lam = std::derive::implicit_eq_adjoint3(vec3(3.0, 0.5, 0.0), vec3(0.5, 4.0, 0.25), vec3(0.0, 0.25, 2.5), vec3(1.0, 2.0, 0.5))
+    // Verify `J^T * lam == dl_dx` to `< 1e-5`!
+    let r0 = 3.0 * lam.x + 0.5 * lam.y
+    let r1 = 0.5 * lam.x + 4.0 * lam.y + 0.25 * lam.z
+    let r2 = 0.25 * lam.y + 2.5 * lam.z
+    assert(abs(r0 - 1.0) < 1.0e-5 && abs(r1 - 2.0) < 1.0e-5 && abs(r2 - 0.5) < 1.0e-5, "3-DOF IK implicit adjoint exact")
+}
