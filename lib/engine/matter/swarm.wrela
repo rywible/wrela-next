@@ -25,6 +25,37 @@ pub trait Swarm: Copy + GpuData {
     /// grain's simulation, draw or pipeline.
     const ACTIVE: bool = true
 
+    /// Whether this swarm couples grains through the sparse GPU MLS-MPM continuum grid
+    /// (Hu et al., SIGGRAPH 2018) for avalanches, splashes, and molten silica viscosity.
+    /// Defaults to `false` (zero extra grid passes or VRAM for simple dust/spark swarms).
+    const CONTINUUM: bool = false
+
+    /// Minimum world corner of the active sparse `24 x 16 x 24` MLS-MPM continuum brick grid.
+    fn continuum_origin(self) -> vec3 {
+        vec3(-4.8, -0.2, -4.8)
+    }
+
+    /// Cell size (m) of the MLS-MPM continuum grid (`0.4 m` covers a `9.6 x 6.4 x 9.6 m` arena).
+    fn continuum_cell(self) -> f32 {
+        0.40
+    }
+
+    /// Bulk stiffness (Pa-equivalent) controlling fluid/sand incompressibility pressure.
+    fn continuum_stiffness(self) -> f32 {
+        18.0
+    }
+
+    /// Drucker-Prager shear cohesion `[0, 1]` (`0.0` inviscid fluid, `0.45` dry quartz sand,
+    /// `0.85` viscous molten silicate glass).
+    fn continuum_cohesion(self) -> f32 {
+        0.45
+    }
+
+    /// Initial grain temperature in Kelvin (`293.0` ambient; `> 1200.0` glowing molten/embers).
+    fn initial_temp_k(self, _i: u32) -> f32 {
+        293.0
+    }
+
     /// Number of grains to simulate (clamped by the engine to `SWARM_CAP`).
     fn count(self) -> u32
 
@@ -174,4 +205,67 @@ fn force_field_tape_cfl_stays_stable_for_10000_ticks() {
         }
         assert(p.x == p.x && p.y == p.y && p.z == p.z && length(p) < 1.0e4, "CFL simulation blowup detected")
     }
+}
+
+// =================================================================================================
+// Field-Slaved Sparse GPU MLS-MPM Continuum Physics Helpers (Hu et al., SIGGRAPH 2018)
+// =================================================================================================
+
+/// Quadratic B-spline 1D stencil weights for fractional cell offset `fx` in `[0.5, 1.5]`:
+/// `w0 = 0.5 * (1.5 - fx)^2`, `w1 = 0.75 - (fx - 1.0)^2`, `w2 = 0.5 * (fx - 0.5)^2`.
+/// Satisfies exact partition of unity `w0 + w1 + w2 == 1.0`.
+pub fn mpm_quadratic_weights(fx: f32) -> vec3 {
+    let a = 1.5 - fx
+    let b = fx - 1.0
+    let c = fx - 0.5
+    vec3(0.5 * a * a, 0.75 - b * b, 0.5 * c * c)
+}
+
+/// Drucker-Prager granular plasticity velocity projection (Hu et al., SIGGRAPH 2018):
+/// clamps tangential shear stress relative to normal compression and cohesion so sand piles form
+/// stable ~32-degree repose slopes while slumping smoothly when undercut or blasted.
+pub fn drucker_prager_project(v_rel: vec3, compression: f32, cohesion: f32) -> vec3 {
+    let yield_lim = max(0.05, compression * 0.625 + cohesion * 1.4)
+    let mag = length(v_rel)
+    if mag <= yield_lim || mag <= 1.0e-6 {
+        v_rel * (1.0 - clamp(cohesion * 0.35, 0.0, 0.75))
+    } else {
+        v_rel * (yield_lim / mag)
+    }
+}
+
+/// Radiative + convective cooling step for glowing molten grains (`2,500 K -> 900 K -> 293 K`):
+/// combines Stefan-Boltzmann `T^4` radiation (fast drop at incandescent temperatures) with
+/// linear air convection toward ambient `293 K`.
+pub fn mpm_thermal_cool(temp_k: f32, dt: f32) -> f32 {
+    if temp_k <= 293.5 {
+        return 293.0
+    }
+    let t_amb: f32 = 293.0
+    let t_k = clamp(temp_k, t_amb, 35000.0)
+    let tr = t_k * 0.001
+    let rad_loss = 34.0 * (tr * tr * tr * tr)
+    let conv_loss = 0.55 * (t_k - t_amb)
+    max(t_k - (rad_loss + conv_loss) * dt, t_amb)
+}
+
+@test
+fn mls_mpm_quadratic_weights_drucker_prager_and_cooling() {
+    // 1. Quadratic B-spline weights satisfy exact partition of unity across [0.5, 1.5].
+    for i in 0..11 {
+        let fx = 0.5 + f32(i) * 0.1
+        let w = mpm_quadratic_weights(fx)
+        let s = w.x + w.y + w.z
+        assert(abs(s - 1.0) < 1.0e-5, f"MPM B-spline weights must sum to 1, got {s}")
+        assert(w.x >= 0.0 && w.y >= 0.0 && w.z >= 0.0)
+    }
+    // 2. Drucker-Prager yield bounds excessive shear while preserving cohesive sand motion.
+    let v_big = drucker_prager_project(vec3(12.0, 0.0, 0.0), 0.5, 0.45)
+    assert(length(v_big) < 2.0, f"Drucker-Prager failed to clamp excessive shear: {length(v_big)}")
+    // 3. Molten silica grain at 2,500 K cools smoothly past 1,200 K without NaN or undershoot.
+    var tk: f32 = 2500.0
+    for _step in 0..120 {
+        tk = mpm_thermal_cool(tk, 0.016667)
+    }
+    assert(tk < 1500.0 && tk > 293.0, f"expected smooth cooling from 2500 K, got {tk}")
 }

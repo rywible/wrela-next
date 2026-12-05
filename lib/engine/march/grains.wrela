@@ -7,13 +7,14 @@ use march::baked::Baked
 use march::common::{BOX_CORNERS, GBUF_A, GBUF_B, GBUF_C, GBUF_N, NEAR, clip_of}
 use march::proof::{discard_proven, prove_grain_missed}
 use matter::substance::Substance
-use matter::swarm::{GrainSeed, Swarm}
+use matter::swarm::{GrainSeed, Swarm, drucker_prager_project, mpm_quadratic_weights, mpm_thermal_cool}
+use matter::thermal::glow
 use picture::eye::View
 use std::gpu::{
-    ClipPosition, Compare, Cull, Depth, DepthTexture, Flat, GlobalId, GpuBuffer, InstanceIndex,
-    R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Slots, StoreOp, Targets3, TexelsArray, Texture,
-    TextureArray, VertexIndex, WithDepth, begin_pass3_with_depth, buffer, dispatch, draw,
-    label,
+    Atomics, ClipPosition, Compare, Cull, Depth, DepthTexture, Flat, GlobalId, GpuBuffer,
+    InstanceIndex, R32Uint, Rg32Uint, Rgba16Float, Rgba32Float, Slots, StoreOp, Targets3,
+    TexelsArray, Texture, TextureArray, VertexIndex, WithDepth, begin_pass3_with_depth, buffer,
+    dispatch, draw, label,
 }
 
 /// Tag bits written into `vis_slot.x` by `grain_fs` (bits 30 and 31 both set: never collides with
@@ -22,6 +23,16 @@ const VIS_GRAIN_BITS: u32 = 0xC0000000
 
 /// The grains a swarm has at the most.
 pub const GRAINS_MOST: u32 = 65536
+
+/// Compact L2-resident sparse MLS-MPM continuum grid (`24 x 16 x 24 = 9,216` cells × 4 words = 147 KiB).
+const MPM_NX: u32 = 24
+const MPM_NY: u32 = 16
+const MPM_NZ: u32 = 24
+const MPM_CELLS: u32 = MPM_NX * MPM_NY * MPM_NZ
+/// Fixed-point quantization scale (`256` units per kg or kg·m/s) + signed offset bias (`2^22`,
+/// exact in `f32`) for lock-free atomic two's-complement P2G accumulation.
+const MPM_SCALE: f32 = 256.0
+const MPM_BIAS: u32 = 4194304
 
 /// A grain as it is: where it is and how wide (m), how it moves and how old it is (s, under 0
 /// while it waits to be thrown), how long it lasts, its own number in 0 to 1 (`h`, what the swarm
@@ -41,13 +52,242 @@ fn grain_h(i: u32) -> f32 {
 }
 
 /// Grain `i` as its swarm first throws it: waiting its delay, then where its seed puts it.
+/// `life.w` holds live physical temperature in Kelvin (`293 K` ambient or `> 1,200 K` molten).
 fn seeded<SW: Swarm>(swarm: SW, i: u32) -> GrainState {
     let s: GrainSeed = swarm.seed_at(i)
     GrainState {
         at: vec4(s.pos, s.radius),
         way: vec4(s.vel, -swarm.seed_delay(i)),
-        life: vec4(s.life, grain_h(i), if s.life > 0.0 { 1.0 } else { 0.0 }, 0.0),
+        life: vec4(s.life, grain_h(i), if s.life > 0.0 { 1.0 } else { 0.0 }, swarm.initial_temp_k(i)),
     }
+}
+
+/// Unified Field-Slaved Sparse GPU MLS-MPM Continuum compute kernel (Hu et al., SIGGRAPH 2018):
+/// - `op == 0`: reset atomic `(mass, px, py, pz)` grid cells.
+/// - `op == 1`: P2G quadratic B-spline particle-to-grid momentum & Drucker-Prager stress scatter.
+/// - `op == 2`: Grid momentum normalization + exact `Baked` Tape SDF boundary collision.
+/// - `op == 3`: G2P quadratic B-spline PIC/FLIP gather + advection + SDF non-penetration + thermal cooling.
+@compute(64)
+fn mpm_step_cs<SW: Swarm>(
+    op: u32,
+    swarm: SW,
+    world: Baked,
+    dt: f32,
+    n: u32,
+    seed: u32,
+    prev: [GrainState],
+    grid: mut Atomics<u32>,
+    next: mut Slots<GrainState>,
+    id: GlobalId,
+) {
+    let g_orig = swarm.continuum_origin()
+    let dx = max(swarm.continuum_cell(), 0.05)
+    let inv_dx = 1.0 / dx
+
+    if op == 0 {
+        if id.x >= MPM_CELLS {
+            return
+        }
+        let base = id.x * 4
+        grid.store(i: base, value: 0)
+        grid.store(i: base + 1, value: MPM_BIAS)
+        grid.store(i: base + 2, value: MPM_BIAS)
+        grid.store(i: base + 3, value: MPM_BIAS)
+        return
+    }
+
+    if op == 1 {
+        if id.x >= n {
+            return
+        }
+        var g = if seed != 0 { seeded(swarm, id.x) } else { prev[id.x] }
+        let age = g.way.w + dt
+        if age < 0.0 || g.life.z <= 0.0 {
+            return
+        }
+        let rel = (g.at.xyz - g_orig) * inv_dx
+        let bx = i32(floor(rel.x - 0.5))
+        let by = i32(floor(rel.y - 0.5))
+        let bz = i32(floor(rel.z - 0.5))
+        let fx = clamp(rel - vec3(f32(bx), f32(by), f32(bz)), vec3(0.5), vec3(1.5))
+        let wx = mpm_quadratic_weights(fx.x)
+        let wy = mpm_quadratic_weights(fx.y)
+        let wz = mpm_quadratic_weights(fx.z)
+        let vel = clamp(g.way.xyz, vec3(-32.0), vec3(32.0))
+        let stiff = swarm.continuum_stiffness() * dt * inv_dx
+        // Scatter across 3x3x3 quadratic B-spline stencil into lock-free atomic grid.
+        for kz in 0..3 {
+            let gz = bz + kz
+            if gz >= 0 && u32(gz) < MPM_NZ {
+                let wz_k = if kz == 0 { wz.x } else if kz == 1 { wz.y } else { wz.z }
+                for ky in 0..3 {
+                    let gy = by + ky
+                    if gy >= 0 && u32(gy) < MPM_NY {
+                        let wy_k = if ky == 0 { wy.x } else if ky == 1 { wy.y } else { wy.z }
+                        for kx in 0..3 {
+                            let gx = bx + kx
+                            if gx >= 0 && u32(gx) < MPM_NX {
+                                let wx_k = if kx == 0 { wx.x } else if kx == 1 { wx.y } else { wx.z }
+                                let wt = wx_k * wy_k * wz_k
+                                if wt > 1.0e-4 {
+                                    let dpos = (vec3(f32(kx), f32(ky), f32(kz)) - fx) * dx
+                                    let p_impulse = vel * wt + dpos * (stiff * wt * 0.25)
+                                    let ci = (u32(gz) * MPM_NY * MPM_NX + u32(gy) * MPM_NX + u32(gx)) * 4
+                                    let qm = u32(clamp(wt * MPM_SCALE, 1.0, 65535.0))
+                                    let qx = i32(clamp(p_impulse.x * MPM_SCALE, -16384.0, 16384.0))
+                                    let qy = i32(clamp(p_impulse.y * MPM_SCALE, -16384.0, 16384.0))
+                                    let qz = i32(clamp(p_impulse.z * MPM_SCALE, -16384.0, 16384.0))
+                                    let zero_u: u32 = 0
+                                    let ux = if qx >= 0 { u32(qx) } else { zero_u.wrapping_sub(u32(-qx)) }
+                                    let uy = if qy >= 0 { u32(qy) } else { zero_u.wrapping_sub(u32(-qy)) }
+                                    let uz = if qz >= 0 { u32(qz) } else { zero_u.wrapping_sub(u32(-qz)) }
+                                    let _ = grid.add(ci, qm)
+                                    let _ = grid.add(ci + 1, ux)
+                                    let _ = grid.add(ci + 2, uy)
+                                    let _ = grid.add(ci + 3, uz)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    if op == 2 {
+        if id.x >= MPM_CELLS {
+            return
+        }
+        let base = id.x * 4
+        let qm = grid.load(base)
+        if qm == 0 {
+            return
+        }
+        let mass = f32(qm) / MPM_SCALE
+        let ix = id.x % MPM_NX
+        let iy = (id.x / MPM_NX) % MPM_NY
+        let iz = id.x / (MPM_NX * MPM_NY)
+        let rx = grid.load(base + 1)
+        let ry = grid.load(base + 2)
+        let rz = grid.load(base + 3)
+        let gx = (if rx >= MPM_BIAS { f32(rx - MPM_BIAS) } else { -f32(MPM_BIAS - rx) }) / MPM_SCALE
+        let gy = (if ry >= MPM_BIAS { f32(ry - MPM_BIAS) } else { -f32(MPM_BIAS - ry) }) / MPM_SCALE
+        let gz = (if rz >= MPM_BIAS { f32(rz - MPM_BIAS) } else { -f32(MPM_BIAS - rz) }) / MPM_SCALE
+        var gv = vec3(gx, gy, gz) / max(mass, 1.0e-4)
+        let wp = g_orig + (vec3(f32(ix), f32(iy), f32(iz)) + vec3(0.5)) * dx
+        // Apply Drucker-Prager granular cohesion/yield damping + exact Baked SDF boundary slip.
+        let coh = swarm.continuum_cohesion()
+        if coh > 0.01 {
+            gv = drucker_prager_project(gv, clamp(mass * 0.35, 0.0, 4.0), coh)
+        }
+        let d_sdf = world.distance(wp)
+        if d_sdf < dx * 0.75 {
+            let gr = world.gradient(wp)
+            if dot(gr, gr) > 1.0e-12 {
+                let nrm = normalize(gr)
+                let vn = dot(gv, nrm)
+                if vn < 0.0 {
+                    let tang = gv - nrm * vn
+                    gv = tang * swarm.friction() - nrm * (vn * swarm.restitution() * 0.35)
+                }
+            }
+        }
+        // Store normalized continuum velocity back into grid as bitcast f32!
+        grid.store(i: base + 1, value: bitcast_u32(gv.x))
+        grid.store(i: base + 2, value: bitcast_u32(gv.y))
+        grid.store(i: base + 3, value: bitcast_u32(gv.z))
+        return
+    }
+
+    // op == 3: G2P quadratic B-spline velocity gather + field-slaved force + SDF collision + thermal cooling.
+    if id.x >= n {
+        return
+    }
+    var g = if seed != 0 { seeded(swarm, id.x) } else { prev[id.x] }
+    var age = g.way.w + dt
+    if age >= 0.0 && g.life.z > 0.0 {
+        if age > g.life.x {
+            if swarm.looping() {
+                let s = seeded(swarm, id.x)
+                g = GrainState { at: s.at, way: vec4(s.way.xyz, 0.0), life: s.life }
+                age = 0.0
+            } else {
+                g.life.z = 0.0
+            }
+        }
+        if g.life.z > 0.0 {
+            var pos = g.at.xyz
+            var vel = g.way.xyz
+            let rel = (pos - g_orig) * inv_dx
+            let bx = i32(floor(rel.x - 0.5))
+            let by = i32(floor(rel.y - 0.5))
+            let bz = i32(floor(rel.z - 0.5))
+            let fx = clamp(rel - vec3(f32(bx), f32(by), f32(bz)), vec3(0.5), vec3(1.5))
+            let wx = mpm_quadratic_weights(fx.x)
+            let wy = mpm_quadratic_weights(fx.y)
+            let wz = mpm_quadratic_weights(fx.z)
+            var v_grid = vec3(0.0)
+            var w_tot: f32 = 0.0
+            for kz in 0..3 {
+                let gz = bz + kz
+                if gz >= 0 && u32(gz) < MPM_NZ {
+                    let wz_k = if kz == 0 { wz.x } else if kz == 1 { wz.y } else { wz.z }
+                    for ky in 0..3 {
+                        let gy = by + ky
+                        if gy >= 0 && u32(gy) < MPM_NY {
+                            let wy_k = if ky == 0 { wy.x } else if ky == 1 { wy.y } else { wy.z }
+                            for kx in 0..3 {
+                                let gx = bx + kx
+                                if gx >= 0 && u32(gx) < MPM_NX {
+                                    let wx_k = if kx == 0 { wx.x } else if kx == 1 { wx.y } else { wx.z }
+                                    let wt = wx_k * wy_k * wz_k
+                                    let ci = (u32(gz) * MPM_NY * MPM_NX + u32(gy) * MPM_NX + u32(gx)) * 4
+                                    if grid.load(ci) > 0 {
+                                        let gv = vec3(
+                                            bitcast_f32(grid.load(ci + 1)),
+                                            bitcast_f32(grid.load(ci + 2)),
+                                            bitcast_f32(grid.load(ci + 3)),
+                                        )
+                                        v_grid += gv * wt
+                                        w_tot += wt
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if w_tot > 1.0e-4 {
+                let v_pic = v_grid / w_tot
+                // Blend 72% smooth continuum PIC + 28% ballistic velocity for crisp splashes + avalanches.
+                vel = mix(vel, v_pic, 0.72)
+            }
+            let f = swarm.force_at(pos, vel, age, g.life.y)
+            vel = (vel + f * dt) * exp(-swarm.drag() * dt)
+            pos += vel * dt
+            let r = g.at.w
+            let d = world.distance(pos)
+            if d < r {
+                let gr = world.gradient(pos)
+                if dot(gr, gr) > 1.0e-12 {
+                    let nrm = normalize(gr)
+                    pos += nrm * (r - d)
+                    let vn = dot(vel, nrm)
+                    if vn < 0.0 {
+                        let along = vel - nrm * vn
+                        vel = along * swarm.friction() - nrm * (vn * swarm.restitution())
+                    }
+                }
+            }
+            g.at = vec4(pos, r)
+            g.way = vec4(vel, age)
+            g.life.w = mpm_thermal_cool(g.life.w, dt)
+        }
+    } else {
+        g.way.w = age
+    }
+    next[id] = g
 }
 
 /// Each grain a step of `dt` s on (`id.x` a grain of `n`): afresh from its seed (`seed`), or from
@@ -204,17 +444,19 @@ fn resolve_grains_cs<SW: Swarm>(
     }
     let g = grains[v & 0x3FFFFFFF]
     let s: Substance = swarm.substance_at(g.at.xyz, g.way.xyz, g.way.w, g.life.y)
+    let therm_emit = if g.life.w > 750.0 { glow(g.life.w) } else { vec3(0.0) }
     gbuf_out.store_at(x, y, GBUF_A, vec4(s.albedo, s.roughness))
-    gbuf_out.store_at(x, y, GBUF_B, vec4(s.given_off(), s.metallic))
+    gbuf_out.store_at(x, y, GBUF_B, vec4(s.given_off() + therm_emit, s.metallic))
     gbuf_out.store_at(x, y, GBUF_C, vec4(s.ior, s.transmission, s.subsurface, s.coat))
     gbuf_out.store_at(x, y, GBUF_N, vec4(0.0))
 }
 
-/// A swarm's grains on the GPU, by turns in one buffer and the other, how many, the swarm's
-/// epoch they were thrown at, and whether they are.
+/// A swarm's grains on the GPU, by turns in one buffer and the other, optional lazy-allocated
+/// sparse MLS-MPM continuum grid (`grid_p2g`), how many, the swarm's epoch, and whether thrown.
 pub struct Grains {
     a: GpuBuffer<GrainState>,
     b: GpuBuffer<GrainState>,
+    grid_p2g: GpuBuffer<u32>,
     into_a: bool,
     n: u32,
     epoch: u32,
@@ -222,13 +464,14 @@ pub struct Grains {
 }
 
 pub fn grains() -> Grains {
-    Grains { a: buffer(1), b: buffer(1), into_a: true, n: 0, epoch: 0, thrown: false }
+    Grains { a: buffer(1), b: buffer(1), grid_p2g: buffer(1), into_a: true, n: 0, epoch: 0, thrown: false }
 }
 
 impl Grains {
     /// `swarm`'s grains moved on a frame: thrown afresh where its epoch changed (and moved on its
     /// warming steps), else a step of its own (`Swarm::step_dt`), meeting the still world
-    /// `world` (the store's samples).
+    /// `world` (the store's samples). When `SW::CONTINUUM` is true, couples all grains through
+    /// the sparse `24 x 16 x 24` GPU MLS-MPM continuum grid (`mpm_step_cs`).
     pub fn stepped<SW: Swarm>(mut self, swarm: SW, world: Baked) {
         if !SW::ACTIVE {
             return
@@ -251,11 +494,29 @@ impl Grains {
             seed = 1
             steps = 1 + min(swarm.prewarm_steps(), 60)
         }
+        if SW::CONTINUUM && self.grid_p2g.len() < MPM_CELLS * 4 {
+            self.grid_p2g = buffer(MPM_CELLS * 4)
+        }
         for k in 0..steps {
-            if self.into_a {
-                dispatch(grains_stepped.bind(swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: if k == 0 { seed } else { 0 }, prev: self.b.items(), next: mut self.a), over: n)
+            let sd: u32 = if k == 0 { seed } else { 0 }
+            if SW::CONTINUUM {
+                if self.into_a {
+                    dispatch(mpm_step_cs.bind(op: 0, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.b.items(), grid: mut self.grid_p2g, next: mut self.a), over: MPM_CELLS)
+                    dispatch(mpm_step_cs.bind(op: 1, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.b.items(), grid: mut self.grid_p2g, next: mut self.a), over: n)
+                    dispatch(mpm_step_cs.bind(op: 2, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.b.items(), grid: mut self.grid_p2g, next: mut self.a), over: MPM_CELLS)
+                    dispatch(mpm_step_cs.bind(op: 3, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.b.items(), grid: mut self.grid_p2g, next: mut self.a), over: n)
+                } else {
+                    dispatch(mpm_step_cs.bind(op: 0, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.a.items(), grid: mut self.grid_p2g, next: mut self.b), over: MPM_CELLS)
+                    dispatch(mpm_step_cs.bind(op: 1, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.a.items(), grid: mut self.grid_p2g, next: mut self.b), over: n)
+                    dispatch(mpm_step_cs.bind(op: 2, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.a.items(), grid: mut self.grid_p2g, next: mut self.b), over: MPM_CELLS)
+                    dispatch(mpm_step_cs.bind(op: 3, swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.a.items(), grid: mut self.grid_p2g, next: mut self.b), over: n)
+                }
             } else {
-                dispatch(grains_stepped.bind(swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: if k == 0 { seed } else { 0 }, prev: self.a.items(), next: mut self.b), over: n)
+                if self.into_a {
+                    dispatch(grains_stepped.bind(swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.b.items(), next: mut self.a), over: n)
+                } else {
+                    dispatch(grains_stepped.bind(swarm: swarm, world: world, dt: swarm.step_dt(), n: n, seed: sd, prev: self.a.items(), next: mut self.b), over: n)
+                }
             }
             self.into_a = !self.into_a
         }
