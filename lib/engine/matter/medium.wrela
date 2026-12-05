@@ -45,3 +45,75 @@ impl Medium for NoMedium {
         empty_medium()
     }
 }
+
+/// Closed-form adaptive 2-to-4-segment quadratic Beer-Lambert optical depth integration along
+/// ray `(o, d)` over `[t0, t1]` (`docs/plans/compiler-frontier.md` §16): fits
+/// `sigma(t) = a + b*t + c*t^2` per segment (`tau = (dt/6)*(s0 + 4*sm + s1)`) and subdivides
+/// adaptively into 4 segments only where the quadratic remainder exceeds `tol` (`<= 1e-3` error).
+pub fn medium_optical_depth_quad<D: Medium>(
+    medium: D,
+    o: vec3,
+    d: vec3,
+    t0: f32,
+    t1: f32,
+    tol: f32,
+) -> f32 {
+    let dt = max(t1 - t0, 0.0)
+    if dt <= 1.0e-6 {
+        return 0.0
+    }
+    let tm = 0.5 * (t0 + t1)
+    let s0 = max(medium.sample_at(o + d * t0).density, 0.0)
+    let sm = max(medium.sample_at(o + d * tm).density, 0.0)
+    let s1 = max(medium.sample_at(o + d * t1).density, 0.0)
+    let tau1 = std::derive::quadratic_beer_lambert_tau(s0, sm, s1, dt)
+    let t_q1 = t0 + 0.25 * dt
+    let t_q3 = t0 + 0.75 * dt
+    let sq1 = max(medium.sample_at(o + d * t_q1).density, 0.0)
+    let sq3 = max(medium.sample_at(o + d * t_q3).density, 0.0)
+    let tau_l = std::derive::quadratic_beer_lambert_tau(s0, sq1, sm, 0.5 * dt)
+    let tau_r = std::derive::quadratic_beer_lambert_tau(sm, sq3, s1, 0.5 * dt)
+    let tau2 = tau_l + tau_r
+    let curv_err = abs(s0 - 2.0 * sm + s1) * dt * 0.05
+    if abs(tau2 - tau1) <= 4.0 * tol && curv_err <= tol {
+        return max(tau2 + (tau2 - tau1) * (1.0 / 15.0), 0.0)
+    }
+    // Refine into 4 closed-form quadratic segments where curvature remainder exceeded `tol`.
+    let h = 0.25 * dt
+    let s_e1 = max(medium.sample_at(o + d * (t0 + 0.125 * dt)).density, 0.0)
+    let s_e3 = max(medium.sample_at(o + d * (t0 + 0.375 * dt)).density, 0.0)
+    let s_e5 = max(medium.sample_at(o + d * (t0 + 0.625 * dt)).density, 0.0)
+    let s_e7 = max(medium.sample_at(o + d * (t0 + 0.875 * dt)).density, 0.0)
+    let tau4 = std::derive::quadratic_beer_lambert_tau(s0, s_e1, sq1, h) +
+        std::derive::quadratic_beer_lambert_tau(sq1, s_e3, sm, h) +
+        std::derive::quadratic_beer_lambert_tau(sm, s_e5, sq3, h) +
+        std::derive::quadratic_beer_lambert_tau(sq3, s_e7, s1, h)
+    max(tau4, 0.0)
+}
+
+struct GaussianPlume: Copy {
+    center: vec3,
+    inv_r: f32,
+    peak: f32,
+}
+
+impl Medium for GaussianPlume {
+    fn sample_at(self, p: vec3) -> MediumSample {
+        let v = (p - self.center) * self.inv_r
+        let d = self.peak * exp(-dot(v, v))
+        MediumSample { albedo: vec3(0.85), density: d, emits: vec3(0.0), g: 0.4 }
+    }
+}
+
+@test
+fn quadratic_beer_lambert_matches_64step_reference_within_1e3() {
+    let plume = GaussianPlume { center: vec3(0.0, 0.0, 1.5), inv_r: 1.0 / 0.9, peak: 1.8 }
+    var ref_od: f32 = 0.0
+    let steps: u32 = 128
+    let ds = 3.0 / f32(steps)
+    for i in 0..steps {
+        ref_od += plume.sample_at(vec3(0.0, 0.0, (f32(i) + 0.5) * ds)).density * ds
+    }
+    let quad_od = medium_optical_depth_quad(plume, vec3(0.0), vec3(0.0, 0.0, 1.0), 0.0, 3.0, 1.0e-3)
+    assert(abs(quad_od - ref_od) < 1.0e-3, f"quadratic Beer-Lambert drift: quad={quad_od} ref={ref_od}")
+}

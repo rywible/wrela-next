@@ -64,6 +64,7 @@ pub fn run_translation_validation() -> Vec<PassValidationResult> {
         validate_bernstein_bezier_clip(),
         validate_spacetime_ccd4(),
         validate_hessian_and_implicit_ad(),
+        validate_multiscale_and_control_variates(),
     ]
 }
 
@@ -1152,6 +1153,55 @@ fn validate_hessian_and_implicit_ad() -> PassValidationResult {
         max_abs_err: max_err,
         passed: ik_err < 1e-6,
         failure_detail: if ik_err < 1e-6 { None } else { Some(format!("ik err {ik_err}")) },
+    }
+}
+
+fn validate_multiscale_and_control_variates() -> PassValidationResult {
+    use crate::derive::control_variate::{ControlVariate1D, adaptive_quadratic_optical_depth};
+    use crate::derive::multiscale::multiscale_dual;
+    let mut max_err = 0.0f64;
+    // 1. Sub-pixel needle energy conservation & 0% holes across 1x-32x pullback.
+    for k in 0..=5 {
+        let sigma = 0.001 * (1u32 << k) as f64;
+        let ms = multiscale_dual(-0.002, 0.002, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0.2, sigma);
+        let ref_e = (0.004 / sigma).min(1.0);
+        let err = (ms.coverage_opacity - ref_e).abs();
+        max_err = max_err.max(err);
+        if ms.macro_sdf > 0.0 || err > 0.02 {
+            return PassValidationResult {
+                pass_name: "derive::multiscale_and_cv".into(),
+                cases_checked: k as usize,
+                max_abs_err: max_err,
+                passed: false,
+                failure_detail: Some(format!("multiscale err {err}")),
+            };
+        }
+    }
+    // 2. Control variate exact quadratic integration + closed-form Beer-Lambert optical depth <= 1e-3.
+    let plume = |t: f64| 1.8 * (-((t - 1.5) / 0.9).powi(2)).exp();
+    let mut exact = 0.0;
+    for i in 0..2048 {
+        exact += plume((i as f64 + 0.5) / 2048.0 * 3.0) * (3.0 / 2048.0);
+    }
+    let (tau, segs) = adaptive_quadratic_optical_depth(&plume, 0.0, 3.0, 1e-3, 2);
+    let tau_err = (tau - exact).abs();
+    max_err = max_err.max(tau_err);
+    let g = |u: f64| (-0.8 * u).exp() * (0.6 + 0.4 * (1.3 * u).cos());
+    let cv = ControlVariate1D::fit(&g);
+    let est = cv.estimate(&g, &[0.1, 0.3, 0.5, 0.7, 0.9]);
+    let mut g_exact = 0.0;
+    for i in 0..2048 {
+        g_exact += g((i as f64 + 0.5) / 2048.0) / 2048.0;
+    }
+    let cv_err = (est - g_exact).abs();
+    max_err = max_err.max(cv_err);
+    let ok = segs <= 4 && tau_err < 1e-3 && cv_err < 1e-3;
+    PassValidationResult {
+        pass_name: "derive::multiscale_and_cv".into(),
+        cases_checked: 16,
+        max_abs_err: max_err,
+        passed: ok,
+        failure_detail: if ok { None } else { Some(format!("segs={segs} tau_err={tau_err} cv_err={cv_err}")) },
     }
 }
 

@@ -20,7 +20,7 @@
 // by how far the eye's ray went, so the work for a pixel against its distance is read.
 
 use matter::matter::{Matter, SCOPE, matter}
-use matter::medium::{Medium, NoMedium}
+use matter::medium::{Medium, NoMedium, medium_optical_depth_quad}
 use matter::sky::{Sky, Sun}
 use matter::substance::{GRIN_DN_DT, Substance, apply_tilt, core_temp_at, fresnel_schlick, ior_to_f0, lambert, micro_grad, micro_rough_var, pack_tilt}
 use matter::thermal::glow
@@ -2280,14 +2280,12 @@ fn dual_hg(cos_theta: f32, g_in: f32) -> f32 {
     0.72 * p1 + 0.28 * p2
 }
 
-/// The steps an eye's ray takes through a medium (`through_medium`): one each `MEDIUM_STEP` m of
-/// its way in the medium's bound, `MEDIUM_STEPS_LEAST` to `MEDIUM_STEPS`; how far a ray that meets
-/// no surface is taken (m); and the steps and reach of a step's ray toward the sun through it.
-const MEDIUM_STEP: f32 = 2.4
-const MEDIUM_STEPS_LEAST: u32 = 4
-const MEDIUM_STEPS: u32 = 6
+/// Closed-form quadratic Beer-Lambert segments (`2` to `4` segments, replacing the legacy
+/// fixed-step heterogeneous media loops) and sun optical-depth reach (`MEDIUM_SUN_REACH`).
+const MEDIUM_QUAD_SEG_LEN: f32 = 3.5
+const MEDIUM_QUAD_SEGS_LEAST: u32 = 2
+const MEDIUM_QUAD_SEGS: u32 = 4
 const MEDIUM_FAR: f32 = 80.0
-const MEDIUM_SUN_STEPS: u32 = 1
 const MEDIUM_SUN_REACH: f32 = 12.0
 
 /// How much of the sun reaches point `p` inside `ms.bound` from the orthographic depth map
@@ -2328,24 +2326,28 @@ fn medium_integrate<D: Medium>(medium: D, med_sun: Texture<R32Float>, ms: MedSun
     if t1 <= t0 {
         return (vec3(0.0), 1.0)
     }
-    let n = clamp(u32(ceil((t1 - t0) / MEDIUM_STEP)), MEDIUM_STEPS_LEAST, MEDIUM_STEPS)
+    let n = clamp(u32(ceil((t1 - t0) / MEDIUM_QUAD_SEG_LEN)), MEDIUM_QUAD_SEGS_LEAST, MEDIUM_QUAD_SEGS)
     let ds = (t1 - t0) / f32(n)
     let cosv = dot(d, star.way)
     let nl = min(lights_n, 2)
     var through: f32 = 1.0
     var added = vec3(0.0)
+    var s_prev = max(medium.sample_at(o + d * t0).density, 0.0)
     for i in 0..n {
-        let p = o + d * (t0 + (f32(i) + jitter) * ds)
+        let seg_a = t0 + f32(i) * ds
+        let seg_b = seg_a + ds
+        let p = o + d * (seg_a + (0.35 + 0.30 * jitter) * ds)
         let m = medium.sample_at(p)
-        if m.density > 0.0 {
+        let s_end = max(medium.sample_at(o + d * seg_b).density, 0.0)
+        // Closed-form quadratic Beer-Lambert optical depth `tau = (ds/6)*(s0 + 4*sm + s1)`!
+        let seg_tau = std::derive::quadratic_beer_lambert_tau(s_prev, max(m.density, 0.0), s_end, ds)
+        s_prev = s_end
+        if seg_tau > 1.0e-5 || m.density > 0.0 {
             let sun_vis = med_sun_seen(p, star.way, ms, med_sun)
             var sun_in = vec3(0.0)
             if sun_vis > 0.0 {
-                var od: f32 = 0.0
-                let us = MEDIUM_SUN_REACH / f32(MEDIUM_SUN_STEPS)
-                for j in 0..MEDIUM_SUN_STEPS {
-                    od += medium.sample_at(p + star.way * ((f32(j) + 0.5) * us)).density * us
-                }
+                // Closed-form quadratic Beer-Lambert sun optical depth (replaces fixed Riemann loop).
+                let od = medium_optical_depth_quad(medium, p, star.way, 0.0, MEDIUM_SUN_REACH, 5.0e-3)
                 let hg = dual_hg(cosv, m.g)
                 sun_in = star.light * (hg * exp(-od) * sun_vis)
             }
@@ -2368,7 +2370,7 @@ fn medium_integrate<D: Medium>(medium: D, med_sun: Texture<R32Float>, ms: MedSun
                 }
             }
             let scattered = m.albedo * (sun_in + loc_in + ambient)
-            let thinned = exp(-m.density * ds)
+            let thinned = exp(-seg_tau)
             added += (scattered * (1.0 - thinned) + m.emits * ds) * through
             through *= thinned
             if through < 0.02 {
@@ -3526,7 +3528,7 @@ impl MarchSight {
                 self.med_tex = texture(width: mw_w, height: mw_h)
                 self.med_depth = texture(width: mw_w, height: mw_h)
             }
-            let mw = MEDIUM_STEPS * (MEDIUM_SUN_STEPS + 1) * std::derive::work(|p: vec3| medium.sample_at(p).density)
+            let mw = MEDIUM_QUAD_SEGS * 6 * std::derive::work(|p: vec3| medium.sample_at(p).density)
             let mb = bands_of(mw_w, mw_h, mw)
             label("march_medium")
             let mp = begin_pass2(mut self.med_tex, mut self.med_depth, keep: false)

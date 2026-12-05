@@ -227,3 +227,32 @@ fn phase8_weingarten_curvature_optics_and_implicit_ik_grad() {
     let r2 = 0.25 * lam.y + 2.5 * lam.z
     assert(abs(r0 - 1.0) < 1.0e-5 && abs(r1 - 2.0) < 1.0e-5 && abs(r2 - 0.5) < 1.0e-5, "3-DOF IK implicit adjoint exact")
 }
+
+@test
+fn phase9_multiscale_sggx_and_control_variates_conserve_energy() {
+    // 1. Thin 2 mm stave pulled back 1x..32x: 0 holes & energy conservation within 2%.
+    for k in 0..6 {
+        let sigma = 0.001 * f32(1 << k)
+        let ms = std::derive::multiscale_dual(-0.002, 0.002, vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), 0.2, sigma)
+        let ref_e = min(0.004 / sigma, 1.0)
+        assert(ms.macro_sdf <= 0.0 && abs(ms.coverage_opacity - ref_e) < 0.02, f"multiscale stave mismatch at k={k}")
+    }
+    // 2. Analytic polynomial control variate achieves < 1e-3 error in 4 samples vs raw MC.
+    let g0 = exp(0.0) * (0.6 + 0.4 * cos(0.0))
+    let gm = exp(-0.4) * (0.6 + 0.4 * cos(0.65))
+    let g1 = exp(-0.8) * (0.6 + 0.4 * cos(1.3))
+    let ip = std::derive::control_variate_quad_integral(g0, gm, g1)
+    var res_sum: f32 = 0.0
+    for i in 0..4 {
+        let u = (f32(i) + 0.5) * 0.25
+        let gu = exp(-0.8 * u) * (0.6 + 0.4 * cos(1.3 * u))
+        res_sum += gu - std::derive::control_variate_quad_eval(g0, gm, g1, u)
+    }
+    let est = ip + res_sum * 0.25
+    var ref_int: f32 = 0.0
+    for i in 0..256 {
+        let u = (f32(i) + 0.5) * (1.0 / 256.0)
+        ref_int += exp(-0.8 * u) * (0.6 + 0.4 * cos(1.3 * u)) * (1.0 / 256.0)
+    }
+    assert(abs(est - ref_int) < 1.0e-3, f"control variate estimate drift: est={est} ref={ref_int}")
+}
