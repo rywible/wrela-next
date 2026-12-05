@@ -1,0 +1,253 @@
+// Spell lexicon, orthogonal Root + Affix morphology, zero-knowledge seasonal ciphering,
+// and procedural 3D glyph form parameters (`docs/spell-language.md` §3, §7, §8).
+
+use spell_grammar::{
+    CAT_CADENCE, CAT_FORM, CAT_FORM_S_FORM, CAT_FUEL, CAT_MATTER, CAT_MOD_S_CADENCE,
+    CAT_MOD_S_FUEL, CAT_MOD_S_MATTER, CAT_SPELL, CAT_SPELL_B_SPELL, CAT_SPELL_S_FORM,
+    CAT_SPELL_S_FUEL,
+}
+
+/// Compact opaque lexeme (`docs/spell-language.md` §3):
+/// - `root`: season-ciphered opaque root code (`0..65535`, reveals zero semantic meaning on client).
+/// - `affixes`: 5-bit universal inflection mask (at most 2 active per lexeme).
+pub struct Lexeme: Copy + GpuData {
+    pub root: u32,
+    pub affixes: u32,
+}
+
+pub fn lexeme(root: u32, affixes: u32 = 0) -> Lexeme {
+    Lexeme { root: root & 0xFFFF, affixes: affixes & 31 }
+}
+
+/// Five universal orthogonal affixes (`docs/spell-language.md` §3.1):
+/// - `un-`: invert thermal/pressure/kinetic polarity (`un-fire` = heat-sink, `un-wind` = still).
+/// - `-en`: sustain (trade peak flux for duration and coherence).
+/// - `-ir`: channel (turns `Matter`/`Fuel` into 1-flick `Spell \ Spell` conduit `sand-ir`).
+/// - `-al`: release (spikes Biot stress / radial brittle fracture `glass-al`).
+/// - `-os`: echo (adds phase-shifted second beat `burn-os`).
+pub const AFFIX_UN: u32 = 1
+pub const AFFIX_EN: u32 = 2
+pub const AFFIX_IR: u32 = 4
+pub const AFFIX_AL: u32 = 8
+pub const AFFIX_OS: u32 = 16
+
+/// Counts active affix bits (`0..5`). Legal lexemes hold at most 2 active affixes.
+pub fn affix_count(affixes: u32) -> u32 {
+    var m = affixes & 31
+    var n: u32 = 0
+    for _i in 0..5 {
+        n += m & 1
+        m = m >> 1
+    }
+    n
+}
+
+/// Starter 24 semantic roots (`docs/spell-language.md` §8), hidden behind `SeasonCipher` on server:
+pub const SEM_LIGHTNING: u32 = 0
+pub const SEM_FIRE: u32 = 1
+pub const SEM_WIND: u32 = 2
+pub const SEM_FORCE: u32 = 3
+pub const SEM_SAND: u32 = 4
+pub const SEM_WATER: u32 = 5
+pub const SEM_GLASS: u32 = 6
+pub const SEM_ICE: u32 = 7
+pub const SEM_STONE: u32 = 8
+pub const SEM_BOLT: u32 = 9
+pub const SEM_FAN: u32 = 10
+pub const SEM_WALL: u32 = 11
+pub const SEM_RING: u32 = 12
+pub const SEM_STREAM: u32 = 13
+pub const SEM_THROUGH: u32 = 14
+pub const SEM_INTO: u32 = 15
+pub const SEM_AGAINST: u32 = 16
+pub const SEM_BACK: u32 = 17
+pub const SEM_FROM: u32 = 18
+pub const SEM_HOLD: u32 = 19
+pub const SEM_WIDE: u32 = 20
+pub const SEM_SPLIT: u32 = 21
+pub const SEM_THAT: u32 = 22
+pub const SEM_BELOW: u32 = 23
+
+pub const STARTER_ROOTS: u32 = 24
+pub const SEM_UNKNOWN: u32 = 0xFFFF
+
+/// Primary syntactic category of each starter root before morphological inflection.
+pub fn semantic_base_cat(sem: u32) -> u32 {
+    if sem <= SEM_FORCE {
+        CAT_SPELL_S_FORM
+    } else if sem <= SEM_STONE {
+        CAT_MATTER
+    } else if sem <= SEM_STREAM {
+        CAT_FORM
+    } else if sem == SEM_THROUGH || sem == SEM_AGAINST {
+        CAT_MOD_S_MATTER
+    } else if sem == SEM_INTO || sem == SEM_FROM {
+        CAT_MOD_S_FUEL
+    } else if sem == SEM_BACK {
+        CAT_MOD_S_CADENCE
+    } else if sem == SEM_HOLD || sem == SEM_SPLIT {
+        CAT_SPELL_B_SPELL
+    } else if sem == SEM_WIDE {
+        CAT_CADENCE
+    } else if sem == SEM_THAT || sem == SEM_BELOW {
+        CAT_FUEL
+    } else {
+        CAT_FORM_S_FORM
+    }
+}
+
+/// Morphological category derivation for universal affixes (`-ir`, `-al`).
+pub fn effective_cat(base_cat: u32, affixes: u32) -> u32 {
+    if (affixes & AFFIX_IR) != 0 && (base_cat == CAT_MATTER || base_cat == CAT_FUEL) {
+        return CAT_SPELL_B_SPELL
+    }
+    if (affixes & AFFIX_AL) != 0 && (base_cat == CAT_MATTER || base_cat == CAT_FUEL) {
+        return CAT_SPELL
+    }
+    if (affixes & AFFIX_AL) != 0 && base_cat == CAT_SPELL_S_FORM {
+        return CAT_SPELL_S_FUEL
+    }
+    base_cat
+}
+
+/// Secret server-side seasonal cipher (`docs/spell-language.md` §7): permutes root codes, shifts
+/// seasonal physical material constants, and drives procedural 3D glyph geometry.
+pub struct SeasonCipher: Copy + GpuData {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+pub fn season_cipher(lo: u32, hi: u32) -> SeasonCipher {
+    SeasonCipher { lo, hi }
+}
+
+fn mix32(x: u32) -> u32 {
+    var h = x.wrapping_mul(747796405).wrapping_add(2891336453)
+    h = ((h >> ((h >> 28) + 4)) ^ h).wrapping_mul(277803737)
+    (h >> 22) ^ h
+}
+
+/// Bijective 16-bit Feistel permutation keyed by `SeasonCipher` mapping semantic root codes
+/// (`0..23`) to opaque client `Lexeme.root` values with zero semantic correlation across seasons.
+pub fn encode_root(cipher: SeasonCipher, sem: u32) -> u32 {
+    var l = (sem >> 8) & 0xFF
+    var r = sem & 0xFF
+    for round in 0..4 {
+        let rk = mix32(cipher.lo ^ cipher.hi.wrapping_mul(2654435761) ^ round.wrapping_mul(2246822519))
+        let f = mix32(r ^ rk) & 0xFF
+        let next_l = r
+        let next_r = l ^ f
+        l = next_l
+        r = next_r
+    }
+    ((l & 0xFF) << 8) | (r & 0xFF)
+}
+
+/// Exact inverse of `encode_root`: recovers server-side semantic root code from an opaque client
+/// `Lexeme.root`. Returns `SEM_UNKNOWN` if outside the active lexicon.
+pub fn decode_root(cipher: SeasonCipher, root: u32) -> u32 {
+    var l = (root >> 8) & 0xFF
+    var r = root & 0xFF
+    for step in 0..4 {
+        let round = 3 - step
+        let rk = mix32(cipher.lo ^ cipher.hi.wrapping_mul(2654435761) ^ round.wrapping_mul(2246822519))
+        let f = mix32(l ^ rk) & 0xFF
+        let prev_r = l
+        let prev_l = r ^ f
+        l = prev_l
+        r = prev_r
+    }
+    let sem = ((l & 0xFF) << 8) | (r & 0xFF)
+    if sem < STARTER_ROOTS { sem } else { SEM_UNKNOWN }
+}
+
+pub fn ciphered_lexeme(cipher: SeasonCipher, sem: u32, affixes: u32 = 0) -> Lexeme {
+    lexeme(encode_root(cipher, sem), affixes)
+}
+
+/// Seasonal physical material constants derived from `SeasonCipher` (`docs/spell-language.md` §7).
+pub struct SeasonTuning: Copy + GpuData {
+    pub silica_melt_k: f32,
+    pub sand_coherence: f32,
+    pub ward_resonance_hz: f32,
+    pub plasma_temp_k: f32,
+    pub body_flux_cap: f32,
+}
+
+fn cipher_unit(cipher: SeasonCipher, salt: u32) -> f32 {
+    let h = mix32(cipher.lo ^ cipher.hi.wrapping_mul(1664525) ^ salt.wrapping_mul(3266489917))
+    f32(h & 0xFFFF) * (1.0 / 65535.0)
+}
+
+pub fn season_tuning(cipher: SeasonCipher) -> SeasonTuning {
+    SeasonTuning {
+        silica_melt_k: 1890.0 + cipher_unit(cipher, 1) * 220.0,
+        sand_coherence: 0.36 + cipher_unit(cipher, 2) * 0.18,
+        ward_resonance_hz: 220.0 + cipher_unit(cipher, 3) * 70.0,
+        plasma_temp_k: 28500.0 + cipher_unit(cipher, 4) * 3500.0,
+        body_flux_cap: 10000.0,
+    }
+}
+
+/// Procedural 3D glyph parameters derived strictly from `(SeasonCipher, Lexeme)`
+/// (`docs/spell-language.md` §2.4): encodes medium family (plasma filament, Chladni quartz node,
+/// Airy refractive arc) and structural affix marks without revealing secret meanings.
+pub struct GlyphForm: Copy + GpuData {
+    pub medium_family: u32,
+    pub mode_m: u32,
+    pub mode_n: u32,
+    pub affix_marks: u32,
+    pub symmetry: u32,
+    pub phase_rad: f32,
+    pub focus: f32,
+}
+
+pub fn glyph_form_for(cipher: SeasonCipher, w: Lexeme, fluency: f32) -> GlyphForm {
+    let sem = decode_root(cipher, w.root)
+    let base_cat = if sem < STARTER_ROOTS { semantic_base_cat(sem) } else { CAT_FORM }
+    let fam: u32 = if base_cat == CAT_SPELL_S_FORM {
+        0
+    } else if base_cat == CAT_MATTER {
+        1
+    } else {
+        2
+    }
+    let h = mix32(w.root ^ cipher.lo.wrapping_mul(1664525) ^ 0x9E3779B9)
+    let mode_m = 1 + (h % 5)
+    let mode_n = 1 + ((h >> 4) % 5)
+    let sym = 2 + ((h >> 8) % 6)
+    let phase = f32((h >> 16) & 0xFF) * (6.2831853 / 256.0)
+    GlyphForm {
+        medium_family: fam,
+        mode_m,
+        mode_n,
+        affix_marks: w.affixes & 31,
+        symmetry: sym,
+        phase_rad: phase,
+        focus: clamp(0.18 + 0.82 * clamp(fluency, 0.0, 1.0), 0.18, 1.0),
+    }
+}
+
+@test
+fn zero_knowledge_season_cipher_bijection_and_morphology() {
+    let s1 = season_cipher(0xA1B2C3D4, 0x13579BDF)
+    let s2 = season_cipher(0x99887766, 0x2468ACE0)
+    var collisions: u32 = 0
+    for sem in 0..STARTER_ROOTS {
+        let r1 = encode_root(s1, sem)
+        let r2 = encode_root(s2, sem)
+        assert(decode_root(s1, r1) == sem, f"season 1 round-trip failed for sem={sem}")
+        assert(decode_root(s2, r2) == sem, f"season 2 round-trip failed for sem={sem}")
+        if r1 == r2 {
+            collisions += 1
+        }
+    }
+    assert(collisions == 0, f"distinct season ciphers should re-seed roots cleanly, collisions={collisions}")
+
+    assert(effective_cat(semantic_base_cat(SEM_SAND), AFFIX_IR) == CAT_SPELL_B_SPELL)
+    assert(effective_cat(semantic_base_cat(SEM_GLASS), AFFIX_AL) == CAT_SPELL)
+    let g_novice = glyph_form_for(s1, ciphered_lexeme(s1, SEM_SAND, AFFIX_IR), 0.0)
+    let g_master = glyph_form_for(s1, ciphered_lexeme(s1, SEM_SAND, AFFIX_IR), 1.0)
+    assert(g_novice.medium_family == 1 && g_novice.affix_marks == AFFIX_IR)
+    assert(g_master.focus > g_novice.focus + 0.7)
+}

@@ -1,0 +1,707 @@
+// Authoritative 4-channel Physical Utterance Plan (Field Bus IR), physical failure diagnostics
+// (`FizzleCue`), duel rally state (`RallyBolt` + `CourtFuel`), 4-tier contact resolution (`Block`,
+// `Volley`, `Transmute`, `Bank`), pre-compiled grimoire pages (`GrimoirePage`), and staged prefix
+// telegraphing (`project_prefix`) (`docs/spell-language.md` §3.2, §4, §5, §6, §8).
+
+use spell_grammar::{
+    CAT_NONE, CAT_SPELL, CAT_SPELL_S_FUEL, TRIGGER_ANSWER, TRIGGER_STRIKE, close_with_defaults,
+    initial_state, step_state,
+}
+use spell_lexicon::{
+    AFFIX_AL, AFFIX_EN, AFFIX_IR, AFFIX_OS, AFFIX_UN, Lexeme, SEM_AGAINST, SEM_BACK, SEM_BELOW,
+    SEM_BOLT, SEM_FAN, SEM_FIRE, SEM_FORCE, SEM_FROM, SEM_GLASS, SEM_HOLD, SEM_ICE, SEM_INTO,
+    SEM_LIGHTNING, SEM_RING, SEM_SAND, SEM_SPLIT, SEM_STONE, SEM_STREAM, SEM_THAT, SEM_THROUGH,
+    SEM_WALL, SEM_WATER, SEM_WIDE, SEM_WIND, SeasonCipher, SeasonTuning, affix_count,
+    ciphered_lexeme, decode_root, effective_cat, season_cipher, season_tuning, semantic_base_cat,
+}
+
+/// Input token emitted by the 8-way wheel (`docs/spell-language.md` §6.1).
+pub struct UtterToken: Copy + GpuData {
+    pub lex: Lexeme,
+    pub trigger: u32,
+    pub timestamp_ms: u32,
+}
+
+pub fn utter_token(lex: Lexeme, trigger: u32, timestamp_ms: u32 = 0) -> UtterToken {
+    UtterToken { lex, trigger, timestamp_ms }
+}
+
+/// Spatial SDF form families lowered into the universal Tape VM.
+pub const FORM_BOLT: u32 = 0
+pub const FORM_FAN: u32 = 1
+pub const FORM_WALL: u32 = 2
+pub const FORM_RING: u32 = 3
+pub const FORM_STREAM: u32 = 4
+pub const FORM_VEIL: u32 = 5
+
+/// Physical matter channel codes inside `CastPlan` & `CourtFuel`.
+pub const MAT_NONE: u32 = 0
+pub const MAT_SAND: u32 = 1
+pub const MAT_WATER: u32 = 2
+pub const MAT_GLASS: u32 = 3
+pub const MAT_ICE: u32 = 4
+pub const MAT_STONE: u32 = 5
+pub const MAT_STEAM: u32 = 6
+
+/// Four-tier Left-Trigger physical contact operators (`docs/spell-language.md` §4.2).
+pub const CONTACT_NONE: u32 = 0
+pub const CONTACT_BLOCK: u32 = 1
+pub const CONTACT_VOLLEY: u32 = 2
+pub const CONTACT_TRANSMUTE: u32 = 3
+pub const CONTACT_BANK: u32 = 4
+
+/// Physical failure cue kinds derived directly from bounds and reaction thresholds
+/// (`docs/spell-language.md` §3.2): never generic syntax errors.
+pub const CUE_NONE: u32 = 0
+pub const CUE_THERMAL_DEFICIT: u32 = 1
+pub const CUE_COHERENCE_BREAK: u32 = 2
+pub const CUE_FLUX_EXCEEDED: u32 = 3
+pub const CUE_MISSED_CONTACT: u32 = 4
+
+pub struct FizzleCue: Copy + GpuData {
+    pub kind: u32,
+    pub measured: f32,
+    pub threshold: f32,
+    pub medium_code: u32,
+}
+
+pub fn no_cue() -> FizzleCue {
+    FizzleCue { kind: CUE_NONE, measured: 0.0, threshold: 0.0, medium_code: MAT_NONE }
+}
+
+/// Cast timing envelope (`1.2–2.0 s` fair telegraphing + optional `-os` echo beat).
+pub struct UtterCadence: Copy + GpuData {
+    pub anticipation_s: f32,
+    pub hold_s: f32,
+    pub release_s: f32,
+    pub decay_s: f32,
+    pub echo_delay_s: f32,
+    pub echo_gain: f32,
+}
+
+/// Authoritative deterministic 4-channel Physical Utterance Plan (`FieldBusIR` in
+/// `docs/spell-language.md` §6.1). Lowered to Tape v3 on the server and used to slave GPU
+/// MLS-MPM / lightning / caustic simulation while keeping replays 100% deterministic.
+pub struct UtterPlan: Copy + GpuData {
+    pub valid: bool,
+    pub form_kind: u32,
+    pub matter_kind: u32,
+    pub fuel_locus: u32,
+    pub temp_k: f32,
+    pub momentum: f32,
+    pub pressure: f32,
+    pub charge: f32,
+    pub flux_w: f32,
+    pub coherence: f32,
+    pub spread: f32,
+    pub split_count: u32,
+    pub shatter_release: bool,
+    pub timing: UtterCadence,
+    pub contact_op: u32,
+    pub bound_center: vec3,
+    pub bound_radius: f32,
+    pub lipschitz: f32,
+    pub mask_ward: bool,
+}
+
+/// Active energy exchange crossing between casters inside the duel ward.
+pub struct RallyBolt: Copy + GpuData {
+    pub active: bool,
+    pub rally_depth: u32,
+    pub energy_j: f32,
+    pub temp_k: f32,
+    pub charge: f32,
+    pub momentum_vec: vec3,
+    pub matter_kind: u32,
+    pub spread: f32,
+    pub origin: vec3,
+    pub target: vec3,
+    pub arrival_s: f32,
+    pub coherence: f32,
+}
+
+/// Persistent physical matter / energy planted on the duel court by earlier exchanges.
+pub struct CourtFuel: Copy + GpuData {
+    pub kind: u32,
+    pub pos: vec3,
+    pub radius: f32,
+    pub temp_k: f32,
+    pub stored_energy_j: f32,
+    pub intact: bool,
+}
+
+pub fn empty_fuel() -> CourtFuel {
+    CourtFuel { kind: MAT_NONE, pos: vec3(0.0), radius: 0.0, temp_k: 293.0, stored_energy_j: 0.0, intact: false }
+}
+
+/// Pre-compiled, content-addressed grimoire page (`docs/spell-language.md` §5.3).
+pub struct GrimoirePage: Copy + GpuData {
+    pub page_hash: u32,
+    pub cat: u32,
+    pub flux_w: f32,
+    pub coherence: f32,
+    pub manifest_ms: u32,
+    pub lipschitz: f32,
+    pub template_plan: UtterPlan,
+}
+
+/// Staged 1.2–2.0 s telegraph projection updated live after Word 1, Word 2, and Word 3+
+/// (`docs/spell-language.md` §6.2).
+pub struct PrefixOmen: Copy + GpuData {
+    pub stage: u32,
+    pub medium_family: u32,
+    pub form_kind: u32,
+    pub temp_k: f32,
+    pub charge: f32,
+    pub compression: f32,
+    pub split_lobes: u32,
+    pub cast_time_s: f32,
+}
+
+pub fn default_plan() -> UtterPlan {
+    UtterPlan {
+        valid: false,
+        form_kind: FORM_BOLT,
+        matter_kind: MAT_NONE,
+        fuel_locus: 0,
+        temp_k: 293.0,
+        momentum: 0.0,
+        pressure: 0.0,
+        charge: 0.0,
+        flux_w: 0.0,
+        coherence: 0.85,
+        spread: 1.0,
+        split_count: 1,
+        shatter_release: false,
+        timing: UtterCadence {
+            anticipation_s: 0.35,
+            hold_s: 0.55,
+            release_s: 0.40,
+            decay_s: 0.65,
+            echo_delay_s: 0.0,
+            echo_gain: 0.0,
+        },
+        contact_op: CONTACT_NONE,
+        bound_center: vec3(0.0, 1.3, 0.0),
+        bound_radius: 2.5,
+        lipschitz: 1.0,
+        mask_ward: true,
+    }
+}
+
+fn sem_to_matter(sem: u32) -> u32 {
+    if sem == SEM_SAND {
+        MAT_SAND
+    } else if sem == SEM_WATER {
+        MAT_WATER
+    } else if sem == SEM_GLASS {
+        MAT_GLASS
+    } else if sem == SEM_ICE {
+        MAT_ICE
+    } else if sem == SEM_STONE {
+        MAT_STONE
+    } else {
+        MAT_NONE
+    }
+}
+
+fn sem_to_form(sem: u32) -> u32 {
+    if sem == SEM_BOLT {
+        FORM_BOLT
+    } else if sem == SEM_FAN {
+        FORM_FAN
+    } else if sem == SEM_WALL {
+        FORM_WALL
+    } else if sem == SEM_RING {
+        FORM_RING
+    } else if sem == SEM_STREAM {
+        FORM_STREAM
+    } else {
+        FORM_VEIL
+    }
+}
+
+fn apply_semantic(
+    plan: UtterPlan,
+    sem: u32,
+    affixes: u32,
+    trigger: u32,
+    tuning: SeasonTuning,
+    fuel: CourtFuel,
+) -> UtterPlan {
+    var o = plan
+    let inv = (affixes & AFFIX_UN) != 0
+    let sust = (affixes & AFFIX_EN) != 0
+    let chan = (affixes & AFFIX_IR) != 0
+    let rel = (affixes & AFFIX_AL) != 0
+    let echo = (affixes & AFFIX_OS) != 0
+
+    if sem == SEM_LIGHTNING {
+        o.temp_k = if inv { 210.0 } else { tuning.plasma_temp_k }
+        o.charge = if inv { -0.85 } else { 1.0 }
+        o.momentum += if inv { -18.0 } else { 32.0 }
+        o.flux_w += 4200.0
+        o.form_kind = FORM_BOLT
+    } else if sem == SEM_FIRE {
+        o.temp_k = if inv { 195.0 } else { 2250.0 }
+        o.pressure += if inv { -120.0 } else { 240.0 }
+        o.flux_w += 3400.0
+    } else if sem == SEM_WIND {
+        o.momentum += if inv { -38.0 } else { 42.0 }
+        o.pressure += if inv { -260.0 } else { 310.0 }
+        o.flux_w += 2100.0
+    } else if sem == SEM_FORCE {
+        o.momentum += if inv { -55.0 } else { 60.0 }
+        o.pressure += if inv { -400.0 } else { 480.0 }
+        o.flux_w += 3100.0
+    } else if sem >= SEM_SAND && sem <= SEM_STONE {
+        o.matter_kind = sem_to_matter(sem)
+        o.flux_w += 1800.0
+        if trigger == TRIGGER_ANSWER && o.contact_op == CONTACT_NONE {
+            o.contact_op = if chan { CONTACT_TRANSMUTE } else { CONTACT_BLOCK }
+        }
+        if chan {
+            o.contact_op = CONTACT_TRANSMUTE
+            o.coherence = min(o.coherence + 0.10, 1.0)
+        }
+        if trigger == TRIGGER_STRIKE && o.form_kind == FORM_BOLT {
+            o.form_kind = FORM_VEIL
+        }
+    } else if sem >= SEM_BOLT && sem <= SEM_STREAM {
+        o.form_kind = sem_to_form(sem)
+        o.flux_w += 650.0
+        if sem == SEM_WALL {
+            o.bound_radius = 2.8
+            o.coherence = min(o.coherence + 0.08, 1.0)
+        } else if sem == SEM_RING {
+            o.bound_radius = 3.2
+        }
+    } else if sem == SEM_THROUGH {
+        o.contact_op = CONTACT_TRANSMUTE
+        o.flux_w += 900.0
+    } else if sem == SEM_AGAINST {
+        o.contact_op = CONTACT_BLOCK
+        o.flux_w += 600.0
+    } else if sem == SEM_INTO {
+        o.contact_op = CONTACT_BANK
+        o.flux_w += 850.0
+    } else if sem == SEM_BACK {
+        o.contact_op = CONTACT_VOLLEY
+        o.momentum += 24.0
+        o.flux_w += 1400.0
+    } else if sem == SEM_FROM {
+        o.fuel_locus = 1
+        o.flux_w += 500.0
+    } else if sem == SEM_HOLD {
+        o.timing.hold_s += 0.55
+        o.coherence = min(o.coherence + 0.14, 1.0)
+        o.temp_k = if o.temp_k > 400.0 { o.temp_k * 1.12 } else { o.temp_k }
+        o.flux_w += 750.0
+    } else if sem == SEM_WIDE {
+        o.spread = max(o.spread * 1.85, 1.85)
+        o.bound_radius = min(o.bound_radius * 1.35, 5.5)
+        o.flux_w += 700.0
+    } else if sem == SEM_SPLIT {
+        o.split_count = 2
+        o.flux_w += 1100.0
+    } else if sem == SEM_THAT {
+        o.fuel_locus = 1
+        if fuel.intact {
+            o.matter_kind = if o.matter_kind == MAT_NONE { fuel.kind } else { o.matter_kind }
+            o.temp_k = max(o.temp_k, fuel.temp_k)
+            o.bound_center = fuel.pos
+            o.flux_w = max(o.flux_w - min(fuel.stored_energy_j * 0.45, 2200.0), 800.0)
+        }
+    } else if sem == SEM_BELOW {
+        o.fuel_locus = 2
+        o.bound_center = vec3(0.0, 0.15, 0.0)
+        o.flux_w += 500.0
+    }
+
+    if sust {
+        o.timing.hold_s += 0.70
+        o.timing.decay_s += 0.85
+        o.flux_w *= 0.82
+        o.coherence = min(o.coherence + 0.12, 1.0)
+    }
+    if rel {
+        o.shatter_release = true
+        o.pressure += 520.0
+        o.momentum += 36.0
+        o.flux_w += 1250.0
+    }
+    if echo {
+        o.timing.echo_delay_s = 0.42
+        o.timing.echo_gain = 0.65
+        o.flux_w *= 1.25
+    }
+    o
+}
+
+/// Authoritatively parses, typechecks (constrained CCG), normalizes, and lowers a slice of up to
+/// 8 wheel tokens into a certified 4-channel `CastPlan` plus physical `FizzleCue` diagnostics.
+pub fn compile_tokens(
+    cipher: SeasonCipher,
+    tokens: [UtterToken],
+    fuel: CourtFuel,
+    caster_coherence: f32 = 0.90,
+) -> (UtterPlan, FizzleCue) {
+    let tuning = season_tuning(cipher)
+    let n = tokens.len()
+    if n == 0 || n > 8 {
+        return (default_plan(), no_cue())
+    }
+    let trig = tokens[0].trigger
+    var st = initial_state(trig)
+    var plan = default_plan()
+    plan.coherence = clamp(caster_coherence, 0.1, 1.0)
+
+    for i in 0..n {
+        let tok = tokens[i]
+        if affix_count(tok.lex.affixes) > 2 {
+            return (default_plan(), FizzleCue { kind: CUE_COHERENCE_BREAK, measured: f32(affix_count(tok.lex.affixes)), threshold: 2.0, medium_code: MAT_NONE })
+        }
+        let sem = decode_root(cipher, tok.lex.root)
+        if sem >= 24 {
+            return (default_plan(), no_cue())
+        }
+        let cat = effective_cat(semantic_base_cat(sem), tok.lex.affixes)
+        let next_st = step_state(st, cat)
+        if next_st == 0xFFFFFFFF {
+            return (default_plan(), no_cue())
+        }
+        st = next_st
+        plan = apply_semantic(plan, sem, tok.lex.affixes, trig, tuning, fuel)
+    }
+    let closed = close_with_defaults(st)
+    if closed == CAT_NONE {
+        return (default_plan(), no_cue())
+    }
+    if plan.flux_w > tuning.body_flux_cap {
+        return (
+            UtterPlan { valid: false, ..plan },
+            FizzleCue { kind: CUE_FLUX_EXCEEDED, measured: plan.flux_w, threshold: tuning.body_flux_cap, medium_code: plan.matter_kind },
+        )
+    }
+    if plan.matter_kind == MAT_SAND && plan.form_kind == FORM_WALL && plan.coherence < tuning.sand_coherence {
+        return (
+            UtterPlan { valid: false, ..plan },
+            FizzleCue { kind: CUE_COHERENCE_BREAK, measured: plan.coherence, threshold: tuning.sand_coherence, medium_code: MAT_SAND },
+        )
+    }
+    plan.valid = true
+    plan.lipschitz = clamp(1.0 + 0.15 * f32(plan.split_count - 1), 1.0, 2.0)
+    plan.mask_ward = true
+    (plan, no_cue())
+}
+
+/// Pre-compiles a signature grimoire page once at rest into a content-addressed `GrimoirePage`.
+pub fn compile_grimoire_page(
+    page_hash: u32,
+    page_cat: u32,
+    template_plan: UtterPlan,
+) -> GrimoirePage {
+    let total_s = template_plan.timing.anticipation_s + template_plan.timing.hold_s + template_plan.timing.release_s
+    GrimoirePage {
+        page_hash,
+        cat: page_cat,
+        flux_w: template_plan.flux_w,
+        coherence: template_plan.coherence,
+        manifest_ms: u32(clamp(total_s, 1.2, 2.2) * 1000.0),
+        lipschitz: clamp(template_plan.lipschitz, 1.0, 2.0),
+        template_plan: UtterPlan { valid: true, mask_ward: true, ..template_plan },
+    }
+}
+
+/// Fast `< 20 us` `CALL_SUBTAPE` invocation of a 1-blank parameterized grimoire page with one live token.
+pub fn invoke_page(
+    page: GrimoirePage,
+    arg_tok: UtterToken,
+    cipher: SeasonCipher,
+    fuel: CourtFuel,
+) -> (UtterPlan, FizzleCue) {
+    let tuning = season_tuning(cipher)
+    let sem = decode_root(cipher, arg_tok.lex.root)
+    if sem >= 24 {
+        return (default_plan(), no_cue())
+    }
+    let arg_cat = effective_cat(semantic_base_cat(sem), arg_tok.lex.affixes)
+    var st = step_state(initial_state(TRIGGER_STRIKE), page.cat)
+    st = step_state(st, arg_cat)
+    if st == 0xFFFFFFFF || close_with_defaults(st) != CAT_SPELL {
+        return (default_plan(), no_cue())
+    }
+    var plan = apply_semantic(page.template_plan, sem, arg_tok.lex.affixes, TRIGGER_STRIKE, tuning, fuel)
+    if plan.flux_w > tuning.body_flux_cap {
+        return (
+            UtterPlan { valid: false, ..plan },
+            FizzleCue { kind: CUE_FLUX_EXCEEDED, measured: plan.flux_w, threshold: tuning.body_flux_cap, medium_code: plan.matter_kind },
+        )
+    }
+    plan.valid = true
+    plan.mask_ward = true
+    (plan, no_cue())
+}
+
+/// Projects staged 1.2–2.0 s visual/audio buildup immediately after Word 1, Word 2, or Word 3+.
+pub fn project_prefix(cipher: SeasonCipher, tokens: [UtterToken], fuel: CourtFuel) -> PrefixOmen {
+    let tuning = season_tuning(cipher)
+    let n = tokens.len()
+    var plan = default_plan()
+    var fam: u32 = 2
+    for i in 0..n {
+        let sem = decode_root(cipher, tokens[i].lex.root)
+        if sem < 24 {
+            if i == 0 {
+                let bc = semantic_base_cat(sem)
+                fam = if bc == 6 { 0 } else if bc == 2 { 1 } else { 2 }
+            }
+            plan = apply_semantic(plan, sem, tokens[i].lex.affixes, tokens[i].trigger, tuning, fuel)
+        }
+    }
+    let cast_s = clamp(plan.timing.anticipation_s + plan.timing.hold_s + plan.timing.release_s, 1.2, 2.2)
+    PrefixOmen {
+        stage: min(n, 3),
+        medium_family: fam,
+        form_kind: plan.form_kind,
+        temp_k: plan.temp_k,
+        charge: plan.charge,
+        compression: clamp(plan.timing.hold_s * 0.65, 0.0, 1.0),
+        split_lobes: plan.split_count,
+        cast_time_s: cast_s,
+    }
+}
+
+/// Converts a completed offensive strike `CastPlan` into a live `RallyBolt` crossing the ward.
+pub fn launch_rally_bolt(plan: UtterPlan, origin: vec3, target: vec3) -> RallyBolt {
+    let dir = normalize(target - origin)
+    let cast_s = clamp(plan.timing.anticipation_s + plan.timing.hold_s + plan.timing.release_s, 1.2, 2.0)
+    RallyBolt {
+        active: plan.valid,
+        rally_depth: 0,
+        energy_j: plan.flux_w * max(plan.timing.release_s, 0.25),
+        temp_k: plan.temp_k,
+        charge: plan.charge,
+        momentum_vec: dir * max(plan.momentum, 12.0),
+        matter_kind: plan.matter_kind,
+        spread: plan.spread,
+        origin,
+        target,
+        arrival_s: cast_s,
+        coherence: plan.coherence,
+    }
+}
+
+/// Authoritative 4-tier duel contact resolution (`docs/spell-language.md` §4.2–4.3):
+/// Returns `(next_bolt, spawned_court_fuel, fizzle_cue, earned_counter_window_s)`.
+pub fn resolve_contact(
+    incoming: RallyBolt,
+    answer: UtterPlan,
+    timing_err_ms: f32,
+    tuning: SeasonTuning,
+) -> (RallyBolt, CourtFuel, FizzleCue, f32) {
+    let abs_err = abs(timing_err_ms)
+    let max_win_ms = max(240.0 - f32(incoming.rally_depth) * 22.0, 95.0)
+    if !answer.valid || abs_err > max_win_ms {
+        return (
+            incoming,
+            empty_fuel(),
+            FizzleCue { kind: CUE_MISSED_CONTACT, measured: timing_err_ms, threshold: max_win_ms, medium_code: answer.matter_kind },
+            0.0,
+        )
+    }
+    let eta = clamp(1.0 - (abs_err / max_win_ms) * 0.35, 0.55, 0.98)
+    let mid_pos = (incoming.origin + incoming.target) * 0.5
+
+    if answer.contact_op == CONTACT_BLOCK {
+        if answer.matter_kind == MAT_WATER && incoming.charge > 0.5 {
+            let leaked = RallyBolt {
+                energy_j: incoming.energy_j * 0.35,
+                charge: incoming.charge * 0.6,
+                ..incoming
+            }
+            return (leaked, empty_fuel(), no_cue(), 0.2)
+        }
+        let stopped = RallyBolt { active: false, energy_j: 0.0, charge: 0.0, ..incoming }
+        return (stopped, empty_fuel(), no_cue(), 0.35)
+    }
+
+    if answer.contact_op == CONTACT_VOLLEY {
+        let next_depth = incoming.rally_depth + 1
+        let ret_energy = incoming.energy_j * eta + answer.flux_w * 0.32
+        let next_temp = min(incoming.temp_k * (1.0 + 0.14 * eta) + 450.0, 34000.0)
+        let next_pkt = RallyBolt {
+            active: true,
+            rally_depth: next_depth,
+            energy_j: ret_energy,
+            temp_k: next_temp,
+            charge: min(abs(incoming.charge) * (0.9 + 0.15 * eta), 1.5),
+            momentum_vec: -incoming.momentum_vec * (1.05 + 0.08 * f32(next_depth)),
+            matter_kind: if answer.matter_kind != MAT_NONE { answer.matter_kind } else { incoming.matter_kind },
+            spread: max(incoming.spread, answer.spread),
+            origin: incoming.target,
+            target: incoming.origin,
+            arrival_s: max(incoming.arrival_s * 0.90, 0.95),
+            coherence: clamp(answer.coherence * eta, 0.25, 1.0),
+        }
+        return (next_pkt, empty_fuel(), no_cue(), 0.0)
+    }
+
+    if answer.contact_op == CONTACT_TRANSMUTE {
+        if answer.matter_kind == MAT_SAND {
+            let peak_k = incoming.temp_k * eta * 0.18 + min(incoming.energy_j * 0.45, 2400.0)
+            if peak_k < tuning.silica_melt_k {
+                let slump = CourtFuel {
+                    kind: MAT_SAND,
+                    pos: vec3(mid_pos.x, 0.35, mid_pos.z),
+                    radius: 0.95,
+                    temp_k: peak_k,
+                    stored_energy_j: incoming.energy_j * 0.25,
+                    intact: true,
+                }
+                let stopped = RallyBolt { active: false, energy_j: 0.0, charge: 0.0, ..incoming }
+                return (
+                    stopped,
+                    slump,
+                    FizzleCue { kind: CUE_THERMAL_DEFICIT, measured: peak_k, threshold: tuning.silica_melt_k, medium_code: MAT_SAND },
+                    0.4,
+                )
+            }
+            let crown = CourtFuel {
+                kind: MAT_GLASS,
+                pos: vec3(mid_pos.x, 1.45, mid_pos.z),
+                radius: 1.15 * clamp(incoming.spread, 1.0, 1.8),
+                temp_k: max(tuning.silica_melt_k + 85.0, 2001.0),
+                stored_energy_j: incoming.energy_j * eta * 0.85,
+                intact: true,
+            }
+            let stopped = RallyBolt { active: false, energy_j: 0.0, charge: 0.0, ..incoming }
+            return (stopped, crown, no_cue(), 1.40)
+        }
+        let dome = CourtFuel {
+            kind: if answer.matter_kind == MAT_WATER { MAT_STEAM } else { answer.matter_kind },
+            pos: vec3(mid_pos.x, 1.2, mid_pos.z),
+            radius: 1.4,
+            temp_k: min(incoming.temp_k * 0.15 + 420.0, 1400.0),
+            stored_energy_j: incoming.energy_j * 0.55,
+            intact: true,
+        }
+        let stopped = RallyBolt { active: false, energy_j: 0.0, charge: 0.0, ..incoming }
+        return (stopped, dome, no_cue(), 1.15)
+    }
+
+    let crater = CourtFuel {
+        kind: MAT_STONE,
+        pos: vec3(incoming.target.x, 0.10, incoming.target.z),
+        radius: 0.9,
+        temp_k: min(1150.0 + incoming.energy_j * 0.25, 2200.0),
+        stored_energy_j: incoming.energy_j * eta * 0.90,
+        intact: true,
+    }
+    let stopped = RallyBolt { active: false, energy_j: 0.0, charge: 0.0, ..incoming }
+    (stopped, crater, no_cue(), 0.95)
+}
+
+@test
+fn worked_five_shot_duel_rally_trace_executes_end_to_end() {
+    let cipher = season_cipher(0xC0FFEE42, 0x77113399)
+    let tuning = season_tuning(cipher)
+    let caster_a = vec3(-4.5, 1.35, 0.0)
+    let caster_b = vec3(4.5, 1.35, 0.0)
+    let none_fuel = empty_fuel()
+
+    // Shot 1 (Caster A — Right Trigger): `lightning · bolt`.
+    let serve_toks = [
+        utter_token(ciphered_lexeme(cipher, SEM_LIGHTNING), TRIGGER_STRIKE, 0),
+        utter_token(ciphered_lexeme(cipher, SEM_BOLT), TRIGGER_STRIKE, 140),
+    ]
+    let tel1 = project_prefix(cipher, [serve_toks[0]], none_fuel)
+    let tel2 = project_prefix(cipher, serve_toks, none_fuel)
+    assert(tel1.stage == 1 && tel1.medium_family == 0 && tel2.stage == 2 && tel2.form_kind == FORM_BOLT)
+    let (serve_plan, serve_cue) = compile_tokens(cipher, serve_toks, none_fuel)
+    assert(serve_plan.valid && serve_cue.kind == CUE_NONE && serve_plan.temp_k > 28000.0 && serve_plan.mask_ward)
+    let pkt1 = launch_rally_bolt(serve_plan, caster_a, caster_b)
+
+    // Shot 2 (Caster B — Left Trigger): `back · wide` (Tier 2 Volley).
+    let ret1_toks = [
+        utter_token(ciphered_lexeme(cipher, SEM_BACK), TRIGGER_ANSWER, 0),
+        utter_token(ciphered_lexeme(cipher, SEM_WIDE), TRIGGER_ANSWER, 120),
+    ]
+    let (ret1_plan, ret1_cue) = compile_tokens(cipher, ret1_toks, none_fuel)
+    assert(ret1_plan.valid && ret1_cue.kind == CUE_NONE && ret1_plan.contact_op == CONTACT_VOLLEY)
+    let (pkt2, _f2, c2, _win2) = resolve_contact(pkt1, ret1_plan, 28.0, tuning)
+    assert(c2.kind == CUE_NONE && pkt2.active && pkt2.rally_depth == 1)
+    assert(pkt2.energy_j > pkt1.energy_j && pkt2.spread > 1.5, "volley must escalate energy and spread wide")
+
+    // Shot 3 (Caster A — Left Trigger): `through · sand` (Tier 3 Transmute -> glowing 2,001 K glass crown).
+    let ret2_toks = [
+        utter_token(ciphered_lexeme(cipher, SEM_THROUGH), TRIGGER_ANSWER, 0),
+        utter_token(ciphered_lexeme(cipher, SEM_SAND), TRIGGER_ANSWER, 110),
+    ]
+    let (ret2_plan, ret2_cue) = compile_tokens(cipher, ret2_toks, none_fuel)
+    assert(ret2_plan.valid && ret2_cue.kind == CUE_NONE && ret2_plan.contact_op == CONTACT_TRANSMUTE)
+    let (pkt3, glass_crown, c3, counter_win) = resolve_contact(pkt2, ret2_plan, 22.0, tuning)
+    assert(c3.kind == CUE_NONE && !pkt3.active && glass_crown.intact && glass_crown.kind == MAT_GLASS)
+    assert(glass_crown.temp_k >= 2001.0 && counter_win >= 1.35, "transmute must spawn 2,001 K glass crown + counter-window")
+
+    // Shot 4 (Caster B): prepares `sand · wall`.
+    let wall_toks = [
+        utter_token(ciphered_lexeme(cipher, SEM_SAND), TRIGGER_STRIKE, 0),
+        utter_token(ciphered_lexeme(cipher, SEM_WALL), TRIGGER_STRIKE, 130),
+    ]
+    let (wall_plan, wall_cue) = compile_tokens(cipher, wall_toks, glass_crown)
+    assert(wall_plan.valid && wall_cue.kind == CUE_NONE && wall_plan.form_kind == FORM_WALL)
+
+    // Shot 5 (Caster A — 1-blank Grimoire Page + live flick `that`).
+    var page_tmpl = default_plan()
+    page_tmpl.form_kind = FORM_RING
+    page_tmpl.timing.hold_s = 0.95
+    page_tmpl.flux_w = 3200.0
+    page_tmpl.bound_center = vec3(caster_b.x, 0.15, caster_b.z)
+    let page = compile_grimoire_page(0x5A17CAFE, CAT_SPELL_S_FUEL, page_tmpl)
+    let live_that = utter_token(ciphered_lexeme(cipher, SEM_THAT), TRIGGER_STRIKE, 90)
+    let (break_plan, break_cue) = invoke_page(page, live_that, cipher, glass_crown)
+    assert(break_plan.valid && break_cue.kind == CUE_NONE && break_plan.matter_kind == MAT_GLASS)
+    assert(break_plan.temp_k >= 2001.0 && break_plan.flux_w < page.flux_w, "harvesting glass crown must carry heat and discount body flux")
+}
+
+@test
+fn physical_failure_cues_report_exact_thresholds() {
+    let cipher = season_cipher(0x11223344, 0x55667788)
+    let tuning = season_tuning(cipher)
+    let none_fuel = empty_fuel()
+
+    let cool_pkt = RallyBolt {
+        active: true,
+        rally_depth: 0,
+        energy_j: 420.0,
+        temp_k: 900.0,
+        charge: 0.0,
+        momentum_vec: vec3(15.0, 0.0, 0.0),
+        matter_kind: MAT_NONE,
+        spread: 1.0,
+        origin: vec3(-3.0, 1.3, 0.0),
+        target: vec3(3.0, 1.3, 0.0),
+        arrival_s: 1.3,
+        coherence: 0.8,
+    }
+    let sand_ir_tok = [utter_token(ciphered_lexeme(cipher, SEM_SAND, AFFIX_IR), TRIGGER_ANSWER, 0)]
+    let (ans_plan, _) = compile_tokens(cipher, sand_ir_tok, none_fuel)
+    assert(ans_plan.valid && ans_plan.contact_op == CONTACT_TRANSMUTE, "1-flick sand-ir must compile to Transmute")
+    let (_p, slump, cue_th, _w) = resolve_contact(cool_pkt, ans_plan, 15.0, tuning)
+    assert(cue_th.kind == CUE_THERMAL_DEFICIT && cue_th.measured < cue_th.threshold && slump.kind == MAT_SAND)
+
+    let wall_toks = [
+        utter_token(ciphered_lexeme(cipher, SEM_SAND), TRIGGER_STRIKE, 0),
+        utter_token(ciphered_lexeme(cipher, SEM_WALL), TRIGGER_STRIKE, 100),
+    ]
+    let (bad_wall, cue_coh) = compile_tokens(cipher, wall_toks, none_fuel, 0.15)
+    assert(!bad_wall.valid && cue_coh.kind == CUE_COHERENCE_BREAK)
+
+    let (_p2, _f2, cue_miss, _w2) = resolve_contact(cool_pkt, ans_plan, 320.0, tuning)
+    assert(cue_miss.kind == CUE_MISSED_CONTACT && cue_miss.measured > cue_miss.threshold)
+
+    let freeze_tok = [utter_token(ciphered_lexeme(cipher, SEM_FIRE, AFFIX_UN), TRIGGER_STRIKE, 0)]
+    let (freeze_plan, freeze_cue) = compile_tokens(cipher, freeze_tok, none_fuel)
+    assert(freeze_plan.valid && freeze_cue.kind == CUE_NONE && freeze_plan.temp_k < 240.0)
+}
